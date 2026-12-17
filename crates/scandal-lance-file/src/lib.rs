@@ -1,0 +1,385 @@
+//! Read-only rectangular Lance v2 files. Scandal owns selection, projection and physical
+//! I/O. Lance supplies the exact page grammar and range decoder. Poll scans
+//! in a Tokio host, as the Lance codec uses Tokio for batch decompression.
+//!
+//! Projection granularity is a top-level field including its nested leaves.
+//! Column metadata is decoded on first demand. The codec handles sparse row
+//! runs and may fetch shared dictionaries and repetition levels.
+
+mod bridge;
+mod io;
+mod metadata;
+
+use futures::{StreamExt, future::BoxFuture};
+use lance_core::{cache::LanceCache, datatypes::Schema};
+use lance_encoding::decoder::{
+    ColumnInfo, DecoderConfig, DecoderPlugins, FilterExpression, RequestedRows,
+    SchedulerDecoderConfig, schedule_and_decode,
+};
+use lance_file::{version::ConcreteFileVersion, versions};
+use scandal::{
+    RowDomain,
+    format::{ExpansionRequest, FileFormat, FooterLayout},
+    io::{ObjectId, ObjectSpec},
+    plan::{
+        ArrayExprExt, AsyncLeafNode, BoundExpression, FieldMask, FieldMaskExt, FieldSource,
+        IoContext, LazyNode, Plan, RowSet,
+    },
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, OnceLock},
+};
+use vortex_array::{
+    ArrayRef, Canonical, IntoArray,
+    arrays::{BoolArray, bool::BoolArrayExt},
+    dtype::DType,
+};
+use vortex_error::{VortexError, VortexResult, vortex_ensure, vortex_err};
+
+pub use bridge::schema_dtype;
+use metadata::Directory;
+
+fn external(error: impl std::fmt::Display) -> VortexError {
+    vortex_err!("Lance: {error}")
+}
+
+/// Self-described Lance files.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LanceFormat;
+
+impl FileFormat for LanceFormat {
+    fn name(&self) -> &'static str {
+        "lance"
+    }
+    fn extension(&self) -> &'static str {
+        "lance"
+    }
+    fn footer_layout(&self) -> Option<FooterLayout> {
+        Some(metadata::LAYOUT)
+    }
+    fn open<'a>(
+        &'a self,
+        object: &'a ObjectSpec,
+        io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
+        Box::pin(async move { Ok(self.open_file(object, io).await? as Arc<dyn LazyNode>) })
+    }
+}
+
+impl LanceFormat {
+    /// Bind physical columns to a snapshot's stable field IDs, including renames and drops.
+    pub async fn open_fragment_file(
+        &self,
+        object: &ObjectSpec,
+        fields: &[(i32, i32)],
+        schema: &Schema,
+        io: &mut IoContext<'_>,
+    ) -> VortexResult<Arc<LanceFile>> {
+        let (directory, _) = Directory::open(io.bind_object(object)?, io).await?;
+        LanceFile::new(
+            object,
+            Arc::new(directory),
+            fields.iter().copied().filter(|(id, _)| *id >= 0),
+            schema,
+        )
+    }
+
+    pub async fn open_file(
+        &self,
+        object: &ObjectSpec,
+        io: &mut IoContext<'_>,
+    ) -> VortexResult<Arc<LanceFile>> {
+        let (directory, schema) = Directory::open(io.bind_object(object)?, io).await?;
+        let (ids, columns) = versions::data_file_columns(directory.version, &schema);
+        LanceFile::new(
+            object,
+            Arc::new(directory),
+            ids.into_iter().zip(columns),
+            &schema,
+        )
+    }
+}
+
+/// Physical facts and the logical field-to-column mapping, without host IDs.
+#[derive(Debug, Clone)]
+pub struct LanceFile {
+    object: ObjectSpec,
+    directory: Arc<Directory>,
+    dtype: DType,
+    fields: Arc<[Arc<Field>]>,
+}
+
+impl LanceFile {
+    /// Exact version carried by the trailer, for checking manifest bindings.
+    pub fn version(&self) -> ConcreteFileVersion {
+        self.directory.version
+    }
+
+    /// Bind one field directly when a fragment spans multiple physical files.
+    pub fn column(&self, index: usize, io: &IoContext<'_>) -> VortexResult<Arc<dyn AsyncLeafNode>> {
+        self.bound_column(index, io.bind_object(&self.object)?)
+    }
+
+    fn bound_column(&self, index: usize, object: ObjectId) -> VortexResult<Arc<dyn AsyncLeafNode>> {
+        let field = self
+            .fields
+            .get(index)
+            .ok_or_else(|| vortex_err!("Missing Lance field {index}"))?;
+        Ok(Arc::new(Column {
+            object,
+            directory: Arc::clone(&self.directory),
+            field: Arc::clone(field),
+        }))
+    }
+
+    fn new(
+        object: &ObjectSpec,
+        directory: Arc<Directory>,
+        mapping: impl Iterator<Item = (i32, i32)>,
+        schema: &Schema,
+    ) -> VortexResult<Arc<Self>> {
+        let dtype = schema_dtype(schema)?;
+        let types = dtype
+            .as_struct_fields_opt()
+            .ok_or_else(|| vortex_err!("Expected Lance struct"))?;
+        let mut columns = BTreeMap::new();
+        let mut physical = BTreeSet::new();
+        for (id, index) in mapping.filter(|(_, index)| *index >= 0) {
+            vortex_ensure!(
+                (index as usize) < directory.columns.len()
+                    && physical.insert(index)
+                    && columns.insert(id as u32, index as u32).is_none(),
+                "Invalid Lance mapping for field {id}"
+            );
+        }
+        let mut fields = Vec::with_capacity(schema.fields.len());
+        for (ordinal, field) in schema.fields.iter().enumerate() {
+            let single = Schema {
+                fields: vec![field.clone()],
+                metadata: Default::default(),
+            };
+            let projection =
+                versions::reader_projection_from_field_ids(directory.version, &single, &columns)
+                    .map_err(external)?;
+            let expected = versions::physical_column_count(directory.version, field);
+            vortex_ensure!(
+                expected > 0 && projection.column_indices.len() == expected,
+                "Incomplete Lance mapping for field {}",
+                field.name
+            );
+            let dtype = types
+                .field_by_index(ordinal)
+                .ok_or_else(|| vortex_err!("Missing Lance field {ordinal}"))?;
+            fields.push(Arc::new(Field {
+                schema: projection.schema,
+                indices: projection.column_indices,
+                dtype,
+                metadata: OnceLock::new(),
+            }));
+        }
+        Ok(Arc::new(Self {
+            object: object.clone(),
+            directory,
+            dtype,
+            fields: fields.into(),
+        }))
+    }
+}
+
+impl LazyNode for LanceFile {
+    fn is_reusable_metadata(&self) -> bool {
+        true
+    }
+    fn proves_all_rows_visible(&self) -> bool {
+        true
+    }
+    fn row_domain(&self) -> RowDomain {
+        RowDomain::Exact(self.directory.rows)
+    }
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+    fn field_ids(&self) -> Option<Vec<Option<i32>>> {
+        Some(
+            self.fields
+                .iter()
+                .map(|f| Some(f.schema.fields[0].id))
+                .collect(),
+        )
+    }
+    fn expand<'a>(
+        &'a self,
+        _: &'a ExpansionRequest,
+        io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        Box::pin(async move {
+            let object = io.bind_object(&self.object)?;
+            Ok(Arc::new(Plan::Struct {
+                row_count: self.directory.rows,
+                fields: Arc::new(Bound {
+                    object,
+                    file: self.clone(),
+                }),
+            }))
+        })
+    }
+}
+
+#[derive(Debug)]
+struct Bound {
+    object: ObjectId,
+    file: LanceFile,
+}
+
+impl FieldSource for Bound {
+    fn dtype(&self) -> &DType {
+        &self.file.dtype
+    }
+    fn object_ids(&self) -> Option<Vec<ObjectId>> {
+        Some(vec![self.object])
+    }
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+        masks
+            .resolve_struct_indices(self.dtype())
+            .into_iter()
+            .map(|i| {
+                Ok((
+                    i,
+                    Arc::new(Plan::AsyncLeaf(self.file.bound_column(i, self.object)?)),
+                ))
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug)]
+struct Field {
+    schema: Arc<Schema>,
+    indices: Vec<u32>,
+    dtype: DType,
+    metadata: OnceLock<Vec<Arc<ColumnInfo>>>,
+}
+
+#[derive(Debug)]
+struct Column {
+    object: ObjectId,
+    directory: Arc<Directory>,
+    field: Arc<Field>,
+}
+
+impl AsyncLeafNode for Column {
+    fn row_count(&self) -> u64 {
+        self.directory.rows
+    }
+    fn dtype(&self) -> &DType {
+        &self.field.dtype
+    }
+    fn execute<'a>(
+        &'a self,
+        rows: &'a RowSet,
+        _: &'a [FieldMask],
+        io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
+        Box::pin(async move {
+            vortex_ensure!(
+                tokio::runtime::Handle::try_current().is_ok(),
+                "Lance page decode requires a Tokio host"
+            );
+            if rows.is_empty() {
+                return Ok(Canonical::try_empty(self.dtype())?.into_array());
+            }
+            vortex_ensure!(
+                rows.bounds().is_some_and(|r| r.end <= self.row_count()),
+                "Lance selection outside file"
+            );
+            let field = &self.field;
+            let infos = match field.metadata.get() {
+                Some(infos) => infos.clone(),
+                None => {
+                    let infos = self
+                        .directory
+                        .load(self.object, io, &field.indices, &field.schema)
+                        .await?;
+                    let _ = field.metadata.set(infos.clone());
+                    infos
+                }
+            };
+            let config = SchedulerDecoderConfig {
+                io: Arc::new(io::Reads {
+                    object: self.object,
+                    scope: Arc::new(io.child_scope()),
+                    limit: self.directory.data_end,
+                }),
+                cache: Arc::new(LanceCache::no_cache()),
+                decoder_plugins: Arc::new(DecoderPlugins {}),
+                batch_size: u32::try_from(rows.len())?,
+                batch_size_bytes: None,
+                decoder_config: DecoderConfig {
+                    inline_scheduling: Some(true),
+                    validate_on_decode: true,
+                    ..Default::default()
+                },
+            };
+            let indices = (0..u32::try_from(infos.len())?).collect();
+            let mut stream = schedule_and_decode(
+                infos,
+                RequestedRows::Ranges(rows.to_runs_vec()),
+                FilterExpression::no_filter(),
+                indices,
+                Arc::clone(&field.schema),
+                config,
+            )
+            .await
+            .map_err(external)?;
+            let mut batches = Vec::new();
+            while let Some(task) = stream.next().await {
+                batches.push(task.task.await.map_err(external)?)
+            }
+            let expected = rows.len();
+            io.compute(move |_| {
+                let first = batches
+                    .first()
+                    .ok_or_else(|| vortex_err!("Lance returned no rows"))?;
+                let combined;
+                let batch = if batches.len() == 1 {
+                    first
+                } else {
+                    combined = arrow58::compute::concat_batches(&first.schema(), &batches)
+                        .map_err(external)?;
+                    &combined
+                };
+                vortex_ensure!(
+                    batch.num_rows() as u64 == expected,
+                    "Lance row count mismatch"
+                );
+                bridge::import(batch)
+            })
+            .await
+        })
+    }
+
+    fn eval_filter<'a>(
+        &'a self,
+        rows: &'a RowSet,
+        predicate: &'a BoundExpression,
+        io: &'a mut IoContext<'_>,
+    ) -> Option<BoxFuture<'a, VortexResult<RowSet>>> {
+        Some(Box::pin(async move {
+            let values = self.execute(rows, &[FieldMask::All], io).await?;
+            let predicate = predicate.clone();
+            let rows = rows.clone();
+            io.compute(move |ctx| {
+                let mask = values
+                    .apply_bound(&predicate)?
+                    .execute::<BoolArray>(ctx)?
+                    .to_mask_fill_null_false(ctx)?;
+                rows.try_intersect_by_rank(&mask)
+            })
+            .await
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests;

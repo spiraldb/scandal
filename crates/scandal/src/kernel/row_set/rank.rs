@@ -2,6 +2,7 @@
 //! width in the result, including gaps between overlapping list views.
 
 use vortex_buffer::BitBuffer;
+use vortex_error::{VortexResult, vortex_ensure};
 use vortex_mask::Mask;
 
 use super::{RowSet, RowSetRepr};
@@ -21,6 +22,18 @@ pub(crate) enum RowRanks {
 }
 
 impl RowSet {
+    /// Apply a filter on compacted values to their physical source positions.
+    /// The mask must contain one entry per selected row, in selection order.
+    pub fn try_intersect_by_rank(&self, mask: &Mask) -> VortexResult<Self> {
+        vortex_ensure!(
+            self.len() == mask.len() as u64,
+            "Filter mask has {} entries for {} selected rows",
+            mask.len(),
+            self.len()
+        );
+        Ok(self.intersect_by_rank(mask))
+    }
+
     /// Restrict the selected rows by a mask in packed row order.
     #[must_use]
     pub(crate) fn intersect_by_rank(&self, mask: &Mask) -> Self {
@@ -120,6 +133,13 @@ impl RowRanks {
 mod tests {
     use super::*;
     use vortex_buffer::BitBuffer;
+
+    #[test]
+    fn packed_filter_rejects_a_physical_mask_even_when_all_true() {
+        let rows = RowSet::from_ranges([0..2, 8..10]);
+        assert!(rows.try_intersect_by_rank(&Mask::new_true(10)).is_err());
+        assert!(rows.try_intersect_by_rank(&Mask::new_false(3)).is_err());
+    }
 
     #[test]
     fn fragmented_mask_ranks_match_physical_positions() {
