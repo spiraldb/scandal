@@ -6,31 +6,30 @@ import statistics
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from time import perf_counter_ns
 from urllib.parse import unquote, urlparse
 
-import datafusion
 import duckdb
 import fastavro
 import numpy as np
 import pyarrow as pa
 from pyiceberg.catalog import load_catalog
-from pyiceberg.table import StaticTable
 
 
-def fixture(root, files):
+def fixture(root, files, rows_per_file):
     # PyIceberg 0.12 writes v2. Retain its compatible manifests, but supply
     # the v3 manifest-list field (520) and row lineage for this single append.
     catalog = load_catalog("bench", type="in-memory", warehouse=root.as_uri())
     catalog.create_namespace("db")
-    ids = np.arange(files * 262144, dtype=np.int64)
+    ids = np.arange(files * rows_per_file, dtype=np.int64)
     amount = (ids * 7919 + 23) % 100003
     data = pa.table({"id": ids, "amount": amount, "bucket_id": ids % 1000})
     table = catalog.create_table(
         "db.events",
         schema=data.schema,
-        properties={"write.target-file-size-bytes": str(262144 * 24)},
+        properties={"write.target-file-size-bytes": str(rows_per_file * 24)},
     )
     table.append(data)
     metadata = json.loads(
@@ -90,33 +89,35 @@ def reads(pid):
     raise RuntimeError("Linux /proc I/O counters required")
 
 
-def compare(args, path, queries, worker):
-    def scandal(sql):
-        worker.stdin.write(sql + "\n")
-        worker.stdin.flush()
-        elapsed, count, total = map(int, worker.stdout.readline().split())
-        return elapsed, [(count, total)]
+@contextmanager
+def rust_worker(binary, metadata):
+    with subprocess.Popen(
+        [binary, metadata], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    ) as worker:
+        registration = int(worker.stdout.readline())
 
-    def native(sql):
-        start = perf_counter_ns()
-        batches = ctx.sql(sql).collect()
-        elapsed = perf_counter_ns() - start
-        return elapsed, [
-            tuple(row.values()) for batch in batches for row in batch.to_pylist()
-        ]
+        def run(sql):
+            worker.stdin.write(sql + "\n")
+            worker.stdin.flush()
+            response = worker.stdout.readline().strip()
+            if sql.startswith("EXPLAIN "):
+                if response != "ok":
+                    raise RuntimeError(f"{binary}: failed to explain {sql}")
+                return
+            elapsed, count, total = map(int, response.split())
+            return elapsed, [(count, total)]
 
+        yield registration, run, worker.pid
+    if worker.returncode:
+        raise RuntimeError(f"{binary} exited with {worker.returncode}")
+
+
+def compare(args, path, queries, scandal, native):
     def duck(sql):
         start = perf_counter_ns()
         rows = db.execute(sql).fetchall()
         return perf_counter_ns() - start, rows
 
-    registration = {"scandal": int(worker.stdout.readline())}
-    ctx = datafusion.SessionContext(
-        datafusion.SessionConfig().with_target_partitions(4)
-    )
-    start = perf_counter_ns()
-    ctx.register_table("events", StaticTable.from_metadata(path.as_uri()))
-    registration["iceberg-df"] = perf_counter_ns() - start
     db = duckdb.connect(config={"threads": 4})
     if args.extensions:
         for extension in ("httpfs", "avro", "iceberg"):
@@ -130,20 +131,20 @@ def compare(args, path, queries, worker):
         + str(path).replace("'", "''")
         + "')"
     )
-    registration["duckdb"] = perf_counter_ns() - start
-    for name, nanos in registration.items():
-        print(f"{name} registration {nanos / 1e6:.3f} ms", file=sys.stderr)
-
-    engines = [
-        ("scandal", scandal, worker.pid),
-        ("iceberg-df", native, "self"),
-        ("duckdb", duck, "self"),
-    ]
+    readers = {
+        "scandal": scandal,
+        "iceberg-df": native,
+        "duckdb": (perf_counter_ns() - start, duck, "self"),
+    }
+    engines = list(readers)
     print("query,engine,iteration,ms,rchar,count,sum")
+    for name, (nanos, _, _) in readers.items():
+        print(f"registration,{name},0,{nanos / 1e6:.3f},,,")
     for case, (sql, expected) in queries.items():
-        samples = {name: [] for name, _, _ in engines}
+        samples = {name: [] for name in engines}
         for iteration in range(args.repeats + 1):
-            for name, run, pid in engines:
+            for name in engines:
+                _, run, pid = readers[name]
                 before = reads(pid)
                 elapsed, rows = run(sql)
                 volume = reads(pid) - before
@@ -162,6 +163,14 @@ def compare(args, path, queries, worker):
                 f"{case},{name},median,{time:.3f},{volume},{expected[0]},{expected[1]}"
             )
 
+    if args.plans:
+        for case, (sql, _) in queries.items():
+            for name, (_, run, _) in readers.items():
+                print(f"{case} {name}", file=sys.stderr, flush=True)
+                result = run("EXPLAIN " + sql)
+                if result is not None:
+                    print(result[1][0][1], file=sys.stderr)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -171,22 +180,29 @@ def main():
     parser.add_argument(
         "--extensions", type=Path, help="directory of local DuckDB extensions"
     )
+    parser.add_argument(
+        "--native", type=Path, default=Path("target/debug/iceberg-native")
+    )
+    parser.add_argument(
+        "--plans",
+        action="store_true",
+        help="print physical plans to stderr after timing",
+    )
+    parser.add_argument("--rows-per-file", type=int, default=2097152)
     parser.add_argument("--files", type=int, default=16)
     parser.add_argument("--repeats", type=int, default=9)
     args = parser.parse_args()
     if args.files < 1 or args.repeats < 1:
         parser.error("--files and --repeats must be positive")
+    if args.rows_per_file < 101024:
+        parser.error("--rows-per-file must cover the range query (at least 101024)")
     with tempfile.TemporaryDirectory() as tmp:
-        path, queries = fixture(Path(tmp).resolve(), args.files)
-        with subprocess.Popen(
-            [args.worker, path],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            text=True,
-        ) as worker:
-            compare(args, path, queries, worker)
-        if worker.returncode:
-            raise RuntimeError(f"worker exited with {worker.returncode}")
+        path, queries = fixture(Path(tmp).resolve(), args.files, args.rows_per_file)
+        with (
+            rust_worker(args.worker, path) as scandal,
+            rust_worker(args.native, path.as_uri()) as native,
+        ):
+            compare(args, path, queries, scandal, native)
 
 
 if __name__ == "__main__":

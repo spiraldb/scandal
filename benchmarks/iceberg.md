@@ -1,83 +1,120 @@
 # Local Iceberg v3 comparison
 
-Run [iceberg.py](iceberg.py) from the repository root on Linux. All three engines
-query the same immutable metadata JSON, Avro manifest list, manifests and
-Parquet files. The comparison uses three reader paths.
+[iceberg.py](iceberg.py) runs identical queries on a single snapshot through
+three readers. Both DataFusion readers execute SQL in persistent Rust processes
+using the [same query loop](../crates/scandal-datafusion/examples/iceberg/worker.rs).
+Python generates data, drives the comparison and runs DuckDB.
 
-* Scandal registers the current snapshot via `try_from_iceberg_metadata` in
-  DataFusion 56 in a persistent [Rust worker](../crates/scandal-datafusion/examples/iceberg_bench.rs).
-* PyIceberg registers its native Rust Iceberg provider through the DataFusion
-  TableProvider FFI. PyIceberg Core 0.11 requires DataFusion 54 for ABI
-  compatibility. No table is materialized into Python before querying.
+* [Scandal](../crates/scandal-datafusion/examples/iceberg_bench.rs) registers
+  the current snapshot via `try_from_iceberg_metadata` on DataFusion 56.
+* [Apache Iceberg](iceberg-native/src/main.rs) opens the same metadata JSON
+  through OpenDAL's local filesystem and registers `IcebergStaticTableProvider`
+  directly in Rust. The read-only provider pins the snapshot. The standalone
+  crate pins `iceberg-datafusion` 0.11 and DataFusion 54.2 in its own lockfile
+  because this Iceberg release requires DataFusion 54.
 * DuckDB 2.0.1 uses its Iceberg extension through a view over `iceberg_scan`.
 
 ## Reproduce
 
-Use an isolated Python 3.12 environment. The Rust command uses the repository's
-Ohm toolchain with optimized dev code and debug assertions enabled.
+Run from the repository root on Linux with Python 3.12 and Ohm. Both local
+Rust builds use the same optimizations and target directory.
 
 ```sh
 python3 -m venv /tmp/iceberg-env
 . /tmp/iceberg-env/bin/activate
-python -m pip install 'pyiceberg[sql-sqlite,pyarrow]==0.12.0' pyiceberg-core==0.11.0 \
-  datafusion==54.0.0 duckdb==2.0.1 numpy==2.5.5 pyarrow==26.0.1 fastavro==1.14.0
+python -m pip install 'pyiceberg[sql-sqlite,pyarrow]==0.12.0' \
+  duckdb==2.0.1 numpy==2.5.5 pyarrow==26.0.1 fastavro==1.14.0
 python -c "import duckdb; duckdb.execute('INSTALL httpfs; INSTALL avro; INSTALL iceberg')"
-CARGO_PROFILE_DEV_OPT_LEVEL=3 CARGO_PROFILE_DEV_DEBUG=0 \
+(
+  set -e
+  export CARGO_PROFILE_DEV_OPT_LEVEL=3
+  export CARGO_PROFILE_DEV_DEBUG=0
+  export CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false
+  export CARGO_PROFILE_DEV_OVERFLOW_CHECKS=false
+  export CARGO_PROFILE_DEV_CODEGEN_UNITS=16
+  export CARGO_PROFILE_DEV_INCREMENTAL=false
+  cargo +ohm -Zohm-defaults=no build --locked --target-dir target \
+    --manifest-path benchmarks/iceberg-native/Cargo.toml
   cargo +ohm -Zohm-defaults=no build --locked -p scandal-datafusion \
-  --features iceberg --example iceberg_bench
-taskset -c 0-3 python benchmarks/iceberg.py --files 16 --repeats 9 > iceberg.csv
+    --features iceberg --example iceberg_bench
+)
+taskset -c 0-3 python benchmarks/iceberg.py --plans > iceberg.csv 2> plans.txt
 ```
 
-Select four available physical cores on your machine. For offline execution
-with predownloaded DuckDB libraries, skip INSTALL and pass `--extensions DIR`
-containing matching httpfs, avro and iceberg `.duckdb_extension` files.
-Pass `--worker PATH` for a custom target directory.
+Select four available physical cores. A smaller smoke run can use
+`--files 2 --rows-per-file 262144 --repeats 1`. For offline execution,
+skip INSTALL and pass `--extensions DIR` containing matching DuckDB httpfs,
+avro and iceberg `.duckdb_extension` files. Pass `--worker PATH` for Scandal
+and `--native PATH` for the Apache Iceberg binary when using a custom target.
 
 ## What is measured
 
 PyIceberg 0.12 writes a single unpartitioned v2 append. The generator retains
 its compatible data manifests and writes a v3 manifest list with field 520
 and a new metadata JSON with snapshot and table row lineage. The fixture has
-no deletes or schema changes. Each file holds 262,144 consecutive IDs,
-a deterministic modular amount and a bucket cycling through 1,000 values.
-Each query returns a count and sum checked against the original NumPy values.
+no deletes or schema changes. Each file holds 2,097,152 consecutive IDs in two
+row groups, a deterministic modular amount and a bucket cycling through 1,000
+values. Each query returns a count and sum checked against NumPy.
 
-* **full** reads all amounts.
-* **range** selects 1,024 consecutive IDs inside one file.
-* **sparse** selects bucket 7, scattered across all files.
+* **Full** reads all amounts.
+* **Range** selects 1,024 consecutive IDs inside one row group of one file.
+* **Sparse** selects bucket 7, scattered across every row group.
 
-One registration per engine is timed separately on stderr. The engines may
-defer different amounts of work to planning. Each query timing includes SQL
-planning through collection of the single result row, excluding Rust worker
-IPC. The Python bindings add call overhead and DuckDB converts its row to
-Python inside the timer. Both DataFusion sessions target four partitions,
-the worker uses four Tokio workers and DuckDB uses four threads.
-Iteration 0 warms each case. The order rotates after each iteration.
-The CSV reports raw values and independent warm medians. Filesystem and
-provider caches stay warm across cases.
+Each engine registers its table once. The CSV separates that step from
+queries since engines can defer different amounts of work to planning.
+Each query includes SQL planning through collection of the single result
+row. Rust worker IPC is outside the timer. DuckDB converts the result to
+Python inside the timer. Both DataFusion sessions target four partitions
+and use four Tokio workers. DuckDB uses four threads with default settings
+otherwise. The engine order rotates after each iteration. Iteration 0 is the
+first execution of each query. Only Full runs immediately after registration.
+The filesystem cache is already warm from fixture generation. Provider caches
+persist across queries. Median rows summarize iterations 1 through 9. The
+optional plan capture runs after all timed queries.
 
 Linux `/proc/PID/io` supplies `rchar`, the bytes returned by read-like calls,
 including cached reads, repeated reads and small bookkeeping or pipe reads.
-Scandal has its own process. The native engines run serially in the Python
-process. Memory-mapped accesses may bypass these counters. Use them to
-compare read volume, without inferring device traffic or unique file bytes.
+Each reader runs in a separate process. Memory-mapped accesses may bypass
+these counters. Use them to compare read volume, without inferring device
+traffic or unique file bytes.
 
-## Example run
+## Reading the plans
 
-[All samples](iceberg.csv) were captured on a Xeon 2.80 GHz with CPU affinity
-0–3, 4,194,304 rows in 16 Parquet files totaling 25,802,421 bytes.
-Cells show median **ms / decimal MB read** across nine warm queries.
+The [physical plans](iceberg-plans.txt) show projection and filter pushdown
+for all three readers. Scandal's scan projects `amount` and takes two filters
+for Range and one for Sparse. DuckDB shows both predicates directly on
+`ICEBERG_SCAN` in their respective queries. Apache Iceberg's Rust scan projects
+`[id,amount]` for Range and `[amount,bucket_id]` for Sparse. Its `predicate`
+field contains the corresponding comparison in each plan. The residual
+`FilterExec` is expected because the provider declares inexact pushdown.
 
-| Query | Scandal | Iceberg on DataFusion | DuckDB |
+The Scandal scan exposes four DataFusion partitions. Apache Iceberg 0.11
+exposes one output partition before DataFusion repartitions for aggregation.
+The Iceberg reader still allows concurrent file reads. Its default data file
+and manifest concurrency follow the available CPU count, and row group
+filtering is enabled. The harness leaves those defaults intact.
+
+## Recorded run
+
+[Raw samples](iceberg.csv) cover 33,554,432 rows, 16 files and 131,793,990
+Parquet bytes on an Intel Xeon 2.80 GHz, pinned to CPUs 0–3. All 90 count
+and sum pairs matched the generator. The host was shared with other builds
+and had four runnable tasks on 32 logical CPUs at the start and end of the
+measurement. The Scandal binary predates the identity partition changes.
+This fixture uses the unpartitioned read path.
+
+Times are milliseconds. The first execution of each query is listed separately
+from its warm median. Read volume is the warm median in decimal MB.
+
+| Phase | Scandal | Apache Iceberg on DataFusion | DuckDB |
 | --- | ---: | ---: | ---: |
-| Full | 20.66 / 12.60 | 144.62 / 20.99 | 22.05 / 12.86 |
-| Range | 12.18 / 1.59 | 309.03 / 33.78 | 13.46 / 1.63 |
-| Sparse | 21.30 / 13.00 | 195.57 / 21.39 | 24.21 / 13.26 |
-
-Registration took 12.91, 9.12 and 1.32 ms respectively. All 90 query results
-matched. The optimized DataFusion 54 plans projected only the required columns.
-Both filtered plans kept a FilterExec above a single input partition from
-`FFI_ExecutionPlan: IcebergTableScan`. Neither logical scan showed a pushed
-filter. The range query read substantially more through that provider, so
-these timings describe this particular FFI integration and version. A direct
-Rust integration or a provider that pushes those filters may differ.
+| Registration (ms) | 12.72 | 3.79 | 1.20 |
+| Full first (ms) | 126.02 | 368.27 | 123.81 |
+| Full warm (ms) | 98.18 | 383.50 | 85.72 |
+| Full read (MB) | 76.27 | 84.66 | 76.54 |
+| Range first (ms) | 26.31 | 33.87 | 28.61 |
+| Range warm (ms) | 24.27 | 32.78 | 27.42 |
+| Range read (MB) | 4.03 | 4.55 | 4.14 |
+| Sparse first (ms) | 78.33 | 572.75 | 99.51 |
+| Sparse warm (ms) | 85.70 | 501.38 | 96.45 |
+| Sparse read (MB) | 79.20 | 87.59 | 79.46 |
