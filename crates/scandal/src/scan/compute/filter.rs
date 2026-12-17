@@ -187,7 +187,7 @@ pub(crate) fn eval_branch_mask(
     {
         let mut fields = Vec::with_capacity(sub.col_ids.len());
         let mut ok = true;
-        for &fid in &sub.col_ids {
+        for &fid in sub.col_ids.iter() {
             if let Some((_, arr)) = cols.iter().find(|(id, _)| *id == fid) {
                 fields.push(arr.clone());
             } else {

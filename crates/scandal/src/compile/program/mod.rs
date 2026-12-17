@@ -552,15 +552,8 @@ impl ScanProgram {
         let mut branches = Vec::with_capacity(raw_branches.len());
         let mut has_strictly_fewer = false;
         for b_expr in raw_branches {
-            let b_cols = root_dt
-                .map(|dt| {
-                    ScanMasks::with_filters(dt, std::slice::from_ref(&b_expr))
-                        .filter_cols
-                        .into_iter()
-                        .next()
-                        .unwrap_or_else(ColumnSelection::all)
-                })
-                .unwrap_or_else(ColumnSelection::all);
+            let masks = ScanMasks::referenced_field_masks(&b_expr);
+            let b_cols = ScanMasks::masks_to_column_selection(&masks, root_dt);
             let b_count = if b_cols.is_all() {
                 usize::MAX
             } else {
