@@ -40,8 +40,12 @@ use crate::plan::{
 use super::dict_pushdown::DictPushdownCompiler;
 use super::evidence::EvidenceEvaluator;
 use super::mask::{ScanMasks, UnnestMaskSplit, apply_bound_rebound};
-use super::stats_expr::{CompiledConjunct, CompiledSubStructExpr};
+use super::stats_expr::{
+    CompiledConjunct, CompiledSubStructExpr, DisjunctBranch, DisjunctiveConjunct,
+};
 use partials::AggregatePartialPolicy;
+use vortex_array::scalar_fn::builtin::boolean::Boolean;
+use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 
 #[derive(Clone)]
 struct SharedDynamicUpdates(Arc<[Option<DynamicExprUpdates>]>);
@@ -109,6 +113,8 @@ pub(crate) struct ScanProgram {
     /// Scan-shared monotonic `DynamicExprUpdates` trackers aligned 1-to-1 with `self.conjuncts`
     /// so lazily-spawned workers observe the exact same `dyn_gen` as existing workers.
     dyn_updates: SharedDynamicUpdates,
+    /// Non-trivial computed subexpressions shared between filter conjuncts and `Emit::Project`.
+    pub(crate) cse_exprs: Vec<BoundExpression>,
 }
 
 impl ScanProgram {
@@ -330,6 +336,7 @@ impl ScanProgram {
             Emit::Project(_) | Emit::Aggregate { .. } => None,
         };
 
+        let cse_exprs = Self::collect_filter_project_cse(&conjuncts, &emit);
         Self {
             partials: AggregatePartialPolicy::compile(&emit),
             conjuncts,
@@ -343,7 +350,64 @@ impl ScanProgram {
             extremal_self_prune_col,
             dict_pushdown_only_paths,
             dyn_updates,
+            cse_exprs,
         }
+    }
+
+    fn is_non_trivial_cse_expr(expr: &BoundExpression) -> bool {
+        if expr.children().is_empty() {
+            return false;
+        }
+        if expr
+            .as_opt::<vortex_array::scalar_fn::builtin::get_item::GetItem>()
+            .is_some()
+            && expr.children().len() == 1
+            && expr.children()[0].children().is_empty()
+        {
+            return false;
+        }
+        true
+    }
+
+    fn collect_subexprs(expr: &BoundExpression, out: &mut Vec<BoundExpression>) {
+        if Self::is_non_trivial_cse_expr(expr) && !out.contains(expr) {
+            out.push(expr.clone());
+        }
+        for child in expr.children() {
+            Self::collect_subexprs(child, out);
+        }
+    }
+
+    fn expr_contains_subexpr(haystack: &BoundExpression, needle: &BoundExpression) -> bool {
+        if haystack == needle {
+            return true;
+        }
+        haystack
+            .children()
+            .iter()
+            .any(|c| Self::expr_contains_subexpr(c, needle))
+    }
+
+    fn collect_filter_project_cse(
+        conjuncts: &[CompiledConjunct],
+        emit: &Emit,
+    ) -> Vec<BoundExpression> {
+        let Emit::Project(proj_expr) = emit else {
+            return Vec::new();
+        };
+        if conjuncts.is_empty() {
+            return Vec::new();
+        }
+        let mut proj_subexprs = Vec::new();
+        Self::collect_subexprs(proj_expr, &mut proj_subexprs);
+        proj_subexprs
+            .into_iter()
+            .filter(|sub| {
+                conjuncts
+                    .iter()
+                    .any(|c| Self::expr_contains_subexpr(&c.eval, sub))
+            })
+            .collect()
     }
 
     pub(crate) fn compile_single_conjunct(
@@ -435,6 +499,7 @@ impl ScanProgram {
         } else {
             None
         };
+        let disjunctive = Self::compile_disjunctive_conjunct(&eval, &filter_cols, root_dt);
 
         CompiledConjunct {
             eval,
@@ -454,7 +519,71 @@ impl ScanProgram {
             eq_set,
             is_infallible,
             sub_struct_expr,
+            disjunctive,
         }
+    }
+
+    fn collect_or_branches(expr: &BoundExpression, out: &mut Vec<BoundExpression>) {
+        if expr.as_opt::<Boolean>() == Some(&BooleanOperator::Or) && expr.children().len() == 2 {
+            Self::collect_or_branches(&expr.children()[0], out);
+            Self::collect_or_branches(&expr.children()[1], out);
+        } else {
+            out.push(expr.clone());
+        }
+    }
+
+    fn compile_disjunctive_conjunct(
+        eval: &BoundExpression,
+        full_cols: &ColumnSelection,
+        root_dt: Option<&DType>,
+    ) -> Option<DisjunctiveConjunct> {
+        let mut raw_branches = Vec::new();
+        Self::collect_or_branches(eval, &mut raw_branches);
+        if raw_branches.len() < 2 {
+            return None;
+        }
+        let full_count = if full_cols.is_all() {
+            usize::MAX
+        } else {
+            full_cols
+                .indices()
+                .map_or(usize::MAX, <[FieldOrdinal]>::len)
+        };
+        let mut branches = Vec::with_capacity(raw_branches.len());
+        let mut has_strictly_fewer = false;
+        for b_expr in raw_branches {
+            let masks = ScanMasks::referenced_field_masks(&b_expr);
+            let b_cols = ScanMasks::masks_to_column_selection(&masks, root_dt);
+            let b_count = if b_cols.is_all() {
+                usize::MAX
+            } else {
+                b_cols.indices().map_or(usize::MAX, <[FieldOrdinal]>::len)
+            };
+            if b_count < full_count {
+                has_strictly_fewer = true;
+            }
+            let sub_struct_expr = Self::compile_sub_struct_expr(&b_expr, &b_cols, root_dt);
+            branches.push((
+                b_count,
+                DisjunctBranch {
+                    eval: b_expr,
+                    filter_cols: b_cols,
+                    sub_struct_expr,
+                },
+            ));
+        }
+        if !has_strictly_fewer {
+            return None;
+        }
+        // Check that branches have distinct column sets (not all identical).
+        let first_cols = &branches[0].1.filter_cols;
+        if branches.iter().all(|(_, b)| &b.filter_cols == first_cols) {
+            return None;
+        }
+        branches.sort_by_key(|(count, _)| *count);
+        Some(DisjunctiveConjunct {
+            branches: branches.into_iter().map(|(_, b)| b).collect(),
+        })
     }
 
     fn compile_sub_struct_expr(
