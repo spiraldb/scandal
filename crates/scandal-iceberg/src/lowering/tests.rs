@@ -8,11 +8,11 @@ use vortex_array::scalar::Scalar;
 use crate::metadata::Schema;
 
 #[test]
-fn added_struct_inherits_child_defaults_by_id() -> Result<(), Box<dyn Error>> {
-    let schema: Schema = serde_json::from_value(json!({"schema-id":1,"fields":[
-        {"id":1,"name":"added","required":false,"initial-default":{"9":12},"type":{"type":"struct","fields":[
+fn added_struct_inherits_child_defaults_and_rejects_overrides() -> Result<(), Box<dyn Error>> {
+    let mut schema: Schema = serde_json::from_value(json!({"schema-id":1,"fields":[
+        {"id":1,"name":"added","required":false,"initial-default":{},"type":{"type":"struct","fields":[
             {"id":5,"name":"base","required":true,"type":"long","initial-default":42},
-            {"id":9,"name":"renamed","required":true,"type":"long"},
+            {"id":9,"name":"renamed","required":true,"type":"long","initial-default":12},
             {"id":10,"name":"optional","required":false,"type":"long"},
             {"id":11,"name":"items","required":true,"initial-default":[],"type":{"type":"list","element-id":12,"element-required":false,"element":"long"}},
             {"id":13,"name":"counts","required":false,"initial-default":{"keys":[],"values":[]},"type":{"type":"map","key-id":14,"value-id":15,"key":"string","value":"long","value-required":true}}
@@ -38,6 +38,8 @@ fn added_struct_inherits_child_defaults_by_id() -> Result<(), Box<dyn Error>> {
             .field("counts")
             .is_some_and(|v| !v.is_null() && v.as_map().is_empty())
     );
+    schema.fields[0].initial_default = Some(json!({"9": 13}));
+    assert!(schema.evolution(&session).is_err());
     Ok(())
 }
 

@@ -37,17 +37,15 @@ impl Field {
             {
                 Scalar::try_map(dtype, [])
             }
-            (DataType::Struct(children), DType::Struct(..)) => {
-                // An empty object inherits each child's initial default. Some writers also
-                // supply explicit field-ID keyed values, which must survive renames.
-                let mut values = value.as_object().ok_or_else(invalid)?.clone();
+            (DataType::Struct(children), DType::Struct(..))
+                if value.as_object().is_some_and(|object| object.is_empty()) =>
+            {
                 let fields: Vec<Field> = serde_json::from_value(self.field_type["fields"].clone())
                     .map_err(|_| invalid())?;
                 let mut defaults = Vec::with_capacity(fields.len());
                 for (child, arrow) in fields.iter().zip(children) {
-                    let value = values.remove(&child.id.to_string());
                     let dtype = session.arrow().from_arrow_field(arrow)?;
-                    let scalar = match value.as_ref().or(child.initial_default.as_ref()) {
+                    let scalar = match child.initial_default.as_ref() {
                         Some(value) if !value.is_null() => {
                             child.default_scalar(value, arrow, session)?
                         }
@@ -58,9 +56,6 @@ impl Field {
                         return Err(invalid());
                     }
                     defaults.push(scalar);
-                }
-                if !values.is_empty() {
-                    return Err(invalid());
                 }
                 Ok(Scalar::struct_(dtype, defaults))
             }
