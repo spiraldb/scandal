@@ -34,13 +34,24 @@ use crate::builder::read_footer;
 #[derive(Clone, Debug)]
 pub struct VortexFormat {
     session: VortexSession,
+    target_schema: Option<scandal::plan::SchemaEvolution>,
 }
 
 impl VortexFormat {
     /// A format that decodes with `session`'s encodings.
     #[must_use]
     pub const fn new(session: VortexSession) -> Self {
-        Self { session }
+        Self {
+            session,
+            target_schema: None,
+        }
+    }
+
+    /// Configures a target logical [`scandal::plan::SchemaEvolution`] for opened files.
+    #[must_use]
+    pub fn with_target_schema(mut self, schema: scandal::plan::SchemaEvolution) -> Self {
+        self.target_schema = Some(schema);
+        self
     }
 }
 
@@ -63,7 +74,10 @@ impl FileFormat for VortexFormat {
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         async move {
-            let file = VortexFileNode::open(object, self.session.clone(), io).await?;
+            let mut file = VortexFileNode::open(object, self.session.clone(), io).await?;
+            if let Some(schema) = &self.target_schema {
+                file = file.with_target_schema(schema.clone());
+            }
             Ok(Arc::new(file) as Arc<dyn LazyNode>)
         }
         .boxed()
@@ -80,6 +94,7 @@ pub struct VortexFileNode {
     zone_segments: Arc<FxHashMap<u32, BufferHandle>>,
     zone_stats: Arc<DecodedZoneStatsCache>,
     session: VortexSession,
+    target_schema: Option<scandal::plan::SchemaEvolution>,
 }
 
 impl fmt::Debug for VortexFileNode {
@@ -128,7 +143,15 @@ impl VortexFileNode {
             zone_segments: Arc::new(zone_segments),
             zone_stats: Arc::new(DecodedZoneStatsCache::new()),
             session,
+            target_schema: None,
         }
+    }
+
+    /// Configures a target logical [`scandal::plan::SchemaEvolution`] on this file.
+    #[must_use]
+    pub fn with_target_schema(mut self, schema: scandal::plan::SchemaEvolution) -> Self {
+        self.target_schema = Some(schema);
+        self
     }
 
     /// The file's footer.
@@ -160,7 +183,9 @@ impl LazyNode for VortexFileNode {
     }
 
     fn dtype(&self) -> &DType {
-        self.footer.layout().dtype()
+        self.target_schema
+            .as_ref()
+            .map_or_else(|| self.footer.layout().dtype(), |s| s.table_dtype())
     }
 
     fn row_domain(&self) -> scandal::RowDomain {
@@ -188,7 +213,7 @@ impl LazyNode for VortexFileNode {
         request: &AggRequest,
         max_summaries: usize,
     ) -> Option<Scalar> {
-        if max_summaries == 0 {
+        if self.target_schema.is_some() || max_summaries == 0 {
             return None;
         }
         self.exact_summary(request)
@@ -206,10 +231,16 @@ impl LazyNode for VortexFileNode {
     }
 
     fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
+        if self.target_schema.is_some() {
+            return None;
+        }
         self.exact_from_footer(request)
     }
 
     fn value_bound(&self, request: &ValueBound) -> Option<Scalar> {
+        if self.target_schema.is_some() {
+            return None;
+        }
         self.bound_from_footer(request)
     }
 
@@ -218,8 +249,22 @@ impl LazyNode for VortexFileNode {
         request: &'a ExpansionRequest,
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<scandal::plan::Plan>>> {
-        let planned = self.plan_for(request, io);
-        async move { Ok(planned.await?.into_plan(request)) }.boxed()
+        async move {
+            if let Some(evol) = &self.target_schema {
+                let mut scan_req = scandal::operator::scan::ScanRequest::new(
+                    None,
+                    scandal::plan::Emit::project_all(self.footer.layout().dtype()),
+                );
+                if let Some(deletes) = request.deletes() {
+                    scan_req = scan_req.with_deletes(Arc::clone(deletes));
+                }
+                let phys_req = scan_req.for_expansion(&self.session);
+                let plan = self.plan_for(&phys_req, io).await?.into_plan(&phys_req);
+                return evol.evolve_plan(plan, None);
+            }
+            Ok(self.plan_for(request, io).await?.into_plan(request))
+        }
+        .boxed()
     }
 }
 

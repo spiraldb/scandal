@@ -54,6 +54,7 @@ pub use chunk_deletes::ChunkDeletes;
 pub(crate) use combinators::SchemaProjection;
 pub use combinators::{
     CastLeaf, ConstantEvidenceSource, ConstantLeaf, FieldMapping, RemapFieldSource, RowIdLeaf,
+    SchemaEvolution, TargetField,
 };
 pub use demand::{PredicateId, SubtreeOutput, SubtreePredicate, SubtreeRestrictions};
 pub use domain::{RowDomain, RowSpan};
