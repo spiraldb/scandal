@@ -89,7 +89,10 @@ impl ReadyCompute {
                 )?;
                 match exact {
                     ExactFilterPlan::Fields(binding, requests)
-                        if can_chain && !binding.lists && requests.is_empty() =>
+                        if can_chain
+                            && !binding.lists
+                            && (requests.is_empty()
+                                || turn.buffers.prepare_reads(&requests).is_empty()) =>
                     {
                         turn.filter_step(cursor, binding, None, exec_ctx)?
                     }

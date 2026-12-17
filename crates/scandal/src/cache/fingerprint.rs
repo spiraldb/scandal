@@ -320,9 +320,6 @@ fn collect_boolean_op_leaves<'a>(
 }
 
 fn digest_bound_expr(expr: &BoundExpression) -> Option<[u8; 32]> {
-    if DynamicExprUpdates::new(expr).is_some() {
-        return None;
-    }
     let mut h = Hasher::new();
     h.update(FP_DOMAIN_VERSION);
     h.update(b":bound_expr:");
@@ -360,6 +357,7 @@ fn hash_bound_expr(h: &mut Hasher, expr: &BoundExpression) -> bool {
             leaf_digests.push(*sub.finalize().as_bytes());
         }
         leaf_digests.sort_unstable();
+        leaf_digests.dedup();
         h.update(&[2u8]);
         h.update(&[match op {
             BooleanOperator::And => 1u8,

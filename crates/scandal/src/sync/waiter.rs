@@ -38,6 +38,7 @@ struct WakerSlot {
 struct WakerSlab {
     slots: Vec<WakerSlot>,
     free: Vec<usize>,
+    oldest: Option<usize>,
     newest: Option<usize>,
     live_len: usize,
 }
@@ -51,6 +52,8 @@ impl WakerSlab {
         let older = self.newest.replace(idx);
         if let Some(old) = older {
             self.slots[old].newer = Some(idx);
+        } else {
+            self.oldest = Some(idx);
         }
         self.live_len += 1;
         let slot = &mut self.slots[idx];
@@ -70,6 +73,8 @@ impl WakerSlab {
         let (older, newer) = (slot.older, slot.newer);
         if let Some(prev) = older {
             self.slots[prev].newer = newer;
+        } else {
+            self.oldest = newer;
         }
         if let Some(next) = newer {
             self.slots[next].older = older;
@@ -86,7 +91,7 @@ impl WakerSlab {
     }
 
     fn pop_one(&mut self) -> Option<Waker> {
-        let idx = self.newest?;
+        let idx = self.oldest?;
         self.remove(idx, self.slots[idx].generation)
     }
 }
@@ -195,9 +200,11 @@ impl WaitQueue {
     /// without touching `wakers.lock()`! Store-load `SeqCst` ordering against `Waiter::register_scoped`
     /// guarantees zero lost wakeups.
     pub fn notify_all(&self) -> u64 {
-        let prev = self.inner.epoch.fetch_add(1, Ordering::AcqRel);
-        let next_epoch = prev.wrapping_add(1);
-        fence(Ordering::SeqCst);
+        let next_epoch = self
+            .inner
+            .epoch
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
         if self.inner.waiters_len.load(Ordering::Acquire) == 0 {
             return next_epoch;
         }
@@ -218,20 +225,22 @@ impl WaitQueue {
     /// callback panics it may never schedule its task. Wake the remaining
     /// snapshot before propagating the panic, without retrying indefinitely.
     pub fn notify_one(&self) -> u64 {
-        // Select from registrations preceding this epoch. A new registration
-        // must not consume a notification owed to a previously parked task.
-        let (one, next_epoch) = {
+        let next_epoch = self
+            .inner
+            .epoch
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        if self.inner.waiters_len.load(Ordering::Acquire) == 0 {
+            return next_epoch;
+        }
+
+        let one = {
             let mut guard = self.inner.lock_wakers();
-            let next = self
-                .inner
-                .epoch
-                .fetch_add(1, Ordering::AcqRel)
-                .wrapping_add(1);
             let popped = guard.pop_one();
             self.inner
                 .waiters_len
                 .store(guard.live_len, Ordering::Release);
-            (popped, next)
+            popped
         };
         if let Some(waker) = one {
             let _callbacks = CallbackPanicGuard::enter();

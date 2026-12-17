@@ -65,7 +65,7 @@ struct FlightShard<K, V> {
 /// leadership (when followers remain) or evict the dead slot (when zero followers remain) —
 /// never hanging any worker (`R1`, `S0`).
 pub struct FlightTable<K, V> {
-    shards: Arc<Vec<Arc<FlightShard<K, V>>>>,
+    shards: Arc<[Arc<FlightShard<K, V>>]>,
 }
 
 impl<K: fmt::Debug, V> fmt::Debug for FlightTable<K, V> {
@@ -122,7 +122,7 @@ where
     /// Creates an empty `FlightTable`.
     #[must_use]
     pub fn new() -> Self {
-        let shards: Vec<Arc<FlightShard<K, V>>> = (0..FLIGHT_SHARDS)
+        let shards: Arc<[Arc<FlightShard<K, V>>]> = (0..FLIGHT_SHARDS)
             .map(|_| {
                 Arc::new(FlightShard {
                     #[cfg(all(loom, feature = "loom"))]
@@ -136,9 +136,7 @@ where
                 })
             })
             .collect();
-        Self {
-            shards: Arc::new(shards),
-        }
+        Self { shards }
     }
 
     #[inline]
@@ -248,13 +246,11 @@ where
         let mut map_guard = Self::lock_map(&shard.map);
         let slot = map_guard.entries.get(key)?;
         let state = Self::lock_slot(&slot.state);
-        if matches!(&*state, FlightState::Ready(_)) {
+        if let FlightState::Ready(val) = &*state {
+            let val = val.clone();
             drop(state);
-            let removed = map_guard.entries.remove(key)?;
-            let final_state = Self::lock_slot(&removed.state);
-            if let FlightState::Ready(val) = &*final_state {
-                return Some(val.clone());
-            }
+            let _ = map_guard.entries.remove(key);
+            return Some(val);
         }
         None
     }
@@ -332,11 +328,20 @@ impl<K: Eq + Hash + Clone, V: Clone> FlightLeader<K, V> {
     /// Completes the flight with `Ok(value)` (caching `Ready` in the table) or `Err(err)`
     /// (broadcasting the shared error to current followers and removing the failed entry from the map),
     /// waking all followers outside locks.
-    pub fn complete(mut self, result: SharedVortexResult<V>) {
+    pub fn complete(self, result: SharedVortexResult<V>) {
+        self.complete_inner(result, false);
+    }
+
+    /// Completes the flight and removes the entry from the table in a single critical section,
+    /// so transient flights never leave `Ready` entries behind.
+    pub fn complete_transient(self, result: SharedVortexResult<V>) {
+        self.complete_inner(result, true);
+    }
+
+    fn complete_inner(mut self, result: SharedVortexResult<V>, remove_on_ok: bool) {
         self.resolved = true;
         let queue_to_wake = {
-            let mut map_guard = result
-                .is_err()
+            let mut map_guard = (result.is_err() || remove_on_ok)
                 .then(|| FlightTable::<K, V>::lock_map(&self.shard.map));
             let mut state = FlightTable::<K, V>::lock_slot(&self.slot.state);
             let prev_queue = match &*state {
@@ -351,6 +356,12 @@ impl<K: Eq + Hash + Clone, V: Clone> FlightLeader<K, V> {
                     #[cfg(not(all(loom, feature = "loom")))]
                     {
                         let _ = self.slot.ready.set(val.clone());
+                    }
+                    if let Some(map_guard) = &mut map_guard
+                        && let Some(current) = map_guard.entries.get(&self.slot.key)
+                        && Arc::ptr_eq(current, &self.slot)
+                    {
+                        map_guard.entries.remove(&self.slot.key);
                     }
                     *state = FlightState::Ready(val);
                 }

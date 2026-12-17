@@ -28,6 +28,12 @@ pub fn eval_codes_mask(
     if matches!(val_mask, Mask::AllFalse(_)) {
         return Ok(Mask::new_false(len));
     }
+    if let Mask::AllTrue(n) = val_mask
+        && let vortex_array::dtype::DType::Primitive(ptype, _) = codes.dtype()
+        && ((*n >= 256 && *ptype == PType::U8) || (*n >= 65_536 && *ptype == PType::U16))
+    {
+        return codes.validity()?.execute_mask(len, exec_ctx);
+    }
 
     let prim_owned;
     let prim = match codes.as_opt::<Primitive>() {
@@ -149,6 +155,11 @@ fn eval_unsigned_codes<T: Copy>(
         }
         gather(codes, &mut words, to_idx, |i| {
             lut.get(i).copied().unwrap_or(false)
+        });
+    } else if val_bits.offset() == 0 {
+        let bytes = val_bits.inner().as_slice();
+        gather(codes, &mut words, to_idx, |i| {
+            i < val_len && bytes.get(i >> 3).is_some_and(|&b| (b >> (i & 7)) & 1 != 0)
         });
     } else {
         gather(codes, &mut words, to_idx, |i| {

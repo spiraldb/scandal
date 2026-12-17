@@ -123,10 +123,11 @@ pub fn encode_row_set(rows: &RowSet) -> VortexResult<ByteBuffer> {
         return Ok(buf.freeze());
     }
 
-    if let RowSetRepr::Roaring(tree) = rows.repr() {
-        return encode_roaring(tree);
-    }
-    let runs = rows.to_runs_vec();
+    let runs: std::borrow::Cow<'_, [std::ops::Range<u64>]> = match rows.repr() {
+        RowSetRepr::Roaring(tree) => return encode_roaring(tree),
+        RowSetRepr::Runs { runs, .. } => std::borrow::Cow::Borrowed(runs),
+        RowSetRepr::Indices(_) => std::borrow::Cow::Owned(rows.to_runs_vec()),
+    };
     if runs.is_empty() {
         let mut buf = ByteBufferMut::with_capacity(7);
         write_header(&mut buf, KIND_ROW_SET);

@@ -534,9 +534,16 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
     /// sizes use [Self::new_for_block_size] for parallel admission.
     #[must_use]
     pub fn new(data_cap_bytes: usize, pinned_cap_bytes: usize) -> Self {
-        // Variable-size entries can consume an entire tier. A single
-        // shard is the only safe default without a known size bound.
-        Self::with_shards(data_cap_bytes, pinned_cap_bytes, 1, 4_096)
+        const MIN_SHARD_FLOOR: usize = 4 * 1024 * 1024;
+        let min_non_zero = match (data_cap_bytes, pinned_cap_bytes) {
+            (0, 0) => 0,
+            (0, p) => p,
+            (d, 0) => d,
+            (d, p) => d.min(p),
+        };
+        let count = (min_non_zero / MIN_SHARD_FLOOR).clamp(1, 64);
+        let shards_pow2 = 1 << count.ilog2();
+        Self::with_shards(data_cap_bytes, pinned_cap_bytes, shards_pow2, 4_096)
     }
 
     /// Creates an `S3FifoCache` sized for fixed-size blocks (`block_size_bytes`, e.g. `256 KiB`),
@@ -716,6 +723,12 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
         }
         if self.shard_mask == 0 {
             self.insert_in_shard(0, items);
+            return;
+        }
+        if items.len() < self.shards.len() {
+            for (key, value, weight, tier) in items {
+                self.insert_with_tier(key, value, weight, tier);
+            }
             return;
         }
         let mut buckets: Vec<Vec<_>> = (0..self.shards.len()).map(|_| Vec::new()).collect();

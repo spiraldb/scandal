@@ -771,10 +771,21 @@ impl CompressedProbe {
         let extra = usize::from(has_null_key && order.null_eq && !null_range.is_empty());
         let mut runs: Vec<Range<u64>> = Vec::with_capacity(keys.len() + extra);
 
-        if has_null_key && order.null_eq && !null_range.is_empty() {
+        if has_null_key
+            && order.null_eq
+            && !null_range.is_empty()
+            && order.nulls == NullsOrder::First
+        {
             runs.push(null_range.start as u64..null_range.end as u64);
         }
         if valid_range.is_empty() || keys.is_empty() {
+            if has_null_key
+                && order.null_eq
+                && !null_range.is_empty()
+                && order.nulls == NullsOrder::Last
+            {
+                runs.push(null_range.start as u64..null_range.end as u64);
+            }
             return RowSet::from_ranges(runs);
         }
 
@@ -794,6 +805,13 @@ impl CompressedProbe {
                 runs.push(lo as u64..hi as u64);
                 cursor = hi;
             }
+        }
+        if has_null_key
+            && order.null_eq
+            && !null_range.is_empty()
+            && order.nulls == NullsOrder::Last
+        {
+            runs.push(null_range.start as u64..null_range.end as u64);
         }
         RowSet::from_ranges(runs)
     }
@@ -1042,15 +1060,28 @@ impl CompressedProbe {
             }
         };
 
+        let null_span = if has_null_key && order.null_eq && null_runs > 0 {
+            let null_run_range = match order.nulls {
+                NullsOrder::First => 0..null_runs,
+                NullsOrder::Last => (num_runs - null_runs)..num_runs,
+            };
+            Some(run_span(null_run_range.start).start..run_span(null_run_range.end - 1).end)
+        } else {
+            None
+        };
+
         let mut out_runs: Vec<Range<u64>> = Vec::with_capacity(keys.len() + 1);
-        if has_null_key && order.null_eq {
-            for r_idx in 0..num_runs {
-                if !is_valid(r_idx) {
-                    out_runs.push(run_span(r_idx));
-                }
-            }
+        if order.nulls == NullsOrder::First
+            && let Some(span) = &null_span
+        {
+            out_runs.push(span.clone());
         }
         if valid_run_range.is_empty() || keys.is_empty() {
+            if order.nulls == NullsOrder::Last
+                && let Some(span) = null_span
+            {
+                out_runs.push(span);
+            }
             return RowSet::from_ranges(out_runs);
         }
 
@@ -1074,6 +1105,11 @@ impl CompressedProbe {
             }
         }
 
+        if order.nulls == NullsOrder::Last
+            && let Some(span) = null_span
+        {
+            out_runs.push(span);
+        }
         RowSet::from_ranges(out_runs)
     }
 

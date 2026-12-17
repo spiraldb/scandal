@@ -171,7 +171,7 @@ impl CoalesceConfig {
 struct Sweep<F, E> {
     config: CoalesceConfig,
     committed: Span,
-    pending: Vec<Member>,
+    pending: smallvec::SmallVec<[Member; 8]>,
     eligible: F,
     emit: E,
 }

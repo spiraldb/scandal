@@ -402,11 +402,7 @@ impl IoScheduler {
                     self.budget(),
                 );
 
-                let keys: SmallVec<[DemandKey; 1]> = match exact {
-                    Some(key) => smallvec![key],
-                    None => stripe_demand.entries.keys().copied().collect(),
-                };
-                for key in keys {
+                if let Some(key) = exact {
                     let (changed, lost_consumers) = Self::withdraw(
                         &mut stripe_demand,
                         key,
@@ -415,6 +411,19 @@ impl IoScheduler {
                     );
                     notifications.orphaned |= lost_consumers;
                     notifications.driver_changed |= changed;
+                } else {
+                    let keys: SmallVec<[DemandKey; 8]> =
+                        stripe_demand.entries.keys().copied().collect();
+                    for key in keys {
+                        let (changed, lost_consumers) = Self::withdraw(
+                            &mut stripe_demand,
+                            key,
+                            &mut notifications.deferred,
+                            |entry| entry.remove_scope(scope_id, &mut notifications.cancelled),
+                        );
+                        notifications.orphaned |= lost_consumers;
+                        notifications.driver_changed |= changed;
+                    }
                 }
                 self.reconcile(&shard, index, &mut stripe_demand);
                 notifications.driver_changed |= self.withdraw_slabs(

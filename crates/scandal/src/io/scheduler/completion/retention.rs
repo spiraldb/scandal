@@ -406,6 +406,13 @@ impl Retention {
                     slabs.push_front(old);
                 }
             }
+            const MAX_METERED_GAP_SLABS: usize = 64;
+            while slabs.len() >= MAX_METERED_GAP_SLABS {
+                if let Some(old) = slabs.pop_front() {
+                    released += old.buffer.len();
+                    superseded.slab(old);
+                }
+            }
         }
         stripe_demand.retained -= released;
         stripe_demand.retained += slab.buffer.len();
