@@ -1157,7 +1157,7 @@ struct BoundaryPageCacheInner {
 /// `Arc<ParquetRowGroupShared>` drops.
 #[derive(Default)]
 pub struct SharedBoundaryPageCache {
-    inner: parking_lot::RwLock<BoundaryPageCacheInner>,
+    inner: RwLock<BoundaryPageCacheInner>,
 }
 
 impl std::fmt::Debug for SharedBoundaryPageCache {

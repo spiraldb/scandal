@@ -17,6 +17,7 @@ use parquet::arrow::arrow_reader::{ParquetRecordBatchReaderBuilder, RowSelection
 use parquet::basic::{Compression, Encoding, Type as PhysicalType, ZstdLevel};
 use parquet::column::page::{CompressedPage, Page, PageWriter};
 use parquet::file::metadata::{ColumnChunkMetaData, PageIndexPolicy, ParquetMetaDataReader};
+use parquet::file::page_index::offset_index::PageLocation;
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 use parquet::file::statistics::Statistics;
 use parquet::file::writer::{SerializedPageWriter, TrackedWrite};
@@ -1635,7 +1636,6 @@ fn legacy_levels_are_msb_first_and_ignore_tail_padding() -> VortexResult<()> {
 
 #[test]
 fn offset_index_rejects_duplicate_first_row_index() {
-    use parquet::file::page_index::offset_index::PageLocation;
     let locs = vec![
         PageLocation {
             offset: 100,
