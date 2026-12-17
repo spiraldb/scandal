@@ -69,7 +69,7 @@ impl ReadyCompute {
             .expansion_permit
             .clone();
 
-        let turn = MorselComputeContext {
+        let mut turn = MorselComputeContext {
             snapshot,
             execution,
             buffers,

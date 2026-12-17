@@ -150,7 +150,7 @@ pub fn encode_row_set(rows: &RowSet) -> VortexResult<ByteBuffer> {
         write_header(&mut buf, KIND_ROW_SET);
         buf.push(ROW_SET_TAG_RUNS);
         buf.extend_from_slice(&count_u32.to_le_bytes());
-        for r in &runs {
+        for r in runs.iter() {
             buf.extend_from_slice(&r.start.to_le_bytes());
             buf.extend_from_slice(&r.end.to_le_bytes());
         }
@@ -158,7 +158,7 @@ pub fn encode_row_set(rows: &RowSet) -> VortexResult<ByteBuffer> {
     }
 
     let mut treemap = RoaringTreemap::new();
-    for r in runs {
+    for r in runs.iter().cloned() {
         treemap.insert_range(r);
     }
     encode_roaring(&treemap)

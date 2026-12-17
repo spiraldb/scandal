@@ -1047,7 +1047,6 @@ impl CompressedProbe {
             let start = if r_idx == 0 { 0 } else { run_ends[r_idx - 1] };
             start..run_ends[r_idx]
         };
-        let is_valid = |r_idx: usize| -> bool { valid_runs.is_none_or(|m| m.value(r_idx)) };
 
         // Partition runs into null runs vs valid runs according to `order.nulls`.
         let null_runs = valid_runs.map_or(0, Mask::false_count);
