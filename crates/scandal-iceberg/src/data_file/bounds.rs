@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use scandal::compile::ZoneStats;
-use scandal::compile::evidence::ZoneFacts;
+use scandal::compile::evidence::{ProofColumn, ZoneFacts};
 use scandal::format::ZoneInputs;
 use scandal::plan::{AggRequest, BoundFieldExt, FieldOrdinal, IoContext, ValueBound, ZoneBounds};
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -80,15 +80,12 @@ impl ZoneInputs for ManifestBounds {
         stats: &ZoneStats,
         _demand: &scandal::format::ZoneDemand<'_>,
         _io: &mut IoContext<'_>,
-    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+    ) -> VortexResult<Option<ProofColumn>> {
         let bounds = ZoneBounds::Fixed {
             rows_per_zone: self.row_count.max(1),
             row_count: self.row_count,
         };
-        Ok(Some(Arc::new(ZoneFacts::column(
-            bounds,
-            input.clone(),
-            vec![Some(stats.clone())],
-        )?)))
+        let facts = ZoneFacts::column(bounds, input.clone(), vec![Some(stats.clone())])?;
+        Ok(Some(ProofColumn::Facts(Arc::new(facts))))
     }
 }

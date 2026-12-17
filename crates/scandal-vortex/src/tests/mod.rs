@@ -835,6 +835,7 @@ fn file_pruner_attributes_satisfaction_only_on_live_rows() -> VortexResult<()> {
             // and prebuilt columns but no scalar facts or raw buffers.
             for (id, _) in preloaded.drain() {
                 if let Some(table) = decoded.table(obj_id, id) {
+                    assert!(table.stats.get().is_none(), "opening unpacked scalar facts");
                     tables.insert(
                         obj_id,
                         id,
@@ -935,6 +936,11 @@ fn file_pruner_attributes_satisfaction_only_on_live_rows() -> VortexResult<()> {
         let map = k.slot(1)?.expect("k zone map");
         let id = *map.segment_ids()[0];
         let table = decoded.table(obj_id, id).expect("k stats");
+        let cached = tables.table(obj_id, id).expect("cached k stats");
+        assert!(
+            cached.stats.get().is_none(),
+            "cache hit unpacked scalar facts"
+        );
         first.insert(
             obj_id,
             id,

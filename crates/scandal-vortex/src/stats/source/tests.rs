@@ -201,6 +201,67 @@ fn with_functions(
 }
 
 #[test]
+fn clipped_resident_table_binds_bounds_before_projecting_counts() -> VortexResult<()> {
+    let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
+    let counts = AggRequest::root(dtype, NullCount.bind(EmptyOptions));
+    let minima = PrimitiveArray::from_iter([0_i64, 4, 8, 12]).into_array();
+    let maxima =
+        PrimitiveArray::from_option_iter([Some(3_i64), Some(7), None, Some(15)]).into_array();
+    let nulls = PrimitiveArray::from_iter([0_u64, 1, 2, 1]).into_array();
+    let raw = StructArray::from_fields(&[
+        (Stat::Min.name(), minima),
+        (Stat::Max.name(), maxima),
+        (Stat::NullCount.name(), nulls),
+    ])?;
+    let source = with_functions(
+        raw,
+        &counts,
+        5..15,
+        Arc::from([
+            Stat::Min.aggregate_fn().unwrap(),
+            Stat::Max.aggregate_fn().unwrap(),
+            counts.func().clone(),
+        ]),
+    );
+    let table = source
+        .resident_zone_table(counts.input().unwrap())?
+        .unwrap();
+    let mut ctx = source.session.create_execution_ctx();
+    for (stat, expected) in [
+        (Stat::Min, [Some(4_i64), Some(8), Some(12)]),
+        (Stat::Max, [Some(7), None, Some(15)]),
+    ] {
+        let column = table
+            .proof_column(&stat.aggregate_fn().unwrap(), &mut ctx)?
+            .unwrap();
+        assert_eq!(column.len(), expected.len());
+        for (zone, bound) in expected.into_iter().enumerate() {
+            let value = column.execute_scalar(zone, &mut ctx)?;
+            match bound {
+                Some(bound) => assert_eq!(i64::try_from(&value)?, bound),
+                None => assert!(value.is_null()),
+            }
+        }
+    }
+    assert!(table.proof_column(counts.func(), &mut ctx)?.is_none());
+    let decoded = source
+        .shared_state
+        .decoded_zone_stats()
+        .table(ObjectId(0), 0)
+        .unwrap();
+    assert!(decoded.stats.get().is_none());
+
+    // Only the middle zone is wholly inside the window.
+    let projected = table.stats(&mut ctx)?;
+    let nulls: Vec<_> = projected
+        .iter()
+        .map(|zone| zone.as_ref().unwrap().null_count)
+        .collect();
+    assert_eq!(nulls, [None, Some(2), None]);
+    Ok(())
+}
+
+#[test]
 fn clipped_counts_use_identical_coordinates_for_proofs_ranking_and_partials() -> VortexResult<()> {
     let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
     let counts = AggRequest::root(dtype, NullCount.bind(EmptyOptions));

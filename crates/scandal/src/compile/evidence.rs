@@ -5,7 +5,7 @@ mod facts;
 mod membership;
 mod resident;
 pub use membership::IntegerMembership;
-pub use resident::ResidentProof;
+pub use resident::{ProofColumn, ResidentProof, ZoneTable};
 
 pub(crate) use batch::ProofBatch;
 
@@ -302,6 +302,25 @@ pub struct CompiledProof {
 }
 
 impl CompiledProof {
+    fn evaluate_bound(
+        &self,
+        bounds: &ZoneBounds,
+        mut bind: impl FnMut(&CompiledStatSlot, &mut ExecutionCtx) -> VortexResult<Option<ArrayRef>>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Mask> {
+        let nzones = bounds.len();
+        if nzones == 0 {
+            return Ok(Mask::new_false(0));
+        }
+
+        let mut fields = Vec::with_capacity(self.stat_slots.len());
+        for slot in self.stat_slots.iter() {
+            let column = bind(slot, ctx)?;
+            fields.push(slot.column(column, nzones));
+        }
+        self.apply(fields, bounds, &mut None, ctx)
+    }
+
     /// Pre-compiles a `falsify` or `satisfy` proof expression once so per-zone
     /// evaluation avoids AST walks, `FxHashMap`s, `format!`s, and `bind_stats` rewrites.
     pub fn compile(proof: BoundExpression) -> VortexResult<Self> {
@@ -466,17 +485,11 @@ impl EvidenceEvaluator {
     where
         F: FnMut(&BoundExpression, &AggregateFnRef, &DType) -> VortexResult<Option<ArrayRef>>,
     {
-        let nzones = bounds.len();
-        if nzones == 0 {
-            return Ok(Mask::new_false(0));
-        }
-
-        let mut fields = Vec::with_capacity(proof.stat_slots.len());
-        for slot in proof.stat_slots.iter() {
-            let column = bind_stat(&slot.input, &slot.agg, &slot.stat_dtype)?;
-            fields.push(slot.column(column, nzones));
-        }
-        proof.apply(fields, bounds, &mut None, ctx)
+        proof.evaluate_bound(
+            bounds,
+            |slot, _| bind_stat(&slot.input, &slot.agg, &slot.stat_dtype),
+            ctx,
+        )
     }
 
     /// Polls [`Self::eval_compiled_proof`] synchronously once (`0` I/O wait), returning `Some(res)`

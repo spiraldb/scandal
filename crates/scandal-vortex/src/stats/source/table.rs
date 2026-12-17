@@ -13,14 +13,63 @@ use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
 use vortex_layout::layouts::flat::Flat;
 
-use scandal::compile::evidence::ZoneFacts;
+use scandal::compile::ZoneStats;
+use scandal::compile::evidence::{ZoneFacts, ZoneTable};
 use scandal::io::{ByteRead, FormatBatch, ReadTarget};
 use scandal::plan::{EvidenceCost, IoContext};
+use vortex_array::ArrayRef;
 use vortex_array::{ExecutionCtx, dtype::DType};
+use vortex_session::VortexSession;
 
 use super::VortexZoneSource;
 
 use crate::stats::{await_zone_read_batch, decode_flat_stats_handle, stage_zone_read_batch};
+
+impl ZoneTable for DecodedTable {
+    fn zones(&self) -> usize {
+        self.raw.len()
+    }
+
+    fn stats(&self, ctx: &mut ExecutionCtx) -> VortexResult<Arc<[Option<ZoneStats>]>> {
+        self.stats(ctx)
+    }
+
+    fn proof_column(
+        &self,
+        agg: &AggregateFnRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        self.columns.proof_column(agg, ctx)
+    }
+}
+
+/// A resident proof uses only the physical ordinals of this split. Keep
+/// scalar materialization lazy even when many workers open the same table.
+pub(super) struct WindowTable {
+    pub(super) table: Arc<DecodedTable>,
+    pub(super) window: super::ZoneWindow,
+    pub(super) session: VortexSession,
+}
+
+impl ZoneTable for WindowTable {
+    fn zones(&self) -> usize {
+        self.window.ordinals.len()
+    }
+
+    fn stats(&self, _: &mut ExecutionCtx) -> VortexResult<Arc<[Option<ZoneStats>]>> {
+        let stats = self.table.stats(&mut self.session.create_execution_ctx())?;
+        Ok(self.window.projected_stats(&stats).into())
+    }
+
+    fn proof_column(
+        &self,
+        agg: &AggregateFnRef,
+        _: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        self.window
+            .proof_column(&self.table, agg, &mut self.session.create_execution_ctx())
+    }
+}
 
 pub(super) enum TableInput {
     Absent,

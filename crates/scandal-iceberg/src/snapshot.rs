@@ -15,7 +15,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use scandal::cache::PlanCacheIdentity;
 use scandal::compile::ZoneStats;
-use scandal::compile::evidence::ZoneFacts;
+use scandal::compile::evidence::{ProofColumn, ZoneFacts};
 use scandal::format::{ExpansionRequest, OpeningEvidence, PlanPart, ZoneInputs};
 use scandal::io::ObjectIdentity;
 use scandal::plan::{
@@ -388,7 +388,7 @@ impl ZoneInputs for IcebergSnapshotNode {
         _: &(),
         _demand: &scandal::format::ZoneDemand<'_>,
         io: &mut IoContext<'_>,
-    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+    ) -> VortexResult<Option<ProofColumn>> {
         let entries = Arc::clone(&self.files);
         let input = input.clone();
         io.compute(move |_| {
@@ -422,7 +422,8 @@ impl ZoneInputs for IcebergSnapshotNode {
                 })
                 .collect::<Vec<_>>();
             let bounds = ZoneBounds::Ragged(ranges.into());
-            Ok(Some(Arc::new(ZoneFacts::column(bounds, input, zones)?)))
+            let facts = ZoneFacts::column(bounds, input, zones)?;
+            Ok(Some(ProofColumn::Facts(Arc::new(facts))))
         })
         .await
     }
