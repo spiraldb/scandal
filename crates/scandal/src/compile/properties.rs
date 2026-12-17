@@ -193,3 +193,45 @@ fn sparse_membership_proofs_match_closed_intervals() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn runtime_membership_rejects_only_proven_misses() -> VortexResult<()> {
+    let session = EvidenceEvaluator::default_session();
+    let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
+    let input = root().bind(&dtype)?;
+    let zone = |lo: i64, hi: i64| {
+        Some(ZoneStats {
+            min: Some(Scalar::from(lo)),
+            max: Some(Scalar::from(hi)),
+            null_count: None,
+            nan_count: None,
+            is_exact: true,
+        })
+    };
+    let zones = [zone(-8, -5), zone(-2, 2), zone(3, 7), zone(9, 6), None];
+    let bounds = ZoneBounds::Fixed {
+        rows_per_zone: 2,
+        row_count: 2 * zones.len() as u64,
+    };
+    let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+    for (key, expected) in [
+        (-5, [false, true, true, false, false]),
+        (0, [true, false, true, false, false]),
+        (3, [true, true, false, false, false]),
+    ] {
+        let proof =
+            EvidenceEvaluator::falsify_integer_membership(&input, session, move |lo, hi| {
+                assert!(lo <= hi);
+                (lo..=hi).contains(&key)
+            })?
+            .expect("integer range proof");
+        let mask = EvidenceEvaluator::eval_compiled_proof_in_memory(
+            &CompiledProof::compile(proof)?,
+            &bounds,
+            |_, agg, dt| ZoneStats::bind_stat_array(&zones, &bounds, &dtype, agg, dt),
+            &mut ctx,
+        )?;
+        assert_eq!(std::array::from_fn(|i| mask.value(i)), expected);
+    }
+    Ok(())
+}

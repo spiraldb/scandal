@@ -1,6 +1,7 @@
-//! Falsify integer membership inside gaps between literal keys.
+//! Shared zone proof for integer lists and runtime membership filters.
 
 use std::fmt::{self, Display, Formatter};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use vortex_array::arrays::{BoolArray, PrimitiveArray};
@@ -21,6 +22,7 @@ use vortex_functions::list_contains::{InList, ListContains, PreparedSet, Prepare
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
+use super::EvidenceEvaluator;
 use crate::kernel::integer::misses_interval;
 
 pub(super) fn register(session: &VortexSession) {
@@ -90,7 +92,7 @@ impl StatsRewriteRule for Membership {
         keys.dedup();
         let options = IntegerSet {
             ptype: *ptype,
-            keys: keys.into(),
+            keys: Keys::Literal(keys.into()),
         };
         MissesSet.try_new_bound_expr(options, [lo, hi]).map(Some)
     }
@@ -99,12 +101,73 @@ impl StatsRewriteRule for Membership {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct IntegerSet {
     ptype: PType,
-    keys: Arc<[i128]>,
+    keys: Keys,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Keys {
+    Literal(Arc<[i128]>),
+    Runtime(RuntimeSet),
+}
+
+// Clones share one immutable snapshot. Different snapshots must never
+// reuse a cached proof, even when the two sets have the same extrema.
+#[derive(Clone)]
+struct RuntimeSet(Arc<dyn Fn(i128, i128) -> bool + Send + Sync>);
+
+impl PartialEq for RuntimeSet {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for RuntimeSet {}
+
+impl Hash for RuntimeSet {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).cast::<()>().hash(state);
+    }
+}
+
+impl fmt::Debug for RuntimeSet {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("runtime membership")
+    }
+}
+
+impl EvidenceEvaluator {
+    /// Build a Vortex falsification proof for a positive integer membership filter.
+    /// The callback receives inclusive, ordered, non-null bounds widened without
+    /// loss. Return false only if no key can match. Capture an immutable snapshot
+    /// and perform no I/O. A possible match still needs the original row filter.
+    pub fn falsify_integer_membership(
+        input: &BoundExpression,
+        session: &VortexSession,
+        may_contain: impl Fn(i128, i128) -> bool + Send + Sync + 'static,
+    ) -> VortexResult<Option<BoundExpression>> {
+        let DType::Primitive(ptype, _) = input.dtype() else {
+            return Ok(None);
+        };
+        if !ptype.is_int() {
+            return Ok(None);
+        }
+        let Some((lo, hi)) = min(input, session).zip(max(input, session)) else {
+            return Ok(None);
+        };
+        let options = IntegerSet {
+            ptype: *ptype,
+            keys: Keys::Runtime(RuntimeSet(Arc::new(may_contain))),
+        };
+        MissesSet.try_new_bound_expr(options, [lo, hi]).map(Some)
+    }
 }
 
 impl Display for IntegerSet {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {:?} keys", self.keys.len(), self.ptype)
+        match &self.keys {
+            Keys::Literal(keys) => write!(f, "{} {:?} keys", keys.len(), self.ptype),
+            Keys::Runtime(_) => write!(f, "{:?} runtime keys", self.ptype),
+        }
     }
 }
 
@@ -153,9 +216,14 @@ impl ScalarFnVTable for MissesSet {
             let lo = lo.as_slice::<T>();
             let hi = hi.as_slice::<T>();
             Ok(BoolArray::from_iter((0..args.row_count()).map(|i| {
-                lo_valid.value(i)
-                    && hi_valid.value(i)
-                    && misses_interval(&options.keys, i128::from(lo[i]), i128::from(hi[i]))
+                if !lo_valid.value(i) || !hi_valid.value(i) || lo[i] > hi[i] {
+                    return false;
+                }
+                let (min, max) = (i128::from(lo[i]), i128::from(hi[i]));
+                match &options.keys {
+                    Keys::Literal(keys) => misses_interval(keys, min, max),
+                    Keys::Runtime(set) => !(set.0)(min, max),
+                }
             }))
             .into_array())
         })

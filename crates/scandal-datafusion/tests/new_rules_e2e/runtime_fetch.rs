@@ -143,9 +143,9 @@ async fn sparse_hash_lookup_prunes_interior_zones() -> Result<(), Box<dyn Error>
     let ctx = configured_ctx(config);
     let dir = TempDir::new()?;
     let path = dir.path().join("sorted.parquet");
-    let end = i64::try_from(GROUP_ROWS * GROUPS)?;
+    let end = i64::try_from(GROUP_ROWS * GROUPS)? / 2;
     let batch = |keys: Int64Array| RecordBatch::try_from_iter([("k", Arc::new(keys) as ArrayRef)]);
-    let probe = batch(Int64Array::from_iter_values(0..end))?;
+    let probe = batch(Int64Array::from_iter_values(-end..end))?;
     // No Parquet Bloom filters. The build bounds span every probe row group.
     fs::write(&path, write_parquet_bytes(&probe, GROUP_ROWS, &[])?)?;
     let provider = ScandalTableProvider::try_from_local_path(
@@ -155,7 +155,7 @@ async fn sparse_hash_lookup_prunes_interior_zones() -> Result<(), Box<dyn Error>
     )
     .await?;
     ctx.register_table("probe", Arc::new(provider))?;
-    let keys = vec![0, 1, end - 2, end - 1];
+    let keys = vec![-end, 1 - end, end - 2, end - 1];
     ctx.register_batch("needles", batch(Int64Array::from(keys.clone()))?)?;
     let plan = ctx
         .sql("SELECT p.k FROM needles n JOIN probe p ON n.k = p.k ORDER BY p.k")
