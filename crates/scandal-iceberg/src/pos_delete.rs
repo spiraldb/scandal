@@ -228,4 +228,12 @@ impl V3DefaultMasker {
         let validity = Validity::from_iter(parent_validity.iter().copied());
         Ok(MaskedArray::try_new(values, validity, ctx)?.into_array())
     }
+
+    /// Materializes `initial_default` for `parent_validity.len()` rows, masked by `parent_validity`.
+    pub fn materialize_default(
+        initial_default: &Scalar,
+        parent_validity: &[bool],
+    ) -> VortexResult<ArrayRef> {
+        scandal::plan::SchemaEvolution::mask_default_for_parent(initial_default, parent_validity)
+    }
 }

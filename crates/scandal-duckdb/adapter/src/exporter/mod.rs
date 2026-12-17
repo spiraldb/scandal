@@ -16,6 +16,7 @@ mod list_view;
 mod primitive;
 mod rle;
 mod run_end;
+mod selection;
 mod sequence;
 mod spatial;
 mod struct_;
@@ -26,6 +27,7 @@ mod varbinview;
 mod vector;
 
 pub use cache::ConversionCache;
+pub use selection::{SelectionExporter, new_selection_exporter};
 #[cfg(feature = "_extension")]
 pub use decimal::precision_to_duckdb_storage_size;
 use vortex::array::ArrayRef;

@@ -7,6 +7,7 @@ pub mod decompress;
 pub mod dict;
 pub mod hybrid_codes;
 pub mod plain;
+pub(crate) mod selective_filter;
 pub mod skipped;
 
 #[cfg(test)]

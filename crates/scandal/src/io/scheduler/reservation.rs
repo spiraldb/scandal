@@ -267,11 +267,12 @@ impl IoScheduler {
     ) -> Result<PhysicalReadReservation, TransferCharge> {
         let bytes = charge.bytes;
         let reads = &self.in_flight_reads.0;
-        let previous = if self.limits.concurrency == usize::MAX {
+        let concurrency = self.effective_concurrency();
+        let previous = if concurrency == usize::MAX {
             reads.fetch_add(1, Ordering::AcqRel)
         } else {
             match reads.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < self.limits.concurrency).then(|| n + 1)
+                (n < concurrency).then(|| n + 1)
             }) {
                 Ok(previous) => previous,
                 Err(_) => return Err(charge),

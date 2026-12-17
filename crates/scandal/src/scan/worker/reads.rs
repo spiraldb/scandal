@@ -98,6 +98,10 @@ impl ScanWorker {
             }
         }
         let required_bytes = ReadDependencies::bytes(reads.required());
+        self.stats.logical_bytes_requested = self
+            .stats
+            .logical_bytes_requested
+            .saturating_add(required_bytes);
         execution.record_storage_bytes_read(required_bytes);
         if let Some(first) = reads.required().first()
             && let Some(profile) = self

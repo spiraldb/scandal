@@ -7,7 +7,7 @@ use scandal::format::{ScanRequirements, ZoneRankingHint};
 use scandal::operator::scan::ScanOrder;
 use scandal::plan::FieldOrdinal;
 
-use super::{ScandalExec, build_plan_properties};
+use super::{ScandalExec, build_plan_properties_with_orderings, certified_orderings_for};
 
 #[derive(Clone, Debug)]
 pub(super) enum Traversal {
@@ -55,8 +55,15 @@ impl ScandalExec {
 
     /// Output order requested from the scan engine.
     #[must_use]
-    pub const fn order_mode(&self) -> ScanOrder {
-        ScanOrder::Unordered
+    pub fn order_mode(&self) -> ScanOrder {
+        if self.output_partitions == 1
+            && matches!(self.traversal, Traversal::Unordered)
+            && self.table.plan().physical_ordering().is_some()
+        {
+            ScanOrder::RowOrdered
+        } else {
+            ScanOrder::Unordered
+        }
     }
 
     pub(crate) fn can_attach_zone_sort(&self) -> bool {
@@ -92,10 +99,14 @@ impl ScandalExec {
         }
         next.traversal = Traversal::BestFirst(col, options);
         let p = output_partitions.max(1);
-        if p != next.output_partitions {
-            next.output_partitions = p;
-            next.cache = Arc::new(build_plan_properties(&next.projected_schema, p));
-        }
+        next.output_partitions = p;
+        let orderings =
+            certified_orderings_for(&next.table, &next.projected_schema, p, next.order_mode());
+        next.cache = Arc::new(build_plan_properties_with_orderings(
+            &next.projected_schema,
+            p,
+            orderings,
+        ));
         next
     }
 }

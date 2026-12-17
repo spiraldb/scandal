@@ -65,9 +65,20 @@ impl Slots<'_> {
         aggs: &[AggRequest],
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
+        self.aggregate_multi(batch, vec![key], aggs, ctx)
+    }
+
+    pub(super) fn aggregate_multi(
+        &self,
+        batch: &ArrayRef,
+        keys: Vec<ArrayRef>,
+        aggs: &[AggRequest],
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let num_keys = keys.len();
         let mut lists = None;
-        let mut cols = Vec::with_capacity(1 + aggs.len());
-        cols.push(key);
+        let mut cols = Vec::with_capacity(num_keys + aggs.len());
+        cols.extend(keys);
         for req in aggs {
             let input = req
                 .input()
@@ -96,7 +107,7 @@ impl Slots<'_> {
             cols.push(column);
         }
         Ok(StructArray::try_new(
-            group_by_field_names(1, aggs.len()),
+            group_by_field_names(num_keys, aggs.len()),
             cols,
             self.active.len(),
             Validity::NonNullable,

@@ -20,6 +20,19 @@ fn filter_preserving_dict(array: &ArrayRef, mask: Mask) -> VortexResult<ArrayRef
     array.filter(mask)
 }
 
+/// Slices `array` to `range`, preserving top-level `DictArray` encoding by slicing `codes`
+/// directly so downstream dict projection pushdown stays dictionary-encoded.
+fn slice_preserving_dict(
+    array: &ArrayRef,
+    range: std::ops::Range<usize>,
+) -> VortexResult<ArrayRef> {
+    if let Some(dict) = array.as_opt::<Dict>() {
+        let sliced_codes = dict.codes().slice(range)?;
+        return Ok(DictArray::try_new(sliced_codes, dict.values().clone())?.into_array());
+    }
+    array.slice(range)
+}
+
 /// Alignment state for a cached column array in [`ColumnCache`].
 #[derive(Debug, Clone)]
 enum CacheEntry {
@@ -42,6 +55,7 @@ pub struct ColumnCache {
     entries: Vec<SmallVec<[CacheEntry; 1]>>,
     sparse: FxHashMap<SlotId, SmallVec<[CacheEntry; 1]>>,
     shared: FxHashMap<u64, Vec<(RowSet, ArrayRef)>>,
+    expr_cache: FxHashMap<usize, (RowSet, ArrayRef)>,
 }
 
 impl ColumnCache {
@@ -54,7 +68,28 @@ impl ColumnCache {
     /// Returns `true` if the cache contains no column or shared entries.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.buckets().all(|(_, bucket)| bucket.is_empty()) && self.shared.is_empty()
+        self.buckets().all(|(_, bucket)| bucket.is_empty())
+            && self.shared.is_empty()
+            && self.expr_cache.is_empty()
+    }
+
+    /// Caches an evaluated CSE subexpression array aligned to `rows`.
+    pub fn insert_expr(&mut self, cse_idx: usize, rows: RowSet, array: ArrayRef) {
+        self.expr_cache.insert(cse_idx, (rows, array));
+    }
+
+    /// Returns a cached CSE subexpression array narrowed to `target_rows`, if available.
+    pub fn get_expr(&self, cse_idx: usize, target_rows: &RowSet) -> Option<ArrayRef> {
+        let (cached_rows, arr) = self.expr_cache.get(&cse_idx)?;
+        if cached_rows == target_rows {
+            return Some(arr.clone());
+        }
+        if target_rows.len() <= cached_rows.len() && target_rows.difference(cached_rows).is_empty()
+        {
+            let mask = crate::scan::compute::subset_positional_mask(cached_rows, target_rows);
+            return arr.filter(mask).ok();
+        }
+        None
     }
 
     #[inline]
@@ -180,60 +215,72 @@ impl ColumnCache {
             return Ok(None);
         };
         for entry in bucket.iter_mut() {
-            match entry {
-                CacheEntry::FullMorsel { morsel_rows, array } => {
-                    if let Some(bounds) = target_rows.bounds()
-                        && bounds.end <= *morsel_rows
-                        && bounds.end - bounds.start == target_rows.len()
-                    {
-                        if target_rows.len() == *morsel_rows {
-                            return Ok(Some(array.clone()));
-                        }
-                        let range = usize::try_from(bounds.start)?..usize::try_from(bounds.end)?;
-                        let sliced = if let Some(dict) = array.as_opt::<Dict>() {
-                            DictArray::try_new(dict.codes().slice(range)?, dict.values().clone())?
-                                .into_array()
-                        } else {
-                            array.slice(range)?
-                        };
-                        return Ok(Some(sliced));
-                    }
-                    if target_rows.bounds().is_none_or(|b| b.end <= *morsel_rows) {
-                        let mask =
-                            target_rows
-                                .slice_to_mask(0..*morsel_rows)
-                                .unwrap_or_else(|| {
-                                    Mask::new_false(
-                                        usize::try_from(*morsel_rows).unwrap_or(usize::MAX),
-                                    )
-                                });
-                        let filtered = filter_preserving_dict(array, mask)?;
-                        return Ok(Some(filtered));
-                    }
-                }
-                CacheEntry::Narrowed {
-                    base_rows,
-                    base_array,
-                    pending,
-                    cur_rows,
-                } if cur_rows == target_rows => {
-                    if pending.is_empty() {
-                        return Ok(Some(base_array.clone()));
-                    }
-                    let mut iter = pending.drain(..);
-                    if let Some(first) = iter.next() {
-                        let composed = iter.fold(first, |acc, m| acc.intersect_by_rank(&m));
-                        let filtered = filter_preserving_dict(base_array, composed)?;
-                        *base_array = filtered.clone();
-                        *base_rows = cur_rows.clone();
-                        return Ok(Some(filtered));
-                    }
+            if let CacheEntry::Narrowed {
+                base_rows,
+                base_array,
+                pending,
+                cur_rows,
+            } = entry
+                && cur_rows == target_rows
+            {
+                if pending.is_empty() {
                     return Ok(Some(base_array.clone()));
                 }
-                _ => {}
+                let mut iter = pending.drain(..);
+                if let Some(first) = iter.next() {
+                    let composed = iter.fold(first, |acc, m| acc.intersect_by_rank(&m));
+                    let filtered = filter_preserving_dict(base_array, composed)?;
+                    *base_array = filtered.clone();
+                    *base_rows = cur_rows.clone();
+                    return Ok(Some(filtered));
+                }
+                return Ok(Some(base_array.clone()));
             }
         }
-        Ok(None)
+        let mut newly_narrowed = None;
+        let mut result = None;
+        for entry in bucket.iter() {
+            if let CacheEntry::FullMorsel { morsel_rows, array } = entry {
+                if target_rows.is_empty() {
+                    result = Some(slice_preserving_dict(array, 0..0)?);
+                    break;
+                }
+                if target_rows.len() == *morsel_rows
+                    && target_rows.bounds() == Some(0..*morsel_rows)
+                {
+                    result = Some(array.clone());
+                    break;
+                }
+                if target_rows.bounds().is_none_or(|b| b.end <= *morsel_rows) {
+                    if let Some(bounds) = target_rows.bounds()
+                        && bounds.end - bounds.start == target_rows.len()
+                    {
+                        let start = usize::try_from(bounds.start).unwrap_or(usize::MAX);
+                        let end = usize::try_from(bounds.end).unwrap_or(usize::MAX);
+                        result = Some(slice_preserving_dict(array, start..end)?);
+                        break;
+                    }
+                    let mask = target_rows
+                        .slice_to_mask(0..*morsel_rows)
+                        .unwrap_or_else(|| {
+                            Mask::new_false(usize::try_from(*morsel_rows).unwrap_or(usize::MAX))
+                        });
+                    let filtered = filter_preserving_dict(array, mask)?;
+                    newly_narrowed = Some(CacheEntry::Narrowed {
+                        base_rows: target_rows.clone(),
+                        base_array: filtered.clone(),
+                        pending: SmallVec::new(),
+                        cur_rows: target_rows.clone(),
+                    });
+                    result = Some(filtered);
+                    break;
+                }
+            }
+        }
+        if let Some(narrowed) = newly_narrowed {
+            bucket.push(narrowed);
+        }
+        Ok(result)
     }
 
     /// Inserts a decoded `FullMorsel` array for `(slot, 0..morsel_rows)`.
@@ -374,6 +421,7 @@ impl ColumnCache {
         self.entries.clear();
         self.sparse.clear();
         self.shared.clear();
+        self.expr_cache.clear();
     }
 }
 
@@ -466,6 +514,89 @@ mod tests {
         cache.retain_live(|_| false);
         assert!(cache.is_empty());
         cache.clear();
+        assert!(cache.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn full_morsel_contiguous_slice_and_empty() -> VortexResult<()> {
+        let mut cache = ColumnCache::new();
+        let slot = SlotId(0);
+        let arr = PrimitiveArray::from_iter([10i32, 20, 30, 40, 50]).into_array();
+        cache.insert_full(slot, 5, arr);
+
+        let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
+        let empty = cache
+            .get_or_materialize(slot, &RowSet::empty())?
+            .ok_or_else(|| vortex_error::vortex_err!("expected empty slice"))?;
+        assert_eq!(empty.len(), 0);
+
+        let contiguous = RowSet::from_range(1..4);
+        let sliced = cache
+            .get_or_materialize(slot, &contiguous)?
+            .ok_or_else(|| vortex_error::vortex_err!("expected contiguous slice"))?;
+        assert_eq!(
+            sliced
+                .execute::<PrimitiveArray>(&mut ctx)?
+                .as_slice::<i32>(),
+            &[20, 30, 40]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn full_morsel_non_contiguous_caches_narrowed() -> VortexResult<()> {
+        let mut cache = ColumnCache::new();
+        let slot = SlotId(1);
+        let arr = PrimitiveArray::from_iter([10i32, 20, 30, 40, 50]).into_array();
+        cache.insert_full(slot, 5, arr);
+
+        let non_contiguous = RowSet::from_indices(vec![0, 2, 4])?;
+        let first = cache
+            .get_or_materialize(slot, &non_contiguous)?
+            .ok_or_else(|| vortex_error::vortex_err!("expected first materialization"))?;
+        let second = cache
+            .get(slot, &non_contiguous)
+            .ok_or_else(|| vortex_error::vortex_err!("expected Narrowed cache hit"))?;
+
+        let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
+        assert_eq!(
+            first.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i32>(),
+            &[10, 30, 50]
+        );
+        assert_eq!(
+            second
+                .execute::<PrimitiveArray>(&mut ctx)?
+                .as_slice::<i32>(),
+            &[10, 30, 50]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn expr_cache_insert_narrow_and_clear() -> VortexResult<()> {
+        let mut cache = ColumnCache::new();
+        let rows = RowSet::from_range(0..4);
+        let arr = PrimitiveArray::from_iter([10_i32, 20, 30, 40]).into_array();
+        cache.insert_expr(0, rows.clone(), arr);
+        assert!(!cache.is_empty());
+
+        let exact = cache.get_expr(0, &rows);
+        assert!(exact.is_some());
+
+        let subset = RowSet::from_indices(vec![1, 3])?;
+        let narrowed = cache.get_expr(0, &subset);
+        assert!(narrowed.is_some());
+        if let Some(arr) = narrowed {
+            let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
+            assert_eq!(
+                arr.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i32>(),
+                &[20, 40]
+            );
+        }
+
+        cache.clear();
+        assert!(cache.get_expr(0, &rows).is_none());
         assert!(cache.is_empty());
         Ok(())
     }

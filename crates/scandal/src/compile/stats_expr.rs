@@ -545,6 +545,26 @@ pub struct CompiledSubStructExpr {
     pub eval: BoundExpression,
 }
 
+/// A single branch of a multi-column disjunctive (`OR`) conjunct.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisjunctBranch {
+    /// Residual predicate for this branch bound to the scan's root `DType`.
+    pub eval: BoundExpression,
+    /// Minimal referenced column/path mask for this branch.
+    pub filter_cols: ColumnSelection,
+    /// Pre-bound minimal `k`-column `DType::Struct` expression for this branch (when multi-column).
+    pub sub_struct_expr: Option<CompiledSubStructExpr>,
+}
+
+/// Lightweight short-circuit plan for a multi-column disjunction `A OR B ...`
+/// where branches have distinct column sets and at least one branch needs strictly fewer
+/// columns than the full disjunction. Ordered by fewest input columns first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisjunctiveConjunct {
+    /// Branches ordered by fewest input columns first.
+    pub branches: Vec<DisjunctBranch>,
+}
+
 /// Precompiled filter conjunct bundling open `BoundExpression` residual evaluation,
 /// `falsify`/`satisfy` proofs, referenced `ColumnSelection`, and single-column `Plan::Dict` / per-column
 /// `Plan::Zoned` pushdown forms.
@@ -589,6 +609,8 @@ pub struct CompiledConjunct {
     pub is_infallible: bool,
     /// Pre-bound minimal `k`-column `DType::Struct` expression for multi-column top-level conjuncts.
     pub sub_struct_expr: Option<CompiledSubStructExpr>,
+    /// Optional short-circuit plan for multi-column `OR` disjunctions.
+    pub disjunctive: Option<DisjunctiveConjunct>,
 }
 
 impl CompiledConjunct {

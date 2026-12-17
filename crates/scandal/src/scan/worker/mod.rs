@@ -68,7 +68,7 @@ use crate::host::HostScanTelemetry;
 use crate::io::read_batch::unclaimed::BatchClaimResult;
 use crate::io::{FetchPriority, IoIntent, IoRequest, IoSession, ReadBatch, ReadHint};
 use crate::kernel::ObjectLatencyProfile;
-use crate::morsel::ConjunctEwmaTable;
+use crate::morsel::{ConjunctEwmaTable, WorkerScratch};
 use crate::plan::{
     AggRequest, AsyncLeafNode, ColumnSelection, ConjunctSatisfaction, DeleteSource, EvidenceCost,
     FieldMask, FieldOrdinal, IndexEvidence, IoContext, LazyNode, NodeTask, Plan, ReadBuffers,
@@ -122,6 +122,22 @@ pub struct WorkerStats {
     pub zones_answered_from_metadata: u64,
     /// Live zones with rows still owed for at least one aggregate.
     pub zones_with_residual_rows: u64,
+    pub logical_bytes_requested: u64,
+    pub physical_bytes_read: u64,
+    pub coalesced_waste_bytes: u64,
+    pub physical_read_count: u64,
+    pub kv_cache_hits: u64,
+    pub kv_cache_misses: u64,
+    pub rows_scanned: u64,
+    pub rows_pruned_zones: u64,
+    pub rows_pruned_bloom: u64,
+    pub rows_pruned_deletes: u64,
+    pub rows_pruned_filters: u64,
+    pub bloom_probes: u64,
+    pub bloom_prunes: u64,
+    pub filter_ns: u64,
+    pub decode_ns: u64,
+    pub project_ns: u64,
 }
 
 #[derive(Debug)]
@@ -369,6 +385,8 @@ pub struct ScanWorker {
     accumulators: AccumulatorSet,
     exec_ctx: ExecutionCtx,
     subtree_ranking: Option<SubtreeRanking>,
+    scratch: WorkerScratch,
+    ready_io_scratch: Vec<PendingMorselReads>,
     // Retire after the handoff and every private worker field.
     registration: WorkerRegistration,
 }
@@ -441,6 +459,8 @@ impl ScanWorker {
             accumulators: AccumulatorSet::new(program.aggregates()),
             exec_ctx,
             subtree_ranking,
+            scratch: WorkerScratch::new(),
+            ready_io_scratch: Vec::new(),
             registration,
         }
     }
@@ -530,6 +550,22 @@ impl ScanWorker {
             nodes_answered_from_metadata: self.stats.nodes_answered_from_metadata,
             zones_answered_from_metadata: self.stats.zones_answered_from_metadata,
             zones_with_residual_rows: self.stats.zones_with_residual_rows,
+            logical_bytes_requested: self.stats.logical_bytes_requested,
+            physical_bytes_read: self.stats.physical_bytes_read,
+            coalesced_waste_bytes: self.stats.coalesced_waste_bytes,
+            physical_read_count: self.stats.physical_read_count,
+            kv_cache_hits: self.stats.kv_cache_hits,
+            kv_cache_misses: self.stats.kv_cache_misses,
+            rows_scanned: self.stats.rows_scanned,
+            rows_pruned_zones: self.stats.rows_pruned_zones,
+            rows_pruned_bloom: self.stats.rows_pruned_bloom,
+            rows_pruned_deletes: self.stats.rows_pruned_deletes,
+            rows_pruned_filters: self.stats.rows_pruned_filters,
+            bloom_probes: self.stats.bloom_probes,
+            bloom_prunes: self.stats.bloom_prunes,
+            filter_ns: self.stats.filter_ns,
+            decode_ns: self.stats.decode_ns,
+            project_ns: self.stats.project_ns,
         };
         self.registration
             .telemetry
@@ -1553,6 +1589,9 @@ impl ScanWorker {
                     result.expansion_permit,
                 ),
                 DecodedOutput::AcrossSegments(arr, rows) => {
+                    self.registration
+                        .shared_scan
+                        .observe_expansion_ratio(arr.nbytes(), result.storage_bytes_read);
                     let ob = self
                         .registration
                         .output
@@ -1567,6 +1606,10 @@ impl ScanWorker {
                     }
                 }
                 DecodedOutput::Project(batch, physical) => {
+                    self.registration.shared_scan.observe_expansion_ratio(
+                        crate::sync::ByteWeighted::byte_weight(&batch) as u64,
+                        result.storage_bytes_read,
+                    );
                     if let (Some(rc), Some(array)) = (result_cache, physical) {
                         self.maybe_enqueue_array_result_cache(rc, &array);
                     }
@@ -1932,12 +1975,19 @@ impl ScanWorker {
         }
 
         if claim && !self.registration.deque.is_empty() {
-            let mut ready_io = Vec::new();
+            let mut ready_io = std::mem::take(&mut self.ready_io_scratch);
+            ready_io.clear();
             self.registration.deque.drain_ready_io(&mut ready_io);
-            for pending in ready_io {
+            let res = ready_io.drain(..).try_for_each(|pending| {
                 progressed = true;
-                self.complete_pending_morsel_reads(pending)?;
+                self.complete_pending_morsel_reads(pending)
+            });
+            ready_io.clear();
+            if ready_io.capacity() > 64 {
+                ready_io = Vec::new();
             }
+            self.ready_io_scratch = ready_io;
+            res?;
         }
         Ok(progressed)
     }

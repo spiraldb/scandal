@@ -456,8 +456,12 @@ impl ScanWorker {
                 }
                 self.resume_cache_miss(continuation)
             }
-            CacheOutput::Batch(batch) => self.stage_metadata_batch(range, batch),
+            CacheOutput::Batch(batch) => {
+                self.stats.kv_cache_hits = self.stats.kv_cache_hits.saturating_add(1);
+                self.stage_metadata_batch(range, batch)
+            }
             CacheOutput::Scalar(contribution) => {
+                self.stats.kv_cache_hits = self.stats.kv_cache_hits.saturating_add(1);
                 if let Some(batch) = self.complete_contribution(contribution) {
                     self.push_ready_batch(batch);
                 }
@@ -468,6 +472,7 @@ impl ScanWorker {
     }
 
     fn resume_cache_miss(&mut self, continuation: KvLookupContinuation) -> VortexResult<()> {
+        self.stats.kv_cache_misses = self.stats.kv_cache_misses.saturating_add(1);
         match continuation {
             KvLookupContinuation::SubtreeResult {
                 subtree,

@@ -319,6 +319,38 @@ impl LeafNode for ParquetColumnChunk {
         }
     }
 
+    fn eval_filter(
+        &self,
+        rows: &RowSet,
+        predicate: &scandal::plan::BoundExpression,
+        bufs: &ReadBuffers,
+        _cx: &mut DecodeContext<'_>,
+    ) -> Option<VortexResult<RowSet>> {
+        if rows.is_empty() {
+            return Some(Ok(RowSet::empty()));
+        }
+        let needed = match self.planned_ranges(rows) {
+            Ok(r) => r,
+            Err(e) => return Some(Err(e)),
+        };
+        let slices = match slice_range_pairs_from_read_buffers(self.object_id, &needed, bufs) {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e)),
+        };
+        crate::pages::selective_filter::try_eval_filter_on_chunk(
+            &self.col_meta,
+            &self.col_descr,
+            self.file_len,
+            self.rg_rows,
+            self.window_range.clone(),
+            self.page_locations.as_deref(),
+            &self.dtype,
+            rows,
+            predicate,
+            &slices,
+        )
+    }
+
     fn decode(
         &self,
         rows: &RowSet,
