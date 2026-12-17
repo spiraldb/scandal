@@ -87,9 +87,8 @@ fn check_point(
         assert!(batch.request_indices.is_sorted());
         assert_eq!(batch.request_indices.len(), batch.batch.len());
         let output = read_tags(batch.batch, ctx)?;
-        let mut actual: Vec<_> = batch.request_indices.into_iter().zip(output).collect();
-        actual.sort_unstable();
-        expected.sort_unstable();
+        // Equal requests must retain the physical order of their matches.
+        let actual: Vec<_> = batch.request_indices.into_iter().zip(output).collect();
         assert_eq!(actual, expected, "{live:?}, key wave {by_key}");
     }
     assert!(matches!(next_wave()?, RandomProbeProgress::Done));
