@@ -81,6 +81,7 @@ impl AggregatePartialTask {
         };
         Ok(ComputeOutput {
             expansion_permit,
+            storage_bytes_read: 0,
             outcome: Box::new(ComputeOutcome::AggregatePartial { batch, next }),
         })
     }

@@ -74,6 +74,7 @@ impl ReadyCompute {
             execution,
             buffers,
         };
+        let storage_bytes_read = turn.execution.storage_bytes_read;
         let outcome = match operation {
             MorselOperation::FilterStep {
                 cursor,
@@ -154,7 +155,7 @@ impl ReadyCompute {
         };
         Ok(ComputeOutput {
             expansion_permit,
-            storage_bytes_read: turn.execution.storage_bytes_read,
+            storage_bytes_read,
             outcome: Box::new(outcome),
         })
     }
