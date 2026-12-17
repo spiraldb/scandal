@@ -3,13 +3,51 @@
 
 use vortex_array::dtype::{DType, FieldName};
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::ScalarFnRef;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::builtin::literal::Literal;
+use vortex_expr::traversal::{NodeExt, Transformed};
 use vortex_functions::list_contains::{InList, ListContains, PreparedSet};
 
 use crate::plan::{BooleanOperator, BoundExpression, CompareOperator, FieldOrdinal, FloatOrder};
+
+/// Prepare only constant membership lists. Vortex shares their lazy lookup
+/// tables across batches and across the different roots of a compiled filter.
+/// A live source can use the same rule when binding each new generation.
+#[must_use]
+pub fn prepare_membership(expr: BoundExpression) -> BoundExpression {
+    expr.clone()
+        .transform_down(|node| {
+            let list = if node.is::<InList>() {
+                1
+            } else if node.is::<ListContains>() {
+                0
+            } else {
+                return Ok(Transformed::no(node));
+            };
+            if node.child(list).is::<Literal>()
+                && let Ok(prepared) = node.optimize()
+                && prepared
+                    .children()
+                    .get(list)
+                    .is_some_and(|arg| arg.is::<PreparedSet>())
+            {
+                return Ok(Transformed::yes(prepared));
+            }
+            Ok(Transformed::no(node))
+        })
+        .map(Transformed::into_inner)
+        .unwrap_or(expr)
+}
+
+/// Preparing a list changes its execution strategy, never its literal value.
+pub(crate) fn literal_value(function: &ScalarFnRef) -> Option<&Scalar> {
+    function
+        .as_opt::<Literal>()
+        .or_else(|| function.as_opt::<PreparedSet>().map(|set| set.list()))
+}
 
 type NamedField = (FieldName, DType);
 
@@ -101,9 +139,7 @@ impl MembershipClause {
                     .map(|mode| (*mode, expr.child(1), expr.child(0)))
             });
         if let Some((compare_mode, list_child, needle_child)) = membership
-            && let Some(list_lit) = list_child
-                .as_opt::<Literal>()
-                .or_else(|| list_child.as_opt::<PreparedSet>().map(|set| set.list()))
+            && let Some(list_lit) = list_child.as_scalar().and_then(literal_value)
             && let Some(list_sc) = list_lit.as_list_opt()
             && let Some(elems) = list_sc.elements()
             && !elems.is_empty()

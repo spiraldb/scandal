@@ -4,6 +4,8 @@ mod dict_projection;
 mod dynamic;
 pub mod eq_set;
 mod intervals;
+#[cfg(test)]
+mod membership_scaling;
 mod partials;
 pub(crate) use partials::PartialMergeStrategy;
 mod residual;
@@ -375,6 +377,7 @@ impl ScanProgram {
             })
         };
 
+        let eval = super::membership::prepare_membership(eval);
         let is_dynamic = DynamicExprUpdates::new(&eval).is_some();
         let snap = if is_dynamic {
             Self::snapshot_dynamic_expr(&eval)

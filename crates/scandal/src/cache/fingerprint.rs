@@ -11,16 +11,17 @@ use blake3::Hasher;
 use vortex_array::dtype::{DType, Field, FieldPath, Nullability, PType};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::{DecimalValue, PValue, Scalar, ScalarValue};
-use vortex_array::scalar_fn::ScalarFnRef;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
+use vortex_array::scalar_fn::{ScalarFnRef, ScalarFnVTable};
 use vortex_expr::{BoundLambda, Expression, Lambda};
 use vortex_functions::dynamic::DynamicComparison;
 use vortex_functions::dynamic_expression::DynamicExpression;
 use vortex_functions::list_transform::{ListTransform, ListTransformOptions};
 use vortex_functions::lower_bound::{LowerBound as LowerBoundFn, LowerBoundKind};
 
+use crate::compile::membership::literal_value;
 use crate::compile::{ScanProgram, program::PartialMergeStrategy};
 use crate::io::{ObjectIdentity, ObjectRevision};
 use crate::kernel::RowSet;
@@ -426,19 +427,19 @@ fn hash_scalar_fn(h: &mut Hasher, scalar_fn: &ScalarFnRef) -> bool {
     if scalar_fn.is::<DynamicExpression>() || scalar_fn.is::<DynamicComparison>() {
         return false;
     }
-    let fn_id = scalar_fn.id();
-    let id_str = fn_id.as_ref();
-    if id_str == "vortex.row_idx" {
-        return false;
-    }
-    hash_str(h, id_str);
-
     // Exact typed literal hashing: avoids protobuf `Int64Value` conflation of i8/i16/i32/i64 and
     // preserves exact IEEE-754 bit patterns (`-0.0` vs `+0.0`, NaN payloads) + exact `DType`!
-    if let Some(scalar) = scalar_fn.as_opt::<Literal>() {
+    if let Some(scalar) = literal_value(scalar_fn) {
+        hash_str(h, Literal.id().as_ref());
         h.update(&[1u8]);
         return hash_scalar(h, scalar);
     }
+
+    let fn_id = scalar_fn.id();
+    if fn_id.as_ref() == "vortex.row_idx" {
+        return false;
+    }
+    hash_str(h, fn_id.as_ref());
 
     // `ListTransform` lambdas don't implement protobuf `serialize()`, so hash `Lambda`/`BoundLambda`
     // structurally!

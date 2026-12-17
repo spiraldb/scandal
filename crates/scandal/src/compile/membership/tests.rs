@@ -1,11 +1,18 @@
 use std::sync::Arc;
 
+use vortex_array::IntoArray;
+use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::arrays::{BoolArray, PrimitiveArray};
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
-use vortex_functions::list_contains::{InList, ListContains};
+use vortex_expr::ArrayExprExt;
+use vortex_functions::list_contains::{InList, ListContains, PreparedSet};
 
 use super::MembershipClause;
+use crate::cache::{CanonicalFingerprint, PlanCacheIdentity};
+use crate::compile::{DictPushdownEligibility, EvidenceEvaluator, ScanProgram};
+use crate::io::ObjectIdentity;
 use crate::plan::{
     BoundExpression, Expression, FieldOrdinal, FloatOrder, ScalarCompareMode, ScalarFnExprExt, and,
     col, compare_with_mode, eq, get_item, gt, lit, or,
@@ -88,6 +95,76 @@ fn list_membership_in_both_spellings() -> VortexResult<()> {
     let in_list = InList.new_expr(mode, [col("a"), lit(list)]);
     for expr in [contains, in_list] {
         assert_eq!(shape(&expr)?, vec![(FieldOrdinal(0), lits(&[1, 2, 3]))]);
+    }
+    Ok(())
+}
+
+#[test]
+fn compiled_membership_shares_one_set_across_filter_roots() -> VortexResult<()> {
+    let mode = ScalarCompareMode::new(FloatOrder::Ieee754);
+    let hit = Scalar::primitive(7_i64, Nullability::Nullable);
+    let list = Scalar::list(
+        Arc::new(i64_type()),
+        vec![hit.clone(), Scalar::null(i64_type()), hit.clone()],
+        Nullability::NonNullable,
+    );
+    let input = PrimitiveArray::from_option_iter([Some(7_i64), Some(8), None]).into_array();
+    let plan = PlanCacheIdentity::new("vortex", ObjectIdentity::immutable("keys", "v1"), 0..3);
+    let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+    for (expr, list_idx, miss) in [
+        (
+            InList.new_expr(mode, [col("a"), lit(list.clone())]),
+            1,
+            None,
+        ),
+        (
+            ListContains.new_expr(mode, [lit(list), col("a")]),
+            0,
+            Some(false),
+        ),
+    ] {
+        let raw = bind(&expr)?;
+        let fingerprint =
+            CanonicalFingerprint::conjunct_key(&plan, &raw, &table()).expect("static list");
+        let program = ScanProgram::project_all(&table(), Some(raw));
+        let filter = &program.conjuncts[0];
+        let (_, column) = filter.single_col_expr.as_ref().expect("column filter");
+        let (_, path) = filter.single_path_expr.as_ref().expect("path filter");
+        let set = filter.eval.child(list_idx).as_::<PreparedSet>();
+        for rooted in [column, path] {
+            let other = rooted.child(list_idx).as_::<PreparedSet>();
+            assert!(std::ptr::eq(
+                set.elements(&mut ctx)?,
+                other.elements(&mut ctx)?
+            ));
+        }
+        assert_eq!(
+            filter.dict_pushdown,
+            DictPushdownEligibility::Eligible(FieldOrdinal(0))
+        );
+        if filter.eval.is::<InList>() {
+            assert_eq!(
+                filter.eq_set.as_ref().expect("IN keys").values.as_slice(),
+                std::slice::from_ref(&hit)
+            );
+        }
+        assert_eq!(
+            CanonicalFingerprint::conjunct_key(&plan, &filter.eval, &table()),
+            Some(fingerprint)
+        );
+
+        // A null list element makes a SQL IN miss unknown. ListContains ignores it.
+        let result = input
+            .clone()
+            .apply_bound(column)?
+            .execute::<BoolArray>(&mut ctx)?;
+        let valid = BoolArrayExt::validity(&result).execute_mask(result.len(), &mut ctx)?;
+        let bits = result.to_bit_buffer();
+        let actual = valid
+            .iter()
+            .zip(bits.iter())
+            .map(|(ok, bit)| ok.then_some(bit));
+        assert!(actual.eq([Some(true), miss, None]));
     }
     Ok(())
 }

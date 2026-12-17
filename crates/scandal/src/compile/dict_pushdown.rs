@@ -9,6 +9,7 @@ use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_expr::traversal::{NodeExt, Transformed, TraversalOrder, pre_order_visit_down};
 use vortex_functions::list_contains::{InList, ListContains};
 
+use super::membership::literal_value;
 use crate::plan::FieldOrdinal;
 
 /// Reason a predicate cannot be pushed onto `Plan::Dict` values.
@@ -276,7 +277,7 @@ impl DictPushdownCompiler {
         let Some(scalar_fn) = node.as_scalar() else {
             return Ok(());
         };
-        if scalar_fn.is::<Literal>() {
+        if literal_value(scalar_fn).is_some() {
             return Ok(());
         }
         if scalar_fn.id().as_ref() == "vortex.row_idx" {
@@ -304,10 +305,10 @@ impl DictPushdownCompiler {
         // AND `v IN (v, NULL)` is `true`. Whenever the literal list is non-empty and the needle references `$`,
         // `$ == NULL` evaluates to `NULL` (`k >= 1`), which is strictly null-propagating on `$` and infallible.
         let is_nonempty_literal_list = |e: &BoundExpression| {
-            e.as_opt::<Literal>()
+            e.as_scalar()
+                .and_then(literal_value)
                 .and_then(|lit| lit.as_list_opt())
-                .and_then(|l| l.elements())
-                .is_some_and(|elems| !elems.is_empty())
+                .is_some_and(|list| !list.is_empty())
         };
         if node.as_opt::<InList>().is_some()
             && node.children().len() == 2

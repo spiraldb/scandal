@@ -11,7 +11,6 @@ use vortex_array::expr::BoundExpression;
 use vortex_array::kernel::SupportsFn;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::ScalarValue;
-use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::{Arity, ChildName, ExecutionArgs, ScalarFnId, ScalarFnVTable};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_integer_ptype};
 use vortex_error::{VortexResult, vortex_bail};
@@ -19,11 +18,12 @@ use vortex_expr::ScalarFnExprExt;
 use vortex_expr::stats::rewrite::StatsRewriteRule;
 use vortex_expr::stats::rewrite::helpers::{max, min};
 use vortex_expr::stats::session::StatsSessionExt;
-use vortex_functions::list_contains::{InList, ListContains, PreparedSet, PreparedSetData};
+use vortex_functions::list_contains::{InList, ListContains};
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use super::EvidenceEvaluator;
+use crate::compile::membership::literal_value;
 use crate::kernel::integer::misses_interval;
 
 pub(super) fn register(session: &VortexSession) {
@@ -59,8 +59,8 @@ impl StatsRewriteRule for Membership {
             return Ok(None);
         }
         let Some(list) = list
-            .as_opt::<Literal>()
-            .or_else(|| list.as_opt::<PreparedSet>().map(PreparedSetData::list))
+            .as_scalar()
+            .and_then(literal_value)
             .and_then(|list| list.as_list_opt())
             .filter(|list| list.element_dtype().eq_ignore_nullability(needle.dtype()))
         else {
