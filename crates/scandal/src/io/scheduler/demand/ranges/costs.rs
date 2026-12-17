@@ -39,9 +39,12 @@ impl StripeDemand {
                 counts.staged += u64::from(pending.replace(true));
                 Some(Alignment::new(1))
             },
-            |member| {
+            |staged, current| {
                 pending.set(false);
-                members.push(ByteRead::range(member.offset, member.len));
+                for member in staged.iter().chain([&current]) {
+                    members.push(ByteRead::range(member.offset, member.len));
+                }
+                true
             },
         );
         counts.staged += u64::from(pending.get());
