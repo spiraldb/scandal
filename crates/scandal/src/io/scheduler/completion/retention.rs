@@ -14,7 +14,7 @@ use crate::sync::CallbackPanicGuard;
 
 use super::super::demand::{
     CoalescedSlab, DeferredCacheDrops, DemandEntry, DemandEntryState, DemandKey, FetchSubscriber,
-    InFlightGroup, StripeDemand,
+    InFlightGroup, SlabInterest, StripeDemand,
 };
 use super::delivery::SliceDisposition;
 use super::{IoScheduler, SliceUse};
@@ -245,7 +245,7 @@ impl RetentionFunding {
 // of a one-shot reader. Decide that only after selecting every disposition.
 #[derive(Default)]
 struct Gap {
-    candidates: SmallVec<[(ScopeId, ByteRead); 2]>,
+    candidates: SmallVec<[((ScopeId, ByteRead), SlabInterest); 2]>,
     retained: usize,
 }
 
@@ -294,21 +294,32 @@ impl Retention {
         };
         // A suffix slab's end is the extent used to validate its stripe.
         let read = read.resolve_suffix(Some(slab.end));
-        slab.owners
-            .extend(entry.shared_scopes.iter().map(|&scope| (scope, read)));
+        slab.owners.extend(
+            entry
+                .shared_scopes
+                .iter()
+                .map(|&scope| ((scope, read), SlabInterest::Consumer)),
+        );
         // Only a real gap (or a discovered suffix) gives a one-shot consumer
         // an independent reason to keep the entire transfer.
         if let Some(gap) = &mut self.gap {
             if !entry.shared_scopes.is_empty() || entry.hint_alignment(|_| true).is_some() {
                 gap.retained = gap.retained.saturating_add(read.len());
             }
+            // A fetch already subscribed at publication consumes the hint
+            // for its scope, just like a later exact hit in flush.
             gap.candidates.extend(
                 entry
                     .retainers
                     .iter()
                     .filter(|r| r.interest.owner().is_none())
-                    .map(|r| (r.scope, read))
-                    .chain(entry.subscribers.iter().map(|f| (f.scope_id, read))),
+                    .map(|r| ((r.scope, read), SlabInterest::PendingHint)),
+            );
+            gap.candidates.extend(
+                entry
+                    .subscribers
+                    .iter()
+                    .map(|f| ((f.scope_id, read), SlabInterest::Consumer)),
             );
         }
     }
@@ -377,12 +388,13 @@ impl Retention {
                 }
             }
         } else {
-            // Keep the newest previous wave and every slab with sibling
-            // owners. Rotate backwards once, preserving lookup order.
+            // Keep the newest previous wave, sibling scopes and outstanding
+            // hints. A later group can finish before the earlier groups use
+            // their directory. The slab cap and budget still bound retention.
             // A wave can have many owner/read pairs for the same scope.
             let owners = (slab.owners.len() > 8 && !slabs.is_empty()).then(|| {
                 slab.owners
-                    .iter()
+                    .keys()
                     .map(|&(id, _)| id)
                     .collect::<FxHashSet<_>>()
             });
@@ -392,11 +404,12 @@ impl Retention {
                     break;
                 };
                 let previous = old.end <= slab.offset
-                    && old.owners.iter().all(|(owner, _)| {
-                        owners.as_ref().map_or_else(
-                            || slab.owners.iter().any(|(scope, _)| scope == owner),
-                            |set| set.contains(owner),
-                        )
+                    && old.owners.iter().all(|((owner, _), interest)| {
+                        *interest == SlabInterest::Consumer
+                            && owners.as_ref().map_or_else(
+                                || slab.owners.keys().any(|(scope, _)| scope == owner),
+                                |set| set.contains(owner),
+                            )
                     });
                 if previous && kept_previous {
                     released += old.buffer.len();

@@ -16,9 +16,9 @@ pub enum MergeState {
     LoadingZones,
     /// Ready to plan the next disjoint `PassthroughZone` or minimal connected overlapping window.
     Active,
-    /// Stage 1 of an overlapping window: fetching ONLY the sort-key column across participating runs.
+    /// Wait for sort keys. Mandatory remote payloads may already be in flight.
     FetchingKeys,
-    /// Stage 2 of an overlapping window: fetching payload columns ONLY for `LoserTree`-winning rows.
+    /// Wait for the payload columns of selected rows.
     FetchingPayloads,
     /// A CPU task has been handed to the host.
     Computing,

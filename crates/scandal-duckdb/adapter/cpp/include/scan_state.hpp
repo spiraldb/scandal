@@ -20,6 +20,8 @@ struct VortexBindResult {
 };
 
 bool is_table_scan(const BoundTableFunction &function);
+enum class ScanLimitPass { BeforeOptimization, AfterOptimization };
+void plan_table_scan_limits(LogicalOperator &plan, ScanLimitPass pass);
 void *table_scan_ffi_bind(const FunctionData *bind_data);
 void serialize_scan_state(Serializer &serializer, void *ffi_bind);
 void deserialize_scan_state(void *ffi_bind, const string &state, vector<LogicalType> &types);

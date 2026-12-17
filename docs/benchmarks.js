@@ -15,7 +15,7 @@
     note.textContent = details.join(" · ") + " · ";
     const link = document.createElement("a");
     link.href = record.source;
-    link.textContent = record.name;
+    link.textContent = "Run details";
     note.append(link);
   }
   const patterns = ["Full scan", "Filtered scan", "LIMIT 1,024"];
