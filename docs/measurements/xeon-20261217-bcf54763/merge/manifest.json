@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "suite": "merge",
+  "rounds": 5,
+  "label": "Intel Xeon 2.80 GHz, local NVMe, local and simulated 30 ms",
+  "revision": "bcf54763b1983e94ef0edefba38421a851dcce6b",
+  "dirty": false,
+  "compiler": "rustc 1.100.0-dev (994a86377 2026-12-11) (ohm-1.100.0-16)",
+  "platform": "Linux-7.0.0-1021-gcp-x86_64-with-glibc2.39",
+  "started": "2026-12-17T08:00:35.373960+00:00",
+  "profile": "samply",
+  "codegen_units": 16,
+  "cpus": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "binaries": {
+    "drivers_bench": "c4a0f9c56a0f48086156d1c60a5d3ff970db9b80072bbba70cf9f7ac8a3f2375"
+  },
+  "files": {
+    "merge-65536.txt": "a43579b9c786c466ea1b167103441994a40dfeeb0a109c6b1b389a78d2e9a603",
+    "merge-8192.txt": "f66df661e73bc9ee4f7d66bab3e1e4fefe9c2f58bd821c596d4eaac1aad3cb3c"
+  },
+  "commands": [
+    [
+      "drivers_bench",
+      "--only",
+      "merge",
+      "--iters",
+      "5",
+      "--merge-window-rows",
+      "65536"
+    ],
+    [
+      "drivers_bench",
+      "--only",
+      "merge",
+      "--iters",
+      "5",
+      "--merge-window-rows",
+      "8192"
+    ]
+  ],
+  "inputs": {}
+}
