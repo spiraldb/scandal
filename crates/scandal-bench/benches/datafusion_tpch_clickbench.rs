@@ -1120,6 +1120,11 @@ async fn build_engine_context(
             factory.get_ext().to_uppercase(),
             Arc::new(DefaultTableFactory::new()),
         );
+    if variant.uses_opt_rules() {
+        state_builder = state_builder
+            .with_optimizer_rule(Arc::new(scandal_datafusion::PushDownFilteredDimensions))
+            .with_optimizer_rule(Arc::new(scandal_datafusion::PreaggregateJoinCounts));
+    }
     if let Some(file_formats) = state_builder.file_formats() {
         file_formats.push(Arc::clone(&factory) as _);
     }

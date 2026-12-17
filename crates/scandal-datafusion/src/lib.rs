@@ -38,18 +38,22 @@
 //! Reuse the table across concurrent queries with separate physical plans.
 //! Reset a physical plan only after its previous execution has ended.
 
+mod dimensions;
 mod expressions;
 pub mod formats;
+mod join_counts;
 pub mod provider;
 mod share;
 mod sidecar;
 pub mod table_function;
 
+pub use dimensions::PushDownFilteredDimensions;
 #[cfg(feature = "duckdb")]
 pub use formats::{DuckDbPartitionEntry, IntoDuckDbObjects};
 #[cfg(feature = "iceberg")]
 pub use formats::{IcebergDataFormat, IcebergPartitionEntry, IcebergPuffinLocation};
 pub use formats::{ScandalFormat, ScandalPartition, TableFormat};
+pub use join_counts::PreaggregateJoinCounts;
 pub use provider::{ScandalTableConfig, ScandalTableProvider, default_scandal_session};
 pub use scandal_datafusion_adapter::*;
 pub use share::{

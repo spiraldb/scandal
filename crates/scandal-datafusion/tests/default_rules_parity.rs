@@ -351,6 +351,114 @@ fn build_analytics_batches() -> DFResult<(SchemaRef, Vec<RecordBatch>)> {
     Ok((schema, vec![batch_a, batch_b]))
 }
 
+async fn join_contexts() -> DFResult<(TempDir, SessionContext, SessionContext)> {
+    let ints = |v: Vec<i64>| Arc::new(Int64Array::from(v)) as ArrayRef;
+    let nullable = |v: Vec<Option<i64>>| Arc::new(Int64Array::from(v)) as ArrayRef;
+    let a = RecordBatch::try_from_iter([
+        (
+            "k",
+            nullable(vec![Some(1), Some(1), Some(2), Some(3), None]),
+        ),
+        ("dk", ints(vec![10, 10, 20, 30, 10])),
+    ])?;
+    let b = RecordBatch::try_from_iter([
+        ("bk", nullable(vec![Some(1), Some(1), Some(2), None])),
+        ("payload", nullable(vec![Some(5), None, None, Some(7)])),
+    ])?;
+    let labels = StringArray::from(vec![Some("keep"), Some("keep"), Some("drop"), None]);
+    let d = RecordBatch::try_from_iter([
+        ("id", ints(vec![10, 10, 20, 30])),
+        ("label", Arc::new(labels) as ArrayRef),
+    ])?;
+    let baseline = make_baseline_df_ctx(2);
+    let ctx = SessionContext::new_with_state(
+        SessionStateBuilder::new_with_default_features()
+            .with_config(SessionConfig::new().with_target_partitions(2))
+            .with_optimizer_rule(Arc::new(scandal_datafusion::PushDownFilteredDimensions))
+            .with_optimizer_rule(Arc::new(scandal_datafusion::PreaggregateJoinCounts))
+            .with_scandal_optimizer_rules()
+            .build(),
+    );
+    let dir = TempDir::new()?;
+    for (name, batch) in [("a", a), ("b", b), ("d", d)] {
+        let path = dir.path().join(format!("{name}.parquet"));
+        let bytes = write_parquet_bytes(&batch, 2)
+            .map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
+        std::fs::write(&path, bytes)?;
+        let provider = ScandalTableProvider::try_from_local_path(
+            ScandalFormat::Parquet,
+            &path,
+            ScandalTableConfig::new(),
+        )
+        .await?;
+        ctx.register_table(name, Arc::new(provider))?;
+        baseline.register_batch(name, batch)?;
+    }
+
+    Ok((dir, baseline, ctx))
+}
+
+#[tokio::test]
+async fn preaggregate_left_join_counts_preserves_nulls_and_duplicates() -> DFResult<()> {
+    let (_dir, baseline, ctx) = join_contexts().await?;
+    let sql = "SELECT a.k, COUNT(b.payload) AS n FROM a LEFT JOIN b ON a.k = b.bk GROUP BY a.k";
+    let key = sql.replace("b.payload", "b.bk");
+    let star = sql.replace("b.payload", "*");
+    for (query, pushed) in [(sql, true), (key.as_str(), true), (star.as_str(), false)] {
+        let expected = baseline.sql(query).await?.collect().await?;
+        let actual = ctx.sql(query).await?.collect().await?;
+        let rows = batches_to_canonical_rows(&actual, false);
+        assert_eq!(rows, batches_to_canonical_rows(&expected, false));
+        if query == sql {
+            // Only key 1 has a non-null match, once for each left row.
+            assert_eq!(
+                rows,
+                vec![
+                    vec!["1", "2"],
+                    vec!["2", "0"],
+                    vec!["3", "0"],
+                    vec!["NULL", "0"]
+                ]
+            );
+        }
+        let plan = ctx.sql(query).await?.into_optimized_plan()?;
+        assert!(!plan.schema().field(1).is_nullable());
+        let text = plan.display_indent().to_string();
+        let (_, inputs) = text
+            .split_once("Left Join:")
+            .ok_or_else(|| datafusion::common::DataFusionError::Internal(text.clone()))?;
+        let grouped = inputs
+            .lines()
+            .any(|line| line.contains("Aggregate:") && line.contains("b.bk"));
+        assert_eq!(grouped, pushed, "{text}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn filtered_dimension_joins_before_unfiltered_sibling() -> DFResult<()> {
+    let (_dir, baseline, ctx) = join_contexts().await?;
+    let sql = "SELECT a.k, b.payload FROM a JOIN b ON a.k = b.bk
+               JOIN d ON a.dk = d.id WHERE d.label = 'keep'";
+    let unchanged = sql.replace("label =", "label <>");
+    for (query, pushed) in [(sql, true), (unchanged.as_str(), false)] {
+        assert_query_parity(&baseline, &ctx, query, query, false, "dimension join").await?;
+        for (session, dimension_first) in [(&baseline, false), (&ctx, pushed)] {
+            let plan = session.sql(query).await?.into_optimized_plan()?;
+            let text = plan.display_indent().to_string();
+            // The parent join appears before its child in the logical plan.
+            let joins: Vec<_> = text
+                .lines()
+                .filter(|line| line.contains("Inner Join:"))
+                .collect();
+            assert_eq!(joins.len(), 2, "{text}");
+            assert_eq!(joins[1].contains("d.id"), dimension_first, "{text}");
+            assert_eq!(joins[1].contains("b.bk"), !dimension_first, "{text}");
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn default_rules_aggregate_distinct_groupby_topk_parity_vortex_parquet_mixed() -> DFResult<()>
 {
