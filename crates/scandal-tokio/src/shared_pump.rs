@@ -1599,6 +1599,9 @@ mod tests {
             for h in &handles {
                 assert_eq!(h.as_host().as_slice(), &[0x5A_u8; 64]);
             }
+            // The last completion can wake this task before InlineBatch
+            // publishes its counters and releases its activity slot.
+            pump.wait_for_idle().await;
             assert_eq!(
                 pump.metrics().physical_gets,
                 u64::try_from(total_reads).unwrap_or(0)

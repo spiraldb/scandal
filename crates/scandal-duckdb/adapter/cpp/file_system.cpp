@@ -4,6 +4,7 @@
 #include "file_system.h"
 #include "error.hpp"
 
+#include "duckdb/common/allocator.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parallel/async_result.hpp"
@@ -12,6 +13,24 @@
 #include <exception>
 
 using namespace duckdb;
+
+// Returned buffers can outlive both the scan and its client context.
+extern "C" void *duckdb_vx_read_allocate(size_t size) {
+    try {
+        return Allocator::DefaultAllocator().AllocateData(size);
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+extern "C" void duckdb_vx_read_free(void *ptr, size_t size) {
+    try {
+        Allocator::DefaultAllocator().FreeData(static_cast<data_ptr_t>(ptr), size);
+    } catch (...) {
+        // A failed free cannot be retried safely or unwind into Rust.
+        std::terminate();
+    }
+}
 
 namespace {
 

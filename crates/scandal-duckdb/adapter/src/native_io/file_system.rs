@@ -14,7 +14,7 @@ use scandal::io::ByteRead;
 use scandal::io::PhysicalReadResult;
 use scandal::io::{ObjectId, ObjectIdentity, ObjectRevision};
 use vortex::array::memory::MemorySessionExt;
-use vortex::buffer::BufferMut;
+use vortex::buffer::BufferAllocatorRef;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::session::VortexSession;
@@ -24,6 +24,7 @@ use super::NATIVE_IO_STATS;
 use super::ObjectReader;
 use super::read_resolved;
 use super::read_with;
+use crate::DuckDbAllocator;
 use crate::cpp;
 use crate::duckdb::check_vx_error;
 
@@ -55,6 +56,7 @@ pub(crate) struct DuckDbFileSystem {
     client_context: ClientContextPtr,
     expected: Option<(ObjectIdentity, ObjectRevision, u64)>,
     session: VortexSession,
+    local_allocator: BufferAllocatorRef,
     /// Lock-free sharded cache of parallel-safe local handles (`pread` / `OVERLAPPED`).
     local_shared: [LocalSharedShard; LOCAL_SHARDS],
     /// Idle exclusive handles for non-parallel-safe filesystems, keyed by `ObjectId`.
@@ -81,6 +83,7 @@ impl DuckDbFileSystem {
         Self {
             client_context: ClientContextPtr(client_context),
             expected: None,
+            local_allocator: DuckDbAllocator::for_read(session.allocator()),
             session,
             local_shared: std::array::from_fn(|_| LocalSharedShard::default()),
             idle: Mutex::default(),
@@ -222,7 +225,7 @@ impl DuckDbFileSystem {
         if let Some(file) = local {
             return Ok(Some(SnapshotReader::Pinned(Arc::new(HandleReader {
                 file,
-                session: self.session.clone(),
+                allocator: self.local_allocator.clone(),
                 identity: identity.clone(),
             }))));
         }
@@ -248,7 +251,7 @@ impl DuckDbFileSystem {
         shared: &SharedLocalFsFile,
         read: ByteRead,
     ) -> VortexResult<PhysicalReadResult> {
-        let result = shared.read_at(&self.session, read);
+        let result = shared.read_at(&self.local_allocator, read);
         if result.is_err() {
             self.evict_local_on_err(object_id, shared as *const SharedLocalFsFile);
         }
@@ -348,7 +351,7 @@ impl SnapshotReader {
 
 struct HandleReader {
     file: Arc<SharedLocalFsFile>,
-    session: VortexSession,
+    allocator: BufferAllocatorRef,
     identity: ObjectIdentity,
 }
 
@@ -362,18 +365,21 @@ impl ObjectReader for HandleReader {
         if identity != &self.identity {
             vortex_bail!("bound reader cannot serve another object");
         }
-        self.file.read_at(&self.session, read)
+        self.file.read_at(&self.allocator, read)
     }
 }
 
 impl SharedLocalFsFile {
-    fn read_at(&self, session: &VortexSession, read: ByteRead) -> VortexResult<PhysicalReadResult> {
+    fn read_at(
+        &self,
+        allocator: &BufferAllocatorRef,
+        read: ByteRead,
+    ) -> VortexResult<PhysicalReadResult> {
         read_resolved(
             read,
             || self.0.size(),
             |offset, len, alignment| {
-                let mut buffer =
-                    BufferMut::<u8>::with_capacity_aligned_in(len, alignment, session.allocator());
+                let mut buffer = allocator.with_capacity_aligned::<u8>(len, alignment);
                 let dst = &mut buffer.spare_capacity_mut()[..len];
                 // SAFETY: SharedLocalFsFile guarantees exact local positional reads.
                 // Publish the writable bytes only after DuckDB confirms success.
