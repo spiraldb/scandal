@@ -8,11 +8,10 @@ use crate::scan::planner::evaluation::{
     BoundFilterField, BoundFilterInputs, EvaluationScope, FilterRoot, ReadExtent,
 };
 use crate::scan::planner::fields::FieldDemand;
+use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::{BoolArray, StructArray};
-use vortex_array::dtype::DType;
 use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
@@ -27,46 +26,29 @@ impl BoundFilterInputs {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<bool> {
         let count = self.eval_rows.len();
-        let is_disjunctive = !self.is_partial()
-            && snapshot.bindings.program.conjuncts[c_idx]
-                .disjunctive
-                .is_some();
         snapshot.run_filter(
             c_idx,
             active_rows,
             count,
             count == execution.incoming_rows,
-            |active_rows| {
-                if is_disjunctive {
-                    self.evaluate_disjunctive(
-                        execution,
-                        snapshot,
-                        c_idx,
-                        active_rows,
-                        buffers,
-                        exec_ctx,
-                    )
-                } else {
-                    match self.scope {
-                        EvaluationScope::FullSpan(len) => self.evaluate_full_span(
-                            execution,
-                            snapshot,
-                            c_idx,
-                            active_rows,
-                            buffers,
-                            exec_ctx,
-                            len,
-                        ),
-                        _ => self.evaluate_selected(
-                            execution,
-                            snapshot,
-                            c_idx,
-                            active_rows,
-                            buffers,
-                            exec_ctx,
-                        ),
-                    }
-                }
+            |active_rows| match self.scope {
+                EvaluationScope::FullSpan(len) => self.evaluate_full_span(
+                    execution,
+                    snapshot,
+                    c_idx,
+                    active_rows,
+                    buffers,
+                    exec_ctx,
+                    len,
+                ),
+                _ => self.evaluate_selected(
+                    execution,
+                    snapshot,
+                    c_idx,
+                    active_rows,
+                    buffers,
+                    exec_ctx,
+                ),
             },
         )
     }
@@ -399,42 +381,6 @@ impl BoundFilterInputs {
         let surv_eval_count = eval_mask.true_count();
         snapshot.observe_exact(execution, c_idx, eval_rows.len(), surv_eval_count as u64);
 
-        if surv_eval_count > 0
-            && !program.cse_exprs.is_empty()
-            && let DType::Struct(fields_dtype, _) = execution.morsel.plan.dtype()
-        {
-            let mut names = Vec::with_capacity(eval_cols.len());
-            let mut arrays = Vec::with_capacity(eval_cols.len());
-            for (id, arr) in &eval_cols {
-                if let Some(name) = fields_dtype.field_name(id.0) {
-                    names.push(name.clone());
-                    arrays.push(arr.clone());
-                }
-            }
-            if let Ok(sub_struct) =
-                StructArray::try_new(names.into(), arrays, eval_len, Validity::NonNullable)
-            {
-                let sub_arr = sub_struct.into_array();
-                for (cse_idx, cse_expr) in program.cse_exprs.iter().enumerate() {
-                    if execution
-                        .decode_cache
-                        .col_cache
-                        .get_expr(cse_idx, eval_rows)
-                        .is_none()
-                        && let Ok(applied) =
-                            crate::compile::apply_bound_rebound(sub_arr.clone(), cse_expr)
-                        && let Ok(executed) = applied.execute::<vortex_array::Canonical>(exec_ctx)
-                    {
-                        execution.decode_cache.col_cache.insert_expr(
-                            cse_idx,
-                            eval_rows.clone(),
-                            executed.into_array(),
-                        );
-                    }
-                }
-            }
-        }
-
         if !is_partial {
             if surv_eval_count == 0 {
                 return Ok(false);
@@ -533,152 +479,5 @@ impl BoundFilterInputs {
             );
             Ok(true)
         }
-    }
-
-    fn evaluate_disjunctive(
-        self,
-        execution: &mut MorselExecution,
-        snapshot: &ComputeSnapshot,
-        c_idx: usize,
-        active_rows: &mut RowSet,
-        buffers: &ReadBuffers,
-        exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<bool> {
-        let program = snapshot.bindings.program.as_ref();
-        let decode_cols = &FieldDemand::payload(program, &execution.morsel);
-        let is_struct_root = matches!(self.root, FilterRoot::Struct(_));
-        let root_validity_plan = self.root.validity();
-        let conjunct = &program.conjuncts[c_idx];
-        let Some(disjunctive) = &conjunct.disjunctive else {
-            return self.evaluate_selected(
-                execution,
-                snapshot,
-                c_idx,
-                active_rows,
-                buffers,
-                exec_ctx,
-            );
-        };
-
-        let root_validity_full = match root_validity_plan {
-            Some(vp) => {
-                let val_arr = decode_plan_at_plan_path(
-                    execution,
-                    snapshot,
-                    vp,
-                    active_rows,
-                    buffers,
-                    &[FieldMask::All],
-                    &PlanPath::root_validity(),
-                    None,
-                    false,
-                    exec_ctx,
-                )?;
-                let bool_arr = val_arr.execute::<BoolArray>(exec_ctx)?;
-                Some((
-                    active_rows.clone(),
-                    Validity::from(bool_arr.to_bit_buffer()),
-                ))
-            }
-            None => None,
-        };
-
-        let mut remaining = active_rows.clone();
-        let mut survived = RowSet::empty();
-
-        for branch in &disjunctive.branches {
-            if remaining.is_empty() {
-                break;
-            }
-            let mut eval_cols: Vec<(FieldOrdinal, ArrayRef)> = Vec::new();
-            for BoundFilterField {
-                id,
-                plan: child,
-                masks: child_masks,
-                ..
-            } in &self.fields
-            {
-                let in_branch = branch.filter_cols.is_all()
-                    || branch
-                        .filter_cols
-                        .indices()
-                        .is_none_or(|ids| ids.contains(id));
-                if !in_branch {
-                    continue;
-                }
-                let slot = program.slot_for_field_ordinal(*id);
-                let field_plan_path = PlanPath::root_field(id.0);
-                let arr = if let Some(cached) = execution
-                    .decode_cache
-                    .col_cache
-                    .get_or_materialize(slot, &remaining)?
-                {
-                    cached
-                } else {
-                    decode_plan_at_plan_path(
-                        execution,
-                        snapshot,
-                        child,
-                        &remaining,
-                        buffers,
-                        child_masks,
-                        &field_plan_path,
-                        None,
-                        false,
-                        exec_ctx,
-                    )?
-                };
-                eval_cols.push((*id, arr));
-            }
-
-            let branch_validity = root_validity_full.as_ref().and_then(|(base_rows, val)| {
-                if base_rows == &remaining {
-                    Some(val.clone())
-                } else {
-                    let mask = subset_positional_mask(base_rows, &remaining);
-                    val.filter(&mask).ok()
-                }
-            });
-
-            let eval_len = usize::try_from(remaining.len()).unwrap_or(0);
-            let branch_mask = super::super::eval_branch_mask(
-                &branch.eval,
-                branch.sub_struct_expr.as_ref(),
-                &eval_cols,
-                eval_len,
-                execution.morsel.plan.dtype(),
-                branch_validity,
-                is_struct_root,
-                exec_ctx,
-            )?;
-
-            let matched = remaining.intersect_by_rank(&branch_mask);
-            survived = survived.union(&matched);
-            remaining = remaining.difference(&matched);
-        }
-
-        snapshot.observe_exact(execution, c_idx, active_rows.len(), survived.len());
-
-        if survived.is_empty() {
-            return Ok(false);
-        }
-        if survived.len() < active_rows.len() && !execution.decode_cache.col_cache.is_empty() {
-            let live = LiveInputs::new(
-                program,
-                decode_cols,
-                snapshot.residuals(&execution.satisfaction_by_slot),
-                Some(c_idx),
-                &execution.morsel.plan,
-            );
-            let keep_mask = subset_positional_mask(active_rows, &survived);
-            execution.decode_cache.col_cache.narrow_rows_live(
-                active_rows,
-                &survived,
-                &keep_mask,
-                |slot| live.slot(slot),
-            );
-        }
-        *active_rows = survived;
-        Ok(true)
     }
 }

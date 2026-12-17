@@ -15,7 +15,7 @@ pub use mask::{ScanMasks, UnnestMaskSplit, apply_bound_rebound, rebind_bound_exp
 pub use membership::MembershipClause;
 pub use program::EqSet;
 pub(crate) use program::{CompiledUnnest, ScanProgram};
-pub use stats_expr::{CompiledConjunct, DisjunctBranch, DisjunctiveConjunct, ZoneStats};
+pub use stats_expr::{CompiledConjunct, ZoneStats};
 
 #[cfg(test)]
 mod tests {

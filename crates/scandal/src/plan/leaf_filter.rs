@@ -1,5 +1,6 @@
 //! Minimal single-column predicate matcher for [`super::traits::LeafNode::eval_filter`].
 
+use vortex_array::dtype::NativePType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::compare::Compare;
@@ -7,29 +8,84 @@ use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::not::Not;
-use vortex_array::scalar_fn::builtin::operators::{CompareOperator, FloatOrder};
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_functions::between::{Between, StrictComparison};
 use vortex_functions::is_null::IsNull;
 
 /// A simple single-column predicate extracted from a [`BoundExpression`].
 #[derive(Debug, Clone)]
-pub enum LeafFilterPredicate {
+pub enum LeafFilterPredicate<T = Scalar> {
     /// `col <op> literal` (with `lit <op> col` normalized to `col <flipped_op> lit`).
-    Compare {
-        op: CompareOperator,
-        literal: Scalar,
-    },
+    Compare { op: CompareOperator, literal: T },
     /// `col IS NULL`.
     IsNull,
     /// `col IS NOT NULL`.
     IsNotNull,
     /// `col BETWEEN low AND high` with explicit endpoint strictness.
     Between {
-        low: Scalar,
+        low: T,
         low_strict: bool,
-        high: Scalar,
+        high: T,
         high_strict: bool,
     },
+}
+
+impl LeafFilterPredicate {
+    /// Extract exact, non-null integer literals. A type mismatch requires ordinary evaluation.
+    #[must_use]
+    pub fn typed<T: NativePType + Ord>(&self) -> Option<LeafFilterPredicate<T>> {
+        let extract = |literal: &Scalar| {
+            let value = literal.as_primitive_opt()?;
+            if value.ptype() != T::PTYPE {
+                return None;
+            }
+            value.typed_value::<T>()
+        };
+        Some(match self {
+            Self::Compare { op, literal } => LeafFilterPredicate::Compare {
+                op: *op,
+                literal: extract(literal)?,
+            },
+            Self::Between {
+                low,
+                low_strict,
+                high,
+                high_strict,
+            } => LeafFilterPredicate::Between {
+                low: extract(low)?,
+                low_strict: *low_strict,
+                high: extract(high)?,
+                high_strict: *high_strict,
+            },
+            Self::IsNull => LeafFilterPredicate::IsNull,
+            Self::IsNotNull => LeafFilterPredicate::IsNotNull,
+        })
+    }
+}
+
+impl<T: NativePType + Ord> LeafFilterPredicate<T> {
+    /// Whether the row survives a filter, treating unknown comparisons as false.
+    #[inline]
+    #[must_use]
+    pub fn matches(&self, value: Option<T>) -> bool {
+        let Some(value) = value else {
+            return matches!(self, Self::IsNull);
+        };
+        match *self {
+            Self::Compare { op, literal } => op.to_predicate::<T>()(value, literal),
+            Self::Between {
+                low,
+                low_strict,
+                high,
+                high_strict,
+            } => {
+                (value > low || (!low_strict && value == low))
+                    && (value < high || (!high_strict && value == high))
+            }
+            Self::IsNull => false,
+            Self::IsNotNull => true,
+        }
+    }
 }
 
 fn is_single_column_target(expr: &BoundExpression) -> bool {
@@ -42,21 +98,11 @@ fn is_single_column_target(expr: &BoundExpression) -> bool {
     false
 }
 
-const fn flip_compare_operator(op: CompareOperator) -> CompareOperator {
-    match op {
-        CompareOperator::Eq => CompareOperator::Eq,
-        CompareOperator::NotEq => CompareOperator::NotEq,
-        CompareOperator::Gt => CompareOperator::Lt,
-        CompareOperator::Gte => CompareOperator::Lte,
-        CompareOperator::Lt => CompareOperator::Gt,
-        CompareOperator::Lte => CompareOperator::Gte,
-    }
-}
-
 /// Extracts a [`LeafFilterPredicate`] from a single-column [`BoundExpression`].
 ///
 /// Returns `None` for any expression shape that is not a simple single-column
-/// comparison, `IS NULL`, `IS NOT NULL`, or `BETWEEN`.
+/// comparison, `IS NULL`, `IS NOT NULL`, or `BETWEEN`. Float comparisons and
+/// ranges require ordering semantics that this representation cannot express.
 #[must_use]
 pub fn match_leaf_filter_predicate(expr: &BoundExpression) -> Option<LeafFilterPredicate> {
     if expr.is::<IsNull>() && expr.children().len() == 1 && is_single_column_target(expr.child(0)) {
@@ -85,9 +131,7 @@ pub fn match_leaf_filter_predicate(expr: &BoundExpression) -> Option<LeafFilterP
     {
         let lhs = expr.child(0);
         let rhs = expr.child(1);
-        if (lhs.dtype().is_float() || rhs.dtype().is_float())
-            && opts.compare_mode().float_order() != FloatOrder::Ieee754
-        {
+        if lhs.dtype().is_float() || rhs.dtype().is_float() {
             return None;
         }
         if is_single_column_target(lhs)
@@ -102,7 +146,7 @@ pub fn match_leaf_filter_predicate(expr: &BoundExpression) -> Option<LeafFilterP
             && let Some(lit) = lhs.as_opt::<Literal>()
         {
             return Some(LeafFilterPredicate::Compare {
-                op: flip_compare_operator(opts.operator()),
+                op: opts.operator().swap(),
                 literal: lit.clone(),
             });
         }
@@ -110,6 +154,9 @@ pub fn match_leaf_filter_predicate(expr: &BoundExpression) -> Option<LeafFilterP
 
     if let Some(opts) = expr.as_opt::<Between>()
         && expr.children().len() == 3
+        && !expr.child(0).dtype().is_float()
+        && !expr.child(1).dtype().is_float()
+        && !expr.child(2).dtype().is_float()
         && is_single_column_target(expr.child(0))
         && let Some(low) = expr.child(1).as_opt::<Literal>()
         && let Some(high) = expr.child(2).as_opt::<Literal>()
@@ -213,6 +260,25 @@ mod tests {
                 ..
             })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn declines_float_ordering_for_comparisons_and_ranges() -> VortexResult<()> {
+        let dtype = DType::Primitive(PType::F64, Nullability::Nullable);
+        let comparison = gt(root(), lit(-0.0f64)).bind(&dtype)?;
+        let range = between(
+            root(),
+            lit(0.0f64),
+            lit(f64::NAN),
+            vortex_functions::between::BetweenOptions {
+                lower_strict: StrictComparison::NonStrict,
+                upper_strict: StrictComparison::Strict,
+            },
+        )
+        .bind(&dtype)?;
+        assert!(match_leaf_filter_predicate(&comparison).is_none());
+        assert!(match_leaf_filter_predicate(&range).is_none());
         Ok(())
     }
 
