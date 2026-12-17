@@ -9,6 +9,19 @@ struct Pages {
     objects: [ObjectId; 2],
 }
 
+impl Pages {
+    fn page_reads(&self, rows: &RowSet, offset: u64, out: &mut Vec<IoRequest>) {
+        for (start, object) in [0, 4].into_iter().zip(self.objects) {
+            if !rows.intersect_range(start..start + 4).is_empty() {
+                out.push(IoRequest::new(
+                    ReadTarget::new(object, ByteRead::range(offset, 1024)),
+                    IoIntent::Fetch(FetchPriority::Normal),
+                ));
+            }
+        }
+    }
+}
+
 impl LeafNode for Pages {
     fn row_count(&self) -> u64 {
         8
@@ -17,15 +30,13 @@ impl LeafNode for Pages {
         self.values.dtype()
     }
 
+    // Give probes a distinct range so a scan using probe inputs is observable.
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
-        for (start, object) in [0, 4].into_iter().zip(self.objects) {
-            if !rows.intersect_range(start..start + 4).is_empty() {
-                out.push(IoRequest::new(
-                    ReadTarget::new(object, ByteRead::range(0, 1024)),
-                    IoIntent::Fetch(FetchPriority::Normal),
-                ));
-            }
-        }
+        self.page_reads(rows, 1024, out);
+    }
+
+    fn scan_reads(&self, rows: &RowSet, _: &ReadBuffers, out: &mut Vec<IoRequest>) {
+        self.page_reads(rows, 0, out);
     }
 
     fn decode(
@@ -44,7 +55,7 @@ fn positive_proofs_price_and_prefetch_only_unresolved_pages() -> VortexResult<()
     for project_filter in [false, true] {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
         let objects = ["a0", "a1", "b0", "b1"]
-            .map(|name| scheduler.register(ObjectSpec::nvme(name, Some(1024))));
+            .map(|name| scheduler.register(ObjectSpec::nvme(name, Some(2048))));
         let dt = DType::Primitive(PType::I64, Nullability::NonNullable);
         let dtype = DType::struct_(
             [("a", dt.clone()), ("b", dt.clone()), ("id", dt.clone())],
@@ -105,6 +116,7 @@ fn positive_proofs_price_and_prefetch_only_unresolved_pages() -> VortexResult<()
                         let mut reads = Vec::new();
                         scheduler.take_reads(8, &mut reads);
                         for read in reads {
+                            assert_eq!(read.read, ByteRead::range(0, 1024));
                             let buf = BufferHandle::new_host(ByteBuffer::zeroed(1024));
                             scheduler.complete(read.id, Ok(PhysicalReadResult::new(buf, None)));
                         }
@@ -156,6 +168,7 @@ fn positive_proofs_price_and_prefetch_only_unresolved_pages() -> VortexResult<()
                     scheduler.take_reads(8, &mut reads);
                     rounds += usize::from(!reads.is_empty());
                     for read in reads {
+                        assert_eq!(read.read, ByteRead::range(0, 1024));
                         let i = objects.iter().position(|&id| id == read.object).unwrap();
                         fetched[i] = true;
                         let buf = BufferHandle::new_host(ByteBuffer::zeroed(1024));
