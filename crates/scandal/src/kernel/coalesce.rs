@@ -150,7 +150,7 @@ impl CoalesceConfig {
         let mut sweep = Sweep {
             config: self,
             committed,
-            pending: Vec::new(),
+            pending: smallvec::SmallVec::new(),
             eligible,
             emit,
         };
@@ -283,7 +283,7 @@ mod tests {
                                     useful: 1,
                                     alignment: Alignment::new(1),
                                 },
-                                pending: Vec::new(),
+                                pending: smallvec::SmallVec::new(),
                                 eligible: |_, _| Some(Alignment::new(4)),
                                 emit: |_: Member| {},
                             };

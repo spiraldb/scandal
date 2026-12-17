@@ -65,6 +65,9 @@ struct FlightShard<K, V> {
 /// leadership (when followers remain) or evict the dead slot (when zero followers remain) —
 /// never hanging any worker (`R1`, `S0`).
 pub struct FlightTable<K, V> {
+    #[cfg(all(loom, feature = "loom"))]
+    shards: Arc<Vec<Arc<FlightShard<K, V>>>>,
+    #[cfg(not(all(loom, feature = "loom")))]
     shards: Arc<[Arc<FlightShard<K, V>>]>,
 }
 
@@ -122,7 +125,7 @@ where
     /// Creates an empty `FlightTable`.
     #[must_use]
     pub fn new() -> Self {
-        let shards: Arc<[Arc<FlightShard<K, V>>]> = (0..FLIGHT_SHARDS)
+        let shards: Vec<Arc<FlightShard<K, V>>> = (0..FLIGHT_SHARDS)
             .map(|_| {
                 Arc::new(FlightShard {
                     #[cfg(all(loom, feature = "loom"))]
@@ -136,7 +139,18 @@ where
                 })
             })
             .collect();
-        Self { shards }
+        #[cfg(all(loom, feature = "loom"))]
+        {
+            Self {
+                shards: Arc::new(shards),
+            }
+        }
+        #[cfg(not(all(loom, feature = "loom")))]
+        {
+            Self {
+                shards: Arc::from(shards),
+            }
+        }
     }
 
     #[inline]

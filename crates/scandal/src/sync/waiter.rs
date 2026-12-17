@@ -5,14 +5,14 @@ use loom::sync::Arc;
 #[cfg(all(loom, feature = "loom"))]
 use loom::sync::Mutex;
 #[cfg(all(loom, feature = "loom"))]
-use loom::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+use loom::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(not(all(loom, feature = "loom")))]
 use parking_lot::Mutex;
 #[cfg(not(all(loom, feature = "loom")))]
 use std::sync::Arc;
 #[cfg(not(all(loom, feature = "loom")))]
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use smallvec::SmallVec;
 use std::fmt;
@@ -205,7 +205,7 @@ impl WaitQueue {
             .epoch
             .fetch_add(1, Ordering::SeqCst)
             .wrapping_add(1);
-        if self.inner.waiters_len.load(Ordering::Acquire) == 0 {
+        if self.inner.waiters_len.load(Ordering::SeqCst) == 0 {
             return next_epoch;
         }
 
@@ -230,7 +230,7 @@ impl WaitQueue {
             .epoch
             .fetch_add(1, Ordering::SeqCst)
             .wrapping_add(1);
-        if self.inner.waiters_len.load(Ordering::Acquire) == 0 {
+        if self.inner.waiters_len.load(Ordering::SeqCst) == 0 {
             return next_epoch;
         }
 
@@ -370,11 +370,9 @@ impl Waiter {
 
         let mut guard = queue.lock_wakers();
         let (slot_idx, generation) = guard.insert_unique(waker);
-        queue.waiters_len.store(guard.live_len, Ordering::Release);
+        queue.waiters_len.store(guard.live_len, Ordering::SeqCst);
 
-        fence(Ordering::SeqCst);
-
-        if queue.epoch.load(Ordering::Acquire) != self.observed_epoch {
+        if queue.epoch.load(Ordering::SeqCst) != self.observed_epoch {
             let removed = guard.remove(slot_idx, generation);
             queue.waiters_len.store(guard.live_len, Ordering::Release);
             drop(guard);

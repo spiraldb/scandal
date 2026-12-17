@@ -57,6 +57,9 @@ struct BackingBytesPermit {
 
 impl Drop for BackingBytesPermit {
     fn drop(&mut self) {
+        if self.bytes == 0 {
+            return;
+        }
         let _callbacks = CallbackPanicGuard::enter();
         self.host.release(self.bytes, true);
         if let Some(pools) = self.budget.upgrade() {
@@ -70,16 +73,17 @@ impl Drop for HostBufferOwner {
         // A foreign owner can re-enter admission from its destructor.
         // Keep this refund visible until both allocation and credit go.
         let _callbacks = CallbackPanicGuard::enter();
-        let _turn = if let Some(credit) = self.credit.take() {
+        let _turn = if let Some(mut credit) = self.credit.take() {
             let pools = credit.budget.upgrade();
             if let Some(ref pools) = pools {
                 pools
                     .host
                     .pool
                     .release(credit.bytes, true, pools.host.accountant.as_deref(), true);
-                pools.host_wait.notify_all();
+                let _ = pools.queue.notify_all();
+                credit.bytes = 0;
             }
-            std::mem::forget(credit);
+            drop(credit);
             pools.map(super::InputProgressGuard)
         } else {
             None

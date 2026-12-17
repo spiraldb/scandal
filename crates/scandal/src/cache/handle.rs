@@ -56,17 +56,6 @@ impl fmt::Debug for ScanKvCache {
     }
 }
 
-struct TransientFlightGuard<'a> {
-    flights: &'a FlightTable<CacheKey, Option<ByteBuffer>>,
-    key: CacheKey,
-}
-
-impl Drop for TransientFlightGuard<'_> {
-    fn drop(&mut self) {
-        let _ = self.flights.remove(&self.key);
-    }
-}
-
 impl ScanKvCache {
     /// Returns `true` when the underlying [`KvCache`] backend is purely in-memory.
     #[must_use]

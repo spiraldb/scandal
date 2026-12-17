@@ -727,7 +727,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
         }
         if items.len() < self.shards.len() {
             for (key, value, weight, tier) in items {
-                self.insert_with_tier(key, value, weight, tier);
+                self.insert(key, value, weight, tier);
             }
             return;
         }

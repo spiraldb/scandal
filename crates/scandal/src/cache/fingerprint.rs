@@ -25,7 +25,7 @@ use crate::compile::{ScanProgram, program::PartialMergeStrategy};
 use crate::io::{ObjectIdentity, ObjectRevision};
 use crate::kernel::RowSet;
 use crate::operator::scan::ScanRequest;
-use crate::plan::{AggRequest, DynamicExprUpdates, Emit, UnnestNullHandling, UnnestSpec};
+use crate::plan::{AggRequest, Emit, UnnestNullHandling, UnnestSpec};
 
 use super::{CacheKey, CacheNamespace};
 

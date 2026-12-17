@@ -720,16 +720,17 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                 if let OrderedSpan::Empty(empty_range) = &span
                     && empty_range.start <= guard.next_delivery_row
                 {
-                    guard.next_delivery_row = empty_range.end;
-                    while let Some(entry) = guard.ready.first_entry() {
-                        if *entry.key() > guard.next_delivery_row {
+                    let state = &mut *guard;
+                    state.next_delivery_row = empty_range.end;
+                    while let Some(entry) = state.ready.first_entry() {
+                        if *entry.key() > state.next_delivery_row {
                             break;
                         }
                         if let OrderedSpan::Empty(chained) = entry.get() {
                             let end = chained.end;
                             let _ = entry.remove();
-                            if end > guard.next_delivery_row {
-                                guard.next_delivery_row = end;
+                            if end > state.next_delivery_row {
+                                state.next_delivery_row = end;
                             }
                         } else {
                             break;

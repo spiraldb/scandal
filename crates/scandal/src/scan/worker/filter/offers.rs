@@ -361,9 +361,14 @@ impl ScanWorker {
 fn has_only_fixed_input_leaves(plan: &Plan) -> bool {
     match plan {
         Plan::Leaf(leaf) => leaf.has_fixed_inputs(),
-        Plan::Struct { fields, .. } => fields
-            .iter()
-            .all(|(_, field)| has_only_fixed_input_leaves(field)),
+        Plan::Struct { fields, .. } => {
+            let n = fields.dtype().as_struct_fields().len();
+            (0..n).all(|i| {
+                fields
+                    .resident_field_plan(crate::plan::FieldOrdinal(i))
+                    .is_some_and(|p| has_only_fixed_input_leaves(&p))
+            })
+        }
         _ => false,
     }
 }
