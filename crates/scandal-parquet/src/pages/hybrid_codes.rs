@@ -482,7 +482,7 @@ impl HybridRleDecoder {
                             dict.len()
                         );
                         for &code in slice {
-                            output.push(dict[code as usize]);
+                            output.push(i32::from_le_bytes(dict[code as usize]));
                         }
                     }
                 }

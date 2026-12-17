@@ -765,7 +765,7 @@ impl ParquetRowGroupShared {
             });
             let _ = state
                 .locations
-                .set(sound.then(|| Arc::from(offset.page_locations())));
+                .set(sound.then(|| Arc::from(offset.page_locations().as_slice())));
             sound
         };
         let all_indexed = match projected {

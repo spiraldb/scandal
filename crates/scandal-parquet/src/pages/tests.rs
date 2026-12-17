@@ -1635,6 +1635,7 @@ fn legacy_levels_are_msb_first_and_ignore_tail_padding() -> VortexResult<()> {
 
 #[test]
 fn offset_index_rejects_duplicate_first_row_index() {
+    use parquet::file::page_index::offset_index::PageLocation;
     let locs = vec![
         PageLocation {
             offset: 100,

@@ -27,6 +27,7 @@ impl SingleColumnRowGroup<'_> {
         let mut reader = self.page_reader().map_err(|e| vortex_err!("{e}"))?;
         let mut views = BufferMut::<BinaryView>::with_capacity(count);
         let mut dict = BufferMut::<BinaryView>::empty();
+        let mut validated = Vec::<u64>::new();
         let mut backing = Vec::<ByteBuffer>::new();
         while start < self.last_needed_row {
             let Some(meta) = reader.peek_next_page().map_err(|e| vortex_err!("{e}"))? else {
@@ -98,12 +99,10 @@ impl SingleColumnRowGroup<'_> {
                             &mut dict,
                         )?;
                         backing.push(ByteBuffer::from(values.clone()));
+                        if dtype.is_utf8() {
+                            validated.resize(dict.len().div_ceil(64), 0);
+                        }
                     }
-                    let mut validated = if dtype.is_utf8() {
-                        vec![0u64; dict.len().div_ceil(64)]
-                    } else {
-                        Vec::new()
-                    };
                     let mut codes = SelectedCodes::new(&bytes, n)?;
                     for i in indices {
                         let code = codes.code(i)? as usize;

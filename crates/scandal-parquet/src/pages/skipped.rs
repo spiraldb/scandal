@@ -157,7 +157,7 @@ impl super::ParquetPageDecoder {
             rows,
             slices,
             eager_dict,
-            shared_dict_page.clone(),
+            shared_dict_page.as_ref().map(Arc::clone),
             cached_meta,
             boundary_page_cache.map(Arc::clone),
         )? {
@@ -386,7 +386,8 @@ impl super::ParquetPageDecoder {
                 return Ok(builder_with_capacity(&codes_dtype, 0).finish());
             }
             let win_end = window_range.start.saturating_add(effective_win_len);
-            let mut fused_codes = BufferMut::<u32>::with_capacity(total_sel_rows + 16);
+            let mut fused_codes =
+                BufferMut::<u32>::with_capacity(total_sel_rows.saturating_add(16));
             let mut validity_buf: Option<BitBufferMut> = None;
             let mut scratch = BufferMut::<u32>::empty();
             let first = locs
@@ -504,8 +505,8 @@ impl super::ParquetPageDecoder {
                     });
                     vbits.append_buffer(valid);
                     let mut p_idx = 0usize;
-                    for row in 0..item.page_rows {
-                        if valid.value(row) {
+                    for live in valid.iter() {
+                        if live {
                             fused_codes.push(present[p_idx]);
                             p_idx += 1;
                         } else {
@@ -991,15 +992,21 @@ impl super::ParquetPageDecoder {
             && local_runs[0].len() * 4 >= page_valid.logical_len()
         {
             let run = &local_runs[0];
-            let mut all_codes = BufferMut::<u32>::with_capacity(page_valid.logical_len() + 16);
+            let mut all_codes = BufferMut::<u32>::with_capacity(page_valid.logical_len());
             Self::append_present_codes(
                 page,
                 &encoded_codes,
                 page_valid.present_count(),
-                dict_len,
+                None,
                 &mut all_codes,
             )?;
             let sliced = all_codes.freeze().slice(run.clone());
+            if let Some(len) = dict_len {
+                vortex_ensure!(
+                    sliced.as_slice().iter().all(|&code| (code as usize) < len),
+                    "Selected dictionary code out of bounds"
+                );
+            }
             let present_sel = if collect_present_sel {
                 sliced.as_slice().to_vec()
             } else {

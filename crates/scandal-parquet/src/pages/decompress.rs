@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 
 use bytes::{Buf, Bytes};
 use parquet::basic::{Compression, Encoding, PageType};
