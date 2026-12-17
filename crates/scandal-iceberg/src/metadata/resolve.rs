@@ -54,15 +54,18 @@ pub struct DeletionVector {
 // Union ordinals are local to each Avro schema. Iceberg groups all NaNs
 // together but distinguishes positive and negative zero.
 fn same_value(left: &Value, right: &Value) -> bool {
+    // Distinct manifest generations may use either side of a legal type
+    // promotion. Widen first so comparisons never discard low bits.
+    let same_float = |a: f64, b: f64| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
     match (left, right) {
         (Value::Union(_, value), _) => same_value(value, right),
         (_, Value::Union(_, value)) => same_value(left, value),
-        (Value::Float(a), Value::Float(b)) => {
-            a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+        (Value::Int(a), Value::Long(b)) | (Value::Long(b), Value::Int(a)) => i64::from(*a) == *b,
+        (Value::Float(a), Value::Float(b)) => same_float(f64::from(*a), f64::from(*b)),
+        (Value::Float(a), Value::Double(b)) | (Value::Double(b), Value::Float(a)) => {
+            same_float(f64::from(*a), *b)
         }
-        (Value::Double(a), Value::Double(b)) => {
-            a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
-        }
+        (Value::Double(a), Value::Double(b)) => same_float(*a, *b),
         _ => left == right,
     }
 }
