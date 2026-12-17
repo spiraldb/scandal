@@ -258,6 +258,7 @@ fn clipped_resident_table_binds_bounds_before_projecting_counts() -> VortexResul
         .map(|zone| zone.as_ref().unwrap().null_count)
         .collect();
     assert_eq!(nulls, [None, Some(2), None]);
+    assert!(decoded.stats.get().is_none(), "unpacked unrelated zones");
     Ok(())
 }
 

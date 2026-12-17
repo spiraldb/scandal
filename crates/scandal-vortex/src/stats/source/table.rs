@@ -57,8 +57,24 @@ impl ZoneTable for WindowTable {
     }
 
     fn stats(&self, _: &mut ExecutionCtx) -> VortexResult<Arc<[Option<ZoneStats>]>> {
-        let stats = self.table.stats(&mut self.session.create_execution_ctx())?;
-        Ok(self.window.projected_stats(&stats).into())
+        let mut ctx = self.session.create_execution_ctx();
+        if self.window.rows == (0..self.window.full_rows) {
+            return self.table.stats(&mut ctx);
+        }
+        if let Some(stats) = self.table.stats.get() {
+            return Ok(self.window.projected_stats(stats).into());
+        }
+        // Independent workers must not each unpack the entire physical table
+        // for a scalar fallback on their own split.
+        (0..self.zones())
+            .map(|zone| {
+                let Some((idx, rows, physical)) = self.window.coverage(zone) else {
+                    return Ok(None);
+                };
+                let stats = self.table.columns.stat_at(idx, &mut ctx)?;
+                Ok(Some(stats.project_to_subrange(rows, physical)))
+            })
+            .collect()
     }
 
     fn proof_column(
