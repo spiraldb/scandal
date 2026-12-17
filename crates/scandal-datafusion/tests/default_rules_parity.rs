@@ -657,6 +657,74 @@ async fn register_parquet_and_baseline(
 }
 
 #[tokio::test]
+async fn reuse_grouped_sums_preserves_decimal_type_and_join_multiplicity() -> DFResult<()> {
+    let keys = |values: Vec<Option<i64>>| Arc::new(Int64Array::from(values)) as ArrayRef;
+    let dim =
+        RecordBatch::try_from_iter([("k", keys(vec![Some(1), Some(1), Some(2), Some(3), None]))])?;
+    let amounts =
+        Decimal128Array::from(vec![Some(175), None, Some(-25), None, Some(-50), Some(300)])
+            .with_precision_and_scale(15, 2)?;
+    let other = Decimal128Array::from(vec![100; 6]).with_precision_and_scale(15, 2)?;
+    let fact = RecordBatch::try_from_iter([
+        (
+            "k",
+            keys(vec![Some(1), Some(1), Some(1), Some(2), Some(3), None]),
+        ),
+        ("amount", Arc::new(amounts) as ArrayRef),
+        ("other", Arc::new(other) as ArrayRef),
+        (
+            "units",
+            keys(vec![Some(2), Some(3), None, Some(1), Some(2), None]),
+        ),
+    ])?;
+    let baseline = make_baseline_df_ctx(2);
+    let ctx = SessionContext::new_with_state(
+        SessionStateBuilder::new_with_default_features()
+            .with_config(SessionConfig::new().with_target_partitions(2))
+            .with_optimizer_rule(Arc::new(scandal_datafusion::ReuseGroupedSums))
+            .with_scandal_optimizer_rules()
+            .build(),
+    );
+    let dir = TempDir::new()?;
+    register_parquet_and_baseline(&dir, &ctx, &baseline, "fact", fact).await?;
+    baseline.register_batch("dim", dim.clone())?;
+    ctx.register_batch("dim", dim)?;
+
+    let sql = "SELECT d.k, SUM(fact.amount) FROM dim d JOIN fact ON d.k = fact.k
+               WHERE d.k IN (SELECT k FROM fact GROUP BY k HAVING SUM(amount) > 0)
+               GROUP BY d.k";
+    let scans = |plan: &str| {
+        plan.matches("ScandalExec:").count() + plan.matches("ScandalGroupByExec:").count()
+    };
+    let plan = physical_plan_string(&ctx, sql).await?;
+    assert_eq!(scans(&plan), 1, "{plan}");
+    let expected = baseline.sql(sql).await?.collect().await?;
+    let actual = ctx.sql(sql).await?.collect().await?;
+    let rows = batches_to_canonical_rows(&actual, false);
+    assert_eq!(rows, batches_to_canonical_rows(&expected, false));
+    assert_eq!(rows, vec![vec!["1", "3.00"]]);
+    assert_eq!(actual[0].schema(), expected[0].schema());
+
+    let integers = sql
+        .replace("SUM(fact.amount)", "SUM(fact.units) AS total")
+        .replace("HAVING SUM(amount)", "HAVING SUM(units)");
+    let plan = physical_plan_string(&ctx, &integers).await?;
+    assert_eq!(scans(&plan), 1, "{plan}");
+    assert_query_parity(&baseline, &ctx, &integers, &integers, false, "integer sum").await?;
+
+    for different in [
+        sql.replace("FROM fact GROUP", "FROM fact WHERE amount < 0 GROUP"),
+        sql.replace("HAVING SUM(amount)", "HAVING SUM(other)"),
+        sql.replace("SUM(fact.amount)", "SUM(DISTINCT fact.amount)"),
+    ] {
+        let plan = physical_plan_string(&ctx, &different).await?;
+        assert_eq!(scans(&plan), 2, "{plan}");
+        assert_query_parity(&baseline, &ctx, &different, &different, false, "sum").await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn share_existence_checks_preserves_duplicates_and_null_semantics() -> DFResult<()> {
     let ints = |values: Vec<i64>| Arc::new(Int64Array::from(values)) as ArrayRef;
     let nullable = |values: &[Option<i64>]| Arc::new(Int64Array::from(values.to_vec())) as ArrayRef;

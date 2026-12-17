@@ -10,7 +10,7 @@ use datafusion::logical_expr::{
 };
 use datafusion::optimizer::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 
-use super::{equijoin, reusable};
+use super::{comparison, equijoin, reusable};
 
 /// Combine EXISTS over a key with NOT EXISTS over a filtered subset, both
 /// testing for a value different from the candidate's. Per-key extrema of
@@ -208,22 +208,4 @@ impl<'a> Check<'a> {
             ..semi.clone()
         }))
     }
-}
-
-// Filtering moves inside two aggregates. Never duplicate a UDF or a
-// fallible computation in this transformation.
-fn comparison(expr: &Expr) -> bool {
-    let Expr::BinaryExpr(expr) = expr else {
-        return false;
-    };
-    matches!(
-        expr.op,
-        Operator::Eq
-            | Operator::NotEq
-            | Operator::Gt
-            | Operator::GtEq
-            | Operator::Lt
-            | Operator::LtEq
-    ) && matches!(expr.left.as_ref(), Expr::Column(_))
-        && matches!(expr.right.as_ref(), Expr::Column(_) | Expr::Literal(_, _))
 }

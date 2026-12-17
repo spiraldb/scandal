@@ -13,7 +13,7 @@ use datafusion::logical_expr::{
 };
 use datafusion::optimizer::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 
-use super::{equijoin, reusable, safe_body, unalias};
+use super::{equijoin, projected_input, reusable, safe_body, unalias};
 
 /// Share rows between a filtered inner join and a grouped aggregate used
 /// to test those same rows. Install with `SessionStateBuilder::with_optimizer_rule`
@@ -51,17 +51,6 @@ impl OptimizerRule for ShareFilteredAggregates {
             return Ok(Transformed::no(plan));
         }
         inputs.share(&plan).map(Transformed::yes)
-    }
-}
-
-fn projected_input(input: &Arc<LogicalPlan>) -> Option<&Arc<LogicalPlan>> {
-    match input.as_ref() {
-        LogicalPlan::Projection(p) => p
-            .expr
-            .iter()
-            .all(|e| matches!(e, Expr::Column(_)))
-            .then_some(&p.input),
-        _ => Some(input),
     }
 }
 

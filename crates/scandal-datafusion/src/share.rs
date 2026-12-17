@@ -1,9 +1,11 @@
-//! Opt-in sharing of grouped results and filtered inputs through DataFusion CTEs.
+//! Opt-in DataFusion rules for sharing grouped results and filtered inputs.
 
 mod existence;
 mod filtered;
+mod sums;
 pub use existence::ShareExistenceChecks;
 pub use filtered::ShareFilteredAggregates;
+pub use sums::ReuseGroupedSums;
 
 use std::sync::Arc;
 
@@ -17,7 +19,7 @@ use datafusion::functions_aggregate::sum::Sum;
 use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::{
     Expr, Join, LogicalPlan, MaterializedCte, MaterializedCteId, MaterializedCtePlan,
-    MaterializedCteScan, SubqueryAlias, TableScan,
+    MaterializedCteScan, Operator, SubqueryAlias, TableScan,
 };
 use datafusion::optimizer::analyzer::AnalyzerRule;
 
@@ -263,4 +265,33 @@ fn share(plan: LogicalPlan, alias: SubqueryAlias) -> Result<Transformed<LogicalP
     Ok(Transformed::yes(LogicalPlan::MaterializedCte(
         MaterializedCtePlan::Cte(cte),
     )))
+}
+
+fn projected_input(input: &Arc<LogicalPlan>) -> Option<&Arc<LogicalPlan>> {
+    match input.as_ref() {
+        LogicalPlan::Projection(p) => p
+            .expr
+            .iter()
+            .all(|e| matches!(e, Expr::Column(_)))
+            .then_some(&p.input),
+        _ => Some(input),
+    }
+}
+
+// Only accept a simple comparison. Never duplicate a UDF or a
+// fallible computation in this transformation.
+fn comparison(expr: &Expr) -> bool {
+    let Expr::BinaryExpr(expr) = expr else {
+        return false;
+    };
+    matches!(
+        expr.op,
+        Operator::Eq
+            | Operator::NotEq
+            | Operator::Gt
+            | Operator::GtEq
+            | Operator::Lt
+            | Operator::LtEq
+    ) && matches!(expr.left.as_ref(), Expr::Column(_))
+        && matches!(expr.right.as_ref(), Expr::Column(_) | Expr::Literal(_, _))
 }

@@ -80,8 +80,9 @@ use scandal_bench::plan_metrics::{ScandalPlanMetrics, extract_scandal_plan_metri
 use scandal_bench::tpch_gen::{SqlBenchDatasets, SqlDatasetGen, TableFiles, tpch_queries};
 use scandal_bench::{ThrottledMetrics, ThrottledObjectStore};
 use scandal_datafusion::{
-    ScandalExec, ScandalFormat, ScandalObjectEntry, ScandalTableConfig, ScandalTableProvider,
-    SessionStateBuilderExt, ShareExistenceChecks, ShareFilteredAggregates, ShareGroupedAggregates,
+    ReuseGroupedSums, ScandalExec, ScandalFormat, ScandalObjectEntry, ScandalTableConfig,
+    ScandalTableProvider, SessionStateBuilderExt, ShareExistenceChecks, ShareFilteredAggregates,
+    ShareGroupedAggregates,
 };
 use vortex::VortexSessionDefault;
 use vortex_datafusion::{VortexFormat, VortexFormatFactory, VortexTableOptions};
@@ -993,6 +994,7 @@ async fn build_engine_context(
             .with_analyzer_rule(Arc::new(ShareGroupedAggregates))
             .with_optimizer_rule(Arc::new(ShareFilteredAggregates))
             .with_optimizer_rule(Arc::new(ShareExistenceChecks))
+            .with_optimizer_rule(Arc::new(ReuseGroupedSums))
             .with_scandal_optimizer_rules();
     }
 
