@@ -1,5 +1,7 @@
 //! DataFusion 56 SQL TPC-H (`SF=0.1` / `SF=1.0`) & ClickBench (`hits`)
 //! Native and Scandal readers, with and without Scandal optimizer rules.
+//! The `+opt` variants include the opt-in `ShareGroupedAggregates` analyzer
+//! alongside the physical rules. Q15 exercises repeated grouped CTEs.
 //!
 //! Compares on identical Parquet (Zstd-3 + PageIndex) and Vortex (`8,192`-row blocks) files:
 //! 1. `df-parquet`: DataFusion 56 native `ParquetExec` (`enable_page_index`, `pruning`,
@@ -78,7 +80,7 @@ use scandal_bench::tpch_gen::{SqlBenchDatasets, SqlDatasetGen, TableFiles, tpch_
 use scandal_bench::{ThrottledMetrics, ThrottledObjectStore};
 use scandal_datafusion::{
     ScandalExec, ScandalFormat, ScandalObjectEntry, ScandalTableConfig, ScandalTableProvider,
-    SessionStateBuilderExt,
+    SessionStateBuilderExt, ShareGroupedAggregates,
 };
 use vortex::VortexSessionDefault;
 use vortex_datafusion::{VortexFormat, VortexFormatFactory, VortexTableOptions};
@@ -986,7 +988,9 @@ async fn build_engine_context(
         file_formats.push(Arc::clone(&factory) as _);
     }
     if variant.uses_opt_rules() {
-        state_builder = state_builder.with_scandal_optimizer_rules();
+        state_builder = state_builder
+            .with_analyzer_rule(Arc::new(ShareGroupedAggregates))
+            .with_scandal_optimizer_rules();
     }
 
     let ctx = SessionContext::new_with_state(state_builder.build());

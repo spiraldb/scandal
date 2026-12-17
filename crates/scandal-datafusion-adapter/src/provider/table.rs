@@ -67,7 +67,9 @@ impl ScandalTable {
         }
     }
 
-    pub(crate) const fn is_reusable(&self) -> bool {
+    /// Whether this snapshot can serve independent scans of the same data.
+    #[must_use]
+    pub const fn is_reusable(&self) -> bool {
         matches!(self.execution, Execution::Reusable)
     }
 

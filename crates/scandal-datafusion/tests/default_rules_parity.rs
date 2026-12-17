@@ -30,8 +30,10 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef};
 use bytes::Bytes;
 use datafusion::common::Result as DFResult;
-use datafusion::datasource::MemTable;
+use datafusion::common::tree_node::Transformed;
+use datafusion::datasource::{MemTable, provider_as_source};
 use datafusion::execution::SessionStateBuilder;
+use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::displayable;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use object_store::memory::InMemory;
@@ -515,6 +517,120 @@ async fn default_rules_aggregate_distinct_groupby_topk_parity_vortex_parquet_mix
         }
     }
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn reuse_filtered_grouped_sum_for_scalar_max() -> DFResult<()> {
+    // Groups 1 and 2 tie at 10. Group 3 has only NULLs after the filter.
+    let batch = RecordBatch::try_from_iter([
+        (
+            "grp",
+            Arc::new(Int32Array::from(vec![1, 2, 3, 1, 2, 3])) as ArrayRef,
+        ),
+        (
+            "amount",
+            Arc::new(Int64Array::from(vec![
+                Some(4),
+                Some(10),
+                None,
+                Some(6),
+                None,
+                Some(90),
+            ])) as ArrayRef,
+        ),
+        (
+            "id",
+            Arc::new(Int64Array::from_iter_values(0..6)) as ArrayRef,
+        ),
+    ])?;
+    let baseline = make_baseline_df_ctx(2);
+    baseline.register_batch("sales", batch.clone())?;
+    let dir = TempDir::new()?;
+    let sql = "WITH totals AS (
+                   SELECT grp, SUM(amount) AS revenue FROM sales WHERE id < 5 GROUP BY grp
+               )
+               SELECT grp, revenue FROM totals
+               WHERE revenue = (SELECT MAX(revenue) FROM totals)";
+    for (name, format, bytes) in [
+        (
+            "sales.parquet",
+            ScandalFormat::Parquet,
+            write_parquet_bytes(&batch, 3),
+        ),
+        (
+            "sales.vortex",
+            ScandalFormat::Vortex,
+            write_vortex_bytes(&make_vortex_writer_session(), &batch, 3),
+        ),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(
+            &path,
+            bytes.map_err(|e| datafusion::error::DataFusionError::External(e.into()))?,
+        )?;
+        let ctx = SessionContext::new_with_state(
+            SessionStateBuilder::new_with_default_features()
+                .with_config(SessionConfig::new().with_target_partitions(2))
+                .with_analyzer_rule(Arc::new(scandal_datafusion::ShareGroupedAggregates))
+                .with_scandal_optimizer_rules()
+                .build(),
+        );
+        let provider =
+            ScandalTableProvider::try_from_local_path(format, &path, ScandalTableConfig::new())
+                .await?;
+        ctx.register_table("sales", Arc::new(provider.clone()))?;
+
+        let plan = physical_plan_string(&ctx, sql).await?;
+        assert_eq!(plan.matches("MaterializedCteExec:").count(), 1, "{plan}");
+        assert_eq!(
+            plan.matches("MaterializedCteScanExec:").count(),
+            2,
+            "{plan}"
+        );
+        // A pushed grouping owns its scan and is itself a leaf.
+        let scan_count =
+            |p: &str| p.matches("ScandalExec:").count() + p.matches("ScandalGroupByExec:").count();
+        assert_eq!(scan_count(&plan), 1, "{plan}");
+        assert_query_parity(&baseline, &ctx, sql, sql, false, name).await?;
+
+        // DataFusion compares table names and projections but ignores the
+        // source. A new binding for one occurrence must prevent reuse.
+        let original = ctx.sql(sql).await?.into_unoptimized_plan();
+        let mut replacement = Some(provider_as_source(Arc::new(provider)));
+        let rebound = original
+            .clone()
+            .transform_down_with_subqueries(|mut node| {
+                if let LogicalPlan::TableScan(scan) = &mut node
+                    && let Some(source) = replacement.take()
+                {
+                    scan.source = source;
+                    return Ok(Transformed::yes(node));
+                }
+                Ok(Transformed::no(node))
+            })?
+            .data;
+        assert_eq!(original, rebound);
+        let physical = ctx.state().create_physical_plan(&rebound).await?;
+        let plan = displayable(physical.as_ref()).indent(true).to_string();
+        assert_eq!(scan_count(&plan), 2, "{plan}");
+
+        // Each reference must evaluate its own random predicate.
+        let volatile = sql.replace("id < 5", "id < 5 AND uuid() < '8'");
+        let plan = physical_plan_string(&ctx, &volatile).await?;
+        assert!(!plan.contains("MaterializedCteExec:"), "{plan}");
+        assert_eq!(scan_count(&plan), 2, "{plan}");
+
+        // The inline optimizer can prune unused outputs. Materializing the
+        // whole CTE would evaluate the unused division by zero.
+        let dead = sql.replace(
+            "AS revenue",
+            "AS revenue, SUM(amount / (id - id)) AS unused",
+        );
+        let plan = physical_plan_string(&ctx, &dead).await?;
+        assert!(!plan.contains("MaterializedCteExec:"), "{plan}");
+        assert_query_parity(&baseline, &ctx, &dead, &dead, false, name).await?;
+    }
     Ok(())
 }
 
