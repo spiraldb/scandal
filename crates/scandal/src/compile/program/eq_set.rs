@@ -17,6 +17,8 @@ use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::{BooleanOperator, CompareOperator};
 use vortex_functions::list_contains::{InList, ListContains};
 
+use crate::compile::membership::literal_value;
+
 /// Normalized single-column equality or list-membership set extracted from a filter conjunct.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EqSet {
@@ -62,7 +64,7 @@ impl EqSet {
             let needle = expr.child(0);
             let list_expr = expr.child(1);
             let path = extract_field_path(needle)?;
-            let list_scalar = list_expr.as_opt::<Literal>()?;
+            let list_scalar = literal_value(list_expr.as_scalar()?)?;
             let list_val = list_scalar.as_list_opt()?;
             let elems = list_val.elements()?;
             #[allow(clippy::mutable_key_type)]

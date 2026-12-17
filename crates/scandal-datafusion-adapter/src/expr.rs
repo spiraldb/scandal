@@ -29,6 +29,7 @@ use datafusion::physical_expr_common::physical_expr::{
     is_volatile, snapshot_generation, snapshot_physical_expr,
 };
 use datafusion::physical_plan::joins::HashTableLookupExpr;
+use scandal::compile::membership::prepare_membership;
 use scandal::plan::FieldOrdinal;
 
 use crate::convert::ExpressionConverter;
@@ -1435,7 +1436,7 @@ impl DynamicExpressionSource for ScandalDynamicFilterSource {
                 Ok(VortexTransformed::no(node))
             })?
             .into_inner();
-        find_between(expr.bind(scope)?)
+        find_between(expr.bind(scope)?).map(prepare_membership)
     }
 }
 
@@ -1500,6 +1501,7 @@ mod tests {
 
     use vortex::VortexSessionDefault;
     use vortex::functions::dynamic_expression::DynamicExpression;
+    use vortex::functions::list_contains::PreparedSet;
     use vortex_array::arrays::bool::BoolArrayExt;
     use vortex_array::arrays::{BoolArray, StructArray};
     use vortex_array::builders::DecimalBuilder;
@@ -1628,6 +1630,49 @@ mod tests {
         let clauses = MembershipClause::extract_all(&pred.bind(&dtype)?);
         assert_eq!(clauses.len(), 1);
         assert_eq!(clauses[0].literals.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_in_list_is_shared_until_the_build_keys_change()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let session = VortexSession::default();
+        let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int32, false)]));
+        let key: Arc<dyn PhysicalExpr> = Arc::new(PhysicalColumn::new("key", 0));
+        let list = |values: Vec<i32>| {
+            PhysicalInListExpr::try_new_from_array(
+                Arc::clone(&key),
+                Arc::new(Int32Array::from(values)),
+                false,
+                &schema,
+            )
+        };
+        let source = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&key)],
+            Arc::new(list(vec![2, 4, 6])?),
+        ));
+        let dynamic = Arc::clone(&source) as Arc<dyn PhysicalExpr>;
+        let pred = convert_dynamic_filter_to_vortex(&dynamic, &[0], &schema, &schema, &session)
+            .ok_or("missing dynamic filter")?
+            .bind(&session.arrow().from_arrow_schema(&schema)?)?;
+        let options = pred.as_opt::<DynamicExpression>().ok_or("missing source")?;
+        let scope = session
+            .arrow()
+            .from_arrow_schema(&Schema::new(vec![Field::new("0", DataType::Int32, false)]))?;
+        let current = || options.current(&scope);
+        let a = current()?;
+        let b = current()?;
+        let mut ctx = session.create_execution_ctx();
+        let set = a.child(1).as_::<PreparedSet>();
+        assert!(std::ptr::eq(
+            set.elements(&mut ctx)?,
+            b.child(1).as_::<PreparedSet>().elements(&mut ctx)?
+        ));
+        source.update(Arc::new(list(vec![2, 6])?))?;
+        let next = current()?;
+        let new_set = next.child(1).as_::<PreparedSet>();
+        assert_eq!(set.elements(&mut ctx)?.len(), 3);
+        assert_eq!(new_set.elements(&mut ctx)?.len(), 2);
         Ok(())
     }
 
