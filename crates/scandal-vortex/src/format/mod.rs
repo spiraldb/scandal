@@ -167,6 +167,22 @@ impl LazyNode for VortexFileNode {
         scandal::RowDomain::Exact(self.footer.layout().row_count())
     }
 
+    fn split_descriptor(&self) -> Option<scandal::SplitDescriptor> {
+        let row_count = self.footer.layout().row_count();
+        Some(scandal::SplitDescriptor::new(
+            0..row_count,
+            row_count,
+            vec![scandal::SplitObjectDescriptor {
+                format: "vortex".to_owned(),
+                uri: self.object.identity.location.as_ref().to_owned(),
+                size_bytes: self.object.object_len_bytes,
+                row_count: Some(row_count),
+                metadata: std::collections::BTreeMap::new(),
+            }],
+            Vec::new(),
+        ))
+    }
+
     fn exact_summary_with_budget(
         &self,
         request: &AggRequest,

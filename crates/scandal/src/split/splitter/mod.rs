@@ -36,6 +36,21 @@ pub struct Split {
     pub plan: Arc<Plan>,
 }
 
+impl Split {
+    /// Builds a serializable [`crate::split::SplitDescriptor`] for this split.
+    #[must_use]
+    pub fn descriptor(&self) -> crate::split::SplitDescriptor {
+        let mut objects = Vec::new();
+        crate::split::wire::collect_object_descriptors(&self.plan, &mut objects);
+        crate::split::SplitDescriptor::new(
+            self.root_row_range.clone(),
+            self.estimated_live_rows,
+            objects,
+            Vec::new(),
+        )
+    }
+}
+
 /// Explicit observable state of [`Splitter`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SplitterState {

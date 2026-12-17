@@ -164,6 +164,21 @@ impl LazyNode for ParquetFile {
         scandal::RowDomain::Exact(self.row_count)
     }
 
+    fn split_descriptor(&self) -> Option<scandal::SplitDescriptor> {
+        Some(scandal::SplitDescriptor::new(
+            0..self.row_count,
+            self.row_count,
+            vec![scandal::SplitObjectDescriptor {
+                format: "parquet".to_owned(),
+                uri: self.object.identity.location.as_ref().to_owned(),
+                size_bytes: self.object.object_len_bytes.or(Some(self.file_len)),
+                row_count: Some(self.row_count),
+                metadata: std::collections::BTreeMap::new(),
+            }],
+            Vec::new(),
+        ))
+    }
+
     fn exact_summary_with_budget(
         &self,
         request: &AggRequest,

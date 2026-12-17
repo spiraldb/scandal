@@ -117,3 +117,57 @@ pub extern "C" fn scandal_splits_free(splits: *mut ScandalSplits) {
         }
     });
 }
+
+/// Serializes `splits` as a NUL-terminated JSON UTF-8 `SplitManifest` string.
+/// The caller must free `*out_json` with `scandal_splits_json_free`.
+#[unsafe(no_mangle)]
+#[allow(unsafe_code)]
+pub extern "C" fn scandal_splits_to_json(
+    splits: *const ScandalSplits,
+    out_json: *mut *mut std::ffi::c_char,
+    out_err: *mut ScandalError,
+) -> ScandalStatus {
+    ffi_guard(out_err, || {
+        if splits.is_null() {
+            return Err((
+                ScandalStatus::InvalidArg,
+                "splits must not be null".to_owned(),
+            ));
+        }
+        if out_json.is_null() {
+            return Err((
+                ScandalStatus::InvalidArg,
+                "out_json must not be null".to_owned(),
+            ));
+        }
+        // SAFETY: `splits` is non-null and valid.
+        let manifest = unsafe { scandal::SplitManifest::from_splits(&(*splits).splits) };
+        let json = manifest.to_json_string().map_err(|e| {
+            (
+                ScandalStatus::Internal,
+                format!("failed to serialize splits to JSON: {e}"),
+            )
+        })?;
+        let c_str = std::ffi::CString::new(json).map_err(|e| {
+            (
+                ScandalStatus::Internal,
+                format!("JSON contains interior NUL byte: {e}"),
+            )
+        })?;
+        // SAFETY: `out_json` was checked non-null.
+        unsafe { *out_json = c_str.into_raw() };
+        Ok(())
+    })
+}
+
+/// Frees a JSON string created by `scandal_splits_to_json`.
+#[unsafe(no_mangle)]
+#[allow(unsafe_code)]
+pub extern "C" fn scandal_splits_json_free(json: *mut std::ffi::c_char) {
+    ffi_void_guard(|| {
+        if !json.is_null() {
+            // SAFETY: `json` was allocated with `CString::into_raw`.
+            unsafe { drop(std::ffi::CString::from_raw(json)) };
+        }
+    });
+}
