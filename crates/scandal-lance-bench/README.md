@@ -1,5 +1,7 @@
 # Lance scan comparison
 
+See the [one-million-row results and raw samples](../../docs/performance/lance-v2.md) for both file layouts and the Lance thread settings used in each run.
+
 Run from the workspace root with positive arguments for input rows, rounds and maximum rows per file. The first command shows the defaults. The second exercises snapshot planning across fragments.
 
 ```sh
