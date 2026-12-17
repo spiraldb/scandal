@@ -15,6 +15,8 @@ pub struct ResolvedSnapshot {
 
 #[derive(Clone, Debug)]
 pub struct DataFile {
+    /// Manifest format identifier, preserved for host dispatch.
+    pub file_format: String,
     pub path: String,
     pub file_size: u64,
     pub row_count: u64,
@@ -184,7 +186,7 @@ impl ResolvedSnapshot {
                     }
                     continue;
                 }
-                if !f.file_format.eq_ignore_ascii_case("parquet")
+                if f.file_format.trim().is_empty()
                     || f.referenced_data_file.is_some()
                     || f.content_offset.is_some()
                     || f.content_size_in_bytes.is_some()
@@ -203,6 +205,7 @@ impl ResolvedSnapshot {
                     }
                 }
                 files.push(DataFile {
+                    file_format: f.file_format,
                     path: f.file_path,
                     file_size: f.file_size_in_bytes as u64,
                     row_count: f.record_count as u64,

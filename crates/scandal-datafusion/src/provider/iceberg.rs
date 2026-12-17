@@ -9,16 +9,15 @@ use datafusion::common::{DataFusionError, Result as DFResult};
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::ObjectStore;
 
-use scandal::format::FileFormat;
-use scandal::plan::{LazyNode, Plan, SchemaEvolution};
+use crate::formats::ManifestFile;
+use scandal::plan::{LazyNode, Plan};
 use scandal_iceberg::IcebergTable;
-use scandal_parquet::ParquetFormat;
 use vortex_arrow::ArrowSessionExt;
 
 use super::{
     ScandalObjectEntry, ScandalStorage, ScandalTable, ScandalTableConfig, ScandalTableProvider,
 };
-use crate::IcebergPartitionEntry;
+use crate::{IcebergPartitionEntry, ScandalFormat};
 use scandal_datafusion_adapter::provider::{
     ScandalTableProvider as Provider, exposed_schema, join_format_names, resolve_entry_size,
 };
@@ -53,11 +52,6 @@ where
         .await
 }
 
-struct ManifestFile {
-    schema: Arc<SchemaEvolution>,
-    dv_cardinality: Option<u64>,
-}
-
 impl ScandalTableProvider {
     /// Opens an Apache Iceberg v3 snapshot from its manifest entries as one [`IcebergTable`].
     /// The caller must resolve Iceberg field IDs to table columns before registration. This
@@ -73,31 +67,34 @@ impl ScandalTableProvider {
         entries: impl IntoIterator<Item = IcebergPartitionEntry>,
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
-        Self::register_iceberg(store, entries.into_iter().collect(), config, None).await
-    }
-
-    async fn register_iceberg(
-        store: Arc<dyn ObjectStore>,
-        mut entries: Vec<IcebergPartitionEntry>,
-        config: ScandalTableConfig,
-        metadata: Option<Vec<ManifestFile>>,
-    ) -> DFResult<Self> {
+        let mut entries = entries.into_iter().collect::<Vec<_>>();
         pin_data_files(&mut entries, config.lazy_footer_concurrency, |file| {
             resolve_entry_size(&store, file)
         })
         .await?;
         let session = config.session();
-        let formats = if let (Some(_), Some(schema)) = (&metadata, &config.arrow_schema) {
-            let format: Arc<dyn FileFormat> = Arc::new(
-                ParquetFormat::new(session.clone()).with_nested_field_ids(Arc::clone(schema)),
-            );
-            vec![format; entries.len()]
-        } else {
-            entries
-                .iter()
-                .map(|entry| entry.format(&session, &config))
-                .collect::<DFResult<Vec<_>>>()?
-        };
+        let entries = entries
+            .into_iter()
+            .map(|entry| {
+                let format =
+                    ScandalFormat::from(entry.data_format).file_format(&session, &config)?;
+                Ok(entry.with_format(ManifestFile {
+                    format,
+                    schema: None,
+                    name_mapping: None,
+                    dv_cardinality: None,
+                }))
+            })
+            .collect::<DFResult<Vec<_>>>()?;
+        Self::register_iceberg(store, entries, config).await
+    }
+
+    async fn register_iceberg(
+        store: Arc<dyn ObjectStore>,
+        entries: Vec<IcebergPartitionEntry<ManifestFile>>,
+        config: ScandalTableConfig,
+    ) -> DFResult<Self> {
+        let session = config.session();
         let storage = ScandalStorage::object_store(
             store,
             entries
@@ -119,8 +116,12 @@ impl ScandalTableProvider {
                 .from_arrow_schema(schema)
                 .map_err(vortex_to_df_err)?,
             // The first data file says what the table holds.
-            None => match formats.first() {
-                Some(format) => storage.infer_dtype(format.as_ref(), &config).await?,
+            None => match entries.first() {
+                Some(entry) => {
+                    storage
+                        .infer_dtype(entry.data_format.format.as_ref(), &config)
+                        .await?
+                }
                 None => {
                     return Err(DataFusionError::Plan(
                         "an Iceberg table with no data files needs its schema".to_string(),
@@ -130,24 +131,17 @@ impl ScandalTableProvider {
         };
         let schema = exposed_schema(&config, &dtype)?;
         let has_deletion_vectors = entries.iter().any(|entry| entry.puffin_dv.is_some());
-        let format_names = join_format_names(formats.iter().map(|format| format.name()));
+        let format_names =
+            join_format_names(entries.iter().map(|entry| entry.data_format.format.name()));
         let files = {
             let mut sidecars = storage.sidecar_specs();
             entries
                 .into_iter()
-                .zip(formats)
                 .zip(storage.object_specs())
-                .enumerate()
-                .map(|(i, ((entry, format), object))| {
-                    let mut file = entry.into_data_file(object, &mut sidecars, format, &dtype)?;
-                    if let Some(metadata) = &metadata {
-                        let binding = &metadata[i];
-                        file = file.with_schema_evolution(Arc::clone(&binding.schema));
-                        if let Some(count) = binding.dv_cardinality {
-                            file = file.with_dv_cardinality(count);
-                        }
-                    }
-                    Ok(Arc::new(file))
+                .map(|(entry, object)| {
+                    entry
+                        .into_data_file(object, &mut sidecars, &dtype)
+                        .map(Arc::new)
                 })
                 .collect::<DFResult<Vec<_>>>()?
         };

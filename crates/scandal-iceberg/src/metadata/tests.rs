@@ -3,6 +3,7 @@ use apache_avro::{Schema as AvroSchema, Writer, types::Value as AvroValue};
 use flate2::{Compression, write::GzEncoder};
 use serde_json::json;
 use std::io::Write;
+use vortex_array::dtype::{DType, Nullability};
 
 const TABLE: &[u8] = br#"{
     "format-version":3,"table-uuid":"12345678-1234-1234-1234-123456789abc","next-row-id":100,
@@ -62,7 +63,7 @@ fn avro(schema: &str, rows: Vec<Value>) -> Result<Vec<u8>, apache_avro::Error> {
 }
 
 fn entry(path: &str, status: i32, first: Option<i64>) -> Value {
-    json!({"status":status,"data_file":{"content":0,"file_format":"PARQUET",
+    json!({"status":status,"data_file":{"content":0,"file_format":"custom-Columnar",
         "file_path":path,"record_count":4,"file_size_in_bytes":100,"first_row_id":first,
         "referenced_data_file":null,"content_offset":null,"content_size_in_bytes":null,
         "lower_bounds":[{"key":8,"value":"ABCD"}]}})
@@ -104,6 +105,7 @@ fn unordered_manifests_lineage_metrics_and_deletes() -> Result<(), Box<dyn std::
     let resolved =
         ResolvedSnapshot::resolve(snapshot.clone(), vec![deletes.clone(), data.clone()])?;
     assert_eq!(resolved.files.len(), 3);
+    assert_eq!(resolved.files[0].file_format, "custom-Columnar");
     assert_eq!(resolved.files[0].lower_bounds[&8], b"ABCD");
     assert_eq!(resolved.files[1].first_row_id, Some(12));
     assert_eq!(resolved.files[2].first_row_id, Some(84));
@@ -120,6 +122,47 @@ fn unordered_manifests_lineage_metrics_and_deletes() -> Result<(), Box<dyn std::
             _ => bad.entries.push(bad.entries[0].clone()),
         }
         assert!(ResolvedSnapshot::resolve(snapshot.clone(), vec![data.clone(), bad]).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_mapping_resolves_missing_ids_without_overriding_embedded_ids()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut json: Value = serde_json::from_slice(TABLE)?;
+    let aliases = json!([
+        {"field-id":8,"names":["legacy","n"]},
+        {"field-id":9,"names":["old.name"],"fields":[{"field-id":10,"names":["legacy"]}]}
+    ]);
+    json["properties"] = json!({"schema.name-mapping.default":aliases.to_string()});
+    let selected =
+        TableMetadata::parse(&serde_json::to_vec(&json)?)?.select(SnapshotSelector::Current)?;
+    let mapping = selected.name_mapping.as_deref().ok_or("missing mapping")?;
+    let dtype = DType::Struct(
+        [("legacy", DType::Null), ("n", DType::Null)]
+            .into_iter()
+            .collect(),
+        Nullability::NonNullable,
+    );
+    assert_eq!(
+        mapping
+            .children("old.name")
+            .and_then(|m| m.field_id("legacy")),
+        Some(10)
+    );
+    assert_eq!(
+        NameMapping::physical_ids(Some(mapping), &dtype, Some(vec![None, Some(14)]))?,
+        [Some(8), Some(14)]
+    );
+    assert!(NameMapping::physical_ids(None, &dtype, None).is_err());
+    let missing = NameMapping::parse(r#"[{"field-id":8,"names":["legacy"]}]"#)?;
+    assert!(NameMapping::physical_ids(Some(&missing), &dtype, None).is_err());
+    for invalid in [
+        r#"[{"field-id":1,"names":["a"]},{"field-id":2,"names":["a"]}]"#,
+        r#"[{"field-id":1,"names":["a"]},{"field-id":1,"names":["b"]}]"#,
+    ] {
+        json["properties"]["schema.name-mapping.default"] = json!(invalid);
+        assert!(TableMetadata::parse(&serde_json::to_vec(&json)?).is_err());
     }
     Ok(())
 }
