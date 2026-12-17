@@ -128,14 +128,15 @@ enum Direction {
 
 impl CoalesceConfig {
     /// Visit ascending starts >= seed.offset, then descending starts < seed.offset.
-    /// Emit only accepted neighbors in encounter order. The caller owns the seed.
+    /// Offer a staged prefix and its closing neighbor together. Refusal ends
+    /// that direction without extending the committed span. The caller owns the seed.
     pub(crate) fn group<R, L>(
         self,
         seed: Member,
         right: impl FnOnce() -> R,
         left: impl FnOnce() -> L,
         eligible: impl FnMut(u64, u32) -> Option<Alignment>,
-        emit: impl FnMut(Member),
+        try_emit: impl FnMut(&[Member], Member) -> bool,
     ) -> Member
     where
         R: Iterator<Item = (u64, u32)>,
@@ -152,7 +153,7 @@ impl CoalesceConfig {
             committed,
             pending: Vec::new(),
             eligible,
-            emit,
+            try_emit,
         };
         // Delay index seeks until we know the seed has room for neighbors.
         if u64::from(seed.len) < self.max_span_bytes {
@@ -173,13 +174,13 @@ struct Sweep<F, E> {
     committed: Span,
     pending: Vec<Member>,
     eligible: F,
-    emit: E,
+    try_emit: E,
 }
 
 impl<F, E> Sweep<F, E>
 where
     F: FnMut(u64, u32) -> Option<Alignment>,
-    E: FnMut(Member),
+    E: FnMut(&[Member], Member) -> bool,
 {
     fn grow(
         &mut self,
@@ -241,13 +242,11 @@ where
             if gap <= self.config.unconditional_gap_bytes
                 || span <= tentative.useful.saturating_mul(2)
             {
-                self.committed = tentative;
-                if !self.pending.is_empty() {
-                    for skipped in self.pending.drain(..) {
-                        (self.emit)(skipped);
-                    }
+                if !(self.try_emit)(&self.pending, member) {
+                    break;
                 }
-                (self.emit)(member);
+                self.committed = tentative;
+                self.pending.clear();
             } else {
                 self.pending.push(member);
             }
@@ -285,7 +284,7 @@ mod tests {
                                 },
                                 pending: Vec::new(),
                                 eligible: |_, _| Some(Alignment::new(4)),
-                                emit: |_: Member| {},
+                                try_emit: |_: &[Member], _: Member| true,
                             };
                             sweep.grow(direction, frontier, ranges.into_iter());
                             let union = (0..32)
@@ -309,6 +308,29 @@ mod tests {
             }
         }
         assert!(undercounts > 0);
+    }
+
+    #[test]
+    fn refusing_a_staged_group_preserves_the_prefix_and_opposite_sweep() {
+        let mut offers = Vec::new();
+        let physical = CoalesceConfig::new(32, 64)
+            .with_unconditional_gap_bytes(0)
+            .group(
+                Member {
+                    offset: 10,
+                    len: 2,
+                    alignment: Alignment::new(1),
+                },
+                || [(12, 2), (20, 1), (21, 6), (27, 1)].into_iter(),
+                || [(8, 2)].into_iter(),
+                |_, _| Some(Alignment::new(1)),
+                |pending, current| {
+                    offers.push((pending.len(), current.offset));
+                    pending.is_empty()
+                },
+            );
+        assert_eq!(offers, [(0, 12), (1, 21), (0, 8)]);
+        assert_eq!((physical.offset, physical.len), (8, 6));
     }
 
     #[test]

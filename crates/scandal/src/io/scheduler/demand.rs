@@ -178,6 +178,21 @@ pub(super) struct DemandEntry {
 }
 
 impl DemandEntry {
+    /// Optional and passive subscribers cannot veto a required transfer.
+    fn required_covered_sinks(&self) -> impl Iterator<Item = &CompletionSink> {
+        self.subscribers
+            .iter()
+            .filter(|s| s.extent == Extent::Covered && s.priority.is_some_and(|p| p.is_required()))
+            .map(|s| &s.sink)
+    }
+
+    fn covered_batch_owners(&self) -> impl Iterator<Item = usize> {
+        self.required_covered_sinks().filter_map(|sink| match sink {
+            CompletionSink::Batch { batch, .. } => Some(batch.ptr_addr()),
+            CompletionSink::Inbox(..) => None,
+        })
+    }
+
     pub(super) fn has_retry(&self) -> bool {
         self.subscribers
             .iter()
@@ -482,16 +497,8 @@ impl StripeDemand {
                 return false;
             };
             let mut direct = false;
-            for subscriber in &entry.subscribers {
-                // Optional subscribers cannot expand or veto a required transfer.
-                if subscriber.extent != Extent::Covered
-                    || subscriber
-                        .priority
-                        .is_none_or(|p| p == DispatchPriority::Speculative)
-                {
-                    continue;
-                }
-                let CompletionSink::Batch { batch, .. } = &subscriber.sink else {
+            for sink in entry.required_covered_sinks() {
+                let CompletionSink::Batch { batch, .. } = sink else {
                     if key.0.len() < physical.len() {
                         return false;
                     }
@@ -569,6 +576,12 @@ impl StripeDemand {
                 .rev()
                 .map(|&(_, offset, len)| (offset, len))
         };
+        // Only a covered batch seed constrains neighbor ownership. Leave
+        // coverage, inbox aliases and late subscribers to accepts_backing.
+        let owner = self
+            .entries
+            .get(&members[0])
+            .and_then(|entry| entry.covered_batch_owners().next());
         let physical = config.group(
             Member {
                 offset: seed_offset,
@@ -583,11 +596,24 @@ impl StripeDemand {
                     .is_none_or(|id| entry.has_session(id))
                     .then(|| entry.alignment())
             },
-            |member| {
-                members.push((
-                    ByteRead::range_aligned(member.offset, member.len, member.alignment),
-                    seed_placement,
-                ))
+            |pending, current| {
+                let keys = pending.iter().chain([&current]).map(|member| {
+                    (
+                        ByteRead::range_aligned(member.offset, member.len, member.alignment),
+                        seed_placement,
+                    )
+                });
+                if let Some(owner) = owner
+                    && keys.clone().any(|key| {
+                        self.entries[&key]
+                            .covered_batch_owners()
+                            .any(|other| other != owner)
+                    })
+                {
+                    return false;
+                }
+                members.extend(keys);
+                true
             },
         );
         (
