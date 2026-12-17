@@ -11,12 +11,12 @@ Intel Xeon 2.80 GHz, local NVMe. 8 workers, 5 warm runs per reader. We divide Sc
 
 ## Published measurements
 
-- sql · [xeon-20261217-bcf54763](measurements/xeon-20261217-bcf54763/sql/manifest.json) · Intel Xeon 2.80 GHz, local NVMe
-- taxi · [xeon-20261217-bcf54763](measurements/xeon-20261217-bcf54763/taxi/manifest.json) · Intel Xeon 2.80 GHz, local NVMe
-- scaling · [xeon-20261217-bcf54763](measurements/xeon-20261217-bcf54763/scaling/manifest.json) · Intel Xeon 2.80 GHz, local NVMe
-- storage · [xeon-20261217-bcf54763](measurements/xeon-20261217-bcf54763/storage/manifest.json) · Intel Xeon 2.80 GHz, local NVMe, simulated 30 ms
-- probes · [xeon-20261217-bcf54763](measurements/xeon-20261217-bcf54763/probes/manifest.json) · Intel Xeon 2.80 GHz, local NVMe, simulated 30 ms
-- merge · [xeon-20261217-bcf54763](measurements/xeon-20261217-bcf54763/merge/manifest.json) · Intel Xeon 2.80 GHz, local NVMe, local and simulated 30 ms
+- sql · [Run details](measurements/xeon-20261217-bcf54763/sql/manifest.json) · Intel Xeon 2.80 GHz, local NVMe
+- taxi · [Run details](measurements/xeon-20261217-bcf54763/taxi/manifest.json) · Intel Xeon 2.80 GHz, local NVMe
+- scaling · [Run details](measurements/xeon-20261217-bcf54763/scaling/manifest.json) · Intel Xeon 2.80 GHz, local NVMe
+- storage · [Run details](measurements/xeon-20261217-bcf54763/storage/manifest.json) · Intel Xeon 2.80 GHz, local NVMe, simulated 30 ms
+- probes · [Run details](measurements/xeon-20261217-bcf54763/probes/manifest.json) · Intel Xeon 2.80 GHz, local NVMe, simulated 30 ms
+- merge · [Run details](measurements/xeon-20261217-bcf54763/merge/manifest.json) · Intel Xeon 2.80 GHz, local NVMe, local and simulated 30 ms
 
 ## Local SQL
 
