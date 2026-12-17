@@ -975,7 +975,7 @@ impl ParquetRowGroupFieldSource {
         if let Some(existing) = self.cached_fields.read().get(&field_ordinal.0) {
             return Ok(Arc::clone(existing));
         }
-        let mut lowered = self.lower_single_field(field_ordinal)?;
+        let mut lowered = self.lower_single_field(field_ordinal, true)?;
         if let Some(ref zones) = self.zone_source
             && let Some(column) =
                 crate::stats::ParquetColumnZoneSource::new(Arc::clone(zones), field_ordinal)
@@ -1015,7 +1015,11 @@ impl ParquetRowGroupFieldSource {
                 || chunk.statistics().and_then(|s| s.null_count_opt()) == Some(0))
     }
 
-    fn lower_single_field(&self, field_ordinal: FieldOrdinal) -> VortexResult<Arc<Plan>> {
+    fn lower_single_field(
+        &self,
+        field_ordinal: FieldOrdinal,
+        allow_dictionary: bool,
+    ) -> VortexResult<Arc<Plan>> {
         let root_idx = field_ordinal.0;
         let leaf_range = self
             .shared
@@ -1090,6 +1094,7 @@ impl ParquetRowGroupFieldSource {
                     && self.shared.rg_rows > 0
                     && col_meta.statistics().and_then(|s| s.null_count_opt())
                         != Some(self.shared.rg_rows)
+                    && allow_dictionary
                     && allow_plan_dict
                     && let Some(cached) = state
                         .dictionary
@@ -1278,6 +1283,21 @@ impl ParquetRowGroupFieldSource {
 }
 
 impl FieldSource for ParquetRowGroupFieldSource {
+    fn file_row_offset(&self) -> Option<u64> {
+        self.shared
+            .schema_map
+            .file_row_offset(self.shared.row_group_idx)?
+            .checked_add(self.window_range.start)
+    }
+
+    fn flat_field_leaf(&self, field: FieldOrdinal) -> VortexResult<Option<Arc<dyn LeafNode>>> {
+        let plan = self.lower_single_field(field, false)?;
+        Ok(match plan.as_ref() {
+            Plan::Leaf(leaf) => Some(Arc::clone(leaf)),
+            _ => None,
+        })
+    }
+
     fn field_zones(
         &self,
         input: &vortex_array::expr::BoundExpression,

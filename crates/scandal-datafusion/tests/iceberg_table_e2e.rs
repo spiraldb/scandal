@@ -7,8 +7,11 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray};
+#[cfg(feature = "probe")]
+use arrow_array::BooleanArray;
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
+#[cfg(feature = "probe")]
 use arrow_select::filter::filter_record_batch;
 use bytes::Bytes;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -22,7 +25,9 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::compile::ZoneStats;
-use scandal::plan::{FieldOrdinal, Plan, SortOrder};
+#[cfg(feature = "probe")]
+use scandal::plan::SortOrder;
+use scandal::plan::{FieldOrdinal, Plan};
 #[cfg(feature = "probe")]
 use scandal_datafusion::ScandalSortedProbeExec;
 use scandal_datafusion::{
@@ -30,6 +35,7 @@ use scandal_datafusion::{
     ScandalObjectEntry, ScandalProbeHydrateExec, ScandalTableConfig, ScandalTableProvider,
     VortexZoneBloomIndex, register_scandal_new_rules, register_scandal_rules,
 };
+#[cfg(feature = "probe")]
 use scandal_iceberg::PuffinDv;
 use vortex::VortexSessionDefault as _;
 use vortex_array::IntoArray;
@@ -164,6 +170,7 @@ impl Fixture {
 
     /// Deletes `rows` of file `file` through a Puffin deletion vector, which only the Iceberg
     /// registration reads.
+    #[cfg(feature = "probe")]
     async fn with_deletes(mut self, file: usize, rows: &[u64]) -> VortexResult<Self> {
         let bytes = Bytes::from(PuffinDv::encode(&rows.iter().copied().collect())?);
         let path = ObjectPath::from(format!("t/deletes/{file}.puffin"));
@@ -521,6 +528,7 @@ fn winners_in(rows: &[String], file: i64) -> bool {
 }
 
 /// The `n` rows of file `file` with the highest `h`, as file-local row numbers.
+#[cfg(feature = "probe")]
 fn top_rows(file: i64, n: usize) -> Vec<u64> {
     let mut rows: Vec<u64> = (0..ROWS as u64).collect();
     rows.sort_by_key(|&row| std::cmp::Reverse(hash(file * ROWS + row as i64)));

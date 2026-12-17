@@ -52,7 +52,8 @@ impl From<ExecutionConfig> for ScandalTableConfig {
     fn from(execution: ExecutionConfig) -> Self {
         Self {
             execution,
-            ..Self::default()
+            #[cfg(feature = "duckdb")]
+            duckdb_table: None,
         }
     }
 }

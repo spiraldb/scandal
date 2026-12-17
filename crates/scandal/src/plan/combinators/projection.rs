@@ -41,21 +41,32 @@ impl SchemaProjection {
         physical: &DType,
         ids: Option<&[Option<i32>]>,
     ) -> VortexResult<Option<Arc<Self>>> {
-        let table = schema.table_dtype();
         let mappings = schema.resolve_mappings(physical, ids)?;
+        Ok(Self::from_mappings(
+            schema.table_dtype(),
+            physical,
+            mappings,
+        ))
+    }
+
+    pub(crate) fn from_mappings(
+        table: &DType,
+        physical: &DType,
+        mappings: Vec<FieldMapping>,
+    ) -> Option<Arc<Self>> {
         if table == physical
             && mappings
                 .iter()
                 .enumerate()
                 .all(|(i, m)| *m == FieldMapping::Physical(FieldOrdinal(i)))
         {
-            return Ok(None);
+            return None;
         }
-        Ok(Some(Arc::new(Self {
+        Some(Arc::new(Self {
             physical: physical.clone(),
             table: table.clone(),
             mappings: Some(mappings.into()),
-        })))
+        }))
     }
 
     pub(super) fn compatible(from: &DType, to: &DType) -> bool {
@@ -88,6 +99,7 @@ impl SchemaProjection {
             &self.physical,
             self.mappings.as_deref().unwrap_or_default(),
             demand.field_masks(),
+            true,
         );
         let predicates = demand
             .row_predicates()

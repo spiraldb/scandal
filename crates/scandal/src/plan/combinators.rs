@@ -10,6 +10,7 @@
 //! - [`CastLeaf`] & [`RemapFieldSource`]: `O(K)` table-to-file schema evolution (field-ID remapping,
 //!   type widening `Int32 -> Int64` / `Float32 -> Float64`, missing defaults, and `_row_id` injection).
 
+mod lineage;
 mod projection;
 mod schema_evolution;
 
@@ -466,6 +467,11 @@ pub enum FieldMapping {
     /// Resolves to `file_col` in the underlying file [`FieldSource`], automatically inserting
     /// [`CastLeaf`] when the file column's [`DType`] differs from the table column's [`DType`].
     Physical(FieldOrdinal),
+    /// Preserve stored values and replace missing or null values in file coordinates.
+    FileDefault {
+        source: Option<FieldOrdinal>,
+        default: FileDefault,
+    },
     /// Missing or partition column filled in 0 I/O via [`ConstantLeaf`] (`NULL`, Hive key, or
     /// Iceberg v3 `initial-default`).
     Constant(Scalar),
@@ -479,15 +485,21 @@ fn translate_masks(
     physical: &DType,
     mappings: &[FieldMapping],
     masks: &[FieldMask],
+    include_flat_inputs: bool,
 ) -> Vec<FieldMask> {
+    // Flat inputs contribute to physical demand and split hints, but are lowered
+    // separately so a dictionary plan need never be built and discarded.
+    let ordinal = |mapping: &FieldMapping| match mapping {
+        FieldMapping::Physical(id) => Some(*id),
+        FieldMapping::FileDefault { source, .. } if include_flat_inputs => *source,
+        _ => None,
+    };
     // Wildcards select table fields, not all columns of a wider physical file.
     if masks.iter().any(FieldMask::matches_all) {
         let indices = mappings
             .iter()
-            .filter_map(|mapping| match mapping {
-                FieldMapping::Physical(id) => Some(id.0),
-                _ => None,
-            })
+            .filter_map(ordinal)
+            .map(|id| id.0)
             .collect::<Vec<_>>();
         return masks_for_indices(physical, &indices);
     }
@@ -501,9 +513,7 @@ fn translate_masks(
                 return Some(mask.clone());
             };
             let idx = table.as_struct_fields_opt()?.find(name)?;
-            let FieldMapping::Physical(id) = mappings[idx] else {
-                return None;
-            };
+            let id = ordinal(&mappings[idx])?;
             let physical = physical.as_struct_fields_opt()?.field_name(id.0)?;
             if physical == name {
                 return Some(mask.clone());
@@ -602,7 +612,7 @@ impl FieldSource for RemapFieldSource {
                     val.clone(),
                 )))
             }
-            FieldMapping::RowId { .. } => None,
+            FieldMapping::RowId { .. } | FieldMapping::FileDefault { .. } => None,
         }
     }
 
@@ -617,10 +627,13 @@ impl FieldSource for RemapFieldSource {
         }
         match self.mappings.get(field.0)? {
             // A cast changes the decoded values, but reads the same physical rows.
-            FieldMapping::Physical(id) => self.physical_fields.preview_reads(*id, row_count, rows),
-            FieldMapping::Constant(_) | FieldMapping::RowId { .. } => {
-                Some(ReadPreview::Exact(Vec::new()))
-            }
+            FieldMapping::Physical(id)
+            | FieldMapping::FileDefault {
+                source: Some(id), ..
+            } => self.physical_fields.preview_reads(*id, row_count, rows),
+            FieldMapping::FileDefault { source: None, .. }
+            | FieldMapping::Constant(_)
+            | FieldMapping::RowId { .. } => Some(ReadPreview::Exact(Vec::new())),
         }
     }
 
@@ -635,6 +648,7 @@ impl FieldSource for RemapFieldSource {
             self.physical_fields.dtype(),
             &self.mappings,
             masks,
+            false,
         );
         let phys_plans: FxHashMap<usize, Arc<Plan>> = if physical_masks.is_empty() {
             FxHashMap::default()
@@ -678,6 +692,9 @@ impl FieldSource for RemapFieldSource {
                     };
                     ConstantLeaf::new(cast_val, self.row_count).into_plan()
                 }
+                FieldMapping::FileDefault { source, default } => {
+                    self.file_default(*source, *default, target_dt)?
+                }
                 FieldMapping::RowId { base_row_id } => {
                     RowIdLeaf::with_dtype(*base_row_id, self.row_count, target_dt)?.into_plan()
                 }
@@ -702,6 +719,7 @@ impl FieldSource for RemapFieldSource {
             self.physical_fields.dtype(),
             &self.mappings,
             masks,
+            true,
         );
         if physical.is_empty() {
             return None;
