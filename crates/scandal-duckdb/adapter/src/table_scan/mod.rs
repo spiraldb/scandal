@@ -157,6 +157,8 @@ impl TableGlobalState {
 pub(crate) fn table_scan_init_global(
     table: &TableBindState,
     init_input: &TableInitInput,
+    output_limit: Option<u64>,
+    estimated_matches: u64,
 ) -> VortexResult<TableGlobalState> {
     let file_plan;
     let plan = match table.source.as_ref() {
@@ -229,6 +231,17 @@ pub(crate) fn table_scan_init_global(
             .min(global.max_threads.max(1) as u64)
             .max(1)
     };
+    // Cost the input needed for LIMIT + OFFSET, not the result size.
+    // Preserve full parallelism when selectivity is unknown or the scan
+    // may have to visit every row. The estimate never trims the input.
+    let max_threads = if let Some(limit) = output_limit
+        && limit < estimated_matches
+    {
+        let demand = (u128::from(rows) * u128::from(limit)).div_ceil(u128::from(estimated_matches));
+        max_threads.min(u64::try_from(demand)?.div_ceil(rows_per_thread).max(1))
+    } else {
+        max_threads
+    };
     let expected_workers = usize::try_from(max_threads)
         .unwrap_or(usize::MAX)
         .min(global.max_threads)
@@ -262,6 +275,9 @@ pub(crate) fn table_scan_init_global(
             Scan::builder_with_scheduler(root, request, scheduler, ScanOrder::Unordered)?
         }
     };
+    if let Some(limit) = output_limit {
+        builder = builder.with_row_limit(limit);
+    }
     if let Some(binding) = &plan.binding {
         builder = builder.with_object_binding(Arc::clone(binding));
     }

@@ -83,6 +83,43 @@ impl RowSet {
         RowSet::from_sorted_unique_indices(narrowed)
     }
 
+    /// First `count` survivors in delivery order, still in physical coordinates.
+    /// Locate one cut without expanding a fragmented mask or a long run.
+    pub(crate) fn delivery_prefix(&self, count: u64, reverse: bool) -> Self {
+        if count == 0 {
+            return Self::empty();
+        }
+        if count >= self.len() {
+            return self.clone();
+        }
+        let mut rank = if reverse {
+            self.len() - count
+        } else {
+            count - 1
+        };
+        let cut = match self.repr() {
+            RowSetRepr::Empty => None,
+            RowSetRepr::Range(rows) => Some(rows.start + rank),
+            RowSetRepr::Runs(runs) => runs.iter().find_map(|run| {
+                let len = run.end - run.start;
+                if rank < len {
+                    Some(run.start + rank)
+                } else {
+                    rank -= len;
+                    None
+                }
+            }),
+            RowSetRepr::Bitmap { base, mask } => Some(*base + mask.rank(rank as usize) as u64),
+            RowSetRepr::Indices(rows) => Some(rows[rank as usize]),
+            RowSetRepr::Roaring(rows) => rows.select(rank),
+        };
+        match cut {
+            Some(row) if reverse => self.intersect_range(row..u64::MAX),
+            Some(row) => self.intersect_range(0..row + 1),
+            None => self.clone(),
+        }
+    }
+
     pub(crate) fn ranks(&self) -> RowRanks {
         let mut count = 0;
         if let Self(RowSetRepr::Bitmap { base, mask }) = self {
@@ -210,6 +247,35 @@ mod tests {
             .collect();
         let buf = BitBuffer::from_iter(bits).slice(offset..offset + len);
         Mask::from_buffer(buf)
+    }
+
+    #[test]
+    fn delivery_prefix_matches_sorted_positions_across_representations() {
+        let base = u64::MAX - 4099;
+        for ppm in [0, 1_000, 500_000, 999_000, 1_000_000] {
+            let mask = make_mask(4099, ppm, 13);
+            let ids: Vec<_> = (0..mask.len())
+                .filter(|&i| mask.value(i))
+                .map(|i| base + i as u64)
+                .collect();
+            for rows in [
+                RowSet::from_mask(base, mask).unwrap(),
+                RowSet::from_ranges(ids.iter().map(|&i| i..i + 1)),
+                RowSet::indexed(ids.clone().into()).unwrap(),
+                RowSet::from_roaring(ids.iter().copied().collect()).unwrap(),
+            ] {
+                for n in [0, 1, 13, 512, ids.len(), ids.len() + 1] {
+                    let end = n.min(ids.len());
+                    for (reverse, expected) in
+                        [(false, &ids[..end]), (true, &ids[ids.len() - end..])]
+                    {
+                        let prefix = rows.delivery_prefix(n as u64, reverse);
+                        let actual: Vec<_> = prefix.to_runs_vec().into_iter().flatten().collect();
+                        assert_eq!(actual, expected);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

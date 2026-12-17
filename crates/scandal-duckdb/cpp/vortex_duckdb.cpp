@@ -6,6 +6,7 @@
 #include "extension.h"
 #include "error.hpp"
 #include "spatial_overrides.hpp"
+#include "scan_state.hpp"
 #include "vortex_duckdb.h"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -72,11 +73,14 @@ extern "C" duckdb_state duckdb_vx_register_scan_replacement(duckdb_database duck
 // buffer_ptr is shared_ptr, two pointers long, but duckdb_vx_reusable_dict is
 // one pointer long, so we need a wrapper.
 static void VortexOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+    // Match before any reduction or UNNEST can be replaced by a scan.
+    plan_table_scan_limits(*plan, ScanLimitPass::AfterOptimization);
     plan = TryPushdownAggregateFunctions(input.context, std::move(plan));
     plan = TryPushdownUnnest(input.context, std::move(plan));
 }
 
 static void VortexPreOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+    plan_table_scan_limits(*plan, ScanLimitPass::BeforeOptimization);
     RestoreSpatialOverrides(input.context, *plan);
 }
 

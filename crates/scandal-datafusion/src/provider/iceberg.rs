@@ -1,6 +1,8 @@
 //! Registering an Apache Iceberg table: its manifest entries become one [`IcebergTable`] node,
 //! described by the manifests alone.
 
+mod metadata;
+
 use std::sync::Arc;
 
 use datafusion::common::{DataFusionError, Result as DFResult};
@@ -8,8 +10,9 @@ use futures::{StreamExt, TryStreamExt, stream};
 use object_store::ObjectStore;
 
 use scandal::format::FileFormat;
-use scandal::plan::{LazyNode, Plan};
+use scandal::plan::{LazyNode, Plan, SchemaEvolution};
 use scandal_iceberg::IcebergTable;
+use scandal_parquet::ParquetFormat;
 use vortex_arrow::ArrowSessionExt;
 
 use super::{
@@ -65,16 +68,31 @@ impl ScandalTableProvider {
         entries: impl IntoIterator<Item = IcebergPartitionEntry>,
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
-        let mut entries = entries.into_iter().collect::<Vec<_>>();
+        Self::register_iceberg(store, entries.into_iter().collect(), config, None).await
+    }
+
+    async fn register_iceberg(
+        store: Arc<dyn ObjectStore>,
+        mut entries: Vec<IcebergPartitionEntry>,
+        config: ScandalTableConfig,
+        evolution: Option<Arc<SchemaEvolution>>,
+    ) -> DFResult<Self> {
         pin_data_files(&mut entries, config.lazy_footer_concurrency, |file| {
             resolve_entry_size(&store, file)
         })
         .await?;
         let session = config.session();
-        let formats = entries
-            .iter()
-            .map(|entry| entry.format(&session, &config))
-            .collect::<DFResult<Vec<Arc<dyn FileFormat>>>>()?;
+        let formats = if let (Some(_), Some(schema)) = (&evolution, &config.arrow_schema) {
+            let format: Arc<dyn FileFormat> = Arc::new(
+                ParquetFormat::new(session.clone()).with_nested_field_ids(Arc::clone(schema)),
+            );
+            vec![format; entries.len()]
+        } else {
+            entries
+                .iter()
+                .map(|entry| entry.format(&session, &config))
+                .collect::<DFResult<Vec<_>>>()?
+        };
         let storage = ScandalStorage::object_store(
             store,
             entries
@@ -115,9 +133,11 @@ impl ScandalTableProvider {
                 .zip(formats)
                 .zip(storage.object_specs())
                 .map(|((entry, format), object)| {
-                    entry
-                        .into_data_file(object, &mut sidecars, format, &dtype)
-                        .map(Arc::new)
+                    let file = entry.into_data_file(object, &mut sidecars, format, &dtype)?;
+                    Ok(Arc::new(match &evolution {
+                        Some(schema) => file.with_schema_evolution(Arc::clone(schema)),
+                        None => file,
+                    }))
                 })
                 .collect::<DFResult<Vec<_>>>()?
         };

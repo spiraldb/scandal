@@ -195,7 +195,7 @@ impl IoScheduler {
                 Some((read, placement)) if slab.placement == placement => {
                     slab.owners.remove(&(scope, read));
                 }
-                None => slab.owners.retain(|(owner, _)| *owner != scope),
+                None => slab.owners.retain(|(owner, _), _| *owner != scope),
                 _ => {}
             }
             if slab.owners.is_empty() {
