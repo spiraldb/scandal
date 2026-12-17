@@ -382,9 +382,7 @@ impl ExecutionPlan for ScandalUnnestExec {
             }
 
             if DynamicFilterTracking::classify(&remapped).contains_dynamic_filter() {
-                for conjunct in
-                    datafusion::physical_expr::utils::split_physical_conjunction(&remapped)
-                {
+                for conjunct in datafusion::physical_expr::split_conjunction(&remapped) {
                     if DynamicFilterTracking::classify(conjunct).contains_dynamic_filter() {
                         for leaf in dynamic_conjuncts(conjunct) {
                             new_dynamic.push(Arc::clone(leaf));

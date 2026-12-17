@@ -1026,8 +1026,7 @@ impl ExecutionPlan for ScandalExec {
         for item in child_pushdown_result.parent_filters {
             let expr = item.filter;
             if contains_dynamic_filter(&expr) {
-                for conjunct in datafusion::physical_expr::utils::split_physical_conjunction(&expr)
-                {
+                for conjunct in datafusion::physical_expr::split_conjunction(&expr) {
                     if contains_dynamic_filter(conjunct) {
                         for leaf in dynamic_conjuncts(conjunct) {
                             if remap_physical_expr_to_table(
