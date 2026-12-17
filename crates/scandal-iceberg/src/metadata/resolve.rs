@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
 
 use apache_avro::types::Value;
 use serde_bytes::ByteBuf;
@@ -26,6 +29,8 @@ pub struct DataFile {
     pub snapshot_id: i64,
     pub partition_spec_id: i32,
     pub partition: BTreeMap<String, Value>,
+    /// Identity partition values keyed by the original table field ID.
+    pub identity_partitions: BTreeMap<i32, Value>,
     pub lower_bounds: BTreeMap<i32, Vec<u8>>,
     pub upper_bounds: BTreeMap<i32, Vec<u8>>,
     pub null_counts: BTreeMap<i32, u64>,
@@ -44,6 +49,55 @@ pub struct DeletionVector {
     pub sequence_number: i64,
     pub partition_spec_id: i32,
     pub partition: BTreeMap<String, Value>,
+}
+
+// Union ordinals are local to each Avro schema. Iceberg groups all NaNs
+// together but distinguishes positive and negative zero.
+fn same_value(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Union(_, value), _) => same_value(value, right),
+        (_, Value::Union(_, value)) => same_value(left, value),
+        (Value::Float(a), Value::Float(b)) => {
+            a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+        }
+        (Value::Double(a), Value::Double(b)) => {
+            a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+        }
+        _ => left == right,
+    }
+}
+
+impl DeletionVector {
+    /// Compare every transform result by partition field ID without rewriting
+    /// the original records. Only two entirely ID-less records can use names.
+    fn matches_partition(
+        &self,
+        ids: &BTreeMap<i32, String>,
+        data: &DataFile,
+        data_ids: &BTreeMap<i32, String>,
+    ) -> bool {
+        if self.partition_spec_id != data.partition_spec_id
+            || self.partition.len() != data.partition.len()
+        {
+            return false;
+        }
+        if ids.is_empty() && data_ids.is_empty() {
+            return self.partition.iter().all(|(name, value)| {
+                data.partition
+                    .get(name)
+                    .is_some_and(|other| same_value(value, other))
+            });
+        }
+        ids.len() == self.partition.len()
+            && data_ids.len() == data.partition.len()
+            && ids.iter().all(|(id, name)| {
+                let other = data_ids.get(id).and_then(|key| data.partition.get(key));
+                self.partition
+                    .get(name)
+                    .zip(other)
+                    .is_some_and(|(a, b)| same_value(a, b))
+            })
+    }
 }
 
 fn metrics<T, U: TryFrom<T>>(pairs: Option<Vec<Metric<T>>>) -> VortexResult<BTreeMap<i32, U>> {
@@ -114,7 +168,7 @@ impl ResolvedSnapshot {
     /// manifest must never look like a snapshot without deletes.
     pub fn resolve(
         mut snapshot: SelectedSnapshot,
-        decoded: Vec<DecodedManifest>,
+        mut decoded: Vec<DecodedManifest>,
     ) -> VortexResult<Self> {
         let expected = snapshot
             .expected
@@ -123,12 +177,13 @@ impl ResolvedSnapshot {
         if expected.len() != decoded.len() {
             vortex_bail!("incomplete Iceberg manifest set");
         }
+        // Keep one field-ID map per manifest, shared by all of its files.
         let mut manifests: BTreeMap<_, _> = decoded
-            .into_iter()
+            .iter_mut()
             .map(|m| (m.descriptor.manifest_path.clone(), m))
             .collect();
         let mut files = Vec::new();
-        let mut paths = BTreeSet::new();
+        let mut data_ids = BTreeMap::new();
         let mut deletes = BTreeMap::new();
         for descriptor in expected {
             let manifest = manifests
@@ -140,8 +195,10 @@ impl ResolvedSnapshot {
                         descriptor.manifest_path
                     )
                 })?;
+            let identities =
+                snapshot.identity_fields(descriptor.partition_spec_id, &manifest.partition_ids)?;
             let mut next = descriptor.first_row_id;
-            for entry in manifest.entries {
+            for entry in std::mem::take(&mut manifest.entries) {
                 let added = match entry.status {
                     0 => false,
                     1 => true,
@@ -181,7 +238,10 @@ impl ResolvedSnapshot {
                 if f.content == 1 {
                     let (target, dv) =
                         f.deletion_vector(sequence_number, descriptor.partition_spec_id)?;
-                    if deletes.insert(target, dv).is_some() {
+                    if deletes
+                        .insert(target, (dv, &manifest.partition_ids))
+                        .is_some()
+                    {
                         vortex_bail!("duplicate Iceberg deletion vector");
                     }
                     continue;
@@ -190,7 +250,9 @@ impl ResolvedSnapshot {
                     || f.referenced_data_file.is_some()
                     || f.content_offset.is_some()
                     || f.content_size_in_bytes.is_some()
-                    || !paths.insert(f.file_path.clone())
+                    || data_ids
+                        .insert(f.file_path.clone(), &manifest.partition_ids)
+                        .is_some()
                 {
                     vortex_bail!("duplicate or unsupported Iceberg data file {}", f.file_path);
                 }
@@ -214,6 +276,16 @@ impl ResolvedSnapshot {
                     file_sequence_number,
                     snapshot_id,
                     partition_spec_id: descriptor.partition_spec_id,
+                    identity_partitions: identities
+                        .iter()
+                        .map(|(source, name)| {
+                            let value = f
+                                .partition
+                                .get(name)
+                                .ok_or_else(|| vortex_err!("missing identity partition {name}"))?;
+                            Ok((*source, value.clone()))
+                        })
+                        .collect::<VortexResult<_>>()?,
                     partition: f.partition,
                     lower_bounds: bounds(f.lower_bounds)?,
                     upper_bounds: bounds(f.upper_bounds)?,
@@ -225,10 +297,11 @@ impl ResolvedSnapshot {
             }
         }
         for file in &mut files {
-            if let Some(dv) = deletes.remove(&file.path) {
+            if let Some((dv, ids)) = deletes.remove(&file.path) {
                 if dv.sequence_number < file.sequence_number
-                    || dv.partition_spec_id != file.partition_spec_id
-                    || dv.partition != file.partition
+                    || data_ids
+                        .get(&file.path)
+                        .is_none_or(|data| !dv.matches_partition(ids, file, data))
                     || dv.row_count > file.row_count
                 {
                     vortex_bail!("invalid deletion vector for {}", file.path);

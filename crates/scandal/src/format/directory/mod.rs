@@ -48,15 +48,17 @@ impl FileSchemaPolicy {
     }
 
     /// Bind externally resolved physical IDs (for example from an explicit
-    /// table name mapping). The caller supplies one ID per physical field.
+    /// table name mapping). Supply one entry per physical field. A `None` entry
+    /// explicitly excludes a physical field from ID resolution.
     pub fn project_with_field_ids(
         &self,
         table: &DType,
         file: Arc<dyn LazyNode>,
         ids: &[Option<i32>],
     ) -> VortexResult<Arc<dyn LazyNode>> {
-        if !matches!(self, Self::Evolve(_)) || ids.iter().any(Option::is_none) {
-            vortex_bail!("explicit field IDs require complete identities and an evolution schema");
+        if !matches!(self, Self::Evolve(schema) if schema.fields().iter().all(|f|f.field_id.is_some()))
+        {
+            vortex_bail!("explicit field IDs require a target schema with complete identities");
         }
         self.resolve(table, file, None, Some(ids))
     }
@@ -84,15 +86,12 @@ impl FileSchemaPolicy {
                 if schema.table_dtype() != table {
                     vortex_bail!("evolution schema does not match directory");
                 }
-                let embedded;
-                let ids = match ids {
-                    Some(ids) => Some(ids),
-                    None => {
-                        embedded = file.field_ids();
-                        embedded.as_deref()
-                    }
-                };
-                SchemaProjection::resolve(schema, file.dtype(), ids)?
+                if let Some(ids) = ids {
+                    let mappings = schema.resolve_fields(file.dtype(), Some(ids), true)?;
+                    SchemaProjection::from_mappings(table, file.dtype(), mappings)
+                } else {
+                    SchemaProjection::resolve(schema, file.dtype(), file.field_ids().as_deref())?
+                }
             }
         };
         // Cache only validated physical metadata. Another directory may

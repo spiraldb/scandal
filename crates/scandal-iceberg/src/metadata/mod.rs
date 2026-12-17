@@ -5,6 +5,7 @@
 
 mod manifest;
 mod mapping;
+mod partition;
 mod resolve;
 #[cfg(test)]
 mod tests;
@@ -28,6 +29,8 @@ pub struct TableMetadata {
     format_version: i32,
     #[serde(default)]
     properties: mapping::Properties,
+    #[serde(default)]
+    partition_specs: Vec<partition::PartitionSpec>,
     table_uuid: String,
     current_schema_id: i32,
     schemas: Vec<Schema>,
@@ -103,6 +106,7 @@ pub struct SelectedSnapshot {
     pub added_rows: Option<i64>,
     next_row_id: i64,
     expected: Option<Vec<Manifest>>,
+    partition_specs: Vec<partition::PartitionSpec>,
 }
 
 impl TableMetadata {
@@ -132,6 +136,12 @@ impl TableMetadata {
         }
         if table.table_uuid.is_empty() || table.next_row_id < 0 {
             vortex_bail!("invalid Iceberg table UUID or next-row-id");
+        }
+        let mut spec_ids = BTreeSet::new();
+        for spec in &table.partition_specs {
+            if !spec_ids.insert(spec.spec_id) {
+                vortex_bail!("duplicate Iceberg partition spec {}", spec.spec_id);
+            }
         }
         let mut snapshot_ids = BTreeSet::new();
         for snapshot in &table.snapshots {
@@ -224,6 +234,7 @@ impl TableMetadata {
             added_rows: snapshot.added_rows,
             next_row_id: self.next_row_id,
             expected: None,
+            partition_specs: self.partition_specs.clone(),
         })
     }
 }

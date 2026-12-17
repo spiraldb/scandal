@@ -174,6 +174,7 @@ impl IcebergDataFile {
                 self.name_mapping.as_deref(),
                 opened.dtype(),
                 opened.field_ids(),
+                |id| schema.missing_default(id).is_some(),
             )?;
             FileSchemaPolicy::Evolve(Arc::clone(schema)).project_with_field_ids(
                 self.dtype(),

@@ -12,6 +12,12 @@ These are design questions for later work. The examples describe what an adapter
 
 Let the table declare a matching policy once. Support strict IDs, names, and explicit name mappings for older files. Bind that policy to an opened file before translating predicates, projections or evidence. Test dropped and reused names with no IDs, partial IDs, duplicates and reordered fields.
 
+### Keep missing fields distinct from null values
+
+An identity partition can supply a missing source field. A stored null stays null. A row lineage field has different semantics because a stored null inherits the file default. An unknown field must ignore a stored value altogether. These cases produce different answers from the same physical array.
+
+The mixed-file regression also exposed a pruning hazard. A stored upper bound of zero eliminated both files under `region > 0` even though the manifest supplied regions 11 and 22. The reader now drops those bounds. Let the schema mapping declare which values it replaces and which statistics it invalidates in one place. Exercise missing, present-null and present-non-null values with the same predicate.
+
 ### Preserve child identities and physical types
 
 [LazyNode::field_ids](../crates/scandal/src/plan/traits.rs) describes root columns. Two structs can have the same root ID, names and types while a child has been dropped and recreated. The [Parquet adapter](../crates/scandal-parquet/src/format/mod.rs) checks nested identities separately and rejects changes it cannot project. Expose an identity tree alongside the physical schema, including list elements and map keys and values. Resolve it recursively and mask defaults under null parents.
