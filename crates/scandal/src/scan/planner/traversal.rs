@@ -13,7 +13,8 @@ pub(in crate::scan) enum Feedback {
     /// An updated predicate can recheck queued subtrees, but the next
     /// partition has no retained evidence with which to eliminate it.
     BoundPredicate,
-    /// At least one dynamic predicate still accepts everything.
+    /// At least one predicate still accepts everything and no other
+    /// dynamic predicate can rule out work yet.
     AwaitingInitialBound,
     /// Before this worker's first non-aggregate batch, a static filter can
     /// fragment the input ahead of dynamic feedback.
@@ -30,12 +31,26 @@ pub(in crate::scan) enum SubtreeStep {
     Rows,
     /// A physical chunk of an already expanded input.
     Chunk,
+    /// A queued payload with retained zone evidence. Its next action
+    /// is to revalidate that evidence before scheduling any reads.
+    RecheckRows,
     Recheck,
     Expand,
     RetryOpen,
 }
 
 impl SubtreeStep {
+    pub fn for_publication(plan: &Plan, evidence: bool) -> Self {
+        match plan {
+            Plan::Struct { .. } | Plan::Leaf(_) | Plan::Dict { .. } | Plan::List { .. }
+                if evidence =>
+            {
+                Self::RecheckRows
+            }
+            _ => Self::for_plan(plan, evidence),
+        }
+    }
+
     pub fn for_plan(plan: &Plan, evidence: bool) -> Self {
         match plan {
             Plan::Zoned { data, zones } if zones.partition(data).is_none() => {
@@ -56,7 +71,10 @@ impl Feedback {
             Self::BoundPredicate | Self::AwaitingInitialBound | Self::InitialFilter => match step {
                 SubtreeStep::Rows => false,
                 SubtreeStep::Chunk => !overlap_chunks,
-                SubtreeStep::Expand | SubtreeStep::RetryOpen | SubtreeStep::Recheck => true,
+                SubtreeStep::Expand
+                | SubtreeStep::RetryOpen
+                | SubtreeStep::Recheck
+                | SubtreeStep::RecheckRows => true,
             },
             Self::Revisit => true,
         }
@@ -91,6 +109,16 @@ impl Planner {
             && self.updates.iter().any(Option::is_none)
         {
             Feedback::InitialFilter
+        } else if self
+            .proofs
+            .iter()
+            .flatten()
+            .any(|p| p.falsify_proof.is_some())
+        {
+            // One join can already prune chunks while another still builds.
+            // Keep the initial static filter guard above. Each new chunk
+            // rechecks the current bounds before issuing payload reads.
+            Feedback::BoundPredicate
         } else {
             Feedback::AwaitingInitialBound
         };

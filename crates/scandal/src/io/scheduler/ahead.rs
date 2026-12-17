@@ -66,6 +66,10 @@ impl ReadAheadLease {
         interest
     }
 
+    pub(crate) fn has_prefetch(&self) -> bool {
+        self.prefetch_count != 0
+    }
+
     /// A hit can fuse the next CPU step. A miss (including a declined
     /// reservation or a failed read) is resolved by the normal demand path.
     pub(crate) fn ready(

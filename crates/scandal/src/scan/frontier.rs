@@ -395,7 +395,7 @@ impl Frontier {
     }
 
     pub(crate) fn publish(&self, subtree: PendingSubtree, order: Option<&SubtreeRanking>) {
-        let step = SubtreeStep::for_plan(
+        let step = SubtreeStep::for_publication(
             &subtree.plan,
             !subtree.subtree_context.zone_rechecks.is_empty(),
         );

@@ -53,8 +53,8 @@ pub(crate) struct MorselExecution {
     /// Tracks whether this morsel has already been credited in `morsels_offered_fused_reads` or
     /// `morsels_with_deferred_reads` once it reached row-level filter I/O scheduling.
     pub(crate) late_mat_recorded: bool,
-    /// Drop outstanding optional interests with their last possible consumer.
-    pub(crate) read_ahead: Option<ReadAheadLease>,
+    prefetch: Option<ReadAheadLease>,
+    announcements: Option<ReadAheadLease>,
     pub(crate) wave1_fused_filters: bool,
     pub(crate) wave1_fused_payload: bool,
     /// Optional Tier-2 result cache write metadata established at `start_morsel` on a cache miss.
@@ -76,13 +76,27 @@ impl MorselExecution {
             offered_evidence: FxHashMap::default(),
             unnest_resume: None,
             late_mat_recorded: false,
-            read_ahead: None,
+            prefetch: None,
+            announcements: None,
             wave1_fused_filters: false,
             wave1_fused_payload: false,
             pending_result_cache: None,
             aggregate_inputs: None,
             kv_probed_conjuncts: SmallVec::new(),
             storage_bytes_read: 0,
+        }
+    }
+
+    /// A later filter may announce coalescing candidates while an earlier
+    /// wave is still fetching inputs for downstream filters. Replacing the
+    /// prefetch lease then would cancel those reads before demand joins them.
+    /// Keep at most one active wave and the latest set of passive hints.
+    pub(crate) fn retain_read_ahead(&mut self, ahead: ReadAheadLease) {
+        if ahead.has_prefetch() {
+            self.prefetch = Some(ahead);
+            self.announcements = None;
+        } else {
+            self.announcements = Some(ahead);
         }
     }
 

@@ -201,7 +201,7 @@ impl ScanWorker {
                 }
                 WorkSource::ReadySubtree => {
                     let ready = self.registration.frontier.pop_front_if(|start, step| {
-                        if let Err(reason) = decision.admits(step) {
+                        if let Err(reason) = decision.admits_ready(step, self.slots.is_empty()) {
                             stop = reason;
                             return false;
                         }
