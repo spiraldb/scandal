@@ -104,6 +104,15 @@ pub struct KeySlice<'a> {
     pub len: usize,
 }
 
+/// Whether projection input discovery must run again before decode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectionReads {
+    /// The declared fetches and resident buffers suffice for decode.
+    Complete,
+    /// Inspect the requested buffers on the next projection pass.
+    Revisit,
+}
+
 pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
     fn row_count(&self) -> u64;
     fn dtype(&self) -> &DType;
@@ -144,6 +153,29 @@ pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
     /// required buffer with a fetch. Scan, Merge and Probe ignore hints here,
     /// even when a hint names the same target and placement as a fetch.
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>);
+
+    /// Append all fetches for a predicate or speculative scan read. Both
+    /// [`Self::eval_filter`] and [`Self::decode`] must work after one round
+    /// of fetches. A leaf can match earlier reads when no part is buffered.
+    /// Fixed inputs and list metadata always use [`Self::reads`].
+    fn scan_reads(&self, rows: &RowSet, _buffers: &ReadBuffers, out: &mut Vec<IoRequest>) {
+        self.reads(rows, out);
+    }
+
+    /// Discover row-dependent projection inputs on the compute executor.
+    /// Return [`ProjectionReads::Revisit`] only when a missing fetch must
+    /// complete before further dependencies can be determined. Hints are
+    /// ignored. Other consumers still require a complete [`Self::reads`] list.
+    fn projection_reads(
+        &self,
+        rows: &RowSet,
+        buffers: &ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> ProjectionReads {
+        self.scan_reads(rows, buffers, out);
+        ProjectionReads::Complete
+    }
+
     fn decode(
         &self,
         rows: &RowSet,

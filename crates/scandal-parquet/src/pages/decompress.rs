@@ -319,6 +319,10 @@ impl SparseChunkReader {
         }
     }
 
+    pub(crate) fn first_offset(&self) -> Option<u64> {
+        self.segments.first().map(|(offset, _)| *offset)
+    }
+
     /// Slices `[start .. start + length)` as zero-copy `Bytes` when backed by a single segment.
     pub(crate) fn slice_range(&self, start: u64, length: usize) -> VortexResult<Bytes> {
         self.slice_at(start, length)
@@ -999,6 +1003,40 @@ impl FastPageDecompressor {
             10 => Some(Encoding::ALP),
             _ => None,
         }
+    }
+
+    /// A coalesced range contains whole pages. Decline on an unknown header
+    /// or if its length disagrees with the offset index.
+    pub(crate) fn pages_without_dictionary(mut bytes: &[u8], locations: &[PageLocation]) -> bool {
+        for loc in locations {
+            let Ok(len) = usize::try_from(loc.compressed_page_size) else {
+                return false;
+            };
+            let Some((page, rest)) = bytes.split_at_checked(len) else {
+                return false;
+            };
+            let Some((header, _, body, sub, _)) = Self::parse_header(page) else {
+                return false;
+            };
+            let (ParsedSubHeader::DataV1 { encoding, .. }
+            | ParsedSubHeader::DataV2 { encoding, .. }) = sub
+            else {
+                return false;
+            };
+            if header.checked_add(body) != Some(len)
+                || matches!(
+                    encoding,
+                    Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
+                )
+            {
+                return false;
+            }
+            if rest.is_empty() {
+                return true;
+            }
+            bytes = rest;
+        }
+        false
     }
 
     fn parse_header(bytes: &[u8]) -> Option<(usize, usize, usize, ParsedSubHeader, Option<u32>)> {

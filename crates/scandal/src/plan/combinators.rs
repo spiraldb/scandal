@@ -36,8 +36,8 @@ pub(crate) use projection::SchemaProjection;
 use super::Plan;
 use super::traits::{
     BoundExpression, BoundFieldExt, DecodeContext, Field, FieldMask, FieldMaskExt, FieldOrdinal,
-    FieldPath, FieldSource, IoRequest, LeafNode, ReadBuffers, ReadPreview, RowSet, SeekGranularity,
-    ZoneBounds, ZoneSource, masks_for_indices,
+    FieldPath, FieldSource, IoRequest, LeafNode, ProjectionReads, ReadBuffers, ReadPreview, RowSet,
+    SeekGranularity, ZoneBounds, ZoneSource, masks_for_indices,
 };
 
 // ============================================================================
@@ -430,6 +430,19 @@ impl LeafNode for CastLeaf {
 
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
         self.input.reads(rows, out);
+    }
+
+    fn scan_reads(&self, rows: &RowSet, buffers: &ReadBuffers, out: &mut Vec<IoRequest>) {
+        self.input.scan_reads(rows, buffers, out);
+    }
+
+    fn projection_reads(
+        &self,
+        rows: &RowSet,
+        buffers: &ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> ProjectionReads {
+        self.input.projection_reads(rows, buffers, out)
     }
 
     fn decode(

@@ -156,6 +156,7 @@ impl ScanWorker {
                 ExactFilterPlan::bind(
                     &self.compute_snapshot(),
                     &execution,
+                    buffers,
                     c_idx,
                     &execution.morsel.live_rows,
                     eval_rows,

@@ -25,6 +25,42 @@ pub(crate) trait DecodeInputCollector {
     fn unresolved_list(&mut self) {}
 }
 
+/// Match the requests a filter will issue when offering its inputs for
+/// prefetch. A hint must never change the alignment or lifetime of a fetch.
+pub(in crate::scan) struct ScanReads<'a> {
+    buffers: &'a ReadBuffers,
+    reads: &'a mut Vec<IoRequest>,
+    pub(in crate::scan) lists: bool,
+}
+
+impl<'a> ScanReads<'a> {
+    pub(in crate::scan) fn new(buffers: &'a ReadBuffers, reads: &'a mut Vec<IoRequest>) -> Self {
+        Self {
+            buffers,
+            reads,
+            lists: false,
+        }
+    }
+}
+
+impl DecodeInputCollector for ScanReads<'_> {
+    fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, path: &PlanPath) {
+        if leaf.has_fixed_inputs() || path.in_list_metadata() {
+            leaf.collect_fetches(rows, self.reads);
+        } else {
+            let start = self.reads.len();
+            leaf.scan_reads(rows, self.buffers, self.reads);
+            self.reads
+                .extract_if(start.., |req| !req.intent.delivers_completion())
+                .for_each(drop);
+        }
+    }
+
+    fn unresolved_list(&mut self) {
+        self.lists = true;
+    }
+}
+
 impl DecodeInputCollector for Vec<IoRequest> {
     fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, _: &PlanPath) {
         leaf.collect_fetches(rows, self);

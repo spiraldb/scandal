@@ -1,3 +1,4 @@
+mod mixed_dictionary;
 mod nested;
 #[cfg(feature = "probe")]
 mod parquet_sorted_probe_e2e;

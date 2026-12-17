@@ -1,5 +1,5 @@
 //! Discover physical inputs on the compute executor. The issuer registers
-//! reads and async leaves, then resumes at decode or the next list level.
+//! reads and async leaves, then resumes at decode or the next input discovery pass.
 
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_bail};
@@ -13,7 +13,7 @@ use super::{
     PlanPath, masks_for_plan,
 };
 use crate::io::{IoRequest, ReadDependencies};
-use crate::plan::{ColumnSelection, FieldPath, LeafNode, ReadBuffers, RowSet};
+use crate::plan::{ColumnSelection, FieldPath, LeafNode, ProjectionReads, ReadBuffers, RowSet};
 use crate::scan::planner::fields::ProjectInput;
 
 pub(in crate::scan) struct ProjectDependencies {
@@ -26,7 +26,7 @@ pub(in crate::scan) struct ProjectDependencies {
 pub(in crate::scan) struct ProjectResume {
     pub input: ProjectInput,
     pub async_leaves: Vec<PendingAsyncLeaf>,
-    pub lists: bool,
+    pub revisit: bool,
 }
 
 #[derive(Default)]
@@ -34,19 +34,31 @@ struct Inputs {
     requests: Vec<IoRequest>,
     async_leaves: Vec<PendingAsyncLeaf>,
     lists: bool,
+    revisit: bool,
 }
 
-impl DecodeInputCollector for Inputs {
-    fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, _: &PlanPath) {
-        leaf.collect_fetches(rows, &mut self.requests);
+struct Collector<'a> {
+    buffers: &'a ReadBuffers,
+    inputs: Inputs,
+}
+
+impl DecodeInputCollector for Collector<'_> {
+    fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, path: &PlanPath) {
+        // ListMetadata::ready checks the complete mapping inputs.
+        let requests = &mut self.inputs.requests;
+        if leaf.has_fixed_inputs() || path.in_list_metadata() {
+            leaf.reads(rows, requests);
+        } else if leaf.projection_reads(rows, self.buffers, requests) == ProjectionReads::Revisit {
+            self.inputs.revisit = true;
+        }
     }
 
     fn async_leaf(&mut self, node: impl FnOnce() -> PendingAsyncLeaf) {
-        self.async_leaves.push(node());
+        self.inputs.async_leaves.push(node());
     }
 
     fn unresolved_list(&mut self) {
-        self.lists = true;
+        self.inputs.lists = true;
     }
 }
 
@@ -60,7 +72,7 @@ impl Inputs {
             resume: ProjectResume {
                 input,
                 async_leaves: self.async_leaves,
-                lists: self.lists,
+                revisit: self.lists || self.revisit,
             },
             reads: ReadDependencies::new(self.requests),
             candidates,
@@ -89,7 +101,10 @@ impl MorselExecution {
         columns: &ColumnSelection,
         buffers: &mut ReadBuffers,
     ) -> VortexResult<Inputs> {
-        let mut inputs = Inputs::default();
+        let mut collector = Collector {
+            buffers,
+            inputs: Inputs::default(),
+        };
         let plan = &self.morsel.plan;
         let mut collect = |rows: &RowSet, columns: &ColumnSelection| {
             self.decode_cache.collect_inputs(
@@ -99,7 +114,7 @@ impl MorselExecution {
                 &masks_for_plan(plan, columns),
                 &PlanPath::root(),
                 Some(&FieldPath::root()),
-                &mut inputs,
+                &mut collector,
             )
         };
         if let Some(aggregates) = &self.aggregate_inputs
@@ -113,9 +128,10 @@ impl MorselExecution {
         } else {
             collect(&self.morsel.live_rows, columns)?;
         }
+        let mut inputs = collector.inputs;
         inputs
             .requests
-            .retain(|req| !buffers.ensure_subrange_entry(req));
+            .retain(|req| req.intent.delivers_completion() && !buffers.ensure_subrange_entry(req));
         Ok(inputs)
     }
 
@@ -130,7 +146,15 @@ impl MorselExecution {
         let program = &snapshot.bindings.program;
         let columns = input.columns();
         loop {
+            let before = buffers.len();
             let inputs = self.projection_inputs(snapshot, columns, &mut buffers)?;
+            if inputs.revisit && inputs.requests.is_empty() {
+                // An enclosing resident read may have supplied a new exact slice.
+                if buffers.len() > before {
+                    continue;
+                }
+                vortex_bail!("Projection leaf requested a revisit without missing inputs");
+            }
             let resident = inputs.requests.is_empty() && inputs.async_leaves.is_empty();
             // A sibling's missing bytes do not block a resident mapping.
             // Discover its actual element selection before offering reads.

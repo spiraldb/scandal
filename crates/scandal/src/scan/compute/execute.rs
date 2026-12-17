@@ -85,6 +85,7 @@ impl ReadyCompute {
                 let exact = ExactFilterPlan::bind(
                     &turn.snapshot,
                     &turn.execution,
+                    &turn.buffers,
                     cursor.current(),
                     &turn.execution.morsel.live_rows,
                     eval_rows,
@@ -149,7 +150,12 @@ impl ReadyCompute {
                 admission,
                 speculate_lists,
             } => {
-                let offers = admission.collect(&turn.execution, &turn.snapshot, speculate_lists);
+                let offers = admission.collect(
+                    &turn.execution,
+                    &turn.snapshot,
+                    &turn.buffers,
+                    speculate_lists,
+                );
                 ComputeOutcome::FilterOffers {
                     execution: turn.execution,
                     buffers: turn.buffers,

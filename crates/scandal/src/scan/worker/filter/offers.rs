@@ -46,7 +46,12 @@ impl ScanWorker {
             hint_codes,
         };
         if has_only_fixed_input_leaves(execution.morsel.plan.as_ref()) {
-            let offers = admission.collect(&execution, &self.compute_snapshot(), speculate_lists);
+            let offers = admission.collect(
+                &execution,
+                &self.compute_snapshot(),
+                &buffers,
+                speculate_lists,
+            );
             return self.admit_filter(execution, buffers, admission, offers);
         }
         self.queue_decode(

@@ -196,7 +196,7 @@ impl ScanWorker {
                 MorselContinuation::Project(resume),
             );
         }
-        if resume.lists {
+        if resume.revisit {
             self.project_columns(execution, resume.input, buffers)?;
         } else {
             let operation = match resume.input {

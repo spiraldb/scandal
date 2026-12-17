@@ -1,5 +1,6 @@
 //! Observe conservation through public host steps, output and wakeups.
 use super::*;
+use crate::plan::ProjectionReads;
 use crate::scan::{ComputeWork, ScanBuilder, ScanWorker};
 
 const ORDERS: [ScanOrder; 2] = [ScanOrder::Unordered, ScanOrder::RowOrdered];
@@ -503,5 +504,101 @@ fn packed_filter_projects_a_sibling_in_the_same_offload() -> VortexResult<()> {
     assert_eq!(values.as_slice::<i64>(), &[11, 13]);
     assert_eq!(reads.load(Ordering::Relaxed), 1);
     assert_eq!(decodes.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct StagedLeaf {
+    header: ReadTarget,
+    payload: ReadTarget,
+    stall: bool,
+}
+
+impl LeafNode for StagedLeaf {
+    fn row_count(&self) -> u64 {
+        1
+    }
+
+    fn dtype(&self) -> &DType {
+        const DTYPE: DType = DType::Primitive(PType::I64, Nullability::NonNullable);
+        &DTYPE
+    }
+
+    fn reads(&self, _: &RowSet, out: &mut Vec<IoRequest>) {
+        out.extend(
+            [self.header, self.payload]
+                .map(|target| IoRequest::new(target, IoIntent::Fetch(FetchPriority::Normal))),
+        );
+    }
+
+    fn projection_reads(
+        &self,
+        rows: &RowSet,
+        buffers: &ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> ProjectionReads {
+        if self.stall || buffers.get(&self.header).is_none() {
+            out.push(IoRequest::new(
+                self.header,
+                IoIntent::Fetch(FetchPriority::Normal),
+            ));
+            return ProjectionReads::Revisit;
+        }
+        self.reads(rows, out);
+        ProjectionReads::Complete
+    }
+
+    fn decode(
+        &self,
+        _: &RowSet,
+        buffers: &ReadBuffers,
+        _: &mut DecodeContext<'_>,
+    ) -> VortexResult<ArrayRef> {
+        assert!(buffers.get(&self.header).is_some());
+        assert!(buffers.get(&self.payload).is_some());
+        Ok(PrimitiveArray::from_iter([42_i64]).into_array())
+    }
+}
+
+#[test]
+fn staged_projection_requires_progress_before_revisiting() -> VortexResult<()> {
+    for stall in [false, true] {
+        let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let object = io.register(ObjectSpec::nvme("staged", Some(8)));
+        let header = ReadTarget::new(object, ByteRead::range(0, 4));
+        let payload = ReadTarget::new(object, ByteRead::range(4, 4));
+        let plan = Arc::new(Plan::Leaf(Arc::new(StagedLeaf {
+            header,
+            payload,
+            stall,
+        })));
+        let request = ScanRequest::new(None, Emit::project_all(plan.dtype()));
+        let scan =
+            Scan::builder_with_scheduler(plan, request, Arc::clone(&io), ScanOrder::Unordered)?
+                .start();
+        let mut worker = scan.worker();
+        for target in [header, payload] {
+            if stall && target == payload {
+                let err = worker
+                    .plan_until_blocked()
+                    .expect_err("no new dependencies");
+                assert!(err.to_string().contains("revisit"));
+                break;
+            }
+            worker.plan_until_blocked()?;
+            let (read, ack) = io.issue_reads(None, 1).next().expect("projection input");
+            assert_eq!(read.read, target.read);
+            ack.complete(Ok(PhysicalReadResult::new(
+                BufferHandle::new_host(ByteBuffer::zeroed(4)),
+                None,
+            )));
+        }
+        if !stall {
+            assert!(matches!(
+                worker.step_inline()?,
+                ScanWorkerProgress::Batch(_)
+            ));
+        }
+    }
     Ok(())
 }

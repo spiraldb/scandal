@@ -40,6 +40,7 @@ mod reduction;
 pub(super) use reduction::{AggregateResult, Contribution, Reduction};
 mod rows;
 mod staging;
+pub(in crate::scan) use decode_cache::ScanReads;
 pub(crate) use decode_cache::{DecodeCache, DecodeInputCollector};
 pub(in crate::scan) use staging::ReadGoal;
 #[cfg(test)]
