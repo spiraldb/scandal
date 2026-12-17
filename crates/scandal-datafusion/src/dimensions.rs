@@ -50,9 +50,14 @@ fn rewrite(plan: &LogicalPlan) -> Option<LogicalPlan> {
     let key = inner_left_key(lookup)?;
     // Only the row multiplicity of the dimension is observable. Moving the
     // join does not need to carry any new columns through the projections.
-    if !filtered_lookup(&lookup.right) || !output.expr.iter().all(|expr|
-        matches!(expr, Expr::Column(c) if c.relation.is_some() && lookup.left.schema().has_column(c))
-    ) {
+    if !filtered_lookup(&lookup.right)
+        || !plain_columns(output)
+        || !output
+            .schema
+            .columns()
+            .iter()
+            .all(|c| lookup.left.schema().has_column(c))
+    {
         return None;
     }
     let input = insert_lookup(&lookup.left, lookup, key)?;
@@ -133,9 +138,9 @@ fn inner_left_key(join: &Join) -> Option<&Column> {
 }
 
 pub(super) fn plain_columns(p: &Projection) -> bool {
-    p.expr
-        .iter()
-        .all(|e| matches!(e, Expr::Column(c) if c.relation.is_some()))
+    p.expr.iter().zip(p.schema.iter()).all(|(expr, (relation, field))| {
+        matches!(expr, Expr::Column(c) if relation.is_some() && c.relation.as_ref() == relation && &c.name == field.name())
+    })
 }
 
 fn filtered_lookup(plan: &LogicalPlan) -> bool {

@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::{Column, JoinConstraint, JoinType, NullEquality, Result, TableReference};
+use datafusion::common::{
+    Column, ExprSchema, JoinConstraint, JoinType, NullEquality, Result, TableReference,
+};
 use datafusion::functions::core::expr_fn::coalesce;
 use datafusion::functions_aggregate::count::Count;
 use datafusion::functions_aggregate::expr_fn::sum;
@@ -71,6 +73,12 @@ fn reduce(plan: &LogicalPlan, config: &dyn OptimizerConfig) -> Option<LogicalPla
     let [(Expr::Column(left), Expr::Column(right))] = join.on.as_slice() else {
         return None;
     };
+    let right_type = join
+        .right
+        .schema()
+        .field_from_column(right)
+        .ok()?
+        .data_type();
     if join.join_type != JoinType::Left
         || join.join_constraint != JoinConstraint::On
         || join.null_aware
@@ -80,20 +88,8 @@ fn reduce(plan: &LogicalPlan, config: &dyn OptimizerConfig) -> Option<LogicalPla
         || [left, right, value].iter().any(|c| c.relation.is_none())
         || !join.right.schema().has_column(value)
         || join.left.schema().has_column(value)
-        || !join
-            .right
-            .schema()
-            .field_from_column(right)
-            .ok()?
-            .data_type()
-            .is_integer()
-        || join.left.schema().field_from_column(left).ok()?.data_type()
-            != join
-                .right
-                .schema()
-                .field_from_column(right)
-                .ok()?
-                .data_type()
+        || !right_type.is_integer()
+        || join.left.schema().field_from_column(left).ok()?.data_type() != right_type
         || !scan_input(&join.right)
     {
         return None;

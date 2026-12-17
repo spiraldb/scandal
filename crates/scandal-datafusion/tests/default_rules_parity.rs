@@ -400,13 +400,14 @@ async fn join_contexts() -> DFResult<(TempDir, SessionContext, SessionContext)> 
 async fn preaggregate_left_join_counts_preserves_nulls_and_duplicates() -> DFResult<()> {
     let (_dir, baseline, ctx) = join_contexts().await?;
     let sql = "SELECT a.k, COUNT(b.payload) AS n FROM a LEFT JOIN b ON a.k = b.bk GROUP BY a.k";
+    let key = sql.replace("b.payload", "b.bk");
     let star = sql.replace("b.payload", "*");
-    for (query, pushed) in [(sql, true), (star.as_str(), false)] {
+    for (query, pushed) in [(sql, true), (key.as_str(), true), (star.as_str(), false)] {
         let expected = baseline.sql(query).await?.collect().await?;
         let actual = ctx.sql(query).await?.collect().await?;
         let rows = batches_to_canonical_rows(&actual, false);
         assert_eq!(rows, batches_to_canonical_rows(&expected, false));
-        if pushed {
+        if query == sql {
             // Only key 1 has a non-null match, once for each left row.
             assert_eq!(
                 rows,
@@ -419,6 +420,7 @@ async fn preaggregate_left_join_counts_preserves_nulls_and_duplicates() -> DFRes
             );
         }
         let plan = ctx.sql(query).await?.into_optimized_plan()?;
+        assert!(!plan.schema().field(1).is_nullable());
         let text = plan.display_indent().to_string();
         let (_, inputs) = text
             .split_once("Left Join:")
