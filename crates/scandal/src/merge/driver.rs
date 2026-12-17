@@ -19,6 +19,7 @@ use crate::operator::{ComputeResult, SerialCompute};
 use crate::plan::ordered::OrderedWindow;
 use crate::plan::{ColumnSelection, FieldOrdinal, Plan};
 
+use super::ahead::Lookahead;
 use super::cluster::MergeRunCursor;
 use super::compute::{KeyInputs, MergeOutput};
 use super::key::MergeKey;
@@ -70,6 +71,7 @@ pub struct Merge<K = i64> {
     order: SortOrder,
     duplicate_key_policy: DuplicateKeyPolicy,
     payload_combine_mode: PayloadCombineMode,
+    ahead: Lookahead,
     keys: PageReads,
     payloads: PageReads,
     wave: MergeWave<K>,
@@ -196,6 +198,7 @@ impl<K: MergeKey> MergeBuilder<K> {
             order,
             duplicate_key_policy,
             payload_combine_mode,
+            ahead: Lookahead::default(),
             keys: PageReads::default(),
             payloads: PageReads::default(),
             wave: if has_live {
@@ -408,6 +411,7 @@ impl<K: MergeKey> Merge<K> {
     fn finish(&mut self) {
         self.wave = MergeWave::Done;
         self.overlap = None;
+        self.ahead = Lookahead::default();
         self.keys = PageReads::default();
         self.payloads = PageReads::default();
         self.next.scope.clear();
@@ -531,6 +535,7 @@ impl<K: MergeKey> Merge<K> {
                         windows,
                         requests,
                         reuse,
+                        offers,
                     } => {
                         self.stats.key_io_requests += requests.len();
                         self.wave = MergeWave::Keys(self.keys.submit(
@@ -539,6 +544,7 @@ impl<K: MergeKey> Merge<K> {
                             requests,
                             reuse,
                         ));
+                        self.ahead.issue(self.next.scope.scheduler(), offers);
                     }
                 }
             }
@@ -550,6 +556,9 @@ impl<K: MergeKey> Merge<K> {
                 self.overlap = overlap;
                 self.stats.record_keys(stats);
                 let Some((selection, requests)) = payload else {
+                    if self.overlap.is_none() {
+                        self.ahead = Lookahead::default();
+                    }
                     return Ok(Some(MergeProgress::Yield));
                 };
                 self.stats.payload_io_requests += requests.len();
@@ -559,6 +568,9 @@ impl<K: MergeKey> Merge<K> {
                     requests,
                     self.overlap.is_some(),
                 ));
+                if self.overlap.is_none() {
+                    self.ahead = Lookahead::default();
+                }
             }
             MergeOutput::Batch(batch) => {
                 self.stats.merged_windows += 1;
@@ -581,6 +593,8 @@ impl<K: MergeKey> Merge<K> {
             .take()
             .ok_or_else(|| vortex_err!("missing merge planner"))?;
         let active = self.overlap.take();
+        let scheduler = Arc::clone(self.next.scope.scheduler());
+        let policy = self.duplicate_key_policy;
         let order = self.order;
         let page_rows = self.page_rows;
         let projection = Arc::clone(&self.projection);
@@ -590,7 +604,7 @@ impl<K: MergeKey> Merge<K> {
             if let Some(inputs) = inputs {
                 planner.install(inputs.decode(order)?);
             }
-            let window = planner.prepare(active, page_rows, &projection)?;
+            let window = planner.prepare(active, page_rows, &projection, &scheduler, policy)?;
             Ok(MergeOutput::Window {
                 planner,
                 window,

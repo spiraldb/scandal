@@ -4,7 +4,7 @@ use std::thread;
 
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::ByteBuffer;
@@ -19,7 +19,8 @@ use crate::kernel::{DuplicateKeyPolicy, SortOrder, ZoneKeySpan};
 use crate::operator::ordered::KeySpanReadPlan;
 use crate::plan::combinators::ConstantLeaf;
 use crate::plan::{
-    ColumnSelection, DecodeContext, FieldOrdinal, LeafNode, Plan, ReadBuffers, RowSet,
+    ColumnSelection, DecodeContext, FieldMask, FieldMaskExt, FieldOrdinal, FieldSource, LeafNode,
+    Plan, ReadBuffers, RowSet,
 };
 use crate::scan::worker::WORKER_SESSION;
 
@@ -306,5 +307,76 @@ fn metadata_decodes_off_driver_before_passthrough() -> VortexResult<()> {
     ));
     assert!(matches!(merge.step()?, MergeProgress::Done));
     assert_eq!(merge.stats().key_pages, 0);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct Pair(DType, [ReadTarget; 2]);
+
+impl FieldSource for Pair {
+    fn dtype(&self) -> &DType {
+        &self.0
+    }
+
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+        Ok(masks
+            .resolve_struct_indices(&self.0)
+            .into_iter()
+            .map(|i| (i, Arc::new(Plan::Leaf(Arc::new(Segment(self.1[i], 2))))))
+            .collect())
+    }
+}
+
+#[test]
+fn only_guaranteed_remote_payload_overlaps_keys_and_releases_on_drop() -> VortexResult<()> {
+    use DuplicateKeyPolicy::{KeepAll, LastWriteWins};
+    for (remote, policy, capacity, count) in [
+        (true, KeepAll, 4096, 2),
+        (true, LastWriteWins, 4096, 1),
+        (false, KeepAll, 4096, 1),
+        (true, KeepAll, 16, 1),
+    ] {
+        let budget = SegmentBudget::new(capacity).with_host_io_reservation(true);
+        let scheduler = Arc::new(IoScheduler::new(
+            IoLimits::new(4096, 4),
+            Some(budget.clone()),
+        ));
+        let targets = ["key", "payload"].map(|name| {
+            let spec = if remote {
+                ObjectSpec::object_storage(name, Some(16))
+            } else {
+                ObjectSpec::nvme(name, Some(16))
+            };
+            ReadTarget::new(scheduler.register(spec), ByteRead::range(0, 16))
+        });
+        let dtype = DType::Struct(
+            StructFields::new(FieldNames::from(["k", "v"]), vec![KEY.clone(); 2]),
+            Nullability::NonNullable,
+        );
+        let run = Arc::new(Plan::Struct {
+            row_count: 2,
+            fields: Arc::new(Pair(dtype, targets)),
+        });
+        let mut merge = Merge::<i64>::builder(
+            vec![(run, None)],
+            FieldOrdinal(0),
+            ColumnSelection::all(),
+            SortOrder::ascending_sql(),
+            policy,
+            Arc::clone(&scheduler),
+        )
+        .start()?;
+        assert!(matches!(merge.step_inline()?, MergeProgress::Blocked(_)));
+        let mut reads = Vec::new();
+        assert_eq!(scheduler.take_reads(4, &mut reads), count);
+        assert!(reads.iter().any(|r| r.object == targets[0].object));
+        drop(merge);
+        for read in reads {
+            scheduler.complete(read.id, Err(Arc::new(vortex_err!("cancelled"))));
+        }
+        assert_eq!(scheduler.active_sessions(), 0);
+        assert_eq!(budget.total_bytes(), 0);
+        assert!(!scheduler.has_pending_io());
+    }
     Ok(())
 }
