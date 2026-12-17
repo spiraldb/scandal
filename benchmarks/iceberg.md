@@ -98,23 +98,36 @@ filtering is enabled. The harness leaves those defaults intact.
 
 [Raw samples](iceberg.csv) cover 33,554,432 rows, 16 files and 131,793,990
 Parquet bytes on an Intel Xeon 2.80 GHz, pinned to CPUs 0–3. All 90 count
-and sum pairs matched the generator. Other builds ran on this shared host and
-load rose during Sparse. Small timing differences may reflect contention.
-The Scandal binary includes identity partitions and predates the numeric
-promotion fix for deletion vectors. This fixture uses neither feature.
+and sum pairs matched the generator. This run used the Iceberg stack on top of
+`develop` at `34114af0`. A separate build was running on the shared host at
+the start of the comparison. Small timing differences may reflect contention.
 
 Times are milliseconds. The first execution of each query is listed separately
 from its warm median. Read volume is the warm median in decimal MB.
 
 | Phase | Scandal | Apache Iceberg on DataFusion | DuckDB |
 | --- | ---: | ---: | ---: |
-| Registration (ms) | 12.08 | 3.47 | 1.42 |
-| Full first (ms) | 115.72 | 397.57 | 109.79 |
-| Full warm (ms) | 93.16 | 383.79 | 84.82 |
+| Registration (ms) | 14.39 | 3.63 | 1.27 |
+| Full first (ms) | 130.36 | 383.05 | 103.46 |
+| Full warm (ms) | 93.45 | 363.75 | 87.83 |
 | Full read (MB) | 76.27 | 84.66 | 76.54 |
-| Range first (ms) | 26.19 | 31.57 | 29.89 |
-| Range warm (ms) | 24.24 | 29.12 | 27.79 |
+| Range first (ms) | 26.34 | 33.90 | 29.00 |
+| Range warm (ms) | 23.99 | 27.84 | 27.38 |
 | Range read (MB) | 4.03 | 4.55 | 4.14 |
-| Sparse first (ms) | 83.40 | 538.12 | 92.42 |
-| Sparse warm (ms) | 101.30 | 557.27 | 106.18 |
+| Sparse first (ms) | 79.17 | 525.58 | 97.95 |
+| Sparse warm (ms) | 84.81 | 490.56 | 98.28 |
 | Sparse read (MB) | 79.20 | 87.59 | 79.46 |
+| Registration + first full (ms) | 144.75 | 386.68 | 104.73 |
+
+### Registration follow-up
+
+A separate diagnostic timed Scandal registration in 11 fresh worker processes
+per case on the same four CPUs. The median was 7.70 ms for an empty table
+without a snapshot, 11.81 ms for one file and 12.07 ms for 16 files. Populated
+tables used 110,000 rows per file. These measurements include provider setup
+and registration in an existing DataFusion context.
+
+Scandal reads the manifest list and decodes manifests during registration.
+Apache Iceberg defers this work until the scan. The default Scandal path also
+creates a Vortex session three times for a populated table and twice for an
+empty one. This experiment did not isolate the cost of session creation.
