@@ -123,7 +123,7 @@ fn runend_probe_scaling() -> VortexResult<()> {
                 };
                 let expected = 32 * u64::from(width) - trim..33 * u64::from(width) - trim;
                 let lookup = || probe(window.as_ref(), &buffers, 32);
-                assert_eq!(lookup()?.to_runs_vec(), [expected.clone()]);
+                assert_eq!(lookup()?.to_runs_vec(), std::slice::from_ref(&expected));
                 let mut results = Vec::with_capacity(reps);
                 let start = Instant::now();
                 for _ in 0..reps {
@@ -131,7 +131,7 @@ fn runend_probe_scaling() -> VortexResult<()> {
                 }
                 let elapsed = start.elapsed().as_nanos();
                 for rows in results {
-                    assert_eq!(rows.to_runs_vec(), [expected.clone()]);
+                    assert_eq!(rows.to_runs_vec(), std::slice::from_ref(&expected));
                 }
                 println!("{width},{nullable},{sliced},{reps},{width},{elapsed}");
             }
