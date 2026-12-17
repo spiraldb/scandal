@@ -5,16 +5,19 @@ use parquet::column::page::{Page, PageReader};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, IntoArray};
+use vortex_buffer::BufferAllocatorRef;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use super::SingleColumnRowGroup;
-use crate::pages::{
-    DefLevelSplitter, HybridRleDecoder, PageBufferPool, PageValidity, ParquetDictDecoder,
-};
+use crate::pages::{DefLevelSplitter, HybridRleDecoder, PageValidity, ParquetDictDecoder};
 
 impl SingleColumnRowGroup<'_> {
     #[allow(deprecated)]
-    pub(super) fn dictionary_integers(&self, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
+    pub(super) fn dictionary_integers(
+        &self,
+        dtype: &DType,
+        allocator: &BufferAllocatorRef,
+    ) -> VortexResult<Option<ArrayRef>> {
         let mut reader = self.page_reader().map_err(|e| vortex_err!("{e}"))?;
         let Some(page @ Page::DictionaryPage { .. }) =
             reader.get_next_page().map_err(|e| vortex_err!("{e}"))?
@@ -33,8 +36,7 @@ impl SingleColumnRowGroup<'_> {
             rows <= (isize::MAX as usize) / 4,
             "INT32 byte count overflow"
         );
-        let mut output = PageBufferPool::acquire_i32(rows);
-        let values = &mut output.values;
+        let mut values = allocator.with_capacity::<i32>(rows);
         while let Some(page) = reader.get_next_page().map_err(|e| vortex_err!("{e}"))? {
             vortex_ensure!(page.is_data_page(), "Unexpected second dictionary page");
             if !matches!(
@@ -52,12 +54,12 @@ impl SingleColumnRowGroup<'_> {
             let (&width, stream) = encoded
                 .split_first()
                 .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
-            HybridRleDecoder::expand_i32(stream, width, words, count, values)?;
+            HybridRleDecoder::expand_i32(stream, width, words, count, &mut values)?;
         }
         vortex_ensure!(values.len() == rows, "Missing Parquet rows");
         let validity = PageValidity::NonNullable(rows).to_vortex_validity(dtype.is_nullable());
         Ok(Some(
-            PrimitiveArray::new(output.freeze(), validity).into_array(),
+            PrimitiveArray::new(values.freeze(), validity).into_array(),
         ))
     }
 }
