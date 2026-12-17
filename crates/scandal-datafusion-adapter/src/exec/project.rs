@@ -67,10 +67,7 @@ impl ScandalProjectExec {
         let mut names = FxHashSet::default();
         let mut fields = Vec::with_capacity(projection.expr().len());
         for item in projection.expr() {
-            if !names.insert(&item.alias)
-                || is_volatile(&item.expr)
-                || crate::convert::ExpressionConverter::integer_math(&item.expr, &input)?
-            {
+            if !names.insert(&item.alias) || is_volatile(&item.expr) {
                 return Ok(None);
             }
             let Some(expr) = convert_table_expr(&item.expr, &input, session)? else {
