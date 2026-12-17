@@ -1,0 +1,29 @@
+[package]
+name = "scandal-lance-file"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arrow.workspace = true
+arrow58.workspace = true
+bytes.workspace = true
+futures.workspace = true
+lance-core.workspace = true
+lance-encoding.workspace = true
+lance-file.workspace = true
+prost.workspace = true
+scandal.workspace = true
+tokio.workspace = true
+vortex-array.workspace = true
+vortex-arrow.workspace = true
+vortex-error.workspace = true
+vortex-session.workspace = true
+
+[dev-dependencies]
+lance-io.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

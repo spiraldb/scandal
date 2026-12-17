@@ -1,0 +1,285 @@
+use std::sync::Arc;
+
+use arrow58::{
+    array::{Int64Array, StringArray, StructArray},
+    record_batch::RecordBatch,
+};
+use bytes::Bytes;
+use lance_core::datatypes::Schema;
+use lance_encoding::EncodingsIo;
+use lance_file::{version::ConcreteFileVersion, versions, writer::FileWriterOptions};
+use lance_io::object_store::ObjectStore;
+use scandal::{
+    compile::EvidenceEvaluator,
+    host::{HostIoDriver, MemoryObjectDriver},
+    io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec},
+    operator::scan::ScanRequest,
+    plan::{ColumnSelection, FieldMask, IoContext, LazyNode, Plan, RowSet, gt, lit, root},
+};
+use vortex_array::{ExecutionCtx, field_path};
+use vortex_error::{VortexResult, vortex_err};
+use vortex_session::VortexSession;
+
+use crate::{LanceFormat, external, io::Reads};
+
+const ROWS: i64 = 32768;
+
+async fn write(version: ConcreteFileVersion) -> lance_core::Result<Bytes> {
+    let store = ObjectStore::memory();
+    let path = "fixture.lance".into();
+    let keys = Int64Array::from_iter((0..ROWS).map(|i| (i % 3 != 0).then_some(i)));
+    let nested = StructArray::from(RecordBatch::try_from_iter(vec![
+        ("key", Arc::new(keys.clone()) as arrow58::array::ArrayRef),
+        ("position", Arc::new(Int64Array::from_iter_values(0..ROWS))),
+    ])?);
+    let payload = StringArray::from_iter_values((0..ROWS).map(|i| format!("{i:0100}")));
+    let batch = RecordBatch::try_from_iter(vec![
+        ("key", Arc::new(keys) as arrow58::array::ArrayRef),
+        ("nested", Arc::new(nested)),
+        ("payload", Arc::new(payload)),
+    ])?;
+    let schema = Schema::try_from(batch.schema().as_ref())?;
+    let mut writer = versions::create_writer(
+        version,
+        store.create(&path).await?,
+        schema,
+        FileWriterOptions {
+            data_cache_bytes: Some(8192),
+            ..Default::default()
+        },
+    )?;
+    for i in 0..8 {
+        writer.write_batch(&batch.slice(i * 4096, 4096)).await?;
+    }
+    writer.finish().await?;
+    store.read_one_all(&path).await
+}
+
+async fn drive<T>(
+    scheduler: &IoScheduler,
+    driver: &MemoryObjectDriver,
+    future: impl Future<Output = VortexResult<T>>,
+) -> VortexResult<T> {
+    let mut future = std::pin::pin!(future);
+    loop {
+        if let std::task::Poll::Ready(result) = futures::poll!(&mut future) {
+            return result;
+        }
+        if scheduler
+            .drive_reads(64, |read| driver.execute_read(read))
+            .await
+            == 0
+        {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn selected_rows_match_nullable_input_across_versions() -> VortexResult<()> {
+    for version in [
+        ConcreteFileVersion::V2_0,
+        ConcreteFileVersion::V2_1,
+        ConcreteFileVersion::V2_2,
+        ConcreteFileVersion::V2_3,
+    ] {
+        let bytes = write(version).await.map_err(external)?;
+        let len = bytes.len() as u64;
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let driver = MemoryObjectDriver::for_scheduler(&scheduler);
+        let object = ObjectSpec::new(ObjectIdentity::unique("fixture"), 16, None, Some(len));
+        let scope = scheduler.scope();
+        let mut session = scope.session();
+        let mut io = IoContext::new(&scope, &mut session);
+        driver.insert(io.bind_object(&object)?, bytes);
+        let file = drive(&scheduler, &driver, LanceFormat.open_file(&object, &mut io)).await?;
+        let request = ScanRequest::project_columns(file.dtype(), None, ColumnSelection::all())?
+            .for_expansion(EvidenceEvaluator::default_session());
+        let plan = file.expand(&request, &mut io).await?;
+        let Plan::Struct { fields, .. } = plan.as_ref() else {
+            return Err(vortex_err!("Expected Lance struct"));
+        };
+        let plans = fields.field_plans(&[FieldMask::Exact(field_path!(key))])?;
+        assert_eq!(plans.len(), 1);
+        let Plan::AsyncLeaf(leaf) = plans[0].1.as_ref() else {
+            return Err(vortex_err!("Expected Lance column"));
+        };
+        let rows = RowSet::from_indices(vec![0, 1, 4, 4095, 4096, 32767])?;
+        let predicate = gt(root(), lit(3i64)).bind(leaf.dtype())?;
+        let future = leaf
+            .eval_filter(&rows, &predicate, &mut io)
+            .ok_or_else(|| vortex_err!("Missing Lance filter"))?;
+        let matches = drive(&scheduler, &driver, future).await?;
+        assert_eq!(
+            matches.to_runs_vec(),
+            vec![4..5, 4096..4097, 32767..32768],
+            "{version:?}"
+        );
+        assert!(
+            driver.total_bytes() < len,
+            "projected key read whole file for {version:?}"
+        );
+        let nested = fields.field_plans(&[FieldMask::Prefix(field_path!(nested))])?;
+        let Plan::AsyncLeaf(leaf) = nested[0].1.as_ref() else {
+            return Err(vortex_err!("Expected Lance column"));
+        };
+        let values = drive(
+            &scheduler,
+            &driver,
+            leaf.execute(&rows, &[FieldMask::All], &mut io),
+        )
+        .await?;
+        let mut ctx = ExecutionCtx::new(VortexSession::empty());
+        assert_eq!(values.len(), 6);
+        for (position, id) in [0i64, 1, 4, 4095, 4096, 32767].into_iter().enumerate() {
+            let actual = values
+                .execute_scalar(position, &mut ctx)?
+                .as_struct()
+                .field_by_idx(0)
+                .ok_or_else(|| vortex_err!("missing nested value"))?
+                .as_primitive()
+                .typed_value::<i64>();
+            assert_eq!(
+                actual,
+                (id % 3 != 0).then_some(id),
+                "{version:?}, physical row {id}"
+            );
+        }
+        assert!(
+            file.fields[2].metadata.get().is_none(),
+            "decoded unprojected payload"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_out_of_bounds_column_metadata_before_issuing_a_read() -> VortexResult<()> {
+    let mut bytes = write(ConcreteFileVersion::V2_2)
+        .await
+        .map_err(external)?
+        .to_vec();
+    let trailer = bytes.len() - 40;
+    bytes[trailer + 8..trailer + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let driver = MemoryObjectDriver::for_scheduler(&scheduler);
+    let object = ObjectSpec::new(
+        ObjectIdentity::unique("invalid-cmo"),
+        16,
+        None,
+        Some(bytes.len() as u64),
+    );
+    let scope = scheduler.scope();
+    let mut session = scope.session();
+    let mut io = IoContext::new(&scope, &mut session);
+    driver.insert(io.bind_object(&object)?, bytes.into());
+    let error = drive(&scheduler, &driver, LanceFormat.open_file(&object, &mut io))
+        .await
+        .err()
+        .ok_or_else(|| vortex_err!("accepted invalid offsets"))?;
+    assert!(error.to_string().contains("Invalid Lance offset directory"));
+    assert_eq!(driver.total_gets(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn submits_before_poll_and_preserves_empty_slots_and_duplicates() -> VortexResult<()> {
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let driver = MemoryObjectDriver::for_scheduler(&scheduler);
+    let object = scheduler.register(ObjectSpec::new(
+        ObjectIdentity::unique("staged"),
+        16,
+        None,
+        Some(8),
+    ));
+    driver.insert(object, Bytes::from_static(b"abcdefgh"));
+    let reads = Reads {
+        scope: Arc::new(scheduler.scope()),
+        object,
+        limit: 8,
+    };
+    let pending = reads.submit_request(vec![5..8, 2..2, 0..3, 5..8], 0);
+    drop(reads);
+    assert!(
+        scheduler
+            .drive_reads(64, |read| driver.execute_read(read))
+            .await
+            > 0
+    );
+    let buffers = pending.await.map_err(external)?;
+    assert_eq!(
+        buffers,
+        vec![
+            Bytes::from_static(b"fgh"),
+            Bytes::new(),
+            Bytes::from_static(b"abc"),
+            Bytes::from_static(b"fgh")
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unequal_column_lengths_fail_only_when_short_field_is_requested() -> VortexResult<()> {
+    let store = ObjectStore::memory();
+    let path = "unequal.lance".into();
+    let array = Arc::new(Int64Array::from(vec![10, 20, 30])) as arrow58::array::ArrayRef;
+    let batch = RecordBatch::try_from_iter(vec![
+        ("long", Arc::clone(&array)),
+        ("short", Arc::clone(&array)),
+    ])
+    .map_err(external)?;
+    let schema = Schema::try_from(batch.schema().as_ref()).map_err(external)?;
+    let mut writer = versions::v2_1::create_writer(
+        store.create(&path).await.map_err(external)?,
+        schema,
+        FileWriterOptions::default(),
+    )
+    .map_err(external)?;
+    writer
+        .write_column(0, Arc::clone(&array))
+        .await
+        .map_err(external)?;
+    writer
+        .write_column(1, array.slice(0, 1))
+        .await
+        .map_err(external)?;
+    writer.finish().await.map_err(external)?;
+    let bytes = store.read_one_all(&path).await.map_err(external)?;
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let driver = MemoryObjectDriver::for_scheduler(&scheduler);
+    let object = ObjectSpec::new(
+        ObjectIdentity::unique("unequal"),
+        16,
+        None,
+        Some(bytes.len() as u64),
+    );
+    let scope = scheduler.scope();
+    let mut session = scope.session();
+    let mut io = IoContext::new(&scope, &mut session);
+    driver.insert(io.bind_object(&object)?, bytes);
+    let file = drive(&scheduler, &driver, LanceFormat.open_file(&object, &mut io)).await?;
+    let rows = RowSet::from_range(0..3);
+    let long = file.column(0, &io)?;
+    let short = file.column(1, &io)?;
+    assert_eq!(
+        drive(
+            &scheduler,
+            &driver,
+            long.execute(&rows, &[FieldMask::All], &mut io)
+        )
+        .await?
+        .len(),
+        3
+    );
+    let error = drive(
+        &scheduler,
+        &driver,
+        short.execute(&rows, &[FieldMask::All], &mut io),
+    )
+    .await
+    .err()
+    .ok_or_else(|| vortex_err!("accepted short field"))?;
+    assert!(error.to_string().contains("1 rows, expected 3"));
+    Ok(())
+}

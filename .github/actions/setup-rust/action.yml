@@ -46,6 +46,15 @@ runs:
         rustc --version
         cargo --version
 
+    - name: Install the protobuf compiler for Lance
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        if ! command -v protoc >/dev/null; then
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+        fi
+
     # Makes mold the system linker, so no -fuse-ld flag needs to reach RUSTFLAGS.
     - uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
 
