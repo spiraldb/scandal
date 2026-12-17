@@ -5,14 +5,14 @@ use loom::sync::Arc;
 #[cfg(all(loom, feature = "loom"))]
 use loom::sync::Mutex;
 #[cfg(all(loom, feature = "loom"))]
-use loom::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use loom::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 
 #[cfg(not(all(loom, feature = "loom")))]
 use parking_lot::Mutex;
 #[cfg(not(all(loom, feature = "loom")))]
 use std::sync::Arc;
 #[cfg(not(all(loom, feature = "loom")))]
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 
 use smallvec::SmallVec;
 use std::fmt;
@@ -27,6 +27,7 @@ use super::CallbackPanicGuard;
 #[derive(Default)]
 struct WakerSlot {
     generation: u64,
+    observed_epoch: u64,
     waker: Option<Waker>,
     older: Option<usize>,
     newer: Option<usize>,
@@ -38,13 +39,12 @@ struct WakerSlot {
 struct WakerSlab {
     slots: Vec<WakerSlot>,
     free: Vec<usize>,
-    oldest: Option<usize>,
     newest: Option<usize>,
     live_len: usize,
 }
 
 impl WakerSlab {
-    fn insert_unique(&mut self, waker: Waker) -> (usize, u64) {
+    fn insert_unique(&mut self, waker: Waker, observed_epoch: u64) -> (usize, u64) {
         let idx = self.free.pop().unwrap_or_else(|| {
             self.slots.push(WakerSlot::default());
             self.slots.len() - 1
@@ -52,13 +52,12 @@ impl WakerSlab {
         let older = self.newest.replace(idx);
         if let Some(old) = older {
             self.slots[old].newer = Some(idx);
-        } else {
-            self.oldest = Some(idx);
         }
         self.live_len += 1;
         let slot = &mut self.slots[idx];
         slot.older = older;
         slot.newer = None;
+        slot.observed_epoch = observed_epoch;
         slot.waker = Some(waker);
         slot.generation = slot.generation.wrapping_add(1);
         (idx, slot.generation)
@@ -73,8 +72,6 @@ impl WakerSlab {
         let (older, newer) = (slot.older, slot.newer);
         if let Some(prev) = older {
             self.slots[prev].newer = newer;
-        } else {
-            self.oldest = newer;
         }
         if let Some(next) = newer {
             self.slots[next].older = older;
@@ -91,8 +88,21 @@ impl WakerSlab {
     }
 
     fn pop_one(&mut self) -> Option<Waker> {
-        let idx = self.oldest?;
+        let idx = self.newest?;
         self.remove(idx, self.slots[idx].generation)
+    }
+
+    fn pop_one_before(&mut self, prev_epoch: u64) -> Option<Waker> {
+        let mut cur = self.newest;
+        while let Some(idx) = cur {
+            let slot = &self.slots[idx];
+            if prev_epoch.wrapping_sub(slot.observed_epoch) < (u64::MAX / 2) {
+                let generation = slot.generation;
+                return self.remove(idx, generation);
+            }
+            cur = slot.older;
+        }
+        None
     }
 }
 
@@ -200,12 +210,10 @@ impl WaitQueue {
     /// without touching `wakers.lock()`! Store-load `SeqCst` ordering against `Waiter::register_scoped`
     /// guarantees zero lost wakeups.
     pub fn notify_all(&self) -> u64 {
-        let next_epoch = self
-            .inner
-            .epoch
-            .fetch_add(1, Ordering::SeqCst)
-            .wrapping_add(1);
-        if self.inner.waiters_len.load(Ordering::SeqCst) == 0 {
+        let prev = self.inner.epoch.fetch_add(1, Ordering::AcqRel);
+        let next_epoch = prev.wrapping_add(1);
+        fence(Ordering::SeqCst);
+        if self.inner.waiters_len.load(Ordering::Acquire) == 0 {
             return next_epoch;
         }
 
@@ -225,18 +233,16 @@ impl WaitQueue {
     /// callback panics it may never schedule its task. Wake the remaining
     /// snapshot before propagating the panic, without retrying indefinitely.
     pub fn notify_one(&self) -> u64 {
-        let next_epoch = self
-            .inner
-            .epoch
-            .fetch_add(1, Ordering::SeqCst)
-            .wrapping_add(1);
-        if self.inner.waiters_len.load(Ordering::SeqCst) == 0 {
+        let prev = self.inner.epoch.fetch_add(1, Ordering::AcqRel);
+        let next_epoch = prev.wrapping_add(1);
+        fence(Ordering::SeqCst);
+        if self.inner.waiters_len.load(Ordering::Acquire) == 0 {
             return next_epoch;
         }
 
         let one = {
             let mut guard = self.inner.lock_wakers();
-            let popped = guard.pop_one();
+            let popped = guard.pop_one_before(prev);
             self.inner
                 .waiters_len
                 .store(guard.live_len, Ordering::Release);
@@ -369,10 +375,12 @@ impl Waiter {
         }
 
         let mut guard = queue.lock_wakers();
-        let (slot_idx, generation) = guard.insert_unique(waker);
-        queue.waiters_len.store(guard.live_len, Ordering::SeqCst);
+        let (slot_idx, generation) = guard.insert_unique(waker, self.observed_epoch);
+        queue.waiters_len.store(guard.live_len, Ordering::Release);
 
-        if queue.epoch.load(Ordering::SeqCst) != self.observed_epoch {
+        fence(Ordering::SeqCst);
+
+        if queue.epoch.load(Ordering::Acquire) != self.observed_epoch {
             let removed = guard.remove(slot_idx, generation);
             queue.waiters_len.store(guard.live_len, Ordering::Release);
             drop(guard);
