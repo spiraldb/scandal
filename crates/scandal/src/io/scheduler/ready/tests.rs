@@ -157,3 +157,51 @@ fn arrivals_and_new_pioneers_wait_for_the_next_turn() {
         }
     }
 }
+
+#[test]
+fn interactive_priority_dispatches_ahead_of_background_and_upgrades() {
+    use crate::io::QueryPriority;
+    let ready_stripes = ReadyStripes::default();
+    let mut pos_bg = None;
+    let mut pos_interactive = None;
+
+    ready_stripes.update_with_priority(
+        (ObjectId(1), 1),
+        &mut pos_bg,
+        Some(Eligibility::Ordinary),
+        None,
+        QueryPriority::Background,
+    );
+    ready_stripes.update_with_priority(
+        (ObjectId(1), 2),
+        &mut pos_interactive,
+        Some(Eligibility::Ordinary),
+        None,
+        QueryPriority::Interactive,
+    );
+
+    let order: Vec<_> = ready_stripes.candidates().map(|(_, k, _)| k.1).collect();
+    assert_eq!(order, vec![2, 1]);
+
+    // Upgrading stripe 1 from Background to Interactive updates its priority.
+    ready_stripes.update_with_priority(
+        (ObjectId(1), 1),
+        &mut pos_bg,
+        Some(Eligibility::Ordinary),
+        None,
+        QueryPriority::Interactive,
+    );
+    assert_eq!(
+        pos_bg.map(|p| p.priority[Pass::Ordinary as usize]),
+        Some(QueryPriority::Interactive)
+    );
+}
+
+#[test]
+fn adaptive_concurrency_observe_throttle_reduces_limit() {
+    let scheduler = crate::io::IoScheduler::new(crate::io::IoLimits::new(0, 16), None)
+        .with_adaptive_concurrency(2);
+    assert_eq!(scheduler.effective_concurrency(), 8);
+    scheduler.observe_throttle_ns(ObjectId(1), 100_000_000);
+    assert_eq!(scheduler.effective_concurrency(), 4);
+}
