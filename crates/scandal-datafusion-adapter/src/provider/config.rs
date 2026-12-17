@@ -267,6 +267,7 @@ impl ScandalTableConfig {
                 .segment_budget_bytes
                 .map(|b| b.min(limit))
                 .unwrap_or(limit),
+            MemoryLimit::Unknown => self.segment_budget_bytes.unwrap_or(usize::MAX),
             MemoryLimit::Infinite => unreachable!("filtered above"),
         };
         let budget = SegmentBudget::new(capacity);
@@ -298,13 +299,13 @@ mod tests {
         );
         let task = TaskContext::default().with_runtime(runtime);
 
-        let cfg = ScandalConfig::default();
+        let cfg = ScandalTableConfig::default();
         let budget = cfg
             .budget_for_task(Some(&task))
             .unwrap_or_else(|| unreachable!("finite pool should produce budget"));
         assert_eq!(budget.capacity_bytes(), 16 * 1024 * 1024);
 
-        let capped_cfg = ScandalConfig::default().with_segment_budget_bytes(8 * 1024 * 1024);
+        let capped_cfg = ScandalTableConfig::default().with_segment_budget_bytes(8 * 1024 * 1024);
         let capped_budget = capped_cfg
             .budget_for_task(Some(&task))
             .unwrap_or_else(|| unreachable!("finite pool should produce budget"));

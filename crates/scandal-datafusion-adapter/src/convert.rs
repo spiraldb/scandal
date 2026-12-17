@@ -83,29 +83,30 @@ impl ExpressionConverter {
         let Some(native) = self.0.get_opt::<Installed>() else {
             return Ok(self.basic(expr, schema));
         };
-        if Self::integer_math(expr, schema)? {
-            // Comparisons evaluate both arguments. Keep their native semantics
-            // while DataFusion owns overflow on the affected operand. Preserve
-            // casts, CASE and short-circuit evaluation as an indivisible subtree.
-            if let Some(binary) = (expr.as_ref() as &dyn Any).downcast_ref::<BinaryExpr>()
-                && matches!(
-                    binary.op(),
-                    Operator::Eq
-                        | Operator::NotEq
-                        | Operator::Lt
-                        | Operator::LtEq
-                        | Operator::Gt
-                        | Operator::GtEq
-                )
-                && let Some(left) = self.try_convert(binary.left(), schema)?
-                && let Some(right) = self.try_convert(binary.right(), schema)?
-                && let Some(expr) = Self::binary(binary, schema, left, right)
-            {
-                return Ok(Some(expr));
-            }
-            return opaque_expr(expr, schema, &self.0);
+        let converted = native.0.try_convert(&self.0, expr, schema)?;
+        if converted.is_none() || !Self::integer_math(expr, schema)? {
+            return Ok(converted);
         }
-        native.0.try_convert(&self.0, expr, schema)
+        // Comparisons evaluate both arguments. Keep their native semantics
+        // while DataFusion owns overflow on the affected operand. Preserve
+        // casts, CASE and short-circuit evaluation as an indivisible subtree.
+        if let Some(binary) = (expr.as_ref() as &dyn Any).downcast_ref::<BinaryExpr>()
+            && matches!(
+                binary.op(),
+                Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Lt
+                    | Operator::LtEq
+                    | Operator::Gt
+                    | Operator::GtEq
+            )
+            && let Some(left) = self.try_convert(binary.left(), schema)?
+            && let Some(right) = self.try_convert(binary.right(), schema)?
+            && let Some(expr) = Self::binary(binary, schema, left, right)
+        {
+            return Ok(Some(expr));
+        }
+        opaque_expr(expr, schema, &self.0)
     }
 
     // BinaryExpr has no public overflow-mode getter. Preserve the actual

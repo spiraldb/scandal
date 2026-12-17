@@ -625,9 +625,20 @@ impl ExecutionPlan for ScandalSortedProbeExec {
             };
             Ok::<_, DataFusionError>(s)
         };
+        let batches = RecordBatchStreamAdapter::new(
+            Arc::clone(&out_schema),
+            futures::stream::once(stream_fut).try_flatten(),
+        );
+        let split = datafusion::physical_plan::stream::BatchSplitStream::new(
+            Box::pin(batches),
+            batch_size,
+            split_metrics,
+        );
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             out_schema,
-            futures::stream::once(stream_fut).try_flatten(),
+            futures::TryStreamExt::inspect_ok(split, move |batch| {
+                output_baseline.record_output(batch.num_rows());
+            }),
         )))
     }
 }
@@ -759,20 +770,7 @@ fn build_partition_probe_stream<K: ProbeKey + Send + Sync + 'static>(
             }
         }
     });
-    let split = datafusion::physical_plan::stream::BatchSplitStream::new(
-        Box::pin(RecordBatchStreamAdapter::new(
-            Arc::clone(&out_schema),
-            stream,
-        )),
-        batch_size,
-        split_metrics,
-    );
-    Box::pin(RecordBatchStreamAdapter::new(
-        out_schema,
-        futures::TryStreamExt::inspect_ok(split, move |batch| {
-            output_baseline.record_output(batch.num_rows());
-        }),
-    ))
+    Box::pin(RecordBatchStreamAdapter::new(out_schema, stream))
 }
 
 fn slice_and_rebase_spans<K: ProbeKey>(

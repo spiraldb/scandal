@@ -230,19 +230,28 @@ impl Turn {
             return Ok(ScanWorkerProgress::Yield);
         }
         let start = *self.started.get_or_insert_with(Instant::now);
-        let before = self.remaining;
-        let mut executor = PumpExecutor {
-            pump,
-            remaining: &mut self.remaining,
-            buffered,
-        };
-        let step = worker.drive(ctx, &mut executor)?;
-        if !self.interval.is_zero() && start.elapsed() >= self.interval {
-            self.remaining = 0;
-        } else if self.remaining == before {
-            self.remaining -= 1;
+        loop {
+            let before = self.remaining;
+            let mut executor = PumpExecutor {
+                pump,
+                remaining: &mut self.remaining,
+                buffered,
+                interval: self.interval,
+            };
+            let chunk_budget = executor.compute_budget();
+            let step = worker.drive(ctx, &mut executor)?;
+            if !self.interval.is_zero() && start.elapsed() >= self.interval {
+                self.remaining = 0;
+            } else if self.remaining == before {
+                self.remaining -= 1;
+            } else if matches!(step, ScanWorkerProgress::Yield)
+                && before - self.remaining == chunk_budget
+                && !self.expired()
+            {
+                continue;
+            }
+            return Ok(step);
         }
-        Ok(step)
     }
 }
 
@@ -250,6 +259,7 @@ struct PumpExecutor<'a> {
     pump: &'a Arc<SharedIoPump>,
     remaining: &'a mut usize,
     buffered: bool,
+    interval: Duration,
 }
 
 impl WorkerExecutor for PumpExecutor<'_> {
@@ -257,7 +267,18 @@ impl WorkerExecutor for PumpExecutor<'_> {
         self.buffered
     }
     fn compute_budget(&self) -> usize {
-        *self.remaining
+        if self
+            .pump
+            .scheduler()
+            .budget()
+            .is_some_and(|b| b.accountant().is_some())
+            || self.interval.is_zero()
+            || self.interval == Duration::MAX
+        {
+            *self.remaining
+        } else {
+            (*self.remaining).min(4)
+        }
     }
 
     fn before_compute(&mut self) -> VortexResult<()> {
