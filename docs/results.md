@@ -109,6 +109,10 @@ Warm medians in milliseconds, excluding round one. The remote DuckDB Vortex run 
 | DuckDB Vortex · local | 6.205 / 6.681 | 16.922 / 20.468 | 6.486 / 9.843 |
 | DuckDB Vortex · s3 | — / 49.974 | — / 60.944 | — / 54.472 |
 
+## Physical core scaling
+
+See the [interactive core sweep](benchmarks.html#scaling) and [warm samples](measurements/xeon-20261217-cores/samples.csv) for the separate 1–16 core study on SF10 and ClickBench 10M.
+
 ## ClickBench Q2 worker scaling
 
 Warm medians in milliseconds. Each cell gives baseline / Scandal.
