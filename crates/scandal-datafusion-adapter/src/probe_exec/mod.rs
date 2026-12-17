@@ -570,7 +570,7 @@ impl ExecutionPlan for ScandalSortedProbeExec {
                     ))
                 }
                 PreparedProbe::Native { join } => {
-                    spec.native_partition(join, partition, context, baseline)?
+                    spec.native_partition(join, partition, context)?
                 }
                 PreparedProbe::I64(tp) => build_partition_probe_stream(
                     tp,

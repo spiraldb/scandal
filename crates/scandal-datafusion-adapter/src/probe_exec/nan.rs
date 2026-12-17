@@ -81,7 +81,6 @@ impl ProbeBuild {
         join: &Arc<dyn ExecutionPlan>,
         partition: usize,
         context: Arc<TaskContext>,
-        baseline: BaselineMetrics,
     ) -> DFResult<SendableRecordBatchStream> {
         // The optimizer can repartition the sorted probe independently of its source.
         let count = join.properties().output_partitioning().partition_count();
@@ -96,8 +95,7 @@ impl ProbeBuild {
                 )
             })
             .collect::<DFResult<Vec<_>>>()?;
-        let stream = futures::stream::select_all(streams)
-            .inspect_ok(move |batch| baseline.record_output(batch.num_rows()));
+        let stream = futures::stream::select_all(streams);
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             Arc::clone(&self.output_schema),
             stream,

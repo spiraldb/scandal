@@ -657,57 +657,36 @@ async fn late_runtime_binding_outlives_the_provider_and_resets_after_execution()
 async fn static_and_dynamic_filter_pushdown_preserves_static_conjunct()
 -> Result<(), Box<dyn std::error::Error>> {
     let (_ctx, exec) = two_row_scan().await?;
-    let schema = exec.schema();
-    let static_pred: Arc<dyn datafusion::physical_expr::PhysicalExpr> =
-        Arc::new(datafusion::physical_expr::expressions::BinaryExpr::new(
-            Arc::new(datafusion::physical_expr::expressions::Column::new("id", 0)),
-            datafusion::logical_expr::Operator::Gt,
-            Arc::new(datafusion::physical_expr::expressions::Literal::new(
-                datafusion::scalar::ScalarValue::Int64(Some(0)),
-            )),
-        ));
-    let dyn_pred: Arc<dyn datafusion::physical_expr::PhysicalExpr> = Arc::new(
-        datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr::new(
-            vec![Arc::new(
-                datafusion::physical_expr::expressions::Column::new("id", 0),
-            )],
-            Arc::new(datafusion::physical_expr::expressions::Literal::new(
-                datafusion::scalar::ScalarValue::Boolean(Some(true)),
-            )),
-        ),
-    );
-    let combined: Arc<dyn datafusion::physical_expr::PhysicalExpr> =
-        Arc::new(datafusion::physical_expr::expressions::BinaryExpr::new(
-            static_pred,
-            datafusion::logical_expr::Operator::And,
-            dyn_pred,
-        ));
-    let child_result = datafusion::physical_plan::filter_pushdown::ChildPushdownResult {
-        parent_filters: vec![
-            datafusion::physical_plan::filter_pushdown::PushedDownPredicate::supported(combined),
-        ],
+    let static_pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        physical_col("id", 0),
+        Operator::Gt,
+        physical_lit(0_i64),
+    ));
+    let dyn_pred: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![physical_col("id", 0)],
+        physical_lit(true),
+    ));
+    let combined: Arc<dyn PhysicalExpr> =
+        Arc::new(BinaryExpr::new(static_pred, Operator::And, dyn_pred));
+    let child_result = ChildPushdownResult {
+        parent_filters: vec![ChildFilterPushdownResult {
+            filter: combined,
+            child_results: vec![],
+        }],
         self_filters: vec![],
     };
-    let config = datafusion::config::ConfigOptions::default();
-    let prop = exec.handle_child_pushdown_result(
-        datafusion::physical_plan::filter_pushdown::FilterPushdownPhase::Post,
-        child_result,
-        &config,
-    )?;
-    assert_eq!(
-        prop.parent_filters,
-        vec![datafusion::physical_plan::filter_pushdown::PushedDown::No]
-    );
+    let config = ConfigOptions::default();
+    let prop =
+        exec.handle_child_pushdown_result(FilterPushdownPhase::Post, child_result, &config)?;
+    assert!(matches!(prop.filters.as_slice(), [PushedDown::No]));
     let updated = prop
         .updated_node
         .ok_or("expected updated node with static and dynamic filters")?;
-    let updated_exec = updated
-        .as_any()
+    let updated_exec = (updated.as_ref() as &dyn Any)
         .downcast_ref::<ScandalExec>()
         .ok_or("expected ScandalExec")?;
     assert_eq!(updated_exec.pushed_predicates.len(), 1);
     assert_eq!(updated_exec.dynamic_filters.len(), 1);
-    let _ = schema;
     Ok(())
 }
 

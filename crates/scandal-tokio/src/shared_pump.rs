@@ -887,7 +887,6 @@ async fn run_pump_loop(
                 spawned.start(&driver, pr, guard);
             }
         }
-        let inline = driver.supports_inline_reads();
         let batch_cap = if inline {
             INLINE_SYNC_TAKE_BATCH
         } else {
