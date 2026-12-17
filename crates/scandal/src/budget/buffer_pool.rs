@@ -8,9 +8,11 @@ use std::ptr::NonNull;
 
 use allocator_api2::alloc::{AllocError, Allocator};
 use parking_lot::Mutex;
-use vortex_buffer::BufferAllocatorRef;
+use vortex_buffer::BufferAllocator;
 
-const MIN_BYTES: usize = 16 * 1024;
+// Leave small allocations on the host's fast path. Reuse matters most
+// for buffers large enough to trigger virtual memory operations.
+const MIN_BYTES: usize = 128 * 1024;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_BLOCKS: usize = 128;
 
@@ -19,8 +21,8 @@ const MAX_BLOCKS: usize = 128;
 /// Contended operations always fall back to the host. An allocation cannot
 /// enter the pool until its last owner (including any slice) lets go.
 #[derive(Debug)]
-pub struct BufferPool {
-    host: BufferAllocatorRef,
+pub struct BufferPool<A: BufferAllocator> {
+    host: A,
     capacity: usize,
     idle: Mutex<Idle>,
 }
@@ -41,11 +43,11 @@ struct Block {
 // used with the pool's Send + Sync host allocator.
 unsafe impl Send for Block {}
 
-impl BufferPool {
+impl<A: BufferAllocator> BufferPool<A> {
     /// Bound idle storage in requested layout bytes. Any extra padding or
     /// accounting overhead internal to the host allocator is excluded.
     #[must_use]
-    pub fn new(host: BufferAllocatorRef, capacity: usize) -> Self {
+    pub fn new(host: A, capacity: usize) -> Self {
         Self {
             host,
             capacity,
@@ -114,7 +116,7 @@ impl BufferPool {
 // SAFETY: return only the requested size, including on a host over-allocation.
 // Thus every legal deallocation uses the exact original size and alignment.
 // Idle blocks belong to this allocator alone and leave the mutex exactly once.
-unsafe impl Allocator for BufferPool {
+unsafe impl<A: BufferAllocator> Allocator for BufferPool<A> {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         let ptr = if self.eligible(layout)
             && let Some(block) = self.take(layout)
@@ -147,7 +149,7 @@ unsafe impl Allocator for BufferPool {
     }
 }
 
-impl Drop for BufferPool {
+impl<A: BufferAllocator> Drop for BufferPool<A> {
     fn drop(&mut self) {
         self.trim();
     }
@@ -157,20 +159,21 @@ impl Drop for BufferPool {
 mod tests {
     use super::*;
     use std::thread;
+    use vortex_buffer::BufferAllocatorRef;
 
     #[test]
     fn aliases_delay_return_and_workers_can_reuse_storage() {
         let alloc = BufferAllocatorRef::new(BufferPool::new(
             BufferAllocatorRef::statically_allocated(),
-            65536,
+            2 * MIN_BYTES,
         ));
-        let mut values = alloc.with_capacity::<i32>(8192);
+        let mut values = alloc.with_capacity::<i32>(MIN_BYTES / size_of::<i32>());
         values.push(42);
         let frozen = values.freeze();
         let ptr = frozen.as_ptr();
         let slice = frozen.slice(0..1);
         drop(frozen);
-        let concurrent = alloc.with_capacity::<i32>(8192);
+        let concurrent = alloc.with_capacity::<i32>(MIN_BYTES / size_of::<i32>());
         assert_ne!(concurrent.as_ptr(), ptr);
         thread::spawn(move || {
             assert_eq!(slice.as_slice(), &[42]);
@@ -178,7 +181,7 @@ mod tests {
         })
         .join()
         .unwrap();
-        let reused = alloc.zeroed::<i32>(8192);
+        let reused = alloc.zeroed::<i32>(MIN_BYTES / size_of::<i32>());
         assert_eq!(reused.as_ptr(), ptr);
         assert!(reused.as_slice().iter().all(|v| *v == 0));
     }

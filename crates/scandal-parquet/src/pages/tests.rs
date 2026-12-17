@@ -1496,9 +1496,9 @@ fn selected_plain_views_check_lengths_and_validate_only_the_live_span() -> Vorte
 fn required_int_dictionary_with_and_without_page_offsets() -> VortexResult<()> {
     let session = ParquetSession::new().with_allocator(BufferAllocatorRef::new(BufferPool::new(
         BufferAllocatorRef::statically_allocated(),
-        65536,
+        256 * 1024,
     )));
-    let data: Vec<i32> = (0..8192)
+    let data: Vec<i32> = (0..32768)
         .map(|i| {
             if i % 512 < 128 {
                 i32::MIN
@@ -1552,7 +1552,9 @@ fn required_int_dictionary_with_and_without_page_offsets() -> VortexResult<()> {
                 )?;
                 let mut ctx = session.create_execution_ctx();
                 let values = a.execute::<PrimitiveArray>(&mut ctx)?;
-                if range == (0..n) {
+                // Indexed and partial reads use Arrow's page reader.
+                // Only a complete unindexed chunk uses native expansion.
+                if cfg!(target_endian = "little") && locations.is_none() && range == (0..n) {
                     assert_eq!(values.as_slice::<i32>().as_ptr(), expected);
                 }
                 assert_eq!(

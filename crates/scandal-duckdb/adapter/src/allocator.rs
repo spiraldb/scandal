@@ -33,10 +33,7 @@ pub struct DuckDbAllocator;
 static SESSION_ALLOCATOR: LazyLock<BufferAllocatorRef> = LazyLock::new(|| {
     // This is the adapter's own session allocator. Applications supplying
     // their own allocator retain full control of its lifetime and policy.
-    BufferAllocatorRef::new(BufferPool::new(
-        BufferAllocatorRef::new(DuckDbAllocator),
-        32 * 1024 * 1024,
-    ))
+    BufferAllocatorRef::new(BufferPool::new(DuckDbAllocator, 32 * 1024 * 1024))
 });
 
 impl DuckDbAllocator {
