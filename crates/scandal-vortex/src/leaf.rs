@@ -9,13 +9,15 @@ use std::sync::Arc;
 use vortex_alp::{ALP, ALPArrayExt};
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::extension::ExtensionArrayExt;
-use vortex_array::arrays::runend::{RunEndArrayExt, RunEndArraySlotsExt};
+use vortex_array::arrays::runend::{RunEndArrayExt, RunEndArraySlotsExt, slice_relative_ends};
 use vortex_array::arrays::{Dict, DictArray, Extension, ExtensionArray, PrimitiveArray, RunEnd};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, PType};
 use vortex_array::scalar::PValue;
 use vortex_array::serde::SerializedArray;
-use vortex_array::{ArrayRef, Canonical, IntoArray, VortexSessionExecute};
+use vortex_array::{
+    ArrayRef, Canonical, IntoArray, VortexSessionExecute, match_each_unsigned_integer_ptype,
+};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_file::SegmentSpec;
@@ -483,14 +485,22 @@ impl VortexFlatLeaf {
         bufs: &ReadBuffers,
     ) -> VortexResult<RowSet> {
         let mut raw = self.decode_raw_segment(None, bufs)?;
-        // The sort guarantee applies only inside this logical leaf.
-        // Search the advertised rows, including their own null span.
-        if self.row_window != (0..self.full_row_count) {
-            raw = raw.slice(
-                usize::try_from(self.row_window.start)?..usize::try_from(self.row_window.end)?,
-            )?;
-        }
         let mut exec_ctx = self.session.create_execution_ctx();
+        let window = usize::try_from(self.row_window.start)?..usize::try_from(self.row_window.end)?;
+        let ordered_values = matches!(
+            raw.dtype(),
+            DType::Primitive(PType::I32 | PType::I64, _) | DType::Utf8(_) | DType::Binary(_)
+        );
+        // A logical slice can hide the encoding and expand validity to one
+        // bit per row. Probe only the physical runs intersecting this leaf.
+        if ordered_values && let Some(re) = raw.as_opt::<RunEnd>() {
+            return Self::probe_runend_raw(&re, window, keys, order, &mut exec_ctx);
+        }
+
+        // The sort guarantee applies only inside this logical leaf.
+        if self.row_window != (0..self.full_row_count) {
+            raw = raw.slice(window)?;
+        }
         let nulls = if raw.dtype().is_nullable() {
             let mask = raw.validity()?.execute_mask(raw.len(), &mut exec_ctx)?;
             SortedNullSpan {
@@ -502,10 +512,6 @@ impl VortexFlatLeaf {
         };
 
         let enc_id = raw.encoding_id();
-        let ordered_values = matches!(
-            raw.dtype(),
-            DType::Primitive(PType::I32 | PType::I64, _) | DType::Utf8(_) | DType::Binary(_)
-        );
         if enc_id.as_ref() == "vortex.alp" && matches!(raw.dtype(), DType::Primitive(PType::F64, _))
         {
             self.probe_alp_f64_raw(&raw, nulls, keys, order, &mut exec_ctx)
@@ -513,8 +519,6 @@ impl VortexFlatLeaf {
             && matches!(raw.dtype(), DType::Utf8(_) | DType::Binary(_))
         {
             Self::probe_fsst_raw(&raw, nulls, keys, order, &mut exec_ctx)
-        } else if ordered_values && let Some(re) = raw.as_opt::<RunEnd>() {
-            Self::probe_runend_raw(&re, keys, order, &mut exec_ctx)
         } else if (ordered_values || matches!(raw.dtype(), DType::Primitive(PType::F64, _)))
             && let Some(dict) = raw.as_opt::<Dict>()
         {
@@ -625,32 +629,41 @@ impl VortexFlatLeaf {
 
     fn probe_runend_raw(
         re: &vortex_array::ArrayView<'_, RunEnd>,
+        window: Range<usize>,
         keys: &KeySlice<'_>,
         order: SortOrder,
         exec_ctx: &mut vortex_array::ExecutionCtx,
     ) -> VortexResult<RowSet> {
-        let ends_prim = re.ends().clone().execute::<PrimitiveArray>(exec_ctx)?;
-        let raw_ends = prim_to_u64_vec(&ends_prim, 0, usize::MAX)?;
-        let offset = u64::try_from(re.offset()).unwrap_or(0);
-        let max_len = u64::try_from(re.len()).unwrap_or(u64::MAX);
+        if window.is_empty() || window.end > re.len() {
+            vortex_bail!("invalid RunEnd probe window {window:?}");
+        }
+        let stop = re
+            .offset()
+            .checked_add(window.end)
+            .ok_or_else(|| vortex_err!("RunEnd probe window overflow"))?;
+        let offset = re.offset() + window.start;
+        let runs = re.find_physical_range(window.clone(), exec_ctx)?;
+        let ends = re
+            .ends()
+            .slice(runs.clone())?
+            .execute::<PrimitiveArray>(exec_ctx)?;
+        let vals_ref = re.values().slice(runs)?;
 
-        let mut skip_runs = 0usize;
-        let mut adj_ends = Vec::with_capacity(raw_ends.len());
-        for &end in &raw_ends {
-            if end <= offset {
-                skip_runs += 1;
-            } else {
-                adj_ends.push((end - offset).min(max_len));
+        // slice_relative_ends requires representable bounds and no underflow.
+        let adj_ends = match_each_unsigned_integer_ptype!(ends.ptype(), |E| {
+            let ends = ends.as_slice::<E>();
+            let start = E::try_from(offset)?;
+            let stop = E::try_from(stop)?;
+            if ends.first().is_none_or(|&end| end <= start)
+                || ends.last().is_none_or(|&end| end < stop)
+                || !ends.is_sorted_by(|a, b| a < b)
+            {
+                vortex_bail!("invalid RunEnd bounds for probe window {window:?}");
             }
-        }
-        if adj_ends.is_empty() {
-            return Ok(RowSet::empty());
-        }
-
-        let mut vals_ref = re.values().clone();
-        if skip_runs > 0 || adj_ends.len() < vals_ref.len() {
-            vals_ref = vals_ref.slice(skip_runs..skip_runs + adj_ends.len())?;
-        }
+            slice_relative_ends(ends, offset, window.len())
+                .map(|end| end as u64)
+                .collect::<Vec<_>>()
+        });
         let valid_mask = if vals_ref.dtype().is_nullable() {
             Some(
                 vals_ref

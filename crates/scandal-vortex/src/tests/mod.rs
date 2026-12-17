@@ -8,6 +8,8 @@ mod partial_satisfaction_e2e;
 #[cfg(feature = "merge")]
 mod passthrough_writer_e2e;
 #[cfg(feature = "probe")]
+mod runend_probe;
+#[cfg(feature = "probe")]
 mod sorted_probe_e2e;
 mod splits;
 mod subtree_expr_pushdown_e2e;
