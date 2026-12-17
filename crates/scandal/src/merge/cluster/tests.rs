@@ -49,36 +49,39 @@ fn disjoint_replay_matches_flat_sort_with_uneven_and_empty_runs() {
         if direction == SortDirection::Descending {
             expected.reverse();
         }
-        let mut cached = None;
+        let mut planner = ZoneClusterPlanner::new(&runs, order);
         for (_, source, rows) in expected {
-            let actual = ZoneClusterPlanner::try_pop_passthrough(&mut runs, &mut cached, order);
-            assert_eq!(actual.map(|(s, _, r)| (s, r)), Some((source, rows)));
+            let actual = planner.try_pop_passthrough(&mut runs);
+            assert_eq!(actual, Some((source, rows)));
         }
-        assert!(cached.is_some_and(|tree| tree.is_exhausted()));
+        assert!(planner.exhausted());
     }
 }
 
 #[test]
-fn equal_heads_and_deletes_force_overlap_then_rebuild() {
+fn equal_heads_and_deletes_share_the_passthrough_tournament() {
     let order = SortOrder::ascending_sql();
     let mut runs = [run([1, 3, 5]), run([3, 4, 6])];
     runs[0].plan = Arc::new(Plan::Deleted {
         data: Arc::clone(&runs[0].plan),
         deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_range(2..3))),
     });
-    let mut cached = None;
+    let mut planner = ZoneClusterPlanner::new(&runs, order);
     for (winner, overlap) in [(0, [Some(1..2), Some(0..1)]), (1, [Some(2..3), None])] {
-        let actual = ZoneClusterPlanner::try_pop_passthrough(&mut runs, &mut cached, order);
-        assert_eq!(actual.map(|(s, _, _)| s), Some(winner));
-        assert!(ZoneClusterPlanner::try_pop_passthrough(&mut runs, &mut cached, order).is_none());
-        assert!(cached.is_none());
+        let actual = planner.try_pop_passthrough(&mut runs);
+        assert_eq!(actual.map(|(s, _)| s), Some(winner));
+        assert!(planner.try_pop_passthrough(&mut runs).is_none());
         assert_eq!(
-            ZoneClusterPlanner::pop_connected_overlap_cluster(&mut runs, order),
+            planner.pop_connected_overlap_cluster(&mut runs),
             overlap
+                .into_iter()
+                .enumerate()
+                .filter_map(|(s, rows)| rows.map(|r| (s, r)))
+                .collect()
         );
     }
-    let last = ZoneClusterPlanner::try_pop_passthrough(&mut runs, &mut cached, order);
-    assert_eq!(last.map(|(s, _, r)| (s, r)), Some((1, 2..3)));
+    let last = planner.try_pop_passthrough(&mut runs);
+    assert_eq!(last, Some((1, 2..3)));
 }
 
 #[test]
@@ -96,11 +99,11 @@ fn uncertain_replacement_cannot_be_treated_as_an_exhausted_run() {
         let mut runs = [run([1, 3]), run([2])];
         let known = replacement.is_some();
         runs[0].zones[1].1 = replacement;
-        let mut cached = None;
-        let first = ZoneClusterPlanner::try_pop_passthrough(&mut runs, &mut cached, order);
-        assert_eq!(first.map(|(s, _, _)| s), Some(0));
-        let second = ZoneClusterPlanner::try_pop_passthrough(&mut runs, &mut cached, order);
-        assert_eq!(second.map(|(s, _, _)| s), known.then_some(1));
+        let mut planner = ZoneClusterPlanner::new(&runs, order);
+        let first = planner.try_pop_passthrough(&mut runs);
+        assert_eq!(first.map(|(s, _)| s), Some(0));
+        let second = planner.try_pop_passthrough(&mut runs);
+        assert_eq!(second.map(|(s, _)| s), known.then_some(1));
         assert_eq!(runs.map(|r| r.zone_cursor), [1, usize::from(known)]);
     }
 }
@@ -110,14 +113,16 @@ fn nulls_last_does_not_seed_a_cluster_before_non_null_keys() {
     let mut runs = [run([0]), run([1, 3]), run([1, 4])];
     runs[0].zones[0].1 = Some(ZoneKeySpan::NullOnly);
     let order = SortOrder::ascending_sql();
+    let mut planner = ZoneClusterPlanner::new(&runs, order);
     assert_eq!(
-        ZoneClusterPlanner::pop_connected_overlap_cluster(&mut runs, order),
-        [None, Some(0..1), Some(0..1)]
+        planner.pop_connected_overlap_cluster(&mut runs),
+        [(1, 0..1), (2, 0..1)].into()
     );
     runs[2].zones[1].1 = None;
+    let mut planner = ZoneClusterPlanner::new(&runs, order);
     assert_eq!(
-        ZoneClusterPlanner::pop_connected_overlap_cluster(&mut runs, order),
-        [Some(0..1), Some(1..2), Some(1..2)]
+        planner.pop_connected_overlap_cluster(&mut runs),
+        [(0, 0..1), (1, 1..2), (2, 1..2)].into()
     );
 }
 

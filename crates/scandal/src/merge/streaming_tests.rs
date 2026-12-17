@@ -11,7 +11,7 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use crate::format::SubtreeDemand;
 use crate::io::{IoLimits, IoScheduler};
-use crate::kernel::{CompositeKeySpec, DuplicateKeyPolicy, SortKeyColumn, SortOrder};
+use crate::kernel::{CompositeKeySpec, DuplicateKeyPolicy, SortKeyColumn, SortOrder, ZoneKeySpan};
 use crate::plan::combinators::ConstantLeaf;
 use crate::plan::test_rows::{read_tags, tagged_run};
 use crate::plan::{ColumnSelection, FieldOrdinal, PartitionRowIndex, PartitionSource, Plan};
@@ -249,6 +249,82 @@ fn deleted_winners_and_null_payloads_across_page_cuts() -> VortexResult<()> {
         ] {
             check_pages(&plans, live.clone(), duplicate_key_policy, &counts)?;
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn sparse_clusters_preserve_source_order_when_the_newest_run_enters_first() -> VortexResult<()> {
+    // Source 2 enters both clusters before source 0. A third, unrelated
+    // source between them must retain its public ordinal for passthrough.
+    let run = |keys: &[i64], tag, spans: &[(i64, i64)]| {
+        let rows = keys.iter().map(|&k| (k, Some(tag))).collect::<Vec<_>>();
+        let bounds = spans
+            .iter()
+            .zip(0_u64..)
+            .map(|(&(min, max), i)| {
+                (
+                    2 * i..2 * i + 2,
+                    ZoneKeySpan::Bounded {
+                        min,
+                        max,
+                        has_nulls: false,
+                    },
+                )
+            })
+            .collect();
+        (tagged_run(&rows, vec![]), Some(bounds))
+    };
+    let runs = vec![
+        run(&[2, 3, 8, 9], 10, &[(2, 3), (8, 9)]),
+        run(&[4, 5], 20, &[(4, 5)]),
+        run(&[1, 2, 7, 8], 30, &[(1, 2), (7, 8)]),
+    ];
+    let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
+    for (policy, tags) in [
+        (DuplicateKeyPolicy::KeepAll, vec![10, 30]),
+        (DuplicateKeyPolicy::LastWriteWins, vec![30]),
+        (DuplicateKeyPolicy::Combine, vec![40]),
+    ] {
+        let mut merge = Merge::builder(
+            runs.clone(),
+            FieldOrdinal(0),
+            ColumnSelection::all(),
+            SortOrder::ascending_sql(),
+            policy,
+            Arc::new(IoScheduler::default()),
+        )
+        .with_window_rows(1)
+        .start()?;
+        let mut output = Vec::new();
+        loop {
+            match merge.step_inline()? {
+                MergeProgress::Done => break,
+                MergeProgress::Batch(batch) => output.extend(read_tags(batch, &mut ctx)?),
+                MergeProgress::PassthroughZone {
+                    source_idx,
+                    plan,
+                    source_row_range,
+                } => {
+                    assert_eq!(source_idx, 1);
+                    assert!(Arc::ptr_eq(&plan, &runs[1].0));
+                    assert_eq!(source_row_range, 0..2);
+                    output.extend([(4, Some(20)), (5, Some(20))]);
+                }
+                MergeProgress::Yield => continue,
+                other => vortex_bail!("unexpected merge progress {other:?}"),
+            }
+        }
+        let tied = |key| tags.iter().map(move |&tag| (key, Some(tag)));
+        let expected = [(1, Some(30))]
+            .into_iter()
+            .chain(tied(2))
+            .chain([(3, Some(10)), (4, Some(20)), (5, Some(20)), (7, Some(30))])
+            .chain(tied(8))
+            .chain([(9, Some(10))])
+            .collect::<Vec<_>>();
+        assert_eq!(output, expected);
+        assert_eq!(merge.stats().passthrough_zones, 1);
     }
     Ok(())
 }

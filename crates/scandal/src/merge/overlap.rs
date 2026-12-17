@@ -1,6 +1,7 @@
 //! The active part of an overlap is one key page per participating source.
 //! A source may retain an unread suffix across many refills of its peers.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use vortex_array::ExecutionCtx;
@@ -19,20 +20,20 @@ const TARGET_RESIDENT_ROWS: usize = 512 * 1024;
 #[derive(Debug)]
 pub(super) struct Overlap<K> {
     /// Unopened physical rows in this connected component.
-    tails: Vec<Range<u64>>,
+    tails: Vec<(usize, Range<u64>)>,
     source_limit: usize,
     pages: Vec<Option<KeyPage<K>>>,
 }
 
 impl<K: MergeKey> Overlap<K> {
-    pub fn new(ranges: Vec<Option<Range<u64>>>) -> Self {
+    pub fn new(ranges: BTreeMap<usize, Range<u64>>) -> Self {
         // Divide only among participating sources. Adding unrelated
         // disjoint files should not change the size of these pages.
-        let active = ranges.iter().flatten().count().max(1);
+        let active = ranges.len().max(1);
         Self {
             source_limit: (TARGET_RESIDENT_ROWS / active).max(1),
             pages: (0..ranges.len()).map(|_| None).collect(),
-            tails: ranges.into_iter().map(Option::unwrap_or_default).collect(),
+            tails: ranges.into_iter().collect(),
         }
     }
 
@@ -43,18 +44,19 @@ impl<K: MergeKey> Overlap<K> {
     ) -> VortexResult<Vec<Option<OrderedWindow>>> {
         // The recipe reserves the high bit for combined groups.
         vortex_ensure!(
-            runs.len() <= i32::MAX as usize,
+            self.tails.len() <= i32::MAX as usize,
             "too many sources for a merge recipe"
         );
         let page_rows = page_rows.min(self.source_limit);
-        let mut windows = Vec::with_capacity(runs.len());
-        for ((run, tail), page) in runs.iter().zip(&mut self.tails).zip(&self.pages) {
+        let mut windows = Vec::with_capacity(self.tails.len());
+        for ((source, tail), page) in self.tails.iter_mut().zip(&self.pages) {
             if page.is_some() || tail.is_empty() {
                 windows.push(None);
                 continue;
             }
             let end = tail.end.min(tail.start.saturating_add(page_rows as u64));
-            let window = OrderedWindow::bind(&run.plan, tail.start..end, PARTITIONS_PER_PAGE)?;
+            let window =
+                OrderedWindow::bind(&runs[*source].plan, tail.start..end, PARTITIONS_PER_PAGE)?;
             vortex_ensure!(
                 window.through > tail.start && window.through <= end,
                 "ordered source failed to advance"
@@ -75,7 +77,7 @@ impl<K: MergeKey> Overlap<K> {
     }
 
     pub fn exhausted(&self) -> bool {
-        self.pages.iter().all(Option::is_none) && self.tails.iter().all(Range::is_empty)
+        self.pages.iter().all(Option::is_none) && self.tails.iter().all(|(_, tail)| tail.is_empty())
     }
 
     /// An empty page with more physical rows is a dependency, not EOF.
@@ -84,7 +86,7 @@ impl<K: MergeKey> Overlap<K> {
         self.pages
             .iter()
             .zip(&self.tails)
-            .any(|(page, tail)| page.is_none() && !tail.is_empty())
+            .any(|(page, (_, tail))| page.is_none() && !tail.is_empty())
     }
 
     pub fn take_prefix(
@@ -96,7 +98,7 @@ impl<K: MergeKey> Overlap<K> {
         let mut encoded = None;
         let mut counts = Vec::with_capacity(self.pages.len());
         let mut has_tail = Vec::with_capacity(self.pages.len());
-        for (page, tail) in self.pages.iter().zip(&self.tails) {
+        for (page, (_, tail)) in self.pages.iter().zip(&self.tails) {
             if let Some(page) = page {
                 if encoded
                     .replace(page.is_encoded())
