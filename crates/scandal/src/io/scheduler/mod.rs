@@ -227,6 +227,19 @@ pub struct IoScheduler {
     adaptive_concurrency:
         Option<Mutex<crate::kernel::adaptive_concurrency::AdaptiveConcurrencyController>>,
     effective_concurrency_limit: AtomicUsize,
+    logical_bytes_requested: PaddedU64,
+    physical_bytes_read: PaddedU64,
+    coalesced_waste_bytes: PaddedU64,
+    physical_read_count: PaddedU64,
+}
+
+/// Lock-free I/O efficiency counters for an [`IoScheduler`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct IoSchedulerMetrics {
+    pub logical_bytes_requested: u64,
+    pub physical_bytes_read: u64,
+    pub coalesced_waste_bytes: u64,
+    pub physical_read_count: u64,
 }
 
 impl fmt::Debug for IoScheduler {
@@ -277,6 +290,40 @@ impl IoScheduler {
             metadata_cache: Arc::new(crate::io::MetadataCache::new()),
             adaptive_concurrency: None,
             effective_concurrency_limit: AtomicUsize::new(limits.concurrency),
+            logical_bytes_requested: PaddedU64(AtomicU64::new(0)),
+            physical_bytes_read: PaddedU64(AtomicU64::new(0)),
+            coalesced_waste_bytes: PaddedU64(AtomicU64::new(0)),
+            physical_read_count: PaddedU64(AtomicU64::new(0)),
+        }
+    }
+
+    #[inline]
+    pub(super) fn record_committed_read(
+        &self,
+        logical_bytes: u64,
+        physical_bytes: u64,
+        waste_bytes: u64,
+    ) {
+        self.logical_bytes_requested
+            .0
+            .fetch_add(logical_bytes, Ordering::Relaxed);
+        self.physical_bytes_read
+            .0
+            .fetch_add(physical_bytes, Ordering::Relaxed);
+        self.coalesced_waste_bytes
+            .0
+            .fetch_add(waste_bytes, Ordering::Relaxed);
+        self.physical_read_count.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Returns a lock-free snapshot of [`IoSchedulerMetrics`].
+    #[must_use]
+    pub fn metrics(&self) -> IoSchedulerMetrics {
+        IoSchedulerMetrics {
+            logical_bytes_requested: self.logical_bytes_requested.0.load(Ordering::Relaxed),
+            physical_bytes_read: self.physical_bytes_read.0.load(Ordering::Relaxed),
+            coalesced_waste_bytes: self.coalesced_waste_bytes.0.load(Ordering::Relaxed),
+            physical_read_count: self.physical_read_count.0.load(Ordering::Relaxed),
         }
     }
 
