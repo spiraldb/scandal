@@ -4,11 +4,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use arrow::array::StructArray;
+use arrow::datatypes::Field;
 use arrow::record_batch::RecordBatch;
-use datafusion54::prelude::SessionContext;
+use datafusion54::prelude::{SessionContext, col as df_col, lit as df_lit};
 use futures::TryStreamExt;
 use lance::Dataset;
 use lance::datafusion::LanceTableProvider;
+use lance::dataset::scanner::MaterializationStyle;
+use lance_core::utils::address::RowAddress;
 use scandal::io::CoalesceConfig;
 use scandal::operator::scan::{ScanOrder, ScanRequest};
 use scandal::plan::{
@@ -23,10 +26,13 @@ use vortex_arrow::ExecuteArrowExt;
 use vortex_error::vortex_err;
 
 use crate::Result;
+use crate::native_file::NativeFile;
 use crate::workload::Query;
 
 pub struct Engines {
     dataset: Arc<Dataset>,
+    row_ids: Vec<u64>,
+    native_file: Option<NativeFile>,
     context: SessionContext,
     runtime: Arc<ScanRuntime>,
     table: Arc<Plan>,
@@ -36,6 +42,10 @@ pub struct Engines {
 #[derive(Clone, Copy, Debug)]
 pub enum Engine {
     Lance,
+    LanceKnownRowIds,
+    LanceAllEarly,
+    LanceAllLate,
+    LanceFile,
     DataFusionLance,
     ScandalTable,
     ScandalFile,
@@ -49,8 +59,10 @@ pub struct Sample {
 }
 
 impl Engines {
-    pub async fn open(uri: &str) -> Result<Self> {
+    pub async fn open(uri: &str, offsets: &[u64], expected_fragments: usize) -> Result<Self> {
         let dataset = Arc::new(Dataset::open(uri).await?);
+        assert_eq!(dataset.fragments().len(), expected_fragments);
+        let row_ids = Self::row_ids(&dataset, offsets)?;
         let context = SessionContext::new();
         context.register_table(
             "events",
@@ -109,18 +121,23 @@ impl Engines {
             .await?
             .plan();
         let mut files = objects.iter().filter(|(key, _)| key.ends_with(".lance"));
-        let file = match (files.next(), files.next()) {
-            (Some((_, spec)), None) => {
+        let (file, native_file) = match (files.next(), files.next()) {
+            (Some((key, spec)), None) => {
                 let node = runtime
                     .pump()
                     .drive_open(LanceFormat.open_file(spec, &mut io))
                     .await?;
-                Some(Arc::new(Plan::Lazy(node)))
+                (
+                    Some(Arc::new(Plan::Lazy(node))),
+                    Some(NativeFile::open(&dataset, key).await?),
+                )
             }
-            _ => None,
+            _ => (None, None),
         };
         Ok(Self {
             dataset,
+            row_ids,
+            native_file,
             context,
             runtime,
             table,
@@ -128,13 +145,44 @@ impl Engines {
         })
     }
 
+    // The take_rows control starts with internal IDs already known. Only
+    // deletion-free, non-stable snapshots map positions directly to addresses.
+    fn row_ids(dataset: &Dataset, offsets: &[u64]) -> Result<Vec<u64>> {
+        assert!(!dataset.manifest().uses_stable_row_ids());
+        let mut ids = Vec::with_capacity(offsets.len());
+        let mut start = 0;
+        for fragment in dataset.fragments().iter() {
+            assert!(fragment.deletion_file.is_none());
+            let end =
+                start + u64::try_from(fragment.physical_rows.ok_or("missing fragment length")?)?;
+            while let Some(&offset) = offsets.get(ids.len()).filter(|&&offset| offset < end) {
+                let addr = RowAddress::new_from_parts(
+                    u32::try_from(fragment.id)?,
+                    u32::try_from(offset - start)?,
+                );
+                ids.push(u64::from(addr));
+            }
+            start = end;
+        }
+        assert_eq!(ids.len(), offsets.len());
+        Ok(ids)
+    }
+
     pub fn available(&self, query: &Query) -> Vec<Engine> {
-        let mut engines = vec![Engine::Lance, Engine::DataFusionLance, Engine::ScandalTable];
+        let mut engines = vec![Engine::Lance, Engine::ScandalTable];
         if query.offsets.is_some() {
-            engines.retain(|e| !matches!(e, Engine::DataFusionLance));
+            engines.push(Engine::LanceKnownRowIds);
+        } else {
+            engines.push(Engine::DataFusionLance);
+        }
+        if query.predicate().is_some() {
+            engines.extend([Engine::LanceAllLate, Engine::LanceAllEarly]);
         }
         if self.file.is_some() {
             engines.push(Engine::ScandalFile);
+            if query.predicate().is_none() && query.limit.is_none() {
+                engines.push(Engine::LanceFile);
+            }
         }
         engines
     }
@@ -146,22 +194,41 @@ impl Engines {
                 self.scandal(self.file.as_ref().ok_or("multiple files")?, q, check)
                     .await
             }
-            Engine::Lance | Engine::DataFusionLance => {
+            Engine::LanceFile => {
+                self.native_file
+                    .as_ref()
+                    .ok_or("multiple files")?
+                    .run(q, check)
+                    .await
+            }
+            Engine::Lance
+            | Engine::LanceAllLate
+            | Engine::LanceAllEarly
+            | Engine::LanceKnownRowIds
+            | Engine::DataFusionLance => {
                 let store = self.dataset.object_store(None).await?;
                 store.io_stats_incremental();
                 let start = Instant::now();
                 let names = q.names();
-                let predicate = q
-                    .predicate()
-                    .map(|(name, bound)| format!("{name} < {bound}"));
                 let batches = if let Some(offsets) = &q.offsets {
                     let projection = self.dataset.schema().project(&names)?;
-                    vec![self.dataset.take(offsets, projection).await?]
-                } else if matches!(engine, Engine::Lance) {
+                    if matches!(engine, Engine::LanceKnownRowIds) {
+                        vec![self.dataset.take_rows(&self.row_ids, projection).await?]
+                    } else {
+                        vec![self.dataset.take(offsets, projection).await?]
+                    }
+                } else if !matches!(engine, Engine::DataFusionLance) {
                     let mut scanner = self.dataset.scan();
-                    scanner.scan_in_order(false).project(&names)?;
-                    if let Some(expr) = predicate {
-                        scanner.filter(&expr)?;
+                    scanner
+                        .scan_in_order(false)
+                        .project_with_schema(&self.dataset.schema().project(&names)?)?;
+                    if let Some((name, bound)) = q.predicate() {
+                        scanner.filter_expr(df_col(name).lt(df_lit(bound)));
+                        scanner.materialization_style(match engine {
+                            Engine::LanceAllLate => MaterializationStyle::AllLate,
+                            Engine::LanceAllEarly => MaterializationStyle::AllEarly,
+                            _ => MaterializationStyle::Heuristic,
+                        });
                     }
                     if let Some(limit) = q.limit {
                         scanner.limit(Some(limit), None)?;
@@ -173,8 +240,8 @@ impl Engines {
                         .await?
                 } else {
                     let mut sql = format!("SELECT {} FROM events", names.join(", "));
-                    if let Some(expr) = predicate {
-                        sql.push_str(&format!(" WHERE {expr}"));
+                    if let Some((name, bound)) = q.predicate() {
+                        sql.push_str(&format!(" WHERE {name} < {bound}"));
                     }
                     if let Some(limit) = q.limit {
                         sql.push_str(&format!(" LIMIT {limit}"));
@@ -230,9 +297,10 @@ impl Engines {
         let streams = (0..partitions)
             .map(|_| ScanArrayStream::try_new(Arc::clone(&scan), Arc::clone(pump)))
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        let target = Arc::new(q.output_field());
         let mut tasks = JoinSet::new();
         for stream in streams {
-            tasks.spawn(materialize(stream));
+            tasks.spawn(materialize(stream, Arc::clone(&target)));
         }
         let mut batches = Vec::new();
         while let Some(result) = tasks.join_next().await {
@@ -253,10 +321,10 @@ impl Engines {
     }
 }
 
-async fn materialize(mut stream: ScanArrayStream) -> Result<Vec<RecordBatch>> {
+async fn materialize(mut stream: ScanArrayStream, target: Arc<Field>) -> Result<Vec<RecordBatch>> {
     let mut batches = Vec::new();
     while let Some(array) = stream.try_next().await? {
-        let output = array.execute_arrow(None, stream.execution_ctx())?;
+        let output = array.execute_arrow(Some(&target), stream.execution_ctx())?;
         let data = output
             .as_any()
             .downcast_ref::<StructArray>()

@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use arrow::datatypes::{DataType, Field};
 use arrow58::error::ArrowError;
 use arrow58::record_batch::{RecordBatch, RecordBatchIterator};
 use lance::Dataset;
@@ -87,6 +88,7 @@ pub async fn write(uri: &str, rows: i64, rows_per_file: usize) -> Result<()> {
         uri,
         Some(WriteParams {
             data_storage_version: Some(LanceFileVersion::V2_2),
+            enable_stable_row_ids: false,
             max_rows_per_file: rows_per_file,
             ..Default::default()
         }),
@@ -104,19 +106,34 @@ pub struct Query {
 }
 
 impl Query {
-    pub fn cases(rows: i64) -> [Self; 8] {
-        const WIDE: &[usize] = &[
-            0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
-        ];
+    pub fn sparse_offsets(rows: i64) -> Vec<u64> {
         // One deterministic pseudo-random position per 1K rows. Sorted,
         // distinct offsets have identical semantics for take and RowRestriction.
-        let offsets = (0..rows)
+        (0..rows)
             .step_by(1024)
             .map(|base| {
                 let offset = number(base + 1, 16).rem_euclid((rows - base).min(1024));
                 (base + offset).unsigned_abs()
             })
+            .collect()
+    }
+
+    pub fn output_field(&self) -> Field {
+        let fields = self
+            .columns
+            .iter()
+            .map(|&i| {
+                let array = scandal_values(i, std::iter::empty());
+                Field::new(COLUMNS[i], array.data_type().clone(), false)
+            })
             .collect();
+        Field::new("", DataType::Struct(fields), false)
+    }
+
+    pub fn cases(rows: i64, offsets: Vec<u64>) -> [Self; 8] {
+        const WIDE: &[usize] = &[
+            0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+        ];
         [
             Self {
                 name: "sparse_take",
@@ -227,10 +244,9 @@ macro_rules! verify_batches {
                         assert_eq!(batch.schema().field(pos).name(), names[pos]);
                         assert_eq!(array.null_count(), 0);
                         let expected = $values(i, ids.values().iter().copied());
-                        // Scandal can export text and binary as Arrow views.
-                        let actual = $arrow::compute::cast(array, expected.data_type())?;
+                        assert_eq!(array.data_type(), expected.data_type(), "{}", names[pos]);
                         assert!(
-                            actual.as_ref() == expected.as_ref(),
+                            array.as_ref() == expected.as_ref(),
                             "wrong values in {}",
                             names[pos]
                         );

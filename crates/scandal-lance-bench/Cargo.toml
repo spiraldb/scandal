@@ -15,12 +15,15 @@ arrow58.workspace = true
 datafusion54 = { workspace = true, features = ["sql"] }
 futures.workspace = true
 lance.workspace = true
+lance-core.workspace = true
+lance-encoding.workspace = true
+lance-file.workspace = true
+lance-io.workspace = true
 scandal.workspace = true
 scandal-lance-file.workspace = true
 scandal-lance-table.workspace = true
 scandal-tokio.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
-lance-file.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 vortex-arrow.workspace = true
 vortex-error.workspace = true
