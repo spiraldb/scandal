@@ -75,7 +75,7 @@ impl ScandalTableProvider {
         store: Arc<dyn ObjectStore>,
         mut entries: Vec<IcebergPartitionEntry>,
         config: ScandalTableConfig,
-        evolution: Option<Arc<SchemaEvolution>>,
+        evolution: Option<Vec<Arc<SchemaEvolution>>>,
     ) -> DFResult<Self> {
         pin_data_files(&mut entries, config.lazy_footer_concurrency, |file| {
             resolve_entry_size(&store, file)
@@ -132,10 +132,11 @@ impl ScandalTableProvider {
                 .into_iter()
                 .zip(formats)
                 .zip(storage.object_specs())
-                .map(|((entry, format), object)| {
+                .enumerate()
+                .map(|(i, ((entry, format), object))| {
                     let file = entry.into_data_file(object, &mut sidecars, format, &dtype)?;
                     Ok(Arc::new(match &evolution {
-                        Some(schema) => file.with_schema_evolution(Arc::clone(schema)),
+                        Some(schema) => file.with_schema_evolution(Arc::clone(&schema[i])),
                         None => file,
                     }))
                 })

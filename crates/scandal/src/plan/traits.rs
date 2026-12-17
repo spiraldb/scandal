@@ -584,6 +584,16 @@ pub struct FieldGroup {
 }
 
 pub trait FieldSource: Send + Sync + fmt::Debug + 'static {
+    /// Original physical position of the first row, before pruning or deletes.
+    fn file_row_offset(&self) -> Option<u64> {
+        None
+    }
+
+    /// A leaf decoding actual values rather than dictionary codes, for row-dependent transforms.
+    fn flat_field_leaf(&self, _field: FieldOrdinal) -> VortexResult<Option<Arc<dyn LeafNode>>> {
+        Ok(None)
+    }
+
     fn dtype(&self) -> &DType;
     /// Build ONLY projected field plans lazily (strictly O(K), never O(N) on 10,000-column tables).
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>>;

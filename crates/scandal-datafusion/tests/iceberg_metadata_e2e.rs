@@ -59,6 +59,7 @@ async fn install_snapshot(
     store: &InMemory,
     data_size: usize,
     dv_size: usize,
+    assigned: bool,
 ) -> Result<(), Box<dyn Error>> {
     let files = ["data", "unavailable"];
     let manifest = avro(MANIFEST,files.map(|name| {
@@ -79,7 +80,7 @@ async fn install_snapshot(
     )?;
     let list = avro(LIST, [("manifest",manifest.len(),0),("deletes",deletes.len(),1)].map(|(name,len,content)|json!({
        "manifest_path":format!("s3://bucket/{name}.avro"),"manifest_length":len,"partition_spec_id":0,
-       "content":content,"sequence_number":1,"added_snapshot_id":10,"first_row_id":(content==0).then_some(0)
+       "content":content,"sequence_number":1,"added_snapshot_id":10,"first_row_id":(content==0 && assigned).then_some(0)
     })))?;
     store.put(&"metadata.json".into(), METADATA.into()).await?;
     store.put(&"list.avro".into(), list.into()).await?;
@@ -103,7 +104,7 @@ async fn renamed_promoted_and_reused_names_are_resolved_after_registration()
     writer.write(&batch)?;
     let data = writer.into_inner()?;
     let blob = PuffinDv::encode(&RoaringTreemap::from_iter([1]))?;
-    install_snapshot(&store, data.len(), blob.len()).await?;
+    install_snapshot(&store, data.len(), blob.len(), true).await?;
     let puffin = [b"PFA1".as_slice(), blob.as_slice(), b"PFA1"].concat();
 
     // Registration cannot depend on even a HEAD of the physical file.
@@ -169,5 +170,74 @@ async fn empty_tables_preserve_schema_and_reject_unknown_references() -> Result<
         .put(&"empty.json".into(), metadata.to_string().into())
         .await?;
     assert!(open(SnapshotSelector::Current).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn lineage_keeps_stored_values_and_physical_positions_across_deletes()
+-> Result<(), Box<dyn Error>> {
+    for (stored, assigned) in [(false, true), (true, true), (true, false)] {
+        let store = Arc::new(InMemory::new());
+        let field = |name: &str, id: i32, nullable: bool| {
+            Field::new(name, DataType::Int64, nullable)
+                .with_metadata([("PARQUET:field_id".to_owned(), id.to_string())])
+        };
+        let mut fields = vec![field("renamed", 1, false)];
+        let mut columns = vec![Arc::new(Int64Array::from(vec![1, 2, 3])) as arrow_array::ArrayRef];
+        if stored {
+            fields.extend([
+                field("stored_id", 2_147_483_540, true),
+                field("stored_seq", 2_147_483_539, true),
+            ]);
+            columns.push(Arc::new(Int64Array::from(vec![Some(17), None, None])));
+            columns.push(Arc::new(Int64Array::from(vec![None, None, Some(0)])));
+        }
+        let schema = Arc::new(Schema::new(fields));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), columns)?;
+        let mut writer = ArrowWriter::try_new(Vec::new(), schema, None)?;
+        writer.write(&batch.slice(0, 1))?;
+        writer.flush()?;
+        writer.write(&batch.slice(1, 2))?;
+        let data = writer.into_inner()?;
+        let blob = PuffinDv::encode(&RoaringTreemap::from_iter([1]))?;
+        install_snapshot(&store, data.len(), blob.len(), assigned).await?;
+        let puffin = [b"PFA1".as_slice(), blob.as_slice(), b"PFA1"].concat();
+        store.put(&"data.parquet".into(), data.into()).await?;
+        store.put(&"data.puffin".into(), puffin.into()).await?;
+        let provider = ScandalTableProvider::try_from_iceberg_metadata_with_lineage(
+            store,
+            "metadata.json",
+            SnapshotSelector::Current,
+            ScandalTableConfig::new(),
+        )
+        .await?;
+        let ctx = SessionContext::new();
+        ctx.register_table("t", Arc::new(provider))?;
+        let batches=ctx.sql("SELECT _row_id, _last_updated_sequence_number FROM t WHERE renamed > 0 ORDER BY renamed").await?.collect().await?;
+        let mut rows = Vec::new();
+        for batch in batches {
+            let col = |i| {
+                batch
+                    .column(i)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .ok_or("expected int64")
+            };
+            rows.extend(col(0)?.iter().zip(col(1)?.iter()));
+        }
+        if !assigned {
+            assert_eq!(rows, vec![(None, None); 2]);
+            continue;
+        }
+        let filtered=ctx.sql("SELECT renamed FROM t WHERE renamed > 1 AND _row_id = 2 AND _last_updated_sequence_number IN (0,1)").await?.collect().await?;
+        assert_eq!(filtered.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        assert_eq!(
+            rows,
+            vec![
+                (Some(if stored { 17 } else { 0 }), Some(1)),
+                (Some(2), Some(if stored { 0 } else { 1 }))
+            ]
+        );
+    }
     Ok(())
 }

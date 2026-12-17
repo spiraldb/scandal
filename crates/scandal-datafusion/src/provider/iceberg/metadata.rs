@@ -5,7 +5,8 @@ use datafusion::common::{DataFusionError, Result};
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
-use scandal_iceberg::metadata::{ResolvedSnapshot, SnapshotSelector, TableMetadata};
+use scandal::plan::FileDefault;
+use scandal_iceberg::metadata::{Field, ResolvedSnapshot, Schema, SnapshotSelector, TableMetadata};
 use url::{Position, Url};
 
 use super::{ScandalObjectEntry, ScandalTableConfig, ScandalTableProvider, vortex_to_df_err};
@@ -54,6 +55,30 @@ impl Locations {
     }
 }
 
+const ROW_ID: i32 = 2_147_483_540;
+const LAST_UPDATED: i32 = 2_147_483_539;
+
+fn include_lineage(schema: &mut Schema) -> Result<()> {
+    for (id, name) in [
+        (ROW_ID, "_row_id"),
+        (LAST_UPDATED, "_last_updated_sequence_number"),
+    ] {
+        if schema.fields.iter().any(|f| f.name == name || f.id == id) {
+            return Err(DataFusionError::Plan(format!(
+                "reserved Iceberg lineage field {name}"
+            )));
+        }
+        schema.fields.push(Field {
+            id,
+            name: name.into(),
+            required: false,
+            field_type: "long".into(),
+            initial_default: None,
+        });
+    }
+    Ok(())
+}
+
 impl ScandalTableProvider {
     /// Pin a read-only Iceberg v3 snapshot from its metadata JSON object.
     ///
@@ -67,23 +92,49 @@ impl ScandalTableProvider {
         selector: SnapshotSelector<'_>,
         config: ScandalTableConfig,
     ) -> Result<Self> {
-        let bytes = store.get(&metadata_path.into()).await?.bytes().await?;
+        Self::open_snapshot(store, metadata_path.into(), selector, config, false).await
+    }
+
+    /// As [Self::try_from_iceberg_metadata], with nullable Int64 `_row_id` and
+    /// `_last_updated_sequence_number`. Stored lineage takes precedence over
+    /// inherited file defaults. Older files without lineage have null defaults.
+    pub async fn try_from_iceberg_metadata_with_lineage(
+        store: Arc<dyn ObjectStore>,
+        metadata_path: impl Into<Path>,
+        selector: SnapshotSelector<'_>,
+        config: ScandalTableConfig,
+    ) -> Result<Self> {
+        Self::open_snapshot(store, metadata_path.into(), selector, config, true).await
+    }
+
+    async fn open_snapshot(
+        store: Arc<dyn ObjectStore>,
+        metadata_path: Path,
+        selector: SnapshotSelector<'_>,
+        config: ScandalTableConfig,
+        lineage: bool,
+    ) -> Result<Self> {
+        let bytes = store.get(&metadata_path).await?.bytes().await?;
         let table = TableMetadata::parse(&bytes).map_err(vortex_to_df_err)?;
         let (schema, entries, evolution) = if !table.has_current_snapshot()
             && matches!(
                 selector,
                 SnapshotSelector::Current | SnapshotSelector::Ref("main")
             ) {
-            let schema = table.current_schema().map_err(vortex_to_df_err)?;
+            let mut schema = table.current_schema().map_err(vortex_to_df_err)?.clone();
+            if lineage {
+                include_lineage(&mut schema)?;
+            }
             (
                 schema.arrow_schema().map_err(vortex_to_df_err)?,
                 Vec::new(),
-                schema
-                    .evolution(&config.session())
-                    .map_err(vortex_to_df_err)?,
+                Vec::new(),
             )
         } else {
             let mut selected = table.select(selector).map_err(vortex_to_df_err)?;
+            if lineage {
+                include_lineage(&mut selected.schema)?;
+            }
             let locations = Locations::new(&selected.manifest_list)?;
             let list = store
                 .get(&locations.path(&selected.manifest_list)?)
@@ -119,6 +170,8 @@ impl ScandalTableProvider {
                 .schema
                 .evolution(&config.session())
                 .map_err(vortex_to_df_err)?;
+            let evolution = Arc::new(evolution);
+            let mut schemas = Vec::with_capacity(resolved.files.len());
             let mut entries = Vec::with_capacity(resolved.files.len());
             for file in resolved.files {
                 let object =
@@ -130,6 +183,26 @@ impl ScandalTableProvider {
                 let mut entry =
                     IcebergPartitionEntry::new(IcebergDataFormat::Parquet, object, file.row_count);
                 entry.bounds = file.column_bounds(&evolution);
+                let mut schema = Arc::clone(&evolution);
+                if lineage {
+                    // Stored column metrics do not describe values filled from file defaults.
+                    entry
+                        .bounds
+                        .retain(|index, _| index.0 + 2 < evolution.fields().len());
+                    let per_file = Arc::make_mut(&mut schema);
+                    if let Some(first) = file.first_row_id {
+                        per_file
+                            .set_file_default(ROW_ID, FileDefault::RowId(first.cast_unsigned()));
+                        per_file.set_file_default(
+                            LAST_UPDATED,
+                            FileDefault::Constant(file.sequence_number),
+                        );
+                    } else {
+                        per_file.set_file_null(ROW_ID);
+                        per_file.set_file_null(LAST_UPDATED);
+                    }
+                }
+                schemas.push(schema);
                 if let Some(dv) = file.dv {
                     entry.puffin_dv = Some(IcebergPuffinLocation {
                         path: locations.path(&dv.path)?,
@@ -142,7 +215,7 @@ impl ScandalTableProvider {
                 }
                 entries.push(entry);
             }
-            (schema, entries, evolution)
+            (schema, entries, schemas)
         };
         if config
             .arrow_schema
@@ -157,7 +230,7 @@ impl ScandalTableProvider {
             store,
             entries,
             config.with_arrow_schema(schema),
-            Some(Arc::new(evolution)),
+            Some(evolution),
         )
         .await
     }

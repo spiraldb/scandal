@@ -1,6 +1,7 @@
 //! Declarative schema evolution: field-ID resolution, safe type promotion, and missing defaults.
 
 use rustc_hash::FxHashMap;
+use std::sync::Arc;
 use vortex_array::arrays::{BoolArray, ConstantArray};
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, FieldName, Nullability, StructFields};
@@ -62,11 +63,31 @@ impl TargetField {
 ///   with caller-supplied `initial-default` (or `Scalar::null`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaEvolution {
+    file_defaults: FxHashMap<i32, Option<FileDefault>>,
     table_dtype: DType,
-    fields: Vec<TargetField>,
+    fields: Arc<[TargetField]>,
+}
+
+/// File-specific replacement for missing or null signed 64-bit values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileDefault {
+    /// Add the original file row position to this base.
+    RowId(u64),
+    /// Use the same value throughout the file.
+    Constant(i64),
 }
 
 impl SchemaEvolution {
+    /// Apply a file-specific default after field identity resolution.
+    pub fn set_file_default(&mut self, field_id: i32, default: FileDefault) {
+        self.file_defaults.insert(field_id, Some(default));
+    }
+
+    /// Suppress a stored column and expose nulls for this file.
+    pub fn set_file_null(&mut self, field_id: i32) {
+        self.file_defaults.insert(field_id, None);
+    }
+
     /// Creates a [`SchemaEvolution`] from a target `DType::Struct`.
     pub fn new(table_dtype: DType) -> VortexResult<Self> {
         let DType::Struct(struct_fields, _) = &table_dtype else {
@@ -80,10 +101,11 @@ impl SchemaEvolution {
             .iter()
             .zip(struct_fields.fields())
             .map(|(name, dtype)| TargetField::new(name.clone(), dtype))
-            .collect();
+            .collect::<Vec<_>>();
         Ok(Self {
+            file_defaults: FxHashMap::default(),
             table_dtype,
-            fields,
+            fields: fields.into(),
         })
     }
 
@@ -94,8 +116,9 @@ impl SchemaEvolution {
         let dtypes = fields.iter().map(|f| f.dtype.clone()).collect::<Vec<_>>();
         let struct_fields = StructFields::new(names.into(), dtypes);
         Self {
+            file_defaults: FxHashMap::default(),
             table_dtype: DType::Struct(struct_fields, nullability),
-            fields,
+            fields: fields.into(),
         }
     }
 
@@ -160,7 +183,7 @@ impl SchemaEvolution {
         let mut names = rustc_hash::FxHashSet::default();
         let mut ids = rustc_hash::FxHashSet::default();
         let mut mappings = Vec::with_capacity(self.fields.len());
-        for target in &self.fields {
+        for target in self.fields.iter() {
             if !names.insert(&target.name) {
                 vortex_bail!("ambiguous table field {}", target.name);
             }
@@ -168,6 +191,14 @@ impl SchemaEvolution {
                 && !ids.insert(id)
             {
                 vortex_bail!("duplicate table field ID {id}");
+            }
+            let default = target.field_id.and_then(|id| self.file_defaults.get(&id));
+            if matches!(default, Some(None)) {
+                if !target.dtype.is_nullable() {
+                    vortex_bail!("cannot suppress a required field");
+                }
+                mappings.push(FieldMapping::Constant(Scalar::null(target.dtype.clone())));
+                continue;
             }
             let matched = match target.field_id {
                 Some(id) if !id_to_ordinal.is_empty() => id_to_ordinal.get(&id).copied(),
@@ -185,6 +216,13 @@ impl SchemaEvolution {
                         target.dtype
                     );
                 }
+            }
+            if let Some(Some(default)) = default {
+                mappings.push(FieldMapping::FileDefault {
+                    source: matched,
+                    default: *default,
+                });
+            } else if let Some(phys_ord) = matched {
                 mappings.push(FieldMapping::Physical(phys_ord));
             } else if let Some(default) = &target.initial_default {
                 let cast_default = if default.dtype() == &target.dtype {

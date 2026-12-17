@@ -29,6 +29,16 @@ For another host, use `metadata::TableMetadata::parse`, `select`,
 The `lowering` feature provides Arrow schemas, Scandal schema evolution and
 manifest column bounds. The host supplies all object bytes.
 
+## Row lineage
+
+Use `ScandalTableProvider::try_from_iceberg_metadata_with_lineage` with the same
+arguments to expose two additional nullable Int64 columns, `_row_id` and
+`_last_updated_sequence_number`. For a file with a first row ID, stored non-null
+values take precedence. Missing or null values inherit the first row ID plus the
+original file position and the file's data sequence number, respectively.
+Pruning and deletion vectors preserve those positions. Files without a first
+row ID return null for both fields, even if the physical columns exist.
+
 ## Scope
 
 - Parquet files need field IDs. Top-level IDs support renames, reordering, name
