@@ -12,7 +12,6 @@ use scandal_vortex::VortexFormat;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 
-use crate::PARQUET_SESSION;
 use crate::SESSION;
 use crate::TableScan;
 
@@ -53,7 +52,7 @@ impl ScandalFormat {
     pub fn file_format(self, args: &[String]) -> VortexResult<Arc<dyn FileFormat>> {
         Ok(match self {
             Self::Vortex => Arc::new(VortexFormat::new(SESSION.clone())),
-            Self::Parquet => Arc::new(ParquetFormat::new(PARQUET_SESSION.clone())),
+            Self::Parquet => Arc::new(ParquetFormat::new(SESSION.clone())),
             Self::DuckDb => {
                 let table = args
                     .first()

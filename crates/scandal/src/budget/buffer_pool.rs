@@ -5,6 +5,7 @@
 use std::alloc::Layout;
 use std::collections::VecDeque;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use allocator_api2::alloc::{AllocError, Allocator};
 use parking_lot::Mutex;
@@ -14,20 +15,31 @@ use vortex_buffer::BufferAllocator;
 // for buffers large enough to trigger virtual memory operations.
 const MIN_BYTES: usize = 128 * 1024;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
-const MAX_BLOCKS: usize = 128;
+const MAX_BLOCKS: usize = MAX_BYTES / MIN_BYTES;
+const MAX_SHARDS: usize = 32;
+
+thread_local! {
+    // Only the slot number is thread-local. Cached allocations are always
+    // owned by the pool and released with the host session.
+    static SLOT: usize = {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    };
+}
 
 /// Decorates a host allocator with an exact-layout cache. Install it with
 /// `MemorySessionExt::with_allocator` to share storage across decoders.
-/// Contended operations always fall back to the host. An allocation cannot
+/// Each worker has a preferred shard. Contention falls back to the host. An allocation cannot
 /// enter the pool until its last owner (including any slice) lets go.
 #[derive(Debug)]
 pub struct BufferPool<A: BufferAllocator> {
     host: A,
     capacity: usize,
-    idle: Mutex<Idle>,
+    shards: Box<[Mutex<Idle>]>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
+#[repr(align(64))]
 struct Idle {
     blocks: VecDeque<Block>,
     bytes: usize,
@@ -48,38 +60,51 @@ impl<A: BufferAllocator> BufferPool<A> {
     /// accounting overhead internal to the host allocator is excluded.
     #[must_use]
     pub fn new(host: A, capacity: usize) -> Self {
+        let count = (capacity / MAX_BYTES).clamp(1, MAX_SHARDS);
+        let capacity = (capacity / count).min(MAX_BYTES);
+        let shards = (0..count)
+            .map(|_| {
+                Mutex::new(Idle {
+                    blocks: VecDeque::with_capacity(capacity / MIN_BYTES),
+                    bytes: 0,
+                })
+            })
+            .collect();
         Self {
             host,
             capacity,
-            idle: Mutex::new(Idle {
-                blocks: VecDeque::with_capacity(MAX_BLOCKS),
-                bytes: 0,
-            }),
+            shards,
         }
     }
 
-    /// Release idle allocations without holding the mutex across host calls.
+    fn shard(&self) -> &Mutex<Idle> {
+        &self.shards[SLOT.with(|slot| slot % self.shards.len())]
+    }
+
+    /// Release idle allocations without holding a mutex across host calls.
     /// A concurrent return can replenish the pool while this runs.
     pub fn trim(&self) {
-        let blocks = {
-            let mut idle = self.idle.lock();
-            idle.bytes = 0;
-            idle.blocks
-                .drain(..)
-                .collect::<smallvec::SmallVec<[_; MAX_BLOCKS]>>()
-        };
-        for block in blocks {
-            // SAFETY: draining transfers unique ownership of each idle allocation.
-            unsafe { self.host.deallocate(block.ptr, block.layout) };
+        for shard in &self.shards {
+            let blocks = {
+                let mut idle = shard.lock();
+                idle.bytes = 0;
+                idle.blocks
+                    .drain(..)
+                    .collect::<smallvec::SmallVec<[_; MAX_BLOCKS]>>()
+            };
+            for block in blocks {
+                // SAFETY: draining transfers unique ownership of each idle allocation.
+                unsafe { self.host.deallocate(block.ptr, block.layout) };
+            }
         }
     }
 
     fn eligible(&self, layout: Layout) -> bool {
-        (MIN_BYTES..=MAX_BYTES.min(self.capacity)).contains(&layout.size())
+        (MIN_BYTES..=self.capacity).contains(&layout.size())
     }
 
     fn take(&self, layout: Layout) -> Option<Block> {
-        let mut idle = self.idle.try_lock()?;
+        let mut idle = self.shard().try_lock()?;
         let index = idle.blocks.iter().rposition(|b| b.layout == layout)?;
         let block = idle.blocks.swap_remove_back(index)?;
         idle.bytes -= layout.size();
@@ -87,12 +112,12 @@ impl<A: BufferAllocator> BufferPool<A> {
     }
 
     fn put(&self, block: Block) -> Option<Block> {
-        let Some(mut idle) = self.idle.try_lock() else {
+        let Some(mut idle) = self.shard().try_lock() else {
             return Some(block);
         };
         let size = block.layout.size();
         let mut release = None;
-        if idle.blocks.len() == MAX_BLOCKS || size > self.capacity - idle.bytes {
+        if size > self.capacity - idle.bytes {
             // Rotate one cold entry. Avoid draining many small buffers for
             // a single large request.
             if idle
@@ -158,6 +183,7 @@ impl<A: BufferAllocator> Drop for BufferPool<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use allocator_api2::vec::Vec as AllocVec;
     use std::thread;
     use vortex_buffer::BufferAllocatorRef;
 
@@ -187,6 +213,30 @@ mod tests {
     }
 
     #[test]
+    fn parallel_returns_share_one_ceiling_and_trim_releases_every_shard() {
+        let budget = 4 * MAX_BYTES;
+        let pool = BufferPool::new(BufferAllocatorRef::statically_allocated(), budget);
+        thread::scope(|scope| {
+            for value in 0..8u8 {
+                let pool = &pool;
+                scope.spawn(move || {
+                    let mut held = Vec::new();
+                    for _ in 0..5 {
+                        let mut block = AllocVec::with_capacity_in(MAX_BYTES / 2, pool);
+                        block.push(value);
+                        held.push(block);
+                    }
+                    assert!(held.iter().all(|b| b[0] == value));
+                });
+            }
+        });
+        let idle = || pool.shards.iter().map(|s| s.lock().bytes).sum::<usize>();
+        assert!((1..=budget).contains(&idle()));
+        pool.trim();
+        assert_eq!(idle(), 0);
+    }
+
+    #[test]
     fn keeps_layouts_separate_and_bounds_idle_bytes() {
         let host = BufferAllocatorRef::statically_allocated();
         let pool = BufferPool::new(host, MIN_BYTES * 2);
@@ -196,9 +246,9 @@ mod tests {
             assert_eq!(block.as_ptr().addr() % align, 0);
             // SAFETY: unique block obtained immediately above for this layout.
             unsafe { pool.deallocate(block, layout) };
-            assert!(pool.idle.lock().bytes <= 2 * MIN_BYTES);
+            assert!(pool.shard().lock().bytes <= 2 * MIN_BYTES);
         }
         pool.trim();
-        assert_eq!(pool.idle.lock().bytes, 0);
+        assert_eq!(pool.shard().lock().bytes, 0);
     }
 }

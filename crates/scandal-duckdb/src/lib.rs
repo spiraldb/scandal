@@ -23,8 +23,6 @@ use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 
 use vortex::VortexSessionDefault;
-use vortex::array::memory::MemorySessionExt;
-use vortex::buffer::BufferAllocatorRef;
 use vortex::cloud::Registry;
 use vortex::editions::CORE_2026_08_3;
 use vortex::editions::EditionSessionExt;
@@ -35,7 +33,6 @@ use vortex::io::runtime::current::CurrentThreadRuntime;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::session::VortexSession;
 
-use scandal::budget::BufferPool;
 use scandal_duckdb_adapter::extension::{convert, exporter, projection};
 pub use scandal_duckdb_adapter::{
     Connection, ConnectionRef, DataChunk, DataChunkRef, Database, DatabaseRef, DuckDbAllocator,
@@ -74,36 +71,18 @@ static RUNTIME: LazyLock<CurrentThreadRuntime> = LazyLock::new(CurrentThreadRunt
 /// Process-wide registry, so repeated scans against the same bucket share one client.
 static REGISTRY: LazyLock<Registry> = LazyLock::new(Registry::new);
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-    let allocator = (std::env::var("VORTEX_DUCKDB_ALLOCATOR").as_deref() != Ok("0"))
-        .then(DuckDbAllocator::buffer_allocator);
-    new_session(allocator)
-});
+    use vortex::array::memory::MemorySessionExt;
 
-// Long-lived Parquet outputs reuse large, repeated layouts. Putting the
-// pool on the main session also routes Vortex's short-lived working buffers
-// through it, increasing contention. Session clones share mutable registries.
-static PARQUET_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-    let host = SESSION.allocator();
-    if !host.ptr_eq(&DuckDbAllocator::buffer_allocator()) {
-        return SESSION.clone();
-    }
-    new_session(Some(BufferAllocatorRef::new(BufferPool::new(
-        host,
-        32 * 1024 * 1024,
-    ))))
-});
-
-fn new_session(allocator: Option<BufferAllocatorRef>) -> VortexSession {
     let mut session = VortexSession::default().with_handle(RUNTIME.handle());
-    if let Some(allocator) = allocator {
-        session = session.with_allocator(allocator);
+    if std::env::var("VORTEX_DUCKDB_ALLOCATOR").as_deref() != Ok("0") {
+        session = session.with_allocator(DuckDbAllocator::buffer_allocator());
     }
     session
         .enable_edition(CORE_2026_08_3)
         .vortex_expect("DuckDB-supported draft core edition is registered");
     vortex_spatial::initialize(&session);
     session
-}
+});
 
 /// Active Vortex scan engine mode. Configured via `VORTEX_SCAN=v1|v2` (with
 /// backwards-compatible fallback to `VORTEX_SCAN_V2=1`).
