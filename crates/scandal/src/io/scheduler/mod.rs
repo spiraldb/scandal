@@ -224,6 +224,9 @@ pub struct IoScheduler {
     drivers: drivers::Drivers,
     orphan_epoch: PaddedU64,
     metadata_cache: Arc<crate::io::MetadataCache>,
+    adaptive_concurrency:
+        Option<Mutex<crate::kernel::adaptive_concurrency::AdaptiveConcurrencyController>>,
+    effective_concurrency_limit: AtomicUsize,
     logical_bytes_requested: PaddedU64,
     physical_bytes_read: PaddedU64,
     coalesced_waste_bytes: PaddedU64,
@@ -285,6 +288,8 @@ impl IoScheduler {
             drivers: drivers::Drivers::default(),
             orphan_epoch: PaddedU64(AtomicU64::new(0)),
             metadata_cache: Arc::new(crate::io::MetadataCache::new()),
+            adaptive_concurrency: None,
+            effective_concurrency_limit: AtomicUsize::new(limits.concurrency),
             logical_bytes_requested: PaddedU64(AtomicU64::new(0)),
             physical_bytes_read: PaddedU64(AtomicU64::new(0)),
             coalesced_waste_bytes: PaddedU64(AtomicU64::new(0)),
@@ -320,6 +325,21 @@ impl IoScheduler {
             coalesced_waste_bytes: self.coalesced_waste_bytes.0.load(Ordering::Relaxed),
             physical_read_count: self.physical_read_count.0.load(Ordering::Relaxed),
         }
+    }
+
+    /// Enables sans-IO AIMD adaptive concurrency bounded within `[min_concurrency, self.limits.concurrency]`.
+    #[must_use]
+    pub fn with_adaptive_concurrency(mut self, min_concurrency: usize) -> Self {
+        let cfg = crate::kernel::adaptive_concurrency::AdaptiveConcurrencyConfig::new(
+            min_concurrency,
+            self.limits.concurrency,
+        );
+        let initial = cfg.initial_concurrency;
+        self.adaptive_concurrency = Some(Mutex::new(
+            crate::kernel::adaptive_concurrency::AdaptiveConcurrencyController::new(cfg),
+        ));
+        self.effective_concurrency_limit = AtomicUsize::new(initial);
+        self
     }
 
     /// Replaces the scheduler's scan-global [`crate::io::MetadataCache`].
@@ -546,6 +566,41 @@ impl IoScheduler {
                 };
             shard.latency_bw_bps.store(next_bw, Ordering::Relaxed);
         }
+        if let Some(ctrl) = &self.adaptive_concurrency {
+            let rtt_ns = if first_byte_ns > dispatch_ns {
+                first_byte_ns - dispatch_ns
+            } else {
+                complete_ns.saturating_sub(dispatch_ns)
+            };
+            let next_limit = ctrl.lock().on_transfer_sample_ns(rtt_ns, complete_ns);
+            self.effective_concurrency_limit
+                .store(next_limit, Ordering::Relaxed);
+        }
+    }
+
+    /// Records an explicit throttle signal (e.g. HTTP 429 or 503 SlowDown) for `id` at `now_ns: u64`,
+    /// triggering multiplicative decrease in the adaptive concurrency controller if enabled.
+    pub fn observe_throttle_ns(&self, _id: ObjectId, now_ns: u64) {
+        if let Some(ctrl) = &self.adaptive_concurrency {
+            let next_limit = ctrl.lock().on_throttle_ns(now_ns);
+            self.effective_concurrency_limit
+                .store(next_limit, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns the current effective concurrency limit (adaptive if enabled, otherwise `limits.concurrency`).
+    #[inline]
+    #[must_use]
+    pub fn effective_concurrency(&self) -> usize {
+        self.effective_concurrency_limit.load(Ordering::Relaxed)
+    }
+
+    /// Returns the smoothed EWMA RTT in nanoseconds for `id`, or `None` if unknown or unmeasured.
+    #[inline]
+    #[must_use]
+    pub fn observed_rtt_ns(&self, id: ObjectId) -> Option<u64> {
+        let rtt = self.shard(id)?.latency_rtt_ns.load(Ordering::Relaxed);
+        (rtt > 0).then_some(rtt)
     }
 
     /// Unregisters an `ObjectId` from the scheduler, releasing any retained `Held` buffers,

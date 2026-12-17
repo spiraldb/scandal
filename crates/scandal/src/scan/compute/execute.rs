@@ -48,6 +48,7 @@ impl ReadyCompute {
             ComputeTask::Format(job, _) => {
                 return Ok(ComputeOutput {
                     expansion_permit: None,
+                    storage_bytes_read: 0,
                     outcome: Box::new(ComputeOutcome::Format(job.run(exec_ctx))),
                 });
             }
@@ -73,6 +74,7 @@ impl ReadyCompute {
             execution,
             buffers,
         };
+        let storage_bytes_read = turn.execution.storage_bytes_read;
         let outcome = match operation {
             MorselOperation::FilterStep {
                 cursor,
@@ -153,6 +155,7 @@ impl ReadyCompute {
         };
         Ok(ComputeOutput {
             expansion_permit,
+            storage_bytes_read,
             outcome: Box::new(outcome),
         })
     }

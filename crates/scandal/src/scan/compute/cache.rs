@@ -129,6 +129,7 @@ impl CacheTask {
                 if next.is_empty() {
                     return Ok(ComputeOutput {
                         expansion_permit,
+                        storage_bytes_read: 0,
                         outcome: Box::new(ComputeOutcome::Pruned {
                             delivery_row_range: execution.morsel.delivery_row_range(),
                             kv_empty_filter: None,
@@ -150,6 +151,7 @@ impl CacheTask {
             }
             return Ok(ComputeOutput {
                 expansion_permit,
+                storage_bytes_read: 0,
                 outcome: Box::new(ComputeOutcome::FilterStep {
                     execution,
                     cursor,
@@ -190,6 +192,7 @@ impl CacheTask {
         };
         Ok(ComputeOutput {
             expansion_permit: None,
+            storage_bytes_read: 0,
             outcome: Box::new(ComputeOutcome::Cache {
                 continuation,
                 output,

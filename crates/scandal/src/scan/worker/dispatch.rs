@@ -10,6 +10,7 @@ use crate::scan::scheduling::turn::{
     MIN_PENDING_BYTES, PipelineOccupancy, SchedulingDecision, SchedulingPurpose,
     SchedulingStopReason, SchedulingTurn, WorkSource, WorkerCapacity,
 };
+use crate::sync::ByteWeighted;
 
 // Cap synchronous expansion between host submissions. A virtual sequence
 // can otherwise keep advancing through empty children without any I/O.
@@ -56,6 +57,25 @@ impl ScanWorker {
                 }
             }
         }
+        let raw_pending_bytes = pipeline
+            .tasks
+            .pending_bytes
+            .saturating_add(pipeline.tasks.ready_bytes);
+        let ready_batches_bytes = self
+            .ready_batches
+            .iter()
+            .fold(0usize, |acc, batch| acc.saturating_add(batch.byte_weight()));
+        let ordered_buffered_bytes = self
+            .registration
+            .output
+            .order_buffer()
+            .map_or(0, |ob| ob.buffered_bytes_relaxed());
+        let queued_decoded_bytes = ready_batches_bytes.saturating_add(ordered_buffered_bytes);
+        pipeline.effective_pending_bytes = self
+            .registration
+            .shared_scan
+            .scale_pending_bytes(raw_pending_bytes)
+            .saturating_add(queued_decoded_bytes);
         pipeline
     }
 
@@ -72,6 +92,7 @@ impl ScanWorker {
                 .registration
                 .options
                 .target_pending_expansions_per_worker,
+            max_decoded_lookahead_bytes: self.registration.options.max_decoded_lookahead_bytes,
         }
     }
 

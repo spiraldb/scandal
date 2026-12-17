@@ -10,7 +10,7 @@ pub use crate::io::read_buffers::ReadBuffers;
 pub use crate::kernel::float_extremum::TotalOrderFloatPartial;
 pub use crate::kernel::split_advice::{SeekGranularity, SplitAdvice, SplitCost};
 pub use crate::kernel::{RowSet, SortOrder};
-use crate::morsel::{CanonicalSlots, ColumnCache};
+use crate::morsel::{CanonicalSlots, ColumnCache, WorkerScratch};
 pub use crate::plan::aggregate::AggRequest;
 pub use crate::plan::bounds::{LowerBound, UpperBound, ZoneBounds};
 pub use crate::plan::emit::Emit;
@@ -67,6 +67,7 @@ pub use vortex_functions::expr::{
 pub struct DecodeContext<'a> {
     canonical_slots: &'a CanonicalSlots,
     col_cache: &'a mut ColumnCache,
+    scratch: Option<&'a mut WorkerScratch>,
 }
 
 impl<'a> DecodeContext<'a> {
@@ -76,7 +77,15 @@ impl<'a> DecodeContext<'a> {
         Self {
             canonical_slots,
             col_cache,
+            scratch: None,
         }
+    }
+
+    /// Attaches a per-worker reusable [`WorkerScratch`] buffer set.
+    #[must_use]
+    pub fn with_scratch(mut self, scratch: &'a mut WorkerScratch) -> Self {
+        self.scratch = Some(scratch);
+        self
     }
 
     /// Returns the shared `CanonicalSlots`.
@@ -94,6 +103,11 @@ impl<'a> DecodeContext<'a> {
     /// Returns a mutable reference to the morsel-local `ColumnCache`.
     pub fn col_cache_mut(&mut self) -> &mut ColumnCache {
         self.col_cache
+    }
+
+    /// Returns a mutable reference to the per-worker [`WorkerScratch`], if attached.
+    pub fn scratch_mut(&mut self) -> Option<&mut WorkerScratch> {
+        self.scratch.as_deref_mut()
     }
 }
 
@@ -159,6 +173,20 @@ pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
     ) -> Option<VortexResult<RowSet>> {
         None
     }
+    /// Optional fused filter-during-decode returning surviving row ordinals within `rows`.
+    ///
+    /// Returns `None` when the leaf cannot evaluate `_predicate` directly (for example,
+    /// unsupported expression or encoding), in which case the caller falls back to
+    /// [`LeafNode::decode`] + expression evaluation.
+    fn eval_filter(
+        &self,
+        _rows: &RowSet,
+        _predicate: &BoundExpression,
+        _bufs: &ReadBuffers,
+        _cx: &mut DecodeContext<'_>,
+    ) -> Option<VortexResult<RowSet>> {
+        None
+    }
     /// Optional physical storage identity for KV caching (`None` disables KV cache on this leaf).
     fn cache_identity(&self) -> Option<crate::cache::PlanCacheIdentity> {
         None
@@ -216,6 +244,15 @@ impl ExpansionScope {
     }
 }
 
+/// A column's physical sort order as certified by file or table metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColumnOrdering {
+    /// Top-level column name.
+    pub column: String,
+    /// Physical sort direction and null ordering.
+    pub order: SortOrder,
+}
+
 /// A part of a plan not planned yet: a file, a directory of files, a table, or a sub-layout of
 /// one, which plans itself when the scan reaches it.
 ///
@@ -258,6 +295,11 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
         None
     }
 
+    /// Optional serializable split descriptor for distributed `Splitter` wire serialization.
+    fn split_descriptor(&self) -> Option<crate::split::SplitDescriptor> {
+        None
+    }
+
     /// Can this node be shared by unrelated scans on independent hosts?
     /// Opt in only for physical metadata whose expansions bind object ids in
     /// the supplied I/O context. Nodes capturing a request, callback or scheduler
@@ -281,6 +323,14 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
 
     /// The node's rows, a struct.
     fn dtype(&self) -> &DType;
+
+    /// Optional physical sort order certified by resident metadata.
+    ///
+    /// Returns `None` unless the node's rows are provably ordered according to
+    /// the returned lexicographic key sequence in their natural scan order.
+    fn physical_ordering(&self) -> Option<Vec<ColumnOrdering>> {
+        None
+    }
     /// Answers an aggregate over the node's live rows (`min`, `max`, `null_count`, `count`, ...)
     /// as a partial state from metadata, or `None` when metadata cannot answer it exactly.
     fn exact_summary(&self, _req: &AggRequest) -> Option<Scalar> {

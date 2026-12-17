@@ -46,6 +46,7 @@ impl MergeTask {
         self.0.merge_planned(&mut self.1)?;
         Ok(ComputeOutput {
             expansion_permit: None,
+            storage_bytes_read: 0,
             outcome: Box::new(ComputeOutcome::Merged(self.0)),
         })
     }
@@ -113,6 +114,7 @@ impl SummaryTask {
         })?;
         Ok(ComputeOutput {
             expansion_permit: None,
+            storage_bytes_read: 0,
             outcome: Box::new(ComputeOutcome::Summary {
                 subtree: self.subtree,
                 guard: self.guard,

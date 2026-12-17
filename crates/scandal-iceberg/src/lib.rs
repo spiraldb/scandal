@@ -10,7 +10,9 @@ mod table;
 pub use data_file::{IcebergDataFile, IcebergDeletes, IcebergManifestEntry, PuffinDvLocation};
 pub use pos_delete::{DeleteFileIdentity, PosDeleteSource, V3DefaultMasker};
 pub use puffin_dv::{PUFFIN_DV_MAGIC, PuffinDv};
-pub use snapshot::{ChainedDeleteSource, DataFileEntry, IcebergSnapshotNode, ManifestContent};
+pub use snapshot::{
+    ChainedDeleteSource, DataFileEntry, EqualityDeleteSpec, IcebergSnapshotNode, ManifestContent,
+};
 pub use table::IcebergTable;
 
 #[cfg(test)]
@@ -130,7 +132,10 @@ mod tests {
 
     #[test]
     fn v3_initial_default_masked_inside_null_parent_structs() -> VortexResult<()> {
-        let arr = V3DefaultMasker::materialize_i64(42, &[true, false, true]);
+        let arr = V3DefaultMasker::materialize_default(
+            &vortex_array::scalar::Scalar::from(42_i64),
+            &[true, false, true],
+        )?;
         let mut ctx = ExecutionCtx::new(vortex_session::VortexSession::empty());
         let mask = arr.validity()?.execute_mask(3, &mut ctx)?;
         assert!(mask.value(0));

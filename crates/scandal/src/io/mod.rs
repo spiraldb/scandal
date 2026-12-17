@@ -23,5 +23,5 @@ pub use session::{IoSession, SessionId};
 pub use types::{
     ByteRead, CoalesceConfig, DeviceId, DispatchPriority, FetchPriority, IoIntent, IoLimits,
     IoRequest, IoRequestId, IoResponse, MemoryPlacement, PhysicalRead, PhysicalReadId,
-    PhysicalReadResult, ReadHint, ReadTarget,
+    PhysicalReadResult, QueryPriority, ReadHint, ReadTarget,
 };
