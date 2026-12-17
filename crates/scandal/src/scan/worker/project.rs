@@ -2,8 +2,10 @@
 
 use super::*;
 use crate::kernel::LateMaterializationMode;
+use crate::plan::Emit;
 use crate::scan::compute::{LiveInputs, ProjectDependencies};
 use crate::scan::planner::fields::{FieldDemand, ProjectInput, Projection};
+use vortex_mask::Mask;
 
 impl ScanWorker {
     pub(super) fn start_project_phase(
@@ -36,6 +38,29 @@ impl ScanWorker {
                 .decode_cache
                 .col_cache
                 .retain_live(|slot| live.slot(slot));
+        }
+        if let Some(limit) = self.registration.output.initial_limit()
+            && execution.morsel.live_rows.len() > limit
+            && matches!(self.planner.request.program().emit(), Emit::Project(_))
+            && !self.planner.has_any_dynamic_conjunct()
+            && !self.has_unsatisfied_conjuncts(&execution.satisfaction_by_slot)
+            && execution.pending_result_cache.is_none()
+        {
+            // No morsel can contribute more than the entire LIMIT. Only
+            // delivery claims rows, and still retires the full physical span.
+            let reverse = self.registration.output.is_reverse_rows();
+            let rows = &mut execution.morsel.live_rows;
+            let prefix = rows.delivery_prefix(limit, reverse);
+            let cache = &mut execution.decode_cache.col_cache;
+            if cache.has_live_narrowed(|_| true) {
+                let len = usize::try_from(rows.len())?;
+                let count = usize::try_from(limit)?;
+                let start = if reverse { len - count } else { 0 };
+                let mask = Mask::from_slices(len, vec![(start, start + count)]);
+                cache.narrow_rows(rows, &prefix, &mask);
+            }
+            *rows = prefix;
+            self.registration.telemetry.mark_cancelled_early();
         }
         if let Some((target, parents)) = FieldDemand::physical_list(
             self.planner.request.program(),
