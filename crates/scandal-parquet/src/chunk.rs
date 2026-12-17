@@ -337,7 +337,7 @@ impl LeafNode for ParquetColumnChunk {
         }
     }
 
-    fn filter_reads(&self, rows: &RowSet, buffers: &ReadBuffers, out: &mut Vec<IoRequest>) {
+    fn scan_reads(&self, rows: &RowSet, buffers: &ReadBuffers, out: &mut Vec<IoRequest>) {
         if let Ok(ranges) = self.scan_ranges(rows, buffers) {
             self.append_reads(&ranges, out);
         }

@@ -2,11 +2,11 @@
 //! can offer. Only the worker admits these against live capacity.
 use super::{
     BoundFilterInputs, CachedDictFilter, ComputeSnapshot, DictionaryInput, FilterCursor,
-    MorselExecution, ProjectResume, ReadGoal, ResultCacheCandidate, SpeculativeListCandidate,
-    masks_for_plan,
+    MorselExecution, ProjectResume, ReadGoal, ResultCacheCandidate, ScanReads,
+    SpeculativeListCandidate, masks_for_plan,
 };
 use crate::io::{IoRequest, ReadDependencies};
-use crate::plan::{Plan, RowSet};
+use crate::plan::{Plan, ReadBuffers, RowSet};
 use crate::scan::planner::fields::FieldDemand;
 use std::sync::Arc;
 use vortex_array::dtype::DType;
@@ -88,6 +88,7 @@ impl Admission {
         &self,
         execution: &MorselExecution,
         snapshot: &ComputeSnapshot,
+        buffers: &ReadBuffers,
         speculate_lists: bool,
     ) -> Offers {
         let cursor = self.resume.filter_cursor();
@@ -123,7 +124,14 @@ impl Admission {
                 continue;
             }
             ReadDependencies::collect_optional(&mut extra_filter_raw, |out| {
-                execution.collect_reads_with_masks(program, plan, &scope, &masks, true, out)
+                execution.collect_reads_with_masks(
+                    program,
+                    plan,
+                    &scope,
+                    &masks,
+                    true,
+                    &mut ScanReads::new(buffers, out),
+                )
             });
         }
         let mut codes = Vec::new();
@@ -154,7 +162,7 @@ impl Admission {
                     active_rows,
                     &decode_masks,
                     true,
-                    out,
+                    &mut ScanReads::new(buffers, out),
                 )
             });
             if !staged && speculate_lists {

@@ -3,36 +3,17 @@
 use super::DictionaryInput;
 use crate::compile::ScanProgram;
 use crate::plan::{
-    AsyncLeafNode, Field, FieldMask, FieldMaskExt, FieldOrdinal, IoRequest, LeafNode, Plan,
-    ReadBuffers, RowSet,
+    AsyncLeafNode, Field, FieldMask, FieldMaskExt, FieldOrdinal, IoRequest, Plan, ReadBuffers,
+    RowSet,
 };
 use crate::scan::compute::{
-    CachedDictFilter, ComputeSnapshot, DecodeInputCollector, DictValuesKey, MorselExecution,
-    PlanPath, ReadGoal, peel_dict_plan, should_use_full_span,
+    CachedDictFilter, ComputeSnapshot, DictValuesKey, MorselExecution, PlanPath, ReadGoal,
+    ScanReads, peel_dict_plan, should_use_full_span,
 };
 use crate::scan::planner::fields::FieldDemand;
 use std::sync::Arc;
 use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
-
-struct FilterReads<'a> {
-    buffers: &'a ReadBuffers,
-    reads: Vec<IoRequest>,
-    lists: bool,
-}
-
-impl DecodeInputCollector for FilterReads<'_> {
-    fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, path: &PlanPath) {
-        if leaf.has_fixed_inputs() || path.in_list_metadata() {
-            leaf.reads(rows, &mut self.reads);
-        } else {
-            leaf.filter_reads(rows, self.buffers, &mut self.reads);
-        }
-    }
-    fn unresolved_list(&mut self) {
-        self.lists = true;
-    }
-}
 
 /// Which rows a field must supply within a selected evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,11 +193,8 @@ impl ExactFilterPlan {
             );
         let full_rows = use_full_span.then(|| RowSet::from_range(0..morsel_rows));
         let mut fields = Vec::with_capacity(filter_fields.len());
-        let mut reqs = FilterReads {
-            buffers,
-            reads: Vec::new(),
-            lists: false,
-        };
+        let mut reads = Vec::new();
+        let mut reqs = ScanReads::new(buffers, &mut reads);
         for (id, plan, masks) in filter_fields {
             let payload = masks.iter().any(FieldMask::matches_all)
                 && decode_cols.contains_field(id, execution.morsel.plan.dtype());
@@ -294,9 +272,8 @@ impl ExactFilterPlan {
             )?;
         }
 
-        reqs.reads.retain(|req| req.intent.delivers_completion());
-        let filter_req_bytes: u64 = reqs
-            .reads
+        let lists = reqs.lists;
+        let filter_req_bytes: u64 = reads
             .iter()
             .map(|r| u64::try_from(r.target.read.len()).unwrap_or(u64::MAX))
             .fold(0_u64, u64::saturating_add);
@@ -318,9 +295,9 @@ impl ExactFilterPlan {
                 },
                 fields,
                 filter_req_bytes,
-                lists: reqs.lists,
+                lists,
             },
-            reqs.reads,
+            reads,
         ))
     }
 }

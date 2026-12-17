@@ -267,10 +267,10 @@ impl LeafNode for WindowedLeaf {
         }
     }
 
-    fn filter_reads(&self, rows: &RowSet, buffers: &ReadBuffers, out: &mut Vec<IoRequest>) {
+    fn scan_reads(&self, rows: &RowSet, buffers: &ReadBuffers, out: &mut Vec<IoRequest>) {
         let shifted = self.shift_rows(rows);
         if !shifted.is_empty() {
-            self.leaf.filter_reads(&shifted, buffers, out);
+            self.leaf.scan_reads(&shifted, buffers, out);
         }
     }
 

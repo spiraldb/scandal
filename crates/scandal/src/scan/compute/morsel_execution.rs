@@ -16,7 +16,7 @@ use crate::scan::unnest::UnnestResume;
 use super::fields::ProjectedFields;
 use super::lists::ListMetadata;
 use super::preview::preview_elements;
-use super::{DecodeCache, PendingAsyncLeaf, PlanPath, PlanStep};
+use super::{DecodeCache, DecodeInputCollector, PendingAsyncLeaf, PlanPath, PlanStep};
 use super::{dtype_contains_list, masks_for_plan, step_list_element_masks};
 
 /// Speculative Wave-1 element prefetch candidate for one unresolved [`Plan::List`] node.
@@ -141,7 +141,7 @@ impl MorselExecution {
         rows: &RowSet,
         masks: &[FieldMask],
         is_root: bool,
-        out: &mut Vec<IoRequest>,
+        out: &mut impl DecodeInputCollector,
     ) -> VortexResult<()> {
         let root_path = FieldPath::root();
         let plan_path = if is_root {
@@ -169,7 +169,7 @@ impl MorselExecution {
         masks: &[FieldMask],
         plan_path: &PlanPath,
         cur_path: Option<&FieldPath>,
-        out: &mut Vec<IoRequest>,
+        out: &mut impl DecodeInputCollector,
     ) -> VortexResult<()> {
         self.decode_cache
             .collect_inputs(Some(program), plan, rows, masks, plan_path, cur_path, out)

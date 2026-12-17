@@ -92,7 +92,7 @@ fn sparse_filter_and_projection_reads_respect_cached_ranges() -> VortexResult<()
     );
     assert_eq!(projected, full);
     let mut filtered = Vec::new();
-    leaf.filter_reads(&sparse, &ReadBuffers::empty(), &mut filtered);
+    leaf.scan_reads(&sparse, &ReadBuffers::empty(), &mut filtered);
     assert_eq!(filtered, full);
 
     let mut split = Vec::new();
@@ -117,7 +117,7 @@ fn sparse_filter_and_projection_reads_respect_cached_ranges() -> VortexResult<()
     );
     assert_eq!(projected, split);
     filtered.clear();
-    leaf.filter_reads(&sparse, &resident, &mut filtered);
+    leaf.scan_reads(&sparse, &resident, &mut filtered);
     assert_eq!(filtered, split);
 
     let offset = usize::try_from(end).map_err(|e| vortex_err!("{e}"))?;
@@ -127,7 +127,7 @@ fn sparse_filter_and_projection_reads_respect_cached_ranges() -> VortexResult<()
         BufferHandle::new_host(ByteBuffer::from(data)),
     )]);
     filtered.clear();
-    leaf.filter_reads(&sparse, &resident, &mut filtered);
+    leaf.scan_reads(&sparse, &resident, &mut filtered);
     assert_eq!(filtered, split);
 
     // Filters need the dictionary up front even when projection can defer it.
@@ -138,7 +138,7 @@ fn sparse_filter_and_projection_reads_respect_cached_ranges() -> VortexResult<()
         ProjectionReads::Revisit
     );
     filtered.clear();
-    leaf.filter_reads(&gapped, &ReadBuffers::empty(), &mut filtered);
+    leaf.scan_reads(&gapped, &ReadBuffers::empty(), &mut filtered);
     assert_eq!(filtered[0], split[0]);
     assert_eq!(filtered[1..], projected);
     Ok(())
