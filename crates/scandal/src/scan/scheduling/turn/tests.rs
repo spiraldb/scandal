@@ -4,6 +4,7 @@ const CAPACITY: WorkerCapacity = WorkerCapacity {
     fair_share_bytes: 1 << 21,
     headroom_bytes: 1 << 21,
     expansion_slots: 4,
+    max_decoded_lookahead_bytes: None,
 };
 const QUERY: TraversalConstraints = TraversalConstraints {
     prefix: false,
@@ -41,6 +42,7 @@ fn first_ready_can_progress_under_memory_pressure_without_another_open() {
                 fair_share_bytes: 0,
                 headroom_bytes: 0,
                 expansion_slots: 1,
+                max_decoded_lookahead_bytes: None,
             },
             || panic!("priced payload during footer"),
         )
@@ -58,6 +60,7 @@ fn first_ready_can_progress_under_memory_pressure_without_another_open() {
                 fair_share_bytes: 0,
                 headroom_bytes: 0,
                 expansion_slots: 2,
+                max_decoded_lookahead_bytes: None,
             },
             || panic!("priced payload during footer"),
         )
@@ -372,4 +375,52 @@ fn tiny_remote_estimates_cannot_exhaust_the_normal_task_window() {
         );
         assert_eq!(decision.admits(SubtreeStep::Rows), Ok(()));
     }
+}
+
+#[test]
+fn effective_pending_bytes_throttles_overlap_but_never_demand_or_pioneer() {
+    let mut scheduler = WorkerScheduler {
+        saw_payload: true,
+        ..Default::default()
+    };
+
+    // 1. Idle pipeline always admits Demand even when max_decoded_lookahead_bytes is 0.
+    let idle = PipelineOccupancy::default();
+    let turn_idle = scheduler.begin(idle);
+    let cap_zero = WorkerCapacity {
+        max_decoded_lookahead_bytes: Some(0),
+        ..CAPACITY
+    };
+    assert_eq!(
+        scheduler
+            .choose(&turn_idle, idle, QUERY, || cap_zero, || false)
+            .map(|d| d.payload),
+        Ok(Ok(Demand))
+    );
+
+    // 2. Non-idle pipeline with effective_pending_bytes >= cap throttles Overlap.
+    let mut occupied = pending(MIN_PENDING_BYTES);
+    occupied.effective_pending_bytes = 1 << 20;
+    let turn_occ = scheduler.begin(occupied);
+    let cap_1m = WorkerCapacity {
+        max_decoded_lookahead_bytes: Some(1 << 20),
+        ..CAPACITY
+    };
+    assert!(matches!(
+        scheduler.choose(&turn_occ, occupied, QUERY, || cap_1m, || false),
+        Err(SchedulingStopReason::Memory)
+    ));
+
+    // 3. FirstReady (Pioneer) still progresses when waiting only on metadata/load.
+    occupied.pending_expansions = 1;
+    occupied.pending_metadata_loads = 1;
+    occupied.tasks.pending_count = 1;
+    occupied.tasks.ready_count = 0;
+    let turn_pioneer = scheduler.begin(occupied);
+    assert_eq!(
+        scheduler
+            .choose(&turn_pioneer, occupied, QUERY, || cap_1m, || false)
+            .map(|d| d.payload),
+        Ok(Ok(FirstReady))
+    );
 }

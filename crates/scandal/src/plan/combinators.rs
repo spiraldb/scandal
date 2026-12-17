@@ -11,6 +11,9 @@
 //!   type widening `Int32 -> Int64` / `Float32 -> Float64`, missing defaults, and `_row_id` injection).
 
 mod projection;
+mod schema_evolution;
+
+pub use schema_evolution::*;
 
 use std::sync::Arc;
 
@@ -134,6 +137,19 @@ impl ConstantEvidenceSource {
         }
         Self {
             dtype: data.dtype().clone(),
+            row_count,
+            cols,
+        }
+    }
+
+    /// Creates a [`ConstantEvidenceSource`] for a single constant column.
+    #[must_use]
+    pub fn for_field(dtype: DType, row_count: u64, col: FieldOrdinal, val: Scalar) -> Self {
+        let mut cols = FxHashMap::default();
+        let stats = scalar_to_exact_zone_stats(&val, row_count);
+        cols.insert(col, (val, stats));
+        Self {
+            dtype,
             row_count,
             cols,
         }
@@ -549,15 +565,31 @@ impl FieldSource for RemapFieldSource {
 
     fn field_zones(&self, input: &BoundExpression, rows: u64) -> Option<Arc<dyn ZoneSource>> {
         let field = input.physical_field(&self.table_dtype)?;
-        let FieldMapping::Physical(id) = self.mappings.get(field.0)? else {
-            return None;
-        };
-        let dtype = self.physical_fields.dtype();
-        let physical = id.bind_input(dtype).ok()?;
-        if rows != self.row_count || dtype.is_nullable() || physical.dtype() != input.dtype() {
-            return None;
+        match self.mappings.get(field.0)? {
+            FieldMapping::Physical(id) => {
+                let dtype = self.physical_fields.dtype();
+                let physical = id.bind_input(dtype).ok()?;
+                if rows != self.row_count
+                    || dtype.is_nullable()
+                    || physical.dtype() != input.dtype()
+                {
+                    return None;
+                }
+                self.physical_fields.field_zones(&physical, rows)
+            }
+            FieldMapping::Constant(val) => {
+                if rows != self.row_count || self.table_dtype.is_nullable() {
+                    return None;
+                }
+                Some(Arc::new(ConstantEvidenceSource::for_field(
+                    self.table_dtype.clone(),
+                    self.row_count,
+                    field,
+                    val.clone(),
+                )))
+            }
+            FieldMapping::RowId { .. } => None,
         }
-        self.physical_fields.field_zones(&physical, rows)
     }
 
     fn preview_reads(

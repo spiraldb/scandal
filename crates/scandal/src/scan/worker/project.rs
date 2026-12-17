@@ -218,13 +218,14 @@ impl ScanWorker {
         buffers: &ReadBuffers,
     ) -> VortexResult<()> {
         let val_rows = values_plan.dictionary_value_rows()?;
-        let mut reqs = Vec::new();
+        let reqs = self.scratch.io_requests_mut();
         execution.collect_reads(
             self.planner.request.program(),
             &values_plan,
             &val_rows,
-            &mut reqs,
+            reqs,
         )?;
+        let reqs = std::mem::take(reqs);
         let (carried, missing) = buffers.prepare_reads(reqs);
         if !missing.is_empty() {
             return self.submit_io(

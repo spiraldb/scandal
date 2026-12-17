@@ -65,10 +65,44 @@ pub use shared::ScandalExecTelemetry;
 pub(crate) use shared::{ScanStreams, SharedScanState};
 pub(crate) use stream::reconcile_batch;
 pub(crate) use stream::{
-    build_plan_properties, can_construct_placeholder_field, reconcile_column_array,
+    build_plan_properties, build_plan_properties_with_orderings, can_construct_placeholder_field,
+    reconcile_column_array,
 };
 
 use traversal::Traversal;
+
+pub(super) fn certified_orderings_for(
+    table: &ScandalTable,
+    projected_schema: &SchemaRef,
+    partitions: usize,
+    scan_order: ScanOrder,
+) -> Vec<datafusion::physical_expr::LexOrdering> {
+    if partitions.max(1) != 1 || scan_order != ScanOrder::RowOrdered {
+        return Vec::new();
+    }
+    let Some(cols) = table.plan().physical_ordering() else {
+        return Vec::new();
+    };
+    let mut sort_exprs = Vec::with_capacity(cols.len());
+    for col_ord in cols {
+        let Ok(idx) = projected_schema.index_of(&col_ord.column) else {
+            // Lexicographic ordering is only preserved up to the first unprojected column.
+            break;
+        };
+        let expr = Arc::new(datafusion::physical_expr::expressions::Column::new(
+            &col_ord.column,
+            idx,
+        )) as Arc<dyn PhysicalExpr>;
+        let options = arrow_schema::SortOptions {
+            descending: col_ord.order.direction == scandal::kernel::SortDirection::Descending,
+            nulls_first: col_ord.order.nulls == scandal::kernel::NullsOrder::First,
+        };
+        sort_exprs.push(datafusion::physical_expr::PhysicalSortExpr { expr, options });
+    }
+    datafusion::physical_expr::LexOrdering::new(sort_exprs)
+        .into_iter()
+        .collect()
+}
 
 /// Compiles a scan's request for rows of a type, filtered by pushed predicates.
 type CompileRequest<'a> =
@@ -151,7 +185,13 @@ impl ScandalExec {
             table_schema.metadata().clone(),
         ));
         let partitions = output_partitions.max(1);
-        let cache = Arc::new(build_plan_properties(&projected_schema, partitions));
+        let orderings =
+            certified_orderings_for(&table, &projected_schema, partitions, ScanOrder::RowOrdered);
+        let cache = Arc::new(build_plan_properties_with_orderings(
+            &projected_schema,
+            partitions,
+            orderings,
+        ));
         let metrics = ExecutionPlanMetricsSet::new();
         let streams = ScanStreams::new(&metrics);
 
@@ -415,9 +455,16 @@ impl ScandalExec {
         next.col_perm = Arc::from(perm_vec);
         next.is_identity_perm = is_identity_perm;
         next.with_row_address = with_row_address;
-        next.cache = Arc::new(build_plan_properties(
+        let orderings = certified_orderings_for(
+            &next.table,
             &next.projected_schema,
             next.output_partitions,
+            next.order_mode(),
+        );
+        next.cache = Arc::new(build_plan_properties_with_orderings(
+            &next.projected_schema,
+            next.output_partitions,
+            orderings,
         ));
         Ok(next)
     }
@@ -505,9 +552,16 @@ impl ScandalExec {
         next.dynamic_filters = dynamic_filters;
         next.limit = None;
         next.traversal = Traversal::Unordered;
-        next.cache = Arc::new(build_plan_properties(
+        let orderings = certified_orderings_for(
+            &next.table,
             &next.projected_schema,
             next.output_partitions,
+            next.order_mode(),
+        );
+        next.cache = Arc::new(build_plan_properties_with_orderings(
+            &next.projected_schema,
+            next.output_partitions,
+            orderings,
         ));
         next.nested_field_masks = None;
         next
@@ -943,7 +997,17 @@ impl ExecutionPlan for ScandalExec {
         }
         let mut copy = self.fresh_clone();
         copy.output_partitions = next_p;
-        copy.cache = Arc::new(build_plan_properties(&copy.projected_schema, next_p));
+        let orderings = certified_orderings_for(
+            &copy.table,
+            &copy.projected_schema,
+            next_p,
+            copy.order_mode(),
+        );
+        copy.cache = Arc::new(build_plan_properties_with_orderings(
+            &copy.projected_schema,
+            next_p,
+            orderings,
+        ));
         Ok(Some(Arc::new(copy)))
     }
 

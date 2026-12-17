@@ -20,6 +20,8 @@ mod domain;
 pub use dictionary::DictionaryCoverage;
 mod integer_sum;
 pub use integer_sum::{IntegerSum, SumWidth};
+mod leaf_filter;
+pub use leaf_filter::{LeafFilterPredicate, match_leaf_filter_predicate};
 mod format_compute;
 mod list;
 pub(crate) use format_compute::{FormatDispatch, FormatJob, FormatQueue, FormatReply};
@@ -52,6 +54,7 @@ pub use chunk_deletes::ChunkDeletes;
 pub(crate) use combinators::SchemaProjection;
 pub use combinators::{
     CastLeaf, ConstantEvidenceSource, ConstantLeaf, FieldMapping, RemapFieldSource, RowIdLeaf,
+    SchemaEvolution, TargetField,
 };
 pub use demand::{PredicateId, SubtreeOutput, SubtreePredicate, SubtreeRestrictions};
 pub use domain::{RowDomain, RowSpan};
@@ -66,23 +69,24 @@ pub use traits::{
     Accumulator, AccumulatorRef, AggRequest, AggregateArgs, AggregateDTypes, AggregateEmptyOptions,
     AggregateFn, AggregateFnId, AggregateFnRef, AggregateFnSatisfaction, AggregateFnVTable,
     AggregateFnVTableExt, Arity, ArrayExprExt, AsyncLeafNode, Between, BetweenOptions,
-    BooleanOperator, BoundExpression, BoundFieldExt, BoundProjection, ChildName, ColumnSelection,
-    CompareOperator, ConjunctSatisfaction, DecodeContext, DeleteSource, DynAccumulator,
-    DynamicExprUpdates, DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource, Emit,
-    EvidenceCost, ExecutionArgs, ExpansionScope, Expression, Field, FieldGroup, FieldMask,
-    FieldMaskExt, FieldName, FieldOrdinal, FieldPath, FieldPathSet, FieldSource, FloatOrder,
-    IndexEvidence, IoContext, IoRequest, KeySlice, Lambda, LazyNode, LeafNode, LowerBound,
-    MetadataSource, NumericOperator, NumericalAggregateOpts, PartitionRowIndex, PartitionSource,
-    PreloadedDeletes, PreparedIndex, PruneDecision, ReadBuffers, ReadPreview, ResidentAggregates,
-    RootIndex, RowSet, ScalarCompareMode, ScalarEmptyOptions, ScalarFnExecutionResult,
-    ScalarFnExprExt, ScalarFnId, ScalarFnVTable, ScalarFnVTableExt, SecondaryIndex,
-    SeekGranularity, ShareId, SlotId, SortOrder, SplitAdvice, SplitCost, StrictComparison,
-    TotalOrderFloatExtremum, TotalOrderFloatOpts, TotalOrderFloatPartial, UpperBound, ZoneBounds,
-    ZoneSelection, ZoneSource, ZoneStatRequest, and, and_collect, between, bound, case_when, cast,
-    checked_add, col, compare, compare_with_mode, dynamic, dynamic_expression, eq, get_item, gt,
-    gt_eq, ilike, in_list, in_list_of, is_nan, is_not_null, is_null, like, list_contains,
-    list_transform, lit, lt, lt_eq, mask, masks_for_indices, not, not_eq, not_ilike, not_like,
-    numeric, or, or_collect, pack, root, select, select_exclude, var,
+    BooleanOperator, BoundExpression, BoundFieldExt, BoundProjection, ChildName, ColumnOrdering,
+    ColumnSelection, CompareOperator, ConjunctSatisfaction, DecodeContext, DeleteSource,
+    DynAccumulator, DynamicExprUpdates, DynamicExpression, DynamicExpressionOptions,
+    DynamicExpressionSource, Emit, EvidenceCost, ExecutionArgs, ExpansionScope, Expression, Field,
+    FieldGroup, FieldMask, FieldMaskExt, FieldName, FieldOrdinal, FieldPath, FieldPathSet,
+    FieldSource, FloatOrder, IndexEvidence, IoContext, IoRequest, KeySlice, Lambda, LazyNode,
+    LeafNode, LowerBound, MetadataSource, NumericOperator, NumericalAggregateOpts,
+    PartitionRowIndex, PartitionSource, PreloadedDeletes, PreparedIndex, PruneDecision,
+    ReadBuffers, ReadPreview, ResidentAggregates, RootIndex, RowSet, ScalarCompareMode,
+    ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId, ScalarFnVTable,
+    ScalarFnVTableExt, SecondaryIndex, SeekGranularity, ShareId, SlotId, SortOrder, SplitAdvice,
+    SplitCost, StrictComparison, TotalOrderFloatExtremum, TotalOrderFloatOpts,
+    TotalOrderFloatPartial, UpperBound, ZoneBounds, ZoneSelection, ZoneSource, ZoneStatRequest,
+    and, and_collect, between, bound, case_when, cast, checked_add, col, compare,
+    compare_with_mode, dynamic, dynamic_expression, eq, get_item, gt, gt_eq, ilike, in_list,
+    in_list_of, is_nan, is_not_null, is_null, like, list_contains, list_transform, lit, lt, lt_eq,
+    mask, masks_for_indices, not, not_eq, not_ilike, not_like, numeric, or, or_collect, pack, root,
+    select, select_exclude, var,
 };
 pub use unnest::{UnnestNullHandling, UnnestSpec};
 pub use value_bound::{MetadataRequest, ValueBound};
@@ -312,6 +316,22 @@ impl Plan {
             Self::Lazy(node) => node.dtype(),
             Self::Leaf(node) => node.dtype(),
             Self::Empty { dtype } => dtype,
+        }
+    }
+
+    /// Returns the optional physical sort order certified by resident metadata.
+    #[must_use]
+    pub fn physical_ordering(&self) -> Option<Vec<ColumnOrdering>> {
+        match self {
+            Self::Lazy(node) => node.physical_ordering(),
+            Self::Zoned { data, .. }
+            | Self::Indexed { data, .. }
+            | Self::Selected { data, .. }
+            | Self::Deleted { data, .. } => data.physical_ordering(),
+            Self::Concat(PartitionSequence::Stored(parts)) if parts.len() == 1 => {
+                parts[0].physical_ordering()
+            }
+            _ => None,
         }
     }
 

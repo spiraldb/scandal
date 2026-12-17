@@ -230,6 +230,7 @@ impl ReadyCompute {
 
 pub(super) struct ComputeOutput {
     pub(super) expansion_permit: Option<Arc<super::frontier::ExpansionPermit>>,
+    pub(super) storage_bytes_read: u64,
     pub(super) outcome: Box<ComputeOutcome>,
 }
 
