@@ -5,7 +5,7 @@ use parquet::column::page::{Page, PageReader};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, IntoArray};
-use vortex_buffer::BufferMut;
+use vortex_buffer::BufferAllocatorRef;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use super::SingleColumnRowGroup;
@@ -13,7 +13,11 @@ use crate::pages::{DefLevelSplitter, HybridRleDecoder, PageValidity, ParquetDict
 
 impl SingleColumnRowGroup<'_> {
     #[allow(deprecated)]
-    pub(super) fn dictionary_integers(&self, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
+    pub(super) fn dictionary_integers(
+        &self,
+        dtype: &DType,
+        allocator: &BufferAllocatorRef,
+    ) -> VortexResult<Option<ArrayRef>> {
         let mut reader = self.page_reader().map_err(|e| vortex_err!("{e}"))?;
         let Some(page @ Page::DictionaryPage { .. }) =
             reader.get_next_page().map_err(|e| vortex_err!("{e}"))?
@@ -32,7 +36,7 @@ impl SingleColumnRowGroup<'_> {
             rows <= (isize::MAX as usize) / 4,
             "INT32 byte count overflow"
         );
-        let mut values = BufferMut::<i32>::with_capacity(rows);
+        let mut values = allocator.with_capacity::<i32>(rows);
         while let Some(page) = reader.get_next_page().map_err(|e| vortex_err!("{e}"))? {
             vortex_ensure!(page.is_data_page(), "Unexpected second dictionary page");
             if !matches!(

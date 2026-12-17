@@ -132,7 +132,7 @@ impl OutputControl {
         self.initial_limit().is_some()
     }
 
-    fn initial_limit(&self) -> Option<u64> {
+    pub(super) fn initial_limit(&self) -> Option<u64> {
         match self {
             Self::RowOrdered { buffer, .. } => buffer.row_limit().initial_limit(),
             Self::Unordered { limit, .. } => limit.as_ref()?.initial_limit(),

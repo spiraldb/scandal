@@ -23,7 +23,7 @@ use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_buffer::filter::append_filtered;
-use vortex_buffer::{BitBuffer, BitBufferMut, Buffer, BufferMut};
+use vortex_buffer::{BitBuffer, BitBufferMut, Buffer, BufferAllocatorRef, BufferMut};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 
@@ -104,6 +104,7 @@ impl super::ParquetPageDecoder {
             .filter(|l| PageRangePlanner::offset_index_is_sound(l, &bounds, rg_rows))
             .map(Arc::from);
         Self::decode_column_with_cache(
+            BufferAllocatorRef::static_ref(),
             col_meta,
             descr,
             dtype,
@@ -124,6 +125,7 @@ impl super::ParquetPageDecoder {
     #[allow(deprecated)]
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn decode_column_with_cache(
+        allocator: &BufferAllocatorRef,
         col_meta: &ColumnChunkMetaData,
         descr: &ColumnDescPtr,
         dtype: &DType,
@@ -147,6 +149,7 @@ impl super::ParquetPageDecoder {
         );
 
         if let Some(arr) = super::array_reader::try_decode_flat_column_via_array_reader(
+            allocator,
             col_meta,
             descr,
             dtype,

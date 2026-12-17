@@ -25,6 +25,7 @@
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_limit.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
 
 namespace {
@@ -71,6 +72,10 @@ struct TableScanBindData final : TableFunctionData {
     /// The scan bind state inside `ffi_table`, which the shared pushdowns take.
     void *ffi_bind = nullptr;
     shared_ptr<const TableScanSource> source;
+    // Only valid below this plan's LIMIT. A copied or deserialized scan can
+    // run without the optimization because DuckDB still applies the LIMIT.
+    idx_t output_limit = DConstants::INVALID_INDEX;
+    idx_t estimated_matches = 0;
 };
 
 struct TableScanGlobalState final : GlobalTableFunctionState {
@@ -245,7 +250,8 @@ unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context,
     duckdb_vx_data ffi_global;
     {
         JoinScope scope(result->filters, &result->filters);
-        ffi_global = duckdb_table_scan_init_global(bind.ffi_table->DataPtr(), &ffi_input, &error);
+        ffi_global = duckdb_table_scan_init_global(
+            bind.ffi_table->DataPtr(), &ffi_input, bind.output_limit, bind.estimated_matches, &error);
     }
     if (error) {
         throw BinderException(IntoErrString(error));
@@ -445,6 +451,10 @@ InsertionOrderPreservingMap<string> TableScanToString(TableFunctionToStringInput
     duckdb_table_function_to_string(GetFfiBind(input.bind_data.get()),
                                     reinterpret_cast<duckdb_vx_string_map>(&result));
     result["Function"] = input.table_function.function_info->Cast<TableScanInfo>().name;
+    const auto limit = input.bind_data->Cast<TableScanBindData>().output_limit;
+    if (limit != DConstants::INVALID_INDEX) {
+        result["Scan Limit"] = std::to_string(limit);
+    }
     return result;
 }
 
@@ -491,7 +501,67 @@ TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_a
     return fn;
 }
 
+void ApplyScanLimit(LogicalLimit &limit, ScanLimitPass pass) {
+    if (limit.children.size() != 1 || limit.limit_val.Type() != LimitNodeType::CONSTANT_VALUE) {
+        return;
+    }
+    idx_t offset = 0;
+    if (limit.offset_val.Type() == LimitNodeType::CONSTANT_VALUE) {
+        offset = limit.offset_val.GetConstantValue();
+    } else if (limit.offset_val.Type() != LimitNodeType::UNSET) {
+        return;
+    }
+
+    // Look through filters only when choosing the scan strategy. A filter
+    // remaining after optimization must consume as many rows as it needs.
+    const bool before = pass == ScanLimitPass::BeforeOptimization;
+    auto *child = limit.children[0].get();
+    while (child->children.size() == 1 &&
+           (child->type == LogicalOperatorType::LOGICAL_PROJECTION ||
+            (before && child->type == LogicalOperatorType::LOGICAL_FILTER))) {
+        child = child->children[0].get();
+    }
+    if (child->type != LogicalOperatorType::LOGICAL_GET) {
+        return;
+    }
+    auto &get = child->Cast<LogicalGet>();
+    if (!is_table_scan(get.function) || !get.bind_data || get.dynamic_filters ||
+        get.table_filters.HasMultiColumnFilters() || get.extra_info.sample_options ||
+        get.row_group_order_options || get.ordinality_idx.IsValid() ||
+        get.source_ordinality != OrdinalityType::WITHOUT_ORDINALITY) {
+        return;
+    }
+
+    if (before) {
+        // A plain LIMIT can stop in one scan. DuckDB's deferred fetch
+        // would scan again to join on row IDs and sort them. Retain that
+        // alternative for OFFSET and for ORDER BY / Top-N.
+        if (offset == 0) {
+            get.function.late_materialization = false;
+        }
+        return;
+    }
+
+    // DuckDB still applies LIMIT and OFFSET. Bound the shared scan's
+    // output only after every required predicate has moved into the scan.
+    const auto count = limit.limit_val.GetConstantValue();
+    if (count < DConstants::INVALID_INDEX - offset) {
+        auto &bind = get.bind_data->Cast<TableScanBindData>();
+        bind.output_limit = count + offset;
+        bind.estimated_matches = get.has_estimated_cardinality ? get.estimated_cardinality : 0;
+    }
+}
+
 } // namespace
+
+void plan_table_scan_limits(LogicalOperator &plan, ScanLimitPass pass) {
+    if (plan.type == LogicalOperatorType::LOGICAL_LIMIT) {
+        ApplyScanLimit(plan.Cast<LogicalLimit>(), pass);
+    }
+    for (auto &child : plan.children) {
+        plan_table_scan_limits(*child, pass);
+    }
+}
 
 bool is_table_scan(const BoundTableFunction &function) {
     return function.function == TableScanFunction;

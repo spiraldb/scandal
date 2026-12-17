@@ -101,6 +101,55 @@ fn budget_wakes_after_unlocking_withdrawn_and_consumed_cache_entries() {
 }
 
 #[test]
+fn later_waves_cannot_supersede_a_directory_before_its_hint_is_used() {
+    let budget = SegmentBudget::new(4096);
+    let io = Arc::new(IoScheduler::new(IoLimits::nvme(), Some(budget.clone())));
+    let object = io.register(ObjectSpec::nvme("directory", Some(256)));
+    let scope = io.scope();
+    let mut issuer = scope.session();
+    let mut peer = scope.session();
+    let target = |offset| ReadTarget::new(object, ByteRead::range(offset, 24));
+    let fetch = IoIntent::Fetch(FetchPriority::Normal);
+    // The first wave reads a mandatory index and carries its neighbor.
+    // Two later groups in the same scope finish before the peer asks for it.
+    scope.announce_metadata(object, std::iter::once(40..64));
+    let wave = |session: &mut crate::io::IoSession, offset: u64| {
+        session.submit(target(offset), fetch);
+        if offset != 0 {
+            session.submit(target(offset + 40), fetch);
+        }
+        scope.flush(session);
+        let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+        assert_eq!(read.read, ByteRead::range(offset, 64));
+        let bytes = BufferHandle::new_host(ByteBuffer::full(9, 64));
+        ack.complete(Ok(PhysicalReadResult::new(bytes, None)));
+        let expected = if offset == 0 { 1 } else { 2 };
+        assert_eq!(session.poll_completions(&mut Vec::new()), expected);
+    };
+    for offset in [0, 64, 128] {
+        wave(&mut issuer, offset);
+    }
+    assert_eq!(budget.total_bytes(), 192);
+    peer.submit(target(40), fetch);
+    scope.flush(&mut peer);
+    assert!(io.issue_reads(None, 1).next().is_none());
+    let mut hits = Vec::new();
+    assert_eq!(peer.poll_completions(&mut hits), 1);
+    assert_eq!(
+        hits[0].result.as_ref().unwrap().as_host().as_slice(),
+        &[9; 24]
+    );
+    drop(hits);
+
+    // Once consumed, the directory rotates out with other previous waves.
+    wave(&mut issuer, 192);
+    assert_eq!(budget.total_bytes(), 128);
+    scope.clear();
+    assert_eq!(budget.total_bytes(), 0);
+    assert_eq!(io.resource_snapshot(), Default::default());
+}
+
+#[test]
 fn slab_arriving_before_prefetch_flush_avoids_a_second_read() {
     let scheduler = Arc::new(IoScheduler::default());
     let object = scheduler.register(ObjectSpec::object_storage("gap", Some(72)));
