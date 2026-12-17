@@ -1,4 +1,5 @@
 #![cfg(feature = "iceberg")]
+#![allow(clippy::tests_outside_test_module)]
 
 use std::error::Error;
 use std::sync::Arc;
