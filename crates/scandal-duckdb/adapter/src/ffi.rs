@@ -326,12 +326,15 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_cardinality(
 pub unsafe extern "C-unwind" fn duckdb_table_scan_init_global(
     table: *const c_void,
     input: *const cpp::duckdb_vx_tfunc_init_input,
+    output_limit: u64,
+    estimated_matches: u64,
     error: *mut cpp::duckdb_vx_error,
 ) -> cpp::duckdb_vx_data {
     let table = unsafe { table.cast::<TableBindState>().as_ref() }.vortex_expect("null pointer");
     let input = unsafe { TableInitInput::new(&*input) };
     try_or_null(unsafe { &mut *error }, || {
-        let global = table_scan_init_global(table, &input)?;
+        let limit = (output_limit != u64::MAX).then_some(output_limit);
+        let global = table_scan_init_global(table, &input, limit, estimated_matches)?;
         Ok(Data::from(Box::new(global)).as_ptr())
     })
 }

@@ -24,6 +24,8 @@ use parquet::schema::types::ColumnDescPtr;
 use rustc_hash::FxHashMap;
 use vortex_array::ArrayRef;
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
+use vortex_array::memory::MemorySessionExt;
+use vortex_buffer::BufferAllocatorRef;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
@@ -113,6 +115,7 @@ pub(crate) fn slice_range_pairs_from_read_buffers(
 /// Sans-IO `LeafNode` for a single flat Parquet column chunk (or `OffsetIndex`-backed window).
 #[derive(Debug)]
 pub struct ParquetColumnChunk {
+    allocator: BufferAllocatorRef,
     object_id: ObjectId,
     file_len: u64,
     rg_rows: u64,
@@ -146,6 +149,7 @@ impl ParquetColumnChunk {
                 .is_ok_and(|range| PageRangePlanner::offset_index_is_sound(locs, &range, rg_rows))
         });
         Self::from_validated(
+            BufferAllocatorRef::statically_allocated(),
             object_id,
             file_len,
             rg_rows,
@@ -163,6 +167,7 @@ impl ParquetColumnChunk {
 
     #[expect(clippy::too_many_arguments)]
     fn from_validated(
+        allocator: BufferAllocatorRef,
         object_id: ObjectId,
         file_len: u64,
         rg_rows: u64,
@@ -174,6 +179,7 @@ impl ParquetColumnChunk {
         state: Arc<ColumnState>,
     ) -> Self {
         Self {
+            allocator,
             object_id,
             file_len,
             rg_rows,
@@ -317,6 +323,7 @@ impl LeafNode for ParquetColumnChunk {
             .saturating_add(rows.end.min(local_len))
             .max(start);
         Some(Arc::new(Self {
+            allocator: self.allocator.clone(),
             object_id: self.object_id,
             file_len: self.file_len,
             rg_rows: self.rg_rows,
@@ -427,6 +434,7 @@ impl LeafNode for ParquetColumnChunk {
         };
         let slices = slice_range_pairs_from_read_buffers(self.object_id, ranges, bufs)?;
         ParquetPageDecoder::decode_column_with_cache(
+            &self.allocator,
             &self.col_meta,
             &self.col_descr,
             &self.dtype,
@@ -1093,6 +1101,7 @@ impl ParquetRowGroupFieldSource {
                 }
 
                 let chunk = ParquetColumnChunk::from_validated(
+                    self.shared.session.allocator(),
                     self.shared.object_id,
                     self.shared.file_len,
                     self.shared.rg_rows,
