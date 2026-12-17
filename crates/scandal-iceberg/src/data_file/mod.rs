@@ -16,10 +16,12 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rustc_hash::FxHashMap;
 use scandal::compile::ZoneStats;
-use scandal::format::{ExpansionRequest, FileFormat, OpeningEvidence};
+use scandal::format::{ExpansionRequest, FileFormat, FileSchemaPolicy, OpeningEvidence};
 use scandal::io::ObjectSpec;
 use scandal::plan::LazyNode;
-use scandal::plan::{AggRequest, FieldOrdinal, IoContext, Plan, RowSet, ValueBound};
+use scandal::plan::{
+    AggRequest, FieldOrdinal, IoContext, Plan, RowSet, SchemaEvolution, ValueBound,
+};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail};
@@ -69,6 +71,7 @@ pub struct IcebergDataFile {
     bounds: ManifestBounds,
     deletes: Option<IcebergDeletes>,
     format: Arc<dyn FileFormat>,
+    evolution: Option<Arc<SchemaEvolution>>,
     /// The inner file's node, opened by the first expansion that survives manifest pruning.
     inner: OnceLock<Arc<dyn LazyNode>>,
     /// The parsed Puffin deletion vector, read by the first scan that needs it.
@@ -77,7 +80,7 @@ pub struct IcebergDataFile {
 
 impl IcebergDataFile {
     /// The data file `object` that `entry` describes, stored in `format`, of table type
-    /// `table_dtype`. The catalog must resolve Iceberg field IDs before
+    /// `table_dtype`. Without [`Self::with_schema_evolution`], resolve IDs before
     /// registration. Each physical name must refer to the same field ID in
     /// the table. File metadata here does not carry an ID-to-name mapping.
     #[must_use]
@@ -96,9 +99,18 @@ impl IcebergDataFile {
             },
             deletes: entry.deletes,
             format,
+            evolution: None,
             inner: OnceLock::new(),
             deletion_vector: Arc::default(),
         }
+    }
+
+    /// Resolve physical field IDs and initial defaults after manifest pruning.
+    #[must_use]
+    pub fn with_schema_evolution(mut self, schema: Arc<SchemaEvolution>) -> Self {
+        self.evolution = Some(schema);
+        self.inner = OnceLock::new();
+        self
     }
 
     pub(crate) fn has_deletes(&self) -> bool {
@@ -123,16 +135,29 @@ impl IcebergDataFile {
                 rows
             );
         }
-        // A missing name can be a rename or a field with a non-null initial
-        // default. Neither is equivalent to a directory's synthetic NULL.
-        if let (DType::Struct(table, _), DType::Struct(file, _)) = (self.dtype(), opened.dtype())
-            && (table.nfields() != file.nfields()
-                || table.names().iter().any(|name| file.find(name).is_none()))
-        {
-            vortex_bail!(
-                "Iceberg field IDs must be resolved before scanning files with different names"
-            );
-        }
+        let opened = if let Some(schema) = &self.evolution {
+            // Never fall back to names. A dropped field name may have been reused.
+            if opened
+                .field_ids()
+                .is_none_or(|ids| ids.iter().any(Option::is_none))
+            {
+                vortex_bail!("Iceberg requires Parquet field IDs on all top-level fields");
+            }
+            FileSchemaPolicy::Evolve(Arc::clone(schema)).project(self.dtype(), opened)?
+        } else {
+            // A missing name can be a rename or a field with a non-null initial
+            // default. Neither is equivalent to a directory's synthetic NULL.
+            if let (DType::Struct(table, _), DType::Struct(file, _)) =
+                (self.dtype(), opened.dtype())
+                && (table.nfields() != file.nfields()
+                    || table.names().iter().any(|name| file.find(name).is_none()))
+            {
+                vortex_bail!(
+                    "Iceberg field IDs must be resolved before scanning files with different names"
+                );
+            }
+            opened
+        };
         // A format may return a transient node bound to this scheduler.
         // Only independently bindable metadata can survive the expansion.
         if !opened.is_reusable_metadata() {
