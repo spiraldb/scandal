@@ -1,6 +1,6 @@
 //! Distribution-specific reader options layered on the execution config.
 use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow_schema::SchemaRef;
 use scandal::ScanKvCache;
@@ -23,6 +23,7 @@ pub fn default_scandal_session() -> VortexSession {
 /// Execution settings plus options for the bundled readers.
 #[derive(Clone, Debug, Default)]
 pub struct ScandalTableConfig {
+    default_session: OnceLock<VortexSession>,
     execution: ExecutionConfig,
     #[cfg(feature = "duckdb")]
     pub duckdb_table: Option<String>,
@@ -51,6 +52,7 @@ impl From<ScandalTableConfig> for ExecutionConfig {
 impl From<ExecutionConfig> for ScandalTableConfig {
     fn from(execution: ExecutionConfig) -> Self {
         Self {
+            default_session: OnceLock::new(),
             execution,
             #[cfg(feature = "duckdb")]
             duckdb_table: None,
@@ -64,11 +66,18 @@ impl ScandalTableConfig {
         Self::default()
     }
 
+    /// Resolve the same registry for file readers, schema conversion and execution.
+    /// Cloning a config preserves an initialized session. Before first use,
+    /// each clone can still initialize its own default.
     #[must_use]
     pub fn session(&self) -> VortexSession {
-        let session = self.execution.session();
-        scandal_datafusion_adapter::convert::install(&session, VortexExpressions);
-        session
+        if let Some(session) = &self.execution.vortex_session {
+            scandal_datafusion_adapter::convert::install(session, VortexExpressions);
+            return session.clone();
+        }
+        self.default_session
+            .get_or_init(default_scandal_session)
+            .clone()
     }
 
     #[must_use]
