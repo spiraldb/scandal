@@ -40,6 +40,7 @@ use scandal::io::{
 use scandal::plan::{ColumnSelection, DeleteSource, FieldOrdinal, Plan, RowSet, ZoneSource};
 
 use crate::bloom::ParquetBloomStore;
+use crate::chunk::DictionaryPolicy;
 use crate::format::{PageRefinement, dict_pushdown_cols};
 #[cfg(test)]
 use crate::metadata::ParquetMetadataLoader;
@@ -93,7 +94,7 @@ pub(crate) struct ParquetPlanBuilder {
     #[cfg(test)]
     tail_prefetch_bytes: Option<u64>,
     sorted_key_col: Option<FieldOrdinal>,
-    dictionary_columns: Option<ColumnSelection>,
+    dictionary_policy: DictionaryPolicy,
     projected_cols: Option<ColumnSelection>,
     dynamic_zone_cols: Vec<FieldOrdinal>,
     pub(crate) skip_runtime_zone_index: bool,
@@ -120,7 +121,7 @@ impl ParquetPlanBuilder {
             #[cfg(test)]
             tail_prefetch_bytes: None,
             sorted_key_col: None,
-            dictionary_columns: None,
+            dictionary_policy: DictionaryPolicy::Only(ColumnSelection::all()),
             projected_cols: None,
             dynamic_zone_cols: Vec::new(),
             skip_runtime_zone_index: false,
@@ -230,10 +231,10 @@ impl ParquetPlanBuilder {
 
     #[must_use]
     pub fn with_dictionary_columns(mut self, request: &ExpansionRequest) -> Self {
-        self.dictionary_columns = Some(dict_pushdown_cols(
-            request.open_conjuncts(),
-            &request.hints().dict_cols,
-        ));
+        self.dictionary_policy = DictionaryPolicy::Projection {
+            hints: dict_pushdown_cols(request.open_conjuncts(), &request.hints().dict_cols),
+            random_access: request.hints().random_access,
+        };
         self
     }
 

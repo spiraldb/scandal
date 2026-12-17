@@ -38,7 +38,7 @@ use vortex_array::dtype::{DType, DecimalType, Nullability, PType};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_arrow::convert::from_arrow_dyn;
-use vortex_buffer::{Alignment, Buffer, BufferMut, ByteBuffer};
+use vortex_buffer::{Alignment, Buffer, BufferAllocatorRef, BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_mask::AllOr;
 use vortex_temporal::datetime::{AnyTemporal, TemporalMetadata, TimeUnit as VortexTimeUnit};
@@ -791,6 +791,7 @@ pub(crate) fn fixed_size_binary_to_varbin(
 /// custom deferred-UTF8 dictionary paths.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn try_decode_flat_column_via_array_reader(
+    allocator: &BufferAllocatorRef,
     col_meta: &ColumnChunkMetaData,
     descr: &ColumnDescPtr,
     dtype: &DType,
@@ -909,7 +910,7 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
         && descr.physical_type() == PhysicalType::INT32
         && matches!(dtype, DType::Primitive(PType::I32, _))
         && crate::is_all_dictionary_encoded(col_meta)
-        && let Some(array) = single_rg.dictionary_integers(dtype)?
+        && let Some(array) = single_rg.dictionary_integers(dtype, allocator)?
     {
         return Ok(Some(array));
     }

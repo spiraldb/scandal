@@ -17,6 +17,7 @@ use std::sync::LazyLock;
 
 use allocator_api2::alloc::AllocError;
 use allocator_api2::alloc::Allocator;
+use scandal::budget::BufferPool;
 use vortex::buffer::BufferAllocatorRef;
 
 use crate::cpp;
@@ -29,8 +30,11 @@ const DIRECT_ALIGN_MAX: usize = align_of::<usize>();
 #[derive(Copy, Clone, Debug, Default)]
 pub struct DuckDbAllocator;
 
-static SESSION_ALLOCATOR: LazyLock<BufferAllocatorRef> =
-    LazyLock::new(|| BufferAllocatorRef::new(DuckDbAllocator));
+static SESSION_ALLOCATOR: LazyLock<BufferAllocatorRef> = LazyLock::new(|| {
+    // This is the adapter's own session allocator. Applications supplying
+    // their own allocator retain full control of its lifetime and policy.
+    BufferAllocatorRef::new(BufferPool::new(DuckDbAllocator, 32 * 1024 * 1024))
+});
 
 impl DuckDbAllocator {
     /// Returns a shared [`BufferAllocatorRef`] backed by DuckDB's allocator.
