@@ -69,6 +69,8 @@ pub(in crate::scan) struct PipelineOccupancy {
     pub pending_expansions: usize,
     /// Subset of pending opens for metadata or prefetch.
     pub pending_metadata_loads: usize,
+    /// `raw_pending_bytes * expansion_ratio + queued_decoded_bytes`.
+    pub effective_pending_bytes: usize,
 }
 
 impl PipelineOccupancy {
@@ -86,6 +88,7 @@ pub(in crate::scan) struct WorkerCapacity {
     pub headroom_bytes: usize,
     pub fair_share_bytes: usize,
     pub expansion_slots: usize,
+    pub max_decoded_lookahead_bytes: Option<usize>,
 }
 
 /// A turn grants payload and expansion capacity separately. A rejected
@@ -303,11 +306,15 @@ impl WorkerScheduler {
                 payload: Ok(FirstReady),
             });
         }
+        let effective_retained = pipeline.effective_pending_bytes.max(retained_bytes);
         if fair_share_bytes == 0
-            || (retained_bytes >= fair_share_bytes
+            || capacity
+                .max_decoded_lookahead_bytes
+                .is_some_and(|cap| effective_retained >= cap)
+            || (effective_retained >= fair_share_bytes
                 && !(tasks.has_ready_emit
                     && tasks.pending_count == 0
-                    && retained_bytes < capacity.headroom_bytes))
+                    && effective_retained < capacity.headroom_bytes))
         {
             return Err(SchedulingStopReason::Memory);
         }

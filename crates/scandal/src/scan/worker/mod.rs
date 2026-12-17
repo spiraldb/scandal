@@ -1575,6 +1575,9 @@ impl ScanWorker {
                     result.expansion_permit,
                 ),
                 DecodedOutput::AcrossSegments(arr, rows) => {
+                    self.registration
+                        .shared_scan
+                        .observe_expansion_ratio(arr.nbytes(), result.storage_bytes_read);
                     let ob = self
                         .registration
                         .output
@@ -1589,6 +1592,10 @@ impl ScanWorker {
                     }
                 }
                 DecodedOutput::Project(batch, physical) => {
+                    self.registration.shared_scan.observe_expansion_ratio(
+                        crate::sync::ByteWeighted::byte_weight(&batch) as u64,
+                        result.storage_bytes_read,
+                    );
                     if let (Some(rc), Some(array)) = (result_cache, physical) {
                         self.maybe_enqueue_array_result_cache(rc, &array);
                     }

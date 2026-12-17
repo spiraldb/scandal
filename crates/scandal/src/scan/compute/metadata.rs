@@ -281,6 +281,7 @@ impl MetadataTask {
         }
         Ok(ComputeOutput {
             expansion_permit: None,
+            storage_bytes_read: 0,
             outcome: Box::new(ComputeOutcome::Metadata(MetadataResult {
                 scope,
                 output,
