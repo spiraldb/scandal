@@ -32,19 +32,18 @@ use scandal::io::{FetchPriority, IoIntent, IoRequest, ObjectId, ObjectIdentity, 
 use scandal::kernel::SortOrder;
 use scandal::plan::{
     ColumnSelection, DecodeContext, FieldMask, FieldMaskExt, FieldOrdinal, FieldSource, KeySlice,
-    LeafNode, Plan, ReadBuffers, ReadPreview, RowSet, SeekGranularity, ShareId, SplitAdvice,
-    SplitCost,
+    LeafNode, Plan, ProjectionReads, ReadBuffers, ReadPreview, RowSet, SeekGranularity, ShareId,
+    SplitAdvice, SplitCost,
 };
 
 use super::metadata::{ParquetRangeSlicer, ParquetSchemaMap, arrow_field_to_vortex_dtype, pq_err};
-use super::pages::decompress::SharedBoundaryPageCache;
+use super::pages::decompress::{FastPageDecompressor, SharedBoundaryPageCache};
 use super::pages::{DecodedDictValues, PageRangePlanner, ParquetPageDecoder};
 use super::shredded_pack::ShreddedPack;
 
 /// Checks `R18`: returns `true` iff `col_meta` has a dictionary page AND `page_encoding_stats_mask`
 /// or `page_encoding_stats` proves **100%** of data pages are dictionary-encoded.
 #[must_use]
-#[allow(deprecated)]
 pub fn is_all_dictionary_encoded(col_meta: &ColumnChunkMetaData) -> bool {
     if col_meta.column_type() == PhysicalType::INT96 {
         return false;
@@ -57,50 +56,36 @@ pub fn is_all_dictionary_encoded(col_meta: &ColumnChunkMetaData) -> bool {
         return false;
     }
 
-    if let Some(mask) = col_meta.page_encoding_stats_mask() {
-        let mut saw_dict = false;
-        for enc in [
-            Encoding::PLAIN,
-            Encoding::PLAIN_DICTIONARY,
-            Encoding::RLE,
-            Encoding::BIT_PACKED,
-            Encoding::DELTA_BINARY_PACKED,
-            Encoding::DELTA_LENGTH_BYTE_ARRAY,
-            Encoding::DELTA_BYTE_ARRAY,
-            Encoding::RLE_DICTIONARY,
-            Encoding::BYTE_STREAM_SPLIT,
-        ] {
-            if mask.is_set(enc) {
-                match enc {
-                    Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => saw_dict = true,
-                    _ => return false,
-                }
-            }
-        }
-        return saw_dict;
-    }
+    let mut encodings = data_page_encodings(col_meta).peekable();
+    encodings.peek().is_some() && encodings.all(uses_dictionary)
+}
 
-    if let Some(stats) = col_meta.page_encoding_stats() {
-        let mut saw_data_page = false;
-        for entry in stats {
-            if matches!(
-                entry.page_type,
-                PageType::DATA_PAGE | PageType::DATA_PAGE_V2
-            ) && entry.count > 0
-            {
-                saw_data_page = true;
-                if !matches!(
-                    entry.encoding,
-                    Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
-                ) {
-                    return false;
-                }
-            }
-        }
-        return saw_data_page;
-    }
+/// Only data pages count. A PLAIN dictionary page says nothing about fallback.
+fn data_page_encodings(meta: &ColumnChunkMetaData) -> impl Iterator<Item = Encoding> + '_ {
+    let mask = meta
+        .page_encoding_stats_mask()
+        .into_iter()
+        .flat_map(|mask| mask.encodings());
+    let stats = meta
+        .page_encoding_stats()
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            entry.count > 0
+                && matches!(
+                    entry.page_type,
+                    PageType::DATA_PAGE | PageType::DATA_PAGE_V2
+                )
+        })
+        .map(|entry| entry.encoding);
+    mask.chain(stats)
+}
 
-    false
+fn uses_dictionary(encoding: Encoding) -> bool {
+    matches!(
+        encoding,
+        Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
+    )
 }
 
 /// Slices fetched `ReadBuffers` into `(Range<u64>, Bytes)` pairs for `ParquetPageDecoder` and `ShreddedPack`
@@ -237,6 +222,27 @@ impl ParquetColumnChunk {
         )
     }
 
+    /// Keep adjacent bytes together. Only defer a separate dictionary prefix.
+    fn split_dictionary<'a>(
+        &self,
+        ranges: &'a [Range<u64>],
+    ) -> Option<(&'a Range<u64>, &'a [Range<u64>])> {
+        let (prefix, data) = ranges.split_first()?;
+        let first = self.page_locations.as_deref()?.first()?;
+        (prefix.end == first.offset.cast_unsigned() && data.first()?.start > prefix.end)
+            .then_some((prefix, data))
+    }
+
+    fn append_reads(&self, ranges: &[Range<u64>], out: &mut Vec<IoRequest>) {
+        if let Ok(targets) = ParquetRangeSlicer::build_targets(self.object_id, ranges) {
+            out.extend(
+                targets
+                    .into_iter()
+                    .map(|target| IoRequest::new(target, IoIntent::Fetch(FetchPriority::Normal))),
+            );
+        }
+    }
+
     /// Stages opportunistic `IoIntent::Hint(ReadHint::Announce)` hints for this column chunk into `builder`
     /// so sibling filter reads coalesce adjacent column chunks on high-TTFB S3 (`DESIGN.md` §4.1).
     pub fn announce_into(&self, rows: &RowSet, builder: &mut ReadBatchBuilder) -> VortexResult<()> {
@@ -304,16 +310,46 @@ impl LeafNode for ParquetColumnChunk {
     }
 
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
-        if let Ok(ranges) = self.planned_ranges(rows)
-            && let Ok(targets) = ParquetRangeSlicer::build_targets(self.object_id, &ranges)
-        {
-            for target in targets {
-                out.push(IoRequest::new(
-                    target,
-                    IoIntent::Fetch(FetchPriority::Normal),
-                ));
-            }
+        if let Ok(ranges) = self.planned_ranges(rows) {
+            self.append_reads(&ranges, out);
         }
+    }
+
+    fn projection_reads(
+        &self,
+        rows: &RowSet,
+        buffers: &ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> ProjectionReads {
+        let Ok(ranges) = self.planned_ranges(rows) else {
+            return ProjectionReads::Complete;
+        };
+        if let Some((prefix, data)) = self.split_dictionary(&ranges)
+            && data_page_encodings(&self.col_meta).any(|encoding| !uses_dictionary(encoding))
+            && let Some(locations) = self.page_locations.as_deref()
+            && buffers
+                .slice_range(self.object_id, prefix.clone())
+                .is_none()
+        {
+            // Offset indexes locate pages, but only their headers tell us
+            // whether this selection actually references the dictionary.
+            for range in data {
+                let Some(bytes) = buffers.slice_range(self.object_id, range.clone()) else {
+                    self.append_reads(data, out);
+                    return ProjectionReads::Revisit;
+                };
+                let start =
+                    locations.partition_point(|loc| loc.offset.cast_unsigned() < range.start);
+                if !FastPageDecompressor::pages_without_dictionary(&bytes, &locations[start..]) {
+                    self.append_reads(&ranges, out);
+                    return ProjectionReads::Complete;
+                }
+            }
+            self.append_reads(data, out);
+        } else {
+            self.append_reads(&ranges, out);
+        }
+        ProjectionReads::Complete
     }
 
     fn eval_filter(
@@ -355,7 +391,13 @@ impl LeafNode for ParquetColumnChunk {
         _cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let needed = self.planned_ranges(rows)?;
-        let slices = slice_range_pairs_from_read_buffers(self.object_id, &needed, bufs)?;
+        let ranges = match self.split_dictionary(&needed) {
+            Some((prefix, data)) if bufs.slice_range(self.object_id, prefix.clone()).is_none() => {
+                data
+            }
+            _ => &needed,
+        };
+        let slices = slice_range_pairs_from_read_buffers(self.object_id, ranges, bufs)?;
         ParquetPageDecoder::decode_column_with_cache(
             &self.col_meta,
             &self.col_descr,

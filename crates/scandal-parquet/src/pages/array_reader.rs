@@ -107,14 +107,21 @@ impl PooledColumnPageReader {
                     (chunk_start < first_data_off).then_some(chunk_start..first_data_off)
                 });
             let has_cached_dict = shared_dict_page.as_ref().is_some_and(|c| c.get().is_some());
-            let dict_pending = dict_range.is_some() || has_cached_dict;
+            // Even a page-aligned read can start after dictionary fallback.
+            // In that case only an encoded page may ask for the prefix.
+            let dict_deferred = dict_range.is_some()
+                && !has_cached_dict
+                && reader
+                    .first_offset()
+                    .is_some_and(|offset| offset >= first_data_off);
+            let dict_pending = !dict_deferred && (dict_range.is_some() || has_cached_dict);
             Ok(Self::Indexed {
                 reader,
                 col_meta: Box::new(col_meta.clone()),
                 rg_rows,
                 locations: Arc::clone(locs),
                 dict_pending,
-                dict_deferred: false,
+                dict_deferred,
                 shared_dict_page,
                 next_page_idx: start_page_idx,
                 first_needed_row,

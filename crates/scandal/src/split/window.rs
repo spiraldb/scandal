@@ -20,8 +20,8 @@ use crate::io::{IoRequest, ObjectId};
 use crate::kernel::RowSet;
 use crate::plan::{
     BoundExpression, DecodeContext, DeleteSource, FieldMask, FieldOrdinal, FieldSource, IoContext,
-    KeySlice, LeafNode, PartitionSequence, Plan, PreloadedDeletes, ReadBuffers, RowSpan,
-    SeekGranularity, SortOrder, SplitAdvice, ZoneSource, masks_for_indices,
+    KeySlice, LeafNode, PartitionSequence, Plan, PreloadedDeletes, ProjectionReads, ReadBuffers,
+    RowSpan, SeekGranularity, SortOrder, SplitAdvice, ZoneSource, masks_for_indices,
 };
 use crate::plan::{ListMapping, PartitionRowIndex, PartitionSource};
 
@@ -265,6 +265,19 @@ impl LeafNode for WindowedLeaf {
         if !shifted.is_empty() {
             self.leaf.reads(&shifted, out);
         }
+    }
+
+    fn projection_reads(
+        &self,
+        rows: &RowSet,
+        buffers: &ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> ProjectionReads {
+        let shifted = self.shift_rows(rows);
+        if shifted.is_empty() {
+            return ProjectionReads::Complete;
+        }
+        self.leaf.projection_reads(&shifted, buffers, out)
     }
 
     fn decode(
