@@ -412,6 +412,7 @@ fn effective_pending_bytes_throttles_overlap_but_never_demand_or_pioneer() {
     ));
 
     // 3. FirstReady (Pioneer) still progresses when waiting only on metadata/load.
+    occupied.pending_expansions = 1;
     occupied.pending_metadata_loads = 1;
     occupied.tasks.pending_count = 1;
     occupied.tasks.ready_count = 0;
