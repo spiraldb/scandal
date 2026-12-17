@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
-use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::{BoolArray, ConstantArray};
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, FieldName, Nullability, PType, StructFields};
 use vortex_array::scalar::Scalar;
-use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexResult, vortex_bail};
 
@@ -308,8 +308,7 @@ impl SchemaEvolution {
         if parent_validity.iter().all(|&v| v) {
             return Ok(nullable_base);
         }
-        let mask = vortex_array::mask::Mask::from_iter(parent_validity.iter().copied());
-        vortex_array::builtins::ArrayBuiltins::mask(&nullable_base, &mask)
+        nullable_base.mask(BoolArray::from_iter(parent_validity.iter().copied()).into_array())
     }
 }
 
