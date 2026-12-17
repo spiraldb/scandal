@@ -379,8 +379,10 @@ fn tiny_remote_estimates_cannot_exhaust_the_normal_task_window() {
 
 #[test]
 fn effective_pending_bytes_throttles_overlap_but_never_demand_or_pioneer() {
-    let mut scheduler = WorkerScheduler::default();
-    scheduler.saw_payload = true;
+    let mut scheduler = WorkerScheduler {
+        saw_payload: true,
+        ..Default::default()
+    };
 
     // 1. Idle pipeline always admits Demand even when max_decoded_lookahead_bytes is 0.
     let idle = PipelineOccupancy::default();

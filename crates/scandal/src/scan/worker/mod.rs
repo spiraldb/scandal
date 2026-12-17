@@ -1573,7 +1573,7 @@ impl ScanWorker {
                 DecodedOutput::AcrossSegments(arr, rows) => {
                     self.registration
                         .shared_scan
-                        .observe_expansion_ratio(arr.nbytes() as u64, result.storage_bytes_read);
+                        .observe_expansion_ratio(arr.nbytes(), result.storage_bytes_read);
                     let ob = self
                         .registration
                         .output
