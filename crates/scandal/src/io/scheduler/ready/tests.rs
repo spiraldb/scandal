@@ -199,8 +199,8 @@ fn interactive_priority_dispatches_ahead_of_background_and_upgrades() {
 
 #[test]
 fn adaptive_concurrency_observe_throttle_reduces_limit() {
-    let scheduler =
-        IoScheduler::new(crate::io::IoLimits::new(0, 16), None).with_adaptive_concurrency(2);
+    let scheduler = crate::io::IoScheduler::new(crate::io::IoLimits::new(0, 16), None)
+        .with_adaptive_concurrency(2);
     assert_eq!(scheduler.effective_concurrency(), 8);
     scheduler.observe_throttle_ns(ObjectId(1), 100_000_000);
     assert_eq!(scheduler.effective_concurrency(), 4);

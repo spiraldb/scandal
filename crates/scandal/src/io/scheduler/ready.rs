@@ -23,7 +23,7 @@ type StripeRank = (Pass, QueryPriority, u64, StripeKey, NonZeroU64);
 const PREFIX: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Eligibility {
+pub(super) enum Eligibility {
     Parked,
     Ordinary,
     Pioneer,
