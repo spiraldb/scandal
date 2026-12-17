@@ -1,6 +1,6 @@
 //! Fused filter-during-decode over PLAIN-encoded primitive Parquet pages.
 
-use super::decompress::{PageRangePlanner, PageStream, SparseChunkReader};
+use super::decompress::{FastPageDecompressor, PageRangePlanner, PageStream, SparseChunkReader};
 use super::hybrid_codes::{DefLevelSplitter, PageValidity};
 use bytes::Bytes;
 use parquet::basic::{Encoding, Type as PhysicalType};
