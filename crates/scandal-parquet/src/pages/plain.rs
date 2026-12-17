@@ -670,7 +670,7 @@ impl PlainDecoder {
     }
 
     /// Appends strictly increasing page-local positions from a required PLAIN page.
-    /// Validate the entire selected span, including gaps. Only lengths matter before it.
+    /// Validates UTF-8 only on selected values; gaps only advance lengths.
     pub(super) fn append_selected_views(
         buffer: &[u8],
         mut indices: impl Iterator<Item = usize>,
