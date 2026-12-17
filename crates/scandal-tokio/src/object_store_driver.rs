@@ -402,7 +402,7 @@ impl ObjectStoreDriver {
 
         if self
             .hedges_in_flight
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < policy.max_hedges_in_flight).then_some(n + 1)
             })
             .is_err()
