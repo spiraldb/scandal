@@ -45,7 +45,7 @@ impl ScanWorker {
             hint_payload,
             hint_codes,
         };
-        if matches!(execution.morsel.plan.as_ref(), Plan::Leaf(leaf) if leaf.has_fixed_inputs()) {
+        if has_only_fixed_input_leaves(execution.morsel.plan.as_ref()) {
             let offers = admission.collect(&execution, &self.compute_snapshot(), speculate_lists);
             return self.admit_filter(execution, buffers, admission, offers);
         }
@@ -355,5 +355,19 @@ impl ScanWorker {
             }
             false
         }
+    }
+}
+
+fn has_only_fixed_input_leaves(plan: &Plan) -> bool {
+    match plan {
+        Plan::Leaf(leaf) => leaf.has_fixed_inputs(),
+        Plan::Struct { fields, .. } => fields.dtype().as_struct_fields_opt().is_some_and(|sf| {
+            (0..sf.nfields()).all(|i| {
+                fields
+                    .resident_field_plan(crate::plan::FieldOrdinal(i))
+                    .is_some_and(|p| has_only_fixed_input_leaves(&p))
+            })
+        }),
+        _ => false,
     }
 }

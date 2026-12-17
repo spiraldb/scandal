@@ -177,7 +177,7 @@ impl SegmentPools {
             MemoryPlacement::Host => self.host.release(bytes, is_resident),
             MemoryPlacement::Device(dev) => {
                 if let Some(device) = self.device_pools.read().get(&dev) {
-                    device.pool.release(bytes, is_resident, None);
+                    device.pool.release(bytes, is_resident, None, false);
                 }
             }
         }

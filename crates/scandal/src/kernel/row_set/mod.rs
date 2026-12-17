@@ -1347,6 +1347,7 @@ impl RowSet {
 
         let mut out_runs: Vec<Range<u64>> = Vec::new();
         let mut can_pack = None;
+        let mut bitmaps = rb.bitmaps().peekable();
         for run in runs {
             if run.start >= run.end {
                 continue;
@@ -1354,10 +1355,14 @@ impl RowSet {
             let last_incl = run.end - 1;
             let start_hi = u32::try_from(run.start >> 32).unwrap_or(u32::MAX);
             let end_hi = u32::try_from(last_incl >> 32).unwrap_or(u32::MAX);
-            for (hi32, bm) in rb.bitmaps() {
+            while let Some(&(hi32, _)) = bitmaps.peek() {
                 if hi32 < start_hi {
-                    continue;
+                    bitmaps.next();
+                } else {
+                    break;
                 }
+            }
+            while let Some(&(hi32, bm)) = bitmaps.peek() {
                 if hi32 > end_hi {
                     break;
                 }
@@ -1399,6 +1404,11 @@ impl RowSet {
                         }
                         return Self::bounded_roaring(runs_rb & rb);
                     }
+                }
+                if hi32 < end_hi {
+                    bitmaps.next();
+                } else {
+                    break;
                 }
             }
         }
@@ -1651,6 +1661,7 @@ impl RowSet {
         // per-element `rb.iter()` or materializing a multi-million-row `RoaringTreemap`!
         let mut out: Vec<Range<u64>> = Vec::with_capacity(runs.len() + 16);
         let mut can_pack = None;
+        let mut bitmaps = rb.bitmaps().peekable();
         for run in runs {
             if run.start >= run.end {
                 continue;
@@ -1661,10 +1672,14 @@ impl RowSet {
             let mut cur = run.start;
             let mut fragmented = false;
 
-            'parts: for (hi32, bm) in rb.bitmaps() {
+            while let Some(&(hi32, _)) = bitmaps.peek() {
                 if hi32 < start_hi {
-                    continue;
+                    bitmaps.next();
+                } else {
+                    break;
                 }
+            }
+            'parts: while let Some(&(hi32, bm)) = bitmaps.peek() {
                 if hi32 > end_hi || cur >= run.end {
                     break;
                 }
@@ -1705,6 +1720,11 @@ impl RowSet {
                     if cur >= run.end {
                         break 'parts;
                     }
+                }
+                if hi32 < end_hi {
+                    bitmaps.next();
+                } else {
+                    break;
                 }
             }
 

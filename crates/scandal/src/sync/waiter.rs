@@ -27,6 +27,7 @@ use super::CallbackPanicGuard;
 #[derive(Default)]
 struct WakerSlot {
     generation: u64,
+    observed_epoch: u64,
     waker: Option<Waker>,
     older: Option<usize>,
     newer: Option<usize>,
@@ -43,7 +44,7 @@ struct WakerSlab {
 }
 
 impl WakerSlab {
-    fn insert_unique(&mut self, waker: Waker) -> (usize, u64) {
+    fn insert_unique(&mut self, waker: Waker, observed_epoch: u64) -> (usize, u64) {
         let idx = self.free.pop().unwrap_or_else(|| {
             self.slots.push(WakerSlot::default());
             self.slots.len() - 1
@@ -56,6 +57,7 @@ impl WakerSlab {
         let slot = &mut self.slots[idx];
         slot.older = older;
         slot.newer = None;
+        slot.observed_epoch = observed_epoch;
         slot.waker = Some(waker);
         slot.generation = slot.generation.wrapping_add(1);
         (idx, slot.generation)
@@ -88,6 +90,19 @@ impl WakerSlab {
     fn pop_one(&mut self) -> Option<Waker> {
         let idx = self.newest?;
         self.remove(idx, self.slots[idx].generation)
+    }
+
+    fn pop_one_before(&mut self, prev_epoch: u64) -> Option<Waker> {
+        let mut cur = self.newest;
+        while let Some(idx) = cur {
+            let slot = &self.slots[idx];
+            if prev_epoch.wrapping_sub(slot.observed_epoch) < (u64::MAX / 2) {
+                let generation = slot.generation;
+                return self.remove(idx, generation);
+            }
+            cur = slot.older;
+        }
+        None
     }
 }
 
@@ -218,20 +233,20 @@ impl WaitQueue {
     /// callback panics it may never schedule its task. Wake the remaining
     /// snapshot before propagating the panic, without retrying indefinitely.
     pub fn notify_one(&self) -> u64 {
-        // Select from registrations preceding this epoch. A new registration
-        // must not consume a notification owed to a previously parked task.
-        let (one, next_epoch) = {
+        let prev = self.inner.epoch.fetch_add(1, Ordering::AcqRel);
+        let next_epoch = prev.wrapping_add(1);
+        fence(Ordering::SeqCst);
+        if self.inner.waiters_len.load(Ordering::Acquire) == 0 {
+            return next_epoch;
+        }
+
+        let one = {
             let mut guard = self.inner.lock_wakers();
-            let next = self
-                .inner
-                .epoch
-                .fetch_add(1, Ordering::AcqRel)
-                .wrapping_add(1);
-            let popped = guard.pop_one();
+            let popped = guard.pop_one_before(prev);
             self.inner
                 .waiters_len
                 .store(guard.live_len, Ordering::Release);
-            (popped, next)
+            popped
         };
         if let Some(waker) = one {
             let _callbacks = CallbackPanicGuard::enter();
@@ -360,7 +375,7 @@ impl Waiter {
         }
 
         let mut guard = queue.lock_wakers();
-        let (slot_idx, generation) = guard.insert_unique(waker);
+        let (slot_idx, generation) = guard.insert_unique(waker, self.observed_epoch);
         queue.waiters_len.store(guard.live_len, Ordering::Release);
 
         fence(Ordering::SeqCst);
