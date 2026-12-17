@@ -2,6 +2,7 @@
 //! [`IcebergDataFile`]: an Iceberg data file as a [`scandal::plan::LazyNode`].
 
 pub mod data_file;
+pub mod metadata;
 pub mod pos_delete;
 pub mod puffin_dv;
 pub mod snapshot;

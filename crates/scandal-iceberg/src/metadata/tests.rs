@@ -1,0 +1,125 @@
+use super::*;
+use apache_avro::{Schema as AvroSchema, Writer, types::Value as AvroValue};
+use flate2::{Compression, write::GzEncoder};
+use serde_json::json;
+use std::io::Write;
+
+const TABLE: &[u8] = br#"{
+    "format-version":3,"table-uuid":"12345678-1234-1234-1234-123456789abc","next-row-id":100,
+    "schemas":[{"schema-id":0,"fields":[]},{"schema-id":1,"fields":[
+        {"id":8,"name":"n","type":"long","required":true,"initial-default":13}]}],
+    "current-schema-id":1,"current-snapshot-id":10,
+    "refs":{"old":{"type":"tag","snapshot-id":10},"dev":{"type":"branch","snapshot-id":10}},
+    "snapshots":[{"snapshot-id":10,"manifest-list":"list","schema-id":0,"sequence-number":3,
+        "first-row-id":80,"added-rows":20}]
+}"#;
+
+#[test]
+fn gzip_and_reference_schema_evolution() -> Result<(), Box<dyn std::error::Error>> {
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+    gzip.write_all(TABLE)?;
+    let table = TableMetadata::parse(&gzip.finish()?)?;
+    for selector in [SnapshotSelector::Current, SnapshotSelector::Ref("dev")] {
+        assert_eq!(
+            table.select(selector)?.schema.fields[0].initial_default,
+            Some(json!(13))
+        );
+    }
+    for selector in [SnapshotSelector::Id(10), SnapshotSelector::Ref("old")] {
+        assert_eq!(table.select(selector)?.schema.schema_id, 0);
+    }
+    assert!(table.select(SnapshotSelector::Ref("other")).is_err());
+    assert!(table.select(SnapshotSelector::Id(9)).is_err());
+    Ok(())
+}
+
+const LIST: &str = r#"{"type":"record","name":"manifest_file","fields":[
+    {"name":"manifest_path","type":"string"},{"name":"manifest_length","type":"long"},
+    {"name":"partition_spec_id","type":"int"},{"name":"content","type":"int"},
+    {"name":"sequence_number","type":"long"},{"name":"added_snapshot_id","type":"long"},
+    {"name":"first_row_id","type":["null","long"]}]}"#;
+
+const MANIFEST: &str = r#"{"type":"record","name":"manifest_entry","fields":[
+    {"name":"status","type":"int"},
+    {"name":"data_file","type":{"type":"record","name":"file","fields":[
+        {"name":"content","type":"int"},{"name":"file_format","type":"string"},
+        {"name":"file_path","type":"string"},{"name":"record_count","type":"long"},
+        {"name":"file_size_in_bytes","type":"long"},{"name":"first_row_id","type":["null","long"]},
+        {"name":"referenced_data_file","type":["null","string"]},
+        {"name":"content_offset","type":["null","long"]},{"name":"content_size_in_bytes","type":["null","long"]},
+        {"name":"lower_bounds","type":["null",{"type":"array","items":{"type":"record","name":"bound",
+            "fields":[{"name":"key","type":"int"},{"name":"value","type":"bytes"}]}}]}
+    ]}}
+]}"#;
+
+fn avro(schema: &str, rows: Vec<Value>) -> Result<Vec<u8>, apache_avro::Error> {
+    let schema = AvroSchema::parse_str(schema)?;
+    let mut writer = Writer::new(&schema, Vec::new())?;
+    for row in rows {
+        writer.append_value(AvroValue::try_from(row)?.resolve(&schema)?)?;
+    }
+    writer.into_inner()
+}
+
+fn entry(path: &str, status: i32, first: Option<i64>) -> Value {
+    json!({"status":status,"data_file":{"content":0,"file_format":"PARQUET",
+        "file_path":path,"record_count":4,"file_size_in_bytes":100,"first_row_id":first,
+        "referenced_data_file":null,"content_offset":null,"content_size_in_bytes":null,
+        "lower_bounds":[{"key":8,"value":"ABCD"}]}})
+}
+
+#[test]
+fn unordered_manifests_lineage_metrics_and_deletes() -> Result<(), Box<dyn std::error::Error>> {
+    let data = avro(
+        MANIFEST,
+        vec![
+            entry("a", 1, None),
+            entry("gone", 2, None),
+            entry("explicit", 1, Some(12)),
+            entry("b", 1, None),
+        ],
+    )?;
+    let deletes = avro(
+        MANIFEST,
+        vec![json!({"status":1,"data_file":{
+        "content":1,"file_format":"PUFFIN","file_path":"dv","record_count":2,
+        "file_size_in_bytes":120,"first_row_id":null,"referenced_data_file":"b",
+        "content_offset":4,"content_size_in_bytes":50,"lower_bounds":null}})],
+    )?;
+    let list = avro(
+        LIST,
+        vec![
+            json!({"manifest_path":"d","manifest_length":data.len(),"partition_spec_id":0,
+            "content":0,"sequence_number":3,"added_snapshot_id":10,"first_row_id":80}),
+            json!({"manifest_path":"p","manifest_length":deletes.len(),"partition_spec_id":0,
+            "content":1,"sequence_number":3,"added_snapshot_id":10,"first_row_id":null}),
+        ],
+    )?;
+    let mut snapshot = TableMetadata::parse(TABLE)?.select(SnapshotSelector::Current)?;
+    let manifests = snapshot.manifests(&list)?;
+    assert!(manifests[0].decode(&data[1..]).is_err());
+    let data = manifests[0].decode(&data)?;
+    let deletes = manifests[1].decode(&deletes)?;
+    assert!(ResolvedSnapshot::resolve(snapshot.clone(), vec![data.clone()]).is_err());
+    let resolved =
+        ResolvedSnapshot::resolve(snapshot.clone(), vec![deletes.clone(), data.clone()])?;
+    assert_eq!(resolved.files.len(), 3);
+    assert_eq!(resolved.files[0].lower_bounds[&8], b"ABCD");
+    assert_eq!(resolved.files[1].first_row_id, Some(12));
+    assert_eq!(resolved.files[2].first_row_id, Some(84));
+    assert_eq!(resolved.files[2].sequence_number, 3);
+    assert_eq!(resolved.files[2].dv.as_ref().map(|dv| dv.offset), Some(4));
+    for mutation in 0..5 {
+        let mut bad = deletes.clone();
+        let entry = &mut bad.entries[0];
+        match mutation {
+            0 => entry.data_file.content = 2,
+            1 => entry.data_file.content_offset = Some(i64::MAX),
+            2 => entry.sequence_number = Some(2),
+            3 => entry.data_file.referenced_data_file = Some("missing".into()),
+            _ => bad.entries.push(bad.entries[0].clone()),
+        }
+        assert!(ResolvedSnapshot::resolve(snapshot.clone(), vec![data.clone(), bad]).is_err());
+    }
+    Ok(())
+}

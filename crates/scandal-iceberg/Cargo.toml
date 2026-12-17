@@ -6,6 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+apache-avro = { version = "0.22", features = ["snappy", "zstandard"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_bytes = "0.11"
+flate2 = "1"
 crc32fast = "1"
 scandal = { workspace = true }
 roaring.workspace = true
