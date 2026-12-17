@@ -56,17 +56,6 @@ impl fmt::Debug for ScanKvCache {
     }
 }
 
-struct TransientFlightGuard<'a> {
-    flights: &'a FlightTable<CacheKey, Option<ByteBuffer>>,
-    key: CacheKey,
-}
-
-impl Drop for TransientFlightGuard<'_> {
-    fn drop(&mut self) {
-        let _ = self.flights.remove(&self.key);
-    }
-}
-
 impl ScanKvCache {
     /// Returns `true` when the underlying [`KvCache`] backend is purely in-memory.
     #[must_use]
@@ -203,19 +192,15 @@ impl ScanKvCache {
         // we immediately remove the slot from `self.flights` so `FlightTable` never retains entries
         // permanently past the in-flight window. Followers holding `Arc<FlightSlot>` still read
         // `FlightState::Ready` from their existing slot handle without losing the result!
-        let _cleanup = TransientFlightGuard {
-            flights: &self.flights,
-            key,
-        };
         match self.backend.get(key).await {
             Ok(opt_buf) => {
-                leader.complete(Ok(opt_buf.clone()));
+                leader.complete_transient(Ok(opt_buf.clone()));
                 opt_buf
             }
             Err(err) => {
                 self.stats.errors.fetch_add(1, Ordering::Relaxed);
                 let shared_err = Arc::new(vortex_err!("KvCache::get failed: {err}"));
-                leader.complete(Err(shared_err));
+                leader.complete_transient(Err(shared_err));
                 None
             }
         }

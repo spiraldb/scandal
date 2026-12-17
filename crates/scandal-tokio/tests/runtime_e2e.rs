@@ -936,14 +936,14 @@ mod runtime_suite {
         if paused {
             first.pause();
         }
-        first_ack.complete(rt.io_router().execute_read_sync(first_read).unwrap());
+        first_ack.complete(rt.io_router().execute_read_sync(&first_read).unwrap());
         let retry = Arc::new(Retry(Arc::clone(io), AtomicUsize::new(0)));
         let reg = rt
             .budget()
             .waiter()
             .register_scoped(Waker::from(retry.clone()))
             .unwrap();
-        ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+        ack.complete(rt.io_router().execute_read_sync(&read).unwrap());
         assert_eq!(retry.1.load(Ordering::SeqCst), 1);
         drop(reg);
         let ScanWorkerProgress::Batch(a) = first.step_inline()? else {
@@ -1003,7 +1003,7 @@ mod runtime_suite {
             assert_eq!(reads.len(), 2);
             for (read, ack) in reads {
                 assert_eq!(read.read.len(), CAP / 2);
-                ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+                ack.complete(rt.io_router().execute_read_sync(&read).unwrap());
             }
             let ScanWorkerProgress::Batch(first) = owner.step_inline()? else {
                 panic!("missing first batch")
@@ -1025,7 +1025,7 @@ mod runtime_suite {
                 .next()
                 .expect("idle slab must be reclaimable");
             assert_eq!(read.object, peer);
-            ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+            ack.complete(rt.io_router().execute_read_sync(&read).unwrap());
             assert!(matches!(other.poll(), ReadBatchStep::Ready(Ok(_))));
             assert_eq!(accountant.reserved_bytes(), 0);
             assert!(!io.has_pending_io());
@@ -1048,7 +1048,7 @@ mod runtime_suite {
                 .expect("claim must restore one missing range");
             assert_eq!(read.object, obj);
             assert_eq!(read.read, ByteRead::range(16384, 16384));
-            ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+            ack.complete(rt.io_router().execute_read_sync(&read).unwrap());
             let ScanWorkerProgress::Batch(last) = owner.step_inline()? else {
                 panic!("lost continuation")
             };
@@ -1091,11 +1091,11 @@ mod runtime_suite {
                     let mut peer = scan.worker();
                     if explicit {
                         owner.pause();
-                        ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+                        ack.complete(rt.io_router().execute_read_sync(&read).unwrap());
                         assert_eq!(accountant.reserved_bytes(), if metered { CAP } else { 0 });
                     } else {
                         let wait = plan_until_blocked(&mut peer)?;
-                        ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+                        ack.complete(rt.io_router().execute_read_sync(&read).unwrap());
                         assert!(wait.has_advanced(), "notified owner left peer asleep");
                     }
                     let consumer = if resume_owner { &mut owner } else { &mut peer };
@@ -1111,7 +1111,7 @@ mod runtime_suite {
                         .next()
                         .expect("peer must drive the next slot");
                     assert_eq!(read.read, ByteRead::range(CAP as u64, CAP as u32));
-                    ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+                    ack.complete(rt.io_router().execute_read_sync(&read).unwrap());
                     let ScanWorkerProgress::Batch(batch) = peer.step_inline()? else {
                         panic!("peer lost the second input")
                     };
@@ -1330,7 +1330,7 @@ mod runtime_suite {
     }
 
     impl FaultyBlock {
-        fn read(&self, request: PhysicalRead) -> SharedVortexResult<PhysicalReadResult> {
+        fn read(&self, request: &PhysicalRead) -> SharedVortexResult<PhysicalReadResult> {
             let (len, size) = if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
                 assert_eq!(request.read.len(), 8);
                 self.first
@@ -1355,7 +1355,7 @@ mod runtime_suite {
         }
         fn execute_read_sync(
             &self,
-            request: PhysicalRead,
+            request: &PhysicalRead,
         ) -> Option<SharedVortexResult<PhysicalReadResult>> {
             self.synchronous.then(|| self.read(request))
         }
@@ -1363,7 +1363,7 @@ mod runtime_suite {
             &'a self,
             request: PhysicalRead,
         ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>> {
-            Box::pin(async move { self.read(request) })
+            Box::pin(async move { self.read(&request) })
         }
         fn drive_sync(&self, _: &IoScheduler, _: usize) -> vortex_error::VortexResult<usize> {
             Ok(0)
@@ -1399,7 +1399,7 @@ mod runtime_suite {
                     let (read, ack) = io.issue_reads(None, 1).next().unwrap();
                     assert_eq!(read.read.len(), 8);
                     let result = if synchronous {
-                        rt.io_router().execute_read_sync(read).unwrap()
+                        rt.io_router().execute_read_sync(&read).unwrap()
                     } else {
                         rt.io_router().execute_read(read).await
                     };
@@ -1464,7 +1464,7 @@ mod runtime_suite {
                                 scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
                             let (read, ack) = io.issue_reads(None, 1).next().unwrap();
                             let result = if synchronous {
-                                rt.io_router().execute_read_sync(read).unwrap()
+                                rt.io_router().execute_read_sync(&read).unwrap()
                             } else {
                                 rt.io_router()
                                     .execute_read_with_scheduler(read, Some(io))
@@ -1740,7 +1740,7 @@ mod runtime_suite {
                     .issue_reads(None, 1)
                     .next()
                     .expect("discarded input still pinned");
-                ack.complete(self.0.io_router().execute_read_sync(read).unwrap());
+                ack.complete(self.0.io_router().execute_read_sync(&read).unwrap());
             }
         }
         const CAP: usize = 16384;
@@ -1778,7 +1778,7 @@ mod runtime_suite {
                 b.add_fetch(ReadTarget::new(obj, read.read));
                 held_scope.submit_batch(&mut held_scope.session(), b, FetchPriority::Normal)
             });
-            ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+            ack.complete(rt.io_router().execute_read_sync(&read).unwrap());
             let ScanWorkerProgress::Compute(work) = worker.step()? else {
                 panic!("expected decode")
             };
@@ -1922,7 +1922,7 @@ mod runtime_suite {
             let io = rt.scheduler();
             assert!(matches!(worker.step()?, ScanWorkerProgress::Blocked(_)));
             let (read, ack) = io.issue_reads(None, 1).next().unwrap();
-            ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+            ack.complete(rt.io_router().execute_read_sync(&read).unwrap());
             let mut ctx = scan.session().create_execution_ctx();
             match mode {
                 0 => assert!(matches!(worker.step_inline()?, ScanWorkerProgress::Yield)),
@@ -1961,7 +1961,7 @@ mod runtime_suite {
                 .issue_reads(None, 1)
                 .next()
                 .expect("partial released its input");
-            ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+            ack.complete(rt.io_router().execute_read_sync(&read).unwrap());
             assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))));
             assert_eq!(accountant.reserved_bytes(), 0);
         }
@@ -2025,7 +2025,7 @@ mod runtime_suite {
                 0
             };
             assert_ne!(read.read, ByteRead::range(start as u64, CAP as u32));
-            ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+            ack.complete(rt.io_router().execute_read_sync(&read).unwrap());
             let ScanWorkerProgress::Blocked(later_wait) = later.step()? else {
                 panic!("expected ordered wait")
             };
@@ -2057,7 +2057,7 @@ mod runtime_suite {
                     break;
                 }
                 if let Some((read, ack)) = io.issue_reads(None, 1).next() {
-                    ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+                    ack.complete(rt.io_router().execute_read_sync(&read).unwrap());
                 }
             }
             assert_eq!(
@@ -2382,7 +2382,7 @@ mod runtime_suite {
             assert!(
                 runtime
                     .io_router()
-                    .execute_read_sync(sync_probe_pr)
+                    .execute_read_sync(&sync_probe_pr)
                     .is_none()
             );
             assert_eq!(runtime.block_cache_misses(), 0);
@@ -2786,17 +2786,53 @@ mod runtime_suite {
         Err(vortex_err!("filtered scan failed to finish"))
     }
 
+    #[test]
+    fn ready_batches_share_a_bounded_turn() -> VortexResult<()> {
+        let runtime = ScanRuntime::new(4 * 1024 * 1024);
+        let plan = resident_morsels(40, 128);
+        let request = ScanRequest::new(None, Emit::project_all(plan.dtype()));
+        let scan = Arc::new(runtime.open_scan(plan, request, ScanOrder::Unordered)?);
+        let mut stream = scandal_tokio::ScanArrayStream::try_new(scan, runtime.pump().clone())?
+            .with_yield_next(false)
+            .with_yield_interval(Duration::MAX)
+            .with_target_batch_rows(256);
+        let wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(wakes.clone());
+        let mut batches = 0;
+        loop {
+            match Pin::new(&mut stream).poll_next(&mut Context::from_waker(&waker)) {
+                Poll::Ready(Some(batch)) => {
+                    assert_eq!(batch?.len(), 256);
+                    batches += 1;
+                }
+                Poll::Ready(None) => break,
+                Poll::Pending => {
+                    assert_eq!(batches % 8, 0);
+                    assert_eq!(wakes.0.load(Ordering::SeqCst), batches / 8);
+                }
+            }
+        }
+        assert_eq!(batches, 20);
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
     /// A resident partition can compute without ever waiting for I/O.
     /// `PartitionStream` must still yield to the executor (wake itself, return `Pending`) on its
     /// first poll and at each turn boundary, or a sibling task parked in
     /// the same Tokio thread's unstealable LIFO slot would not start until this partition had
     /// scanned everything.
     #[test]
-    fn partition_stream_yields_before_first_batch_and_after_every_batch() -> VortexResult<()> {
+    fn zero_interval_yields_before_first_and_after_each_coalesced_batch() -> VortexResult<()> {
         const MORSELS: usize = 16;
         const ROWS_PER_MORSEL: u64 = 1_024;
         let total_rows = MORSELS * (ROWS_PER_MORSEL as usize);
-        for (accounted, target) in [(false, None), (true, None), (true, Some(1))] {
+        for (accounted, target) in [
+            (false, None),
+            (false, Some(1)),
+            (true, None),
+            (true, Some(1)),
+        ] {
             let mut runtime = ScanRuntime::builder().with_memory_budget_bytes(4 * 1024 * 1024);
             if accounted {
                 runtime = runtime.with_accountant(StrictHostAccountant::new(4 * 1024 * 1024));
@@ -2811,9 +2847,7 @@ mod runtime_suite {
                 scandal_tokio::ScanArrayStream::try_new(scan, Arc::clone(runtime.pump()))?
                     .with_yield_next(true);
 
-            if accounted {
-                stream = stream.with_yield_interval(Duration::ZERO);
-            }
+            stream = stream.with_yield_interval(Duration::ZERO);
             if let Some(size) = target {
                 stream = stream.with_target_batch_rows(size);
             }
@@ -2850,9 +2884,8 @@ mod runtime_suite {
             }
             rows.sort_unstable();
             assert!(rows.into_iter().eq(1..=total_rows as i64));
-            // Short turns publish each decode even below the coalescing target.
-            if accounted && target.is_none() {
-                assert!((2..MORSELS).contains(&batches));
+            if target.is_none() {
+                assert_eq!(batches, 2);
             } else {
                 assert_eq!(batches, MORSELS);
             }

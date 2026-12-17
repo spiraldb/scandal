@@ -180,7 +180,7 @@ impl Fixture {
             for (read, ack) in wave {
                 let id = read.id;
                 let result = driver
-                    .execute_read_sync(read)
+                    .execute_read_sync(&read)
                     .ok_or_else(|| vortex_err!("missing object"))?;
                 ack.complete(result);
                 #[cfg(feature = "page-trace")]

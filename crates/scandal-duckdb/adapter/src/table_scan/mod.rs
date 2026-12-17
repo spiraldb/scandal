@@ -333,59 +333,61 @@ pub(crate) fn table_scan_scan(
         return Ok(ReaderScan::Finished);
     };
     if !global.global.aggregates.is_empty() {
-        return match global.scan.next_array(worker, waiting) {
-            Polled::Ready(Some(res)) => {
-                drop(res?);
-                Ok(ReaderScan::HaveMoreOutput)
-            }
-            Polled::Blocked(wait) => Ok(ReaderScan::Blocked(wait)),
-            Polled::Ready(None) => {
-                // Publish the partial before surrendering membership. Any
-                // worker observing a drained scan now sees every contribution.
-                let merged = worker.take_accumulators().and_then(|mut partial| {
-                    let mut agg = global.global.aggregate_state.lock();
-                    if let Some(combined) = agg.v3_accumulators.as_mut() {
-                        combined.merge_from(&mut partial)?;
+        loop {
+            match global.scan.next_array(worker, waiting) {
+                Polled::Ready(Some(res)) => {
+                    drop(res?);
+                }
+                Polled::Blocked(wait) => return Ok(ReaderScan::Blocked(wait)),
+                Polled::Ready(None) => {
+                    // Publish the partial before surrendering membership. Any
+                    // worker observing a drained scan now sees every contribution.
+                    let merged = worker.take_accumulators().and_then(|mut partial| {
+                        let mut agg = global.global.aggregate_state.lock();
+                        if let Some(combined) = agg.v3_accumulators.as_mut() {
+                            combined.merge_from(&mut partial)?;
+                        }
+                        Ok(())
+                    });
+                    if let Err(err) = merged {
+                        global.scan.cancel();
+                        return Err(err);
                     }
-                    Ok(())
-                });
-                if let Err(err) = merged {
-                    global.scan.cancel();
-                    return Err(err);
-                }
-                local.worker = None;
-                if let Some(cleanup) = global.cleanup {
-                    cleanup();
-                }
-                if global.scan.is_drained()? && finalize_scan(&global.global, chunk)? {
-                    Ok(ReaderScan::HaveMoreOutput)
-                } else {
-                    Ok(ReaderScan::Finished)
+                    local.worker = None;
+                    if let Some(cleanup) = global.cleanup {
+                        cleanup();
+                    }
+                    return Ok(
+                        if global.scan.is_drained()? && finalize_scan(&global.global, chunk)? {
+                            ReaderScan::HaveMoreOutput
+                        } else {
+                            ReaderScan::Finished
+                        },
+                    );
                 }
             }
-        };
+        }
     }
 
     if local.exporter.is_none() {
-        if local.cache.len() > MAX_CACHED_CONVERSIONS {
-            local.cache.clear();
-        }
-        let array = match global.scan.next_array(worker, waiting) {
-            Polled::Ready(None) => {
-                local.worker = None;
-                if let Some(cleanup) = global.cleanup {
-                    cleanup();
+        local.cache.trim(MAX_CACHED_CONVERSIONS);
+        let array = loop {
+            match global.scan.next_array(worker, waiting) {
+                Polled::Ready(None) => {
+                    local.worker = None;
+                    if let Some(cleanup) = global.cleanup {
+                        cleanup();
+                    }
+                    return Ok(ReaderScan::Finished);
                 }
-                return Ok(ReaderScan::Finished);
-            }
-            Polled::Ready(Some(res)) => {
-                let array = res?;
-                if array.is_empty() {
-                    return Ok(ReaderScan::HaveMoreOutput);
+                Polled::Ready(Some(res)) => {
+                    let array = res?;
+                    if !array.is_empty() {
+                        break array;
+                    }
                 }
-                array
+                Polled::Blocked(wait) => return Ok(ReaderScan::Blocked(wait)),
             }
-            Polled::Blocked(wait) => return Ok(ReaderScan::Blocked(wait)),
         };
         let mut ctx = local
             .ctx
@@ -396,8 +398,10 @@ pub(crate) fn table_scan_scan(
     }
 
     let exporter = local.exporter.as_mut().vortex_expect("no exporter");
-    let has_more_data = exporter.export(chunk, global.global.file_row_number_column_pos)?;
-    if !has_more_data && let Some(exporter) = local.exporter.take() {
+    exporter.export(chunk, global.global.file_row_number_column_pos)?;
+    if exporter.is_exhausted()
+        && let Some(exporter) = local.exporter.take()
+    {
         local.ctx = Some(exporter.into_ctx());
     }
     Ok(ReaderScan::HaveMoreOutput)

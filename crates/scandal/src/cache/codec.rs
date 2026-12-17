@@ -123,10 +123,11 @@ pub fn encode_row_set(rows: &RowSet) -> VortexResult<ByteBuffer> {
         return Ok(buf.freeze());
     }
 
-    if let RowSetRepr::Roaring(tree) = rows.repr() {
-        return encode_roaring(tree);
-    }
-    let runs = rows.to_runs_vec();
+    let runs: std::borrow::Cow<'_, [std::ops::Range<u64>]> = match rows.repr() {
+        RowSetRepr::Roaring(tree) => return encode_roaring(tree),
+        RowSetRepr::Runs(runs) => std::borrow::Cow::Borrowed(runs),
+        _ => std::borrow::Cow::Owned(rows.to_runs_vec()),
+    };
     if runs.is_empty() {
         let mut buf = ByteBufferMut::with_capacity(7);
         write_header(&mut buf, KIND_ROW_SET);
@@ -149,7 +150,7 @@ pub fn encode_row_set(rows: &RowSet) -> VortexResult<ByteBuffer> {
         write_header(&mut buf, KIND_ROW_SET);
         buf.push(ROW_SET_TAG_RUNS);
         buf.extend_from_slice(&count_u32.to_le_bytes());
-        for r in &runs {
+        for r in runs.iter() {
             buf.extend_from_slice(&r.start.to_le_bytes());
             buf.extend_from_slice(&r.end.to_le_bytes());
         }
@@ -157,7 +158,7 @@ pub fn encode_row_set(rows: &RowSet) -> VortexResult<ByteBuffer> {
     }
 
     let mut treemap = RoaringTreemap::new();
-    for r in runs {
+    for r in runs.iter().cloned() {
         treemap.insert_range(r);
     }
     encode_roaring(&treemap)

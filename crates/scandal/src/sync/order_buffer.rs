@@ -5,14 +5,14 @@ use loom::sync::Arc;
 #[cfg(all(loom, feature = "loom"))]
 use loom::sync::Mutex;
 #[cfg(all(loom, feature = "loom"))]
-use loom::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use loom::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(not(all(loom, feature = "loom")))]
 use parking_lot::Mutex;
 #[cfg(not(all(loom, feature = "loom")))]
 use std::sync::Arc;
 #[cfg(not(all(loom, feature = "loom")))]
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -304,6 +304,19 @@ struct OrderBufferInner<T> {
     limit: RowLimit,
     queue: WaitQueue,
     reorder_ceiling_bytes: AtomicUsize,
+    next_delivery_row: AtomicU64,
+    buffered_bytes: AtomicUsize,
+    exhausted: AtomicBool,
+}
+
+impl<T> OrderBufferInner<T> {
+    fn sync_mirrors(&self, state: &OrderBufferState<T>) {
+        self.next_delivery_row
+            .store(state.next_delivery_row, Ordering::Release);
+        self.buffered_bytes
+            .store(state.buffered_bytes, Ordering::Release);
+        self.exhausted.store(state.exhausted, Ordering::Release);
+    }
 }
 
 /// Interval-keyed reorder buffer for `ScanOrder::RowOrdered` (`R2`, `R20`, `S0`).
@@ -361,6 +374,9 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                 limit: row_limit,
                 queue: WaitQueue::new(),
                 reorder_ceiling_bytes: AtomicUsize::new(Self::DEFAULT_REORDER_CEILING_BYTES),
+                next_delivery_row: AtomicU64::new(0),
+                buffered_bytes: AtomicUsize::new(0),
+                exhausted: AtomicBool::new(exhausted),
             }),
         }
     }
@@ -400,7 +416,7 @@ impl<T: ByteWeighted> OrderBuffer<T> {
     /// Returns the current contiguous `next_delivery_row` frontier.
     #[must_use]
     pub fn next_delivery_row(&self) -> u64 {
-        Self::lock_state(&self.inner.state).next_delivery_row
+        self.inner.next_delivery_row.load(Ordering::Acquire)
     }
 
     /// Observe progress before testing admission so a concurrent prefix
@@ -434,14 +450,14 @@ impl<T: ByteWeighted> OrderBuffer<T> {
     /// Returns bytes currently buffered out-of-order inside `OrderBuffer`.
     #[must_use]
     pub fn buffered_bytes(&self) -> usize {
-        Self::lock_state(&self.inner.state).buffered_bytes
+        self.inner.buffered_bytes.load(Ordering::Acquire)
     }
 
     /// Returns `true` if `RowOrdered` delivery has finished (`next_delivery_row >= total_rows`,
     /// `LIMIT` satisfied, or [`Self::cancel`] called).
     #[must_use]
     pub fn is_done(&self) -> bool {
-        Self::lock_state(&self.inner.state).exhausted
+        self.inner.exhausted.load(Ordering::Acquire)
     }
 
     /// Returns `true` if a span starting at `delivery_row_start` may currently be admitted under the
@@ -452,10 +468,9 @@ impl<T: ByteWeighted> OrderBuffer<T> {
     #[must_use]
     pub fn can_admit(&self, delivery_row_start: u64) -> bool {
         let ceiling = self.reorder_ceiling_bytes();
-        let guard = Self::lock_state(&self.inner.state);
-        guard.exhausted
-            || delivery_row_start <= guard.next_delivery_row
-            || guard.buffered_bytes < ceiling
+        self.inner.exhausted.load(Ordering::Acquire)
+            || delivery_row_start <= self.inner.next_delivery_row.load(Ordering::Acquire)
+            || self.inner.buffered_bytes.load(Ordering::Acquire) < ceiling
     }
 
     /// Checks whether a span starting at `delivery_row_start` can be admitted without exceeding
@@ -499,6 +514,7 @@ impl<T: ByteWeighted> OrderBuffer<T> {
             guard.exhausted = true;
             guard.buffered_bytes = 0;
             self.inner.limit.tighten_cutoff(guard.next_delivery_row);
+            self.inner.sync_mirrors(&guard);
             mem::take(&mut guard.ready)
         };
         drop(dropped);
@@ -658,6 +674,7 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                 || guard.buffered_bytes != prev_bytes
                 || (guard.exhausted && !prev_exhausted)
             {
+                self.inner.sync_mirrors(&guard);
                 *wake = true;
             }
             out
@@ -703,16 +720,17 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                 if let OrderedSpan::Empty(empty_range) = &span
                     && empty_range.start <= guard.next_delivery_row
                 {
-                    guard.next_delivery_row = empty_range.end;
-                    while let Some(next_key) = guard.ready.keys().next().copied() {
-                        if next_key > guard.next_delivery_row {
+                    let state = &mut *guard;
+                    state.next_delivery_row = empty_range.end;
+                    while let Some(entry) = state.ready.first_entry() {
+                        if *entry.key() > state.next_delivery_row {
                             break;
                         }
-                        if let Some(OrderedSpan::Empty(chained)) = guard.ready.get(&next_key) {
+                        if let OrderedSpan::Empty(chained) = entry.get() {
                             let end = chained.end;
-                            let _ = guard.ready.remove(&next_key);
-                            if end > guard.next_delivery_row {
-                                guard.next_delivery_row = end;
+                            let _ = entry.remove();
+                            if end > state.next_delivery_row {
+                                state.next_delivery_row = end;
                             }
                         } else {
                             break;
@@ -721,6 +739,7 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                     Self::extend_prefix(&mut guard, &inner.limit);
                     // Even below the byte ceiling an advance can unlock
                     // a expansion permit, a page continuation or a segment.
+                    inner.sync_mirrors(&guard);
                     true
                 } else {
                     let touches_frontier = delivery_row_range.start <= guard.next_delivery_row;
@@ -728,7 +747,9 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                     guard.queue(span);
                     // Opportunistically compute speculative cutoff when queued batches from
                     // next_delivery_row already satisfy remaining_limit.
-                    Self::extend_prefix(&mut guard, &inner.limit) || touches_frontier
+                    let wake = Self::extend_prefix(&mut guard, &inner.limit) || touches_frontier;
+                    inner.sync_mirrors(&guard);
+                    wake
                 }
             }
         };

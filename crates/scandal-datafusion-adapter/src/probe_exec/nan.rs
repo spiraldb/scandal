@@ -9,11 +9,9 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::JoinType;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::joins::{HashJoinExecBuilder, PartitionMode};
-use datafusion::physical_plan::metrics::BaselineMetrics;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{ExecutionPlan, execute_input_stream};
 use datafusion_datasource::memory::MemorySourceConfig;
-use futures::TryStreamExt;
 use scandal::operator::probe::MatchMode;
 
 use super::{PreparedProbe, ProbeBuild, ScandalSortedProbeExec};
@@ -81,7 +79,6 @@ impl ProbeBuild {
         join: &Arc<dyn ExecutionPlan>,
         partition: usize,
         context: Arc<TaskContext>,
-        baseline: BaselineMetrics,
     ) -> DFResult<SendableRecordBatchStream> {
         // The optimizer can repartition the sorted probe independently of its source.
         let count = join.properties().output_partitioning().partition_count();
@@ -96,8 +93,7 @@ impl ProbeBuild {
                 )
             })
             .collect::<DFResult<Vec<_>>>()?;
-        let stream = futures::stream::select_all(streams)
-            .inspect_ok(move |batch| baseline.record_output(batch.num_rows()));
+        let stream = futures::stream::select_all(streams);
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             Arc::clone(&self.output_schema),
             stream,

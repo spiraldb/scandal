@@ -8,6 +8,7 @@
 //! [`RunEndArray::to_dict`] would make the generic dictionary exporter materialize all codes at setup.
 
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use vortex::array::ArrayRef;
 use vortex::array::Canonical;
@@ -29,12 +30,11 @@ use crate::duckdb::VectorRef;
 use crate::exporter::ColumnExporter;
 use crate::exporter::DictionaryParts;
 use crate::exporter::cache::ConversionCache;
-use crate::exporter::cached_values_dict;
 use crate::exporter::canonical;
 
 /// Multi-run export strategy for [`RunEndExporter`].
 enum MultiRunExport {
-    Dictionary(ReusableDict),
+    Dictionary(Arc<ReusableDict>),
     /// DuckDB does not support dictionary-encoded struct vectors, so multi-run struct batches
     /// slice and canonicalize only the requested range.
     CanonicalSlice(ArrayRef),
@@ -72,7 +72,7 @@ pub(crate) fn new_exporter_with_flatten(
     let multi_run = if values.dtype().is_struct() {
         MultiRunExport::CanonicalSlice(array.into_array())
     } else {
-        MultiRunExport::Dictionary(cached_values_dict(values.clone(), cache, ctx)?)
+        MultiRunExport::Dictionary(cache.dictionary(values.clone(), ctx, false)?)
     };
 
     match_each_integer_ptype!(ends.ptype(), |E| {
@@ -137,10 +137,6 @@ impl<E: IntegerPType> DictionaryParts for RunEndExporter<E> {
                 unreachable!("as_dictionary only returns Some for Dictionary multi-run exporters")
             }
         }
-    }
-
-    fn values_key(&self) -> usize {
-        self.values.addr()
     }
 
     fn write_codes(&self, offset: usize, codes: &mut [u32]) -> VortexResult<()> {
@@ -248,6 +244,28 @@ mod tests {
     }
 
     #[test]
+    fn two_null_runs_support_both_dictionary_codes() -> VortexResult<()> {
+        let values = PrimitiveArray::from_option_iter([None::<i32>, None]).into_array();
+        let mut ctx = SESSION.create_execution_ctx();
+        let array = RunEnd::try_new(buffer![2u32, 4].into_array(), values, &mut ctx)?;
+        let exporter =
+            new_array_exporter(array.into_array(), &ConversionCache::default(), &mut ctx)?;
+        let mut values = exporter.as_dictionary().unwrap().values().clone();
+        let mut chunk = DataChunk::new([LogicalType::int32()]);
+        chunk.get_vector_mut(0).reference(values.vector());
+        chunk.set_len(2);
+        assert!(String::try_from(&*chunk)?.contains("FLAT INTEGER: 2 = [ NULL, NULL]"));
+        chunk.reset();
+        exporter.export(0, 4, chunk.get_vector_mut(0), &mut ctx)?;
+        chunk.set_len(4);
+        assert!(
+            String::try_from(&*chunk)?
+                .contains("DICTIONARY INTEGER: 4 = [ NULL, NULL, NULL, NULL]")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_one_chunk_null() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let source = vec![Some(0u32), Some(1), None, Some(3), None];
@@ -323,7 +341,7 @@ mod tests {
             let exporter = new_array_exporter(array.into_array(), &cache, &mut ctx)?;
             let mut chunk = DataChunk::new([LogicalType::int32()]);
             exporter.export(0, 0, chunk.get_vector_mut(0), &mut ctx)?;
-            assert!(cache.dict_cache.is_empty());
+            assert!(!cache.has_dictionaries());
         }
 
         Ok(())

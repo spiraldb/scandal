@@ -447,7 +447,7 @@ impl<'a> ScanRun<'a> {
                     .requests
                     .push(byte_offset..byte_offset + u64::from(len_bytes));
                 let id = read.id;
-                if let Some(result) = driver.execute_read_sync(read) {
+                if let Some(result) = driver.execute_read_sync(&read) {
                     scheduler.complete(id, result);
                 }
             }

@@ -76,6 +76,14 @@ const PER_THREAD_SEGMENT_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 /// Returns `true` when `path` addresses a remote object store or HTTP endpoint (`s3://`, `gs://`,
 /// `http://`, `https://`, `az://`, `abfs://`, etc.) rather than a local filesystem path.
 pub fn is_remote_path(path: &str) -> bool {
+    // Absolute local paths and Windows drive paths cannot have a URI scheme.
+    // Lazy plan bindings may introduce other objects after initial registration,
+    // so classify each issued read even when no remote object was declared at bind.
+    if path.starts_with('/')
+        || (path.as_bytes().get(1) == Some(&b':') && !path.as_bytes()[2..].starts_with(b"//"))
+    {
+        return false;
+    }
     match path.split_once("://") {
         Some((scheme, _)) => !scheme.eq_ignore_ascii_case("file"),
         None => false,

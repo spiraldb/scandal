@@ -17,10 +17,8 @@ use vortex::error::vortex_ensure;
 
 use super::ConversionCache;
 use super::all_invalid;
-use super::new_array_exporter_with_flatten;
 use super::validity;
 use crate::cpp;
-use crate::duckdb::LogicalType;
 use crate::duckdb::Vector;
 use crate::duckdb::VectorRef;
 use crate::exporter::ColumnExporter;
@@ -57,35 +55,7 @@ pub(crate) fn new_exporter(
         return Ok(all_invalid::new_exporter());
     }
 
-    let values_key = elements.addr();
-    // Check if we have a cached vector and extract it if we do.
-    let cached_elements = cache
-        .values_cache
-        .get(&values_key)
-        .map(|entry| Arc::clone(&entry.value().1));
-
-    let shared_elements = match cached_elements {
-        Some(elements) => elements,
-        None => {
-            // We have no cached the vector yet, so create a new DuckDB vector for the elements.
-            let elements_type: LogicalType = elements.dtype().try_into()?;
-            let mut duckdb_elements = Vector::with_capacity(&elements_type, num_elements);
-            let elements_exporter =
-                new_array_exporter_with_flatten(elements.clone(), cache, ctx, true)?;
-
-            if num_elements != 0 {
-                elements_exporter.export(0, num_elements, &mut duckdb_elements, ctx)?;
-            }
-
-            let shared_elements = Arc::new(Mutex::new(duckdb_elements));
-            cache
-                .values_cache
-                .insert(values_key, (elements, Arc::clone(&shared_elements)));
-
-            shared_elements
-        }
-    };
-
+    let shared_elements = cache.list_elements(elements, ctx)?;
     let offsets = offsets.execute::<PrimitiveArray>(ctx)?;
 
     let exporter = match_each_integer_ptype!(offsets.ptype(), |O| {

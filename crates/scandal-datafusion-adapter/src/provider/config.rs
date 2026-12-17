@@ -3,6 +3,8 @@
 use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
+use datafusion::execution::TaskContext;
+use datafusion::execution::memory_pool::MemoryLimit;
 use scandal::ScanKvCache;
 use scandal::budget::SegmentBudget;
 use scandal::compile::EvidenceEvaluator;
@@ -13,6 +15,7 @@ use vortex::VortexSessionDefault;
 use vortex_session::VortexSession;
 
 use super::ScandalStorage;
+use crate::runtime::DataFusionMemoryAccountant;
 
 /// Default array, expression, extension and statistics registries.
 /// Applications may supply additional encodings through a custom session.
@@ -243,9 +246,69 @@ impl ScandalTableConfig {
     /// shared [`ScanRuntime`]'s `SegmentBudget`).
     #[must_use]
     pub fn build_budget(&self) -> Option<SegmentBudget> {
+        self.budget_for_task(None)
+    }
+
+    /// Registration has no task. A runtime owns its accounting domain,
+    /// even when several tasks with different memory pools share it.
+    pub(super) fn budget_for_task(&self, task: Option<&TaskContext>) -> Option<SegmentBudget> {
         if let Some(ref rt) = self.runtime {
             return Some((**rt.budget()).clone());
         }
-        self.segment_budget_bytes.map(SegmentBudget::new)
+        // Installing an accountant also enables reservation before dispatch.
+        // An unlimited pool must not change standalone I/O admission.
+        let Some(task) =
+            task.filter(|task| !matches!(task.memory_pool().memory_limit(), MemoryLimit::Infinite))
+        else {
+            return self.segment_budget_bytes.map(SegmentBudget::new);
+        };
+        let capacity = match task.memory_pool().memory_limit() {
+            MemoryLimit::Finite(limit) => self
+                .segment_budget_bytes
+                .map(|b| b.min(limit))
+                .unwrap_or(limit),
+            MemoryLimit::Unknown => self.segment_budget_bytes.unwrap_or(usize::MAX),
+            MemoryLimit::Infinite => unreachable!("filtered above"),
+        };
+        let budget = SegmentBudget::new(capacity);
+        Some(budget.with_accountant(DataFusionMemoryAccountant::new(
+            task.memory_pool(),
+            "ScandalScan",
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use datafusion::execution::TaskContext;
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+
+    use super::*;
+
+    #[test]
+    fn finite_memory_pool_caps_segment_budget_capacity() {
+        let pool = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+        let runtime = Arc::new(
+            RuntimeEnvBuilder::new()
+                .with_memory_pool(pool)
+                .build()
+                .unwrap_or_else(|e| unreachable!("{e}")),
+        );
+        let task = TaskContext::default().with_runtime(runtime);
+
+        let cfg = ScandalTableConfig::default();
+        let budget = cfg
+            .budget_for_task(Some(&task))
+            .unwrap_or_else(|| unreachable!("finite pool should produce budget"));
+        assert_eq!(budget.capacity_bytes(), 16 * 1024 * 1024);
+
+        let capped_cfg = ScandalTableConfig::default().with_segment_budget_bytes(8 * 1024 * 1024);
+        let capped_budget = capped_cfg
+            .budget_for_task(Some(&task))
+            .unwrap_or_else(|| unreachable!("finite pool should produce budget"));
+        assert_eq!(capped_budget.capacity_bytes(), 8 * 1024 * 1024);
     }
 }

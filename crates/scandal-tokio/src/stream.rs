@@ -28,9 +28,6 @@ use crate::shared_pump::{IoPumpMetrics, PumpActivityGuard, SharedIoPump};
 /// Default [`ScanArrayStream::with_yield_interval`]: the longest a poll keeps running batches
 /// before yielding to the executor.
 const DEFAULT_YIELD_INTERVAL: Duration = Duration::from_millis(1);
-/// Number of consecutive ready batches produced before checking [`Instant::now`] against
-/// `yield_interval`, amortizing `clock_gettime` syscalls on hot scans.
-const YIELD_CHECK_BATCH_STRIDE: u8 = 2;
 /// Default [`ScanArrayStream::with_target_batch_rows`]: coalesce small surviving morsel batches
 /// up to 8,192 rows before emitting downstream.
 const DEFAULT_TARGET_BATCH_ROWS: usize = 8_192;
@@ -55,10 +52,7 @@ pub struct ScanArrayStream {
     /// Yield to the executor (wake ourselves, return `Pending`) on the next poll before doing
     /// more work.
     yield_next: bool,
-    /// When this stream last yielded; `None` until the first stride check or yield.
-    last_yield: Option<Instant>,
-    yield_interval: Duration,
-    batches_since_yield_check: u8,
+    turn: Turn,
     target_batch_rows: usize,
     pending_batches: Vec<ArrayRef>,
     pending_rows: usize,
@@ -119,9 +113,7 @@ impl ScanArrayStream {
             exec_ctx,
             dtype,
             yield_next,
-            last_yield: None,
-            yield_interval: DEFAULT_YIELD_INTERVAL,
-            batches_since_yield_check: 0,
+            turn: Turn::default(),
             target_batch_rows,
             pending_batches: Vec::new(),
             pending_rows: 0,
@@ -132,7 +124,7 @@ impl ScanArrayStream {
     /// The compute budget also applies when no rows survive.
     #[must_use]
     pub fn with_yield_interval(mut self, interval: Duration) -> Self {
-        self.yield_interval = interval;
+        self.turn.interval = interval;
         self
     }
 
@@ -152,6 +144,11 @@ impl ScanArrayStream {
             self.target_batch_rows = target_batch_rows.max(1);
         }
         self
+    }
+
+    /// Reuse this partition's execution context when consuming its output.
+    pub fn execution_ctx(&mut self) -> &mut ExecutionCtx {
+        &mut self.exec_ctx
     }
 
     /// Samples scan resource use and shared scheduler demand for diagnostics.
@@ -187,64 +184,82 @@ impl ScanArrayStream {
             IntoArray::into_array,
         ))
     }
-
-    fn should_yield_now(&mut self) -> bool {
-        if self.yield_interval.is_zero() {
-            return true;
-        }
-        self.batches_since_yield_check = self.batches_since_yield_check.wrapping_add(1);
-        if self.batches_since_yield_check < YIELD_CHECK_BATCH_STRIDE {
-            return false;
-        }
-        self.batches_since_yield_check = 0;
-        let now = Instant::now();
-        match self.last_yield {
-            None => {
-                self.last_yield = Some(now);
-                false
-            }
-            Some(prev) => {
-                if now.duration_since(prev) >= self.yield_interval {
-                    self.last_yield = Some(now);
-                    true
-                } else {
-                    false
-                }
-            }
-        }
-    }
 }
 
 impl Unpin for ScanArrayStream {}
 
-/// A turn may span multiple drive calls when small batches are coalesced
-/// or the pump satisfies a wait inline.
-pub(crate) const COMPUTE_PER_TURN: usize = 16;
+/// One cooperative turn can span several ready poll_next calls. Each
+/// computation (or drive without compute) spends at least one unit, so
+/// filtered input and inline I/O cannot monopolize the executor either.
+const COMPUTE_PER_TURN: usize = 16;
 
-pub(crate) struct PumpExecutor<'a> {
-    pub(crate) pump: &'a Arc<SharedIoPump>,
-    pub(crate) remaining: &'a mut usize,
-    pub(crate) buffered: bool,
+pub(crate) struct Turn {
+    remaining: usize,
+    started: Option<Instant>,
+    interval: Duration,
 }
 
-impl PumpExecutor<'_> {
+impl Default for Turn {
+    fn default() -> Self {
+        Self {
+            remaining: COMPUTE_PER_TURN,
+            started: None,
+            interval: DEFAULT_YIELD_INTERVAL,
+        }
+    }
+}
+
+impl Turn {
+    fn expired(&self) -> bool {
+        self.remaining == 0
+    }
+
+    fn reset(&mut self) {
+        self.remaining = COMPUTE_PER_TURN;
+        self.started = None;
+    }
+
     pub(crate) fn drive(
-        mut self,
+        &mut self,
+        pump: &Arc<SharedIoPump>,
         worker: &mut ScanWorker,
         ctx: &mut ExecutionCtx,
+        buffered: bool,
     ) -> VortexResult<ScanWorkerProgress> {
-        if *self.remaining == 0 {
+        if self.expired() {
             return Ok(ScanWorkerProgress::Yield);
         }
-        let before = *self.remaining;
-        let step = worker.drive(ctx, &mut self)?;
-        // Synchronous storage can satisfy every wait inline without any
-        // compute, for instance when footer statistics reject each file.
-        if *self.remaining == before {
-            *self.remaining -= 1;
+        let start = *self.started.get_or_insert_with(Instant::now);
+        loop {
+            let before = self.remaining;
+            let mut executor = PumpExecutor {
+                pump,
+                remaining: &mut self.remaining,
+                buffered,
+                interval: self.interval,
+            };
+            let chunk_budget = executor.compute_budget();
+            let step = worker.drive(ctx, &mut executor)?;
+            if !self.interval.is_zero() && start.elapsed() >= self.interval {
+                self.remaining = 0;
+            } else if self.remaining == before {
+                self.remaining -= 1;
+            } else if matches!(step, ScanWorkerProgress::Yield)
+                && before - self.remaining == chunk_budget
+                && !self.expired()
+            {
+                continue;
+            }
+            return Ok(step);
         }
-        Ok(step)
     }
+}
+
+struct PumpExecutor<'a> {
+    pump: &'a Arc<SharedIoPump>,
+    remaining: &'a mut usize,
+    buffered: bool,
+    interval: Duration,
 }
 
 impl WorkerExecutor for PumpExecutor<'_> {
@@ -252,24 +267,23 @@ impl WorkerExecutor for PumpExecutor<'_> {
         self.buffered
     }
     fn compute_budget(&self) -> usize {
-        // Pausing withdraws the promise that this worker can release memory.
-        // With a host accountant, keep the existing bounded turn so a filter
-        // or reduction can consume its input before a peer requests credit.
         if self
             .pump
             .scheduler()
             .budget()
             .is_some_and(|b| b.accountant().is_some())
+            || self.interval.is_zero()
+            || self.interval == Duration::MAX
         {
             *self.remaining
         } else {
-            1
+            (*self.remaining).min(4)
         }
     }
 
     fn before_compute(&mut self) -> VortexResult<()> {
         // A batch can return directly without a core Yield.
-        *self.remaining = self.compute_budget() - 1;
+        *self.remaining -= 1;
         Ok(())
     }
 
@@ -291,13 +305,13 @@ impl Stream for ScanArrayStream {
             return Poll::Ready(None);
         }
 
-        if this.yield_next {
+        if this.yield_next || this.turn.expired() {
+            this.turn.reset();
             this.yield_next = false;
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }
 
-        let mut remaining = COMPUTE_PER_TURN;
         loop {
             this.parked_registration = None;
             let StreamState::Active { worker, .. } = &mut this.state else {
@@ -307,12 +321,12 @@ impl Stream for ScanArrayStream {
                 return Poll::Ready(None);
             };
 
-            let exec = PumpExecutor {
-                pump: &this.pump,
-                remaining: &mut remaining,
-                buffered: !this.pending_batches.is_empty(),
-            };
-            match exec.drive(worker, &mut this.exec_ctx) {
+            match this.turn.drive(
+                &this.pump,
+                worker,
+                &mut this.exec_ctx,
+                !this.pending_batches.is_empty(),
+            ) {
                 Ok(ScanWorkerProgress::Compute(_)) => unreachable!("drive executes inline"),
                 Ok(ScanWorkerProgress::Batch(array)) => {
                     let rows = array.len();
@@ -322,17 +336,17 @@ impl Stream for ScanArrayStream {
                     // A dropped stream cannot return claimed rows to its peers.
                     // Publish them before giving Tokio a scheduling opportunity.
                     if this.pending_batches.is_empty()
-                        && (remaining == 0 || rows >= this.target_batch_rows)
+                        && (this.turn.expired() || rows >= this.target_batch_rows)
                     {
-                        this.yield_next = remaining == 0 || this.should_yield_now();
+                        this.yield_next = this.turn.interval.is_zero();
                         return Poll::Ready(Some(Ok(array)));
                     }
                     this.pending_rows = this.pending_rows.saturating_add(rows);
                     this.pending_batches.push(array);
-                    if (remaining == 0 || this.pending_rows >= this.target_batch_rows)
+                    if (this.turn.expired() || this.pending_rows >= this.target_batch_rows)
                         && let Some(batch) = this.flush_pending()
                     {
-                        this.yield_next = remaining == 0 || this.should_yield_now();
+                        this.yield_next = this.turn.interval.is_zero();
                         return Poll::Ready(Some(Ok(batch)));
                     }
                 }
@@ -345,6 +359,7 @@ impl Stream for ScanArrayStream {
                         this.yield_next = true;
                         return Poll::Ready(Some(Ok(batch)));
                     }
+                    this.turn.reset();
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
@@ -355,6 +370,7 @@ impl Stream for ScanArrayStream {
                         worker.pause();
                         this.pump.kick();
                         if let Some(batch) = this.flush_pending() {
+                            this.yield_next = this.turn.interval.is_zero();
                             return Poll::Ready(Some(Ok(batch)));
                         }
                         continue;
@@ -366,6 +382,7 @@ impl Stream for ScanArrayStream {
                     let Some(reg) = waiter.register_scoped(cx.waker().clone()) else {
                         continue;
                     };
+                    this.turn.reset();
                     this.parked_registration = Some(reg);
                     return Poll::Pending;
                 }

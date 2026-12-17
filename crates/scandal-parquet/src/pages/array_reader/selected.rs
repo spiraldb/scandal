@@ -27,6 +27,7 @@ impl SingleColumnRowGroup<'_> {
         let mut reader = self.page_reader().map_err(|e| vortex_err!("{e}"))?;
         let mut views = BufferMut::<BinaryView>::with_capacity(count);
         let mut dict = BufferMut::<BinaryView>::empty();
+        let mut validated = Vec::<u64>::new();
         let mut backing = Vec::<ByteBuffer>::new();
         while start < self.last_needed_row {
             let Some(meta) = reader.peek_next_page().map_err(|e| vortex_err!("{e}"))? else {
@@ -98,6 +99,9 @@ impl SingleColumnRowGroup<'_> {
                             &mut dict,
                         )?;
                         backing.push(ByteBuffer::from(values.clone()));
+                        if dtype.is_utf8() {
+                            validated.resize(dict.len().div_ceil(64), 0);
+                        }
                     }
                     let mut codes = SelectedCodes::new(&bytes, n)?;
                     for i in indices {
@@ -106,17 +110,23 @@ impl SingleColumnRowGroup<'_> {
                             .get(code)
                             .ok_or_else(|| vortex_err!("Invalid dictionary index {code}"))?;
                         if dtype.is_utf8() {
-                            let bytes = if view.is_inlined() {
-                                view.as_inlined().value()
-                            } else {
-                                let v = view.as_view();
-                                let start = v.offset as usize;
-                                &backing[v.buffer_index as usize][start..start + v.size as usize]
-                            };
-                            vortex_ensure!(
-                                PlainDecoder::is_valid_utf8_slice(bytes),
-                                "Invalid UTF-8 at dictionary index {code}"
-                            );
+                            let word = code >> 6;
+                            let bit = 1u64 << (code & 63);
+                            if (validated[word] & bit) == 0 {
+                                let bytes = if view.is_inlined() {
+                                    view.as_inlined().value()
+                                } else {
+                                    let v = view.as_view();
+                                    let start = v.offset as usize;
+                                    &backing[v.buffer_index as usize]
+                                        [start..start + v.size as usize]
+                                };
+                                vortex_ensure!(
+                                    PlainDecoder::is_valid_utf8_slice(bytes),
+                                    "Invalid UTF-8 at dictionary index {code}"
+                                );
+                                validated[word] |= bit;
+                            }
                         }
                         views.push(*view);
                     }

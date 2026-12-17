@@ -12,11 +12,13 @@ use vortex::array::kernel::SupportsFn;
 use vortex::array::match_each_integer_ptype;
 use vortex::array::scalar_fn::builtin::get_item::GetItem;
 use vortex::array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex::buffer::{BitBuffer, BitBufferMut};
 use vortex::dtype::{DType, Nullability, PType};
 use vortex::error::{VortexResult, vortex_ensure};
 use vortex::expr::stats::StatsSession;
 use vortex::expr::stats::rewrite::{StatsRewriteRule, helpers};
 use vortex::expr::{BoundExpression, Expression, bound};
+use vortex::mask::Mask;
 use vortex::session::SessionExt;
 use vortex::session::VortexSession;
 use vortex::session::registry::CachedId;
@@ -186,10 +188,10 @@ impl ScalarFnVTable for JoinFilter {
         if let Some(hi) = &upper {
             valid = &valid & &hi.validity()?.execute_mask(len, ctx)?;
         }
-        let mut out = vec![0u8; len];
+        let mut out = BitBufferMut::new_unset(len);
         let available = match_each_integer_ptype!(options.key, |T| {
             let data = |a: &PrimitiveArray| a.as_slice::<T>().as_ptr().cast::<u8>();
-            // SAFETY: both flat integer buffers and the output have len entries
+            // SAFETY: inputs have len entries and out has len zeroed bits
             // and remain live throughout this synchronous lookup.
             unsafe {
                 cpp::duckdb_vx_join_lookup(
@@ -198,22 +200,27 @@ impl ScalarFnVTable for JoinFilter {
                     upper.as_ref().map_or(ptr::null(), data),
                     len,
                     size_of::<T>(),
-                    out.as_mut_ptr(),
+                    out.as_mut_slice().as_mut_ptr(),
                 )
             }
         });
-        Ok(
-            BoolArray::from_iter(out.into_iter().enumerate().map(|(i, hit)| {
-                if !available {
-                    return upper.is_none();
-                }
-                if valid.value(i) {
-                    hit != 0
-                } else {
-                    matches!(options.test, Test::Keys { drop_nulls: false })
-                }
-            }))
-            .into_array(),
-        )
+        let keep_nulls = matches!(options.test, Test::Keys { drop_nulls: false });
+        let bits = if !available {
+            // Discard partial writes. Unavailable hints may never exclude rows.
+            if upper.is_none() {
+                BitBuffer::new_set(len)
+            } else {
+                BitBuffer::new_unset(len)
+            }
+        } else {
+            match valid {
+                Mask::AllTrue(_) => out.freeze(),
+                Mask::AllFalse(_) if keep_nulls => BitBuffer::new_set(len),
+                Mask::AllFalse(_) => BitBuffer::new_unset(len),
+                Mask::Values(v) if keep_nulls => out.freeze() | !v.bit_buffer(),
+                Mask::Values(v) => out.freeze() & v.bit_buffer(),
+            }
+        };
+        Ok(BoolArray::from(bits).into_array())
     }
 }

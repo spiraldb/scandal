@@ -8,19 +8,18 @@ use std::task::{Context, Poll, ready};
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use datafusion::common::{DataFusionError, Result as DFResult};
-use datafusion::execution::SendableRecordBatchStream;
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::metrics::{
-    BaselineMetrics, Count, ExecutionPlanMetricsSet, Gauge, MetricBuilder,
+    BaselineMetrics, Count, ExecutionPlanMetricsSet, Gauge, MetricBuilder, SplitMetrics,
 };
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::stream::{BatchSplitStream, RecordBatchStreamAdapter};
 use futures::{Stream, TryStreamExt, stream};
 use parking_lot::Mutex;
 use scandal::host::HostScanTelemetry;
 use scandal::operator::scan::{Scan, ScanLease, ScanResourceSnapshot};
 use scandal_tokio::{IoPumpMetrics, ScanArrayStream};
-use vortex_array::ExecutionCtx;
 
-use super::arrow_stream::ScandalArrowStream;
+use super::arrow_stream::{RowExport, ScandalArrowStream};
 use super::execution::{Execution, Partition, RunState};
 use crate::provider::TableIo;
 
@@ -136,6 +135,14 @@ impl SharedScanState {
             .map_err(crate::provider::vortex_to_df_err)
     }
 
+    pub(crate) fn arrays_with_target_batch_rows(
+        &self,
+        target_batch_rows: usize,
+    ) -> DFResult<ScanArrayStream> {
+        self.arrays()
+            .map(|stream| stream.with_target_batch_rows(target_batch_rows))
+    }
+
     pub(crate) fn new(scan: Arc<Scan>, io: TableIo) -> Self {
         Self {
             resume_lease: scan.acquire_lease(),
@@ -170,6 +177,32 @@ impl RunState for ActiveScan {
 
     fn finish(&self) {
         *self.metrics.last.lock() = self.snapshot();
+    }
+}
+
+/// Grouped states and UNNEST require their own physical-to-logical
+/// translation. Only row projections have a positional Arrow target.
+pub(crate) struct ScanOutput {
+    schema: SchemaRef,
+    rows: Option<RowExport>,
+    batch_size: usize,
+}
+
+impl ScanOutput {
+    pub(crate) fn raw(schema: SchemaRef, task: &TaskContext) -> Self {
+        Self {
+            schema,
+            rows: None,
+            batch_size: task.session_config().batch_size(),
+        }
+    }
+
+    pub(crate) fn rows(rows: RowExport, task: &TaskContext) -> Self {
+        Self {
+            schema: Arc::clone(&rows.schema),
+            rows: Some(rows),
+            batch_size: task.session_config().batch_size(),
+        }
     }
 }
 
@@ -208,10 +241,15 @@ impl ScanStreams {
         partition: usize,
         partition_count: usize,
         metrics: &ExecutionPlanMetricsSet,
-        schema: SchemaRef,
+        output: ScanOutput,
         init: impl FnOnce() -> F,
         convert: impl FnMut(RecordBatch) -> DFResult<RecordBatch> + Send + Unpin + 'static,
     ) -> DFResult<SendableRecordBatchStream> {
+        let ScanOutput {
+            schema,
+            rows,
+            batch_size,
+        } = output;
         let counters = Arc::clone(&self.metrics);
         let ticket = self.execution.claim(partition, partition_count, || {
             let init = init();
@@ -231,20 +269,31 @@ impl ScanStreams {
         };
         let baseline = BaselineMetrics::new(metrics, partition);
         let output = Arc::clone(&schema);
+        let split_baseline = baseline.clone();
         let open = async move {
             let run = ticket.start().await?;
-            let ctx = ExecutionCtx::new(run.scan().session().clone());
-            let arrays = run.state.arrays()?;
-            let inner = ScandalArrowStream::new(arrays, schema, ctx);
+            let arrays = run.state.arrays_with_target_batch_rows(batch_size)?;
+            let inner = ScandalArrowStream::from_worker(arrays, schema, rows);
             Ok::<_, DataFusionError>(Converted {
                 active: Some((inner, ticket)),
                 baseline,
                 convert,
             })
         };
+        // Output size is independent of physical morsels. Changing the
+        // latter can fragment an indexed row group and defeat pruning.
+        let batches =
+            RecordBatchStreamAdapter::new(Arc::clone(&output), stream::once(open).try_flatten());
+        let split = BatchSplitStream::new(
+            Box::pin(batches),
+            batch_size,
+            SplitMetrics::new(metrics, partition),
+        );
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             output,
-            stream::once(open).try_flatten(),
+            split.inspect_ok(move |batch| {
+                split_baseline.output_rows().add(batch.num_rows());
+            }),
         )))
     }
 }
@@ -276,7 +325,6 @@ impl<F: FnMut(RecordBatch) -> DFResult<RecordBatch> + Unpin> Stream for Converte
                 Ok(batch) if batch.num_rows() == 0 => continue,
                 Ok(batch) => {
                     ticket.delivered_batch();
-                    this.baseline.output_rows().add(batch.num_rows());
                     return Poll::Ready(Some(Ok(batch)));
                 }
                 Err(error) => break Some(Err(ticket.fail(error))),

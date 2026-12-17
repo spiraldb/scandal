@@ -837,6 +837,16 @@ async fn default_rules_unnest_nested_structs_filters_and_joins_parity_vortex_par
             "SELECT id, score FROM (SELECT id, UNNEST(scores) AS score FROM __TBL__) WHERE score > id * 10",
             false,
         ),
+        // A checked native replacement would overflow on both parent
+        // and element values. Exercise both sides of the UNNEST boundary.
+        (
+            "SELECT id + 9223372036854775807 AS wrapped, score * CAST(2147483647 AS INT) AS product FROM (SELECT id, UNNEST(scores) AS score FROM __TBL__) WHERE score + CAST(2147483647 AS INT) < 0",
+            false,
+        ),
+        (
+            "SELECT CASE WHEN score IS NULL THEN 0 ELSE CAST(score - CAST(2147483647 AS INT) AS BIGINT) END AS n FROM (SELECT UNNEST(scores) AS score FROM __TBL__ WHERE id + 9223372036854775807 < 0)",
+            false,
+        ),
         // Residual DataFusion-only string UDF predicate over unnested elements + parent id
         (
             "SELECT id, tag FROM (SELECT id, UNNEST(tags) AS tag FROM __TBL__) WHERE regexp_like(tag, '^[ac].*') AND id < 70",

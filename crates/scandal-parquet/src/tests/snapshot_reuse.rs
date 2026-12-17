@@ -85,7 +85,7 @@ fn collect(
             saw_read = true;
             let id = read.id;
             let result = driver
-                .execute_read_sync(read)
+                .execute_read_sync(&read)
                 .ok_or_else(|| vortex_err!("missing Parquet object"))?;
             scan.scheduler().complete(id, result);
         }
@@ -150,7 +150,7 @@ fn short_tail_waits_for_decode_before_requesting_the_footer() -> VortexResult<()
                 .ok_or_else(|| vortex_err!("missing metadata read"))?;
             let id = read.id;
             let result = driver
-                .execute_read_sync(read)
+                .execute_read_sync(&read)
                 .ok_or_else(|| vortex_err!("missing Parquet object"))?;
             scheduler.complete(id, result);
             if fetched_tail {

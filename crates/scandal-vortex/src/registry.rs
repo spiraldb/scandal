@@ -100,7 +100,7 @@ impl Default for DecodedSegmentCache {
 }
 
 impl DecodedSegmentCache {
-    /// Creates an empty 32-shard `DecodedSegmentCache` with [`DEFAULT_TRANSIENT_DECODED_BUDGET_BYTES`]
+    /// Creates an empty 64-shard `DecodedSegmentCache` with [`DEFAULT_TRANSIENT_DECODED_BUDGET_BYTES`]
     /// and [`DEFAULT_PINNED_DECODED_BUDGET_BYTES`].
     #[must_use]
     pub fn new() -> Self {
@@ -110,7 +110,7 @@ impl DecodedSegmentCache {
         )
     }
 
-    /// Creates an empty 32-shard `DecodedSegmentCache` bounded to `transient_budget_bytes` for
+    /// Creates an empty 64-shard `DecodedSegmentCache` bounded to `transient_budget_bytes` for
     /// non-pinned (`pin == false`) decoded segment arrays and [`DEFAULT_PINNED_DECODED_BUDGET_BYTES`]
     /// for pinned segments.
     #[must_use]
@@ -118,7 +118,7 @@ impl DecodedSegmentCache {
         Self::with_budgets(transient_budget_bytes, DEFAULT_PINNED_DECODED_BUDGET_BYTES)
     }
 
-    /// Creates an empty 32-shard `DecodedSegmentCache` with explicit `transient_budget_bytes` and
+    /// Creates an empty 64-shard `DecodedSegmentCache` with explicit `transient_budget_bytes` and
     /// `pinned_budget_bytes` ceilings.
     #[must_use]
     pub fn with_budgets(transient_budget_bytes: usize, pinned_budget_bytes: usize) -> Self {
@@ -145,7 +145,7 @@ impl DecodedSegmentCache {
         self.pinned_bytes.load(Ordering::Acquire)
     }
 
-    /// Returns the current number of pinned (`pin == true`) entries across all 32 shards.
+    /// Returns the current number of pinned (`pin == true`) entries across all 64 shards.
     #[must_use]
     pub fn pinned_len(&self) -> usize {
         self.shards
@@ -168,7 +168,7 @@ impl DecodedSegmentCache {
         self.transient_bytes.load(Ordering::Acquire)
     }
 
-    /// Returns the current number of transient (`pin == false`) entries across all 32 shards.
+    /// Returns the current number of transient (`pin == false`) entries across all 64 shards.
     #[must_use]
     pub fn transient_len(&self) -> usize {
         self.shards

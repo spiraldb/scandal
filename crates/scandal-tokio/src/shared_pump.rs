@@ -17,7 +17,7 @@ use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 use vortex_error::{SharedVortexResult, VortexResult, vortex_err};
 
-use crate::stream::{COMPUTE_PER_TURN, PumpExecutor};
+use crate::stream::Turn;
 use scandal::io::{IoScheduler, PhysicalRead, PhysicalReadId, PhysicalReadResult};
 use scandal::operator::scan::{AccumulatorSet, Scan, ScanWorkerProgress};
 use scandal::sync::Waiter;
@@ -68,21 +68,35 @@ impl IoPumpMetrics {
     }
 }
 
+// Keep frequent kick timestamps away from read completions and lifetime
+// counters, which may be changing on different executor threads.
 #[derive(Debug)]
-struct SharedPumpTelemetry {
-    active_transport_users: AtomicUsize,
+#[repr(align(64))]
+struct WakeLag {
     epoch_start: Instant,
     pending_wake_ns: AtomicU64,
+    wake_to_dispatch_ns_sum: AtomicU64,
+    wake_to_dispatch_ns_max: AtomicU64,
+}
+
+#[derive(Debug)]
+#[repr(align(64))]
+struct HotCounters {
     pump_wakes: AtomicU64,
     physical_gets: AtomicU64,
     bytes_read: AtomicU64,
+    tasks: AtomicUsize,
+}
+
+#[derive(Debug)]
+struct SharedPumpTelemetry {
+    wake: WakeLag,
+    active_transport_users: AtomicUsize,
     // Operations belonging to this pump can outlive a generation.
     // Physical reservations (including other hosts) live in IoScheduler.
-    tasks: AtomicUsize,
     scheduler: Weak<IoScheduler>,
     max_in_flight_reads: AtomicUsize,
-    wake_to_dispatch_ns_sum: AtomicU64,
-    wake_to_dispatch_ns_max: AtomicU64,
+    hot: HotCounters,
 }
 
 impl SharedPumpTelemetry {
@@ -90,21 +104,25 @@ impl SharedPumpTelemetry {
         Self {
             scheduler: Arc::downgrade(scheduler),
             active_transport_users: AtomicUsize::new(0),
-            epoch_start: Instant::now(),
-            pending_wake_ns: AtomicU64::new(0),
-            pump_wakes: AtomicU64::new(0),
-            physical_gets: AtomicU64::new(0),
-            bytes_read: AtomicU64::new(0),
-            tasks: AtomicUsize::new(0),
+            wake: WakeLag {
+                epoch_start: Instant::now(),
+                pending_wake_ns: AtomicU64::new(0),
+                wake_to_dispatch_ns_sum: AtomicU64::new(0),
+                wake_to_dispatch_ns_max: AtomicU64::new(0),
+            },
             max_in_flight_reads: AtomicUsize::new(0),
-            wake_to_dispatch_ns_sum: AtomicU64::new(0),
-            wake_to_dispatch_ns_max: AtomicU64::new(0),
+            hot: HotCounters {
+                pump_wakes: AtomicU64::new(0),
+                physical_gets: AtomicU64::new(0),
+                bytes_read: AtomicU64::new(0),
+                tasks: AtomicUsize::new(0),
+            },
         }
     }
 
     #[inline]
     fn now_ns(&self) -> u64 {
-        u64::try_from(self.epoch_start.elapsed().as_nanos())
+        u64::try_from(self.wake.epoch_start.elapsed().as_nanos())
             .unwrap_or(u64::MAX)
             .max(1)
     }
@@ -113,24 +131,30 @@ impl SharedPumpTelemetry {
     fn mark_kick(&self) {
         // Every partition kicks after every compute step: skip the clock read and the RMW on this
         // shared cache line while a wake is already pending (the common case under load).
-        if self.pending_wake_ns.load(Ordering::Relaxed) != 0 {
+        if self.wake.pending_wake_ns.load(Ordering::Relaxed) != 0 {
             return;
         }
         let now = self.now_ns();
-        let _ = self
-            .pending_wake_ns
-            .compare_exchange(0, now, Ordering::AcqRel, Ordering::Relaxed);
+        let _ =
+            self.wake
+                .pending_wake_ns
+                .compare_exchange(0, now, Ordering::AcqRel, Ordering::Relaxed);
     }
 
     #[inline]
     fn consume_wake_lag(&self) {
-        let kicked_at = self.pending_wake_ns.swap(0, Ordering::AcqRel);
+        if self.wake.pending_wake_ns.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let kicked_at = self.wake.pending_wake_ns.swap(0, Ordering::AcqRel);
         if kicked_at > 0 {
             let lag = self.now_ns().saturating_sub(kicked_at);
-            self.pump_wakes.fetch_add(1, Ordering::Relaxed);
-            self.wake_to_dispatch_ns_sum
+            self.hot.pump_wakes.fetch_add(1, Ordering::Relaxed);
+            self.wake
+                .wake_to_dispatch_ns_sum
                 .fetch_add(lag, Ordering::Relaxed);
             let _ = self
+                .wake
                 .wake_to_dispatch_ns_max
                 .fetch_max(lag, Ordering::Relaxed);
         }
@@ -139,19 +163,20 @@ impl SharedPumpTelemetry {
     #[inline]
     fn record_bytes(&self, nbytes: usize) {
         if nbytes > 0 {
-            self.bytes_read
+            self.hot
+                .bytes_read
                 .fetch_add(u64::try_from(nbytes).unwrap_or(0), Ordering::Relaxed);
         }
     }
 
     fn snapshot(&self) -> IoPumpMetrics {
         IoPumpMetrics {
-            pump_wakes: self.pump_wakes.load(Ordering::Acquire),
-            physical_gets: self.physical_gets.load(Ordering::Acquire),
-            bytes_read: self.bytes_read.load(Ordering::Acquire),
+            pump_wakes: self.hot.pump_wakes.load(Ordering::Acquire),
+            physical_gets: self.hot.physical_gets.load(Ordering::Acquire),
+            bytes_read: self.hot.bytes_read.load(Ordering::Acquire),
             max_in_flight_reads: self.max_in_flight_reads.load(Ordering::Acquire),
-            wake_to_dispatch_ns_sum: self.wake_to_dispatch_ns_sum.load(Ordering::Acquire),
-            wake_to_dispatch_ns_max: self.wake_to_dispatch_ns_max.load(Ordering::Acquire),
+            wake_to_dispatch_ns_sum: self.wake.wake_to_dispatch_ns_sum.load(Ordering::Relaxed),
+            wake_to_dispatch_ns_max: self.wake.wake_to_dispatch_ns_max.load(Ordering::Relaxed),
         }
     }
 }
@@ -191,7 +216,7 @@ impl Drop for PumpGenerationGuard {
         drop(retired);
         // A concurrent kick may have observed this generation before it died.
         // Never try to restart on the runtime that's currently shutting down.
-        if (pump.scheduler.needs_driver() || pump.telemetry.tasks.load(Ordering::Acquire) != 0)
+        if (pump.scheduler.needs_driver() || pump.telemetry.hot.tasks.load(Ordering::Acquire) != 0)
             && let Ok(rt) = fallback_runtime()
         {
             pump.start_on(rt.handle()).notify_one();
@@ -208,6 +233,7 @@ pub struct SharedIoPump {
     /// `Notify` of the current background generation, read lock-free on every [`Self::kick`].
     active_notify: ArcSwap<Notify>,
     has_active_bg: AtomicBool,
+    has_pending: AtomicBool,
     permanently_closed: AtomicBool,
     bg: Mutex<Option<ActiveBgWorker>>,
 }
@@ -251,7 +277,7 @@ impl SharedIoPump {
     /// Creates a `SharedIoPump` over `scheduler` and `io_driver`.
     ///
     /// Background tasks start on the first asynchronous kick. They belong to
-    /// a process-wide I/O pool so a caller can drop its runtime mid-read.
+    /// a process-wide two-worker I/O pool so a caller can drop its runtime mid-read.
     /// Rejects drivers from a different scheduler before attaching any work.
     pub fn try_new(
         scheduler: Arc<IoScheduler>,
@@ -260,7 +286,7 @@ impl SharedIoPump {
         Self::with_executor(scheduler, io_driver, None)
     }
 
-    pub(crate) fn with_executor(
+    pub fn with_executor(
         scheduler: Arc<IoScheduler>,
         io_driver: Arc<dyn HostIoDriver>,
         executor: Option<TokioHandle>,
@@ -274,6 +300,7 @@ impl SharedIoPump {
 
             active_notify: ArcSwap::from_pointee(Notify::new()),
             has_active_bg: AtomicBool::new(false),
+            has_pending: AtomicBool::new(false),
             permanently_closed: AtomicBool::new(false),
             bg: Mutex::new(None),
         }))
@@ -317,7 +344,7 @@ impl SharedIoPump {
         loop {
             let changed = self.scheduler.driver_waiter();
             if self.scheduler.is_transport_idle()
-                && self.telemetry.tasks.load(Ordering::Acquire) == 0
+                && self.telemetry.hot.tasks.load(Ordering::Acquire) == 0
             {
                 return;
             }
@@ -381,14 +408,9 @@ impl SharedIoPump {
     async fn drive_partial(self: &Arc<Self>, scan: &Scan) -> VortexResult<AccumulatorSet> {
         let mut worker = scan.worker();
         let mut ctx = ExecutionCtx::new(scan.session().clone());
-        let mut remaining = COMPUTE_PER_TURN;
+        let mut turn = Turn::default();
         loop {
-            let executor = PumpExecutor {
-                pump: self,
-                remaining: &mut remaining,
-                buffered: false,
-            };
-            match executor.drive(&mut worker, &mut ctx)? {
+            match turn.drive(self, &mut worker, &mut ctx, false)? {
                 ScanWorkerProgress::Compute(_) => unreachable!("drive executes inline"),
                 ScanWorkerProgress::Batch(_) => {
                     return Err(vortex_err!("Expected an aggregate scan, got a row batch"));
@@ -398,11 +420,15 @@ impl SharedIoPump {
                     worker.pause();
                     self.kick();
                     tokio::task::yield_now().await;
-                    remaining = COMPUTE_PER_TURN;
+                    turn = Turn::default();
                 }
                 ScanWorkerProgress::Blocked(waiter) => {
                     self.kick();
+                    if waiter.has_advanced() {
+                        continue;
+                    }
                     waiter.wait().await;
+                    turn = Turn::default();
                 }
                 ScanWorkerProgress::Done => return worker.take_accumulators(),
             }
@@ -455,6 +481,7 @@ impl SharedIoPump {
             return 0;
         }
         let mut executed = 0;
+        let mut inline = InlineBatch::new(&self.telemetry);
         while executed < max_reads && !self.permanently_closed.load(Ordering::Acquire) {
             let batch_limit = (max_reads - executed).min(INLINE_SYNC_TAKE_BATCH);
             let reads = self.scheduler.issue_owned_reads(session_id, batch_limit);
@@ -469,10 +496,7 @@ impl SharedIoPump {
                     break;
                 }
                 executed += 1;
-                let guard = PumpRead::new(ack, &self.telemetry);
-                if let Some(res) = self.io_driver.execute_read_sync(pr.clone()) {
-                    guard.complete(res);
-                } else {
+                if let Some((pr, guard)) = inline.try_read(self.io_driver.as_ref(), pr, ack) {
                     fallback.push((pr, guard));
                 }
             }
@@ -483,7 +507,10 @@ impl SharedIoPump {
             }
         }
         if executed > 0 {
-            self.telemetry.pump_wakes.fetch_add(1, Ordering::Relaxed);
+            self.telemetry
+                .hot
+                .pump_wakes
+                .fetch_add(1, Ordering::Relaxed);
         }
         executed
     }
@@ -496,6 +523,7 @@ impl SharedIoPump {
                 return;
             };
             active.pending.append(&mut reads);
+            self.has_pending.store(true, Ordering::Release);
         }
         generation.notify_one();
     }
@@ -573,7 +601,7 @@ impl SharedIoPump {
             return true;
         }
         if self.active_transport_users() != 0
-            || self.telemetry.tasks.load(Ordering::Acquire) != 0
+            || self.telemetry.hot.tasks.load(Ordering::Acquire) != 0
             || self.scheduler.needs_driver()
         {
             return false;
@@ -636,6 +664,7 @@ fn fallback_runtime() -> VortexResult<&'static tokio::runtime::Runtime> {
     static FALLBACK_RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
     match FALLBACK_RT.get_or_init(|| {
         TokioBuilder::new_multi_thread()
+            .worker_threads(2)
             .thread_name("scandal-io")
             .enable_all()
             .build()
@@ -648,6 +677,61 @@ fn fallback_runtime() -> VortexResult<&'static tokio::runtime::Runtime> {
     }
 }
 
+// Inline operations run sequentially. Reuse one activity slot and publish
+// their bytes together, even on unwind. A deferred operation takes its
+// slot with it, so generation retirement cannot race the handoff.
+struct InlineBatch<'a> {
+    telemetry: &'a Arc<SharedPumpTelemetry>,
+    slot: Option<PumpTask>,
+    bytes: usize,
+    gets: u64,
+}
+
+impl<'a> InlineBatch<'a> {
+    fn new(telemetry: &'a Arc<SharedPumpTelemetry>) -> Self {
+        Self {
+            telemetry,
+            slot: None,
+            bytes: 0,
+            gets: 0,
+        }
+    }
+
+    fn try_read(
+        &mut self,
+        driver: &dyn HostIoDriver,
+        read: PhysicalRead,
+        ack: ReadCompletion,
+    ) -> Option<(PhysicalRead, PumpRead)> {
+        self.gets += 1;
+        let task = self
+            .slot
+            .take()
+            .unwrap_or_else(|| PumpTask::start(self.telemetry));
+        let guard = PumpRead { ack, task };
+        match driver.execute_read_sync(&read) {
+            Some(result) => {
+                self.bytes = self.bytes.saturating_add(guard.ack.complete(result));
+                self.slot = Some(guard.task);
+                None
+            }
+            None => Some((read, guard)),
+        }
+    }
+}
+
+impl Drop for InlineBatch<'_> {
+    fn drop(&mut self) {
+        if self.gets > 0 {
+            self.telemetry
+                .hot
+                .physical_gets
+                .fetch_add(self.gets, Ordering::Relaxed);
+        }
+        self.telemetry.record_bytes(self.bytes);
+    }
+}
+
 // Drop order matters on abort. Finish the host operation before allowing
 // the last task to retire this pump generation.
 struct PumpRead {
@@ -657,14 +741,10 @@ struct PumpRead {
 
 impl PumpRead {
     fn new(ack: ReadCompletion, telemetry: &Arc<SharedPumpTelemetry>) -> Self {
-        telemetry.physical_gets.fetch_add(1, Ordering::Relaxed);
-        let active = telemetry.tasks.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = telemetry
-            .max_in_flight_reads
-            .fetch_max(active, Ordering::Relaxed);
+        telemetry.hot.physical_gets.fetch_add(1, Ordering::Relaxed);
         Self {
             ack,
-            task: PumpTask(Arc::clone(telemetry)),
+            task: PumpTask::start(telemetry),
         }
     }
 
@@ -683,9 +763,21 @@ impl PumpRead {
 
 struct PumpTask(Arc<SharedPumpTelemetry>);
 
+impl PumpTask {
+    fn start(telemetry: &Arc<SharedPumpTelemetry>) -> Self {
+        let active = telemetry.hot.tasks.fetch_add(1, Ordering::AcqRel) + 1;
+        if active > telemetry.max_in_flight_reads.load(Ordering::Relaxed) {
+            telemetry
+                .max_in_flight_reads
+                .fetch_max(active, Ordering::Relaxed);
+        }
+        Self(Arc::clone(telemetry))
+    }
+}
+
 impl Drop for PumpTask {
     fn drop(&mut self) {
-        if self.0.tasks.fetch_sub(1, Ordering::AcqRel) == 1
+        if self.0.hot.tasks.fetch_sub(1, Ordering::AcqRel) == 1
             && let Some(scheduler) = self.0.scheduler.upgrade()
         {
             scheduler.notify_driver();
@@ -715,6 +807,12 @@ impl ReadTask {
     }
 }
 
+tokio::task_local! {
+    // Only these tasks are guaranteed to run directly on pump_runtime's
+    // multithreaded executor, outside LocalSet or a caller-owned poll.
+    pub(crate) static PUMP_READ: ();
+}
+
 struct AbortOnDrop(Vec<ReadTask>);
 
 impl AbortOnDrop {
@@ -723,7 +821,7 @@ impl AbortOnDrop {
         let read = guard.execute(Arc::clone(driver), pr);
         self.0.push(ReadTask {
             id,
-            handle: tokio::spawn(read).abort_handle(),
+            handle: tokio::spawn(PUMP_READ.scope((), read)).abort_handle(),
         });
     }
 }
@@ -759,14 +857,23 @@ async fn run_pump_loop(
         // any `IoScope::flush` occurring during or after `take_reads` bumps the epoch past
         // `driver_waiter`, so waiting below will complete immediately.
         let driver_waiter: Waiter = sched.driver_waiter();
-        let pending = pump.upgrade().and_then(|owner| {
+        let Some(owner) = pump.upgrade() else {
+            break;
+        };
+        let inline = driver.supports_inline_reads();
+        let pending = if inline && owner.has_pending.load(Ordering::Acquire) {
             let mut bg = owner.bg.lock();
-            bg.as_mut()
+            let Some(pending) = bg
+                .as_mut()
                 .filter(|active| Arc::ptr_eq(stop, &active.stop))
                 .map(|active| mem::take(&mut active.pending))
-        });
-        let Some(pending) = pending else {
-            break;
+            else {
+                break;
+            };
+            owner.has_pending.store(false, Ordering::Release);
+            pending
+        } else {
+            Vec::new()
         };
         if spawned.0.len() >= next_prune {
             spawned.0.retain(|h| !h.handle.is_finished());
@@ -780,7 +887,6 @@ async fn run_pump_loop(
                 spawned.start(&driver, pr, guard);
             }
         }
-        let inline = driver.supports_inline_reads();
         let batch_cap = if inline {
             INLINE_SYNC_TAKE_BATCH
         } else {
@@ -797,14 +903,14 @@ async fn run_pump_loop(
                 spawned.0.retain(|h| !h.handle.is_finished());
                 next_prune = (spawned.0.len() * 2).max(MAX_PUMP_DRAIN_BATCH);
             }
+            let mut batch = InlineBatch::new(&telem);
             for (pr, ack) in reads {
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
-                let guard = PumpRead::new(ack, &telem);
-                if inline && let Some(res) = driver.execute_read_sync(pr.clone()) {
-                    guard.complete(res);
-                } else {
+                if !inline {
+                    spawned.start(&driver, pr, PumpRead::new(ack, &telem));
+                } else if let Some((pr, guard)) = batch.try_read(driver.as_ref(), pr, ack) {
                     spawned.start(&driver, pr, guard);
                 }
             }
@@ -819,7 +925,7 @@ async fn run_pump_loop(
             ReadTask::cancel_unused(&mut spawned.0, &sched);
         }
         if telem.active_transport_users.load(Ordering::Acquire) == 0
-            && telem.tasks.load(Ordering::Acquire) == 0
+            && telem.hot.tasks.load(Ordering::Acquire) == 0
             && pump
                 .upgrade()
                 .is_none_or(|owner| owner.retire_if_idle(stop))
@@ -937,7 +1043,7 @@ mod tests {
 
         fn execute_read_sync(
             &self,
-            read: PhysicalRead,
+            read: &PhysicalRead,
         ) -> Option<SharedVortexResult<PhysicalReadResult>> {
             if self.fallback_first && read.read == ByteRead::range(0, 32) {
                 return None;
@@ -992,7 +1098,15 @@ mod tests {
         scope.flush(&mut session);
         let panic = catch_unwind(AssertUnwindSafe(|| pump.drive_inline_sync(4, None)));
         assert!(panic.is_err());
-        assert_eq!(pump.telemetry.tasks.load(Ordering::Acquire), 0);
+        assert_eq!(
+            pump.metrics().bytes_read,
+            if fallback_first { 0 } else { 32 }
+        );
+        assert_eq!(
+            pump.metrics().max_in_flight_reads,
+            if fallback_first { 2 } else { 1 }
+        );
+        assert_eq!(pump.telemetry.hot.tasks.load(Ordering::Acquire), 0);
         assert!(!scheduler.has_pending_io());
         let mut results = Vec::new();
         assert_eq!(session.poll_completions(&mut results), 4);
@@ -1270,7 +1384,7 @@ mod tests {
             }
             timeout(Duration::from_secs(2), async {
                 while scheduler.has_pending_io()
-                    || pump.telemetry.tasks.load(Ordering::Acquire) != 0
+                    || pump.telemetry.hot.tasks.load(Ordering::Acquire) != 0
                 {
                     tokio::task::yield_now().await;
                 }
@@ -1278,7 +1392,7 @@ mod tests {
             .await
             .map_err(|e| vortex_err!("fallback still running: {e}"))?;
             assert_eq!(scheduler.in_flight_bytes(), 0);
-            assert_eq!(pump.telemetry.tasks.load(Ordering::Acquire), 0);
+            assert_eq!(pump.telemetry.hot.tasks.load(Ordering::Acquire), 0);
             let mut completions = Vec::new();
             assert_eq!(session.poll_completions(&mut completions), 1);
             assert!(completions[0].result.is_err());
@@ -1312,7 +1426,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&old, &current));
         pump.handoff(&old, pending);
         assert_eq!(sched.in_flight_reads(), 0);
-        assert_eq!(pump.telemetry.tasks.load(Ordering::Acquire), 0);
+        assert_eq!(pump.telemetry.hot.tasks.load(Ordering::Acquire), 0);
         let mut completions = Vec::new();
         assert_eq!(session.poll_completions(&mut completions), 1);
         assert!(completions[0].result.is_err());
@@ -1354,7 +1468,7 @@ mod tests {
         pump.handoff(&generation, vec![(pr, PumpRead::new(ack, &pump.telemetry))]);
         drop(rt);
         assert_eq!(sched.resource_snapshot().in_flight_bytes, 0);
-        assert_eq!(pump.telemetry.tasks.load(Ordering::Acquire), 0);
+        assert_eq!(pump.telemetry.hot.tasks.load(Ordering::Acquire), 0);
         let mut completions = Vec::new();
         assert_eq!(session.poll_completions(&mut completions), 1);
         assert!(completions[0].result.is_err());

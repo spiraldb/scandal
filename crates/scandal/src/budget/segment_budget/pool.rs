@@ -299,9 +299,13 @@ impl Pool {
         bytes: usize,
         is_resident: bool,
         accountant: Option<&dyn HostMemoryAccountant>,
+        begin_turn: bool,
     ) {
         if let Some(host) = accountant {
             let mut balance = self.balance.lock();
+            if begin_turn {
+                balance.consumers += 1;
+            }
             if is_resident {
                 self.resident_bytes.fetch_sub(bytes, Ordering::Release);
             }
@@ -322,7 +326,12 @@ impl Pool {
             }
             balance.refunds = balance.refunds.wrapping_add(1);
         } else {
-            let _guard = is_resident.then(|| self.balance.lock());
+            let mut guard = (is_resident || begin_turn).then(|| self.balance.lock());
+            if let Some(ref mut balance) = guard
+                && begin_turn
+            {
+                balance.consumers += 1;
+            }
             if is_resident {
                 self.resident_bytes.fetch_sub(bytes, Ordering::Release);
             }

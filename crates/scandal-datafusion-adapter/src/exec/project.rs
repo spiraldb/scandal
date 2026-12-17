@@ -24,7 +24,8 @@ use scandal::plan::Emit;
 use vortex_arrow::ArrowSessionExt;
 use vortex_expr::{BoundExpression, pack};
 
-use super::{ScandalExec, SharedScanState, reconcile_batch};
+use super::arrow_stream::RowExport;
+use super::{ScanOutput, ScandalExec, SharedScanState};
 use crate::expr::{OpenTimeDynamicPruning, PushedPredicate, convert_table_expr};
 use crate::provider::vortex_to_df_err;
 
@@ -69,8 +70,6 @@ impl ScandalProjectExec {
             if !names.insert(&item.alias) || is_volatile(&item.expr) {
                 return Ok(None);
             }
-            // Use the aggregate converter too, including its DataFusion
-            // overflow-policy handling for integer arithmetic.
             let Some(expr) = convert_table_expr(&item.expr, &input, session)? else {
                 return Ok(None);
             };
@@ -98,8 +97,13 @@ impl ScandalProjectExec {
         &self.projection
     }
 
-    fn open(source: &ScandalExec, emit: BoundExpression) -> Result<SharedScanState> {
+    fn open(
+        source: &ScandalExec,
+        emit: BoundExpression,
+        task: &TaskContext,
+    ) -> Result<SharedScanState> {
         let opened = source.open_plan_for_custom_request(
+            task,
             &[],
             &[],
             source.output_partitions(),
@@ -241,15 +245,17 @@ impl ExecutionPlan for ScandalProjectExec {
     fn execute(
         &self,
         partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let schema = self.schema();
-        let identity = (0..schema.fields().len()).collect::<Vec<_>>();
         self.source.streams.execute(
             partition,
             self.source.output_partitions(),
             &self.source.metrics,
-            Arc::clone(&schema),
+            ScanOutput::rows(
+                RowExport::identity(schema, self.source.vortex_session()),
+                &context,
+            ),
             || {
                 // As in ScandalExec, defer opening until the first poll and
                 // keep the initializer independent of the active streams.
@@ -259,9 +265,9 @@ impl ExecutionPlan for ScandalProjectExec {
                         .get_or_init(|| self.source.reset_scan()),
                 );
                 let emit = self.emit.clone();
-                async move { Self::open(&source, emit) }
+                async move { Self::open(&source, emit, &context) }
             },
-            move |batch| reconcile_batch(batch, &schema, &identity, true),
+            Ok,
         )
     }
 }

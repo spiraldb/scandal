@@ -14,7 +14,6 @@ use object_store::ObjectStore;
 use object_store::path::Path as ObjectPath;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
-use tokio::runtime::Handle as TokioHandle;
 use vortex_error::{SharedVortexResult, VortexResult, vortex_err};
 
 use crate::ObjectStoreDriver;
@@ -369,9 +368,7 @@ impl RuntimeIoRouter {
                     if let Some(existing) = map.get(&store_key).and_then(Weak::upgrade) {
                         existing
                     } else {
-                        let rt_handle = TokioHandle::try_current().ok();
-                        let created =
-                            Arc::new(ObjectStoreDriver::routed(Arc::clone(&store), rt_handle));
+                        let created = Arc::new(ObjectStoreDriver::routed(store));
                         map.insert(store_key, Arc::downgrade(&created));
                         created
                     }
@@ -406,7 +403,7 @@ impl HostIoDriver for RuntimeIoRouter {
 
     fn execute_read_sync(
         &self,
-        pr: PhysicalRead,
+        pr: &PhysicalRead,
     ) -> Option<SharedVortexResult<PhysicalReadResult>> {
         let obj = pr.object;
         let Some(RegisteredRoute {

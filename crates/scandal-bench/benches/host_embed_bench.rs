@@ -1,16 +1,10 @@
-//! Wave 5 Track C — Phase 3 Host Engine Embedding (`M × N -> M + N`) Benchmarks:
+//! Compare raw scans, partitioned Arrow streams and synchronous pull on
+//! six million Vortex and Parquet rows. Async partitions of a scan use
+//! one I/O pump, including the multiworker reference scan for LIMIT.
 //!
-//! 1. **Suite 1 — Host Adapter Zero-Tax Proof** (`lineitem_sf1`, `6,000,000` rows, NVMe `8T` & `16T`):
-//!    `raw_scan` (`ScanWorker::step`) vs `host::RecordBatchStream` (DataFusion async `SendableRecordBatchStream`
-//!    partition shape) vs `host::SyncPullScanner` (DuckDB `TableFunction` / ClickHouse `ISource` shape)
-//!    across BOTH **Vortex** and **Parquet**.
-//! 2. **Suite 2 — Mid-Scan dynamic filter pushdown for hash joins** (`lineitem_sf1_orderkey`, `6,000,000` rows,
-//!    NVMe and `s3_30ms` with eight scan workers):
-//!    Publish min/max bounds after the first batch. The host probes the same build set
-//!    with and without pushdown, checking both the joined row count and the key sum.
-//! 3. **Suite 3 — `LIMIT 100` & `LIMIT 10_000` Early-Cancel** (`lineitem_sf1`, `6,000,000` rows, NVMe & `s3_30ms`):
-//!    `RecordBatchStream` + `ScanBuilder::with_row_limit`, proving early I/O cancellation, `cancelled_early == true`,
-//!    and **`0 B` leaked `SegmentBudget` permits** (`budget.active_bytes() == 0`).
+//! The dynamic join suite publishes bounds after the first batch and
+//! verifies the row count and key sum. The LIMIT suite checks row counts
+//! and released budget credits on NVMe and simulated 30 ms storage.
 //!
 //! Supports `--only zero_tax`, `--only dyn_filter`, `--only limit`, `--iters N`.
 
@@ -52,7 +46,7 @@ use scandal::{
     ReadHint, RowSet,
 };
 use scandal_bench::ThrottledObjectStore;
-use scandal_bench::compat::{PartitionStream, RecordBatchStream, SyncPullScanner};
+use scandal_bench::compat::{PartitionStream, SyncPullScanner};
 use scandal_bench::open::open_planned;
 use scandal_bench::runner::pread_exact_uninit;
 use scandal_parquet::{ParquetFormat, ParquetSession};
@@ -195,9 +189,9 @@ impl HostIoDriver for NvmePreadDriver {
 
     fn execute_read_sync(
         &self,
-        pr: PhysicalRead,
+        pr: &PhysicalRead,
     ) -> Option<vortex::error::SharedVortexResult<PhysicalReadResult>> {
-        Some(self.exec_single(&pr))
+        Some(self.exec_single(pr))
     }
 
     fn execute_read<'a>(
@@ -392,6 +386,32 @@ fn run_zero_tax_adapter_suite(
     Ok(())
 }
 
+/// All partitions drain one scheduler. Retiring a partition must not shut
+/// down a sibling's transport. On error the join set aborts remaining tasks.
+async fn count_partitions(
+    scan: &Arc<Scan>,
+    workers: usize,
+    driver: Arc<dyn HostIoDriver>,
+) -> BenchResult<usize> {
+    let pump = SharedIoPump::try_new(Arc::clone(scan.scheduler()), driver)?;
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..workers {
+        let mut stream = PartitionStream::try_new(Arc::clone(scan), Arc::clone(&pump))?;
+        tasks.spawn(async move {
+            let mut rows = 0;
+            while let Some(item) = stream.next().await {
+                rows += item?.num_rows();
+            }
+            Ok::<usize, vortex::error::VortexError>(rows)
+        });
+    }
+    let mut rows = 0;
+    while let Some(result) = tasks.join_next().await {
+        rows += result??;
+    }
+    Ok(rows)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn bench_host_shape_nvme(
     session: &VortexSession,
@@ -554,29 +574,7 @@ async fn bench_host_shape_nvme(
                 }
                 total
             }
-            HostShape::AsyncStream => {
-                // DataFusion `ExecutionPlan::execute(partition)` spawns `threads` partition streams
-                // sharing `Arc<Scan>`'s lock-free work-stealing frontier!
-                let mut join_handles = Vec::with_capacity(threads);
-                for _ in 0..threads {
-                    let scan_p = Arc::clone(&scan);
-                    let drv_p: Arc<dyn HostIoDriver> = Arc::clone(&driver) as _;
-                    join_handles.push(tokio::spawn(async move {
-                        let mut stream = RecordBatchStream::try_new(scan_p, 1, drv_p)?;
-                        let mut count = 0usize;
-                        while let Some(item) = stream.next().await {
-                            let rb = item?;
-                            count += rb.num_rows();
-                        }
-                        Ok::<usize, vortex::error::VortexError>(count)
-                    }));
-                }
-                let mut total = 0usize;
-                for jh in join_handles {
-                    total += jh.await??;
-                }
-                total
-            }
+            HostShape::AsyncStream => count_partitions(&scan, threads, driver).await?,
             HostShape::SyncPull => {
                 // DuckDB `TableFunction` / ClickHouse `ISource`: `threads` pipeline workers pulling `next_batch()`.
                 let mut hs = Vec::with_capacity(threads);
@@ -1221,31 +1219,7 @@ async fn bench_row_limit_case(
         let scan = Arc::new(builder.start());
 
         let num_parts = if row_limit.is_some() { 1 } else { 8 };
-        let mut total_rows = 0usize;
-        if is_cloud {
-            let mut stream =
-                RecordBatchStream::try_new(Arc::clone(&scan), num_parts, Arc::clone(&host_drv))?;
-            while let Some(item) = stream.next().await {
-                total_rows += item?.num_rows();
-            }
-        } else {
-            let mut jhs = Vec::with_capacity(num_parts);
-            for _ in 0..num_parts {
-                let scan_p = Arc::clone(&scan);
-                let drv_p = Arc::clone(&host_drv);
-                jhs.push(tokio::spawn(async move {
-                    let mut stream = RecordBatchStream::try_new(scan_p, 1, drv_p)?;
-                    let mut n = 0usize;
-                    while let Some(item) = stream.next().await {
-                        n += item?.num_rows();
-                    }
-                    Ok::<usize, vortex::error::VortexError>(n)
-                }));
-            }
-            for jh in jhs {
-                total_rows += jh.await??;
-            }
-        }
+        let total_rows = count_partitions(&scan, num_parts, host_drv).await?;
         let tel = scan.telemetry();
         drop(scan);
         drop(stage_scope);

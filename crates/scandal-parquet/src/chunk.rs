@@ -142,9 +142,6 @@ pub struct ParquetColumnChunk {
 }
 
 impl ParquetColumnChunk {
-    /// Default decode batch size for nested `ShreddedPack` readers.
-    pub const DEFAULT_BATCH_SIZE: usize = 65_536;
-
     /// Constructs a `ParquetColumnChunk` for `(window_range, col_meta)`.
     #[allow(clippy::too_many_arguments)]
     #[must_use]
@@ -781,10 +778,15 @@ impl ParquetRowGroupShared {
         };
         let group = self.metadata.row_group(self.row_group_idx);
         let indexed = |leaf| {
+            let state = self.shared_dicts.column(leaf);
+            if let Some(cached) = state.locations.get() {
+                return cached.is_some();
+            }
             let Some(offset) = index.offset_index(self.row_group_idx, leaf) else {
+                let _ = state.locations.set(None);
                 return false;
             };
-            group.columns().get(leaf).is_some_and(|column| {
+            let sound = group.columns().get(leaf).is_some_and(|column| {
                 PageRangePlanner::validate_chunk_bounds(column, self.file_len).is_ok_and(|range| {
                     PageRangePlanner::offset_index_is_sound(
                         offset.page_locations(),
@@ -792,7 +794,11 @@ impl ParquetRowGroupShared {
                         self.rg_rows,
                     )
                 })
-            })
+            });
+            let _ = state
+                .locations
+                .set(sound.then(|| Arc::from(offset.page_locations().as_slice())));
+            sound
         };
         let all_indexed = match projected {
             Some(leaves) => !leaves.is_empty() && leaves.iter().copied().all(indexed),

@@ -4,7 +4,7 @@
 use vortex::array::ExecutionCtx;
 use vortex::array::arrays::BoolArray;
 use vortex::array::arrays::bool::BoolArrayExt;
-use vortex::buffer::BitBuffer;
+use vortex::buffer::{BitBuffer, BitChunks};
 use vortex::error::VortexResult;
 
 use crate::duckdb::VectorRef;
@@ -38,19 +38,38 @@ impl ColumnExporter for BoolExporter {
         vector: &mut VectorRef,
         _ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
-        // DuckDB uses byte bools, not bit bools.
-        // maybe we can convert into these from a compressed array sometimes?.
-        // Unpack the bits directly into the destination byte slice, avoiding the
-        // throwaway `Vec<bool>` allocation and the extra copy pass. The sliced
-        // iterator already accounts for the buffer's bit offset.
-        let dst = unsafe { vector.as_slice_mut(len) };
-        for (slot, bit) in dst
-            .iter_mut()
-            .zip(self.bit_buffer.slice(offset..(offset + len)).iter())
-        {
-            *slot = bit;
+        // Unpack a word at a time into DuckDB byte booleans. BitChunks
+        // accounts for sliced input and never reads beyond a partial word.
+        const BOOL_LUT: [u64; 256] = {
+            let mut lut = [0u64; 256];
+            let mut b = 0usize;
+            while b < 256 {
+                let mut word = 0u64;
+                let mut bit = 0usize;
+                while bit < 8 {
+                    if (b & (1 << bit)) != 0 {
+                        word |= 1u64 << (bit * 8);
+                    }
+                    bit += 1;
+                }
+                lut[b] = word;
+                b += 1;
+            }
+            lut
+        };
+        let bits = &self.bit_buffer;
+        let words = BitChunks::new(bits.inner().as_slice(), bits.offset() + offset, len);
+        let tail = words.remainder_bits();
+        let dst = unsafe { vector.as_slice_mut::<u8>(len) };
+        let (blocks, remainder) = dst.as_chunks_mut::<64>();
+        for (block, word) in blocks.iter_mut().zip(words) {
+            for (k, chunk) in block.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                *chunk = BOOL_LUT[((word >> (k * 8)) & 0xFF) as usize].to_le_bytes();
+            }
         }
-
+        for (i, byte) in remainder.iter_mut().enumerate() {
+            *byte = u8::from(tail & (1 << i) != 0);
+        }
         Ok(())
     }
 }
@@ -109,6 +128,26 @@ mod tests {
                 iter::repeat_n("true", 66).collect::<Vec<&str>>().join(", ")
             )
         );
+    }
+
+    #[test]
+    fn unpack_shifted_words_and_tail() {
+        let bits = (0..150)
+            .map(|i| i % 3 == 0 || i % 17 == 1)
+            .collect::<Vec<_>>();
+        let arr = BoolArray::from_iter(bits.iter().copied());
+        let mut chunk = DataChunk::new([LogicalType::new(cpp::duckdb_type::DUCKDB_TYPE_BOOLEAN)]);
+        let mut ctx = SESSION.create_execution_ctx();
+        let exporter = new_exporter(arr, &mut ctx).unwrap();
+        for start in 0..8 {
+            exporter
+                .export(start, 137, chunk.get_vector_mut(0), &mut ctx)
+                .unwrap();
+            assert_eq!(
+                chunk.get_vector(0).as_slice_with_len::<bool>(137),
+                &bits[start..start + 137]
+            );
+        }
     }
 
     #[test]

@@ -8,6 +8,9 @@ use datafusion::catalog::TableProvider as _;
 use datafusion::common::ScalarValue;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::stats::Precision;
+use datafusion::execution::TaskContext;
+use datafusion::execution::memory_pool::GreedyMemoryPool;
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{
@@ -459,7 +462,7 @@ async fn coalescing_gap_does_not_replan_the_scan() -> Result<(), Box<dyn std::er
             opened.io.scheduler().object_rtt_ns_hint(),
             ObjectLatencyProfile::object_store().rtt_ns,
         );
-        let state = exec.init_shared_state()?;
+        let state = exec.init_shared_state(&ctx.task_ctx())?;
         observations.push((
             parts.len(),
             state.scan().options().max_expansion_permits_per_scan,
@@ -502,6 +505,67 @@ async fn two_row_scan() -> Result<(SessionContext, ScandalExec), Box<dyn std::er
     drop(plan);
     drop(provider);
     Ok((ctx, exec))
+}
+
+#[tokio::test]
+async fn standalone_segments_charge_the_task_but_shared_segments_keep_their_owner()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (ctx, exec) = two_row_scan().await?;
+    let unlimited = exec.init_shared_state(&ctx.task_ctx())?;
+    assert!(unlimited.io.scheduler().budget().is_none());
+    let env = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(GreedyMemoryPool::new(65536)))
+        .build_arc()?;
+    let task = TaskContext::default().with_runtime(env);
+    let pool = task.memory_pool();
+    let before = pool.reserved();
+    let standalone = exec.init_shared_state(&task)?;
+    let permit = standalone
+        .io
+        .scheduler()
+        .budget()
+        .and_then(|budget| budget.try_reserve_resident_bytes(4096))
+        .ok_or("standalone reservation")?;
+    assert_eq!(pool.reserved(), before + 4096);
+    drop(permit);
+    assert_eq!(pool.reserved(), before);
+    let runtime = ScanRuntimeBuilder::new()
+        .with_memory_budget_bytes(65536)
+        .build();
+    let shared = exec
+        .with_runtime(Arc::clone(&runtime))
+        .init_shared_state(&task)?;
+    let _permit = shared
+        .io
+        .scheduler()
+        .budget()
+        .and_then(|budget| budget.try_reserve_resident_bytes(4096))
+        .ok_or("runtime reservation")?;
+    assert_eq!(pool.reserved(), before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn output_size_preserves_duplicate_and_empty_projections()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_, exec) = two_row_scan().await?;
+    let task = Arc::new(
+        TaskContext::default().with_session_config(SessionConfig::new().with_batch_size(1)),
+    );
+    for projection in [vec![0, 0], vec![]] {
+        let width = projection.len();
+        let plan = exec.clone_with_projection_and_row_address(projection, false)?;
+        let batches = collect(Arc::new(plan), Arc::clone(&task)).await?;
+        assert_eq!(batches.len(), 2);
+        for batch in batches {
+            assert_eq!(batch.num_rows(), 1);
+            assert_eq!(batch.num_columns(), width);
+            if width == 2 {
+                assert_eq!(batch.column(0), batch.column(1));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -586,6 +650,42 @@ async fn late_runtime_binding_outlives_the_provider_and_resets_after_execution()
     assert_eq!(runtimes[0].io_router().registered_count(), 0);
     drop(exec);
     assert_eq!(runtimes[1].io_router().registered_count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn static_and_dynamic_filter_pushdown_preserves_static_conjunct()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_ctx, exec) = two_row_scan().await?;
+    let id = physical_col("id", exec.table_schema())?;
+    let static_pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::clone(&id),
+        Operator::Gt,
+        physical_lit(0_i64),
+    ));
+    let dyn_pred: Arc<dyn PhysicalExpr> =
+        Arc::new(DynamicFilterPhysicalExpr::new(vec![id], physical_lit(true)));
+    let combined: Arc<dyn PhysicalExpr> =
+        Arc::new(BinaryExpr::new(static_pred, Operator::And, dyn_pred));
+    let child_result = ChildPushdownResult {
+        parent_filters: vec![ChildFilterPushdownResult {
+            filter: combined,
+            child_results: vec![],
+        }],
+        self_filters: vec![],
+    };
+    let config = ConfigOptions::default();
+    let prop =
+        exec.handle_child_pushdown_result(FilterPushdownPhase::Post, child_result, &config)?;
+    assert!(matches!(prop.filters.as_slice(), [PushedDown::No]));
+    let updated = prop
+        .updated_node
+        .ok_or("expected updated node with static and dynamic filters")?;
+    let updated_exec = (updated.as_ref() as &dyn Any)
+        .downcast_ref::<ScandalExec>()
+        .ok_or("expected ScandalExec")?;
+    assert_eq!(updated_exec.pushed_predicates.len(), 1);
+    assert_eq!(updated_exec.dynamic_filters.len(), 1);
     Ok(())
 }
 

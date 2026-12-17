@@ -5,6 +5,7 @@ use std::ffi::CStr;
 use std::ffi::c_void;
 use std::ops::Range;
 use std::ptr;
+use std::sync::OnceLock;
 
 use bitvec::slice::BitSlice;
 use bitvec::view::BitView;
@@ -45,7 +46,8 @@ pub(crate) struct ValidityData {
     reason = "DuckDB vector size always fits in usize"
 )]
 pub fn duckdb_vector_size() -> usize {
-    unsafe { cpp::duckdb_vector_size() as usize }
+    static SIZE: OnceLock<usize> = OnceLock::new();
+    *SIZE.get_or_init(|| unsafe { cpp::duckdb_vector_size() as usize })
 }
 
 lifetime_wrapper!(Vector, cpp::duckdb_vector, cpp::duckdb_destroy_vector);

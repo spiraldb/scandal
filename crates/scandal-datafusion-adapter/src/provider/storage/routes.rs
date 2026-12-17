@@ -73,19 +73,20 @@ impl TableIo {
                 )
             }
             Source::Store { store, .. } => {
-                let driver = Arc::new(ObjectStoreDriver::new(
-                    Arc::clone(store),
-                    tokio::runtime::Handle::try_current().ok(),
-                ));
+                // The pump owns execution, including across caller runtimes.
+                let driver = Arc::new(ObjectStoreDriver::new(Arc::clone(store), None));
                 (
                     Arc::<ObjectStoreDriver>::clone(&driver),
                     Destination::Store(driver),
                 )
             }
         };
+        let executor = tokio::runtime::Handle::try_current()
+            .ok()
+            .filter(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
         Self::new(
             source,
-            SharedIoPump::try_new(scheduler, driver)
+            SharedIoPump::with_executor(scheduler, driver, executor)
                 .unwrap_or_else(|_| unreachable!("standalone driver")),
             destination,
             coalesce,

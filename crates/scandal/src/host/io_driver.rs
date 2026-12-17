@@ -106,7 +106,7 @@ pub trait HostIoDriver: Send + Sync + fmt::Debug + std::any::Any {
     /// (`None` leaves the request for asynchronous submission).
     fn execute_read_sync(
         &self,
-        _pr: PhysicalRead,
+        _pr: &PhysicalRead,
     ) -> Option<SharedVortexResult<PhysicalReadResult>> {
         None
     }
@@ -159,7 +159,7 @@ pub trait HostIoDriver: Send + Sync + fmt::Debug + std::any::Any {
         let reads = scheduler.issue_reads(None, max_batch);
         let count = reads.len();
         for (read, ack) in reads {
-            let result = self.execute_read_sync(read).unwrap_or_else(|| {
+            let result = self.execute_read_sync(&read).unwrap_or_else(|| {
                 Err(Arc::new(vortex_err!(
                     "asynchronous transport needs an I/O pump"
                 )))
@@ -326,9 +326,9 @@ impl HostIoDriver for MemoryObjectDriver {
 
     fn execute_read_sync(
         &self,
-        pr: PhysicalRead,
+        pr: &PhysicalRead,
     ) -> Option<SharedVortexResult<PhysicalReadResult>> {
-        Some(self.exec_sync_one(&pr))
+        Some(self.exec_sync_one(pr))
     }
 
     fn execute_read<'a>(
@@ -601,9 +601,9 @@ impl HostIoDriver for LocalFileDriver {
 
     fn execute_read_sync(
         &self,
-        pr: PhysicalRead,
+        pr: &PhysicalRead,
     ) -> Option<SharedVortexResult<PhysicalReadResult>> {
-        Some(self.pread_one(&pr))
+        Some(self.pread_one(pr))
     }
 
     fn execute_read<'a>(
@@ -778,7 +778,7 @@ mod tests {
         // 1. Aligned interior range (`Alignment::new(64)`)
         let align64 = Alignment::new(64);
         let res1 = match driver
-            .execute_read_sync(make_pr(1, ByteRead::range_aligned(137, 4_096, align64)))
+            .execute_read_sync(&make_pr(1, ByteRead::range_aligned(137, 4_096, align64)))
         {
             Some(Ok(r)) => r,
             other => unreachable!("expected aligned range read success, got {other:?}"),
@@ -790,7 +790,7 @@ mod tests {
 
         // 2. Zero-length read (`len == 0`) with 64-byte alignment
         let res_zero =
-            match driver.execute_read_sync(make_pr(2, ByteRead::range_aligned(500, 0, align64))) {
+            match driver.execute_read_sync(&make_pr(2, ByteRead::range_aligned(500, 0, align64))) {
                 Some(Ok(r)) => r,
                 other => unreachable!("expected zero-length read success, got {other:?}"),
             };
@@ -798,7 +798,7 @@ mod tests {
         assert!(res_zero.bytes.as_host().is_aligned(align64));
 
         // 3. Suffix read (`ByteRead::suffix(512)`)
-        let res_suf = match driver.execute_read_sync(make_pr(3, ByteRead::suffix(512))) {
+        let res_suf = match driver.execute_read_sync(&make_pr(3, ByteRead::suffix(512))) {
             Some(Ok(r)) => r,
             other => unreachable!("expected suffix read success, got {other:?}"),
         };
@@ -809,7 +809,7 @@ mod tests {
         assert_eq!(res_suf.object_len_bytes, Some(16_384));
 
         // 4. Read extending past EOF must fail cleanly without uninitialized exposure!
-        let eof_res = driver.execute_read_sync(make_pr(4, ByteRead::range(16_000, 1_024)));
+        let eof_res = driver.execute_read_sync(&make_pr(4, ByteRead::range(16_000, 1_024)));
         assert!(
             matches!(eof_res, Some(Err(_))),
             "expected UnexpectedEof error when reading past EOF, got {eof_res:?}"
@@ -817,7 +817,7 @@ mod tests {
 
         // 5. Partial-read loop verification via Unix FIFO / pipe (`pread` not seekable on pipes,
         //    so verify overflow offset rejection cleanly as well).
-        let overflow_res = driver.execute_read_sync(make_pr(5, ByteRead::range(u64::MAX - 4, 16)));
+        let overflow_res = driver.execute_read_sync(&make_pr(5, ByteRead::range(u64::MAX - 4, 16)));
         assert!(
             matches!(overflow_res, Some(Err(_))),
             "expected offset overflow error, got {overflow_res:?}"

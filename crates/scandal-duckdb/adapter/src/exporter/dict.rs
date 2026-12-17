@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use num_traits::AsPrimitive;
 use vortex::array::Canonical;
@@ -16,7 +17,7 @@ use vortex::array::match_each_integer_ptype;
 use vortex::dtype::IntegerPType;
 use vortex::error::VortexResult;
 use vortex::error::vortex_ensure;
-use vortex::mask::Mask;
+use vortex::mask::{Mask, MaskValues};
 
 use crate::duckdb::ReusableDict;
 use crate::duckdb::SelectionVector;
@@ -25,14 +26,13 @@ use crate::exporter::ColumnExporter;
 use crate::exporter::DictionaryParts;
 use crate::exporter::all_invalid;
 use crate::exporter::cache::ConversionCache;
-use crate::exporter::cached_values_dict;
 use crate::exporter::constant;
 use crate::exporter::new_array_exporter;
 
 struct DictExporter<I: IntegerPType> {
     // Store the dictionary values once and export the same dictionary with each codes chunk.
-    values: ReusableDict,
-    values_key: usize,
+    values: Arc<ReusableDict>,
+    nulls: Option<(Arc<MaskValues>, u32)>,
     values_len: usize,
     codes: PrimitiveArray,
     codes_type: PhantomData<I>,
@@ -65,25 +65,22 @@ pub(crate) fn new_exporter_with_flatten(
         flatten = true;
     }
 
-    match validity.execute_mask(codes_len, ctx)? {
-        Mask::AllTrue(_) => {}
+    let nulls = match validity.execute_mask(codes_len, ctx)? {
+        Mask::AllTrue(_) => None,
         Mask::AllFalse(_) => return Ok(all_invalid::new_exporter()),
-        Mask::Values(_) => {
-            // duckdb cannot have a dictionary with validity in the codes, so flatten the array and
-            // apply the validity mask there.
-            flatten = true;
-        }
-    }
-
-    let values_key = values.addr();
+        Mask::Values(mask) => match u32::try_from(values.len()) {
+            Ok(slot) => Some((mask, slot)),
+            Err(_) => {
+                flatten = true;
+                None
+            }
+        },
+    };
 
     // A filtered chunk can keep far fewer rows than its dictionary has values. Exporting the whole
     // dictionary then decodes values no row uses, so take the used values instead, unless an
     // earlier export of the same values already paid for them.
-    if codes_len < values.len()
-        && !cache.dict_cache.contains_key(&values_key)
-        && !cache.canonical_cache.contains_key(&values_key)
-    {
+    if codes_len < values.len() && !cache.has_values(values, nulls.is_some()) {
         return new_array_exporter(
             array
                 .clone()
@@ -96,20 +93,7 @@ pub(crate) fn new_exporter_with_flatten(
     }
 
     if flatten {
-        let canonical = cache
-            .canonical_cache
-            .get(&values_key)
-            .map(|entry| entry.value().1.clone());
-        let canonical = match canonical {
-            Some(c) => c,
-            None => {
-                let canonical = values.clone().execute::<Canonical>(ctx)?;
-                cache
-                    .canonical_cache
-                    .insert(values_key, (values.clone(), canonical.clone()));
-                canonical
-            }
-        };
+        let canonical = cache.canonical(values.clone(), ctx)?;
         return new_array_exporter(
             DictArray::new(codes.clone(), canonical.into_array())
                 .into_array()
@@ -120,14 +104,29 @@ pub(crate) fn new_exporter_with_flatten(
         );
     }
 
+    let reusable_dict = if let Some(cached) = cache.get_dictionary(values, nulls.is_some()) {
+        cached
+    } else {
+        // Avoid building a dictionary when every code resolves to NULL.
+        if !values.is_empty()
+            && values.dtype().is_nullable()
+            && values
+                .validity()?
+                .execute_mask(values.len(), ctx)?
+                .all_false()
+        {
+            return Ok(all_invalid::new_exporter());
+        }
+        cache.dictionary(values.clone(), ctx, nulls.is_some())?
+    };
+
     let codes = codes.clone().execute::<PrimitiveArray>(ctx)?;
     let values_len = values.len();
-    let reusable_dict = cached_values_dict(values.clone(), cache, ctx)?;
 
     match_each_integer_ptype!(codes.ptype(), |I| {
         Ok(Box::new(DictExporter {
             values: reusable_dict,
-            values_key,
+            nulls,
             values_len,
             codes,
             codes_type: PhantomData::<I>,
@@ -140,18 +139,28 @@ impl<I: IntegerPType + AsPrimitive<u32>> DictionaryParts for DictExporter<I> {
         &self.values
     }
 
-    fn values_key(&self) -> usize {
-        self.values_key
-    }
-
     fn write_codes(&self, offset: usize, codes: &mut [u32]) -> VortexResult<()> {
         let src = &self.codes.as_slice::<I>()[offset..offset + codes.len()];
 
         // A negative code becomes `usize::MAX`, so the bounds check below rejects it.
         let mut max_code = 0;
-        for (dst, src) in codes.iter_mut().zip(src) {
-            max_code = max_code.max(src.to_usize().unwrap_or(usize::MAX));
-            *dst = src.as_();
+        match &self.nulls {
+            None => {
+                for (dst, src) in codes.iter_mut().zip(src) {
+                    max_code = max_code.max(src.to_usize().unwrap_or(usize::MAX));
+                    *dst = src.as_();
+                }
+            }
+            Some((valid, slot)) => {
+                for (i, (dst, src)) in codes.iter_mut().zip(src).enumerate() {
+                    if !valid.value(offset + i) {
+                        *dst = *slot;
+                        continue;
+                    }
+                    max_code = max_code.max(src.to_usize().unwrap_or(usize::MAX));
+                    *dst = src.as_();
+                }
+            }
         }
 
         // DuckDB does not check the selection vector of a dictionary vector, so every code must
@@ -271,6 +280,33 @@ mod tests {
     }
 
     #[test]
+    fn nested_constant_dictionary_supports_nonzero_outer_codes() -> VortexResult<()> {
+        let inner = DictArray::try_new(
+            buffer![0u32, 0, 0].into_array(),
+            ConstantArray::new(42i32, 1).into_array(),
+        )?;
+        let outer = DictArray::try_new(buffer![2u32, 1, 2].into_array(), inner.into_array())?;
+        let cache = ConversionCache::default();
+        let mut chunk = DataChunk::new([LogicalType::int32()]);
+        let exporter = new_exporter(&outer, &cache)?;
+        let mut values = exporter.as_dictionary().unwrap().values().clone();
+        chunk.get_vector_mut(0).reference(values.vector());
+        chunk.set_len(3);
+        assert!(String::try_from(&*chunk)?.contains("FLAT INTEGER: 3 = [ 42, 42, 42]"));
+        chunk.reset();
+        exporter.export(
+            0,
+            3,
+            chunk.get_vector_mut(0),
+            &mut SESSION.create_execution_ctx(),
+        )?;
+        chunk.set_len(3);
+        chunk.get_vector_mut(0).flatten();
+        assert!(String::try_from(&*chunk)?.contains("FLAT INTEGER: 3 = [ 42, 42, 42]"));
+        Ok(())
+    }
+
+    #[test]
     fn test_constant_dict_null() -> VortexResult<()> {
         let arr = DictArray::new(
             PrimitiveArray::from_option_iter([None::<u32>, None]).into_array(),
@@ -295,6 +331,26 @@ mod tests {
 "#
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_codes_over_null_values_never_cache_a_constant_dictionary() -> VortexResult<()> {
+        let arr = DictArray::try_new(
+            PrimitiveArray::from_option_iter([Some(0u8), None, Some(1)]).into_array(),
+            PrimitiveArray::from_option_iter([None::<i32>, None]).into_array(),
+        )?;
+        let cache = ConversionCache::default();
+        let mut chunk = DataChunk::new([LogicalType::int32()]);
+        new_exporter(&arr, &cache)?.export(
+            0,
+            3,
+            chunk.get_vector_mut(0),
+            &mut SESSION.create_execution_ctx(),
+        )?;
+        chunk.set_len(3);
+        assert!(!cache.has_dictionaries());
+        assert!(String::try_from(&*chunk)?.contains("CONSTANT INTEGER: 3 = [ NULL]"));
         Ok(())
     }
 
@@ -324,7 +380,7 @@ mod tests {
         assert_eq!(
             String::try_from(&*flat_chunk)?,
             r#"Chunk - [1 Columns]
-- FLAT INTEGER: 3 = [ NULL, 10, NULL]
+- DICTIONARY INTEGER: 3 = [ NULL, 10, NULL]
 "#
         );
 
@@ -352,7 +408,7 @@ mod tests {
 - FLAT VARCHAR: 2 = [ d, b]
 "#
         );
-        assert!(cache.dict_cache.is_empty());
+        assert!(!cache.has_dictionaries());
 
         Ok(())
     }

@@ -36,9 +36,12 @@ use vortex_expr::{Expression, and_collect};
 
 use super::rule::PostUnnestTransform;
 use crate::exec::{
-    ScanStreams, ScandalExec, ScandalExecTelemetry, SharedScanState, reconcile_column_array,
+    ScanOutput, ScanStreams, ScandalExec, ScandalExecTelemetry, SharedScanState,
+    reconcile_column_array,
 };
-use crate::expr::{PushedPredicate, extract_open_time_dynamic_pruning, is_infallible};
+use crate::expr::{
+    PushedPredicate, dynamic_conjuncts, extract_open_time_dynamic_pruning, is_infallible,
+};
 use crate::provider::vortex_to_df_err;
 
 /// DataFusion 56 [`ExecutionPlan`] executing fused `Emit::Unnest` directly over [`ScandalExec`].
@@ -183,10 +186,11 @@ impl ScandalUnnestExec {
         ))
     }
 
-    async fn init_shared_state(&self) -> DFResult<SharedScanState> {
+    async fn init_shared_state(&self, task: &TaskContext) -> DFResult<SharedScanState> {
         let open_dyn = extract_open_time_dynamic_pruning(self.source.dynamic_filters());
 
         let opened = self.source.open_plan_for_custom_request(
+            task,
             &[],
             &[],
             self.out_partitions,
@@ -378,9 +382,32 @@ impl ExecutionPlan for ScandalUnnestExec {
             }
 
             if DynamicFilterTracking::classify(&remapped).contains_dynamic_filter() {
-                new_dynamic.push(remapped);
+                for conjunct in datafusion::physical_expr::split_conjunction(&remapped) {
+                    if DynamicFilterTracking::classify(conjunct).contains_dynamic_filter() {
+                        for leaf in dynamic_conjuncts(conjunct) {
+                            new_dynamic.push(Arc::clone(leaf));
+                            updated = true;
+                        }
+                    } else if let Some(vx_expr) = converter.try_convert(conjunct, table_schema)?
+                        && is_infallible(&vx_expr)
+                    {
+                        let mut cols: Vec<FieldOrdinal> = collect_columns(conjunct)
+                            .into_iter()
+                            .filter_map(|c| {
+                                let idx = c.index();
+                                (idx < table_schema.fields().len()).then_some(FieldOrdinal(idx))
+                            })
+                            .collect();
+                        cols.sort_unstable();
+                        cols.dedup();
+                        let pred = PushedPredicate::new(vx_expr, cols);
+                        if !new_parent_preds.contains(&pred) {
+                            new_parent_preds.push(pred);
+                        }
+                        updated = true;
+                    }
+                }
                 statuses.push(PushedDown::No);
-                updated = true;
             } else if let Some(vx_expr) = converter.try_convert(&remapped, table_schema)?
                 && is_infallible(&vx_expr)
             {
@@ -448,7 +475,7 @@ impl ExecutionPlan for ScandalUnnestExec {
     fn execute(
         &self,
         partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
         let schema = Arc::clone(&self.schema);
         let post_transform = self.post_transform.clone();
@@ -456,10 +483,10 @@ impl ExecutionPlan for ScandalUnnestExec {
             partition,
             self.out_partitions,
             &self.metrics,
-            Arc::clone(&schema),
+            ScanOutput::raw(Arc::clone(&schema), &context),
             || {
                 let exec = self.clone_for_stream();
-                async move { exec.init_shared_state().await }
+                async move { exec.init_shared_state(&context).await }
             },
             move |batch: RecordBatch| {
                 finalize_unnest_record_batch(batch, &schema, post_transform.as_ref())
