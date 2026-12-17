@@ -1,5 +1,6 @@
 //! `Merge`: Sans-IO $K$-way LSM compaction / Merge-on-Read (`Merge`, `MergeProgress`, `MergeState`, `MergeStats`, `PayloadCombineMode`).
 
+mod ahead;
 pub(crate) mod cluster;
 pub(crate) mod combine;
 mod compute;

@@ -213,12 +213,10 @@ td { font-family: var(--sp-font-mono); white-space: nowrap; }
 .core-linear { stroke: var(--sp-ink-muted); stroke-dasharray: 3 5; fill: none; }
 .core-cursor { stroke: var(--sp-control-border); }
 .core-scan { --series: var(--sp-accent-ink); }
-.core-original { --series: var(--sp-chart-2); --dash: 8 4; }
 .core-native { --series: var(--sp-ink-muted); --dash: 2 4; }
 .core-plot polyline { stroke: var(--series); stroke-width: 2.5; stroke-dasharray: var(--dash, none); fill: none; }
 .core-plot circle { fill: var(--series); stroke: var(--sp-surface); stroke-width: 1.3; }
 .core-key { display: inline-block; width: 1.6rem; vertical-align: middle; margin-right: .55rem; border-top: 3px solid var(--series); }
-.core-original .core-key { border-top-style: dashed; }
 .core-native .core-key { border-top-style: dotted; }
 .core-view .core-scan { font-weight: 600; }
 .core-view #core-note { font-size: var(--sp-text-small); }

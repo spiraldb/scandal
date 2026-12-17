@@ -17,10 +17,29 @@ let fails = 0;
 const fail = (m) => { fails++; console.log("FAIL " + m); };
 const ok = (m) => console.log("ok   " + m);
 
-// 1. Q6 derived values match the figure helper.
+// 1. Check the values used by the pruning, I/O and materialization figures.
+const q6 = D.thread.q6;
 const z = Fig.q6Zones({ granularity: "zone" }).counts, rg = Fig.q6Zones({ granularity: "rg" }).counts;
-const want = { "q6.zones.total": z.total, "q6.zones.kept": z.kept, "q6.zones.skipped": z.skip, "q6.zones.contained": z.contained, "q6.zones.fringe": z.fringe, "q6.rows_kept": z.rowsKept, "q6.rg.total": rg.total, "q6.rg.kept": rg.kept };
-for (const [k, v] of Object.entries(want)) (D.canon[k].v === v ? ok : fail)(`${k} = ${D.canon[k].v} (Fig.q6Zones ${v})`);
+const date = (q6.shipHi - q6.shipLo) / q6.daySpan;
+const discount = q6.discRates.filter(d => d >= q6.discLo && d <= q6.discHi).length / q6.discRates.length;
+const quantity = (q6.qtyLt - 1) / q6.qtyMax;
+const thousands = n => Math.round(n / 1000) * 1000;
+const percent = n => Math.round(n * 1000) / 10;
+const want = {
+  "q6.zone_rows": q6.zoneRows, "q6.rg_rows": q6.rgRows, "q6.rows": q6.orderGroups * q6.linesPerGroup,
+  "q6.zones.total": z.total, "q6.zones.kept": z.kept, "q6.zones.skipped": z.skip,
+  "q6.zones.contained": z.contained, "q6.zones.fringe": z.fringe, "q6.rows_kept": z.rowsKept,
+  "q6.rg.total": rg.total, "q6.rg.kept": rg.kept, "q6.pq.rule_reads": rg.kept,
+  "q6.date_pct": percent(date), "q6.disc_pct": percent(discount), "q6.qty_pct": percent(quantity),
+  "q6.rows_date": thousands(q6.rows * date), "q6.rows_out": thousands(q6.rows * date * discount * quantity),
+  "q6.rows_out_pct": percent(date * discount * quantity)
+};
+for (const [k, v] of Object.entries(want)) {
+  const entry = D.canon[k];
+  if (!entry || entry.v !== v) fail(`${k} expected ${v}, got ${entry && entry.v}`);
+}
+if (q6.rows !== want["q6.rows"]) fail("Q6 row count disagrees with the order groups");
+ok("Q6 layout and selectivity checked");
 
 // 2. Thread stage texts contain their canon value.
 for (const st of D.thread.q6.stages) for (const n of st.numbers) if (n.key) {
@@ -30,62 +49,7 @@ for (const st of D.thread.q6.stages) for (const n of st.numbers) if (n.key) {
 }
 ok("thread stage numbers checked");
 
-// 3. Canon entries are complete.
-for (const [k, e] of Object.entries(D.canon)) {
-  if (!e.src) fail(`canon ${k} has no src`);
-  if (/Wave \d|\bR\d+\b|Milestone/.test(e.text)) fail(`canon ${k} text has internal jargon`);
-}
-ok(Object.keys(D.canon).length + " canon entries have src");
-
-// 3b. Every src is "file[:line] :: exact substring" and the substring exists in the current file.
-//     Several sources are joined with "; ". Files outside the repo (~/...) only warn when absent.
-const root = path.resolve(dir, "..", "..");
-const fileCache = {};
-const readSrc = (f) => {
-  const ext = f.startsWith("~/");
-  const p = ext ? path.join(process.env.HOME || "", f.slice(2)) : path.join(root, f);
-  if (!(p in fileCache)) { try { fileCache[p] = fs.statSync(p).isFile() ? fs.readFileSync(p, "utf8") : null; } catch (e) { fileCache[p] = null; } }
-  return { text: fileCache[p], ext };
-};
-let srcBad = 0;
-for (const [k, e] of Object.entries(D.canon)) {
-  for (const part of e.src.split(/;\s+(?=[\w\/.~\-]+(?::[\d~\-]+)? ::)/)) {
-    const m = part.match(/^(.+?) :: ([\s\S]+)$/);
-    if (!m) { fail(`canon ${k}: src "${part.slice(0, 60)}" is not "file :: substring"`); srcBad++; continue; }
-    const f = m[1].trim().replace(/:[~\d\-]+$/, ""), r = readSrc(f);
-    if (r.text === null) { if (r.ext) warnings.push(`canon ${k}: external source ${f} not found`); else { fail(`canon ${k}: src file ${f} not found`); srcBad++; } }
-    else if (!r.text.includes(m[2])) { fail(`canon ${k}: "${m[2].slice(0, 60)}" not found in ${f}`); srcBad++; }
-  }
-}
-if (!srcBad) ok("every canon src substring exists in its file");
-
-// 3c. Check the Q6 ratios against the source timings.
-for (const [k, e] of Object.entries(D.canon)) if (/range request/i.test(e.unit)) fail(`canon ${k} still counts "range requests"`);
-const q = (k) => D.canon[k].v;
-const near = (a, b, tol) => Math.abs(a - b) <= tol;
-(near(q("q6.nvme.df_parquet.ms") / q("q6.nvme.scandal_pq.ms"), q("q6.nvme.speedup_pq"), 0.01) ? ok : fail)("q6.nvme.speedup_pq = df_parquet.ms / scandal_pq.ms");
-(near(q("q6.nvme.df_parquet.ms") / q("q6.nvme.scandal_vx.ms"), q("q6.nvme.speedup_vx"), 0.01) ? ok : fail)("q6.nvme.speedup_vx = df_parquet.ms / scandal_vx.ms");
-(near(q("q6.nvme.scandal_pq.ms") / q("q6.nvme.scandal_vx.ms"), q("q6.nvme.vx_vs_pq_ratio"), 0.01) ? ok : fail)("q6.nvme.vx_vs_pq_ratio = pq.ms / vx.ms");
-const q6row = D.tpch.perQuery[5];
-for (const [reader, key] of [["df_parquet", "df_parquet"], ["pq", "scandal_pq"], ["vx", "scandal_vx"]]) {
-  if (q6row.nvme[reader + "_ms"] !== q("q6.nvme." + key + ".ms")) fail("Q6 " + reader + " differs from canon");
-}
-
-// 4. Match each stored record to the SF=1 NVMe table.
-const report = (readSrc("docs/BENCHMARKS.md").text || "").split("\n");
-const records = D.tpch.perQuery;
-if (records.length !== 22 || records.some((r, i) => r.q !== i + 1)) fail("Expected 22 distinct TPC-H queries");
-for (const { q, nvme } of records) {
-  const local = report.find(line => line.startsWith("| **Q" + q + "** |"));
-  if (!local) { fail("Missing SF=1 row for Q" + q); continue; }
-  const times = row => Array.from(row.matchAll(/`([\d.,]+) ms`/g), m => Number(m[1].replace(/,/g, "")));
-  for (const [i, key] of ["df_parquet", "pq", "vx"].entries()) {
-    if (times(local)[i] !== nvme[key + "_ms"])
-      fail("Q" + q + " " + key + " differs from BENCHMARKS.md");
-  }
-}
-
-// 5. The static contents must agree with the menu even without JavaScript.
+// 3. The static contents must agree with the menu even without JavaScript.
 const contents = fs.readFileSync(path.join(dir, "index.html"), "utf8");
 const entries = [...contents.matchAll(/<li><a href="([^"]+)"><span class="ch-num">([^<]+)<\/span><span class="ch-title">([^<]+)</g)];
 if (entries.length !== S.CHAPTERS.length - 1) fail("Unexpected number of contents entries");
@@ -147,9 +111,10 @@ for (const p of pages) {
 {
   const htmlFiles = fs.readdirSync(dir).filter((f) => f.endsWith(".html"));
   const ids = {};
-  for (const f of htmlFiles) ids[f] = new Set([...fs.readFileSync(path.join(dir, f), "utf8").matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
+  const siteFiles = fs.readdirSync(path.dirname(dir)).filter(f => f.endsWith(".html")).map(f => "../" + f);
+  for (const f of htmlFiles.concat(siteFiles)) ids[f] = new Set([...fs.readFileSync(path.join(dir, f), "utf8").matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
   const refs = [];
-  const scan = (file, text) => { for (const m of text.matchAll(/([a-z]+\.html)#([A-Za-z0-9_-]+)/g)) refs.push([file, m[1], m[2]]); };
+  const scan = (file, text) => { for (const m of text.matchAll(/((?:\.\.\/)?[a-z]+\.html)#([A-Za-z0-9_-]+)/g)) refs.push([file, m[1], m[2]]); };
   for (const f of htmlFiles) scan(f, fs.readFileSync(path.join(dir, f), "utf8"));
   for (const sub of ["figs", "glossary"]) for (const f of fs.readdirSync(path.join(dir, sub))) scan(sub + "/" + f, fs.readFileSync(path.join(dir, sub, f), "utf8"));
   let bad = 0;

@@ -535,6 +535,7 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
         Field::new("amount", DataType::Decimal128(18, 2), false),
         Field::new("day", DataType::Date32, false),
         Field::new("key", DataType::Int64, false),
+        Field::new("distinct_key", DataType::Int64, false),
     ]));
 
     let props = WriterProperties::builder()
@@ -545,6 +546,7 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
         .set_column_dictionary_enabled("mixed_dict_fallback".into(), true)
         .set_dictionary_page_size_limit(64)
         .set_column_dictionary_page_size_limit("key".into(), 1024)
+        .set_column_dictionary_page_size_limit("distinct_key".into(), 2048)
         .set_column_dictionary_enabled("delta_i32".into(), false)
         .set_column_encoding("delta_i32".into(), Encoding::DELTA_BINARY_PACKED)
         .set_column_dictionary_enabled("bss_f64".into(), false)
@@ -598,6 +600,7 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
             Arc::new(Int64Array::from_iter_values(
                 (0..128).map(|i| (1_i64 << 40) + i % 64),
             )),
+            Arc::new(Int64Array::from_iter_values(0_i64..128)),
         ],
     )
     .map_err(|e| vortex_err!("{e}"))?;
@@ -605,11 +608,15 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
     writer.close().map_err(pq_err)?;
     let file_bytes = Bytes::from(buf);
 
-    check_r18_scan(file_bytes.clone(), false)?;
-    check_r18_scan(file_bytes, true)
+    for indexed in [false, true] {
+        for random_access in [false, true] {
+            check_r18_scan(&file_bytes, indexed, random_access)?;
+        }
+    }
+    Ok(())
 }
 
-fn check_r18_scan(file_bytes: Bytes, indexed: bool) -> VortexResult<()> {
+fn check_r18_scan(file_bytes: &Bytes, indexed: bool, random_access: bool) -> VortexResult<()> {
     let (policy, granularity) = if indexed {
         (PageIndexPolicy::Required, SeekGranularity::Row)
     } else {
@@ -618,7 +625,7 @@ fn check_r18_scan(file_bytes: Bytes, indexed: bool) -> VortexResult<()> {
     let meta = Arc::new(
         ParquetMetaDataReader::new()
             .with_page_index_policy(policy)
-            .parse_and_finish(&file_bytes)
+            .parse_and_finish(file_bytes)
             .map_err(pq_err)?,
     );
 
@@ -640,6 +647,7 @@ fn check_r18_scan(file_bytes: Bytes, indexed: bool) -> VortexResult<()> {
     let mut request =
         ScanRequest::project_columns(schema_map.vortex_dtype(), None, ColumnSelection::all())?;
     request.hints.dict_cols = vec![FieldOrdinal(1), FieldOrdinal(8)];
+    request.hints.random_access = random_access;
     if !indexed {
         request.hints.dict_cols.push(FieldOrdinal(0));
     }
@@ -735,6 +743,16 @@ fn check_r18_scan(file_bytes: Bytes, indexed: bool) -> VortexResult<()> {
     assert!(matches!(physical(&all_fields[7].1), Plan::Leaf(_)));
     assert!(matches!(physical(&all_fields[8].1), Plan::Dict { .. }));
 
+    // With one value per row, a flat scan is smaller. Only a point lookup
+    // with separate page reads should share this unhinted dictionary.
+    let distinct = group.column(13);
+    assert!(is_all_dictionary_encoded(distinct));
+    assert!(distinct.uncompressed_size() > 8 * rows);
+    assert_eq!(
+        matches!(physical(&all_fields[13].1), Plan::Dict { .. }),
+        indexed && random_access
+    );
+
     // Run a full 4-worker scan over all columns.
     let request = ScanRequest::new(None, scandal::plan::Emit::project_all(plan.dtype()));
     let scan =
@@ -743,6 +761,7 @@ fn check_r18_scan(file_bytes: Bytes, indexed: bool) -> VortexResult<()> {
     let mut ctx = session.create_execution_ctx();
     let mut emitted = Vec::new();
     let mut keys = Vec::new();
+    let mut distinct_keys = Vec::new();
     loop {
         let mut all_done = true;
         for w in &mut workers {
@@ -789,6 +808,11 @@ fn check_r18_scan(file_bytes: Bytes, indexed: bool) -> VortexResult<()> {
                         .clone()
                         .execute::<PrimitiveArray>(&mut ctx)?;
                     keys.extend_from_slice(key.as_slice::<i64>());
+                    let distinct = fields
+                        .unmasked_field(13)
+                        .clone()
+                        .execute::<PrimitiveArray>(&mut ctx)?;
+                    distinct_keys.extend_from_slice(distinct.as_slice::<i64>());
                     emitted.extend_from_slice(compact.as_slice::<i32>());
                     all_done = false;
                 }
@@ -798,7 +822,7 @@ fn check_r18_scan(file_bytes: Bytes, indexed: bool) -> VortexResult<()> {
                 ScanWorkerProgress::Done => {}
             }
         }
-        let _ = ParquetIoPump::pump_in_memory(&scheduler, &file_bytes);
+        let _ = ParquetIoPump::pump_in_memory(&scheduler, file_bytes);
         if all_done {
             break;
         }
@@ -807,6 +831,7 @@ fn check_r18_scan(file_bytes: Bytes, indexed: bool) -> VortexResult<()> {
         keys.into_iter()
             .eq((0..128).map(|i| (1_i64 << 40) + i % 64))
     );
+    assert!(distinct_keys.into_iter().eq(0_i64..128));
     assert_eq!(emitted, (0..128).map(|i| i % 3).collect::<Vec<_>>());
     Ok(())
 }
