@@ -2,6 +2,8 @@
 //! [`IcebergDataFile`]: an Iceberg data file as a [`scandal::plan::LazyNode`].
 
 pub mod data_file;
+#[cfg(feature = "lowering")]
+mod lowering;
 pub mod metadata;
 pub mod pos_delete;
 pub mod puffin_dv;
