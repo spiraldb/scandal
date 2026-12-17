@@ -1,10 +1,9 @@
 //! Output schema for empty point results and key evidence lookup.
-use super::key_match::expand_row_set_ordinals;
 use super::{RandomPayloadProjection, RandomProbeBatch};
 use crate::morsel::CanonicalSlots;
 use crate::probe::projection::{ProbeOutput, ReadyProjection};
 use std::sync::Arc;
-use vortex_array::arrays::{ChunkedArray, PrimitiveArray};
+use vortex_array::arrays::ChunkedArray;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_buffer::BitBufferMut;
 use vortex_error::VortexResult;
@@ -21,83 +20,62 @@ impl RandomProbeBatch {
         chunk_specs: &[RandomPayloadProjection],
         wave: &mut ReadyProjection,
     ) -> VortexResult<RandomProbeBatch> {
-        let mut chunk_arrays: Vec<ArrayRef> = Vec::with_capacity(chunk_specs.len());
-        let mut scatter_pairs: Vec<(u32, u64)> = Vec::with_capacity(wave_len);
-        let mut found_flags = vec![false; wave_len];
-        let mut concat_offset = 0_u64;
-
-        for spec in chunk_specs {
-            if wave.rows(spec.projection_id).is_empty() {
-                continue;
-            }
-            let decoded = wave.decode(spec.projection_id, slots, ctx)?;
-            let decoded_len = u64::try_from(decoded.len()).unwrap_or(0);
-
-            let mappings_sorted = spec.mappings.windows(2).all(|w| w[0].0 <= w[1].0);
-            if mappings_sorted {
-                let mut cur_local: Option<u64> = None;
-                let mut cur_pos: u64 = 0;
-                for &(local_r, req_idx) in &spec.mappings {
-                    match cur_local {
-                        None => {
-                            cur_local = Some(local_r);
-                            cur_pos = 0;
-                        }
-                        Some(prev) if prev != local_r => {
-                            cur_local = Some(local_r);
-                            cur_pos += 1;
-                        }
-                        Some(_) => {}
-                    }
-                    let global_pos = concat_offset + cur_pos;
-                    scatter_pairs.push((req_idx, global_pos));
-                    if let Some(slot) = found_flags.get_mut(req_idx as usize) {
-                        *slot = true;
-                    }
-                }
-            } else {
-                let unique_ordinals = expand_row_set_ordinals(wave.rows(spec.projection_id));
-                for &(local_r, req_idx) in &spec.mappings {
-                    if let Ok(pos) = unique_ordinals.binary_search(&local_r) {
-                        let global_pos = concat_offset + (pos as u64);
-                        scatter_pairs.push((req_idx, global_pos));
-                        if let Some(slot) = found_flags.get_mut(req_idx as usize) {
-                            *slot = true;
-                        }
-                    }
-                }
-            }
-
-            concat_offset = concat_offset.saturating_add(decoded_len);
-            chunk_arrays.push(decoded);
-        }
-
-        let mut found_bits = BitBufferMut::with_capacity(wave_len);
-        for b in found_flags {
-            found_bits.append(b);
-        }
-        let found_mask = Mask::from_buffer(found_bits.freeze());
-
-        if scatter_pairs.is_empty() || chunk_arrays.is_empty() {
+        if chunk_specs.is_empty() {
             let empty_arr = Canonical::try_empty(&output.dtype)?.into_array();
             return Ok(RandomProbeBatch {
                 batch: empty_arr,
                 request_indices: Vec::new(),
-                found: found_mask,
+                found: Mask::new_false(wave_len),
                 wave_len,
             });
         }
 
-        scatter_pairs.sort_unstable();
+        let mut chunk_arrays: Vec<ArrayRef> = Vec::with_capacity(chunk_specs.len());
+        // Turn match counts into the next free output slot for each request.
+        let mut next = vec![0_usize; wave_len];
+        for spec in chunk_specs {
+            for &(_, request) in &spec.mappings {
+                next[request as usize] += 1;
+            }
+        }
+        let mut found_bits = BitBufferMut::with_capacity(wave_len);
+        let mut total = 0;
+        for slot in &mut next {
+            let count = *slot;
+            found_bits.append(count != 0);
+            *slot = total;
+            total += count;
+        }
+        let found_mask = Mask::from_buffer(found_bits.freeze());
+
+        let mut request_indices = vec![0; total];
+        let mut take_indices = ctx.allocator().zeroed::<u64>(total);
+        let mut position = 0_u64;
+        for spec in chunk_specs {
+            let decoded = wave.decode(spec.projection_id, slots, ctx)?;
+
+            // Both producers emit mappings in local row order. Each distinct row
+            // advances once, preserving physical order within each request.
+            debug_assert!(spec.mappings.is_sorted_by_key(|&(row, _)| row));
+            let start = position;
+            for group in spec.mappings.chunk_by(|a, b| a.0 == b.0) {
+                for &(_, request) in group {
+                    let slot = &mut next[request as usize];
+                    request_indices[*slot] = request;
+                    take_indices[*slot] = position;
+                    *slot += 1;
+                }
+                position += 1;
+            }
+            debug_assert_eq!(position - start, decoded.len() as u64);
+            chunk_arrays.push(decoded);
+        }
 
         let concatenated = if chunk_arrays.len() == 1 {
             chunk_arrays.remove(0)
         } else {
             ChunkedArray::try_new(chunk_arrays, output.dtype.clone())?.into_array()
         };
-
-        let request_indices: Vec<u32> = scatter_pairs.iter().map(|&(r, _)| r).collect();
-        let take_indices: Vec<u64> = scatter_pairs.iter().map(|&(_, g)| g).collect();
 
         let is_identity = take_indices.len() == concatenated.len()
             && take_indices
@@ -108,9 +86,8 @@ impl RandomProbeBatch {
         let final_batch = if is_identity {
             concatenated.execute::<Canonical>(ctx)?.into_array()
         } else {
-            let idx_arr = PrimitiveArray::from_iter(take_indices).into_array();
             concatenated
-                .take(idx_arr)?
+                .take(take_indices.into_array())?
                 .execute::<Canonical>(ctx)?
                 .into_array()
         };
