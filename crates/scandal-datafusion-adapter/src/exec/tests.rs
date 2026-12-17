@@ -657,15 +657,14 @@ async fn late_runtime_binding_outlives_the_provider_and_resets_after_execution()
 async fn static_and_dynamic_filter_pushdown_preserves_static_conjunct()
 -> Result<(), Box<dyn std::error::Error>> {
     let (_ctx, exec) = two_row_scan().await?;
+    let id = physical_col("id", exec.table_schema())?;
     let static_pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-        physical_col("id", 0),
+        Arc::clone(&id),
         Operator::Gt,
         physical_lit(0_i64),
     ));
-    let dyn_pred: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
-        vec![physical_col("id", 0)],
-        physical_lit(true),
-    ));
+    let dyn_pred: Arc<dyn PhysicalExpr> =
+        Arc::new(DynamicFilterPhysicalExpr::new(vec![id], physical_lit(true)));
     let combined: Arc<dyn PhysicalExpr> =
         Arc::new(BinaryExpr::new(static_pred, Operator::And, dyn_pred));
     let child_result = ChildPushdownResult {

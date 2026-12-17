@@ -9,11 +9,9 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::JoinType;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::joins::{HashJoinExecBuilder, PartitionMode};
-use datafusion::physical_plan::metrics::BaselineMetrics;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{ExecutionPlan, execute_input_stream};
 use datafusion_datasource::memory::MemorySourceConfig;
-use futures::TryStreamExt;
 use scandal::operator::probe::MatchMode;
 
 use super::{PreparedProbe, ProbeBuild, ScandalSortedProbeExec};
