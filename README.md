@@ -166,6 +166,7 @@ The [executable host loops](crates/scandal/tests/operators.rs) call `step()` and
 | **Hosts** | [`crates/scandal-ffi`](crates/scandal-ffi) | Thin C ABI (`cdylib`/`staticlib`, [`include/scandal.h`](crates/scandal-ffi/include/scandal.h)) exporting `Scan`, `RandomProbe`, `Splitter`, and custom C I/O callbacks over the Arrow C Data Interface (`FFI_ArrowArrayStream`) |
 | **Hosts** | [`scandal-duckdb-adapter`](crates/scandal-duckdb/adapter) | DuckDB bridge, native filesystem, allocator and batch export. A plugin can register its own plan or file reader with `register_table_scan`. |
 | **Hosts** | [`crates/scandal-duckdb`](crates/scandal-duckdb) | Standalone DuckDB extension. Bundles `read_vortex` and registers `scandal_vortex`, `scandal_parquet` and `scandal_duckdb` with their SQL arguments and configured readers. |
+| **Benchmarks** | [`crates/scandal-lance-bench`](crates/scandal-lance-bench) | Paired scans of the same Lance data through Scandal, native Lance and DataFusion with Lance |
 | **Benchmarks** | [`crates/scandal-bench`](crates/scandal-bench) | Full TPC-H, ClickBench, Cloud S3, multi-query runtime, probes, `Merge`, and memory-budget benchmark suite |
 
 ---
@@ -223,6 +224,8 @@ cargo test --manifest-path crates/scandal-duckdb/Cargo.toml
 ```
 
 ### Run benchmarks
+
+The [Lance comparison](crates/scandal-lance-bench/README.md) generates a local dataset and validates the values returned by each reader before timing. The [benchmark host](crates/scandal-lance-bench/src/engines.rs) also shows how to bind files and a table snapshot to a Tokio runtime.
 
 See the [flagship benchmarks and paired samples](docs/performance/flagships.md) for filtered counts, Top-N, metadata aggregates, string grouping and repeated point lookups.
 
