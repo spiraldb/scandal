@@ -6431,6 +6431,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "scandal-lance-bench"
+version = "0.1.0"
+dependencies = [
+ "arrow 58.4.2",
+ "arrow 60.2.0",
+ "datafusion 54.2.0",
+ "futures",
+ "lance",
+ "lance-file",
+ "scandal",
+ "scandal-lance-file",
+ "scandal-lance-table",
+ "scandal-tokio",
+ "tempfile",
+ "tokio",
+ "vortex-arrow",
+ "vortex-error",
+]
+
+[[package]]
 name = "scandal-lance-file"
 version = "0.1.0"
 dependencies = [
