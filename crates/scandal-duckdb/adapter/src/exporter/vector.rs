@@ -60,9 +60,25 @@ impl VectorRef {
             //   branch requires a `u64`-aligned offset, so the buffer contains every word.
             // - `shared_buffer` keeps the bitmap alive while DuckDB reads it.
             unsafe { self.set_validity_data(u64_offset, len, validity_data) };
+        } else if len <= 2048 {
+            let words = len.div_ceil(64);
+            let mut scratch = [0u64; 32];
+            let ones = copy_from_slice(
+                &mut scratch[..words],
+                bits.inner().as_slice(),
+                bits.offset() + offset,
+                len,
+            );
+            if ones == 0 {
+                self.set_all_false_validity();
+                return true;
+            }
+            if ones == len {
+                self.set_all_true_validity();
+                return false;
+            }
+            unsafe { self.ensure_validity_slice(len) }.copy_from_slice(&scratch[..words]);
         } else {
-            // Count while shifting the bitmap. Avoid a second pass over the
-            // source and keep the all-null constant-vector shortcut.
             let ones = copy_from_slice(
                 unsafe { self.ensure_validity_slice(len) },
                 bits.inner().as_slice(),

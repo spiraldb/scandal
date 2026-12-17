@@ -622,7 +622,12 @@ impl DuckDbIo {
         let Some(read) = self.next_read() else {
             return false;
         };
-        self.perform_inline(read);
+        if is_remote_path(&read.0.identity.location) {
+            self.0.has_remote_objects.store(true, Ordering::Relaxed);
+            self.perform(read);
+        } else {
+            self.perform_inline(read);
+        }
         true
     }
 

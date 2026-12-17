@@ -53,7 +53,7 @@ struct LocalSharedShard {
 
 pub(crate) struct DuckDbFileSystem {
     client_context: ClientContextPtr,
-    expected: Option<(ObjectRevision, u64)>,
+    expected: Option<(ObjectIdentity, ObjectRevision, u64)>,
     session: VortexSession,
     /// Lock-free sharded cache of parallel-safe local handles (`pread` / `OVERLAPPED`).
     local_shared: [LocalSharedShard; LOCAL_SHARDS],
@@ -204,8 +204,9 @@ impl DuckDbFileSystem {
         Ok(version)
     }
 
-    /// Preserve the handle that supplied the metadata. Strongly versioned
-    /// files may also open parallel handles, checked against the same tag.
+    /// Preserve `SharedLocalFsFile` handles and versioned remote preconditions,
+    /// while declining unversioned non-parallel-safe handles so execution keeps
+    /// parallel handles and error eviction.
     pub(crate) fn snapshot(
         &self,
         id: ObjectId,
@@ -218,25 +219,27 @@ impl DuckDbFileSystem {
             .iter()
             .find(|(object, _)| *object == id)
             .map(|(_, f)| Arc::clone(f));
-        let file = if let Some(file) = local {
-            BoundHandle::Shared(file)
-        } else if let Some(file) = self.take_idle_exclusive(id) {
+        if let Some(file) = local {
+            return Ok(Some(SnapshotReader::Pinned(Arc::new(HandleReader {
+                file,
+                session: self.session.clone(),
+                identity: identity.clone(),
+            }))));
+        }
+        if let Some(file) = self.take_idle_exclusive(id) {
             if let Some(revision) = file.version()? {
+                let size = file.size()?;
+                self.give_back_exclusive(id, file);
                 return Ok(Some(SnapshotReader::Version(
                     self.session.clone(),
+                    identity.clone(),
                     revision,
-                    file.size()?,
+                    size,
                 )));
             }
-            BoundHandle::Exclusive(Mutex::new(file))
-        } else {
-            return Ok(None);
-        };
-        Ok(Some(SnapshotReader::Pinned(Arc::new(HandleReader {
-            file,
-            session: self.session.clone(),
-            identity: identity.clone(),
-        }))))
+            self.give_back_exclusive(id, file);
+        }
+        Ok(None)
     }
 
     fn read_shared(
@@ -289,7 +292,8 @@ impl ObjectReader for DuckDbFileSystem {
         }
 
         let opened = FsFile::open(self.client_context.0, &identity.location)?;
-        if let Some((revision, size)) = &self.expected
+        if let Some((expected_identity, revision, size)) = &self.expected
+            && identity == expected_identity
             && (opened.version()?.as_ref() != Some(revision) || opened.size()? != *size)
         {
             vortex_bail!("object changed since DuckDB bound its statistics");
@@ -320,7 +324,7 @@ struct SharedLocalFsFile(FsFile);
 
 pub(crate) enum SnapshotReader {
     Pinned(Arc<dyn ObjectReader>),
-    Version(VortexSession, ObjectRevision, u64),
+    Version(VortexSession, ObjectIdentity, ObjectRevision, u64),
 }
 
 impl SnapshotReader {
@@ -332,23 +336,18 @@ impl SnapshotReader {
     ) -> Arc<dyn ObjectReader> {
         match self {
             Self::Pinned(reader) => Arc::clone(reader),
-            Self::Version(session, revision, size) => {
+            Self::Version(session, identity, revision, size) => {
                 // SAFETY: the caller guarantees the execution context lifetime.
                 let mut reader = unsafe { DuckDbFileSystem::new(context, session.clone()) };
-                reader.expected = Some((revision.clone(), *size));
+                reader.expected = Some((identity.clone(), revision.clone(), *size));
                 Arc::new(reader)
             }
         }
     }
 }
 
-enum BoundHandle {
-    Shared(Arc<SharedLocalFsFile>),
-    Exclusive(Mutex<FsFile>),
-}
-
 struct HandleReader {
-    file: BoundHandle,
+    file: Arc<SharedLocalFsFile>,
     session: VortexSession,
     identity: ObjectIdentity,
 }
@@ -363,10 +362,7 @@ impl ObjectReader for HandleReader {
         if identity != &self.identity {
             vortex_bail!("bound reader cannot serve another object");
         }
-        match &self.file {
-            BoundHandle::Shared(f) => f.read_at(&self.session, read),
-            BoundHandle::Exclusive(f) => f.lock().read(&self.session, read),
-        }
+        self.file.read_at(&self.session, read)
     }
 }
 
