@@ -6,6 +6,7 @@
 use super::groups::Slots;
 use super::{integer_storage, wrap_storage};
 use rustc_hash::FxHashMap;
+use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::extension::{Extension, ExtensionArrayExt};
 use vortex_array::arrays::{Constant, Dict, PrimitiveArray};
 use vortex_array::dtype::{DType, PType};

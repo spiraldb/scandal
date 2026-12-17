@@ -78,7 +78,11 @@ pub fn varbinview_eq_mask(
     } else {
         let mut prefix_bytes = [0u8; 4];
         prefix_bytes.copy_from_slice(&needle[..4]);
-        let buffers: Vec<&[u8]> = arr.data_buffers().iter().map(|b| b.as_slice()).collect();
+        let buffers: Vec<&[u8]> = arr
+            .data_buffers()
+            .iter()
+            .map(|b| b.as_host().as_slice())
+            .collect();
         for (i, view) in views.iter().enumerate() {
             if (view.len() as usize) == needle_len && !view.is_inlined() {
                 let v = view.as_view();
@@ -126,7 +130,11 @@ pub fn varbinview_prefix_mask(
     } else {
         let mut prefix4 = [0u8; 4];
         prefix4.copy_from_slice(&prefix[..4]);
-        let buffers: Vec<&[u8]> = arr.data_buffers().iter().map(|b| b.as_slice()).collect();
+        let buffers: Vec<&[u8]> = arr
+            .data_buffers()
+            .iter()
+            .map(|b| b.as_host().as_slice())
+            .collect();
         for (i, view) in views.iter().enumerate() {
             if (view.len() as usize) < prefix_len {
                 continue;
@@ -164,7 +172,11 @@ pub fn varbinview_contains_mask(
 
     let finder = Finder::new(substr);
     let views = arr.views();
-    let buffers: Vec<&[u8]> = arr.data_buffers().iter().map(|b| b.as_slice()).collect();
+    let buffers: Vec<&[u8]> = arr
+        .data_buffers()
+        .iter()
+        .map(|b| b.as_host().as_slice())
+        .collect();
     let mut matches = vec![false; len];
 
     for (i, view) in views.iter().enumerate() {
