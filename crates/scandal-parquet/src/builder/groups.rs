@@ -346,7 +346,7 @@ impl RowGroups {
             let table = ParquetRowGroupFieldSource::from_shared(Arc::clone(&shared_rg), win)
                 .with_seek_hint(seek)
                 .with_sorted_key_col(self.builder.sorted_key_col)
-                .with_dictionary_hints(self.builder.dictionary_columns.clone())
+                .with_dictionary_policy(self.builder.dictionary_policy.clone())
                 .with_zone_source(zones.as_ref().filter(|_| field_pages).cloned());
 
             let data_plan = Arc::new(Plan::Struct {
