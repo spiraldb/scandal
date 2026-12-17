@@ -179,14 +179,15 @@ impl VortexLowerCx {
                     restriction: RowRestriction::Include(RowSet::from_ranges(pruned.windows)),
                 })));
             }
-            if key_rows.is_none()
-                && pruned.windows.len() == 1
-                && pruned.windows[0] == (0..full_rows)
-            {
+            if key_rows.is_none() && pruned.windows.len() == 1 {
+                let win = pruned.windows[0].clone();
+                let is_full = win == (0..full_rows);
+                let first_row = win.start;
                 let data = base_cx
+                    .with_row_window((!is_full).then_some(win))
                     .lower(root)?
-                    .with_file_deletes(deletes.as_ref(), 0)?;
-                if use_footer {
+                    .with_file_deletes(deletes.as_ref(), first_row)?;
+                if is_full && use_footer {
                     let evidence = VortexFileZoneSource::new(
                         full_rows,
                         footer.statistics().cloned().map(Arc::new),

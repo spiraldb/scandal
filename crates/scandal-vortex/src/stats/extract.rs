@@ -71,10 +71,11 @@ pub(super) fn exact_column<'a>(
 
 pub(crate) fn canonical_stat_col(
     st: &StructArray,
+    aggregates: &[AggregateFnRef],
     stat: Stat,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
-    canon_opt(resolve_exact_stat_col(st, &[], stat).as_ref(), ctx)
+    canon_opt(resolve_exact_stat_col(st, aggregates, stat).as_ref(), ctx)
 }
 
 /// Use the physical aggregate declaration and its exact options. Older
