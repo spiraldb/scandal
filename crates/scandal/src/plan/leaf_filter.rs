@@ -83,11 +83,13 @@ pub fn match_leaf_filter_predicate(expr: &BoundExpression) -> Option<LeafFilterP
     if let Some(opts) = expr.as_opt::<Compare>()
         && expr.children().len() == 2
     {
-        if opts.compare_mode().float_order() != FloatOrder::Ieee754 {
-            return None;
-        }
         let lhs = expr.child(0);
         let rhs = expr.child(1);
+        if (lhs.dtype().is_float() || rhs.dtype().is_float())
+            && opts.compare_mode().float_order() != FloatOrder::Ieee754
+        {
+            return None;
+        }
         if is_single_column_target(lhs)
             && let Some(lit) = rhs.as_opt::<Literal>()
         {
