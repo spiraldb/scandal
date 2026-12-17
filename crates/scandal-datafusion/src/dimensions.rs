@@ -47,7 +47,7 @@ fn rewrite(plan: &LogicalPlan) -> Option<LogicalPlan> {
     let LogicalPlan::Join(lookup) = output.input.as_ref() else {
         return None;
     };
-    let (key, _) = inner_keys(lookup)?;
+    let key = inner_left_key(lookup)?;
     // Only the row multiplicity of the dimension is observable. Moving the
     // join does not need to carry any new columns through the projections.
     if !filtered_lookup(&lookup.right) || !output.expr.iter().all(|expr|
@@ -56,9 +56,7 @@ fn rewrite(plan: &LogicalPlan) -> Option<LogicalPlan> {
         return None;
     }
     let input = insert_lookup(&lookup.left, lookup, key)?;
-    Some(LogicalPlan::Projection(
-        Projection::try_new(output.expr.clone(), Arc::new(input)).ok()?,
-    ))
+    reproject(output, input)
 }
 
 // Walk only the left spine of column equijoins. Rebuild the schemas since
@@ -70,12 +68,10 @@ fn insert_lookup(plan: &LogicalPlan, lookup: &Join, key: &Column) -> Option<Logi
     match plan {
         LogicalPlan::Projection(p) if plain_columns(p) => {
             let child = insert_lookup(&p.input, lookup, key)?;
-            Some(LogicalPlan::Projection(
-                Projection::try_new(p.expr.clone(), Arc::new(child)).ok()?,
-            ))
+            reproject(p, child)
         }
         LogicalPlan::Join(join) => {
-            inner_keys(join)?;
+            inner_left_key(join)?;
             let left = if source(&join.left, false) {
                 // Never swap two competing filtered lookups at the same
                 // input. In particular a second optimizer pass is stable.
@@ -100,6 +96,13 @@ fn insert_lookup(plan: &LogicalPlan, lookup: &Join, key: &Column) -> Option<Logi
     }
 }
 
+fn reproject(p: &Projection, input: LogicalPlan) -> Option<LogicalPlan> {
+    let next = Projection::try_new(p.expr.clone(), Arc::new(input)).ok()?;
+    // Joining in another order can change which input supplies schema metadata.
+    (next.schema.as_arrow() == p.schema.as_arrow() && next.schema.columns() == p.schema.columns())
+        .then_some(LogicalPlan::Projection(next))
+}
+
 fn with_left(join: &Join, left: Arc<LogicalPlan>) -> Option<LogicalPlan> {
     Join::try_new(
         left,
@@ -115,7 +118,7 @@ fn with_left(join: &Join, left: Arc<LogicalPlan>) -> Option<LogicalPlan> {
     .map(LogicalPlan::Join)
 }
 
-fn inner_keys(join: &Join) -> Option<(&Column, &Column)> {
+fn inner_left_key(join: &Join) -> Option<&Column> {
     let [(Expr::Column(left), Expr::Column(right))] = join.on.as_slice() else {
         return None;
     };
@@ -126,10 +129,10 @@ fn inner_keys(join: &Join) -> Option<(&Column, &Column)> {
         && join.filter.is_none()
         && left.relation.is_some()
         && right.relation.is_some())
-    .then_some((left, right))
+    .then_some(left)
 }
 
-fn plain_columns(p: &Projection) -> bool {
+pub(super) fn plain_columns(p: &Projection) -> bool {
     p.expr
         .iter()
         .all(|e| matches!(e, Expr::Column(c) if c.relation.is_some()))
@@ -166,7 +169,7 @@ fn source(mut plan: &LogicalPlan, mut filtered: bool) -> bool {
     }
 }
 
-fn scandal_scan(scan: &datafusion::logical_expr::TableScan) -> bool {
+pub(super) fn scandal_scan(scan: &datafusion::logical_expr::TableScan) -> bool {
     scan.fetch.is_none()
         && scan.skip.is_none()
         && source_as_provider(&scan.source)

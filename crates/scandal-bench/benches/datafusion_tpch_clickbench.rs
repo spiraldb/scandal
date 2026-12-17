@@ -988,7 +988,8 @@ async fn build_engine_context(
     if variant.uses_opt_rules() {
         state_builder = state_builder.with_scandal_optimizer_rules();
         state_builder = state_builder
-            .with_optimizer_rule(Arc::new(scandal_datafusion::PushDownFilteredDimensions));
+            .with_optimizer_rule(Arc::new(scandal_datafusion::PushDownFilteredDimensions))
+            .with_optimizer_rule(Arc::new(scandal_datafusion::PreaggregateJoinCounts));
     }
 
     let ctx = SessionContext::new_with_state(state_builder.build());
