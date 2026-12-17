@@ -19,7 +19,11 @@
 //! - `--query Q1,Q6,CB-Q2` selects SQL labels. CB-SUM and CB-AVG isolate the two measures in CB-Q2.
 //! - `--query CB-FP` exercises parallel reduction with a fractional Float64 sum.
 //! - `--store <nvme|s3|all>` (default `all`). The s3 model uses 30 ms, 100 MiB/s and a 3 MiB burst.
-//! - `--time-registration` separately measures path-only table binding at 30 ms before SQL.
+//! - With `--first-batch --store s3`, vary the shared link with `--s3-ttfb-ms N` and
+//!   `--s3-mib-s N`. The engines retain their normal planning hints. `--track-ranges`
+//!   measures distinct bytes per sample. `--scandal-max-gap-bytes N` caps Scandal's
+//!   coalescing gap, with zero allowing only contiguous and overlapping ranges.
+//! - `--time-registration` separately measures path-only table binding before SQL.
 //!   With `--only hosts --first-batch --store s3 --query H-COUNT`, the registration line
 //!   reports cold discovery. Add its elapsed time and I/O to the fresh-session SQL sample
 //!   for first-use totals. Warm iterations use the same provider. Native ListingTable
@@ -73,6 +77,7 @@ use object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use parking_lot::RwLock;
+use scandal::kernel::ObjectLatencyProfile;
 use scandal_bench::plan_metrics::{ScandalPlanMetrics, extract_scandal_plan_metrics};
 use scandal_bench::tpch_gen::{SqlBenchDatasets, SqlDatasetGen, TableFiles, tpch_queries};
 use scandal_bench::{ThrottledMetrics, ThrottledObjectStore};
@@ -84,9 +89,6 @@ use vortex::VortexSessionDefault;
 use vortex_datafusion::{VortexFormat, VortexFormatFactory, VortexTableOptions};
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
-
-const S3_TTFB: Duration =
-    Duration::from_nanos(scandal::kernel::ObjectLatencyProfile::DEFAULT_OBJECT_STORE_RTT_NS);
 
 type BenchResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -100,6 +102,9 @@ struct CliArgs {
     query_filter: Option<Vec<String>>,
     store_mode: StoreFilter,
     first_batch: bool,
+    link: ObjectLatencyProfile,
+    track_ranges: bool,
+    scandal_max_gap_bytes: Option<u64>,
     cached_head: bool,
     time_registration: bool,
     baseline_only: bool,
@@ -127,6 +132,10 @@ impl CliArgs {
         let mut query_filter: Option<Vec<String>> = None;
         let mut store_mode = StoreFilter::All;
         let mut first_batch = false;
+        let mut link = ObjectLatencyProfile::object_store();
+        let mut track_ranges = false;
+        let mut scandal_max_gap_bytes = None;
+        let mut custom_link = false;
         let mut cached_head = false;
         let mut time_registration = false;
         let mut baseline_only = false;
@@ -186,6 +195,32 @@ impl CliArgs {
                     };
                     i += 2;
                 }
+                "--s3-ttfb-ms" | "--s3-mib-s" | "--scandal-max-gap-bytes" => {
+                    let option = &raw[i];
+                    let value = raw
+                        .get(i + 1)
+                        .ok_or_else(|| format!("missing value for {option}"))?
+                        .parse::<u64>()?;
+                    match option.as_str() {
+                        "--s3-ttfb-ms" => {
+                            link.rtt_ns = value.checked_mul(1_000_000).ok_or("TTFB overflow")?;
+                            custom_link = true;
+                        }
+                        "--s3-mib-s" => {
+                            link.bandwidth_bytes_per_sec = value
+                                .checked_mul(1 << 20)
+                                .filter(|rate| *rate > 0)
+                                .ok_or("invalid bandwidth")?;
+                            custom_link = true;
+                        }
+                        _ => scandal_max_gap_bytes = Some(value),
+                    }
+                    i += 2;
+                }
+                "--track-ranges" => {
+                    track_ranges = true;
+                    i += 1;
+                }
                 "--time-registration" => {
                     time_registration = true;
                     i += 1;
@@ -224,6 +259,11 @@ impl CliArgs {
             }
         }
 
+        if (custom_link || track_ranges || scandal_max_gap_bytes.is_some())
+            && (!first_batch || store_mode != StoreFilter::S3)
+        {
+            return Err("storage experiments require --first-batch --store s3".into());
+        }
         if time_registration && (!first_batch || store_mode != StoreFilter::S3 || cached_head) {
             return Err(
                 "--time-registration requires --first-batch --store s3 without --cached-head"
@@ -243,6 +283,9 @@ impl CliArgs {
             query_filter,
             store_mode,
             first_batch,
+            link,
+            track_ranges,
+            scandal_max_gap_bytes,
             cached_head,
             time_registration,
             baseline_only,
@@ -268,11 +311,20 @@ enum StorageBackend {
 }
 
 impl StorageBackend {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Nvme => "NVMe",
-            Self::S3 => "s3_30ms",
+    fn label(self, args: &CliArgs) -> String {
+        let mut label = match self {
+            Self::Nvme => "NVMe".to_owned(),
+            Self::S3 if args.link == ObjectLatencyProfile::object_store() => "s3_30ms".to_owned(),
+            Self::S3 => format!(
+                "s3_{}ms_{}MiBps",
+                args.link.rtt_ns / 1_000_000,
+                args.link.bandwidth_bytes_per_sec >> 20
+            ),
+        };
+        if let Some(limit) = args.scandal_max_gap_bytes {
+            label.push_str(&format!("_gap{limit}"));
         }
+        label
     }
 }
 
@@ -480,6 +532,8 @@ struct QueryRunStats {
 }
 
 struct BenchS3Store {
+    link: ObjectLatencyProfile,
+    track_ranges: bool,
     backing: Arc<dyn ObjectStore>,
     active: RwLock<Arc<ThrottledObjectStore>>,
 }
@@ -499,13 +553,15 @@ impl fmt::Display for BenchS3Store {
 }
 
 impl BenchS3Store {
-    fn new_unthrottled_for_setup(backing: Arc<dyn ObjectStore>) -> Self {
+    fn new_unthrottled_for_setup(backing: Arc<dyn ObjectStore>, args: &CliArgs) -> Self {
         let fast = Arc::new(ThrottledObjectStore::new(
             Arc::clone(&backing),
             Duration::ZERO,
             u64::MAX / 4,
         ));
         Self {
+            link: args.link,
+            track_ranges: args.track_ranges,
             backing,
             active: RwLock::new(fast),
         }
@@ -528,11 +584,16 @@ impl BenchS3Store {
         *self.active.write() = fast;
     }
 
-    fn reset_steady_state(&self, head_latency: Duration) {
+    fn reset_steady_state(&self, cached_head: bool) {
         // No priming reads. Use exactly one bandwidth-delay product of
         // burst credit and a separate bandwidth budget for each sample.
-        let store =
-            ThrottledObjectStore::s3(Arc::clone(&self.backing)).with_head_latency(head_latency);
+        let mut store = ThrottledObjectStore::with_profile(Arc::clone(&self.backing), self.link);
+        if cached_head {
+            store = store.with_head_latency(Duration::ZERO);
+        }
+        if self.track_ranges {
+            store = store.with_range_tracking();
+        }
         *self.active.write() = Arc::new(store);
     }
 }
@@ -817,7 +878,7 @@ async fn run_suite(
     println!(
         "\n=== {suite_name} Suite (SF={sf:.1}, cb_rows={}, backend={}, partitions={}, iters={}) ===",
         args.cb_rows,
-        backend.label(),
+        backend.label(args),
         args.partitions,
         args.iters
     );
@@ -994,7 +1055,7 @@ async fn build_engine_context(
     let throttled_s3 = if backend == StorageBackend::S3 {
         let prefix_fs: Arc<dyn ObjectStore> =
             Arc::new(LocalFileSystem::new_with_prefix(abs_cache_dir)?);
-        let bench_s3 = Arc::new(BenchS3Store::new_unthrottled_for_setup(prefix_fs));
+        let bench_s3 = Arc::new(BenchS3Store::new_unthrottled_for_setup(prefix_fs, args));
         let s3_url = ObjectStoreUrl::parse("s3://bench")?;
         ctx.runtime_env().register_object_store(
             s3_url.as_ref(),
@@ -1007,7 +1068,7 @@ async fn build_engine_context(
 
     let measured_store = throttled_s3.as_ref().filter(|_| args.time_registration);
     if let Some(s3) = measured_store {
-        s3.reset_steady_state(S3_TTFB);
+        s3.reset_steady_state(false);
     }
     let start = Instant::now();
     for t in tables {
@@ -1054,7 +1115,7 @@ async fn build_engine_context(
                     t,
                     abs_cache_dir,
                     throttled_s3.as_ref(),
-                    args.time_registration,
+                    args,
                 )
                 .await?;
             }
@@ -1064,9 +1125,12 @@ async fn build_engine_context(
     if let Some(s3) = measured_store {
         let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
         let io = s3.metrics();
+        let range_metrics = io
+            .unique_bytes
+            .map_or_else(String::new, |n| format!(" unique_bytes={n}"));
         println!(
-            "registration store={} engine={} tables={} elapsed_ms={elapsed_ms:.3} heads={} gets={} bytes={} peak={}",
-            backend.label(),
+            "registration store={} engine={} tables={} elapsed_ms={elapsed_ms:.3} heads={} gets={} bytes={} peak={}{range_metrics}",
+            backend.label(args),
             variant.label(),
             tables.len(),
             io.heads,
@@ -1090,7 +1154,7 @@ async fn register_scandal_table(
     t: &TableFiles,
     abs_cache_dir: &Path,
     throttled_s3: Option<&Arc<BenchS3Store>>,
-    path_only: bool,
+    args: &CliArgs,
 ) -> BenchResult {
     let (format, ext, file_path) = match variant {
         EngineVariant::ScandalParquet | EngineVariant::ScandalParquetOpt => {
@@ -1120,13 +1184,21 @@ async fn register_scandal_table(
                 .into_iter()
                 .map(|(p, len)| {
                     let path = rel_object_path(&p, abs_cache_dir)?;
-                    Ok(if path_only {
+                    Ok(if args.time_registration {
                         ScandalObjectEntry::new(path)
                     } else {
                         ScandalObjectEntry::with_size(path, len)
                     })
                 })
                 .collect::<BenchResult<_>>()?;
+            let cfg = if let Some(limit) = args.scandal_max_gap_bytes {
+                let mut policy = cfg.remote_coalesce();
+                policy.max_gap_bytes = policy.max_gap_bytes.min(limit);
+                policy.unconditional_gap_bytes = policy.unconditional_gap_bytes.min(limit);
+                cfg.with_coalesce(policy)
+            } else {
+                cfg
+            };
             ScandalTableProvider::try_from_object_store(
                 format,
                 Arc::clone(s3) as Arc<dyn ObjectStore>,
@@ -1266,11 +1338,7 @@ impl EngineContext {
         let engine = self.variant.label();
         for iteration in 0..=args.iters {
             if let Some(s3) = &self.throttled_s3 {
-                s3.reset_steady_state(if args.cached_head {
-                    Duration::ZERO
-                } else {
-                    S3_TTFB
-                });
+                s3.reset_steady_state(args.cached_head);
             }
 
             let start = Instant::now();
@@ -1322,12 +1390,15 @@ impl EngineContext {
             } else {
                 "warm"
             };
-            let physical = io.map_or_else(String::new, |m| {
+            let mut physical = io.map_or_else(String::new, |m| {
                 format!(
                     " gets={} heads={} bytes={} peak={} cached_head={}",
                     m.gets, m.heads, m.bytes, m.max_in_flight, args.cached_head
                 )
             });
+            if let Some(bytes) = io.and_then(|m| m.unique_bytes) {
+                physical.push_str(&format!(" unique_bytes={bytes}"));
+            }
             let metrics =
                 if args.only_suite.as_deref() == Some("hosts") && self.variant.uses_opt_rules() {
                     host_metrics(plan.as_ref(), query.id)?
@@ -1337,7 +1408,7 @@ impl EngineContext {
             println!(
                 "latency store={} query={} engine={engine} state={state} iter={iteration} \
                  plan_ms={plan_ms:.3} first_ms={first_ms} final_ms={final_ms:.3} rows={rows}{physical}{metrics}",
-                backend.label(),
+                backend.label(args),
                 query.id,
             );
         }
@@ -1366,7 +1437,7 @@ async fn execute_query_bench(
 
     for _ in 0..iters {
         if let Some(s3) = &eng.throttled_s3 {
-            s3.reset_steady_state(S3_TTFB);
+            s3.reset_steady_state(false);
         }
         let t0 = Instant::now();
         let df = eng.ctx.sql(sql).await?;

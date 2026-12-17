@@ -205,6 +205,34 @@ Seven concurrent TPC-H SF=1 queries (`Q1, Q3, Q5, Q6, Q12, Q14, Q18`) shared one
 
 ---
 
+## Isolating remote read costs
+
+Use the first-batch runner to compare dense scans (Q6), a selective second pass
+(Q18), and multiple references to one table (Q21). Each iteration gets a fresh
+shared token bucket with one bandwidth-delay product of credit. The engines
+keep their normal planning hints. The simulator delays whole responses from
+local files, so its results do not measure a real network or streaming bodies.
+
+```bash
+cargo bench -p scandal-bench --bench datafusion_tpch_clickbench -- \
+  --first-batch --store s3 --sf 10 --query Q6,Q18,Q21 --iters 3 \
+  --engine df-parquet,vortex-datafusion,scandal-df-pq,scandal-df-vx \
+  --df-pushdown-filters true --s3-ttfb-ms 30 --s3-mib-s 100 --track-ranges
+```
+
+- Repeat with `--scandal-max-gap-bytes 0` to limit Scandal to adjacent and
+  overlapping ranges. The cap can also shrink footer reads during discovery.
+  Compare warm iterations separately from registration and fresh sessions.
+- Vary one link parameter at a time. Try higher throughput at fixed latency,
+  then lower latency at that throughput. Repeat at different partition counts
+  to see whether more requests add an exposed round trip.
+- `bytes - unique_bytes` counts repeated transfer of the same file offsets.
+  Distinct bytes include gaps and speculative reads. Counting ranges costs
+  memory proportional to GET count. The benchmark computes each object's
+  range union after timing. Omit `--track-ranges` for final timing runs.
+- Compare GET count and peak concurrency alongside first and final latency.
+  A lower byte count can lose when requests have to wait on each other.
+
 ## Reproducing These Benchmarks
 
 Run the examples from the repository root. The simulated object-store examples use a 30 ms first-byte delay. The tables above report local measurements.

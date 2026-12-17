@@ -1,6 +1,8 @@
 //! `ThrottledObjectStore`: real-time TTFB + token-bucket bandwidth cap over `Arc<dyn ObjectStore>`.
 
+use std::collections::HashMap;
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -21,6 +23,8 @@ pub struct ThrottledMetrics {
     pub heads: u64,
     pub gets: u64,
     pub bytes: u64,
+    /// Union of charged GET ranges per immutable object, when enabled.
+    pub unique_bytes: Option<u64>,
     pub max_in_flight: u64,
 }
 
@@ -58,15 +62,38 @@ impl TokenBucket {
     }
 }
 
+/// GET counters and ranges share the bucket lock so an outstanding read
+/// can't contribute bytes to only one side of a sample.
+struct Transfers {
+    bucket: TokenBucket,
+    gets: u64,
+    bytes: u64,
+    ranges: Option<HashMap<Path, Vec<Range<u64>>>>,
+}
+
+impl Transfers {
+    fn unique_bytes(&mut self) -> Option<u64> {
+        let ranges = self.ranges.as_mut()?;
+        let mut total = 0;
+        for reads in ranges.values_mut() {
+            reads.sort_unstable_by_key(|range| range.start);
+            let mut end = 0;
+            for range in reads {
+                total += range.end.saturating_sub(range.start.max(end));
+                end = end.max(range.end);
+            }
+        }
+        Some(total)
+    }
+}
+
 /// `ObjectStore` wrapper enforcing configurable TTFB and token-bucket bandwidth.
 pub struct ThrottledObjectStore {
     inner: Arc<dyn ObjectStore>,
     ttfb: Duration,
     head_latency: Duration,
-    bucket: Mutex<TokenBucket>,
+    transfers: Mutex<Transfers>,
     heads: AtomicU64,
-    gets: AtomicU64,
-    bytes: AtomicU64,
     in_flight: AtomicU64,
     max_in_flight: AtomicU64,
 }
@@ -91,7 +118,12 @@ impl ThrottledObjectStore {
     /// the initial and refill credit to one bandwidth-delay product.
     #[must_use]
     pub fn s3(inner: Arc<dyn ObjectStore>) -> Self {
-        let profile = ObjectLatencyProfile::object_store();
+        Self::with_profile(inner, ObjectLatencyProfile::object_store())
+    }
+
+    /// Use a shared bandwidth cap and one bandwidth-delay product of burst credit.
+    #[must_use]
+    pub fn with_profile(inner: Arc<dyn ObjectStore>, profile: ObjectLatencyProfile) -> Self {
         Self::new(
             inner,
             Duration::from_nanos(profile.rtt_ns),
@@ -107,10 +139,13 @@ impl ThrottledObjectStore {
             inner,
             ttfb,
             head_latency: ttfb,
-            bucket: Mutex::new(TokenBucket::new(bytes_per_sec)),
+            transfers: Mutex::new(Transfers {
+                bucket: TokenBucket::new(bytes_per_sec),
+                ranges: None,
+                gets: 0,
+                bytes: 0,
+            }),
             heads: AtomicU64::new(0),
-            gets: AtomicU64::new(0),
-            bytes: AtomicU64::new(0),
             in_flight: AtomicU64::new(0),
             max_in_flight: AtomicU64::new(0),
         }
@@ -129,28 +164,42 @@ impl ThrottledObjectStore {
     /// the time spent registering tables or warming caches.
     #[must_use]
     pub fn with_burst_bytes(mut self, bytes: u64) -> Self {
-        let bucket = self.bucket.get_mut();
+        let bucket = &mut self.transfers.get_mut().bucket;
         bucket.capacity = bytes as f64;
         bucket.tokens = bucket.capacity;
+        self
+    }
+
+    /// Track charged GET ranges by path. Benchmark objects must remain
+    /// immutable between resets.
+    #[must_use]
+    pub fn with_range_tracking(mut self) -> Self {
+        self.transfers.get_mut().ranges = Some(HashMap::new());
         self
     }
 
     /// Returns a snapshot of recorded metrics.
     #[must_use]
     pub fn metrics(&self) -> ThrottledMetrics {
+        let mut transfers = self.transfers.lock();
         ThrottledMetrics {
             heads: self.heads.load(Ordering::Relaxed),
-            gets: self.gets.load(Ordering::Relaxed),
-            bytes: self.bytes.load(Ordering::Relaxed),
+            gets: transfers.gets,
+            bytes: transfers.bytes,
+            unique_bytes: transfers.unique_bytes(),
             max_in_flight: self.max_in_flight.load(Ordering::Relaxed),
         }
     }
 
     /// Resets all recorded metrics to zero.
     pub fn reset_metrics(&self) {
+        let mut transfers = self.transfers.lock();
+        if let Some(ranges) = &mut transfers.ranges {
+            ranges.clear();
+        }
+        transfers.gets = 0;
+        transfers.bytes = 0;
         self.heads.store(0, Ordering::Relaxed);
-        self.gets.store(0, Ordering::Relaxed);
-        self.bytes.store(0, Ordering::Relaxed);
         self.max_in_flight.store(0, Ordering::Relaxed);
     }
 
@@ -165,14 +214,22 @@ impl ThrottledObjectStore {
         }
     }
 
-    async fn throttle(&self, head: bool, bytes: u64) {
+    async fn throttle(&self, head: bool, location: &Path, range: &Range<u64>) {
         let total_wait = if head {
             self.heads.fetch_add(1, Ordering::Relaxed);
             self.head_latency
         } else {
-            self.gets.fetch_add(1, Ordering::Relaxed);
-            self.bytes.fetch_add(bytes, Ordering::Relaxed);
-            self.ttfb.saturating_add(self.bucket.lock().take(bytes))
+            let bytes = range.end.saturating_sub(range.start);
+            let mut transfers = self.transfers.lock();
+            if let Some(ranges) = &mut transfers.ranges {
+                ranges
+                    .entry(location.clone())
+                    .or_default()
+                    .push(range.clone());
+            }
+            transfers.gets += 1;
+            transfers.bytes += bytes;
+            self.ttfb.saturating_add(transfers.bucket.take(bytes))
         };
         if !total_wait.is_zero() {
             tokio::time::sleep(total_wait).await;
@@ -221,8 +278,7 @@ impl ObjectStore for ThrottledObjectStore {
             result.range = 0..0;
             result.payload = GetResultPayload::Stream(Box::pin(futures::stream::empty()));
         }
-        self.throttle(head, result.range.end.saturating_sub(result.range.start))
-            .await;
+        self.throttle(head, location, &result.range).await;
         if matches!(result.payload, GetResultPayload::File(..)) {
             // Expose only the requested bytes. ObjectStoreReadAt can retain
             // an open descriptor and bypass all later simulated requests.
@@ -270,13 +326,38 @@ mod tests {
     use object_store::ObjectStoreExt;
     use object_store::local::LocalFileSystem;
     use object_store::memory::InMemory;
-    use std::ops::Range;
     use vortex::VortexSessionDefault;
     use vortex_buffer::Alignment;
     use vortex_io::VortexReadAt;
     use vortex_io::object_store::ObjectStoreReadAt;
     use vortex_io::session::RuntimeSessionExt;
     use vortex_session::VortexSession;
+
+    #[tokio::test]
+    async fn range_tracking_counts_unique_get_bytes_per_object() -> Result<()> {
+        let store = ThrottledObjectStore::new(Arc::new(InMemory::new()), Duration::ZERO, 1024);
+        assert_eq!(store.metrics().unique_bytes, None);
+        let store = store.with_range_tracking();
+        let a = Path::from("a");
+        let b = Path::from("b");
+        for path in [&a, &b] {
+            store.put(path, vec![0; 32].into()).await?;
+        }
+        store.head(&a).await?;
+        assert_eq!(store.metrics().unique_bytes, Some(0));
+        for range in [6..12, 0..8, 2..4, 16..20] {
+            store.get_range(&a, range).await?;
+        }
+        assert_eq!(store.metrics().unique_bytes, Some(16));
+        store.get_range(&b, 0..8).await?;
+        assert_eq!(store.metrics().bytes, 28);
+        assert_eq!(store.metrics().unique_bytes, Some(24));
+        store.reset_metrics();
+        assert_eq!(store.metrics().unique_bytes, Some(0));
+        store.get_range(&a, 0..8).await?;
+        assert_eq!(store.metrics().unique_bytes, Some(8));
+        Ok(())
+    }
 
     #[tokio::test]
     #[allow(clippy::expect_used)]
