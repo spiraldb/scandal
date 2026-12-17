@@ -99,6 +99,11 @@ impl SingleColumnRowGroup<'_> {
                         )?;
                         backing.push(ByteBuffer::from(values.clone()));
                     }
+                    let mut validated = if dtype.is_utf8() {
+                        vec![0u64; dict.len().div_ceil(64)]
+                    } else {
+                        Vec::new()
+                    };
                     let mut codes = SelectedCodes::new(&bytes, n)?;
                     for i in indices {
                         let code = codes.code(i)? as usize;
@@ -106,17 +111,23 @@ impl SingleColumnRowGroup<'_> {
                             .get(code)
                             .ok_or_else(|| vortex_err!("Invalid dictionary index {code}"))?;
                         if dtype.is_utf8() {
-                            let bytes = if view.is_inlined() {
-                                view.as_inlined().value()
-                            } else {
-                                let v = view.as_view();
-                                let start = v.offset as usize;
-                                &backing[v.buffer_index as usize][start..start + v.size as usize]
-                            };
-                            vortex_ensure!(
-                                PlainDecoder::is_valid_utf8_slice(bytes),
-                                "Invalid UTF-8 at dictionary index {code}"
-                            );
+                            let word = code >> 6;
+                            let bit = 1u64 << (code & 63);
+                            if (validated[word] & bit) == 0 {
+                                let bytes = if view.is_inlined() {
+                                    view.as_inlined().value()
+                                } else {
+                                    let v = view.as_view();
+                                    let start = v.offset as usize;
+                                    &backing[v.buffer_index as usize]
+                                        [start..start + v.size as usize]
+                                };
+                                vortex_ensure!(
+                                    PlainDecoder::is_valid_utf8_slice(bytes),
+                                    "Invalid UTF-8 at dictionary index {code}"
+                                );
+                                validated[word] |= bit;
+                            }
                         }
                         views.push(*view);
                     }

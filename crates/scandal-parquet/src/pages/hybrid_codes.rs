@@ -473,8 +473,16 @@ impl HybridRleDecoder {
                     let block_bytes = width * 4;
                     for (block_idx, block) in bytes.chunks(block_bytes).enumerate() {
                         Self::unpack_block(block, width, &mut codes);
-                        for &code in &codes[..(n - block_idx * 32).min(32)] {
-                            output.push(lookup(usize::try_from(code)?)?);
+                        let take = (n - block_idx * 32).min(32);
+                        let slice = &codes[..take];
+                        let max_code = slice.iter().copied().max().unwrap_or(0) as usize;
+                        vortex_ensure!(
+                            max_code < dict.len(),
+                            "Dictionary code {max_code} out of bounds for dictionary of length {}",
+                            dict.len()
+                        );
+                        for &code in slice {
+                            output.push(dict[code as usize]);
                         }
                     }
                 }

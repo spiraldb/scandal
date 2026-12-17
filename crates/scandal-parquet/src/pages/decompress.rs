@@ -117,7 +117,7 @@ impl PageRangePlanner {
             if sz == 0 || off < prev_end || row >= rg_rows.max(1) {
                 return false;
             }
-            if idx > 0 && row < prev_row {
+            if idx > 0 && row <= prev_row {
                 return false;
             }
             let Some(end) = off.checked_add(sz) else {
@@ -1157,12 +1157,12 @@ struct BoundaryPageCacheInner {
 /// `Arc<ParquetRowGroupShared>` drops.
 #[derive(Default)]
 pub struct SharedBoundaryPageCache {
-    inner: Mutex<BoundaryPageCacheInner>,
+    inner: parking_lot::RwLock<BoundaryPageCacheInner>,
 }
 
 impl std::fmt::Debug for SharedBoundaryPageCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let guard = self.inner.lock();
+        let guard = self.inner.read();
         f.debug_struct("SharedBoundaryPageCache")
             .field("entries", &guard.entries.len())
             .field("total_bytes", &guard.total_bytes)
@@ -1181,7 +1181,7 @@ impl SharedBoundaryPageCache {
     #[inline]
     pub(crate) fn get(&self, page_offset: u64, compressed_len: usize) -> Option<Page> {
         self.inner
-            .lock()
+            .read()
             .entries
             .get(&(page_offset, compressed_len))
             .cloned()
@@ -1206,7 +1206,7 @@ impl SharedBoundaryPageCache {
         if byte_len > MAX_BOUNDARY_SINGLE_PAGE_BYTES {
             return;
         }
-        let mut guard = self.inner.lock();
+        let mut guard = self.inner.write();
         let key = (page_offset, compressed_len);
         if guard.entries.contains_key(&key) {
             return;

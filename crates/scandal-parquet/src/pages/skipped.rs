@@ -157,7 +157,7 @@ impl super::ParquetPageDecoder {
             rows,
             slices,
             eager_dict,
-            shared_dict_page,
+            shared_dict_page.clone(),
             cached_meta,
             boundary_page_cache.map(Arc::clone),
         )? {
@@ -207,6 +207,7 @@ impl super::ParquetPageDecoder {
                     Some(&locs[0]),
                     None,
                     shared_dict,
+                    shared_dict_page.as_deref(),
                     &mut local_dict,
                 )?;
                 out_chunks.push(chunk);
@@ -273,6 +274,7 @@ impl super::ParquetPageDecoder {
                     None,
                     Some(&mut stream),
                     shared_dict,
+                    shared_dict_page.as_deref(),
                     &mut local_dict,
                 )?;
                 out_chunks.push(chunk);
@@ -384,7 +386,7 @@ impl super::ParquetPageDecoder {
                 return Ok(builder_with_capacity(&codes_dtype, 0).finish());
             }
             let win_end = window_range.start.saturating_add(effective_win_len);
-            let mut fused_codes = BufferMut::<u32>::with_capacity(total_sel_rows);
+            let mut fused_codes = BufferMut::<u32>::with_capacity(total_sel_rows + 16);
             let mut validity_buf: Option<BitBufferMut> = None;
             let mut scratch = BufferMut::<u32>::empty();
             let first = locs
@@ -475,6 +477,40 @@ impl super::ParquetPageDecoder {
                     }
                     if let Some(bits) = &mut validity_buf {
                         bits.append_n(true, mask.true_count());
+                    }
+                    continue;
+                }
+                if let PageValidity::Nullable {
+                    valid,
+                    present_count,
+                } = &validity
+                    && matches!(mask, Mask::AllTrue(_))
+                    && offset == 0
+                    && mask.len() == item.page_rows
+                {
+                    scratch.clear();
+                    Self::append_present_codes(
+                        &page,
+                        &encoded,
+                        *present_count,
+                        dict_len,
+                        &mut scratch,
+                    )?;
+                    let present = scratch.as_slice();
+                    let vbits = validity_buf.get_or_insert_with(|| {
+                        let mut bits = BitBufferMut::with_capacity(total_sel_rows);
+                        bits.append_n(true, fused_codes.len());
+                        bits
+                    });
+                    vbits.append_buffer(valid);
+                    let mut p_idx = 0usize;
+                    for row in 0..item.page_rows {
+                        if valid.value(row) {
+                            fused_codes.push(present[p_idx]);
+                            p_idx += 1;
+                        } else {
+                            fused_codes.push(0);
+                        }
                     }
                     continue;
                 }
@@ -767,6 +803,7 @@ impl super::ParquetPageDecoder {
         first_data_loc: Option<&PageLocation>,
         stream_opt: Option<&mut PageStream>,
         shared_dict: Option<&OnceLock<Arc<DecodedDictValues>>>,
+        shared_dict_page: Option<&OnceLock<Page>>,
         local_dict: &mut Option<Arc<DecodedDictValues>>,
     ) -> VortexResult<ArrayRef> {
         let is_full_page = local_runs.len() == 1 && local_runs[0] == (0..page_rows);
@@ -777,24 +814,35 @@ impl super::ParquetPageDecoder {
 
         let dict_ref: Option<&DecodedDictValues> = if uses_dict {
             if local_dict.is_none() {
-                let def_page = if let Some(stream) = stream_opt {
-                    stream.take_deferred_dictionary()?
-                } else if let Some(loc0) = first_data_loc {
-                    PageStream::decode_dictionary_only(
-                        Arc::clone(reader),
-                        col_meta,
-                        rg_rows,
-                        loc0.clone(),
-                    )?
+                let decoded = if let Some(cached_page) = shared_dict_page.and_then(|c| c.get()) {
+                    Arc::new(ParquetDictDecoder::decode_dictionary_page(
+                        cached_page,
+                        descr,
+                        dtype,
+                    )?)
                 } else {
-                    None
-                }
-                .ok_or_else(|| {
-                    vortex_err!("Dictionary-encoded Parquet data page has no dictionary page")
-                })?;
-                let decoded = Arc::new(ParquetDictDecoder::decode_dictionary_page(
-                    &def_page, descr, dtype,
-                )?);
+                    let def_page = if let Some(stream) = stream_opt {
+                        stream.take_deferred_dictionary()?
+                    } else if let Some(loc0) = first_data_loc {
+                        PageStream::decode_dictionary_only(
+                            Arc::clone(reader),
+                            col_meta,
+                            rg_rows,
+                            loc0.clone(),
+                        )?
+                    } else {
+                        None
+                    }
+                    .ok_or_else(|| {
+                        vortex_err!("Dictionary-encoded Parquet data page has no dictionary page")
+                    })?;
+                    if let Some(cell) = shared_dict_page {
+                        let _ = cell.set(def_page.clone());
+                    }
+                    Arc::new(ParquetDictDecoder::decode_dictionary_page(
+                        &def_page, descr, dtype,
+                    )?)
+                };
                 if let Some(cell) = shared_dict {
                     let _ = cell.set(Arc::clone(&decoded));
                 }
@@ -910,6 +958,7 @@ impl super::ParquetPageDecoder {
                 }
             } else {
                 position = row;
+                prior = row + 1;
             }
             let code = codes.code(position)?;
             position += 1;
@@ -937,6 +986,27 @@ impl super::ParquetPageDecoder {
     ) -> VortexResult<(Buffer<u32>, Option<BitBuffer>, Vec<u32>)> {
         let (encoded_codes, page_valid) =
             DefLevelSplitter::split_flat_page(page, descr.max_def_level())?;
+        if page_valid.is_all_present()
+            && local_runs.len() == 1
+            && local_runs[0].len() * 4 >= page_valid.logical_len()
+        {
+            let run = &local_runs[0];
+            let mut all_codes = BufferMut::<u32>::with_capacity(page_valid.logical_len() + 16);
+            Self::append_present_codes(
+                page,
+                &encoded_codes,
+                page_valid.present_count(),
+                dict_len,
+                &mut all_codes,
+            )?;
+            let sliced = all_codes.freeze().slice(run.clone());
+            let present_sel = if collect_present_sel {
+                sliced.as_slice().to_vec()
+            } else {
+                Vec::new()
+            };
+            return Ok((sliced, None, present_sel));
+        }
         let sel_len: usize = local_runs.iter().map(Range::len).sum();
         let mut out_codes = BufferMut::with_capacity(sel_len);
         let mut validity = None;
