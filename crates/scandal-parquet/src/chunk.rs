@@ -882,9 +882,13 @@ impl ParquetRowGroupShared {
     }
 }
 
-enum DictionaryPolicy {
+#[derive(Clone, Debug)]
+pub(crate) enum DictionaryPolicy {
     Only(ColumnSelection),
-    PreferCompact(ColumnSelection),
+    Projection {
+        hints: ColumnSelection,
+        random_access: bool,
+    },
 }
 
 /// Lazy $O(K)$ `FieldSource` over a Parquet RowGroup (or page-aligned window `[start..end)`).
@@ -946,10 +950,8 @@ impl ParquetRowGroupFieldSource {
         self
     }
 
-    pub(crate) fn with_dictionary_hints(mut self, hints: Option<ColumnSelection>) -> Self {
-        if let Some(hints) = hints {
-            self.dictionary_policy = DictionaryPolicy::PreferCompact(hints);
-        }
+    pub(crate) fn with_dictionary_policy(mut self, policy: DictionaryPolicy) -> Self {
+        self.dictionary_policy = policy;
         self
     }
 
@@ -982,15 +984,24 @@ impl ParquetRowGroupFieldSource {
     // For fixed-width projections compare the encoded chunk with the flat
     // output, including the storage width of dates and other extensions.
     // For strings we only know the width of the codes.
-    fn compact_projection(&self, chunk: &ColumnChunkMetaData, dtype: &DType) -> bool {
+    fn prefer_dictionary(
+        &self,
+        chunk: &ColumnChunkMetaData,
+        dtype: &DType,
+        random_access: bool,
+    ) -> bool {
         let width = if dtype.is_utf8() {
             size_of::<u32>()
         } else {
             dtype.element_size().unwrap_or(0)
         };
+        // Sparse primitive lookups share one values array across indexed pages.
+        // Rebuilding a full dictionary in each page reader can dwarf the output.
+        let share_values = random_access && matches!(dtype, DType::Primitive(..));
         width >= size_of::<u32>()
             && u64::try_from(chunk.uncompressed_size()).is_ok_and(|size| {
-                (1..=self.shared.rg_rows.saturating_mul(width as u64)).contains(&size)
+                size > 0
+                    && (share_values || size <= self.shared.rg_rows.saturating_mul(width as u64))
             })
             && (chunk.column_descr().max_def_level() == 0
                 || chunk.statistics().and_then(|s| s.null_count_opt()) == Some(0))
@@ -1051,7 +1062,10 @@ impl ParquetRowGroupFieldSource {
                     && matches!(field_dtype, DType::Binary(_));
                 let allow_plan_dict = match &self.dictionary_policy {
                     DictionaryPolicy::Only(mask) => mask.may_contain(field_ordinal),
-                    DictionaryPolicy::PreferCompact(hints) => {
+                    DictionaryPolicy::Projection {
+                        hints,
+                        random_access,
+                    } => {
                         // With no usable offset index, codes require the entire chunk,
                         // duplicating the values read. Only explicit hints justify that.
                         hints.may_contain(field_ordinal)
@@ -1059,7 +1073,7 @@ impl ParquetRowGroupFieldSource {
                                 .as_ref()
                                 .and_then(|pages| pages.first())
                                 .is_some_and(|page| page.offset == col_meta.data_page_offset())
-                                && self.compact_projection(col_meta, &field_dtype))
+                                && self.prefer_dictionary(col_meta, &field_dtype, *random_access))
                     }
                 };
                 if self.sorted_key_col != Some(field_ordinal)
