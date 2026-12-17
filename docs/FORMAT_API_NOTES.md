@@ -8,7 +8,7 @@ These are design questions for later work. The examples describe what an adapter
 
 [SchemaEvolution::resolve_mappings](../crates/scandal/src/plan/combinators/schema_evolution.rs) falls back to names when no physical IDs exist. With even one ID, a target with an unmatched ID can become a missing field. A dropped field and a new field with its old name can consequently read the old values or synthesize nulls depending on the other columns in the file.
 
-[ExpansionRequest::expand_table_file](../crates/scandal/src/format/request/file.rs) also resolves by name. The reader has to check for missing IDs and apply [FileSchemaPolicy::project](../crates/scandal/src/format/directory/mod.rs) before using it. A table can carry the right schema and still take the wrong resolution path.
+[ExpansionRequest::expand_table_file](../crates/scandal/src/format/request/file.rs) also resolves by name. The reader has to combine embedded IDs and [explicit aliases](../crates/scandal-iceberg/src/metadata/mapping.rs), check for missing IDs and apply [FileSchemaPolicy::project_with_field_ids](../crates/scandal/src/format/directory/mod.rs) before using it. A table can carry the right schema and still take the wrong resolution path.
 
 Let the table declare a matching policy once. Support strict IDs, names, and explicit name mappings for older files. Bind that policy to an opened file before translating predicates, projections or evidence. Test dropped and reused names with no IDs, partial IDs, duplicates and reordered fields.
 
@@ -40,6 +40,12 @@ Today this decision spans [mask translation and field lowering](../crates/scanda
 
 ## Make unnecessary reads visible
 
+### Keep the choice of reader in the host
+
+[FileFormat::name](../crates/scandal/src/format/mod.rs) is diagnostic. A file extension is a hint. Neither provides a stable mapping from a table's manifest value to a configured reader. The same Parquet reader may need different field validation for two tables. A format registry keyed only by extension or display name can silently reuse the wrong settings.
+
+The [Iceberg host](../crates/scandal-datafusion/src/provider/iceberg/metadata.rs) resolves the manifest's format against the selected schema. Keep that choice separate from opening a file. Give other table adapters a reusable way to bind a configured reader for the lifetime of a snapshot, with clear errors for unknown formats. Test a mixed snapshot whose file suffixes disagree with the manifest and a pruned file whose footer is unavailable.
+
 ### Separate object identity, size and reuse
 
 [ScandalObjectEntry::with_size](../crates/scandal-datafusion-adapter/src/provider/object.rs) alone still allows a registration HEAD. An immutable file also needs a revision or a trusted immutable token. A known length cannot establish immutability. Provide constructors for immutable snapshot objects and mutable paths that make the expected validation I/O explicit. Test registration against a store where only metadata objects exist.
@@ -48,7 +54,7 @@ Today this decision spans [mask translation and field lowering](../crates/scanda
 
 ### Keep sidecars attached to their owner
 
-[Provider registration](../crates/scandal-datafusion/src/provider/iceberg.rs) aligns entries, formats, object specs, optional deletion sidecars and per-file schema bindings by order. The sidecar iterator advances only on files with deletes. Sorting or filtering one list independently can attach a valid blob to the wrong file.
+[Provider registration](../crates/scandal-datafusion/src/provider/iceberg.rs) now keeps each resolved format and schema binding with its entry. It still aligns entries, object specs and optional deletion sidecars by order. The sidecar iterator advances only on files with deletes. Sorting or filtering one list independently can attach a valid blob to the wrong file.
 
 Use a single per-file binding with typed references to its data and sidecar objects. Keep raw manifest references separate from store keys. For example, decoding a literal %2F in an object key can change the partition path. Exercise interleaved files with and without deletes, shared Puffin objects, distinct byte ranges and escaped partition names.
 

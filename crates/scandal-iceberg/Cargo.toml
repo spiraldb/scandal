@@ -24,18 +24,13 @@ scandal = { workspace = true }
 roaring.workspace = true
 rustc-hash.workspace = true
 futures.workspace = true
-tokio.workspace = true
 vortex-array.workspace = true
 vortex-buffer.workspace = true
 vortex-error.workspace = true
 
 [dev-dependencies]
 vortex-session.workspace = true
-arrow-array.workspace = true
-arrow-schema.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-scandal-parquet = { workspace = true }
-parquet = { workspace = true }
 bytes.workspace = true
 
 [lints]

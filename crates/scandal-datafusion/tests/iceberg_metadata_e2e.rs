@@ -3,6 +3,8 @@
 
 #[path = "iceberg_metadata_e2e/types.rs"]
 mod types;
+#[path = "iceberg_metadata_e2e/vortex_files.rs"]
+mod vortex_files;
 use std::error::Error;
 use std::sync::Arc;
 
@@ -48,7 +50,10 @@ const LIST: &str = r#"{"type":"record","name":"manifest","fields":[
       {"name":"sequence_number","type":"long"},{"name":"added_snapshot_id","type":"long"},
       {"name":"first_row_id","type":["null","long"]}]}"#;
 
-fn avro(schema: &str, rows: [Value; 2]) -> Result<Vec<u8>, apache_avro::Error> {
+fn avro(
+    schema: &str,
+    rows: impl IntoIterator<Item = Value>,
+) -> Result<Vec<u8>, apache_avro::Error> {
     let schema = AvroSchema::parse_str(schema)?;
     let mut writer = Writer::new(&schema, Vec::new())?;
     for row in rows {

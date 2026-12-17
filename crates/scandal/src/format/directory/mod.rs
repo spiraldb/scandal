@@ -44,7 +44,21 @@ impl FileSchemaPolicy {
         table: &DType,
         file: Arc<dyn LazyNode>,
     ) -> VortexResult<Arc<dyn LazyNode>> {
-        self.resolve(table, file, None)
+        self.resolve(table, file, None, None)
+    }
+
+    /// Bind externally resolved physical IDs (for example from an explicit
+    /// table name mapping). The caller supplies one ID per physical field.
+    pub fn project_with_field_ids(
+        &self,
+        table: &DType,
+        file: Arc<dyn LazyNode>,
+        ids: &[Option<i32>],
+    ) -> VortexResult<Arc<dyn LazyNode>> {
+        if !matches!(self, Self::Evolve(_)) || ids.iter().any(Option::is_none) {
+            vortex_bail!("explicit field IDs require complete identities and an evolution schema");
+        }
+        self.resolve(table, file, None, Some(ids))
     }
 
     fn resolve(
@@ -52,6 +66,7 @@ impl FileSchemaPolicy {
         table: &DType,
         file: Arc<dyn LazyNode>,
         retain: Option<(&dyn FileMetadataSink, &ObjectSpec)>,
+        ids: Option<&[Option<i32>]>,
     ) -> VortexResult<Arc<dyn LazyNode>> {
         let projection = match self {
             Self::Exact if file.dtype() != table => {
@@ -69,7 +84,15 @@ impl FileSchemaPolicy {
                 if schema.table_dtype() != table {
                     vortex_bail!("evolution schema does not match directory");
                 }
-                SchemaProjection::resolve(schema, file.dtype(), file.field_ids().as_deref())?
+                let embedded;
+                let ids = match ids {
+                    Some(ids) => Some(ids),
+                    None => {
+                        embedded = file.field_ids();
+                        embedded.as_deref()
+                    }
+                };
+                SchemaProjection::resolve(schema, file.dtype(), ids)?
             }
         };
         // Cache only validated physical metadata. Another directory may
@@ -141,7 +164,7 @@ impl Directory {
     /// Use this before consulting statistics during registration, even for files
     /// that may subsequently be discarded. Matching schemas retain the same node.
     pub fn resolve_file(&self, file: Arc<dyn LazyNode>) -> VortexResult<Arc<dyn LazyNode>> {
-        self.schema.resolve(&self.dtype, file, None)
+        self.schema.resolve(&self.dtype, file, None, None)
     }
 
     /// Add opened metadata or a transient file node. Only reusable metadata
@@ -236,7 +259,7 @@ impl UnopenedFile {
             );
         }
         self.schema
-            .resolve(&self.dtype, file, sink.map(|sink| (sink, object)))
+            .resolve(&self.dtype, file, sink.map(|sink| (sink, object)), None)
             .map_err(|err| vortex_err!("{}: {err}", object.identity.location))
     }
 

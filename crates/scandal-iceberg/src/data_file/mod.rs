@@ -28,6 +28,7 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use self::bounds::ManifestBounds;
 pub use self::deletes::{IcebergDeletes, PuffinDvLocation};
+use crate::metadata::NameMapping;
 
 /// What a manifest says about one data file: its record count, column bounds and deletes.
 #[derive(Clone, Debug)]
@@ -72,6 +73,7 @@ pub struct IcebergDataFile {
     deletes: Option<IcebergDeletes>,
     format: Arc<dyn FileFormat>,
     evolution: Option<Arc<SchemaEvolution>>,
+    name_mapping: Option<Arc<NameMapping>>,
     /// The inner file's node, opened by the first expansion that survives manifest pruning.
     inner: OnceLock<Arc<dyn LazyNode>>,
     /// The parsed Puffin deletion vector, read by the first scan that needs it.
@@ -101,6 +103,7 @@ impl IcebergDataFile {
             deletes: entry.deletes,
             format,
             evolution: None,
+            name_mapping: None,
             inner: OnceLock::new(),
             deletion_vector: Arc::default(),
             dv_cardinality: None,
@@ -128,6 +131,15 @@ impl IcebergDataFile {
         self
     }
 
+    /// Supply explicit aliases for missing physical IDs during schema evolution.
+    /// Embedded IDs remain authoritative even when names have been reused.
+    #[must_use]
+    pub fn with_name_mapping(mut self, mapping: Arc<NameMapping>) -> Self {
+        self.name_mapping = Some(mapping);
+        self.inner = OnceLock::new();
+        self
+    }
+
     pub(crate) fn has_deletes(&self) -> bool {
         self.deletes.is_some()
     }
@@ -151,15 +163,27 @@ impl IcebergDataFile {
             );
         }
         let opened = if let Some(schema) = &self.evolution {
-            // Never fall back to names. A dropped field name may have been reused.
-            if opened
-                .field_ids()
-                .is_none_or(|ids| ids.iter().any(Option::is_none))
+            if schema
+                .fields()
+                .iter()
+                .any(|target| target.field_id.is_none())
             {
-                vortex_bail!("Iceberg requires Parquet field IDs on all top-level fields");
+                vortex_bail!("Iceberg schema evolution requires IDs on all target fields");
             }
-            FileSchemaPolicy::Evolve(Arc::clone(schema)).project(self.dtype(), opened)?
+            let ids = NameMapping::physical_ids(
+                self.name_mapping.as_deref(),
+                opened.dtype(),
+                opened.field_ids(),
+            )?;
+            FileSchemaPolicy::Evolve(Arc::clone(schema)).project_with_field_ids(
+                self.dtype(),
+                opened,
+                &ids,
+            )?
         } else {
+            if self.name_mapping.is_some() {
+                vortex_bail!("Iceberg name mapping requires a target schema with field IDs");
+            }
             // A missing name can be a rename or a field with a non-null initial
             // default. Neither is equivalent to a directory's synthetic NULL.
             if let (DType::Struct(table, _), DType::Struct(file, _)) =

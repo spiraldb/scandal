@@ -20,7 +20,7 @@ schema. A provider pins one snapshot. Register a new provider to refresh it.
 
 Registration reads table metadata, the manifest list and the listed Avro manifests.
 The configured lazy footer concurrency bounds simultaneous manifest reads. Manifest
-counts and column metrics can eliminate files before fetching any Parquet footer
+counts and column metrics can eliminate files before fetching any data footer
 or Puffin deletion vector. All object URIs must share one store authority.
 Iceberg data and delete paths must stay immutable.
 
@@ -36,6 +36,41 @@ For another host, use `metadata::TableMetadata::parse`, `select`,
 The `lowering` feature provides Arrow schemas, Scandal schema evolution and
 manifest column bounds. The host supplies all object bytes.
 
+## Data file readers
+
+The provider dispatches on each manifest entry's `file_format`, independent of
+the filename. A single snapshot can mix `PARQUET` and `VORTEX`. The latter is
+a Scandal extension. Other Iceberg readers may reject these snapshots.
+
+Embedded field IDs take precedence. Vortex files carry names, so the table
+must supply the Iceberg property `schema.name-mapping.default` as a JSON
+string. For example, this maps a physical column named `old` to field ID 1
+after a rename to `renamed`.
+
+```json
+{
+  "properties": {
+    "schema.name-mapping.default": "[{\"field-id\":1,\"names\":[\"old\",\"renamed\"]}]"
+  }
+}
+```
+
+List every physical column without an ID, including dropped columns. Mapping
+is case-sensitive. A matching table name alone cannot establish identity.
+Fields without IDs that contain nested data are unsupported. A surviving
+file with an unresolved field fails when its footer opens.
+
+Hosts can call `ScandalTableProvider::try_from_iceberg_metadata_with_formats`
+with the same arguments plus a callback returning `Result<Arc<dyn FileFormat>>`.
+The callback receives the original manifest format string, table Arrow schema
+and Vortex session once per distinct spelling. It supplies readers for all
+formats in the snapshot. Readers must preserve file row positions, expose
+field IDs or support explicit name mapping, and handle root deletes when
+the table has deletion vectors. Before returning a physical node, each reader
+must validate nested field IDs and fixed byte widths against the table schema.
+For Parquet, use the same configuration as the bundled reader,
+`ParquetFormat::new(session.clone()).with_nested_field_ids(Arc::clone(schema))`.
+
 ## Row lineage
 
 Use `ScandalTableProvider::try_from_iceberg_metadata_with_lineage` with the same
@@ -45,10 +80,13 @@ values take precedence. Missing or null values inherit the first row ID plus the
 original file position and the file's data sequence number, respectively.
 Pruning and deletion vectors preserve those positions. Files without a first
 row ID return null for both fields, even if the physical columns exist.
+Vortex lineage requires root struct windows in file coordinates. Stored
+lineage columns must lower to flat leaves. Unsupported layouts return an
+error when the corresponding lineage column is requested.
 
 ## Scope
 
-- Parquet files need field IDs. Top-level IDs support renames, reordering, name
+- Top-level IDs support renames, reordering, name
   reuse, safe widening, and missing columns with initial defaults or nulls.
   A newly added struct accepts only `{}` as a non-null initial default and
   inherits each child field’s own initial default. Lists and maps support
@@ -61,6 +99,6 @@ row ID return null for both fields, even if the physical columns exist.
   expose WKB bytes with the Iceberg type string in field metadata. The reader
   does not interpret coordinates or transform reference systems.
 - The reader handles Puffin deletion vector ranges. Equality deletes, legacy
-  positional delete files, encrypted objects, and non-Parquet data files are
-  unsupported by the metadata entry point.
+  positional delete files and encrypted objects are unsupported by the metadata
+  entry point.
 - Catalog lookup, writes and snapshot maintenance belong to the caller.
