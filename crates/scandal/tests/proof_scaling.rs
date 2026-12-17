@@ -8,13 +8,13 @@ use scandal::compile::EvidenceEvaluator;
 use scandal::compile::evidence::CompiledProof;
 use scandal::plan::ZoneBounds;
 use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::{ConstantArray, PrimitiveArray};
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_expr::bound::{and, col, eq, gt, lit, lt, or, root};
-use vortex_expr::stats::bound::null_count;
+use vortex_expr::stats::bound::{all_non_null, null_count};
 use vortex_expr::stats::rewrite::helpers::{max, min, row_count};
 use vortex_mask::Mask;
 
@@ -51,8 +51,8 @@ fn cases() -> VortexResult<Vec<Case>> {
         },
         Case {
             name: "extrema",
-            proof: CompiledProof::compile(and(eq(x.clone(), lit(4_u64)), eq(upper, lit(4_u64))))?,
-            expected: |x, _, _| x == Some(4),
+            proof: CompiledProof::compile(and(eq(x.clone(), lit(3_u64)), eq(upper, lit(4_u64))))?,
+            expected: |x, _, _| x == Some(3),
         },
         Case {
             name: "repeated",
@@ -180,11 +180,35 @@ fn count_proof_uses_zone_lengths_and_requires_known_null_counts() -> VortexResul
 }
 
 #[test]
-fn raw_rows_cannot_alias_the_statistic() {
+fn constant_statistic_preserves_known_values_and_declines_nulls() -> VortexResult<()> {
+    let input = root(DType::Primitive(PType::U64, Nullability::Nullable));
+    let proof = CompiledProof::compile(all_non_null(input))?;
+    let bounds = ZoneBounds::Fixed {
+        rows_per_zone: 8,
+        row_count: 19,
+    };
+    let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+    for value in [Some(true), Some(false), None] {
+        let stat = ConstantArray::new(value, bounds.len()).into_array();
+        let mask = EvidenceEvaluator::eval_compiled_proof_in_memory(
+            &proof,
+            &bounds,
+            |_, _, _| Ok(Some(stat.clone())),
+            &mut ctx,
+        )?;
+        assert!(mask.iter().eq([value.unwrap_or(false); 3]));
+    }
+    Ok(())
+}
+
+#[test]
+fn raw_rows_cannot_alias_the_statistic() -> VortexResult<()> {
     let key = DType::Primitive(PType::U64, Nullability::Nullable);
     let input = root(key);
-    let lower = min(&input, EvidenceEvaluator::default_session()).expect("min");
+    let lower = min(&input, EvidenceEvaluator::default_session())
+        .ok_or_else(|| vortex_err!("missing min proof"))?;
     assert!(CompiledProof::compile(eq(input, lower)).is_err());
+    Ok(())
 }
 
 #[test]
