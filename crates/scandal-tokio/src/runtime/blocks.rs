@@ -2,14 +2,25 @@
 //! routing changes, cache hits and runtime shutdown.
 use super::RuntimeBlockKey;
 use scandal::budget::{CacheTier, ResidentBytesPermit, S3FifoCache, S3FifoStats, SegmentBudget};
+use std::ops::Range;
 use std::sync::Arc;
 use vortex_buffer::ByteBuffer;
+
+// Keep both edges of a block independently. Adjacent reads can end and
+// start within the same block without either covering the other's bytes.
+// Only whole blocks may use the persistent cache.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+pub(super) enum Piece {
+    Full,
+    Prefix,
+    Suffix,
+}
 
 /// The only insertion paths are an independently funded copy and a
 /// pre-funded full block fetched by the router.
 #[derive(Debug)]
 pub struct RuntimeBlockCache {
-    index: Arc<S3FifoCache<RuntimeBlockKey, ByteBuffer>>,
+    index: Arc<S3FifoCache<(RuntimeBlockKey, Piece), ByteBuffer>>,
 }
 
 impl RuntimeBlockCache {
@@ -43,6 +54,16 @@ impl RuntimeBlockCache {
         grant: ResidentBytesPermit,
         tier: CacheTier,
     ) {
+        self.insert((key, Piece::Full), bytes, grant, tier);
+    }
+
+    fn insert(
+        &self,
+        key: (RuntimeBlockKey, Piece),
+        bytes: ByteBuffer,
+        grant: ResidentBytesPermit,
+        tier: CacheTier,
+    ) {
         let weight = bytes.len();
         if let Ok(funded) = grant.attach_host(bytes) {
             self.index.insert(key, funded, weight, tier);
@@ -58,15 +79,69 @@ impl RuntimeBlockCache {
     /// Returned aliases carry the original grant even after eviction.
     #[must_use]
     pub fn get(&self, key: &RuntimeBlockKey) -> Option<ByteBuffer> {
-        self.index.get(key)
+        self.index.get(&(*key, Piece::Full))
     }
-    pub(super) fn get_if_present(&self, key: &RuntimeBlockKey) -> Option<ByteBuffer> {
-        self.index.get_if_present(key)
+
+    /// Store only bytes already returned by an exact transfer. A fragment
+    /// owns its own allocation so it cannot pin the rest of the response.
+    pub(super) fn copy_edge(
+        &self,
+        key: RuntimeBlockKey,
+        piece: Piece,
+        bytes: &[u8],
+        tier: CacheTier,
+    ) {
+        debug_assert!(piece != Piece::Full);
+        let edge = (key, piece);
+        if self.contains(&key)
+            || self
+                .index
+                .resident_weight(&edge)
+                .is_some_and(|n| n >= bytes.len())
+        {
+            return;
+        }
+        if let Some(grant) = self.reserve(bytes.len()) {
+            self.insert(edge, ByteBuffer::copy_from(bytes), grant, tier);
+        }
     }
+
+    /// Only a covering piece can satisfy a lookup. A short edge is not a
+    /// hit. Count at most one miss, on the final full-block probe.
+    pub(super) fn slice(
+        &self,
+        key: RuntimeBlockKey,
+        width: usize,
+        part: Range<usize>,
+        preflight: bool,
+    ) -> Option<ByteBuffer> {
+        if part.end < width
+            && let Some(hit) = self
+                .index
+                .get_if_present_with_min_weight(&(key, Piece::Prefix), part.end)
+        {
+            return Some(hit.slice_unaligned(part));
+        }
+        if part.start > 0
+            && let Some(hit) = self
+                .index
+                .get_if_present_with_min_weight(&(key, Piece::Suffix), width - part.start)
+        {
+            let start = width.checked_sub(hit.len())?;
+            return Some(hit.slice_unaligned(part.start - start..part.end - start));
+        }
+        let full = if preflight {
+            self.index.get_if_present(&(key, Piece::Full))
+        } else {
+            self.get(&key)
+        }?;
+        (part.end <= full.len()).then(|| full.slice_unaligned(part))
+    }
+
     /// Does the index currently hold this key?
     #[must_use]
     pub fn contains(&self, key: &RuntimeBlockKey) -> bool {
-        self.index.contains(key)
+        self.index.contains(&(*key, Piece::Full))
     }
     pub(super) fn is_disabled(&self) -> bool {
         self.index.is_disabled()

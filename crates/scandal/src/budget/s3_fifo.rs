@@ -185,8 +185,11 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoShardState<K, V> {
         self.entries.contains_key(key)
     }
 
-    fn get_if_present(&self, key: &K) -> Option<V> {
+    fn get_if_present(&self, key: &K, min_weight: usize) -> Option<V> {
         let entry = self.entries.get(key)?;
+        if entry.weight_bytes < min_weight {
+            return None;
+        }
         entry.bump_freq();
         self.hits.fetch_add(1, Ordering::Relaxed);
         Some(entry.value.clone())
@@ -633,10 +636,28 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
     /// Looks up `key`, incrementing `hits` and `freq` on hit without incrementing `misses` on miss.
     #[must_use]
     pub fn get_if_present(&self, key: &K) -> Option<V> {
+        self.get_if_present_with_min_weight(key, 0)
+    }
+
+    /// Check coverage and record a hit under the same lock. In a byte-weighted
+    /// cache a short prefix cannot satisfy a longer request or earn a promotion.
+    #[must_use]
+    pub fn get_if_present_with_min_weight(&self, key: &K, min_weight: usize) -> Option<V> {
         self.shards[self.shard_idx(key)]
             .state
             .read()
-            .get_if_present(key)
+            .get_if_present(key, min_weight)
+    }
+
+    /// Resident weight for admission decisions, without recording an access.
+    #[must_use]
+    pub fn resident_weight(&self, key: &K) -> Option<usize> {
+        self.shards[self.shard_idx(key)]
+            .state
+            .read()
+            .entries
+            .get(key)
+            .map(|entry| entry.weight_bytes)
     }
 
     /// Inserts `(key, value)` with `weight_bytes` into `tier` (`CacheTier::Data` or `CacheTier::Pinned`).

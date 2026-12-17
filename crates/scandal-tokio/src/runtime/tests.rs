@@ -490,3 +490,119 @@ async fn retired_route_cannot_reinterpret_an_interior_block_as_a_suffix() {
     let bytes = read(correct.id(), 4).await.expect("cached tail");
     assert_eq!(bytes.bytes.as_host().as_slice(), b"efgh");
 }
+
+#[tokio::test]
+async fn exact_multiblock_read_caches_only_the_covered_edge_bytes() {
+    let runtime = ScanRuntime::builder()
+        .with_block_cache_tiered(1024, 1024, 8)
+        .build();
+    let router = runtime.io_router();
+    let store = Arc::new(InMemory::new());
+    let path = ObjectPath::from("edges");
+    let data: Vec<u8> = (0..32).collect();
+    store.put(&path, data.clone().into()).await.expect("seed");
+    let register = |identity| {
+        runtime
+            .register_object_store_with_spec_leased(
+                ObjectSpec::new(identity, 1, None, Some(32)),
+                Arc::<InMemory>::clone(&store),
+                path.clone(),
+            )
+            .expect("register")
+    };
+    let identity = ObjectIdentity::immutable("edges", "v1");
+    let lease = register(identity.clone());
+    let request = |read| block_read(lease.id(), identity.clone(), read);
+    let span = ByteRead::range(3, 20);
+    let cold = router.execute_read(request(span)).await.expect("cold");
+    assert_eq!(cold.bytes.as_host().as_slice(), &data[3..23]);
+    assert_eq!(runtime.block_cache_resident_bytes(), 20);
+    store.delete(&path).await.expect("remove backing object");
+
+    let expected = |start: u64, len: u32| {
+        let offset = usize::try_from(start).expect("small offset");
+        &data[offset..offset + len as usize]
+    };
+    for (start, len) in [(3, 20), (5, 14), (7, 2), (15, 2)] {
+        let read = request(ByteRead::range(start, len));
+        let hit = router.execute_read(read).await.expect("warm span");
+        assert_eq!(hit.bytes.as_host().as_slice(), expected(start, len));
+    }
+
+    // Single-block hits also resolve inline on an asynchronous route.
+    let alignment = Alignment::new(64);
+    for (start, len) in [(3, 1), (4, 3), (17, 5), (22, 1)] {
+        let read = request(ByteRead::range_aligned(start, len, alignment));
+        let hit = router
+            .execute_read_sync(&read)
+            .expect("inline hit")
+            .expect("read");
+        assert!(hit.bytes.is_aligned_to(alignment));
+        assert_eq!(hit.bytes.as_host().as_slice(), expected(start, len));
+    }
+
+    // A short edge neither earns a hit nor charges twice for async preflight.
+    let hits = runtime.block_cache_hits();
+    let misses = runtime.block_cache_misses();
+    let short = request(ByteRead::range(2, 5));
+    assert!(router.execute_read_sync(&short).is_none());
+    assert_eq!(runtime.block_cache_misses(), misses);
+    assert!(router.execute_read(short).await.is_err());
+    assert_eq!(runtime.block_cache_hits(), hits);
+    assert_eq!(runtime.block_cache_misses(), misses + 1);
+
+    for (start, len) in [(2, 21), (3, 21), (0, 8), (16, 8)] {
+        let read = request(ByteRead::range(start, len));
+        assert!(router.execute_read(read).await.is_err(), "{start}+{len}");
+    }
+    let newer = ObjectIdentity::immutable("edges", "v2");
+    let other = register(newer.clone());
+    let edge = ByteRead::range(3, 1);
+    let mismatched = block_read(other.id(), newer, edge);
+    assert!(router.execute_read(mismatched).await.is_err());
+    assert!(router.execute_read(request(edge)).await.is_ok());
+    runtime.clear_caches();
+    assert!(router.execute_read(request(edge)).await.is_err());
+    assert!(router.execute_read(request(span)).await.is_err());
+}
+
+#[test]
+fn adjacent_transfers_keep_both_edges_without_filling_the_gap() {
+    let cache = Arc::new(RuntimeBlockCache::new(1024, 1024));
+    let router = RuntimeIoRouter::with_block_cache(Some((Arc::clone(&cache), 8)));
+    let id = ObjectId(1);
+    let driver = Arc::new(MemoryObjectDriver::new());
+    let data: Vec<u8> = (0..21).collect();
+    driver.insert(id, data.clone().into());
+    router
+        .register_driver_with_size(id, driver, Some(21))
+        .expect("compatible scheduler");
+    let read = |start: usize, end: usize| {
+        let request = block_read(
+            id,
+            ObjectIdentity::named("file"),
+            ByteRead::range(
+                start as u64,
+                u32::try_from(end - start).expect("small range"),
+            ),
+        );
+        let result = router
+            .execute_read_sync(&request)
+            .expect("sync")
+            .expect("read");
+        assert_eq!(result.bytes.as_host().as_slice(), &data[start..end]);
+    };
+    read(1, 11);
+    read(13, 21);
+    // A longer prefix replaces its shorter predecessor. Neither is
+    // allowed to evict the suffix of this block under the same key.
+    read(1, 12);
+    assert_eq!(cache.resident_bytes(), 19);
+    let before = cache.stats();
+    read(8, 12);
+    read(13, 16);
+    read(17, 21);
+    assert_eq!(cache.stats().hits, before.hits + 3);
+    read(11, 14);
+    assert_eq!(cache.stats().misses, before.misses + 1);
+}

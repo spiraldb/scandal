@@ -19,6 +19,7 @@ use scandal::io::{
 };
 
 use super::RuntimeBlockCache;
+use super::blocks::Piece;
 use super::router::{RegisteredObjectMeta, RuntimeBlockKey, RuntimeIoRouter};
 
 struct BlockKeys<'a> {
@@ -85,8 +86,7 @@ struct Fill {
 }
 
 impl Fill {
-    fn copy(&mut self, span: &Range<u64>, bytes: &[u8]) -> Option<()> {
-        let part = bytes.get(overlap(span, &self.range)?)?;
+    fn append(&mut self, part: &[u8]) -> Option<()> {
         let len = usize::try_from(self.range.end - self.range.start).ok()?;
         self.out
             .get_or_insert_with(|| ByteBufferMut::with_capacity_aligned(len, self.alignment))
@@ -184,24 +184,12 @@ impl<'a> ReadThrough<'a> {
         };
         if past - first == 1 {
             let b = fill.blocks.next()?;
-            let key = self.keys.key(b, self.size);
-            let cached = self.cache.and_then(|cache| {
-                if preflight {
-                    cache.get_if_present(&key)
-                } else {
-                    cache.get(&key)
-                }
-            });
-            let Some(hit) = cached else {
+            let Some(hit) = self.cached_part(b, &fill.range, preflight) else {
                 return Some(Lookup::Missing(fill, b));
             };
-            let part = overlap(&self.block(b, self.size), &fill.range)?;
-            if part.end > hit.len() {
-                return None;
-            }
             // L1 owns an independent grant that survives eviction. aligned()
             // retains its slice unless this caller needs stricter alignment.
-            let bytes = hit.slice_unaligned(part).aligned(fill.alignment);
+            let bytes = hit.aligned(fill.alignment);
             return Some(Lookup::Hit(PhysicalReadResult::new(
                 BufferHandle::new_host(bytes),
                 self.size,
@@ -213,14 +201,25 @@ impl<'a> ReadThrough<'a> {
         }
     }
 
+    fn cached_part(&self, b: u64, range: &Range<u64>, preflight: bool) -> Option<ByteBuffer> {
+        let cache = self.cache?;
+        let span = self.block(b, self.size);
+        cache.slice(
+            self.keys.key(b, self.size),
+            usize::try_from(span.end - span.start).ok()?,
+            overlap(&span, range)?,
+            preflight,
+        )
+    }
+
     // Stop at the first unresolved block. Neither the number of cache
     // misses nor the block size requires another allocation.
     fn next_miss(&self, fill: &mut Fill) -> Option<u64> {
         while let Some(b) = fill.blocks.next() {
-            let key = self.keys.key(b, self.size);
-            let cached = self.cache.and_then(|c| c.get(&key));
-            let Some(hit) = cached else { return Some(b) };
-            fill.copy(&self.block(b, self.size), hit.as_slice())?;
+            let Some(hit) = self.cached_part(b, &fill.range, false) else {
+                return Some(b);
+            };
+            fill.append(hit.as_slice())?;
         }
         None
     }
@@ -260,7 +259,7 @@ impl<'a> ReadThrough<'a> {
             if hit.len() != bytes {
                 return None;
             }
-            fill.copy(&span, hit.as_slice())?;
+            fill.append(hit.as_slice().get(overlap(&span, &fill.range)?)?)?;
             if let Some(cache) = self.cache {
                 cache.copy(key, hit.as_slice(), self.tier(b, self.size));
             }
@@ -384,19 +383,31 @@ impl<'a> ReadThrough<'a> {
         {
             return Ok(read);
         }
-        // Exact transfers are already paid for. Cache only full blocks
-        // and never let a block alias keep the response alive.
-        let first = range.start.div_ceil(self.keys.block_size);
-        for b in first..range.end.div_ceil(self.keys.block_size) {
+        // An exact transfer can straddle two partial blocks. The first
+        // ends at a block boundary, the last starts at one. Keep these
+        // only in L1, never under a full-block key in the shared KV cache.
+        let first = range.start / self.keys.block_size;
+        let past = range.end.div_ceil(self.keys.block_size);
+        for b in first..past {
             let span = self.block(b, size);
-            if span.end > range.end || span.is_empty() {
-                break;
-            }
             let Some(part) = overlap(&range, &span) else {
                 continue;
             };
             let bytes = host.slice_unaligned(part);
             let key = self.keys.key(b, size);
+            if span.start < range.start || span.end > range.end {
+                if past - first > 1
+                    && let Some(cache) = self.cache
+                {
+                    let piece = if b == first {
+                        Piece::Suffix
+                    } else {
+                        Piece::Prefix
+                    };
+                    cache.copy_edge(key, piece, bytes.as_slice(), self.tier(b, size));
+                }
+                continue;
+            }
             if let Some(cache) = self.cache
                 && !cache.contains(&key)
             {
