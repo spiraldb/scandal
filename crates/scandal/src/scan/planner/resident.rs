@@ -82,7 +82,7 @@ impl ResidentSelection {
                 data = Arc::new(crate::Plan::zoned(
                     data,
                     Arc::new(RegionProof {
-                        expression: ExactBoundExpr(proof.raw_proof.clone()),
+                        expression: proof.raw_proof.clone(),
                         result,
                     }),
                 ));
@@ -240,7 +240,9 @@ impl ZoneSource for PartitionProofs {
 
 #[derive(Debug)]
 struct RegionProof {
-    expression: ExactBoundExpr,
+    // Opening and execution can independently bind the same dynamic snapshot.
+    // Compare the bound functions and inputs, including the snapshot identity.
+    expression: BoundExpression,
     result: ResidentProof,
 }
 
@@ -257,10 +259,92 @@ impl ZoneSource for RegionProof {
         if *bounds != self.result.bounds {
             return None;
         }
-        Some(if self.expression == ExactBoundExpr(proof.clone()) {
+        Some(if &self.expression == proof {
             self.result.mask.clone()
         } else {
             Mask::new_false(bounds.len())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use vortex_array::dtype::{DType, Nullability, PType};
+    use vortex_array::scalar::Scalar;
+    use vortex_error::VortexResult;
+    use vortex_expr::root;
+
+    use super::RegionProof;
+    use crate::compile::evidence::{CompiledProof, IntegerMembership, ResidentProof};
+    use crate::compile::{EvidenceEvaluator, ZoneStats};
+    use crate::plan::{ZoneBounds, ZoneSource};
+
+    struct SingleKey;
+
+    impl IntegerMembership for SingleKey {
+        type Snapshot = i128;
+
+        fn may_contain(key: &i128, lo: i128, hi: i128) -> bool {
+            assert!(lo <= hi);
+            (lo..=hi).contains(key)
+        }
+    }
+
+    #[test]
+    fn runtime_membership_rejects_only_proven_misses() -> VortexResult<()> {
+        let session = EvidenceEvaluator::default_session();
+        let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
+        let input = root().bind(&dtype)?;
+        let zone = |lo: i64, hi: i64| {
+            Some(ZoneStats {
+                min: Some(Scalar::from(lo)),
+                max: Some(Scalar::from(hi)),
+                null_count: None,
+                nan_count: None,
+                is_exact: true,
+            })
+        };
+        let zones = [zone(-8, -5), zone(-2, 2), zone(3, 7), zone(9, 6), None];
+        let bounds = ZoneBounds::Fixed {
+            rows_per_zone: 2,
+            row_count: 2 * zones.len() as u64,
+        };
+        let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+        for (key, expected) in [
+            (-5, [false, true, true, false, false]),
+            (0, [true, false, true, false, false]),
+            (3, [true, true, false, false, false]),
+        ] {
+            let snapshot = Arc::new(key);
+            let compile = |keys| {
+                EvidenceEvaluator::falsify_integer_membership::<SingleKey>(&input, session, keys)
+                    .map(|proof| proof.expect("integer range proof"))
+            };
+            let proof = compile(Arc::clone(&snapshot))?;
+            let mask = EvidenceEvaluator::eval_compiled_proof_in_memory(
+                &CompiledProof::compile(proof.clone())?,
+                &bounds,
+                |_, agg, dt| ZoneStats::bind_stat_array(&zones, &bounds, &dtype, agg, dt),
+                &mut ctx,
+            )?;
+            let source = RegionProof {
+                expression: proof,
+                result: ResidentProof {
+                    bounds: bounds.clone(),
+                    mask,
+                },
+            };
+            let cached = source
+                .try_cached_proof(&compile(snapshot)?, &bounds)
+                .expect("matching bounds");
+            assert_eq!(std::array::from_fn(|i| cached.value(i)), expected);
+            let changed = source
+                .try_cached_proof(&compile(Arc::new(key + 1))?, &bounds)
+                .expect("matching bounds");
+            assert_eq!(changed.true_count(), 0);
+        }
+        Ok(())
     }
 }
