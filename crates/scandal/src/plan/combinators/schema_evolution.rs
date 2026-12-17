@@ -63,7 +63,7 @@ impl TargetField {
 ///   with caller-supplied `initial-default` (or `Scalar::null`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaEvolution {
-    file_defaults: FxHashMap<i32, Option<FileDefault>>,
+    file_defaults: FxHashMap<i32, FieldOverride>,
     table_dtype: DType,
     fields: Arc<[TargetField]>,
 }
@@ -77,15 +77,38 @@ pub enum FileDefault {
     Constant(i64),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FieldOverride {
+    Suppress,
+    FillNulls(FileDefault),
+    Missing(Scalar),
+}
+
 impl SchemaEvolution {
+    /// Override the initial default for this file only. Stored values, including nulls,
+    /// are preserved whenever the physical field is present.
+    pub fn set_missing_default(&mut self, field_id: i32, value: Scalar) {
+        self.file_defaults
+            .insert(field_id, FieldOverride::Missing(value));
+    }
+
+    /// A file-specific value supplied for a field without a physical identity.
+    pub fn missing_default(&self, field_id: i32) -> Option<&Scalar> {
+        match self.file_defaults.get(&field_id) {
+            Some(FieldOverride::Missing(value)) => Some(value),
+            _ => None,
+        }
+    }
+
     /// Apply a file-specific default after field identity resolution.
     pub fn set_file_default(&mut self, field_id: i32, default: FileDefault) {
-        self.file_defaults.insert(field_id, Some(default));
+        self.file_defaults
+            .insert(field_id, FieldOverride::FillNulls(default));
     }
 
     /// Suppress a stored column and expose nulls for this file.
     pub fn set_file_null(&mut self, field_id: i32) {
-        self.file_defaults.insert(field_id, None);
+        self.file_defaults.insert(field_id, FieldOverride::Suppress);
     }
 
     /// Creates a [`SchemaEvolution`] from a target `DType::Struct`.
@@ -140,11 +163,20 @@ impl SchemaEvolution {
         SchemaProjection::compatible(from, to)
     }
 
-    /// Resolves per-field [`FieldMapping`]s from `physical_dtype` and optional `physical_field_ids`.
+    /// Resolves fields by ID when available, otherwise by name.
     pub fn resolve_mappings(
         &self,
         physical_dtype: &DType,
         physical_field_ids: Option<&[Option<i32>]>,
+    ) -> VortexResult<Vec<FieldMapping>> {
+        self.resolve_fields(physical_dtype, physical_field_ids, false)
+    }
+
+    pub(crate) fn resolve_fields(
+        &self,
+        physical_dtype: &DType,
+        physical_field_ids: Option<&[Option<i32>]>,
+        authoritative: bool,
     ) -> VortexResult<Vec<FieldMapping>> {
         let Some(phys_fields) = physical_dtype.as_struct_fields_opt() else {
             vortex_bail!(
@@ -193,7 +225,7 @@ impl SchemaEvolution {
                 vortex_bail!("duplicate table field ID {id}");
             }
             let default = target.field_id.and_then(|id| self.file_defaults.get(&id));
-            if matches!(default, Some(None)) {
+            if matches!(default, Some(FieldOverride::Suppress)) {
                 if !target.dtype.is_nullable() {
                     vortex_bail!("cannot suppress a required field");
                 }
@@ -201,7 +233,9 @@ impl SchemaEvolution {
                 continue;
             }
             let matched = match target.field_id {
-                Some(id) if !id_to_ordinal.is_empty() => id_to_ordinal.get(&id).copied(),
+                Some(id) if authoritative || !id_to_ordinal.is_empty() => {
+                    id_to_ordinal.get(&id).copied()
+                }
                 _ => name_to_ordinal.get(target.name.as_ref()).copied(),
             };
             if let Some(phys_ord) = matched {
@@ -217,14 +251,17 @@ impl SchemaEvolution {
                     );
                 }
             }
-            if let Some(Some(default)) = default {
+            if let Some(FieldOverride::FillNulls(default)) = default {
                 mappings.push(FieldMapping::FileDefault {
                     source: matched,
                     default: *default,
                 });
             } else if let Some(phys_ord) = matched {
                 mappings.push(FieldMapping::Physical(phys_ord));
-            } else if let Some(default) = &target.initial_default {
+            } else if let Some(default) = match default {
+                Some(FieldOverride::Missing(value)) => Some(value),
+                _ => target.initial_default.as_ref(),
+            } {
                 let cast_default = if default.dtype() == &target.dtype {
                     default.clone()
                 } else {
@@ -282,6 +319,21 @@ mod tests {
             Nullability::NonNullable,
         );
         let dtype = schema.table_dtype();
+        let absent: Option<&[Option<i32>]> = Some(&[None, None]);
+        assert_eq!(
+            schema.resolve_mappings(dtype, absent)?,
+            [
+                FieldMapping::Physical(FieldOrdinal(0)),
+                FieldMapping::Physical(FieldOrdinal(1))
+            ]
+        );
+        assert_eq!(
+            schema.resolve_fields(dtype, absent, true)?,
+            [
+                FieldMapping::Constant(Scalar::null(int.clone())),
+                FieldMapping::Constant(Scalar::null(int.clone()))
+            ]
+        );
         assert_eq!(
             schema.resolve_mappings(dtype, Some(&[Some(2), Some(3)]))?,
             [

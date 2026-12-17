@@ -1,5 +1,6 @@
 //! Iceberg logical schema and byte-encoded manifest metrics in table coordinates.
 mod defaults;
+mod partition;
 #[cfg(test)]
 mod tests;
 
@@ -297,6 +298,9 @@ impl DataFile {
                     return None;
                 }
                 let id = field.field_id?;
+                if self.identity_partitions.contains_key(&id) {
+                    return None;
+                }
                 let decode = |bytes: &Vec<u8>| decode_bound(&field.dtype, bytes);
                 let min = self.lower_bounds.get(&id).and_then(decode);
                 let max = self.upper_bounds.get(&id).and_then(decode);

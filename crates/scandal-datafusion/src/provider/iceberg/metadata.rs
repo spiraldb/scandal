@@ -270,6 +270,14 @@ impl ScandalTableProvider {
                 };
                 let mut bounds = file.column_bounds(&evolution);
                 let mut schema = Arc::clone(&evolution);
+                if !file.identity_partitions.is_empty() {
+                    file.apply_identity_partitions(
+                        &resolved.snapshot.schema,
+                        Arc::make_mut(&mut schema),
+                        &session,
+                    )
+                    .map_err(vortex_to_df_err)?;
+                }
                 if lineage {
                     // Stored column metrics do not describe values filled from file defaults.
                     bounds.retain(|index, _| index.0 + 2 < evolution.fields().len());

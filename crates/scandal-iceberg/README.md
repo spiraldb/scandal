@@ -56,9 +56,16 @@ after a rename to `renamed`.
 ```
 
 List every physical column without an ID, including dropped columns. Mapping
-is case-sensitive. A matching table name alone cannot establish identity.
+is case-sensitive. An explicit mapping entry without a `field-id` marks a
+physical extra to ignore. A matching table name alone cannot establish identity.
 Fields without IDs that contain nested data are unsupported. A surviving
 file with an unresolved field fails when its footer opens.
+
+For each top-level source column, the reader first checks embedded field IDs,
+then identity partition values, then explicit name mappings, then the schema's
+initial default. Embedded IDs preserve stored values, including nulls. Boolean, numeric primitive, string, binary,
+date, time and timestamp identity values are supported. Unsupported values
+fail registration. Other transforms cannot supply missing source columns.
 
 Hosts can call `ScandalTableProvider::try_from_iceberg_metadata_with_formats`
 with the same arguments plus a callback returning `Result<Arc<dyn FileFormat>>`.

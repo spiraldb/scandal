@@ -1,9 +1,16 @@
 use super::*;
 use apache_avro::{Schema as AvroSchema, Writer, types::Value as AvroValue};
 use flate2::{Compression, write::GzEncoder};
+#[cfg(feature = "lowering")]
+use scandal::{
+    compile::EvidenceEvaluator,
+    plan::{FieldMapping, FieldOrdinal},
+};
 use serde_json::json;
 use std::io::Write;
 use vortex_array::dtype::{DType, Nullability};
+#[cfg(feature = "lowering")]
+use vortex_array::scalar::Scalar;
 
 const TABLE: &[u8] = br#"{
     "format-version":3,"table-uuid":"12345678-1234-1234-1234-123456789abc","next-row-id":100,
@@ -151,12 +158,17 @@ fn explicit_mapping_resolves_missing_ids_without_overriding_embedded_ids()
         Some(10)
     );
     assert_eq!(
-        NameMapping::physical_ids(Some(mapping), &dtype, Some(vec![None, Some(14)]))?,
+        NameMapping::physical_ids(Some(mapping), &dtype, Some(vec![None, Some(14)]), |_| false)?,
         [Some(8), Some(14)]
     );
-    assert!(NameMapping::physical_ids(None, &dtype, None).is_err());
+    assert!(NameMapping::physical_ids(None, &dtype, None, |_| false).is_err());
+    let ignored = NameMapping::parse(r#"[{"names":["legacy","n"]}]"#)?;
+    assert_eq!(
+        NameMapping::physical_ids(Some(&ignored), &dtype, None, |_| false)?,
+        [None, None]
+    );
     let missing = NameMapping::parse(r#"[{"field-id":8,"names":["legacy"]}]"#)?;
-    assert!(NameMapping::physical_ids(Some(&missing), &dtype, None).is_err());
+    assert!(NameMapping::physical_ids(Some(&missing), &dtype, None, |_| false).is_err());
     for invalid in [
         r#"[{"field-id":1,"names":["a"]},{"field-id":2,"names":["a"]}]"#,
         r#"[{"field-id":1,"names":["a"]},{"field-id":1,"names":["b"]}]"#,
@@ -164,5 +176,85 @@ fn explicit_mapping_resolves_missing_ids_without_overriding_embedded_ids()
         json["properties"]["schema.name-mapping.default"] = json!(invalid);
         assert!(TableMetadata::parse(&serde_json::to_vec(&json)?).is_err());
     }
+    Ok(())
+}
+
+#[cfg(feature = "lowering")]
+#[test]
+fn embedded_field_ids_precede_identity_partitions_then_aliases_then_defaults()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut table: Value = serde_json::from_slice(TABLE)?;
+    table["partition-specs"] = json!([{"spec-id":5,"fields":[
+        {"field-id":1001,"source-id":8,"name":"alias","transform":"identity"},
+        {"field-id":1002,"source-id":8,"name":"hash","transform":"bucket[32]"}
+    ]}]);
+    let mut selected =
+        TableMetadata::parse(&serde_json::to_vec(&table)?)?.select(SnapshotSelector::Current)?;
+    let schema = MANIFEST.replace(
+        r#"{"name":"content","type":"int"}"#,
+        r#"{"name":"content","type":"int"},
+        {"name":"partition","type":{"type":"record","name":"partition","fields":[
+            {"name":"renamed","field-id":1001,"type":["null","long"]},
+            {"name":"alias","field-id":1002,"type":"int"}]}}"#,
+    );
+    let mut row = entry("data", 1, None);
+    row["data_file"]["partition"] = json!({"renamed":27,"alias":3});
+    let bytes = avro(&schema, vec![row])?;
+    let list = avro(
+        LIST,
+        vec![
+            json!({"manifest_path":"m","manifest_length":bytes.len(),"content":0,
+        "sequence_number":3,"added_snapshot_id":10,"partition_spec_id":5,"first_row_id":80}),
+        ],
+    )?;
+    let m = selected.manifests(&list)?;
+    let resolved = ResolvedSnapshot::resolve(selected, vec![m[0].decode(&bytes)?])?;
+    let file = &resolved.files[0];
+    let schema = &resolved.snapshot.schema;
+    let session = EvidenceEvaluator::default_session();
+    let mut evolution = schema.evolution(session)?;
+    file.apply_identity_partitions(schema, &mut evolution, session)?;
+    let dtype = evolution.table_dtype();
+    assert_eq!(
+        evolution.resolve_mappings(dtype, Some(&[Some(12)]))?,
+        [FieldMapping::Constant(Scalar::from(27_i64))]
+    );
+    assert_eq!(
+        evolution.resolve_mappings(dtype, Some(&[Some(8)]))?,
+        [FieldMapping::Physical(FieldOrdinal(0))]
+    );
+    let mapping = NameMapping::parse(r#"[{"field-id":8,"names":["n"]}]"#)?;
+    let has_identity = |id| evolution.missing_default(id).is_some();
+    assert_eq!(
+        NameMapping::physical_ids(Some(&mapping), dtype, None, has_identity)?,
+        [None]
+    );
+    assert_eq!(
+        NameMapping::physical_ids(Some(&mapping), dtype, Some(vec![Some(8)]), has_identity)?,
+        [Some(8)]
+    );
+    assert!(file.column_bounds(&evolution).is_empty());
+    Ok(())
+}
+
+#[test]
+fn multiple_source_partition_transforms_do_not_supply_identity_values()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut table: Value = serde_json::from_slice(TABLE)?;
+    table["partition-specs"] = json!([{"spec-id":4,"fields":[{"field-id":1000,"source-ids":[8,9],"transform":"custom","name":"derived"}]}]);
+    let select = |table: &Value| -> Result<SelectedSnapshot, Box<dyn std::error::Error>> {
+        Ok(TableMetadata::parse(&serde_json::to_vec(table)?)?.select(SnapshotSelector::Current)?)
+    };
+    assert!(
+        select(&table)?
+            .identity_fields(4, &BTreeMap::new())?
+            .is_empty()
+    );
+    table["partition-specs"][0]["fields"][0]["transform"] = json!("identity");
+    assert!(
+        select(&table)?
+            .identity_fields(4, &BTreeMap::new())
+            .is_err()
+    );
     Ok(())
 }

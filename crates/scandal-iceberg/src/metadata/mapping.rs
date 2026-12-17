@@ -88,6 +88,7 @@ impl NameMapping {
         mapping: Option<&Self>,
         dtype: &DType,
         embedded: Option<Vec<Option<i32>>>,
+        has_identity: impl Fn(i32) -> bool,
     ) -> VortexResult<Vec<Option<i32>>> {
         let fields = dtype
             .as_struct_fields_opt()
@@ -101,6 +102,20 @@ impl NameMapping {
                 continue;
             }
             let name = &fields.names()[i];
+            let binding = mapping
+                .and_then(|m| m.names.get(name.as_ref()))
+                .ok_or_else(|| {
+                    vortex_err!("missing Iceberg field ID or explicit name mapping for {name}")
+                })?;
+            // A mapped name with no field-id explicitly identifies an ignored extra.
+            let Some(mapped) = binding.id else {
+                continue;
+            };
+            // Only embedded IDs outrank identity partition values. A name
+            // mapping cannot shadow a partition constant with the same ID.
+            if has_identity(mapped) {
+                continue;
+            }
             // The top-level FieldSource contract cannot certify child identities.
             if fields
                 .field_by_index(i)
@@ -108,11 +123,6 @@ impl NameMapping {
             {
                 vortex_bail!("cannot establish nested Iceberg field IDs for {name}");
             }
-            let mapped = mapping
-                .and_then(|mapping| mapping.field_id(name.as_ref()))
-                .ok_or_else(|| {
-                    vortex_err!("missing Iceberg field ID or explicit name mapping for {name}")
-                })?;
             *id = Some(mapped);
         }
         Ok(ids)
