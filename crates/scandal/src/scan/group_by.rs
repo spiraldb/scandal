@@ -8,10 +8,12 @@
 //! 1. **0-I/O satisfied constant zones** ([`build_zone_group_batch`]),
 //! 2. **`ConstantArray` single-group folding**,
 //! 3. **`DictArray` code-indexed accumulation** when code order is safe,
-//! 4. **Low-cardinality primitive local partial aggregation** (with automatic high-cardinality
+//! 4. **Boolean keys** with one slot each for false, true, and null,
+//! 5. **Low-cardinality primitive local partial aggregation** (with automatic high-cardinality
 //!    bailout), and
-//! 5. **Exact 1-row streaming-partial fallback** for arbitrary keys/aggregates.
+//! 6. **Exact 1-row streaming-partial fallback** for arbitrary keys/aggregates.
 
+mod boolean;
 mod dictionary;
 mod fast;
 mod groups;
@@ -186,6 +188,9 @@ pub fn eval_group_by_chunk(
                 try_eval_dict_key_group_by(batch, dict_key, key_arr.dtype(), aggs, ctx)?
         {
             return Ok(out);
+        }
+        if matches!(key_arr.dtype(), DType::Bool(_)) {
+            return boolean::eval_group_by(batch, key_arr, aggs, ctx);
         }
     }
 

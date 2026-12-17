@@ -7,7 +7,7 @@ use vortex_array::aggregate_fn::fns::first::First;
 use vortex_array::aggregate_fn::fns::mean::Mean;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, EmptyOptions, NumericalAggregateOpts};
-use vortex_array::arrays::{DictArray, VarBinViewArray};
+use vortex_array::arrays::{BoolArray, DictArray, VarBinViewArray};
 use vortex_array::dtype::Nullability;
 use vortex_array::stats::{Precision, Stat};
 use vortex_expr::{get_item, root};
@@ -317,4 +317,70 @@ fn packed_string_and_wide_dictionary_keys_preserve_typed_partials() -> VortexRes
     .into_array();
     let values = PrimitiveArray::from_iter([7i32, 9, 1, 5, 4, 6]).into_array();
     check_keys(&[labels, numbers], values, &[&[0, 5], &[1, 4], &[2], &[3]])
+}
+
+#[test]
+fn boolean_keys_preserve_typed_partials() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let mut check = |key: ArrayRef, rows: &[&[u32]]| -> VortexResult<()> {
+        let values = PrimitiveArray::from_option_iter(
+            (0..key.len()).map(|i| (i != 1).then_some(i as u64 + 1)),
+        );
+        check_groups(key.clone(), values.into_array(), rows)?;
+        let keys = [root().bind(key.dtype())?];
+        let count = AggRequest::row_count();
+        for aggs in [&[][..], std::slice::from_ref(&count)] {
+            let result = eval_group_by_chunk(&key, &keys, aggs, &mut ctx)?
+                .execute::<StructArray>(&mut ctx)?;
+            assert_eq!(result.len(), rows.len());
+            assert_eq!(result.unmasked_field(0).dtype(), key.dtype());
+            for (group, indices) in rows.iter().enumerate() {
+                assert_eq!(
+                    result.unmasked_field(0).execute_scalar(group, &mut ctx)?,
+                    key.execute_scalar(indices[0] as usize, &mut ctx)?
+                );
+                if !aggs.is_empty() {
+                    let partial = result.unmasked_field(1);
+                    assert_eq!(Some(partial.dtype()), count.partial_dtype().as_ref());
+                    assert_eq!(
+                        partial.execute_scalar(group, &mut ctx)?,
+                        Scalar::from(indices.len() as u64)
+                    );
+                }
+            }
+        }
+        Ok(())
+    };
+    // The stored bit under a null may be set. It must not increase the true count.
+    let masked = BoolArray::new(
+        [true, true, false, true].into_iter().collect(),
+        Validity::Array(BoolArray::from_iter([false, true, true, false]).into_array()),
+    );
+    check(masked.into_array(), &[&[2], &[1], &[0, 3]])?;
+    // Both the value and validity bitmaps start partway through a byte.
+    let mixed = BoolArray::from_iter([
+        None,
+        Some(false),
+        Some(true),
+        None,
+        Some(true),
+        None,
+        Some(false),
+        Some(true),
+        None,
+    ])
+    .into_array();
+    check(mixed.slice(1..8)?, &[&[0, 5], &[1, 3, 6], &[2, 4]])?;
+    check(
+        BoolArray::from_iter([None::<bool>; 3]).into_array(),
+        &[&[0, 1, 2]],
+    )?;
+    check(
+        BoolArray::from_iter([false, true, false]).into_array(),
+        &[&[0, 2], &[1]],
+    )?;
+    let valid = BoolArray::from_iter([Some(false), Some(true), Some(true)]).into_array();
+    assert!(valid.dtype().is_nullable());
+    check(valid.clone(), &[&[0], &[1, 2]])?;
+    check(valid.slice(0..0)?, &[])
 }
