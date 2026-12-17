@@ -98,23 +98,23 @@ filtering is enabled. The harness leaves those defaults intact.
 
 [Raw samples](iceberg.csv) cover 33,554,432 rows, 16 files and 131,793,990
 Parquet bytes on an Intel Xeon 2.80 GHz, pinned to CPUs 0–3. All 90 count
-and sum pairs matched the generator. The host was shared with other builds
-and had four runnable tasks on 32 logical CPUs at the start and end of the
-measurement. The Scandal binary predates the identity partition changes.
-This fixture uses the unpartitioned read path.
+and sum pairs matched the generator. Other builds ran on this shared host and
+load rose during Sparse. Small timing differences may reflect contention.
+The Scandal binary includes identity partitions and predates the numeric
+promotion fix for deletion vectors. This fixture uses neither feature.
 
 Times are milliseconds. The first execution of each query is listed separately
 from its warm median. Read volume is the warm median in decimal MB.
 
 | Phase | Scandal | Apache Iceberg on DataFusion | DuckDB |
 | --- | ---: | ---: | ---: |
-| Registration (ms) | 12.72 | 3.79 | 1.20 |
-| Full first (ms) | 126.02 | 368.27 | 123.81 |
-| Full warm (ms) | 98.18 | 383.50 | 85.72 |
+| Registration (ms) | 12.08 | 3.47 | 1.42 |
+| Full first (ms) | 115.72 | 397.57 | 109.79 |
+| Full warm (ms) | 93.16 | 383.79 | 84.82 |
 | Full read (MB) | 76.27 | 84.66 | 76.54 |
-| Range first (ms) | 26.31 | 33.87 | 28.61 |
-| Range warm (ms) | 24.27 | 32.78 | 27.42 |
+| Range first (ms) | 26.19 | 31.57 | 29.89 |
+| Range warm (ms) | 24.24 | 29.12 | 27.79 |
 | Range read (MB) | 4.03 | 4.55 | 4.14 |
-| Sparse first (ms) | 78.33 | 572.75 | 99.51 |
-| Sparse warm (ms) | 85.70 | 501.38 | 96.45 |
+| Sparse first (ms) | 83.40 | 538.12 | 92.42 |
+| Sparse warm (ms) | 101.30 | 557.27 | 106.18 |
 | Sparse read (MB) | 79.20 | 87.59 | 79.46 |
