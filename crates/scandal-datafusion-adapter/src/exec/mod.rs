@@ -71,13 +71,6 @@ pub(crate) use stream::{
 
 use traversal::Traversal;
 
-pub(super) const fn traversal_scan_order(traversal: &Traversal) -> ScanOrder {
-    match traversal {
-        Traversal::Unordered => ScanOrder::RowOrdered,
-        Traversal::BestFirst(_, _) => ScanOrder::Unordered,
-    }
-}
-
 pub(super) fn certified_orderings_for(
     table: &ScandalTable,
     projected_schema: &SchemaRef,

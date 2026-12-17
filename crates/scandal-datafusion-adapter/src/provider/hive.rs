@@ -10,8 +10,8 @@ use rustc_hash::FxHashMap;
 use scandal::RowDomain;
 use scandal::format::{ExpansionRequest, SubtreeDemand};
 use scandal::plan::{
-    ConstantEvidenceSource, ConstantLeaf, FieldMask, FieldOrdinal, FieldSource, IoContext,
-    LazyNode, Plan, PruneDecision,
+    ConstantEvidenceSource, ConstantLeaf, FieldMask, FieldMaskExt, FieldOrdinal, FieldSource,
+    IoContext, LazyNode, Plan, PruneDecision,
 };
 use vortex_array::dtype::{DType, Nullability, PType, StructFields};
 use vortex_array::scalar::Scalar;
@@ -252,15 +252,13 @@ fn wrap_plan_with_hive_partitions(
             deletes: Arc::clone(deletes),
         }),
         Plan::Concat(scandal::plan::PartitionSequence::Stored(parts)) => {
-            let wrapped = parts
+            let wrapped: Vec<Arc<Plan>> = parts
                 .iter()
                 .map(|p| {
                     wrap_plan_with_hive_partitions(Arc::clone(p), partition_values, extended_dtype)
                 })
                 .collect();
-            Arc::new(Plan::Concat(scandal::plan::PartitionSequence::Stored(
-                wrapped,
-            )))
+            Plan::from_partitions(extended_dtype.clone(), wrapped)
         }
         _ => {
             let row_count = plan.row_domain().estimated_rows();
@@ -304,22 +302,15 @@ impl FieldSource for HiveFieldSource {
     }
 
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        let mut data_masks = Vec::new();
-        let mut part_indices = Vec::new();
-        for mask in masks {
-            if mask.field.0 < self.data_cols {
-                data_masks.push(mask.clone());
-            } else {
-                part_indices.push(mask.field.0);
-            }
-        }
-        let mut out = if data_masks.is_empty() {
+        let selected = masks.resolve_struct_indices(&self.dtype);
+        let has_data = selected.iter().any(|&idx| idx < self.data_cols);
+        let mut out = if !has_data {
             Vec::new()
         } else {
             let mut cur = &self.inner;
             loop {
                 match cur.as_ref() {
-                    Plan::Struct { fields, .. } => break fields.field_plans(&data_masks)?,
+                    Plan::Struct { fields, .. } => break fields.field_plans(masks)?,
                     Plan::Zoned { data, .. }
                     | Plan::Indexed { data, .. }
                     | Plan::Selected { data, .. }
@@ -330,14 +321,16 @@ impl FieldSource for HiveFieldSource {
                 }
             }
         };
-        for idx in part_indices {
-            let part_idx = idx - self.data_cols;
-            let leaf = self
-                .partition_leaves
-                .get(part_idx)
-                .map(Arc::clone)
-                .ok_or_else(|| vortex_err!("HiveFieldSource field out of range: {idx}"))?;
-            out.push((idx, leaf));
+        for idx in selected {
+            if idx >= self.data_cols {
+                let part_idx = idx - self.data_cols;
+                let leaf = self
+                    .partition_leaves
+                    .get(part_idx)
+                    .map(Arc::clone)
+                    .ok_or_else(|| vortex_err!("HiveFieldSource field out of range: {idx}"))?;
+                out.push((idx, leaf));
+            }
         }
         Ok(out)
     }
