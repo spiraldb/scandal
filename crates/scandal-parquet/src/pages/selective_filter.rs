@@ -262,15 +262,16 @@ pub(crate) fn try_eval_filter_on_chunk(
         if overlapping_locs.is_empty() {
             return Some(Ok(RowSet::empty()));
         }
-        let mut stream =
-            match PageStream::try_new(reader, col_meta, rg_rows, Some(overlapping_locs)) {
-                Ok(s) => s,
+        for (loc, page_start) in overlapping_locs.iter().zip(overlapping_starts) {
+            let page_offset = u64::try_from(loc.offset).ok()?;
+            let comp_len = usize::try_from(loc.compressed_page_size).ok()?;
+            let raw = match reader.slice_range(page_offset, comp_len) {
+                Ok(r) => r,
                 Err(e) => return Some(Err(e)),
             };
-        for page_start in overlapping_starts {
-            let page = match stream.next_page() {
+            let page = match FastPageDecompressor::try_decode_page(&raw, page_offset, col_meta) {
                 Ok(Some(p)) => p,
-                Ok(None) => break,
+                Ok(None) => return None,
                 Err(e) => return Some(Err(e)),
             };
             let (num_values, encoding) = match &page {
