@@ -53,6 +53,11 @@ where
         .await
 }
 
+struct ManifestFile {
+    schema: Arc<SchemaEvolution>,
+    dv_cardinality: Option<u64>,
+}
+
 impl ScandalTableProvider {
     /// Opens an Apache Iceberg v3 snapshot from its manifest entries as one [`IcebergTable`].
     /// The caller must resolve Iceberg field IDs to table columns before registration. This
@@ -75,14 +80,14 @@ impl ScandalTableProvider {
         store: Arc<dyn ObjectStore>,
         mut entries: Vec<IcebergPartitionEntry>,
         config: ScandalTableConfig,
-        evolution: Option<Vec<Arc<SchemaEvolution>>>,
+        metadata: Option<Vec<ManifestFile>>,
     ) -> DFResult<Self> {
         pin_data_files(&mut entries, config.lazy_footer_concurrency, |file| {
             resolve_entry_size(&store, file)
         })
         .await?;
         let session = config.session();
-        let formats = if let (Some(_), Some(schema)) = (&evolution, &config.arrow_schema) {
+        let formats = if let (Some(_), Some(schema)) = (&metadata, &config.arrow_schema) {
             let format: Arc<dyn FileFormat> = Arc::new(
                 ParquetFormat::new(session.clone()).with_nested_field_ids(Arc::clone(schema)),
             );
@@ -134,11 +139,15 @@ impl ScandalTableProvider {
                 .zip(storage.object_specs())
                 .enumerate()
                 .map(|(i, ((entry, format), object))| {
-                    let file = entry.into_data_file(object, &mut sidecars, format, &dtype)?;
-                    Ok(Arc::new(match &evolution {
-                        Some(schema) => file.with_schema_evolution(Arc::clone(&schema[i])),
-                        None => file,
-                    }))
+                    let mut file = entry.into_data_file(object, &mut sidecars, format, &dtype)?;
+                    if let Some(metadata) = &metadata {
+                        let binding = &metadata[i];
+                        file = file.with_schema_evolution(Arc::clone(&binding.schema));
+                        if let Some(count) = binding.dv_cardinality {
+                            file = file.with_dv_cardinality(count);
+                        }
+                    }
+                    Ok(Arc::new(file))
                 })
                 .collect::<DFResult<Vec<_>>>()?
         };

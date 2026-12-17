@@ -24,6 +24,13 @@ counts and column metrics can eliminate files before fetching any Parquet footer
 or Puffin deletion vector. All object URIs must share one store authority.
 Iceberg data and delete paths must stay immutable.
 
+Bucket locations use the literal object key after the authority. Spaces,
+Unicode and partition escapes such as `p=a%2Fb` are preserved. Local `file:/`
+and `file:///` URIs decode percent escapes once, with one exception. A literal
+`%2F` or `%2f` in a partition name stays in that directory name. Use `/` for
+directory separators. In a file URI, use `%20` for a space and `%2520` for
+a literal `%20`. Store-relative paths without a URI scheme are literal keys.
+
 For another host, use `metadata::TableMetadata::parse`, `select`,
 `SelectedSnapshot::manifests`, `Manifest::decode` and `ResolvedSnapshot::resolve`.
 The `lowering` feature provides Arrow schemas, Scandal schema evolution and

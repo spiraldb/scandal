@@ -76,6 +76,7 @@ pub struct IcebergDataFile {
     inner: OnceLock<Arc<dyn LazyNode>>,
     /// The parsed Puffin deletion vector, read by the first scan that needs it.
     deletion_vector: Arc<OnceLock<RowSet>>,
+    dv_cardinality: Option<u64>,
 }
 
 impl IcebergDataFile {
@@ -102,6 +103,7 @@ impl IcebergDataFile {
             evolution: None,
             inner: OnceLock::new(),
             deletion_vector: Arc::default(),
+            dv_cardinality: None,
         }
     }
 
@@ -110,6 +112,19 @@ impl IcebergDataFile {
     pub fn with_schema_evolution(mut self, schema: Arc<SchemaEvolution>) -> Self {
         self.evolution = Some(schema);
         self.inner = OnceLock::new();
+        self
+    }
+
+    /// Require a lazily loaded Puffin blob to match the delete manifest's record count.
+    #[must_use]
+    pub fn with_dv_cardinality(mut self, cardinality: u64) -> Self {
+        self.dv_cardinality = Some(cardinality);
+        if let Some(cache) = Arc::get_mut(&mut self.deletion_vector) {
+            cache.take();
+        } else {
+            // A previously expanded plan can still populate its own cache.
+            self.deletion_vector = Arc::default();
+        }
         self
     }
 
@@ -177,7 +192,11 @@ impl IcebergDataFile {
         let inner = self.inner(io).await?;
         let request = request
             .bind_file_deletes(
-                deletes.source(&self.deletion_vector),
+                deletes.source(
+                    &self.deletion_vector,
+                    self.bounds.row_count,
+                    self.dv_cardinality,
+                ),
                 self.bounds.row_count,
                 io,
             )

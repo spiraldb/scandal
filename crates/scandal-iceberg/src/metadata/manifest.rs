@@ -88,6 +88,9 @@ impl SelectedSnapshot {
         let manifests: Vec<Manifest> = records(bytes, &self.manifest_list, |_, _| {})?;
         let mut paths = BTreeSet::new();
         for m in &manifests {
+            if self.first_row_id.is_some() && m.content == 0 && m.first_row_id.is_none() {
+                vortex_bail!("missing first_row_id for data manifest {}", m.manifest_path);
+            }
             if m.manifest_path.is_empty()
                 || !paths.insert(&m.manifest_path)
                 || m.manifest_length <= 0

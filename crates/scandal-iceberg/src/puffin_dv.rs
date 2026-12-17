@@ -16,11 +16,19 @@ impl PuffinDv {
     /// Parses a Puffin DV blob (`[4B len][4B magic][Roaring64][4B CRC-32]`) directly into
     /// `RowSet` with zero dense-bitmap expansion.
     pub fn parse(blob: &[u8]) -> VortexResult<RowSet> {
+        Self::parse_for_file(blob, u64::MAX, None)
+    }
+
+    pub(crate) fn parse_for_file(
+        blob: &[u8],
+        rows: u64,
+        cardinality: Option<u64>,
+    ) -> VortexResult<RowSet> {
         if blob.len() < 12 {
             vortex_bail!("Puffin DV blob too short: {} bytes", blob.len());
         }
         let declared_len = u32::from_be_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
-        if blob.len() < 4 + declared_len + 4 {
+        if blob.len() - 8 != declared_len {
             vortex_bail!(
                 "Puffin DV length mismatch: declared {declared_len}, actual {}",
                 blob.len()
@@ -42,9 +50,23 @@ impl PuffinDv {
                 "Puffin DV CRC-32 mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"
             );
         }
-        let payload = &body[4..];
-        let treemap = RoaringTreemap::deserialize_from(payload)
+        let mut payload = &body[4..];
+        let treemap = RoaringTreemap::deserialize_from(&mut payload)
             .map_err(|e| vortex_error::vortex_err!("RoaringTreemap deserialize: {e}"))?;
+        if !payload.is_empty() {
+            vortex_bail!("trailing bytes in Puffin deletion vector bitmap");
+        }
+        if treemap.max().is_some_and(|position| position >= rows) {
+            vortex_bail!("Puffin deletion vector position outside file of {rows} rows");
+        }
+        if let Some(expected) = cardinality
+            && treemap.len() != expected
+        {
+            vortex_bail!(
+                "Puffin deletion vector cardinality mismatch: expected {expected}, got {}",
+                treemap.len()
+            );
+        }
         RowSet::from_roaring(treemap)
     }
 
@@ -63,5 +85,25 @@ impl PuffinDv {
         out.extend_from_slice(&body);
         out.extend_from_slice(&crc.to_be_bytes());
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_trailing_bytes_inside_and_outside_checked_body() -> VortexResult<()> {
+        let mut blob = PuffinDv::encode(&RoaringTreemap::from_iter([7, 19]))?;
+        blob.push(0);
+        assert!(PuffinDv::parse(&blob).is_err());
+        // Put the extra byte inside the CRC-protected range and repair both framing fields.
+        let end = blob.len() - 4;
+        let len = u32::try_from(end - 4).map_err(|e| vortex_error::vortex_err!("{e}"))?;
+        blob[..4].copy_from_slice(&len.to_be_bytes());
+        let crc = crc32fast::hash(&blob[4..end]);
+        blob[end..].copy_from_slice(&crc.to_be_bytes());
+        assert!(PuffinDv::parse(&blob).is_err());
+        Ok(())
     }
 }

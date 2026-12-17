@@ -9,7 +9,9 @@ use scandal::plan::FileDefault;
 use scandal_iceberg::metadata::{Field, ResolvedSnapshot, Schema, SnapshotSelector, TableMetadata};
 use url::{Position, Url};
 
-use super::{ScandalObjectEntry, ScandalTableConfig, ScandalTableProvider, vortex_to_df_err};
+use super::{
+    ManifestFile, ScandalObjectEntry, ScandalTableConfig, ScandalTableProvider, vortex_to_df_err,
+};
 use crate::{IcebergDataFormat, IcebergPartitionEntry, IcebergPuffinLocation};
 
 /// One supplied store serves one URI authority. Never silently combine buckets.
@@ -48,9 +50,22 @@ impl Locations {
             ));
         }
         match url {
-            Some(url) if url.scheme() == "file" => Path::from_url_path(url.path()),
-            // Iceberg partition escapes in object keys are literal bytes.
-            Some(url) => Path::parse(url.path()),
+            // Decode file URI escapes once, except encoded separators. Iceberg
+            // partition values can contain literal %2F in a directory name.
+            Some(url) if url.scheme() == "file" => {
+                let path = url.path().replace("%2F", "%252F").replace("%2f", "%252f");
+                Path::from_url_path(path)
+            }
+            // Url::path percent-encodes spaces and Unicode. Only use the parsed
+            // URL for authority checks. Object keys are literal UTF-8.
+            Some(_) => {
+                let (_, key) = location
+                    .split_once("://")
+                    .and_then(|(_, rest)| rest.split_once('/'))
+                    .filter(|(authority, key)| !authority.is_empty() && !key.is_empty())
+                    .ok_or_else(|| DataFusionError::Plan("missing Iceberg bucket or key".into()))?;
+                Path::parse(key)
+            }
             None => Path::parse(location),
         }
         .map_err(|e| DataFusionError::Plan(format!("invalid Iceberg path: {e}")))
@@ -118,7 +133,7 @@ impl ScandalTableProvider {
     ) -> Result<Self> {
         let bytes = store.get(&metadata_path).await?.bytes().await?;
         let table = TableMetadata::parse(&bytes).map_err(vortex_to_df_err)?;
-        let (schema, entries, evolution) = if !table.has_current_snapshot()
+        let (schema, entries, bindings) = if !table.has_current_snapshot()
             && matches!(
                 selector,
                 SnapshotSelector::Current | SnapshotSelector::Ref("main")
@@ -173,7 +188,7 @@ impl ScandalTableProvider {
                 .evolution(&config.session())
                 .map_err(vortex_to_df_err)?;
             let evolution = Arc::new(evolution);
-            let mut schemas = Vec::with_capacity(resolved.files.len());
+            let mut bindings = Vec::with_capacity(resolved.files.len());
             let mut entries = Vec::with_capacity(resolved.files.len());
             for file in resolved.files {
                 let object =
@@ -204,7 +219,10 @@ impl ScandalTableProvider {
                         per_file.set_file_null(LAST_UPDATED);
                     }
                 }
-                schemas.push(schema);
+                bindings.push(ManifestFile {
+                    schema,
+                    dv_cardinality: file.dv.as_ref().map(|dv| dv.row_count),
+                });
                 if let Some(dv) = file.dv {
                     entry.puffin_dv = Some(IcebergPuffinLocation {
                         path: locations.path(&dv.path)?,
@@ -217,7 +235,7 @@ impl ScandalTableProvider {
                 }
                 entries.push(entry);
             }
-            (schema, entries, schemas)
+            (schema, entries, bindings)
         };
         if config
             .arrow_schema
@@ -232,7 +250,7 @@ impl ScandalTableProvider {
             store,
             entries,
             config.with_arrow_schema(schema),
-            Some(evolution),
+            Some(bindings),
         )
         .await
     }
@@ -251,7 +269,21 @@ mod tests {
             "p=a%2Fb/file.parquet"
         );
         assert!(bucket.path("s3://other/p=a%2Fb/file.parquet").is_err());
+        assert_eq!(
+            bucket
+                .path("s3://bucket/東京/events 1/p=a%2Fb/part.parquet")?
+                .as_ref(),
+            "東京/events 1/p=a%2Fb/part.parquet"
+        );
+        assert!(bucket.path("s3://bucket/../file.parquet").is_err());
         let local = Locations::new("file:/tmp/list.avro")?;
+        for uri in [
+            "file:/tmp/p=a%2Fb/part.parquet",
+            "file:///tmp/p=a%2Fb/part.parquet",
+            "file:///tmp/p=a%252Fb/part.parquet",
+        ] {
+            assert_eq!(local.path(uri)?.as_ref(), "tmp/p=a%2Fb/part.parquet");
+        }
         assert_eq!(
             local.path("file:///tmp/a%20b.avro")?.as_ref(),
             "tmp/a b.avro"

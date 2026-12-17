@@ -913,7 +913,7 @@ fn cancelling_a_puffin_read_releases_its_only_slot_on_acknowledgement() {
         offset: 0,
         length: 64,
     })
-    .source(&Arc::new(OnceLock::new()));
+    .source(&Arc::new(OnceLock::new()), 100, None);
     let scope = scheduler.scope();
     let mut session = scope.session();
     let mut reads = Vec::new();
@@ -1013,5 +1013,46 @@ fn reusable_manifest_reopens_transient_metadata_and_rejects_opaque_deletes() -> 
     )));
     let bound = file(manifest.with_deletes(deletes));
     assert!(!bound.is_reusable_metadata());
+    Ok(())
+}
+
+#[test]
+fn malformed_vectors_fail_before_intersection_and_cache_insertion() -> VortexResult<()> {
+    let format = parquet();
+    let bytes = data_file()?;
+    let dtype = table_dtype(&format, &bytes)?;
+    let req = request(&dtype, 800);
+    for (positions, cardinality, message) in [
+        ([3, 900], 1, "cardinality mismatch"),
+        ([3, 1000], 2, "outside file"),
+    ] {
+        let dv = Bytes::from(PuffinDv::encode(&RoaringTreemap::from_iter(positions))?);
+        let spec = ObjectSpec::nvme("invalid.puffin", Some(dv.len() as u64));
+        let location = PuffinDvLocation {
+            object: spec.clone(),
+            offset: 0,
+            length: u32::try_from(dv.len()).map_err(|e| vortex_err!("{e}"))?,
+        };
+        let file = IcebergDataFile::new(
+            data_spec(&bytes),
+            manifest().with_deletes(IcebergDeletes::PuffinDv(location)),
+            dtype.clone(),
+            Arc::clone(&format),
+        )
+        .with_dv_cardinality(cardinality);
+        let mut store = Store::new();
+        store.put(data_spec(&bytes), bytes.clone());
+        store.put(spec, dv);
+        let result = store
+            .plan(&file, &req)
+            .and_then(|p| store.scan_ids(p.plan, req.clone()));
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains(message)),
+            "{result:?}"
+        );
+        assert!(file.deletion_vector.get().is_none());
+    }
     Ok(())
 }

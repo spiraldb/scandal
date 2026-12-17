@@ -84,7 +84,17 @@ async fn install_snapshot(
        "manifest_path":format!("s3://bucket/{name}.avro"),"manifest_length":len,"partition_spec_id":0,
        "content":content,"sequence_number":1,"added_snapshot_id":10,"first_row_id":(content==0 && assigned).then_some(0)
     })))?;
-    store.put(&"metadata.json".into(), METADATA.into()).await?;
+    let mut table: Value = serde_json::from_str(METADATA)?;
+    if !assigned {
+        let old = table["snapshots"][0]
+            .as_object_mut()
+            .ok_or("missing snapshot")?;
+        old.remove("first-row-id");
+        old.remove("added-rows");
+    }
+    store
+        .put(&"metadata.json".into(), table.to_string().into())
+        .await?;
     store.put(&"list.avro".into(), list.into()).await?;
     store.put(&"manifest.avro".into(), manifest.into()).await?;
     store.put(&"deletes.avro".into(), deletes.into()).await?;
@@ -241,5 +251,21 @@ async fn lineage_keeps_stored_values_and_physical_positions_across_deletes()
             ]
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn assigned_snapshot_rejects_unassigned_manifest() -> Result<(), Box<dyn Error>> {
+    let store = Arc::new(InMemory::new());
+    install_snapshot(&store, 10, 20, false).await?;
+    store.put(&"metadata.json".into(), METADATA.into()).await?;
+    let result = ScandalTableProvider::try_from_iceberg_metadata(
+        store,
+        "metadata.json",
+        SnapshotSelector::Current,
+        ScandalTableConfig::new(),
+    )
+    .await;
+    assert!(result.is_err_and(|e| e.to_string().contains("missing first_row_id")));
     Ok(())
 }
