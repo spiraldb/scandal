@@ -46,6 +46,9 @@ pub struct ScanOptions {
     /// An independent expansion retains capacity through its last descendant. A container
     /// releases provisional capacity at publication. Defaults to unlimited.
     pub max_expansion_permits_per_scan: usize,
+    /// Optional cap on effective pending + queued decoded bytes for lookahead admission.
+    /// Demand and Pioneer progress are never blocked by this cap.
+    pub max_decoded_lookahead_bytes: Option<usize>,
 }
 
 impl PartialEq for ScanOptions {
@@ -63,6 +66,7 @@ impl PartialEq for ScanOptions {
             && self.target_pending_expansions_per_worker
                 == other.target_pending_expansions_per_worker
             && self.max_expansion_permits_per_scan == other.max_expansion_permits_per_scan
+            && self.max_decoded_lookahead_bytes == other.max_decoded_lookahead_bytes
     }
 }
 
@@ -82,6 +86,13 @@ impl ScanOptions {
         self
     }
 
+    /// Set an optional cap on effective pending + queued decoded bytes for lookahead admission.
+    #[must_use]
+    pub const fn with_max_decoded_lookahead_bytes(mut self, bytes: Option<usize>) -> Self {
+        self.max_decoded_lookahead_bytes = bytes;
+        self
+    }
+
     /// Constructs default [`ScanOptions`].
     #[must_use]
     pub const fn new() -> Self {
@@ -94,6 +105,7 @@ impl ScanOptions {
             kv_cache: None,
             target_pending_expansions_per_worker: 1,
             max_expansion_permits_per_scan: usize::MAX,
+            max_decoded_lookahead_bytes: None,
         }
     }
 

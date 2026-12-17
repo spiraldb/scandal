@@ -140,6 +140,18 @@ size_t scandal_splits_len(const ScandalSplits *splits);
 void scandal_splits_free(ScandalSplits *splits);
 
 /**
+ * Serializes `splits` as a NUL-terminated JSON UTF-8 SplitManifest string.
+ * The caller must free `*out_json` with `scandal_splits_json_free`.
+ */
+ScandalStatus scandal_splits_to_json(
+    const ScandalSplits *splits,
+    char **out_json,
+    ScandalError *out_err);
+
+/** Frees a JSON string created by `scandal_splits_to_json`. */
+void scandal_splits_json_free(char *json);
+
+/**
  * Opens a full-table scan and populates `out_stream` (Arrow C Stream Interface).
  * Pass `projected_cols = NULL` or `num_cols = 0` for all columns; `limit < 0` for no limit.
  */

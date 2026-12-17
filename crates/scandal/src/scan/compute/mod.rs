@@ -75,8 +75,8 @@ pub(crate) use self::decode_path::{AsyncLeafCacheKey, PendingAsyncLeaf, PlanPath
 pub(crate) use self::dictionary_cache::MAX_DICT_FILTER_CACHE_TOTAL_ENTRIES;
 pub(crate) use self::dictionary_cache::{CachedDictFilter, DictValuesKey, DictionaryCache};
 pub(crate) use self::filter::{
-    apply_residual_filters_to_decoded, cache_remaining_filter_cols, eval_conjunct_mask,
-    eval_dict_values_mask, should_use_full_span,
+    apply_residual_filters_to_decoded, cache_remaining_filter_cols, eval_branch_mask,
+    eval_conjunct_mask, eval_dict_values_mask, should_use_full_span,
 };
 pub(crate) use self::lists::{resolve_ready_lists, resolve_ready_lists_at_plan_path};
 pub(super) use self::morsel_execution::SpeculativeListCandidate;
@@ -232,6 +232,7 @@ impl ReadyCompute {
 
 pub(super) struct ComputeOutput {
     pub(super) expansion_permit: Option<Arc<super::frontier::ExpansionPermit>>,
+    pub(super) storage_bytes_read: u64,
     pub(super) outcome: Box<ComputeOutcome>,
 }
 

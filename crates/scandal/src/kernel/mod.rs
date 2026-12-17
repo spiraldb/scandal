@@ -6,6 +6,7 @@
 //! Includes row selection with [RowSet], work splitting with [Cursor] and
 //! range coalescing under [CoalesceConfig].
 
+pub mod adaptive_concurrency;
 pub(crate) mod admission;
 pub(crate) mod cardinality;
 pub mod coalesce;
@@ -30,6 +31,7 @@ pub mod row_key;
 pub mod row_set;
 mod sorted_array;
 pub(crate) mod split_advice;
+pub mod string_filter;
 pub(crate) mod zone_set;
 pub(crate) mod zones;
 
@@ -50,3 +52,4 @@ pub use probe::{
 #[cfg(any(feature = "probe", feature = "merge"))]
 pub use row_key::{CompositeKeySpec, RowKey, RowKeyTable, RowKeyView, SortKeyColumn};
 pub use row_set::RowSet;
+pub use string_filter::{varbinview_contains_mask, varbinview_eq_mask, varbinview_prefix_mask};

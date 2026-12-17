@@ -75,7 +75,7 @@ impl IoScheduler {
     ) -> usize {
         if max == 0
             || self.ready_stripes.len() == 0
-            || self.in_flight_reads() >= self.limits.concurrency
+            || self.in_flight_reads() >= self.effective_concurrency()
         {
             return 0;
         }
@@ -91,7 +91,7 @@ impl IoScheduler {
         let memory = self.budget().map(crate::budget::SegmentBudget::waiter);
         let mut candidates = self.ready_stripes.candidates();
         let mut invalidated = BTreeSet::new();
-        while out.len() - start_len < max && self.in_flight_reads() < self.limits.concurrency {
+        while out.len() - start_len < max && self.in_flight_reads() < self.effective_concurrency() {
             let Some((pass, (object, sub_idx), membership)) = candidates.next() else {
                 break;
             };
@@ -126,7 +126,7 @@ impl IoScheduler {
                 }
                 if out.len() - start_len >= max
                     || !shard.slots.available(&shard)
-                    || self.in_flight_reads() >= self.limits.concurrency
+                    || self.in_flight_reads() >= self.effective_concurrency()
                 {
                     break;
                 }
@@ -282,6 +282,9 @@ impl IoScheduler {
                 };
                 match self.try_admit_read(&shard, charge, offer.can_borrow_bytes()) {
                     Ok(reservation) => {
+                        let (logical_bytes, physical_bytes) = offer.efficiency_bytes();
+                        let waste_bytes = physical_bytes.saturating_sub(logical_bytes);
+                        self.record_committed_read(logical_bytes, physical_bytes, waste_bytes);
                         out.push(bind(offer.commit(
                             &mut stripe_demand,
                             &shard,

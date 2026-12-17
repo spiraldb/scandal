@@ -31,6 +31,8 @@ pub struct ScandalExecTelemetry {
     /// Pump traffic during execution, including concurrent users of a shared
     /// runtime. Peak lag and concurrency are lifetime gauges of that pump.
     pub pump: IoPumpMetrics,
+    /// Lock-free I/O scheduler coalescing and physical read counters.
+    pub io_scheduler: scandal::io::IoSchedulerMetrics,
 }
 
 struct Metrics {
@@ -44,6 +46,22 @@ struct Metrics {
     wake_to_dispatch_ns_sum: Count,
     wake_to_dispatch_ns_max: Gauge,
     max_in_flight: Gauge,
+    logical_bytes_requested: Count,
+    physical_bytes_read: Count,
+    coalesced_waste_bytes: Count,
+    physical_read_count: Count,
+    kv_cache_hits: Count,
+    kv_cache_misses: Count,
+    rows_scanned: Count,
+    rows_pruned_zones: Count,
+    rows_pruned_bloom: Count,
+    rows_pruned_deletes: Count,
+    rows_pruned_filters: Count,
+    bloom_probes: Count,
+    bloom_prunes: Count,
+    filter_ns: Count,
+    decode_ns: Count,
+    project_ns: Count,
     last: Mutex<ScandalExecTelemetry>,
 }
 
@@ -63,6 +81,24 @@ impl Metrics {
             wake_to_dispatch_ns_max: MetricBuilder::new(metrics)
                 .gauge("wake_to_dispatch_ns_max", 0),
             max_in_flight: MetricBuilder::new(metrics).gauge("max_in_flight", 0),
+            logical_bytes_requested: MetricBuilder::new(metrics)
+                .global_counter("logical_bytes_requested"),
+            physical_bytes_read: MetricBuilder::new(metrics).global_counter("physical_bytes_read"),
+            coalesced_waste_bytes: MetricBuilder::new(metrics)
+                .global_counter("coalesced_waste_bytes"),
+            physical_read_count: MetricBuilder::new(metrics).global_counter("physical_read_count"),
+            kv_cache_hits: MetricBuilder::new(metrics).global_counter("kv_cache_hits"),
+            kv_cache_misses: MetricBuilder::new(metrics).global_counter("kv_cache_misses"),
+            rows_scanned: MetricBuilder::new(metrics).global_counter("rows_scanned"),
+            rows_pruned_zones: MetricBuilder::new(metrics).global_counter("rows_pruned_zones"),
+            rows_pruned_bloom: MetricBuilder::new(metrics).global_counter("rows_pruned_bloom"),
+            rows_pruned_deletes: MetricBuilder::new(metrics).global_counter("rows_pruned_deletes"),
+            rows_pruned_filters: MetricBuilder::new(metrics).global_counter("rows_pruned_filters"),
+            bloom_probes: MetricBuilder::new(metrics).global_counter("bloom_probes"),
+            bloom_prunes: MetricBuilder::new(metrics).global_counter("bloom_prunes"),
+            filter_ns: MetricBuilder::new(metrics).global_counter("filter_ns"),
+            decode_ns: MetricBuilder::new(metrics).global_counter("decode_ns"),
+            project_ns: MetricBuilder::new(metrics).global_counter("project_ns"),
             last: Mutex::default(),
         }
     }
@@ -103,6 +139,74 @@ impl Metrics {
         self.wake_to_dispatch_ns_max
             .set(usize::try_from(next.pump.wake_to_dispatch_ns_max).unwrap_or(usize::MAX));
         self.max_in_flight.set(next.pump.max_in_flight_reads);
+        add(
+            &self.logical_bytes_requested,
+            prev.scan.logical_bytes_requested,
+            next.scan.logical_bytes_requested,
+        );
+        add(
+            &self.physical_bytes_read,
+            prev.io_scheduler.physical_bytes_read,
+            next.io_scheduler.physical_bytes_read,
+        );
+        add(
+            &self.coalesced_waste_bytes,
+            prev.io_scheduler.coalesced_waste_bytes,
+            next.io_scheduler.coalesced_waste_bytes,
+        );
+        add(
+            &self.physical_read_count,
+            prev.io_scheduler.physical_read_count,
+            next.io_scheduler.physical_read_count,
+        );
+        add(
+            &self.kv_cache_hits,
+            prev.scan.kv_cache_hits,
+            next.scan.kv_cache_hits,
+        );
+        add(
+            &self.kv_cache_misses,
+            prev.scan.kv_cache_misses,
+            next.scan.kv_cache_misses,
+        );
+        add(
+            &self.rows_scanned,
+            prev.scan.rows_scanned,
+            next.scan.rows_scanned,
+        );
+        add(
+            &self.rows_pruned_zones,
+            prev.scan.rows_pruned_zones,
+            next.scan.rows_pruned_zones,
+        );
+        add(
+            &self.rows_pruned_bloom,
+            prev.scan.rows_pruned_bloom,
+            next.scan.rows_pruned_bloom,
+        );
+        add(
+            &self.rows_pruned_deletes,
+            prev.scan.rows_pruned_deletes,
+            next.scan.rows_pruned_deletes,
+        );
+        add(
+            &self.rows_pruned_filters,
+            prev.scan.rows_pruned_filters,
+            next.scan.rows_pruned_filters,
+        );
+        add(
+            &self.bloom_probes,
+            prev.scan.bloom_probes,
+            next.scan.bloom_probes,
+        );
+        add(
+            &self.bloom_prunes,
+            prev.scan.bloom_prunes,
+            next.scan.bloom_prunes,
+        );
+        add(&self.filter_ns, prev.scan.filter_ns, next.scan.filter_ns);
+        add(&self.decode_ns, prev.scan.decode_ns, next.scan.decode_ns);
+        add(&self.project_ns, prev.scan.project_ns, next.scan.project_ns);
     }
 }
 
@@ -142,6 +246,7 @@ impl ActiveScan {
         let next = ScandalExecTelemetry {
             scan: self.scan().telemetry(),
             pump: self.state.io.metrics(),
+            io_scheduler: self.state.io.scheduler().metrics(),
         };
         self.metrics.record(&previous, &next);
         *previous = next.clone();
@@ -271,5 +376,72 @@ impl<F: FnMut(RecordBatch) -> DFResult<RecordBatch> + Unpin> Stream for Converte
         this.active = None;
         this.baseline.done();
         Poll::Ready(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metrics_record_populates_execution_plan_metrics_set() {
+        let set = ExecutionPlanMetricsSet::new();
+        let metrics = Metrics::new(&set);
+        let prev = ScandalExecTelemetry::default();
+        let mut next = ScandalExecTelemetry::default();
+        next.scan.logical_bytes_requested = 2048;
+        next.scan.kv_cache_hits = 4;
+        next.scan.kv_cache_misses = 1;
+        next.scan.rows_scanned = 5000;
+        next.scan.rows_pruned_deletes = 100;
+        next.io_scheduler.physical_bytes_read = 3072;
+        next.io_scheduler.coalesced_waste_bytes = 1024;
+        next.io_scheduler.physical_read_count = 3;
+
+        metrics.record(&prev, &next);
+
+        let cloned = set.clone_inner();
+        assert_eq!(
+            cloned
+                .sum_by_name("logical_bytes_requested")
+                .map(|v| v.as_usize()),
+            Some(2048)
+        );
+        assert_eq!(
+            cloned
+                .sum_by_name("physical_bytes_read")
+                .map(|v| v.as_usize()),
+            Some(3072)
+        );
+        assert_eq!(
+            cloned
+                .sum_by_name("coalesced_waste_bytes")
+                .map(|v| v.as_usize()),
+            Some(1024)
+        );
+        assert_eq!(
+            cloned
+                .sum_by_name("physical_read_count")
+                .map(|v| v.as_usize()),
+            Some(3)
+        );
+        assert_eq!(
+            cloned.sum_by_name("kv_cache_hits").map(|v| v.as_usize()),
+            Some(4)
+        );
+        assert_eq!(
+            cloned.sum_by_name("kv_cache_misses").map(|v| v.as_usize()),
+            Some(1)
+        );
+        assert_eq!(
+            cloned.sum_by_name("rows_scanned").map(|v| v.as_usize()),
+            Some(5000)
+        );
+        assert_eq!(
+            cloned
+                .sum_by_name("rows_pruned_deletes")
+                .map(|v| v.as_usize()),
+            Some(100)
+        );
     }
 }

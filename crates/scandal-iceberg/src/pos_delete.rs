@@ -4,9 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::future::BoxFuture;
-use vortex_array::arrays::PrimitiveArray;
-use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, IntoArray};
+use vortex_array::ArrayRef;
 use vortex_error::VortexResult;
 
 use scandal::cache::{CanonicalFingerprint, PlanCacheIdentity};
@@ -215,12 +213,11 @@ impl DeleteSource for PosDeleteSource {
 pub struct V3DefaultMasker;
 
 impl V3DefaultMasker {
-    /// Materializes `initial_default` for `len` rows, masked by `parent_validity`.
-    #[must_use]
-    pub fn materialize_i64(initial_default: i64, parent_validity: &[bool]) -> ArrayRef {
-        let len = parent_validity.len();
-        let values: Vec<i64> = vec![initial_default; len];
-        let validity = Validity::from_iter(parent_validity.iter().copied());
-        PrimitiveArray::new(vortex_buffer::Buffer::from(values), validity).into_array()
+    /// Materializes `initial_default` for `parent_validity.len()` rows, masked by `parent_validity`.
+    pub fn materialize_default(
+        initial_default: &vortex_array::scalar::Scalar,
+        parent_validity: &[bool],
+    ) -> vortex_error::VortexResult<ArrayRef> {
+        scandal::plan::SchemaEvolution::mask_default_for_parent(initial_default, parent_validity)
     }
 }

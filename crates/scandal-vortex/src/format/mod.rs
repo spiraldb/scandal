@@ -15,8 +15,8 @@ use futures::future::BoxFuture;
 use rustc_hash::FxHashMap;
 use scandal::format::{ExpandedFile, ExpansionRequest, FileFormat, FooterLayout};
 use scandal::io::ObjectSpec;
-use scandal::plan::LazyNode;
-use scandal::plan::{AggRequest, IoContext, ValueBound};
+use scandal::kernel::{NullsOrder, SortDirection};
+use scandal::plan::{AggRequest, ColumnOrdering, IoContext, LazyNode, SortOrder, ValueBound};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -34,13 +34,24 @@ use crate::builder::read_footer;
 #[derive(Clone, Debug)]
 pub struct VortexFormat {
     session: VortexSession,
+    target_schema: Option<scandal::plan::SchemaEvolution>,
 }
 
 impl VortexFormat {
     /// A format that decodes with `session`'s encodings.
     #[must_use]
     pub const fn new(session: VortexSession) -> Self {
-        Self { session }
+        Self {
+            session,
+            target_schema: None,
+        }
+    }
+
+    /// Configures a target logical [`scandal::plan::SchemaEvolution`] for opened files.
+    #[must_use]
+    pub fn with_target_schema(mut self, schema: scandal::plan::SchemaEvolution) -> Self {
+        self.target_schema = Some(schema);
+        self
     }
 }
 
@@ -63,7 +74,10 @@ impl FileFormat for VortexFormat {
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         async move {
-            let file = VortexFileNode::open(object, self.session.clone(), io).await?;
+            let mut file = VortexFileNode::open(object, self.session.clone(), io).await?;
+            if let Some(schema) = &self.target_schema {
+                file = file.with_target_schema(schema.clone());
+            }
             Ok(Arc::new(file) as Arc<dyn LazyNode>)
         }
         .boxed()
@@ -80,6 +94,7 @@ pub struct VortexFileNode {
     zone_segments: Arc<FxHashMap<u32, BufferHandle>>,
     zone_stats: Arc<DecodedZoneStatsCache>,
     session: VortexSession,
+    target_schema: Option<scandal::plan::SchemaEvolution>,
 }
 
 impl fmt::Debug for VortexFileNode {
@@ -128,7 +143,15 @@ impl VortexFileNode {
             zone_segments: Arc::new(zone_segments),
             zone_stats: Arc::new(DecodedZoneStatsCache::new()),
             session,
+            target_schema: None,
         }
+    }
+
+    /// Configures a target logical [`scandal::plan::SchemaEvolution`] on this file.
+    #[must_use]
+    pub fn with_target_schema(mut self, schema: scandal::plan::SchemaEvolution) -> Self {
+        self.target_schema = Some(schema);
+        self
     }
 
     /// The file's footer.
@@ -160,11 +183,74 @@ impl LazyNode for VortexFileNode {
     }
 
     fn dtype(&self) -> &DType {
-        self.footer.layout().dtype()
+        self.target_schema
+            .as_ref()
+            .map_or_else(|| self.footer.layout().dtype(), |s| s.table_dtype())
+    }
+
+    fn physical_ordering(&self) -> Option<Vec<ColumnOrdering>> {
+        let file_stats = self.footer.statistics()?;
+        let DType::Struct(fields, vortex_array::dtype::Nullability::NonNullable) = self.dtype()
+        else {
+            return None;
+        };
+        for (name, col_dtype) in fields.names().iter().zip(fields.fields()) {
+            if col_dtype.is_float() {
+                continue;
+            }
+            let path = vortex_array::dtype::FieldPath::from_name(name.clone());
+            let Some((stats, stat_dtype)) = file_stats.get_by_path(&path) else {
+                continue;
+            };
+            if stat_dtype != &col_dtype {
+                continue;
+            }
+            let is_sorted = [
+                vortex_array::stats::Stat::IsStrictSorted,
+                vortex_array::stats::Stat::IsSorted,
+            ]
+            .into_iter()
+            .filter_map(|stat| stat.aggregate_fn())
+            .any(|agg_fn| {
+                stats
+                    .get(&agg_fn)
+                    .as_exact()
+                    .and_then(|s| s.as_bool_opt().and_then(|b| b.value()))
+                    == Some(true)
+            });
+            if is_sorted {
+                return Some(vec![ColumnOrdering {
+                    column: name.to_string(),
+                    order: SortOrder {
+                        direction: SortDirection::Ascending,
+                        nulls: NullsOrder::First,
+                        null_eq: true,
+                        nan_eq: true,
+                    },
+                }]);
+            }
+        }
+        None
     }
 
     fn row_domain(&self) -> scandal::RowDomain {
         scandal::RowDomain::Exact(self.footer.layout().row_count())
+    }
+
+    fn split_descriptor(&self) -> Option<scandal::SplitDescriptor> {
+        let row_count = self.footer.layout().row_count();
+        Some(scandal::SplitDescriptor::new(
+            0..row_count,
+            row_count,
+            vec![scandal::SplitObjectDescriptor {
+                format: "vortex".to_owned(),
+                uri: self.object.identity.location.as_ref().to_owned(),
+                size_bytes: self.object.object_len_bytes,
+                row_count: Some(row_count),
+                metadata: std::collections::BTreeMap::new(),
+            }],
+            Vec::new(),
+        ))
     }
 
     fn exact_summary_with_budget(
@@ -172,7 +258,7 @@ impl LazyNode for VortexFileNode {
         request: &AggRequest,
         max_summaries: usize,
     ) -> Option<Scalar> {
-        if max_summaries == 0 {
+        if self.target_schema.is_some() || max_summaries == 0 {
             return None;
         }
         self.exact_summary(request)
@@ -190,10 +276,16 @@ impl LazyNode for VortexFileNode {
     }
 
     fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
+        if self.target_schema.is_some() {
+            return None;
+        }
         self.exact_from_footer(request)
     }
 
     fn value_bound(&self, request: &ValueBound) -> Option<Scalar> {
+        if self.target_schema.is_some() {
+            return None;
+        }
         self.bound_from_footer(request)
     }
 
@@ -202,8 +294,22 @@ impl LazyNode for VortexFileNode {
         request: &'a ExpansionRequest,
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<scandal::plan::Plan>>> {
-        let planned = self.plan_for(request, io);
-        async move { Ok(planned.await?.into_plan(request)) }.boxed()
+        async move {
+            if let Some(evol) = &self.target_schema {
+                let mut scan_req = scandal::operator::scan::ScanRequest::new(
+                    None,
+                    scandal::plan::Emit::project_all(self.footer.layout().dtype()),
+                );
+                if let Some(deletes) = request.deletes() {
+                    scan_req = scan_req.with_deletes(Arc::clone(deletes));
+                }
+                let phys_req = scan_req.for_expansion(&self.session);
+                let plan = self.plan_for(&phys_req, io).await?.into_plan(&phys_req);
+                return evol.evolve_plan(plan, None);
+            }
+            Ok(self.plan_for(request, io).await?.into_plan(request))
+        }
+        .boxed()
     }
 }
 

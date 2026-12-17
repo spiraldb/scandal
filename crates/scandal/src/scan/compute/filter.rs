@@ -3,13 +3,20 @@ use std::sync::Arc;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::dict::{Dict, DictArraySlotsExt};
 use vortex_array::arrays::extension::{Extension, ExtensionArrayExt};
-use vortex_array::arrays::{BoolArray, ConstantArray, DictArray, ExtensionArray, StructArray};
+use vortex_array::arrays::{
+    BoolArray, ConstantArray, DictArray, ExtensionArray, StructArray, VarBinView,
+};
 use vortex_array::dtype::{DType, FieldNames, FieldPath};
+use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::compare::Compare;
+use vortex_array::scalar_fn::builtin::literal::Literal;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
+use vortex_functions::like::Like;
 use vortex_mask::Mask;
 
 use crate::compile::{CompiledConjunct, DictPushdownEligibility, ScanProgram, apply_bound_rebound};
@@ -151,6 +158,134 @@ pub(crate) fn cache_remaining_filter_cols(
     }
 }
 
+fn try_eval_varbinview_fast(
+    col_arr: &ArrayRef,
+    col_expr: &BoundExpression,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<Mask>> {
+    let Some(vbv) = col_arr.as_opt::<VarBinView>() else {
+        return Ok(None);
+    };
+    if col_expr.children().len() != 2 {
+        return Ok(None);
+    }
+    if let Some(opts) = col_expr.as_opt::<Compare>()
+        && opts.operator() == CompareOperator::Eq
+    {
+        let lit_scalar = if col_expr.child(0).is_root() {
+            col_expr.child(1).as_opt::<Literal>()
+        } else if col_expr.child(1).is_root() {
+            col_expr.child(0).as_opt::<Literal>()
+        } else {
+            None
+        };
+        if let Some(scalar) = lit_scalar
+            && let Some(utf8) = scalar.as_utf8_opt().and_then(|u| u.value())
+        {
+            return crate::kernel::varbinview_eq_mask(vbv, utf8.as_bytes(), exec_ctx).map(Some);
+        }
+        return Ok(None);
+    }
+    if let Some(opts) = col_expr.as_opt::<Like>()
+        && !opts.negated
+        && !opts.case_insensitive
+        && col_expr.child(0).is_root()
+        && let Some(scalar) = col_expr.child(1).as_opt::<Literal>()
+        && let Some(pat) = scalar.as_utf8_opt().and_then(|u| u.value())
+        && !pat.contains('_')
+        && !pat.contains('\\')
+    {
+        let pat_str = pat.as_str();
+        if let Some(prefix) = pat_str.strip_suffix('%')
+            && !prefix.contains('%')
+        {
+            return crate::kernel::varbinview_prefix_mask(vbv, prefix.as_bytes(), exec_ctx)
+                .map(Some);
+        }
+        if let Some(inner) = pat_str.strip_prefix('%').and_then(|s| s.strip_suffix('%'))
+            && !inner.contains('%')
+        {
+            return crate::kernel::varbinview_contains_mask(vbv, inner.as_bytes(), exec_ctx)
+                .map(Some);
+        }
+    }
+    Ok(None)
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn eval_branch_mask(
+    eval: &vortex_array::expr::BoundExpression,
+    sub_struct_expr: Option<&crate::compile::stats_expr::CompiledSubStructExpr>,
+    cols: &[(FieldOrdinal, ArrayRef)],
+    len: usize,
+    root_dtype: &DType,
+    root_validity: Option<Validity>,
+    is_struct_root: bool,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<Mask> {
+    if len == 0 {
+        return Ok(Mask::new_false(0));
+    }
+    let has_non_trivial_root_validity = matches!(
+        &root_validity,
+        Some(Validity::Array(_) | Validity::AllInvalid)
+    );
+    if cols.is_empty() && !(is_struct_root && has_non_trivial_root_validity) {
+        let dummy = ConstantArray::new(Scalar::null(DType::Null), len).into_array();
+        return dummy
+            .apply_bound(eval)?
+            .execute::<BoolArray>(exec_ctx)?
+            .to_mask_fill_null_false(exec_ctx);
+    }
+    if !is_struct_root {
+        return apply_bound_rebound(cols[0].1.clone(), eval)?
+            .execute::<BoolArray>(exec_ctx)?
+            .to_mask_fill_null_false(exec_ctx);
+    }
+    if !has_non_trivial_root_validity
+        && let Some(sub) = sub_struct_expr
+        && sub.col_ids.len() == cols.len()
+    {
+        let mut fields = Vec::with_capacity(sub.col_ids.len());
+        let mut ok = true;
+        for &fid in sub.col_ids.iter() {
+            if let Some((_, arr)) = cols.iter().find(|(id, _)| *id == fid) {
+                fields.push(arr.clone());
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            let sub_struct =
+                StructArray::try_new(sub.field_names.clone(), fields, len, Validity::NonNullable)?;
+            return sub_struct
+                .into_array()
+                .apply_bound(&sub.eval)?
+                .execute::<BoolArray>(exec_ctx)?
+                .to_mask_fill_null_false(exec_ctx);
+        }
+    }
+    let DType::Struct(fields_dtype, _) = root_dtype else {
+        return apply_bound_rebound(cols[0].1.clone(), eval)?
+            .execute::<BoolArray>(exec_ctx)?
+            .to_mask_fill_null_false(exec_ctx);
+    };
+    let mut names = Vec::with_capacity(cols.len());
+    let mut arrays = Vec::with_capacity(cols.len());
+    for (id, arr) in cols {
+        if let Some(name) = fields_dtype.field_name(id.0) {
+            names.push(name.clone());
+            arrays.push(arr.clone());
+        }
+    }
+    let validity = root_validity.unwrap_or(Validity::NonNullable);
+    let sub_struct = StructArray::try_new(names.into(), arrays, len, validity)?.into_array();
+    apply_bound_rebound(sub_struct, eval)?
+        .execute::<BoolArray>(exec_ctx)?
+        .to_mask_fill_null_false(exec_ctx)
+}
+
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn eval_conjunct_mask(
     conjunct: &CompiledConjunct,
@@ -236,6 +371,9 @@ pub(crate) fn eval_conjunct_mask(
                 }
                 return crate::kernel::eval_codes_mask(&codes, &val_mask, exec_ctx);
             }
+        }
+        if let Some(mask) = try_eval_varbinview_fast(col_arr, col_expr, exec_ctx)? {
+            return Ok(mask);
         }
         return apply_bound_rebound(col_arr.clone(), col_expr)?
             .execute::<BoolArray>(exec_ctx)?

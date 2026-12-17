@@ -94,6 +94,7 @@ fn write_file(batch: RecordBatch, props: WriterProperties) -> VortexResult<Parqu
         row_count: batch.num_rows() as u64,
         session,
         page_indexes: PageIndexes::All,
+        target_schema: None,
     })
 }
 
