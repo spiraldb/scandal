@@ -238,18 +238,22 @@ fn projected_packed_struct_drops_hidden_constant_children() -> VortexResult<()> 
             Nullability::NonNullable,
         )
     };
-    let value = Scalar::struct_(
-        outer(nested.clone()),
-        [Scalar::struct_(
-            nested,
-            [Scalar::from(7_i64), Scalar::from(8_i64)],
-        )],
-    );
+    let run = |a: i64, b: i64| {
+        let value = Scalar::struct_(
+            outer(nested.clone()),
+            [Scalar::struct_(
+                nested.clone(),
+                [Scalar::from(a), Scalar::from(b)],
+            )],
+        );
+        (ConstantLeaf::new(value, 1).into_plan(), None)
+    };
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-    let mut probe = SortedProbe::builder_composite(
-        ConstantLeaf::new(value, 2).into_plan(),
+    // The hidden leading field determines the order, opposite to visible b.
+    let mut probe = SortedProbe::builder_composite_runs(
+        vec![run(9, 2), run(1, 8)],
         CompositeKeySpec::single(FieldOrdinal(0), SortOrder::ascending_sql()),
-        ColumnSelection::from_paths([FieldPath::from_name("k").push("a")]),
+        ColumnSelection::from_paths([FieldPath::from_name("k").push("b")]),
         SortedProbeOrderMode::KeyOrdered,
         Arc::clone(&scheduler),
     )
@@ -257,11 +261,20 @@ fn projected_packed_struct_drops_hidden_constant_children() -> VortexResult<()> 
     .start()?;
     probe.finish_input();
     let batches = drive_probe(&mut probe, &scheduler, &MemoryObjectDriver::new())?;
-    let expected = outer(DType::Struct(
-        StructFields::new(FieldNames::from(["a"]), vec![DTYPE.clone()]),
+    let visible = DType::Struct(
+        StructFields::new(FieldNames::from(["b"]), vec![DTYPE.clone()]),
         Nullability::NonNullable,
-    ));
+    );
+    let expected = |b: i64| {
+        Scalar::struct_(
+            outer(visible.clone()),
+            [Scalar::struct_(visible.clone(), [Scalar::from(b)])],
+        )
+    };
     assert_eq!(batches.len(), 1);
-    assert_eq!(batches[0].dtype(), &expected);
+    assert_eq!(batches[0].dtype(), &outer(visible.clone()));
+    let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
+    assert_eq!(batches[0].execute_scalar(0, &mut ctx)?, expected(8));
+    assert_eq!(batches[0].execute_scalar(1, &mut ctx)?, expected(2));
     Ok(())
 }
