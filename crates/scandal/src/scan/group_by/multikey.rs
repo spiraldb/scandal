@@ -1,434 +1,206 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Direct-array narrow-integer `GROUP BY` and packed-`u64` low-cardinality multi-key `GROUP BY`.
+//! Local integer and dictionary grouping. Only the mapping from keys to slots depends on
+//! whether the domain is dense, sparse or a product of narrow domains.
 
-use super::groups::Slots;
-use super::{integer_storage, wrap_storage};
+use std::hash::Hash;
+
 use rustc_hash::FxHashMap;
-use vortex_array::arrays::dict::DictArraySlotsExt;
-use vortex_array::arrays::extension::{Extension, ExtensionArrayExt};
-use vortex_array::arrays::{Constant, Dict, PrimitiveArray};
-use vortex_array::dtype::{DType, PType};
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_integer_ptype};
-use vortex_error::VortexResult;
-use vortex_temporal::datetime::AnyTemporal;
+use vortex_mask::Mask;
 
-use crate::plan::AggRequest;
+use super::*;
 
-const MAX_DIRECT_RANGE: i128 = 65_536;
-
-/// Direct array-indexed `GROUP BY` for narrow-domain integer keys (`max - min <= 65_536`)
-/// with zero hashing. Returns `Ok(None)` if the key range exceeds `MAX_DIRECT_RANGE`.
-pub(super) fn try_eval_direct_array_group_by(
-    batch: &ArrayRef,
-    prim: &PrimitiveArray,
-    key_dtype: &DType,
-    aggs: &[AggRequest],
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<ArrayRef>> {
-    let n = prim.len();
-    if n == 0 || n > u32::MAX as usize {
-        return Ok(None);
-    }
-    let ptype = prim.ptype();
-    let valid = prim.validity()?.execute_mask(n, ctx)?;
-    let all_valid = valid.all_true();
-
-    let mut min_val = i128::MAX;
-    let mut max_val = i128::MIN;
-    match_each_integer_ptype!(ptype, |K| {
-        let slice = prim.as_slice::<K>();
-        for (row, &val) in slice.iter().enumerate() {
-            if all_valid || valid.value(row) {
-                let v = i128::from(val);
-                if v < min_val {
-                    min_val = v;
-                }
-                if v > max_val {
-                    max_val = v;
-                }
-            }
-        }
-    });
-
-    // All-null column: 1 group.
-    if min_val > max_val {
-        let row_slots = vec![0u32; n];
-        let group_counts = vec![n as u64];
-        let active_slots = vec![0usize];
-        let take_idx = PrimitiveArray::from_iter([0u32]).into_array();
-        let key_col = wrap_storage(prim.clone().into_array().take(take_idx)?, key_dtype)?;
-        return Slots {
-            rows: &row_slots,
-            counts: &group_counts,
-            active: &active_slots,
-        }
-        .aggregate(batch, key_col, aggs, ctx)
-        .map(Some);
-    }
-
-    let span = max_val - min_val;
-    if span > MAX_DIRECT_RANGE {
-        return Ok(None);
-    }
-    let Ok(domain_size) = usize::try_from(span + 1) else {
-        return Ok(None);
-    };
-    let mut dense_to_slot = vec![u32::MAX; domain_size];
-    let mut key_first_row: Vec<u32> = Vec::new();
-    let mut group_counts: Vec<u64> = Vec::new();
-    let mut null_slot: Option<u32> = None;
-    let mut row_slots: Vec<u32> = Vec::with_capacity(n);
-
-    match_each_integer_ptype!(ptype, |K| {
-        let slice = prim.as_slice::<K>();
-        for (row, &val) in slice.iter().enumerate() {
-            let row_u32 = u32::try_from(row)
-                .map_err(|_| vortex_error::vortex_err!("row index exceeds u32::MAX"))?;
-            let slot = if !all_valid && !valid.value(row) {
-                if let Some(s) = null_slot {
-                    group_counts[s as usize] += 1;
-                    s
-                } else {
-                    let s = u32::try_from(group_counts.len())
-                        .map_err(|_| vortex_error::vortex_err!("group count exceeds u32::MAX"))?;
-                    null_slot = Some(s);
-                    key_first_row.push(row_u32);
-                    group_counts.push(1);
-                    s
-                }
-            } else {
-                let idx = usize::try_from(i128::from(val) - min_val)
-                    .map_err(|_| vortex_error::vortex_err!("direct index out of bounds"))?;
-                let existing = dense_to_slot[idx];
-                if existing != u32::MAX {
-                    group_counts[existing as usize] += 1;
-                    existing
-                } else {
-                    let s = u32::try_from(group_counts.len())
-                        .map_err(|_| vortex_error::vortex_err!("group count exceeds u32::MAX"))?;
-                    dense_to_slot[idx] = s;
-                    key_first_row.push(row_u32);
-                    group_counts.push(1);
-                    s
-                }
-            };
-            row_slots.push(slot);
-        }
-    });
-
-    let num_groups = group_counts.len();
-    let active_slots: Vec<usize> = (0..num_groups).collect();
-    let take_idx = PrimitiveArray::from_iter(key_first_row).into_array();
-    let key_col = wrap_storage(prim.clone().into_array().take(take_idx)?, key_dtype)?;
-
-    Slots {
-        rows: &row_slots,
-        counts: &group_counts,
-        active: &active_slots,
-    }
-    .aggregate(batch, key_col, aggs, ctx)
-    .map(Some)
+#[derive(Default)]
+struct Groups {
+    rows: Vec<u32>,
+    first: Vec<u32>,
+    counts: Vec<u64>,
 }
 
-enum KeyCodes {
-    Constant { is_null: bool },
-    Dense { codes: Vec<u64>, bits: u32 },
-}
-
-fn bits_needed(max_code: u64) -> u32 {
-    if max_code == 0 {
-        1
-    } else {
-        64 - max_code.leading_zeros()
-    }
-}
-
-fn extract_key_codes(key_arr: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<KeyCodes>> {
-    let n = key_arr.len();
-    if let Some(const_key) = key_arr.as_opt::<Constant>() {
-        return Ok(Some(KeyCodes::Constant {
-            is_null: const_key.scalar().is_null(),
-        }));
-    }
-
-    let temporal = matches!(key_arr.dtype(), DType::Extension(ext)
-        if ext.metadata_opt::<AnyTemporal>().is_some());
-    let extension = key_arr.as_opt::<Extension>();
-    let storage = if temporal && let Some(ext) = extension.as_ref() {
-        ext.storage_array()
-    } else {
-        key_arr
-    };
-
-    if let Some(dict_key) = storage.as_opt::<Dict>() {
-        let codes_arr = dict_key.codes();
-        let prim = integer_storage(codes_arr, ctx)?;
-        if !matches!(
-            prim.ptype(),
-            PType::I8
-                | PType::I16
-                | PType::I32
-                | PType::I64
-                | PType::U8
-                | PType::U16
-                | PType::U32
-                | PType::U64
-        ) {
-            return Ok(None);
+impl Groups {
+    // The caller checks the batch length fits u32. Even for all distinct
+    // keys, the last slot and row are strictly below the vacant sentinel.
+    #[allow(clippy::cast_possible_truncation)]
+    fn push(&mut self, slot: &mut u32) {
+        if *slot == u32::MAX {
+            *slot = self.counts.len() as u32;
+            self.first.push(self.rows.len() as u32);
+            self.counts.push(0);
         }
-        let valid = prim.validity()?.execute_mask(n, ctx)?;
-        let all_valid = valid.all_true();
-        let mut out = Vec::with_capacity(n);
-        let mut max_code = 0u64;
-        let mut ok = true;
-        match_each_integer_ptype!(prim.ptype(), |K| {
-            let slice = prim.as_slice::<K>();
-            for (row, &val) in slice.iter().enumerate() {
-                if !all_valid && !valid.value(row) {
-                    out.push(0);
-                } else {
-                    let v = i128::from(val);
-                    if v < 0 || v > i128::from(u16::MAX) {
-                        ok = false;
-                        break;
-                    }
-                    let Ok(v_u64) = u64::try_from(v) else {
-                        ok = false;
-                        break;
-                    };
-                    let code = v_u64 + 1;
-                    if code > max_code {
-                        max_code = code;
-                    }
-                    out.push(code);
-                }
+        self.counts[*slot as usize] += 1;
+        self.rows.push(*slot);
+    }
+
+    fn hashed<K: Eq + Hash>(keys: impl ExactSizeIterator<Item = K>) -> Option<Self> {
+        let mut groups = Self::default();
+        groups.rows.reserve(keys.len());
+        let mut map = FxHashMap::default();
+        for key in keys {
+            // Leave high cardinality to the host's final hash aggregate.
+            if groups.rows.len() == 1024 && map.len() > 768 {
+                return None;
             }
-        });
-        if !ok {
-            return Ok(None);
+            groups.push(map.entry(key).or_insert(u32::MAX));
         }
-        return Ok(Some(KeyCodes::Dense {
-            codes: out,
-            bits: bits_needed(max_code),
-        }));
+        Some(groups)
     }
 
-    if matches!(key_arr.dtype(), DType::Primitive(..)) || temporal {
-        let prim = integer_storage(key_arr, ctx)?;
-        if !matches!(
-            prim.ptype(),
-            PType::I8
-                | PType::I16
-                | PType::I32
-                | PType::I64
-                | PType::U8
-                | PType::U16
-                | PType::U32
-                | PType::U64
-        ) {
-            return Ok(None);
-        }
-        let valid = prim.validity()?.execute_mask(n, ctx)?;
-        let all_valid = valid.all_true();
-        let mut min_val = i128::MAX;
-        let mut max_val = i128::MIN;
-        match_each_integer_ptype!(prim.ptype(), |K| {
-            let slice = prim.as_slice::<K>();
-            for (row, &val) in slice.iter().enumerate() {
-                if all_valid || valid.value(row) {
-                    let v = i128::from(val);
-                    if v < min_val {
-                        min_val = v;
-                    }
-                    if v > max_val {
-                        max_val = v;
-                    }
-                }
-            }
-        });
-        if min_val > max_val {
-            return Ok(Some(KeyCodes::Constant { is_null: true }));
-        }
-        if max_val - min_val > MAX_DIRECT_RANGE {
-            return Ok(None);
-        }
-        let mut out = Vec::with_capacity(n);
-        let mut max_code = 0u64;
-        match_each_integer_ptype!(prim.ptype(), |K| {
-            let slice = prim.as_slice::<K>();
-            for (row, &val) in slice.iter().enumerate() {
-                if !all_valid && !valid.value(row) {
-                    out.push(0);
-                } else {
-                    let code = u64::try_from(i128::from(val) - min_val).map_err(|_| {
-                        vortex_error::vortex_err!("primitive key code out of u64 range")
-                    })? + 1;
-                    if code > max_code {
-                        max_code = code;
-                    }
-                    out.push(code);
-                }
-            }
-        });
-        return Ok(Some(KeyCodes::Dense {
-            codes: out,
-            bits: bits_needed(max_code),
-        }));
-    }
-
-    Ok(None)
-}
-
-/// Low-cardinality multi-key `GROUP BY` (2-4 dictionary or narrow integer keys)
-/// packed into a single `u64` composite key.
-pub(super) fn try_eval_multikey_group_by(
-    batch: &ArrayRef,
-    key_arrays: &[ArrayRef],
-    aggs: &[AggRequest],
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<ArrayRef>> {
-    let n = batch.len();
-    if n == 0 || n > u32::MAX as usize || key_arrays.len() < 2 || key_arrays.len() > 4 {
-        return Ok(None);
-    }
-
-    let mut extracted = Vec::with_capacity(key_arrays.len());
-    let mut total_bits = 0u32;
-    for k in key_arrays {
-        let Some(kc) = extract_key_codes(k, ctx)? else {
-            return Ok(None);
+    fn single<T: Copy + Into<i128> + Eq + Hash>(values: &[T], valid: &Mask) -> Option<Self> {
+        let Some(domain) = Domain::narrow(values, valid) else {
+            return Self::hashed(
+                values
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| valid.value(i).then_some(v)),
+            );
         };
-        let b = match &kc {
-            KeyCodes::Constant { .. } => 1,
-            KeyCodes::Dense { bits, .. } => *bits,
-        };
-        total_bits += b;
-        if total_bits > 64 {
-            return Ok(None);
+        let mut slots = vec![u32::MAX; domain.size];
+        let mut groups = Self::default();
+        groups.rows.reserve(values.len());
+        for code in domain.codes(values, valid) {
+            groups.push(&mut slots[code]);
         }
-        extracted.push((kc, b));
+        Some(groups)
     }
+}
 
-    let mut packed = vec![0u64; n];
-    let mut shift = 0u32;
-    for (kc, b) in &extracted {
-        match kc {
-            KeyCodes::Constant { is_null } => {
-                let bit = u64::from(!*is_null) << shift;
-                if bit != 0 {
-                    for p in &mut packed {
-                        *p |= bit;
-                    }
+/// Code zero denotes null. Widen before subtraction so signed extremes
+/// and large unsigned keys need no special cases.
+struct Domain {
+    base: i128,
+    size: usize,
+}
+
+impl Domain {
+    fn narrow<T: Copy + Into<i128>>(values: &[T], valid: &Mask) -> Option<Self> {
+        let mut low = i128::MAX;
+        let mut high = i128::MIN;
+        for (i, &v) in values.iter().enumerate() {
+            if valid.value(i) {
+                let value = v.into();
+                low = low.min(value);
+                high = high.max(value);
+                if high - low > 65_536 {
+                    return None;
                 }
             }
-            KeyCodes::Dense { codes, .. } => {
-                for (p, &c) in packed.iter_mut().zip(codes.iter()) {
-                    *p |= c << shift;
-                }
-            }
         }
-        shift += *b;
-    }
-
-    let mut map: FxHashMap<u64, u32> = FxHashMap::default();
-    let mut key_first_row: Vec<u32> = Vec::new();
-    let mut group_counts: Vec<u64> = Vec::new();
-    let mut row_slots: Vec<u32> = Vec::with_capacity(n);
-
-    let bailout_check = 1024usize;
-    let mut bailed = false;
-
-    for (row, &pk) in packed.iter().enumerate() {
-        if row == bailout_check && map.len() > (bailout_check * 3 / 4) {
-            bailed = true;
-            break;
-        }
-        let slot = if let Some(&s) = map.get(&pk) {
-            group_counts[s as usize] += 1;
-            s
+        let size = if low > high {
+            1
         } else {
-            let s = u32::try_from(group_counts.len())
-                .map_err(|_| vortex_error::vortex_err!("group count exceeds u32::MAX"))?;
-            let row_u32 = u32::try_from(row)
-                .map_err(|_| vortex_error::vortex_err!("row index exceeds u32::MAX"))?;
-            map.insert(pk, s);
-            key_first_row.push(row_u32);
-            group_counts.push(1);
-            s
+            usize::try_from(high - low + 2).ok()?
         };
-        row_slots.push(slot);
+        Some(Self { base: low, size })
     }
 
-    if bailed {
+    #[allow(clippy::cast_possible_truncation)]
+    fn codes<'a, T: Copy + Into<i128>>(
+        &'a self,
+        values: &'a [T],
+        valid: &'a Mask,
+    ) -> impl Iterator<Item = usize> + 'a {
+        values.iter().enumerate().map(move |(i, &value)| {
+            if valid.value(i) {
+                (value.into() - self.base + 1) as usize
+            } else {
+                0
+            }
+        })
+    }
+
+    fn append<T: Copy + Into<i128>>(
+        values: &[T],
+        valid: &Mask,
+        packed: &mut [u64],
+        bits: &mut u32,
+    ) -> Option<()> {
+        let domain = Self::narrow(values, valid)?;
+        let width = usize::BITS - (domain.size - 1).leading_zeros();
+        if *bits + width > 64 {
+            return None;
+        }
+        if width != 0 {
+            for (key, code) in packed.iter_mut().zip(domain.codes(values, valid)) {
+                *key |= (code as u64) << *bits;
+            }
+            *bits += width;
+        }
+        Some(())
+    }
+}
+
+pub(super) fn try_integer_groups(
+    batch: &ArrayRef,
+    keys: &[ArrayRef],
+    aggs: &[AggRequest],
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    let integer = |key: &ArrayRef| {
+        key.dtype().is_int()
+            || matches!(key.dtype(), DType::Extension(ext) if ext.metadata_opt::<AnyTemporal>().is_some())
+    };
+    let eligible = |key: &ArrayRef| {
+        key.as_opt::<Constant>().is_some()
+            || integer(key)
+            || (keys.len() > 1
+                && matches!(key.dtype(), DType::Utf8(_) | DType::Binary(_))
+                && key.as_opt::<Dict>().is_some())
+    };
+    if batch.len() > u32::MAX as usize || keys.len() > 4 || !keys.iter().all(eligible) {
         return Ok(None);
     }
 
-    let num_groups = group_counts.len();
-    let active_slots: Vec<usize> = (0..num_groups).collect();
-    let take_idx = PrimitiveArray::from_iter(key_first_row).into_array();
-    let mut key_cols = Vec::with_capacity(key_arrays.len());
-    for k in key_arrays {
-        key_cols.push(k.take(take_idx.clone())?);
-    }
+    let groups = if let [key] = keys {
+        let prim = integer_storage(key, ctx)?;
+        let valid = prim.validity()?.execute_mask(batch.len(), ctx)?;
+        match_each_integer_ptype!(prim.ptype(), |T| {
+            Groups::single(prim.as_slice::<T>(), &valid)
+        })
+    } else {
+        let mut packed = vec![0; batch.len()];
+        let mut bits = 0;
+        let ordered = aggs.iter().any(|req| !req.permits_reordered_partials());
+        for key in keys {
+            if key.as_opt::<Constant>().is_some() {
+                continue;
+            }
+            let extension = key.as_opt::<Extension>();
+            let storage = extension.as_ref().map_or(key, |ext| ext.storage_array());
+            if let Some(dict) = storage.as_opt::<Dict>()
+                && dictionary::pack_dictionary(dict, &mut packed, &mut bits, ordered, ctx)?
+            {
+                continue;
+            }
+            // Aliasing integer dictionaries can still group by decoded value.
+            if !integer(key) {
+                return Ok(None);
+            }
+            let prim = integer_storage(key, ctx)?;
+            let valid = prim.validity()?.execute_mask(batch.len(), ctx)?;
+            let appended = match_each_integer_ptype!(prim.ptype(), |T| {
+                Domain::append(prim.as_slice::<T>(), &valid, &mut packed, &mut bits)
+            });
+            if appended.is_none() {
+                return Ok(None);
+            }
+        }
+        Groups::hashed(packed.into_iter())
+    };
 
+    let Some(groups) = groups else {
+        return Ok(None);
+    };
+    let take = PrimitiveArray::from_iter(groups.first).into_array();
+    let mut cols = Vec::with_capacity(keys.len() + aggs.len());
+    for key in keys {
+        cols.push(key.take(take.clone())?);
+    }
     Slots {
-        rows: &row_slots,
-        counts: &group_counts,
-        active: &active_slots,
+        rows: &groups.rows,
+        counts: &groups.counts,
+        active: &(0..groups.counts.len()).collect::<Vec<_>>(),
     }
-    .aggregate_multi(batch, key_cols, aggs, ctx)
+    .aggregate(batch, cols, aggs, ctx)
     .map(Some)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use vortex_array::arrays::StructArray;
-    use vortex_array::dtype::FieldNames;
-    use vortex_array::validity::Validity;
-
-    fn test_ctx() -> ExecutionCtx {
-        ExecutionCtx::new(crate::compile::EvidenceEvaluator::default_session().clone())
-    }
-
-    #[test]
-    fn test_direct_array_narrow_int_group_by() -> VortexResult<()> {
-        let mut ctx = test_ctx();
-        let keys = PrimitiveArray::from_iter([10i16, 20, 10, 30, 20, 10]).into_array();
-        let batch = StructArray::try_new(
-            FieldNames::from(["k"]),
-            vec![keys.clone()],
-            6,
-            Validity::NonNullable,
-        )?
-        .into_array();
-        let aggs = vec![AggRequest::row_count()];
-        let prim = keys.execute::<PrimitiveArray>(&mut ctx)?;
-        let out = try_eval_direct_array_group_by(&batch, &prim, prim.dtype(), &aggs, &mut ctx)?
-            .ok_or_else(|| vortex_error::vortex_err!("direct array group_by should succeed"))?;
-        assert_eq!(out.len(), 3);
-        Ok(())
-    }
-
-    #[test]
-    fn test_multikey_packed_group_by() -> VortexResult<()> {
-        let mut ctx = test_ctx();
-        let k0 = PrimitiveArray::from_iter([1u8, 1, 2, 1, 2]).into_array();
-        let k1 = PrimitiveArray::from_iter([10i16, 20, 10, 10, 10]).into_array();
-        let batch = StructArray::try_new(
-            FieldNames::from(["k0", "k1"]),
-            vec![k0.clone(), k1.clone()],
-            5,
-            Validity::NonNullable,
-        )?
-        .into_array();
-        let aggs = vec![AggRequest::row_count()];
-        let out = try_eval_multikey_group_by(&batch, &[k0, k1], &aggs, &mut ctx)?
-            .ok_or_else(|| vortex_error::vortex_err!("multikey group_by should succeed"))?;
-        // Distinct pairs: (1,10), (1,20), (2,10) -> 3 groups
-        assert_eq!(out.len(), 3);
-        Ok(())
-    }
 }

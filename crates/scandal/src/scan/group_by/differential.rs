@@ -20,17 +20,23 @@ use crate::plan::{IntegerSum, SumWidth, TotalOrderFloatOpts};
 /// Compare the typed partial itself with an independent accumulator over the
 /// original rows, so loss of state during premature finalization is visible.
 fn check_groups(key: ArrayRef, values: ArrayRef, rows: &[&[u32]]) -> VortexResult<()> {
+    check_keys(&[key], values, rows)
+}
+
+fn check_keys(keys: &[ArrayRef], values: ArrayRef, rows: &[&[u32]]) -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(VortexSession::empty());
     let len = values.len();
     let batch = StructArray::try_new(
-        FieldNames::from(["k", "v"]),
-        vec![key.clone(), values.clone()],
+        group_by_field_names(keys.len(), 1),
+        keys.iter().cloned().chain([values.clone()]),
         len,
         Validity::NonNullable,
     )?
     .into_array();
-    let k = get_item("k", root()).bind(batch.dtype())?;
-    let v = get_item("v", root()).bind(batch.dtype())?;
+    let bound = (0..keys.len())
+        .map(|i| get_item(format!("k{i}"), root()).bind(batch.dtype()))
+        .collect::<VortexResult<Vec<_>>>()?;
+    let v = get_item("a0", root()).bind(batch.dtype())?;
     let skip = NumericalAggregateOpts { skip_nans: true };
     let mut aggs = vec![
         AggRequest::expr(v.clone(), NullCount.bind(EmptyOptions)),
@@ -51,16 +57,20 @@ fn check_groups(key: ArrayRef, values: ArrayRef, rows: &[&[u32]]) -> VortexResul
         aggs.push(AggRequest::expr(v, IntegerSum.bind(SumWidth::Wrapping)));
     }
     let groups =
-        eval_group_by_chunk(&batch, &[k], &aggs, &mut ctx)?.execute::<StructArray>(&mut ctx)?;
+        eval_group_by_chunk(&batch, &bound, &aggs, &mut ctx)?.execute::<StructArray>(&mut ctx)?;
     assert_eq!(groups.len(), rows.len());
-    for (slot, req) in aggs.iter().enumerate() {
-        let column = groups.unmasked_field(slot + 1);
-        assert_eq!(Some(column.dtype()), req.partial_dtype().as_ref());
-        for (group, &indices) in rows.iter().enumerate() {
+    for (i, key) in keys.iter().enumerate() {
+        for (group, indices) in rows.iter().enumerate() {
             assert_eq!(
-                groups.unmasked_field(0).execute_scalar(group, &mut ctx)?,
+                groups.unmasked_field(i).execute_scalar(group, &mut ctx)?,
                 key.execute_scalar(indices[0] as usize, &mut ctx)?
             );
+        }
+    }
+    for (slot, req) in aggs.iter().enumerate() {
+        let column = groups.unmasked_field(slot + keys.len());
+        assert_eq!(Some(column.dtype()), req.partial_dtype().as_ref());
+        for (group, &indices) in rows.iter().enumerate() {
             let mut acc = req.func().accumulator(values.dtype())?;
             for &i in indices {
                 let row = i as usize;
@@ -265,4 +275,46 @@ fn temporal_groups_preserve_checked_and_wide_partials() -> VortexResult<()> {
         check_groups(key, values.clone(), &[&[0, 2, 3], &[1]])?;
     }
     Ok(())
+}
+
+#[test]
+fn packed_keys_group_logical_dictionary_values_and_nulls() -> VortexResult<()> {
+    let codes =
+        PrimitiveArray::from_option_iter([Some(1u8), None, Some(0), Some(2), Some(1), Some(2)])
+            .into_array();
+    let dictionary =
+        PrimitiveArray::from_option_iter([Some(u64::MAX), Some(u64::MAX), None]).into_array();
+    let key = DictArray::try_new(codes, dictionary)?.into_array();
+    let other =
+        PrimitiveArray::from_option_iter([Some(-1i16), None, Some(-1), None, Some(0), Some(-1)])
+            .into_array();
+    let values = PrimitiveArray::from_iter([9i32, 3, 4, 8, 1, 5]).into_array();
+    check_keys(&[key, other], values, &[&[0, 2], &[1, 3], &[4], &[5]])
+}
+
+#[test]
+fn integer_grouping_handles_wide_ranges_and_declines_float_packing() -> VortexResult<()> {
+    let values = PrimitiveArray::from_iter([1i32, 2, 3, 4]).into_array();
+    let wide = PrimitiveArray::from_iter([i64::MIN, i64::MAX, i64::MIN, i64::MAX]).into_array();
+    check_groups(wide, values.clone(), &[&[0, 2], &[1, 3]])?;
+    let narrow = PrimitiveArray::from_iter([1u8; 4]).into_array();
+    let floats = PrimitiveArray::from_iter([0.0f64; 4]).into_array();
+    check_keys(&[narrow, floats], values, &[&[0], &[1], &[2], &[3]])
+}
+
+#[test]
+fn packed_string_and_wide_dictionary_keys_preserve_typed_partials() -> VortexResult<()> {
+    let labels = DictArray::try_new(
+        PrimitiveArray::from_option_iter([Some(1u8), None, Some(0), Some(1), None, Some(1)])
+            .into_array(),
+        VarBinViewArray::from_iter_str(["alpha", "beta"]).into_array(),
+    )?
+    .into_array();
+    let numbers = DictArray::try_new(
+        PrimitiveArray::from_iter([0u8, 1, 0, 1, 1, 0]).into_array(),
+        PrimitiveArray::from_iter([i64::MIN, i64::MAX]).into_array(),
+    )?
+    .into_array();
+    let values = PrimitiveArray::from_iter([7i32, 9, 1, 5, 4, 6]).into_array();
+    check_keys(&[labels, numbers], values, &[&[0, 5], &[1, 4], &[2], &[3]])
 }

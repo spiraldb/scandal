@@ -1,4 +1,4 @@
-//! Fused filter-during-decode over PLAIN-encoded primitive Parquet pages.
+//! Fused filter-during-decode over PLAIN-encoded integer Parquet pages.
 
 use super::decompress::{FastPageDecompressor, PageRangePlanner, PageStream, SparseChunkReader};
 use super::hybrid_codes::{DefLevelSplitter, PageValidity};
@@ -8,200 +8,16 @@ use parquet::column::page::Page;
 use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::file::page_index::offset_index::PageLocation;
 use parquet::schema::types::ColumnDescriptor;
-use scandal::plan::{
-    BoundExpression, CompareOperator, LeafFilterPredicate, RowSet, match_leaf_filter_predicate,
-};
+use scandal::plan::{BoundExpression, LeafFilterPredicate, RowSet, match_leaf_filter_predicate};
 use std::ops::Range;
 use std::sync::Arc;
-use vortex_array::dtype::{DType, PType};
-use vortex_array::scalar::{PValue, Scalar};
+use vortex_array::dtype::{DType, NativePType, PType};
 use vortex_error::VortexResult;
 
-#[derive(Debug, Clone, Copy)]
-enum PrimitiveOp {
-    I32(CmpOp<i32>),
-    U32(CmpOp<u32>),
-    I64(CmpOp<i64>),
-    U64(CmpOp<u64>),
-    F32(CmpOp<f32>),
-    F64(CmpOp<f64>),
-    IsNull,
-    IsNotNull,
-}
+type PageVisitor<'a> =
+    dyn FnMut(&Page, Range<u64>, &[Range<u64>], &mut Vec<u64>) -> VortexResult<bool> + 'a;
 
-#[derive(Debug, Clone, Copy)]
-enum CmpOp<T> {
-    Eq(T),
-    NotEq(T),
-    Lt(T),
-    Lte(T),
-    Gt(T),
-    Gte(T),
-    Between {
-        low: T,
-        low_strict: bool,
-        high: T,
-        high_strict: bool,
-    },
-}
-
-trait PrimitiveEval: Copy {
-    fn from_le_slice(bytes: &[u8]) -> Option<Self>;
-    fn eval_cmp(self, op: CmpOp<Self>) -> bool;
-}
-
-macro_rules! impl_primitive_eval {
-    ($ty:ty, $width:expr) => {
-        impl PrimitiveEval for $ty {
-            #[inline]
-            fn from_le_slice(bytes: &[u8]) -> Option<Self> {
-                let arr: [u8; $width] = bytes.try_into().ok()?;
-                Some(Self::from_le_bytes(arr))
-            }
-
-            #[inline]
-            fn eval_cmp(self, op: CmpOp<Self>) -> bool {
-                match op {
-                    CmpOp::Eq(v) => self == v,
-                    CmpOp::NotEq(v) => self != v,
-                    CmpOp::Lt(v) => self < v,
-                    CmpOp::Lte(v) => self <= v,
-                    CmpOp::Gt(v) => self > v,
-                    CmpOp::Gte(v) => self >= v,
-                    CmpOp::Between {
-                        low,
-                        low_strict,
-                        high,
-                        high_strict,
-                    } => {
-                        let lo_ok = if low_strict { self > low } else { self >= low };
-                        let hi_ok = if high_strict {
-                            self < high
-                        } else {
-                            self <= high
-                        };
-                        lo_ok && hi_ok
-                    }
-                }
-            }
-        }
-    };
-}
-
-impl_primitive_eval!(i32, 4);
-impl_primitive_eval!(u32, 4);
-impl_primitive_eval!(i64, 8);
-impl_primitive_eval!(u64, 8);
-impl_primitive_eval!(f32, 4);
-impl_primitive_eval!(f64, 8);
-
-fn scalar_to_i32(s: &Scalar) -> Option<i32> {
-    match s.as_primitive_opt()?.pvalue()? {
-        PValue::I32(v) => Some(v),
-        _ => None,
-    }
-}
-
-fn scalar_to_u32(s: &Scalar) -> Option<u32> {
-    match s.as_primitive_opt()?.pvalue()? {
-        PValue::U32(v) => Some(v),
-        _ => None,
-    }
-}
-
-fn scalar_to_i64(s: &Scalar) -> Option<i64> {
-    match s.as_primitive_opt()?.pvalue()? {
-        PValue::I64(v) => Some(v),
-        _ => None,
-    }
-}
-
-fn scalar_to_u64(s: &Scalar) -> Option<u64> {
-    match s.as_primitive_opt()?.pvalue()? {
-        PValue::U64(v) => Some(v),
-        _ => None,
-    }
-}
-
-fn scalar_to_f32(s: &Scalar) -> Option<f32> {
-    match s.as_primitive_opt()?.pvalue()? {
-        PValue::F32(v) => Some(v),
-        _ => None,
-    }
-}
-
-fn scalar_to_f64(s: &Scalar) -> Option<f64> {
-    match s.as_primitive_opt()?.pvalue()? {
-        PValue::F64(v) => Some(v),
-        _ => None,
-    }
-}
-
-fn build_cmp_op<T: Copy>(
-    pred: &LeafFilterPredicate,
-    extract: impl Fn(&Scalar) -> Option<T>,
-) -> Option<CmpOp<T>> {
-    match pred {
-        LeafFilterPredicate::Compare { op, literal } => {
-            let v = extract(literal)?;
-            Some(match op {
-                CompareOperator::Eq => CmpOp::Eq(v),
-                CompareOperator::NotEq => CmpOp::NotEq(v),
-                CompareOperator::Lt => CmpOp::Lt(v),
-                CompareOperator::Lte => CmpOp::Lte(v),
-                CompareOperator::Gt => CmpOp::Gt(v),
-                CompareOperator::Gte => CmpOp::Gte(v),
-            })
-        }
-        LeafFilterPredicate::Between {
-            low,
-            low_strict,
-            high,
-            high_strict,
-        } => Some(CmpOp::Between {
-            low: extract(low)?,
-            low_strict: *low_strict,
-            high: extract(high)?,
-            high_strict: *high_strict,
-        }),
-        LeafFilterPredicate::IsNull | LeafFilterPredicate::IsNotNull => None,
-    }
-}
-
-fn compile_primitive_op(
-    phys_type: PhysicalType,
-    dtype: &DType,
-    pred: &LeafFilterPredicate,
-) -> Option<PrimitiveOp> {
-    let DType::Primitive(ptype, _) = dtype else {
-        return None;
-    };
-    match (phys_type, ptype) {
-        (PhysicalType::INT32, PType::I32)
-        | (PhysicalType::INT32, PType::U32)
-        | (PhysicalType::INT64, PType::I64)
-        | (PhysicalType::INT64, PType::U64)
-        | (PhysicalType::FLOAT, PType::F32)
-        | (PhysicalType::DOUBLE, PType::F64) => {}
-        _ => return None,
-    }
-    match pred {
-        LeafFilterPredicate::IsNull => return Some(PrimitiveOp::IsNull),
-        LeafFilterPredicate::IsNotNull => return Some(PrimitiveOp::IsNotNull),
-        _ => {}
-    }
-    match ptype {
-        PType::I32 => Some(PrimitiveOp::I32(build_cmp_op(pred, scalar_to_i32)?)),
-        PType::U32 => Some(PrimitiveOp::U32(build_cmp_op(pred, scalar_to_u32)?)),
-        PType::I64 => Some(PrimitiveOp::I64(build_cmp_op(pred, scalar_to_i64)?)),
-        PType::U64 => Some(PrimitiveOp::U64(build_cmp_op(pred, scalar_to_u64)?)),
-        PType::F32 => Some(PrimitiveOp::F32(build_cmp_op(pred, scalar_to_f32)?)),
-        PType::F64 => Some(PrimitiveOp::F64(build_cmp_op(pred, scalar_to_f64)?)),
-        _ => None,
-    }
-}
-
-/// Evaluates `predicate` directly over PLAIN-encoded primitive pages of a Parquet column chunk.
+/// Evaluates `predicate` directly over PLAIN-encoded integer pages of a Parquet column chunk.
 ///
 /// Returns `None` for any unsupported physical/logical type, nested column, non-PLAIN encoding,
 /// or unsupported predicate shape so the caller can fall back to `decode`.
@@ -224,333 +40,313 @@ pub(crate) fn try_eval_filter_on_chunk(
     {
         return None;
     }
-    let phys_type = col_descr.physical_type();
-    let pred = match_leaf_filter_predicate(predicate)?;
-    let op = compile_primitive_op(phys_type, dtype, &pred)?;
-
-    let chunk_range = match PageRangePlanner::validate_chunk_bounds(col_meta, file_len) {
-        Ok(r) => r,
-        Err(e) => return Some(Err(e)),
+    let DType::Primitive(ptype, _) = dtype else {
+        return None;
     };
-    let sound_locations = page_locations
-        .filter(|locs| PageRangePlanner::offset_index_is_sound(locs, &chunk_range, rg_rows));
-    let reader = match SparseChunkReader::from_slices(file_len, slices) {
-        Ok(r) => Arc::new(r),
-        Err(e) => return Some(Err(e)),
-    };
-
-    let rg_runs = PageRangePlanner::to_rg_row_runs(rows, &window_range, rg_rows);
-    let mut surviving: Vec<u64> = Vec::new();
-
-    if let Some(locs) = sound_locations {
-        let mut overlapping_locs = Vec::new();
-        let mut overlapping_starts = Vec::new();
-        for (idx, loc) in locs.iter().enumerate() {
-            let page_start = u64::try_from(loc.first_row_index).ok()?;
-            let page_end = locs
-                .get(idx + 1)
-                .and_then(|n| u64::try_from(n.first_row_index).ok())
-                .unwrap_or(rg_rows);
-            if rg_runs
-                .iter()
-                .any(|r| r.start < page_end && r.end > page_start)
-            {
-                overlapping_locs.push(loc.clone());
-                overlapping_starts.push(page_start);
-            }
-        }
-        if overlapping_locs.is_empty() {
-            return Some(Ok(RowSet::empty()));
-        }
-        for (loc, page_start) in overlapping_locs.iter().zip(overlapping_starts) {
-            let page_offset = u64::try_from(loc.offset).ok()?;
-            let comp_len = usize::try_from(loc.compressed_page_size).ok()?;
-            let raw = match reader.slice_range(page_offset, comp_len) {
-                Ok(r) => r,
-                Err(e) => return Some(Err(e)),
-            };
-            let page = match FastPageDecompressor::try_decode_page(&raw, page_offset, col_meta) {
-                Ok(Some(p)) => p,
-                Ok(None) => return None,
-                Err(e) => return Some(Err(e)),
-            };
-            let (num_values, encoding) = match &page {
-                Page::DataPage {
-                    num_values,
-                    encoding,
-                    ..
-                }
-                | Page::DataPageV2 {
-                    num_values,
-                    encoding,
-                    ..
-                } => (*num_values as u64, *encoding),
-                Page::DictionaryPage { .. } => return None,
-            };
-            if encoding != Encoding::PLAIN {
-                return None;
-            }
-            let page_end = page_start + num_values;
-            let (values_bytes, validity) =
-                match DefLevelSplitter::split_flat_page(&page, col_descr.max_def_level()) {
-                    Ok(split) => split,
-                    Err(e) => return Some(Err(e)),
-                };
-            eval_plain_page(
-                page_start,
-                page_end,
-                &window_range,
-                &rg_runs,
-                &validity,
-                values_bytes.as_ref(),
-                op,
-                &mut surviving,
-            )?;
-        }
-    } else {
-        let mut stream = match PageStream::try_new(reader, col_meta, rg_rows, None) {
-            Ok(s) => s,
-            Err(e) => return Some(Err(e)),
-        };
-        let mut rg_row_cursor = 0u64;
-        while let Some(peek) = match stream.peek_next() {
-            Ok(p) => p,
-            Err(e) => return Some(Err(e)),
-        } {
-            if peek.is_dictionary {
-                return None;
-            }
-            let page_start = rg_row_cursor;
-            let page_end = page_start + peek.num_rows;
-            rg_row_cursor = page_end;
-
-            if !rg_runs
-                .iter()
-                .any(|r| r.start < page_end && r.end > page_start)
-            {
-                if let Err(e) = stream.skip_next() {
-                    return Some(Err(e));
-                }
-                continue;
-            }
-
-            let page = match stream.next_page() {
-                Ok(Some(p)) => p,
-                Ok(None) => break,
-                Err(e) => return Some(Err(e)),
-            };
-            let encoding = match &page {
-                Page::DataPage { encoding, .. } | Page::DataPageV2 { encoding, .. } => *encoding,
-                Page::DictionaryPage { .. } => return None,
-            };
-            if encoding != Encoding::PLAIN {
-                return None;
-            }
-            let (values_bytes, validity) =
-                match DefLevelSplitter::split_flat_page(&page, col_descr.max_def_level()) {
-                    Ok(split) => split,
-                    Err(e) => return Some(Err(e)),
-                };
-            eval_plain_page(
-                page_start,
-                page_end,
-                &window_range,
-                &rg_runs,
-                &validity,
-                values_bytes.as_ref(),
-                op,
-                &mut surviving,
-            )?;
-        }
+    let width = window_range.end.checked_sub(window_range.start)?;
+    if window_range.end > rg_rows
+        || rows.bounds()?.end > width
+        || (col_descr.max_def_level() == 1 && !dtype.is_nullable())
+    {
+        return None;
     }
+    let pred = match_leaf_filter_predicate(predicate)?;
 
-    Some(RowSet::from_indices(surviving))
-}
+    // Dispatch once per chunk. Keep the page reader independent of the integer type.
+    let scan = |visit: &mut PageVisitor<'_>| -> VortexResult<Option<RowSet>> {
+        let mut surviving = Vec::new();
+        let chunk = PageRangePlanner::validate_chunk_bounds(col_meta, file_len)?;
+        let locations = page_locations
+            .filter(|locs| PageRangePlanner::offset_index_is_sound(locs, &chunk, rg_rows));
+        let reader = Arc::new(SparseChunkReader::from_slices(file_len, slices)?);
+        let runs = PageRangePlanner::to_rg_row_runs(rows, &window_range, rg_rows);
+        let mut pending = runs.as_slice();
+        let mut stream = if locations.is_none() {
+            Some(PageStream::try_new(
+                Arc::clone(&reader),
+                col_meta,
+                rg_rows,
+                None,
+            )?)
+        } else {
+            None
+        };
+        let mut start = 0;
+        let mut index = 0;
+        while !pending.is_empty() {
+            let end = if let Some(stream) = &mut stream {
+                let Some(peek) = stream.peek_next()? else {
+                    return Ok(None);
+                };
+                if peek.is_dictionary {
+                    return Ok(None);
+                }
+                let Some(end) = u64::checked_add(start, peek.num_rows) else {
+                    return Ok(None);
+                };
+                end
+            } else {
+                locations
+                    .and_then(|locs| locs.get(index + 1))
+                    .map_or(rg_rows, |loc| loc.first_row_index as u64)
+            };
+            if end <= start || end > rg_rows {
+                return Ok(None);
+            }
+            let count = pending.partition_point(|run| run.start < end);
+            if count == 0 {
+                if let Some(stream) = &mut stream {
+                    stream.skip_next()?;
+                }
+            } else {
+                let page = if let Some(stream) = &mut stream {
+                    stream.next_page()?
+                } else if let Some(loc) = locations.and_then(|locs| locs.get(index)) {
+                    // The offset index was checked against the chunk bounds above.
+                    let offset = loc.offset as u64;
+                    let raw = reader.slice_range(offset, loc.compressed_page_size as usize)?;
+                    FastPageDecompressor::try_decode_page(&raw, offset, col_meta)?
+                } else {
+                    return Ok(None);
+                };
+                let Some(page) = page else { return Ok(None) };
+                if matches!(&page, Page::DataPageV2 {num_rows, ..} if u64::from(*num_rows) != end - start)
+                    || !page.is_data_page()
+                    || page.encoding() != Encoding::PLAIN
+                    || u64::from(page.num_values()) != end - start
+                    || !visit(&page, start..end, &pending[..count], &mut surviving)?
+                {
+                    return Ok(None);
+                }
+                // A selection may continue into the next page.
+                pending = &pending[count - usize::from(pending[count - 1].end > end)..];
+            }
+            index += 1;
+            start = end;
+        }
+        Ok(Some(RowSet::from_indices(surviving)?))
+    };
 
-#[inline]
-fn eval_value(values_bytes: &[u8], elem_idx: usize, op: PrimitiveOp) -> Option<bool> {
-    Some(match op {
-        PrimitiveOp::IsNull => false,
-        PrimitiveOp::IsNotNull => true,
-        PrimitiveOp::I32(c) => {
-            let off = elem_idx * 4;
-            i32::from_le_slice(values_bytes.get(off..off + 4)?)?.eval_cmp(c)
-        }
-        PrimitiveOp::U32(c) => {
-            let off = elem_idx * 4;
-            u32::from_le_slice(values_bytes.get(off..off + 4)?)?.eval_cmp(c)
-        }
-        PrimitiveOp::I64(c) => {
-            let off = elem_idx * 8;
-            i64::from_le_slice(values_bytes.get(off..off + 8)?)?.eval_cmp(c)
-        }
-        PrimitiveOp::U64(c) => {
-            let off = elem_idx * 8;
-            u64::from_le_slice(values_bytes.get(off..off + 8)?)?.eval_cmp(c)
-        }
-        PrimitiveOp::F32(c) => {
-            let off = elem_idx * 4;
-            f32::from_le_slice(values_bytes.get(off..off + 4)?)?.eval_cmp(c)
-        }
-        PrimitiveOp::F64(c) => {
-            let off = elem_idx * 8;
-            f64::from_le_slice(values_bytes.get(off..off + 8)?)?.eval_cmp(c)
-        }
-    })
+    macro_rules! integer {
+        ($ty:ty) => {{
+            let test = pred.typed::<$ty>()?;
+            scan(&mut |page, span, runs, out| {
+                let (bytes, validity) =
+                    DefLevelSplitter::split_flat_page(page, col_descr.max_def_level())?;
+                if let Page::DataPageV2 { num_nulls, .. } = page
+                    && *num_nulls as usize != validity.logical_len() - validity.present_count()
+                {
+                    return Ok(false);
+                }
+                Ok(select_plain(
+                    &test,
+                    &bytes,
+                    &validity,
+                    span,
+                    runs,
+                    window_range.start,
+                    <$ty>::from_le_bytes,
+                    out,
+                ))
+            })
+            .transpose()
+        }};
+    }
+    match (col_descr.physical_type(), ptype) {
+        (PhysicalType::INT32, PType::I32) => integer!(i32),
+        (PhysicalType::INT32, PType::U32) => integer!(u32),
+        (PhysicalType::INT64, PType::I64) => integer!(i64),
+        (PhysicalType::INT64, PType::U64) => integer!(u64),
+        _ => None,
+    }
 }
 
 #[expect(clippy::too_many_arguments)]
-fn eval_plain_page(
-    page_start: u64,
-    page_end: u64,
-    window_range: &Range<u64>,
-    rg_runs: &[Range<u64>],
+fn select_plain<T: NativePType + Ord, const N: usize>(
+    test: &LeafFilterPredicate<T>,
+    bytes: &[u8],
     validity: &PageValidity,
-    values_bytes: &[u8],
-    op: PrimitiveOp,
-    surviving: &mut Vec<u64>,
-) -> Option<()> {
-    let win_start = window_range.start;
-
-    match validity {
-        PageValidity::NonNullable(_) | PageValidity::AllValid(_) => {
-            if matches!(op, PrimitiveOp::IsNull) {
-                return Some(());
-            }
-            for run in rg_runs {
-                if run.end <= page_start || run.start >= page_end {
-                    continue;
-                }
-                let lo = run.start.max(page_start);
-                let hi = run.end.min(page_end);
-                for rg_row in lo..hi {
-                    let local_row = rg_row.saturating_sub(win_start);
-                    if matches!(op, PrimitiveOp::IsNotNull) {
-                        surviving.push(local_row);
-                        continue;
-                    }
-                    let elem_idx = usize::try_from(rg_row - page_start).ok()?;
-                    if eval_value(values_bytes, elem_idx, op)? {
-                        surviving.push(local_row);
-                    }
-                }
-            }
-        }
-        PageValidity::Nullable { valid, .. } => {
-            let mut elem_idx = 0usize;
-            let mut prev_rg_row = page_start;
-            for run in rg_runs {
-                if run.end <= page_start || run.start >= page_end {
-                    continue;
-                }
-                let lo = run.start.max(page_start);
-                let hi = run.end.min(page_end);
-                for rg_row in lo..hi {
-                    while prev_rg_row < rg_row {
-                        let page_idx = usize::try_from(prev_rg_row - page_start).ok()?;
-                        if page_idx >= valid.len() {
-                            return None;
-                        }
-                        if valid.value(page_idx) {
-                            elem_idx += 1;
-                        }
-                        prev_rg_row += 1;
-                    }
-                    let page_idx = usize::try_from(rg_row - page_start).ok()?;
-                    if page_idx >= valid.len() {
-                        return None;
-                    }
-                    let is_valid = valid.value(page_idx);
-                    let local_row = rg_row.saturating_sub(win_start);
-                    if !is_valid {
-                        if matches!(op, PrimitiveOp::IsNull) {
-                            surviving.push(local_row);
-                        }
-                        prev_rg_row = rg_row + 1;
-                        continue;
-                    }
-                    let cur_elem = elem_idx;
-                    elem_idx += 1;
-                    prev_rg_row = rg_row + 1;
-                    if eval_value(values_bytes, cur_elem, op)? {
-                        surviving.push(local_row);
-                    }
+    span: Range<u64>,
+    runs: &[Range<u64>],
+    window_start: u64,
+    decode: impl Fn([u8; N]) -> T,
+    out: &mut Vec<u64>,
+) -> bool {
+    let (values, tail) = bytes.as_chunks::<N>();
+    if !tail.is_empty()
+        || values.len() != validity.present_count()
+        || validity.logical_len() as u64 != span.end - span.start
+    {
+        return false;
+    }
+    let mut cursor = 0;
+    let mut physical = 0;
+    for run in runs {
+        let start = run.start.max(span.start);
+        let end = run.end.min(span.end);
+        let local = start - window_start..end - window_start;
+        let Ok(lo) = usize::try_from(start - span.start) else {
+            return false;
+        };
+        let Ok(hi) = usize::try_from(end - span.start) else {
+            return false;
+        };
+        if let PageValidity::Nullable { valid, .. } = validity {
+            // Nulls consume a logical row but no PLAIN bytes, including in gaps.
+            physical += valid.count_range(cursor, lo);
+            for (row, idx) in local.zip(lo..hi) {
+                let value = if valid.value(idx) {
+                    let Some(value) = values.get(physical) else {
+                        return false;
+                    };
+                    physical += 1;
+                    Some(decode(*value))
+                } else {
+                    None
+                };
+                if test.matches(value) {
+                    out.push(row);
                 }
             }
+            cursor = hi;
+        } else {
+            out.extend(
+                local
+                    .zip(&values[lo..hi])
+                    .filter_map(|(row, &value)| test.matches(Some(decode(value))).then_some(row)),
+            );
         }
     }
-    Some(())
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use scandal::plan::{gt, is_not_null, is_null, lit, root};
-    use vortex_array::dtype::Nullability;
+    use crate::ParquetSession;
+    use crate::metadata::pq_err;
+    use arrow_array::{ArrayRef, Int32Array, RecordBatch};
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
+    use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
+    use scandal::plan::{
+        between, eq, gt, gt_eq, is_not_null, is_null, lit, lt, lt_eq, not_eq, root,
+    };
+    use vortex_array::arrays::bool::BoolArrayExt;
+    use vortex_array::arrays::{BoolArray, PrimitiveArray};
+    use vortex_array::{ExecutionCtx, IntoArray};
+    use vortex_error::vortex_err;
+    use vortex_expr::ArrayExprExt;
+    use vortex_functions::between::{BetweenOptions, StrictComparison};
 
     #[test]
-    fn compile_primitive_op_checks_logical_type_parity() -> VortexResult<()> {
-        let pred_i32 =
-            gt(root(), lit(5i32)).bind(&DType::Primitive(PType::I32, Nullability::Nullable))?;
-        if let Some(parsed) = match_leaf_filter_predicate(&pred_i32) {
-            assert!(
-                compile_primitive_op(
-                    PhysicalType::INT32,
-                    &DType::Primitive(PType::I32, Nullability::Nullable),
-                    &parsed
-                )
-                .is_some()
-            );
-            assert!(
-                compile_primitive_op(
-                    PhysicalType::INT32,
-                    &DType::Primitive(PType::U32, Nullability::Nullable),
-                    &parsed
-                )
-                .is_none()
-            );
-        }
-
-        let pred_null =
-            is_null(root()).bind(&DType::Primitive(PType::F64, Nullability::Nullable))?;
-        if let Some(parsed) = match_leaf_filter_predicate(&pred_null) {
-            assert!(matches!(
-                compile_primitive_op(
-                    PhysicalType::DOUBLE,
-                    &DType::Primitive(PType::F64, Nullability::Nullable),
-                    &parsed
-                ),
-                Some(PrimitiveOp::IsNull)
-            ));
-        }
-
-        let pred_not_null =
-            is_not_null(root()).bind(&DType::Primitive(PType::I64, Nullability::Nullable))?;
-        if let Some(parsed) = match_leaf_filter_predicate(&pred_not_null) {
-            assert!(matches!(
-                compile_primitive_op(
-                    PhysicalType::INT64,
-                    &DType::Primitive(PType::I64, Nullability::Nullable),
-                    &parsed
-                ),
-                Some(PrimitiveOp::IsNotNull)
-            ));
+    fn sparse_window_matches_vortex_on_indexed_and_streamed_pages() -> VortexResult<()> {
+        for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+            check_sparse_window(version)?;
         }
         Ok(())
     }
 
-    #[test]
-    fn ieee754_nan_semantics_match_sql_3vl() {
-        assert!(!f64::NAN.eval_cmp(CmpOp::Eq(1.0)));
-        assert!(!f64::NAN.eval_cmp(CmpOp::Lt(1.0)));
-        assert!(!f64::NAN.eval_cmp(CmpOp::Gt(1.0)));
-        assert!(f64::NAN.eval_cmp(CmpOp::NotEq(1.0)));
-        assert!(f64::NAN.eval_cmp(CmpOp::NotEq(f64::NAN)));
-        assert!(!f64::NAN.eval_cmp(CmpOp::Between {
-            low: 0.0,
-            low_strict: false,
-            high: 10.0,
-            high_strict: false,
-        }));
+    fn check_sparse_window(version: WriterVersion) -> VortexResult<()> {
+        let data = [
+            None,
+            Some(i32::MIN),
+            Some(-2),
+            None,
+            Some(-1),
+            Some(0),
+            None,
+            Some(1),
+            Some(2),
+            None,
+            Some(i32::MAX),
+            Some(1),
+            None,
+            None,
+            None,
+            None,
+            Some(-1),
+            Some(0),
+            Some(1),
+            Some(2),
+        ];
+        let column: ArrayRef = Arc::new(Int32Array::from(data.to_vec()));
+        let batch = RecordBatch::try_from_iter([("x", column)]).map_err(|e| vortex_err!("{e}"))?;
+        let props = WriterProperties::builder()
+            .set_writer_version(version)
+            .set_encoding(Encoding::PLAIN)
+            .set_dictionary_enabled(false)
+            .set_write_batch_size(4)
+            .set_data_page_row_count_limit(4)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .build();
+        let mut buf = Vec::new();
+        let mut writer =
+            ArrowWriter::try_new(&mut buf, batch.schema(), Some(props)).map_err(pq_err)?;
+        writer.write(&batch).map_err(pq_err)?;
+        writer.close().map_err(pq_err)?;
+        let bytes = Bytes::from(buf);
+        let meta = ParquetMetaDataReader::new()
+            .with_page_index_policy(PageIndexPolicy::Required)
+            .parse_and_finish(&bytes)
+            .map_err(pq_err)?;
+        let col = meta.row_group(0).column(0);
+        let index = meta
+            .page_index()
+            .and_then(|pi| pi.offset_index(0, 0))
+            .ok_or_else(|| vortex_err!("missing offset index"))?;
+        assert!(index.page_locations().len() >= 5);
+        let len = bytes.len() as u64;
+        let slices = [(0..len, bytes)];
+        let array = PrimitiveArray::from_option_iter(data).into_array();
+        let rows = RowSet::from_ranges([0..1, 2..6, 8..10, 11..18]);
+        let mut ctx = ExecutionCtx::new(ParquetSession::new());
+        for expr in [
+            eq(root(), lit(0i32)),
+            not_eq(root(), lit(1i32)),
+            gt(root(), lit(i32::MIN)),
+            gt_eq(root(), lit(1i32)),
+            lt(lit(-1i32), root()),
+            lt_eq(root(), lit(0i32)),
+            is_null(root()),
+            is_not_null(root()),
+            between(
+                root(),
+                lit(-1i32),
+                lit(1i32),
+                BetweenOptions {
+                    lower_strict: StrictComparison::NonStrict,
+                    upper_strict: StrictComparison::Strict,
+                },
+            ),
+        ] {
+            let pred = expr.bind(array.dtype())?;
+            let mask = array
+                .clone()
+                .apply_bound(&pred)?
+                .execute::<BoolArray>(&mut ctx)?
+                .to_mask_fill_null_false(&mut ctx)?;
+            let expected = (0..18).filter(|&i| {
+                rows.contains(i) && mask.value(usize::try_from(i + 1).unwrap_or_default())
+            });
+            let expected = RowSet::from_indices(expected.collect())?;
+            for locations in [None, Some(index.page_locations().as_slice())] {
+                let actual = try_eval_filter_on_chunk(
+                    col,
+                    col.column_descr(),
+                    len,
+                    20,
+                    1..19,
+                    locations,
+                    array.dtype(),
+                    &rows,
+                    &pred,
+                    &slices,
+                )
+                .ok_or_else(|| vortex_err!("unexpected fallback for {pred:?}"))??;
+                assert_eq!(actual.to_runs_vec(), expected.to_runs_vec(), "{pred:?}");
+            }
+        }
+        Ok(())
     }
 }
