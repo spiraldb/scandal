@@ -140,20 +140,13 @@ impl ScanWorker {
                         None => data.require_exact_physical_rows("positional deletes")?,
                     };
                     subtree.plan = Arc::clone(data);
-                    let selection = subtree.selection.get_or_insert_with(|| {
-                        self.stats.rows_scanned = self.stats.rows_scanned.saturating_add(count);
-                        SubtreeSelection {
-                            live_rows: RowSet::from_range(0..count),
-                            has_opaque_deletes: false,
-                        }
+                    let selection = subtree.selection.get_or_insert_with(|| SubtreeSelection {
+                        live_rows: RowSet::from_range(0..count),
+                        has_opaque_deletes: false,
                     });
                     selection.has_opaque_deletes |= deletes.cache_digest().is_none();
-                    let before_deletes = selection.live_rows.len();
                     match DeleteAction::choose(deletes.preloaded(), &selection.live_rows) {
                         DeleteAction::Keep(rows) => {
-                            let pruned = before_deletes.saturating_sub(rows.len());
-                            self.stats.rows_pruned_deletes =
-                                self.stats.rows_pruned_deletes.saturating_add(pruned);
                             if rows.is_empty() {
                                 self.registration.output.retire_if_placed(range);
                                 return Ok(());

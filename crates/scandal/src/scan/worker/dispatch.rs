@@ -29,6 +29,9 @@ impl ScanWorker {
             ..PipelineOccupancy::default()
         };
         let tasks = &mut pipeline.tasks;
+        // Only pending morsel reads represent compressed input. Ready tasks
+        // carry the same weight whether local or offered to peers.
+        let payload = tasks.pending_bytes;
         for slot in &self.slots {
             if slot.is_pending() {
                 pipeline.pending_expansions += usize::from(slot.counts_as_pending_expansion());
@@ -57,25 +60,12 @@ impl ScanWorker {
                 }
             }
         }
-        let raw_pending_bytes = pipeline
-            .tasks
-            .pending_bytes
-            .saturating_add(pipeline.tasks.ready_bytes);
-        let ready_batches_bytes = self
+        pipeline.decoded_overhead = self
             .ready_batches
             .iter()
-            .fold(0usize, |acc, batch| acc.saturating_add(batch.byte_weight()));
-        let ordered_buffered_bytes = self
-            .registration
-            .output
-            .order_buffer()
-            .map_or(0, |ob| ob.buffered_bytes_relaxed());
-        let queued_decoded_bytes = ready_batches_bytes.saturating_add(ordered_buffered_bytes);
-        pipeline.effective_pending_bytes = self
-            .registration
-            .shared_scan
-            .scale_pending_bytes(raw_pending_bytes)
-            .saturating_add(queued_decoded_bytes);
+            .fold(self.scheduling.decoded_overhead(payload), |bytes, batch| {
+                bytes.saturating_add(batch.byte_weight())
+            });
         pipeline
     }
 
@@ -92,7 +82,18 @@ impl ScanWorker {
                 .registration
                 .options
                 .target_pending_expansions_per_worker,
-            max_decoded_lookahead_bytes: self.registration.options.max_decoded_lookahead_bytes,
+            // Shared ordered output reduces the optional cap once. It does
+            // not belong to every worker's independent storage fair share.
+            max_decoded_lookahead_bytes: self.registration.options.max_decoded_lookahead_bytes.map(
+                |limit| {
+                    limit.saturating_sub(
+                        self.registration
+                            .output
+                            .order_buffer()
+                            .map_or(0, |ob| ob.buffered_bytes()),
+                    )
+                },
+            ),
         }
     }
 

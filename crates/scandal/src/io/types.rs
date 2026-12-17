@@ -75,18 +75,6 @@ impl DispatchPriority {
     }
 }
 
-/// Per-query QoS priority for scheduling across shared [`IoScheduler`](super::scheduler::IoScheduler)s.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum QueryPriority {
-    /// Latency-sensitive point lookups, probes, and interactive queries.
-    Interactive = 0,
-    /// Standard analytical scans (default).
-    #[default]
-    Normal = 1,
-    /// Bulk background scans and compaction-like workloads.
-    Background = 2,
-}
-
 pub use crate::kernel::CoalesceConfig;
 
 /// Global scheduler bandwidth-delay-product (`in_flight_bytes`) and `PhysicalRead` concurrency caps (`R19`).
