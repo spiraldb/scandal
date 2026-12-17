@@ -1,5 +1,7 @@
-//! Reuse a grouped result when a scalar aggregate already needs every group.
-//! Run after type coercion and before the two consumers acquire different filters.
+//! Opt-in sharing of grouped results and filtered inputs through DataFusion CTEs.
+
+mod filtered;
+pub use filtered::ShareFilteredAggregates;
 
 use std::sync::Arc;
 
@@ -10,6 +12,7 @@ use datafusion::datasource::source_as_provider;
 use datafusion::functions_aggregate::count::Count;
 use datafusion::functions_aggregate::min_max::{Max, Min};
 use datafusion::functions_aggregate::sum::Sum;
+use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::{
     Expr, LogicalPlan, MaterializedCte, MaterializedCteId, MaterializedCtePlan,
     MaterializedCteScan, SubqueryAlias, TableScan,
@@ -127,10 +130,16 @@ fn full_consumer(plan: &LogicalPlan) -> Option<&SubqueryAlias> {
     if grouped.aggr_expr.len() != 1 || position != grouped.group_expr.len() {
         return None;
     }
-    let scan = source(alias)?;
-    let provider = source_as_provider(&scan.source).ok()?;
-    let provider = provider.downcast_ref::<ScandalTableProvider>()?;
-    provider.table().is_reusable().then_some(alias)
+    reusable(source(alias)?).then_some(alias)
+}
+
+fn reusable(scan: &TableScan) -> bool {
+    scan.fetch.is_none()
+        && scan.skip.is_none()
+        && source_as_provider(&scan.source).is_ok_and(|p| {
+            p.downcast_ref::<ScandalTableProvider>()
+                .is_some_and(|p| p.table().is_reusable())
+        })
 }
 
 fn source(alias: &SubqueryAlias) -> Option<&TableScan> {
@@ -166,7 +175,7 @@ fn same_body(a: &SubqueryAlias, b: &SubqueryAlias) -> bool {
             .is_some_and(|(a, b)| Arc::ptr_eq(&a.source, &b.source))
 }
 
-fn safe_body(body: &LogicalPlan) -> Result<bool> {
+fn safe_body(body: &LogicalPlan, aggregate: impl Fn(&AggregateFunction) -> bool) -> Result<bool> {
     let end = body.apply(|plan| {
         if matches!(plan, LogicalPlan::Aggregate(_))
             && plan
@@ -180,10 +189,7 @@ fn safe_body(body: &LogicalPlan) -> Result<bool> {
         plan.apply_expressions(|expr| {
             expr.apply(|node| {
                 let safe = match node {
-                    Expr::AggregateFunction(f) => {
-                        let fun = f.func.inner();
-                        fun.is::<Sum>() || fun.is::<Count>() || fun.is::<Max>() || fun.is::<Min>()
-                    }
+                    Expr::AggregateFunction(f) => aggregate(f),
                     Expr::Column(_)
                     | Expr::Literal(_, _)
                     | Expr::Alias(_)
@@ -209,7 +215,10 @@ fn safe_body(body: &LogicalPlan) -> Result<bool> {
 }
 
 fn share(plan: LogicalPlan, alias: SubqueryAlias) -> Result<Transformed<LogicalPlan>> {
-    if !safe_body(&alias.input)? {
+    if !safe_body(&alias.input, |f| {
+        let fun = f.func.inner();
+        fun.is::<Sum>() || fun.is::<Count>() || fun.is::<Max>() || fun.is::<Min>()
+    })? {
         return Ok(Transformed::no(plan));
     }
     let matches = |node: &LogicalPlan| matches!(node, LogicalPlan::SubqueryAlias(other) if same_body(&alias, other));

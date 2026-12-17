@@ -634,6 +634,81 @@ async fn reuse_filtered_grouped_sum_for_scalar_max() -> DFResult<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn share_filtered_correlated_avg_preserves_dimension_duplicates() -> DFResult<()> {
+    let ints = |values: &[i64]| Arc::new(Int64Array::from(values.to_vec())) as ArrayRef;
+    let facts = RecordBatch::try_from_iter([
+        ("item", ints(&[1, 1, 2, 2, 3, 3])),
+        (
+            "qty",
+            Arc::new(
+                Decimal128Array::from(vec![100, 1900, 300, 3700, 100, 9900])
+                    .with_precision_and_scale(15, 2)?,
+            ) as ArrayRef,
+        ),
+        ("price", ints(&[11, 20, 17, 40, 50, 60])),
+    ])?;
+    let parts =
+        RecordBatch::try_from_iter([("id", ints(&[1, 1, 2, 3])), ("brand", ints(&[7, 7, 7, 8]))])?;
+    let baseline = make_baseline_df_ctx(2);
+    let ctx = SessionContext::new_with_state(
+        SessionStateBuilder::new_with_default_features()
+            .with_config(SessionConfig::new().with_target_partitions(2))
+            .with_optimizer_rule(Arc::new(scandal_datafusion::ShareFilteredAggregates))
+            .with_scandal_optimizer_rules()
+            .build(),
+    );
+    let dir = TempDir::new()?;
+    for (name, batch) in [("other", facts.clone()), ("facts", facts), ("parts", parts)] {
+        let path = dir.path().join(format!("{name}.parquet"));
+        let bytes = write_parquet_bytes(&batch, 3)
+            .map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
+        std::fs::write(&path, bytes)?;
+        let provider = ScandalTableProvider::try_from_local_path(
+            ScandalFormat::Parquet,
+            &path,
+            ScandalTableConfig::new(),
+        )
+        .await?;
+        ctx.register_table(name, Arc::new(provider))?;
+        baseline.register_batch(name, batch)?;
+    }
+    let sql = "SELECT SUM(price) FROM facts JOIN parts ON item = id
+               WHERE brand = 7 AND qty < (
+                   SELECT 0.2 * AVG(qty) FROM facts WHERE item = parts.id
+               )";
+    let plan = physical_plan_string(&ctx, sql).await?;
+    assert_eq!(plan.matches("MaterializedCteExec:").count(), 1, "{plan}");
+    assert_eq!(
+        plan.matches("MaterializedCteScanExec:").count(),
+        2,
+        "{plan}"
+    );
+    let expected = baseline.sql(sql).await?.collect().await?;
+    let actual = ctx.sql(sql).await?.collect().await?;
+    let rows = batches_to_canonical_rows(&actual, false);
+    assert_eq!(rows, batches_to_canonical_rows(&expected, false));
+    assert_eq!(rows, vec![vec!["39"]]); // 2 * 11 + 17
+
+    for different in [
+        sql.replace("item = parts.id", "item = parts.id AND qty < 30"),
+        sql.replace("FROM facts WHERE", "FROM other WHERE"),
+    ] {
+        let plan = physical_plan_string(&ctx, &different).await?;
+        assert!(!plan.contains("MaterializedCteExec:"), "{plan}");
+        assert_query_parity(
+            &baseline,
+            &ctx,
+            &different,
+            &different,
+            false,
+            "separate avg",
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 fn build_unnest_nested_batch(start_id: i64, rows: usize) -> DFResult<RecordBatch> {
     let tags_elem = Arc::new(Field::new("item", DataType::Utf8, true));
     let scores_elem = Arc::new(Field::new("item", DataType::Int32, true));
