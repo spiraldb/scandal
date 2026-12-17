@@ -157,6 +157,7 @@ The [executable host loops](crates/scandal/tests/operators.rs) call `step()` and
 | **Formats** | [`crates/scandal-vortex`](crates/scandal-vortex) | Vortex file & layout lowerer (zone maps, `Plan::Dict`, zone evidence, probes, `Merge`) |
 | **Formats** | [`crates/scandal-parquet`](crates/scandal-parquet) | Parquet lowerer (PageIndex, Bloom filters, Dremel nested/Variant, `Plan::Dict`, probes) |
 | **Formats** | [`crates/scandal-lance-file`](crates/scandal-lance-file) | Read-only Lance V2 files with field projection and row selection |
+| **Formats** | [`crates/scandal-lance-table`](crates/scandal-lance-table) | Read-only Lance snapshots over V2 files, including version selection and deletion vectors |
 | **Formats** | [`crates/scandal-iceberg`](crates/scandal-iceberg) | Iceberg table layer (manifest pruning, positional deletes, Puffin Roaring deletion vectors) |
 | **Formats** | [`crates/scandal-duckdb-format`](crates/scandal-duckdb-format) | Pure-Rust `.duckdb` storage reader (`Scan`, probes, `Merge`, deletes, 1-RTT cloud open) |
 | **Hosts** | [`crates/scandal-tokio`](crates/scandal-tokio) | Async streams, `ScanRuntime`, the shared I/O pump and object-store integration |
@@ -202,6 +203,12 @@ For a direct physical root call `Scan::open(plan, request, order)?`. Start worke
 Register `scandal_lance_file::LanceFormat` wherever a host accepts a [`FileFormat`](crates/scandal/src/format/mod.rs). For a single self-described file, drive `LanceFormat.open_file(&object, &mut io)` and pass the returned node to `Plan::Lazy`. The host supplies the object identity, services reads and polls the scan in a Tokio runtime. Scandal requests individual fields and row ranges. Lance decodes the pages and uses Tokio for batch decoding.
 
 The reader targets rectangular files in versions 2.0, 2.1 and 2.2. Projection selects whole top-level fields, including their nested children. It uses Lance 14.0.3 because Lance 15 pins a Pcodec version incompatible with Vortex. The [Arrow C Data Interface](crates/scandal-lance-file/src/bridge.rs) carries buffers from Lance’s Arrow 58 to the workspace’s Arrow 60. Install `protoc` (the `protobuf-compiler` package on Ubuntu) to build the Lance crates or test the entire workspace.
+
+### Read a Lance table
+
+List the immediate children of `_versions/` in the host. `LanceTable::select_manifest` accepts a version or selects the latest committed snapshot from that listing. Supply its object descriptor to [`LanceTable::open`](crates/scandal-lance-table/src/lib.rs) along with a resolver for dataset-relative paths. The resolver returns an `ObjectSpec` for each referenced object and performs no I/O. Use immutable identities for the lifetime of the snapshot. Pass `table.plan()` to the same scan API as a file.
+
+A snapshot can contain multiple fragments, separate files for different columns and fragment-local deletion vectors. The reader maps fields by ID across renames and drops. Fields split across files below the top level, external base paths and overlay files are unsupported. Scans do not use Lance secondary indexes or expose system columns.
 
 ### Run the Test Suite
 
