@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_array::expr::ExactBoundExpr;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_expr::{eq, lit, lt, not_eq, root};
 use vortex_functions::expr::{in_list, list_contains};
 
-use super::evidence::CompiledProof;
+use super::evidence::{CompiledProof, IntegerMembership};
 use super::{EvidenceEvaluator, ZoneStats};
 use crate::kernel::zone_set::ZoneSet;
 use crate::plan::{ConjunctSatisfaction, RowSet, RowSpan, ZoneBounds};
@@ -194,6 +195,17 @@ fn sparse_membership_proofs_match_closed_intervals() -> VortexResult<()> {
     Ok(())
 }
 
+struct SingleKey;
+
+impl IntegerMembership for SingleKey {
+    type Snapshot = i128;
+
+    fn may_contain(key: &i128, lo: i128, hi: i128) -> bool {
+        assert!(lo <= hi);
+        (lo..=hi).contains(key)
+    }
+}
+
 #[test]
 fn runtime_membership_rejects_only_proven_misses() -> VortexResult<()> {
     let session = EvidenceEvaluator::default_session();
@@ -219,14 +231,16 @@ fn runtime_membership_rejects_only_proven_misses() -> VortexResult<()> {
         (0, [true, false, true, false, false]),
         (3, [true, true, false, false, false]),
     ] {
-        let proof =
-            EvidenceEvaluator::falsify_integer_membership(&input, session, move |lo, hi| {
-                assert!(lo <= hi);
-                (lo..=hi).contains(&key)
-            })?
-            .expect("integer range proof");
+        let snapshot = Arc::new(key);
+        let compile = |keys| {
+            EvidenceEvaluator::falsify_integer_membership::<SingleKey>(&input, session, keys)
+                .map(|proof| ExactBoundExpr(proof.expect("integer range proof")))
+        };
+        let proof = compile(Arc::clone(&snapshot))?;
+        assert!(proof == compile(snapshot)?);
+        assert!(proof != compile(Arc::new(key + 1))?);
         let mask = EvidenceEvaluator::eval_compiled_proof_in_memory(
-            &CompiledProof::compile(proof)?,
+            &CompiledProof::compile(proof.0)?,
             &bounds,
             |_, agg, dt| ZoneStats::bind_stat_array(&zones, &bounds, &dtype, agg, dt),
             &mut ctx,

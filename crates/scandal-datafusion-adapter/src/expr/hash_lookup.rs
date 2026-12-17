@@ -5,7 +5,9 @@ use std::sync::{Arc, Once};
 
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::joins::HashTableLookupExpr;
+use datafusion::physical_plan::joins::key_range_bitmap::KeyRangeBitmap;
 use scandal::compile::EvidenceEvaluator;
+use scandal::compile::evidence::IntegerMembership;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar_fn::{ScalarFnId, ScalarFnVTable};
 use vortex_arrow::ArrowSessionExt;
@@ -91,12 +93,17 @@ impl StatsRewriteRule for HashLookup {
         {
             return Ok(None);
         }
-        let bitmap = Arc::clone(bitmap);
-        EvidenceEvaluator::falsify_integer_membership(input, session, move |lo, hi| {
-            // DataFusion's KeyRangeBitmap uses the same wrapping conversion
-            // as its array map, including for negative signed keys.
-            #[allow(clippy::cast_possible_truncation)]
-            bitmap.may_contain_range(lo as u64, hi as u64)
-        })
+        EvidenceEvaluator::falsify_integer_membership::<Self>(input, session, Arc::clone(bitmap))
+    }
+}
+
+impl IntegerMembership for HashLookup {
+    type Snapshot = KeyRangeBitmap;
+
+    // DataFusion's array map converts all integer widths to u64 with
+    // wrapping semantics, including negative signed keys.
+    #[allow(clippy::cast_possible_truncation)]
+    fn may_contain(bitmap: &KeyRangeBitmap, lo: i128, hi: i128) -> bool {
+        bitmap.may_contain_range(lo as u64, hi as u64)
     }
 }

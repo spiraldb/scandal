@@ -1,5 +1,6 @@
 //! Shared zone proof for integer lists and runtime membership filters.
 
+use std::any::TypeId;
 use std::fmt::{self, Display, Formatter};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -110,14 +111,27 @@ enum Keys {
     Runtime(RuntimeSet),
 }
 
-// Clones share one immutable snapshot. Different snapshots must never
-// reuse a cached proof, even when the two sets have the same extrema.
+/// A positive integer filter for which null input rows never match.
+pub trait IntegerMembership: 'static {
+    /// Immutable key summary shared across snapshots of the same filter generation.
+    type Snapshot: Send + Sync + 'static;
+
+    /// Test a closed interval using ordered, non-null bounds widened without loss.
+    /// Return false only when no key in the interval can match. Perform no I/O.
+    fn may_contain(snapshot: &Self::Snapshot, min: i128, max: i128) -> bool;
+}
+
+// Opening and execution compile independently. Identify the rule and its
+// shared snapshot, not the temporary closure created by each compilation.
 #[derive(Clone)]
-struct RuntimeSet(Arc<dyn Fn(i128, i128) -> bool + Send + Sync>);
+struct RuntimeSet {
+    identity: (TypeId, usize),
+    may_contain: Arc<dyn Fn(i128, i128) -> bool + Send + Sync>,
+}
 
 impl PartialEq for RuntimeSet {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        self.identity == other.identity
     }
 }
 
@@ -125,7 +139,7 @@ impl Eq for RuntimeSet {}
 
 impl Hash for RuntimeSet {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        Arc::as_ptr(&self.0).cast::<()>().hash(state);
+        self.identity.hash(state);
     }
 }
 
@@ -137,13 +151,11 @@ impl fmt::Debug for RuntimeSet {
 
 impl EvidenceEvaluator {
     /// Build a Vortex falsification proof for a positive integer membership filter.
-    /// The callback receives inclusive, ordered, non-null bounds widened without
-    /// loss. Return false only if no key can match. Capture an immutable snapshot
-    /// and perform no I/O. A possible match still needs the original row filter.
-    pub fn falsify_integer_membership(
+    /// A possible match still needs the original row filter.
+    pub fn falsify_integer_membership<M: IntegerMembership>(
         input: &BoundExpression,
         session: &VortexSession,
-        may_contain: impl Fn(i128, i128) -> bool + Send + Sync + 'static,
+        snapshot: Arc<M::Snapshot>,
     ) -> VortexResult<Option<BoundExpression>> {
         let DType::Primitive(ptype, _) = input.dtype() else {
             return Ok(None);
@@ -156,7 +168,11 @@ impl EvidenceEvaluator {
         };
         let options = IntegerSet {
             ptype: *ptype,
-            keys: Keys::Runtime(RuntimeSet(Arc::new(may_contain))),
+            keys: Keys::Runtime(RuntimeSet {
+                // The closure keeps the allocation alive for the lifetime of the identity.
+                identity: (TypeId::of::<M>(), Arc::as_ptr(&snapshot) as usize),
+                may_contain: Arc::new(move |lo, hi| M::may_contain(&snapshot, lo, hi)),
+            }),
         };
         MissesSet.try_new_bound_expr(options, [lo, hi]).map(Some)
     }
@@ -222,7 +238,7 @@ impl ScalarFnVTable for MissesSet {
                 let (min, max) = (i128::from(lo[i]), i128::from(hi[i]));
                 match &options.keys {
                     Keys::Literal(keys) => misses_interval(keys, min, max),
-                    Keys::Runtime(set) => !(set.0)(min, max),
+                    Keys::Runtime(set) => !(set.may_contain)(min, max),
                 }
             }))
             .into_array())

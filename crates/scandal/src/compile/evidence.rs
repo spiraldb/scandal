@@ -4,6 +4,7 @@ mod batch;
 mod facts;
 mod membership;
 mod resident;
+pub use membership::IntegerMembership;
 pub use resident::ResidentProof;
 
 pub(crate) use batch::ProofBatch;
