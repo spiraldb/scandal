@@ -1,6 +1,8 @@
 #![cfg(feature = "iceberg")]
 #![allow(clippy::tests_outside_test_module)]
 
+#[path = "iceberg_metadata_e2e/types.rs"]
+mod types;
 use std::error::Error;
 use std::sync::Arc;
 
