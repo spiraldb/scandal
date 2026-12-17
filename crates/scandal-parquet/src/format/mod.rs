@@ -9,6 +9,7 @@ mod tests;
 
 use std::sync::Arc;
 
+use arrow_schema::{Schema, SchemaRef};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
@@ -23,7 +24,7 @@ use scandal::plan::{
 use scandal::{NullsOrder, SortDirection};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
-use vortex_error::VortexResult;
+use vortex_error::{VortexResult, vortex_bail};
 use vortex_session::VortexSession;
 
 use self::page_indexes::PageIndexes;
@@ -32,6 +33,7 @@ use crate::{ParquetBloomStore, ParquetSchemaMap};
 /// Apache Parquet files.
 #[derive(Clone, Debug)]
 pub struct ParquetFormat {
+    nested_ids: Option<SchemaRef>,
     session: VortexSession,
 }
 
@@ -40,7 +42,54 @@ impl ParquetFormat {
     /// alone: each scan reads the page indexes its plan needs.
     #[must_use]
     pub const fn new(session: VortexSession) -> Self {
-        Self { session }
+        Self {
+            session,
+            nested_ids: None,
+        }
+    }
+
+    /// Require unchanged child identities for nested fields bound by root field ID.
+    /// Root projection can reorder entire structs, but cannot remap their children.
+    #[must_use]
+    pub fn with_nested_field_ids(mut self, schema: SchemaRef) -> Self {
+        self.nested_ids = Some(schema);
+        self
+    }
+
+    fn validate_nested_ids(&self, physical: &Schema) -> VortexResult<()> {
+        let Some(table) = &self.nested_ids else {
+            return Ok(());
+        };
+        let key = parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+        for expected in table.fields().iter().filter(|f| f.data_type().is_nested()) {
+            let Some(id) = expected.metadata().get(key) else {
+                vortex_bail!("missing table field ID for {}", expected.name());
+            };
+            let Some(actual) = physical
+                .fields()
+                .iter()
+                .find(|f| f.metadata().get(key) == Some(id))
+            else {
+                continue;
+            };
+            let expected_schema = Schema::new(vec![Arc::clone(expected)]);
+            let physical_schema = Schema::new(vec![Arc::clone(actual)]);
+            if !expected_schema
+                .flattened_fields()
+                .into_iter()
+                .map(|f| f.metadata().get(key))
+                .eq(physical_schema
+                    .flattened_fields()
+                    .into_iter()
+                    .map(|f| f.metadata().get(key)))
+            {
+                vortex_bail!(
+                    "unsupported nested field ID evolution in {}",
+                    expected.name()
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -64,6 +113,7 @@ impl FileFormat for ParquetFormat {
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         async move {
             let file = ParquetFile::open(object, self.session.clone(), io).await?;
+            self.validate_nested_ids(file.schema_map.arrow_schema())?;
             Ok(Arc::new(file) as Arc<dyn LazyNode>)
         }
         .boxed()

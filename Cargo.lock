@@ -4211,6 +4211,7 @@ dependencies = [
 name = "scandal-datafusion"
 version = "0.1.0"
 dependencies = [
+ "apache-avro",
  "arrow-array",
  "arrow-cast",
  "arrow-ord",
@@ -4233,8 +4234,10 @@ dependencies = [
  "scandal-tokio",
  "scandal-vortex",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
+ "url",
  "vortex",
  "vortex-array",
  "vortex-arrow",
@@ -4366,6 +4369,7 @@ version = "0.1.0"
 dependencies = [
  "apache-avro",
  "arrow-array",
+ "arrow-cast",
  "arrow-schema",
  "bytes",
  "crc32fast",
@@ -4381,6 +4385,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "vortex-array",
+ "vortex-arrow",
  "vortex-buffer",
  "vortex-error",
  "vortex-session",
