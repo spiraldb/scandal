@@ -6,7 +6,6 @@
 use crate::budget::segment_budget::InputProgressGuard;
 use crate::sync::CallbackPanicGuard;
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use vortex_error::VortexError;
 
@@ -76,49 +75,9 @@ pub(in crate::scan) struct SharedScan {
     pub(in crate::scan) options: ScanOptions,
     pub(in crate::scan) output: OutputControl,
     pub(in crate::scan) request: Arc<ExpansionRequest>,
-    expansion_ratio_fixed: AtomicU64,
 }
 
-const EXPANSION_RATIO_SCALE: u64 = 256;
-const MIN_EXPANSION_RATIO_FIXED: u64 = EXPANSION_RATIO_SCALE;
-const MAX_EXPANSION_RATIO_FIXED: u64 = 64 * EXPANSION_RATIO_SCALE;
-
 impl SharedScan {
-    pub(in crate::scan) fn observe_expansion_ratio(
-        &self,
-        decoded_bytes: u64,
-        storage_bytes_read: u64,
-    ) {
-        if storage_bytes_read == 0 {
-            return;
-        }
-        let sample = decoded_bytes
-            .saturating_mul(EXPANSION_RATIO_SCALE)
-            .checked_div(storage_bytes_read)
-            .unwrap_or(MAX_EXPANSION_RATIO_FIXED)
-            .clamp(MIN_EXPANSION_RATIO_FIXED, MAX_EXPANSION_RATIO_FIXED);
-        let _ =
-            self.expansion_ratio_fixed
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
-                    let next = (prev.saturating_mul(3).saturating_add(sample) / 4)
-                        .clamp(MIN_EXPANSION_RATIO_FIXED, MAX_EXPANSION_RATIO_FIXED);
-                    Some(next)
-                });
-    }
-
-    #[inline]
-    pub(in crate::scan) fn expansion_ratio_fixed(&self) -> u64 {
-        self.expansion_ratio_fixed.load(Ordering::Relaxed)
-    }
-
-    #[inline]
-    pub(in crate::scan) fn scale_pending_bytes(&self, raw_pending_bytes: usize) -> usize {
-        let ratio = u128::from(self.expansion_ratio_fixed());
-        let scaled = u128::from(raw_pending_bytes as u64)
-            .saturating_mul(ratio)
-            .div_ceil(u128::from(EXPANSION_RATIO_SCALE));
-        usize::try_from(scaled).unwrap_or(usize::MAX)
-    }
     /// Serialize publication with terminal cleanup. No late handoff can
     /// install a consumer after the terminal sweep has passed.
     pub(in crate::scan) fn defer(
@@ -312,7 +271,6 @@ impl SharedScan {
             options,
             output,
             request,
-            expansion_ratio_fixed: AtomicU64::new(MIN_EXPANSION_RATIO_FIXED),
         }
     }
 }

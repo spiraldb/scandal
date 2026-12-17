@@ -15,15 +15,14 @@ use smallvec::SmallVec;
 
 use super::seeds::Pass;
 use super::{IoScheduler, ObjectId, ObjectShard, StripeDemand};
-use crate::io::types::QueryPriority;
 
 type StripeKey = (ObjectId, usize);
 type Candidate = (Pass, StripeKey, NonZeroU64);
-type StripeRank = (Pass, QueryPriority, u64, StripeKey, NonZeroU64);
+type StripeRank = (Pass, u64, StripeKey, NonZeroU64);
 const PREFIX: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Eligibility {
+enum Eligibility {
     Parked,
     Ordinary,
     Pioneer,
@@ -33,7 +32,6 @@ pub(super) enum Eligibility {
 /// active ranks, so a full object keeps both positions without a parked list.
 #[derive(Clone, Copy)]
 pub(super) struct Position {
-    priority: [QueryPriority; 2],
     age: [u64; 2],
     joined: [Option<NonZeroU64>; 2],
 }
@@ -56,7 +54,6 @@ impl Position {
     fn stripe_rank(self, pass: Pass, stripe_key: StripeKey) -> Option<StripeRank> {
         Some((
             pass,
-            self.priority[pass as usize],
             self.age[pass as usize],
             stripe_key,
             self.joined[pass as usize]?,
@@ -115,40 +112,17 @@ impl ReadyStripes {
         next: Option<Eligibility>,
         attempted: Option<Pass>,
     ) {
-        self.update_with_priority(stripe_key, position, next, attempted, QueryPriority::Normal);
-    }
-
-    pub(super) fn update_with_priority(
-        &self,
-        stripe_key: StripeKey,
-        position: &mut Option<Position>,
-        next: Option<Eligibility>,
-        attempted: Option<Pass>,
-        query_priority: QueryPriority,
-    ) {
         let old = *position;
-        if attempted.is_none()
-            && old.map(Position::eligibility) == next
-            && old.is_none_or(|p| {
-                p.priority[Pass::Ordinary as usize] <= query_priority
-                    && p.priority[Pass::Pioneer as usize] <= query_priority
-            })
-        {
+        if attempted.is_none() && old.map(Position::eligibility) == next {
             return;
         }
         let mut schedule = self.schedule.lock();
         // A session miss preserves the stripe rank. Apply an offer's age together
         // with its new eligibility, before releasing the demand lock.
         let mut age = old.map_or([schedule.sequence; 2], |p| p.age);
-        let mut priority = old.map_or([query_priority; 2], |p| p.priority);
         if let Some(pass) = attempted {
             schedule.sequence += 1;
             age[pass as usize] = schedule.sequence;
-            priority[pass as usize] = query_priority;
-        } else {
-            for slot in &mut priority {
-                *slot = (*slot).min(query_priority);
-            }
         }
         let new = next.map(|eligibility| {
             // Ordinary membership survives promotion and demotion. Only
@@ -166,11 +140,7 @@ impl ReadyStripes {
                     *slot = None;
                 }
             }
-            Position {
-                priority,
-                age,
-                joined,
-            }
+            Position { age, joined }
         });
         if old.is_none() {
             schedule.seeded += 1;
@@ -213,7 +183,7 @@ impl ReadyStripes {
         std::iter::from_fn(move || {
             if cursor == page.len() && more {
                 let &last = page.last()?;
-                let ids = page.drain(..).map(|(_, _, _, _, id)| id);
+                let ids = page.drain(..).map(|(_, _, _, id)| id);
                 if let Some(seen) = &mut reordered {
                     seen.extend(ids);
                 } else {
@@ -221,7 +191,7 @@ impl ReadyStripes {
                 }
                 let schedule = self.schedule.lock();
                 for &stripe_rank in schedule.order.range((Excluded(last), Unbounded)) {
-                    let (_, _, age, _, id) = stripe_rank;
+                    let (_, age, _, id) = stripe_rank;
                     if id.get() > horizon {
                         continue;
                     }
@@ -240,7 +210,7 @@ impl ReadyStripes {
                 more = page.len() == PREFIX;
                 cursor = 0;
             }
-            let &(pass, _, _, stripe_key, id) = page.get(cursor)?;
+            let &(pass, _, stripe_key, id) = page.get(cursor)?;
             cursor += 1;
             Some((pass, stripe_key, id))
         })
@@ -254,7 +224,7 @@ impl IoScheduler {
     /// slot, because it can coexist with an unrelated orphan transfer.
     pub(crate) fn has_io_overlap(&self) -> bool {
         let issued = self.in_flight_reads();
-        if issued == 0 || issued >= self.effective_concurrency() {
+        if issued == 0 || issued >= self.limits.concurrency {
             return false;
         }
         let Some(schedule) = self.ready_stripes.schedule.try_lock() else {
