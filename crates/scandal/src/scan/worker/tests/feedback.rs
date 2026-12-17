@@ -8,6 +8,7 @@ struct Chunks {
     dtype: DType,
     objects: [ObjectId; 2],
     bytes: u32,
+    zone_second: bool,
 }
 
 impl PartitionRowIndex for Chunks {
@@ -49,24 +50,64 @@ impl PartitionSource for Chunks {
             byte_len: self.bytes,
             decodes: Arc::default(),
         };
-        Ok(Arc::new(Plan::Struct {
+        let data = Arc::new(Plan::Struct {
             row_count: 2,
             fields: Arc::new(VecFieldSource {
                 dtype: self.dtype.clone(),
                 cols: vec![Arc::new(Plan::Leaf(Arc::new(leaf)))],
             }),
-        }))
+        });
+        if idx != 1 || !self.zone_second {
+            return Ok(data);
+        }
+        // Evaluating the zones publishes the terminal struct with retained
+        // evidence while the first chunk's remote read is still pending.
+        let zones = FixedElemZoneSource {
+            rows_per_zone: 1,
+            total_rows: 2,
+            col_dtype: DType::Primitive(PType::I64, Nullability::NonNullable),
+            zones: [1_i64, 42]
+                .map(|value| {
+                    Some(ZoneStats {
+                        min: Some(Scalar::from(value)),
+                        max: Some(Scalar::from(value)),
+                        null_count: Some(0),
+                        nan_count: Some(0),
+                        is_exact: true,
+                    })
+                })
+                .into_iter()
+                .collect(),
+        };
+        Ok(Arc::new(Plan::zoned(data, Arc::new(zones))))
     }
 }
 
 #[test]
 fn tightening_between_remote_completions_applies_to_both_chunks() -> VortexResult<()> {
-    check_tightening(128, None, false)?;
-    check_tightening(64 * 1024, Some(100), false)?;
-    check_tightening(64 * 1024, None, true)
+    check_tightening(128, None, false, SecondChunk::Plain)?;
+    check_tightening(64 * 1024, Some(100), false, SecondChunk::Plain)?;
+    check_tightening(64 * 1024, None, true, SecondChunk::Plain)
 }
 
-fn check_tightening(bytes: u32, initial: Option<i64>, dynamic_lower: bool) -> VortexResult<()> {
+#[test]
+fn queued_terminal_chunk_rechecks_zones_after_remote_tightening() -> VortexResult<()> {
+    check_tightening(64 * 1024, Some(100), false, SecondChunk::Zoned)?;
+    check_tightening(64 * 1024, Some(100), false, SecondChunk::TightenDuringProof)
+}
+
+enum SecondChunk {
+    Plain,
+    Zoned,
+    TightenDuringProof,
+}
+
+fn check_tightening(
+    bytes: u32,
+    initial: Option<i64>,
+    dynamic_lower: bool,
+    second: SecondChunk,
+) -> VortexResult<()> {
     let sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
     let dtype = DType::Struct(
         StructFields::new(
@@ -78,6 +119,7 @@ fn check_tightening(bytes: u32, initial: Option<i64>, dynamic_lower: bool) -> Vo
     let plan = Plan::from_partition_source(Arc::new(Chunks {
         dtype: dtype.clone(),
         bytes,
+        zone_second: !matches!(second, SecondChunk::Plain),
         objects: ["a", "b"].map(|name| {
             sched.register(
                 ObjectSpec::object_storage(name, Some(u64::from(bytes))).with_rtt_ns(30_000_000),
@@ -159,10 +201,29 @@ fn check_tightening(bytes: u32, initial: Option<i64>, dynamic_lower: bool) -> Vo
             .feedback,
         feedback
     );
+    let tighten_early = matches!(second, SecondChunk::TightenDuringProof);
+    if tighten_early {
+        loop {
+            let ScanWorkerProgress::Compute(work) = worker.step()? else {
+                panic!("expected zone proof while the first read is pending");
+            };
+            // Only the second chunk has zone evidence. Change the bound
+            // before handing its first proof back to the worker.
+            let proof = work.delivery_row_start().is_none() && sched.has_formable_io();
+            let result = work.execute();
+            if proof {
+                *bound.lock() = Some(ScalarValue::from(1_i64));
+            }
+            worker.complete(result)?;
+            if proof {
+                break;
+            }
+        }
+    }
     worker.plan_until_blocked()?;
     let mut reads = Vec::new();
     sched.take_reads(8, &mut reads);
-    assert_eq!(reads.len(), 2);
+    assert_eq!(reads.len(), if tighten_early { 1 } else { 2 });
     for (idx, read) in reads.into_iter().rev().enumerate() {
         sched.complete(
             read.id,
@@ -171,7 +232,7 @@ fn check_tightening(bytes: u32, initial: Option<i64>, dynamic_lower: bool) -> Vo
                 None,
             )),
         );
-        if idx == 0 {
+        if idx == 0 && !tighten_early {
             *bound.lock() = Some(ScalarValue::from(2_i64));
         }
     }
@@ -195,7 +256,12 @@ fn check_tightening(bytes: u32, initial: Option<i64>, dynamic_lower: bool) -> Vo
         }
     }
     keys.sort_unstable();
-    assert_eq!(keys, [0, 1]);
+    if tighten_early {
+        assert_eq!(keys, [0]);
+        assert_eq!(worker.stats().dynamic_zones_pruned, 2);
+    } else {
+        assert_eq!(keys, [0, 1]);
+    }
     assert_eq!(sched.in_flight_reads(), 0);
     assert_eq!(classify(request)?, Feedback::BoundPredicate);
     Ok(())
