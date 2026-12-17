@@ -1,16 +1,14 @@
-//! Physical extension encodings, a missing unknown column, and binary defaults.
+//! Physical extension encodings, a stored unknown column, and binary defaults.
 use std::error::Error;
 use std::sync::Arc;
 
-use arrow_array::{
-    Array, ArrayRef, BinaryArray, FixedSizeBinaryArray, Int32Array, RecordBatch, StructArray,
-};
+use arrow_array::{Array, ArrayRef, BinaryArray, FixedSizeBinaryArray, Int32Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, extension::Uuid};
 use datafusion::prelude::SessionContext;
 use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 use parquet::arrow::ArrowWriter;
-use parquet::variant::{VariantArrayBuilder, VariantBuilderExt};
+use parquet::variant::{VariantArray, VariantArrayBuilder, VariantBuilderExt};
 use roaring::RoaringTreemap;
 use scandal_datafusion::{ScandalTableConfig, ScandalTableProvider, SnapshotSelector};
 use scandal_iceberg::PuffinDv;
@@ -32,6 +30,8 @@ async fn iceberg_special_types_round_trip_through_physical_parquet() -> Result<(
         Field::new("geom", DataType::Binary, false),
         Field::new("geog", DataType::Binary, false),
         variant.field("v").with_nullable(true),
+        // The table schema requires NULL even when a file stores values for this ID.
+        Field::new("missing", DataType::Int32, true),
     ];
     let mut metadata: Value = serde_json::from_str(METADATA)?;
     let types = [
@@ -41,6 +41,7 @@ async fn iceberg_special_types_round_trip_through_physical_parquet() -> Result<(
         "geometry(srid:4326)",
         "geography(srid:4326, spherical)",
         "variant",
+        "unknown",
     ];
     let mut logical = Vec::new();
     let mut physical = Vec::new();
@@ -53,7 +54,6 @@ async fn iceberg_special_types_round_trip_through_physical_parquet() -> Result<(
             .insert("PARQUET:field_id", (i + 1).to_string());
         physical.push(field);
     }
-    logical.push(json!({"id":7,"name":"missing","type":"unknown","required":false}));
     logical.push(json!({"id":8,"name":"new_id","type":"uuid","required":true,
         "initial-default":"00112233-4455-6677-8899-aabbccddeeff"}));
     metadata["schemas"][0]["fields"] = logical.into();
@@ -75,6 +75,7 @@ async fn iceberg_special_types_round_trip_through_physical_parquet() -> Result<(
             Arc::clone(&geometry),
             geometry,
             ArrayRef::from(variant),
+            Arc::new(Int32Array::from(vec![91, 92, 93])),
         ],
     )?;
     let mut writer = ArrowWriter::try_new(Vec::new(), schema, None)?;
@@ -99,11 +100,12 @@ async fn iceberg_special_types_round_trip_through_physical_parquet() -> Result<(
     let ctx = SessionContext::new();
     ctx.register_table("t", Arc::new(provider))?;
     let batches = ctx
-        .sql("SELECT uuid_col, fixed_col, geom, geog, v, missing, new_id FROM t WHERE k > 0")
+        .sql("SELECT uuid_col, fixed_col, geom, geog, v, missing, new_id FROM t WHERE k > 0 AND missing IS NULL ORDER BY k")
         .await?
         .collect()
         .await?;
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+    let mut row = 0;
     for batch in batches {
         let uuid = |i| {
             batch
@@ -119,17 +121,20 @@ async fn iceberg_special_types_round_trip_through_physical_parquet() -> Result<(
                 .downcast_ref::<BinaryArray>()
                 .ok_or("expected binary")
         };
-        let variant = batch
-            .column(4)
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .ok_or("expected variant")?;
+        assert_eq!(batch.column(5).logical_null_count(), batch.num_rows());
+        let variant = VariantArray::try_new(batch.column(4).as_ref())?;
         for i in 0..batch.num_rows() {
             assert_eq!(uuid(0)?.value(i), [7; 16]);
             assert_eq!(binary(1)?.value(i), [1, 2]);
             assert_eq!(binary(2)?.value(i), wkb);
             assert_eq!(binary(3)?.value(i), wkb);
             assert!(variant.is_valid(i));
+            if row == 0 {
+                assert_eq!(variant.value(i).as_int32(), Some(42));
+            } else {
+                assert_eq!(variant.value(i).as_string(), Some("third"));
+            }
+            row += 1;
             assert_eq!(batch.column(5).data_type(), &DataType::Null);
             assert_eq!(
                 uuid(6)?.value(i),

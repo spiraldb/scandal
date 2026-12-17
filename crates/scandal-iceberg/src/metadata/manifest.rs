@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use apache_avro::{Reader, from_value, types::Value};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -24,6 +24,7 @@ pub struct Manifest {
 pub struct DecodedManifest {
     pub(super) descriptor: Manifest,
     pub(super) entries: Vec<Entry>,
+    pub(super) partition_ids: BTreeMap<i32, String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -62,13 +63,15 @@ pub(super) struct File {
     pub value_counts: Option<Vec<Metric<i64>>>,
 }
 
+fn reader<'a>(bytes: &'a [u8], path: &str) -> VortexResult<Reader<'a, &'a [u8]>> {
+    Reader::new(bytes).map_err(|e| vortex_err!("invalid Avro header in {path}: {e}"))
+}
+
 fn records<T: DeserializeOwned>(
-    bytes: &[u8],
+    reader: Reader<'_, &[u8]>,
     path: &str,
     extract: impl Fn(&mut T, Value),
 ) -> VortexResult<Vec<T>> {
-    let reader =
-        Reader::new(bytes).map_err(|e| vortex_err!("invalid Avro header in {path}: {e}"))?;
     reader
         .map(|record| {
             record
@@ -85,9 +88,16 @@ fn records<T: DeserializeOwned>(
 impl SelectedSnapshot {
     /// Register the full set of prerequisites before scheduling individual manifest reads.
     pub fn manifests(&mut self, bytes: &[u8]) -> VortexResult<Vec<Manifest>> {
-        let manifests: Vec<Manifest> = records(bytes, &self.manifest_list, |_, _| {})?;
+        let manifests: Vec<Manifest> = records(
+            reader(bytes, &self.manifest_list)?,
+            &self.manifest_list,
+            |_, _| {},
+        )?;
         let mut paths = BTreeSet::new();
         for m in &manifests {
+            if self.first_row_id.is_some() && m.content == 0 && m.first_row_id.is_none() {
+                vortex_bail!("missing first_row_id for data manifest {}", m.manifest_path);
+            }
             if m.manifest_path.is_empty()
                 || !paths.insert(&m.manifest_path)
                 || m.manifest_length <= 0
@@ -119,9 +129,11 @@ impl Manifest {
         if usize::try_from(self.manifest_length).ok() != Some(bytes.len()) {
             vortex_bail!("manifest length mismatch for {}", self.manifest_path);
         }
+        let reader = reader(bytes, &self.manifest_path)?;
         Ok(DecodedManifest {
+            partition_ids: super::partition::physical_ids(reader.writer_schema())?,
             descriptor: self.clone(),
-            entries: records(bytes, &self.manifest_path, |entry: &mut Entry, record| {
+            entries: records(reader, &self.manifest_path, |entry: &mut Entry, record| {
                 // Preserve logical and binary partition values without a JSON conversion.
                 if let Some(Value::Record(partition)) =
                     field(record, "data_file").and_then(|f| field(f, "partition"))
