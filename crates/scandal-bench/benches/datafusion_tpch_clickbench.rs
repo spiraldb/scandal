@@ -45,6 +45,9 @@
 //!   can defer the first batch until the entire scan finishes.
 //!   For the four base engines use
 //!   `--engine df-parquet,vortex-datafusion,scandal-df-pq,scandal-df-vx`.
+//! - `--scandal-cache-mib N` enables a block cache shared across Scandal tables in one SQL
+//!   execution with `--first-batch --store s3`. The runtime clears it before every sample.
+//!   `--scandal-block-kib N` overrides the runtime's default block size.
 //! - `--baseline-only` (runs `df-parquet` + `vortex-datafusion` only)
 //! - `--engine <label,...>` (keeps only these engine labels, e.g. `scandal-df-vx`; for profiling)
 //!
@@ -98,6 +101,10 @@ use scandal_datafusion::{
     ScandalTableProvider, SessionStateBuilderExt, ShareExistenceChecks, ShareFilteredAggregates,
     ShareGroupedAggregates,
 };
+use scandal_tokio::runtime::{
+    DEFAULT_RUNTIME_BLOCK_CACHE_BLOCK_BYTES, DEFAULT_RUNTIME_BUDGET_BYTES,
+};
+use scandal_tokio::{ScanRuntime, ScanRuntimeBuilder};
 use vortex::VortexSessionDefault;
 use vortex_datafusion::{VortexFormat, VortexFormatFactory, VortexTableOptions};
 use vortex_io::session::RuntimeSessionExt;
@@ -127,6 +134,8 @@ struct CliArgs {
     engine_filter: Option<Vec<String>>,
     df_pushdown_filters: bool,
     parquet_rg_rows: usize,
+    cache_bytes: Option<usize>,
+    block_bytes: usize,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -159,6 +168,8 @@ impl CliArgs {
         let mut vx_only = false;
         let mut engine_filter: Option<Vec<String>> = None;
         let mut df_pushdown_filters = false;
+        let mut cache_bytes = None;
+        let mut block_bytes = None;
         let mut parquet_rg_rows = 122_880usize;
 
         let push_queries = |dst: &mut Option<Vec<String>>, csv: &str| {
@@ -271,6 +282,24 @@ impl CliArgs {
                     df_pushdown_filters = raw[i + 1].parse()?;
                     i += 2;
                 }
+                "--scandal-cache-mib" | "--scandal-block-kib" => {
+                    let option = &raw[i];
+                    let value = raw
+                        .get(i + 1)
+                        .ok_or_else(|| format!("missing value for {option}"))?
+                        .parse::<usize>()?;
+                    let cache = option == "--scandal-cache-mib";
+                    let bytes = value
+                        .checked_mul(if cache { 1 << 20 } else { 1 << 10 })
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| format!("invalid size for {option}"))?;
+                    if cache {
+                        cache_bytes = Some(bytes);
+                    } else {
+                        block_bytes = Some(bytes);
+                    }
+                    i += 2;
+                }
                 "--parquet-rg-rows" if i + 1 < raw.len() => {
                     parquet_rg_rows = raw[i + 1].parse::<usize>()?.max(1);
                     i += 2;
@@ -303,6 +332,18 @@ impl CliArgs {
         if cached_head && !first_batch {
             return Err("--cached-head requires --first-batch".into());
         }
+        if block_bytes.is_some() && cache_bytes.is_none() {
+            return Err("--scandal-block-kib requires --scandal-cache-mib".into());
+        }
+        let block_bytes = block_bytes.unwrap_or(DEFAULT_RUNTIME_BLOCK_CACHE_BLOCK_BYTES);
+        if let Some(capacity) = cache_bytes {
+            if !first_batch || store_mode != StoreFilter::S3 {
+                return Err("--scandal-cache-mib requires --first-batch --store s3".into());
+            }
+            if block_bytes > capacity || u32::try_from(block_bytes).is_err() {
+                return Err("cache block must fit in the cache and a physical read".into());
+            }
+        }
         let cb_rows = cb_rows_opt.unwrap_or(if sf < 0.5 { 100_000 } else { 1_000_000 });
         Ok(Self {
             sf,
@@ -325,6 +366,8 @@ impl CliArgs {
             engine_filter,
             df_pushdown_filters,
             parquet_rg_rows,
+            cache_bytes,
+            block_bytes,
         })
     }
 
@@ -698,6 +741,7 @@ impl ObjectStore for BenchS3Store {
 }
 
 struct EngineContext {
+    cache_runtime: Option<Arc<ScanRuntime>>,
     variant: EngineVariant,
     ctx: SessionContext,
     throttled_s3: Option<Arc<BenchS3Store>>,
@@ -1104,6 +1148,20 @@ async fn build_engine_context(
         None
     };
 
+    let cache_runtime = match (variant, args.cache_bytes) {
+        (EngineVariant::DfParquet | EngineVariant::VortexDf, _) | (_, None) => None,
+        (_, Some(capacity)) => {
+            let budget = DEFAULT_RUNTIME_BUDGET_BYTES
+                .checked_add(capacity)
+                .ok_or("cache budget overflow")?;
+            Some(
+                ScanRuntimeBuilder::new()
+                    .with_memory_budget_bytes(budget)
+                    .with_block_cache(capacity, args.block_bytes)
+                    .build(),
+            )
+        }
+    };
     let measured_store = throttled_s3.as_ref().filter(|_| args.time_registration);
     if let Some(s3) = measured_store {
         s3.reset_steady_state(false);
@@ -1151,6 +1209,7 @@ async fn build_engine_context(
                     variant,
                     backend,
                     t,
+                    cache_runtime.as_ref(),
                     abs_cache_dir,
                     throttled_s3.as_ref(),
                     args,
@@ -1178,6 +1237,7 @@ async fn build_engine_context(
         );
     }
     Ok(EngineContext {
+        cache_runtime,
         variant,
         ctx,
         throttled_s3,
@@ -1190,6 +1250,7 @@ async fn register_scandal_table(
     variant: EngineVariant,
     backend: StorageBackend,
     t: &TableFiles,
+    cache_runtime: Option<&Arc<ScanRuntime>>,
     abs_cache_dir: &Path,
     throttled_s3: Option<&Arc<BenchS3Store>>,
     args: &CliArgs,
@@ -1205,7 +1266,10 @@ async fn register_scandal_table(
             return Err("unexpected non-scandal variant in register_scandal_table".into());
         }
     };
-    let cfg = ScandalTableConfig::new();
+    let mut cfg = ScandalTableConfig::new();
+    if let Some(runtime) = cache_runtime {
+        cfg = cfg.with_runtime(Arc::clone(runtime));
+    }
     let shards = collect_data_files(file_path, ext)?;
 
     let provider = match backend {
@@ -1377,6 +1441,10 @@ impl EngineContext {
         let engine = self.variant.label();
         let disk = disk::DiskTracker::new(args, self.variant, tables)?;
         for iteration in 0..=args.iters {
+            if let Some(runtime) = &self.cache_runtime {
+                runtime.pump().wait_for_idle().await;
+                runtime.clear_caches();
+            }
             if let Some(s3) = &self.throttled_s3 {
                 s3.reset_steady_state(args.cached_head);
             }
@@ -1447,6 +1515,19 @@ impl EngineContext {
                 } else {
                     String::new()
                 };
+            let mut metrics = metrics;
+            if let Some(capacity) = args.cache_bytes {
+                metrics.push_str(&format!(
+                    " scandal_cache_bytes={capacity} scandal_block_bytes={}",
+                    args.block_bytes
+                ));
+                if let Some(runtime) = &self.cache_runtime {
+                    metrics.push_str(&format!(
+                        " cache_resident_bytes={}",
+                        runtime.block_cache_resident_bytes()
+                    ));
+                }
+            }
             println!(
                 "latency store={} query={} engine={engine} state={state} iter={iteration} \
                  plan_ms={plan_ms:.3} first_ms={first_ms} final_ms={final_ms:.3} rows={rows}{physical}{disk_metrics}{metrics}",

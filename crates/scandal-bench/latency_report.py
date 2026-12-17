@@ -21,7 +21,10 @@ def read_samples(stream, rounds):
         if not line.startswith("latency "):
             continue
         record = dict(token.split("=", 1) for token in line.split()[1:])
-        key = record["store"], record["query"]
+        store = record["store"]
+        if "scandal_cache_bytes" in record:
+            store += f'_cache{record["scandal_cache_bytes"]}_block{record["scandal_block_bytes"]}'
+        key = store, record["query"]
         engine = record["engine"]
         iteration, rows = int(record["iter"]), int(record["rows"])
         plan, final = float(record["plan_ms"]), float(record["final_ms"])
