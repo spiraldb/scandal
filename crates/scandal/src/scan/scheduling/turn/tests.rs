@@ -411,13 +411,15 @@ fn effective_pending_bytes_throttles_overlap_but_never_demand_or_pioneer() {
         Err(SchedulingStopReason::Memory)
     ));
 
-    // 3. Ordered prefix (Pioneer) still progresses when ready_count == 0.
-    let prefix_query = TraversalConstraints {
-        prefix: true,
-        ..QUERY
-    };
-    assert!(matches!(
-        scheduler.choose(&turn_occ, occupied, prefix_query, || cap_1m, || false),
-        Ok(d) if d.admits(SubtreeStep::Rows).is_ok()
-    ));
+    // 3. FirstReady (Pioneer) still progresses when waiting only on metadata/load.
+    occupied.pending_metadata_loads = 1;
+    occupied.tasks.pending_count = 1;
+    occupied.tasks.ready_count = 0;
+    let turn_pioneer = scheduler.begin(occupied);
+    assert_eq!(
+        scheduler
+            .choose(&turn_pioneer, occupied, QUERY, || cap_1m, || false)
+            .map(|d| d.payload),
+        Ok(Ok(FirstReady))
+    );
 }
