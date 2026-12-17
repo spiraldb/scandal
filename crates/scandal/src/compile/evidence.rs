@@ -3,23 +3,24 @@
 mod batch;
 mod facts;
 mod membership;
+mod proof;
 mod resident;
 pub use membership::IntegerMembership;
+pub use proof::{CompiledProof, CompiledStatSlot};
 pub use resident::ResidentProof;
 
 pub(crate) use batch::ProofBatch;
 
 pub use facts::ZoneFacts;
 
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 use std::task::{Context, Poll, Waker};
 
 use futures::future::BoxFuture;
-use rustc_hash::FxHashMap;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::arrays::PrimitiveArray;
-use vortex_array::dtype::{DType, FieldName, FieldNames, Nullability, StructFields};
-use vortex_array::expr::{BoundExpression, ExactBoundExpr};
+use vortex_array::dtype::DType;
+use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::StringLike;
 use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::literal::Literal;
@@ -32,19 +33,16 @@ use vortex_expr::bound::{
     lit as bound_lit, lt as bound_lt, or_collect as bound_or_collect,
 };
 use vortex_expr::stats::StatsSession;
-use vortex_expr::stats::bind::{StatBinder, bind_stats};
 use vortex_expr::stats::rewrite::helpers::{
     max as stat_max, min as stat_min, null_count as stat_null_count,
 };
 use vortex_expr::stats::rewrite::{BoundExpressionPruneExt, StatsRewriteRule};
 use vortex_expr::stats::session::StatsSessionExt;
-use vortex_expr::stats::stat_fn::StatFn;
-use vortex_expr::traversal::{TraversalOrder, pre_order_visit_down};
 use vortex_functions::like::Like;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
-use crate::plan::{DynamicExprUpdates, IoContext, ZoneBounds, ZoneSource};
+use crate::plan::{IoContext, ZoneBounds, ZoneSource};
 
 pub(crate) static PRUNE_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty()
@@ -257,109 +255,6 @@ impl StatsRewriteRule for LikePrefixSatisfyRule {
     }
 }
 
-struct TableStatBinder<'a> {
-    stats_scope: &'a DType,
-    map: &'a FxHashMap<(ExactBoundExpr, AggregateFnRef), FieldName>,
-}
-
-impl StatBinder for TableStatBinder<'_> {
-    fn bind_aggregate(
-        &self,
-        input: &BoundExpression,
-        aggregate_fn: &AggregateFnRef,
-        _stat_dtype: &DType,
-    ) -> VortexResult<Option<BoundExpression>> {
-        let key = (ExactBoundExpr(input.clone()), aggregate_fn.clone());
-        let Some(field_name) = self.map.get(&key) else {
-            return Ok(None);
-        };
-        Ok(Some(vortex_expr::bound::get_item(
-            field_name.clone(),
-            BoundExpression::new_root(self.stats_scope.clone()),
-        )))
-    }
-}
-
-/// A pre-compiled stat slot extracted from a proof expression.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompiledStatSlot {
-    pub input: BoundExpression,
-    pub agg: AggregateFnRef,
-    pub stat_dtype: DType,
-    pub nullable_stat_dtype: DType,
-    pub field_name: FieldName,
-    pub(crate) shareable: bool,
-}
-
-/// A pre-compiled `falsify` or `satisfy` proof expression with its stat slots,
-/// `stats_scope` struct dtype, and pre-lowered expression.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompiledProof {
-    pub raw_proof: BoundExpression,
-    pub stat_slots: Arc<[CompiledStatSlot]>,
-    pub stats_scope: DType,
-    pub lowered_expr: BoundExpression,
-}
-
-impl CompiledProof {
-    /// Pre-compiles a `falsify` or `satisfy` proof expression once so per-zone
-    /// evaluation avoids AST walks, `FxHashMap`s, `format!`s, and `bind_stats` rewrites.
-    pub fn compile(proof: BoundExpression) -> VortexResult<Self> {
-        let mut requests: Vec<(ExactBoundExpr, AggregateFnRef, DType)> = Vec::new();
-        let _ = pre_order_visit_down(&proof, |node: &BoundExpression| {
-            if let Some(opts) = node.as_opt::<StatFn>() {
-                let key = ExactBoundExpr(node.child(0).clone());
-                let agg = opts.aggregate_fn().clone();
-                if !requests.iter().any(|(k, a, _)| k == &key && a == &agg) {
-                    requests.push((key, agg, node.dtype().clone()));
-                }
-                return Ok(TraversalOrder::Skip);
-            }
-            Ok(TraversalOrder::Continue)
-        });
-
-        let mut stat_slots = Vec::with_capacity(requests.len());
-        let mut field_names = Vec::with_capacity(requests.len());
-        let mut field_dtypes = Vec::with_capacity(requests.len());
-        #[allow(clippy::mutable_key_type)]
-        let mut bound_map: FxHashMap<(ExactBoundExpr, AggregateFnRef), FieldName> =
-            FxHashMap::default();
-
-        for (idx, (key, agg, stat_dtype)) in requests.into_iter().enumerate() {
-            let nullable_stat_dtype = stat_dtype.as_nullable();
-            let field_name = FieldName::from(format!("__s_{idx}"));
-            field_names.push(field_name.clone());
-            field_dtypes.push(nullable_stat_dtype.clone());
-            bound_map.insert((key.clone(), agg.clone()), field_name.clone());
-            stat_slots.push(CompiledStatSlot {
-                shareable: DynamicExprUpdates::new(&key.0).is_none(),
-                input: key.0,
-                agg,
-                stat_dtype,
-                nullable_stat_dtype,
-                field_name,
-            });
-        }
-
-        let stats_scope = DType::Struct(
-            StructFields::new(FieldNames::from(field_names), field_dtypes),
-            Nullability::NonNullable,
-        );
-        let binder = TableStatBinder {
-            stats_scope: &stats_scope,
-            map: &bound_map,
-        };
-        let lowered_expr = bind_stats(proof.clone(), &binder)?;
-
-        Ok(Self {
-            raw_proof: proof,
-            stat_slots: stat_slots.into(),
-            stats_scope,
-            lowered_expr,
-        })
-    }
-}
-
 /// Compiler and vectorized evaluator for `vortex_expr::stats` `falsify` & `satisfy` proofs.
 #[derive(Debug, Default)]
 pub struct EvidenceEvaluator;
@@ -471,7 +366,7 @@ impl EvidenceEvaluator {
             return Ok(Mask::new_false(0));
         }
 
-        let mut fields = Vec::with_capacity(proof.stat_slots.len());
+        let mut fields = proof.columns();
         for slot in proof.stat_slots.iter() {
             let column = bind_stat(&slot.input, &slot.agg, &slot.stat_dtype)?;
             fields.push(slot.column(column, nzones));

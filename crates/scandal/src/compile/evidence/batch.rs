@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 use std::task::{Context, Poll, Waker};
 
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 use vortex_array::aggregate_fn::fns::all_nan::AllNan;
 use vortex_array::aggregate_fn::fns::all_non_nan::AllNonNan;
 use vortex_array::aggregate_fn::fns::all_non_null::AllNonNull;
@@ -14,19 +15,16 @@ use vortex_array::aggregate_fn::fns::all_null::AllNull;
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::aggregate_fn::{AggregateFnRef, AggregateFnVTableExt, EmptyOptions};
-use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::{BoolArray, ConstantArray, StructArray};
+use vortex_array::arrays::{BoolArray, ConstantArray};
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::operators::{BooleanOperator, CompareMode, CompareOperator};
-use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::bound::{eq, lit};
-use vortex_expr::lambda::row_count::{contains_row_count, substitute_row_count};
 use vortex_mask::Mask;
 
 use crate::plan::{IoContext, ZoneBounds, ZoneSource, ZoneStatRequest};
@@ -142,8 +140,8 @@ impl<'a> ProofBatch<'a> {
         }
         // Keep the source's vectorized interface and short-circuit order.
         // A later proof may never be needed if this one prunes every zone.
-        let mut requests = Vec::with_capacity(proof.stat_slots.len());
-        let mut hits = Vec::new();
+        let mut requests = SmallVec::<[ZoneStatRequest; 2]>::with_capacity(proof.stat_slots.len());
+        let mut hits = SmallVec::<[_; 2]>::new();
         for (idx, slot) in proof.stat_slots.iter().enumerate() {
             if let Some(columns) = &self.columns
                 && slot.shareable
@@ -167,7 +165,7 @@ impl<'a> ProofBatch<'a> {
             return Ok(Mask::new_false(nzones));
         }
         let mut acquired = acquired.into_iter();
-        let mut fields = Vec::with_capacity(proof.stat_slots.len());
+        let mut fields = proof.columns();
         let mut hits = hits.into_iter().peekable();
         for (idx, slot) in proof.stat_slots.iter().enumerate() {
             if let Some((_, column)) = hits.next_if(|(hit, _)| *hit == idx) {
@@ -327,47 +325,5 @@ impl CompiledStatSlot {
             }
         }
         ConstantArray::new(Scalar::null(self.nullable_stat_dtype.clone()), nzones).into_array()
-    }
-}
-
-impl CompiledProof {
-    pub(super) fn apply(
-        &self,
-        fields: Vec<ArrayRef>,
-        bounds: &ZoneBounds,
-        row_counts: &mut Option<ArrayRef>,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Mask> {
-        let DType::Struct(schema, _) = &self.stats_scope else {
-            unreachable!("CompiledProof::stats_scope is always DType::Struct");
-        };
-        let stats = StructArray::try_new(
-            schema.names().clone(),
-            fields,
-            bounds.len(),
-            Validity::NonNullable,
-        )?
-        .into_array();
-        let mut applied = stats.apply_bound(&self.lowered_expr)?;
-        if contains_row_count(&applied) {
-            let counts =
-                row_counts.get_or_insert_with(|| EvidenceEvaluator::build_row_counts(bounds));
-            applied = substitute_row_count(applied, counts)?;
-        }
-        if !matches!(applied.dtype(), DType::Bool(_)) {
-            return Ok(Mask::new_false(bounds.len()));
-        }
-        // A constant proof applies to the whole partition.
-        // Preserve that encoding through the boolean-to-selection boundary.
-        if let Some(value) = applied.as_constant() {
-            return Ok(if value.as_bool().value() == Some(true) {
-                Mask::new_true(bounds.len())
-            } else {
-                Mask::new_false(bounds.len())
-            });
-        }
-        applied
-            .execute::<BoolArray>(ctx)?
-            .to_mask_fill_null_false(ctx)
     }
 }
