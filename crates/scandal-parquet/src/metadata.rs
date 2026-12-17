@@ -5,7 +5,7 @@
 //! index range. Only an explicit all-index open uses the covering range.
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use bytes::Bytes;
@@ -165,6 +165,7 @@ pub(crate) fn arrow_schema_to_vortex_dtype(
 /// contiguous physical leaf column ranges `[leaf_start..leaf_end)` in `SchemaDescriptor`.
 #[derive(Clone, Debug)]
 pub struct ParquetSchemaMap {
+    file_offsets: OnceLock<Option<Vec<u64>>>,
     arrow_meta: ArrowReaderMetadata,
     arrow_schema: SchemaRef,
     vortex_dtype: DType,
@@ -173,6 +174,27 @@ pub struct ParquetSchemaMap {
 }
 
 impl ParquetSchemaMap {
+    /// Prefix sums include pruned groups and are built only for position-dependent fields.
+    pub(crate) fn file_row_offset(&self, group: usize) -> Option<u64> {
+        self.file_offsets
+            .get_or_init(|| {
+                let mut offset = 0_u64;
+                self.arrow_meta
+                    .metadata()
+                    .row_groups()
+                    .iter()
+                    .map(|rg| {
+                        let start = offset;
+                        offset = offset.checked_add(u64::try_from(rg.num_rows()).ok()?)?;
+                        Some(start)
+                    })
+                    .collect()
+            })
+            .as_ref()?
+            .get(group)
+            .copied()
+    }
+
     /// Builds an $O(1)$ root-to-leaf column map from `ParquetMetaData` and `VortexSession`.
     pub fn try_new(
         metadata: &Arc<ParquetMetaData>,
@@ -238,6 +260,7 @@ impl ParquetSchemaMap {
         }
 
         Ok(Self {
+            file_offsets: OnceLock::new(),
             arrow_meta,
             arrow_schema,
             vortex_dtype,

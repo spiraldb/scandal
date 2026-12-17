@@ -22,6 +22,8 @@ The original SQL data covers 124 paired comparisons on a Xeon. Taxi, scaling and
 
 ## Capture
 
+The [local Iceberg comparison](iceberg.md) runs Scandal, DataFusion’s native Iceberg provider and DuckDB on the same v3 snapshot. It has separate Python dependencies and produces a standalone CSV.
+
 Use a checkout with Ohm installed and the usual build prerequisites for the hosts you select. The runner checks for Ohm, builds the locked workspaces with `cargo +ohm -Zohm-defaults=no`, and finds executables from Cargo’s JSON output. It uses the optimized `samply` profile with 16 codegen units, debug info and incremental compilation disabled. On systems with a low file limit, raise the shell’s soft limit before building.
 
 ```sh

@@ -57,5 +57,9 @@ vortex-functions.workspace = true
 vortex-io.workspace = true
 vortex-scan.workspace = true
 
+[[example]]
+name = "iceberg_bench"
+required-features = ["iceberg"]
+
 [lints]
 workspace = true

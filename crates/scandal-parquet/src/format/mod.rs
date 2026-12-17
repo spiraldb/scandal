@@ -9,7 +9,7 @@ mod tests;
 
 use std::sync::Arc;
 
-use arrow_schema::{Schema, SchemaRef};
+use arrow_schema::{DataType, Schema, SchemaRef};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
@@ -29,6 +29,9 @@ use vortex_session::VortexSession;
 
 use self::page_indexes::PageIndexes;
 use crate::{ParquetBloomStore, ParquetSchemaMap};
+
+/// Expected physical width for a fixed-length byte array exposed as binary.
+pub const FIXED_LENGTH_KEY: &str = "scandal.parquet.fixed_length";
 
 /// Apache Parquet files.
 #[derive(Clone, Debug)]
@@ -61,7 +64,11 @@ impl ParquetFormat {
             return Ok(());
         };
         let key = parquet::arrow::PARQUET_FIELD_ID_META_KEY;
-        for expected in table.fields().iter().filter(|f| f.data_type().is_nested()) {
+        for expected in table
+            .fields()
+            .iter()
+            .filter(|f| f.data_type().is_nested() || f.metadata().contains_key(FIXED_LENGTH_KEY))
+        {
             let Some(id) = expected.metadata().get(key) else {
                 vortex_bail!("missing table field ID for {}", expected.name());
             };
@@ -72,6 +79,17 @@ impl ParquetFormat {
             else {
                 continue;
             };
+            if let Some(width) = expected.metadata().get(FIXED_LENGTH_KEY) {
+                if !matches!(actual.data_type(), DataType::FixedSizeBinary(n) if Ok(*n) == width.parse::<i32>())
+                {
+                    vortex_bail!("fixed width mismatch for {}", expected.name());
+                }
+                continue;
+            }
+            // Variant children describe a per-file encoding and have no table IDs.
+            if expected.extension_type_name() == Some("arrow.parquet.variant") {
+                continue;
+            }
             let expected_schema = Schema::new(vec![Arc::clone(expected)]);
             let physical_schema = Schema::new(vec![Arc::clone(actual)]);
             if !expected_schema

@@ -13,8 +13,8 @@ use crate::stats::VortexZoneSource;
 use scandal::cache::PlanCacheIdentity;
 use scandal::format::SubtreeDemand;
 use scandal::plan::{
-    BoundExpression, BoundFieldExt, FieldMask, FieldSource, Plan, SplitAdvice, SplitCost,
-    ZoneSource,
+    BoundExpression, BoundFieldExt, FieldMask, FieldOrdinal, FieldSource, LeafNode, Plan,
+    SplitAdvice, SplitCost, ZoneSource,
 };
 
 use super::registry::VortexLowerCx;
@@ -122,6 +122,25 @@ impl VortexFieldSource {
 }
 
 impl FieldSource for VortexFieldSource {
+    fn file_row_offset(&self) -> Option<u64> {
+        // Only root layouts still in file coordinates retain object identity.
+        // A nested field or chunk may have a different origin.
+        self.cx.object_identity()?;
+        Some(self.cx.row_window().map_or(0, |rows| rows.start))
+    }
+
+    fn flat_field_leaf(&self, field: FieldOrdinal) -> VortexResult<Option<Arc<dyn LeafNode>>> {
+        let plan = self.get_or_lower_field(field.0, self.layout.nslots().saturating_sub(1))?;
+        let mut node = plan.as_ref();
+        while let Plan::Zoned { data, .. } | Plan::Indexed { data, .. } = node {
+            node = data.as_ref();
+        }
+        Ok(match node {
+            Plan::Leaf(leaf) => Some(Arc::clone(leaf)),
+            _ => None,
+        })
+    }
+
     fn field_zones(&self, input: &BoundExpression, rows: u64) -> Option<Arc<dyn ZoneSource>> {
         // A custom lowerer can change the meaning of a child. Only the
         // built-in mapping can answer from descriptors before field lowering.
