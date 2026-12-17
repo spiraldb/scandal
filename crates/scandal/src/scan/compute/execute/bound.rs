@@ -2,7 +2,7 @@ use super::super::{
     ComputeSnapshot, LiveInputs, MorselExecution, PlanPath, cache_remaining_filter_cols,
     decode_plan_at_plan_path, eval_conjunct_mask, subset_positional_mask,
 };
-use crate::plan::{FieldMask, FieldOrdinal, ReadBuffers, RowSet};
+use crate::plan::{DecodeContext, FieldMask, FieldOrdinal, Plan, ReadBuffers, RowSet};
 use crate::scan::planner::Selection;
 use crate::scan::planner::evaluation::{
     BoundFilterField, BoundFilterInputs, EvaluationScope, FilterRoot, ReadExtent,
@@ -211,6 +211,71 @@ impl BoundFilterInputs {
         } else {
             None
         };
+
+        if !is_partial
+            && is_struct_root
+            && root_validity_plan.is_none()
+            && filter_fields.len() == 1
+            && let BoundFilterField {
+                id,
+                plan: child,
+                masks: child_masks,
+                ..
+            } = &filter_fields[0]
+            && let Plan::Leaf(leaf) = child.as_ref()
+            && child_masks.iter().any(FieldMask::matches_all)
+        {
+            let live = LiveInputs::new(
+                program,
+                decode_cols,
+                snapshot.residuals(&execution.satisfaction_by_slot),
+                Some(c_idx),
+                &execution.morsel.plan,
+            );
+            let slot = program.slot_for_field_ordinal(*id);
+            if !live.field(*id) && !execution.decode_cache.col_cache.has(slot, active_rows) {
+                let mut decode_cx = DecodeContext::new(
+                    &snapshot.bindings.dictionaries.values,
+                    &mut execution.decode_cache.col_cache,
+                );
+                let pred_expr = conjunct
+                    .single_col_expr
+                    .as_ref()
+                    .filter(|(col_id, _)| *col_id == *id)
+                    .map_or(&conjunct.eval, |(_, e)| e);
+                if let Some(res) = leaf.eval_filter(active_rows, pred_expr, buffers, &mut decode_cx)
+                {
+                    let survived = res?;
+                    snapshot.observe_exact(execution, c_idx, active_rows.len(), survived.len());
+                    if survived.is_empty() {
+                        *active_rows = survived;
+                        return Ok(false);
+                    }
+                    if survived.len() < active_rows.len() {
+                        let prev_rows = std::mem::replace(active_rows, survived);
+                        if execution
+                            .decode_cache
+                            .col_cache
+                            .has_live_narrowed(|s| live.slot(s))
+                        {
+                            let rel_mask = subset_positional_mask(&prev_rows, active_rows);
+                            execution.decode_cache.col_cache.narrow_rows_live(
+                                &prev_rows,
+                                active_rows,
+                                &rel_mask,
+                                |s| live.slot(s),
+                            );
+                        } else {
+                            execution
+                                .decode_cache
+                                .col_cache
+                                .retain_live(|s| live.slot(s));
+                        }
+                    }
+                    return Ok(true);
+                }
+            }
+        }
 
         let mut eval_cols: Vec<(FieldOrdinal, ArrayRef)> = Vec::with_capacity(filter_fields.len());
         let mut full_decoded_cols: Vec<(FieldOrdinal, ArrayRef)> = Vec::new();
