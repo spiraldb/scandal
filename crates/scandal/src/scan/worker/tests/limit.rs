@@ -2,6 +2,7 @@ use futures::channel::oneshot;
 
 use super::*;
 use crate::plan::{ArrayExprExt, AsyncLeafNode};
+use crate::scan::ScanWorker;
 
 #[derive(Debug)]
 struct RecordedLeaf {
