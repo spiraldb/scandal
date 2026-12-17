@@ -8,10 +8,11 @@ use crate::scan::planner::evaluation::{
     BoundFilterField, BoundFilterInputs, EvaluationScope, FilterRoot, ReadExtent,
 };
 use crate::scan::planner::fields::FieldDemand;
-use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::arrays::{BoolArray, StructArray};
+use vortex_array::dtype::DType;
 use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
@@ -356,7 +357,7 @@ impl BoundFilterInputs {
                         .get_expr(cse_idx, eval_rows)
                         .is_none()
                         && let Ok(applied) =
-                            super::super::apply_bound_rebound(sub_arr.clone(), cse_expr)
+                            crate::compile::apply_bound_rebound(sub_arr.clone(), cse_expr)
                         && let Ok(executed) = applied.execute::<vortex_array::Canonical>(exec_ctx)
                     {
                         execution.decode_cache.col_cache.insert_expr(

@@ -183,24 +183,21 @@ pub(crate) fn eval_branch_mask(
     }
     if !has_non_trivial_root_validity
         && let Some(sub) = sub_struct_expr
-        && sub.field_ids.len() == cols.len()
-        && let Some(DType::Struct(full_fields, _)) = Some(root_dtype)
+        && sub.col_ids.len() == cols.len()
     {
-        let mut ordered = Vec::with_capacity(sub.field_ids.len());
+        let mut fields = Vec::with_capacity(sub.col_ids.len());
         let mut ok = true;
-        for &fid in &sub.field_ids {
+        for &fid in &sub.col_ids {
             if let Some((_, arr)) = cols.iter().find(|(id, _)| *id == fid) {
-                let name = full_fields.field_name(fid.0).cloned().unwrap_or_default();
-                ordered.push((name, arr.clone()));
+                fields.push(arr.clone());
             } else {
                 ok = false;
                 break;
             }
         }
         if ok {
-            let names: FieldNames = ordered.iter().map(|(n, _)| n.clone()).collect();
-            let fields: Vec<ArrayRef> = ordered.into_iter().map(|(_, a)| a).collect();
-            let sub_struct = StructArray::try_new(names, fields, len, Validity::NonNullable)?;
+            let sub_struct =
+                StructArray::try_new(sub.field_names.clone(), fields, len, Validity::NonNullable)?;
             return sub_struct
                 .into_array()
                 .apply_bound(&sub.eval)?

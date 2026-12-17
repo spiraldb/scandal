@@ -246,7 +246,7 @@ pub(super) fn decode_morsel(
                     )
                 {
                     let mut names = names_vec;
-                    let mut fields: Vec<_> = sa.unmasked_fields().to_vec();
+                    let mut fields: Vec<_> = sa.iter_unmasked_fields().cloned().collect();
                     names.extend(extra_names);
                     fields.extend(extra_fields);
                     if let Ok(validity) = sa.validity()
