@@ -9,13 +9,13 @@ use rustc_hash::FxHashMap;
 use scandal::compile::ZoneStats;
 use scandal::format::FileFormat;
 use scandal::io::ObjectSpec;
-use scandal::plan::FieldOrdinal;
+use scandal::plan::{FieldOrdinal, SchemaEvolution};
+use scandal_iceberg::metadata::NameMapping;
 use scandal_iceberg::{IcebergDataFile, IcebergDeletes, IcebergManifestEntry, PuffinDvLocation};
 use vortex_array::dtype::DType;
-use vortex_session::VortexSession;
 
 use super::ScandalFormat;
-use crate::provider::{ScandalObjectEntry, ScandalTableConfig};
+use crate::provider::ScandalObjectEntry;
 
 /// The format an Iceberg data file is stored in.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -85,9 +85,9 @@ impl IcebergPuffinLocation {
 /// One Iceberg v3 data file: its manifest record count and column bounds, and its Puffin deletion
 /// vector if it has one.
 #[derive(Clone, Debug)]
-pub struct IcebergPartitionEntry {
+pub struct IcebergPartitionEntry<F = IcebergDataFormat> {
     /// The format the data file is stored in.
-    pub data_format: IcebergDataFormat,
+    pub data_format: F,
     /// The data file.
     pub data_file: ScandalObjectEntry,
     /// The manifest's record count, deleted rows included.
@@ -98,14 +98,10 @@ pub struct IcebergPartitionEntry {
     pub bounds: FxHashMap<FieldOrdinal, ZoneStats>,
 }
 
-impl IcebergPartitionEntry {
+impl<F> IcebergPartitionEntry<F> {
     /// A data file of `row_count` records stored in `data_format`.
     #[must_use]
-    pub fn new(
-        data_format: IcebergDataFormat,
-        data_file: impl Into<ScandalObjectEntry>,
-        row_count: u64,
-    ) -> Self {
+    pub fn new(data_format: F, data_file: impl Into<ScandalObjectEntry>, row_count: u64) -> Self {
         Self {
             data_format,
             data_file: data_file.into(),
@@ -129,27 +125,37 @@ impl IcebergPartitionEntry {
         self
     }
 
-    /// The format the data file is stored in.
-    pub(crate) fn format(
-        &self,
-        session: &VortexSession,
-        config: &ScandalTableConfig,
-    ) -> datafusion::common::Result<Arc<dyn FileFormat>> {
-        ScandalFormat::from(self.data_format).file_format(session, config)
+    /// Replace the format descriptor while retaining all manifest evidence.
+    pub(crate) fn with_format<T>(self, format: T) -> IcebergPartitionEntry<T> {
+        IcebergPartitionEntry {
+            data_format: format,
+            data_file: self.data_file,
+            row_count: self.row_count,
+            puffin_dv: self.puffin_dv,
+            bounds: self.bounds,
+        }
     }
 
     /// The object of the file's deletion vector, if it has one.
     pub(crate) fn deletes_object(&self) -> Option<ScandalObjectEntry> {
         self.puffin_dv.as_ref().map(IcebergPuffinLocation::object)
     }
+}
 
+pub(crate) struct ManifestFile {
+    pub format: Arc<dyn FileFormat>,
+    pub schema: Option<Arc<SchemaEvolution>>,
+    pub name_mapping: Option<Arc<NameMapping>>,
+    pub dv_cardinality: Option<u64>,
+}
+
+impl IcebergPartitionEntry<ManifestFile> {
     /// The entry as a data file of a table of type `dtype`, described by its manifest entry
-    /// alone, never opened: its data at `data`, stored in `format`.
+    /// alone, never opened: its data at `data`.
     pub(crate) fn into_data_file(
         self,
         data: ObjectSpec,
         sidecars: &mut impl Iterator<Item = ObjectSpec>,
-        format: Arc<dyn FileFormat>,
         dtype: &DType,
     ) -> DFResult<IcebergDataFile> {
         let mut manifest = IcebergManifestEntry::new(self.row_count);
@@ -166,6 +172,17 @@ impl IcebergPartitionEntry {
                 length: dv.length,
             }));
         }
-        Ok(IcebergDataFile::new(data, manifest, dtype.clone(), format))
+        let binding = self.data_format;
+        let mut file = IcebergDataFile::new(data, manifest, dtype.clone(), binding.format);
+        if let Some(schema) = binding.schema {
+            file = file.with_schema_evolution(schema);
+        }
+        if let Some(mapping) = binding.name_mapping {
+            file = file.with_name_mapping(mapping);
+        }
+        if let Some(count) = binding.dv_cardinality {
+            file = file.with_dv_cardinality(count);
+        }
+        Ok(file)
     }
 }

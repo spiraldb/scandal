@@ -4,6 +4,8 @@
 //! then resolve the complete set before exposing files or scheduling delete reads.
 
 mod manifest;
+mod mapping;
+mod partition;
 mod resolve;
 #[cfg(test)]
 mod tests;
@@ -11,18 +13,24 @@ mod tests;
 use flate2::read::MultiGzDecoder;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::Value;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 pub use manifest::{DecodedManifest, Manifest};
+pub use mapping::NameMapping;
 pub use resolve::{DataFile, DeletionVector, ResolvedSnapshot};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct TableMetadata {
     format_version: i32,
+    #[serde(default)]
+    properties: mapping::Properties,
+    #[serde(default)]
+    partition_specs: Vec<partition::PartitionSpec>,
     table_uuid: String,
     current_schema_id: i32,
     schemas: Vec<Schema>,
@@ -89,6 +97,7 @@ pub enum SnapshotSelector<'a> {
 #[derive(Clone, Debug)]
 pub struct SelectedSnapshot {
     pub table_uuid: String,
+    pub name_mapping: Option<Arc<NameMapping>>,
     pub snapshot_id: i64,
     pub sequence_number: i64,
     pub manifest_list: String,
@@ -97,6 +106,7 @@ pub struct SelectedSnapshot {
     pub added_rows: Option<i64>,
     next_row_id: i64,
     expected: Option<Vec<Manifest>>,
+    partition_specs: Vec<partition::PartitionSpec>,
 }
 
 impl TableMetadata {
@@ -126,6 +136,12 @@ impl TableMetadata {
         }
         if table.table_uuid.is_empty() || table.next_row_id < 0 {
             vortex_bail!("invalid Iceberg table UUID or next-row-id");
+        }
+        let mut spec_ids = BTreeSet::new();
+        for spec in &table.partition_specs {
+            if !spec_ids.insert(spec.spec_id) {
+                vortex_bail!("duplicate Iceberg partition spec {}", spec.spec_id);
+            }
         }
         let mut snapshot_ids = BTreeSet::new();
         for snapshot in &table.snapshots {
@@ -209,6 +225,7 @@ impl TableMetadata {
         }
         Ok(SelectedSnapshot {
             table_uuid: self.table_uuid.clone(),
+            name_mapping: self.properties.mapping.as_ref().map(Arc::clone),
             snapshot_id: id,
             sequence_number: snapshot.sequence_number,
             schema: schema.clone(),
@@ -217,6 +234,7 @@ impl TableMetadata {
             added_rows: snapshot.added_rows,
             next_row_id: self.next_row_id,
             expected: None,
+            partition_specs: self.partition_specs.clone(),
         })
     }
 }

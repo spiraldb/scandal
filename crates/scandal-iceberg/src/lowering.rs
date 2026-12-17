@@ -1,4 +1,9 @@
 //! Iceberg logical schema and byte-encoded manifest metrics in table coordinates.
+mod defaults;
+mod partition;
+#[cfg(test)]
+mod tests;
+
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, BinaryArray, FixedSizeBinaryArray, StringArray};
@@ -41,15 +46,21 @@ impl Schema {
             }
             targets.push(target);
         }
-        Ok(SchemaEvolution::from_fields(
-            targets,
-            Nullability::NonNullable,
-        ))
+        let mut evolution = SchemaEvolution::from_fields(targets, Nullability::NonNullable);
+        for field in &self.fields {
+            if field.field_type == "unknown" {
+                evolution.set_file_null(field.id);
+            }
+        }
+        Ok(evolution)
     }
 }
 
 impl Field {
     fn arrow_field(&self) -> VortexResult<ArrowField> {
+        if self.initial_default.is_some() && self.forbids_default() {
+            return Err(vortex_err!("non-null default forbidden for {}", self.name));
+        }
         let dtype = logical_type(&self.field_type)?;
         let mut field = ArrowField::new(&self.name, dtype, !self.required);
         let metadata = field.metadata_mut();
@@ -85,7 +96,13 @@ impl Field {
         session: &VortexSession,
     ) -> VortexResult<Scalar> {
         let invalid = || vortex_err!("invalid Iceberg initial-default for {}", self.name);
+        if self.forbids_default() {
+            return Err(invalid());
+        }
         let array: ArrayRef = match field.data_type() {
+            DataType::Struct(_) | DataType::List(_) | DataType::Map(..) => {
+                return self.complex_default(value, field, session);
+            }
             DataType::Binary | DataType::FixedSizeBinary(_) => {
                 let encoded = value.as_str().ok_or_else(invalid)?;
                 let hex = if self.field_type == "uuid" {
@@ -277,7 +294,13 @@ impl DataFile {
             .iter()
             .enumerate()
             .filter_map(|(i, field)| {
+                if field.dtype == DType::Null {
+                    return None;
+                }
                 let id = field.field_id?;
+                if self.identity_partitions.contains_key(&id) {
+                    return None;
+                }
                 let decode = |bytes: &Vec<u8>| decode_bound(&field.dtype, bytes);
                 let min = self.lower_bounds.get(&id).and_then(decode);
                 let max = self.upper_bounds.get(&id).and_then(decode);

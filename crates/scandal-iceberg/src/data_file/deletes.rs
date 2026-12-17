@@ -37,10 +37,17 @@ pub enum IcebergDeletes {
 impl IcebergDeletes {
     /// The delete source for one scan of the file; a Puffin vector is shared through `dv`, so it
     /// is read at most once per data file however many queries scan it.
-    pub(super) fn source(&self, dv: &Arc<OnceLock<RowSet>>) -> Arc<dyn DeleteSource> {
+    pub(super) fn source(
+        &self,
+        dv: &Arc<OnceLock<RowSet>>,
+        rows: u64,
+        cardinality: Option<u64>,
+    ) -> Arc<dyn DeleteSource> {
         match self {
             Self::PuffinDv(location) => Arc::new(LazyPuffinDv {
                 location: location.clone(),
+                rows,
+                cardinality,
                 deleted: Arc::clone(dv),
             }),
             Self::Positional(source) => Arc::clone(source),
@@ -53,6 +60,8 @@ impl IcebergDeletes {
 struct LazyPuffinDv {
     location: PuffinDvLocation,
     deleted: Arc<OnceLock<RowSet>>,
+    rows: u64,
+    cardinality: Option<u64>,
 }
 
 impl LazyPuffinDv {
@@ -84,11 +93,12 @@ impl LazyPuffinDv {
         let handle = handles
             .pop()
             .ok_or_else(|| vortex_err!("Puffin deletion vector read returned no buffer"))?;
+        let (rows, cardinality) = (self.rows, self.cardinality);
         io.compute(move |_| {
             let blob = handle
                 .as_host_opt()
                 .ok_or_else(|| vortex_err!("Puffin deletion vector read into device memory"))?;
-            PuffinDv::parse(blob.as_slice())
+            PuffinDv::parse_for_file(blob.as_slice(), rows, cardinality)
         })
         .await
     }
