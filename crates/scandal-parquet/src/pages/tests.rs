@@ -22,6 +22,7 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersi
 use parquet::file::statistics::Statistics;
 use parquet::file::writer::{SerializedPageWriter, TrackedWrite};
 use parquet::schema::types::{ColumnDescriptor, ColumnPath, Type as SchemaType};
+use scandal::budget::BufferPool;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::extension::ExtensionArrayExt;
@@ -30,7 +31,9 @@ use vortex_array::arrays::{
     VarBinView, VarBinViewArray,
 };
 use vortex_array::dtype::{DType, DecimalDType, Nullability, PType};
+use vortex_array::memory::MemorySessionExt;
 use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
+use vortex_buffer::BufferAllocatorRef;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use crate::ParquetSession;
@@ -1429,6 +1432,7 @@ fn check_scattered_utf8(nullable: bool) -> VortexResult<()> {
                         })
                         .collect::<Vec<_>>();
                     let got = super::array_reader::try_decode_flat_column_via_array_reader(
+                        BufferAllocatorRef::static_ref(),
                         col,
                         &descr,
                         expected.dtype(),
@@ -1490,7 +1494,11 @@ fn selected_plain_views_check_lengths_and_validate_only_the_live_span() -> Vorte
 
 #[test]
 fn required_int_dictionary_with_and_without_page_offsets() -> VortexResult<()> {
-    let data: Vec<i32> = (0..2048)
+    let session = ParquetSession::new().with_allocator(BufferAllocatorRef::new(BufferPool::new(
+        BufferAllocatorRef::statically_allocated(),
+        256 * 1024,
+    )));
+    let data: Vec<i32> = (0..32768)
         .map(|i| {
             if i % 512 < 128 {
                 i32::MIN
@@ -1521,21 +1529,34 @@ fn required_int_dictionary_with_and_without_page_offsets() -> VortexResult<()> {
         let n = u64::try_from(data.len())?;
         for locations in [None, Some(index.page_locations().as_slice())] {
             for range in [0..n, 127..n - 5] {
-                let a = ParquetPageDecoder::decode_column_with_options(
+                let allocator = session.allocator();
+                let prior = allocator.with_capacity::<i32>(data.len());
+                let expected = prior.as_ptr();
+                drop(prior);
+                let a = ParquetPageDecoder::decode_column_with_cache(
+                    &allocator,
                     col,
                     &metadata.file_metadata().schema_descr().column(0),
                     &DType::Primitive(PType::I32, Nullability::NonNullable),
                     len,
                     n,
-                    locations,
+                    locations.map(Arc::from).as_ref(),
                     &(0..n),
                     &RowSet::from_range(range.clone()),
                     &[(0..len, file.clone())],
                     None,
                     true,
+                    None,
+                    None,
+                    None,
                 )?;
-                let mut ctx = ParquetSession::new().create_execution_ctx();
+                let mut ctx = session.create_execution_ctx();
                 let values = a.execute::<PrimitiveArray>(&mut ctx)?;
+                // Indexed and partial reads use Arrow's page reader.
+                // Only a complete unindexed chunk uses native expansion.
+                if cfg!(target_endian = "little") && locations.is_none() && range == (0..n) {
+                    assert_eq!(values.as_slice::<i32>().as_ptr(), expected);
+                }
                 assert_eq!(
                     values.as_slice::<i32>(),
                     &data[usize::try_from(range.start)?..usize::try_from(range.end)?]

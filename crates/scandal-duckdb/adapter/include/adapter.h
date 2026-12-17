@@ -94,6 +94,8 @@ extern void duckdb_table_scan_cardinality(const void *table, duckdb_vx_node_stat
 extern
 duckdb_vx_data duckdb_table_scan_init_global(const void *table,
                                              const duckdb_vx_tfunc_init_input *input,
+                                             uint64_t output_limit,
+                                             uint64_t estimated_matches,
                                              duckdb_vx_error *error);
 
 extern idx_t duckdb_table_scan_max_threads(const void *global);

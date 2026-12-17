@@ -128,18 +128,14 @@ def pinned_cores(path):
     counts = [1, 2, 4, 6, 8, 12, 16]
     tpch = ["Q1", "Q6", "Q12"]
     data = {}
-    for host, fmt in product(HOSTS, FORMATS):
-        series = ["bcf54763", "native"]
-        queries = dict.fromkeys([*tpch, "CB-Q2", "CB-SUM", "CB-AVG"], counts)
-        if host == "duck":
-            series.insert(0, "combined")
-            queries["CB-Q23"] = [1, 4, 8, 16]  # Only the common points have a baseline.
-        panel = data[f"{host}-{fmt}"] = {}
-        for query, cores in queries.items():
-            panel[query] = {"cores": cores}
+    series = ("scandal", "native")
+    for fmt in FORMATS:
+        panel = data[f"duck-{fmt}"] = {}
+        for query in [*tpch, "CB-Q2", "CB-SUM", "CB-AVG", "CB-Q23"]:
+            panel[query] = {"cores": counts}
             for reader in series:
-                values = [times.pop((host, fmt, query, n, reader), None) for n in cores]
-                require(None not in values, f"missing pinned-core sample for {host} {fmt} {query} {reader}")
+                values = [times.pop(("duck", fmt, query, n, reader), None) for n in counts]
+                require(None not in values, f"missing pinned-core sample for duck {fmt} {query} {reader}")
                 panel[query][reader] = values
         panel["SF10"] = {"cores": counts}
         for reader in series:

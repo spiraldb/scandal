@@ -405,6 +405,25 @@ impl LateMatCostGate {
         profile.rtt_ns >= self.min_rtt_ns_for_fusion || profile.rtt_ns > 0
     }
 
+    /// Allow one projected range to ride two contiguous filter reads on local
+    /// storage. Charge the entire optional wave against the same half-window
+    /// as filter read-ahead. The default cold prior and sparse scans defer.
+    pub(crate) fn allows_payload_bridge(
+        &self,
+        profile: ObjectLatencyProfile,
+        row_sel_ppm: u64,
+        extra_bytes: u64,
+        pipelined_morsels: u64,
+        headroom_bytes: u64,
+    ) -> bool {
+        self.mode == LateMaterializationMode::Adaptive
+            && profile.rtt_ns > 0
+            && !profile.is_high_latency()
+            && row_sel_ppm > Self::ULTRA_SELECTIVE_PPM
+            && extra_bytes <= self.max_fused_payload_bytes
+            && extra_bytes.saturating_mul(pipelined_morsels.max(1)) <= headroom_bytes / 2
+    }
+
     /// Returns `true` when Wave 1 should eagerly coalesce remaining filter-column reads
     /// (`extra_filter_dedup`) alongside Step 0, even when payload columns defer (`DeferTwoRtt`)
     /// or on low-RTT NVMe storage.

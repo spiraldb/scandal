@@ -11,7 +11,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use hashbrown::HashMap;
-use rustc_hash::{FxBuildHasher, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use smallvec::SmallVec;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
@@ -333,6 +333,14 @@ pub(super) struct InFlightGroup {
     pub(super) speculative_span: bool,
 }
 
+/// A later read in the same scope need not follow the group's file order.
+/// Preserve outstanding one-shot hints until demand catches up.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SlabInterest {
+    PendingHint,
+    Consumer,
+}
+
 pub(super) struct CoalescedSlab {
     pub(super) backing_bytes: usize,
     pub(super) placement: MemoryPlacement,
@@ -341,7 +349,7 @@ pub(super) struct CoalescedSlab {
     pub(super) buffer: BufferHandle,
     /// Each cache grant has a scope and a normalized target. Multiple grants
     /// on the same backing still consume just one permit.
-    pub(super) owners: FxHashSet<(ScopeId, ByteRead)>,
+    pub(super) owners: FxHashMap<(ScopeId, ByteRead), SlabInterest>,
     pub(super) _permit: Option<ResidentBytesPermit>,
 }
 

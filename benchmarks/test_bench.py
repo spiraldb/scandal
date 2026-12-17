@@ -32,18 +32,20 @@ class Measurements(unittest.TestCase):
         source = m.DOCS / "measurements/xeon-20261217-cores/samples.csv"
         panels = m.pinned_cores(source)
         duck = panels["duck-vx"]
-        self.assertEqual(duck["CB-Q23"]["cores"], [1, 4, 8, 16])
-        self.assertNotIn("CB-Q23", panels["df-pq"])
-        self.assertNotIn("combined", panels["df-vx"]["Q1"])
-        self.assertAlmostEqual(duck["Q12"]["combined"][-1], 135.617789)
-        self.assertAlmostEqual(duck["SF10"]["combined"][-1], 380.834946)
-        self.assertAlmostEqual(duck["SF10"]["bcf54763"][0], 4178.87522, places=4)
+        for panel in panels.values():
+            for query in panel.values():
+                self.assertEqual(set(query), {"cores", "scandal", "native"})
+                self.assertEqual(query["cores"], [1, 2, 4, 6, 8, 12, 16])
+        self.assertAlmostEqual(duck["Q12"]["scandal"][-1], 135.617789)
+        self.assertAlmostEqual(duck["SF10"]["scandal"][-1], 380.834946)
+        self.assertAlmostEqual(duck["CB-Q23"]["native"][1], 225.052392)
 
     def test_reject_incomplete_or_duplicate_pinned_sweep(self):
         lines = (m.DOCS / "measurements/xeon-20261217-cores/samples.csv").read_text().splitlines()
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "samples.csv"
-            for rows, reason in [(lines[:-1], "missing"), (lines + [lines[1]], "duplicate")]:
+            for rows, reason in [(lines[:-1], "missing"), (lines + [lines[1]], "duplicate"),
+                                 (lines + [lines[1].replace(",native,", ",extra,")], "unexpected")]:
                 path.write_text("\n".join(rows))
                 with self.assertRaisesRegex(ValueError, reason):
                     m.pinned_cores(path)
@@ -144,7 +146,10 @@ class Publication(unittest.TestCase):
         publish.update(files, check=True)
         self.assertIn('measurements/test/taxi/taxi-s3-df-selective.csv', files[publish.DOCS / "docs.html"])
         website = files[publish.DOCS / "results.js"].split("window.scanResults = ", 1)[1].rstrip(";\n")
-        self.assertEqual(json.loads(website)["taxi"]["name"], "test")
+        records = json.loads(website)
+        self.assertEqual(records["taxi"]["source"], "measurements/test/taxi/manifest.json")
+        for record in records.values():
+            self.assertTrue({"name", "revision", "recorded_in"}.isdisjoint(record))
         with self.assertRaisesRegex(ValueError, "already published"):
             publish.publish("test")
         page = publish.DOCS / "results.md"
