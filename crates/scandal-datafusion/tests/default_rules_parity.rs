@@ -424,7 +424,7 @@ async fn preaggregate_left_join_counts_preserves_nulls_and_duplicates() -> DFRes
         let text = plan.display_indent().to_string();
         let (_, inputs) = text
             .split_once("Left Join:")
-            .unwrap_or_else(|| panic!("{text}"));
+            .ok_or_else(|| datafusion::common::DataFusionError::Internal(text.clone()))?;
         let grouped = inputs
             .lines()
             .any(|line| line.contains("Aggregate:") && line.contains("b.bk"));
