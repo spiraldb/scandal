@@ -88,7 +88,7 @@ impl RowExport {
             .map_err(Into::into);
         }
         if let Some((field, dtype)) = &self.target
-            && array.dtype() == dtype
+            && dtype_matches_target(array.dtype(), dtype)
         {
             return array_to_record_batch(
                 array,
@@ -112,6 +112,26 @@ impl RowExport {
         };
         reconcile_batch(raw, &self.schema, &self.perm, self.identity)
     }
+}
+
+fn dtype_matches_target(actual: &DType, target: &DType) -> bool {
+    if actual == target {
+        return true;
+    }
+    let (DType::Struct(a_fields, a_null), DType::Struct(t_fields, t_null)) = (actual, target)
+    else {
+        return false;
+    };
+    if a_null.is_nullable() && !t_null.is_nullable() {
+        return false;
+    }
+    if a_fields.names() != t_fields.names() {
+        return false;
+    }
+    a_fields
+        .fields()
+        .zip(t_fields.fields())
+        .all(|(af, tf)| af.eq_ignore_nullability(&tf) && (!af.is_nullable() || tf.is_nullable()))
 }
 
 /// Converts a Vortex [`ArrayRef`] into an Arrow [`RecordBatch`] in one pass.

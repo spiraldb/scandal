@@ -79,18 +79,23 @@ struct WakeLag {
     wake_to_dispatch_ns_max: AtomicU64,
 }
 
+#[derive(Debug, Default)]
+#[repr(align(64))]
+struct CacheLinePad;
+
 #[derive(Debug)]
 struct SharedPumpTelemetry {
     wake: WakeLag,
     active_transport_users: AtomicUsize,
+    // Operations belonging to this pump can outlive a generation.
+    // Physical reservations (including other hosts) live in IoScheduler.
+    scheduler: Weak<IoScheduler>,
+    max_in_flight_reads: AtomicUsize,
+    _hot_pad: CacheLinePad,
     pump_wakes: AtomicU64,
     physical_gets: AtomicU64,
     bytes_read: AtomicU64,
-    // Operations belonging to this pump can outlive a generation.
-    // Physical reservations (including other hosts) live in IoScheduler.
     tasks: AtomicUsize,
-    scheduler: Weak<IoScheduler>,
-    max_in_flight_reads: AtomicUsize,
 }
 
 impl SharedPumpTelemetry {
@@ -98,6 +103,7 @@ impl SharedPumpTelemetry {
         Self {
             scheduler: Arc::downgrade(scheduler),
             active_transport_users: AtomicUsize::new(0),
+            _hot_pad: CacheLinePad,
             wake: WakeLag {
                 epoch_start: Instant::now(),
                 pending_wake_ns: AtomicU64::new(0),
@@ -224,6 +230,7 @@ pub struct SharedIoPump {
     /// `Notify` of the current background generation, read lock-free on every [`Self::kick`].
     active_notify: ArcSwap<Notify>,
     has_active_bg: AtomicBool,
+    has_pending: AtomicBool,
     permanently_closed: AtomicBool,
     bg: Mutex<Option<ActiveBgWorker>>,
 }
@@ -290,6 +297,7 @@ impl SharedIoPump {
 
             active_notify: ArcSwap::from_pointee(Notify::new()),
             has_active_bg: AtomicBool::new(false),
+            has_pending: AtomicBool::new(false),
             permanently_closed: AtomicBool::new(false),
             bg: Mutex::new(None),
         }))
@@ -470,6 +478,7 @@ impl SharedIoPump {
             return 0;
         }
         let mut executed = 0;
+        let mut inline = InlineBatch::new(&self.telemetry);
         while executed < max_reads && !self.permanently_closed.load(Ordering::Acquire) {
             let batch_limit = (max_reads - executed).min(INLINE_SYNC_TAKE_BATCH);
             let reads = self.scheduler.issue_owned_reads(session_id, batch_limit);
@@ -479,7 +488,6 @@ impl SharedIoPump {
             // Keep fallback operations in this scope until all inline calls
             // survive. A panic then retires the whole unsubmitted tail.
             let mut fallback = Vec::new();
-            let mut inline = InlineBatch::new(&self.telemetry);
             for (pr, ack) in reads {
                 if self.permanently_closed.load(Ordering::Acquire) {
                     break;
@@ -509,6 +517,7 @@ impl SharedIoPump {
                 return;
             };
             active.pending.append(&mut reads);
+            self.has_pending.store(true, Ordering::Release);
         }
         generation.notify_one();
     }
@@ -669,6 +678,7 @@ struct InlineBatch<'a> {
     telemetry: &'a Arc<SharedPumpTelemetry>,
     slot: Option<PumpTask>,
     bytes: usize,
+    gets: u64,
 }
 
 impl<'a> InlineBatch<'a> {
@@ -677,6 +687,7 @@ impl<'a> InlineBatch<'a> {
             telemetry,
             slot: None,
             bytes: 0,
+            gets: 0,
         }
     }
 
@@ -686,7 +697,7 @@ impl<'a> InlineBatch<'a> {
         read: PhysicalRead,
         ack: ReadCompletion,
     ) -> Option<(PhysicalRead, PumpRead)> {
-        self.telemetry.physical_gets.fetch_add(1, Ordering::Relaxed);
+        self.gets += 1;
         let task = self
             .slot
             .take()
@@ -705,6 +716,11 @@ impl<'a> InlineBatch<'a> {
 
 impl Drop for InlineBatch<'_> {
     fn drop(&mut self) {
+        if self.gets > 0 {
+            self.telemetry
+                .physical_gets
+                .fetch_add(self.gets, Ordering::Relaxed);
+        }
         self.telemetry.record_bytes(self.bytes);
     }
 }
@@ -834,14 +850,21 @@ async fn run_pump_loop(
         // any `IoScope::flush` occurring during or after `take_reads` bumps the epoch past
         // `driver_waiter`, so waiting below will complete immediately.
         let driver_waiter: Waiter = sched.driver_waiter();
-        let pending = pump.upgrade().and_then(|owner| {
+        let Some(owner) = pump.upgrade() else {
+            break;
+        };
+        let pending = if owner.has_pending.swap(false, Ordering::AcqRel) {
             let mut bg = owner.bg.lock();
-            bg.as_mut()
+            let Some(pending) = bg
+                .as_mut()
                 .filter(|active| Arc::ptr_eq(stop, &active.stop))
                 .map(|active| mem::take(&mut active.pending))
-        });
-        let Some(pending) = pending else {
-            break;
+            else {
+                break;
+            };
+            pending
+        } else {
+            Vec::new()
         };
         if spawned.0.len() >= next_prune {
             spawned.0.retain(|h| !h.handle.is_finished());

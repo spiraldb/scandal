@@ -67,11 +67,12 @@ impl ScandalProjectExec {
         let mut names = FxHashSet::default();
         let mut fields = Vec::with_capacity(projection.expr().len());
         for item in projection.expr() {
-            if !names.insert(&item.alias) || is_volatile(&item.expr) {
+            if !names.insert(&item.alias)
+                || is_volatile(&item.expr)
+                || crate::convert::ExpressionConverter::integer_math(&item.expr, &input)?
+            {
                 return Ok(None);
             }
-            // Use the aggregate converter too, including its DataFusion
-            // overflow-policy handling for integer arithmetic.
             let Some(expr) = convert_table_expr(&item.expr, &input, session)? else {
                 return Ok(None);
             };

@@ -1026,16 +1026,34 @@ impl ExecutionPlan for ScandalExec {
         for item in child_pushdown_result.parent_filters {
             let expr = item.filter;
             if contains_dynamic_filter(&expr) {
-                for leaf in dynamic_conjuncts(&expr) {
-                    if remap_physical_expr_to_table(
-                        leaf,
-                        &updated.projection,
-                        updated.table_schema.as_ref(),
-                    )
-                    .is_some()
-                    {
-                        updated.dynamic_filters.push(Arc::clone(leaf));
-                        changed = true;
+                for conjunct in datafusion::physical_expr::utils::split_physical_conjunction(&expr)
+                {
+                    if contains_dynamic_filter(conjunct) {
+                        for leaf in dynamic_conjuncts(conjunct) {
+                            if remap_physical_expr_to_table(
+                                leaf,
+                                &updated.projection,
+                                updated.table_schema.as_ref(),
+                            )
+                            .is_some()
+                            {
+                                updated.dynamic_filters.push(Arc::clone(leaf));
+                                changed = true;
+                            }
+                        }
+                    } else {
+                        let translated = translate_physical_expr(
+                            conjunct,
+                            &updated.projection,
+                            updated.table_schema.as_ref(),
+                            &updated.vortex_session,
+                        );
+                        if let Some(pred) = translated.into_predicate() {
+                            if !updated.pushed_predicates.contains(&pred) {
+                                updated.pushed_predicates.push(pred);
+                            }
+                            changed = true;
+                        }
                     }
                 }
                 results.push(PushedDown::No);

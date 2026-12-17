@@ -121,6 +121,14 @@ impl SharedScanState {
             .map_err(crate::provider::vortex_to_df_err)
     }
 
+    pub(crate) fn arrays_with_target_batch_rows(
+        &self,
+        target_batch_rows: usize,
+    ) -> DFResult<ScanArrayStream> {
+        self.arrays()
+            .map(|stream| stream.with_target_batch_rows(target_batch_rows))
+    }
+
     pub(crate) fn new(scan: Arc<Scan>, io: TableIo) -> Self {
         Self {
             resume_lease: scan.acquire_lease(),
@@ -247,9 +255,10 @@ impl ScanStreams {
         };
         let baseline = BaselineMetrics::new(metrics, partition);
         let output = Arc::clone(&schema);
+        let split_baseline = baseline.clone();
         let open = async move {
             let run = ticket.start().await?;
-            let arrays = run.state.arrays()?;
+            let arrays = run.state.arrays_with_target_batch_rows(batch_size)?;
             let inner = ScandalArrowStream::from_worker(arrays, schema, rows);
             Ok::<_, DataFusionError>(Converted {
                 active: Some((inner, ticket)),
@@ -259,11 +268,18 @@ impl ScanStreams {
         };
         // Output size is independent of physical morsels. Changing the
         // latter can fragment an indexed row group and defeat pruning.
-        let batches = RecordBatchStreamAdapter::new(output, stream::once(open).try_flatten());
-        Ok(Box::pin(BatchSplitStream::new(
+        let batches =
+            RecordBatchStreamAdapter::new(Arc::clone(&output), stream::once(open).try_flatten());
+        let split = BatchSplitStream::new(
             Box::pin(batches),
             batch_size,
             SplitMetrics::new(metrics, partition),
+        );
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            output,
+            split.inspect_ok(move |batch| {
+                split_baseline.output_rows().add(batch.num_rows());
+            }),
         )))
     }
 }
@@ -295,7 +311,6 @@ impl<F: FnMut(RecordBatch) -> DFResult<RecordBatch> + Unpin> Stream for Converte
                 Ok(batch) if batch.num_rows() == 0 => continue,
                 Ok(batch) => {
                     ticket.delivered_batch();
-                    this.baseline.output_rows().add(batch.num_rows());
                     return Poll::Ready(Some(Ok(batch)));
                 }
                 Err(error) => break Some(Err(ticket.fail(error))),

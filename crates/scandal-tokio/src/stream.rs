@@ -230,25 +230,19 @@ impl Turn {
             return Ok(ScanWorkerProgress::Yield);
         }
         let start = *self.started.get_or_insert_with(Instant::now);
-        loop {
-            let before = self.remaining;
-            let mut executor = PumpExecutor {
-                pump,
-                remaining: &mut self.remaining,
-                buffered,
-            };
-            let step = worker.drive(ctx, &mut executor)?;
-            if !self.interval.is_zero() && start.elapsed() >= self.interval {
-                self.remaining = 0;
-            } else if self.remaining == before {
-                self.remaining -= 1;
-            } else if matches!(step, ScanWorkerProgress::Yield) && !self.expired() {
-                // A one-compute checkpoint gives us a chance to check
-                // elapsed time. Only a real yield withdraws the pull.
-                continue;
-            }
-            return Ok(step);
+        let before = self.remaining;
+        let mut executor = PumpExecutor {
+            pump,
+            remaining: &mut self.remaining,
+            buffered,
+        };
+        let step = worker.drive(ctx, &mut executor)?;
+        if !self.interval.is_zero() && start.elapsed() >= self.interval {
+            self.remaining = 0;
+        } else if self.remaining == before {
+            self.remaining -= 1;
         }
+        Ok(step)
     }
 }
 
@@ -263,19 +257,7 @@ impl WorkerExecutor for PumpExecutor<'_> {
         self.buffered
     }
     fn compute_budget(&self) -> usize {
-        // With a finite host grant, the core can reduce an input and
-        // release its credit in the same pull. A clock checkpoint between
-        // those operations could park the only worker able to free it.
-        if self
-            .pump
-            .scheduler()
-            .budget()
-            .is_some_and(|b| b.accountant().is_some())
-        {
-            *self.remaining
-        } else {
-            1
-        }
+        *self.remaining
     }
 
     fn before_compute(&mut self) -> VortexResult<()> {

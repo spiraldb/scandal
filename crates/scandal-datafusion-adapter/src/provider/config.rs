@@ -262,10 +262,52 @@ impl ScandalTableConfig {
         else {
             return self.segment_budget_bytes.map(SegmentBudget::new);
         };
-        let budget = SegmentBudget::new(self.segment_budget_bytes.unwrap_or(usize::MAX));
+        let capacity = match task.memory_pool().memory_limit() {
+            MemoryLimit::Finite(limit) => self
+                .segment_budget_bytes
+                .map(|b| b.min(limit))
+                .unwrap_or(limit),
+            MemoryLimit::Infinite => unreachable!("filtered above"),
+        };
+        let budget = SegmentBudget::new(capacity);
         Some(budget.with_accountant(DataFusionMemoryAccountant::new(
             task.memory_pool(),
             "ScandalScan",
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use datafusion::execution::TaskContext;
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+
+    use super::*;
+
+    #[test]
+    fn finite_memory_pool_caps_segment_budget_capacity() {
+        let pool = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+        let runtime = Arc::new(
+            RuntimeEnvBuilder::new()
+                .with_memory_pool(pool)
+                .build()
+                .unwrap_or_else(|e| unreachable!("{e}")),
+        );
+        let task = TaskContext::default().with_runtime(runtime);
+
+        let cfg = ScandalConfig::default();
+        let budget = cfg
+            .budget_for_task(Some(&task))
+            .unwrap_or_else(|| unreachable!("finite pool should produce budget"));
+        assert_eq!(budget.capacity_bytes(), 16 * 1024 * 1024);
+
+        let capped_cfg = ScandalConfig::default().with_segment_budget_bytes(8 * 1024 * 1024);
+        let capped_budget = capped_cfg
+            .budget_for_task(Some(&task))
+            .unwrap_or_else(|| unreachable!("finite pool should produce budget"));
+        assert_eq!(capped_budget.capacity_bytes(), 8 * 1024 * 1024);
     }
 }
