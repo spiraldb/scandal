@@ -30,8 +30,10 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef};
 use bytes::Bytes;
 use datafusion::common::Result as DFResult;
-use datafusion::datasource::MemTable;
+use datafusion::common::tree_node::Transformed;
+use datafusion::datasource::{MemTable, provider_as_source};
 use datafusion::execution::SessionStateBuilder;
+use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::displayable;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use object_store::memory::InMemory;
@@ -519,6 +521,349 @@ async fn default_rules_aggregate_distinct_groupby_topk_parity_vortex_parquet_mix
         }
     }
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn reuse_filtered_grouped_sum_for_scalar_max() -> DFResult<()> {
+    // Groups 1 and 2 tie at 10. Group 3 has only NULLs after the filter.
+    let batch = RecordBatch::try_from_iter([
+        (
+            "grp",
+            Arc::new(Int32Array::from(vec![1, 2, 3, 1, 2, 3])) as ArrayRef,
+        ),
+        (
+            "amount",
+            Arc::new(Int64Array::from(vec![
+                Some(4),
+                Some(10),
+                None,
+                Some(6),
+                None,
+                Some(90),
+            ])) as ArrayRef,
+        ),
+        (
+            "id",
+            Arc::new(Int64Array::from_iter_values(0..6)) as ArrayRef,
+        ),
+    ])?;
+    let baseline = make_baseline_df_ctx(2);
+    baseline.register_batch("sales", batch.clone())?;
+    let dir = TempDir::new()?;
+    let sql = "WITH totals AS (
+                   SELECT grp, SUM(amount) AS revenue FROM sales WHERE id < 5 GROUP BY grp
+               )
+               SELECT grp, revenue FROM totals
+               WHERE revenue = (SELECT MAX(revenue) FROM totals)";
+    for (name, format, bytes) in [
+        (
+            "sales.parquet",
+            ScandalFormat::Parquet,
+            write_parquet_bytes(&batch, 3),
+        ),
+        (
+            "sales.vortex",
+            ScandalFormat::Vortex,
+            write_vortex_bytes(&make_vortex_writer_session(), &batch, 3),
+        ),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(
+            &path,
+            bytes.map_err(|e| datafusion::error::DataFusionError::External(e.into()))?,
+        )?;
+        let ctx = SessionContext::new_with_state(
+            SessionStateBuilder::new_with_default_features()
+                .with_config(SessionConfig::new().with_target_partitions(2))
+                .with_analyzer_rule(Arc::new(scandal_datafusion::ShareGroupedAggregates))
+                .with_scandal_optimizer_rules()
+                .build(),
+        );
+        let provider =
+            ScandalTableProvider::try_from_local_path(format, &path, ScandalTableConfig::new())
+                .await?;
+        ctx.register_table("sales", Arc::new(provider.clone()))?;
+
+        let plan = physical_plan_string(&ctx, sql).await?;
+        assert_eq!(plan.matches("MaterializedCteExec:").count(), 1, "{plan}");
+        assert_eq!(
+            plan.matches("MaterializedCteScanExec:").count(),
+            2,
+            "{plan}"
+        );
+        // A pushed grouping owns its scan and is itself a leaf.
+        let scan_count =
+            |p: &str| p.matches("ScandalExec:").count() + p.matches("ScandalGroupByExec:").count();
+        assert_eq!(scan_count(&plan), 1, "{plan}");
+        assert_query_parity(&baseline, &ctx, sql, sql, false, name).await?;
+
+        // DataFusion compares table names and projections but ignores the
+        // source. A new binding for one occurrence must prevent reuse.
+        let original = ctx.sql(sql).await?.into_unoptimized_plan();
+        let mut replacement = Some(provider_as_source(Arc::new(provider)));
+        let rebound = original
+            .clone()
+            .transform_down_with_subqueries(|mut node| {
+                if let LogicalPlan::TableScan(scan) = &mut node
+                    && let Some(source) = replacement.take()
+                {
+                    scan.source = source;
+                    return Ok(Transformed::yes(node));
+                }
+                Ok(Transformed::no(node))
+            })?
+            .data;
+        assert_eq!(original, rebound);
+        let physical = ctx.state().create_physical_plan(&rebound).await?;
+        let plan = displayable(physical.as_ref()).indent(true).to_string();
+        assert_eq!(scan_count(&plan), 2, "{plan}");
+
+        // Each reference must evaluate its own random predicate.
+        let volatile = sql.replace("id < 5", "id < 5 AND uuid() < '8'");
+        let plan = physical_plan_string(&ctx, &volatile).await?;
+        assert!(!plan.contains("MaterializedCteExec:"), "{plan}");
+        assert_eq!(scan_count(&plan), 2, "{plan}");
+
+        // The inline optimizer can prune unused outputs. Materializing the
+        // whole CTE would evaluate the unused division by zero.
+        let dead = sql.replace(
+            "AS revenue",
+            "AS revenue, SUM(amount / (id - id)) AS unused",
+        );
+        let plan = physical_plan_string(&ctx, &dead).await?;
+        assert!(!plan.contains("MaterializedCteExec:"), "{plan}");
+        assert_query_parity(&baseline, &ctx, &dead, &dead, false, name).await?;
+    }
+    Ok(())
+}
+
+async fn register_parquet_and_baseline(
+    dir: &TempDir,
+    ctx: &SessionContext,
+    baseline: &SessionContext,
+    name: &str,
+    batch: RecordBatch,
+) -> DFResult<()> {
+    let path = dir.path().join(format!("{name}.parquet"));
+    let bytes = write_parquet_bytes(&batch, 3)
+        .map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
+    std::fs::write(&path, bytes)?;
+    let provider = ScandalTableProvider::try_from_local_path(
+        ScandalFormat::Parquet,
+        &path,
+        ScandalTableConfig::new(),
+    )
+    .await?;
+    ctx.register_table(name, Arc::new(provider))?;
+    baseline.register_batch(name, batch)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn reuse_grouped_sums_preserves_decimal_type_and_join_multiplicity() -> DFResult<()> {
+    let keys = |values: Vec<Option<i64>>| Arc::new(Int64Array::from(values)) as ArrayRef;
+    let dim =
+        RecordBatch::try_from_iter([("k", keys(vec![Some(1), Some(1), Some(2), Some(3), None]))])?;
+    let amounts =
+        Decimal128Array::from(vec![Some(175), None, Some(-25), None, Some(-50), Some(300)])
+            .with_precision_and_scale(15, 2)?;
+    let other = Decimal128Array::from(vec![100; 6]).with_precision_and_scale(15, 2)?;
+    let fact = RecordBatch::try_from_iter([
+        (
+            "k",
+            keys(vec![Some(1), Some(1), Some(1), Some(2), Some(3), None]),
+        ),
+        ("amount", Arc::new(amounts) as ArrayRef),
+        ("other", Arc::new(other) as ArrayRef),
+        (
+            "units",
+            keys(vec![Some(2), Some(3), None, Some(1), Some(2), None]),
+        ),
+    ])?;
+    let baseline = make_baseline_df_ctx(2);
+    let ctx = SessionContext::new_with_state(
+        SessionStateBuilder::new_with_default_features()
+            .with_config(SessionConfig::new().with_target_partitions(2))
+            .with_optimizer_rule(Arc::new(scandal_datafusion::ReuseGroupedSums))
+            .with_scandal_optimizer_rules()
+            .build(),
+    );
+    let dir = TempDir::new()?;
+    register_parquet_and_baseline(&dir, &ctx, &baseline, "fact", fact).await?;
+    baseline.register_batch("dim", dim.clone())?;
+    ctx.register_batch("dim", dim)?;
+
+    let sql = "SELECT d.k, SUM(fact.amount) FROM dim d JOIN fact ON d.k = fact.k
+               WHERE d.k IN (SELECT k FROM fact GROUP BY k HAVING SUM(amount) > 0)
+               GROUP BY d.k";
+    let scans = |plan: &str| {
+        plan.matches("ScandalExec:").count() + plan.matches("ScandalGroupByExec:").count()
+    };
+    let plan = physical_plan_string(&ctx, sql).await?;
+    assert_eq!(scans(&plan), 1, "{plan}");
+    let expected = baseline.sql(sql).await?.collect().await?;
+    let actual = ctx.sql(sql).await?.collect().await?;
+    let rows = batches_to_canonical_rows(&actual, false);
+    assert_eq!(rows, batches_to_canonical_rows(&expected, false));
+    assert_eq!(rows, vec![vec!["1", "3.00"]]);
+    assert_eq!(actual[0].schema(), expected[0].schema());
+
+    let integers = sql
+        .replace("SUM(fact.amount)", "SUM(fact.units) AS total")
+        .replace("HAVING SUM(amount)", "HAVING SUM(units)");
+    let plan = physical_plan_string(&ctx, &integers).await?;
+    assert_eq!(scans(&plan), 1, "{plan}");
+    assert_query_parity(&baseline, &ctx, &integers, &integers, false, "integer sum").await?;
+
+    for different in [
+        sql.replace("FROM fact GROUP", "FROM fact WHERE amount < 0 GROUP"),
+        sql.replace("HAVING SUM(amount)", "HAVING SUM(other)"),
+        sql.replace("SUM(fact.amount)", "SUM(DISTINCT fact.amount)"),
+    ] {
+        let plan = physical_plan_string(&ctx, &different).await?;
+        assert_eq!(scans(&plan), 2, "{plan}");
+        assert_query_parity(&baseline, &ctx, &different, &different, false, "sum").await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn share_existence_checks_preserves_duplicates_and_null_semantics() -> DFResult<()> {
+    let ints = |values: Vec<i64>| Arc::new(Int64Array::from(values)) as ArrayRef;
+    let nullable = |values: &[Option<i64>]| Arc::new(Int64Array::from(values.to_vec())) as ArrayRef;
+    let v = Some(7);
+    let candidates = RecordBatch::try_from_iter([
+        ("k", ints(vec![1, 1, 1, 2, 3, 4, 5, 6, 7])),
+        ("val", nullable(&[v, v, None, v, v, v, v, v, v])),
+    ])?;
+    // Keys 2 and 7 have late rivals on opposite sides of the candidate,
+    // 3 has only the same value, 4 has only NULL, 5 has no matches.
+    // Key 6 has a rival whose lateness is unknown.
+    let high = Some(8);
+    let low = Some(6);
+    let late = Some(2);
+    let rivals = RecordBatch::try_from_iter([
+        ("k", ints(vec![1, 1, 1, 2, 2, 3, 4, 6, 7, 7])),
+        (
+            "val",
+            nullable(&[v, high, None, v, high, v, None, low, v, low]),
+        ),
+        ("start_date", ints(vec![1; 10])),
+        (
+            "end_date",
+            nullable(&[
+                late,
+                Some(1),
+                late,
+                late,
+                late,
+                Some(1),
+                late,
+                None,
+                late,
+                late,
+            ]),
+        ),
+    ])?;
+    let baseline = make_baseline_df_ctx(2);
+    let ctx = SessionContext::new_with_state(
+        SessionStateBuilder::new_with_default_features()
+            .with_config(SessionConfig::new().with_target_partitions(2))
+            .with_optimizer_rule(Arc::new(scandal_datafusion::ShareExistenceChecks))
+            .with_scandal_optimizer_rules()
+            .build(),
+    );
+    let dir = TempDir::new()?;
+    register_parquet_and_baseline(&dir, &ctx, &baseline, "c", candidates).await?;
+    register_parquet_and_baseline(&dir, &ctx, &baseline, "r", rivals).await?;
+    let sql = "SELECT c.k FROM c
+               WHERE EXISTS (SELECT 1 FROM r a WHERE a.k = c.k AND a.val <> c.val)
+               AND NOT EXISTS (SELECT 1 FROM r b WHERE b.k = c.k AND b.val <> c.val
+                               AND b.end_date > b.start_date)";
+    let scans = |plan: &str| {
+        plan.matches("ScandalExec:").count() + plan.matches("ScandalGroupByExec:").count()
+    };
+    let plan = physical_plan_string(&ctx, sql).await?;
+    assert_eq!(scans(&plan), 2, "{plan}");
+    let expected = baseline.sql(sql).await?.collect().await?;
+    let actual = ctx.sql(sql).await?.collect().await?;
+    let rows = batches_to_canonical_rows(&actual, false);
+    assert_eq!(rows, batches_to_canonical_rows(&expected, false));
+    assert_eq!(rows, vec![vec!["1"], vec!["1"], vec!["6"]]);
+
+    for different in [
+        sql.replace("a.k = c.k", "a.k = c.k AND a.end_date > 1"),
+        sql.replace("b.k = c.k", "b.k = c.val"),
+    ] {
+        let plan = physical_plan_string(&ctx, &different).await?;
+        assert_eq!(scans(&plan), 3, "{plan}");
+        assert_query_parity(&baseline, &ctx, &different, &different, false, "exists").await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn share_filtered_correlated_avg_preserves_dimension_duplicates() -> DFResult<()> {
+    let ints = |values: &[i64]| Arc::new(Int64Array::from(values.to_vec())) as ArrayRef;
+    let facts = RecordBatch::try_from_iter([
+        ("item", ints(&[1, 1, 2, 2, 3, 3])),
+        (
+            "qty",
+            Arc::new(
+                Decimal128Array::from(vec![100, 1900, 300, 3700, 100, 9900])
+                    .with_precision_and_scale(15, 2)?,
+            ) as ArrayRef,
+        ),
+        ("price", ints(&[11, 20, 17, 40, 50, 60])),
+    ])?;
+    let parts =
+        RecordBatch::try_from_iter([("id", ints(&[1, 1, 2, 3])), ("brand", ints(&[7, 7, 7, 8]))])?;
+    let baseline = make_baseline_df_ctx(2);
+    let ctx = SessionContext::new_with_state(
+        SessionStateBuilder::new_with_default_features()
+            .with_config(SessionConfig::new().with_target_partitions(2))
+            .with_optimizer_rule(Arc::new(scandal_datafusion::ShareFilteredAggregates))
+            .with_scandal_optimizer_rules()
+            .build(),
+    );
+    let dir = TempDir::new()?;
+    for (name, batch) in [("other", facts.clone()), ("facts", facts), ("parts", parts)] {
+        register_parquet_and_baseline(&dir, &ctx, &baseline, name, batch).await?;
+    }
+    let sql = "SELECT SUM(price) FROM facts JOIN parts ON item = id
+               WHERE brand = 7 AND qty < (
+                   SELECT 0.2 * AVG(qty) FROM facts WHERE item = parts.id
+               )";
+    let plan = physical_plan_string(&ctx, sql).await?;
+    assert_eq!(plan.matches("MaterializedCteExec:").count(), 1, "{plan}");
+    assert_eq!(
+        plan.matches("MaterializedCteScanExec:").count(),
+        2,
+        "{plan}"
+    );
+    let expected = baseline.sql(sql).await?.collect().await?;
+    let actual = ctx.sql(sql).await?.collect().await?;
+    let rows = batches_to_canonical_rows(&actual, false);
+    assert_eq!(rows, batches_to_canonical_rows(&expected, false));
+    assert_eq!(rows, vec![vec!["39"]]); // 2 * 11 + 17
+
+    for different in [
+        sql.replace("item = parts.id", "item = parts.id AND qty < 30"),
+        sql.replace("FROM facts WHERE", "FROM other WHERE"),
+    ] {
+        let plan = physical_plan_string(&ctx, &different).await?;
+        assert!(!plan.contains("MaterializedCteExec:"), "{plan}");
+        assert_query_parity(
+            &baseline,
+            &ctx,
+            &different,
+            &different,
+            false,
+            "separate avg",
+        )
+        .await?;
+    }
     Ok(())
 }
 
