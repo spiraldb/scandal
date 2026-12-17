@@ -10,7 +10,7 @@ python3 benchmarks/bench.py export > /tmp/scandal-results.json
 python3 benchmarks/bench.py render
 ```
 
-[Published runs](published.json) selects one run per suite. [Archive](archive.json) locates the original samples and identifies the historical revisions. New captures live under `docs/measurements/<name>/<suite>/` after publication. The raw files and their manifest are authoritative. Existing studies keep their original measurements.
+The public site shows one ScanDAL result per workload and configuration, paired with the corresponding native reader. Use the latest validated run for each suite in [published.json](published.json). Keep comparisons between ScanDAL revisions in local `compare` output or PR review. [Archive](archive.json) locates the original samples and identifies the historical revisions. New captures live under `docs/measurements/<name>/<suite>/` after publication. The raw files and their manifest are authoritative. Existing studies keep their original measurements.
 
 `render` recomputes [the report](../docs/results.md) and [website data](../docs/results.js) and replaces the marked sections in the [README](../README.md), [benchmark notes](../docs/BENCHMARKS.md) and [taxi example](../docs/docs.html). Open [the interactive page](../docs/benchmarks.html) directly in a browser. The generated script works over file URLs. CI runs the offline tests and checks for stale output without timing queries.
 

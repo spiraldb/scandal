@@ -2,14 +2,12 @@
 (() => {
   "use strict";
   const root = document.querySelector("#core-sweep .core-view");
-  const host = root.querySelector('[name="host"]');
   const format = root.querySelector('[name="format"]');
   const query = root.querySelector('[name="query"]');
   const inspect = root.querySelector('[name="cores"]');
   const buttons = root.querySelectorAll("button");
   const chart = root.querySelector("svg");
   const body = root.querySelector("tbody");
-  const note = root.querySelector("#core-note");
   const left = 56, right = 18, top = 28, bottom = 50;
   let metric = "speed";
   let cores, lines;
@@ -38,7 +36,7 @@
     const x = n => left + (width - left - right) * (n - 1) / (cores.at(-1) - 1);
     const y = v => height - bottom - (height - bottom - top) * v / (4 * step);
     const label = speed ? "Speedup vs. 1 core" : query.value === "SF10" ? "Sum of medians (ms)" : "Median time (ms)";
-    chart.setAttribute("aria-label", [host.selectedOptions[0].text, format.selectedOptions[0].text,
+    chart.setAttribute("aria-label", ["DuckDB", format.selectedOptions[0].text,
       query.selectedOptions[0].text, label, "by physical core count"].join(", "));
     chart.innerHTML = `
       <text x="0" y="13">${label}</text>
@@ -61,35 +59,21 @@
   }
 
   function refresh() {
-    const duck = host.value === "duck";
-    const data = window.scanCoreScaling[host.value + "-" + format.value];
-    for (const option of query.options) option.disabled = !data[option.value];
-    if (!data[query.value]) query.value = "CB-Q2";
-    const panel = data[query.value];
+    const panel = window.scanCoreScaling["duck-" + format.value][query.value];
     cores = panel.cores;
     const selected = Number(inspect.value);
     inspect.replaceChildren(...cores.map(n => new Option(n + (n === 1 ? " core" : " cores"), n)));
     inspect.value = cores.includes(selected) ? selected : cores.at(-1);
-    const names = {
-      combined: "ScanDAL · combined",
-      bcf54763: duck ? "ScanDAL · original" : "ScanDAL",
-      native: format.value === "pq" ? "Native Parquet" : "Vortex v1",
-    };
-    lines = Object.keys(names).filter(key => panel[key]).map(key => {
-      const times = panel[key];
-      return { id: key === "bcf54763" && duck ? "original" : key === "native" ? "native" : "scan",
-        name: names[key], times, gains: times.map(ms => times[0] / ms) };
-    });
+    lines = [
+      { id: "scan", name: "ScanDAL", times: panel.scandal },
+      { id: "native", name: format.value === "pq" ? "Native Parquet" : "Vortex v1", times: panel.native },
+    ].map(line => ({ ...line, gains: line.times.map(ms => line.times[0] / ms) }));
     body.innerHTML = lines.map(line => `<tr class="core-${line.id}">
       <th scope="row"><span class="core-key"></span>${line.name}</th><td></td><td></td></tr>`).join("");
-    note.textContent = duck
-      ? "Combined includes #329 and #330. Original uses bcf54763." +
-        (query.value === "CB-Q23" ? " Q23 shows the four core counts measured in both runs." : "")
-      : "DataFusion was measured only on the original revision, bcf54763.";
     draw();
   }
 
-  host.onchange = format.onchange = query.onchange = refresh;
+  format.onchange = query.onchange = refresh;
   inspect.onchange = () => selectPoint(inspect.selectedIndex);
   for (const button of buttons) button.onclick = () => {
     metric = button.value;
