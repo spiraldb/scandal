@@ -19,6 +19,12 @@
 //! - `--query Q1,Q6,CB-Q2` selects SQL labels. CB-SUM and CB-AVG isolate the two measures in CB-Q2.
 //! - `--query CB-FP` exercises parallel reduction with a fractional Float64 sum.
 //! - `--store <nvme|s3|all>` (default `all`). The s3 model uses 30 ms, 100 MiB/s and a 3 MiB burst.
+//! - On Linux with `--first-batch --store nvme`, `--track-disk` reports `disk_read_bytes`
+//!   from /proc/self/io for the full query, including process-wide readahead and background I/O.
+//!   `--evict-files` implies tracking and requests best-effort page cache eviction before
+//!   each fresh and warm sample, outside the timer, for the suite's current format only.
+//!   Use isolated copies. Eviction affects other processes sharing those files and does
+//!   not clear engine caches or guarantee cold reads.
 //! - With `--first-batch --store s3`, vary the shared link with `--s3-ttfb-ms N` and
 //!   `--s3-mib-s N`. The engines retain their normal planning hints. `--track-ranges`
 //!   measures distinct bytes per sample. `--scandal-max-gap-bytes N` caps Scandal's
@@ -31,7 +37,7 @@
 //! - `--cached-head` removes modeled HEAD latency in the first-batch simulator
 //! - `--first-batch` runs a separate latency benchmark. Each query starts with a fresh engine
 //!   after table registration. Its first run doubles as warmup for `--iters` warm runs. File
-//!   system caches are retained. Plan completion, first nonempty SQL output batch (`NA` for
+//!   system caches are retained by default. Plan completion, first nonempty SQL output batch (`NA` for
 //!   empty results), and end of stream are all timed from SQL submission. Blocking operators
 //!   can defer the first batch until the entire scan finishes.
 //!   For the four base engines use
@@ -41,6 +47,9 @@
 //!
 //! Set `SCANDAL_BENCH_PHASES=1` to print each timed iteration's plan and execute time, and the
 //! last iteration's rows per partition and physical plan with operator metrics.
+
+#[path = "datafusion_tpch_clickbench/disk.rs"]
+mod disk;
 
 use std::fmt;
 use std::ops::Range;
@@ -104,6 +113,8 @@ struct CliArgs {
     first_batch: bool,
     link: ObjectLatencyProfile,
     track_ranges: bool,
+    track_disk: bool,
+    evict_files: bool,
     scandal_max_gap_bytes: Option<u64>,
     cached_head: bool,
     time_registration: bool,
@@ -134,6 +145,8 @@ impl CliArgs {
         let mut first_batch = false;
         let mut link = ObjectLatencyProfile::object_store();
         let mut track_ranges = false;
+        let mut track_disk = false;
+        let mut evict_files = false;
         let mut scandal_max_gap_bytes = None;
         let mut custom_link = false;
         let mut cached_head = false;
@@ -217,6 +230,11 @@ impl CliArgs {
                     }
                     i += 2;
                 }
+                "--track-disk" | "--evict-files" => {
+                    track_disk = true;
+                    evict_files |= raw[i] == "--evict-files";
+                    i += 1;
+                }
                 "--track-ranges" => {
                     track_ranges = true;
                     i += 1;
@@ -259,6 +277,14 @@ impl CliArgs {
             }
         }
 
+        if track_disk
+            && (!cfg!(target_os = "linux")
+                || !first_batch
+                || store_mode != StoreFilter::Nvme
+                || cached_head)
+        {
+            return Err("--track-disk and --evict-files require Linux --first-batch --store nvme without --cached-head".into());
+        }
         if (custom_link || track_ranges || scandal_max_gap_bytes.is_some())
             && (!first_batch || store_mode != StoreFilter::S3)
         {
@@ -285,6 +311,8 @@ impl CliArgs {
             first_batch,
             link,
             track_ranges,
+            track_disk,
+            evict_files,
             scandal_max_gap_bytes,
             cached_head,
             time_registration,
@@ -313,6 +341,7 @@ enum StorageBackend {
 impl StorageBackend {
     fn label(self, args: &CliArgs) -> String {
         let mut label = match self {
+            Self::Nvme if args.evict_files => "NVMe_evict".to_owned(),
             Self::Nvme => "NVMe".to_owned(),
             Self::S3 if args.link == ObjectLatencyProfile::object_store() => "s3_30ms".to_owned(),
             Self::S3 => format!(
@@ -894,7 +923,7 @@ async fn run_suite(
                 let eng =
                     build_engine_context(variant, backend, tables, abs_cache_dir, &session, args)
                         .await?;
-                eng.measure_first_batch(q, backend, args, &mut baseline)
+                eng.measure_first_batch(q, backend, args, tables, &mut baseline)
                     .await?;
             }
         }
@@ -1333,14 +1362,17 @@ impl EngineContext {
         query: &SqlQuerySpec,
         backend: StorageBackend,
         args: &CliArgs,
+        tables: &[TableFiles],
         baseline: &mut Option<RecordBatch>,
     ) -> BenchResult {
         let engine = self.variant.label();
+        let disk = disk::DiskTracker::new(args, self.variant, tables)?;
         for iteration in 0..=args.iters {
             if let Some(s3) = &self.throttled_s3 {
                 s3.reset_steady_state(args.cached_head);
             }
 
+            let before = disk.before_query()?;
             let start = Instant::now();
             let df = self.ctx.sql(query.sql).await?;
             let plan = df.create_physical_plan().await?;
@@ -1356,6 +1388,7 @@ impl EngineContext {
                 batches.push(batch);
             }
             let final_ms = start.elapsed().as_secs_f64() * 1_000.0;
+            let disk_metrics = disk.after_query(before)?;
 
             let io = self.throttled_s3.as_ref().map(|s3| s3.metrics());
             if iteration == args.iters && std::env::var_os("SCANDAL_BENCH_PHASES").is_some() {
@@ -1407,7 +1440,7 @@ impl EngineContext {
                 };
             println!(
                 "latency store={} query={} engine={engine} state={state} iter={iteration} \
-                 plan_ms={plan_ms:.3} first_ms={first_ms} final_ms={final_ms:.3} rows={rows}{physical}{metrics}",
+                 plan_ms={plan_ms:.3} first_ms={first_ms} final_ms={final_ms:.3} rows={rows}{physical}{disk_metrics}{metrics}",
                 backend.label(args),
                 query.id,
             );

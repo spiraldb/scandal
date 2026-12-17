@@ -49,6 +49,9 @@ vortex-layout = { workspace = true }
 vortex-scan = { workspace = true }
 vortex-session = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [[bench]]
 name = "standalone_vs_native"
 harness = false

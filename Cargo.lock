@@ -4018,6 +4018,7 @@ dependencies = [
  "parquet",
  "roaring",
  "rustc-hash",
+ "rustix",
  "scandal",
  "scandal-datafusion",
  "scandal-iceberg",

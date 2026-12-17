@@ -233,6 +233,33 @@ cargo bench -p scandal-bench --bench datafusion_tpch_clickbench -- \
 - Compare GET count and peak concurrency alongside first and final latency.
   A lower byte count can lose when requests have to wait on each other.
 
+## Separating Linux page cache hits from storage reads
+
+Use the same query and partition count for both runs. First record storage
+reads with normal caching.
+
+```bash
+cargo bench -p scandal-bench --bench datafusion_tpch_clickbench -- \
+  --first-batch --store nvme --sf 10 --query Q6,Q14,Q18 --iters 3 \
+  --engine df-parquet,vortex-datafusion,scandal-df-pq,scandal-df-vx \
+  --df-pushdown-filters true --partitions 8 --track-disk
+```
+
+Repeat on an **isolated copy** with `--evict-files` in place of `--track-disk`.
+These runs carry the label `NVMe_evict`. The runner syncs the input files once
+before the first sample of each series. Before each timed iteration it asks
+Linux to discard cached pages
+for the current suite and file format with `POSIX_FADV_DONTNEED`. This affects
+other processes using those files. Dirty, mapped or concurrently accessed
+pages may remain resident. A warm session keeps its engine state and may
+still benefit from repeated reads within the query.
+
+Both options report `disk_read_bytes`, the change in the process-wide
+`read_bytes` counter from `/proc/self/io` during SQL execution, including
+planning, readahead and other activity in the process. Compare it with first
+and final latency. A small delta can indicate cache reuse. A large one can
+include pages the query never requested. Neither option enables direct I/O.
+
 ## Reproducing These Benchmarks
 
 Run the examples from the repository root. The simulated object-store examples use a 30 ms first-byte delay. The tables above report local measurements.
