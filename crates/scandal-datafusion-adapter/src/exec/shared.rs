@@ -246,6 +246,7 @@ impl ActiveScan {
         let next = ScandalExecTelemetry {
             scan: self.scan().telemetry(),
             pump: self.state.io.metrics(),
+            io_scheduler: self.state.io.scheduler().metrics(),
         };
         self.metrics.record(&previous, &next);
         *previous = next.clone();
@@ -400,13 +401,47 @@ mod tests {
         metrics.record(&prev, &next);
 
         let cloned = set.clone_inner();
-        assert_eq!(cloned.sum_by_name("logical_bytes_requested"), Some(2048));
-        assert_eq!(cloned.sum_by_name("physical_bytes_read"), Some(3072));
-        assert_eq!(cloned.sum_by_name("coalesced_waste_bytes"), Some(1024));
-        assert_eq!(cloned.sum_by_name("physical_read_count"), Some(3));
-        assert_eq!(cloned.sum_by_name("kv_cache_hits"), Some(4));
-        assert_eq!(cloned.sum_by_name("kv_cache_misses"), Some(1));
-        assert_eq!(cloned.sum_by_name("rows_scanned"), Some(5000));
-        assert_eq!(cloned.sum_by_name("rows_pruned_deletes"), Some(100));
+        assert_eq!(
+            cloned
+                .sum_by_name("logical_bytes_requested")
+                .map(|v| v.as_usize()),
+            Some(2048)
+        );
+        assert_eq!(
+            cloned
+                .sum_by_name("physical_bytes_read")
+                .map(|v| v.as_usize()),
+            Some(3072)
+        );
+        assert_eq!(
+            cloned
+                .sum_by_name("coalesced_waste_bytes")
+                .map(|v| v.as_usize()),
+            Some(1024)
+        );
+        assert_eq!(
+            cloned
+                .sum_by_name("physical_read_count")
+                .map(|v| v.as_usize()),
+            Some(3)
+        );
+        assert_eq!(
+            cloned.sum_by_name("kv_cache_hits").map(|v| v.as_usize()),
+            Some(4)
+        );
+        assert_eq!(
+            cloned.sum_by_name("kv_cache_misses").map(|v| v.as_usize()),
+            Some(1)
+        );
+        assert_eq!(
+            cloned.sum_by_name("rows_scanned").map(|v| v.as_usize()),
+            Some(5000)
+        );
+        assert_eq!(
+            cloned
+                .sum_by_name("rows_pruned_deletes")
+                .map(|v| v.as_usize()),
+            Some(100)
+        );
     }
 }
