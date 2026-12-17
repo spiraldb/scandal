@@ -3,7 +3,7 @@ use std::error::Error;
 use apache_avro::types::Value;
 use serde_json::json;
 
-use super::{DecodedManifest, ResolvedSnapshot};
+use super::{DecodedManifest, ResolvedSnapshot, same_value};
 use crate::metadata::manifest::Entry;
 use crate::metadata::{SnapshotSelector, TableMetadata};
 
@@ -86,4 +86,22 @@ fn deletion_vectors_match_transform_ids_and_logical_partition_values() -> Result
         assert!(resolve(&data, &deletes).is_err());
     }
     Ok(())
+}
+
+#[test]
+fn partition_promotions_are_symmetric_and_never_narrow() {
+    for (narrow, wide, equal) in [
+        (Value::Int(i32::MIN), Value::Long(i64::from(i32::MIN)), true),
+        (Value::Int(-1), Value::Long(i64::from(u32::MAX)), false),
+        (Value::Float(0.1), Value::Double(f64::from(0.1_f32)), true),
+        (Value::Float(0.1), Value::Double(0.1), false),
+        (Value::Float(f32::NAN), Value::Double(-f64::NAN), true),
+        (Value::Float(-0.0), Value::Double(-0.0), true),
+        (Value::Float(-0.0), Value::Double(0.0), false),
+        (Value::Int(1), Value::Double(1.0), false),
+    ] {
+        let wrapped = Value::Union(1, Box::new(narrow));
+        assert_eq!(same_value(&wrapped, &wide), equal);
+        assert_eq!(same_value(&wide, &wrapped), equal);
+    }
 }
