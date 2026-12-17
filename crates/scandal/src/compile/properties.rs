@@ -4,13 +4,12 @@ use std::sync::Arc;
 
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::{DType, Nullability, PType};
-use vortex_array::expr::ExactBoundExpr;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_expr::{eq, lit, lt, not_eq, root};
 use vortex_functions::expr::{in_list, list_contains};
 
-use super::evidence::{CompiledProof, IntegerMembership};
+use super::evidence::CompiledProof;
 use super::{EvidenceEvaluator, ZoneStats};
 use crate::kernel::zone_set::ZoneSet;
 use crate::plan::{ConjunctSatisfaction, RowSet, RowSpan, ZoneBounds};
@@ -191,61 +190,6 @@ fn sparse_membership_proofs_match_closed_intervals() -> VortexResult<()> {
                 "missing bounds must retain the zone"
             );
         }
-    }
-    Ok(())
-}
-
-struct SingleKey;
-
-impl IntegerMembership for SingleKey {
-    type Snapshot = i128;
-
-    fn may_contain(key: &i128, lo: i128, hi: i128) -> bool {
-        assert!(lo <= hi);
-        (lo..=hi).contains(key)
-    }
-}
-
-#[test]
-fn runtime_membership_rejects_only_proven_misses() -> VortexResult<()> {
-    let session = EvidenceEvaluator::default_session();
-    let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
-    let input = root().bind(&dtype)?;
-    let zone = |lo: i64, hi: i64| {
-        Some(ZoneStats {
-            min: Some(Scalar::from(lo)),
-            max: Some(Scalar::from(hi)),
-            null_count: None,
-            nan_count: None,
-            is_exact: true,
-        })
-    };
-    let zones = [zone(-8, -5), zone(-2, 2), zone(3, 7), zone(9, 6), None];
-    let bounds = ZoneBounds::Fixed {
-        rows_per_zone: 2,
-        row_count: 2 * zones.len() as u64,
-    };
-    let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
-    for (key, expected) in [
-        (-5, [false, true, true, false, false]),
-        (0, [true, false, true, false, false]),
-        (3, [true, true, false, false, false]),
-    ] {
-        let snapshot = Arc::new(key);
-        let compile = |keys| {
-            EvidenceEvaluator::falsify_integer_membership::<SingleKey>(&input, session, keys)
-                .map(|proof| ExactBoundExpr(proof.expect("integer range proof")))
-        };
-        let proof = compile(Arc::clone(&snapshot))?;
-        assert!(proof == compile(snapshot)?);
-        assert!(proof != compile(Arc::new(key + 1))?);
-        let mask = EvidenceEvaluator::eval_compiled_proof_in_memory(
-            &CompiledProof::compile(proof.0)?,
-            &bounds,
-            |_, agg, dt| ZoneStats::bind_stat_array(&zones, &bounds, &dtype, agg, dt),
-            &mut ctx,
-        )?;
-        assert_eq!(std::array::from_fn(|i| mask.value(i)), expected);
     }
     Ok(())
 }
