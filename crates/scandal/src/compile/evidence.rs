@@ -2,6 +2,7 @@
 
 mod batch;
 mod facts;
+mod membership;
 mod resident;
 pub use resident::ResidentProof;
 
@@ -369,7 +370,7 @@ impl EvidenceEvaluator {
         &PRUNE_SESSION
     }
 
-    /// Install IEEE float falsification and prefix LIKE proofs once per session.
+    /// Install float, prefix LIKE and integer membership proofs once per session.
     /// Vortex provides equality and inequality satisfaction, including null and NaN guards.
     pub fn register_rules(session: &VortexSession) {
         use vortex_session::SessionExt;
@@ -378,6 +379,7 @@ impl EvidenceEvaluator {
             let stats = session.stats();
             stats.register_rewrite(Ieee754FloatFalsifyRule);
             stats.register_rewrite(LikePrefixSatisfyRule);
+            membership::register(session);
         });
     }
 

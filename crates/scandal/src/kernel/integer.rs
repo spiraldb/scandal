@@ -34,3 +34,12 @@ pub(crate) fn reduce<T: Copy, S: Copy + Default>(
         }
     }
 }
+
+/// A sorted integer set misses a closed interval if its first possible
+/// match is beyond the upper bound. Inverted statistics prove nothing.
+pub(crate) fn misses_interval(keys: &[i128], min: i128, max: i128) -> bool {
+    min <= max
+        && keys
+            .get(keys.partition_point(|&key| key < min))
+            .is_none_or(|&key| key > max)
+}

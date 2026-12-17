@@ -6,10 +6,13 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use datafusion::common::JoinType;
-use datafusion::physical_expr::expressions::{col, lit};
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, col, lit};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
-use datafusion::physical_plan::joins::{HashJoinExecBuilder, PartitionMode};
+use datafusion::physical_plan::joins::{
+    HashJoinExec, HashJoinExecBuilder, HashTableLookupExpr, PartitionMode,
+};
 use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::prelude::SessionConfig;
 use scandal_datafusion::{ScandalExec, ScandalFormat, ScandalTableConfig, ScandalTableProvider};
@@ -116,5 +119,71 @@ async fn run_case(distinct_keys: usize) -> Result<(), Box<dyn Error>> {
             }
         }
     }
+    Ok(())
+}
+
+fn has_pruning_bitmap(expr: &dyn PhysicalExpr) -> bool {
+    expr.downcast_ref::<HashTableLookupExpr>()
+        .is_some_and(|lookup| lookup.pruning_bitmap().is_some())
+        || expr
+            .children()
+            .into_iter()
+            .any(|child| has_pruning_bitmap(child.as_ref()))
+}
+
+#[tokio::test]
+async fn sparse_hash_lookup_prunes_interior_row_groups() -> Result<(), Box<dyn Error>> {
+    const GROUP_ROWS: usize = 1024;
+    const GROUPS: usize = 32;
+    let mut config = SessionConfig::new().with_target_partitions(1);
+    config
+        .options_mut()
+        .optimizer
+        .hash_join_inlist_pushdown_max_distinct_values = 0;
+    let ctx = configured_ctx(config);
+    let dir = TempDir::new()?;
+    let path = dir.path().join("sorted.parquet");
+    let end = i64::try_from(GROUP_ROWS * GROUPS)?;
+    let batch = |keys: Int64Array| RecordBatch::try_from_iter([("k", Arc::new(keys) as ArrayRef)]);
+    let probe = batch(Int64Array::from_iter_values(0..end))?;
+    // No Parquet Bloom filters. The build bounds span every probe row group.
+    fs::write(&path, write_parquet_bytes(&probe, GROUP_ROWS, &[])?)?;
+    let provider = ScandalTableProvider::try_from_local_path(
+        ScandalFormat::Parquet,
+        &path,
+        ScandalTableConfig::new().with_target_morsel_rows(GROUP_ROWS as u64),
+    )
+    .await?;
+    ctx.register_table("probe", Arc::new(provider))?;
+    let keys = vec![0, 1, end - 2, end - 1];
+    ctx.register_batch("needles", batch(Int64Array::from(keys.clone()))?)?;
+    let plan = ctx
+        .sql("SELECT p.k FROM needles n JOIN probe p ON n.k = p.k ORDER BY p.k")
+        .await?
+        .create_physical_plan()
+        .await?;
+    let joins = collect_nodes_of_type::<HashJoinExec>(&plan);
+    let scans = collect_nodes_of_type::<ScandalExec>(&plan);
+    assert_eq!(joins.len(), 1);
+    assert_eq!(scans.len(), 1);
+    assert!(!scans[0].dynamic_filters().is_empty());
+    assert!(scans[0].runtime_bloom().is_none());
+
+    let rows = collect(plan, ctx.task_ctx()).await?;
+    let expected: Vec<_> = keys.iter().map(ToString::to_string).collect();
+    assert_eq!(format_batches_canonical(&rows)?, expected);
+    let filter = joins[0]
+        .dynamic_expressions_produced()
+        .pop()
+        .ok_or("no join filter")?;
+    let dynamic = filter
+        .downcast_ref::<DynamicFilterPhysicalExpr>()
+        .ok_or("expected dynamic filter")?;
+    assert!(has_pruning_bitmap(dynamic.current()?.as_ref()));
+    let pruned = scans[0].telemetry().scan.dynamic_zones_pruned;
+    assert!(
+        pruned >= (GROUPS - 2) as u64,
+        "pruned only {pruned} interior zones"
+    );
     Ok(())
 }

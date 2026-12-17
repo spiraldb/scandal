@@ -1,10 +1,13 @@
 //! Compare zone proofs and the residual filter with scalar WHERE semantics.
 
+use std::sync::Arc;
+
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_expr::{eq, lit, lt, not_eq, root};
+use vortex_functions::expr::{in_list, list_contains};
 
 use super::evidence::CompiledProof;
 use super::{EvidenceEvaluator, ZoneStats};
@@ -126,5 +129,67 @@ fn nullable_proofs_and_sibling_residuals_agree_with_scalar_rows() -> VortexResul
         }
     }
     assert_eq!(hits, [[true; 3]; 3]);
+    Ok(())
+}
+
+#[test]
+fn sparse_membership_proofs_match_closed_intervals() -> VortexResult<()> {
+    // Exercise the interval endpoints, gaps, duplicates and unknown statistics
+    // in one batch. The two lists have identical extrema but different interiors.
+    let dtype = DType::Primitive(PType::U64, Nullability::Nullable);
+    let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+    let mut intervals = (0..64_u64)
+        .flat_map(|lo| (lo..=lo + 4).map(move |hi| (lo, hi)))
+        .collect::<Vec<_>>();
+    intervals.extend([(u64::MAX - 1, u64::MAX - 1), (u64::MAX, u64::MAX)]);
+    let mut zones = intervals
+        .iter()
+        .map(|&(lo, hi)| {
+            Some(ZoneStats {
+                min: Some(Scalar::from(lo)),
+                max: Some(Scalar::from(hi)),
+                null_count: None,
+                nan_count: None,
+                is_exact: false,
+            })
+        })
+        .collect::<Vec<_>>();
+    zones.push(None);
+    let bounds = ZoneBounds::Fixed {
+        rows_per_zone: 2,
+        row_count: 2 * zones.len() as u64,
+    };
+    for offset in [0, 1] {
+        let mut values = vec![u64::MAX, 0, 0];
+        values.extend((1..32).rev().map(|i| 4 * i + offset));
+        let list = Scalar::list(
+            Arc::new(DType::Primitive(PType::U64, Nullability::NonNullable)),
+            values.iter().copied().map(Scalar::from).collect(),
+            Nullability::NonNullable,
+        );
+        for expr in [
+            in_list(root(), lit(list.clone())),
+            list_contains(lit(list), root()),
+        ] {
+            let pred = expr.bind(&dtype)?;
+            let proof = CompiledProof::compile(
+                EvidenceEvaluator::compile_falsify(&pred).expect("integer membership proof"),
+            )?;
+            let mask = EvidenceEvaluator::eval_compiled_proof_in_memory(
+                &proof,
+                &bounds,
+                |_, agg, dt| ZoneStats::bind_stat_array(&zones, &bounds, &dtype, agg, dt),
+                &mut ctx,
+            )?;
+            for (i, &(lo, hi)) in intervals.iter().enumerate() {
+                let miss = !values.iter().any(|key| (lo..=hi).contains(key));
+                assert_eq!(mask.value(i), miss, "bounds {lo}..={hi}, offset {offset}");
+            }
+            assert!(
+                !mask.value(intervals.len()),
+                "missing bounds must retain the zone"
+            );
+        }
+    }
     Ok(())
 }

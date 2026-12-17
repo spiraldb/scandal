@@ -1,6 +1,8 @@
 //! DataFusion 56 logical `Expr`, physical `PhysicalExpr`, and runtime `DynamicFilterPhysicalExpr`
 //! translation into Vortex expressions and dynamic expression sources.
 
+pub(crate) mod hash_lookup;
+
 use std::any::Any;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -26,6 +28,7 @@ use datafusion::physical_expr::{
 use datafusion::physical_expr_common::physical_expr::{
     is_volatile, snapshot_generation, snapshot_physical_expr,
 };
+use datafusion::physical_plan::joins::HashTableLookupExpr;
 use scandal::plan::FieldOrdinal;
 
 use crate::convert::ExpressionConverter;
@@ -1092,6 +1095,8 @@ struct PhysicalExprOptions {
     eval_schema: SchemaRef,
     field: FieldRef,
     dtype: DType,
+    /// Only a positive dynamic join filter may discard hash collisions.
+    dynamic_hash_lookup: bool,
     /// Original `PhysicalExpr` retained alive for ABA-safe `Arc::ptr_eq` / `Hash` identity.
     orig_expr: Arc<dyn PhysicalExpr>,
     input_proj_indices: Arc<[usize]>,
@@ -1115,6 +1120,7 @@ impl fmt::Display for PhysicalExprOptions {
 impl PartialEq for PhysicalExprOptions {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.orig_expr, &other.orig_expr)
+            && self.dynamic_hash_lookup == other.dynamic_hash_lookup
             && self.input_proj_indices == other.input_proj_indices
             && self.eval_schema == other.eval_schema
             && self.field == other.field
@@ -1128,6 +1134,7 @@ impl Hash for PhysicalExprOptions {
     fn hash<H: Hasher>(&self, state: &mut H) {
         (Arc::as_ptr(&self.orig_expr) as *const () as usize).hash(state);
         self.input_proj_indices.hash(state);
+        self.dynamic_hash_lookup.hash(state);
     }
 }
 
@@ -1156,6 +1163,7 @@ fn physical_expr_options(
         .ok()?;
     valid.then(|| PhysicalExprOptions {
         expr: remapped.data,
+        dynamic_hash_lookup: false,
         eval_schema: Arc::clone(eval_schema),
         field,
         dtype,
@@ -1263,13 +1271,14 @@ impl ScandalDynamicFilterSource {
                 root(),
             ));
         }
-        let options = physical_expr_options(
+        let mut options = physical_expr_options(
             conj,
             &Arc::new(Schema::new(fields)),
             &indices.into(),
             Arc::new(Field::new("predicate", DataType::Boolean, true)),
             DType::Bool(Nullability::Nullable),
         )?;
+        options.dynamic_hash_lookup = expr_any(conj).is::<HashTableLookupExpr>();
         Some(DataFusionExprFn.new_expr(options, inputs))
     }
 }
@@ -1346,6 +1355,14 @@ impl DynamicExpressionSource for ScandalDynamicFilterSource {
                     ScalarValue::Boolean(Some(false) | None) => return lit(false).bind(scope),
                     _ => {}
                 }
+            }
+            // Preserve join-filter provenance before the generic converter
+            // wraps this as an ordinary required DataFusion expression.
+            if expr_any(conj).is::<HashTableLookupExpr>()
+                && let Some(predicate) = self.opaque_predicate(conj)
+            {
+                parts.push(predicate);
+                continue;
             }
             let translated = table_dtype.as_ref().and_then(|dtype| {
                 let remapped =
