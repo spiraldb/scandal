@@ -1,6 +1,5 @@
 //! `ThrottledObjectStore`: real-time TTFB + token-bucket bandwidth cap over `Arc<dyn ObjectStore>`.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -15,6 +14,7 @@ use object_store::{
     ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
 };
 use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 use scandal::kernel::ObjectLatencyProfile;
 
 /// Snapshot of `ThrottledObjectStore` metrics.
@@ -68,7 +68,7 @@ struct Transfers {
     bucket: TokenBucket,
     gets: u64,
     bytes: u64,
-    ranges: Option<HashMap<Path, Vec<Range<u64>>>>,
+    ranges: Option<FxHashMap<Path, Vec<Range<u64>>>>,
 }
 
 impl Transfers {
@@ -174,7 +174,7 @@ impl ThrottledObjectStore {
     /// immutable between resets.
     #[must_use]
     pub fn with_range_tracking(mut self) -> Self {
-        self.transfers.get_mut().ranges = Some(HashMap::new());
+        self.transfers.get_mut().ranges = Some(FxHashMap::default());
         self
     }
 
