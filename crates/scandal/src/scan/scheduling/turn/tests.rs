@@ -68,6 +68,7 @@ fn first_ready_can_progress_under_memory_pressure_without_another_open() {
     assert_eq!(limited.expansion, Err(SchedulingStopReason::Memory));
     assert_eq!(limited.purpose(ReadySubtree), Ok(FirstReady));
     assert_eq!(choice.purpose(ReadySubtree), Ok(FirstReady));
+    assert_eq!(choice.admits_ready(SubtreeStep::RecheckRows, false), Ok(()));
     scheduler.saw_payload = true;
     let choice = scheduler
         .choose(&turn, pending(1 << 16), QUERY, || CAPACITY, || false)
@@ -261,7 +262,18 @@ fn remote_chunk_overlap_waits_for_a_bound_except_for_tiny_reads() {
             .choose(&turn, pipeline, demand, || CAPACITY, || false)
             .unwrap();
         assert_eq!(decision.admits(SubtreeStep::Chunk).is_ok(), overlap);
+        assert_eq!(
+            decision
+                .admits_ready(SubtreeStep::RecheckRows, true)
+                .is_ok(),
+            overlap && feedback == Feedback::BoundPredicate,
+        );
+        assert_eq!(
+            decision.admits_ready(SubtreeStep::RecheckRows, false),
+            Err(SchedulingStopReason::AwaitFeedback),
+        );
         for step in [
+            SubtreeStep::RecheckRows,
             SubtreeStep::Recheck,
             SubtreeStep::RetryOpen,
             SubtreeStep::Expand,
@@ -304,6 +316,10 @@ fn a_bound_does_not_override_limits_or_byte_admission() {
         let choice = scheduler.choose(&turn, pipeline, demand, || CAPACITY, || false);
         assert_eq!(
             choice.and_then(|decision| decision.admits(SubtreeStep::Chunk)),
+            Err(reason)
+        );
+        assert_eq!(
+            choice.and_then(|decision| decision.admits_ready(SubtreeStep::RecheckRows, true)),
             Err(reason)
         );
     }

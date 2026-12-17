@@ -31,12 +31,26 @@ pub(in crate::scan) enum SubtreeStep {
     Rows,
     /// A physical chunk of an already expanded input.
     Chunk,
+    /// A queued payload with retained zone evidence. Its next action
+    /// is to revalidate that evidence before scheduling any reads.
+    RecheckRows,
     Recheck,
     Expand,
     RetryOpen,
 }
 
 impl SubtreeStep {
+    pub fn for_publication(plan: &Plan, evidence: bool) -> Self {
+        match plan {
+            Plan::Struct { .. } | Plan::Leaf(_) | Plan::Dict { .. } | Plan::List { .. }
+                if evidence =>
+            {
+                Self::RecheckRows
+            }
+            _ => Self::for_plan(plan, evidence),
+        }
+    }
+
     pub fn for_plan(plan: &Plan, evidence: bool) -> Self {
         match plan {
             Plan::Zoned { data, zones } if zones.partition(data).is_none() => {
@@ -57,7 +71,10 @@ impl Feedback {
             Self::BoundPredicate | Self::AwaitingInitialBound | Self::InitialFilter => match step {
                 SubtreeStep::Rows => false,
                 SubtreeStep::Chunk => !overlap_chunks,
-                SubtreeStep::Expand | SubtreeStep::RetryOpen | SubtreeStep::Recheck => true,
+                SubtreeStep::Expand
+                | SubtreeStep::RetryOpen
+                | SubtreeStep::Recheck
+                | SubtreeStep::RecheckRows => true,
             },
             Self::Revisit => true,
         }

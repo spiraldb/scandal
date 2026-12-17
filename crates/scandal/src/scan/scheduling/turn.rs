@@ -164,6 +164,25 @@ impl SchedulingDecision {
         self.payload
     }
 
+    /// A ready payload can use the remote chunk window once a bound
+    /// can prune it. Keep the usual recheck policy during initial
+    /// feedback, while local work remains, and for metadata opens.
+    pub fn admits_ready(
+        self,
+        step: SubtreeStep,
+        slots_empty: bool,
+    ) -> Result<(), SchedulingStopReason> {
+        if step == SubtreeStep::RecheckRows
+            && slots_empty
+            && self.overlap_chunks
+            && self.demand.feedback == Feedback::BoundPredicate
+            && self.has_open_slot()
+        {
+            return self.admits(SubtreeStep::Chunk);
+        }
+        self.admits(step)
+    }
+
     pub fn admits(self, step: SubtreeStep) -> Result<(), SchedulingStopReason> {
         match self.payload? {
             Demand => Ok(()),
