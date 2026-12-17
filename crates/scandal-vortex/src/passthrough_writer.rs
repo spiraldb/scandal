@@ -29,6 +29,7 @@ use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::{DType, FieldName, Nullability, StructFields};
 use vortex_array::flatbuffers::array as fba;
 use vortex_array::memory::BufferAllocatorRef;
+use vortex_array::scalar::Scalar;
 use vortex_array::serde::SerializeOptions;
 use vortex_array::validity::Validity;
 use vortex_array::{
@@ -1832,6 +1833,7 @@ mod tests {
 
     #[test]
     fn nullable_null_and_nan_count_with_nulls_does_not_abort() -> VortexResult<()> {
+        use vortex_array::dtype::PType;
         let col_dtype = DType::Primitive(PType::F64, Nullability::Nullable);
         let builder = ColumnZoneBuilder::new(col_dtype.clone(), 10);
         let null_u64 = Scalar::null(DType::Primitive(PType::U64, Nullability::Nullable));
@@ -1869,7 +1871,7 @@ mod tests {
                 10,
                 col_dtype,
                 vortex_layout::segments::SegmentId::from(0),
-                vortex_array::ArrayReadCtx::default(),
+                ReadContext::new([]),
             )
             .into_layout(),
             zones: Some(zones),

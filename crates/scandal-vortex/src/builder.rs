@@ -269,20 +269,12 @@ pub async fn open_footer_sans_io(
 ) -> VortexResult<(Footer, FxHashMap<u32, BufferHandle>)> {
     let (footer, tail) =
         read_footer(object_id, known_file_size, initial_read_size, session, io).await?;
-    if !tail.covers_segments(footer.segment_map())
-        || tail
-            .budget
-            .as_ref()
-            .is_some_and(|b| b.accountant().is_some())
-    {
+    if !tail.covers_segments(footer.segment_map()) || tail.budget.is_some() {
         return Ok((footer, FxHashMap::default()));
     }
     // Alignment and detachment can copy every covered segment in a small file.
     io.compute(move |_| {
         let mut preloaded = FxHashMap::default();
-        if tail.budget.is_some() {
-            return Ok((footer, preloaded));
-        }
         let start = footer
             .segment_map()
             .partition_point(|s| s.offset < tail.start);
