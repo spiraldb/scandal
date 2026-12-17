@@ -111,7 +111,7 @@ impl ExpressionConverter {
 
     // BinaryExpr has no public overflow-mode getter. Preserve the actual
     // node for both checked and wrapping operations.
-    fn integer_math(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Result<bool> {
+    pub(crate) fn integer_math(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Result<bool> {
         expr.exists(|node| {
             Ok((node.as_ref() as &dyn Any)
                 .downcast_ref::<BinaryExpr>()

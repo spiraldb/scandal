@@ -70,8 +70,6 @@ impl ScandalProjectExec {
             if !names.insert(&item.alias) || is_volatile(&item.expr) {
                 return Ok(None);
             }
-            // Use the aggregate converter too, including its DataFusion
-            // overflow-policy handling for integer arithmetic.
             let Some(expr) = convert_table_expr(&item.expr, &input, session)? else {
                 return Ok(None);
             };

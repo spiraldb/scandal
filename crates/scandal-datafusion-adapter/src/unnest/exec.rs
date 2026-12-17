@@ -382,9 +382,30 @@ impl ExecutionPlan for ScandalUnnestExec {
             }
 
             if DynamicFilterTracking::classify(&remapped).contains_dynamic_filter() {
-                for leaf in dynamic_conjuncts(&remapped) {
-                    new_dynamic.push(Arc::clone(leaf));
-                    updated = true;
+                for conjunct in datafusion::physical_expr::split_conjunction(&remapped) {
+                    if DynamicFilterTracking::classify(conjunct).contains_dynamic_filter() {
+                        for leaf in dynamic_conjuncts(conjunct) {
+                            new_dynamic.push(Arc::clone(leaf));
+                            updated = true;
+                        }
+                    } else if let Some(vx_expr) = converter.try_convert(conjunct, table_schema)?
+                        && is_infallible(&vx_expr)
+                    {
+                        let mut cols: Vec<FieldOrdinal> = collect_columns(conjunct)
+                            .into_iter()
+                            .filter_map(|c| {
+                                let idx = c.index();
+                                (idx < table_schema.fields().len()).then_some(FieldOrdinal(idx))
+                            })
+                            .collect();
+                        cols.sort_unstable();
+                        cols.dedup();
+                        let pred = PushedPredicate::new(vx_expr, cols);
+                        if !new_parent_preds.contains(&pred) {
+                            new_parent_preds.push(pred);
+                        }
+                        updated = true;
+                    }
                 }
                 statuses.push(PushedDown::No);
             } else if let Some(vx_expr) = converter.try_convert(&remapped, table_schema)?

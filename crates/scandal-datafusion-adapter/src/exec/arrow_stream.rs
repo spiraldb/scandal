@@ -88,7 +88,7 @@ impl RowExport {
             .map_err(Into::into);
         }
         if let Some((field, dtype)) = &self.target
-            && array.dtype() == dtype
+            && dtype_matches_target(array.dtype(), dtype)
         {
             return array_to_record_batch(
                 array,
@@ -111,6 +111,37 @@ impl RowExport {
             RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![col])?
         };
         reconcile_batch(raw, &self.schema, &self.perm, self.identity)
+    }
+}
+
+fn dtype_matches_target(actual: &DType, target: &DType) -> bool {
+    if actual == target {
+        return true;
+    }
+    match (actual, target) {
+        (DType::Struct(a_fields, a_null), DType::Struct(t_fields, t_null)) => {
+            (!a_null.is_nullable() || t_null.is_nullable())
+                && a_fields.names() == t_fields.names()
+                && a_fields.fields().len() == t_fields.fields().len()
+                && a_fields
+                    .fields()
+                    .zip(t_fields.fields())
+                    .all(|(af, tf)| dtype_matches_target(&af, &tf))
+        }
+        (DType::List(a_elem, a_null), DType::List(t_elem, t_null)) => {
+            (!a_null.is_nullable() || t_null.is_nullable()) && dtype_matches_target(a_elem, t_elem)
+        }
+        (
+            DType::FixedSizeList(a_elem, a_size, a_null),
+            DType::FixedSizeList(t_elem, t_size, t_null),
+        ) => {
+            a_size == t_size
+                && (!a_null.is_nullable() || t_null.is_nullable())
+                && dtype_matches_target(a_elem, t_elem)
+        }
+        _ => {
+            actual.eq_ignore_nullability(target) && (!actual.is_nullable() || target.is_nullable())
+        }
     }
 }
 

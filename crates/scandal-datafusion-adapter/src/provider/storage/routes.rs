@@ -81,9 +81,12 @@ impl TableIo {
                 )
             }
         };
+        let executor = tokio::runtime::Handle::try_current()
+            .ok()
+            .filter(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
         Self::new(
             source,
-            SharedIoPump::try_new(scheduler, driver)
+            SharedIoPump::with_executor(scheduler, driver, executor)
                 .unwrap_or_else(|_| unreachable!("standalone driver")),
             destination,
             coalesce,
