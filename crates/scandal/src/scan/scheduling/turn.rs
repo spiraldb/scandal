@@ -69,8 +69,8 @@ pub(in crate::scan) struct PipelineOccupancy {
     pub pending_expansions: usize,
     /// Subset of pending opens for metadata or prefetch.
     pub pending_metadata_loads: usize,
-    /// `raw_pending_bytes * expansion_ratio + queued_decoded_bytes`.
-    pub effective_pending_bytes: usize,
+    /// Local output waiting on delivery plus estimated expansion of outstanding payloads.
+    pub decoded_overhead: usize,
 }
 
 impl PipelineOccupancy {
@@ -202,9 +202,27 @@ pub(in crate::scan) struct WorkerScheduler {
     pub stop_reason: Option<SchedulingStopReason>,
     pub rtt_ns: u64,
     pub saw_payload: bool,
+    // Extra decoded bytes per input byte in units of 1/256. Zero means no expansion.
+    expansion: u64,
 }
 
 impl WorkerScheduler {
+    // This is a local estimate for scheduling optional work. Actual byte permits
+    // stay with their owners. Resident output cannot train a storage ratio.
+    pub fn observe_payload(&mut self, stored: u64, decoded: impl FnOnce() -> u64) {
+        if stored == 0 {
+            return;
+        }
+        let extra = decoded().saturating_sub(stored);
+        let sample = (extra.saturating_mul(256) / stored).min(63 * 256);
+        self.expansion = (3 * self.expansion + sample) / 4;
+    }
+
+    pub fn decoded_overhead(&self, payload: usize) -> usize {
+        let bytes = (payload as u128 * u128::from(self.expansion)).div_ceil(256);
+        usize::try_from(bytes).unwrap_or(usize::MAX)
+    }
+
     pub fn begin(&mut self, pipeline: PipelineOccupancy) -> SchedulingTurn {
         self.stop_reason = None;
         SchedulingTurn {
@@ -306,7 +324,7 @@ impl WorkerScheduler {
                 payload: Ok(FirstReady),
             });
         }
-        let effective_retained = pipeline.effective_pending_bytes.max(retained_bytes);
+        let effective_retained = retained_bytes.saturating_add(pipeline.decoded_overhead);
         if fair_share_bytes == 0
             || capacity
                 .max_decoded_lookahead_bytes

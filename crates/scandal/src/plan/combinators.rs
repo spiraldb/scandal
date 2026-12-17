@@ -460,6 +460,54 @@ pub enum FieldMapping {
     RowId { base_row_id: u64 },
 }
 
+/// Retain nested paths while translating their top-level field into the file schema.
+fn translate_masks(
+    table: &DType,
+    physical: &DType,
+    mappings: &[FieldMapping],
+    masks: &[FieldMask],
+) -> Vec<FieldMask> {
+    // Wildcards select table fields, not all columns of a wider physical file.
+    if masks.iter().any(FieldMask::matches_all) {
+        let indices = mappings
+            .iter()
+            .filter_map(|mapping| match mapping {
+                FieldMapping::Physical(id) => Some(id.0),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        return masks_for_indices(physical, &indices);
+    }
+    masks
+        .iter()
+        .filter_map(|mask| {
+            let (FieldMask::Exact(path) | FieldMask::Prefix(path)) = mask else {
+                return Some(mask.clone());
+            };
+            let Some((Field::Name(name), tail)) = path.parts().split_first() else {
+                return Some(mask.clone());
+            };
+            let idx = table.as_struct_fields_opt()?.find(name)?;
+            let FieldMapping::Physical(id) = mappings[idx] else {
+                return None;
+            };
+            let physical = physical.as_struct_fields_opt()?.field_name(id.0)?;
+            if physical == name {
+                return Some(mask.clone());
+            }
+            let mut parts = Vec::with_capacity(path.parts().len());
+            parts.push(Field::Name(physical.clone()));
+            parts.extend_from_slice(tail);
+            let path = FieldPath::from(parts);
+            Some(if matches!(mask, FieldMask::Exact(_)) {
+                FieldMask::Exact(path)
+            } else {
+                FieldMask::Prefix(path)
+            })
+        })
+        .collect()
+}
+
 /// `O(K)` schema-evolution [`FieldSource`] wrapper mapping table-level [`FieldOrdinal`]s onto a physical
 /// file [`FieldSource`], injecting [`ConstantLeaf`], [`RowIdLeaf`], and [`CastLeaf`] widening on
 /// demand for ONLY projected/filtered columns.
@@ -498,53 +546,6 @@ impl RemapFieldSource {
             table_dtype,
             mappings: Arc::from(mappings),
         })
-    }
-
-    /// Translate the leading field name only. A wildcard covers the table's
-    /// physical columns, which may be a strict subset of the file.
-    fn physical_masks(&self, masks: &[FieldMask], requested: &[usize]) -> Vec<FieldMask> {
-        if masks.iter().any(FieldMask::matches_all) {
-            let indices = requested
-                .iter()
-                .filter_map(|&idx| match self.mappings[idx] {
-                    FieldMapping::Physical(id) => Some(id.0),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            return masks_for_indices(self.physical_fields.dtype(), &indices);
-        }
-        masks
-            .iter()
-            .filter_map(|mask| {
-                let (FieldMask::Exact(path) | FieldMask::Prefix(path)) = mask else {
-                    return None;
-                };
-                let (Field::Name(name), tail) = path.parts().split_first()? else {
-                    return None;
-                };
-                let idx = self.table_dtype.as_struct_fields_opt()?.find(name)?;
-                let FieldMapping::Physical(id) = self.mappings[idx] else {
-                    return None;
-                };
-                let physical = self
-                    .physical_fields
-                    .dtype()
-                    .as_struct_fields_opt()?
-                    .field_name(id.0)?;
-                if physical == name {
-                    return Some(mask.clone());
-                }
-                let mut parts = Vec::with_capacity(path.parts().len());
-                parts.push(Field::Name(physical.clone()));
-                parts.extend_from_slice(tail);
-                let path = FieldPath::from(parts);
-                Some(if matches!(mask, FieldMask::Exact(_)) {
-                    FieldMask::Exact(path)
-                } else {
-                    FieldMask::Prefix(path)
-                })
-            })
-            .collect()
     }
 
     /// Wraps this [`RemapFieldSource`] into `Arc<Plan::Struct { row_count, fields }>`.
@@ -616,7 +617,12 @@ impl FieldSource for RemapFieldSource {
         };
         let requested = masks.resolve_struct_indices(&self.table_dtype);
 
-        let physical_masks = self.physical_masks(masks, &requested);
+        let physical_masks = translate_masks(
+            &self.table_dtype,
+            self.physical_fields.dtype(),
+            &self.mappings,
+            masks,
+        );
         let phys_plans: FxHashMap<usize, Arc<Plan>> = if physical_masks.is_empty() {
             FxHashMap::default()
         } else {
@@ -678,8 +684,12 @@ impl FieldSource for RemapFieldSource {
     }
 
     fn split_advice(&self, masks: &[FieldMask]) -> Option<crate::plan::SplitAdvice> {
-        let requested = masks.resolve_struct_indices(&self.table_dtype);
-        let physical = self.physical_masks(masks, &requested);
+        let physical = translate_masks(
+            &self.table_dtype,
+            self.physical_fields.dtype(),
+            &self.mappings,
+            masks,
+        );
         if physical.is_empty() {
             return None;
         }

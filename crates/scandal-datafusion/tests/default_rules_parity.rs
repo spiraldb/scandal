@@ -1462,6 +1462,12 @@ async fn default_rules_residual_filters_limit_offset_and_sorted_probe_parity() -
             "SELECT id FROM (SELECT id FROM __TBL__ ORDER BY id ASC LIMIT 10) ORDER BY id DESC LIMIT 4 OFFSET 2",
             true,
         ),
+        // A narrowed input can be reused by the second disjunct and by a
+        // projected expression. Nulls and sparse matches must retain row alignment.
+        (
+            "SELECT id, qty + 1 AS next_qty FROM __TBL__ WHERE qty > 0 AND (active OR qty + 1 > 4)",
+            false,
+        ),
         // Semi-join and anti-join (unfiltered -> ScandalSortedProbeExec; filtered -> HashJoinExec fallback)
         (
             "SELECT id, region, qty FROM __TBL__ WHERE id IN (SELECT k_id FROM keys WHERE flag = true)",

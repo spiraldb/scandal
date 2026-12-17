@@ -9,13 +9,23 @@ use vortex_mask::Mask;
 
 use super::*;
 
-struct DictionaryCodes<'a> {
-    codes: &'a PrimitiveArray,
+struct DictionaryCodes {
+    codes: PrimitiveArray,
     valid: Mask,
     dict_len: usize,
 }
 
-impl DictionaryCodes<'_> {
+impl DictionaryCodes {
+    fn new(dict: ArrayView<'_, Dict>, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
+        let codes = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
+        let valid = codes.validity()?.execute_mask(codes.len(), ctx)?;
+        Ok(Self {
+            codes,
+            valid,
+            dict_len: dict.values().len(),
+        })
+    }
+
     #[inline]
     fn checked_slot(
         &self,
@@ -79,6 +89,40 @@ fn distinct_keys(keys: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> 
     Ok((0..keys.len()).all(|i| seen.insert(valid.value(i).then(|| views.bytes_at(i)))))
 }
 
+/// Aliased codes create extra partials for one logical key. Only order-sensitive
+/// measures need a proof that those partials cannot reorder the input.
+pub(super) fn pack_dictionary(
+    dict: ArrayView<'_, Dict>,
+    packed: &mut [u64],
+    bits: &mut u32,
+    ordered: bool,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<bool> {
+    let values = dict.values();
+    let width = usize::BITS - values.len().leading_zeros();
+    if values.len() > 65_536
+        || *bits + width > 64
+        || (ordered
+            && (!values
+                .validity()?
+                .execute_mask(values.len(), ctx)?
+                .all_true()
+                || !distinct_keys(values, ctx)?))
+    {
+        return Ok(false);
+    }
+    let slots = DictionaryCodes::new(dict, ctx)?;
+    let mut row = 0;
+    slots.for_each(|slot| {
+        if width != 0 {
+            packed[row] |= (slot as u64) << *bits;
+        }
+        row += 1;
+    })?;
+    *bits += width;
+    Ok(true)
+}
+
 // Referencing every value says nothing about surplus out-of-bounds codes.
 // Use only resident bounds here. The regular path validates while grouping.
 fn codes_in_bounds(codes: &ArrayRef, len: usize) -> bool {
@@ -128,13 +172,7 @@ pub(super) fn try_eval_dict_key_group_by(
             .into_array(),
         ));
     }
-    let codes = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
-    let valid = codes.validity()?.execute_mask(codes.len(), ctx)?;
-    let slots = DictionaryCodes {
-        codes: &codes,
-        valid,
-        dict_len,
-    };
+    let slots = DictionaryCodes::new(dict, ctx)?;
     // Even when bypassing slot allocation, never return an invalid key.
     if dict_len > 262_144 {
         slots.for_each(|_| {})?;
@@ -167,7 +205,7 @@ pub(super) fn try_eval_dict_key_group_by(
     }
 
     let mut group_counts = vec![0u64; dict_len + 1];
-    let mut row_slots = Vec::with_capacity(codes.len());
+    let mut row_slots = Vec::with_capacity(slots.codes.len());
     slots.for_each(|slot| {
         group_counts[slot] += 1;
         row_slots.push(slot as u32);
@@ -197,7 +235,7 @@ pub(super) fn try_eval_dict_key_group_by(
         counts: &group_counts,
         active: &active_slots,
     }
-    .aggregate(batch, key_col, aggs, ctx)
+    .aggregate(batch, vec![key_col], aggs, ctx)
     .map(Some)
 }
 

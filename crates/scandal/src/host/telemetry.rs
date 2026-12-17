@@ -30,44 +30,10 @@ pub struct HostScanTelemetry {
     /// Zones with residual rows at the resident metadata decision. A later
     /// field or lazy summary can still answer them.
     pub zones_with_residual_rows: u64,
-
-    // --- I/O efficiency ---
-    /// Total logical bytes requested by the scan before coalescing.
-    pub logical_bytes_requested: u64,
-    /// Total physical bytes read from underlying storage.
-    pub physical_bytes_read: u64,
-    /// Gap bytes read due to range coalescing.
-    pub coalesced_waste_bytes: u64,
-    /// Number of physical read operations issued.
-    pub physical_read_count: u64,
-    /// KV cache hits across morsel lookups.
+    /// Completed KV lookups returning bytes, before payload validation.
     pub kv_cache_hits: u64,
-    /// KV cache misses across morsel lookups.
+    /// Completed KV lookups returning no value.
     pub kv_cache_misses: u64,
-
-    // --- Pruning funnel ---
-    /// Total rows in scanned/discovered morsels before pruning.
-    pub rows_scanned: u64,
-    /// Rows pruned by static/dynamic/aggregate zone pruning.
-    pub rows_pruned_zones: u64,
-    /// Rows pruned by bloom filter / secondary index probes.
-    pub rows_pruned_bloom: u64,
-    /// Rows pruned by delete vectors / deletion bitmaps.
-    pub rows_pruned_deletes: u64,
-    /// Rows pruned by filter evaluation.
-    pub rows_pruned_filters: u64,
-    /// Number of bloom filter / secondary index probes performed.
-    pub bloom_probes: u64,
-    /// Number of bloom filter / secondary index probes that pruned rows.
-    pub bloom_prunes: u64,
-
-    // --- Phase timings (ns, recorded only when HostSampler is present) ---
-    /// Cumulative nanoseconds spent in filter evaluation.
-    pub filter_ns: u64,
-    /// Cumulative nanoseconds spent in decoding.
-    pub decode_ns: u64,
-    /// Cumulative nanoseconds spent in projection/output materialization.
-    pub project_ns: u64,
 }
 
 #[repr(align(64))]
@@ -101,22 +67,8 @@ pub(crate) struct SharedScanTelemetry {
     nodes_answered_from_metadata: Padded<AtomicU64>,
     zones_answered_from_metadata: Padded<AtomicU64>,
     zones_with_residual_rows: Padded<AtomicU64>,
-    logical_bytes_requested: Padded<AtomicU64>,
-    physical_bytes_read: Padded<AtomicU64>,
-    coalesced_waste_bytes: Padded<AtomicU64>,
-    physical_read_count: Padded<AtomicU64>,
     kv_cache_hits: Padded<AtomicU64>,
     kv_cache_misses: Padded<AtomicU64>,
-    rows_scanned: Padded<AtomicU64>,
-    rows_pruned_zones: Padded<AtomicU64>,
-    rows_pruned_bloom: Padded<AtomicU64>,
-    rows_pruned_deletes: Padded<AtomicU64>,
-    rows_pruned_filters: Padded<AtomicU64>,
-    bloom_probes: Padded<AtomicU64>,
-    bloom_prunes: Padded<AtomicU64>,
-    filter_ns: Padded<AtomicU64>,
-    decode_ns: Padded<AtomicU64>,
-    project_ns: Padded<AtomicU64>,
 }
 
 impl SharedScanTelemetry {
@@ -133,22 +85,8 @@ impl SharedScanTelemetry {
             nodes_answered_from_metadata: Padded(AtomicU64::new(0)),
             zones_answered_from_metadata: Padded(AtomicU64::new(0)),
             zones_with_residual_rows: Padded(AtomicU64::new(0)),
-            logical_bytes_requested: Padded(AtomicU64::new(0)),
-            physical_bytes_read: Padded(AtomicU64::new(0)),
-            coalesced_waste_bytes: Padded(AtomicU64::new(0)),
-            physical_read_count: Padded(AtomicU64::new(0)),
             kv_cache_hits: Padded(AtomicU64::new(0)),
             kv_cache_misses: Padded(AtomicU64::new(0)),
-            rows_scanned: Padded(AtomicU64::new(0)),
-            rows_pruned_zones: Padded(AtomicU64::new(0)),
-            rows_pruned_bloom: Padded(AtomicU64::new(0)),
-            rows_pruned_deletes: Padded(AtomicU64::new(0)),
-            rows_pruned_filters: Padded(AtomicU64::new(0)),
-            bloom_probes: Padded(AtomicU64::new(0)),
-            bloom_prunes: Padded(AtomicU64::new(0)),
-            filter_ns: Padded(AtomicU64::new(0)),
-            decode_ns: Padded(AtomicU64::new(0)),
-            project_ns: Padded(AtomicU64::new(0)),
         }
     }
 
@@ -180,36 +118,10 @@ impl SharedScanTelemetry {
         );
         self.zones_with_residual_rows
             .record_delta(prev.zones_with_residual_rows, cur.zones_with_residual_rows);
-        self.logical_bytes_requested
-            .record_delta(prev.logical_bytes_requested, cur.logical_bytes_requested);
-        self.physical_bytes_read
-            .record_delta(prev.physical_bytes_read, cur.physical_bytes_read);
-        self.coalesced_waste_bytes
-            .record_delta(prev.coalesced_waste_bytes, cur.coalesced_waste_bytes);
-        self.physical_read_count
-            .record_delta(prev.physical_read_count, cur.physical_read_count);
         self.kv_cache_hits
             .record_delta(prev.kv_cache_hits, cur.kv_cache_hits);
         self.kv_cache_misses
             .record_delta(prev.kv_cache_misses, cur.kv_cache_misses);
-        self.rows_scanned
-            .record_delta(prev.rows_scanned, cur.rows_scanned);
-        self.rows_pruned_zones
-            .record_delta(prev.rows_pruned_zones, cur.rows_pruned_zones);
-        self.rows_pruned_bloom
-            .record_delta(prev.rows_pruned_bloom, cur.rows_pruned_bloom);
-        self.rows_pruned_deletes
-            .record_delta(prev.rows_pruned_deletes, cur.rows_pruned_deletes);
-        self.rows_pruned_filters
-            .record_delta(prev.rows_pruned_filters, cur.rows_pruned_filters);
-        self.bloom_probes
-            .record_delta(prev.bloom_probes, cur.bloom_probes);
-        self.bloom_prunes
-            .record_delta(prev.bloom_prunes, cur.bloom_prunes);
-        self.filter_ns.record_delta(prev.filter_ns, cur.filter_ns);
-        self.decode_ns.record_delta(prev.decode_ns, cur.decode_ns);
-        self.project_ns
-            .record_delta(prev.project_ns, cur.project_ns);
     }
 
     #[inline]
@@ -236,55 +148,8 @@ impl SharedScanTelemetry {
                 .0
                 .load(Ordering::Acquire),
             zones_with_residual_rows: self.zones_with_residual_rows.0.load(Ordering::Acquire),
-            logical_bytes_requested: self.logical_bytes_requested.0.load(Ordering::Acquire),
-            physical_bytes_read: self.physical_bytes_read.0.load(Ordering::Acquire),
-            coalesced_waste_bytes: self.coalesced_waste_bytes.0.load(Ordering::Acquire),
-            physical_read_count: self.physical_read_count.0.load(Ordering::Acquire),
             kv_cache_hits: self.kv_cache_hits.0.load(Ordering::Acquire),
             kv_cache_misses: self.kv_cache_misses.0.load(Ordering::Acquire),
-            rows_scanned: self.rows_scanned.0.load(Ordering::Acquire),
-            rows_pruned_zones: self.rows_pruned_zones.0.load(Ordering::Acquire),
-            rows_pruned_bloom: self.rows_pruned_bloom.0.load(Ordering::Acquire),
-            rows_pruned_deletes: self.rows_pruned_deletes.0.load(Ordering::Acquire),
-            rows_pruned_filters: self.rows_pruned_filters.0.load(Ordering::Acquire),
-            bloom_probes: self.bloom_probes.0.load(Ordering::Acquire),
-            bloom_prunes: self.bloom_prunes.0.load(Ordering::Acquire),
-            filter_ns: self.filter_ns.0.load(Ordering::Acquire),
-            decode_ns: self.decode_ns.0.load(Ordering::Acquire),
-            project_ns: self.project_ns.0.load(Ordering::Acquire),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shared_scan_telemetry_flushes_all_phase_and_funnel_deltas() {
-        let shared = SharedScanTelemetry::new();
-        let prev = HostScanTelemetry::default();
-        let cur = HostScanTelemetry {
-            logical_bytes_requested: 1024,
-            physical_bytes_read: 1536,
-            coalesced_waste_bytes: 512,
-            physical_read_count: 2,
-            kv_cache_hits: 3,
-            kv_cache_misses: 1,
-            rows_scanned: 10_000,
-            rows_pruned_zones: 4_000,
-            rows_pruned_bloom: 1_500,
-            rows_pruned_deletes: 250,
-            rows_pruned_filters: 3_000,
-            bloom_probes: 5,
-            bloom_prunes: 2,
-            filter_ns: 120_000,
-            decode_ns: 340_000,
-            project_ns: 80_000,
-            ..HostScanTelemetry::default()
-        };
-        shared.record_delta(&prev, &cur);
-        let snap = shared.snapshot();
-        assert_eq!(snap, cur);
     }
 }

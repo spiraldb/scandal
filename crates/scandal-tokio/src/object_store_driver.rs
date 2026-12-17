@@ -48,27 +48,6 @@ struct StorePath {
     discovery: Option<Arc<DiscoveryReceipt>>,
 }
 
-/// Opt-in hedged tail-latency retry policy for `Pioneer` remote reads.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct HedgePolicy {
-    /// Minimum delay in milliseconds before issuing a hedged duplicate GET.
-    pub min_delay_ms: u64,
-    /// Multiplier applied to the object's EWMA RTT (`max(min_delay_ms, ewma_rtt_ms * rtt_multiplier)`).
-    pub rtt_multiplier: u64,
-    /// Maximum number of concurrent hedged duplicate GETs allowed across this driver.
-    pub max_hedges_in_flight: usize,
-}
-
-impl Default for HedgePolicy {
-    fn default() -> Self {
-        Self {
-            min_delay_ms: 50,
-            rtt_multiplier: 2,
-            max_hedges_in_flight: 8,
-        }
-    }
-}
-
 /// `object_store::ObjectStore`-backed [`HostIoDriver`] for S3, GCS, Azure, HTTP, and local FS.
 ///
 /// File payloads stay in the acknowledging poll. Pump tasks can lend the
@@ -81,8 +60,6 @@ pub struct ObjectStoreDriver {
     runtime: Option<TokioHandle>,
     total_gets: AtomicUsize,
     total_bytes: AtomicU64,
-    hedge_policy: Option<HedgePolicy>,
-    hedges_in_flight: AtomicUsize,
 }
 
 impl fmt::Debug for ObjectStoreDriver {
@@ -90,7 +67,6 @@ impl fmt::Debug for ObjectStoreDriver {
         f.debug_struct("ObjectStoreDriver")
             .field("total_gets", &self.total_gets.load(Ordering::Relaxed))
             .field("total_bytes", &self.total_bytes.load(Ordering::Relaxed))
-            .field("hedge_policy", &self.hedge_policy)
             .finish_non_exhaustive()
     }
 }
@@ -108,16 +84,7 @@ impl ObjectStoreDriver {
             runtime,
             total_gets: AtomicUsize::new(0),
             total_bytes: AtomicU64::new(0),
-            hedge_policy: None,
-            hedges_in_flight: AtomicUsize::new(0),
         }
-    }
-
-    /// Enables opt-in hedged tail-latency retries for `Pioneer` remote reads.
-    #[must_use]
-    pub const fn with_hedge_policy(mut self, policy: HedgePolicy) -> Self {
-        self.hedge_policy = Some(policy);
-        self
     }
 
     /// A router may retire an object between dispatch and the first poll.
@@ -377,67 +344,6 @@ impl ObjectStoreDriver {
             result.meta,
         ))
     }
-
-    async fn fetch_result_hedged(
-        &self,
-        pr: PhysicalRead,
-        scheduler: Option<&IoScheduler>,
-    ) -> SharedVortexResult<PhysicalReadResult> {
-        let Some(policy) = self.hedge_policy else {
-            return self.fetch_result(pr, scheduler).await;
-        };
-        if pr.priority != scandal::io::DispatchPriority::Pioneer {
-            return self.fetch_result(pr, scheduler).await;
-        }
-        let delay_ms = scheduler.and_then(|s| s.observed_rtt_ns(pr.object)).map_or(
-            policy.min_delay_ms,
-            |rtt_ns| {
-                policy
-                    .min_delay_ms
-                    .max((rtt_ns / 1_000_000).saturating_mul(policy.rtt_multiplier))
-            },
-        );
-        let primary = self.fetch_result(pr.clone(), scheduler);
-        tokio::pin!(primary);
-        let timer = tokio::time::sleep(std::time::Duration::from_millis(delay_ms));
-        tokio::pin!(timer);
-
-        tokio::select! {
-            res = &mut primary => return res,
-            () = &mut timer => {}
-        }
-
-        if self
-            .hedges_in_flight
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < policy.max_hedges_in_flight).then_some(n + 1)
-            })
-            .is_err()
-        {
-            return primary.await;
-        }
-
-        struct HedgeGuard<'a>(&'a AtomicUsize);
-        impl Drop for HedgeGuard<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
-        let _guard = HedgeGuard(&self.hedges_in_flight);
-        let hedge = self.fetch_result(pr, scheduler);
-        tokio::pin!(hedge);
-
-        tokio::select! {
-            res = &mut primary => match res {
-                Ok(ok) => Ok(ok),
-                Err(_) => hedge.await,
-            },
-            res = &mut hedge => match res {
-                Ok(ok) => Ok(ok),
-                Err(_) => primary.await,
-            },
-        }
-    }
 }
 
 impl HostIoDriver for ObjectStoreDriver {
@@ -453,7 +359,7 @@ impl HostIoDriver for ObjectStoreDriver {
         pr: PhysicalRead,
         scheduler: Option<&'a IoScheduler>,
     ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>> {
-        Box::pin(self.fetch_result_hedged(pr, scheduler))
+        Box::pin(self.fetch_result(pr, scheduler))
     }
 
     fn supports_blocking(&self) -> bool {

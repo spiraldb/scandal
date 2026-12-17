@@ -21,9 +21,8 @@ mod sums;
 use dictionary::try_eval_dict_key_group_by;
 use fast::FastAggKind;
 use groups::{Slots, singleton_groups};
-use multikey::{try_eval_direct_array_group_by, try_eval_multikey_group_by};
+use multikey::try_integer_groups;
 
-use rustc_hash::FxHashMap;
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
@@ -188,16 +187,9 @@ pub fn eval_group_by_chunk(
         {
             return Ok(out);
         }
-        if (matches!(key_arr.dtype(), DType::Primitive(..)) || temporal)
-            && let Some(out) = try_eval_primitive_key_group_by(batch, key_arr, aggs, ctx)?
-        {
-            return Ok(out);
-        }
     }
 
-    if (2..=4).contains(&key_arrays.len())
-        && let Some(out) = try_eval_multikey_group_by(batch, &key_arrays, aggs, ctx)?
-    {
+    if let Some(out) = try_integer_groups(batch, &key_arrays, aggs, ctx)? {
         return Ok(out);
     }
 
@@ -306,103 +298,6 @@ fn wrap_storage(key: ArrayRef, dtype: &DType) -> VortexResult<ArrayRef> {
         );
     }
     Ok(key)
-}
-
-fn try_eval_primitive_key_group_by(
-    batch: &ArrayRef,
-    key_arr: &ArrayRef,
-    aggs: &[AggRequest],
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<ArrayRef>> {
-    if key_arr.len() > u32::MAX as usize {
-        return Ok(None);
-    }
-    let prim = integer_storage(key_arr, ctx)?;
-    let ptype = prim.ptype();
-    if !matches!(
-        ptype,
-        PType::I8
-            | PType::I16
-            | PType::I32
-            | PType::I64
-            | PType::U8
-            | PType::U16
-            | PType::U32
-            | PType::U64
-    ) {
-        return Ok(None);
-    }
-
-    if let Some(out) = try_eval_direct_array_group_by(batch, &prim, key_arr.dtype(), aggs, ctx)? {
-        return Ok(Some(out));
-    }
-
-    let n = prim.len();
-    let valid = prim.validity()?.execute_mask(n, ctx)?;
-    let all_valid = valid.all_true();
-    let mut map: FxHashMap<u64, u32> = FxHashMap::default();
-    let mut key_first_row: Vec<u32> = Vec::new();
-    let mut group_counts: Vec<u64> = Vec::new();
-    let mut null_slot: Option<u32> = None;
-    let mut row_slots: Vec<u32> = Vec::with_capacity(n);
-
-    // Check high-cardinality bailout at row 1024 so high-cardinality columns like UserID don't
-    // pay double hash-table overhead before DataFusion's Final hash-aggregate.
-    let bailout_check = 1024usize;
-    let mut bailed = false;
-
-    match_each_integer_ptype!(ptype, |K| {
-        let slice = prim.as_slice::<K>();
-        for (row, &val) in slice.iter().enumerate() {
-            if row == bailout_check && map.len() > (bailout_check * 3 / 4) {
-                bailed = true;
-                break;
-            }
-            let slot = if !all_valid && !valid.value(row) {
-                if let Some(s) = null_slot {
-                    group_counts[s as usize] += 1;
-                    s
-                } else {
-                    let s = group_counts.len() as u32;
-                    null_slot = Some(s);
-                    key_first_row.push(row as u32);
-                    group_counts.push(1);
-                    s
-                }
-            } else {
-                #[allow(clippy::unnecessary_cast)]
-                let bits = val as u64;
-                if let Some(&s) = map.get(&bits) {
-                    group_counts[s as usize] += 1;
-                    s
-                } else {
-                    let s = group_counts.len() as u32;
-                    map.insert(bits, s);
-                    key_first_row.push(row as u32);
-                    group_counts.push(1);
-                    s
-                }
-            };
-            row_slots.push(slot);
-        }
-    });
-
-    if bailed {
-        return Ok(None);
-    }
-
-    let num_groups = group_counts.len();
-    let active_slots: Vec<usize> = (0..num_groups).collect();
-    let take_idx = PrimitiveArray::from_iter(key_first_row).into_array();
-    let key_col = wrap_storage(prim.into_array().take(take_idx)?, key_arr.dtype())?;
-
-    Slots {
-        rows: &row_slots,
-        counts: &group_counts,
-        active: &active_slots,
-    }
-    .aggregate(batch, key_col, aggs, ctx)
-    .map(Some)
 }
 
 #[cfg(test)]

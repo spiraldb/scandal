@@ -31,24 +31,13 @@ use crate::builder::open_footer_sans_io;
 #[derive(Clone, Debug)]
 pub struct VortexFormat {
     session: VortexSession,
-    target_schema: Option<scandal::plan::SchemaEvolution>,
 }
 
 impl VortexFormat {
     /// A format that decodes with `session`'s encodings.
     #[must_use]
     pub const fn new(session: VortexSession) -> Self {
-        Self {
-            session,
-            target_schema: None,
-        }
-    }
-
-    /// Configures a target logical [`scandal::plan::SchemaEvolution`] for opened files.
-    #[must_use]
-    pub fn with_target_schema(mut self, schema: scandal::plan::SchemaEvolution) -> Self {
-        self.target_schema = Some(schema);
-        self
+        Self { session }
     }
 }
 
@@ -71,10 +60,7 @@ impl FileFormat for VortexFormat {
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         async move {
-            let mut file = VortexFileNode::open(object, self.session.clone(), io).await?;
-            if let Some(schema) = &self.target_schema {
-                file = file.with_target_schema(schema.clone());
-            }
+            let file = VortexFileNode::open(object, self.session.clone(), io).await?;
             Ok(Arc::new(file) as Arc<dyn LazyNode>)
         }
         .boxed()
@@ -91,7 +77,6 @@ pub struct VortexFileNode {
     resident_segments: Arc<FxHashMap<u32, BufferHandle>>,
     zone_stats: Arc<DecodedZoneStatsCache>,
     session: VortexSession,
-    target_schema: Option<scandal::plan::SchemaEvolution>,
 }
 
 impl fmt::Debug for VortexFileNode {
@@ -133,15 +118,7 @@ impl VortexFileNode {
             resident_segments: Arc::new(resident_segments),
             zone_stats: Arc::new(DecodedZoneStatsCache::for_file()),
             session,
-            target_schema: None,
         }
-    }
-
-    /// Configures a target logical [`scandal::plan::SchemaEvolution`] on this file.
-    #[must_use]
-    pub fn with_target_schema(mut self, schema: scandal::plan::SchemaEvolution) -> Self {
-        self.target_schema = Some(schema);
-        self
     }
 
     /// The file's footer.
@@ -166,12 +143,6 @@ impl LazyNode for VortexFileNode {
         true
     }
 
-    fn dtype(&self) -> &DType {
-        self.target_schema
-            .as_ref()
-            .map_or_else(|| self.footer.layout().dtype(), |s| s.table_dtype())
-    }
-
     fn physical_ordering(&self) -> Option<Vec<ColumnOrdering>> {
         let file_stats = self.footer.statistics()?;
         let DType::Struct(fields, vortex_array::dtype::Nullability::NonNullable) = self.dtype()
@@ -179,7 +150,7 @@ impl LazyNode for VortexFileNode {
             return None;
         };
         for (name, col_dtype) in fields.names().iter().zip(fields.fields()) {
-            if col_dtype.is_float() {
+            if col_dtype.is_nullable() || col_dtype.is_float() || col_dtype.is_nested() {
                 continue;
             }
             let path = vortex_array::dtype::FieldPath::from_name(name.clone());
@@ -217,24 +188,12 @@ impl LazyNode for VortexFileNode {
         None
     }
 
-    fn row_domain(&self) -> scandal::RowDomain {
-        scandal::RowDomain::Exact(self.footer.layout().row_count())
+    fn dtype(&self) -> &DType {
+        self.footer.layout().dtype()
     }
 
-    fn split_descriptor(&self) -> Option<scandal::SplitDescriptor> {
-        let row_count = self.footer.layout().row_count();
-        Some(scandal::SplitDescriptor::new(
-            0..row_count,
-            row_count,
-            vec![scandal::SplitObjectDescriptor {
-                format: "vortex".to_owned(),
-                uri: self.object.identity.location.as_ref().to_owned(),
-                size_bytes: self.object.object_len_bytes,
-                row_count: Some(row_count),
-                metadata: std::collections::BTreeMap::new(),
-            }],
-            Vec::new(),
-        ))
+    fn row_domain(&self) -> scandal::RowDomain {
+        scandal::RowDomain::Exact(self.footer.layout().row_count())
     }
 
     fn exact_summary_with_budget(
@@ -242,7 +201,7 @@ impl LazyNode for VortexFileNode {
         request: &AggRequest,
         max_summaries: usize,
     ) -> Option<Scalar> {
-        if self.target_schema.is_some() || max_summaries == 0 {
+        if max_summaries == 0 {
             return None;
         }
         self.exact_summary(request)
@@ -260,16 +219,10 @@ impl LazyNode for VortexFileNode {
     }
 
     fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
-        if self.target_schema.is_some() {
-            return None;
-        }
         self.exact_from_footer(request)
     }
 
     fn value_bound(&self, request: &ValueBound) -> Option<Scalar> {
-        if self.target_schema.is_some() {
-            return None;
-        }
         self.bound_from_footer(request)
     }
 
@@ -278,22 +231,8 @@ impl LazyNode for VortexFileNode {
         request: &'a ExpansionRequest,
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<scandal::plan::Plan>>> {
-        async move {
-            if let Some(evol) = &self.target_schema {
-                let mut scan_req = scandal::operator::scan::ScanRequest::new(
-                    None,
-                    scandal::plan::Emit::project_all(self.footer.layout().dtype()),
-                );
-                if let Some(deletes) = request.deletes() {
-                    scan_req = scan_req.with_deletes(Arc::clone(deletes));
-                }
-                let phys_req = scan_req.for_expansion(&self.session);
-                let plan = self.plan_for(&phys_req, io).await?.into_plan(&phys_req);
-                return evol.evolve_plan(plan, None);
-            }
-            Ok(self.plan_for(request, io).await?.into_plan(request))
-        }
-        .boxed()
+        let planned = self.plan_for(request, io);
+        async move { Ok(planned.await?.into_plan(request)) }.boxed()
     }
 }
 

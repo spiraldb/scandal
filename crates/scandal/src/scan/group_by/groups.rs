@@ -61,24 +61,13 @@ impl Slots<'_> {
     pub(super) fn aggregate(
         &self,
         batch: &ArrayRef,
-        key: ArrayRef,
+        mut cols: Vec<ArrayRef>,
         aggs: &[AggRequest],
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        self.aggregate_multi(batch, vec![key], aggs, ctx)
-    }
-
-    pub(super) fn aggregate_multi(
-        &self,
-        batch: &ArrayRef,
-        keys: Vec<ArrayRef>,
-        aggs: &[AggRequest],
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        let num_keys = keys.len();
+        let num_keys = cols.len();
         let mut lists = None;
-        let mut cols = Vec::with_capacity(num_keys + aggs.len());
-        cols.extend(keys);
+        cols.reserve(aggs.len());
         for req in aggs {
             let input = req
                 .input()
@@ -212,7 +201,7 @@ mod tests {
             ];
             let keys = PrimitiveArray::from_iter([4u32, 1, 3]).into_array();
             let actual = slots
-                .aggregate(&input, keys, &reqs, &mut ctx)?
+                .aggregate(&input, vec![keys], &reqs, &mut ctx)?
                 .execute::<StructArray>(&mut ctx)?;
             let groups = GroupLists::new(&slots).gather(input.clone(), &mut ctx)?;
             let singles = singleton_groups(&input, vec![], &reqs, &mut ctx)?
@@ -282,7 +271,7 @@ mod tests {
                     AggRequest::expr(expr, Mean::combined().bind(PairOptions(skip, include))),
                 ];
                 let actual = slots
-                    .aggregate(&input, keys, &reqs, &mut ctx)?
+                    .aggregate(&input, vec![keys], &reqs, &mut ctx)?
                     .execute::<StructArray>(&mut ctx)?;
                 let groups = GroupLists::new(&slots).gather(input, &mut ctx)?;
                 for (i, req) in reqs.iter().enumerate() {

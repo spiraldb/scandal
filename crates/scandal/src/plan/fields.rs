@@ -198,22 +198,6 @@ impl BoundFieldExt for BoundExpression {
         (fields.field_by_index(idx)? == *self.dtype()).then_some(FieldOrdinal(idx))
     }
 }
-/// Check all direct root accesses before using a predicate across schemas.
-/// A whole-row dependency, missing field or implicit cast requires a residual.
-pub(crate) fn unchanged_inputs(expr: &BoundExpression, schemas: &[&DType]) -> bool {
-    if expr.is_root() {
-        return false;
-    }
-    if expr.children().iter().any(BoundExpression::is_root) {
-        return schemas
-            .iter()
-            .all(|schema| expr.physical_field(schema).is_some());
-    }
-    expr.children()
-        .iter()
-        .all(|child| unchanged_inputs(child, schemas))
-}
-
 /// Maps physical child indices to masks. For a list of structs the indices select element fields.
 #[must_use]
 pub fn masks_for_indices(dtype: &DType, indices: &[usize]) -> Vec<FieldMask> {

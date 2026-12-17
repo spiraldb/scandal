@@ -13,7 +13,7 @@ use super::read_batch::{ReadBatch, ReadBatchBuilder, TaskInputs};
 use super::scheduler::{IoScheduler, PendingNotifications};
 use super::session::IoSession;
 use super::types::{
-    ByteRead, DispatchPriority, FetchPriority, IoIntent, MemoryPlacement, QueryPriority, ReadHint,
+    ByteRead, DispatchPriority, FetchPriority, IoIntent, MemoryPlacement, ReadHint,
 };
 use crate::sync::Waiter;
 
@@ -154,7 +154,6 @@ impl FetchPolicy {
 pub struct IoScope {
     id: ScopeId,
     pub(super) fetch_policy: FetchPolicy,
-    query_priority: QueryPriority,
     scheduler: Arc<IoScheduler>,
     binding: Option<Arc<dyn ObjectBinding>>,
     pub(crate) format_dispatch: crate::plan::FormatDispatch,
@@ -167,7 +166,6 @@ impl fmt::Debug for IoScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IoScope")
             .field("id", &self.id)
-            .field("query_priority", &self.query_priority)
             .field(
                 "touched_objects",
                 &self
@@ -189,7 +187,6 @@ impl IoScope {
             task_inputs: None,
             format_dispatch: Default::default(),
             fetch_policy: FetchPolicy::Normal,
-            query_priority: QueryPriority::Normal,
             touched: Arc::new(Mutex::new(Some(Generation {
                 id,
                 keys: Touched::Empty,
@@ -197,20 +194,6 @@ impl IoScope {
             }))),
             group: None,
         }
-    }
-
-    /// Sets the per-query QoS priority for operations in this scope.
-    #[must_use]
-    pub const fn with_query_priority(mut self, priority: QueryPriority) -> Self {
-        self.query_priority = priority;
-        self
-    }
-
-    /// Returns the per-query QoS priority for this scope.
-    #[inline]
-    #[must_use]
-    pub const fn query_priority(&self) -> QueryPriority {
-        self.query_priority
     }
 
     /// Use the host's object registry for operations in this scope and its children.
@@ -258,7 +241,6 @@ impl IoScope {
         let mut child = self.scheduler.scope();
         child.binding.clone_from(&self.binding);
         child.fetch_policy = self.fetch_policy;
-        child.query_priority = self.query_priority;
         child.format_dispatch.clone_from(&self.format_dispatch);
         child.task_inputs.clone_from(&self.task_inputs);
         if let Some(group) = &self.group {

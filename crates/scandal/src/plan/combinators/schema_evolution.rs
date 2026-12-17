@@ -1,18 +1,15 @@
 //! Declarative schema evolution: field-ID resolution, safe type promotion, and missing defaults.
 
-use std::sync::Arc;
-
 use rustc_hash::FxHashMap;
 use vortex_array::arrays::{BoolArray, ConstantArray};
 use vortex_array::builtins::ArrayBuiltins;
-use vortex_array::dtype::{DType, FieldName, Nullability, PType, StructFields};
+use vortex_array::dtype::{DType, FieldName, Nullability, StructFields};
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexResult, vortex_bail};
 
-use super::{ConstantEvidenceSource, FieldMapping, RemapFieldSource};
-use crate::plan::Plan;
-use crate::plan::traits::{FieldOrdinal, FieldSource};
+use super::{FieldMapping, SchemaProjection};
+use crate::plan::FieldOrdinal;
 
 /// Target column specification for [`SchemaEvolution`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,11 +53,12 @@ impl TargetField {
 
 /// Aligns a physical file schema (`StructFields` + optional field IDs) to a target logical
 /// table schema:
-/// - Matches columns by `field_id` first (when present), else by name.
+/// - When the file carries IDs, requested IDs are authoritative, including missing fields.
+///   Name resolution is used for ID-less files or targets without IDs.
 /// - Validates safe type promotions (`I32 -> I64`, `U32 -> U64`, `F32 -> F64`, `Decimal`
 ///   widening, `NonNullable -> Nullable`), delegating casts to [`super::CastLeaf`] via
-///   [`RemapFieldSource`].
-/// - Synthesizes missing columns using [`super::ConstantLeaf`] + [`ConstantEvidenceSource`]
+///   [`super::RemapFieldSource`].
+/// - Synthesizes missing columns using [`super::ConstantLeaf`] + [`super::ConstantEvidenceSource`]
 ///   with caller-supplied `initial-default` (or `Scalar::null`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaEvolution {
@@ -116,27 +114,7 @@ impl SchemaEvolution {
     /// Returns `true` if `from` can be safely promoted to `to` without data loss.
     #[must_use]
     pub fn is_safe_promotion(from: &DType, to: &DType) -> bool {
-        if from == to {
-            return true;
-        }
-        if from.is_nullable() && !to.is_nullable() {
-            return false;
-        }
-        match (from, to) {
-            (DType::Primitive(p1, _), DType::Primitive(p2, _)) => {
-                p1 == p2
-                    || matches!(
-                        (p1, p2),
-                        (PType::I32, PType::I64)
-                            | (PType::U32, PType::U64)
-                            | (PType::F32, PType::F64)
-                    )
-            }
-            (DType::Decimal(d1, _), DType::Decimal(d2, _)) => {
-                d1.scale() == d2.scale() && d1.precision() <= d2.precision()
-            }
-            _ => from.as_nonnullable() == to.as_nonnullable(),
-        }
+        SchemaProjection::compatible(from, to)
     }
 
     /// Resolves per-field [`FieldMapping`]s from `physical_dtype` and optional `physical_field_ids`.
@@ -152,27 +130,49 @@ impl SchemaEvolution {
             );
         };
 
+        if physical_dtype.is_nullable() && !self.table_dtype.is_nullable() {
+            vortex_bail!("nullable file rows cannot satisfy a required table struct");
+        }
         let mut id_to_ordinal = FxHashMap::default();
         if let Some(ids) = physical_field_ids {
+            if ids.len() != phys_fields.nfields() {
+                vortex_bail!("physical field ID count does not match schema");
+            }
             for (idx, maybe_id) in ids.iter().enumerate() {
-                if let Some(id) = maybe_id {
-                    id_to_ordinal.insert(*id, FieldOrdinal(idx));
+                if let Some(id) = maybe_id
+                    && id_to_ordinal.insert(*id, FieldOrdinal(idx)).is_some()
+                {
+                    vortex_bail!("duplicate physical field ID {id}");
                 }
             }
         }
 
         let mut name_to_ordinal = FxHashMap::default();
         for (idx, name) in phys_fields.names().iter().enumerate() {
-            name_to_ordinal.insert(name.as_ref(), FieldOrdinal(idx));
+            if name_to_ordinal
+                .insert(name.as_ref(), FieldOrdinal(idx))
+                .is_some()
+            {
+                vortex_bail!("ambiguous file field {name}");
+            }
         }
 
+        let mut names = rustc_hash::FxHashSet::default();
+        let mut ids = rustc_hash::FxHashSet::default();
         let mut mappings = Vec::with_capacity(self.fields.len());
         for target in &self.fields {
-            let matched = target
-                .field_id
-                .and_then(|id| id_to_ordinal.get(&id).copied())
-                .or_else(|| name_to_ordinal.get(target.name.as_ref()).copied());
-
+            if !names.insert(&target.name) {
+                vortex_bail!("ambiguous table field {}", target.name);
+            }
+            if let Some(id) = target.field_id
+                && !ids.insert(id)
+            {
+                vortex_bail!("duplicate table field ID {id}");
+            }
+            let matched = match target.field_id {
+                Some(id) if !id_to_ordinal.is_empty() => id_to_ordinal.get(&id).copied(),
+                _ => name_to_ordinal.get(target.name.as_ref()).copied(),
+            };
             if let Some(phys_ord) = matched {
                 let phys_dt = phys_fields.field_by_index(phys_ord.0).ok_or_else(|| {
                     vortex_error::vortex_err!("missing physical field {phys_ord:?}")
@@ -206,91 +206,6 @@ impl SchemaEvolution {
         Ok(mappings)
     }
 
-    /// Builds a [`RemapFieldSource`] aligning `physical_fields` to `self.table_dtype`.
-    pub fn apply(
-        &self,
-        physical_fields: Arc<dyn FieldSource>,
-        row_count: u64,
-        physical_field_ids: Option<&[Option<i32>]>,
-    ) -> VortexResult<RemapFieldSource> {
-        let mappings = self.resolve_mappings(physical_fields.dtype(), physical_field_ids)?;
-        RemapFieldSource::new(
-            physical_fields,
-            row_count,
-            self.table_dtype.clone(),
-            mappings,
-        )
-    }
-
-    /// Builds a [`Plan::Struct`] backed by [`RemapFieldSource`], wrapping any synthesized
-    /// constant columns in [`ConstantEvidenceSource`] for 0-I/O zone pruning.
-    pub fn wrap_plan(
-        &self,
-        physical_fields: Arc<dyn FieldSource>,
-        row_count: u64,
-        physical_field_ids: Option<&[Option<i32>]>,
-    ) -> VortexResult<Arc<Plan>> {
-        let remap = self.apply(physical_fields, row_count, physical_field_ids)?;
-        let constant_cols: Vec<(FieldOrdinal, Scalar)> = remap
-            .mappings
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, m)| match m {
-                FieldMapping::Constant(s) => Some((FieldOrdinal(idx), s.clone())),
-                _ => None,
-            })
-            .collect();
-        let plan = remap.into_plan();
-        if constant_cols.is_empty() {
-            Ok(plan)
-        } else {
-            Ok(ConstantEvidenceSource::wrap(plan, constant_cols))
-        }
-    }
-
-    /// Recursively applies [`Self::wrap_plan`] across `Plan::Struct`, `Plan::Zoned`,
-    /// `Plan::Deleted`, `Plan::Concat`, and `Plan::Empty`.
-    pub fn evolve_plan(
-        &self,
-        plan: Arc<Plan>,
-        physical_field_ids: Option<&[Option<i32>]>,
-    ) -> VortexResult<Arc<Plan>> {
-        match plan.as_ref() {
-            Plan::Struct { row_count, fields } => {
-                self.wrap_plan(Arc::clone(fields), *row_count, physical_field_ids)
-            }
-            Plan::Zoned { data, .. } => self.evolve_plan(Arc::clone(data), physical_field_ids),
-            Plan::Deleted { data, deletes } => {
-                let evolved = self.evolve_plan(Arc::clone(data), physical_field_ids)?;
-                Ok(Arc::new(Plan::Deleted {
-                    data: evolved,
-                    deletes: Arc::clone(deletes),
-                }))
-            }
-            Plan::Concat(crate::plan::PartitionSequence::Stored(parts)) => {
-                let evolved_parts = parts
-                    .iter()
-                    .map(|p| self.evolve_plan(Arc::clone(p), physical_field_ids))
-                    .collect::<VortexResult<Vec<_>>>()?;
-                Plan::try_from_partitions(self.table_dtype.clone(), evolved_parts)
-            }
-            Plan::Concat(crate::plan::PartitionSequence::OnDemand(source)) => {
-                let evolved = Arc::new(EvolvedPartitionSource {
-                    inner: Arc::clone(source),
-                    evolution: self.clone(),
-                    physical_field_ids: physical_field_ids.map(|ids| ids.to_vec()),
-                });
-                Ok(Arc::new(Plan::Concat(
-                    crate::plan::PartitionSequence::OnDemand(evolved),
-                )))
-            }
-            Plan::Empty { .. } => Ok(Arc::new(Plan::Empty {
-                dtype: self.table_dtype.clone(),
-            })),
-            _ => Ok(plan),
-        }
-    }
-
     /// Materializes `initial_default` masked by `parent_validity` (`S3` nullable parent masking),
     /// ensuring `NULL` parent rows never emit non-null `initial-default` values.
     pub fn mask_default_for_parent(
@@ -312,42 +227,38 @@ impl SchemaEvolution {
     }
 }
 
-#[derive(Clone, Debug)]
-struct EvolvedPartitionSource {
-    inner: Arc<dyn crate::plan::PartitionSource>,
-    evolution: SchemaEvolution,
-    physical_field_ids: Option<Vec<Option<i32>>>,
-}
-
-impl crate::plan::PartitionSource for EvolvedPartitionSource {
-    fn dtype(&self) -> &DType {
-        self.evolution.table_dtype()
-    }
-
-    fn partition_count(&self) -> usize {
-        self.inner.partition_count()
-    }
-
-    fn row_index(&self) -> Option<&dyn crate::plan::PartitionRowIndex> {
-        self.inner.row_index()
-    }
-
-    fn partition_plan(
-        &self,
-        index: usize,
-        _demand: Option<&crate::format::SubtreeDemand>,
-    ) -> VortexResult<Arc<Plan>> {
-        let plan = self.inner.partition_plan(index, None)?;
-        self.evolution
-            .evolve_plan(plan, self.physical_field_ids.as_deref())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use vortex_array::dtype::{DType, DecimalDType, Nullability, PType};
 
     use super::*;
+
+    #[test]
+    fn reused_names_never_override_field_identity() -> VortexResult<()> {
+        let int = DType::Primitive(PType::I32, Nullability::Nullable);
+        let schema = SchemaEvolution::from_fields(
+            vec![
+                TargetField::new("x", int.clone()).with_field_id(1),
+                TargetField::new("y", int.clone()).with_field_id(2),
+            ],
+            Nullability::NonNullable,
+        );
+        let dtype = schema.table_dtype();
+        assert_eq!(
+            schema.resolve_mappings(dtype, Some(&[Some(2), Some(3)]))?,
+            [
+                FieldMapping::Constant(Scalar::null(int)),
+                FieldMapping::Physical(FieldOrdinal(0))
+            ]
+        );
+        assert!(
+            schema
+                .resolve_mappings(dtype, Some(&[Some(2), Some(2)]))
+                .is_err()
+        );
+        assert!(schema.resolve_mappings(dtype, Some(&[Some(2)])).is_err());
+        Ok(())
+    }
 
     #[test]
     fn safe_promotion_rules() {

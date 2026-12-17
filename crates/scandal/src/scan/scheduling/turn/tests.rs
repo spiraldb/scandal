@@ -400,14 +400,16 @@ fn effective_pending_bytes_throttles_overlap_but_never_demand_or_pioneer() {
 
     // 2. Non-idle pipeline with effective_pending_bytes >= cap throttles Overlap.
     let mut occupied = pending(MIN_PENDING_BYTES);
-    occupied.effective_pending_bytes = 1 << 20;
+    scheduler.observe_payload(0, || panic!("resident output has no storage ratio"));
+    scheduler.observe_payload(4096, || 5 * 4096);
+    occupied.decoded_overhead = scheduler.decoded_overhead(occupied.tasks.pending_bytes);
     let turn_occ = scheduler.begin(occupied);
-    let cap_1m = WorkerCapacity {
-        max_decoded_lookahead_bytes: Some(1 << 20),
+    let cap_expanded = WorkerCapacity {
+        max_decoded_lookahead_bytes: Some(MIN_PENDING_BYTES * 2),
         ..CAPACITY
     };
     assert!(matches!(
-        scheduler.choose(&turn_occ, occupied, QUERY, || cap_1m, || false),
+        scheduler.choose(&turn_occ, occupied, QUERY, || cap_expanded, || false),
         Err(SchedulingStopReason::Memory)
     ));
 
@@ -419,7 +421,7 @@ fn effective_pending_bytes_throttles_overlap_but_never_demand_or_pioneer() {
     let turn_pioneer = scheduler.begin(occupied);
     assert_eq!(
         scheduler
-            .choose(&turn_pioneer, occupied, QUERY, || cap_1m, || false)
+            .choose(&turn_pioneer, occupied, QUERY, || cap_expanded, || false)
             .map(|d| d.payload),
         Ok(Ok(FirstReady))
     );
