@@ -38,12 +38,14 @@
 //! Reuse the table across concurrent queries with separate physical plans.
 //! Reset a physical plan only after its previous execution has ended.
 
+mod dimensions;
 mod expressions;
 pub mod formats;
 pub mod provider;
 mod sidecar;
 pub mod table_function;
 
+pub use dimensions::PushDownFilteredDimensions;
 #[cfg(feature = "duckdb")]
 pub use formats::{DuckDbPartitionEntry, IntoDuckDbObjects};
 #[cfg(feature = "iceberg")]
