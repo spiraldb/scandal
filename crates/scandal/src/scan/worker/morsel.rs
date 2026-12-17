@@ -1,6 +1,8 @@
 //! Create payload execution state only after discovery and ranking finish.
 
 use super::*;
+use crate::kernel::morsel::ChunkSplits;
+use crate::plan::Emit;
 use crate::scan::compute::ResultCacheCandidate;
 use crate::scan::planner::fields::FieldDemand;
 
@@ -15,9 +17,11 @@ impl ScanWorker {
         &mut self,
         subtree: PendingSubtree,
         cache: Option<ResultCacheCandidate>,
+        discovery_guard: DiscoveryGuard,
     ) -> VortexResult<()> {
         if let Some(missing) = self.missing_proofs(&subtree.subtree_context) {
-            return self.schedule_recheck(missing, Recheck::Morsel(subtree, cache));
+            return self
+                .schedule_recheck(missing, Recheck::Morsel(subtree, cache, discovery_guard));
         }
         let (mut morsel, satisfaction_by_slot) = subtree.into_morsel()?;
         let physical_row_range = morsel.physical_row_range();
@@ -38,6 +42,24 @@ impl ScanWorker {
             return Ok(());
         }
         let mut execution = MorselExecution::new(morsel, satisfaction_by_slot);
+        if ChunkSplits::projection_parallelism(
+            execution.incoming_rows,
+            self.registration.options.expected_workers,
+        ) > 1
+            && execution.morsel.subtree_context.owner_span_start.is_none()
+            && matches!(
+                execution.morsel.plan.as_ref(),
+                Plan::Struct { .. } | Plan::AsyncLeaf(_)
+            )
+            && matches!(self.planner.request.program().emit(), Emit::Project(_))
+            && self.registration.output.order_buffer().is_none()
+            && !self.registration.output.has_row_limit()
+            && self.subtree_ranking.is_none()
+            && !self.planner.has_any_dynamic_conjunct()
+            && cache.is_none()
+        {
+            execution.projection_guard = Some(discovery_guard);
+        }
         execution.pending_result_cache = cache;
         if !execution
             .morsel

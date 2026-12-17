@@ -126,6 +126,7 @@ impl ScanWorker {
         if projection == Projection::RowsOnly
             || (projection == Projection::MetadataAggregates && needed_cols.is_empty())
         {
+            execution.projection_guard = None;
             self.queue_decode(execution, buffers.clone(), MorselOperation::Decode);
             return Ok(());
         }
@@ -186,7 +187,7 @@ impl ScanWorker {
 
     pub(super) fn register_projection(
         &mut self,
-        execution: MorselExecution,
+        mut execution: MorselExecution,
         dependencies: ProjectDependencies,
         buffers: ReadBuffers,
     ) -> VortexResult<()> {
@@ -198,6 +199,7 @@ impl ScanWorker {
         if reads.is_empty() {
             return self.resume_project(execution, resume, buffers);
         }
+        execution.projection_guard = None;
         self.maybe_append_speculative_list_reads(candidates, &buffers, &mut reads);
         self.submit_io(
             execution,
@@ -209,10 +211,35 @@ impl ScanWorker {
 
     pub(super) fn resume_project(
         &mut self,
-        execution: MorselExecution,
+        mut execution: MorselExecution,
         mut resume: ProjectResume,
         buffers: ReadBuffers,
     ) -> VortexResult<()> {
+        // Discovery knows which readers can accept independent row sets.
+        // Publish after the exact predicates and before the first payload,
+        // while the discovery guard still keeps idle peers registered.
+        if let Some(_guard) = execution.projection_guard.take()
+            && !resume.async_leaves.is_empty()
+            && !resume.revisit
+            && matches!(resume.input, ProjectInput::Output(_))
+            && !self.has_unsatisfied_conjuncts(&execution.satisfaction_by_slot)
+            && execution.pending_result_cache.is_none()
+            && buffers.is_empty()
+            && execution.decode_cache.is_empty()
+            && resume
+                .async_leaves
+                .iter()
+                .all(|((path, _, _), _)| path.is_top_level())
+            && let Some(run) = PartitionRun::projection_spans(
+                &execution.morsel,
+                self.registration.options.expected_workers,
+            )?
+        {
+            self.adopt_partition_run(Arc::new(
+                run.with_satisfaction(execution.satisfaction_by_slot),
+            ));
+            return Ok(());
+        }
         if !resume.async_leaves.is_empty() {
             return self.submit_async_leaves(
                 execution,

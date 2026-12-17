@@ -99,3 +99,24 @@ fn optional_offsets_follow_expansion_and_explicit_sizing() {
     );
     assert_eq!(windows, [0..4096, 4096..8192, 8192..32_768]);
 }
+
+#[test]
+fn projection_cuts_cover_the_owner_and_share_a_clustered_selection() {
+    for rows in [10_000_000, u64::MAX] {
+        for start in [1, rows - 524_307] {
+            let live = start..start + 524_307;
+            for workers in [2, 3, 8, 64] {
+                let parallelism = ChunkSplits::projection_parallelism(524_307, workers);
+                let windows = ChunkSplits::projection_windows(rows, live.clone(), parallelism);
+                assert_eq!(windows.len(), workers.min(8));
+                let mut cursor = 0;
+                for span in windows {
+                    assert_eq!(span.start, cursor);
+                    assert!(span.start.max(live.start) < span.end.min(live.end));
+                    cursor = span.end;
+                }
+                assert_eq!(cursor, rows);
+            }
+        }
+    }
+}

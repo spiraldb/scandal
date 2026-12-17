@@ -216,6 +216,36 @@ async fn custom_root_cannot_change_an_unprojected_field() {
     assert!(err.to_string().contains("expanded root changed"), "{err}");
 }
 
+/// Session policies set when a reader is configured must also be visible
+/// to execution, without leaking into other providers or masking an override.
+#[tokio::test]
+async fn lazy_reader_and_execution_share_the_configured_session() {
+    let (store, entries) = store().await;
+    let config = ScandalTableConfig::new();
+    let independent = config.clone();
+    config.session().allow_unknown();
+    let custom = VortexSession::default();
+    let overridden = config.clone().with_vortex_session(custom.clone());
+    let open = |config| {
+        ScandalTableProvider::try_from_lazy_files(
+            ScandalFormat::Parquet,
+            schema(false),
+            Arc::clone(&store),
+            entries.clone(),
+            config,
+        )
+        .unwrap()
+    };
+    let provider = open(config);
+    assert!(provider.vortex_session().allows_unknown());
+    assert!(!open(independent).vortex_session().allows_unknown());
+    let other = open(overridden);
+    assert!(!other.vortex_session().allows_unknown());
+    custom.allow_unknown();
+    assert!(other.vortex_session().allows_unknown());
+    assert_eq!(count_and_sum(provider).await, EXPECTED);
+}
+
 /// A lazy table declared nullable over non-null files: each file opens with its own type, and
 /// the scan rebinds to it rather than rejecting the file.
 #[tokio::test]

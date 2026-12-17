@@ -27,7 +27,7 @@ pub(super) enum Recheck {
         discovery_guard: DiscoveryGuard,
     },
     Subtree(PendingSubtree, DiscoveryGuard, bool),
-    Morsel(PendingSubtree, Option<ResultCacheCandidate>),
+    Morsel(PendingSubtree, Option<ResultCacheCandidate>, DiscoveryGuard),
     Filter(MorselExecution, ReadBuffers),
 }
 
@@ -139,7 +139,7 @@ impl ScanWorker {
                 Ok(())
             }
             Recheck::Subtree(subtree, guard, ahead) => self.advance_subtree(subtree, guard, ahead),
-            Recheck::Morsel(subtree, cache) => self.start_morsel(subtree, cache),
+            Recheck::Morsel(subtree, cache, guard) => self.start_morsel(subtree, cache, guard),
             Recheck::Filter(execution, buffers) => {
                 self.resume_invalidated_filter(execution, &buffers)
             }
@@ -225,7 +225,7 @@ impl ScanWorker {
             ) {
                 self.stats.dynamic_zones_pruned += window.prune(
                     live_rows,
-                    subtree_context.ranked_span_start.unwrap_or_default(),
+                    subtree_context.owner_span_start.unwrap_or_default(),
                 );
                 if live_rows.is_empty() {
                     break;

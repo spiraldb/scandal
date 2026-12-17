@@ -13,7 +13,10 @@ use super::run_source::{RunSource, ZoneRankingSource};
 use super::{Morsel, RowPlacement, SatisfactionBySlot, SubtreeContext, subtree};
 use crate::format::SubtreeDemand;
 use crate::kernel::Cursor;
-use crate::plan::{LazyNode, PartitionSequence, Plan, RowSet, RowSpan, SeekGranularity};
+use crate::kernel::morsel::ChunkSplits;
+use crate::plan::{
+    LazyNode, PartitionSequence, Plan, RowSet, RowSpan, SeekGranularity, ZoneBounds,
+};
 use crate::scan::SubtreeRanking;
 use crate::scan::planner::traversal::SubtreeStep;
 
@@ -144,13 +147,45 @@ impl PartitionRun {
         }
     }
 
+    /// Share a terminal reader without reopening its file, replaying
+    /// deletes or translating its fields into new local coordinates.
+    pub(in crate::scan) fn projection_spans(
+        morsel: &Morsel,
+        workers: usize,
+    ) -> VortexResult<Option<Self>> {
+        let context = &morsel.subtree_context;
+        let parallelism = ChunkSplits::projection_parallelism(morsel.live_rows.len(), workers);
+        if parallelism < 2 {
+            return Ok(None);
+        }
+        let (Some(rows), Some(live)) = (
+            context.row_placement.exact_physical_rows(),
+            morsel.live_rows.bounds(),
+        ) else {
+            return Ok(None);
+        };
+        let bounds =
+            ZoneBounds::Ragged(ChunkSplits::projection_windows(rows, live, parallelism).into());
+        Ok(Some(Self::owner_spans(morsel, bounds)?.share_resources()))
+    }
+
+    fn owner_spans(morsel: &Morsel, bounds: ZoneBounds) -> VortexResult<Self> {
+        let source = RunSource::ZoneSpans {
+            owner: Arc::clone(&morsel.plan),
+            bounds,
+        };
+        let (run, _) = Self::new(source, morsel.subtree_context.clone(), SeekGranularity::Row)
+            .with_selection(morsel.live_rows.clone(), morsel.has_opaque_deletes)?;
+        Ok(run)
+    }
+
     /// A terminal owner can yield a subtree at each useful boundary while
     /// retaining a single coordinate system. Without a score, decode once.
     pub(crate) fn ranked_spans(
         morsel: &mut Morsel,
         order: &SubtreeRanking,
     ) -> VortexResult<Option<Self>> {
-        if morsel.subtree_context.ranked_span_start.is_some() {
+        if morsel.subtree_context.owner_span_start.is_some() {
             return Ok(None);
         }
         let mut offered = morsel
@@ -168,12 +203,7 @@ impl PartitionRun {
             {
                 continue;
             }
-            let source = RunSource::ZoneSpans {
-                owner: morsel.plan.clone(),
-                bounds: zone_ranking.bounds.clone(),
-            };
-            let (run, _) = Self::new(source, morsel.subtree_context.clone(), SeekGranularity::Row)
-                .with_selection(morsel.live_rows.clone(), morsel.has_opaque_deletes)?;
+            let run = Self::owner_spans(morsel, zone_ranking.bounds.clone())?;
             let run = run.rank_window(Some(order), Some(zone_ranking), WindowStage::Initial);
             if run.ranked() {
                 return Ok(Some(run.share_resources()));
@@ -627,7 +657,7 @@ impl RunChild<'_> {
             .ok_or_else(|| vortex_err!("selected partition has no physical boundaries"))?;
         let (rows, origin) = match self.run.source {
             RunSource::ZoneSpans { .. } => {
-                subtree_context.ranked_span_start = Some(span.parent_row_range().start);
+                subtree_context.owner_span_start = Some(span.parent_row_range().start);
                 (
                     selection.live_rows.intersect_range(span.parent_row_range()),
                     0,

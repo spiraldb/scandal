@@ -100,6 +100,7 @@ impl ScandalTableProvider {
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
         let session = config.session();
+        let config = config.with_vortex_session(session.clone());
         let _rt_guard = config.runtime.as_ref().map(|rt| rt.acquire_io_guard());
         let storage = storage.bind(config.runtime.as_ref());
         let io = storage.io(&config, config.effective_coalesce(&storage));

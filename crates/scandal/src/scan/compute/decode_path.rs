@@ -29,6 +29,13 @@ pub(crate) enum PlanStep {
 pub(crate) struct PlanPath(SmallVec<[PlanStep; 4]>);
 
 impl PlanPath {
+    pub(in crate::scan) fn is_top_level(&self) -> bool {
+        matches!(
+            self.0.as_slice(),
+            [PlanStep::Root] | [PlanStep::Root, PlanStep::Field(_)]
+        )
+    }
+
     pub(crate) fn in_list(&self) -> bool {
         self.0.iter().any(|step| {
             matches!(
