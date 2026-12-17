@@ -61,11 +61,12 @@ impl PartitionSource for Chunks {
 
 #[test]
 fn tightening_between_remote_completions_applies_to_both_chunks() -> VortexResult<()> {
-    check_tightening(128, None)?;
-    check_tightening(64 * 1024, Some(100))
+    check_tightening(128, None, false)?;
+    check_tightening(64 * 1024, Some(100), false)?;
+    check_tightening(64 * 1024, None, true)
 }
 
-fn check_tightening(bytes: u32, initial: Option<i64>) -> VortexResult<()> {
+fn check_tightening(bytes: u32, initial: Option<i64>, dynamic_lower: bool) -> VortexResult<()> {
     let sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
     let dtype = DType::Struct(
         StructFields::new(
@@ -92,7 +93,19 @@ fn check_tightening(bytes: u32, initial: Option<i64>) -> VortexResult<()> {
         true,
         col("k"),
     );
-    let predicate = and(gt_eq(col("k"), lit(0_i64)), threshold).bind(&dtype)?;
+    let lower = if dynamic_lower {
+        dynamic(
+            CompareOperator::Gte,
+            || Some(ScalarValue::from(0_i64)),
+            DType::Primitive(PType::I64, Nullability::NonNullable),
+            true,
+            col("k"),
+        )
+    } else {
+        gt_eq(col("k"), lit(0_i64))
+    };
+    let filters = and(lower, threshold);
+    let predicate = filters.clone().bind(&dtype)?;
     let request = ScanRequest::project_columns(
         &dtype,
         Some(predicate.clone()),
@@ -110,7 +123,15 @@ fn check_tightening(bytes: u32, initial: Option<i64>) -> VortexResult<()> {
             .traversal_constraints(false, false, true, None)
             .feedback)
     };
-    let feedback = if initial.is_some() {
+    if dynamic_lower {
+        let guarded = ScanRequest::project_columns(
+            &dtype,
+            Some(and(gt_eq(col("k"), lit(-1_i64)), filters).bind(&dtype)?),
+            ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
+        )?;
+        assert_eq!(classify(guarded)?, Feedback::InitialFilter);
+    }
+    let feedback = if initial.is_some() || dynamic_lower {
         Feedback::BoundPredicate
     } else {
         Feedback::AwaitingInitialBound
@@ -118,10 +139,10 @@ fn check_tightening(bytes: u32, initial: Option<i64>) -> VortexResult<()> {
     assert_eq!(classify(aggregate)?, feedback);
     assert_eq!(
         classify(request.clone())?,
-        if initial.is_some() {
-            Feedback::BoundPredicate
-        } else {
+        if feedback == Feedback::AwaitingInitialBound {
             Feedback::InitialFilter
+        } else {
+            feedback
         }
     );
     let scan = Scan::open_with_scheduler(
