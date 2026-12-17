@@ -60,8 +60,15 @@ impl VectorRef {
             //   branch requires a `u64`-aligned offset, so the buffer contains every word.
             // - `shared_buffer` keeps the bitmap alive while DuckDB reads it.
             unsafe { self.set_validity_data(u64_offset, len, validity_data) };
-        } else {
-            let ones = bits.slice(offset..offset + len).true_count();
+        } else if len <= 2048 {
+            let words = len.div_ceil(64);
+            let mut scratch = [0u64; 32];
+            let ones = copy_from_slice(
+                &mut scratch[..words],
+                bits.inner().as_slice(),
+                bits.offset() + offset,
+                len,
+            );
             if ones == 0 {
                 self.set_all_false_validity();
                 return true;
@@ -70,12 +77,21 @@ impl VectorRef {
                 self.set_all_true_validity();
                 return false;
             }
-            copy_from_slice(
+            unsafe { self.ensure_validity_slice(len) }.copy_from_slice(&scratch[..words]);
+        } else {
+            let ones = copy_from_slice(
                 unsafe { self.ensure_validity_slice(len) },
                 bits.inner().as_slice(),
                 bits.offset() + offset,
                 len,
             );
+            if ones == 0 {
+                self.set_all_false_validity();
+                return true;
+            }
+            if ones == len {
+                self.set_all_true_validity();
+            }
         }
         false
     }

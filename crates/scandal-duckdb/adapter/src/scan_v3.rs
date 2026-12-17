@@ -79,7 +79,7 @@ pub fn is_remote_path(path: &str) -> bool {
     // Absolute local paths and Windows drive paths cannot have a URI scheme.
     // Lazy plan bindings may introduce other objects after initial registration,
     // so classify each issued read even when no remote object was declared at bind.
-    if path.starts_with('/') || !path.contains("://") {
+    if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') {
         return false;
     }
     match path.split_once("://") {

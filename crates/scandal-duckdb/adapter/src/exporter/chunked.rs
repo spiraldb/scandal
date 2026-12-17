@@ -86,12 +86,13 @@ impl ChunkedExporter {
         for i in pieces {
             let start = self.chunk_offsets[i].max(offset);
             let end = self.chunk_offsets[i + 1].min(offset + len);
-            if let Some(part) = self.chunks[i].as_dictionary() {
-                part.write_codes(
-                    start - self.chunk_offsets[i],
-                    &mut codes[start - offset..end - offset],
-                )?;
-            }
+            let Some(part) = self.chunks[i].as_dictionary() else {
+                return Ok(false);
+            };
+            part.write_codes(
+                start - self.chunk_offsets[i],
+                &mut codes[start - offset..end - offset],
+            )?;
         }
         vector.reuse_dictionary(dict.values(), &sel_vec, len)?;
         Ok(true)

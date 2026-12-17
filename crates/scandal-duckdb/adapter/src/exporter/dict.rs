@@ -104,20 +104,24 @@ pub(crate) fn new_exporter_with_flatten(
         );
     }
 
-    // Avoid building a dictionary when every code resolves to NULL.
-    if !values.is_empty()
-        && values.dtype().is_nullable()
-        && matches!(
-            values.validity()?,
-            vortex_array::validity::Validity::AllInvalid
-        )
-    {
-        return Ok(all_invalid::new_exporter());
-    }
+    let reusable_dict = if let Some(cached) = cache.get_dictionary(values, nulls.is_some()) {
+        cached
+    } else {
+        // Avoid building a dictionary when every code resolves to NULL.
+        if !values.is_empty()
+            && values.dtype().is_nullable()
+            && values
+                .validity()?
+                .execute_mask(values.len(), ctx)?
+                .all_false()
+        {
+            return Ok(all_invalid::new_exporter());
+        }
+        cache.dictionary(values.clone(), ctx, nulls.is_some())?
+    };
 
     let codes = codes.clone().execute::<PrimitiveArray>(ctx)?;
     let values_len = values.len();
-    let reusable_dict = cache.dictionary(values.clone(), ctx, nulls.is_some())?;
 
     match_each_integer_ptype!(codes.ptype(), |I| {
         Ok(Box::new(DictExporter {

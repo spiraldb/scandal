@@ -53,7 +53,7 @@ struct LocalSharedShard {
 
 pub(crate) struct DuckDbFileSystem {
     client_context: ClientContextPtr,
-    expected: Option<(ObjectRevision, u64)>,
+    expected: Option<(ObjectIdentity, ObjectRevision, u64)>,
     session: VortexSession,
     /// Lock-free sharded cache of parallel-safe local handles (`pread` / `OVERLAPPED`).
     local_shared: [LocalSharedShard; LOCAL_SHARDS],
@@ -211,16 +211,19 @@ impl DuckDbFileSystem {
         id: ObjectId,
         identity: &ObjectIdentity,
     ) -> VortexResult<Option<SnapshotReader>> {
-        let is_local = self
+        let local = self
             .local_shard(id)
             .slots
             .load()
             .iter()
-            .any(|(object, _)| *object == id);
-        if is_local {
-            return Ok(LocalStamp::from_path(&identity.location).ok().map(|stamp| {
-                SnapshotReader::Local(self.session.clone(), identity.clone(), stamp)
-            }));
+            .find(|(object, _)| *object == id)
+            .map(|(_, f)| Arc::clone(f));
+        if let Some(file) = local {
+            return Ok(Some(SnapshotReader::Pinned(Arc::new(HandleReader {
+                file,
+                session: self.session.clone(),
+                identity: identity.clone(),
+            }))));
         }
         if let Some(file) = self.take_idle_exclusive(id) {
             if let Some(revision) = file.version()? {
@@ -288,24 +291,11 @@ impl ObjectReader for DuckDbFileSystem {
         }
 
         let opened = FsFile::open(self.client_context.0, &identity.location)?;
-        if let Some((expected_identity, expected)) = &self.expected
+        if let Some((expected_identity, revision, size)) = &self.expected
             && identity == expected_identity
+            && (opened.version()?.as_ref() != Some(revision) || opened.size()? != *size)
         {
-            match expected {
-                ExpectedObject::Version(revision, size) => {
-                    if opened.version()?.as_ref() != Some(revision) || opened.size()? != *size {
-                        vortex_bail!("object changed since DuckDB bound its statistics");
-                    }
-                }
-                ExpectedObject::Local(stamp) => {
-                    let current = LocalStamp::from_path(&identity.location).map_err(|e| {
-                        vortex_err!("failed to stat bound file {}: {e}", identity.location)
-                    })?;
-                    if &current != stamp {
-                        vortex_bail!("object changed since DuckDB bound its statistics");
-                    }
-                }
-            }
+            vortex_bail!("object changed since DuckDB bound its statistics");
         }
         match SharedLocalFsFile::try_from_fs_file(opened) {
             Ok(shared) => {
@@ -331,43 +321,8 @@ unsafe impl Sync for ClientContextPtr {}
 /// stateless and safe to invoke concurrently across threads.
 struct SharedLocalFsFile(FsFile);
 
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct LocalStamp {
-    len: u64,
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-    mtime: Option<std::time::SystemTime>,
-}
-
-impl LocalStamp {
-    fn from_path(path: &str) -> std::io::Result<Self> {
-        let meta = std::fs::metadata(path)?;
-        #[cfg(unix)]
-        let (dev, ino) = {
-            use std::os::unix::fs::MetadataExt;
-            (meta.dev(), meta.ino())
-        };
-        Ok(Self {
-            len: meta.len(),
-            #[cfg(unix)]
-            dev,
-            #[cfg(unix)]
-            ino,
-            mtime: meta.modified().ok(),
-        })
-    }
-}
-
-#[derive(Clone)]
-enum ExpectedObject {
-    Version(ObjectRevision, u64),
-    Local(LocalStamp),
-}
-
 pub(crate) enum SnapshotReader {
-    Local(VortexSession, ObjectIdentity, LocalStamp),
+    Pinned(Arc<dyn ObjectReader>),
     Version(VortexSession, ObjectIdentity, ObjectRevision, u64),
 }
 
@@ -378,24 +333,35 @@ impl SnapshotReader {
         &self,
         context: cpp::duckdb_client_context,
     ) -> Arc<dyn ObjectReader> {
-        let reader = match self {
-            Self::Local(session, identity, stamp) => {
-                // SAFETY: the caller guarantees the execution context lifetime.
-                let mut r = unsafe { DuckDbFileSystem::new(context, session.clone()) };
-                r.expected = Some((identity.clone(), ExpectedObject::Local(stamp.clone())));
-                r
-            }
+        match self {
+            Self::Pinned(reader) => Arc::clone(reader),
             Self::Version(session, identity, revision, size) => {
                 // SAFETY: the caller guarantees the execution context lifetime.
-                let mut r = unsafe { DuckDbFileSystem::new(context, session.clone()) };
-                r.expected = Some((
-                    identity.clone(),
-                    ExpectedObject::Version(revision.clone(), *size),
-                ));
-                r
+                let mut reader = unsafe { DuckDbFileSystem::new(context, session.clone()) };
+                reader.expected = Some((identity.clone(), revision.clone(), *size));
+                Arc::new(reader)
             }
-        };
-        Arc::new(reader)
+        }
+    }
+}
+
+struct HandleReader {
+    file: Arc<SharedLocalFsFile>,
+    session: VortexSession,
+    identity: ObjectIdentity,
+}
+
+impl ObjectReader for HandleReader {
+    fn read(
+        &self,
+        _: ObjectId,
+        identity: &ObjectIdentity,
+        read: ByteRead,
+    ) -> VortexResult<PhysicalReadResult> {
+        if identity != &self.identity {
+            vortex_bail!("bound reader cannot serve another object");
+        }
+        self.file.read_at(&self.session, read)
     }
 }
 

@@ -83,6 +83,17 @@ impl ConversionCache {
         })
     }
 
+    pub(super) fn get_dictionary(
+        &self,
+        values: &ArrayRef,
+        null_slot: bool,
+    ) -> Option<Arc<ReusableDict>> {
+        self.dict_cache
+            .lock()
+            .get(&(values.addr(), null_slot))
+            .map(Arc::clone)
+    }
+
     pub(super) fn dictionary(
         &self,
         values: ArrayRef,
