@@ -19,8 +19,8 @@ use vortex_layout::layouts::struct_::Struct;
 use vortex_layout::layouts::zoned::Zoned;
 use vortex_session::VortexSession;
 
-use scandal::compile::evidence::ZoneFacts;
-use scandal::compile::{CompiledConjunct, ZoneStats};
+use scandal::compile::CompiledConjunct;
+use scandal::compile::evidence::{ProofColumn, ZoneTable};
 use scandal::io::ObjectId;
 use scandal::plan::{BoundFieldExt, FieldOrdinal, IoContext, ZoneSource};
 
@@ -126,7 +126,7 @@ impl ZoneInputs for FileZoneMaps<'_> {
         parts: &Self::Descriptor,
         demand: &ZoneDemand<'_>,
         io: &mut IoContext<'_>,
-    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+    ) -> VortexResult<Option<ProofColumn>> {
         let root = self.footer.layout();
         let dtype = input.dtype();
         demand
@@ -138,7 +138,7 @@ impl ZoneInputs for FileZoneMaps<'_> {
                 |part, scope| async move {
                     let mut session = scope.session();
                     let mut io = IoContext::new(&scope, &mut session);
-                    self.decode_stats(part, dtype, &mut io).await
+                    self.decode_table(part, dtype, &mut io).await
                 },
             )
             .await
@@ -242,12 +242,12 @@ impl FileZoneMaps<'_> {
         Ok(())
     }
 
-    async fn decode_stats(
+    async fn decode_table(
         &self,
         part: &StatsTable,
         dtype: &DType,
         io: &mut IoContext<'_>,
-    ) -> VortexResult<Option<Arc<[Option<ZoneStats>]>>> {
+    ) -> VortexResult<Option<Arc<dyn ZoneTable>>> {
         let table = &part.layout;
         let aggregates = Arc::clone(&part.aggregates);
         let zone_len = part.zone_len;
@@ -260,9 +260,8 @@ impl FileZoneMaps<'_> {
             if let Some(hit) = cache.as_ref().and_then(|c| c.table(object, id))
                 && hit.raw.len() == zones
                 && hit.columns.matches(dtype, zone_len, rows, &aggregates)
-                && let Some(stats) = hit.stats.get()
             {
-                return Ok(Some(Arc::clone(stats)));
+                return Ok(Some(hit));
             }
             let handle = if cache
                 .as_ref()
@@ -315,7 +314,7 @@ impl FileZoneMaps<'_> {
                     {
                         return Ok(None);
                     }
-                    decoded.stats(&mut ctx).map(Some)
+                    Ok(Some(decoded as Arc<dyn ZoneTable>))
                 })
                 .await;
         }

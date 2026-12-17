@@ -19,7 +19,7 @@ use vortex_session::VortexSession;
 use super::resident::ResidentSelection;
 use crate::compile::CompiledConjunct;
 use crate::compile::evidence::ProofBatch;
-use crate::compile::evidence::{CompiledProof, ResidentProof, ZoneFacts};
+use crate::compile::evidence::{CompiledProof, ProofColumn, ResidentProof};
 use crate::format::ExpansionRequest;
 use crate::plan::{BooleanOperator, FieldOrdinal, IoContext, RowSet, ZoneSource};
 use crate::scan::EvidencePolicy;
@@ -58,7 +58,7 @@ pub trait ZoneInputs: Sync {
         descriptor: &Self::Descriptor,
         demand: &ZoneDemand<'_>,
         io: &mut IoContext<'_>,
-    ) -> impl Future<Output = VortexResult<Option<Arc<ZoneFacts>>>> + Send;
+    ) -> impl Future<Output = VortexResult<Option<ProofColumn>>> + Send;
 }
 
 /// Surviving file-relative windows and their cardinality.
@@ -97,11 +97,11 @@ pub struct OpeningEvidence<'a, S: ZoneInputs> {
 struct Input<D> {
     key: BoundExpression,
     descriptor: Option<D>,
-    facts: Option<Arc<ZoneFacts>>,
+    facts: Option<ProofColumn>,
 }
 
 impl<D> Input<D> {
-    fn resolve(&mut self, facts: Option<Arc<ZoneFacts>>) {
+    fn resolve(&mut self, facts: Option<ProofColumn>) {
         if facts.is_none() {
             self.descriptor = None;
         }
@@ -359,6 +359,7 @@ impl<'a, S: ZoneInputs> OpeningEvidence<'a, S> {
         let budget = io.admission_width(None).min(self.width);
         let width = budget.min(missing.len().max(1));
         let demand = &ZoneDemand {
+            session: self.session,
             live,
             policy: self.policy,
             width: budget / width,
@@ -404,20 +405,20 @@ impl<'a, S: ZoneInputs> OpeningEvidence<'a, S> {
             .into_iter()
             .filter_map(|id| {
                 let input = &self.inputs[id];
-                Some((input.key.clone(), Arc::clone(input.facts.as_ref()?)))
+                Some((input.key.clone(), input.facts.clone()?))
             })
             .collect();
         let proof = Arc::clone(proof);
         let rows = self.rows;
         let session = self.session.clone();
         io.compute(move |_| {
-            let result = proof.evaluate_resident(
+            let result = proof.evaluate_columns(
                 rows,
                 |input| {
                     Ok(inputs
                         .iter()
                         .find(|(key, _)| key == input)
-                        .map(|(_, facts)| Arc::clone(facts)))
+                        .map(|(_, facts)| facts.clone()))
                 },
                 &mut session.create_execution_ctx(),
             )?;

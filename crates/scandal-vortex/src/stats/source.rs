@@ -10,7 +10,8 @@ use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
-use vortex_array::{ArrayRef, VortexSessionExecute};
+use vortex_array::stats::Stat;
+use vortex_array::{ArrayRef, ExecutionCtx, VortexSessionExecute};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_file::SegmentSpec;
 use vortex_layout::LayoutRef;
@@ -20,7 +21,7 @@ use vortex_layout::layouts::zoned::Zoned;
 use vortex_session::VortexSession;
 
 use scandal::compile::ZoneStats;
-use scandal::compile::evidence::ZoneFacts;
+use scandal::compile::evidence::{ZoneFacts, ZoneTable};
 use scandal::io::ObjectId;
 use scandal::plan::{
     AggRequest, EvidenceCost, IoContext, MetadataRequest, ResidentAggregates, ZoneBounds,
@@ -84,6 +85,23 @@ impl ZoneWindow {
     fn aligned(&self) -> bool {
         self.rows.start.is_multiple_of(self.zone_len)
             && (self.rows.end == self.full_rows || self.rows.end.is_multiple_of(self.zone_len))
+    }
+
+    fn proof_column(
+        &self,
+        table: &DecodedTable,
+        agg: &AggregateFnRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        // Directional extrema still bound a subrange. Counts do not.
+        if !self.aligned() && !matches!(Stat::from_aggregate_fn(agg), Some(Stat::Min | Stat::Max)) {
+            return Ok(None);
+        }
+        table
+            .columns
+            .proof_column(agg, ctx)?
+            .map(|column| column.slice(self.ordinals.clone()))
+            .transpose()
     }
 
     fn coverage(&self, zone: usize) -> Option<(usize, u64, u64)> {
@@ -199,13 +217,11 @@ impl VortexZoneSource {
         stat_dtype: &DType,
     ) -> VortexResult<Option<ArrayRef>> {
         let aligned = self.window.aligned();
-        if aligned
-            && let Some(arr) = table
-                .columns
-                .proof_column(agg, &mut self.session.create_execution_ctx())?
+        if let Some(arr) =
+            self.window
+                .proof_column(table, agg, &mut self.session.create_execution_ctx())?
         {
-            return align_stat_dtype(arr.slice(self.window.ordinals.clone())?, stat_dtype)
-                .map(Some);
+            return align_stat_dtype(arr, stat_dtype).map(Some);
         }
         // Dynamic proofs use the same weakened counts as resident proofs.
         let projected = match projected {
@@ -287,6 +303,25 @@ impl ZoneSource for VortexZoneSource {
 
     fn zone_stat_cost(&self) -> Option<EvidenceCost> {
         self.cost()
+    }
+
+    fn resident_zone_table(
+        &self,
+        input: &BoundExpression,
+    ) -> VortexResult<Option<Arc<dyn ZoneTable>>> {
+        if !self.describes(input) {
+            return Ok(None);
+        }
+        let Some(resident) = self.resident_table() else {
+            return Ok(None);
+        };
+        Ok(self.decode_table(resident)?.map(|table| {
+            Arc::new(table::WindowTable {
+                table,
+                window: self.window.clone(),
+                session: self.session.clone(),
+            }) as Arc<dyn ZoneTable>
+        }))
     }
 
     fn resident_zone_facts(

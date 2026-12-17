@@ -9,7 +9,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use super::{BoundExpression, EvidenceCost, MetadataRequest, Plan, SecondaryIndex, ZoneSource};
-use crate::compile::evidence::{CompiledProof, ResidentProof, ZoneFacts};
+use crate::compile::evidence::{CompiledProof, ProofColumn, ResidentProof};
 
 /// Evidence belongs to an exact child snapshot, even when another child has
 /// the same type and row count. Only plan constructors can issue a binding.
@@ -115,7 +115,7 @@ impl ZoneBinding {
 /// acquisition decision only consults resident metadata.
 pub(crate) struct FieldProofs<'a> {
     plan: &'a Plan,
-    inputs: Vec<(BoundExpression, Option<Arc<ZoneFacts>>)>,
+    inputs: Vec<(BoundExpression, Option<ProofColumn>)>,
 }
 
 impl Plan {
@@ -136,7 +136,7 @@ impl FieldProofs<'_> {
         let Plan::Struct { row_count, fields } = self.plan else {
             return Ok(None);
         };
-        proof.evaluate_resident(
+        proof.evaluate_columns(
             *row_count,
             |input| {
                 if let Some((_, hit)) = self.inputs.iter().find(|(key, _)| key == input) {
@@ -146,12 +146,19 @@ impl FieldProofs<'_> {
                     && source.zone_stat_cost() == Some(EvidenceCost::InMemory)
                 {
                     let root = BoundExpression::new_root(input.dtype().clone());
-                    source
-                        .resident_zone_facts(Some(&root))?
-                        .filter(|facts| {
-                            facts.describes(&root) && facts.matches_bounds(&source.zone_bounds())
+                    let bounds = source.zone_bounds();
+                    if let Some(table) = source.resident_zone_table(&root)? {
+                        Some(ProofColumn::Table {
+                            input: input.clone(),
+                            bounds,
+                            table,
                         })
-                        .map(|facts| Arc::new(facts.for_field(input)))
+                    } else {
+                        source
+                            .resident_zone_facts(Some(&root))?
+                            .filter(|facts| facts.describes(&root) && facts.matches_bounds(&bounds))
+                            .map(|facts| ProofColumn::Facts(Arc::new(facts.for_field(input))))
+                    }
                 } else {
                     None
                 };

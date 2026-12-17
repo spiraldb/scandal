@@ -3,14 +3,96 @@
 
 use std::sync::Arc;
 
-use vortex_array::ExecutionCtx;
+use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::expr::BoundExpression;
+use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
-use super::{CompiledProof, EvidenceEvaluator, ZoneFacts};
+use super::{CompiledProof, ZoneFacts};
+use crate::compile::ZoneStats;
 use crate::kernel::zone_set::ZoneSet;
 use crate::plan::{RowSet, ZoneBounds, ZoneStatRequest};
+
+/// A resident physical table in its original zone order. Implementations may
+/// expose individual statistics without unpacking a row for every zone.
+pub trait ZoneTable: Send + Sync {
+    fn zones(&self) -> usize;
+
+    /// Conservative per-zone facts for refinement and scalar fallback.
+    fn stats(&self, ctx: &mut ExecutionCtx) -> VortexResult<Arc<[Option<ZoneStats>]>>;
+
+    /// Return one value per zone, with nulls for unknowns, or None to fall
+    /// back to facts. Directional bounds are for proofs only, never exact
+    /// aggregate partials. Apply the same safety checks as for scalar facts.
+    fn proof_column(
+        &self,
+        _agg: &AggregateFnRef,
+        _ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        Ok(None)
+    }
+}
+
+/// Proof evidence for one physical input in the owner's coordinates.
+#[derive(Clone)]
+pub enum ProofColumn {
+    Facts(Arc<ZoneFacts>),
+    Table {
+        input: BoundExpression,
+        bounds: ZoneBounds,
+        table: Arc<dyn ZoneTable>,
+    },
+}
+
+impl ProofColumn {
+    fn bounds(&self) -> &ZoneBounds {
+        match self {
+            Self::Facts(facts) => facts.bounds(),
+            Self::Table { bounds, .. } => bounds,
+        }
+    }
+
+    fn describes(&self, key: &BoundExpression) -> bool {
+        match self {
+            Self::Facts(facts) => facts.describes(key),
+            Self::Table {
+                input,
+                bounds,
+                table,
+            } => input == key && bounds.len() == table.zones(),
+        }
+    }
+
+    fn facts(&self, ctx: &mut ExecutionCtx) -> VortexResult<Arc<ZoneFacts>> {
+        match self {
+            Self::Facts(facts) => Ok(Arc::clone(facts)),
+            Self::Table {
+                input,
+                bounds,
+                table,
+            } => Ok(Arc::new(ZoneFacts::shared_column(
+                bounds.clone(),
+                input.clone(),
+                table.stats(ctx)?,
+            )?)),
+        }
+    }
+
+    fn bind(
+        &self,
+        request: ZoneStatRequest<'_>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        match self {
+            Self::Facts(facts) => facts.bind(request),
+            Self::Table { table, .. } => match table.proof_column(request.agg, ctx)? {
+                Some(column) => Ok(Some(column)),
+                None => self.facts(ctx)?.bind(request),
+            },
+        }
+    }
+}
 
 /// Proven intervals for one proof in its owner's physical coordinates.
 #[derive(Debug)]
@@ -36,13 +118,26 @@ impl CompiledProof {
         mut resolve: impl FnMut(&BoundExpression) -> VortexResult<Option<Arc<ZoneFacts>>>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ResidentProof>> {
+        self.evaluate_columns(
+            rows,
+            |input| Ok(resolve(input)?.map(ProofColumn::Facts)),
+            ctx,
+        )
+    }
+
+    pub(crate) fn evaluate_columns(
+        &self,
+        rows: u64,
+        mut resolve: impl FnMut(&BoundExpression) -> VortexResult<Option<ProofColumn>>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ResidentProof>> {
         let mut inputs = Vec::new();
         for slot in &*self.stat_slots {
             if !slot.shareable || inputs.iter().any(|(key, _)| key == &slot.input) {
                 continue;
             }
             let facts = resolve(&slot.input)?
-                .filter(|facts| facts.describes(&slot.input) && facts.bounds.covers(rows));
+                .filter(|facts| facts.describes(&slot.input) && facts.bounds().covers(rows));
             inputs.push((slot.input.clone(), facts));
         }
         let Some(bounds) = ZoneBounds::refinement(
@@ -52,25 +147,30 @@ impl CompiledProof {
         ) else {
             return Ok(None);
         };
-        for facts in inputs.iter_mut().filter_map(|(_, f)| f.as_mut()) {
-            if !facts.matches_bounds(&bounds) {
-                *facts = Arc::new(facts.refine(&bounds)?);
+        for column in inputs.iter_mut().filter_map(|(_, f)| f.as_mut()) {
+            // A split zone can inherit bounds but not counts or exact partials.
+            if column.bounds() != &bounds {
+                *column = ProofColumn::Facts(Arc::new(column.facts(ctx)?.refine(&bounds)?));
             }
         }
-        let mask = EvidenceEvaluator::eval_compiled_proof_in_memory(
-            self,
+        let mask = self.evaluate_bound(
             &bounds,
-            |input, agg, stat_dtype| match inputs
-                .iter()
-                .find(|(key, _)| key == input)
-                .and_then(|(_, facts)| facts.as_ref())
-            {
-                Some(facts) => facts.bind(ZoneStatRequest {
-                    input,
-                    agg,
-                    stat_dtype,
-                }),
-                None => Ok(None),
+            |slot, ctx| {
+                let Some(column) = inputs
+                    .iter()
+                    .find(|(key, _)| key == &slot.input)
+                    .and_then(|(_, column)| column.as_ref())
+                else {
+                    return Ok(None);
+                };
+                column.bind(
+                    ZoneStatRequest {
+                        input: &slot.input,
+                        agg: &slot.agg,
+                        stat_dtype: &slot.stat_dtype,
+                    },
+                    ctx,
+                )
             },
             ctx,
         )?;

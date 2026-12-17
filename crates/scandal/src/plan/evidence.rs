@@ -1,4 +1,4 @@
-use crate::compile::evidence::ZoneFacts;
+use crate::compile::evidence::{ZoneFacts, ZoneTable};
 use crate::kernel::RowSet;
 use crate::plan::{
     AggRequest, ColumnSelection, FieldOrdinal, IoContext, MetadataRequest, RowSpan, ZoneBounds,
@@ -261,6 +261,16 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
         &self,
         _input: Option<&BoundExpression>,
     ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+        Ok(None)
+    }
+
+    /// Optional columnar alternative to resident facts for proofs. The table
+    /// must cover this exact input and partition, including any clipped edges.
+    /// Never acquire missing evidence here.
+    fn resident_zone_table(
+        &self,
+        _input: &BoundExpression,
+    ) -> VortexResult<Option<Arc<dyn ZoneTable>>> {
         Ok(None)
     }
 

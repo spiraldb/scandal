@@ -285,35 +285,37 @@ impl VortexZoneTable {
         Ok(slot.get_or_init(|| column).clone())
     }
 
-    /// Materialize scalar evidence once for Scandal's cross-column proofs.
+    /// Materialize the full set of scalar facts only for whole-table consumers.
     pub(crate) fn stats(&self, ctx: &mut ExecutionCtx) -> VortexResult<Arc<[Option<ZoneStats>]>> {
+        (0..self.zones())
+            .map(|z| self.stat_at(z, ctx).map(Some))
+            .collect()
+    }
+
+    pub(crate) fn stat_at(&self, z: usize, ctx: &mut ExecutionCtx) -> VortexResult<ZoneStats> {
         let min = self.min.as_ref().or(self.bounded_min.as_ref());
         let max = self.max.as_ref().or(self.bounded_max.as_ref());
-        (0..self.zones())
-            .map(|z| {
-                let count = |counts: Option<&Counts>| {
-                    counts
-                        .and_then(|c| c.known(z))
-                        .filter(|n| *n <= self.rows[z])
-                };
-                let min_sc = min.map(|c| c.execute_scalar(z, ctx)).transpose()?;
-                let max_sc = max.map(|c| c.execute_scalar(z, ctx)).transpose()?;
-                let exact = (self.exact_min.value(z) && self.exact_max.value(z))
-                    || (self.min.is_none()
-                        && self.max.is_none()
-                        && self.bounded_min.is_some()
-                        && self.bounded_max.is_some()
-                        && matches!((&min_sc, &max_sc), (Some(a), Some(b)) if !a.is_null() && !b.is_null() && a == b));
-                Ok(Some(ZoneStats::from_raw_bounds(
-                    min_sc,
-                    max_sc,
-                    count(self.null_count.as_ref()),
-                    count(self.nan_count.as_ref()),
-                    exact,
-                    &self.dtype,
-                )))
-            })
-            .collect()
+        let count = |counts: Option<&Counts>| {
+            counts
+                .and_then(|c| c.known(z))
+                .filter(|n| *n <= self.rows[z])
+        };
+        let min_sc = min.map(|c| c.execute_scalar(z, ctx)).transpose()?;
+        let max_sc = max.map(|c| c.execute_scalar(z, ctx)).transpose()?;
+        let exact = (self.exact_min.value(z) && self.exact_max.value(z))
+            || (self.min.is_none()
+                && self.max.is_none()
+                && self.bounded_min.is_some()
+                && self.bounded_max.is_some()
+                && matches!((&min_sc, &max_sc), (Some(a), Some(b)) if !a.is_null() && !b.is_null() && a == b));
+        Ok(ZoneStats::from_raw_bounds(
+            min_sc,
+            max_sc,
+            count(self.null_count.as_ref()),
+            count(self.nan_count.as_ref()),
+            exact,
+            &self.dtype,
+        ))
     }
 
     /// Rows in each zone.

@@ -3,11 +3,12 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt, stream};
+use vortex_array::VortexSessionExecute;
 use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
+use vortex_session::VortexSession;
 
-use crate::compile::ZoneStats;
-use crate::compile::evidence::ZoneFacts;
+use crate::compile::evidence::{ProofColumn, ZoneFacts, ZoneTable};
 use crate::io::IoScope;
 use crate::plan::{IoContext, RowSet, ZoneBounds};
 use crate::scan::EvidencePolicy;
@@ -22,6 +23,7 @@ pub struct ZonePart<T> {
 
 /// Only ranges that still contain candidates can require more evidence.
 pub struct ZoneDemand<'a> {
+    pub(super) session: &'a VortexSession,
     pub(super) live: &'a RowSet,
     pub(super) policy: EvidencePolicy,
     pub(super) width: usize,
@@ -37,10 +39,10 @@ impl ZoneDemand<'_> {
         parts: &'a [ZonePart<T>],
         io: &mut IoContext<'_>,
         load: F,
-    ) -> VortexResult<Option<Arc<ZoneFacts>>>
+    ) -> VortexResult<Option<ProofColumn>>
     where
         F: Fn(&'a T, IoScope) -> Fut,
-        Fut: Future<Output = VortexResult<Option<Arc<[Option<ZoneStats>]>>>>,
+        Fut: Future<Output = VortexResult<Option<Arc<dyn ZoneTable>>>>,
     {
         let mut pending = (0..parts.len())
             .filter(|&i| {
@@ -57,21 +59,21 @@ impl ZoneDemand<'_> {
         if let [idx] = pending.as_slice() {
             let part = &parts[*idx];
             if part.rows == (0..rows) && part.zone_rows != 0 {
-                let Some(stats) = load(&part.table, io.child_scope()).await? else {
+                let Some(table) = load(&part.table, io.child_scope()).await? else {
                     return Ok(None);
                 };
-                if rows.div_ceil(part.zone_rows) != stats.len() as u64 {
+                if rows.div_ceil(part.zone_rows) != table.zones() as u64 {
                     return Ok(None);
                 }
                 let bounds = ZoneBounds::Fixed {
                     rows_per_zone: part.zone_rows,
                     row_count: rows,
                 };
-                return Ok(Some(Arc::new(ZoneFacts::shared_column(
+                return Ok(Some(ProofColumn::Table {
                     bounds,
-                    input.clone(),
-                    stats,
-                )?)));
+                    input: input.clone(),
+                    table,
+                }));
             }
         }
         // Prefer facts that cost no transfer. Restore physical order for the
@@ -82,8 +84,17 @@ impl ZoneDemand<'_> {
             .map(|i| {
                 let part = &parts[i];
                 let task = load(&part.table, io.child_scope());
+                let io = &*io;
                 async move {
-                    let stats = task.await?;
+                    let stats = if let Some(table) = task.await? {
+                        let session = self.session.clone();
+                        Some(
+                            io.compute(move |_| table.stats(&mut session.create_execution_ctx()))
+                                .await?,
+                        )
+                    } else {
+                        None
+                    };
                     Ok::<_, vortex_error::VortexError>((part.rows.clone(), part.zone_rows, stats))
                 }
             })
@@ -125,11 +136,11 @@ impl ZoneDemand<'_> {
                 bounds.push(cursor..rows);
                 stats.push(None);
             }
-            Ok(Some(Arc::new(ZoneFacts::column(
+            Ok(Some(ProofColumn::Facts(Arc::new(ZoneFacts::column(
                 ZoneBounds::Ragged(bounds.into()),
                 input,
                 stats,
-            )?)))
+            )?))))
         })
         .await
     }

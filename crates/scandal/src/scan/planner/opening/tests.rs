@@ -4,17 +4,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::plan::{ZoneBounds, ZoneSource};
 use futures::FutureExt;
 use futures::future::{BoxFuture, ready};
-use vortex_array::ArrayRef;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_expr::bound::{and, get_item, lit, lt};
 
 use super::{OpeningEvidence, PrunedWindows, ZoneDemand, ZoneInputs, ZonePart};
-use crate::compile::evidence::ZoneFacts;
+use crate::compile::evidence::{ProofColumn, ZoneTable};
 use crate::compile::{EvidenceEvaluator, ScanProgram, ZoneStats};
 use crate::io::{IoLimits, IoScheduler};
 use crate::plan::{BoundFieldExt, ColumnSelection, FieldOrdinal, IoContext};
@@ -60,7 +62,7 @@ impl ZoneInputs for Maps {
         id: &FieldOrdinal,
         demand: &ZoneDemand<'_>,
         io: &mut IoContext<'_>,
-    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+    ) -> VortexResult<Option<ProofColumn>> {
         let resident = Self::resident(id);
         let parts: Vec<_> = [0..3, 3..7, 7..10]
             .into_iter()
@@ -83,15 +85,60 @@ impl ZoneInputs for Maps {
                 if self.fail {
                     return Err(vortex_err!("broken table"));
                 }
-                Ok(Some(Arc::from([Some(ZoneStats {
-                    min: Some(Scalar::from(7_i32)),
-                    max: (!resident).then(|| Scalar::from(9_i32)),
+                let table = Table::new(vec![(7, (!resident).then_some(9))]);
+                Ok(Some(Arc::new(table) as Arc<dyn ZoneTable>))
+            })
+            .await
+    }
+}
+
+struct Table {
+    values: Vec<(i32, Option<i32>)>,
+    scalar_calls: AtomicUsize,
+}
+
+impl Table {
+    fn new(values: Vec<(i32, Option<i32>)>) -> Self {
+        Self {
+            values,
+            scalar_calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl ZoneTable for Table {
+    fn zones(&self) -> usize {
+        self.values.len()
+    }
+
+    fn stats(&self, _: &mut ExecutionCtx) -> VortexResult<Arc<[Option<ZoneStats>]>> {
+        self.scalar_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(self
+            .values
+            .iter()
+            .map(|&(min, max)| {
+                Some(ZoneStats {
+                    min: Some(Scalar::from(min)),
+                    max: max.map(Scalar::from),
                     null_count: Some(0),
                     nan_count: Some(0),
                     is_exact: true,
-                })])))
+                })
             })
-            .await
+            .collect())
+    }
+
+    fn proof_column(
+        &self,
+        agg: &AggregateFnRef,
+        _: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if !agg.is::<Min>() {
+            return Ok(None);
+        }
+        Ok(Some(
+            PrimitiveArray::from_option_iter(self.values.iter().map(|v| Some(v.0))).into_array(),
+        ))
     }
 }
 
@@ -143,6 +190,69 @@ impl Maps {
             .expect("inline")
             .map(|(windows, _)| windows)
     }
+}
+
+fn proven_rows(
+    filter: BoundExpression,
+    a: &Arc<Table>,
+    b: &Arc<Table>,
+    b_width: u64,
+) -> VortexResult<Vec<std::ops::Range<u64>>> {
+    let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+    let conjunct =
+        ScanProgram::compile_single_conjunct(filter, ColumnSelection::all(), None, &mut ctx);
+    let proof = conjunct.falsify_proof.expect("comparison proof");
+    let result = proof.evaluate_columns(
+        10,
+        |input| {
+            let (table, rows_per_zone) = if input == &field("a") {
+                (a, 5)
+            } else {
+                assert_eq!(input, &field("b"));
+                (b, b_width)
+            };
+            Ok(Some(ProofColumn::Table {
+                input: input.clone(),
+                bounds: ZoneBounds::Fixed {
+                    rows_per_zone,
+                    row_count: 10,
+                },
+                table: Arc::clone(table) as Arc<dyn ZoneTable>,
+            }))
+        },
+        &mut ctx,
+    )?;
+    let mut runs = Vec::new();
+    result
+        .expect("bound proof")
+        .rows()
+        .visit_runs(|r| runs.push(r));
+    Ok(runs)
+}
+
+#[test]
+fn native_minima_bind_directly_until_zone_cuts_diverge() -> VortexResult<()> {
+    let a = Arc::new(Table::new(vec![(7, Some(8)), (2, Some(3))]));
+    let b = Arc::new(Table::new(vec![(1, Some(4)), (8, Some(9))]));
+    let filter = and(lt(field("a"), lit(5_i32)), lt(field("b"), lit(5_i32)));
+    assert_eq!(proven_rows(filter.clone(), &a, &b, 5)?, vec![0..10]);
+    assert_eq!(a.scalar_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(b.scalar_calls.load(Ordering::Relaxed), 0);
+
+    // Both tables still have two zones, but neither rules out row 5.
+    assert_eq!(proven_rows(filter, &a, &b, 6)?, vec![0..5, 6..10]);
+    assert!(a.scalar_calls.load(Ordering::Relaxed) > 0);
+    assert!(b.scalar_calls.load(Ordering::Relaxed) > 0);
+    Ok(())
+}
+
+#[test]
+fn unavailable_native_maximum_uses_scalar_stats() -> VortexResult<()> {
+    let a = Arc::new(Table::new(vec![(2, Some(8)), (2, Some(3))]));
+    let filter = lt(lit(5_i32), field("a"));
+    assert_eq!(proven_rows(filter, &a, &a, 5)?, vec![5..10]);
+    assert!(a.scalar_calls.load(Ordering::Relaxed) > 0);
+    Ok(())
 }
 
 #[test]
