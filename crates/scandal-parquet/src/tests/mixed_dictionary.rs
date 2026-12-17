@@ -1,16 +1,23 @@
 use super::*;
+use parquet::file::metadata::ParquetMetaData;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
+use scandal::io::ObjectId;
 use scandal::kernel::LateMaterializationMode;
+use scandal::plan::{LeafNode, ProjectionReads, ReadBuffers};
+use vortex_array::buffer::BufferHandle;
+use vortex_buffer::ByteBuffer;
 
-#[test]
-fn sparse_projection_fetches_dictionary_only_for_selected_encoded_pages() -> VortexResult<()> {
-    const PAGE: usize = 128;
-    const ROWS: usize = 10 * PAGE;
-    let early = 2 * PAGE + 7;
-    let late = 9 * PAGE;
+use crate::ParquetColumnChunk;
+
+const PAGE: usize = 128;
+const ROWS: usize = 10 * PAGE;
+const EARLY: usize = 2 * PAGE + 7;
+const LATE: usize = 9 * PAGE;
+
+fn mixed_dictionary_file() -> VortexResult<(Bytes, Arc<ParquetMetaData>, Vec<i64>)> {
     let mut flags = vec![0_i64; ROWS];
-    flags[early] = 2;
-    flags[late] = 1;
+    flags[EARLY] = 2;
+    flags[LATE] = 1;
     let payload: Vec<_> = (0_i64..ROWS as i64).map(|i| i * 17 + 3).collect();
     let schema = Arc::new(Schema::new(vec![
         Field::new("flag", DataType::Int64, false),
@@ -45,6 +52,73 @@ fn sparse_projection_fetches_dictionary_only_for_selected_encoded_pages() -> Vor
             .parse_and_finish(&bytes)
             .map_err(pq_err)?,
     );
+    Ok((bytes, meta, payload))
+}
+
+#[test]
+fn sparse_projection_covering_every_page_combines_only_an_uncached_prefix() -> VortexResult<()> {
+    let (bytes, meta, _) = mixed_dictionary_file()?;
+    let chunk = meta.row_group(0).column(1);
+    let pages = meta
+        .page_index()
+        .and_then(|index| index.offset_index(0, 1))
+        .ok_or_else(|| vortex_err!("missing payload offset index"))?
+        .page_locations();
+    assert_eq!(pages.len(), ROWS / PAGE);
+    let sparse = RowSet::from_indices(
+        pages
+            .iter()
+            .map(|p| p.first_row_index.cast_unsigned() + 1)
+            .collect(),
+    )?;
+    let leaf = ParquetColumnChunk::new(
+        ObjectId(0),
+        bytes.len() as u64,
+        ROWS as u64,
+        0..ROWS as u64,
+        chunk.clone(),
+        chunk.column_descr_ptr(),
+        Some(Arc::from(pages.as_slice())),
+        DType::Primitive(PType::I64, Nullability::NonNullable),
+        Arc::default(),
+    );
+    let mut full = Vec::new();
+    leaf.reads(&RowSet::from_range(0..ROWS as u64), &mut full);
+    assert_eq!(full.len(), 1);
+    let mut projected = Vec::new();
+    assert_eq!(
+        leaf.projection_reads(&sparse, &ReadBuffers::empty(), &mut projected),
+        ProjectionReads::Complete
+    );
+    assert_eq!(projected, full);
+
+    let mut split = Vec::new();
+    leaf.reads(&sparse, &mut split);
+    assert_eq!(split.len(), 2);
+    let start = chunk
+        .dictionary_page_offset()
+        .ok_or_else(|| vortex_err!("missing dictionary"))?
+        .cast_unsigned();
+    let end = chunk.data_page_offset().cast_unsigned();
+    assert_eq!(split[0].target.read.response_range(None), Some(start..end));
+    let offset = usize::try_from(start).map_err(|e| vortex_err!("{e}"))?;
+    let prefix = bytes.slice(offset..offset + split[0].target.read.len());
+    let resident = ReadBuffers::from_entries(vec![(
+        split[0].target,
+        BufferHandle::new_host(ByteBuffer::from(prefix)),
+    )]);
+    projected.clear();
+    assert_eq!(
+        leaf.projection_reads(&sparse, &resident, &mut projected),
+        ProjectionReads::Complete
+    );
+    assert_eq!(projected, split);
+    Ok(())
+}
+
+#[test]
+fn sparse_projection_fetches_dictionary_only_for_selected_encoded_pages() -> VortexResult<()> {
+    let (bytes, meta, payload) = mixed_dictionary_file()?;
     let chunk = meta.row_group(0).column(1);
     assert!(!is_all_dictionary_encoded(chunk));
     let dict_start = chunk
@@ -53,9 +127,19 @@ fn sparse_projection_fetches_dictionary_only_for_selected_encoded_pages() -> Vor
     let dict_end = chunk.data_page_offset() as u64;
     let session = ParquetSession::new();
     for (flag, expected) in [
-        (1_i64, vec![payload[late]]),
-        (2, vec![payload[early]]),
-        (0, vec![payload[early], payload[late]]),
+        (1_i64, vec![payload[LATE]]),
+        (2, vec![payload[EARLY]]),
+        // Both dictionary and plain pages, with a gap between them.
+        (3, vec![payload[EARLY], payload[LATE]]),
+        // Sparse rows but no missing pages. Decode from one chunk buffer.
+        (
+            0,
+            payload
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &v)| (i != EARLY && i != LATE).then_some(v))
+                .collect(),
+        ),
     ] {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
         let object = scheduler.register(ObjectSpec::new(
@@ -70,7 +154,7 @@ fn sparse_projection_fetches_dictionary_only_for_selected_encoded_pages() -> Vor
             .with_target_morsel_rows(Some(ROWS as u64))
             .build(Arc::clone(&meta))?;
         let col = bound::col("flag", plan.dtype().clone());
-        let pred = if flag == 0 {
+        let pred = if flag == 3 {
             bound::gt_eq(col, bound::lit(1_i64))
         } else {
             bound::eq(col, bound::lit(flag))

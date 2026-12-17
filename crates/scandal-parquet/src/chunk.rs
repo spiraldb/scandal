@@ -324,6 +324,22 @@ impl LeafNode for ParquetColumnChunk {
         let Ok(ranges) = self.planned_ranges(rows) else {
             return ProjectionReads::Complete;
         };
+        // A sparse row selection can still need every page. Describe that
+        // input exactly as the full-column prefetch so pending demand joins
+        // the same transfer. Preserve independent keys for partial hits and
+        // for random probes, which use reads() directly.
+        if let [prefix, data] = ranges.as_slice()
+            && prefix.end == data.start
+            && data.end - prefix.start <= crate::metadata::MAX_SINGLE_READ_BYTES
+            && data.end - prefix.start == self.col_meta.compressed_size().cast_unsigned()
+            && buffers
+                .slice_range(self.object_id, prefix.clone())
+                .is_none()
+            && buffers.slice_range(self.object_id, data.clone()).is_none()
+        {
+            self.append_reads(std::slice::from_ref(&(prefix.start..data.end)), out);
+            return ProjectionReads::Complete;
+        }
         if let Some((prefix, data)) = self.split_dictionary(&ranges)
             && data_page_encodings(&self.col_meta).any(|encoding| !uses_dictionary(encoding))
             && let Some(locations) = self.page_locations.as_deref()

@@ -33,7 +33,7 @@ use super::page_index::{ChunkIndexes, PageIndexLeaves, PageIndexScan};
 use super::stats::ParquetStatsExtractor;
 
 /// Maximum chunk size for a single `ByteRead::Range` (`u32` length).
-const MAX_SINGLE_READ_BYTES: u64 = 1 << 30;
+pub(crate) const MAX_SINGLE_READ_BYTES: u64 = 1 << 30;
 
 /// Converts a `ParquetError` into a `VortexError`.
 #[inline]
