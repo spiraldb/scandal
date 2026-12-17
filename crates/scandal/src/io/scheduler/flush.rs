@@ -16,7 +16,7 @@ use crate::sync::CallbackPanicGuard;
 
 use super::demand::{
     CoalescedSlab, DeferredCacheDrops, DemandEntry, DemandEntryState, DemandKey, FetchSubscriber,
-    ImmediateResponse, Retainer, RetentionInterest, StripeDemand,
+    ImmediateResponse, Retainer, RetentionInterest, SlabInterest, StripeDemand,
 };
 use super::seeds::{SeedKey, SeedQueue};
 use super::{IoScheduler, PendingNotifications};
@@ -277,7 +277,12 @@ impl IoScheduler {
                             // A retaining consumer can outlive the scope that fetched
                             // the bytes. Register hits just like exact held entries.
                             if req.scope_retain() {
-                                slab.owners.insert((scope_id, norm_read));
+                                slab.owners
+                                    .insert((scope_id, norm_read), SlabInterest::Consumer);
+                            } else if is_fetch
+                                && let Some(interest) = slab.owners.get_mut(&(scope_id, norm_read))
+                            {
+                                *interest = SlabInterest::Consumer;
                             }
                             let buffer = &slab.buffer;
                             if is_fetch {

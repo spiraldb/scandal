@@ -56,6 +56,8 @@ pub use formats::{ScandalFormat, ScandalPartition, TableFormat};
 pub use join_counts::PreaggregateJoinCounts;
 pub use provider::{ScandalTableConfig, ScandalTableProvider, default_scandal_session};
 pub use scandal_datafusion_adapter::*;
+#[cfg(feature = "iceberg")]
+pub use scandal_iceberg::metadata::SnapshotSelector;
 pub use share::{
     ReuseGroupedSums, ShareExistenceChecks, ShareFilteredAggregates, ShareGroupedAggregates,
 };

@@ -1,0 +1,222 @@
+//! Iceberg v3 snapshot discovery from caller-supplied object bytes.
+//!
+//! Selection pins the schema and manifest list. Decode each listed manifest independently,
+//! then resolve the complete set before exposing files or scheduling delete reads.
+
+mod manifest;
+mod resolve;
+#[cfg(test)]
+mod tests;
+
+use flate2::read::MultiGzDecoder;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+
+use serde::Deserialize;
+use serde_json::Value;
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
+
+pub use manifest::{DecodedManifest, Manifest};
+pub use resolve::{DataFile, DeletionVector, ResolvedSnapshot};
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct TableMetadata {
+    format_version: i32,
+    table_uuid: String,
+    current_schema_id: i32,
+    schemas: Vec<Schema>,
+    next_row_id: i64,
+    current_snapshot_id: Option<i64>,
+    #[serde(default)]
+    snapshots: Vec<Snapshot>,
+    #[serde(default)]
+    refs: BTreeMap<String, Reference>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct Reference {
+    snapshot_id: i64,
+    #[serde(rename = "type")]
+    kind: ReferenceKind,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ReferenceKind {
+    Branch,
+    Tag,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct Snapshot {
+    snapshot_id: i64,
+    schema_id: Option<i32>,
+    sequence_number: i64,
+    manifest_list: String,
+    first_row_id: Option<i64>,
+    added_rows: Option<i64>,
+    key_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Schema {
+    pub schema_id: i32,
+    pub fields: Vec<Field>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Field {
+    pub id: i32,
+    pub name: String,
+    pub required: bool,
+    #[serde(rename = "type")]
+    pub field_type: Value,
+    pub initial_default: Option<Value>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum SnapshotSelector<'a> {
+    Current,
+    Id(i64),
+    Ref(&'a str),
+}
+
+#[derive(Clone, Debug)]
+pub struct SelectedSnapshot {
+    pub table_uuid: String,
+    pub snapshot_id: i64,
+    pub sequence_number: i64,
+    pub manifest_list: String,
+    pub schema: Schema,
+    pub first_row_id: Option<i64>,
+    pub added_rows: Option<i64>,
+    next_row_id: i64,
+    expected: Option<Vec<Manifest>>,
+}
+
+impl TableMetadata {
+    pub fn has_current_snapshot(&self) -> bool {
+        self.current_snapshot_id.is_some_and(|id| id >= 0)
+    }
+    pub fn current_schema(&self) -> VortexResult<&Schema> {
+        self.schemas
+            .iter()
+            .find(|s| s.schema_id == self.current_schema_id)
+            .ok_or_else(|| vortex_err!("missing current Iceberg schema"))
+    }
+    pub fn parse(bytes: &[u8]) -> VortexResult<Self> {
+        let mut json = Vec::new();
+        let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
+            MultiGzDecoder::new(bytes)
+                .read_to_end(&mut json)
+                .map_err(|e| vortex_err!("invalid Iceberg gzip metadata: {e}"))?;
+            json.as_slice()
+        } else {
+            bytes
+        };
+        let table: Self = serde_json::from_slice(bytes)
+            .map_err(|e| vortex_err!("invalid Iceberg table metadata: {e}"))?;
+        if table.format_version != 3 {
+            vortex_bail!("expected Iceberg format v3, got {}", table.format_version);
+        }
+        if table.table_uuid.is_empty() || table.next_row_id < 0 {
+            vortex_bail!("invalid Iceberg table UUID or next-row-id");
+        }
+        let mut snapshot_ids = BTreeSet::new();
+        for snapshot in &table.snapshots {
+            if snapshot.snapshot_id < 0 || !snapshot_ids.insert(snapshot.snapshot_id) {
+                vortex_bail!("invalid or duplicate Iceberg snapshot ID");
+            }
+        }
+        let mut schemas = BTreeSet::new();
+        for schema in &table.schemas {
+            let mut ids = BTreeSet::new();
+            let mut names = BTreeSet::new();
+            if !schemas.insert(schema.schema_id)
+                || schema.fields.iter().any(|field| {
+                    field.id <= 0 || !ids.insert(field.id) || !names.insert(&field.name)
+                })
+            {
+                vortex_bail!("invalid or ambiguous Iceberg schema {}", schema.schema_id);
+            }
+        }
+        if let Some(main) = table.refs.get("main")
+            && (!matches!(main.kind, ReferenceKind::Branch)
+                || Some(main.snapshot_id) != table.current_snapshot_id)
+        {
+            vortex_bail!("Iceberg main branch disagrees with current snapshot");
+        }
+        Ok(table)
+    }
+
+    /// Branches track the current table schema. Time travel and tags use the snapshot schema.
+    pub fn select(&self, selector: SnapshotSelector<'_>) -> VortexResult<SelectedSnapshot> {
+        let (id, branch) = match selector {
+            SnapshotSelector::Current | SnapshotSelector::Ref("main") => (
+                self.current_snapshot_id
+                    .ok_or_else(|| vortex_err!("no current Iceberg snapshot"))?,
+                true,
+            ),
+            SnapshotSelector::Id(id) => (id, false),
+            SnapshotSelector::Ref(name) => {
+                let reference = self
+                    .refs
+                    .get(name)
+                    .ok_or_else(|| vortex_err!("unknown Iceberg ref {name}"))?;
+                (
+                    reference.snapshot_id,
+                    matches!(reference.kind, ReferenceKind::Branch),
+                )
+            }
+        };
+        let snapshot = self
+            .snapshots
+            .iter()
+            .find(|s| s.snapshot_id == id)
+            .ok_or_else(|| vortex_err!("unknown Iceberg snapshot {id}"))?;
+        let schema_id = if branch {
+            self.current_schema_id
+        } else {
+            snapshot
+                .schema_id
+                .ok_or_else(|| vortex_err!("snapshot {id} lacks a schema ID"))?
+        };
+        let schema = self
+            .schemas
+            .iter()
+            .find(|s| s.schema_id == schema_id)
+            .ok_or_else(|| vortex_err!("unknown Iceberg schema {schema_id}"))?;
+        if snapshot.manifest_list.is_empty()
+            || snapshot.sequence_number < 0
+            || snapshot.key_id.is_some()
+        {
+            vortex_bail!("invalid or encrypted Iceberg snapshot {id}");
+        }
+        match (snapshot.first_row_id, snapshot.added_rows) {
+            (None, None) => {} // Snapshot retained across a v2 upgrade.
+            (Some(first), Some(count))
+                if first >= 0
+                    && count >= 0
+                    && first
+                        .checked_add(count)
+                        .is_some_and(|end| end <= self.next_row_id) => {}
+            _ => vortex_bail!("invalid row lineage for snapshot {id}"),
+        }
+        Ok(SelectedSnapshot {
+            table_uuid: self.table_uuid.clone(),
+            snapshot_id: id,
+            sequence_number: snapshot.sequence_number,
+            schema: schema.clone(),
+            manifest_list: snapshot.manifest_list.clone(),
+            first_row_id: snapshot.first_row_id,
+            added_rows: snapshot.added_rows,
+            next_row_id: self.next_row_id,
+            expected: None,
+        })
+    }
+}

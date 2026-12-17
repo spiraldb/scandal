@@ -8,17 +8,18 @@ license.workspace = true
 [features]
 default = []
 duckdb = ["dep:scandal-duckdb-format"]
-iceberg = ["dep:scandal-iceberg"]
+iceberg = ["dep:scandal-iceberg", "dep:url"]
 probe = ["scandal-datafusion-adapter/probe", "scandal/probe", "scandal-vortex/probe", "scandal-parquet/probe"]
 
 [dependencies]
+url = { version = "2", optional = true }
 scandal-datafusion-adapter = { path = "../scandal-datafusion-adapter" }
 scandal = { workspace = true, features = ["vortex-io", "probe"] }
 scandal-tokio = { workspace = true }
 scandal-vortex = { workspace = true }
 scandal-parquet = { path = "../scandal-parquet", default-features = false }
 scandal-duckdb-format = { workspace = true, optional = true }
-scandal-iceberg = { path = "../scandal-iceberg", optional = true }
+scandal-iceberg = { path = "../scandal-iceberg", optional = true, features = ["lowering"] }
 datafusion = { workspace = true, features = ["sql", "string_expressions", "parquet"] }
 arrow-array.workspace = true
 arrow-cast.workspace = true
@@ -46,6 +47,8 @@ vortex-session.workspace = true
 vortex-uuid.workspace = true
 
 [dev-dependencies]
+serde_json = "1"
+apache-avro = "0.22"
 serde = { version = "1", features = ["derive"] }
 roaring.workspace = true
 tempfile.workspace = true

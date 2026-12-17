@@ -38,6 +38,15 @@ pub enum FileSchemaPolicy {
 }
 
 impl FileSchemaPolicy {
+    /// Bind a physical file to its table schema without retaining it in a directory.
+    pub fn project(
+        &self,
+        table: &DType,
+        file: Arc<dyn LazyNode>,
+    ) -> VortexResult<Arc<dyn LazyNode>> {
+        self.resolve(table, file, None)
+    }
+
     fn resolve(
         &self,
         table: &DType,

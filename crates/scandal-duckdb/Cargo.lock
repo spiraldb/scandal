@@ -3912,6 +3912,7 @@ dependencies = [
 name = "scandal"
 version = "0.1.0"
 dependencies = [
+ "allocator-api2",
  "alp",
  "arc-swap",
  "blake3",
