@@ -5,11 +5,12 @@ use parquet::column::page::{Page, PageReader};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, IntoArray};
-use vortex_buffer::BufferMut;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use super::SingleColumnRowGroup;
-use crate::pages::{DefLevelSplitter, HybridRleDecoder, PageValidity, ParquetDictDecoder};
+use crate::pages::{
+    DefLevelSplitter, HybridRleDecoder, PageBufferPool, PageValidity, ParquetDictDecoder,
+};
 
 impl SingleColumnRowGroup<'_> {
     #[allow(deprecated)]
@@ -32,7 +33,8 @@ impl SingleColumnRowGroup<'_> {
             rows <= (isize::MAX as usize) / 4,
             "INT32 byte count overflow"
         );
-        let mut values = BufferMut::<i32>::with_capacity(rows);
+        let mut output = PageBufferPool::acquire_i32(rows);
+        let values = &mut output.values;
         while let Some(page) = reader.get_next_page().map_err(|e| vortex_err!("{e}"))? {
             vortex_ensure!(page.is_data_page(), "Unexpected second dictionary page");
             if !matches!(
@@ -50,12 +52,12 @@ impl SingleColumnRowGroup<'_> {
             let (&width, stream) = encoded
                 .split_first()
                 .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
-            HybridRleDecoder::expand_i32(stream, width, words, count, &mut values)?;
+            HybridRleDecoder::expand_i32(stream, width, words, count, values)?;
         }
         vortex_ensure!(values.len() == rows, "Missing Parquet rows");
         let validity = PageValidity::NonNullable(rows).to_vortex_validity(dtype.is_nullable());
         Ok(Some(
-            PrimitiveArray::new(values.freeze(), validity).into_array(),
+            PrimitiveArray::new(output.freeze(), validity).into_array(),
         ))
     }
 }

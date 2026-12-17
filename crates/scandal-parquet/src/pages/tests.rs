@@ -1490,7 +1490,8 @@ fn selected_plain_views_check_lengths_and_validate_only_the_live_span() -> Vorte
 
 #[test]
 fn required_int_dictionary_with_and_without_page_offsets() -> VortexResult<()> {
-    let data: Vec<i32> = (0..2048)
+    // The full column is large enough to exercise pooled dictionary output.
+    let data: Vec<i32> = (0..8192)
         .map(|i| {
             if i % 512 < 128 {
                 i32::MIN
