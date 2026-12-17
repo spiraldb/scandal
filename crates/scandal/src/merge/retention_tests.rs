@@ -15,6 +15,7 @@ use crate::io::{
     ByteRead, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectSpec,
     PhysicalReadResult, ReadTarget,
 };
+use crate::kernel::DuplicateKeyPolicy::{Combine, KeepAll, LastWriteWins};
 use crate::kernel::{DuplicateKeyPolicy, SortOrder, ZoneKeySpan};
 use crate::operator::ordered::KeySpanReadPlan;
 use crate::plan::combinators::ConstantLeaf;
@@ -329,12 +330,13 @@ impl FieldSource for Pair {
 
 #[test]
 fn only_guaranteed_remote_payload_overlaps_keys_and_releases_on_drop() -> VortexResult<()> {
-    use DuplicateKeyPolicy::{KeepAll, LastWriteWins};
-    for (remote, policy, capacity, count) in [
-        (true, KeepAll, 4096, 2),
-        (true, LastWriteWins, 4096, 1),
-        (false, KeepAll, 4096, 1),
-        (true, KeepAll, 16, 1),
+    for (remote, policy, capacity, count, nullable) in [
+        (true, KeepAll, 4096, 2, false),
+        (true, Combine, 4096, 2, false),
+        (true, Combine, 4096, 1, true),
+        (true, LastWriteWins, 4096, 1, false),
+        (false, KeepAll, 4096, 1, false),
+        (true, KeepAll, 16, 1, false),
     ] {
         let budget = SegmentBudget::new(capacity).with_host_io_reservation(true);
         let scheduler = Arc::new(IoScheduler::new(
@@ -351,7 +353,11 @@ fn only_guaranteed_remote_payload_overlaps_keys_and_releases_on_drop() -> Vortex
         });
         let dtype = DType::Struct(
             StructFields::new(FieldNames::from(["k", "v"]), vec![KEY.clone(); 2]),
-            Nullability::NonNullable,
+            if nullable {
+                Nullability::Nullable
+            } else {
+                Nullability::NonNullable
+            },
         );
         let run = Arc::new(Plan::Struct {
             row_count: 2,

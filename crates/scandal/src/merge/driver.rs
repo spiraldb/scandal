@@ -556,9 +556,7 @@ impl<K: MergeKey> Merge<K> {
                 self.overlap = overlap;
                 self.stats.record_keys(stats);
                 let Some((selection, requests)) = payload else {
-                    if self.overlap.is_none() {
-                        self.ahead = Lookahead::default();
-                    }
+                    self.ahead.retire(self.overlap.as_ref());
                     return Ok(Some(MergeProgress::Yield));
                 };
                 self.stats.payload_io_requests += requests.len();
@@ -568,9 +566,7 @@ impl<K: MergeKey> Merge<K> {
                     requests,
                     self.overlap.is_some(),
                 ));
-                if self.overlap.is_none() {
-                    self.ahead = Lookahead::default();
-                }
+                self.ahead.retire(self.overlap.as_ref());
             }
             MergeOutput::Batch(batch) => {
                 self.stats.merged_windows += 1;

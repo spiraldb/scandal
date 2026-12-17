@@ -72,6 +72,10 @@ impl<K: MergeKey> Overlap<K> {
         self.pages[source] = Some(page);
     }
 
+    pub fn has_page(&self, source: usize) -> bool {
+        self.pages[source].is_some()
+    }
+
     pub fn buffered_rows(&self) -> usize {
         self.pages.iter().flatten().map(KeyPage::row_count).sum()
     }

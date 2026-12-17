@@ -4,11 +4,11 @@
 
 use std::sync::Arc;
 
+use super::key::MergeKey;
+use super::overlap::Overlap;
 use super::plan_io::MergePlanIo;
 use super::projection::MergeProjection;
-use super::reads::ReadScope;
-use crate::io::scheduler::ReadAheadLease;
-use crate::io::{IoRequest, IoScheduler};
+use crate::io::{IoIntent, IoRequest, IoScheduler, IoScope, ReadHint};
 use crate::kernel::DuplicateKeyPolicy;
 use crate::plan::ordered::OrderedWindow;
 
@@ -24,6 +24,8 @@ impl Offers {
         policy: DuplicateKeyPolicy,
     ) -> Self {
         if policy == DuplicateKeyPolicy::LastWriteWins
+            // A combine group can discard null parent structs.
+            || (policy == DuplicateKeyPolicy::Combine && projection.struct_nullable)
             || projection.payload_mask.is_empty()
             || !keys.iter().any(|r| {
                 scheduler
@@ -34,6 +36,9 @@ impl Offers {
             return Self::default();
         }
         let share = scheduler.prefetch_headroom_bytes() / windows.len().max(1);
+        if share == 0 {
+            return Self::default();
+        }
         let mut offers = Vec::new();
         for (source, window) in windows.iter().enumerate() {
             let Some(window) = window else { continue };
@@ -65,39 +70,51 @@ impl Offers {
                 remaining = left;
                 true
             });
-            offers.push((source, requests));
+            if !requests.is_empty() {
+                offers.push((source, requests));
+            }
         }
         Self(offers)
     }
 }
 
+/// Each scope tracks every object it has touched. End its lifetime
+/// with this page, even when a longer peer continues for many refills.
 #[derive(Debug, Default)]
 pub(super) struct Lookahead {
-    scope: Option<Box<ReadScope>>,
-    pages: Vec<Option<ReadAheadLease>>,
+    pages: Vec<Option<IoScope>>,
 }
 
 impl Lookahead {
     pub fn issue(&mut self, scheduler: &Arc<IoScheduler>, offers: Offers) {
-        if offers.0.is_empty() {
-            return;
-        }
-        let io = self
-            .scope
-            .get_or_insert_with(|| Box::new(ReadScope::new(scheduler)));
         for (source, requests) in offers.0 {
             if source >= self.pages.len() {
                 self.pages.resize_with(source + 1, || None);
             }
-            self.pages[source] = (!requests.is_empty()).then(|| {
-                ReadAheadLease::stage_with_hints(
-                    scheduler,
-                    &mut io.session,
-                    &requests,
-                    requests.len(),
-                )
-            });
+            let scope = scheduler.scope();
+            let mut session = scope.session();
+            for request in requests {
+                session.submit_placed(
+                    request.target,
+                    IoIntent::Hint(ReadHint::Prefetch),
+                    request.placement(),
+                );
+            }
+            scope.flush(&mut session);
+            self.pages[source] = Some(scope);
         }
-        io.scope.flush(&mut io.session);
+    }
+
+    /// Transfer interest to required payload reads before retiring a page.
+    pub fn retire<K: MergeKey>(&mut self, active: Option<&Overlap<K>>) {
+        let Some(active) = active else {
+            self.pages.clear();
+            return;
+        };
+        for (source, page) in self.pages.iter_mut().enumerate() {
+            if !active.has_page(source) {
+                *page = None;
+            }
+        }
     }
 }
