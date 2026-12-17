@@ -724,6 +724,7 @@ impl Drop for InlineBatch<'_> {
     fn drop(&mut self) {
         if self.gets > 0 {
             self.telemetry
+                .hot
                 .physical_gets
                 .fetch_add(self.gets, Ordering::Relaxed);
         }
