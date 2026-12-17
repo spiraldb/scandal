@@ -91,7 +91,7 @@ impl ConversionCache {
         self.dict_cache
             .lock()
             .get(&(values.addr(), null_slot))
-            .map(Arc::clone)
+            .map(|(_, dict)| Arc::clone(dict))
     }
 
     pub(super) fn dictionary(

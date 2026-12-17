@@ -204,8 +204,9 @@ impl DuckDbFileSystem {
         Ok(version)
     }
 
-    /// Preserve metadata preconditions without pinning open OS FDs or
-    /// serializing unversioned non-parallel-safe handles.
+    /// Preserve `SharedLocalFsFile` handles and versioned remote preconditions,
+    /// while declining unversioned non-parallel-safe handles so execution keeps
+    /// parallel handles and error eviction.
     pub(crate) fn snapshot(
         &self,
         id: ObjectId,
