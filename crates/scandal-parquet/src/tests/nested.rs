@@ -53,7 +53,7 @@ use super::run_sans_io;
 use scandal::operator::scan::ScanRequest;
 
 #[test]
-fn dremel_shell_is_local_to_one_pack_window_in_a_reused_decode_context() -> VortexResult<()> {
+fn nested_offsets_are_local_to_one_pack_window_in_a_reused_decode_context() -> VortexResult<()> {
     let children = ArrowStructArray::from(vec![(
         Arc::new(Field::new("x", DataType::Int32, false)),
         Arc::new(Int32Array::from_iter_values(0..6)) as ArrowArrayRef,
@@ -109,16 +109,14 @@ fn dremel_shell_is_local_to_one_pack_window_in_a_reused_decode_context() -> Vort
             .column(0)
             .slice(usize::try_from(start).unwrap_or_default(), 2);
         assert_eq!(actual.as_ref(), expected.as_ref());
-        assert_eq!(pack.cache_stats().misses(), 1);
         pack.subfield_leaf(0)?
             .decode(&rows, &buffers, &mut decode)?;
-        assert_eq!(pack.cache_stats().hits(), 1);
     }
     Ok(())
 }
 
 #[test]
-fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> VortexResult<()> {
+fn shredded_pack_sibling_projections_and_fixed_size_list_skip() -> VortexResult<()> {
     // S4: `List<Struct<f_0 .. f_49>>` (50 leaves!) + S5: `FixedSizeList<f32, 64>` across multiple pages.
     let mut sub_fields = Vec::with_capacity(50);
     for c in 0..50 {
@@ -212,8 +210,7 @@ fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> Vo
         Some(file_len),
     ));
 
-    // Decode 50 siblings of one pack in one context. The cache counts
-    // reuse of the imported list arrays after each Dremel decode.
+    // Compare each independently projected sibling with the original list.
     let nested_dtype = session
         .arrow()
         .from_arrow_field(schema_map.arrow_schema().field(0))?;
@@ -289,17 +286,6 @@ fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> Vo
             "sibling {sub_idx}"
         );
     }
-
-    assert_eq!(
-        pack_50.cache_stats().misses(),
-        1,
-        "Dremel list shell must be cached on leaf 0"
-    );
-    assert_eq!(
-        pack_50.cache_stats().hits(),
-        49,
-        "All 49 remaining struct leaves must reuse cached Dremel offsets!"
-    );
 
     // Project two list element fields through the same leaf used by the scan.
     let masks = ["f_0", "f_49"].map(|name| {

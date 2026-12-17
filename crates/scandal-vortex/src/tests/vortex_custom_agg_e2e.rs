@@ -21,6 +21,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use crate::VortexPlanBuilder;
+use crate::format::VortexZoneTable;
 use bytes::Bytes;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead};
@@ -43,8 +44,9 @@ use vortex_array::optimizer::kernels::KernelSession;
 use vortex_array::scalar::{PValue, Scalar};
 use vortex_array::scalar_fn::session::ScalarFnSession;
 use vortex_array::session::ArraySession;
+use vortex_array::stats::Stat;
 use vortex_array::validity::Validity;
-use vortex_array::{Columnar, ExecutionCtx, IntoArray};
+use vortex_array::{Columnar, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex_buffer::ByteBufferMut;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_expr::stats::StatsSession;
@@ -68,7 +70,7 @@ impl AggregateFnVTable for VortexSumOfSquares {
     type Partial = i64;
 
     fn id(&self) -> AggregateFnId {
-        static ID: CachedId = CachedId::new("external.vortex.sum_of_squares");
+        static ID: CachedId = CachedId::new("vortex.bounded_min_custom");
         *ID
     }
 
@@ -315,9 +317,9 @@ fn vortex_zoned_layout_folds_custom_aggregate_fn_vtable_in_zero_data_io() -> Vor
         let builder = VortexPlanBuilder::new(session.clone(), obj)
             .with_target_morsel_rows(Some(ZONE_ROWS as u64));
         let expansion = request.for_expansion(&session);
-        let mut fut = std::pin::pin!(builder.open_pruned_sans_io(
+        let mut fut = std::pin::pin!(builder.open_for(
             Some(vx_bytes.len() as u64),
-            expansion.open_conjuncts(),
+            Some(&expansion),
             &mut node_io,
         ));
         let waker = std::task::Waker::noop();
@@ -389,5 +391,27 @@ fn vortex_zoned_layout_folds_custom_aggregate_fn_vtable_in_zero_data_io() -> Vor
             Scalar::primitive(expected_sq, Nullability::NonNullable),
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn custom_aggregate_with_a_bounded_prefix_cannot_reject_rows() -> VortexResult<()> {
+    let session = make_session_with_custom_agg();
+    let mut ctx = session.create_execution_ctx();
+    let custom = VortexSumOfSquares.bind(AggregateEmptyOptions);
+    let values = PrimitiveArray::from_iter([10_000_i64]).into_array();
+    let raw = StructArray::from_fields(&[(custom.to_string().as_str(), values)])?;
+    // A zone with value 100 satisfies x < 200 even though sum(x*x) is
+    // 10000. Neither declared nor legacy lookup may treat that sum as Min.
+    let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+    for declarations in [Arc::<[AggregateFnRef]>::from([custom]), Arc::from([])] {
+        let table = VortexZoneTable::new(&raw, 1, 1, dtype.clone(), declarations, &mut ctx)?;
+        let facts = table.stats(&mut ctx)?;
+        assert!(facts[0].as_ref().unwrap().min.is_none());
+        let low = table
+            .proof_column(&Stat::Min.aggregate_fn().unwrap(), &mut ctx)?
+            .unwrap();
+        assert!(low.execute_scalar(0, &mut ctx)?.is_null());
+    }
     Ok(())
 }

@@ -25,21 +25,24 @@ use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{Dict as DictEnc, DictArray, StructArray};
 use vortex_array::buffer::BufferHandle;
-use vortex_array::builders::{ArrayBuilder, builder_with_capacity_in};
+use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::{DType, FieldName, Nullability, StructFields};
 use vortex_array::flatbuffers::array as fba;
 use vortex_array::memory::BufferAllocatorRef;
-use vortex_array::serde::{SerializeOptions, SerializedArray};
+use vortex_array::serde::SerializeOptions;
 use vortex_array::validity::Validity;
 use vortex_array::{
     ArrayContext, ArrayRef, Canonical, IntoArray, MaskFuture, VortexSessionExecute,
 };
 use vortex_buffer::{Alignment, ByteBuffer, ByteBufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
-use vortex_file::{Footer, MAGIC_BYTES, SegmentSpec};
+use vortex_file::{FileStatistics, Footer, MAGIC_BYTES, SegmentSpec};
 use vortex_io::VortexWrite;
 use vortex_layout::layouts::chunked::{Chunked, ChunkedLayout};
 use vortex_layout::layouts::dict::Dict;
+use vortex_layout::layouts::file_stats::{
+    AggregateStat, AggregateStats, try_postorder_stats_layout,
+};
 use vortex_layout::layouts::flat::{Flat, FlatLayout};
 use vortex_layout::layouts::struct_::{Struct, StructLayout};
 use vortex_layout::layouts::table::TableStrategy;
@@ -177,56 +180,44 @@ impl ColumnZoneBuilder {
             if row_range.end < full_rows && !row_range.end.is_multiple_of(src_zone_len) {
                 return Ok(None);
             }
-            // Verify option-exact `AggregateFnRef` equality (including `max_bytes`, `skip_nans`,
-            // etc.) via `ZonedLayout::new_plan()` -> `vortex_scan::plan::Zoned::aggregate_fns()`!
-            let plan = source_field_layout.new_plan()?;
-            let Some(zoned_plan) = plan.as_opt::<vortex_scan::plan::Zoned>() else {
+            // Match the declared partial states, including options such as
+            // max_bytes. An absent aggregate cannot invalidate its siblings.
+            let Some(spec) = zoned.zone_maps().first() else {
                 return Ok(None);
             };
-            let src_agg_fns = zoned_plan.aggregate_fns();
-            for af in self.agg_fns.iter() {
-                if !src_agg_fns.iter().any(|src_af| src_af == af) {
-                    return Ok(None);
-                }
-            }
             let Some(stats_layout) = source_field_layout.slot(1)? else {
                 return Ok(None);
             };
             let Some(flat) = stats_layout.as_opt::<Flat>() else {
                 return Ok(None);
             };
-            let Some(&stats_sid) = stats_layout.segment_ids().first() else {
+            let Some(buf) = seg_buffers.get(&*flat.segment_id()) else {
                 return Ok(None);
             };
-            let Some(buf) = seg_buffers.get(&*stats_sid) else {
-                return Ok(None);
-            };
-
-            let nzones = usize::try_from(stats_layout.row_count()).unwrap_or(0);
-            let ser = match flat.array_tree() {
-                Some(tree) => {
-                    SerializedArray::from_flatbuffer_and_segment(tree.clone(), buf.clone())?
-                }
-                None => SerializedArray::try_from(buf.clone())?,
-            };
-            let stats_arr = ser.decode(stats_layout.dtype(), nzones, flat.array_ctx(), session)?;
+            let stats_struct =
+                crate::stats::decode_flat_stats_handle(&stats_layout, flat, buf.clone(), session)?;
             let mut ctx = session.create_execution_ctx();
-            let stats_struct = stats_arr.execute::<StructArray>(&mut ctx)?;
-            let Some(sf) = stats_struct.dtype().as_struct_fields_opt().cloned() else {
+            let nzones = stats_struct.len();
+            if !stats_struct.all_valid(&mut ctx)?
+                || nzones as u64 != full_rows.div_ceil(src_zone_len)
+            {
                 return Ok(None);
-            };
-
-            let mut col_map: Vec<Option<usize>> = Vec::with_capacity(self.agg_fns.len());
-            for (idx, af) in self.agg_fns.iter().enumerate() {
-                let name = af.to_string();
-                let found = (0..sf.nfields()).find(|&fi| {
-                    sf.field_name(fi).is_some_and(|n| n.as_ref() == name)
-                        && sf.field_by_index(fi).as_ref() == Some(&self.state_dtypes[idx])
-                });
-                if found.is_none() {
-                    return Ok(None);
-                }
-                col_map.push(found);
+            }
+            let col_map: Vec<_> = self
+                .agg_fns
+                .iter()
+                .zip(&self.state_dtypes)
+                .map(|(af, dtype)| {
+                    if !spec.aggregate_fns().contains(af) {
+                        return None;
+                    }
+                    stats_struct
+                        .unmasked_field_by_name_opt(af.to_string())
+                        .filter(|field| field.dtype().eq_ignore_nullability(dtype))
+                })
+                .collect();
+            if col_map.iter().all(Option::is_none) {
+                return Ok(None);
             }
 
             let z_start = usize::try_from(row_range.start / src_zone_len).unwrap_or(0);
@@ -245,8 +236,7 @@ impl ColumnZoneBuilder {
                 }
                 let mut partials = Vec::with_capacity(self.agg_fns.len());
                 for (agg_i, col_opt) in col_map.iter().enumerate() {
-                    if let Some(ci) = col_opt {
-                        let field_arr = stats_struct.unmasked_field(*ci);
+                    if let Some(field_arr) = col_opt {
                         let sc = field_arr
                             .execute_scalar(z, &mut ctx)?
                             .cast(&self.state_dtypes[agg_i])?;
@@ -340,87 +330,96 @@ impl ColumnZoneBuilder {
             return Ok(None);
         }
 
-        let mut builders: Vec<_> = self
-            .state_dtypes
-            .iter()
-            .map(|dt| {
-                builder_with_capacity_in(dt, expected_zones, BufferAllocatorRef::static_ref())
-            })
-            .collect();
-
-        let exact_aligned = pieces.iter().enumerate().all(|(idx, p)| {
-            p.row_count == zone_cap || (idx + 1 == pieces.len() && p.row_count <= zone_cap)
-        });
-
-        if exact_aligned && pieces.len() == expected_zones {
-            for p in pieces {
-                for (i, b) in builders.iter_mut().enumerate() {
-                    match p.partials.get(i).and_then(Option::as_ref) {
-                        Some(sc) => b.append_scalar(sc)?,
-                        None => return Ok(None),
-                    }
-                }
+        // A row count cannot cross a destination boundary without decoding.
+        // Derive the contributing ranges once for all aggregate columns.
+        let mut ranges = Vec::with_capacity(expected_zones);
+        let mut first = 0;
+        let mut rows = 0;
+        for (idx, piece) in pieces.iter().enumerate() {
+            rows += piece.row_count;
+            if rows > zone_cap {
+                return Ok(None);
             }
-        } else {
-            let mut cur_in_zone = 0_u64;
-            let mut zone_partials: Vec<Vec<vortex_array::scalar::Scalar>> =
-                (0..self.agg_fns.len()).map(|_| Vec::new()).collect();
-
-            for p in pieces {
-                if cur_in_zone + p.row_count > zone_cap {
-                    return Ok(None);
-                }
-                for (i, part_opt) in p.partials.iter().enumerate() {
-                    let Some(sc) = part_opt else {
-                        return Ok(None);
-                    };
-                    zone_partials[i].push(sc.clone());
-                }
-                cur_in_zone += p.row_count;
-                if cur_in_zone == zone_cap {
-                    self.flush_merged_zone(&mut builders, &mut zone_partials)?;
-                    cur_in_zone = 0;
-                }
-            }
-            if cur_in_zone > 0 {
-                self.flush_merged_zone(&mut builders, &mut zone_partials)?;
+            if rows == zone_cap || idx + 1 == pieces.len() {
+                ranges.push(first..idx + 1);
+                first = idx + 1;
+                rows = 0;
             }
         }
-
-        let mut names = Vec::with_capacity(self.agg_fns.len());
-        let mut fields = Vec::with_capacity(self.agg_fns.len());
-        for (af, mut b) in self.agg_fns.iter().zip(builders) {
-            names.push(FieldName::from(af.to_string()));
-            fields.push(b.finish());
-        }
-        let nzones = fields.first().map_or(0, ArrayRef::len);
-        if nzones != expected_zones {
+        if ranges.len() != expected_zones
+            || pieces.iter().map(|p| p.row_count).sum::<u64>() != total_rows
+        {
             return Ok(None);
         }
-        let stats_table =
-            StructArray::try_new(names.into(), fields, nzones, Validity::NonNullable)?.into_array();
-        Ok(Some((stats_table, nz_zone_len, Arc::clone(&self.agg_fns))))
+        let mut names = Vec::new();
+        let mut fields = Vec::new();
+        let mut aggregates = Vec::new();
+        for (idx, af) in self.agg_fns.iter().enumerate() {
+            if pieces.iter().any(|p| p.partials[idx].is_none()) {
+                continue;
+            }
+            let dtype = &self.state_dtypes[idx];
+            let mut builder =
+                builder_with_capacity_in(dtype, expected_zones, BufferAllocatorRef::static_ref());
+            for range in &ranges {
+                let parts = &pieces[range.clone()];
+                if let [part] = parts
+                    && let Some(sc) = &part.partials[idx]
+                {
+                    builder.append_scalar(sc)?;
+                } else {
+                    let mut acc = af.accumulator(&self.col_dtype)?;
+                    for scalar in parts.iter().filter_map(|p| p.partials[idx].as_ref()) {
+                        acc.combine_partials(&scalar.cast(acc.partial_scalar()?.dtype())?)?;
+                    }
+                    builder.append_scalar(&acc.partial_scalar()?.cast(dtype)?)?;
+                }
+            }
+            names.push(FieldName::from(af.to_string()));
+            fields.push(builder.finish());
+            aggregates.push(af.clone());
+        }
+        if fields.is_empty() {
+            return Ok(None);
+        }
+        let table =
+            StructArray::try_new(names.into(), fields, expected_zones, Validity::NonNullable)?
+                .into_array();
+        Ok(Some((table, nz_zone_len, aggregates.into())))
     }
 
-    fn flush_merged_zone(
-        &self,
-        builders: &mut [Box<dyn ArrayBuilder>],
-        zone_partials: &mut [Vec<vortex_array::scalar::Scalar>],
-    ) -> VortexResult<()> {
-        for (i, af) in self.agg_fns.iter().enumerate() {
-            let parts = std::mem::take(&mut zone_partials[i]);
-            if parts.len() == 1 {
-                builders[i].append_scalar(&parts[0])?;
-            } else {
-                let mut acc = af.accumulator(&self.col_dtype)?;
-                for sc in &parts {
-                    acc.combine_partials(sc)?;
-                }
-                let merged = acc.partial_scalar()?.cast(&self.state_dtypes[i])?;
-                builders[i].append_scalar(&merged)?;
+    /// A whole-file partial is legal only when every output row contributes.
+    /// A missing state for one aggregate does not weaken any other aggregate.
+    fn file_stats(&self, pieces: &[ColumnPiece]) -> VortexResult<AggregateStats> {
+        let mut stats = Vec::new();
+        if pieces.is_empty()
+            || pieces.iter().any(|p| {
+                p.zones.as_ref().is_none_or(|zones| {
+                    zones.iter().map(|zone| zone.row_count).sum::<u64>() != p.layout.row_count()
+                })
+            })
+        {
+            return Ok(AggregateStats::new(stats));
+        }
+        for (idx, af) in self.agg_fns.iter().enumerate() {
+            let mut acc = af.accumulator(&self.col_dtype)?;
+            let mut complete = true;
+            for zone in pieces.iter().filter_map(|p| p.zones.as_ref()).flatten() {
+                let Some(sc) = &zone.partials[idx] else {
+                    complete = false;
+                    break;
+                };
+                acc.combine_partials(&sc.cast(acc.partial_scalar()?.dtype())?)?;
+            }
+            if complete {
+                stats.push(AggregateStat::try_from_partial(
+                    af.clone(),
+                    acc.partial_scalar()?,
+                    &self.col_dtype,
+                )?);
             }
         }
-        Ok(())
+        Ok(AggregateStats::new(stats))
     }
 
     /// Assembles the final column `LayoutRef` from `col_pieces`:
@@ -1154,12 +1153,16 @@ impl VortexPassthroughWriter {
             struct_children.push(val_layout);
         }
 
+        let mut field_statistics = Vec::with_capacity(nfields);
         for field_idx in 0..nfields {
             let field_dt = self
                 .struct_fields
                 .field_by_index(field_idx)
                 .ok_or_else(|| vortex_err!("missing struct field {field_idx}"))?;
             let col_pieces = std::mem::take(&mut self.field_pieces[field_idx]);
+            if !nullable_struct {
+                field_statistics.push(self.field_zone_builders[field_idx].file_stats(&col_pieces)?);
+            }
             let final_col_layout = if !nullable_struct {
                 self.field_zone_builders[field_idx].assemble_zoned_column(
                     self.total_rows,
@@ -1185,7 +1188,31 @@ impl VortexPassthroughWriter {
         let segment_specs: Arc<[SegmentSpec]> = self.segments.specs.into();
         let array_read_ctx = ReadContext::new(self.array_ctx.to_ids());
 
-        let footer = Footer::new(root_layout, segment_specs, None, array_read_ctx);
+        // Nullable parents need validity-aware summaries. Nested entries
+        // remain absent unless they correspond to a complete top-level field.
+        let statistics = if field_statistics.iter().all(AggregateStats::is_empty) {
+            None
+        } else {
+            let nested: Vec<_> = try_postorder_stats_layout(&self.dtype)?
+                .into_iter()
+                .map(|(path, _)| {
+                    self.struct_fields
+                        .names()
+                        .iter()
+                        .position(|name| {
+                            vortex_array::dtype::FieldPath::from_name(name.clone()) == path
+                        })
+                        .map(|idx| field_statistics[idx].clone())
+                        .unwrap_or_else(|| AggregateStats::new(vec![]))
+                })
+                .collect();
+            Some(FileStatistics::new_with_dtype(
+                nested.into(),
+                field_statistics.into(),
+                &self.dtype,
+            ))
+        };
+        let footer = Footer::new(root_layout, segment_specs, statistics, array_read_ctx);
         let footer_buffers = footer
             .clone()
             .into_serializer(&self.session)
@@ -1580,7 +1607,7 @@ fn remap_flat_segment_zero_decode(
         out_bufs.push(ByteBuffer::zeroed(pad));
     }
     out_bufs.push(new_fb_buf);
-    out_bufs.push(ByteBuffer::from(new_fb_len.to_le_bytes().to_vec()));
+    out_bufs.push(ByteBuffer::copy_from(new_fb_len.to_le_bytes()));
 
     Ok((out_bufs, max_align, verbatim_data_bytes))
 }
@@ -1637,10 +1664,9 @@ fn clone_array_node_with_remapped_ctx<'fb>(
     } else {
         None
     };
-    let buffers = node.buffers().map(|b| {
-        let idxs: Vec<u16> = b.iter().collect();
-        fbb.create_vector(&idxs)
-    });
+    let buffers = node
+        .buffers()
+        .map(|b| fbb.create_vector_from_iter(b.iter()));
     let stats = node.stats().map(|st| clone_array_stats(fbb, &st));
 
     Ok(fba::ArrayNode::create(

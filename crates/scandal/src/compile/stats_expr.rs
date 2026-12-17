@@ -17,6 +17,7 @@ use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::{PValue, Scalar, StringLike};
+use vortex_array::stats::Stat;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_buffer::{BufferAllocatorRef, ByteBuffer};
 use vortex_error::VortexResult;
@@ -380,6 +381,11 @@ impl ZoneStats {
         let nzones = zones.len();
         let minimum = agg.is::<Min>();
         if minimum || agg.is::<Max>() {
+            // The common bounds exclude NaNs. An aggregate that includes
+            // them needs its own state unless the type rules them out.
+            if col_dtype.is_float() && Stat::from_aggregate_fn(agg).is_none() {
+                return Ok(None);
+            }
             let target = stat_dtype.as_nullable();
             let bound = |zone: &Option<Self>| -> VortexResult<Option<Scalar>> {
                 let Some(stats) = zone else { return Ok(None) };

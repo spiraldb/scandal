@@ -70,14 +70,14 @@ mod tests {
 
         // Sparse 0.1%: 1 delete in 1000 rows
         let sparse_calls = Arc::new(AtomicUsize::new(0));
-        let sparse = PosDeleteSource::lazy_sorted(vec![500], sparse_calls);
+        let sparse = PosDeleteSource::from_positions(vec![500], sparse_calls);
         let del = rt.block_on(sparse.fetch_deleted(&RowSet::from_range(0..1000), &mut io))?;
         assert_eq!(del.len(), 1);
         assert!(del.contains(500));
 
         // Dense 99%: 990 deletes in 1000 rows
         let dense_pos: Vec<u64> = (0..990).collect();
-        let dense = PosDeleteSource::lazy_sorted(dense_pos, Arc::new(AtomicUsize::new(0)));
+        let dense = PosDeleteSource::from_positions(dense_pos, Arc::new(AtomicUsize::new(0)));
         let del_dense = rt.block_on(dense.fetch_deleted(&RowSet::from_range(0..1000), &mut io))?;
         assert_eq!(del_dense.len(), 990);
         Ok(())
@@ -98,7 +98,7 @@ mod tests {
             scandal::plan::ConstantLeaf::new(vortex_array::scalar::Scalar::from(0_i64), 100)
                 .into_plan();
         let pruned_calls = Arc::new(AtomicUsize::new(0));
-        let pruned_del = Arc::new(PosDeleteSource::lazy_sorted(
+        let pruned_del = Arc::new(PosDeleteSource::from_positions(
             vec![1, 2],
             Arc::clone(&pruned_calls),
         ));
@@ -132,11 +132,17 @@ mod tests {
 
     #[test]
     fn v3_initial_default_masked_inside_null_parent_structs() -> VortexResult<()> {
-        let arr = V3DefaultMasker::materialize_default(
+        let mut ctx = ExecutionCtx::new(vortex_session::VortexSession::empty());
+        let arr_default = V3DefaultMasker::materialize_default(
             &vortex_array::scalar::Scalar::from(42_i64),
             &[true, false, true],
         )?;
-        let mut ctx = ExecutionCtx::new(vortex_session::VortexSession::empty());
+        let mask_default = arr_default.validity()?.execute_mask(3, &mut ctx)?;
+        assert!(mask_default.value(0));
+        assert!(!mask_default.value(1));
+        assert!(mask_default.value(2));
+
+        let arr = V3DefaultMasker::materialize_i64(42, &[true, false, true], &mut ctx)?;
         let mask = arr.validity()?.execute_mask(3, &mut ctx)?;
         assert!(mask.value(0));
         assert!(!mask.value(1));
@@ -297,7 +303,7 @@ mod tests {
                         saw_filters: Arc::clone(&f0_filters),
                         saw_opaque: Arc::new(AtomicUsize::new(0)),
                     }))),
-                    delete_source: Some(Arc::new(PosDeleteSource::lazy_sorted(
+                    delete_source: Some(Arc::new(PosDeleteSource::from_positions(
                         vec![1],
                         Arc::clone(&pruned_del_calls),
                     ))),
@@ -396,7 +402,8 @@ mod tests {
     #[test]
     fn iceberg_delete_cache_digest_tracks_identity_versions_and_fails_closed() -> VortexResult<()> {
         // 1. Unidentifiable lazy delete source -> fail-closed (`None`).
-        let lazy_unident = PosDeleteSource::lazy_sorted(vec![1, 5], Arc::new(AtomicUsize::new(0)));
+        let lazy_unident =
+            PosDeleteSource::from_positions(vec![1, 5], Arc::new(AtomicUsize::new(0)));
         assert!(lazy_unident.cache_digest().is_none());
 
         // 2. Unversioned delete file identity (`ObjectIdentity::named`) -> fail-closed (`None`).
@@ -404,7 +411,7 @@ mod tests {
             DeleteFileIdentity::whole_file(ObjectIdentity::named("s3://tbl/del-0.parquet"));
         assert!(unversioned_file.digest().is_none());
         let lazy_unversioned =
-            PosDeleteSource::lazy_sorted(vec![1, 5], Arc::new(AtomicUsize::new(0)))
+            PosDeleteSource::from_positions(vec![1, 5], Arc::new(AtomicUsize::new(0)))
                 .with_delete_files([unversioned_file]);
         assert!(lazy_unversioned.cache_digest().is_none());
 
@@ -426,13 +433,13 @@ mod tests {
             128,
         );
 
-        let src_a = PosDeleteSource::lazy_sorted(vec![1, 5], Arc::new(AtomicUsize::new(0)))
+        let src_a = PosDeleteSource::from_positions(vec![1, 5], Arc::new(AtomicUsize::new(0)))
             .with_delete_files([puffin_v1_off0.clone()]);
-        let src_a_dup = PosDeleteSource::lazy_sorted(vec![1, 5], Arc::new(AtomicUsize::new(0)))
+        let src_a_dup = PosDeleteSource::from_positions(vec![1, 5], Arc::new(AtomicUsize::new(0)))
             .with_delete_files([puffin_v1_off0]);
-        let src_b = PosDeleteSource::lazy_sorted(vec![1, 5], Arc::new(AtomicUsize::new(0)))
+        let src_b = PosDeleteSource::from_positions(vec![1, 5], Arc::new(AtomicUsize::new(0)))
             .with_delete_files([puffin_v1_off1]);
-        let src_c = PosDeleteSource::lazy_sorted(vec![1, 5], Arc::new(AtomicUsize::new(0)))
+        let src_c = PosDeleteSource::from_positions(vec![1, 5], Arc::new(AtomicUsize::new(0)))
             .with_delete_files([puffin_v2_off0]);
 
         assert!(src_a.cache_digest().is_some());
@@ -457,7 +464,7 @@ mod tests {
         ]);
         let chained_fail_closed = ChainedDeleteSource::new(vec![
             Arc::new(PosDeleteSource::preloaded(RowSet::from_indices(vec![1])?)),
-            Arc::new(PosDeleteSource::lazy_sorted(
+            Arc::new(PosDeleteSource::from_positions(
                 vec![2],
                 Arc::new(AtomicUsize::new(0)),
             )),

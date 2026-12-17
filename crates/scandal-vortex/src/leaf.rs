@@ -6,6 +6,7 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
+use vortex_alp::{ALP, ALPArrayExt};
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::runend::{RunEndArrayExt, RunEndArraySlotsExt};
@@ -14,7 +15,6 @@ use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, PType};
 use vortex_array::scalar::PValue;
 use vortex_array::serde::SerializedArray;
-use vortex_array::session::ArraySessionExt;
 use vortex_array::{ArrayRef, Canonical, IntoArray, VortexSessionExecute};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
@@ -53,20 +53,10 @@ impl VortexLayoutLowerer for FlatLowerer {
                 layout.encoding_id()
             );
         };
-        let segment_ids = layout.segment_ids();
-        let segment_map = cx.segment_map();
-        let mut segment_specs = Vec::with_capacity(segment_ids.len());
-        for seg_id in &segment_ids {
-            let idx =
-                usize::try_from(**seg_id).map_err(|e| vortex_err!("SegmentId overflow: {e}"))?;
-            let Some(spec) = segment_map.get(idx) else {
-                vortex_bail!(
-                    "SegmentId({idx}) out of bounds for segment_map (len={})",
-                    segment_map.len()
-                );
-            };
-            segment_specs.push(*spec);
-        }
+        let segment_id = flat.segment_id();
+        let segment_spec = *cx.segment_map().get(*segment_id as usize).ok_or_else(|| {
+            vortex_err!("SegmentId({}) out of bounds for segment map", *segment_id)
+        })?;
 
         let full_row_count = layout.row_count();
         let row_window = cx
@@ -74,10 +64,9 @@ impl VortexLayoutLowerer for FlatLowerer {
             .map(|w| w.start.min(full_row_count)..w.end.min(full_row_count))
             .unwrap_or(0..full_row_count);
         let row_count = row_window.end.saturating_sub(row_window.start);
-        let preloaded = segment_ids.first().and_then(|seg_id| {
-            cx.shared_state()
-                .get_preloaded_for_object(cx.object_id(), **seg_id)
-        });
+        let preloaded = cx
+            .shared_state()
+            .get_preloaded_for_object(cx.object_id(), *segment_id);
 
         let object_identity = if cx.is_partitioned_struct() || cx.in_list_elements() {
             None
@@ -91,12 +80,13 @@ impl VortexLayoutLowerer for FlatLowerer {
             full_row_count,
             row_window,
             row_count,
-            segment_ids,
-            segment_specs,
+            segment_id,
+            segment_spec,
             preloaded,
             array_ctx: flat.array_ctx().clone(),
             array_tree: flat.array_tree().cloned(),
             cache_segment: cx.retain_segments(),
+            in_list_elements: cx.in_list_elements(),
             defer_canonical: cx.shared_state().defer_canonical(),
             decoded_cache: Arc::clone(cx.shared_state().decoded_segments()),
             object_id: cx.object_id(),
@@ -117,12 +107,13 @@ pub struct VortexFlatLeaf {
     full_row_count: u64,
     row_window: Range<u64>,
     row_count: u64,
-    segment_ids: Vec<SegmentId>,
-    segment_specs: Vec<SegmentSpec>,
+    segment_id: SegmentId,
+    segment_spec: SegmentSpec,
     preloaded: Option<BufferHandle>,
     array_ctx: ReadContext,
     array_tree: Option<ByteBuffer>,
     cache_segment: bool,
+    in_list_elements: bool,
     defer_canonical: bool,
     decoded_cache: Arc<DecodedSegmentCache>,
     object_id: ObjectId,
@@ -136,7 +127,7 @@ impl fmt::Debug for VortexFlatLeaf {
             .field("dtype", &self.dtype)
             .field("row_count", &self.row_count)
             .field("row_window", &self.row_window)
-            .field("segment_ids", &self.segment_ids)
+            .field("segment_id", &self.segment_id)
             .field("object_id", &self.object_id)
             .finish_non_exhaustive()
     }
@@ -152,18 +143,15 @@ impl VortexFlatLeaf {
     /// Returns the `SegmentId`s referenced by this flat leaf.
     #[must_use]
     pub fn segment_ids(&self) -> &[SegmentId] {
-        &self.segment_ids
+        std::slice::from_ref(&self.segment_id)
     }
 
-    // A split can arrive as a lowered window or as a selection in a
-    // shared leaf (ranked spans, list elements, or WindowedPlan). In each
-    // case a later consumer can still need the rest of the same segment.
+    // The row mask is a logical selection, not evidence of multiple
+    // consumers. Only physical windows and shared layouts justify reuse.
     fn should_cache_segment(&self, rows: Option<&RowSet>) -> bool {
         self.cache_segment
             || self.row_count < self.full_row_count
-            || rows
-                .and_then(RowSet::bounds)
-                .is_some_and(|bounds| bounds.start > 0 || bounds.end < self.row_count)
+            || (self.in_list_elements && rows.is_some_and(|r| r.len() < self.row_count))
     }
 
     fn decode_raw_segment(
@@ -171,9 +159,7 @@ impl VortexFlatLeaf {
         rows: Option<&RowSet>,
         bufs: &ReadBuffers,
     ) -> VortexResult<ArrayRef> {
-        let Some(&seg_id) = self.segment_ids.first() else {
-            vortex_bail!("VortexFlatLeaf has no segments");
-        };
+        let seg_id = self.segment_id;
         let use_cache = self.should_cache_segment(rows);
         if use_cache
             && let Some(cached) = self.decoded_cache.get_for_object(self.object_id, *seg_id)
@@ -181,9 +167,7 @@ impl VortexFlatLeaf {
             return Ok(cached);
         }
 
-        let Some(spec) = self.segment_specs.first() else {
-            vortex_bail!("VortexFlatLeaf has no segment specs");
-        };
+        let spec = self.segment_spec;
         let target = ReadTarget::new(
             self.object_id,
             ByteRead::range_aligned(spec.offset, spec.length, spec.alignment),
@@ -282,11 +266,7 @@ impl LeafNode for VortexFlatLeaf {
                 _ => {}
             }
         }
-        let total_bytes: u64 = self
-            .segment_specs
-            .iter()
-            .map(|spec| u64::from(spec.length))
-            .sum();
+        let total_bytes = u64::from(self.segment_spec.length);
         let estimated_bytes = if self.full_row_count > 0 && self.row_count < self.full_row_count {
             total_bytes.saturating_mul(self.row_count) / self.full_row_count
         } else {
@@ -317,8 +297,9 @@ impl LeafNode for VortexFlatLeaf {
             full_row_count: self.full_row_count,
             row_window: start..end,
             row_count,
-            segment_ids: self.segment_ids.clone(),
-            segment_specs: self.segment_specs.clone(),
+            segment_id: self.segment_id,
+            segment_spec: self.segment_spec,
+            in_list_elements: self.in_list_elements,
             preloaded: self.preloaded.clone(),
             array_ctx: self.array_ctx.clone(),
             array_tree: self.array_tree.clone(),
@@ -344,25 +325,22 @@ impl LeafNode for VortexFlatLeaf {
         // keeping `reads()` strictly monotonic across concurrent workers even when FIFO-bounded
         // transient entries in `DecodedSegmentCache` are evicted.
         if self.cache_segment
-            && let Some(&seg_id) = self.segment_ids.first()
             && self
                 .decoded_cache
-                .get_pinned_for_object(self.object_id, *seg_id)
+                .get_pinned_for_object(self.object_id, *self.segment_id)
                 .is_some()
         {
             return;
         }
-        let retain_raw = self.should_cache_segment(Some(rows));
-        for spec in &self.segment_specs {
-            let target = ReadTarget::new(
-                self.object_id,
-                ByteRead::range_aligned(spec.offset, spec.length, spec.alignment),
-            );
-            out.push(
-                IoRequest::new(target, IoIntent::Fetch(FetchPriority::Normal))
-                    .with_scope_retain(retain_raw),
-            );
-        }
+        let spec = self.segment_spec;
+        let target = ReadTarget::new(
+            self.object_id,
+            ByteRead::range_aligned(spec.offset, spec.length, spec.alignment),
+        );
+        out.push(
+            IoRequest::new(target, IoIntent::Fetch(FetchPriority::Normal))
+                .with_scope_retain(self.should_cache_segment(Some(rows))),
+        );
     }
 
     fn decode(
@@ -555,11 +533,11 @@ impl VortexFlatLeaf {
         exec_ctx: &mut vortex_array::ExecutionCtx,
     ) -> VortexResult<RowSet> {
         let f64_keys = keys.decode_fixed(f64::from_le_bytes)?;
-        let ser = self
-            .session
-            .array_serialize(raw)?
-            .ok_or_else(|| vortex_err!("vortex.alp missing serializer in session"))?;
-        let (exp_e, exp_f, patch_offset) = parse_alp_metadata(&ser.metadata)?;
+        let alp = raw
+            .as_opt::<ALP>()
+            .ok_or_else(|| vortex_err!("expected ALP array"))?;
+        let exponents = alp.exponents();
+        let patch_offset = alp.patches().map_or(0, |patches| patches.offset() as u64);
 
         let encoded_arr = raw
             .slots()
@@ -585,7 +563,7 @@ impl VortexFlatLeaf {
 
         let chunk = AlpF64Chunk {
             encoded,
-            exponents: AlpExponents::new(exp_e, exp_f),
+            exponents: AlpExponents::new(exponents.e, exponents.f),
             patch_indices: &p_indices,
             patch_values: p_values,
             nulls,
@@ -1091,79 +1069,4 @@ fn prim_to_u64_vec(
         .filter_map(|v| v.checked_sub(sub_offset))
         .filter(|&v| v < bound_u64)
         .collect())
-}
-
-fn read_varint(bytes: &[u8], pos: &mut usize) -> VortexResult<u64> {
-    let mut result = 0u64;
-    let mut shift = 0u32;
-    while *pos < bytes.len() {
-        let b = bytes[*pos];
-        *pos += 1;
-        result |= u64::from(b & 0x7F)
-            .checked_shl(shift)
-            .ok_or_else(|| vortex_err!("protobuf varint overflow"))?;
-        if b & 0x80 == 0 {
-            return Ok(result);
-        }
-        shift += 7;
-    }
-    vortex_bail!("truncated protobuf varint in ALPMetadata")
-}
-
-fn parse_alp_metadata(bytes: &[u8]) -> VortexResult<(u8, u8, u64)> {
-    let mut pos = 0usize;
-    let mut exp_e = 0u8;
-    let mut exp_f = 0u8;
-    let mut patch_offset = 0u64;
-
-    while pos < bytes.len() {
-        let tag = read_varint(bytes, &mut pos)?;
-        let field_num = tag >> 3;
-        let wire_type = tag & 0x07;
-        match (field_num, wire_type) {
-            (1, 0) => {
-                exp_e = u8::try_from(read_varint(bytes, &mut pos)?)
-                    .map_err(|e| vortex_err!("ALP exp_e overflow: {e}"))?;
-            }
-            (2, 0) => {
-                exp_f = u8::try_from(read_varint(bytes, &mut pos)?)
-                    .map_err(|e| vortex_err!("ALP exp_f overflow: {e}"))?;
-            }
-            (3, 2) => {
-                let sub_len = usize::try_from(read_varint(bytes, &mut pos)?)
-                    .map_err(|e| vortex_err!("ALP patches len overflow: {e}"))?;
-                let end = pos
-                    .checked_add(sub_len)
-                    .filter(|&e| e <= bytes.len())
-                    .ok_or_else(|| vortex_err!("truncated ALP PatchesMetadata"))?;
-                let mut sub_pos = pos;
-                while sub_pos < end {
-                    let p_tag = read_varint(bytes, &mut sub_pos)?;
-                    let p_field = p_tag >> 3;
-                    let p_wire = p_tag & 0x07;
-                    if p_field == 2 && p_wire == 0 {
-                        patch_offset = read_varint(bytes, &mut sub_pos)?;
-                    } else if p_wire == 0 {
-                        let _ = read_varint(bytes, &mut sub_pos)?;
-                    } else {
-                        break;
-                    }
-                }
-                pos = end;
-            }
-            (_, 0) => {
-                let _ = read_varint(bytes, &mut pos)?;
-            }
-            (_, 2) => {
-                let skip = usize::try_from(read_varint(bytes, &mut pos)?)
-                    .map_err(|e| vortex_err!("protobuf skip overflow: {e}"))?;
-                pos = pos
-                    .checked_add(skip)
-                    .filter(|&e| e <= bytes.len())
-                    .ok_or_else(|| vortex_err!("truncated protobuf field"))?;
-            }
-            _ => break,
-        }
-    }
-    Ok((exp_e, exp_f, patch_offset))
 }

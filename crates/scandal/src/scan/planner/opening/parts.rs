@@ -40,7 +40,7 @@ impl ZoneDemand<'_> {
     ) -> VortexResult<Option<Arc<ZoneFacts>>>
     where
         F: Fn(&'a T, IoScope) -> Fut,
-        Fut: Future<Output = VortexResult<Option<Vec<ZoneStats>>>>,
+        Fut: Future<Output = VortexResult<Option<Arc<[Option<ZoneStats>]>>>>,
     {
         let mut pending = (0..parts.len())
             .filter(|&i| {
@@ -51,6 +51,28 @@ impl ZoneDemand<'_> {
             .collect::<Vec<_>>();
         if pending.is_empty() {
             return Ok(None);
+        }
+        // A complete native table has the final coordinates already.
+        // Bind its shared facts without scheduling a merge or cloning rows.
+        if let [idx] = pending.as_slice() {
+            let part = &parts[*idx];
+            if part.rows == (0..rows) && part.zone_rows != 0 {
+                let Some(stats) = load(&part.table, io.child_scope()).await? else {
+                    return Ok(None);
+                };
+                if rows.div_ceil(part.zone_rows) != stats.len() as u64 {
+                    return Ok(None);
+                }
+                let bounds = ZoneBounds::Fixed {
+                    rows_per_zone: part.zone_rows,
+                    row_count: rows,
+                };
+                return Ok(Some(Arc::new(ZoneFacts::shared_column(
+                    bounds,
+                    input.clone(),
+                    stats,
+                )?)));
+            }
         }
         // Prefer facts that cost no transfer. Restore physical order for the
         // binding regardless of the order in which requests complete.
@@ -70,18 +92,6 @@ impl ZoneDemand<'_> {
             .await?;
         let input = input.clone();
         io.compute(move |_| {
-            if let [(span, len, Some(table))] = &mut decoded[..]
-                && *span == (0..rows)
-                && *len > 0
-                && rows.div_ceil(*len) == table.len() as u64
-            {
-                let bounds = ZoneBounds::Fixed {
-                    rows_per_zone: *len,
-                    row_count: rows,
-                };
-                let stats = table.drain(..).map(Some).collect();
-                return Ok(Some(Arc::new(ZoneFacts::column(bounds, input, stats)?)));
-            }
             decoded.sort_by_key(|(span, _, _)| span.start);
             let mut cursor = 0;
             let mut bounds = Vec::new();
@@ -101,10 +111,10 @@ impl ZoneDemand<'_> {
                     stats.push(None);
                 }
                 cursor = span.start;
-                for zone in table {
+                for zone in table.iter() {
                     let end = cursor.saturating_add(len).min(span.end);
                     bounds.push(cursor..end);
-                    stats.push(Some(zone));
+                    stats.push(zone.clone());
                     cursor = end;
                 }
             }

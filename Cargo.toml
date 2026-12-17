@@ -24,6 +24,7 @@ license = "Apache-2.0"
 # Upstream Vortex (vortex-data/vortex @ develop, incl. #12975)
 vortex = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-array = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+vortex-alp = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-arrow = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-btrblocks = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-buffer = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
@@ -73,7 +74,6 @@ loom = "0.7.3"
 # Data Structures & Hashing
 alp = "0.0.6"
 fsst-rs = "0.7.0"
-itertools = "0.14.0"
 blake3 = "1.8.8"
 roaring = "0.11.4"
 memchr = "2.8"

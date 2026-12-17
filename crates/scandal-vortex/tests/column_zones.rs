@@ -292,7 +292,6 @@ async fn run(
     let plan = if split == Split::Unsplit {
         VortexLowerCx::new(
             builtin_lowerer_registry(),
-            file.segment_source(),
             Arc::clone(footer.segment_map()),
             session,
             object,

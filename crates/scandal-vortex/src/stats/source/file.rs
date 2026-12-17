@@ -61,7 +61,7 @@ impl VortexFileZoneSource {
         Self::path_stats(self.file_stats.as_deref()?, &self.dtype, path)
     }
 
-    fn path_stats<'a>(
+    pub(crate) fn path_stats<'a>(
         file_stats: &'a FileStatistics,
         root: &DType,
         path: &FieldPath,
@@ -269,6 +269,11 @@ impl ZoneSource for VortexFileZoneSource {
         stat_dtype: &'a DType,
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
+        if Stat::from_aggregate_fn(agg).is_some() {
+            return Box::pin(std::future::ready(
+                self.bind_zone_stat_sync(input, agg, stat_dtype),
+            ));
+        }
         let source = self.clone();
         let input = input.clone();
         let agg = agg.clone();
@@ -281,8 +286,16 @@ impl ZoneSource for VortexFileZoneSource {
         requests: &'a [ZoneStatRequest<'a>],
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
-        if requests.is_empty() {
-            return Box::pin(async { Ok(Vec::new()) });
+        if requests
+            .iter()
+            .all(|r| Stat::from_aggregate_fn(r.agg).is_some())
+        {
+            return Box::pin(std::future::ready(
+                requests
+                    .iter()
+                    .map(|r| self.bind_zone_stat_sync(r.input, r.agg, r.stat_dtype))
+                    .collect(),
+            ));
         }
         let source = self.clone();
         let slots: Vec<_> = requests

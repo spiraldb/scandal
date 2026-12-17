@@ -157,6 +157,8 @@ impl IndexRead {
         let mut fetched = fetched.into_iter();
         let metadata = &self.metadata;
 
+        // parquet-rs stores the dimensions as bounds only. Its sparse
+        // builder freezes the entries supplied for this refinement.
         let num_leaves = metadata.file_metadata().schema_descr().num_columns();
         let mut builder = PageIndexBuilder::try_new(metadata.num_row_groups(), num_leaves)
             .map_err(|e| vortex_err!("{e}"))?;

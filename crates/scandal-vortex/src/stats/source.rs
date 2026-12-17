@@ -4,33 +4,32 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::registry::DecodedTable;
 use futures::future::BoxFuture;
 use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::arrays::StructArray;
 use vortex_array::dtype::DType;
-use vortex_array::expr::{BoundExpression, ExactBoundExpr};
+use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
-use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_array::{ArrayRef, VortexSessionExecute};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_file::SegmentSpec;
 use vortex_layout::LayoutRef;
 use vortex_layout::layouts::flat::Flat;
 use vortex_layout::layouts::zoned::Zoned;
-use vortex_layout::layouts::zoned::zone_map::ZoneMap;
-use vortex_mask::Mask;
+
 use vortex_session::VortexSession;
 
+use scandal::compile::ZoneStats;
 use scandal::compile::evidence::ZoneFacts;
-use scandal::compile::{EvidenceEvaluator, ZoneStats};
 use scandal::io::ObjectId;
 use scandal::plan::{
-    AggRequest, DynamicExprUpdates, EvidenceCost, IoContext, MetadataRequest, ResidentAggregates,
-    ZoneBounds, ZoneSelection, ZoneSource, ZoneStatRequest,
+    AggRequest, EvidenceCost, IoContext, MetadataRequest, ResidentAggregates, ZoneBounds,
+    ZoneSelection, ZoneSource, ZoneStatRequest,
 };
 
 use crate::registry::{VortexLowerCx, VortexSharedState};
 
-use super::extract::{align_stat_dtype, lookup_prebuilt_stat, resolve_zone_stat_column};
+use super::extract::{align_stat_dtype, exact_column};
 
 mod aggregate;
 mod file;
@@ -100,12 +99,17 @@ impl ZoneWindow {
         (rows == physical).then_some(idx)
     }
 
-    fn project(&self, stats: &[ZoneStats], zone: usize) -> Option<ZoneStats> {
+    fn project(&self, stats: &[Option<ZoneStats>], zone: usize) -> Option<ZoneStats> {
         let (idx, rows, physical) = self.coverage(zone)?;
-        Some(stats.get(idx)?.project_to_subrange(rows, physical))
+        Some(
+            stats
+                .get(idx)?
+                .as_ref()?
+                .project_to_subrange(rows, physical),
+        )
     }
 
-    fn projected_stats(&self, stats: &[ZoneStats]) -> Vec<Option<ZoneStats>> {
+    fn projected_stats(&self, stats: &[Option<ZoneStats>]) -> Vec<Option<ZoneStats>> {
         (0..self.local.len())
             .map(|z| self.project(stats, z))
             .collect()
@@ -152,19 +156,16 @@ impl VortexZoneSource {
         else {
             return Ok(None);
         };
-        // A descriptor-only field probe may produce a fresh layout each time.
-        // Don't pin its address in the lowering cache for a ranking hint.
-        let Some(stats_layout) = layout.slot(1)? else {
+        let Some(stats_layout) = cx.shared_state().get_or_try_slot(layout, 1)? else {
             return Ok(None);
         };
-        if stats_layout.as_opt::<Flat>().is_none()
-            || usize::try_from(stats_layout.row_count()).ok() != Some(window.physical.len())
-        {
+        let Some(flat) = stats_layout.as_opt::<Flat>() else {
+            return Ok(None);
+        };
+        if usize::try_from(stats_layout.row_count()).ok() != Some(window.physical.len()) {
             return Ok(None);
         }
-        let Some(&id) = stats_layout.segment_ids().first() else {
-            return Ok(None);
-        };
+        let id = flat.segment_id();
         Ok(Some(Self {
             window,
             col_dtype: layout.dtype().clone(),
@@ -192,31 +193,25 @@ impl VortexZoneSource {
 impl VortexZoneSource {
     fn bind_stat(
         &self,
-        table: &StructArray,
+        table: &DecodedTable,
         projected: &mut Option<Vec<Option<ZoneStats>>>,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
     ) -> VortexResult<Option<ArrayRef>> {
         let aligned = self.window.aligned();
         if aligned
-            && let Some((_, _, prebuilt)) = self
-                .shared_state
-                .decoded_zone_stats()
-                .get_full_for_object(self.object_id, self.segment_id)
-            && let Some(arr) = lookup_prebuilt_stat(
-                &prebuilt,
-                agg,
-                stat_dtype,
-                Some(self.window.ordinals.clone()),
-            )?
+            && let Some(arr) = table
+                .columns
+                .proof_column(agg, &mut self.session.create_execution_ctx())?
         {
-            return Ok(Some(arr));
+            return align_stat_dtype(arr.slice(self.window.ordinals.clone())?, stat_dtype)
+                .map(Some);
         }
         // Dynamic proofs use the same weakened counts as resident proofs.
         let projected = match projected {
             Some(zones) => zones,
             None => {
-                let stats = self.zone_stats()?;
+                let stats = table.stats(&mut self.session.create_execution_ctx())?;
                 projected.insert(self.window.projected_stats(&stats))
             }
         };
@@ -230,9 +225,7 @@ impl VortexZoneSource {
             return Ok(Some(arr));
         }
         // An arbitrary custom statistic has no subrange projection.
-        if aligned
-            && let Some((col, _)) = resolve_zone_stat_column(table, &self.aggregate_fns, agg)?
-        {
+        if aligned && let Some(col) = exact_column(&table.raw, &self.aggregate_fns, agg) {
             return align_stat_dtype(col.slice(self.window.ordinals.clone())?, stat_dtype)
                 .map(Some);
         }
@@ -249,16 +242,23 @@ impl ZoneSource for VortexZoneSource {
         if !self.describes(req.input()?) {
             return None;
         }
-        let stats = self
+        let table = self
             .shared_state
             .decoded_zone_stats()
-            .try_stats_for_object(self.object_id, self.segment_id)?;
+            .try_table(self.object_id, self.segment_id)?;
+        if !table.columns.matches(
+            &self.col_dtype,
+            self.window.zone_len,
+            self.window.full_rows,
+            &self.aggregate_fns,
+        ) {
+            return None;
+        }
+        let stats = table.stats.get()?;
         if stats.len() != self.window.physical.len() {
             return None;
         }
-        req.zone_ranking_hints(&self.window.local, zones, |z| {
-            self.window.project(&stats, z)
-        })
+        req.zone_ranking_hints(&self.window.local, zones, |z| self.window.project(stats, z))
     }
 
     fn known_zone_bounds(&self) -> Option<ZoneBounds> {
@@ -302,16 +302,9 @@ impl ZoneSource for VortexZoneSource {
         let Some(table) = self.resident_table() else {
             return Ok(None);
         };
-        if self.decode_table(table)?.is_none() {
-            return Ok(None);
-        }
-        let stats = self.zone_stats()?;
-        let zones = self.window.projected_stats(&stats);
-        Ok(Some(Arc::new(ZoneFacts::column(
-            self.zone_bounds(),
-            input.clone(),
-            zones,
-        )?)))
+        self.decode_table(table)?
+            .map(|table| self.facts(&table, input.clone()).map(Arc::new))
+            .transpose()
     }
 
     fn bind_zone_stat<'a>(
@@ -336,6 +329,32 @@ impl ZoneSource for VortexZoneSource {
         requests: &'a [ZoneStatRequest<'a>],
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
+        let resident = self.resident_table();
+        // Only slice proofs already prepared on compute. Ragged counts,
+        // type conversion and first use still need the physical table.
+        if let Some(TableInput::Decoded(table)) = &resident
+            && self.window.aligned()
+            && requests.iter().all(|req| {
+                self.describes(req.input)
+                    && table
+                        .columns
+                        .cached_proof(req.agg)
+                        .is_some_and(|col| col.dtype() == &req.stat_dtype.as_nullable())
+            })
+        {
+            let window = &self.window.ordinals;
+            let answer = requests
+                .iter()
+                .map(|req| {
+                    table
+                        .columns
+                        .cached_proof(req.agg)
+                        .map(|col| col.slice(window.clone()))
+                        .transpose()
+                })
+                .collect();
+            return Box::pin(std::future::ready(answer));
+        }
         let slots: Vec<_> = requests
             .iter()
             .map(|req| {
@@ -346,7 +365,7 @@ impl ZoneSource for VortexZoneSource {
         if slots.iter().all(Option::is_none) {
             return Box::pin(async move { Ok(vec![None; slots.len()]) });
         }
-        let staged = self.prepare_table(self.resident_table(), io);
+        let staged = self.prepare_table(resident, io);
         let source = self.clone();
         Box::pin(async move {
             let input = staged.resolve().await?;
@@ -367,80 +386,6 @@ impl ZoneSource for VortexZoneSource {
             })
             .await
         })
-    }
-
-    fn try_cached_proof(&self, proof: &BoundExpression, bounds: &ZoneBounds) -> Option<Mask> {
-        if bounds != &self.window.local || DynamicExprUpdates::new(proof).is_some() {
-            return None;
-        }
-        let full = self.shared_state.get_zone_proof_for_object(
-            self.object_id,
-            self.segment_id,
-            &ExactBoundExpr(proof.clone()),
-        )?;
-        // A proof for all rows of a physical zone holds on every subrange.
-        (full.len() == self.window.physical.len()).then(|| full.slice(self.window.ordinals.clone()))
-    }
-
-    fn eval_proof_cached<'a>(
-        &'a self,
-        proof: &'a BoundExpression,
-        bounds: &'a ZoneBounds,
-        io: &'a mut IoContext<'_>,
-        ctx: &'a mut ExecutionCtx,
-    ) -> Option<BoxFuture<'a, VortexResult<Option<Mask>>>> {
-        // Never promote a regional proof to the whole segment or evaluate
-        // a whole file on a cache miss for a tiny view.
-        if self.window.rows != (0..self.window.full_rows)
-            || bounds != &self.window.local
-            || DynamicExprUpdates::new(proof).is_some()
-        {
-            return None;
-        }
-        // Floats require Scandal's ±0.0 widening on the general proof path.
-        let staged =
-            (!self.col_dtype.is_float()).then(|| self.prepare_table(self.resident_table(), io));
-        Some(Box::pin(async move {
-            let mut zm_mask = None;
-            if let Some(staged) = staged {
-                let input = staged.resolve().await?;
-                let source = self.clone();
-                let proof = proof.clone();
-                zm_mask = io
-                    .compute(move |_| {
-                        let Some(st) = source.decode_table(input)? else {
-                            return Ok(None);
-                        };
-                        let Ok(zm) = ZoneMap::try_new(
-                            source.col_dtype.clone(),
-                            st,
-                            Arc::clone(&source.aggregate_fns),
-                            source.window.zone_len,
-                            source.window.full_rows,
-                        ) else {
-                            return Ok(None);
-                        };
-                        zm.prune(&proof, &source.session).map(Some)
-                    })
-                    .await?;
-            }
-            let mask = match zm_mask {
-                Some(mask) => mask,
-                None => {
-                    EvidenceEvaluator::eval_proof_uncached(proof, self, bounds, io, ctx).await?
-                }
-            };
-            if mask.len() != bounds.len() {
-                return Ok(None);
-            }
-            self.shared_state.insert_zone_proof_for_object(
-                self.object_id,
-                self.segment_id,
-                ExactBoundExpr(proof.clone()),
-                mask.clone(),
-            );
-            Ok(Some(mask))
-        }))
     }
 
     fn resident_aggregates(

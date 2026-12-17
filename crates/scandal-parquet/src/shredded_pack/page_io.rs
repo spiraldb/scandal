@@ -1,5 +1,5 @@
 //! Sparse sans-IO `RowGroups`, `PageIterator`, and `PageReader` backed by `SparseChunkReader`,
-//! `FastPageDecompressor` (`ThreadCodecPool` + `DecompressedPageCache`), and `SerializedPageReader`
+//! `FastPageDecompressor` (`ThreadCodecPool` + `PageBufferPool`), and `SerializedPageReader`
 //! fallback for `parquet::arrow::arrow_reader::ParquetRecordBatchReader::try_new_with_row_groups`.
 
 use std::ops::Range;
@@ -103,19 +103,18 @@ impl RowGroups for SparseRowGroup<'_> {
                 PageRangePlanner::offset_index_is_sound(locs, &chunk_range, rg_rows_u64)
             });
 
-        let page_reader = PooledColumnPageReader::try_new(
+        let page_reader = PooledColumnPageReader::try_new_with_window(
             Arc::clone(&self.reader),
             col_meta,
             self.file_len,
             rg_rows_u64,
-            sound_locs,
+            sound_locs.map(Arc::from).as_ref(),
             0,
             0,
             rg_rows_u64,
-            None,
+            0..rg_rows_u64,
             None,
             false,
-            true,
             None,
         )?;
 

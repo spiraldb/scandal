@@ -19,6 +19,7 @@ use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::serialized_reader::SerializedPageReader;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
+use rustc_hash::FxHashMap;
 use scandal::plan::RowSet;
 
 use super::buffer_pool::PageBufferPool;
@@ -173,6 +174,25 @@ impl PageRangePlanner {
         include_dictionary: bool,
     ) -> VortexResult<Vec<Range<u64>>> {
         let chunk_range = Self::validate_chunk_bounds(col_meta, file_len)?;
+        let locations = locations.filter(|l| Self::offset_index_is_sound(l, &chunk_range, rg_rows));
+        Self::plan_validated(
+            chunk_range,
+            locations,
+            rg_rows,
+            window_range,
+            rows,
+            include_dictionary,
+        )
+    }
+
+    pub(crate) fn plan_validated(
+        chunk_range: Range<u64>,
+        locations: Option<&[PageLocation]>,
+        rg_rows: u64,
+        window_range: &Range<u64>,
+        rows: &RowSet,
+        include_dictionary: bool,
+    ) -> VortexResult<Vec<Range<u64>>> {
         let win_len = window_range.end.saturating_sub(window_range.start);
         if rows.is_empty() || win_len == 0 || window_range.start >= rg_rows {
             return Ok(Vec::new());
@@ -187,13 +207,16 @@ impl PageRangePlanner {
             return Ok(Vec::new());
         }
 
-        let Some(locs) =
-            locations.filter(|l| Self::offset_index_is_sound(l, &chunk_range, rg_rows))
-        else {
+        let Some(locs) = locations else {
             return Ok(vec![chunk_range]);
         };
 
-        let mut raw_ranges: Vec<Range<u64>> = Vec::with_capacity(locs.len() + 1);
+        let first = locs
+            .partition_point(|l| l.first_row_index.cast_unsigned() <= window_range.start + local_lo)
+            .saturating_sub(1);
+        let end = locs
+            .partition_point(|l| l.first_row_index.cast_unsigned() < window_range.start + local_hi);
+        let mut raw_ranges: Vec<Range<u64>> = Vec::with_capacity(end - first + 1);
         let first_data_off = u64::try_from(locs[0].offset).unwrap_or(chunk_range.start);
         if include_dictionary && chunk_range.start < first_data_off {
             raw_ranges.push(chunk_range.start..first_data_off);
@@ -202,7 +225,8 @@ impl PageRangePlanner {
         let win_end = window_range.start.saturating_add(effective_win_len);
         let full_window = bounds.end >= effective_win_len && rows.len() == bounds.end;
         let mut added_data_page = false;
-        for (p_idx, loc) in locs.iter().enumerate() {
+        for p_idx in first..end {
+            let loc = &locs[p_idx];
             let p_row_start = u64::try_from(loc.first_row_index).unwrap_or(0);
             if p_row_start >= win_end {
                 break;
@@ -487,6 +511,50 @@ impl PageStream {
             .map_err(|e| vortex_err!("Failed to materialize deferred Parquet dictionary: {e}"))
     }
 
+    /// One indexed data page at a time. All consumers use the same cache,
+    /// fast parser, and fallback for headers the parser does not support.
+    pub(crate) fn indexed_page(
+        reader: &Arc<SparseChunkReader>,
+        col_meta: &ColumnChunkMetaData,
+        rg_rows: u64,
+        loc: &PageLocation,
+        cache: Option<&SharedBoundaryPageCache>,
+    ) -> VortexResult<Page> {
+        let off = u64::try_from(loc.offset)?;
+        let len = usize::try_from(loc.compressed_page_size)?;
+        let cache = cache.filter(|_| {
+            !matches!(
+                col_meta.compression(),
+                parquet::basic::Compression::UNCOMPRESSED
+            )
+        });
+        if let Some(page) = cache.and_then(|cache| cache.get(off, len)) {
+            return Ok(page);
+        }
+        let raw = reader.slice_range(off, len)?;
+        let page = if let Some(page) = FastPageDecompressor::try_decode_page(&raw, off, col_meta)? {
+            page
+        } else {
+            let mut stream = Self::try_new(
+                Arc::clone(reader),
+                col_meta,
+                rg_rows,
+                Some(vec![loc.clone()]),
+            )?;
+            if stream.peek_next()?.is_some_and(|p| p.is_dictionary) {
+                stream.skip_next()?;
+            }
+            stream
+                .next_page()?
+                .ok_or_else(|| vortex_err!("Unexpected EOF at page offset {off}"))?
+        };
+        vortex_ensure!(page.is_data_page(), "Expected data page at offset {off}");
+        if let Some(cache) = cache {
+            cache.insert(off, len, &page);
+        }
+        Ok(page)
+    }
+
     /// Decodes only the `DICTIONARY_PAGE` preceding `first_data_loc`, using [`FastPageDecompressor`]
     /// (`ThreadCodecPool` + `PageBufferPool`) first and falling back to `SerializedPageReader`.
     pub(crate) fn decode_dictionary_only(
@@ -631,6 +699,9 @@ impl<'a> FastThriftReader<'a> {
         let mut shift = 7u32;
         while shift < 64 {
             let b = self.read_byte()?;
+            if shift == 63 && b > 1 {
+                return None;
+            }
             acc |= u64::from(b & 0x7f) << shift;
             if (b & 0x80) == 0 {
                 return Some(acc);
@@ -669,6 +740,14 @@ impl<'a> FastThriftReader<'a> {
         Some((ftype, id))
     }
 
+    // Compact booleans live in field headers but take a byte in collections.
+    fn skip_element(&mut self, kind: u8, depth: u8) -> Option<()> {
+        if matches!(kind, 1 | 2) {
+            return matches!(self.read_byte()?, 1 | 2).then_some(());
+        }
+        self.skip_field(kind, depth)
+    }
+
     fn skip_field(&mut self, ftype: u8, depth: u8) -> Option<()> {
         if depth > 8 {
             return None;
@@ -688,6 +767,28 @@ impl<'a> FastThriftReader<'a> {
                 let len_i32 = i32::try_from(self.read_vlq()?).ok()?;
                 let len = usize::try_from(len_i32).ok()?;
                 self.skip_bytes(len)
+            }
+            9 | 10 => {
+                let header = self.read_byte()?;
+                let mut len = usize::from(header >> 4);
+                if len == 15 {
+                    len = usize::try_from(self.read_vlq()?).ok()?;
+                }
+                for _ in 0..len {
+                    self.skip_element(header & 15, depth + 1)?;
+                }
+                Some(())
+            }
+            11 => {
+                let len = usize::try_from(self.read_vlq()?).ok()?;
+                if len != 0 {
+                    let types = self.read_byte()?;
+                    for _ in 0..len {
+                        self.skip_element(types >> 4, depth + 1)?;
+                        self.skip_element(types & 15, depth + 1)?;
+                    }
+                }
+                Some(())
             }
             12 => {
                 let mut last = 0i16;
@@ -736,14 +837,15 @@ pub(crate) struct FastPageDecompressor;
 
 impl FastPageDecompressor {
     /// Attempts fast Compact-Thrift header decode + pooled decompression of a single `OffsetIndex`
-    /// page slice. Returns `Ok(None)` for encrypted, CRC-checked, `INDEX_PAGE`, or non-standard
-    /// headers so callers seamlessly fall back to [`PageStream`].
+    /// page slice. Checks the CRC of the compressed payload before decoding.
+    /// Unsupported headers return `Ok(None)` for the parquet-rs fallback.
     pub(crate) fn try_decode_page(
         raw: &Bytes,
         offset: u64,
         col_meta: &ColumnChunkMetaData,
     ) -> VortexResult<Option<Page>> {
-        let Some((header_len, uncomp_len, comp_len, sub)) = Self::parse_header(raw.as_ref()) else {
+        let Some((header_len, uncomp_len, comp_len, sub, crc)) = Self::parse_header(raw.as_ref())
+        else {
             return Ok(None);
         };
         if header_len.checked_add(comp_len) != Some(raw.len()) {
@@ -751,6 +853,12 @@ impl FastPageDecompressor {
         }
 
         let body = raw.slice(header_len..header_len + comp_len);
+        if let Some(expected) = crc {
+            vortex_ensure!(
+                crc32fast::hash(&body) == expected,
+                "Parquet page CRC mismatch at offset {offset}"
+            );
+        }
         let (prefix_len, can_decompress) = match &sub {
             ParsedSubHeader::DataV2 {
                 def_levels_byte_len,
@@ -893,8 +1001,9 @@ impl FastPageDecompressor {
         }
     }
 
-    fn parse_header(bytes: &[u8]) -> Option<(usize, usize, usize, ParsedSubHeader)> {
+    fn parse_header(bytes: &[u8]) -> Option<(usize, usize, usize, ParsedSubHeader, Option<u32>)> {
         let mut r = FastThriftReader::new(bytes);
+        let mut crc = None;
         let mut page_type: Option<PageType> = None;
         let mut uncomp_sz: Option<i32> = None;
         let mut comp_sz: Option<i32> = None;
@@ -910,7 +1019,7 @@ impl FastPageDecompressor {
                 (1, 5) => page_type = Some(Self::page_type_from_i32(r.read_zigzag_i32()?)?),
                 (2, 5) => uncomp_sz = Some(r.read_zigzag_i32()?),
                 (3, 5) => comp_sz = Some(r.read_zigzag_i32()?),
-                // Delegate CRC-protected or INDEX_PAGE headers to `SerializedPageReader`.
+                (4, 5) => crc = Some(r.read_zigzag_i32()?.cast_unsigned()),
                 (4, _) | (6, _) => return None,
                 (5, 12) => sub = Some(Self::parse_v1(&mut r)?),
                 (7, 12) => sub = Some(Self::parse_dict(&mut r)?),
@@ -933,7 +1042,7 @@ impl FastPageDecompressor {
         if !matches_type {
             return None;
         }
-        Some((r.pos, u_len, c_len, parsed))
+        Some((r.pos, u_len, c_len, parsed, crc))
     }
 
     fn parse_v1(r: &mut FastThriftReader<'_>) -> Option<ParsedSubHeader> {
@@ -1033,17 +1142,10 @@ const MAX_BOUNDARY_PAGE_CACHE_ENTRIES: usize = 64;
 const MAX_BOUNDARY_PAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BOUNDARY_SINGLE_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
-#[derive(Clone)]
-struct CachedBoundaryPage {
-    page_offset: u64,
-    compressed_len: usize,
-    page: Page,
-    byte_len: usize,
-}
-
 #[derive(Default)]
 struct BoundaryPageCacheInner {
-    entries: VecDeque<CachedBoundaryPage>,
+    entries: FxHashMap<(u64, usize), Page>,
+    order: VecDeque<(u64, usize)>,
     total_bytes: usize,
 }
 
@@ -1078,45 +1180,50 @@ impl SharedBoundaryPageCache {
     /// Looks up a previously cached decompressed page by `(page_offset, compressed_len)`.
     #[inline]
     pub(crate) fn get(&self, page_offset: u64, compressed_len: usize) -> Option<Page> {
-        let guard = self.inner.lock();
-        guard
+        self.inner
+            .lock()
             .entries
-            .iter()
-            .find(|e| e.page_offset == page_offset && e.compressed_len == compressed_len)
-            .map(|e| e.page.clone())
+            .get(&(page_offset, compressed_len))
+            .cloned()
     }
 
     /// Inserts a decompressed page if it fits within `MAX_BOUNDARY_SINGLE_PAGE_BYTES`,
     /// evicting oldest FIFO entries to stay within entry and byte limits.
     #[inline]
     pub(crate) fn insert(&self, page_offset: u64, compressed_len: usize, page: &Page) {
+        // A V2 page may opt out of its chunk's codec. Its bytes can still
+        // alias the full input transfer, which this cache cannot charge.
+        if matches!(
+            page,
+            Page::DataPageV2 {
+                is_compressed: false,
+                ..
+            }
+        ) {
+            return;
+        }
         let byte_len = page.buffer().len();
         if byte_len > MAX_BOUNDARY_SINGLE_PAGE_BYTES {
             return;
         }
         let mut guard = self.inner.lock();
-        if guard
-            .entries
-            .iter()
-            .any(|e| e.page_offset == page_offset && e.compressed_len == compressed_len)
-        {
+        let key = (page_offset, compressed_len);
+        if guard.entries.contains_key(&key) {
             return;
         }
-        while !guard.entries.is_empty()
+        while !guard.order.is_empty()
             && (guard.entries.len() >= MAX_BOUNDARY_PAGE_CACHE_ENTRIES
                 || guard.total_bytes.saturating_add(byte_len) > MAX_BOUNDARY_PAGE_CACHE_BYTES)
         {
-            if let Some(evicted) = guard.entries.pop_front() {
-                guard.total_bytes = guard.total_bytes.saturating_sub(evicted.byte_len);
+            if let Some(oldest) = guard.order.pop_front()
+                && let Some(evicted) = guard.entries.remove(&oldest)
+            {
+                guard.total_bytes -= evicted.buffer().len();
             }
         }
-        guard.total_bytes = guard.total_bytes.saturating_add(byte_len);
-        guard.entries.push_back(CachedBoundaryPage {
-            page_offset,
-            compressed_len,
-            page: page.clone(),
-            byte_len,
-        });
+        guard.total_bytes += byte_len;
+        guard.order.push_back(key);
+        guard.entries.insert(key, page.clone());
     }
 }
 

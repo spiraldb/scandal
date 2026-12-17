@@ -1,7 +1,7 @@
 //! Sparse aggregate reads preserve original Vortex partial states.
 
+use crate::registry::DecodedTable;
 use vortex_array::aggregate_fn::fns::sum::Sum;
-use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::scalar::Scalar;
 use vortex_array::{ExecutionCtx, VortexSessionExecute};
@@ -45,13 +45,13 @@ impl VortexZoneSource {
         let mut ctx = self.session.create_execution_ctx();
         requests
             .iter()
-            .map(|req| self.aggregate_column(table.as_ref(), req, live, &mut ctx))
+            .map(|req| self.aggregate_column(table.as_deref(), req, live, &mut ctx))
             .collect()
     }
 
     fn aggregate_column(
         &self,
-        table: Option<&StructArray>,
+        table: Option<&DecodedTable>,
         req: &AggRequest,
         live: &ZoneSelection,
         ctx: &mut ExecutionCtx,
@@ -74,9 +74,10 @@ impl VortexZoneSource {
         if !self.needs_table(req) {
             return Ok(vec![None; n]);
         }
-        let Some(st) = table else {
+        let Some(table) = table else {
             return Ok(vec![None; n]);
         };
+        let st = &table.raw;
 
         // 1. Direct `can_satisfy == Exact` match against stored `ZonedLayout` `AggregateFnRef`s
         //    (covers built-ins + arbitrary custom `AggregateFnVTable`s!).
@@ -114,7 +115,7 @@ impl VortexZoneSource {
         }
 
         // A stored legacy sum may satisfy a different SQL partial type.
-        let z_stats = self.zone_stats()?;
+        let z_stats = table.stats(ctx)?;
         let mut sum_col = if let Some(opts) = req.stored_sum_options() {
             self.aggregate_fns
                 .iter()
@@ -141,6 +142,7 @@ impl VortexZoneSource {
                 && z_idx < s_col.array().len()
                 && z_stats
                     .get(z_idx)
+                    .and_then(Option::as_ref)
                     .and_then(|zs| zs.null_count)
                     .is_some_and(|n| n < zone_rows)
                 && let Some(partial) =
@@ -151,7 +153,7 @@ impl VortexZoneSource {
             }
 
             out.push(req.try_satisfy_from_zone_stats(
-                z_stats.get(z_idx),
+                z_stats.get(z_idx).and_then(Option::as_ref),
                 zone_rows,
                 Some(&self.col_dtype),
             ));

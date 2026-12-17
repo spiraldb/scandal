@@ -107,6 +107,32 @@ mod tests {
     }
 
     #[test]
+    fn finite_bounds_do_not_prove_nan_including_extrema() -> VortexResult<()> {
+        let dtype = DType::Primitive(PType::F64, Nullability::NonNullable);
+        let bounds = ZoneBounds::Fixed {
+            rows_per_zone: 2,
+            row_count: 2,
+        };
+        let zones = [Some(ZoneStats {
+            min: Some(Scalar::from(4.0_f64)),
+            max: Some(Scalar::from(4.0_f64)),
+            null_count: Some(0),
+            nan_count: Some(1),
+            is_exact: true,
+        })];
+        for opts in [
+            NumericalAggregateOpts::include_nans(),
+            NumericalAggregateOpts::skip_nans(),
+        ] {
+            for agg in [Min.bind(opts), Max.bind(opts)] {
+                let values = ZoneStats::bind_stat_array(&zones, &bounds, &dtype, &agg, &dtype)?;
+                assert_eq!(values.is_some(), opts.skip_nans);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn float_falsify_f32_nan_and_signed_zero_soundness() {
         let f32_dt = DType::Primitive(PType::F32, Nullability::Nullable);
         let ieee = VxCompareMode::new(FloatOrder::Ieee754);

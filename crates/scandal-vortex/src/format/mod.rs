@@ -3,7 +3,6 @@
 mod plan;
 mod summary;
 mod zone_maps;
-#[cfg(any(feature = "probe", feature = "merge"))]
 mod zone_table;
 mod zones;
 
@@ -22,13 +21,11 @@ use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_file::Footer;
-use vortex_layout::segments::SegmentSource;
 use vortex_session::VortexSession;
 
-#[cfg(any(feature = "probe", feature = "merge"))]
 pub(crate) use self::zone_table::VortexZoneTable;
 use crate::DecodedZoneStatsCache;
-use crate::builder::read_footer;
+use crate::builder::open_footer_sans_io;
 
 /// The Vortex file format.
 #[derive(Clone, Debug)]
@@ -84,14 +81,14 @@ impl FileFormat for VortexFormat {
     }
 }
 
-/// A Vortex footer and any resident zone maps. Decode per-column
+/// A Vortex footer and any resident segments. Decode per-column
 /// statistics on demand within the lifetime allowed by the host budget.
 #[derive(Clone)]
 pub struct VortexFileNode {
     /// The file, registered on each plan's scheduler.
     object: ObjectSpec,
     footer: Footer,
-    zone_segments: Arc<FxHashMap<u32, BufferHandle>>,
+    resident_segments: Arc<FxHashMap<u32, BufferHandle>>,
     zone_stats: Arc<DecodedZoneStatsCache>,
     session: VortexSession,
     target_schema: Option<scandal::plan::SchemaEvolution>,
@@ -101,13 +98,13 @@ impl fmt::Debug for VortexFileNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VortexFileNode")
             .field("row_count", &self.footer.layout().row_count())
-            .field("zone_segments", &self.zone_segments.len())
+            .field("resident_segments", &self.resident_segments.len())
             .finish_non_exhaustive()
     }
 }
 
 impl VortexFileNode {
-    /// Read the footer and retain only zone maps covered by the same read.
+    /// Read the footer and retain eligible segments covered by the same read.
     pub async fn open(
         object: &ObjectSpec,
         session: VortexSession,
@@ -115,33 +112,26 @@ impl VortexFileNode {
     ) -> VortexResult<Self> {
         let id = io.bind_object(object)?;
         let size = io.scheduler().object_len(id);
-        let (footer, tail) = read_footer(id, size, None, &session, io).await?;
-        let zone_segments = Self::resident_zone_segments(&footer, tail, io).await?;
-        Ok(Self::new(object.clone(), footer, zone_segments, session))
+        let (footer, segments) = open_footer_sans_io(id, size, None, &session, io).await?;
+        Ok(Self::new(object.clone(), footer, segments, session))
     }
 
-    /// The metadata of the file `object`, which a host already opened through its own Vortex
-    /// reader, from the reader's `footer`, without issuing additional I/O for zone maps.
-    pub async fn from_reader(
-        object: ObjectSpec,
-        footer: Footer,
-        _segments: &dyn SegmentSource,
-        session: VortexSession,
-    ) -> VortexResult<Self> {
-        Ok(Self::new(object, footer, FxHashMap::default(), session))
+    /// Wrap a host-provided footer. No optional metadata is fetched.
+    pub fn from_footer(object: ObjectSpec, footer: Footer, session: VortexSession) -> Self {
+        Self::new(object, footer, FxHashMap::default(), session)
     }
 
     fn new(
         object: ObjectSpec,
         footer: Footer,
-        zone_segments: FxHashMap<u32, BufferHandle>,
+        resident_segments: FxHashMap<u32, BufferHandle>,
         session: VortexSession,
     ) -> Self {
         Self {
             object,
             footer,
-            zone_segments: Arc::new(zone_segments),
-            zone_stats: Arc::new(DecodedZoneStatsCache::new()),
+            resident_segments: Arc::new(resident_segments),
+            zone_stats: Arc::new(DecodedZoneStatsCache::for_file()),
             session,
             target_schema: None,
         }
@@ -160,16 +150,10 @@ impl VortexFileNode {
         &self.footer
     }
 
-    /// Prefetched zone-map segments, keyed by segment id.
+    /// Segments covered by the footer transfer, keyed by segment id.
     #[must_use]
-    pub fn zone_segments(&self) -> &Arc<FxHashMap<u32, BufferHandle>> {
-        &self.zone_segments
-    }
-
-    /// Reusable decoded zone maps. Host-accounted plans use a private cache.
-    #[must_use]
-    pub const fn zone_stats_cache(&self) -> &Arc<DecodedZoneStatsCache> {
-        &self.zone_stats
+    pub fn resident_segments(&self) -> &Arc<FxHashMap<u32, BufferHandle>> {
+        &self.resident_segments
     }
 }
 

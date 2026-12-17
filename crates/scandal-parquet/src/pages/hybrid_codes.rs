@@ -8,7 +8,7 @@ use parquet::basic::Encoding;
 use parquet::column::page::Page;
 use parquet::util::bit_util::BitPacking;
 use vortex_array::validity::Validity;
-use vortex_buffer::{BitBuffer, Buffer, BufferMut};
+use vortex_buffer::{BitBuffer, BitBufferMut, Buffer, BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 /// Decoded validity representation of a flat Parquet data page (`max_rep_level == 0`).
@@ -21,7 +21,7 @@ pub enum PageValidity {
     AllValid(usize),
     /// Optional column with explicit row-level validity flags and pre-counted `present_count`.
     Nullable {
-        valid: Vec<bool>,
+        valid: BitBuffer,
         present_count: usize,
     },
 }
@@ -83,7 +83,7 @@ impl PageValidity {
                         Validity::NonNullable
                     }
                 } else {
-                    Validity::from(BitBuffer::from(valid.as_slice()))
+                    Validity::from(valid.clone())
                 }
             }
         }
@@ -154,15 +154,14 @@ impl DefLevelSplitter {
                             "Legacy BIT_PACKED definition levels ({level_bytes}) exceed page ({})",
                             buf.len()
                         );
-                        let mut valid = Vec::with_capacity(count);
-                        let mut present_count = 0usize;
-                        // Legacy Parquet BIT_PACKED level encoding packs MSB-first per byte;
-                        // however parquet-rs BitReader uses LSB-first bit unpacking.
-                        for i in 0..count {
-                            let is_v = ((buf[i / 8] >> (i % 8)) & 1) != 0;
-                            present_count += usize::from(is_v);
-                            valid.push(is_v);
-                        }
+                        // The deprecated encoding stores the first level in
+                        // the high bit. Hybrid literal groups use the low bit.
+                        let bytes = buf[..level_bytes]
+                            .iter()
+                            .map(|b| b.reverse_bits())
+                            .collect::<Vec<_>>();
+                        let valid = BitBuffer::new(ByteBuffer::from(bytes), count);
+                        let present_count = valid.count_range(0, count);
                         if present_count == count {
                             Ok((buf.slice(level_bytes..), PageValidity::AllValid(count)))
                         } else {
@@ -207,12 +206,22 @@ impl DefLevelSplitter {
                     "DataPageV2 def_levels_byte_len ({def_end}) exceeds page ({})",
                     buf.len()
                 );
-                // DataPageV2 header carries exact `num_nulls` AND single-present-run check!
-                if *num_nulls == 0 || Self::try_single_present_run(page).is_some() {
-                    return Ok((buf.slice(def_end..), PageValidity::AllValid(count)));
+                vortex_ensure!(
+                    num_rows == num_values && num_nulls <= num_values,
+                    "Invalid optional DataPageV2 counts"
+                );
+                if let Some(payload) = Self::try_single_present_run(page) {
+                    return Ok((payload, PageValidity::AllValid(count)));
                 }
                 let (valid, present_count) =
                     HybridRleDecoder::decode_bool_levels(&buf[..def_end], count)?;
+                vortex_ensure!(
+                    present_count == usize::try_from(num_values - num_nulls)?,
+                    "DataPageV2 null count disagrees with definition levels"
+                );
+                if present_count == count {
+                    return Ok((buf.slice(def_end..), PageValidity::AllValid(count)));
+                }
                 Ok((
                     buf.slice(def_end..),
                     PageValidity::Nullable {
@@ -250,8 +259,10 @@ impl DefLevelSplitter {
                 num_values,
                 def_levels_byte_len,
                 rep_levels_byte_len: 0,
+                num_rows,
+                num_nulls: 0,
                 ..
-            } => (
+            } if num_rows == num_values => (
                 buf,
                 *num_values,
                 0,
@@ -290,6 +301,72 @@ pub struct HybridRleDecoder;
 enum Run<'a> {
     Repeated(u32),
     Packed(&'a [u8]),
+}
+
+/// Forward-only cursor over non-null dictionary indices. A skipped packed run
+/// costs only its header. Unpack a touched block once, regardless of how
+/// many selected rows use it. Validate only codes consumed by the caller.
+pub(super) struct SelectedCodes<'a> {
+    input: &'a [u8],
+    width: usize,
+    count: usize,
+    run: Run<'a>,
+    block: [u32; 32],
+    block_start: usize,
+    start: usize,
+    end: usize,
+}
+
+impl<'a> SelectedCodes<'a> {
+    pub(super) fn new(encoded: &'a [u8], count: usize) -> VortexResult<Self> {
+        let (&width, input) = encoded
+            .split_first()
+            .ok_or_else(|| vortex_err!("Missing dictionary bit width"))?;
+        vortex_ensure!(width <= 32, "Invalid dictionary bit width {width}");
+        Ok(Self {
+            input,
+            width: usize::from(width),
+            count,
+            run: Run::Repeated(0),
+            block: [0; 32],
+            block_start: usize::MAX,
+            start: 0,
+            end: if width == 0 { count } else { 0 },
+        })
+    }
+
+    pub(super) fn code(&mut self, index: usize) -> VortexResult<u32> {
+        vortex_ensure!(
+            index >= self.start && index < self.count,
+            "Invalid dictionary index position"
+        );
+        while index >= self.end {
+            self.start = self.end;
+            let (run, n) =
+                HybridRleDecoder::read_run(&mut self.input, self.width, self.count - self.start)?;
+            self.run = run;
+            self.end += n;
+        }
+        match &self.run {
+            Run::Repeated(value) => Ok(*value),
+            Run::Packed(bytes) => {
+                let position = index - self.start;
+                let block = position / 32;
+                let start = self.start + block * 32;
+                if self.block_start != start {
+                    let stride = self.width * 4;
+                    let data = &bytes[block * stride..];
+                    HybridRleDecoder::unpack_block(
+                        &data[..stride.min(data.len())],
+                        self.width,
+                        &mut self.block,
+                    );
+                    self.block_start = start;
+                }
+                Ok(self.block[position % 32])
+            }
+        }
+    }
 }
 
 impl HybridRleDecoder {
@@ -349,16 +426,30 @@ impl HybridRleDecoder {
         }
     }
 
+    #[inline]
+    fn unpack_block(bytes: &[u8], width: usize, codes: &mut [u32; 32]) {
+        let mut padded;
+        let block = if bytes.len() == width * 4 {
+            bytes
+        } else {
+            padded = [0u8; 128];
+            padded[..bytes.len()].copy_from_slice(bytes);
+            &padded[..width * 4]
+        };
+        u32::unpack_batch(block, codes, width);
+    }
+
     /// Expand required INT32 values without materializing a page of dictionary indices.
     pub(super) fn expand_i32(
         mut input: &[u8],
         width: u8,
         dict: &[[u8; 4]],
-        mut output: &mut [[u8; 4]],
+        mut count: usize,
+        output: &mut BufferMut<i32>,
     ) -> VortexResult<()> {
         vortex_ensure!(width <= 32, "Invalid Parquet dictionary bit_width {width}");
         let lookup = |i: usize| {
-            dict.get(i).copied().ok_or_else(|| {
+            dict.get(i).copied().map(i32::from_le_bytes).ok_or_else(|| {
                 vortex_err!(
                     "Parquet dictionary index {i} out of bounds (dict_len = {})",
                     dict.len()
@@ -366,33 +457,24 @@ impl HybridRleDecoder {
             })
         };
         let width = usize::from(width);
-        while !output.is_empty() {
-            let (run, n) = Self::read_run(&mut input, width, output.len())?;
-            let (head, rest) = output.split_at_mut(n);
-            output = rest;
+        while count > 0 {
+            let (run, n) = Self::read_run(&mut input, width, count)?;
+            count -= n;
             match run {
-                Run::Repeated(code) => head.fill(lookup(usize::try_from(code)?)?),
-                Run::Packed(_) if width == 0 => head.fill(lookup(0)?),
+                Run::Repeated(code) => output.push_n(lookup(usize::try_from(code)?)?, n),
+                Run::Packed(_) if width == 0 => output.push_n(lookup(0)?, n),
                 Run::Packed(bytes) if width == 8 => {
-                    for (slot, &code) in head.iter_mut().zip(bytes) {
-                        *slot = lookup(usize::from(code))?;
+                    for &code in bytes {
+                        output.push(lookup(usize::from(code))?);
                     }
                 }
                 Run::Packed(bytes) => {
                     let mut codes = [0u32; 32];
                     let block_bytes = width * 4;
-                    for (slots, block) in head.chunks_mut(32).zip(bytes.chunks(block_bytes)) {
-                        let mut padded;
-                        let block = if block.len() == block_bytes {
-                            block
-                        } else {
-                            padded = [0u8; 128];
-                            padded[..block.len()].copy_from_slice(block);
-                            &padded[..block_bytes]
-                        };
-                        u32::unpack_batch(block, &mut codes, width);
-                        for (slot, code) in slots.iter_mut().zip(codes) {
-                            *slot = lookup(usize::try_from(code)?)?;
+                    for (block_idx, block) in bytes.chunks(block_bytes).enumerate() {
+                        Self::unpack_block(block, width, &mut codes);
+                        for &code in &codes[..(n - block_idx * 32).min(32)] {
+                            output.push(lookup(usize::try_from(code)?)?);
                         }
                     }
                 }
@@ -453,8 +535,8 @@ impl HybridRleDecoder {
     }
 
     /// Decodes `count` 1-bit Hybrid RLE definition levels into `(valid, present_count)`.
-    pub fn decode_bool_levels(mut input: &[u8], count: usize) -> VortexResult<(Vec<bool>, usize)> {
-        let mut valid = Vec::with_capacity(count);
+    pub fn decode_bool_levels(mut input: &[u8], count: usize) -> VortexResult<(BitBuffer, usize)> {
+        let mut valid = BitBufferMut::with_capacity(count);
         let mut present = 0usize;
 
         while valid.len() < count {
@@ -474,7 +556,7 @@ impl HybridRleDecoder {
                 input = rest;
                 let is_one = val_byte == 1;
                 let n = run.min(rem);
-                valid.resize(valid.len() + n, is_one);
+                valid.append_n(is_one, n);
                 if is_one {
                     present += n;
                 }
@@ -494,25 +576,12 @@ impl HybridRleDecoder {
                 let packed = &input[..consume];
                 input = &input[consume..];
 
-                let full_bytes = take / 8;
-                for &b in &packed[..full_bytes] {
-                    present += b.count_ones() as usize;
-                    for bit in 0..8 {
-                        valid.push(((b >> bit) & 1) != 0);
-                    }
-                }
-                let tail_bits = take % 8;
-                if tail_bits > 0 {
-                    let b = packed[full_bytes];
-                    for bit in 0..tail_bits {
-                        let is_one = ((b >> bit) & 1) != 0;
-                        present += usize::from(is_one);
-                        valid.push(is_one);
-                    }
-                }
+                let bits = BitBuffer::new(ByteBuffer::copy_from(&packed[..min_bytes]), take);
+                present += bits.count_range(0, take);
+                valid.append_buffer(&bits);
             }
         }
-        Ok((valid, present))
+        Ok((valid.freeze(), present))
     }
 
     fn decode_u32_into(
@@ -538,14 +607,14 @@ impl HybridRleDecoder {
             let (blocks, tail) = head.as_chunks_mut::<32>();
             let block_bytes = width * 4;
             #[cfg(target_arch = "x86_64")]
-            let blocks = if width <= 16
-                && packed.len() >= 3 * width + 16
+            let blocks = if width <= 24
+                && packed.len() >= block_bytes + 16usize.saturating_sub(width)
                 && is_x86_feature_detected!("avx2")
             {
-                // The final 8-code load reads 16 bytes, consuming only width bytes.
-                let n = (packed.len() - (16 - width)) / block_bytes;
+                // Narrow groups need a readable suffix for the 16-byte load.
+                let n = (packed.len() - 16usize.saturating_sub(width)) / block_bytes;
                 let (prefix, rest) = blocks.split_at_mut(n);
-                // SAFETY: AVX2 was detected and the prefix leaves 16 - width readable bytes.
+                // SAFETY: AVX2 was detected and the prefix leaves the required suffix.
                 let max = unsafe { avx2::unpack(packed, prefix, width) };
                 max_code = max_code.max(max);
                 packed = &packed[n * block_bytes..];
@@ -621,28 +690,35 @@ impl HybridRleDecoder {
 mod avx2 {
     use std::arch::x86_64::{
         _mm_loadu_si128, _mm256_add_epi32, _mm256_and_si256, _mm256_broadcastsi128_si256,
-        _mm256_max_epu32, _mm256_mullo_epi32, _mm256_set1_epi32, _mm256_setr_epi32,
-        _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi32, _mm256_srlv_epi32,
-        _mm256_storeu_si256,
+        _mm256_max_epu32, _mm256_mullo_epi32, _mm256_set_m128i, _mm256_set1_epi32,
+        _mm256_setr_epi32, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi32,
+        _mm256_srlv_epi32, _mm256_storeu_si256, _mm256_sub_epi32,
     };
     use std::mem::MaybeUninit;
 
-    /// Requires width in 1..=16 and at least 16 - width bytes after the packed blocks.
+    /// Widths below 16 require a readable suffix of 16 - width bytes.
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn unpack(
         input: &[u8],
         blocks: &mut [[MaybeUninit<u32>; 32]],
         width: usize,
     ) -> u32 {
-        debug_assert!((1..=16).contains(&width));
-        debug_assert!(input.len() >= blocks.len() * 4 * width + (16 - width));
+        debug_assert!((1..=24).contains(&width));
+        debug_assert!(input.len() >= blocks.len() * 4 * width + 16usize.saturating_sub(width));
         let lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
         let bits = _mm256_mullo_epi32(
             lanes,
             _mm256_set1_epi32(i32::try_from(width).unwrap_or_default()),
         );
         let shifts = _mm256_and_si256(bits, _mm256_set1_epi32(7));
-        let offsets = _mm256_srli_epi32::<3>(bits);
+        // For wider groups each lane shuffles from the nearest end of
+        // the group. The two 16-byte loads overlap entirely inside it.
+        let high = width.saturating_sub(16);
+        let delta = i32::try_from(high).unwrap_or_default();
+        let offsets = _mm256_sub_epi32(
+            _mm256_srli_epi32::<3>(bits),
+            _mm256_setr_epi32(0, 0, 0, 0, delta, delta, delta, delta),
+        );
         // Each lane gathers four bytes starting at its code's first byte. A shuffle
         // index beyond 15 wraps only in bytes discarded by the final mask.
         let shuffle = _mm256_add_epi32(
@@ -657,7 +733,12 @@ mod avx2 {
                 // SAFETY: each group advances by width bytes. The last load includes
                 // the required suffix. Each unaligned store fills exactly eight slots.
                 unsafe {
-                    let bytes = _mm256_broadcastsi128_si256(_mm_loadu_si128(src.cast()));
+                    let lo = _mm_loadu_si128(src.cast());
+                    let bytes = if high == 0 {
+                        _mm256_broadcastsi128_si256(lo)
+                    } else {
+                        _mm256_set_m128i(_mm_loadu_si128(src.add(high).cast()), lo)
+                    };
                     let words = _mm256_shuffle_epi8(bytes, shuffle);
                     let codes = _mm256_and_si256(_mm256_srlv_epi32(words, shifts), mask);
                     max = _mm256_max_epu32(max, codes);

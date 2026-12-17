@@ -401,7 +401,7 @@ async fn delete_union_admits_next_source_while_first_is_blocked() -> VortexResul
         let mut sources: Vec<Arc<dyn DeleteSource>> =
             vec![Arc::<GatedDeletes>::clone(&first); width - 1];
         sources.push(Arc::<GatedDeletes>::clone(&second));
-        sources.push(Arc::new(PosDeleteSource::lazy_sorted(
+        sources.push(Arc::new(PosDeleteSource::from_positions(
             vec![3, 5, 6],
             Arc::clone(&calls),
         )));

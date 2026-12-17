@@ -24,17 +24,18 @@ use scandal::compile::{CompiledConjunct, ZoneStats};
 use scandal::io::ObjectId;
 use scandal::plan::{BoundFieldExt, FieldOrdinal, IoContext, ZoneSource};
 
-use crate::registry::DecodedZoneStatsCache;
+use crate::registry::{DecodedZoneStatsCache, VortexSharedState};
 
-use super::extract::{build_prebuilt_stat_columns, extract_zone_stats_from_struct};
 use super::source::VortexFileZoneSource;
 use super::{decode_flat_stats_handle, resolve_preloaded_or_fetch_segment};
+use crate::registry::DecodedTable;
 
 use scandal::format::{OpeningEvidence, PrunedWindows, ZoneDemand, ZoneInputs, ZonePart};
 
 /// Resolve physical statistics in their native chunk and zone coordinates.
 pub(crate) struct FileZoneMaps<'a> {
     pub(crate) footer: &'a Footer,
+    pub(crate) state: Option<&'a VortexSharedState>,
     pub(crate) preloaded: &'a FxHashMap<u32, BufferHandle>,
     pub(crate) zone_cache: Option<&'a DecodedZoneStatsCache>,
     pub(crate) object_id: ObjectId,
@@ -42,6 +43,13 @@ pub(crate) struct FileZoneMaps<'a> {
 }
 
 impl FileZoneMaps<'_> {
+    pub(crate) fn slot(&self, layout: &LayoutRef, index: usize) -> VortexResult<Option<LayoutRef>> {
+        match self.state {
+            Some(state) => state.get_or_try_slot(layout, index),
+            None => layout.slot(index),
+        }
+    }
+
     pub(crate) fn evidence(&self) -> OpeningEvidence<'_, Self> {
         let root = self.footer.layout();
         let whole = self.footer.statistics().map(|stats| {
@@ -70,7 +78,7 @@ impl ZoneInputs for FileZoneMaps<'_> {
             if root.dtype().is_nullable() || root.as_opt::<Struct>().is_none() {
                 return Ok(None);
             }
-            let Some(field) = root.slot(id.0 + 1)? else {
+            let Some(field) = self.slot(root, id.0 + 1)? else {
                 return Ok(None);
             };
             field
@@ -108,14 +116,7 @@ impl ZoneInputs for FileZoneMaps<'_> {
                     !matches!(stored.can_satisfy(agg), AggregateFnSatisfaction::No)
                         && fields.find(stored.to_string()).is_some()
                 })
-                || (table.aggregates.is_empty()
-                    && fields.names().iter().any(|name| {
-                        name.as_ref().starts_with(if stat == Stat::Min {
-                            "vortex.bounded_min"
-                        } else {
-                            "vortex.bounded_max"
-                        })
-                    }))
+                || super::extract::bounded_field(fields, &table.aggregates, stat).is_some()
         })
     }
 
@@ -137,15 +138,7 @@ impl ZoneInputs for FileZoneMaps<'_> {
                 |part, scope| async move {
                     let mut session = scope.session();
                     let mut io = IoContext::new(&scope, &mut session);
-                    self.decode_stats(
-                        &part.layout,
-                        dtype,
-                        &part.aggregates,
-                        part.zone_len,
-                        part.rows,
-                        &mut io,
-                    )
-                    .await
+                    self.decode_stats(part, dtype, &mut io).await
                 },
             )
             .await
@@ -173,7 +166,7 @@ impl FileZoneMaps<'_> {
                 return Ok(());
             };
             let zone_len = u64::try_from(spec.zone_len()).unwrap_or(0);
-            let Some(table) = layout.slot(1)? else {
+            let Some(table) = self.slot(layout, 1)? else {
                 return Ok(());
             };
             if zone_len != 0 && table.row_count() == layout.row_count().div_ceil(zone_len) {
@@ -181,7 +174,7 @@ impl FileZoneMaps<'_> {
                     &table,
                     base..base + layout.row_count(),
                     zone_len,
-                    &Arc::from(spec.aggregate_fns()),
+                    spec.aggregate_fns(),
                     parts,
                 )?;
             }
@@ -193,7 +186,7 @@ impl FileZoneMaps<'_> {
                     break;
                 }
                 if rows != 0
-                    && let Some(child) = layout.slot(idx)?
+                    && let Some(child) = self.slot(layout, idx)?
                     && child.row_count() == rows
                     && child.dtype() == layout.dtype()
                 {
@@ -213,10 +206,8 @@ impl FileZoneMaps<'_> {
         aggregates: &Arc<[AggregateFnRef]>,
         parts: &mut Vec<ZonePart<StatsTable>>,
     ) -> VortexResult<()> {
-        if table.as_opt::<Flat>().is_some()
-            && let Some(segment) = table.segment_ids().first()
-        {
-            let id = **segment;
+        if let Some(flat) = table.as_opt::<Flat>() {
+            let id = *flat.segment_id();
             let resident = self.preloaded.contains_key(&id)
                 || self
                     .zone_cache
@@ -240,7 +231,7 @@ impl FileZoneMaps<'_> {
                     .saturating_add(count.saturating_mul(zone_len))
                     .min(span.end);
                 if pos < end
-                    && let Some(child) = table.slot(idx)?
+                    && let Some(child) = self.slot(table, idx)?
                     && child.row_count() == count
                 {
                     self.describe_table(&child, pos..end, zone_len, aggregates, parts)?;
@@ -253,21 +244,26 @@ impl FileZoneMaps<'_> {
 
     async fn decode_stats(
         &self,
-        table: &LayoutRef,
+        part: &StatsTable,
         dtype: &DType,
-        aggregates: &[AggregateFnRef],
-        zone_len: u64,
-        rows: u64,
         io: &mut IoContext<'_>,
-    ) -> VortexResult<Option<Vec<ZoneStats>>> {
-        if table.as_opt::<Flat>().is_some() {
-            let Some(&segment) = table.segment_ids().first() else {
-                return Ok(None);
-            };
-            let id = *segment;
+    ) -> VortexResult<Option<Arc<[Option<ZoneStats>]>>> {
+        let table = &part.layout;
+        let aggregates = Arc::clone(&part.aggregates);
+        let zone_len = part.zone_len;
+        let rows = part.rows;
+        if let Some(flat) = table.as_opt::<Flat>() {
+            let id = *flat.segment_id();
             let zones = usize::try_from(table.row_count()).unwrap_or(0);
             let object = self.object_id;
             let cache = self.zone_cache.cloned();
+            if let Some(hit) = cache.as_ref().and_then(|c| c.table(object, id))
+                && hit.raw.len() == zones
+                && hit.columns.matches(dtype, zone_len, rows, &aggregates)
+                && let Some(stats) = hit.stats.get()
+            {
+                return Ok(Some(Arc::clone(stats)));
+            }
             let handle = if cache
                 .as_ref()
                 .is_some_and(|c| c.contains_for_object(object, id))
@@ -285,38 +281,41 @@ impl FileZoneMaps<'_> {
             };
             let table = table.clone();
             let dtype = dtype.clone();
-            let aggregates = aggregates.to_vec();
             let session = self.session.clone();
             return io
                 .compute(move |_| {
                     let mut ctx = session.create_execution_ctx();
-                    if let Some(cache) = &cache
-                        && cache.contains_for_object(object, id)
+                    let decoded = if let Some(hit) =
+                        cache.as_ref().and_then(|c| c.table(object, id))
                     {
-                        let stats = cache.get_or_extract_for_object(object, id, |table| {
-                            extract_zone_stats_from_struct(table, &dtype, &aggregates, &mut ctx)
-                        })?;
-                        return Ok((stats.len() == zones).then(|| stats.to_vec()));
-                    }
-                    let (Some(handle), Some(flat)) = (handle, table.as_opt::<Flat>()) else {
-                        return Ok(None);
+                        hit
+                    } else {
+                        let (Some(handle), Some(flat)) = (handle, table.as_opt::<Flat>()) else {
+                            return Ok(None);
+                        };
+                        let raw = decode_flat_stats_handle(&table, flat, handle, &session)?;
+                        let Some(decoded) = DecodedTable::new(
+                            raw,
+                            &dtype,
+                            zone_len,
+                            rows,
+                            Arc::clone(&aggregates),
+                            &mut ctx,
+                        )?
+                        else {
+                            return Ok(None);
+                        };
+                        match cache {
+                            Some(cache) => cache.insert(object, id, decoded),
+                            None => Arc::new(decoded),
+                        }
                     };
-                    let st = decode_flat_stats_handle(&table, flat, handle, &session)?;
-                    let stats = extract_zone_stats_from_struct(&st, &dtype, &aggregates, &mut ctx)?;
-                    if stats.len() != zones {
+                    if decoded.raw.len() != zones
+                        || !decoded.columns.matches(&dtype, zone_len, rows, &aggregates)
+                    {
                         return Ok(None);
                     }
-                    if let Some(cache) = cache {
-                        let prebuilt = build_prebuilt_stat_columns(&stats, &dtype, zone_len, rows);
-                        cache.insert_with_prebuilt_for_object(
-                            object,
-                            id,
-                            st,
-                            Arc::from(stats.as_slice()),
-                            Arc::new(prebuilt),
-                        );
-                    }
-                    Ok(Some(stats))
+                    decoded.stats(&mut ctx).map(Some)
                 })
                 .await;
         }
@@ -373,6 +372,7 @@ impl VortexZonePruner {
         io: &mut IoContext<'_>,
     ) -> VortexResult<PrunedWindows> {
         FileZoneMaps {
+            state: None,
             footer,
             preloaded,
             zone_cache,
@@ -397,6 +397,7 @@ impl VortexZonePruner {
         io: &mut IoContext<'_>,
     ) -> VortexResult<(Vec<Range<u64>>, FxHashSet<FieldOrdinal>)> {
         FileZoneMaps {
+            state: None,
             footer,
             preloaded,
             zone_cache,

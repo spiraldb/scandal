@@ -254,7 +254,7 @@ impl PlainDecoder {
                 }
                 let mut scattered = BitBufferMut::with_capacity(valid.len());
                 let mut p_idx = 0usize;
-                for &is_v in valid {
+                for is_v in valid.iter() {
                     if is_v {
                         scattered.append(present_bits.value(p_idx));
                         p_idx += 1;
@@ -564,7 +564,7 @@ impl PlainDecoder {
                         }
                     }
                     PageValidity::Nullable { valid, .. } => {
-                        for &is_v in valid {
+                        for is_v in valid.iter() {
                             if is_v {
                                 let item = item_iter.next().ok_or_else(|| {
                                     vortex_err!("Validity exceeds DELTA_LENGTH_BYTE_ARRAY items")
@@ -652,7 +652,7 @@ impl PlainDecoder {
                 }
             }
             PageValidity::Nullable { valid, .. } => {
-                for (slot, &present) in spare.iter_mut().zip(valid.iter()) {
+                for (slot, present) in spare.iter_mut().zip(valid.iter()) {
                     slot.write(if present {
                         values.next_view(buf_index)?
                     } else {
@@ -691,8 +691,14 @@ impl PlainDecoder {
         let mut next = first + 1;
         for index in indices {
             vortex_ensure!(index >= next, "PLAIN BYTE_ARRAY indices must increase");
-            for _ in next..index {
-                values.advance()?;
+            if index > next {
+                values.validate_run()?;
+                values.check_utf8 = false;
+                for _ in next..index {
+                    values.advance()?;
+                }
+                values.run_start = values.offset;
+                values.check_utf8 = check_utf8;
             }
             views.push(values.next_view(buf_index)?);
             next = index + 1;
@@ -780,7 +786,7 @@ impl PlainDecoder {
                 }
             }
             PageValidity::Nullable { valid, .. } => {
-                for &is_v in valid {
+                for is_v in valid.iter() {
                     if is_v {
                         let item = item_iter.next().ok_or_else(|| {
                             vortex_err!("Validity exceeds DELTA_BYTE_ARRAY items")
@@ -919,7 +925,7 @@ impl PlainDecoder {
                     } else {
                         let mut out = BufferMut::<u8>::with_capacity(logical_len * width);
                         let mut p = 0usize;
-                        for &is_v in valid {
+                        for is_v in valid.iter() {
                             if is_v {
                                 let s = p * width;
                                 out.extend_from_slice(&raw_contiguous[s..s + width]);
@@ -974,7 +980,7 @@ impl PlainDecoder {
                 }
                 PageValidity::Nullable { valid, .. } => {
                     let mut cur = 0i32;
-                    for &is_v in valid {
+                    for is_v in valid.iter() {
                         if is_v {
                             cur += w_i32;
                         }
@@ -998,7 +1004,7 @@ impl PlainDecoder {
                 }
                 PageValidity::Nullable { valid, .. } => {
                     let mut cur = 0i64;
-                    for &is_v in valid {
+                    for is_v in valid.iter() {
                         if is_v {
                             cur += w_i64;
                         }
@@ -1203,7 +1209,7 @@ impl PlainDecoder {
                         }
                     }
                     PageValidity::Nullable { valid, .. } => {
-                        for &is_v in valid {
+                        for is_v in valid.iter() {
                             if is_v {
                                 let v = iter
                                     .next()
@@ -1240,7 +1246,7 @@ impl PlainDecoder {
                         }
                     }
                     PageValidity::Nullable { valid, .. } => {
-                        for &is_v in valid {
+                        for is_v in valid.iter() {
                             if is_v {
                                 let v = iter
                                     .next()
@@ -1380,7 +1386,7 @@ impl PlainDecoder {
                 }
                 let mut out = BufferMut::<T>::with_capacity(valid.len());
                 let mut p_idx = 0usize;
-                for &is_v in valid {
+                for is_v in valid.iter() {
                     if is_v {
                         out.push(present_vals.get(p_idx).copied().unwrap_or_default());
                         p_idx += 1;

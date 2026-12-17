@@ -3,25 +3,28 @@
 
 use std::sync::Arc;
 
+use crate::format::VortexZoneTable;
+use crate::registry::DecodedTable;
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::arrays::StructArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::expr::BoundExpression;
-use vortex_error::{VortexResult, vortex_err};
+use vortex_error::VortexResult;
 use vortex_layout::layouts::flat::Flat;
 
-use scandal::compile::ZoneStats;
 use scandal::compile::evidence::ZoneFacts;
 use scandal::io::{ByteRead, FormatBatch, ReadTarget};
 use scandal::plan::{EvidenceCost, IoContext};
+use vortex_array::{ExecutionCtx, dtype::DType};
 
 use super::VortexZoneSource;
-use crate::stats::extract::{build_prebuilt_from_struct, extract_zone_stats_from_struct};
+
 use crate::stats::{await_zone_read_batch, decode_flat_stats_handle, stage_zone_read_batch};
 
 pub(super) enum TableInput {
     Absent,
-    Decoded(StructArray),
+    Decoded(Arc<DecodedTable>),
     Encoded(BufferHandle),
 }
 
@@ -70,41 +73,41 @@ impl VortexZoneSource {
         })
     }
 
-    fn decoded(&self) -> Option<StructArray> {
-        let (table, _, columns) = self
+    fn decoded(&self) -> Option<Arc<DecodedTable>> {
+        let table = self
             .shared_state
             .decoded_zone_stats()
-            .get_full_for_object(self.object_id, self.segment_id)?;
-        (table.len() == self.window.physical.len()
-            && columns
-                .col_dtype
-                .as_ref()
-                .is_none_or(|dtype| dtype == &self.col_dtype))
-        .then_some(table)
+            .table(self.object_id, self.segment_id)?;
+        table
+            .columns
+            .matches(
+                &self.col_dtype,
+                self.window.zone_len,
+                self.window.full_rows,
+                &self.aggregate_fns,
+            )
+            .then_some(table)
     }
 
-    fn decode(&self, handle: BufferHandle) -> VortexResult<Option<StructArray>> {
+    fn decode(&self, handle: BufferHandle) -> VortexResult<Option<Arc<DecodedTable>>> {
         let Some(flat) = self.stats_layout.as_opt::<Flat>() else {
             return Ok(None);
         };
-        let table = decode_flat_stats_handle(&self.stats_layout, flat, handle, &self.session)?;
-        let columns = build_prebuilt_from_struct(
-            &table,
+        let raw = decode_flat_stats_handle(&self.stats_layout, flat, handle, &self.session)?;
+        let Some(table) = DecodedTable::new(
+            raw,
             &self.col_dtype,
-            &self.aggregate_fns,
             self.window.zone_len,
             self.window.full_rows,
+            Arc::clone(&self.aggregate_fns),
             &mut self.session.create_execution_ctx(),
-        )?;
+        )?
+        else {
+            return Ok(None);
+        };
         self.shared_state
             .decoded_zone_stats()
-            .insert_with_prebuilt_for_object(
-                self.object_id,
-                self.segment_id,
-                table,
-                Arc::from([]),
-                Arc::new(columns),
-            );
+            .insert(self.object_id, self.segment_id, table);
         Ok(self.decoded())
     }
 
@@ -131,7 +134,10 @@ impl VortexZoneSource {
         StagedTable::Read(stage_zone_read_batch(io, target, true))
     }
 
-    pub(super) fn decode_table(&self, input: TableInput) -> VortexResult<Option<StructArray>> {
+    pub(super) fn decode_table(
+        &self,
+        input: TableInput,
+    ) -> VortexResult<Option<Arc<DecodedTable>>> {
         match input {
             TableInput::Absent => Ok(None),
             TableInput::Decoded(table) => Ok(Some(table)),
@@ -143,24 +149,23 @@ impl VortexZoneSource {
         }
     }
 
-    pub(super) fn zone_stats(&self) -> VortexResult<Arc<[ZoneStats]>> {
-        let stats = self
-            .shared_state
-            .decoded_zone_stats()
-            .get_or_extract_for_object(self.object_id, self.segment_id, |table| {
-                extract_zone_stats_from_struct(
-                    table,
-                    &self.col_dtype,
-                    &self.aggregate_fns,
-                    &mut self.session.create_execution_ctx(),
-                )
-            })?;
-        if stats.len() != self.window.physical.len() {
-            return Err(vortex_err!(
-                "zone statistics do not match physical partition"
-            ));
+    pub(super) fn facts(
+        &self,
+        table: &DecodedTable,
+        input: BoundExpression,
+    ) -> VortexResult<ZoneFacts> {
+        let stats = table.stats(&mut self.session.create_execution_ctx())?;
+        if self.window.local == self.window.physical
+            && self.window.rows == (0..self.window.full_rows)
+        {
+            ZoneFacts::shared_column(self.window.local.clone(), input, stats)
+        } else {
+            ZoneFacts::column(
+                self.window.local.clone(),
+                input,
+                self.window.projected_stats(&stats),
+            )
         }
-        Ok(stats)
     }
 
     /// Bind the same physical partition for ranking and for dynamic
@@ -176,17 +181,32 @@ impl VortexZoneSource {
             .await?;
         let source = self.clone();
         io.compute(move |_| {
-            if source.decode_table(input)?.is_none() {
-                return Ok(None);
-            }
-            let stats = source.zone_stats()?;
-            ZoneFacts::column(
-                source.window.local.clone(),
-                field,
-                source.window.projected_stats(&stats),
-            )
-            .map(Some)
+            source
+                .decode_table(input)?
+                .map(|table| source.facts(&table, field))
+                .transpose()
         })
         .await
+    }
+}
+
+impl DecodedTable {
+    pub(crate) fn new(
+        raw: StructArray,
+        dtype: &DType,
+        zone_len: u64,
+        rows: u64,
+        aggregates: Arc<[AggregateFnRef]>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Self>> {
+        if zone_len == 0 || raw.len() as u64 != rows.div_ceil(zone_len) || !raw.all_valid(ctx)? {
+            return Ok(None);
+        }
+        let columns = VortexZoneTable::new(&raw, zone_len, rows, dtype.clone(), aggregates, ctx)?;
+        Ok(Some(Self {
+            raw,
+            columns,
+            stats: Default::default(),
+        }))
     }
 }

@@ -448,13 +448,19 @@ fn eval_plain_page(
                 for rg_row in lo..hi {
                     while prev_rg_row < rg_row {
                         let page_idx = usize::try_from(prev_rg_row - page_start).ok()?;
-                        if *valid.get(page_idx)? {
+                        if page_idx >= valid.len() {
+                            return None;
+                        }
+                        if valid.value(page_idx) {
                             elem_idx += 1;
                         }
                         prev_rg_row += 1;
                     }
                     let page_idx = usize::try_from(rg_row - page_start).ok()?;
-                    let is_valid = *valid.get(page_idx)?;
+                    if page_idx >= valid.len() {
+                        return None;
+                    }
+                    let is_valid = valid.value(page_idx);
                     let local_row = rg_row.saturating_sub(win_start);
                     if !is_valid {
                         if matches!(op, PrimitiveOp::IsNull) {

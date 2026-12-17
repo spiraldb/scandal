@@ -207,9 +207,9 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
             .with_initial_read_size(256)
             .with_target_morsel_rows(Some(TOTAL_ROWS as u64));
         let expansion = request_unproj.for_expansion(&session);
-        let mut fut = std::pin::pin!(builder.open_pruned_sans_io(
+        let mut fut = std::pin::pin!(builder.open_for(
             Some(vx_bytes.len() as u64),
-            expansion.open_conjuncts(),
+            Some(&expansion),
             &mut node_io,
         ));
         let waker = std::task::Waker::noop();
@@ -340,11 +340,7 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
             .with_initial_read_size(256)
             .with_target_morsel_rows(Some(TOTAL_ROWS as u64));
         let expansion = request_proj.for_expansion(&session);
-        let mut fut = std::pin::pin!(builder.open_pruned_sans_io(
-            None,
-            expansion.open_conjuncts(),
-            &mut node_io,
-        ));
+        let mut fut = std::pin::pin!(builder.open_for(None, Some(&expansion), &mut node_io,));
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         loop {
@@ -540,9 +536,9 @@ fn staggered_zone_partial_null_never_false_prunes_is_not_null() -> VortexResult<
         let mut node_io = IoContext::new(&scope, &mut io_sess);
         let builder = VortexPlanBuilder::new(session.clone(), obj);
         let expansion = request.for_expansion(&session);
-        let mut fut = std::pin::pin!(builder.open_pruned_sans_io(
+        let mut fut = std::pin::pin!(builder.open_for(
             Some(vx_bytes.len() as u64),
-            expansion.open_conjuncts(),
+            Some(&expansion),
             &mut node_io,
         ));
         let waker = std::task::Waker::noop();

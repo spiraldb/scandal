@@ -411,9 +411,9 @@ async fn read_with_scandal_vortex(
     let mut open_fut = Box::pin(async {
         let mut node_io = IoContext::new(&scope, &mut io_sess);
         builder
-            .open_pruned_sans_io(
+            .open_for(
                 Some(file_len),
-                request.for_expansion(session).open_conjuncts(),
+                Some(&request.for_expansion(session)),
                 &mut node_io,
             )
             .await
@@ -694,6 +694,16 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
             .compact(&mut merge, &mem_driver, &mut out_bytes)
             .await?;
         assert!(out_bytes.finalized);
+        let statistics = res
+            .footer
+            .statistics()
+            .expect("compaction preserves file summaries");
+        let key = statistics
+            .get_by_path(&vortex_array::dtype::FieldPath::from_name("key"))
+            .expect("key summary")
+            .0;
+        let min = key.get(&vortex_array::stats::Stat::Min.aggregate_fn().unwrap());
+        assert_eq!(i64::try_from(&min.as_exact().unwrap())?, expected[0].key);
         let specs = res.footer.segment_map();
         let mut segment_ends = Vec::new();
         for spec in specs.iter() {

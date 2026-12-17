@@ -32,7 +32,7 @@ use vortex_layout::segments::SegmentId;
 use vortex_session::registry::ReadContext;
 
 use super::{VortexZoneSource, ZoneWindow};
-use crate::registry::VortexSharedState;
+use crate::registry::{DecodedTable, DecodedZoneStatsCache, VortexSharedState};
 
 mod batch;
 
@@ -68,10 +68,8 @@ fn evaluate_table(
         source
             .shared_state
             .decoded_zone_stats()
-            .get(0)
-            .unwrap()
-            .1
-            .is_empty()
+            .try_table(ObjectId(0), 0)
+            .is_some_and(|table| table.stats.get().is_none())
     );
     drop(source);
     let columns = resident(&mut EvidenceEvaluator::pruning_execution_ctx())?;
@@ -162,17 +160,37 @@ fn sparse_integer_sums_distinguish_zero_overflow_and_all_null() -> VortexResult<
 }
 
 fn with_table(table: StructArray, root: &AggRequest, rows: Range<u64>) -> VortexZoneSource {
+    with_functions(table, root, rows, Arc::from([root.func().clone()]))
+}
+
+fn with_functions(
+    table: StructArray,
+    root: &AggRequest,
+    rows: Range<u64>,
+    functions: Arc<[vortex_array::aggregate_fn::AggregateFnRef]>,
+) -> VortexZoneSource {
     let shared_state = Arc::new(VortexSharedState::new());
     let read_ctx = ReadContext::new(ArrayContext::empty().to_ids());
     let stats_layout =
         FlatLayout::new(4, table.dtype().clone(), SegmentId::from(0_u32), read_ctx).into_layout();
-    shared_state
-        .decoded_zone_stats()
-        .insert(0, table, Arc::from([]));
+    shared_state.decoded_zone_stats().insert(
+        ObjectId(0),
+        0,
+        crate::registry::DecodedTable::new(
+            table,
+            &root.input_dtype(),
+            4,
+            16,
+            Arc::clone(&functions),
+            &mut crate::tests::make_vortex_session().create_execution_ctx(),
+        )
+        .unwrap()
+        .unwrap(),
+    );
     VortexZoneSource {
         window: ZoneWindow::new(4, 16, rows).unwrap(),
         col_dtype: root.input_dtype(),
-        aggregate_fns: Arc::from([root.func().clone()]),
+        aggregate_fns: functions,
         stats_layout,
         segment_id: 0,
         segment_map: Arc::from([]),
@@ -269,18 +287,22 @@ fn static_proof_slices_and_dynamic_cutoffs_use_physical_maxima() -> VortexResult
         maximum,
     );
 
-    // A local evaluation may not seed the physical cache.
-    let mask = EvidenceEvaluator::eval_proof_now(&fixed, view.as_ref(), &bounds, &mut io, &mut ctx)
-        .unwrap()?;
-    assert_eq!(std::array::from_fn(|z| mask.value(z)), [true, false, false]);
-    assert!(root.try_cached_proof(&fixed, &root.zone_bounds()).is_none());
-    EvidenceEvaluator::eval_proof_now(&fixed, &root, &root.zone_bounds(), &mut io, &mut ctx)
-        .unwrap()?;
-    let cached = view.try_cached_proof(&fixed, &bounds).unwrap();
-    assert_eq!(
-        std::array::from_fn(|z| cached.value(z)),
-        [true, false, false]
-    );
+    // A local evaluation cannot narrow a later physical proof. Rebinding
+    // the view must read the same physical maxima after a full evaluation.
+    for source in [view.as_ref(), &root, view.as_ref()] {
+        let scope = source.zone_bounds();
+        let mask = EvidenceEvaluator::eval_proof_now(&fixed, source, &scope, &mut io, &mut ctx)
+            .unwrap()?;
+        let expected: &[bool] = if scope.len() == 4 {
+            &[true, true, false, false]
+        } else {
+            &[true, false, false]
+        };
+        assert_eq!(mask.len(), expected.len());
+        for (i, &keep) in expected.iter().enumerate() {
+            assert_eq!(mask.value(i), keep);
+        }
+    }
     for (value, expected) in [(8, [true, false, false]), (12, [true, true, false])] {
         cutoff.store(value, Ordering::Relaxed);
         let mask =
@@ -288,6 +310,35 @@ fn static_proof_slices_and_dynamic_cutoffs_use_physical_maxima() -> VortexResult
                 .unwrap()?;
         assert_eq!(std::array::from_fn(|z| mask.value(z)), expected);
         assert!(view.try_cached_proof(&dynamic, &bounds).is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn only_file_owned_statistics_survive_scheduler_reregistration() -> VortexResult<()> {
+    let session = crate::tests::make_vortex_session();
+    let mut ctx = session.create_execution_ctx();
+    let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let make = |value, ctx: &mut vortex_array::ExecutionCtx| {
+        let raw = StructArray::from_fields(&[(
+            Stat::Min.name(),
+            PrimitiveArray::from_iter([value]).into_array(),
+        )])?;
+        Ok::<_, vortex_error::VortexError>(
+            DecodedTable::new(raw, &dtype, 4, 4, Arc::from([]), ctx)?.unwrap(),
+        )
+    };
+    let file = DecodedZoneStatsCache::for_file();
+    let first = file.insert(ObjectId(7), 0, make(7_i64, &mut ctx)?);
+    assert!(Arc::ptr_eq(&first, &file.table(ObjectId(92), 0).unwrap()));
+    let multi = DecodedZoneStatsCache::new();
+    multi.insert(ObjectId(7), 0, make(7_i64, &mut ctx)?);
+    multi.insert(ObjectId(92), 0, make(92_i64, &mut ctx)?);
+    for id in [7, 92] {
+        let table = multi.table(ObjectId(id), 0).unwrap();
+        let stats = table.stats(&mut ctx)?;
+        let min = stats[0].as_ref().unwrap().min.as_ref().unwrap();
+        assert_eq!(i64::try_from(min)?, id as i64);
     }
     Ok(())
 }

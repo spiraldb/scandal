@@ -33,5 +33,5 @@ pub use metadata::{
 pub(crate) use page_index::ChunkIndexes;
 pub use page_index::{PageIndexLeaves, PageIndexScan};
 pub use pages::ParquetPageDecoder;
-pub use shredded_pack::{DremelCacheStats, ShreddedPack, ShreddedSubFieldLeaf};
+pub use shredded_pack::{ShreddedPack, ShreddedSubFieldLeaf};
 pub use stats::{ParquetStatsExtractor, ParquetZoneSource};

@@ -12,32 +12,29 @@ use std::sync::LazyLock;
 use std::sync::atomic::AtomicU64;
 
 use futures::future::BoxFuture;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use scandal::cache::PlanCacheIdentity;
 use scandal::format::SubtreeDemand;
-use scandal::io::{ByteRead, IoIntent, IoRequest, ObjectId, ObjectIdentity, ReadHint, ReadTarget};
+use scandal::io::{ObjectId, ObjectIdentity};
 use scandal::kernel::RowSet;
-use scandal::operator::scan::ScanRequest;
 use scandal::plan::{
-    AggRequest, Field, FieldMask, FieldMaskExt, FieldOrdinal, IoContext, LazyNode, MetadataRequest,
-    Plan, RowRestriction, ValueBound, ZoneSelection, ZoneSource,
+    AggRequest, FieldMaskExt, FieldOrdinal, IoContext, LazyNode, MetadataRequest, Plan,
+    RowRestriction, ValueBound, ZoneSelection, ZoneSource,
 };
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
-use vortex_error::{VortexResult, vortex_bail, vortex_err};
-use vortex_file::{Footer, SegmentSpec};
+use vortex_error::{VortexResult, vortex_bail};
+use vortex_file::Footer;
 use vortex_layout::LayoutRef;
-#[cfg(test)]
-use vortex_layout::segments::SegmentSource;
 use vortex_scan::selection::Selection;
 use vortex_session::VortexSession;
 
+use crate::open_footer_sans_io;
 use crate::registry::{
     DecodedSegmentCache, VortexLowerCx, VortexLowererRegistry, VortexSharedState,
 };
 use crate::stats::VortexFileZoneSource;
-use crate::{UnreachableSegmentSource, open_footer_sans_io};
 
 static BUILTIN_REGISTRY: LazyLock<VortexLowererRegistry> =
     LazyLock::new(VortexLowererRegistry::with_builtins);
@@ -163,251 +160,16 @@ impl VortexLowerCx {
     pub fn for_footer(
         footer: &Footer,
         session: &VortexSession,
-        segments: Arc<dyn SegmentSource>,
         object_id: ObjectId,
     ) -> VortexLowerCx {
         VortexLowerCx::new(
             builtin_lowerer_registry(),
-            segments,
             Arc::clone(footer.segment_map()),
             session,
             object_id,
             global_next_share_id(),
         )
     }
-
-    /// Collects `IoIntent::Hint(ReadHint::Announce)` requests for all non-empty data segments of the columns
-    /// decoded by this query plan directly from `footer`'s layout tree and `segment_map` in
-    /// $O(\text{\#projected\_segments})$ without materializing per-morsel [`Plan`] children.
-    pub fn collect_projected_segment_announces(
-        request: &ScanRequest,
-        footer: &Footer,
-        object_id: ObjectId,
-    ) -> VortexResult<Vec<IoRequest>> {
-        let root_layout = footer.layout();
-        if root_layout.row_count() == 0 {
-            return Ok(Vec::new());
-        }
-        let cols = request.decode_columns();
-        let masks = cols.to_field_masks(root_layout.dtype());
-        if masks.is_empty() {
-            return Ok(Vec::new());
-        }
-        let segment_map = footer.segment_map().as_ref();
-        let mut seen = FxHashSet::default();
-        let mut out = Vec::new();
-        collect_layout_segment_announces(
-            root_layout,
-            &masks,
-            segment_map,
-            object_id,
-            false,
-            &mut seen,
-            &mut out,
-        )?;
-        Ok(out)
-    }
-}
-
-fn collect_layout_segment_announces(
-    layout: &LayoutRef,
-    masks: &[FieldMask],
-    segment_map: &[SegmentSpec],
-    object_id: ObjectId,
-    retain: bool,
-    seen: &mut FxHashSet<u32>,
-    out: &mut Vec<IoRequest>,
-) -> VortexResult<()> {
-    if masks.is_empty() || layout.row_count() == 0 {
-        return Ok(());
-    }
-    let id = layout.encoding_id();
-    if id == crate::layout_ids::flat() {
-        for seg_id in layout.segment_ids() {
-            let raw_id = *seg_id;
-            if !seen.insert(raw_id) {
-                continue;
-            }
-            let idx =
-                usize::try_from(raw_id).map_err(|e| vortex_err!("SegmentId overflow: {e}"))?;
-            let Some(spec) = segment_map.get(idx) else {
-                vortex_bail!(
-                    "SegmentId({idx}) out of bounds for segment_map (len={})",
-                    segment_map.len()
-                );
-            };
-            if spec.length == 0 {
-                continue;
-            }
-            let target = ReadTarget::new(
-                object_id,
-                ByteRead::range_aligned(spec.offset, spec.length, spec.alignment),
-            );
-            out.push(
-                IoRequest::new(target, IoIntent::Hint(ReadHint::Announce))
-                    .with_scope_retain(retain),
-            );
-        }
-        return Ok(());
-    }
-    if id == crate::layout_ids::struct_() {
-        if layout.dtype().is_nullable()
-            && let Some(val_layout) = layout.slot(0)?
-        {
-            collect_layout_segment_announces(
-                &val_layout,
-                &[FieldMask::All],
-                segment_map,
-                object_id,
-                retain,
-                seen,
-                out,
-            )?;
-        }
-        let num_fields = layout.nslots().saturating_sub(1);
-        let sf_opt = layout.dtype().as_struct_fields_opt();
-        let indices = masks.resolve_struct_indices(layout.dtype());
-        for idx in indices {
-            if idx >= num_fields {
-                continue;
-            }
-            let child_masks = match sf_opt.and_then(|sf| sf.field_name(idx)) {
-                Some(name) => masks.step(&Field::Name(name.clone())),
-                None => vec![FieldMask::All],
-            };
-            if !child_masks.is_empty()
-                && let Some(field_layout) = layout.slot(idx + 1)?
-            {
-                collect_layout_segment_announces(
-                    &field_layout,
-                    &child_masks,
-                    segment_map,
-                    object_id,
-                    retain,
-                    seen,
-                    out,
-                )?;
-            }
-        }
-        return Ok(());
-    }
-    if id == crate::layout_ids::chunked() {
-        for idx in 0..layout.nslots() {
-            if let Some(child) = layout.slot(idx)? {
-                collect_layout_segment_announces(
-                    &child,
-                    masks,
-                    segment_map,
-                    object_id,
-                    retain,
-                    seen,
-                    out,
-                )?;
-            }
-        }
-        return Ok(());
-    }
-    if id == crate::layout_ids::zoned()
-        || id == crate::layout_ids::stats()
-        || id == crate::layout_ids::indexed()
-    {
-        if let Some(data) = layout.slot(0)? {
-            collect_layout_segment_announces(
-                &data,
-                masks,
-                segment_map,
-                object_id,
-                retain,
-                seen,
-                out,
-            )?;
-        }
-        return Ok(());
-    }
-    if id == crate::layout_ids::dict() {
-        if let Some(values) = layout.slot(0)? {
-            collect_layout_segment_announces(
-                &values,
-                masks,
-                segment_map,
-                object_id,
-                true,
-                seen,
-                out,
-            )?;
-        }
-        if let Some(codes) = layout.slot(1)? {
-            collect_layout_segment_announces(
-                &codes,
-                &[FieldMask::All],
-                segment_map,
-                object_id,
-                retain,
-                seen,
-                out,
-            )?;
-        }
-        return Ok(());
-    }
-    if id == crate::layout_ids::list() || id == crate::layout_ids::listview() {
-        let is_listview = id == crate::layout_ids::listview();
-        if let Some(offsets) = layout.slot(1)? {
-            collect_layout_segment_announces(
-                &offsets,
-                &[FieldMask::All],
-                segment_map,
-                object_id,
-                retain,
-                seen,
-                out,
-            )?;
-        }
-        if is_listview && let Some(sizes) = layout.slot(2)? {
-            collect_layout_segment_announces(
-                &sizes,
-                &[FieldMask::All],
-                segment_map,
-                object_id,
-                retain,
-                seen,
-                out,
-            )?;
-        }
-        let val_slot = if is_listview { 3 } else { 2 };
-        if layout.dtype().is_nullable()
-            && let Some(val_layout) = layout.slot(val_slot)?
-        {
-            collect_layout_segment_announces(
-                &val_layout,
-                &[FieldMask::All],
-                segment_map,
-                object_id,
-                retain,
-                seen,
-                out,
-            )?;
-        }
-        if let Some(elements) = layout.slot(0)? {
-            let sub = masks.step(&Field::ElementType);
-            let elem_masks = if sub.is_empty() {
-                vec![FieldMask::All]
-            } else {
-                sub
-            };
-            let retain_elems = retain || elements.encoding_id() == crate::layout_ids::flat();
-            collect_layout_segment_announces(
-                &elements,
-                &elem_masks,
-                segment_map,
-                object_id,
-                retain_elems,
-                seen,
-                out,
-            )?;
-        }
-        return Ok(());
-    }
-    Ok(())
 }
 
 /// Optional callback invoked when [`VortexLazyTableFile`] reads a footer from storage so callers
@@ -634,30 +396,29 @@ impl VortexLazyTableFile {
             }
             Arc::new(st)
         };
-        let cx = VortexLowerCx::new(
+        let cx = VortexLowerCx::with_state(
             self.registry
                 .as_ref()
                 .map_or_else(|| builtin_lowerer_registry(), |registry| registry),
-            Arc::new(UnreachableSegmentSource),
             Arc::clone(footer.segment_map()),
             &self.session,
             self.object_id,
             global_next_share_id(),
+            Arc::clone(&shared_state),
         )
+        .with_target_morsel_rows(request.hints().target_morsel_rows)
         .with_object_identity(self.physical_identity());
 
         // Selections use the original physical positions. A custom decoder
         // can change logical values, invalidating built-in footer proofs.
         if whole && self.registry.is_none() {
             let expanded = cx
-                .with_window_and_state(None, shared_state)
                 .plan_file(footer, &preloaded, demand, request, io)
                 .await?;
             return Ok(expanded.into_plan(request));
         }
-        let target = request.hints().target_morsel_rows;
         io.compute(move |_| {
-            cx.with_target_morsel_rows(target).lower_selected(
+            cx.lower_selected(
                 footer.layout(),
                 demand,
                 Some(active_range),
@@ -1072,7 +833,7 @@ mod tests {
     }
 
     #[test]
-    fn projected_segment_announces_coalesce_column_major_multi_morsel_scan() -> VortexResult<()> {
+    fn column_major_multi_morsel_scan_reads_each_projected_block_once() -> VortexResult<()> {
         vx_block_on(|handle| async {
             let session = test_session().with_handle(handle);
             let n: i64 = 262_144;
@@ -1103,56 +864,25 @@ mod tests {
                 ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
             )?;
 
-            let request_b = scandal::operator::scan::ScanRequest::project_columns(
-                &root_dt,
-                None,
-                ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
-            )?;
-
             let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
             let obj_id = scheduler.register(ObjectSpec::new(
-                ObjectIdentity::unique("vx-col-major-announce"),
+                ObjectIdentity::unique("vx-col-major"),
                 16,
                 Some(CoalesceConfig::object_storage()),
                 Some(file_bytes.len() as u64),
             ));
 
-            let announces_a = VortexLowerCx::collect_projected_segment_announces(
-                &request_a,
-                vxf.footer(),
-                obj_id,
-            )?;
-            let announces_b = VortexLowerCx::collect_projected_segment_announces(
-                &request_b,
-                vxf.footer(),
-                obj_id,
-            )?;
-            assert!(
-                announces_a.len() >= 2,
-                "expected >= 2 chunks for col_a, got {}",
-                announces_a.len()
-            );
-            for req_a in &announces_a {
-                assert!(
-                    announces_b.iter().all(|req_b| req_b.target != req_a.target),
-                    "col_a announce leaked col_b segment {:?}",
-                    req_a.target
-                );
-            }
-
             let shared_state = Arc::new(VortexSharedState::new());
             let request = request_a;
-            let plan =
-                VortexLowerCx::for_footer(vxf.footer(), &session, vxf.segment_source(), obj_id)
-                    .lower_selected(
-                        vxf.footer().layout(),
-                        request
-                            .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
-                            .demand_for(&root_dt),
-                        None,
-                        WindowSelection::All,
-                        shared_state,
-                    )?;
+            let plan = VortexLowerCx::for_footer(vxf.footer(), &session, obj_id).lower_selected(
+                vxf.footer().layout(),
+                request
+                    .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
+                    .demand_for(&root_dt),
+                None,
+                WindowSelection::All,
+                shared_state,
+            )?;
             let scan = Scan::builder_with_scheduler(
                 plan,
                 request,
@@ -1162,7 +892,6 @@ mod tests {
             .with_session(session.clone())
             .with_expected_workers(4)
             .start();
-            scan.announce_reads(announces_a);
 
             let mut workers: Vec<_> = (0..4).map(|_| scan.worker()).collect();
             let mut done = [false; 4];
@@ -1202,9 +931,11 @@ mod tests {
             }
 
             assert_eq!(total_rows, 262_144);
-            assert_eq!(
-                total_physical_reads, 1,
-                "expected column-major announce + shared_scopes to coalesce all col_a chunks across 4 sub-split workers into 1 physical read, got {total_physical_reads}"
+            // Two physical column blocks, with optional coalescing. Each
+            // supplies several morsels and must be read at most once.
+            assert!(
+                (1..=2).contains(&total_physical_reads),
+                "read {total_physical_reads} extents"
             );
             Ok(())
         })

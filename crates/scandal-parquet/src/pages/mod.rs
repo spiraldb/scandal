@@ -1,9 +1,5 @@
-//! Native Parquet-to-Vortex page decoding & `RowSet`-driven skipped decoding (`#152`).
-//!
-//! Eliminates `parquet::arrow` (`ParquetPushDecoder` -> `RecordBatch` -> `from_arrow_array`) from
-//! flat column decoding, reading Parquet v1/v2 data and dictionary pages **directly** into Vortex
-//! buffers and arrays (`PrimitiveArray`, `VarBinViewArray`, `DictArray`, `BoolArray`, `DecimalArray`,
-//! `ExtensionArray`) with zero Arrow intermediate allocations.
+//! Flat projection through parquet-rs ArrayReader, with direct Vortex
+//! materialization for selected views, dictionary values and codes.
 
 pub mod array_reader;
 pub mod buffer_pool;
@@ -27,7 +23,7 @@ pub use plain::PlainDecoder;
 pub use skipped::SkippedPageDecoder;
 
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use parquet::basic::Type as PhysicalType;
@@ -47,7 +43,7 @@ use scandal::plan::RowSet;
 pub struct ParquetPageDecoder;
 
 impl ParquetPageDecoder {
-    /// Returns `true` iff `(descr, dtype)` is a flat column supported by the native zero-Arrow
+    /// Returns `true` iff `(descr, dtype)` is a flat column supported by the flat
     /// Parquet-to-Vortex page decoder (`max_rep_level == 0` and `max_def_level <= 1`).
     #[must_use]
     pub fn supports_flat_column(descr: &ColumnDescPtr, dtype: &DType) -> bool {
@@ -158,103 +154,6 @@ impl ParquetPageDecoder {
         decode(&page)
     }
 
-    /// Decodes `rows` (`0..window_len`) of a flat Parquet column chunk directly into Vortex arrays
-    /// (`PrimitiveArray`, `VarBinViewArray`, `DictArray`, `BoolArray`, `DecimalArray`, `ExtensionArray`).
-    #[expect(clippy::too_many_arguments)]
-    pub fn decode_column(
-        col_meta: &ColumnChunkMetaData,
-        descr: &ColumnDescPtr,
-        dtype: &DType,
-        file_len: u64,
-        rg_rows: u64,
-        locations: Option<&[PageLocation]>,
-        window_range: &Range<u64>,
-        rows: &RowSet,
-        slices: &[(Range<u64>, Bytes)],
-        shared_dict: Option<&OnceLock<Arc<DecodedDictValues>>>,
-    ) -> VortexResult<ArrayRef> {
-        if let Some(arr) = array_reader::try_decode_flat_column_via_array_reader(
-            col_meta,
-            descr,
-            dtype,
-            file_len,
-            rg_rows,
-            locations,
-            window_range,
-            rows,
-            slices,
-            false,
-            None,
-            None,
-            None,
-            None,
-        )? {
-            return Ok(arr);
-        }
-        SkippedPageDecoder::decode_column_with_options(
-            col_meta,
-            descr,
-            dtype,
-            file_len,
-            rg_rows,
-            locations,
-            window_range,
-            rows,
-            slices,
-            shared_dict,
-            false,
-        )
-    }
-
-    /// Decodes `rows` (`0..window_len`) of a flat Parquet column chunk, optionally materializing
-    /// `RLE_DICTIONARY` pages directly into a fused `PrimitiveArray` / `VarBinViewArray` (`eager_dict = true`).
-    #[expect(clippy::too_many_arguments)]
-    pub fn decode_column_with_options(
-        col_meta: &ColumnChunkMetaData,
-        descr: &ColumnDescPtr,
-        dtype: &DType,
-        file_len: u64,
-        rg_rows: u64,
-        locations: Option<&[PageLocation]>,
-        window_range: &Range<u64>,
-        rows: &RowSet,
-        slices: &[(Range<u64>, Bytes)],
-        shared_dict: Option<&OnceLock<Arc<DecodedDictValues>>>,
-        eager_dict: bool,
-    ) -> VortexResult<ArrayRef> {
-        if let Some(arr) = array_reader::try_decode_flat_column_via_array_reader(
-            col_meta,
-            descr,
-            dtype,
-            file_len,
-            rg_rows,
-            locations,
-            window_range,
-            rows,
-            slices,
-            eager_dict,
-            None,
-            None,
-            None,
-            None,
-        )? {
-            return Ok(arr);
-        }
-        SkippedPageDecoder::decode_column_with_options(
-            col_meta,
-            descr,
-            dtype,
-            file_len,
-            rg_rows,
-            locations,
-            window_range,
-            rows,
-            slices,
-            shared_dict,
-            eager_dict,
-        )
-    }
-
     /// Decodes **only** `u32` dictionary codes (`PrimitiveArray`) for `Plan::Dict::codes`
     /// (`ParquetDictCodesLeaf`) with zero dictionary I/O and zero Arrow intermediates.
     #[expect(clippy::too_many_arguments)]
@@ -270,7 +169,7 @@ impl ParquetPageDecoder {
         rows: &RowSet,
         slices: &[(Range<u64>, Bytes)],
     ) -> VortexResult<ArrayRef> {
-        SkippedPageDecoder::decode_dict_codes_column(
+        Self::decode_dict_codes_column(
             col_meta,
             descr,
             dict_len,

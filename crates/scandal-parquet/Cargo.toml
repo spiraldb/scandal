@@ -13,7 +13,7 @@ semi-join = ["probe"]
 
 [dependencies]
 scandal = { workspace = true }
-parquet = { workspace = true, features = ["experimental", "variant_experimental", "arrow_canonical_extension_types"] }
+parquet = { workspace = true, features = ["crc", "experimental", "variant_experimental", "arrow_canonical_extension_types"] }
 arrow-array.workspace = true
 arrow-buffer.workspace = true
 arrow-cast.workspace = true
@@ -36,6 +36,7 @@ vortex-uuid.workspace = true
 object_store.workspace = true
 futures.workspace = true
 bytes.workspace = true
+crc32fast = "1"
 parking_lot.workspace = true
 rustc-hash.workspace = true
 blake3.workspace = true

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldPath};
 use vortex_error::VortexResult;
@@ -33,6 +34,7 @@ pub struct VortexZoneMetaSpec {
     pub zone_len: u64,
     pub row_count: u64,
     pub stats_layout: LayoutRef,
+    pub aggregate_fns: Arc<[AggregateFnRef]>,
     pub session: VortexSession,
 }
 
@@ -232,7 +234,7 @@ impl VortexZoneMetaSpec {
             self.zone_len,
             self.row_count,
             self.column_dtype.clone(),
-            false,
+            Arc::clone(&self.aggregate_fns),
             &mut ctx,
         )?;
         let Some(columns) = requests
@@ -273,11 +275,10 @@ fn collect_zoned_specs_recursive(
         return Ok(true);
     }
     if let Some(zoned) = layout.as_opt::<Zoned>() {
-        let zone_len = zoned
-            .zone_maps()
-            .first()
-            .and_then(|zm| u64::try_from(zm.zone_len()).ok())
-            .unwrap_or(0);
+        let Some(map) = zoned.zone_maps().first() else {
+            return Ok(false);
+        };
+        let zone_len = u64::try_from(map.zone_len()).unwrap_or(0);
         if zone_len == 0 {
             return Ok(false);
         }
@@ -306,6 +307,7 @@ fn collect_zoned_specs_recursive(
             zone_len,
             row_count,
             stats_layout,
+            aggregate_fns: Arc::clone(map.aggregate_fns()),
             session: session.clone(),
         });
         return Ok(true);

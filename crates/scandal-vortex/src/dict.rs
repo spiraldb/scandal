@@ -24,10 +24,10 @@ impl VortexLayoutLowerer for DictLowerer {
     }
 
     fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx) -> VortexResult<Arc<Plan>> {
-        let Some(values_layout) = layout.slot(0)? else {
+        let Some(values_layout) = cx.shared_state().get_or_try_slot(layout, 0)? else {
             vortex_bail!("DictLayout missing values child slot 0");
         };
-        let Some(codes_layout) = layout.slot(1)? else {
+        let Some(codes_layout) = cx.shared_state().get_or_try_slot(layout, 1)? else {
             vortex_bail!("DictLayout missing codes child slot 1");
         };
 
