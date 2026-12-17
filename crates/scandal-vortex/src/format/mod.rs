@@ -177,7 +177,7 @@ impl LazyNode for VortexFileNode {
             let Some((stats, stat_dtype)) = file_stats.get_by_path(&path) else {
                 continue;
             };
-            if stat_dtype != col_dtype {
+            if stat_dtype != &col_dtype {
                 continue;
             }
             let is_sorted = [
