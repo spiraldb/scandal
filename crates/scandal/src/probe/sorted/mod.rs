@@ -28,7 +28,9 @@ mod tests {
     use bytes::Bytes;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::struct_::StructArrayExt;
-    use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
+    use vortex_array::dtype::{
+        DType, FieldMask, FieldNames, FieldPath, Nullability, PType, StructFields,
+    };
     use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
     use vortex_error::VortexResult;
 
@@ -52,6 +54,7 @@ mod tests {
         values: Vec<i64>,
         target: Option<ReadTarget>,
         probe_calls: AtomicUsize,
+        decode_calls: AtomicUsize,
     }
 
     impl SortedLeaf {
@@ -61,6 +64,7 @@ mod tests {
                 values,
                 target: None,
                 probe_calls: AtomicUsize::new(0),
+                decode_calls: AtomicUsize::new(0),
             }
         }
 
@@ -70,6 +74,7 @@ mod tests {
                 values,
                 target: Some(ReadTarget::new(obj, ByteRead::range(offset, 64))),
                 probe_calls: AtomicUsize::new(0),
+                decode_calls: AtomicUsize::new(0),
             }
         }
     }
@@ -100,6 +105,7 @@ mod tests {
             _bufs: &ReadBuffers,
             _cx: &mut DecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
+            self.decode_calls.fetch_add(1, Ordering::Relaxed);
             let mut out = Vec::with_capacity(usize::try_from(rows.len()).unwrap_or(0));
             for r in rows.to_runs_vec() {
                 for id in r {
@@ -424,7 +430,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_run_key_ordered_probe_merges_and_strips_unprojected_key_column() -> VortexResult<()> {
+    fn multi_run_ordering_decodes_each_key_once_whether_projected_or_hidden() -> VortexResult<()> {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let driver = MemoryObjectDriver::new();
         let obj = scheduler.register(ObjectSpec::new(
@@ -445,10 +451,9 @@ mod tests {
             Nullability::NonNullable,
         );
 
-        // Run 0 has keys [10, 30, 50] with payloads [100, 300, 500].
-        // Run 1 has keys [5, 20, 40] with payloads [50, 200, 400].
-        let make_run = |keys: Vec<i64>, payloads: Vec<i64>, base_off: u64| {
+        let make_run = |keys: Vec<i64>, base_off: u64| {
             let rows = keys.len() as u64;
+            let payloads = keys.iter().map(|k| 600 - k * 10).collect();
             let k_leaf = Arc::new(SortedLeaf::with_io(key_dt.clone(), keys, obj, base_off));
             let v_leaf = Arc::new(SortedLeaf::with_io(
                 val_dt.clone(),
@@ -456,50 +461,78 @@ mod tests {
                 obj,
                 base_off + 256,
             ));
-            Arc::new(Plan::Struct {
+            let plan = Arc::new(Plan::Struct {
                 row_count: rows,
                 fields: Arc::new(TwoColTable {
                     dtype: struct_dt.clone(),
-                    key: Arc::new(Plan::Leaf(k_leaf)),
+                    key: Arc::new(Plan::Leaf(k_leaf.clone())),
                     payload: Arc::new(Plan::Leaf(v_leaf)),
                 }),
-            })
+            });
+            (plan, k_leaf)
         };
 
-        let run0 = make_run(vec![10, 30, 50], vec![100, 300, 500], 0);
-        let run1 = make_run(vec![5, 20, 40], vec![50, 200, 400], 512);
+        for (selection, projected) in [
+            (ColumnSelection::from_indices(vec![FieldOrdinal(1)]), false),
+            (
+                ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1)]),
+                true,
+            ),
+            (
+                ColumnSelection::from_masks(vec![
+                    FieldMask::Prefix(FieldPath::from_name("k")),
+                    FieldMask::Exact(FieldPath::from_name("payload")),
+                ]),
+                true,
+            ),
+        ] {
+            let (run0, key0) = make_run(vec![10, 30, 50], 0);
+            let (run1, key1) = make_run(vec![5, 20, 40], 512);
+            let mut probe = SortedProbe::<i64>::open_runs(
+                vec![(run0, None), (run1, None)],
+                FieldOrdinal(0),
+                selection,
+                SortOrder::ascending_sql(),
+                SortedProbeOrderMode::KeyOrdered,
+                Arc::clone(&scheduler),
+            )?;
+            let input = [5, 10, 20, 30, 40, 50];
+            probe.push_input(&input)?;
+            probe.finish_input();
 
-        // Project ONLY `FieldOrdinal(1)` (`payload`), omitting `key_col` (`FieldOrdinal(0)`), while
-        // requesting `SortedProbeOrderMode::KeyOrdered` across 2 overlapping sorted runs (`P0-8`).
-        let mut probe = SortedProbe::<i64>::open_runs(
-            vec![(run0, None), (run1, None)],
-            FieldOrdinal(0),
-            ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
-            SortOrder::ascending_sql(),
-            SortedProbeOrderMode::KeyOrdered,
-            Arc::clone(&scheduler),
-        )?;
-        probe.push_input(&[5, 10, 20, 30, 40, 50])?;
-        probe.finish_input();
-
-        let batches = drive_probe(&mut probe, &scheduler, &driver)?;
-        let mut ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
-        let mut payloads = Vec::new();
-        for batch in batches {
-            let st = batch
-                .as_opt::<vortex_array::arrays::Struct>()
-                .expect("projected StructArray");
-            // Synthetic key column MUST be stripped before emission (`names == ["payload"]`)!
-            assert_eq!(st.names(), &FieldNames::from(["payload"]));
-            let col = st
-                .unmasked_field(0)
-                .clone()
-                .execute::<PrimitiveArray>(&mut ctx)?;
-            payloads.extend_from_slice(col.as_slice::<i64>());
+            let batches = drive_probe(&mut probe, &scheduler, &driver)?;
+            for key in [key0, key1] {
+                assert_eq!(key.probe_calls.load(Ordering::Relaxed), 1);
+                assert_eq!(key.decode_calls.load(Ordering::Relaxed), 1);
+            }
+            let mut ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
+            let mut keys = Vec::new();
+            let mut payloads = Vec::new();
+            for batch in batches {
+                let st = batch
+                    .as_opt::<vortex_array::arrays::Struct>()
+                    .expect("projected StructArray");
+                if projected {
+                    assert_eq!(st.names(), &FieldNames::from(["k", "payload"]));
+                    let col = st
+                        .unmasked_field(0)
+                        .clone()
+                        .execute::<PrimitiveArray>(&mut ctx)?;
+                    keys.extend_from_slice(col.as_slice::<i64>());
+                } else {
+                    assert_eq!(st.names(), &FieldNames::from(["payload"]));
+                }
+                let col = st
+                    .unmasked_field(usize::from(projected))
+                    .clone()
+                    .execute::<PrimitiveArray>(&mut ctx)?;
+                payloads.extend_from_slice(col.as_slice::<i64>());
+            }
+            if projected {
+                assert_eq!(keys, input);
+            }
+            assert_eq!(payloads, [550, 500, 400, 300, 200, 100]);
         }
-        // Merged in strict ascending key order (`5, 10, 20, 30, 40, 50`) -> `[50, 100, 200, 300, 400, 500]`,
-        // NOT sorted on `payload` or interleaved run-by-run (`[100, 300, 500, 50, 200, 400]`).
-        assert_eq!(payloads, vec![50, 100, 200, 300, 400, 500]);
         Ok(())
     }
 }

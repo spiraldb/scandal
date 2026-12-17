@@ -71,7 +71,12 @@ impl ProbeOutput {
     /// Ordering may reuse a complete projected key, never a partial child.
     pub(super) fn covers_keys(&self, plan: &Plan, keys: &ColumnSelection) -> bool {
         matches!(self.masks.as_ref(), [FieldMask::All])
-            || self.masks.as_ref() == keys.to_field_masks(plan.dtype()).as_slice()
+            || keys.to_field_masks(plan.dtype()).iter().all(|key| {
+                self.masks.iter().any(|mask| match (mask, key) {
+                    (FieldMask::Prefix(path), FieldMask::Exact(field)) => path == field,
+                    _ => mask == key,
+                })
+            })
     }
 }
 
