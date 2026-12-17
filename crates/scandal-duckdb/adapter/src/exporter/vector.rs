@@ -61,21 +61,21 @@ impl VectorRef {
             // - `shared_buffer` keeps the bitmap alive while DuckDB reads it.
             unsafe { self.set_validity_data(u64_offset, len, validity_data) };
         } else {
-            // Count while shifting the bitmap. Avoid a second pass over the
-            // source and keep the all-null constant-vector shortcut.
-            let ones = copy_from_slice(
-                unsafe { self.ensure_validity_slice(len) },
-                bits.inner().as_slice(),
-                bits.offset() + offset,
-                len,
-            );
+            let ones = bits.slice(offset..offset + len).true_count();
             if ones == 0 {
                 self.set_all_false_validity();
                 return true;
             }
             if ones == len {
                 self.set_all_true_validity();
+                return false;
             }
+            copy_from_slice(
+                unsafe { self.ensure_validity_slice(len) },
+                bits.inner().as_slice(),
+                bits.offset() + offset,
+                len,
+            );
         }
         false
     }

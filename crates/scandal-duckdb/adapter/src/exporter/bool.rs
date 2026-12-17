@@ -40,14 +40,31 @@ impl ColumnExporter for BoolExporter {
     ) -> VortexResult<()> {
         // Unpack a word at a time into DuckDB byte booleans. BitChunks
         // accounts for sliced input and never reads beyond a partial word.
+        const BOOL_LUT: [u64; 256] = {
+            let mut lut = [0u64; 256];
+            let mut b = 0usize;
+            while b < 256 {
+                let mut word = 0u64;
+                let mut bit = 0usize;
+                while bit < 8 {
+                    if (b & (1 << bit)) != 0 {
+                        word |= 1u64 << (bit * 8);
+                    }
+                    bit += 1;
+                }
+                lut[b] = word;
+                b += 1;
+            }
+            lut
+        };
         let bits = &self.bit_buffer;
         let words = BitChunks::new(bits.inner().as_slice(), bits.offset() + offset, len);
         let tail = words.remainder_bits();
         let dst = unsafe { vector.as_slice_mut::<u8>(len) };
         let (blocks, remainder) = dst.as_chunks_mut::<64>();
         for (block, word) in blocks.iter_mut().zip(words) {
-            for (i, byte) in block.iter_mut().enumerate() {
-                *byte = u8::from(word & (1 << i) != 0);
+            for (k, chunk) in block.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                *chunk = BOOL_LUT[((word >> (k * 8)) & 0xFF) as usize].to_le_bytes();
             }
         }
         for (i, byte) in remainder.iter_mut().enumerate() {

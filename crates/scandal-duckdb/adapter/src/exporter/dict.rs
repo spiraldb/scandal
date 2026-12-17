@@ -107,10 +107,10 @@ pub(crate) fn new_exporter_with_flatten(
     // Avoid building a dictionary when every code resolves to NULL.
     if !values.is_empty()
         && values.dtype().is_nullable()
-        && values
-            .validity()?
-            .execute_mask(values.len(), ctx)?
-            .all_false()
+        && matches!(
+            values.validity()?,
+            vortex_array::validity::Validity::AllInvalid
+        )
     {
         return Ok(all_invalid::new_exporter());
     }
@@ -140,15 +140,23 @@ impl<I: IntegerPType + AsPrimitive<u32>> DictionaryParts for DictExporter<I> {
 
         // A negative code becomes `usize::MAX`, so the bounds check below rejects it.
         let mut max_code = 0;
-        for (i, (dst, src)) in codes.iter_mut().zip(src).enumerate() {
-            if let Some((valid, slot)) = &self.nulls
-                && !valid.value(offset + i)
-            {
-                *dst = *slot;
-                continue;
+        match &self.nulls {
+            None => {
+                for (dst, src) in codes.iter_mut().zip(src) {
+                    max_code = max_code.max(src.to_usize().unwrap_or(usize::MAX));
+                    *dst = src.as_();
+                }
             }
-            max_code = max_code.max(src.to_usize().unwrap_or(usize::MAX));
-            *dst = src.as_();
+            Some((valid, slot)) => {
+                for (i, (dst, src)) in codes.iter_mut().zip(src).enumerate() {
+                    if !valid.value(offset + i) {
+                        *dst = *slot;
+                        continue;
+                    }
+                    max_code = max_code.max(src.to_usize().unwrap_or(usize::MAX));
+                    *dst = src.as_();
+                }
+            }
         }
 
         // DuckDB does not check the selection vector of a dictionary vector, so every code must

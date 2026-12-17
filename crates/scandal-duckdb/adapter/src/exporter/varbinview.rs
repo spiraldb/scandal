@@ -74,40 +74,64 @@ impl ColumnExporter for VarBinViewExporter {
         let views = &self.views[offset..offset + len];
         let out = unsafe { vector.as_slice_mut::<PtrBinaryView>(len) };
 
-        let inline = [Cell::new(0u64)];
-        let used = if self.used.is_empty() {
-            &inline[..]
-        } else {
-            &self.used
-        };
-        for (dst, view) in out.iter_mut().zip(views) {
-            *dst = if view.is_inlined() {
-                PtrBinaryView {
-                    inlined: *view.as_inlined(),
-                }
-            } else {
-                let data = view.as_view();
-                let index = data.buffer_index as usize;
-                let word = &used[index / 64];
-                word.set(word.get() | (1 << (index % 64)));
-                let bytes = &self.buffers[index].0[data.offset as usize..][..view.len() as usize];
-                PtrBinaryView {
-                    _ref: PtrRef {
-                        size: view.len(),
-                        prefix: data.prefix,
-                        ptr: bytes.as_ptr().cast(),
-                    },
-                }
-            };
-        }
-        // DuckDB keeps each referenced buffer alive independently of the
-        // exporter. Empty and inline-only batches retain no backing buffers.
-        for (base, word) in used.iter().enumerate() {
-            let mut mask = word.replace(0);
-            while mask != 0 {
-                let index = base * 64 + mask.trailing_zeros() as usize;
+        if self.used.is_empty() {
+            let mut used = 0u64;
+            for (dst, view) in out.iter_mut().zip(views) {
+                *dst = if view.is_inlined() {
+                    PtrBinaryView {
+                        inlined: *view.as_inlined(),
+                    }
+                } else {
+                    let data = view.as_view();
+                    let index = data.buffer_index as usize;
+                    used |= 1 << index;
+                    let bytes =
+                        &self.buffers[index].0[data.offset as usize..][..view.len() as usize];
+                    PtrBinaryView {
+                        _ref: PtrRef {
+                            size: view.len(),
+                            prefix: data.prefix,
+                            ptr: bytes.as_ptr().cast(),
+                        },
+                    }
+                };
+            }
+            while used != 0 {
+                let index = used.trailing_zeros() as usize;
                 vector.add_string_vector_buffer(&self.buffers[index].1);
-                mask &= mask - 1;
+                used &= used - 1;
+            }
+        } else {
+            for (dst, view) in out.iter_mut().zip(views) {
+                *dst = if view.is_inlined() {
+                    PtrBinaryView {
+                        inlined: *view.as_inlined(),
+                    }
+                } else {
+                    let data = view.as_view();
+                    let index = data.buffer_index as usize;
+                    let word = &self.used[index / 64];
+                    word.set(word.get() | (1 << (index % 64)));
+                    let bytes =
+                        &self.buffers[index].0[data.offset as usize..][..view.len() as usize];
+                    PtrBinaryView {
+                        _ref: PtrRef {
+                            size: view.len(),
+                            prefix: data.prefix,
+                            ptr: bytes.as_ptr().cast(),
+                        },
+                    }
+                };
+            }
+            // DuckDB keeps each referenced buffer alive independently of the
+            // exporter. Empty and inline-only batches retain no backing buffers.
+            for (base, word) in self.used.iter().enumerate() {
+                let mut mask = word.replace(0);
+                while mask != 0 {
+                    let index = base * 64 + mask.trailing_zeros() as usize;
+                    vector.add_string_vector_buffer(&self.buffers[index].1);
+                    mask &= mask - 1;
+                }
             }
         }
 

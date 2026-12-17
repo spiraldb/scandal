@@ -155,7 +155,6 @@ impl BoundFiles {
         // lazily so a replacement cannot mix old metadata with new payload.
         let snapshot = if let Some(query) = query
             && allow_statistics
-            && paths.len() == 1
             && metadata.is_reusable_metadata()
             && let Some(reader) = filesystem.snapshot(lease.id(), &first.identity)?
         {
