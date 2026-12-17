@@ -1863,7 +1863,7 @@ impl ScanWorker {
             pending.execution.record_storage_bytes_read(arrived);
             // Keep earlier interests live through publication of this
             // batch, even for a stolen continuation on another worker.
-            pending.execution.read_ahead = Some(ahead);
+            pending.execution.retain_read_ahead(ahead);
         }
         let buffers = ReadBuffers::from_placed_entries(entries);
         self.resume_morsel(pending.execution, pending.resume_point, buffers)
