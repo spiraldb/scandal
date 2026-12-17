@@ -1,7 +1,7 @@
 //! Iceberg logical schema and byte-encoded manifest metrics in table coordinates.
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, BinaryArray, StringArray};
+use arrow_array::{ArrayRef, BinaryArray, FixedSizeBinaryArray, StringArray};
 use arrow_cast::{CastOptions, cast_with_options};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, SchemaRef, TimeUnit};
 use rustc_hash::FxHashMap;
@@ -50,10 +50,32 @@ impl Schema {
 
 impl Field {
     fn arrow_field(&self) -> VortexResult<ArrowField> {
-        Ok(
-            ArrowField::new(&self.name, logical_type(&self.field_type)?, !self.required)
-                .with_metadata([("PARQUET:field_id".to_owned(), self.id.to_string())]),
-        )
+        let dtype = logical_type(&self.field_type)?;
+        let mut field = ArrowField::new(&self.name, dtype, !self.required);
+        let metadata = field.metadata_mut();
+        metadata.insert("PARQUET:field_id", self.id.to_string());
+        match self.field_type.as_str() {
+            Some("unknown") if self.required || self.initial_default.is_some() => {
+                return Err(vortex_err!(
+                    "Iceberg unknown must be optional with no non-null default"
+                ));
+            }
+            Some("uuid") => {
+                metadata.insert("ARROW:extension:name", "arrow.uuid");
+            }
+            Some("variant") => {
+                metadata.insert("ARROW:extension:name", "arrow.parquet.variant");
+            }
+            Some(name) if spatial(name) => {
+                metadata.insert("iceberg.type", name);
+            }
+            _ => {
+                if let Some(size) = fixed_length(&self.field_type) {
+                    metadata.insert("scandal.parquet.fixed_length", size.to_string());
+                }
+            }
+        }
+        Ok(field)
     }
 
     fn default_scalar(
@@ -64,7 +86,7 @@ impl Field {
     ) -> VortexResult<Scalar> {
         let invalid = || vortex_err!("invalid Iceberg initial-default for {}", self.name);
         let array: ArrayRef = match field.data_type() {
-            DataType::Binary => {
+            DataType::Binary | DataType::FixedSizeBinary(_) => {
                 let encoded = value.as_str().ok_or_else(invalid)?;
                 let hex = if self.field_type == "uuid" {
                     encoded.replace('-', "")
@@ -81,7 +103,14 @@ impl Field {
                 if fixed_length(&self.field_type).is_some_and(|n| n != bytes.len()) {
                     return Err(invalid());
                 }
-                Arc::new(BinaryArray::from(vec![bytes.as_slice()]))
+                if self.field_type == "uuid" {
+                    Arc::new(
+                        FixedSizeBinaryArray::try_from_iter(std::iter::once(bytes))
+                            .map_err(|_| invalid())?,
+                    )
+                } else {
+                    Arc::new(BinaryArray::from(vec![bytes.as_slice()]))
+                }
             }
             dt => {
                 let text = match (dt, value) {
@@ -120,15 +149,27 @@ impl Field {
     }
 }
 
+fn spatial(name: &str) -> bool {
+    ["geometry", "geography"].into_iter().any(|kind| {
+        name == kind
+            || name
+                .strip_prefix(kind)
+                .and_then(|s| s.strip_prefix('('))
+                .and_then(|s| s.strip_suffix(')'))
+                .is_some_and(|params| !params.trim().is_empty())
+    })
+}
+
 fn fixed_length(value: &Value) -> Option<usize> {
     match value.as_str()? {
         "uuid" => Some(16),
         name => name
             .strip_prefix("fixed[")?
             .strip_suffix(']')?
+            .trim()
             .parse()
             .ok()
-            .filter(|n| *n > 0),
+            .filter(|n| *n > 0 && i32::try_from(*n).is_ok()),
     }
 }
 
@@ -163,6 +204,16 @@ fn logical_type(value: &Value) -> VortexResult<DataType> {
         "double" => DataType::Float64,
         "string" => DataType::Utf8,
         "binary" => DataType::Binary,
+        "unknown" => DataType::Null,
+        "uuid" => DataType::FixedSizeBinary(16),
+        "variant" => DataType::Struct(
+            vec![
+                ArrowField::new("metadata", DataType::BinaryView, true),
+                ArrowField::new("value", DataType::BinaryView, true),
+            ]
+            .into(),
+        ),
+        _ if spatial(name) => DataType::Binary,
         _ if fixed_length(value).is_some() => DataType::Binary,
         "date" => DataType::Date32,
         "time" => DataType::Time64(TimeUnit::Microsecond),

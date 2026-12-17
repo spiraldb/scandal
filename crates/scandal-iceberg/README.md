@@ -46,7 +46,12 @@ row ID return null for both fields, even if the physical columns exist.
   Structs, lists and maps require unchanged nested structure and IDs. Nested
   evolution and complex initial defaults are unsupported.
 - Primitive types include decimal up to precision 38, date, time and microsecond
-  or nanosecond timestamps. Fixed and UUID values use binary storage.
+  or nanosecond timestamps. UUID uses Arrow's UUID extension. Fixed-width data
+  is exposed as binary with the top-level width checked against the footer.
+  Unknown columns are nullable and contain only nulls.
+- Variant uses the Arrow Parquet variant extension. Geometry and geography
+  expose WKB bytes with the Iceberg type string in field metadata. The reader
+  does not interpret coordinates or transform reference systems.
 - The reader handles Puffin deletion vector ranges. Equality deletes, legacy
   positional delete files, encrypted objects, and non-Parquet data files are
   unsupported by the metadata entry point.

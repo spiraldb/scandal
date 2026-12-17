@@ -23,7 +23,7 @@ impl Locations {
     }
 
     fn url(location: &str) -> Result<Option<Url>> {
-        if !location.contains("://") {
+        if !location.contains("://") && !location.starts_with("file:/") {
             return Ok(None);
         }
         let url = Url::parse(location)
@@ -48,7 +48,9 @@ impl Locations {
             ));
         }
         match url {
-            Some(url) => Path::from_url_path(url.path()),
+            Some(url) if url.scheme() == "file" => Path::from_url_path(url.path()),
+            // Iceberg partition escapes in object keys are literal bytes.
+            Some(url) => Path::parse(url.path()),
             None => Path::parse(location),
         }
         .map_err(|e| DataFusionError::Plan(format!("invalid Iceberg path: {e}")))
@@ -233,5 +235,27 @@ impl ScandalTableProvider {
             Some(evolution),
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Locations;
+    use datafusion::common::Result;
+
+    #[test]
+    fn locations_keep_literal_partition_escapes_and_accept_local_file_uris() -> Result<()> {
+        let bucket = Locations::new("s3://bucket/list.avro")?;
+        assert_eq!(
+            bucket.path("s3://bucket/p=a%2Fb/file.parquet")?.as_ref(),
+            "p=a%2Fb/file.parquet"
+        );
+        assert!(bucket.path("s3://other/p=a%2Fb/file.parquet").is_err());
+        let local = Locations::new("file:/tmp/list.avro")?;
+        assert_eq!(
+            local.path("file:///tmp/a%20b.avro")?.as_ref(),
+            "tmp/a b.avro"
+        );
+        Ok(())
     }
 }
