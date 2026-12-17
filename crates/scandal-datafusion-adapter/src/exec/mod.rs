@@ -192,12 +192,8 @@ impl ScandalExec {
             table_schema.metadata().clone(),
         ));
         let partitions = output_partitions.max(1);
-        let orderings = certified_orderings_for(
-            &table,
-            &projected_schema,
-            partitions,
-            traversal_scan_order(&traversal),
-        );
+        let orderings =
+            certified_orderings_for(&table, &projected_schema, partitions, ScanOrder::RowOrdered);
         let cache = Arc::new(build_plan_properties_with_orderings(
             &projected_schema,
             partitions,

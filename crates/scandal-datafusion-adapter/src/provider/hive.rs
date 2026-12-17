@@ -184,7 +184,7 @@ impl HivePartitionedNode {
         let data_col_count = names.len();
         for (name, scalar) in &partition_values {
             if !names.iter().any(|n| n.as_ref() == name.as_str()) {
-                names.push(Arc::from(name.as_str()));
+                names.push(vortex_array::dtype::FieldName::from(name.as_str()));
                 dtypes.push(scalar.dtype().clone());
             }
         }
@@ -251,16 +251,15 @@ fn wrap_plan_with_hive_partitions(
             ),
             deletes: Arc::clone(deletes),
         }),
-        Plan::Concat(seq) => {
-            let parts = seq
-                .parts()
+        Plan::Concat(scandal::plan::PartitionSequence::Stored(parts)) => {
+            let wrapped = parts
                 .iter()
                 .map(|p| {
                     wrap_plan_with_hive_partitions(Arc::clone(p), partition_values, extended_dtype)
                 })
                 .collect();
-            Arc::new(Plan::Concat(scandal::plan::PartitionSequence::from_parts(
-                parts,
+            Arc::new(Plan::Concat(scandal::plan::PartitionSequence::Stored(
+                wrapped,
             )))
         }
         _ => {
@@ -304,34 +303,43 @@ impl FieldSource for HiveFieldSource {
         &self.dtype
     }
 
-    fn row_count(&self) -> u64 {
-        self.inner.row_domain().estimated_rows()
-    }
-
-    fn field(&self, field: FieldOrdinal, mask: &FieldMask) -> VortexResult<Arc<Plan>> {
-        if field.0 < self.data_cols {
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+        let mut data_masks = Vec::new();
+        let mut part_indices = Vec::new();
+        for mask in masks {
+            if mask.field.0 < self.data_cols {
+                data_masks.push(mask.clone());
+            } else {
+                part_indices.push(mask.field.0);
+            }
+        }
+        let mut out = if data_masks.is_empty() {
+            Vec::new()
+        } else {
             let mut cur = &self.inner;
             loop {
                 match cur.as_ref() {
-                    Plan::Struct { fields, .. } => return fields.field(field, mask),
+                    Plan::Struct { fields, .. } => break fields.field_plans(&data_masks)?,
                     Plan::Zoned { data, .. }
                     | Plan::Indexed { data, .. }
                     | Plan::Selected { data, .. }
                     | Plan::Deleted { data, .. } => cur = data,
                     _ => {
-                        return Err(vortex_err!(
-                            "HiveFieldSource inner plan has no FieldSource for field {}",
-                            field.0
-                        ));
+                        return Err(vortex_err!("HiveFieldSource inner plan has no FieldSource"));
                     }
                 }
             }
+        };
+        for idx in part_indices {
+            let part_idx = idx - self.data_cols;
+            let leaf = self
+                .partition_leaves
+                .get(part_idx)
+                .map(Arc::clone)
+                .ok_or_else(|| vortex_err!("HiveFieldSource field out of range: {idx}"))?;
+            out.push((idx, leaf));
         }
-        let part_idx = field.0 - self.data_cols;
-        self.partition_leaves
-            .get(part_idx)
-            .map(Arc::clone)
-            .ok_or_else(|| vortex_err!("HiveFieldSource field out of range: {}", field.0))
+        Ok(out)
     }
 }
 

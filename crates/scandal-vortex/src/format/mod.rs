@@ -174,9 +174,12 @@ impl LazyNode for VortexFileNode {
                 continue;
             }
             let path = vortex_array::dtype::FieldPath::from_name(name.clone());
-            let Some((stats, _)) = file_stats.get_by_path(&path) else {
+            let Some((stats, stat_dtype)) = file_stats.get_by_path(&path) else {
                 continue;
             };
+            if stat_dtype != col_dtype {
+                continue;
+            }
             let is_sorted = [
                 vortex_array::stats::Stat::IsStrictSorted,
                 vortex_array::stats::Stat::IsSorted,
@@ -186,7 +189,9 @@ impl LazyNode for VortexFileNode {
             .any(|agg_fn| {
                 stats
                     .get(&agg_fn)
-                    .is_some_and(|s| s.is_exact && s.value.as_bool_opt().flatten() == Some(true))
+                    .as_exact()
+                    .and_then(|s| s.as_bool_opt().and_then(|b| b.value()))
+                    == Some(true)
             });
             if is_sorted {
                 return Some(vec![ColumnOrdering {
