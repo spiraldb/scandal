@@ -233,7 +233,7 @@ impl ScanWorker {
                 | Plan::Dict { .. }
                 | Plan::List { .. }
                 | Plan::AsyncLeaf(_) => {
-                    return self.start_morsel(subtree, cache);
+                    return self.start_morsel(subtree, cache, discovery_guard);
                 }
             }
         }

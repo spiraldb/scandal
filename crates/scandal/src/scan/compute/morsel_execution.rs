@@ -10,7 +10,7 @@ use crate::plan::{
     ColumnSelection, Field, FieldMask, FieldMaskExt, FieldOrdinal, LeafNode, Plan, ReadBuffers,
     RowSet,
 };
-use crate::scan::frontier::{Morsel, SatisfactionBySlot};
+use crate::scan::frontier::{DiscoveryGuard, Morsel, SatisfactionBySlot};
 use crate::scan::unnest::UnnestResume;
 
 use super::fields::ProjectedFields;
@@ -43,6 +43,9 @@ pub(crate) struct ResultCacheCandidate {
 #[derive(Debug)]
 pub(crate) struct MorselExecution {
     pub(crate) morsel: Morsel,
+    /// Keep peers available through suspended filters while this terminal
+    /// owner can still publish independent projection spans.
+    pub(in crate::scan) projection_guard: Option<DiscoveryGuard>,
     /// The live set only shrinks. A smaller exact scope cannot train first-place cost.
     pub(crate) incoming_rows: u64,
     pub(crate) aggregate_inputs: Option<Box<super::AggregateInputs>>,
@@ -69,6 +72,7 @@ impl MorselExecution {
     #[must_use]
     pub(crate) fn new(morsel: Morsel, satisfaction_by_slot: SatisfactionBySlot) -> Self {
         Self {
+            projection_guard: None,
             incoming_rows: morsel.live_rows.len(),
             morsel,
             satisfaction_by_slot,

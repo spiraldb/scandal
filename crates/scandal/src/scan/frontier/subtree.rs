@@ -68,9 +68,9 @@ pub(crate) struct SubtreeContext {
     /// this child happens to be fully selected.
     pub(crate) request_restricted: bool,
     pub(crate) zone_rechecks: SmallVec<[ZoneRecheck; 1]>,
-    /// A span already consumed its owner's ranking, even at offset zero.
+    /// A span already split from its owner must not split again, even at offset zero.
     /// Credit only zone starts in that span when a dynamic proof advances.
-    pub(crate) ranked_span_start: Option<u64>,
+    pub(crate) owner_span_start: Option<u64>,
     pub(super) zone_ranking: Option<Arc<super::run_source::ZoneRankingSource>>,
     pub(crate) resources: SubtreeResources,
 }

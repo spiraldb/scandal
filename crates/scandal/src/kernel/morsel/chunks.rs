@@ -48,6 +48,39 @@ pub struct ChunkSplits {
 }
 
 impl ChunkSplits {
+    /// Keep synthetic cuts coarse enough to amortize decoder setup.
+    const MIN_PARALLEL_ROWS: u64 = 65_536;
+
+    /// Async decoders have a fixed startup cost per requested range.
+    /// Offer at most one balanced span per peer, and avoid multiplying
+    /// requests for small files or sparse selections.
+    pub(crate) fn projection_parallelism(survivors: u64, workers: usize) -> u64 {
+        (survivors / Self::MIN_PARALLEL_ROWS).min(workers as u64)
+    }
+
+    /// Split only the live extent, keeping the outer edges in the owner's
+    /// coordinate system. Align internal cuts like other synthetic splits.
+    pub(crate) fn projection_windows(
+        rows: u64,
+        live: Range<u64>,
+        parallelism: u64,
+    ) -> Vec<Range<u64>> {
+        let width = (live.end - live.start).div_ceil(parallelism);
+        let mut start = 0;
+        let mut windows = Vec::new();
+        for i in 1..parallelism {
+            let cut = live.start.saturating_add(i.saturating_mul(width));
+            let end = cut - cut % DEFAULT_MIN_MORSEL_ROWS;
+            if end >= live.end {
+                break;
+            }
+            windows.push(start..end);
+            start = end;
+        }
+        windows.push(start..rows);
+        windows
+    }
+
     /// Shared child boundaries are hard. Partial and approximate cuts remain mergeable.
     #[must_use]
     pub fn combine(
@@ -186,7 +219,8 @@ impl ChunkSplits {
                         && natural_windows < min_windows
                         && full_rows > DEFAULT_MIN_MORSEL_ROWS * 2
                     {
-                        let max_rows = (full_rows / (min_windows as u64).max(1)).max(65_536);
+                        let max_rows =
+                            (full_rows / (min_windows as u64).max(1)).max(Self::MIN_PARALLEL_ROWS);
                         subdivide_large_spans(merged, max_rows)
                     } else {
                         merged

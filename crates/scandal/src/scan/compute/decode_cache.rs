@@ -81,6 +81,12 @@ pub(crate) struct DecodeCache {
 }
 
 impl DecodeCache {
+    pub(in crate::scan) fn is_empty(&self) -> bool {
+        self.col_cache.is_empty()
+            && self.async_leaf_cache.is_empty()
+            && self.list_resolved.is_empty()
+    }
+
     /// A column can be searched directly only if it is independently
     /// readable. Values hidden by parent validity need not be ordered.
     pub(crate) fn direct_column(
