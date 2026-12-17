@@ -478,8 +478,8 @@ fn eval_plain_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scandal::plan::{gt, is_not_null, is_null, lit, root};
     use vortex_array::dtype::Nullability;
-    use vortex_expr::{gt, is_not_null, is_null, lit, root};
 
     #[test]
     fn compile_primitive_op_checks_logical_type_parity() -> VortexResult<()> {
