@@ -16,7 +16,7 @@ const char *duckdb_vx_sfunc_name(duckdb_vx_sfunc ffi_func);
 
 typedef struct duckdb_vx_expr_ *duckdb_vx_expr;
 
-uint64_t duckdb_vx_bind_join_filter(duckdb_vx_expr expr, bool *drop_nulls);
+uint64_t duckdb_vx_bind_join_filter(duckdb_vx_expr expr, bool *drop_nulls, bool *supports_range);
 bool duckdb_vx_join_lookup(uint64_t id, const uint8_t *keys, const uint8_t *upper,
                            size_t count, size_t width, uint8_t *out);
 
