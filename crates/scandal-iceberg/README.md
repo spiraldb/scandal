@@ -49,9 +49,10 @@ row ID return null for both fields, even if the physical columns exist.
 ## Scope
 
 - Parquet files need field IDs. Top-level IDs support renames, reordering, name
-  reuse, safe widening, and missing columns with scalar initial defaults or nulls.
-  Structs, lists and maps require unchanged nested structure and IDs. Nested
-  evolution and complex initial defaults are unsupported.
+  reuse, safe widening, and missing columns with initial defaults or nulls.
+  Newly added containers support struct defaults from child field IDs and
+  child defaults, empty lists and empty maps. Existing containers require
+  unchanged nested structure and IDs.
 - Primitive types include decimal up to precision 38, date, time and microsecond
   or nanosecond timestamps. UUID uses Arrow's UUID extension. Fixed-width data
   is exposed as binary with the top-level width checked against the footer.
