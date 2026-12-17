@@ -335,8 +335,8 @@ impl ZoneSource for VortexZoneSource {
         if let Some(TableInput::Decoded(table)) = &resident
             && self.window.aligned()
             && requests.iter().all(|req| {
-                self.describes(req.input)
-                    && table
+                !self.describes(req.input)
+                    || table
                         .columns
                         .cached_proof(req.agg)
                         .is_some_and(|col| col.dtype() == &req.stat_dtype.as_nullable())
@@ -346,6 +346,9 @@ impl ZoneSource for VortexZoneSource {
             let answer = requests
                 .iter()
                 .map(|req| {
+                    if !self.describes(req.input) {
+                        return Ok(None);
+                    }
                     table
                         .columns
                         .cached_proof(req.agg)

@@ -283,29 +283,6 @@ pub async fn open_footer_sans_io(
     // Alignment and detachment can copy every covered segment in a small file.
     io.compute(move |_| {
         let mut preloaded = FxHashMap::default();
-        if tail.budget.is_some() {
-            // A transfer grant may not escape into the reusable file. Keep
-            // only zone maps, each with a separate resident reservation.
-            let root = footer.layout();
-            if root.as_opt::<Struct>().is_some() {
-                for slot in 1..root.nslots() {
-                    if let Some(field) = root.slot(slot)?
-                        && field.as_opt::<Zoned>().is_some()
-                        && let Some(table) = field.slot(1)?
-                        && let Some(flat) = table.as_opt::<Flat>()
-                    {
-                        let id = *flat.segment_id();
-                        if !preloaded.contains_key(&id)
-                            && let Some(spec) = footer.segment_map().get(id as usize)
-                            && let Some(handle) = tail.segment(spec)?
-                        {
-                            preloaded.insert(id, handle);
-                        }
-                    }
-                }
-            }
-            return Ok((footer, preloaded));
-        }
         let start = footer
             .segment_map()
             .partition_point(|s| s.offset < tail.start);
@@ -372,7 +349,7 @@ pub(crate) async fn read_footer(
                 }
                 let step = deserializer.deserialize()?;
                 if let DeserializeStep::Done(footer) = &step {
-                    for (idx,spec) in footer.segment_map().iter().enumerate() {
+                    for (idx, spec) in footer.segment_map().iter().enumerate() {
                         let end = spec
                             .offset
                             .checked_add(u64::from(spec.length))

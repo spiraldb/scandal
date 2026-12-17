@@ -105,10 +105,11 @@ impl VortexZoneSource {
         else {
             return Ok(None);
         };
-        self.shared_state
-            .decoded_zone_stats()
-            .insert(self.object_id, self.segment_id, table);
-        Ok(self.decoded())
+        let inserted =
+            self.shared_state
+                .decoded_zone_stats()
+                .insert(self.object_id, self.segment_id, table);
+        Ok(Some(inserted))
     }
 
     pub(super) fn resident_table(&self) -> Option<TableInput> {

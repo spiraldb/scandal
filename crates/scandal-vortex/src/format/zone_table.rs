@@ -132,8 +132,8 @@ impl VortexZoneTable {
                 })
                 .transpose()
         };
-        let min = cut(canonical_stat_col(stats, Stat::Min, ctx)?)?;
-        let max = cut(canonical_stat_col(stats, Stat::Max, ctx)?)?;
+        let min = cut(canonical_stat_col(stats, &aggregates, Stat::Min, ctx)?)?;
+        let max = cut(canonical_stat_col(stats, &aggregates, Stat::Max, ctx)?)?;
         let bounded_min = cut(canonical_bounded_col(stats, &aggregates, Stat::Min, ctx)?)?;
         let bounded_max = match cut(canonical_bounded_col(stats, &aggregates, Stat::Max, ctx)?)? {
             Some(partial)
@@ -169,12 +169,23 @@ impl VortexZoneTable {
         let exact_min = present_and_not(min.as_ref(), &min_truncated, zones, ctx)?;
         let exact_max = present_and_not(max.as_ref(), &max_truncated, zones, ctx)?;
         let null_count = if dtype.is_nullable() {
-            Counts::read(cut(canonical_stat_col(stats, Stat::NullCount, ctx)?)?, ctx)?
+            Counts::read(
+                cut(canonical_stat_col(
+                    stats,
+                    &aggregates,
+                    Stat::NullCount,
+                    ctx,
+                )?)?,
+                ctx,
+            )?
         } else {
             Some(Counts::zeros(zones))
         };
         let nan_count = if dtype.is_float() {
-            Counts::read(cut(canonical_stat_col(stats, Stat::NaNCount, ctx)?)?, ctx)?
+            Counts::read(
+                cut(canonical_stat_col(stats, &aggregates, Stat::NaNCount, ctx)?)?,
+                ctx,
+            )?
         } else {
             Some(Counts::zeros(zones))
         };
@@ -220,6 +231,7 @@ impl VortexZoneTable {
     ) -> bool {
         self.aggregates.as_ref() == aggregates
             && &self.dtype == dtype
+            && zone_len != 0
             && self.zones() as u64 == rows.div_ceil(zone_len)
             && self.rows.first().copied().unwrap_or(0) == zone_len.min(rows)
             && self.rows.last().copied().unwrap_or(0)
@@ -261,7 +273,15 @@ impl VortexZoneTable {
             0 | 1 => self.bound(index == 1, ctx)?,
             2 => Some(self.counts(self.null_count.as_ref(), |_| true)),
             _ => Some(self.counts(self.nan_count.as_ref(), |_| true)),
-        };
+        }
+        .map(|col| {
+            if col.dtype().is_nullable() {
+                Ok(col)
+            } else {
+                col.cast(col.dtype().as_nullable())
+            }
+        })
+        .transpose()?;
         Ok(slot.get_or_init(|| column).clone())
     }
 
@@ -276,12 +296,16 @@ impl VortexZoneTable {
                         .and_then(|c| c.known(z))
                         .filter(|n| *n <= self.rows[z])
                 };
+                let min_sc = min.map(|c| c.execute_scalar(z, ctx)).transpose()?;
+                let max_sc = max.map(|c| c.execute_scalar(z, ctx)).transpose()?;
+                let exact = (self.exact_min.value(z) && self.exact_max.value(z))
+                    || matches!((&min_sc, &max_sc), (Some(a), Some(b)) if a == b);
                 Ok(Some(ZoneStats::from_raw_bounds(
-                    min.map(|c| c.execute_scalar(z, ctx)).transpose()?,
-                    max.map(|c| c.execute_scalar(z, ctx)).transpose()?,
+                    min_sc,
+                    max_sc,
                     count(self.null_count.as_ref()),
                     count(self.nan_count.as_ref()),
-                    self.exact_min.value(z) && self.exact_max.value(z),
+                    exact,
                     &self.dtype,
                 )))
             })

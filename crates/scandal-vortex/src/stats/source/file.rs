@@ -267,47 +267,24 @@ impl ZoneSource for VortexFileZoneSource {
         input: &'a BoundExpression,
         agg: &'a AggregateFnRef,
         stat_dtype: &'a DType,
-        io: &'a mut IoContext<'_>,
+        _io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
-        if Stat::from_aggregate_fn(agg).is_some() {
-            return Box::pin(std::future::ready(
-                self.bind_zone_stat_sync(input, agg, stat_dtype),
-            ));
-        }
-        let source = self.clone();
-        let input = input.clone();
-        let agg = agg.clone();
-        let dtype = stat_dtype.clone();
-        Box::pin(io.compute(move |_| source.bind_zone_stat_sync(&input, &agg, &dtype)))
+        Box::pin(std::future::ready(
+            self.bind_zone_stat_sync(input, agg, stat_dtype),
+        ))
     }
 
     fn bind_zone_stats<'a>(
         &'a self,
         requests: &'a [ZoneStatRequest<'a>],
-        io: &'a mut IoContext<'_>,
+        _io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
-        if requests
-            .iter()
-            .all(|r| Stat::from_aggregate_fn(r.agg).is_some())
-        {
-            return Box::pin(std::future::ready(
-                requests
-                    .iter()
-                    .map(|r| self.bind_zone_stat_sync(r.input, r.agg, r.stat_dtype))
-                    .collect(),
-            ));
-        }
-        let source = self.clone();
-        let slots: Vec<_> = requests
-            .iter()
-            .map(|req| (req.input.clone(), req.agg.clone(), req.stat_dtype.clone()))
-            .collect();
-        Box::pin(io.compute(move |_| {
-            slots
+        Box::pin(std::future::ready(
+            requests
                 .iter()
-                .map(|(input, agg, dtype)| source.bind_zone_stat_sync(input, agg, dtype))
-                .collect()
-        }))
+                .map(|r| self.bind_zone_stat_sync(r.input, r.agg, r.stat_dtype))
+                .collect(),
+        ))
     }
 
     fn resident_aggregates(
@@ -329,12 +306,9 @@ impl ZoneSource for VortexFileZoneSource {
         &'a self,
         req: &'a AggRequest,
         live: &'a ZoneSelection,
-        io: &'a mut IoContext<'_>,
+        _io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
-        let source = self.clone();
-        let req = req.clone();
-        let live = live.clone();
-        Box::pin(io.compute(move |_| Ok(source.partials(&req, &live))))
+        Box::pin(std::future::ready(Ok(self.partials(req, live))))
     }
 }
 
