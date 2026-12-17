@@ -6,6 +6,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 
 use parking_lot::Mutex;
+use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::io::{DeviceId, MemoryPlacement};
@@ -83,6 +84,27 @@ impl HostMemoryAccountant for Reentrant {
         drop(victim);
         assert!(self.used.fetch_sub(bytes, Ordering::AcqRel) >= bytes);
     }
+}
+
+#[test]
+fn escaped_aliases_keep_only_their_own_bytes_after_retirement() {
+    let host = Arc::new(Reentrant::default());
+    let budget = SegmentBudget::new(64 << 20).with_accountant(Arc::clone(&host) as _);
+    let own = |n| {
+        budget
+            .try_reserve_resident_bytes(n)
+            .expect("charge")
+            .attach_host(ByteBuffer::full(0, n))
+            .expect("attach")
+    };
+    let a = own(13);
+    let b = own(17);
+    drop(budget);
+    assert_eq!(host.used.load(Ordering::Acquire), 30);
+    drop(a);
+    assert_eq!(host.used.load(Ordering::Acquire), 17);
+    drop(b);
+    assert_eq!(host.used.load(Ordering::Acquire), 0);
 }
 
 #[test]

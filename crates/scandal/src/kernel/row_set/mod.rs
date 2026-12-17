@@ -35,13 +35,34 @@ pub(crate) enum RowSetRepr {
     #[default]
     Empty,
     Range(Range<u64>),
-    Runs(Arc<[Range<u64>]>),
+    Runs(Runs),
     Bitmap {
         base: u64,
         mask: Mask,
     },
     Roaring(Arc<RoaringTreemap>),
     Indices(Arc<[u64]>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Runs {
+    ranges: Arc<[Range<u64>]>,
+    rows: u64,
+}
+
+impl Runs {
+    fn new(ranges: impl Into<Arc<[Range<u64>]>>) -> Self {
+        let ranges = ranges.into();
+        let rows = ranges.iter().map(|r| r.end - r.start).sum();
+        Self { ranges, rows }
+    }
+}
+
+impl std::ops::Deref for Runs {
+    type Target = [Range<u64>];
+    fn deref(&self) -> &Self::Target {
+        &self.ranges
+    }
 }
 
 impl PartialEq for RowSet {
@@ -167,7 +188,13 @@ impl RowSet {
         if raw.windows(2).all(|w| w[0].end < w[1].start) {
             return Self::from_normalized_runs(raw);
         }
-        raw.sort_unstable_by_key(|r| r.start);
+        // Probes append a null run first even when nulls sort last.
+        if raw[0].start > raw[1].start {
+            raw.rotate_left(1);
+        }
+        if !raw.is_sorted_by_key(|r| r.start) {
+            raw.sort_unstable_by_key(|r| r.start);
+        }
         let mut write = 0usize;
         for read in 1..raw.len() {
             if raw[read].start <= raw[write].end {
@@ -307,7 +334,7 @@ impl RowSet {
         match self {
             Self(RowSetRepr::Empty) => 0,
             Self(RowSetRepr::Range(r)) => r.end.saturating_sub(r.start),
-            Self(RowSetRepr::Runs(runs)) => runs.iter().map(|r| r.end - r.start).sum(),
+            Self(RowSetRepr::Runs(runs)) => runs.rows,
             Self(RowSetRepr::Bitmap { mask, .. }) => {
                 u64::try_from(mask.true_count()).unwrap_or(u64::MAX)
             }
@@ -707,8 +734,7 @@ impl RowSet {
                 Self::intersect_indices_pair(a, b)
             }
             (Self(RowSetRepr::Indices(idx)), x) | (x, Self(RowSetRepr::Indices(idx))) => {
-                let kept: Vec<u64> = idx.iter().copied().filter(|&r| x.contains(r)).collect();
-                Self::from_sorted_unique_indices(kept)
+                x.filter_sorted_points(idx, true)
             }
             (
                 Self(RowSetRepr::Bitmap { base: b1, mask: m1 }),
@@ -747,9 +773,9 @@ impl RowSet {
         match (self, other) {
             (Self(RowSetRepr::Range(a)), Self(RowSetRepr::Range(b))) => {
                 if a.end < b.start {
-                    Self(RowSetRepr::Runs(Arc::from([a.clone(), b.clone()])))
+                    Self(RowSetRepr::Runs(Runs::new([a.clone(), b.clone()])))
                 } else if b.end < a.start {
-                    Self(RowSetRepr::Runs(Arc::from([b.clone(), a.clone()])))
+                    Self(RowSetRepr::Runs(Runs::new([b.clone(), a.clone()])))
                 } else {
                     Self(RowSetRepr::Range(a.start.min(b.start)..a.end.max(b.end)))
                 }
@@ -850,7 +876,7 @@ impl RowSet {
                 } else if b.end >= a.end {
                     Self(RowSetRepr::Range(a.start..b.start))
                 } else {
-                    Self(RowSetRepr::Runs(Arc::from([
+                    Self(RowSetRepr::Runs(Runs::new([
                         a.start..b.start,
                         b.end..a.end,
                     ])))
@@ -865,10 +891,7 @@ impl RowSet {
             (Self(RowSetRepr::Runs(a)), Self(RowSetRepr::Runs(b))) => {
                 Self::from_normalized_runs(Self::difference_runs(a, b))
             }
-            (Self(RowSetRepr::Indices(a)), x) => {
-                let kept: Vec<u64> = a.iter().copied().filter(|&r| !x.contains(r)).collect();
-                Self::from_sorted_unique_indices(kept)
-            }
+            (Self(RowSetRepr::Indices(a)), x) => x.filter_sorted_points(a, false),
             (Self(RowSetRepr::Bitmap { base, mask }), x) => {
                 let len_u64 = u64::try_from(mask.len()).unwrap_or(0);
                 let chunk = *base..base.saturating_add(len_u64);
@@ -999,6 +1022,29 @@ impl RowSet {
         runs
     }
 
+    fn filter_sorted_points(&self, points: &[u64], keep: bool) -> Self {
+        let mut cursor = 0;
+        let kept = points
+            .iter()
+            .copied()
+            .filter(|&row| {
+                let hit = match &self.0 {
+                    RowSetRepr::Runs(runs) => {
+                        cursor += runs[cursor..].partition_point(|r| r.end <= row);
+                        runs.get(cursor).is_some_and(|r| r.start <= row)
+                    }
+                    RowSetRepr::Indices(ids) => {
+                        cursor += ids[cursor..].partition_point(|&id| id < row);
+                        ids.get(cursor) == Some(&row)
+                    }
+                    _ => self.contains(row),
+                };
+                hit == keep
+            })
+            .collect();
+        Self::from_sorted_unique_indices(kept)
+    }
+
     fn is_run_like(&self) -> bool {
         matches!(
             self,
@@ -1010,7 +1056,7 @@ impl RowSet {
         match runs.len() {
             0 => Self(RowSetRepr::Empty),
             1 => Self(RowSetRepr::Range(runs.into_iter().next().unwrap_or(0..0))),
-            _ => Self(RowSetRepr::Runs(Arc::from(runs))),
+            _ => Self(RowSetRepr::Runs(Runs::new(runs))),
         }
     }
 
@@ -1240,26 +1286,26 @@ impl RowSet {
             return None;
         }
         let span = usize::try_from(hi - lo).ok()?;
-        let pad = |base: u64, end: u64, mask: &Mask| -> Option<BitBuffer> {
-            let pre = usize::try_from(base - lo).ok()?;
-            let suf = usize::try_from(hi - end).ok()?;
-            let mut buf = BitBufferMut::with_capacity(span);
-            if pre > 0 {
-                buf.append_n(false, pre);
+        let mut words = BufferMut::<u64>::zeroed(span.div_ceil(64));
+        for (base, mask) in [(b1, m1), (b2, m2)] {
+            let offset = usize::try_from(base - lo).ok()?;
+            let shift = offset % 64;
+            let bits = mask.to_bit_buffer();
+            for (idx, word) in bits
+                .chunks()
+                .iter_padded()
+                .take(bits.len().div_ceil(64))
+                .enumerate()
+            {
+                let pos = offset / 64 + idx;
+                words[pos] |= word << shift;
+                if shift != 0 && pos + 1 < words.len() {
+                    words[pos + 1] |= word >> (64 - shift);
+                }
             }
-            match mask.bit_buffer() {
-                AllOr::All => buf.append_n(true, mask.len()),
-                AllOr::None => buf.append_n(false, mask.len()),
-                AllOr::Some(b) => buf.append_buffer(b),
-            }
-            if suf > 0 {
-                buf.append_n(false, suf);
-            }
-            Some(buf.freeze())
-        };
-        let lhs = pad(b1, e1, m1)?;
-        let rhs = pad(b2, e2, m2)?;
-        Some(Self::bounded_mask(lo, Mask::from_buffer(&lhs | &rhs)))
+        }
+        let bits = BitBuffer::new(words.freeze().into_byte_buffer(), span);
+        Some(Self::bounded_mask(lo, Mask::from_buffer(bits)))
     }
 
     /// A fragmented result alone does not justify expanding the other
@@ -1691,22 +1737,11 @@ impl RowSet {
                 }
                 rb
             }
-            Self(RowSetRepr::Bitmap { base, mask }) => {
+            Self(RowSetRepr::Bitmap { .. }) => {
                 let mut rb = RoaringTreemap::new();
-                match mask.slices() {
-                    AllOr::All => {
-                        let len = u64::try_from(mask.len()).unwrap_or(0);
-                        rb.insert_range(*base..*base + len);
-                    }
-                    AllOr::None => {}
-                    AllOr::Some(slices) => {
-                        for &(s, e) in slices {
-                            let s64 = u64::try_from(s).unwrap_or(0);
-                            let e64 = u64::try_from(e).unwrap_or(0);
-                            rb.insert_range(*base + s64..*base + e64);
-                        }
-                    }
-                }
+                self.visit_runs(|run| {
+                    rb.insert_range(run);
+                });
                 rb
             }
             Self(RowSetRepr::Roaring(rb)) => (**rb).clone(),

@@ -151,6 +151,12 @@ pub trait KvCache: Send + Sync + fmt::Debug + 'static {
     /// Looks up `key`, returning `Ok(Some(bytes))` on hit, `Ok(None)` on miss, or `Err` on backend failure.
     fn get(&self, key: CacheKey) -> BoxFuture<'_, VortexResult<Option<ByteBuffer>>>;
 
+    /// Optional direct table lookup, including a definitive miss. Backends
+    /// needing a flight (even for RAM) leave this pending and implement `get`.
+    fn lookup_resident(&self, _key: CacheKey) -> std::task::Poll<Option<ByteBuffer>> {
+        std::task::Poll::Pending
+    }
+
     /// Stores `value` under `key` with optional `ttl_secs` and backend `priority` hint.
     fn put(
         &self,
@@ -228,6 +234,10 @@ impl MemoryKvCache {
 }
 
 impl KvCache for MemoryKvCache {
+    fn lookup_resident(&self, key: CacheKey) -> std::task::Poll<Option<ByteBuffer>> {
+        std::task::Poll::Ready(self.inner.get(&key))
+    }
+
     fn get(&self, key: CacheKey) -> BoxFuture<'_, VortexResult<Option<ByteBuffer>>> {
         let out = self.inner.get(&key);
         Box::pin(ready(Ok(out)))

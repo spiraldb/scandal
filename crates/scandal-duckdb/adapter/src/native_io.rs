@@ -795,12 +795,13 @@ mod tests {
         }
     }
 
-    struct HoldWake(Barrier);
+    struct HoldWake(Barrier, Waker);
 
     impl Wake for HoldWake {
         fn wake(self: Arc<Self>) {
             self.0.wait();
             self.0.wait();
+            self.1.wake_by_ref();
         }
     }
 
@@ -859,15 +860,15 @@ mod tests {
     #[test]
     fn a_detached_notification_cannot_reschedule_a_retired_park() {
         let queue = WaitQueue::new();
-        let gate = Arc::new(HoldWake(Barrier::new(2)));
-        let _first = queue
-            .waiter()
-            .register_scoped(Waker::from(Arc::clone(&gate)))
-            .unwrap();
         let task = CountingTask(Arc::default());
         let mut state = WorkerWaitState::default();
         let (park, waker) = state.park_waker();
-        let registration = queue.waiter().register_scoped(waker).unwrap();
+        // Hold this callback after detachment, independent of wait queue order.
+        let gate = Arc::new(HoldWake(Barrier::new(2), waker));
+        let registration = queue
+            .waiter()
+            .register_scoped(Waker::from(Arc::clone(&gate)))
+            .unwrap();
         assert!(park.park(&task));
         let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
         let dispatch = scheduler.register_dispatch(Waker::noop().clone()).unwrap();

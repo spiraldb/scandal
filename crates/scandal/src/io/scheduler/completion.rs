@@ -382,22 +382,17 @@ impl IoScheduler {
     pub(in crate::io) fn drop_scope(
         &self,
         scope_id: ScopeId,
-        objects: impl IntoIterator<Item = ObjectId>,
+        objects: impl IntoIterator<Item = (ObjectId, u16)>,
         exact: Option<DemandKey>,
         notifications: &mut PendingNotifications,
     ) {
-        for obj_id in objects {
+        for (obj_id, mut stripes) in objects {
             let Some(shard) = self.shard(obj_id) else {
                 continue;
             };
-            let stripes = match exact {
-                Some((read, _)) => {
-                    let index = shard.sub_shard_for_read(read);
-                    index..index + 1
-                }
-                None => 0..shard.sub_shards.len(),
-            };
-            for index in stripes {
+            while stripes != 0 {
+                let index = stripes.trailing_zeros() as usize;
+                stripes &= stripes - 1;
                 let sub = &shard.sub_shards[index];
                 let mut stripe_demand = self.retained_stripes.edit(
                     &shard,

@@ -218,9 +218,10 @@ pub(super) fn decode_morsel(
         return Ok(DecodedOutput::Empty);
     }
 
-    match snapshot.bindings.program.emit().clone() {
-        Emit::Project(mut proj_expr) => {
+    match snapshot.bindings.program.emit() {
+        Emit::Project(proj_expr) => {
             let mut decoded = decoded;
+            let mut rewritten_proj: Option<BoundExpression> = None;
             if !snapshot.bindings.program.cse_exprs.is_empty()
                 && let Some(sa) = decoded.as_opt::<vortex_array::arrays::Struct>()
             {
@@ -240,12 +241,8 @@ pub(super) fn decode_morsel(
                         replacements.push((cse_idx, cse_name));
                     }
                 }
-                if !extra_fields.is_empty()
-                    && let Ok(names_vec) = Ok::<_, vortex_error::VortexError>(
-                        sa.names().iter().cloned().collect::<Vec<_>>(),
-                    )
-                {
-                    let mut names = names_vec;
+                if !extra_fields.is_empty() {
+                    let mut names: Vec<_> = sa.names().iter().cloned().collect();
                     let mut fields: Vec<_> = sa.iter_unmasked_fields().cloned().collect();
                     names.extend(extra_names);
                     fields.extend(extra_fields);
@@ -278,17 +275,18 @@ pub(super) fn decode_morsel(
                             Ok(Transformed::no(node))
                         }) {
                             decoded = extended_arr;
-                            proj_expr = rewritten.into_inner();
+                            rewritten_proj = Some(rewritten.into_inner());
                         }
                     }
                 }
             }
-            let arr = if is_direct_projection(&proj_expr, decoded.dtype()) {
+            let proj_expr = rewritten_proj.as_ref().unwrap_or(proj_expr);
+            let arr = if is_direct_projection(proj_expr, decoded.dtype()) {
                 decoded
-            } else if expr_contains_row_idx(&proj_expr) {
+            } else if expr_contains_row_idx(proj_expr) {
                 let row_ids_arr = snapshot
                     .row_indices(execution.morsel.physical_row_range().start, &live_rows)?;
-                let rebound = rebind_bound_expr(&proj_expr, decoded.dtype())?;
+                let rebound = rebind_bound_expr(proj_expr, decoded.dtype())?;
                 let applied = if snapshot.bindings.program.has_dict_projection_pushdown() {
                     eval_expr_with_dict_pushdown(
                         &rebound,
@@ -302,12 +300,12 @@ pub(super) fn decode_morsel(
                 };
                 execute_projected_array(applied, exec_ctx)?
             } else if snapshot.bindings.program.has_dict_projection_pushdown() {
-                let rebound = rebind_bound_expr(&proj_expr, decoded.dtype())?;
+                let rebound = rebind_bound_expr(proj_expr, decoded.dtype())?;
                 let applied =
                     eval_expr_with_dict_pushdown(&rebound, &decoded, None, snapshot, exec_ctx)?;
                 execute_projected_array(applied, exec_ctx)?
             } else {
-                let applied = apply_bound_rebound(decoded, &proj_expr)?;
+                let applied = apply_bound_rebound(decoded, proj_expr)?;
                 execute_projected_array(applied, exec_ctx)?
             };
             if snapshot
@@ -325,7 +323,7 @@ pub(super) fn decode_morsel(
             keys,
             measures: aggs,
         } => {
-            let partial = eval_group_by_chunk(&decoded, &keys, &aggs, exec_ctx)?;
+            let partial = eval_group_by_chunk(&decoded, keys, aggs, exec_ctx)?;
             if partial.is_empty() {
                 Ok(DecodedOutput::Empty)
             } else {

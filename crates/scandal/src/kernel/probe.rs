@@ -839,7 +839,6 @@ impl CompressedProbe {
             }
         };
 
-        let mut encoded_matches: Vec<Range<u64>> = Vec::new();
         let mut cursor = valid_range.start;
 
         for &key in keys {
@@ -860,59 +859,13 @@ impl CompressedProbe {
                 let hi = ZoneGallop::partition_point_from(lo, valid_range.end, |idx| {
                     order.float_eq(float_at(idx), key)
                 });
-                encoded_matches.push(lo as u64..hi as u64);
+                base_runs.push(lo as u64..hi as u64);
                 cursor = hi;
             }
         }
 
-        // Also explicitly verify encoded integer range + patch exclusion & ±0.0 patch inclusion:
-        // Note that `float_at` above already excluded false-positive dummy fills at `patch_indices`
-        // AND matched `-0.0` patches when `key == +0.0` (because `float_at` reads `patch_values`
-        // and `order.float_eq(-0.0, +0.0)` is `true`!).
-        // What if a patch value (like `-0.0` mixed among `+0.0`s, or `NaN`s) sits adjacent or at
-        // any valid patched index? Let's also check `patch_indices` directly in O(P log K) when
-        // patches exist, ensuring 0 false negatives even if `+0.0` and `-0.0` interleave!
-        let mut matched =
-            RowSet::from_ranges(base_runs).union(&RowSet::from_ranges(encoded_matches));
-
-        if !chunk.patch_indices.is_empty() {
-            let mut patch_hits = Vec::new();
-            let mut false_dummies = Vec::new();
-            for (&p_idx_u64, &p_val) in chunk.patch_indices.iter().zip(chunk.patch_values.iter()) {
-                let Ok(p_idx) = usize::try_from(p_idx_u64) else {
-                    continue;
-                };
-                if !valid_range.contains(&p_idx) {
-                    continue;
-                }
-                let hit = if p_val.is_nan() && !order.nan_eq {
-                    false
-                } else {
-                    let pos =
-                        keys.partition_point(|&k| order.cmp_f64_order(k, p_val) == Ordering::Less);
-                    pos < keys.len() && order.float_eq(keys[pos], p_val)
-                };
-                if hit {
-                    patch_hits.push(p_idx_u64);
-                } else {
-                    false_dummies.push(p_idx_u64);
-                }
-            }
-            if !false_dummies.is_empty() {
-                matched = matched.difference(
-                    &RowSet::from_indices(false_dummies)
-                        .unwrap_or_else(|_| unreachable!("rows are bounded by the input extent")),
-                );
-            }
-            if !patch_hits.is_empty() {
-                matched = matched.union(
-                    &RowSet::from_indices(patch_hits)
-                        .unwrap_or_else(|_| unreachable!("rows are bounded by the input extent")),
-                );
-            }
-        }
-
-        matched
+        // Both searches compare the logical value, including patched rows.
+        RowSet::from_ranges(base_runs)
     }
 
     /// Fast direct integer-domain ALP probe for unpatched regions + patch fixup (`R10`).
@@ -1155,11 +1108,17 @@ impl CompressedProbe {
             // Order-preserving ascending dictionary (`dict_values` sorted ascending; handles both
             // unique and duplicate dictionary entries via `partition_point` code range `[c_lo..c_hi)`!).
             let mut cursor = valid_range.start;
+            let mut search = 0..dict_values.len();
             for key in keys {
                 if cursor >= valid_range.end {
                     break;
                 }
-                let code_lo_usize = dict_values.partition_point(|v| v < key);
+                let code_lo_usize =
+                    search.start + dict_values[search.clone()].partition_point(|v| v < key);
+                match order.direction {
+                    SortDirection::Ascending => search.start = code_lo_usize,
+                    SortDirection::Descending => search.end = code_lo_usize,
+                }
                 if code_lo_usize < dict_values.len() && &dict_values[code_lo_usize] == key {
                     let code_hi_usize =
                         code_lo_usize + dict_values[code_lo_usize..].partition_point(|v| v == key);
@@ -1318,61 +1277,27 @@ impl CompressedProbe {
         // Dense L1 decode seam: bulk decode into `VarBinViewArray` via a single
         // `fsst::Decompressor::decompress_into` call (matching `vortex-fsst` `FsstDecodePlan`)
         // and compare 16B `BinaryView`s!
-        let total_uncompressed = chunk
-            .uncompressed_lengths
-            .iter()
-            .try_fold(0usize, |acc, &l| acc.checked_add(l as usize))
-            .ok_or_else(|| vortex_error::vortex_err!("FSST uncompressed lengths overflow"))?;
-        let mut out_buf = ByteBufferMut::with_capacity(total_uncompressed + FSST_DECODE_SLACK);
-        let decompressor = chunk.table.decompressor();
-        let mut write_pos = 0usize;
-        let first_offset = chunk.offsets[0] as usize;
-        let last_offset = chunk.offsets[row_count] as usize;
-        let contiguous_valid = first_offset <= last_offset
-            && last_offset <= chunk.compressed_bytes.len()
-            && chunk.nulls.null_count == 0
-            && (last_offset - first_offset).div_ceil(2) <= total_uncompressed
-            && total_uncompressed <= (last_offset - first_offset).saturating_mul(8);
-
-        if contiguous_valid {
-            let codes_slice = &chunk.compressed_bytes[first_offset..last_offset];
-            let written = decompressor.decompress_into(codes_slice, out_buf.spare_capacity_mut());
-            vortex_ensure!(
-                written == total_uncompressed,
-                "FSST bulk decompressed {written} bytes, expected {total_uncompressed}"
-            );
-            write_pos = written;
-        } else {
-            for row in 0..row_count {
-                let u_len = chunk.uncompressed_lengths[row] as usize;
-                if u_len == 0 {
-                    continue;
-                }
-                let c_start = chunk.offsets[row] as usize;
-                let c_end = chunk.offsets[row + 1] as usize;
-                vortex_ensure!(
-                    c_start <= c_end && c_end <= chunk.compressed_bytes.len(),
-                    "FSST row {row} offsets {c_start}..{c_end} out of bounds for {} bytes",
-                    chunk.compressed_bytes.len()
-                );
-                let src = &chunk.compressed_bytes[c_start..c_end];
-                vortex_ensure!(
-                    src.len().div_ceil(2) <= u_len && u_len <= src.len().saturating_mul(8),
-                    "FSST row {row} uncompressed length {u_len} impossible for {} code bytes",
-                    src.len()
-                );
-                // SAFETY: `write_pos + u_len + FSST_DECODE_SLACK <= out_buf.capacity()`, and we slice
-                // only into the uninitialized tail starting at `write_pos`.
-                let dst_spare = &mut out_buf.spare_capacity_mut()
-                    [write_pos..write_pos + u_len + FSST_DECODE_SLACK];
-                let written = decompressor.decompress_into(src, dst_spare);
-                vortex_ensure!(
-                    written == u_len,
-                    "FSST row {row} decompressed {written} bytes, expected {u_len}"
-                );
-                write_pos += written;
-            }
+        // Validate lengths before allocating. Equal aggregate lengths can
+        // still move bytes across string boundaries, changing sort order.
+        let mut total_uncompressed = 0usize;
+        for row in 0..row_count {
+            let _ = Self::checked_fsst_row(chunk, row)?;
+            total_uncompressed = total_uncompressed
+                .checked_add(chunk.uncompressed_lengths[row] as usize)
+                .ok_or_else(|| vortex_error::vortex_err!("FSST length overflow"))?;
         }
+        let capacity = total_uncompressed
+            .checked_add(FSST_DECODE_SLACK)
+            .ok_or_else(|| vortex_error::vortex_err!("FSST allocation overflow"))?;
+        let mut out_buf = ByteBufferMut::with_capacity(capacity);
+        let decompressor = chunk.table.decompressor();
+        let src =
+            &chunk.compressed_bytes[chunk.offsets[0] as usize..chunk.offsets[row_count] as usize];
+        let write_pos = decompressor.decompress_into(src, out_buf.spare_capacity_mut());
+        vortex_ensure!(
+            write_pos == total_uncompressed,
+            "FSST decoded length mismatch"
+        );
         // SAFETY: `decompress_into` initialized the first `write_pos` bytes.
         unsafe { out_buf.set_len(write_pos) };
         let frozen: ByteBuffer = out_buf.freeze();
@@ -1461,29 +1386,39 @@ impl CompressedProbe {
     }
 
     #[inline]
+    fn checked_fsst_row<'a>(chunk: &FsstChunk<'a>, row: usize) -> VortexResult<&'a [u8]> {
+        let start = chunk.offsets[row] as usize;
+        let end = chunk.offsets[row + 1] as usize;
+        let bytes = chunk
+            .compressed_bytes
+            .get(start..end)
+            .ok_or_else(|| vortex_error::vortex_err!("invalid FSST offsets at row {row}"))?;
+        let mut codes = bytes.iter().copied();
+        let mut len = 0u64;
+        while let Some(code) = codes.next() {
+            if code == FSST_ESCAPE_CODE {
+                vortex_ensure!(codes.next().is_some(), "truncated FSST escape at row {row}");
+                len += 1;
+            } else {
+                let width = chunk.table.padded_lengths[usize::from(code)];
+                vortex_ensure!((1..=8).contains(&width), "invalid FSST symbol at row {row}");
+                len += u64::from(width);
+            }
+        }
+        vortex_ensure!(
+            len == u64::from(chunk.uncompressed_lengths[row]),
+            "invalid FSST length at row {row}"
+        );
+        Ok(bytes)
+    }
+
     fn decode_fsst_single<'b>(
         chunk: &FsstChunk<'_>,
         row: usize,
         scratch: &'b mut Vec<u8>,
     ) -> VortexResult<&'b [u8]> {
         let u_len = chunk.uncompressed_lengths[row] as usize;
-        if u_len == 0 {
-            scratch.clear();
-            return Ok(scratch.as_slice());
-        }
-        let c_start = chunk.offsets[row] as usize;
-        let c_end = chunk.offsets[row + 1] as usize;
-        vortex_ensure!(
-            c_start <= c_end && c_end <= chunk.compressed_bytes.len(),
-            "FSST row {row} offsets {c_start}..{c_end} out of bounds for {} bytes",
-            chunk.compressed_bytes.len()
-        );
-        let src = &chunk.compressed_bytes[c_start..c_end];
-        vortex_ensure!(
-            src.len().div_ceil(2) <= u_len && u_len <= src.len().saturating_mul(8),
-            "FSST row {row} uncompressed length {u_len} impossible for {} code bytes",
-            src.len()
-        );
+        let src = Self::checked_fsst_row(chunk, row)?;
         scratch.clear();
         scratch.reserve(u_len + FSST_DECODE_SLACK);
         let written = chunk
@@ -1760,6 +1695,15 @@ mod tests {
         assert!(dense_view.is_some());
         let expected: Vec<u64> = (0..20).map(|i| (i * 12) as u64).collect();
         assert_eq!(dense_rs, RowSet::from_indices(expected).unwrap());
+        // A plausible total byte count cannot validate individual row boundaries.
+        let mut corrupt = uncompressed_lengths.clone();
+        corrupt[0] += 1;
+        corrupt[1] -= 1;
+        let bad = FsstChunk {
+            uncompressed_lengths: &corrupt,
+            ..chunk
+        };
+        assert!(CompressedProbe::probe_fsst_utf8(&bad, &dense_keys, false, order).is_err());
         Ok(())
     }
 }

@@ -11,12 +11,21 @@ use std::any::{Any, TypeId};
 use std::fmt;
 use std::sync::Arc;
 
+use hashbrown::{Equivalent, HashMap};
 use parking_lot::RwLock;
-use rustc_hash::FxHashMap;
+use rustc_hash::FxBuildHasher;
 
 use super::ObjectIdentity;
 
 type SlotKey = (ObjectIdentity, TypeId);
+
+#[derive(Hash)]
+struct Lookup<'a>(&'a ObjectIdentity, TypeId);
+impl Equivalent<SlotKey> for Lookup<'_> {
+    fn equivalent(&self, key: &SlotKey) -> bool {
+        self.1 == key.1 && self.0 == &key.0
+    }
+}
 
 /// Format-agnostic typed `Any + Send + Sync` slot store keyed by [`ObjectIdentity`].
 ///
@@ -24,7 +33,7 @@ type SlotKey = (ObjectIdentity, TypeId);
 /// slots are keyed by `(ObjectIdentity, TypeId::of::<T>())`.
 #[derive(Default)]
 pub struct MetadataCache {
-    slots: RwLock<FxHashMap<SlotKey, Arc<dyn Any + Send + Sync>>>,
+    slots: RwLock<HashMap<SlotKey, Arc<dyn Any + Send + Sync>, FxBuildHasher>>,
 }
 
 impl fmt::Debug for MetadataCache {
@@ -44,7 +53,7 @@ impl MetadataCache {
     /// Looks up a typed metadata slot for `key`.
     #[must_use]
     pub fn get<T: Send + Sync + 'static>(&self, key: &ObjectIdentity) -> Option<Arc<T>> {
-        let slot_key = (key.clone(), TypeId::of::<T>());
+        let slot_key = Lookup(key, TypeId::of::<T>());
         let guard = self.slots.read();
         let entry = guard.get(&slot_key)?;
         Arc::clone(entry).downcast::<T>().ok()
@@ -111,7 +120,7 @@ impl MetadataCache {
 
     /// Removes and returns the typed metadata slot for `key`, if present.
     pub fn remove<T: Send + Sync + 'static>(&self, key: &ObjectIdentity) -> Option<Arc<T>> {
-        let slot_key = (key.clone(), TypeId::of::<T>());
+        let slot_key = Lookup(key, TypeId::of::<T>());
         let prev = self.slots.write().remove(&slot_key)?;
         prev.downcast::<T>().ok()
     }

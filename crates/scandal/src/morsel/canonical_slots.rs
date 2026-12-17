@@ -126,7 +126,7 @@ impl Drop for SlotInitGuard<'_> {
         match pending {
             PendingSlot::Canonical { key, cell } => {
                 let removed = {
-                    let mut guard = self.slots.shards[self.shard_idx].state.write();
+                    let mut guard = self.slots.shards()[self.shard_idx].state.write();
                     if guard.map.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
                         guard.fifo.retain(|k| *k != key);
                         guard.map.remove(&key)
@@ -139,7 +139,7 @@ impl Drop for SlotInitGuard<'_> {
             }
             PendingSlot::Raw { key, cell } => {
                 let removed = {
-                    let mut guard = self.slots.shards[self.shard_idx].state.write();
+                    let mut guard = self.slots.shards()[self.shard_idx].state.write();
                     if guard
                         .raw_map
                         .get(&key)
@@ -156,7 +156,7 @@ impl Drop for SlotInitGuard<'_> {
             }
             PendingSlot::Eval { key, cell } => {
                 let removed = {
-                    let mut guard = self.slots.shards[self.shard_idx].state.write();
+                    let mut guard = self.slots.shards()[self.shard_idx].state.write();
                     if guard
                         .eval_map
                         .get(&key)
@@ -184,24 +184,29 @@ struct CanonicalShard {
 /// Scan-scoped singleflight cache of canonicalized and pushdown-evaluated `Plan::Dict` `values` arrays.
 #[derive(Debug)]
 pub struct CanonicalSlots {
-    shards: Box<[CanonicalShard]>,
+    shards: OnceLock<Box<[CanonicalShard]>>,
     closed: AtomicBool,
 }
 
 impl Default for CanonicalSlots {
     fn default() -> Self {
-        let shards = (0..NUM_SHARDS)
-            .map(|_| CanonicalShard::default())
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
         Self {
-            shards,
+            shards: OnceLock::new(),
             closed: AtomicBool::new(false),
         }
     }
 }
 
 impl CanonicalSlots {
+    fn initialized(&self) -> &[CanonicalShard] {
+        self.shards.get().map_or(&[], AsRef::as_ref)
+    }
+
+    fn shards(&self) -> &[CanonicalShard] {
+        self.shards
+            .get_or_init(|| (0..NUM_SHARDS).map(|_| CanonicalShard::default()).collect())
+    }
+
     /// Creates an empty `CanonicalSlots` cache.
     #[must_use]
     pub fn new() -> Self {
@@ -221,13 +226,16 @@ impl CanonicalSlots {
     /// Returns the number of currently cached canonical dictionary entries.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.shards.iter().map(|s| s.state.read().map.len()).sum()
+        self.initialized()
+            .iter()
+            .map(|s| s.state.read().map.len())
+            .sum()
     }
 
     /// Returns the number of currently cached raw decoded dictionary `values` entries.
     #[must_use]
     pub fn raw_len(&self) -> usize {
-        self.shards
+        self.initialized()
             .iter()
             .map(|s| s.state.read().raw_map.len())
             .sum()
@@ -236,7 +244,7 @@ impl CanonicalSlots {
     /// Returns the number of currently cached pushdown-evaluated dictionary `values` entries.
     #[must_use]
     pub fn eval_len(&self) -> usize {
-        self.shards
+        self.initialized()
             .iter()
             .map(|s| s.state.read().eval_map.len())
             .sum()
@@ -245,7 +253,7 @@ impl CanonicalSlots {
     /// Returns `true` when zero dictionary entries are cached across all tables.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.shards.iter().all(|s| {
+        self.initialized().iter().all(|s| {
             let guard = s.state.read();
             guard.raw_map.is_empty() && guard.map.is_empty() && guard.eval_map.is_empty()
         })
@@ -255,7 +263,9 @@ impl CanonicalSlots {
     #[must_use]
     pub fn get(&self, share_id: ShareId, values: &ArrayRef) -> Option<ArrayRef> {
         let key = (share_id, values.addr());
-        let cell = self.shards[Self::shard_idx(share_id)]
+        let cell = self
+            .initialized()
+            .get(Self::shard_idx(share_id))?
             .state
             .read()
             .map
@@ -278,7 +288,10 @@ impl CanonicalSlots {
     {
         let key = (share_id, values.addr());
         let shard_idx = Self::shard_idx(share_id);
-        let fast = self.shards[shard_idx]
+        let Some(shard) = self.shards().get(shard_idx) else {
+            return canonicalize(values);
+        };
+        let fast = shard
             .state
             .read()
             .map
@@ -290,7 +303,7 @@ impl CanonicalSlots {
             None => {
                 let mut evicted: Vec<Arc<SlotCell>> = Vec::new();
                 let inserted = {
-                    let mut guard = self.shards[shard_idx].state.write();
+                    let mut guard = shard.state.write();
                     if self.is_closed() {
                         drop(guard);
                         return canonicalize(values);
@@ -362,7 +375,10 @@ impl CanonicalSlots {
     {
         let key = (share_id, Arc::as_ptr(values_plan) as usize);
         let shard_idx = Self::shard_idx(share_id);
-        let fast = self.shards[shard_idx]
+        let Some(shard) = self.shards().get(shard_idx) else {
+            return decode();
+        };
+        let fast = shard
             .state
             .read()
             .raw_map
@@ -374,7 +390,7 @@ impl CanonicalSlots {
             None => {
                 let mut evicted: Vec<Arc<RawSlotCell>> = Vec::new();
                 let inserted = {
-                    let mut guard = self.shards[shard_idx].state.write();
+                    let mut guard = shard.state.write();
                     if self.is_closed() {
                         drop(guard);
                         return decode();
@@ -445,7 +461,10 @@ impl CanonicalSlots {
     {
         let key = (values.addr(), expr.clone());
         let shard_idx = Self::eval_shard_idx(values);
-        let fast = self.shards[shard_idx]
+        let Some(shard) = self.shards().get(shard_idx) else {
+            return evaluate(values);
+        };
+        let fast = shard
             .state
             .read()
             .eval_map
@@ -457,7 +476,7 @@ impl CanonicalSlots {
             None => {
                 let mut evicted: Vec<Arc<SlotCell>> = Vec::new();
                 let inserted = {
-                    let mut guard = self.shards[shard_idx].state.write();
+                    let mut guard = shard.state.write();
                     if self.is_closed() {
                         drop(guard);
                         return evaluate(values);
@@ -541,13 +560,16 @@ impl CanonicalSlots {
     // cells can finish without repopulating the cache or holding a shard.
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        // Serialize retirement with first use. If close wins, publish an empty
+        // table. Otherwise clear synchronizes with each writer under its lock.
+        self.shards.get_or_init(Box::default);
         self.clear();
     }
 
     /// Non-blockingly clears all cached entries (e.g., on scan completion or `Scan::cancel`),
     /// dropping all pinned `ArrayRef`s and `Arc<Plan>`s outside the internal `RwLock`.
     pub fn clear(&self) {
-        for shard in &self.shards {
+        for shard in self.initialized() {
             let old = {
                 let mut guard = shard.state.write();
                 mem::take(&mut *guard)
@@ -601,6 +623,19 @@ mod tests {
             drop(canon);
             drop(values);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn retirement_before_first_dictionary_does_not_reopen_the_table() -> VortexResult<()> {
+        let slots = CanonicalSlots::new();
+        slots.close();
+        let values = VarBinViewArray::from_iter_str(["a", "b"]).into_array();
+        let _ = slots.get_or_insert_with(ShareId(1), &values, |v| {
+            Ok::<_, vortex_error::VortexError>(v.clone())
+        })?;
+        assert!(slots.is_empty());
+        assert!(slots.get(ShareId(1), &values).is_none());
         Ok(())
     }
 

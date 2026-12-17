@@ -1,6 +1,7 @@
 //! Optional retention is a two-phase transaction. The snapshot owns no interests.
 //! Grants are provisional until publication rechecks the live demand entries.
 
+use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
@@ -378,16 +379,25 @@ impl Retention {
         } else {
             // Keep the newest previous wave and every slab with sibling
             // owners. Rotate backwards once, preserving lookup order.
+            // A wave can have many owner/read pairs for the same scope.
+            let owners = (slab.owners.len() > 8 && !slabs.is_empty()).then(|| {
+                slab.owners
+                    .iter()
+                    .map(|&(id, _)| id)
+                    .collect::<FxHashSet<_>>()
+            });
             let mut kept_previous = false;
             for _ in 0..slabs.len() {
                 let Some(old) = slabs.pop_back() else {
                     break;
                 };
                 let previous = old.end <= slab.offset
-                    && old
-                        .owners
-                        .iter()
-                        .all(|(owner, _)| slab.owners.iter().any(|(scope, _)| scope == owner));
+                    && old.owners.iter().all(|(owner, _)| {
+                        owners.as_ref().map_or_else(
+                            || slab.owners.iter().any(|(scope, _)| scope == owner),
+                            |set| set.contains(owner),
+                        )
+                    });
                 if previous && kept_previous {
                     released += old.buffer.len();
                     superseded.slab(old);

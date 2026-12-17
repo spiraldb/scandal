@@ -204,11 +204,7 @@ impl ReadOffer {
                                     pool.capacity_bytes().saturating_sub(pool.total_bytes())
                                 }
                                 MemoryPlacement::Host => usize::MAX,
-                                MemoryPlacement::Device(dev) => pool
-                                    .device_capacity_bytes(dev)
-                                    .unwrap_or(usize::MAX)
-                                    .saturating_sub(pool.device_active_bytes(dev))
-                                    .saturating_sub(pool.device_resident_bytes(dev)),
+                                MemoryPlacement::Device(dev) => pool.available_device_bytes(dev),
                             };
                             c.max_span_bytes = c.max_span_bytes.min(free as u64);
                         }

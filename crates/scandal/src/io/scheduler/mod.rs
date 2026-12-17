@@ -493,8 +493,7 @@ impl IoScheduler {
         const HARD_MAX_TAIL_BYTES: u64 = 4 * 1024 * 1024;
 
         let (rtt_ns, bw_bps, coalesce, known_len) = {
-            let reg = self.registry.read();
-            match reg.by_id.get(&object_id) {
+            match self.shard(object_id) {
                 Some(shard) => {
                     let len = file_len
                         .or_else(|| shard.object_len())

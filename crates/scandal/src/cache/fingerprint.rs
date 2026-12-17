@@ -120,18 +120,6 @@ impl PlanCacheIdentity {
 pub struct CanonicalFingerprint;
 
 impl CanonicalFingerprint {
-    /// Returns `true` iff `expr` is 100% static and canonically fingerprintable (contains zero
-    /// `DynamicExpression` / `DynamicComparison` nodes and every `ScalarFnRef` in the tree has a
-    /// deterministic byte encoding).
-    #[must_use]
-    pub fn is_cacheable_expr(expr: &BoundExpression) -> bool {
-        if DynamicExprUpdates::new(expr).is_some() {
-            return false;
-        }
-        let mut h = Hasher::new();
-        hash_bound_expr(&mut h, expr)
-    }
-
     /// Fingerprints a single static filter conjunct against `(plan_id, root_dtype)` into a
     /// [`CacheNamespace::PredicateBitmap`] key, returning `None` if `conjunct` is dynamic or
     /// unserializable.

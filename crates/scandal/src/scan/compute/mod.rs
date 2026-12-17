@@ -11,9 +11,11 @@ mod execute;
 mod issued;
 pub use crate::operator::{ComputeResult, ComputeWork};
 use crate::scan::planner::evaluation::DictionaryInput;
-use crate::scan::planner::evaluation::{BoundFilterInputs, FilterCursor};
+use crate::scan::planner::evaluation::{BoundFilterInputs, ExactFilterPlan, FilterCursor};
+pub(super) mod offers;
 pub(super) use issued::ComputeIssuer;
 pub(crate) use issued::{ScanResult, ScanWork};
+use offers::{Admission, Offers};
 mod decode_cache;
 mod decode_path;
 mod delivery;
@@ -370,6 +372,21 @@ impl ComputeSnapshot {
 }
 
 pub(super) enum MorselOperation {
+    BindFilter {
+        cursor: FilterCursor,
+        eval_rows: RowSet,
+        can_chain: bool,
+    },
+    BindCodes {
+        cursor: FilterCursor,
+        dictionary: DictionaryInput,
+        cached: CachedDictFilter,
+        scope: RowSet,
+    },
+    FilterOffers {
+        admission: Box<Admission>,
+        speculate_lists: bool,
+    },
     FilterStep {
         cursor: FilterCursor,
         binding: BoundFilterInputs,
@@ -437,6 +454,18 @@ pub(super) enum DecodedOutput {
 }
 
 pub(super) enum ComputeOutcome {
+    BoundFilter {
+        execution: MorselExecution,
+        cursor: FilterCursor,
+        buffers: ReadBuffers,
+        exact: Box<ExactFilterPlan>,
+    },
+    FilterOffers {
+        execution: MorselExecution,
+        buffers: ReadBuffers,
+        admission: Box<Admission>,
+        offers: Offers,
+    },
     Cache {
         continuation: cache::KvLookupContinuation,
         output: cache::CacheOutput,

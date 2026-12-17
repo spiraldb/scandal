@@ -15,6 +15,7 @@ struct Estimate {
     generation: u64,
     samples: usize,
     since_timing: usize,
+    last_trial: usize,
     work: f64,
     // These timed observations cover the incoming rows. The overall
     // pass estimate below also includes survivors of earlier predicates.
@@ -64,25 +65,29 @@ impl Estimate {
     }
 }
 
+#[derive(Debug, Default)]
+#[repr(align(128))]
+struct EstimateSlot(Mutex<Estimate>);
+
 /// Shared estimates for one fixed set of predicate slots. Sampling and
 /// scheduling are advisory. Contended samples can be dropped.
 #[derive(Debug)]
 pub struct ConjunctEwmaTable {
-    entries: Box<[Mutex<Estimate>]>,
+    entries: Box<[EstimateSlot]>,
 }
 
 impl ConjunctEwmaTable {
     /// Starts with equal costs and the original predicate order.
     pub fn new(count: usize) -> Self {
         Self {
-            entries: (0..count).map(|_| Mutex::default()).collect(),
+            entries: (0..count).map(|_| EstimateSlot::default()).collect(),
         }
     }
 
     pub(crate) fn wants_sample(&self, idx: usize) -> bool {
         self.entries
             .get(idx)
-            .and_then(Mutex::try_lock)
+            .and_then(|slot| slot.0.try_lock())
             .is_some_and(|e| {
                 e.work == 0.0 || e.samples < 8 || e.since_timing >= SAMPLE_INTERVAL - 1
             })
@@ -101,14 +106,14 @@ impl ConjunctEwmaTable {
         }
         debug_assert!(passed <= rows);
         let work = elapsed_ns.map(|ns| ns.max(1) as f64 / rows as f64);
-        if let Some(mut e) = self.entries.get(idx).and_then(Mutex::try_lock) {
+        if let Some(mut e) = self.entries.get(idx).and_then(|slot| slot.0.try_lock()) {
             e.observe(generation, work, passed as f64 / rows as f64);
         }
     }
 
     /// Replay an observed per-input-row cost and pass rate in parts per million.
     pub fn record(&self, idx: usize, generation: u64, work: u64, pass_ppm: u64) {
-        if let Some(mut e) = self.entries.get(idx).and_then(Mutex::try_lock) {
+        if let Some(mut e) = self.entries.get(idx).and_then(|slot| slot.0.try_lock()) {
             e.observe(
                 generation,
                 Some(work.max(1) as f64),
@@ -119,7 +124,7 @@ impl ConjunctEwmaTable {
 
     pub(crate) fn advance_dyn_gen(&self, idx: usize, generation: u64) {
         if let Some(slot) = self.entries.get(idx) {
-            let mut e = slot.lock();
+            let mut e = slot.0.lock();
             if generation > e.generation {
                 *e = Estimate {
                     generation,
@@ -131,7 +136,7 @@ impl ConjunctEwmaTable {
 
     /// Estimated fraction passing an exact evaluation, in parts per million.
     pub fn selectivity_ppm(&self, idx: usize) -> Option<u64> {
-        let e = self.entries.get(idx)?.try_lock()?;
+        let e = self.entries.get(idx)?.0.try_lock()?;
         #[allow(clippy::cast_possible_truncation, reason = "pass is bounded to [0, 1]")]
         (e.samples > 0).then(|| (e.pass * PPM as f64).round() as u64)
     }
@@ -169,7 +174,7 @@ impl ConjunctEwmaTable {
                 let e = self
                     .entries
                     .get(idx)
-                    .and_then(Mutex::try_lock)
+                    .and_then(|slot| slot.0.try_lock())
                     .map(|e| *e)
                     .unwrap_or_default();
                 if e.work > 0.0 {
@@ -192,7 +197,7 @@ impl ConjunctEwmaTable {
         // A runner-up can otherwise be stuck with an old measurement forever.
         // Offer one trial per interval. Partial proofs can prevent timing
         // even in first place, so an unsuccessful trial must yield the lead.
-        if let Some((pos, _)) = scores
+        if let Some((pos, (idx, _, sample))) = scores
             .iter()
             .enumerate()
             .filter(|(_, (_, _, e))| {
@@ -201,7 +206,13 @@ impl ConjunctEwmaTable {
                     && e.since_timing.is_multiple_of(SAMPLE_INTERVAL)
             })
             .max_by_key(|(_, (_, _, e))| e.since_timing)
+            && pos != 0
+            && let Some(mut current) = self.entries[*idx].0.try_lock()
+            && current.generation == sample.generation
+            && current.samples == sample.samples
+            && current.last_trial != sample.samples
         {
+            current.last_trial = sample.samples;
             scores[..=pos].rotate_right(1);
         }
         scores.into_iter().map(|(idx, ..)| idx).collect()
@@ -210,7 +221,7 @@ impl ConjunctEwmaTable {
     /// We cannot price joins or other work outside the scan. Only back
     /// off when a host-rechecked term repeatedly rejects at most 1 in 1,000 live rows.
     pub(crate) fn should_skip(&self, idx: usize, generation: u64) -> bool {
-        let Some(mut e) = self.entries.get(idx).and_then(Mutex::try_lock) else {
+        let Some(mut e) = self.entries.get(idx).and_then(|slot| slot.0.try_lock()) else {
             return false;
         };
         if e.generation != generation || e.low_yield_streak < 4 {
@@ -288,6 +299,11 @@ mod tests {
         let order = || history.order_by_inputs(2, |i| [2, 1][i]);
         assert_eq!(order().as_slice(), &[0, 1]);
         assert!(history.wants_sample(0));
+        assert_eq!(
+            order().as_slice(),
+            &[1, 0],
+            "another worker already claimed the trial"
+        );
         // A partial proof prevents a full sample, even in first place.
         history.finish(0, 0, None, 100, 100);
         assert_eq!(order().as_slice(), &[1, 0]);

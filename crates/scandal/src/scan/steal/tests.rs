@@ -1,7 +1,13 @@
 use std::sync::Arc;
 use std::task::{Wake, Waker};
 
-use super::{DequeSummary, DequeTotals, MIN_PENDING_BYTES, StealPool, StealableTask, TaskWeight};
+use super::{DequeState, DequeSummary, MIN_PENDING_BYTES, StealPool, StealableTask};
+
+enum TaskWeight {
+    Pending(usize),
+    Unlock(usize),
+    Emit(usize),
+}
 
 fn rescan(weights: &[TaskWeight]) -> DequeSummary {
     let mut summary = DequeSummary::default();
@@ -26,17 +32,33 @@ fn rescan(weights: &[TaskWeight]) -> DequeSummary {
 
 #[test]
 fn mixed_slot_removals_undo_saturation_and_clear_only_the_last_ready_flag() {
-    let mut totals = DequeTotals::default();
+    let mut totals = DequeState::default();
     let mut slots = Vec::new();
     for bytes in [0, 1, 4095, 4096, 4097, usize::MAX, usize::MAX, 73] {
         for make in [TaskWeight::Pending, TaskWeight::Unlock, TaskWeight::Emit] {
-            totals.add(make(bytes));
+            let (queue, estimated_bytes) = match make(bytes) {
+                TaskWeight::Pending(_) => (&mut totals.pending, bytes.max(MIN_PENDING_BYTES)),
+                TaskWeight::Unlock(_) => (&mut totals.unlock, bytes),
+                TaskWeight::Emit(_) => (&mut totals.emit, bytes),
+            };
+            queue.push(StealableTask::BenchDummy { estimated_bytes });
             slots.push(make(bytes));
             assert_eq!(totals.summary(), rescan(&slots));
         }
     }
     while !slots.is_empty() {
-        totals.remove(slots.remove(slots.len() * 3 / 4));
+        let idx = slots.len() * 3 / 4;
+        let removed = slots.remove(idx);
+        let rank = slots[..idx]
+            .iter()
+            .filter(|w| std::mem::discriminant(*w) == std::mem::discriminant(&removed))
+            .count();
+        let queue = match removed {
+            TaskWeight::Pending(_) => &mut totals.pending,
+            TaskWeight::Unlock(_) => &mut totals.unlock,
+            TaskWeight::Emit(_) => &mut totals.emit,
+        };
+        assert!(queue.remove(rank).is_some());
         assert_eq!(totals.summary(), rescan(&slots));
     }
 }

@@ -118,7 +118,16 @@ fn controls_detect_and_reduce_a_single_divergence() {
             c.schedule.tighten = Some(1);
             c.limit = Some(1);
         }
-        let trace = replay::run(&c);
+        let trace = if control == Control::SuppressWake {
+            let trace = replay::after(&c, &replay::until_blocked(&c));
+            assert_eq!(
+                trace.events.last().and_then(|e| e.observed),
+                Some(Observed::Suppressed)
+            );
+            trace
+        } else {
+            replay::run(&c)
+        };
         assert!(trace.failed_as(kind), "{control:?}: {trace:?}");
         let smaller = trace.reduce();
         assert_eq!(smaller.case.rows(), 1);
@@ -139,18 +148,21 @@ fn controls_detect_and_reduce_a_single_divergence() {
 fn registration_after_completion_and_cancellation_before_ack() {
     let mut c = witness();
     c.schedule.late_registration = true;
-    let r = checked(&c);
-    assert!(
-        r.events
-            .iter()
-            .any(|e| e.observed == Some(Observed::AlreadyAwake))
-    );
+    let setup = replay::until_blocked(&c);
+    let r = replay::after(&c, &setup);
+    assert_eq!(r.failure, None);
+    assert!(r.events.windows(2).any(|pair| {
+        pair[0].action == Action::Complete(0) && pair[1].observed == Some(Observed::AlreadyAwake)
+    }));
     c.schedule.late_registration = false;
     c.schedule.handoff = true;
-    let only = checked(&c).interactions();
+    let r = replay::after(&c, &setup);
+    assert_eq!(r.failure, None);
+    let only = r.interactions();
     assert!(only.parked_retirement && only.replaced);
     c.contract = Contract::CancelAfterIssue;
-    let r = checked(&c);
+    let r = replay::after(&c, &setup);
+    assert_eq!(r.failure, None);
     assert!(r.events.iter().any(|e| e.observed == Some(Observed::Late)));
     assert!(r.interactions().cancellation_wake && r.interactions().delivery_after_cancel);
     r.strict().expect("replay cancellation");
@@ -230,13 +242,7 @@ fn materialization_and_coalescing_change_physical_reads() {
 fn the_only_worker_can_leave_across_a_storage_callback() {
     let mut c = witness();
     c.schedule.handoff = true;
-    // Inline planning may yield before the first storage wait.
-    let setup: Vec<_> = checked(&c)
-        .events
-        .into_iter()
-        .take_while(|e| e.observed == Some(Observed::Yield))
-        .map(|e| e.action)
-        .collect();
+    let setup = replay::until_blocked(&c);
     for gap in [
         &[Action::Join(1), Action::Complete(0)][..],
         &[Action::Complete(0), Action::Join(1)],
@@ -248,12 +254,7 @@ fn the_only_worker_can_leave_across_a_storage_callback() {
         ],
     ] {
         let mut script = setup.clone();
-        script.extend([
-            Action::Poll(0),
-            Action::Register(0, 0),
-            Action::Issue(0),
-            Action::Retire(0),
-        ]);
+        script.extend([Action::Register(0, 0), Action::Issue(0), Action::Retire(0)]);
         let gap_start = script.len();
         script.extend_from_slice(gap);
         let record = replay::after(&c, &script);
@@ -281,23 +282,9 @@ fn ordered_output_survives_independent_compute_and_return_order() {
     c.merge = 65536;
     c.schedule.offload = true;
     c.schedule.newest_first = true;
-    // Finish both partitions' dependency jobs before draining storage.
-    // The first two row-bearing jobs can then execute in either order.
-    let planning_jobs = checked(&c)
-        .events
-        .iter()
-        .filter(|e| matches!(e.observed, Some(Observed::Compute { row: None, .. })))
-        .count();
-    let mut script = Vec::new();
-    for ticket in 0..planning_jobs {
-        script.extend([
-            Action::Poll(0),
-            Action::Execute(ticket),
-            Action::Return(ticket),
-        ]);
-    }
-    // The final planning reply still needs a poll to register its reads.
-    script.push(Action::Poll(0));
+    // Binding and offer jobs also have row coordinates. Drain them before
+    // issuing either read so both partitions become runnable together.
+    let mut script = replay::until_blocked(&c);
     let r = replay::after(&c, &script);
     assert_eq!(r.failure, None, "{:?}", r.events);
     let seen = r.interactions();

@@ -12,7 +12,6 @@ mod tests;
 
 mod admission;
 mod application;
-use crate::scan::planner::evaluation::DictionaryInput;
 use crate::scan::planner::evaluation::FilterCursor;
 use application::{AppliedFields, AppliedSubtree, ColumnEvidence};
 mod dependencies;
@@ -23,6 +22,7 @@ mod completion;
 mod evidence;
 mod expand;
 mod filter;
+use crate::scan::compute::offers::{FilterContinuation, MorselContinuation};
 mod kv_cache;
 mod metadata_aggregates;
 mod morsel;
@@ -234,42 +234,6 @@ enum PendingNodeTask {
         carried_bufs: ReadBuffers,
         task: NodeTask<(RowSet, u64)>,
     },
-}
-
-#[derive(Debug)]
-enum MorselContinuation {
-    Filter {
-        binding: Box<filter::BoundFilterInputs>,
-        cursor: FilterCursor,
-    },
-    DictValues {
-        cursor: FilterCursor,
-        dictionary: DictionaryInput,
-    },
-    DictCodes {
-        cursor: FilterCursor,
-        dictionary: DictionaryInput,
-        cached: CachedDictFilter,
-        kv_store_meta: Option<super::compute::ResultCacheCandidate>,
-    },
-    DistinctDictValues {
-        values_plan: Arc<Plan>,
-        key_dtype: DType,
-    },
-    UnnestOffsets {
-        target: super::unnest::UnnestListTarget,
-    },
-    UnnestElemFilter {
-        target: super::unnest::UnnestListTarget,
-        offsets_plan: super::unnest::UnnestOffsetsPlan,
-        rem_offsets: Option<Box<super::unnest::UnnestOffsetsPlan>>,
-        elem_rows: RowSet,
-    },
-    UnnestProject {
-        target: super::unnest::UnnestListTarget,
-        final_plan: super::unnest::UnnestFinalPlan,
-    },
-    Project(ProjectResume),
 }
 
 #[derive(Debug)]
@@ -1534,6 +1498,24 @@ impl ScanWorker {
                 }
                 Ok(None)
             }
+            ComputeOutcome::BoundFilter {
+                execution,
+                cursor,
+                buffers,
+                exact,
+            } => {
+                self.accept_filter(execution, cursor, buffers, *exact)?;
+                Ok(None)
+            }
+            ComputeOutcome::FilterOffers {
+                execution,
+                buffers,
+                admission,
+                offers,
+            } => {
+                self.admit_filter(execution, buffers, *admission, offers)?;
+                Ok(None)
+            }
             ComputeOutcome::ProjectPending {
                 mut execution,
                 dependencies,
@@ -2132,18 +2114,18 @@ impl ScanWorker {
             return self.rerun_invalidated_dynamic_filter(execution, &buffers);
         }
         match resume_point {
-            MorselContinuation::Filter { cursor, binding } => {
+            MorselContinuation::Filter(FilterContinuation::Fields { cursor, binding }) => {
                 self.queue_bound_filter(execution, cursor, buffers, *binding)
             }
-            MorselContinuation::DictValues { cursor, dictionary } => {
+            MorselContinuation::Filter(FilterContinuation::DictValues { cursor, dictionary }) => {
                 self.queue_dict_values_compute(execution, cursor, dictionary, buffers)
             }
-            MorselContinuation::DictCodes {
+            MorselContinuation::Filter(FilterContinuation::DictCodes {
                 cursor,
                 dictionary,
                 cached,
                 kv_store_meta,
-            } => {
+            }) => {
                 let estimated_bytes = buffers.total_bytes();
                 let work = ReadyCompute::new(
                     self.compute_snapshot(),

@@ -243,6 +243,10 @@ struct OrderBufferState<T> {
     total_rows: u64,
     remaining_limit: Option<u64>,
     ready: BTreeMap<u64, OrderedSpan<T>>,
+    // Speculative contiguous coverage, in delivery coordinates. Strict EOF
+    // must still check whether earlier parents have more pages.
+    covered_end: u64,
+    covered_rows: u64,
     buffered_bytes: usize,
     exhausted: bool,
 }
@@ -261,6 +265,7 @@ impl<T> OrderBufferState<T> {
         };
         let take = (*remaining).min(rows);
         *remaining -= take;
+        self.covered_rows = self.covered_rows.saturating_sub(take);
         if *remaining == 0 {
             self.exhausted = true;
             *tail = mem::take(&mut self.ready);
@@ -349,6 +354,8 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                     total_rows,
                     remaining_limit: limit,
                     ready: BTreeMap::new(),
+                    covered_end: 0,
+                    covered_rows: 0,
                     buffered_bytes: 0,
                     exhausted,
                 }),
@@ -638,6 +645,10 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                         }
                         if advance {
                             guard.next_delivery_row = delivery_row_range.end;
+                        } else {
+                            // An unfinished page leaves a hole at the head.
+                            guard.covered_end = guard.next_delivery_row;
+                            guard.covered_rows = 0;
                         }
 
                         if emitted_rows == 0 {
@@ -680,7 +691,11 @@ impl<T: ByteWeighted> OrderBuffer<T> {
 
     pub(crate) fn input_done(&self, terminal: impl Fn(&T) -> bool) -> bool {
         let state = Self::lock_state(&self.inner.state);
-        state.exhausted || Self::limit_covered(&state, terminal).is_some()
+        state.exhausted
+            || (state
+                .remaining_limit
+                .is_some_and(|n| state.covered_rows >= n)
+                && Self::limit_covered(&state, terminal).is_some())
     }
 
     pub(crate) fn notify_progress(&self) {
@@ -717,7 +732,7 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                             break;
                         }
                     }
-                    Self::maybe_tighten_speculative_cutoff(&guard, &inner.limit);
+                    Self::extend_prefix(&mut guard, &inner.limit);
                     // Even below the byte ceiling an advance can unlock
                     // a expansion permit, a page continuation or a segment.
                     true
@@ -730,8 +745,7 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                     guard.queue(span);
                     // Opportunistically compute speculative cutoff when queued batches from
                     // next_delivery_row already satisfy remaining_limit.
-                    Self::maybe_tighten_speculative_cutoff(&guard, &inner.limit);
-                    touches_frontier
+                    Self::extend_prefix(&mut guard, &inner.limit) || touches_frontier
                 }
             }
         };
@@ -741,12 +755,33 @@ impl<T: ByteWeighted> OrderBuffer<T> {
         }
     }
 
-    fn maybe_tighten_speculative_cutoff(state: &OrderBufferState<T>, limit: &RowLimit) {
-        // An unfinished parent can only add rows, so ignoring its tail
-        // gives a safe upper bound on the physical position needed.
-        if let Some(end) = Self::limit_covered(state, |_| true) {
-            limit.tighten_cutoff(end);
+    // Only cross newly connected spans. Once the prefix covers LIMIT, no
+    // later sibling can tighten it until the head changes.
+    fn extend_prefix(state: &mut OrderBufferState<T>, limit: &RowLimit) -> bool {
+        let Some(remaining) = state.remaining_limit else {
+            return false;
+        };
+        if state.covered_rows >= remaining {
+            return false;
         }
+        state.covered_end = state.covered_end.max(state.next_delivery_row);
+        // A new empty range can have coalesced with the previous last gap.
+        if let Some((_, OrderedSpan::Empty(gap))) =
+            state.ready.range(..state.covered_end).next_back()
+        {
+            state.covered_end = state.covered_end.max(gap.end);
+        }
+        while let Some(span) = state.ready.get(&state.covered_end) {
+            state.covered_end = span.delivery_row_range().end;
+            if let OrderedSpan::Batch { emitted_rows, .. } = span {
+                state.covered_rows = state.covered_rows.saturating_add(*emitted_rows);
+                if state.covered_rows >= remaining {
+                    limit.tighten_cutoff(state.covered_end);
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     // Strict input closure requires a contiguous deliverable prefix.
@@ -947,6 +982,22 @@ mod tests {
     use vortex_array::arrays::PrimitiveArray;
 
     use super::{OrderBuffer, OrderedStep};
+
+    #[test]
+    fn closing_a_limit_gap_behind_the_head_wakes_progress() {
+        let buf = OrderBuffer::new(60, Some(3));
+        buf.guard(0..10).emit(1, "a");
+        buf.guard(40..50).emit(2, "b");
+        buf.guard(10..20).emit_empty();
+        buf.guard(30..40).emit_empty();
+        let waiter = buf.progress_waiter();
+        assert!(!buf.input_done(|_| true));
+        buf.guard(20..30).emit_empty();
+        assert!(waiter.has_advanced());
+        assert_eq!(buf.row_limit().delivery_cutoff_row_hint(), 50);
+        assert!(buf.input_done(|_| true));
+        assert!(!buf.input_done(|_| false));
+    }
 
     #[test]
     fn paged_waiters_rearm_after_each_empty_advance() {

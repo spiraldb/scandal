@@ -274,14 +274,16 @@ impl<P: CachePolicy> SecondHitPolicy<P> {
         let (w0, m0) = (b0 / 64, 1u64 << (b0 % 64));
         let (w1, m1) = (b1 / 64, 1u64 << (b1 % 64));
 
-        let prev0 = self.words[w0].fetch_or(m0, Ordering::Relaxed);
-        let was_set0 = (prev0 & m0) != 0;
-
+        let test_and_set = |index: usize, mask: u64| {
+            let word = &self.words[index];
+            word.load(Ordering::Relaxed) & mask != 0
+                || word.fetch_or(mask, Ordering::Relaxed) & mask != 0
+        };
+        let was_set0 = test_and_set(w0, m0);
         let was_set1 = if b0 == b1 {
             was_set0
         } else {
-            let prev1 = self.words[w1].fetch_or(m1, Ordering::Relaxed);
-            (prev1 & m1) != 0
+            test_and_set(w1, m1)
         };
 
         if was_set0 && was_set1 {

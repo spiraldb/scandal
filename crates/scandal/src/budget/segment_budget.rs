@@ -156,6 +156,17 @@ struct SegmentPools {
     queue: WaitQueue,
 }
 
+impl Drop for SegmentPools {
+    fn drop(&mut self) {
+        if let Some(host) = &self.host.accountant {
+            // Escaped byte buffers retain their actual charges, but no
+            // scheduler can ever use the pool's rounded spare again.
+            let _callbacks = CallbackPanicGuard::enter();
+            self.host.pool.retire(host.as_ref());
+        }
+    }
+}
+
 impl SegmentPools {
     fn release(&self, bytes: usize, placement: MemoryPlacement, is_resident: bool) {
         if bytes == 0 {
@@ -309,8 +320,11 @@ impl SegmentBudget {
         }
     }
 
-    /// Attaches an external [`HostMemoryAccountant`] (e.g. DataFusion's `MemoryPool` adapter) and
-    /// enables Reserve-Before-Dispatch for Host physical I/O in `IoScheduler`.
+    /// Bind a host accounting domain before registration. Reusing the same
+    /// accountant preserves all live state. Changing it creates a new host
+    /// domain, sharing device grants and their wake queue only. Live host
+    /// grants, cache reclamation and progress remain with the original
+    /// domain, since transferring them would charge the wrong accountant.
     #[must_use]
     pub fn with_accountant(self, accountant: Arc<dyn HostMemoryAccountant>) -> Self {
         if self
@@ -451,6 +465,22 @@ impl SegmentBudget {
             .get(&device_id)
             .filter(|device| device.configured)
             .map(|device| device.pool.capacity_bytes())
+    }
+
+    /// Sample the ceiling and usage under one device registry guard.
+    pub(crate) fn available_device_bytes(&self, device_id: DeviceId) -> usize {
+        self.pools
+            .device_pools
+            .read()
+            .get(&device_id)
+            .map_or(usize::MAX, |device| {
+                let capacity = if device.configured {
+                    device.pool.capacity_bytes()
+                } else {
+                    usize::MAX
+                };
+                capacity.saturating_sub(device.pool.total_bytes())
+            })
     }
 
     /// Device VRAM bytes currently in use (`active_bytes`) on `device_id`.

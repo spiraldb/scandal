@@ -316,8 +316,6 @@ fn canonical_fingerprinting_commutativity_types_versions_and_dynamic_rejection()
     )
     .bind(&root_dt)?;
 
-    assert!(!CanonicalFingerprint::is_cacheable_expr(&dyn_expr));
-    assert!(!CanonicalFingerprint::is_cacheable_expr(&dyn_cmp));
     assert!(CanonicalFingerprint::conjunct_key(&plan_v1, &dyn_expr, &root_dt).is_none());
     assert!(CanonicalFingerprint::conjunct_key(&plan_v1, &dyn_cmp, &root_dt).is_none());
     let filtered = ScanRequest::new(Some(bound::and(pred_a, dyn_expr)), emit_proj);

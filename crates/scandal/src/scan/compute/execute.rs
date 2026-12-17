@@ -3,6 +3,7 @@ use super::{
     MorselTask, ReadyCompute,
 };
 use crate::plan::ReadBuffers;
+use crate::scan::planner::evaluation::ExactFilterPlan;
 use vortex_array::ExecutionCtx;
 use vortex_error::VortexResult;
 mod bound;
@@ -76,6 +77,70 @@ impl ReadyCompute {
         };
         let storage_bytes_read = turn.execution.storage_bytes_read;
         let outcome = match operation {
+            MorselOperation::BindFilter {
+                cursor,
+                eval_rows,
+                can_chain,
+            } => {
+                let exact = ExactFilterPlan::bind(
+                    &turn.snapshot,
+                    &turn.execution,
+                    cursor.current(),
+                    &turn.execution.morsel.live_rows,
+                    eval_rows,
+                )?;
+                match exact {
+                    ExactFilterPlan::Fields(binding, requests)
+                        if can_chain && !binding.lists && requests.is_empty() =>
+                    {
+                        turn.filter_step(cursor, binding, None, exec_ctx)?
+                    }
+                    other => ComputeOutcome::BoundFilter {
+                        execution: turn.execution,
+                        cursor,
+                        buffers: turn.buffers,
+                        exact: Box::new(other),
+                    },
+                }
+            }
+            MorselOperation::BindCodes {
+                cursor,
+                dictionary,
+                cached,
+                scope,
+            } => {
+                let mut reads = Vec::new();
+                turn.execution.collect_dictionary_codes(
+                    &turn.snapshot.bindings.program,
+                    &dictionary.codes_plan,
+                    &dictionary.ancestor_validities,
+                    &scope,
+                    &mut reads,
+                )?;
+                ComputeOutcome::BoundFilter {
+                    execution: turn.execution,
+                    cursor,
+                    buffers: turn.buffers,
+                    exact: Box::new(ExactFilterPlan::Codes {
+                        dictionary,
+                        cached,
+                        scope,
+                        reads,
+                    }),
+                }
+            }
+            MorselOperation::FilterOffers {
+                admission,
+                speculate_lists,
+            } => {
+                let offers = admission.collect(&turn.execution, &turn.snapshot, speculate_lists);
+                ComputeOutcome::FilterOffers {
+                    execution: turn.execution,
+                    buffers: turn.buffers,
+                    admission,
+                    offers,
+                }
+            }
             MorselOperation::FilterStep {
                 cursor,
                 binding,
