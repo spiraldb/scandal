@@ -8,6 +8,7 @@ use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::expr::BoundExpression;
 use vortex_array::kernel::SupportsFn;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
+use vortex_array::scalar::ScalarValue;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::{Arity, ChildName, ExecutionArgs, ScalarFnId, ScalarFnVTable};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_integer_ptype};
@@ -54,12 +55,15 @@ impl StatsRewriteRule for Membership {
         if !ptype.is_int() {
             return Ok(None);
         }
-        let Some(elements) = list
+        let Some(list) = list
             .as_opt::<Literal>()
             .or_else(|| list.as_opt::<PreparedSet>().map(PreparedSetData::list))
             .and_then(|list| list.as_list_opt())
-            .and_then(|list| list.elements())
+            .filter(|list| list.element_dtype().eq_ignore_nullability(needle.dtype()))
         else {
+            return Ok(None);
+        };
+        let Some(elements) = list.element_values() else {
             return Ok(None);
         };
         // Vortex's MAX_LIST_ELEMENT_FALSIFICATIONS (vortex-functions/src/pruning)
@@ -73,17 +77,15 @@ impl StatsRewriteRule for Membership {
 
         // Widen all integer widths losslessly, including the full u64 domain.
         let mut keys = Vec::with_capacity(elements.len());
-        match_each_integer_ptype!(*ptype, |T| {
-            for element in elements.iter() {
-                if !element.dtype().eq_ignore_nullability(needle.dtype()) {
-                    return Ok(None);
-                }
-                let Some(Some(value)) = element.as_primitive().as_opt::<T>() else {
-                    return Ok(None);
-                };
-                keys.push(i128::from(value));
-            }
-        });
+        for element in elements {
+            let Some(ScalarValue::Primitive(value)) = element else {
+                return Ok(None);
+            };
+            let Some(key) = value.as_i128() else {
+                return Ok(None);
+            };
+            keys.push(key);
+        }
         keys.sort_unstable();
         keys.dedup();
         let options = IntegerSet {
@@ -102,7 +104,7 @@ struct IntegerSet {
 
 impl Display for IntegerSet {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}{:?}", self.ptype, self.keys)
+        write!(f, "{} {:?} keys", self.keys.len(), self.ptype)
     }
 }
 

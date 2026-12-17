@@ -132,7 +132,7 @@ fn has_pruning_bitmap(expr: &dyn PhysicalExpr) -> bool {
 }
 
 #[tokio::test]
-async fn sparse_hash_lookup_prunes_interior_row_groups() -> Result<(), Box<dyn Error>> {
+async fn sparse_hash_lookup_prunes_interior_zones() -> Result<(), Box<dyn Error>> {
     const GROUP_ROWS: usize = 1024;
     const GROUPS: usize = 32;
     let mut config = SessionConfig::new().with_target_partitions(1);

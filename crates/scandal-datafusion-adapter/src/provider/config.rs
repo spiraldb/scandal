@@ -15,7 +15,6 @@ use vortex::VortexSessionDefault;
 use vortex_session::VortexSession;
 
 use super::ScandalStorage;
-use crate::expr::hash_lookup;
 use crate::runtime::DataFusionMemoryAccountant;
 
 /// Default array, expression, extension and statistics registries.
@@ -27,7 +26,6 @@ pub fn default_scandal_session() -> VortexSession {
     vortex_parquet_variant::initialize(&session);
     vortex_uuid::initialize(&session);
     EvidenceEvaluator::register_rules(&session);
-    hash_lookup::register(&session);
     session
 }
 
@@ -223,12 +221,9 @@ impl ScandalTableConfig {
     /// The session files decode with: [`Self::vortex_session`], or [`default_scandal_session`].
     #[must_use]
     pub fn session(&self) -> VortexSession {
-        if let Some(session) = &self.vortex_session {
-            hash_lookup::register(session);
-            session.clone()
-        } else {
-            default_scandal_session()
-        }
+        self.vortex_session
+            .clone()
+            .unwrap_or_else(default_scandal_session)
     }
 
     /// Effective `CoalesceConfig` for `storage`.

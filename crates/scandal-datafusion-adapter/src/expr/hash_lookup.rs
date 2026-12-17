@@ -26,8 +26,8 @@ use vortex_session::{SessionExt, SessionVar, VortexSession};
 
 use super::{DataFusionExprFn, PhysicalColumn, expr_any};
 
-#[derive(Clone, Debug, Default)]
-struct Registration(Arc<Once>);
+#[derive(Debug, Default)]
+struct Registration(Once);
 
 impl SessionVar for Registration {
     fn as_any(&self) -> &dyn Any {
@@ -39,7 +39,7 @@ impl SessionVar for Registration {
     }
 }
 
-pub(crate) fn register(session: &VortexSession) {
+pub(super) fn register(session: &VortexSession) {
     let Some(stats) = session.get_opt::<StatsSession>() else {
         return;
     };

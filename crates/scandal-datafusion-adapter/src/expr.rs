@@ -1,7 +1,7 @@
 //! DataFusion 56 logical `Expr`, physical `PhysicalExpr`, and runtime `DynamicFilterPhysicalExpr`
 //! translation into Vortex expressions and dynamic expression sources.
 
-pub(crate) mod hash_lookup;
+mod hash_lookup;
 
 use std::any::Any;
 use std::fmt;
@@ -1358,7 +1358,9 @@ impl DynamicExpressionSource for ScandalDynamicFilterSource {
             }
             // Preserve join-filter provenance before the generic converter
             // wraps this as an ordinary required DataFusion expression.
-            if expr_any(conj).is::<HashTableLookupExpr>()
+            if expr_any(conj)
+                .downcast_ref::<HashTableLookupExpr>()
+                .is_some_and(|lookup| lookup.pruning_bitmap().is_some())
                 && let Some(predicate) = self.opaque_predicate(conj)
             {
                 parts.push(predicate);
@@ -1448,6 +1450,7 @@ pub(crate) fn convert_dynamic_filter_to_vortex(
     projected_schema: &SchemaRef,
     session: &VortexSession,
 ) -> Option<PushedPredicate> {
+    hash_lookup::register(session);
     // Split only the stable physical tree. A live source can replace
     // its snapshot, so its declared inputs must survive every update.
     let projection = Arc::<[usize]>::from(projection);
