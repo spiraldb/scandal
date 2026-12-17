@@ -13,14 +13,13 @@ use crate::duckdb::SelectionVector;
 use crate::duckdb::VectorRef;
 use crate::exporter::ColumnExporter;
 use crate::exporter::ConversionCache;
-use crate::exporter::cached_values_dict;
 
 /// Zero-copy exporter for a lazily-selected subset of rows over an underlying [`ArrayRef`].
 ///
 /// Instead of copying filtered rows into dense buffers, this exports the underlying values into a
 /// shared [`ReusableDict`] and emits DuckDB dictionary vectors backed by a [`SelectionVector`].
 pub struct SelectionExporter {
-    values_dict: ReusableDict,
+    values_dict: Arc<ReusableDict>,
     selected_indices: Arc<[u32]>,
 }
 
@@ -42,7 +41,7 @@ pub fn new_selection_exporter(
         "Selection index out of bounds for values array of len {}",
         values.len()
     );
-    let values_dict = cached_values_dict(values, cache, ctx)?;
+    let values_dict = cache.dictionary(values, ctx, false)?;
     Ok(Box::new(SelectionExporter {
         values_dict,
         selected_indices,
