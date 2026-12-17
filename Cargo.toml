@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/scandal-lance-file",
+    "crates/scandal-lance-table",
     "crates/scandal",
     "crates/scandal-tokio",
     "crates/scandal-vortex",
@@ -60,13 +61,16 @@ datafusion-datasource = { version = "56.0.0", default-features = false }
 datafusion-functions = "56.0.0"
 datafusion-physical-expr-common = "56.0.0"
 
-# Lance 14 uses Arrow 58.
+# Lance 14 uses Arrow 58 and DataFusion 54.
+lance = { version = "=14.0.3", default-features = false }
 lance-core = "=14.0.3"
 lance-encoding = "=14.0.3"
 lance-file = "=14.0.3"
 lance-io = { version = "=14.0.3", default-features = false }
+lance-table = "=14.0.3"
 arrow58 = { package = "arrow", version = "58.0", features = ["ffi"] }
 arrow = { version = "60.2", features = ["ffi"] }
+arrow-ipc = "60.2"
 prost = "0.14.1"
 
 # Storage & Async
@@ -98,6 +102,8 @@ divan = "0.1.21"
 tempfile = "3"
 
 # Internal
+scandal-lance-file = { path = "crates/scandal-lance-file" }
+scandal-lance-table = { path = "crates/scandal-lance-table" }
 scandal = { path = "crates/scandal", default-features = false }
 scandal-tokio = { path = "crates/scandal-tokio" }
 scandal-vortex = { path = "crates/scandal-vortex", default-features = false }
