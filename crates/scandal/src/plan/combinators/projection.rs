@@ -88,6 +88,7 @@ impl SchemaProjection {
             &self.physical,
             self.mappings.as_deref().unwrap_or_default(),
             demand.field_masks(),
+            true,
         );
         let predicates = demand
             .row_predicates()
