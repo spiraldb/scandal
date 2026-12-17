@@ -154,6 +154,14 @@ pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
     /// even when a hint names the same target and placement as a fetch.
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>);
 
+    /// Append all inputs for a scan predicate, including any needed by
+    /// [`Self::eval_filter`]. A leaf may match the shape of earlier scan
+    /// reads when no part is buffered. Unlike a projection, the predicate
+    /// must be evaluable after this single round of fetches.
+    fn filter_reads(&self, rows: &RowSet, _buffers: &ReadBuffers, out: &mut Vec<IoRequest>) {
+        self.reads(rows, out);
+    }
+
     /// Discover row-dependent projection inputs on the compute executor.
     /// Return [`ProjectionReads::Revisit`] only when a missing fetch must
     /// complete before further dependencies can be determined. Hints are

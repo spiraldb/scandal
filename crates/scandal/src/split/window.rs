@@ -267,6 +267,13 @@ impl LeafNode for WindowedLeaf {
         }
     }
 
+    fn filter_reads(&self, rows: &RowSet, buffers: &ReadBuffers, out: &mut Vec<IoRequest>) {
+        let shifted = self.shift_rows(rows);
+        if !shifted.is_empty() {
+            self.leaf.filter_reads(&shifted, buffers, out);
+        }
+    }
+
     fn projection_reads(
         &self,
         rows: &RowSet,

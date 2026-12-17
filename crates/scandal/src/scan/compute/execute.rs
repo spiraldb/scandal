@@ -85,6 +85,7 @@ impl ReadyCompute {
                 let exact = ExactFilterPlan::bind(
                     &turn.snapshot,
                     &turn.execution,
+                    &turn.buffers,
                     cursor.current(),
                     &turn.execution.morsel.live_rows,
                     eval_rows,

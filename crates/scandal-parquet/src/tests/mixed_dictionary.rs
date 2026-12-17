@@ -56,7 +56,7 @@ fn mixed_dictionary_file() -> VortexResult<(Bytes, Arc<ParquetMetaData>, Vec<i64
 }
 
 #[test]
-fn sparse_projection_covering_every_page_combines_only_an_uncached_prefix() -> VortexResult<()> {
+fn sparse_filter_and_projection_reads_respect_cached_ranges() -> VortexResult<()> {
     let (bytes, meta, _) = mixed_dictionary_file()?;
     let chunk = meta.row_group(0).column(1);
     let pages = meta
@@ -91,6 +91,9 @@ fn sparse_projection_covering_every_page_combines_only_an_uncached_prefix() -> V
         ProjectionReads::Complete
     );
     assert_eq!(projected, full);
+    let mut filtered = Vec::new();
+    leaf.filter_reads(&sparse, &ReadBuffers::empty(), &mut filtered);
+    assert_eq!(filtered, full);
 
     let mut split = Vec::new();
     leaf.reads(&sparse, &mut split);
@@ -113,6 +116,31 @@ fn sparse_projection_covering_every_page_combines_only_an_uncached_prefix() -> V
         ProjectionReads::Complete
     );
     assert_eq!(projected, split);
+    filtered.clear();
+    leaf.filter_reads(&sparse, &resident, &mut filtered);
+    assert_eq!(filtered, split);
+
+    let offset = usize::try_from(end).map_err(|e| vortex_err!("{e}"))?;
+    let data = bytes.slice(offset..offset + split[1].target.read.len());
+    let resident = ReadBuffers::from_entries(vec![(
+        split[1].target,
+        BufferHandle::new_host(ByteBuffer::from(data)),
+    )]);
+    filtered.clear();
+    leaf.filter_reads(&sparse, &resident, &mut filtered);
+    assert_eq!(filtered, split);
+
+    // Filters need the dictionary up front even when projection can defer it.
+    let gapped = RowSet::from_indices(vec![EARLY as u64, LATE as u64])?;
+    projected.clear();
+    assert_eq!(
+        leaf.projection_reads(&gapped, &ReadBuffers::empty(), &mut projected),
+        ProjectionReads::Revisit
+    );
+    filtered.clear();
+    leaf.filter_reads(&gapped, &ReadBuffers::empty(), &mut filtered);
+    assert_eq!(filtered[0], split[0]);
+    assert_eq!(filtered[1..], projected);
     Ok(())
 }
 

@@ -3,7 +3,8 @@
 use super::DictionaryInput;
 use crate::compile::ScanProgram;
 use crate::plan::{
-    AsyncLeafNode, Field, FieldMask, FieldMaskExt, FieldOrdinal, IoRequest, LeafNode, Plan, RowSet,
+    AsyncLeafNode, Field, FieldMask, FieldMaskExt, FieldOrdinal, IoRequest, LeafNode, Plan,
+    ReadBuffers, RowSet,
 };
 use crate::scan::compute::{
     CachedDictFilter, ComputeSnapshot, DecodeInputCollector, DictValuesKey, MorselExecution,
@@ -14,15 +15,19 @@ use std::sync::Arc;
 use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
 
-#[derive(Default)]
-struct FilterReads {
+struct FilterReads<'a> {
+    buffers: &'a ReadBuffers,
     reads: Vec<IoRequest>,
     lists: bool,
 }
 
-impl DecodeInputCollector for FilterReads {
-    fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, _: &PlanPath) {
-        leaf.collect_fetches(rows, &mut self.reads);
+impl DecodeInputCollector for FilterReads<'_> {
+    fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, path: &PlanPath) {
+        if leaf.has_fixed_inputs() || path.in_list_metadata() {
+            leaf.reads(rows, &mut self.reads);
+        } else {
+            leaf.filter_reads(rows, self.buffers, &mut self.reads);
+        }
     }
     fn unresolved_list(&mut self) {
         self.lists = true;
@@ -106,6 +111,7 @@ impl ExactFilterPlan {
     pub(in crate::scan) fn bind(
         snapshot: &ComputeSnapshot,
         execution: &MorselExecution,
+        buffers: &ReadBuffers,
         c_idx: usize,
         active_rows: &RowSet,
         eval_rows: RowSet,
@@ -206,7 +212,11 @@ impl ExactFilterPlan {
             );
         let full_rows = use_full_span.then(|| RowSet::from_range(0..morsel_rows));
         let mut fields = Vec::with_capacity(filter_fields.len());
-        let mut reqs = FilterReads::default();
+        let mut reqs = FilterReads {
+            buffers,
+            reads: Vec::new(),
+            lists: false,
+        };
         for (id, plan, masks) in filter_fields {
             let payload = masks.iter().any(FieldMask::matches_all)
                 && decode_cols.contains_field(id, execution.morsel.plan.dtype());
@@ -284,6 +294,7 @@ impl ExactFilterPlan {
             )?;
         }
 
+        reqs.reads.retain(|req| req.intent.delivers_completion());
         let filter_req_bytes: u64 = reqs
             .reads
             .iter()

@@ -432,6 +432,10 @@ impl LeafNode for CastLeaf {
         self.input.reads(rows, out);
     }
 
+    fn filter_reads(&self, rows: &RowSet, buffers: &ReadBuffers, out: &mut Vec<IoRequest>) {
+        self.input.filter_reads(rows, buffers, out);
+    }
+
     fn projection_reads(
         &self,
         rows: &RowSet,

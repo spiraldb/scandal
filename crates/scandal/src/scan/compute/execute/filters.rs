@@ -381,6 +381,7 @@ fn run_sync_filter_loop(
         let Ok(binding) = ExactFilterPlan::bind(
             snapshot,
             execution,
+            buffers,
             next_c,
             active_rows,
             next_eval_rows.into_owned(),
