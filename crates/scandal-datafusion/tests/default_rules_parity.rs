@@ -497,6 +497,10 @@ async fn default_rules_aggregate_distinct_groupby_topk_parity_vortex_parquet_mix
             false,
         ),
         (
+            "SELECT bucket < 3 AS flag, COUNT(*), SUM(val) FROM __TBL__ GROUP BY bucket < 3",
+            false,
+        ),
+        (
             "SELECT id, ts, region, val FROM __TBL__ ORDER BY ts DESC, id DESC LIMIT 10",
             true,
         ),

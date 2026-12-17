@@ -24,6 +24,7 @@ use crate::scan::{Scan, ScanOrder, ScanWorkerProgress};
 
 use super::*;
 
+mod boolean;
 mod delivery;
 
 /// Merge through the same typed partial contract used by downstream consumers.
