@@ -11,8 +11,7 @@ use super::key::MergeKey;
 use super::overlap::Overlap;
 use super::plan_io::MergePlanIo;
 use super::projection::MergeProjection;
-use crate::kernel::key_span::Endpoint;
-use crate::kernel::{LoserTree, SortOrder};
+use crate::kernel::SortOrder;
 use crate::operator::ordered::ZoneKeySpans;
 use crate::plan::IoRequest;
 use crate::plan::ordered::OrderedWindow;
@@ -21,7 +20,7 @@ use crate::plan::ordered::OrderedWindow;
 pub(super) struct WindowPlanner<K> {
     runs: Vec<MergeRunCursor<K>>,
     initial: Vec<(usize, ZoneKeySpans<K>)>,
-    heads: Option<LoserTree<Endpoint<K>>>,
+    heads: Option<ZoneClusterPlanner<K>>,
     exhausted: bool,
     order: SortOrder,
 }
@@ -80,28 +79,23 @@ impl<K: MergeKey> WindowPlanner<K> {
         let mut overlap = if let Some(active) = active {
             active
         } else {
+            let heads = self
+                .heads
+                .get_or_insert_with(|| ZoneClusterPlanner::new(&self.runs, self.order));
             // A passthrough reference exposes the original source schema.
             if projection.full
                 && projection.uniform
-                && let Some((source_idx, _, source_row_range)) =
-                    ZoneClusterPlanner::try_pop_passthrough(
-                        &mut self.runs,
-                        &mut self.heads,
-                        self.order,
-                    )
+                && let Some((source_idx, source_row_range)) =
+                    heads.try_pop_passthrough(&mut self.runs)
             {
-                self.exhausted = self.heads.as_ref().is_some_and(LoserTree::is_exhausted);
+                self.exhausted = heads.exhausted();
                 return Ok(Window::Passthrough {
                     source_idx,
                     source_row_range,
                 });
             }
-            let ranges =
-                ZoneClusterPlanner::pop_connected_overlap_cluster(&mut self.runs, self.order);
-            self.exhausted = self
-                .runs
-                .iter()
-                .all(|run| run.zone_cursor == run.zones.len());
+            let ranges = heads.pop_connected_overlap_cluster(&mut self.runs);
+            self.exhausted = heads.exhausted();
             Overlap::new(ranges)
         };
 

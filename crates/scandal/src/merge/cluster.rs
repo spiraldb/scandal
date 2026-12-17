@@ -1,5 +1,6 @@
 //! Zone-cluster partitioning and disjoint `PassthroughZone` detection across $K$ sorted runs.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -27,28 +28,36 @@ impl<K: MergeKey> MergeRunCursor<K> {
     }
 }
 
-/// Zone-level passthrough check and transitive overlapping-cluster builder across `MergeRunCursor<K>`s.
-pub(crate) struct ZoneClusterPlanner;
+/// One tournament follows the run cursors through both passthrough and
+/// overlapping windows. A failed passthrough proof leaves all heads intact.
+#[derive(Debug)]
+pub(super) struct ZoneClusterPlanner<K> {
+    heads: LoserTree<Endpoint<K>>,
+    order: SortOrder,
+}
 
-impl ZoneClusterPlanner {
-    /// Checks whether the winning front zone across `runs` is strictly disjoint from all other
-    /// live runs (`has_nulls == false`) via [`LoserTree::runner_up_key`].
-    pub(crate) fn try_pop_passthrough<K: MergeKey>(
+impl<K: MergeKey> ZoneClusterPlanner<K> {
+    pub(super) fn new(runs: &[MergeRunCursor<K>], order: SortOrder) -> Self {
+        let heads = runs.iter().map(|run| run.lower(order)).collect();
+        Self {
+            heads: LoserTree::new(heads, DuplicateKeyPolicy::KeepAll, |a, b| {
+                a.compare(b, |a, b| a.cmp_lower(b, order))
+            }),
+            order,
+        }
+    }
+
+    pub(super) fn exhausted(&self) -> bool {
+        self.heads.is_exhausted()
+    }
+
+    pub(super) fn try_pop_passthrough(
+        &mut self,
         runs: &mut [MergeRunCursor<K>],
-        cached: &mut Option<LoserTree<Endpoint<K>>>,
-        order: SortOrder,
-    ) -> Option<(usize, Arc<Plan>, Range<u64>)> {
-        // Take ownership so any failed proof invalidates the tournament before
-        // overlap planning can advance multiple cursors. Only a strict winner
-        // passes, so zone heads never need row-level duplicate resolution.
+    ) -> Option<(usize, Range<u64>)> {
+        let order = self.order;
         let cmp = |a: &Endpoint<K>, b: &Endpoint<K>| a.compare(b, |a, b| a.cmp_lower(b, order));
-        let mut tree = match cached.take() {
-            Some(tree) => tree,
-            None => {
-                let heads = runs.iter().map(|run| run.lower(order)).collect();
-                LoserTree::new(heads, DuplicateKeyPolicy::KeepAll, cmp)
-            }
-        };
+        let tree = &mut self.heads;
         let (win_s, _) = tree.peek_winner()?;
         let Some(ZoneKeySpan::Bounded {
             max,
@@ -72,21 +81,20 @@ impl ZoneClusterPlanner {
         runs[win_s].zone_cursor += 1;
         // Replay only the winning path, O(log K) per consecutive disjoint zone.
         let _ = tree.next_step(|_| runs[win_s].lower(order), cmp);
-        *cached = Some(tree);
-        Some((win_s, Arc::clone(&runs[win_s].plan), z_range))
+        Some((win_s, z_range))
     }
 
     /// Pops the minimal transitive connected cluster of overlapping zones across `runs`.
-    pub(crate) fn pop_connected_overlap_cluster<K: MergeKey>(
+    pub(super) fn pop_connected_overlap_cluster(
+        &mut self,
         runs: &mut [MergeRunCursor<K>],
-        order: SortOrder,
-    ) -> Vec<Option<Range<u64>>> {
-        // Keep a tournament of lower endpoints. A newly exposed head can
-        // extend the cluster, even if its run wasn't adjacent to the seed.
+    ) -> BTreeMap<usize, Range<u64>> {
+        let order = self.order;
         let cmp = |a: &Endpoint<K>, b: &Endpoint<K>| a.compare(b, |a, b| a.cmp_lower(b, order));
-        let heads = runs.iter().map(|run| run.lower(order)).collect();
-        let mut tree = LoserTree::new(heads, DuplicateKeyPolicy::KeepAll, cmp);
-        let mut ranges: Vec<Option<Range<u64>>> = vec![None; runs.len()];
+        // Dense page indices must preserve original source order for ties,
+        // even when zones join the cluster in a different order.
+        let mut ranges = BTreeMap::new();
+        let tree = &mut self.heads;
         let mut upper: Option<Endpoint<K>> = None;
         while let Some((source, lower)) = tree.peek_winner() {
             if upper
@@ -98,8 +106,7 @@ impl ZoneClusterPlanner {
 
             let run = &mut runs[source];
             let (rows, span) = &run.zones[run.zone_cursor];
-            let start = ranges[source].as_ref().map_or(rows.start, |r| r.start);
-            ranges[source] = Some(start..rows.end);
+            ranges.entry(source).or_insert_with(|| rows.clone()).end = rows.end;
             let end = span
                 .as_ref()
                 .map_or(Endpoint::Last, |s| s.upper(order).cloned());
@@ -113,14 +120,14 @@ impl ZoneClusterPlanner {
             if matches!(upper, Some(Endpoint::Last)) {
                 // Unknown bounds or NULLS LAST cover the entire remaining
                 // key space. Avoid replaying every zone of an unindexed run.
-                for (run, range) in runs.iter_mut().zip(&mut ranges) {
+                for (source, run) in runs.iter_mut().enumerate() {
                     let remaining = &run.zones[run.zone_cursor..];
                     if let (Some(first), Some(last)) = (remaining.first(), remaining.last()) {
-                        let start = range.as_ref().map_or(first.0.start, |r| r.start);
-                        *range = Some(start..last.0.end);
+                        ranges.entry(source).or_insert_with(|| first.0.clone()).end = last.0.end;
                         run.zone_cursor = run.zones.len();
                     }
                 }
+                *self = Self::new(&[], order);
                 break;
             }
             let _ = tree.next_step(|_| run.lower(order), cmp);
