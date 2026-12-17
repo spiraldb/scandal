@@ -10,6 +10,10 @@
 extern "C" {
 #endif
 
+// Raw storage for local reads. Free it with the original nonzero size.
+void *duckdb_vx_read_allocate(size_t size);
+void duckdb_vx_read_free(void *ptr, size_t size);
+
 // A file opened for positional reads through a client context's file system.
 typedef struct duckdb_vx_fs_file_ *duckdb_vx_fs_file;
 

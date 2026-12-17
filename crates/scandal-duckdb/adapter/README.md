@@ -8,6 +8,8 @@ Register a Scandal scan in a DuckDB application or extension. This package owns 
 
 Use `with_session` to set execution resources. Ordinary paths use DuckDB's filesystem and reopen on each execution. DuckDB manages its own file cache. Its generic read API cannot enforce a requested revision, so the default reader accepts only unversioned objects with an empty scope.
 
+With the built-in session, parallel local reads use DuckDB's default C++ allocator. A buffer and any slices that share its storage can outlive the worker that read it. Scandal keeps charging the live segment bytes until the last owner releases them. This allocator is independent of DuckDB's buffer manager. A custom session allocator or `VORTEX_DUCKDB_ALLOCATOR=0` bypasses this selection.
+
 For immutable snapshots, storage validators or a nonempty scope, use `PlanBinding::with_reader` to supply an `ObjectReader` that enforces the full object identity. An optional `ObjectBinding` handles discovery. Never retain scheduler IDs across executions.
 
 Factories and readers must be safe for concurrent binds. DuckDB owns the registration. File replay is opt-in via `with_file_replay` for deterministic bindings that can be reconstructed from the paths and arguments. Plan bindings cannot be serialized.
