@@ -83,14 +83,14 @@ impl<'a> WaveIndex<'a> {
         let mut pruned = 0;
         let mut seen = Vec::new();
         let mut tail = Vec::new();
-        for z in bounds.overlapping(window.clone()) {
+        for (slot, z) in bounds.overlapping(window.clone()).enumerate() {
             let Some(span) = bounds.zone_row_range(z) else {
                 continue;
             };
-            let ordinals = self.interval(primary.and_then(|v| v.get(z)));
+            let ordinals = self.interval(primary.and_then(|v| v.get(slot)));
             tail.clear();
             for (pos, col) in columns.iter().enumerate().skip(1) {
-                if let Some((lo, hi)) = chunk.cached_col_bounds.get(col).and_then(|v| v.get(z))
+                if let Some((lo, hi)) = chunk.cached_col_bounds.get(col).and_then(|v| v.get(slot))
                     && (lo.is_some() || hi.is_some())
                 {
                     tail.push((
@@ -196,12 +196,20 @@ mod tests {
                 resolved_deleted: None,
                 candidates: None,
             };
+            let selection = chunk.zone_selection(&Zones.zone_bounds(), 4);
+            assert_eq!(selection.zone_count(), 12);
+            assert!(selection.ordinals().eq(1..10));
             for radius in [0_i64, 1, 3, 11] {
                 let limits = |z: i64| (z - radius, z + radius);
                 chunk.cached_col_bounds.insert(
                     columns[0],
-                    (0..12)
+                    selection
+                        .ordinals()
+                        .map(|z| z as i64)
                         .map(|z| {
+                            if z == 2 {
+                                return (None, None);
+                            }
                             let (lo, hi) = limits(z);
                             (Some(lo.into()), Some(hi.into()))
                         })
@@ -209,7 +217,9 @@ mod tests {
                 );
                 chunk.cached_col_bounds.insert(
                     columns[1],
-                    (0..12)
+                    selection
+                        .ordinals()
+                        .map(|z| z as i64)
                         .map(|z: i64| (None, (z % 2 == 0).then(|| (z % 4).into())))
                         .collect(),
                 );
@@ -220,8 +230,8 @@ mod tests {
                     let (lo, hi) = limits(z);
                     let mut keep = false;
                     for (i, (a, b)) in values.iter().enumerate() {
-                        let found =
-                            (lo..=hi).contains(a) && (width == 1 || z % 2 != 0 || *b <= z % 4);
+                        let found = (z == 2 || (lo..=hi).contains(a))
+                            && (width == 1 || z % 2 != 0 || *b <= z % 4);
                         expected[i] |= found;
                         keep |= found;
                     }

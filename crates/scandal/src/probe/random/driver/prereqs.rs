@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use crate::io::IoScope;
+use crate::kernel::zone_set::ZoneSet;
 use futures::future::BoxFuture;
 use rustc_hash::FxHashMap;
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -90,7 +91,7 @@ pub(super) struct Prerequisites {
 
 pub(super) enum Request {
     Deletes(Arc<dyn DeleteSource>, RowSet),
-    Bounds(Arc<dyn ZoneSource>, AggRequest, usize),
+    Bounds(Arc<dyn ZoneSource>, AggRequest, ZoneSelection),
 }
 
 #[derive(Debug)]
@@ -113,15 +114,18 @@ impl Request {
                     src.fetch_deleted(rows, io)
                 }))
             }
-            Self::Bounds(source, req, count) => Pending::Bounds(
-                NodeTask::for_probe(
-                    Arc::new(()),
-                    (source, req, ZoneSelection::all(count)),
-                    child,
-                    |_, (src, req, mask), io| Box::pin(bound_values(src, req, mask, io)),
-                ),
-                count,
-            ),
+            Self::Bounds(source, req, mask) => {
+                let count = mask.selected_count();
+                Pending::Bounds(
+                    NodeTask::for_probe(
+                        Arc::new(()),
+                        (source, req, mask),
+                        child,
+                        |_, (src, req, mask), io| Box::pin(bound_values(src, req, mask, io)),
+                    ),
+                    count,
+                )
+            }
         }
     }
 }
@@ -265,31 +269,32 @@ impl Prerequisites {
                 let rows = chunk.local_range.end - chunk.local_range.start;
                 source
                     .zone_bounds()
-                    .overlapping(*offset..*offset + rows)
+                    .overlapping(*offset..offset.saturating_add(rows))
                     .len()
                     == 1
             })
         {
             chunk.discover_column_zones(&self.columns);
         }
-        let Some((source, _)) = chunk.zones.last() else {
+        let Some((source, delta)) = chunk.zones.last() else {
             self.column = self.columns.len();
             return None;
         };
-        let count = source.zone_bounds().len();
-        if count == 0 {
-            self.column = self.columns.len();
-            return None;
-        }
         while let Some(&column) = self.columns.get(self.column) {
             if !chunk.cached_col_bounds.contains_key(&column) {
+                let mask = chunk.zone_selection(&source.zone_bounds(), *delta);
+                let count = mask.selected_count();
+                if count == 0 {
+                    self.column = self.columns.len();
+                    return None;
+                }
                 let func = if self.minima.is_some() {
                     Max.bind(NumericalAggregateOpts::default())
                 } else {
                     Min.bind(NumericalAggregateOpts::default())
                 };
                 if let Ok(req) = AggRequest::top_field(chunk.plan.dtype(), column, func) {
-                    return Some(Request::Bounds(Arc::clone(source), req, count));
+                    return Some(Request::Bounds(Arc::clone(source), req, mask));
                 }
                 self.minima = None;
                 chunk
@@ -338,6 +343,14 @@ impl Prerequisites {
 }
 
 impl ChunkDesc {
+    /// Cache entries follow selection order, even for a partition inherited
+    /// from an ancestor spanning many terminal chunks.
+    pub(super) fn zone_selection(&self, bounds: &ZoneBounds, delta: u64) -> ZoneSelection {
+        let len = self.local_range.end - self.local_range.start;
+        let rows = RowSet::from_range(delta..delta.saturating_add(len));
+        ZoneSelection::new(bounds.len(), ZoneSet::touched(bounds, &rows))
+    }
+
     fn discover_column_zones(&mut self, columns: &[FieldOrdinal]) {
         let Some(fields) = unwrap_top_struct(&self.plan) else {
             return;
