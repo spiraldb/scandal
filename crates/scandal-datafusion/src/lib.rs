@@ -52,7 +52,7 @@ pub use formats::{IcebergDataFormat, IcebergPartitionEntry, IcebergPuffinLocatio
 pub use formats::{ScandalFormat, ScandalPartition, TableFormat};
 pub use provider::{ScandalTableConfig, ScandalTableProvider, default_scandal_session};
 pub use scandal_datafusion_adapter::*;
-pub use share::{ShareFilteredAggregates, ShareGroupedAggregates};
+pub use share::{ShareExistenceChecks, ShareFilteredAggregates, ShareGroupedAggregates};
 pub use sidecar::VortexZoneBloomIndex;
 pub use table_function::{ScandalTableFunction, register_scandal_table_functions};
 

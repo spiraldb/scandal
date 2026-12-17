@@ -1,20 +1,22 @@
 //! Opt-in sharing of grouped results and filtered inputs through DataFusion CTEs.
 
+mod existence;
 mod filtered;
+pub use existence::ShareExistenceChecks;
 pub use filtered::ShareFilteredAggregates;
 
 use std::sync::Arc;
 
-use datafusion::common::Result;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{Column, JoinType, NullEquality, Result};
 use datafusion::datasource::source_as_provider;
 use datafusion::functions_aggregate::count::Count;
 use datafusion::functions_aggregate::min_max::{Max, Min};
 use datafusion::functions_aggregate::sum::Sum;
 use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::{
-    Expr, LogicalPlan, MaterializedCte, MaterializedCteId, MaterializedCtePlan,
+    Expr, Join, LogicalPlan, MaterializedCte, MaterializedCteId, MaterializedCtePlan,
     MaterializedCteScan, SubqueryAlias, TableScan,
 };
 use datafusion::optimizer::analyzer::AnalyzerRule;
@@ -65,6 +67,16 @@ fn share_filter(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         result = result.transform_data(|plan| share(plan, alias))?;
     }
     Ok(result)
+}
+
+fn equijoin(join: &Join, kind: JoinType) -> Option<(&Column, &Column)> {
+    let [(Expr::Column(left), Expr::Column(right))] = join.on.as_slice() else {
+        return None;
+    };
+    (join.join_type == kind
+        && !join.null_aware
+        && join.null_equality == NullEquality::NullEqualsNothing)
+        .then_some((left, right))
 }
 
 fn unalias(expr: &Expr) -> &Expr {

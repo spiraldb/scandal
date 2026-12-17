@@ -634,6 +634,103 @@ async fn reuse_filtered_grouped_sum_for_scalar_max() -> DFResult<()> {
     Ok(())
 }
 
+async fn register_parquet_and_baseline(
+    dir: &TempDir,
+    ctx: &SessionContext,
+    baseline: &SessionContext,
+    name: &str,
+    batch: RecordBatch,
+) -> DFResult<()> {
+    let path = dir.path().join(format!("{name}.parquet"));
+    let bytes = write_parquet_bytes(&batch, 3)
+        .map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
+    std::fs::write(&path, bytes)?;
+    let provider = ScandalTableProvider::try_from_local_path(
+        ScandalFormat::Parquet,
+        &path,
+        ScandalTableConfig::new(),
+    )
+    .await?;
+    ctx.register_table(name, Arc::new(provider))?;
+    baseline.register_batch(name, batch)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn share_existence_checks_preserves_duplicates_and_null_semantics() -> DFResult<()> {
+    let ints = |values: Vec<i64>| Arc::new(Int64Array::from(values)) as ArrayRef;
+    let nullable = |values: &[Option<i64>]| Arc::new(Int64Array::from(values.to_vec())) as ArrayRef;
+    let v = Some(7);
+    let candidates = RecordBatch::try_from_iter([
+        ("k", ints(vec![1, 1, 1, 2, 3, 4, 5, 6, 7])),
+        ("val", nullable(&[v, v, None, v, v, v, v, v, v])),
+    ])?;
+    // Keys 2 and 7 have late rivals on opposite sides of the candidate,
+    // 3 has only the same value, 4 has only NULL, 5 has no matches.
+    // Key 6 has a rival whose lateness is unknown.
+    let high = Some(8);
+    let low = Some(6);
+    let late = Some(2);
+    let rivals = RecordBatch::try_from_iter([
+        ("k", ints(vec![1, 1, 1, 2, 2, 3, 4, 6, 7, 7])),
+        (
+            "val",
+            nullable(&[v, high, None, v, high, v, None, low, v, low]),
+        ),
+        ("start_date", ints(vec![1; 10])),
+        (
+            "end_date",
+            nullable(&[
+                late,
+                Some(1),
+                late,
+                late,
+                late,
+                Some(1),
+                late,
+                None,
+                late,
+                late,
+            ]),
+        ),
+    ])?;
+    let baseline = make_baseline_df_ctx(2);
+    let ctx = SessionContext::new_with_state(
+        SessionStateBuilder::new_with_default_features()
+            .with_config(SessionConfig::new().with_target_partitions(2))
+            .with_optimizer_rule(Arc::new(scandal_datafusion::ShareExistenceChecks))
+            .with_scandal_optimizer_rules()
+            .build(),
+    );
+    let dir = TempDir::new()?;
+    register_parquet_and_baseline(&dir, &ctx, &baseline, "c", candidates).await?;
+    register_parquet_and_baseline(&dir, &ctx, &baseline, "r", rivals).await?;
+    let sql = "SELECT c.k FROM c
+               WHERE EXISTS (SELECT 1 FROM r a WHERE a.k = c.k AND a.val <> c.val)
+               AND NOT EXISTS (SELECT 1 FROM r b WHERE b.k = c.k AND b.val <> c.val
+                               AND b.end_date > b.start_date)";
+    let scans = |plan: &str| {
+        plan.matches("ScandalExec:").count() + plan.matches("ScandalGroupByExec:").count()
+    };
+    let plan = physical_plan_string(&ctx, sql).await?;
+    assert_eq!(scans(&plan), 2, "{plan}");
+    let expected = baseline.sql(sql).await?.collect().await?;
+    let actual = ctx.sql(sql).await?.collect().await?;
+    let rows = batches_to_canonical_rows(&actual, false);
+    assert_eq!(rows, batches_to_canonical_rows(&expected, false));
+    assert_eq!(rows, vec![vec!["1"], vec!["1"], vec!["6"]]);
+
+    for different in [
+        sql.replace("a.k = c.k", "a.k = c.k AND a.end_date > 1"),
+        sql.replace("b.k = c.k", "b.k = c.val"),
+    ] {
+        let plan = physical_plan_string(&ctx, &different).await?;
+        assert_eq!(scans(&plan), 3, "{plan}");
+        assert_query_parity(&baseline, &ctx, &different, &different, false, "exists").await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn share_filtered_correlated_avg_preserves_dimension_duplicates() -> DFResult<()> {
     let ints = |values: &[i64]| Arc::new(Int64Array::from(values.to_vec())) as ArrayRef;
@@ -660,18 +757,7 @@ async fn share_filtered_correlated_avg_preserves_dimension_duplicates() -> DFRes
     );
     let dir = TempDir::new()?;
     for (name, batch) in [("other", facts.clone()), ("facts", facts), ("parts", parts)] {
-        let path = dir.path().join(format!("{name}.parquet"));
-        let bytes = write_parquet_bytes(&batch, 3)
-            .map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
-        std::fs::write(&path, bytes)?;
-        let provider = ScandalTableProvider::try_from_local_path(
-            ScandalFormat::Parquet,
-            &path,
-            ScandalTableConfig::new(),
-        )
-        .await?;
-        ctx.register_table(name, Arc::new(provider))?;
-        baseline.register_batch(name, batch)?;
+        register_parquet_and_baseline(&dir, &ctx, &baseline, name, batch).await?;
     }
     let sql = "SELECT SUM(price) FROM facts JOIN parts ON item = id
                WHERE brand = 7 AND qty < (

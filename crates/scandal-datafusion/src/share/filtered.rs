@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{Column, ExprSchema, JoinType, NullEquality, Result};
+use datafusion::common::{Column, ExprSchema, JoinType, Result};
 use datafusion::functions_aggregate::average::Avg;
 use datafusion::functions_aggregate::count::Count;
 use datafusion::functions_aggregate::min_max::{Max, Min};
@@ -13,7 +13,7 @@ use datafusion::logical_expr::{
 };
 use datafusion::optimizer::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 
-use super::{reusable, safe_body, unalias};
+use super::{equijoin, reusable, safe_body, unalias};
 
 /// Share rows between a filtered inner join and a grouped aggregate used
 /// to test those same rows. Install with `SessionStateBuilder::with_optimizer_rule`
@@ -52,16 +52,6 @@ impl OptimizerRule for ShareFilteredAggregates {
         }
         inputs.share(&plan).map(Transformed::yes)
     }
-}
-
-fn equijoin(join: &Join, kind: JoinType) -> Option<(&Column, &Column)> {
-    let [(Expr::Column(left), Expr::Column(right))] = join.on.as_slice() else {
-        return None;
-    };
-    (join.join_type == kind
-        && !join.null_aware
-        && join.null_equality == NullEquality::NullEqualsNothing)
-        .then_some((left, right))
 }
 
 fn projected_input(input: &Arc<LogicalPlan>) -> Option<&Arc<LogicalPlan>> {
