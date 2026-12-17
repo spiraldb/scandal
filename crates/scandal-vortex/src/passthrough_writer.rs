@@ -121,6 +121,7 @@ struct ColumnZoneBuilder {
     zone_len: usize,
     agg_fns: Arc<[AggregateFnRef]>,
     state_dtypes: Vec<DType>,
+    non_nullable_partial: Vec<bool>,
 }
 
 type FinishedZoneTable = (ArrayRef, NonZeroUsize, Arc<[AggregateFnRef]>);
@@ -130,11 +131,13 @@ impl ColumnZoneBuilder {
         let candidates = default_zoned_aggregate_fns(&col_dtype);
         let mut kept_fns = Vec::with_capacity(candidates.len());
         let mut state_dtypes = Vec::with_capacity(candidates.len());
+        let mut non_nullable_partial = Vec::with_capacity(candidates.len());
         for af in candidates.iter() {
             if let Ok(acc) = af.accumulator(&col_dtype)
                 && let Ok(sc) = acc.partial_scalar()
             {
                 kept_fns.push(af.clone());
+                non_nullable_partial.push(!sc.dtype().is_nullable());
                 state_dtypes.push(sc.dtype().as_nullable());
             }
         }
@@ -143,6 +146,7 @@ impl ColumnZoneBuilder {
             zone_len: zone_len.max(1),
             agg_fns: kept_fns.into(),
             state_dtypes,
+            non_nullable_partial,
         }
     }
 
@@ -238,7 +242,7 @@ impl ColumnZoneBuilder {
                 for (agg_i, col_opt) in col_map.iter().enumerate() {
                     if let Some(field_arr) = col_opt {
                         let sc = field_arr.execute_scalar(z, &mut ctx)?;
-                        if sc.is_null() {
+                        if self.non_nullable_partial[agg_i] && sc.is_null() {
                             partials.push(None);
                         } else {
                             partials.push(Some(sc.cast(&self.state_dtypes[agg_i])?));
@@ -357,7 +361,11 @@ impl ColumnZoneBuilder {
         let mut fields = Vec::new();
         let mut aggregates = Vec::new();
         for (idx, af) in self.agg_fns.iter().enumerate() {
-            if pieces.iter().any(|p| p.partials[idx].is_none()) {
+            if pieces.iter().any(|p| {
+                p.partials[idx].is_none()
+                    || (self.non_nullable_partial[idx]
+                        && p.partials[idx].as_ref().is_some_and(Scalar::is_null))
+            }) {
                 continue;
             }
             let dtype = &self.state_dtypes[idx];
@@ -371,11 +379,7 @@ impl ColumnZoneBuilder {
                     builder.append_scalar(sc)?;
                 } else {
                     let mut acc = af.accumulator(&self.col_dtype)?;
-                    for scalar in parts
-                        .iter()
-                        .filter_map(|p| p.partials[idx].as_ref())
-                        .filter(|s| !s.is_null())
-                    {
+                    for scalar in parts.iter().filter_map(|p| p.partials[idx].as_ref()) {
                         acc.combine_partials(&scalar.cast(acc.partial_scalar()?.dtype())?)?;
                     }
                     builder.append_scalar(&acc.partial_scalar()?.cast(dtype)?)?;
@@ -411,7 +415,10 @@ impl ColumnZoneBuilder {
             let mut acc = af.accumulator(&self.col_dtype)?;
             let mut complete = true;
             for zone in pieces.iter().filter_map(|p| p.zones.as_ref()).flatten() {
-                let Some(sc) = zone.partials[idx].as_ref().filter(|s| !s.is_null()) else {
+                let Some(sc) = zone.partials[idx]
+                    .as_ref()
+                    .filter(|s| !(self.non_nullable_partial[idx] && s.is_null()))
+                else {
                     complete = false;
                     break;
                 };
@@ -1826,42 +1833,49 @@ mod tests {
     #[test]
     fn nullable_null_and_nan_count_with_nulls_does_not_abort() -> VortexResult<()> {
         let col_dtype = DType::Primitive(PType::F64, Nullability::Nullable);
-        let null_count_fn = AggregateFn::new(
-            vortex_array::aggregate_fns::null_count::NullCount,
-            EmptyOptions,
-        );
-        let nan_count_fn = AggregateFn::new(
-            vortex_array::aggregate_fns::nan_count::NaNCount,
-            EmptyOptions,
-        );
-        let builder =
-            ColumnZoneBuilder::new(col_dtype, Arc::from([null_count_fn, nan_count_fn]), 10, 2);
+        let builder = ColumnZoneBuilder::new(col_dtype.clone(), 10);
         let null_u64 = Scalar::null(DType::Primitive(PType::U64, Nullability::Nullable));
+        let null_idx = builder
+            .agg_fns
+            .iter()
+            .position(|af| af.to_string().contains("null_count"))
+            .ok_or_else(|| vortex_err!("null_count in default_zoned_aggregate_fns"))?;
+        let nan_idx = builder
+            .agg_fns
+            .iter()
+            .position(|af| af.to_string().contains("nan_count"))
+            .ok_or_else(|| vortex_err!("nan_count in default_zoned_aggregate_fns"))?;
+        let mut p1 = vec![None; builder.agg_fns.len()];
+        p1[null_idx] = Some(null_u64.clone());
+        p1[nan_idx] = Some(null_u64);
+        let mut p2 = vec![None; builder.agg_fns.len()];
+        p2[null_idx] = Some(Scalar::primitive(1u64, Nullability::Nullable));
+        p2[nan_idx] = Some(Scalar::primitive(0u64, Nullability::Nullable));
+        let zones = vec![
+            ZoneSummaryPiece {
+                row_count: 5,
+                partials: p1,
+            },
+            ZoneSummaryPiece {
+                row_count: 5,
+                partials: p2,
+            },
+        ];
+        // Unknown-count pieces must be omitted rather than corrupted into 0.
+        let zone_table = builder.build_zone_table(&zones, 10)?;
+        assert!(zone_table.is_none());
         let pieces = vec![ColumnPiece {
             layout: vortex_layout::layouts::flat::FlatLayout::new(
                 10,
-                DType::Primitive(PType::F64, Nullability::Nullable),
+                col_dtype,
                 vortex_layout::segments::SegmentId::from(0),
+                vortex_array::ArrayReadCtx::default(),
             )
             .into_layout(),
-            zones: Some(vec![
-                ZoneSummaryPiece {
-                    row_count: 5,
-                    partials: vec![Some(null_u64.clone()), Some(null_u64.clone())],
-                },
-                ZoneSummaryPiece {
-                    row_count: 5,
-                    partials: vec![
-                        Some(Scalar::primitive(1u64, Nullability::Nullable)),
-                        Some(Scalar::primitive(0u64, Nullability::Nullable)),
-                    ],
-                },
-            ]),
+            zones: Some(zones),
         }];
         let stats = builder.file_stats(&pieces)?;
         assert!(stats.is_empty());
-        let zone_table = builder.build_zone_table(&pieces)?;
-        assert!(zone_table.is_some());
         Ok(())
     }
 }

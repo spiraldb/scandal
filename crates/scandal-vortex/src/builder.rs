@@ -12,9 +12,6 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_file::{DeserializeStep, EOF_SIZE, Footer, SegmentSpec};
 #[cfg(test)]
 use vortex_layout::LayoutRef;
-use vortex_layout::layouts::flat::Flat;
-use vortex_layout::layouts::struct_::Struct;
-use vortex_layout::layouts::zoned::Zoned;
 use vortex_session::VortexSession;
 
 use scandal::budget::{DetachPolicy, SegmentBudget};
@@ -283,6 +280,9 @@ pub async fn open_footer_sans_io(
     // Alignment and detachment can copy every covered segment in a small file.
     io.compute(move |_| {
         let mut preloaded = FxHashMap::default();
+        if tail.budget.is_some() {
+            return Ok((footer, preloaded));
+        }
         let start = footer
             .segment_map()
             .partition_point(|s| s.offset < tail.start);

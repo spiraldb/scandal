@@ -299,7 +299,11 @@ impl VortexZoneTable {
                 let min_sc = min.map(|c| c.execute_scalar(z, ctx)).transpose()?;
                 let max_sc = max.map(|c| c.execute_scalar(z, ctx)).transpose()?;
                 let exact = (self.exact_min.value(z) && self.exact_max.value(z))
-                    || matches!((&min_sc, &max_sc), (Some(a), Some(b)) if a == b);
+                    || (self.min.is_none()
+                        && self.max.is_none()
+                        && self.bounded_min.is_some()
+                        && self.bounded_max.is_some()
+                        && matches!((&min_sc, &max_sc), (Some(a), Some(b)) if !a.is_null() && !b.is_null() && a == b));
                 Ok(Some(ZoneStats::from_raw_bounds(
                     min_sc,
                     max_sc,
