@@ -15,7 +15,8 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use super::{DirectorySnapshot, ExpansionRequest, FileFormat, PlanPart};
 use crate::io::ObjectSpec;
 use crate::plan::{
-    ExpansionScope, IoContext, LazyNode, MetadataSource, PartitionSequence, Plan, SchemaProjection,
+    ExpansionScope, IoContext, LazyNode, MetadataSource, PartitionSequence, Plan, SchemaEvolution,
+    SchemaProjection,
 };
 
 /// Keeps the files a directory opens while the scan runs, so the host can hand them to later
@@ -26,17 +27,19 @@ pub trait FileMetadataSink: Send + Sync + fmt::Debug {
 }
 
 /// How each newly opened file relates to its declared table schema.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileSchemaPolicy {
     /// Every file must expose exactly the table type.
     Exact,
     /// Resolve fields by name, with checked widening and nullable defaults.
     Resolve,
+    /// Apply field identities and initial defaults after opening the physical file.
+    Evolve(Arc<SchemaEvolution>),
 }
 
 impl FileSchemaPolicy {
     fn resolve(
-        self,
+        &self,
         table: &DType,
         file: Arc<dyn LazyNode>,
         retain: Option<(&dyn FileMetadataSink, &ObjectSpec)>,
@@ -50,6 +53,15 @@ impl FileSchemaPolicy {
             }
             Self::Exact => None,
             Self::Resolve => SchemaProjection::try_new(table, file.dtype())?,
+            Self::Evolve(schema) => {
+                if file.metadata_source().is_some() {
+                    vortex_bail!("field IDs must be resolved on opened physical metadata");
+                }
+                if schema.table_dtype() != table {
+                    vortex_bail!("evolution schema does not match directory");
+                }
+                SchemaProjection::resolve(schema, file.dtype(), file.field_ids().as_deref())?
+            }
         };
         // Cache only validated physical metadata. Another directory may
         // resolve this file against a different table schema.
@@ -73,7 +85,7 @@ impl FileSchemaPolicy {
 #[derive(Debug)]
 pub struct Directory {
     dtype: DType,
-    files: Vec<Arc<dyn LazyNode>>,
+    files: Vec<VortexResult<Arc<Plan>>>,
     unopened_rows: u64,
     schema: FileSchemaPolicy,
 }
@@ -100,6 +112,15 @@ impl Directory {
         }
     }
 
+    /// Bind field IDs and defaults after opening each physical file. The
+    /// metadata sink retains the original file, never the table-specific view.
+    #[must_use]
+    pub fn evolving(schema: SchemaEvolution) -> Self {
+        let mut directory = Self::new(schema.table_dtype().clone());
+        directory.schema = FileSchemaPolicy::Evolve(Arc::new(schema));
+        directory
+    }
+
     /// Estimates each file added unopened after this at `rows` rows, until it is open.
     #[must_use]
     pub const fn with_unopened_rows(mut self, rows: u64) -> Self {
@@ -118,7 +139,12 @@ impl Directory {
     /// from [`FileFormat::open`] can enter a [`DirectorySnapshot`].
     #[must_use]
     pub fn opened(mut self, file: Arc<dyn LazyNode>) -> Self {
-        self.files.push(file);
+        // Validate opened files here. Unopened descriptors instead carry
+        // this directory's policy to the point where their metadata arrives.
+        self.files.push(
+            self.resolve_file(file)
+                .map(|file| Arc::new(Plan::Lazy(file))),
+        );
         self
     }
 
@@ -129,9 +155,9 @@ impl Directory {
             source: FileSource::Known(object, format),
             dtype: self.dtype.clone(),
             rows: self.unopened_rows,
-            schema: self.schema,
+            schema: self.schema.clone(),
         });
-        self.files.push(file);
+        self.files.push(Ok(Arc::new(Plan::Lazy(file))));
         self
     }
 
@@ -145,17 +171,7 @@ impl Directory {
 
     /// Build a direct root, including transient nodes that cannot outlive this execution.
     pub fn into_plan(self) -> VortexResult<Arc<Plan>> {
-        let children = self
-            .files
-            .into_iter()
-            .map(|file| {
-                Ok(Arc::new(Plan::Lazy(self.schema.resolve(
-                    &self.dtype,
-                    file,
-                    None,
-                )?)))
-            })
-            .collect::<VortexResult<_>>()?;
+        let children = self.files.into_iter().collect::<VortexResult<_>>()?;
         let root = Plan::try_from_partitions(self.dtype, children)?;
         // A single file owns its delete coordinates and can answer summaries directly.
         if let Plan::Concat(PartitionSequence::Stored(files)) = root.as_ref()

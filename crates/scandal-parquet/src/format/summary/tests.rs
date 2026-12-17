@@ -7,7 +7,7 @@ use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
-use parquet::file::metadata::ParquetMetaDataReader;
+use parquet::file::metadata::{ParquetMetaDataReader, SortingColumn};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
 use scandal::format::Directory;
@@ -16,7 +16,8 @@ use scandal::operator::scan::{Scan, ScanRequest};
 use scandal::operator::scan::{ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldOrdinal,
-    LazyNode, MetadataRequest, NumericalAggregateOpts, PartitionSequence, Plan, ValueBound,
+    LazyNode, MetadataRequest, NumericalAggregateOpts, PartitionSequence, Plan, SchemaEvolution,
+    TargetField, ValueBound,
 };
 use scandal::plan::{IntegerSum, SumWidth};
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -94,7 +95,6 @@ fn write_file(batch: RecordBatch, props: WriterProperties) -> VortexResult<Parqu
         row_count: batch.num_rows() as u64,
         session,
         page_indexes: PageIndexes::All,
-        target_schema: None,
     })
 }
 
@@ -411,4 +411,65 @@ fn list_length_sum_counts_null_elements_but_not_empty_or_absent_parents() -> Vor
     check(batch.slice(0, 2), EnabledStatistics::Chunk, Some(None))?;
     check(batch.slice(1, 2), EnabledStatistics::Chunk, Some(Some(0)))?;
     check(batch, EnabledStatistics::None, None)
+}
+
+#[test]
+fn advertised_sort_prefix_stops_before_float16() -> VortexResult<()> {
+    let props = WriterProperties::builder()
+        .set_sorting_columns(Some(
+            (0..2)
+                .map(|column_idx| SortingColumn {
+                    column_idx,
+                    descending: false,
+                    nulls_first: true,
+                })
+                .collect(),
+        ))
+        .build();
+    let batch = RecordBatch::try_from_iter([
+        (
+            "key",
+            Arc::new(Int32Array::from(vec![1, 2])) as arrow_array::ArrayRef,
+        ),
+        ("half", arrow_array::new_null_array(&DataType::Float16, 2)),
+    ])
+    .map_err(|e| vortex_err!("{e}"))?;
+    let file = write_file(batch, props)?;
+    let order = file.physical_ordering().unwrap_or_default();
+    assert_eq!(order.len(), 1);
+    assert_eq!(order[0].column, "key");
+    Ok(())
+}
+
+#[test]
+fn reused_parquet_footer_resolves_equal_schemas_by_id_before_answering() -> VortexResult<()> {
+    let column = |name, id: i32| {
+        Field::new(name, DataType::Int64, false).with_metadata([(
+            parquet::arrow::PARQUET_FIELD_ID_META_KEY.to_owned(),
+            id.to_string(),
+        )])
+    };
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![column("a", 1), column("b", 2)])),
+        vec![
+            Arc::new(Int64Array::from(vec![3, 4])),
+            Arc::new(Int64Array::from(vec![9, 7])),
+        ],
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+    let file: Arc<dyn LazyNode> = Arc::new(write_file(batch, WriterProperties::builder().build())?);
+    let int = DType::Primitive(PType::I64, Nullability::NonNullable);
+    for (id, expected) in [(2, 9_i64), (1, 4_i64)] {
+        let schema = SchemaEvolution::from_fields(
+            vec![
+                TargetField::new("a", int.clone()).with_field_id(id),
+                TargetField::new("b", int.clone()).with_field_id(3 - id),
+            ],
+            Nullability::NonNullable,
+        );
+        let query = AggRequest::top_field(schema.table_dtype(), FieldOrdinal(0), max())?;
+        let bound = Directory::evolving(schema).resolve_file(Arc::clone(&file))?;
+        assert_eq!(bound.exact_summary(&query), Some(nullable(expected)));
+    }
+    Ok(())
 }

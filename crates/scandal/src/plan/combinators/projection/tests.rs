@@ -215,3 +215,35 @@ fn adapts_only_requested_partitions_and_preserves_projected_subfields() -> Vorte
     assert!(sequence.partition_plan(0, None).is_err());
     Ok(())
 }
+
+#[test]
+fn swapped_ids_translate_demand_without_reusing_same_named_proofs() -> VortexResult<()> {
+    let dtype = DType::Primitive(PType::I64, NonNullable);
+    let target = crate::plan::SchemaEvolution::from_fields(
+        vec![
+            crate::plan::TargetField::new("a", dtype.clone()).with_field_id(1),
+            crate::plan::TargetField::new("b", dtype).with_field_id(2),
+        ],
+        NonNullable,
+    );
+    let table = target.table_dtype();
+    let projection = SchemaProjection::resolve(&target, table, Some(&[Some(2), Some(1)]))?.unwrap();
+    let filter = eq(col("a"), lit(17_i64)).bind(table)?;
+    let request = ScanRequest::project_masks(
+        table,
+        Some(filter),
+        &[FieldMask::Exact(FieldPath::from_name("a"))],
+    )?;
+    let demand = request
+        .for_expansion(crate::compile::EvidenceEvaluator::default_session())
+        .for_window(table)
+        .demand_for(table);
+    let inputs = projection.input_demand(&demand, true);
+    assert!(!demand.row_predicates().is_empty());
+    assert!(inputs.row_predicates().is_empty());
+    assert_eq!(
+        inputs.field_masks(),
+        &[FieldMask::Exact(FieldPath::from_name("b"))]
+    );
+    Ok(())
+}

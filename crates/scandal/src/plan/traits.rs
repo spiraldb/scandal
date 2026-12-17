@@ -295,11 +295,6 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
         None
     }
 
-    /// Optional serializable split descriptor for distributed `Splitter` wire serialization.
-    fn split_descriptor(&self) -> Option<crate::split::SplitDescriptor> {
-        None
-    }
-
     /// Can this node be shared by unrelated scans on independent hosts?
     /// Opt in only for physical metadata whose expansions bind object ids in
     /// the supplied I/O context. Nodes capturing a request, callback or scheduler
@@ -323,6 +318,12 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
 
     /// The node's rows, a struct.
     fn dtype(&self) -> &DType;
+
+    /// Stable top-level field identities, in physical schema order, when
+    /// supplied by the format. Requested only during explicit schema evolution.
+    fn field_ids(&self) -> Option<Vec<Option<i32>>> {
+        None
+    }
 
     /// Optional physical sort order certified by resident metadata.
     ///

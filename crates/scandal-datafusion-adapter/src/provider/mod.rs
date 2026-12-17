@@ -3,7 +3,6 @@
 mod builder;
 mod config;
 mod files;
-mod hive;
 mod object;
 mod register;
 mod storage;
