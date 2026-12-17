@@ -13,11 +13,11 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use crate::compile::mask::rebind_bound_expr_to_dtype;
 use crate::format::SubtreeDemand;
 use crate::plan::{
-    BoundExpression, EvidenceCost, Field, FieldMask, FieldOrdinal, IndexEvidence, IoContext,
+    BoundExpression, BoundFieldExt, EvidenceCost, FieldOrdinal, IndexEvidence, IoContext,
     MetadataRequest, PartitionRowIndex, PartitionSequence, PartitionSource, Plan, SecondaryIndex,
 };
 
-use super::{CastLeaf, FieldMapping, RemapFieldSource};
+use super::{CastLeaf, FieldMapping, RemapFieldSource, SchemaEvolution, translate_masks};
 
 #[derive(Debug)]
 pub(crate) struct SchemaProjection {
@@ -33,38 +33,23 @@ impl SchemaProjection {
         if table == physical {
             return Ok(None);
         }
-        let (DType::Struct(target, _), DType::Struct(source, _)) = (table, physical) else {
-            vortex_bail!("expected struct schemas, got file {physical} and table {table}");
-        };
-        if physical.is_nullable() && !table.is_nullable() {
-            vortex_bail!("nullable file rows cannot satisfy a required table struct");
-        }
-        // StructFields permits repeated names. An ordinal cannot be inferred
-        // from a name if more than one file column could satisfy it.
-        for (index, name) in source.names().iter().enumerate() {
-            if source.find(name) != Some(index) && target.find(name).is_some() {
-                vortex_bail!("ambiguous file field {name}");
-            }
-        }
-        let mut mappings = Vec::with_capacity(target.nfields());
-        for (ordinal, (name, to)) in target.names().iter().zip(target.fields()).enumerate() {
-            if target.find(name) != Some(ordinal) {
-                vortex_bail!("ambiguous table field {name}");
-            }
-            let Some(index) = source.find(name) else {
-                if !to.is_nullable() {
-                    vortex_bail!("file is missing required table field {name}");
-                }
-                mappings.push(FieldMapping::Constant(Scalar::null(to)));
-                continue;
-            };
-            let from = source
-                .field_by_index(index)
-                .ok_or_else(|| vortex_err!("missing file type for field {name}"))?;
-            if !Self::compatible(&from, &to) {
-                vortex_bail!("cannot project file field {name} from {from} to {to}");
-            }
-            mappings.push(FieldMapping::Physical(FieldOrdinal(index)));
+        Self::resolve(&SchemaEvolution::new(table.clone())?, physical, None)
+    }
+
+    pub(crate) fn resolve(
+        schema: &SchemaEvolution,
+        physical: &DType,
+        ids: Option<&[Option<i32>]>,
+    ) -> VortexResult<Option<Arc<Self>>> {
+        let table = schema.table_dtype();
+        let mappings = schema.resolve_mappings(physical, ids)?;
+        if table == physical
+            && mappings
+                .iter()
+                .enumerate()
+                .all(|(i, m)| *m == FieldMapping::Physical(FieldOrdinal(i)))
+        {
+            return Ok(None);
         }
         Ok(Some(Arc::new(Self {
             physical: physical.clone(),
@@ -73,7 +58,7 @@ impl SchemaProjection {
         })))
     }
 
-    fn compatible(from: &DType, to: &DType) -> bool {
+    pub(super) fn compatible(from: &DType, to: &DType) -> bool {
         if from == to {
             return true;
         }
@@ -82,6 +67,9 @@ impl SchemaProjection {
         }
         if from.as_nullable() == *to {
             return true;
+        }
+        if let (DType::Decimal(a, _), DType::Decimal(b, _)) = (from, to) {
+            return a.scale() == b.scale() && a.precision() <= b.precision();
         }
         let (DType::Primitive(src, _), DType::Primitive(dst, _)) = (from, to) else {
             return false;
@@ -95,26 +83,16 @@ impl SchemaProjection {
     /// Supply the physical inputs, keeping the output and any residual
     /// predicate above the projection. Missing fields are constants.
     pub(crate) fn input_demand(&self, demand: &SubtreeDemand, prune: bool) -> SubtreeDemand {
-        let mut masks = demand.field_masks().to_vec();
-        if let DType::Struct(fields, _) = &self.physical {
-            masks.retain(|mask| match mask {
-                FieldMask::All => true,
-                FieldMask::Exact(path) | FieldMask::Prefix(path) => match path.parts().first() {
-                    Some(Field::Name(name)) => fields.find(name).is_some(),
-                    _ => true,
-                },
-            });
-        }
+        let masks = translate_masks(
+            &self.table,
+            &self.physical,
+            self.mappings.as_deref().unwrap_or_default(),
+            demand.field_masks(),
+        );
         let predicates = demand
             .row_predicates()
             .iter()
-            .filter(|p| {
-                prune
-                    && crate::plan::fields::unchanged_inputs(
-                        &p.expression,
-                        &[&self.table, &self.physical],
-                    )
-            })
+            .filter(|p| prune && self.unchanged_inputs(&p.expression))
             .filter_map(|p| {
                 rebind_bound_expr_to_dtype(&p.expression, &self.physical)
                     .ok()
@@ -122,6 +100,22 @@ impl SchemaProjection {
             })
             .collect();
         demand.inputs(masks.into(), predicates)
+    }
+
+    // A matching name and type alone cannot establish identity after a field-ID remap.
+    fn unchanged_inputs(&self, expr: &BoundExpression) -> bool {
+        if expr.is_root() {
+            return false;
+        }
+        if expr.children().iter().any(BoundExpression::is_root) {
+            return expr
+                .physical_field(&self.table)
+                .and_then(|id| self.unchanged_column(id))
+                .is_some_and(|id| Some(id) == expr.physical_field(&self.physical));
+        }
+        expr.children()
+            .iter()
+            .all(|child| self.unchanged_inputs(child))
     }
 
     pub(crate) const fn table_dtype(&self) -> &DType {
@@ -257,15 +251,6 @@ struct ProjectedIndex {
     projection: Arc<SchemaProjection>,
 }
 
-impl ProjectedIndex {
-    fn compatible(&self, expr: &BoundExpression) -> bool {
-        crate::plan::fields::unchanged_inputs(
-            expr,
-            &[&self.projection.table, &self.projection.physical],
-        )
-    }
-}
-
 impl SecondaryIndex for ProjectedIndex {
     fn has_membership_index(&self, column: FieldOrdinal) -> bool {
         self.projection
@@ -274,7 +259,7 @@ impl SecondaryIndex for ProjectedIndex {
     }
 
     fn index_cost(&self, predicate: &BoundExpression) -> Option<EvidenceCost> {
-        if !self.compatible(predicate) {
+        if !self.projection.unchanged_inputs(predicate) {
             return None;
         }
         self.source.index_cost(predicate)
@@ -286,7 +271,7 @@ impl SecondaryIndex for ProjectedIndex {
         rows: Range<u64>,
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
-        if !self.compatible(predicate) {
+        if !self.projection.unchanged_inputs(predicate) {
             return Box::pin(async { Ok(IndexEvidence::Unknown) });
         }
         self.source.eval_index(predicate, rows, io)

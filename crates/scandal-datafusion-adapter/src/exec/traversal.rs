@@ -2,12 +2,17 @@
 
 use std::sync::Arc;
 
-use arrow_schema::SortOptions;
+use arrow_schema::{Schema, SchemaRef, SortOptions};
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+use datafusion::physical_plan::PlanProperties;
 use scandal::format::{ScanRequirements, ZoneRankingHint};
+use scandal::kernel::{NullsOrder, SortDirection};
 use scandal::operator::scan::ScanOrder;
-use scandal::plan::FieldOrdinal;
+use scandal::plan::{ColumnOrdering, FieldOrdinal};
 
-use super::{ScandalExec, build_plan_properties_with_orderings, certified_orderings_for};
+use super::stream::build_plan_properties_with_ordering;
+use super::{ScandalExec, ScandalTable};
 
 #[derive(Clone, Debug)]
 pub(super) enum Traversal {
@@ -16,6 +21,47 @@ pub(super) enum Traversal {
 }
 
 impl Traversal {
+    pub(super) fn properties(
+        &self,
+        table: &ScandalTable,
+        schema: &Schema,
+        projected: &SchemaRef,
+        projection: &[usize],
+        partitions: usize,
+    ) -> Arc<PlanProperties> {
+        let ordering = if partitions == 1 && matches!(self, Self::Unordered) {
+            table
+                .plan()
+                .physical_ordering()
+                .and_then(|keys| Self::project_ordering(schema, projection, keys))
+        } else {
+            None
+        };
+        Arc::new(build_plan_properties_with_ordering(
+            projected, partitions, ordering,
+        ))
+    }
+
+    fn project_ordering(
+        schema: &Schema,
+        projection: &[usize],
+        keys: Vec<ColumnOrdering>,
+    ) -> Option<LexOrdering> {
+        // Only the contiguous leading keys survive. Resolve in the table first
+        // so a virtual row address cannot stand in for a missing physical key.
+        LexOrdering::new(keys.into_iter().map_while(|key| {
+            let ordinal = schema.index_of(&key.column).ok()?;
+            let slot = projection.iter().position(|&idx| idx == ordinal)?;
+            Some(PhysicalSortExpr {
+                expr: Arc::new(Column::new(&key.column, slot)),
+                options: SortOptions {
+                    descending: key.order.direction == SortDirection::Descending,
+                    nulls_first: key.order.nulls == NullsOrder::First,
+                },
+            })
+        }))
+    }
+
     pub(super) fn zone_hint(&self) -> Option<ZoneRankingHint> {
         let Self::BestFirst(column, options) = self else {
             return None;
@@ -56,18 +102,26 @@ impl ScandalExec {
     /// Output order requested from the scan engine.
     #[must_use]
     pub fn order_mode(&self) -> ScanOrder {
-        if self.output_partitions == 1
-            && matches!(self.traversal, Traversal::Unordered)
-            && self.table.plan().physical_ordering().is_some()
-        {
+        if self.cache.output_ordering().is_some() {
             ScanOrder::RowOrdered
         } else {
             ScanOrder::Unordered
         }
     }
 
+    pub(super) fn refresh_properties(&mut self) {
+        self.cache = self.traversal.properties(
+            &self.table,
+            &self.table_schema,
+            &self.projected_schema,
+            &self.projection,
+            self.output_partitions,
+        );
+    }
+
     pub(crate) fn can_attach_zone_sort(&self) -> bool {
         matches!(self.traversal, Traversal::Unordered)
+            && self.order_mode() == ScanOrder::Unordered
             && self.limit.is_none()
             && !self.has_deletes()
     }
@@ -98,15 +152,51 @@ impl ScandalExec {
             return next;
         }
         next.traversal = Traversal::BestFirst(col, options);
-        let p = output_partitions.max(1);
-        next.output_partitions = p;
-        let orderings =
-            certified_orderings_for(&next.table, &next.projected_schema, p, next.order_mode());
-        next.cache = Arc::new(build_plan_properties_with_orderings(
-            &next.projected_schema,
-            p,
-            orderings,
-        ));
+        next.output_partitions = output_partitions.max(1);
+        next.refresh_properties();
         next
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_schema::{DataType, Field, Schema, SortOptions};
+    use datafusion::physical_expr::expressions::Column;
+    use scandal::plan::{ColumnOrdering, SortOrder};
+
+    use super::Traversal;
+
+    #[test]
+    fn projected_order_stops_at_missing_key_and_uses_output_slots() -> Result<(), &'static str> {
+        let schema = Schema::new(
+            ["a", "b", "c"]
+                .map(|name| Field::new(name, DataType::Int32, true))
+                .to_vec(),
+        );
+        let keys = || {
+            ["a", "b", "c"]
+                .map(|name| ColumnOrdering {
+                    column: name.to_string(),
+                    order: SortOrder::ascending_sql(),
+                })
+                .to_vec()
+        };
+        assert!(Traversal::project_ordering(&schema, &[1, 2], keys()).is_none());
+        let Some(order) = Traversal::project_ordering(&schema, &[2, 0, 0], keys()) else {
+            return Err("missing leading sort key");
+        };
+        assert_eq!(order.len(), 1);
+        assert_eq!(
+            order[0].expr.downcast_ref::<Column>().map(Column::index),
+            Some(1)
+        );
+        assert_eq!(
+            order[0].options,
+            SortOptions {
+                descending: false,
+                nulls_first: false
+            }
+        );
+        Ok(())
     }
 }

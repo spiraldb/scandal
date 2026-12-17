@@ -184,24 +184,12 @@ impl DeleteSource for ChainedDeleteSource {
 
 /// Immutable manifest and file metadata. Each expansion evaluates the current
 /// request's filters before attaching positional deletes to surviving files.
-/// Resolved Iceberg v2 equality-delete specification for declarative lowering.
-#[derive(Clone, Debug)]
-pub struct EqualityDeleteSpec {
-    /// Key column names used by this equality-delete file.
-    pub key_columns: Vec<String>,
-    /// Declarative delete source evaluated against surviving rows.
-    pub delete_source: Arc<dyn DeleteSource>,
-}
-
-/// Snapshot-level Iceberg [`LazyNode`].
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct IcebergSnapshotNode {
     row_count: u64,
     dtype: DType,
-    manifests: Vec<ManifestContent>,
     files: Arc<[Arc<SnapshotFile>]>,
     scope: ExpansionScope,
-    equality_deletes: Vec<EqualityDeleteSpec>,
 }
 
 impl IcebergSnapshotNode {
@@ -211,6 +199,9 @@ impl IcebergSnapshotNode {
         manifests: Vec<ManifestContent>,
         files: Vec<DataFileEntry>,
     ) -> VortexResult<Self> {
+        if manifests.contains(&ManifestContent::EqualityDeletes) {
+            vortex_bail!("Iceberg v2 equality-delete manifests are unsupported");
+        }
         let mut row_count = 0_u64;
         let mut scope = ExpansionScope::Independent;
         let mut indexed = Vec::with_capacity(files.len());
@@ -230,18 +221,9 @@ impl IcebergSnapshotNode {
         Ok(Self {
             row_count,
             dtype,
-            manifests,
             files: indexed.into(),
             scope,
-            equality_deletes: Vec::new(),
         })
-    }
-
-    /// Attaches resolved Iceberg v2 [`EqualityDeleteSpec`]s to this snapshot.
-    #[must_use]
-    pub fn with_equality_deletes(mut self, specs: Vec<EqualityDeleteSpec>) -> Self {
-        self.equality_deletes = specs;
-        self
     }
 
     async fn expand_inner(
@@ -250,14 +232,6 @@ impl IcebergSnapshotNode {
         request: &ExpansionRequest,
         io: &mut IoContext<'_>,
     ) -> VortexResult<Arc<Plan>> {
-        // Phase 1: Inspect DELETES / EqualityDeletes manifests first (`R7`).
-        if self.manifests.contains(&ManifestContent::EqualityDeletes)
-            && self.equality_deletes.is_empty()
-        {
-            vortex_bail!(
-                "Iceberg v2 equality-delete manifest present without a resolved EqualityDeleteSpec"
-            );
-        }
         // Only this manifest pass uses this predicate snapshot. The scan binds
         // surviving lazy files as it admits them. Snapshot deletes stay here.
         let file = request.for_file(&self.dtype, false);
@@ -282,12 +256,6 @@ impl IcebergSnapshotNode {
             .map(|file| file.plan(self.scope, !demand.compaction_allowed()))
             .collect::<VortexResult<Vec<_>>>()?;
         let mut data = Plan::try_from_partitions(self.dtype.clone(), eligible)?;
-        for spec in &self.equality_deletes {
-            data = Arc::new(Plan::Deleted {
-                data,
-                deletes: Arc::clone(&spec.delete_source),
-            });
-        }
         if collect_parts && self.scope == ExpansionScope::Container {
             let width = io.admission_width(Some(&file));
             data = data.expand_files(&file, io, width).await?;

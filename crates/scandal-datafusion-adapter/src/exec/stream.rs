@@ -458,20 +458,16 @@ pub(super) fn try_dummy_non_null_array(dt: &DataType, len: usize) -> Option<Arro
 }
 
 pub(crate) fn build_plan_properties(schema: &SchemaRef, partitions: usize) -> PlanProperties {
-    build_plan_properties_with_orderings(schema, partitions, Vec::new())
+    build_plan_properties_with_ordering(schema, partitions, None)
 }
 
-pub(crate) fn build_plan_properties_with_orderings(
+pub(super) fn build_plan_properties_with_ordering(
     schema: &SchemaRef,
     partitions: usize,
-    orderings: Vec<LexOrdering>,
+    ordering: Option<LexOrdering>,
 ) -> PlanProperties {
     let p = partitions.max(1);
-    let eq = if orderings.is_empty() {
-        EquivalenceProperties::new(Arc::clone(schema))
-    } else {
-        EquivalenceProperties::new_with_orderings(Arc::clone(schema), orderings)
-    };
+    let eq = EquivalenceProperties::new_with_orderings(Arc::clone(schema), ordering);
     PlanProperties::new(
         eq,
         Partitioning::UnknownPartitioning(p),

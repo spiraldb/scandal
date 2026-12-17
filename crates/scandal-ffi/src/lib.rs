@@ -25,10 +25,7 @@ pub use runtime::{
     scandal_runtime_with_io_callbacks,
 };
 pub use scan::{scandal_scan_open, scandal_scan_open_split};
-pub use split::{
-    ScandalSplits, scandal_splits_free, scandal_splits_json_free, scandal_splits_len,
-    scandal_splits_to_json, scandal_table_split,
-};
+pub use split::{ScandalSplits, scandal_splits_free, scandal_splits_len, scandal_table_split};
 pub use table::{
     ScandalTable, scandal_open_parquet_file, scandal_open_vortex_file, scandal_table_free,
     scandal_table_schema,

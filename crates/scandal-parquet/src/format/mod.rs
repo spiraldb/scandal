@@ -33,7 +33,6 @@ use crate::{ParquetBloomStore, ParquetSchemaMap};
 #[derive(Clone, Debug)]
 pub struct ParquetFormat {
     session: VortexSession,
-    target_schema: Option<scandal::plan::SchemaEvolution>,
 }
 
 impl ParquetFormat {
@@ -41,17 +40,7 @@ impl ParquetFormat {
     /// alone: each scan reads the page indexes its plan needs.
     #[must_use]
     pub const fn new(session: VortexSession) -> Self {
-        Self {
-            session,
-            target_schema: None,
-        }
-    }
-
-    /// Configures a target logical [`scandal::plan::SchemaEvolution`] for opened files.
-    #[must_use]
-    pub fn with_target_schema(mut self, schema: scandal::plan::SchemaEvolution) -> Self {
-        self.target_schema = Some(schema);
-        self
+        Self { session }
     }
 }
 
@@ -74,10 +63,7 @@ impl FileFormat for ParquetFormat {
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         async move {
-            let mut file = ParquetFile::open(object, self.session.clone(), io).await?;
-            if let Some(schema) = &self.target_schema {
-                file = file.with_target_schema(schema.clone());
-            }
+            let file = ParquetFile::open(object, self.session.clone(), io).await?;
             Ok(Arc::new(file) as Arc<dyn LazyNode>)
         }
         .boxed()
@@ -101,7 +87,6 @@ pub struct ParquetFile {
     row_count: u64,
     session: VortexSession,
     page_indexes: PageIndexes,
-    target_schema: Option<scandal::plan::SchemaEvolution>,
 }
 
 impl ParquetFile {
@@ -141,31 +126,7 @@ impl ParquetFile {
             row_count,
             session,
             page_indexes,
-            target_schema: None,
         }
-    }
-
-    /// Configures a target logical [`scandal::plan::SchemaEvolution`] on this file.
-    #[must_use]
-    pub fn with_target_schema(mut self, schema: scandal::plan::SchemaEvolution) -> Self {
-        self.target_schema = Some(schema);
-        self
-    }
-
-    /// Extracts top-level Parquet field IDs from the file's schema descriptor.
-    #[must_use]
-    pub fn field_ids(&self) -> Vec<Option<i32>> {
-        self.metadata
-            .file_metadata()
-            .schema_descr()
-            .root_schema()
-            .get_fields()
-            .iter()
-            .map(|t| {
-                let info = t.get_basic_info();
-                info.has_id().then(|| info.id())
-            })
-            .collect()
     }
 
     /// The parsed footer, including page indexes when they are resident.
@@ -196,10 +157,20 @@ impl LazyNode for ParquetFile {
         true
     }
 
-    fn dtype(&self) -> &DType {
-        self.target_schema
-            .as_ref()
-            .map_or_else(|| self.schema_map.vortex_dtype(), |s| s.table_dtype())
+    fn field_ids(&self) -> Option<Vec<Option<i32>>> {
+        Some(
+            self.metadata
+                .file_metadata()
+                .schema_descr()
+                .root_schema()
+                .get_fields()
+                .iter()
+                .map(|t| {
+                    let info = t.get_basic_info();
+                    info.has_id().then(|| info.id())
+                })
+                .collect(),
+        )
     }
 
     fn physical_ordering(&self) -> Option<Vec<ColumnOrdering>> {
@@ -221,7 +192,15 @@ impl LazyNode for ParquetFile {
                 break;
             }
             let col_descr = schema_descr.column(col_idx);
-            if col_descr.path().parts().len() != 1 || col_descr.max_rep_level() != 0 {
+            if matches!(
+                col_descr.physical_type(),
+                parquet::basic::Type::FLOAT
+                    | parquet::basic::Type::DOUBLE
+                    | parquet::basic::Type::INT96
+            ) || col_descr.logical_type_ref() == Some(&parquet::basic::LogicalType::Float16)
+                || col_descr.path().parts().len() != 1
+                || col_descr.max_rep_level() != 0
+            {
                 break;
             }
             out.push(ColumnOrdering {
@@ -245,23 +224,12 @@ impl LazyNode for ParquetFile {
         (!out.is_empty()).then_some(out)
     }
 
-    fn row_domain(&self) -> scandal::RowDomain {
-        scandal::RowDomain::Exact(self.row_count)
+    fn dtype(&self) -> &DType {
+        self.schema_map.vortex_dtype()
     }
 
-    fn split_descriptor(&self) -> Option<scandal::SplitDescriptor> {
-        Some(scandal::SplitDescriptor::new(
-            0..self.row_count,
-            self.row_count,
-            vec![scandal::SplitObjectDescriptor {
-                format: "parquet".to_owned(),
-                uri: self.object.identity.location.as_ref().to_owned(),
-                size_bytes: self.object.object_len_bytes.or(Some(self.file_len)),
-                row_count: Some(self.row_count),
-                metadata: std::collections::BTreeMap::new(),
-            }],
-            Vec::new(),
-        ))
+    fn row_domain(&self) -> scandal::RowDomain {
+        scandal::RowDomain::Exact(self.row_count)
     }
 
     fn exact_summary_with_budget(
@@ -287,16 +255,10 @@ impl LazyNode for ParquetFile {
     }
 
     fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
-        if self.target_schema.is_some() {
-            return None;
-        }
         self.metadata_partial(&MetadataRequest::Exact(request.clone()))
     }
 
     fn value_bound(&self, request: &ValueBound) -> Option<Scalar> {
-        if self.target_schema.is_some() {
-            return None;
-        }
         self.metadata_partial(&MetadataRequest::Bound(request.clone()))
     }
 
@@ -305,29 +267,10 @@ impl LazyNode for ParquetFile {
         request: &'a ExpansionRequest,
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        async move {
-            if let Some(evol) = &self.target_schema {
-                let mut scan_req = scandal::operator::scan::ScanRequest::new(
-                    None,
-                    scandal::plan::Emit::project_all(self.schema_map.vortex_dtype()),
-                );
-                if let Some(deletes) = request.deletes() {
-                    scan_req = scan_req.with_deletes(Arc::clone(deletes));
-                }
-                let phys_req = scan_req.for_expansion(&self.session);
-                let plan = self.plan_file(&phys_req, io).await?.into_plan(&phys_req);
-                let ids = self.field_ids();
-                return evol.evolve_plan(plan, Some(&ids));
-            }
-            Ok(self.plan_file(request, io).await?.into_plan(request))
-        }
-        .boxed()
+        async move { Ok(self.plan_file(request, io).await?.into_plan(request)) }.boxed()
     }
 
     fn has_membership_index(&self, column: FieldOrdinal) -> bool {
-        if self.target_schema.is_some() {
-            return false;
-        }
         ParquetBloomStore::leaf(&self.schema_map, column).is_some_and(|leaf| {
             self.metadata.row_groups().iter().any(|rg| {
                 rg.columns()

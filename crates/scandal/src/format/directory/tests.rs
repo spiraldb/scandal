@@ -427,3 +427,35 @@ fn snapshot_cannot_replay_another_schedulers_object_slot() -> VortexResult<()> {
     assert!(snapshot.prepare(request, ScanOrder::Unordered).is_err());
     Ok(())
 }
+
+#[test]
+fn deferred_file_cannot_bypass_a_second_directorys_field_ids() -> VortexResult<()> {
+    let evolution = crate::plan::SchemaEvolution::from_fields(
+        vec![crate::plan::TargetField::new("key", int(Nullability::NonNullable)).with_field_id(7)],
+        Nullability::NonNullable,
+    );
+    let dtype = evolution.table_dtype().clone();
+    let format = Arc::new(StubFormat {
+        dtype: dtype.clone(),
+        rows: 1,
+        opened: AtomicUsize::new(0),
+    });
+    let file = ObjectSpec::nvme("file", None);
+    let root = Directory::new(dtype)
+        .unopened(file.clone(), format.clone())
+        .into_plan()?;
+    let Plan::Lazy(descriptor) = root.as_ref() else {
+        panic!("expected a single lazy file")
+    };
+    assert!(
+        Directory::evolving(evolution.clone())
+            .opened(descriptor.clone())
+            .into_plan()
+            .is_err()
+    );
+    Directory::evolving(evolution)
+        .unopened(file, format.clone())
+        .into_snapshot()?;
+    assert_eq!(format.opened.load(Ordering::Relaxed), 0);
+    Ok(())
+}
