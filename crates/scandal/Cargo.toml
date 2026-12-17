@@ -15,6 +15,7 @@ tokio = ["dep:tokio"]
 vortex-io = ["dep:vortex-io"]
 
 [dependencies]
+allocator-api2 = "0.2.21"
 alp = { workspace = true }
 arc-swap = { workspace = true }
 blake3 = { workspace = true }

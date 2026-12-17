@@ -6,12 +6,14 @@ use std::ops::Range;
 
 use vortex_error::VortexResult;
 
+use super::ahead::Offers;
 use super::cluster::{MergeRunCursor, ZoneClusterPlanner};
 use super::key::MergeKey;
 use super::overlap::Overlap;
 use super::plan_io::MergePlanIo;
 use super::projection::MergeProjection;
-use crate::kernel::SortOrder;
+use crate::io::IoScheduler;
+use crate::kernel::{DuplicateKeyPolicy, SortOrder};
 use crate::operator::ordered::ZoneKeySpans;
 use crate::plan::IoRequest;
 use crate::plan::ordered::OrderedWindow;
@@ -36,6 +38,7 @@ pub(super) enum Window<K> {
         windows: Vec<Option<OrderedWindow>>,
         requests: Vec<IoRequest>,
         reuse: bool,
+        offers: Offers,
     },
 }
 
@@ -68,6 +71,8 @@ impl<K: MergeKey> WindowPlanner<K> {
         active: Option<Overlap<K>>,
         page_rows: usize,
         projection: &MergeProjection,
+        scheduler: &IoScheduler,
+        policy: DuplicateKeyPolicy,
     ) -> VortexResult<Window<K>> {
         // Validate supplied bounds and decoded replacements in that order.
         // Even a single run may have millions of entries to validate.
@@ -111,7 +116,9 @@ impl<K: MergeKey> WindowPlanner<K> {
             )?;
         }
         let reuse = overlap.needs_refill();
+        let offers = Offers::for_pages(&windows, &requests, projection, scheduler, policy);
         Ok(Window::Keys {
+            offers,
             overlap,
             windows,
             requests,

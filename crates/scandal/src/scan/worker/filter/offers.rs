@@ -4,6 +4,39 @@
 use super::*;
 use crate::scan::compute::offers::{Admission, Fusion, Offers};
 
+#[cfg(test)]
+mod tests;
+
+impl Fusion {
+    /// Only a single contiguous payload between already admitted filters
+    /// can join this wave. The scheduler still decides the physical span.
+    fn payload_bridge(filters: &[IoRequest], payload: &[IoRequest]) -> Option<IoRequest> {
+        let &[candidate] = payload else {
+            return None;
+        };
+        let range = candidate.target.read.response_range(None)?;
+        if range.is_empty() || !candidate.placement().is_host() {
+            return None;
+        }
+        let mut left = false;
+        let mut right = false;
+        for filter in filters {
+            if filter.target.object == candidate.target.object
+                && filter.placement() == candidate.placement()
+                && let Some(span) = filter.target.read.response_range(None)
+                && !span.is_empty()
+            {
+                left |= span.end == range.start;
+                right |= span.start == range.end;
+                if left && right {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+}
+
 impl ScanWorker {
     pub(super) fn submit_filter_io(
         &mut self,
@@ -23,8 +56,10 @@ impl ScanWorker {
             .selectivity_ppm(idx)
             .unwrap_or(0);
         let hint_codes = dictionary && observed > 0;
-        let hint_payload =
-            !matches!(resume, FilterContinuation::DictCodes { .. }) && observed > 500_000;
+        let hint_payload = !matches!(resume, FilterContinuation::DictCodes { .. })
+            && observed > 500_000
+            && self.registration.options.late_mat_gate.mode
+                != crate::kernel::LateMaterializationMode::AlwaysLate;
         // A terminal filter without a payload has no optional reads.
         let no_payload = cursor.remaining().len() == 1
             && matches!(resume, FilterContinuation::Fields { .. })
@@ -90,17 +125,18 @@ impl ScanWorker {
         if hint_payload {
             hints.extend_from_slice(&offers.payload);
         }
-        if let Some(fusion) = fusion
-            && self.maybe_fuse_late_mat_reads(
+        if let Some(fusion) = fusion {
+            let bridge = self.maybe_fuse_late_mat_reads(
                 &mut execution,
                 step,
                 &buffers,
                 &mut reads,
                 fusion,
                 offers,
-            )
-        {
-            self.flush_telemetry();
+            );
+            if !hint_payload {
+                hints.extend(bridge);
+            }
         }
         self.submit_with_hints(
             execution,
@@ -204,7 +240,7 @@ impl ScanWorker {
         reads: &mut ReadDependencies,
         fusion: Fusion,
         offers: Offers,
-    ) -> bool {
+    ) -> Option<IoRequest> {
         let gate = self.registration.options.late_mat_gate;
         let Fusion {
             row_sel_ppm,
@@ -229,6 +265,7 @@ impl ScanWorker {
         if !staged {
             reads.extend_missing(extra_payload_raw, buffers);
         }
+        let payload_end = reads.requests().len();
 
         // Gate each list on its additional element bytes at the expected selectivity.
         let mut used_list_headroom = 0_u64;
@@ -275,7 +312,7 @@ impl ScanWorker {
                 execution.late_mat_recorded = true;
                 self.stats.morsels_with_deferred_reads += 1;
             }
-            return false;
+            return None;
         }
         let extra_filters = &reads.requests()[base_end..filter_end];
         let payload = &reads.requests()[filter_end..];
@@ -314,7 +351,8 @@ impl ScanWorker {
             execution.late_mat_recorded = true;
             execution.wave1_fused_payload = true;
             self.stats.morsels_offered_fused_reads += 1;
-            true
+            self.flush_telemetry();
+            None
         } else {
             // Admit independent filters under the same policy even when an
             // opaque child requires a later payload stage. In that case the
@@ -342,11 +380,26 @@ impl ScanWorker {
                         headroom_bytes,
                     )
             };
+            let mut bridge = None;
             if has_extra_filters
                 && ((staged && decision.should_fuse())
                     || (gate.mode == crate::kernel::LateMaterializationMode::Adaptive
                         && filters_fit()))
             {
+                // A passive hint cannot seed a transfer. Keep the payload
+                // deferred even if its bytes end up sharing a filter read.
+                if !staged
+                    && payload_end == reads.requests().len()
+                    && gate.allows_payload_bridge(
+                        profile,
+                        row_sel_ppm,
+                        total_extra_bytes,
+                        pipelined_morsels,
+                        headroom_bytes,
+                    )
+                {
+                    bridge = Fusion::payload_bridge(&reads.requests()[..filter_end], payload);
+                }
                 reads.truncate(filter_end);
                 // Read-ahead is independent of permission to chain synchronous
                 // computation across the remaining predicates.
@@ -358,7 +411,7 @@ impl ScanWorker {
                 execution.late_mat_recorded = true;
                 self.stats.morsels_with_deferred_reads += 1;
             }
-            false
+            bridge
         }
     }
 }

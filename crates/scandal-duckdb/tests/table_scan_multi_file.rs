@@ -28,6 +28,9 @@ use vortex::dtype::{DType, Nullability, PType, StructFields};
 use vortex::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
 
+#[path = "table_scan_multi_file/limit.rs"]
+mod limit;
+
 /// Rows per file; three files differ in every column so a dropped or repeated file shows.
 const ROWS_PER_FILE: i64 = 70_000;
 const FILES: i64 = 3;
