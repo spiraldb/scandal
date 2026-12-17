@@ -28,6 +28,26 @@ class Measurements(unittest.TestCase):
         self.assertIsNone(results["taxi"]["data"]["pairs"]["duck-vx"]["s3"][2][0])
         self.assertEqual(results["scaling"]["data"]["duck-vx"][-1], [1.508459, 2.007958])
 
+    def test_pinned_cores_preserves_coverage_and_sums_query_medians(self):
+        source = m.DOCS / "measurements/xeon-20261217-cores/samples.csv"
+        panels = m.pinned_cores(source)
+        duck = panels["duck-vx"]
+        self.assertEqual(duck["CB-Q23"]["cores"], [1, 4, 8, 16])
+        self.assertNotIn("CB-Q23", panels["df-pq"])
+        self.assertNotIn("combined", panels["df-vx"]["Q1"])
+        self.assertAlmostEqual(duck["Q12"]["combined"][-1], 135.617789)
+        self.assertAlmostEqual(duck["SF10"]["combined"][-1], 380.834946)
+        self.assertAlmostEqual(duck["SF10"]["bcf54763"][0], 4178.87522, places=4)
+
+    def test_reject_incomplete_or_duplicate_pinned_sweep(self):
+        lines = (m.DOCS / "measurements/xeon-20261217-cores/samples.csv").read_text().splitlines()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "samples.csv"
+            for rows, reason in [(lines[:-1], "missing"), (lines + [lines[1]], "duplicate")]:
+                path.write_text("\n".join(rows))
+                with self.assertRaisesRegex(ValueError, reason):
+                    m.pinned_cores(path)
+
     def test_incomplete_duplicate_and_stale_sql(self):
         lines = (m.DOCS / "qualification/tokio-turns/warm.csv").read_text().splitlines()
         with tempfile.TemporaryDirectory() as temp:
@@ -89,7 +109,8 @@ class Publication(unittest.TestCase):
         docs.mkdir()
         (docs / "measurements").mkdir()
         (docs / "qualification").symlink_to(m.DOCS / "qualification")
-        (docs / "measurements/m5-storage").symlink_to(m.DOCS / "measurements/m5-storage")
+        for name in ("m5-storage", "xeon-20261217-cores"):
+            (docs / "measurements" / name).symlink_to(m.DOCS / "measurements" / name)
         for file in ("README.md", "docs/BENCHMARKS.md", "docs/docs.html"):
             shutil.copyfile(m.ROOT / file, root / file)
         self.index = root / "published.json"

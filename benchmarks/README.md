@@ -14,6 +14,8 @@ python3 benchmarks/bench.py render
 
 `render` recomputes [the report](../docs/results.md) and [website data](../docs/results.js) and replaces the marked sections in the [README](../README.md), [benchmark notes](../docs/BENCHMARKS.md) and [taxi example](../docs/docs.html). Open [the interactive page](../docs/benchmarks.html) directly in a browser. The generated script works over file URLs. CI runs the offline tests and checks for stale output without timing queries.
 
+The [pinned physical-core study](../docs/measurements/xeon-20261217-cores/README.md) is separate from the six publication suites. `render` validates its sample CSV and generates [core-data.js](../docs/core-data.js) for the interactive chart. Running the `scaling` suite refreshes only the configured-worker comparison.
+
 `export` writes the same records as JSON on stdout. For example, a template can read `sql.data.summary["TPC-H SF1"]["df-pq"].ratio`. Each record includes the selected run name, source, label and measurements. SQL timings are milliseconds. Each query has four medians in order of native Parquet, Scandal Parquet, upstream Vortex v1 and Scandal Vortex. The headline is the geometric mean of the per-query Scandal / baseline time ratios. Below 1 favors Scandal.
 
 The original SQL data covers 124 paired comparisons on a Xeon. Taxi, scaling and storage came from separate M5 runs. The historical probes and merge figures are rounded summaries with links to their original reports. The old storage simulation used 50 ms. Current binaries use 30 ms. Compare like-for-like runs.

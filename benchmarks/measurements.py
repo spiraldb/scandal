@@ -116,6 +116,39 @@ def taxi(source, rounds):
     return dict(pairs=pairs, files=links, checks=checks)
 
 
+def pinned_cores(path):
+    """The pinned-core study has different hosts and coverage from the worker suite."""
+    times = {}
+    with path.open(newline="") as stream:
+        for row in csv.DictReader(stream):
+            key = row["host"], row["format"], row["query"], int(row["cores"]), row["reader"]
+            require(key not in times, f"duplicate pinned-core sample {key}")
+            times[key] = median(positive(float(row[f"sample_{i}_ms"])) for i in (1, 2, 3))
+
+    counts = [1, 2, 4, 6, 8, 12, 16]
+    tpch = ["Q1", "Q6", "Q12"]
+    data = {}
+    for host, fmt in product(HOSTS, FORMATS):
+        series = ["bcf54763", "native"]
+        queries = dict.fromkeys([*tpch, "CB-Q2", "CB-SUM", "CB-AVG"], counts)
+        if host == "duck":
+            series.insert(0, "combined")
+            queries["CB-Q23"] = [1, 4, 8, 16]  # Only the common points have a baseline.
+        panel = data[f"{host}-{fmt}"] = {}
+        for query, cores in queries.items():
+            panel[query] = {"cores": cores}
+            for reader in series:
+                values = [times.pop((host, fmt, query, n, reader), None) for n in cores]
+                require(None not in values, f"missing pinned-core sample for {host} {fmt} {query} {reader}")
+                panel[query][reader] = values
+        panel["SF10"] = {"cores": counts}
+        for reader in series:
+            panel["SF10"][reader] = [round(sum(group), 6) for group in
+                                     zip(*(panel[q][reader] for q in tpch), strict=True)]
+    require(not times, f"unexpected pinned-core samples: {list(times)}")
+    return data
+
+
 def scaling(source, workers, rounds, historical):
     # Reuse the harness validation for both engines, settings and query coverage.
     runs = scaling_report.load(Namespace(directory=source, rounds=rounds, duck_prefix="duck-after"),

@@ -1,0 +1,14 @@
+
+================================================================================================
+SUITE 1: RandomProbe Streaming Zipf(1.15) + Cold Scan-Pollution Waves (10 Waves × 1,000 Rows)
+Warm latency and logical hit rate exclude waves 1, 4 and 8. Probe reads cover all ten waves after open. Full scan includes open.
+Dataset: 6,000,000-row lineitem_sf1_orderkey (733 logical blocks of up to 8,192 rows; Cache = 6 MiB S3-FIFO + 2 MiB Pinned)
+================================================================================================
+Format     | Store    | Access Strategy            | 10-Wave ms |   Warm p50 |   Warm max | Warm Hit% |   GETs | Read MiB
+-----------+----------+----------------------------+------------+------------+------------+-----------+--------+---------
+Vortex     | s3_30ms  | Probe + S3Fifo + Pinned    |   156.96ms |     1.35ms |    33.41ms |     99.7% |    143 |    7.80
+Vortex     | s3_30ms  | Probe Uncached (0 MiB)     |   378.05ms |    34.06ms |    34.85ms |      0.0% |    424 |   17.60
+Vortex     | s3_30ms  | Full scan ×10 (estimate)   | 29828.96ms |          — |          — |         — |  14670 |   70.80
+Parquet    | s3_30ms  | Probe + S3Fifo + Pinned    |   562.92ms |    45.97ms |    46.29ms |     98.0% |    351 |   13.10
+Parquet    | s3_30ms  | Probe Uncached (0 MiB)     |   684.46ms |    47.53ms |    48.68ms |      0.0% |    705 |   24.52
+Parquet    | s3_30ms  | Full scan ×10 (estimate)   |  4970.49ms |          — |          — |         — |    620 |  174.74

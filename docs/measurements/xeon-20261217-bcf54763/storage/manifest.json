@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "suite": "storage",
+  "rounds": 5,
+  "label": "Intel Xeon 2.80 GHz, local NVMe, simulated 30 ms",
+  "workers": 8,
+  "revision": "bcf54763b1983e94ef0edefba38421a851dcce6b",
+  "dirty": false,
+  "compiler": "rustc 1.100.0-dev (994a86377 2026-12-11) (ohm-1.100.0-16)",
+  "platform": "Linux-7.0.0-1021-gcp-x86_64-with-glibc2.39",
+  "started": "2026-12-17T08:00:35.373960+00:00",
+  "profile": "samply",
+  "codegen_units": 16,
+  "cpus": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "binaries": {
+    "datafusion_tpch_clickbench": "7f5ceb15169228e2acee4fdd66e6c857d23fc931fdd0caeb3c2805e8c15f270e"
+  },
+  "files": {
+    "storage.txt": "7d20e547d5ae94dd5b9bea1a8db4990e00646a58a7ab17d8cc5fa000e4433319"
+  },
+  "commands": [
+    [
+      "datafusion_tpch_clickbench",
+      "--sf",
+      "1",
+      "--cb-rows",
+      "10000000",
+      "--df-pushdown-filters",
+      "true",
+      "--first-batch",
+      "--store",
+      "s3_30ms",
+      "--partitions",
+      "8",
+      "--iters",
+      "5",
+      "--query",
+      "Q6,CB-Q2,CB-Q24"
+    ]
+  ],
+  "inputs": {
+    "tpchgen_sf1/parquet/customer.parquet": "92dd12123e86a5866fbd1f7deaf3a7baf7437dfb9fcb158dc54ffb3d4cdd7772",
+    "tpchgen_sf1/parquet/lineitem.parquet": "ab1e119326b19c9489a37d5b33a04857cd27967ed113c10c94bf1dcd35379258",
+    "tpchgen_sf1/parquet/nation.parquet": "17e47e242ade477604cdfa3c989b6e9733cd91d700fbdd21c366cc2a6d991703",
+    "tpchgen_sf1/parquet/orders.parquet": "39cb8fe95810e21a57471b5699430473c8fcc3026e3be7ccf0b9d6cbd3eaead6",
+    "tpchgen_sf1/parquet/part.parquet": "5520854a5c658a48332d65937c664b0f9f190a76052257744fd459837ca3122e",
+    "tpchgen_sf1/parquet/partsupp.parquet": "d8df577333a3c5ea87930a384597593df70331082c336441c1fb4332f375c4e3",
+    "tpchgen_sf1/parquet/region.parquet": "00d17ee295256de8fd7ba68c9f2f4165523a48bead0eb92f6e06c6f7f734eb93",
+    "tpchgen_sf1/parquet/supplier.parquet": "d539c85822d79bdf808b671ae041f1fa5c76f87a80313085810df1d459a836c5",
+    "tpchgen_sf1/vortex/customer.vortex": "d83fa616e59fa0745390c5c5baedac93039ef275cbba3bdb610467f8f0083271",
+    "tpchgen_sf1/vortex/lineitem.vortex": "3a9ea0452aad261c4b0868bfc42d6d6f8330e5c4a0f1a5f0aeab51b0c8341a02",
+    "tpchgen_sf1/vortex/nation.vortex": "2f7872a8bfab7c2855aa945d5df9218be15d73dd9c8400cfd8cd9a6d2737ca54",
+    "tpchgen_sf1/vortex/orders.vortex": "69fad2b6d87bbb9c071b98fbe30cdf9e6125ae4667145d3a3833b53a406514e4",
+    "tpchgen_sf1/vortex/part.vortex": "275585120770f7c35bebb24e8fbed93ff9fc23c3d8e805b37bc78187029d6403",
+    "tpchgen_sf1/vortex/partsupp.vortex": "3cf40617476302582ac3fb839bdb0989dc59dbe2046c77f2532de91664762be8",
+    "tpchgen_sf1/vortex/region.vortex": "98d620813631d9cd449bb7df75c58a50fd790468b2d578a9ceed9d49578d9acc",
+    "tpchgen_sf1/vortex/supplier.vortex": "b7aeefda0ef10389187c30b3dc324b0e9b7702adbbc60dd637bbb59902259f55",
+    "clickbench_sql_10000000/parquet/hits.parquet": "06fda06adb01beabda0b527f2f1b5e93d757cf936454c15e0d29c0888586c65b",
+    "clickbench_sql_10000000/vortex/hits.vortex": "f36041e63f3e241c5377356b4c407a7e38e08392020c842a03b4100256e094ec"
+  }
+}

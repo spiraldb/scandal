@@ -1,0 +1,119 @@
+{
+  "version": 1,
+  "suite": "taxi",
+  "rounds": 5,
+  "label": "Intel Xeon 2.80 GHz, local NVMe",
+  "revision": "bcf54763b1983e94ef0edefba38421a851dcce6b",
+  "dirty": false,
+  "compiler": "rustc 1.100.0-dev (994a86377 2026-12-11) (ohm-1.100.0-16)",
+  "platform": "Linux-7.0.0-1021-gcp-x86_64-with-glibc2.39",
+  "started": "2026-12-17T08:00:35.373960+00:00",
+  "profile": "samply",
+  "codegen_units": 16,
+  "cpus": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "binaries": {
+    "taxi_df": "9bbea67c92b2c7927d7a3d270cb32e4378332ed065ebb37a4c99ed439fcf21db",
+    "taxi_duck": "e0e41ba2dd85609a1ab46bc02e62f5215b1d679d607708f245d7db64e9bfc51c"
+  },
+  "files": {
+    "taxi-local-df-dense.csv": "bb6fb68e5ceab7d99713f0666c3a3b80919a70bc1482d68666a56e9788fe57e8",
+    "taxi-local-duck-dense.csv": "d3ca892e038207b1cd106c32058fb2f70299cc4aa56400343ff9d6d7a92e2dde",
+    "taxi-local-df-selective.csv": "525d1f74b1bce52825868543752be99e83656db27fb3a73265789ee2ee369501",
+    "taxi-local-duck-selective.csv": "e5da614d60e9d61117c76d51ce6f6e545645190c4b6c5626a07eeee38cf206da",
+    "taxi-local-df-limit.csv": "043daf66f1320c55a1fddbf84178ded19f03f093877fd14f13fdd158f0189035",
+    "taxi-local-duck-limit.csv": "deb6153fb1cc5853a75cc6e173d76b833c4e2178b071f480524098bfe71f08ce",
+    "taxi-s3-df-dense.csv": "9dcda7f5427e2c9d85f3b154d287c5944f0ede4270c11bba887471b115e8f270",
+    "taxi-s3-duck-dense.csv": "f834084f299c9e00014eaa4fcb9859560a680a79a09b8e946e3f59e4087d6219",
+    "taxi-s3-df-selective.csv": "bb9cca8177fb8bb0ecf3af0d6f26367f26823f804c363012e5854a8380e93537",
+    "taxi-s3-duck-selective.csv": "045f81639d801315f68a9806439d71a3ad0aa47f36a9af5bbb5b4589f3bd4bd5",
+    "taxi-s3-df-limit.csv": "1bd29481415eb1cc3ebb557413e4e666362db8dcdf369ee6c550cd638f568f43",
+    "taxi-s3-duck-limit.csv": "e4d00dc22b1cf79fa971968c5b9ca329e77835d1cc991ca5d1bbf53b2231ae0e"
+  },
+  "commands": [
+    [
+      "taxi_df",
+      "5",
+      "<mirror>",
+      "dense"
+    ],
+    [
+      "taxi_duck",
+      "5",
+      "<mirror>",
+      "dense"
+    ],
+    [
+      "taxi_df",
+      "5",
+      "<mirror>",
+      "selective"
+    ],
+    [
+      "taxi_duck",
+      "5",
+      "<mirror>",
+      "selective"
+    ],
+    [
+      "taxi_df",
+      "5",
+      "<mirror>",
+      "limit"
+    ],
+    [
+      "taxi_duck",
+      "5",
+      "<mirror>",
+      "limit"
+    ],
+    [
+      "taxi_df",
+      "5",
+      "s3",
+      "dense"
+    ],
+    [
+      "taxi_duck",
+      "5",
+      "s3",
+      "dense"
+    ],
+    [
+      "taxi_df",
+      "5",
+      "s3",
+      "selective"
+    ],
+    [
+      "taxi_duck",
+      "5",
+      "s3",
+      "selective"
+    ],
+    [
+      "taxi_df",
+      "5",
+      "s3",
+      "limit"
+    ],
+    [
+      "taxi_duck",
+      "5",
+      "s3",
+      "limit"
+    ]
+  ],
+  "inputs": {
+    "taxi.parquet": "cc525c95916d4f09b73e146d2d1016c9c4d5162d477ce8b36d6fad4c12bc1e94",
+    "taxi.vortex": "6039d44e84e41a7dd42ec8eb6fcdf1dfc1e68316f1b28e3c2d66a6e1ab61ac13"
+  }
+}
