@@ -47,6 +47,7 @@ impl Balance {
 /// for reporting and deciding whether an oversize transfer can make progress.
 pub(super) struct Pool {
     capacity_bytes: AtomicUsize,
+    prefetch_target: AtomicUsize,
     total_bytes: AtomicUsize,
     resident_bytes: AtomicUsize,
     /// Serializes resident subset changes against progress claims, and protects
@@ -58,6 +59,7 @@ impl Pool {
     pub(super) fn new(capacity_bytes: usize) -> Self {
         Self {
             capacity_bytes: AtomicUsize::new(capacity_bytes),
+            prefetch_target: AtomicUsize::new(usize::MAX),
             total_bytes: AtomicUsize::new(0),
             resident_bytes: AtomicUsize::new(0),
             balance: Mutex::default(),
@@ -72,9 +74,14 @@ impl Pool {
         self.capacity_bytes.store(capacity_bytes, Ordering::Relaxed);
     }
 
+    pub(super) fn set_prefetch_target(&self, bytes: Option<usize>) {
+        self.prefetch_target
+            .store(bytes.unwrap_or(usize::MAX), Ordering::Relaxed);
+    }
+
     pub(super) fn prefetch_ceiling(&self) -> usize {
         let cap = self.capacity_bytes();
-        cap - cap / 4
+        (cap - cap / 4).min(self.prefetch_target.load(Ordering::Relaxed))
     }
 
     pub(super) fn total_bytes(&self) -> usize {
@@ -135,11 +142,12 @@ impl Pool {
                 ReservationPolicy::Resident | ReservationPolicy::AllowOneOversize
             )
             .then(|| self.balance.lock());
-            let cap = self.limit(policy, bytes);
             let granted = self
                 .total_bytes
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                    used.checked_add(bytes).filter(|&next| next <= cap)
+                    // A retry can see both new usage and a new prefetch target.
+                    used.checked_add(bytes)
+                        .filter(|&next| next <= self.limit(policy, bytes))
                 })
                 .is_ok();
             if granted && policy == ReservationPolicy::Resident {

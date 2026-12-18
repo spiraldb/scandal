@@ -2,17 +2,18 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, OnceLock, Weak};
 use std::thread;
 
 use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::budget::HostMemoryAccountant;
+use crate::io::{DeviceId, MemoryPlacement};
 use crate::sync::{OrderBuffer, OrderedStep};
 
 use super::super::segment_cache::DetachPolicy;
-use super::{BudgetAcquire, BudgetIntent, PioneerKey, SegmentBudget};
+use super::{BudgetAcquire, BudgetIntent, PioneerKey, SegmentBudget, TransferPolicy};
 
 #[test]
 fn s9_detach_on_retain_prevents_4000x_slice_pinning() {
@@ -283,4 +284,92 @@ fn quantized_grants_fall_back_to_exact_and_failed_growth_restores_spare() {
     assert_eq!(acc.used.load(Ordering::Acquire), 4 * MIB);
     drop((first, cached));
     assert_eq!(acc.used.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn host_prefetch_target_counts_live_claims_without_limiting_demand_or_devices() {
+    let device = MemoryPlacement::Device(DeviceId(7));
+    let budget = SegmentBudget::new(100).with_device_limit(DeviceId(7), 100);
+    let controller = budget.clone();
+    let cached = budget.try_reserve_resident_bytes(15).expect("cache");
+    let active = budget.try_force_acquire(10).expect("active");
+    controller.set_prefetch_target(Some(40));
+    let rebound = controller
+        .clone()
+        .with_accountant(Arc::new(CappedAccountant {
+            cap: 100,
+            used: AtomicUsize::new(0),
+        }));
+    assert_eq!(budget.prefetch_headroom_bytes(), 15);
+    assert!(budget.allows_prefetch(15));
+    assert!(!budget.allows_prefetch_for(16, MemoryPlacement::Host));
+    assert!(matches!(
+        budget.try_acquire(16, BudgetIntent::Speculative),
+        BudgetAcquire::Declined
+    ));
+    let read = budget
+        .acquire_transfer(15, MemoryPlacement::Host, TransferPolicy::Speculative)
+        .expect("transfer")
+        .expect("exact fit");
+
+    controller.set_prefetch_target(Some(0));
+    assert_eq!(rebound.prefetch_headroom_bytes(), 40);
+    assert_eq!(budget.total_bytes(), 40);
+    assert_eq!(budget.prefetch_headroom_bytes(), 0);
+    assert!(matches!(
+        budget.try_acquire(60, BudgetIntent::UnrankedDemand),
+        BudgetAcquire::Granted(_)
+    ));
+    assert!(matches!(
+        budget.try_acquire_for(75, device, BudgetIntent::Speculative),
+        BudgetAcquire::Granted(_)
+    ));
+    drop((read, active, cached));
+    assert!(matches!(
+        budget.try_acquire(1, BudgetIntent::Speculative),
+        BudgetAcquire::Declined
+    ));
+    controller.set_prefetch_target(None);
+    assert_eq!(budget.prefetch_headroom_bytes(), 75);
+    controller.set_prefetch_target(Some(90));
+    assert!(matches!(
+        budget.try_acquire(76, BudgetIntent::Speculative),
+        BudgetAcquire::Declined
+    ));
+}
+
+#[derive(Debug, Default)]
+struct LowerTargetOnGrow {
+    budget: OnceLock<Weak<SegmentBudget>>,
+    refunded: AtomicUsize,
+}
+
+impl HostMemoryAccountant for LowerTargetOnGrow {
+    fn try_grow(&self, _: usize) -> VortexResult<()> {
+        let budget = self.budget.get().and_then(Weak::upgrade).expect("budget");
+        budget.set_prefetch_target(Some(0));
+        Ok(())
+    }
+
+    fn shrink(&self, bytes: usize) {
+        self.refunded.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn speculative_dispatch_rechecks_target_after_external_grant() {
+    let accountant = Arc::new(LowerTargetOnGrow::default());
+    let budget = Arc::new(SegmentBudget::new(100).with_accountant(accountant.clone()));
+    accountant
+        .budget
+        .set(Arc::downgrade(&budget))
+        .expect("bind");
+    assert!(
+        budget
+            .acquire_transfer(40, MemoryPlacement::Host, TransferPolicy::Speculative)
+            .expect("transfer")
+            .is_none()
+    );
+    assert_eq!(budget.total_bytes(), 0);
+    assert_eq!(accountant.refunded.load(Ordering::Relaxed), 40);
 }

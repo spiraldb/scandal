@@ -103,7 +103,7 @@ pub enum BudgetIntent {
 pub enum BudgetAcquire {
     /// Permit granted (either within capacity or via Global Pioneer overshoot after cache eviction).
     Granted(ActiveBytesPermit),
-    /// Speculative `Prefetch` declined (> 75% utilization or insufficient free bytes).
+    /// Speculative `Prefetch` declined (above the speculative ceiling).
     Declined,
     /// Demand stalled on `active_bytes`; wake via epoch-checked [`Waiter`] when permits release.
     Blocked(Waiter),
@@ -188,7 +188,7 @@ impl SegmentPools {
 /// Relaxed segment-only memory budget (`DESIGN.md` §0.7, §4.2, `R3`, `R4`, `S0`, `S9`).
 ///
 /// Active transfers and cached segments spend one total per placement.
-/// Prefetch stops at 75% utilization. Demand can exhaust capacity, and the
+/// Prefetch stops at 75% utilization or a lower host target. Demand can exhaust capacity, and the
 /// global pioneer can exceed it to make progress. Every host claim must
 /// still fit the external [`HostMemoryAccountant`] hard ceiling.
 #[derive(Clone)]
@@ -325,6 +325,7 @@ impl SegmentBudget {
     /// domain, sharing device grants and their wake queue only. Live host
     /// grants, cache reclamation and progress remain with the original
     /// domain, since transferring them would charge the wrong accountant.
+    /// The new domain inherits the current prefetch target by value.
     #[must_use]
     pub fn with_accountant(self, accountant: Arc<dyn HostMemoryAccountant>) -> Self {
         if self
@@ -333,11 +334,14 @@ impl SegmentBudget {
         {
             return self;
         }
+        let host = HostPool::new(self.capacity_bytes(), Some(accountant));
+        host.pool
+            .set_prefetch_target(Some(self.pools.host.pool.prefetch_ceiling()));
         Self {
             reserve_host_io: true,
             pools: Arc::new(SegmentPools {
                 unclaimed: UnclaimedBatchIndex::default(),
-                host: HostPool::new(self.capacity_bytes(), Some(accountant)),
+                host,
                 caches: Mutex::default(),
                 device_pools: Arc::clone(&self.pools.device_pools),
                 pioneers: Mutex::new(PioneerRegistry {
@@ -398,15 +402,22 @@ impl SegmentBudget {
         self.pools.host.pool.resident_bytes()
     }
 
-    /// Read-only fast check for whether a speculative `Prefetch` of `bytes` fits below the 75% ceiling
-    /// (never mutates atomics or fires wakeup queues!).
+    /// Limit new host prefetches to a total of `bytes` across active and resident
+    /// charges, including demand. All clones sharing this host pool see the change.
+    /// The usual 75% ceiling still applies. Pass `None` to restore that default.
+    /// Lowering the target leaves existing grants and demand capacity unchanged.
+    pub fn set_prefetch_target(&self, bytes: Option<usize>) {
+        self.pools.host.pool.set_prefetch_target(bytes);
+    }
+
+    /// Whether a speculative host read fits under the current prefetch ceiling.
     #[inline]
     #[must_use]
     pub fn allows_prefetch(&self, bytes: usize) -> bool {
         self.total_bytes().saturating_add(bytes) <= self.pools.host.pool.prefetch_ceiling()
     }
 
-    /// Lock-free remaining byte headroom below the 75% Host prefetch ceiling (`R3`).
+    /// Lock-free remaining byte headroom below the current host prefetch ceiling (`R3`).
     #[inline]
     #[must_use]
     pub fn prefetch_headroom_bytes(&self) -> usize {
@@ -418,7 +429,7 @@ impl SegmentBudget {
     }
 
     /// Read-only fast check for whether a speculative `Prefetch` of `bytes` on `placement` fits
-    /// below the corresponding Host or Device 75% ceiling.
+    /// below the corresponding host or device ceiling.
     #[inline]
     #[must_use]
     pub fn allows_prefetch_for(&self, bytes: usize, placement: MemoryPlacement) -> bool {
@@ -706,7 +717,7 @@ impl SegmentBudget {
     }
 
     /// Attempts to reserve `bytes` under `intent` on `placement` (`Host` RAM or `Device(DeviceId)` VRAM),
-    /// enforcing per-device byte ceilings, 75% `Prefetch` gates, and Global Pioneer deadlock freedom!
+    /// enforcing per-device byte ceilings, prefetch gates, and Global Pioneer deadlock freedom!
     pub fn try_acquire_for(
         &self,
         bytes: usize,
