@@ -325,6 +325,7 @@ impl SegmentBudget {
     /// domain, sharing device grants and their wake queue only. Live host
     /// grants, cache reclamation and progress remain with the original
     /// domain, since transferring them would charge the wrong accountant.
+    /// The new domain inherits the current prefetch target by value.
     #[must_use]
     pub fn with_accountant(self, accountant: Arc<dyn HostMemoryAccountant>) -> Self {
         if self
@@ -333,11 +334,14 @@ impl SegmentBudget {
         {
             return self;
         }
+        let host = HostPool::new(self.capacity_bytes(), Some(accountant));
+        host.pool
+            .set_prefetch_target(Some(self.pools.host.pool.prefetch_ceiling()));
         Self {
             reserve_host_io: true,
             pools: Arc::new(SegmentPools {
                 unclaimed: UnclaimedBatchIndex::default(),
-                host: HostPool::new(self.capacity_bytes(), Some(accountant)),
+                host,
                 caches: Mutex::default(),
                 device_pools: Arc::clone(&self.pools.device_pools),
                 pioneers: Mutex::new(PioneerRegistry {

@@ -294,6 +294,12 @@ fn host_prefetch_target_counts_live_claims_without_limiting_demand_or_devices() 
     let cached = budget.try_reserve_resident_bytes(15).expect("cache");
     let active = budget.try_force_acquire(10).expect("active");
     controller.set_prefetch_target(Some(40));
+    let rebound = controller
+        .clone()
+        .with_accountant(Arc::new(CappedAccountant {
+            cap: 100,
+            used: AtomicUsize::new(0),
+        }));
     assert_eq!(budget.prefetch_headroom_bytes(), 15);
     assert!(budget.allows_prefetch(15));
     assert!(!budget.allows_prefetch_for(16, MemoryPlacement::Host));
@@ -307,6 +313,7 @@ fn host_prefetch_target_counts_live_claims_without_limiting_demand_or_devices() 
         .expect("exact fit");
 
     controller.set_prefetch_target(Some(0));
+    assert_eq!(rebound.prefetch_headroom_bytes(), 40);
     assert_eq!(budget.total_bytes(), 40);
     assert_eq!(budget.prefetch_headroom_bytes(), 0);
     assert!(matches!(
