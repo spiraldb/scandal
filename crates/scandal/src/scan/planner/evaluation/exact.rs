@@ -2,6 +2,7 @@
 //! ready-input loop. The latter can decline the work but cannot replan it.
 use super::DictionaryInput;
 use crate::compile::ScanProgram;
+use crate::io::ReadDependencies;
 use crate::plan::{
     AsyncLeafNode, Field, FieldMask, FieldMaskExt, FieldOrdinal, IoRequest, Plan, ReadBuffers,
     RowSet,
@@ -86,6 +87,8 @@ pub(in crate::scan) enum ExactFilterPlan {
         reads: Vec<IoRequest>,
     },
     Fields(BoundFilterInputs, Vec<IoRequest>),
+    /// Exact slices are already present in the accompanying compute buffers.
+    MissingFields(BoundFilterInputs, ReadDependencies),
 }
 
 impl ExactFilterPlan {
