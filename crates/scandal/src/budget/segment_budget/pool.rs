@@ -266,6 +266,22 @@ impl Pool {
         surplus
     }
 
+    pub(super) fn refund_spare(&self, host: &dyn HostMemoryAccountant, queue: &WaitQueue) {
+        let mut balance = self.balance.lock();
+        let spare = std::mem::take(&mut balance.spare_bytes);
+        if spare == 0 {
+            return;
+        }
+        balance.callbacks += 1;
+        drop(balance);
+        let _ = CallbackPanicGuard::invoke(|| host.shrink(spare));
+        let mut balance = self.balance.lock();
+        balance.refunds = balance.refunds.wrapping_add(1);
+        let _ = balance.finish();
+        drop(balance);
+        let _ = queue.notify_all();
+    }
+
     pub(super) fn retire(&self, host: &dyn HostMemoryAccountant) {
         let spare = {
             let mut balance = self.balance.lock();
