@@ -237,3 +237,60 @@ fn slab_arriving_before_prefetch_flush_avoids_a_second_read() {
     assert!(!scheduler.read_residency_hint(request(gap)));
     assert_eq!(scheduler.resource_snapshot().reclaimable_host_bytes, 0);
 }
+
+#[test]
+fn scan_reuses_aligned_views_of_dense_reads_until_reclamation() {
+    let budget = SegmentBudget::new(4096);
+    let io = Arc::new(IoScheduler::new(IoLimits::nvme(), Some(budget.clone())));
+    let object = io.register(ObjectSpec::nvme("scan", Some(256)));
+    let mut root = io.scope();
+    root.enable_read_reuse();
+    let scope = root.child();
+    let mut issuer = scope.session();
+    let mut peer = root.session();
+    let alignment = Alignment::of::<u64>();
+    let target =
+        |offset, len| ReadTarget::new(object, ByteRead::range_aligned(offset, len, alignment));
+    let fetch = IoIntent::Fetch(FetchPriority::Normal);
+
+    // An exact read and a dense pair both have no gaps or explicit hints.
+    // Only the two most recent parent allocations should survive.
+    let mut wave = |offset, width| {
+        for start in (offset..offset + 64).step_by(width) {
+            issuer.submit(target(start, width as u32), fetch);
+        }
+        scope.flush(&mut issuer);
+        let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+        assert_eq!(read.read, ByteRead::range(offset, 64));
+        let bytes = ByteBuffer::copy_from_aligned([9; 64], alignment);
+        let buffer = BufferHandle::new_host(bytes);
+        ack.complete(Ok(PhysicalReadResult::new(buffer, None)));
+        let mut results = Vec::new();
+        assert_eq!(issuer.poll_completions(&mut results), 64 / width);
+        results
+    };
+    drop(wave(0, 64));
+    drop(wave(64, 64));
+    let members = wave(128, 32);
+    assert_eq!(budget.total_bytes(), 128);
+    let parent = members
+        .iter()
+        .map(|hit| hit.result.as_ref().unwrap().as_host().as_ptr())
+        .min()
+        .unwrap();
+    drop(members);
+
+    // This new range crosses the two original member boundaries.
+    peer.submit(target(144, 32), fetch);
+    root.flush(&mut peer);
+    assert!(io.issue_reads(None, 1).next().is_none());
+    let mut hits = Vec::new();
+    assert_eq!(peer.poll_completions(&mut hits), 1);
+    let view = hits[0].result.as_ref().unwrap().as_host();
+    assert_eq!(view.as_ptr(), parent.wrapping_add(16));
+    assert_eq!(view.len(), 32);
+    budget.reclaim_to(0);
+    assert_eq!(budget.total_bytes(), 64);
+    drop(hits);
+    assert_eq!(budget.total_bytes(), 0);
+}

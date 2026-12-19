@@ -79,7 +79,9 @@ impl Interest {
                 .map(|f| f.alignment)
                 .max();
             let explicit = !entry.shared_scopes.is_empty() || requested.is_some();
-            shared |= explicit;
+            // A worker may need the same transfer at a different row cut.
+            // Only a full slab grant is useful for such future subranges.
+            shared |= explicit || entry.subscribers.iter().any(|f| f.reuse);
             let hint = entry.hint_alignment(view);
             if explicit || hint.is_some() {
                 // Only an addressable member can outlive its publication.
@@ -299,6 +301,13 @@ impl Retention {
                 .shared_scopes
                 .iter()
                 .map(|&scope| ((scope, read), SlabInterest::Consumer)),
+        );
+        slab.owners.extend(
+            entry
+                .subscribers
+                .iter()
+                .filter(|f| f.reuse)
+                .map(|f| ((f.scope_id, read), SlabInterest::Consumer)),
         );
         // Only a real gap (or a discovered suffix) gives a one-shot consumer
         // an independent reason to keep the entire transfer.

@@ -535,14 +535,13 @@ impl PartitionRun {
     }
 
     /// Looking up a descriptor must not materialize a partition.
-    /// A selected subtree needs a morsel, and must keep its selection until demand.
+    /// Selected children carry their mask and scoped proofs through the
+    /// metadata queue whenever the sequence exposes a request-independent
+    /// descriptor and physical span.
     pub(super) fn descriptor(
         &self,
         ordinal: usize,
     ) -> Option<(usize, RowPlacement, Arc<dyn LazyNode>)> {
-        if self.selection.is_some() {
-            return None;
-        }
         let physical_index = self.physical_index(ordinal);
         let sequence = self.source.children()?;
         let node = match sequence {

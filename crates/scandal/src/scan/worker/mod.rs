@@ -1830,12 +1830,8 @@ impl ScanWorker {
         &mut self,
         mut pending: PendingMorselReads,
     ) -> VortexResult<()> {
-        let mut entries = pending.carried_bufs.into_placed_entries();
-        let hints = match pending.batch.claim(&mut self.io_session)? {
-            BatchClaimResult::Ready(delivered, hints) => {
-                entries.extend(delivered);
-                hints
-            }
+        let (delivered, hints) = match pending.batch.claim(&mut self.io_session)? {
+            BatchClaimResult::Ready(delivered, hints) => (delivered, hints),
             BatchClaimResult::Restaged {
                 batch,
                 retained,
@@ -1844,7 +1840,6 @@ impl ScanWorker {
                 self.io_dirty = true;
                 pending.execution.record_storage_bytes_read(bytes);
                 pending.batch = batch;
-                pending.carried_bufs = ReadBuffers::from_placed_entries(entries);
                 let estimate = pending
                     .carried_bufs
                     .total_bytes()
@@ -1853,6 +1848,13 @@ impl ScanWorker {
                 self.push_pending_morsel_reads(pending, estimate);
                 return Ok(());
             }
+        };
+        let mut entries = if pending.carried_bufs.is_empty() {
+            delivered
+        } else {
+            let mut carried = pending.carried_bufs.into_placed_entries();
+            carried.extend(delivered);
+            carried
         };
         if let Some(ahead) = hints {
             let mut arrived = 0u64;

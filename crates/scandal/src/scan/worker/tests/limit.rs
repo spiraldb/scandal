@@ -239,3 +239,24 @@ fn idle_peer_waits_for_async_filter_then_projects_a_span() -> VortexResult<()> {
     assert_eq!(key.requested.lock().len(), 1);
     Ok(())
 }
+
+#[test]
+fn projection_restores_matches_after_span_decode() -> VortexResult<()> {
+    let keys = PrimitiveArray::from_iter([0_i64, 0, 1, 0, 1, 1, 0, 1, 0, 1]).into_array();
+    let key = RecordedLeaf::new(keys);
+    let payload = RecordedLeaf::new(PrimitiveArray::from_iter(10_i64..20).into_array());
+    let (plan, request) = filtered_pair(Plan::AsyncLeaf(key.clone()), &payload, 4..5)?;
+    let scan = Scan::builder(plan, request, ScanOrder::ReverseRowOrdered)?
+        .with_row_limit(3)
+        .start();
+    let (batches, _) = collect_all_batches(&scan)?;
+    let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+    let mut values = Vec::new();
+    for batch in batches {
+        values.extend_from_slice(batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>());
+    }
+    assert_eq!(values, [19, 17, 15]);
+    assert_eq!(*payload.requested.lock(), [RowSet::from_range(5..10)]);
+    assert_eq!(*key.requested.lock(), [RowSet::from_ranges([0..4, 5..10])]);
+    Ok(())
+}

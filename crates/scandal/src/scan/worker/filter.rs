@@ -162,7 +162,7 @@ impl ScanWorker {
                     eval_rows,
                 )?
             };
-            match exact {
+            let (binding, carried, missing) = match exact {
                 ExactFilterPlan::WithProjection => {
                     cursor.advance();
                     continue;
@@ -273,17 +273,21 @@ impl ScanWorker {
                     if missing.is_empty() {
                         return self.queue_bound_filter(execution, cursor, carried, binding);
                     }
-                    return self.submit_filter_io(
-                        execution,
-                        FilterContinuation::Fields {
-                            cursor,
-                            binding: Box::new(binding),
-                        },
-                        missing,
-                        carried,
-                    );
+                    (binding, carried, missing)
                 }
-            }
+                ExactFilterPlan::MissingFields(binding, missing) => {
+                    (binding, buffers.clone(), missing)
+                }
+            };
+            return self.submit_filter_io(
+                execution,
+                FilterContinuation::Fields {
+                    cursor,
+                    binding: Box::new(binding),
+                },
+                missing,
+                carried,
+            );
         }
 
         self.start_project_phase(execution, buffers)

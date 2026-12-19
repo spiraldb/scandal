@@ -1,9 +1,12 @@
 //! Start format operations and route their decoded arrays to the waiting morsel.
 
 use vortex_error::vortex_bail;
+use vortex_mask::Mask;
 
 use super::*;
+use crate::Emit;
 use crate::format::SubtreeRequest;
+use crate::scan::planner::fields::ProjectInput;
 
 impl ScanWorker {
     pub(super) fn spawn_delete_task(
@@ -96,6 +99,7 @@ impl ScanWorker {
         async_leaf: Arc<dyn AsyncLeafNode>,
         rows: RowSet,
         masks: Vec<FieldMask>,
+        span: Option<(RowSet, Mask)>,
     ) -> NodeTask<ArrayRef> {
         let gate = self.registration.options.late_mat_gate;
         NodeTask::for_worker(
@@ -104,7 +108,15 @@ impl ScanWorker {
             Arc::clone(&self.registration.io_scope),
             move |node, (r, m), node_io| {
                 node_io.set_late_mat_gate(gate);
-                node.execute(r, m, node_io)
+                let Some((span, mask)) = span else {
+                    return node.execute(r, m, node_io);
+                };
+                Box::pin(async move {
+                    let array = node.execute(&span, m, node_io).await?;
+                    // Keep the original row set as the cache key. Only the
+                    // format sees the wider selection, never the expression.
+                    node_io.compute(move |_| array.filter(mask)).await
+                })
             },
         )
     }
@@ -112,12 +124,21 @@ impl ScanWorker {
     fn spawn_async_leaf_tasks(
         &self,
         uncached_async_leaves: Vec<PendingAsyncLeaf>,
+        selection: &RowSet,
+        span: Option<(RowSet, Mask)>,
     ) -> Vec<(AsyncLeafCacheKey, NodeTask<ArrayRef>)> {
         uncached_async_leaves
             .into_iter()
             .map(|(key, node)| {
-                let (_, rows, masks) = &key;
-                let task = self.spawn_async_leaf_task(node, rows.clone(), masks.clone());
+                let (path, rows, masks) = &key;
+                let task = self.spawn_async_leaf_task(
+                    node,
+                    rows.clone(),
+                    masks.clone(),
+                    span.as_ref()
+                        .filter(|_| path.is_top_level() && rows == selection)
+                        .cloned(),
+                );
                 (key, task)
             })
             .collect()
@@ -200,10 +221,18 @@ impl ScanWorker {
         uncached: Vec<PendingAsyncLeaf>,
         resume_point: MorselContinuation,
     ) -> VortexResult<()> {
+        let allow_span = matches!(&resume_point, MorselContinuation::Project(resume)
+                if matches!(resume.input, ProjectInput::Output(_)))
+            && matches!(self.registration.bindings.program.emit(), Emit::Project(_))
+            && !self.planner.has_any_dynamic_conjunct()
+            && !self.has_unsatisfied_conjuncts(&execution.satisfaction_by_slot);
+        let rows = &execution.morsel.live_rows;
+        let span = allow_span.then(|| rows.projection_span()).flatten();
+        let tasks = self.spawn_async_leaf_tasks(uncached, rows, span);
         let pending = PendingNodeTask::AsyncLeafReads {
             execution,
             carried_bufs: buffers.clone(),
-            tasks: self.spawn_async_leaf_tasks(uncached),
+            tasks,
             resume_point,
         };
         self.poll_pending_node_slot(pending, buffers.total_bytes())?;

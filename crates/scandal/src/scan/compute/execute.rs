@@ -92,23 +92,15 @@ impl ReadyCompute {
                 )?;
                 match exact {
                     ExactFilterPlan::Fields(binding, requests) if can_chain && !binding.lists => {
-                        if requests.is_empty() {
+                        let missing = turn.buffers.prepare_reads_in_place(requests);
+                        if missing.is_empty() {
                             turn.filter_step(cursor, binding, None, exec_ctx)?
                         } else {
-                            let (carried, missing) = turn.buffers.prepare_reads(requests);
-                            turn.buffers = carried;
-                            if missing.is_empty() {
-                                turn.filter_step(cursor, binding, None, exec_ctx)?
-                            } else {
-                                ComputeOutcome::BoundFilter {
-                                    execution: turn.execution,
-                                    cursor,
-                                    buffers: turn.buffers,
-                                    exact: Box::new(ExactFilterPlan::Fields(
-                                        binding,
-                                        missing.required().to_vec(),
-                                    )),
-                                }
+                            ComputeOutcome::BoundFilter {
+                                execution: turn.execution,
+                                cursor,
+                                buffers: turn.buffers,
+                                exact: Box::new(ExactFilterPlan::MissingFields(binding, missing)),
                             }
                         }
                     }
