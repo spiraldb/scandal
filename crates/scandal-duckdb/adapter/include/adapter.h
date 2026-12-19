@@ -18,6 +18,7 @@
 typedef struct {
   int64_t minimum;
   int64_t maximum;
+  uint64_t distinct_count;
   bool has_bounds;
   bool no_nulls;
 } DuckDbScanStats;

@@ -94,7 +94,10 @@ pub fn is_remote_path(path: &str) -> bool {
 pub fn default_segment_budget(max_threads: usize) -> SegmentBudget {
     let bytes = MIN_DEFAULT_SEGMENT_BUDGET_BYTES
         .max(max_threads.saturating_mul(PER_THREAD_SEGMENT_BUDGET_BYTES));
-    SegmentBudget::new(bytes)
+    let budget = SegmentBudget::new(bytes);
+    // Keep speculative prefetch headroom bounded separately from demand capacity.
+    budget.set_prefetch_target(Some(bytes / 2));
+    budget
 }
 
 /// Default [`IoLimits`] for local NVMe vs remote object storage when unset on `SESSION`.

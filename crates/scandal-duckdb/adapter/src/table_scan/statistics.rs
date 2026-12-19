@@ -57,6 +57,21 @@ impl TableBindState {
             stats.has_bounds = true;
             stats.minimum = lo;
             stats.maximum = hi;
+            let rows = self
+                .bind
+                .first_cardinality
+                .extrapolate(self.file_count())
+                .rows();
+            if rows > 0 && hi >= lo {
+                // `hi - lo + 1` is a pigeonhole upper bound on NDV. Only report
+                // it when the value domain genuinely constrains cardinality below
+                // the row count; otherwise reporting `~rows` tricks the optimizer
+                // into assuming sparse-key columns (e.g. `l_orderkey`) are unique.
+                let span = i128::from(hi) - i128::from(lo) + 1;
+                if span <= i128::from(rows / 2) {
+                    stats.distinct_count = u64::try_from(span).unwrap_or(0);
+                }
+            }
         }
         Some(stats)
     }

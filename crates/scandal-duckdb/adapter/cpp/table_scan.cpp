@@ -420,10 +420,12 @@ unique_ptr<BaseStatistics> TableScanStatistics(ClientContext &, const FunctionDa
     if (facts.no_nulls) {
         stats.Set(StatsInfo::CANNOT_HAVE_NULL_VALUES);
     }
-    // DuckDB distinguishes min/max inference from measured distinct counts.
     if (facts.has_bounds) {
         NumericStats::SetMin(stats, Value::Numeric(type, facts.minimum));
         NumericStats::SetMax(stats, Value::Numeric(type, facts.maximum));
+    }
+    if (facts.distinct_count > 0) {
+        stats.SetDistinctCount(facts.distinct_count);
     }
     return stats.ToUnique();
 }
