@@ -1,7 +1,8 @@
-use crate::io::ReadTarget;
 use crate::io::read_batch::PlacedBuffer;
+use crate::io::{ByteRead, IoRequest, ReadTarget};
 use std::ops::Range;
 use vortex_array::buffer::BufferHandle;
+use vortex_buffer::ByteBuffer;
 
 const READ_BUFFERS_SORT_THRESHOLD: usize = 16;
 
@@ -171,18 +172,25 @@ impl ReadBuffers {
         target: &ReadTarget,
         placement: crate::io::MemoryPlacement,
     ) -> Option<&BufferHandle> {
+        self.placed_index(target, placement)
+            .map(|idx| &self.entries[idx].1)
+    }
+
+    fn placed_index(
+        &self,
+        target: &ReadTarget,
+        placement: crate::io::MemoryPlacement,
+    ) -> Option<usize> {
         if self.sorted {
             let want = placed_target_key(target, placement);
             return self
                 .entries
                 .binary_search_by_key(&want, |((t, p), _)| placed_target_key(t, *p))
-                .ok()
-                .map(|idx| &self.entries[idx].1);
+                .ok();
         }
         self.entries
             .iter()
-            .find(|((t, p), _)| t == target && *p == placement)
-            .map(|(_, b)| b)
+            .position(|((t, p), _)| t == target && *p == placement)
     }
 
     /// Looks up an exact target and placement with sufficient declared alignment.
@@ -192,107 +200,71 @@ impl ReadBuffers {
             .filter(|buf| buf.is_aligned_to(req.alignment()))
     }
 
-    /// Returns `true` if `self` can satisfy `req` either by an exact `(target, placement)` match
-    /// or, for unaligned `ByteRead::Range` requests, by an enclosing `ByteRead::Range` buffer for
-    /// the same `(object, placement)`.
+    /// An exact match or an aligned slice of an enclosing host range can supply this request.
     #[must_use]
-    pub fn satisfies_request(&self, req: &crate::io::IoRequest) -> bool {
-        if self.get_request(req).is_some() {
-            return true;
-        }
-        let crate::io::ByteRead::Range {
-            byte_offset: offset,
-            len_bytes: len,
-            alignment,
-        } = req.target.read
-        else {
-            return false;
-        };
-        if alignment != vortex_buffer::Alignment::of::<u8>() {
-            return false;
-        }
-        let placement = req.placement();
-        let Some(end) = offset.checked_add(u64::from(len)) else {
-            return false;
-        };
-        self.entries.iter().any(|((t, p), buf)| {
-            if t.object != req.target.object || *p != placement {
-                return false;
-            }
-            if buf.as_host_opt().is_none() {
-                return false;
-            }
-            let crate::io::ByteRead::Range {
-                byte_offset: e_off,
-                len_bytes: e_len,
-                ..
-            } = t.read
-            else {
-                return false;
-            };
-            let Some(e_end) = e_off.checked_add(u64::from(e_len)) else {
-                return false;
-            };
-            e_off <= offset && end <= e_end
-        })
+    pub fn satisfies_request(&self, req: &IoRequest) -> bool {
+        self.get_request(req).is_some() || self.host_subrange(req).is_some()
     }
 
-    /// Ensures `self` has an entry for `req.target` at `req.placement()`, slicing an enclosing
-    /// host `ByteRead::Range` buffer zero-copy if needed.
-    ///
-    /// Returns `true` if `req` is present or was materialized, `false` otherwise.
-    pub fn ensure_subrange_entry(&mut self, req: &crate::io::IoRequest) -> bool {
-        if self.get_request(req).is_some() {
-            return true;
-        }
-        let crate::io::ByteRead::Range {
-            byte_offset: offset,
-            len_bytes: len,
+    // Borrow the slice so availability checks need not clone the backing.
+    fn host_subrange(&self, req: &IoRequest) -> Option<(&ByteBuffer, &[u8])> {
+        let ByteRead::Range {
+            byte_offset,
+            len_bytes,
             alignment,
         } = req.target.read
         else {
-            return false;
+            return None;
         };
-        if alignment != vortex_buffer::Alignment::of::<u8>() {
-            return false;
+        if !req.placement().is_host() {
+            return None;
         }
-        let Some(end) = offset.checked_add(u64::from(len)) else {
-            return false;
-        };
-        let Ok(len_usize) = usize::try_from(len) else {
-            return false;
-        };
-        let placement = req.placement();
-        let sliced = self.entries.iter().find_map(|((t, p), buf)| {
-            if t.object != req.target.object || *p != placement {
+        let end = byte_offset.checked_add(u64::from(len_bytes))?;
+        self.entries.iter().find_map(|((target, placement), buf)| {
+            if target.object != req.target.object || !placement.is_host() {
+                return None;
+            }
+            let ByteRead::Range {
+                byte_offset: base,
+                len_bytes: len,
+                ..
+            } = target.read
+            else {
+                return None;
+            };
+            if end > base.checked_add(u64::from(len))? || !buf.is_aligned_to(alignment) {
+                return None;
+            }
+            let start = usize::try_from(byte_offset.checked_sub(base)?).ok()?;
+            if !start.is_multiple_of(usize::from(alignment)) {
                 return None;
             }
             let host = buf.as_host_opt()?;
-            let crate::io::ByteRead::Range {
-                byte_offset: e_off,
-                len_bytes: e_len,
-                ..
-            } = t.read
-            else {
-                return None;
-            };
-            let e_end = e_off.checked_add(u64::from(e_len))?;
-            if e_off <= offset && end <= e_end {
-                let rel = usize::try_from(offset - e_off).ok()?;
-                let rel_end = rel.checked_add(len_usize)?;
-                if rel_end <= host.len() {
-                    return Some(BufferHandle::new_host(host.slice_unaligned(rel..rel_end)));
-                }
-            }
-            None
-        });
-        if let Some(buf) = sliced {
-            self.entries.push(((req.target, placement), buf));
-            self.sorted = false;
-            true
-        } else {
-            false
+            let stop = usize::try_from(end - base).ok()?;
+            Some((host, host.as_slice().get(start..stop)?))
+        })
+    }
+
+    /// Ensure an exact entry for `req`, slicing an enclosing host buffer zero-copy if needed.
+    /// Returns `false` if the request cannot be supplied.
+    pub fn ensure_subrange_entry(&mut self, req: &IoRequest) -> bool {
+        let exact = self.placed_index(&req.target, req.placement());
+        if exact.is_some_and(|i| self.entries[i].1.is_aligned_to(req.alignment())) {
+            return true;
         }
+        let Some((host, bytes)) = self.host_subrange(req) else {
+            return false;
+        };
+        let slice = host.slice_ref_with_alignment(bytes, req.alignment());
+        let entry = ((req.target, req.placement()), BufferHandle::new_host(slice));
+        if let Some(i) = exact {
+            // Alignment is not part of the sort key. Upgrade a weak match in place.
+            self.entries[i] = entry;
+        } else {
+            self.entries.push(entry);
+            self.sorted = false;
+        }
+        true
     }
 
     /// Returns the buffer at `idx`.
@@ -415,6 +387,60 @@ mod tests {
                         .is_some_and(|host| alignment.is_ptr_aligned(host.as_ptr()))
                 );
             }
+        }
+    }
+
+    #[test]
+    fn aligned_subrange_aliases_parent_and_upgrades_weak_exact_entry() {
+        let obj = ObjectId(1);
+        let alignment = Alignment::of::<u64>();
+        let bytes = ByteBuffer::copy_from_aligned([7; 32], alignment);
+        let parent = ReadTarget::new(obj, ByteRead::range(101, 32));
+        let weak = ByteBuffer::full(7, 8).slice_unaligned(..);
+        let child = ReadTarget::new(obj, ByteRead::range(109, 8));
+        let req =
+            IoRequest::new(child, IoIntent::Fetch(FetchPriority::Normal)).with_alignment(alignment);
+        for padding in [0, READ_BUFFERS_SORT_THRESHOLD] {
+            let mut entries = vec![
+                (child, BufferHandle::new_host(weak.clone())),
+                (parent, BufferHandle::new_host(bytes.clone())),
+            ];
+            entries.extend((0..padding).map(|i| {
+                let target = ReadTarget::new(obj, ByteRead::range(i as u64, 8));
+                (target, BufferHandle::new_host(bytes.slice(..8)))
+            }));
+            let mut buffers = ReadBuffers::from_entries(entries);
+            assert!(buffers.get_request(&req).is_none());
+            assert!(buffers.satisfies_request(&req));
+            assert!(buffers.ensure_subrange_entry(&req));
+            assert_eq!(buffers.len(), padding + 2);
+            let slice = buffers
+                .get_request(&req)
+                .and_then(BufferHandle::as_host_opt)
+                .expect("aligned slice");
+            assert_eq!(slice.as_ptr(), bytes[8..].as_ptr());
+            assert_eq!(slice.len(), 8);
+        }
+    }
+
+    #[test]
+    fn subrange_requires_declared_and_delivered_coverage_without_overflow() {
+        let obj = ObjectId(1);
+        for (base, declared, actual, start) in [
+            (0, 32, 12, 8),
+            (0, 12, 32, 8),
+            (u64::MAX - 15, 32, 32, u64::MAX - 15),
+            (u64::MAX - 16, 16, 16, u64::MAX - 7),
+        ] {
+            let target = ReadTarget::new(obj, ByteRead::range(base, declared));
+            let buf = BufferHandle::new_host(ByteBuffer::full(0, actual));
+            let mut buffers = ReadBuffers::from_entries(vec![(target, buf)]);
+            let req = IoRequest::new(
+                ReadTarget::new(obj, ByteRead::range(start, 8)),
+                IoIntent::Fetch(FetchPriority::Normal),
+            );
+            assert!(!buffers.satisfies_request(&req));
+            assert!(!buffers.ensure_subrange_entry(&req));
         }
     }
 

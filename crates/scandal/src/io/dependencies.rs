@@ -10,10 +10,18 @@ impl ReadBuffers {
     /// Resolve every demand dependency before a possible suspension. A decoder
     /// can look up the exact target even if a wider earlier read supplied it
     /// and a different dependency required another trip through the scheduler.
-    pub(crate) fn prepare_reads(&self, mut requests: Vec<IoRequest>) -> (Self, ReadDependencies) {
+    pub(crate) fn prepare_reads(&self, requests: Vec<IoRequest>) -> (Self, ReadDependencies) {
         let mut carried = self.clone();
-        requests.retain(|req| !carried.ensure_subrange_entry(req));
-        (carried, ReadDependencies::new(requests))
+        let missing = carried.prepare_reads_in_place(requests);
+        (carried, missing)
+    }
+
+    pub(crate) fn prepare_reads_in_place(
+        &mut self,
+        mut requests: Vec<IoRequest>,
+    ) -> ReadDependencies {
+        requests.retain(|req| !self.ensure_subrange_entry(req));
+        ReadDependencies::new(requests)
     }
 }
 
@@ -57,6 +65,7 @@ impl ReadDependencies {
         &self.requests[..self.required_len]
     }
 
+    #[cfg(feature = "probe")]
     pub(crate) fn into_required(mut self) -> Vec<IoRequest> {
         self.requests.truncate(self.required_len);
         self.requests

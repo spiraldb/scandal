@@ -101,9 +101,10 @@ fn demand_keeps_exact_slices_across_partial_misses() {
         |offset| IoRequest::new(target(offset, 4), IoIntent::Fetch(FetchPriority::Normal));
     for requests in [
         vec![request(1), request(32)],
-        vec![request(32), request(1), request(1)],
+        vec![request(32), request(1), request(1), request(32)],
     ] {
-        let (carried, missing) = cached.prepare_reads(requests);
+        let mut carried = cached.clone();
+        let missing = carried.prepare_reads_in_place(requests);
         assert_eq!(missing.required(), [request(32)]);
         let resumed = carried.merged(ReadBuffers::from_entries(vec![(
             target(32, 4),

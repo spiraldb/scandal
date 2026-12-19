@@ -336,7 +336,7 @@ impl SegmentBudget {
         }
         let host = HostPool::new(self.capacity_bytes(), Some(accountant));
         host.pool
-            .set_prefetch_target(Some(self.pools.host.pool.prefetch_ceiling()));
+            .set_prefetch_target(self.pools.host.pool.prefetch_target());
         Self {
             reserve_host_io: true,
             pools: Arc::new(SegmentPools {

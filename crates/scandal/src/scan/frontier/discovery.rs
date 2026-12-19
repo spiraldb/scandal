@@ -79,6 +79,7 @@ impl DiscoveryQueue {
 }
 
 pub(crate) struct MetadataOpen {
+    pub ordinal: usize,
     pub physical_index: usize,
     pub run: Arc<PartitionRun>,
     pub row_placement: super::RowPlacement,
@@ -183,6 +184,7 @@ impl Frontier {
         self.has_discovery
             .store(state.discovery.unclaimed != 0, Ordering::Release);
         Some(MetadataOpen {
+            ordinal,
             physical_index,
             run,
             row_placement,

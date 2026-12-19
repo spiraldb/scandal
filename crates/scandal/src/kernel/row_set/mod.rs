@@ -11,6 +11,7 @@ use vortex_error::{VortexResult, vortex_bail};
 use vortex_mask::{AllOr, Mask};
 
 mod bitmap;
+mod projection;
 mod rank;
 mod segments;
 mod shift;

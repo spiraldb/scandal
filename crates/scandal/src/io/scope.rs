@@ -154,6 +154,7 @@ impl FetchPolicy {
 pub struct IoScope {
     id: ScopeId,
     pub(super) fetch_policy: FetchPolicy,
+    pub(super) reuse_reads: bool,
     scheduler: Arc<IoScheduler>,
     binding: Option<Arc<dyn ObjectBinding>>,
     pub(crate) format_dispatch: crate::plan::FormatDispatch,
@@ -187,6 +188,7 @@ impl IoScope {
             task_inputs: None,
             format_dispatch: Default::default(),
             fetch_policy: FetchPolicy::Normal,
+            reuse_reads: false,
             touched: Arc::new(Mutex::new(Some(Generation {
                 id,
                 keys: Touched::Empty,
@@ -194,6 +196,19 @@ impl IoScope {
             }))),
             group: None,
         }
+    }
+
+    /// Let sibling workers reuse recent required host transfers. Children
+    /// inherit this policy but still withdraw their own interests independently.
+    pub fn enable_read_reuse(&mut self) {
+        self.reuse_reads = true;
+    }
+
+    /// Builder variant of [`Self::enable_read_reuse`].
+    #[must_use]
+    pub fn with_read_reuse(mut self) -> Self {
+        self.reuse_reads = true;
+        self
     }
 
     /// Use the host's object registry for operations in this scope and its children.
@@ -241,6 +256,7 @@ impl IoScope {
         let mut child = self.scheduler.scope();
         child.binding.clone_from(&self.binding);
         child.fetch_policy = self.fetch_policy;
+        child.reuse_reads = self.reuse_reads;
         child.format_dispatch.clone_from(&self.format_dispatch);
         child.task_inputs.clone_from(&self.task_inputs);
         if let Some(group) = &self.group {

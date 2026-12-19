@@ -373,3 +373,28 @@ fn speculative_dispatch_rechecks_target_after_external_grant() {
     assert_eq!(budget.total_bytes(), 0);
     assert_eq!(accountant.refunded.load(Ordering::Relaxed), 40);
 }
+
+#[test]
+fn with_accountant_preserves_unset_prefetch_target_across_capacity_changes() {
+    #[derive(Debug)]
+    struct NoopAccountant;
+    impl HostMemoryAccountant for NoopAccountant {
+        fn try_grow(&self, _bytes: usize) -> VortexResult<()> {
+            Ok(())
+        }
+        fn shrink(&self, _bytes: usize) {}
+    }
+
+    let base = SegmentBudget::new(1024);
+    assert_eq!(base.prefetch_headroom_bytes(), 768);
+    let bound = base.with_accountant(Arc::new(NoopAccountant));
+    assert_eq!(bound.prefetch_headroom_bytes(), 768);
+    bound.pools.host.pool.set_capacity_bytes(2048);
+    assert_eq!(bound.prefetch_headroom_bytes(), 1536);
+
+    let capped = SegmentBudget::new(1024);
+    capped.set_prefetch_target(Some(512));
+    let bound_capped = capped.with_accountant(Arc::new(NoopAccountant));
+    bound_capped.pools.host.pool.set_capacity_bytes(2048);
+    assert_eq!(bound_capped.prefetch_headroom_bytes(), 512);
+}

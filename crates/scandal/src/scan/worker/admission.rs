@@ -130,16 +130,34 @@ impl ScanWorker {
                 return Ok(false);
             };
             self.advance_window(&claim.run);
-            let (step, task) = self.load_metadata(Arc::clone(&claim.node), true);
             let subtree_context = claim
                 .run
                 .child_context(claim.physical_index, claim.row_placement);
             debug_assert!(subtree_context.resources.expansion_permit.is_none());
             let mut subtree = PendingSubtree::whole(
-                Arc::new(Plan::Lazy(claim.node)),
+                Arc::new(Plan::Lazy(Arc::clone(&claim.node))),
                 claim.run.satisfaction_by_slot.clone(),
                 subtree_context,
             );
+            // Preserve deletes, partial child masks and scoped proofs across
+            // both successful publication and a declined speculative open.
+            // Check emptiness before issuing a metadata open so a zero-row
+            // hole in a dense selection never opens a pruned file.
+            subtree.selection = claim.run.child(claim.ordinal)?.selection(
+                &mut subtree.subtree_context,
+                &mut subtree.satisfaction_by_slot,
+            )?;
+            if subtree
+                .selection
+                .as_ref()
+                .is_some_and(|selection| selection.live_rows.is_empty())
+            {
+                self.registration
+                    .output
+                    .retire_if_placed(claim.row_placement.delivery_row_range());
+                return Ok(true);
+            }
+            let (step, task) = self.load_metadata(claim.node, true);
             subtree.pending_expansion_permit = claim.expansion_permit;
             self.poll_pending_node_slot(
                 PendingNodeTask::Lazy {
