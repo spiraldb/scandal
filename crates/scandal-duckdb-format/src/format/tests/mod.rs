@@ -10,6 +10,7 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
@@ -94,6 +95,10 @@ fn stat_requests(dtype: &DType, column: &str) -> VortexResult<Vec<(MetadataReque
             Stat::NullCount,
         ),
         (
+            agg(dtype, column, NanCount.bind(AggregateEmptyOptions))?,
+            Stat::NanCount,
+        ),
+        (
             agg(dtype, column, Count.bind(NumericalAggregateOpts::default()))?,
             Stat::Count,
         ),
@@ -119,6 +124,7 @@ enum Stat {
     Min,
     Max,
     NullCount,
+    NanCount,
     Count,
     Lower,
     Upper,
@@ -138,7 +144,7 @@ impl Stat {
             let required = match self {
                 Self::Min | Self::Max => exact,
                 Self::NullCount | Self::Count => exact && (nulls == 0 || nulls == values.len()),
-                Self::Lower | Self::Upper => true,
+                Self::NanCount | Self::Lower | Self::Upper => true,
             };
             assert!(!required, "{what}: {self:?} unanswered");
             return;
@@ -152,6 +158,9 @@ impl Stat {
                     u64::try_from(nulls).ok(),
                     "{what}"
                 );
+            }
+            Self::NanCount => {
+                assert_eq!(answer.as_primitive().as_::<u64>(), Some(0), "{what}: nan");
             }
             Self::Count => assert_eq!(
                 answer.as_primitive().as_::<u64>(),
@@ -186,6 +195,7 @@ fn summarize_matches_brute_force() -> VortexResult<()> {
             build_request(&dt, None)?,
         )?;
         let exact = table == "plain";
+        assert_eq!(metadata.proves_all_rows_visible(), exact);
         assert_eq!(
             metadata
                 .exact_summary(&AggRequest::row_count())

@@ -394,6 +394,16 @@ impl DuckDbStatValue {
             Self::U64(v) => Some(Scalar::primitive(*v, nullability)),
             Self::F32(v) if !v.is_nan() => Some(Scalar::primitive(*v, nullability)),
             Self::F64(v) if !v.is_nan() => Some(Scalar::primitive(*v, nullability)),
+            Self::I128(v) if target_dtype.as_nonnullable().is_binary() => {
+                // DuckDB stores UUIDs as signed `hugeint_t` with sign bit flipped for ordered
+                // comparisons; unflipping and encoding big-endian matches `decode_fixed_16_binary`
+                // and preserves lexicographic byte ordering.
+                let unflipped = u128::from_ne_bytes(v.to_ne_bytes()) ^ (1u128 << 127);
+                Some(Scalar::binary(
+                    unflipped.to_be_bytes().to_vec(),
+                    nullability,
+                ))
+            }
             Self::Bytes(b) => {
                 if target_dtype.as_nonnullable().is_utf8() {
                     let s = std::str::from_utf8(b).ok()?;

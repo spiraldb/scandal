@@ -142,6 +142,18 @@ impl DuckDbTableMeta {
             .cloned()
     }
 
+    #[cfg(test)]
+    pub(crate) fn insert_cached_column_segments(
+        &self,
+        row_group_idx: usize,
+        col_idx: usize,
+        segments: Arc<DuckDbColumnSegments>,
+    ) {
+        self.segment_cache
+            .write()
+            .insert((row_group_idx, col_idx), segments);
+    }
+
     /// Parses (or returns cached) `PersistentColumnData` for `(row_group_idx, col_idx)` from `store` ($O(1)$ per projected column!).
     pub fn load_column_segments(
         &self,

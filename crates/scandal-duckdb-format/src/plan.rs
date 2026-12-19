@@ -15,8 +15,8 @@ use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use scandal::io::{ByteRead, FetchPriority, IoIntent, IoRequest, ObjectId, ReadTarget};
 use scandal::plan::{
-    DecodeContext, DeleteSource, FieldMask, FieldMaskExt, FieldSource, IoContext, KeySlice,
-    LeafNode, Plan, ReadBuffers, RowSet, SeekGranularity, SortOrder,
+    DecodeContext, DeleteSource, FieldMask, FieldMaskExt, FieldOrdinal, FieldSource, IoContext,
+    KeySlice, LeafNode, Plan, ReadBuffers, RowSet, SeekGranularity, SortOrder,
 };
 
 use crate::catalog::{
@@ -44,6 +44,10 @@ impl DuckDbDeleteSource {
 }
 
 impl DeleteSource for DuckDbDeleteSource {
+    fn is_reusable_metadata(&self) -> bool {
+        true
+    }
+
     fn preloaded(&self) -> scandal::plan::PreloadedDeletes<'_> {
         scandal::plan::PreloadedDeletes::Excluded(&self.deleted_rows)
     }
@@ -355,6 +359,18 @@ impl FieldSource for DuckDbFieldSource {
             out.push((idx, self.get_or_build_leaf(idx)?));
         }
         Ok(out)
+    }
+
+    fn resident_field_plan(&self, field: FieldOrdinal) -> Option<Arc<Plan>> {
+        self.leaf_cache.read().get(&field.0).cloned()
+    }
+
+    fn object_ids(&self) -> Option<Vec<ObjectId>> {
+        Some(vec![self.object_id])
+    }
+
+    fn seek_granularity(&self) -> Option<SeekGranularity> {
+        Some(SeekGranularity::Row)
     }
 }
 
