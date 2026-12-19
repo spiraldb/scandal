@@ -6,6 +6,7 @@
 use super::*;
 use crate::compile::ScanProgram;
 use crate::compile::dict_pushdown::DictPushdownCompiler;
+use crate::morsel::Shared;
 use crate::plan::Field;
 use vortex_array::arrays::dict::{DictArrayExt, DictArraySlotsExt};
 use vortex_array::arrays::{DictArray, FixedSizeListArray, ListViewArray};
@@ -173,7 +174,10 @@ fn eval_expr_preserving_dict(
         && let Some(dict) = target_arr.as_opt::<Dict>()
         && ScanProgram::is_dict_pushable_col_expr(&col_expr, dict.codes().dtype().is_nullable())
     {
-        let applied = apply_bound_rebound(dict.values().clone(), &col_expr)?;
+        // Unwrap `Shared` so negative-cost kernels (e.g. FSST `byte_length`) run directly on the
+        // uncanonical source without triggering lazy canonicalization.
+        let uncanonical_vals = Shared::unwrap_current(dict.values());
+        let applied = apply_bound_rebound(uncanonical_vals, &col_expr)?;
         let mut eval_values = applied.execute::<Canonical>(ctx)?.into_array();
         if expr.dtype().is_nullable()
             && !eval_values.dtype().is_nullable()
@@ -382,6 +386,55 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn eval_expr_preserving_dict_byte_length_does_not_canonicalize_shared_values() -> VortexResult<()>
+    {
+        use crate::morsel::SharedArrayExt;
+        use vortex_array::arrays::ConstantArray;
+        use vortex_array::dtype::Nullability;
+        use vortex_array::scalar::Scalar;
+        use vortex_array::scalar_fn::builtin::cast::Cast;
+        use vortex_expr::get_item;
+        use vortex_functions::byte_length::ByteLength;
+        use vortex_session::VortexSession;
+
+        let mut ctx = ExecutionCtx::new(VortexSession::empty());
+        let raw_urls = ConstantArray::new(Scalar::from("https://example.com"), 4).into_array();
+        assert!(!raw_urls.is_canonical());
+        let shared_urls = Shared::wrap(raw_urls);
+        assert!(shared_urls.is::<Shared>());
+
+        let codes = PrimitiveArray::from_iter([0u8, 1, 2, 3, 0, 1, 2, 3]).into_array();
+        let url_dict = DictArray::try_new(codes, shared_urls.clone())?.into_array();
+        let batch = StructArray::try_new(
+            FieldNames::from(["url"]),
+            vec![url_dict],
+            8,
+            Validity::NonNullable,
+        )?
+        .into_array();
+
+        let url_expr = get_item("url", root()).bind(batch.dtype())?;
+        let bl_expr = BoundExpression::try_new(
+            ByteLength.bind(vortex_array::scalar_fn::EmptyOptions),
+            [url_expr],
+        )?;
+        let f64_nn = DType::Primitive(PType::F64, Nullability::NonNullable);
+        let cast_expr = BoundExpression::try_new(
+            Cast.bind(f64_nn.with_nullability(bl_expr.dtype().nullability())),
+            [bl_expr],
+        )?;
+
+        let pushed = eval_expr_preserving_dict(&batch, &cast_expr, &mut ctx)?;
+        assert!(pushed.is::<Dict>());
+        let shared_view = shared_urls.as_opt::<Shared>().unwrap();
+        assert!(
+            shared_view.cached_canonical().is_none(),
+            "byte_length in group_by must not trigger Shared canonicalization"
+        );
         Ok(())
     }
 
