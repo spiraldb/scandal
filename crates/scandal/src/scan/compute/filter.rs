@@ -82,14 +82,22 @@ pub(crate) fn expr_needs_canonical_dict_values(expr: &BoundExpression, dtype: &D
         .any(|child| expr_needs_canonical_dict_values(child, dtype))
 }
 
-fn memoize_canonical_dict_values(
+pub(crate) fn memoize_canonical_dict_values(
     canonical_values: &CanonicalSlots,
     share_id: ShareId,
     values: ArrayRef,
     expr: &BoundExpression,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    if values.is_canonical() || !expr_needs_canonical_dict_values(expr, values.dtype()) {
+    if values.is_canonical() {
+        return Ok(values);
+    }
+    let needs_canon = expr_needs_canonical_dict_values(expr, values.dtype())
+        || expr_needs_canonical_dict_values(
+            &ScanProgram::snapshot_dynamic_expr(expr),
+            values.dtype(),
+        );
+    if !needs_canon {
         return Ok(values);
     }
     canonical_values.get_or_insert_with(share_id, &values, |v| {
