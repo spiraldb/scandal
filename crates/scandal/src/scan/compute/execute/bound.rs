@@ -99,7 +99,6 @@ impl BoundFilterInputs {
                 &child_masks,
                 &PlanPath::root_field(id.0),
                 None,
-                false,
                 exec_ctx,
             )?;
             if is_full_child {
@@ -313,7 +312,6 @@ impl BoundFilterInputs {
                     &child_masks,
                     &field_plan_path,
                     None,
-                    false,
                     exec_ctx,
                 )?;
                 let sub_arr = match &eval_pos_mask {
@@ -341,7 +339,6 @@ impl BoundFilterInputs {
                         &child_masks,
                         &field_plan_path,
                         None,
-                        false,
                         exec_ctx,
                     )?
                 };
@@ -360,7 +357,6 @@ impl BoundFilterInputs {
                     &[FieldMask::All],
                     &PlanPath::root_validity(),
                     None,
-                    false,
                     exec_ctx,
                 )?;
                 let bool_arr = val_arr.execute::<BoolArray>(exec_ctx)?;

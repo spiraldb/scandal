@@ -3,11 +3,13 @@
 pub mod canonical_slots;
 pub mod col_cache;
 pub mod runner;
+pub mod shared;
 pub mod state;
 
 pub use canonical_slots::{CanonicalSlots, DictShortCircuit};
 pub use col_cache::ColumnCache;
 pub use runner::ConjunctEwmaTable;
+pub use shared::{Shared, SharedArray, SharedArrayExt};
 pub use state::{ListReadState, ListRegime};
 
 #[cfg(test)]

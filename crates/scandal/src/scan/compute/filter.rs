@@ -10,7 +10,7 @@ use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 use vortex_mask::Mask;
@@ -19,8 +19,8 @@ use crate::compile::{
     CompiledConjunct, DictPushdownCompiler, DictPushdownEligibility, IneligibleReason, ScanProgram,
     apply_bound_rebound,
 };
-use crate::morsel::CanonicalSlots;
-use crate::plan::{ColumnSelection, FieldMask, FieldOrdinal, Plan, ReadBuffers, RowSet, ShareId};
+use crate::morsel::{CanonicalSlots, Shared};
+use crate::plan::{ColumnSelection, FieldMask, FieldOrdinal, Plan, ReadBuffers, RowSet};
 use crate::scan::planner::Selection;
 use crate::scan::planner::evaluation::DictionaryInput;
 use crate::scan::planner::fields::FieldDemand;
@@ -82,29 +82,21 @@ pub(crate) fn expr_needs_canonical_dict_values(expr: &BoundExpression, dtype: &D
         .any(|child| expr_needs_canonical_dict_values(child, dtype))
 }
 
-pub(crate) fn memoize_canonical_dict_values(
-    canonical_values: &CanonicalSlots,
-    share_id: ShareId,
-    values: ArrayRef,
-    expr: &BoundExpression,
-    exec_ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
-    if values.is_canonical() {
-        return Ok(values);
-    }
+#[inline]
+fn values_for_expr(values: &ArrayRef, expr: &BoundExpression) -> ArrayRef {
     let needs_canon = expr_needs_canonical_dict_values(expr, values.dtype())
         || expr_needs_canonical_dict_values(
             &ScanProgram::snapshot_dynamic_expr(expr),
             values.dtype(),
         );
-    if !needs_canon {
-        return Ok(values);
+    if needs_canon {
+        // Keep `Shared` wrapper so ordered comparisons trigger and memoize canonicalization once.
+        values.clone()
+    } else {
+        // Unwrap `Shared` so compressed kernels (e.g. FSST `LIKE`/`Eq`/`NotEq`) run without
+        // triggering lazy canonicalization.
+        Shared::unwrap_current(values)
     }
-    canonical_values.get_or_insert_with(share_id, &values, |v| {
-        v.clone()
-            .execute::<Canonical>(exec_ctx)
-            .map(IntoArray::into_array)
-    })
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -211,7 +203,7 @@ pub(crate) fn cache_remaining_filter_cols(
 pub(crate) fn eval_conjunct_mask(
     conjunct: &CompiledConjunct,
     static_values: Option<&CanonicalSlots>,
-    canonical_values: &CanonicalSlots,
+    _canonical_values: &CanonicalSlots,
     cols: &[(FieldOrdinal, ArrayRef)],
     len: usize,
     root_dtype: &DType,
@@ -286,13 +278,7 @@ pub(crate) fn eval_conjunct_mask(
             };
             if let Some(snap_col_expr) = dyn_col_expr {
                 let eval_expr = snap_col_expr.as_ref().unwrap_or(col_expr);
-                let values = memoize_canonical_dict_values(
-                    canonical_values,
-                    ShareId(0),
-                    values,
-                    eval_expr,
-                    exec_ctx,
-                )?;
+                let values = values_for_expr(&values, eval_expr);
                 let eval_values = match ext_dtype {
                     Some(edt) => ExtensionArray::try_new(
                         edt.with_nullability(values.dtype().nullability()),
@@ -402,14 +388,15 @@ pub(crate) fn eval_dict_values_mask(
     if values_arr.is_empty() {
         return Ok(Mask::new_false(0));
     }
-    if let Some((fp, leaf_expr)) = &conjunct.single_path_expr
+    let eval_expr = if let Some((fp, leaf_expr)) = &conjunct.single_path_expr
         && fp == target_path
     {
-        return apply_bound_rebound(values_arr.clone(), leaf_expr)?
-            .execute::<BoolArray>(exec_ctx)?
-            .to_mask_fill_null_false(exec_ctx);
-    }
-    apply_bound_rebound(values_arr.clone(), &conjunct.eval)?
+        leaf_expr
+    } else {
+        &conjunct.eval
+    };
+    let target = values_for_expr(values_arr, eval_expr);
+    apply_bound_rebound(target, eval_expr)?
         .execute::<BoolArray>(exec_ctx)?
         .to_mask_fill_null_false(exec_ctx)
 }
@@ -447,13 +434,7 @@ pub(in crate::scan) fn apply_dict_codes_filter(
             && *cur_gen != cached.dyn_gen
         {
             let conj = &program.conjuncts[c_idx];
-            let values_arr = memoize_canonical_dict_values(
-                &snapshot.bindings.dictionaries.values,
-                share_id,
-                cached.values_arr.clone(),
-                &conj.eval,
-                exec_ctx,
-            )?;
+            let values_arr = cached.values_arr.clone();
             let new_mask = eval_dict_values_mask(conj, target_path, &values_arr, exec_ctx)?;
             if dictionary.shared_values && *cur_gen > cached.dyn_gen {
                 snapshot.bindings.dictionaries.insert(
@@ -524,7 +505,6 @@ pub(in crate::scan) fn apply_dict_codes_filter(
     );
     let more_filters_need_path = live.filter_path(top_col, target_path);
     let still_needed = in_decode || more_filters_need_path;
-    let canon_col = program.should_canonicalize_dict_path(target_path);
     let target_slot_opt = if target_path.parts().len() <= 1 {
         Some(program.slot_for_field_ordinal(top_col))
     } else {
@@ -542,29 +522,7 @@ pub(in crate::scan) fn apply_dict_codes_filter(
             );
         }
         if still_needed && let Some(target_slot) = target_slot_opt {
-            let mut values_arr = snapshot
-                .bindings
-                .dictionaries
-                .values
-                .get(share_id, &cached.values_arr)
-                .unwrap_or(cached.values_arr);
-            if in_decode
-                && !more_filters_need_path
-                && canon_col
-                && !values_arr.is_canonical()
-                && !CanonicalSlots::should_sparse_take(surv, values_arr.len())
-            {
-                values_arr = snapshot.bindings.dictionaries.values.get_or_insert_with(
-                    share_id,
-                    &values_arr,
-                    |v| {
-                        v.clone()
-                            .execute::<Canonical>(exec_ctx)
-                            .map(IntoArray::into_array)
-                    },
-                )?;
-            }
-            let full_dict = DictArray::try_new(codes_arr, values_arr)?.into_array();
+            let full_dict = DictArray::try_new(codes_arr, cached.values_arr)?.into_array();
             let dict_len = full_dict.len() as u64;
             if prev_rows.len() == dict_len && prev_rows.bounds() == Some(0..dict_len) {
                 execution
@@ -582,29 +540,7 @@ pub(in crate::scan) fn apply_dict_codes_filter(
             }
         }
     } else if still_needed && let Some(target_slot) = target_slot_opt {
-        let mut values_arr = snapshot
-            .bindings
-            .dictionaries
-            .values
-            .get(share_id, &cached.values_arr)
-            .unwrap_or(cached.values_arr);
-        if in_decode
-            && !more_filters_need_path
-            && canon_col
-            && !values_arr.is_canonical()
-            && !CanonicalSlots::should_sparse_take(codes_arr.len(), values_arr.len())
-        {
-            values_arr = snapshot.bindings.dictionaries.values.get_or_insert_with(
-                share_id,
-                &values_arr,
-                |v| {
-                    v.clone()
-                        .execute::<Canonical>(exec_ctx)
-                        .map(IntoArray::into_array)
-                },
-            )?;
-        }
-        let full_dict = DictArray::try_new(codes_arr, values_arr)?.into_array();
+        let full_dict = DictArray::try_new(codes_arr, cached.values_arr)?.into_array();
         execution
             .decode_cache
             .col_cache
@@ -671,17 +607,15 @@ pub(crate) fn apply_residual_filters_to_decoded(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use vortex_array::arrays::{ConstantArray, VarBinViewArray};
+    use vortex_array::arrays::ConstantArray;
     use vortex_array::dtype::{DType, Nullability, PType, StructFields};
     use vortex_array::scalar::Scalar;
     use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 
-    use super::{expr_needs_canonical_dict_values, memoize_canonical_dict_values};
+    use super::{expr_needs_canonical_dict_values, values_for_expr};
     use crate::compile::EvidenceEvaluator;
-    use crate::morsel::CanonicalSlots;
-    use crate::plan::{ShareId, col, eq, like, lit, lt, not_eq};
+    use crate::morsel::{Shared, SharedArrayExt};
+    use crate::plan::{col, eq, like, lit, lt, not_eq};
 
     #[test]
     fn expr_needs_canonical_dict_values_only_for_ordered_utf8_binary() {
@@ -707,58 +641,50 @@ mod tests {
     }
 
     #[test]
-    fn memoize_canonical_dict_values_reuses_single_canonical_array() {
+    fn shared_values_canonicalize_lazily_once_for_ordered_preds_and_stay_raw_otherwise() {
         let utf8 = DType::Utf8(Nullability::NonNullable);
         let struct_dt = DType::Struct(
             StructFields::new(["s"].into(), vec![utf8.clone()]),
             Nullability::NonNullable,
         );
         let lt_a = lt(col("s"), lit("m")).bind(&struct_dt).unwrap();
-        let lt_b = lt(col("s"), lit("d")).bind(&struct_dt).unwrap();
+        let ne = not_eq(col("s"), lit("")).bind(&struct_dt).unwrap();
 
         let raw: ArrayRef = ConstantArray::new(Scalar::from("hello"), 8).into_array();
         assert!(!raw.is_canonical());
+        let shared = Shared::wrap(raw.clone());
+        assert!(shared.is::<Shared>());
 
-        let slots = CanonicalSlots::new();
+        // Non-ordered predicate unwraps to the raw uncanonical source without materializing `Shared`.
+        let untouched = values_for_expr(&shared, &ne);
+        assert_eq!(untouched.addr(), raw.addr());
+        assert!(shared.as_opt::<Shared>().unwrap().cached_canonical().is_none());
+
+        // Ordered predicate keeps the `Shared` wrapper so execution memoizes canonicalization once.
+        let ordered = values_for_expr(&shared, &lt_a);
+        assert_eq!(ordered.addr(), shared.addr());
+
         let session = EvidenceEvaluator::default_session();
         let mut ctx = ExecutionCtx::new(session.clone());
-        let canon_calls = AtomicUsize::new(0);
-
-        let first = memoize_canonical_dict_values(&slots, ShareId(1), raw.clone(), &lt_a, &mut ctx)
-            .unwrap();
+        let first = ordered
+            .clone()
+            .execute::<Canonical>(&mut ctx)
+            .unwrap()
+            .into_array();
+        let shared_view = shared.as_opt::<Shared>().unwrap();
+        let cached = shared_view
+            .cached_canonical()
+            .expect("Shared should cache canonical result after execute");
         assert!(first.is_canonical());
-        assert_eq!(slots.len(), 1);
-        assert_eq!(
-            first
-                .clone()
-                .execute::<Canonical>(&mut ctx)
-                .unwrap()
-                .into_array()
-                .len(),
-            8
-        );
+        assert_eq!(first.addr(), cached.addr());
+        assert_eq!(Shared::unwrap_current(&shared).addr(), cached.addr());
 
-        let second =
-            memoize_canonical_dict_values(&slots, ShareId(1), raw.clone(), &lt_b, &mut ctx)
-                .unwrap();
-        assert!(second.is_canonical());
-        assert_eq!(slots.len(), 1);
+        // Second execute returns the exact same cached canonical allocation.
+        let second = shared
+            .clone()
+            .execute::<Canonical>(&mut ctx)
+            .unwrap()
+            .into_array();
         assert_eq!(first.addr(), second.addr());
-
-        // Non-ordered predicate returns the original uncanonical array untouched.
-        let ne = not_eq(col("s"), lit("")).bind(&struct_dt).unwrap();
-        let untouched =
-            memoize_canonical_dict_values(&slots, ShareId(1), raw.clone(), &ne, &mut ctx).unwrap();
-        assert!(!untouched.is_canonical());
-        assert_eq!(untouched.addr(), raw.addr());
-
-        // Verify direct `get_or_insert_with` hit count does not re-execute on second call.
-        let _ = slots
-            .get_or_insert_with(ShareId(1), &raw, |_v| -> Result<ArrayRef, ()> {
-                canon_calls.fetch_add(1, Ordering::Relaxed);
-                Ok(VarBinViewArray::from_iter_str(["hello"; 8]).into_array())
-            })
-            .unwrap();
-        assert_eq!(canon_calls.load(Ordering::Relaxed), 0);
     }
 }

@@ -140,7 +140,6 @@ fn mixed_list_partitions_project_x_without_remapping_elements() -> VortexResult<
         &buffers,
         &masks,
         false,
-        false,
         &mut ctx,
     )?;
     let chunks = result.as_opt::<Chunked>().expect("three partitions");

@@ -190,10 +190,10 @@ fn static_and_dynamic_dict_conjuncts_push_down_and_follow_dyn_gen() -> VortexRes
     // part_0 with name <> '' AND name < 'd' -> ["a", "b", "c"]
     // part_1 with name <> '' AND name < 'b' -> ["a"]
     assert_eq!(got_str, ["a", "b", "c", "a"]);
-    // part_0 runs static `<> ''` first via DictValues (1st decode); EWMA then
-    // reorders the more-selective dynamic `< 'b'` first on part_1 (2nd decode
-    // under dyn_gen=1). In both cases the dict values are never expanded for
-    // the dynamic cutoff and no stale `name < 'd'` mask is reused.
-    assert_eq!(val_decodes.load(Ordering::Relaxed), 2);
+    // Both static `<> ''` on part_0 and dynamic `< 'b'` on part_1 share the
+    // single decoded `Shared(values)` array via `CanonicalSlots::get_or_decode_values`
+    // (1 decode total), while dynamic cutoffs are still re-evaluated under
+    // `dyn_gen=1` so no stale `name < 'd'` mask is reused.
+    assert_eq!(val_decodes.load(Ordering::Relaxed), 1);
     Ok(())
 }

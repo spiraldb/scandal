@@ -8,7 +8,7 @@ use vortex_array::{ArrayRef, Canonical, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::{DecodeScope, Decoder, PlanStep};
-use crate::morsel::CanonicalSlots;
+use crate::morsel::Shared;
 use crate::plan::{FieldMask, FieldMaskExt, PartitionSequence, Plan, ShareId};
 use crate::scan::compute::step_list_element_masks;
 
@@ -97,26 +97,11 @@ impl Decoder<'_> {
                 DecodeScope::physical(&rows, scope.masks, &scope.path.push(PlanStep::DictValues)),
             )
         };
-        let mut values_arr = if program.is_some() && full_values {
-            slots.get_or_decode_values(share_id, values, decode_values)?
+        let values_arr = if program.is_some() && full_values {
+            slots.get_or_decode_values(share_id, values, || decode_values().map(Shared::wrap))?
         } else {
             decode_values()?
         };
-        let canonicalize = scope.allow_canonicalize
-            && scope.field.is_none_or(|path| {
-                program.is_some_and(|program| program.should_canonicalize_dict_path(path))
-            });
-        if canonicalize
-            && full_values
-            && !values_arr.is_canonical()
-            && !CanonicalSlots::should_sparse_take(codes_arr.len(), values_arr.len())
-        {
-            values_arr = slots.get_or_insert_with(share_id, &values_arr, |v| {
-                v.clone()
-                    .execute::<Canonical>(self.ctx)
-                    .map(IntoArray::into_array)
-            })?;
-        }
         let mut dict = DictArray::try_new(codes_arr, values_arr)?;
         if all_values_referenced && codes.row_domain().exact_rows() == Some(dict.len() as u64) {
             // SAFETY: `Plan::Dict` guarantees all values are referenced on an unfiltered full read.
@@ -162,7 +147,6 @@ impl Decoder<'_> {
                     masks: &masks,
                     path: &scope.path.push(PlanStep::ListElements),
                     field: None,
-                    allow_canonicalize: scope.allow_canonicalize,
                 },
             )?
         };

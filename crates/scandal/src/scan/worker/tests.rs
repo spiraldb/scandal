@@ -2061,8 +2061,6 @@ fn dict_projection_pushdown_skips_values_canonicalization_and_caches_eval_across
         Emit::Project(proj_expr),
         &session,
     ));
-    assert!(!program.should_canonicalize_dict_path(&FieldPath::from_name("url")));
-    assert!(program.should_canonicalize_dict_path(&FieldPath::from_name("cid")));
 
     let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scan = Scan::builder_with_scheduler(
@@ -4517,8 +4515,6 @@ fn nested_struct_dict_filter_and_negative_cost_projection_pushdown_with_nullable
         Emit::Project(proj_expr),
         &session,
     ));
-    let url_fp = FieldPath::from_name("a").push("b").push("url");
-    assert!(!program.should_canonicalize_dict_path(&url_fp));
 
     let scan = Scan::builder(
         concat_plan,

@@ -2,11 +2,11 @@ use super::super::project::decode_morsel;
 use super::super::{
     CachedDictFilter, ComputeOutcome, ComputeSnapshot, DictValuesKey, MorselExecution, PlanPath,
     ReadGoal, ResultCacheCandidate, apply_dict_codes_filter, decode_column_plan,
-    eval_dict_values_mask, masks_for_plan, memoize_canonical_dict_values,
-    resolve_ready_lists_at_plan_path,
+    eval_dict_values_mask, masks_for_plan, resolve_ready_lists_at_plan_path,
 };
 use super::MorselComputeContext;
 use crate::compile::ScanProgram;
+use crate::morsel::Shared;
 use crate::plan::{FieldMask, FieldOrdinal, Plan, ReadBuffers, RowSet};
 use crate::scan::planner::Selection;
 use crate::scan::planner::evaluation::DictionaryInput;
@@ -97,23 +97,32 @@ impl MorselComputeContext {
         } else {
             let conjunct = &program.conjuncts[c_idx];
             let val_rows = dictionary.values_plan.dictionary_value_rows()?;
-            let mut values_arr = decode_column_plan(
-                &mut execution,
-                &snapshot,
-                &dictionary.values_plan,
-                &val_rows,
-                &buffers,
-                exec_ctx,
-            )?;
-            if dictionary.shared_values {
-                values_arr = memoize_canonical_dict_values(
-                    &snapshot.bindings.dictionaries.values,
+            let values_arr = if dictionary.shared_values {
+                snapshot.bindings.dictionaries.values.get_or_decode_values(
                     dictionary.share_id,
-                    values_arr,
-                    &conjunct.eval,
+                    &dictionary.values_plan,
+                    || {
+                        decode_column_plan(
+                            &mut execution,
+                            &snapshot,
+                            &dictionary.values_plan,
+                            &val_rows,
+                            &buffers,
+                            exec_ctx,
+                        )
+                        .map(Shared::wrap)
+                    },
+                )?
+            } else {
+                decode_column_plan(
+                    &mut execution,
+                    &snapshot,
+                    &dictionary.values_plan,
+                    &val_rows,
+                    &buffers,
                     exec_ctx,
-                )?;
-            }
+                )?
+            };
             let val_len = values_arr.len();
             let val_mask = if val_len == 0 {
                 Mask::new_false(0)
