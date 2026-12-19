@@ -2007,6 +2007,46 @@ fn multi_file_count_star_through_view_pushes_aggregate() -> VortexResult<()> {
 }
 
 #[test]
+fn multi_file_octet_length_pushes_byte_length() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    for (file, prefix) in [(0, "a"), (1, "abcd")] {
+        let path = dir.path().join(format!("part_{file}.vortex"));
+        conn.query(&format!(
+            "COPY (SELECT (i % 7)::INTEGER AS cid, CASE WHEN i % 5 = 0 THEN '' ELSE '{prefix}-' || (i % 13)::VARCHAR END AS url FROM range(200) t(i)) TO '{}' (FORMAT vortex)",
+            path.display()
+        ))?;
+    }
+    conn.query(&format!(
+        "CREATE VIEW hits AS SELECT * FROM scandal_vortex('{}/part_*.vortex')",
+        dir.path().display()
+    ))?;
+    let sql =
+        "SELECT cid, AVG(strlen(url)) AS l, COUNT(*) AS c FROM hits WHERE url <> '' GROUP BY cid ORDER BY cid";
+    let explain = format!("{:?}", rows(&conn, &format!("EXPLAIN {sql}"))?);
+    assert!(
+        explain.contains("byte_length"),
+        "expected pushed byte_length projection in plan:\n{explain}"
+    );
+    conn.query(
+        "CREATE TABLE native AS SELECT (i % 7)::INTEGER AS cid, CASE WHEN i % 5 = 0 THEN '' ELSE 'a-' || (i % 13)::VARCHAR END AS url FROM range(200) t(i) UNION ALL SELECT (i % 7)::INTEGER AS cid, CASE WHEN i % 5 = 0 THEN '' ELSE 'abcd-' || (i % 13)::VARCHAR END AS url FROM range(200) t(i)"
+    )?;
+    assert_eq!(
+        format!("{:?}", rows(&conn, sql)?),
+        format!(
+            "{:?}",
+            rows(
+                &conn,
+                "SELECT cid, AVG(strlen(url)) AS l, COUNT(*) AS c FROM native WHERE url <> '' GROUP BY cid ORDER BY cid"
+            )?
+        )
+    );
+    Ok(())
+}
+
+#[test]
 fn distinct_count_stats_unlock_partial_aggregate_below_join() -> VortexResult<()> {
     let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
     let db = Database::open_in_memory()?;

@@ -382,7 +382,7 @@ bool TableScanPushdownListLength(ClientContext &, const TableFunctionProjectionE
         return false;
     }
     const auto type = args[0]->GetReturnType().id();
-    if (type != LogicalTypeId::LIST && type != LogicalTypeId::ARRAY) {
+    if (type != LogicalTypeId::LIST && type != LogicalTypeId::ARRAY && type != LogicalTypeId::VARCHAR) {
         return false;
     }
     const auto &definition = expr.Function().GetDefinition();
