@@ -5,6 +5,8 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use arrow_schema::{DataType, SchemaRef};
+use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, lit};
+use datafusion::physical_plan::filter_pushdown::{ChildPushdownResult, FilterPushdownPhase};
 use datafusion::catalog::TableProvider;
 use datafusion::common::config::ConfigOptions;
 use datafusion::functions_aggregate::count::count_udaf;
@@ -293,5 +295,108 @@ async fn same_named_udaf_keeps_its_own_accumulator() -> TestResult<()> {
             .collect();
         assert_eq!(values, vec![Some(3); if grouped { 2 } else { 1 }]);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn self_originated_agg_dynamic_filter_is_stripped_while_external_is_kept() -> TestResult<()>
+{
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    let input = scan(&ctx, false).await?;
+    let schema = input.schema();
+    let aggs = vec![
+        Arc::new(
+            AggregateExprBuilder::new(min_udaf(), vec![col("id", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("min_id")
+                .build()?,
+        ),
+        Arc::new(
+            AggregateExprBuilder::new(max_udaf(), vec![col("id", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("max_id")
+                .build()?,
+        ),
+    ];
+    let config = ConfigOptions::default();
+    let rule = AggregatePushdownRule::new();
+
+    // 1. Self-originated dynamic filter from AggregateExec(Partial) is stripped
+    // and lowered into ScandalAggExec.
+    let partial_template = aggregate(
+        Arc::clone(&input),
+        &schema,
+        AggregateMode::Partial,
+        aggs.clone(),
+    )?;
+    let self_filters = partial_template.dynamic_expressions_produced();
+    assert!(
+        !self_filters.is_empty(),
+        "DataFusion AggregateExec(Partial) should produce a dynamic filter for min/max"
+    );
+    let scandal_with_self = input
+        .handle_child_pushdown_result(
+            FilterPushdownPhase::Post,
+            ChildPushdownResult {
+                parent_filters: self_filters
+                    .iter()
+                    .map(|f| {
+                        datafusion::physical_plan::filter_pushdown::ChildFilterPushdownResult {
+                            filter: Arc::clone(f),
+                            child_results: vec![],
+                        }
+                    })
+                    .collect(),
+                self_filters: vec![],
+            },
+            &config,
+        )?
+        .updated_node
+        .unwrap_or_else(|| Arc::clone(&input));
+    let partial_with_self = partial_template.replace_children(
+        vec![scandal_with_self],
+        datafusion::physical_plan::execution_plan::ReplaceChildrenOptions::new(
+            datafusion::physical_plan::execution_plan::ChildrenPropertiesMode::Recompute,
+        ),
+    )?;
+    let optimized_self = rule.optimize(partial_with_self, &config)?;
+    assert!(
+        optimized_self.is::<ScandalAggExec>(),
+        "self-originated dynamic filter should be stripped, got {}",
+        optimized_self.name()
+    );
+
+    // 2. External dynamic filter (e.g. from HashJoinExec) is NOT stripped.
+    let ext_filter: Arc<dyn datafusion::physical_expr::PhysicalExpr> = Arc::new(
+        DynamicFilterPhysicalExpr::new(vec![col("id", &schema)?], lit(true)),
+    );
+    let scandal_with_ext = input
+        .handle_child_pushdown_result(
+            FilterPushdownPhase::Post,
+            ChildPushdownResult {
+                parent_filters: vec![
+                    datafusion::physical_plan::filter_pushdown::ChildFilterPushdownResult {
+                        filter: ext_filter,
+                        child_results: vec![],
+                    },
+                ],
+                self_filters: vec![],
+            },
+            &config,
+        )?
+        .updated_node
+        .unwrap_or_else(|| Arc::clone(&input));
+    let partial_with_ext = aggregate(
+        scandal_with_ext,
+        &schema,
+        AggregateMode::Partial,
+        aggs,
+    )?;
+    let optimized_ext = rule.optimize(partial_with_ext, &config)?;
+    assert!(
+        optimized_ext.is::<AggregateExec>(),
+        "external dynamic filter must block AggregatePushdownRule, got {}",
+        optimized_ext.name()
+    );
     Ok(())
 }

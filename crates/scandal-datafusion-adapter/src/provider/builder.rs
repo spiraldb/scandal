@@ -185,3 +185,32 @@ pub(super) fn extract_column_facts(
     }
     Arc::new(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamp_scalar_conversion_preserves_unit_and_timezone() {
+        for (dt, expected) in [
+            (
+                DataType::Timestamp(TimeUnit::Second, None),
+                ScalarValue::TimestampSecond(Some(100), None),
+            ),
+            (
+                DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+                ScalarValue::TimestampMillisecond(Some(100), Some("UTC".into())),
+            ),
+            (
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                ScalarValue::TimestampMicrosecond(Some(100), None),
+            ),
+            (
+                DataType::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into())),
+                ScalarValue::TimestampNanosecond(Some(100), Some("+00:00".into())),
+            ),
+        ] {
+            assert_eq!(i64_to_df_scalar(100, &dt), Some(expected));
+        }
+    }
+}
