@@ -29,12 +29,16 @@ pub use cache::ConversionCache;
 #[cfg(feature = "_extension")]
 pub use decimal::precision_to_duckdb_storage_size;
 use vortex::array::ArrayRef;
+use vortex::array::Canonical;
 use vortex::array::ExecutionCtx;
 use vortex::array::arrays::Chunked;
 use vortex::array::arrays::Constant;
 use vortex::array::arrays::Dict;
 use vortex::array::arrays::List;
+use vortex::array::arrays::Slice;
+use vortex::array::arrays::Struct;
 use vortex::array::arrays::StructArray;
+use vortex::array::arrays::slice::SliceArraySlotsExt;
 use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::buffer::BitChunks;
 use vortex::encodings::fastlanes::RLE;
@@ -54,6 +58,7 @@ pub struct ArrayExporter {
     /// Columns DuckDB requested to read from file. If empty, it's a zero-column
     /// projection and should be handled accordingly, see ArrayExporter::export.
     fields: Vec<Box<dyn ColumnExporter>>,
+    base_offset: usize,
     array_len: usize,
     remaining: usize,
 }
@@ -61,6 +66,46 @@ pub struct ArrayExporter {
 impl ArrayExporter {
     pub fn try_new(
         array: &StructArray,
+        cache: &ConversionCache,
+        ctx: ExecutionCtx,
+    ) -> VortexResult<Self> {
+        Self::try_new_range(array, 0, array.len(), cache, ctx)
+    }
+
+    /// Creates an exporter over `array`, peeling any outer [`Slice`] layers so
+    /// child struct field encodings (e.g. `Dict`, `RunEnd`) are exported directly
+    /// with an offset instead of canonicalizing the whole struct.
+    pub(crate) fn try_new_from_array(
+        mut array: ArrayRef,
+        cache: &ConversionCache,
+        mut ctx: ExecutionCtx,
+    ) -> VortexResult<Self> {
+        let mut base_offset = 0usize;
+        let mut len = array.len();
+        while let Some(slice) = array.as_opt::<Slice>() {
+            base_offset += slice.slice_range().start;
+            len = slice.slice_range().len();
+            array = slice.child().clone();
+        }
+        let struct_array = if let Some(struct_array) = array.as_opt::<Struct>() {
+            struct_array.into_owned()
+        } else {
+            // Fall back to canonicalizing non-struct roots on the sliced range.
+            let sliced = if base_offset == 0 && len == array.len() {
+                array
+            } else {
+                array.slice(base_offset..base_offset + len)?
+            };
+            base_offset = 0;
+            sliced.execute::<Canonical>(&mut ctx)?.into_struct()
+        };
+        Self::try_new_range(&struct_array, base_offset, len, cache, ctx)
+    }
+
+    fn try_new_range(
+        array: &StructArray,
+        base_offset: usize,
+        len: usize,
         cache: &ConversionCache,
         mut ctx: ExecutionCtx,
     ) -> VortexResult<Self> {
@@ -79,8 +124,9 @@ impl ArrayExporter {
         Ok(Self {
             ctx,
             fields,
-            array_len: array.len(),
-            remaining: array.len(),
+            base_offset,
+            array_len: len,
+            remaining: len,
         })
     }
 
@@ -117,7 +163,7 @@ impl ArrayExporter {
             vortex_bail!("Expected {expected_cols} columns in output chunk, got {chunk_cols}");
         }
 
-        let position = self.array_len - self.remaining;
+        let position = self.base_offset + (self.array_len - self.remaining);
         let chunk_len = duckdb_vector_size().min(self.remaining);
         self.remaining -= chunk_len;
 
@@ -579,6 +625,37 @@ mod tests {
             r#"Chunk - [2 Columns]
 - CONSTANT INTEGER: 5 = [ 42]
 - FLAT STRUCT(c INTEGER): 5 = [ {'c': 7}, {'c': 7}, {'c': 7}, {'c': 7}, {'c': 7}]
+"#
+        );
+        assert!(!exporter.export(&mut chunk, None)?);
+        Ok(())
+    }
+
+    #[test]
+    fn array_exporter_peels_slice_and_preserves_dict_encoding() -> VortexResult<()> {
+        use vortex::array::arrays::DictArray;
+        use vortex::array::arrays::PrimitiveArray;
+        use vortex::array::arrays::SliceArray;
+        use vortex::buffer::buffer;
+
+        let values = PrimitiveArray::from_iter([100i64, 200, 300]).into_array();
+        let codes = buffer![0u8, 1, 2, 1, 0, 2].into_array();
+        let dict = DictArray::try_new(codes, values)?.into_array();
+        let table = StructArray::from_fields(&[("len", dict)])?.into_array();
+        let sliced = SliceArray::try_new(table, 2..5)?.into_array();
+
+        let mut chunk = DataChunk::new([LogicalType::int64()]);
+        let mut exporter = ArrayExporter::try_new_from_array(
+            sliced,
+            &ConversionCache::default(),
+            SESSION.create_execution_ctx(),
+        )?;
+
+        assert!(exporter.export(&mut chunk, None)?);
+        assert_eq!(
+            String::try_from(&*chunk)?,
+            r#"Chunk - [1 Columns]
+- DICTIONARY BIGINT: 3 = [ 300, 200, 100]
 "#
         );
         assert!(!exporter.export(&mut chunk, None)?);

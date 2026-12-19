@@ -52,7 +52,6 @@ use crate::scan_v3::ScandalWorker;
 use crate::scan_v3::is_remote_path;
 use crate::table_function::BindState;
 use crate::table_function::GlobalState;
-use crate::table_function::convert_result;
 use crate::table_function::finalize_scan;
 use crate::table_function::init_scan_with_projection;
 
@@ -63,9 +62,6 @@ const BASE_ROWS_PER_THREAD: u64 = 32_768;
 /// Floor on rows per thread so tiny dimension tables stay single-threaded while
 /// 100K-200K tables still fan out across workers.
 const MIN_ROWS_PER_THREAD: u64 = 16_384;
-
-/// Maximum conversions a long-lived cross-file worker keeps cached between batches.
-const MAX_CACHED_CONVERSIONS: usize = 256;
 
 enum BoundSource {
     Plan(PlanBinding),
@@ -487,49 +483,43 @@ pub(crate) fn table_scan_scan(
     if local.exporter.is_none() {
         let array = match local.pending.pop() {
             Some(array) => array,
-            None => {
-                global
-                    .cache
-                    .trim_shared(MAX_CACHED_CONVERSIONS * global.global.max_threads.max(1));
-                loop {
-                    match global.scan.next_array(worker, waiting) {
-                        Polled::Ready(None) => {
-                            local.worker = None;
-                            if let Some(cleanup) = global.cleanup {
-                                cleanup();
-                            }
-                            return Ok(ReaderScan::Finished);
+            None => loop {
+                match global.scan.next_array(worker, waiting) {
+                    Polled::Ready(None) => {
+                        local.worker = None;
+                        if let Some(cleanup) = global.cleanup {
+                            cleanup();
                         }
-                        Polled::Ready(Some(res)) => {
-                            let array = res?;
-                            if !array.is_empty() {
-                                // A scan batch can join chunks from multiple layout chunks.
-                                // Canonicalizing it would decode their dictionaries, so export
-                                // each chunk individually (matching V1's `file_reader.rs`).
-                                break match array.as_opt::<Chunked>() {
-                                    Some(chunked) => {
-                                        local.pending.extend(chunked.chunks().into_iter().rev());
-                                        local.pending.pop().unwrap_or(array)
-                                    }
-                                    None => array,
-                                };
-                            }
-                        }
-                        Polled::Blocked(wait) => return Ok(ReaderScan::Blocked(wait)),
+                        return Ok(ReaderScan::Finished);
                     }
+                    Polled::Ready(Some(res)) => {
+                        let array = res?;
+                        if !array.is_empty() {
+                            // A scan batch can join chunks from multiple layout chunks.
+                            // Canonicalizing it would decode their dictionaries, so export
+                            // each chunk individually (matching V1's `file_reader.rs`).
+                            break match array.as_opt::<Chunked>() {
+                                Some(chunked) => {
+                                    local.pending.extend(chunked.chunks().into_iter().rev());
+                                    local.pending.pop().unwrap_or(array)
+                                }
+                                None => array,
+                            };
+                        }
+                    }
+                    Polled::Blocked(wait) => return Ok(ReaderScan::Blocked(wait)),
                 }
-            }
+            },
         };
         if array.is_empty() {
             chunk.reset();
             return Ok(ReaderScan::HaveMoreOutput);
         }
-        let mut ctx = local
+        let ctx = local
             .ctx
             .take()
             .unwrap_or_else(|| global.session.create_execution_ctx());
-        let array = convert_result(array, &mut ctx)?;
-        local.exporter = Some(ArrayExporter::try_new(&array, &global.cache, ctx)?);
+        local.exporter = Some(ArrayExporter::try_new_from_array(array, &global.cache, ctx)?);
     }
 
     let exporter = local.exporter.as_mut().vortex_expect("no exporter");
