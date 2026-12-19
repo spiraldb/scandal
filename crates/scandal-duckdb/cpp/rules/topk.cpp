@@ -77,6 +77,13 @@ void ApplyTopKZoneOrder(LogicalTopN &top_n) {
     if (col_name.empty()) {
         return;
     }
+    if (primary.type != OrderType::ASCENDING && primary.type != OrderType::DESCENDING) {
+        return;
+    }
+    if (primary.null_order != OrderByNullType::NULLS_FIRST &&
+        primary.null_order != OrderByNullType::NULLS_LAST) {
+        return;
+    }
     const bool descending = primary.type == OrderType::DESCENDING;
     const bool nulls_first = primary.null_order == OrderByNullType::NULLS_FIRST;
     duckdb_vx_set_zone_order(

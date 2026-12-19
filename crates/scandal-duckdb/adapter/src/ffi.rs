@@ -185,6 +185,9 @@ pub unsafe extern "C-unwind" fn duckdb_vx_set_zone_order(
     nulls_first: bool,
 ) {
     let bind = unsafe { bind.cast::<BindState>().as_mut() }.vortex_expect("null pointer");
+    if bind.unnest.is_some() || bind.grouped_agg.is_some() || !bind.aggregates.is_empty() {
+        return;
+    }
     let bytes = unsafe { std::slice::from_raw_parts(column.cast::<u8>(), column_len) };
     if let Ok(name) = std::str::from_utf8(bytes) {
         bind.topk_zone_order = Some((name.to_owned(), descending, nulls_first));

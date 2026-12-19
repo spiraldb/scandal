@@ -2,17 +2,20 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 mod aggregate;
+mod functions;
 mod spatial;
 
 pub use self::aggregate::PushedAggregate;
 pub use self::aggregate::try_from_projection_aggregate;
+pub use self::functions::can_push_expression;
+pub use self::functions::try_from_projection_expression;
 
-use self::spatial::try_from_spatial_function;
+use self::functions::can_push_cast;
+use self::functions::try_from_bound_function;
 
 use tracing::debug;
 use vortex::dtype::DType;
 use vortex::dtype::Nullability;
-use vortex::dtype::PType;
 use vortex::error::VortexError;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
@@ -22,29 +25,21 @@ use vortex::expr::Expression;
 use vortex::expr::ScalarFnExprExt;
 use vortex::expr::and;
 use vortex::expr::and_collect;
-use vortex::expr::byte_length;
 use vortex::expr::cast;
 use vortex::expr::col;
-use vortex::expr::get_item;
 use vortex::expr::in_list_of_with_mode;
 use vortex::expr::is_not_null;
 use vortex::expr::is_null;
-use vortex::expr::list_length;
 use vortex::expr::lit;
 use vortex::expr::not;
 use vortex::expr::or;
 use vortex::expr::or_collect;
-use vortex::expr::root;
 use vortex::functions::between::Between;
 use vortex::functions::between::BetweenOptions;
 use vortex::functions::between::StrictComparison;
-use vortex::functions::like::Like;
-use vortex::functions::like::LikeOptions;
 use vortex::layout::layouts::row_idx::row_idx;
-use vortex::scalar::NumericOperator;
 use vortex::scalar::Scalar;
 use vortex::scalar_fn::builtin::literal::Literal;
-use vortex::scalar_fn::builtin::numeric::Numeric;
 use vortex::scalar_fn::builtin::operators::CompareOperator;
 
 use crate::convert::compare::between_with_mode;
@@ -52,11 +47,8 @@ use crate::convert::compare::compare;
 use crate::convert::compare::compare_mode;
 use crate::convert::dtype::FromLogicalType;
 use crate::convert::table_filter::FilterConjuncts;
-use crate::convert::table_filter::dynamic_filter_expr;
-use crate::cpp::DUCKDB_TYPE;
 use crate::cpp::DUCKDB_VX_EXPR_TYPE;
 use crate::duckdb;
-use crate::duckdb::BoundFunction;
 use crate::duckdb::BoundOperator;
 use crate::duckdb::ExpressionClass;
 use crate::duckdb::ExpressionClass::BoundBetween;
@@ -67,68 +59,7 @@ use crate::duckdb::ExpressionClass::BoundConjunction;
 use crate::duckdb::ExpressionClass::BoundConstant;
 use crate::duckdb::ExpressionClass::BoundRef;
 use crate::duckdb::ExpressionRef;
-use crate::duckdb::ExtractedValue;
 use crate::projection::DuckdbField;
-
-fn from_bound_str(value: &ExpressionRef) -> Option<String> {
-    let BoundConstant(constant) = value.as_class()? else {
-        return None;
-    };
-    match constant.value.extract() {
-        ExtractedValue::Varchar(string) => Some(string.as_str().to_owned()),
-        _ => None,
-    }
-}
-
-/// The constant pattern of a `contains`/`prefix`/`suffix` call over a string.
-fn string_matcher_pattern(children: &[&ExpressionRef]) -> Option<String> {
-    match children {
-        [value, pattern]
-            if value.return_type().as_type_id() == DUCKDB_TYPE::DUCKDB_TYPE_VARCHAR =>
-        {
-            from_bound_str(pattern)
-        }
-        _ => None,
-    }
-}
-
-/// Escape each of `chars` in `pattern` with `\`, the escape character of Vortex LIKE.
-fn escape_like(pattern: &str, chars: &[char]) -> String {
-    let mut escaped = String::with_capacity(pattern.len());
-    for c in pattern.chars() {
-        if chars.contains(&c) {
-            escaped.push('\\');
-        }
-        escaped.push(c);
-    }
-    escaped
-}
-
-/// Whether the expression's return type is a `LIST` or fixed-size `ARRAY`.
-fn returns_a_list(expr: &ExpressionRef) -> bool {
-    matches!(
-        expr.return_type().as_type_id(),
-        DUCKDB_TYPE::DUCKDB_TYPE_LIST | DUCKDB_TYPE::DUCKDB_TYPE_ARRAY
-    )
-}
-
-/// Struct field table filters skip `can_push_expression`, so fail rather than drop them.
-fn unsupported_struct_access(ctx: ConvertCtx<'_>, what: &str) -> VortexResult<Option<Expression>> {
-    if ctx.col_sub.is_some() {
-        vortex_bail!("{what} is not supported");
-    }
-    Ok(None)
-}
-
-/// Wrap `expr` in `list_length`. Since vortex `list_length` returns u64 but duckdb equivalents
-/// return i64, we must cast as well.
-fn build_list_length(expr: Expression) -> Expression {
-    // A nullable root can make even a required list field null.
-    cast(
-        list_length(expr),
-        DType::Primitive(PType::I64, Nullability::Nullable),
-    )
-}
 
 /// Context threaded through expression conversion.
 #[derive(Clone, Copy)]
@@ -142,148 +73,6 @@ struct ConvertCtx<'a> {
     fields: Option<&'a [DuckdbField]>,
     /// When true, substitute `field.projection_expr` for `BoundColumnRef` hits.
     use_projection_exprs: bool,
-}
-
-/// Returns the Vortex [`NumericOperator`] when a DuckDB `+`/`-`/`*` call matches Vortex's
-/// `Numeric` semantics (same primitive operand and return types; `/` is omitted because DuckDB
-/// returns `NULL` on division by zero by default).
-fn numeric_op_for_function(
-    name: &str,
-    children: &[&ExpressionRef],
-    return_type: &duckdb::LogicalTypeRef,
-) -> Option<NumericOperator> {
-    let op = match name {
-        "+" => NumericOperator::Add,
-        "-" => NumericOperator::Sub,
-        "*" => NumericOperator::Mul,
-        _ => return None,
-    };
-    let [lhs, rhs] = children else {
-        return None;
-    };
-    let lhs_ty = lhs.return_type().as_type_id();
-    let rhs_ty = rhs.return_type().as_type_id();
-    let ret_ty = return_type.as_type_id();
-    if lhs_ty != rhs_ty || lhs_ty != ret_ty {
-        return None;
-    }
-    let supported = matches!(
-        lhs_ty,
-        DUCKDB_TYPE::DUCKDB_TYPE_TINYINT
-            | DUCKDB_TYPE::DUCKDB_TYPE_SMALLINT
-            | DUCKDB_TYPE::DUCKDB_TYPE_INTEGER
-            | DUCKDB_TYPE::DUCKDB_TYPE_BIGINT
-            | DUCKDB_TYPE::DUCKDB_TYPE_UTINYINT
-            | DUCKDB_TYPE::DUCKDB_TYPE_USMALLINT
-            | DUCKDB_TYPE::DUCKDB_TYPE_UINTEGER
-            | DUCKDB_TYPE::DUCKDB_TYPE_UBIGINT
-            | DUCKDB_TYPE::DUCKDB_TYPE_FLOAT
-            | DUCKDB_TYPE::DUCKDB_TYPE_DOUBLE
-    );
-    supported.then_some(op)
-}
-
-fn try_from_bound_function(
-    func: &BoundFunction,
-    return_type: &duckdb::LogicalTypeRef,
-    ctx: ConvertCtx<'_>,
-) -> VortexResult<Option<Expression>> {
-    if let Some(child) = func.optional() {
-        return try_from_expression_inner(child, ctx).or_else(|_| Ok(None));
-    };
-    if let Some(dynamic) = func.dynamic() {
-        let children: Vec<_> = func.children().collect();
-        vortex_ensure_eq!(children.len(), 1);
-        let dtype = DType::from_logical_type(children[0].return_type(), Nullability::Nullable)?;
-        let Some(child) = try_from_expression_inner(children[0], ctx)? else {
-            return Ok(None);
-        };
-        return Ok(Some(dynamic_filter_expr(dynamic, dtype, child)?));
-    }
-
-    let expr = match func.scalar_function.name() {
-        "strlen" => {
-            let children: Vec<_> = func.children().collect();
-            vortex_ensure_eq!(children.len(), 1);
-            let Some(col) = try_from_expression_inner(children[0], ctx)? else {
-                return Ok(None);
-            };
-            let col = byte_length(col);
-            // byte_length returns u64, strlen expects i64.
-            // At this point we don't know column's dtype so we ultimately
-            // set it to be nullable.
-            let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
-            cast(col, dtype)
-        }
-        "struct_extract" => {
-            let children: Vec<_> = func.children().collect();
-            vortex_ensure_eq!(children.len(), 2);
-            let Some(child) = try_from_expression_inner(children[0], ctx)? else {
-                return Ok(None);
-            };
-            let Some(field) = from_bound_str(children[1]) else {
-                return unsupported_struct_access(ctx, "struct_extract with a non-string key");
-            };
-            get_item(field, child)
-        }
-        "struct_extract_at" => return unsupported_struct_access(ctx, "struct_extract_at"),
-        like @ ("~~" | "!~~" | "~~*" | "!~~*") => {
-            let children: Vec<_> = func.children().collect();
-            vortex_ensure_eq!(children.len(), 2);
-            let Some(pattern) = from_bound_str(children[1]) else {
-                return Ok(None);
-            };
-            let Some(string) = try_from_expression_inner(children[0], ctx)? else {
-                return Ok(None);
-            };
-            let opts = LikeOptions {
-                negated: matches!(like, "!~~" | "!~~*"),
-                case_insensitive: matches!(like, "~~*" | "!~~*"),
-            };
-            Like.new_expr(opts, [string, lit(escape_like(&pattern, &['\\']))])
-        }
-        matchers @ ("contains" | "prefix" | "suffix") => {
-            let children: Vec<_> = func.children().collect();
-            let Some(pattern) = string_matcher_pattern(&children) else {
-                return Ok(None);
-            };
-            let Some(value) = try_from_expression_inner(children[0], ctx)? else {
-                return Ok(None);
-            };
-            let pattern = escape_like(&pattern, &['%', '_', '\\']);
-            let pattern = match matchers {
-                "contains" => format!("%{pattern}%"),
-                "prefix" => format!("{pattern}%"),
-                "suffix" => format!("%{pattern}"),
-                _ => unreachable!(),
-            };
-            Like.new_expr(LikeOptions::default(), [value, lit(pattern)])
-        }
-        "array_length" | "len" | "length" => {
-            let Some(child) = list_length_input(func) else {
-                return Ok(None);
-            };
-            let Some(col) = try_from_expression_inner(child, ctx)? else {
-                return Ok(None);
-            };
-            build_list_length(col)
-        }
-        name => {
-            let children: Vec<_> = func.children().collect();
-            if let Some(op) = numeric_op_for_function(name, &children, return_type) {
-                let Some(lhs) = try_from_expression_inner(children[0], ctx)? else {
-                    return Ok(None);
-                };
-                let Some(rhs) = try_from_expression_inner(children[1], ctx)? else {
-                    return Ok(None);
-                };
-                return Ok(Some(Numeric.new_expr(op, [lhs, rhs])));
-            }
-            return try_from_spatial_function(name, func, ctx);
-        }
-    };
-
-    Ok(Some(expr))
 }
 
 pub fn try_from_bound_expression(
@@ -385,13 +174,6 @@ impl FilterConjuncts {
     }
 }
 
-// Exclude string length and array_length(list, dimension).
-fn list_length_input<'a>(func: &BoundFunction<'a>) -> Option<&'a ExpressionRef> {
-    let mut children = func.children();
-    let child = children.next()?;
-    (children.next().is_none() && returns_a_list(child)).then_some(child)
-}
-
 /// Lower `IS NOT DISTINCT FROM`, which unlike `=` is never NULL.
 ///
 /// The equality compares operands of `dtype` with the float semantics of DuckDB.
@@ -403,127 +185,6 @@ fn not_distinct_from(dtype: &DType, left: Expression, right: Expression) -> Expr
         compare(CompareOperator::Eq, dtype, left, right),
     );
     or(both_null, both_equal)
-}
-
-// DuckDB can truncate a timestamp from nanoseconds to microseconds. Vortex requires an explicit
-// rounding mode for that conversion, and this check has only the DuckDB types. DuckDB and Vortex
-// also round casts from floats to integers differently.
-// TODO(connor): Send extension literals from the DuckDB and DataFusion converters, and map
-// truncating DuckDB casts to named functions, as the DataFusion converter does for timestamps
-// (item RU3 of https://github.com/vortex-data/vortex/issues/11114).
-fn can_push_cast(cast: &duckdb::BoundCast<'_>, target: &duckdb::LogicalTypeRef) -> bool {
-    !cast.is_try && target.is_primitive_integer() && cast.child.return_type().is_primitive_integer()
-}
-
-// Called before DuckDB turns a filter that pushdown_complex_filter declined into a
-// table filter. Comparisons of a column or struct field with a constant are pushed
-// without this check.
-// As we support complex filter pushdown, Duckdb pushes expressions to Vortex.
-// However, it doesn't know what type of expressions we can handle. Here we list
-// all expressions that are guaranteed to be converted to Vortex expressions.
-//
-// Returning true removes the filter from DuckDB's plan, so try_from_table_filter
-// must convert it.
-//
-// Example: we don't support substr() expression so we tell Duckdb we can't
-// push it.
-// Example: we support CAST but not TRY_CAST.
-// Example: optional filters may fail to parse on our side (we return
-// Ok(None)), so we don't allow pushing these.
-pub fn can_push_expression(value: &ExpressionRef) -> bool {
-    let Some(class) = value.as_class() else {
-        return false;
-    };
-    match class {
-        BoundColumnRef(_) => true,
-        BoundConstant(_) => true,
-        BoundCast(cast) => {
-            can_push_cast(&cast, value.return_type()) && can_push_expression(cast.child)
-        }
-        BoundRef => true,
-        BoundComparison(comp) => can_push_expression(comp.left) && can_push_expression(comp.right),
-        BoundBetween(between) => {
-            can_push_expression(between.input)
-                && can_push_expression(between.lower)
-                && can_push_expression(between.upper)
-        }
-        BoundConjunction(conj) => conj.children().all(can_push_expression),
-        ExpressionClass::BoundFunction(func) => {
-            let children: Vec<_> = func.children().collect();
-            let supported = match func.scalar_function.name() {
-                "~~" | "!~~" | "~~*" | "!~~*" => {
-                    children.len() == 2 && from_bound_str(children[1]).is_some()
-                }
-                "strlen" => true,
-                "struct_extract" => children.len() == 2 && from_bound_str(children[1]).is_some(),
-                "contains" | "prefix" | "suffix" => string_matcher_pattern(&children).is_some(),
-                "array_length" | "len" | "length" => list_length_input(&func).is_some(),
-                name => numeric_op_for_function(name, &children, value.return_type()).is_some(),
-                // Spatial functions are absent on purpose: they push only via
-                // `pushdown_complex_filter`, which has the scan's fields to verify the geometry
-                // columns are native.
-            };
-            supported && children.into_iter().all(can_push_expression)
-        }
-        ExpressionClass::BoundOperator(op) => {
-            if matches!(
-                op.op,
-                DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_COMPARE_IN
-                    | DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_COMPARE_NOT_IN
-            ) {
-                let mut children = op.children();
-                return children.next().is_some_and(can_push_expression)
-                    && children.all(|child| matches!(child.as_class(), Some(BoundConstant(_))));
-            }
-            if !matches!(
-                op.op,
-                DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_OPERATOR_NOT
-                    | DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_OPERATOR_IS_NULL
-                    | DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_OPERATOR_IS_NOT_NULL
-            ) {
-                return false;
-            }
-            op.children().all(can_push_expression)
-        }
-        ExpressionClass::BoundAggregate(_) => false,
-    }
-}
-
-pub fn try_from_projection_expression(
-    value: &ExpressionRef,
-    field: &DuckdbField,
-) -> VortexResult<Option<Expression>> {
-    let Some(class) = value.as_class() else {
-        return Ok(None);
-    };
-    Ok(match class {
-        ExpressionClass::BoundFunction(func) => {
-            match func.scalar_function.name() {
-                "strlen" => {
-                    let col = byte_length(get_item(field.name.as_str(), root()));
-                    // byte_length returns u64, strlen expects i64
-                    let dtype = DType::Primitive(PType::I64, field.dtype.nullability());
-                    let col = cast(col, dtype);
-                    Some(col)
-                }
-                "array_length" | "len" | "length" if list_length_input(&func).is_some() => {
-                    Some(build_list_length(get_item(field.name.as_str(), root())))
-                }
-                _ => None,
-            }
-        }
-        BoundCast(c) => {
-            let target = value.return_type();
-            if !can_push_cast(&c, target) {
-                None
-            } else {
-                let dtype = DType::from_logical_type(target, field.dtype.nullability())?;
-                let col = get_item(field.name.as_str(), root());
-                Some(cast(col, dtype))
-            }
-        }
-        _ => None,
-    })
 }
 
 // If you want to add support for other expressions, also change
