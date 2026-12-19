@@ -124,7 +124,7 @@ def report(results):
     sections.append(table(["Reader", *WORKLOADS], cells))
     sections.append("## Physical core scaling")
     sections.append("See the [interactive core sweep](benchmarks.html#scaling) and "
-                    "[warm samples](measurements/xeon-20261217-cores/samples.csv) for the separate "
+                    "[warm samples](measurements/xeon-20261219-cores/samples.csv) for the separate "
                     "1–16 core study on SF10 and ClickBench 10M.")
     sections.append("## ClickBench Q2 worker scaling")
     scaling = results["scaling"]
@@ -180,7 +180,7 @@ def outputs(index, pending=None):
     fields = ("source", "directory", "label", "rounds", "workers", "data")
     website = {suite: {k: record[k] for k in fields if k in record} for suite, record in results.items()}
     block = headline(results["sql"])
-    cores = pinned_cores(DOCS / "measurements/xeon-20261217-cores/samples.csv")
+    cores = pinned_cores(DOCS / "measurements/xeon-20261219-cores/samples.csv")
     return {
         ROOT / "README.md": replace(ROOT / "README.md", block),
         DOCS / "BENCHMARKS.md": replace(DOCS / "BENCHMARKS.md", block),

@@ -21,9 +21,18 @@
     for (const circle of chart.querySelectorAll("circle")) {
       circle.setAttribute("r", circle.getAttribute("cx") === x ? 4.5 : 2.8);
     }
+    const scanTime = lines[0].times[i];
+    const baseTime = lines[1].times[i];
+    const ratio = baseTime / scanTime;
+    const vsText = ratio >= 1
+      ? `${ratio.toFixed(2)}× faster`
+      : `${(1 / ratio).toFixed(2)}× slower`;
     lines.forEach(({ times, gains }, j) => {
       body.rows[j].cells[1].textContent = times[i].toFixed(2) + " ms";
       body.rows[j].cells[2].textContent = gains[i].toFixed(2) + "×";
+      if (body.rows[j].cells[3]) {
+        body.rows[j].cells[3].textContent = j === 0 ? vsText : "baseline";
+      }
     });
   }
 
@@ -69,7 +78,7 @@
       { id: "native", name: format.value === "pq" ? "Native Parquet" : "Vortex v1", times: panel.native },
     ].map(line => ({ ...line, gains: line.times.map(ms => line.times[0] / ms) }));
     body.innerHTML = lines.map(line => `<tr class="core-${line.id}">
-      <th scope="row"><span class="core-key"></span>${line.name}</th><td></td><td></td></tr>`).join("");
+      <th scope="row"><span class="core-key"></span>${line.name}</th><td></td><td></td><td></td></tr>`).join("");
     draw();
   }
 

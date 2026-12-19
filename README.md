@@ -36,8 +36,8 @@ Intel Xeon 2.80 GHz, local NVMe. 8 workers, 5 warm runs per reader. We divide Sc
 
 | Workload | DataFusion Parquet | DataFusion Vortex | DuckDB Parquet | DuckDB Vortex |
 | --- | ---: | ---: | ---: | ---: |
-| TPC-H SF1 · 22 queries | 0.839 | 0.846 | 1.043 | 0.904 |
-| ClickBench 10M · 9 queries | 0.726 | 0.706 | 0.927 | 1.001 |
+| TPC-H SF1 · 22 queries | 0.852 | 0.833 | 0.992 | 0.828 |
+| ClickBench 10M · 9 queries | 0.717 | 0.629 | 0.844 | 0.855 |
 <!-- benchmarks:end -->
 
 [Interactive results](docs/benchmarks.html) · [Per-query measurements](docs/results.md) · [Reproduce or update](benchmarks/README.md)
