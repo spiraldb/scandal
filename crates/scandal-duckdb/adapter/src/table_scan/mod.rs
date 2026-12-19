@@ -15,9 +15,13 @@ use ::vortex::array::IntoArray as _;
 use ::vortex::array::VortexSessionExecute as _;
 use ::vortex::array::arrays::Chunked;
 use ::vortex::array::arrays::DecimalArray;
+use ::vortex::array::arrays::Slice;
+use ::vortex::array::arrays::SliceArray;
+use ::vortex::array::arrays::Struct;
 use ::vortex::array::arrays::StructArray;
 use ::vortex::array::arrays::chunked::ChunkedArrayExt as _;
 use ::vortex::array::arrays::decimal::DecimalDataParts;
+use ::vortex::array::arrays::slice::SliceArraySlotsExt as _;
 use ::vortex::array::match_each_decimal_value_type;
 use ::vortex::buffer::Buffer;
 use ::vortex::dtype::DecimalDType;
@@ -442,7 +446,7 @@ pub(crate) fn table_scan_scan(
                 (n > 0).then(|| n.saturating_sub(batch))
             })
             .ok()
-            .map(|n| n.min(batch) as usize);
+            .map(|n| usize::try_from(n.min(batch)).unwrap_or(usize::MAX));
         chunk.reset();
         return Ok(match taken {
             Some(len) => {
@@ -554,12 +558,31 @@ pub(crate) fn table_scan_scan(
 
 /// Relabels top-level `Decimal(39, 0)` wide-sum partials emitted by Scandal's
 /// `IntegerSum(SumWidth::Wide)` to DuckDB's widest supported `Decimal(38, 0)`
-/// without copying the `i128` buffer.
-fn narrow_dec39_to_dec38(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+/// without copying the `i128` buffer or materializing sibling struct fields.
+fn narrow_dec39_to_dec38(mut array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
     const DEC38_MAX: i128 = 99_999_999_999_999_999_999_999_999_999_999_999_999;
     let target = DecimalDType::new(38, 0);
-    let len = array.len();
-    let struct_arr = array.execute::<StructArray>(ctx)?;
+    let mut base_offset = 0usize;
+    let mut len = array.len();
+    while let Some(slice) = array.as_opt::<Slice>() {
+        base_offset += slice.slice_range().start;
+        len = slice.slice_range().len();
+        array = slice.child().clone();
+    }
+    let slice_end = base_offset + len;
+    let struct_arr = if let Some(struct_arr) = array.as_opt::<Struct>() {
+        struct_arr.into_owned()
+    } else {
+        let sliced = if base_offset == 0 && len == array.len() {
+            array
+        } else {
+            array.slice(base_offset..slice_end)?
+        };
+        base_offset = 0;
+        sliced.execute::<StructArray>(ctx)?
+    };
+    let slice_end = base_offset + len;
+    let struct_len = struct_arr.len();
     let parts = struct_arr.into_data_parts();
     let names = parts.struct_fields.names().clone();
     let fields = parts.fields;
@@ -574,10 +597,15 @@ fn narrow_dec39_to_dec38(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResul
                 values,
                 ..
             } = dec.into_data_parts();
+            let valid_mask = col_validity.execute_mask(struct_len, ctx)?;
             let buf: Buffer<i128> = if values_type == DecimalType::I128 {
                 let buf = Buffer::<i128>::from_byte_buffer(values.into_host_sync());
-                for &v in buf.as_slice() {
-                    if !(-DEC38_MAX..=DEC38_MAX).contains(&v) {
+                for (i, &v) in buf.as_slice().iter().enumerate() {
+                    if i >= base_offset
+                        && i < slice_end
+                        && valid_mask.value(i)
+                        && !(-DEC38_MAX..=DEC38_MAX).contains(&v)
+                    {
                         vortex_bail!("wide integer sum {v} exceeds DuckDB DECIMAL(38, 0) range");
                     }
                 }
@@ -586,7 +614,11 @@ fn narrow_dec39_to_dec38(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResul
                 match_each_decimal_value_type!(values_type, |D| {
                     let src = Buffer::<D>::from_byte_buffer(values.into_host_sync());
                     let mut out = Vec::with_capacity(src.len());
-                    for &raw in src.as_slice() {
+                    for (i, &raw) in src.as_slice().iter().enumerate() {
+                        if i < base_offset || i >= slice_end || !valid_mask.value(i) {
+                            out.push(0i128);
+                            continue;
+                        }
                         let v = <i128 as ::vortex::dtype::BigCast>::from(raw).ok_or_else(|| {
                             vortex_err!("wide integer sum exceeds i128 range")
                         })?;
@@ -606,5 +638,68 @@ fn narrow_dec39_to_dec38(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResul
             out_fields.push(field);
         }
     }
-    Ok(StructArray::try_new(names, out_fields, len, validity)?.into_array())
+    let out_struct = StructArray::try_new(names, out_fields, struct_len, validity)?.into_array();
+    if base_offset == 0 && len == struct_len {
+        Ok(out_struct)
+    } else {
+        Ok(SliceArray::try_new(out_struct, base_offset..slice_end)?.into_array())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::vortex::array::validity::Validity;
+    use ::vortex::dtype::{FieldNames, i256};
+
+    #[test]
+    fn narrow_dec39_to_dec38_ignores_null_garbage_and_preserves_slice() -> VortexResult<()> {
+        let mut ctx = crate::SESSION.create_execution_ctx();
+        let dec39 = DecimalDType::new(39, 0);
+        // Slot 0 is outside the 1..4 slice (and carries a value > DEC38_MAX);
+        // slot 2 is NULL inside the slice (and carries out-of-range i256::MAX garbage).
+        let validity = Validity::from_iter([true, true, false, true]);
+        const OVER_DEC38: i128 = 100_000_000_000_000_000_000_000_000_000_000_000_000;
+
+        // I256 with out-of-range garbage in the NULL slot and outside the slice.
+        let i256_col = DecimalArray::new(
+            Buffer::from(vec![
+                i256::from_i128(OVER_DEC38),
+                i256::from_i128(100),
+                i256::MAX,
+                i256::from_i128(-5),
+            ]),
+            dec39,
+            validity,
+            &mut ctx,
+        )
+        .into_array();
+
+        let table = StructArray::try_new(
+            FieldNames::from(["s256"]),
+            vec![i256_col],
+            4,
+            Validity::NonNullable,
+        )?
+        .into_array();
+        let sliced = SliceArray::try_new(table, 1..4)?.into_array();
+
+        let narrowed = narrow_dec39_to_dec38(sliced, &mut ctx)?;
+        assert!(narrowed.as_opt::<Slice>().is_some());
+        let struct_arr = narrowed.execute::<StructArray>(&mut ctx)?;
+        assert_eq!(struct_arr.len(), 3);
+        let parts = struct_arr.into_data_parts();
+
+        let field = &parts.fields[0];
+        assert_eq!(field.dtype().as_decimal_opt(), Some(&DecimalDType::new(38, 0)));
+        let dec = field.clone().execute::<DecimalArray>(&mut ctx)?;
+        let dec_parts = dec.into_data_parts();
+        let mask = dec_parts.validity.execute_mask(3, &mut ctx)?;
+        assert!(mask.value(0));
+        assert!(!mask.value(1));
+        assert!(mask.value(2));
+        let vals = Buffer::<i128>::from_byte_buffer(dec_parts.values.into_host_sync());
+        assert_eq!(vals.as_slice(), &[100i128, 0, -5]);
+        Ok(())
+    }
 }

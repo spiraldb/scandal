@@ -1070,34 +1070,39 @@ pub fn pushdown_grouped_aggregates(
                 GroupedMeasure::Max(vx_expr)
             }
             // SumV2 emits {sum, is_overflow, is_empty}; restrict to widths that
-            // cannot overflow i64 within a single batch (plus f32/f64).
+            // cannot overflow i64 within a single batch (plus f32/f64), and skip
+            // multi-key group-bys where Scandal falls back to singleton partials.
             "sum" => {
-                if !matches!(
-                    dtype,
-                    DType::Primitive(
-                        PType::I8 | PType::I16 | PType::I32 | PType::F32 | PType::F64,
-                        _
+                if keys.len() > 1
+                    || !matches!(
+                        dtype,
+                        DType::Primitive(
+                            PType::I8 | PType::I16 | PType::I32 | PType::F32 | PType::F64,
+                            _
+                        )
                     )
-                ) {
+                {
                     return Ok(false);
                 }
                 GroupedMeasure::Sum(vx_expr)
             }
             "mean" => {
-                if !matches!(
-                    dtype,
-                    DType::Primitive(
-                        PType::I8 | PType::I16 | PType::I32 | PType::F32 | PType::F64,
-                        _
+                if keys.len() > 1
+                    || !matches!(
+                        dtype,
+                        DType::Primitive(
+                            PType::I8 | PType::I16 | PType::I32 | PType::F32 | PType::F64,
+                            _
+                        )
                     )
-                ) {
+                {
                     return Ok(false);
                 }
                 GroupedMeasure::Mean(vx_expr)
             }
             // Overflow-free i128 sum for grouped AVG(BIGINT).
             "wide_sum" => {
-                if !matches!(dtype, DType::Primitive(PType::I64, _)) {
+                if keys.len() > 1 || !matches!(dtype, DType::Primitive(PType::I64, _)) {
                     return Ok(false);
                 }
                 GroupedMeasure::WideSum(vx_expr)
@@ -1112,10 +1117,12 @@ pub fn pushdown_grouped_aggregates(
     }
 
     let Some(filters) = convert_table_filters(bind_data, table_filters, |scan_index| {
-        column_ids
-            .get(scan_index as usize)
+        usize::try_from(scan_index)
+            .ok()
+            .and_then(|idx| column_ids.get(idx))
             .copied()
-            .map_or(usize::MAX, |id| id as usize)
+            .and_then(|id| usize::try_from(id).ok())
+            .unwrap_or(usize::MAX)
     }) else {
         return Ok(false);
     };
@@ -1271,7 +1278,7 @@ pub fn serialize(bind_data: &BindState) -> VortexResult<Vec<u8>> {
     for expr in &bind_data.filters.required {
         state.filters.push(expr.serialize_proto()?);
     }
-    if !bind_data.aggregates.is_empty() {
+    if !bind_data.aggregates.is_empty() || bind_data.grouped_agg.is_some() {
         state.aggregate_schema = Some(dtype_pb::DType::try_from(&bind_data.dtype)?);
     }
     for aggregate in &bind_data.aggregates {
@@ -1333,7 +1340,7 @@ pub fn deserialize(
             && state.projection_columns.len() == state.projection_exprs.len(),
         "bind state length mismatch"
     );
-    if !state.aggregate_kinds.is_empty() {
+    if !state.aggregate_kinds.is_empty() || !state.grouped_keys.is_empty() {
         // A removed aggregate cannot be rebound to a new overload or column.
         // Reject older aggregate plans without a schema as well.
         vortex_ensure!(
@@ -1422,7 +1429,15 @@ pub fn deserialize(
         let keys = state
             .grouped_keys
             .iter()
-            .map(|expr| Expression::from_proto(expr, &bind_data.session))
+            .map(|expr| {
+                let key = Expression::from_proto(expr, &bind_data.session)?;
+                let dtype = key.return_dtype(&bind_data.dtype)?;
+                vortex_ensure!(
+                    crate::convert::supports_scalar_export(&dtype),
+                    "grouped key dtype {dtype} is not exportable"
+                );
+                Ok(key)
+            })
             .collect::<VortexResult<Vec<_>>>()?;
         let mut expr_iter = state.grouped_measure_exprs.iter();
         let mut measures = Vec::with_capacity(state.grouped_measure_kinds.len());
@@ -1434,6 +1449,7 @@ pub fn deserialize(
                         .next()
                         .ok_or_else(|| vortex_err!("missing grouped measure expr for {other}"))?;
                     let expr = Expression::from_proto(expr_pb, &bind_data.session)?;
+                    drop(expr.return_dtype(&bind_data.dtype)?);
                     match other {
                         "count" => GroupedMeasure::Count(expr),
                         "min" => GroupedMeasure::Min(expr),
@@ -1445,6 +1461,11 @@ pub fn deserialize(
                     }
                 }
             };
+            let req = measure.to_agg_request(&bind_data.dtype)?;
+            vortex_ensure!(
+                req.partial_dtype().is_some(),
+                "cannot restore grouped measure {kind} for the rebound scan"
+            );
             measures.push(measure);
         }
         vortex_ensure!(

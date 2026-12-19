@@ -5,7 +5,7 @@
 //! binds and multi-file scans on the same connection when the object's
 //! validator matches, while never letting PREPARE freeze an unversioned path.
 
-use std::collections::HashMap;
+use vortex_utils::aliases::hash_map::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -271,7 +271,10 @@ fn validate_footer(
         filesystem
             .footer_version(object_id, Some(path))?
             .map(|(rev, len)| FooterVersion::Remote(rev, len))
-    } else if !pin_local && let Some(identity) = stat_local_footer_identity(path) {
+    } else if !pin_local
+        && filesystem.can_stat_local(path)
+        && let Some(identity) = stat_local_footer_identity(path)
+    {
         // Multi-file scans validate cached footers via stat() so metadata-only
         // queries (e.g. COUNT(*), MIN/MAX) avoid opening and closing every file.
         cacheable_local_version(identity)

@@ -2249,3 +2249,82 @@ fn grouped_avg_bigint_and_q27_shape_matches_native() -> VortexResult<()> {
 
     Ok(())
 }
+
+#[test]
+fn distinct_pushdown_preserves_column_order_and_bindings() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+
+    conn.query(
+        "CREATE TABLE distinct_t AS
+         SELECT
+             (i % 7)::INTEGER AS a,
+             (i % 11)::INTEGER AS b
+         FROM range(0, 500) t(i)",
+    )?;
+    let vx_path = dir.path().join("distinct_t.vortex");
+    conn.query(&format!(
+        "COPY distinct_t TO '{}' (FORMAT vortex)",
+        vx_path.display()
+    ))?;
+
+    let src = format!("scandal_vortex('{}')", vx_path.display());
+    for q in [
+        "SELECT DISTINCT a FROM {t} WHERE b = 5 ORDER BY a",
+        "SELECT DISTINCT b, a FROM {t} ORDER BY b, a",
+        "SELECT DISTINCT a + 1 AS x, b FROM {t} ORDER BY x, b",
+    ] {
+        let expected = rows(&conn, &q.replace("{t}", "distinct_t"))?;
+        let actual = rows(&conn, &q.replace("{t}", &src))?;
+        assert_eq!(
+            format!("{actual:?}"),
+            format!("{expected:?}"),
+            "distinct mismatch on `{q}`"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn grouped_avg_all_null_under_ieee_floating_point_ops_returns_null() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+
+    conn.query("SET ieee_floating_point_ops = true")?;
+    conn.query(
+        "CREATE TABLE avg_null_t AS
+         SELECT
+             (i % 3)::INTEGER AS g,
+             CASE WHEN (i % 3) = 1 THEN NULL::DOUBLE ELSE (i * 0.5)::DOUBLE END AS f64_v,
+             CASE WHEN (i % 3) = 1 THEN NULL::INTEGER ELSE (i % 17)::INTEGER END AS i32_v,
+             CASE WHEN (i % 3) = 1 THEN NULL::BIGINT ELSE (i * 10)::BIGINT END AS i64_v
+         FROM range(0, 300) t(i)",
+    )?;
+    let vx_path = dir.path().join("avg_null_t.vortex");
+    conn.query(&format!(
+        "COPY avg_null_t TO '{}' (FORMAT vortex)",
+        vx_path.display()
+    ))?;
+
+    let src = format!("scandal_vortex('{}')", vx_path.display());
+    for q in [
+        "SELECT g, AVG(f64_v) AS av FROM {t} GROUP BY g ORDER BY g",
+        "SELECT g, AVG(i32_v) AS av FROM {t} GROUP BY g ORDER BY g",
+        "SELECT g, AVG(i64_v) AS av FROM {t} GROUP BY g ORDER BY g",
+    ] {
+        let expected = rows(&conn, &q.replace("{t}", "avg_null_t"))?;
+        let actual = rows(&conn, &q.replace("{t}", &src))?;
+        assert_eq!(
+            format!("{actual:?}"),
+            format!("{expected:?}"),
+            "AVG mismatch under ieee_floating_point_ops=true on `{q}`"
+        );
+    }
+
+    Ok(())
+}

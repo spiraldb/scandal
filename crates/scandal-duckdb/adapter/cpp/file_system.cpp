@@ -6,7 +6,10 @@
 
 #include "duckdb/common/allocator.hpp"
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/common/virtual_file_system.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_context_file_opener.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/parallel/async_result.hpp"
 #include "duckdb/parallel/interrupt.hpp"
 
@@ -172,6 +175,33 @@ extern "C" bool duckdb_vx_fs_local_stats(duckdb_vx_fs_file file,
         valid = true;
     });
     return state == DuckDBSuccess && valid;
+}
+
+extern "C" bool duckdb_vx_fs_can_stat_local(duckdb_client_context client_context,
+                                            const char *path,
+                                            size_t path_len) {
+    try {
+        auto &context = *reinterpret_cast<ClientContext *>(client_context);
+        const string name(path, path_len);
+        if (FileSystem::IsRemoteFile(name)) {
+            return false;
+        }
+        auto &config = DBConfig::GetConfig(context);
+        ClientContextFileOpener opener(context);
+        if (!config.CanAccessFile(name, FileType::FILE_TYPE_REGULAR, opener)) {
+            return false;
+        }
+        auto &fs = FileSystem::GetFileSystem(context);
+        if (fs.GetName() == "VirtualFileSystem") {
+            auto &vfs = fs.Cast<VirtualFileSystem>();
+            auto &default_fs = vfs.GetDefaultFileSystem();
+            return default_fs.IsLocalFileSystem() && default_fs.GetName() == "LocalFileSystem" &&
+                   vfs.ListSubSystems().empty();
+        }
+        return fs.IsLocalFileSystem() && fs.GetName() == "LocalFileSystem";
+    } catch (...) {
+        return false;
+    }
 }
 
 extern "C" void duckdb_vx_fs_close(duckdb_vx_fs_file file) {

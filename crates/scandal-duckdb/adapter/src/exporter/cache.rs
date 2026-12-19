@@ -114,8 +114,12 @@ impl ConversionCache {
         if let Some((_, value, _)) = map.lock().map.get(&key) {
             return Ok(value.clone());
         }
-        let entry_bytes = source.nbytes() as usize;
+        let entry_bytes = usize::try_from(source.nbytes()).unwrap_or(usize::MAX);
         let value = convert(source.clone())?;
+        if entry_bytes > self.budget_bytes {
+            // Skip caching oversized entries so one large dictionary cannot evict hot entries.
+            return Ok(value);
+        }
         let mut cache = map.lock();
         let result = match cache.map.entry(key.clone()) {
             Entry::Occupied(entry) => entry.get().1.clone(),
@@ -225,6 +229,8 @@ impl ConversionCache {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use vortex::array::IntoArray;
     use vortex::array::VortexSessionExecute;
     use vortex::array::arrays::PrimitiveArray;
@@ -248,7 +254,24 @@ mod tests {
         drop(cache.dictionary(second.clone(), &mut ctx, false)?);
         assert!(cache.get_dictionary(&first, false).is_none());
         assert!(cache.get_dictionary(&second, false).is_none());
-        assert_eq!(cache.total_bytes.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(cache.total_bytes.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn conversion_cache_skips_oversized_entry_without_evicting_hot_entries() -> VortexResult<()> {
+        let cache = ConversionCache::with_budget_bytes(48);
+        let mut ctx = SESSION.create_execution_ctx();
+        let hot = PrimitiveArray::from_iter([1i64, 2, 3, 4]).into_array(); // 32 bytes
+        let oversized = PrimitiveArray::from_iter(0i64..16).into_array(); // 128 bytes > 48
+
+        drop(cache.dictionary(hot.clone(), &mut ctx, false)?);
+        assert!(cache.get_dictionary(&hot, false).is_some());
+
+        drop(cache.dictionary(oversized.clone(), &mut ctx, false)?);
+        assert!(cache.get_dictionary(&hot, false).is_some());
+        assert!(cache.get_dictionary(&oversized, false).is_none());
+        assert_eq!(cache.total_bytes.load(Ordering::Relaxed), 32);
         Ok(())
     }
 }

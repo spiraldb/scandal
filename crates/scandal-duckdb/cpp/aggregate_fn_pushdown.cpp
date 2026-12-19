@@ -10,6 +10,7 @@
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -202,9 +203,15 @@ struct BindingRemap {
     idx_t group_count;
 };
 
+struct ColumnRemap {
+    ColumnBinding from;
+    ColumnBinding to;
+};
+
 class AggBindingRemapper final : public LogicalOperatorVisitor {
 public:
-    explicit AggBindingRemapper(vector<BindingRemap> remaps) : remaps_(std::move(remaps)) {
+    AggBindingRemapper(vector<BindingRemap> remaps, vector<ColumnRemap> col_remaps)
+        : remaps_(std::move(remaps)), col_remaps_(std::move(col_remaps)) {
     }
 
     void Apply(LogicalOperator &root) {
@@ -214,6 +221,12 @@ public:
 protected:
     unique_ptr<Expression> VisitReplace(BoundColumnRefExpression &expr, unique_ptr<Expression> *) override {
         const auto binding = expr.Binding();
+        for (const auto &r : col_remaps_) {
+            if (binding == r.from) {
+                return make_uniq<BoundColumnRefExpression>(
+                    expr.GetAlias(), expr.GetReturnType(), r.to, expr.Depth());
+            }
+        }
         for (const auto &r : remaps_) {
             if (binding.table_index == r.old_group_index) {
                 return make_uniq<BoundColumnRefExpression>(
@@ -235,6 +248,7 @@ protected:
 
 private:
     vector<BindingRemap> remaps_;
+    vector<ColumnRemap> col_remaps_;
 };
 
 LogicalGet *GetTableScanChildGet(const LogicalAggregate &agg, const LogicalProjection *&proj_out) {
@@ -445,11 +459,6 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
                 return false;
             }
             const idx_t key_idx = FindOrAddKey(keys, std::move(child));
-            // Scandal has no multi-key deduplication fast path for grouped COUNT(DISTINCT);
-            // keep single-key COUNT(DISTINCT x) pushed and leave multi-key distinct to DuckDB.
-            if (keys.size() > 1) {
-                return false;
-            }
             planned.push_back({CombinerKind::DistinctCount, key_idx, bound_aggr.GetReturnType()});
             continue;
         }
@@ -504,11 +513,6 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
             measure_types.push_back(child_type);
             planned.push_back({CombinerKind::Max, m_idx, bound_aggr.GetReturnType()});
         } else if (fname == "sum") {
-            // Avoid emitting per-row SumV2 structs on multi-key high-cardinality group-bys
-            // (e.g. ClickBench Q30) where Scandal falls back to singleton partials.
-            if (agg.groups.size() > 1) {
-                return false;
-            }
             const LogicalType sum_ty = PartialSumFieldType(child_type);
             if (sum_ty.id() == LogicalTypeId::INVALID) {
                 return false;
@@ -523,9 +527,6 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
             measure_types.push_back(LogicalType::STRUCT(std::move(fields)));
             planned.push_back({CombinerKind::SumV2, m_idx, bound_aggr.GetReturnType()});
         } else if (fname == "avg" || fname == "mean") {
-            if (agg.groups.size() > 1) {
-                return false;
-            }
             if (child_type.id() == LogicalTypeId::BIGINT) {
                 // Use overflow-free i128 wide sum + count for BIGINT AVG (e.g. ClickBench Q27).
                 auto child_for_cnt = child->Copy();
@@ -700,9 +701,18 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
         case CombinerKind::MeanWide: {
             unique_ptr<Expression> sum_field;
             unique_ptr<Expression> cnt_field;
+            unique_ptr<Expression> sum_filter;
             if (p.kind == CombinerKind::Mean) {
                 sum_field = BindStructExtract(context, make_get_ref(num_keys + p.slot), "sum");
                 cnt_field = BindStructExtract(context, make_get_ref(num_keys + p.slot), "count");
+                // Guard SUM(sum) with FILTER (count > 0) so all-NULL groups yield NULL
+                // instead of 0.0 / 0.0 = NaN under ieee_floating_point_ops = true.
+                auto cnt_for_filter = BindStructExtract(context, make_get_ref(num_keys + p.slot), "count");
+                D_ASSERT(cnt_for_filter);
+                sum_filter = BoundComparisonExpression::Create(
+                    ExpressionType::COMPARE_GREATERTHAN,
+                    std::move(cnt_for_filter),
+                    make_uniq<BoundConstantExpression>(Value::UBIGINT(0)));
             } else {
                 sum_field = make_get_ref(num_keys + p.slot);
                 cnt_field = make_get_ref(num_keys + p.slot + 1);
@@ -710,7 +720,7 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
             D_ASSERT(sum_field && cnt_field);
             vector<unique_ptr<Expression>> sum_args;
             sum_args.push_back(std::move(sum_field));
-            auto sum_agg = BindBuiltinAgg(context, "sum", std::move(sum_args));
+            auto sum_agg = BindBuiltinAgg(context, "sum", std::move(sum_args), std::move(sum_filter));
             vector<unique_ptr<Expression>> cnt_args;
             cnt_args.push_back(std::move(cnt_field));
             auto cnt_agg = BindBuiltinAgg(context, "sum", std::move(cnt_args));
@@ -776,7 +786,9 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
     return true;
 }
 
-bool TryPushdownDistinct(LogicalOperatorPtr &op) {
+bool TryPushdownDistinct(Optimizer &optimizer,
+                         LogicalOperatorPtr &op,
+                         vector<ColumnRemap> &col_remaps) {
     LogicalDistinct &distinct = op->Cast<LogicalDistinct>();
     if (distinct.distinct_type != DistinctType::DISTINCT || distinct.order_by != nullptr ||
         distinct.distinct_targets.empty() || distinct.children.size() != 1) {
@@ -798,18 +810,63 @@ bool TryPushdownDistinct(LogicalOperatorPtr &op) {
         get.table_filters.HasMultiColumnFilters()) {
         return false;
     }
-    if (proj && proj->expressions.size() != distinct.distinct_targets.size()) {
-        return false;
-    }
 
+    const idx_t num_keys = distinct.distinct_targets.size();
     vector<unique_ptr<Expression>> keys;
-    keys.reserve(distinct.distinct_targets.size());
-    for (const auto &t : distinct.distinct_targets) {
-        auto cloned = t->Copy();
-        if (!InlineProjectionRefs(cloned, proj, get)) {
+    keys.reserve(num_keys);
+    vector<ColumnBinding> old_get_bindings;
+
+    if (proj != nullptr) {
+        if (proj->expressions.size() != num_keys) {
             return false;
         }
-        keys.push_back(std::move(cloned));
+        // Require distinct_targets to be a permutation of unique column refs to proj so
+        // rewriting get/proj in proj's original slot order preserves every parent binding.
+        vector<bool> seen(num_keys, false);
+        for (const auto &t : distinct.distinct_targets) {
+            if (t->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+                return false;
+            }
+            const auto &col = t->Cast<BoundColumnRefExpression>();
+            const auto binding = col.Binding();
+            if (col.Depth() != 0 || binding.table_index != proj->table_index ||
+                binding.column_index >= num_keys || seen[binding.column_index]) {
+                return false;
+            }
+            seen[binding.column_index] = true;
+        }
+        for (const auto &pe : proj->expressions) {
+            auto cloned = pe->Copy();
+            if (!InlineProjectionRefs(cloned, nullptr, get)) {
+                return false;
+            }
+            keys.push_back(std::move(cloned));
+        }
+    } else {
+        if (!get.projection_ids.empty()) {
+            return false;
+        }
+        const auto &columns = get.GetColumnIds();
+        vector<bool> seen(columns.size(), false);
+        old_get_bindings.reserve(num_keys);
+        for (const auto &t : distinct.distinct_targets) {
+            if (t->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+                return false;
+            }
+            const auto &col = t->Cast<BoundColumnRefExpression>();
+            const auto binding = col.Binding();
+            if (col.Depth() != 0 || binding.table_index != get.table_index ||
+                binding.column_index >= columns.size() || seen[binding.column_index]) {
+                return false;
+            }
+            seen[binding.column_index] = true;
+            old_get_bindings.push_back(binding);
+            auto cloned = t->Copy();
+            if (!InlineProjectionRefs(cloned, nullptr, get)) {
+                return false;
+            }
+            keys.push_back(std::move(cloned));
+        }
     }
 
     vector<const char *> no_kinds;
@@ -823,7 +880,6 @@ bool TryPushdownDistinct(LogicalOperatorPtr &op) {
     get.function.statistics = nullptr;
     get.function.statistics_extended = nullptr;
     get.function.get_partition_stats = nullptr;
-    const idx_t num_keys = keys.size();
     auto &column_ids = get.GetMutableColumnIds();
     get.types.resize(num_keys);
     get.returned_types.resize(num_keys);
@@ -843,13 +899,17 @@ bool TryPushdownDistinct(LogicalOperatorPtr &op) {
         for (idx_t i = 0; i < num_keys; i++) {
             mut_proj.expressions[i] = make_uniq<BoundColumnRefExpression>(
                 get.types[i], ColumnBinding(get.table_index, ProjectionIndex(i)));
-            distinct.distinct_targets[i] = make_uniq<BoundColumnRefExpression>(
-                get.types[i], ColumnBinding(mut_proj.table_index, ProjectionIndex(i)));
         }
+        // distinct.distinct_targets already reference (mut_proj.table_index, orig_slot)
+        // with matching types, so parent bindings remain intact without remapping.
     } else {
+        const TableIndex new_table_index = optimizer.binder.GenerateTableIndex();
+        get.table_index = new_table_index;
         for (idx_t i = 0; i < num_keys; i++) {
-            distinct.distinct_targets[i] = make_uniq<BoundColumnRefExpression>(
-                get.types[i], ColumnBinding(get.table_index, ProjectionIndex(i)));
+            const ColumnBinding new_binding(new_table_index, ProjectionIndex(i));
+            distinct.distinct_targets[i] =
+                make_uniq<BoundColumnRefExpression>(get.types[i], new_binding);
+            col_remaps.push_back({old_get_bindings[i], new_binding});
         }
     }
     distinct.ResolveOperatorTypes();
@@ -859,7 +919,8 @@ bool TryPushdownDistinct(LogicalOperatorPtr &op) {
 LogicalOperatorPtr WalkPushdown(ClientContext &context,
                                 Optimizer &optimizer,
                                 LogicalOperatorPtr plan,
-                                vector<BindingRemap> &remaps) {
+                                vector<BindingRemap> &remaps,
+                                vector<ColumnRemap> &col_remaps) {
     // Visit the parent first. Replacing an inner aggregate with a GET must
     // never make an outer aggregate eligible in the same pass.
     if (plan->type == LOGICAL_AGGREGATE_AND_GROUP_BY) {
@@ -867,10 +928,10 @@ LogicalOperatorPtr WalkPushdown(ClientContext &context,
             plan = TryReplaceAggregate(context, std::move(plan));
         }
     } else if (plan->type == LOGICAL_DISTINCT) {
-        TryPushdownDistinct(plan);
+        TryPushdownDistinct(optimizer, plan, col_remaps);
     }
     for (auto &child : plan->children) {
-        child = WalkPushdown(context, optimizer, std::move(child), remaps);
+        child = WalkPushdown(context, optimizer, std::move(child), remaps, col_remaps);
     }
     return plan;
 }
@@ -881,9 +942,10 @@ LogicalOperatorPtr TryPushdownAggregateFunctions(ClientContext &context,
                                                  Optimizer &optimizer,
                                                  LogicalOperatorPtr plan) {
     vector<BindingRemap> remaps;
-    plan = WalkPushdown(context, optimizer, std::move(plan), remaps);
-    if (!remaps.empty()) {
-        AggBindingRemapper remapper(std::move(remaps));
+    vector<ColumnRemap> col_remaps;
+    plan = WalkPushdown(context, optimizer, std::move(plan), remaps, col_remaps);
+    if (!remaps.empty() || !col_remaps.empty()) {
+        AggBindingRemapper remapper(std::move(remaps), std::move(col_remaps));
         remapper.Apply(*plan);
     }
     return plan;
