@@ -1,11 +1,13 @@
 //! Partition surviving runs using a layout's legal page cuts or sliceable chunks.
 
+mod adaptive;
 mod chunks;
 mod pages;
 #[cfg(test)]
 mod tests;
 mod windows;
 
+pub(crate) use adaptive::AdaptiveWindow;
 pub use chunks::{ChunkSplits, DEFAULT_MIN_MORSEL_ROWS, Expansion};
 pub use pages::{PageColumn, PageCost, PageMorsels, PageTarget};
 

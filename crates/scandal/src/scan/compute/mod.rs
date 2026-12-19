@@ -6,6 +6,7 @@
 //! [`super::ScanWorker::complete`].
 
 pub(super) mod cache;
+mod columns;
 mod decode;
 mod execute;
 mod issued;
@@ -145,6 +146,7 @@ pub struct InlineExecutor;
 impl WorkerExecutor for InlineExecutor {}
 
 pub(super) enum ComputeTask {
+    Columns(columns::ColumnTask),
     Cache(Box<cache::CacheTask>),
     Metadata(Box<metadata::MetadataTask>),
     Summary(Box<reduction::SummaryTask>),
@@ -456,6 +458,7 @@ pub(super) enum DecodedOutput {
 }
 
 pub(super) enum ComputeOutcome {
+    ColumnReady,
     BoundFilter {
         execution: MorselExecution,
         cursor: FilterCursor,

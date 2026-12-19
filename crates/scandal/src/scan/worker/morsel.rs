@@ -1,8 +1,10 @@
 //! Create payload execution state only after discovery and ranking finish.
 
 use super::*;
-use crate::kernel::morsel::ChunkSplits;
-use crate::plan::Emit;
+use crate::kernel::ObjectLatencyProfile;
+use crate::kernel::morsel::{AdaptiveWindow, ChunkSplits};
+use crate::plan::{Emit, PartitionSequence};
+use crate::scan::Morsel;
 use crate::scan::compute::ResultCacheCandidate;
 use crate::scan::planner::fields::FieldDemand;
 
@@ -38,6 +40,10 @@ impl ScanWorker {
         if let Some(order) = self.subtree_ranking.as_ref()
             && let Some(run) = PartitionRun::ranked_spans(&mut morsel, order)?
         {
+            self.adopt_partition_run(Arc::new(run.with_satisfaction(satisfaction_by_slot)));
+            return Ok(());
+        }
+        if let Some(run) = self.adaptive_owner_run(&morsel, cache.is_some())? {
             self.adopt_partition_run(Arc::new(run.with_satisfaction(satisfaction_by_slot)));
             return Ok(());
         }
@@ -126,5 +132,120 @@ impl ScanWorker {
         }
 
         self.start_project_phase(execution, &ReadBuffers::empty())
+    }
+
+    /// Subdivide an oversized single-unit owner (such as a multi-million-row
+    /// single RowGroup or an unsplit opaque leaf) into worker-balanced windows
+    /// while preserving format-native boundaries for normal-sized morsels.
+    fn adaptive_owner_run(
+        &self,
+        morsel: &Morsel,
+        has_result_cache: bool,
+    ) -> VortexResult<Option<PartitionRun>> {
+        let workers = self.registration.options.expected_workers;
+        if workers <= 1
+            || morsel.subtree_context.owner_span_start.is_some()
+            || !matches!(morsel.plan.as_ref(), Plan::Struct { .. })
+            || !matches!(self.planner.request.program().emit(), Emit::Project(_))
+            || self.registration.output.order_buffer().is_some()
+            || self.registration.output.has_row_limit()
+            || self.subtree_ranking.is_some()
+            || self.planner.has_any_dynamic_conjunct()
+            || has_result_cache
+        {
+            return Ok(None);
+        }
+        let Some(rows) = morsel
+            .subtree_context
+            .row_placement
+            .exact_physical_rows()
+            .filter(|&r| r > 0)
+        else {
+            return Ok(None);
+        };
+        let rtt_ns = if self.scheduling.rtt_ns > 0 {
+            self.scheduling.rtt_ns
+        } else {
+            self.registration.scheduler.object_rtt_ns_hint()
+        };
+        let high_latency = rtt_ns >= ObjectLatencyProfile::HIGH_LATENCY_RTT_NS;
+        let max_rows = AdaptiveWindow::max_morsel_rows(high_latency);
+        if rows <= max_rows || morsel.live_rows.len() <= max_rows {
+            return Ok(None);
+        }
+        let preferred_cuts: Vec<u64> = match morsel.plan.as_ref() {
+            Plan::Struct { fields, .. } => {
+                let masks = crate::scan::compute::masks_for_plan(
+                    &morsel.plan,
+                    &self.planner.request.program().masks.total_cols,
+                );
+                // Opaque AsyncLeaf fields use post-filter `PartitionRun::projection_spans`
+                // so async filters execute once before fanning out survivors.
+                if fields
+                    .field_plans(&masks)?
+                    .iter()
+                    .any(|(_, child)| contains_async_leaf(child.as_ref()))
+                {
+                    return Ok(None);
+                }
+                fields
+                    .split_advice(&masks)
+                    .map(|advice| advice.preferred_cuts.to_vec())
+                    .unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
+        let Some(windows) = AdaptiveWindow::plan(rows, workers, high_latency, &preferred_cuts)
+        else {
+            return Ok(None);
+        };
+        let owner_io_scope = Arc::new(self.registration.io_scope.child().with_read_reuse());
+        Ok(Some(PartitionRun::adaptive_spans(
+            morsel,
+            windows,
+            owner_io_scope,
+        )?))
+    }
+}
+
+fn contains_async_leaf(plan: &Plan) -> bool {
+    match plan {
+        Plan::AsyncLeaf(_) => true,
+        Plan::Concat(PartitionSequence::Stored(list)) => {
+            list.iter().any(|child| contains_async_leaf(child.as_ref()))
+        }
+        Plan::Concat(PartitionSequence::OnDemand(_)) => true,
+        Plan::List {
+            mapping,
+            elements,
+            validity,
+            ..
+        } => {
+            contains_async_leaf(mapping.offsets())
+                || mapping
+                    .sizes()
+                    .is_some_and(|sizes| contains_async_leaf(sizes))
+                || contains_async_leaf(elements)
+                || validity
+                    .as_ref()
+                    .is_some_and(|validity| contains_async_leaf(validity))
+        }
+        Plan::Struct { fields, .. } => {
+            fields
+                .field_plans(&[FieldMask::All])
+                .map_or(true, |children| {
+                    children
+                        .iter()
+                        .any(|(_, child)| contains_async_leaf(child.as_ref()))
+                })
+        }
+        Plan::Zoned { data, .. }
+        | Plan::Indexed { data, .. }
+        | Plan::Selected { data, .. }
+        | Plan::Deleted { data, .. } => contains_async_leaf(data),
+        Plan::Dict { codes, values, .. } => {
+            contains_async_leaf(codes) || contains_async_leaf(values)
+        }
+        _ => false,
     }
 }

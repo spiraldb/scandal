@@ -113,26 +113,61 @@ impl ScanWorker {
         } else {
             FetchPriority::Normal
         };
-        let batch = ReadBatch::stage(
-            &mut self.io_session,
-            priority,
-            reads
-                .required()
-                .iter()
-                .map(|req| (req.target, req.placement(), req.scope_retain())),
-        );
-        if self.registration.steal_pool.metered {
-            batch.track();
-        }
-        let ahead = (!reads.optional().is_empty()).then(|| {
-            ReadAheadLease::stage_with_hints(
-                &self.registration.scheduler,
+        let batch = if let Some(owner_scope) = execution
+            .morsel
+            .subtree_context
+            .resources
+            .owner_io_scope
+            .clone()
+        {
+            let mut owner_session = owner_scope.session();
+            let batch = ReadBatch::stage(
+                &mut owner_session,
+                priority,
+                reads
+                    .required()
+                    .iter()
+                    .map(|req| (req.target, req.placement(), req.scope_retain())),
+            );
+            if self.registration.steal_pool.metered {
+                batch.track();
+            }
+            let ahead = (!reads.optional().is_empty()).then(|| {
+                ReadAheadLease::stage_with_hints(
+                    &self.registration.scheduler,
+                    &mut owner_session,
+                    reads.optional(),
+                    prefetch,
+                )
+            });
+            // Attach hints while `owner_session` still has exclusive access to
+            // the staged batch, before `flush()` publishes or settles it.
+            let batch = batch.with_hints(ahead);
+            owner_scope.flush(&mut owner_session);
+            batch
+        } else {
+            let batch = ReadBatch::stage(
                 &mut self.io_session,
-                reads.optional(),
-                prefetch,
-            )
-        });
-        self.io_dirty = true;
+                priority,
+                reads
+                    .required()
+                    .iter()
+                    .map(|req| (req.target, req.placement(), req.scope_retain())),
+            );
+            if self.registration.steal_pool.metered {
+                batch.track();
+            }
+            let ahead = (!reads.optional().is_empty()).then(|| {
+                ReadAheadLease::stage_with_hints(
+                    &self.registration.scheduler,
+                    &mut self.io_session,
+                    reads.optional(),
+                    prefetch,
+                )
+            });
+            self.io_dirty = true;
+            batch.with_hints(ahead)
+        };
         // A hint has no completion slot but still occupies the proposed
         // transfer window until the required batch can advance.
         let proposed = usize::try_from(ReadDependencies::bytes(&reads.optional()[..prefetch]))
@@ -145,7 +180,7 @@ impl ScanWorker {
             PendingMorselReads {
                 execution,
                 resume_point,
-                batch: batch.with_hints(ahead),
+                batch,
                 carried_bufs,
             },
             estimated_bytes,
