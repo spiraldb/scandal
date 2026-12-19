@@ -489,6 +489,18 @@ impl ScandalExec {
         &self.dynamic_filters
     }
 
+    /// Clones this `ScandalExec` without its runtime dynamic filters.
+    ///
+    /// Callers must only use this after verifying that every dynamic filter on
+    /// `self` originated solely from the operator being replaced.
+    #[must_use]
+    pub(crate) fn without_dynamic_filters(&self) -> Self {
+        let mut next = self.fresh_clone();
+        next.dynamic_filters.clear();
+        next.refresh_properties();
+        next
+    }
+
     /// Clones this `ScandalExec` over the full `table_schema` (`0..N`) with `pushed_predicates`
     /// and `dynamic_filters` (in `table_schema` coordinates), used by [`ScandalUnnestExec`](crate::ScandalUnnestExec).
     #[must_use]
