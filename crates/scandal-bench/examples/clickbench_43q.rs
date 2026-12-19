@@ -16,14 +16,16 @@ use datafusion::datasource::listing::{
 };
 use datafusion::datasource::provider::DefaultTableFactory;
 use datafusion::execution::SessionStateBuilder;
+use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::physical_plan::execute_stream;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::StreamExt;
 use scandal_datafusion::{
-    ScandalFormat, ScandalTableConfig, ScandalTableProvider, register_scandal_rules,
+    ScandalFormat, ScandalOptimizerRules, ScandalTableConfig, ScandalTableProvider,
 };
 use vortex::VortexSessionDefault;
 use vortex_datafusion::{VortexFormat, VortexFormatFactory, VortexTableOptions};
+use vortex_file::OpenOptionsSessionExt;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
 
@@ -79,6 +81,9 @@ struct CliArgs {
     iters: usize,
     query_filter: Option<FxHashSet<usize>>,
     engines: Vec<Engine>,
+    explain: bool,
+    no_topk: bool,
+    inspect_layout: bool,
 }
 
 impl CliArgs {
@@ -99,6 +104,9 @@ impl CliArgs {
         let mut iters = 3usize;
         let mut query_filter: Option<FxHashSet<usize>> = None;
         let mut engines = Engine::ALL.to_vec();
+        let mut explain = false;
+        let mut no_topk = false;
+        let mut inspect_layout = false;
 
         let raw: Vec<String> = std::env::args().skip(1).collect();
         let mut i = 0usize;
@@ -156,6 +164,18 @@ impl CliArgs {
                     engines = parsed;
                     i += 2;
                 }
+                "--explain" => {
+                    explain = true;
+                    i += 1;
+                }
+                "--no-topk" => {
+                    no_topk = true;
+                    i += 1;
+                }
+                "--inspect-layout" => {
+                    inspect_layout = true;
+                    i += 1;
+                }
                 other => return Err(format!("unknown argument '{other}'").into()),
             }
         }
@@ -167,6 +187,9 @@ impl CliArgs {
             iters,
             query_filter,
             engines,
+            explain,
+            no_topk,
+            inspect_layout,
         })
     }
 }
@@ -199,7 +222,12 @@ fn load_queries(path: &Path) -> BenchResult<Vec<(usize, String)>> {
     Ok(queries)
 }
 
-fn make_ctx(engine: Engine, partitions: usize, vx_session: &VortexSession) -> SessionContext {
+fn make_ctx(
+    engine: Engine,
+    partitions: usize,
+    no_topk: bool,
+    vx_session: &VortexSession,
+) -> SessionContext {
     let mut cfg = SessionConfig::new()
         .with_target_partitions(partitions)
         .with_collect_statistics(true);
@@ -221,7 +249,9 @@ fn make_ctx(engine: Engine, partitions: usize, vx_session: &VortexSession) -> Se
         file_formats.push(Arc::clone(&factory) as _);
     }
     if engine.is_scandal() {
-        state_builder = register_scandal_rules(state_builder);
+        state_builder = ScandalOptimizerRules::new()
+            .with_topk_zone_order(!no_topk)
+            .register(state_builder);
     }
     SessionContext::new_with_state(state_builder.build())
 }
@@ -229,13 +259,14 @@ fn make_ctx(engine: Engine, partitions: usize, vx_session: &VortexSession) -> Se
 async fn build_engine_ctx(
     engine: Engine,
     partitions: usize,
+    no_topk: bool,
     pq_dir: &Path,
     vx_dir: &Path,
     pq_files: &[PathBuf],
     vx_files: &[PathBuf],
     vx_session: &VortexSession,
 ) -> BenchResult<SessionContext> {
-    let ctx = make_ctx(engine, partitions, vx_session);
+    let ctx = make_ctx(engine, partitions, no_topk, vx_session);
     match engine {
         Engine::DfParquet => {
             let format = Arc::new(
@@ -339,9 +370,16 @@ fn sanitize_err(err: &(dyn std::error::Error + 'static)) -> String {
     err.to_string().replace(['\n', '\r'], " ")
 }
 
-#[tokio::main]
-async fn main() -> BenchResult {
+fn main() -> BenchResult {
     let args = CliArgs::parse()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(args.partitions)
+        .enable_all()
+        .build()?;
+    runtime.block_on(run(args))
+}
+
+async fn run(args: CliArgs) -> BenchResult {
     let pq_dir = args.data_dir.join("parquet");
     let vx_dir = args.data_dir.join("vortex-file-compressed");
     let pq_files = collect_ext_files(&pq_dir, "parquet")?;
@@ -362,11 +400,32 @@ async fn main() -> BenchResult {
     );
 
     let vx_session = VortexSession::default().with_tokio();
+    if args.inspect_layout
+        && let Some(first_vx) = vx_files.first()
+    {
+        let vf = vx_session.open_options().open_path(first_vx).await?;
+        let root = vf.footer().layout();
+        println!("=== Layout of {} ({} rows) ===", first_vx.display(), root.row_count());
+        let target_cols = ["SearchPhrase", "URL", "Title", "MobilePhoneModel", "EventDate"];
+        let children = root.children()?;
+        if let Some(fields) = root.dtype().as_struct_fields_opt() {
+            for col_name in target_cols {
+                if let Some(fi) = fields.find(col_name)
+                    && let Some(child) = children.get(fi)
+                {
+                    println!("--- Column {col_name} (field {fi}, dtype={}) ---", child.dtype());
+                    println!("{}", child.display_tree());
+                }
+            }
+        }
+    }
+
     let mut contexts = Vec::with_capacity(args.engines.len());
     for &engine in &args.engines {
         let ctx = build_engine_ctx(
             engine,
             args.partitions,
+            args.no_topk,
             &pq_dir,
             &vx_dir,
             &pq_files,
@@ -388,6 +447,18 @@ async fn main() -> BenchResult {
         let mut row_times = vec![None; contexts.len()];
 
         for (eng_pos, (engine, ctx)) in contexts.iter().enumerate() {
+            if args.explain {
+                let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+                let mut stream = execute_stream(Arc::clone(&plan), ctx.task_ctx())?;
+                while let Some(batch) = stream.next().await {
+                    let _ = batch?;
+                }
+                println!(
+                    "\n=== EXPLAIN ANALYZE CB-Q{idx} [{}] ===\n{}",
+                    engine.label(),
+                    DisplayableExecutionPlan::with_metrics(plan.as_ref()).indent(true)
+                );
+            }
             match run_one(ctx, sql, args.iters).await {
                 Ok(metrics) => {
                     if let Some(expected) = baseline_rows {

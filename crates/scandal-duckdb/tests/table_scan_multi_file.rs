@@ -1895,6 +1895,85 @@ fn local_footer_cache_reuses_aged_files_and_invalidates_on_replace() -> VortexRe
 }
 
 #[test]
+fn multi_file_footer_cache_reuses_aged_files_and_invalidates_on_replace() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let opens = Arc::new(AtomicUsize::new(0));
+    let format = Arc::new(CountingFormat {
+        inner: Arc::new(scandal_parquet::ParquetFormat::new(
+            <vortex::session::VortexSession as vortex::VortexSessionDefault>::default(),
+        )),
+        opens: Arc::clone(&opens),
+    });
+    db.register_table_scan(
+        "counting_parquet_multi",
+        scandal_duckdb::TableScan::reader("parquet", format).with_remote_footer_reuse(),
+    )?;
+    let conn = db.connect()?;
+    let past = SystemTime::now() - Duration::from_secs(5);
+    let paths: Vec<_> = (0..3)
+        .map(|i| {
+            let p = dir.path().join(format!("part_{i}.parquet"));
+            conn.query(&format!(
+                "COPY (SELECT i FROM range(20) t(i)) TO '{}' (FORMAT parquet)",
+                p.display()
+            ))?;
+            File::options()
+                .write(true)
+                .open(&p)
+                .map_err(|e| vortex_err!("open: {e}"))?
+                .set_modified(past)
+                .map_err(|e| vortex_err!("set_modified: {e}"))?;
+            Ok(p)
+        })
+        .collect::<VortexResult<_>>()?;
+    let sql = format!(
+        "SELECT COUNT(*) FROM counting_parquet_multi(['{}', '{}', '{}'])",
+        paths[0].display(),
+        paths[1].display(),
+        paths[2].display()
+    );
+
+    assert_eq!(
+        format!("{:?}", rows(&conn, &sql)?),
+        format!("{:?}", rows(&conn, "SELECT 60::BIGINT")?)
+    );
+    assert_eq!(
+        opens.load(Ordering::Relaxed),
+        3,
+        "cold multi-file bind+scan opens each file once"
+    );
+
+    // Second query hits the stat-validated local footer cache for all 3 files without calling open().
+    assert_eq!(
+        format!("{:?}", rows(&conn, &sql)?),
+        format!("{:?}", rows(&conn, "SELECT 60::BIGINT")?)
+    );
+    assert_eq!(
+        opens.load(Ordering::Relaxed),
+        3,
+        "warm multi-file query reuses all cached footers"
+    );
+
+    // Overwrite the second file: only that file invalidates and reopens.
+    conn.query(&format!(
+        "COPY (SELECT i FROM range(35) t(i)) TO '{}' (FORMAT parquet)",
+        paths[1].display()
+    ))?;
+    assert_eq!(
+        format!("{:?}", rows(&conn, &sql)?),
+        format!("{:?}", rows(&conn, "SELECT 75::BIGINT")?)
+    );
+    assert_eq!(
+        opens.load(Ordering::Relaxed),
+        4,
+        "only the replaced file must reopen its footer"
+    );
+    Ok(())
+}
+
+#[test]
 fn distinct_count_stats_unlock_partial_aggregate_below_join() -> VortexResult<()> {
     let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
     let db = Database::open_in_memory()?;

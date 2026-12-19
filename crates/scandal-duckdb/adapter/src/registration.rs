@@ -109,7 +109,7 @@ pub struct TableScan {
     pub(crate) session: VortexSession,
     pub(crate) source: Source,
     pub(crate) replayable: bool,
-    pub(crate) footer: Option<LastFooter>,
+    pub(crate) footer: Option<Arc<LastFooter>>,
     pub(crate) cleanup: Option<fn()>,
 }
 
@@ -178,7 +178,7 @@ impl TableScan {
     /// this disabled.
     #[must_use]
     pub fn with_remote_footer_reuse(mut self) -> Self {
-        self.footer = self.extension().map(|_| LastFooter::default());
+        self.footer = self.extension().map(|_| Arc::new(LastFooter::default()));
         self
     }
 

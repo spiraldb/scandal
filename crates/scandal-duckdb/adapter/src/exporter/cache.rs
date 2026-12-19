@@ -33,15 +33,15 @@ pub struct ConversionCache {
 }
 
 impl ConversionCache {
-    /// Between batches the worker has exclusive access, even to the maps.
-    pub(crate) fn trim(&mut self, limit: usize) {
-        let dict = self.dict_cache.get_mut();
-        let values = self.values_cache.get_mut();
-        let canonical = self.canonical_cache.get_mut();
-        if dict.len() + values.len() + canonical.len() > limit {
-            dict.clear();
-            values.clear();
-            canonical.clear();
+    /// Best-effort bounded trim for a cache shared across scan workers.
+    pub(crate) fn trim_shared(&self, limit: usize) {
+        let dict_len = self.dict_cache.lock().len();
+        let values_len = self.values_cache.lock().len();
+        let canonical_len = self.canonical_cache.lock().len();
+        if dict_len + values_len + canonical_len > limit {
+            self.dict_cache.lock().clear();
+            self.values_cache.lock().clear();
+            self.canonical_cache.lock().clear();
         }
     }
 
