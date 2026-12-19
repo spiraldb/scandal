@@ -1,13 +1,15 @@
 //! Planning one scan of an opened Vortex file: prune zones with the request's conjuncts, then
 //! lower the surviving row windows independently of the fields’ statistics partitions.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
+use scandal::compile::evidence::ZoneFacts;
 use scandal::format::{ExpandedFile, ExpansionRequest, SubtreeDemand};
 use scandal::io::ObjectId;
 use scandal::kernel::RowSet;
-use scandal::plan::{BoundFieldExt, IoContext, Plan, RowRestriction, ValueBound};
+use scandal::plan::{BoundFieldExt, IoContext, MetadataRequest, Plan, RowRestriction, ValueBound};
 use vortex_array::buffer::BufferHandle;
 use vortex_error::VortexResult;
 use vortex_file::Footer;
@@ -17,7 +19,7 @@ use super::VortexFileNode;
 use crate::query_plan::global_next_share_id;
 use crate::stats::{FileZoneMaps, VortexFileZoneSource, VortexZoneSource};
 use crate::{
-    DecodedSegmentCache, DecodedZoneStatsCache, VortexLowerCx, VortexSharedState,
+    DecodedSegmentCache, DecodedZoneStatsCache, StructLowerer, VortexLowerCx, VortexSharedState,
     builtin_lowerer_registry,
 };
 
@@ -118,7 +120,10 @@ impl VortexLowerCx {
             && bound.input.dtype() == field.dtype()
             && let Some(source) = VortexZoneSource::for_layout(&field, &base_cx)?
         {
-            source.prepare_stats(bound.input.clone(), io).await?
+            source
+                .prepare_stats(bound.input.clone(), io)
+                .await?
+                .map(|facts| (facts, bound))
         } else {
             None
         };
@@ -144,10 +149,10 @@ impl VortexLowerCx {
                 }
                 Plan::try_from_partitions(root.dtype().clone(), children)
             };
-            if let Some(facts) = ranking {
-                // Bind one set of key facts above the natural physical partitions.
-                // Scandal core decides if/when to reorder or subdivide using
-                // SubtreeRanking and min_zone_rows.
+            if let Some((facts, bound)) = ranking {
+                let subdivide_zones = has_distinct_ranking_bounds(&facts, &pruned.windows, &bound);
+                // Bind one set of key facts above the children so a tighter dynamic
+                // cutoff can still prune siblings before lowering them.
                 let facts = Arc::new(facts);
                 let children = pruned
                     .windows
@@ -155,10 +160,19 @@ impl VortexLowerCx {
                     .map(|rows| {
                         let first = rows.start;
                         let is_full = rows == (0..full_rows);
-                        let data = base_cx
-                            .with_row_window((!is_full).then_some(rows.clone()))
-                            .lower(root)?
-                            .with_file_deletes(deletes.as_ref(), first)?;
+                        let data = if subdivide_zones {
+                            StructLowerer::ranked(
+                                root,
+                                &base_cx,
+                                rows.clone(),
+                                facts.bounds().clone(),
+                            )
+                        } else {
+                            base_cx
+                                .with_row_window((!is_full).then_some(rows.clone()))
+                                .lower(root)?
+                        }
+                        .with_file_deletes(deletes.as_ref(), first)?;
                         let zones = if is_full {
                             Arc::clone(&facts)
                         } else {
@@ -233,4 +247,36 @@ impl VortexLowerCx {
         })
         .await
     }
+}
+
+/// Returns `true` when at least two surviving zones in this file have distinct leading ranking
+/// bounds. When every surviving zone shares the exact same bound (e.g. `min == ""`), slicing
+/// physical chunks into per-zone windows cannot reorder or selectively prune any zone inside
+/// the file, so natural physical chunks stay intact under `Plan::zoned`.
+fn has_distinct_ranking_bounds(
+    facts: &ZoneFacts,
+    windows: &[Range<u64>],
+    bound: &ValueBound,
+) -> bool {
+    let bounds = facts.bounds();
+    let mut zones = Vec::new();
+    for win in windows {
+        zones.extend(bounds.overlapping(win.clone()));
+    }
+    if zones.len() < 2 {
+        return false;
+    }
+    let req = MetadataRequest::Bound(bound.clone());
+    let Some(hints) = facts.zone_ranking_hints(&req, bounds, &zones) else {
+        return false;
+    };
+    let mut first: Option<&Option<vortex_array::scalar::Scalar>> = None;
+    for value in &hints {
+        match first {
+            None => first = Some(value),
+            Some(prev) if prev != value => return true,
+            Some(_) => {}
+        }
+    }
+    false
 }

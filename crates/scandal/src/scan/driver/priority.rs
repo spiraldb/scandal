@@ -105,7 +105,11 @@ impl SubtreeRanking {
         } else {
             Self::ascending(expr)
         };
-        Some(order.with_nulls_first(hint.nulls_first))
+        Some(
+            order
+                .with_nulls_first(hint.nulls_first)
+                .with_min_zone_rows(1),
+        )
     }
 
     pub(in crate::scan) fn null_request(&self) -> Option<MetadataRequest> {
