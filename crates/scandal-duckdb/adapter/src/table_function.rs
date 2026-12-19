@@ -133,6 +133,8 @@ pub struct BindState {
     pub aggregates: Vec<ColumnAggregate>,
     // Whether the bound scan targets remote object storage / HTTP URLs.
     pub is_remote: bool,
+    // Whether the bound scan spans multiple files (first-file cardinality is then an estimate).
+    pub multi_file: bool,
     // Optional extension-owned executor choice, preserved across bind copies and replay.
     pub extension_mode: Option<u32>,
     // Non-None iff `TryPushdownUnnest` (`v3+opt`) rewrote a `LOGICAL_UNNEST` into this scan.
@@ -150,6 +152,7 @@ impl BindState {
             columns: vec![],
             aggregates: vec![],
             is_remote: false,
+            multi_file: false,
             extension_mode: None,
             unnest: None,
         }
@@ -175,6 +178,7 @@ impl BindState {
             columns,
             aggregates: vec![],
             is_remote,
+            multi_file: false,
             extension_mode: None,
             unnest: None,
         })
@@ -802,9 +806,14 @@ pub fn pushdown_projection_aggregates(
         has_non_count_star |= matches!(aggregate, ColumnAggregate::Real { .. });
         aggregates.push(aggregate);
     }
-    // A snapshot can supply the live count directly. With filters the
-    // engine counts the same selected rows as a mixed reduction.
-    if !has_non_count_star && bind_data.first_cardinality.exact_rows().is_none() {
+    // Single-file scans without a snapshot count (e.g. a remote file with a weak
+    // ETag) keep DuckDB's ungrouped count to avoid re-opening for aggregate pushdown.
+    // Multi-file scans always bind with an estimated first-file count, yet pushdown
+    // answers COUNT(*) in one chunk from cached footers across all files.
+    if !has_non_count_star
+        && bind_data.first_cardinality.exact_rows().is_none()
+        && !bind_data.multi_file
+    {
         return Ok(false);
     }
     // TryReplaceAggregate clears table filters, so Vortex evaluates them

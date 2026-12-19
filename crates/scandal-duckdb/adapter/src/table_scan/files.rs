@@ -228,6 +228,28 @@ pub(super) struct BoundFiles {
     snapshot: Option<BoundSnapshot>,
 }
 
+#[cfg(unix)]
+fn stat_local_footer_identity(path: &str) -> Option<LocalFileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    if path.contains("://") {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_us = meta.mtime().checked_mul(1_000_000)?;
+    Some(LocalFileIdentity {
+        len: meta.len(),
+        mtime_us,
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
+}
+
+#[cfg(not(unix))]
+fn stat_local_footer_identity(_path: &str) -> Option<LocalFileIdentity> {
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 fn validate_footer(
     cache: &LastFooter,
     filesystem: &DuckDbFileSystem,
@@ -236,6 +258,7 @@ fn validate_footer(
     path: &str,
     args: &[String],
     is_remote: bool,
+    pin_local: bool,
 ) -> VortexResult<Option<Arc<dyn LazyNode>>> {
     let Some(footer) = cache.candidate(connection, path, args) else {
         return Ok(None);
@@ -244,6 +267,10 @@ fn validate_footer(
         filesystem
             .footer_version(object_id, Some(path))?
             .map(|(rev, len)| FooterVersion::Remote(rev, len))
+    } else if !pin_local && let Some(identity) = stat_local_footer_identity(path) {
+        // Multi-file scans validate cached footers via stat() so metadata-only
+        // queries (e.g. COUNT(*), MIN/MAX) avoid opening and closing every file.
+        cacheable_local_version(identity)
     } else {
         filesystem
             .local_footer_identity(object_id, Some(path))?
@@ -283,6 +310,7 @@ impl BoundFiles {
         let query = Query::current(context);
         let first_is_remote = is_remote_path(&first.identity.location);
         let reuse = registration.footer.as_ref().zip(query);
+        let pin_local = allow_statistics && paths.len() == 1;
         let hit = if let Some((cache, query)) = reuse {
             validate_footer(
                 cache,
@@ -292,6 +320,7 @@ impl BoundFiles {
                 first_path,
                 args,
                 first_is_remote,
+                pin_local,
             )?
         } else {
             None
@@ -429,6 +458,7 @@ impl BoundFiles {
                     path,
                     &self.args,
                     is_remote,
+                    false,
                 )? {
                     directory = directory.opened(hit);
                     continue;

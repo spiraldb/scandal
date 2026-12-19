@@ -129,7 +129,8 @@ pub(crate) fn table_scan_bind(
             (BoundSource::Plan(plan), dtype, rows, remote)
         }
     };
-    let bind = BindState::from_dtype(dtype, rows, session.clone(), is_remote, result)?;
+    let mut bind = BindState::from_dtype(dtype, rows, session.clone(), is_remote, result)?;
+    bind.multi_file = paths.len() > 1;
     Ok(TableBindState {
         bind,
         source: Arc::new(source),

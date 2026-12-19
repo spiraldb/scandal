@@ -370,8 +370,8 @@ fn aggregate_pushdown_resolves_table_columns_and_preserves_fallbacks() -> Vortex
             "SELECT SUM(m) FROM (SELECT MAX(id) AS m FROM {t}) q",
             false,
         )?;
+        check_reduction(&conn, &source, "COUNT(*)", true)?;
         for projection in [
-            "COUNT(*)",
             "COUNT(DISTINCT id)",
             "MAX(id), SUM(cat) FILTER (WHERE id > 12)",
             "SUM(id % 3)",
@@ -1227,12 +1227,12 @@ fn deferred_fetch_preserves_ties_filters_and_file_positions() -> VortexResult<()
                 files.join(" UNION ALL ")
             ))?;
             let source = format!("scandal_{format}('{}/*.{format}')", dir.path().display());
-            check_reduction(&conn, &source, "COUNT(*)", part == 0)?;
+            check_reduction(&conn, &source, "COUNT(*)", true)?;
             check_aggregate_plan(
                 &conn,
                 &source,
                 "SELECT COUNT(*) FROM {t} WHERE cat = 3",
-                part == 0,
+                true,
             )?;
             check_aggregate_plan(
                 &conn,
@@ -1969,6 +1969,39 @@ fn multi_file_footer_cache_reuses_aged_files_and_invalidates_on_replace() -> Vor
         opens.load(Ordering::Relaxed),
         4,
         "only the replaced file must reopen its footer"
+    );
+    Ok(())
+}
+
+#[test]
+fn multi_file_count_star_through_view_pushes_aggregate() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    for (file, n) in [(0, 100), (1, 250), (2, 400)] {
+        let path = dir.path().join(format!("part_{file}.vortex"));
+        conn.query(&format!(
+            "COPY (SELECT i::BIGINT AS id FROM range({n}) t(i)) TO '{}' (FORMAT vortex)",
+            path.display()
+        ))?;
+    }
+    conn.query(&format!(
+        "CREATE VIEW hits AS SELECT * FROM scandal_vortex('{}/part_*.vortex')",
+        dir.path().display()
+    ))?;
+    let explain = format!("{:?}", rows(&conn, "EXPLAIN SELECT COUNT(*) FROM hits")?);
+    assert!(
+        explain.contains("count(*)"),
+        "expected pushed count(*) aggregate in plan:\n{explain}"
+    );
+    assert!(
+        !explain.contains("UNGROUPED_AGGREGATE"),
+        "expected UNGROUPED_AGGREGATE to be eliminated by pushdown:\n{explain}"
+    );
+    assert_eq!(
+        format!("{:?}", rows(&conn, "SELECT COUNT(*) FROM hits")?),
+        format!("{:?}", rows(&conn, "SELECT 750::BIGINT")?)
     );
     Ok(())
 }
