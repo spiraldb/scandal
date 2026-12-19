@@ -1,0 +1,28 @@
+=== Nested Cloud S3 Benchmark (30 ms TTFB, 100 MiB/s, iters=3) ===
+
+workload                 | engine                  |    med_ms |   gets |   s3_mib |    rows
+--------------------------------------------------------------------------------------------
+list_i32_full            | scandal-vx (always-late) |      1.24 |      0 |     0.00 |   10000
+list_i32_full            | scandal-vx (adaptive)   |      1.05 |      0 |     0.00 |   10000
+list_i32_full            | scandal-pq (shredded)   |     40.98 |      1 |     2.15 |   10000
+list_i32_full            | parquet-rs              |     38.80 |      1 |     2.15 |   10000
+  -> adaptive vs always-late: 1.18x | adaptive vs parquet-rs: 36.97x
+
+list_i32_flt2pct         | scandal-vx (always-late) |      0.86 |      0 |     0.00 |     200
+list_i32_flt2pct         | scandal-vx (adaptive)   |      0.96 |      0 |     0.00 |     200
+list_i32_flt2pct         | scandal-pq (shredded)   |     37.14 |      1 |     2.19 |     200
+list_i32_flt2pct         | parquet-rs              |     65.58 |      2 |     1.21 |     200
+  -> adaptive vs always-late: 0.90x | adaptive vs parquet-rs: 68.05x
+
+doubly_nested_full       | scandal-vx (always-late) |      0.96 |      0 |     0.00 |    4096
+doubly_nested_full       | scandal-vx (adaptive)   |      0.99 |      0 |     0.00 |    4096
+doubly_nested_full       | scandal-pq (shredded)   |     39.71 |      1 |     0.70 |    4096
+doubly_nested_full       | parquet-rs              |     38.73 |      1 |     0.70 |    4096
+  -> adaptive vs always-late: 0.98x | adaptive vs parquet-rs: 39.26x
+
+large_payload_flt1pct    | scandal-vx (always-late) |     76.92 |      2 |     4.00 |      40
+large_payload_flt1pct    | scandal-vx (adaptive)   |     76.63 |      2 |     4.00 |      40
+large_payload_flt1pct    | scandal-pq (shredded)   |     65.37 |      2 |     1.02 |      40
+large_payload_flt1pct    | parquet-rs              |     64.16 |      2 |     1.02 |      40
+  -> adaptive vs always-late: 1.00x | adaptive vs parquet-rs: 0.84x
+

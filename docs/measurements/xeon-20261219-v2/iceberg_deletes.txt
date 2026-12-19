@@ -1,0 +1,16 @@
+iceberg_del store=nvme delete_pct=0 reader=scandal-iceberg median_ms=820.100 gets=872 bytes=139405113 rows=1048576
+iceberg_del store=nvme delete_pct=0 reader=native-post-filter median_ms=770.777 gets=0 bytes=0 rows=1048576
+iceberg_del store=nvme delete_pct=1 reader=scandal-iceberg median_ms=806.861 gets=944 bytes=139405113 rows=1038096
+iceberg_del store=nvme delete_pct=1 reader=native-post-filter median_ms=785.930 gets=0 bytes=0 rows=1038096
+iceberg_del store=nvme delete_pct=10 reader=scandal-iceberg median_ms=811.509 gets=944 bytes=139405113 rows=943720
+iceberg_del store=nvme delete_pct=10 reader=native-post-filter median_ms=781.550 gets=0 bytes=0 rows=943720
+iceberg_del store=nvme delete_pct=50 reader=scandal-iceberg median_ms=403.122 gets=440 bytes=70060393 rows=524288
+iceberg_del store=nvme delete_pct=50 reader=native-post-filter median_ms=798.479 gets=0 bytes=0 rows=524288
+iceberg_del store=s3_30ms delete_pct=0 reader=scandal-iceberg median_ms=1269.237 gets=296 bytes=102600144 rows=1048576
+iceberg_del store=s3_30ms delete_pct=0 reader=native-post-filter median_ms=1864.111 gets=32 bytes=109485229 rows=1048576
+iceberg_del store=s3_30ms delete_pct=1 reader=scandal-iceberg median_ms=1267.023 gets=296 bytes=102600144 rows=1038096
+iceberg_del store=s3_30ms delete_pct=1 reader=native-post-filter median_ms=1873.229 gets=32 bytes=109485229 rows=1038096
+iceberg_del store=s3_30ms delete_pct=10 reader=scandal-iceberg median_ms=1266.406 gets=296 bytes=102600144 rows=943720
+iceberg_del store=s3_30ms delete_pct=10 reader=native-post-filter median_ms=1882.554 gets=32 bytes=109485229 rows=943720
+iceberg_del store=s3_30ms delete_pct=50 reader=scandal-iceberg median_ms=753.660 gets=152 bytes=51555304 rows=524288
+iceberg_del store=s3_30ms delete_pct=50 reader=native-post-filter median_ms=1903.470 gets=32 bytes=109485229 rows=524288

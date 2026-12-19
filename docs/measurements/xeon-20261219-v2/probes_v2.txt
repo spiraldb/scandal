@@ -1,0 +1,16 @@
+
+================================================================================================
+SUITE 1: RandomProbe Streaming Zipf(1.15) + Cold Scan-Pollution Waves (10 Waves × 1,000 Rows)
+Warm latency and logical hit rate exclude waves 1, 4 and 8. Probe reads cover all ten waves after open. Full scan includes open.
+Dataset: 6,000,000-row lineitem_sf1_orderkey (733 logical blocks of up to 8,192 rows; Cache = 6 MiB S3-FIFO + 2 MiB Pinned)
+================================================================================================
+Format     | Store    | Access Strategy            | 10-Wave ms |   Warm p50 |   Warm max | Warm Hit% |   GETs | Read MiB
+-----------+----------+----------------------------+------------+------------+------------+-----------+--------+---------
+Vortex     | s3_30ms  | Probe + S3Fifo + Pinned    |   157.79ms |     1.32ms |    33.52ms |     99.7% |    143 |    7.65
+Vortex     | s3_30ms  | Probe Uncached (0 MiB)     |   381.40ms |    34.53ms |    35.06ms |      0.0% |    423 |   17.51
+Vortex     | s3_30ms  | Full scan ×10 (estimate)   | 29916.08ms |          — |          — |         — |  14670 |   70.80
+Parquet    | s3_30ms  | Probe + S3Fifo + Pinned    |   404.47ms |     3.99ms |    36.34ms |     98.6% |    343 |   12.95
+Parquet    | s3_30ms  | Probe Uncached (0 MiB)     |   553.16ms |    36.95ms |    37.15ms |      0.0% |    695 |   24.42
+Parquet    | s3_30ms  | Full scan ×10 (estimate)   |  4962.52ms |          — |          — |         — |    620 |  174.74
+probe_baseline format=Parquet store=s3_30ms reader=parquet-rs-concurrent p50_ms=102.940 p99_ms=173.958 gets=396 bytes=117238503
+probe_baseline format=Parquet store=s3_30ms reader=parquet-rs-stream p50_ms=1166.475 p99_ms=1998.500 gets=396 bytes=117238503

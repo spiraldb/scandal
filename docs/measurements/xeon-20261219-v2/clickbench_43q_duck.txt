@@ -1,0 +1,223 @@
+=== DuckDB v2.0 ClickBench 4-Way (43 queries, threads=8, iters=3) ===
+cb43 host=duck query=CB-Q0 engine=duckdb-parquet warm_ms=37.096 rows=1
+cb43 host=duck query=CB-Q0 engine=scandal-duck-pq warm_ms=30.579 rows=1
+cb43 host=duck query=CB-Q0 engine=vortex-v1 warm_ms=3.200 rows=1
+cb43 host=duck query=CB-Q0 engine=scandal-duck-vx warm_ms=37.624 rows=1
+cb43 host=duck query=CB-Q1 engine=duckdb-parquet warm_ms=60.634 rows=1
+cb43 host=duck query=CB-Q1 engine=scandal-duck-pq warm_ms=90.395 rows=1
+cb43 host=duck query=CB-Q1 engine=vortex-v1 warm_ms=47.564 rows=1
+cb43 host=duck query=CB-Q1 engine=scandal-duck-vx warm_ms=55.170 rows=1
+cb43 host=duck query=CB-Q2 engine=duckdb-parquet warm_ms=102.605 rows=1
+cb43 host=duck query=CB-Q2 engine=scandal-duck-pq warm_ms=161.819 rows=1
+cb43 host=duck query=CB-Q2 engine=vortex-v1 warm_ms=70.701 rows=1
+cb43 host=duck query=CB-Q2 engine=scandal-duck-vx warm_ms=96.005 rows=1
+cb43 host=duck query=CB-Q3 engine=duckdb-parquet warm_ms=113.174 rows=1
+cb43 host=duck query=CB-Q3 engine=scandal-duck-pq warm_ms=108.774 rows=1
+cb43 host=duck query=CB-Q3 engine=vortex-v1 warm_ms=124.627 rows=1
+cb43 host=duck query=CB-Q3 engine=scandal-duck-vx warm_ms=120.057 rows=1
+cb43 host=duck query=CB-Q4 engine=duckdb-parquet warm_ms=494.324 rows=1
+cb43 host=duck query=CB-Q4 engine=scandal-duck-pq warm_ms=529.313 rows=1
+cb43 host=duck query=CB-Q4 engine=vortex-v1 warm_ms=501.590 rows=1
+cb43 host=duck query=CB-Q4 engine=scandal-duck-vx warm_ms=541.269 rows=1
+cb43 host=duck query=CB-Q5 engine=duckdb-parquet warm_ms=701.482 rows=1
+cb43 host=duck query=CB-Q5 engine=scandal-duck-pq warm_ms=829.087 rows=1
+cb43 host=duck query=CB-Q5 engine=vortex-v1 warm_ms=679.586 rows=1
+cb43 host=duck query=CB-Q5 engine=scandal-duck-vx warm_ms=687.793 rows=1
+cb43 host=duck query=CB-Q6 engine=duckdb-parquet warm_ms=112.988 rows=1
+cb43 host=duck query=CB-Q6 engine=scandal-duck-pq warm_ms=17.046 rows=1
+cb43 host=duck query=CB-Q6 engine=vortex-v1 warm_ms=4.310 rows=1
+cb43 host=duck query=CB-Q6 engine=scandal-duck-vx warm_ms=16.692 rows=1
+cb43 host=duck query=CB-Q7 engine=duckdb-parquet warm_ms=70.169 rows=18
+cb43 host=duck query=CB-Q7 engine=scandal-duck-pq warm_ms=117.180 rows=18
+cb43 host=duck query=CB-Q7 engine=vortex-v1 warm_ms=66.087 rows=18
+cb43 host=duck query=CB-Q7 engine=scandal-duck-vx warm_ms=81.730 rows=18
+cb43 host=duck query=CB-Q8 engine=duckdb-parquet warm_ms=661.262 rows=10
+cb43 host=duck query=CB-Q8 engine=scandal-duck-pq warm_ms=692.941 rows=10
+cb43 host=duck query=CB-Q8 engine=vortex-v1 warm_ms=654.733 rows=10
+cb43 host=duck query=CB-Q8 engine=scandal-duck-vx warm_ms=691.283 rows=10
+cb43 host=duck query=CB-Q9 engine=duckdb-parquet warm_ms=992.420 rows=10
+cb43 host=duck query=CB-Q9 engine=scandal-duck-pq warm_ms=1096.751 rows=10
+cb43 host=duck query=CB-Q9 engine=vortex-v1 warm_ms=886.924 rows=10
+cb43 host=duck query=CB-Q9 engine=scandal-duck-vx warm_ms=892.791 rows=10
+cb43 host=duck query=CB-Q10 engine=duckdb-parquet warm_ms=211.700 rows=10
+cb43 host=duck query=CB-Q10 engine=scandal-duck-pq warm_ms=301.575 rows=10
+cb43 host=duck query=CB-Q10 engine=vortex-v1 warm_ms=238.567 rows=10
+cb43 host=duck query=CB-Q10 engine=scandal-duck-vx warm_ms=302.321 rows=10
+cb43 host=duck query=CB-Q11 engine=duckdb-parquet warm_ms=258.622 rows=10
+cb43 host=duck query=CB-Q11 engine=scandal-duck-pq warm_ms=357.595 rows=10
+cb43 host=duck query=CB-Q11 engine=vortex-v1 warm_ms=274.061 rows=10
+cb43 host=duck query=CB-Q11 engine=scandal-duck-vx warm_ms=327.353 rows=10
+cb43 host=duck query=CB-Q12 engine=duckdb-parquet warm_ms=785.598 rows=10
+cb43 host=duck query=CB-Q12 engine=scandal-duck-pq warm_ms=689.398 rows=10
+cb43 host=duck query=CB-Q12 engine=vortex-v1 warm_ms=631.469 rows=10
+cb43 host=duck query=CB-Q12 engine=scandal-duck-vx warm_ms=657.583 rows=10
+cb43 host=duck query=CB-Q13 engine=duckdb-parquet warm_ms=1315.361 rows=10
+cb43 host=duck query=CB-Q13 engine=scandal-duck-pq warm_ms=1207.301 rows=10
+cb43 host=duck query=CB-Q13 engine=vortex-v1 warm_ms=1188.536 rows=10
+cb43 host=duck query=CB-Q13 engine=scandal-duck-vx warm_ms=1185.945 rows=10
+cb43 host=duck query=CB-Q14 engine=duckdb-parquet warm_ms=864.604 rows=10
+cb43 host=duck query=CB-Q14 engine=scandal-duck-pq warm_ms=821.701 rows=10
+cb43 host=duck query=CB-Q14 engine=vortex-v1 warm_ms=685.718 rows=10
+cb43 host=duck query=CB-Q14 engine=scandal-duck-vx warm_ms=751.128 rows=10
+cb43 host=duck query=CB-Q15 engine=duckdb-parquet warm_ms=649.743 rows=10
+cb43 host=duck query=CB-Q15 engine=scandal-duck-pq warm_ms=672.543 rows=10
+cb43 host=duck query=CB-Q15 engine=vortex-v1 warm_ms=625.936 rows=10
+cb43 host=duck query=CB-Q15 engine=scandal-duck-vx warm_ms=665.346 rows=10
+cb43 host=duck query=CB-Q16 engine=duckdb-parquet warm_ms=1702.540 rows=10
+cb43 host=duck query=CB-Q16 engine=scandal-duck-pq warm_ms=1708.802 rows=10
+cb43 host=duck query=CB-Q16 engine=vortex-v1 warm_ms=1542.419 rows=10
+cb43 host=duck query=CB-Q16 engine=scandal-duck-vx warm_ms=1592.238 rows=10
+cb43 host=duck query=CB-Q17 engine=duckdb-parquet warm_ms=1294.195 rows=10
+cb43 host=duck query=CB-Q17 engine=scandal-duck-pq warm_ms=1345.732 rows=10
+cb43 host=duck query=CB-Q17 engine=vortex-v1 warm_ms=1158.043 rows=10
+cb43 host=duck query=CB-Q17 engine=scandal-duck-vx warm_ms=1167.209 rows=10
+cb43 host=duck query=CB-Q18 engine=duckdb-parquet warm_ms=3071.801 rows=10
+cb43 host=duck query=CB-Q18 engine=scandal-duck-pq warm_ms=2940.319 rows=10
+cb43 host=duck query=CB-Q18 engine=vortex-v1 warm_ms=2735.758 rows=10
+cb43 host=duck query=CB-Q18 engine=scandal-duck-vx warm_ms=2615.380 rows=10
+cb43 host=duck query=CB-Q19 engine=duckdb-parquet warm_ms=132.194 rows=4
+cb43 host=duck query=CB-Q19 engine=scandal-duck-pq warm_ms=110.596 rows=4
+cb43 host=duck query=CB-Q19 engine=vortex-v1 warm_ms=102.073 rows=4
+cb43 host=duck query=CB-Q19 engine=scandal-duck-vx warm_ms=119.372 rows=4
+cb43 host=duck query=CB-Q20 engine=duckdb-parquet warm_ms=989.092 rows=1
+cb43 host=duck query=CB-Q20 engine=scandal-duck-pq warm_ms=1347.512 rows=1
+cb43 host=duck query=CB-Q20 engine=vortex-v1 warm_ms=364.108 rows=1
+cb43 host=duck query=CB-Q20 engine=scandal-duck-vx warm_ms=447.912 rows=1
+cb43 host=duck query=CB-Q21 engine=duckdb-parquet warm_ms=1327.844 rows=10
+cb43 host=duck query=CB-Q21 engine=scandal-duck-pq warm_ms=1422.917 rows=10
+cb43 host=duck query=CB-Q21 engine=vortex-v1 warm_ms=1084.701 rows=10
+cb43 host=duck query=CB-Q21 engine=scandal-duck-vx warm_ms=584.209 rows=10
+cb43 host=duck query=CB-Q22 engine=duckdb-parquet warm_ms=2295.187 rows=10
+cb43 host=duck query=CB-Q22 engine=scandal-duck-pq warm_ms=1844.631 rows=10
+cb43 host=duck query=CB-Q22 engine=vortex-v1 warm_ms=1808.251 rows=10
+cb43 host=duck query=CB-Q22 engine=scandal-duck-vx warm_ms=816.501 rows=10
+cb43 host=duck query=CB-Q23 engine=duckdb-parquet warm_ms=544.288 rows=10
+cb43 host=duck query=CB-Q23 engine=scandal-duck-pq warm_ms=263.445 rows=10
+cb43 host=duck query=CB-Q23 engine=vortex-v1 warm_ms=135.443 rows=10
+cb43 host=duck query=CB-Q23 engine=scandal-duck-vx warm_ms=331.422 rows=10
+cb43 host=duck query=CB-Q24 engine=duckdb-parquet warm_ms=101.078 rows=10
+cb43 host=duck query=CB-Q24 engine=scandal-duck-pq warm_ms=83.054 rows=10
+cb43 host=duck query=CB-Q24 engine=vortex-v1 warm_ms=78.776 rows=10
+cb43 host=duck query=CB-Q24 engine=scandal-duck-vx warm_ms=95.985 rows=10
+cb43 host=duck query=CB-Q25 engine=duckdb-parquet warm_ms=361.308 rows=10
+cb43 host=duck query=CB-Q25 engine=scandal-duck-pq warm_ms=329.745 rows=10
+cb43 host=duck query=CB-Q25 engine=vortex-v1 warm_ms=283.290 rows=10
+cb43 host=duck query=CB-Q25 engine=scandal-duck-vx warm_ms=977.035 rows=10
+cb43 host=duck query=CB-Q26 engine=duckdb-parquet warm_ms=101.026 rows=10
+cb43 host=duck query=CB-Q26 engine=scandal-duck-pq warm_ms=90.446 rows=10
+cb43 host=duck query=CB-Q26 engine=vortex-v1 warm_ms=75.688 rows=10
+cb43 host=duck query=CB-Q26 engine=scandal-duck-vx warm_ms=81.330 rows=10
+cb43 host=duck query=CB-Q27 engine=duckdb-parquet warm_ms=1105.793 rows=25
+cb43 host=duck query=CB-Q27 engine=scandal-duck-pq warm_ms=1361.701 rows=25
+cb43 host=duck query=CB-Q27 engine=vortex-v1 warm_ms=544.962 rows=25
+cb43 host=duck query=CB-Q27 engine=scandal-duck-vx warm_ms=952.086 rows=25
+cb43 host=duck query=CB-Q28 engine=duckdb-parquet warm_ms=13625.495 rows=25
+cb43 host=duck query=CB-Q28 engine=scandal-duck-pq warm_ms=15949.113 rows=25
+cb43 host=duck query=CB-Q28 engine=vortex-v1 warm_ms=9170.200 rows=25
+cb43 host=duck query=CB-Q28 engine=scandal-duck-vx warm_ms=8908.084 rows=25
+cb43 host=duck query=CB-Q29 engine=duckdb-parquet warm_ms=93.817 rows=1
+cb43 host=duck query=CB-Q29 engine=scandal-duck-pq warm_ms=161.362 rows=1
+cb43 host=duck query=CB-Q29 engine=vortex-v1 warm_ms=86.129 rows=1
+cb43 host=duck query=CB-Q29 engine=scandal-duck-vx warm_ms=126.754 rows=1
+cb43 host=duck query=CB-Q30 engine=duckdb-parquet warm_ms=829.621 rows=10
+cb43 host=duck query=CB-Q30 engine=scandal-duck-pq warm_ms=772.346 rows=10
+cb43 host=duck query=CB-Q30 engine=vortex-v1 warm_ms=499.016 rows=10
+cb43 host=duck query=CB-Q30 engine=scandal-duck-vx warm_ms=625.771 rows=10
+cb43 host=duck query=CB-Q31 engine=duckdb-parquet warm_ms=925.666 rows=10
+cb43 host=duck query=CB-Q31 engine=scandal-duck-pq warm_ms=893.340 rows=10
+cb43 host=duck query=CB-Q31 engine=vortex-v1 warm_ms=736.467 rows=10
+cb43 host=duck query=CB-Q31 engine=scandal-duck-vx warm_ms=783.278 rows=10
+cb43 host=duck query=CB-Q32 engine=duckdb-parquet warm_ms=3016.158 rows=10
+cb43 host=duck query=CB-Q32 engine=scandal-duck-pq warm_ms=2980.767 rows=10
+cb43 host=duck query=CB-Q32 engine=vortex-v1 warm_ms=2947.770 rows=10
+cb43 host=duck query=CB-Q32 engine=scandal-duck-vx warm_ms=2995.904 rows=10
+cb43 host=duck query=CB-Q33 engine=duckdb-parquet warm_ms=3320.964 rows=10
+cb43 host=duck query=CB-Q33 engine=scandal-duck-pq warm_ms=3499.586 rows=10
+cb43 host=duck query=CB-Q33 engine=vortex-v1 warm_ms=2860.231 rows=10
+cb43 host=duck query=CB-Q33 engine=scandal-duck-vx warm_ms=2854.330 rows=10
+cb43 host=duck query=CB-Q34 engine=duckdb-parquet warm_ms=3386.372 rows=10
+cb43 host=duck query=CB-Q34 engine=scandal-duck-pq warm_ms=3623.888 rows=10
+cb43 host=duck query=CB-Q34 engine=vortex-v1 warm_ms=2963.144 rows=10
+cb43 host=duck query=CB-Q34 engine=scandal-duck-vx warm_ms=3137.987 rows=10
+cb43 host=duck query=CB-Q35 engine=duckdb-parquet warm_ms=576.268 rows=10
+cb43 host=duck query=CB-Q35 engine=scandal-duck-pq warm_ms=601.779 rows=10
+cb43 host=duck query=CB-Q35 engine=vortex-v1 warm_ms=568.884 rows=10
+cb43 host=duck query=CB-Q35 engine=scandal-duck-vx warm_ms=617.996 rows=10
+cb43 host=duck query=CB-Q36 engine=duckdb-parquet warm_ms=81.883 rows=10
+cb43 host=duck query=CB-Q36 engine=scandal-duck-pq warm_ms=92.644 rows=10
+cb43 host=duck query=CB-Q36 engine=vortex-v1 warm_ms=50.861 rows=10
+cb43 host=duck query=CB-Q36 engine=scandal-duck-vx warm_ms=57.460 rows=10
+cb43 host=duck query=CB-Q37 engine=duckdb-parquet warm_ms=66.350 rows=10
+cb43 host=duck query=CB-Q37 engine=scandal-duck-pq warm_ms=45.257 rows=10
+cb43 host=duck query=CB-Q37 engine=vortex-v1 warm_ms=30.928 rows=10
+cb43 host=duck query=CB-Q37 engine=scandal-duck-vx warm_ms=38.173 rows=10
+cb43 host=duck query=CB-Q38 engine=duckdb-parquet warm_ms=66.333 rows=10
+cb43 host=duck query=CB-Q38 engine=scandal-duck-pq warm_ms=66.491 rows=10
+cb43 host=duck query=CB-Q38 engine=vortex-v1 warm_ms=39.116 rows=10
+cb43 host=duck query=CB-Q38 engine=scandal-duck-vx warm_ms=36.972 rows=10
+cb43 host=duck query=CB-Q39 engine=duckdb-parquet warm_ms=128.619 rows=10
+cb43 host=duck query=CB-Q39 engine=scandal-duck-pq warm_ms=138.533 rows=10
+cb43 host=duck query=CB-Q39 engine=vortex-v1 warm_ms=77.910 rows=10
+cb43 host=duck query=CB-Q39 engine=scandal-duck-vx warm_ms=99.395 rows=10
+cb43 host=duck query=CB-Q40 engine=duckdb-parquet warm_ms=62.862 rows=10
+cb43 host=duck query=CB-Q40 engine=scandal-duck-pq warm_ms=38.500 rows=10
+cb43 host=duck query=CB-Q40 engine=vortex-v1 warm_ms=28.839 rows=10
+cb43 host=duck query=CB-Q40 engine=scandal-duck-vx warm_ms=35.616 rows=10
+cb43 host=duck query=CB-Q41 engine=duckdb-parquet warm_ms=56.688 rows=10
+cb43 host=duck query=CB-Q41 engine=scandal-duck-pq warm_ms=36.256 rows=10
+cb43 host=duck query=CB-Q41 engine=vortex-v1 warm_ms=22.437 rows=10
+cb43 host=duck query=CB-Q41 engine=scandal-duck-vx warm_ms=35.564 rows=10
+cb43 host=duck query=CB-Q42 engine=duckdb-parquet warm_ms=54.529 rows=10
+cb43 host=duck query=CB-Q42 engine=scandal-duck-pq warm_ms=34.251 rows=10
+cb43 host=duck query=CB-Q42 engine=vortex-v1 warm_ms=19.916 rows=10
+cb43 host=duck query=CB-Q42 engine=scandal-duck-vx warm_ms=29.019 rows=10
+
+query   |  duckdb-parquet | scandal-duck-pq |       vortex-v1 | scandal-duck-vx |   rows
+----------------------------------------------------------------------------------------
+CB-Q0   |           37.10 |           30.58 |            3.20 |           37.62 |      1
+CB-Q1   |           60.63 |           90.40 |           47.56 |           55.17 |      1
+CB-Q2   |          102.61 |          161.82 |           70.70 |           96.01 |      1
+CB-Q3   |          113.17 |          108.77 |          124.63 |          120.06 |      1
+CB-Q4   |          494.32 |          529.31 |          501.59 |          541.27 |      1
+CB-Q5   |          701.48 |          829.09 |          679.59 |          687.79 |      1
+CB-Q6   |          112.99 |           17.05 |            4.31 |           16.69 |      1
+CB-Q7   |           70.17 |          117.18 |           66.09 |           81.73 |     18
+CB-Q8   |          661.26 |          692.94 |          654.73 |          691.28 |     10
+CB-Q9   |          992.42 |         1096.75 |          886.92 |          892.79 |     10
+CB-Q10  |          211.70 |          301.57 |          238.57 |          302.32 |     10
+CB-Q11  |          258.62 |          357.60 |          274.06 |          327.35 |     10
+CB-Q12  |          785.60 |          689.40 |          631.47 |          657.58 |     10
+CB-Q13  |         1315.36 |         1207.30 |         1188.54 |         1185.94 |     10
+CB-Q14  |          864.60 |          821.70 |          685.72 |          751.13 |     10
+CB-Q15  |          649.74 |          672.54 |          625.94 |          665.35 |     10
+CB-Q16  |         1702.54 |         1708.80 |         1542.42 |         1592.24 |     10
+CB-Q17  |         1294.20 |         1345.73 |         1158.04 |         1167.21 |     10
+CB-Q18  |         3071.80 |         2940.32 |         2735.76 |         2615.38 |     10
+CB-Q19  |          132.19 |          110.60 |          102.07 |          119.37 |      4
+CB-Q20  |          989.09 |         1347.51 |          364.11 |          447.91 |      1
+CB-Q21  |         1327.84 |         1422.92 |         1084.70 |          584.21 |     10
+CB-Q22  |         2295.19 |         1844.63 |         1808.25 |          816.50 |     10
+CB-Q23  |          544.29 |          263.44 |          135.44 |          331.42 |     10
+CB-Q24  |          101.08 |           83.05 |           78.78 |           95.98 |     10
+CB-Q25  |          361.31 |          329.74 |          283.29 |          977.03 |     10
+CB-Q26  |          101.03 |           90.45 |           75.69 |           81.33 |     10
+CB-Q27  |         1105.79 |         1361.70 |          544.96 |          952.09 |     25
+CB-Q28  |        13625.50 |        15949.11 |         9170.20 |         8908.08 |     25
+CB-Q29  |           93.82 |          161.36 |           86.13 |          126.75 |      1
+CB-Q30  |          829.62 |          772.35 |          499.02 |          625.77 |     10
+CB-Q31  |          925.67 |          893.34 |          736.47 |          783.28 |     10
+CB-Q32  |         3016.16 |         2980.77 |         2947.77 |         2995.90 |     10
+CB-Q33  |         3320.96 |         3499.59 |         2860.23 |         2854.33 |     10
+CB-Q34  |         3386.37 |         3623.89 |         2963.14 |         3137.99 |     10
+CB-Q35  |          576.27 |          601.78 |          568.88 |          618.00 |     10
+CB-Q36  |           81.88 |           92.64 |           50.86 |           57.46 |     10
+CB-Q37  |           66.35 |           45.26 |           30.93 |           38.17 |     10
+CB-Q38  |           66.33 |           66.49 |           39.12 |           36.97 |     10
+CB-Q39  |          128.62 |          138.53 |           77.91 |           99.40 |     10
+CB-Q40  |           62.86 |           38.50 |           28.84 |           35.62 |     10
+CB-Q41  |           56.69 |           36.26 |           22.44 |           35.56 |     10
+CB-Q42  |           54.53 |           34.25 |           19.92 |           29.02 |     10
+----------------------------------------------------------------------------------------
+SUM     |        46749.75 |        49507.01 |        36698.97 |        37273.07 |
+GEOMEAN |          385.32 |          370.34 |          251.94 |          314.04 |
+OK      |           43/43 |           43/43 |           43/43 |           43/43 |

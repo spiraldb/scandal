@@ -1,0 +1,223 @@
+=== DataFusion 56 ClickBench 4-Way (43 queries, 100 Parquet / 100 Vortex files, partitions=8, iters=3) ===
+cb43 host=df query=CB-Q0 engine=df-parquet warm_ms=13.944 first_ms=13.943 rows=1
+cb43 host=df query=CB-Q0 engine=scandal-df-pq warm_ms=0.796 first_ms=0.796 rows=1
+cb43 host=df query=CB-Q0 engine=vortex-datafusion warm_ms=4.467 first_ms=4.466 rows=1
+cb43 host=df query=CB-Q0 engine=scandal-df-vx warm_ms=0.701 first_ms=0.701 rows=1
+cb43 host=df query=CB-Q1 engine=df-parquet warm_ms=75.264 first_ms=75.260 rows=1
+cb43 host=df query=CB-Q1 engine=scandal-df-pq warm_ms=63.911 first_ms=63.901 rows=1
+cb43 host=df query=CB-Q1 engine=vortex-datafusion warm_ms=34.944 first_ms=34.940 rows=1
+cb43 host=df query=CB-Q1 engine=scandal-df-vx warm_ms=35.041 first_ms=35.033 rows=1
+cb43 host=df query=CB-Q2 engine=df-parquet warm_ms=138.609 first_ms=138.601 rows=1
+cb43 host=df query=CB-Q2 engine=scandal-df-pq warm_ms=163.301 first_ms=163.275 rows=1
+cb43 host=df query=CB-Q2 engine=vortex-datafusion warm_ms=57.897 first_ms=57.888 rows=1
+cb43 host=df query=CB-Q2 engine=scandal-df-vx warm_ms=73.822 first_ms=73.812 rows=1
+cb43 host=df query=CB-Q3 engine=df-parquet warm_ms=116.003 first_ms=115.995 rows=1
+cb43 host=df query=CB-Q3 engine=scandal-df-pq warm_ms=133.317 first_ms=133.310 rows=1
+cb43 host=df query=CB-Q3 engine=vortex-datafusion warm_ms=65.202 first_ms=65.197 rows=1
+cb43 host=df query=CB-Q3 engine=scandal-df-vx warm_ms=94.932 first_ms=94.924 rows=1
+cb43 host=df query=CB-Q4 engine=df-parquet warm_ms=1254.803 first_ms=1254.789 rows=1
+cb43 host=df query=CB-Q4 engine=scandal-df-pq warm_ms=735.910 first_ms=735.904 rows=1
+cb43 host=df query=CB-Q4 engine=vortex-datafusion warm_ms=1069.080 first_ms=1069.075 rows=1
+cb43 host=df query=CB-Q4 engine=scandal-df-vx warm_ms=602.133 first_ms=602.128 rows=1
+cb43 host=df query=CB-Q5 engine=df-parquet warm_ms=1088.504 first_ms=1088.500 rows=1
+cb43 host=df query=CB-Q5 engine=scandal-df-pq warm_ms=1442.188 first_ms=1442.182 rows=1
+cb43 host=df query=CB-Q5 engine=vortex-datafusion warm_ms=887.436 first_ms=887.430 rows=1
+cb43 host=df query=CB-Q5 engine=scandal-df-vx warm_ms=348.660 first_ms=348.655 rows=1
+cb43 host=df query=CB-Q6 engine=df-parquet warm_ms=13.973 first_ms=13.972 rows=1
+cb43 host=df query=CB-Q6 engine=scandal-df-pq warm_ms=11.965 first_ms=11.961 rows=1
+cb43 host=df query=CB-Q6 engine=vortex-datafusion warm_ms=5.643 first_ms=5.642 rows=1
+cb43 host=df query=CB-Q6 engine=scandal-df-vx warm_ms=11.437 first_ms=11.432 rows=1
+cb43 host=df query=CB-Q7 engine=df-parquet warm_ms=89.946 first_ms=89.829 rows=18
+cb43 host=df query=CB-Q7 engine=scandal-df-pq warm_ms=73.191 first_ms=73.051 rows=18
+cb43 host=df query=CB-Q7 engine=vortex-datafusion warm_ms=42.748 first_ms=42.557 rows=18
+cb43 host=df query=CB-Q7 engine=scandal-df-vx warm_ms=61.800 first_ms=61.584 rows=18
+cb43 host=df query=CB-Q8 engine=df-parquet warm_ms=1453.843 first_ms=1453.784 rows=10
+cb43 host=df query=CB-Q8 engine=scandal-df-pq warm_ms=1511.980 first_ms=1511.935 rows=10
+cb43 host=df query=CB-Q8 engine=vortex-datafusion warm_ms=1383.442 first_ms=1383.407 rows=10
+cb43 host=df query=CB-Q8 engine=scandal-df-vx warm_ms=1551.949 first_ms=1551.902 rows=10
+cb43 host=df query=CB-Q9 engine=df-parquet warm_ms=1766.339 first_ms=1766.283 rows=10
+cb43 host=df query=CB-Q9 engine=scandal-df-pq warm_ms=1741.511 first_ms=1741.424 rows=10
+cb43 host=df query=CB-Q9 engine=vortex-datafusion warm_ms=1495.778 first_ms=1495.720 rows=10
+cb43 host=df query=CB-Q9 engine=scandal-df-vx warm_ms=1789.159 first_ms=1789.102 rows=10
+cb43 host=df query=CB-Q10 engine=df-parquet warm_ms=343.816 first_ms=343.759 rows=10
+cb43 host=df query=CB-Q10 engine=scandal-df-pq warm_ms=263.731 first_ms=263.684 rows=10
+cb43 host=df query=CB-Q10 engine=vortex-datafusion warm_ms=142.972 first_ms=142.913 rows=10
+cb43 host=df query=CB-Q10 engine=scandal-df-vx warm_ms=229.647 first_ms=229.596 rows=10
+cb43 host=df query=CB-Q11 engine=df-parquet warm_ms=411.048 first_ms=411.002 rows=10
+cb43 host=df query=CB-Q11 engine=scandal-df-pq warm_ms=318.431 first_ms=318.376 rows=10
+cb43 host=df query=CB-Q11 engine=vortex-datafusion warm_ms=158.161 first_ms=158.114 rows=10
+cb43 host=df query=CB-Q11 engine=scandal-df-vx warm_ms=254.338 first_ms=254.294 rows=10
+cb43 host=df query=CB-Q12 engine=df-parquet warm_ms=1059.489 first_ms=1058.732 rows=10
+cb43 host=df query=CB-Q12 engine=scandal-df-pq warm_ms=536.881 first_ms=536.761 rows=10
+cb43 host=df query=CB-Q12 engine=vortex-datafusion warm_ms=706.506 first_ms=705.662 rows=10
+cb43 host=df query=CB-Q12 engine=scandal-df-vx warm_ms=458.491 first_ms=458.375 rows=10
+cb43 host=df query=CB-Q13 engine=df-parquet warm_ms=1278.611 first_ms=1274.699 rows=10
+cb43 host=df query=CB-Q13 engine=scandal-df-pq warm_ms=1238.737 first_ms=1233.441 rows=10
+cb43 host=df query=CB-Q13 engine=vortex-datafusion warm_ms=936.750 first_ms=935.748 rows=10
+cb43 host=df query=CB-Q13 engine=scandal-df-vx warm_ms=1041.128 first_ms=1035.704 rows=10
+cb43 host=df query=CB-Q14 engine=df-parquet warm_ms=1060.619 first_ms=1053.583 rows=10
+cb43 host=df query=CB-Q14 engine=scandal-df-pq warm_ms=982.043 first_ms=971.146 rows=10
+cb43 host=df query=CB-Q14 engine=vortex-datafusion warm_ms=644.832 first_ms=643.542 rows=10
+cb43 host=df query=CB-Q14 engine=scandal-df-vx warm_ms=844.889 first_ms=840.861 rows=10
+cb43 host=df query=CB-Q15 engine=df-parquet warm_ms=1285.555 first_ms=1285.522 rows=10
+cb43 host=df query=CB-Q15 engine=scandal-df-pq warm_ms=839.865 first_ms=839.812 rows=10
+cb43 host=df query=CB-Q15 engine=vortex-datafusion warm_ms=1251.114 first_ms=1251.067 rows=10
+cb43 host=df query=CB-Q15 engine=scandal-df-vx warm_ms=660.000 first_ms=659.954 rows=10
+cb43 host=df query=CB-Q16 engine=df-parquet warm_ms=2486.864 first_ms=2486.795 rows=10
+cb43 host=df query=CB-Q16 engine=scandal-df-pq warm_ms=2582.832 first_ms=2582.761 rows=10
+cb43 host=df query=CB-Q16 engine=vortex-datafusion warm_ms=2260.042 first_ms=2259.968 rows=10
+cb43 host=df query=CB-Q16 engine=scandal-df-vx warm_ms=2525.922 first_ms=2525.867 rows=10
+cb43 host=df query=CB-Q17 engine=df-parquet warm_ms=2477.470 first_ms=2369.911 rows=10
+cb43 host=df query=CB-Q17 engine=scandal-df-pq warm_ms=2532.230 first_ms=2437.693 rows=10
+cb43 host=df query=CB-Q17 engine=vortex-datafusion warm_ms=2190.360 first_ms=2086.864 rows=10
+cb43 host=df query=CB-Q17 engine=scandal-df-vx warm_ms=2517.692 first_ms=2462.637 rows=10
+cb43 host=df query=CB-Q18 engine=df-parquet warm_ms=5207.035 first_ms=5206.964 rows=10
+cb43 host=df query=CB-Q18 engine=scandal-df-pq warm_ms=5410.704 first_ms=5410.638 rows=10
+cb43 host=df query=CB-Q18 engine=vortex-datafusion warm_ms=4683.650 first_ms=4683.595 rows=10
+cb43 host=df query=CB-Q18 engine=scandal-df-vx warm_ms=5223.541 first_ms=5223.464 rows=10
+cb43 host=df query=CB-Q19 engine=df-parquet warm_ms=98.992 first_ms=60.484 rows=4
+cb43 host=df query=CB-Q19 engine=scandal-df-pq warm_ms=62.665 first_ms=34.249 rows=4
+cb43 host=df query=CB-Q19 engine=vortex-datafusion warm_ms=51.292 first_ms=32.094 rows=4
+cb43 host=df query=CB-Q19 engine=scandal-df-vx warm_ms=58.484 first_ms=29.978 rows=4
+cb43 host=df query=CB-Q20 engine=df-parquet warm_ms=1418.787 first_ms=1418.782 rows=1
+cb43 host=df query=CB-Q20 engine=scandal-df-pq warm_ms=1336.075 first_ms=1336.065 rows=1
+cb43 host=df query=CB-Q20 engine=vortex-datafusion warm_ms=163.092 first_ms=163.086 rows=1
+cb43 host=df query=CB-Q20 engine=scandal-df-vx warm_ms=379.227 first_ms=379.218 rows=1
+cb43 host=df query=CB-Q21 engine=df-parquet warm_ms=1569.480 first_ms=1569.397 rows=10
+cb43 host=df query=CB-Q21 engine=scandal-df-pq warm_ms=1439.895 first_ms=1439.826 rows=10
+cb43 host=df query=CB-Q21 engine=vortex-datafusion warm_ms=381.009 first_ms=380.919 rows=10
+cb43 host=df query=CB-Q21 engine=scandal-df-vx warm_ms=611.404 first_ms=611.321 rows=10
+cb43 host=df query=CB-Q22 engine=df-parquet warm_ms=2215.600 first_ms=2214.874 rows=10
+cb43 host=df query=CB-Q22 engine=scandal-df-pq warm_ms=1842.905 first_ms=1842.706 rows=10
+cb43 host=df query=CB-Q22 engine=vortex-datafusion warm_ms=467.554 first_ms=466.416 rows=10
+cb43 host=df query=CB-Q22 engine=scandal-df-vx warm_ms=819.078 first_ms=818.930 rows=10
+cb43 host=df query=CB-Q23 engine=df-parquet warm_ms=268.767 first_ms=266.860 rows=10
+cb43 host=df query=CB-Q23 engine=scandal-df-pq warm_ms=229.410 first_ms=228.618 rows=10
+cb43 host=df query=CB-Q23 engine=vortex-datafusion warm_ms=485.263 first_ms=478.725 rows=10
+cb43 host=df query=CB-Q23 engine=scandal-df-vx warm_ms=314.077 first_ms=312.199 rows=10
+cb43 host=df query=CB-Q24 engine=df-parquet warm_ms=100.628 first_ms=100.607 rows=10
+cb43 host=df query=CB-Q24 engine=scandal-df-pq warm_ms=63.208 first_ms=62.905 rows=10
+cb43 host=df query=CB-Q24 engine=vortex-datafusion warm_ms=57.116 first_ms=56.921 rows=10
+cb43 host=df query=CB-Q24 engine=scandal-df-vx warm_ms=64.087 first_ms=63.807 rows=10
+cb43 host=df query=CB-Q25 engine=df-parquet warm_ms=331.941 first_ms=329.678 rows=10
+cb43 host=df query=CB-Q25 engine=scandal-df-pq warm_ms=341.557 first_ms=341.207 rows=10
+cb43 host=df query=CB-Q25 engine=vortex-datafusion warm_ms=121.959 first_ms=119.347 rows=10
+cb43 host=df query=CB-Q25 engine=scandal-df-vx warm_ms=861.573 first_ms=861.320 rows=10
+cb43 host=df query=CB-Q26 engine=df-parquet warm_ms=118.220 first_ms=118.203 rows=10
+cb43 host=df query=CB-Q26 engine=scandal-df-pq warm_ms=89.245 first_ms=88.929 rows=10
+cb43 host=df query=CB-Q26 engine=vortex-datafusion warm_ms=56.662 first_ms=56.546 rows=10
+cb43 host=df query=CB-Q26 engine=scandal-df-vx warm_ms=78.462 first_ms=78.185 rows=10
+cb43 host=df query=CB-Q27 engine=df-parquet warm_ms=1420.929 first_ms=1420.843 rows=25
+cb43 host=df query=CB-Q27 engine=scandal-df-pq warm_ms=1334.864 first_ms=1334.809 rows=25
+cb43 host=df query=CB-Q27 engine=vortex-datafusion warm_ms=433.541 first_ms=433.477 rows=25
+cb43 host=df query=CB-Q27 engine=scandal-df-vx warm_ms=911.513 first_ms=911.457 rows=25
+cb43 host=df query=CB-Q28 engine=df-parquet warm_ms=6474.935 first_ms=6474.744 rows=25
+cb43 host=df query=CB-Q28 engine=scandal-df-pq warm_ms=6529.399 first_ms=6529.206 rows=25
+cb43 host=df query=CB-Q28 engine=vortex-datafusion warm_ms=5589.142 first_ms=5589.070 rows=25
+cb43 host=df query=CB-Q28 engine=scandal-df-vx warm_ms=6364.662 first_ms=6364.503 rows=25
+cb43 host=df query=CB-Q29 engine=df-parquet warm_ms=113.396 first_ms=113.383 rows=1
+cb43 host=df query=CB-Q29 engine=scandal-df-pq warm_ms=109.989 first_ms=109.974 rows=1
+cb43 host=df query=CB-Q29 engine=vortex-datafusion warm_ms=69.922 first_ms=69.909 rows=1
+cb43 host=df query=CB-Q29 engine=scandal-df-vx warm_ms=74.387 first_ms=74.368 rows=1
+cb43 host=df query=CB-Q30 engine=df-parquet warm_ms=1039.289 first_ms=1039.220 rows=10
+cb43 host=df query=CB-Q30 engine=scandal-df-pq warm_ms=984.392 first_ms=984.328 rows=10
+cb43 host=df query=CB-Q30 engine=vortex-datafusion warm_ms=568.816 first_ms=568.759 rows=10
+cb43 host=df query=CB-Q30 engine=scandal-df-vx warm_ms=793.457 first_ms=793.386 rows=10
+cb43 host=df query=CB-Q31 engine=df-parquet warm_ms=882.105 first_ms=882.074 rows=10
+cb43 host=df query=CB-Q31 engine=scandal-df-pq warm_ms=807.447 first_ms=807.427 rows=10
+cb43 host=df query=CB-Q31 engine=vortex-datafusion warm_ms=449.120 first_ms=449.093 rows=10
+cb43 host=df query=CB-Q31 engine=scandal-df-vx warm_ms=647.164 first_ms=647.146 rows=10
+cb43 host=df query=CB-Q32 engine=df-parquet warm_ms=4576.242 first_ms=4576.220 rows=10
+cb43 host=df query=CB-Q32 engine=scandal-df-pq warm_ms=4822.933 first_ms=4822.910 rows=10
+cb43 host=df query=CB-Q32 engine=vortex-datafusion warm_ms=4587.075 first_ms=4587.057 rows=10
+cb43 host=df query=CB-Q32 engine=scandal-df-vx warm_ms=4703.517 first_ms=4703.483 rows=10
+cb43 host=df query=CB-Q33 engine=df-parquet warm_ms=4771.508 first_ms=4627.574 rows=10
+cb43 host=df query=CB-Q33 engine=scandal-df-pq warm_ms=3262.371 first_ms=3262.141 rows=10
+cb43 host=df query=CB-Q33 engine=vortex-datafusion warm_ms=3733.638 first_ms=3732.033 rows=10
+cb43 host=df query=CB-Q33 engine=scandal-df-vx warm_ms=2021.816 first_ms=2021.528 rows=10
+cb43 host=df query=CB-Q34 engine=df-parquet warm_ms=4724.773 first_ms=4571.780 rows=10
+cb43 host=df query=CB-Q34 engine=scandal-df-pq warm_ms=3255.188 first_ms=3255.025 rows=10
+cb43 host=df query=CB-Q34 engine=vortex-datafusion warm_ms=3650.996 first_ms=3621.374 rows=10
+cb43 host=df query=CB-Q34 engine=scandal-df-vx warm_ms=1976.555 first_ms=1976.328 rows=10
+cb43 host=df query=CB-Q35 engine=df-parquet warm_ms=894.804 first_ms=894.726 rows=10
+cb43 host=df query=CB-Q35 engine=scandal-df-pq warm_ms=560.572 first_ms=560.511 rows=10
+cb43 host=df query=CB-Q35 engine=vortex-datafusion warm_ms=864.489 first_ms=864.438 rows=10
+cb43 host=df query=CB-Q35 engine=scandal-df-vx warm_ms=451.489 first_ms=451.414 rows=10
+cb43 host=df query=CB-Q36 engine=df-parquet warm_ms=165.412 first_ms=164.322 rows=10
+cb43 host=df query=CB-Q36 engine=scandal-df-pq warm_ms=53.307 first_ms=53.242 rows=10
+cb43 host=df query=CB-Q36 engine=vortex-datafusion warm_ms=84.686 first_ms=84.132 rows=10
+cb43 host=df query=CB-Q36 engine=scandal-df-vx warm_ms=35.312 first_ms=35.248 rows=10
+cb43 host=df query=CB-Q37 engine=df-parquet warm_ms=74.367 first_ms=72.371 rows=10
+cb43 host=df query=CB-Q37 engine=scandal-df-pq warm_ms=29.082 first_ms=29.020 rows=10
+cb43 host=df query=CB-Q37 engine=vortex-datafusion warm_ms=39.615 first_ms=39.254 rows=10
+cb43 host=df query=CB-Q37 engine=scandal-df-vx warm_ms=15.964 first_ms=15.874 rows=10
+cb43 host=df query=CB-Q38 engine=df-parquet warm_ms=97.985 first_ms=95.304 rows=10
+cb43 host=df query=CB-Q38 engine=scandal-df-pq warm_ms=36.647 first_ms=35.833 rows=10
+cb43 host=df query=CB-Q38 engine=vortex-datafusion warm_ms=26.093 first_ms=25.342 rows=10
+cb43 host=df query=CB-Q38 engine=scandal-df-vx warm_ms=21.289 first_ms=20.707 rows=10
+cb43 host=df query=CB-Q39 engine=df-parquet warm_ms=284.296 first_ms=282.267 rows=10
+cb43 host=df query=CB-Q39 engine=scandal-df-pq warm_ms=119.980 first_ms=118.842 rows=10
+cb43 host=df query=CB-Q39 engine=vortex-datafusion warm_ms=161.415 first_ms=160.203 rows=10
+cb43 host=df query=CB-Q39 engine=scandal-df-vx warm_ms=86.380 first_ms=85.513 rows=10
+cb43 host=df query=CB-Q40 engine=df-parquet warm_ms=50.040 first_ms=49.951 rows=10
+cb43 host=df query=CB-Q40 engine=scandal-df-pq warm_ms=20.021 first_ms=20.006 rows=10
+cb43 host=df query=CB-Q40 engine=vortex-datafusion warm_ms=22.853 first_ms=22.815 rows=10
+cb43 host=df query=CB-Q40 engine=scandal-df-vx warm_ms=16.055 first_ms=16.053 rows=10
+cb43 host=df query=CB-Q41 engine=df-parquet warm_ms=47.833 first_ms=47.832 rows=10
+cb43 host=df query=CB-Q41 engine=scandal-df-pq warm_ms=19.467 first_ms=19.466 rows=10
+cb43 host=df query=CB-Q41 engine=vortex-datafusion warm_ms=22.688 first_ms=22.688 rows=10
+cb43 host=df query=CB-Q41 engine=scandal-df-vx warm_ms=16.711 first_ms=16.710 rows=10
+cb43 host=df query=CB-Q42 engine=df-parquet warm_ms=49.605 first_ms=49.604 rows=10
+cb43 host=df query=CB-Q42 engine=scandal-df-pq warm_ms=18.547 first_ms=18.545 rows=10
+cb43 host=df query=CB-Q42 engine=vortex-datafusion warm_ms=24.302 first_ms=24.301 rows=10
+cb43 host=df query=CB-Q42 engine=scandal-df-vx warm_ms=17.390 first_ms=17.388 rows=10
+
+query   |        df-parquet |     scandal-df-pq | vortex-datafusion |     scandal-df-vx |   rows
+------------------------------------------------------------------------------------------------
+CB-Q0   |             13.94 |              0.80 |              4.47 |              0.70 |      1
+CB-Q1   |             75.26 |             63.91 |             34.94 |             35.04 |      1
+CB-Q2   |            138.61 |            163.30 |             57.90 |             73.82 |      1
+CB-Q3   |            116.00 |            133.32 |             65.20 |             94.93 |      1
+CB-Q4   |           1254.80 |            735.91 |           1069.08 |            602.13 |      1
+CB-Q5   |           1088.50 |           1442.19 |            887.44 |            348.66 |      1
+CB-Q6   |             13.97 |             11.97 |              5.64 |             11.44 |      1
+CB-Q7   |             89.95 |             73.19 |             42.75 |             61.80 |     18
+CB-Q8   |           1453.84 |           1511.98 |           1383.44 |           1551.95 |     10
+CB-Q9   |           1766.34 |           1741.51 |           1495.78 |           1789.16 |     10
+CB-Q10  |            343.82 |            263.73 |            142.97 |            229.65 |     10
+CB-Q11  |            411.05 |            318.43 |            158.16 |            254.34 |     10
+CB-Q12  |           1059.49 |            536.88 |            706.51 |            458.49 |     10
+CB-Q13  |           1278.61 |           1238.74 |            936.75 |           1041.13 |     10
+CB-Q14  |           1060.62 |            982.04 |            644.83 |            844.89 |     10
+CB-Q15  |           1285.56 |            839.86 |           1251.11 |            660.00 |     10
+CB-Q16  |           2486.86 |           2582.83 |           2260.04 |           2525.92 |     10
+CB-Q17  |           2477.47 |           2532.23 |           2190.36 |           2517.69 |     10
+CB-Q18  |           5207.04 |           5410.70 |           4683.65 |           5223.54 |     10
+CB-Q19  |             98.99 |             62.66 |             51.29 |             58.48 |      4
+CB-Q20  |           1418.79 |           1336.08 |            163.09 |            379.23 |      1
+CB-Q21  |           1569.48 |           1439.89 |            381.01 |            611.40 |     10
+CB-Q22  |           2215.60 |           1842.91 |            467.55 |            819.08 |     10
+CB-Q23  |            268.77 |            229.41 |            485.26 |            314.08 |     10
+CB-Q24  |            100.63 |             63.21 |             57.12 |             64.09 |     10
+CB-Q25  |            331.94 |            341.56 |            121.96 |            861.57 |     10
+CB-Q26  |            118.22 |             89.25 |             56.66 |             78.46 |     10
+CB-Q27  |           1420.93 |           1334.86 |            433.54 |            911.51 |     25
+CB-Q28  |           6474.94 |           6529.40 |           5589.14 |           6364.66 |     25
+CB-Q29  |            113.40 |            109.99 |             69.92 |             74.39 |      1
+CB-Q30  |           1039.29 |            984.39 |            568.82 |            793.46 |     10
+CB-Q31  |            882.11 |            807.45 |            449.12 |            647.16 |     10
+CB-Q32  |           4576.24 |           4822.93 |           4587.08 |           4703.52 |     10
+CB-Q33  |           4771.51 |           3262.37 |           3733.64 |           2021.82 |     10
+CB-Q34  |           4724.77 |           3255.19 |           3651.00 |           1976.56 |     10
+CB-Q35  |            894.80 |            560.57 |            864.49 |            451.49 |     10
+CB-Q36  |            165.41 |             53.31 |             84.69 |             35.31 |     10
+CB-Q37  |             74.37 |             29.08 |             39.62 |             15.96 |     10
+CB-Q38  |             97.98 |             36.65 |             26.09 |             21.29 |     10
+CB-Q39  |            284.30 |            119.98 |            161.41 |             86.38 |     10
+CB-Q40  |             50.04 |             20.02 |             22.85 |             16.05 |     10
+CB-Q41  |             47.83 |             19.47 |             22.69 |             16.71 |     10
+CB-Q42  |             49.61 |             18.55 |             24.30 |             17.39 |     10
+------------------------------------------------------------------------------------------------
+SUM     |          53411.67 |          47952.69 |          40133.36 |          39665.34 |
+GEOMEAN |            449.43 |            319.12 |            248.09 |            244.58 |
+OK      |             43/43 |             43/43 |             43/43 |             43/43 |

@@ -26,12 +26,17 @@ use std::time::{Duration, Instant};
 use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef as ArrowArrayRef, Float64Array, Int32Array, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
+use futures::TryStreamExt;
 use futures::future::poll_fn;
 use object_store::ObjectStore;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjPath;
-use parquet::arrow::ArrowWriter;
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, RowSelection};
+#[allow(deprecated)]
+use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
+use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::{Compression, ZstdLevel};
+use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::format::{FileFormat, OrderedScanRequirement, ScanHints, ScanRequirements};
 use scandal::host::{HostIoDriver, LocalFileDriver};
@@ -972,9 +977,188 @@ async fn run_suite1_random_probe(
                 },
                 scan_1_mb * 10.0
             );
+            if !is_vx && let Some(ref s3) = throttled {
+                let (p50_conc, p99_conc, gets_conc, bytes_conc) =
+                    bench_parquet_rs_row_selection_baseline(s3, opath, fsize, &waves, iters, true)
+                        .await?;
+                println!(
+                    "probe_baseline format=Parquet store=s3_30ms reader=parquet-rs-concurrent p50_ms={p50_conc:.3} p99_ms={p99_conc:.3} gets={gets_conc} bytes={bytes_conc}"
+                );
+                let (p50_seq, p99_seq, gets_seq, bytes_seq) =
+                    bench_parquet_rs_row_selection_baseline(s3, opath, fsize, &waves, iters, false)
+                        .await?;
+                println!(
+                    "probe_baseline format=Parquet store=s3_30ms reader=parquet-rs-stream p50_ms={p50_seq:.3} p99_ms={p99_seq:.3} gets={gets_seq} bytes={bytes_seq}"
+                );
+            }
         }
     }
     Ok(())
+}
+
+/// Steel-manned `parquet-rs` native `RowSelection` + `PageIndexPolicy::Required` baseline over
+/// the exact same `s3_30ms` `ThrottledObjectStore` and identical 10 waves × 1,000 row IDs.
+///
+/// When `concurrent_rgs` is `true`, fans out one concurrent `ParquetRecordBatchStream` per touched
+/// row group (each with `.with_row_groups(vec![rg])` and a local `RowSelection`) so all touched
+/// row groups issue their byte-range GETs in parallel in 1 RTT. When `false`, runs a single
+/// `ParquetRecordBatchStream` (which fetches touched row groups sequentially).
+#[allow(deprecated)]
+async fn bench_parquet_rs_row_selection_baseline(
+    s3_store: &Arc<ThrottledObjectStore>,
+    obj_path: &ObjPath,
+    file_size: u64,
+    waves: &[Vec<RowAddress>],
+    iters: usize,
+    concurrent_rgs: bool,
+) -> BenchResult<(f64, f64, u64, u64)> {
+    let os: Arc<dyn ObjectStore> = Arc::clone(s3_store) as Arc<dyn ObjectStore>;
+    // Warm up metadata + page indexes once to match steady-state metadata-cached open.
+    let warmup_reader =
+        ParquetObjectReader::new(Arc::clone(&os), obj_path.clone()).with_file_size(file_size);
+    let opts = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required);
+    let warmup_builder =
+        ParquetRecordBatchStreamBuilder::new_with_options(warmup_reader, opts).await?;
+    let meta = Arc::clone(warmup_builder.metadata());
+    let total_rows = usize::try_from(TOTAL_ROWS).unwrap_or(usize::MAX);
+
+    // Precompute row-group start offsets for per-RG fan-out.
+    let mut rg_offsets: Vec<(usize, usize)> = Vec::with_capacity(meta.num_row_groups());
+    let mut off = 0usize;
+    for rg in meta.row_groups() {
+        let len = usize::try_from(rg.num_rows()).unwrap_or(0);
+        rg_offsets.push((off, off + len));
+        off += len;
+    }
+
+    let mut samples: Vec<(f64, f64, u64, u64)> = Vec::with_capacity(iters);
+    for iter in 0..=iters {
+        s3_store.reset_metrics();
+        let mut wave_ms = Vec::with_capacity(waves.len());
+
+        for wave in waves {
+            let mut sorted_rows: Vec<usize> = wave
+                .iter()
+                .map(|addr| match *addr {
+                    RowAddress::File { row_in_file, .. } => {
+                        usize::try_from(row_in_file).unwrap_or(0)
+                    }
+                    _ => 0,
+                })
+                .collect();
+            sorted_rows.sort_unstable();
+            sorted_rows.dedup();
+            let unique_count = sorted_rows.len();
+
+            let t_wave = Instant::now();
+            let got_rows: usize = if concurrent_rgs {
+                // Partition sorted rows by touched row group and execute all touched RGs concurrently.
+                let mut futs = Vec::new();
+                let mut cursor = 0usize;
+                for (rg_idx, &(rg_start, rg_end)) in rg_offsets.iter().enumerate() {
+                    while cursor < sorted_rows.len() && sorted_rows[cursor] < rg_start {
+                        cursor += 1;
+                    }
+                    let slice_start = cursor;
+                    while cursor < sorted_rows.len() && sorted_rows[cursor] < rg_end {
+                        cursor += 1;
+                    }
+                    if slice_start == cursor {
+                        continue;
+                    }
+                    let rg_len = rg_end - rg_start;
+                    let mut ranges: Vec<Range<usize>> = Vec::with_capacity(cursor - slice_start);
+                    for &r in &sorted_rows[slice_start..cursor] {
+                        let local = r - rg_start;
+                        if let Some(last) = ranges.last_mut()
+                            && last.end == local
+                        {
+                            last.end = local + 1;
+                        } else {
+                            ranges.push(local..local + 1);
+                        }
+                    }
+                    let selection =
+                        RowSelection::from_consecutive_ranges(ranges.into_iter(), rg_len);
+                    let os_c = Arc::clone(&os);
+                    let path_c = obj_path.clone();
+                    let meta_c = Arc::clone(&meta);
+                    futs.push(async move {
+                        let reader =
+                            ParquetObjectReader::new(os_c, path_c).with_file_size(file_size);
+                        let arrow_meta = ArrowReaderMetadata::try_new(
+                            meta_c,
+                            ArrowReaderOptions::new()
+                                .with_page_index_policy(PageIndexPolicy::Required),
+                        )?;
+                        let builder =
+                            ParquetRecordBatchStreamBuilder::new_with_metadata(reader, arrow_meta);
+                        let proj = ProjectionMask::roots(builder.parquet_schema(), [0, 1, 2]);
+                        let mut stream = builder
+                            .with_row_groups(vec![rg_idx])
+                            .with_projection(proj)
+                            .with_row_selection(selection)
+                            .build()?;
+                        let mut rows = 0usize;
+                        while let Some(rb) = stream.try_next().await? {
+                            rows += rb.num_rows();
+                        }
+                        Ok::<usize, Box<dyn std::error::Error + Send + Sync>>(rows)
+                    });
+                }
+                futures::future::try_join_all(futs).await?.into_iter().sum()
+            } else {
+                let mut ranges: Vec<Range<usize>> = Vec::with_capacity(unique_count);
+                for r in sorted_rows {
+                    if let Some(last) = ranges.last_mut()
+                        && last.end == r
+                    {
+                        last.end = r + 1;
+                    } else {
+                        ranges.push(r..r + 1);
+                    }
+                }
+                let selection =
+                    RowSelection::from_consecutive_ranges(ranges.into_iter(), total_rows);
+                let reader = ParquetObjectReader::new(Arc::clone(&os), obj_path.clone())
+                    .with_file_size(file_size);
+                let arrow_meta = ArrowReaderMetadata::try_new(
+                    Arc::clone(&meta),
+                    ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required),
+                )?;
+                let builder =
+                    ParquetRecordBatchStreamBuilder::new_with_metadata(reader, arrow_meta);
+                let proj = ProjectionMask::roots(builder.parquet_schema(), [0, 1, 2]);
+                let mut stream = builder
+                    .with_projection(proj)
+                    .with_row_selection(selection)
+                    .build()?;
+                let mut rows = 0usize;
+                while let Some(rb) = stream.try_next().await? {
+                    rows += rb.num_rows();
+                }
+                rows
+            };
+            wave_ms.push(t_wave.elapsed().as_secs_f64() * 1_000.0);
+            if iter == 0 && got_rows != unique_count {
+                return Err(format!(
+                    "parquet-rs RowSelection row mismatch: got {got_rows}, expected {unique_count}"
+                )
+                .into());
+            }
+        }
+
+        if iter > 0 {
+            wave_ms.sort_by(f64::total_cmp);
+            let p50 = percentile_ms(&wave_ms, 0.50);
+            let p99 = percentile_ms(&wave_ms, 0.99);
+            let m = s3_store.metrics();
+            samples.push((p50, p99, m.gets, m.bytes));
+        }
+    }
+
+    samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(samples[samples.len() / 2])
 }
 
 // ============================================================================

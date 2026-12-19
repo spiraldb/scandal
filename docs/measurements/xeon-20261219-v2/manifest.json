@@ -1,0 +1,30 @@
+{
+  "version": 2,
+  "name": "xeon-20261219-v2",
+  "date": "2026-12-19",
+  "label": "Intel Xeon 2.80 GHz, local NVMe & simulated 30 ms object storage",
+  "base_revision": "57397a83",
+  "files": {
+    "clickbench_43q_df.txt": "ad40d8d98188b02b3ca67b3b8d51c8a17879f517f4e76cd9ac305f07714b6028",
+    "clickbench_43q_duck.txt": "f6fc2fc2da68de34ffd6d7be0a1998c0335d63eaa7ba225318f9a6da95c3b701",
+    "cold_nvme.txt": "ae18694fda39533828284092dfb033a504aa07b8cd10fc73ce3f9f96a6082c12",
+    "core_scaling_df.csv": "5ced3ea2153a84a4102c5661a045d5aeab1173f8285ff50b589469e4826ccf2c",
+    "dataset_sizes.json": "e858f97cf90c0b9a66a41866810d266b51650c91dcf0a8d9eae44d0047c94b51",
+    "duckdb_s3_5way.txt": "664c5785609c6a735ce6a8a3a022b711869c274ecbb8fedbabc37c9d0dc5baff",
+    "hippodrome.txt": "f95378dd8e44ef3062b965c574b33a3825fd57968f872e2daa01efd69e103666",
+    "iceberg_deletes.txt": "cbe9f7ac0751317fac7a8219d0f52df59db8b262ebcf0bffa13fa9d63b69128e",
+    "kv_cache.txt": "7eb81a83709d6c30a26237e8f6fea6de932a9f9832c58190c965d44484df5fc1",
+    "latency_sweep.txt": "7bf2bd30414da871f2d6772eecfe1cc2be01306d57a01216f6201c08c7021209",
+    "layout_rg_df.txt": "16a73d4a8ffdd74e0e3d0df2f1331db5a0c79fb8f82b55922afc8c910f3f992e",
+    "layout_rg_duck.txt": "90ebb07e2e7db10d68d4150f3ba3e0e0eb77ca41ce3f53c36eb58f1508f1d8d9",
+    "lsm_compaction.txt": "09f934b72f805e6f565d1432a356fbd00246957c71494928ae442ab2310d8509",
+    "lsm_df_parquet.txt": "a0aa3ec37fdc7acbce0cadda78d13bd62dc32f4bdf9cc31f19ae2d1911eede7f",
+    "memory_budget.txt": "e2e896ce980b5e2c86e94fc893f8c7e333293c8a3ff7c9be0c2426f360618101",
+    "nested_s3.txt": "8818ac4cc51d074593a1aff370e989d633d2d8dbb4100fdf4e9af75d82af742c",
+    "optimizer_rules.txt": "0bf3eb1a45f5f6dd4bda57ecefb0e5eaeeddc05efdc70d6a3d26996c02686281",
+    "probes_v2.txt": "94934d3f4ff38ebb116fc946f739d4cd4d2db56da36d6295fead7007be6f2f2d",
+    "runtime.txt": "b4aefc8cd7bdc181945d3c53ed424cc5dc97781a2dd4ab18714cf5ff8c8ee432",
+    "selectivity_sweep.txt": "4aae72b3e4c3437bd297b58f8f7613dcd9082e9d5bebc0f114949b6ac0919fe8",
+    "wide_schema.txt": "17e267ca0c23fddb4b9868222d909cf81ca16ce48762a91f003778c26e093f31"
+  }
+}

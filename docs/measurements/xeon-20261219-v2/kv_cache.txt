@@ -1,0 +1,22 @@
+workload        | format  | phase                   |   med_ms | gets |  s3_mib | kv_hits | kv_writes |   rows
+--------------------------------------------------------------------------------------------------------
+tier2_split     | vortex  | cold (no kv)            |     0.25 |    0 |   0.000 |       0 |         0 |   2000
+tier2_split     | vortex  | cold (100ms writer)     |     0.36 |    0 |   0.000 |       0 |         2 |   2000
+tier2_split     | vortex  | warm (tier-2 hit)       |     0.13 |    0 |   0.000 |       3 |         0 |   2000
+tier2_agg       | vortex  | cold                    |     0.52 |    0 |   0.000 |       0 |         2 |   2000
+tier2_agg       | vortex  | warm (tier-2 agg hit)   |     0.10 |    0 |   0.000 |       3 |         0 |   2000
+tier1_conjunct  | vortex  | cold (no kv)            |     0.26 |    0 |   0.000 |       0 |         0 |   2000
+tier1_conjunct  | vortex  | warm (tier-1 bitmap hit) |     0.23 |    0 |   0.000 |       1 |         1 |   2000
+second_hit      | vortex  | run 1 (skipped)         |     0.22 |    0 |   0.000 |       0 |         0 |   2000
+second_hit      | vortex  | run 2 (admitted)        |     0.26 |    0 |   0.000 |       0 |         2 |   2000
+second_hit      | vortex  | run 3 (warm hit)        |     0.12 |    0 |   0.000 |       1 |         0 |   2000
+tier2_split     | parquet | cold (no kv)            |    32.93 |    1 |   0.170 |       0 |         0 |   2000
+tier2_split     | parquet | cold (100ms writer)     |    32.98 |    1 |   0.170 |       0 |         2 |   2000
+tier2_split     | parquet | warm (tier-2 hit)       |     0.24 |    0 |   0.000 |       3 |         0 |   2000
+tier2_agg       | parquet | cold                    |    33.36 |    1 |   0.170 |       0 |         2 |   2000
+tier2_agg       | parquet | warm (tier-2 agg hit)   |     0.34 |    0 |   0.000 |       3 |         0 |   2000
+tier1_conjunct  | parquet | cold (no kv)            |    32.01 |    1 |   0.240 |       0 |         0 |   2000
+tier1_conjunct  | parquet | warm (tier-1 bitmap hit) |    32.45 |    1 |   0.062 |       1 |         1 |   2000
+second_hit      | parquet | run 1 (skipped)         |    32.88 |    1 |   0.170 |       0 |         0 |   2000
+second_hit      | parquet | run 2 (admitted)        |    33.01 |    1 |   0.170 |       0 |         2 |   2000
+second_hit      | parquet | run 3 (warm hit)        |     0.35 |    0 |   0.000 |       1 |         0 |   2000
