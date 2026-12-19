@@ -234,6 +234,13 @@ impl ScanBuilder {
         self
     }
 
+    /// Configure the target maximum row count per emitted output batch (`>= 1`).
+    pub const fn with_target_output_batch_rows(mut self, max_rows: usize) -> Self {
+        self.execution_config.options.target_output_batch_rows =
+            Some(if max_rows == 0 { 1 } else { max_rows });
+        self
+    }
+
     /// Hint how many workers will share the execution budget.
     pub fn with_expected_workers(mut self, expected_workers: usize) -> Self {
         self.execution_config.options.expected_workers = expected_workers;

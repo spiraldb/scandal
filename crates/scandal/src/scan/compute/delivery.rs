@@ -39,8 +39,8 @@ impl ComputeBindings {
 
     pub(super) fn prepare_delivery(&self, array: ArrayRef) -> VortexResult<OutputBatch> {
         let array = self.in_delivery_order(array)?;
-        Ok(match self.unnest_max_rows {
-            Some(max_rows) => OutputBatch::unnest(array, max_rows),
+        Ok(match self.output_max_rows {
+            Some(max_rows) => OutputBatch::bounded(array, max_rows, self.split_chunked_output),
             None => array.into(),
         })
     }
@@ -74,12 +74,17 @@ impl ByteWeighted for OutputBatch {
 }
 
 impl OutputBatch {
-    fn unnest(array: ArrayRef, max_rows: usize) -> Self {
-        let split = array.len() > max_rows || array.is::<Chunked>();
+    fn bounded(array: ArrayRef, max_rows: usize, split_chunked: bool) -> Self {
+        let split = array.len() > max_rows || (split_chunked && array.is::<Chunked>());
         Self {
             max_rows: split.then_some(max_rows),
             ..array.into()
         }
+    }
+
+    #[cfg(test)]
+    fn unnest(array: ArrayRef, max_rows: usize) -> Self {
+        Self::bounded(array, max_rows, true)
     }
 
     pub(in crate::scan) fn len(&self) -> usize {

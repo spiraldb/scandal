@@ -652,12 +652,42 @@ impl Frontier {
         }
     }
 
+    /// Publish an output batch (typically the unsliced tail of a large batch)
+    /// to the shared queue so idle peer workers can claim slices immediately.
+    pub(super) fn share_output(&self, batch: OutputBatch) {
+        if batch.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock();
+        if !state.cancelled {
+            state.output.push_back(batch);
+            self.has_output.store(true, Ordering::Release);
+            drop(state);
+            self.notify_waiters();
+        }
+    }
+
     pub(super) fn take_output(&self) -> Option<OutputBatch> {
         if !self.has_output.load(Ordering::Acquire) {
             return None;
         }
         let mut state = self.state.lock();
-        let next = state.output.pop_front();
+        let next = loop {
+            let Some(front) = state.output.front_mut() else {
+                break None;
+            };
+            if let Some(prefix) = front.take_prefix() {
+                if prefix.is_empty() {
+                    continue;
+                }
+                break Some(prefix);
+            }
+            let whole = state.output.pop_front()?;
+            if whole.is_empty() {
+                continue;
+            }
+            break Some(whole);
+        };
         self.has_output
             .store(!state.output.is_empty(), Ordering::Release);
         let drained = next.is_some() && state.is_exhausted();
