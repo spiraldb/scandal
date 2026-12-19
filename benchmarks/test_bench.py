@@ -13,6 +13,7 @@ from unittest.mock import patch
 import measurements as m
 import publish
 import runner
+import v2
 from suites import jobs
 
 
@@ -111,7 +112,7 @@ class Publication(unittest.TestCase):
         docs.mkdir()
         (docs / "measurements").mkdir()
         (docs / "qualification").symlink_to(m.DOCS / "qualification")
-        for name in ("m5-storage", "xeon-20261217-cores", "xeon-20261219-cores"):
+        for name in ("m5-storage", "xeon-20261217-cores", "xeon-20261219-cores", "xeon-20261219-v2"):
             (docs / "measurements" / name).symlink_to(m.DOCS / "measurements" / name)
         for file in ("README.md", "docs/BENCHMARKS.md", "docs/docs.html"):
             shutil.copyfile(m.ROOT / file, root / file)
@@ -169,3 +170,79 @@ class Publication(unittest.TestCase):
             publish.publish("test")
         self.assertFalse(self.destination.exists())
         self.assertEqual(json.loads(self.index.read_text()), self.original)
+
+
+class BenchmarksV2(unittest.TestCase):
+    def test_build_covers_all_pillars_and_naming_conventions(self):
+        archive = json.loads(publish.ARCHIVE.read_text())
+        results = publish.selected({meta["suite"]: name for name, meta in archive.items()})
+        payload = v2.build(results, docs_dir=m.DOCS)
+        self.assertEqual(
+            set(payload),
+            {"meta", "datasets", "scoreboard", "sql", "storage", "scaling", "primitives", "runtime"},
+        )
+        # Ensure strict JSON with no NaN/Infinity.
+        encoded = publish.encode(payload)
+        self.assertEqual(json.loads(encoded)["meta"]["parity_band"], 0.03)
+        self.assertIn("DS-Q*", payload["meta"]["naming"])
+        self.assertEqual(len(payload["datasets"]), 11)
+
+        # Scoreboard matrix has all 5 rows with expected coverage.
+        matrix = {row["id"]: row for row in payload["scoreboard"]["matrix"]}
+        self.assertEqual(
+            list(matrix),
+            ["tpch_sf1", "cb_real", "layout_rg1m", "hippodrome_s3", "cores_16"],
+        )
+        self.assertIsNone(matrix["hippodrome_s3"]["cells"]["duck-pq"])
+        self.assertIsNone(matrix["hippodrome_s3"]["cells"]["duck-vx"])
+        for key in ("df-pq", "df-vx", "duck-pq", "duck-vx"):
+            self.assertIsNotNone(matrix["cores_16"]["cells"][key])
+            self.assertEqual(matrix["cores_16"]["cells"][key]["n"], 1)
+
+        # Shorthand query names across TPC-H, ClickBench, Hippodrome, and core scaling.
+        self.assertEqual(payload["sql"]["tpch_sf1"]["queries"], [f"H-Q{n}" for n in range(1, 23)])
+        self.assertEqual(payload["sql"]["clickbench_43q"]["queries"], [f"CB-Q{n}" for n in range(43)])
+        self.assertEqual(len(payload["primitives"]["hippodrome"]["stores"]["s3_30ms"]), 9)
+        self.assertTrue(all(r["query"].startswith("HIP-") for r in payload["primitives"]["hippodrome"]["stores"]["s3_30ms"]))
+        self.assertEqual(set(payload["scaling"]["pinned_cores"]["panels"]), {"duck-pq", "duck-vx", "df-pq", "df-vx"})
+        self.assertIn("H-Q1", payload["scaling"]["pinned_cores"]["panels"]["df-pq"])
+        self.assertIn("SF10", payload["scaling"]["pinned_cores"]["panels"]["df-vx"])
+
+        # All 5 pillar subsections populated.
+        self.assertEqual(len(payload["storage"]["s3_work"]["items"]), 3)
+        self.assertEqual(payload["storage"]["latency_sweep"]["ttfb_ms"], [0, 5, 30, 100])
+        self.assertEqual(len(payload["storage"]["cold_nvme"]["rows"]), 16)
+        self.assertEqual(len(payload["storage"]["duckdb_s3_5way"]["queries"]), 5)
+        self.assertEqual(len(payload["scaling"]["layout_rg"]["queries"]), 6)
+        self.assertTrue(payload["scaling"]["wide_schema"]["rows"])
+        self.assertTrue(payload["scaling"]["memory_budget"]["suite2"])
+        self.assertTrue(payload["scaling"]["memory_budget"]["suite3"])
+        self.assertEqual(len(payload["primitives"]["selectivity_sweep"]["selectivities"]), 9)
+        self.assertEqual(len(payload["primitives"]["pushdowns"]["nvme"]), 5)
+        self.assertEqual(len(payload["primitives"]["pushdowns"]["s3_30ms"]), 5)
+        self.assertEqual(len(payload["primitives"]["nested_s3"]["workloads"]), 4)
+        self.assertEqual(len(payload["primitives"]["lsm_compaction"]["vortex_4way"]), 6)
+        self.assertEqual(len(payload["primitives"]["probes"]["strategies"]), 6)
+        self.assertEqual(payload["primitives"]["iceberg_deletes"]["delete_pcts"], [0, 1, 10, 50])
+        self.assertEqual(len(payload["runtime"]["concurrent"]["rows"]), 6)
+        self.assertTrue(payload["runtime"]["kv_cache"]["rows"])
+
+    def test_summarize_pairs_parity_band(self):
+        summary = v2.summarize_pairs([(100.0, 96.0), (100.0, 98.0), (100.0, 102.0), (100.0, 105.0)])
+        self.assertEqual((summary["wins"], summary["parity"], summary["losses"], summary["n"]), (1, 2, 1, 4))
+
+    def test_verify_manifest_rejects_missing_and_tampered_files(self):
+        src = m.DOCS / v2.V2_REL
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = Path(tmp) / "v2"
+            shutil.copytree(src, dst)
+            self.assertEqual(len(v2.verify_manifest(dst)["files"]), 21)
+
+            target = dst / "runtime.txt"
+            target.write_text("tampered")
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                v2.verify_manifest(dst)
+
+            target.unlink()
+            with self.assertRaisesRegex(ValueError, "missing v2 measurement file"):
+                v2.verify_manifest(dst)

@@ -1,0 +1,18 @@
+=== End-to-End 4-Way Vortex LSM Compaction (`524,288` rows = `64` zones × `8,192` rows, `--iters 3`) ===
+Schema: `key: i64` (FoR+BP), `seq: i64` (FoR+BP), `metric: f64` (ALP), `payload: Utf8` (FSST) + `ZonedLayout`
+disjoint  | policy  | compactor                |   wall_ms |    in_MiB/s |  pt_zns |  pt_spliced |    out_size |  speedup
+----------------------------------------------------------------------------------------------------------------------
+    20%   | KeepAll | full-decode+recompress   |    191.21 |        68.2 |       0 |      0.00 M |     14.76 M |    1.00x
+    20%   | KeepAll | VortexPassthroughWriter  |    170.12 |        76.6 |      12 |      2.39 M |     14.85 M |    1.12x
+    50%   | KeepAll | full-decode+recompress   |    188.90 |        68.9 |       0 |      0.00 M |     14.06 M |    1.00x
+    50%   | KeepAll | VortexPassthroughWriter  |     94.44 |       137.8 |      32 |      6.39 M |     14.07 M |    2.00x
+    80%   | KeepAll | full-decode+recompress   |    182.26 |        71.0 |       0 |      0.00 M |     13.34 M |    1.00x
+    80%   | KeepAll | VortexPassthroughWriter  |     60.54 |       213.9 |      52 |     10.39 M |     13.35 M |    3.01x
+----------------------------------------------------------------------------------------------------------------------
+    20%   | LWW     | full-decode+recompress   |    100.12 |       130.2 |       0 |      0.00 M |      5.31 M |    1.00x
+    20%   | LWW     | VortexPassthroughWriter  |     78.87 |       165.3 |      12 |      2.39 M |      5.28 M |    1.27x
+    50%   | LWW     | full-decode+recompress   |    132.64 |        98.1 |       0 |      0.00 M |      8.27 M |    1.00x
+    50%   | LWW     | VortexPassthroughWriter  |     51.54 |       252.5 |      32 |      6.39 M |      8.27 M |    2.57x
+    80%   | LWW     | full-decode+recompress   |    159.97 |        80.9 |       0 |      0.00 M |     11.20 M |    1.00x
+    80%   | LWW     | VortexPassthroughWriter  |     40.27 |       321.5 |      52 |     10.39 M |     11.21 M |    3.97x
+----------------------------------------------------------------------------------------------------------------------

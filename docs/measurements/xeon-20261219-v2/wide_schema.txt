@@ -1,0 +1,17 @@
+
+=== Tier-2 Suite 1: `wide_10k` (`10,000` Columns x `10,000` Rows, K=5 Projected, `S2` Gate) ===
+query           | engine          | store    |   wall_ms |       rows/s |  gets |      bytes | max_if |   cpu% |  io_w%
+------------------------------------------------------------------------------------------------------------------
+wide_1k         | parquet-rs      | nvme     |      3.26 |      3067747 |     0 |          0 |      0 |    n/a |    n/a
+wide_1k         | scandal-pq      | nvme     |      3.07 |      3254353 |     0 |          0 |      0 | 100.0% |   0.0%
+wide_10k        | parquet-rs      | nvme     |     26.84 |       372551 |     0 |          0 |      0 |    n/a |    n/a
+wide_10k        | scandal-pq      | nvme     |     22.90 |       436658 |     0 |          0 |      0 | 100.0% |   0.0%
+wide_10k        | parquet-rs      | s3_30ms  |    153.29 |        65234 |     8 |    2512122 |      5 |    n/a |    n/a
+wide_10k        | scandal-pq      | s3_30ms  |     99.39 |       100617 |     6 |    4395234 |      5 |   2.9% |  97.1%
+wide_1k         | scandal-vortex  | nvme     |      2.36 |      4246220 |     0 |          0 |      0 |  87.0% |  13.0%
+wide_10k        | vortex-v1       | nvme     |     28.33 |       352961 |     0 |          0 |      0 |    n/a |    n/a
+wide_10k        | vortex-v1       | s3_30ms  |    154.06 |        64910 |     3 |    3641600 |      1 |    n/a |    n/a
+wide_10k        | vortex-v2       | nvme     |     22.94 |       435852 |     0 |          0 |      0 |    n/a |    n/a
+wide_10k        | vortex-v2       | s3_30ms  |    150.51 |        66443 |     3 |    3641600 |      1 |    n/a |    n/a
+wide_10k        | scandal-vortex  | nvme     |     26.30 |       380277 |     0 |          0 |      0 |  93.5% |   6.5%
+wide_10k        | scandal-vortex  | s3_30ms  |    121.52 |        82294 |     6 |    2706016 |      4 |   2.8% |  97.2%

@@ -1,0 +1,18 @@
+=== Wave 15C: Multi-Query Shared ScanRuntime Concurrent Benchmark (TPC-H SF=1.0) ===
+  Concurrent queries (7): [Q1, Q3, Q5, Q6, Q12, Q14, Q18]
+  Shared FairSpillPool = 2048 MiB | ScanRuntime SegmentBudget = 256 MiB | S3FifoCache = 64+8 MiB | partitions/query = 8
+  Dataset manifest ready in 0.01s under /home/ngates/git/scandal/target/bench-data
+
+--- Concurrent NVMe Batch (7 queries simultaneously, iters=3) ---
+mode                   |    med_ms |    min_ms | pool_pk_mib |  seg_pk_mib | rss_pk_mib | rss_d_mib |  pool_end
+-------------------------------------------------------------------------------------------------------------
+df-parquet             |    330.75 |    326.98 |    149.78 M |           - |    518.9 M |   191.3 M |       0 B
+vortex-datafusion      |    320.72 |    318.58 |    361.57 M |           - |    981.8 M |   473.8 M |       0 B
+scandal-pq(isolated)   |    290.23 |    289.38 |    134.10 M |           - |    932.8 M |   233.2 M |       0 B
+scandal-pq(rt-shared)  |    360.84 |    352.23 |    142.12 M |     24.00 M |   1008.2 M |   115.0 M |       0 B
+scandal-vx(isolated)   |    181.20 |    180.16 |    137.48 M |           - |   1081.8 M |    82.3 M |       0 B
+scandal-vx(rt-shared)  |    188.93 |    182.33 |    141.01 M |     48.00 M |   1088.7 M |    19.7 M |       0 B
+
+  [NVMe Summary — All Concurrent Queries Verified Exact Parity, 0 B Leaked]
+    Parquet: df-parquet = 330.75 ms | isolated = 290.23 ms (1.14x vs df-pq) | rt-shared = 360.84 ms (0.92x vs df-pq, 0.80x vs isolated)
+    Vortex:  vortex-df  = 320.72 ms | isolated = 181.20 ms (1.77x vs vx-df) | rt-shared = 188.93 ms (1.70x vs vx-df, 1.75x vs df-pq)

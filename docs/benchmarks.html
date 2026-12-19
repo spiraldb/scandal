@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="description" content="Compare ScanDAL with native Parquet and Vortex v1 across local NVMe, public S3 and simulated storage. Inspect query times, scaling and physical reads.">
+<meta name="description" content="ScanDAL benchmark scoreboard and five-pillar evaluation across DataFusion 56, DuckDB 2.0, Parquet, Vortex, local NVMe, simulated object storage, live S3, and 1–16 pinned physical cores.">
 <title>Benchmarks · ScanDAL</title>
 <link rel="icon" href="explainer/assets/favicon.svg">
 <script src="explainer/appearance.js"></script>
@@ -18,161 +18,195 @@
 <div class="layout">
 <main id="main">
 <h1>Benchmarks</h1>
-<p>What changes when you swap the reader under a query engine? Each comparison keeps the engine, SQL and input files fixed, measuring end-to-end query time from planning through final output.</p>
+<p>Swapping the scan layer beneath a query engine changes what bytes move, how work overlaps, and how latency behaves under remote storage, coarse layouts, skew, and tight memory budgets. Every comparison keeps the host engine, SQL, and input files fixed.</p>
+<div class="v2-meta-strip" data-v2-meta-strip></div>
 
-<h2 id="overview">Overview</h2>
-<p>ScanDAL is compared head-to-head against DataFusion 56 and DuckDB 2.0 native Parquet readers and upstream Vortex v1 across local NVMe, live Amazon S3, simulated 30 ms object storage and 1–16 pinned physical cores.</p>
-<div class="highlights" data-highlights></div>
-<figure class="comparison" data-matrix>
+<h2 id="overview">Scoreboard &amp; taxonomy</h2>
+<p>Results are organized into five pillars—moving from end-to-end SQL parity down through storage adaptation, scaling, specialized scan primitives, and multi-query caching. Time ratios divide ScanDAL by the native baseline; values inside the parity band are treated as equal.</p>
+<div class="v2-pillars" data-v2-pillars></div>
+<figure class="v2-panel" data-v2-matrix aria-label="M by N benchmark scoreboard matrix">
   <noscript><a href="results.md">Published benchmark summary</a></noscript>
 </figure>
-<p class="note">Click any cell in the matrix to jump straight to its per-query breakdown below. Geometric mean time ratios below <strong>1.000</strong> favor ScanDAL.</p>
+<p class="note">Click any cell to jump directly to its breakdown with that host, format, and suite pre-selected. Colors reflect the parity band configured in the run manifest.</p>
+<div class="v2-callout" data-v2-callout></div>
 
-<h2 id="local">TPC-H and ClickBench</h2>
-<p>All 22 TPC-H queries at SF1 and nine ClickBench queries on 10 million synthetic rows. Each query has equal weight in the geometric mean. Click any query row to compare all four engine/format pairs side by side.</p>
-<p class="note" data-source="sql"></p>
-<p>We divide ScanDAL’s warm median time by the baseline median. <strong>Below 1 favors ScanDAL.</strong> Bars show the logarithmic distance from equal time.</p>
-<figure class="comparison" data-sql>
-  <noscript><a href="results.md#local-sql">SQL timings</a></noscript>
+<span id="local" class="v2-anchor-alias" aria-hidden="true"></span>
+<h2 id="sql">1. Analytical SQL (M × N)</h2>
+<p>Full end-to-end query suites pairing ScanDAL against each engine’s native Parquet reader and upstream Vortex v1 on local NVMe. Click any query row to compare all four engine/format pairs side by side and inspect execution notes.</p>
+<figure class="v2-panel" data-v2-sql aria-label="Interactive SQL benchmark workbench">
+  <noscript><a href="results.md#local-sql">All SQL timings</a></noscript>
 </figure>
-<div class="links"><a href="results.md#local-sql">All SQL timings</a><a href="explainer/plan.html#fig-zone-strip">Explore Q6 →</a></div>
-
-<h2 id="taxi">Local files and S3</h2>
-<p>We counted trips and summed tips for November 2023 in New York. The <a href="docs.html#start">result checks</a> show how many trips the filter keeps. The last query can stop as soon as it finds 1,024 trips with a two-dollar tip.</p>
-<figure class="comparison" data-taxi>
-  <noscript><a href="results.md#taxi">Taxi timings</a></noscript>
-</figure>
-<p class="note" data-source="taxi"></p>
-<p>Each chart has its own time scale. Compare readers within an engine because caches and network paths can differ.</p>
 <details>
-  <summary>SQL and validation</summary>
-  <pre><code>-- Full scan
+  <summary>Taxi SQL and validation checks</summary>
+  <pre><code>-- Full scan (dense)
 SELECT COUNT(*), SUM(CAST(floor(tip_amount * 100) AS BIGINT))
 FROM taxi;
 
--- Filtered scan
+-- Filtered scan (selective)
 SELECT COUNT(*), SUM(CAST(floor(tip_amount * 100) AS BIGINT))
 FROM taxi
 WHERE trip_distance &gt;= 5
   AND fare_amount BETWEEN 20 AND 100
   AND tip_amount &gt; 0;
 
--- Early stop
+-- Early stop (limit)
 SELECT COUNT(*), SUM(CAST(floor(tip_amount * 100) AS BIGINT))
 FROM (SELECT tip_amount FROM taxi
       WHERE tip_amount = 2 LIMIT 1024) AS matched;</code></pre>
-  <p>Each run checks both the count and the sum in cents. Matching tips in the last query are identical, so workers can return any 1,024 matches. The timer stops after the aggregate finishes.</p>
+  <p>Each run checks both row count and integer cent sum. In the early-stop query, matching rows are identical so workers can stop as soon as 1,024 matches are found.</p>
 </details>
-<p>Keeping fewer rows can cost more. The filtered query also reads distance and fare, and the matching tips can be spread across many pages. The <a href="explainer/materialization.html">late materialization chapter</a> lets you change the distribution of matches.</p>
-<div class="links"><a href="results.md#taxi">All taxi results</a><a href="docs.html#reproduce">Run these queries →</a></div>
+<div class="links"><a href="results.md#local-sql">Archived SQL timings</a><a href="explainer/evidence.html">Measuring a scan engine →</a></div>
 
-<h2 id="storage">Simulated storage</h2>
-<p>Three DataFusion queries on simulated 30 ms object storage show how ScanDAL avoids round trips, coalesces nearby ranges and prunes whole regions before reading payload bytes. Counters come from the median-time execution; peak counts concurrent requests including HEADs.</p>
-<p class="note" data-source="storage"></p>
-<noscript><a href="results.md#simulated-storage">Storage counters and timings</a></noscript>
-<h3>Ordered limit · ClickBench Q24</h3>
-<p>Find the first ten events by time and watch ID with a nonempty search phrase. A useful ordering lets the scan <a href="explainer/patterns.html#topk">rule out whole regions</a> before reading data.</p>
-<figure data-storage="CB-Q24"></figure>
-<h3>Filtered sum · TPC-H Q6</h3>
-<p>Sum discounted sales for qualifying shipments. <a href="explainer/io.html#coalesce">Combining nearby reads</a> trades modest extra bytes for fewer round trips.</p>
-<figure data-storage="Q6"></figure>
-<h3>Parallel aggregation · ClickBench Q2</h3>
-<p>Compute a sum, count and average over every row. See <a href="explainer/evidence.html#measured-overlap">how column bounds allow parallel aggregation</a> with high I/O concurrency.</p>
-<figure data-storage="CB-Q2"></figure>
+<h2 id="storage">2. Storage &amp; I/O adaptation</h2>
+<p>Local NVMe hides request amplification and serial round trips. This pillar sweeps object-store latency, exposes physical request counters, measures cold page-cache eviction on disk, and contrasts live public S3 against controlled simulations.</p>
 
-<h2 id="scaling">Scaling by physical core</h2>
-<p>How much faster does a query run when it gets more cores? We pinned DuckDB to 1–16 physical cores and matched its thread count to that limit. Speedup compares each reader with its own time on one core; switch to elapsed time or inspect the table to see which reader finished first.</p>
-<figure class="comparison" id="core-sweep" aria-label="Physical core scaling">
-  <noscript><a href="measurements/xeon-20261219-cores/samples.csv">Download core scaling samples</a></noscript>
-  <div class="core-view" hidden>
-    <div class="filters">
-      <label><span class="sr-only">Format</span>
-        <select name="format"><option value="vx">Vortex</option><option value="pq">Parquet</option></select>
-      </label>
-      <label><span class="sr-only">Workload</span>
-        <select name="query">
-          <optgroup label="TPC-H SF10">
-            <option value="SF10" selected>SF10 · Q1 + Q6 + Q12</option>
-            <option value="Q1">Q1 · Grouped aggregate</option>
-            <option value="Q6">Q6 · Filtered sum</option>
-            <option value="Q12">Q12 · Join</option>
-          </optgroup>
-          <optgroup label="ClickBench 10M">
-            <option value="CB-Q2">CB-Q2 · Sum, count and average</option>
-            <option value="CB-Q23">CB-Q23 · String grouping</option>
-            <option value="CB-SUM">CB-SUM · Sum</option>
-            <option value="CB-AVG">CB-AVG · Average</option>
-          </optgroup>
-        </select>
-      </label>
-      <div role="group" aria-label="Chart metric">
-        <button type="button" value="speed" aria-pressed="true">Speedup</button>
-        <button type="button" value="time" aria-pressed="false">Elapsed time</button>
-      </div>
-    </div>
-    <svg class="core-plot" role="img" aria-describedby="core-note"></svg>
-    <table>
-      <thead><tr>
-        <th scope="col"><select name="cores" aria-label="Inspect physical core count"></select></th>
-        <th scope="col">Elapsed</th><th scope="col">Speedup</th><th scope="col">vs. Baseline</th>
-      </tr></thead>
-      <tbody></tbody>
-    </table>
-    <p id="core-note" class="note">The dashed diagonal marks linear speedup. Select a core count or point to the graph to inspect timings.</p>
-  </div>
-</figure>
-<p class="note">Intel Xeon · Warm local NVMe · Median of three runs · 19 December 2026. The SF10 total sums the medians for Q1, Q6 and Q12. Runs above eight cores span two NUMA nodes.</p>
-<details>
-  <summary>How were the queries measured?</summary>
-  <p>DuckDB read a single file per table. Each reader ran the same query once to warm up and three times for measurement. Short queries are sensitive to scheduling and run order.</p>
-</details>
-<div class="links"><a download href="measurements/xeon-20261219-cores/samples.csv">Download warm samples ↓</a>
-<a href="measurements/xeon-20261219-cores/README.md">Run details →</a></div>
+<div class="v2-subsection" id="storage-latency">
+  <h3>A. Storage latency sweep (TTFB)</h3>
+  <p>End-to-end DataFusion time on TPC-H SF1 as simulated object-storage TTFB rises from local NVMe through remote WAN latency. Inspect any tick to compare first-batch latency, GET counts, and bytes read as a fraction of the dataset.</p>
+  <figure class="v2-panel" data-v2-latency aria-label="Storage latency sweep chart"></figure>
+</div>
 
-<h3 id="worker-scaling">Configured workers</h3>
-<p>We repeated the ClickBench Q2 aggregate on local files in a separate worker sweep. A reader that scales well can still finish second if its single-worker cost is high.</p>
-<p class="note" data-source="scaling"></p>
-<figure class="comparison" data-scaling>
-  <noscript><a href="results.md#clickbench-q2-worker-scaling">Scaling results</a></noscript>
-</figure>
-<div class="links"><a href="explainer/parallel.html#scale">Understanding scaling efficiency →</a></div>
+<div class="v2-subsection" id="storage-work">
+  <h3>B. Physical work accounting on simulated 30 ms object storage</h3>
+  <p>Elapsed time paired with HEADs, GETs, bytes requested, and peak in-flight concurrency from the median-time execution. Coalescing, footer reuse, and range pruning explain how wall time drops faster than raw byte counts.</p>
+  <div class="v2-block" data-v2-s3work></div>
+</div>
 
-<h2 id="probes">Point lookups</h2>
-<p>What if the caller already knows the row IDs? A separate experiment requested batches of 1,000 row IDs from six million rows. Most requests revisited a small set of blocks. Bursts of lookups in cold blocks put pressure on the cache. Compare ScanDAL with and without its S3-FIFO cache.</p>
-<p class="note" data-source="probes"></p>
-<table>
-  <thead><tr><th>Format</th><th>Median batch time</th><th>Cache hit rate</th><th>Speedup vs uncached</th></tr></thead>
-  <tbody data-probes></tbody>
-</table>
-<noscript><a href="results.md#random-probes">Point lookup timings</a></noscript>
+<div class="v2-subsection" id="storage-cold">
+  <h3>C. Cold disk vs. warm page cache (TPC-H SF10)</h3>
+  <p>Dropping the OS page cache before each timed run separates real NVMe I/O from warm-cache compute. Disk bytes come directly from <code>/proc/self/io</code> alongside warm and cold elapsed medians.</p>
+  <figure class="v2-panel" data-v2-cold aria-label="Cold disk versus warm page cache comparison"></figure>
+</div>
 
-<h2 id="merge">Merging sorted runs</h2>
-<p>When merging eight sorted inputs, how many keys should the reader fetch at once? We kept all 1,048,576 rows and varied the maximum page size per input.</p>
-<p class="note" data-source="merge"></p>
-<table>
-  <thead><tr><th>Storage</th><th>Rows per page</th><th>First batch (ms)</th><th>Total (ms)</th><th>GETs</th></tr></thead>
-  <tbody data-merge></tbody>
-</table>
-<noscript><a href="results.md#merge-with-all-rows-retained">Merge timings</a></noscript>
-<p>Each new page can depend on the last key in the previous page, so extra requests can add whole rounds of latency. The <a href="explainer/patterns.html#merge">merge walkthrough</a> shows how overlapping keys affect the work. Timings exclude copying zones passed by reference and writing the output file.</p>
+<div class="v2-subsection" id="storage-duck-s3">
+  <h3>D. DuckDB 5-way on cold simulated 30 ms S3</h3>
+  <p>Five reader paths inside DuckDB 2.0 on TPC-H SF1 over simulated 30 ms object storage, keeping catalog metadata warm while data blocks start cold so every query pays real remote fetches.</p>
+  <figure class="v2-panel" data-v2-duck-s3 aria-label="DuckDB 5-way simulated S3 comparison"></figure>
+</div>
 
-<h2 id="method">Method and sources</h2>
-<p>Each section lists its workload and storage conditions. Small timing differences can be noise.</p>
-<dl class="topics">
-  <dt>Readers</dt><dd>DataFusion 56 and DuckDB 2.0 each use their native Parquet reader and upstream Vortex v1 as baselines. The SQL comparisons use ScanDAL with optimizer rules enabled. DataFusion’s native Parquet filter pushdown is on.</dd>
-  <dt>Timing</dt><dd>Registration happens before timing. DataFusion runs through stream exhaustion and DuckDB through materialization. Local SQL variants run in a fixed order after warmup. Taxi runs rotate the first reader and discard round one.</dd>
-  <dt>Correctness</dt><dd>SQL results are checked against the native Parquet warmup, with exact decimals and tolerances for floating point. These are development workloads, outside official benchmark certification.</dd>
-  <dt>Sources</dt><dd><a href="results.md">Selected measurements and sample sources</a></dd>
-</dl>
-<div class="links"><a href="docs.html#reproduce">Reproduce the experiments →</a><a href="explainer/evidence.html">Measuring a scan engine →</a></div>
+<div class="v2-subsection" id="storage-taxi">
+  <span id="taxi" class="v2-anchor-alias" aria-hidden="true"></span>
+  <h3>E. Live cloud S3 vs. local NVMe (NYC Taxi)</h3>
+  <p>The same three Taxi queries run against a local file and its mirrored copy on public Amazon S3. Upstream DuckDB Vortex v1 does not support remote S3 reads directly in this harness, so that column shows ScanDAL’s Vortex path alone.</p>
+  <figure class="v2-panel" data-v2-taxi aria-label="Live S3 versus local NVMe Taxi comparison"></figure>
+  <p class="note" data-v2-cloud-note></p>
+  <div class="links"><a href="explainer/io.html#coalesce">How coalescing trades bytes for RTTs →</a><a href="docs.html#reproduce">Reproduce these runs →</a></div>
+</div>
+
+<h2 id="scaling">3. Scaling, layout &amp; memory</h2>
+<p>Production engines must scale smoothly with cores, stay resilient when upstream writers produce coarse row groups or ultra-wide schemas, and honor strict memory ceilings without leaking buffers.</p>
+
+<div class="v2-subsection" id="scaling-cores">
+  <h3>A. Symmetric 1–16 pinned physical core scaling</h3>
+  <p>Workers and pinned physical cores rise together across DuckDB 2.0 and DataFusion 56 on warm local NVMe. Speedup normalizes each reader against its own single-core run; switch to elapsed time to see which reader finishes first.</p>
+  <figure class="v2-panel" data-v2-cores aria-label="Pinned physical core scaling sweep"></figure>
+  <div class="links"><a download href="measurements/xeon-20261219-cores/samples.csv">Download DuckDB samples ↓</a><a href="measurements/xeon-20261219-cores/README.md">Core-pinning details →</a><a href="explainer/parallel.html#scale">Understanding scaling efficiency →</a></div>
+</div>
+
+<div class="v2-subsection" id="scaling-rg">
+  <h3>B. Coarse row-group layout resilience</h3>
+  <p>Rewriting TPC-H SF1 Parquet with coarse row groups weakens row-group-only pruning and inflates per-group scan granularity. ScanDAL’s finer zone and page scheduling keeps query time closer to baseline across both hosts.</p>
+  <figure class="v2-panel" data-v2-rg aria-label="Coarse row-group layout resilience comparison"></figure>
+</div>
+
+<div class="v2-subsection" id="scaling-wide">
+  <h3>C. Ultra-wide schema scaling (1K → 10K columns)</h3>
+  <p>Projecting five columns out of wide tables stresses footer parsing, schema resolution, and range planning on both NVMe and simulated 30 ms object storage.</p>
+  <figure class="v2-panel" data-v2-wide aria-label="Ultra-wide schema scaling comparison"></figure>
+</div>
+
+<div class="v2-subsection" id="scaling-memory">
+  <h3>D. Bounded-memory TPC-H SF10</h3>
+  <p>Running analytical scans over 60 million lineitem rows under explicit ScanDAL segment budgets and shared DataFusion <code>FairSpillPool</code> ceilings. Every run verifies zero leaked pool bytes at query completion.</p>
+  <figure class="v2-panel" data-v2-memory aria-label="Bounded-memory SF10 results"></figure>
+</div>
+
+<h2 id="primitives">4. Beyond flat scans</h2>
+<p>Flat table scans are only one slice of a scan engine. These suites isolate adaptive late materialization, sorted log search, opt-in optimizer rules, nested shredding, zero-recompression compaction, point lookups, and positional delete pushdown.</p>
+
+<div class="v2-subsection" id="primitives-selectivity">
+  <h3>A. Late materialization selectivity crossover</h3>
+  <p>Evaluating a clustered, non-min/max-prunable predicate over 20 columns with 12 wide strings reveals where eager reads cross over late materialization—and how adaptive scheduling tracks the better regime automatically.</p>
+  <figure class="v2-panel" data-v2-selectivity aria-label="Selectivity crossover sweep"></figure>
+  <div class="links"><a href="explainer/materialization.html">Late materialization chapter →</a></div>
+</div>
+
+<div class="v2-subsection" id="primitives-hippodrome">
+  <h3>B. Hippodrome — cold OTel log search</h3>
+  <p>Nine OpenTelemetry log queries grouped into counts, group-bys, and selective log fetches over sorted shards. Switch between cold simulated 30 ms S3 and local NVMe to separate remote I/O avoidance from decode cost.</p>
+  <figure class="v2-panel" data-v2-hippodrome aria-label="Hippodrome OTel log benchmark"></figure>
+</div>
+
+<div class="v2-subsection" id="primitives-pushdowns">
+  <h3>C. Opt-in engine pushdown lift</h3>
+  <p>Comparing native DataFusion Parquet, ScanDAL defaults, and ScanDAL with opt-in physical optimizer rules enabled. Rules that cut I/O dramatically on remote storage are shown honestly alongside cases where a rule regresses.</p>
+  <figure class="v2-panel" data-v2-pushdowns aria-label="Opt-in optimizer rule pushdown lift"></figure>
+</div>
+
+<div class="v2-subsection" id="primitives-nested">
+  <h3>D. Nested &amp; semi-structured scans over 30 ms S3</h3>
+  <p>Full and selective scans over nested list/struct payloads comparing ScanDAL’s Vortex adaptive and always-late paths against shredded Parquet and native <code>parquet-rs</code>.</p>
+  <figure class="v2-panel" data-v2-nested aria-label="Nested scan comparison over simulated S3"></figure>
+</div>
+
+<div class="v2-subsection" id="primitives-lsm">
+  <h3>E. LSMBench — zero-recompression compaction</h3>
+  <p>Compacting four sorted SST runs across increasing disjointness under <code>KeepAll</code> and last-writer-wins (<code>LWW</code>) policies. Disjoint zones can pass straight through without decoding or recompressing.</p>
+  <figure class="v2-panel" data-v2-lsm aria-label="LSM compaction benchmark"></figure>
+  <details>
+    <summary>Sorted merge page-size trade-off (8K vs. 65K rows per page)</summary>
+    <div class="v2-block" data-v2-merge-pages></div>
+    <p class="note">Smaller pages deliver the first batch faster because the first merge wave finishes sooner, but add sequential round trips on remote object storage. See the <a href="explainer/patterns.html#merge">merge walkthrough →</a></p>
+  </details>
+</div>
+
+<div class="v2-subsection" id="primitives-probes">
+  <h3>F. Steel-manned point lookups (RandomProbe)</h3>
+  <p>Batches of 1,000 Zipf-distributed row IDs with cold scan-pollution waves against sorted TPC-H lineitem, comparing concurrent and streaming <code>parquet-rs</code> baselines against ScanDAL uncached and with S3-FIFO + pinned caching.</p>
+  <figure class="v2-panel" data-v2-probes aria-label="RandomProbe point lookup comparison"></figure>
+</div>
+
+<div class="v2-subsection" id="primitives-iceberg">
+  <h3>G. Iceberg positional deletes</h3>
+  <p>Pushing positional delete bitmaps down into scan planning skips deleted pages and row groups before payload bytes are transferred, contrasted against native post-filtering across rising delete density.</p>
+  <figure class="v2-panel" data-v2-iceberg aria-label="Iceberg positional delete sweep"></figure>
+  <div class="links"><a href="explainer/patterns.html#deletes">How delete pushdown works →</a></div>
+</div>
+
+<h2 id="runtime">5. Multi-query runtime &amp; caching</h2>
+<p>Concurrent queries compete for memory, file footers, and decoded blocks. This pillar evaluates a shared <code>ScanRuntime</code> under seven simultaneous TPC-H queries and measures tiered <code>KvCache</code> reuse across repeated predicates and aggregates.</p>
+
+<div class="v2-subsection" id="runtime-concurrent">
+  <h3>A. Seven-query concurrent ScanRuntime</h3>
+  <p>Running seven TPC-H SF1 queries simultaneously inside a shared memory pool and segment budget. Both isolated and shared ScanDAL modes verify exact parity and zero leaked bytes at shutdown.</p>
+  <figure class="v2-panel" data-v2-runtime aria-label="Concurrent multi-query runtime benchmark"></figure>
+</div>
+
+<div class="v2-subsection" id="runtime-kvcache">
+  <h3>B. Tiered KvCache waterfall</h3>
+  <p>Cold misses, tier-1 cross-query conjunct bitmap reuse, tier-2 split and aggregate hits, and second-hit admission policy across both Parquet and Vortex.</p>
+  <figure class="v2-panel" data-v2-kvcache aria-label="Tiered KvCache waterfall comparison"></figure>
+</div>
+
+<h2 id="datasets">Datasets &amp; file footprints</h2>
+<p>Exact physical sizes for every dataset used across the five pillars, highlighting format footprint differences where both Parquet and Vortex files are published.</p>
+<div class="v2-block scroll" data-v2-datasets></div>
+
+<h2 id="method">Method &amp; provenance</h2>
+<p>Every figure on this page is generated directly from <code>window.scanBenchmarksV2</code> with zero hardcoded measurements. Small differences inside the parity band should be treated as noise.</p>
+<dl class="topics" data-v2-method></dl>
+<div class="links">
+  <a href="measurements/xeon-20261219-v2/manifest.json">v2 manifest JSON</a>
+  <a href="results.md">Archived results summary</a>
+  <a href="docs.html#reproduce">Reproduce the experiments →</a>
+  <a href="explainer/evidence.html">Measuring a scan engine →</a>
+</div>
 </main>
 <nav class="contents" aria-label="On this page"></nav>
 </div>
 <script src="explainer/shell.js"></script>
 <script src="site.js"></script>
-<script src="results.js"></script>
-<script src="core-data.js"></script>
-<script src="benchmarks.js"></script>
-<script src="core-scaling.js"></script>
+<script src="benchmarks-data.js"></script>
+<script src="benchmarks-v2.js"></script>
 </body>
 </html>

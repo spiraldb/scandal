@@ -1,0 +1,126 @@
+[
+  {
+    "id": "tpch_sf1",
+    "name": "TPC-H SF1 (8 tables)",
+    "rows": 8661245,
+    "lineitem_rows": 6001215,
+    "columns": "up to 16 (lineitem)",
+    "files": 8,
+    "parquet_bytes": 267233616,
+    "vortex_bytes": 233804492,
+    "duckdb_bytes": 171454464,
+    "notes": "ZSTD(3) + PageIndex, 122,880 rows/RG"
+  },
+  {
+    "id": "tpch_sf1_rg1m",
+    "name": "TPC-H SF1 \u00b7 Coarse 1M-RG",
+    "rows": 8661245,
+    "lineitem_rows": 6001215,
+    "columns": "up to 16 (lineitem)",
+    "files": 8,
+    "parquet_bytes": 233965457,
+    "vortex_bytes": 233804492,
+    "duckdb_bytes": null,
+    "notes": "1,000,000 rows/RG coarse Parquet layout"
+  },
+  {
+    "id": "tpch_sf10",
+    "name": "TPC-H SF10 (8 tables, 16 shards)",
+    "rows": 86601052,
+    "lineitem_rows": 59986052,
+    "columns": "up to 16 (lineitem)",
+    "files": 98,
+    "parquet_bytes": 2477365725,
+    "vortex_bytes": 2410085640,
+    "duckdb_bytes": null,
+    "notes": "ZSTD(3) + PageIndex, 122,880 rows/RG"
+  },
+  {
+    "id": "clickbench_real",
+    "name": "ClickBench Real (hits, 100 shards)",
+    "rows": 99997497,
+    "columns": "105",
+    "files": 100,
+    "parquet_bytes": 14492059715,
+    "vortex_bytes": 11469872096,
+    "duckdb_bytes": null,
+    "notes": "Official 100-file partitioned ClickBench hits dataset"
+  },
+  {
+    "id": "taxi",
+    "name": "NYC Yellow Taxi (Nov 2023)",
+    "rows": 3339715,
+    "columns": "19",
+    "files": 1,
+    "parquet_bytes": 52653711,
+    "vortex_bytes": 48083876,
+    "duckdb_bytes": null,
+    "notes": "Single file mirrored locally and on public S3"
+  },
+  {
+    "id": "hippodrome_otel",
+    "name": "Hippodrome OTel Logs (8 shards)",
+    "rows": 2097152,
+    "columns": "11",
+    "files": 8,
+    "parquet_bytes": null,
+    "vortex_bytes": null,
+    "duckdb_bytes": null,
+    "notes": "Sorted by (service_name, ts_ns), 65,536 rows/RG"
+  },
+  {
+    "id": "selectivity_sweep",
+    "name": "Selectivity Sweep (20 cols, 12 wide strings)",
+    "rows": 524288,
+    "columns": "20",
+    "files": 1,
+    "parquet_bytes": 103138229,
+    "vortex_bytes": 109085724,
+    "duckdb_bytes": null,
+    "notes": "64 RGs \u00d7 8,192 rows, non-min/max-prunable clustered key"
+  },
+  {
+    "id": "wide_10k",
+    "name": "Wide 10K Schema (K=5 projected)",
+    "rows": 10000,
+    "columns": "10,000",
+    "files": 1,
+    "parquet_bytes": 404171188,
+    "vortex_bytes": 7321604,
+    "duckdb_bytes": null,
+    "notes": "10,000 columns \u00d7 10,000 rows"
+  },
+  {
+    "id": "probes_lineitem",
+    "name": "Point Lookups (sorted lineitem_sf1)",
+    "rows": 6000000,
+    "columns": "4",
+    "files": 1,
+    "parquet_bytes": 46391111,
+    "vortex_bytes": 46058528,
+    "duckdb_bytes": null,
+    "notes": "60 RGs \u00d7 100K rows, 8,192-row pages + PageIndex"
+  },
+  {
+    "id": "iceberg_deletes",
+    "name": "Iceberg Positional Deletes (8 files)",
+    "rows": 1048576,
+    "columns": "12",
+    "files": 8,
+    "parquet_bytes": 109696479,
+    "vortex_bytes": null,
+    "duckdb_bytes": null,
+    "notes": "8 Parquet files \u00d7 4 RGs \u00d7 32,768 rows"
+  },
+  {
+    "id": "lsm_4way",
+    "name": "LSMBench 4-Way SST Runs",
+    "rows": 524288,
+    "columns": "4",
+    "files": 4,
+    "parquet_bytes": 38519960,
+    "vortex_bytes": 40889224,
+    "duckdb_bytes": null,
+    "notes": "64 zones \u00d7 8,192 rows across 4 sorted SST runs (20/50/80% disjoint)"
+  }
+]

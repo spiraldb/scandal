@@ -1,0 +1,44 @@
+=== DataFusion 56 / Vortex v1 SQL TPC-H (SF=1.0) & ClickBench (1000000 rows) Benchmark ===
+Dataset manifest ready in 0.01s under /home/ngates/git/scandal/target/bench-data
+  TPC-H (8 tables): Parquet = 223.13 MiB | Vortex = 222.97 MiB | ClickBench hits (1000000 rows): Parquet = 16.19 MiB | Vortex = 31.21 MiB
+
+=== TPC-H Suite (SF=1.0, cb_rows=1000000, backend=NVMe, partitions=8, iters=5) ===
+
+query   | engine                 |    med_ms |    min_ms |   rows | stat/dyn_pr | wake_us(m/x) | gets/peak
+---------------------------------------------------------------------------------------------------
+Q1      | df-parquet             |    135.89 |    132.03 |      4 |           - |            - |         -
+Q1      | vortex-datafusion      |    143.05 |    125.23 |      4 |           - |            - |         -
+Q1      | scandal-df-pq          |    126.24 |    123.86 |      4 |         0/0 |     393/5835 |     596/5
+Q1      | scandal-df-pq+opt      |    126.96 |    122.22 |      4 |         0/0 |     352/4861 |     607/5
+Q1      | scandal-df-vx          |    100.36 |     98.04 |      4 |         0/0 |     237/2925 |     196/6
+Q1      | scandal-df-vx+opt      |     99.18 |     94.91 |      4 |         0/0 |     294/3203 |     198/7
+Q6      | df-parquet             |     73.24 |     66.95 |      1 |           - |            - |         -
+Q6      | vortex-datafusion      |     15.23 |     14.57 |      1 |           - |            - |         -
+Q6      | scandal-df-pq          |     33.79 |     32.99 |      1 |         0/0 |     125/3629 |     346/4
+Q6      | scandal-df-pq+opt      |     33.55 |     32.49 |      1 |         0/0 |     124/2779 |     346/4
+Q6      | scandal-df-vx          |     13.08 |     12.93 |      1 |         0/0 |      66/1232 |     128/6
+Q6      | scandal-df-vx+opt      |     13.27 |     12.94 |      1 |         0/0 |      71/1271 |     127/6
+Q10     | df-parquet             |    170.55 |    160.22 |     20 |           - |            - |         -
+Q10     | vortex-datafusion      |     61.50 |     58.73 |     20 |           - |            - |         -
+Q10     | scandal-df-pq          |     95.61 |     92.70 |     20 |         0/0 |     130/4703 |     298/7
+Q10     | scandal-df-pq+opt      |     97.97 |     94.58 |     20 |         0/0 |     208/4232 |     303/5
+Q10     | scandal-df-vx          |     59.94 |     57.16 |     20 |         0/0 |     152/3145 |     206/5
+Q10     | scandal-df-vx+opt      |     59.67 |     58.32 |     20 |         0/0 |     167/4597 |     200/5
+Q13     | df-parquet             |    238.95 |    231.24 |     42 |           - |            - |         -
+Q13     | vortex-datafusion      |     58.24 |     49.87 |     42 |           - |            - |         -
+Q13     | scandal-df-pq          |     84.64 |     79.18 |     42 |         0/0 |    639/19896 |      90/5
+Q13     | scandal-df-pq+opt      |     79.93 |     78.44 |     42 |         0/0 |    844/13813 |      92/5
+Q13     | scandal-df-vx          |     58.56 |     55.15 |     42 |         0/0 |     247/3730 |     116/4
+Q13     | scandal-df-vx+opt      |     52.48 |     50.85 |     42 |         0/0 |     192/2523 |     116/4
+Q18     | df-parquet             |    140.57 |    137.55 |     57 |           - |            - |         -
+Q18     | vortex-datafusion      |    205.17 |    196.68 |     57 |           - |            - |         -
+Q18     | scandal-df-pq          |    120.21 |    112.71 |     57 |       0/285 |     202/6277 |     410/5
+Q18     | scandal-df-pq+opt      |    101.88 |     98.52 |     57 |        0/36 |     143/4261 |     324/5
+Q18     | scandal-df-vx          |     85.25 |     83.50 |     57 |       0/812 |     145/1802 |     144/7
+Q18     | scandal-df-vx+opt      |     73.90 |     70.60 |     57 |       0/134 |     143/2748 |     103/7
+Q21     | df-parquet             |    183.29 |    179.46 |    100 |           - |            - |         -
+Q21     | vortex-datafusion      |    141.30 |    133.93 |    100 |           - |            - |         -
+Q21     | scandal-df-pq          |    204.31 |    203.38 |    100 |         0/0 |     186/7838 |     562/4
+Q21     | scandal-df-pq+opt      |    153.24 |    149.91 |    100 |         0/0 |     210/7525 |     461/4
+Q21     | scandal-df-vx          |    160.11 |    155.12 |    100 |         0/0 |     177/4481 |     382/5
+Q21     | scandal-df-vx+opt      |    123.46 |    120.32 |    100 |         0/0 |     268/9366 |     302/4
