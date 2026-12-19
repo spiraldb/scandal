@@ -498,9 +498,9 @@ impl VortexZoneTable {
         let null_count = self.null_count.as_ref();
         let keep = BitBuffer::collect_bool(zones, |z| {
             proven.value(z)
-                && null_count
-                    .and_then(|c| c.known(z))
-                    .is_some_and(|nulls| nulls == 0 || nulls == self.rows[z])
+                && null_count.and_then(|c| c.known(z)).is_some_and(|nulls| {
+                    nulls == 0 || (nulls == self.rows[z] && (!strict || self.rows[z] <= 1))
+                })
         });
         BoolArray::new(
             BitBuffer::new_set(zones),
