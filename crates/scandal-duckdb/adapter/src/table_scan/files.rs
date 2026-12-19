@@ -226,6 +226,10 @@ pub(super) struct BoundFiles {
     args: Arc<[String]>,
     footer: Option<Arc<LastFooter>>,
     snapshot: Option<BoundSnapshot>,
+    /// Single-file metadata parsed during `bind` when no strong validator was
+    /// available to pin a cross-call snapshot (e.g. weak or missing HTTP ETag).
+    /// Reused only within the same query to avoid re-fetching the same footer.
+    unpinned_first: Option<(Query, Arc<dyn LazyNode>)>,
 }
 
 #[cfg(unix)]
@@ -374,9 +378,19 @@ impl BoundFiles {
         {
             Some(BoundSnapshot {
                 query,
-                metadata,
+                metadata: Arc::clone(&metadata),
                 reader,
             })
+        } else {
+            None
+        };
+        let unpinned_first = if snapshot.is_none()
+            && allow_statistics
+            && paths.len() == 1
+            && metadata.is_reusable_metadata()
+            && let Some(query) = query
+        {
+            Some((query, Arc::clone(&metadata)))
         } else {
             None
         };
@@ -392,6 +406,7 @@ impl BoundFiles {
                 args: Arc::from(args),
                 footer: registration.footer.as_ref().map(Arc::clone),
                 snapshot,
+                unpinned_first,
             },
             dtype,
             rows,
@@ -439,6 +454,13 @@ impl BoundFiles {
             }
             registered.push(io.register_object(self.objects[0].clone()));
             directory = directory.opened(Arc::clone(&file.metadata));
+            start = 1;
+        } else if let Some((bind_query, metadata)) = &self.unpinned_first
+            && query == Some(*bind_query)
+            && !self.objects.is_empty()
+        {
+            registered.push(io.register_object(self.objects[0].clone()));
+            directory = directory.opened(Arc::clone(metadata));
             start = 1;
         }
         for i in start..self.objects.len() {
