@@ -127,6 +127,19 @@ impl Planner {
     }
 
     pub(in crate::scan) fn expired(&self, idx: usize, proof: &ConjunctSatisfaction) -> bool {
+        // Advisory dynamic filters (e.g. Top-K cutoffs) are re-checked by the host.
+        // Never invalidate an already-evaluated pass on an in-flight morsel when
+        // the cutoff ticks mid-scan.
+        if matches!(proof, ConjunctSatisfaction::AllAtGen(_))
+            && self
+                .request
+                .program()
+                .conjuncts
+                .get(idx)
+                .is_some_and(crate::compile::CompiledConjunct::is_advisory)
+        {
+            return false;
+        }
         matches!(
             proof,
             ConjunctSatisfaction::AllAtGen(_) | ConjunctSatisfaction::Omitted(Some(_))

@@ -133,6 +133,10 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
     // Tighten while a child is waiting on its footer. Replaying the old proof
     // must leave the new filter in the child, even before refreshing indexes.
     cutoff.store(5, Ordering::Relaxed);
+    assert!(
+        planner.expired(0, &sat[0]),
+        "required dynamic conjunct proof must expire when dyn_gen advances"
+    );
     let fallback = FieldDemand::choose(&program, &dtype, planner.residuals(&sat));
     assert_eq!(fallback.projection, Projection::Decode);
     assert!(!fallback.columns.is_empty());
@@ -346,4 +350,46 @@ fn standalone_and_planner_capture_unnest_hints_at_different_boundaries() -> Vort
     assert_eq!(hints(&request.for_expansion(&session)), after);
     assert_eq!(hints(&standalone), before);
     Ok(())
+}
+
+#[test]
+fn advisory_dynamic_all_at_gen_does_not_expire_on_dyn_gen_bump() {
+    let dtype = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["s"]),
+            vec![DType::Utf8(Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    let cutoff = Arc::new(AtomicI64::new(0));
+    let cutoff_r = Arc::clone(&cutoff);
+    let pred = dynamic(
+        CompareOperator::Lt,
+        move || {
+            let v = cutoff_r.load(Ordering::Relaxed);
+            Scalar::from(format!("cutoff_{v}")).into_value()
+        },
+        DType::Utf8(Nullability::NonNullable),
+        true,
+        col("s"),
+    )
+    .bind(&dtype)
+    .unwrap();
+    let session = EvidenceEvaluator::default_session();
+    let request = ScanRequest::new_with_advisory_filter(
+        None,
+        Some(pred),
+        Emit::project_all(&dtype),
+        session,
+    );
+    let mut ctx = ExecutionCtx::new(session.clone());
+    let planner = Planner::new(Arc::new(request.for_execution(session)), session, &mut ctx);
+    assert!(planner.request.program().conjuncts[0].is_advisory());
+    let initial_gen = planner.proofs[0].as_ref().unwrap().dyn_gen;
+    let sat = ConjunctSatisfaction::AllAtGen(initial_gen);
+    assert!(!planner.expired(0, &sat));
+
+    // Advance dynamic generation; an already-evaluated advisory pass must NOT expire.
+    cutoff.store(1, Ordering::Relaxed);
+    assert!(!planner.expired(0, &sat));
 }

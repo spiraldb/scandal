@@ -5,7 +5,10 @@ use vortex_array::arrays::dict::{Dict, DictArraySlotsExt};
 use vortex_array::arrays::extension::{Extension, ExtensionArrayExt};
 use vortex_array::arrays::{BoolArray, ConstantArray, DictArray, ExtensionArray, StructArray};
 use vortex_array::dtype::{DType, FieldNames, FieldPath};
+use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::compare::Compare;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
@@ -17,7 +20,7 @@ use crate::compile::{
     apply_bound_rebound,
 };
 use crate::morsel::CanonicalSlots;
-use crate::plan::{ColumnSelection, FieldMask, FieldOrdinal, Plan, ReadBuffers, RowSet};
+use crate::plan::{ColumnSelection, FieldMask, FieldOrdinal, Plan, ReadBuffers, RowSet, ShareId};
 use crate::scan::planner::Selection;
 use crate::scan::planner::evaluation::DictionaryInput;
 use crate::scan::planner::fields::FieldDemand;
@@ -44,7 +47,7 @@ pub(crate) fn plan_is_rowgroup_granular(plan: &Plan) -> bool {
     }
 }
 
-fn expr_has_like(expr: &vortex_array::expr::BoundExpression) -> bool {
+fn expr_has_like(expr: &BoundExpression) -> bool {
     if expr
         .as_scalar()
         .is_some_and(|sf| matches!(sf.id().as_ref(), "vortex.like" | "vortex.ilike"))
@@ -52,6 +55,48 @@ fn expr_has_like(expr: &vortex_array::expr::BoundExpression) -> bool {
         return true;
     }
     expr.children().iter().any(expr_has_like)
+}
+
+/// Returns `true` when `expr` contains an ordered comparison (`<`, `<=`, `>`, `>=`, or
+/// `between`) over a variable-width `Utf8`/`Binary` array. Compressed dictionary encodings
+/// (e.g. FSST) typically cannot evaluate ordered comparisons in compressed space, so without
+/// memoizing canonical `values`, every chunk and dynamic cutoff update decompresses the
+/// entire dictionary again. `Eq`/`NotEq` and `Like`/`ILike` stay untouched in compressed space.
+pub(crate) fn expr_needs_canonical_dict_values(expr: &BoundExpression, dtype: &DType) -> bool {
+    if !matches!(dtype, DType::Utf8(_) | DType::Binary(_)) {
+        return false;
+    }
+    if expr.as_opt::<Compare>().is_some_and(|c| {
+        matches!(
+            c.operator(),
+            CompareOperator::Lt | CompareOperator::Lte | CompareOperator::Gt | CompareOperator::Gte
+        )
+    }) || expr
+        .as_scalar()
+        .is_some_and(|sf| sf.id().as_ref() == "vortex.between")
+    {
+        return true;
+    }
+    expr.children()
+        .iter()
+        .any(|child| expr_needs_canonical_dict_values(child, dtype))
+}
+
+fn memoize_canonical_dict_values(
+    canonical_values: &CanonicalSlots,
+    share_id: ShareId,
+    values: ArrayRef,
+    expr: &BoundExpression,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    if values.is_canonical() || !expr_needs_canonical_dict_values(expr, values.dtype()) {
+        return Ok(values);
+    }
+    canonical_values.get_or_insert_with(share_id, &values, |v| {
+        v.clone()
+            .execute::<Canonical>(exec_ctx)
+            .map(IntoArray::into_array)
+    })
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -158,6 +203,7 @@ pub(crate) fn cache_remaining_filter_cols(
 pub(crate) fn eval_conjunct_mask(
     conjunct: &CompiledConjunct,
     static_values: Option<&CanonicalSlots>,
+    canonical_values: &CanonicalSlots,
     cols: &[(FieldOrdinal, ArrayRef)],
     len: usize,
     root_dtype: &DType,
@@ -232,6 +278,13 @@ pub(crate) fn eval_conjunct_mask(
             };
             if let Some(snap_col_expr) = dyn_col_expr {
                 let eval_expr = snap_col_expr.as_ref().unwrap_or(col_expr);
+                let values = memoize_canonical_dict_values(
+                    canonical_values,
+                    ShareId(0),
+                    values,
+                    eval_expr,
+                    exec_ctx,
+                )?;
                 let eval_values = match ext_dtype {
                     Some(edt) => ExtensionArray::try_new(
                         edt.with_nullability(values.dtype().nullability()),
@@ -385,12 +438,15 @@ pub(in crate::scan) fn apply_dict_codes_filter(
             && let Some(Some(cur_gen)) = gens.get(c_idx)
             && *cur_gen != cached.dyn_gen
         {
-            eval_dict_values_mask(
-                &program.conjuncts[c_idx],
-                target_path,
-                &cached.values_arr,
+            let conj = &program.conjuncts[c_idx];
+            let values_arr = memoize_canonical_dict_values(
+                &snapshot.bindings.dictionaries.values,
+                share_id,
+                cached.values_arr.clone(),
+                &conj.eval,
                 exec_ctx,
-            )?
+            )?;
+            eval_dict_values_mask(conj, target_path, &values_arr, exec_ctx)?
         } else {
             cached.val_mask
         };
@@ -463,7 +519,12 @@ pub(in crate::scan) fn apply_dict_codes_filter(
             );
         }
         if still_needed && let Some(target_slot) = target_slot_opt {
-            let mut values_arr = cached.values_arr;
+            let mut values_arr = snapshot
+                .bindings
+                .dictionaries
+                .values
+                .get(share_id, &cached.values_arr)
+                .unwrap_or(cached.values_arr);
             if in_decode
                 && !more_filters_need_path
                 && canon_col
@@ -498,7 +559,12 @@ pub(in crate::scan) fn apply_dict_codes_filter(
             }
         }
     } else if still_needed && let Some(target_slot) = target_slot_opt {
-        let mut values_arr = cached.values_arr;
+        let mut values_arr = snapshot
+            .bindings
+            .dictionaries
+            .values
+            .get(share_id, &cached.values_arr)
+            .unwrap_or(cached.values_arr);
         if in_decode
             && !more_filters_need_path
             && canon_col
@@ -578,4 +644,98 @@ pub(crate) fn apply_residual_filters_to_decoded(
 
     *live_rows = cur_rows;
     Ok(!decoded.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use vortex_array::arrays::{ConstantArray, VarBinViewArray};
+    use vortex_array::dtype::{DType, Nullability, PType, StructFields};
+    use vortex_array::scalar::Scalar;
+    use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
+
+    use super::{expr_needs_canonical_dict_values, memoize_canonical_dict_values};
+    use crate::compile::EvidenceEvaluator;
+    use crate::morsel::CanonicalSlots;
+    use crate::plan::{ShareId, col, eq, like, lit, lt, not_eq};
+
+    #[test]
+    fn expr_needs_canonical_dict_values_only_for_ordered_utf8_binary() {
+        let utf8 = DType::Utf8(Nullability::NonNullable);
+        let bin = DType::Binary(Nullability::NonNullable);
+        let i64_dt = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let struct_dt = DType::Struct(
+            StructFields::new(["s"].into(), vec![utf8.clone()]),
+            Nullability::NonNullable,
+        );
+
+        let lt_str = lt(col("s"), lit("m")).bind(&struct_dt).unwrap();
+        let eq_str = eq(col("s"), lit("m")).bind(&struct_dt).unwrap();
+        let ne_str = not_eq(col("s"), lit("")).bind(&struct_dt).unwrap();
+        let like_str = like(col("s"), lit("%foo%")).bind(&struct_dt).unwrap();
+
+        assert!(expr_needs_canonical_dict_values(&lt_str, &utf8));
+        assert!(expr_needs_canonical_dict_values(&lt_str, &bin));
+        assert!(!expr_needs_canonical_dict_values(&lt_str, &i64_dt));
+        assert!(!expr_needs_canonical_dict_values(&eq_str, &utf8));
+        assert!(!expr_needs_canonical_dict_values(&ne_str, &utf8));
+        assert!(!expr_needs_canonical_dict_values(&like_str, &utf8));
+    }
+
+    #[test]
+    fn memoize_canonical_dict_values_reuses_single_canonical_array() {
+        let utf8 = DType::Utf8(Nullability::NonNullable);
+        let struct_dt = DType::Struct(
+            StructFields::new(["s"].into(), vec![utf8.clone()]),
+            Nullability::NonNullable,
+        );
+        let lt_a = lt(col("s"), lit("m")).bind(&struct_dt).unwrap();
+        let lt_b = lt(col("s"), lit("d")).bind(&struct_dt).unwrap();
+
+        let raw: ArrayRef = ConstantArray::new(Scalar::from("hello"), 8).into_array();
+        assert!(!raw.is_canonical());
+
+        let slots = CanonicalSlots::new();
+        let session = EvidenceEvaluator::default_session();
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let canon_calls = AtomicUsize::new(0);
+
+        let first = memoize_canonical_dict_values(&slots, ShareId(1), raw.clone(), &lt_a, &mut ctx)
+            .unwrap();
+        assert!(first.is_canonical());
+        assert_eq!(slots.len(), 1);
+        assert_eq!(
+            first
+                .clone()
+                .execute::<Canonical>(&mut ctx)
+                .unwrap()
+                .into_array()
+                .len(),
+            8
+        );
+
+        let second =
+            memoize_canonical_dict_values(&slots, ShareId(1), raw.clone(), &lt_b, &mut ctx)
+                .unwrap();
+        assert!(second.is_canonical());
+        assert_eq!(slots.len(), 1);
+        assert_eq!(first.addr(), second.addr());
+
+        // Non-ordered predicate returns the original uncanonical array untouched.
+        let ne = not_eq(col("s"), lit("")).bind(&struct_dt).unwrap();
+        let untouched =
+            memoize_canonical_dict_values(&slots, ShareId(1), raw.clone(), &ne, &mut ctx).unwrap();
+        assert!(!untouched.is_canonical());
+        assert_eq!(untouched.addr(), raw.addr());
+
+        // Verify direct `get_or_insert_with` hit count does not re-execute on second call.
+        let _ = slots
+            .get_or_insert_with(ShareId(1), &raw, |_v| -> Result<ArrayRef, ()> {
+                canon_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(VarBinViewArray::from_iter_str(["hello"; 8]).into_array())
+            })
+            .unwrap();
+        assert_eq!(canon_calls.load(Ordering::Relaxed), 0);
+    }
 }

@@ -27,15 +27,23 @@ struct Estimate {
 }
 
 impl Estimate {
+    fn reset_for_generation(&mut self, generation: u64) {
+        *self = Self {
+            generation,
+            // Per-row evaluation cost depends on the operator/column, not the dynamic
+            // literal. Preserve `work` so predicate ordering does not forget expensive
+            // dynamic terms when the cutoff tightens.
+            work: self.work,
+            ..Self::default()
+        };
+    }
+
     fn observe(&mut self, generation: u64, work: Option<f64>, pass: f64) {
         if generation < self.generation {
             return;
         }
         if generation > self.generation {
-            *self = Self {
-                generation,
-                ..Self::default()
-            };
+            self.reset_for_generation(generation);
         }
         if let Some(work) = work {
             if self.work == 0.0 || self.since_timing >= SAMPLE_INTERVAL {
@@ -126,10 +134,7 @@ impl ConjunctEwmaTable {
         if let Some(slot) = self.entries.get(idx) {
             let mut e = slot.0.lock();
             if generation > e.generation {
-                *e = Estimate {
-                    generation,
-                    ..Estimate::default()
-                };
+                e.reset_for_generation(generation);
             }
         }
     }
@@ -347,5 +352,24 @@ mod tests {
             assert!(!history.should_skip(0, 2));
             history.finish(0, 2, None, 999, 998);
         }
+    }
+
+    #[test]
+    fn advance_dyn_gen_preserves_work_estimate_for_ordering() {
+        let history = ConjunctEwmaTable::new(2);
+        // Conjunct 0 is an expensive dynamic predicate (100 ns/row), conjunct 1 is cheap (1 ns/row).
+        history.finish(0, 1, Some(100_000), 1_000, 500);
+        history.finish(1, 0, Some(1_000), 1_000, 100);
+        assert_eq!(history.ordered_conjuncts(2).as_slice(), &[1, 0]);
+
+        // Advance the dynamic predicate's generation (cutoff tightened).
+        history.advance_dyn_gen(0, 2);
+        assert_eq!(history.selectivity_ppm(0), None);
+        assert!(history.wants_sample(0));
+        // Cheap static conjunct MUST still lead because `ewma.work` was preserved.
+        assert_eq!(history.ordered_conjuncts(2).as_slice(), &[1, 0]);
+        // Same holds when a new generation arrives via `finish` without `advance_dyn_gen`.
+        history.finish(0, 3, None, 1_000, 500);
+        assert_eq!(history.ordered_conjuncts(2).as_slice(), &[1, 0]);
     }
 }

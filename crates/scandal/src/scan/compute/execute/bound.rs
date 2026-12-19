@@ -124,6 +124,7 @@ impl BoundFilterInputs {
         let full_eval_mask = eval_conjunct_mask(
             conjunct,
             static_values,
+            &snapshot.bindings.dictionaries.values,
             &eval_cols,
             morsel_len,
             execution.morsel.plan.dtype(),
@@ -372,6 +373,7 @@ impl BoundFilterInputs {
         let eval_mask = eval_conjunct_mask(
             conjunct,
             static_values,
+            &snapshot.bindings.dictionaries.values,
             &eval_cols,
             eval_len,
             execution.morsel.plan.dtype(),

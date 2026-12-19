@@ -12,7 +12,7 @@ use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::{LayoutId, LayoutRef};
 
 use scandal::format::SubtreeDemand;
-use scandal::plan::{PartitionRowIndex, PartitionSource, Plan, ZoneBounds};
+use scandal::plan::{PartitionRowIndex, PartitionSource, Plan};
 
 use crate::field_source::{SharedFieldDemands, VortexFieldSource};
 use crate::registry::{VortexLayoutLowerer, VortexLowerCx};
@@ -20,14 +20,12 @@ use crate::splits::SplitDemand;
 
 enum StructWindows {
     Chunks(Arc<[Range<u64>]>),
-    Ranked(ZoneBounds),
 }
 
 impl StructWindows {
     fn rows(&self, index: usize) -> Option<Range<u64>> {
         match self {
             Self::Chunks(windows) => windows.get(index).cloned(),
-            Self::Ranked(bounds) => bounds.zone_row_range(index),
         }
     }
 }
@@ -174,25 +172,6 @@ impl PartitionRowIndex for VortexStructSequence {
 pub struct StructLowerer;
 
 impl StructLowerer {
-    /// A dynamic ordering key exposes its native cuts lazily. Even a tied
-    /// ranking window can make progress one physical partition at a time.
-    pub(crate) fn ranked(
-        layout: &LayoutRef,
-        cx: &VortexLowerCx,
-        rows: Range<u64>,
-        bounds: ZoneBounds,
-    ) -> Arc<Plan> {
-        let indices = bounds.overlapping(rows.clone());
-        Self::sequence(
-            layout,
-            cx,
-            StructWindows::Ranked(bounds),
-            indices,
-            rows,
-            false,
-        )
-    }
-
     fn sequence(
         layout: &LayoutRef,
         cx: &VortexLowerCx,
