@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
-#include "unnest_pushdown.hpp"
+#include "rules/unnest.hpp"
 #include "multi_file_reader.hpp"
 #include "table_function.hpp"
 

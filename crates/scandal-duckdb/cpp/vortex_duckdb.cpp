@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-#include "aggregate_fn_pushdown.hpp"
-#include "unnest_pushdown.hpp"
+#include "rules/aggregate_pushdown.hpp"
+#include "rules/limit.hpp"
+#include "rules/unnest.hpp"
 #include "extension.h"
 #include "error.hpp"
 #include "spatial_overrides.hpp"

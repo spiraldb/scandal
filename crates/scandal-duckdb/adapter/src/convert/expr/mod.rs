@@ -1,26 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::fmt::Display;
-use std::fmt::Formatter;
-use std::fmt::Result;
-use std::str::FromStr;
+mod aggregate;
+mod spatial;
 
-use scandal::plan::IntegerSum;
-use scandal::plan::SumWidth;
+pub use self::aggregate::PushedAggregate;
+pub use self::aggregate::try_from_projection_aggregate;
+
+use self::spatial::try_from_spatial_function;
+
 use tracing::debug;
-use vortex::aggregate_fn::AggregateFnRef;
-use vortex::aggregate_fn::AggregateFnVTableExt;
-use vortex::aggregate_fn::EmptyOptions as AggregateEmptyOptions;
-use vortex::aggregate_fn::NumericalAggregateOpts;
-use vortex::aggregate_fn::combined::Combined;
-use vortex::aggregate_fn::combined::PairOptions;
-use vortex::aggregate_fn::fns::count::Count;
-use vortex::aggregate_fn::fns::first::First;
-use vortex::aggregate_fn::fns::max::Max;
-use vortex::aggregate_fn::fns::mean::Mean;
-use vortex::aggregate_fn::fns::min::Min;
-use vortex::aggregate_fn::fns::sum_v2::SumV2;
 use vortex::dtype::DType;
 use vortex::dtype::Nullability;
 use vortex::dtype::PType;
@@ -53,28 +42,13 @@ use vortex::functions::like::Like;
 use vortex::functions::like::LikeOptions;
 use vortex::layout::layouts::row_idx::row_idx;
 use vortex::scalar::Scalar;
-use vortex::scalar_fn::EmptyOptions as ScalarEmptyOptions;
-use vortex::scalar_fn::builtin::compare::Compare;
 use vortex::scalar_fn::builtin::literal::Literal;
 use vortex::scalar_fn::builtin::operators::CompareOperator;
-use vortex_spatial::extension::LineString;
-use vortex_spatial::extension::MultiLineString;
-use vortex_spatial::extension::MultiPoint;
-use vortex_spatial::extension::MultiPolygon;
-use vortex_spatial::extension::Point;
-use vortex_spatial::extension::Polygon;
-use vortex_spatial::extension::WellKnownBinary;
-use vortex_spatial::extension::native_geometry_scalar_from_wkb;
-use vortex_spatial::scalar_fn::contains::SpatialContains;
-use vortex_spatial::scalar_fn::distance::SpatialDistance;
-use vortex_spatial::scalar_fn::intersects::SpatialIntersects;
 
-use crate::SESSION;
 use crate::convert::compare::between_with_mode;
 use crate::convert::compare::compare;
 use crate::convert::compare::compare_mode;
 use crate::convert::dtype::FromLogicalType;
-use crate::convert::integer_mean::IntegerMean;
 use crate::convert::table_filter::FilterConjuncts;
 use crate::convert::table_filter::dynamic_filter_expr;
 use crate::cpp::DUCKDB_TYPE;
@@ -154,14 +128,6 @@ fn build_list_length(expr: Expression) -> Expression {
     )
 }
 
-/// Read an `f64` from a constant expression (the `ST_DWithin` radius); `None` for non-constants.
-fn from_bound_f64(value: &ExpressionRef) -> VortexResult<Option<f64>> {
-    match value.as_class().vortex_expect("unknown class") {
-        BoundConstant(constant) => Ok(Some(f64::try_from(&Scalar::try_from(constant.value)?)?)),
-        _ => Ok(None),
-    }
-}
-
 /// Context threaded through expression conversion.
 #[derive(Clone, Copy)]
 struct ConvertCtx<'a> {
@@ -174,130 +140,6 @@ struct ConvertCtx<'a> {
     fields: Option<&'a [DuckdbField]>,
     /// When true, substitute `field.projection_expr` for `BoundColumnRef` hits.
     use_projection_exprs: bool,
-}
-
-/// Whether `name` is a non-nullable native geometry column of the scan. The pushed spatial kernels
-/// reject nullable operands and cannot evaluate `vortex.st.wkb` columns, which also surface to
-/// DuckDB as `GEOMETRY`.
-fn is_native_spatial_column(fields: Option<&[DuckdbField]>, name: &str) -> bool {
-    fields
-        .into_iter()
-        .flatten()
-        .filter(|field| field.name == name && !field.dtype.is_nullable())
-        .any(|field| match field.dtype.as_extension_opt() {
-            Some(ext) => {
-                ext.is::<Point>()
-                    || ext.is::<LineString>()
-                    || ext.is::<MultiPoint>()
-                    || ext.is::<Polygon>()
-                    || ext.is::<MultiLineString>()
-                    || ext.is::<MultiPolygon>()
-            }
-            None => false,
-        })
-}
-
-/// Lower a spatial operand: a `GEOMETRY` literal arrives as WKB, decoded once to its native type so the
-/// pushed `SpatialDistance` stays native; a column must be native geometry. `None` skips the push.
-fn spatial_operand(value: &ExpressionRef, ctx: ConvertCtx<'_>) -> VortexResult<Option<Expression>> {
-    match value.as_class() {
-        Some(BoundConstant(constant)) => {
-            let scalar = Scalar::try_from(constant.value)?;
-            let DType::Extension(ext_dtype) = scalar.dtype() else {
-                return Ok(None);
-            };
-            let Some(wkb_metadata) = ext_dtype.metadata_opt::<WellKnownBinary>() else {
-                return Ok(None);
-            };
-            let Some(value) = scalar.value() else {
-                return Ok(None);
-            };
-            let bytes = value.as_binary().as_slice();
-            Ok(native_geometry_scalar_from_wkb(bytes, wkb_metadata.get_crs(), &SESSION)?.map(lit))
-        }
-        Some(BoundColumnRef(col_ref))
-            if is_native_spatial_column(ctx.fields, col_ref.name.as_ref()) =>
-        {
-            try_from_expression_inner(value, ctx)
-        }
-        _ => Ok(None),
-    }
-}
-
-/// Lower all geometry operands of a spatial function. Returns `None`, skipping the push, when any
-/// operand is neither a constant geometry nor a native geometry column.
-fn spatial_operands(
-    children: &[&ExpressionRef],
-    ctx: ConvertCtx<'_>,
-) -> VortexResult<Option<Vec<Expression>>> {
-    children
-        .iter()
-        .map(|child| spatial_operand(child, ctx))
-        .collect()
-}
-
-/// Lower spatial UDFs to native Vortex spatial operations so the work runs in the scan. `None` otherwise.
-fn try_from_spatial_function(
-    name: &str,
-    func: &BoundFunction,
-    ctx: ConvertCtx<'_>,
-) -> VortexResult<Option<Expression>> {
-    let children: Vec<_> = func.children().collect();
-    let expr = match name.to_ascii_lowercase().as_str() {
-        // DuckDB's spatial extension folds the radius of `ST_DWithin` into bind data; the override
-        // (cpp/spatial_overrides.cpp) keeps it visible here as `children[2]`.
-        "st_dwithin" => {
-            if children.len() != 3 {
-                return Ok(None);
-            }
-            let Some(operands) = spatial_operands(&children[..2], ctx)? else {
-                return Ok(None);
-            };
-            // A non-constant radius is left for DuckDB to evaluate.
-            let Some(distance) = from_bound_f64(children[2])? else {
-                return Ok(None);
-            };
-            let spatial_distance = SpatialDistance.new_expr(ScalarEmptyOptions, operands);
-            Compare.new_expr(
-                CompareOperator::Lte.into(),
-                [spatial_distance, lit(distance)],
-            )
-        }
-        "st_distance" => {
-            if children.len() != 2 {
-                return Ok(None);
-            }
-            let Some(operands) = spatial_operands(&children, ctx)? else {
-                return Ok(None);
-            };
-            SpatialDistance.new_expr(ScalarEmptyOptions, operands)
-        }
-        "st_intersects" => {
-            if children.len() != 2 {
-                return Ok(None);
-            }
-            let Some(operands) = spatial_operands(&children, ctx)? else {
-                return Ok(None);
-            };
-            SpatialIntersects.new_expr(ScalarEmptyOptions, operands)
-        }
-        containment @ ("st_contains" | "st_within") => {
-            if children.len() != 2 {
-                return Ok(None);
-            }
-            let Some(mut operands) = spatial_operands(&children, ctx)? else {
-                return Ok(None);
-            };
-            // `st_within(a, b)` is `st_contains(b, a)`; both lower to the contains kernel.
-            if containment == "st_within" {
-                operands.swap(0, 1);
-            }
-            SpatialContains.new_expr(ScalarEmptyOptions, operands)
-        }
-        _ => return Ok(None),
-    };
-
-    Ok(Some(expr))
 }
 
 fn try_from_bound_function(
@@ -626,88 +468,6 @@ pub fn try_from_projection_expression(
         }
         _ => None,
     })
-}
-
-/// Aggregations we have pushed down in Vortex
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PushedAggregate {
-    Min,
-    Max,
-    Sum,
-    Mean,
-    AnyValue,
-    // Valid values in column
-    Count,
-}
-
-impl Display for PushedAggregate {
-    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-        match self {
-            PushedAggregate::Min => f.write_str("min"),
-            PushedAggregate::Max => f.write_str("max"),
-            PushedAggregate::Sum => f.write_str("sum"),
-            PushedAggregate::Mean => f.write_str("mean"),
-            PushedAggregate::AnyValue => f.write_str("any_value"),
-            PushedAggregate::Count => f.write_str("count"),
-        }
-    }
-}
-
-impl FromStr for PushedAggregate {
-    type Err = VortexError;
-
-    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        Ok(match s {
-            "min" => PushedAggregate::Min,
-            "max" => PushedAggregate::Max,
-            "sum" => PushedAggregate::Sum,
-            "mean" => PushedAggregate::Mean,
-            "any_value" => PushedAggregate::AnyValue,
-            "count" => PushedAggregate::Count,
-            _ => vortex_bail!("unknown pushed aggregate: {s}"),
-        })
-    }
-}
-
-impl PushedAggregate {
-    pub fn to_vortex_fn(self, dtype: &DType) -> AggregateFnRef {
-        let opts = if dtype.is_float() {
-            NumericalAggregateOpts::include_nans()
-        } else {
-            NumericalAggregateOpts::default()
-        };
-        match self {
-            Self::Min => Min.bind(opts),
-            Self::Max => Max.bind(opts),
-            Self::Sum if dtype.is_signed_int() => IntegerSum.bind(SumWidth::Wide),
-            Self::Sum => SumV2.bind(opts),
-            Self::Mean if dtype.is_signed_int() => {
-                Combined(IntegerMean).bind(PairOptions(SumWidth::Wide, opts))
-            }
-            Self::Mean => Mean::combined().bind(PairOptions(opts, opts)),
-            Self::AnyValue => First.bind(AggregateEmptyOptions),
-            Self::Count => Count.bind(opts),
-        }
-    }
-}
-
-/// Check if this is an aggregate function we can handle in Vortex
-pub fn try_from_projection_aggregate(
-    expr: &ExpressionRef,
-) -> VortexResult<Option<PushedAggregate>> {
-    let Some(ExpressionClass::BoundAggregate(agg)) = expr.as_class() else {
-        return Ok(None);
-    };
-    Ok(Some(match agg.aggregate_function.name() {
-        "min" => PushedAggregate::Min,
-        "max" => PushedAggregate::Max,
-        "sum" | "sum_no_overflow" => PushedAggregate::Sum,
-        "avg" | "mean" => PushedAggregate::Mean,
-        // Vortex First skips nulls. DuckDB FIRST retains a leading null.
-        "any_value" => PushedAggregate::AnyValue,
-        "count" => PushedAggregate::Count,
-        _ => return Ok(None),
-    }))
 }
 
 // If you want to add support for other expressions, also change
