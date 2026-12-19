@@ -67,6 +67,9 @@ pub(crate) struct VortexZoneTable {
     /// Rows inside the zone are proven sorted ascending, by the zone map or the whole file.
     #[cfg(any(feature = "probe", feature = "merge"))]
     sorted: BitBuffer,
+    /// Rows inside the zone are proven strictly sorted ascending.
+    #[cfg(any(feature = "probe", feature = "merge"))]
+    strict_sorted: BitBuffer,
 }
 
 /// A count per zone, `valid` where known.
@@ -190,8 +193,9 @@ impl VortexZoneTable {
             Some(Counts::zeros(zones))
         };
         #[cfg(any(feature = "probe", feature = "merge"))]
-        let sorted = {
+        let (sorted, strict_sorted) = {
             let mut sorted = BitBuffer::new_unset(zones);
+            let mut strict_sorted = BitBuffer::new_unset(zones);
             for strict in [false, true] {
                 let name = IsSorted.bind(IsSortedOptions { strict }).to_string();
                 let column = match canonical_field_col(stats, &name, ctx)? {
@@ -200,9 +204,12 @@ impl VortexZoneTable {
                     None => canonical_field_col(stats, Stat::IsSorted.name(), ctx)?,
                 };
                 let proven = sorted_flags(cut(column)?, zones, ctx)?;
+                if strict {
+                    strict_sorted = &strict_sorted | &proven;
+                }
                 sorted = &sorted | &proven;
             }
-            sorted
+            (sorted, strict_sorted)
         };
         Ok(Self {
             rows,
@@ -219,6 +226,8 @@ impl VortexZoneTable {
             nan_count,
             #[cfg(any(feature = "probe", feature = "merge"))]
             sorted,
+            #[cfg(any(feature = "probe", feature = "merge"))]
+            strict_sorted,
         })
     }
 
@@ -471,19 +480,24 @@ impl VortexZoneTable {
     }
 
     /// `true` per zone proven sorted in the asked order, null elsewhere. Zone maps prove only
-    /// non-strict ascending order, and an order says nothing about where nulls sit while
-    /// `IsSorted` places them first and `IsSortedDescending` last: a zone qualifies only when none
-    /// or all of its rows are null.
+    /// ascending order (non-strict or strict), and an order says nothing about where nulls sit
+    /// while `IsSorted` places them first and `IsSortedDescending` last: a zone qualifies only
+    /// when none or all of its rows are null.
     #[cfg(any(feature = "probe", feature = "merge"))]
     fn sorted(&self, descending: bool, strict: bool) -> ArrayRef {
         let zones = self.zones();
-        if descending || strict {
+        if descending {
             return ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), zones)
                 .into_array();
         }
+        let proven = if strict {
+            &self.strict_sorted
+        } else {
+            &self.sorted
+        };
         let null_count = self.null_count.as_ref();
         let keep = BitBuffer::collect_bool(zones, |z| {
-            self.sorted.value(z)
+            proven.value(z)
                 && null_count
                     .and_then(|c| c.known(z))
                     .is_some_and(|nulls| nulls == 0 || nulls == self.rows[z])
