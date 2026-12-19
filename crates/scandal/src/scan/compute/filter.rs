@@ -12,7 +12,10 @@ use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 use vortex_mask::Mask;
 
-use crate::compile::{CompiledConjunct, DictPushdownEligibility, ScanProgram, apply_bound_rebound};
+use crate::compile::{
+    CompiledConjunct, DictPushdownCompiler, DictPushdownEligibility, IneligibleReason, ScanProgram,
+    apply_bound_rebound,
+};
 use crate::morsel::CanonicalSlots;
 use crate::plan::{ColumnSelection, FieldMask, FieldOrdinal, Plan, ReadBuffers, RowSet};
 use crate::scan::planner::Selection;
@@ -185,21 +188,50 @@ pub(crate) fn eval_conjunct_mask(
         && let Some((col_id, col_expr)) = &conjunct.single_col_expr
         && let Some((_, col_arr)) = cols.iter().find(|(id, _)| id == col_id)
     {
-        if matches!(conjunct.dict_pushdown, DictPushdownEligibility::Eligible(_)) {
-            let dict_info = if let Some(d) = col_arr.as_opt::<Dict>() {
-                Some((d.codes().clone(), d.values().clone(), None))
-            } else if let Some(ext) = col_arr.as_opt::<Extension>()
-                && let Some(d) = ext.storage_array().as_opt::<Dict>()
-            {
-                Some((
-                    d.codes().clone(),
-                    d.values().clone(),
-                    Some(ext.ext_dtype().clone()),
-                ))
-            } else {
-                None
+        let dict_info = if let Some(d) = col_arr.as_opt::<Dict>() {
+            Some((d.codes().clone(), d.values().clone(), None))
+        } else if let Some(ext) = col_arr.as_opt::<Extension>()
+            && let Some(d) = ext.storage_array().as_opt::<Dict>()
+        {
+            Some((
+                d.codes().clone(),
+                d.values().clone(),
+                Some(ext.ext_dtype().clone()),
+            ))
+        } else {
+            None
+        };
+        if let Some((codes, values, ext_dtype)) = dict_info {
+            let codes_nullable = codes.dtype().is_nullable();
+            let is_dynamic = static_values.is_none();
+            let dyn_col_expr = match &conjunct.dict_pushdown {
+                DictPushdownEligibility::Eligible(_) => Some(None),
+                DictPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict)
+                    if is_dynamic =>
+                {
+                    let snap = ScanProgram::snapshot_dynamic_expr(&conjunct.eval);
+                    let eligible = matches!(
+                        DictPushdownCompiler::check_with_nullability(&snap, codes_nullable),
+                        DictPushdownEligibility::Eligible(_)
+                    );
+                    eligible
+                        .then(|| DictPushdownCompiler::rewrite_single_column(&snap).map(|(_, e)| e))
+                        .flatten()
+                        .map(Some)
+                }
+                DictPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict)
+                    if !codes_nullable =>
+                {
+                    matches!(
+                        DictPushdownCompiler::check_with_nullability(&conjunct.eval, false),
+                        DictPushdownEligibility::Eligible(_)
+                    )
+                    .then_some(None)
+                }
+                _ => None,
             };
-            if let Some((codes, values, ext_dtype)) = dict_info {
+            if let Some(snap_col_expr) = dyn_col_expr {
+                let eval_expr = snap_col_expr.as_ref().unwrap_or(col_expr);
                 let eval_values = match ext_dtype {
                     Some(edt) => ExtensionArray::try_new(
                         edt.with_nullability(values.dtype().nullability()),
@@ -212,16 +244,19 @@ pub(crate) fn eval_conjunct_mask(
                 // Pin the actual values, since another plan for this field
                 // can have a different code ordering or reuse a ShareId.
                 // Preserve nulls for projections sharing the expression.
-                let evaluated = if let Some(slots) = static_values {
-                    slots.eval_or_insert_with(&eval_values, col_expr, |values| {
+                // Never cache dynamic expressions in `static_values`.
+                let evaluated = if snap_col_expr.is_none()
+                    && let Some(slots) = static_values
+                {
+                    slots.eval_or_insert_with(&eval_values, eval_expr, |values| {
                         #[cfg(test)]
                         RETAINED_DICT_EVALS.set(RETAINED_DICT_EVALS.get() + 1);
-                        apply_bound_rebound(values.clone(), col_expr)?
+                        apply_bound_rebound(values.clone(), eval_expr)?
                             .execute::<BoolArray>(exec_ctx)
                             .map(IntoArray::into_array)
                     })?
                 } else {
-                    apply_bound_rebound(eval_values, col_expr)?
+                    apply_bound_rebound(eval_values, eval_expr)?
                 };
                 let val_mask = evaluated
                     .execute::<BoolArray>(exec_ctx)?
@@ -230,7 +265,7 @@ pub(crate) fn eval_conjunct_mask(
                     return Ok(Mask::new_false(len));
                 }
                 if val_mask.all_true()
-                    && (!codes.dtype().is_nullable() || codes.all_valid(exec_ctx)?)
+                    && (!codes_nullable || codes.all_valid(exec_ctx)?)
                 {
                     return Ok(Mask::new_true(len));
                 }
@@ -408,7 +443,8 @@ pub(in crate::scan) fn apply_dict_codes_filter(
         Some(c_idx),
         &execution.morsel.plan,
     );
-    let still_needed = in_decode || live.filter_path(top_col, target_path);
+    let more_filters_need_path = live.filter_path(top_col, target_path);
+    let still_needed = in_decode || more_filters_need_path;
     let canon_col = program.should_canonicalize_dict_path(target_path);
     let target_slot_opt = if target_path.parts().len() <= 1 {
         Some(program.slot_for_field_ordinal(top_col))
@@ -429,6 +465,7 @@ pub(in crate::scan) fn apply_dict_codes_filter(
         if still_needed && let Some(target_slot) = target_slot_opt {
             let mut values_arr = cached.values_arr;
             if in_decode
+                && !more_filters_need_path
                 && canon_col
                 && !values_arr.is_canonical()
                 && !CanonicalSlots::should_sparse_take(surv, values_arr.len())
@@ -463,6 +500,7 @@ pub(in crate::scan) fn apply_dict_codes_filter(
     } else if still_needed && let Some(target_slot) = target_slot_opt {
         let mut values_arr = cached.values_arr;
         if in_decode
+            && !more_filters_need_path
             && canon_col
             && !values_arr.is_canonical()
             && !CanonicalSlots::should_sparse_take(codes_arr.len(), values_arr.len())

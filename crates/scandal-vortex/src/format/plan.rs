@@ -1,13 +1,16 @@
 //! Planning one scan of an opened Vortex file: prune zones with the request's conjuncts, then
 //! lower the surviving row windows independently of the fields’ statistics partitions.
 
+use std::cmp::Ordering;
+use std::ops::Range;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
-use scandal::format::{ExpandedFile, ExpansionRequest, SubtreeDemand};
+use scandal::compile::evidence::ZoneFacts;
+use scandal::format::{ExpandedFile, ExpansionRequest, SubtreeDemand, ZoneRankingHint};
 use scandal::io::ObjectId;
 use scandal::kernel::RowSet;
-use scandal::plan::{BoundFieldExt, IoContext, Plan, RowRestriction, ValueBound};
+use scandal::plan::{BoundFieldExt, IoContext, MetadataRequest, Plan, RowRestriction, ValueBound};
 use vortex_array::buffer::BufferHandle;
 use vortex_error::VortexResult;
 use vortex_file::Footer;
@@ -103,17 +106,23 @@ impl VortexLowerCx {
         let ordered_key = request.requirements().ordered.map(|o| o.column);
         let ranking_key = request.ranking_column();
         let key_rows = ordered_key.and_then(|key| maps.zone_len(key));
-        let ranking = if let Some(key) = ranking_key
+        let ranking = if let Some(hint) = request
+            .hints()
+            .zone_order
+            .filter(|_| request.ranking_column().is_some())
             && !root.dtype().is_nullable()
             && root.as_opt::<Struct>().is_some()
-            && let Ok(bound) = ValueBound::top_field(root.dtype(), key, false)
-            && bound.input.physical_field(root.dtype()) == Some(key)
-            && let Some(field) = maps.field_layout(key)
+            && let Ok(bound) = ValueBound::top_field(root.dtype(), hint.column, hint.descending)
+            && bound.input.physical_field(root.dtype()) == Some(hint.column)
+            && let Some(field) = maps.field_layout(hint.column)
             && field.row_count() == root.row_count()
             && bound.input.dtype() == field.dtype()
             && let Some(source) = VortexZoneSource::for_layout(&field, &base_cx)?
         {
-            source.prepare_stats(bound.input, io).await?
+            source
+                .prepare_stats(bound.input.clone(), io)
+                .await?
+                .map(|facts| (facts, bound, hint))
         } else {
             None
         };
@@ -139,7 +148,9 @@ impl VortexLowerCx {
                 }
                 Plan::try_from_partitions(root.dtype().clone(), children)
             };
-            if let Some(facts) = ranking {
+            if let Some((facts, bound, hint)) = ranking
+                && ranking_bounds_discriminate(&facts, &pruned.windows, &bound, hint)
+            {
                 // Bind one set of key facts above the ranked children.
                 // A tighter cutoff can reject siblings before lowering them.
                 let facts = Arc::new(facts);
@@ -228,5 +239,187 @@ impl VortexLowerCx {
             Ok(finish(concat(children)?))
         })
         .await
+    }
+}
+
+/// Returns `false` when surviving zone bounds cannot meaningfully discriminate
+/// ranking order (e.g., fewer than 2 surviving zones, all bounds equal/unknown,
+/// or the extremal bound shared by almost all surviving zones, such as `min == ""`
+/// on sparse ClickBench `SearchPhrase`).
+fn ranking_bounds_discriminate(
+    facts: &ZoneFacts,
+    windows: &[Range<u64>],
+    bound: &ValueBound,
+    hint: ZoneRankingHint,
+) -> bool {
+    let bounds = facts.bounds();
+    let mut zones = Vec::new();
+    for win in windows {
+        zones.extend(bounds.overlapping(win.clone()));
+    }
+    if zones.len() < 2 {
+        return false;
+    }
+    let req = MetadataRequest::Bound(ValueBound {
+        input: bound.input.clone(),
+        upper: hint.descending,
+    });
+    let Some(hints) = facts.zone_ranking_hints(&req, bounds, &zones) else {
+        return false;
+    };
+    let mut best: Option<&vortex_array::scalar::Scalar> = None;
+    let mut best_count: usize = 0;
+    let mut known_count: usize = 0;
+    let mut distinct_from_best = false;
+    for value in hints.iter().flatten() {
+        known_count += 1;
+        match best {
+            None => {
+                best = Some(value);
+                best_count = 1;
+            }
+            Some(cur) => {
+                let ord = value.partial_cmp(cur).unwrap_or(Ordering::Equal);
+                let cmp = if hint.descending { ord.reverse() } else { ord };
+                match cmp {
+                    Ordering::Less => {
+                        best = Some(value);
+                        best_count = 1;
+                        distinct_from_best = true;
+                    }
+                    Ordering::Equal => {
+                        best_count += 1;
+                    }
+                    Ordering::Greater => {
+                        distinct_from_best = true;
+                    }
+                }
+            }
+        }
+    }
+    if known_count < 2 || !distinct_from_best {
+        return false;
+    }
+    // If nearly all surviving zones tie at the leading bound (e.g. `min == ""`
+    // across 90%+ of zones with `WHERE col <> ''`), slicing the file into
+    // tiny ranked partitions destroys coalescing without pruning zones.
+    best_count * 4 < known_count * 3
+}
+
+#[cfg(test)]
+mod tests {
+    use scandal::compile::ZoneStats;
+    use scandal::compile::evidence::ZoneFacts;
+    use scandal::format::ZoneRankingHint;
+    use scandal::plan::{FieldOrdinal, ValueBound, ZoneBounds, col};
+    use scandal::{LowerBound, UpperBound};
+    use vortex_array::dtype::{DType, Nullability, StructFields};
+    use vortex_array::scalar::Scalar;
+
+    use super::ranking_bounds_discriminate;
+
+    fn string_facts(mins: &[&str], maxs: &[&str]) -> (ZoneFacts, ValueBound) {
+        let dtype = DType::Utf8(Nullability::NonNullable);
+        let input = col("s")
+            .bind(&DType::Struct(
+                StructFields::new(["s"].into(), vec![dtype.clone()]),
+                Nullability::NonNullable,
+            ))
+            .unwrap();
+        let zones: Vec<_> = mins
+            .iter()
+            .zip(maxs.iter())
+            .map(|(lo, hi)| {
+                Some(ZoneStats::from_directional_bounds(
+                    Some(LowerBound::Exact(Scalar::from(*lo))),
+                    Some(UpperBound::Exact(Scalar::from(*hi))),
+                    Some(0),
+                    None,
+                ))
+            })
+            .collect();
+        let bounds = ZoneBounds::Fixed {
+            rows_per_zone: 8192,
+            row_count: (mins.len() as u64) * 8192,
+        };
+        let facts = ZoneFacts::column(bounds, input.clone(), zones).unwrap();
+        let bound = ValueBound {
+            input,
+            upper: false,
+        };
+        (facts, bound)
+    }
+
+    #[test]
+    fn degenerate_string_zone_bounds_skip_ranked_lowering() {
+        let mins = vec![""; 100];
+        let maxs = vec!["zzz"; 100];
+        let (facts, bound) = string_facts(&mins, &maxs);
+        let hint = ZoneRankingHint {
+            column: FieldOrdinal(0),
+            descending: false,
+            nulls_first: false,
+        };
+        assert!(!ranking_bounds_discriminate(
+            &facts,
+            &[0..(100 * 8192)],
+            &bound,
+            hint,
+        ));
+    }
+
+    #[test]
+    fn mostly_tied_leading_string_bound_skips_ranked_lowering() {
+        let mut mins = vec![""; 95];
+        mins.extend(["a", "b", "c", "d", "e"]);
+        let maxs = vec!["zzz"; 100];
+        let (facts, bound) = string_facts(&mins, &maxs);
+        let hint = ZoneRankingHint {
+            column: FieldOrdinal(0),
+            descending: false,
+            nulls_first: false,
+        };
+        assert!(!ranking_bounds_discriminate(
+            &facts,
+            &[0..(100 * 8192)],
+            &bound,
+            hint,
+        ));
+    }
+
+    #[test]
+    fn discriminative_zone_bounds_use_ranked_lowering() {
+        let mins = ["d", "a", "c", "b"];
+        let maxs = ["z", "z", "z", "z"];
+        let (facts, bound) = string_facts(&mins, &maxs);
+        let hint = ZoneRankingHint {
+            column: FieldOrdinal(0),
+            descending: false,
+            nulls_first: false,
+        };
+        assert!(ranking_bounds_discriminate(
+            &facts,
+            &[0..(4 * 8192)],
+            &bound,
+            hint,
+        ));
+    }
+
+    #[test]
+    fn descending_best_zone_unique_uses_ranked_lowering() {
+        let mins = ["a", "a", "a"];
+        let maxs = ["b", "b", "z"];
+        let (facts, bound) = string_facts(&mins, &maxs);
+        let hint = ZoneRankingHint {
+            column: FieldOrdinal(0),
+            descending: true,
+            nulls_first: false,
+        };
+        assert!(ranking_bounds_discriminate(
+            &facts,
+            &[0..(3 * 8192)],
+            &bound,
+            hint,
+        ));
     }
 }
