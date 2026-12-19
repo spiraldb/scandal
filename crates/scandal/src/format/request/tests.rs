@@ -326,3 +326,34 @@ fn residual_demand_releases_only_the_proven_filter_input() -> VortexResult<()> {
     );
     Ok(())
 }
+
+#[test]
+fn scan_extension_is_shared_within_scan_and_isolated_across_scans() {
+    #[derive(Debug, Default)]
+    struct TestExt(AtomicU64);
+
+    let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let session = crate::compile::EvidenceEvaluator::default_session();
+    let host = ScanRequest::new(None, Emit::project_all(&dtype));
+
+    let scan_a = host.for_expansion(session);
+    let scan_a_file2 = scan_a.clone();
+    let ext_a1 = scan_a.scan_extension::<TestExt>();
+    let ext_a2 = scan_a_file2.scan_extension::<TestExt>();
+    assert!(Arc::ptr_eq(&ext_a1, &ext_a2));
+    ext_a1.0.store(7, Ordering::Release);
+    assert_eq!(ext_a2.0.load(Ordering::Acquire), 7);
+
+    // Subtree expansion clones still share the same scan extension.
+    let snapshot = OpenSnapshot::snapshot(&scan_a, &dtype);
+    let residual = snapshot
+        .residual(&scan_a.request.program.residuals(&[]), false)
+        .into_expansion_request();
+    assert!(Arc::ptr_eq(&ext_a1, &residual.scan_extension::<TestExt>()));
+
+    // A separate scan gets a completely distinct instance.
+    let scan_b = host.for_expansion(session);
+    let ext_b = scan_b.scan_extension::<TestExt>();
+    assert!(!Arc::ptr_eq(&ext_a1, &ext_b));
+    assert_eq!(ext_b.0.load(Ordering::Acquire), 0);
+}

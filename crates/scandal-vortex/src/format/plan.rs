@@ -16,7 +16,10 @@ use vortex_layout::layouts::struct_::Struct;
 use super::VortexFileNode;
 use crate::query_plan::global_next_share_id;
 use crate::stats::{FileZoneMaps, VortexFileZoneSource, VortexZoneSource};
-use crate::{DecodedZoneStatsCache, VortexLowerCx, VortexSharedState, builtin_lowerer_registry};
+use crate::{
+    DecodedSegmentCache, DecodedZoneStatsCache, VortexLowerCx, VortexSharedState,
+    builtin_lowerer_registry,
+};
 
 impl VortexFileNode {
     /// Bind this expansion to a previously registered object.
@@ -38,8 +41,10 @@ impl VortexFileNode {
         } else {
             Arc::clone(&self.zone_stats)
         };
+        let decoded_cache = request.scan_extension::<DecodedSegmentCache>();
         let state = VortexSharedState::with_shared_segments(Arc::clone(&self.resident_segments))
             .with_zone_stats_cache(stats)
+            .with_decoded_segment_cache(decoded_cache)
             .with_defer_canonical(true)
             .with_expected_workers(request.hints().expected_workers);
         VortexLowerCx::with_state(
