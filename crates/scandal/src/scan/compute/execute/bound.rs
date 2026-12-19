@@ -237,7 +237,8 @@ impl BoundFilterInputs {
                 let mut decode_cx = DecodeContext::new(
                     &snapshot.bindings.dictionaries.values,
                     &mut execution.decode_cache.col_cache,
-                );
+                )
+                .with_shared_owner(execution.morsel.subtree_context.owner_span_start.is_some());
                 let pred_expr = conjunct
                     .single_col_expr
                     .as_ref()

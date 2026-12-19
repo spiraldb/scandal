@@ -169,6 +169,18 @@ impl PartitionRun {
         Ok(Some(Self::owner_spans(morsel, bounds)?.share_resources()))
     }
 
+    /// Subdivide an oversized single-unit owner into worker-balanced windows
+    /// backed by a scoped read-reuse `IoScope` that drops with the last window.
+    pub(in crate::scan) fn adaptive_spans(
+        morsel: &Morsel,
+        windows: Vec<Range<u64>>,
+        owner_io_scope: Arc<crate::io::IoScope>,
+    ) -> VortexResult<Self> {
+        let mut run = Self::owner_spans(morsel, ZoneBounds::Ragged(windows.into()))?;
+        run.subtree_context.resources.owner_io_scope = Some(owner_io_scope);
+        Ok(run.share_resources())
+    }
+
     fn owner_spans(morsel: &Morsel, bounds: ZoneBounds) -> VortexResult<Self> {
         let source = RunSource::ZoneSpans {
             owner: Arc::clone(&morsel.plan),

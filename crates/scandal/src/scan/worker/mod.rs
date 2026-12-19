@@ -1392,6 +1392,7 @@ impl ScanWorker {
                 self.complete_metadata(result)?;
                 Ok(None)
             }
+            ComputeOutcome::ColumnReady => Ok(None),
             ComputeOutcome::Format(reply) => {
                 reply.deliver();
                 Ok(None)

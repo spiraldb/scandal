@@ -251,6 +251,33 @@ impl ScanWorker {
         if resume.revisit {
             self.project_columns(execution, resume.input, buffers)?;
         } else {
+            // Secondary fallback: when row-level concurrency is exhausted,
+            // fan out independent column decodes (including Zoned and Dict
+            // columns) so idle peers can dynamically steal columns.
+            let workers = self.registration.options.expected_workers;
+            if workers > 1
+                && !buffers.is_empty()
+                && matches!(self.planner.request.program().emit(), Emit::Project(_))
+                && !self.planner.has_any_dynamic_conjunct()
+                && !self.has_unsatisfied_conjuncts(&execution.satisfaction_by_slot)
+                && self.local_runs.is_empty()
+                && self.registration.frontier.is_exhausted()
+                && let ProjectInput::Output(columns) = &resume.input
+            {
+                let bytes = buffers.total_bytes();
+                let tasks = ReadyCompute::column_tasks(
+                    self.compute_snapshot(),
+                    execution,
+                    buffers,
+                    columns,
+                    workers,
+                )?;
+                let share = bytes.div_ceil(tasks.len());
+                for task in tasks {
+                    self.push_ready_compute(task, share);
+                }
+                return Ok(());
+            }
             let operation = match resume.input {
                 ProjectInput::Output(_) => MorselOperation::Decode,
                 ProjectInput::Parents { columns, target } => {

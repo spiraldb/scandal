@@ -6770,6 +6770,7 @@ fn expansion_permit_survives_until_last_descendant_compute_is_published() -> Vor
 }
 
 mod acquisition;
+mod adaptive;
 mod aggregate_order;
 mod boundaries;
 mod deferred;

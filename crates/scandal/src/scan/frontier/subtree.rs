@@ -81,6 +81,9 @@ pub(crate) struct SubtreeResources {
     pub(crate) expansion_permit: Option<Arc<ExpansionPermit>>,
     /// Retain a racing filter page only until its subtree is pruned or consumed.
     pub(crate) speculative: Option<Arc<(Option<crate::io::ReadBatch>, crate::io::IoScope)>>,
+    /// Shared read-reuse scope for sibling sub-windows of an adaptively split owner.
+    /// Drops automatically when the last sub-window completes or cancels.
+    pub(crate) owner_io_scope: Option<Arc<crate::io::IoScope>>,
 }
 
 impl SubtreeContext {
@@ -139,7 +142,9 @@ impl PartitionRun {
         let resources = std::mem::take(&mut self.subtree_context.resources);
         let remaining_children = self.claim_count();
         if remaining_children != 0
-            && (resources.expansion_permit.is_some() || resources.speculative.is_some())
+            && (resources.expansion_permit.is_some()
+                || resources.speculative.is_some()
+                || resources.owner_io_scope.is_some())
         {
             self.shared_resources = Some(Arc::new(Mutex::new(SharedRunResources {
                 remaining_children,

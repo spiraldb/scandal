@@ -149,20 +149,25 @@ impl VortexFlatLeaf {
     }
 
     // The row mask is a logical selection, not evidence of multiple
-    // consumers. Only physical windows and shared layouts justify reuse.
-    fn should_cache_segment(&self, rows: Option<&RowSet>) -> bool {
+    // consumers. Only physical windows, explicit shared-owner splits from
+    // Scandal (`shared_owner`), and retained layouts justify decoded-segment reuse.
+    fn should_cache_segment(&self, rows: Option<&RowSet>, shared_owner: bool) -> bool {
         self.cache_segment
             || self.row_count < self.full_row_count
             || (self.in_list_elements && rows.is_some_and(|r| r.len() < self.row_count))
+            || (shared_owner
+                && self.full_row_count > 65_536
+                && rows.is_some_and(|r| !r.is_empty() && r.len() < self.full_row_count))
     }
 
     fn decode_raw_segment(
         &self,
         rows: Option<&RowSet>,
+        shared_owner: bool,
         bufs: &ReadBuffers,
     ) -> VortexResult<ArrayRef> {
         let seg_id = self.segment_id;
-        let use_cache = self.should_cache_segment(rows);
+        let use_cache = self.should_cache_segment(rows, shared_owner);
         if use_cache
             && let Some(cached) = self.decoded_cache.get_for_object(self.object_id, *seg_id)
         {
@@ -341,7 +346,7 @@ impl LeafNode for VortexFlatLeaf {
         );
         out.push(
             IoRequest::new(target, IoIntent::Fetch(FetchPriority::Normal))
-                .with_scope_retain(self.should_cache_segment(Some(rows))),
+                .with_scope_retain(self.should_cache_segment(Some(rows), false)),
         );
     }
 
@@ -349,7 +354,7 @@ impl LeafNode for VortexFlatLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut DecodeContext<'_>,
+        cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         // A page of a large flat segment needs a page-sized selection.
         // Slice the dictionary codes or raw array in segment coordinates,
@@ -373,7 +378,7 @@ impl LeafNode for VortexFlatLeaf {
             a.slice(lo..hi)
         };
 
-        let mut array = self.decode_raw_segment(Some(rows), bufs)?;
+        let mut array = self.decode_raw_segment(Some(rows), cx.shared_owner(), bufs)?;
         // Slice codes directly so a lazy slice cannot hide an embedded dictionary.
         let storage_arr_owned: ArrayRef;
         let (ext_dtype, dict_opt) = if let Some(ext) = array.as_opt::<Extension>() {
@@ -484,7 +489,7 @@ impl VortexFlatLeaf {
         order: SortOrder,
         bufs: &ReadBuffers,
     ) -> VortexResult<RowSet> {
-        let mut raw = self.decode_raw_segment(None, bufs)?;
+        let mut raw = self.decode_raw_segment(None, false, bufs)?;
         let mut exec_ctx = self.session.create_execution_ctx();
         let window = usize::try_from(self.row_window.start)?..usize::try_from(self.row_window.end)?;
         let ordered_values = matches!(
