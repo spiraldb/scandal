@@ -3,7 +3,7 @@
 
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
-use vortex_temporal::datetime::Date;
+use vortex_temporal::datetime::{Date, Timestamp};
 
 #[derive(Clone, Copy, Debug, Default)]
 /// Resident facts about live rows. Nulls and endpoints can be known independently.
@@ -58,7 +58,9 @@ impl ColumnFacts {
     pub(crate) fn supports(dtype: &DType) -> bool {
         matches!(dtype, DType::Primitive(p,_) if p.is_int())
             || matches!(dtype, DType::Decimal(..))
-            || dtype.as_extension_opt().is_some_and(|ext| ext.is::<Date>())
+            || dtype
+                .as_extension_opt()
+                .is_some_and(|ext| ext.is::<Date>() || ext.is::<Timestamp>())
     }
 
     pub(crate) fn coordinate(dtype: &DType, value: &Scalar) -> Option<i128> {
@@ -67,7 +69,7 @@ impl ColumnFacts {
         }
         match dtype {
             DType::Primitive(p, _) if p.is_int() => integer(value),
-            DType::Extension(ext) if ext.is::<Date>() => {
+            DType::Extension(ext) if ext.is::<Date>() || ext.is::<Timestamp>() => {
                 integer(&value.as_extension_opt()?.to_storage_scalar())
             }
             DType::Decimal(..) => value.as_decimal_opt()?.decimal_value()?.cast::<i128>(),

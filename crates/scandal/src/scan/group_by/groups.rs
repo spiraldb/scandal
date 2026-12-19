@@ -4,7 +4,15 @@
 //! Materialize groups only for functions without a direct slot kernel.
 
 use super::*;
-use vortex_array::arrays::{FixedSizeListArray, ListViewArray};
+use crate::compile::ScanProgram;
+use crate::compile::dict_pushdown::DictPushdownCompiler;
+use crate::morsel::Shared;
+use crate::plan::Field;
+use vortex_array::arrays::dict::{DictArrayExt, DictArraySlotsExt};
+use vortex_array::arrays::{DictArray, FixedSizeListArray, ListViewArray};
+use vortex_array::scalar_fn::ScalarFnVTableExt;
+use vortex_array::scalar_fn::builtin::get_item::GetItem;
+use vortex_expr::traversal::{NodeExt, Transformed};
 
 /// Stable counting permutation. The output order follows the keys, and rows
 /// within each group keep input order even for order-sensitive functions.
@@ -71,13 +79,15 @@ impl Slots<'_> {
         for req in aggs {
             let input = req
                 .input()
-                .map(|expr| eval_expr_preserving_encoding(batch, expr))
+                .map(|expr| eval_expr_preserving_dict(batch, expr, ctx))
                 .transpose()?;
             let kind = FastAggKind::classify(req, &req.input_dtype());
             // Vortex groups SumV2 by contiguous valid runs, but Mean uses
             // masked lanes. Keep those distinct reduction orders for nulls.
             let masked_float = match (&kind, &input) {
-                (Some(FastAggKind::Sum(_)), Some(arr)) if arr.dtype().is_float() => {
+                (Some(FastAggKind::Sum(_)), Some(arr))
+                    if arr.dtype().is_float() && arr.dtype().is_nullable() =>
+                {
                     !arr.validity()?.execute_mask(arr.len(), ctx)?.all_true()
                 }
                 _ => false,
@@ -105,6 +115,94 @@ impl Slots<'_> {
     }
 }
 
+fn try_resolve_dict_target(
+    node: &BoundExpression,
+    batch: &ArrayRef,
+) -> Option<(ArrayRef, BoundExpression)> {
+    let (fp, leaf_expr) = DictPushdownCompiler::rewrite_single_field_path(node)?;
+    let mut cur = batch.clone();
+    for (idx_in_path, part) in fp.parts().iter().enumerate() {
+        if cur.is::<Dict>() {
+            let mut sub_expr = BoundExpression::new_root(cur.dtype().clone());
+            for rem in &fp.parts()[idx_in_path..] {
+                let Field::Name(fname) = rem else {
+                    return None;
+                };
+                sub_expr =
+                    BoundExpression::try_new(GetItem.bind(fname.clone()), [sub_expr]).ok()?;
+            }
+            let rewrapped = leaf_expr
+                .transform_down(|n| {
+                    if n.is_root() {
+                        return Ok(Transformed::yes(sub_expr.clone()));
+                    }
+                    Ok(Transformed::no(n))
+                })
+                .ok()?
+                .into_inner();
+            return Some((cur, rewrapped));
+        }
+        let Field::Name(fname) = part else {
+            return None;
+        };
+        let st = cur.as_opt::<Struct>()?;
+        if cur.dtype().is_nullable()
+            && !matches!(
+                st.struct_validity(),
+                Validity::NonNullable | Validity::AllValid
+            )
+        {
+            return None;
+        }
+        cur = st.unmasked_field_by_name(fname).ok()?.clone();
+    }
+    Some((cur, leaf_expr))
+}
+
+/// Evaluates `expr` over `batch`, pushing single-column dict-pushable scalar expressions
+/// (such as `CAST(OCTET_LENGTH(url) AS Float64)`) directly onto `DictArray::values()` so
+/// downstream slot accumulators never expand the full row array.
+fn eval_expr_preserving_dict(
+    batch: &ArrayRef,
+    expr: &BoundExpression,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    if expr.is_root() || expr.pure_field_path().is_some() {
+        return eval_expr_preserving_encoding(batch, expr);
+    }
+    if let Some((target_arr, col_expr)) = try_resolve_dict_target(expr, batch)
+        && let Some(dict) = target_arr.as_opt::<Dict>()
+        && ScanProgram::is_dict_pushable_col_expr(&col_expr, dict.codes().dtype().is_nullable())
+    {
+        // Unwrap `Shared` so negative-cost kernels (e.g. FSST `byte_length`) run directly on the
+        // uncanonical source without triggering lazy canonicalization.
+        let uncanonical_vals = Shared::unwrap_current(dict.values());
+        let applied = apply_bound_rebound(uncanonical_vals, &col_expr)?;
+        let mut eval_values = applied.execute::<Canonical>(ctx)?.into_array();
+        if expr.dtype().is_nullable()
+            && !eval_values.dtype().is_nullable()
+            && !dict.codes().dtype().is_nullable()
+        {
+            eval_values = eval_values
+                .cast(eval_values.dtype().as_nullable())?
+                .execute::<Canonical>(ctx)?
+                .into_array();
+        }
+        let mut out_dict_arr = DictArray::try_new(dict.codes().clone(), eval_values)?;
+        if dict.has_all_values_referenced() {
+            // SAFETY: evaluating a per-entry scalar expression preserves 1-to-1 value indexing.
+            out_dict_arr = unsafe { out_dict_arr.set_all_values_referenced(true) };
+        }
+        let mut out_dict = out_dict_arr.into_array();
+        if out_dict.dtype() != expr.dtype() && out_dict.dtype().eq_ignore_nullability(expr.dtype())
+        {
+            out_dict = out_dict.cast(expr.dtype().clone())?;
+        }
+        return Ok(out_dict);
+    }
+    eval_expr_preserving_encoding(batch, expr)
+}
+
 fn aggregate_lists(
     req: &AggRequest,
     groups: ArrayRef,
@@ -130,7 +228,7 @@ pub(super) fn singleton_groups(
             cols.push(ConstantArray::new(Scalar::from(1u64), n).into_array());
             continue;
         };
-        let input = eval_expr_preserving_encoding(batch, inp)?;
+        let input = eval_expr_preserving_dict(batch, inp, ctx)?;
         let col = match FastAggKind::classify(req, input.dtype()) {
             Some(kind @ (FastAggKind::CountExpr | FastAggKind::NullCount)) => {
                 let valid = input.validity()?.execute_mask(n, ctx)?;
@@ -286,6 +384,284 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn eval_expr_preserving_dict_byte_length_does_not_canonicalize_shared_values()
+    -> VortexResult<()> {
+        use crate::morsel::SharedArrayExt;
+        use vortex_array::arrays::ConstantArray;
+        use vortex_array::dtype::Nullability;
+        use vortex_array::scalar::Scalar;
+        use vortex_array::scalar_fn::builtin::cast::Cast;
+        use vortex_expr::get_item;
+        use vortex_functions::byte_length::ByteLength;
+        use vortex_session::VortexSession;
+
+        let mut ctx = ExecutionCtx::new(VortexSession::empty());
+        let raw_urls = ConstantArray::new(Scalar::from("https://example.com"), 4).into_array();
+        assert!(!raw_urls.is_canonical());
+        let shared_urls = Shared::wrap(raw_urls);
+        assert!(shared_urls.is::<Shared>());
+
+        let codes = PrimitiveArray::from_iter([0u8, 1, 2, 3, 0, 1, 2, 3]).into_array();
+        let url_dict = DictArray::try_new(codes, shared_urls.clone())?.into_array();
+        let batch = StructArray::try_new(
+            FieldNames::from(["url"]),
+            vec![url_dict],
+            8,
+            Validity::NonNullable,
+        )?
+        .into_array();
+
+        let url_expr = get_item("url", root()).bind(batch.dtype())?;
+        let bl_expr = BoundExpression::try_new(
+            ByteLength.bind(vortex_array::scalar_fn::EmptyOptions),
+            [url_expr],
+        )?;
+        let f64_nn = DType::Primitive(PType::F64, Nullability::NonNullable);
+        let cast_expr = BoundExpression::try_new(
+            Cast.bind(f64_nn.with_nullability(bl_expr.dtype().nullability())),
+            [bl_expr],
+        )?;
+
+        let pushed = eval_expr_preserving_dict(&batch, &cast_expr, &mut ctx)?;
+        assert!(pushed.is::<Dict>());
+        let shared_view = shared_urls.as_opt::<Shared>().unwrap();
+        assert!(
+            shared_view.cached_canonical().is_none(),
+            "byte_length in group_by must not trigger Shared canonicalization"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dict_pushed_byte_length_matches_oracle_without_expanding_values() -> VortexResult<()> {
+        use vortex_array::aggregate_fn::fns::mean::Mean;
+        use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
+        use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
+        use vortex_array::arrays::VarBinViewArray;
+        use vortex_array::dtype::Nullability;
+        use vortex_array::scalar_fn::builtin::cast::Cast;
+        use vortex_expr::get_item;
+        use vortex_functions::byte_length::ByteLength;
+        use vortex_session::VortexSession;
+
+        let mut ctx = ExecutionCtx::new(VortexSession::empty());
+        let f64_nn = DType::Primitive(PType::F64, Nullability::NonNullable);
+        let skip = NumericalAggregateOpts { skip_nans: true };
+
+        for nullable_codes in [false, true] {
+            let unique_urls = VarBinViewArray::from_iter_str([
+                "",
+                "https://example.com",
+                "https://google.com/search?q=vortex",
+                "a",
+            ])
+            .into_array();
+            let codes_vec: Vec<Option<u16>> = (0..64)
+                .map(|i| {
+                    if nullable_codes && i % 11 == 0 {
+                        None
+                    } else {
+                        Some((i % 4) as u16)
+                    }
+                })
+                .collect();
+            let codes = if nullable_codes {
+                PrimitiveArray::from_option_iter(codes_vec).into_array()
+            } else {
+                PrimitiveArray::from_iter(codes_vec.into_iter().flatten()).into_array()
+            };
+            let url_dict = DictArray::try_new(codes, unique_urls)?.into_array();
+            let batch = StructArray::try_new(
+                FieldNames::from(["url"]),
+                vec![url_dict],
+                64,
+                Validity::NonNullable,
+            )?
+            .into_array();
+
+            let url_expr = get_item("url", root()).bind(batch.dtype())?;
+            let bl_expr = BoundExpression::try_new(
+                ByteLength.bind(vortex_array::scalar_fn::EmptyOptions),
+                [url_expr],
+            )?;
+            let cast_expr = BoundExpression::try_new(
+                Cast.bind(f64_nn.with_nullability(bl_expr.dtype().nullability())),
+                [bl_expr],
+            )?;
+
+            // Verify pushdown preserves DictArray encoding without expanding rows.
+            let pushed = eval_expr_preserving_dict(&batch, &cast_expr, &mut ctx)?;
+            assert!(
+                pushed.is::<Dict>(),
+                "expected DictArray after pushdown, got {}",
+                pushed.encoding_id()
+            );
+            let pushed_dict = pushed.as_opt::<Dict>().unwrap();
+            assert_eq!(pushed_dict.values().len(), 4);
+
+            // Verify group-by SumV2 & Mean match the expanded oracle exactly.
+            let rows: Vec<u32> = (0..64).map(|i| (i % 3) as u32).collect();
+            let mut counts = [0u64; 3];
+            for &r in &rows {
+                counts[r as usize] += 1;
+            }
+            let slots = Slots {
+                rows: &rows,
+                counts: &counts,
+                active: &[0, 1, 2],
+            };
+            let keys = PrimitiveArray::from_iter([0u32, 1, 2]).into_array();
+            let reqs = [
+                AggRequest::expr(cast_expr.clone(), SumV2.bind(skip)),
+                AggRequest::expr(
+                    cast_expr.clone(),
+                    Mean::combined().bind(PairOptions(skip, skip)),
+                ),
+            ];
+            let actual = slots
+                .aggregate(&batch, vec![keys], &reqs, &mut ctx)?
+                .execute::<StructArray>(&mut ctx)?;
+            let expanded_input = apply_bound_rebound(batch, &cast_expr)?
+                .execute::<Canonical>(&mut ctx)?
+                .into_array();
+            let groups = GroupLists::new(&slots).gather(expanded_input, &mut ctx)?;
+            for (i, req) in reqs.iter().enumerate() {
+                let expected = aggregate_lists(req, groups.clone(), &mut ctx)?;
+                for g in 0..3 {
+                    assert_eq!(
+                        actual.unmasked_field(i + 1).execute_scalar(g, &mut ctx)?,
+                        expected.execute_scalar(g, &mut ctx)?,
+                        "nullable_codes={nullable_codes}, agg={i}, group={g}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sum_dict_supports_signed_codes_and_singleton_groups_preserves_dict() -> VortexResult<()> {
+        use vortex_array::dtype::Nullability;
+        use vortex_array::scalar_fn::ScalarFnVTableExt;
+        use vortex_array::scalar_fn::builtin::cast::Cast;
+        use vortex_expr::get_item;
+        use vortex_functions::byte_length::ByteLength;
+
+        let mut ctx = ExecutionCtx::new(VortexSession::empty());
+        let skip = NumericalAggregateOpts { skip_nans: true };
+        let f64_nn = DType::Primitive(PType::F64, Nullability::NonNullable);
+        let vals_i64 = PrimitiveArray::from_iter([10i64, -3, 25, 0]).into_array();
+        let vals_f64 = PrimitiveArray::from_iter([1.5f64, 2.5, -0.5, 4.0]).into_array();
+        let unique_urls = VarBinViewArray::from_iter_str(["a", "bb", "ccc", "dddd"]).into_array();
+
+        let rows: Vec<u32> = (0..16).map(|i| (i % 3) as u32).collect();
+        let mut counts = [0u64; 3];
+        for &r in &rows {
+            counts[r as usize] += 1;
+        }
+        let slots = Slots {
+            rows: &rows,
+            counts: &counts,
+            active: &[0, 1, 2],
+        };
+        let keys = PrimitiveArray::from_iter([0u32, 1, 2]).into_array();
+
+        // Test both i16 and i32 signed codes (including null rows).
+        for use_i32 in [false, true] {
+            let codes_nullable = if use_i32 {
+                PrimitiveArray::from_option_iter((0..16i32).map(|i| (i % 5 != 0).then_some(i % 4)))
+                    .into_array()
+            } else {
+                PrimitiveArray::from_option_iter((0..16i16).map(|i| (i % 5 != 0).then_some(i % 4)))
+                    .into_array()
+            };
+            let codes_nn = if use_i32 {
+                PrimitiveArray::from_iter((0..16i32).map(|i| i % 4)).into_array()
+            } else {
+                PrimitiveArray::from_iter((0..16i16).map(|i| i % 4)).into_array()
+            };
+
+            let dict_i64 =
+                DictArray::try_new(codes_nullable.clone(), vals_i64.clone())?.into_array();
+            let dict_f64 = DictArray::try_new(codes_nn, vals_f64.clone())?.into_array();
+            let dict_url = DictArray::try_new(codes_nullable, unique_urls.clone())?.into_array();
+
+            let batch = StructArray::try_new(
+                FieldNames::from(["vi", "vf", "url"]),
+                vec![dict_i64, dict_f64, dict_url],
+                16,
+                Validity::NonNullable,
+            )?
+            .into_array();
+
+            let vi_expr = get_item("vi", root()).bind(batch.dtype())?;
+            let vf_expr = get_item("vf", root()).bind(batch.dtype())?;
+            let url_expr = get_item("url", root()).bind(batch.dtype())?;
+            let bl_expr = BoundExpression::try_new(
+                ByteLength.bind(vortex_array::scalar_fn::EmptyOptions),
+                [url_expr],
+            )?;
+            let cast_expr = BoundExpression::try_new(
+                Cast.bind(f64_nn.with_nullability(bl_expr.dtype().nullability())),
+                [bl_expr],
+            )?;
+
+            let reqs = [
+                AggRequest::expr(vi_expr.clone(), SumV2.bind(skip)),
+                AggRequest::expr(vf_expr.clone(), SumV2.bind(skip)),
+                AggRequest::expr(
+                    vf_expr.clone(),
+                    Mean::combined().bind(PairOptions(skip, skip)),
+                ),
+                AggRequest::expr(cast_expr.clone(), SumV2.bind(skip)),
+            ];
+            let actual = slots
+                .aggregate(&batch, vec![keys.clone()], &reqs, &mut ctx)?
+                .execute::<StructArray>(&mut ctx)?;
+            for (i, req) in reqs.iter().enumerate() {
+                let expanded_input = apply_bound_rebound(batch.clone(), req.input().unwrap())?
+                    .execute::<Canonical>(&mut ctx)?
+                    .into_array();
+                let groups = GroupLists::new(&slots).gather(expanded_input, &mut ctx)?;
+                let expected = aggregate_lists(req, groups, &mut ctx)?;
+                for g in 0..3 {
+                    assert_eq!(
+                        actual.unmasked_field(i + 1).execute_scalar(g, &mut ctx)?,
+                        expected.execute_scalar(g, &mut ctx)?,
+                        "use_i32={use_i32}, agg={i}, group={g}"
+                    );
+                }
+            }
+
+            // Exercise `singleton_groups` with a dict-pushable expression.
+            let sum_req = AggRequest::expr(cast_expr.clone(), SumV2.bind(skip));
+            let row_keys = PrimitiveArray::from_iter(0u32..16).into_array();
+            let singleton = singleton_groups(
+                &batch,
+                vec![row_keys],
+                std::slice::from_ref(&sum_req),
+                &mut ctx,
+            )?
+            .execute::<StructArray>(&mut ctx)?;
+            let expected_url = apply_bound_rebound(batch, &cast_expr)?
+                .execute::<Canonical>(&mut ctx)?
+                .into_array();
+            let expected_groups =
+                FixedSizeListArray::try_new(expected_url, 1, Validity::NonNullable, 16)?;
+            let expected_partials =
+                aggregate_lists(&sum_req, expected_groups.into_array(), &mut ctx)?;
+            for row in 0..16 {
+                assert_eq!(
+                    singleton.unmasked_field(1).execute_scalar(row, &mut ctx)?,
+                    expected_partials.execute_scalar(row, &mut ctx)?,
+                    "singleton_groups mismatch use_i32={use_i32}, row={row}"
+                );
             }
         }
         Ok(())

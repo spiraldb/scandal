@@ -400,6 +400,7 @@ impl EvidenceEvaluator {
             stats.register_rewrite(Ieee754FloatFalsifyRule);
             stats.register_rewrite(LikePrefixSatisfyRule);
             membership::register(session);
+            crate::morsel::Shared::register_kernels(session);
         });
     }
 

@@ -1,23 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! The first file supplies the table schema. Reuse its parsed metadata in
-//! the binding query, but never let PREPARE freeze an unversioned path.
+//! The first file supplies the table schema. Reuse parsed metadata across
+//! binds and multi-file scans on the same connection when the object's
+//! validator matches, while never letting PREPARE freeze an unversioned path.
 
-use std::collections::VecDeque;
-use std::sync::Arc;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
+use vortex_utils::aliases::hash_map::HashMap;
 
 use parking_lot::Mutex;
 use scandal::ScanSessionExt;
-use scandal::format::{Directory, FileFormat};
-use scandal::io::{IoScheduler, ObjectRevision, ObjectSpec};
+use scandal::format::{Directory, FileFormat, FooterLayout};
+use scandal::io::{IoScheduler, ObjectId, ObjectRevision, ObjectSpec};
 use scandal::plan::{IoContext, LazyNode};
 use vortex::dtype::DType;
 use vortex::error::{VortexResult, vortex_err};
 
+use crate::ObjectReader;
+
 use crate::cpp;
-use crate::native_io::{DuckDbFileSystem, DuckDbIo, LocalFileIdentity};
+use crate::native_io::{DuckDbFileSystem, DuckDbIo, LocalFileIdentity, RegisteredObject};
 use crate::scan_v3::{default_io_limits, is_remote_path};
 use crate::table_function::Cardinality;
 use crate::{PlanBinding, TableScan};
@@ -42,12 +48,30 @@ impl Query {
     }
 }
 
-/// Bounded LRU of versioned single-file footers per registration (covers multi-table
-/// workloads such as TPC-H without unbounded growth).
-const MAX_CACHED_FOOTERS: usize = 16;
+/// Bounded LRU of versioned footers per registration (covers multi-file datasets
+/// like ClickBench's 100 partitions plus multiple tables without unbounded growth).
+const MAX_CACHED_FOOTERS: usize = 1024;
 
 #[derive(Default)]
-pub(crate) struct LastFooter(Mutex<VecDeque<Arc<Footer>>>);
+pub(crate) struct LastFooter(Mutex<FooterCacheState>);
+
+#[derive(Default)]
+struct FooterCacheState {
+    entries: HashMap<FooterLookupKey, CachedFooter>,
+    clock: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct FooterLookupKey {
+    connection: u64,
+    path: String,
+    args: Vec<String>,
+}
+
+struct CachedFooter {
+    footer: Arc<Footer>,
+    last_used: u64,
+}
 
 #[derive(Clone, PartialEq, Eq)]
 enum FooterVersion {
@@ -74,39 +98,118 @@ fn cacheable_local_version(identity: LocalFileIdentity) -> Option<FooterVersion>
 
 struct Footer {
     metadata: Arc<dyn LazyNode>,
-    key: FooterKey,
-}
-
-struct FooterKey {
-    connection: u64,
-    path: String,
-    args: Vec<String>,
     version: FooterVersion,
 }
 
 impl LastFooter {
     fn candidate(&self, connection: u64, path: &str, args: &[String]) -> Option<Arc<Footer>> {
-        let mut entries = self.0.lock();
-        let pos = entries.iter().position(|f| {
-            f.key.connection == connection && f.key.path == path && f.key.args == args
+        let mut state = self.0.lock();
+        state.clock = state.clock.wrapping_add(1);
+        let tick = state.clock;
+        let entry = state.entries.get_mut(&FooterLookupKey {
+            connection,
+            path: path.to_owned(),
+            args: args.to_vec(),
         })?;
-        let footer = entries.remove(pos)?;
-        entries.push_front(Arc::clone(&footer));
-        Some(footer)
+        entry.last_used = tick;
+        Some(Arc::clone(&entry.footer))
     }
 
-    fn insert(&self, opened: Arc<Footer>) {
+    fn insert(&self, key: FooterLookupKey, footer: Arc<Footer>) {
         let evicted = {
-            let mut entries = self.0.lock();
-            entries.retain(|f| {
-                !(f.key.connection == opened.key.connection
-                    && f.key.path == opened.key.path
-                    && f.key.args == opened.key.args)
-            });
-            entries.push_front(opened);
-            (entries.len() > MAX_CACHED_FOOTERS).then(|| entries.pop_back())
+            let mut state = self.0.lock();
+            state.clock = state.clock.wrapping_add(1);
+            let tick = state.clock;
+            state.entries.insert(
+                key,
+                CachedFooter {
+                    footer,
+                    last_used: tick,
+                },
+            );
+            if state.entries.len() > MAX_CACHED_FOOTERS {
+                state
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_used)
+                    .map(|(k, _)| k.clone())
+                    .and_then(|oldest| state.entries.remove(&oldest))
+            } else {
+                None
+            }
         };
         drop(evicted);
+    }
+}
+
+struct CachingFileFormat {
+    inner: Arc<dyn FileFormat>,
+    cache: Arc<LastFooter>,
+    filesystem: Weak<DuckDbFileSystem>,
+    connection: u64,
+    path: String,
+    args: Arc<[String]>,
+    object_id: ObjectId,
+    is_remote: bool,
+}
+
+impl fmt::Debug for CachingFileFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CachingFileFormat")
+            .field("inner", &self.inner)
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+impl FileFormat for CachingFileFormat {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn extension(&self) -> &'static str {
+        self.inner.extension()
+    }
+
+    fn footer_layout(&self) -> Option<FooterLayout> {
+        self.inner.footer_layout()
+    }
+
+    fn open<'a>(
+        &'a self,
+        object: &'a ObjectSpec,
+        io: &'a mut IoContext<'_>,
+    ) -> Pin<Box<dyn Future<Output = VortexResult<Arc<dyn LazyNode>>> + Send + 'a>> {
+        Box::pin(async move {
+            let metadata = self.inner.open(object, io).await?;
+            if metadata.is_reusable_metadata()
+                && let Some(filesystem) = self.filesystem.upgrade()
+            {
+                let version = if self.is_remote {
+                    filesystem
+                        .footer_version(self.object_id, None)?
+                        .map(|(rev, len)| FooterVersion::Remote(rev, len))
+                } else {
+                    filesystem
+                        .local_footer_identity(self.object_id, None)?
+                        .and_then(cacheable_local_version)
+                };
+                if let Some(version) = version {
+                    self.cache.insert(
+                        FooterLookupKey {
+                            connection: self.connection,
+                            path: self.path.clone(),
+                            args: self.args.to_vec(),
+                        },
+                        Arc::new(Footer {
+                            metadata: Arc::clone(&metadata),
+                            version,
+                        }),
+                    );
+                }
+            }
+            Ok(metadata)
+        })
     }
 }
 
@@ -119,7 +222,68 @@ struct BoundSnapshot {
 pub(super) struct BoundFiles {
     format: Arc<dyn FileFormat>,
     objects: Vec<ObjectSpec>,
+    paths: Vec<String>,
+    args: Arc<[String]>,
+    footer: Option<Arc<LastFooter>>,
     snapshot: Option<BoundSnapshot>,
+    /// Single-file metadata parsed during `bind` when no strong validator was
+    /// available to pin a cross-call snapshot (e.g. weak or missing HTTP ETag).
+    /// Reused only within the same query to avoid re-fetching the same footer.
+    unpinned_first: Option<(Query, Arc<dyn LazyNode>)>,
+}
+
+#[cfg(unix)]
+fn stat_local_footer_identity(path: &str) -> Option<LocalFileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    if path.contains("://") {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_us = meta.mtime().checked_mul(1_000_000)?;
+    Some(LocalFileIdentity {
+        len: meta.len(),
+        mtime_us,
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
+}
+
+#[cfg(not(unix))]
+fn stat_local_footer_identity(_path: &str) -> Option<LocalFileIdentity> {
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_footer(
+    cache: &LastFooter,
+    filesystem: &DuckDbFileSystem,
+    object_id: ObjectId,
+    connection: u64,
+    path: &str,
+    args: &[String],
+    is_remote: bool,
+    pin_local: bool,
+) -> VortexResult<Option<Arc<dyn LazyNode>>> {
+    let Some(footer) = cache.candidate(connection, path, args) else {
+        return Ok(None);
+    };
+    let current = if is_remote {
+        filesystem
+            .footer_version(object_id, Some(path))?
+            .map(|(rev, len)| FooterVersion::Remote(rev, len))
+    } else if !pin_local
+        && filesystem.can_stat_local(path)
+        && let Some(identity) = stat_local_footer_identity(path)
+    {
+        // Multi-file scans validate cached footers via stat() so metadata-only
+        // queries (e.g. COUNT(*), MIN/MAX) avoid opening and closing every file.
+        cacheable_local_version(identity)
+    } else {
+        filesystem
+            .local_footer_identity(object_id, Some(path))?
+            .and_then(cacheable_local_version)
+    };
+    Ok((current.as_ref() == Some(&footer.version)).then(|| Arc::clone(&footer.metadata)))
 }
 
 impl BoundFiles {
@@ -148,26 +312,23 @@ impl BoundFiles {
         let first = objects
             .first()
             .ok_or_else(|| vortex_err!("a file scan needs at least one file"))?;
+        let first_path = &paths[0];
         let lease = io.register_object(first.clone());
         let query = Query::current(context);
         let first_is_remote = is_remote_path(&first.identity.location);
         let reuse = registration.footer.as_ref().zip(query);
-        // A format factory can depend on the entire path list. Revalidate
-        // only single-file hits and keep subsequent directory members lazy.
-        let hit = if let Some((cache, query)) = reuse
-            && let [path] = paths
-            && let Some(footer) = cache.candidate(query.connection, path, args)
-        {
-            let current = if first_is_remote {
-                filesystem
-                    .footer_version(lease.id(), Some(path))?
-                    .map(|(rev, len)| FooterVersion::Remote(rev, len))
-            } else {
-                filesystem
-                    .local_footer_identity(lease.id(), Some(path))?
-                    .and_then(cacheable_local_version)
-            };
-            (current.as_ref() == Some(&footer.key.version)).then(|| Arc::clone(&footer.metadata))
+        let pin_local = allow_statistics && paths.len() == 1;
+        let hit = if let Some((cache, query)) = reuse {
+            validate_footer(
+                cache,
+                &filesystem,
+                lease.id(),
+                query.connection,
+                first_path,
+                args,
+                first_is_remote,
+                pin_local,
+            )?
         } else {
             None
         };
@@ -179,7 +340,6 @@ impl BoundFiles {
             let mut cx = IoContext::new(&scope, &mut session);
             let metadata = io.block_on(format.open(first, &mut cx))?;
             if let Some((cache, query)) = reuse
-                && let [path] = paths
                 && metadata.is_reusable_metadata()
             {
                 let version = if first_is_remote {
@@ -192,15 +352,17 @@ impl BoundFiles {
                         .and_then(cacheable_local_version)
                 };
                 if let Some(version) = version {
-                    cache.insert(Arc::new(Footer {
-                        metadata: Arc::clone(&metadata),
-                        key: FooterKey {
+                    cache.insert(
+                        FooterLookupKey {
                             connection: query.connection,
-                            path: path.clone(),
+                            path: first_path.clone(),
                             args: args.to_vec(),
-                            version,
                         },
-                    }));
+                        Arc::new(Footer {
+                            metadata: Arc::clone(&metadata),
+                            version,
+                        }),
+                    );
                 }
             }
             metadata
@@ -219,9 +381,19 @@ impl BoundFiles {
         {
             Some(BoundSnapshot {
                 query,
-                metadata,
+                metadata: Arc::clone(&metadata),
                 reader,
             })
+        } else {
+            None
+        };
+        let unpinned_first = if snapshot.is_none()
+            && allow_statistics
+            && paths.len() == 1
+            && metadata.is_reusable_metadata()
+            && let Some(query) = query
+        {
+            Some((query, Arc::clone(&metadata)))
         } else {
             None
         };
@@ -233,7 +405,11 @@ impl BoundFiles {
             Self {
                 format,
                 objects,
+                paths: paths.to_vec(),
+                args: Arc::from(args),
+                footer: registration.footer.as_ref().map(Arc::clone),
                 snapshot,
+                unpinned_first,
             },
             dtype,
             rows,
@@ -244,34 +420,93 @@ impl BoundFiles {
         self.snapshot.as_ref().map(|file| file.metadata.as_ref())
     }
 
+    /// Returns the pinned execution reader for single-file snapshots, validating
+    /// that the binding belongs to the currently executing query.
+    pub(super) fn snapshot_reader(
+        &self,
+        context: cpp::duckdb_client_context,
+    ) -> VortexResult<Option<Arc<dyn ObjectReader>>> {
+        let Some(file) = &self.snapshot else {
+            return Ok(None);
+        };
+        // Reopening could invalidate decisions already made by DuckDB.
+        if Some(file.query) != Query::current(context) {
+            return Err(vortex_err!("file statistics require a fresh query binding"));
+        }
+        // SAFETY: the table execution owns the reader and completes all
+        // requests before the query's client context can be released.
+        Ok(Some(unsafe { file.reader.for_execution(context) }))
+    }
+
     pub(super) fn plan(
         &self,
         context: cpp::duckdb_client_context,
         dtype: DType,
         estimate: u64,
-    ) -> VortexResult<PlanBinding> {
+        io: &DuckDbIo,
+        filesystem: Option<&Arc<DuckDbFileSystem>>,
+    ) -> VortexResult<(PlanBinding, Vec<RegisteredObject>)> {
         let mut directory = Directory::new(dtype).with_unopened_rows(estimate);
-        let mut remaining = self.objects.as_slice();
+        let query = Query::current(context);
+        let mut registered = Vec::with_capacity(self.objects.len());
+        let mut start = 0usize;
         if let Some(file) = &self.snapshot {
             // Reopening could invalidate decisions already made by DuckDB.
-            if Some(file.query) != Query::current(context) {
+            if query != Some(file.query) {
                 return Err(vortex_err!("file statistics require a fresh query binding"));
             }
+            registered.push(io.register_object(self.objects[0].clone()));
             directory = directory.opened(Arc::clone(&file.metadata));
-            remaining = &remaining[1..];
+            start = 1;
+        } else if let Some((bind_query, metadata)) = &self.unpinned_first
+            && query == Some(*bind_query)
+            && !self.objects.is_empty()
+        {
+            registered.push(io.register_object(self.objects[0].clone()));
+            directory = directory.opened(Arc::clone(metadata));
+            start = 1;
         }
-        for spec in remaining {
-            directory = directory.unopened(spec.clone(), Arc::clone(&self.format));
+        for i in start..self.objects.len() {
+            let spec = &self.objects[i];
+            let path = &self.paths[i];
+            let lease = io.register_object(spec.clone());
+            let object_id = lease.id();
+            registered.push(lease);
+
+            if let (Some(cache), Some(query), Some(fs)) = (&self.footer, query, filesystem) {
+                let is_remote = is_remote_path(&spec.identity.location);
+                if let Some(hit) = validate_footer(
+                    cache,
+                    fs,
+                    object_id,
+                    query.connection,
+                    path,
+                    &self.args,
+                    is_remote,
+                    false,
+                )? {
+                    directory = directory.opened(hit);
+                    continue;
+                }
+                let format: Arc<dyn FileFormat> = Arc::new(CachingFileFormat {
+                    inner: Arc::clone(&self.format),
+                    cache: Arc::clone(cache),
+                    filesystem: Arc::downgrade(fs),
+                    connection: query.connection,
+                    path: path.clone(),
+                    args: Arc::clone(&self.args),
+                    object_id,
+                    is_remote,
+                });
+                directory = directory.unopened(spec.clone(), format);
+            } else {
+                directory = directory.unopened(spec.clone(), Arc::clone(&self.format));
+            }
         }
         let snapshot = directory.into_snapshot()?;
         let plan =
             PlanBinding::from(Arc::clone(snapshot.root())).with_objects(self.objects.clone());
-        Ok(match &self.snapshot {
-            // SAFETY: the table execution owns the reader and completes all
-            // requests before the query's client context can be released.
-            Some(snapshot) => plan.with_reader(unsafe { snapshot.reader.for_execution(context) }),
-            None => plan,
-        })
+        Ok((plan, registered))
     }
 }
 

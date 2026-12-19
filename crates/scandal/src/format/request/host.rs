@@ -274,6 +274,7 @@ impl ScanRequest {
             index_probes: None,
             evidence_policy: Default::default(),
             pruned: None,
+            extensions: Arc::default(),
         }
     }
 }

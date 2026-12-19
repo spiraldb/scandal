@@ -134,7 +134,6 @@ impl DecodeCache {
             masks,
             &PlanPath::root(),
             None,
-            false,
             ctx,
         )
     }

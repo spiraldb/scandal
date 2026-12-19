@@ -184,6 +184,7 @@ pub enum Plan {
         values: Arc<Plan>,
         coverage: DictionaryCoverage,
         share_id: ShareId,
+        shared_values: bool,
     },
     /// Request candidates in the child's physical coordinate system. The
     /// restriction never proves a predicate or compacts the physical extent.

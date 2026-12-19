@@ -24,6 +24,7 @@ use vortex_functions::list_transform::ListTransform;
 use vortex_functions::select::{FieldSelection, Select};
 
 use crate::compile::{DictPushdownCompiler, ScanProgram, apply_bound_rebound, rebind_bound_expr};
+use crate::morsel::Shared;
 use crate::plan::{ColumnSelection, Emit, Field, FieldOrdinal, Plan, ReadBuffers, RowSet};
 use crate::scan::agg::AggregateBatch;
 use crate::scan::group_by::eval_group_by_chunk;
@@ -226,25 +227,18 @@ pub(super) fn decode_morsel(
                 let row_ids_arr = snapshot
                     .row_indices(execution.morsel.physical_row_range().start, &live_rows)?;
                 let rebound = rebind_bound_expr(proj_expr, decoded.dtype())?;
-                let applied = if snapshot.bindings.program.has_dict_projection_pushdown() {
-                    eval_expr_with_dict_pushdown(
-                        &rebound,
-                        &decoded,
-                        Some(&row_ids_arr),
-                        snapshot,
-                        exec_ctx,
-                    )?
-                } else {
-                    apply_bound_with_row_idx(&rebound, &decoded, &row_ids_arr)?
-                };
+                let applied = eval_expr_with_dict_pushdown(
+                    &rebound,
+                    &decoded,
+                    Some(&row_ids_arr),
+                    snapshot,
+                    exec_ctx,
+                )?;
                 execute_projected_array(applied, exec_ctx)?
-            } else if snapshot.bindings.program.has_dict_projection_pushdown() {
+            } else {
                 let rebound = rebind_bound_expr(proj_expr, decoded.dtype())?;
                 let applied =
                     eval_expr_with_dict_pushdown(&rebound, &decoded, None, snapshot, exec_ctx)?;
-                execute_projected_array(applied, exec_ctx)?
-            } else {
-                let applied = apply_bound_rebound(decoded, proj_expr)?;
                 execute_projected_array(applied, exec_ctx)?
             };
             if snapshot
@@ -519,8 +513,11 @@ pub(crate) fn eval_expr_with_dict_pushdown(
         && let Some(dict) = target_arr.as_opt::<Dict>()
         && ScanProgram::is_dict_pushable_col_expr(&col_expr, dict.codes().dtype().is_nullable())
     {
+        // Unwrap `Shared` so negative-cost kernels (e.g. FSST `byte_length`) run directly on the
+        // uncanonical source without triggering lazy canonicalization.
+        let uncanonical_vals = Shared::unwrap_current(dict.values());
         let mut eval_values = snapshot.bindings.dictionaries.values.eval_or_insert_with(
-            dict.values(),
+            &uncanonical_vals,
             &col_expr,
             |raw_vals| {
                 let applied = apply_bound_rebound(raw_vals.clone(), &col_expr)?;

@@ -3,7 +3,7 @@ use vortex_array::scalar::{DecimalValue, Scalar};
 use vortex_expr::{and, col, eq, gt, gt_eq, is_not_null, lit, lt, not, not_eq, or};
 use vortex_functions::between::{BetweenOptions, StrictComparison};
 use vortex_functions::expr::{between, is_null, not_like};
-use vortex_temporal::datetime::{Date, TimeUnit};
+use vortex_temporal::datetime::{Date, TimeUnit, Timestamp, TimestampOptions};
 
 use super::Cardinality::{Estimate, Exact};
 use super::ColumnFacts;
@@ -300,4 +300,37 @@ fn disjoint_files_require_complete_coverage_for_each_fact() {
         assert_eq!(union.integer_bounds(), Some((1, 20)));
         assert_eq!(union.non_null_extrema(), None);
     }
+}
+
+#[test]
+fn timestamp_coordinates_require_matching_unit_and_timezone() {
+    let us_naive =
+        DType::Extension(Timestamp::new(TimeUnit::Microseconds, Nullability::Nullable).erased());
+    let ms_naive =
+        DType::Extension(Timestamp::new(TimeUnit::Milliseconds, Nullability::Nullable).erased());
+    let us_utc = DType::Extension(
+        Timestamp::new_with_tz(
+            TimeUnit::Microseconds,
+            Some("UTC".into()),
+            Nullability::Nullable,
+        )
+        .erased(),
+    );
+    assert!(ColumnFacts::supports(&us_naive));
+    assert!(ColumnFacts::supports(&ms_naive));
+    assert!(ColumnFacts::supports(&us_utc));
+
+    let v = Scalar::extension::<Timestamp>(
+        TimestampOptions {
+            unit: TimeUnit::Microseconds,
+            tz: None,
+        },
+        Scalar::primitive(1_372_723_200_000_000_i64, Nullability::Nullable),
+    );
+    assert_eq!(
+        ColumnFacts::coordinate(&us_naive, &v),
+        Some(1_372_723_200_000_000_i128)
+    );
+    assert_eq!(ColumnFacts::coordinate(&ms_naive, &v), None);
+    assert_eq!(ColumnFacts::coordinate(&us_utc, &v), None);
 }

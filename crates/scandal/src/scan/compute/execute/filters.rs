@@ -6,6 +6,7 @@ use super::super::{
 };
 use super::MorselComputeContext;
 use crate::compile::ScanProgram;
+use crate::morsel::Shared;
 use crate::plan::{FieldMask, FieldOrdinal, Plan, ReadBuffers, RowSet};
 use crate::scan::planner::Selection;
 use crate::scan::planner::evaluation::DictionaryInput;
@@ -96,14 +97,32 @@ impl MorselComputeContext {
         } else {
             let conjunct = &program.conjuncts[c_idx];
             let val_rows = dictionary.values_plan.dictionary_value_rows()?;
-            let values_arr = decode_column_plan(
-                &mut execution,
-                &snapshot,
-                &dictionary.values_plan,
-                &val_rows,
-                &buffers,
-                exec_ctx,
-            )?;
+            let values_arr = if dictionary.shared_values {
+                snapshot.bindings.dictionaries.values.get_or_decode_values(
+                    dictionary.share_id,
+                    &dictionary.values_plan,
+                    || {
+                        decode_column_plan(
+                            &mut execution,
+                            &snapshot,
+                            &dictionary.values_plan,
+                            &val_rows,
+                            &buffers,
+                            exec_ctx,
+                        )
+                        .map(Shared::wrap)
+                    },
+                )?
+            } else {
+                decode_column_plan(
+                    &mut execution,
+                    &snapshot,
+                    &dictionary.values_plan,
+                    &val_rows,
+                    &buffers,
+                    exec_ctx,
+                )?
+            };
             let val_len = values_arr.len();
             let val_mask = if val_len == 0 {
                 Mask::new_false(0)
@@ -115,10 +134,16 @@ impl MorselComputeContext {
                 val_mask,
                 dyn_gen: gen_before,
             };
-            snapshot
-                .bindings
-                .dictionaries
-                .insert((dictionary.share_id, values_key, c_idx), cached.clone());
+            // Cache dictionary value evaluations only when the format declares the dictionary
+            // values may be shared across multiple morsels (`Plan::Dict::shared_values`).
+            // Single-morsel unretained dictionaries hold a scheduler reservation and must be
+            // dropped when the morsel finishes.
+            if dictionary.shared_values {
+                snapshot
+                    .bindings
+                    .dictionaries
+                    .insert((dictionary.share_id, values_key, c_idx), cached.clone());
+            }
             cached
         };
         if matches!(cached.val_mask, Mask::Values(_))

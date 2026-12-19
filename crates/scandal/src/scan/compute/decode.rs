@@ -33,7 +33,6 @@ pub(crate) fn decode_column_plan(
         buffers,
         &[FieldMask::All],
         false,
-        false,
         exec_ctx,
     )
 }
@@ -85,7 +84,6 @@ pub(super) fn decode_plan_with_cols(
         &masks,
         &plan_path,
         Some(&root_path),
-        true,
         exec_ctx,
     )
 }
@@ -99,7 +97,6 @@ pub(crate) fn decode_plan_with_masks(
     buffers: &ReadBuffers,
     masks: &[FieldMask],
     is_root: bool,
-    canonicalize_dict_values: bool,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let root_path = FieldPath::root();
@@ -117,7 +114,6 @@ pub(crate) fn decode_plan_with_masks(
         masks,
         &plan_path,
         is_root.then_some(&root_path),
-        canonicalize_dict_values,
         exec_ctx,
     )
 }
@@ -132,7 +128,6 @@ pub(crate) fn decode_plan_at_plan_path(
     masks: &[FieldMask],
     plan_path: &PlanPath,
     cur_path: Option<&FieldPath>,
-    allow_canonicalize: bool,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     decode_selection(
@@ -145,7 +140,6 @@ pub(crate) fn decode_plan_at_plan_path(
         masks,
         plan_path,
         cur_path,
-        allow_canonicalize,
         exec_ctx,
     )
 }
@@ -212,7 +206,6 @@ pub(super) fn decode_selection(
     masks: &[FieldMask],
     plan_path: &PlanPath,
     cur_path: Option<&FieldPath>,
-    allow_canonicalize: bool,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let mut decoder = Decoder {
@@ -228,7 +221,6 @@ pub(super) fn decode_selection(
             masks,
             path: plan_path,
             field: cur_path,
-            allow_canonicalize,
         },
     )
 }
@@ -249,7 +241,6 @@ struct DecodeScope<'a> {
     masks: &'a [FieldMask],
     path: &'a PlanPath,
     field: Option<&'a FieldPath>,
-    allow_canonicalize: bool,
 }
 
 impl<'a> DecodeScope<'a> {
@@ -265,7 +256,6 @@ impl<'a> DecodeScope<'a> {
             masks,
             path,
             field: None,
-            allow_canonicalize: false,
         }
     }
 }

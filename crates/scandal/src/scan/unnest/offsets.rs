@@ -200,7 +200,6 @@ pub(crate) fn resolve_unnest_offsets(
             buffers,
             &[FieldMask::All],
             false,
-            false,
             ctx,
         )
     };

@@ -81,10 +81,15 @@ impl ScanWorker {
         &self,
         lazy: Arc<dyn LazyNode>,
         subtree_request: SubtreeRequest,
+        peer_partitions: usize,
     ) -> NodeTask<Arc<Plan>> {
         let mut request = subtree_request.into_expansion_request();
         if !self.is_lazy_root(&lazy) {
             request = request.after_file_expansion();
+        }
+        if peer_partitions > 1 {
+            let per_file = request.hints().expected_workers.div_ceil(peer_partitions);
+            request = request.with_expected_workers(per_file);
         }
         NodeTask::for_worker(
             lazy,

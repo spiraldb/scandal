@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::common::stats::Precision;
 use datafusion::common::{
     ColumnStatistics, DataFusionError, Result as DFResult, ScalarValue, Statistics,
@@ -143,6 +143,18 @@ pub(super) fn i64_to_df_scalar(val: i64, dt: &DataType) -> Option<ScalarValue> {
             .map(|v| ScalarValue::Date32(Some(v))),
         DataType::Int64 => Some(ScalarValue::Int64(Some(val))),
         DataType::Date64 => Some(ScalarValue::Date64(Some(val))),
+        DataType::Timestamp(TimeUnit::Second, tz) => {
+            Some(ScalarValue::TimestampSecond(Some(val), tz.clone()))
+        }
+        DataType::Timestamp(TimeUnit::Millisecond, tz) => {
+            Some(ScalarValue::TimestampMillisecond(Some(val), tz.clone()))
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, tz) => {
+            Some(ScalarValue::TimestampMicrosecond(Some(val), tz.clone()))
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, tz) => {
+            Some(ScalarValue::TimestampNanosecond(Some(val), tz.clone()))
+        }
         DataType::UInt8 => u8::try_from(val).ok().map(|v| ScalarValue::UInt8(Some(v))),
         DataType::UInt16 => u16::try_from(val)
             .ok()
@@ -172,4 +184,33 @@ pub(super) fn extract_column_facts(
         }
     }
     Arc::new(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamp_scalar_conversion_preserves_unit_and_timezone() {
+        for (dt, expected) in [
+            (
+                DataType::Timestamp(TimeUnit::Second, None),
+                ScalarValue::TimestampSecond(Some(100), None),
+            ),
+            (
+                DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+                ScalarValue::TimestampMillisecond(Some(100), Some("UTC".into())),
+            ),
+            (
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                ScalarValue::TimestampMicrosecond(Some(100), None),
+            ),
+            (
+                DataType::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into())),
+                ScalarValue::TimestampNanosecond(Some(100), Some("+00:00".into())),
+            ),
+        ] {
+            assert_eq!(i64_to_df_scalar(100, &dt), Some(expected));
+        }
+    }
 }

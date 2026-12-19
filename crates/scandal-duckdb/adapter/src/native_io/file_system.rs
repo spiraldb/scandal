@@ -255,6 +255,19 @@ impl DuckDbFileSystem {
         Ok(None)
     }
 
+    /// Returns true iff `path` is safe to stat directly on the host OS without
+    /// bypassing DuckDB custom/virtual filesystems or `allowed_directories`/`allowed_paths`.
+    pub(crate) fn can_stat_local(&self, path: &str) -> bool {
+        // SAFETY: `self.client_context.0` is live for the duration of bind/validation.
+        unsafe {
+            cpp::duckdb_vx_fs_can_stat_local(
+                self.client_context.0,
+                path.as_ptr().cast(),
+                path.len(),
+            )
+        }
+    }
+
     /// Validate or capture a local file's handle-backed stat identity through
     /// DuckDB's `FileSystem`.
     ///

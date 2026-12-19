@@ -20,6 +20,10 @@ impl DictionaryCoverage {
 
 impl Plan {
     /// Bind a dictionary without assuming every value occurs in its codes.
+    ///
+    /// Defaults to `shared_values: true` so formats that share dictionary values across
+    /// multiple morsels opt in safely; formats with single-morsel unretained dictionaries
+    /// should call [`Self::with_shared_values`] with `false`.
     #[must_use]
     pub fn dict(codes: Arc<Plan>, values: Arc<Plan>, share_id: ShareId) -> Self {
         let dtype = values
@@ -31,7 +35,17 @@ impl Plan {
             values,
             coverage: DictionaryCoverage::default(),
             share_id,
+            shared_values: true,
         }
+    }
+
+    /// Declares whether a [`Plan::Dict`]'s `values` may be shared across multiple morsels.
+    #[must_use]
+    pub fn with_shared_values(mut self, shared: bool) -> Self {
+        if let Self::Dict { shared_values, .. } = &mut self {
+            *shared_values = shared;
+        }
+        self
     }
 
     /// A dictionary backed by a trusted guarantee of complete coverage.

@@ -779,3 +779,90 @@ fn float_min_max_sum_nan_and_skip_nans_are_order_independent() -> VortexResult<(
     }
     Ok(())
 }
+
+#[test]
+fn peeled_constant_key_hits_dict_fast_path_and_all_constant_folds_to_one_group() -> VortexResult<()>
+{
+    let values = VarBinViewArray::from_iter_str(["a", "b", "c"]).into_array();
+    let codes = PrimitiveArray::from_iter([0u16, 2, 0, 1, 2, 0]).into_array();
+    let dict = DictArray::try_new(codes, values)?.into_array();
+    let batch = StructArray::try_new(
+        FieldNames::from(["url"]),
+        vec![dict],
+        6,
+        Validity::NonNullable,
+    )?
+    .into_array();
+
+    let session = VortexSession::empty();
+    let mut ctx = ExecutionCtx::new(session);
+    let k_const = vortex_expr::lit(1i32).bind(batch.dtype())?;
+    let k_url = get_item("url", root()).bind(batch.dtype())?;
+    let aggs = vec![AggRequest::row_count()];
+
+    // GROUP BY 1, url -> 3 rows (one per distinct dict value), k0 = 1, exact counts.
+    let out = eval_group_by_chunk(&batch, &[k_const.clone(), k_url], &aggs, &mut ctx)?
+        .execute::<StructArray>(&mut ctx)?;
+    assert_eq!(out.len(), 3);
+    let mut pairs = Vec::new();
+    for row in 0..out.len() {
+        let k0 = out.unmasked_field(0).execute_scalar(row, &mut ctx)?;
+        assert_eq!(k0.as_primitive().typed_value::<i32>(), Some(1));
+        let k1 = out
+            .unmasked_field(1)
+            .execute_scalar(row, &mut ctx)?
+            .as_utf8()
+            .value()
+            .unwrap()
+            .to_string();
+        let cnt = out
+            .unmasked_field(2)
+            .execute_scalar(row, &mut ctx)?
+            .as_primitive()
+            .typed_value::<u64>()
+            .unwrap();
+        pairs.push((k1, cnt));
+    }
+    pairs.sort();
+    assert_eq!(
+        pairs,
+        vec![
+            ("a".to_string(), 3),
+            ("b".to_string(), 1),
+            ("c".to_string(), 2),
+        ]
+    );
+
+    // All-constant keys: GROUP BY 1, 'x' -> single group with count = 6.
+    let k_const2 = vortex_expr::lit("x").bind(batch.dtype())?;
+    let out_all_const = eval_group_by_chunk(&batch, &[k_const, k_const2], &aggs, &mut ctx)?
+        .execute::<StructArray>(&mut ctx)?;
+    assert_eq!(out_all_const.len(), 1);
+    assert_eq!(
+        out_all_const
+            .unmasked_field(0)
+            .execute_scalar(0, &mut ctx)?
+            .as_primitive()
+            .typed_value::<i32>(),
+        Some(1)
+    );
+    assert_eq!(
+        out_all_const
+            .unmasked_field(1)
+            .execute_scalar(0, &mut ctx)?
+            .as_utf8()
+            .value()
+            .unwrap()
+            .as_str(),
+        "x"
+    );
+    assert_eq!(
+        out_all_const
+            .unmasked_field(2)
+            .execute_scalar(0, &mut ctx)?
+            .as_primitive()
+            .typed_value::<u64>(),
+        Some(6)
+    );
+    Ok(())
+}

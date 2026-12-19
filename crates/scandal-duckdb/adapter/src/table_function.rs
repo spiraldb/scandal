@@ -21,12 +21,21 @@ use scandal::plan::AggRequest;
 use scandal::plan::BoundFieldExt;
 use scandal::plan::Emit;
 use scandal::plan::IntegerSum;
+use scandal::plan::SumWidth;
 use scandal::plan::UnnestNullHandling;
 use scandal::plan::UnnestSpec;
 use static_assertions::assert_impl_all;
 use tracing::debug;
+use vortex::aggregate_fn::AggregateFnVTableExt;
 use vortex::aggregate_fn::DynAccumulator;
+use vortex::aggregate_fn::NumericalAggregateOpts;
 use vortex::aggregate_fn::combined::Combined;
+use vortex::aggregate_fn::combined::PairOptions;
+use vortex::aggregate_fn::fns::count::Count;
+use vortex::aggregate_fn::fns::max::Max;
+use vortex::aggregate_fn::fns::mean::Mean;
+use vortex::aggregate_fn::fns::min::Min;
+use vortex::aggregate_fn::fns::sum_v2::SumV2;
 use vortex::array::ArrayRef;
 use vortex::array::Canonical;
 use vortex::array::ExecutionCtx;
@@ -68,8 +77,8 @@ use vortex_utils::aliases::hash_map::HashMap;
 use crate::convert::FilterConjuncts;
 use crate::convert::PushedAggregate;
 use crate::convert::integer_mean::IntegerMean;
-#[cfg(feature = "_extension")]
 use crate::convert::try_from_bound_expression;
+use crate::convert::try_from_grouped_expression;
 use crate::convert::try_from_projection_aggregate;
 use crate::convert::try_from_projection_expression;
 use crate::convert::try_from_table_filter;
@@ -82,6 +91,7 @@ use crate::duckdb::DuckdbStringMapRef;
 use crate::duckdb::ExpressionRef;
 use crate::duckdb::LogicalType;
 use crate::duckdb::LogicalTypeRef;
+use crate::duckdb::TableFilterSetRef;
 use crate::duckdb::TableInitInput;
 use crate::duckdb::Value;
 use crate::native_io::DuckDbFileSystem;
@@ -122,6 +132,77 @@ pub struct UnnestPushdown {
     pub projected_subfields: Option<Vec<String>>,
 }
 
+#[derive(Clone, Debug)]
+pub struct GroupedAggregatePushdown {
+    /// Key expressions emitted as `k0..k(K-1)`.
+    pub keys: Vec<Expression>,
+    /// Measures emitted as `a0..a(M-1)` after the keys.
+    pub measures: Vec<GroupedMeasure>,
+}
+
+#[derive(Clone, Debug)]
+pub enum GroupedMeasure {
+    CountStar,
+    Count(Expression),
+    Min(Expression),
+    Max(Expression),
+    /// Emits Vortex `SumV2` partial struct `{sum, is_overflow, is_empty}`.
+    Sum(Expression),
+    /// Emits Vortex `Mean` partial struct `{sum, count}`.
+    Mean(Expression),
+    /// Emits Vortex `IntegerSum(SumWidth::Wide)` (`Decimal(39, 0)`, narrowed to
+    /// `Decimal(38, 0)` on export) for overflow-free `AVG(BIGINT)`.
+    WideSum(Expression),
+}
+
+impl GroupedMeasure {
+    fn kind_str(&self) -> &'static str {
+        match self {
+            Self::CountStar => COUNT_STAR_KIND,
+            Self::Count(_) => "count",
+            Self::Min(_) => "min",
+            Self::Max(_) => "max",
+            Self::Sum(_) => "sum",
+            Self::Mean(_) => "mean",
+            Self::WideSum(_) => "wide_sum",
+        }
+    }
+
+    fn expr(&self) -> Option<&Expression> {
+        match self {
+            Self::CountStar => None,
+            Self::Count(e)
+            | Self::Min(e)
+            | Self::Max(e)
+            | Self::Sum(e)
+            | Self::Mean(e)
+            | Self::WideSum(e) => Some(e),
+        }
+    }
+
+    fn to_agg_request(&self, scope: &DType) -> VortexResult<AggRequest> {
+        let Some(expr) = self.expr() else {
+            return Ok(AggRequest::row_count());
+        };
+        let bound = optimize_and_bind(expr.clone(), scope)?;
+        let opts = if bound.dtype().is_float() {
+            NumericalAggregateOpts::include_nans()
+        } else {
+            NumericalAggregateOpts::default()
+        };
+        let func = match self {
+            Self::CountStar => unreachable!(),
+            Self::Count(_) => Count.bind(opts),
+            Self::Min(_) => Min.bind(opts),
+            Self::Max(_) => Max.bind(opts),
+            Self::Sum(_) => SumV2.bind(opts),
+            Self::Mean(_) => Mean::combined().bind(PairOptions(opts, opts)),
+            Self::WideSum(_) => IntegerSum.bind(SumWidth::Wide),
+        };
+        Ok(AggRequest::expr(bound, func))
+    }
+}
+
 #[derive(Clone)]
 pub struct BindState {
     pub dtype: DType,
@@ -129,10 +210,14 @@ pub struct BindState {
     pub session: VortexSession,
     pub filters: FilterConjuncts,
     pub columns: Vec<DuckdbField>,
-    // Non-empty iff this scan is aggregate
+    // Non-empty iff this scan is scalar aggregate
     pub aggregates: Vec<ColumnAggregate>,
+    // Non-None iff this scan emits streaming partial grouped aggregates / DISTINCT.
+    pub grouped_agg: Option<GroupedAggregatePushdown>,
     // Whether the bound scan targets remote object storage / HTTP URLs.
     pub is_remote: bool,
+    // Whether the bound scan spans multiple files (first-file cardinality is then an estimate).
+    pub multi_file: bool,
     // Optional extension-owned executor choice, preserved across bind copies and replay.
     pub extension_mode: Option<u32>,
     // Non-None iff `TryPushdownUnnest` (`v3+opt`) rewrote a `LOGICAL_UNNEST` into this scan.
@@ -149,7 +234,9 @@ impl BindState {
             filters: FilterConjuncts::default(),
             columns: vec![],
             aggregates: vec![],
+            grouped_agg: None,
             is_remote: false,
+            multi_file: false,
             extension_mode: None,
             unnest: None,
         }
@@ -174,7 +261,9 @@ impl BindState {
             filters: FilterConjuncts::default(),
             columns,
             aggregates: vec![],
+            grouped_agg: None,
             is_remote,
+            multi_file: false,
             extension_mode: None,
             unnest: None,
         })
@@ -194,6 +283,7 @@ impl fmt::Debug for BindState {
                     .collect::<Vec<String>>(),
             )
             .field("unnest", &self.unnest)
+            .field("grouped_agg", &self.grouped_agg)
             .finish()
     }
 }
@@ -232,6 +322,12 @@ struct SerializedBindState {
     aggregate_schema: Option<dtype_pb::DType>,
     #[prost(message, repeated, tag = "15")]
     advisory_filters: Vec<expr_pb::Expr>,
+    #[prost(message, repeated, tag = "16")]
+    grouped_keys: Vec<expr_pb::Expr>,
+    #[prost(string, repeated, tag = "17")]
+    grouped_measure_kinds: Vec<String>,
+    #[prost(message, repeated, tag = "18")]
+    grouped_measure_exprs: Vec<expr_pb::Expr>,
 }
 
 pub struct GlobalState {
@@ -436,13 +532,18 @@ pub(crate) fn init_scan_with_projection(
     let Projection {
         projection,
         file_row_number_column_pos,
-    } = if bind_data.aggregates.is_empty() {
+    } = if bind_data.aggregates.is_empty() && bind_data.grouped_agg.is_none() {
         let input = ProjectionInput {
             column_ids: output_columns,
             projection_ids,
             column_fields: proj_columns,
         };
         Projection::new(input)
+    } else if bind_data.grouped_agg.is_some() {
+        Projection {
+            projection: root(),
+            file_row_number_column_pos: None,
+        }
     } else {
         Projection::new_aggregate(&bind_data.aggregates, &bind_data.columns)
     };
@@ -450,12 +551,21 @@ pub(crate) fn init_scan_with_projection(
     let unnest_filter_col = unnest_resolved
         .as_ref()
         .map(|(unnest, _, elem_dtype, _, _)| (unnest.storage_idx, elem_dtype));
+    // Rewritten aggregate/grouped GETs already absorbed all table filters into
+    // `bind_data.filters.required` and reindexed `column_ids` to aggregate output slots,
+    // so never re-interpret post-rewrite table/dynamic filters against physical columns.
+    let raw_table_filters = (bind_data.aggregates.is_empty() && bind_data.grouped_agg.is_none())
+        .then(|| init_input.table_filter_set())
+        .flatten();
     let (filter, dynamic_elem_filters, advisory) = Filter::new_with_unnest(
-        init_input.table_filter_set(),
+        raw_table_filters,
         column_ids,
         &bind_data.columns,
         &bind_data.filters,
-        use_scandal && unnest_resolved.is_none() && bind_data.aggregates.is_empty(),
+        use_scandal
+            && unnest_resolved.is_none()
+            && bind_data.aggregates.is_empty()
+            && bind_data.grouped_agg.is_none(),
         &bind_data.dtype,
         unnest_filter_col,
     )?;
@@ -516,6 +626,28 @@ pub(crate) fn init_scan_with_projection(
                 Emit::unnest(spec),
                 &bind_data.session,
             ))
+        } else if let Some(grouped) = bind_data.grouped_agg.as_ref() {
+            let keys = grouped
+                .keys
+                .iter()
+                .cloned()
+                .map(|expr| optimize_and_bind(expr, &bind_data.dtype))
+                .collect::<VortexResult<Vec<_>>>()?;
+            let measures = grouped
+                .measures
+                .iter()
+                .map(|m| m.to_agg_request(&bind_data.dtype))
+                .collect::<VortexResult<Vec<_>>>()?;
+            Some(
+                ScanRequest::new_with_session(
+                    filter.filter.clone(),
+                    Emit::grouped_aggregate(keys, measures)?,
+                    &bind_data.session,
+                )
+                .with_reorderable_aggregates(|request| {
+                    request.is_floating_sum() || request.input_dtype().is_signed_int()
+                }),
+            )
         } else if bind_data.aggregates.is_empty() {
             // A tightening upper bound benefits from visiting low values
             // first, and conversely for a lower bound. This is advisory:
@@ -675,7 +807,7 @@ pub fn pushdown_complex_filter(
     expr: &ExpressionRef,
 ) -> VortexResult<bool> {
     let mut filters = FilterConjuncts::default();
-    if !filters.collect_bound_filter(expr, None, Some(&bind_data.columns))? {
+    if !filters.collect_bound_filter(expr, None, None, Some(&bind_data.columns))? {
         return Ok(false);
     }
     // Commit only after every conjunct binds. DuckDB retains the whole
@@ -786,7 +918,10 @@ pub fn pushdown_projection_aggregates(
     bind_data: &mut BindState,
     input: &AggregatePushdownInputRef,
 ) -> VortexResult<bool> {
-    if bind_data.unnest.is_some() || !bind_data.aggregates.is_empty() {
+    if bind_data.unnest.is_some()
+        || !bind_data.aggregates.is_empty()
+        || bind_data.grouped_agg.is_some()
+    {
         return Ok(false);
     }
     let len = input.len();
@@ -802,9 +937,14 @@ pub fn pushdown_projection_aggregates(
         has_non_count_star |= matches!(aggregate, ColumnAggregate::Real { .. });
         aggregates.push(aggregate);
     }
-    // A snapshot can supply the live count directly. With filters the
-    // engine counts the same selected rows as a mixed reduction.
-    if !has_non_count_star && bind_data.first_cardinality.exact_rows().is_none() {
+    // Single-file scans without a snapshot count (e.g. a remote file with a weak
+    // ETag) keep DuckDB's ungrouped count to avoid re-opening for aggregate pushdown.
+    // Multi-file scans always bind with an estimated first-file count, yet pushdown
+    // answers COUNT(*) in one chunk from cached footers across all files.
+    if !has_non_count_star
+        && bind_data.first_cardinality.exact_rows().is_none()
+        && !bind_data.multi_file
+    {
         return Ok(false);
     }
     // TryReplaceAggregate clears table filters, so Vortex evaluates them
@@ -821,9 +961,19 @@ fn aggregate_table_filters(
     bind_data: &BindState,
     input: &AggregatePushdownInputRef,
 ) -> Option<Vec<Expression>> {
+    convert_table_filters(bind_data, input.table_filters(), |scan_index| {
+        input.column_id(scan_index).as_()
+    })
+}
+
+fn convert_table_filters(
+    bind_data: &BindState,
+    table_filters: &TableFilterSetRef,
+    column_id_at: impl Fn(u64) -> usize,
+) -> Option<Vec<Expression>> {
     let mut filters = Vec::new();
-    for (scan_index, filter) in input.table_filters() {
-        let column_id: usize = input.column_id(scan_index).as_();
+    for (scan_index, filter) in table_filters {
+        let column_id = column_id_at(scan_index);
         let field = bind_data.columns.get(column_id)?;
         let column = field.expression();
         let expr = try_from_table_filter(filter, &column, &bind_data.dtype)
@@ -832,6 +982,160 @@ fn aggregate_table_filters(
         filters.push(expr);
     }
     Some(filters)
+}
+
+/// Returns true when DuckDB's logical type matches the physical type Scandal emits for `vortex_ty`.
+/// Guards against DuckDB's `compressed_materialization` narrowing integer/string columns before
+/// our optimizer extension runs (e.g. `INTEGER` -> `TINYINT` or `VARCHAR` -> `UBIGINT`).
+fn duckdb_type_matches(duckdb_ty: &LogicalTypeRef, vortex_ty: &DType) -> bool {
+    let Ok(expected) = LogicalType::try_from(vortex_ty) else {
+        return false;
+    };
+    if duckdb_ty.as_type_id() != expected.as_type_id() {
+        return false;
+    }
+    if let DType::Decimal(dec, _) = vortex_ty {
+        let (width, scale) = duckdb_ty.as_decimal();
+        return width == dec.precision() && scale as i8 == dec.scale();
+    }
+    true
+}
+
+/// Configures a scan to emit streaming partial grouped aggregates / DISTINCT batches
+/// `[k0..k(K-1), a0..a(M-1)]` via `Emit::grouped_aggregate`.
+pub fn pushdown_grouped_aggregates(
+    bind_data: &mut BindState,
+    key_exprs: &[&ExpressionRef],
+    measures_in: &[(&str, Option<&ExpressionRef>)],
+    table_filters: &TableFilterSetRef,
+    column_ids: &[u64],
+) -> VortexResult<bool> {
+    if bind_data.unnest.is_some()
+        || !bind_data.aggregates.is_empty()
+        || bind_data.grouped_agg.is_some()
+        || key_exprs.is_empty()
+    {
+        return Ok(false);
+    }
+
+    let mut keys = Vec::with_capacity(key_exprs.len());
+    for expr in key_exprs {
+        let Some(vx_expr) = try_from_grouped_expression(expr, &bind_data.columns)? else {
+            debug!(%expr, "grouped aggregate key failed to convert");
+            return Ok(false);
+        };
+        let Ok(dtype) = vx_expr.return_dtype(&bind_data.dtype) else {
+            debug!(%expr, "grouped aggregate key failed to bind");
+            return Ok(false);
+        };
+        if !crate::convert::supports_scalar_export(&dtype)
+            || !duckdb_type_matches(expr.return_type(), &dtype)
+        {
+            return Ok(false);
+        }
+        keys.push(vx_expr);
+    }
+
+    let mut measures = Vec::with_capacity(measures_in.len());
+    for &(kind, expr_opt) in measures_in {
+        if kind == COUNT_STAR_KIND {
+            measures.push(GroupedMeasure::CountStar);
+            continue;
+        }
+        let Some(expr) = expr_opt else {
+            return Ok(false);
+        };
+        let Some(vx_expr) = try_from_grouped_expression(expr, &bind_data.columns)? else {
+            debug!(%expr, %kind, "grouped aggregate measure failed to convert");
+            return Ok(false);
+        };
+        let Ok(dtype) = vx_expr.return_dtype(&bind_data.dtype) else {
+            debug!(%expr, %kind, "grouped aggregate measure failed to bind");
+            return Ok(false);
+        };
+        if !duckdb_type_matches(expr.return_type(), &dtype) {
+            return Ok(false);
+        }
+        let measure = match kind {
+            "count" => GroupedMeasure::Count(vx_expr),
+            "min" => {
+                if dtype.is_float()
+                    || matches!(dtype, DType::List(..) | DType::FixedSizeList(..))
+                    || !crate::convert::supports_scalar_export(&dtype)
+                {
+                    return Ok(false);
+                }
+                GroupedMeasure::Min(vx_expr)
+            }
+            "max" => {
+                if matches!(dtype, DType::List(..) | DType::FixedSizeList(..))
+                    || !crate::convert::supports_scalar_export(&dtype)
+                {
+                    return Ok(false);
+                }
+                GroupedMeasure::Max(vx_expr)
+            }
+            // SumV2 emits {sum, is_overflow, is_empty}; restrict to widths that
+            // cannot overflow i64 within a single batch (plus f32/f64), and skip
+            // multi-key group-bys where Scandal falls back to singleton partials.
+            "sum" => {
+                if keys.len() > 1
+                    || !matches!(
+                        dtype,
+                        DType::Primitive(
+                            PType::I8 | PType::I16 | PType::I32 | PType::F32 | PType::F64,
+                            _
+                        )
+                    )
+                {
+                    return Ok(false);
+                }
+                GroupedMeasure::Sum(vx_expr)
+            }
+            "mean" => {
+                if keys.len() > 1
+                    || !matches!(
+                        dtype,
+                        DType::Primitive(
+                            PType::I8 | PType::I16 | PType::I32 | PType::F32 | PType::F64,
+                            _
+                        )
+                    )
+                {
+                    return Ok(false);
+                }
+                GroupedMeasure::Mean(vx_expr)
+            }
+            // Overflow-free i128 sum for grouped AVG(BIGINT).
+            "wide_sum" => {
+                if keys.len() > 1 || !matches!(dtype, DType::Primitive(PType::I64, _)) {
+                    return Ok(false);
+                }
+                GroupedMeasure::WideSum(vx_expr)
+            }
+            _ => return Ok(false),
+        };
+        let req = measure.to_agg_request(&bind_data.dtype)?;
+        if req.partial_dtype().is_none() {
+            return Ok(false);
+        }
+        measures.push(measure);
+    }
+
+    let Some(filters) = convert_table_filters(bind_data, table_filters, |scan_index| {
+        usize::try_from(scan_index)
+            .ok()
+            .and_then(|idx| column_ids.get(idx))
+            .copied()
+            .and_then(|id| usize::try_from(id).ok())
+            .unwrap_or(usize::MAX)
+    }) else {
+        return Ok(false);
+    };
+
+    bind_data.filters.required.extend(filters);
+    bind_data.grouped_agg = Some(GroupedAggregatePushdown { keys, measures });
+    Ok(true)
 }
 
 fn try_push_projection_aggregate(
@@ -874,7 +1178,7 @@ pub(crate) fn cardinality(
     facts: impl FnMut(scandal::plan::FieldOrdinal) -> ColumnFacts,
 ) -> Cardinality {
     let input = bind.first_cardinality.extrapolate(files);
-    if !bind.aggregates.is_empty() {
+    if !bind.aggregates.is_empty() || bind.grouped_agg.is_some() {
         // DuckDB sizes parallel partial aggregation from the input weight.
         return Cardinality::Estimate(input.rows().max(1));
     }
@@ -910,6 +1214,23 @@ pub fn to_string(bind_data: &BindState, map: &mut DuckdbStringMapRef) {
                 .join("\n");
             map.push("Unnest Post Filters", &pf);
         }
+    }
+
+    if let Some(grouped) = &bind_data.grouped_agg {
+        let keys = grouped.keys.iter().map(|k| format!("{k}")).join(", ");
+        map.push("Grouped Keys", &keys);
+        if !grouped.measures.is_empty() {
+            let measures = grouped
+                .measures
+                .iter()
+                .map(|m| match m.expr() {
+                    Some(expr) => format!("{}({expr})", m.kind_str()),
+                    None => "count(*)".to_string(),
+                })
+                .join("\n");
+            map.push("Grouped Measures", &measures);
+        }
+        return;
     }
 
     if !bind_data.aggregates.is_empty() {
@@ -963,7 +1284,7 @@ pub fn serialize(bind_data: &BindState) -> VortexResult<Vec<u8>> {
     for expr in &bind_data.filters.required {
         state.filters.push(expr.serialize_proto()?);
     }
-    if !bind_data.aggregates.is_empty() {
+    if !bind_data.aggregates.is_empty() || bind_data.grouped_agg.is_some() {
         state.aggregate_schema = Some(dtype_pb::DType::try_from(&bind_data.dtype)?);
     }
     for aggregate in &bind_data.aggregates {
@@ -997,6 +1318,19 @@ pub fn serialize(bind_data: &BindState) -> VortexResult<Vec<u8>> {
             state.unnest_projected_subfields = subfields.clone();
         }
     }
+    if let Some(grouped) = &bind_data.grouped_agg {
+        for key in &grouped.keys {
+            state.grouped_keys.push(key.serialize_proto()?);
+        }
+        for measure in &grouped.measures {
+            state
+                .grouped_measure_kinds
+                .push(measure.kind_str().to_string());
+            if let Some(expr) = measure.expr() {
+                state.grouped_measure_exprs.push(expr.serialize_proto()?);
+            }
+        }
+    }
     Ok(state.encode_to_vec())
 }
 
@@ -1012,7 +1346,7 @@ pub fn deserialize(
             && state.projection_columns.len() == state.projection_exprs.len(),
         "bind state length mismatch"
     );
-    if !state.aggregate_kinds.is_empty() {
+    if !state.aggregate_kinds.is_empty() || !state.grouped_keys.is_empty() {
         // A removed aggregate cannot be rebound to a new overload or column.
         // Reject older aggregate plans without a schema as well.
         vortex_ensure!(
@@ -1097,6 +1431,55 @@ pub fn deserialize(
             projected_subfields,
         });
     }
+    if !state.grouped_keys.is_empty() {
+        let keys = state
+            .grouped_keys
+            .iter()
+            .map(|expr| {
+                let key = Expression::from_proto(expr, &bind_data.session)?;
+                let dtype = key.return_dtype(&bind_data.dtype)?;
+                vortex_ensure!(
+                    crate::convert::supports_scalar_export(&dtype),
+                    "grouped key dtype {dtype} is not exportable"
+                );
+                Ok(key)
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        let mut expr_iter = state.grouped_measure_exprs.iter();
+        let mut measures = Vec::with_capacity(state.grouped_measure_kinds.len());
+        for kind in &state.grouped_measure_kinds {
+            let measure = match kind.as_str() {
+                COUNT_STAR_KIND => GroupedMeasure::CountStar,
+                other => {
+                    let expr_pb = expr_iter
+                        .next()
+                        .ok_or_else(|| vortex_err!("missing grouped measure expr for {other}"))?;
+                    let expr = Expression::from_proto(expr_pb, &bind_data.session)?;
+                    drop(expr.return_dtype(&bind_data.dtype)?);
+                    match other {
+                        "count" => GroupedMeasure::Count(expr),
+                        "min" => GroupedMeasure::Min(expr),
+                        "max" => GroupedMeasure::Max(expr),
+                        "sum" => GroupedMeasure::Sum(expr),
+                        "mean" => GroupedMeasure::Mean(expr),
+                        "wide_sum" => GroupedMeasure::WideSum(expr),
+                        _ => vortex_bail!("unknown grouped measure kind: {other}"),
+                    }
+                }
+            };
+            let req = measure.to_agg_request(&bind_data.dtype)?;
+            vortex_ensure!(
+                req.partial_dtype().is_some(),
+                "cannot restore grouped measure {kind} for the rebound scan"
+            );
+            measures.push(measure);
+        }
+        vortex_ensure!(
+            expr_iter.next().is_none(),
+            "extra grouped measure expressions in bind state"
+        );
+        bind_data.grouped_agg = Some(GroupedAggregatePushdown { keys, measures });
+    }
     // A serialized rewrite has already removed DuckDB's aggregate. Recheck
     // against the freshly bound files and restored input expressions.
     for spec in &bind_data.aggregates {
@@ -1122,7 +1505,10 @@ pub fn pushdown_unnest(
     list_col_name: &str,
     elem_type: LogicalType,
 ) -> bool {
-    if !bind_data.aggregates.is_empty() || bind_data.unnest.is_some() {
+    if !bind_data.aggregates.is_empty()
+        || bind_data.grouped_agg.is_some()
+        || bind_data.unnest.is_some()
+    {
         return false;
     }
     let Some(col_meta) = bind_data.columns.get(storage_idx) else {

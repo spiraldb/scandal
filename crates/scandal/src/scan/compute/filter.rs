@@ -5,23 +5,29 @@ use vortex_array::arrays::dict::{Dict, DictArraySlotsExt};
 use vortex_array::arrays::extension::{Extension, ExtensionArrayExt};
 use vortex_array::arrays::{BoolArray, ConstantArray, DictArray, ExtensionArray, StructArray};
 use vortex_array::dtype::{DType, FieldNames, FieldPath};
+use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::compare::Compare;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 use vortex_mask::Mask;
 
-use crate::compile::{CompiledConjunct, DictPushdownEligibility, ScanProgram, apply_bound_rebound};
-use crate::morsel::CanonicalSlots;
+use crate::compile::{
+    CompiledConjunct, DictPushdownCompiler, DictPushdownEligibility, IneligibleReason, ScanProgram,
+    apply_bound_rebound,
+};
+use crate::morsel::{CanonicalSlots, Shared};
 use crate::plan::{ColumnSelection, FieldMask, FieldOrdinal, Plan, ReadBuffers, RowSet};
 use crate::scan::planner::Selection;
 use crate::scan::planner::evaluation::DictionaryInput;
 use crate::scan::planner::fields::FieldDemand;
 
 use super::{
-    CachedDictFilter, ComputeSnapshot, LiveInputs, MorselExecution, decode_column_plan,
-    selection_contains_path, subset_positional_mask,
+    CachedDictFilter, ComputeSnapshot, DictValuesKey, LiveInputs, MorselExecution,
+    decode_column_plan, selection_contains_path, subset_positional_mask,
 };
 
 #[cfg(test)]
@@ -41,7 +47,7 @@ pub(crate) fn plan_is_rowgroup_granular(plan: &Plan) -> bool {
     }
 }
 
-fn expr_has_like(expr: &vortex_array::expr::BoundExpression) -> bool {
+fn expr_has_like(expr: &BoundExpression) -> bool {
     if expr
         .as_scalar()
         .is_some_and(|sf| matches!(sf.id().as_ref(), "vortex.like" | "vortex.ilike"))
@@ -49,6 +55,48 @@ fn expr_has_like(expr: &vortex_array::expr::BoundExpression) -> bool {
         return true;
     }
     expr.children().iter().any(expr_has_like)
+}
+
+/// Returns `true` when `expr` contains an ordered comparison (`<`, `<=`, `>`, `>=`, or
+/// `between`) over a variable-width `Utf8`/`Binary` array. Compressed dictionary encodings
+/// (e.g. FSST) typically cannot evaluate ordered comparisons in compressed space, so without
+/// memoizing canonical `values`, every chunk and dynamic cutoff update decompresses the
+/// entire dictionary again. `Eq`/`NotEq` and `Like`/`ILike` stay untouched in compressed space.
+pub(crate) fn expr_needs_canonical_dict_values(expr: &BoundExpression, dtype: &DType) -> bool {
+    if !matches!(dtype, DType::Utf8(_) | DType::Binary(_)) {
+        return false;
+    }
+    if expr.as_opt::<Compare>().is_some_and(|c| {
+        matches!(
+            c.operator(),
+            CompareOperator::Lt | CompareOperator::Lte | CompareOperator::Gt | CompareOperator::Gte
+        )
+    }) || expr
+        .as_scalar()
+        .is_some_and(|sf| sf.id().as_ref() == "vortex.between")
+    {
+        return true;
+    }
+    expr.children()
+        .iter()
+        .any(|child| expr_needs_canonical_dict_values(child, dtype))
+}
+
+#[inline]
+fn values_for_expr(values: &ArrayRef, expr: &BoundExpression) -> ArrayRef {
+    let needs_canon = expr_needs_canonical_dict_values(expr, values.dtype())
+        || expr_needs_canonical_dict_values(
+            &ScanProgram::snapshot_dynamic_expr(expr),
+            values.dtype(),
+        );
+    if needs_canon {
+        // Keep `Shared` wrapper so ordered comparisons trigger and memoize canonicalization once.
+        values.clone()
+    } else {
+        // Unwrap `Shared` so compressed kernels (e.g. FSST `LIKE`/`Eq`/`NotEq`) run without
+        // triggering lazy canonicalization.
+        Shared::unwrap_current(values)
+    }
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -185,21 +233,51 @@ pub(crate) fn eval_conjunct_mask(
         && let Some((col_id, col_expr)) = &conjunct.single_col_expr
         && let Some((_, col_arr)) = cols.iter().find(|(id, _)| id == col_id)
     {
-        if matches!(conjunct.dict_pushdown, DictPushdownEligibility::Eligible(_)) {
-            let dict_info = if let Some(d) = col_arr.as_opt::<Dict>() {
-                Some((d.codes().clone(), d.values().clone(), None))
-            } else if let Some(ext) = col_arr.as_opt::<Extension>()
-                && let Some(d) = ext.storage_array().as_opt::<Dict>()
-            {
-                Some((
-                    d.codes().clone(),
-                    d.values().clone(),
-                    Some(ext.ext_dtype().clone()),
-                ))
-            } else {
-                None
+        let dict_info = if let Some(d) = col_arr.as_opt::<Dict>() {
+            Some((d.codes().clone(), d.values().clone(), None))
+        } else if let Some(ext) = col_arr.as_opt::<Extension>()
+            && let Some(d) = ext.storage_array().as_opt::<Dict>()
+        {
+            Some((
+                d.codes().clone(),
+                d.values().clone(),
+                Some(ext.ext_dtype().clone()),
+            ))
+        } else {
+            None
+        };
+        if let Some((codes, values, ext_dtype)) = dict_info {
+            let codes_nullable = codes.dtype().is_nullable();
+            let is_dynamic = static_values.is_none();
+            let dyn_col_expr = match &conjunct.dict_pushdown {
+                DictPushdownEligibility::Eligible(_) => Some(None),
+                DictPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict)
+                    if is_dynamic =>
+                {
+                    let snap = ScanProgram::snapshot_dynamic_expr(&conjunct.eval);
+                    let eligible = matches!(
+                        DictPushdownCompiler::check_with_nullability(&snap, codes_nullable),
+                        DictPushdownEligibility::Eligible(_)
+                    );
+                    eligible
+                        .then(|| DictPushdownCompiler::rewrite_single_column(&snap).map(|(_, e)| e))
+                        .flatten()
+                        .map(Some)
+                }
+                DictPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict)
+                    if !codes_nullable =>
+                {
+                    matches!(
+                        DictPushdownCompiler::check_with_nullability(&conjunct.eval, false),
+                        DictPushdownEligibility::Eligible(_)
+                    )
+                    .then_some(None)
+                }
+                _ => None,
             };
-            if let Some((codes, values, ext_dtype)) = dict_info {
+            if let Some(snap_col_expr) = dyn_col_expr {
+                let eval_expr = snap_col_expr.as_ref().unwrap_or(col_expr);
+                let values = values_for_expr(&values, eval_expr);
                 let eval_values = match ext_dtype {
                     Some(edt) => ExtensionArray::try_new(
                         edt.with_nullability(values.dtype().nullability()),
@@ -212,16 +290,19 @@ pub(crate) fn eval_conjunct_mask(
                 // Pin the actual values, since another plan for this field
                 // can have a different code ordering or reuse a ShareId.
                 // Preserve nulls for projections sharing the expression.
-                let evaluated = if let Some(slots) = static_values {
-                    slots.eval_or_insert_with(&eval_values, col_expr, |values| {
+                // Never cache dynamic expressions in `static_values`.
+                let evaluated = if snap_col_expr.is_none()
+                    && let Some(slots) = static_values
+                {
+                    slots.eval_or_insert_with(&eval_values, eval_expr, |values| {
                         #[cfg(test)]
                         RETAINED_DICT_EVALS.set(RETAINED_DICT_EVALS.get() + 1);
-                        apply_bound_rebound(values.clone(), col_expr)?
+                        apply_bound_rebound(values.clone(), eval_expr)?
                             .execute::<BoolArray>(exec_ctx)
                             .map(IntoArray::into_array)
                     })?
                 } else {
-                    apply_bound_rebound(eval_values, col_expr)?
+                    apply_bound_rebound(eval_values, eval_expr)?
                 };
                 let val_mask = evaluated
                     .execute::<BoolArray>(exec_ctx)?
@@ -229,9 +310,7 @@ pub(crate) fn eval_conjunct_mask(
                 if val_mask.all_false() {
                     return Ok(Mask::new_false(len));
                 }
-                if val_mask.all_true()
-                    && (!codes.dtype().is_nullable() || codes.all_valid(exec_ctx)?)
-                {
+                if val_mask.all_true() && (!codes_nullable || codes.all_valid(exec_ctx)?) {
                     return Ok(Mask::new_true(len));
                 }
                 return crate::kernel::eval_codes_mask(&codes, &val_mask, exec_ctx);
@@ -306,14 +385,15 @@ pub(crate) fn eval_dict_values_mask(
     if values_arr.is_empty() {
         return Ok(Mask::new_false(0));
     }
-    if let Some((fp, leaf_expr)) = &conjunct.single_path_expr
+    let eval_expr = if let Some((fp, leaf_expr)) = &conjunct.single_path_expr
         && fp == target_path
     {
-        return apply_bound_rebound(values_arr.clone(), leaf_expr)?
-            .execute::<BoolArray>(exec_ctx)?
-            .to_mask_fill_null_false(exec_ctx);
-    }
-    apply_bound_rebound(values_arr.clone(), &conjunct.eval)?
+        leaf_expr
+    } else {
+        &conjunct.eval
+    };
+    let target = values_for_expr(values_arr, eval_expr);
+    apply_bound_rebound(target, eval_expr)?
         .execute::<BoolArray>(exec_ctx)?
         .to_mask_fill_null_false(exec_ctx)
 }
@@ -350,12 +430,24 @@ pub(in crate::scan) fn apply_dict_codes_filter(
             && let Some(Some(cur_gen)) = gens.get(c_idx)
             && *cur_gen != cached.dyn_gen
         {
-            eval_dict_values_mask(
-                &program.conjuncts[c_idx],
-                target_path,
-                &cached.values_arr,
-                exec_ctx,
-            )?
+            let conj = &program.conjuncts[c_idx];
+            let values_arr = cached.values_arr.clone();
+            let new_mask = eval_dict_values_mask(conj, target_path, &values_arr, exec_ctx)?;
+            if dictionary.shared_values && *cur_gen > cached.dyn_gen {
+                snapshot.bindings.dictionaries.insert(
+                    (
+                        share_id,
+                        DictValuesKey::from_values_plan(&dictionary.values_plan),
+                        c_idx,
+                    ),
+                    CachedDictFilter {
+                        values_arr,
+                        val_mask: new_mask.clone(),
+                        dyn_gen: *cur_gen,
+                    },
+                );
+            }
+            new_mask
         } else {
             cached.val_mask
         };
@@ -408,8 +500,8 @@ pub(in crate::scan) fn apply_dict_codes_filter(
         Some(c_idx),
         &execution.morsel.plan,
     );
-    let still_needed = in_decode || live.filter_path(top_col, target_path);
-    let canon_col = program.should_canonicalize_dict_path(target_path);
+    let more_filters_need_path = live.filter_path(top_col, target_path);
+    let still_needed = in_decode || more_filters_need_path;
     let target_slot_opt = if target_path.parts().len() <= 1 {
         Some(program.slot_for_field_ordinal(top_col))
     } else {
@@ -427,23 +519,7 @@ pub(in crate::scan) fn apply_dict_codes_filter(
             );
         }
         if still_needed && let Some(target_slot) = target_slot_opt {
-            let mut values_arr = cached.values_arr;
-            if in_decode
-                && canon_col
-                && !values_arr.is_canonical()
-                && !CanonicalSlots::should_sparse_take(surv, values_arr.len())
-            {
-                values_arr = snapshot.bindings.dictionaries.values.get_or_insert_with(
-                    share_id,
-                    &values_arr,
-                    |v| {
-                        v.clone()
-                            .execute::<Canonical>(exec_ctx)
-                            .map(IntoArray::into_array)
-                    },
-                )?;
-            }
-            let full_dict = DictArray::try_new(codes_arr, values_arr)?.into_array();
+            let full_dict = DictArray::try_new(codes_arr, cached.values_arr)?.into_array();
             let dict_len = full_dict.len() as u64;
             if prev_rows.len() == dict_len && prev_rows.bounds() == Some(0..dict_len) {
                 execution
@@ -461,23 +537,7 @@ pub(in crate::scan) fn apply_dict_codes_filter(
             }
         }
     } else if still_needed && let Some(target_slot) = target_slot_opt {
-        let mut values_arr = cached.values_arr;
-        if in_decode
-            && canon_col
-            && !values_arr.is_canonical()
-            && !CanonicalSlots::should_sparse_take(codes_arr.len(), values_arr.len())
-        {
-            values_arr = snapshot.bindings.dictionaries.values.get_or_insert_with(
-                share_id,
-                &values_arr,
-                |v| {
-                    v.clone()
-                        .execute::<Canonical>(exec_ctx)
-                        .map(IntoArray::into_array)
-                },
-            )?;
-        }
-        let full_dict = DictArray::try_new(codes_arr, values_arr)?.into_array();
+        let full_dict = DictArray::try_new(codes_arr, cached.values_arr)?.into_array();
         execution
             .decode_cache
             .col_cache
@@ -540,4 +600,94 @@ pub(crate) fn apply_residual_filters_to_decoded(
 
     *live_rows = cur_rows;
     Ok(!decoded.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex_array::arrays::ConstantArray;
+    use vortex_array::dtype::{DType, Nullability, PType, StructFields};
+    use vortex_array::scalar::Scalar;
+    use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
+
+    use super::{expr_needs_canonical_dict_values, values_for_expr};
+    use crate::compile::EvidenceEvaluator;
+    use crate::morsel::{Shared, SharedArrayExt};
+    use crate::plan::{col, eq, like, lit, lt, not_eq};
+
+    #[test]
+    fn expr_needs_canonical_dict_values_only_for_ordered_utf8_binary() {
+        let utf8 = DType::Utf8(Nullability::NonNullable);
+        let bin = DType::Binary(Nullability::NonNullable);
+        let i64_dt = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let struct_dt = DType::Struct(
+            StructFields::new(["s"].into(), vec![utf8.clone()]),
+            Nullability::NonNullable,
+        );
+
+        let lt_str = lt(col("s"), lit("m")).bind(&struct_dt).unwrap();
+        let eq_str = eq(col("s"), lit("m")).bind(&struct_dt).unwrap();
+        let ne_str = not_eq(col("s"), lit("")).bind(&struct_dt).unwrap();
+        let like_str = like(col("s"), lit("%foo%")).bind(&struct_dt).unwrap();
+
+        assert!(expr_needs_canonical_dict_values(&lt_str, &utf8));
+        assert!(expr_needs_canonical_dict_values(&lt_str, &bin));
+        assert!(!expr_needs_canonical_dict_values(&lt_str, &i64_dt));
+        assert!(!expr_needs_canonical_dict_values(&eq_str, &utf8));
+        assert!(!expr_needs_canonical_dict_values(&ne_str, &utf8));
+        assert!(!expr_needs_canonical_dict_values(&like_str, &utf8));
+    }
+
+    #[test]
+    fn shared_values_canonicalize_lazily_once_for_ordered_preds_and_stay_raw_otherwise() {
+        let utf8 = DType::Utf8(Nullability::NonNullable);
+        let struct_dt = DType::Struct(
+            StructFields::new(["s"].into(), vec![utf8.clone()]),
+            Nullability::NonNullable,
+        );
+        let lt_a = lt(col("s"), lit("m")).bind(&struct_dt).unwrap();
+        let ne = not_eq(col("s"), lit("")).bind(&struct_dt).unwrap();
+
+        let raw: ArrayRef = ConstantArray::new(Scalar::from("hello"), 8).into_array();
+        assert!(!raw.is_canonical());
+        let shared = Shared::wrap(raw.clone());
+        assert!(shared.is::<Shared>());
+
+        // Non-ordered predicate unwraps to the raw uncanonical source without materializing `Shared`.
+        let untouched = values_for_expr(&shared, &ne);
+        assert_eq!(untouched.addr(), raw.addr());
+        assert!(
+            shared
+                .as_opt::<Shared>()
+                .unwrap()
+                .cached_canonical()
+                .is_none()
+        );
+
+        // Ordered predicate keeps the `Shared` wrapper so execution memoizes canonicalization once.
+        let ordered = values_for_expr(&shared, &lt_a);
+        assert_eq!(ordered.addr(), shared.addr());
+
+        let session = EvidenceEvaluator::default_session();
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let first = ordered
+            .clone()
+            .execute::<Canonical>(&mut ctx)
+            .unwrap()
+            .into_array();
+        let shared_view = shared.as_opt::<Shared>().unwrap();
+        let cached = shared_view
+            .cached_canonical()
+            .expect("Shared should cache canonical result after execute");
+        assert!(first.is_canonical());
+        assert_eq!(first.addr(), cached.addr());
+        assert_eq!(Shared::unwrap_current(&shared).addr(), cached.addr());
+
+        // Second execute returns the exact same cached canonical allocation.
+        let second = shared
+            .clone()
+            .execute::<Canonical>(&mut ctx)
+            .unwrap()
+            .into_array();
+        assert_eq!(first.addr(), second.addr());
+    }
 }

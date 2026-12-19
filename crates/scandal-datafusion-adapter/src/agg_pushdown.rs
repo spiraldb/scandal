@@ -143,7 +143,7 @@ impl PhysicalOptimizerRule for AggregatePushdownRule {
                         && partial_agg.fetch().is_none()
                         && matching_aggregates(partial_agg, agg_exec)
                         && let Some((scandal_exec, proj_exprs)) =
-                            extract_scandal_with_proj_exprs(partial_agg.input())
+                            extract_scandal_with_proj_exprs(partial_agg.input(), Some(partial_agg))
                         && scandal_exec.output_partitions() <= 1
                         && let Some(lowered) = try_lower_aggs_full(
                             partial_agg.aggr_expr(),
@@ -168,7 +168,7 @@ impl PhysicalOptimizerRule for AggregatePushdownRule {
                 | AggregateMode::Partial => {
                     let is_partial = *agg_exec.mode() == AggregateMode::Partial;
                     let Some((scandal_exec, proj_exprs)) =
-                        extract_scandal_with_proj_exprs(agg_exec.input())
+                        extract_scandal_with_proj_exprs(agg_exec.input(), Some(agg_exec))
                     else {
                         return Ok(Transformed::no(node));
                     };
@@ -279,7 +279,8 @@ fn stream_into_final(
     {
         return Ok(None);
     }
-    let Some((scan, projection)) = extract_scandal_with_proj_exprs(partial.input()) else {
+    let Some((scan, projection)) = extract_scandal_with_proj_exprs(partial.input(), Some(partial))
+    else {
         return Ok(None);
     };
     let Some(lowered) = try_lower_aggs_full(
@@ -312,8 +313,19 @@ fn preserve_fetched_partials(
     Ok(Transformed::no(node))
 }
 
+fn all_dynamic_filters_from_agg(scandal: &ScandalExec, agg: &AggregateExec) -> bool {
+    let produced = agg.dynamic_expressions_produced();
+    scandal.dynamic_filters().iter().all(|f| {
+        produced.iter().any(|p| {
+            Arc::ptr_eq(f, p)
+                || (f.expression_id().is_some() && f.expression_id() == p.expression_id())
+        })
+    })
+}
+
 fn extract_scandal_with_proj_exprs(
     plan: &Arc<dyn ExecutionPlan>,
+    owner_agg: Option<&AggregateExec>,
 ) -> Option<(Arc<ScandalExec>, Option<Vec<PhysicalExprRef>>)> {
     let mut cur = Arc::clone(plan);
     let mut composed_proj: Option<Vec<PhysicalExprRef>> = None;
@@ -327,9 +339,16 @@ fn extract_scandal_with_proj_exprs(
             let scandal = Arc::downcast::<ScandalExec>(cloned).ok()?;
             if scandal.has_deletes()
                 || scandal.has_inexact_pushed_filter()
-                || !scandal.dynamic_filters().is_empty()
                 || scandal.limit().is_some()
             {
+                return None;
+            }
+            if !scandal.dynamic_filters().is_empty() {
+                if let Some(agg) = owner_agg
+                    && all_dynamic_filters_from_agg(&scandal, agg)
+                {
+                    return Some((Arc::new(scandal.without_dynamic_filters()), composed_proj));
+                }
                 return None;
             }
             return Some((scandal, composed_proj));
@@ -523,7 +542,8 @@ fn try_rewrite_grouped_aggregate(agg: &AggregateExec) -> DFResult<Option<Arc<dyn
         return Ok(None);
     }
 
-    let Some((scandal_exec, proj_exprs)) = extract_scandal_with_proj_exprs(agg.input()) else {
+    let Some((scandal_exec, proj_exprs)) = extract_scandal_with_proj_exprs(agg.input(), None)
+    else {
         return Ok(None);
     };
     let table_schema = scandal_exec.table_schema().as_ref();

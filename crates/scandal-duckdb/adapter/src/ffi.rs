@@ -16,6 +16,7 @@ use crate::duckdb::DataChunk;
 use crate::duckdb::DuckdbStringMap;
 use crate::duckdb::Expression;
 use crate::duckdb::LogicalType;
+use crate::duckdb::TableFilterSet;
 use crate::duckdb::TableInitInput;
 use crate::duckdb::try_or;
 use crate::duckdb::try_or_else;
@@ -30,6 +31,7 @@ use crate::table_function::Cardinality;
 use crate::table_function::cardinality;
 use crate::table_function::deserialize;
 use crate::table_function::pushdown_complex_filter;
+use crate::table_function::pushdown_grouped_aggregates;
 use crate::table_function::pushdown_projection_aggregates;
 use crate::table_function::pushdown_projection_expression;
 use crate::table_function::serialize;
@@ -94,6 +96,72 @@ pub unsafe extern "C-unwind" fn duckdb_table_function_pushdown_projection_aggreg
     let input = unsafe { AggregatePushdownInput::borrow(input) };
     try_or(unsafe { &mut *error }, || {
         pushdown_projection_aggregates(bind, input)
+    })
+}
+
+/// Push grouped / DISTINCT / COUNT(DISTINCT) aggregate specification onto a Scandal scan.
+///
+/// Output columns emitted by the scan are `[k0..k(K-1), a0..a(M-1)]`.
+///
+/// # Safety
+/// Pointer/length pairs must be valid for the duration of the call.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C-unwind" fn duckdb_table_function_pushdown_grouped_aggregates(
+    bind: *mut c_void,
+    keys: *const cpp::duckdb_vx_expr,
+    keys_len: usize,
+    measure_kinds: *const *const c_char,
+    measure_exprs: *const cpp::duckdb_vx_expr,
+    measures_len: usize,
+    table_filters: cpp::duckdb_vx_table_filter_set,
+    column_ids: *const u64,
+    column_ids_len: usize,
+    error: *mut cpp::duckdb_vx_error,
+) -> bool {
+    let bind = unsafe { bind.cast::<BindState>().as_mut() }.vortex_expect("null pointer");
+    let table_filters = unsafe { TableFilterSet::borrow(table_filters) };
+    try_or(unsafe { &mut *error }, || {
+        let key_slice = if keys_len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(keys, keys_len) }
+        };
+        let key_exprs: Vec<_> = key_slice
+            .iter()
+            .map(|&e| unsafe { Expression::borrow(e) })
+            .collect();
+
+        let kind_slice = if measures_len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(measure_kinds, measures_len) }
+        };
+        let expr_slice = if measures_len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(measure_exprs, measures_len) }
+        };
+        let mut measures = Vec::with_capacity(measures_len);
+        for (&kind_ptr, &expr_ptr) in kind_slice.iter().zip(expr_slice.iter()) {
+            let kind = unsafe { std::ffi::CStr::from_ptr(kind_ptr) }
+                .to_str()
+                .map_err(|_| vortex_err!("invalid utf-8 grouped measure kind"))?;
+            let expr = if expr_ptr.is_null() {
+                None
+            } else {
+                Some(unsafe { Expression::borrow(expr_ptr) })
+            };
+            measures.push((kind, expr));
+        }
+
+        let col_ids = if column_ids_len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(column_ids, column_ids_len) }
+        };
+
+        pushdown_grouped_aggregates(bind, &key_exprs, &measures, table_filters, col_ids)
     })
 }
 

@@ -101,6 +101,128 @@ impl Slots<'_> {
         }
     }
 
+    /// Zero-expansion `DictArray` accumulation: indexes `values[code]` directly per group slot
+    /// without materializing an expanded row-length `PrimitiveArray`.
+    /// Floating-point input must be all valid (enforced by the caller).
+    pub(super) fn sum_dict(
+        &self,
+        kind: SlotSum,
+        codes: &PrimitiveArray,
+        values: &PrimitiveArray,
+        out: &DType,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        #[inline]
+        fn code_index<C>(code: C, values_len: usize) -> VortexResult<usize>
+        where
+            usize: TryFrom<C>,
+        {
+            let idx =
+                usize::try_from(code).map_err(|_| vortex_err!("dictionary code out of range"))?;
+            if idx >= values_len {
+                vortex_bail!("dictionary code {idx} out of range for values len {values_len}");
+            }
+            Ok(idx)
+        }
+
+        let code_valid = codes.validity()?.execute_mask(codes.len(), ctx)?;
+        let val_valid = values.validity()?.execute_mask(values.len(), ctx)?;
+        let all_valid = code_valid.all_true() && val_valid.all_true();
+        macro_rules! sum_float_dict {
+            ($vals:expr, $conv:expr) => {{
+                let vals = $vals;
+                match_each_integer_ptype!(codes.ptype(), |C| {
+                    let code_slice = codes.as_slice::<C>();
+                    if !C::PTYPE.is_unsigned_int() {
+                        for &c in code_slice {
+                            code_index(c, vals.len())?;
+                        }
+                    }
+                    self.floats_iter(kind, code_slice.iter().map(|&c| $conv(vals[c as usize])))
+                })
+            }};
+        }
+        match values.ptype() {
+            PType::F32 => sum_float_dict!(values.as_slice::<f32>(), f64::from),
+            PType::F64 => sum_float_dict!(values.as_slice::<f64>(), |v| v),
+            _ => {
+                if let SlotSum::Wide = kind {
+                    let mut sums = vec![None; self.counts.len()];
+                    match_each_integer_ptype!(values.ptype(), |T| {
+                        let vals = values.as_slice::<T>();
+                        match_each_integer_ptype!(codes.ptype(), |C| {
+                            let code_slice = codes.as_slice::<C>();
+                            for (row, (&c, &slot)) in code_slice.iter().zip(self.rows).enumerate() {
+                                if !all_valid && !code_valid.value(row) {
+                                    continue;
+                                }
+                                let idx = if C::PTYPE.is_unsigned_int() {
+                                    c as usize
+                                } else {
+                                    code_index(c, vals.len())?
+                                };
+                                if all_valid || val_valid.value(idx) {
+                                    *sums[slot as usize].get_or_insert(0i128) +=
+                                        i128::from(vals[idx]);
+                                }
+                            }
+                        });
+                    });
+                    let decimal = out
+                        .as_decimal_opt()
+                        .ok_or_else(|| vortex_err!("expected wide decimal"))?;
+                    return Ok(DecimalArray::from_option_iter(
+                        self.active.iter().map(|&s| sums[s]),
+                        *decimal,
+                    )
+                    .into_array());
+                }
+                macro_rules! reduce_dict {
+                    ($t:ty, $s:ty) => {{
+                        let vals = values.as_slice::<$t>();
+                        let mut states = vec![Partial::<$s>::default(); self.counts.len()];
+                        match_each_integer_ptype!(codes.ptype(), |C| {
+                            let code_slice = codes.as_slice::<C>();
+                            for (row, (&c, &slot)) in code_slice.iter().zip(self.rows).enumerate() {
+                                if !all_valid && !code_valid.value(row) {
+                                    continue;
+                                }
+                                let idx = if C::PTYPE.is_unsigned_int() {
+                                    c as usize
+                                } else {
+                                    code_index(c, vals.len())?
+                                };
+                                if all_valid || val_valid.value(idx) {
+                                    let state = &mut states[slot as usize];
+                                    let value = <$s as From<$t>>::from(vals[idx]);
+                                    state.count += 1;
+                                    if !state.overflow {
+                                        match <$s>::checked_add(state.sum, value) {
+                                            Some(sum) => state.sum = sum,
+                                            None => state.overflow = true,
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        self.finish_sum(kind, &states)
+                    }};
+                }
+                match values.ptype() {
+                    PType::I8 => reduce_dict!(i8, i64),
+                    PType::I16 => reduce_dict!(i16, i64),
+                    PType::I32 => reduce_dict!(i32, i64),
+                    PType::I64 => reduce_dict!(i64, i64),
+                    PType::U8 => reduce_dict!(u8, u64),
+                    PType::U16 => reduce_dict!(u16, u64),
+                    PType::U32 => reduce_dict!(u32, u64),
+                    PType::U64 => reduce_dict!(u64, u64),
+                    _ => vortex_bail!("unsupported slot sum dict input"),
+                }
+            }
+        }
+    }
+
     fn visit<T: Copy>(&self, values: &[T], valid: &Mask, mut f: impl FnMut(usize, T)) {
         let all = valid.all_true();
         for (row, (&value, &slot)) in values.iter().zip(self.rows).enumerate() {
@@ -136,6 +258,14 @@ impl Slots<'_> {
     // groups use sixteen interleaved sums merged by halving the lane count.
     // A skipped NaN occupies a lane even if it does not contribute to Count.
     fn floats<T: Copy + Into<f64>>(&self, kind: SlotSum, values: &[T]) -> VortexResult<ArrayRef> {
+        self.floats_iter(kind, values.iter().map(|&v| v.into()))
+    }
+
+    fn floats_iter(
+        &self,
+        kind: SlotSum,
+        values: impl Iterator<Item = f64>,
+    ) -> VortexResult<ArrayRef> {
         let (skip_sum, skip_count) = match kind {
             // A skipped NaN still makes a SumV2 partial nonempty.
             SlotSum::SumV2 { skip_nans } => (skip_nans, false),
@@ -155,10 +285,9 @@ impl Slots<'_> {
                 lanes.push(([0.0; LANES], 0usize));
             }
         }
-        for (&slot, &value) in self.rows.iter().zip(values) {
+        for (&slot, x) in self.rows.iter().zip(values) {
             let slot = slot as usize;
             let state = &mut states[slot];
-            let x = value.into();
             let nan = x.is_nan();
             state.count += u64::from(!skip_count || !nan);
             let x = if nan && skip_sum { 0.0 } else { x };

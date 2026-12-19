@@ -169,6 +169,86 @@ pub fn eval_group_by_chunk(
         .map(|k| eval_expr_preserving_encoding(batch, k))
         .collect::<VortexResult<_>>()?;
 
+    // Peel constant keys when multiple keys are present so remaining key(s) still hit the
+    // single-key `Dict` / `Boolean` / `Constant` / `Primitive` fast paths (e.g. ClickBench Q34:
+    // `GROUP BY 1, "URL"`).
+    if key_arrays.len() > 1 && key_arrays.iter().any(|k| k.is::<Constant>()) {
+        return eval_group_by_with_constant_keys(batch, key_arrays, aggs, ctx);
+    }
+
+    eval_group_by_key_arrays(batch, key_arrays, aggs, ctx)
+}
+
+fn eval_group_by_with_constant_keys(
+    batch: &ArrayRef,
+    key_arrays: Vec<ArrayRef>,
+    aggs: &[AggRequest],
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let total_keys = key_arrays.len();
+    let mut const_keys: Vec<(usize, Scalar)> = Vec::new();
+    let mut remaining_keys: Vec<ArrayRef> = Vec::with_capacity(total_keys);
+    for (idx, arr) in key_arrays.into_iter().enumerate() {
+        if let Some(const_key) = arr.as_opt::<Constant>() {
+            const_keys.push((idx, const_key.scalar().clone()));
+        } else {
+            remaining_keys.push(arr);
+        }
+    }
+
+    // All keys are constant: fold into a single group.
+    if remaining_keys.is_empty() {
+        let names = group_by_field_names(total_keys, aggs.len());
+        let mut cols = Vec::with_capacity(total_keys + aggs.len());
+        for (_, scalar) in const_keys {
+            cols.push(ConstantArray::new(scalar, 1).into_array());
+        }
+        let mut state = super::agg::AccumulatorSet::try_new(aggs)?;
+        state.accumulate_batch(batch, ctx)?;
+        for partial in state.export_partials()? {
+            let result = partial.ok_or_else(|| vortex_err!("missing grouped aggregate state"))?;
+            cols.push(ConstantArray::new(result, 1).into_array());
+        }
+        return Ok(StructArray::try_new(names, cols, 1, Validity::NonNullable)?.into_array());
+    }
+
+    let inner = eval_group_by_key_arrays(batch, remaining_keys, aggs, ctx)?;
+    let out_rows = inner.len();
+    let inner_struct = inner.as_opt::<Struct>().ok_or_else(|| {
+        vortex_err!(
+            "expected grouped aggregate output struct, got {}",
+            inner.encoding_id()
+        )
+    })?;
+    let num_remaining = total_keys - const_keys.len();
+
+    let names = group_by_field_names(total_keys, aggs.len());
+    let mut cols = Vec::with_capacity(total_keys + aggs.len());
+    let mut const_iter = const_keys.into_iter().peekable();
+    let mut rem_idx = 0;
+    for out_idx in 0..total_keys {
+        if const_iter.peek().is_some_and(|(idx, _)| *idx == out_idx) {
+            let Some((_, scalar)) = const_iter.next() else {
+                unreachable!("peeked constant key");
+            };
+            cols.push(ConstantArray::new(scalar, out_rows).into_array());
+        } else {
+            cols.push(inner_struct.unmasked_field(rem_idx).clone());
+            rem_idx += 1;
+        }
+    }
+    for agg_idx in 0..aggs.len() {
+        cols.push(inner_struct.unmasked_field(num_remaining + agg_idx).clone());
+    }
+    Ok(StructArray::try_new(names, cols, out_rows, Validity::NonNullable)?.into_array())
+}
+
+fn eval_group_by_key_arrays(
+    batch: &ArrayRef,
+    key_arrays: Vec<ArrayRef>,
+    aggs: &[AggRequest],
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
     // Fast paths for single-key GROUP BY / DISTINCT (covers ClickBench Q4/Q5/Q7/Q12/Q13/Q15/Q19/Q32-34).
     if key_arrays.len() == 1 {
         let key_arr = &key_arrays[0];

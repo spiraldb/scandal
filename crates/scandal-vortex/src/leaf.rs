@@ -37,7 +37,7 @@ use scandal::plan::{
     SortOrder, SplitAdvice, SplitCost,
 };
 
-use super::registry::{DecodedSegmentCache, VortexLayoutLowerer, VortexLowerCx};
+use super::registry::{DecodedSegmentCache, SegmentCacheTier, VortexLayoutLowerer, VortexLowerCx};
 
 /// `VortexLayoutLowerer` for Vortex `FlatLayout` (`vortex.flat`).
 #[derive(Debug, Default)]
@@ -87,7 +87,7 @@ impl VortexLayoutLowerer for FlatLowerer {
             preloaded,
             array_ctx: flat.array_ctx().clone(),
             array_tree: flat.array_tree().cloned(),
-            cache_segment: cx.retain_segments(),
+            cache_tier: cx.segment_cache_tier(),
             in_list_elements: cx.in_list_elements(),
             defer_canonical: cx.shared_state().defer_canonical(),
             decoded_cache: Arc::clone(cx.shared_state().decoded_segments()),
@@ -114,7 +114,7 @@ pub struct VortexFlatLeaf {
     preloaded: Option<BufferHandle>,
     array_ctx: ReadContext,
     array_tree: Option<ByteBuffer>,
-    cache_segment: bool,
+    cache_tier: SegmentCacheTier,
     in_list_elements: bool,
     defer_canonical: bool,
     decoded_cache: Arc<DecodedSegmentCache>,
@@ -152,7 +152,7 @@ impl VortexFlatLeaf {
     // consumers. Only physical windows, explicit shared-owner splits from
     // Scandal (`shared_owner`), and retained layouts justify decoded-segment reuse.
     fn should_cache_segment(&self, rows: Option<&RowSet>, shared_owner: bool) -> bool {
-        self.cache_segment
+        self.cache_tier != SegmentCacheTier::None
             || self.row_count < self.full_row_count
             || (self.in_list_elements && rows.is_some_and(|r| r.len() < self.row_count))
             || (shared_owner
@@ -189,6 +189,7 @@ impl VortexFlatLeaf {
         let full_rows = usize::try_from(self.full_row_count)
             .map_err(|e| vortex_err!("FlatLayout row count overflow: {e}"))?;
 
+        let is_pinned = self.cache_tier == SegmentCacheTier::Pinned;
         let decode_fn = || -> VortexResult<ArrayRef> {
             // An array can retain a view of its input. The decoded cache
             // has an independent lifetime and cannot hold the scheduler's
@@ -221,7 +222,7 @@ impl VortexFlatLeaf {
                         .execute::<Canonical>(&mut exec_ctx)?
                         .into_array();
                     raw = DictArray::try_new(dict.codes().clone(), canon_vals)?.into_array();
-                } else if self.cache_segment
+                } else if is_pinned
                     && !self.dtype.is_struct()
                     && !matches!(self.dtype, DType::List(..))
                 {
@@ -236,7 +237,7 @@ impl VortexFlatLeaf {
             self.decoded_cache.decode_segment(
                 self.object_id,
                 *seg_id,
-                self.cache_segment,
+                is_pinned,
                 buf.len(),
                 decode_fn,
             )
@@ -310,7 +311,7 @@ impl LeafNode for VortexFlatLeaf {
             preloaded: self.preloaded.clone(),
             array_ctx: self.array_ctx.clone(),
             array_tree: self.array_tree.clone(),
-            cache_segment: self.cache_segment,
+            cache_tier: self.cache_tier,
             defer_canonical: self.defer_canonical,
             decoded_cache: Arc::clone(&self.decoded_cache),
             object_id: self.object_id,
@@ -331,7 +332,7 @@ impl LeafNode for VortexFlatLeaf {
         // (`self.cache_segment == true` and admitted into `DecodedSegmentCache::pinned`),
         // keeping `reads()` strictly monotonic across concurrent workers even when FIFO-bounded
         // transient entries in `DecodedSegmentCache` are evicted.
-        if self.cache_segment
+        if self.cache_tier == SegmentCacheTier::Pinned
             && self
                 .decoded_cache
                 .get_pinned_for_object(self.object_id, *self.segment_id)

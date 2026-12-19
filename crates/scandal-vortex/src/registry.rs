@@ -938,6 +938,18 @@ impl VortexSharedState {
     }
 }
 
+/// Caching tier for decoded [`crate::VortexFlatLeaf`] segments in [`DecodedSegmentCache`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SegmentCacheTier {
+    /// Do not retain the decoded segment beyond a single read unless sliced across windows.
+    #[default]
+    None,
+    /// Retain in the FIFO-bounded `transient` tier (e.g. sub-windowed single-flat `Dict` values).
+    Transient,
+    /// Retain in the monotonic `pinned` tier up to `pinned_budget_bytes` (e.g. multi-chunk `Dict` values).
+    Pinned,
+}
+
 /// Context passed to [`VortexLayoutLowerer::lower`] during recursive layout lowering.
 #[derive(Clone)]
 pub struct VortexLowerCx {
@@ -948,7 +960,7 @@ pub struct VortexLowerCx {
     next_share_id: Arc<AtomicU64>,
     row_window: Option<Range<u64>>,
     target_morsel_rows: Option<u64>,
-    retain_segments: bool,
+    segment_cache_tier: SegmentCacheTier,
     in_list_elements: bool,
     is_partitioned_struct: bool,
     is_exhaustive_morsel_split: bool,
@@ -1005,7 +1017,7 @@ impl VortexLowerCx {
             next_share_id,
             row_window: None,
             target_morsel_rows: Some(super::DEFAULT_VORTEX_MORSEL_ROWS),
-            retain_segments: false,
+            segment_cache_tier: SegmentCacheTier::None,
             in_list_elements: false,
             is_partitioned_struct: false,
             is_exhaustive_morsel_split: false,
@@ -1181,18 +1193,35 @@ impl VortexLowerCx {
             .with_object_identity(None)
     }
 
-    /// Marks lowered `FlatLayout` leaves in this subtree (e.g. `Dict` `values` or `List` `elements`)
-    /// to retain decoded segment arrays across morsels in [`DecodedSegmentCache`].
+    /// Marks lowered `FlatLayout` leaves in this subtree (e.g. multi-chunk `Dict` `values`)
+    /// to retain decoded segment arrays across morsels in [`DecodedSegmentCache`]'s pinned tier.
     #[must_use]
     pub fn with_retained_segments(mut self) -> Self {
-        self.retain_segments = true;
+        self.segment_cache_tier = SegmentCacheTier::Pinned;
         self
     }
 
-    /// Returns `true` if `FlatLayout` leaves should retain decoded segments in [`DecodedSegmentCache`].
+    /// Marks lowered `FlatLayout` leaves in this subtree (e.g. sub-windowed single-flat `Dict`
+    /// `values`) to retain decoded segment arrays in [`DecodedSegmentCache`]'s FIFO-bounded
+    /// transient tier without pinning scan-wide memory.
+    #[must_use]
+    pub(crate) fn with_transient_segments(mut self) -> Self {
+        if self.segment_cache_tier == SegmentCacheTier::None {
+            self.segment_cache_tier = SegmentCacheTier::Transient;
+        }
+        self
+    }
+
+    /// Returns the caching tier configured for `FlatLayout` leaves in this subtree.
+    #[must_use]
+    pub(crate) const fn segment_cache_tier(&self) -> SegmentCacheTier {
+        self.segment_cache_tier
+    }
+
+    /// Returns `true` if `FlatLayout` leaves should pin decoded segments in [`DecodedSegmentCache`].
     #[must_use]
     pub fn retain_segments(&self) -> bool {
-        self.retain_segments
+        self.segment_cache_tier == SegmentCacheTier::Pinned
     }
 
     /// Marks this lowering context as inside a [`Plan::List`] `elements` subtree so `FlatLayout`

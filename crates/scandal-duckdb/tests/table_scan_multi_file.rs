@@ -370,8 +370,8 @@ fn aggregate_pushdown_resolves_table_columns_and_preserves_fallbacks() -> Vortex
             "SELECT SUM(m) FROM (SELECT MAX(id) AS m FROM {t}) q",
             false,
         )?;
+        check_reduction(&conn, &source, "COUNT(*)", true)?;
         for projection in [
-            "COUNT(*)",
             "COUNT(DISTINCT id)",
             "MAX(id), SUM(cat) FILTER (WHERE id > 12)",
             "SUM(id % 3)",
@@ -1227,12 +1227,12 @@ fn deferred_fetch_preserves_ties_filters_and_file_positions() -> VortexResult<()
                 files.join(" UNION ALL ")
             ))?;
             let source = format!("scandal_{format}('{}/*.{format}')", dir.path().display());
-            check_reduction(&conn, &source, "COUNT(*)", part == 0)?;
+            check_reduction(&conn, &source, "COUNT(*)", true)?;
             check_aggregate_plan(
                 &conn,
                 &source,
                 "SELECT COUNT(*) FROM {t} WHERE cat = 3",
-                part == 0,
+                true,
             )?;
             check_aggregate_plan(
                 &conn,
@@ -1895,6 +1895,157 @@ fn local_footer_cache_reuses_aged_files_and_invalidates_on_replace() -> VortexRe
 }
 
 #[test]
+fn multi_file_footer_cache_reuses_aged_files_and_invalidates_on_replace() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let opens = Arc::new(AtomicUsize::new(0));
+    let format = Arc::new(CountingFormat {
+        inner: Arc::new(scandal_parquet::ParquetFormat::new(
+            <vortex::session::VortexSession as vortex::VortexSessionDefault>::default(),
+        )),
+        opens: Arc::clone(&opens),
+    });
+    db.register_table_scan(
+        "counting_parquet_multi",
+        scandal_duckdb::TableScan::reader("parquet", format).with_remote_footer_reuse(),
+    )?;
+    let conn = db.connect()?;
+    let past = SystemTime::now() - Duration::from_secs(5);
+    let paths: Vec<_> = (0..3)
+        .map(|i| {
+            let p = dir.path().join(format!("part_{i}.parquet"));
+            conn.query(&format!(
+                "COPY (SELECT i FROM range(20) t(i)) TO '{}' (FORMAT parquet)",
+                p.display()
+            ))?;
+            File::options()
+                .write(true)
+                .open(&p)
+                .map_err(|e| vortex_err!("open: {e}"))?
+                .set_modified(past)
+                .map_err(|e| vortex_err!("set_modified: {e}"))?;
+            Ok(p)
+        })
+        .collect::<VortexResult<_>>()?;
+    let sql = format!(
+        "SELECT COUNT(*) FROM counting_parquet_multi(['{}', '{}', '{}'])",
+        paths[0].display(),
+        paths[1].display(),
+        paths[2].display()
+    );
+
+    assert_eq!(
+        format!("{:?}", rows(&conn, &sql)?),
+        format!("{:?}", rows(&conn, "SELECT 60::BIGINT")?)
+    );
+    assert_eq!(
+        opens.load(Ordering::Relaxed),
+        3,
+        "cold multi-file bind+scan opens each file once"
+    );
+
+    // Second query hits the stat-validated local footer cache for all 3 files without calling open().
+    assert_eq!(
+        format!("{:?}", rows(&conn, &sql)?),
+        format!("{:?}", rows(&conn, "SELECT 60::BIGINT")?)
+    );
+    assert_eq!(
+        opens.load(Ordering::Relaxed),
+        3,
+        "warm multi-file query reuses all cached footers"
+    );
+
+    // Overwrite the second file: only that file invalidates and reopens.
+    conn.query(&format!(
+        "COPY (SELECT i FROM range(35) t(i)) TO '{}' (FORMAT parquet)",
+        paths[1].display()
+    ))?;
+    assert_eq!(
+        format!("{:?}", rows(&conn, &sql)?),
+        format!("{:?}", rows(&conn, "SELECT 75::BIGINT")?)
+    );
+    assert_eq!(
+        opens.load(Ordering::Relaxed),
+        4,
+        "only the replaced file must reopen its footer"
+    );
+    Ok(())
+}
+
+#[test]
+fn multi_file_count_star_through_view_pushes_aggregate() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    for (file, n) in [(0, 100), (1, 250), (2, 400)] {
+        let path = dir.path().join(format!("part_{file}.vortex"));
+        conn.query(&format!(
+            "COPY (SELECT i::BIGINT AS id FROM range({n}) t(i)) TO '{}' (FORMAT vortex)",
+            path.display()
+        ))?;
+    }
+    conn.query(&format!(
+        "CREATE VIEW hits AS SELECT * FROM scandal_vortex('{}/part_*.vortex')",
+        dir.path().display()
+    ))?;
+    let explain = format!("{:?}", rows(&conn, "EXPLAIN SELECT COUNT(*) FROM hits")?);
+    assert!(
+        explain.contains("count(*)"),
+        "expected pushed count(*) aggregate in plan:\n{explain}"
+    );
+    assert!(
+        !explain.contains("UNGROUPED_AGGREGATE"),
+        "expected UNGROUPED_AGGREGATE to be eliminated by pushdown:\n{explain}"
+    );
+    assert_eq!(
+        format!("{:?}", rows(&conn, "SELECT COUNT(*) FROM hits")?),
+        format!("{:?}", rows(&conn, "SELECT 750::BIGINT")?)
+    );
+    Ok(())
+}
+
+#[test]
+fn multi_file_octet_length_pushes_byte_length() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    for (file, prefix) in [(0, "a"), (1, "abcd")] {
+        let path = dir.path().join(format!("part_{file}.vortex"));
+        conn.query(&format!(
+            "COPY (SELECT (i % 7)::INTEGER AS cid, CASE WHEN i % 5 = 0 THEN '' ELSE '{prefix}-' || (i % 13)::VARCHAR END AS url FROM range(200) t(i)) TO '{}' (FORMAT vortex)",
+            path.display()
+        ))?;
+    }
+    conn.query(&format!(
+        "CREATE VIEW hits AS SELECT * FROM scandal_vortex('{}/part_*.vortex')",
+        dir.path().display()
+    ))?;
+    let sql = "SELECT cid, AVG(strlen(url)) AS l, COUNT(*) AS c FROM hits WHERE url <> '' GROUP BY cid ORDER BY cid";
+    let explain = format!("{:?}", rows(&conn, &format!("EXPLAIN {sql}"))?);
+    assert!(
+        explain.contains("byte_length"),
+        "expected pushed byte_length projection in plan:\n{explain}"
+    );
+    conn.query(
+        "CREATE TABLE native AS SELECT (i % 7)::INTEGER AS cid, CASE WHEN i % 5 = 0 THEN '' ELSE 'a-' || (i % 13)::VARCHAR END AS url FROM range(200) t(i) UNION ALL SELECT (i % 7)::INTEGER AS cid, CASE WHEN i % 5 = 0 THEN '' ELSE 'abcd-' || (i % 13)::VARCHAR END AS url FROM range(200) t(i)"
+    )?;
+    assert_eq!(
+        format!("{:?}", rows(&conn, sql)?),
+        format!(
+            "{:?}",
+            rows(
+                &conn,
+                "SELECT cid, AVG(strlen(url)) AS l, COUNT(*) AS c FROM native WHERE url <> '' GROUP BY cid ORDER BY cid"
+            )?
+        )
+    );
+    Ok(())
+}
+
+#[test]
 fn distinct_count_stats_unlock_partial_aggregate_below_join() -> VortexResult<()> {
     let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
     let db = Database::open_in_memory()?;
@@ -1934,5 +2085,309 @@ fn distinct_count_stats_unlock_partial_aggregate_below_join() -> VortexResult<()
     let actual = rows(&conn, &sql)?;
     let expected = rows(&conn, "SELECT 10::BIGINT, 2000::BIGINT")?;
     assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+    Ok(())
+}
+
+#[test]
+fn grouped_and_distinct_aggregate_pushdown_matches_native() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    write_files(&conn, dir.path())?;
+
+    let vx = format!("scandal_vortex('{}/*.vortex')", dir.path().display());
+    let pq = format!("scandal_parquet('{}/*.parquet')", dir.path().display());
+
+    // All-NULL and empty edge cases (kept in a separate directory from the `*.vortex` glob).
+    let edge_dir = dir.path().join("edges");
+    std::fs::create_dir(&edge_dir).map_err(|e| vortex_err!("mkdir: {e}"))?;
+    conn.query("CREATE TABLE all_null AS SELECT i::INTEGER AS g, NULL::INTEGER AS v, NULL::VARCHAR AS s FROM range(0, 50) t(i)")?;
+    let all_null_vx = edge_dir.join("all_null.vortex");
+    conn.query(&format!(
+        "COPY all_null TO '{}' (FORMAT vortex)",
+        all_null_vx.display()
+    ))?;
+    conn.query("CREATE TABLE empty_t (g INTEGER, v INTEGER, s VARCHAR)")?;
+    let empty_vx = edge_dir.join("empty.vortex");
+    conn.query(&format!(
+        "COPY empty_t TO '{}' (FORMAT vortex)",
+        empty_vx.display()
+    ))?;
+
+    let queries = [
+        // Ungrouped COUNT(DISTINCT ...) (ClickBench Q4 / Q5 shape)
+        "SELECT COUNT(DISTINCT s) FROM {t}",
+        "SELECT COUNT(DISTINCT cat) FROM {t}",
+        "SELECT COUNT(DISTINCT id) FROM {t}",
+        // SELECT DISTINCT
+        "SELECT DISTINCT cat FROM {t} ORDER BY cat",
+        "SELECT DISTINCT cat, s FROM {t} ORDER BY cat, s NULLS FIRST LIMIT 25",
+        // GROUP BY with COUNT(*), COUNT(col), SUM, MIN, MAX, AVG (signed int & float)
+        "SELECT cat, COUNT(*) AS c, COUNT(s) AS cs, SUM(cat) AS sc, MIN(cat) AS mn, MAX(cat) AS mx, AVG(cat) AS av FROM {t} GROUP BY cat ORDER BY cat",
+        "SELECT cat, SUM(val) AS sv, MAX(val) AS mv, AVG(val) AS av FROM {t} GROUP BY cat ORDER BY cat",
+        // GROUP BY with HAVING + ORDER BY + LIMIT
+        "SELECT cat, COUNT(*) AS c FROM {t} WHERE s IS NOT NULL GROUP BY cat HAVING COUNT(*) > 25000 ORDER BY c DESC, cat LIMIT 5",
+        // GROUP BY + COUNT(DISTINCT ...) alone and mixed with other aggregates
+        "SELECT cat, COUNT(DISTINCT s) AS ds FROM {t} GROUP BY cat ORDER BY cat",
+        "SELECT cat, COUNT(*) AS c, SUM(cat) AS sc, AVG(val) AS av, COUNT(DISTINCT s) AS ds FROM {t} GROUP BY cat ORDER BY cat",
+        // Projection between aggregate and scan (ClickBench Q27 & Q34 shapes)
+        "SELECT cat, AVG(strlen(s)) AS l, COUNT(*) AS c FROM {t} WHERE s IS NOT NULL GROUP BY cat ORDER BY cat",
+        "SELECT 1, s, COUNT(*) AS c FROM {t} GROUP BY 1, s ORDER BY c DESC, s NULLS FIRST LIMIT 10",
+    ];
+
+    for source in [&vx, &pq] {
+        for q in queries {
+            assert_same(&conn, source, q)?;
+        }
+    }
+
+    // Verify EXPLAIN shows pushed grouped/distinct keys & measures for single-key shapes
+    // and leaves multi-key grouped COUNT(DISTINCT) to DuckDB.
+    for (q, expect_pushed, expect_measures) in [
+        ("SELECT COUNT(DISTINCT s) FROM {t}", true, false),
+        ("SELECT DISTINCT cat FROM {t}", true, false),
+        (
+            "SELECT cat, COUNT(*), SUM(cat), AVG(val), MIN(cat), MAX(cat) FROM {t} GROUP BY cat",
+            true,
+            true,
+        ),
+        (
+            "SELECT cat, COUNT(DISTINCT s) FROM {t} GROUP BY cat",
+            false,
+            false,
+        ),
+    ] {
+        let explain = format!(
+            "{:?}",
+            rows(&conn, &format!("EXPLAIN {}", q.replace("{t}", &vx)))?
+        );
+        assert_eq!(
+            explain.contains("Grouped Keys"),
+            expect_pushed,
+            "unexpected Grouped Keys pushdown={expect_pushed} in EXPLAIN for `{q}`:\n{explain}"
+        );
+        if expect_measures {
+            assert!(
+                explain.contains("Grouped Measures"),
+                "expected Grouped Measures pushdown in EXPLAIN for `{q}`:\n{explain}"
+            );
+        }
+    }
+
+    // All-NULL and empty table parity.
+    for (native_t, path) in [("all_null", &all_null_vx), ("empty_t", &empty_vx)] {
+        let src = format!("scandal_vortex('{}')", path.display());
+        for q in [
+            "SELECT COUNT(DISTINCT s) FROM {t}",
+            "SELECT COUNT(DISTINCT v) FROM {t}",
+            "SELECT g, COUNT(*), COUNT(v), SUM(v), MIN(v), MAX(v), AVG(v) FROM {t} GROUP BY g ORDER BY g",
+        ] {
+            let expected = rows(&conn, &q.replace("{t}", native_t))?;
+            let actual = rows(&conn, &q.replace("{t}", &src))?;
+            assert_eq!(
+                format!("{actual:?}"),
+                format!("{expected:?}"),
+                "{native_t} differs on `{q}`"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn grouped_avg_bigint_and_q27_shape_matches_native() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+
+    // Use wide i32 counter_id values (beyond compressed_materialization narrowing)
+    // and include NULLs, empty strings, all-NULL group, and large i64 values.
+    conn.query(
+        "CREATE TABLE q27_data AS
+         SELECT
+             CASE (i % 5)
+                 WHEN 0 THEN -2000000000::INTEGER
+                 WHEN 1 THEN 0::INTEGER
+                 WHEN 2 THEN 123456789::INTEGER
+                 WHEN 3 THEN 2000000000::INTEGER
+                 ELSE NULL::INTEGER
+             END AS counter_id,
+             CASE
+                 WHEN i % 7 = 0 THEN ''
+                 WHEN i % 11 = 0 THEN NULL
+                 ELSE repeat('a', (i % 200)::INTEGER)
+             END AS url,
+             CASE
+                 WHEN (i % 5) = 3 THEN NULL::BIGINT
+                 WHEN i % 4 = 0 THEN 9223372036854775807::BIGINT
+                 WHEN i % 4 = 1 THEN (-9223372036854775807::BIGINT - 1::BIGINT)
+                 WHEN i % 4 = 2 THEN 9007199254740993::BIGINT
+                 ELSE NULL::BIGINT
+             END AS big_v
+         FROM range(0, 5000) t(i)",
+    )?;
+    let q27_vx = dir.path().join("q27.vortex");
+    conn.query(&format!(
+        "COPY q27_data TO '{}' (FORMAT vortex)",
+        q27_vx.display()
+    ))?;
+    let empty_vx = dir.path().join("q27_empty.vortex");
+    conn.query("CREATE TABLE q27_empty (counter_id INTEGER, url VARCHAR, big_v BIGINT)")?;
+    conn.query(&format!(
+        "COPY q27_empty TO '{}' (FORMAT vortex)",
+        empty_vx.display()
+    ))?;
+
+    let q27 = "SELECT counter_id, AVG(STRLEN(url)) AS l, COUNT(*) AS c \
+               FROM {t} WHERE url <> '' GROUP BY counter_id HAVING COUNT(*) > 50 \
+               ORDER BY l DESC NULLS LAST, counter_id NULLS LAST LIMIT 25";
+    let q_big = "SELECT counter_id, AVG(big_v) AS av, COUNT(*) AS c \
+                 FROM {t} GROUP BY counter_id ORDER BY counter_id NULLS LAST";
+
+    for (native_t, path) in [("q27_data", &q27_vx), ("q27_empty", &empty_vx)] {
+        let src = format!("scandal_vortex('{}')", path.display());
+        for q in [q27, q_big] {
+            let expected = rows(&conn, &q.replace("{t}", native_t))?;
+            let actual = rows(&conn, &q.replace("{t}", &src))?;
+            assert_eq!(
+                format!("{actual:?}"),
+                format!("{expected:?}"),
+                "{native_t} differs on `{q}`"
+            );
+        }
+    }
+
+    let src = format!("scandal_vortex('{}')", q27_vx.display());
+    for q in [q27, q_big] {
+        let explain = format!(
+            "{:?}",
+            rows(&conn, &format!("EXPLAIN {}", q.replace("{t}", &src)))?
+        );
+        assert!(
+            explain.contains("Grouped Keys") && explain.contains("Grouped Measures"),
+            "expected Grouped Keys + Grouped Measures pushdown in EXPLAIN for `{q}`:\n{explain}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn distinct_pushdown_preserves_column_order_and_bindings() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+
+    conn.query(
+        "CREATE TABLE distinct_t AS
+         SELECT
+             (i % 7)::INTEGER AS a,
+             (i % 11)::INTEGER AS b
+         FROM range(0, 500) t(i)",
+    )?;
+    let vx_path = dir.path().join("distinct_t.vortex");
+    conn.query(&format!(
+        "COPY distinct_t TO '{}' (FORMAT vortex)",
+        vx_path.display()
+    ))?;
+
+    let src = format!("scandal_vortex('{}')", vx_path.display());
+    for q in [
+        "SELECT DISTINCT a FROM {t} WHERE b = 5 ORDER BY a",
+        "SELECT DISTINCT b, a FROM {t} ORDER BY b, a",
+        "SELECT DISTINCT a + 1 AS x, b FROM {t} ORDER BY x, b",
+    ] {
+        let expected = rows(&conn, &q.replace("{t}", "distinct_t"))?;
+        let actual = rows(&conn, &q.replace("{t}", &src))?;
+        assert_eq!(
+            format!("{actual:?}"),
+            format!("{expected:?}"),
+            "distinct mismatch on `{q}`"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn grouped_avg_all_null_under_ieee_floating_point_ops_returns_null() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+
+    conn.query("SET ieee_floating_point_ops = true")?;
+    conn.query(
+        "CREATE TABLE avg_null_t AS
+         SELECT
+             (i % 3)::INTEGER AS g,
+             CASE WHEN (i % 3) = 1 THEN NULL::DOUBLE ELSE (i * 0.5)::DOUBLE END AS f64_v,
+             CASE WHEN (i % 3) = 1 THEN NULL::INTEGER ELSE (i % 17)::INTEGER END AS i32_v,
+             CASE WHEN (i % 3) = 1 THEN NULL::BIGINT ELSE (i * 10)::BIGINT END AS i64_v
+         FROM range(0, 300) t(i)",
+    )?;
+    let vx_path = dir.path().join("avg_null_t.vortex");
+    conn.query(&format!(
+        "COPY avg_null_t TO '{}' (FORMAT vortex)",
+        vx_path.display()
+    ))?;
+
+    let src = format!("scandal_vortex('{}')", vx_path.display());
+    for q in [
+        "SELECT g, AVG(f64_v) AS av FROM {t} GROUP BY g ORDER BY g",
+        "SELECT g, AVG(i32_v) AS av FROM {t} GROUP BY g ORDER BY g",
+        "SELECT g, AVG(i64_v) AS av FROM {t} GROUP BY g ORDER BY g",
+    ] {
+        let expected = rows(&conn, &q.replace("{t}", "avg_null_t"))?;
+        let actual = rows(&conn, &q.replace("{t}", &src))?;
+        assert_eq!(
+            format!("{actual:?}"),
+            format!("{expected:?}"),
+            "AVG mismatch under ieee_floating_point_ops=true on `{q}`"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn grouped_topn_dynamic_filter_does_not_misindex_physical_columns() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+
+    // Physical column 0 (`order_key: INTEGER`) differs in both domain and type from the
+    // grouped key columns (`ship_day: SMALLINT`, `flag: VARCHAR`). `ORDER BY ... LIMIT`
+    // installs Top-N dynamic filters on output slot 0; rewritten grouped GETs must not
+    // apply those filters against physical column 0.
+    conn.query(
+        "CREATE TABLE topn_grp_t AS
+         SELECT
+             (i + 1000)::INTEGER AS order_key,
+             ((i % 200) - 50)::SMALLINT AS ship_day,
+             CASE (i % 3) WHEN 0 THEN 'A' WHEN 1 THEN 'B' ELSE 'C' END AS flag
+         FROM range(0, 6000) t(i)",
+    )?;
+    let vx_path = dir.path().join("topn_grp_t.vortex");
+    conn.query(&format!(
+        "COPY topn_grp_t TO '{}' (FORMAT vortex)",
+        vx_path.display()
+    ))?;
+
+    let src = format!("scandal_vortex('{}')", vx_path.display());
+    let sql = "SELECT ship_day, flag, COUNT(*) AS c \
+               FROM {t} WHERE order_key <= 4000 \
+               GROUP BY ship_day, flag \
+               ORDER BY ship_day, flag \
+               LIMIT 15";
+    let expected = rows(&conn, &sql.replace("{t}", "topn_grp_t"))?;
+    let actual = rows(&conn, &sql.replace("{t}", &src))?;
+    assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+
     Ok(())
 }

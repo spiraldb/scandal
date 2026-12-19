@@ -127,6 +127,12 @@ impl SubtreeRequest {
 }
 
 impl ExpansionRequest {
+    /// Overrides the advisory worker count passed to a file/subtree expansion.
+    pub(crate) fn with_expected_workers(mut self, expected_workers: usize) -> Self {
+        self.request.hints.expected_workers = expected_workers.max(1);
+        self
+    }
+
     /// A parent window retains its row coordinates and its delete vector.
     pub(crate) fn for_window(&self, dtype: &DType) -> Self {
         let mut child = self.clone().after_file_expansion();

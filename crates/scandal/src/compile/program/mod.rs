@@ -18,7 +18,7 @@ pub use eq_set::EqSet;
 use std::fmt;
 use std::sync::Arc;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
@@ -105,9 +105,6 @@ pub(crate) struct ScanProgram {
     /// `Some(col)` for a scalar aggregate where all measures are `Min`/`Max` on the
     /// exact same top-level `col` (enabling single-column extremal self-pruning).
     pub(crate) extremal_self_prune_col: Option<FieldOrdinal>,
-    /// Arbitrary-depth [`FieldPath`]s whose `Plan::Dict` `values` are ONLY consumed by
-    /// negative-cost, safe-on-values projection subexpressions (e.g. `cast(byte_length($.a.b.url) as i64?)`).
-    pub(super) dict_pushdown_only_paths: FxHashSet<FieldPath>,
     /// Scan-shared monotonic `DynamicExprUpdates` trackers aligned 1-to-1 with `self.conjuncts`
     /// so lazily-spawned workers observe the exact same `dyn_gen` as existing workers.
     dyn_updates: SharedDynamicUpdates,
@@ -286,7 +283,6 @@ impl ScanProgram {
         } else {
             None
         };
-        let dict_pushdown_only_paths = Self::compute_dict_pushdown_only_paths(&emit, &conjuncts);
         let dyn_updates = SharedDynamicUpdates(
             conjuncts
                 .iter()
@@ -343,7 +339,6 @@ impl ScanProgram {
             slot_by_field_id,
             field_consumers,
             extremal_self_prune_col,
-            dict_pushdown_only_paths,
             dyn_updates,
         }
     }

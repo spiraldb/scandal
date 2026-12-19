@@ -221,7 +221,6 @@ pub(super) fn resolve_lists(
                     &[FieldMask::All],
                     &plan_path.push(step),
                     None,
-                    false,
                     exec_ctx,
                 )
             };

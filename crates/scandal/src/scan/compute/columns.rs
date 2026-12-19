@@ -70,7 +70,6 @@ impl ColumnTask {
                 &[FieldMask::All],
                 &PlanPath::root().push(PlanStep::Field(field.index)),
                 field.path.as_ref(),
-                true,
                 ctx,
             ) {
                 Ok(array) => array,

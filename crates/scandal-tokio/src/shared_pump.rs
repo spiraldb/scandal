@@ -86,6 +86,8 @@ struct HotCounters {
     physical_gets: AtomicU64,
     bytes_read: AtomicU64,
     tasks: AtomicUsize,
+    /// Number of in-flight reads currently owned by inline `drive_inline_sync` calls on this pump.
+    inline_in_flight: AtomicUsize,
 }
 
 #[derive(Debug)]
@@ -116,6 +118,7 @@ impl SharedPumpTelemetry {
                 physical_gets: AtomicU64::new(0),
                 bytes_read: AtomicU64::new(0),
                 tasks: AtomicUsize::new(0),
+                inline_in_flight: AtomicUsize::new(0),
             },
         }
     }
@@ -454,8 +457,15 @@ impl SharedIoPump {
         }
         if self.io_driver.supports_inline_reads() {
             self.drive_inline_sync(INLINE_SYNC_KICK_BUDGET, session_id);
-            if !self.scheduler.needs_driver() {
-                return;
+            if !self.scheduler.has_queued_reads() {
+                let in_flight = self.scheduler.in_flight_reads();
+                let inline = self.telemetry.hot.inline_in_flight.load(Ordering::Acquire);
+                // Only wake the background pump when reads remain queued or an external host
+                // (not a sibling inline worker on this pump) holds an in-flight read whose
+                // retry would otherwise have no driver.
+                if in_flight == 0 || inline >= in_flight {
+                    return;
+                }
             }
         }
 
@@ -485,9 +495,29 @@ impl SharedIoPump {
         while executed < max_reads && !self.permanently_closed.load(Ordering::Acquire) {
             let batch_limit = (max_reads - executed).min(INLINE_SYNC_TAKE_BATCH);
             let reads = self.scheduler.issue_owned_reads(session_id, batch_limit);
-            if reads.len() == 0 {
+            let read_count = reads.len();
+            if read_count == 0 {
                 break;
             }
+            struct InlineInFlightGuard<'a> {
+                counter: &'a AtomicUsize,
+                count: usize,
+            }
+            impl Drop for InlineInFlightGuard<'_> {
+                fn drop(&mut self) {
+                    if self.count > 0 {
+                        self.counter.fetch_sub(self.count, Ordering::AcqRel);
+                    }
+                }
+            }
+            self.telemetry
+                .hot
+                .inline_in_flight
+                .fetch_add(read_count, Ordering::AcqRel);
+            let _inline_guard = InlineInFlightGuard {
+                counter: &self.telemetry.hot.inline_in_flight,
+                count: read_count,
+            };
             // Keep fallback operations in this scope until all inline calls
             // survive. A panic then retires the whole unsubmitted tail.
             let mut fallback = Vec::new();
@@ -1607,6 +1637,63 @@ mod tests {
                 u64::try_from(total_reads).unwrap_or(0)
             );
             pump.stop_background_nonblocking();
+            Ok::<(), vortex_error::VortexError>(())
+        })
+    }
+
+    #[test]
+    fn in_flight_inline_read_does_not_wake_background_pump() -> VortexResult<()> {
+        let rt = TokioBuilder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| vortex_err!("tokio runtime: {e}"))?;
+
+        let sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let obj = sched.register(ObjectSpec::new(
+            ObjectIdentity::named("mem://inline_no_wake.bin"),
+            8,
+            None,
+            Some(128),
+        ));
+        let driver = Arc::new(MemoryObjectDriver::new());
+        driver.insert(obj, Bytes::from_static(&[0x33; 128]));
+        let pump = SharedIoPump::try_new(Arc::clone(&sched), driver)?;
+
+        rt.block_on(async {
+            let scope = sched.scope();
+            let mut sess = scope.session();
+            let mut builder = ReadBatchBuilder::default();
+            builder.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 64)));
+            let batch = scope.submit_batch(&mut sess, builder, FetchPriority::Normal);
+
+            // Simulate a sibling worker currently inside an inline synchronous `pread` on this pump.
+            let (pr, ack) = sched
+                .issue_owned_reads(None, 1)
+                .next()
+                .ok_or_else(|| vortex_err!("expected issued read"))?;
+            pump.telemetry
+                .hot
+                .inline_in_flight
+                .fetch_add(1, Ordering::AcqRel);
+            assert_eq!(sched.in_flight_reads(), 1);
+            assert!(sched.needs_driver());
+            assert!(!sched.has_queued_reads());
+
+            pump.kick();
+            assert_eq!(
+                pump.telemetry.wake.pending_wake_ns.load(Ordering::Acquire),
+                0,
+                "in-flight inline read must not trigger a spurious background pump kick"
+            );
+            assert!(!pump.is_background_active());
+
+            pump.telemetry
+                .hot
+                .inline_in_flight
+                .fetch_sub(1, Ordering::AcqRel);
+            drop(pr);
+            drop(ack);
+            assert!(batch.wait().await.is_err());
             Ok::<(), vortex_error::VortexError>(())
         })
     }

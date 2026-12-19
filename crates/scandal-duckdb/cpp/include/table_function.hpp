@@ -20,6 +20,10 @@ bool is_vortex_scan(const BoundTableFunction &function);
 bool is_scandal_scan(const BoundTableFunction &function);
 bool is_multi_file_metadata_col(const LogicalGet &get, idx_t storage_idx);
 bool aggregate_pushdown(ClientContext &context, const TableFunctionUngroupedAggregateInput &input);
+bool grouped_aggregate_pushdown(const LogicalGet &get,
+                                const vector<unique_ptr<Expression>> &keys,
+                                const vector<const char *> &measure_kinds,
+                                const vector<unique_ptr<Expression>> &measure_exprs);
 bool unnest_pushdown(LogicalGet &get,
                      idx_t col_ids_idx,
                      idx_t storage_idx,

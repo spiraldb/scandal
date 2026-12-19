@@ -54,6 +54,13 @@ bool duckdb_vx_fs_local_stats(duckdb_vx_fs_file file,
                               uint64_t *file_id_out,
                               duckdb_vx_error *error_out);
 
+// Returns true iff `path` is handled directly by DuckDB's standard LocalFileSystem with external
+// access unrestricted (no allowed_directories/allowed_paths sandbox or custom/virtual FS handler),
+// so a direct OS stat() cannot bypass DuckDB filesystem semantics or sandboxing.
+bool duckdb_vx_fs_can_stat_local(duckdb_client_context client_context,
+                                 const char *path,
+                                 size_t path_len);
+
 void duckdb_vx_fs_close(duckdb_vx_fs_file file);
 
 // The tasks a scan returns with a blocked result.

@@ -225,7 +225,7 @@ pub(crate) fn unwrap_aux_wrappers(layout: &LayoutRef) -> VortexResult<LayoutRef>
     Ok(Arc::clone(layout))
 }
 
-fn is_single_flat(layout: &LayoutRef) -> VortexResult<bool> {
+pub(crate) fn is_single_flat(layout: &LayoutRef) -> VortexResult<bool> {
     let data = unwrap_aux_wrappers(layout)?;
     if let Some(chunks) = data.as_opt::<Chunked>()
         && chunks.nchildren() == 1

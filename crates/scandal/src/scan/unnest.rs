@@ -522,7 +522,6 @@ pub(crate) fn eval_unnest_elem_filter(
             buffers,
             &cu.masks.elem_filter_masks,
             false,
-            true,
             exec_ctx,
         )?
     };
@@ -871,7 +870,6 @@ pub(crate) fn execute_unnest_decode(
                     buffers,
                     &cu.masks.elem_remaining_project_masks,
                     false,
-                    true,
                     exec_ctx,
                 )?)
             };
@@ -1134,7 +1132,6 @@ fn decode_parent_plan_with_orig_cache(
                     &child_masks,
                     &field_plan_path,
                     Some(&child_path),
-                    true,
                     exec_ctx,
                 )?;
                 if is_full_child {
@@ -1162,7 +1159,6 @@ fn decode_parent_plan_with_orig_cache(
                 &[FieldMask::All],
                 &val_plan_path,
                 None,
-                false,
                 exec_ctx,
             )?;
             let bool_arr = val_arr.execute::<BoolArray>(exec_ctx)?;
@@ -1183,7 +1179,6 @@ fn decode_parent_plan_with_orig_cache(
         surviving_parent_rows,
         buffers,
         masks,
-        true,
         true,
         exec_ctx,
     )
@@ -1379,25 +1374,18 @@ fn finish_unnest_virtual_row(
             wrap_in_run_end(active_ends, parent_ids_arr, virtual_row.len())
         };
         let rebound = rebind_bound_expr(proj_expr, virtual_row.dtype())?;
-        let applied = if snapshot.bindings.program.has_dict_projection_pushdown() {
-            eval_expr_with_dict_pushdown(
-                &rebound,
-                &virtual_row,
-                Some(&row_ids_arr),
-                snapshot,
-                exec_ctx,
-            )?
-        } else {
-            apply_bound_with_row_idx(&rebound, &virtual_row, &row_ids_arr)?
-        };
+        let applied = eval_expr_with_dict_pushdown(
+            &rebound,
+            &virtual_row,
+            Some(&row_ids_arr),
+            snapshot,
+            exec_ctx,
+        )?;
         execute_projected_array(applied, exec_ctx)?
-    } else if snapshot.bindings.program.has_dict_projection_pushdown() {
+    } else {
         let rebound = rebind_bound_expr(proj_expr, virtual_row.dtype())?;
         let applied =
             eval_expr_with_dict_pushdown(&rebound, &virtual_row, None, snapshot, exec_ctx)?;
-        execute_projected_array(applied, exec_ctx)?
-    } else {
-        let applied = apply_bound_rebound(virtual_row, proj_expr)?;
         execute_projected_array(applied, exec_ctx)?
     };
 
