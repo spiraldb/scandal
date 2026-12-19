@@ -34,7 +34,7 @@ use scandal::plan::{Emit, FieldOrdinal, FieldPath, UnnestNullHandling, UnnestSpe
 use vortex_array::dtype::DType;
 use vortex_expr::{Expression, and_collect};
 
-use super::rule::PostUnnestTransform;
+use crate::rules::unnest::PostUnnestTransform;
 use crate::exec::{
     ScanOutput, ScanStreams, ScandalExec, ScandalExecTelemetry, SharedScanState,
     reconcile_column_array,
@@ -65,7 +65,7 @@ pub struct ScandalUnnestExec {
 
 impl ScandalUnnestExec {
     #[expect(clippy::too_many_arguments)]
-    pub(super) fn new(
+    pub(crate) fn new(
         schema: SchemaRef,
         eq_properties: EquivalenceProperties,
         out_partitions: usize,

@@ -1,37 +1,43 @@
 //! Format-agnostic `ScandalUnnestRule` rewriting DataFusion `UnnestExec` pipelines over
-//! [`ScandalExec`](crate::ScandalExec) into [`ScandalUnnestExec`] (`Emit::Unnest`).
+//! [`ScandalExec`](crate::ScandalExec) into [`ScandalUnnestExec`].
+
+mod context;
+mod expr;
 
 use std::any::Any;
 use std::sync::Arc;
 
-use crate::convert::{ExpressionConverter, ProcessedProjection};
-use arrow_array::{Array as _, BooleanArray, RecordBatch, new_null_array};
-use arrow_schema::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
+use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{NullHandling, Result as DFResult, ScalarValue};
-use datafusion::logical_expr::ScalarUDF;
-use datafusion::physical_expr::expressions::{Column, Literal};
+use datafusion::common::{NullHandling, Result as DFResult};
 use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs, Projector};
-use datafusion::physical_expr::utils::{collect_columns, reassign_expr_columns};
-use datafusion::physical_expr::{
-    DynamicFilterTracking, Partitioning, PhysicalExprRef, ScalarFunctionExpr, conjunction,
-    split_conjunction,
-};
+use datafusion::physical_expr::utils::reassign_expr_columns;
+use datafusion::physical_expr::{Partitioning, PhysicalExprRef, conjunction, split_conjunction};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::unnest::UnnestExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
-use datafusion_functions::core::getfield::GetFieldFunc;
 use datafusion_physical_expr_common::physical_expr::is_volatile;
-use scandal::plan::{Field as VxField, FieldName, FieldOrdinal, FieldPath, UnnestNullHandling};
-use vortex_expr::{Expression, get_item, root, transform::replace};
+use scandal::plan::{Field as VxField, FieldName, FieldPath, UnnestNullHandling};
+use vortex_expr::Expression;
 
-use super::exec::ScandalUnnestExec;
+use self::context::{PreUnnestContext, extract_pre_unnest_context, partition_outer_filter_conjuncts};
+use self::expr::{
+    build_virtual_list_ref_expr, classify_virtual_expr_refs, expr_disjoint_from_list_path,
+    extract_struct_field_chain, is_identity_projection, is_supported_arrow_list_type,
+    match_field_chain_ast, proves_null_element_rejected, replace_struct_field_recursive,
+    substitute_columns,
+};
+use super::downcast_plan;
+use crate::convert::{ExpressionConverter, ProcessedProjection};
 use crate::exec::ScandalExec;
-use crate::expr::{PushedPredicate, is_infallible, remap_physical_expr_to_table};
+use crate::unnest::ScandalUnnestExec;
+
+/// Alias of the residual filter appended to a raw (no-pushdown) scan projection.
+const RESIDUAL_ALIAS: &str = "__scandal_unnest_residual";
 
 /// Physical optimizer rule pushing DataFusion [`UnnestExec`] (+ surrounding subfield projections
 /// and element/mixed filters) onto [`ScandalUnnestExec`] (`Emit::Unnest`) across Vortex, Parquet,
@@ -78,10 +84,6 @@ struct MatchedUnnestChain {
     inner_filter: Option<Arc<dyn ExecutionPlan>>,
     inner_proj: Option<Arc<dyn ExecutionPlan>>,
     scandal: Arc<ScandalExec>,
-}
-
-fn downcast_plan<T: 'static>(plan: &Arc<dyn ExecutionPlan>) -> Option<&T> {
-    (plan.as_ref() as &dyn Any).downcast_ref::<T>()
 }
 
 fn peel_pass_through(plan: &Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
@@ -232,476 +234,6 @@ fn check_chain_guards(chain: &MatchedUnnestChain) -> bool {
         .and_then(|n| downcast_plan::<FilterExec>(n))
         .is_some_and(|f| f.fetch().is_some());
     !inner_fetch && !outer_fetch
-}
-
-fn substitute_columns(
-    expr: &PhysicalExprRef,
-    mapping: &[PhysicalExprRef],
-) -> DFResult<Option<PhysicalExprRef>> {
-    let mut ok = true;
-    let rewritten = Arc::clone(expr)
-        .transform(|n| {
-            if let Some(col) = (n.as_ref() as &dyn Any).downcast_ref::<Column>() {
-                if let Some(repl) = mapping.get(col.index()) {
-                    return Ok(Transformed::yes(Arc::clone(repl)));
-                }
-                ok = false;
-            }
-            Ok(Transformed::no(n))
-        })?
-        .data;
-    Ok(ok.then_some(rewritten))
-}
-
-/// Alias of the residual filter appended to a raw (no-pushdown) scan projection.
-const RESIDUAL_ALIAS: &str = "__scandal_unnest_residual";
-
-const fn is_supported_arrow_list_type(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::List(_)
-            | DataType::LargeList(_)
-            | DataType::ListView(_)
-            | DataType::LargeListView(_)
-            | DataType::FixedSizeList(_, _)
-    )
-}
-
-fn extract_struct_field_chain(
-    expr: &PhysicalExprRef,
-    table_schema: &Schema,
-) -> Option<(usize, Vec<String>, FieldRef)> {
-    let any = expr.as_ref() as &dyn Any;
-    if let Some(col) = any.downcast_ref::<Column>() {
-        let field = table_schema.fields().get(col.index())?;
-        return Some((col.index(), vec![field.name().clone()], Arc::clone(field)));
-    }
-    let sfe = any.downcast_ref::<ScalarFunctionExpr>()?;
-    if !sfe.fun().inner().is::<GetFieldFunc>() {
-        return None;
-    }
-    let [source, paths @ ..] = sfe.args() else {
-        return None;
-    };
-    if paths.is_empty() {
-        return None;
-    }
-    let (root_idx, mut names, mut cur_field) = extract_struct_field_chain(source, table_schema)?;
-    for p in paths {
-        let step = (p.as_ref() as &dyn Any)
-            .downcast_ref::<Literal>()
-            .and_then(|lit| lit.value().try_as_str().flatten())?;
-        let DataType::Struct(fields) = cur_field.data_type() else {
-            return None;
-        };
-        let (_, child_field) = fields.find(step)?;
-        names.push(step.to_owned());
-        cur_field = Arc::clone(child_field);
-    }
-    Some((root_idx, names, cur_field))
-}
-
-fn match_field_chain_ast(expr: &PhysicalExprRef) -> Option<(usize, Vec<String>)> {
-    let any = expr.as_ref() as &dyn Any;
-    if let Some(col) = any.downcast_ref::<Column>() {
-        return Some((col.index(), Vec::new()));
-    }
-    let sfe = any.downcast_ref::<ScalarFunctionExpr>()?;
-    if !sfe.fun().inner().is::<GetFieldFunc>() {
-        return None;
-    }
-    let [source, paths @ ..] = sfe.args() else {
-        return None;
-    };
-    if paths.is_empty() {
-        return None;
-    }
-    let (root_idx, mut subpath) = match_field_chain_ast(source)?;
-    for p in paths {
-        let step = (p.as_ref() as &dyn Any)
-            .downcast_ref::<Literal>()
-            .and_then(|lit| lit.value().try_as_str().flatten())?;
-        subpath.push(step.to_owned());
-    }
-    Some((root_idx, subpath))
-}
-
-fn expr_disjoint_from_list_path(
-    expr: &PhysicalExprRef,
-    list_root_idx: usize,
-    list_subpath: &[String],
-) -> bool {
-    if let Some((root_idx, subpath)) = match_field_chain_ast(expr) {
-        if root_idx != list_root_idx {
-            return true;
-        }
-        return !subpath.starts_with(list_subpath) && !list_subpath.starts_with(&subpath);
-    }
-    if (expr.as_ref() as &dyn Any)
-        .downcast_ref::<Column>()
-        .is_some()
-    {
-        return false;
-    }
-    expr.children()
-        .iter()
-        .all(|child| expr_disjoint_from_list_path(child, list_root_idx, list_subpath))
-}
-
-fn classify_virtual_expr_refs(
-    expr: &PhysicalExprRef,
-    list_root_idx: usize,
-    list_subpath: &[String],
-) -> (bool, bool) {
-    if let Some((root_idx, subpath)) = match_field_chain_ast(expr) {
-        if root_idx == list_root_idx && subpath.starts_with(list_subpath) {
-            return (true, false);
-        }
-        return (false, true);
-    }
-    if let Some(col) = (expr.as_ref() as &dyn Any).downcast_ref::<Column>() {
-        return if col.index() == list_root_idx && list_subpath.is_empty() {
-            (true, false)
-        } else {
-            (false, true)
-        };
-    }
-    let mut uses_elem = false;
-    let mut uses_parent = false;
-    for child in expr.children() {
-        let (ce, cp) = classify_virtual_expr_refs(child, list_root_idx, list_subpath);
-        uses_elem |= ce;
-        uses_parent |= cp;
-    }
-    (uses_elem, uses_parent)
-}
-
-fn replace_struct_field_recursive(
-    field: &FieldRef,
-    subpath: &[String],
-    leaf_replacement: &FieldRef,
-) -> Option<FieldRef> {
-    let Some((first, rest)) = subpath.split_first() else {
-        return Some(Arc::clone(leaf_replacement));
-    };
-    let DataType::Struct(fields) = field.data_type() else {
-        return None;
-    };
-    let mut new_children: Vec<FieldRef> = Vec::with_capacity(fields.len());
-    let mut found = false;
-    for child in fields {
-        if child.name() == first {
-            new_children.push(replace_struct_field_recursive(
-                child,
-                rest,
-                leaf_replacement,
-            )?);
-            found = true;
-        } else {
-            new_children.push(Arc::clone(child));
-        }
-    }
-    if !found {
-        return None;
-    }
-    Some(Arc::new(
-        Field::new(
-            field.name().clone(),
-            DataType::Struct(Fields::from(new_children)),
-            field.is_nullable(),
-        )
-        .with_metadata(field.metadata().clone()),
-    ))
-}
-
-fn build_virtual_list_ref_expr(
-    list_root_idx: usize,
-    path_names: &[String],
-    virtual_table_schema: &Schema,
-) -> DFResult<PhysicalExprRef> {
-    let root_col: PhysicalExprRef = Arc::new(Column::new(&path_names[0], list_root_idx));
-    if path_names.len() == 1 {
-        return Ok(root_col);
-    }
-    let mut args: Vec<PhysicalExprRef> = Vec::with_capacity(path_names.len());
-    args.push(root_col);
-    for step in &path_names[1..] {
-        args.push(Arc::new(Literal::new(ScalarValue::Utf8(Some(
-            step.clone(),
-        )))));
-    }
-    Ok(Arc::new(ScalarFunctionExpr::try_new(
-        Arc::new(ScalarUDF::from(GetFieldFunc::new())),
-        args,
-        virtual_table_schema,
-        Arc::new(ConfigOptions::new()),
-    )?))
-}
-
-fn proves_null_element_rejected(
-    pure_elem_expr: &PhysicalExprRef,
-    list_root_idx: usize,
-    list_subpath: &[String],
-    unnest_elem_field: &Field,
-) -> bool {
-    if is_volatile(pure_elem_expr)
-        || DynamicFilterTracking::classify(pure_elem_expr).contains_dynamic_filter()
-    {
-        return false;
-    }
-
-    let placeholder_name = "__scandal_unnest_elem";
-    let nullable_elem_field = Arc::new(
-        Field::new(
-            placeholder_name,
-            unnest_elem_field.data_type().clone(),
-            true,
-        )
-        .with_metadata(unnest_elem_field.metadata().clone()),
-    );
-    let one_col_schema = Arc::new(Schema::new(vec![nullable_elem_field]));
-
-    let mut ok = true;
-    let Ok(remapped) = Arc::clone(pure_elem_expr).transform_down(|n| {
-        if let Some((root_idx, subpath)) = match_field_chain_ast(&n) {
-            if root_idx == list_root_idx && subpath.starts_with(list_subpath) {
-                let extra = &subpath[list_subpath.len()..];
-                let base: PhysicalExprRef = Arc::new(Column::new(placeholder_name, 0));
-                if extra.is_empty() {
-                    return Ok(Transformed::complete(base));
-                }
-                let mut args = Vec::with_capacity(1 + extra.len());
-                args.push(base);
-                for step in extra {
-                    args.push(Arc::new(Literal::new(ScalarValue::Utf8(Some(
-                        step.clone(),
-                    )))));
-                }
-                let Ok(sfe) = ScalarFunctionExpr::try_new(
-                    Arc::new(ScalarUDF::from(GetFieldFunc::new())),
-                    args,
-                    &one_col_schema,
-                    Arc::new(ConfigOptions::new()),
-                ) else {
-                    ok = false;
-                    return Ok(Transformed::no(n));
-                };
-                return Ok(Transformed::complete(Arc::new(sfe) as PhysicalExprRef));
-            }
-            ok = false;
-            return Ok(Transformed::no(n));
-        }
-        if (n.as_ref() as &dyn Any).downcast_ref::<Column>().is_some() {
-            ok = false;
-        }
-        Ok(Transformed::no(n))
-    }) else {
-        return false;
-    };
-    if !ok {
-        return false;
-    }
-
-    let null_arr = new_null_array(unnest_elem_field.data_type(), 1);
-    let Ok(batch) = RecordBatch::try_new(one_col_schema, vec![null_arr]) else {
-        return false;
-    };
-    let Ok(val) = remapped.data.evaluate(&batch) else {
-        return false;
-    };
-    let Ok(arr) = val.into_array(1) else {
-        return false;
-    };
-    let Some(bools) = arr.as_any().downcast_ref::<BooleanArray>() else {
-        return false;
-    };
-    bools.is_null(0) || !bools.value(0)
-}
-
-fn is_identity_projection(
-    leftover: &ProjectionExprs,
-    scan_schema: &Schema,
-    output_schema: &Schema,
-) -> bool {
-    if scan_schema.fields().len() != output_schema.fields().len()
-        || leftover.as_ref().len() != output_schema.fields().len()
-    {
-        return false;
-    }
-    for (idx, p) in leftover.as_ref().iter().enumerate() {
-        let Some(col) = (p.expr.as_ref() as &dyn Any).downcast_ref::<Column>() else {
-            return false;
-        };
-        if col.index() != idx
-            || p.alias != *output_schema.field(idx).name()
-            || scan_schema.field(idx).name() != output_schema.field(idx).name()
-            || scan_schema.field(idx).data_type() != output_schema.field(idx).data_type()
-        {
-            return false;
-        }
-    }
-    true
-}
-
-struct PreUnnestContext {
-    cur_to_table: Vec<PhysicalExprRef>,
-    parent_predicates: Vec<PushedPredicate>,
-    dynamic_parent_filters: Vec<PhysicalExprRef>,
-}
-
-fn collect_table_field_ordinals(
-    expr: &PhysicalExprRef,
-    table_schema: &Schema,
-) -> Vec<FieldOrdinal> {
-    let mut cols: Vec<FieldOrdinal> = collect_columns(expr)
-        .into_iter()
-        .filter_map(|c| {
-            let idx = c.index();
-            (idx < table_schema.fields().len()).then_some(FieldOrdinal(idx))
-        })
-        .collect();
-    cols.sort_unstable();
-    cols.dedup();
-    cols
-}
-
-fn extract_pre_unnest_context(
-    scandal: &ScandalExec,
-    converter: &ExpressionConverter,
-    inner_proj: Option<&ProjectionExec>,
-    inner_filter: Option<&FilterExec>,
-) -> DFResult<Option<PreUnnestContext>> {
-    let table_schema = scandal.table_schema().as_ref();
-    let mut cur_to_table: Vec<PhysicalExprRef> = Vec::with_capacity(scandal.projection().len());
-    for &tbl_idx in scandal.projection() {
-        let Some(field) = table_schema.fields().get(tbl_idx) else {
-            return Ok(None);
-        };
-        cur_to_table.push(Arc::new(Column::new(field.name(), tbl_idx)));
-    }
-
-    if let Some(ip) = inner_proj {
-        let mut next = Vec::with_capacity(ip.expr().len());
-        for pe in ip.expr() {
-            let Some(sub) = substitute_columns(&pe.expr, &cur_to_table)? else {
-                return Ok(None);
-            };
-            if is_volatile(&sub) {
-                return Ok(None);
-            }
-            next.push(sub);
-        }
-        cur_to_table = next;
-    }
-
-    let mut parent_predicates = scandal.pushed_predicates().to_vec();
-    let mut dynamic_parent_filters = Vec::new();
-    for dyn_expr in scandal.dynamic_filters() {
-        let Some(remapped) =
-            remap_physical_expr_to_table(dyn_expr, scandal.projection(), table_schema)
-        else {
-            return Ok(None);
-        };
-        dynamic_parent_filters.push(remapped);
-    }
-
-    if let Some(iflt) = inner_filter {
-        let Some(inlined_pred) = substitute_columns(iflt.predicate(), &cur_to_table)? else {
-            return Ok(None);
-        };
-        if is_volatile(&inlined_pred) {
-            return Ok(None);
-        }
-        for c in split_conjunction(&inlined_pred) {
-            if DynamicFilterTracking::classify(c).contains_dynamic_filter() {
-                // Dynamic conversion may only provide a conservative bound.
-                // Absorbing this FilterExec would discard the exact recheck.
-                return Ok(None);
-            }
-            let Some(conv) = converter.try_convert(c, table_schema)? else {
-                return Ok(None);
-            };
-            parent_predicates.push(PushedPredicate::new(
-                conv,
-                collect_table_field_ordinals(c, table_schema),
-            ));
-        }
-        if let Some(proj_indices) = iflt.projection() {
-            let mut projected = Vec::with_capacity(proj_indices.len());
-            for &idx in proj_indices.iter() {
-                let Some(e) = cur_to_table.get(idx) else {
-                    return Ok(None);
-                };
-                projected.push(Arc::clone(e));
-            }
-            cur_to_table = projected;
-        }
-    }
-
-    Ok(Some(PreUnnestContext {
-        cur_to_table,
-        parent_predicates,
-        dynamic_parent_filters,
-    }))
-}
-
-#[expect(clippy::too_many_arguments)]
-fn partition_outer_filter_conjuncts(
-    pred: &PhysicalExprRef,
-    converter: &ExpressionConverter,
-    table_schema: &Schema,
-    virtual_table_schema: &Schema,
-    list_root_idx: usize,
-    list_path_names: &[String],
-    effective_null_handling: UnnestNullHandling,
-    parent_predicates: &mut Vec<PushedPredicate>,
-    element_filter_exprs: &mut Vec<Expression>,
-    post_filter_exprs: &mut Vec<Expression>,
-    residual_filter_conjuncts: &mut Vec<PhysicalExprRef>,
-) -> DFResult<()> {
-    let list_subpath = &list_path_names[1..];
-    let elem_root_ref = list_path_names
-        .iter()
-        .fold(root(), |acc, step| get_item(step.as_str(), acc));
-
-    for c in split_conjunction(pred) {
-        if is_volatile(c) || DynamicFilterTracking::classify(c).contains_dynamic_filter() {
-            residual_filter_conjuncts.push(Arc::clone(c));
-            continue;
-        }
-        let (uses_elem, uses_parent) = classify_virtual_expr_refs(c, list_root_idx, list_subpath);
-
-        if !uses_elem {
-            if let Some(vx_parent) = converter.try_convert(c, table_schema)? {
-                if is_infallible(&vx_parent) {
-                    parent_predicates.push(PushedPredicate::new(
-                        vx_parent,
-                        collect_table_field_ordinals(c, table_schema),
-                    ));
-                } else {
-                    post_filter_exprs.push(vx_parent);
-                }
-            } else {
-                residual_filter_conjuncts.push(Arc::clone(c));
-            }
-        } else if !uses_parent {
-            if let Some(vx_virt) = converter.try_convert(c, virtual_table_schema)? {
-                let vx_elem = replace(vx_virt.clone(), &elem_root_ref, root());
-                if effective_null_handling == UnnestNullHandling::Drop && is_infallible(&vx_elem) {
-                    element_filter_exprs.push(vx_elem);
-                } else {
-                    post_filter_exprs.push(vx_virt);
-                }
-            } else {
-                residual_filter_conjuncts.push(Arc::clone(c));
-            }
-        } else if let Some(vx_virt) = converter.try_convert(c, virtual_table_schema)? {
-            post_filter_exprs.push(vx_virt);
-        } else {
-            residual_filter_conjuncts.push(Arc::clone(c));
-        }
-    }
-    Ok(())
 }
 
 fn try_rewrite_unnest_chain(
@@ -915,8 +447,6 @@ fn try_rewrite_unnest_chain(
         scan_reference_schema,
         leftover_projection,
     } = if let Some(res) = &residual_pred {
-        // Read raw columns for both the projection and the residual filter: append the residual
-        // as a trailing projection so its columns are scanned, then drop its leftover entry.
         let mut exprs = final_proj_exprs.clone();
         exprs.push(ProjectionExpr::new(
             Arc::clone(res),
@@ -1083,8 +613,8 @@ fn refresh_nested_list_ref(
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct PostUnnestTransform {
-    pub(super) raw_schema: SchemaRef,
-    pub(super) residual_filter: Option<PhysicalExprRef>,
-    pub(super) projector: Arc<Projector>,
+pub(crate) struct PostUnnestTransform {
+    pub(crate) raw_schema: SchemaRef,
+    pub(crate) residual_filter: Option<PhysicalExprRef>,
+    pub(crate) projector: Arc<Projector>,
 }

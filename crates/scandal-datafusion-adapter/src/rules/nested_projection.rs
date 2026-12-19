@@ -24,7 +24,7 @@ use rustc_hash::FxHashMap;
 use scandal::plan::{FieldMask, FieldPath};
 
 use crate::exec::{ScandalExec, ScandalProjectExec};
-use crate::optimizer::downcast_plan;
+use super::downcast_plan;
 
 /// Narrows nested `Struct` [`FieldMask`]s on [`ScandalExec`] beneath `ProjectionExec` when SQL
 /// projects struct sub-fields via `get_field(col, 'sub')` / `col['sub']['leaf']`, avoiding all
