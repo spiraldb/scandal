@@ -27,6 +27,7 @@ pub use runtime::{
 pub use scan::{
     ScandalScanOptions, ScandalScanOrder, scandal_scan_open, scandal_scan_open_split,
     scandal_scan_open_split_with_options, scandal_scan_open_with_options,
+    scandal_scan_options_default,
 };
 pub use split::{ScandalSplits, scandal_splits_free, scandal_splits_len, scandal_table_split};
 pub use table::{

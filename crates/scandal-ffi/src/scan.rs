@@ -23,7 +23,7 @@ use crate::split::ScandalSplits;
 use crate::table::ScandalTable;
 
 /// Row-order guarantee requested for a scan.
-#[repr(C)]
+#[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScandalScanOrder {
     /// Emit rows in arbitrary order for maximum throughput (default).
@@ -32,6 +32,22 @@ pub enum ScandalScanOrder {
     RowOrdered = 1,
     /// Emit rows in reverse physical row order (`N-1 .. 0`).
     ReverseRowOrdered = 2,
+}
+
+impl TryFrom<u32> for ScandalScanOrder {
+    type Error = (ScandalStatus, String);
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Unordered),
+            1 => Ok(Self::RowOrdered),
+            2 => Ok(Self::ReverseRowOrdered),
+            other => Err((
+                ScandalStatus::InvalidArg,
+                format!("invalid ScandalScanOrder value: {other}"),
+            )),
+        }
+    }
 }
 
 impl From<ScandalScanOrder> for ScanOrder {
@@ -47,14 +63,34 @@ impl From<ScandalScanOrder> for ScanOrder {
 /// Optional scan configuration passed to `scandal_scan_open_with_options` and
 /// `scandal_scan_open_split_with_options`.
 ///
-/// Defaults: `order = ScandalScanOrder::Unordered`, `limit = -1` (no row limit),
-/// `num_workers = 0` (auto: host CPU count for full-table scans, `1` for split scans).
+/// `order` is stored as a fixed-width `u32` (not a Rust `enum`) so reading from raw C
+/// pointers is always defined behavior; invalid discriminants return `SCANDAL_INVALID_ARG`.
+///
+/// Prefer [`scandal_scan_options_default`] over zero-initialization, since `limit = 0`
+/// means "emit 0 rows" while `limit = -1` means "no row limit".
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct ScandalScanOptions {
-    pub order: ScandalScanOrder,
+    pub order: u32,
     pub limit: i64,
     pub num_workers: usize,
+}
+
+impl Default for ScandalScanOptions {
+    fn default() -> Self {
+        Self {
+            order: ScandalScanOrder::Unordered as u32,
+            limit: -1,
+            num_workers: 0,
+        }
+    }
+}
+
+/// Returns default [`ScandalScanOptions`] (`order = SCANDAL_SCAN_UNORDERED`,
+/// `limit = -1`, `num_workers = 0`).
+#[unsafe(no_mangle)]
+pub extern "C" fn scandal_scan_options_default() -> ScandalScanOptions {
+    ScandalScanOptions::default()
 }
 
 struct ScandalStreamReader {
@@ -226,6 +262,7 @@ fn open_scan_stream(
     // SAFETY: `projected_cols` and `num_cols` are validated inside `parse_projection`.
     let parsed = unsafe { parse_projection(tbl.schema.as_ref(), projected_cols, num_cols)? };
 
+    let scan_order = ScandalScanOrder::try_from(options.order)?;
     let num_workers = if options.num_workers == 0 {
         default_workers
     } else {
@@ -246,7 +283,7 @@ fn open_scan_stream(
     })?;
     let mut builder = rt
         .inner
-        .scan_builder(plan, request, options.order.into())
+        .scan_builder(plan, request, scan_order.into())
         .map_err(|e| (ScandalStatus::Internal, format!("failed to bind scan: {e}")))?
         .with_expected_workers(num_workers);
     if options.limit >= 0 {
@@ -275,7 +312,7 @@ fn open_scan_stream(
 
 /// Opens a full-table scan and populates `out_stream` with an `FFI_ArrowArrayStream`.
 ///
-/// Pass `projected_cols = NULL` or `num_cols = 0` to scan all columns.
+/// Pass `num_cols = 0` (with `projected_cols = NULL`) to scan all columns.
 /// Pass `limit < 0` for no row limit.
 #[unsafe(no_mangle)]
 #[allow(unsafe_code)]
@@ -289,7 +326,7 @@ pub extern "C" fn scandal_scan_open(
     out_err: *mut ScandalError,
 ) -> ScandalStatus {
     let opts = ScandalScanOptions {
-        order: ScandalScanOrder::Unordered,
+        order: ScandalScanOrder::Unordered as u32,
         limit,
         num_workers: 0,
     };
@@ -306,7 +343,7 @@ pub extern "C" fn scandal_scan_open(
 
 /// Opens a full-table scan with explicit [`ScandalScanOptions`] and populates `out_stream`.
 ///
-/// Pass `projected_cols = NULL` or `num_cols = 0` to scan all columns.
+/// Pass `num_cols = 0` (with `projected_cols = NULL`) to scan all columns.
 #[unsafe(no_mangle)]
 #[allow(unsafe_code)]
 pub extern "C" fn scandal_scan_open_with_options(
@@ -371,7 +408,7 @@ pub extern "C" fn scandal_scan_open_split(
     out_err: *mut ScandalError,
 ) -> ScandalStatus {
     let opts = ScandalScanOptions {
-        order: ScandalScanOrder::Unordered,
+        order: ScandalScanOrder::Unordered as u32,
         limit,
         num_workers: 1,
     };

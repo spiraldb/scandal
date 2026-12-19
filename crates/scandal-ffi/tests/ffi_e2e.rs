@@ -26,8 +26,9 @@ use scandal_ffi::{
     scandal_open_parquet_file, scandal_open_vortex_file, scandal_probe_free, scandal_probe_open,
     scandal_probe_row_ids, scandal_register_local_file, scandal_runtime_free, scandal_runtime_new,
     scandal_runtime_with_io_callbacks, scandal_scan_open, scandal_scan_open_split,
-    scandal_scan_open_split_with_options, scandal_scan_open_with_options, scandal_splits_free,
-    scandal_splits_len, scandal_table_free, scandal_table_schema, scandal_table_split,
+    scandal_scan_open_split_with_options, scandal_scan_open_with_options,
+    scandal_scan_options_default, scandal_splits_free, scandal_splits_len, scandal_table_free,
+    scandal_table_schema, scandal_table_split,
 };
 use tempfile::NamedTempFile;
 use vortex::VortexSessionDefault;
@@ -603,9 +604,15 @@ fn test_ordered_scan_with_options_limit_zero_and_split_options() {
         };
         assert_eq!(status, ScandalStatus::Ok);
 
+        // 0. Default options helper avoids the `{0}` limit=0 footgun.
+        let defaults = scandal_scan_options_default();
+        assert_eq!(defaults.order, ScandalScanOrder::Unordered as u32);
+        assert_eq!(defaults.limit, -1);
+        assert_eq!(defaults.num_workers, 0);
+
         // 1. Row-ordered scan with explicit num_workers = 2 preserves physical row order [0..200).
         let opts = ScandalScanOptions {
-            order: ScandalScanOrder::RowOrdered,
+            order: ScandalScanOrder::RowOrdered as u32,
             limit: -1,
             num_workers: 2,
         };
@@ -634,7 +641,7 @@ fn test_ordered_scan_with_options_limit_zero_and_split_options() {
 
         // 1b. Reverse row-ordered scan with limit = 5 emits [199, 198, 197, 196, 195].
         let rev_opts = ScandalScanOptions {
-            order: ScandalScanOrder::ReverseRowOrdered,
+            order: ScandalScanOrder::ReverseRowOrdered as u32,
             limit: 5,
             num_workers: 2,
         };
@@ -664,7 +671,7 @@ fn test_ordered_scan_with_options_limit_zero_and_split_options() {
         let c_name = CString::new("name").unwrap();
         let proj = [c_name.as_ptr()];
         let zero_opts = ScandalScanOptions {
-            order: ScandalScanOrder::Unordered,
+            order: ScandalScanOrder::Unordered as u32,
             limit: 0,
             num_workers: 1,
         };
@@ -694,7 +701,7 @@ fn test_ordered_scan_with_options_limit_zero_and_split_options() {
             ScandalStatus::Ok
         );
         let split_opts = ScandalScanOptions {
-            order: ScandalScanOrder::RowOrdered,
+            order: ScandalScanOrder::RowOrdered as u32,
             limit: 5,
             num_workers: 1,
         };
@@ -849,6 +856,26 @@ fn test_ffi_edge_cases_null_cross_runtime_and_callback_errors() {
     );
     scandal_error_free(&raw mut err);
 
+    // Invalid scan order discriminant (99) -> InvalidArg (must not be UB).
+    let invalid_opts = ScandalScanOptions {
+        order: 99,
+        limit: -1,
+        num_workers: 1,
+    };
+    assert_eq!(
+        scandal_scan_open_with_options(
+            rt1,
+            tbl1,
+            ptr::null(),
+            0,
+            &raw const invalid_opts,
+            &raw mut stream,
+            &raw mut err,
+        ),
+        ScandalStatus::InvalidArg
+    );
+    scandal_error_free(&raw mut err);
+
     // Cross-runtime scan -> InvalidArg.
     assert_eq!(
         scandal_scan_open(rt2, tbl1, ptr::null(), 0, -1, &raw mut stream, &raw mut err),
@@ -893,6 +920,21 @@ fn test_ffi_edge_cases_null_cross_runtime_and_callback_errors() {
             ptr::null(),
             0,
             -1,
+            &raw mut stream,
+            &raw mut err,
+        ),
+        ScandalStatus::InvalidArg
+    );
+    scandal_error_free(&raw mut err);
+    assert_eq!(
+        scandal_scan_open_split_with_options(
+            rt1,
+            tbl1,
+            splits,
+            0,
+            ptr::null(),
+            0,
+            &raw const invalid_opts,
             &raw mut stream,
             &raw mut err,
         ),

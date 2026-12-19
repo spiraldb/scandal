@@ -37,7 +37,7 @@ pub struct ScandalProbe {
 
 /// Opens a `RandomProbe` handle on `table` with optional column projection.
 ///
-/// Pass `projected_cols = NULL` or `num_cols = 0` to project all columns.
+/// Pass `num_cols = 0` (with `projected_cols = NULL`) to project all columns.
 #[unsafe(no_mangle)]
 #[allow(unsafe_code)]
 pub extern "C" fn scandal_probe_open(
