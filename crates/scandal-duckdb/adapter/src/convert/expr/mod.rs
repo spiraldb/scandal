@@ -41,8 +41,10 @@ use vortex::functions::between::StrictComparison;
 use vortex::functions::like::Like;
 use vortex::functions::like::LikeOptions;
 use vortex::layout::layouts::row_idx::row_idx;
+use vortex::scalar::NumericOperator;
 use vortex::scalar::Scalar;
 use vortex::scalar_fn::builtin::literal::Literal;
+use vortex::scalar_fn::builtin::numeric::Numeric;
 use vortex::scalar_fn::builtin::operators::CompareOperator;
 
 use crate::convert::compare::between_with_mode;
@@ -142,8 +144,48 @@ struct ConvertCtx<'a> {
     use_projection_exprs: bool,
 }
 
+/// Returns the Vortex [`NumericOperator`] when a DuckDB `+`/`-`/`*` call matches Vortex's
+/// `Numeric` semantics (same primitive operand and return types; `/` is omitted because DuckDB
+/// returns `NULL` on division by zero by default).
+fn numeric_op_for_function(
+    name: &str,
+    children: &[&ExpressionRef],
+    return_type: &duckdb::LogicalTypeRef,
+) -> Option<NumericOperator> {
+    let op = match name {
+        "+" => NumericOperator::Add,
+        "-" => NumericOperator::Sub,
+        "*" => NumericOperator::Mul,
+        _ => return None,
+    };
+    let [lhs, rhs] = children else {
+        return None;
+    };
+    let lhs_ty = lhs.return_type().as_type_id();
+    let rhs_ty = rhs.return_type().as_type_id();
+    let ret_ty = return_type.as_type_id();
+    if lhs_ty != rhs_ty || lhs_ty != ret_ty {
+        return None;
+    }
+    let supported = matches!(
+        lhs_ty,
+        DUCKDB_TYPE::DUCKDB_TYPE_TINYINT
+            | DUCKDB_TYPE::DUCKDB_TYPE_SMALLINT
+            | DUCKDB_TYPE::DUCKDB_TYPE_INTEGER
+            | DUCKDB_TYPE::DUCKDB_TYPE_BIGINT
+            | DUCKDB_TYPE::DUCKDB_TYPE_UTINYINT
+            | DUCKDB_TYPE::DUCKDB_TYPE_USMALLINT
+            | DUCKDB_TYPE::DUCKDB_TYPE_UINTEGER
+            | DUCKDB_TYPE::DUCKDB_TYPE_UBIGINT
+            | DUCKDB_TYPE::DUCKDB_TYPE_FLOAT
+            | DUCKDB_TYPE::DUCKDB_TYPE_DOUBLE
+    );
+    supported.then_some(op)
+}
+
 fn try_from_bound_function(
     func: &BoundFunction,
+    return_type: &duckdb::LogicalTypeRef,
     ctx: ConvertCtx<'_>,
 ) -> VortexResult<Option<Expression>> {
     if let Some(child) = func.optional() {
@@ -185,7 +227,7 @@ fn try_from_bound_function(
             get_item(field, child)
         }
         "struct_extract_at" => return unsupported_struct_access(ctx, "struct_extract_at"),
-        like @ ("~~" | "!~~") => {
+        like @ ("~~" | "!~~" | "~~*" | "!~~*") => {
             let children: Vec<_> = func.children().collect();
             vortex_ensure_eq!(children.len(), 2);
             let Some(pattern) = from_bound_str(children[1]) else {
@@ -195,8 +237,8 @@ fn try_from_bound_function(
                 return Ok(None);
             };
             let opts = LikeOptions {
-                negated: like == "!~~",
-                case_insensitive: false,
+                negated: matches!(like, "!~~" | "!~~*"),
+                case_insensitive: matches!(like, "~~*" | "!~~*"),
             };
             Like.new_expr(opts, [string, lit(escape_like(&pattern, &['\\']))])
         }
@@ -226,7 +268,19 @@ fn try_from_bound_function(
             };
             build_list_length(col)
         }
-        name => return try_from_spatial_function(name, func, ctx),
+        name => {
+            let children: Vec<_> = func.children().collect();
+            if let Some(op) = numeric_op_for_function(name, &children, return_type) {
+                let Some(lhs) = try_from_expression_inner(children[0], ctx)? else {
+                    return Ok(None);
+                };
+                let Some(rhs) = try_from_expression_inner(children[1], ctx)? else {
+                    return Ok(None);
+                };
+                return Ok(Some(Numeric.new_expr(op, [lhs, rhs])));
+            }
+            return try_from_spatial_function(name, func, ctx);
+        }
     };
 
     Ok(Some(expr))
@@ -397,15 +451,17 @@ pub fn can_push_expression(value: &ExpressionRef) -> bool {
         ExpressionClass::BoundFunction(func) => {
             let children: Vec<_> = func.children().collect();
             let supported = match func.scalar_function.name() {
-                "~~" | "!~~" => children.len() == 2 && from_bound_str(children[1]).is_some(),
+                "~~" | "!~~" | "~~*" | "!~~*" => {
+                    children.len() == 2 && from_bound_str(children[1]).is_some()
+                }
                 "strlen" => true,
                 "struct_extract" => children.len() == 2 && from_bound_str(children[1]).is_some(),
                 "contains" | "prefix" | "suffix" => string_matcher_pattern(&children).is_some(),
                 "array_length" | "len" | "length" => list_length_input(&func).is_some(),
+                name => numeric_op_for_function(name, &children, value.return_type()).is_some(),
                 // Spatial functions are absent on purpose: they push only via
                 // `pushdown_complex_filter`, which has the scan's fields to verify the geometry
                 // columns are native.
-                _ => false,
             };
             supported && children.into_iter().all(can_push_expression)
         }
@@ -570,7 +626,7 @@ fn try_from_expression_inner(
             }
         },
         ExpressionClass::BoundFunction(func) => {
-            return try_from_bound_function(&func, ctx);
+            return try_from_bound_function(&func, value.return_type(), ctx);
         }
         BoundCast(cast_inner) => {
             let target = value.return_type();

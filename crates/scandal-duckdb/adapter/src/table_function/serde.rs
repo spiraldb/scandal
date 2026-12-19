@@ -279,7 +279,9 @@ pub fn deserialize(
     for spec in &bind_data.aggregates {
         if let ColumnAggregate::Real {
             projection_id,
-            aggregate: aggregate @ (crate::convert::PushedAggregate::Sum | crate::convert::PushedAggregate::Mean),
+            aggregate:
+                aggregate @ (crate::convert::PushedAggregate::Sum
+                | crate::convert::PushedAggregate::Mean),
         } = spec
         {
             vortex_ensure!(

@@ -172,6 +172,25 @@ pub unsafe extern "C-unwind" fn duckdb_table_function_pushdown_expression(
     can_push_expression(unsafe { Expression::borrow(expr) })
 }
 
+/// Records an advisory Top-N [`ZoneRankingHint`](scandal::format::ZoneRankingHint) on a scan.
+///
+/// # Safety
+/// `bind` must be a valid `BindState` pointer, and `(column, column_len)` must be valid UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_vx_set_zone_order(
+    bind: *mut c_void,
+    column: *const c_char,
+    column_len: usize,
+    descending: bool,
+    nulls_first: bool,
+) {
+    let bind = unsafe { bind.cast::<BindState>().as_mut() }.vortex_expect("null pointer");
+    let bytes = unsafe { std::slice::from_raw_parts(column.cast::<u8>(), column_len) };
+    if let Ok(name) = std::str::from_utf8(bytes) {
+        bind.topk_zone_order = Some((name.to_owned(), descending, nulls_first));
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn duckdb_table_function_cardinality(
     bind: *const c_void,

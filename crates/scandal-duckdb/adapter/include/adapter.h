@@ -60,6 +60,13 @@ bool duckdb_table_function_pushdown_grouped_aggregates(void *bind,
 extern bool duckdb_table_function_pushdown_expression(duckdb_vx_expr expr);
 
 extern
+void duckdb_vx_set_zone_order(void *bind,
+                              const char *column,
+                              size_t column_len,
+                              bool descending,
+                              bool nulls_first);
+
+extern
 void duckdb_table_function_cardinality(const void *bind,
                                        uint64_t file_count,
                                        duckdb_vx_node_statistics *stats);

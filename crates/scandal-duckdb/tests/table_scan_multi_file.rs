@@ -30,6 +30,8 @@ use vortex_error::{VortexResult, vortex_err};
 
 #[path = "table_scan_multi_file/limit.rs"]
 mod limit;
+#[path = "table_scan_multi_file/pushdowns.rs"]
+mod pushdowns;
 
 /// Rows per file; three files differ in every column so a dropped or repeated file shows.
 const ROWS_PER_FILE: i64 = 70_000;

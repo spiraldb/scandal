@@ -3,6 +3,7 @@
 
 #include "rules/aggregate_pushdown.hpp"
 #include "rules/limit.hpp"
+#include "rules/topk.hpp"
 #include "rules/unnest.hpp"
 #include "extension.h"
 #include "error.hpp"
@@ -78,6 +79,7 @@ static void VortexOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<Lo
     plan_table_scan_limits(*plan, ScanLimitPass::AfterOptimization);
     plan = TryPushdownAggregateFunctions(input.context, input.optimizer, std::move(plan));
     plan = TryPushdownUnnest(input.context, std::move(plan));
+    plan_topk_zone_order(*plan);
 }
 
 static void VortexPreOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {

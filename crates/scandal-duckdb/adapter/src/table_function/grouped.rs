@@ -48,7 +48,7 @@ pub enum GroupedMeasure {
     /// Emits Vortex `Mean` partial struct `{sum, count}`.
     Mean(Expression),
     /// Emits Vortex `IntegerSum(SumWidth::Wide)` (`Decimal(39, 0)`, narrowed to
-    /// `Decimal(38, 0)` on export) for overflow-free `AVG(BIGINT)`.
+    /// `Decimal(38, 0)` on export) for overflow-free `SUM(BIGINT)` / `AVG(BIGINT)`.
     WideSum(Expression),
 }
 
@@ -222,7 +222,7 @@ pub fn pushdown_grouped_aggregates(
                 }
                 GroupedMeasure::Mean(vx_expr)
             }
-            // Overflow-free i128 sum for grouped AVG(BIGINT).
+            // Overflow-free i128 sum for grouped SUM(BIGINT) / AVG(BIGINT).
             "wide_sum" => {
                 if keys.len() > 1 || !matches!(dtype, DType::Primitive(PType::I64, _)) {
                     return Ok(false);
