@@ -123,6 +123,9 @@ pub(super) struct FetchSubscriber {
     pub(super) session_id: SessionId,
     pub(super) scope_id: ScopeId,
     pub(super) retain: bool,
+    /// Keep the physical transfer in the rotating slab cache only. Unlike
+    /// explicit retention, this never promotes a member to a held entry.
+    pub(super) reuse: bool,
     pub(super) sink: CompletionSink,
 }
 

@@ -191,6 +191,9 @@ impl IoScheduler {
                                 session_id,
                                 scope_id,
                                 retain: req.scope_retain(),
+                                reuse: scope.reuse_reads
+                                    && placement.is_host()
+                                    && seed_priority.is_some_and(|p| p.is_required()),
                                 sink,
                             }
                         };

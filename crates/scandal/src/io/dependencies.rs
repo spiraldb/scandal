@@ -65,6 +65,7 @@ impl ReadDependencies {
         &self.requests[..self.required_len]
     }
 
+    #[cfg(feature = "probe")]
     pub(crate) fn into_required(mut self) -> Vec<IoRequest> {
         self.requests.truncate(self.required_len);
         self.requests

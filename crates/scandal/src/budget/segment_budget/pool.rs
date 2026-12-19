@@ -74,6 +74,11 @@ impl Pool {
         self.capacity_bytes.store(capacity_bytes, Ordering::Relaxed);
     }
 
+    pub(super) fn prefetch_target(&self) -> Option<usize> {
+        let target = self.prefetch_target.load(Ordering::Relaxed);
+        (target != usize::MAX).then_some(target)
+    }
+
     pub(super) fn set_prefetch_target(&self, bytes: Option<usize>) {
         self.prefetch_target
             .store(bytes.unwrap_or(usize::MAX), Ordering::Relaxed);
