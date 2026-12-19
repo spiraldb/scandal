@@ -370,29 +370,21 @@ void TableScanPushdownComplexFilter(ClientContext &,
     }
 }
 
-// DuckDB resolves column aliases and rejects conflicting uses of the physical list.
-bool TableScanPushdownListLength(ClientContext &, const TableFunctionProjectionExpressionInput &input) {
-    if (input.expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
-        input.expr.GetReturnType() != LogicalType::BIGINT) {
-        return false;
-    }
-    const auto &expr = input.expr.Cast<BoundFunctionExpression>();
-    const auto &args = expr.GetChildren();
-    if (args.size() != 1 || args[0]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-        return false;
-    }
-    const auto type = args[0]->GetReturnType().id();
-    if (type != LogicalTypeId::LIST && type != LogicalTypeId::ARRAY && type != LogicalTypeId::VARCHAR) {
-        return false;
-    }
-    const auto &definition = expr.Function().GetDefinition();
-    if (!definition) {
-        return false;
-    }
-    const auto &qualified = definition->GetQualifiedName();
-    if ((!qualified.Catalog().empty() && qualified.Catalog() != SYSTEM_CATALOG) ||
-        (!qualified.Schema().empty() && qualified.Schema() != DEFAULT_SCHEMA)) {
-        return false;
+// Delegate projection pushdown to Rust so `try_from_projection_expression` is
+// the single source of truth. Only guard against user-defined functions in
+// non-default schemas shadowing built-in names.
+bool TableScanPushdownProjectionExpression(ClientContext &,
+                                           const TableFunctionProjectionExpressionInput &input) {
+    if (input.expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+        const auto &definition = input.expr.Cast<BoundFunctionExpression>().Function().GetDefinition();
+        if (!definition) {
+            return false;
+        }
+        const auto &qualified = definition->GetQualifiedName();
+        if ((!qualified.Catalog().empty() && qualified.Catalog() != SYSTEM_CATALOG) ||
+            (!qualified.Schema().empty() && qualified.Schema() != DEFAULT_SCHEMA)) {
+            return false;
+        }
     }
 
     const auto column = input.get.GetColumnIds()[input.column_index].GetPrimaryIndex();
@@ -483,7 +475,7 @@ TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_a
     // insertion order can force DuckDB to run the source on one worker.
     fn.order_preservation_type = OrderPreservationType::NO_ORDER;
     fn.projection_pushdown = true;
-    fn.projection_expression_pushdown = TableScanPushdownListLength;
+    fn.projection_expression_pushdown = TableScanPushdownProjectionExpression;
     fn.filter_pushdown = true;
     fn.filter_prune = true;
     fn.pushdown_expression = [](auto &, const auto &, Expression &expression) {
