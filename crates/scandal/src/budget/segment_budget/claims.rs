@@ -9,6 +9,7 @@ use parking_lot::Mutex;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 
+use crate::budget::{CacheTier, S3FifoCache};
 use crate::io::{DeviceId, MemoryPlacement};
 
 use super::{HostMemoryAccountant, ResidentBytesPermit, SegmentBudget};
@@ -84,6 +85,39 @@ impl HostMemoryAccountant for Reentrant {
         drop(victim);
         assert!(self.used.fetch_sub(bytes, Ordering::AcqRel) >= bytes);
     }
+}
+
+#[test]
+fn reclaim_returns_rounded_credit_but_keeps_live_reads_and_output_aliases() {
+    let host = Arc::new(Reentrant::default());
+    let budget = SegmentBudget::new(64 << 20).with_accountant(Arc::clone(&host) as _);
+    let read = budget.try_force_acquire(32).expect("read");
+    let cache = S3FifoCache::for_pool(4096, 0, 64, &budget);
+    let entry = cache
+        .reserve_item(64)
+        .expect("charge")
+        .attach_host(ByteBuffer::full(7, 64))
+        .expect("attach");
+    let output = entry.clone();
+    assert!(cache.insert(1, entry, 64, CacheTier::Data));
+    assert_eq!(host.used.load(Ordering::Acquire), 4 << 20);
+
+    let waiter = budget.waiter();
+    budget.reclaim_to(96);
+    assert!(waiter.has_advanced());
+    assert!(cache.contains(&1));
+    assert_eq!(host.used.load(Ordering::Acquire), 96);
+
+    budget.reclaim_to(0);
+    assert!(!cache.contains(&1));
+    assert_eq!(output[0], 7);
+    assert_eq!(budget.total_bytes(), 96);
+    assert_eq!(host.used.load(Ordering::Acquire), 96);
+    drop(output);
+    budget.reclaim_to(0);
+    assert_eq!(host.used.load(Ordering::Acquire), 32);
+    drop(read);
+    assert_eq!(host.used.load(Ordering::Acquire), 0);
 }
 
 #[test]
