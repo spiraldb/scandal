@@ -93,7 +93,7 @@ FROM (SELECT tip_amount FROM taxi
 <h2 id="scaling">Scaling by physical core</h2>
 <p>How much faster does a query run when it gets more cores? We pinned DuckDB to 1–16 physical cores and matched its thread count to that limit. Speedup compares each reader with its own time on one core. Switch to elapsed time to see which reader finished first.</p>
 <figure class="comparison" id="core-sweep" aria-label="Physical core scaling">
-  <noscript><a href="measurements/xeon-20261217-cores/samples.csv">Download core scaling samples</a></noscript>
+  <noscript><a href="measurements/xeon-20261219-cores/samples.csv">Download core scaling samples</a></noscript>
   <div class="core-view" hidden>
     <div class="filters">
       <label><span class="sr-only">Format</span>
@@ -136,8 +136,8 @@ FROM (SELECT tip_amount FROM taxi
   <summary>How were the queries measured?</summary>
   <p>DuckDB read a single file per table. Each reader ran the same query once to warm up and three times for measurement. Short queries are sensitive to scheduling and run order.</p>
 </details>
-<div class="links"><a download href="measurements/xeon-20261217-cores/samples.csv">Download warm samples ↓</a>
-<a href="measurements/xeon-20261217-cores/README.md">Run details →</a></div>
+<div class="links"><a download href="measurements/xeon-20261219-cores/samples.csv">Download warm samples ↓</a>
+<a href="measurements/xeon-20261219-cores/README.md">Run details →</a></div>
 
 <h3 id="worker-scaling">Configured workers</h3>
 <p>We repeated the ClickBench Q2 aggregate on local files in a separate worker sweep. A reader that scales well can still finish second if its single-worker cost is high.</p>
