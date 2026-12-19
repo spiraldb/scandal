@@ -42,7 +42,8 @@ pub(super) fn try_rewrite_grouped_aggregate(
 
     let gby = agg.group_expr();
     let num_keys = gby.expr().len();
-    if gby.has_grouping_set()
+    if agg.properties().output_ordering().is_some()
+        || gby.has_grouping_set()
         || num_keys == 0
         || num_keys > MAX_MULTI_GROUP_KEYS
         || !gby.null_expr().is_empty()

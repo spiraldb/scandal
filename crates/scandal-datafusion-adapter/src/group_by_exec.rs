@@ -67,6 +67,11 @@ impl ScandalGroupByExec {
             !key_exprs.is_empty(),
             "ScandalGroupByExec requires at least one key"
         );
+        assert_eq!(
+            key_exprs.len(),
+            key_cols.len(),
+            "ScandalGroupByExec key_exprs and key_cols length mismatch"
+        );
         let partitions = output_partitions.max(1);
         let cache = Arc::new(build_plan_properties(&output_schema, partitions));
         let metrics = ExecutionPlanMetricsSet::new();

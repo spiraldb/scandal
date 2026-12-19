@@ -220,3 +220,85 @@ fn attach_indexes(scandal: &ScandalExec) -> Option<Arc<dyn ExecutionPlan>> {
     let attachment = Arc::new(RuntimeBloomAttachment::new(cols));
     Some(Arc::new(scandal.clone_with_runtime_bloom(attachment)))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::{ArrayRef, Date32Array, RecordBatch};
+    use datafusion::catalog::TableProvider;
+    use datafusion::common::ScalarValue;
+    use datafusion::common::config::ConfigOptions;
+    use datafusion::physical_expr::expressions::{col, in_list, lit};
+    use datafusion::physical_optimizer::PhysicalOptimizerRule;
+    use datafusion::prelude::SessionContext;
+    use object_store::ObjectStoreExt;
+    use object_store::memory::InMemory;
+    use object_store::path::Path;
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::properties::WriterProperties;
+    use scandal::plan::FieldOrdinal;
+
+    use super::RuntimeBloomFilterPushdown;
+    use crate::{ScandalExec, ScandalTableConfig, ScandalTableProvider};
+
+    #[tokio::test]
+    async fn bloom_rule_attaches_on_date32_column_with_parquet_bloom()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let batch = RecordBatch::try_from_iter([(
+            "d",
+            Arc::new(Date32Array::from(vec![19_000, 19_001, 19_002, 19_003])) as ArrayRef,
+        )])?;
+        let props = WriterProperties::builder()
+            .set_bloom_filter_enabled(true)
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props))?;
+        writer.write(&batch)?;
+        let path = Path::from("bloom_date32.parquet");
+        let store = Arc::new(InMemory::new());
+        store.put(&path, writer.into_inner()?.into()).await?;
+
+        let provider = ScandalTableProvider::try_from_object_store(
+            Arc::new(scandal_parquet::ParquetFormat::new(
+                scandal_parquet::ParquetSession::new(),
+            )),
+            store,
+            vec![path],
+            ScandalTableConfig::default(),
+        )
+        .await?;
+        let ctx = SessionContext::new();
+        let scan = provider.scan(&ctx.state(), None, &[], None).await?;
+        let scandal = scan.downcast_ref::<ScandalExec>().ok_or("expected scan")?;
+        let d_col = col("d", &scan.schema())?;
+        let in_list = in_list(
+            d_col,
+            vec![
+                lit(ScalarValue::Date32(Some(19_000))),
+                lit(ScalarValue::Date32(Some(19_999))),
+            ],
+            &false,
+            scan.schema().as_ref(),
+        )?;
+        let translated = crate::translate_physical_expr(
+            &in_list,
+            scandal.projection(),
+            scandal.table_schema().as_ref(),
+            scandal.vortex_session(),
+        );
+        let pred = translated
+            .into_predicate()
+            .ok_or("expected Date32 IN list predicate to translate")?;
+        let filtered = Arc::new(scandal.clone_with_table_filters(vec![pred], vec![]));
+        let optimized =
+            RuntimeBloomFilterPushdown::new().optimize(filtered, &ConfigOptions::default())?;
+        let optimized_scan = optimized
+            .downcast_ref::<ScandalExec>()
+            .ok_or("expected ScandalExec")?;
+        let attachment = optimized_scan
+            .runtime_bloom()
+            .ok_or("expected RuntimeBloomAttachment on Date32 column")?;
+        assert_eq!(attachment.monitored_cols(), &[FieldOrdinal(0)]);
+        Ok(())
+    }
+}
