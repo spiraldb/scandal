@@ -67,6 +67,7 @@ pub use vortex_functions::expr::{
 pub struct DecodeContext<'a> {
     canonical_slots: &'a CanonicalSlots,
     col_cache: &'a mut ColumnCache,
+    shared_owner: bool,
 }
 
 impl<'a> DecodeContext<'a> {
@@ -76,7 +77,23 @@ impl<'a> DecodeContext<'a> {
         Self {
             canonical_slots,
             col_cache,
+            shared_owner: false,
         }
+    }
+
+    /// Marks whether this decode is one sibling sub-window of a physical owner
+    /// that Scandal split across multiple morsels.
+    #[must_use]
+    pub fn with_shared_owner(mut self, shared_owner: bool) -> Self {
+        self.shared_owner = shared_owner;
+        self
+    }
+
+    /// Returns `true` when Scandal split the enclosing physical owner across
+    /// sibling sub-windows so formats may reuse decoded coarse segments.
+    #[must_use]
+    pub fn shared_owner(&self) -> bool {
+        self.shared_owner
     }
 
     /// Returns the shared `CanonicalSlots`.

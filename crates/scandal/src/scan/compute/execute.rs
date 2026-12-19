@@ -23,6 +23,7 @@ impl ReadyCompute {
     /// a [`super::ComputeResult`] for [`crate::operator::scan::ScanWorker::complete`].
     pub(in crate::scan) fn execute(self) -> VortexResult<ComputeOutput> {
         let session = match self.task {
+            ComputeTask::Columns(ref work) => work.session(),
             ComputeTask::Merge(work) => return work.execute(),
             ComputeTask::Summary(ref work) => &work.bindings.session,
             ComputeTask::Format(_, ref session) => session,
@@ -46,6 +47,7 @@ impl ReadyCompute {
             buffers,
             operation,
         } = match self.task {
+            ComputeTask::Columns(work) => return work.execute(exec_ctx),
             ComputeTask::Format(job, _) => {
                 return Ok(ComputeOutput {
                     expansion_permit: None,

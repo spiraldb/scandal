@@ -162,7 +162,8 @@ impl MorselExecution {
                 let plan = &self.morsel.plan;
                 if resolve_lists(
                     &mut self.decode_cache,
-                    DecodeBindings::scan(snapshot),
+                    DecodeBindings::scan(snapshot)
+                        .with_shared_owner(self.morsel.subtree_context.owner_span_start.is_some()),
                     plan,
                     &self.morsel.live_rows,
                     &masks_for_plan(plan, columns),
