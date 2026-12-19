@@ -111,7 +111,7 @@ class Publication(unittest.TestCase):
         docs.mkdir()
         (docs / "measurements").mkdir()
         (docs / "qualification").symlink_to(m.DOCS / "qualification")
-        for name in ("m5-storage", "xeon-20261217-cores"):
+        for name in ("m5-storage", "xeon-20261217-cores", "xeon-20261219-cores"):
             (docs / "measurements" / name).symlink_to(m.DOCS / "measurements" / name)
         for file in ("README.md", "docs/BENCHMARKS.md", "docs/docs.html"):
             shutil.copyfile(m.ROOT / file, root / file)

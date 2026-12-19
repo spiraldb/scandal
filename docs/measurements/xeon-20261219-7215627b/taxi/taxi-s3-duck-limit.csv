@@ -1,0 +1,16 @@
+backend,workload,round,position,engine,setup_us,first_us,total_us,trips,tip_checksum
+s3,limit,1,1,duckdb-parquet,288138,311070,311088,1024,204800
+s3,limit,1,2,scandal-duckdb-parquet,337271,119085,119096,1024,204800
+s3,limit,1,3,scandal-duckdb-vortex,337514,89055,89065,1024,204800
+s3,limit,2,1,scandal-duckdb-parquet,337271,48658,48666,1024,204800
+s3,limit,2,2,scandal-duckdb-vortex,337514,38444,38451,1024,204800
+s3,limit,2,3,duckdb-parquet,288138,42202,42210,1024,204800
+s3,limit,3,1,scandal-duckdb-vortex,337514,41561,41567,1024,204800
+s3,limit,3,2,duckdb-parquet,288138,43511,43520,1024,204800
+s3,limit,3,3,scandal-duckdb-parquet,337271,44195,44203,1024,204800
+s3,limit,4,1,duckdb-parquet,288138,43857,43866,1024,204800
+s3,limit,4,2,scandal-duckdb-parquet,337271,44719,44726,1024,204800
+s3,limit,4,3,scandal-duckdb-vortex,337514,39576,39584,1024,204800
+s3,limit,5,1,scandal-duckdb-parquet,337271,44266,44273,1024,204800
+s3,limit,5,2,scandal-duckdb-vortex,337514,37476,37483,1024,204800
+s3,limit,5,3,duckdb-parquet,288138,42705,42715,1024,204800
