@@ -26,8 +26,8 @@ use crate::scan::planner::evaluation::DictionaryInput;
 use crate::scan::planner::fields::FieldDemand;
 
 use super::{
-    CachedDictFilter, ComputeSnapshot, LiveInputs, MorselExecution, decode_column_plan,
-    selection_contains_path, subset_positional_mask,
+    CachedDictFilter, ComputeSnapshot, DictValuesKey, LiveInputs, MorselExecution,
+    decode_column_plan, selection_contains_path, subset_positional_mask,
 };
 
 #[cfg(test)]
@@ -454,7 +454,22 @@ pub(in crate::scan) fn apply_dict_codes_filter(
                 &conj.eval,
                 exec_ctx,
             )?;
-            eval_dict_values_mask(conj, target_path, &values_arr, exec_ctx)?
+            let new_mask = eval_dict_values_mask(conj, target_path, &values_arr, exec_ctx)?;
+            if dictionary.shared_values && *cur_gen > cached.dyn_gen {
+                snapshot.bindings.dictionaries.insert(
+                    (
+                        share_id,
+                        DictValuesKey::from_values_plan(&dictionary.values_plan),
+                        c_idx,
+                    ),
+                    CachedDictFilter {
+                        values_arr,
+                        val_mask: new_mask.clone(),
+                        dyn_gen: *cur_gen,
+                    },
+                );
+            }
+            new_mask
         } else {
             cached.val_mask
         };

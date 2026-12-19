@@ -161,11 +161,11 @@ fn natural_splits_subdivide_131k_tpch_and_merge_soft_slivers() -> VortexResult<(
         );
     }
 
-    // 4. Soft-sliver (< 8,192 rows) merging works by default (`max_morsel_rows = None`),
-    //    while unanimous hard (< 8,192 rows) boundaries are preserved:
+    // 4. Physical chunk boundaries across siblings are preserved (matching V1's
+    //    `SplitBy::LayoutSubSplitting`), even when unshared and narrower than 8,192 rows:
     let staggered = make_synthetic_struct_layout(&[&[65_536, 65_536], &[65_000, 63_000, 3_072]]);
     let staggered_bounds = natural_chunk_boundaries(&staggered, None, &VortexSharedState::new())?;
-    assert_eq!(staggered_bounds.as_ref(), &[0, 65_000, 131_072]);
+    assert_eq!(staggered_bounds.as_ref(), &[0, 65_000, 65_536, 128_000, 131_072]);
 
     let unanimous_small = make_synthetic_struct_layout(&[&[4_096, 4_096], &[4_096, 4_096]]);
     let unanimous_bounds =
@@ -512,7 +512,7 @@ fn a_flat_length_input_keeps_short_sibling_boundaries_soft() -> VortexResult<()>
         .demand_for(&dtype);
     let splits = SplitDemand::new(Some(&demand), &dtype);
     let bounds = splits.boundaries(&root, None, &VortexSharedState::new())?;
-    assert_eq!(bounds.as_ref(), &[0, 2_000]);
+    assert_eq!(bounds.as_ref(), &[0, 1_500, 2_000]);
     Ok(())
 }
 

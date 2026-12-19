@@ -9,7 +9,7 @@
 
 use std::collections::VecDeque;
 use std::mem;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::{Mutex, RwLock};
@@ -33,6 +33,10 @@ const MAX_CANONICAL_SLOTS_PER_SHARD: usize = 64;
 #[allow(dead_code)]
 pub(crate) const MAX_CANONICAL_SLOTS: usize = NUM_SHARDS * MAX_CANONICAL_SLOTS_PER_SHARD;
 
+/// Default byte budget for cached canonical dictionary `values` arrays (`64 MiB`).
+/// Prevents multi-hundred-file scans with large string dictionaries from pinning gigabytes in RAM.
+pub(crate) const DEFAULT_CANONICAL_SLOTS_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
 type RawValuesKey = (ShareId, usize);
 type CanonicalSlotKey = (ShareId, usize);
 type DictEvalSlotKey = (usize, BoundExpression);
@@ -54,6 +58,7 @@ struct SlotCell {
     /// this cell remains in `CanonicalSlots`, making allocator ABA reuse impossible while cached.
     source: ArrayRef,
     value: OnceLock<ArrayRef>,
+    nbytes: AtomicUsize,
     init: Mutex<()>,
 }
 
@@ -185,6 +190,8 @@ struct CanonicalShard {
 #[derive(Debug)]
 pub struct CanonicalSlots {
     shards: OnceLock<Box<[CanonicalShard]>>,
+    canon_bytes: AtomicUsize,
+    budget_bytes: usize,
     closed: AtomicBool,
 }
 
@@ -192,6 +199,8 @@ impl Default for CanonicalSlots {
     fn default() -> Self {
         Self {
             shards: OnceLock::new(),
+            canon_bytes: AtomicUsize::new(0),
+            budget_bytes: DEFAULT_CANONICAL_SLOTS_BUDGET_BYTES,
             closed: AtomicBool::new(false),
         }
     }
@@ -316,15 +325,20 @@ impl CanonicalSlots {
                                 break;
                             };
                             if let Some(removed) = guard.map.remove(&old_key) {
+                                let b = removed.nbytes.swap(0, Ordering::AcqRel);
+                                self.canon_bytes.fetch_sub(b, Ordering::AcqRel);
                                 evicted.push(removed);
                             }
                         }
                         let fresh = Arc::new(SlotCell {
                             source: values.clone(),
                             value: OnceLock::new(),
+                            nbytes: AtomicUsize::new(0),
                             init: Mutex::new(()),
                         });
                         if let Some(replaced) = guard.map.insert(key, Arc::clone(&fresh)) {
+                            let b = replaced.nbytes.swap(0, Ordering::AcqRel);
+                            self.canon_bytes.fetch_sub(b, Ordering::AcqRel);
                             evicted.push(replaced);
                         } else {
                             guard.fifo.push_back(key);
@@ -357,8 +371,42 @@ impl CanonicalSlots {
         });
         let canonical = canonicalize(values)?;
         let _ = cell.value.set(canonical.clone());
+        let entry_bytes = usize::try_from(canonical.nbytes()).unwrap_or(usize::MAX);
+        cell.nbytes.store(entry_bytes, Ordering::Release);
+        self.canon_bytes.fetch_add(entry_bytes, Ordering::AcqRel);
         cleanup.disarm();
+        if self.canon_bytes.load(Ordering::Acquire) > self.budget_bytes {
+            self.evict_canonical_overflow(shard_idx);
+        }
         Ok(canonical)
+    }
+
+    fn evict_canonical_overflow(&self, start_shard: usize) {
+        let shards = self.initialized();
+        if shards.is_empty() {
+            return;
+        }
+        for offset in 0..shards.len() {
+            if self.canon_bytes.load(Ordering::Acquire) <= self.budget_bytes {
+                return;
+            }
+            let idx = (start_shard + offset) % shards.len();
+            let mut evicted: Vec<Arc<SlotCell>> = Vec::new();
+            {
+                let mut guard = shards[idx].state.write();
+                while self.canon_bytes.load(Ordering::Acquire) > self.budget_bytes {
+                    let Some(old_key) = guard.fifo.pop_front() else {
+                        break;
+                    };
+                    if let Some(removed) = guard.map.remove(&old_key) {
+                        let b = removed.nbytes.swap(0, Ordering::AcqRel);
+                        self.canon_bytes.fetch_sub(b, Ordering::AcqRel);
+                        evicted.push(removed);
+                    }
+                }
+            }
+            drop(evicted);
+        }
     }
 
     /// Decodes or returns the cached uncanonical `values` array for `(share_id, values_plan)`
@@ -495,6 +543,7 @@ impl CanonicalSlots {
                         let fresh = Arc::new(SlotCell {
                             source: values.clone(),
                             value: OnceLock::new(),
+                            nbytes: AtomicUsize::new(0),
                             init: Mutex::new(()),
                         });
                         if let Some(replaced) =
@@ -576,6 +625,7 @@ impl CanonicalSlots {
             };
             drop(old);
         }
+        self.canon_bytes.store(0, Ordering::Release);
     }
 }
 

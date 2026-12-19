@@ -137,3 +137,21 @@ fn single_file_scales_workers_while_multi_file_preserves_natural_chunks() {
         two_chunks().windows(1_000_000, Expansion::default(), None, None, 8usize.div_ceil(100));
     assert_eq!(multi_file, vec![0..500_000, 500_000..1_000_000]);
 }
+
+#[test]
+fn combine_preserves_unshared_physical_boundaries_and_keeps_only_child_soft_cuts() {
+    let col_a = ChunkSplits {
+        boundaries: vec![16_384, 32_768],
+        soft: Vec::new(),
+    };
+    let col_b = ChunkSplits {
+        boundaries: vec![15_000, 16_384, 18_000, 32_768],
+        soft: vec![15_000, 16_384], // 16_384 is hard in col_a, 15_000 stays soft, 18_000 is hard
+    };
+    let combined = ChunkSplits::combine(vec![col_a, col_b], 0, 32_768);
+    assert_eq!(combined.boundaries, vec![15_000, 16_384, 18_000, 32_768]);
+    assert_eq!(combined.soft, vec![15_000]);
+
+    let windows = combined.windows(32_768, Expansion::default(), None, None, 1);
+    assert_eq!(windows, vec![0..16_384, 16_384..18_000, 18_000..32_768]);
+}

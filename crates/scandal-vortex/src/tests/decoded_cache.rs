@@ -93,3 +93,25 @@ fn failed_decode_lets_the_next_caller_retry() -> VortexResult<()> {
     assert!(cache.get(7).is_some());
     Ok(())
 }
+
+#[test]
+fn transient_dict_values_stay_bounded_and_never_enter_pinned_tier() -> VortexResult<()> {
+    use scandal::io::ObjectId;
+
+    // Tiny transient budget (128 bytes) and generous pinned budget (16 MiB).
+    let cache = DecodedSegmentCache::with_budgets(128, 16 * 1024 * 1024);
+    for seg_id in 0_u32..8 {
+        let arr = cache.decode_segment(ObjectId(1), seg_id, false, 64, || {
+            Ok(PrimitiveArray::from_iter([seg_id as i32; 16]).into_array())
+        })?;
+        assert_eq!(arr.len(), 16);
+    }
+    assert_eq!(cache.pinned_len(), 0);
+    assert_eq!(cache.pinned_bytes(), 0);
+    assert!(cache.transient_bytes() <= 128);
+    assert!(cache.transient_len() <= 2);
+    // Most recent segment is still warm; earliest was evicted.
+    assert!(cache.get_for_object(ObjectId(1), 7).is_some());
+    assert!(cache.get_for_object(ObjectId(1), 0).is_none());
+    Ok(())
+}

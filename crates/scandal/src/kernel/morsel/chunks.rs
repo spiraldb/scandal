@@ -81,7 +81,10 @@ impl ChunkSplits {
         windows
     }
 
-    /// Shared child boundaries are hard. Partial and approximate cuts remain mergeable.
+    /// Physical child boundaries remain hard (matching `vortex-layout`'s
+    /// `SplitBy::LayoutSubSplitting`). Only approximate cuts explicitly marked `soft`
+    /// by a child (e.g. projected from `List::elements`) remain mergeable, unless
+    /// another child has a hard boundary at the same position.
     #[must_use]
     pub fn combine(
         children_splits: Vec<ChunkSplits>,
@@ -95,10 +98,16 @@ impl ChunkSplits {
         let mut previous_len = 0usize;
         let mut all = Vec::new();
         let mut soft = Vec::new();
+        let mut hard = Vec::new();
 
         for child in children_splits {
             if child.boundaries.is_empty() {
                 continue;
+            }
+            for &b in &child.boundaries {
+                if b > base_offset && b < span_end && child.soft.binary_search(&b).is_err() {
+                    hard.push(b);
+                }
             }
             soft.extend(child.soft);
             if distinct_children > 0 && all[all.len() - previous_len..] == child.boundaries[..] {
@@ -111,11 +120,6 @@ impl ChunkSplits {
 
         if distinct_children > 1 {
             all.sort_unstable();
-            for run in all.chunk_by(|a, b| a == b) {
-                if run.len() < distinct_children && run[0] != span_end {
-                    soft.push(run[0]);
-                }
-            }
             all.dedup();
         }
         if all.last().copied() != Some(span_end) {
@@ -123,7 +127,9 @@ impl ChunkSplits {
             all.sort_unstable();
             all.dedup();
         }
-        soft.retain(|&p| p > base_offset && p < span_end);
+        hard.sort_unstable();
+        hard.dedup();
+        soft.retain(|&p| p > base_offset && p < span_end && hard.binary_search(&p).is_err());
         soft.sort_unstable();
         soft.dedup();
         ChunkSplits {
