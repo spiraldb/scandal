@@ -97,6 +97,11 @@ impl ScanWorker {
                         }
                         return Ok(());
                     }
+                    if sequence.expand_by_ordinal() {
+                        subtree
+                            .subtree_context
+                            .record_peer_partitions(sequence.partition_count());
+                    }
                     let mut run = PartitionRun::from_subtree(sequence, subtree.subtree_context);
                     if let Some(selection) = subtree.selection {
                         let covered;
@@ -400,7 +405,11 @@ impl ScanWorker {
             }
             None => None,
         };
-        let task = self.spawn_lazy_task(lazy.clone(), subtree_request);
+        let task = self.spawn_lazy_task(
+            lazy.clone(),
+            subtree_request,
+            subtree.subtree_context.peer_partitions(),
+        );
         self.poll_pending_node_slot(
             PendingNodeTask::Lazy {
                 subtree,

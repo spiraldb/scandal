@@ -71,7 +71,7 @@ impl PlanPart {
 
 impl PartitionSequence {
     /// Positions and file discovery are independent. Keep already-open chunks intact.
-    fn expand_by_ordinal(&self) -> bool {
+    pub(crate) fn expand_by_ordinal(&self) -> bool {
         match self {
             Self::Stored(_) => true,
             Self::OnDemand(source) => !source.is_chunk_sequence(),

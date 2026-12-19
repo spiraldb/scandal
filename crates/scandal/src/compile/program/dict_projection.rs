@@ -100,15 +100,63 @@ impl ScanProgram {
         emit: &Emit,
         conjuncts: &[CompiledConjunct],
     ) -> FxHashSet<FieldPath> {
-        let Emit::Project(proj_expr) = emit else {
-            return FxHashSet::default();
-        };
-        let Some(root_dt) = Self::find_expr_root_dtype(proj_expr) else {
-            return FxHashSet::default();
-        };
         let mut pushable = FxHashSet::default();
         let mut non_pushable = FxHashSet::default();
-        Self::collect_dict_path_usage(proj_expr, &mut pushable, &mut non_pushable);
+        let root_dt = match emit {
+            Emit::Project(proj_expr) => {
+                Self::collect_dict_path_usage(proj_expr, &mut pushable, &mut non_pushable);
+                Self::find_expr_root_dtype(proj_expr)
+            }
+            Emit::Aggregate { keys, measures } => {
+                let mut found_dt = None;
+                for key in keys {
+                    if found_dt.is_none() {
+                        found_dt = Self::find_expr_root_dtype(key);
+                    }
+                    if let Some(dt) = Self::find_expr_root_dtype(key) {
+                        for mask in ScanMasks::referenced_field_masks(key) {
+                            match mask {
+                                FieldMask::All => {
+                                    Self::mark_non_pushable_subtree(
+                                        &FieldPath::root(),
+                                        dt,
+                                        &mut non_pushable,
+                                    );
+                                }
+                                FieldMask::Exact(fp) | FieldMask::Prefix(fp) => {
+                                    let parts = fp.parts();
+                                    for k in 1..parts.len() {
+                                        non_pushable.insert(FieldPath::from(parts[..k].to_vec()));
+                                    }
+                                    if let Some(sub_dt) = Self::resolve_path_dtype(dt, &fp) {
+                                        Self::mark_non_pushable_subtree(
+                                            &fp,
+                                            &sub_dt,
+                                            &mut non_pushable,
+                                        );
+                                    } else {
+                                        non_pushable.insert(fp);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for agg in measures {
+                    if let Some(inp) = agg.input() {
+                        if found_dt.is_none() {
+                            found_dt = Self::find_expr_root_dtype(inp);
+                        }
+                        Self::collect_dict_path_usage(inp, &mut pushable, &mut non_pushable);
+                    }
+                }
+                found_dt
+            }
+            Emit::Unnest(_) => return FxHashSet::default(),
+        };
+        let Some(root_dt) = root_dt else {
+            return FxHashSet::default();
+        };
         if pushable.is_empty() {
             return FxHashSet::default();
         }

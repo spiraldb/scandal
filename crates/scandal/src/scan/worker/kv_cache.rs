@@ -481,7 +481,11 @@ impl ScanWorker {
                     unreachable!()
                 };
                 let scope = lazy.expansion_scope();
-                let task = self.spawn_lazy_task(lazy.clone(), subtree_request);
+                let task = self.spawn_lazy_task(
+                    lazy.clone(),
+                    subtree_request,
+                    subtree.subtree_context.peer_partitions(),
+                );
                 self.poll_pending_node_slot(
                     PendingNodeTask::Lazy {
                         subtree,

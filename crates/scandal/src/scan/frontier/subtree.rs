@@ -72,6 +72,8 @@ pub(crate) struct SubtreeContext {
     /// Credit only zone starts in that span when a dynamic proof advances.
     pub(crate) owner_span_start: Option<u64>,
     pub(super) zone_ranking: Option<Arc<super::run_source::ZoneRankingSource>>,
+    /// Number of peer file partitions above this subtree (0/1 for single-file scans).
+    pub(crate) peer_partitions: usize,
     pub(crate) resources: SubtreeResources,
 }
 
@@ -87,6 +89,20 @@ pub(crate) struct SubtreeResources {
 }
 
 impl SubtreeContext {
+    /// Returns the number of peer file partitions above this subtree (`>= 1`).
+    #[inline]
+    pub(crate) fn peer_partitions(&self) -> usize {
+        self.peer_partitions.max(1)
+    }
+
+    /// Multiplies the enclosing peer file partition count when crossing a non-chunk concat.
+    #[inline]
+    pub(crate) fn record_peer_partitions(&mut self, count: usize) {
+        if count > 1 {
+            self.peer_partitions = self.peer_partitions().saturating_mul(count);
+        }
+    }
+
     pub(crate) fn root(
         domain: crate::RowDomain,
         reverse: bool,

@@ -35,15 +35,22 @@ impl VortexLayoutLowerer for DictLowerer {
             || DictCacheKey::Layout(cx.object_id(), PinnedArcKey::new(Arc::clone(layout))),
             |seg_id| DictCacheKey::Segment(cx.object_id(), **seg_id),
         );
+        let is_full_window = cx
+            .row_window()
+            .is_none_or(|w| w.start == 0 && w.end >= layout.row_count());
+        let retain_values = !is_full_window || !crate::splits::is_single_flat(&codes_layout)?;
         let (share_id, values) = cx.shared_state().get_or_try_insert_dict(dict_key, || {
             // `values` live in dictionary domain `0..D` (NOT parent row_window!).
-            // Retain decoded `values` segment in `DecodedSegmentCache` across all morsels!
-            let vals = cx
+            // Retain decoded `values` segment in `DecodedSegmentCache` only when it can be
+            // reused across multiple morsels (sub-windowed or multi-chunk codes).
+            let mut values_cx = cx
                 .with_row_window(None)
                 .with_demand(None)
-                .with_object_identity(None)
-                .with_retained_segments()
-                .lower(&values_layout)?;
+                .with_object_identity(None);
+            if retain_values {
+                values_cx = values_cx.with_retained_segments();
+            }
+            let vals = values_cx.lower(&values_layout)?;
             Ok((cx.alloc_share_id(), vals))
         })?;
 
@@ -52,9 +59,6 @@ impl VortexLayoutLowerer for DictLowerer {
             .with_demand(None)
             .with_object_identity(None)
             .lower(&codes_layout)?;
-        let is_full_window = cx
-            .row_window()
-            .is_none_or(|w| w.start == 0 && w.end >= layout.row_count());
         let all_values_referenced = is_full_window
             && layout
                 .as_opt::<Dict>()

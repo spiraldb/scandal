@@ -6,6 +6,7 @@ use super::*;
 use crate::plan::{IntegerSum, SumWidth};
 use std::cmp::Ordering;
 use vortex_array::arrays::VarBinViewArray;
+use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::dtype::NativePType;
 use vortex_mask::Mask;
 
@@ -172,9 +173,13 @@ impl Slots<'_> {
                 Ok(VarBinViewArray::from_iter(values, out_dt.clone()).into_array())
             }
             FastAggKind::Sum(sum) => {
-                let prim = input_arr
-                    .ok_or_else(|| vortex_err!("missing sum input"))?
-                    .execute::<PrimitiveArray>(ctx)?;
+                let arr = input_arr.ok_or_else(|| vortex_err!("missing sum input"))?;
+                if let Some(dict) = arr.as_opt::<Dict>() {
+                    let codes_prim = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
+                    let vals_prim = dict.values().clone().execute::<PrimitiveArray>(ctx)?;
+                    return self.sum_dict(*sum, &codes_prim, &vals_prim, out_dt, ctx);
+                }
+                let prim = arr.execute::<PrimitiveArray>(ctx)?;
                 self.sum(*sum, &prim, out_dt, ctx)
             }
             FastAggKind::Integer(operation) => {

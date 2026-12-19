@@ -115,10 +115,26 @@ impl MorselComputeContext {
                 val_mask,
                 dyn_gen: gen_before,
             };
-            snapshot
-                .bindings
-                .dictionaries
-                .insert((dictionary.share_id, values_key, c_idx), cached.clone());
+            // Avoid pinning single-morsel dictionary value arrays in `DictionaryCache`.
+            // Formats that share a dictionary across morsels either satisfy `reads()` from a
+            // pinned/cached decoded array (empty `val_reqs`) or mark `scope_retain == true`.
+            // Unretained single-morsel Vortex dictionaries hold a scheduler reservation and
+            // must be dropped when the morsel finishes.
+            let mut val_reqs = Vec::new();
+            let _ = execution.collect_reads(
+                &program,
+                &dictionary.values_plan,
+                &val_rows,
+                &mut val_reqs,
+            );
+            let should_cache =
+                val_reqs.is_empty() || val_reqs.iter().any(|r| r.scope_retain());
+            if should_cache {
+                snapshot
+                    .bindings
+                    .dictionaries
+                    .insert((dictionary.share_id, values_key, c_idx), cached.clone());
+            }
             cached
         };
         if matches!(cached.val_mask, Mask::Values(_))
