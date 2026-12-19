@@ -43,6 +43,17 @@ duckdb_state duckdb_vx_fs_size(duckdb_vx_fs_file file, idx_t *size_out, duckdb_v
 // reads across threads).
 bool duckdb_vx_fs_is_local_parallel_safe(duckdb_vx_fs_file file);
 
+// Reads handle-backed local file identity (`file_size`, `last_modification_time` in microseconds
+// since Unix epoch, `device_id`, `file_id`) directly from `file`'s already-open `FileHandle` via
+// `FileSystem::Stats`. Returns false if the handle is not a local parallel-safe file or lacks a
+// complete stat identity.
+bool duckdb_vx_fs_local_stats(duckdb_vx_fs_file file,
+                              uint64_t *size_out,
+                              int64_t *mtime_us_out,
+                              uint64_t *device_id_out,
+                              uint64_t *file_id_out,
+                              duckdb_vx_error *error_out);
+
 void duckdb_vx_fs_close(duckdb_vx_fs_file file);
 
 // The tasks a scan returns with a blocked result.

@@ -63,6 +63,16 @@ pub(crate) struct DuckDbFileSystem {
     idle: Mutex<IdleExclusivePool>,
 }
 
+/// Handle-backed local file identity obtained directly via DuckDB's `FileSystem::Stats(handle)`
+/// on an open descriptor (eliminating path-based `stat`/`open` TOCTOU races).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LocalFileIdentity {
+    pub(crate) len: u64,
+    pub(crate) mtime_us: i64,
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+}
+
 #[derive(Default)]
 struct IdleExclusivePool {
     by_id: HashMap<ObjectId, Vec<FsFile>>,
@@ -245,6 +255,44 @@ impl DuckDbFileSystem {
         Ok(None)
     }
 
+    /// Validate or capture a local file's handle-backed stat identity through
+    /// DuckDB's `FileSystem`.
+    ///
+    /// When `validate` is `Some(path)`, opens and pins the handle in
+    /// `local_shared` first so both a cache hit (pinned `SnapshotReader`) and
+    /// a cache miss (`format.open`) read from the exact descriptor that was
+    /// stat-validated, eliminating any `stat` -> `open` TOCTOU race.
+    pub(crate) fn local_footer_identity(
+        &self,
+        id: ObjectId,
+        validate: Option<&str>,
+    ) -> VortexResult<Option<LocalFileIdentity>> {
+        if let Some(existing) = self
+            .local_shard(id)
+            .slots
+            .load()
+            .iter()
+            .find(|(object, _)| *object == id)
+            .map(|(_, f)| Arc::clone(f))
+        {
+            return existing.local_stats();
+        }
+        let Some(path) = validate else {
+            return Ok(None);
+        };
+        let opened = FsFile::open(self.client_context.0, path)?;
+        match SharedLocalFsFile::try_from_fs_file(opened) {
+            Ok(shared) => {
+                let handle = self.insert_local_shared(id, shared);
+                handle.local_stats()
+            }
+            Err(exclusive) => {
+                self.give_back_exclusive(id, exclusive);
+                Ok(None)
+            }
+        }
+    }
+
     fn read_shared(
         &self,
         object_id: ObjectId,
@@ -399,6 +447,10 @@ impl SharedLocalFsFile {
             Err(file)
         }
     }
+
+    fn local_stats(&self) -> VortexResult<Option<LocalFileIdentity>> {
+        self.0.local_stats()
+    }
 }
 
 // SAFETY: Only constructed via `SharedLocalFsFile::try_from_fs_file`, which requires C++
@@ -449,6 +501,32 @@ impl FsFile {
     fn is_local_parallel_safe(&self) -> bool {
         // SAFETY: `self.0` is a live `VortexFsFile` opened by `duckdb_vx_fs_open`.
         unsafe { cpp::duckdb_vx_fs_is_local_parallel_safe(self.0) }
+    }
+
+    fn local_stats(&self) -> VortexResult<Option<LocalFileIdentity>> {
+        let mut error = ptr::null_mut();
+        let mut len = 0_u64;
+        let mut mtime_us = 0_i64;
+        let mut dev = 0_u64;
+        let mut ino = 0_u64;
+        // SAFETY: `self.0` is a live `VortexFsFile` opened by `duckdb_vx_fs_open`.
+        let valid = unsafe {
+            cpp::duckdb_vx_fs_local_stats(
+                self.0,
+                &raw mut len,
+                &raw mut mtime_us,
+                &raw mut dev,
+                &raw mut ino,
+                &raw mut error,
+            )
+        };
+        unsafe { check_vx_error(error) }?;
+        Ok(valid.then_some(LocalFileIdentity {
+            len,
+            mtime_us,
+            dev,
+            ino,
+        }))
     }
 
     fn version(&self) -> VortexResult<Option<ObjectRevision>> {

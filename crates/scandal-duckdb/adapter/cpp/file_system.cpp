@@ -148,6 +148,32 @@ extern "C" bool duckdb_vx_fs_is_local_parallel_safe(duckdb_vx_fs_file file) {
            handle.GetFlags().RequireParallelAccess();
 }
 
+extern "C" bool duckdb_vx_fs_local_stats(duckdb_vx_fs_file file,
+                                         uint64_t *size_out,
+                                         int64_t *mtime_us_out,
+                                         uint64_t *device_id_out,
+                                         uint64_t *file_id_out,
+                                         duckdb_vx_error *error_out) {
+    bool valid = false;
+    const duckdb_state state = TryWrap(error_out, [&] {
+        if (!duckdb_vx_fs_is_local_parallel_safe(file)) {
+            return;
+        }
+        auto &handle = *reinterpret_cast<VortexFsFile *>(file)->handle;
+        const auto meta = handle.file_system.Stats(handle);
+        if (meta.file_size < 0 || !meta.last_modification_time.IsFinite() || !meta.device_id.IsValid() ||
+            !meta.file_id.IsValid()) {
+            return;
+        }
+        *size_out = static_cast<uint64_t>(meta.file_size);
+        *mtime_us_out = meta.last_modification_time.value;
+        *device_id_out = static_cast<uint64_t>(meta.device_id.GetIndex());
+        *file_id_out = static_cast<uint64_t>(meta.file_id.GetIndex());
+        valid = true;
+    });
+    return state == DuckDBSuccess && valid;
+}
+
 extern "C" void duckdb_vx_fs_close(duckdb_vx_fs_file file) {
     delete reinterpret_cast<VortexFsFile *>(file);
 }

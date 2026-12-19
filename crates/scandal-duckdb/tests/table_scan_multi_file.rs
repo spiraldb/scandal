@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use futures::future::BoxFuture;
@@ -1793,6 +1793,10 @@ mod table_scan_unit_tests {
             128 * 1024 * 1024
         );
         assert_eq!(
+            default_segment_budget(1).prefetch_headroom_bytes(),
+            64 * 1024 * 1024
+        );
+        assert_eq!(
             default_segment_budget(4).capacity_bytes(),
             128 * 1024 * 1024
         );
@@ -1801,8 +1805,134 @@ mod table_scan_unit_tests {
             256 * 1024 * 1024
         );
         assert_eq!(
+            default_segment_budget(8).prefetch_headroom_bytes(),
+            128 * 1024 * 1024
+        );
+        assert_eq!(
             default_segment_budget(16).capacity_bytes(),
             512 * 1024 * 1024
         );
     }
+}
+
+#[derive(Debug)]
+struct CountingFormat {
+    inner: Arc<dyn FileFormat>,
+    opens: Arc<AtomicUsize>,
+}
+
+impl FileFormat for CountingFormat {
+    fn open<'a>(
+        &'a self,
+        spec: &'a ObjectSpec,
+        cx: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
+        self.opens.fetch_add(1, Ordering::Relaxed);
+        self.inner.open(spec, cx)
+    }
+}
+
+#[test]
+fn local_footer_cache_reuses_aged_files_and_invalidates_on_replace() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let opens = Arc::new(AtomicUsize::new(0));
+    let format = Arc::new(CountingFormat {
+        inner: Arc::new(scandal_parquet::ParquetFormat::new(
+            <vortex::session::VortexSession as vortex::VortexSessionDefault>::default(),
+        )),
+        opens: Arc::clone(&opens),
+    });
+    db.register_table_scan(
+        "counting_parquet",
+        scandal_duckdb::TableScan::reader("parquet", format).with_remote_footer_reuse(),
+    )?;
+    let conn = db.connect()?;
+    let path = dir.path().join("cached.parquet");
+    let path_str = path.display();
+    let sql = format!("SELECT COUNT(*) FROM counting_parquet('{path_str}')");
+
+    conn.query(&format!(
+        "COPY (SELECT i FROM range(25) t(i)) TO '{path_str}' (FORMAT parquet)"
+    ))?;
+    // Backdate mtime past LOCAL_FOOTER_MIN_AGE so the local validator is cacheable.
+    let past = SystemTime::now() - Duration::from_secs(5);
+    File::options()
+        .write(true)
+        .open(&path)
+        .map_err(|e| vortex_err!("open: {e}"))?
+        .set_modified(past)
+        .map_err(|e| vortex_err!("set_modified: {e}"))?;
+
+    assert_eq!(
+        format!("{:?}", rows(&conn, &sql)?),
+        format!("{:?}", rows(&conn, "SELECT 25::BIGINT")?)
+    );
+    assert_eq!(opens.load(Ordering::Relaxed), 1, "cold bind opens once");
+
+    // Second query hits the stat-validated local footer cache without calling open().
+    assert_eq!(
+        format!("{:?}", rows(&conn, &sql)?),
+        format!("{:?}", rows(&conn, "SELECT 25::BIGINT")?)
+    );
+    assert_eq!(opens.load(Ordering::Relaxed), 1, "warm bind reuses footer");
+
+    // Overwrite with fresh data: cache invalidates immediately and returns the new rows.
+    conn.query(&format!(
+        "COPY (SELECT i FROM range(42) t(i)) TO '{path_str}' (FORMAT parquet)"
+    ))?;
+    assert_eq!(
+        format!("{:?}", rows(&conn, &sql)?),
+        format!("{:?}", rows(&conn, "SELECT 42::BIGINT")?)
+    );
+    assert_eq!(
+        opens.load(Ordering::Relaxed),
+        2,
+        "replaced file must reopen footer"
+    );
+    Ok(())
+}
+
+#[test]
+fn distinct_count_stats_unlock_partial_aggregate_below_join() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let cust = dir.path().join("customer.parquet");
+    let orders = dir.path().join("orders.parquet");
+    conn.query(&format!(
+        "COPY (SELECT i::INTEGER AS c_custkey FROM range(1, 2001) t(i)) TO '{}' (FORMAT parquet)",
+        cust.display()
+    ))?;
+    conn.query(&format!(
+        "COPY (SELECT i::INTEGER AS o_orderkey, ((i % 2000) + 1)::INTEGER AS o_custkey \
+         FROM range(1, 20001) t(i)) TO '{}' (FORMAT parquet)",
+        orders.display()
+    ))?;
+    let sql = format!(
+        "SELECT c_count, COUNT(*) AS custdist FROM (\
+            SELECT c_custkey, COUNT(o_orderkey) AS c_count \
+            FROM scandal_parquet('{}') LEFT OUTER JOIN scandal_parquet('{}') \
+            ON c_custkey = o_custkey \
+            GROUP BY c_custkey\
+         ) t GROUP BY c_count ORDER BY custdist DESC, c_count DESC",
+        cust.display(),
+        orders.display()
+    );
+    let explain = rows(&conn, &format!("EXPLAIN {sql}"))?;
+    let plan_text = format!("{explain:?}");
+    // Distinct-count stats on `o_custkey` (span 2000 <= 20000 / 2) enable DuckDB's
+    // eager partial aggregation below the join: at least 3 Group By nodes total
+    // (outer group-by + post-join group-by + pushed-down partial group-by on orders).
+    let group_by_count = plan_text.matches("Group By").count();
+    assert!(
+        group_by_count >= 3,
+        "expected eager partial Group By below join (found {group_by_count}):\n{plan_text}"
+    );
+    let actual = rows(&conn, &sql)?;
+    let expected = rows(&conn, "SELECT 10::BIGINT, 2000::BIGINT")?;
+    assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+    Ok(())
 }
