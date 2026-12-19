@@ -136,6 +136,18 @@ harness = false
 name = "predicate_scaling"
 harness = false
 
+[[bench]]
+name = "selectivity_sweep"
+harness = false
+
+[[bench]]
+name = "latency_sweep"
+harness = false
+
+[[bench]]
+name = "iceberg_deletes_bench"
+harness = false
+
 [features]
 taxi-s3 = ["object_store/aws", "datafusion/math_expressions"]
 
