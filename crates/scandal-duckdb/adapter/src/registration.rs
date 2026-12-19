@@ -170,10 +170,12 @@ impl TableScan {
         self
     }
 
-    /// Reuse one parsed remote footer across binds on the same connection.
-    /// Opt in only when the primary object's bytes, path and SQL arguments
-    /// determine all reusable metadata. A reader with mutable sidecars must
-    /// validate those separately and leave this disabled.
+    /// Reuse parsed footers across binds on the same connection when the
+    /// primary object's validator (remote revision/length or aged local
+    /// `(dev, ino, len, mtime)`) matches. Opt in only when the primary
+    /// object's bytes, path and SQL arguments determine all reusable metadata.
+    /// A reader with mutable sidecars must validate those separately and leave
+    /// this disabled.
     #[must_use]
     pub fn with_remote_footer_reuse(mut self) -> Self {
         self.footer = self.extension().map(|_| LastFooter::default());

@@ -62,7 +62,7 @@ use vortex::error::vortex_err;
 use vortex::session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
-pub(crate) use self::file_system::{DuckDbFileSystem, SnapshotReader};
+pub(crate) use self::file_system::{DuckDbFileSystem, LocalFileIdentity, SnapshotReader};
 use crate::cpp;
 use crate::scan_v3::is_remote_path;
 

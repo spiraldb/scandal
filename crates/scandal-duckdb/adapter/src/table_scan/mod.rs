@@ -49,9 +49,12 @@ use crate::table_function::finalize_scan;
 use crate::table_function::init_scan_with_projection;
 
 /// Base rows per thread for narrow scans; scaled down by projected column count for wide scans.
-const BASE_ROWS_PER_THREAD: u64 = 131_072;
-/// Floor on rows per thread so small dimension tables (SF=1, SF=10, TPC-DS) are never over-split.
-const MIN_ROWS_PER_THREAD: u64 = 32_768;
+/// Kept modest because DuckDB's `MaxThreads()` caps the entire downstream pipeline
+/// (joins, aggregates, filters), not only scan I/O.
+const BASE_ROWS_PER_THREAD: u64 = 32_768;
+/// Floor on rows per thread so tiny dimension tables stay single-threaded while
+/// 100K-200K tables still fan out across workers.
+const MIN_ROWS_PER_THREAD: u64 = 16_384;
 
 /// Maximum conversions a long-lived cross-file worker keeps cached between batches.
 const MAX_CACHED_CONVERSIONS: usize = 256;
