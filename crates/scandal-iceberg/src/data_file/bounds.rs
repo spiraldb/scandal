@@ -7,9 +7,6 @@ use scandal::compile::ZoneStats;
 use scandal::compile::evidence::{ProofColumn, ZoneFacts};
 use scandal::format::ZoneInputs;
 use scandal::plan::{AggRequest, BoundFieldExt, FieldOrdinal, IoContext, ValueBound, ZoneBounds};
-use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::aggregate_fn::fns::min::Min;
-use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
@@ -34,10 +31,6 @@ impl ManifestBounds {
         }
         if request.is_row_count() {
             return request.try_satisfy_from_zone_stats(None, self.row_count, None);
-        }
-        let func = request.func();
-        if !(func.is::<Min>() || func.is::<Max>() || func.is::<NullCount>()) {
-            return None;
         }
         let (stats, dtype) = self.aggregate_column(request)?;
         request.try_satisfy_from_zone_stats(Some(stats), self.row_count, Some(dtype))

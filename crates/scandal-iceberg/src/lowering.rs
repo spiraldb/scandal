@@ -15,8 +15,9 @@ use scandal::plan::{FieldOrdinal, SchemaEvolution, TargetField};
 use serde_json::Value;
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::{DType, Nullability, PType};
-use vortex_array::scalar::Scalar;
+use vortex_array::scalar::{DecimalValue, Scalar};
 use vortex_arrow::ArrowSessionExt;
+use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
@@ -309,23 +310,32 @@ impl DataFile {
                     .get(&id)
                     .copied()
                     .filter(|n| *n <= self.row_count);
-                if min.is_none() && max.is_none() && nulls.is_none() {
+                let nans = self
+                    .nan_counts
+                    .get(&id)
+                    .copied()
+                    .filter(|n| *n <= self.row_count);
+                if min.is_none() && max.is_none() && nulls.is_none() && nans.is_none() {
                     return None;
                 }
                 Some((
                     FieldOrdinal(i),
-                    ZoneStats::from_raw_bounds(
-                        min,
-                        max,
-                        nulls,
-                        self.nan_counts.get(&id).copied(),
-                        false,
-                        &field.dtype,
-                    ),
+                    ZoneStats::from_raw_bounds(min, max, nulls, nans, false, &field.dtype),
                 ))
             })
             .collect()
     }
+}
+
+fn decode_decimal_be(bytes: &[u8]) -> Option<i128> {
+    if bytes.is_empty() || bytes.len() > 16 {
+        return None;
+    }
+    let sign_byte = if bytes[0] & 0x80 != 0 { 0xFF } else { 0x00 };
+    let mut buf = [sign_byte; 16];
+    let offset = 16 - bytes.len();
+    buf[offset..].copy_from_slice(bytes);
+    Some(i128::from_be_bytes(buf))
 }
 
 fn decode_bound(dtype: &DType, bytes: &[u8]) -> Option<Scalar> {
@@ -342,6 +352,25 @@ fn decode_bound(dtype: &DType, bytes: &[u8]) -> Option<Scalar> {
         }
         DType::Primitive(PType::F64, _) => Scalar::from(f64::from_le_bytes(bytes.try_into().ok()?)),
         DType::Utf8(_) => Scalar::from(std::str::from_utf8(bytes).ok()?.to_owned()),
+        DType::Binary(nullability) => Scalar::binary(ByteBuffer::copy_from(bytes), *nullability),
+        DType::FixedSizeBinary(len, nullability)
+            if usize::try_from(*len).ok() == Some(bytes.len()) =>
+        {
+            Scalar::fixed_size_binary(ByteBuffer::copy_from(bytes), *nullability)
+        }
+        DType::Decimal(dec_dtype, nullability) => {
+            let value = DecimalValue::I128(decode_decimal_be(bytes)?);
+            Scalar::try_decimal(value, *dec_dtype, *nullability).ok()?
+        }
+        DType::Extension(ext) => {
+            let storage = match ext.id().as_ref() {
+                "vortex.date" | "vortex.time" | "vortex.timestamp" => {
+                    decode_bound(ext.storage_dtype(), bytes)?
+                }
+                _ => return None,
+            };
+            return Scalar::try_new(dtype.clone(), storage.into_value()).ok();
+        }
         _ => return None,
     };
     scalar.cast(dtype).ok()
