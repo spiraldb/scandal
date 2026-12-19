@@ -256,6 +256,7 @@ fn make_ctx(
     SessionContext::new_with_state(state_builder.build())
 }
 
+#[expect(clippy::too_many_arguments, reason = "benchmark context builder")]
 async fn build_engine_ctx(
     engine: Engine,
     partitions: usize,
