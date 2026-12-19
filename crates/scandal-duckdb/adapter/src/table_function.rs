@@ -551,8 +551,14 @@ pub(crate) fn init_scan_with_projection(
     let unnest_filter_col = unnest_resolved
         .as_ref()
         .map(|(unnest, _, elem_dtype, _, _)| (unnest.storage_idx, elem_dtype));
+    // Rewritten aggregate/grouped GETs already absorbed all table filters into
+    // `bind_data.filters.required` and reindexed `column_ids` to aggregate output slots,
+    // so never re-interpret post-rewrite table/dynamic filters against physical columns.
+    let raw_table_filters = (bind_data.aggregates.is_empty() && bind_data.grouped_agg.is_none())
+        .then(|| init_input.table_filter_set())
+        .flatten();
     let (filter, dynamic_elem_filters, advisory) = Filter::new_with_unnest(
-        init_input.table_filter_set(),
+        raw_table_filters,
         column_ids,
         &bind_data.columns,
         &bind_data.filters,

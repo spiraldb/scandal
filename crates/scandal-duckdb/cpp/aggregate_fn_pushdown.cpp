@@ -159,6 +159,12 @@ LogicalOperatorPtr TryReplaceAggregate(ClientContext &context, LogicalOperatorPt
 
     // The result summarizes the relation and has no physical row identity.
     get->function.late_materialization = false;
+    // Output slots no longer correspond to physical columns, so disable post-rewrite filter/stats hooks.
+    get->function.filter_pushdown = false;
+    get->function.pushdown_complex_filter = nullptr;
+    get->function.statistics = nullptr;
+    get->function.statistics_extended = nullptr;
+    get->function.get_partition_stats = nullptr;
     // GET now returns one column per aggregate.
     const vector<ColumnIndex> scan_column_ids = get->GetColumnIds();
     auto &column_ids = get->GetMutableColumnIds();
@@ -570,7 +576,9 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
     // Rewrite GET to emit [k0..k(K-1), a0..a(M-1)].
     get->table_filters.ClearFilters();
     get->function.late_materialization = false;
-    // Output slots no longer correspond to physical columns, so disable file statistics callbacks.
+    // Output slots no longer correspond to physical columns, so disable post-rewrite filter/stats hooks.
+    get->function.filter_pushdown = false;
+    get->function.pushdown_complex_filter = nullptr;
     get->function.statistics = nullptr;
     get->function.statistics_extended = nullptr;
     get->function.get_partition_stats = nullptr;
@@ -877,6 +885,8 @@ bool TryPushdownDistinct(Optimizer &optimizer,
 
     get.table_filters.ClearFilters();
     get.function.late_materialization = false;
+    get.function.filter_pushdown = false;
+    get.function.pushdown_complex_filter = nullptr;
     get.function.statistics = nullptr;
     get.function.statistics_extended = nullptr;
     get.function.get_partition_stats = nullptr;

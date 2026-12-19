@@ -2353,3 +2353,41 @@ fn grouped_avg_all_null_under_ieee_floating_point_ops_returns_null() -> VortexRe
 
     Ok(())
 }
+
+#[test]
+fn grouped_topn_dynamic_filter_does_not_misindex_physical_columns() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+
+    // Physical column 0 (`order_key: INTEGER`) differs in both domain and type from the
+    // grouped key columns (`ship_day: SMALLINT`, `flag: VARCHAR`). `ORDER BY ... LIMIT`
+    // installs Top-N dynamic filters on output slot 0; rewritten grouped GETs must not
+    // apply those filters against physical column 0.
+    conn.query(
+        "CREATE TABLE topn_grp_t AS
+         SELECT
+             (i + 1000)::INTEGER AS order_key,
+             ((i % 200) - 50)::SMALLINT AS ship_day,
+             CASE (i % 3) WHEN 0 THEN 'A' WHEN 1 THEN 'B' ELSE 'C' END AS flag
+         FROM range(0, 6000) t(i)",
+    )?;
+    let vx_path = dir.path().join("topn_grp_t.vortex");
+    conn.query(&format!(
+        "COPY topn_grp_t TO '{}' (FORMAT vortex)",
+        vx_path.display()
+    ))?;
+
+    let src = format!("scandal_vortex('{}')", vx_path.display());
+    let sql = "SELECT ship_day, flag, COUNT(*) AS c \
+               FROM {t} WHERE order_key <= 4000 \
+               GROUP BY ship_day, flag \
+               ORDER BY ship_day, flag \
+               LIMIT 15";
+    let expected = rows(&conn, &sql.replace("{t}", "topn_grp_t"))?;
+    let actual = rows(&conn, &sql.replace("{t}", &src))?;
+    assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+
+    Ok(())
+}
