@@ -20,8 +20,10 @@ use scandal::plan::{
     TargetField, ValueBound,
 };
 use scandal::plan::{IntegerSum, SumWidth};
+use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_array::scalar::Scalar;
@@ -113,6 +115,14 @@ fn max() -> AggregateFnRef {
 
 fn null_count() -> AggregateFnRef {
     NullCount.bind(AggregateEmptyOptions)
+}
+
+fn count_non_null() -> AggregateFnRef {
+    Count.bind(NumericalAggregateOpts::default())
+}
+
+fn nan_count() -> AggregateFnRef {
+    NanCount.bind(AggregateEmptyOptions)
 }
 
 fn nullable<T: Into<Scalar>>(v: T) -> Scalar {
@@ -288,6 +298,43 @@ fn absent_statistics_do_not_answer() -> VortexResult<()> {
     assert_eq!(
         ask(&file, 2, null_count()),
         Some(Scalar::primitive(0u64, Nullability::NonNullable))
+    );
+    Ok(())
+}
+
+#[test]
+fn footer_answers_count_non_null_across_row_groups_and_types() -> VortexResult<()> {
+    let file = three_row_group_file()?;
+    // `a` is non-null i64 with 6 rows.
+    assert_eq!(
+        ask(&file, 0, count_non_null()),
+        Some(Scalar::primitive(6_u64, Nullability::NonNullable))
+    );
+    // `b` is nullable i32 with 3 nulls across 6 rows (including an all-null row group).
+    assert_eq!(
+        ask(&file, 1, count_non_null()),
+        Some(Scalar::primitive(3_u64, Nullability::NonNullable))
+    );
+    // `c` is non-nullable i64 without stats: type still settles COUNT(c).
+    assert_eq!(
+        ask(&file, 2, count_non_null()),
+        Some(Scalar::primitive(6_u64, Nullability::NonNullable))
+    );
+    // Parquet writes `nan_count` for float columns, unlocking 0-I/O `NAN_COUNT(col)`.
+    let float_batch = RecordBatch::try_from_iter([(
+        "f",
+        Arc::new(arrow_array::Float64Array::from(vec![1.0_f64, f64::NAN])) as arrow_array::ArrayRef,
+    )])
+    .map_err(|e| vortex_err!("{e}"))?;
+    let float_file = write_file(
+        float_batch,
+        WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .build(),
+    )?;
+    assert_eq!(
+        ask(&float_file, 0, nan_count()),
+        Some(Scalar::primitive(1_u64, Nullability::NonNullable))
     );
     Ok(())
 }
