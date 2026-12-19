@@ -15,7 +15,6 @@ mod vector;
 pub use dtype::FromLogicalType;
 pub use expr::PushedAggregate;
 pub use expr::can_push_expression;
-#[cfg(feature = "_extension")]
 pub use expr::try_from_bound_expression;
 pub use expr::try_from_projection_aggregate;
 pub use expr::try_from_projection_expression;

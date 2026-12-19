@@ -159,6 +159,52 @@ bool aggregate_pushdown(ClientContext &, const TableFunctionUngroupedAggregateIn
     return res;
 }
 
+bool grouped_aggregate_pushdown(const LogicalGet &get,
+                                const vector<unique_ptr<Expression>> &keys,
+                                const vector<const char *> &measure_kinds,
+                                const vector<unique_ptr<Expression>> &measure_exprs) {
+    if (!is_table_scan(get.function) || get.table_filters.HasMultiColumnFilters()) {
+        return false;
+    }
+    vector<duckdb_vx_expr> ffi_keys;
+    ffi_keys.reserve(keys.size());
+    for (const auto &k : keys) {
+        ffi_keys.push_back(get_ffi_expr(*k));
+    }
+    vector<duckdb_vx_expr> ffi_measure_exprs;
+    ffi_measure_exprs.reserve(measure_exprs.size());
+    for (const auto &e : measure_exprs) {
+        ffi_measure_exprs.push_back(e ? get_ffi_expr(*e) : nullptr);
+    }
+    const auto &get_cols = get.GetColumnIds();
+    vector<uint64_t> col_ids;
+    col_ids.reserve(get_cols.size());
+    for (const auto &c : get_cols) {
+        if (!c.HasPrimaryIndex() || c.HasChildren() || IsVirtualColumn(c.GetPrimaryIndex())) {
+            return false;
+        }
+        col_ids.push_back(c.GetPrimaryIndex());
+    }
+    auto *ffi_filters = reinterpret_cast<duckdb_vx_table_filter_set>(
+        const_cast<TableFilterSet *>(&get.table_filters));
+    void *const ffi_bind = table_scan_ffi_bind(get.bind_data.get());
+    duckdb_vx_error error_out = nullptr;
+    const bool res = duckdb_table_function_pushdown_grouped_aggregates(ffi_bind,
+                                                                       ffi_keys.data(),
+                                                                       ffi_keys.size(),
+                                                                       measure_kinds.data(),
+                                                                       ffi_measure_exprs.data(),
+                                                                       ffi_measure_exprs.size(),
+                                                                       ffi_filters,
+                                                                       col_ids.data(),
+                                                                       col_ids.size(),
+                                                                       &error_out);
+    if (error_out) {
+        throw BinderException(IntoErrString(error_out));
+    }
+    return res;
+}
+
 using FilterVec = vector<unique_ptr<Expression>>;
 
 void pushdown_complex_filter(const FunctionData &bind_data, FilterVec &filters) {

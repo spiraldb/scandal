@@ -75,7 +75,7 @@ extern "C" duckdb_state duckdb_vx_register_scan_replacement(duckdb_database duck
 static void VortexOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
     // Match before any reduction or UNNEST can be replaced by a scan.
     plan_table_scan_limits(*plan, ScanLimitPass::AfterOptimization);
-    plan = TryPushdownAggregateFunctions(input.context, std::move(plan));
+    plan = TryPushdownAggregateFunctions(input.context, input.optimizer, std::move(plan));
     plan = TryPushdownUnnest(input.context, std::move(plan));
 }
 

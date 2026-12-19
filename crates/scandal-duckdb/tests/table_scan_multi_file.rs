@@ -2088,3 +2088,92 @@ fn distinct_count_stats_unlock_partial_aggregate_below_join() -> VortexResult<()
     assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
     Ok(())
 }
+
+#[test]
+fn grouped_and_distinct_aggregate_pushdown_matches_native() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    write_files(&conn, dir.path())?;
+
+    let vx = format!("scandal_vortex('{}/*.vortex')", dir.path().display());
+    let pq = format!("scandal_parquet('{}/*.parquet')", dir.path().display());
+
+    // All-NULL and empty edge cases (kept in a separate directory from the `*.vortex` glob).
+    let edge_dir = dir.path().join("edges");
+    std::fs::create_dir(&edge_dir).map_err(|e| vortex_err!("mkdir: {e}"))?;
+    conn.query("CREATE TABLE all_null AS SELECT i::INTEGER AS g, NULL::INTEGER AS v, NULL::VARCHAR AS s FROM range(0, 50) t(i)")?;
+    let all_null_vx = edge_dir.join("all_null.vortex");
+    conn.query(&format!("COPY all_null TO '{}' (FORMAT vortex)", all_null_vx.display()))?;
+    conn.query("CREATE TABLE empty_t (g INTEGER, v INTEGER, s VARCHAR)")?;
+    let empty_vx = edge_dir.join("empty.vortex");
+    conn.query(&format!("COPY empty_t TO '{}' (FORMAT vortex)", empty_vx.display()))?;
+
+    let queries = [
+        // Ungrouped COUNT(DISTINCT ...) (ClickBench Q4 / Q5 shape)
+        "SELECT COUNT(DISTINCT s) FROM {t}",
+        "SELECT COUNT(DISTINCT cat) FROM {t}",
+        "SELECT COUNT(DISTINCT id) FROM {t}",
+        // SELECT DISTINCT
+        "SELECT DISTINCT cat FROM {t} ORDER BY cat",
+        "SELECT DISTINCT cat, s FROM {t} ORDER BY cat, s NULLS FIRST LIMIT 25",
+        // GROUP BY with COUNT(*), COUNT(col), SUM, MIN, MAX, AVG (signed int & float)
+        "SELECT cat, COUNT(*) AS c, COUNT(s) AS cs, SUM(cat) AS sc, MIN(cat) AS mn, MAX(cat) AS mx, AVG(cat) AS av FROM {t} GROUP BY cat ORDER BY cat",
+        "SELECT cat, SUM(val) AS sv, MAX(val) AS mv, AVG(val) AS av FROM {t} GROUP BY cat ORDER BY cat",
+        // GROUP BY with HAVING + ORDER BY + LIMIT
+        "SELECT cat, COUNT(*) AS c FROM {t} WHERE s IS NOT NULL GROUP BY cat HAVING COUNT(*) > 25000 ORDER BY c DESC, cat LIMIT 5",
+        // GROUP BY + COUNT(DISTINCT ...) alone and mixed with other aggregates
+        "SELECT cat, COUNT(DISTINCT s) AS ds FROM {t} GROUP BY cat ORDER BY cat",
+        "SELECT cat, COUNT(*) AS c, SUM(cat) AS sc, AVG(val) AS av, COUNT(DISTINCT s) AS ds FROM {t} GROUP BY cat ORDER BY cat",
+        // Projection between aggregate and scan (ClickBench Q27 & Q34 shapes)
+        "SELECT cat, AVG(strlen(s)) AS l, COUNT(*) AS c FROM {t} WHERE s IS NOT NULL GROUP BY cat ORDER BY cat",
+        "SELECT 1, s, COUNT(*) AS c FROM {t} GROUP BY 1, s ORDER BY c DESC, s NULLS FIRST LIMIT 10",
+    ];
+
+    for source in [&vx, &pq] {
+        for q in queries {
+            assert_same(&conn, source, q)?;
+        }
+    }
+
+    // Verify EXPLAIN shows pushed grouped/distinct keys & measures.
+    for (q, expect_measures) in [
+        ("SELECT COUNT(DISTINCT s) FROM {t}", false),
+        ("SELECT DISTINCT cat FROM {t}", false),
+        ("SELECT cat, COUNT(*), SUM(cat), AVG(val), MIN(cat), MAX(cat) FROM {t} GROUP BY cat", true),
+        ("SELECT cat, COUNT(DISTINCT s) FROM {t} GROUP BY cat", false),
+    ] {
+        let explain = format!("{:?}", rows(&conn, &format!("EXPLAIN {}", q.replace("{t}", &vx)))?);
+        assert!(
+            explain.contains("Grouped Keys"),
+            "expected Grouped Keys pushdown in EXPLAIN for `{q}`:\n{explain}"
+        );
+        if expect_measures {
+            assert!(
+                explain.contains("Grouped Measures"),
+                "expected Grouped Measures pushdown in EXPLAIN for `{q}`:\n{explain}"
+            );
+        }
+    }
+
+    // All-NULL and empty table parity.
+    for (native_t, path) in [("all_null", &all_null_vx), ("empty_t", &empty_vx)] {
+        let src = format!("scandal_vortex('{}')", path.display());
+        for q in [
+            "SELECT COUNT(DISTINCT s) FROM {t}",
+            "SELECT COUNT(DISTINCT v) FROM {t}",
+            "SELECT g, COUNT(*), COUNT(v), SUM(v), MIN(v), MAX(v), AVG(v) FROM {t} GROUP BY g ORDER BY g",
+        ] {
+            let expected = rows(&conn, &q.replace("{t}", native_t))?;
+            let actual = rows(&conn, &q.replace("{t}", &src))?;
+            assert_eq!(
+                format!("{actual:?}"),
+                format!("{expected:?}"),
+                "{native_t} differs on `{q}`"
+            );
+        }
+    }
+
+    Ok(())
+}

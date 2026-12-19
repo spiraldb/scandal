@@ -7,5 +7,8 @@ using namespace duckdb;
 
 using LogicalOperatorPtr = unique_ptr<LogicalOperator>;
 
-// Push ungrouped aggregates through a scan or a direct projection over it.
-LogicalOperatorPtr TryPushdownAggregateFunctions(ClientContext &context, LogicalOperatorPtr plan);
+// Push ungrouped and grouped/DISTINCT/COUNT(DISTINCT) aggregates through a scan
+// or a direct projection over it.
+LogicalOperatorPtr TryPushdownAggregateFunctions(ClientContext &context,
+                                                 Optimizer &optimizer,
+                                                 LogicalOperatorPtr plan);

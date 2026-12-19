@@ -385,7 +385,6 @@ fn try_from_bound_function(
     Ok(Some(expr))
 }
 
-#[cfg(feature = "_extension")]
 pub fn try_from_bound_expression(
     value: &ExpressionRef,
     fields: &[DuckdbField],

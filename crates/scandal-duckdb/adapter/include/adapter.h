@@ -45,6 +45,18 @@ bool duckdb_table_function_pushdown_projection_aggregates(void *bind,
                                                           duckdb_vx_agg_input input,
                                                           duckdb_vx_error *error);
 
+extern
+bool duckdb_table_function_pushdown_grouped_aggregates(void *bind,
+                                                       const duckdb_vx_expr *keys,
+                                                       size_t keys_len,
+                                                       const char *const *measure_kinds,
+                                                       const duckdb_vx_expr *measure_exprs,
+                                                       size_t measures_len,
+                                                       duckdb_vx_table_filter_set table_filters,
+                                                       const uint64_t *column_ids,
+                                                       size_t column_ids_len,
+                                                       duckdb_vx_error *error);
+
 extern bool duckdb_table_function_pushdown_expression(duckdb_vx_expr expr);
 
 extern
