@@ -117,6 +117,15 @@ pub(in crate::scan) struct DictionaryInput {
     pub(in crate::scan) codes_plan: Arc<Plan>,
     pub(in crate::scan) values_plan: Arc<Plan>,
     pub(in crate::scan) share_id: ShareId,
+    pub(in crate::scan) shared_values: bool,
+}
+
+fn dict_shared_values(plan: &Plan) -> bool {
+    match plan {
+        Plan::Dict { shared_values, .. } => *shared_values,
+        Plan::Zoned { data, .. } | Plan::Indexed { data, .. } => dict_shared_values(data),
+        _ => true,
+    }
 }
 
 impl ComputeSnapshot {
@@ -186,6 +195,7 @@ impl ComputeSnapshot {
                 codes_plan: Arc::clone(codes),
                 values_plan: Arc::clone(values),
                 share_id,
+                shared_values: dict_shared_values(&resolved.leaf_plan),
             }))
         } else {
             Ok(None)

@@ -38,11 +38,15 @@ impl VortexLayoutLowerer for DictLowerer {
         let is_full_window = cx
             .row_window()
             .is_none_or(|w| w.start == 0 && w.end >= layout.row_count());
-        let retain_values = !is_full_window || !crate::splits::is_single_flat(&codes_layout)?;
+        let single_flat_codes = crate::splits::is_single_flat(&codes_layout)?;
+        // Only multi-chunk file-wide dictionaries (`!single_flat_codes`) are shared across
+        // morsels and retained in `DecodedSegmentCache::pinned` / `DictionaryCache`.
+        // Single-flat `DictLayout` chunks (even when straddling a sibling column's cut) stay
+        // unretained so they don't trigger `host.detach()` copies or pin gigabytes of values
+        // across multi-file scans.
+        let retain_values = !single_flat_codes;
         let (share_id, values) = cx.shared_state().get_or_try_insert_dict(dict_key, || {
             // `values` live in dictionary domain `0..D` (NOT parent row_window!).
-            // Retain decoded `values` segment in `DecodedSegmentCache` only when it can be
-            // reused across multiple morsels (sub-windowed or multi-chunk codes).
             let mut values_cx = cx
                 .with_row_window(None)
                 .with_demand(None)
@@ -63,12 +67,13 @@ impl VortexLayoutLowerer for DictLowerer {
             && layout
                 .as_opt::<Dict>()
                 .is_some_and(|d| d.has_all_values_referenced());
-        Ok(Arc::new(if all_values_referenced {
+        let plan = if all_values_referenced {
             // SAFETY: the Vortex layout attests coverage, and these are the
             // complete codes and the original values in layout order.
             unsafe { Plan::dict_with_full_coverage(codes, values, share_id) }
         } else {
             Plan::dict(codes, values, share_id)
-        }))
+        };
+        Ok(Arc::new(plan.with_shared_values(retain_values)))
     }
 }

@@ -235,6 +235,16 @@ impl IoScheduler {
             && self.has_live_io()
     }
 
+    /// Whether unclaimed reads are currently queued or being formed waiting to be dispatched.
+    ///
+    /// Unlike [`Self::needs_driver`], this returns `false` when the only activity is already-issued
+    /// in-flight reads (for example, inline synchronous `pread` calls owned by sibling workers).
+    #[must_use]
+    pub fn has_queued_reads(&self) -> bool {
+        let schedule = self.ready_stripes.schedule.lock();
+        schedule.seeded != 0 || self.forming_reads.0.load(Ordering::Acquire) != 0
+    }
+
     /// A live subscriber can require a retry, even while another driver
     /// prices or performs its read. Queued hints also need a driver, including
     /// those parked on object slots. Orphaned transfers own their own ack.

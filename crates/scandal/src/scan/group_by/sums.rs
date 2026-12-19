@@ -9,8 +9,6 @@ use vortex_array::arrays::{BoolArray, DecimalArray};
 use vortex_array::dtype::NativePType;
 use vortex_mask::Mask;
 
-use vortex_array::{match_each_unsigned_integer_ptype};
-
 #[derive(Clone, Copy, Debug)]
 pub(super) enum SlotSum {
     Wide,
@@ -114,40 +112,56 @@ impl Slots<'_> {
         out: &DType,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
+        #[inline]
+        fn code_index<C>(code: C, values_len: usize) -> VortexResult<usize>
+        where
+            usize: TryFrom<C>,
+        {
+            let idx =
+                usize::try_from(code).map_err(|_| vortex_err!("dictionary code out of range"))?;
+            if idx >= values_len {
+                vortex_bail!("dictionary code {idx} out of range for values len {values_len}");
+            }
+            Ok(idx)
+        }
+
         let code_valid = codes.validity()?.execute_mask(codes.len(), ctx)?;
         let val_valid = values.validity()?.execute_mask(values.len(), ctx)?;
         let all_valid = code_valid.all_true() && val_valid.all_true();
-        macro_rules! dispatch_codes {
-            ($body:expr) => {
-                match_each_unsigned_integer_ptype!(codes.ptype(), |C| {
+        macro_rules! sum_float_dict {
+            ($vals:expr, $conv:expr) => {{
+                let vals = $vals;
+                match_each_integer_ptype!(codes.ptype(), |C| {
                     let code_slice = codes.as_slice::<C>();
-                    $body(code_slice)
+                    if !C::PTYPE.is_unsigned_int() {
+                        for &c in code_slice {
+                            code_index(c, vals.len())?;
+                        }
+                    }
+                    self.floats_iter(kind, code_slice.iter().map(|&c| $conv(vals[c as usize])))
                 })
-            };
+            }};
         }
         match values.ptype() {
-            PType::F32 => {
-                let vals = values.as_slice::<f32>();
-                dispatch_codes!(|code_slice: &[_]| {
-                    self.floats_iter(kind, code_slice.iter().map(|&c| f64::from(vals[c as usize])))
-                })
-            }
-            PType::F64 => {
-                let vals = values.as_slice::<f64>();
-                dispatch_codes!(|code_slice: &[_]| {
-                    self.floats_iter(kind, code_slice.iter().map(|&c| vals[c as usize]))
-                })
-            }
+            PType::F32 => sum_float_dict!(values.as_slice::<f32>(), f64::from),
+            PType::F64 => sum_float_dict!(values.as_slice::<f64>(), |v| v),
             _ => {
                 if let SlotSum::Wide = kind {
                     let mut sums = vec![None; self.counts.len()];
                     match_each_integer_ptype!(values.ptype(), |T| {
                         let vals = values.as_slice::<T>();
-                        match_each_unsigned_integer_ptype!(codes.ptype(), |C| {
+                        match_each_integer_ptype!(codes.ptype(), |C| {
                             let code_slice = codes.as_slice::<C>();
                             for (row, (&c, &slot)) in code_slice.iter().zip(self.rows).enumerate() {
-                                let idx = c as usize;
-                                if all_valid || (code_valid.value(row) && val_valid.value(idx)) {
+                                if !all_valid && !code_valid.value(row) {
+                                    continue;
+                                }
+                                let idx = if C::PTYPE.is_unsigned_int() {
+                                    c as usize
+                                } else {
+                                    code_index(c, vals.len())?
+                                };
+                                if all_valid || val_valid.value(idx) {
                                     *sums[slot as usize].get_or_insert(0i128) +=
                                         i128::from(vals[idx]);
                                 }
@@ -167,11 +181,18 @@ impl Slots<'_> {
                     ($t:ty, $s:ty) => {{
                         let vals = values.as_slice::<$t>();
                         let mut states = vec![Partial::<$s>::default(); self.counts.len()];
-                        match_each_unsigned_integer_ptype!(codes.ptype(), |C| {
+                        match_each_integer_ptype!(codes.ptype(), |C| {
                             let code_slice = codes.as_slice::<C>();
                             for (row, (&c, &slot)) in code_slice.iter().zip(self.rows).enumerate() {
-                                let idx = c as usize;
-                                if all_valid || (code_valid.value(row) && val_valid.value(idx)) {
+                                if !all_valid && !code_valid.value(row) {
+                                    continue;
+                                }
+                                let idx = if C::PTYPE.is_unsigned_int() {
+                                    c as usize
+                                } else {
+                                    code_index(c, vals.len())?
+                                };
+                                if all_valid || val_valid.value(idx) {
                                     let state = &mut states[slot as usize];
                                     let value = <$s as From<$t>>::from(vals[idx]);
                                     state.count += 1;

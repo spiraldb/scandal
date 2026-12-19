@@ -221,6 +221,7 @@ impl SchemaProjection {
                 values,
                 coverage,
                 share_id,
+                shared_values,
                 ..
             } => {
                 let covered = coverage.covers(codes, values);
@@ -235,13 +236,14 @@ impl SchemaProjection {
                     })
                     .apply(values)?
                 };
-                Ok(Arc::new(if covered {
+                let dict = if covered {
                     // SAFETY: the original binding was checked above. A schema
                     // remap changes value types, never value count or positions.
                     unsafe { Plan::dict_with_full_coverage(Arc::clone(codes), values, *share_id) }
                 } else {
                     Plan::dict(Arc::clone(codes), values, *share_id)
-                }))
+                };
+                Ok(Arc::new(dict.with_shared_values(*shared_values)))
             }
             Plan::Leaf(leaf) if self.mappings.is_none() => Ok(Arc::new(Plan::Leaf(Arc::new(
                 CastLeaf::new(Arc::clone(leaf), self.table.clone()),
