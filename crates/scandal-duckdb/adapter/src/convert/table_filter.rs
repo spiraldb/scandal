@@ -79,7 +79,7 @@ impl FilterConjuncts {
                 }
             }
             TableFilterClass::ExpressionRef(expr) => {
-                self.collect_bound_filter(expr, Some(col), None)?;
+                self.collect_bound_filter(expr, Some(col), Some(dtype), None)?;
             }
             TableFilterClass::StructExtract(name, child) => {
                 self.collect_table_filter(child, &get_item(name, col.clone()), dtype)?;
@@ -161,8 +161,10 @@ fn convert_term(
         TableFilterClass::Dynamic(dynamic) => {
             dynamic_filter_expr(dynamic, col.return_dtype(scope_dtype)?, col.clone())?
         }
-        TableFilterClass::ExpressionRef(expr) => try_from_bound_expression_with_col_sub(expr, col)?
-            .ok_or_else(|| vortex_err!("cannot execute DuckDB filter term {expr}"))?,
+        TableFilterClass::ExpressionRef(expr) => {
+            try_from_bound_expression_with_col_sub(expr, col, scope_dtype)?
+                .ok_or_else(|| vortex_err!("cannot execute DuckDB filter term {expr}"))?
+        }
         TableFilterClass::Bloom => vortex_bail!("bloom filter table filter is not supported"),
     })
 }

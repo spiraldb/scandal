@@ -167,6 +167,9 @@ fn from_bound_f64(value: &ExpressionRef) -> VortexResult<Option<f64>> {
 struct ConvertCtx<'a> {
     /// Substituted for `BoundRef` references when converting scan-scoped table filters.
     col_sub: Option<&'a Expression>,
+    /// Root scan dtype used to check whether a substituted `col_sub` matches a `BoundRef`'s
+    /// DuckDB return type (e.g. after `compressed_materialization` pushes a narrowing cast).
+    scope_dtype: Option<&'a DType>,
     /// The scan's fields, when known.
     fields: Option<&'a [DuckdbField]>,
     /// When true, substitute `field.projection_expr` for `BoundColumnRef` hits.
@@ -395,6 +398,7 @@ pub fn try_from_bound_expression(
         value,
         ConvertCtx {
             col_sub: None,
+            scope_dtype: None,
             fields: Some(fields),
             use_projection_exprs: false,
         },
@@ -411,6 +415,7 @@ pub fn try_from_grouped_expression(
         value,
         ConvertCtx {
             col_sub: None,
+            scope_dtype: None,
             fields: Some(fields),
             use_projection_exprs: true,
         },
@@ -420,11 +425,13 @@ pub fn try_from_grouped_expression(
 pub(super) fn try_from_bound_expression_with_col_sub(
     value: &ExpressionRef,
     col_sub: &Expression,
+    scope_dtype: &DType,
 ) -> VortexResult<Option<Expression>> {
     try_from_expression_inner(
         value,
         ConvertCtx {
             col_sub: Some(col_sub),
+            scope_dtype: Some(scope_dtype),
             fields: None,
             use_projection_exprs: false,
         },
@@ -438,13 +445,14 @@ impl FilterConjuncts {
         &mut self,
         value: &ExpressionRef,
         col_sub: Option<&Expression>,
+        scope_dtype: Option<&DType>,
         fields: Option<&[DuckdbField]>,
     ) -> VortexResult<bool> {
         if let Some(BoundConjunction(conj)) = value.as_class()
             && conj.op == DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_CONJUNCTION_AND
         {
             for child in conj.children() {
-                if !self.collect_bound_filter(child, col_sub, fields)? {
+                if !self.collect_bound_filter(child, col_sub, scope_dtype, fields)? {
                     return Ok(false);
                 }
             }
@@ -463,6 +471,7 @@ impl FilterConjuncts {
             value,
             ConvertCtx {
                 col_sub,
+                scope_dtype,
                 fields,
                 use_projection_exprs: false,
             },
@@ -719,6 +728,14 @@ fn try_from_expression_inner(
             let Some(col) = ctx.col_sub else {
                 vortex_bail!("BoundRef requested but no column supplied");
             };
+            if let Some(scope_dtype) = ctx.scope_dtype
+                && let Ok(col_dtype) = col.return_dtype(scope_dtype)
+                && let Ok(expected) =
+                    DType::from_logical_type(value.return_type(), col_dtype.nullability())
+                && !col_dtype.eq_ignore_nullability(&expected)
+            {
+                return Ok(Some(cast(col.clone(), expected)));
+            }
             col.clone()
         }
         BoundColumnRef(col_ref) => {
