@@ -411,16 +411,6 @@ fn main() -> VortexResult<()> {
         },
     ];
 
-    // Pre-warm Scandal metadata/plan caches unthrottled (mirrors warm-footer steady state)
-    let sc_db_inst = Database::open_in_memory()?;
-    let sc_conn = sc_db_inst.connect()?;
-    sc_conn.query("PRAGMA threads=16;")?;
-    scandal_duckdb::initialize(&sc_db_inst)?;
-    state.reset_metrics(false);
-    let _ = query_i64(&sc_conn, &queries[4].sc_db)?;
-    let _ = query_i64(&sc_conn, &queries[4].sc_pq)?;
-    let _ = query_i64(&sc_conn, &queries[4].sc_vx)?;
-
     let iters = 3usize;
     println!(
         "\n=== DuckDB v2.0 5-Way Cloud S3 Benchmark (30 ms TTFB, 100 MiB/s, iters={iters}, cold data / warm catalog) ==="
@@ -469,10 +459,62 @@ fn main() -> VortexResult<()> {
             iters,
         )?;
 
-        // 3-5. Scandal (.duckdb / .parquet / .vortex) over HTTP
-        let m_scdb = run_one(&state, || Ok(()), |_| query_i64(&sc_conn, &q.sc_db), iters)?;
-        let m_scpq = run_one(&state, || Ok(()), |_| query_i64(&sc_conn, &q.sc_pq), iters)?;
-        let m_scvx = run_one(&state, || Ok(()), |_| query_i64(&sc_conn, &q.sc_vx), iters)?;
+        // 3-5. Scandal (.duckdb / .parquet / .vortex) over HTTP: fresh DB + LIMIT 0 catalog warm,
+        // matching the exact cold-data / warm-catalog conditions of native DuckDB above.
+        let m_scdb = run_one(
+            &state,
+            || {
+                let db = Database::open_in_memory()?;
+                let c = db.connect()?;
+                c.query("PRAGMA threads=16;")?;
+                scandal_duckdb::initialize(&db)?;
+                drop(c.query(&format!(
+                    "SELECT * FROM scandal_duckdb('{url_db}', 'lineitem') LIMIT 0;"
+                ))?);
+                drop(c.query(&format!(
+                    "SELECT * FROM scandal_duckdb('{url_db}', 'part') LIMIT 0;"
+                ))?);
+                Ok((db, c))
+            },
+            |(_, c)| query_i64(c, &q.sc_db),
+            iters,
+        )?;
+        let m_scpq = run_one(
+            &state,
+            || {
+                let db = Database::open_in_memory()?;
+                let c = db.connect()?;
+                c.query("PRAGMA threads=16;")?;
+                scandal_duckdb::initialize(&db)?;
+                drop(c.query(&format!(
+                    "SELECT * FROM scandal_parquet('{url_pq_li}') LIMIT 0;"
+                ))?);
+                drop(c.query(&format!(
+                    "SELECT * FROM scandal_parquet('{url_pq_part}') LIMIT 0;"
+                ))?);
+                Ok((db, c))
+            },
+            |(_, c)| query_i64(c, &q.sc_pq),
+            iters,
+        )?;
+        let m_scvx = run_one(
+            &state,
+            || {
+                let db = Database::open_in_memory()?;
+                let c = db.connect()?;
+                c.query("PRAGMA threads=16;")?;
+                scandal_duckdb::initialize(&db)?;
+                drop(c.query(&format!(
+                    "SELECT * FROM scandal_vortex('{url_vx_li}') LIMIT 0;"
+                ))?);
+                drop(c.query(&format!(
+                    "SELECT * FROM scandal_vortex('{url_vx_part}') LIMIT 0;"
+                ))?);
+                Ok((db, c))
+            },
+            |(_, c)| query_i64(c, &q.sc_vx),
+            iters,
+        )?;
 
         assert_eq!(m_dkdb.val, m_dkpq.val, "{} dk_pq mismatch", q.name);
         assert_eq!(m_dkdb.val, m_scdb.val, "{} sc_db mismatch", q.name);

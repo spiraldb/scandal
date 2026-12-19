@@ -1,0 +1,36 @@
+
+=== Workload A: Single-Key `i64` (`Merge<i64>` zero-copy `&[i64]` vs DataFusion 56 + Parquet) (`524,288` rows = `64` zones × `8,192` rows, `--iters 3`) ===
+disjoint | policy  | compactor                    |   wall_ms |    Mrows/s |  in_MiB/s | pt_zns | pt_spliced |   out_size |  speedup
+----------------------------------------------------------------------------------------------------------------------------------
+    20%  | KeepAll | DataFusion56+Parquet(Zstd3)  |     94.66 |       5.54 |      99.5 |      0 |     0.00 M |     6.44 M |    1.00x
+    20%  | KeepAll | ScanDAL+VortexPassthrough    |    199.96 |       2.62 |      65.2 |     12 |     2.39 M |    14.85 M |    0.47x
+    50%  | KeepAll | DataFusion56+Parquet(Zstd3)  |     95.33 |       5.50 |      99.2 |      0 |     0.00 M |     7.62 M |    1.00x
+    50%  | KeepAll | ScanDAL+VortexPassthrough    |    120.17 |       4.36 |     108.3 |     32 |     6.39 M |    14.07 M |    0.79x
+    80%  | KeepAll | DataFusion56+Parquet(Zstd3)  |     99.22 |       5.28 |      95.5 |      0 |     0.00 M |     8.80 M |    1.00x
+    80%  | KeepAll | ScanDAL+VortexPassthrough    |     62.84 |       8.34 |     206.0 |     52 |    10.39 M |    13.35 M |    1.58x
+----------------------------------------------------------------------------------------------------------------------------------
+    20%  | LWW     | DataFusion56+Parquet(Zstd3)  |     51.92 |      10.10 |     181.3 |      0 |     0.00 M |     3.71 M |    1.00x
+    20%  | LWW     | ScanDAL+VortexPassthrough    |     75.22 |       6.97 |     173.3 |     12 |     2.39 M |     5.28 M |    0.69x
+    50%  | LWW     | DataFusion56+Parquet(Zstd3)  |     73.66 |       7.12 |     128.3 |      0 |     0.00 M |     5.94 M |    1.00x
+    50%  | LWW     | ScanDAL+VortexPassthrough    |     52.64 |       9.96 |     247.2 |     32 |     6.39 M |     8.27 M |    1.40x
+    80%  | LWW     | DataFusion56+Parquet(Zstd3)  |     88.60 |       5.92 |     106.9 |      0 |     0.00 M |     8.18 M |    1.00x
+    80%  | LWW     | ScanDAL+VortexPassthrough    |     42.26 |      12.41 |     306.4 |     52 |    10.39 M |    11.21 M |    2.10x
+----------------------------------------------------------------------------------------------------------------------------------
+
+=== Workload B: Composite `(tenant_id: Utf8 ASC, ts: i64 DESC)` (`Merge<RowKey>` `vortex-row` vs DataFusion 56 + Parquet) (`524,288` rows = `64` zones × `8,192` rows, `--iters 3`) ===
+disjoint | policy  | compactor                    |   wall_ms |    Mrows/s |  in_MiB/s | pt_zns | pt_spliced |   out_size |  speedup
+----------------------------------------------------------------------------------------------------------------------------------
+    20%  | KeepAll | DataFusion56+Parquet(Zstd3)  |     63.51 |       8.26 |      44.1 |      0 |     0.00 M |     3.11 M |    1.00x
+    20%  | KeepAll | ScanDAL+VortexPassthrough    |    166.92 |       3.14 |      36.5 |     12 |     1.08 M |     7.42 M |    0.38x
+    50%  | KeepAll | DataFusion56+Parquet(Zstd3)  |     58.54 |       8.96 |      47.8 |      0 |     0.00 M |     2.99 M |    1.00x
+    50%  | KeepAll | ScanDAL+VortexPassthrough    |     98.82 |       5.31 |      60.1 |     32 |     2.74 M |     6.85 M |    0.59x
+    80%  | KeepAll | DataFusion56+Parquet(Zstd3)  |     55.20 |       9.50 |      50.7 |      0 |     0.00 M |     2.87 M |    1.00x
+    80%  | KeepAll | ScanDAL+VortexPassthrough    |     53.84 |       9.74 |     104.9 |     52 |     4.36 M |     5.99 M |    1.03x
+----------------------------------------------------------------------------------------------------------------------------------
+    20%  | LWW     | DataFusion56+Parquet(Zstd3)  |     56.88 |       9.22 |      49.2 |      0 |     0.00 M |     1.10 M |    1.00x
+    20%  | LWW     | ScanDAL+VortexPassthrough    |     72.99 |       7.18 |      83.5 |     12 |     1.08 M |     2.53 M |    0.78x
+    50%  | LWW     | DataFusion56+Parquet(Zstd3)  |     57.72 |       9.08 |      48.5 |      0 |     0.00 M |     1.75 M |    1.00x
+    50%  | LWW     | ScanDAL+VortexPassthrough    |     47.67 |      11.00 |     124.6 |     32 |     2.74 M |     3.76 M |    1.21x
+    80%  | LWW     | DataFusion56+Parquet(Zstd3)  |     59.68 |       8.78 |      46.9 |      0 |     0.00 M |     2.41 M |    1.00x
+    80%  | LWW     | ScanDAL+VortexPassthrough    |     36.49 |      14.37 |     154.7 |     52 |     4.36 M |     4.83 M |    1.64x
+----------------------------------------------------------------------------------------------------------------------------------
