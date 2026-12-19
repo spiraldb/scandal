@@ -258,10 +258,21 @@ impl SharedScan {
                 }),
                 row_idx_offset: options.row_idx_offset,
                 reverse_rows: output.is_reverse_rows(),
-                unnest_max_rows: request
-                    .program()
-                    .is_unnest()
-                    .then(|| options.unnest_max_rows.max(1)),
+                output_max_rows: if request.program().is_unnest() {
+                    Some(
+                        options
+                            .target_output_batch_rows
+                            .map_or(options.unnest_max_rows, |t| t.min(options.unnest_max_rows))
+                            .max(1),
+                    )
+                } else if matches!(request.program().emit(), crate::plan::Emit::Project(_))
+                    && output.segments().is_none()
+                {
+                    options.target_output_batch_rows.map(|rows| rows.max(1))
+                } else {
+                    None
+                },
+                split_chunked_output: request.program().is_unnest(),
                 delivery_row_ends: output.segments().map(|s| Arc::clone(s.delivery_row_ends())),
                 session: request.session().clone(),
             }),

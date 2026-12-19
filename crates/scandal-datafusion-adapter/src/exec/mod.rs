@@ -760,6 +760,7 @@ impl ScandalExec {
         let budget = self.config.lazy_footer_concurrency.max(1);
         #[cfg(test)]
         let expansion = request.for_expansion(&self.vortex_session);
+        let target_batch_rows = task.session_config().batch_size().max(1);
         let mut builder = Scan::builder_with_scheduler(
             Arc::clone(&root),
             request,
@@ -769,6 +770,7 @@ impl ScandalExec {
         .map_err(vortex_to_df_err)?
         .with_object_binding(io.binding())
         .with_predicate_timing()
+        .with_target_output_batch_rows(target_batch_rows)
         .with_session(self.vortex_session.clone())
         .map_options(|options| {
             options

@@ -6776,6 +6776,7 @@ mod deferred;
 mod feedback;
 mod limit;
 mod offload;
+mod output_slicing;
 mod partitions;
 mod postings;
 mod preclaim;

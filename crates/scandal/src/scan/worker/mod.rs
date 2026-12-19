@@ -710,7 +710,7 @@ impl ScanWorker {
             return;
         }
         let rows = batch.len() as u64;
-        let payload = if self.planner.request.program().is_unnest() {
+        let payload = if self.planner.request.program().is_unnest() || !batch.is_whole() {
             OrderedBatch::Page { batch, terminal }
         } else {
             debug_assert!(terminal);
@@ -1619,7 +1619,22 @@ impl ScanWorker {
             .or_else(|| self.registration.frontier.take_output())
         {
             let batch = if let Some(first) = batch.take_prefix() {
-                self.ready_batches.push_front(batch);
+                let tail_needed = match &self.registration.output {
+                    OutputControl::Unordered {
+                        remaining: Some(rem),
+                        ..
+                    } => {
+                        rem.load(Ordering::Acquire) > u64::try_from(first.len()).unwrap_or(u64::MAX)
+                    }
+                    _ => true,
+                };
+                if tail_needed && !batch.is_empty() {
+                    if self.registration.options.expected_workers > 1 {
+                        self.registration.frontier.share_output(batch);
+                    } else {
+                        self.ready_batches.push_front(batch);
+                    }
+                }
                 first
             } else {
                 batch

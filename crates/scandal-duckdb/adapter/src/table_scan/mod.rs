@@ -281,8 +281,15 @@ pub(crate) fn table_scan_init_global(
     if let Some(binding) = &plan.binding {
         builder = builder.with_object_binding(Arc::clone(binding));
     }
+    // Decouple Scandal compute morsels from the slice handed to each DuckDB worker
+    // (32 x 2048-row DataChunks): natural 65K morsels pass through zero-copy without
+    // extra Frontier round-trips, while oversized compute morsels (131K-1M rows) are
+    // sliced and stolen across peer workers.
+    const DUCKDB_OUTPUT_BATCH_ROWS: usize = 65_536;
+
     let mut builder = builder
         .with_session(table.bind.session.clone())
+        .with_target_output_batch_rows(DUCKDB_OUTPUT_BATCH_ROWS)
         .with_predicate_timing();
     if io.has_remote_objects() {
         let budget = io.scheduler().limits().concurrency.max(1);
