@@ -1,4 +1,4 @@
-//! Built-in Vortex structural layout lowerers (`StructLowerer`, `ChunkedLowerer`, `IndexedLowerer`).
+//! `VortexLayoutLowerer` for Vortex `StructLayout` (`vortex.struct`).
 
 use std::fmt;
 use std::ops::Range;
@@ -8,7 +8,6 @@ use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail};
-use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::{LayoutId, LayoutRef};
 
 use scandal::format::SubtreeDemand;
@@ -289,137 +288,5 @@ impl VortexLayoutLowerer for StructLowerer {
             rows,
             exhaustive_morsel_split,
         ))
-    }
-}
-
-/// `VortexLayoutLowerer` for Vortex `ChunkedLayout` (`vortex.chunked`).
-///
-/// Uses serialized child row counts to skip non-overlapping chunks in $O(C)$ without
-/// materializing untouched chunk layouts from the flatbuffer!
-#[derive(Debug, Default)]
-pub struct ChunkedLowerer;
-
-impl VortexLayoutLowerer for ChunkedLowerer {
-    fn id(&self) -> LayoutId {
-        crate::layout_ids::chunked()
-    }
-
-    fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx) -> VortexResult<Arc<Plan>> {
-        let full_rows = layout.row_count();
-        let window = cx
-            .row_window()
-            .map(|w| w.start.min(full_rows)..w.end.min(full_rows))
-            .unwrap_or(0..full_rows);
-
-        if let Some(chunked) = layout.as_opt::<Chunked>() {
-            let nchildren = chunked.nchildren();
-            let mut children = Vec::new();
-            if window.start < window.end && nchildren > 0 {
-                // Chunked already stores cumulative offsets. Its slot
-                // descriptors expose them without materializing children.
-                let start = |idx| {
-                    chunked
-                        .slot_type(idx)
-                        .and_then(|t| t.row_offset())
-                        .unwrap_or(0)
-                };
-                let first =
-                    scandal::kernel::ZoneGallop::partition_point_from(0, nchildren, |idx| {
-                        start(idx) <= window.start
-                    });
-                for idx in first.saturating_sub(1)..nchildren {
-                    let chunk_start = start(idx);
-                    if chunk_start >= window.end {
-                        break;
-                    }
-                    let chunk_end = chunk_start + chunked.child_row_count(idx);
-                    let lo = window.start.max(chunk_start);
-                    let hi = window.end.min(chunk_end);
-                    if lo < hi
-                        && let Some(child_layout) =
-                            cx.shared_state().get_or_try_slot(layout, idx)?
-                    {
-                        let sub_win = if lo == chunk_start && hi == chunk_end {
-                            None
-                        } else {
-                            Some((lo - chunk_start)..(hi - chunk_start))
-                        };
-                        let mut sub_cx = cx.window(sub_win.clone());
-                        if chunk_start > 0 || chunk_end < full_rows {
-                            sub_cx = sub_cx.with_object_identity(None);
-                        }
-                        if sub_win.is_some()
-                            && !cx.is_exhaustive_morsel_split()
-                            && let Some(demand) = cx.demand()
-                            && !demand.has_opaque_filters()
-                        {
-                            sub_cx = sub_cx
-                                .with_demand(Some(Arc::new(demand.clone().under_parent_filter())));
-                        }
-                        children.push(sub_cx.lower(&child_layout)?);
-                    }
-                }
-            }
-            if children.len() == 1
-                && let Some(only) = children.pop()
-            {
-                return Ok(only);
-            }
-            return Plan::try_from_partitions(layout.dtype().clone(), children);
-        }
-
-        let layout_children = layout.children()?;
-        let mut children = Vec::with_capacity(layout_children.len());
-        let mut chunk_start = 0u64;
-        for child in &layout_children {
-            let c_len = child.row_count();
-            let chunk_end = chunk_start.saturating_add(c_len);
-            let lo = window.start.max(chunk_start);
-            let hi = window.end.min(chunk_end);
-            if lo < hi {
-                let sub_win = if lo == chunk_start && hi == chunk_end {
-                    None
-                } else {
-                    Some((lo - chunk_start)..(hi - chunk_start))
-                };
-                let mut sub_cx = cx.window(sub_win.clone());
-                if chunk_start > 0 || chunk_end < full_rows {
-                    sub_cx = sub_cx.with_object_identity(None);
-                }
-                if sub_win.is_some()
-                    && !cx.is_exhaustive_morsel_split()
-                    && let Some(demand) = cx.demand()
-                    && !demand.has_opaque_filters()
-                {
-                    sub_cx =
-                        sub_cx.with_demand(Some(Arc::new(demand.clone().under_parent_filter())));
-                }
-                children.push(sub_cx.lower(child)?);
-            }
-            chunk_start = chunk_end;
-        }
-        if children.len() == 1
-            && let Some(only) = children.pop()
-        {
-            return Ok(only);
-        }
-        Plan::try_from_partitions(layout.dtype().clone(), children)
-    }
-}
-
-/// `VortexLayoutLowerer` for Vortex `IndexedLayout` (`vortex.indexed`), forwarding to its data child.
-#[derive(Debug, Default)]
-pub struct IndexedLowerer;
-
-impl VortexLayoutLowerer for IndexedLowerer {
-    fn id(&self) -> LayoutId {
-        crate::layout_ids::indexed()
-    }
-
-    fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx) -> VortexResult<Arc<Plan>> {
-        let Some(data_layout) = cx.shared_state().get_or_try_slot(layout, 0)? else {
-            vortex_bail!("IndexedLayout missing data child slot 0");
-        };
-        cx.lower(&data_layout)
     }
 }
