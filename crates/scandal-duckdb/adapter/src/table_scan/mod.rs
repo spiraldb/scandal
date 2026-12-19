@@ -11,9 +11,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ::vortex::array::ArrayRef;
 use ::vortex::array::ExecutionCtx;
+use ::vortex::array::IntoArray as _;
 use ::vortex::array::VortexSessionExecute as _;
 use ::vortex::array::arrays::Chunked;
+use ::vortex::array::arrays::DecimalArray;
+use ::vortex::array::arrays::StructArray;
 use ::vortex::array::arrays::chunked::ChunkedArrayExt as _;
+use ::vortex::array::arrays::decimal::DecimalDataParts;
+use ::vortex::array::match_each_decimal_value_type;
+use ::vortex::buffer::Buffer;
+use ::vortex::dtype::DecimalDType;
+use ::vortex::dtype::DecimalType;
 use ::vortex::error::VortexExpect;
 use ::vortex::error::VortexResult;
 use ::vortex::error::vortex_bail;
@@ -143,6 +151,7 @@ pub(crate) struct TableGlobalState {
     cache: Arc<ConversionCache>,
     max_threads: u64,
     session: VortexSession,
+    has_wide_sum: bool,
     cleanup: Option<fn()>,
 }
 
@@ -362,6 +371,11 @@ pub(crate) fn table_scan_init_global(
                 .with_max_expansion_permits_per_scan(budget)
         });
     }
+    let has_wide_sum = table.bind.grouped_agg.as_ref().is_some_and(|g| {
+        g.measures
+            .iter()
+            .any(|m| matches!(m, crate::table_function::GroupedMeasure::WideSum(_)))
+    });
     let scan = ScandalTableScan::new(builder.start(), registered, io);
     Ok(TableGlobalState {
         global,
@@ -370,6 +384,7 @@ pub(crate) fn table_scan_init_global(
         cache: Arc::new(ConversionCache::default()),
         max_threads,
         session: table.bind.session.clone(),
+        has_wide_sum,
         cleanup: table.cleanup,
     })
 }
@@ -515,10 +530,15 @@ pub(crate) fn table_scan_scan(
             chunk.reset();
             return Ok(ReaderScan::HaveMoreOutput);
         }
-        let ctx = local
+        let mut ctx = local
             .ctx
             .take()
             .unwrap_or_else(|| global.session.create_execution_ctx());
+        let array = if global.has_wide_sum {
+            narrow_dec39_to_dec38(array, &mut ctx)?
+        } else {
+            array
+        };
         local.exporter = Some(ArrayExporter::try_new_from_array(array, &global.cache, ctx)?);
     }
 
@@ -530,4 +550,61 @@ pub(crate) fn table_scan_scan(
         local.ctx = Some(exporter.into_ctx());
     }
     Ok(ReaderScan::HaveMoreOutput)
+}
+
+/// Relabels top-level `Decimal(39, 0)` wide-sum partials emitted by Scandal's
+/// `IntegerSum(SumWidth::Wide)` to DuckDB's widest supported `Decimal(38, 0)`
+/// without copying the `i128` buffer.
+fn narrow_dec39_to_dec38(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    const DEC38_MAX: i128 = 99_999_999_999_999_999_999_999_999_999_999_999_999;
+    let target = DecimalDType::new(38, 0);
+    let len = array.len();
+    let struct_arr = array.execute::<StructArray>(ctx)?;
+    let parts = struct_arr.into_data_parts();
+    let names = parts.struct_fields.names().clone();
+    let fields = parts.fields;
+    let validity = parts.validity;
+    let mut out_fields = Vec::with_capacity(fields.len());
+    for field in fields {
+        if field.dtype().as_decimal_opt() == Some(&DecimalDType::new(39, 0)) {
+            let dec = field.execute::<DecimalArray>(ctx)?;
+            let DecimalDataParts {
+                validity: col_validity,
+                values_type,
+                values,
+                ..
+            } = dec.into_data_parts();
+            let buf: Buffer<i128> = if values_type == DecimalType::I128 {
+                let buf = Buffer::<i128>::from_byte_buffer(values.into_host_sync());
+                for &v in buf.as_slice() {
+                    if !(-DEC38_MAX..=DEC38_MAX).contains(&v) {
+                        vortex_bail!("wide integer sum {v} exceeds DuckDB DECIMAL(38, 0) range");
+                    }
+                }
+                buf
+            } else {
+                match_each_decimal_value_type!(values_type, |D| {
+                    let src = Buffer::<D>::from_byte_buffer(values.into_host_sync());
+                    let mut out = Vec::with_capacity(src.len());
+                    for &raw in src.as_slice() {
+                        let v = <i128 as ::vortex::dtype::BigCast>::from(raw).ok_or_else(|| {
+                            vortex_err!("wide integer sum exceeds i128 range")
+                        })?;
+                        if !(-DEC38_MAX..=DEC38_MAX).contains(&v) {
+                            vortex_bail!(
+                                "wide integer sum {v} exceeds DuckDB DECIMAL(38, 0) range"
+                            );
+                        }
+                        out.push(v);
+                    }
+                    Buffer::from(out)
+                })
+            };
+            let narrowed = DecimalArray::new(buf, target, col_validity, ctx);
+            out_fields.push(narrowed.into_array());
+        } else {
+            out_fields.push(field);
+        }
+    }
+    Ok(StructArray::try_new(names, out_fields, len, validity)?.into_array())
 }

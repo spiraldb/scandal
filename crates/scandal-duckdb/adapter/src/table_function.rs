@@ -21,6 +21,7 @@ use scandal::plan::AggRequest;
 use scandal::plan::BoundFieldExt;
 use scandal::plan::Emit;
 use scandal::plan::IntegerSum;
+use scandal::plan::SumWidth;
 use scandal::plan::UnnestNullHandling;
 use scandal::plan::UnnestSpec;
 use static_assertions::assert_impl_all;
@@ -77,6 +78,7 @@ use crate::convert::FilterConjuncts;
 use crate::convert::PushedAggregate;
 use crate::convert::integer_mean::IntegerMean;
 use crate::convert::try_from_bound_expression;
+use crate::convert::try_from_grouped_expression;
 use crate::convert::try_from_projection_aggregate;
 use crate::convert::try_from_projection_expression;
 use crate::convert::try_from_table_filter;
@@ -148,6 +150,9 @@ pub enum GroupedMeasure {
     Sum(Expression),
     /// Emits Vortex `Mean` partial struct `{sum, count}`.
     Mean(Expression),
+    /// Emits Vortex `IntegerSum(SumWidth::Wide)` (`Decimal(39, 0)`, narrowed to
+    /// `Decimal(38, 0)` on export) for overflow-free `AVG(BIGINT)`.
+    WideSum(Expression),
 }
 
 impl GroupedMeasure {
@@ -159,13 +164,19 @@ impl GroupedMeasure {
             Self::Max(_) => "max",
             Self::Sum(_) => "sum",
             Self::Mean(_) => "mean",
+            Self::WideSum(_) => "wide_sum",
         }
     }
 
     fn expr(&self) -> Option<&Expression> {
         match self {
             Self::CountStar => None,
-            Self::Count(e) | Self::Min(e) | Self::Max(e) | Self::Sum(e) | Self::Mean(e) => Some(e),
+            Self::Count(e)
+            | Self::Min(e)
+            | Self::Max(e)
+            | Self::Sum(e)
+            | Self::Mean(e)
+            | Self::WideSum(e) => Some(e),
         }
     }
 
@@ -186,6 +197,7 @@ impl GroupedMeasure {
             Self::Max(_) => Max.bind(opts),
             Self::Sum(_) => SumV2.bind(opts),
             Self::Mean(_) => Mean::combined().bind(PairOptions(opts, opts)),
+            Self::WideSum(_) => IntegerSum.bind(SumWidth::Wide),
         };
         Ok(AggRequest::expr(bound, func))
     }
@@ -966,6 +978,23 @@ fn convert_table_filters(
     Some(filters)
 }
 
+/// Returns true when DuckDB's logical type matches the physical type Scandal emits for `vortex_ty`.
+/// Guards against DuckDB's `compressed_materialization` narrowing integer/string columns before
+/// our optimizer extension runs (e.g. `INTEGER` -> `TINYINT` or `VARCHAR` -> `UBIGINT`).
+fn duckdb_type_matches(duckdb_ty: &LogicalTypeRef, vortex_ty: &DType) -> bool {
+    let Ok(expected) = LogicalType::try_from(vortex_ty) else {
+        return false;
+    };
+    if duckdb_ty.as_type_id() != expected.as_type_id() {
+        return false;
+    }
+    if let DType::Decimal(dec, _) = vortex_ty {
+        let (width, scale) = duckdb_ty.as_decimal();
+        return width == dec.precision() && scale as i8 == dec.scale();
+    }
+    true
+}
+
 /// Configures a scan to emit streaming partial grouped aggregates / DISTINCT batches
 /// `[k0..k(K-1), a0..a(M-1)]` via `Emit::grouped_aggregate`.
 pub fn pushdown_grouped_aggregates(
@@ -985,7 +1014,7 @@ pub fn pushdown_grouped_aggregates(
 
     let mut keys = Vec::with_capacity(key_exprs.len());
     for expr in key_exprs {
-        let Some(vx_expr) = try_from_bound_expression(expr, &bind_data.columns)? else {
+        let Some(vx_expr) = try_from_grouped_expression(expr, &bind_data.columns)? else {
             debug!(%expr, "grouped aggregate key failed to convert");
             return Ok(false);
         };
@@ -993,7 +1022,9 @@ pub fn pushdown_grouped_aggregates(
             debug!(%expr, "grouped aggregate key failed to bind");
             return Ok(false);
         };
-        if !crate::convert::supports_scalar_export(&dtype) {
+        if !crate::convert::supports_scalar_export(&dtype)
+            || !duckdb_type_matches(expr.return_type(), &dtype)
+        {
             return Ok(false);
         }
         keys.push(vx_expr);
@@ -1008,7 +1039,7 @@ pub fn pushdown_grouped_aggregates(
         let Some(expr) = expr_opt else {
             return Ok(false);
         };
-        let Some(vx_expr) = try_from_bound_expression(expr, &bind_data.columns)? else {
+        let Some(vx_expr) = try_from_grouped_expression(expr, &bind_data.columns)? else {
             debug!(%expr, %kind, "grouped aggregate measure failed to convert");
             return Ok(false);
         };
@@ -1016,6 +1047,9 @@ pub fn pushdown_grouped_aggregates(
             debug!(%expr, %kind, "grouped aggregate measure failed to bind");
             return Ok(false);
         };
+        if !duckdb_type_matches(expr.return_type(), &dtype) {
+            return Ok(false);
+        }
         let measure = match kind {
             "count" => GroupedMeasure::Count(vx_expr),
             "min" => {
@@ -1060,6 +1094,13 @@ pub fn pushdown_grouped_aggregates(
                     return Ok(false);
                 }
                 GroupedMeasure::Mean(vx_expr)
+            }
+            // Overflow-free i128 sum for grouped AVG(BIGINT).
+            "wide_sum" => {
+                if !matches!(dtype, DType::Primitive(PType::I64, _)) {
+                    return Ok(false);
+                }
+                GroupedMeasure::WideSum(vx_expr)
             }
             _ => return Ok(false),
         };
@@ -1399,6 +1440,7 @@ pub fn deserialize(
                         "max" => GroupedMeasure::Max(expr),
                         "sum" => GroupedMeasure::Sum(expr),
                         "mean" => GroupedMeasure::Mean(expr),
+                        "wide_sum" => GroupedMeasure::WideSum(expr),
                         _ => vortex_bail!("unknown grouped measure kind: {other}"),
                     }
                 }

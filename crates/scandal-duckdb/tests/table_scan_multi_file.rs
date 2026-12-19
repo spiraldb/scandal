@@ -2137,17 +2137,19 @@ fn grouped_and_distinct_aggregate_pushdown_matches_native() -> VortexResult<()> 
         }
     }
 
-    // Verify EXPLAIN shows pushed grouped/distinct keys & measures.
-    for (q, expect_measures) in [
-        ("SELECT COUNT(DISTINCT s) FROM {t}", false),
-        ("SELECT DISTINCT cat FROM {t}", false),
-        ("SELECT cat, COUNT(*), SUM(cat), AVG(val), MIN(cat), MAX(cat) FROM {t} GROUP BY cat", true),
-        ("SELECT cat, COUNT(DISTINCT s) FROM {t} GROUP BY cat", false),
+    // Verify EXPLAIN shows pushed grouped/distinct keys & measures for single-key shapes
+    // and leaves multi-key grouped COUNT(DISTINCT) to DuckDB.
+    for (q, expect_pushed, expect_measures) in [
+        ("SELECT COUNT(DISTINCT s) FROM {t}", true, false),
+        ("SELECT DISTINCT cat FROM {t}", true, false),
+        ("SELECT cat, COUNT(*), SUM(cat), AVG(val), MIN(cat), MAX(cat) FROM {t} GROUP BY cat", true, true),
+        ("SELECT cat, COUNT(DISTINCT s) FROM {t} GROUP BY cat", false, false),
     ] {
         let explain = format!("{:?}", rows(&conn, &format!("EXPLAIN {}", q.replace("{t}", &vx)))?);
-        assert!(
+        assert_eq!(
             explain.contains("Grouped Keys"),
-            "expected Grouped Keys pushdown in EXPLAIN for `{q}`:\n{explain}"
+            expect_pushed,
+            "unexpected Grouped Keys pushdown={expect_pushed} in EXPLAIN for `{q}`:\n{explain}"
         );
         if expect_measures {
             assert!(
@@ -2173,6 +2175,76 @@ fn grouped_and_distinct_aggregate_pushdown_matches_native() -> VortexResult<()> 
                 "{native_t} differs on `{q}`"
             );
         }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn grouped_avg_bigint_and_q27_shape_matches_native() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+
+    // Use wide i32 counter_id values (beyond compressed_materialization narrowing)
+    // and include NULLs, empty strings, all-NULL group, and large i64 values.
+    conn.query(
+        "CREATE TABLE q27_data AS
+         SELECT
+             CASE (i % 5)
+                 WHEN 0 THEN -2000000000::INTEGER
+                 WHEN 1 THEN 0::INTEGER
+                 WHEN 2 THEN 123456789::INTEGER
+                 WHEN 3 THEN 2000000000::INTEGER
+                 ELSE NULL::INTEGER
+             END AS counter_id,
+             CASE
+                 WHEN i % 7 = 0 THEN ''
+                 WHEN i % 11 = 0 THEN NULL
+                 ELSE repeat('a', (i % 200)::INTEGER)
+             END AS url,
+             CASE
+                 WHEN (i % 5) = 3 THEN NULL::BIGINT
+                 WHEN i % 4 = 0 THEN 9223372036854775807::BIGINT
+                 WHEN i % 4 = 1 THEN (-9223372036854775807::BIGINT - 1::BIGINT)
+                 WHEN i % 4 = 2 THEN 9007199254740993::BIGINT
+                 ELSE NULL::BIGINT
+             END AS big_v
+         FROM range(0, 5000) t(i)",
+    )?;
+    let q27_vx = dir.path().join("q27.vortex");
+    conn.query(&format!("COPY q27_data TO '{}' (FORMAT vortex)", q27_vx.display()))?;
+    let empty_vx = dir.path().join("q27_empty.vortex");
+    conn.query("CREATE TABLE q27_empty (counter_id INTEGER, url VARCHAR, big_v BIGINT)")?;
+    conn.query(&format!("COPY q27_empty TO '{}' (FORMAT vortex)", empty_vx.display()))?;
+
+    let q27 = "SELECT counter_id, AVG(STRLEN(url)) AS l, COUNT(*) AS c \
+               FROM {t} WHERE url <> '' GROUP BY counter_id HAVING COUNT(*) > 50 \
+               ORDER BY l DESC NULLS LAST, counter_id NULLS LAST LIMIT 25";
+    let q_big = "SELECT counter_id, AVG(big_v) AS av, COUNT(*) AS c \
+                 FROM {t} GROUP BY counter_id ORDER BY counter_id NULLS LAST";
+
+    for (native_t, path) in [("q27_data", &q27_vx), ("q27_empty", &empty_vx)] {
+        let src = format!("scandal_vortex('{}')", path.display());
+        for q in [q27, q_big] {
+            let expected = rows(&conn, &q.replace("{t}", native_t))?;
+            let actual = rows(&conn, &q.replace("{t}", &src))?;
+            assert_eq!(
+                format!("{actual:?}"),
+                format!("{expected:?}"),
+                "{native_t} differs on `{q}`"
+            );
+        }
+    }
+
+    let src = format!("scandal_vortex('{}')", q27_vx.display());
+    for q in [q27, q_big] {
+        let explain = format!("{:?}", rows(&conn, &format!("EXPLAIN {}", q.replace("{t}", &src)))?);
+        assert!(
+            explain.contains("Grouped Keys") && explain.contains("Grouped Measures"),
+            "expected Grouped Keys + Grouped Measures pushdown in EXPLAIN for `{q}`:\n{explain}"
+        );
     }
 
     Ok(())

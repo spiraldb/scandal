@@ -354,6 +354,7 @@ enum class CombinerKind {
     Max,
     SumV2,
     Mean,
+    MeanWide,
 };
 
 struct PlannedAgg {
@@ -384,17 +385,13 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
     if (agg.grouping_sets.size() == 1 && agg.grouping_sets[0].size() != agg.groups.size()) {
         return false;
     }
-    // DuckDB v2.0's compressed_materialization/statistics_propagation can narrow
-    // bounded integer groups for Perfect Hash Group By using pre-pushdown stats.
-    // Leave such aggregates to DuckDB to avoid physical vector width mismatch.
-    if (!agg.expressions.empty()) {
-        for (idx_t i = 0; i < agg.groups.size() && i < agg.group_stats.size(); i++) {
-            if (agg.group_stats[i] && agg.groups[i]->GetReturnType().IsIntegral()) {
-                return false;
-            }
-        }
-    }
     if (agg.groups.empty() && agg.expressions.empty()) {
+        return false;
+    }
+    // DuckDB lowers grouped COUNT(DISTINCT y) into an inner multi-key
+    // LogicalAggregate(groups=[k1, ..., y], aggs=[]). Scandal has no
+    // multi-key deduplication fast path and falls back to singleton groups.
+    if (agg.expressions.empty() && agg.groups.size() > 1) {
         return false;
     }
 
@@ -447,11 +444,12 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
             if (!InlineProjectionRefs(child, proj, *get)) {
                 return false;
             }
-            if (is_ungrouped && !keys.empty() && !keys[0]->Equals(*child)) {
-                // Avoid cross-column pair blowup for multiple distinct columns.
+            const idx_t key_idx = FindOrAddKey(keys, std::move(child));
+            // Scandal has no multi-key deduplication fast path for grouped COUNT(DISTINCT);
+            // keep single-key COUNT(DISTINCT x) pushed and leave multi-key distinct to DuckDB.
+            if (keys.size() > 1) {
                 return false;
             }
-            const idx_t key_idx = FindOrAddKey(keys, std::move(child));
             planned.push_back({CombinerKind::DistinctCount, key_idx, bound_aggr.GetReturnType()});
             continue;
         }
@@ -527,6 +525,20 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
         } else if (fname == "avg" || fname == "mean") {
             if (agg.groups.size() > 1) {
                 return false;
+            }
+            if (child_type.id() == LogicalTypeId::BIGINT) {
+                // Use overflow-free i128 wide sum + count for BIGINT AVG (e.g. ClickBench Q27).
+                auto child_for_cnt = child->Copy();
+                const idx_t m_idx = measure_kinds.size();
+                measure_kinds.push_back("wide_sum");
+                measure_exprs.push_back(std::move(child));
+                measure_types.push_back(LogicalType::DECIMAL(38, 0));
+                measure_kinds.push_back("count");
+                measure_exprs.push_back(std::move(child_for_cnt));
+                measure_types.push_back(LogicalType::UBIGINT);
+                planned.push_back({CombinerKind::MeanWide, m_idx, bound_aggr.GetReturnType()});
+                needs_projection = true;
+                continue;
             }
             const LogicalType sum_ty = PartialSumFieldType(child_type);
             if (sum_ty.id() == LogicalTypeId::INVALID) {
@@ -684,9 +696,17 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
             }
             break;
         }
-        case CombinerKind::Mean: {
-            auto sum_field = BindStructExtract(context, make_get_ref(num_keys + p.slot), "sum");
-            auto cnt_field = BindStructExtract(context, make_get_ref(num_keys + p.slot), "count");
+        case CombinerKind::Mean:
+        case CombinerKind::MeanWide: {
+            unique_ptr<Expression> sum_field;
+            unique_ptr<Expression> cnt_field;
+            if (p.kind == CombinerKind::Mean) {
+                sum_field = BindStructExtract(context, make_get_ref(num_keys + p.slot), "sum");
+                cnt_field = BindStructExtract(context, make_get_ref(num_keys + p.slot), "count");
+            } else {
+                sum_field = make_get_ref(num_keys + p.slot);
+                cnt_field = make_get_ref(num_keys + p.slot + 1);
+            }
             D_ASSERT(sum_field && cnt_field);
             vector<unique_ptr<Expression>> sum_args;
             sum_args.push_back(std::move(sum_field));

@@ -169,6 +169,8 @@ struct ConvertCtx<'a> {
     col_sub: Option<&'a Expression>,
     /// The scan's fields, when known.
     fields: Option<&'a [DuckdbField]>,
+    /// When true, substitute `field.projection_expr` for `BoundColumnRef` hits.
+    use_projection_exprs: bool,
 }
 
 /// Whether `name` is a non-nullable native geometry column of the scan. The pushed spatial kernels
@@ -394,6 +396,23 @@ pub fn try_from_bound_expression(
         ConvertCtx {
             col_sub: None,
             fields: Some(fields),
+            use_projection_exprs: false,
+        },
+    )
+}
+
+/// Converts a grouped aggregate key or measure expression, forwarding any
+/// `projection_expr` previously pushed onto the referenced scan column.
+pub fn try_from_grouped_expression(
+    value: &ExpressionRef,
+    fields: &[DuckdbField],
+) -> VortexResult<Option<Expression>> {
+    try_from_expression_inner(
+        value,
+        ConvertCtx {
+            col_sub: None,
+            fields: Some(fields),
+            use_projection_exprs: true,
         },
     )
 }
@@ -407,6 +426,7 @@ pub(super) fn try_from_bound_expression_with_col_sub(
         ConvertCtx {
             col_sub: Some(col_sub),
             fields: None,
+            use_projection_exprs: false,
         },
     )
 }
@@ -439,7 +459,14 @@ impl FilterConjuncts {
             self.push(filter, true);
             return Ok(true);
         }
-        if let Some(expr) = try_from_expression_inner(value, ConvertCtx { col_sub, fields })? {
+        if let Some(expr) = try_from_expression_inner(
+            value,
+            ConvertCtx {
+                col_sub,
+                fields,
+                use_projection_exprs: false,
+            },
+        )? {
             self.push(expr, optional);
             return Ok(true);
         }
@@ -702,11 +729,15 @@ fn try_from_expression_inner(
 
             // Duckdb generates some columns (e.g. hive partitions) after we
             // load file data, so filters on these columns can't be evaluated
-            if ctx
-                .fields
-                .is_some_and(|fields| !fields.iter().any(|field| field.name == name))
-            {
-                return Ok(None);
+            if let Some(fields) = ctx.fields {
+                let Some(field) = fields.iter().find(|field| field.name == name) else {
+                    return Ok(None);
+                };
+                if ctx.use_projection_exprs
+                    && let Some(proj_expr) = &field.projection_expr
+                {
+                    return Ok(Some(proj_expr.clone()));
+                }
             }
             col(name)
         }
