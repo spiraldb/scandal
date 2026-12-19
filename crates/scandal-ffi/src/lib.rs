@@ -24,7 +24,10 @@ pub use runtime::{
     ScandalRuntime, scandal_register_local_file, scandal_runtime_free, scandal_runtime_new,
     scandal_runtime_with_io_callbacks,
 };
-pub use scan::{scandal_scan_open, scandal_scan_open_split};
+pub use scan::{
+    ScandalScanOptions, ScandalScanOrder, scandal_scan_open, scandal_scan_open_split,
+    scandal_scan_open_split_with_options, scandal_scan_open_with_options,
+};
 pub use split::{ScandalSplits, scandal_splits_free, scandal_splits_len, scandal_table_split};
 pub use table::{
     ScandalTable, scandal_open_parquet_file, scandal_open_vortex_file, scandal_table_free,

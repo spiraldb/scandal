@@ -20,7 +20,7 @@ use vortex_arrow::ExecuteArrowExt;
 use vortex_session::VortexSession;
 
 use crate::error::{ScandalError, ScandalStatus, ffi_guard, ffi_void_guard};
-use crate::runtime::ScandalRuntime;
+use crate::runtime::{SYNC_DRIVE_POLL_BATCH, ScandalRuntime};
 use crate::scan::{parse_projection, permute_record_batch};
 use crate::table::ScandalTable;
 
@@ -174,7 +174,7 @@ pub extern "C" fn scandal_probe_row_ids(
                 {
                     RandomProbeProgress::Compute(work) => {
                         p.io_driver
-                            .drive_sync(point.scheduler(), 64)
+                            .drive_sync(point.scheduler(), SYNC_DRIVE_POLL_BATCH)
                             .map_err(|e| (ScandalStatus::Io, e.to_string()))?;
                         point.complete(work.execute_with(&mut ctx)).map_err(|e| {
                             (
@@ -204,7 +204,7 @@ pub extern "C" fn scandal_probe_row_ids(
                     RandomProbeProgress::Blocked(waiter) => {
                         let completed = p
                             .io_driver
-                            .drive_sync(point.scheduler(), 64)
+                            .drive_sync(point.scheduler(), SYNC_DRIVE_POLL_BATCH)
                             .map_err(|e| (ScandalStatus::Io, e.to_string()))?;
                         // A deferred decoder may have woken itself during the poll.
                         if completed == 0 && !waiter.has_advanced() {

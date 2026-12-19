@@ -139,6 +139,26 @@ size_t scandal_splits_len(const ScandalSplits *splits);
 /** Frees a ScandalSplits. */
 void scandal_splits_free(ScandalSplits *splits);
 
+/** Row-order guarantee requested for a scan. */
+typedef enum ScandalScanOrder {
+    SCANDAL_SCAN_UNORDERED = 0,
+    SCANDAL_SCAN_ROW_ORDERED = 1,
+    SCANDAL_SCAN_REVERSE_ROW_ORDERED = 2,
+} ScandalScanOrder;
+
+/**
+ * Optional scan configuration for `scandal_scan_open_with_options` and
+ * `scandal_scan_open_split_with_options`.
+ *
+ * Defaults: `order = SCANDAL_SCAN_UNORDERED`, `limit = -1` (no row limit),
+ * `num_workers = 0` (auto: host CPU count for full-table scans, `1` for split scans).
+ */
+typedef struct ScandalScanOptions {
+    ScandalScanOrder order;
+    int64_t limit;
+    size_t num_workers;
+} ScandalScanOptions;
+
 /**
  * Opens a full-table scan and populates `out_stream` (Arrow C Stream Interface).
  * Pass `projected_cols = NULL` or `num_cols = 0` for all columns; `limit < 0` for no limit.
@@ -152,6 +172,19 @@ ScandalStatus scandal_scan_open(
     struct ArrowArrayStream *out_stream,
     ScandalError *out_err);
 
+/**
+ * Opens a full-table scan with explicit `ScandalScanOptions`.
+ * Pass `projected_cols = NULL` or `num_cols = 0` for all columns.
+ */
+ScandalStatus scandal_scan_open_with_options(
+    ScandalRuntime *runtime,
+    const ScandalTable *table,
+    const char *const *projected_cols,
+    size_t num_cols,
+    const ScandalScanOptions *options,
+    struct ArrowArrayStream *out_stream,
+    ScandalError *out_err);
+
 /** Opens a scan over a single split from `splits` and populates `out_stream`. */
 ScandalStatus scandal_scan_open_split(
     ScandalRuntime *runtime,
@@ -161,6 +194,18 @@ ScandalStatus scandal_scan_open_split(
     const char *const *projected_cols,
     size_t num_cols,
     int64_t limit,
+    struct ArrowArrayStream *out_stream,
+    ScandalError *out_err);
+
+/** Opens a scan over a single split from `splits` with explicit `ScandalScanOptions`. */
+ScandalStatus scandal_scan_open_split_with_options(
+    ScandalRuntime *runtime,
+    const ScandalTable *table,
+    const ScandalSplits *splits,
+    size_t split_idx,
+    const char *const *projected_cols,
+    size_t num_cols,
+    const ScandalScanOptions *options,
     struct ArrowArrayStream *out_stream,
     ScandalError *out_err);
 

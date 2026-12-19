@@ -9,6 +9,7 @@ use std::sync::Arc;
 use scandal::{Plan, Split, Splitter, SplitterProgress};
 
 use crate::error::{ScandalError, ScandalStatus, ffi_guard, ffi_void_guard};
+use crate::runtime::SYNC_DRIVE_POLL_BATCH;
 use crate::table::ScandalTable;
 
 /// Opaque collection of balanced table splits.
@@ -69,7 +70,7 @@ pub extern "C" fn scandal_table_split(
                 SplitterProgress::Blocked(waiter) => {
                     let completed = tbl
                         .io_driver
-                        .drive_sync(&scheduler, 64)
+                        .drive_sync(&scheduler, SYNC_DRIVE_POLL_BATCH)
                         .map_err(|e| (ScandalStatus::Io, e.to_string()))?;
                     if completed == 0 && !waiter.has_advanced() {
                         return Err((

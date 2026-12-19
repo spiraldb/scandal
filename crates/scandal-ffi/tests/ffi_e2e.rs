@@ -21,12 +21,13 @@ use arrow_schema::{DataType, Field, Schema};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal_ffi::{
-    ScandalError, ScandalIoCallbacks, ScandalProbe, ScandalRuntime, ScandalSplits, ScandalStatus,
-    ScandalTable, scandal_error_free, scandal_open_parquet_file, scandal_open_vortex_file,
-    scandal_probe_free, scandal_probe_open, scandal_probe_row_ids, scandal_register_local_file,
-    scandal_runtime_free, scandal_runtime_new, scandal_runtime_with_io_callbacks,
-    scandal_scan_open, scandal_scan_open_split, scandal_splits_free, scandal_splits_len,
-    scandal_table_free, scandal_table_schema, scandal_table_split,
+    ScandalError, ScandalIoCallbacks, ScandalProbe, ScandalRuntime, ScandalScanOptions,
+    ScandalScanOrder, ScandalSplits, ScandalStatus, ScandalTable, scandal_error_free,
+    scandal_open_parquet_file, scandal_open_vortex_file, scandal_probe_free, scandal_probe_open,
+    scandal_probe_row_ids, scandal_register_local_file, scandal_runtime_free, scandal_runtime_new,
+    scandal_runtime_with_io_callbacks, scandal_scan_open, scandal_scan_open_split,
+    scandal_scan_open_split_with_options, scandal_scan_open_with_options, scandal_splits_free,
+    scandal_splits_len, scandal_table_free, scandal_table_schema, scandal_table_split,
 };
 use tempfile::NamedTempFile;
 use vortex::VortexSessionDefault;
@@ -574,4 +575,370 @@ fn test_reordered_duplicate_and_null_projection_guard() {
 
     scandal_table_free(tbl);
     scandal_runtime_free(rt);
+}
+
+#[test]
+fn test_ordered_scan_with_options_limit_zero_and_split_options() {
+    let batch = make_test_batch(200);
+    let pq_file = write_parquet_temp(&batch);
+    let vx_file = write_vortex_temp(&batch);
+
+    let mut err = ScandalError {
+        code: ScandalStatus::Ok,
+        message: ptr::null_mut(),
+    };
+    let mut rt: *mut ScandalRuntime = ptr::null_mut();
+    assert_eq!(
+        scandal_runtime_new(64 * 1024 * 1024, 0, 0, &raw mut rt, &raw mut err),
+        ScandalStatus::Ok
+    );
+
+    for (path, is_parquet) in [(pq_file.path(), true), (vx_file.path(), false)] {
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+        let mut tbl: *mut ScandalTable = ptr::null_mut();
+        let status = if is_parquet {
+            scandal_open_parquet_file(rt, c_path.as_ptr(), &raw mut tbl, &raw mut err)
+        } else {
+            scandal_open_vortex_file(rt, c_path.as_ptr(), &raw mut tbl, &raw mut err)
+        };
+        assert_eq!(status, ScandalStatus::Ok);
+
+        // 1. Row-ordered scan with explicit num_workers = 2 preserves physical row order [0..200).
+        let opts = ScandalScanOptions {
+            order: ScandalScanOrder::RowOrdered,
+            limit: -1,
+            num_workers: 2,
+        };
+        let mut ffi_stream = FFI_ArrowArrayStream::empty();
+        assert_eq!(
+            scandal_scan_open_with_options(
+                rt,
+                tbl,
+                ptr::null(),
+                0,
+                &raw const opts,
+                &raw mut ffi_stream,
+                &raw mut err,
+            ),
+            ScandalStatus::Ok
+        );
+        let reader = RecordBatchStreamReader::try_new(ffi_stream).unwrap();
+        let mut seen_ids = Vec::with_capacity(200);
+        for rb in reader {
+            let rb = rb.unwrap();
+            let ids = rb.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            seen_ids.extend_from_slice(ids.values());
+        }
+        let expected: Vec<i64> = (0..200).collect();
+        assert_eq!(seen_ids, expected);
+
+        // 1b. Reverse row-ordered scan with limit = 5 emits [199, 198, 197, 196, 195].
+        let rev_opts = ScandalScanOptions {
+            order: ScandalScanOrder::ReverseRowOrdered,
+            limit: 5,
+            num_workers: 2,
+        };
+        let mut rev_stream = FFI_ArrowArrayStream::empty();
+        assert_eq!(
+            scandal_scan_open_with_options(
+                rt,
+                tbl,
+                ptr::null(),
+                0,
+                &raw const rev_opts,
+                &raw mut rev_stream,
+                &raw mut err,
+            ),
+            ScandalStatus::Ok
+        );
+        let reader = RecordBatchStreamReader::try_new(rev_stream).unwrap();
+        let mut rev_ids = Vec::with_capacity(5);
+        for rb in reader {
+            let rb = rb.unwrap();
+            let ids = rb.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            rev_ids.extend_from_slice(ids.values());
+        }
+        assert_eq!(rev_ids, vec![199, 198, 197, 196, 195]);
+
+        // 2. limit = 0 emits 0 rows with valid projected schema.
+        let c_name = CString::new("name").unwrap();
+        let proj = [c_name.as_ptr()];
+        let zero_opts = ScandalScanOptions {
+            order: ScandalScanOrder::Unordered,
+            limit: 0,
+            num_workers: 1,
+        };
+        let mut zero_stream = FFI_ArrowArrayStream::empty();
+        assert_eq!(
+            scandal_scan_open_with_options(
+                rt,
+                tbl,
+                proj.as_ptr(),
+                proj.len(),
+                &raw const zero_opts,
+                &raw mut zero_stream,
+                &raw mut err,
+            ),
+            ScandalStatus::Ok
+        );
+        let reader = RecordBatchStreamReader::try_new(zero_stream).unwrap();
+        assert_eq!(reader.schema().fields().len(), 1);
+        assert_eq!(reader.schema().field(0).name(), "name");
+        let rows: usize = reader.map(|b| b.unwrap().num_rows()).sum();
+        assert_eq!(rows, 0);
+
+        // 3. Split scan with explicit options.
+        let mut splits: *mut ScandalSplits = ptr::null_mut();
+        assert_eq!(
+            scandal_table_split(tbl, 2, &raw mut splits, &raw mut err),
+            ScandalStatus::Ok
+        );
+        let split_opts = ScandalScanOptions {
+            order: ScandalScanOrder::RowOrdered,
+            limit: 5,
+            num_workers: 1,
+        };
+        let mut split_stream = FFI_ArrowArrayStream::empty();
+        assert_eq!(
+            scandal_scan_open_split_with_options(
+                rt,
+                tbl,
+                splits,
+                0,
+                proj.as_ptr(),
+                proj.len(),
+                &raw const split_opts,
+                &raw mut split_stream,
+                &raw mut err,
+            ),
+            ScandalStatus::Ok
+        );
+        let reader = RecordBatchStreamReader::try_new(split_stream).unwrap();
+        let split_rows: usize = reader.map(|b| b.unwrap().num_rows()).sum();
+        assert!(split_rows <= 5);
+
+        scandal_splits_free(splits);
+        scandal_table_free(tbl);
+    }
+
+    scandal_runtime_free(rt);
+}
+
+#[test]
+fn test_ffi_edge_cases_null_cross_runtime_and_callback_errors() {
+    let mut err = ScandalError {
+        code: ScandalStatus::Ok,
+        message: ptr::null_mut(),
+    };
+
+    // NULL safety no-ops.
+    assert_eq!(scandal_splits_len(ptr::null()), 0);
+    scandal_splits_free(ptr::null_mut());
+    scandal_probe_free(ptr::null_mut());
+    scandal_table_free(ptr::null_mut());
+    scandal_runtime_free(ptr::null_mut());
+    scandal_error_free(ptr::null_mut());
+
+    // Invalid callback registration must NOT invoke drop_ctx_fn.
+    let dropped = Arc::new(AtomicBool::new(false));
+    let ctx = Box::into_raw(Box::new(MemCallbackCtx {
+        bytes: Vec::new(),
+        read_calls: AtomicUsize::new(0),
+        dropped: Arc::clone(&dropped),
+    }));
+    let bad_callbacks = ScandalIoCallbacks {
+        ctx: ctx.cast::<c_void>(),
+        read_range_fn: None,
+        file_size_fn: Some(mem_file_size),
+        drop_ctx_fn: Some(mem_drop_ctx),
+    };
+    let mut bad_rt: *mut ScandalRuntime = ptr::null_mut();
+    assert_eq!(
+        scandal_runtime_with_io_callbacks(
+            1024 * 1024,
+            0,
+            0,
+            bad_callbacks,
+            &raw mut bad_rt,
+            &raw mut err,
+        ),
+        ScandalStatus::InvalidArg
+    );
+    assert!(bad_rt.is_null());
+    assert!(!dropped.load(Ordering::SeqCst));
+    scandal_error_free(&raw mut err);
+    // Clean up ctx manually since ownership did not transfer.
+    unsafe { mem_drop_ctx(ctx.cast::<c_void>()) };
+    assert!(dropped.load(Ordering::SeqCst));
+
+    // Callback returning error on file_size_fn surfaces SCANDAL_IO.
+    unsafe extern "C" fn failing_file_size(
+        _ctx: *mut c_void,
+        _path: *const c_char,
+        _out_size: *mut u64,
+    ) -> i32 {
+        -42
+    }
+    let fail_cb = ScandalIoCallbacks {
+        ctx: ptr::null_mut(),
+        read_range_fn: Some(mem_read_range),
+        file_size_fn: Some(failing_file_size),
+        drop_ctx_fn: None,
+    };
+    let mut fail_rt: *mut ScandalRuntime = ptr::null_mut();
+    assert_eq!(
+        scandal_runtime_with_io_callbacks(
+            1024 * 1024,
+            0,
+            0,
+            fail_cb,
+            &raw mut fail_rt,
+            &raw mut err,
+        ),
+        ScandalStatus::Ok
+    );
+    let c_mem = CString::new("mem://fail.parquet").unwrap();
+    let mut fail_tbl: *mut ScandalTable = ptr::null_mut();
+    assert_eq!(
+        scandal_open_parquet_file(fail_rt, c_mem.as_ptr(), &raw mut fail_tbl, &raw mut err),
+        ScandalStatus::Io
+    );
+    scandal_error_free(&raw mut err);
+    scandal_runtime_free(fail_rt);
+
+    // Cross-runtime scan/probe, mismatched splits, out-of-bounds split_idx, empty probe wave.
+    let batch = make_test_batch(32);
+    let vx1 = write_vortex_temp(&batch);
+    let vx2 = write_vortex_temp(&batch);
+    let mut rt1: *mut ScandalRuntime = ptr::null_mut();
+    let mut rt2: *mut ScandalRuntime = ptr::null_mut();
+    assert_eq!(
+        scandal_runtime_new(16 * 1024 * 1024, 0, 0, &raw mut rt1, &raw mut err),
+        ScandalStatus::Ok
+    );
+    assert_eq!(
+        scandal_runtime_new(16 * 1024 * 1024, 0, 0, &raw mut rt2, &raw mut err),
+        ScandalStatus::Ok
+    );
+    let c_vx1 = CString::new(vx1.path().to_str().unwrap()).unwrap();
+    let c_vx2 = CString::new(vx2.path().to_str().unwrap()).unwrap();
+    let mut tbl1: *mut ScandalTable = ptr::null_mut();
+    let mut tbl2: *mut ScandalTable = ptr::null_mut();
+    assert_eq!(
+        scandal_open_vortex_file(rt1, c_vx1.as_ptr(), &raw mut tbl1, &raw mut err),
+        ScandalStatus::Ok
+    );
+    assert_eq!(
+        scandal_open_vortex_file(rt1, c_vx2.as_ptr(), &raw mut tbl2, &raw mut err),
+        ScandalStatus::Ok
+    );
+
+    // Null options -> InvalidArg.
+    let mut stream = FFI_ArrowArrayStream::empty();
+    assert_eq!(
+        scandal_scan_open_with_options(
+            rt1,
+            tbl1,
+            ptr::null(),
+            0,
+            ptr::null(),
+            &raw mut stream,
+            &raw mut err,
+        ),
+        ScandalStatus::InvalidArg
+    );
+    scandal_error_free(&raw mut err);
+
+    // Cross-runtime scan -> InvalidArg.
+    assert_eq!(
+        scandal_scan_open(rt2, tbl1, ptr::null(), 0, -1, &raw mut stream, &raw mut err),
+        ScandalStatus::InvalidArg
+    );
+    scandal_error_free(&raw mut err);
+
+    // num_splits == 0 -> InvalidArg.
+    let mut splits: *mut ScandalSplits = ptr::null_mut();
+    assert_eq!(
+        scandal_table_split(tbl1, 0, &raw mut splits, &raw mut err),
+        ScandalStatus::InvalidArg
+    );
+    scandal_error_free(&raw mut err);
+
+    // Mismatched table/splits and out-of-bounds split_idx -> InvalidArg.
+    assert_eq!(
+        scandal_table_split(tbl1, 2, &raw mut splits, &raw mut err),
+        ScandalStatus::Ok
+    );
+    assert_eq!(
+        scandal_scan_open_split(
+            rt1,
+            tbl2,
+            splits,
+            0,
+            ptr::null(),
+            0,
+            -1,
+            &raw mut stream,
+            &raw mut err,
+        ),
+        ScandalStatus::InvalidArg
+    );
+    scandal_error_free(&raw mut err);
+    assert_eq!(
+        scandal_scan_open_split(
+            rt1,
+            tbl1,
+            splits,
+            scandal_splits_len(splits),
+            ptr::null(),
+            0,
+            -1,
+            &raw mut stream,
+            &raw mut err,
+        ),
+        ScandalStatus::InvalidArg
+    );
+    scandal_error_free(&raw mut err);
+
+    // Empty probe wave with reordered projection returns 0-row batch with caller schema order.
+    let c_name = CString::new("name").unwrap();
+    let c_id = CString::new("id").unwrap();
+    let reordered = [c_name.as_ptr(), c_id.as_ptr()];
+    let mut probe: *mut ScandalProbe = ptr::null_mut();
+    assert_eq!(
+        scandal_probe_open(
+            rt1,
+            tbl1,
+            reordered.as_ptr(),
+            reordered.len(),
+            &raw mut probe,
+            &raw mut err,
+        ),
+        ScandalStatus::Ok
+    );
+    let mut ffi_arr = FFI_ArrowArray::empty();
+    let mut ffi_sch = FFI_ArrowSchema::empty();
+    assert_eq!(
+        scandal_probe_row_ids(
+            probe,
+            ptr::null(),
+            0,
+            &raw mut ffi_arr,
+            &raw mut ffi_sch,
+            &raw mut err,
+        ),
+        ScandalStatus::Ok
+    );
+    let data = unsafe { from_ffi(ffi_arr, &ffi_sch) }.unwrap();
+    let empty_batch = RecordBatch::from(&StructArray::from(data));
+    assert_eq!(empty_batch.num_rows(), 0);
+    assert_eq!(empty_batch.schema().field(0).name(), "name");
+    assert_eq!(empty_batch.schema().field(1).name(), "id");
+
+    scandal_probe_free(probe);
+    scandal_splits_free(splits);
+    scandal_table_free(tbl2);
+    scandal_table_free(tbl1);
+    scandal_runtime_free(rt2);
+    scandal_runtime_free(rt1);
 }
