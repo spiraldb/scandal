@@ -501,6 +501,54 @@ impl CanonicalSlots {
         }
     }
 
+    fn refresh_raw_bytes(
+        &self,
+        shard_idx: usize,
+        key: &RawValuesKey,
+        cell: &Arc<RawSlotCell>,
+        arr: &ArrayRef,
+    ) {
+        if !arr.is::<Shared>() {
+            return;
+        }
+        let prev = cell.nbytes.load(Ordering::Acquire);
+        if prev == 0 {
+            return;
+        }
+        let current = retained_array_bytes(arr);
+        if current <= prev {
+            return;
+        }
+        let over_budget = {
+            let guard = self.shards()[shard_idx].state.read();
+            if guard.raw_map.get(key).is_some_and(|c| Arc::ptr_eq(c, cell)) {
+                let mut observed = cell.nbytes.load(Ordering::Acquire);
+                loop {
+                    if observed == 0 || current <= observed {
+                        break false;
+                    }
+                    match cell.nbytes.compare_exchange_weak(
+                        observed,
+                        current,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            self.add_retained(current - observed);
+                            break self.retained_bytes.load(Ordering::Acquire) > self.budget_bytes;
+                        }
+                        Err(actual) => observed = actual,
+                    }
+                }
+            } else {
+                false
+            }
+        };
+        if over_budget {
+            self.evict_overflow(shard_idx);
+        }
+    }
+
     /// Decodes or returns the cached uncanonical `values` array for `(share_id, values_plan)`
     /// with singleflight deduplication and ABA-safe `Arc<Plan>` pinning, ensuring all morsels
     /// sharing a dictionary reuse one `values: ArrayRef` allocation (`values.addr()`).
@@ -569,7 +617,9 @@ impl CanonicalSlots {
             }
         };
         if let Some(existing) = cell.value.get() {
-            return Ok(existing.clone());
+            let cloned = existing.clone();
+            self.refresh_raw_bytes(shard_idx, &key, &cell, &cloned);
+            return Ok(cloned);
         }
         let mut cleanup = SlotInitGuard {
             slots: self,
@@ -578,7 +628,9 @@ impl CanonicalSlots {
         };
         let _guard = cell.init.lock();
         if let Some(existing) = cell.value.get() {
-            return Ok(existing.clone());
+            let cloned = existing.clone();
+            self.refresh_raw_bytes(shard_idx, &key, &cell, &cloned);
+            return Ok(cloned);
         }
         cleanup.pending = Some(PendingSlot::Raw {
             key,
@@ -789,11 +841,21 @@ impl CanonicalSlots {
         for shard in self.initialized() {
             let old = {
                 let mut guard = shard.state.write();
+                let mut freed = 0usize;
+                for cell in guard.raw_map.values() {
+                    freed = freed.saturating_add(cell.nbytes.swap(0, Ordering::AcqRel));
+                }
+                for cell in guard.map.values() {
+                    freed = freed.saturating_add(cell.nbytes.swap(0, Ordering::AcqRel));
+                }
+                for cell in guard.eval_map.values() {
+                    freed = freed.saturating_add(cell.nbytes.swap(0, Ordering::AcqRel));
+                }
+                self.sub_retained(freed);
                 mem::take(&mut *guard)
             };
             drop(old);
         }
-        self.retained_bytes.store(0, Ordering::Release);
     }
 }
 
@@ -985,6 +1047,113 @@ mod tests {
         eval_slots.clear();
         assert_eq!(raw_slots.retained_bytes(), 0);
         assert_eq!(eval_slots.retained_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_inserts_and_clear_never_underflow_retained_bytes() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        let slots = Arc::new(CanonicalSlots::with_budget_bytes(1024 * 1024));
+        let barrier = Arc::new(Barrier::new(5));
+        let mut handles = Vec::new();
+
+        for tid in 0..4usize {
+            let slots = Arc::clone(&slots);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                for iter in 0..256usize {
+                    let share_id = ShareId(u64::try_from((tid * 7 + iter) % 64).unwrap());
+                    let values = VarBinViewArray::from_iter_str(
+                        (0..8).map(|i| format!("t{tid}_i{iter}_{i:08}")),
+                    )
+                    .into_array();
+                    let plan = Arc::new(Plan::Empty { dtype: DType::Null });
+                    let _ = slots.get_or_insert_with(share_id, &values, |v| {
+                        VortexResult::Ok(v.clone())
+                    });
+                    let _ = slots
+                        .get_or_decode_values(share_id, &plan, || VortexResult::Ok(values.clone()));
+                    let bytes = slots.retained_bytes();
+                    assert!(
+                        bytes <= 1024 * 1024 * 4,
+                        "retained_bytes underflowed or blew up: {bytes}"
+                    );
+                }
+            }));
+        }
+
+        {
+            let slots = Arc::clone(&slots);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..256usize {
+                    slots.clear();
+                    let bytes = slots.retained_bytes();
+                    assert!(
+                        bytes <= 1024 * 1024 * 4,
+                        "retained_bytes underflowed during clear: {bytes}"
+                    );
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        slots.clear();
+        assert!(slots.is_empty());
+        assert_eq!(slots.retained_bytes(), 0);
+    }
+
+    #[test]
+    fn get_or_decode_values_accounts_for_shared_canonical_growth_and_evicts() -> VortexResult<()> {
+        use vortex_array::arrays::ConstantArray;
+        use vortex_array::scalar::Scalar;
+        use vortex_array::{Canonical, ExecutionCtx};
+        use vortex_session::VortexSession;
+
+        use crate::morsel::shared::{Shared, SharedArrayExt};
+
+        // `ConstantArray` is non-canonical and small (~8 bytes), while its canonicalized
+        // `PrimitiveArray<i64>` of length 256 is 2,048 bytes.
+        let source = ConstantArray::new(Scalar::from(42i64), 256).into_array();
+        let source_bytes = usize::try_from(source.nbytes()).unwrap();
+        let canon_bytes = 256 * size_of::<i64>();
+        assert!(canon_bytes > source_bytes);
+
+        let budget = canon_bytes / 2;
+        let slots = CanonicalSlots::with_budget_bytes(budget);
+        let plan = Arc::new(Plan::Empty { dtype: DType::Null });
+        let share_id = ShareId(7);
+
+        let decoded = slots.get_or_decode_values(share_id, &plan, || {
+            VortexResult::Ok(Shared::wrap(source.clone()))
+        })?;
+        assert!(decoded.is::<Shared>());
+        assert_eq!(slots.retained_bytes(), source_bytes);
+        assert_eq!(slots.raw_len(), 1);
+
+        // Execute `Shared` so it materializes the much larger canonical array inside its OnceLock.
+        let mut ctx = ExecutionCtx::new(VortexSession::empty());
+        let _ = decoded.clone().execute::<Canonical>(&mut ctx)?;
+        assert!(decoded.as_opt::<Shared>().unwrap().cached_canonical().is_some());
+
+        // Subsequent cache hit must observe the larger retained bytes and evict because it now
+        // exceeds `budget`.
+        let _ = slots.get_or_decode_values(share_id, &plan, || -> VortexResult<_> {
+            panic!("should hit cached Shared cell before eviction")
+        })?;
+        assert!(
+            slots.retained_bytes() <= budget,
+            "expected eviction after Shared growth: retained={} > budget={budget}",
+            slots.retained_bytes()
+        );
+        assert_eq!(slots.raw_len(), 0);
+        assert_eq!(slots.retained_bytes(), 0);
         Ok(())
     }
 }

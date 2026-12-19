@@ -203,7 +203,6 @@ pub(crate) fn cache_remaining_filter_cols(
 pub(crate) fn eval_conjunct_mask(
     conjunct: &CompiledConjunct,
     static_values: Option<&CanonicalSlots>,
-    _canonical_values: &CanonicalSlots,
     cols: &[(FieldOrdinal, ArrayRef)],
     len: usize,
     root_dtype: &DType,
