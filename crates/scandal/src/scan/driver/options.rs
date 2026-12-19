@@ -25,6 +25,9 @@ pub enum EvidencePolicy {
 pub struct ScanOptions {
     /// Maximum row count per emitted unnest batch (`65_536` default, clamped to `>= 1`).
     pub unnest_max_rows: usize,
+    /// Optional maximum row count per emitted output batch delivered to host workers.
+    /// Decouples internal compute morsel size from the slice handed to each host thread.
+    pub target_output_batch_rows: Option<usize>,
     /// Expected number of concurrent [`ScanWorker`](crate::operator::scan::ScanWorker)s joining this scan (`1` default).
     pub expected_workers: usize,
     /// Global row-index base offset added to `vortex.row_idx` projections (`0` default).
@@ -54,6 +57,7 @@ pub struct ScanOptions {
 impl PartialEq for ScanOptions {
     fn eq(&self, other: &Self) -> bool {
         self.unnest_max_rows == other.unnest_max_rows
+            && self.target_output_batch_rows == other.target_output_batch_rows
             && self.expected_workers == other.expected_workers
             && self.row_idx_offset == other.row_idx_offset
             && self.evidence_policy == other.evidence_policy
@@ -98,6 +102,7 @@ impl ScanOptions {
     pub const fn new() -> Self {
         Self {
             unnest_max_rows: Scan::DEFAULT_UNNEST_MAX_ROWS,
+            target_output_batch_rows: None,
             expected_workers: 1,
             row_idx_offset: 0,
             late_mat_gate: LateMatCostGate::new(),
@@ -113,6 +118,20 @@ impl ScanOptions {
     #[must_use]
     pub const fn with_unnest_max_rows(mut self, max_rows: usize) -> Self {
         self.unnest_max_rows = if max_rows == 0 { 1 } else { max_rows };
+        self
+    }
+
+    /// Sets the target maximum row count per emitted output batch (`>= 1` when `Some`).
+    ///
+    /// Larger decoded morsels are sliced zero-copy and shared with peer workers
+    /// through the scan frontier so host pipelines stay balanced independently of
+    /// physical file chunk boundaries.
+    #[must_use]
+    pub const fn with_target_output_batch_rows(mut self, max_rows: Option<usize>) -> Self {
+        self.target_output_batch_rows = match max_rows {
+            Some(0) => Some(1),
+            other => other,
+        };
         self
     }
 

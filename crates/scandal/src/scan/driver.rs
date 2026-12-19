@@ -217,6 +217,10 @@ impl fmt::Debug for Scan {
             )
             .field("row_idx_offset", &self.shared_scan.options.row_idx_offset)
             .field("unnest_max_rows", &self.shared_scan.options.unnest_max_rows)
+            .field(
+                "target_output_batch_rows",
+                &self.shared_scan.options.target_output_batch_rows,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -296,6 +300,15 @@ impl Scan {
     #[must_use]
     pub fn unnest_max_rows(&self) -> usize {
         self.shared_scan.options.unnest_max_rows.max(1)
+    }
+
+    /// Returns the configured target maximum row count per emitted output batch, if any.
+    #[must_use]
+    pub fn target_output_batch_rows(&self) -> Option<usize> {
+        self.shared_scan
+            .options
+            .target_output_batch_rows
+            .map(|rows| rows.max(1))
     }
 
     /// Returns the expected concurrent worker count for this scan.
