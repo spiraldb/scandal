@@ -405,15 +405,28 @@ async fn run(args: CliArgs) -> BenchResult {
     {
         let vf = vx_session.open_options().open_path(first_vx).await?;
         let root = vf.footer().layout();
-        println!("=== Layout of {} ({} rows) ===", first_vx.display(), root.row_count());
-        let target_cols = ["SearchPhrase", "URL", "Title", "MobilePhoneModel", "EventDate"];
+        println!(
+            "=== Layout of {} ({} rows) ===",
+            first_vx.display(),
+            root.row_count()
+        );
+        let target_cols = [
+            "SearchPhrase",
+            "URL",
+            "Title",
+            "MobilePhoneModel",
+            "EventDate",
+        ];
         let children = root.children()?;
         if let Some(fields) = root.dtype().as_struct_fields_opt() {
             for col_name in target_cols {
                 if let Some(fi) = fields.find(col_name)
                     && let Some(child) = children.get(fi)
                 {
-                    println!("--- Column {col_name} (field {fi}, dtype={}) ---", child.dtype());
+                    println!(
+                        "--- Column {col_name} (field {fi}, dtype={}) ---",
+                        child.dtype()
+                    );
                     println!("{}", child.display_tree());
                 }
             }

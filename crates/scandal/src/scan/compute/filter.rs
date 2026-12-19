@@ -310,9 +310,7 @@ pub(crate) fn eval_conjunct_mask(
                 if val_mask.all_false() {
                     return Ok(Mask::new_false(len));
                 }
-                if val_mask.all_true()
-                    && (!codes_nullable || codes.all_valid(exec_ctx)?)
-                {
+                if val_mask.all_true() && (!codes_nullable || codes.all_valid(exec_ctx)?) {
                     return Ok(Mask::new_true(len));
                 }
                 return crate::kernel::eval_codes_mask(&codes, &val_mask, exec_ctx);
@@ -657,7 +655,13 @@ mod tests {
         // Non-ordered predicate unwraps to the raw uncanonical source without materializing `Shared`.
         let untouched = values_for_expr(&shared, &ne);
         assert_eq!(untouched.addr(), raw.addr());
-        assert!(shared.as_opt::<Shared>().unwrap().cached_canonical().is_none());
+        assert!(
+            shared
+                .as_opt::<Shared>()
+                .unwrap()
+                .cached_canonical()
+                .is_none()
+        );
 
         // Ordered predicate keeps the `Shared` wrapper so execution memoizes canonicalization once.
         let ordered = values_for_expr(&shared, &lt_a);

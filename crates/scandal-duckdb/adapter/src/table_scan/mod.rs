@@ -31,10 +31,10 @@ use ::vortex::error::VortexResult;
 use ::vortex::error::vortex_bail;
 use ::vortex::error::vortex_err;
 
+use crate::ObjectReader;
 use crate::duckdb::duckdb_vector_size;
 use crate::scan_request::FileRows;
 use ::vortex::scan::selection::Selection;
-use crate::ObjectReader;
 use scandal::format::ExpansionRequest;
 use scandal::operator::scan::Scan;
 use scandal::operator::scan::ScanOrder;
@@ -274,18 +274,16 @@ pub(crate) fn table_scan_init_global(
     let rows_per_thread = (BASE_ROWS_PER_THREAD / projected_cols).max(MIN_ROWS_PER_THREAD);
     // A complete resident answer has one partial to publish. Leave the
     // actual reduction to Scan, including any fallback to physical work.
-    let metadata_only = base.emit().is_scalar_aggregate()
-        && global.filter.filter.is_none()
-        && {
-            let expanded = base.for_expansion(&table.bind.session);
-            match table.snapshot() {
-                Some(node) => expanded.can_answer_from_metadata(node),
-                None => match &plan.root {
-                    Root::Snapshot(root) => all_answer_from_metadata(root, &expanded),
-                    Root::Execution { .. } => false,
-                },
-            }
-        };
+    let metadata_only = base.emit().is_scalar_aggregate() && global.filter.filter.is_none() && {
+        let expanded = base.for_expansion(&table.bind.session);
+        match table.snapshot() {
+            Some(node) => expanded.can_answer_from_metadata(node),
+            None => match &plan.root {
+                Root::Snapshot(root) => all_answer_from_metadata(root, &expanded),
+                Root::Execution { .. } => false,
+            },
+        }
+    };
     // DuckDB executes `SELECT COUNT(*) FROM t` as a zero-column projection rather
     // than a pushed aggregate. When every file is resident with an exact row count
     // and no filter or row restriction applies, emit empty chunks directly from the
@@ -543,7 +541,11 @@ pub(crate) fn table_scan_scan(
         } else {
             array
         };
-        local.exporter = Some(ArrayExporter::try_new_from_array(array, &global.cache, ctx)?);
+        local.exporter = Some(ArrayExporter::try_new_from_array(
+            array,
+            &global.cache,
+            ctx,
+        )?);
     }
 
     let exporter = local.exporter.as_mut().vortex_expect("no exporter");
@@ -619,9 +621,8 @@ fn narrow_dec39_to_dec38(mut array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexR
                             out.push(0i128);
                             continue;
                         }
-                        let v = <i128 as ::vortex::dtype::BigCast>::from(raw).ok_or_else(|| {
-                            vortex_err!("wide integer sum exceeds i128 range")
-                        })?;
+                        let v = <i128 as ::vortex::dtype::BigCast>::from(raw)
+                            .ok_or_else(|| vortex_err!("wide integer sum exceeds i128 range"))?;
                         if !(-DEC38_MAX..=DEC38_MAX).contains(&v) {
                             vortex_bail!(
                                 "wide integer sum {v} exceeds DuckDB DECIMAL(38, 0) range"
@@ -691,7 +692,10 @@ mod tests {
         let parts = struct_arr.into_data_parts();
 
         let field = &parts.fields[0];
-        assert_eq!(field.dtype().as_decimal_opt(), Some(&DecimalDType::new(38, 0)));
+        assert_eq!(
+            field.dtype().as_decimal_opt(),
+            Some(&DecimalDType::new(38, 0))
+        );
         let dec = field.clone().execute::<DecimalArray>(&mut ctx)?;
         let dec_parts = dec.into_data_parts();
         let mask = dec_parts.validity.execute_mask(3, &mut ctx)?;

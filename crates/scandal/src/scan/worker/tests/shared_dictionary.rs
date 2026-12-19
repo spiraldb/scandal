@@ -125,14 +125,22 @@ fn static_and_dynamic_dict_conjuncts_push_down_and_follow_dyn_gen() -> VortexRes
         row_count: 6,
         fields: Arc::new(VecFieldSource {
             dtype: dtype.clone(),
-            cols: vec![Arc::new(Plan::dict(codes_0, Arc::clone(&values), ShareId(9)))],
+            cols: vec![Arc::new(Plan::dict(
+                codes_0,
+                Arc::clone(&values),
+                ShareId(9),
+            ))],
         }),
     });
     let part_1 = Arc::new(Plan::Struct {
         row_count: 6,
         fields: Arc::new(VecFieldSource {
             dtype: dtype.clone(),
-            cols: vec![Arc::new(Plan::dict(codes_1, Arc::clone(&values), ShareId(9)))],
+            cols: vec![Arc::new(Plan::dict(
+                codes_1,
+                Arc::clone(&values),
+                ShareId(9),
+            ))],
         }),
     });
 

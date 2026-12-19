@@ -1071,9 +1071,8 @@ mod tests {
                     )
                     .into_array();
                     let plan = Arc::new(Plan::Empty { dtype: DType::Null });
-                    let _ = slots.get_or_insert_with(share_id, &values, |v| {
-                        VortexResult::Ok(v.clone())
-                    });
+                    let _ = slots
+                        .get_or_insert_with(share_id, &values, |v| VortexResult::Ok(v.clone()));
                     let _ = slots
                         .get_or_decode_values(share_id, &plan, || VortexResult::Ok(values.clone()));
                     let bytes = slots.retained_bytes();
@@ -1140,7 +1139,13 @@ mod tests {
         // Execute `Shared` so it materializes the much larger canonical array inside its OnceLock.
         let mut ctx = ExecutionCtx::new(VortexSession::empty());
         let _ = decoded.clone().execute::<Canonical>(&mut ctx)?;
-        assert!(decoded.as_opt::<Shared>().unwrap().cached_canonical().is_some());
+        assert!(
+            decoded
+                .as_opt::<Shared>()
+                .unwrap()
+                .cached_canonical()
+                .is_some()
+        );
 
         // Subsequent cache hit must observe the larger retained bytes and evict because it now
         // exceeds `budget`.

@@ -11,12 +11,12 @@ use predicates::OpenPredicates;
 #[cfg(test)]
 mod tests;
 
+use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 use std::any::{Any, TypeId};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use parking_lot::Mutex;
-use rustc_hash::FxHashMap;
 use vortex_session::VortexSession;
 
 use vortex_array::dtype::DType;

@@ -133,8 +133,13 @@ fn single_file_scales_workers_while_multi_file_preserves_natural_chunks() {
         "single-file table with 8 workers should split for parallelism, got {}",
         single_file.len()
     );
-    let multi_file =
-        two_chunks().windows(1_000_000, Expansion::default(), None, None, 8usize.div_ceil(100));
+    let multi_file = two_chunks().windows(
+        1_000_000,
+        Expansion::default(),
+        None,
+        None,
+        8usize.div_ceil(100),
+    );
     assert_eq!(multi_file, vec![0..500_000, 500_000..1_000_000]);
 }
 

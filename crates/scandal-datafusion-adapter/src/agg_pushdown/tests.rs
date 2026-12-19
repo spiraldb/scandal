@@ -5,8 +5,6 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use arrow_schema::{DataType, SchemaRef};
-use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, lit};
-use datafusion::physical_plan::filter_pushdown::{ChildPushdownResult, FilterPushdownPhase};
 use datafusion::catalog::TableProvider;
 use datafusion::common::config::ConfigOptions;
 use datafusion::functions_aggregate::count::count_udaf;
@@ -15,11 +13,13 @@ use datafusion::functions_aggregate::sum::sum_udaf;
 use datafusion::logical_expr::{Volatility, create_udaf};
 use datafusion::physical_expr::aggregate::{AggregateExprBuilder, AggregateFunctionExpr};
 use datafusion::physical_expr::expressions::col;
+use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, lit};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::collect;
+use datafusion::physical_plan::filter_pushdown::{ChildPushdownResult, FilterPushdownPhase};
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use object_store::ObjectStoreExt;
@@ -299,8 +299,7 @@ async fn same_named_udaf_keeps_its_own_accumulator() -> TestResult<()> {
 }
 
 #[tokio::test]
-async fn self_originated_agg_dynamic_filter_is_stripped_while_external_is_kept() -> TestResult<()>
-{
+async fn self_originated_agg_dynamic_filter_is_stripped_while_external_is_kept() -> TestResult<()> {
     let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
     let input = scan(&ctx, false).await?;
     let schema = input.schema();
@@ -386,12 +385,7 @@ async fn self_originated_agg_dynamic_filter_is_stripped_while_external_is_kept()
         )?
         .updated_node
         .unwrap_or_else(|| Arc::clone(&input));
-    let partial_with_ext = aggregate(
-        scandal_with_ext,
-        &schema,
-        AggregateMode::Partial,
-        aggs,
-    )?;
+    let partial_with_ext = aggregate(scandal_with_ext, &schema, AggregateMode::Partial, aggs)?;
     let optimized_ext = rule.optimize(partial_with_ext, &config)?;
     assert!(
         optimized_ext.is::<AggregateExec>(),

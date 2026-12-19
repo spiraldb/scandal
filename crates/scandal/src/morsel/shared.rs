@@ -105,9 +105,11 @@ pub trait SharedArrayExt<'a>: TypedArrayRef<Shared> + SharedArraySlotsExt<'a> {
         &self,
         f: impl FnOnce(&ArrayRef) -> VortexResult<Canonical>,
     ) -> VortexResult<ArrayRef> {
-        let result = self
-            .cached
-            .get_or_init(|| f(self.source()).map(IntoArray::into_array).map_err(Arc::new));
+        let result = self.cached.get_or_init(|| {
+            f(self.source())
+                .map(IntoArray::into_array)
+                .map_err(Arc::new)
+        });
         result.clone().map_err(Into::into)
     }
 }
@@ -336,8 +338,7 @@ mod tests {
         );
 
         // Dense take (>= source.len()) SHOULD materialize and cache canonical values.
-        let dense_codes =
-            PrimitiveArray::from_iter((0..1_000u32).map(|i| i % 1_000)).into_array();
+        let dense_codes = PrimitiveArray::from_iter((0..1_000u32).map(|i| i % 1_000)).into_array();
         let dense = DictArray::try_new(dense_codes, shared.clone())?.into_array();
         let dense_result = dense.execute::<Canonical>(&mut ctx)?.into_primitive();
         assert_eq!(dense_result.len(), 1_000);

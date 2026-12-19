@@ -390,8 +390,8 @@ mod tests {
     }
 
     #[test]
-    fn eval_expr_preserving_dict_byte_length_does_not_canonicalize_shared_values() -> VortexResult<()>
-    {
+    fn eval_expr_preserving_dict_byte_length_does_not_canonicalize_shared_values()
+    -> VortexResult<()> {
         use crate::morsel::SharedArrayExt;
         use vortex_array::arrays::ConstantArray;
         use vortex_array::dtype::Nullability;
@@ -519,7 +519,10 @@ mod tests {
             let keys = PrimitiveArray::from_iter([0u32, 1, 2]).into_array();
             let reqs = [
                 AggRequest::expr(cast_expr.clone(), SumV2.bind(skip)),
-                AggRequest::expr(cast_expr.clone(), Mean::combined().bind(PairOptions(skip, skip))),
+                AggRequest::expr(
+                    cast_expr.clone(),
+                    Mean::combined().bind(PairOptions(skip, skip)),
+                ),
             ];
             let actual = slots
                 .aggregate(&batch, vec![keys], &reqs, &mut ctx)?
@@ -532,9 +535,7 @@ mod tests {
                 let expected = aggregate_lists(req, groups.clone(), &mut ctx)?;
                 for g in 0..3 {
                     assert_eq!(
-                        actual
-                            .unmasked_field(i + 1)
-                            .execute_scalar(g, &mut ctx)?,
+                        actual.unmasked_field(i + 1).execute_scalar(g, &mut ctx)?,
                         expected.execute_scalar(g, &mut ctx)?,
                         "nullable_codes={nullable_codes}, agg={i}, group={g}"
                     );
@@ -586,7 +587,8 @@ mod tests {
                 PrimitiveArray::from_iter((0..16i16).map(|i| i % 4)).into_array()
             };
 
-            let dict_i64 = DictArray::try_new(codes_nullable.clone(), vals_i64.clone())?.into_array();
+            let dict_i64 =
+                DictArray::try_new(codes_nullable.clone(), vals_i64.clone())?.into_array();
             let dict_f64 = DictArray::try_new(codes_nn, vals_f64.clone())?.into_array();
             let dict_url = DictArray::try_new(codes_nullable, unique_urls.clone())?.into_array();
 
@@ -613,7 +615,10 @@ mod tests {
             let reqs = [
                 AggRequest::expr(vi_expr.clone(), SumV2.bind(skip)),
                 AggRequest::expr(vf_expr.clone(), SumV2.bind(skip)),
-                AggRequest::expr(vf_expr.clone(), Mean::combined().bind(PairOptions(skip, skip))),
+                AggRequest::expr(
+                    vf_expr.clone(),
+                    Mean::combined().bind(PairOptions(skip, skip)),
+                ),
                 AggRequest::expr(cast_expr.clone(), SumV2.bind(skip)),
             ];
             let actual = slots
@@ -627,9 +632,7 @@ mod tests {
                 let expected = aggregate_lists(req, groups, &mut ctx)?;
                 for g in 0..3 {
                     assert_eq!(
-                        actual
-                            .unmasked_field(i + 1)
-                            .execute_scalar(g, &mut ctx)?,
+                        actual.unmasked_field(i + 1).execute_scalar(g, &mut ctx)?,
                         expected.execute_scalar(g, &mut ctx)?,
                         "use_i32={use_i32}, agg={i}, group={g}"
                     );
@@ -655,9 +658,7 @@ mod tests {
                 aggregate_lists(&sum_req, expected_groups.into_array(), &mut ctx)?;
             for row in 0..16 {
                 assert_eq!(
-                    singleton
-                        .unmasked_field(1)
-                        .execute_scalar(row, &mut ctx)?,
+                    singleton.unmasked_field(1).execute_scalar(row, &mut ctx)?,
                     expected_partials.execute_scalar(row, &mut ctx)?,
                     "singleton_groups mismatch use_i32={use_i32}, row={row}"
                 );

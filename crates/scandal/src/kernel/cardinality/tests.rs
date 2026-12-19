@@ -304,15 +304,17 @@ fn disjoint_files_require_complete_coverage_for_each_fact() {
 
 #[test]
 fn timestamp_coordinates_require_matching_unit_and_timezone() {
-    let us_naive = DType::Extension(
-        Timestamp::new(TimeUnit::Microseconds, Nullability::Nullable).erased(),
-    );
-    let ms_naive = DType::Extension(
-        Timestamp::new(TimeUnit::Milliseconds, Nullability::Nullable).erased(),
-    );
+    let us_naive =
+        DType::Extension(Timestamp::new(TimeUnit::Microseconds, Nullability::Nullable).erased());
+    let ms_naive =
+        DType::Extension(Timestamp::new(TimeUnit::Milliseconds, Nullability::Nullable).erased());
     let us_utc = DType::Extension(
-        Timestamp::new_with_tz(TimeUnit::Microseconds, Some("UTC".into()), Nullability::Nullable)
-            .erased(),
+        Timestamp::new_with_tz(
+            TimeUnit::Microseconds,
+            Some("UTC".into()),
+            Nullability::Nullable,
+        )
+        .erased(),
     );
     assert!(ColumnFacts::supports(&us_naive));
     assert!(ColumnFacts::supports(&ms_naive));

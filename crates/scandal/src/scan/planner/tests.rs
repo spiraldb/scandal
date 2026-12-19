@@ -376,12 +376,8 @@ fn advisory_dynamic_all_at_gen_does_not_expire_on_dyn_gen_bump() {
     .bind(&dtype)
     .unwrap();
     let session = EvidenceEvaluator::default_session();
-    let request = ScanRequest::new_with_advisory_filter(
-        None,
-        Some(pred),
-        Emit::project_all(&dtype),
-        session,
-    );
+    let request =
+        ScanRequest::new_with_advisory_filter(None, Some(pred), Emit::project_all(&dtype), session);
     let mut ctx = ExecutionCtx::new(session.clone());
     let planner = Planner::new(Arc::new(request.for_execution(session)), session, &mut ctx);
     assert!(planner.request.program().conjuncts[0].is_advisory());

@@ -2023,8 +2023,7 @@ fn multi_file_octet_length_pushes_byte_length() -> VortexResult<()> {
         "CREATE VIEW hits AS SELECT * FROM scandal_vortex('{}/part_*.vortex')",
         dir.path().display()
     ))?;
-    let sql =
-        "SELECT cid, AVG(strlen(url)) AS l, COUNT(*) AS c FROM hits WHERE url <> '' GROUP BY cid ORDER BY cid";
+    let sql = "SELECT cid, AVG(strlen(url)) AS l, COUNT(*) AS c FROM hits WHERE url <> '' GROUP BY cid ORDER BY cid";
     let explain = format!("{:?}", rows(&conn, &format!("EXPLAIN {sql}"))?);
     assert!(
         explain.contains("byte_length"),
@@ -2105,10 +2104,16 @@ fn grouped_and_distinct_aggregate_pushdown_matches_native() -> VortexResult<()> 
     std::fs::create_dir(&edge_dir).map_err(|e| vortex_err!("mkdir: {e}"))?;
     conn.query("CREATE TABLE all_null AS SELECT i::INTEGER AS g, NULL::INTEGER AS v, NULL::VARCHAR AS s FROM range(0, 50) t(i)")?;
     let all_null_vx = edge_dir.join("all_null.vortex");
-    conn.query(&format!("COPY all_null TO '{}' (FORMAT vortex)", all_null_vx.display()))?;
+    conn.query(&format!(
+        "COPY all_null TO '{}' (FORMAT vortex)",
+        all_null_vx.display()
+    ))?;
     conn.query("CREATE TABLE empty_t (g INTEGER, v INTEGER, s VARCHAR)")?;
     let empty_vx = edge_dir.join("empty.vortex");
-    conn.query(&format!("COPY empty_t TO '{}' (FORMAT vortex)", empty_vx.display()))?;
+    conn.query(&format!(
+        "COPY empty_t TO '{}' (FORMAT vortex)",
+        empty_vx.display()
+    ))?;
 
     let queries = [
         // Ungrouped COUNT(DISTINCT ...) (ClickBench Q4 / Q5 shape)
@@ -2142,10 +2147,21 @@ fn grouped_and_distinct_aggregate_pushdown_matches_native() -> VortexResult<()> 
     for (q, expect_pushed, expect_measures) in [
         ("SELECT COUNT(DISTINCT s) FROM {t}", true, false),
         ("SELECT DISTINCT cat FROM {t}", true, false),
-        ("SELECT cat, COUNT(*), SUM(cat), AVG(val), MIN(cat), MAX(cat) FROM {t} GROUP BY cat", true, true),
-        ("SELECT cat, COUNT(DISTINCT s) FROM {t} GROUP BY cat", false, false),
+        (
+            "SELECT cat, COUNT(*), SUM(cat), AVG(val), MIN(cat), MAX(cat) FROM {t} GROUP BY cat",
+            true,
+            true,
+        ),
+        (
+            "SELECT cat, COUNT(DISTINCT s) FROM {t} GROUP BY cat",
+            false,
+            false,
+        ),
     ] {
-        let explain = format!("{:?}", rows(&conn, &format!("EXPLAIN {}", q.replace("{t}", &vx)))?);
+        let explain = format!(
+            "{:?}",
+            rows(&conn, &format!("EXPLAIN {}", q.replace("{t}", &vx)))?
+        );
         assert_eq!(
             explain.contains("Grouped Keys"),
             expect_pushed,
@@ -2214,10 +2230,16 @@ fn grouped_avg_bigint_and_q27_shape_matches_native() -> VortexResult<()> {
          FROM range(0, 5000) t(i)",
     )?;
     let q27_vx = dir.path().join("q27.vortex");
-    conn.query(&format!("COPY q27_data TO '{}' (FORMAT vortex)", q27_vx.display()))?;
+    conn.query(&format!(
+        "COPY q27_data TO '{}' (FORMAT vortex)",
+        q27_vx.display()
+    ))?;
     let empty_vx = dir.path().join("q27_empty.vortex");
     conn.query("CREATE TABLE q27_empty (counter_id INTEGER, url VARCHAR, big_v BIGINT)")?;
-    conn.query(&format!("COPY q27_empty TO '{}' (FORMAT vortex)", empty_vx.display()))?;
+    conn.query(&format!(
+        "COPY q27_empty TO '{}' (FORMAT vortex)",
+        empty_vx.display()
+    ))?;
 
     let q27 = "SELECT counter_id, AVG(STRLEN(url)) AS l, COUNT(*) AS c \
                FROM {t} WHERE url <> '' GROUP BY counter_id HAVING COUNT(*) > 50 \
@@ -2240,7 +2262,10 @@ fn grouped_avg_bigint_and_q27_shape_matches_native() -> VortexResult<()> {
 
     let src = format!("scandal_vortex('{}')", q27_vx.display());
     for q in [q27, q_big] {
-        let explain = format!("{:?}", rows(&conn, &format!("EXPLAIN {}", q.replace("{t}", &src)))?);
+        let explain = format!(
+            "{:?}",
+            rows(&conn, &format!("EXPLAIN {}", q.replace("{t}", &src)))?
+        );
         assert!(
             explain.contains("Grouped Keys") && explain.contains("Grouped Measures"),
             "expected Grouped Keys + Grouped Measures pushdown in EXPLAIN for `{q}`:\n{explain}"

@@ -5,12 +5,12 @@
 //! binds and multi-file scans on the same connection when the object's
 //! validator matches, while never letting PREPARE freeze an unversioned path.
 
-use vortex_utils::aliases::hash_map::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
+use vortex_utils::aliases::hash_map::HashMap;
 
 use parking_lot::Mutex;
 use scandal::ScanSessionExt;
