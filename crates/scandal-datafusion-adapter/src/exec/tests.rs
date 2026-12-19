@@ -345,8 +345,8 @@ async fn lazy_reductions_keep_dynamic_and_static_filters_in_partial_zones()
 
     let grouped = ScandalGroupByExec::new(
         source,
-        get_item("id", root()),
-        Some(FieldOrdinal(0)),
+        vec![get_item("id", root())],
+        vec![Some(FieldOrdinal(0))],
         Arc::from([FieldOrdinal(0)]),
         vec![ScandalAggExpr::CountStar],
         Arc::new(Schema::new(vec![

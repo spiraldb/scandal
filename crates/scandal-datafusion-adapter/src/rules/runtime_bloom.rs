@@ -161,6 +161,9 @@ fn is_bloom_eligible_arrow_type(dt: &DataType) -> bool {
             | DataType::UInt64
             | DataType::Float32
             | DataType::Float64
+            | DataType::Date32
+            | DataType::Date64
+            | DataType::Timestamp(_, _)
             | DataType::Utf8
             | DataType::LargeUtf8
             | DataType::Utf8View

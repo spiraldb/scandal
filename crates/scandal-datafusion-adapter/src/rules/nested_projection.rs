@@ -20,11 +20,12 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion_functions::core::getfield::GetFieldFunc;
 use rustc_hash::FxHashMap;
 use scandal::plan::{FieldMask, FieldPath};
 
-use crate::exec::{ScandalExec, ScandalProjectExec};
 use super::downcast_plan;
+use crate::exec::{ScandalExec, ScandalProjectExec};
 
 /// Narrows nested `Struct` [`FieldMask`]s on [`ScandalExec`] beneath `ProjectionExec` when SQL
 /// projects struct sub-fields via `get_field(col, 'sub')` / `col['sub']['leaf']`, avoiding all
@@ -375,7 +376,7 @@ fn try_resolve_get_field_chain<'a>(
         return Some((idx, Vec::new(), field.data_type()));
     }
     let sfe = any_expr.downcast_ref::<ScalarFunctionExpr>()?;
-    if !sfe.fun().name().eq_ignore_ascii_case("get_field") || sfe.args().len() < 2 {
+    if !sfe.fun().inner().is::<GetFieldFunc>() || sfe.args().len() < 2 {
         return None;
     }
     let (slot_idx, mut path, mut cur_dt) =

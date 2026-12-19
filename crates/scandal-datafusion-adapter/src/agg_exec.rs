@@ -323,30 +323,31 @@ fn bind_sum_fn(data_type: &DataType) -> DFResult<AggregateFnRef> {
 }
 
 impl ScandalExec {
-    /// The same partial-state and merge contract applies with or without a group key.
+    /// The same partial-state and merge contract applies with or without group keys.
     pub(crate) fn compile_aggregates(
         &self,
         dtype: &DType,
         preds: &[PushedPredicate],
         aggs: &[ScandalAggExpr],
-        key: Option<&Expression>,
+        keys: &[Expression],
     ) -> DFResult<ScanRequest> {
         let filter = PushedPredicate::bind_conjunction(preds, dtype).map_err(vortex_to_df_err)?;
         let mut requests = Vec::with_capacity(aggs.len() * 2);
         for agg in aggs {
             agg.push_agg_requests(dtype, &mut requests)?;
         }
-        let emit = match key {
-            Some(key) => Emit::grouped_aggregate(
-                vec![
+        let emit = if keys.is_empty() {
+            Emit::scalar_aggregate(requests)
+        } else {
+            let bound_keys = keys
+                .iter()
+                .map(|key| {
                     key.bind(dtype)
                         .and_then(|b| b.optimize_recursive())
-                        .map_err(vortex_to_df_err)?,
-                ],
-                requests,
-            )
-            .map_err(vortex_to_df_err)?,
-            None => Emit::scalar_aggregate(requests),
+                        .map_err(vortex_to_df_err)
+                })
+                .collect::<DFResult<Vec<_>>>()?;
+            Emit::grouped_aggregate(bound_keys, requests).map_err(vortex_to_df_err)?
         };
         // Set union is exact. DataFusion also permits floating reductions to
         // round differently across batch boundaries and parallel partitions.
@@ -606,7 +607,7 @@ impl ScandalAggExec {
             &[],
             output_partitions,
             &OpenTimeDynamicPruning::default(),
-            |dtype, preds| source.compile_aggregates(dtype, preds, &aggs, None),
+            |dtype, preds| source.compile_aggregates(dtype, preds, &aggs, &[]),
         )?;
 
         let builder = opened.builder;

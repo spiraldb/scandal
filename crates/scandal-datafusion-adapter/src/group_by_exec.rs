@@ -33,15 +33,15 @@ use crate::expr::OpenTimeDynamicPruning;
 /// (`Emit::grouped_aggregate`) across all DataFusion output partitions over [`ScandalExec`].
 ///
 /// Exploits:
-/// 1. 0-I/O constant-zone statistics folding,
+/// 1. 0-I/O constant-zone statistics folding (single-key fixed-width scans),
 /// 2. 0-codes `Plan::Dict` `DISTINCT` (`all_values_referenced`) across Vortex & Parquet dictionary columns,
 /// 3. Zero-hash code-indexed `DictArray` accumulation across Vortex & Parquet dictionary columns,
-/// 4. Low-cardinality primitive partial aggregation and exact streaming-partial fallback.
+/// 4. Low-cardinality primitive / packed multi-key integer partial aggregation and exact streaming-partial fallback.
 #[derive(Debug)]
 pub struct ScandalGroupByExec {
     source: Arc<ScandalExec>,
-    key_expr: Expression,
-    key_col: Option<FieldOrdinal>,
+    key_exprs: Arc<[Expression]>,
+    key_cols: Arc<[Option<FieldOrdinal>]>,
     key_referenced_cols: Arc<[FieldOrdinal]>,
     aggs: Arc<[ScandalAggExpr]>,
     output_schema: SchemaRef,
@@ -52,24 +52,28 @@ pub struct ScandalGroupByExec {
 }
 
 impl ScandalGroupByExec {
-    /// Constructs a new [`ScandalGroupByExec`] over `source`.
+    /// Constructs a new [`ScandalGroupByExec`] over `source` with one or more grouping keys.
     #[must_use]
     pub fn new(
         source: Arc<ScandalExec>,
-        key_expr: Expression,
-        key_col: Option<FieldOrdinal>,
+        key_exprs: Vec<Expression>,
+        key_cols: Vec<Option<FieldOrdinal>>,
         key_referenced_cols: Arc<[FieldOrdinal]>,
         aggs: Vec<ScandalAggExpr>,
         output_schema: SchemaRef,
         output_partitions: usize,
     ) -> Self {
+        assert!(
+            !key_exprs.is_empty(),
+            "ScandalGroupByExec requires at least one key"
+        );
         let partitions = output_partitions.max(1);
         let cache = Arc::new(build_plan_properties(&output_schema, partitions));
         let metrics = ExecutionPlanMetricsSet::new();
         Self {
             source,
-            key_expr,
-            key_col,
+            key_exprs: key_exprs.into(),
+            key_cols: key_cols.into(),
             key_referenced_cols,
             aggs: aggs.into(),
             output_schema,
@@ -86,10 +90,16 @@ impl ScandalGroupByExec {
         &self.source
     }
 
-    /// Group-by key expression in `table_schema` coordinates.
+    /// Primary group-by key expression in `table_schema` coordinates.
     #[must_use]
-    pub const fn key_expr(&self) -> &Expression {
-        &self.key_expr
+    pub fn key_expr(&self) -> &Expression {
+        &self.key_exprs[0]
+    }
+
+    /// All group-by key expressions in `table_schema` coordinates.
+    #[must_use]
+    pub fn key_exprs(&self) -> &[Expression] {
+        &self.key_exprs
     }
 
     /// Lowered partial aggregate expressions (empty for `DISTINCT`).
@@ -107,8 +117,8 @@ impl ScandalGroupByExec {
     fn fresh_clone(&self) -> Self {
         Self::new(
             self.source.reset_scan(),
-            self.key_expr.clone(),
-            self.key_col,
+            self.key_exprs.to_vec(),
+            self.key_cols.to_vec(),
             Arc::clone(&self.key_referenced_cols),
             self.aggs.to_vec(),
             Arc::clone(&self.output_schema),
@@ -118,17 +128,17 @@ impl ScandalGroupByExec {
 
     async fn init_shared_state(&self, task: &TaskContext) -> DFResult<SharedScanState> {
         let prefer_zone_stats = self.aggs.iter().all(ScandalAggExpr::prefers_zone_stats);
-        let key_is_fixed_width = self
-            .key_col
-            .and_then(|col| {
-                self.source
-                    .table()
-                    .plan()
-                    .dtype()
-                    .as_struct_fields_opt()
-                    .and_then(|sf| sf.field_by_index(col.0))
-            })
-            .is_some_and(|dt| !matches!(dt, DType::Utf8(_) | DType::Binary(_)));
+        let key_is_fixed_width = self.key_cols.len() == 1
+            && self.key_cols[0]
+                .and_then(|col| {
+                    self.source
+                        .table()
+                        .plan()
+                        .dtype()
+                        .as_struct_fields_opt()
+                        .and_then(|sf| sf.field_by_index(col.0))
+                })
+                .is_some_and(|dt| !matches!(dt, DType::Utf8(_) | DType::Binary(_)));
         let mut zone_cols = Vec::new();
         if key_is_fixed_width && prefer_zone_stats && self.source.pushed_predicates().is_empty() {
             zone_cols.extend_from_slice(&self.key_referenced_cols);
@@ -139,7 +149,10 @@ impl ScandalGroupByExec {
             zone_cols.dedup();
         }
 
-        let extra_dict_cols: Vec<FieldOrdinal> = self.key_col.into_iter().collect();
+        let mut extra_dict_cols: Vec<FieldOrdinal> =
+            self.key_cols.iter().copied().flatten().collect();
+        extra_dict_cols.sort_unstable();
+        extra_dict_cols.dedup();
 
         let opened = self.source.open_plan_for_custom_request(
             task,
@@ -149,7 +162,7 @@ impl ScandalGroupByExec {
             &OpenTimeDynamicPruning::default(),
             |dtype, preds| {
                 self.source
-                    .compile_aggregates(dtype, preds, &self.aggs, Some(&self.key_expr))
+                    .compile_aggregates(dtype, preds, &self.aggs, &self.key_exprs)
             },
         )?;
 
@@ -160,8 +173,8 @@ impl ScandalGroupByExec {
     fn clone_for_stream(&self) -> Self {
         Self {
             source: Arc::clone(&self.source),
-            key_expr: self.key_expr.clone(),
-            key_col: self.key_col,
+            key_exprs: Arc::clone(&self.key_exprs),
+            key_cols: Arc::clone(&self.key_cols),
             key_referenced_cols: Arc::clone(&self.key_referenced_cols),
             aggs: Arc::clone(&self.aggs),
             output_schema: Arc::clone(&self.output_schema),
@@ -177,9 +190,24 @@ impl DisplayAs for ScandalGroupByExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "ScandalGroupByExec: format={}, key={}, aggs={}, partitions={}",
-            self.source.format_names(),
-            self.key_expr,
+            "ScandalGroupByExec: format={}, ",
+            self.source.format_names()
+        )?;
+        if self.key_exprs.len() == 1 {
+            write!(f, "key={}", self.key_exprs[0])?;
+        } else {
+            write!(f, "keys=[")?;
+            for (i, expr) in self.key_exprs.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ", ")?;
+                }
+                write!(f, "{expr}")?;
+            }
+            write!(f, "]")?;
+        }
+        write!(
+            f,
+            ", aggs={}, partitions={}",
             self.aggs.len(),
             self.output_partitions,
         )?;
@@ -259,6 +287,7 @@ impl ExecutionPlan for ScandalGroupByExec {
     ) -> DFResult<SendableRecordBatchStream> {
         let schema = Arc::clone(&self.output_schema);
         let aggs = Arc::clone(&self.aggs);
+        let num_keys = self.key_exprs.len();
         self.streams.execute(
             partition,
             self.output_partitions,
@@ -268,7 +297,9 @@ impl ExecutionPlan for ScandalGroupByExec {
                 let exec = self.clone_for_stream();
                 async move { exec.init_shared_state(&context).await }
             },
-            move |batch: RecordBatch| convert_raw_group_by_record_batch(&batch, &aggs, &schema),
+            move |batch: RecordBatch| {
+                convert_raw_group_by_record_batch(&batch, num_keys, &aggs, &schema)
+            },
         )
     }
 }

@@ -24,7 +24,9 @@ use datafusion_physical_expr_common::physical_expr::is_volatile;
 use scandal::plan::{Field as VxField, FieldName, FieldPath, UnnestNullHandling};
 use vortex_expr::Expression;
 
-use self::context::{PreUnnestContext, extract_pre_unnest_context, partition_outer_filter_conjuncts};
+use self::context::{
+    PreUnnestContext, extract_pre_unnest_context, partition_outer_filter_conjuncts,
+};
 use self::expr::{
     build_virtual_list_ref_expr, classify_virtual_expr_refs, expr_disjoint_from_list_path,
     extract_struct_field_chain, is_identity_projection, is_supported_arrow_list_type,
