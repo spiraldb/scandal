@@ -145,7 +145,11 @@ impl PlainDecoder {
             }
             PhysicalType::INT32 => {
                 let raw = decode_fixed_or_parquet::<Int32Type, i32, 4>(
-                    encoding, phys, values, n, i32::from_le_bytes,
+                    encoding,
+                    phys,
+                    values,
+                    n,
+                    i32::from_le_bytes,
                 )?;
                 match dtype {
                     DType::Decimal(d, _) => {
@@ -157,7 +161,11 @@ impl PlainDecoder {
             }
             PhysicalType::INT64 => {
                 let raw = decode_fixed_or_parquet::<Int64Type, i64, 8>(
-                    encoding, phys, values, n, i64::from_le_bytes,
+                    encoding,
+                    phys,
+                    values,
+                    n,
+                    i64::from_le_bytes,
                 )?;
                 match dtype {
                     DType::Decimal(d, _) => {
@@ -180,7 +188,11 @@ impl PlainDecoder {
                     "Expected F32 for FLOAT"
                 );
                 let raw = decode_fixed_or_parquet::<FloatType, f32, 4>(
-                    encoding, phys, values, n, f32::from_le_bytes,
+                    encoding,
+                    phys,
+                    values,
+                    n,
+                    f32::from_le_bytes,
                 )?;
                 PrimitiveArray::new(Buffer::from_iter(raw), Validity::NonNullable).into_array()
             }
@@ -190,7 +202,11 @@ impl PlainDecoder {
                     "Expected F64 for DOUBLE"
                 );
                 let raw = decode_fixed_or_parquet::<DoubleType, f64, 8>(
-                    encoding, phys, values, n, f64::from_le_bytes,
+                    encoding,
+                    phys,
+                    values,
+                    n,
+                    f64::from_le_bytes,
                 )?;
                 PrimitiveArray::new(Buffer::from_iter(raw), Validity::NonNullable).into_array()
             }
@@ -263,13 +279,8 @@ impl PlainDecoder {
                             Validity::NonNullable,
                         )
                         .into_array();
-                        FixedSizeListArray::try_new(
-                            child,
-                            *list_size,
-                            Validity::NonNullable,
-                            n,
-                        )?
-                        .into_array()
+                        FixedSizeListArray::try_new(child, *list_size, Validity::NonNullable, n)?
+                            .into_array()
                     }
                     other => vortex_bail!("Unsupported DType {other} for FIXED_LEN_BYTE_ARRAY"),
                 }
@@ -509,8 +520,7 @@ fn decode_fixed_or_parquet<DT: DataType<T = T>, T: Copy + Default + 'static, con
     values: &Bytes,
     n: usize,
     from_le: fn([u8; N]) -> T,
-) -> VortexResult<Vec<T>>
-{
+) -> VortexResult<Vec<T>> {
     if encoding == Encoding::PLAIN {
         let need = n
             .checked_mul(N)
@@ -556,8 +566,8 @@ fn decode_flba_bytes(
         0,
         parquet::schema::types::ColumnPath::from("c"),
     ));
-    let mut dec = get_decoder::<FixedLenByteArrayType>(descr, encoding)
-        .map_err(|e| vortex_err!("{e}"))?;
+    let mut dec =
+        get_decoder::<FixedLenByteArrayType>(descr, encoding).map_err(|e| vortex_err!("{e}"))?;
     dec.set_data(values.clone(), n)
         .map_err(|e| vortex_err!("{e}"))?;
     let mut items = vec![FixedLenByteArray::default(); n];
@@ -579,15 +589,18 @@ fn i32_vec_to_primitive(raw: Vec<i32>, ptype: PType) -> VortexResult<ArrayRef> {
         ($t:ty) => {{
             let mut out = BufferMut::<$t>::with_capacity(raw.len());
             for v in raw {
-                out.push(<$t>::try_from(v).map_err(|_| {
-                    vortex_err!("Value {v} out of range for {:?}", ptype)
-                })?);
+                out.push(
+                    <$t>::try_from(v)
+                        .map_err(|_| vortex_err!("Value {v} out of range for {:?}", ptype))?,
+                );
             }
             PrimitiveArray::new(out.freeze(), Validity::NonNullable).into_array()
         }};
     }
     Ok(match ptype {
-        PType::I32 => PrimitiveArray::new(Buffer::from_iter(raw), Validity::NonNullable).into_array(),
+        PType::I32 => {
+            PrimitiveArray::new(Buffer::from_iter(raw), Validity::NonNullable).into_array()
+        }
         PType::U32 => {
             let buf: Buffer<u32> = raw.into_iter().map(i32::cast_unsigned).collect();
             PrimitiveArray::new(buf, Validity::NonNullable).into_array()
@@ -620,8 +633,8 @@ fn byte_arrays_to_varbinview(
         if s.len() > BinaryView::MAX_INLINED_SIZE {
             let off = u32::try_from(payload.len())
                 .map_err(|e| vortex_err!("BYTE_ARRAY payload > 4GiB: {e}"))?;
-            let len = u32::try_from(s.len())
-                .map_err(|e| vortex_err!("BYTE_ARRAY item > 4GiB: {e}"))?;
+            let len =
+                u32::try_from(s.len()).map_err(|e| vortex_err!("BYTE_ARRAY item > 4GiB: {e}"))?;
             payload.extend_from_slice(s);
             views.push(BinaryView::new_ref(len, [s[0], s[1], s[2], s[3]], 0, off));
         } else {
@@ -635,7 +648,12 @@ fn byte_arrays_to_varbinview(
     };
     // SAFETY: views and backing constructed together; UTF-8 verified above.
     Ok(unsafe {
-        VarBinViewArray::new_unchecked(views.freeze(), backing, dtype.clone(), Validity::NonNullable)
+        VarBinViewArray::new_unchecked(
+            views.freeze(),
+            backing,
+            dtype.clone(),
+            Validity::NonNullable,
+        )
     }
     .into_array())
 }
@@ -682,14 +700,23 @@ fn decode_i128_iter_to_decimal(
             dec_dt,
             v,
         ),
-        DecimalType::I128 => PlainDecoder::checked_decimal(iter.collect::<Buffer<i128>>(), dec_dt, v),
-        DecimalType::I256 => {
-            PlainDecoder::checked_decimal(iter.map(i256::from_i128).collect::<Buffer<i256>>(), dec_dt, v)
+        DecimalType::I128 => {
+            PlainDecoder::checked_decimal(iter.collect::<Buffer<i128>>(), dec_dt, v)
         }
+        DecimalType::I256 => PlainDecoder::checked_decimal(
+            iter.map(i256::from_i128).collect::<Buffer<i256>>(),
+            dec_dt,
+            v,
+        ),
     }
 }
 
-fn decode_be_decimal(raw: &[u8], width: usize, n: usize, dec_dt: DecimalDType) -> VortexResult<ArrayRef> {
+fn decode_be_decimal(
+    raw: &[u8],
+    width: usize,
+    n: usize,
+    dec_dt: DecimalDType,
+) -> VortexResult<ArrayRef> {
     vortex_ensure!(
         (1..=32).contains(&width),
         "Invalid FLBA decimal width {width}: expected 1..=32"

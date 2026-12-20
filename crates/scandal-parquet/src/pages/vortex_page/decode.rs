@@ -365,9 +365,7 @@ fn decode_plain_byte_array(
         Some(mask) => {
             PlainDecoder::append_selected_views(
                 payload,
-                mask.to_bit_buffer()
-                    .set_indices()
-                    .map(|i| slice_offset + i),
+                mask.to_bit_buffer().set_indices().map(|i| slice_offset + i),
                 0,
                 is_utf8,
                 &mut views,

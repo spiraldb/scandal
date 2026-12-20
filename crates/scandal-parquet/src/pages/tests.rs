@@ -39,8 +39,7 @@ use crate::ParquetSession;
 use scandal::plan::RowSet;
 
 use super::{
-    HybridRleDecoder, PageRangePlanner, ParquetDictDecoder, ParquetPageDecoder,
-    SkippedPageDecoder,
+    HybridRleDecoder, PageRangePlanner, ParquetDictDecoder, ParquetPageDecoder, SkippedPageDecoder,
 };
 
 #[test]
@@ -1706,7 +1705,9 @@ fn plain_present_values_guards_decimal_width_flba_zero_and_nullability() -> Vort
         &DType::Decimal(DecimalDType::new(4, 2), Nullability::NonNullable),
     )?;
     assert_eq!(dec16.len(), 2);
-    let dec16_arr = dec16.as_opt::<Decimal>().ok_or_else(|| vortex_err!("expected decimal"))?;
+    let dec16_arr = dec16
+        .as_opt::<Decimal>()
+        .ok_or_else(|| vortex_err!("expected decimal"))?;
     assert_eq!(dec16_arr.buffer::<i16>().as_slice(), &[123_i16, -45_i16]);
 
     let i64_bytes = Bytes::from([999_i64.to_le_bytes()].concat());
@@ -1718,7 +1719,9 @@ fn plain_present_values_guards_decimal_width_flba_zero_and_nullability() -> Vort
         1,
         &DType::Decimal(DecimalDType::new(9, 2), Nullability::NonNullable),
     )?;
-    let dec32_arr = dec32.as_opt::<Decimal>().ok_or_else(|| vortex_err!("expected decimal"))?;
+    let dec32_arr = dec32
+        .as_opt::<Decimal>()
+        .ok_or_else(|| vortex_err!("expected decimal"))?;
     assert_eq!(dec32_arr.buffer::<i32>().as_slice(), &[999_i32]);
 
     // P0-2: fixed_type_len == 0 FLBA Decimal must error cleanly (never panic in chunks_exact(0)).
@@ -1749,10 +1752,14 @@ fn plain_present_values_guards_decimal_width_flba_zero_and_nullability() -> Vort
 
     // P0-3: empty RowSet and out-of-range window return Ok(Some(empty)), never Ok(None).
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
-    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int32Array::from(vec![1, 2]))])
-        .map_err(|e| vortex_err!("{e}"))?;
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::from(vec![1, 2]))],
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
     let mut raw = Vec::new();
-    let mut writer = ArrowWriter::try_new(&mut raw, schema, None).map_err(|e| vortex_err!("{e}"))?;
+    let mut writer =
+        ArrowWriter::try_new(&mut raw, schema, None).map_err(|e| vortex_err!("{e}"))?;
     writer.write(&batch).map_err(|e| vortex_err!("{e}"))?;
     writer.close().map_err(|e| vortex_err!("{e}"))?;
     let bytes = Bytes::from(raw);

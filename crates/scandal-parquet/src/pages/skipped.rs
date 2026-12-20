@@ -308,7 +308,8 @@ impl super::ParquetPageDecoder {
                         &mut fused_codes,
                     )?;
                 } else {
-                    let (codes, bits) = Self::decode_selected_dict_codes(page, descr, runs, dict_len)?;
+                    let (codes, bits) =
+                        Self::decode_selected_dict_codes(page, descr, runs, dict_len)?;
                     fused_codes.extend_from_slice(codes.as_slice());
                     if let Some(bits) = bits {
                         validity_buf

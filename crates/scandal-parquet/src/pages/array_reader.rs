@@ -505,7 +505,10 @@ impl RowGroups for SingleColumnRowGroup<'_> {
 }
 
 /// Maps `(descr, dtype)` to the optimal Arrow target `DataType` for `ArrayReader`.
-fn target_arrow_type_for_flat_column(descr: &ColumnDescPtr, dtype: &DType) -> Option<ArrowDataType> {
+fn target_arrow_type_for_flat_column(
+    descr: &ColumnDescPtr,
+    dtype: &DType,
+) -> Option<ArrowDataType> {
     let phys = descr.physical_type();
     if let DType::Extension(ext) = dtype {
         if let Some(temporal) = ext.metadata_opt::<AnyTemporal>() {

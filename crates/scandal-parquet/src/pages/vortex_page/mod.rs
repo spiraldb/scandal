@@ -122,7 +122,10 @@ impl ParquetPageDict {
                 ParquetPageDictInner::FlbaI128(out)
             }
             PageLayout::ByteArray { utf8 } => {
-                vortex_ensure!(dict_len <= payload.len() / 4, "Truncated dictionary lengths");
+                vortex_ensure!(
+                    dict_len <= payload.len() / 4,
+                    "Truncated dictionary lengths"
+                );
                 let mut views = BufferMut::<BinaryView>::with_capacity(dict_len);
                 // Defer UTF-8 validation until a dictionary entry is actually referenced.
                 PlainDecoder::append_plain_views_fused(
@@ -132,8 +135,11 @@ impl ParquetPageDict {
                     false,
                     &mut views,
                 )?;
-                let validated =
-                    utf8.then(|| (0..dict_len.div_ceil(64)).map(|_| AtomicU64::new(0)).collect());
+                let validated = utf8.then(|| {
+                    (0..dict_len.div_ceil(64))
+                        .map(|_| AtomicU64::new(0))
+                        .collect()
+                });
                 ParquetPageDictInner::ByteArray {
                     views: views.freeze(),
                     backing: ByteBuffer::from(payload),
@@ -144,7 +150,12 @@ impl ParquetPageDict {
         Ok(Self(inner))
     }
 
-    fn validate_for(&self, phys: PhysicalType, type_length: i32, dtype: &DType) -> VortexResult<()> {
+    fn validate_for(
+        &self,
+        phys: PhysicalType,
+        type_length: i32,
+        dtype: &DType,
+    ) -> VortexResult<()> {
         let ok = match (PageLayout::classify(phys, type_length, dtype), &self.0) {
             (Some(PageLayout::Fixed4), ParquetPageDictInner::Fixed4(_))
             | (Some(PageLayout::Fixed8), ParquetPageDictInner::Fixed8(_))
