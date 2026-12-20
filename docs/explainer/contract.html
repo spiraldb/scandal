@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>The query contract · The ScanDAL Explainer</title>
+<title>The query contract · The Scandal Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 <style>
@@ -29,7 +29,7 @@
 WHERE quantity &gt; 10 AND approved(id)
 ORDER BY price DESC, id ASC
 LIMIT 2</code></pre>
-    <p>Four of the <a href="why.html#why">eight rows</a> in <code>orders_p</code> pass <code>quantity &gt; 10</code>. ScanDAL can apply this filter and sort by <code>price</code>. Only the query engine has access to the registry used by <code>approved(id)</code>. The approval test is a residual filter, an expression the engine still has to evaluate.</p>
+    <p>Four of the <a href="why.html#why">eight rows</a> in <code>orders_p</code> pass <code>quantity &gt; 10</code>. Scandal can apply this filter and sort by <code>price</code>. Only the query engine has access to the registry used by <code>approved(id)</code>. The approval test is a residual filter, an expression the engine still has to evaluate.</p>
     <div class="tbl-scroll">
       <table class="tbl stack">
         <thead><tr><th>ID</th><th>Price</th><th>Approved</th><th>Rank among approved rows</th></tr></thead>
@@ -51,8 +51,8 @@ LIMIT 2</code></pre>
     <pre><code>SELECT price * quantity
 FROM orders
 WHERE customer_id = 123</code></pre>
-    <p>Here the projection still produces one field, but the expression depends on two inputs. A third field, customer ID, is needed only for filtering. In file P the maximum customer ID is 40, so ScanDAL can exclude the file before evaluating a single product. An index that reports only a possible match leaves the exact comparison in the scan.</p>
-    <p>Each <a class="term" data-term="conjunct" href="glossary.html#g-conjunct">conjunct</a> is a separately tracked term of an AND. The <a class="term" data-term="emit" href="glossary.html#g-emit">output description</a> says what survives the scan boundary. Binding fixes types, overflow, comparison rules and null behavior before ScanDAL moves work or prunes rows. An integer product that wraps is no substitute for an engine expression that reports overflow.</p>
+    <p>Here the projection still produces one field, but the expression depends on two inputs. A third field, customer ID, is needed only for filtering. In file P the maximum customer ID is 40, so Scandal can exclude the file before evaluating a single product. An index that reports only a possible match leaves the exact comparison in the scan.</p>
+    <p>Each <a class="term" data-term="conjunct" href="glossary.html#g-conjunct">conjunct</a> is a separately tracked term of an AND. The <a class="term" data-term="emit" href="glossary.html#g-emit">output description</a> says what survives the scan boundary. Binding fixes types, overflow, comparison rules and null behavior before Scandal moves work or prunes rows. An integer product that wraps is no substitute for an engine expression that reports overflow.</p>
 
     <h3 id="group">Global and local rankings</h3>
     <pre><code>SELECT customer_id, SUM(price * quantity)
@@ -84,7 +84,7 @@ Reply      quantity &gt; 10 exact, approved(id) in engine
         </tbody>
       </table>
     </div>
-    <p>A Bloom filter for the <strong>complete</strong> approval registry is a safe prefilter. A filter built before ID 3 enters the registry can rule out a qualifying row. ScanDAL cannot use that filter for exclusion. An engine that needs a particular null ordering, collation, overflow rule or observable error must request it and check the reply. A hint may be ignored without changing any answer.</p>
+    <p>A Bloom filter for the <strong>complete</strong> approval registry is a safe prefilter. A filter built before ID 3 enters the registry can rule out a qualifying row. Scandal cannot use that filter for exclusion. An engine that needs a particular null ordering, collation, overflow rule or observable error must request it and check the reply. A hint may be ignored without changing any answer.</p>
     <p>The host adapter decides which operators can disappear and which <a class="term" data-term="residual" href="glossary.html#g-residual">residual inputs</a> it must keep. It sends the agreed filter and output to the scan. Preparation pairs that request with a layout and an output order.</p>
     <pre><code>use scandal::operator::scan::ScanRequest;
 

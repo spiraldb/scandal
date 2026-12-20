@@ -4,33 +4,12 @@ import hashlib
 import json
 import re
 from collections import defaultdict
-from pathlib import Path
-from statistics import geometric_mean, median
+from statistics import median
 
 from measurements import DOCS, FORMATS, pinned_cores, positive, require
 
 V2_REL = "measurements/xeon-20261219-v2"
 DUCK_CORES_REL = "measurements/xeon-20261219-cores/samples.csv"
-PARITY_BAND = 0.03
-
-CLOUD_NOTE = (
-    "Live AWS S3 taxi runs execute from a GCP host (cross-cloud WAN RTT); "
-    "controlled simulated object storage (0/5/30/100 ms TTFB, 100 MiB/s) "
-    "isolates planner and I/O effects cleanly."
-)
-
-NAMING = {
-    "H-Q*": "TPC-H",
-    "CB-Q*": "ClickBench (real 99.997M hits)",
-    "DS-Q*": "TPC-DS (reserved)",
-    "HIP-*": "Hippodrome OTel logs",
-}
-
-S3_WORK_META = (
-    ("CB-Q24", "CB-Q24", "Filtered log projection · 10M hits", "Vortex", 329_968_912),
-    ("CB-Q2", "CB-Q2", "Narrow aggregation · 10M hits", "Parquet", 168_762_963),
-    ("Q6", "H-Q6", "Selective lineitem scan · SF1", "Parquet", 177_671_834),
-)
 
 
 def _sha256(path):
@@ -78,122 +57,6 @@ def verify_manifest(v2_dir):
         if actual != expected:
             raise ValueError(f"SHA-256 mismatch for {path}: expected {expected}, got {actual}")
     return manifest
-
-
-def summarize_pairs(pairs, *, band=PARITY_BAND, ms_keys=("base_sum", "scan_sum")):
-    """Compute geomean ratio (`scandal / baseline`), sums, and win/parity/loss counts."""
-    require(pairs, "cannot summarize empty pair list")
-    ratios = []
-    wins = parity = losses = 0
-    base_sum = scan_sum = 0.0
-    for base_ms, scan_ms in pairs:
-        b = positive(float(base_ms))
-        s = positive(float(scan_ms))
-        r = s / b
-        ratios.append(r)
-        base_sum += b
-        scan_sum += s
-        if r < 1.0 - band:
-            wins += 1
-        elif r > 1.0 + band:
-            losses += 1
-        else:
-            parity += 1
-    return {
-        "ratio": round(geometric_mean(ratios), 6),
-        ms_keys[0]: round(base_sum, 3),
-        ms_keys[1]: round(scan_sum, 3),
-        "wins": wins,
-        "parity": parity,
-        "losses": losses,
-        "n": len(pairs),
-    }
-
-
-def _cell_from_summary(summary):
-    return {
-        "ratio": summary["ratio"],
-        "scan_ms": summary["scan_sum"],
-        "base_ms": summary["base_sum"],
-        "wins": summary["wins"],
-        "parity": summary["parity"],
-        "losses": summary["losses"],
-        "n": summary["n"],
-    }
-
-
-def _parse_tpch_sf1(sql_result):
-    local = sql_result["data"]["local"]
-    queries = [f"H-Q{n}" for n in range(1, 23)]
-    data = {}
-    for host in ("df", "duck"):
-        data[host] = {}
-        for q in queries:
-            raw_q = q[2:]
-            require(raw_q in local[host], f"missing TPC-H SF1 query {raw_q} for {host}")
-            data[host][q] = [round(positive(float(v)), 3) for v in local[host][raw_q]]
-    summary = {}
-    for host in ("df", "duck"):
-        for offset, fmt in enumerate(("pq", "vx")):
-            pairs = [(data[host][q][offset * 2], data[host][q][offset * 2 + 1]) for q in queries]
-            summary[f"{host}-{fmt}"] = summarize_pairs(pairs)
-    return {
-        "workers": sql_result["workers"],
-        "rounds": sql_result["rounds"],
-        "dataset_id": "tpch_sf1",
-        "source": sql_result["source"],
-        "queries": queries,
-        "data": data,
-        "summary": summary,
-    }
-
-
-def _parse_clickbench_43q(v2_dir):
-    queries = [f"CB-Q{n}" for n in range(43)]
-    engines = {
-        "df": ("df-parquet", "scandal-df-pq", "vortex-datafusion", "scandal-df-vx"),
-        "duck": ("duckdb-parquet", "scandal-duck-pq", "vortex-v1", "scandal-duck-vx"),
-    }
-    raw = {"df": defaultdict(dict), "duck": defaultdict(dict)}
-    first_raw = defaultdict(dict)
-    rows = {}
-    for host, fname in (("df", "clickbench_43q_df.txt"), ("duck", "clickbench_43q_duck.txt")):
-        for line in (v2_dir / fname).read_text().splitlines():
-            if not line.startswith("cb43 "):
-                continue
-            tok = _kv_tokens(line)
-            q = tok["query"]
-            eng = tok["engine"]
-            raw[host][q][eng] = positive(float(tok["warm_ms"]))
-            if host == "df":
-                first_raw[q][eng] = positive(float(tok["first_ms"]))
-            rows[q] = int(tok["rows"])
-    data = {"df": {}, "duck": {}}
-    first_ms = {}
-    for q in queries:
-        for host in ("df", "duck"):
-            require(set(raw[host][q]) == set(engines[host]), f"missing engines for {host} {q}")
-            data[host][q] = [round(raw[host][q][e], 3) for e in engines[host]]
-        first_ms[q] = [round(first_raw[q][e], 3) for e in engines["df"]]
-    summary = {}
-    for host in ("df", "duck"):
-        for offset, fmt in enumerate(("pq", "vx")):
-            pairs = [(data[host][q][offset * 2], data[host][q][offset * 2 + 1]) for q in queries]
-            summary[f"{host}-{fmt}"] = summarize_pairs(pairs)
-    return {
-        "workers": 8,
-        "rounds": 3,
-        "dataset_id": "clickbench_real",
-        "sources": {
-            "df": f"{V2_REL}/clickbench_43q_df.txt",
-            "duck": f"{V2_REL}/clickbench_43q_duck.txt",
-        },
-        "queries": queries,
-        "data": data,
-        "first_ms": {"df": first_ms},
-        "rows": rows,
-        "summary": summary,
-    }
 
 
 def _parse_latency_sweep(v2_dir):
@@ -345,7 +208,7 @@ def _parse_pinned_cores(docs_dir, v2_dir):
     }
 
 
-def _parse_layout_rg(v2_dir, tpch_sf1):
+def _parse_layout_rg(v2_dir, local):
     queries = ["H-Q1", "H-Q6", "H-Q10", "H-Q13", "H-Q18", "H-Q21"]
     df_raw = defaultdict(dict)
     for line in (v2_dir / "layout_rg_df.txt").read_text().splitlines():
@@ -381,8 +244,8 @@ def _parse_layout_rg(v2_dir, tpch_sf1):
         "queries": queries,
         "rg1m": {"df": df_rg1m, "duck": {q: duck_raw[q] for q in queries}},
         "rg122k": {
-            "df": {q: list(tpch_sf1["data"]["df"][q]) for q in queries},
-            "duck": {q: list(tpch_sf1["data"]["duck"][q]) for q in queries},
+            "df": {q: list(local["df"][q[2:]]) for q in queries},
+            "duck": {q: list(local["duck"][q[2:]]) for q in queries},
         },
     }
 
@@ -779,119 +642,18 @@ def _parse_kv_cache(v2_dir):
     }
 
 
-def _build_scoreboard(tpch_sf1, clickbench, layout_rg, hippodrome, pinned):
-    rg1m_cells = {}
-    for host in ("df", "duck"):
-        for offset, fmt in enumerate(("pq", "vx")):
-            pairs = [
-                (layout_rg["rg1m"][host][q][offset * 2], layout_rg["rg1m"][host][q][offset * 2 + 1])
-                for q in layout_rg["queries"]
-            ]
-            rg1m_cells[f"{host}-{fmt}"] = _cell_from_summary(summarize_pairs(pairs))
-
-    hip_s3 = hippodrome["stores"]["s3_30ms"]
-    hip_cells = {
-        "df-pq": _cell_from_summary(summarize_pairs([(r["df_pq"]["ms"], r["sc_pq"]["ms"]) for r in hip_s3])),
-        "df-vx": _cell_from_summary(summarize_pairs([(r["vx_v1"]["ms"], r["sc_vx"]["ms"]) for r in hip_s3])),
-        "duck-pq": None,
-        "duck-vx": None,
-    }
-
-    cores_16_cells = {}
-    for key in ("df-pq", "df-vx", "duck-pq", "duck-vx"):
-        sf10 = pinned["panels"][key]["SF10"]
-        cores_16_cells[key] = _cell_from_summary(summarize_pairs([(sf10["native"][-1], sf10["scandal"][-1])]))
-
-    return {
-        "matrix": [
-            {
-                "id": "tpch_sf1",
-                "label": "TPC-H SF1",
-                "sublabel": "H-Q1–H-Q22 · 8 workers · NVMe",
-                "target_section": "sql",
-                "target_suite": "tpch_sf1",
-                "cells": {k: _cell_from_summary(v) for k, v in tpch_sf1["summary"].items()},
-            },
-            {
-                "id": "cb_real",
-                "label": "ClickBench Real",
-                "sublabel": "CB-Q0–CB-Q42 · 99.997M rows · 8 workers · NVMe",
-                "target_section": "sql",
-                "target_suite": "clickbench_43q",
-                "cells": {k: _cell_from_summary(v) for k, v in clickbench["summary"].items()},
-            },
-            {
-                "id": "layout_rg1m",
-                "label": "Coarse 1M-RG TPC-H",
-                "sublabel": "H-Q1,6,10,13,18,21 · 8 workers · NVMe",
-                "target_section": "scaling",
-                "target_suite": "layout_rg",
-                "cells": rg1m_cells,
-            },
-            {
-                "id": "hippodrome_s3",
-                "label": "Hippodrome OTel Logs",
-                "sublabel": "HIP-C/G/F · 9 queries · 30 ms S3",
-                "target_section": "primitives",
-                "target_suite": "hippodrome",
-                "cells": hip_cells,
-            },
-            {
-                "id": "cores_16",
-                "label": "16-Core Pinned SF10",
-                "sublabel": "H-Q1+H-Q6+H-Q12 total · 16 physical cores · NVMe",
-                "target_section": "scaling",
-                "target_suite": "pinned_cores",
-                "cells": cores_16_cells,
-            },
-        ]
-    }
-
-
-def _build_s3_work(storage_result):
-    items = []
-    for raw_q, out_q, title, fmt, file_bytes in S3_WORK_META:
-        entry = storage_result["data"][raw_q]
-        items.append({
-            "query": out_q,
-            "title": title,
-            "format": fmt,
-            "baseline": entry["baseline"],
-            "scandal": entry["scandal"],
-            "file_bytes": file_bytes,
-        })
-    return {
-        "source": storage_result["source"],
-        "items": items,
-    }
-
-
-def _build_taxi_local(taxi_result):
-    pairs = {key: stores["local"] for key, stores in taxi_result["data"]["pairs"].items()}
-    return {
-        "dataset_id": "taxi",
-        "source": taxi_result["source"],
-        "patterns": ["dense", "selective", "limit"],
-        "pairs": pairs,
-    }
-
-
-def build(results, docs_dir=DOCS):
+def build(archive, docs_dir=DOCS):
     """Build the full `window.scanBenchmarksV2` payload from published results and v2 raw artifacts."""
     v2_dir = docs_dir / V2_REL
     manifest = verify_manifest(v2_dir)
     datasets = json.loads((v2_dir / "dataset_sizes.json").read_text())
-
-    tpch_sf1 = _parse_tpch_sf1(results["sql"])
-    clickbench_43q = _parse_clickbench_43q(v2_dir)
-    taxi_local = _build_taxi_local(results["taxi"])
 
     latency_sweep = _parse_latency_sweep(v2_dir)
     cold_nvme = _parse_cold_nvme(v2_dir)
     duckdb_s3_5way = _parse_duckdb_s3_5way(v2_dir)
 
     pinned = _parse_pinned_cores(docs_dir, v2_dir)
-    layout_rg = _parse_layout_rg(v2_dir, tpch_sf1)
+    layout_rg = _parse_layout_rg(v2_dir, archive["sql"]["local"])
     wide_schema = _parse_wide_schema(v2_dir)
     memory_budget = _parse_memory_budget(v2_dir)
 
@@ -899,41 +661,23 @@ def build(results, docs_dir=DOCS):
     hippodrome = _parse_hippodrome(v2_dir)
     pushdowns = _parse_optimizer_rules(v2_dir)
     nested_s3 = _parse_nested_s3(v2_dir)
-    lsm_compaction = _parse_lsm_compaction(v2_dir, results["merge"])
+    lsm_compaction = _parse_lsm_compaction(v2_dir, archive["merge"])
     probes = _parse_probes_v2(v2_dir)
     iceberg_deletes = _parse_iceberg_deletes(v2_dir)
 
     concurrent = _parse_runtime(v2_dir)
     kv_cache = _parse_kv_cache(v2_dir)
 
-    scoreboard = _build_scoreboard(tpch_sf1, clickbench_43q, layout_rg, hippodrome, pinned)
-
     return {
         "meta": {
             "date": manifest["date"],
             "hardware": manifest["label"],
             "revision": manifest["base_revision"],
-            "parity_band": PARITY_BAND,
             "source_dir": V2_REL,
             "manifest": f"{V2_REL}/manifest.json",
-            "naming": NAMING,
-            "cloud_note": CLOUD_NOTE,
         },
         "datasets": datasets,
-        "scoreboard": scoreboard,
-        "sql": {
-            "tpch_sf1": tpch_sf1,
-            "clickbench_43q": clickbench_43q,
-            "taxi_local": taxi_local,
-        },
         "storage": {
-            "taxi_shift": {
-                "dataset_id": "taxi",
-                "source": results["taxi"]["source"],
-                "patterns": ["Full scan", "Filtered scan", "LIMIT 1,024"],
-                "pairs": results["taxi"]["data"]["pairs"],
-            },
-            "s3_work": _build_s3_work(results["storage"]),
             "latency_sweep": latency_sweep,
             "cold_nvme": cold_nvme,
             "duckdb_s3_5way": duckdb_s3_5way,

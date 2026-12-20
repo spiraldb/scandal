@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>Incremental query optimization · The ScanDAL Explainer</title>
+<title>Incremental query optimization · The Scandal Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -16,13 +16,13 @@
   <header class="chapter-head">
     <p class="eyebrow"><a href="index.html#part-2">Part II — Planning a scan</a> · Chapter 7</p>
     <h1>Incremental query optimization</h1>
-    <p class="lede">We can bind a predicate long before we know which files we’ll have to read. Quite often the best way to find out is to start the scan. ScanDAL keeps enough information about each pending decision to reconsider it as we learn more about the input.</p>
+    <p class="lede">We can bind a predicate long before we know which files we’ll have to read. Quite often the best way to find out is to start the scan. Scandal keeps enough information about each pending decision to reconsider it as we learn more about the input.</p>
   </header>
   <nav class="toc" aria-label="On this page"></nav>
   <section class="prose">
 
     <h2 id="events">Partial knowledge of the input</h2>
-    <p>This revenue query restricts US shipments of more than ten units to customers listed in a second table, <code>chosen</code>. ScanDAL can apply the shipment filters while the query engine builds the set of customer IDs.</p>
+    <p>This revenue query restricts US shipments of more than ten units to customers listed in a second table, <code>chosen</code>. Scandal can apply the shipment filters while the query engine builds the set of customer IDs.</p>
     <pre><code>SELECT SUM(o.price * o.quantity)
 FROM orders o
 WHERE o.country = 'US' AND o.quantity &gt; 10
@@ -66,7 +66,7 @@ WHERE o.country = 'US' AND o.quantity &gt; 10
   </section>
   <section class="prose">
     <h2 id="morsels">A plan without the filter</h2>
-    <p>If ScanDAL never receives a key set, it can return the three candidate rows with their customer IDs, prices and quantities. The engine performs the membership test and computes the sum. The optimizer can remove that membership test only if the scan guarantees it evaluates <code>EXISTS</code> exactly.</p>
+    <p>If Scandal never receives a key set, it can return the three candidate rows with their customer IDs, prices and quantities. The engine performs the membership test and computes the sum. The optimizer can remove that membership test only if the scan guarantees it evaluates <code>EXISTS</code> exactly.</p>
     <p>C contains two shipments, five units to the UK and twenty to the US. Testing these conditions is useful whether or not the key set arrives. The worker can start with that computation while the decision about prices remains open.</p>
     <div class="tbl-scroll">
       <table class="tbl stack">
@@ -84,7 +84,7 @@ WHERE o.country = 'US' AND o.quantity &gt; 10
     <p>The planner compiles the product and filters once. After the comparisons, C’s alternatives concern just one price. A decision to wait for the key set can therefore save at most eight bytes in the packed layout, and possibly less if another transfer already covers that range.</p>
 
     <h3 id="timing">The timing of a proof</h3>
-    <p>The <a href="interface.html#bytes">price at position 5</a> occupies [64, 72). In each schedule the planned submission is at 24 ms, the read takes 10 ms and decoding takes 3 ms. Publication of the complete key set {30} excludes position 5. The arrival time determines how much work ScanDAL can still avoid.</p>
+    <p>The <a href="interface.html#bytes">price at position 5</a> occupies [64, 72). In each schedule the planned submission is at 24 ms, the read takes 10 ms and decoding takes 3 ms. Publication of the complete key set {30} excludes position 5. The arrival time determines how much work Scandal can still avoid.</p>
     <div class="tbl-scroll">
       <table class="tbl stack">
         <thead><tr><th>Publication</th><th>Action</th><th>Work saved</th></tr></thead>
@@ -125,7 +125,7 @@ WHERE o.country = 'US' AND o.quantity &gt; 10
     <p>For <code>SELECT price FROM orders_p</code> a flat array of eight prices offers a single contiguous range. Once the host has room for 64 bytes, the read can proceed directly. There is no predicate to bind to individual regions and no competing index operation to price. CPU time before the first submission measures the overhead of this path.</p>
 
     <h3 id="bounded">I/O dependencies</h3>
-    <p>An offset array can unblock the only element read needed for the next ordered batch. If those offsets arrive with a thousand page-index results, processing every index first leaves the read waiting behind unrelated planning work. ScanDAL exposes the element request to the host and processes the other updates in bounded groups, scheduling another turn if any remain.</p>
+    <p>An offset array can unblock the only element read needed for the next ordered batch. If those offsets arrive with a thousand page-index results, processing every index first leaves the read waiting behind unrelated planning work. Scandal exposes the element request to the host and processes the other updates in bounded groups, scheduling another turn if any remain.</p>
   </section>
 </main>
 <div id="sp-chapter-foot"></div>

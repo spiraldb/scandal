@@ -4,12 +4,18 @@ use std::io::{self, BufRead};
 use std::time::Instant;
 
 use datafusion::arrow::array::{Array, Int64Array};
+use datafusion::execution::SessionStateBuilder;
 use datafusion::physical_plan::displayable;
 use datafusion::prelude::{SessionConfig, SessionContext};
 
-pub async fn run() -> Result<(), Box<dyn Error>> {
+pub async fn run(
+    configure: impl FnOnce(SessionStateBuilder) -> SessionStateBuilder,
+) -> Result<(), Box<dyn Error>> {
     let metadata = std::env::args().nth(1).ok_or("missing metadata path")?;
-    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
+    let builder = SessionStateBuilder::new()
+        .with_config(SessionConfig::new().with_target_partitions(4))
+        .with_default_features();
+    let ctx = SessionContext::new_with_state(configure(builder).build());
     let start = Instant::now();
     let provider = super::open(metadata).await?;
     ctx.register_table("events", provider)?;

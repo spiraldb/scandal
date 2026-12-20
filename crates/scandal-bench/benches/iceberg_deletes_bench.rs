@@ -73,16 +73,22 @@ impl StoreKind {
 struct CliArgs {
     iters: usize,
     stores: Vec<StoreKind>,
+    compare_layouts: bool,
 }
 
 impl CliArgs {
     fn parse() -> BenchResult<Self> {
         let raw: Vec<String> = std::env::args().skip(1).collect();
         let mut iters = 3usize;
+        let mut compare_layouts = false;
         let mut stores = vec![StoreKind::Nvme, StoreKind::S3_30ms];
         let mut i = 0;
         while i < raw.len() {
             match raw[i].as_str() {
+                "--compare-layouts" => {
+                    compare_layouts = true;
+                    i += 1;
+                }
                 "--iters" if i + 1 < raw.len() => {
                     iters = raw[i + 1].parse::<usize>()?.max(1);
                     i += 2;
@@ -101,12 +107,17 @@ impl CliArgs {
                 other => return Err(format!("unknown argument: {other}").into()),
             }
         }
-        Ok(Self { iters, stores })
+        Ok(Self {
+            iters,
+            stores,
+            compare_layouts,
+        })
     }
 }
 
 struct Stat {
     median_ms: f64,
+    samples_ms: Vec<f64>,
     gets: u64,
     bytes: u64,
     rows: usize,
@@ -391,7 +402,8 @@ async fn bench_scandal_iceberg(
     }
 
     Ok(Stat {
-        median_ms: median_f64(&mut times),
+        median_ms: median_f64(&mut times.clone()),
+        samples_ms: times,
         gets: last_gets,
         bytes: last_bytes,
         rows: last_rows,
@@ -487,7 +499,8 @@ async fn bench_native_post_filter(
     }
 
     Ok(Stat {
-        median_ms: median_f64(&mut times),
+        median_ms: median_f64(&mut times.clone()),
+        samples_ms: times,
         gets: last_gets,
         bytes: last_bytes,
         rows: last_rows,
@@ -528,9 +541,21 @@ fn main() -> BenchResult {
             None => Arc::clone(&local),
         };
 
-        for &pct in DELETE_PCTS {
-            let deletes: Vec<Vec<u64>> =
-                (0..NUM_FILES).map(|f| deleted_positions(f, pct)).collect();
+        let cases = if args.compare_layouts {
+            vec![(50, "contiguous"), (50, "alternating")]
+        } else {
+            DELETE_PCTS.iter().map(|&pct| (pct, "contiguous")).collect()
+        };
+        for (pct, layout) in cases {
+            let deletes: Vec<Vec<u64>> = (0..NUM_FILES)
+                .map(|f| {
+                    if layout == "alternating" {
+                        (0..ROWS_PER_FILE as u64).step_by(2).collect()
+                    } else {
+                        deleted_positions(f, pct)
+                    }
+                })
+                .collect();
             let native = rt.block_on(bench_native_post_filter(
                 &obj_paths,
                 &file_lens,
@@ -564,13 +589,17 @@ fn main() -> BenchResult {
             }
 
             for (reader, stat) in [("scandal-iceberg", scandal), ("native-post-filter", native)] {
+                if args.compare_layouts {
+                    println!("samples_ms={:?}", stat.samples_ms);
+                }
                 println!(
-                    "iceberg_del store={} delete_pct={pct} reader={reader} median_ms={:.3} gets={} bytes={} rows={}",
+                    "iceberg_del store={} delete_pct={pct} reader={reader} median_ms={:.3} gets={} bytes={} rows={} layout={layout} id_sum={}",
                     store.label(),
                     stat.median_ms,
                     stat.gets,
                     stat.bytes,
-                    stat.rows
+                    stat.rows,
+                    stat.id_sum
                 );
             }
         }

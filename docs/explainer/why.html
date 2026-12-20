@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>What is a scan engine? · The ScanDAL Explainer</title>
+<title>What is a scan engine? · The Scandal Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 <style>
@@ -29,7 +29,7 @@
   <nav class="toc" aria-label="On this page"></nav>
   <section class="prose">
     <h2 id="deep">Projection expressions</h2>
-    <p>We use <a class="term" data-term="operator-pushdown" href="glossary.html#g-operator-pushdown">operator pushdown</a> to delegate a computation to the scan. In ScanDAL this can include projection expressions, predicates, grouped aggregates, ordering and limits. The query engine can also supply filters that change as a join or a ranking operation progresses.</p>
+    <p>We use <a class="term" data-term="operator-pushdown" href="glossary.html#g-operator-pushdown">operator pushdown</a> to delegate a computation to the scan. In Scandal this can include projection expressions, predicates, grouped aggregates, ordering and limits. The query engine can also supply filters that change as a join or a ranking operation progresses.</p>
     <p>A <a class="term" data-term="projection" href="glossary.html#g-projection">projection</a> specifies an expression for each output field. Even a simple field reference tells us something useful. If the field belongs to a struct, we can often skip its siblings, though some Parquet readers support pruning only at the top level.</p>
     <p>With a little more information about the expression, we can sometimes prune most of the field itself. In a typical columnar representation, <a href="domains.html#length"><code>list_len(items)</code></a> needs just the list offsets and validity. If we can read those separately, we never have to fetch the elements. This is particularly nice if the elements happen to be images.</p>
 
@@ -39,7 +39,7 @@
 FROM orders
 WHERE country = &#x27;US&#x27;
   AND quantity &gt; 10</code></pre>
-    <p>If the reader accepts only a list of fields, it returns <a class="term" data-term="batch" href="glossary.html#g-batch">record batches</a> containing <code>country</code>, <code>quantity</code> and <code>price</code> for all 104 rows. With <a class="term" data-term="predicate-pushdown" href="glossary.html#g-predicate-pushdown">predicate pushdown</a>, ScanDAL can use the two conditions to decide which prices it needs.</p>
+    <p>If the reader accepts only a list of fields, it returns <a class="term" data-term="batch" href="glossary.html#g-batch">record batches</a> containing <code>country</code>, <code>quantity</code> and <code>price</code> for all 104 rows. With <a class="term" data-term="predicate-pushdown" href="glossary.html#g-predicate-pushdown">predicate pushdown</a>, Scandal can use the two conditions to decide which prices it needs.</p>
     <p>The table metadata identifies the UK as the destination for all 96 rows in file H. The predicate on <code>country</code> therefore excludes H without opening it. File P holds the remaining eight rows, grouped in pairs A through D. Prices are whole dollars, and the dash marks a null in <code>quantity</code>.</p>
     <pre><code>Block       A       B       C       D
 Row        0  1    2  3    4  5    6  7
@@ -48,14 +48,14 @@ Quantity   1  8   15 30    5 20   15  –
 Price    200 300 350 450 100 500 700 200
 Customer  10 20   10 30   20 10   40 30
 Score     20 30   60 80   10 90  100 70</code></pre>
-    <p>Positions 2, 3 and 5 satisfy both predicates. With the filters and the projection <code>price * quantity</code> pushed down, ScanDAL returns three amounts, 5,250, 13,500 and 10,000.</p>
-    <p>Pushing down the sum lets ScanDAL return a single value, <strong>28,750</strong>. It also changes which inputs suffice. Because both rows in B qualify, a stored sum of products for B can supply the first 18,750 without reading either price.</p>
+    <p>Positions 2, 3 and 5 satisfy both predicates. With the filters and the projection <code>price * quantity</code> pushed down, Scandal returns three amounts, 5,250, 13,500 and 10,000.</p>
+    <p>Pushing down the sum lets Scandal return a single value, <strong>28,750</strong>. It also changes which inputs suffice. Because both rows in B qualify, a stored sum of products for B can supply the first 18,750 without reading either price.</p>
     <p>The view <code>orders_p</code> refers to P alone and exposes the zero-based position of each row as <code>id</code>.</p>
 
     <h2 id="pushdown">Statistics and row selections</h2>
     <p>A Parquet <a class="term" data-term="footer" href="glossary.html#g-footer">footer</a> locates <a class="term" data-term="row-group" href="glossary.html#g-row-group">row groups</a>. Each group stores a <a class="term" data-term="column-chunk" href="glossary.html#g-column-chunk">column chunk</a> per physical column, split into <a class="term" data-term="page" href="glossary.html#g-page">pages</a>. The Parquet reader interprets these structures and any available indexes.</p>
-    <p>In P the first page of <code>quantity</code> covers positions 0 and 1. The reader exposes a fact about that region, <code>MAX(quantity) = 8</code>. ScanDAL can exclude both positions for <code>quantity &gt; 10</code>. For <code>quantity &gt; 5</code>, it still has to identify the matching position. Neither decision depends on how Parquet represents a page.</p>
-    <p>A reader that only excludes regions can still return rows that fail the predicate. In that case the query engine retains the filter and needs its inputs. The <a href="contract.html">query contract</a> records which operations ScanDAL performs exactly, so the engine can tell when it is safe to delegate the sum.</p>
+    <p>In P the first page of <code>quantity</code> covers positions 0 and 1. The reader exposes a fact about that region, <code>MAX(quantity) = 8</code>. Scandal can exclude both positions for <code>quantity &gt; 10</code>. For <code>quantity &gt; 5</code>, it still has to identify the matching position. Neither decision depends on how Parquet represents a page.</p>
+    <p>A reader that only excludes regions can still return rows that fail the predicate. In that case the query engine retains the filter and needs its inputs. The <a href="contract.html">query contract</a> records which operations Scandal performs exactly, so the engine can tell when it is safe to delegate the sum.</p>
   </section>
   <figure class="fig" id="fig-parquet-read" data-fig="1.1" data-h="300" data-h-sm="360" data-illustrative>
     <div class="fig-controls" role="group" aria-label="Parquet read steps">
@@ -79,11 +79,11 @@ Score     20 30   60 80   10 90  100 70</code></pre>
     <pre><code>Row              0   1   2   3   4   5   6   7
 Quantity pages  [  A  ] [  B  ] [  C  ] [  D  ]
 Price pages     [      0      ] [      1      ]</code></pre>
-    <p>The first page of <code>price</code> also contains 350 and 450 for positions 2 and 3. If ScanDAL requests those two prices, the Parquet reader needs the whole page, including the two prices from A. A file that starts a new page of <code>price</code> at position 2 lets the reader omit those bytes. The same selection produces a different read plan.</p>
+    <p>The first page of <code>price</code> also contains 350 and 450 for positions 2 and 3. If Scandal requests those two prices, the Parquet reader needs the whole page, including the two prices from A. A file that starts a new page of <code>price</code> at position 2 lets the reader omit those bytes. The same selection produces a different read plan.</p>
 
     <h2 id="six-problems">The reader interface</h2>
     <p>By the time we have a batch to filter, we’ve already paid to fetch its inputs. To apply a filter early enough to save those reads, query engines often implement their own format-specific planning. Each engine then has to solve much the same problem for every format it supports.</p>
-    <p>ScanDAL makes the intermediate selection part of the interface. The planner can ask for prices at positions {2, 3, 5} and compare the operations offered for those positions. The format determines which byte ranges and decoding steps each operation requires. The scheduler can then weigh those costs against other work in the same scan.</p>
+    <p>Scandal makes the intermediate selection part of the interface. The planner can ask for prices at positions {2, 3, 5} and compare the operations offered for those positions. The format determines which byte ranges and decoding steps each operation requires. The scheduler can then weigh those costs against other work in the same scan.</p>
     <div class="tbl-scroll">
       <table class="tbl stack">
         <thead><tr><th>Decision</th><th>What changes it in our query</th></tr></thead>
@@ -104,7 +104,7 @@ Price pages     [      0      ] [      1      ]</code></pre>
 FROM orders
 ORDER BY score DESC
 LIMIT 100</code></pre>
-    <p>The revenue scan never opens H, but the ranking query can start delivering from it. H’s scores descend from 196 to 101, all higher than P’s maximum of 100. That establishes the first 96 results before ScanDAL reads P’s scores. Ranking P then selects positions 6, 5, 3 and 7 in that order, so only four descriptions from P are needed.</p>
+    <p>The revenue scan never opens H, but the ranking query can start delivering from it. H’s scores descend from 196 to 101, all higher than P’s maximum of 100. That establishes the first 96 results before Scandal reads P’s scores. Ranking P then selects positions 6, 5, 3 and 7 in that order, so only four descriptions from P are needed.</p>
 
     <h3 id="join">Join filters</h3>
     <pre><code>SELECT *
@@ -132,12 +132,12 @@ WHERE customers.country = &#x27;NZ&#x27;</code></pre>
     <ul>
       <li>The <a class="term" data-term="query-engine" href="glossary.html#g-query-engine">query engine</a> translates the SQL into a <a class="term" data-term="request" href="glossary.html#g-request">scan request</a>. It specifies the meaning of the comparisons, multiplication and sum.</li>
       <li>The table format supplies H’s destination. The file format describes regions in P, their statistics and how to access selected values.</li>
-      <li>ScanDAL uses those facts to exclude H and narrow the price selection in P. It schedules the reads and computations needed for that selection.</li>
+      <li>Scandal uses those facts to exclude H and narrow the price selection in P. It schedules the reads and computations needed for that selection.</li>
       <li>The host supplies memory, issues the reads and runs the computations. The query engine finishes any operations it retains.</li>
     </ul>
 
     <h2 id="mxn">The M × N problem</h2>
-    <p>With separate integrations, adding a query engine requires a way to pass row selections to each reader. With ScanDAL, the engine sends a predicate through one adapter. Each format implements access to selected positions once. A format without sparse access can satisfy the same request by decoding an array and gathering the selected values.</p>
+    <p>With separate integrations, adding a query engine requires a way to pass row selections to each reader. With Scandal, the engine sends a predicate through one adapter. Each format implements access to selected positions once. A format without sparse access can satisfy the same request by decoding an array and gathering the selected values.</p>
   </section>
   <figure class="fig" id="fig-mxn" data-fig="1.3" data-h="400" data-h-sm="560" data-illustrative>
     <div class="fig-stage" role="group" aria-label="Scanners needed for five formats and six engines, without and with a scan engine"></div>

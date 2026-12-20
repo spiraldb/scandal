@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>Sans-IO execution · The ScanDAL Explainer</title>
+<title>Sans-IO execution · The Scandal Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -16,7 +16,7 @@
   <header class="chapter-head">
     <p class="eyebrow"><a href="index.html#part-5">Part V — Integration</a> · Chapter 18</p>
     <h1>Sans-IO execution</h1>
-    <p class="lede">ScanDAL schedules I/O without performing any. The host tells the core what has happened and polls it for work. The core can ask the host to submit reads, run a computation or wait for a particular event, then return control without blocking the calling thread.</p>
+    <p class="lede">Scandal schedules I/O without performing any. The host tells the core what has happened and polls it for work. The core can ask the host to submit reads, run a computation or wait for a particular event, then return control without blocking the calling thread.</p>
   </header>
   <nav class="toc" aria-label="On this page"></nav>
   <section class="prose">
@@ -69,7 +69,7 @@ worker.drive(ctx, executor) → ScanWorkerProgress
     <p>A failed read has different consequences depending on which operation needed it. If position 5 still contributes, losing its price makes the sum unknowable. The run reports one terminal error and drains outstanding work. An index can return <code>IndexEvidence::Unknown</code> to leave the predicate for evaluation on the data. An error returned by the provider propagates to the scan.</p>
 
     <h3 id="tickets">Shared reads</h3>
-    <p>Two morsels share ticket 41 for [64, 72). A proof eliminates the first morsel, so ScanDAL detaches its waiter. The second morsel still needs the price. Cancelling the entire run detaches that last waiter and lets the host cancel the transfer.</p>
+    <p>Two morsels share ticket 41 for [64, 72). A proof eliminates the first morsel, so Scandal detaches its waiter. The second morsel still needs the price. Cancelling the entire run detaches that last waiter and lets the host cancel the transfer.</p>
     <pre><code>Event                     Waiters   Bytes held   Output
 Submit ticket 41              2          8         —
 First morsel detaches          1          8         —

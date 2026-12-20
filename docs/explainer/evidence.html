@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>Measuring a scan engine · The ScanDAL Explainer</title>
+<title>Measuring a scan engine · The Scandal Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -67,7 +67,7 @@
     <h2 id="method">Comparable units of work</h2>
     <p>In the TPC-H Q6 example used in the <a href="plan.html#fig-zone-strip">zone diagram</a>, the scan sums discounted sales for shipments in 1994 within a discount range and a quantity limit. The illustrative layout distributes 6,000,008 rows across 733 zones of up to 8,192 rows. The coarser layout divides the same rows into seven groups of up to a million rows.</p>
     <p>Of the 140 zones overlapping 1994, 82 lie entirely within it. The scan needs individual date comparisons in the remaining 58. Using only row group statistics leaves two groups, both of which cross a boundary of the year. A Parquet reader with a page index can refine those bounds before filtering. Two groups can require more comparisons than 58 zones because the groups contain many more rows.</p>
-    <p>A decoder can skip comparisons while reading the same compressed input. Conversely, a merged read can transfer bytes for rows that the worker never decodes. To separate these effects, ScanDAL counts the union of demanded ranges, physical bytes transferred, values decoded and speculative bytes with no eventual consumer.</p>
+    <p>A decoder can skip comparisons while reading the same compressed input. Conversely, a merged read can transfer bytes for rows that the worker never decodes. To separate these effects, Scandal counts the union of demanded ranges, physical bytes transferred, values decoded and speculative bytes with no eventual consumer.</p>
 
     <h3 id="tpch-configs">Page coverage</h3>
     <p>Eight matching rows on one 64 KiB page require 64 KiB. The same eight rows on eight different pages require 512 KiB. A gather can also read gaps when it combines distant requests. The figure isolates the cost of transferring consecutive pages in a single request at 100 MiB/s with no cache hits.</p>
@@ -99,8 +99,8 @@
 
     <h3 id="measured-overlap">When an aggregate limits parallelism</h3>
     <p>Consider <code>SELECT SUM(adv_engine_id), COUNT(*), AVG(region_id) FROM hits</code> on ten million synthetic rows. Can workers safely add values in different orders?</p>
-    <p>ScanDAL uses the row count and column bounds to check. Ten million Int32 values fit in an Int64 sum. The region IDs range from 0 to 249, so even their largest possible sum here is exactly representable in Float64. Workers can accumulate partial sums independently and combine them before the final division.</p>
-    <p>Compare CB-Q2 with the individual SUM and AVG controls in the <a href="../benchmarks.html#scaling">physical core sweep</a>. Look at both elapsed time and speedup. A reader with a low single-core cost can finish first even when its speedup is smaller.</p>
+    <p>Scandal uses the row count and column bounds to check. Ten million Int32 values fit in an Int64 sum. The region IDs range from 0 to 249, so even their largest possible sum here is exactly representable in Float64. Workers can accumulate partial sums independently and combine them before the final division.</p>
+    <p>Compare CB-Q2 with the individual SUM and AVG controls in the <a href="../benchmark-archive.html#scaling">physical core sweep</a>. Look at both elapsed time and speedup. A reader with a low single-core cost can finish first even when its speedup is smaller.</p>
 
     <h2 id="rules">The cost of an optimization</h2>
     <p>A comparison between a Bloom lookup and a direct scan holds the snapshot, predicate, cache state, memory grant and storage conditions fixed. The fraction of negative lookups tells us how often the index avoids data reads. A possible hit still requires a data read. Its timing shows how much delay the lookup adds when it fails to exclude the block. Repeating the comparison with a busy queue and an empty one separates the work saved from the latency hidden.</p>

@@ -78,7 +78,11 @@ Each reader runs in a separate process. Memory-mapped accesses may bypass
 these counters. Use them to compare read volume, without inferring device
 traffic or unique file bytes.
 
-## Reading the plans
+The current Scandal worker installs the standard Scandal optimizer rules, including
+aggregate pushdown. See the [new study](../docs/benchmark-iceberg.html) for this
+configuration and the [capture instructions](scan-study.md) for its build profile.
+
+## Reading the earlier plans
 
 The [physical plans](iceberg-plans.txt) show projection and filter pushdown
 for all three readers. Scandal's scan projects `amount` and takes two filters
@@ -94,7 +98,7 @@ The Iceberg reader still allows concurrent file reads. Its default data file
 and manifest concurrency follow the available CPU count, and row group
 filtering is enabled. The harness leaves those defaults intact.
 
-## Recorded run
+## Earlier run without the additional optimizer rules
 
 [Raw samples](iceberg.csv) cover 33,554,432 rows, 16 files and 131,793,990
 Parquet bytes on an Intel Xeon 2.80 GHz, pinned to CPUs 0–3. All 90 count

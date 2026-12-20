@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>ScanDAL · The ScanDAL Explainer</title>
+<title>Scandal · The Scandal Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -17,18 +17,18 @@
     <div class="hero-field" aria-hidden="true"><canvas></canvas></div>
     <header class="chapter-head">
       <p class="eyebrow">Preface</p>
-      <h1>ScanDAL</h1>
-      <p class="lede">ScanDAL (Scanning Data Access Layer) is a scan engine for columnar data. It plans and executes scans independently of the query engine requesting the data and the format in which the data is stored.</p>
+      <h1>Scandal</h1>
+      <p class="lede">Scandal is a scan engine for columnar data. It plans and executes scans independently of the query engine requesting the data and the format in which the data is stored.</p>
     </header>
   </div>
   <section class="prose">
     <p>Many decisions that determine the cost of a scan depend on both the query and the physical organization of the data. Implementing those decisions separately for each pairing of M query engines and N storage formats creates an M × N integration problem.</p>
     <p>Each query engine translates the computation it needs into a common vocabulary of expressions, aggregates and ordering requirements. Each format describes its data as a <a href="interface.html">layout</a>, a tree whose children the scan can discover on demand. With one adapter per engine and one layout implementation per format, the same planning rules apply across all M × N combinations. A table format can incorporate a new file format by composing their layouts.</p>
-    <p>ScanDAL treats scanning as an incremental query optimization problem over a partially discovered physical representation of data. The <a href="execution.html">planner</a> revisits its decisions as it discovers more of the layout, observes the results of earlier computations and receives new constraints from the query engine.</p>
-    <p>Execution is <a href="hosts.html">sans-IO</a>. ScanDAL specifies the reads and computations that can advance the scan. The host provides memory, performs I/O and runs the computations, then reports their results. This separation lets an async runtime and a set of dedicated worker threads use the same planner and scheduler.</p>
+    <p>Scandal treats scanning as an incremental query optimization problem over a partially discovered physical representation of data. The <a href="execution.html">planner</a> revisits its decisions as it discovers more of the layout, observes the results of earlier computations and receives new constraints from the query engine.</p>
+    <p>Execution is <a href="hosts.html">sans-IO</a>. Scandal specifies the reads and computations that can advance the scan. The host provides memory, performs I/O and runs the computations, then reports their results. This separation lets an async runtime and a set of dedicated worker threads use the same planner and scheduler.</p>
 
     <h2 id="vortex">Vortex</h2>
-    <p>ScanDAL is the scan engine in Vortex, a framework for storing, scanning and computing over compressed columnar data. Vortex’s <a href="vortex.html#functions"><code>ScalarFn</code></a> and <a href="vortex.html#state"><code>AggregateFn</code></a> interfaces describe what to compute independently of how an array encodes its values. ScanDAL can therefore compute directly on compressed arrays and preserve their encodings in the query engine’s native vectors when the engine supports them.</p>
+    <p>Scandal is the scan engine in Vortex, a framework for storing, scanning and computing over compressed columnar data. Vortex’s <a href="vortex.html#functions"><code>ScalarFn</code></a> and <a href="vortex.html#state"><code>AggregateFn</code></a> interfaces describe what to compute independently of how an array encodes its values. Scandal can therefore compute directly on compressed arrays and preserve their encodings in the query engine’s native vectors when the engine supports them.</p>
     <p>The Vortex file format preserves these encodings from storage through execution. Readers for existing formats such as Parquet can use the same operations by exposing their data as Vortex arrays.</p>
     <p><a class="start-reading" href="why.html">Chapter 1 · What is a scan engine? <span aria-hidden="true">→</span></a></p>
   </section>

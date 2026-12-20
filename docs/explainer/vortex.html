@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>Expressions and computation · The ScanDAL Explainer</title>
+<title>Expressions and computation · The Scandal Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 <style>
@@ -58,7 +58,7 @@ keep          0   0   1   1   0   1   1   0</code></pre>
     <p>With eight rows, <a class="term" data-term="dictionary" href="glossary.html#g-dictionary">dictionary encoding</a> trades eight comparisons for six comparisons and eight bit lookups. That can cost more. The balance changes when millions of rows share the same few entries or when each comparison requires a string operation.</p>
 
     <h2 id="arrays">Array encodings</h2>
-    <p>A Vortex <a class="term" data-term="array" href="glossary.html#g-array">array</a> can represent the same logical column with different <a class="term" data-term="encoding" href="glossary.html#g-encoding">encodings</a>. A dictionary can itself have compressed codes. When an operation can work directly on compressed codes, ScanDAL avoids converting the array to <a class="term" data-term="canonical" href="glossary.html#g-canonical">canonical form</a>.</p>
+    <p>A Vortex <a class="term" data-term="array" href="glossary.html#g-array">array</a> can represent the same logical column with different <a class="term" data-term="encoding" href="glossary.html#g-encoding">encodings</a>. A dictionary can itself have compressed codes. When an operation can work directly on compressed codes, Scandal avoids converting the array to <a class="term" data-term="canonical" href="glossary.html#g-canonical">canonical form</a>.</p>
     <div class="tbl-scroll">
       <table class="tbl stack">
         <thead><tr><th>Representation</th><th>Example</th><th>Possible shortcut</th></tr></thead>
@@ -119,7 +119,7 @@ keep          0   0   1   1   0   1   1   0</code></pre>
     <pre><code>Dictionary       [5, 20]
 Page 0 codes     [0, 1, —]     →   [5, 20, NULL]
 Page 1 plain     [31, 8]       →   [31, 8]</code></pre>
-    <p>The dictionary excludes 31, so ScanDAL needs no codes from the first region. The second region supplies the sole match at position 3. Extending the dictionary proof across the whole column chunk loses that row.</p>
+    <p>The dictionary excludes 31, so Scandal needs no codes from the first region. The second region supplies the sole match at position 3. Extending the dictionary proof across the whole column chunk loses that row.</p>
   </section>
 </main>
 <div id="sp-chapter-foot"></div>

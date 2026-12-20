@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>Row domains and transformations · The ScanDAL Explainer</title>
+<title>Row domains and transformations · The Scandal Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -31,7 +31,7 @@ Value       A   B   C   D   E   F</code></pre>
     <p>For each selected parent in <code>{0, 3}</code>, two consecutive offsets bound its elements. The union of [0, 2) and [3, 6) gives <strong>{0, 1, 3, 4, 5}</strong>. Until those offsets arrive, the element reader cannot translate the selection into byte ranges. This dependency can give a small offsets read priority over a much larger transfer.</p>
 
     <h3 id="length">List lengths</h3>
-    <p>For the projection <code>list_len(items)</code>, ScanDAL subtracts each offset from the next. The offsets [0, 2, 3, 3, 6] give lengths [2, 1, 0, 3]. A null element occupies a slot and counts toward the length. A null list returns null, so if parent 3 is null the result is [2, 1, 0, null].</p>
+    <p>For the projection <code>list_len(items)</code>, Scandal subtracts each offset from the next. The offsets [0, 2, 3, 3, 6] give lengths [2, 1, 0, 3]. A null element occupies a slot and counts toward the length. A null list returns null, so if parent 3 is null the result is [2, 1, 0, null].</p>
     <p>When offsets and parent validity are independently readable, this projection removes the entire element subtree from the read plan. Even if each element is a struct, none of its fields need decoding. If the format stores the list boundaries together with element data, the reader may still have to fetch those bytes.</p>
 
     <h3 id="back">From elements back to lists</h3>
@@ -68,7 +68,7 @@ struct Address {
 Visible                   1   0
 Gather indices            1   0   1
 Visibility after gather   0   1   0</code></pre>
-    <p>ScanDAL can intersect with visibility before fetching or carry the visibility bits through the same gather. The first route avoids a price read for 5. The second works when the delete vector arrives after the buffer. Both remove <em>every</em> reference to the deleted row. Any aggregate over the buffer must wait for that decision.</p>
+    <p>Scandal can intersect with visibility before fetching or carry the visibility bits through the same gather. The first route avoids a price read for 5. The second works when the delete vector arrives after the buffer. Both remove <em>every</em> reference to the deleted row. Any aggregate over the buffer must wait for that decision.</p>
 
     <h2 id="dictionary">Shared dictionaries</h2>
     <p>Blocks A and B of P share a dictionary in which code 1 means US. A contains codes [0, 1] and B contains [1, 1]. A test on dictionary entry 1 applies to both blocks. Mapping that answer through the codes selects local position {1} in A and {0, 1} in B.</p>
@@ -89,7 +89,7 @@ Visibility after gather   0   1   0</code></pre>
     <p>Skipping A leaves B at file positions 2 and 3. A delete at 3 therefore removes B’s local position 1, even if B is the first block the scan delivers. In reverse traversal D arrives first, but its two rows still have addresses 6 and 7. The scan derives original row numbers from physical extents, independently of how many rows it has returned.</p>
 
     <h3 id="unknown">Global row numbers</h3>
-    <p>To assign a global row number we need exact extents for all preceding files. An estimate that’s off by two shifts every subsequent address by two. ScanDAL keeps the file-local identity until the missing extents are known, and resolves them before delivery if the query requests global positions.</p>
+    <p>To assign a global row number we need exact extents for all preceding files. An estimate that’s off by two shifts every subsequent address by two. Scandal keeps the file-local identity until the missing extents are known, and resolves them before delivery if the query requests global positions.</p>
   </section>
 </main>
 <div id="sp-chapter-foot"></div>

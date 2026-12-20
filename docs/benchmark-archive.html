@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Research archive · Scandal</title>
+<link rel="icon" href="explainer/assets/favicon.svg">
+<script src="explainer/appearance.js"></script>
+<link rel="stylesheet" href="explainer/styles.css">
+<link rel="stylesheet" href="site.css">
+</head>
+<body data-site="benchmarks">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<noscript><nav><a href="index.html">Overview</a> · <a href="benchmarks.html">Benchmarks</a> · <a href="docs.html">Documentation</a> · <a href="explainer/index.html">The Book</a></nav></noscript>
+<div class="layout">
+<main id="main">
+<a href="benchmarks.html">← All studies</a>
+<h1>Research archive</h1>
+<p>Exploratory measurements from December 2026. Most use base 57397a83. The DuckDB core study and the merge page-size comparison come from separate captures. These controls and fixtures vary across experiments. Compare within each chart.</p>
+<div class="links"><a href="measurements/xeon-20261219-v2/manifest.json">Source manifest</a><a href="results.md">Selected captures</a><a href="benchmark-sql.html">SQL</a><a href="benchmark-storage.html">Live S3</a><a href="benchmark-lance.html">Lance</a><a href="benchmark-iceberg.html">Iceberg</a></div>
+<h2 id="storage">Storage</h2>
+<div class="v2-subsection" id="storage-latency">
+  <h3>Storage latency sweep (TTFB)</h3>
+  <p>End-to-end DataFusion time on TPC-H SF1 as simulated object-storage TTFB rises from local NVMe through remote WAN latency. Inspect any tick to compare first-batch latency, GET counts, and bytes read as a fraction of the dataset.</p>
+  <figure class="v2-panel" data-v2-latency aria-label="Storage latency sweep chart"></figure>
+</div>
+
+<div class="v2-subsection" id="storage-cold">
+  <h3>Cold disk versus warm page cache (TPC-H SF10)</h3>
+  <p>Dropping the OS page cache before each timed run lets us compare cold and warm runs. Disk bytes come directly from <code>/proc/self/io</code> alongside warm and cold elapsed medians.</p>
+  <figure class="v2-panel" data-v2-cold aria-label="Cold disk versus warm page cache comparison"></figure>
+</div>
+
+<div class="v2-subsection" id="storage-duck-s3">
+  <h3>DuckDB 5-way on cold simulated 30 ms S3</h3>
+  <p>Five reader paths inside DuckDB 2.0 on TPC-H SF1. Catalog metadata stays warm. Data blocks start cold and the local store simulates 30 ms of latency per request.</p>
+  <figure class="v2-panel" data-v2-duck-s3 aria-label="DuckDB 5-way simulated S3 comparison"></figure>
+</div>
+
+<h2 id="scaling">Scaling, layout &amp; memory</h2>
+<p>These experiments change core count, layout, width or memory budget. The core sweep shows elapsed time first. Speedup compares each reader with its own single-core run.</p>
+
+<div class="v2-subsection" id="scaling-cores">
+  <h3>Symmetric 1–16 pinned physical core scaling</h3>
+  <p>Workers and pinned physical cores rise together across DuckDB 2.0 and DataFusion 56 on warm local NVMe. The three-query total adds the medians of Q1, Q6 and Q12.</p>
+  <figure class="v2-panel" data-v2-cores aria-label="Pinned physical core scaling sweep"></figure>
+  <div class="links"><a download href="measurements/xeon-20261219-cores/samples.csv">Download DuckDB samples ↓</a><a href="measurements/xeon-20261219-cores/README.md">Core-pinning details →</a><a href="explainer/parallel.html#scale">Understanding scaling efficiency →</a></div>
+</div>
+
+<div class="v2-subsection" id="scaling-rg">
+  <h3>Coarse row-group layout resilience</h3>
+  <p>The 122K control is from 7215627b and the 1M experiment uses base 57397a83. Both layout and build differ, so timing changes cannot be attributed to row-group size alone.</p>
+  <figure class="v2-panel" data-v2-rg aria-label="Coarse row-group layout resilience comparison"></figure>
+</div>
+
+<div class="v2-subsection" id="scaling-wide">
+  <h3>Ultra-wide schema scaling (1K → 10K columns)</h3>
+  <p>Projecting five columns out of wide tables stresses footer parsing, schema resolution, and range planning on both NVMe and simulated 30 ms object storage.</p>
+  <figure class="v2-panel" data-v2-wide aria-label="Ultra-wide schema scaling comparison"></figure>
+</div>
+
+<div class="v2-subsection" id="scaling-memory">
+  <h3>Bounded-memory TPC-H SF10</h3>
+  <p>Running analytical scans over 60 million lineitem rows under explicit Scandal segment budgets and shared DataFusion <code>FairSpillPool</code> ceilings. Every run verifies zero leaked pool bytes at query completion.</p>
+  <figure class="v2-panel" data-v2-memory aria-label="Bounded-memory SF10 results"></figure>
+</div>
+
+<h2 id="primitives">Beyond flat scans</h2>
+<p>Flat table scans are only one slice of a scan engine. These suites isolate adaptive late materialization, sorted log search, opt-in optimizer rules, nested shredding, zero-recompression compaction, point lookups, and positional delete pushdown.</p>
+
+<div class="v2-subsection" id="primitives-selectivity">
+  <h3>Late materialization selectivity crossover</h3>
+  <p>Evaluating a clustered, non-min/max-prunable predicate over 20 columns with 12 wide strings reveals where eager reads cross over late materialization.</p>
+  <figure class="v2-panel" data-v2-selectivity aria-label="Selectivity crossover sweep"></figure>
+  <div class="links"><a href="explainer/materialization.html">Late materialization chapter →</a></div>
+</div>
+
+<div class="v2-subsection" id="primitives-hippodrome">
+  <h3>Hippodrome — cold OTel log search</h3>
+  <p>Nine OpenTelemetry log queries grouped into counts, group-bys, and selective log fetches over sorted shards. Switch between cold simulated 30 ms S3 and local NVMe to separate remote I/O avoidance from decode cost.</p>
+  <figure class="v2-panel" data-v2-hippodrome aria-label="Hippodrome OTel log benchmark"></figure>
+</div>
+
+<div class="v2-subsection" id="primitives-pushdowns">
+  <h3>What changed with optimizer rules?</h3>
+  <p>Compare Scandal with its optimizer rules enabled against the same reader without the additional rules. Some queries ran more slowly with pushdown. Those cases help identify work to optimize. DataFusion’s Parquet reader provides a reference.</p>
+  <figure class="v2-panel" data-v2-pushdowns aria-label="Optimizer rules on and off"></figure>
+</div>
+
+<div class="v2-subsection" id="primitives-nested">
+  <h3>Nested &amp; semi-structured scans over 30 ms S3</h3>
+  <p>Full and selective scans over nested list/struct payloads comparing Scandal’s Vortex adaptive and always-late paths against shredded Parquet and native <code>parquet-rs</code>.</p>
+  <figure class="v2-panel" data-v2-nested aria-label="Nested scan comparison over simulated S3"></figure>
+</div>
+
+<div class="v2-subsection" id="primitives-lsm">
+  <h3>LSMBench — zero-recompression compaction</h3>
+  <p>Compacting four sorted SST runs across increasing disjointness under <code>KeepAll</code> and last-writer-wins (<code>LWW</code>) policies. Disjoint zones can pass straight through without decoding or recompressing.</p>
+  <figure class="v2-panel" data-v2-lsm aria-label="LSM compaction benchmark"></figure>
+  <details>
+    <summary>Sorted merge page-size trade-off (8K versus 65K rows per page)</summary>
+    <div class="v2-block" data-v2-merge-pages></div>
+    <p class="note">Smaller pages deliver the first batch faster because the first merge wave finishes sooner, but add sequential round trips on remote object storage. See the <a href="explainer/patterns.html#merge">merge walkthrough →</a></p>
+  </details>
+</div>
+
+<div class="v2-subsection" id="primitives-probes">
+  <h3>Batch point lookups (RandomProbe)</h3>
+  <p>Batches of 1,000 Zipf-distributed row IDs with cold scan-pollution waves against sorted TPC-H lineitem, comparing concurrent and streaming <code>parquet-rs</code> baselines against Scandal uncached and with S3-FIFO + pinned caching.</p>
+  <figure class="v2-panel" data-v2-probes aria-label="RandomProbe point lookup comparison"></figure>
+</div>
+
+<h2 id="runtime">Multi-query runtime &amp; caching</h2>
+<p>Concurrent queries compete for memory, file footers, and decoded blocks. The chart compares a shared <code>ScanRuntime</code> under seven simultaneous TPC-H queries and measures tiered <code>KvCache</code> reuse across repeated predicates and aggregates.</p>
+
+<div class="v2-subsection" id="runtime-concurrent">
+  <h3>Seven-query concurrent ScanRuntime</h3>
+  <p>Running seven TPC-H SF1 queries simultaneously inside a shared memory pool and segment budget. Both isolated and shared Scandal modes verify exact parity and zero leaked bytes at shutdown.</p>
+  <figure class="v2-panel" data-v2-runtime aria-label="Concurrent multi-query runtime benchmark"></figure>
+</div>
+
+<div class="v2-subsection" id="runtime-kvcache">
+  <h3>Tiered KvCache waterfall</h3>
+  <p>Cold misses, tier-1 cross-query conjunct bitmap reuse, tier-2 split and aggregate hits, and second-hit admission policy across both Parquet and Vortex.</p>
+  <figure class="v2-panel" data-v2-kvcache aria-label="Tiered KvCache waterfall comparison"></figure>
+</div>
+
+<h2 id="datasets">Datasets &amp; file footprints</h2>
+<p>Recorded sizes for selected datasets, highlighting format footprint differences where both Parquet and Vortex files are published.</p>
+<div class="v2-block scroll" data-v2-datasets></div>
+
+</main>
+<nav class="contents" aria-label="On this page"></nav>
+</div>
+<script src="explainer/shell.js"></script>
+<script src="site.js"></script>
+<script src="benchmarks-data.js"></script>
+<script src="benchmarks-v2.js"></script>
+</body>
+</html>

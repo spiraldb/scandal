@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>Late materialization · The ScanDAL Explainer</title>
+<title>Late materialization · The Scandal Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 <style>
@@ -41,7 +41,7 @@ Distributed
     <p>On local NVMe, a separate request for each matching page can be economical if the device supports enough concurrent reads. For an object store with one request slot, each additional request adds another round trip. For example, two 64 KiB pages separated by one unused page can transfer in one 192 KiB request. At 100 MiB/s the extra page adds 0.625 ms of transfer time. This merge saves time if it removes a 12 ms wait. It costs time if the requests overlap completely and bandwidth limits throughput.</p>
 
     <h3 id="stages">Stages of materialization</h3>
-    <p>ScanDAL tests product IDs and records the matches in a <a class="term" data-term="selection-mask" href="glossary.html#g-selection-mask">selection mask</a>. The matching positions identify the description codes and image offsets to read. An image’s start and end offsets give the byte range for its contents. ScanDAL can merge nearby ranges in the same object if the combined read fits the grant. Descriptions can stay encoded until the consumer needs the strings.</p>
+    <p>Scandal tests product IDs and records the matches in a <a class="term" data-term="selection-mask" href="glossary.html#g-selection-mask">selection mask</a>. The matching positions identify the description codes and image offsets to read. An image’s start and end offsets give the byte range for its contents. Scandal can merge nearby ranges in the same object if the combined read fits the grant. Descriptions can stay encoded until the consumer needs the strings.</p>
     <p>The stages of <a class="term" data-term="late-materialization" href="glossary.html#g-late-materialization">late materialization</a> can be scheduled independently. If the image offsets are cached, the format can identify the required byte ranges as soon as the selection arrives. Otherwise the offset read itself lies on the path to the image transfer. Reading offsets alongside product IDs can remove that wait at the cost of fetching offsets for products that fail the filter.</p>
 
     <h2 id="rank">Top-K gathers</h2>
@@ -63,7 +63,7 @@ Distributed
     <p>The two description ranges become known at the same time. With two slots and a 12 ms wait per request, we can fetch both in about 12 ms if the transfer itself is cheap. Combining them saves a request and costs 32 extra bytes. It buys us almost nothing in elapsed time.</p>
     <p>The score read determines which descriptions to request, so its latency adds to the latency of the gather. If reading scores also takes 12 ms, waiting for them and then fetching the descriptions takes about 24 ms. Reading all descriptions in parallel with scores can reduce the time to 12 ms with enough slots and bandwidth, but transfers 256 bytes of descriptions instead of 128. The sorted file’s 96 descriptions are certain to be needed, so their transfer can start immediately without that risk.</p>
     <h2 id="counts">Decode counts</h2>
-    <p>The <a href="plan.html#fig-zone-strip">date bounds</a> in the TPC-H Q6 layout let ScanDAL skip the date comparison in zones entirely inside the requested year. The discount test supplies one input to the product, so only extended price remains to be fetched for the surviving rows.</p>
+    <p>The <a href="plan.html#fig-zone-strip">date bounds</a> in the TPC-H Q6 layout let Scandal skip the date comparison in zones entirely inside the requested year. The discount test supplies one input to the product, so only extended price remains to be fetched for the surviving rows.</p>
   </section>
   <figure class="fig" id="fig-morsel-phases" data-fig="10.1" data-h="300" data-h-sm="360" data-illustrative>
     <div class="fig-controls" role="group" aria-label="Morsel step controls"></div>

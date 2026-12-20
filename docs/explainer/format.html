@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>Implementing a format · The ScanDAL Explainer</title>
+<title>Implementing a format · The Scandal Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -34,7 +34,7 @@
     <p>Our first implementation requests [0, 416) for any nonempty selection. The host supplies those bytes and the scratch space. We decode the struct and return the selected positions in increasing physical order. A caller that needs duplicates or a different order retains a <a href="domains.html#selection">gather permutation</a>.</p>
 
     <h2 id="columns">Field access</h2>
-    <p>To let the planner prune fields, we can replace the single leaf with a <code>Struct</code> containing one leaf per field. ScanDAL follows the dependencies of the projection and filter expressions to find the leaves it needs. We can apply exactly the same trick to a nested struct.</p>
+    <p>To let the planner prune fields, we can replace the single leaf with a <code>Struct</code> containing one leaf per field. Scandal follows the dependencies of the projection and filter expressions to find the leaves it needs. We can apply exactly the same trick to a nested struct.</p>
     <p>The <a href="trace.html#timeline">scan timelines</a> use this byte layout for file P. The directory and country dictionary are already in memory.</p>
     <div class="tbl-scroll">
       <table class="tbl stack">

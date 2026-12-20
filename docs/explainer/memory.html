@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>Memory and backpressure · The ScanDAL Explainer</title>
+<title>Memory and backpressure · The Scandal Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -59,14 +59,14 @@ One read, retain [88, 120) as a view     120      8</code></pre>
     <p>The scheduler can avoid the merge if it knows the keys outlive the other fields. If the merged read has already finished, the worker can copy the keys to space reserved for output and release the input before requesting more. Charging only the visible slice hides the very constraint that distinguishes these schedules.</p>
 
     <h2 id="in-flight">Consumer backpressure</h2>
-    <p>When the consumer pauses, ScanDAL limits how many later batches can wait and how many bytes they can hold. It stops admitting work that only grows the backlog. The host can still retire submitted reads within their reservations and finish the ordered head. A wakeup from the consumer resumes delivery. A <a class="term" data-term="in-flight-budget" href="glossary.html#g-in-flight-budget">request limit</a> alone cannot bound decoded arrays or a retained dictionary.</p>
+    <p>When the consumer pauses, Scandal limits how many later batches can wait and how many bytes they can hold. It stops admitting work that only grows the backlog. The host can still retire submitted reads within their reservations and finish the ordered head. A wakeup from the consumer resumes delivery. A <a class="term" data-term="in-flight-budget" href="glossary.html#g-in-flight-budget">request limit</a> alone cannot bound decoded arrays or a retained dictionary.</p>
 
     <h3 id="queries">Input and output lifetimes</h3>
     <p>A worker can release its inputs as soon as it updates a sum. Ranking retains keys and addresses until the winners are known. If the gather copies values into a compact output array, both the input buffers and that array count toward peak memory during the copy.</p>
     <p>The join can share a customer-ID vector across matching and projection. A slow consumer can hold it after the hash lookup finishes. A scheduler choosing between another speculative lookup and completing that batch favors the operation that releases the retained allocation.</p>
 
     <h2 id="oversize">Operations larger than the grant</h2>
-    <p>A range can split at any boundary where the format supports independent decoding. For a decode that needs more than the entire grant, the host either offers more capacity or returns a resource error. Waiting is safe only if a grant change or a release can wake the run. If all holders need the same exhausted account to finish, ScanDAL reports the cycle.</p>
+    <p>A range can split at any boundary where the format supports independent decoding. For a decode that needs more than the entire grant, the host either offers more capacity or returns a resource error. Waiting is safe only if a grant change or a release can wake the run. If all holders need the same exhausted account to finish, Scandal reports the cycle.</p>
   </section>
 </main>
 <div id="sp-chapter-foot"></div>

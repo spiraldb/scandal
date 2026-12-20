@@ -35,21 +35,21 @@
     canon: canon,
 
     // Benchmark labels. `series` is the fixed chart-series slot (Fig.seriesClass(id) -> "is-series-N").
-    // Ids are stable; only the display text carries the product name (ScanDAL, on Vortex as its substrate).
+    // Ids are stable; only the display text carries the product name (Scandal, on Vortex as its substrate).
     labels: {
-      "scandal-df-vx": { long: "ScanDAL (Vortex files) on DataFusion", short: "ScanDAL · Vortex", series: 1 },
-      "scandal-df-pq": { long: "ScanDAL (Parquet files) on DataFusion", short: "ScanDAL · Parquet", series: 2 },
+      "scandal-df-vx": { long: "Scandal (Vortex files) on DataFusion", short: "Scandal · Vortex", series: 1 },
+      "scandal-df-pq": { long: "Scandal (Parquet files) on DataFusion", short: "Scandal · Parquet", series: 2 },
       "vortex-datafusion": { long: "vortex-datafusion (the upstream Vortex reader for DataFusion, baseline)", short: "vortex-datafusion", series: 3 },
       "df-parquet": { long: "DataFusion's built-in Parquet scan", short: "DataFusion Parquet", series: 4 },
       "parquet-rs": { long: "parquet-rs Arrow reader", short: "parquet-rs", series: 5 },
       "duckdb-read-parquet": { long: "DuckDB read_parquet", short: "DuckDB read_parquet", series: 6 },
       "duckdb-db": { long: "DuckDB native .duckdb storage", short: "DuckDB .duckdb", series: 4 },
-      "scandal-vortex": { long: "ScanDAL (Vortex files), no engine", short: "ScanDAL · Vortex", series: 1 },
-      "scandal-pq-vs-parquet-rs": { long: "ScanDAL (Parquet files) vs parquet-rs", short: "ScanDAL · Parquet", series: 2 },
-      "scandal-duckdb": { long: "ScanDAL on DuckDB vs DuckDB read_parquet", short: "ScanDAL · DuckDB", series: 1 },
-      "scandal-duckdb-vx": { long: "ScanDAL (Vortex files) on DuckDB", short: "ScanDAL · Vortex", series: 1 },
-      "scandal-duckdb-pq": { long: "ScanDAL (Parquet files) on DuckDB", short: "ScanDAL · Parquet", series: 2 },
-      "scandal-duckdb-db": { long: "ScanDAL (.duckdb files, pure Rust) on DuckDB", short: "ScanDAL · .duckdb", series: 3 },
+      "scandal-vortex": { long: "Scandal (Vortex files), no engine", short: "Scandal · Vortex", series: 1 },
+      "scandal-pq-vs-parquet-rs": { long: "Scandal (Parquet files) vs parquet-rs", short: "Scandal · Parquet", series: 2 },
+      "scandal-duckdb": { long: "Scandal on DuckDB vs DuckDB read_parquet", short: "Scandal · DuckDB", series: 1 },
+      "scandal-duckdb-vx": { long: "Scandal (Vortex files) on DuckDB", short: "Scandal · Vortex", series: 1 },
+      "scandal-duckdb-pq": { long: "Scandal (Parquet files) on DuckDB", short: "Scandal · Parquet", series: 2 },
+      "scandal-duckdb-db": { long: "Scandal (.duckdb files, pure Rust) on DuckDB", short: "Scandal · .duckdb", series: 3 },
       "vortex-v1": { long: "Vortex file reader v1", short: "Vortex v1", series: 3 },
       "vortex-v2": { long: "Vortex file reader v2 (scan_file)", short: "Vortex v2", series: 4 }
     },

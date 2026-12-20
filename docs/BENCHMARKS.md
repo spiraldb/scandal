@@ -1,15 +1,15 @@
-# ScanDAL Benchmarks
+# Scandal benchmarks
 
 <!-- benchmarks:start -->
-Intel Xeon 2.80 GHz, local NVMe. 8 workers, 5 warm runs per reader. We divide Scandal’s median elapsed time by the native Parquet or upstream Vortex v1 median for each query, then take the geometric mean. **Below 1 favors Scandal.**
+Base `badb4406` with local changes. Xeon 2.80 GHz, warm local files, CPUs 0-7. 8 workers, 5 warm runs per reader. We divide Scandal’s median elapsed time by the native Parquet or upstream Vortex v1 median for each query, then take the geometric mean. **Below 1 favors Scandal.**
 
 | Workload | DataFusion Parquet | DataFusion Vortex | DuckDB Parquet | DuckDB Vortex |
 | --- | ---: | ---: | ---: | ---: |
-| TPC-H SF1 · 22 queries | 0.852 | 0.833 | 0.992 | 0.828 |
-| ClickBench 10M · 9 queries | 0.717 | 0.629 | 0.844 | 0.855 |
+| TPC-H SF1 · 22 queries | 0.839 | 0.843 | 0.999 | 0.821 |
+| ClickBench 10M · 9 queries | 0.732 | 0.668 | 0.839 | 0.877 |
 <!-- benchmarks:end -->
 
-[Detailed results and sample sources](results.md) · [Run the suites](../benchmarks/README.md)
+[Studies by question or integration](benchmarks.html) · [Detailed results and sample sources](results.md) · [Run the suites](../benchmarks/README.md)
 
 ## Historical studies
 
@@ -30,7 +30,7 @@ For the restacked engine, real 30 ms waits, worker scaling and the four optimiza
 | **DataFusion simulation for new runs (`s3_30ms`)** | In-process throttled `object_store` with `30 ms` time-to-first-byte (TTFB), `100 MiB/s` throughput and a `3 MiB` token bucket. ScanDAL uses a `256 KiB` coalescing gap vs `object_store` `1 MiB` gap. |
 | **Native Baselines** | Apache DataFusion `56.0` built-in Parquet reader (`df-parquet`), DuckDB `v2.0.0` `read_parquet` (`duckdb-pq`) & native `.duckdb` storage (`duckdb-db`), `parquet-rs` `60.2` Arrow reader |
 | **DataFusion TPC-H on NVMe** | The original runs used 122,880-row Parquet groups and `pushdown_filters = true`. The simulation example below explicitly sets both options. |
-| **Correctness** | Every SQL query asserts row-count and value parity against the native baseline |
+| **Correctness** | Checks vary by harness. The 43-query ClickBench examples check row counts only. |
 
 ---
 

@@ -15,7 +15,7 @@ DUCK = ("duckdb-pq", "scandal-pq+opt", "vortex-v1", "scandal-vx+opt")
 DUCK_CURRENT = ("duckdb-pq", "scandal-pq", "vortex-v1", "scandal-vx")
 
 
-def duck_medians(stream, rounds, threads, *, current=False):
+def duck_samples(stream, rounds, threads, *, current=False):
     groups = defaultdict(dict)
     expected = 0
     for line in stream:
@@ -33,7 +33,7 @@ def duck_medians(stream, rounds, threads, *, current=False):
         if (engine in groups[query] or not isinstance(values, list) or len(values) != rounds
                 or any(type(t) not in (float, int) or not isfinite(t) or t <= 0 for t in values)):
             raise ValueError(f"duplicate or invalid DuckDB samples in {line}")
-        groups[query][engine] = median(values)
+        groups[query][engine] = values
     if not groups or len(groups) != expected:
         raise ValueError(f"expected {expected} DuckDB queries, found {len(groups)}")
     # DuckDB now registers the optimizer extension by default. Older runs
@@ -45,6 +45,12 @@ def duck_medians(stream, rounds, threads, *, current=False):
         if set(engines) != expected_readers:
             raise ValueError(f"incomplete DuckDB group {query}")
     return groups
+
+
+def duck_medians(stream, rounds, threads, *, current=False):
+    groups = duck_samples(stream, rounds, threads, current=current)
+    return {query: {engine: median(values) for engine, values in readers.items()}
+            for query, readers in groups.items()}
 
 
 def duck_summary(groups):

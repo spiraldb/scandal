@@ -1,0 +1,8 @@
+samples_ms=[415.69529500000004, 409.957872, 413.508769, 414.120109, 409.87665200000004]
+iceberg_del store=nvme delete_pct=50 reader=scandal-iceberg median_ms=413.509 gets=440 bytes=70060393 rows=524288 layout=contiguous id_sum=270582677504
+samples_ms=[1044.2992920000002, 1080.082944, 1088.123843, 1074.7517790000002, 1080.0808710000001]
+iceberg_del store=nvme delete_pct=50 reader=native-post-filter median_ms=1080.081 gets=0 bytes=0 rows=524288 layout=contiguous id_sum=270582677504
+samples_ms=[784.47588, 797.215786, 789.488101, 791.2131730000001, 789.623964]
+iceberg_del store=nvme delete_pct=50 reader=scandal-iceberg median_ms=789.624 gets=1313 bytes=135548901 rows=524288 layout=alternating id_sum=274877906944
+samples_ms=[1087.3257540000002, 1066.319017, 1120.882676, 1140.127863, 1085.8901640000001]
+iceberg_del store=nvme delete_pct=50 reader=native-post-filter median_ms=1087.326 gets=0 bytes=0 rows=524288 layout=alternating id_sum=274877906944

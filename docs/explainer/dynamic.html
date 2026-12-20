@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>Dynamic information · The ScanDAL Explainer</title>
+<title>Dynamic information · The Scandal Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -26,7 +26,7 @@
 FROM orders
 JOIN customers USING (customer_id)
 WHERE customers.country = &#x27;NZ&#x27;</code></pre>
-    <p>The engine builds a hash table of customers who live in New Zealand while ScanDAL reads <code>orders</code>. All rows in file H refer to customer 50. File P contains the eight rows below. The engine can publish customer IDs as it inserts them into the table, before it knows the complete set.</p>
+    <p>The engine builds a hash table of customers who live in New Zealand while Scandal reads <code>orders</code>. All rows in file H refer to customer 50. File P contains the eight rows below. The engine can publish customer IDs as it inserts them into the table, before it knows the complete set.</p>
     <pre><code>Block          A       B       C       D
 Position      0  1    2  3    4  5    6  7
 Customer     10 20   10 30   20 10   40 30</code></pre>
@@ -45,7 +45,7 @@ Customer     10 20   10 30   20 10   40 30</code></pre>
     <p>A range of 10 through 40 that covers all build keys also excludes H. It leaves a different obligation in P. Customers 20 and 30 lie inside the range, so the engine still needs a membership test for those rows.</p>
 
     <h3 id="resident">Pending work</h3>
-    <p>When the complete set arrives after the customer vector, ScanDAL can test membership on the eight resident integers. Position 3 fails. A queued request for its description can be withdrawn. A submitted read covering positions 2 and 3 still serves 2, but ScanDAL can skip decoding 3. If the engine already holds both rows, the join rejects 3.</p>
+    <p>When the complete set arrives after the customer vector, Scandal can test membership on the eight resident integers. Position 3 fails. A queued request for its description can be withdrawn. A submitted read covering positions 2 and 3 still serves 2, but Scandal can skip decoding 3. If the engine already holds both rows, the join rejects 3.</p>
     <p>The planner tracks which pending decisions depend on the set. A new generation can change the selection without invalidating anything we know about the file’s customer IDs.</p>
   </section>
   <section class="prose">
@@ -56,7 +56,7 @@ Customer     10 20   10 30   20 10   40 30</code></pre>
     <p>The threshold comes from distinct eligible positions, after deletes and required filtering. A worker cannot count a duplicate speculative result twice to fill the heap. Equal scores require the <a href="patterns.html#topk">ordering contract</a>. A stale, weaker cutoff causes extra work but cannot discard a winner.</p>
 
     <h2 id="effects">Work avoided</h2>
-    <p>Two runs can reject the same four rows in P and save different amounts of I/O. ScanDAL records <a href="execution.html#timing">when the engine publishes each generation</a> alongside counts of excluded regions, queued bytes withdrawn, submitted bytes no longer needed and decodes avoided.</p>
+    <p>Two runs can reject the same four rows in P and save different amounts of I/O. Scandal records <a href="execution.html#timing">when the engine publishes each generation</a> alongside counts of excluded regions, queued bytes withdrawn, submitted bytes no longer needed and decodes avoided.</p>
   </section>
 </main>
 <div id="sp-chapter-foot"></div>

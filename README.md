@@ -32,12 +32,12 @@ With N query engines and M formats, separate readers can mean N × M implementat
 ## Benchmark results
 
 <!-- benchmarks:start -->
-Intel Xeon 2.80 GHz, local NVMe. 8 workers, 5 warm runs per reader. We divide Scandal’s median elapsed time by the native Parquet or upstream Vortex v1 median for each query, then take the geometric mean. **Below 1 favors Scandal.**
+Base `badb4406` with local changes. Xeon 2.80 GHz, warm local files, CPUs 0-7. 8 workers, 5 warm runs per reader. We divide Scandal’s median elapsed time by the native Parquet or upstream Vortex v1 median for each query, then take the geometric mean. **Below 1 favors Scandal.**
 
 | Workload | DataFusion Parquet | DataFusion Vortex | DuckDB Parquet | DuckDB Vortex |
 | --- | ---: | ---: | ---: | ---: |
-| TPC-H SF1 · 22 queries | 0.852 | 0.833 | 0.992 | 0.828 |
-| ClickBench 10M · 9 queries | 0.717 | 0.629 | 0.844 | 0.855 |
+| TPC-H SF1 · 22 queries | 0.839 | 0.843 | 0.999 | 0.821 |
+| ClickBench 10M · 9 queries | 0.732 | 0.668 | 0.839 | 0.877 |
 <!-- benchmarks:end -->
 
 [Interactive results](docs/benchmarks.html) · [Per-query measurements](docs/results.md) · [Reproduce or update](benchmarks/README.md)

@@ -1,0 +1,94 @@
+33554432 rows, 16 files, 131793990 Parquet bytes
+full scandal
+ProjectionExec: expr=[count(Int64(1))@0 as count(*), sum(events.amount)@1 as sum(events.amount)]
+  AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1)), sum(events.amount)]
+    CoalescePartitionsExec
+      ScandalAggExec: format=parquet, mode=Partial, aggs=[COUNT(*), SUM(amount)]
+
+full iceberg-df
+ProjectionExec: expr=[count(Int64(1))@0 as count(*), sum(events.amount)@1 as sum(events.amount)]
+  AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1)), sum(events.amount)]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1)), sum(events.amount)]
+        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+          IcebergTableScan projection:[amount] predicate:[]
+
+full duckdb
+╭─ Ungrouped Aggregate ─────╮
+│ Aggregates: count_star(), │
+│             sum(#0)       │
+│ ~1 row                    │
+╰─────────────┬─────────────╯
+╭─ Projection ┴─────────────╮
+│ Projections: amount       │
+│ ~33,554,432 rows          │
+╰─────────────┬─────────────╯
+╭─ Iceberg Scan ────────────╮
+│ Function: ICEBERG_SCAN    │
+│ Projections: amount       │
+│ ~33,554,432 rows          │
+╰───────────────────────────╯
+
+range scandal
+ProjectionExec: expr=[count(Int64(1))@0 as count(*), sum(events.amount)@1 as sum(events.amount)]
+  AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1)), sum(events.amount)]
+    CoalescePartitionsExec
+      ScandalAggExec: format=parquet, mode=Partial, aggs=[COUNT(*), SUM(amount)], filters=2
+
+range iceberg-df
+ProjectionExec: expr=[count(Int64(1))@0 as count(*), sum(events.amount)@1 as sum(events.amount)]
+  AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1)), sum(events.amount)]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1)), sum(events.amount)]
+        FilterExec: id@0 >= 100000 AND id@0 <= 101023, projection=[amount@1]
+          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+            IcebergTableScan projection:[id,amount] predicate:[(id >= 100000) AND (id <= 101023)]
+
+range duckdb
+╭─ Ungrouped Aggregate ─────────────╮
+│ Aggregates: count_star(), sum(#0) │
+│ ~1 row                            │
+╰─────────────────┬─────────────────╯
+╭─ Projection ────┴─────────────────╮
+│ Projections: amount               │
+│ ~6,710,886 rows                   │
+╰─────────────────┬─────────────────╯
+╭─ Iceberg Scan ──┴─────────────────╮
+│ Function: ICEBERG_SCAN            │
+│ Projections: amount               │
+│ Filters:                          │
+│ (id >= 100000) AND (id <= 101023) │
+│ ~6,710,886 rows                   │
+╰───────────────────────────────────╯
+
+sparse scandal
+ProjectionExec: expr=[count(Int64(1))@0 as count(*), sum(events.amount)@1 as sum(events.amount)]
+  AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1)), sum(events.amount)]
+    CoalescePartitionsExec
+      ScandalAggExec: format=parquet, mode=Partial, aggs=[COUNT(*), SUM(amount)], filters=1
+
+sparse iceberg-df
+ProjectionExec: expr=[count(Int64(1))@0 as count(*), sum(events.amount)@1 as sum(events.amount)]
+  AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1)), sum(events.amount)]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1)), sum(events.amount)]
+        FilterExec: bucket_id@1 = 7, projection=[amount@0]
+          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+            IcebergTableScan projection:[amount,bucket_id] predicate:[bucket_id = 7]
+
+sparse duckdb
+╭─ Ungrouped Aggregate ─────╮
+│ Aggregates: count_star(), │
+│             sum(#0)       │
+│ ~1 row                    │
+╰─────────────┬─────────────╯
+╭─ Projection ┴─────────────╮
+│ Projections: amount       │
+│ ~6,710,886 rows           │
+╰─────────────┬─────────────╯
+╭─ Iceberg Scan ────────────╮
+│ Function: ICEBERG_SCAN    │
+│ Projections: amount       │
+│ Filters: bucket_id = 7    │
+│ ~6,710,886 rows           │
+╰───────────────────────────╯

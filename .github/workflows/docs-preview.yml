@@ -1,0 +1,90 @@
+name: Docs preview
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+    paths:
+      - 'docs/**'
+      - '.github/workflows/docs-preview.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-preview-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      url: ${{ steps.upload.outputs.artifact-url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          sparse-checkout: docs
+      - name: Point source links at the preview commit
+        env:
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          find docs -type f -name '*.html' -exec sed -i -E \
+            "s#https://github.com/spiraldb/scandal/(blob|tree)/develop/#https://github.com/spiraldb/scandal/\\1/$SHA/#g" {} +
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: scandal-docs-pr-${{ github.event.pull_request.number }}
+          path: docs/
+          if-no-files-found: error
+          retention-days: 30
+
+  comment:
+    needs: package
+    if: >-
+      !cancelled() && github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.action == 'closed' || needs.package.result == 'success')
+    permissions:
+      pull-requests: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number }}
+      SHA: ${{ github.event.pull_request.head.sha }}
+      ACTION: ${{ github.event.action }}
+      URL: ${{ needs.package.outputs.url }}
+    steps:
+      - name: Update the GitHub artifact link on the PR
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          comments="$repo/issues/$PR/comments"
+          marker='<!-- scandal-docs-preview -->'
+          id=$(gh api --paginate "$comments?per_page=100" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- scandal-docs-preview -->"))) | .id')
+
+          if [[ "$ACTION" == closed ]]; then
+            if [[ -n "$id" ]]; then
+              gh api --method DELETE "$repo/issues/comments/$id"
+            fi
+            exit 0
+          fi
+
+          test -n "$URL"
+          body=$(cat <<EOF
+          $marker
+          **[Download the site preview from GitHub]($URL)** · [${SHA:0:8}]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$SHA)
+
+          Sign in to GitHub, extract the ZIP and open **benchmarks.html** or **index.html** in a browser. The artifact expires after 30 days.
+          EOF
+          )
+          echo "$body" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -n "$id" ]]; then
+            gh api --silent --method PATCH "$repo/issues/comments/$id" -f body="$body"
+          else
+            gh api --silent --method POST "$comments" -f body="$body"
+          fi

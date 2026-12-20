@@ -17,6 +17,6 @@ SCANDAL_GLOSSARY.define("interface", {
     where: "hosts.html#pull", code: "ScanWorkerProgress::Compute(ComputeWork)" },
   "blocked": { def: "A worker result identifying the dependency that prevents progress. The host arranges a wakeup when the dependency changes.",
     where: "hosts.html#pull", code: "ScanWorkerProgress::Blocked" },
-  "host-adapter": { def: "The component that translates one engine’s requests into ScanDAL operations, applies the resulting guarantees to the engine plan and delivers output in the engine’s vector representation.",
+  "host-adapter": { def: "The component that translates one engine’s requests into Scandal operations, applies the resulting guarantees to the engine plan and delivers output in the engine’s vector representation.",
     where: "engine.html#embed", code: "" }
 });

@@ -1,0 +1,123 @@
+parquet native [
+    {
+        "name": "UNGROUPED_AGGREGATE",
+        "children": [
+            {
+                "name": "PROJECTION",
+                "children": [
+                    {
+                        "name": "READ_PARQUET",
+                        "children": [],
+                        "extra_info": {
+                            "Function": "READ_PARQUET",
+                            "Projections": "payload",
+                            "Estimated Cardinality": "524288"
+                        }
+                    }
+                ],
+                "extra_info": {
+                    "Projections": "payload",
+                    "Estimated Cardinality": "524288"
+                }
+            }
+        ],
+        "extra_info": {
+            "Aggregates": "sum(#0)",
+            "Estimated Cardinality": "1"
+        }
+    }
+]
+parquet scandal [
+    {
+        "name": "UNGROUPED_AGGREGATE",
+        "children": [
+            {
+                "name": "PROJECTION",
+                "children": [
+                    {
+                        "name": "SCANDAL_PARQUET",
+                        "children": [],
+                        "extra_info": {
+                            "Function": "scandal_parquet",
+                            "Projections": "payload",
+                            "Estimated Cardinality": "524288"
+                        }
+                    }
+                ],
+                "extra_info": {
+                    "Projections": "payload",
+                    "Estimated Cardinality": "524288"
+                }
+            }
+        ],
+        "extra_info": {
+            "Aggregates": "sum_no_overflow(#0)",
+            "Estimated Cardinality": "1"
+        }
+    }
+]
+parquet pushdown [
+    {
+        "name": "SCANDAL_PARQUET",
+        "children": [],
+        "extra_info": {
+            "Aggregations": "sum(payload)",
+            "Function": "scandal_parquet",
+            "Projections": "",
+            "Estimated Cardinality": "524288"
+        }
+    }
+]
+vortex native [
+    {
+        "name": "READ_VORTEX",
+        "children": [],
+        "extra_info": {
+            "Function": "Vortex Scan",
+            "Aggregations": "sum(payload)",
+            "Projections": "",
+            "Estimated Cardinality": "524288"
+        }
+    }
+]
+vortex scandal [
+    {
+        "name": "UNGROUPED_AGGREGATE",
+        "children": [
+            {
+                "name": "PROJECTION",
+                "children": [
+                    {
+                        "name": "SCANDAL_VORTEX",
+                        "children": [],
+                        "extra_info": {
+                            "Function": "scandal_vortex",
+                            "Projections": "payload",
+                            "Estimated Cardinality": "524288"
+                        }
+                    }
+                ],
+                "extra_info": {
+                    "Projections": "payload",
+                    "Estimated Cardinality": "524288"
+                }
+            }
+        ],
+        "extra_info": {
+            "Aggregates": "sum_no_overflow(#0)",
+            "Estimated Cardinality": "1"
+        }
+    }
+]
+vortex pushdown [
+    {
+        "name": "SCANDAL_VORTEX",
+        "children": [],
+        "extra_info": {
+            "Aggregations": "sum(payload)",
+            "Function": "scandal_vortex",
+            "Projections": "",
+            "Estimated Cardinality": "524288"
+        }
+    }
+]

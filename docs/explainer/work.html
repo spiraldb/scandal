@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>The anatomy of work · The ScanDAL Explainer</title>
+<title>The anatomy of work · The Scandal Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -65,7 +65,7 @@ Checks price. Still pending.
 Registers a waiter.
 Goes to sleep.</code></pre>
     <p>The host sends one completion for the read. A waiter registered after that notification can sleep indefinitely with the price already in memory.</p>
-    <p>To close this race, ScanDAL reads a version before checking the result, registers its waiter and checks the version again. If completion changes version 7 to 8 during registration, the worker sees the change and checks the result again. If completion happens later, the waiter receives the notification. A duplicated notification is harmless because the worker still has to claim C’s morsel.</p>
+    <p>To close this race, Scandal reads a version before checking the result, registers its waiter and checks the version again. If completion changes version 7 to 8 during registration, the worker sees the change and checks the result again. If completion happens later, the waiter receives the notification. A duplicated notification is harmless because the worker still has to claim C’s morsel.</p>
 
     <h2 id="completion">Completion and cancellation</h2>
     <p>The queue can be empty while the scan waits for row 5’s price. An outstanding footer read can also reveal more blocks. The run can finalize the sum only when discovery is complete and every contributing region has delivered its result or been proved empty.</p>
