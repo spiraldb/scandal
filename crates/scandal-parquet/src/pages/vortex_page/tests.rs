@@ -370,12 +370,12 @@ fn nullable_take_and_unsorted_duplicate_take() -> VortexResult<()> {
         ParquetPageData::new(
             rle_single_run(1, 0, 2),
             Encoding::RLE_DICTIONARY,
-            PhysicalType::INT32,
+            PhysicalType::INT64,
             0,
             2,
             Some(Arc::clone(&i32_dict)),
         ),
-        DType::Primitive(PType::U32, Nullability::NonNullable),
+        DType::Primitive(PType::I64, Nullability::NonNullable),
         2,
     );
     assert!(mismatched.is_err());

@@ -2,16 +2,11 @@
 //!
 //! Each decompressed flat required Parquet data page (`max_def_level == 0`,
 //! `PLAIN | RLE_DICTIONARY | PLAIN_DICTIONARY`) is wrapped as a [`ParquetPage`] Vortex array whose
-//! `execute`, `Filter`, `Dict` (`Take`), and `Slice` parent kernels perform single-pass fused
-//! decoding directly into canonical Vortex buffers.
+//! `execute`, `Filter`, and `Slice` parent kernels perform single-pass fused decoding directly into
+//! canonical Vortex buffers.
 
 mod decode;
-mod decode_dict;
-mod decode_dict_views;
-mod decode_plain;
-mod dict;
 pub(crate) mod stream;
-mod take;
 #[cfg(test)]
 mod tests;
 
@@ -19,15 +14,16 @@ use std::any::Any;
 use std::fmt::{self, Display, Formatter};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Once};
 
 use bytes::Bytes;
 use parquet::basic::{Encoding, Type as PhysicalType};
-use vortex_array::arrays::dict::{Dict, TakeExecuteAdaptor};
 use vortex_array::arrays::filter::{Filter, FilterExecuteAdaptor, FilterKernel};
 use vortex_array::arrays::slice::{Slice, SliceReduce, SliceReduceAdaptor};
+use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::DType;
+use vortex_array::dtype::{DType, DecimalType, PType};
 use vortex_array::kernel::ExecuteParentKernel;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::Scalar;
@@ -39,13 +35,13 @@ use vortex_array::{
     Array, ArrayEq, ArrayHash, ArrayId, ArrayParts, ArrayRef, ArrayView, Canonical, EqMode,
     ExecutionCtx, ExecutionResult, IntoArray,
 };
-use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexResult, vortex_ensure};
+use vortex_buffer::{Buffer, BufferMut, ByteBuffer};
+use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 use vortex_session::{SessionExt, SessionVar, VortexSession};
 
 use self::decode::is_supported_page;
-pub use self::dict::ParquetPageDict;
+use crate::pages::{PageValidity, PlainDecoder};
 
 /// Session marker guaranteeing [`register_parquet_page_kernels`] runs at most once per
 /// [`VortexSession`].
@@ -62,6 +58,172 @@ impl SessionVar for ParquetPageSession {
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
+}
+
+/// Opaque shared decoded dictionary for a single Parquet RowGroup column chunk.
+///
+/// All 4-byte LE fixed-width types share [`Self::Fixed4`] and all 8-byte LE types share
+/// [`Self::Fixed8`]; logical interpretation and decimal precision checks happen on decode.
+#[derive(Debug)]
+pub struct ParquetPageDict(pub(crate) ParquetPageDictInner);
+
+#[derive(Debug)]
+pub(crate) enum ParquetPageDictInner {
+    Fixed4(Buffer<u32>),
+    Fixed8(Buffer<u64>),
+    FlbaI128(Buffer<i128>),
+    ByteArray {
+        views: Buffer<BinaryView>,
+        backing: ByteBuffer,
+        /// Per-entry lazy UTF-8 validation bitmap (64 entries per word) for `DType::Utf8`.
+        validated: Option<Box<[AtomicU64]>>,
+    },
+}
+
+impl ParquetPageDict {
+    /// Decodes a raw Parquet dictionary page payload into a reusable, validated dictionary.
+    pub fn try_decode(
+        payload: Bytes,
+        dict_len: usize,
+        phys: PhysicalType,
+        type_length: i32,
+        dtype: &DType,
+    ) -> VortexResult<Self> {
+        vortex_ensure!(dict_len > 0, "Empty Parquet dictionary page");
+        if let DType::Extension(ext) = dtype {
+            return Self::try_decode(payload, dict_len, phys, type_length, ext.storage_dtype());
+        }
+        let inner = match (phys, dtype) {
+            (PhysicalType::INT32, DType::Primitive(PType::I32 | PType::U32, _))
+            | (PhysicalType::FLOAT, DType::Primitive(PType::F32, _)) => {
+                ParquetPageDictInner::Fixed4(decode_fixed_dict(&payload, dict_len, u32::from_le_bytes)?)
+            }
+            (PhysicalType::INT32, DType::Decimal(dec_dt, _))
+                if dec_dt.canonical_values_type() == DecimalType::I32 =>
+            {
+                ParquetPageDictInner::Fixed4(decode_fixed_dict(&payload, dict_len, u32::from_le_bytes)?)
+            }
+            (PhysicalType::INT64, DType::Primitive(PType::I64 | PType::U64, _))
+            | (PhysicalType::DOUBLE, DType::Primitive(PType::F64, _)) => {
+                ParquetPageDictInner::Fixed8(decode_fixed_dict(&payload, dict_len, u64::from_le_bytes)?)
+            }
+            (PhysicalType::INT64, DType::Decimal(dec_dt, _))
+                if dec_dt.canonical_values_type() == DecimalType::I64 =>
+            {
+                ParquetPageDictInner::Fixed8(decode_fixed_dict(&payload, dict_len, u64::from_le_bytes)?)
+            }
+            (PhysicalType::FIXED_LEN_BYTE_ARRAY, DType::Decimal(dec_dt, _))
+                if dec_dt.canonical_values_type() == DecimalType::I128
+                    && (1..=16).contains(&type_length) =>
+            {
+                let width = usize::try_from(type_length)?;
+                let expected = dict_len
+                    .checked_mul(width)
+                    .ok_or_else(|| vortex_err!("FLBA dictionary size overflow"))?;
+                vortex_ensure!(
+                    payload.len() == expected,
+                    "Invalid FLBA dictionary length: expected {expected}, got {}",
+                    payload.len()
+                );
+                let out = payload
+                    .chunks_exact(width)
+                    .map(decode::decode_be_i128)
+                    .collect();
+                ParquetPageDictInner::FlbaI128(out)
+            }
+            (PhysicalType::BYTE_ARRAY, DType::Utf8(_) | DType::Binary(_)) => {
+                vortex_ensure!(dict_len <= payload.len() / 4, "Truncated dictionary lengths");
+                let mut views = BufferMut::<BinaryView>::with_capacity(dict_len);
+                // Defer UTF-8 validation until a dictionary entry is actually referenced.
+                PlainDecoder::append_plain_views_fused(
+                    &payload,
+                    &PageValidity::NonNullable(dict_len),
+                    0,
+                    false,
+                    &mut views,
+                )?;
+                let validated = dtype
+                    .is_utf8()
+                    .then(|| (0..dict_len.div_ceil(64)).map(|_| AtomicU64::new(0)).collect());
+                ParquetPageDictInner::ByteArray {
+                    views: views.freeze(),
+                    backing: ByteBuffer::from(payload),
+                    validated,
+                }
+            }
+            _ => vortex_bail!("Unsupported ParquetPageDict ({phys:?}, {dtype})"),
+        };
+        Ok(Self(inner))
+    }
+
+    fn validate_for(&self, phys: PhysicalType, dtype: &DType) -> VortexResult<()> {
+        if let DType::Extension(ext) = dtype {
+            return self.validate_for(phys, ext.storage_dtype());
+        }
+        let ok = match (&self.0, phys, dtype) {
+            (
+                ParquetPageDictInner::Fixed4(_),
+                PhysicalType::INT32,
+                DType::Primitive(PType::I32 | PType::U32, _),
+            )
+            | (
+                ParquetPageDictInner::Fixed4(_),
+                PhysicalType::FLOAT,
+                DType::Primitive(PType::F32, _),
+            )
+            | (
+                ParquetPageDictInner::Fixed8(_),
+                PhysicalType::INT64,
+                DType::Primitive(PType::I64 | PType::U64, _),
+            )
+            | (
+                ParquetPageDictInner::Fixed8(_),
+                PhysicalType::DOUBLE,
+                DType::Primitive(PType::F64, _),
+            ) => true,
+            (ParquetPageDictInner::Fixed4(_), PhysicalType::INT32, DType::Decimal(d, _)) => {
+                d.canonical_values_type() == DecimalType::I32
+            }
+            (ParquetPageDictInner::Fixed8(_), PhysicalType::INT64, DType::Decimal(d, _)) => {
+                d.canonical_values_type() == DecimalType::I64
+            }
+            (
+                ParquetPageDictInner::FlbaI128(_),
+                PhysicalType::FIXED_LEN_BYTE_ARRAY,
+                DType::Decimal(d, _),
+            ) => d.canonical_values_type() == DecimalType::I128,
+            (
+                ParquetPageDictInner::ByteArray { validated, .. },
+                PhysicalType::BYTE_ARRAY,
+                DType::Utf8(_),
+            ) => validated.is_some(),
+            (
+                ParquetPageDictInner::ByteArray { .. },
+                PhysicalType::BYTE_ARRAY,
+                DType::Binary(_),
+            ) => true,
+            _ => false,
+        };
+        vortex_ensure!(
+            ok,
+            "ParquetPageDict variant does not match ({phys:?}, {dtype})"
+        );
+        Ok(())
+    }
+}
+
+fn decode_fixed_dict<T: Copy + 'static, const N: usize>(
+    payload: &[u8],
+    dict_len: usize,
+    from_le: fn([u8; N]) -> T,
+) -> VortexResult<Buffer<T>> {
+    let (chunks, tail) = payload.as_chunks::<N>();
+    vortex_ensure!(
+        tail.is_empty() && chunks.len() == dict_len,
+        "Invalid {N}-byte Parquet dictionary length: expected {dict_len}, got {}",
+        chunks.len()
+    );
+    Ok(chunks.iter().map(|&c| from_le(c)).collect())
 }
 
 /// Per-array metadata and payload owned by [`ParquetPage`].
@@ -157,8 +319,8 @@ impl ParquetPage {
     }
 }
 
-/// Idempotently registers [`ParquetPage`]'s fused `Filter`, `Dict` (`Take`), and `Slice`
-/// reduce/execute kernels on `session`.
+/// Idempotently registers [`ParquetPage`]'s fused `Filter` and `Slice` reduce/execute kernels on
+/// `session`.
 pub fn register_parquet_page_kernels(session: &VortexSession) {
     let marker = session.get::<ParquetPageSession>();
     marker.initialized.call_once(|| {
@@ -167,11 +329,6 @@ pub fn register_parquet_page_kernels(session: &VortexSession) {
             Filter.id(),
             ParquetPage,
             FilterExecuteAdaptor(ParquetPage),
-        );
-        kernels.register_execute_parent_kernel(
-            Dict.id(),
-            ParquetPage,
-            TakeExecuteAdaptor(ParquetPage),
         );
         kernels.register_execute_parent_kernel(Slice.id(), ParquetPage, ParquetPageSliceKernel);
         kernels.register_reduce_parent_rule(Slice, ParquetPage, &SliceReduceAdaptor(ParquetPage));
@@ -263,14 +420,13 @@ impl ArrayVTable for ParquetPage {
             return Ok(ExecutionResult::done(decode::empty_canonical(&dtype)));
         }
         let data = array.data();
-        let validity = Validity::from(dtype.nullability());
         let decoded = decode::decode_page(
             data,
             &dtype,
             data.slice_offset,
             len,
-            decode::PageSelection::All,
-            validity,
+            None,
+            Validity::from(dtype.nullability()),
             ctx.allocator(),
         )?;
         Ok(ExecutionResult::done(decoded))
@@ -285,14 +441,13 @@ impl OperationsVTable<ParquetPage> for ParquetPage {
         index: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar> {
-        let validity = Validity::from(array.dtype().nullability());
         let decoded = decode::decode_page(
             array.data(),
             array.dtype(),
             array.data().slice_offset + index,
             1,
-            decode::PageSelection::All,
-            validity,
+            None,
+            Validity::from(array.dtype().nullability()),
             ctx.allocator(),
         )?;
         decoded.execute_scalar(0, ctx)
@@ -320,14 +475,13 @@ impl FilterKernel for ParquetPage {
                 .map(|c| Some(c.into_array())),
             Mask::Values(_) => {
                 let data = array.data();
-                let validity = Validity::from(array.dtype().nullability());
                 decode::decode_page(
                     data,
                     array.dtype(),
                     data.slice_offset,
                     array.len(),
-                    decode::PageSelection::Mask(mask),
-                    validity,
+                    Some(mask),
+                    Validity::from(array.dtype().nullability()),
                     ctx.allocator(),
                 )
                 .map(Some)
@@ -338,8 +492,12 @@ impl FilterKernel for ParquetPage {
 
 impl SliceReduce for ParquetPage {
     fn slice(array: ArrayView<'_, Self>, range: Range<usize>) -> VortexResult<Option<ArrayRef>> {
-        let data = array.data().sliced(range.start);
-        ParquetPage::try_new(data, array.dtype().clone(), range.len()).map(Some)
+        ParquetPage::try_new(
+            array.data().sliced(range.start),
+            array.dtype().clone(),
+            range.len(),
+        )
+        .map(Some)
     }
 }
 

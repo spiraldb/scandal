@@ -19,9 +19,8 @@ use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
-use super::{
-    ParquetPage, ParquetPageData, ParquetPageDict, is_supported_page, register_parquet_page_kernels,
-};
+use super::decode::is_supported_page;
+use super::{ParquetPage, ParquetPageData, ParquetPageDict, register_parquet_page_kernels};
 use crate::pages::array_reader::SingleColumnRowGroup;
 use crate::pages::{DefLevelSplitter, ParquetDictDecoder};
 
