@@ -61,8 +61,9 @@ impl ParquetZoneSource {
         {
             return Ok(hit);
         }
-        let pages = ParquetStatsExtractor::extract_page_stats_for_leaf(
+        let pages = ParquetStatsExtractor::extract_page_stats_for_leaf_with_index(
             &self.metadata,
+            self.page_index(),
             self.row_group_idx,
             leaf,
             field,
@@ -171,7 +172,7 @@ impl ParquetColumnZoneSource {
             .vortex_dtype()
             .as_struct_fields_opt()?
             .field_by_index(col.0)?;
-        let index = parent.metadata.page_index()?;
+        let index = parent.page_index()?;
         index.column_index(parent.row_group_idx, leaf)?;
         index.offset_index(parent.row_group_idx, leaf)?;
         Some(Self::bind(

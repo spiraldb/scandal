@@ -311,12 +311,12 @@ impl ParquetDictDecoder {
             // All-null pages still need a valid slot for the placeholder code.
             return Self::one_zero_value_array(descr, dtype);
         }
-        PlainDecoder::decode_values_with_validity(
+        PlainDecoder::decode_present_values(
             Encoding::PLAIN,
             descr.physical_type(),
             descr.type_length(),
             buf,
-            &PageValidity::NonNullable(dict_len),
+            dict_len,
             dtype,
         )
     }
@@ -428,65 +428,21 @@ impl ParquetDictDecoder {
     }
 
     fn one_zero_value_array(descr: &ColumnDescPtr, non_null_dt: &DType) -> VortexResult<ArrayRef> {
-        if descr.physical_type() == PhysicalType::FIXED_LEN_BYTE_ARRAY {
+        if descr.physical_type() == PhysicalType::FIXED_LEN_BYTE_ARRAY
+            && matches!(non_null_dt, DType::Binary(_))
+        {
             let width = usize::try_from(descr.type_length()).unwrap_or(16).max(1);
             let zero_vec = Bytes::from(vec![0u8; width]);
-            return PlainDecoder::decode_values_with_validity(
+            return PlainDecoder::decode_present_values(
                 Encoding::PLAIN,
                 PhysicalType::FIXED_LEN_BYTE_ARRAY,
                 descr.type_length(),
                 &zero_vec,
-                &PageValidity::NonNullable(1),
+                1,
                 non_null_dt,
             );
         }
-        let zero_bytes = Bytes::from_static(&[0u8; 32]);
-        match non_null_dt {
-            DType::Bool(_) => PlainDecoder::decode_values_with_validity(
-                Encoding::PLAIN,
-                PhysicalType::BOOLEAN,
-                0,
-                &zero_bytes,
-                &PageValidity::NonNullable(1),
-                non_null_dt,
-            ),
-            DType::Primitive(p, _) => {
-                let phys = match p {
-                    vortex_array::dtype::PType::F32 => PhysicalType::FLOAT,
-                    vortex_array::dtype::PType::F64 => PhysicalType::DOUBLE,
-                    other if other.byte_width() == 8 => PhysicalType::INT64,
-                    _ => PhysicalType::INT32,
-                };
-                PlainDecoder::decode_values_with_validity(
-                    Encoding::PLAIN,
-                    phys,
-                    0,
-                    &zero_bytes,
-                    &PageValidity::NonNullable(1),
-                    non_null_dt,
-                )
-            }
-            DType::Decimal(..) => PlainDecoder::decode_values_with_validity(
-                Encoding::PLAIN,
-                PhysicalType::FIXED_LEN_BYTE_ARRAY,
-                16,
-                &zero_bytes,
-                &PageValidity::NonNullable(1),
-                non_null_dt,
-            ),
-            DType::Binary(_) | DType::Utf8(_) => PlainDecoder::decode_values_with_validity(
-                Encoding::PLAIN,
-                PhysicalType::BYTE_ARRAY,
-                0,
-                &zero_bytes,
-                &PageValidity::NonNullable(1),
-                non_null_dt,
-            ),
-            DType::Extension(ext) => {
-                let inner = Self::one_zero_value_array(descr, ext.storage_dtype())?;
-                Ok(vortex_array::arrays::ExtensionArray::try_new(ext.clone(), inner)?.into_array())
-            }
-            other => vortex_bail!("Unsupported empty dictionary value DType {other}"),
-        }
+        let scalar = vortex_array::scalar::Scalar::default_value(non_null_dt);
+        Ok(vortex_array::arrays::ConstantArray::new(scalar, 1).into_array())
     }
 }

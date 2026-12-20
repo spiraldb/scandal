@@ -254,12 +254,12 @@ impl ParquetColumnChunk {
             }
             _ => {
                 let non_null_dt = storage_dtype.as_nonnullable();
-                let decoded_present = PlainDecoder::decode_values_with_validity(
+                let decoded_present = PlainDecoder::decode_present_values(
                     enc,
                     self.col_descr.physical_type(),
                     self.col_descr.type_length(),
                     &val_bytes,
-                    &PageValidity::NonNullable(present),
+                    present,
                     &non_null_dt,
                 )?;
                 probe_decoded_present_array(&decoded_present, keys, order)?

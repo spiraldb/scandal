@@ -35,6 +35,7 @@ pub struct ParquetZoneSource {
     row_group_idx: usize,
     rg_rows: u64,
     metadata: Arc<ParquetMetaData>,
+    page_index: Option<Arc<dyn parquet::file::metadata::page_index::PageIndexProvider>>,
     schema_map: Arc<ParquetSchemaMap>,
     session: VortexSession,
     bloom_store: Arc<ParquetBloomStore>,
@@ -79,6 +80,7 @@ impl ParquetZoneSource {
             row_group_idx,
             rg_rows,
             metadata,
+            page_index: None,
             schema_map: schema_map.into(),
             session,
             bloom_store,
@@ -86,6 +88,23 @@ impl ParquetZoneSource {
             window: 0..rg_rows,
             shared_cache: RowGroupZoneCache::default(),
         }
+    }
+
+    #[must_use]
+    pub(crate) fn with_page_index(
+        mut self,
+        page_index: Option<Arc<dyn parquet::file::metadata::page_index::PageIndexProvider>>,
+    ) -> Self {
+        self.page_index = page_index;
+        self
+    }
+
+    pub(crate) fn page_index(
+        &self,
+    ) -> Option<&Arc<dyn parquet::file::metadata::page_index::PageIndexProvider>> {
+        self.page_index
+            .as_ref()
+            .or_else(|| self.metadata.page_index())
     }
 
     /// Each plan child covers one contiguous physical interval. Gaps
@@ -158,7 +177,6 @@ impl ParquetZoneSource {
     /// index for accounting or use another column's page boundaries.
     fn rejected_zones(&self, leaf: usize) -> usize {
         let Some(index) = self
-            .metadata
             .page_index()
             .and_then(|pages| pages.offset_index(self.row_group_idx, leaf))
         else {

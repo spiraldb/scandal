@@ -178,14 +178,22 @@ impl ScanWorker {
         let observe = self.registration.bindings.evidence_observer.is_some();
         self.poll_resident(filter.buffers.total_bytes(), move |io| {
             Box::pin(async move {
-                // A simple path can decode a page index just like a cross-field
-                // proof. Resolve both in one CPU turn, in predicate order.
-                let (mut filter, mut answers) = if needs_binding {
-                    io.compute(move |ctx| {
+                // Coalesce field binding, in-memory zone proofs, and reduction into one
+                // `io.compute` turn using pure synchronous `eval_resident_sync` (zero
+                // `IoScope`/`IoSession`/`IoContext`, preserves the scan's `ExecutionCtx`).
+                // On the first path that needs async work, stop and defer `path_idx..`
+                // in exact order so `Static`-before-`Dynamic` and `exhausted()` semantics
+                // are strictly preserved.
+                let (mut filter, mut answers, deferred_from, partial_progress, pre_applied) = io
+                    .compute(move |ctx| {
                         let mut filter = filter;
-                        let answers =
-                            FieldJob::evaluate(&filter.execution.morsel.plan, wave.fields, ctx)?;
-                        if !wave.pending.is_empty()
+                        let mut answers = if needs_binding {
+                            FieldJob::evaluate(&filter.execution.morsel.plan, wave.fields, ctx)?
+                        } else {
+                            Vec::new()
+                        };
+                        if needs_binding
+                            && !wave.pending.is_empty()
                             && !answers.last().is_some_and(|a| a.progress.exhausted())
                         {
                             let answered: FxHashSet<_> = answers.iter().map(|a| a.idx).collect();
@@ -198,37 +206,113 @@ impl ScanWorker {
                                 }
                             }
                         }
-                        Ok((filter, answers))
+                        filter
+                            .paths
+                            .sort_by_key(|path| path.binding.strength == ProofStrength::Dynamic);
+                        let mut deferred_from: Option<usize> = None;
+                        let mut partial_progress: Option<PruningEvidence> = None;
+                        for (path_idx, path) in filter.paths.iter_mut().enumerate() {
+                            if answers.last().is_some_and(|a| a.progress.exhausted()) {
+                                break;
+                            }
+                            if path.zones == Some(EvidenceCost::InMemory)
+                                && let Some((source, bounds)) = &path.sources.zones
+                            {
+                                let mut progress = PruningEvidence::new(bounds.len());
+                                let mut batch = ProofBatch::new(
+                                    source.as_ref(),
+                                    bounds,
+                                    path.binding.falsify.is_some()
+                                        && path.binding.satisfy.is_some(),
+                                );
+                                let mut pending = false;
+                                if let Some(proof) = &path.binding.falsify {
+                                    match batch.eval_resident_sync(proof, ctx)? {
+                                        Some(mask) => {
+                                            progress.falsify(&mask, path.binding.strength);
+                                            path.binding.falsify = None;
+                                        }
+                                        None => pending = true,
+                                    }
+                                }
+                                if !pending
+                                    && !progress.exhausted()
+                                    && let Some(proof) = &path.binding.satisfy
+                                {
+                                    match batch.eval_resident_sync(proof, ctx)? {
+                                        Some(mask) => {
+                                            progress.satisfy(
+                                                path.c_idx,
+                                                mask,
+                                                path.binding.strength,
+                                            );
+                                            path.binding.satisfy = None;
+                                        }
+                                        None => pending = true,
+                                    }
+                                }
+                                if pending {
+                                    deferred_from = Some(path_idx);
+                                    partial_progress = Some(progress);
+                                    break;
+                                }
+                                answers.push(ColumnEvidence {
+                                    idx: path.c_idx,
+                                    bounds: Some(bounds.clone()),
+                                    progress,
+                                });
+                            }
+                        }
+                        if deferred_from.is_none() {
+                            let applied = if answers.iter().all(|a| a.progress.unchanged()) {
+                                None
+                            } else {
+                                let rows = std::mem::take(&mut filter.execution.morsel.live_rows);
+                                let slots =
+                                    std::mem::take(&mut filter.execution.satisfaction_by_slot);
+                                Some(AppliedFields::reduce(rows, slots, answers, observe))
+                            };
+                            return Ok((filter, Vec::new(), None, None, Some(applied)));
+                        }
+                        Ok((filter, answers, deferred_from, partial_progress, None))
                     })
-                    .await?
-                } else {
-                    (filter, Vec::new())
-                };
-                let mut ctx = ExecutionCtx::new(session);
-                filter
-                    .paths
-                    .sort_by_key(|path| path.binding.strength == ProofStrength::Dynamic);
-                for path in &mut filter.paths {
-                    if answers.last().is_some_and(|a| a.progress.exhausted()) {
-                        break;
-                    }
-                    if path.zones == Some(EvidenceCost::InMemory)
-                        && let Some((source, bounds)) = &path.sources.zones
-                    {
-                        let mut progress = PruningEvidence::new(bounds.len());
-                        let mut batch = ProofBatch::new(
-                            source.as_ref(),
-                            bounds,
-                            path.binding.falsify.is_some() && path.binding.satisfy.is_some(),
-                        );
-                        path.binding
-                            .consume_resident(path.c_idx, &mut batch, &mut progress, io, &mut ctx)
-                            .await?;
-                        answers.push(ColumnEvidence {
-                            idx: path.c_idx,
-                            bounds: Some(bounds.clone()),
-                            progress,
-                        });
+                    .await?;
+                if let Some(applied) = pre_applied {
+                    return Ok(Resident::Fields(filter, applied));
+                }
+                if let Some(start_idx) = deferred_from {
+                    let mut ctx = ExecutionCtx::new(session);
+                    let mut partial = partial_progress;
+                    for path in &mut filter.paths[start_idx..] {
+                        if answers.last().is_some_and(|a| a.progress.exhausted()) {
+                            break;
+                        }
+                        if path.zones == Some(EvidenceCost::InMemory)
+                            && let Some((source, bounds)) = &path.sources.zones
+                        {
+                            let mut progress = partial
+                                .take()
+                                .unwrap_or_else(|| PruningEvidence::new(bounds.len()));
+                            let mut batch = ProofBatch::new(
+                                source.as_ref(),
+                                bounds,
+                                path.binding.falsify.is_some() && path.binding.satisfy.is_some(),
+                            );
+                            path.binding
+                                .consume_resident(
+                                    path.c_idx,
+                                    &mut batch,
+                                    &mut progress,
+                                    io,
+                                    &mut ctx,
+                                )
+                                .await?;
+                            answers.push(ColumnEvidence {
+                                idx: path.c_idx,
+                                bounds: Some(bounds.clone()),
+                                progress,
+                            });
+                        }
                     }
                 }
                 if answers.iter().all(|answer| answer.progress.unchanged()) {

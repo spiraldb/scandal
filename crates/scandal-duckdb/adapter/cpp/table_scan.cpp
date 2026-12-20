@@ -23,7 +23,9 @@
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
@@ -356,9 +358,37 @@ void TableScanPushdownComplexFilter(ClientContext &,
         std::all_of(filters.begin(), filters.end(), [](const auto &f) { return IsIntegerEquality(*f); })) {
         return;
     }
+    const auto &bind = bind_data->Cast<TableScanBindData>();
     void *const ffi_bind = GetFfiBind(bind_data);
     duckdb_vx_error error = nullptr;
     for (auto iter = filters.begin(); iter != filters.end();) {
+        // Leave single-column IS [NOT] NULL in DuckDB's filters when
+        // TableScanStatistics proves `no_nulls` (single-file `null_count == 0`
+        // or multi-file non-nullable schema). DuckDB knows exact selectivity
+        // (1.0 / 0.0) and simplifies `IS NOT DISTINCT FROM` to `=` (unlocking
+        // dynamic join filters, e.g. TPC-H Q4). Nullable columns MUST be erased
+        // into Scandal so DuckDB does not multiply its default 0.2 selectivity
+        // on top of Scandal's exact null-fraction estimate.
+        const auto type = (*iter)->GetExpressionType();
+        if (type == ExpressionType::OPERATOR_IS_NOT_NULL || type == ExpressionType::OPERATOR_IS_NULL) {
+            const auto &op = (*iter)->Cast<BoundOperatorExpression>();
+            const auto &children = op.GetChildren();
+            if (children.size() == 1 &&
+                children[0]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+                const auto &col_ref = children[0]->Cast<BoundColumnRefExpression>();
+                const auto &col_ids = get.GetColumnIds();
+                const auto col_idx = col_ref.Binding().column_index;
+                if (col_ref.Binding().table_index == get.table_index && col_idx < col_ids.size() &&
+                    !col_ids[col_idx].HasChildren()) {
+                    const auto primary = col_ids[col_idx].GetPrimaryIndex();
+                    if (primary < bind.source->types.size() &&
+                        duckdb_table_scan_statistics(bind.ffi_table->DataPtr(), primary).no_nulls) {
+                        iter = std::next(iter);
+                        continue;
+                    }
+                }
+            }
+        }
         const bool pushed =
             duckdb_table_function_pushdown_complex_filter(ffi_bind,
                                                           reinterpret_cast<duckdb_vx_expr>(iter->get()),

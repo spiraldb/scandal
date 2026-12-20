@@ -75,6 +75,7 @@ impl ParquetSession {
         init_temporal(&session);
         init_parquet_variant(&session);
         init_uuid(&session);
+        crate::pages::vortex_page::register_parquet_page_kernels(&session);
         session
     }
 }
@@ -109,6 +110,7 @@ impl ParquetPlanBuilder {
     /// Creates a new `ParquetPlanBuilder` for `object_id`.
     #[must_use]
     pub fn new(session: VortexSession, object_id: ObjectId) -> Self {
+        crate::pages::vortex_page::register_parquet_page_kernels(&session);
         Self {
             session,
             object_id,
@@ -433,6 +435,7 @@ impl ParquetPlanBuilder {
     fn compute_row_group_windows(
         &self,
         metadata: &ParquetMetaData,
+        page_index: Option<&Arc<dyn parquet::file::metadata::page_index::PageIndexProvider>>,
         schema_map: &ParquetSchemaMap,
         rg_idx: usize,
         rg_rows: u64,
@@ -443,7 +446,7 @@ impl ParquetPlanBuilder {
     ) -> Vec<Range<u64>> {
         // The absence of an anchor cannot widen an already pruned group.
         let base_runs = || live_rows.map_or_else(|| vec![0..rg_rows], RowSet::to_runs_vec);
-        let Some(pi) = metadata.page_index() else {
+        let Some(pi) = page_index.or_else(|| metadata.page_index()) else {
             return base_runs();
         };
         let rg = metadata.row_group(rg_idx);

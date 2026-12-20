@@ -327,6 +327,29 @@ impl ParquetStatsExtractor {
         let Some(page_index) = metadata.page_index() else {
             return Ok(None);
         };
+        Self::extract_page_stats_for_leaf_with_index(
+            metadata,
+            Some(page_index),
+            row_group_idx,
+            leaf_idx,
+            arrow_field,
+            session,
+        )
+    }
+
+    /// Extracts hardened page-level `(page_ranges, Vec<ZoneStats>)` using an explicit
+    /// `PageIndexProvider` (avoiding `ParquetMetaData::clone` per RowGroup).
+    pub(crate) fn extract_page_stats_for_leaf_with_index(
+        metadata: &ParquetMetaData,
+        page_index: Option<&Arc<dyn parquet::file::metadata::page_index::PageIndexProvider>>,
+        row_group_idx: usize,
+        leaf_idx: usize,
+        arrow_field: &Field,
+        session: &VortexSession,
+    ) -> VortexResult<Option<PageZoneStats>> {
+        let Some(page_index) = page_index else {
+            return Ok(None);
+        };
         let parquet_schema = metadata.file_metadata().schema_descr();
         if leaf_idx >= parquet_schema.num_columns() {
             return Ok(None);
