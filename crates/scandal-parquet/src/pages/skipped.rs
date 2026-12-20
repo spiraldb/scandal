@@ -216,38 +216,21 @@ impl super::ParquetPageDecoder {
                     }
                     continue;
                 }
-                if let PageValidity::Nullable {
-                    valid,
-                    present_count,
-                } = &validity
+                if let PageValidity::Nullable { valid, .. } = &validity
                     && matches!(mask, Mask::AllTrue(_))
                     && offset == 0
                     && mask.len() == item.page_rows
                 {
-                    scratch.clear();
-                    Self::append_present_codes(
+                    append_nullable_full_page(
                         &page,
                         &encoded,
-                        *present_count,
+                        valid,
                         dict_len,
+                        total_sel_rows,
+                        &mut fused_codes,
+                        &mut validity_buf,
                         &mut scratch,
                     )?;
-                    let present = scratch.as_slice();
-                    let vbits = validity_buf.get_or_insert_with(|| {
-                        let mut bits = BitBufferMut::with_capacity(total_sel_rows);
-                        bits.append_n(true, fused_codes.len());
-                        bits
-                    });
-                    vbits.append_buffer(valid);
-                    let mut p_idx = 0usize;
-                    for live in valid.iter() {
-                        if live {
-                            fused_codes.push(present[p_idx]);
-                            p_idx += 1;
-                        } else {
-                            fused_codes.push(0);
-                        }
-                    }
                     continue;
                 }
                 let bits = mask.to_bit_buffer();
@@ -305,34 +288,26 @@ impl super::ParquetPageDecoder {
                 if runs.len() == 1 && runs[0] == (0..page_rows) {
                     let (encoded, levels) =
                         DefLevelSplitter::split_flat_page(page, descr.max_def_level())?;
-                    scratch.clear();
+                    if let PageValidity::Nullable { valid, .. } = &levels {
+                        append_nullable_full_page(
+                            page,
+                            &encoded,
+                            valid,
+                            dict_len,
+                            total_sel_rows,
+                            &mut fused_codes,
+                            &mut validity_buf,
+                            &mut scratch,
+                        )?;
+                        return Ok(());
+                    }
                     Self::append_present_codes(
                         page,
                         &encoded,
                         levels.present_count(),
                         dict_len,
-                        if levels.is_all_present() {
-                            &mut fused_codes
-                        } else {
-                            &mut scratch
-                        },
+                        &mut fused_codes,
                     )?;
-                    if let PageValidity::Nullable { valid, .. } = levels {
-                        let bits = validity_buf.get_or_insert_with(new_validity);
-                        let mut present = scratch.as_slice().iter();
-                        for live in valid.iter() {
-                            bits.append(live);
-                            fused_codes.push(if live {
-                                *present.next().ok_or_else(|| {
-                                    vortex_err!("Missing non-null dictionary code")
-                                })?
-                            } else {
-                                0
-                            });
-                        }
-                        debug_assert!(present.next().is_none());
-                        return Ok(());
-                    }
                 } else {
                     let (codes, bits, _) =
                         Self::decode_selected_dict_codes(page, descr, runs, dict_len, false)?;
@@ -666,4 +641,42 @@ impl super::ParquetPageDecoder {
         let validity = validity.map(BitBufferMut::freeze);
         Ok((out_codes.freeze(), validity, present_sel))
     }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn append_nullable_full_page(
+    page: &Page,
+    encoded: &Bytes,
+    valid: &BitBuffer,
+    dict_len: Option<usize>,
+    total_sel_rows: usize,
+    fused_codes: &mut BufferMut<u32>,
+    validity_buf: &mut Option<BitBufferMut>,
+    scratch: &mut BufferMut<u32>,
+) -> VortexResult<()> {
+    scratch.clear();
+    super::ParquetPageDecoder::append_present_codes(
+        page,
+        encoded,
+        valid.true_count(),
+        dict_len,
+        scratch,
+    )?;
+    let present = scratch.as_slice();
+    let vbits = validity_buf.get_or_insert_with(|| {
+        let mut bits = BitBufferMut::with_capacity(total_sel_rows);
+        bits.append_n(true, fused_codes.len());
+        bits
+    });
+    vbits.append_buffer(valid);
+    let mut p_idx = 0usize;
+    for live in valid.iter() {
+        if live {
+            fused_codes.push(present[p_idx]);
+            p_idx += 1;
+        } else {
+            fused_codes.push(0);
+        }
+    }
+    Ok(())
 }

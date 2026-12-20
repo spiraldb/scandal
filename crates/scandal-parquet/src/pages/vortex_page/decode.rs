@@ -470,47 +470,31 @@ fn for_each_selected_code(
     let (&width, stream) = payload
         .split_first()
         .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
-    let check = |c: u32| {
-        let idx = c as usize;
-        vortex_ensure!(
-            idx < dict_len,
-            "Dictionary index {idx} out of bounds (dict_len = {dict_len})"
-        );
-        Ok(idx)
-    };
-    match mask {
-        None => {
-            if slice_len.saturating_mul(8) <= page_rows {
-                let mut codes = SelectedCodes::new(payload, page_rows)?;
-                for i in slice_offset..slice_offset + slice_len {
-                    f(check(codes.code(i)?)?)?;
-                }
-            } else {
-                let all =
-                    HybridRleDecoder::decode_u32_checked(stream, width, page_rows, Some(dict_len))?;
-                for &c in &all.as_slice()[slice_offset..slice_offset + slice_len] {
-                    f(c as usize)?;
-                }
+    let count = mask.map_or(slice_len, Mask::true_count);
+    let mask_bits = mask.map(Mask::to_bit_buffer);
+    let row_indices =
+        |mut visit: Box<dyn FnMut(usize) -> VortexResult<()> + '_>| -> VortexResult<()> {
+            match &mask_bits {
+                None => (slice_offset..slice_offset + slice_len).try_for_each(&mut visit),
+                Some(bits) => bits.set_indices().try_for_each(|i| visit(slice_offset + i)),
             }
-        }
-        Some(mask) => {
-            let bits = mask.to_bit_buffer();
-            if mask.true_count().saturating_mul(8) <= page_rows {
-                let mut codes = SelectedCodes::new(payload, page_rows)?;
-                for i in bits.set_indices() {
-                    f(check(codes.code(slice_offset + i)?)?)?;
-                }
-            } else {
-                let all =
-                    HybridRleDecoder::decode_u32_checked(stream, width, page_rows, Some(dict_len))?;
-                let slice = all.as_slice();
-                for i in bits.set_indices() {
-                    f(slice[slice_offset + i] as usize)?;
-                }
-            }
-        }
+        };
+    // The SIMD unpacker works in blocks of 32; once selected rows can touch every block, bulk-unpack.
+    if count >= page_rows.div_ceil(32) {
+        let all = HybridRleDecoder::decode_u32_checked(stream, width, page_rows, Some(dict_len))?;
+        let slice = all.as_slice();
+        row_indices(Box::new(|row| f(slice[row] as usize)))
+    } else {
+        let mut codes = SelectedCodes::new(payload, page_rows)?;
+        row_indices(Box::new(|row| {
+            let idx = codes.code(row)? as usize;
+            vortex_ensure!(
+                idx < dict_len,
+                "Dictionary index {idx} out of bounds (dict_len = {dict_len})"
+            );
+            f(idx)
+        }))
     }
-    Ok(())
 }
 
 fn decode_dict_fixed<T: Copy + 'static>(
