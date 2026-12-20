@@ -1485,7 +1485,7 @@ fn selected_plain_views_check_lengths_and_validate_only_the_live_span() -> Vorte
     }
     let decode = |data: &[u8]| {
         let mut out = vortex_buffer::BufferMut::empty();
-        super::PlainDecoder::append_selected_views(data, [1, 2, 4].into_iter(), 0, true, &mut out)?;
+        super::PlainDecoder::append_selected_views(data, [1, 2, 4], 0, true, &mut out)?;
         Ok::<_, vortex_error::VortexError>(out)
     };
     data[4] = 255;

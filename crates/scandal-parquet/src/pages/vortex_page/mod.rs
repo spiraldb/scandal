@@ -23,8 +23,7 @@ use vortex_array::arrays::filter::{Filter, FilterExecuteAdaptor, FilterKernel};
 use vortex_array::arrays::slice::{Slice, SliceReduce, SliceReduceAdaptor};
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::{DType, DecimalType, PType};
-use vortex_array::kernel::ExecuteParentKernel;
+use vortex_array::dtype::DType;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
@@ -40,7 +39,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 use vortex_session::{SessionExt, SessionVar, VortexSession};
 
-use self::decode::is_supported_page;
+use self::decode::{PageLayout, is_supported_page};
 use crate::pages::{PageValidity, PlainDecoder};
 
 /// Session marker guaranteeing [`register_parquet_page_kernels`] runs at most once per
@@ -93,30 +92,21 @@ impl ParquetPageDict {
         if let DType::Extension(ext) = dtype {
             return Self::try_decode(payload, dict_len, phys, type_length, ext.storage_dtype());
         }
-        let inner = match (phys, dtype) {
-            (PhysicalType::INT32, DType::Primitive(PType::I32 | PType::U32, _))
-            | (PhysicalType::FLOAT, DType::Primitive(PType::F32, _)) => {
-                ParquetPageDictInner::Fixed4(decode_fixed_dict(&payload, dict_len, u32::from_le_bytes)?)
-            }
-            (PhysicalType::INT32, DType::Decimal(dec_dt, _))
-                if dec_dt.canonical_values_type() == DecimalType::I32 =>
-            {
-                ParquetPageDictInner::Fixed4(decode_fixed_dict(&payload, dict_len, u32::from_le_bytes)?)
-            }
-            (PhysicalType::INT64, DType::Primitive(PType::I64 | PType::U64, _))
-            | (PhysicalType::DOUBLE, DType::Primitive(PType::F64, _)) => {
-                ParquetPageDictInner::Fixed8(decode_fixed_dict(&payload, dict_len, u64::from_le_bytes)?)
-            }
-            (PhysicalType::INT64, DType::Decimal(dec_dt, _))
-                if dec_dt.canonical_values_type() == DecimalType::I64 =>
-            {
-                ParquetPageDictInner::Fixed8(decode_fixed_dict(&payload, dict_len, u64::from_le_bytes)?)
-            }
-            (PhysicalType::FIXED_LEN_BYTE_ARRAY, DType::Decimal(dec_dt, _))
-                if dec_dt.canonical_values_type() == DecimalType::I128
-                    && (1..=16).contains(&type_length) =>
-            {
-                let width = usize::try_from(type_length)?;
+        let Some(layout) = PageLayout::classify(phys, type_length, dtype) else {
+            vortex_bail!("Unsupported ParquetPageDict ({phys:?}, {dtype})");
+        };
+        let inner = match layout {
+            PageLayout::Fixed4 => ParquetPageDictInner::Fixed4(decode_fixed_dict(
+                &payload,
+                dict_len,
+                u32::from_le_bytes,
+            )?),
+            PageLayout::Fixed8 => ParquetPageDictInner::Fixed8(decode_fixed_dict(
+                &payload,
+                dict_len,
+                u64::from_le_bytes,
+            )?),
+            PageLayout::FlbaI128(width) => {
                 let expected = dict_len
                     .checked_mul(width)
                     .ok_or_else(|| vortex_err!("FLBA dictionary size overflow"))?;
@@ -127,11 +117,11 @@ impl ParquetPageDict {
                 );
                 let out = payload
                     .chunks_exact(width)
-                    .map(decode::decode_be_i128)
+                    .map(PlainDecoder::be_twos_complement_to_i128)
                     .collect();
                 ParquetPageDictInner::FlbaI128(out)
             }
-            (PhysicalType::BYTE_ARRAY, DType::Utf8(_) | DType::Binary(_)) => {
+            PageLayout::ByteArray { utf8 } => {
                 vortex_ensure!(dict_len <= payload.len() / 4, "Truncated dictionary lengths");
                 let mut views = BufferMut::<BinaryView>::with_capacity(dict_len);
                 // Defer UTF-8 validation until a dictionary entry is actually referenced.
@@ -142,66 +132,27 @@ impl ParquetPageDict {
                     false,
                     &mut views,
                 )?;
-                let validated = dtype
-                    .is_utf8()
-                    .then(|| (0..dict_len.div_ceil(64)).map(|_| AtomicU64::new(0)).collect());
+                let validated =
+                    utf8.then(|| (0..dict_len.div_ceil(64)).map(|_| AtomicU64::new(0)).collect());
                 ParquetPageDictInner::ByteArray {
                     views: views.freeze(),
                     backing: ByteBuffer::from(payload),
                     validated,
                 }
             }
-            _ => vortex_bail!("Unsupported ParquetPageDict ({phys:?}, {dtype})"),
         };
         Ok(Self(inner))
     }
 
-    fn validate_for(&self, phys: PhysicalType, dtype: &DType) -> VortexResult<()> {
-        if let DType::Extension(ext) = dtype {
-            return self.validate_for(phys, ext.storage_dtype());
-        }
-        let ok = match (&self.0, phys, dtype) {
+    fn validate_for(&self, phys: PhysicalType, type_length: i32, dtype: &DType) -> VortexResult<()> {
+        let ok = match (PageLayout::classify(phys, type_length, dtype), &self.0) {
+            (Some(PageLayout::Fixed4), ParquetPageDictInner::Fixed4(_))
+            | (Some(PageLayout::Fixed8), ParquetPageDictInner::Fixed8(_))
+            | (Some(PageLayout::FlbaI128(_)), ParquetPageDictInner::FlbaI128(_)) => true,
             (
-                ParquetPageDictInner::Fixed4(_),
-                PhysicalType::INT32,
-                DType::Primitive(PType::I32 | PType::U32, _),
-            )
-            | (
-                ParquetPageDictInner::Fixed4(_),
-                PhysicalType::FLOAT,
-                DType::Primitive(PType::F32, _),
-            )
-            | (
-                ParquetPageDictInner::Fixed8(_),
-                PhysicalType::INT64,
-                DType::Primitive(PType::I64 | PType::U64, _),
-            )
-            | (
-                ParquetPageDictInner::Fixed8(_),
-                PhysicalType::DOUBLE,
-                DType::Primitive(PType::F64, _),
-            ) => true,
-            (ParquetPageDictInner::Fixed4(_), PhysicalType::INT32, DType::Decimal(d, _)) => {
-                d.canonical_values_type() == DecimalType::I32
-            }
-            (ParquetPageDictInner::Fixed8(_), PhysicalType::INT64, DType::Decimal(d, _)) => {
-                d.canonical_values_type() == DecimalType::I64
-            }
-            (
-                ParquetPageDictInner::FlbaI128(_),
-                PhysicalType::FIXED_LEN_BYTE_ARRAY,
-                DType::Decimal(d, _),
-            ) => d.canonical_values_type() == DecimalType::I128,
-            (
+                Some(PageLayout::ByteArray { utf8 }),
                 ParquetPageDictInner::ByteArray { validated, .. },
-                PhysicalType::BYTE_ARRAY,
-                DType::Utf8(_),
-            ) => validated.is_some(),
-            (
-                ParquetPageDictInner::ByteArray { .. },
-                PhysicalType::BYTE_ARRAY,
-                DType::Binary(_),
-            ) => true,
+            ) => !utf8 || validated.is_some(),
             _ => false,
         };
         vortex_ensure!(
@@ -330,7 +281,6 @@ pub fn register_parquet_page_kernels(session: &VortexSession) {
             ParquetPage,
             FilterExecuteAdaptor(ParquetPage),
         );
-        kernels.register_execute_parent_kernel(Slice.id(), ParquetPage, ParquetPageSliceKernel);
         kernels.register_reduce_parent_rule(Slice, ParquetPage, &SliceReduceAdaptor(ParquetPage));
     });
 }
@@ -376,7 +326,7 @@ impl ArrayVTable for ParquetPage {
             Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
         ) {
             if let Some(dict) = &data.dict {
-                dict.validate_for(data.physical_type, dtype)?;
+                dict.validate_for(data.physical_type, data.type_length, dtype)?;
             } else {
                 vortex_ensure!(
                     data.page_rows == 0 || len == 0,
@@ -498,30 +448,5 @@ impl SliceReduce for ParquetPage {
             range.len(),
         )
         .map(Some)
-    }
-}
-
-/// Zero-decode `O(1)` slice execute kernel for [`ParquetPage`].
-#[derive(Debug)]
-struct ParquetPageSliceKernel;
-
-impl ExecuteParentKernel<ParquetPage> for ParquetPageSliceKernel {
-    type Parent = Slice;
-
-    fn execute_parent(
-        &self,
-        array: ArrayView<'_, ParquetPage>,
-        parent: ArrayView<'_, Slice>,
-        _child_idx: usize,
-        _ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<ArrayRef>> {
-        let range = parent.slice_range();
-        if range.start == 0 && range.end == array.len() {
-            return Ok(Some(array.array().clone()));
-        }
-        if range.is_empty() {
-            return Ok(Some(decode::empty_canonical(array.dtype())));
-        }
-        <ParquetPage as SliceReduce>::slice(array, range.clone())
     }
 }

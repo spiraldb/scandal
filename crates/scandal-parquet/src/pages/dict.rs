@@ -311,12 +311,12 @@ impl ParquetDictDecoder {
             // All-null pages still need a valid slot for the placeholder code.
             return Self::one_zero_value_array(descr, dtype);
         }
-        PlainDecoder::decode_values_with_validity(
+        PlainDecoder::decode_present_values(
             Encoding::PLAIN,
             descr.physical_type(),
             descr.type_length(),
             buf,
-            &PageValidity::NonNullable(dict_len),
+            dict_len,
             dtype,
         )
     }
@@ -433,12 +433,12 @@ impl ParquetDictDecoder {
         {
             let width = usize::try_from(descr.type_length()).unwrap_or(16).max(1);
             let zero_vec = Bytes::from(vec![0u8; width]);
-            return PlainDecoder::decode_values_with_validity(
+            return PlainDecoder::decode_present_values(
                 Encoding::PLAIN,
                 PhysicalType::FIXED_LEN_BYTE_ARRAY,
                 descr.type_length(),
                 &zero_vec,
-                &PageValidity::NonNullable(1),
+                1,
                 non_null_dt,
             );
         }

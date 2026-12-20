@@ -17,11 +17,45 @@ use super::{ParquetPageData, ParquetPageDict, ParquetPageDictInner};
 use crate::pages::hybrid_codes::SelectedCodes;
 use crate::pages::{HybridRleDecoder, PageValidity, PlainDecoder};
 
-#[inline]
-pub(super) fn decode_be_i128(bytes: &[u8]) -> i128 {
-    let mut buf = [if (bytes[0] & 0x80) != 0 { 0xFF } else { 0 }; 16];
-    buf[16 - bytes.len()..].copy_from_slice(bytes);
-    i128::from_be_bytes(buf)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PageLayout {
+    Fixed4,
+    Fixed8,
+    FlbaI128(usize),
+    ByteArray { utf8: bool },
+}
+
+impl PageLayout {
+    pub(super) fn classify(phys: PhysicalType, type_length: i32, dtype: &DType) -> Option<Self> {
+        if let DType::Extension(ext) = dtype {
+            return Self::classify(phys, type_length, ext.storage_dtype());
+        }
+        match (phys, dtype) {
+            (PhysicalType::INT32, DType::Primitive(PType::I32 | PType::U32, _))
+            | (PhysicalType::FLOAT, DType::Primitive(PType::F32, _)) => Some(Self::Fixed4),
+            (PhysicalType::INT64, DType::Primitive(PType::I64 | PType::U64, _))
+            | (PhysicalType::DOUBLE, DType::Primitive(PType::F64, _)) => Some(Self::Fixed8),
+            (PhysicalType::INT32, DType::Decimal(d, _))
+                if d.canonical_values_type() == DecimalType::I32 =>
+            {
+                Some(Self::Fixed4)
+            }
+            (PhysicalType::INT64, DType::Decimal(d, _))
+                if d.canonical_values_type() == DecimalType::I64 =>
+            {
+                Some(Self::Fixed8)
+            }
+            (PhysicalType::FIXED_LEN_BYTE_ARRAY, DType::Decimal(d, _))
+                if d.canonical_values_type() == DecimalType::I128
+                    && (1..=16).contains(&type_length) =>
+            {
+                usize::try_from(type_length).ok().map(Self::FlbaI128)
+            }
+            (PhysicalType::BYTE_ARRAY, DType::Utf8(_)) => Some(Self::ByteArray { utf8: true }),
+            (PhysicalType::BYTE_ARRAY, DType::Binary(_)) => Some(Self::ByteArray { utf8: false }),
+            _ => None,
+        }
+    }
 }
 
 #[inline]
@@ -31,28 +65,10 @@ pub(super) fn is_supported_page(
     dtype: &DType,
     encoding: Encoding,
 ) -> bool {
-    if !matches!(
+    matches!(
         encoding,
         Encoding::PLAIN | Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
-    ) {
-        return false;
-    }
-    if let DType::Extension(ext) = dtype {
-        return is_supported_page(phys, type_length, ext.storage_dtype(), encoding);
-    }
-    match (phys, dtype) {
-        (PhysicalType::INT32, DType::Primitive(PType::I32 | PType::U32, _))
-        | (PhysicalType::FLOAT, DType::Primitive(PType::F32, _))
-        | (PhysicalType::INT64, DType::Primitive(PType::I64 | PType::U64, _))
-        | (PhysicalType::DOUBLE, DType::Primitive(PType::F64, _))
-        | (PhysicalType::BYTE_ARRAY, DType::Utf8(_) | DType::Binary(_)) => true,
-        (PhysicalType::INT32, DType::Decimal(d, _)) => d.canonical_values_type() == DecimalType::I32,
-        (PhysicalType::INT64, DType::Decimal(d, _)) => d.canonical_values_type() == DecimalType::I64,
-        (PhysicalType::FIXED_LEN_BYTE_ARRAY, DType::Decimal(d, _)) => {
-            d.canonical_values_type() == DecimalType::I128 && (1..=16).contains(&type_length)
-        }
-        _ => false,
-    }
+    ) && PageLayout::classify(phys, type_length, dtype).is_some()
 }
 
 pub(super) fn empty_canonical(dtype: &DType) -> ArrayRef {
@@ -127,8 +143,8 @@ fn decode_storage(
         );
     }
 
-    match (data.physical_type, dtype) {
-        (PhysicalType::INT32 | PhysicalType::FLOAT, _) => {
+    match PageLayout::classify(data.physical_type, data.type_length, dtype) {
+        Some(PageLayout::Fixed4) => {
             let buf = decode_plain_fixed(
                 payload,
                 n,
@@ -140,7 +156,7 @@ fn decode_storage(
             )?;
             wrap_fixed_buffer(buf.into_byte_buffer(), dtype, validity)
         }
-        (PhysicalType::INT64 | PhysicalType::DOUBLE, _) => {
+        Some(PageLayout::Fixed8) => {
             let buf = decode_plain_fixed(
                 payload,
                 n,
@@ -152,8 +168,7 @@ fn decode_storage(
             )?;
             wrap_fixed_buffer(buf.into_byte_buffer(), dtype, validity)
         }
-        (PhysicalType::FIXED_LEN_BYTE_ARRAY, DType::Decimal(dec_dt, _)) => {
-            let width = usize::try_from(data.type_length)?;
+        Some(PageLayout::FlbaI128(width)) => {
             let buf = decode_plain_flba_i128(
                 payload,
                 n,
@@ -163,9 +178,9 @@ fn decode_storage(
                 mask,
                 allocator,
             )?;
-            PlainDecoder::checked_decimal(buf, *dec_dt, validity)
+            wrap_fixed_buffer(buf.into_byte_buffer(), dtype, validity)
         }
-        (PhysicalType::BYTE_ARRAY, DType::Utf8(_) | DType::Binary(_)) => decode_plain_byte_array(
+        Some(PageLayout::ByteArray { .. }) => decode_plain_byte_array(
             payload,
             n,
             dtype,
@@ -175,7 +190,10 @@ fn decode_storage(
             validity,
             allocator,
         ),
-        (phys, dt) => vortex_bail!("Unsupported PLAIN ParquetPage ({phys:?}, {dt})"),
+        None => vortex_bail!(
+            "Unsupported PLAIN ParquetPage ({:?}, {dtype})",
+            data.physical_type
+        ),
     }
 }
 
@@ -292,7 +310,9 @@ fn decode_plain_flba_i128(
         None => {
             let mut out = allocator.with_capacity::<i128>(slice_len);
             for row in slice_offset..slice_offset + slice_len {
-                out.push(decode_be_i128(&payload[row * width..(row + 1) * width]));
+                out.push(PlainDecoder::be_twos_complement_to_i128(
+                    &payload[row * width..(row + 1) * width],
+                ));
             }
             Ok(out.freeze())
         }
@@ -300,7 +320,9 @@ fn decode_plain_flba_i128(
             let mut out = allocator.with_capacity::<i128>(mask.true_count());
             for i in mask.to_bit_buffer().set_indices() {
                 let start = (slice_offset + i) * width;
-                out.push(decode_be_i128(&payload[start..start + width]));
+                out.push(PlainDecoder::be_twos_complement_to_i128(
+                    &payload[start..start + width],
+                ));
             }
             Ok(out.freeze())
         }
