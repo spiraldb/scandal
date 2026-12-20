@@ -85,7 +85,7 @@ pub(super) fn decode_page(
     allocator: &BufferAllocatorRef,
 ) -> VortexResult<ArrayRef> {
     if let DType::Extension(ext) = dtype {
-        let storage = decode_storage(
+        let storage = decode_page(
             data,
             ext.storage_dtype(),
             slice_offset,
@@ -458,6 +458,21 @@ fn decode_dict_page(
     }
 }
 
+fn visit_selected_rows(
+    slice_offset: usize,
+    slice_len: usize,
+    mask: Option<&Mask>,
+    mut visit: impl FnMut(usize) -> VortexResult<()>,
+) -> VortexResult<()> {
+    match mask {
+        None => (slice_offset..slice_offset + slice_len).try_for_each(&mut visit),
+        Some(mask) => mask
+            .to_bit_buffer()
+            .set_indices()
+            .try_for_each(|i| visit(slice_offset + i)),
+    }
+}
+
 fn for_each_selected_code(
     payload: &[u8],
     page_rows: usize,
@@ -471,29 +486,21 @@ fn for_each_selected_code(
         .split_first()
         .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
     let count = mask.map_or(slice_len, Mask::true_count);
-    let mask_bits = mask.map(Mask::to_bit_buffer);
-    let row_indices =
-        |mut visit: Box<dyn FnMut(usize) -> VortexResult<()> + '_>| -> VortexResult<()> {
-            match &mask_bits {
-                None => (slice_offset..slice_offset + slice_len).try_for_each(&mut visit),
-                Some(bits) => bits.set_indices().try_for_each(|i| visit(slice_offset + i)),
-            }
-        };
     // The SIMD unpacker works in blocks of 32; once selected rows can touch every block, bulk-unpack.
     if count >= page_rows.div_ceil(32) {
         let all = HybridRleDecoder::decode_u32_checked(stream, width, page_rows, Some(dict_len))?;
         let slice = all.as_slice();
-        row_indices(Box::new(|row| f(slice[row] as usize)))
+        visit_selected_rows(slice_offset, slice_len, mask, |row| f(slice[row] as usize))
     } else {
         let mut codes = SelectedCodes::new(payload, page_rows)?;
-        row_indices(Box::new(|row| {
+        visit_selected_rows(slice_offset, slice_len, mask, |row| {
             let idx = codes.code(row)? as usize;
             vortex_ensure!(
                 idx < dict_len,
                 "Dictionary index {idx} out of bounds (dict_len = {dict_len})"
             );
             f(idx)
-        }))
+        })
     }
 }
 

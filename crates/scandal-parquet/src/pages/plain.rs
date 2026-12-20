@@ -121,6 +121,10 @@ impl PlainDecoder {
         present_count: usize,
         dtype: &DType,
     ) -> VortexResult<ArrayRef> {
+        vortex_ensure!(
+            !dtype.is_nullable(),
+            "decode_present_values requires a non-nullable DType, got {dtype}"
+        );
         if let DType::Extension(ext) = dtype {
             let storage = Self::decode_present_values(
                 encoding,
@@ -145,7 +149,7 @@ impl PlainDecoder {
                 )?;
                 match dtype {
                     DType::Decimal(d, _) => {
-                        Self::checked_decimal(Buffer::from_iter(raw), *d, Validity::NonNullable)?
+                        decode_i128_iter_to_decimal(raw.into_iter().map(i128::from), *d)?
                     }
                     DType::Primitive(p, _) => i32_vec_to_primitive(raw, *p)?,
                     other => vortex_bail!("Unsupported DType {other} for INT32"),
@@ -157,7 +161,7 @@ impl PlainDecoder {
                 )?;
                 match dtype {
                     DType::Decimal(d, _) => {
-                        Self::checked_decimal(Buffer::from_iter(raw), *d, Validity::NonNullable)?
+                        decode_i128_iter_to_decimal(raw.into_iter().map(i128::from), *d)?
                     }
                     DType::Primitive(PType::I64, _) => {
                         PrimitiveArray::new(Buffer::from_iter(raw), Validity::NonNullable)
@@ -235,6 +239,10 @@ impl PlainDecoder {
                 }
             }
             PhysicalType::FIXED_LEN_BYTE_ARRAY => {
+                vortex_ensure!(
+                    fixed_type_len > 0,
+                    "Invalid FIXED_LEN_BYTE_ARRAY len: {fixed_type_len}"
+                );
                 let width = usize::try_from(fixed_type_len)
                     .map_err(|e| vortex_err!("Invalid FIXED_LEN_BYTE_ARRAY len: {e}"))?;
                 let raw = decode_flba_bytes(encoding, width, values, n)?;
@@ -338,6 +346,10 @@ impl PlainDecoder {
         let mut cursor = PlainByteArrays::new(buffer, check_utf8);
         let mut pos = 0usize;
         for target in indices {
+            vortex_ensure!(
+                target >= pos,
+                "append_selected_views requires strictly increasing indices (got {target} < {pos})"
+            );
             if target > pos {
                 cursor.validate_run(cursor.offset)?;
                 for _ in pos..target {
@@ -640,67 +652,63 @@ fn checked_be_i128(bytes: &[u8]) -> VortexResult<i128> {
     Ok(val)
 }
 
-fn decode_be_decimal(raw: &[u8], width: usize, n: usize, dec_dt: DecimalDType) -> VortexResult<ArrayRef> {
+fn decode_i128_iter_to_decimal(
+    iter: impl Iterator<Item = i128>,
+    dec_dt: DecimalDType,
+) -> VortexResult<ArrayRef> {
     let v = Validity::NonNullable;
     match dec_dt.canonical_values_type() {
         DecimalType::I8 => PlainDecoder::checked_decimal(
-            raw.chunks_exact(width)
-                .map(|c| {
-                    checked_be_i128(c)
-                        .and_then(|x| i8::try_from(x).map_err(|_| vortex_err!("Decimal i8 overflow")))
-                })
+            iter.map(|x| i8::try_from(x).map_err(|_| vortex_err!("Decimal i8 overflow")))
                 .collect::<VortexResult<Buffer<i8>>>()?,
             dec_dt,
             v,
         ),
         DecimalType::I16 => PlainDecoder::checked_decimal(
-            raw.chunks_exact(width)
-                .map(|c| {
-                    checked_be_i128(c)
-                        .and_then(|x| i16::try_from(x).map_err(|_| vortex_err!("Decimal i16 overflow")))
-                })
+            iter.map(|x| i16::try_from(x).map_err(|_| vortex_err!("Decimal i16 overflow")))
                 .collect::<VortexResult<Buffer<i16>>>()?,
             dec_dt,
             v,
         ),
         DecimalType::I32 => PlainDecoder::checked_decimal(
-            raw.chunks_exact(width)
-                .map(|c| {
-                    checked_be_i128(c)
-                        .and_then(|x| i32::try_from(x).map_err(|_| vortex_err!("Decimal i32 overflow")))
-                })
+            iter.map(|x| i32::try_from(x).map_err(|_| vortex_err!("Decimal i32 overflow")))
                 .collect::<VortexResult<Buffer<i32>>>()?,
             dec_dt,
             v,
         ),
         DecimalType::I64 => PlainDecoder::checked_decimal(
-            raw.chunks_exact(width)
-                .map(|c| {
-                    checked_be_i128(c)
-                        .and_then(|x| i64::try_from(x).map_err(|_| vortex_err!("Decimal i64 overflow")))
-                })
+            iter.map(|x| i64::try_from(x).map_err(|_| vortex_err!("Decimal i64 overflow")))
                 .collect::<VortexResult<Buffer<i64>>>()?,
             dec_dt,
             v,
         ),
-        DecimalType::I128 => PlainDecoder::checked_decimal(
-            raw.chunks_exact(width)
-                .map(checked_be_i128)
-                .collect::<VortexResult<Buffer<i128>>>()?,
-            dec_dt,
-            v,
-        ),
+        DecimalType::I128 => PlainDecoder::checked_decimal(iter.collect::<Buffer<i128>>(), dec_dt, v),
         DecimalType::I256 => {
-            vortex_ensure!(n == 0 || width <= 32, "FLBA decimal width {width} > 32");
-            PlainDecoder::checked_decimal(
-                raw.chunks_exact(width)
-                    .map(PlainDecoder::be_twos_complement_to_i256)
-                    .collect::<Buffer<i256>>(),
-                dec_dt,
-                v,
-            )
+            PlainDecoder::checked_decimal(iter.map(i256::from_i128).collect::<Buffer<i256>>(), dec_dt, v)
         }
     }
+}
+
+fn decode_be_decimal(raw: &[u8], width: usize, n: usize, dec_dt: DecimalDType) -> VortexResult<ArrayRef> {
+    vortex_ensure!(
+        (1..=32).contains(&width),
+        "Invalid FLBA decimal width {width}: expected 1..=32"
+    );
+    if dec_dt.canonical_values_type() == DecimalType::I256 {
+        vortex_ensure!(n == 0 || width <= 32, "FLBA decimal width {width} > 32");
+        return PlainDecoder::checked_decimal(
+            raw.chunks_exact(width)
+                .map(PlainDecoder::be_twos_complement_to_i256)
+                .collect::<Buffer<i256>>(),
+            dec_dt,
+            Validity::NonNullable,
+        );
+    }
+    let vals = raw
+        .chunks_exact(width)
+        .map(checked_be_i128)
+        .collect::<VortexResult<Vec<i128>>>()?;
+    decode_i128_iter_to_decimal(vals.into_iter(), dec_dt)
 }
 
 fn build_fixed_offsets<T: NativePType + std::ops::AddAssign>(

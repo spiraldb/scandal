@@ -17,8 +17,8 @@ use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use arrow_schema::{DataType as ArrowDataType, TimeUnit as ArrowTimeUnit};
 use bytes::Bytes;
 use parquet::arrow::array_reader::{
-    ArrayReader, PrimitiveArrayReader, RowGroups, make_byte_array_dictionary_reader,
-    make_byte_view_array_reader, make_fixed_len_byte_array_reader,
+    ArrayReader, PrimitiveArrayReader, RowGroups, make_byte_view_array_reader,
+    make_fixed_len_byte_array_reader,
 };
 use parquet::basic::Type as PhysicalType;
 use parquet::column::page::{Page, PageIterator, PageMetadata, PageReader};
@@ -794,15 +794,15 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
     let (first_needed_row, last_needed_row, total_selected, runs) = if rows.is_bitmap() {
         let win_len = window_range.end.saturating_sub(window_range.start);
         if rows.is_empty() || win_len == 0 || window_range.start >= rg_rows {
-            return Ok(None);
+            return Ok(Some(vortex_array::Canonical::empty(dtype).into_array()));
         }
         let effective_win_len = win_len.min(rg_rows - window_range.start);
         let Some(local_mask) = rows.slice_to_mask(0..effective_win_len) else {
-            return Ok(None);
+            return Ok(Some(vortex_array::Canonical::empty(dtype).into_array()));
         };
         let total_selected = local_mask.true_count();
         if total_selected == 0 {
-            return Ok(None);
+            return Ok(Some(vortex_array::Canonical::empty(dtype).into_array()));
         }
         let first_rel = u64::try_from(local_mask.first().unwrap_or(0)).unwrap_or(0);
         let last_rel = u64::try_from(local_mask.last().unwrap_or(0))
@@ -825,7 +825,7 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
     } else {
         let rg_runs = PageRangePlanner::to_rg_row_runs(rows, window_range, rg_rows);
         if rg_runs.is_empty() {
-            return Ok(None);
+            return Ok(Some(vortex_array::Canonical::empty(dtype).into_array()));
         }
 
         let total_selected: usize = rg_runs
@@ -833,7 +833,7 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
             .map(|r| usize::try_from(r.end.saturating_sub(r.start)).unwrap_or(0))
             .sum();
         if total_selected == 0 {
-            return Ok(None);
+            return Ok(Some(vortex_array::Canonical::empty(dtype).into_array()));
         }
 
         let first_needed_row = rg_runs[0].start;
@@ -1266,14 +1266,10 @@ fn build_leaf_array_reader(
             )
             .map_err(|e| vortex_err!("PrimitiveArrayReader(Double): {e}"))?,
         ),
-        PhysicalType::BYTE_ARRAY => match &arrow_opt {
-            Some(ArrowDataType::Dictionary(_, _)) => {
-                make_byte_array_dictionary_reader(page_iter, col_desc, arrow_opt, batch_size, None)
-                    .map_err(|e| vortex_err!("make_byte_array_dictionary_reader: {e}"))?
-            }
-            _ => make_byte_view_array_reader(page_iter, col_desc, arrow_opt, batch_size, None)
-                .map_err(|e| vortex_err!("make_byte_view_array_reader: {e}"))?,
-        },
+        PhysicalType::BYTE_ARRAY => {
+            make_byte_view_array_reader(page_iter, col_desc, arrow_opt, batch_size, None)
+                .map_err(|e| vortex_err!("make_byte_view_array_reader: {e}"))?
+        }
         PhysicalType::FIXED_LEN_BYTE_ARRAY => {
             make_fixed_len_byte_array_reader(page_iter, col_desc, arrow_opt, batch_size, None)
                 .map_err(|e| vortex_err!("make_fixed_len_byte_array_reader: {e}"))?

@@ -1692,3 +1692,107 @@ fn offset_index_rejects_duplicate_first_row_index() {
         2
     ));
 }
+
+#[test]
+fn plain_present_values_guards_decimal_width_flba_zero_and_nullability() -> VortexResult<()> {
+    // P0-1: INT32 Decimal(4,2) (canonical I16) and INT64 Decimal(9,2) (canonical I32) must narrow.
+    let i32_bytes = Bytes::from([123_i32.to_le_bytes(), (-45_i32).to_le_bytes()].concat());
+    let dec16 = super::PlainDecoder::decode_present_values(
+        Encoding::PLAIN,
+        parquet::basic::Type::INT32,
+        0,
+        &i32_bytes,
+        2,
+        &DType::Decimal(DecimalDType::new(4, 2), Nullability::NonNullable),
+    )?;
+    assert_eq!(dec16.len(), 2);
+    let dec16_arr = dec16.as_opt::<Decimal>().ok_or_else(|| vortex_err!("expected decimal"))?;
+    assert_eq!(dec16_arr.buffer::<i16>().as_slice(), &[123_i16, -45_i16]);
+
+    let i64_bytes = Bytes::from([999_i64.to_le_bytes()].concat());
+    let dec32 = super::PlainDecoder::decode_present_values(
+        Encoding::PLAIN,
+        parquet::basic::Type::INT64,
+        0,
+        &i64_bytes,
+        1,
+        &DType::Decimal(DecimalDType::new(9, 2), Nullability::NonNullable),
+    )?;
+    let dec32_arr = dec32.as_opt::<Decimal>().ok_or_else(|| vortex_err!("expected decimal"))?;
+    assert_eq!(dec32_arr.buffer::<i32>().as_slice(), &[999_i32]);
+
+    // P0-2: fixed_type_len == 0 FLBA Decimal must error cleanly (never panic in chunks_exact(0)).
+    assert!(
+        super::PlainDecoder::decode_present_values(
+            Encoding::PLAIN,
+            parquet::basic::Type::FIXED_LEN_BYTE_ARRAY,
+            0,
+            &Bytes::new(),
+            0,
+            &DType::Decimal(DecimalDType::new(10, 2), Nullability::NonNullable),
+        )
+        .is_err()
+    );
+
+    // P1: nullable DType must be rejected by decode_present_values.
+    assert!(
+        super::PlainDecoder::decode_present_values(
+            Encoding::PLAIN,
+            parquet::basic::Type::BYTE_ARRAY,
+            0,
+            &Bytes::new(),
+            0,
+            &DType::Utf8(Nullability::Nullable),
+        )
+        .is_err()
+    );
+
+    // P0-3: empty RowSet and out-of-range window return Ok(Some(empty)), never Ok(None).
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int32Array::from(vec![1, 2]))])
+        .map_err(|e| vortex_err!("{e}"))?;
+    let mut raw = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut raw, schema, None).map_err(|e| vortex_err!("{e}"))?;
+    writer.write(&batch).map_err(|e| vortex_err!("{e}"))?;
+    writer.close().map_err(|e| vortex_err!("{e}"))?;
+    let bytes = Bytes::from(raw);
+    let meta = ParquetMetaDataReader::new()
+        .parse_and_finish(&bytes)
+        .map_err(|e| vortex_err!("{e}"))?;
+    let col = meta.row_group(0).column(0);
+    let descr = meta.file_metadata().schema_descr().column(0);
+    let dt = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let empty_sel = super::array_reader::try_decode_flat_column_via_array_reader(
+        vortex_buffer::BufferAllocatorRef::static_ref(),
+        col,
+        &descr,
+        &dt,
+        bytes.len() as u64,
+        2,
+        None,
+        &(0..2),
+        &RowSet::empty(),
+        &[],
+        None,
+        None,
+        None,
+    )?;
+    assert_eq!(empty_sel.map(|a| a.len()), Some(0));
+    let oob_win = super::array_reader::try_decode_flat_column_via_array_reader(
+        vortex_buffer::BufferAllocatorRef::static_ref(),
+        col,
+        &descr,
+        &dt,
+        bytes.len() as u64,
+        2,
+        None,
+        &(5..10),
+        &RowSet::from_range(0..5),
+        &[],
+        None,
+        None,
+        None,
+    )?;
+    assert_eq!(oob_win.map(|a| a.len()), Some(0));
+    Ok(())
+}

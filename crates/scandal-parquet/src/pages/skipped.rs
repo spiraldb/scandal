@@ -242,7 +242,6 @@ impl super::ParquetPageDecoder {
                     dict_len,
                     &mut fused_codes,
                     &mut validity_buf,
-                    None,
                 )?;
             }
             debug_assert_eq!(fused_codes.len(), total_sel_rows);
@@ -309,8 +308,7 @@ impl super::ParquetPageDecoder {
                         &mut fused_codes,
                     )?;
                 } else {
-                    let (codes, bits, _) =
-                        Self::decode_selected_dict_codes(page, descr, runs, dict_len, false)?;
+                    let (codes, bits) = Self::decode_selected_dict_codes(page, descr, runs, dict_len)?;
                     fused_codes.extend_from_slice(codes.as_slice());
                     if let Some(bits) = bits {
                         validity_buf
@@ -526,7 +524,6 @@ impl super::ParquetPageDecoder {
     }
 
     #[allow(deprecated)]
-    #[expect(clippy::too_many_arguments)]
     fn append_selection(
         page: &Page,
         encoded: &[u8],
@@ -535,7 +532,6 @@ impl super::ParquetPageDecoder {
         dict_len: Option<usize>,
         out: &mut BufferMut<u32>,
         validity: &mut Option<BitBufferMut>,
-        mut selected: Option<&mut Vec<u32>>,
     ) -> VortexResult<()> {
         vortex_ensure!(
             matches!(
@@ -580,9 +576,6 @@ impl super::ParquetPageDecoder {
             if let Some(bits) = validity.as_mut() {
                 bits.append(true);
             }
-            if let Some(sel) = selected.as_mut() {
-                sel.push(code);
-            }
             out.push(code);
         }
         Ok(())
@@ -593,8 +586,7 @@ impl super::ParquetPageDecoder {
         descr: &ColumnDescPtr,
         local_runs: &[Range<usize>],
         dict_len: Option<usize>,
-        collect_present_sel: bool,
-    ) -> VortexResult<(Buffer<u32>, Option<BitBuffer>, Vec<u32>)> {
+    ) -> VortexResult<(Buffer<u32>, Option<BitBuffer>)> {
         let (encoded_codes, page_valid) =
             DefLevelSplitter::split_flat_page(page, descr.max_def_level())?;
         if page_valid.is_all_present()
@@ -617,17 +609,11 @@ impl super::ParquetPageDecoder {
                     "Selected dictionary code out of bounds"
                 );
             }
-            let present_sel = if collect_present_sel {
-                sliced.as_slice().to_vec()
-            } else {
-                Vec::new()
-            };
-            return Ok((sliced, None, present_sel));
+            return Ok((sliced, None));
         }
         let sel_len: usize = local_runs.iter().map(Range::len).sum();
         let mut out_codes = BufferMut::with_capacity(sel_len);
         let mut validity = None;
-        let mut present_sel = Vec::new();
         Self::append_selection(
             page,
             &encoded_codes,
@@ -636,10 +622,8 @@ impl super::ParquetPageDecoder {
             dict_len,
             &mut out_codes,
             &mut validity,
-            collect_present_sel.then_some(&mut present_sel),
         )?;
-        let validity = validity.map(BitBufferMut::freeze);
-        Ok((out_codes.freeze(), validity, present_sel))
+        Ok((out_codes.freeze(), validity.map(BitBufferMut::freeze)))
     }
 }
 
