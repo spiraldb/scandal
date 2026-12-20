@@ -30,6 +30,18 @@ The [pinned physical-core study](../docs/measurements/xeon-20261219-cores/README
 
 The original SQL data covers 124 paired comparisons on a Xeon. Taxi, scaling and storage came from separate M5 runs. The historical probes and merge figures are rounded summaries with links to their original reports. The old storage simulation used 50 ms. Current binaries use 30 ms. Compare like-for-like runs.
 
+## Preview a change
+
+Run `python3 -m http.server 8000 --bind 127.0.0.1 --directory docs` and open
+[the local index](http://127.0.0.1:8000/benchmarks.html).
+
+For public, same-repository pull requests that change `docs/`, the
+[preview workflow](../.github/workflows/docs-preview.yml) maintains one comment with
+links to the current commit through [raw.githack.com](https://raw.githack.com/).
+Commit the rendered files with the sources. Closing the PR removes the comment.
+The public commit URLs can still be visited. GitHub Pages continues to publish
+`docs/` from `develop`.
+
 ## Capture
 
 The [local Iceberg comparison](iceberg.md) runs Scandal, DataFusion’s native Iceberg provider and DuckDB on the same v3 snapshot. It has separate Python dependencies and produces a standalone CSV.

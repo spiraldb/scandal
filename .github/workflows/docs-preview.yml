@@ -1,0 +1,59 @@
+name: Docs preview
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+    paths:
+      - 'docs/**'
+      - '.github/workflows/docs-preview.yml'
+
+permissions:
+  pull-requests: write
+
+concurrency:
+  group: docs-preview-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  preview:
+    # Only link public, in-repository commits. No checkout or Pages deployment.
+    if: github.event.repository.visibility == 'public' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number }}
+      SHA: ${{ github.event.pull_request.head.sha }}
+      ACTION: ${{ github.event.action }}
+    steps:
+      - name: Update the preview links on the PR
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          comments="$repo/issues/$PR/comments"
+          marker='<!-- scandal-docs-preview -->'
+          id=$(gh api --paginate "$comments?per_page=100" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- scandal-docs-preview -->"))) | .id')
+
+          if [[ "$ACTION" == closed ]]; then
+            if [[ -n "$id" ]]; then
+              gh api --method DELETE "$repo/issues/comments/$id"
+            fi
+            exit 0
+          fi
+
+          url="https://raw.githack.com/$GITHUB_REPOSITORY/$SHA/docs"
+          body=$(cat <<EOF
+          $marker
+          **[Preview benchmarks]($url/benchmarks.html)** · [By integration]($url/benchmarks.html#integrations) · [Home]($url/index.html) · [The book]($url/explainer/index.html)
+
+          Served by raw.githack.com from [${SHA:0:8}]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$SHA). The live Pages site is unchanged.
+          EOF
+          )
+          echo "$body" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -n "$id" ]]; then
+            gh api --silent --method PATCH "$repo/issues/comments/$id" -f body="$body"
+          else
+            gh api --silent --method POST "$comments" -f body="$body"
+          fi

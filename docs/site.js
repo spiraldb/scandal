@@ -1,6 +1,15 @@
 // Share the book's mark and appearance preference across the documentation.
 (() => {
   "use strict";
+  // Keep source links on the same revision as the rendered PR preview.
+  const preview = location.hostname === "raw.githack.com" &&
+    location.pathname.match(/^\/spiraldb\/scandal\/([a-f0-9]{40})\/docs\//);
+  if (preview) {
+    for (const link of document.querySelectorAll('a[href^="https://github.com/spiraldb/scandal/"]')) {
+      link.pathname = link.pathname.replace(/\/(blob|tree)\/develop\//, `/$1/${preview[1]}/`);
+    }
+  }
+
   const { glyph, appearanceControl } = window.SCANDAL_SHELL;
   const pages = [
     ["index", "Overview"],
