@@ -161,7 +161,7 @@ impl RowGroups {
                     candidates.push(None);
                     continue;
                 }
-                let group = self.zones(id, &self.metadata);
+                let group = self.zones(id, &self.metadata, None);
                 let selection = group.select_pages(filters, request)?;
                 static_zones_pruned += selection.static_zones_pruned;
                 dynamic_zones_pruned += selection.dynamic_zones_pruned;
@@ -228,25 +228,26 @@ impl RowGroups {
                 return Ok(if membership {
                     Arc::new(Plan::indexed(
                         data,
-                        Arc::new(self.zones(id, &self.metadata)),
+                        Arc::new(self.zones(id, &self.metadata, None)),
                     ))
                 } else {
                     data
                 });
             }
-            let evidence = self.zones(id, &self.metadata);
+            let evidence = self.zones(id, &self.metadata, None);
             return Ok(Arc::new(evidence).attach(data, membership));
         }
         let ResidentGroup {
             evidence,
             candidates,
         } = resident.unwrap_or_else(|| ResidentGroup {
-            evidence: self.zones(id, &self.metadata),
+            evidence: self.zones(id, &self.metadata, None),
             candidates: None,
         });
         self.windows(
             id,
             &self.metadata,
+            None,
             self.projected_leaves.as_deref(),
             evidence,
             false,
@@ -254,7 +255,12 @@ impl RowGroups {
         )
     }
 
-    fn zones(&self, id: usize, metadata: &Arc<ParquetMetaData>) -> ParquetZoneSource {
+    fn zones(
+        &self,
+        id: usize,
+        metadata: &Arc<ParquetMetaData>,
+        page_index: Option<Arc<dyn parquet::file::metadata::page_index::PageIndexProvider>>,
+    ) -> ParquetZoneSource {
         ParquetZoneSource::new(
             id,
             Arc::clone(metadata),
@@ -262,12 +268,15 @@ impl RowGroups {
             self.builder.session.clone(),
             Arc::clone(&self.bloom_store),
         )
+        .with_page_index(page_index)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn windows(
         &self,
         rg_idx: usize,
         metadata: &Arc<ParquetMetaData>,
+        page_index: Option<Arc<dyn parquet::file::metadata::page_index::PageIndexProvider>>,
         projected_leaves: Option<&[usize]>,
         group: ParquetZoneSource,
         refined: bool,
@@ -288,6 +297,7 @@ impl RowGroups {
             .filter(|_| self.positions.len() == 1 && self.builder.proofs.is_empty());
         let windows = self.builder.compute_row_group_windows(
             metadata,
+            page_index.as_ref(),
             schema,
             rg_idx,
             rg_rows,
@@ -302,6 +312,10 @@ impl RowGroups {
             }));
         }
 
+        let field_pages = page_index
+            .as_ref()
+            .or_else(|| metadata.page_index())
+            .is_some();
         let effective_file_len = self.builder.file_len.unwrap_or(u64::MAX);
         let shared_rg = Arc::new(ParquetRowGroupShared {
             object_id: self.builder.object_id,
@@ -310,6 +324,7 @@ impl RowGroups {
             row_group_idx: rg_idx,
             rg_rows,
             metadata: Arc::clone(metadata),
+            page_index,
             arrow_meta: schema.arrow_metadata().clone(),
             schema_map: Arc::clone(schema),
             session: self.builder.session.clone(),
@@ -320,7 +335,6 @@ impl RowGroups {
         let seek = shared_rg.seek_hint(self.projected_leaves.as_deref());
         let membership = self.builder.has_membership(metadata, rg_idx);
         let runtime_stats = !self.builder.skip_runtime_zone_index;
-        let field_pages = metadata.page_index().is_some();
         let need_evidence = runtime_stats || membership || field_pages;
         let mut win_plans = Vec::with_capacity(windows.len());
 
@@ -395,7 +409,7 @@ struct PendingPages {
     id: usize,
     row_count: u64,
     pages: Arc<crate::format::PageRefinement>,
-    refined: Option<Arc<ParquetMetaData>>,
+    refined: Option<Arc<dyn parquet::file::metadata::page_index::PageIndexProvider>>,
 }
 
 impl LazyNode for PendingPages {
@@ -453,8 +467,9 @@ impl LazyNode for PendingPages {
         Box::pin(async move {
             let layout = Arc::clone(&self.layout);
             let id = self.id;
-            let base = self.refined.as_ref().unwrap_or(&layout.metadata);
-            let (metadata, projected) = if request.may_read_page_indexes() {
+            let base = &layout.metadata;
+            let base_pi = self.refined.as_ref();
+            let (page_index, projected) = if request.may_read_page_indexes() {
                 let (mut pages, leaves) = self.pages.residual(
                     base,
                     &layout.schema_map,
@@ -465,7 +480,7 @@ impl LazyNode for PendingPages {
                 );
                 let object = layout.builder.object_id;
                 let deferred = if !request.open_conjuncts().is_empty() {
-                    pages.defer(base, id, &leaves.filter, self.refined.is_none())
+                    pages.defer(base, base_pi, id, &leaves.filter, self.refined.is_none())
                 } else {
                     None
                 };
@@ -477,21 +492,23 @@ impl LazyNode for PendingPages {
                     deferred.as_ref(),
                     io,
                 );
-                let metadata = pages
-                    .read(object, base, &[id], deferred.as_ref(), io)
+                let page_index = pages
+                    .read_provider(object, base, base_pi, &[id], deferred.as_ref(), io)
                     .await?;
-                if let Some(pages) = deferred.filter(|d| !d.satisfied(&metadata, id)) {
+                if let Some(pages) =
+                    deferred.filter(|d| !d.satisfied_provider(base, page_index.as_ref(), id))
+                {
                     let snapshot = request.clone();
                     let row_count = self.row_count;
                     return io
                         .compute(move |ctx| {
-                            let zones = layout.zones(id, &metadata);
+                            let zones = layout.zones(id, &layout.metadata, page_index.clone());
                             let next = PendingPages {
                                 layout,
                                 id,
                                 row_count,
                                 pages: Arc::new(pages),
-                                refined: Some(metadata),
+                                refined: page_index,
                             };
                             zones.before_refinement(
                                 Arc::new(Plan::Lazy(Arc::new(next))),
@@ -501,15 +518,23 @@ impl LazyNode for PendingPages {
                         })
                         .await;
                 }
-                (metadata, Some(Arc::<[usize]>::from(leaves.offset)))
+                (page_index, Some(Arc::<[usize]>::from(leaves.offset)))
             } else {
-                (Arc::clone(base), layout.projected_leaves.clone())
+                (base_pi.cloned(), layout.projected_leaves.clone())
             };
             io.compute(move |_| {
                 // Page indexes change locations, never the Arrow schema.
                 // Nested readers receive the enriched group metadata separately.
-                let group = layout.zones(id, &metadata);
-                layout.windows(id, &metadata, projected.as_deref(), group, true, None)
+                let group = layout.zones(id, &layout.metadata, page_index.clone());
+                layout.windows(
+                    id,
+                    &layout.metadata,
+                    page_index,
+                    projected.as_deref(),
+                    group,
+                    true,
+                    None,
+                )
             })
             .await
         })

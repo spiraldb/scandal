@@ -1172,12 +1172,12 @@ fn eager_dict_and_plain_fuse_extension_date32_decimal_and_utf8_on_partial_runs()
 
 #[test]
 fn hybrid_dictionary_bounds_include_rle_high_bits_and_exclude_packed_padding() -> VortexResult<()> {
-    let dict = [123_i32.to_le_bytes()];
+    let dict = [123_i32];
     let mut out = vortex_buffer::BufferMut::empty();
-    HybridRleDecoder::expand_i32(&[16], 0, &dict, 8, &mut out)?;
+    HybridRleDecoder::expand_fixed(&[16], 0, &dict, 8, &mut out)?;
     assert_eq!(out.as_slice(), &[123_i32; 8]);
-    assert!(HybridRleDecoder::expand_i32(&[2], 0, &dict, 8, &mut out).is_err());
-    assert!(HybridRleDecoder::expand_i32(&[], 0, &dict, 8, &mut out).is_err());
+    assert!(HybridRleDecoder::expand_fixed(&[2], 0, &dict, 8, &mut out).is_err());
+    assert!(HybridRleDecoder::expand_fixed(&[], 0, &dict, 8, &mut out).is_err());
     // Unused high bits are invalid even if the dictionary has room.
     assert!(HybridRleDecoder::decode_u32_checked(&[2, 8], 3, 1, Some(9)).is_err());
     assert!(HybridRleDecoder::decode_u32_checked(&[2, 0], 1, 1, Some(0)).is_err());
@@ -1313,18 +1313,18 @@ fn differential_all_bit_widths_unpack_and_bounds_check() -> VortexResult<()> {
             .collect();
         let stream = pack_lsb_stream(&expected, usize::from(bw));
 
-        let dict: Vec<_> = (0..u32::try_from(max_val)?)
-            .map(|i| (!i).to_le_bytes())
+        let dict: Vec<i32> = (0..u32::try_from(max_val)?)
+            .map(|i| i32::from_le_bytes((!i).to_le_bytes()))
             .collect();
         let mut expanded = vortex_buffer::BufferMut::with_capacity(count);
-        HybridRleDecoder::expand_i32(&stream, bw, &dict, count, &mut expanded)?;
+        HybridRleDecoder::expand_fixed(&stream, bw, &dict, count, &mut expanded)?;
         assert!(
             expanded
                 .iter()
                 .zip(&expected)
                 .all(|(v, i)| v.to_le_bytes() == (!i).to_le_bytes())
         );
-        assert!(HybridRleDecoder::expand_i32(&stream, bw, &[], count, &mut expanded).is_err());
+        assert!(HybridRleDecoder::expand_fixed(&stream, bw, &[], count, &mut expanded).is_err());
 
         let decoded = HybridRleDecoder::decode_u32_checked(&stream, bw, count, Some(max_val))?;
         vortex_ensure!(

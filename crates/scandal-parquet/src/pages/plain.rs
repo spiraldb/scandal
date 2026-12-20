@@ -1175,7 +1175,7 @@ impl PlainDecoder {
         i256::from_parts(lo, hi)
     }
 
-    fn checked_decimal<T: NativeDecimalType>(
+    pub(crate) fn checked_decimal<T: NativeDecimalType>(
         values: Buffer<T>,
         dtype: DecimalDType,
         validity: Validity,

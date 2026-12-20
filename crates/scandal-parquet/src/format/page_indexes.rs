@@ -360,6 +360,7 @@ impl PageRefinement {
     pub(crate) fn defer(
         &mut self,
         metadata: &ParquetMetaData,
+        page_index: Option<&Arc<dyn parquet::file::metadata::page_index::PageIndexProvider>>,
         id: usize,
         filter: &[usize],
         initial: bool,
@@ -373,9 +374,10 @@ impl PageRefinement {
             col.column_index_range().is_some_and(|r| self.in_tail(&r))
                 && col.offset_index_range().is_some_and(|r| self.in_tail(&r))
         };
+        let pi = page_index.or_else(|| metadata.page_index());
         if initial
             && !self.resident(metadata, &[id])
-            && (metadata.page_index().is_some_and(|index| {
+            && (pi.is_some_and(|index| {
                 filter.iter().any(|&i| {
                     index.column_index(id, i).is_some() && index.offset_index(id, i).is_some()
                 })
@@ -486,6 +488,31 @@ impl PageRefinement {
         self.ranges(metadata, group).next().is_some()
     }
 
+    pub(crate) async fn read_provider(
+        &self,
+        object: ObjectId,
+        metadata: &Arc<ParquetMetaData>,
+        base_page_index: Option<&Arc<dyn parquet::file::metadata::page_index::PageIndexProvider>>,
+        row_groups: &[usize],
+        deferred: Option<&Self>,
+        io: &mut IoContext<'_>,
+    ) -> VortexResult<Option<Arc<dyn parquet::file::metadata::page_index::PageIndexProvider>>> {
+        if self.column_index_leaves.is_empty() && self.offset_index_leaves.is_empty() {
+            return Ok(base_page_index.cloned());
+        }
+        let loaded = ChunkIndexes {
+            row_groups: row_groups.to_vec(),
+            column_index_leaves: Arc::clone(&self.column_index_leaves),
+            offset_index_leaves: Arc::clone(&self.offset_index_leaves),
+            optional_offsets: deferred
+                .filter(|p| p.column_index_leaves.is_empty())
+                .map(|p| Arc::clone(&p.offset_index_leaves)),
+        }
+        .read_provider(object, metadata, base_page_index, self.tail.as_ref(), io)
+        .await?;
+        Ok(loaded.or_else(|| base_page_index.cloned()))
+    }
+
     pub(crate) async fn read(
         &self,
         object: ObjectId,
@@ -510,18 +537,25 @@ impl PageRefinement {
     }
 
     /// A transfer seeded by a key may have supplied the whole directory.
-    pub(crate) fn satisfied(&self, metadata: &ParquetMetaData, id: usize) -> bool {
+    pub(crate) fn satisfied_provider(
+        &self,
+        metadata: &ParquetMetaData,
+        page_index: Option<&Arc<dyn parquet::file::metadata::page_index::PageIndexProvider>>,
+        id: usize,
+    ) -> bool {
         self.column_index_leaves.is_empty()
-            && metadata.page_index().is_some_and(|index| {
-                self.offset_index_leaves.iter().all(|&i| {
-                    metadata
-                        .row_group(id)
-                        .column(i)
-                        .offset_index_range()
-                        .is_none()
-                        || index.offset_index(id, i).is_some()
+            && page_index
+                .or_else(|| metadata.page_index())
+                .is_some_and(|index| {
+                    self.offset_index_leaves.iter().all(|&i| {
+                        metadata
+                            .row_group(id)
+                            .column(i)
+                            .offset_index_range()
+                            .is_none()
+                            || index.offset_index(id, i).is_some()
+                    })
                 })
-            })
     }
 
     /// Refresh Arrow's schema on the same compute turn that consumes the indexes.

@@ -835,6 +835,8 @@ pub struct ParquetRowGroupShared {
     pub rg_rows: u64,
     /// Parsed Parquet file metadata.
     pub metadata: Arc<ParquetMetaData>,
+    /// Optional layered page index provider (avoids cloning `ParquetMetaData` per RowGroup).
+    pub(crate) page_index: Option<Arc<dyn parquet::file::metadata::page_index::PageIndexProvider>>,
     /// Arrow reader metadata.
     pub arrow_meta: ArrowReaderMetadata,
     /// Shared schema mapping for the file.
@@ -848,10 +850,18 @@ pub struct ParquetRowGroupShared {
 }
 
 impl ParquetRowGroupShared {
+    pub(crate) fn page_index(
+        &self,
+    ) -> Option<&Arc<dyn parquet::file::metadata::page_index::PageIndexProvider>> {
+        self.page_index
+            .as_ref()
+            .or_else(|| self.metadata.page_index())
+    }
+
     /// The file binding includes predicate and dynamic dependencies. Keep
     /// that upper bound even after individual conjuncts have been proven.
     pub(crate) fn seek_hint(&self, projected: Option<&[usize]>) -> SeekGranularity {
-        let Some(index) = self.metadata.page_index() else {
+        let Some(index) = self.page_index() else {
             return SeekGranularity::RowGroup;
         };
         let group = self.metadata.row_group(self.row_group_idx);
@@ -1189,6 +1199,15 @@ impl ParquetRowGroupFieldSource {
         field_dtype: DType,
     ) -> ShreddedPack {
         let has_all_offset_indexes = self.leaves_have_offset_index(&leaf_range);
+        let metadata = match &self.shared.page_index {
+            Some(pi) => Arc::new(
+                ParquetMetaData::clone(&self.shared.metadata)
+                    .into_builder()
+                    .set_page_index(Some(Arc::clone(pi)))
+                    .build(),
+            ),
+            None => Arc::clone(&self.shared.metadata),
+        };
         ShreddedPack::new(
             self.shared.object_id,
             self.shared.row_group_idx,
@@ -1202,7 +1221,7 @@ impl ParquetRowGroupFieldSource {
             has_all_offset_indexes,
             self.shared.session.clone(),
         )
-        .with_metadata(Arc::clone(&self.shared.metadata))
+        .with_metadata(metadata)
         .with_file_len(self.shared.file_len)
     }
 
@@ -1233,7 +1252,7 @@ impl ParquetRowGroupFieldSource {
         leaf_idx: usize,
         chunk_bounds: &Range<u64>,
     ) -> Option<Arc<[PageLocation]>> {
-        let pi = self.shared.metadata.page_index()?;
+        let pi = self.shared.page_index()?;
         let oi = pi.offset_index(self.shared.row_group_idx, leaf_idx)?;
         let locs = oi.page_locations();
         if PageRangePlanner::offset_index_is_sound(locs, chunk_bounds, self.shared.rg_rows) {
@@ -1244,7 +1263,7 @@ impl ParquetRowGroupFieldSource {
     }
 
     fn leaves_have_offset_index(&self, leaf_range: &Range<usize>) -> bool {
-        let Some(pi) = self.shared.metadata.page_index() else {
+        let Some(pi) = self.shared.page_index() else {
             return false;
         };
         leaf_range.clone().all(|leaf_idx| {
@@ -1421,7 +1440,7 @@ impl FieldSource for ParquetRowGroupFieldSource {
     fn split_advice(&self, masks: &[FieldMask]) -> Option<SplitAdvice> {
         let dt = self.shared.schema_map.vortex_dtype();
         let indices = masks.resolve_struct_indices(dt);
-        let page_index = self.shared.metadata.page_index();
+        let page_index = self.shared.page_index();
         let schema_descr = self.shared.metadata.file_metadata().schema_descr();
         let mut candidates = Vec::new();
         for idx in indices {

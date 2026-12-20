@@ -33,11 +33,7 @@ impl TableBindState {
         let root = file.dtype();
         let field = FieldOrdinal(column);
         let dtype = root.as_struct_fields_opt()?.field_by_index(column)?;
-        if !matches!(
-            dtype,
-            DType::Primitive(..) | DType::Utf8(_) | DType::Bool(_)
-        ) || root.is_nullable()
-        {
+        if root.is_nullable() {
             return None;
         }
         // DuckDB infers join domains from complete integer bounds. Read

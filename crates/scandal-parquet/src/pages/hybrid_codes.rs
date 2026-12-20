@@ -439,17 +439,18 @@ impl HybridRleDecoder {
         u32::unpack_batch(block, codes, width);
     }
 
-    /// Expand required INT32 values without materializing a page of dictionary indices.
-    pub(super) fn expand_i32(
+    /// Expand required dictionary-encoded fixed-width values without materializing a page of
+    /// dictionary indices.
+    pub(super) fn expand_fixed<T: Copy>(
         mut input: &[u8],
         width: u8,
-        dict: &[[u8; 4]],
+        dict: &[T],
         mut count: usize,
-        output: &mut BufferMut<i32>,
+        output: &mut BufferMut<T>,
     ) -> VortexResult<()> {
         vortex_ensure!(width <= 32, "Invalid Parquet dictionary bit_width {width}");
         let lookup = |i: usize| {
-            dict.get(i).copied().map(i32::from_le_bytes).ok_or_else(|| {
+            dict.get(i).copied().ok_or_else(|| {
                 vortex_err!(
                     "Parquet dictionary index {i} out of bounds (dict_len = {})",
                     dict.len()
@@ -482,7 +483,7 @@ impl HybridRleDecoder {
                             dict.len()
                         );
                         for &code in slice {
-                            output.push(i32::from_le_bytes(dict[code as usize]));
+                            output.push(dict[code as usize]);
                         }
                     }
                 }

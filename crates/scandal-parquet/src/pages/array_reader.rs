@@ -8,9 +8,6 @@
 //! `StringViewArray` / `BinaryViewArray` / `PrimitiveArray` / `Decimal*Array` / `BooleanArray` into
 //! Vortex `ArrayRef`.
 
-mod integers;
-mod selected;
-
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
@@ -46,8 +43,8 @@ use vortex_temporal::datetime::{AnyTemporal, TemporalMetadata, TimeUnit as Vorte
 use scandal::plan::RowSet;
 
 use super::decompress::{
-    PageRangePlanner, PageStream, SharedBoundaryPageCache, SparseChunkReader,
-    row_set_overlaps_range, should_cache_boundary_page,
+    FastSequentialPageReader, PageRangePlanner, PageStream, SharedBoundaryPageCache,
+    SparseChunkReader, row_set_overlaps_range, should_cache_boundary_page,
 };
 
 /// Single-column `PageReader` backed by [`SparseChunkReader`], `FastPageDecompressor`
@@ -70,6 +67,7 @@ pub(crate) enum PooledColumnPageReader {
         is_flat: bool,
         boundary_page_cache: Option<Arc<SharedBoundaryPageCache>>,
     },
+    FastSequential(FastSequentialPageReader),
     Sequential {
         reader: SerializedPageReader<SparseChunkReader>,
     },
@@ -130,6 +128,11 @@ impl PooledColumnPageReader {
                 is_flat,
                 boundary_page_cache,
             })
+        } else if is_flat
+            && let Some(fast) =
+                FastSequentialPageReader::try_new(&reader, col_meta, file_len, rg_rows)
+        {
+            Ok(Self::FastSequential(fast))
         } else {
             let total_rows = usize::try_from(rg_rows)
                 .map_err(|e| ParquetError::General(format!("RowGroup row count overflow: {e}")))?;
@@ -243,6 +246,7 @@ impl PageReader for PooledColumnPageReader {
                     .map_err(|err| ParquetError::General(err.to_string()))?;
                 Ok(Some(page))
             }
+            Self::FastSequential(reader) => reader.get_next_page(),
             Self::Sequential { reader } => reader
                 .get_next_page()
                 .inspect(crate::pages::observe_fallback),
@@ -281,6 +285,7 @@ impl PageReader for PooledColumnPageReader {
                     is_dict: false,
                 }))
             }
+            Self::FastSequential(reader) => reader.peek_next_page(),
             Self::Sequential { reader } => reader.peek_next_page(),
         }
     }
@@ -304,6 +309,7 @@ impl PageReader for PooledColumnPageReader {
                 }
                 Ok(())
             }
+            Self::FastSequential(reader) => reader.skip_next_page(),
             Self::Sequential { reader } => reader.skip_next_page(),
         }
     }
@@ -315,6 +321,7 @@ impl PageReader for PooledColumnPageReader {
                 dict_deferred,
                 ..
             } => *dict_pending || *dict_deferred,
+            Self::FastSequential(reader) => reader.supports_deferred_dictionary(),
             Self::Sequential { reader } => reader.supports_deferred_dictionary(),
         }
     }
@@ -343,6 +350,7 @@ impl PageReader for PooledColumnPageReader {
                 )?;
                 Ok(Some(page))
             }
+            Self::FastSequential(reader) => reader.take_deferred_dictionary(),
             Self::Sequential { reader } => reader
                 .take_deferred_dictionary()
                 .inspect(crate::pages::observe_fallback),
@@ -352,6 +360,7 @@ impl PageReader for PooledColumnPageReader {
     fn at_record_boundary(&mut self) -> ParquetResult<bool> {
         match self {
             Self::Indexed { .. } => Ok(true),
+            Self::FastSequential(_) => Ok(true),
             Self::Sequential { reader } => reader.at_record_boundary(),
         }
     }
@@ -377,12 +386,12 @@ pub(crate) struct SingleColumnRowGroup<'a> {
     reader: Arc<SparseChunkReader>,
     col_meta: &'a ColumnChunkMetaData,
     file_len: u64,
-    rg_rows: u64,
+    pub(crate) rg_rows: u64,
     sound_locs: Option<Arc<[PageLocation]>>,
     start_page_idx: usize,
-    first_needed_row: u64,
-    last_needed_row: u64,
-    window_range: Range<u64>,
+    pub(crate) first_needed_row: u64,
+    pub(crate) last_needed_row: u64,
+    pub(crate) window_range: Range<u64>,
     shared_dict_page: Option<Arc<OnceLock<Page>>>,
     synthetic_meta: Arc<ParquetMetaData>,
     boundary_page_cache: Option<Arc<SharedBoundaryPageCache>>,
@@ -451,7 +460,7 @@ impl<'a> SingleColumnRowGroup<'a> {
 }
 
 impl SingleColumnRowGroup<'_> {
-    fn page_reader(&self) -> ParquetResult<PooledColumnPageReader> {
+    pub(crate) fn page_reader(&self) -> ParquetResult<PooledColumnPageReader> {
         PooledColumnPageReader::try_new_with_window(
             Arc::clone(&self.reader),
             self.col_meta,
@@ -903,35 +912,17 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
         boundary_page_cache,
     )?;
 
-    if cfg!(target_endian = "little")
-        && total_selected as u64 == rg_rows
-        && sound_locs.is_none()
-        && descr.max_def_level() == 0
-        && descr.physical_type() == PhysicalType::INT32
-        && matches!(dtype, DType::Primitive(PType::I32, _))
-        && crate::is_all_dictionary_encoded(col_meta)
-        && let Some(array) = single_rg.dictionary_integers(dtype, allocator)?
-    {
-        return Ok(Some(array));
-    }
-
-    if runs.is_none()
-        && descr.max_def_level() == 0
-        && descr.physical_type() == PhysicalType::BYTE_ARRAY
-        && matches!(dtype, DType::Utf8(_) | DType::Binary(_))
-        && !col_meta.encodings().any(|e| {
-            matches!(
-                e,
-                parquet::basic::Encoding::DELTA_BYTE_ARRAY
-                    | parquet::basic::Encoding::DELTA_LENGTH_BYTE_ARRAY
-            )
-        })
-        && matches!(
-            arrow_target,
-            ArrowDataType::Utf8View | ArrowDataType::BinaryView
-        )
-        && let Some(array) =
-            single_rg.selected_views(rows, dtype, total_selected, base_row_offset)?
+    if descr.max_def_level() == 0
+        && let Some(array) = single_rg.decode_vortex_pages(
+            allocator,
+            dtype,
+            descr.physical_type(),
+            descr.type_length(),
+            rows,
+            runs.as_deref(),
+            base_row_offset,
+            total_selected,
+        )?
     {
         return Ok(Some(array));
     }

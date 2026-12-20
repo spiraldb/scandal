@@ -61,6 +61,71 @@ impl<'a> ProofBatch<'a> {
         }
     }
 
+    /// Pure synchronous evaluation for `io.compute` closures using only resident zone
+    /// facts and the scan's own [`ExecutionCtx`]. Zero `IoScope`/`IoSession`/`IoContext`
+    /// allocation, zero I/O, and never touches `WORKER_SESSION`. Returns `Ok(None)` if
+    /// the source has no resident snapshot or needs async synthesis/stats acquisition.
+    pub(crate) fn eval_resident_sync(
+        &mut self,
+        proof: &CompiledProof,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Mask>> {
+        let nzones = self.bounds.len();
+        if nzones == 0 {
+            return Ok(Some(Mask::new_false(0)));
+        }
+        if let Some(mask) = self.source.try_cached_proof(&proof.raw_proof, self.bounds)
+            && mask.len() == nzones
+        {
+            return Ok(Some(mask));
+        }
+        let Some(snapshot) = self.source.resident_snapshot() else {
+            return Ok(None);
+        };
+        let mut fields = Vec::with_capacity(proof.stat_slots.len());
+        for slot in proof.stat_slots.iter() {
+            if let Some(columns) = &self.columns
+                && slot.shareable
+                && let Some(column) = columns.get(&slot.key())
+            {
+                fields.push(column.clone());
+                continue;
+            }
+            let Some(facts) = snapshot.resident_zone_facts(Some(&slot.input))? else {
+                return Ok(None);
+            };
+            if !facts.matches_bounds(self.bounds) {
+                return Ok(None);
+            }
+            let column = facts.bind(ZoneStatRequest {
+                input: &slot.input,
+                agg: &slot.agg,
+                stat_dtype: &slot.stat_dtype,
+            })?;
+            if column.is_none() {
+                // Missing column stat may require async synthesis (e.g. null/NaN count).
+                return Ok(None);
+            }
+            let column = slot.column(column, nzones);
+            if let Some(columns) = &mut self.columns
+                && slot.shareable
+            {
+                columns.insert(slot.key(), column.clone());
+            }
+            fields.push(column);
+        }
+        if !fields.is_empty()
+            && fields
+                .iter()
+                .all(|field| field.as_constant().is_some_and(Scalar::is_null))
+        {
+            return Ok(Some(Mask::new_false(nzones)));
+        }
+        proof
+            .apply(fields, self.bounds, &mut self.row_counts, ctx)
+            .map(Some)
+    }
+
     pub(crate) fn eval_now(
         &mut self,
         proof: &CompiledProof,

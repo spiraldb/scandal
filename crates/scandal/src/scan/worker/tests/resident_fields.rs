@@ -177,3 +177,162 @@ fn passive_payload_hints_keep_later_filter_prefetches_in_flight() -> VortexResul
     assert_eq!(rows, 3);
     Ok(())
 }
+
+#[derive(Debug)]
+struct RecordingZoneSource {
+    label: &'static str,
+    calls: Arc<parking_lot::Mutex<Vec<&'static str>>>,
+    zones: Vec<Option<ZoneStats>>,
+}
+
+impl ZoneSource for RecordingZoneSource {
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Fixed {
+            rows_per_zone: 4,
+            row_count: (self.zones.len() as u64) * 4,
+        }
+    }
+
+    fn bind_zone_stat(
+        &self,
+        _input: &BoundExpression,
+        agg: &AggregateFnRef,
+        stat_dtype: &DType,
+        _io: &mut IoContext<'_>,
+    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+        self.calls.lock().push(self.label);
+        let bounds = self.zone_bounds();
+        let col_dt = DType::Primitive(PType::I64, Nullability::NonNullable);
+        ready(ZoneStats::bind_stat_array(
+            &self.zones,
+            &bounds,
+            &col_dt,
+            agg,
+            stat_dtype,
+        ))
+        .boxed()
+    }
+
+    fn eval_aggregate(
+        &self,
+        _req: &AggRequest,
+        selected: &ZoneSelection,
+        _io: &mut IoContext<'_>,
+    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
+        ready(Ok(vec![None; selected.selected_count()])).boxed()
+    }
+}
+
+#[derive(Debug)]
+struct ConstDynamicSource {
+    pred: BoundExpression,
+}
+
+impl fmt::Display for ConstDynamicSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.pred)
+    }
+}
+
+impl DynamicExpressionSource for ConstDynamicSource {
+    fn generation(&self) -> u64 {
+        1
+    }
+
+    fn current(&self, _scope: &DType) -> VortexResult<BoundExpression> {
+        Ok(self.pred.clone())
+    }
+}
+
+#[test]
+fn deferred_static_path_preserves_order_and_runs_before_dynamic() -> VortexResult<()> {
+    let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let dt = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let dtype = DType::struct_(
+        [("s", dt.clone()), ("d", dt.clone())],
+        Nullability::NonNullable,
+    );
+    let zone = Some(ZoneStats::from_raw_bounds(
+        Some(Scalar::from(0_i64)),
+        Some(Scalar::from(10_i64)),
+        Some(0),
+        None,
+        true,
+        &dt,
+    ));
+    let static_leaf = Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
+        arr: PrimitiveArray::from_iter([1_i64, 2, 3, 4]).into_array(),
+        object: None,
+        byte_len: 32,
+        decodes: Arc::new(AtomicUsize::new(0)),
+    })));
+    let dyn_leaf = Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
+        arr: PrimitiveArray::from_iter([1_i64, 2, 3, 4]).into_array(),
+        object: None,
+        byte_len: 32,
+        decodes: Arc::new(AtomicUsize::new(0)),
+    })));
+    let plan = Arc::new(Plan::Struct {
+        row_count: 4,
+        fields: Arc::new(Described(VecFieldSource {
+            dtype: dtype.clone(),
+            cols: vec![
+                Arc::new(Plan::zoned(
+                    static_leaf,
+                    Arc::new(RecordingZoneSource {
+                        label: "static",
+                        calls: Arc::clone(&calls),
+                        zones: vec![zone.clone()],
+                    }),
+                )),
+                Arc::new(Plan::zoned(
+                    dyn_leaf,
+                    Arc::new(RecordingZoneSource {
+                        label: "dynamic",
+                        calls: Arc::clone(&calls),
+                        zones: vec![zone],
+                    }),
+                )),
+            ],
+        })),
+    });
+    let dyn_expr = DynamicExpression.new_expr(
+        DynamicExpressionOptions::new(Arc::new(ConstDynamicSource {
+            pred: eq(col("d"), lit(999_i64)).bind(&dtype)?,
+        }) as Arc<dyn DynamicExpressionSource>),
+        [col("d")],
+    );
+    // Put dynamic before static in the filter conjunction to verify Static-before-Dynamic sorting
+    // and that deferring on Static does not skip Static in favor of Dynamic.
+    let filter = and(dyn_expr, eq(col("s"), lit(999_i64))).bind(&dtype)?;
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
+    let request = ScanRequest::new(Some(filter), Emit::Project(col("s").bind(&dtype)?));
+    let scan =
+        Scan::builder_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::RowOrdered)?
+            .start();
+    let mut worker = scan.worker();
+    let mut rows = 0usize;
+    loop {
+        match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute())?;
+            }
+            ScanWorkerProgress::Blocked(_) => {
+                for (read, ack) in scheduler.issue_reads(None, 8) {
+                    let buf = BufferHandle::new_host(ByteBuffer::zeroed(read.read.len()));
+                    ack.complete(Ok(PhysicalReadResult::new(buf, None)));
+                }
+            }
+            ScanWorkerProgress::Batch(batch) => rows += batch.len(),
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Done => break,
+        }
+    }
+    assert_eq!(rows, 0);
+    let recorded = calls.lock().clone();
+    assert!(
+        recorded.first() == Some(&"static"),
+        "expected static path to run first after defer, got {recorded:?}"
+    );
+    Ok(())
+}

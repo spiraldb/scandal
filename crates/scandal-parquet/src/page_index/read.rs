@@ -52,7 +52,70 @@ enum IndexStep {
     Fetch(IndexRead, Vec<Range<u64>>),
 }
 
+enum ProviderStep {
+    Ready(Option<Arc<dyn PageIndexProvider>>),
+    Fetch(IndexRead, Vec<Range<u64>>),
+}
+
 impl ChunkIndexes {
+    /// Reads these indexes of `metadata`'s file, registered as `object`, and returns the layered
+    /// [`PageIndexProvider`] directly with zero `ParquetMetaData::clone`. Returns `Ok(None)` when
+    /// the footer locates none of them.
+    pub(crate) async fn read_provider(
+        self,
+        object: ObjectId,
+        metadata: &Arc<ParquetMetaData>,
+        base_page_index: Option<&Arc<dyn PageIndexProvider>>,
+        tail: Option<&(Range<u64>, Bytes)>,
+        io: &mut IoContext<'_>,
+    ) -> VortexResult<Option<Arc<dyn PageIndexProvider>>> {
+        let metadata = Arc::clone(metadata);
+        let base_pi = base_page_index.cloned();
+        let base_pi_tail = base_pi.clone();
+        let tail = tail.cloned();
+        let optional = self.optional_offsets.clone();
+        let step = io
+            .compute(move |_| {
+                let entries = self.entries(&metadata);
+                if entries.is_empty() {
+                    return Ok(ProviderStep::Ready(None));
+                }
+                let read = IndexRead {
+                    entries,
+                    metadata,
+                    tail,
+                };
+                let missing: Vec<_> = read
+                    .entries
+                    .iter()
+                    .filter(|entry| !read.in_tail(entry))
+                    .map(|entry| entry.range.clone())
+                    .collect();
+                if missing.is_empty() {
+                    return read
+                        .decode_provider(Vec::new(), None, base_pi_tail.as_ref())
+                        .map(|pi| ProviderStep::Ready(Some(pi)));
+                }
+                Ok(ProviderStep::Fetch(read, missing))
+            })
+            .await?;
+        match step {
+            ProviderStep::Ready(pi) => Ok(pi),
+            ProviderStep::Fetch(read, missing) => {
+                let fetched =
+                    ParquetRangeSlicer::fetch_ranges(object, &missing, FetchPriority::Pioneer, io)
+                        .await?;
+                let scheduler = Arc::clone(io.scheduler());
+                io.compute(move |_| {
+                    let carried =
+                        optional.and_then(|offsets| read.carried(&scheduler, object, &offsets));
+                    read.decode_provider(fetched, carried, base_pi.as_ref())
+                        .map(Some)
+                })
+                .await
+            }
+        }
+    }
     /// Reads these indexes of `metadata`'s file, registered as `object`, and returns `metadata`
     /// carrying them over the page indexes it already had; `metadata` itself when the footer
     /// locates none of them. Entries inside `tail`, bytes already read from the end of the file,
@@ -149,11 +212,12 @@ impl IndexRead {
         })
     }
 
-    fn decode(
+    fn decode_provider(
         self,
         fetched: Vec<Bytes>,
         carried: Option<Vec<(usize, OffsetIndexMetaData)>>,
-    ) -> VortexResult<Arc<ParquetMetaData>> {
+        base_page_index: Option<&Arc<dyn PageIndexProvider>>,
+    ) -> VortexResult<Arc<dyn PageIndexProvider>> {
         let mut fetched = fetched.into_iter();
         let metadata = &self.metadata;
 
@@ -184,15 +248,26 @@ impl IndexRead {
             }
         }
         let read = builder.try_build().map_err(|e| vortex_err!("{e}"))?;
-        let page_index: Arc<dyn PageIndexProvider> = match metadata.page_index() {
-            Some(base) => Arc::new(LayeredPageIndex {
-                top: read,
-                base: Arc::clone(base),
-            }),
-            None => Arc::new(read),
-        };
+        let page_index: Arc<dyn PageIndexProvider> =
+            match base_page_index.or_else(|| metadata.page_index()) {
+                Some(base) => Arc::new(LayeredPageIndex {
+                    top: read,
+                    base: Arc::clone(base),
+                }),
+                None => Arc::new(read),
+            };
+        Ok(page_index)
+    }
+
+    fn decode(
+        self,
+        fetched: Vec<Bytes>,
+        carried: Option<Vec<(usize, OffsetIndexMetaData)>>,
+    ) -> VortexResult<Arc<ParquetMetaData>> {
+        let metadata = Arc::clone(&self.metadata);
+        let page_index = self.decode_provider(fetched, carried, None)?;
         Ok(Arc::new(
-            ParquetMetaData::clone(metadata)
+            ParquetMetaData::clone(&metadata)
                 .into_builder()
                 .set_page_index(Some(page_index))
                 .build(),
