@@ -5,8 +5,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="description" content="Both Parquet readers requested 0.44 MB with adjacent matches and 7.11 MB with the same IDs scattered.">
-<title>Does row order matter? · Scandal</title>
+<meta name="description" content="Scandal benchmarks for Filter locality. Timings, measurements and controls.">
+<title>Filter locality · Scandal</title>
 <link rel="icon" href="explainer/assets/favicon.svg">
 <script src="explainer/appearance.js"></script>
 <link rel="stylesheet" href="explainer/styles.css">
@@ -19,43 +19,47 @@
 <noscript><nav><a href="index.html">Overview</a> · <a href="benchmarks.html">Benchmarks</a> · <a href="docs.html">Documentation</a> · <a href="explainer/index.html">The Book</a></nav></noscript>
 <div class="layout study-page">
 <main id="main">
-<a class="back" href="benchmarks.html">← All studies</a>
-<h1>Does row order matter?</h1>
-<p>Each query found the same 8,192 IDs. Both Parquet readers requested about
-16 times as many bytes when the matches were spread throughout the file.
-They requested the same number of bytes as each other, yet took different amounts of time.</p>
-<pre><code>SELECT id, payload FROM events WHERE id &lt; 8192</code></pre>
-<p>We wrote 524,288 rows in two orders. In one file all matches came first. In the other,
-one row in every 64 matched. Reordering can change both compression and pruning.</p>
-<h2 id="work">How much data did each reader request?</h2>
-<p>DataFusion on simulated storage, with 5 ms per request, a four-request limit
-and 100 MiB/s shared bandwidth. Setup is excluded. We report the second query in each session.</p><div class="study-scroll" tabindex="0" role="region" aria-label="Median ms and range · GETs and decimal MB in the median trial · bars start at zero">
-<table><caption>Median ms and range · GETs and decimal MB in the median trial · bars start at zero</caption><thead><tr>
+<a class="back" href="benchmarks.html">← Benchmarks</a>
+<h1>Filter locality</h1>
+<p class="conditions">DataFusion · 8,192 of 524,288 rows · simulated 5 ms · 4 requests at once · repeat</p><p class="note">Median ms with observed ranges · Ratio = Scandal ÷ baseline</p><div id="work"><table class="pairs">
+<thead><tr><th scope="col">Format</th><th scope="col">Matches</th>
+<th scope="col">Baseline (ms)</th><th scope="col">Scandal (ms)</th>
+<th scope="col">Ratio</th><th class="axis" scope="col"><span>
+<i>1/4×</i><i>1×</i><i>4×</i></span></th></tr></thead><tbody>
+<tr data-match="DataFusion Parquet"><th scope="row">Parquet</th><td>Clustered</td><td>21.01 <small>20.15–<wbr>21.35</small></td><td>8.67 <small>8.45–<wbr>8.79</small></td><td>0.41×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:18.10%;width:31.90%"></i></span></td></tr>
+<tr data-match="DataFusion Parquet"><th scope="row">Parquet</th><td>Scattered</td><td>87.94 <small>83.38–<wbr>90.15</small></td><td>72.40 <small>71.50–<wbr>72.91</small></td><td>0.82×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:42.99%;width:7.01%"></i></span></td></tr>
+<tr data-match="DataFusion Vortex"><th scope="row">Vortex</th><td>Clustered</td><td>21.12 <small>20.68–<wbr>22.53</small></td><td>8.26 <small>7.88–<wbr>8.57</small></td><td>0.39×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:16.13%;width:33.87%"></i></span></td></tr>
+<tr data-match="DataFusion Vortex"><th scope="row">Vortex</th><td>Scattered</td><td>39.05 <small>38.43–<wbr>39.69</small></td><td>26.61 <small>25.60–<wbr>27.55</small></td><td>0.68×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:36.16%;width:13.84%"></i></span></td></tr>
+</tbody></table><p class="note" data-match="DataFusion Parquet">Scattered Parquet · 7.11 MB each · 32 GETs with native Parquet vs 18 with Scandal.</p></div><pre><code>SELECT id, payload FROM events WHERE id &lt; 8192</code></pre>
+<p>Matches occupy the first 8,192 positions or every 64th position. Reordering changes
+encoding and pruning opportunities. Storage shares 100 MiB/s with a 512 KiB burst.</p><div class="study-scroll" tabindex="0" role="region" aria-label="Requests in the median trial · second query · setup excluded">
+<table><caption>Requests in the median trial · second query · setup excluded</caption><thead><tr>
 <th scope="col">Reader</th>
 <th scope="col">Matches</th>
 <th scope="col">GET</th>
 <th scope="col">MB requested</th>
-<th scope="col">Time</th>
+<th scope="col">ms and range</th>
 </tr></thead><tbody>
-<tr><th scope="row">Parquet · Native</th><td>Clustered</td><td>2</td><td>0.44<span aria-hidden="true" class="volume" style="--width:6.18%"></span></td><td>21.01 <small>20.15–21.35</small></td></tr>
-<tr><th scope="row">Parquet · Native</th><td>Scattered</td><td>32</td><td>7.11<span aria-hidden="true" class="volume" style="--width:100.00%"></span></td><td>87.94 <small>83.38–90.15</small></td></tr>
-<tr><th scope="row">Parquet · Scandal</th><td>Clustered</td><td>1</td><td>0.44<span aria-hidden="true" class="volume" style="--width:6.18%"></span></td><td>8.67 <small>8.45–8.79</small></td></tr>
-<tr><th scope="row">Parquet · Scandal</th><td>Scattered</td><td>18</td><td>7.11<span aria-hidden="true" class="volume" style="--width:100.00%"></span></td><td>72.40 <small>71.50–72.91</small></td></tr>
-<tr><th scope="row">Vortex · Vortex v1</th><td>Clustered</td><td>2</td><td>0.23<span aria-hidden="true" class="volume" style="--width:3.24%"></span></td><td>21.12 <small>20.68–22.53</small></td></tr>
-<tr><th scope="row">Vortex · Vortex v1</th><td>Scattered</td><td>2</td><td>2.16<span aria-hidden="true" class="volume" style="--width:30.43%"></span></td><td>39.05 <small>38.43–39.69</small></td></tr>
-<tr><th scope="row">Vortex · Scandal</th><td>Clustered</td><td>1</td><td>0.23<span aria-hidden="true" class="volume" style="--width:3.23%"></span></td><td>8.26 <small>7.88–8.57</small></td></tr>
-<tr><th scope="row">Vortex · Scandal</th><td>Scattered</td><td>4</td><td>2.39<span aria-hidden="true" class="volume" style="--width:33.66%"></span></td><td>26.61 <small>25.60–27.55</small></td></tr>
+<tr><th scope="row">Parquet · Native</th><td>Clustered</td><td>2</td><td>0.44</td><td>21.01 <small>20.15–<wbr>21.35</small></td></tr>
+<tr><th scope="row">Parquet · Scandal</th><td>Clustered</td><td>1</td><td>0.44</td><td>8.67 <small>8.45–<wbr>8.79</small></td></tr>
+<tr><th scope="row">Parquet · Native</th><td>Scattered</td><td>32</td><td>7.11</td><td>87.94 <small>83.38–<wbr>90.15</small></td></tr>
+<tr><th scope="row">Parquet · Scandal</th><td>Scattered</td><td>18</td><td>7.11</td><td>72.40 <small>71.50–<wbr>72.91</small></td></tr>
+<tr><th scope="row">Vortex · Vortex v1</th><td>Clustered</td><td>2</td><td>0.23</td><td>21.12 <small>20.68–<wbr>22.53</small></td></tr>
+<tr><th scope="row">Vortex · Scandal</th><td>Clustered</td><td>1</td><td>0.23</td><td>8.26 <small>7.88–<wbr>8.57</small></td></tr>
+<tr><th scope="row">Vortex · Vortex v1</th><td>Scattered</td><td>2</td><td>2.16</td><td>39.05 <small>38.43–<wbr>39.69</small></td></tr>
+<tr><th scope="row">Vortex · Scandal</th><td>Scattered</td><td>4</td><td>2.39</td><td>26.61 <small>25.60–<wbr>27.55</small></td></tr>
 </tbody></table></div>
-<p>On scattered Vortex data, Scandal requested more bytes in more GETs and still
-finished sooner. The totals alone cannot explain the difference.</p><div class="links"><a href="benchmark-budget.html">Vary the concurrency limit</a></div>
-<h2 id="method">Conditions</h2>
-<p>Scandal based on badb4406 with the benchmark changes in this report. Intel Xeon, four pinned
-physical cores, four workers. Nine rounds, rotating reader order. The filesystem was warm.
-We checked every projected value, unique ID and row count, or the exact sum for aggregates.
-Ranges show the minimum and maximum across rounds.</p><div class="links"><a href="measurements/xeon-badb4406-studies/datafusion.csv">DataFusion CSV</a> <a href="measurements/xeon-badb4406-studies/manifest.json">Run manifest</a> <a href="https://github.com/spiraldb/scandal/blob/develop/benchmarks/scan-study.md">Reproduce</a></div>
-<h2 id="history">Earlier Parquet experiment</h2>
-<p>Two Parquet filters returned the same number of rows. When those rows were scattered,
-the scan had to fetch many more ranges. Selectivity alone leaves out an important part of the cost.</p><div class="study-scroll" tabindex="0" role="region" aria-label="In memory · six trials · median and range in ms">
+<p>GET counts and bytes describe logical reads on the simulated store.</p><div class="links"><a href="benchmark-budget.html">Vary the request cap</a></div>
+<details id="method"><summary>Method and reader settings</summary><p>DataFusion 56 · four workers · warm filesystem · nine rounds with rotating reader order.
+Each session runs the query twice. Timers include SQL planning and batch collection.
+We checked each projected value, qualifying ID and row count, or the exact sum.</p>
+<p>One file per format unless specified. Parquet has 16 row groups of 32,768 rows, dictionary
+encoding, page indexes and no compression codec. DataFusion enables pruning, page indexes,
+filter pushdown and filter reordering. The Vortex baseline uses upstream v1.</p>
+<p>Scandal base badb4406 with benchmark changes · Intel Xeon · four pinned cores.
+Ranges are the observed minimum and maximum.</p></details>
+<div class="links"><a href="measurements/xeon-badb4406-studies/datafusion.csv">DataFusion CSV</a> <a href="measurements/xeon-badb4406-studies/manifest.json">Run manifest</a></div>
+<details id="history"><summary>Earlier Parquet experiment</summary><div class="study-scroll" tabindex="0" role="region" aria-label="In memory · six trials · median and range in ms">
 <table><caption>In memory · six trials · median and range in ms</caption><thead><tr>
 <th scope="col">Matches</th>
 <th scope="col">Rows out</th>
@@ -63,16 +67,12 @@ the scan had to fetch many more ranges. Selectivity alone leaves out an importan
 <th scope="col">Bytes</th>
 <th scope="col">Elapsed</th>
 </tr></thead><tbody>
-<tr><th scope="row">Clustered</th><td>1,920</td><td>4</td><td>16,464</td><td>55.21 <small>54.50–56.02</small></td></tr>
-<tr><th scope="row">Scattered</th><td>1,920</td><td>120</td><td>433,680</td><td>90.89 <small>90.40–92.06</small></td></tr>
+<tr><th scope="row">Clustered</th><td>1,920</td><td>4</td><td>16,464</td><td>55.21 <small>54.50–<wbr>56.02</small></td></tr>
+<tr><th scope="row">Scattered</th><td>1,920</td><td>120</td><td>433,680</td><td>90.89 <small>90.40–<wbr>92.06</small></td></tr>
 </tbody></table></div>
-
-<p>We measured work inside Scandal on generated layouts. The reads above are ranges in an
-in-memory fixture. They do not measure network requests or physical disk traffic.</p>
-<p>This historical build includes changes #166, #168 and #169 on top of 39deda78.
-The original investigation varied how Scandal chose boundaries for reading Parquet pages.
-It included no native reader.</p><div class="links"><a href="https://github.com/spiraldb/scandal/blob/develop/docs/performance/predicate-work.md">All nine layouts</a> <a href="performance/predicate-work.csv">Trials (CSV)</a></div>
-<div class="links"><a href="benchmarks.html">All studies</a> <a href="benchmarks.html#integrations">Browse by integration</a> <a href="benchmarks.html#method">Method</a></div>
+<p>In-memory ranges inside Scandal · #166, #168 and #169 on 39deda78 · no native baseline.</p><div class="links"><a href="https://github.com/spiraldb/scandal/blob/develop/docs/performance/predicate-work.md">All nine layouts</a> <a href="performance/predicate-work.csv">Trials (CSV)</a></div>
+</details>
+<div class="links"><a href="benchmarks.html">All benchmarks</a> <a href="benchmarks.html#method">Method and limits</a> <a href="https://github.com/spiraldb/scandal/blob/develop/benchmarks/scan-study.md">Reproduce</a></div>
 
 </main>
 <nav class="contents" aria-label="On this page"></nav>

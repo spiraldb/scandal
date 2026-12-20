@@ -5,8 +5,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="description" content="With DuckDB on Parquet, Scandal took longer on 15 of 22 TPC-H queries. The sum of medians was 51 ms lower.">
-<title>What does an SQL summary hide? · Scandal</title>
+<meta name="description" content="Scandal benchmarks for SQL suites. Timings, measurements and controls.">
+<title>SQL suites · Scandal</title>
 <link rel="icon" href="explainer/assets/favicon.svg">
 <script src="explainer/appearance.js"></script>
 <link rel="stylesheet" href="explainer/styles.css">
@@ -19,17 +19,10 @@
 <noscript><nav><a href="index.html">Overview</a> · <a href="benchmarks.html">Benchmarks</a> · <a href="docs.html">Documentation</a> · <a href="explainer/index.html">The Book</a></nav></noscript>
 <div class="layout study-page">
 <main id="main">
-<a class="back" href="benchmarks.html">← All studies</a>
-<h1>What does an SQL summary hide?</h1>
-<p id="local">With DuckDB on Parquet, Scandal took longer on 15 of 22 TPC-H queries. The sum of medians was 51 ms lower. Q10 alone changed from 149.4 to
-97.2 ms. This count includes small differences.</p>
-<p>Each row compares two readers inside one engine, from planning through output.
-Parquet uses the host’s native reader. Vortex uses upstream v1. The sum gives each query
-one execution. We divide Scandal’s median by the baseline for each dot. A ratio of
-2 means Scandal took twice as long. The axis changes to fit each table.</p>
-<p>Both hosts check output values against a reference reader for TPC-H and the synthetic
-suite. The full ClickBench experiment checks only row counts.</p><div class="links"><a href="#sql">TPC-H SF1</a> <a href="#clickbench">ClickBench</a> <a href="#synthetic">Synthetic</a></div>
-<h2 id="sql">TPC-H SF1</h2><p>Xeon 2.80 GHz, warm local files, CPUs 0-7 · badb4406 (modified) · 8 workers · 5 warm rounds. Scandal optimizer rules enabled.</p><div class="study-scroll" tabindex="0" role="region" aria-label="Sum of query medians in ms">
+<a class="back" href="benchmarks.html">← Benchmarks</a>
+<h1>SQL suites</h1>
+<p class="conditions">Sum of query medians · slower with Scandal / total · ClickBench 43 checks row counts only</p><div id="local"></div><p>Each query counts once. Slower counts include small differences within run-to-run variation.</p><div class="links"><a href="#sql">TPC-H SF1</a> <a href="#clickbench">ClickBench</a> <a href="#synthetic">Synthetic</a></div>
+<h2 id="sql">TPC-H SF1</h2><p class="conditions">Values compared within each host</p><div class="study-scroll" tabindex="0" role="region" aria-label="Sum of query medians in ms">
 <table><caption>Sum of query medians in ms</caption><thead><tr>
 <th scope="col">Comparison</th>
 <th scope="col">Baseline</th>
@@ -41,7 +34,6 @@ suite. The full ClickBench experiment checks only row counts.</p><div class="lin
 <tr><th scope="row">DuckDB · Parquet</th><td>1,511.8</td><td>1,460.6</td><td>15 / 22</td></tr>
 <tr><th scope="row">DuckDB · Vortex</th><td>949.6</td><td>801.8</td><td>3 / 22</td></tr>
 </tbody></table></div>
-<div class="links"><a href="measurements/xeon-badb4406-sql/sql/manifest.json">Run details</a> <a href="measurements/xeon-badb4406-sql/sql/df-8.txt">DataFusion samples</a> <a href="measurements/xeon-badb4406-sql/sql/duck-8.txt">DuckDB samples</a></div>
 <details id="sql-df-pq"><summary>DataFusion · Parquet · 22 queries</summary><div class="study-scroll" tabindex="0" role="region" aria-label="Median ms and range · left of center means Scandal took less time · log scale 1/4 to 4×">
 <table><caption>Median ms and range · left of center means Scandal took less time · log scale 1/4 to 4×</caption><thead><tr>
 <th scope="col">Query</th>
@@ -50,28 +42,28 @@ suite. The full ClickBench experiment checks only row counts.</p><div class="lin
 <th scope="col">Time ratio</th>
 <th scope="col">Equal at 1</th>
 </tr></thead><tbody>
-<tr><th scope="row">Q1</th><td>132.81 <small>130.22–137.22</small></td><td>122.00 <small>113.52–126.09</small></td><td>0.919</td><td><span class="ratio" aria-hidden="true" style="--position:47.06%"></span></td></tr>
-<tr><th scope="row">Q2</th><td>34.09 <small>32.68–45.88</small></td><td>38.51 <small>37.89–41.16</small></td><td>1.130</td><td><span class="ratio" aria-hidden="true" style="--position:54.22%"></span></td></tr>
-<tr><th scope="row">Q3</th><td>79.05 <small>78.31–80.33</small></td><td>78.44 <small>76.76–80.86</small></td><td>0.992</td><td><span class="ratio" aria-hidden="true" style="--position:49.73%"></span></td></tr>
-<tr><th scope="row">Q4</th><td>48.61 <small>44.45–53.84</small></td><td>52.83 <small>51.62–55.48</small></td><td>1.087</td><td><span class="ratio" aria-hidden="true" style="--position:52.88%"></span></td></tr>
-<tr><th scope="row">Q5</th><td>109.41 <small>107.67–114.28</small></td><td>103.83 <small>90.30–105.25</small></td><td>0.949</td><td><span class="ratio" aria-hidden="true" style="--position:48.19%"></span></td></tr>
-<tr><th scope="row">Q6</th><td>64.62 <small>62.92–66.45</small></td><td>38.05 <small>37.87–38.95</small></td><td>0.589</td><td><span class="ratio" aria-hidden="true" style="--position:31.66%"></span></td></tr>
-<tr><th scope="row">Q7</th><td>129.04 <small>126.52–132.93</small></td><td>142.40 <small>137.02–156.92</small></td><td>1.104</td><td><span class="ratio" aria-hidden="true" style="--position:53.41%"></span></td></tr>
-<tr><th scope="row">Q8</th><td>138.85 <small>134.79–141.11</small></td><td>109.03 <small>108.00–113.03</small></td><td>0.785</td><td><span class="ratio" aria-hidden="true" style="--position:41.63%"></span></td></tr>
-<tr><th scope="row">Q9</th><td>206.50 <small>204.69–209.94</small></td><td>142.43 <small>138.07–142.93</small></td><td>0.690</td><td><span class="ratio" aria-hidden="true" style="--position:37.14%"></span></td></tr>
-<tr><th scope="row">Q10</th><td>136.16 <small>136.12–140.87</small></td><td>103.28 <small>100.85–106.68</small></td><td>0.759</td><td><span class="ratio" aria-hidden="true" style="--position:40.43%"></span></td></tr>
-<tr><th scope="row">Q11</th><td>26.23 <small>26.03–30.36</small></td><td>29.40 <small>28.69–32.09</small></td><td>1.121</td><td><span class="ratio" aria-hidden="true" style="--position:53.95%"></span></td></tr>
-<tr><th scope="row">Q12</th><td>69.19 <small>66.22–71.52</small></td><td>50.90 <small>50.16–51.73</small></td><td>0.736</td><td><span class="ratio" aria-hidden="true" style="--position:39.37%"></span></td></tr>
-<tr><th scope="row">Q13</th><td>80.24 <small>79.62–81.92</small></td><td>78.80 <small>75.90–81.36</small></td><td>0.982</td><td><span class="ratio" aria-hidden="true" style="--position:49.38%"></span></td></tr>
-<tr><th scope="row">Q14</th><td>59.98 <small>59.28–63.11</small></td><td>51.39 <small>49.60–52.43</small></td><td>0.857</td><td><span class="ratio" aria-hidden="true" style="--position:44.65%"></span></td></tr>
-<tr><th scope="row">Q15</th><td>114.83 <small>110.84–116.76</small></td><td>39.95 <small>39.55–41.82</small></td><td>0.348</td><td><span class="ratio" aria-hidden="true" style="--position:13.44%"></span></td></tr>
-<tr><th scope="row">Q16</th><td>30.22 <small>29.85–30.53</small></td><td>28.99 <small>28.32–30.45</small></td><td>0.959</td><td><span class="ratio" aria-hidden="true" style="--position:48.55%"></span></td></tr>
-<tr><th scope="row">Q17</th><td>109.19 <small>106.54–110.11</small></td><td>68.14 <small>66.39–69.68</small></td><td>0.624</td><td><span class="ratio" aria-hidden="true" style="--position:33.68%"></span></td></tr>
-<tr><th scope="row">Q18</th><td>99.71 <small>96.35–104.15</small></td><td>97.09 <small>96.29–104.75</small></td><td>0.974</td><td><span class="ratio" aria-hidden="true" style="--position:49.08%"></span></td></tr>
-<tr><th scope="row">Q19</th><td>85.78 <small>84.86–86.80</small></td><td>69.23 <small>67.55–71.56</small></td><td>0.807</td><td><span class="ratio" aria-hidden="true" style="--position:42.58%"></span></td></tr>
-<tr><th scope="row">Q20</th><td>68.39 <small>66.85–68.82</small></td><td>67.11 <small>66.33–67.99</small></td><td>0.981</td><td><span class="ratio" aria-hidden="true" style="--position:49.34%"></span></td></tr>
-<tr><th scope="row">Q21</th><td>176.09 <small>174.21–188.54</small></td><td>151.68 <small>149.40–156.13</small></td><td>0.861</td><td><span class="ratio" aria-hidden="true" style="--position:44.83%"></span></td></tr>
-<tr><th scope="row">Q22</th><td>46.06 <small>45.62–49.71</small></td><td>35.95 <small>33.17–36.80</small></td><td>0.781</td><td><span class="ratio" aria-hidden="true" style="--position:41.42%"></span></td></tr>
+<tr><th scope="row">Q1</th><td>132.81 <small>130.22–<wbr>137.22</small></td><td>122.00 <small>113.52–<wbr>126.09</small></td><td>0.919</td><td><span class="ratio" aria-hidden="true" style="--position:47.06%"></span></td></tr>
+<tr><th scope="row">Q2</th><td>34.09 <small>32.68–<wbr>45.88</small></td><td>38.51 <small>37.89–<wbr>41.16</small></td><td>1.130</td><td><span class="ratio" aria-hidden="true" style="--position:54.22%"></span></td></tr>
+<tr><th scope="row">Q3</th><td>79.05 <small>78.31–<wbr>80.33</small></td><td>78.44 <small>76.76–<wbr>80.86</small></td><td>0.992</td><td><span class="ratio" aria-hidden="true" style="--position:49.73%"></span></td></tr>
+<tr><th scope="row">Q4</th><td>48.61 <small>44.45–<wbr>53.84</small></td><td>52.83 <small>51.62–<wbr>55.48</small></td><td>1.087</td><td><span class="ratio" aria-hidden="true" style="--position:52.88%"></span></td></tr>
+<tr><th scope="row">Q5</th><td>109.41 <small>107.67–<wbr>114.28</small></td><td>103.83 <small>90.30–<wbr>105.25</small></td><td>0.949</td><td><span class="ratio" aria-hidden="true" style="--position:48.19%"></span></td></tr>
+<tr><th scope="row">Q6</th><td>64.62 <small>62.92–<wbr>66.45</small></td><td>38.05 <small>37.87–<wbr>38.95</small></td><td>0.589</td><td><span class="ratio" aria-hidden="true" style="--position:31.66%"></span></td></tr>
+<tr><th scope="row">Q7</th><td>129.04 <small>126.52–<wbr>132.93</small></td><td>142.40 <small>137.02–<wbr>156.92</small></td><td>1.104</td><td><span class="ratio" aria-hidden="true" style="--position:53.41%"></span></td></tr>
+<tr><th scope="row">Q8</th><td>138.85 <small>134.79–<wbr>141.11</small></td><td>109.03 <small>108.00–<wbr>113.03</small></td><td>0.785</td><td><span class="ratio" aria-hidden="true" style="--position:41.63%"></span></td></tr>
+<tr><th scope="row">Q9</th><td>206.50 <small>204.69–<wbr>209.94</small></td><td>142.43 <small>138.07–<wbr>142.93</small></td><td>0.690</td><td><span class="ratio" aria-hidden="true" style="--position:37.14%"></span></td></tr>
+<tr><th scope="row">Q10</th><td>136.16 <small>136.12–<wbr>140.87</small></td><td>103.28 <small>100.85–<wbr>106.68</small></td><td>0.759</td><td><span class="ratio" aria-hidden="true" style="--position:40.43%"></span></td></tr>
+<tr><th scope="row">Q11</th><td>26.23 <small>26.03–<wbr>30.36</small></td><td>29.40 <small>28.69–<wbr>32.09</small></td><td>1.121</td><td><span class="ratio" aria-hidden="true" style="--position:53.95%"></span></td></tr>
+<tr><th scope="row">Q12</th><td>69.19 <small>66.22–<wbr>71.52</small></td><td>50.90 <small>50.16–<wbr>51.73</small></td><td>0.736</td><td><span class="ratio" aria-hidden="true" style="--position:39.37%"></span></td></tr>
+<tr><th scope="row">Q13</th><td>80.24 <small>79.62–<wbr>81.92</small></td><td>78.80 <small>75.90–<wbr>81.36</small></td><td>0.982</td><td><span class="ratio" aria-hidden="true" style="--position:49.38%"></span></td></tr>
+<tr><th scope="row">Q14</th><td>59.98 <small>59.28–<wbr>63.11</small></td><td>51.39 <small>49.60–<wbr>52.43</small></td><td>0.857</td><td><span class="ratio" aria-hidden="true" style="--position:44.65%"></span></td></tr>
+<tr><th scope="row">Q15</th><td>114.83 <small>110.84–<wbr>116.76</small></td><td>39.95 <small>39.55–<wbr>41.82</small></td><td>0.348</td><td><span class="ratio" aria-hidden="true" style="--position:13.44%"></span></td></tr>
+<tr><th scope="row">Q16</th><td>30.22 <small>29.85–<wbr>30.53</small></td><td>28.99 <small>28.32–<wbr>30.45</small></td><td>0.959</td><td><span class="ratio" aria-hidden="true" style="--position:48.55%"></span></td></tr>
+<tr><th scope="row">Q17</th><td>109.19 <small>106.54–<wbr>110.11</small></td><td>68.14 <small>66.39–<wbr>69.68</small></td><td>0.624</td><td><span class="ratio" aria-hidden="true" style="--position:33.68%"></span></td></tr>
+<tr><th scope="row">Q18</th><td>99.71 <small>96.35–<wbr>104.15</small></td><td>97.09 <small>96.29–<wbr>104.75</small></td><td>0.974</td><td><span class="ratio" aria-hidden="true" style="--position:49.08%"></span></td></tr>
+<tr><th scope="row">Q19</th><td>85.78 <small>84.86–<wbr>86.80</small></td><td>69.23 <small>67.55–<wbr>71.56</small></td><td>0.807</td><td><span class="ratio" aria-hidden="true" style="--position:42.58%"></span></td></tr>
+<tr><th scope="row">Q20</th><td>68.39 <small>66.85–<wbr>68.82</small></td><td>67.11 <small>66.33–<wbr>67.99</small></td><td>0.981</td><td><span class="ratio" aria-hidden="true" style="--position:49.34%"></span></td></tr>
+<tr><th scope="row">Q21</th><td>176.09 <small>174.21–<wbr>188.54</small></td><td>151.68 <small>149.40–<wbr>156.13</small></td><td>0.861</td><td><span class="ratio" aria-hidden="true" style="--position:44.83%"></span></td></tr>
+<tr><th scope="row">Q22</th><td>46.06 <small>45.62–<wbr>49.71</small></td><td>35.95 <small>33.17–<wbr>36.80</small></td><td>0.781</td><td><span class="ratio" aria-hidden="true" style="--position:41.42%"></span></td></tr>
 </tbody></table></div>
 </details>
 <details id="sql-df-vx"><summary>DataFusion · Vortex · 22 queries</summary><div class="study-scroll" tabindex="0" role="region" aria-label="Median ms and range · left of center means Scandal took less time · log scale 1/8 to 8×">
@@ -82,31 +74,31 @@ suite. The full ClickBench experiment checks only row counts.</p><div class="lin
 <th scope="col">Time ratio</th>
 <th scope="col">Equal at 1</th>
 </tr></thead><tbody>
-<tr><th scope="row">Q1</th><td>133.57 <small>120.68–144.44</small></td><td>96.97 <small>96.58–98.97</small></td><td>0.726</td><td><span class="ratio" aria-hidden="true" style="--position:42.61%"></span></td></tr>
-<tr><th scope="row">Q2</th><td>28.03 <small>27.80–28.92</small></td><td>29.23 <small>27.11–30.80</small></td><td>1.043</td><td><span class="ratio" aria-hidden="true" style="--position:50.97%"></span></td></tr>
-<tr><th scope="row">Q3</th><td>37.16 <small>34.63–40.77</small></td><td>38.40 <small>35.93–41.56</small></td><td>1.033</td><td><span class="ratio" aria-hidden="true" style="--position:50.76%"></span></td></tr>
-<tr><th scope="row">Q4</th><td>28.02 <small>27.63–29.30</small></td><td>31.78 <small>31.72–34.11</small></td><td>1.134</td><td><span class="ratio" aria-hidden="true" style="--position:52.90%"></span></td></tr>
-<tr><th scope="row">Q5</th><td>68.57 <small>63.45–69.33</small></td><td>56.15 <small>55.57–56.45</small></td><td>0.819</td><td><span class="ratio" aria-hidden="true" style="--position:45.39%"></span></td></tr>
-<tr><th scope="row">Q6</th><td>14.24 <small>14.03–14.87</small></td><td>11.61 <small>11.44–12.12</small></td><td>0.815</td><td><span class="ratio" aria-hidden="true" style="--position:45.28%"></span></td></tr>
-<tr><th scope="row">Q7</th><td>76.63 <small>74.33–83.39</small></td><td>87.53 <small>82.28–96.69</small></td><td>1.142</td><td><span class="ratio" aria-hidden="true" style="--position:53.07%"></span></td></tr>
-<tr><th scope="row">Q8</th><td>54.01 <small>53.36–57.69</small></td><td>55.46 <small>52.54–56.14</small></td><td>1.027</td><td><span class="ratio" aria-hidden="true" style="--position:50.61%"></span></td></tr>
-<tr><th scope="row">Q9</th><td>93.98 <small>89.42–98.05</small></td><td>82.06 <small>81.03–85.30</small></td><td>0.873</td><td><span class="ratio" aria-hidden="true" style="--position:46.87%"></span></td></tr>
-<tr><th scope="row">Q10</th><td>52.85 <small>51.71–55.23</small></td><td>57.42 <small>56.69–60.49</small></td><td>1.086</td><td><span class="ratio" aria-hidden="true" style="--position:51.91%"></span></td></tr>
-<tr><th scope="row">Q11</th><td>22.09 <small>21.88–22.73</small></td><td>22.09 <small>20.71–23.37</small></td><td>1.000</td><td><span class="ratio" aria-hidden="true" style="--position:50.01%"></span></td></tr>
-<tr><th scope="row">Q12</th><td>31.39 <small>29.92–31.70</small></td><td>33.46 <small>33.34–34.31</small></td><td>1.066</td><td><span class="ratio" aria-hidden="true" style="--position:51.47%"></span></td></tr>
-<tr><th scope="row">Q13</th><td>50.23 <small>48.23–52.73</small></td><td>51.34 <small>49.90–53.07</small></td><td>1.022</td><td><span class="ratio" aria-hidden="true" style="--position:50.50%"></span></td></tr>
-<tr><th scope="row">Q14</th><td>18.08 <small>17.32–20.69</small></td><td>18.04 <small>16.94–18.87</small></td><td>0.998</td><td><span class="ratio" aria-hidden="true" style="--position:49.95%"></span></td></tr>
-<tr><th scope="row">Q15</th><td>29.77 <small>29.30–31.36</small></td><td>17.55 <small>16.72–17.89</small></td><td>0.590</td><td><span class="ratio" aria-hidden="true" style="--position:37.80%"></span></td></tr>
-<tr><th scope="row">Q16</th><td>23.36 <small>22.51–24.51</small></td><td>24.70 <small>24.10–25.97</small></td><td>1.057</td><td><span class="ratio" aria-hidden="true" style="--position:51.29%"></span></td></tr>
-<tr><th scope="row">Q17</th><td>139.26 <small>125.27–141.83</small></td><td>30.49 <small>28.21–30.69</small></td><td>0.219</td><td><span class="ratio" aria-hidden="true" style="--position:14.94%"></span></td></tr>
-<tr><th scope="row">Q18</th><td>188.12 <small>179.99–193.26</small></td><td>74.89 <small>70.26–78.05</small></td><td>0.398</td><td><span class="ratio" aria-hidden="true" style="--position:28.74%"></span></td></tr>
-<tr><th scope="row">Q19</th><td>26.40 <small>25.61–27.41</small></td><td>23.96 <small>23.55–24.87</small></td><td>0.908</td><td><span class="ratio" aria-hidden="true" style="--position:47.77%"></span></td></tr>
-<tr><th scope="row">Q20</th><td>45.18 <small>43.59–46.00</small></td><td>34.05 <small>33.63–34.81</small></td><td>0.754</td><td><span class="ratio" aria-hidden="true" style="--position:43.48%"></span></td></tr>
-<tr><th scope="row">Q21</th><td>136.48 <small>128.02–139.30</small></td><td>116.05 <small>113.25–117.37</small></td><td>0.850</td><td><span class="ratio" aria-hidden="true" style="--position:46.26%"></span></td></tr>
-<tr><th scope="row">Q22</th><td>19.26 <small>18.95–19.39</small></td><td>19.82 <small>19.65–20.17</small></td><td>1.029</td><td><span class="ratio" aria-hidden="true" style="--position:50.67%"></span></td></tr>
+<tr><th scope="row">Q1</th><td>133.57 <small>120.68–<wbr>144.44</small></td><td>96.97 <small>96.58–<wbr>98.97</small></td><td>0.726</td><td><span class="ratio" aria-hidden="true" style="--position:42.61%"></span></td></tr>
+<tr><th scope="row">Q2</th><td>28.03 <small>27.80–<wbr>28.92</small></td><td>29.23 <small>27.11–<wbr>30.80</small></td><td>1.043</td><td><span class="ratio" aria-hidden="true" style="--position:50.97%"></span></td></tr>
+<tr><th scope="row">Q3</th><td>37.16 <small>34.63–<wbr>40.77</small></td><td>38.40 <small>35.93–<wbr>41.56</small></td><td>1.033</td><td><span class="ratio" aria-hidden="true" style="--position:50.76%"></span></td></tr>
+<tr><th scope="row">Q4</th><td>28.02 <small>27.63–<wbr>29.30</small></td><td>31.78 <small>31.72–<wbr>34.11</small></td><td>1.134</td><td><span class="ratio" aria-hidden="true" style="--position:52.90%"></span></td></tr>
+<tr><th scope="row">Q5</th><td>68.57 <small>63.45–<wbr>69.33</small></td><td>56.15 <small>55.57–<wbr>56.45</small></td><td>0.819</td><td><span class="ratio" aria-hidden="true" style="--position:45.39%"></span></td></tr>
+<tr><th scope="row">Q6</th><td>14.24 <small>14.03–<wbr>14.87</small></td><td>11.61 <small>11.44–<wbr>12.12</small></td><td>0.815</td><td><span class="ratio" aria-hidden="true" style="--position:45.28%"></span></td></tr>
+<tr><th scope="row">Q7</th><td>76.63 <small>74.33–<wbr>83.39</small></td><td>87.53 <small>82.28–<wbr>96.69</small></td><td>1.142</td><td><span class="ratio" aria-hidden="true" style="--position:53.07%"></span></td></tr>
+<tr><th scope="row">Q8</th><td>54.01 <small>53.36–<wbr>57.69</small></td><td>55.46 <small>52.54–<wbr>56.14</small></td><td>1.027</td><td><span class="ratio" aria-hidden="true" style="--position:50.61%"></span></td></tr>
+<tr><th scope="row">Q9</th><td>93.98 <small>89.42–<wbr>98.05</small></td><td>82.06 <small>81.03–<wbr>85.30</small></td><td>0.873</td><td><span class="ratio" aria-hidden="true" style="--position:46.87%"></span></td></tr>
+<tr><th scope="row">Q10</th><td>52.85 <small>51.71–<wbr>55.23</small></td><td>57.42 <small>56.69–<wbr>60.49</small></td><td>1.086</td><td><span class="ratio" aria-hidden="true" style="--position:51.91%"></span></td></tr>
+<tr><th scope="row">Q11</th><td>22.09 <small>21.88–<wbr>22.73</small></td><td>22.09 <small>20.71–<wbr>23.37</small></td><td>1.000</td><td><span class="ratio" aria-hidden="true" style="--position:50.01%"></span></td></tr>
+<tr><th scope="row">Q12</th><td>31.39 <small>29.92–<wbr>31.70</small></td><td>33.46 <small>33.34–<wbr>34.31</small></td><td>1.066</td><td><span class="ratio" aria-hidden="true" style="--position:51.47%"></span></td></tr>
+<tr><th scope="row">Q13</th><td>50.23 <small>48.23–<wbr>52.73</small></td><td>51.34 <small>49.90–<wbr>53.07</small></td><td>1.022</td><td><span class="ratio" aria-hidden="true" style="--position:50.50%"></span></td></tr>
+<tr><th scope="row">Q14</th><td>18.08 <small>17.32–<wbr>20.69</small></td><td>18.04 <small>16.94–<wbr>18.87</small></td><td>0.998</td><td><span class="ratio" aria-hidden="true" style="--position:49.95%"></span></td></tr>
+<tr><th scope="row">Q15</th><td>29.77 <small>29.30–<wbr>31.36</small></td><td>17.55 <small>16.72–<wbr>17.89</small></td><td>0.590</td><td><span class="ratio" aria-hidden="true" style="--position:37.80%"></span></td></tr>
+<tr><th scope="row">Q16</th><td>23.36 <small>22.51–<wbr>24.51</small></td><td>24.70 <small>24.10–<wbr>25.97</small></td><td>1.057</td><td><span class="ratio" aria-hidden="true" style="--position:51.29%"></span></td></tr>
+<tr><th scope="row">Q17</th><td>139.26 <small>125.27–<wbr>141.83</small></td><td>30.49 <small>28.21–<wbr>30.69</small></td><td>0.219</td><td><span class="ratio" aria-hidden="true" style="--position:14.94%"></span></td></tr>
+<tr><th scope="row">Q18</th><td>188.12 <small>179.99–<wbr>193.26</small></td><td>74.89 <small>70.26–<wbr>78.05</small></td><td>0.398</td><td><span class="ratio" aria-hidden="true" style="--position:28.74%"></span></td></tr>
+<tr><th scope="row">Q19</th><td>26.40 <small>25.61–<wbr>27.41</small></td><td>23.96 <small>23.55–<wbr>24.87</small></td><td>0.908</td><td><span class="ratio" aria-hidden="true" style="--position:47.77%"></span></td></tr>
+<tr><th scope="row">Q20</th><td>45.18 <small>43.59–<wbr>46.00</small></td><td>34.05 <small>33.63–<wbr>34.81</small></td><td>0.754</td><td><span class="ratio" aria-hidden="true" style="--position:43.48%"></span></td></tr>
+<tr><th scope="row">Q21</th><td>136.48 <small>128.02–<wbr>139.30</small></td><td>116.05 <small>113.25–<wbr>117.37</small></td><td>0.850</td><td><span class="ratio" aria-hidden="true" style="--position:46.26%"></span></td></tr>
+<tr><th scope="row">Q22</th><td>19.26 <small>18.95–<wbr>19.39</small></td><td>19.82 <small>19.65–<wbr>20.17</small></td><td>1.029</td><td><span class="ratio" aria-hidden="true" style="--position:50.67%"></span></td></tr>
 </tbody></table></div>
 </details>
-<details id="sql-duck-pq" open><summary>DuckDB · Parquet · 22 queries</summary><div class="study-scroll" tabindex="0" role="region" aria-label="Median ms and range · left of center means Scandal took less time · log scale 1/2 to 2×">
+<details id="sql-duck-pq"><summary>DuckDB · Parquet · 22 queries</summary><div class="study-scroll" tabindex="0" role="region" aria-label="Median ms and range · left of center means Scandal took less time · log scale 1/2 to 2×">
 <table><caption>Median ms and range · left of center means Scandal took less time · log scale 1/2 to 2×</caption><thead><tr>
 <th scope="col">Query</th>
 <th scope="col">Native</th>
@@ -114,28 +106,28 @@ suite. The full ClickBench experiment checks only row counts.</p><div class="lin
 <th scope="col">Time ratio</th>
 <th scope="col">Equal at 1</th>
 </tr></thead><tbody>
-<tr><th scope="row">Q1</th><td>72.13 <small>70.47–73.26</small></td><td>77.28 <small>76.84–80.87</small></td><td>1.071</td><td><span class="ratio" aria-hidden="true" style="--position:54.77%"></span></td></tr>
-<tr><th scope="row">Q2</th><td>26.68 <small>26.21–27.38</small></td><td>38.25 <small>36.24–39.73</small></td><td>1.434</td><td><span class="ratio" aria-hidden="true" style="--position:74.96%"></span></td></tr>
-<tr><th scope="row">Q3</th><td>67.57 <small>67.18–75.41</small></td><td>71.71 <small>70.17–74.80</small></td><td>1.061</td><td><span class="ratio" aria-hidden="true" style="--position:54.12%"></span></td></tr>
-<tr><th scope="row">Q4</th><td>37.62 <small>37.27–42.32</small></td><td>43.00 <small>42.12–45.50</small></td><td>1.143</td><td><span class="ratio" aria-hidden="true" style="--position:59.26%"></span></td></tr>
-<tr><th scope="row">Q5</th><td>71.23 <small>69.21–74.23</small></td><td>73.79 <small>72.47–79.32</small></td><td>1.036</td><td><span class="ratio" aria-hidden="true" style="--position:52.44%"></span></td></tr>
-<tr><th scope="row">Q6</th><td>32.00 <small>31.40–33.66</small></td><td>35.95 <small>35.57–39.46</small></td><td>1.124</td><td><span class="ratio" aria-hidden="true" style="--position:58.07%"></span></td></tr>
-<tr><th scope="row">Q7</th><td>71.50 <small>69.76–74.46</small></td><td>74.66 <small>71.95–80.71</small></td><td>1.044</td><td><span class="ratio" aria-hidden="true" style="--position:53.00%"></span></td></tr>
-<tr><th scope="row">Q8</th><td>82.86 <small>81.38–85.40</small></td><td>92.16 <small>88.61–96.46</small></td><td>1.112</td><td><span class="ratio" aria-hidden="true" style="--position:57.37%"></span></td></tr>
-<tr><th scope="row">Q9</th><td>128.47 <small>127.97–133.98</small></td><td>138.80 <small>136.57–140.10</small></td><td>1.080</td><td><span class="ratio" aria-hidden="true" style="--position:55.36%"></span></td></tr>
-<tr><th scope="row">Q10</th><td>149.36 <small>146.37–152.46</small></td><td>97.16 <small>94.89–102.59</small></td><td>0.651</td><td><span class="ratio" aria-hidden="true" style="--position:20.22%"></span></td></tr>
-<tr><th scope="row">Q11</th><td>18.50 <small>16.63–19.10</small></td><td>18.61 <small>16.47–21.32</small></td><td>1.006</td><td><span class="ratio" aria-hidden="true" style="--position:50.40%"></span></td></tr>
-<tr><th scope="row">Q12</th><td>39.37 <small>38.72–39.50</small></td><td>43.56 <small>43.02–52.34</small></td><td>1.106</td><td><span class="ratio" aria-hidden="true" style="--position:57.00%"></span></td></tr>
-<tr><th scope="row">Q13</th><td>113.24 <small>109.33–113.49</small></td><td>67.90 <small>66.32–73.14</small></td><td>0.600</td><td><span class="ratio" aria-hidden="true" style="--position:14.58%"></span></td></tr>
-<tr><th scope="row">Q14</th><td>59.89 <small>57.53–61.99</small></td><td>54.45 <small>52.97–56.61</small></td><td>0.909</td><td><span class="ratio" aria-hidden="true" style="--position:43.40%"></span></td></tr>
-<tr><th scope="row">Q15</th><td>41.86 <small>41.27–42.91</small></td><td>46.09 <small>43.93–48.50</small></td><td>1.101</td><td><span class="ratio" aria-hidden="true" style="--position:56.67%"></span></td></tr>
-<tr><th scope="row">Q16</th><td>33.68 <small>33.15–39.15</small></td><td>38.28 <small>33.38–39.72</small></td><td>1.137</td><td><span class="ratio" aria-hidden="true" style="--position:58.88%"></span></td></tr>
-<tr><th scope="row">Q17</th><td>71.80 <small>70.09–75.64</small></td><td>78.24 <small>76.74–82.84</small></td><td>1.090</td><td><span class="ratio" aria-hidden="true" style="--position:55.95%"></span></td></tr>
-<tr><th scope="row">Q18</th><td>87.87 <small>85.64–93.50</small></td><td>94.01 <small>89.05–96.90</small></td><td>1.070</td><td><span class="ratio" aria-hidden="true" style="--position:54.68%"></span></td></tr>
-<tr><th scope="row">Q19</th><td>66.54 <small>64.96–69.16</small></td><td>66.33 <small>65.77–69.25</small></td><td>0.997</td><td><span class="ratio" aria-hidden="true" style="--position:49.78%"></span></td></tr>
-<tr><th scope="row">Q20</th><td>59.49 <small>56.45–63.03</small></td><td>58.14 <small>56.90–67.19</small></td><td>0.977</td><td><span class="ratio" aria-hidden="true" style="--position:48.41%"></span></td></tr>
-<tr><th scope="row">Q21</th><td>117.50 <small>115.66–118.45</small></td><td>109.22 <small>108.13–110.64</small></td><td>0.930</td><td><span class="ratio" aria-hidden="true" style="--position:44.94%"></span></td></tr>
-<tr><th scope="row">Q22</th><td>62.60 <small>60.33–66.58</small></td><td>42.98 <small>41.15–46.79</small></td><td>0.686</td><td><span class="ratio" aria-hidden="true" style="--position:23.95%"></span></td></tr>
+<tr><th scope="row">Q1</th><td>72.13 <small>70.47–<wbr>73.26</small></td><td>77.28 <small>76.84–<wbr>80.87</small></td><td>1.071</td><td><span class="ratio" aria-hidden="true" style="--position:54.77%"></span></td></tr>
+<tr><th scope="row">Q2</th><td>26.68 <small>26.21–<wbr>27.38</small></td><td>38.25 <small>36.24–<wbr>39.73</small></td><td>1.434</td><td><span class="ratio" aria-hidden="true" style="--position:74.96%"></span></td></tr>
+<tr><th scope="row">Q3</th><td>67.57 <small>67.18–<wbr>75.41</small></td><td>71.71 <small>70.17–<wbr>74.80</small></td><td>1.061</td><td><span class="ratio" aria-hidden="true" style="--position:54.12%"></span></td></tr>
+<tr><th scope="row">Q4</th><td>37.62 <small>37.27–<wbr>42.32</small></td><td>43.00 <small>42.12–<wbr>45.50</small></td><td>1.143</td><td><span class="ratio" aria-hidden="true" style="--position:59.26%"></span></td></tr>
+<tr><th scope="row">Q5</th><td>71.23 <small>69.21–<wbr>74.23</small></td><td>73.79 <small>72.47–<wbr>79.32</small></td><td>1.036</td><td><span class="ratio" aria-hidden="true" style="--position:52.44%"></span></td></tr>
+<tr><th scope="row">Q6</th><td>32.00 <small>31.40–<wbr>33.66</small></td><td>35.95 <small>35.57–<wbr>39.46</small></td><td>1.124</td><td><span class="ratio" aria-hidden="true" style="--position:58.07%"></span></td></tr>
+<tr><th scope="row">Q7</th><td>71.50 <small>69.76–<wbr>74.46</small></td><td>74.66 <small>71.95–<wbr>80.71</small></td><td>1.044</td><td><span class="ratio" aria-hidden="true" style="--position:53.00%"></span></td></tr>
+<tr><th scope="row">Q8</th><td>82.86 <small>81.38–<wbr>85.40</small></td><td>92.16 <small>88.61–<wbr>96.46</small></td><td>1.112</td><td><span class="ratio" aria-hidden="true" style="--position:57.37%"></span></td></tr>
+<tr><th scope="row">Q9</th><td>128.47 <small>127.97–<wbr>133.98</small></td><td>138.80 <small>136.57–<wbr>140.10</small></td><td>1.080</td><td><span class="ratio" aria-hidden="true" style="--position:55.36%"></span></td></tr>
+<tr><th scope="row">Q10</th><td>149.36 <small>146.37–<wbr>152.46</small></td><td>97.16 <small>94.89–<wbr>102.59</small></td><td>0.651</td><td><span class="ratio" aria-hidden="true" style="--position:20.22%"></span></td></tr>
+<tr><th scope="row">Q11</th><td>18.50 <small>16.63–<wbr>19.10</small></td><td>18.61 <small>16.47–<wbr>21.32</small></td><td>1.006</td><td><span class="ratio" aria-hidden="true" style="--position:50.40%"></span></td></tr>
+<tr><th scope="row">Q12</th><td>39.37 <small>38.72–<wbr>39.50</small></td><td>43.56 <small>43.02–<wbr>52.34</small></td><td>1.106</td><td><span class="ratio" aria-hidden="true" style="--position:57.00%"></span></td></tr>
+<tr><th scope="row">Q13</th><td>113.24 <small>109.33–<wbr>113.49</small></td><td>67.90 <small>66.32–<wbr>73.14</small></td><td>0.600</td><td><span class="ratio" aria-hidden="true" style="--position:14.58%"></span></td></tr>
+<tr><th scope="row">Q14</th><td>59.89 <small>57.53–<wbr>61.99</small></td><td>54.45 <small>52.97–<wbr>56.61</small></td><td>0.909</td><td><span class="ratio" aria-hidden="true" style="--position:43.40%"></span></td></tr>
+<tr><th scope="row">Q15</th><td>41.86 <small>41.27–<wbr>42.91</small></td><td>46.09 <small>43.93–<wbr>48.50</small></td><td>1.101</td><td><span class="ratio" aria-hidden="true" style="--position:56.67%"></span></td></tr>
+<tr><th scope="row">Q16</th><td>33.68 <small>33.15–<wbr>39.15</small></td><td>38.28 <small>33.38–<wbr>39.72</small></td><td>1.137</td><td><span class="ratio" aria-hidden="true" style="--position:58.88%"></span></td></tr>
+<tr><th scope="row">Q17</th><td>71.80 <small>70.09–<wbr>75.64</small></td><td>78.24 <small>76.74–<wbr>82.84</small></td><td>1.090</td><td><span class="ratio" aria-hidden="true" style="--position:55.95%"></span></td></tr>
+<tr><th scope="row">Q18</th><td>87.87 <small>85.64–<wbr>93.50</small></td><td>94.01 <small>89.05–<wbr>96.90</small></td><td>1.070</td><td><span class="ratio" aria-hidden="true" style="--position:54.68%"></span></td></tr>
+<tr><th scope="row">Q19</th><td>66.54 <small>64.96–<wbr>69.16</small></td><td>66.33 <small>65.77–<wbr>69.25</small></td><td>0.997</td><td><span class="ratio" aria-hidden="true" style="--position:49.78%"></span></td></tr>
+<tr><th scope="row">Q20</th><td>59.49 <small>56.45–<wbr>63.03</small></td><td>58.14 <small>56.90–<wbr>67.19</small></td><td>0.977</td><td><span class="ratio" aria-hidden="true" style="--position:48.41%"></span></td></tr>
+<tr><th scope="row">Q21</th><td>117.50 <small>115.66–<wbr>118.45</small></td><td>109.22 <small>108.13–<wbr>110.64</small></td><td>0.930</td><td><span class="ratio" aria-hidden="true" style="--position:44.94%"></span></td></tr>
+<tr><th scope="row">Q22</th><td>62.60 <small>60.33–<wbr>66.58</small></td><td>42.98 <small>41.15–<wbr>46.79</small></td><td>0.686</td><td><span class="ratio" aria-hidden="true" style="--position:23.95%"></span></td></tr>
 </tbody></table></div>
 </details>
 <details id="sql-duck-vx"><summary>DuckDB · Vortex · 22 queries</summary><div class="study-scroll" tabindex="0" role="region" aria-label="Median ms and range · left of center means Scandal took less time · log scale 1/2 to 2×">
@@ -146,30 +138,32 @@ suite. The full ClickBench experiment checks only row counts.</p><div class="lin
 <th scope="col">Time ratio</th>
 <th scope="col">Equal at 1</th>
 </tr></thead><tbody>
-<tr><th scope="row">Q1</th><td>44.63 <small>43.73–49.32</small></td><td>46.37 <small>44.86–54.63</small></td><td>1.039</td><td><span class="ratio" aria-hidden="true" style="--position:52.65%"></span></td></tr>
-<tr><th scope="row">Q2</th><td>23.03 <small>22.69–23.95</small></td><td>21.08 <small>20.22–24.19</small></td><td>0.915</td><td><span class="ratio" aria-hidden="true" style="--position:43.87%"></span></td></tr>
-<tr><th scope="row">Q3</th><td>39.72 <small>36.92–42.60</small></td><td>31.01 <small>30.63–34.98</small></td><td>0.781</td><td><span class="ratio" aria-hidden="true" style="--position:32.85%"></span></td></tr>
-<tr><th scope="row">Q4</th><td>30.37 <small>29.71–33.03</small></td><td>29.18 <small>28.48–30.66</small></td><td>0.961</td><td><span class="ratio" aria-hidden="true" style="--position:47.24%"></span></td></tr>
-<tr><th scope="row">Q5</th><td>43.11 <small>41.72–45.08</small></td><td>34.85 <small>33.70–36.47</small></td><td>0.808</td><td><span class="ratio" aria-hidden="true" style="--position:35.27%"></span></td></tr>
-<tr><th scope="row">Q6</th><td>20.09 <small>19.61–24.67</small></td><td>11.40 <small>11.36–14.51</small></td><td>0.567</td><td><span class="ratio" aria-hidden="true" style="--position:10.76%"></span></td></tr>
-<tr><th scope="row">Q7</th><td>46.23 <small>45.41–50.09</small></td><td>36.07 <small>35.64–37.77</small></td><td>0.780</td><td><span class="ratio" aria-hidden="true" style="--position:32.81%"></span></td></tr>
-<tr><th scope="row">Q8</th><td>49.36 <small>45.88–52.04</small></td><td>35.46 <small>33.61–39.52</small></td><td>0.718</td><td><span class="ratio" aria-hidden="true" style="--position:27.10%"></span></td></tr>
-<tr><th scope="row">Q9</th><td>87.00 <small>82.60–92.93</small></td><td>94.58 <small>90.85–110.87</small></td><td>1.087</td><td><span class="ratio" aria-hidden="true" style="--position:55.78%"></span></td></tr>
-<tr><th scope="row">Q10</th><td>55.65 <small>53.08–56.65</small></td><td>45.58 <small>43.61–54.03</small></td><td>0.819</td><td><span class="ratio" aria-hidden="true" style="--position:36.18%"></span></td></tr>
-<tr><th scope="row">Q11</th><td>15.42 <small>13.44–15.74</small></td><td>12.61 <small>11.53–13.62</small></td><td>0.818</td><td><span class="ratio" aria-hidden="true" style="--position:36.07%"></span></td></tr>
-<tr><th scope="row">Q12</th><td>37.59 <small>36.33–41.47</small></td><td>30.73 <small>28.46–31.77</small></td><td>0.817</td><td><span class="ratio" aria-hidden="true" style="--position:36.04%"></span></td></tr>
-<tr><th scope="row">Q13</th><td>56.03 <small>55.02–60.33</small></td><td>51.26 <small>48.96–54.24</small></td><td>0.915</td><td><span class="ratio" aria-hidden="true" style="--position:43.84%"></span></td></tr>
-<tr><th scope="row">Q14</th><td>28.54 <small>27.85–31.06</small></td><td>19.12 <small>18.37–20.84</small></td><td>0.670</td><td><span class="ratio" aria-hidden="true" style="--position:22.26%"></span></td></tr>
-<tr><th scope="row">Q15</th><td>22.66 <small>21.96–26.44</small></td><td>17.96 <small>17.18–19.68</small></td><td>0.793</td><td><span class="ratio" aria-hidden="true" style="--position:33.90%"></span></td></tr>
-<tr><th scope="row">Q16</th><td>29.92 <small>29.27–32.73</small></td><td>30.17 <small>29.02–32.94</small></td><td>1.008</td><td><span class="ratio" aria-hidden="true" style="--position:50.58%"></span></td></tr>
-<tr><th scope="row">Q17</th><td>36.64 <small>33.16–36.99</small></td><td>25.13 <small>24.34–25.50</small></td><td>0.686</td><td><span class="ratio" aria-hidden="true" style="--position:23.88%"></span></td></tr>
-<tr><th scope="row">Q18</th><td>73.12 <small>70.74–77.93</small></td><td>68.36 <small>64.29–72.47</small></td><td>0.935</td><td><span class="ratio" aria-hidden="true" style="--position:45.34%"></span></td></tr>
-<tr><th scope="row">Q19</th><td>36.08 <small>34.14–39.18</small></td><td>24.46 <small>23.60–26.38</small></td><td>0.678</td><td><span class="ratio" aria-hidden="true" style="--position:23.08%"></span></td></tr>
-<tr><th scope="row">Q20</th><td>41.46 <small>38.95–42.61</small></td><td>32.26 <small>30.64–32.97</small></td><td>0.778</td><td><span class="ratio" aria-hidden="true" style="--position:32.62%"></span></td></tr>
-<tr><th scope="row">Q21</th><td>104.20 <small>99.71–107.22</small></td><td>75.93 <small>75.34–77.79</small></td><td>0.729</td><td><span class="ratio" aria-hidden="true" style="--position:28.08%"></span></td></tr>
-<tr><th scope="row">Q22</th><td>28.79 <small>28.21–29.31</small></td><td>28.26 <small>27.58–35.67</small></td><td>0.982</td><td><span class="ratio" aria-hidden="true" style="--position:48.72%"></span></td></tr>
+<tr><th scope="row">Q1</th><td>44.63 <small>43.73–<wbr>49.32</small></td><td>46.37 <small>44.86–<wbr>54.63</small></td><td>1.039</td><td><span class="ratio" aria-hidden="true" style="--position:52.65%"></span></td></tr>
+<tr><th scope="row">Q2</th><td>23.03 <small>22.69–<wbr>23.95</small></td><td>21.08 <small>20.22–<wbr>24.19</small></td><td>0.915</td><td><span class="ratio" aria-hidden="true" style="--position:43.87%"></span></td></tr>
+<tr><th scope="row">Q3</th><td>39.72 <small>36.92–<wbr>42.60</small></td><td>31.01 <small>30.63–<wbr>34.98</small></td><td>0.781</td><td><span class="ratio" aria-hidden="true" style="--position:32.85%"></span></td></tr>
+<tr><th scope="row">Q4</th><td>30.37 <small>29.71–<wbr>33.03</small></td><td>29.18 <small>28.48–<wbr>30.66</small></td><td>0.961</td><td><span class="ratio" aria-hidden="true" style="--position:47.24%"></span></td></tr>
+<tr><th scope="row">Q5</th><td>43.11 <small>41.72–<wbr>45.08</small></td><td>34.85 <small>33.70–<wbr>36.47</small></td><td>0.808</td><td><span class="ratio" aria-hidden="true" style="--position:35.27%"></span></td></tr>
+<tr><th scope="row">Q6</th><td>20.09 <small>19.61–<wbr>24.67</small></td><td>11.40 <small>11.36–<wbr>14.51</small></td><td>0.567</td><td><span class="ratio" aria-hidden="true" style="--position:10.76%"></span></td></tr>
+<tr><th scope="row">Q7</th><td>46.23 <small>45.41–<wbr>50.09</small></td><td>36.07 <small>35.64–<wbr>37.77</small></td><td>0.780</td><td><span class="ratio" aria-hidden="true" style="--position:32.81%"></span></td></tr>
+<tr><th scope="row">Q8</th><td>49.36 <small>45.88–<wbr>52.04</small></td><td>35.46 <small>33.61–<wbr>39.52</small></td><td>0.718</td><td><span class="ratio" aria-hidden="true" style="--position:27.10%"></span></td></tr>
+<tr><th scope="row">Q9</th><td>87.00 <small>82.60–<wbr>92.93</small></td><td>94.58 <small>90.85–<wbr>110.87</small></td><td>1.087</td><td><span class="ratio" aria-hidden="true" style="--position:55.78%"></span></td></tr>
+<tr><th scope="row">Q10</th><td>55.65 <small>53.08–<wbr>56.65</small></td><td>45.58 <small>43.61–<wbr>54.03</small></td><td>0.819</td><td><span class="ratio" aria-hidden="true" style="--position:36.18%"></span></td></tr>
+<tr><th scope="row">Q11</th><td>15.42 <small>13.44–<wbr>15.74</small></td><td>12.61 <small>11.53–<wbr>13.62</small></td><td>0.818</td><td><span class="ratio" aria-hidden="true" style="--position:36.07%"></span></td></tr>
+<tr><th scope="row">Q12</th><td>37.59 <small>36.33–<wbr>41.47</small></td><td>30.73 <small>28.46–<wbr>31.77</small></td><td>0.817</td><td><span class="ratio" aria-hidden="true" style="--position:36.04%"></span></td></tr>
+<tr><th scope="row">Q13</th><td>56.03 <small>55.02–<wbr>60.33</small></td><td>51.26 <small>48.96–<wbr>54.24</small></td><td>0.915</td><td><span class="ratio" aria-hidden="true" style="--position:43.84%"></span></td></tr>
+<tr><th scope="row">Q14</th><td>28.54 <small>27.85–<wbr>31.06</small></td><td>19.12 <small>18.37–<wbr>20.84</small></td><td>0.670</td><td><span class="ratio" aria-hidden="true" style="--position:22.26%"></span></td></tr>
+<tr><th scope="row">Q15</th><td>22.66 <small>21.96–<wbr>26.44</small></td><td>17.96 <small>17.18–<wbr>19.68</small></td><td>0.793</td><td><span class="ratio" aria-hidden="true" style="--position:33.90%"></span></td></tr>
+<tr><th scope="row">Q16</th><td>29.92 <small>29.27–<wbr>32.73</small></td><td>30.17 <small>29.02–<wbr>32.94</small></td><td>1.008</td><td><span class="ratio" aria-hidden="true" style="--position:50.58%"></span></td></tr>
+<tr><th scope="row">Q17</th><td>36.64 <small>33.16–<wbr>36.99</small></td><td>25.13 <small>24.34–<wbr>25.50</small></td><td>0.686</td><td><span class="ratio" aria-hidden="true" style="--position:23.88%"></span></td></tr>
+<tr><th scope="row">Q18</th><td>73.12 <small>70.74–<wbr>77.93</small></td><td>68.36 <small>64.29–<wbr>72.47</small></td><td>0.935</td><td><span class="ratio" aria-hidden="true" style="--position:45.34%"></span></td></tr>
+<tr><th scope="row">Q19</th><td>36.08 <small>34.14–<wbr>39.18</small></td><td>24.46 <small>23.60–<wbr>26.38</small></td><td>0.678</td><td><span class="ratio" aria-hidden="true" style="--position:23.08%"></span></td></tr>
+<tr><th scope="row">Q20</th><td>41.46 <small>38.95–<wbr>42.61</small></td><td>32.26 <small>30.64–<wbr>32.97</small></td><td>0.778</td><td><span class="ratio" aria-hidden="true" style="--position:32.62%"></span></td></tr>
+<tr><th scope="row">Q21</th><td>104.20 <small>99.71–<wbr>107.22</small></td><td>75.93 <small>75.34–<wbr>77.79</small></td><td>0.729</td><td><span class="ratio" aria-hidden="true" style="--position:28.08%"></span></td></tr>
+<tr><th scope="row">Q22</th><td>28.79 <small>28.21–<wbr>29.31</small></td><td>28.26 <small>27.58–<wbr>35.67</small></td><td>0.982</td><td><span class="ratio" aria-hidden="true" style="--position:48.72%"></span></td></tr>
 </tbody></table></div>
-</details><h2 id="clickbench">ClickBench · 43 queries</h2><p>About 100 million rows in 100 files per format. Base badb4406, eight workers on CPUs 0–7, Scandal rules enabled. The logs retain medians of three warm rounds. DataFusion restarted at Q34 after an interruption. Other builds and trials ran on separate cores.</p><div class="study-scroll" tabindex="0" role="region" aria-label="Sum of query medians in ms">
+</details><details><summary>Run conditions and samples</summary><p>Xeon 2.80 GHz, warm local files, CPUs 0-7 · badb4406 (modified) · 8 workers · 5 warm rounds. Scandal optimizer rules enabled.</p><div class="links"><a href="measurements/xeon-badb4406-sql/sql/manifest.json">Run details</a> <a href="measurements/xeon-badb4406-sql/sql/df-8.txt">DataFusion samples</a> <a href="measurements/xeon-badb4406-sql/sql/duck-8.txt">DuckDB samples</a></div>
+</details>
+<h2 id="clickbench">ClickBench · 43 queries</h2><p class="conditions">Row counts only</p><div class="study-scroll" tabindex="0" role="region" aria-label="Sum of query medians in ms">
 <table><caption>Sum of query medians in ms</caption><thead><tr>
 <th scope="col">Comparison</th>
 <th scope="col">Baseline</th>
@@ -181,7 +175,6 @@ suite. The full ClickBench experiment checks only row counts.</p><div class="lin
 <tr><th scope="row">DuckDB · Parquet</th><td>48,624.8</td><td>49,145.3</td><td>16 / 43</td></tr>
 <tr><th scope="row">DuckDB · Vortex</th><td>36,666.2</td><td>35,714.1</td><td>25 / 43</td></tr>
 </tbody></table></div>
-<div class="links"><a href="https://github.com/spiraldb/scandal/blob/develop/benchmarks/sql/clickbench_queries.sql">Query text</a> <a href="measurements/xeon-badb4406-studies/manifest.json">Manifest</a> <a href="https://github.com/spiraldb/scandal/blob/develop/benchmarks/scan-study.md">Reproduce</a> <a href="measurements/xeon-badb4406-studies/clickbench_43q_df.txt">DataFusion log</a> <a href="measurements/xeon-badb4406-studies/clickbench_43q_duck.txt">DuckDB log</a></div>
 <details id="clickbench-df-pq"><summary>DataFusion · Parquet · 43 queries</summary><div class="study-scroll" tabindex="0" role="region" aria-label="Median ms · left of center means Scandal took less time · log scale 1/16 to 16×">
 <table><caption>Median ms · left of center means Scandal took less time · log scale 1/16 to 16×</caption><thead><tr>
 <th scope="col">Query</th>
@@ -393,7 +386,9 @@ suite. The full ClickBench experiment checks only row counts.</p><div class="lin
 <tr><th scope="row">CB-Q41</th><td>20.95</td><td>21.29</td><td>1.016</td><td><span class="ratio" aria-hidden="true" style="--position:50.55%"></span></td></tr>
 <tr><th scope="row">CB-Q42</th><td>20.58</td><td>19.27</td><td>0.936</td><td><span class="ratio" aria-hidden="true" style="--position:47.72%"></span></td></tr>
 </tbody></table></div>
-</details><h2 id="synthetic">Synthetic ClickBench · nine queries</h2><p>10 million generated rows · badb4406 (modified) · 8 workers · 5 warm rounds with Scandal rules. This is a different workload.</p><div class="study-scroll" tabindex="0" role="region" aria-label="Sum of query medians in ms">
+</details><details><summary>Run conditions and samples</summary><p>About 100 million rows in 100 files per format. Base badb4406, eight workers on CPUs 0–7, Scandal rules enabled. The logs retain medians of three warm rounds. DataFusion restarted at Q34 after an interruption. Other builds and trials ran on separate cores.</p><div class="links"><a href="https://github.com/spiraldb/scandal/blob/develop/benchmarks/sql/clickbench_queries.sql">Query text</a> <a href="measurements/xeon-badb4406-studies/manifest.json">Manifest</a> <a href="https://github.com/spiraldb/scandal/blob/develop/benchmarks/scan-study.md">Reproduce</a> <a href="measurements/xeon-badb4406-studies/clickbench_43q_df.txt">DataFusion log</a> <a href="measurements/xeon-badb4406-studies/clickbench_43q_duck.txt">DuckDB log</a></div>
+</details>
+<h2 id="synthetic">Synthetic ClickBench · nine queries</h2><p class="conditions">Values compared within each host</p><div class="study-scroll" tabindex="0" role="region" aria-label="Sum of query medians in ms">
 <table><caption>Sum of query medians in ms</caption><thead><tr>
 <th scope="col">Comparison</th>
 <th scope="col">Baseline</th>
@@ -405,7 +400,6 @@ suite. The full ClickBench experiment checks only row counts.</p><div class="lin
 <tr><th scope="row">DuckDB · Parquet</th><td>792.3</td><td>779.8</td><td>3 / 9</td></tr>
 <tr><th scope="row">DuckDB · Vortex</th><td>653.5</td><td>623.0</td><td>5 / 9</td></tr>
 </tbody></table></div>
-<div class="links"><a href="measurements/xeon-badb4406-sql/sql/manifest.json">Run details</a> <a href="measurements/xeon-badb4406-sql/sql/df-8.txt">DataFusion samples</a> <a href="measurements/xeon-badb4406-sql/sql/duck-8.txt">DuckDB samples</a></div>
 <details id="synthetic-df-pq"><summary>DataFusion · Parquet · 9 queries</summary><div class="study-scroll" tabindex="0" role="region" aria-label="Median ms and range · left of center means Scandal took less time · log scale 1/8 to 8×">
 <table><caption>Median ms and range · left of center means Scandal took less time · log scale 1/8 to 8×</caption><thead><tr>
 <th scope="col">Query</th>
@@ -414,15 +408,15 @@ suite. The full ClickBench experiment checks only row counts.</p><div class="lin
 <th scope="col">Time ratio</th>
 <th scope="col">Equal at 1</th>
 </tr></thead><tbody>
-<tr><th scope="row">CB-Q0</th><td>0.96 <small>0.86–1.06</small></td><td>0.59 <small>0.56–0.64</small></td><td>0.617</td><td><span class="ratio" aria-hidden="true" style="--position:38.87%"></span></td></tr>
-<tr><th scope="row">CB-Q1</th><td>7.35 <small>7.07–7.66</small></td><td>7.14 <small>7.02–7.26</small></td><td>0.972</td><td><span class="ratio" aria-hidden="true" style="--position:49.34%"></span></td></tr>
-<tr><th scope="row">CB-Q2</th><td>13.29 <small>12.47–14.53</small></td><td>11.54 <small>11.47–11.60</small></td><td>0.868</td><td><span class="ratio" aria-hidden="true" style="--position:46.72%"></span></td></tr>
-<tr><th scope="row">CB-Q6</th><td>0.97 <small>0.91–1.24</small></td><td>0.67 <small>0.65–0.68</small></td><td>0.697</td><td><span class="ratio" aria-hidden="true" style="--position:41.66%"></span></td></tr>
-<tr><th scope="row">CB-Q20</th><td>81.40 <small>80.63–83.96</small></td><td>96.79 <small>89.93–98.08</small></td><td>1.189</td><td><span class="ratio" aria-hidden="true" style="--position:54.00%"></span></td></tr>
-<tr><th scope="row">CB-Q23</th><td>127.76 <small>127.25–131.13</small></td><td>95.40 <small>93.61–100.51</small></td><td>0.747</td><td><span class="ratio" aria-hidden="true" style="--position:43.26%"></span></td></tr>
-<tr><th scope="row">CB-Q24</th><td>72.04 <small>70.64–74.45</small></td><td>12.76 <small>12.66–12.98</small></td><td>0.177</td><td><span class="ratio" aria-hidden="true" style="--position:10.04%"></span></td></tr>
-<tr><th scope="row">CB-Q29</th><td>112.16 <small>109.25–114.15</small></td><td>116.32 <small>113.45–117.87</small></td><td>1.037</td><td><span class="ratio" aria-hidden="true" style="--position:50.84%"></span></td></tr>
-<tr><th scope="row">CB-Q33</th><td>615.08 <small>602.64–638.68</small></td><td>629.55 <small>597.28–641.67</small></td><td>1.024</td><td><span class="ratio" aria-hidden="true" style="--position:50.54%"></span></td></tr>
+<tr><th scope="row">CB-Q0</th><td>0.96 <small>0.86–<wbr>1.06</small></td><td>0.59 <small>0.56–<wbr>0.64</small></td><td>0.617</td><td><span class="ratio" aria-hidden="true" style="--position:38.87%"></span></td></tr>
+<tr><th scope="row">CB-Q1</th><td>7.35 <small>7.07–<wbr>7.66</small></td><td>7.14 <small>7.02–<wbr>7.26</small></td><td>0.972</td><td><span class="ratio" aria-hidden="true" style="--position:49.34%"></span></td></tr>
+<tr><th scope="row">CB-Q2</th><td>13.29 <small>12.47–<wbr>14.53</small></td><td>11.54 <small>11.47–<wbr>11.60</small></td><td>0.868</td><td><span class="ratio" aria-hidden="true" style="--position:46.72%"></span></td></tr>
+<tr><th scope="row">CB-Q6</th><td>0.97 <small>0.91–<wbr>1.24</small></td><td>0.67 <small>0.65–<wbr>0.68</small></td><td>0.697</td><td><span class="ratio" aria-hidden="true" style="--position:41.66%"></span></td></tr>
+<tr><th scope="row">CB-Q20</th><td>81.40 <small>80.63–<wbr>83.96</small></td><td>96.79 <small>89.93–<wbr>98.08</small></td><td>1.189</td><td><span class="ratio" aria-hidden="true" style="--position:54.00%"></span></td></tr>
+<tr><th scope="row">CB-Q23</th><td>127.76 <small>127.25–<wbr>131.13</small></td><td>95.40 <small>93.61–<wbr>100.51</small></td><td>0.747</td><td><span class="ratio" aria-hidden="true" style="--position:43.26%"></span></td></tr>
+<tr><th scope="row">CB-Q24</th><td>72.04 <small>70.64–<wbr>74.45</small></td><td>12.76 <small>12.66–<wbr>12.98</small></td><td>0.177</td><td><span class="ratio" aria-hidden="true" style="--position:10.04%"></span></td></tr>
+<tr><th scope="row">CB-Q29</th><td>112.16 <small>109.25–<wbr>114.15</small></td><td>116.32 <small>113.45–<wbr>117.87</small></td><td>1.037</td><td><span class="ratio" aria-hidden="true" style="--position:50.84%"></span></td></tr>
+<tr><th scope="row">CB-Q33</th><td>615.08 <small>602.64–<wbr>638.68</small></td><td>629.55 <small>597.28–<wbr>641.67</small></td><td>1.024</td><td><span class="ratio" aria-hidden="true" style="--position:50.54%"></span></td></tr>
 </tbody></table></div>
 </details>
 <details id="synthetic-df-vx"><summary>DataFusion · Vortex · 9 queries</summary><div class="study-scroll" tabindex="0" role="region" aria-label="Median ms and range · left of center means Scandal took less time · log scale 1/8 to 8×">
@@ -433,15 +427,15 @@ suite. The full ClickBench experiment checks only row counts.</p><div class="lin
 <th scope="col">Time ratio</th>
 <th scope="col">Equal at 1</th>
 </tr></thead><tbody>
-<tr><th scope="row">CB-Q0</th><td>0.76 <small>0.73–0.84</small></td><td>0.56 <small>0.55–0.61</small></td><td>0.737</td><td><span class="ratio" aria-hidden="true" style="--position:42.95%"></span></td></tr>
-<tr><th scope="row">CB-Q1</th><td>4.88 <small>4.69–4.99</small></td><td>2.84 <small>2.72–2.98</small></td><td>0.582</td><td><span class="ratio" aria-hidden="true" style="--position:37.51%"></span></td></tr>
-<tr><th scope="row">CB-Q2</th><td>9.05 <small>8.59–9.50</small></td><td>7.22 <small>6.72–7.66</small></td><td>0.798</td><td><span class="ratio" aria-hidden="true" style="--position:44.79%"></span></td></tr>
-<tr><th scope="row">CB-Q6</th><td>0.81 <small>0.80–0.86</small></td><td>0.66 <small>0.63–0.74</small></td><td>0.810</td><td><span class="ratio" aria-hidden="true" style="--position:45.15%"></span></td></tr>
-<tr><th scope="row">CB-Q20</th><td>30.39 <small>29.16–34.01</small></td><td>23.35 <small>23.05–23.70</small></td><td>0.768</td><td><span class="ratio" aria-hidden="true" style="--position:43.91%"></span></td></tr>
-<tr><th scope="row">CB-Q23</th><td>67.64 <small>66.40–70.50</small></td><td>68.13 <small>67.92–68.79</small></td><td>1.007</td><td><span class="ratio" aria-hidden="true" style="--position:50.17%"></span></td></tr>
-<tr><th scope="row">CB-Q24</th><td>54.38 <small>49.32–64.63</small></td><td>7.66 <small>7.28–7.97</small></td><td>0.141</td><td><span class="ratio" aria-hidden="true" style="--position:4.76%"></span></td></tr>
-<tr><th scope="row">CB-Q29</th><td>93.08 <small>91.99–97.48</small></td><td>96.82 <small>96.08–152.04</small></td><td>1.040</td><td><span class="ratio" aria-hidden="true" style="--position:50.91%"></span></td></tr>
-<tr><th scope="row">CB-Q33</th><td>665.53 <small>661.37–768.49</small></td><td>558.25 <small>556.55–559.92</small></td><td>0.839</td><td><span class="ratio" aria-hidden="true" style="--position:45.94%"></span></td></tr>
+<tr><th scope="row">CB-Q0</th><td>0.76 <small>0.73–<wbr>0.84</small></td><td>0.56 <small>0.55–<wbr>0.61</small></td><td>0.737</td><td><span class="ratio" aria-hidden="true" style="--position:42.95%"></span></td></tr>
+<tr><th scope="row">CB-Q1</th><td>4.88 <small>4.69–<wbr>4.99</small></td><td>2.84 <small>2.72–<wbr>2.98</small></td><td>0.582</td><td><span class="ratio" aria-hidden="true" style="--position:37.51%"></span></td></tr>
+<tr><th scope="row">CB-Q2</th><td>9.05 <small>8.59–<wbr>9.50</small></td><td>7.22 <small>6.72–<wbr>7.66</small></td><td>0.798</td><td><span class="ratio" aria-hidden="true" style="--position:44.79%"></span></td></tr>
+<tr><th scope="row">CB-Q6</th><td>0.81 <small>0.80–<wbr>0.86</small></td><td>0.66 <small>0.63–<wbr>0.74</small></td><td>0.810</td><td><span class="ratio" aria-hidden="true" style="--position:45.15%"></span></td></tr>
+<tr><th scope="row">CB-Q20</th><td>30.39 <small>29.16–<wbr>34.01</small></td><td>23.35 <small>23.05–<wbr>23.70</small></td><td>0.768</td><td><span class="ratio" aria-hidden="true" style="--position:43.91%"></span></td></tr>
+<tr><th scope="row">CB-Q23</th><td>67.64 <small>66.40–<wbr>70.50</small></td><td>68.13 <small>67.92–<wbr>68.79</small></td><td>1.007</td><td><span class="ratio" aria-hidden="true" style="--position:50.17%"></span></td></tr>
+<tr><th scope="row">CB-Q24</th><td>54.38 <small>49.32–<wbr>64.63</small></td><td>7.66 <small>7.28–<wbr>7.97</small></td><td>0.141</td><td><span class="ratio" aria-hidden="true" style="--position:4.76%"></span></td></tr>
+<tr><th scope="row">CB-Q29</th><td>93.08 <small>91.99–<wbr>97.48</small></td><td>96.82 <small>96.08–<wbr>152.04</small></td><td>1.040</td><td><span class="ratio" aria-hidden="true" style="--position:50.91%"></span></td></tr>
+<tr><th scope="row">CB-Q33</th><td>665.53 <small>661.37–<wbr>768.49</small></td><td>558.25 <small>556.55–<wbr>559.92</small></td><td>0.839</td><td><span class="ratio" aria-hidden="true" style="--position:45.94%"></span></td></tr>
 </tbody></table></div>
 </details>
 <details id="synthetic-duck-pq"><summary>DuckDB · Parquet · 9 queries</summary><div class="study-scroll" tabindex="0" role="region" aria-label="Median ms and range · left of center means Scandal took less time · log scale 1/4 to 4×">
@@ -452,15 +446,15 @@ suite. The full ClickBench experiment checks only row counts.</p><div class="lin
 <th scope="col">Time ratio</th>
 <th scope="col">Equal at 1</th>
 </tr></thead><tbody>
-<tr><th scope="row">CB-Q0</th><td>3.59 <small>3.36–3.72</small></td><td>1.57 <small>1.54–1.65</small></td><td>0.438</td><td><span class="ratio" aria-hidden="true" style="--position:21.39%"></span></td></tr>
-<tr><th scope="row">CB-Q1</th><td>7.44 <small>7.21–7.98</small></td><td>8.15 <small>7.95–8.62</small></td><td>1.095</td><td><span class="ratio" aria-hidden="true" style="--position:53.14%"></span></td></tr>
-<tr><th scope="row">CB-Q2</th><td>11.79 <small>11.47–11.91</small></td><td>11.13 <small>11.07–11.32</small></td><td>0.944</td><td><span class="ratio" aria-hidden="true" style="--position:48.01%"></span></td></tr>
-<tr><th scope="row">CB-Q6</th><td>3.97 <small>3.85–4.12</small></td><td>2.13 <small>2.07–3.67</small></td><td>0.536</td><td><span class="ratio" aria-hidden="true" style="--position:28.43%"></span></td></tr>
-<tr><th scope="row">CB-Q20</th><td>109.83 <small>105.08–114.97</small></td><td>95.47 <small>93.39–96.80</small></td><td>0.869</td><td><span class="ratio" aria-hidden="true" style="--position:45.15%"></span></td></tr>
-<tr><th scope="row">CB-Q23</th><td>86.13 <small>84.18–87.70</small></td><td>96.09 <small>94.65–98.00</small></td><td>1.116</td><td><span class="ratio" aria-hidden="true" style="--position:53.79%"></span></td></tr>
-<tr><th scope="row">CB-Q24</th><td>17.48 <small>16.57–18.22</small></td><td>16.00 <small>15.71–18.50</small></td><td>0.915</td><td><span class="ratio" aria-hidden="true" style="--position:46.94%"></span></td></tr>
-<tr><th scope="row">CB-Q29</th><td>123.85 <small>119.05–128.73</small></td><td>118.15 <small>117.64–129.93</small></td><td>0.954</td><td><span class="ratio" aria-hidden="true" style="--position:48.37%"></span></td></tr>
-<tr><th scope="row">CB-Q33</th><td>428.23 <small>420.31–430.05</small></td><td>431.11 <small>423.21–455.76</small></td><td>1.007</td><td><span class="ratio" aria-hidden="true" style="--position:50.23%"></span></td></tr>
+<tr><th scope="row">CB-Q0</th><td>3.59 <small>3.36–<wbr>3.72</small></td><td>1.57 <small>1.54–<wbr>1.65</small></td><td>0.438</td><td><span class="ratio" aria-hidden="true" style="--position:21.39%"></span></td></tr>
+<tr><th scope="row">CB-Q1</th><td>7.44 <small>7.21–<wbr>7.98</small></td><td>8.15 <small>7.95–<wbr>8.62</small></td><td>1.095</td><td><span class="ratio" aria-hidden="true" style="--position:53.14%"></span></td></tr>
+<tr><th scope="row">CB-Q2</th><td>11.79 <small>11.47–<wbr>11.91</small></td><td>11.13 <small>11.07–<wbr>11.32</small></td><td>0.944</td><td><span class="ratio" aria-hidden="true" style="--position:48.01%"></span></td></tr>
+<tr><th scope="row">CB-Q6</th><td>3.97 <small>3.85–<wbr>4.12</small></td><td>2.13 <small>2.07–<wbr>3.67</small></td><td>0.536</td><td><span class="ratio" aria-hidden="true" style="--position:28.43%"></span></td></tr>
+<tr><th scope="row">CB-Q20</th><td>109.83 <small>105.08–<wbr>114.97</small></td><td>95.47 <small>93.39–<wbr>96.80</small></td><td>0.869</td><td><span class="ratio" aria-hidden="true" style="--position:45.15%"></span></td></tr>
+<tr><th scope="row">CB-Q23</th><td>86.13 <small>84.18–<wbr>87.70</small></td><td>96.09 <small>94.65–<wbr>98.00</small></td><td>1.116</td><td><span class="ratio" aria-hidden="true" style="--position:53.79%"></span></td></tr>
+<tr><th scope="row">CB-Q24</th><td>17.48 <small>16.57–<wbr>18.22</small></td><td>16.00 <small>15.71–<wbr>18.50</small></td><td>0.915</td><td><span class="ratio" aria-hidden="true" style="--position:46.94%"></span></td></tr>
+<tr><th scope="row">CB-Q29</th><td>123.85 <small>119.05–<wbr>128.73</small></td><td>118.15 <small>117.64–<wbr>129.93</small></td><td>0.954</td><td><span class="ratio" aria-hidden="true" style="--position:48.37%"></span></td></tr>
+<tr><th scope="row">CB-Q33</th><td>428.23 <small>420.31–<wbr>430.05</small></td><td>431.11 <small>423.21–<wbr>455.76</small></td><td>1.007</td><td><span class="ratio" aria-hidden="true" style="--position:50.23%"></span></td></tr>
 </tbody></table></div>
 </details>
 <details id="synthetic-duck-vx"><summary>DuckDB · Vortex · 9 queries</summary><div class="study-scroll" tabindex="0" role="region" aria-label="Median ms and range · left of center means Scandal took less time · log scale 1/2 to 2×">
@@ -471,17 +465,19 @@ suite. The full ClickBench experiment checks only row counts.</p><div class="lin
 <th scope="col">Time ratio</th>
 <th scope="col">Equal at 1</th>
 </tr></thead><tbody>
-<tr><th scope="row">CB-Q0</th><td>0.79 <small>0.75–0.86</small></td><td>0.80 <small>0.79–0.81</small></td><td>1.011</td><td><span class="ratio" aria-hidden="true" style="--position:50.74%"></span></td></tr>
-<tr><th scope="row">CB-Q1</th><td>4.63 <small>4.34–4.78</small></td><td>2.61 <small>2.56–2.75</small></td><td>0.564</td><td><span class="ratio" aria-hidden="true" style="--position:10.35%"></span></td></tr>
-<tr><th scope="row">CB-Q2</th><td>6.89 <small>6.69–6.97</small></td><td>5.05 <small>4.82–5.10</small></td><td>0.733</td><td><span class="ratio" aria-hidden="true" style="--position:28.49%"></span></td></tr>
-<tr><th scope="row">CB-Q6</th><td>0.90 <small>0.90–0.93</small></td><td>0.99 <small>0.97–1.01</small></td><td>1.091</td><td><span class="ratio" aria-hidden="true" style="--position:56.03%"></span></td></tr>
-<tr><th scope="row">CB-Q20</th><td>34.02 <small>33.55–34.53</small></td><td>23.60 <small>23.46–24.23</small></td><td>0.694</td><td><span class="ratio" aria-hidden="true" style="--position:24.67%"></span></td></tr>
-<tr><th scope="row">CB-Q23</th><td>92.24 <small>90.45–93.84</small></td><td>66.84 <small>65.54–67.14</small></td><td>0.725</td><td><span class="ratio" aria-hidden="true" style="--position:27.70%"></span></td></tr>
-<tr><th scope="row">CB-Q24</th><td>7.43 <small>7.31–7.71</small></td><td>9.54 <small>9.04–10.40</small></td><td>1.285</td><td><span class="ratio" aria-hidden="true" style="--position:67.34%"></span></td></tr>
-<tr><th scope="row">CB-Q29</th><td>96.63 <small>96.35–101.33</small></td><td>99.51 <small>94.14–102.88</small></td><td>1.030</td><td><span class="ratio" aria-hidden="true" style="--position:52.03%"></span></td></tr>
-<tr><th scope="row">CB-Q33</th><td>409.94 <small>403.51–430.26</small></td><td>414.09 <small>401.70–433.02</small></td><td>1.010</td><td><span class="ratio" aria-hidden="true" style="--position:50.70%"></span></td></tr>
+<tr><th scope="row">CB-Q0</th><td>0.79 <small>0.75–<wbr>0.86</small></td><td>0.80 <small>0.79–<wbr>0.81</small></td><td>1.011</td><td><span class="ratio" aria-hidden="true" style="--position:50.74%"></span></td></tr>
+<tr><th scope="row">CB-Q1</th><td>4.63 <small>4.34–<wbr>4.78</small></td><td>2.61 <small>2.56–<wbr>2.75</small></td><td>0.564</td><td><span class="ratio" aria-hidden="true" style="--position:10.35%"></span></td></tr>
+<tr><th scope="row">CB-Q2</th><td>6.89 <small>6.69–<wbr>6.97</small></td><td>5.05 <small>4.82–<wbr>5.10</small></td><td>0.733</td><td><span class="ratio" aria-hidden="true" style="--position:28.49%"></span></td></tr>
+<tr><th scope="row">CB-Q6</th><td>0.90 <small>0.90–<wbr>0.93</small></td><td>0.99 <small>0.97–<wbr>1.01</small></td><td>1.091</td><td><span class="ratio" aria-hidden="true" style="--position:56.03%"></span></td></tr>
+<tr><th scope="row">CB-Q20</th><td>34.02 <small>33.55–<wbr>34.53</small></td><td>23.60 <small>23.46–<wbr>24.23</small></td><td>0.694</td><td><span class="ratio" aria-hidden="true" style="--position:24.67%"></span></td></tr>
+<tr><th scope="row">CB-Q23</th><td>92.24 <small>90.45–<wbr>93.84</small></td><td>66.84 <small>65.54–<wbr>67.14</small></td><td>0.725</td><td><span class="ratio" aria-hidden="true" style="--position:27.70%"></span></td></tr>
+<tr><th scope="row">CB-Q24</th><td>7.43 <small>7.31–<wbr>7.71</small></td><td>9.54 <small>9.04–<wbr>10.40</small></td><td>1.285</td><td><span class="ratio" aria-hidden="true" style="--position:67.34%"></span></td></tr>
+<tr><th scope="row">CB-Q29</th><td>96.63 <small>96.35–<wbr>101.33</small></td><td>99.51 <small>94.14–<wbr>102.88</small></td><td>1.030</td><td><span class="ratio" aria-hidden="true" style="--position:52.03%"></span></td></tr>
+<tr><th scope="row">CB-Q33</th><td>409.94 <small>403.51–<wbr>430.26</small></td><td>414.09 <small>401.70–<wbr>433.02</small></td><td>1.010</td><td><span class="ratio" aria-hidden="true" style="--position:50.70%"></span></td></tr>
 </tbody></table></div>
-</details><div class="links"><a href="benchmarks.html">All studies</a> <a href="benchmarks.html#integrations">Browse by integration</a> <a href="benchmarks.html#method">Method</a></div>
+</details><details><summary>Run conditions and samples</summary><p>10 million generated rows · badb4406 (modified) · 8 workers · 5 warm rounds with Scandal rules. This is a different workload.</p><div class="links"><a href="measurements/xeon-badb4406-sql/sql/manifest.json">Run details</a> <a href="measurements/xeon-badb4406-sql/sql/df-8.txt">DataFusion samples</a> <a href="measurements/xeon-badb4406-sql/sql/duck-8.txt">DuckDB samples</a></div>
+</details>
+<div class="links"><a href="benchmarks.html">All benchmarks</a> <a href="benchmarks.html#method">Method and limits</a> <a href="https://github.com/spiraldb/scandal/blob/develop/benchmarks/scan-study.md">Reproduce</a></div>
 
 </main>
 <nav class="contents" aria-label="On this page"></nav>

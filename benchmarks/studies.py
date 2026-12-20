@@ -7,7 +7,18 @@ from math import ceil, log2
 
 from experiments import RUN, delete_layouts
 from measurements import DOCS, FORMATS, HOSTS, SUITES, positive, require
-from pages import REPO, Study, links, spread, table
+from pages import (
+    REPO,
+    Pair,
+    Study,
+    cell,
+    comparison,
+    disclosure,
+    links,
+    profile,
+    spread,
+    table,
+)
 
 
 def revision(record):
@@ -30,37 +41,21 @@ def historical_locality():
         n, reads, size = values.pop()
         rows.append([case, f"{n:,}", reads, f"{size:,}", spread([int(r["wall_ns"]) / 1e6 for r in group])])
     require(rows[0][1] == rows[1][1], "locality needs matching row counts")
-    body = """<h2 id="history">Earlier Parquet experiment</h2>
-<p>Two Parquet filters returned the same number of rows. When those rows were scattered,
-the scan had to fetch many more ranges. Selectivity alone leaves out an important part of the cost.</p>"""
+    body = ""
     body += table(
         "In memory · six trials · median and range in ms",
         ["Matches", "Rows out", "Reads", "Bytes", "Elapsed"],
         rows,
     )
-    body += """
-<p>We measured work inside Scandal on generated layouts. The reads above are ranges in an
-in-memory fixture. They do not measure network requests or physical disk traffic.</p>
-<p>This historical build includes changes #166, #168 and #169 on top of 39deda78.
-The original investigation varied how Scandal chose boundaries for reading Parquet pages.
-It included no native reader.</p>"""
+    body += "<p>In-memory ranges inside Scandal · #166, #168 and #169 on 39deda78 · no native baseline.</p>"
     return body + links(
         ("All nine layouts", REPO + "docs/performance/predicate-work.md"), ("Trials (CSV)", src)
     )
 
 
 def lance():
-    finding = (
-        "For a scattered 0.1% filter, Scandal trailed Lance on one file and finished sooner "
-        "on eight. Lance led on the wide scan in both layouts."
-    )
-    body = """<p>For the scattered 0.1% filter, Scandal’s median fell from 66.86 to 27.04 ms
-when we split the same data into eight fragments. Lance’s changed from 51.70 to 48.85 ms.
-For the 18-column projection, Lance finished sooner in both layouts.</p>
-<p>One million generated events, 23 columns, Lance v2.2, warm local storage. We used Lance’s
-default thread settings on eight physical cores of a shared Xeon. The tables compare dataset
-scans. Opening the dataset is outside the timer. Splitting files also changes
-how much work the readers can schedule concurrently.</p>"""
+    body = ""
+    summary = defaultdict(list)
     queries = {
         "narrow": "Narrow",
         "lance_mixed": "Mixed",
@@ -95,6 +90,9 @@ how much work the readers can schedule concurrently.</p>"""
             time, size_bytes = sorted(samples.values())[2]
             return f"{time:.2f}<small>{size_bytes / 1e6:.2f} MB</small>"
 
+        for q in queries:
+            for reader in ("Lance", "ScandalTable"):
+                summary[q].append(spread([t for t, _ in groups[q, reader].values()]))
         body += f'<h2 id="layout-{size}">{label}</h2>'
         body += table(
             "Median ms and range · five rounds",
@@ -138,26 +136,28 @@ excludes the cost of finding them.</p>"""
         )
         body += "</details>"
         body += links((f"{label} samples (CSV)", path))
-    body += """<h2 id="scope">What was checked</h2>
-<p>Scandal based on badb4406, Lance 14.0.3 and DataFusion 54.2. We verified Arrow types, values,
-qualifying IDs and ordered takes before timing query construction through batch collection.
-SQL includes planning and has no equivalent positional take. These are unindexed scans.</p>
-<p>Lance and Scandal count bytes at different points in the reader. Both include reads served
-by the operating system cache. Cancellation makes LIMIT counts approximate.</p>"""
+    body += disclosure(
+        "Method, checks and read counters",
+        """<p>Lance 14.0.3 · DataFusion 54.2 · base badb4406 · eight physical cores · default Lance threads.
+The timer runs from query construction through collection. SQL includes planning and has no positional take.
+We checked Arrow types, values, qualifying IDs and ordered takes before timing.</p>
+<p>Read counters include cache hits and differ by reader boundary. Cancellation makes LIMIT counts approximate.</p>""",
+        anchor="scope",
+    )
     body += links(
         ("Earlier thread tests", REPO + "docs/performance/lance-v2.md"),
         ("Harness", REPO + "crates/scandal-lance-bench/README.md"),
         ("Manifest", RUN + "/manifest.json"),
         ("Reproduce", REPO + "benchmarks/scan-study.md"),
     )
-    return Study(
-        "lance",
-        "Read Lance",
-        finding,
-        "Do more Lance fragments help?",
-        body,
-        {"Lance": "", "DataFusion": "layout-1000000"},
+    overview = table(
+        "Median ms · Lance dataset scanner and Scandal table reader",
+        ["Projection or filter", "Lance · 1", "Scandal · 1", "Lance · 8", "Scandal · 8"],
+        [[name, *summary[q]] for q, name in queries.items()],
     )
+    overview += profile("Compare decoding and Arrow conversion on wide scans with one and eight fragments.")
+    caption = "Lance v2.2 · 1M rows · 1 or 8 fragments · 5 warm rounds · excludes dataset open"
+    return Study("lance", "Lance", caption, overview, body, "Lance")
 
 
 def iceberg(deletes):
@@ -196,27 +196,35 @@ def iceberg(deletes):
             )
         if q != "registration":
             rows.append([q.title() + " warm", *(spread([g[i] for i in range(1, 10)]) for g in group)])
-    body = """<p>DuckDB took 105 ms to register the table and run the first full query, Scandal 137 ms
-and Apache Iceberg with DataFusion 362 ms. Scandal had the lowest warm medians for both
-filtered queries. Registration alone hides work the readers defer until the first scan.</p>
-<p>These are three software stacks on one Iceberg v3 snapshot. Apache Iceberg 0.11 requires
-DataFusion 54.2. Scandal uses DataFusion 56. DuckDB 2.0.1 uses its Iceberg extension.
-Those differences prevent us from attributing the timings to the scan layer alone.</p>
-<h2 id="snapshot">Opening and reading a snapshot</h2>"""
+    overview = table(
+        "Elapsed ms · first full query includes registration · warm medians over 9 repeats",
+        ["Phase", "Iceberg + DF 54", "DuckDB", "Scandal + DF 56"],
+        [
+            [label, *(cell(value) for value in values)]
+            for label, values in [
+                ("Open + full", [times["registration", e][0] + times["full", e][0] for e in engines]),
+                *(
+                    (q.title() + " warm", [[times[q, e][i] for i in range(1, 10)] for e in engines])
+                    for q in ("full", "range", "sparse")
+                ),
+            ]
+        ],
+    )
+    body = '<div id="snapshot"></div>'
     body += table(
         "Local ms · first execution and warm median with range (nine repeats)",
         ["Phase", "Iceberg + DF 54", "DuckDB", "Scandal + DF 56"],
         rows,
     )
-    body += """<p>16 unpartitioned Parquet files, 33.6 million rows, no deletes or schema changes.
-Range selects 1,024 adjacent IDs. Sparse selects one bucket across every row group.
-All 90 counts and sums matched the generator.</p>
-<p>Scandal based on badb4406, four pinned CPUs, warm filesystem. Only the full query immediately
-followed registration. DuckDB includes conversion to Python. Scandal reads manifests during
-registration. Apache Iceberg defers that work until the scan.</p>
-<p>With the Scandal optimizer rules installed, all three plans pushed partial counts and sums
-into Scandal. DataFusion combined those partial results. We see the range predicates and
-bucket filter in the scan plans too.</p>"""
+    body += """<p>Apache Iceberg 0.11 uses DataFusion 54.2. Scandal uses DataFusion 56.
+DuckDB 2.0.1 includes Python conversion. The stacks differ in planning and execution.</p>"""
+    body += disclosure(
+        "Method and result checks",
+        """<p>Base badb4406 · four cores · warm filesystem · unpartitioned snapshot without deletes.
+Only Full immediately follows registration. Scandal reads manifests during registration.
+Apache Iceberg defers that work until the scan.</p><p>Range selects 1,024 consecutive IDs. Sparse selects one bucket across every row group.
+Scandal pushed down partial counts and sums for all three queries. All 90 counts and sums matched the generator.</p>""",
+    )
     body += links(
         ("Samples", RUN + "/iceberg.csv"),
         ("Plans", RUN + "/iceberg-plans.txt"),
@@ -224,13 +232,13 @@ bucket filter in the scan plans too.</p>"""
         ("Reproduce", REPO + "benchmarks/scan-study.md"),
     )
     body += delete_layouts()
-    body += """<h2 id="primitives-iceberg">Historical density sweep</h2>
+    history = """
 <p>This separate experiment compares Scandal with a parquet-rs reader that decodes the projected
 columns before filtering. It uses contiguous ranges of positional deletes in eight files.
 At 50% the deletes cover entire row groups. The settings differ from the newer test above.</p>"""
     for store, name in [("nvme", "Local NVMe"), ("s3_30ms", "Simulated 30 ms storage")]:
         data = deletes["stores"][store]
-        body += table(
+        history += table(
             name + " · median time in ms",
             ["Deleted", "Post-filter", "Scandal", "Scandal MB"],
             [
@@ -240,18 +248,13 @@ At 50% the deletes cover entire row groups. The settings differ from the newer t
                 )
             ],
         )
-    body += links(
+    history += links(
         ("Summary · base 57397a83", deletes["source"]),
         ("Delete harness", REPO + "crates/scandal-bench/benches/iceberg_deletes_bench.rs"),
     )
-    return Study(
-        "iceberg",
-        "Open Iceberg",
-        "DuckDB finished the first full query sooner, including setup. Scandal had lower warm times for both filtered queries.",
-        "When does Iceberg pay for setup?",
-        body,
-        {"Iceberg": "", "Parquet": "deletes", "DataFusion": "snapshot", "DuckDB": "snapshot"},
-    )
+    body += disclosure("Earlier delete density sweep", history, anchor="primitives-iceberg")
+    caption = "Whole stacks · Iceberg v3 · 33.6M rows · 16 Parquet files · warm local storage"
+    return Study("iceberg", "Iceberg", caption, overview, body, "Iceberg DuckDB DataFusion Parquet")
 
 
 def query_table(values, baseline, samples, offset):
@@ -273,22 +276,11 @@ def query_table(values, baseline, samples, offset):
 def sql_study(sql, cb):
     local = sql["data"]["local"]
     queries = SUITES["TPC-H SF1"]
-    pairs = [local["duck"][q][:2] for q in queries]
-    longer = sum(b > a for a, b in pairs)
-    saved = sum(a - b for a, b in pairs)
-    best = max(range(len(pairs)), key=lambda i: pairs[i][0] - pairs[i][1])
-    finding = (
-        f"With DuckDB on Parquet, Scandal took longer on {longer} of 22 TPC-H queries. "
-        f"The sum of medians was {abs(saved):.0f} ms {'lower' if saved > 0 else 'higher'}."
+    summary = []
+    body = '<div id="local"></div>'
+    body += (
+        "<p>Each query counts once. Slower counts include small differences within run-to-run variation.</p>"
     )
-    body = f"""<p id="local">{finding} {queries[best]} alone changed from {pairs[best][0]:.1f} to
-{pairs[best][1]:.1f} ms. This count includes small differences.</p>
-<p>Each row compares two readers inside one engine, from planning through output.
-Parquet uses the host’s native reader. Vortex uses upstream v1. The sum gives each query
-one execution. We divide Scandal’s median by the baseline for each dot. A ratio of
-2 means Scandal took twice as long. The axis changes to fit each table.</p>
-<p>Both hosts check output values against a reference reader for TPC-H and the synthetic
-suite. The full ClickBench experiment checks only row counts.</p>"""
     log_links = [("Run details", sql["source"])]
     if sql["data"]["samples"]:
         for host, label in HOSTS.items():
@@ -332,13 +324,25 @@ suite. The full ClickBench experiment checks only row counts.</p>"""
             log_links,
         ),
     ]:
-        body += f'<h2 id="{ident}">{title}</h2><p>{desc}</p>'
+        check = "Row counts only" if ident == "clickbench" else "Values compared within each host"
+        body += f'<h2 id="{ident}">{title}</h2><p class="conditions">{check}</p>'
         rows, plots = [], []
         for host, name in HOSTS.items():
             for j, (fmt, label) in enumerate(FORMATS.items()):
                 values = [(q, *r[2 * j : 2 * j + 2]) for q, r in data[host].items()]
                 reader = f"{name} · {label}"
                 anchor = f"{ident}-{host}-{fmt}"
+                suite = {"sql": "TPC-H", "clickbench": "ClickBench", "synthetic": "Synthetic"}[ident]
+                suite += f" · {sum(b > a for _, a, b in values)}/{len(values)}"
+                summary.append(
+                    Pair(
+                        reader,
+                        suite,
+                        *(sum(t[k] for t in values) for k in (1, 2)),
+                        name + " " + label,
+                        "benchmark-sql.html#" + anchor,
+                    )
+                )
                 rows.append(
                     (
                         reader,
@@ -348,61 +352,76 @@ suite. The full ClickBench experiment checks only row counts.</p>"""
                 )
                 samples = None if ident == "clickbench" else sql["data"]["samples"].get(host)
                 plot = query_table(values, "Native" if j == 0 else "Vortex v1", samples, 2 * j)
-                opened = " open" if anchor == "sql-duck-pq" else ""
+
                 plots.append(
-                    f'<details id="{anchor}"{opened}><summary>{reader} · {len(values)} queries</summary>{plot}</details>'
+                    f'<details id="{anchor}"><summary>{reader} · {len(values)} queries</summary>{plot}</details>'
                 )
         body += table(
             "Sum of query medians in ms", ["Comparison", "Baseline", "Scandal", "Longer with Scandal"], rows
         )
-        body += links(*sources) + "\n".join(plots)
+        body += "\n".join(plots) + disclosure("Run conditions and samples", f"<p>{desc}</p>" + links(*sources))
+    caption = "Sum of query medians · slower with Scandal / total · ClickBench 43 checks row counts only"
+    if not revision(sql).startswith("badb4406"):
+        caption += f" · other suites {revision(sql)}"
     return Study(
         "sql",
-        "Run analytics",
-        finding,
-        "What does an SQL summary hide?",
+        "SQL suites",
+        caption,
+        comparison(summary, "Engine · format", "Suite · slower"),
         body,
-        {"DuckDB": "sql-duck-pq", "Parquet": "sql", "Vortex": "sql-df-vx", "DataFusion": "sql-df-pq"},
-        revision(sql).split()[0],
+        "DataFusion DuckDB Parquet Vortex",
     )
 
 
 def storage(taxi, work):
-    pairs = taxi["data"]["pairs"]
-    dense, selective, _ = pairs["df-vx"]["s3"]
-    limit = pairs["duck-pq"]["s3"][2]
-    finding = (
-        f"With Scandal, DataFusion’s filtered Vortex query went from {selective[0]:.0f} to {selective[1]:.0f} ms. "
-        f"DuckDB’s Parquet LIMIT query went from {limit[0]:.0f} to {limit[1]:.0f} ms."
+    summary = []
+    caption = (
+        f"NYC taxi · S3 from GCP · {taxi['rounds'] - 1} warm rounds · excludes setup · cache hits possible"
     )
-    body = f"""<p id="storage">{finding}</p>
-<p>Even on the same Vortex file, the effect depended on the query. A full scan in DataFusion
-took {dense[0]:.0f} ms with Vortex v1 and {dense[1]:.0f} ms with Scandal.</p>
-<h2 id="storage-taxi">NYC taxi on live Amazon S3</h2>
-<p>November 2023 trips, one file per format. Each query returns a count and tip checksum.
-The full scan reads all tips. The filter selects longer trips with fares between $20 and $100
-and positive tips. LIMIT stops after 1,024 matches with identical tips.</p>
-<p>{escape(taxi["label"])} · {revision(taxi)}. We discarded the first round and checked counts and sums.
-Setup is excluded. Network conditions varied. A dash marks a missing remote baseline.</p>"""
+    if not revision(taxi).startswith("badb4406"):
+        caption += f" · {revision(taxi)}"
+    body = """<div id="storage"></div><div id="storage-taxi"></div>"""
     for store, title in [("s3", "Live S3"), ("local", "Local mirror")]:
-        rows = []
+        rows, startup = [], []
         for key, stores in taxi["data"]["samples"].items():
             h, f = key.split("-")
-            for i, name in enumerate(["Full", "Filtered", "Limit"]):
+            for i, name in enumerate(["Full", "Filtered", "LIMIT 1,024"]):
                 a, b = stores[store][i]
+                first = taxi["data"]["startup"][key][store][i]
+                startup.append([f"{HOSTS[h]} · {FORMATS[f]}", name, *map(cell, first)])
+                if store == "s3":
+                    summary.append(Pair(f"{HOSTS[h]} · {FORMATS[f]}", name, a, b, HOSTS[h] + " " + FORMATS[f]))
                 rows.append([f"{HOSTS[h]} · {FORMATS[f]}", name, "—" if a is None else spread(a), spread(b)])
+        body += f'<h2 id="taxi-{store}">{title}</h2>'
         body += table(
             f"{title} · median ms and range over {taxi['rounds'] - 1} rounds",
-            ["Reader", "Query", "Native or Vortex v1", "Scandal + rules"],
+            ["Engine · format", "Query", "Native or Vortex v1", "Scandal + rules"],
             rows,
         )
+        body += disclosure(
+            title + " · setup + first query",
+            table(
+                "One observation in ms · engine setup plus round 1 · cache state uncontrolled",
+                ["Engine · format", "Query", "Native or Vortex v1", "Scandal + rules"],
+                startup,
+            ),
+        )
+    body += disclosure(
+        "Queries and validation",
+        f"""<p>One file per format · November 2023 NYC trips · {escape(taxi["label"])} · {revision(taxi)}.
+Full sums tips. Filtered requires at least 5 miles, a $20–100 fare and a positive tip.
+LIMIT stops after 1,024 trips with $2 tips.</p><p>We checked counts and tip checksums,
+then used rounds 2–{taxi["rounds"]} for warm medians. Each reader reuses its session. DataFusion shares an S3 client across readers.
+DuckDB can cache remote data. These times include any cache hits. The remote DuckDB
+Vortex v1 baseline is unavailable.</p>""",
+    )
     body += links(
         ("Taxi run", taxi["source"]),
         ("DataFusion filter CSV", taxi["directory"] + "/" + taxi["data"]["files"]["s3/selective/DF"]),
         ("DuckDB LIMIT CSV", taxi["directory"] + "/" + taxi["data"]["files"]["s3/limit/DuckDB"]),
         ("All samples", "https://github.com/spiraldb/scandal/tree/develop/docs/" + taxi["directory"]),
     )
-    body += f"""<h2 id="storage-work">What changed in the requests?</h2>
+    body += f"""<h2 id="storage-work">Simulated storage</h2>
 <p>These are separate DataFusion experiments on simulated storage. They cannot explain the live S3
 timings above. {escape(work["label"])} · {revision(work)}. Each row shows counters from the
 median-time run. The two ClickBench queries use the synthetic 10 million row fixture.</p>"""
@@ -426,22 +445,12 @@ median-time run. The two ClickBench queries use the synthetic 10 million row fix
         ["Workload", "Reader", "ms", "HEAD", "GET", "MB", "Peak"],
         rows,
     )
-    body += """<p>Compare the request counts with peak concurrency. Identical byte counts can hide very
-different schedules. These runs let the readers choose their own levels of concurrency.</p>"""
+    body += '<p>Readers choose their own concurrency here. <a href="benchmark-budget.html">Compare with a shared limit.</a></p>'
     body += links(
         ("Simulated run", work["source"]), ("Latency sweep", "benchmark-archive.html#storage-latency")
     )
-    return Study(
-        "storage",
-        "Read from S3",
-        finding,
-        "What changes on S3?",
-        body,
-        {
-            "DataFusion": "storage-taxi",
-            "DuckDB": "storage-taxi",
-            "Vortex": "storage-taxi",
-            "Parquet": "storage-work",
-        },
-        revision(taxi).split()[0],
+    overview = (
+        comparison(summary, "Engine · format", "Query")
+        + '<p class="note" data-match="DuckDB Vortex">— No remote DuckDB Vortex v1 baseline.</p>'
     )
+    return Study("storage", "Amazon S3", caption, overview, body, "DataFusion DuckDB Parquet Vortex")

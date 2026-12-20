@@ -5,8 +5,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="description" content="Scandal’s second narrow Parquet query was quicker. Including setup reversed the result.">
-<title>What does a plain scan cost? · Scandal</title>
+<meta name="description" content="Scandal benchmarks for Column projection. Timings, measurements and controls.">
+<title>Column projection · Scandal</title>
 <link rel="icon" href="explainer/assets/favicon.svg">
 <script src="explainer/appearance.js"></script>
 <link rel="stylesheet" href="explainer/styles.css">
@@ -19,28 +19,25 @@
 <noscript><nav><a href="index.html">Overview</a> · <a href="benchmarks.html">Benchmarks</a> · <a href="docs.html">Documentation</a> · <a href="explainer/index.html">The Book</a></nav></noscript>
 <div class="layout study-page">
 <main id="main">
-<a class="back" href="benchmarks.html">← All studies</a>
-<h1>What does a plain scan cost?</h1>
-<p>We gave each reader a single file with 524,288 rows and eight integer columns.
-No filters, limits or aggregates. A narrow scan reads two columns. A wide scan reads all eight.
-Both produce Arrow batches in DataFusion 56.</p>
-<h2 id="repeat">Reading the same file twice</h2>
-<p>We timed the second query in each session, including planning. Parquet uses the DataFusion
-reader with pruning and filter pushdown enabled. Vortex uses upstream v1. Scandal uses its defaults.</p><div class="study-scroll" tabindex="0" role="region" aria-label="Second query · median ms and range">
-<table><caption>Second query · median ms and range</caption><thead><tr>
-<th scope="col">Projection</th>
-<th scope="col">Baseline</th>
-<th scope="col">Scandal</th>
-</tr></thead><tbody>
-<tr><th scope="row">Parquet · narrow</th><td>4.05 <small>3.70–4.51</small></td><td>3.31 <small>2.98–3.59</small></td></tr>
-<tr><th scope="row">Parquet · wide</th><td>16.52 <small>13.87–19.00</small></td><td>12.78 <small>12.04–15.39</small></td></tr>
-<tr><th scope="row">Vortex · narrow</th><td>2.28 <small>2.10–2.73</small></td><td>2.22 <small>1.92–2.76</small></td></tr>
-<tr><th scope="row">Vortex · wide</th><td>6.51 <small>6.06–10.29</small></td><td>6.68 <small>6.34–7.12</small></td></tr>
-</tbody></table></div>
-<h2 id="first">What if you run just one query?</h2>
-<p>On Parquet, Scandal’s second narrow query had a lower median, but creating the session
-and registering the file took longer. Including that setup changes which reader finishes first.</p><div class="study-scroll" tabindex="0" role="region" aria-label="First narrow query · median ms">
-<table><caption>First narrow query · median ms</caption><thead><tr>
+<a class="back" href="benchmarks.html">← Benchmarks</a>
+<h1>Column projection</h1>
+<p class="conditions">DataFusion 56 · 524,288 rows · warm local file · 9 rounds</p><p class="note">Median ms with observed ranges · Ratio = Scandal ÷ baseline</p><div id="repeat"><table class="pairs">
+<thead><tr><th scope="col">Projection</th><th scope="col">Session</th>
+<th scope="col">Baseline (ms)</th><th scope="col">Scandal (ms)</th>
+<th scope="col">Ratio</th><th class="axis" scope="col"><span>
+<i>1/2×</i><i>1×</i><i>2×</i></span></th></tr></thead><tbody>
+<tr data-match="DataFusion Parquet"><th scope="row">Parquet · 2 cols</th><td>Setup + first</td><td>4.66 <small>4.27–<wbr>9.89</small></td><td>7.93 <small>7.60–<wbr>10.39</small></td><td>1.70×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:50.00%;width:38.39%"></i></span></td></tr>
+<tr data-match="DataFusion Parquet"><th scope="row">Parquet · 2 cols</th><td>Repeat</td><td>4.05 <small>3.70–<wbr>4.51</small></td><td>3.31 <small>2.98–<wbr>3.59</small></td><td>0.82×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:35.55%;width:14.45%"></i></span></td></tr>
+<tr data-match="DataFusion Parquet"><th scope="row">Parquet · 8 cols</th><td>Setup + first</td><td>17.34 <small>16.22–<wbr>22.07</small></td><td>16.73 <small>15.84–<wbr>18.57</small></td><td>0.96×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:47.41%;width:2.59%"></i></span></td></tr>
+<tr data-match="DataFusion Parquet"><th scope="row">Parquet · 8 cols</th><td>Repeat</td><td>16.52 <small>13.87–<wbr>19.00</small></td><td>12.78 <small>12.04–<wbr>15.39</small></td><td>0.77×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:31.48%;width:18.52%"></i></span></td></tr>
+<tr data-match="DataFusion Vortex"><th scope="row">Vortex · 2 cols</th><td>Setup + first</td><td>6.43 <small>6.07–<wbr>39.72</small></td><td>6.44 <small>6.07–<wbr>7.34</small></td><td>1.00×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:50.00%;width:0.19%"></i></span></td></tr>
+<tr data-match="DataFusion Vortex"><th scope="row">Vortex · 2 cols</th><td>Repeat</td><td>2.28 <small>2.10–<wbr>2.73</small></td><td>2.22 <small>1.92–<wbr>2.76</small></td><td>0.98×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:48.20%;width:1.80%"></i></span></td></tr>
+<tr data-match="DataFusion Vortex"><th scope="row">Vortex · 8 cols</th><td>Setup + first</td><td>10.58 <small>10.26–<wbr>16.65</small></td><td>11.77 <small>10.34–<wbr>13.96</small></td><td>1.11×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:50.00%;width:7.66%"></i></span></td></tr>
+<tr data-match="DataFusion Vortex"><th scope="row">Vortex · 8 cols</th><td>Repeat</td><td>6.51 <small>6.06–<wbr>10.29</small></td><td>6.68 <small>6.34–<wbr>7.12</small></td><td>1.03×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:50.00%;width:1.79%"></i></span></td></tr>
+</tbody></table></div><p>Setup includes session creation and registration. Repeat includes only the second query.
+Both use warm files and known paths. Each column is a 64-bit integer.</p>
+<h2 id="first">First query breakdown</h2><div class="study-scroll" tabindex="0" role="region" aria-label="Median ms · plan, first nonempty batch and end are cumulative from SQL submission">
+<table><caption>Median ms · plan, first nonempty batch and end are cumulative from SQL submission</caption><thead><tr>
 <th scope="col">Reader</th>
 <th scope="col">Setup</th>
 <th scope="col">Plan</th>
@@ -48,19 +45,26 @@ and registering the file took longer. Including that setup changes which reader 
 <th scope="col">End</th>
 <th scope="col">Setup + end</th>
 </tr></thead><tbody>
-<tr><th scope="row">Parquet · Native</th><td>0.93</td><td>0.87</td><td>1.50</td><td>3.80</td><td>4.66 <small>4.27–9.89</small></td></tr>
-<tr><th scope="row">Parquet · Scandal</th><td>4.38</td><td>0.54</td><td>1.47</td><td>3.59</td><td>7.93 <small>7.60–10.39</small></td></tr>
-<tr><th scope="row">Vortex · Native</th><td>4.03</td><td>0.85</td><td>2.21</td><td>2.40</td><td>6.43 <small>6.07–39.72</small></td></tr>
-<tr><th scope="row">Vortex · Scandal</th><td>4.02</td><td>0.53</td><td>1.31</td><td>2.40</td><td>6.44 <small>6.07–7.34</small></td></tr>
+<tr><th scope="row">Parquet · 2 cols · Native</th><td>0.93</td><td>0.87</td><td>1.50</td><td>3.80</td><td>4.66 <small>4.27–<wbr>9.89</small></td></tr>
+<tr><th scope="row">Parquet · 2 cols · Scandal</th><td>4.38</td><td>0.54</td><td>1.47</td><td>3.59</td><td>7.93 <small>7.60–<wbr>10.39</small></td></tr>
+<tr><th scope="row">Parquet · 8 cols · Native</th><td>0.94</td><td>0.98</td><td>3.00</td><td>16.39</td><td>17.34 <small>16.22–<wbr>22.07</small></td></tr>
+<tr><th scope="row">Parquet · 8 cols · Scandal</th><td>4.45</td><td>0.58</td><td>3.46</td><td>12.33</td><td>16.73 <small>15.84–<wbr>18.57</small></td></tr>
+<tr><th scope="row">Vortex · 2 cols · Vortex v1</th><td>4.03</td><td>0.85</td><td>2.21</td><td>2.40</td><td>6.43 <small>6.07–<wbr>39.72</small></td></tr>
+<tr><th scope="row">Vortex · 2 cols · Scandal</th><td>4.02</td><td>0.53</td><td>1.31</td><td>2.40</td><td>6.44 <small>6.07–<wbr>7.34</small></td></tr>
+<tr><th scope="row">Vortex · 8 cols · Vortex v1</th><td>4.08</td><td>0.91</td><td>6.03</td><td>6.47</td><td>10.58 <small>10.26–<wbr>16.65</small></td></tr>
+<tr><th scope="row">Vortex · 8 cols · Scandal</th><td>4.08</td><td>0.57</td><td>2.84</td><td>7.67</td><td>11.77 <small>10.34–<wbr>13.96</small></td></tr>
 </tbody></table></div>
-<p>Plan, first nonempty batch and end all start at SQL submission. They overlap.
-The final column takes the median of each round’s combined time. Each round opens a new
-session with known paths. This does not measure a cold disk or directory discovery.</p><h2 id="method">Conditions</h2>
-<p>Scandal based on badb4406 with the benchmark changes in this report. Intel Xeon, four pinned
-physical cores, four workers. Nine rounds, rotating reader order. The filesystem was warm.
-We checked every projected value, unique ID and row count, or the exact sum for aggregates.
-Ranges show the minimum and maximum across rounds.</p><div class="links"><a href="measurements/xeon-badb4406-studies/datafusion.csv">DataFusion CSV</a> <a href="measurements/xeon-badb4406-studies/manifest.json">Run manifest</a> <a href="https://github.com/spiraldb/scandal/blob/develop/benchmarks/scan-study.md">Reproduce</a></div>
-<div class="links"><a href="benchmarks.html">All studies</a> <a href="benchmarks.html#integrations">Browse by integration</a> <a href="benchmarks.html#method">Method</a></div>
+<p>Setup + end is the median of per-round totals. Scandal spends more time on Parquet
+registration here. Check which work the two providers defer to planning before attributing the gap.</p><details id="method"><summary>Method and reader settings</summary><p>DataFusion 56 · four workers · warm filesystem · nine rounds with rotating reader order.
+Each session runs the query twice. Timers include SQL planning and batch collection.
+We checked each projected value, qualifying ID and row count, or the exact sum.</p>
+<p>One file per format unless specified. Parquet has 16 row groups of 32,768 rows, dictionary
+encoding, page indexes and no compression codec. DataFusion enables pruning, page indexes,
+filter pushdown and filter reordering. The Vortex baseline uses upstream v1.</p>
+<p>Scandal base badb4406 with benchmark changes · Intel Xeon · four pinned cores.
+Ranges are the observed minimum and maximum.</p></details>
+<div class="links"><a href="measurements/xeon-badb4406-studies/datafusion.csv">DataFusion CSV</a> <a href="measurements/xeon-badb4406-studies/manifest.json">Run manifest</a></div>
+<div class="links"><a href="benchmarks.html">All benchmarks</a> <a href="benchmarks.html#method">Method and limits</a> <a href="https://github.com/spiraldb/scandal/blob/develop/benchmarks/scan-study.md">Reproduce</a></div>
 
 </main>
 <nav class="contents" aria-label="On this page"></nav>

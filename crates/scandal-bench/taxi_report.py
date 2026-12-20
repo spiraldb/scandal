@@ -18,7 +18,8 @@ def check(condition, message):
         raise ValueError(message)
 
 
-def read(path, checks, count):
+def read(path, checks, count, *, setup_us=None):
+    """Optionally collect each engine's one-time setup cost, repeated in every CSV round."""
     times = defaultdict(dict)
     positions = defaultdict(set)
     key = None
@@ -33,6 +34,8 @@ def read(path, checks, count):
             r, p, setup, first, total, trips, tip = map(int, (r, p, setup, first, total, trips, tip))
             check(min(setup, first, trips) >= 0 and first <= total and total > 0, f"invalid measurements at line {reader.line_num}")
             check(e not in times[r], f"duplicate engine {e} in round {r}")
+            if setup_us is not None:
+                check(setup_us.setdefault(e, setup) == setup, f"inconsistent setup for {e}")
             times[r][e] = total
             positions[r].add(p)
             expected = checks.setdefault(w, (trips, tip))

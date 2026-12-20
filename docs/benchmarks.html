@@ -5,8 +5,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="description" content="We’re rebuilding Vortex’s scan engine. These experiments track what happens when we use the same planner across query engines, file layouts and storage systems.">
-<title>Where does a shared scan engine help? · Scandal</title>
+<meta name="description" content="Elapsed time and physical work for Scandal, native Parquet, Vortex v1, Lance and Iceberg.">
+<title>Benchmarks · Scandal</title>
 <link rel="icon" href="explainer/assets/favicon.svg">
 <script src="explainer/appearance.js"></script>
 <link rel="stylesheet" href="explainer/styles.css">
@@ -20,51 +20,194 @@
 <div class="layout study-index">
 <main id="main">
 
-<h1>Where does a shared scan engine help?</h1>
+<h1>Benchmarks</h1>
 
-<p id="overview" class="intro-text">We’re rebuilding Vortex’s scan engine. These experiments track what happens when we use the same planner across query engines, file layouts and storage systems.</p>
-<p class="byline">19 December 2026 · Based on <code>badb4406</code> unless marked · <a href="#method">Method and limits</a></p>
-<nav class="study-tabs" aria-label="Browse studies">
-<a href="#questions">By question</a><a href="#integrations">By integration</a>
-</nav>
-<section id="questions" aria-label="Studies by question"><a class="study-link" href="benchmark-aggregate.html"><strong>Who benefits from SUM pushdown?</strong><span>Pushing SUM into Scandal saved time in DuckDB on Parquet and cost time in DataFusion on the same file.</span><i aria-hidden="true">→</i></a>
-<a class="study-link" href="benchmark-projection.html"><strong>What does a plain scan cost?</strong><span>Scandal’s second narrow Parquet query was quicker. Including setup reversed the result.</span><i aria-hidden="true">→</i></a>
-<a class="study-link" href="benchmark-storage.html"><strong>What changes on S3?</strong><span>With Scandal, DataFusion’s filtered Vortex query went from 439 to 113 ms. DuckDB’s Parquet LIMIT query went from 44 to 51 ms.</span><i aria-hidden="true">→</i></a>
-<a class="study-link" href="benchmark-locality.html"><strong>Does row order matter?</strong><span>Both Parquet readers requested 0.44 MB with adjacent matches and 7.11 MB with the same IDs scattered.</span><i aria-hidden="true">→</i></a>
-<a class="study-link" href="benchmark-budget.html"><strong>What if we cap concurrent reads?</strong><span>A four-request cap mattered much more across 33 files than on one file in a storage simulation.</span><i aria-hidden="true">→</i></a>
-<a class="study-link" href="benchmark-lance.html"><strong>Do more Lance fragments help?</strong><span>For a scattered 0.1% filter, Scandal trailed Lance on one file and finished sooner on eight. Lance led on the wide scan in both layouts.</span><i aria-hidden="true">→</i></a>
-<a class="study-link" href="benchmark-iceberg.html"><strong>When does Iceberg pay for setup?</strong><span>DuckDB finished the first full query sooner, including setup. Scandal had lower warm times for both filtered queries.</span><i aria-hidden="true">→</i></a>
-<a class="study-link" href="benchmark-sql.html"><strong>What does an SQL summary hide?</strong><span>With DuckDB on Parquet, Scandal took longer on 15 of 22 TPC-H queries. The sum of medians was 51 ms lower.</span><i aria-hidden="true">→</i></a></section>
-<section id="integrations" aria-label="Studies by integration"><div><h3>DataFusion</h3><div class="links"><a href="benchmark-aggregate.html#datafusion">Push down a sum</a> <a href="benchmark-projection.html">Read a whole file</a> <a href="benchmark-storage.html#storage-taxi">Read from S3</a> <a href="benchmark-locality.html#work">Filter rows</a> <a href="benchmark-budget.html">Limit remote reads</a> <a href="benchmark-lance.html#layout-1000000">Read Lance</a> <a href="benchmark-iceberg.html#snapshot">Open Iceberg</a> <a href="benchmark-sql.html#sql-df-pq">Run analytics</a> <a href="benchmark-archive.html#scaling-cores">Physical core scaling</a></div>
-</div><div><h3>DuckDB</h3><div class="links"><a href="benchmark-aggregate.html#duckdb">Push down a sum</a> <a href="benchmark-storage.html#storage-taxi">Read from S3</a> <a href="benchmark-iceberg.html#snapshot">Open Iceberg</a> <a href="benchmark-sql.html#sql-duck-pq">Run analytics</a> <a href="benchmark-archive.html#scaling-cores">Physical core scaling</a> <a href="benchmark-archive.html#storage-duck-s3">DuckDB storage on simulated S3</a></div>
-</div><div><h3>Lance</h3><div class="links"><a href="benchmark-lance.html">Read Lance</a> <a href="benchmark-lance.html#layout-125000">Eight fragments</a></div>
-</div><div><h3>Parquet</h3><div class="links"><a href="benchmark-aggregate.html">Push down a sum</a> <a href="benchmark-projection.html#first">Read a whole file</a> <a href="benchmark-storage.html#storage-work">Read from S3</a> <a href="benchmark-locality.html">Filter rows</a> <a href="benchmark-budget.html#parquet">Limit remote reads</a> <a href="benchmark-iceberg.html#deletes">Open Iceberg</a> <a href="benchmark-sql.html#sql">Run analytics</a> <a href="benchmark-archive.html#scaling-cores">Physical core scaling</a></div>
-</div><div><h3>Vortex</h3><div class="links"><a href="benchmark-aggregate.html">Push down a sum</a> <a href="benchmark-projection.html#repeat">Read a whole file</a> <a href="benchmark-storage.html#storage-taxi">Read from S3</a> <a href="benchmark-locality.html#work">Filter rows</a> <a href="benchmark-budget.html#vortex">Limit remote reads</a> <a href="benchmark-sql.html#sql-df-vx">Run analytics</a> <a href="benchmark-archive.html#scaling-cores">Physical core scaling</a></div>
-</div><div><h3>Iceberg</h3><div class="links"><a href="benchmark-iceberg.html">Open Iceberg</a> <a href="benchmark-iceberg.html#deletes">Position deletes</a></div>
-</div></section>
-<h2 id="archive">More experiments</h2>
-<p>Explore the earlier measurements of parallelism, memory, storage, sorted data and concurrent queries.</p>
+<div class="run-info" id="overview">
+<span>Scan studies · Intel Xeon · 19 Dec 2026 · <code>badb4406</code> + local changes</span>
+<a href="#method">Method and limits</a>
+</div>
+<div id="integrations" role="group" aria-label="Filter by integration" hidden>
+<button type="button" data-filter="" aria-pressed="true">All</button><button type="button" data-filter="DataFusion" aria-pressed="false">DataFusion</button><button type="button" data-filter="DuckDB" aria-pressed="false">DuckDB</button><button type="button" data-filter="Parquet" aria-pressed="false">Parquet</button><button type="button" data-filter="Vortex" aria-pressed="false">Vortex</button><button type="button" data-filter="Lance" aria-pressed="false">Lance</button><button type="button" data-filter="Iceberg" aria-pressed="false">Iceberg</button>
+</div>
+<div class="key">
+<div id="guide"><strong>Median time</strong> · Baseline is native Parquet or Vortex v1 · Ratio = Scandal ÷ baseline</div>
+<label hidden><input type="checkbox" id="ranges"> Show min–max</label>
+</div>
+<div id="reference">
+<section class="result" data-match="DataFusion DuckDB Parquet Vortex">
+<header><h2 id="results-aggregate"><a href="benchmark-aggregate.html">Aggregate pushdown</a></h2>
+<a href="benchmark-aggregate.html" class="more" aria-label="Aggregate pushdown details">Details →</a></header>
+<p class="conditions"><code>SUM(payload)</code> · 524,288 integers · warm file · 9 rounds · excludes setup</p>
+<table class="pairs">
+<thead><tr><th scope="col">Engine</th><th scope="col">Format</th>
+<th scope="col">Baseline (ms)</th><th scope="col">Scandal (ms)</th>
+<th scope="col">Ratio</th><th class="axis" scope="col"><span>
+<i>1/2×</i><i>1×</i><i>2×</i></span></th></tr></thead><tbody>
+<tr data-match="DataFusion Parquet"><th scope="row">DataFusion</th><td>Parquet</td><td>2.12 <small>1.93–<wbr>2.25</small></td><td>2.51 <small>2.40–<wbr>2.77</small></td><td>1.19×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:50.00%;width:12.47%"></i></span></td></tr>
+<tr data-match="DataFusion Vortex"><th scope="row">DataFusion</th><td>Vortex</td><td>1.79 <small>1.66–<wbr>1.87</small></td><td>1.64 <small>1.40–<wbr>2.69</small></td><td>0.92×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:43.98%;width:6.02%"></i></span></td></tr>
+<tr data-match="DuckDB Parquet"><th scope="row">DuckDB</th><td>Parquet</td><td>2.32 <small>2.13–<wbr>3.24</small></td><td>2.08 <small>1.98–<wbr>2.25</small></td><td>0.90×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:42.05%;width:7.95%"></i></span></td></tr>
+<tr data-match="DuckDB Vortex"><th scope="row">DuckDB</th><td>Vortex</td><td>1.34 <small>1.28–<wbr>1.89</small></td><td>1.41 <small>1.30–<wbr>1.60</small></td><td>1.05×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:50.00%;width:3.73%"></i></span></td></tr>
+</tbody></table><p class="profile" data-match="DataFusion Parquet"><strong>Profile next</strong> Parquet SUM after planning · 1.84 ms in Scandal vs 1.31 ms when DataFusion sums Scandal’s output.</p>
+</section>
+<section class="result" data-match="DataFusion Parquet Vortex">
+<header><h2 id="results-projection"><a href="benchmark-projection.html">Column projection</a></h2>
+<a href="benchmark-projection.html" class="more" aria-label="Column projection details">Details →</a></header>
+<p class="conditions">DataFusion 56 · 524,288 rows · warm local file · 9 rounds</p>
+<table class="pairs">
+<thead><tr><th scope="col">Projection</th><th scope="col">Session</th>
+<th scope="col">Baseline (ms)</th><th scope="col">Scandal (ms)</th>
+<th scope="col">Ratio</th><th class="axis" scope="col"><span>
+<i>1/2×</i><i>1×</i><i>2×</i></span></th></tr></thead><tbody>
+<tr data-match="DataFusion Parquet"><th scope="row">Parquet · 2 cols</th><td>Setup + first</td><td>4.66 <small>4.27–<wbr>9.89</small></td><td>7.93 <small>7.60–<wbr>10.39</small></td><td>1.70×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:50.00%;width:38.39%"></i></span></td></tr>
+<tr data-match="DataFusion Parquet"><th scope="row">Parquet · 2 cols</th><td>Repeat</td><td>4.05 <small>3.70–<wbr>4.51</small></td><td>3.31 <small>2.98–<wbr>3.59</small></td><td>0.82×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:35.55%;width:14.45%"></i></span></td></tr>
+<tr data-match="DataFusion Parquet"><th scope="row">Parquet · 8 cols</th><td>Setup + first</td><td>17.34 <small>16.22–<wbr>22.07</small></td><td>16.73 <small>15.84–<wbr>18.57</small></td><td>0.96×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:47.41%;width:2.59%"></i></span></td></tr>
+<tr data-match="DataFusion Parquet"><th scope="row">Parquet · 8 cols</th><td>Repeat</td><td>16.52 <small>13.87–<wbr>19.00</small></td><td>12.78 <small>12.04–<wbr>15.39</small></td><td>0.77×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:31.48%;width:18.52%"></i></span></td></tr>
+<tr data-match="DataFusion Vortex"><th scope="row">Vortex · 2 cols</th><td>Setup + first</td><td>6.43 <small>6.07–<wbr>39.72</small></td><td>6.44 <small>6.07–<wbr>7.34</small></td><td>1.00×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:50.00%;width:0.19%"></i></span></td></tr>
+<tr data-match="DataFusion Vortex"><th scope="row">Vortex · 2 cols</th><td>Repeat</td><td>2.28 <small>2.10–<wbr>2.73</small></td><td>2.22 <small>1.92–<wbr>2.76</small></td><td>0.98×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:48.20%;width:1.80%"></i></span></td></tr>
+<tr data-match="DataFusion Vortex"><th scope="row">Vortex · 8 cols</th><td>Setup + first</td><td>10.58 <small>10.26–<wbr>16.65</small></td><td>11.77 <small>10.34–<wbr>13.96</small></td><td>1.11×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:50.00%;width:7.66%"></i></span></td></tr>
+<tr data-match="DataFusion Vortex"><th scope="row">Vortex · 8 cols</th><td>Repeat</td><td>6.51 <small>6.06–<wbr>10.29</small></td><td>6.68 <small>6.34–<wbr>7.12</small></td><td>1.03×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:50.00%;width:1.79%"></i></span></td></tr>
+</tbody></table>
+</section>
+<section class="result" data-match="DataFusion DuckDB Parquet Vortex">
+<header><h2 id="results-storage"><a href="benchmark-storage.html">Amazon S3</a></h2>
+<a href="benchmark-storage.html" class="more" aria-label="Amazon S3 details">Details →</a></header>
+<p class="conditions">NYC taxi · S3 from GCP · 9 warm rounds · excludes setup · cache hits possible</p>
+<table class="pairs">
+<thead><tr><th scope="col">Engine · format</th><th scope="col">Query</th>
+<th scope="col">Baseline (ms)</th><th scope="col">Scandal (ms)</th>
+<th scope="col">Ratio</th><th class="axis" scope="col"><span>
+<i>1/8×</i><i>1×</i><i>8×</i></span></th></tr></thead><tbody>
+<tr data-match="DataFusion Parquet"><th scope="row">DataFusion · Parquet</th><td>Full</td><td>123.24 <small>110.23–<wbr>168.39</small></td><td>122.58 <small>112.70–<wbr>131.40</small></td><td>0.99×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:49.87%;width:0.13%"></i></span></td></tr>
+<tr data-match="DataFusion Parquet"><th scope="row">DataFusion · Parquet</th><td>Filtered</td><td>305.81 <small>274.25–<wbr>351.38</small></td><td>194.26 <small>178.25–<wbr>233.65</small></td><td>0.64×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:39.09%;width:10.91%"></i></span></td></tr>
+<tr data-match="DataFusion Parquet"><th scope="row">DataFusion · Parquet</th><td>LIMIT 1,024</td><td>241.58 <small>99.08–<wbr>266.77</small></td><td>114.40 <small>64.06–<wbr>214.12</small></td><td>0.47×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:32.03%;width:17.97%"></i></span></td></tr>
+<tr data-match="DataFusion Vortex"><th scope="row">DataFusion · Vortex</th><td>Full</td><td>127.19 <small>105.42–<wbr>137.88</small></td><td>110.87 <small>103.01–<wbr>213.68</small></td><td>0.87×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:46.70%;width:3.30%"></i></span></td></tr>
+<tr data-match="DataFusion Vortex"><th scope="row">DataFusion · Vortex</th><td>Filtered</td><td>439.05 <small>376.79–<wbr>490.62</small></td><td>113.30 <small>106.02–<wbr>124.64</small></td><td>0.26×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:17.43%;width:32.57%"></i></span></td></tr>
+<tr data-match="DataFusion Vortex"><th scope="row">DataFusion · Vortex</th><td>LIMIT 1,024</td><td>231.34 <small>164.49–<wbr>325.17</small></td><td>56.15 <small>49.42–<wbr>59.85</small></td><td>0.24×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:15.96%;width:34.04%"></i></span></td></tr>
+<tr data-match="DuckDB Parquet"><th scope="row">DuckDB · Parquet</th><td>Full</td><td>52.95 <small>52.31–<wbr>54.54</small></td><td>50.70 <small>47.94–<wbr>52.09</small></td><td>0.96×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:48.96%;width:1.04%"></i></span></td></tr>
+<tr data-match="DuckDB Parquet"><th scope="row">DuckDB · Parquet</th><td>Filtered</td><td>61.29 <small>59.99–<wbr>63.94</small></td><td>60.13 <small>58.65–<wbr>61.39</small></td><td>0.98×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:49.54%;width:0.46%"></i></span></td></tr>
+<tr data-match="DuckDB Parquet"><th scope="row">DuckDB · Parquet</th><td>LIMIT 1,024</td><td>44.05 <small>43.00–<wbr>45.81</small></td><td>50.88 <small>49.10–<wbr>53.14</small></td><td>1.16×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:50.00%;width:3.47%"></i></span></td></tr>
+<tr data-match="DuckDB Vortex"><th scope="row">DuckDB · Vortex</th><td>Full</td><td>—</td><td>48.56 <small>48.09–<wbr>49.91</small></td><td>—</td><td class="axis"></td></tr>
+<tr data-match="DuckDB Vortex"><th scope="row">DuckDB · Vortex</th><td>Filtered</td><td>—</td><td>61.86 <small>60.71–<wbr>65.36</small></td><td>—</td><td class="axis"></td></tr>
+<tr data-match="DuckDB Vortex"><th scope="row">DuckDB · Vortex</th><td>LIMIT 1,024</td><td>—</td><td>42.28 <small>42.05–<wbr>44.44</small></td><td>—</td><td class="axis"></td></tr>
+</tbody></table><p class="note" data-match="DuckDB Vortex">— No remote DuckDB Vortex v1 baseline.</p>
+</section>
+<section class="result" data-match="DataFusion Parquet Vortex">
+<header><h2 id="results-locality"><a href="benchmark-locality.html">Filter locality</a></h2>
+<a href="benchmark-locality.html" class="more" aria-label="Filter locality details">Details →</a></header>
+<p class="conditions">DataFusion · 8,192 of 524,288 rows · simulated 5 ms · 4 requests at once · repeat</p>
+<table class="pairs">
+<thead><tr><th scope="col">Format</th><th scope="col">Matches</th>
+<th scope="col">Baseline (ms)</th><th scope="col">Scandal (ms)</th>
+<th scope="col">Ratio</th><th class="axis" scope="col"><span>
+<i>1/4×</i><i>1×</i><i>4×</i></span></th></tr></thead><tbody>
+<tr data-match="DataFusion Parquet"><th scope="row">Parquet</th><td>Clustered</td><td>21.01 <small>20.15–<wbr>21.35</small></td><td>8.67 <small>8.45–<wbr>8.79</small></td><td>0.41×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:18.10%;width:31.90%"></i></span></td></tr>
+<tr data-match="DataFusion Parquet"><th scope="row">Parquet</th><td>Scattered</td><td>87.94 <small>83.38–<wbr>90.15</small></td><td>72.40 <small>71.50–<wbr>72.91</small></td><td>0.82×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:42.99%;width:7.01%"></i></span></td></tr>
+<tr data-match="DataFusion Vortex"><th scope="row">Vortex</th><td>Clustered</td><td>21.12 <small>20.68–<wbr>22.53</small></td><td>8.26 <small>7.88–<wbr>8.57</small></td><td>0.39×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:16.13%;width:33.87%"></i></span></td></tr>
+<tr data-match="DataFusion Vortex"><th scope="row">Vortex</th><td>Scattered</td><td>39.05 <small>38.43–<wbr>39.69</small></td><td>26.61 <small>25.60–<wbr>27.55</small></td><td>0.68×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:36.16%;width:13.84%"></i></span></td></tr>
+</tbody></table><p class="note" data-match="DataFusion Parquet">Scattered Parquet · 7.11 MB each · 32 GETs with native Parquet vs 18 with Scandal.</p>
+</section>
+<section class="result" data-match="DataFusion Parquet Vortex">
+<header><h2 id="results-budget"><a href="benchmark-budget.html">Request concurrency</a></h2>
+<a href="benchmark-budget.html" class="more" aria-label="Request concurrency details">Details →</a></header>
+<p class="conditions">DataFusion · scattered matches · simulated 5 ms · 100 MiB/s · second query only</p>
+<table class="pairs">
+<thead><tr><th scope="col">Layout</th><th scope="col">Store limit</th>
+<th scope="col">Baseline (ms)</th><th scope="col">Scandal (ms)</th>
+<th scope="col">Ratio</th><th class="axis" scope="col"><span>
+<i>1/4×</i><i>1×</i><i>4×</i></span></th></tr></thead><tbody>
+<tr data-match="DataFusion Parquet"><th scope="row">Parquet · 1 file</th><td>4 requests</td><td>87.94 <small>83.38–<wbr>90.15</small></td><td>72.40 <small>71.50–<wbr>72.91</small></td><td>0.82×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:42.99%;width:7.01%"></i></span></td></tr>
+<tr data-match="DataFusion Parquet"><th scope="row">Parquet · 1 file</th><td>No cap</td><td>86.13 <small>83.34–<wbr>90.04</small></td><td>72.04 <small>71.71–<wbr>73.12</small></td><td>0.84×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:43.56%;width:6.44%"></i></span></td></tr>
+<tr data-match="DataFusion Parquet"><th scope="row">Parquet · 33 files</th><td>4 requests</td><td>205.14 <small>204.09–<wbr>209.90</small></td><td>94.98 <small>93.84–<wbr>98.30</small></td><td>0.46×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:22.23%;width:27.77%"></i></span></td></tr>
+<tr data-match="DataFusion Parquet"><th scope="row">Parquet · 33 files</th><td>No cap</td><td>155.48 <small>151.48–<wbr>157.71</small></td><td>77.51 <small>76.95–<wbr>78.05</small></td><td>0.50×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:24.89%;width:25.11%"></i></span></td></tr>
+<tr data-match="DataFusion Vortex"><th scope="row">Vortex · 1 file</th><td>4 requests</td><td>39.05 <small>38.43–<wbr>39.69</small></td><td>26.61 <small>25.60–<wbr>27.55</small></td><td>0.68×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:36.16%;width:13.84%"></i></span></td></tr>
+<tr data-match="DataFusion Vortex"><th scope="row">Vortex · 1 file</th><td>No cap</td><td>38.72 <small>37.77–<wbr>39.26</small></td><td>26.49 <small>25.59–<wbr>26.88</small></td><td>0.68×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:36.31%;width:13.69%"></i></span></td></tr>
+</tbody></table><p class="profile" data-match="DataFusion Parquet"><strong>Profile next</strong> Setup for 33 files at the four-request cap took 91.7 ms with Scandal and 13.3 ms with native Parquet.</p>
+</section>
+<section class="result" data-match="Lance">
+<header><h2 id="results-lance"><a href="benchmark-lance.html">Lance</a></h2>
+<a href="benchmark-lance.html" class="more" aria-label="Lance details">Details →</a></header>
+<p class="conditions">Lance v2.2 · 1M rows · 1 or 8 fragments · 5 warm rounds · excludes dataset open</p>
+<div class="study-scroll" tabindex="0" role="region" aria-label="Median ms · Lance dataset scanner and Scandal table reader">
+<table><caption>Median ms · Lance dataset scanner and Scandal table reader</caption><thead><tr>
+<th scope="col">Projection or filter</th>
+<th scope="col">Lance · 1</th>
+<th scope="col">Scandal · 1</th>
+<th scope="col">Lance · 8</th>
+<th scope="col">Scandal · 8</th>
+</tr></thead><tbody>
+<tr><th scope="row">Narrow</th><td>7.59 <small>5.39–<wbr>7.86</small></td><td>5.04 <small>3.99–<wbr>5.88</small></td><td>5.04 <small>4.83–<wbr>5.30</small></td><td>4.98 <small>4.47–<wbr>5.69</small></td></tr>
+<tr><th scope="row">Mixed</th><td>23.65 <small>23.44–<wbr>25.53</small></td><td>31.97 <small>27.80–<wbr>40.74</small></td><td>25.63 <small>24.56–<wbr>29.93</small></td><td>34.24 <small>29.16–<wbr>45.09</small></td></tr>
+<tr><th scope="row">Wide</th><td>46.63 <small>43.89–<wbr>51.38</small></td><td>57.79 <small>49.97–<wbr>66.54</small></td><td>53.76 <small>51.20–<wbr>55.52</small></td><td>62.60 <small>57.62–<wbr>68.66</small></td></tr>
+<tr><th scope="row">Sparse take</th><td>19.70 <small>19.62–<wbr>20.66</small></td><td>16.78 <small>16.67–<wbr>17.72</small></td><td>20.06 <small>19.37–<wbr>20.62</small></td><td>19.36 <small>18.10–<wbr>19.81</small></td></tr>
+<tr><th scope="row">Clustered 1%</th><td>35.05 <small>34.86–<wbr>38.47</small></td><td>9.18 <small>8.25–<wbr>10.08</small></td><td>34.97 <small>33.67–<wbr>35.44</small></td><td>4.24 <small>4.00–<wbr>5.24</small></td></tr>
+<tr><th scope="row">Scattered 0.1%</th><td>51.70 <small>49.14–<wbr>53.34</small></td><td>66.86 <small>64.17–<wbr>70.42</small></td><td>48.85 <small>46.06–<wbr>54.23</small></td><td>27.04 <small>24.65–<wbr>29.86</small></td></tr>
+<tr><th scope="row">Scattered 50%</th><td>61.95 <small>60.75–<wbr>64.27</small></td><td>34.74 <small>33.16–<wbr>47.66</small></td><td>62.60 <small>60.91–<wbr>63.13</small></td><td>38.75 <small>26.84–<wbr>42.49</small></td></tr>
+<tr><th scope="row">Filtered LIMIT</th><td>22.72 <small>21.09–<wbr>23.31</small></td><td>8.13 <small>7.96–<wbr>8.19</small></td><td>15.06 <small>13.90–<wbr>20.26</small></td><td>6.27 <small>5.90–<wbr>6.74</small></td></tr>
+</tbody></table></div>
+<p class="profile"><strong>Profile next</strong> Compare decoding and Arrow conversion on wide scans with one and eight fragments.</p>
+</section>
+<section class="result" data-match="Iceberg DuckDB DataFusion Parquet">
+<header><h2 id="results-iceberg"><a href="benchmark-iceberg.html">Iceberg</a></h2>
+<a href="benchmark-iceberg.html" class="more" aria-label="Iceberg details">Details →</a></header>
+<p class="conditions">Whole stacks · Iceberg v3 · 33.6M rows · 16 Parquet files · warm local storage</p>
+<div class="study-scroll" tabindex="0" role="region" aria-label="Elapsed ms · first full query includes registration · warm medians over 9 repeats">
+<table><caption>Elapsed ms · first full query includes registration · warm medians over 9 repeats</caption><thead><tr>
+<th scope="col">Phase</th>
+<th scope="col">Iceberg + DF 54</th>
+<th scope="col">DuckDB</th>
+<th scope="col">Scandal + DF 56</th>
+</tr></thead><tbody>
+<tr><th scope="row">Open + full</th><td>362.11</td><td>105.46</td><td>137.14</td></tr>
+<tr><th scope="row">Full warm</th><td>361.81 <small>352.11–<wbr>379.77</small></td><td>86.04 <small>81.01–<wbr>96.57</small></td><td>88.27 <small>80.04–<wbr>96.46</small></td></tr>
+<tr><th scope="row">Range warm</th><td>31.79 <small>27.19–<wbr>33.54</small></td><td>27.77 <small>25.34–<wbr>29.12</small></td><td>23.53 <small>23.27–<wbr>24.80</small></td></tr>
+<tr><th scope="row">Sparse warm</th><td>495.71 <small>489.93–<wbr>514.73</small></td><td>95.84 <small>90.55–<wbr>101.09</small></td><td>86.93 <small>75.70–<wbr>94.38</small></td></tr>
+</tbody></table></div>
+
+</section>
+<section class="result" data-match="DataFusion DuckDB Parquet Vortex">
+<header><h2 id="results-sql"><a href="benchmark-sql.html">SQL suites</a></h2>
+<a href="benchmark-sql.html" class="more" aria-label="SQL suites details">Details →</a></header>
+<p class="conditions">Sum of query medians · slower with Scandal / total · ClickBench 43 checks row counts only</p>
+<table class="pairs">
+<thead><tr><th scope="col">Engine · format</th><th scope="col">Suite · slower</th>
+<th scope="col">Baseline (ms)</th><th scope="col">Scandal (ms)</th>
+<th scope="col">Ratio</th><th class="axis" scope="col"><span>
+<i>1/2×</i><i>1×</i><i>2×</i></span></th></tr></thead><tbody>
+<tr data-match="DataFusion Parquet"><th scope="row"><a href="benchmark-sql.html#sql-df-pq">DataFusion · Parquet</a></th><td>TPC-H · 4/22</td><td>2,045.06</td><td>1,699.43</td><td>0.83×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:36.65%;width:13.35%"></i></span></td></tr>
+<tr data-match="DataFusion Vortex"><th scope="row"><a href="benchmark-sql.html#sql-df-vx">DataFusion · Vortex</a></th><td>TPC-H · 11/22</td><td>1,316.70</td><td>1,013.06</td><td>0.77×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:31.09%;width:18.91%"></i></span></td></tr>
+<tr data-match="DuckDB Parquet"><th scope="row"><a href="benchmark-sql.html#sql-duck-pq">DuckDB · Parquet</a></th><td>TPC-H · 15/22</td><td>1,511.77</td><td>1,460.58</td><td>0.97×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:47.52%;width:2.48%"></i></span></td></tr>
+<tr data-match="DuckDB Vortex"><th scope="row"><a href="benchmark-sql.html#sql-duck-vx">DuckDB · Vortex</a></th><td>TPC-H · 3/22</td><td>949.62</td><td>801.82</td><td>0.84×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:37.80%;width:12.20%"></i></span></td></tr>
+<tr data-match="DataFusion Parquet"><th scope="row"><a href="benchmark-sql.html#clickbench-df-pq">DataFusion · Parquet</a></th><td>ClickBench · 10/43</td><td>56,828.50</td><td>53,971.25</td><td>0.95×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:46.28%;width:3.72%"></i></span></td></tr>
+<tr data-match="DataFusion Vortex"><th scope="row"><a href="benchmark-sql.html#clickbench-df-vx">DataFusion · Vortex</a></th><td>ClickBench · 17/43</td><td>48,236.67</td><td>45,643.75</td><td>0.95×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:46.01%;width:3.99%"></i></span></td></tr>
+<tr data-match="DuckDB Parquet"><th scope="row"><a href="benchmark-sql.html#clickbench-duck-pq">DuckDB · Parquet</a></th><td>ClickBench · 16/43</td><td>48,624.83</td><td>49,145.28</td><td>1.01×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:50.00%;width:0.77%"></i></span></td></tr>
+<tr data-match="DuckDB Vortex"><th scope="row"><a href="benchmark-sql.html#clickbench-duck-vx">DuckDB · Vortex</a></th><td>ClickBench · 25/43</td><td>36,666.16</td><td>35,714.06</td><td>0.97×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:48.10%;width:1.90%"></i></span></td></tr>
+<tr data-match="DataFusion Parquet"><th scope="row"><a href="benchmark-sql.html#synthetic-df-pq">DataFusion · Parquet</a></th><td>Synthetic · 3/9</td><td>1,031.01</td><td>970.76</td><td>0.94×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:45.66%;width:4.34%"></i></span></td></tr>
+<tr data-match="DataFusion Vortex"><th scope="row"><a href="benchmark-sql.html#synthetic-df-vx">DataFusion · Vortex</a></th><td>Synthetic · 2/9</td><td>926.52</td><td>765.49</td><td>0.83×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:36.23%;width:13.77%"></i></span></td></tr>
+<tr data-match="DuckDB Parquet"><th scope="row"><a href="benchmark-sql.html#synthetic-duck-pq">DuckDB · Parquet</a></th><td>Synthetic · 3/9</td><td>792.32</td><td>779.81</td><td>0.98×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:48.85%;width:1.15%"></i></span></td></tr>
+<tr data-match="DuckDB Vortex"><th scope="row"><a href="benchmark-sql.html#synthetic-duck-vx">DuckDB · Vortex</a></th><td>Synthetic · 5/9</td><td>653.48</td><td>623.04</td><td>0.95×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:46.56%;width:3.44%"></i></span></td></tr>
+</tbody></table>
+</section>
+</div>
+<div class="supplement">
+<details id="method"><summary>Method and limits</summary><p>We compare readers within a host and format. Parquet uses the host’s built-in reader.
+Vortex uses upstream v1. The native DataFusion Parquet runs enable pruning, page indexes and filter
+pushdown. We keep Scandal pushdown enabled where supported. Disabled runs are diagnostic controls.</p>
+<p>Read across a row. Ratios divide Scandal time by baseline time. Bars use a log scale centered on
+equal time. Check the endpoints on each table. Ranges show observed minima and maxima.
+Small differences can reflect noise, run order and warm caches.</p>
+<p>These are comparisons across readers on one machine. A gap suggests work to profile.
+Establishing a regression takes a matched run on an earlier revision.</p>
+<p>We ran the new harnesses against
+<a href="https://github.com/spiraldb/scandal/commit/badb4406c28fcba707070bc025fff0a5dc128186">badb4406</a>
+with local benchmark and site changes. Some builds and measurements overlapped on separate cores.
+The archive uses earlier builds. ClickBench’s 43-query run checks row counts only.
+<a href="https://github.com/spiraldb/scandal/blob/develop/docs/QUALIFICATION.md">Why value checks matter</a></p><div class="links"><a href="https://github.com/spiraldb/scandal/blob/develop/benchmarks/scan-study.md">Reproduce the runs</a> <a href="measurements/xeon-badb4406-studies/manifest.json">Run manifest</a></div>
+</details>
+
+<h2 id="archive">Earlier experiments</h2>
 <div class="links"><a href="benchmark-archive.html#scaling">Scaling and memory</a> <a href="benchmark-archive.html#primitives">Probes and compaction</a> <a href="benchmark-archive.html#runtime">Shared execution</a> <a href="benchmark-archive.html">Research archive</a></div>
 
-<h2 id="method">How to read these results</h2>
-<p>The builds listed above identify the Scandal code we measured.
-<a href="https://github.com/spiraldb/scandal/commit/badb4406c28fcba707070bc025fff0a5dc128186">badb4406</a>
-was the tip of develop on 19 December 2026 when we ran the new experiments.
-The worktree included new benchmark code and website edits. Each study labels older comparisons.
-The archive preserves earlier runs.</p>
-<p>Where the host can push work into Scandal, we keep that path in the comparison
-even when it costs time. We use runs with pushdown disabled to locate work to optimize.</p>
-<p>Scandal is experimental. We compare readers within the same host and format where possible.
-The Iceberg study compares whole software stacks. Each study identifies its own build and baseline.</p>
-<p>Elapsed times are medians unless marked otherwise. Ranges show the smallest and largest
-observations where samples are available. Small differences can come from run order, caching or
-other work on the machine. Builds and other tests overlapped parts of these runs.
-Some experiments preserved only summary values.</p>
-<p>We state what each experiment checked. Matching row counts can hide wrong answers.
-An earlier DuckDB run returned seven groups as expected but put 989 customers in the first group
-instead of 888. We discarded the run and fixed how we passed filters to DuckDB.</p>
-<div class="links"><a href="https://github.com/spiraldb/scandal/blob/develop/docs/QUALIFICATION.md">What went wrong</a> <a href="https://github.com/spiraldb/scandal/blob/develop/benchmarks/scan-study.md">Reproduce the studies</a> <a href="explainer/evidence.html">Measuring a scan engine</a></div>
-
+</div>
 
 </main>
 <nav class="contents" aria-label="On this page"></nav>

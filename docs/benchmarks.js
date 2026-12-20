@@ -60,7 +60,7 @@
 
   function legend(baseline) {
     return `<div class="legend"><span class="base">${baseline}</span><span class="scan">Scandal</span>
-      <span>Elapsed time (ms) · Lower is better</span></div>`;
+      <span>Median elapsed time (ms) · Lower is faster</span></div>`;
   }
 
   // A pair of bars shares a zero origin. Each panel uses one scale across all its rows.
@@ -78,13 +78,11 @@
 
   comparison("taxi", ({ host, format }, baseline) => {
     const data = taxi[host + "-" + format];
-    const [base, scan] = data.s3[2];
-    const insight = base === null
-      ? "The remote DuckDB run has no Vortex v1 baseline. Only the local comparison is paired."
-      : `For the first 1,024 matches on S3, Scandal took <strong>${ms(scan)} ms</strong> against ${ms(base)} ms for ${baseline}, <strong>${Math.abs(100 * (scan / base - 1)).toFixed(0)}% ${scan < base ? "less" : "more"} time</strong>.`;
+    const note = data.s3.some(([base]) => base === null)
+      ? "<p>— No remote DuckDB Vortex v1 baseline.</p>" : "";
     return `${legend(baseline)}<div class="panels">
       ${panel("Local files", patterns, data.local, baseline)}
       ${panel("Amazon S3", patterns, data.s3, baseline)}
-      </div><p aria-live="polite">${insight}</p>`;
+      </div>${note}`;
   });
 })();

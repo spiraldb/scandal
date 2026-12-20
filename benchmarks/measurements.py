@@ -139,25 +139,30 @@ def summary(local):
 
 
 def taxi(source, rounds):
-    samples, checks, links = {}, {}, {}
+    samples, checks, links, first = {}, {}, {}, {}
     for path in sorted(source.glob("taxi-*.csv")):
-        key, runs = taxi_report.read(path, checks, rounds)
+        setup_us = {}
+        key, runs = taxi_report.read(path, checks, rounds, setup_us=setup_us)
         require(key not in samples, f"duplicate taxi file {key}")
         samples[key] = {engine: [v / 1000 for v in values[1:]] for engine, values in runs.items()}
+        first[key] = {engine: (setup_us[engine] + values[0]) / 1000 for engine, values in runs.items()}
         links["/".join(key)] = path.name
     matched(samples, product(("local", "s3"), WORKLOADS, ("DF", "DuckDB")), "taxi groups")
-    pairs, trials = {}, {}
+    pairs, trials, startup = {}, {}, {}
     for host, readers in (("df", taxi_report.DF), ("duck", taxi_report.DUCK)):
         for i, fmt in enumerate(FORMATS):
             native, scan = readers[i*2:i*2+2]
-            data, groups = {}, {}
+            data, groups, opened = {}, {}, {}
             for store in ("local", "s3"):
-                rows = [samples[store, q, "DF" if host == "df" else "DuckDB"] for q in WORKLOADS]
+                keys = [(store, q, "DF" if host == "df" else "DuckDB") for q in WORKLOADS]
+                rows = [samples[k] for k in keys]
+                opened[store] = [[first[k].get(native), first[k][scan]] for k in keys]
                 groups[store] = [[row.get(native), row[scan]] for row in rows]
                 data[store] = [[median(a) if a else None, median(b)] for a, b in groups[store]]
             pairs[f"{host}-{fmt}"] = data
             trials[f"{host}-{fmt}"] = groups
-    return {"pairs": pairs, "samples": trials, "files": links, "checks": checks}
+            startup[f"{host}-{fmt}"] = opened
+    return {"pairs": pairs, "samples": trials, "startup": startup, "files": links, "checks": checks}
 
 
 def pinned_cores(path):
