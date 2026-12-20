@@ -1,8 +1,8 @@
 {
-  "sql": "xeon-20261219-7215627b",
-  "taxi": "xeon-20261219-7215627b",
+  "sql": "xeon-badb4406-sql",
+  "taxi": "xeon-badb4406-s3",
   "scaling": "xeon-20261219-7215627b",
-  "storage": "xeon-20261219-7215627b",
+  "storage": "xeon-badb4406-io",
   "probes": "xeon-20261219-7215627b",
   "merge": "xeon-20261219-7215627b"
 }

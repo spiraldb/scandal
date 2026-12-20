@@ -74,7 +74,7 @@
     inspect.replaceChildren(...cores.map(n => new Option(n + (n === 1 ? " core" : " cores"), n)));
     inspect.value = cores.includes(selected) ? selected : cores.at(-1);
     lines = [
-      { id: "scan", name: "ScanDAL", times: panel.scandal },
+      { id: "scan", name: "Scandal", times: panel.scandal },
       { id: "native", name: format.value === "pq" ? "Native Parquet" : "Vortex v1", times: panel.native },
     ].map(line => ({ ...line, gains: line.times.map(ms => line.times[0] / ms) }));
     body.innerHTML = lines.map(line => `<tr class="core-${line.id}">

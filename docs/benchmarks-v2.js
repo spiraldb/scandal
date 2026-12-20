@@ -1,13 +1,10 @@
-// ScanDAL Benchmarks v2 — Scoreboard + 5-Pillar Progressive Disclosure Taxonomy.
-// Powered 100% by window.scanBenchmarksV2 (docs/benchmarks-data.js), zero dependencies.
+// Earlier storage, scaling and scan experiments.
 (() => {
   "use strict";
 
   const V2 = window.scanBenchmarksV2;
   if (!V2) return;
 
-  const BAND = typeof V2.meta.parity_band === "number" ? V2.meta.parity_band : 0.03;
-  const BAND_PCT = Math.round(BAND * 100);
   const SVG_NS = "http://www.w3.org/2000/svg";
 
   // ---------- Helpers ----------
@@ -56,7 +53,7 @@
   const fmtSpeed = (base, scan) => {
     if (!base || !scan || base <= 0 || scan <= 0) return "—";
     const gain = base / scan;
-    if (Math.abs(1 - scan / base) <= BAND) return "Parity";
+    if (base === scan) return "Equal";
     return gain >= 1
       ? `${gain.toFixed(gain >= 10 ? 1 : 2)}× faster`
       : `${(1 / gain).toFixed(2)}× slower`;
@@ -68,8 +65,8 @@
   };
   const classify = ratio => {
     if (ratio == null || !Number.isFinite(ratio)) return "parity";
-    if (ratio < 1 - BAND) return "win";
-    if (ratio > 1 + BAND) return "loss";
+    if (ratio < 1) return "win";
+    if (ratio > 1) return "loss";
     return "parity";
   };
   const geomean = ratios => {
@@ -77,28 +74,11 @@
     if (!valid.length) return null;
     return Math.exp(valid.reduce((acc, r) => acc + Math.log(r), 0) / valid.length);
   };
-  const countWPL = ratios => {
-    let wins = 0, parity = 0, losses = 0;
-    for (const r of ratios) {
-      const c = classify(r);
-      if (c === "win") wins++;
-      else if (c === "loss") losses++;
-      else parity++;
-    }
-    return { wins, parity, losses, n: ratios.length };
-  };
   const datasetMap = new Map(V2.datasets.map(d => [d.id, d]));
   const getDataset = id => datasetMap.get(id) || null;
 
   const HOST_LABELS = { df: "DataFusion 56", duck: "DuckDB 2.0" };
   const FMT_LABELS = { pq: "Parquet", vx: "Vortex" };
-  const COL_KEYS = [
-    ["df", "pq", "DataFusion", "Parquet"],
-    ["df", "vx", "DataFusion", "Vortex"],
-    ["duck", "pq", "DuckDB", "Parquet"],
-    ["duck", "vx", "DuckDB", "Vortex"],
-  ];
-
   const SERIES_COLORS = {
     accent: "var(--sp-chart-1)",
     accentPair: "var(--sp-chart-1-pair)",
@@ -158,7 +138,6 @@
 
   /**
    * Primitive 1: Diverging horizontal log-ratio bar centered at 1.000x
-   * with explicit ±parity_band shading.
    */
   function renderDivergingRatio(ratio, maxLog = Math.log(4)) {
     if (ratio == null || !Number.isFinite(ratio) || ratio <= 0) {
@@ -167,7 +146,6 @@
     const cls = classify(ratio);
     const logVal = Math.log(ratio);
     const mag = Math.min(1, Math.abs(logVal) / maxLog) * 50;
-    const bandHalf = Math.min(12, (Math.log(1 + BAND) / maxLog) * 50);
     const barStyle = cls === "win"
       ? `right:50%;width:${Math.max(1.5, mag).toFixed(1)}%`
       : cls === "loss"
@@ -175,7 +153,6 @@
         : `left:${(50 - Math.max(1.2, mag)).toFixed(1)}%;width:${Math.max(2.4, mag * 2).toFixed(1)}%`;
     return `<span class="v2-div-wrap">` +
       `<span class="v2-div" aria-hidden="true">` +
-        `<span class="v2-div-band" style="left:${(50 - bandHalf).toFixed(1)}%;width:${(bandHalf * 2).toFixed(1)}%"></span>` +
         `<span class="v2-div-fill is-${cls}" style="${barStyle}"></span>` +
       `</span>` +
       `<span class="v2-ratio-num is-${cls}">${ratio.toFixed(3)}×</span>` +
@@ -401,512 +378,6 @@
   }
 
   // =========================================================================
-  // Query Metadata & Pattern Grouping (ALL 22 H-Q* + ALL 43 CB-Q* + 3 Taxi)
-  // =========================================================================
-  const PATTERN_GROUPS = [
-    ["meta", "Metadata & Aggregate Pushdown"],
-    ["topk", "Ordered Top-K & Early Exit"],
-    ["selective", "Selective Filter & Late Materialization"],
-    ["full", "Full & Compute-Heavy Scans"],
-    ["joins", "Joins & High-Cardinality Group-By"],
-  ];
-
-  const QUERY_META = {
-    // --- TPC-H SF1 (22 queries) ---
-    "H-Q1": ["full", "Pricing summary", "Full scan of lineitem (6M rows) with date filter and low-cardinality grouped aggregates.", "explainer/execution.html"],
-    "H-Q2": ["joins", "Minimum cost supplier", "Five-table join with correlated minimum-cost subquery over part, supplier, and partsupp."],
-    "H-Q3": ["joins", "Shipping priority", "Three-table join (customer, orders, lineitem) with date predicates and Top-10 revenue sort."],
-    "H-Q4": ["joins", "Order priority check", "Semi-join of orders against lineitem with date range filter and grouped count."],
-    "H-Q5": ["joins", "Local supplier volume", "Six-table star/chain join filtered by region and order date."],
-    "H-Q6": ["meta", "Forecasting revenue", "Selective multi-column filter and scalar SUM on lineitem; exercises zone pruning and late materialization.", "explainer/plan.html#fig-zone-strip"],
-    "H-Q7": ["joins", "Volume shipping", "Six-table join with bilateral nation filter and grouped yearly revenue."],
-    "H-Q8": ["joins", "National market share", "Eight-table join filtered on part type, region, and order year."],
-    "H-Q9": ["full", "Product type profit", "Six-table join with substring LIKE filter on p_name and grouped profit aggregation."],
-    "H-Q10": ["joins", "Returned item reporting", "Four-table join with selective return flag filter and customer Top-20 revenue.", "explainer/materialization.html"],
-    "H-Q11": ["joins", "Important stock", "Filtered partsupp/supplier/nation join with HAVING threshold subquery."],
-    "H-Q12": ["joins", "Shipping modes", "Two-table join (orders, lineitem) with ship-mode IN list and receipt-date comparison."],
-    "H-Q13": ["joins", "Customer distribution", "Left outer join of customer to orders (with NOT LIKE comment filter) plus two-stage aggregation.", "explainer/execution.html"],
-    "H-Q14": ["selective", "Promotion effect", "Two-table join (lineitem, part) with narrow 1-month date range and conditional SUM."],
-    "H-Q15": ["selective", "Top supplier", "Filtered lineitem revenue grouped by supplier with scalar max-revenue filter."],
-    "H-Q16": ["joins", "Parts/supplier relationship", "Anti-join and COUNT(DISTINCT) with string prefix/exclusion filters on part and supplier."],
-    "H-Q17": ["joins", "Small-quantity revenue", "Correlated average-quantity threshold over lineitem joined to filtered part."],
-    "H-Q18": ["full", "Large volume customer", "High-cardinality lineitem GROUP BY HAVING pushed into three-table Top-100 join."],
-    "H-Q19": ["selective", "Discounted revenue", "Disjunctive OR predicates across lineitem and part testing late materialization and compressed evaluation."],
-    "H-Q20": ["joins", "Potential part promotion", "Nested semi-joins combining filtered part, partsupp, and lineitem."],
-    "H-Q21": ["joins", "Waiting suppliers", "Self semi-join and anti-join on lineitem joined with orders, supplier, and nation."],
-    "H-Q22": ["joins", "Global sales opportunity", "Substring prefix filter and NOT EXISTS anti-join on customer and orders."],
-
-    // --- Real ClickBench (43 queries: CB-Q0..CB-Q42) ---
-    "CB-Q0": ["meta", "Metadata COUNT(*)", "Unfiltered row count over 99.997M hits answered from resident footer/zone metadata.", "explainer/evidence.html"],
-    "CB-Q1": ["meta", "Filtered COUNT(*)", "Count where AdvEngineID != 0 across 100 files, testing zone pruning and predicate pushdown."],
-    "CB-Q2": ["meta", "SUM/COUNT/AVG", "Multi-measure scalar aggregate over AdvEngineID and ResolutionWidth with parallel reduction.", "explainer/evidence.html#measured-overlap"],
-    "CB-Q3": ["meta", "AVG(UserID)", "Unfiltered 64-bit integer average across all 99.997M rows."],
-    "CB-Q4": ["meta", "COUNT(DISTINCT UserID)", "Global distinct user count stressing dictionary and hash-set throughput."],
-    "CB-Q5": ["meta", "COUNT(DISTINCT SearchPhrase)", "Global distinct search phrase count over wide string column."],
-    "CB-Q6": ["meta", "MIN/MAX EventDate", "Unfiltered date extrema answered from zone/column statistics when available."],
-    "CB-Q7": ["meta", "AdvEngineID frequency", "Filtered group-by on AdvEngineID with frequency ordering."],
-    "CB-Q8": ["joins", "Users by RegionID", "COUNT(DISTINCT UserID) grouped by RegionID, ordered Top-10."],
-    "CB-Q9": ["joins", "RegionID engagement stats", "RegionID group-by combining MIN/MAX/AVG/COUNT(DISTINCT) across five columns."],
-    "CB-Q10": ["joins", "MobilePhoneModel users", "Filtered distinct UserID by phone model with Top-10 limit."],
-    "CB-Q11": ["joins", "PhoneModel × Phone", "Two-column device grouping with distinct user count and Top-10 ordering."],
-    "CB-Q12": ["joins", "Top search phrases", "Filtered COUNT(*) grouped by SearchPhrase ordered descending."],
-    "CB-Q13": ["joins", "SearchPhrase distinct users", "Filtered COUNT(DISTINCT UserID) grouped by SearchPhrase."],
-    "CB-Q14": ["joins", "SearchEngineID × Phrase", "Composite engine and phrase grouping across nonempty searches."],
-    "CB-Q15": ["joins", "Top UserIDs", "High-cardinality GROUP BY UserID with Top-10 count ordering."],
-    "CB-Q16": ["joins", "UserID × SearchPhrase", "Very high-cardinality composite group-by stressing hash table spilling and batching."],
-    "CB-Q17": ["joins", "UserID × Phrase (no order)", "High-cardinality composite group-by returning 10 rows without global sort."],
-    "CB-Q18": ["joins", "UserID × Minute × Phrase", "Three-column extreme-cardinality group-by across 100 shards."],
-    "CB-Q19": ["selective", "Point lookup UserID/Time", "Exact integer filter returning matching UserID and EventTime rows.", "explainer/materialization.html"],
-    "CB-Q20": ["selective", "Exact URL substring COUNT", "Count matching '%google%' across the wide URL string column."],
-    "CB-Q21": ["selective", "URL LIKE + Phrase group", "Substring match on URL and nonempty SearchPhrase with MIN(URL) aggregation."],
-    "CB-Q22": ["selective", "URL LIKE + exclusions", "Selective URL match with exclusion predicates and grouped phrase summary."],
-    "CB-Q23": ["selective", "URL LIKE + ordered Top-10", "Selective URL substring filter ordered by EventTime with Top-10 projection."],
-    "CB-Q24": ["topk", "Ordered Top-10 phrase", "Nonempty SearchPhrase ordered by EventTime LIMIT 10; exercises zone ordering and early exit.", "explainer/patterns.html#topk"],
-    "CB-Q25": ["topk", "Ordered Top-10 WatchID", "Nonempty SearchPhrase ordered by WatchID LIMIT 10."],
-    "CB-Q26": ["topk", "Ordered Top-10 Time+ID", "Nonempty SearchPhrase ordered by EventTime, WatchID LIMIT 10."],
-    "CB-Q27": ["full", "AVG(length(URL)) by CounterID", "Full scan computing string lengths per CounterID with HAVING threshold."],
-    "CB-Q28": ["full", "URL domain extraction", "Regexp domain extraction and grouping across all 99.997M URLs."],
-    "CB-Q29": ["full", "Wide multi-column SUM", "Dense summation across 90+ numeric ResolutionWidth/ClientIP offset columns."],
-    "CB-Q30": ["full", "SearchEngine × ClientIP", "Filtered composite group-by with AVG/COUNT over integer columns."],
-    "CB-Q31": ["full", "Phrase × WatchID agg", "Wide grouped scan computing AVG/COUNT over WatchID and ClientIP."],
-    "CB-Q32": ["full", "WatchID × ClientIP (full)", "Unfiltered high-cardinality numeric group-by across 100 files."],
-    "CB-Q33": ["full", "Top URLs", "High-cardinality GROUP BY URL returning top 10 most frequent pages."],
-    "CB-Q34": ["full", "URL group with constant", "High-cardinality URL group-by with projection constant and Top-10 sort."],
-    "CB-Q35": ["full", "ClientIP + deltas", "Arithmetic deltas over ClientIP grouped for Top-10 traffic sources."],
-    "CB-Q36": ["selective", "CounterID + date + URLs", "Narrow CounterID/date window aggregating top URLs with late materialization."],
-    "CB-Q37": ["selective", "CounterID + date + Referer", "Selective window over CounterID and date grouping Referer."],
-    "CB-Q38": ["selective", "CounterID + date + Title", "Selective window extracting Top-10 page titles."],
-    "CB-Q39": ["selective", "CounterID + URL + IsRefresh", "Multi-predicate window aggregating page views and distinct users."],
-    "CB-Q40": ["selective", "Selective time slice + IP", "Narrow date and CounterID slice computing traffic histogram by ClientIP."],
-    "CB-Q41": ["selective", "Selective slice + Window", "Filtered date/CounterID slice grouping WindowClientWidth and height."],
-    "CB-Q42": ["selective", "Selective minute bucket", "One-day CounterID slice grouped by truncated minute timestamp."],
-
-    // --- Taxi local ---
-    "dense": ["full", "Full scan", "Full count and tip sum over all 3.34M November 2023 trips."],
-    "selective": ["selective", "Filtered scan", "Multi-column predicate on trip_distance, fare_amount, and tip_amount.", "explainer/materialization.html"],
-    "limit": ["topk", "LIMIT 1,024", "Early-exit scan stopping as soon as 1,024 matching $2 tips are found."],
-  };
-
-  // =========================================================================
-  // Cross-section Navigation Controller (wired by Scoreboard Matrix)
-  // =========================================================================
-  const controllers = {};
-
-  function jumpToMatrixCell(row, colKey) {
-    const [host, format] = colKey.split("-");
-    const behavior = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
-    if (row.target_section === "sql") {
-      if (controllers.sql) controllers.sql({ host, format, suite: row.target_suite });
-      document.getElementById("sql")?.scrollIntoView({ behavior });
-    } else if (row.target_suite === "layout_rg") {
-      if (controllers.rg) controllers.rg({ host, format });
-      document.getElementById("scaling-rg")?.scrollIntoView({ behavior });
-    } else if (row.target_suite === "pinned_cores") {
-      if (controllers.cores) controllers.cores({ host, format, query: "SF10", coreIdx: V2.scaling.pinned_cores.cores.length - 1 });
-      document.getElementById("scaling-cores")?.scrollIntoView({ behavior });
-    } else if (row.target_suite === "hippodrome") {
-      if (controllers.hippodrome) controllers.hippodrome({ store: "s3_30ms", format });
-      document.getElementById("primitives-hippodrome")?.scrollIntoView({ behavior });
-    } else {
-      document.getElementById(row.target_section)?.scrollIntoView({ behavior });
-    }
-  }
-
-  // =========================================================================
-  // Meta Strip + Section 0: Scoreboard & Taxonomy
-  // =========================================================================
-  function renderOverview() {
-    const metaStrip = document.querySelector("[data-v2-meta-strip]");
-    if (metaStrip) {
-      metaStrip.innerHTML = [
-        `<span>${esc(V2.meta.hardware)}</span>`,
-        `<span>rev <code>${esc(V2.meta.revision)}</code></span>`,
-        `<span>${esc(V2.meta.date)}</span>`,
-        `<span>parity band ±${BAND_PCT}%</span>`,
-        `<a href="${esc(V2.meta.manifest)}">manifest.json</a>`,
-      ].join('<span class="v2-fp-sep">·</span>');
-    }
-
-    const pillarsEl = document.querySelector("[data-v2-pillars]");
-    if (pillarsEl) {
-      const mById = new Map(V2.scoreboard.matrix.map(r => [r.id, r]));
-      const cbDfPq = mById.get("cb_real").cells["df-pq"];
-      const cb24 = V2.storage.s3_work.items.find(x => x.query === "CB-Q24");
-      const cb24Gain = cb24 ? cb24.baseline[0] / cb24.scandal[0] : null;
-      const rgDuckPq = mById.get("layout_rg1m").cells["duck-pq"];
-      const hipVx = mById.get("hippodrome_s3").cells["df-vx"];
-      const vxRt = V2.runtime.concurrent.rows.find(r => r.mode === "scandal-vx(rt-shared)");
-      const vxBase = V2.runtime.concurrent.rows.find(r => r.mode === "vortex-datafusion");
-      const vxRtGain = vxRt && vxBase ? vxBase.med_ms / vxRt.med_ms : null;
-      const rssDrop = vxRt && vxBase ? Math.round((1 - vxRt.rss_delta_mib / vxBase.rss_delta_mib) * 100) : null;
-
-      const tiles = [
-        {
-          href: "#sql",
-          kicker: "Pillar 1 · SQL",
-          stat: fmtSpeed(1, cbDfPq.ratio),
-          thesis: `Real 99.997M ClickBench on DF Parquet (${cbDfPq.wins}/${cbDfPq.parity}/${cbDfPq.losses} W/P/L).`,
-        },
-        {
-          href: "#storage",
-          kicker: "Pillar 2 · Storage",
-          stat: cb24 ? `${cb24Gain.toFixed(1)}× faster` : "—",
-          thesis: cb24 ? `CB-Q24 on 30 ms S3: ${cb24.scandal[2]} GETs vs ${cb24.baseline[2]} for Vortex v1.` : "Simulated 30 ms S3 work accounting.",
-        },
-        {
-          href: "#scaling",
-          kicker: "Pillar 3 · Scaling",
-          stat: fmtSpeed(1, rgDuckPq.ratio),
-          thesis: `Coarse 1M-RG TPC-H on DuckDB Parquet (${rgDuckPq.wins}/${rgDuckPq.n} wins).`,
-        },
-        {
-          href: "#primitives",
-          kicker: "Pillar 4 · Primitives",
-          stat: fmtSpeed(1, hipVx.ratio),
-          thesis: `Cold Hippodrome OTel logs on 30 ms S3, DF Vortex (${hipVx.wins}/${hipVx.n} wins).`,
-        },
-        {
-          href: "#runtime",
-          kicker: "Pillar 5 · Runtime",
-          stat: `${vxRtGain ? vxRtGain.toFixed(2) : "—"}× faster`,
-          thesis: `7 concurrent SF1 queries, shared Vortex (${rssDrop}% lower +RSS).`,
-        },
-      ];
-      pillarsEl.innerHTML = tiles.map(t =>
-        `<a class="v2-pillar-tile" href="${t.href}">` +
-          `<span class="v2-pillar-kicker">${esc(t.kicker)}</span>` +
-          `<span class="v2-pillar-stat">${esc(t.stat)}</span>` +
-          `<span class="v2-pillar-thesis">${esc(t.thesis)}</span>` +
-          `<span class="v2-pillar-link">Explore →</span>` +
-        `</a>`
-      ).join("");
-    }
-
-    const matrixEl = document.querySelector("[data-v2-matrix]");
-    if (matrixEl) {
-      matrixEl.innerHTML = `<div class="scroll"><table class="matrix-table">
-        <thead><tr>
-          <th scope="col">Workload regime</th>
-          ${COL_KEYS.map(([, , h, f]) => `<th scope="col">${esc(h)}<br>${esc(f)}</th>`).join("")}
-        </tr></thead>
-        <tbody>
-          ${V2.scoreboard.matrix.map((row, ri) => `<tr>
-            <th scope="row" class="matrix-row-head">
-              <span class="matrix-row-title">${esc(row.label)}</span>
-              <span class="matrix-row-sub">${esc(row.sublabel)}</span>
-            </th>
-            ${COL_KEYS.map(([h, f]) => {
-              const key = `${h}-${f}`;
-              const cell = row.cells[key];
-              if (!cell) return `<td><div class="matrix-na" title="Not measured on this engine">—</div></td>`;
-              const cls = classify(cell.ratio);
-              const wpl = `${cell.wins}/${cell.parity}/${cell.losses}`;
-              const title = `${row.label} · ${HOST_LABELS[h]} ${FMT_LABELS[f]}: geomean ${cell.ratio.toFixed(3)}×, ${fmtMs(cell.scan_ms)} ms vs ${fmtMs(cell.base_ms)} ms (${wpl} W/P/L)`;
-              return `<td><button type="button" class="matrix-btn is-${cls}" data-ri="${ri}" data-col="${key}" title="${esc(title)}">
-                <span class="matrix-ratio">${cell.ratio.toFixed(3)}×</span>
-                <span class="matrix-sub">${cell.n === 1 ? fmtSpeed(cell.base_ms, cell.scan_ms) : `${wpl} W/P/L`}</span>
-              </button></td>`;
-            }).join("")}
-          </tr>`).join("")}
-        </tbody>
-      </table></div>
-      <p class="v2-tbl-note">Cell ratios are geometric mean <code>ScanDAL / Baseline</code> (lower is better). Indigo tint: faster (&lt; ${(1 - BAND).toFixed(2)}×) · Neutral: parity (±${BAND_PCT}%) · Warm orange: slower (&gt; ${(1 + BAND).toFixed(2)}×).</p>`;
-
-      for (const btn of matrixEl.querySelectorAll("button.matrix-btn")) {
-        btn.addEventListener("click", () => {
-          jumpToMatrixCell(V2.scoreboard.matrix[Number(btn.dataset.ri)], btn.dataset.col);
-        });
-      }
-    }
-
-    const calloutEl = document.querySelector("[data-v2-callout]");
-    if (calloutEl) {
-      const mById = new Map(V2.scoreboard.matrix.map(r => [r.id, r]));
-      const cbDuckVx = mById.get("cb_real").cells["duck-vx"];
-      const cbDuckTotalRatio = cbDuckVx.scan_ms / cbDuckVx.base_ms;
-      const rgDuckH13 = V2.scaling.layout_rg.rg1m.duck["H-Q13"];
-      const rgDfH13 = V2.scaling.layout_rg.rg1m.df["H-Q13"];
-      const wideDs = getDataset("wide_10k");
-      const probeConc = V2.primitives.probes.baselines["parquet-rs-concurrent"];
-      const probeVx = V2.primitives.probes.strategies.find(s => s.format === "Vortex" && s.strategy.includes("S3Fifo"));
-      const probePq = V2.primitives.probes.strategies.find(s => s.format === "Parquet" && s.strategy.includes("S3Fifo"));
-      const cores16Vx = mById.get("cores_16").cells["duck-vx"];
-      const pushTopk = V2.primitives.pushdowns.s3_30ms.find(r => r.query === "Q2_TopKZone");
-      const rtPqIso = V2.runtime.concurrent.rows.find(r => r.mode === "scandal-pq(isolated)");
-      const rtPqSh = V2.runtime.concurrent.rows.find(r => r.mode === "scandal-pq(rt-shared)");
-
-      calloutEl.innerHTML = `<div class="v2-callout-col is-wins">
-        <h3>Verified architectural wins</h3>
-        <ul>
-          <li><strong>Coarse row-group resilience:</strong> on 1M-RG <code>H-Q13</code>, ScanDAL speeds up DuckDB Parquet by <strong>${fmtX(rgDuckH13[0], rgDuckH13[1])}</strong> and DataFusion Parquet by <strong>${fmtX(rgDfH13[0], rgDfH13[1])}</strong>.</li>
-          <li><strong>16-core scaling:</strong> on pinned SF10 totals (<code>H-Q1+6+12</code>), DuckDB Vortex finishes <strong>${fmtX(cores16Vx.base_ms, cores16Vx.scan_ms)}</strong> faster (${fmtMs(cores16Vx.scan_ms)} ms vs ${fmtMs(cores16Vx.base_ms)} ms).</li>
-          <li><strong>Steel-manned point lookups:</strong> S3-FIFO + pinned cache hits <strong>${probeVx.hit_pct}%</strong> (Vortex, ${probeVx.p50_ms} ms p50) and <strong>${probePq.hit_pct}%</strong> (Parquet, ${probePq.p50_ms} ms p50) vs <strong>${probeConc.p50_ms.toFixed(1)} ms</strong> for concurrent <code>parquet-rs</code>.</li>
-          <li><strong>Wide-schema compactness:</strong> the 10K-column dataset stores in <strong>${fmtBytes(wideDs.vortex_bytes)}</strong> as Vortex vs <strong>${fmtBytes(wideDs.parquet_bytes)}</strong> as Parquet.</li>
-        </ul>
-      </div>
-      <div class="v2-callout-col is-caveats">
-        <h3>Current tight spots &amp; honest caveats</h3>
-        <ul>
-          <li><strong>DuckDB Vortex on 100-file ClickBench:</strong> geomean ratio is <strong>${cbDuckVx.ratio.toFixed(3)}×</strong> vs <strong>${cbDuckTotalRatio.toFixed(3)}×</strong> total wall time (${cbDuckVx.wins}/${cbDuckVx.parity}/${cbDuckVx.losses} W/P/L), reflecting repeated footer opens across 100 shards on a 16-entry LRU.</li>
-          <li><strong>Opt-in rule regressions:</strong> <code>TopKZoneOrderRule</code> on Vortex regresses on 30 ms S3 (${fmtMs(pushTopk.sc_vx_def.ms)} → ${fmtMs(pushTopk.sc_vx_opt.ms)} ms); inspect Pillar 4C for both wins and regressions.</li>
-          <li><strong>Shared runtime trade-off:</strong> under 7 concurrent SF1 Parquet queries, <code>rt-shared</code> cuts <code>+RSS</code> delta in half but runs at ${fmtMs(rtPqSh.med_ms)} ms vs ${fmtMs(rtPqIso.med_ms)} ms isolated.</li>
-          <li><strong>Live cloud WAN:</strong> AWS S3 Taxi runs originate from a GCP host (cross-cloud RTT); controlled simulated storage isolates I/O scheduling cleanly.</li>
-        </ul>
-      </div>`;
-    }
-  }
-
-  // =========================================================================
-  // Pillar 1: Analytical SQL Workbench (#sql)
-  // =========================================================================
-  function renderSqlWorkbench() {
-    const root = document.querySelector("[data-v2-sql]");
-    if (!root) return;
-
-    const state = {
-      suite: "clickbench_43q",
-      host: "df",
-      format: "pq",
-      group: "pattern",
-      filter: "all",
-      sort: "order",
-      open: new Set(),
-    };
-
-    function getSuiteEntries() {
-      const pairIdx = state.format === "pq" ? 0 : 2;
-      if (state.suite === "taxi_local") {
-        const taxi = V2.sql.taxi_local;
-        const key = `${state.host}-${state.format}`;
-        return taxi.patterns.map((id, i) => {
-          const [base, scan] = taxi.pairs[key][i];
-          const grid = {};
-          for (const [h, f] of COL_KEYS) {
-            const p = taxi.pairs[`${h}-${f}`][i];
-            grid[`${h}-${f}`] = { base: p[0], scan: p[1], firstBase: null, firstScan: null };
-          }
-          return { id, base, scan, ratio: scan / base, firstBase: null, firstScan: null, rows: null, grid };
-        });
-      }
-      const s = V2.sql[state.suite];
-      return s.queries.map(id => {
-        const arr = s.data[state.host][id];
-        const base = arr[pairIdx], scan = arr[pairIdx + 1];
-        const firstMap = s.first_ms && s.first_ms[state.host] ? s.first_ms[state.host][id] : null;
-        const grid = {};
-        for (const [h, f] of COL_KEYS) {
-          const a = s.data[h][id];
-          const idx = f === "pq" ? 0 : 2;
-          const fm = s.first_ms && s.first_ms[h] ? s.first_ms[h][id] : null;
-          grid[`${h}-${f}`] = {
-            base: a[idx], scan: a[idx + 1],
-            firstBase: fm ? fm[idx] : null,
-            firstScan: fm ? fm[idx + 1] : null,
-          };
-        }
-        return {
-          id, base, scan, ratio: scan / base,
-          firstBase: firstMap ? firstMap[pairIdx] : null,
-          firstScan: firstMap ? firstMap[pairIdx + 1] : null,
-          rows: s.rows ? s.rows[id] : null,
-          grid,
-        };
-      });
-    }
-
-    function draw(focusSelector = null) {
-      const suiteObj = V2.sql[state.suite];
-      const allEntries = getSuiteEntries();
-      const filtered = allEntries.filter(e => {
-        if (state.filter === "all") return true;
-        return classify(e.ratio) === state.filter;
-      });
-      const sortFn = {
-        order: () => 0,
-        gain: (a, b) => a.ratio - b.ratio,
-        loss: (a, b) => b.ratio - a.ratio,
-        runtime: (a, b) => Math.max(b.base, b.scan) - Math.max(a.base, a.scan),
-      }[state.sort];
-
-      const gmAll = geomean(filtered.map(e => e.ratio));
-      const baseSum = filtered.reduce((acc, e) => acc + e.base, 0);
-      const scanSum = filtered.reduce((acc, e) => acc + e.scan, 0);
-      const wpl = countWPL(filtered.map(e => e.ratio));
-      const hasFirst = filtered.some(e => e.firstScan != null);
-      const maxLog = Math.log(4);
-
-      const renderRow = e => {
-        const meta = QUERY_META[e.id] || ["full", e.id, ""];
-        const isOpen = state.open.has(e.id);
-        const cls = classify(e.ratio);
-        const mainRow = `<tr class="sql-row${isOpen ? " is-open" : ""}" data-qrow="${esc(e.id)}">
-          <th scope="row">
-            <button type="button" class="sql-toggle" data-q="${esc(e.id)}" aria-expanded="${isOpen}">
-              <span class="sql-caret" aria-hidden="true">▸</span><span>${esc(e.id)}</span>
-            </button>
-            <span class="sql-tag">${esc(meta[1])}</span>
-          </th>
-          <td>${fmtMs(e.base)}</td>
-          <td class="${cls === "win" ? "v2-win" : cls === "loss" ? "v2-loss" : ""}">${fmtMs(e.scan)}</td>
-          <td>${renderDivergingRatio(e.ratio, maxLog)}</td>
-        </tr>`;
-        if (!isOpen) return mainRow;
-        const detailMeta = [];
-        if (e.rows != null) detailMeta.push(`<span>output rows: <strong>${fmtInt(e.rows)}</strong></span>`);
-        if (hasFirst && e.firstScan != null) {
-          detailMeta.push(`<span>first batch: <strong>${fmtMs(e.firstScan)} ms</strong> vs ${fmtMs(e.firstBase)} ms</span>`);
-        }
-        const gridRows = COL_KEYS.map(([h, f, hl, fl]) => {
-          const g = e.grid[`${h}-${f}`];
-          const r = g.scan / g.base;
-          const active = h === state.host && f === state.format;
-          const c = classify(r);
-          return `<tr class="${active ? "is-active" : ""}">
-            <th scope="row" class="v2-left">${esc(hl)} ${esc(fl)}${active ? " · active" : ""}</th>
-            <td>${fmtMs(g.base)}</td>
-            <td>${fmtMs(g.scan)}</td>
-            <td>${g.firstScan != null ? `${fmtMs(g.firstScan)}` : "—"}</td>
-            <td class="${c === "win" ? "v2-win" : c === "loss" ? "v2-loss" : "v2-muted"}">${r.toFixed(3)}×</td>
-          </tr>`;
-        }).join("");
-        return mainRow + `<tr class="sql-detail"><td colspan="4">
-          <p class="sql-detail-desc"><strong>${esc(e.id)} — ${esc(meta[1])}:</strong> ${esc(meta[2])}</p>
-          ${detailMeta.length ? `<div class="sql-detail-meta">${detailMeta.join("")}</div>` : ""}
-          <table class="sql-detail-grid">
-            <thead><tr><th scope="col">Engine · Format</th><th scope="col">Baseline ms</th><th scope="col">ScanDAL ms</th><th scope="col">First batch</th><th scope="col">Ratio</th></tr></thead>
-            <tbody>${gridRows}</tbody>
-          </table>
-          ${meta[3] ? `<a class="sql-detail-link" href="${esc(meta[3])}">Read how ScanDAL handles this pattern →</a>` : ""}
-        </td></tr>`;
-      };
-
-      let tbodyHtml = "";
-      if (!filtered.length) {
-        tbodyHtml = `<tr><td colspan="4" class="v2-empty v2-left">No queries match this filter.</td></tr>`;
-      } else if (state.group === "pattern") {
-        for (const [pid, pname] of PATTERN_GROUPS) {
-          const items = filtered.filter(e => (QUERY_META[e.id]?.[0] || "full") === pid);
-          if (!items.length) continue;
-          if (state.sort !== "order") items.sort(sortFn);
-          const pgm = geomean(items.map(e => e.ratio));
-          const pcls = classify(pgm);
-          tbodyHtml += `<tr class="sql-group-row"><th colspan="4">
-            <div class="sql-group-head">
-              <span>${esc(pname)} <span class="v2-muted">(${items.length})</span></span>
-              <span class="v2-badge is-${pcls}">${pgm.toFixed(3)}× geomean</span>
-            </div>
-          </th></tr>` + items.map(renderRow).join("");
-        }
-      } else {
-        const sorted = state.sort === "order" ? filtered : [...filtered].sort(sortFn);
-        tbodyHtml = sorted.map(renderRow).join("");
-      }
-
-      const workersNote = suiteObj.workers ? `${suiteObj.workers} workers · ${suiteObj.rounds} rounds` : "4 warm rounds rotated";
-      const srcLink = suiteObj.source
-        ? `<a href="${esc(suiteObj.source)}">Run manifest</a>`
-        : suiteObj.sources && suiteObj.sources[state.host]
-          ? `<a href="${esc(suiteObj.sources[state.host])}">Raw ${esc(HOST_LABELS[state.host])} log</a>`
-          : "";
-
-      root.innerHTML = `<div class="v2-toolbar">
-        <div class="v2-toolbar-group">
-          ${segGroup("Suite", "suite", [
-            ["clickbench_43q", "ClickBench Real (43q)"],
-            ["tpch_sf1", "TPC-H SF1 (22q)"],
-            ["taxi_local", "NYC Taxi (3q)"],
-          ], state.suite)}
-          ${segGroup("Host", "host", [["df", "DataFusion 56"], ["duck", "DuckDB 2.0"]], state.host)}
-          ${segGroup("Format", "format", [["pq", "Parquet"], ["vx", "Vortex"]], state.format)}
-        </div>
-        <div class="v2-toolbar-group">
-          <select data-ctl="group" aria-label="Grouping">
-            <option value="pattern"${state.group === "pattern" ? " selected" : ""}>By scan pattern</option>
-            <option value="id"${state.group === "id" ? " selected" : ""}>By query ID</option>
-          </select>
-          <select data-ctl="filter" aria-label="Filter results">
-            <option value="all"${state.filter === "all" ? " selected" : ""}>All (${allEntries.length})</option>
-            <option value="win"${state.filter === "win" ? " selected" : ""}>Faster (&lt;${(1 - BAND).toFixed(2)})</option>
-            <option value="parity"${state.filter === "parity" ? " selected" : ""}>Parity (±${BAND_PCT}%)</option>
-            <option value="loss"${state.filter === "loss" ? " selected" : ""}>Slower (&gt;${(1 + BAND).toFixed(2)})</option>
-          </select>
-          <select data-ctl="sort" aria-label="Sort queries">
-            <option value="order"${state.sort === "order" ? " selected" : ""}>Query order</option>
-            <option value="gain"${state.sort === "gain" ? " selected" : ""}>Biggest gain</option>
-            <option value="loss"${state.sort === "loss" ? " selected" : ""}>Slowest vs baseline</option>
-            <option value="runtime"${state.sort === "runtime" ? " selected" : ""}>Longest runtime</option>
-          </select>
-        </div>
-      </div>
-      ${renderFootprint(suiteObj.dataset_id, workersNote)}
-      <div class="v2-summary-bar">
-        <span>Geomean <strong>${gmAll ? gmAll.toFixed(3) + "×" : "—"}</strong> · Total <strong>${fmtMsExact(scanSum)} ms</strong> vs ${fmtMsExact(baseSum)} ms ${srcLink ? `· ${srcLink}` : ""}</span>
-        <span class="v2-summary-counts">
-          <span class="v2-badge is-win">${wpl.wins} faster</span>
-          <span class="v2-badge is-parity">${wpl.parity} parity</span>
-          <span class="v2-badge is-loss">${wpl.losses} slower</span>
-        </span>
-      </div>
-      <div class="scroll"><table class="sql-table">
-        <thead><tr>
-          <th scope="col">Query</th>
-          <th scope="col">Baseline ms</th>
-          <th scope="col">ScanDAL ms</th>
-          <th scope="col">ScanDAL / Baseline</th>
-        </tr></thead>
-        <tbody>${tbodyHtml}</tbody>
-      </table></div>`;
-
-      // Bind segmented controls
-      for (const btn of root.querySelectorAll("button[data-seg]")) {
-        btn.addEventListener("click", () => {
-          state[btn.dataset.seg] = btn.dataset.val;
-          if (btn.dataset.seg === "suite") state.open.clear();
-          draw(`button[data-seg="${btn.dataset.seg}"][data-val="${btn.dataset.val}"]`);
-        });
-      }
-      // Bind selects with focus restoration
-      for (const sel of root.querySelectorAll("select[data-ctl]")) {
-        sel.addEventListener("change", () => {
-          state[sel.dataset.ctl] = sel.value;
-          draw(`select[data-ctl="${sel.dataset.ctl}"]`);
-        });
-      }
-      // Bind toggle buttons (aria-expanded ONLY on button!)
-      for (const btn of root.querySelectorAll("button.sql-toggle")) {
-        btn.addEventListener("click", e => {
-          e.stopPropagation();
-          const q = btn.dataset.q;
-          if (state.open.has(q)) state.open.delete(q);
-          else state.open.add(q);
-          draw(`button.sql-toggle[data-q="${q}"]`);
-        });
-      }
-      // Row click convenience (delegates to button toggle & restores focus)
-      for (const tr of root.querySelectorAll("tr.sql-row")) {
-        tr.addEventListener("click", () => {
-          const q = tr.dataset.qrow;
-          if (state.open.has(q)) state.open.delete(q);
-          else state.open.add(q);
-          draw(`button.sql-toggle[data-q="${q}"]`);
-        });
-      }
-      restoreFocus(root, focusSelector);
-    }
-
-    controllers.sql = next => {
-      if (next.suite) state.suite = next.suite;
-      if (next.host) state.host = next.host;
-      if (next.format) state.format = next.format;
-      state.open.clear();
-      draw();
-    };
-
-    draw();
-  }
-
-  // =========================================================================
-  // Pillar 2: Storage & I/O Adaptation (#storage)
   // =========================================================================
   function renderLatencySweep() {
     const root = document.querySelector("[data-v2-latency]");
@@ -916,9 +387,9 @@
     const state = { query: data.queries[0], idx: data.ttfb_ms.length - 1 };
 
     const engines = [
-      { key: "scandal-df-vx", label: "ScanDAL Vortex", color: SERIES_COLORS.accent, primary: true, fmtBytes: ds.vortex_bytes, base: "vortex-datafusion" },
+      { key: "scandal-df-vx", label: "Scandal Vortex", color: SERIES_COLORS.accent, primary: true, fmtBytes: ds.vortex_bytes, base: "vortex-datafusion" },
       { key: "vortex-datafusion", label: "Vortex v1", color: SERIES_COLORS.accentPair, dash: "dotted", fmtBytes: ds.vortex_bytes, base: null },
-      { key: "scandal-df-pq", label: "ScanDAL Parquet", color: SERIES_COLORS.teal, primary: true, fmtBytes: ds.parquet_bytes, base: "df-parquet" },
+      { key: "scandal-df-pq", label: "Scandal Parquet", color: SERIES_COLORS.teal, primary: true, fmtBytes: ds.parquet_bytes, base: "df-parquet" },
       { key: "df-parquet", label: "df-parquet", color: SERIES_COLORS.muted, dash: "dashed", fmtBytes: ds.parquet_bytes, base: null },
     ];
 
@@ -976,7 +447,7 @@
           let vs = "—";
           if (s.base) {
             const bp = qData[s.base][idx];
-            vs = `<span class="${p.warm_ms < bp.warm_ms * (1 - BAND) ? "v2-win" : p.warm_ms > bp.warm_ms * (1 + BAND) ? "v2-loss" : "v2-muted"}">${fmtSpeed(bp.warm_ms, p.warm_ms)}</span>`;
+            vs = `<span class="${p.warm_ms < bp.warm_ms ? "v2-win" : p.warm_ms > bp.warm_ms ? "v2-loss" : "v2-muted"}">${fmtSpeed(bp.warm_ms, p.warm_ms)}</span>`;
           }
           return [
             fmtMs(p.warm_ms),
@@ -992,51 +463,6 @@
     draw();
   }
 
-  function renderS3Work() {
-    const root = document.querySelector("[data-v2-s3work]");
-    if (!root) return;
-    const notes = {
-      "CB-Q24": ["Zone ordering satisfies LIMIT 10 early, avoiding the rest of the file.", "explainer/patterns.html#topk"],
-      "CB-Q2": ["Same GETs and bytes, driven by far higher parallel I/O concurrency.", "explainer/evidence.html#measured-overlap"],
-      "H-Q6": ["Range coalescing trades modest extra bytes to cut round trips in half.", "explainer/io.html#coalesce"],
-    };
-    const series = [
-      { key: "base", label: "Baseline", color: SERIES_COLORS.muted },
-      { key: "scan", label: "ScanDAL", color: SERIES_COLORS.accent, strong: true },
-    ];
-    root.innerHTML = V2.storage.s3_work.items.map(item => {
-      const [bMs, bHead, bGet, bBytes, bPeak] = item.baseline;
-      const [sMs, sHead, sGet, sBytes, sPeak] = item.scandal;
-      const gain = fmtSpeed(bMs, sMs);
-      const cls = classify(sMs / bMs);
-      const [takeaway, href] = notes[item.query] || ["", null];
-      return `<div class="v2-card">
-        <div class="v2-card-head">
-          <div>
-            <span class="v2-card-title">${esc(item.query)} · ${esc(item.title)}</span>
-            <span class="v2-card-sub"> (${esc(item.format)})</span>
-          </div>
-          <span class="v2-badge is-${cls}">${esc(gain)}</span>
-        </div>
-        ${renderPairedBars([{
-          label: `${item.format} reader`,
-          sub: `${fmtBytes(item.file_bytes)} file`,
-          values: [
-            { key: "base", value: bMs, text: `${fmtMs(bMs)} ms` },
-            { key: "scan", value: sMs, text: `${fmtMs(sMs)} ms` },
-          ],
-        }], { series, compact: true, valueWidth: "5.2rem" })}
-        <div class="storage-metrics">
-          <div class="storage-metric"><span>HEAD requests</span><strong>${sHead} <em>vs ${bHead}</em></strong></div>
-          <div class="storage-metric"><span>GET requests</span><strong>${sGet} <em>vs ${bGet}</em></strong></div>
-          <div class="storage-metric"><span>Bytes (% of file)</span><strong>${fmtBytes(sBytes)} (${fmtPctOf(sBytes, item.file_bytes)}) <em>vs ${fmtBytes(bBytes)}</em></strong></div>
-          <div class="storage-metric"><span>Peak in-flight</span><strong>${sPeak} <em>vs ${bPeak}</em></strong></div>
-        </div>
-        ${takeaway ? `<p class="storage-takeaway">${esc(takeaway)}${href ? ` <a href="${esc(href)}">Details →</a>` : ""}</p>` : ""}
-      </div>`;
-    }).join("") + `<p class="v2-tbl-note">Source: <a href="${esc(V2.storage.s3_work.source)}">Simulated 30 ms S3 manifest</a>.</p>`;
-  }
-
   function renderColdNvme() {
     const root = document.querySelector("[data-v2-cold]");
     if (!root) return;
@@ -1049,9 +475,9 @@
     ];
     const engineLabel = {
       "df-parquet": "df-parquet",
-      "scandal-df-pq+opt": "ScanDAL Parquet (+opt)",
+      "scandal-df-pq+opt": "Scandal Parquet (+opt)",
       "vortex-datafusion": "Vortex v1",
-      "scandal-df-vx+opt": "ScanDAL Vortex (+opt)",
+      "scandal-df-vx+opt": "Scandal Vortex (+opt)",
     };
 
     function draw(focusSel = null) {
@@ -1105,9 +531,9 @@
     const series = [
       { key: "duckdb_db", label: ".duckdb native", color: SERIES_COLORS.muted },
       { key: "duckdb_pq", label: ".parquet native", color: SERIES_COLORS.warm },
-      { key: "scandal_db", label: "ScanDAL .duckdb", color: SERIES_COLORS.purple },
-      { key: "scandal_pq", label: "ScanDAL .parquet", color: SERIES_COLORS.teal },
-      { key: "scandal_vx", label: "ScanDAL .vortex", color: SERIES_COLORS.accent, strong: true },
+      { key: "scandal_db", label: "Scandal .duckdb", color: SERIES_COLORS.purple },
+      { key: "scandal_pq", label: "Scandal .parquet", color: SERIES_COLORS.teal },
+      { key: "scandal_vx", label: "Scandal .vortex", color: SERIES_COLORS.accent, strong: true },
     ];
     const barRows = data.queries.map(q => ({
       label: q.name,
@@ -1120,68 +546,13 @@
     }));
     const t = data.totals;
     root.innerHTML = `<div class="v2-summary-bar">
-      <span>Total (5 queries): ScanDAL Vortex <strong>${fmtMs(t.scandal_vx.ms)} ms (${t.scandal_vx.gets}G)</strong> vs <code>.duckdb</code> <strong>${fmtMs(t.duckdb_db.ms)} ms (${t.duckdb_db.gets}G)</strong> · <code>.parquet</code> <strong>${fmtMs(t.duckdb_pq.ms)} ms (${t.duckdb_pq.gets}G)</strong></span>
+      <span>Total (5 queries): Scandal Vortex <strong>${fmtMs(t.scandal_vx.ms)} ms (${t.scandal_vx.gets}G)</strong> vs <code>.duckdb</code> <strong>${fmtMs(t.duckdb_db.ms)} ms (${t.duckdb_db.gets}G)</strong> · <code>.parquet</code> <strong>${fmtMs(t.duckdb_pq.ms)} ms (${t.duckdb_pq.gets}G)</strong></span>
       <span class="v2-card-sub"><a href="${esc(data.source)}">Raw log</a></span>
     </div>
     ${renderPairedBars(barRows, { series, unit: "ms (GETs) · cold data / warm catalog", valueWidth: "7.3rem" })}
     <p class="v2-tbl-note">Fair cold-data / warm-catalog isolation on simulated 30 ms object storage (100 MiB/s) across TPC-H SF1.</p>`;
   }
 
-  function renderTaxiShift() {
-    const root = document.querySelector("[data-v2-taxi]");
-    const noteEl = document.querySelector("[data-v2-cloud-note]");
-    if (noteEl) noteEl.textContent = V2.meta.cloud_note;
-    if (!root) return;
-    const data = V2.storage.taxi_shift;
-    const state = { pattern: 0 };
-    const series = [
-      { key: "base", label: "Baseline", color: SERIES_COLORS.muted },
-      { key: "scan", label: "ScanDAL", color: SERIES_COLORS.accent, strong: true },
-    ];
-
-    function draw(focusSel = null) {
-      const pi = state.pattern;
-      const buildRows = storeKey => COL_KEYS.map(([h, f, hl, fl]) => {
-        const [b, s] = data.pairs[`${h}-${f}`][storeKey][pi];
-        return {
-          label: `${hl} ${fl}`,
-          values: [
-            { key: "base", value: b, text: b == null ? "N/A" : `${fmtMs(b)} ms` },
-            { key: "scan", value: s, text: `${fmtMs(s)} ms` },
-          ],
-        };
-      });
-
-      root.innerHTML = `<div class="v2-toolbar">
-        <div class="v2-toolbar-group">${segGroup("Taxi pattern", "pattern", data.patterns.map((p, i) => [String(i), p]), String(state.pattern))}</div>
-        <span class="v2-card-sub"><a href="${esc(data.source)}">Run manifest</a></span>
-      </div>
-      ${renderFootprint(data.dataset_id, "public S3 mirror")}
-      <div class="v2-two-col">
-        <div>
-          <h4 class="v2-subhead">Local NVMe</h4>
-          ${renderPairedBars(buildRows("local"), { series, compact: true, valueWidth: "5.2rem" })}
-        </div>
-        <div>
-          <h4 class="v2-subhead">Live public AWS S3</h4>
-          ${renderPairedBars(buildRows("s3"), { series, compact: true, valueWidth: "5.2rem" })}
-        </div>
-      </div>`;
-
-      for (const btn of root.querySelectorAll("button[data-seg]")) {
-        btn.addEventListener("click", () => {
-          state.pattern = Number(btn.dataset.val);
-          draw(`button[data-seg="pattern"][data-val="${state.pattern}"]`);
-        });
-      }
-      restoreFocus(root, focusSel);
-    }
-    draw();
-  }
-
-  // =========================================================================
-  // Pillar 3: Scaling, Layout & Memory (#scaling)
-  // =========================================================================
   function renderCoreScaling() {
     const root = document.querySelector("[data-v2-cores]");
     if (!root) return;
@@ -1190,7 +561,7 @@
       host: "duck",
       format: "vx",
       query: "SF10",
-      metric: "speed",
+      metric: "time",
       coreIdx: data.cores.length - 1,
     };
     const QUERY_NAMES = {
@@ -1218,7 +589,7 @@
       const baseVals = isSpeed ? qObj.native.map(v => qObj.native[0] / v) : qObj.native;
 
       const series = [
-        { key: "scan", label: "ScanDAL", color: SERIES_COLORS.accent, primary: true, values: scanVals, raw: qObj.scandal },
+        { key: "scan", label: "Scandal", color: SERIES_COLORS.accent, primary: true, values: scanVals, raw: qObj.scandal },
         { key: "native", label: `${HOST_LABELS[state.host]} ${FMT_LABELS[state.format]}`, color: SERIES_COLORS.muted, dash: "dotted", values: baseVals, raw: qObj.native },
       ];
 
@@ -1248,7 +619,7 @@
           <tbody class="v2-sweep-tbody"></tbody>
         </table></div>
       </div>
-      <p class="v2-tbl-note">Dashed diagonal marks linear speedup. Runs above 8 cores span two NUMA nodes. Sources: <a href="${esc(data.sources.duck)}">DuckDB CSV</a> · <a href="${esc(data.sources.df)}">DataFusion CSV</a>.</p>`;
+      <p class="v2-tbl-note">In speedup mode, the dashed diagonal marks linear scaling. Runs above 8 cores span two NUMA nodes. Sources: <a href="${esc(data.sources.duck)}">DuckDB CSV</a> · <a href="${esc(data.sources.df)}">DataFusion CSV</a>.</p>`;
 
       for (const btn of root.querySelectorAll("button[data-seg]")) {
         btn.addEventListener("click", () => {
@@ -1281,13 +652,7 @@
       restoreFocus(root, focusSel);
     }
 
-    controllers.cores = next => {
-      if (next.host) state.host = next.host;
-      if (next.format) state.format = next.format;
-      if (next.query) state.query = next.query;
-      if (typeof next.coreIdx === "number") state.coreIdx = next.coreIdx;
-      draw();
-    };
+
     draw();
   }
 
@@ -1352,11 +717,7 @@
       restoreFocus(root, focusSel);
     }
 
-    controllers.rg = next => {
-      if (next.host) state.host = next.host;
-      if (next.format) state.format = next.format;
-      draw();
-    };
+
     draw();
   }
 
@@ -1366,10 +727,10 @@
     const data = V2.scaling.wide_schema;
     const series = [
       { key: "parquet-rs", label: "parquet-rs", color: SERIES_COLORS.muted },
-      { key: "scandal-pq", label: "ScanDAL Parquet", color: SERIES_COLORS.teal, strong: true },
+      { key: "scandal-pq", label: "Scandal Parquet", color: SERIES_COLORS.teal, strong: true },
       { key: "vortex-v1", label: "vortex-v1", color: SERIES_COLORS.warm },
       { key: "vortex-v2", label: "vortex-v2", color: SERIES_COLORS.accentPair },
-      { key: "scandal-vortex", label: "ScanDAL Vortex", color: SERIES_COLORS.accent, strong: true },
+      { key: "scandal-vortex", label: "Scandal Vortex", color: SERIES_COLORS.accent, strong: true },
     ];
     const pick = (query, store) => series
       .map(s => {
@@ -1406,10 +767,10 @@
     const series = [
       { key: "df-parquet", label: "df-parquet", color: SERIES_COLORS.muted },
       { key: "vortex-datafusion", label: "Vortex v1", color: SERIES_COLORS.warm },
-      { key: "scandal-pq(64M)", label: "ScanDAL PQ (64M)", color: SERIES_COLORS.teal },
-      { key: "scandal-pq(128M)", label: "ScanDAL PQ (128M)", color: SERIES_COLORS.green },
-      { key: "scandal-vx(64M)", label: "ScanDAL VX (64M)", color: SERIES_COLORS.accentPair },
-      { key: "scandal-vx(128M)", label: "ScanDAL VX (128M)", color: SERIES_COLORS.accent, strong: true },
+      { key: "scandal-pq(64M)", label: "Scandal PQ (64M)", color: SERIES_COLORS.teal },
+      { key: "scandal-pq(128M)", label: "Scandal PQ (128M)", color: SERIES_COLORS.green },
+      { key: "scandal-vx(64M)", label: "Scandal VX (64M)", color: SERIES_COLORS.accentPair },
+      { key: "scandal-vx(128M)", label: "Scandal VX (128M)", color: SERIES_COLORS.accent, strong: true },
     ];
     const barCards = ["H-Q1", "H-Q6"].map(q => {
       const rows = data.suite2.filter(r => r.query === q);
@@ -1464,10 +825,10 @@
     const ds = getDataset(data.dataset_id);
     const state = { store: "s3_30ms", idx: 2 };
     const readers = [
-      { key: "scandal-vx-adaptive", label: "ScanDAL VX (adaptive)", color: SERIES_COLORS.accent, primary: true, fileBytes: ds.vortex_bytes },
-      { key: "scandal-vx-eager", label: "ScanDAL VX (eager)", color: SERIES_COLORS.accentPair, dash: "dashed", fileBytes: ds.vortex_bytes },
-      { key: "scandal-vx-late", label: "ScanDAL VX (late)", color: SERIES_COLORS.purple, dash: "dotted", fileBytes: ds.vortex_bytes },
-      { key: "scandal-pq", label: "ScanDAL PQ", color: SERIES_COLORS.teal, primary: true, fileBytes: ds.parquet_bytes },
+      { key: "scandal-vx-adaptive", label: "Scandal VX (adaptive)", color: SERIES_COLORS.accent, primary: true, fileBytes: ds.vortex_bytes },
+      { key: "scandal-vx-eager", label: "Scandal VX (eager)", color: SERIES_COLORS.accentPair, dash: "dashed", fileBytes: ds.vortex_bytes },
+      { key: "scandal-vx-late", label: "Scandal VX (late)", color: SERIES_COLORS.purple, dash: "dotted", fileBytes: ds.vortex_bytes },
+      { key: "scandal-pq", label: "Scandal PQ", color: SERIES_COLORS.teal, primary: true, fileBytes: ds.parquet_bytes },
       { key: "parquet-rs", label: "parquet-rs", color: SERIES_COLORS.muted, dash: "dashed", fileBytes: ds.parquet_bytes },
     ];
 
@@ -1538,9 +899,9 @@
     ];
     const allSeries = {
       df_pq: { key: "df_pq", label: "df-parquet", color: SERIES_COLORS.muted },
-      sc_pq: { key: "sc_pq", label: "ScanDAL Parquet", color: SERIES_COLORS.teal, strong: true },
+      sc_pq: { key: "sc_pq", label: "Scandal Parquet", color: SERIES_COLORS.teal, strong: true },
       vx_v1: { key: "vx_v1", label: "Vortex v1", color: SERIES_COLORS.accentPair },
-      sc_vx: { key: "sc_vx", label: "ScanDAL Vortex", color: SERIES_COLORS.accent, strong: true },
+      sc_vx: { key: "sc_vx", label: "Scandal Vortex", color: SERIES_COLORS.accent, strong: true },
     };
 
     function draw(focusSel = null) {
@@ -1578,7 +939,7 @@
         <span class="v2-card-sub"><a href="${esc(data.source)}">Raw log</a></span>
       </div>
       ${renderFootprint(data.dataset_id)}
-      ${gm ? `<div class="v2-summary-bar"><span>${esc(state.format === "vx" ? "Vortex" : "Parquet")} geomean: <strong>${gm.toFixed(3)}×</strong></span><span class="v2-badge is-${classify(gm)}">${items.filter(r => r[scanKey].ms < r[baseKey].ms * (1 - BAND)).length}/${items.length} faster</span></div>` : ""}
+      ${gm ? `<div class="v2-summary-bar"><span>${esc(state.format === "vx" ? "Vortex" : "Parquet")} geomean: <strong>${gm.toFixed(3)}×</strong></span></div>` : ""}
       ${sections}`;
 
       for (const btn of root.querySelectorAll("button[data-seg]")) {
@@ -1590,11 +951,7 @@
       restoreFocus(root, focusSel);
     }
 
-    controllers.hippodrome = next => {
-      if (next.store) state.store = next.store;
-      if (next.format) state.format = next.format;
-      draw();
-    };
+
     draw();
   }
 
@@ -1605,10 +962,10 @@
     const state = { store: "s3_30ms" };
     const series = [
       { key: "df", label: "df-parquet", color: SERIES_COLORS.muted },
-      { key: "pq_def", label: "ScanDAL PQ (default)", color: SERIES_COLORS.accentPair },
-      { key: "pq_opt", label: "ScanDAL PQ (+rules)", color: SERIES_COLORS.teal, strong: true },
-      { key: "vx_def", label: "ScanDAL VX (default)", color: SERIES_COLORS.warm },
-      { key: "vx_opt", label: "ScanDAL VX (+rules)", color: SERIES_COLORS.accent, strong: true },
+      { key: "pq_def", label: "Scandal Parquet (control)", color: SERIES_COLORS.accentPair },
+      { key: "pq_opt", label: "Scandal Parquet + rules", color: SERIES_COLORS.teal, strong: true },
+      { key: "vx_def", label: "Scandal Vortex (control)", color: SERIES_COLORS.warm },
+      { key: "vx_opt", label: "Scandal Vortex + rules", color: SERIES_COLORS.accent, strong: true },
     ];
 
     function draw(focusSel = null) {
@@ -1664,9 +1021,9 @@
     const data = V2.primitives.nested_s3;
     const series = [
       { key: "parquet-rs", label: "parquet-rs", color: SERIES_COLORS.muted },
-      { key: "scandal-pq (shredded)", label: "ScanDAL PQ (shredded)", color: SERIES_COLORS.teal, strong: true },
-      { key: "scandal-vx (always-late)", label: "ScanDAL VX (always-late)", color: SERIES_COLORS.accentPair },
-      { key: "scandal-vx (adaptive)", label: "ScanDAL VX (adaptive)", color: SERIES_COLORS.accent, strong: true },
+      { key: "scandal-pq (shredded)", label: "Scandal PQ (shredded)", color: SERIES_COLORS.teal, strong: true },
+      { key: "scandal-vx (always-late)", label: "Scandal VX (always-late)", color: SERIES_COLORS.accentPair },
+      { key: "scandal-vx (adaptive)", label: "Scandal VX (adaptive)", color: SERIES_COLORS.accent, strong: true },
     ];
     const barRows = data.workloads.map(w => ({
       label: w.name,
@@ -1707,13 +1064,13 @@
           const rows = data.df_parquet[state.mode];
           const series = [
             { key: "df", label: "DataFusion 56 + Parquet(Zstd3)", color: SERIES_COLORS.muted },
-            { key: "sc", label: "ScanDAL + Vortex passthrough", color: SERIES_COLORS.accent, strong: true },
+            { key: "sc", label: "Scandal + Vortex passthrough", color: SERIES_COLORS.accent, strong: true },
           ];
           const barRows = [];
           for (const policy of ["KeepAll", "LWW"]) {
             for (const pct of [20, 50, 80]) {
               const df = rows.find(r => r.policy === policy && r.disjoint_pct === pct && r.compactor.startsWith("DataFusion"));
-              const sc = rows.find(r => r.policy === policy && r.disjoint_pct === pct && r.compactor.startsWith("ScanDAL"));
+              const sc = rows.find(r => r.policy === policy && r.disjoint_pct === pct && r.compactor.startsWith("Scandal"));
               if (!df || !sc) continue;
               barRows.push({
                 label: `${policy} · ${pct}% disjoint`,
@@ -1782,15 +1139,15 @@
     ];
     const barRows = [
       { label: "parquet-rs-concurrent", sub: "baseline · parallel RGs + PageIndex", values: [{ key: "p50", value: pqConc.p50_ms, text: `${fmtMs(pqConc.p50_ms)} ms`, meta: `(${pqConc.gets}G, ${(pqConc.bytes / (1024 * 1024)).toFixed(1)} MiB)` }] },
-      { label: "ScanDAL PQ Uncached", sub: "0 MiB cache", values: [{ key: "p50", value: pqUnc.p50_ms, text: `${fmtMs(pqUnc.p50_ms)} ms`, meta: `(${pqUnc.gets}G, ${pqUnc.read_mib} MiB)` }] },
-      { label: "ScanDAL VX Uncached", sub: "0 MiB cache", values: [{ key: "p50", value: vxUnc.p50_ms, text: `${fmtMs(vxUnc.p50_ms)} ms`, meta: `(${vxUnc.gets}G, ${vxUnc.read_mib} MiB)` }] },
-      { label: "ScanDAL PQ + S3-FIFO", sub: `${pqHit.hit_pct}% warm hit rate`, values: [{ key: "p50", value: pqHit.p50_ms, text: `${fmtMs(pqHit.p50_ms)} ms`, meta: `(${pqHit.gets}G, ${pqHit.read_mib} MiB)` }] },
-      { label: "ScanDAL VX + S3-FIFO", sub: `${vxHit.hit_pct}% warm hit rate`, values: [{ key: "p50", value: vxHit.p50_ms, text: `${fmtMs(vxHit.p50_ms)} ms`, meta: `(${vxHit.gets}G, ${vxHit.read_mib} MiB)` }] },
+      { label: "Scandal PQ Uncached", sub: "0 MiB cache", values: [{ key: "p50", value: pqUnc.p50_ms, text: `${fmtMs(pqUnc.p50_ms)} ms`, meta: `(${pqUnc.gets}G, ${pqUnc.read_mib} MiB)` }] },
+      { label: "Scandal VX Uncached", sub: "0 MiB cache", values: [{ key: "p50", value: vxUnc.p50_ms, text: `${fmtMs(vxUnc.p50_ms)} ms`, meta: `(${vxUnc.gets}G, ${vxUnc.read_mib} MiB)` }] },
+      { label: "Scandal PQ + S3-FIFO", sub: `${pqHit.hit_pct}% warm hit rate`, values: [{ key: "p50", value: pqHit.p50_ms, text: `${fmtMs(pqHit.p50_ms)} ms`, meta: `(${pqHit.gets}G, ${pqHit.read_mib} MiB)` }] },
+      { label: "Scandal VX + S3-FIFO", sub: `${vxHit.hit_pct}% warm hit rate`, values: [{ key: "p50", value: vxHit.p50_ms, text: `${fmtMs(vxHit.p50_ms)} ms`, meta: `(${vxHit.gets}G, ${vxHit.read_mib} MiB)` }] },
     ];
 
     root.innerHTML = `${renderFootprint(data.dataset_id, "6 MiB S3-FIFO + 2 MiB pinned")}
       <div class="v2-block">${renderPairedBars(barRows, { series, valueWidth: "10.6rem" })}</div>
-      <p class="v2-tbl-note">Chart plots steel-manned <code>parquet-rs-concurrent</code> (${fmtMs(pqConc.p50_ms)} ms p50) so ScanDAL bars remain legible; sequential <code>parquet-rs-stream</code> (${fmtMs(pqStream.p50_ms)} ms p50, ${pqStream.gets}G) is listed in the table below.</p>
+      <p class="v2-tbl-note">Chart plots steel-manned <code>parquet-rs-concurrent</code> (${fmtMs(pqConc.p50_ms)} ms p50) so Scandal bars remain legible; sequential <code>parquet-rs-stream</code> (${fmtMs(pqStream.p50_ms)} ms p50, ${pqStream.gets}G) is listed in the table below.</p>
       <div class="scroll v2-block"><table>
         <thead><tr><th scope="col">Format · Strategy</th><th scope="col">10-wave ms</th><th scope="col">Warm p50</th><th scope="col">Warm max</th><th scope="col">Hit %</th><th scope="col">GETs</th><th scope="col">10-wave read (vs. 1× file)</th></tr></thead>
         <tbody>
@@ -1814,70 +1171,6 @@
       <p class="v2-tbl-note">Source: <a href="${esc(data.source)}">RandomProbe v2 log</a>.</p>`;
   }
 
-  function renderIcebergDeletes() {
-    const root = document.querySelector("[data-v2-iceberg]");
-    if (!root) return;
-    const data = V2.primitives.iceberg_deletes;
-    const ds = getDataset(data.dataset_id);
-    const state = { store: "s3_30ms", idx: data.delete_pcts.length - 1 };
-
-    function draw(focusSel = null) {
-      const sData = data.stores[state.store];
-      const xLabels = data.delete_pcts.map(p => `${p}%`);
-      const series = [
-        { key: "scandal-iceberg", label: "ScanDAL delete pushdown", color: SERIES_COLORS.accent, primary: true, values: sData["scandal-iceberg"].map(p => p.ms), points: sData["scandal-iceberg"] },
-        { key: "native-post-filter", label: "Native post-filter", color: SERIES_COLORS.muted, dash: "dashed", values: sData["native-post-filter"].map(p => p.ms), points: sData["native-post-filter"] },
-      ];
-
-      root.innerHTML = `<div class="v2-toolbar">
-        <div class="v2-toolbar-group">${segGroup("Store", "store", [["s3_30ms", "Simulated 30 ms S3"], ["nvme", "Local NVMe"]], state.store)}</div>
-        <span class="v2-card-sub"><a href="${esc(data.source)}">Raw log</a></span>
-      </div>
-      ${renderFootprint(data.dataset_id)}
-      <div class="v2-sweep-wrap">
-        <svg class="v2-sweep-svg" role="img" aria-label="Iceberg positional delete sweep chart"></svg>
-        <div class="scroll"><table class="v2-sweep-table">
-          <thead><tr>
-            <th scope="col"><select class="v2-select v2-sweep-select" aria-label="Inspect delete density">${
-              xLabels.map((l, i) => `<option value="${i}"${i === state.idx ? " selected" : ""}>${l} deleted</option>`).join("")
-            }</select></th>
-            <th scope="col">Elapsed ms</th>
-            <th scope="col">GETs</th>
-            <th scope="col">Bytes (% of dataset)</th>
-            <th scope="col">Surviving rows</th>
-          </tr></thead>
-          <tbody class="v2-sweep-tbody"></tbody>
-        </table></div>
-      </div>`;
-
-      for (const btn of root.querySelectorAll("button[data-seg]")) {
-        btn.addEventListener("click", () => {
-          state.store = btn.dataset.val;
-          draw(`button[data-seg="store"][data-val="${state.store}"]`);
-        });
-      }
-
-      renderSvgSweep(root.querySelector(".v2-sweep-wrap"), {
-        xLabels,
-        series,
-        yLabel: "Elapsed (ms)",
-        yFormat: v => fmtMs(v),
-        activeIdx: state.idx,
-        onSelectIdx: idx => { state.idx = idx; },
-        buildRow: (s, idx) => {
-          const p = s.points[idx];
-          const bytesStr = p.bytes > 0 ? `${fmtBytes(p.bytes)} (${fmtPctOf(p.bytes, ds.parquet_bytes)})` : "—";
-          return [fmtMs(p.ms), p.gets > 0 ? fmtInt(p.gets) : "—", bytesStr, fmtInt(p.rows)];
-        },
-      });
-      restoreFocus(root, focusSel);
-    }
-    draw();
-  }
-
-  // =========================================================================
-  // Pillar 5: Multi-Query Runtime & Caching (#runtime)
-  // =========================================================================
   function renderRuntime() {
     const root = document.querySelector("[data-v2-runtime]");
     if (!root) return;
@@ -2007,30 +1300,9 @@
     </table>`;
   }
 
-  function renderMethod() {
-    const root = document.querySelector("[data-v2-method]");
-    if (!root) return;
-    const namingHtml = Object.entries(V2.meta.naming)
-      .map(([k, v]) => `<code>${esc(k)}</code> = ${esc(v)}`)
-      .join(" · ");
-    root.innerHTML = `
-      <dt>Naming convention</dt><dd>${namingHtml}</dd>
-      <dt>Hardware &amp; build</dt><dd>${esc(V2.meta.hardware)} · revision <code>${esc(V2.meta.revision)}</code> · ${esc(V2.meta.date)}. Release binaries built with the repo’s standard profile; CPU profiling uses <code>samply</code> on isolated runs.</dd>
-      <dt>Parity band</dt><dd>Time ratios within <strong>±${BAND_PCT}%</strong> (${(1 - BAND).toFixed(2)}×–${(1 + BAND).toFixed(2)}×) are classified as parity rather than a win or loss.</dd>
-      <dt>Live cloud caveat</dt><dd>${esc(V2.meta.cloud_note)}</dd>
-      <dt>Steel-manned baselines</dt><dd>DataFusion native Parquet uses filter/projection pushdown. DuckDB native Parquet and Vortex v1 run unaltered against the exact same input files. Point-lookup baselines include both sequential streaming and concurrent row-group <code>parquet-rs</code> with <code>PageIndexPolicy::Required</code>.</dd>
-      <dt>Manifest &amp; source</dt><dd><a href="${esc(V2.meta.manifest)}">${esc(V2.meta.manifest)}</a> (SHA-256 pinned logs under <code>${esc(V2.meta.source_dir)}</code>).</dd>
-    `;
-  }
-
-  // ---------- Boot ----------
-  renderOverview();
-  renderSqlWorkbench();
   renderLatencySweep();
-  renderS3Work();
   renderColdNvme();
   renderDuckS3FiveWay();
-  renderTaxiShift();
   renderCoreScaling();
   renderLayoutRg();
   renderWideSchema();
@@ -2041,9 +1313,7 @@
   renderNested();
   renderLsm();
   renderProbes();
-  renderIcebergDeletes();
   renderRuntime();
   renderKvCache();
   renderDatasets();
-  renderMethod();
 })();

@@ -358,7 +358,7 @@
       stackOf(E, R.x + R.w - colW, "h");
       var cg = el("g", { "data-sel": "" });
       Fig.el("rect", { x: core.x, y: core.y, width: core.w, height: core.h, "class": "is-claim" }, cg);
-      Fig.el("text", { x: core.x + core.w / 2, y: core.y + 30, "text-anchor": "middle", "class": "mono", style: "fill: var(--sp-on-accent)", text: "ScanDAL" }, cg);
+      Fig.el("text", { x: core.x + core.w / 2, y: core.y + 30, "text-anchor": "middle", "class": "mono", style: "fill: var(--sp-on-accent)", text: "Scandal" }, cg);
       Fig.el("text", { x: core.x + core.w / 2, y: core.y + 48, "text-anchor": "middle", style: "fill: var(--sp-on-accent)", text: "planning" }, cg);
 
       ctx.root.removeAttribute("data-has-active");

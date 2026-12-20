@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>Predicate ordering and adaptive execution · The ScanDAL Explainer</title>
+<title>Predicate ordering and adaptive execution · The Scandal Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -57,11 +57,11 @@ Price, country, regex   10,000 ×   1 + 5,000 × 2 + 500 × 100 =    70,000</cod
     <p>The cost of obtaining those 50 values depends on the format. A resident dictionary containing only UK rules out the whole region before either comparison. If the country read is already in flight for another expression, the scheduler charges its transfer once and estimates only the remaining wait and computation for this test.</p>
 
     <h2 id="conjunct-order">Runtime feedback</h2>
-    <p>ScanDAL records the number of inputs, survivors and CPU time for each comparison. In a partition with 99% US shipments the country test rejects only one row in a hundred. At 2 ns per comparison, country costs 200 ns per rejection. The regex still costs about 101 ns per rejection. With all three inputs resident and independent, the order changes.</p>
+    <p>Scandal records the number of inputs, survivors and CPU time for each comparison. In a partition with 99% US shipments the country test rejects only one row in a hundred. At 2 ns per comparison, country costs 200 ns per rejection. The regex still costs about 101 ns per rejection. With all three inputs resident and independent, the order changes.</p>
     <pre><code>10,000 rows             Price   Country    Regex      Total
 Price → country → regex 10,000    10,000  495,000   515,000 ns
 Price → regex → country 10,000       100  500,000   510,100 ns</code></pre>
-    <p>Running the regex on 5,000 rows instead of 4,950 costs an extra 5,000 ns. Only 50 rows then need the country test, saving 9,900 ns. The net saving is 4,900 ns per batch under the independence assumption. ScanDAL can sample the alternative on a few batches to check whether the conditional rates justify the change.</p>
+    <p>Running the regex on 5,000 rows instead of 4,950 costs an extra 5,000 ns. Only 50 rows then need the country test, saving 9,900 ns. The net saving is 4,900 ns per batch under the independence assumption. Scandal can sample the alternative on a few batches to check whether the conditional rates justify the change.</p>
     <p>This <a class="term" data-term="conjunct-ordering" href="glossary.html#g-conjunct-ordering">adaptive ordering</a> applies only to tests that can legally exchange places. For example, a division that raises an error on zero cannot move ahead of a guard that the engine guarantees runs first. Feedback changes the order for subsequent batches without replaying completed work.</p>
   </section>
 </main>

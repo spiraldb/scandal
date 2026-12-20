@@ -14,7 +14,7 @@ use iceberg_storage_opendal::OpenDalResolvingStorageFactory;
 
 #[tokio::main(worker_threads = 4)]
 async fn main() -> Result<(), Box<dyn Error>> {
-    worker::run().await
+    worker::run(std::convert::identity).await
 }
 
 async fn open(metadata: String) -> Result<Arc<dyn TableProvider>, Box<dyn Error>> {

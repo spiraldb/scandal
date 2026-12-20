@@ -10,13 +10,23 @@ python3 benchmarks/bench.py export > /tmp/scandal-results.json
 python3 benchmarks/bench.py render
 ```
 
-The public site shows one ScanDAL result per workload and configuration, paired with the corresponding native reader. Use the latest validated run for each suite in [published.json](published.json). Keep comparisons between ScanDAL revisions in local `compare` output or PR review. [Archive](archive.json) locates the original samples and identifies the historical revisions. New captures live under `docs/measurements/<name>/<suite>/` after publication. The raw files and their manifest are authoritative. Existing studies keep their original measurements.
+The [study index](../docs/benchmarks.html) groups experiments by question or integration.
+Each study names its controls and links to the measurements. Keep pushdown enabled in the main
+comparison. A paired run without pushdown helps identify where to optimize. Report both
+when that control is available.
 
-`render` recomputes [the report](../docs/results.md) and [website data](../docs/results.js) and replaces the marked sections in the [README](../README.md), [benchmark notes](../docs/BENCHMARKS.md) and [taxi example](../docs/docs.html). Open [the interactive page](../docs/benchmarks.html) directly in a browser. The generated script works over file URLs. CI runs the offline tests and checks for stale output without timing queries.
+The [scan study guide](scan-study.md) covers projection, first and repeat queries, aggregate
+pushdown, simulated I/O limits, position deletes, Lance, Iceberg and the full ClickBench run.
+For the six standard suites, [published.json](published.json) selects the runs.
+[Archive](archive.json) locates the historical samples. New captures live under
+`docs/measurements/<name>/<suite>/` after publication. Keep the raw files and manifests.
+The [research archive](../docs/benchmark-archive.html) keeps its original controls.
+
+`render` generates the study pages, recomputes [the report](../docs/results.md) and [website data](../docs/results.js) and replaces the marked sections in the [README](../README.md), [benchmark notes](../docs/BENCHMARKS.md) and [taxi example](../docs/docs.html). Open [the interactive page](../docs/benchmarks.html) directly in a browser. The generated script works over file URLs. CI runs the offline tests and checks for stale output without timing queries.
 
 The [pinned physical-core study](../docs/measurements/xeon-20261219-cores/README.md) is separate from the six publication suites. `render` validates its sample CSV and generates [core-data.js](../docs/core-data.js) for the interactive chart. Running the `scaling` suite refreshes only the configured-worker comparison.
 
-`export` writes the same records as JSON on stdout. For example, a template can read `sql.data.summary["TPC-H SF1"]["df-pq"].ratio`. Each record includes the selected run name, source, label and measurements. SQL timings are milliseconds. Each query has four medians in order of native Parquet, Scandal Parquet, upstream Vortex v1 and Scandal Vortex. The headline is the geometric mean of the per-query Scandal / baseline time ratios. Below 1 favors Scandal.
+`export` writes the six selected suites as JSON on stdout. For example, a template can read `sql.data.summary["TPC-H SF1"]["df-pq"].ratio`. Each record includes the selected run name, source, label and measurements. SQL timings are milliseconds. Each query has four medians in order of native Parquet, Scandal Parquet, upstream Vortex v1 and Scandal Vortex. The Markdown summary uses the geometric mean of the per-query Scandal / baseline time ratios. Below 1 favors Scandal.
 
 The original SQL data covers 124 paired comparisons on a Xeon. Taxi, scaling and storage came from separate M5 runs. The historical probes and merge figures are rounded summaries with links to their original reports. The old storage simulation used 50 ms. Current binaries use 30 ms. Compare like-for-like runs.
 

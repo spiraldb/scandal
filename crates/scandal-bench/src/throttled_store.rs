@@ -16,6 +16,7 @@ use object_store::{
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use scandal::kernel::ObjectLatencyProfile;
+use tokio::sync::Semaphore;
 
 /// Snapshot of `ThrottledObjectStore` metrics.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -89,6 +90,7 @@ impl Transfers {
 
 /// `ObjectStore` wrapper enforcing configurable TTFB and token-bucket bandwidth.
 pub struct ThrottledObjectStore {
+    permits: Option<Semaphore>,
     inner: Arc<dyn ObjectStore>,
     ttfb: Duration,
     head_latency: Duration,
@@ -136,6 +138,7 @@ impl ThrottledObjectStore {
     #[must_use]
     pub fn new(inner: Arc<dyn ObjectStore>, ttfb: Duration, bytes_per_sec: u64) -> Self {
         Self {
+            permits: None,
             inner,
             ttfb,
             head_latency: ttfb,
@@ -149,6 +152,14 @@ impl ThrottledObjectStore {
             in_flight: AtomicU64::new(0),
             max_in_flight: AtomicU64::new(0),
         }
+    }
+
+    /// Limit actual GETs and HEADs after multi-range requests have been split.
+    #[must_use]
+    pub fn with_request_limit(mut self, requests: usize) -> Self {
+        assert!(requests > 0);
+        self.permits = Some(Semaphore::new(requests));
+        self
     }
 
     /// Model cached object sizes independently of GET latency. HEAD still
@@ -270,6 +281,10 @@ impl ObjectStore for ThrottledObjectStore {
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        let _permit = match &self.permits {
+            Some(limit) => limit.acquire().await.ok(),
+            None => None,
+        };
         let _guard = self.enter_in_flight(1);
         let head = options.head;
         let mut result = self.inner.get_opts(location, options).await?;
@@ -332,6 +347,24 @@ mod tests {
     use vortex_io::object_store::ObjectStoreReadAt;
     use vortex_io::session::RuntimeSessionExt;
     use vortex_session::VortexSession;
+
+    #[tokio::test]
+    async fn request_limit_is_shared_and_released_on_cancellation() -> Result<()> {
+        let path = Path::from("data");
+        let store =
+            ThrottledObjectStore::new(Arc::new(InMemory::new()), Duration::from_millis(1), 1024)
+                .with_request_limit(1);
+        store.put(&path, vec![1, 2].into()).await?;
+        let mut first = Box::pin(store.get_range(&path, 0..1));
+        let mut next = Box::pin(store.head(&path));
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut next).is_pending());
+        assert_eq!(store.metrics().heads, 0);
+        drop(first);
+        assert_eq!(next.await?.size, 2);
+        assert_eq!(store.metrics().max_in_flight, 1);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn range_tracking_counts_unique_get_bytes_per_object() -> Result<()> {

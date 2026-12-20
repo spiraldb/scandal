@@ -1,0 +1,27 @@
+parquet native AggregateExec: mode=Final, gby=[], aggr=[sum(events.payload)]
+  CoalescePartitionsExec
+    AggregateExec: mode=Partial, gby=[], aggr=[sum(events.payload)]
+      DataSourceExec: file_groups={4 groups: [[<fixture>/clustered.parquet:0..9620937], [<fixture>/clustered.parquet:9620937..19241874], [<fixture>/clustered.parquet:19241874..28862811], [<fixture>/clustered.parquet:28862811..38483747]]}, projection=[payload], file_type=parquet
+
+parquet scandal AggregateExec: mode=Final, gby=[], aggr=[sum(events.payload)]
+  CoalescePartitionsExec
+    AggregateExec: mode=Partial, gby=[], aggr=[sum(events.payload)]
+      ScandalExec: format=parquet, files=1, partitions=4, projection=[payload]
+
+parquet pushdown AggregateExec: mode=Final, gby=[], aggr=[sum(events.payload)]
+  CoalescePartitionsExec
+    ScandalAggExec: format=parquet, mode=Partial, aggs=[SUM(payload)]
+
+vortex native AggregateExec: mode=Final, gby=[], aggr=[sum(events.payload)]
+  CoalescePartitionsExec
+    AggregateExec: mode=Partial, gby=[], aggr=[sum(events.payload)]
+      DataSourceExec: file_groups={4 groups: [[<fixture>/clustered.vortex:0..2200372], [<fixture>/clustered.vortex:2200372..4400744], [<fixture>/clustered.vortex:4400744..6601116], [<fixture>/clustered.vortex:6601116..8801488]]}, projection=[payload], file_type=vortex
+
+vortex scandal AggregateExec: mode=Final, gby=[], aggr=[sum(events.payload)]
+  CoalescePartitionsExec
+    AggregateExec: mode=Partial, gby=[], aggr=[sum(events.payload)]
+      ScandalExec: format=vortex, files=1, partitions=4, projection=[payload]
+
+vortex pushdown AggregateExec: mode=Final, gby=[], aggr=[sum(events.payload)]
+  CoalescePartitionsExec
+    ScandalAggExec: format=vortex, mode=Partial, aggs=[SUM(payload)]

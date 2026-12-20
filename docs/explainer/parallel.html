@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>Parallelism and scalability · The ScanDAL Explainer</title>
+<title>Parallelism and scalability · The Scandal Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 <style>
@@ -54,7 +54,7 @@ Worker 3    1 1 1 1     4</code></pre>
 
     <h2 id="locality">Locality and stragglers</h2>
     <p>In the diagram worker 0 takes three times as long per task as its peers. A worker waiting for a remote footer can also finish late, but moving the wait leaves the transfer time unchanged. Other workers can still advance independent branches until they reach the limit on out-of-order output.</p>
-    <p>At larger core counts, updating one shared queue for every row can cost more than the comparisons. ScanDAL keeps selection buffers and short queues local, publishes ranges of work and merges partials in groups. On a NUMA machine a worker close to the backing memory can often process a large decoded array more cheaply than a remote peer. That benefit shrinks if the local worker has a long queue.</p>
+    <p>At larger core counts, updating one shared queue for every row can cost more than the comparisons. Scandal keeps selection buffers and short queues local, publishes ranges of work and merges partials in groups. On a NUMA machine a worker close to the backing memory can often process a large decoded array more cheaply than a remote peer. That benefit shrinks if the local worker has a long queue.</p>
 
     <h2 id="global">A shared Top-K cutoff</h2>
     <p>Workers can establish a global Top-K cutoff before any individual worker has K rows. In the <a href="patterns.html#hundred">ranking query</a>, one worker has 96 eligible positions and another has eight. Merging their candidates gives a cutoff of 70 for the top 100. The merge must count each position once, even if a speculative task returns a duplicate.</p>

@@ -63,20 +63,62 @@ def xeon(path, rounds):
             for h, name in HOSTS.items()}
 
 
-def sql(source, workers, rounds, hosts, queries):
+def sql_samples(source, workers, rounds, hosts, queries):
     runs = {}
     for host in hosts:
         with (source / f"{host}-{workers}.txt").open() as stream:
             if host == "duck":
-                groups = scaling_report.duck_medians(stream, rounds, workers, current=True)
+                groups = scaling_report.duck_samples(stream, rounds, workers, current=True)
             else:
                 groups = {}
                 for (_, query), engines in latency_report.checked_samples(stream, workers, rounds).items():
-                    groups[query] = {e: median(v for i, v in times.items() if i)
+                    groups[query] = {e: [v for i, v in times.items() if i]
                                      for e, times in engines.items()}
         matched(groups, queries, host)
         runs[host] = {q: [groups[q][reader] for reader in READERS[host]] for q in queries}
     return runs
+
+
+def clickbench(directory, relative):
+    queries = [f"CB-Q{n}" for n in range(43)]
+    engines = {
+        "df": ("df-parquet", "scandal-df-pq", "vortex-datafusion", "scandal-df-vx"),
+        "duck": ("duckdb-parquet", "scandal-duck-pq", "vortex-v1", "scandal-duck-vx"),
+    }
+    raw = {"df": defaultdict(dict), "duck": defaultdict(dict)}
+    rows = {}
+    for host, fname in (("df", "clickbench_43q_df.txt"), ("duck", "clickbench_43q_duck.txt")):
+        for line in (directory / fname).read_text().splitlines():
+            require(not line.startswith("cb43_err"), f"failed ClickBench case {line}")
+            if line.startswith("=== ") and "ClickBench 4-Way" in line:
+                setting = "partitions" if host == "df" else "threads"
+                require(f"{setting}=8, iters=3)" in line, f"unexpected ClickBench settings for {host}")
+            if not line.startswith("cb43 "):
+                continue
+            tok = dict(token.split("=", 1) for token in line.split()[1:])
+            q = tok["query"]
+            eng = tok["engine"]
+            require(tok["host"] == host and q in queries and eng not in raw[host][q],
+                    f"unexpected or repeated ClickBench entry {host} {q} {eng}")
+            require(rows.get((host, q), int(tok["rows"])) == int(tok["rows"]), "ClickBench row count mismatch")
+            rows[host, q] = int(tok["rows"])
+            raw[host][q][eng] = positive(float(tok["warm_ms"]))
+            if host == "df":
+                positive(float(tok["first_ms"]))
+    data = {"df": {}, "duck": {}}
+    for q in queries:
+        for host in ("df", "duck"):
+            require(set(raw[host][q]) == set(engines[host]), f"missing engines for {host} {q}")
+            data[host][q] = [round(raw[host][q][e], 3) for e in engines[host]]
+    return {
+        "workers": 8,
+        "rounds": 3,
+        "sources": {
+            "df": f"{relative}/clickbench_43q_df.txt",
+            "duck": f"{relative}/clickbench_43q_duck.txt",
+        },
+        "data": data,
+    }
 
 
 def summary(local):
@@ -101,19 +143,21 @@ def taxi(source, rounds):
     for path in sorted(source.glob("taxi-*.csv")):
         key, runs = taxi_report.read(path, checks, rounds)
         require(key not in samples, f"duplicate taxi file {key}")
-        samples[key] = {engine: median(values[1:]) / 1000 for engine, values in runs.items()}
+        samples[key] = {engine: [v / 1000 for v in values[1:]] for engine, values in runs.items()}
         links["/".join(key)] = path.name
     matched(samples, product(("local", "s3"), WORKLOADS, ("DF", "DuckDB")), "taxi groups")
-    pairs = {}
+    pairs, trials = {}, {}
     for host, readers in (("df", taxi_report.DF), ("duck", taxi_report.DUCK)):
         for i, fmt in enumerate(FORMATS):
             native, scan = readers[i*2:i*2+2]
-            data = {}
+            data, groups = {}, {}
             for store in ("local", "s3"):
                 rows = [samples[store, q, "DF" if host == "df" else "DuckDB"] for q in WORKLOADS]
-                data[store] = [[row.get(native), row[scan]] for row in rows]
+                groups[store] = [[row.get(native), row[scan]] for row in rows]
+                data[store] = [[median(a) if a else None, median(b)] for a, b in groups[store]]
             pairs[f"{host}-{fmt}"] = data
-    return dict(pairs=pairs, files=links, checks=checks)
+            trials[f"{host}-{fmt}"] = groups
+    return {"pairs": pairs, "samples": trials, "files": links, "checks": checks}
 
 
 def pinned_cores(path):
@@ -239,14 +283,17 @@ def read(suite, source, meta, *, publishing=False):
         return meta["results"]
     require(type(rounds) is int and rounds > 0, "invalid round count")
     if suite == "sql":
+        samples = {}
         if "recorded_in" in meta:
             local = xeon(source / "warm.csv", rounds)
         else:
             if publishing:
                 matched(meta["queries"], QUERIES, "publication query list")
                 require(meta["hosts"] == list(HOSTS), "publication requires both SQL hosts")
-            local = sql(source, meta["workers"], rounds, meta["hosts"], meta["queries"])
-        return dict(local=local, summary=summary(local))
+            samples = sql_samples(source, meta["workers"], rounds, meta["hosts"], meta["queries"])
+            local = {h: {q: list(map(median, readers)) for q, readers in groups.items()}
+                     for h, groups in samples.items()}
+        return {"local": local, "summary": summary(local), "samples": samples}
     if suite == "scaling":
         return scaling(source, meta["workers"], rounds, "recorded_in" in meta)
     if suite == "taxi":

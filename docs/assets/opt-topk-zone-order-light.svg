@@ -11,7 +11,7 @@
 <marker id="arrO" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1.5 L8.5 5 L1 8.5" fill="none" stroke="#17a653" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
 </defs>
 <rect x="0.5" y="0.5" width="1199" height="471" rx="18" fill="#fcfcf9" stroke="#e6e6e1"/>
-<text x="32" y="46" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#1d0fed" text-anchor="start" letter-spacing="0.6">ScanDAL · TopKZoneOrderRule · DataFusion</text>
+<text x="32" y="46" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#1d0fed" text-anchor="start" letter-spacing="0.6">Scandal · TopKZoneOrderRule · DataFusion</text>
 <text x="32" y="76" font-size="21" font-weight="650"><tspan font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" fill="#171716">Best-first zone scheduling for </tspan><tspan font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" fill="#1d0fed">ORDER BY … LIMIT K</tspan></text>
 <rect x="1069.5" y="52" width="98.5" height="28" rx="8" fill="#f4f3ff" stroke="#c9c5fb" stroke-width="0.8"/>
 <text x="1081.5" y="70.5" font-size="12.5"><tspan font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-weight="700" fill="#1d0fed">12.6×</tspan><tspan font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" fill="#3c3c3a" dx="6">NVMe</tspan></text>

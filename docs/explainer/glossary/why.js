@@ -5,7 +5,7 @@ SCANDAL_GLOSSARY.define("why", {
   "column-chunk": { def: "The pages for one physical column in a Parquet row group. The Parquet reader maps selected positions to the pages that contain them.", where: "why.html#pushdown", code: "" },
   "page": { def: "A unit of encoding and compression within a Parquet column chunk. An optional index supplies offsets and bounds for each page. Boundaries can differ across columns.", where: "why.html#pushdown", code: "" },
   "statistics": { def: "Summaries of values in a region, such as a minimum, maximum or null count. A format can expose these as facts about a column or a computed expression.", where: "why.html#pushdown", code: "ZoneStats" },
-  "projection": { def: "The expressions that produce the output fields. ScanDAL uses their dependencies to prune unused inputs, including the elements of a list when only its length is needed.", where: "why.html#deep", code: "" },
+  "projection": { def: "The expressions that produce the output fields. Scandal uses their dependencies to prune unused inputs, including the elements of a list when only its length is needed.", where: "why.html#deep", code: "" },
   "predicate-pushdown": { def: "Giving the scan a predicate so it can exclude regions or filter individual rows before returning results.", where: "why.html#pushdown", code: "" },
   "operator-pushdown": { def: "Delegating a computation to the scan under the query engine’s semantics. The agreement can cover projection expressions, predicates, aggregation, ordering and limits.", where: "contract.html#deep", code: "" },
   "zone": { def: "A contiguous range of positions described by a common set of statistics. One zone can correspond to a Parquet row group, a page or a Vortex block.", where: "why.html#zones", code: "" },

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720" role="img" aria-labelledby="t d">
-<title id="t">ScanDAL (Scanning Data Access Layer): one shared scan engine turns N × M readers into N + M adapters</title>
-<desc id="d">Before: every query engine builds a bespoke reader for every storage format (N × M). After: DataFusion, DuckDB, custom hosts and planned engines plug into one sans-IO Spiral Scan Engine (ScanDAL), which reads Vortex, Parquet, Iceberg and .duckdb (N + M).</desc>
+<title id="t">Scandal: one shared scan engine turns N × M readers into N + M adapters</title>
+<desc id="d">Before: every query engine builds a bespoke reader for every storage format (N × M). After: DataFusion, DuckDB, custom hosts and planned engines plug into one sans-IO Spiral Scan Engine (Scandal), which reads Vortex, Parquet, Iceberg and .duckdb (N + M).</desc>
 <defs>
 <linearGradient id="core" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1d0fed"/><stop offset="1" stop-color="#5a4ff3"/></linearGradient>
 <linearGradient id="inL" gradientUnits="userSpaceOnUse" x1="548" y1="0" x2="618" y2="0"><stop offset="0" stop-color="#c8c8c3"/><stop offset="1" stop-color="#1d0fed"/></linearGradient>
@@ -9,7 +9,7 @@
 <clipPath id="coreclip"><rect x="618" y="176" width="340" height="488" rx="14"/></clipPath>
 </defs>
 <rect x="0.5" y="0.5" width="1279" height="719" rx="18" fill="#fcfcf9" stroke="#e6e6e1"/>
-<text x="32" y="50" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#1d0fed" text-anchor="start" letter-spacing="1.2">ScanDAL · SCANNING DATA ACCESS LAYER</text>
+<text x="32" y="50" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#1d0fed" text-anchor="start" letter-spacing="1.2">Scandal · SCANNING DATA ACCESS LAYER</text>
 <text x="32" y="80" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="22" font-weight="650" fill="#171716">From <tspan fill="#d9480f">N × M</tspan> bespoke readers to one <tspan fill="#1d0fed">N + M</tspan> scan engine</text>
 <line x1="824" y1="68" x2="844" y2="68" stroke="#1d0fed" stroke-width="2" stroke-linecap="round"/>
 <text x="851" y="72" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#6b6b68" text-anchor="start">shipping</text>
@@ -141,7 +141,7 @@
 <rect x="618" y="176" width="340" height="488" rx="14" fill="#f4f3ff"/>
 <rect x="618" y="176" width="340" height="66" fill="url(#core)" clip-path="url(#coreclip)"/>
 <rect x="618.5" y="176.5" width="339" height="487" rx="13.5" fill="none" stroke="#c9c5fb"/>
-<text x="640" y="203" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="17" font-weight="650" fill="#ffffff" text-anchor="start">Spiral ScanDAL</text>
+<text x="640" y="203" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="17" font-weight="650" fill="#ffffff" text-anchor="start">Spiral Scandal</text>
 <text x="640" y="226" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="400" fill="#ffffff" text-anchor="start" fill-opacity="0.78">Scanning Data Access Layer · sans-IO Rust core</text>
 <rect x="860.6" y="186" width="75.4" height="22" rx="6" fill="#ffffff" fill-opacity="0.14" stroke="#ffffff" stroke-opacity="0.45"/>
 <text x="898.3" y="201" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#ffffff" text-anchor="middle">enum Plan</text>

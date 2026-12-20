@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <meta name="description" content="A shared scan engine for DataFusion and DuckDB. Explore Parquet and Vortex benchmarks, integration guides and the interactive book.">
-<title>ScanDAL · A scan engine for columnar data</title>
+<title>Scandal · A scan engine for columnar data</title>
 <link rel="icon" href="explainer/assets/favicon.svg">
 <script src="explainer/appearance.js"></script>
 <link rel="stylesheet" href="explainer/styles.css">
@@ -19,9 +19,9 @@
 <main id="main">
 <header class="intro">
   <div>
-    <h1>ScanDAL</h1>
+    <h1>Scandal</h1>
     <p class="lead">A scan engine for columnar data.</p>
-    <p>ScanDAL lets DataFusion and DuckDB share the same planner for reading Parquet and Vortex files. It decides which data to read, what to compute and when to stop.</p>
+    <p>We’re rebuilding Vortex’s scan engine. Scandal lets DataFusion and DuckDB share a planner for reading Parquet and Vortex files. It decides which data to read, what to compute and when to stop.</p>
     <div class="links"><a class="primary" href="docs.html">Get started</a><a href="explainer/index.html">Read the book</a></div>
   </div>
   <div class="layers" aria-hidden="true"></div>
@@ -33,7 +33,7 @@
   <noscript>See the <a href="results.md#taxi">full taxi results</a> for local and remote timings.</noscript>
 </figure>
 <p class="note"><span data-source="taxi"></span>. Each chart has its own time scale. <a href="benchmarks.html#method">How we measured</a></p>
-<div class="links"><a href="benchmarks.html">Explore all benchmarks →</a><a href="benchmarks.html#local">TPC-H and ClickBench →</a></div>
+<div class="links"><a href="benchmarks.html">Browse all studies →</a><a href="benchmark-storage.html">Taxi results →</a><a href="benchmark-sql.html">TPC-H and ClickBench →</a></div>
 
 <h2 id="architecture">How it works</h2>
 <p>A query engine knows which rows it needs. A file format knows where those rows live. A scan engine brings the two together. Each engine supplies one adapter and each format describes its layout once.</p>
@@ -48,14 +48,16 @@
   <dt><a href="explainer/vortex.html">Compressed execution</a></dt>
   <dd>If a million rows share a dictionary of a hundred cities, the scan can evaluate a filter on the hundred names and reuse the answers.</dd>
   <dt><a href="explainer/hosts.html">Sans-IO execution</a></dt>
-  <dd>ScanDAL requests reads and computation. The host supplies memory, schedules work and reports completions.</dd>
+  <dd>Scandal requests reads and computation. The host supplies memory, schedules work and reports completions.</dd>
 </dl>
 
 <h2 id="integrations">Integrations</h2>
-<p>ScanDAL is an experimental rebuild of the Vortex scan engine. This repository hosts the prototype while we work toward integration into Vortex.</p>
+<p>Scandal is an experimental rebuild of the Vortex scan engine. This repository hosts the prototype while we work toward integration into Vortex.</p>
 <dl class="topics">
   <dt><a href="docs.html#datafusion">DataFusion</a></dt><dd>Register Parquet and Vortex tables and opt into optimizer rules for pushdown.</dd>
-  <dt><a href="docs.html#duckdb">DuckDB</a></dt><dd>Compare native Parquet and Vortex v1 with ScanDAL in the DuckDB harness.</dd>
+  <dt><a href="docs.html#duckdb">DuckDB</a></dt><dd>Compare native Parquet and Vortex v1 with Scandal in the DuckDB harness.</dd>
+  <dt><a href="benchmark-lance.html">Lance</a></dt><dd>Compare unindexed table and file scans with the native Lance scanner.</dd>
+  <dt><a href="benchmark-iceberg.html">Iceberg</a></dt><dd>Compare opening a snapshot, reading data and skipping positional deletes.</dd>
   <dt><a href="docs.html#extend">Other engines and formats</a></dt><dd>Implement a host or expose a new layout. Iceberg and DuckDB storage support is experimental.</dd>
 </dl>
 

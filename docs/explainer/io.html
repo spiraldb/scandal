@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>Physical I/O optimization · The ScanDAL Explainer</title>
+<title>Physical I/O optimization · The Scandal Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 <style>
@@ -72,7 +72,7 @@ One        [0,--------------------------------29)</code></pre>
 
     <h2 id="interest">Shared reads</h2>
     <p>A flight tracks one submitted read and the consumers waiting for it. A second request for the same representation of the same object version can share the flight wherever their byte ranges overlap. For a flight covering [0, 16), a request for [8, 24) still needs [16, 24). A cache entry has the same identity requirements. Replacing the object invalidates the old bytes even when all the offsets still fit.</p>
-    <p>A tighter score cutoff can eliminate a subscriber while the description read is queued. ScanDAL recomputes the range for the remaining subscribers. After submission a single remaining winner keeps the transfer alive. If all subscribers leave, ScanDAL requests cancellation where supported and retains the reservation until the host retires the transfer.</p>
+    <p>A tighter score cutoff can eliminate a subscriber while the description read is queued. Scandal recomputes the range for the remaining subscribers. After submission a single remaining winner keeps the transfer alive. If all subscribers leave, Scandal requests cancellation where supported and retains the reservation until the host retires the transfer.</p>
 
     <h2 id="gap-slabs">The lifetime of a gap</h2>
     <p>A <a class="term" data-term="gap-slab" href="glossary.html#g-gap-slab">gap slab</a> keeps a merged allocation available for nearby requests. In the 64-byte example a subsequent request for [20, 24) hits the gap. Holding the slab costs 64 bytes even when only four are wanted. Dropping it under pressure trades a possible second transfer for immediate headroom.</p>

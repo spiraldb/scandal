@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>Observability and explainability · The ScanDAL Explainer</title>
+<title>Observability and explainability · The Scandal Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -57,7 +57,7 @@
     <p>At 5 ms the worker releases P’s 32 bytes of scores and reserves 180 for the gathers. H still holds 3,456, so input peaks at 3,636 bytes. A consumer that accepts H’s rows immediately releases that reservation while the worker waits for both gathers to restore P’s rank order.</p>
 
     <h2 id="join">Reuse of join keys</h2>
-    <p>ScanDAL reads the 32-byte customer vector [88, 120) and keeps it for projection. The complete key set {10, 40} selects positions [0, 2, 5, 6]. These rows require [0, 88), [120, 152), [160, 192), [224, 256) and [320, 384). Including the key read, the scan transfers <strong>280 bytes</strong>. The counters cover the <code>orders</code> side of the join.</p>
+    <p>Scandal reads the 32-byte customer vector [88, 120) and keeps it for projection. The complete key set {10, 40} selects positions [0, 2, 5, 6]. These rows require [0, 88), [120, 152), [160, 192), [224, 256) and [320, 384). Including the key read, the scan transfers <strong>280 bytes</strong>. The counters cover the <code>orders</code> side of the join.</p>
     <p>A grant for 128 bytes of input fits the retained 32 and the 88-byte prefix together. The worker releases the prefix after compacting the selected values into separately charged output. The next 96 bytes plus the retained 32 fill the input grant. The final 64 bytes fit once the worker releases those 96. The engine probes the hash table, attaches customer columns and emits four joined rows. Repeated customer 10 survives three times.</p>
 
     <h2 id="explain">Physical bytes and estimated savings</h2>

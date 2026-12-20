@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>The anatomy of a layout · The ScanDAL Explainer</title>
+<title>The anatomy of a layout · The Scandal Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -44,22 +44,22 @@ WHERE country = &#x27;US&#x27;
                   └─ Leaf      price</code></pre>
     <p>The Iceberg reader supplies the outer sequences and a reference to P. The Parquet reader interprets P’s footer and describes each row group as a <code>Struct</code>. Only the three fields used by the query appear here.</p>
     <p>A <code>Zoned</code> <a class="term" data-term="wrapper-node" href="glossary.html#g-wrapper-node">wrapper</a> associates a <code>ZoneSource</code> with its child. The outer wrapper exposes statistics for the entire row group. The inner one exposes bounds for individual pages of <code>quantity</code> and the row ranges they cover. A single wrapper can describe many pages.</p>
-    <p>For <code>quantity &gt; 10</code>, the group maximum of 30 leaves the group in contention. The first page’s maximum of 8 rules out positions 0 and 1. ScanDAL can remove those positions from the price selection even though the price pages have <a href="why.html#zones">different boundaries</a>. If the group maximum were 8, the scan could skip the entire group without fetching the page index.</p>
+    <p>For <code>quantity &gt; 10</code>, the group maximum of 30 leaves the group in contention. The first page’s maximum of 8 rules out positions 0 and 1. Scandal can remove those positions from the price selection even though the price pages have <a href="why.html#zones">different boundaries</a>. If the group maximum were 8, the scan could skip the entire group without fetching the page index.</p>
 
     <p>We call the translation from a format’s structures into these common nodes <a class="term" data-term="lowering" href="glossary.html#g-lowering">lowering</a>. Each format supplies its own <a class="term" data-term="lowerer" href="glossary.html#g-lowerer">lowerer</a>. A pleasant consequence is that the code that selects rows from a sequence works equally well on a list of files, a set of Parquet row groups or the chunks of a Vortex array.</p>
 
     <h3 id="horizontal">Row partitions and field boundaries</h3>
-    <p>A <code>PartitionSequence</code> partitions rows horizontally. To find row 5 in two successive groups of four rows, ScanDAL subtracts the first group’s extent and requests row 1 from the second. A <code>Struct</code> partitions the same rows vertically. Projecting row 5 requests position 5 from each selected field, even if their storage boundaries differ.</p>
+    <p>A <code>PartitionSequence</code> partitions rows horizontally. To find row 5 in two successive groups of four rows, Scandal subtracts the first group’s extent and requests row 1 from the second. A <code>Struct</code> partitions the same rows vertically. Projecting row 5 requests position 5 from each selected field, even if their storage boundaries differ.</p>
     <pre><code>Position    0 1 2 3 4 5 6 7
 Country    [0 1 2][3 4 5 6 7]
 Quantity   [0 1][2 3][4 5][6 7]
 Price      [0 1 2 3][4 5 6 7]</code></pre>
-    <p>Rows 2 through 5, written [2, 6), span two chunks in each of two columns. The second chunk of <code>country</code> begins at 3 and the second chunk of <code>price</code> begins at 4. Pairing their first elements gives the destination from row 3 and the price from row 4. ScanDAL can split the work at positions 3 and 4, giving [2, 3), [3, 4) and [4, 6). Each of those ranges now lies inside one chunk of every field.</p>
+    <p>Rows 2 through 5, written [2, 6), span two chunks in each of two columns. The second chunk of <code>country</code> begins at 3 and the second chunk of <code>price</code> begins at 4. Pairing their first elements gives the destination from row 3 and the price from row 4. Scandal can split the work at positions 3 and 4, giving [2, 3), [3, 4) and [4, 6). Each of those ranges now lies inside one chunk of every field.</p>
 
     <h3 id="indirect">Child arrays with different coordinates</h3>
     <p>A <code>Dict</code> stores one code per row, but its values occupy a separate array. If the code at row 5 is 1, the corresponding value is at position 1. A <code>List</code> uses two offsets to map a row to a range of elements. Both are <a href="domains.html">row transformations</a>. A nullable <code>Struct</code> keeps its children aligned but can hide a child value through its own validity bit.</p>
     <h3 id="statistics">The scope of an index</h3>
-    <p>A Vortex zone map and a Parquet page index can both supply bounds over ranges of rows in a field. For the same bounds and coverage, ScanDAL derives the same <a href="plan.html#falsify-rules">proofs</a>. The formats can differ in where the ranges start and end, what statistics are available and what it costs to obtain them.</p>
+    <p>A Vortex zone map and a Parquet page index can both supply bounds over ranges of rows in a field. For the same bounds and coverage, Scandal derives the same <a href="plan.html#falsify-rules">proofs</a>. The formats can differ in where the ranges start and end, what statistics are available and what it costs to obtain them.</p>
     <p><code>Plan::Indexed</code> independently attaches a <code>SecondaryIndex</code> such as a Bloom filter. The same child can have both wrappers or either one alone. Removing an optional source may change the reads but must preserve the answer.</p>
     <p><code>Plan::Zoned</code> binds statistics to the retained rows. Resident answers can use different page boundaries for each column. Only a partition with verified coverage can prune rows during execution. A whole-file sum can survive lowering only if the same physical rows remain in order and visibility permits it.</p>
     <p><code>Plan::Selected</code> restricts the query’s candidates. <code>Plan::Deleted</code> enforces stored visibility. Both preserve original physical positions. Selecting fewer rows does not prove a predicate or count as a stored delete.</p>
@@ -112,7 +112,7 @@ Next demand in P          Price at 5           Payload at 3, 5, 6, 7</code></pre
 [120, 152)  score         eight 32-bit integers
 [160, 416)  description   eight 32-byte slots</code></pre>
     <p>The gaps are padding. The price array starts at byte 24 and occupies 8 × 8 = 64 bytes. A dense scan of this column can request [24, 88) in one operation. If just position 5 survives the filter, its price starts at 24 + 5 × 8 = 64. The leaf can request [64, 72) and decode the integer 500.</p>
-    <p>If the last four prices share a compressed page with no restart point, reading position 5 requires that whole page. ScanDAL asks the leaf for the ranges because the number of selected rows alone tells us neither the size of the page nor where decoding can start.</p>
+    <p>If the last four prices share a compressed page with no restart point, reading position 5 requires that whole page. Scandal asks the leaf for the ranges because the number of selected rows alone tells us neither the size of the page nor where decoding can start.</p>
   </section>
 </main>
 <div id="sp-chapter-foot"></div>

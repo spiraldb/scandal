@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>Integrating a query engine · The ScanDAL Explainer</title>
+<title>Integrating a query engine · The Scandal Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -16,7 +16,7 @@
   <header class="chapter-head">
     <p class="eyebrow"><a href="index.html#part-5">Part V — Integration</a> · Chapter 20</p>
     <h1>Integrating a query engine</h1>
-    <p class="lede">There are two translations involved in integrating a query engine. We translate part of the engine’s plan into a scan request, then use ScanDAL’s reply to work out which operators the engine still needs. The second translation also tells us what kind of data has to cross the boundary.</p>
+    <p class="lede">There are two translations involved in integrating a query engine. We translate part of the engine’s plan into a scan request, then use Scandal’s reply to work out which operators the engine still needs. The second translation also tells us what kind of data has to cross the boundary.</p>
   </header>
   <nav class="toc" aria-label="On this page"></nav>
   <section class="prose">
@@ -34,7 +34,7 @@ Quantity       15      30      20
 Amount      5,250  13,500  10,000</code></pre>
 
     <h3 id="agreement">Optimizer decisions</h3>
-    <p>The <a href="contract.html#boundary">scan agreement</a> tells the optimizer which operators it can remove. If ScanDAL applies both predicates exactly and returns <code>price * quantity</code> as a column called <code>amount</code>, the engine keeps only the sum. Its input is a single column, even though the scan reads three.</p>
+    <p>The <a href="contract.html#boundary">scan agreement</a> tells the optimizer which operators it can remove. If Scandal applies both predicates exactly and returns <code>price * quantity</code> as a column called <code>amount</code>, the engine keeps only the sum. Its input is a single column, even though the scan reads three.</p>
     <p>If the engine accepts <a href="aggregation.html#boundary">partial states</a>, it keeps the merge and finalization steps. It removes both only when the scan guarantees a final sum over the entire input.</p>
     <p>The adapter chooses the output before preparing the scan. For example, a rule that pushes partial aggregation must keep a finalizer in the engine plan. It can use <code>ScanRequest::new_with_session</code> when the session supplies extension rules.</p>
     <pre><code>use scandal::operator::scan::ScanRequest;

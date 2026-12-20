@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>Ordering, traversal and early termination · The ScanDAL Explainer</title>
+<title>Ordering, traversal and early termination · The Scandal Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -46,7 +46,7 @@ Score search         E → B → F → …</code></pre>
     <pre><code>                     Positions        Scores
 File order            3  5  6  7       80  90 100  70
 Rank order            6  5  3  7      100  90  80  70</code></pre>
-    <p>The format can gather positions 5, 6 and 7 together. ScanDAL keeps the <a href="materialization.html#rank">rank of each position</a> because neither file order nor completion order guarantees score order.</p>
+    <p>The format can gather positions 5, 6 and 7 together. Scandal keeps the <a href="materialization.html#rank">rank of each position</a> because neither file order nor completion order guarantees score order.</p>
   </section>
   <section class="prose">
 
@@ -60,7 +60,7 @@ ORDER BY id ASC LIMIT 2</code></pre>
     <pre><code>SELECT id, description FROM orders_p
 WHERE quantity &gt; 10
 ORDER BY price DESC NULLS LAST, id ASC LIMIT 2</code></pre>
-    <p>ScanDAL chooses the <strong>subtree ranking</strong> using the highest price each block can contain. A high price helps establish a cutoff early. The query still requires sorting the qualifying rows by price and then by ID. All prices in this file are non-null.</p>
+    <p>Scandal chooses the <strong>subtree ranking</strong> using the highest price each block can contain. A high price helps establish a cutoff early. The query still requires sorting the qualifying rows by price and then by ID. All prices in this file are non-null.</p>
     <div class="tbl-scroll">
       <table class="tbl stack">
         <thead><tr><th>Block</th><th>Bound</th><th>Qualifying rows so far</th><th>Next decision</th></tr></thead>
@@ -77,7 +77,7 @@ ORDER BY price DESC NULLS LAST, id ASC LIMIT 2</code></pre>
     <p>The cutoff must come from two <strong>eligible</strong> rows. If a <a href="contract.html#deep">residual filter</a> can still disqualify one of them, we may need a row we’ve just discarded.</p>
 
     <h3 id="hydrate">Deferred payloads</h3>
-    <p>ScanDAL retains each candidate’s sort key and its address in the snapshot. Once the winners are known, the format maps their addresses to the ranges needed for descriptions. Those reads can finish in either order. In the original example C’s description belongs in slot 1 even if it arrives before D’s, because row 6 ranks ahead of row 5.</p>
+    <p>Scandal retains each candidate’s sort key and its address in the snapshot. Once the winners are known, the format maps their addresses to the ranges needed for descriptions. Those reads can finish in either order. In the original example C’s description belongs in slot 1 even if it arrives before D’s, because row 6 ranks ahead of row 5.</p>
     <p>On a million-file table the two winners may need only two descriptions. Finding them can still require inspecting a million bounds. A manifest with a maximum of 450 lets the planner exclude all its children once the cutoff reaches 500, even if none of their individual bounds have been read.</p>
 
     <p>DataFusion’s experimental Top-K rewrite can wrap a narrow scan and a <code>scandal::operator::probe::RandomProbe</code> in one query. The host submits a <code>RandomProbeWave</code> with <code>push_input</code> and closes input with <code>finish_input()</code>. A <code>RandomProbeBatch</code> retains request indices, the found mask and original wave length, even when every lookup misses. The C adapter can instead return on <code>NeedInput</code> and reuse the probe for later calls.</p>
@@ -131,7 +131,7 @@ newer               [6, 8]             [13, 14]</code></pre>
 
     <h2 id="deletes">File versions and position deletes</h2>
     <p>A <a class="term" data-term="positional-delete" href="glossary.html#g-positional-delete">positional delete</a> addresses a specific file version. A <a class="term" data-term="deletion-vector" href="glossary.html#g-deletion-vector">deletion vector</a> can represent many such positions. In a <a href="domains.html#visibility">version of P</a> split into two four-row files F and G, deleting G’s local row 2 removes original row 6 before it enters the ranking. The winners become 5 and 3. In the <a href="plan.html#three-states">price sum</a> for quantities above 10, subtract 700 from 2,000 to get 1,300. US revenue stays at 28,750 because row 6 ships to the UK.</p>
-    <p>Choosing two winners before applying the delete leaves just one. Applying it to positions in a compacted array can remove a different row. ScanDAL keeps the original address through selection, checks visibility before counting a winner and retrieves the description from the same snapshot.</p>
+    <p>Choosing two winners before applying the delete leaves just one. Applying it to positions in a compacted array can remove a different row. Scandal keeps the original address through selection, checks visibility before counting a winner and retrieves the description from the same snapshot.</p>
   </section>
 </main>
 <div id="sp-chapter-foot"></div>

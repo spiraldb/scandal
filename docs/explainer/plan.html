@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>Evidence and proofs · The ScanDAL Explainer</title>
+<title>Evidence and proofs · The Scandal Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 <style>
@@ -20,7 +20,7 @@
   <header class="chapter-head">
     <p class="eyebrow"><a href="index.html#part-2">Part II — Planning a scan</a> · Chapter 6</p>
     <h1>Evidence and proofs</h1>
-    <p class="lede">In ScanDAL we use the term <em>evidence</em> to describe what we know about a collection of rows without necessarily having to read them. This includes statistics, indexes, partition values and the results of earlier computations. What we can deduce from this evidence depends on the query we’re running. We call such a deduction a <em>proof</em>.</p>
+    <p class="lede">In Scandal we use the term <em>evidence</em> to describe what we know about a collection of rows without necessarily having to read them. This includes statistics, indexes, partition values and the results of earlier computations. What we can deduce from this evidence depends on the query we’re running. We call such a deduction a <em>proof</em>.</p>
   </header>
   <nav class="toc" aria-label="On this page"></nav>
   <section class="prose">
@@ -82,12 +82,12 @@ WHERE quantity &gt; 10</code></pre>
       │  ├─ Leaf       codes
       │  └─ Leaf       dictionary · 128 KiB
       └─ Leaf          price</code></pre>
-    <p>The page index for <code>quantity</code> occupies 24&nbsp;KiB. Its location and size are in the footer, so the reader can tell ScanDAL what it costs to fetch the index before issuing a read. If the row group statistics already rule out the group, we can skip that read entirely.</p>
+    <p>The page index for <code>quantity</code> occupies 24&nbsp;KiB. Its location and size are in the footer, so the reader can tell Scandal what it costs to fetch the index before issuing a read. If the row group statistics already rule out the group, we can skip that read entirely.</p>
     <p>The Bloom filter uses a separate <code>Plan::Indexed</code> wrapper. A <code>SecondaryIndex</code> can offer a cost with <code>index_cost</code> and answer through <code>eval_index</code>. A provider that can reuse work across lookups may instead return a <code>PreparedIndex</code> from <code>prepare_index</code>. Neither interface requires a zone map.</p>
     <p>The maximum of <code>quantity</code> is resident. A test for customer 1234 may require a 64 KiB read. The scheduler can compare that cost with reading customer IDs directly. Two tests on different IDs can share one physical transfer.</p>
 
     <h3 id="scope">The scope of a statistic</h3>
-    <p>We identify a statistic by the expression it summarizes and the Vortex aggregate applied to that expression. This lets a format offer <code>Min(price * quantity)</code> without requiring ScanDAL to keep a list of all the statistics a format might conceivably store. The bound expression in this simplified sketch includes the types and arithmetic rules that give the product its meaning.</p>
+    <p>We identify a statistic by the expression it summarizes and the Vortex aggregate applied to that expression. This lets a format offer <code>Min(price * quantity)</code> without requiring Scandal to keep a list of all the statistics a format might conceivably store. The bound expression in this simplified sketch includes the types and arithmetic rules that give the product its meaning.</p>
     <pre><code>struct StatRequest {
     input: BoundExpression,
     aggregate: AggregateFnRef,

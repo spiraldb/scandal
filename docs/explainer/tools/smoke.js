@@ -70,7 +70,7 @@ for (const p of pages) {
   if (chapter) {
     if (!html.includes('data-chapter="' + chapter.id + '"') ||
         !html.includes('<h1>' + chapter.title + '</h1>') ||
-        !html.includes('<title>' + chapter.title + ' · The ScanDAL Explainer</title>'))
+        !html.includes('<title>' + chapter.title + ' · The Scandal Explainer</title>'))
       fail(p + ": page title or chapter ID disagrees with menu");
     const figs = [...html.matchAll(/<figure [^>]*id="([^"]+)"[^>]*data-fig="([^"]+)"/g)];
     if (figs.length) {
@@ -114,7 +114,7 @@ for (const p of pages) {
   const siteFiles = fs.readdirSync(path.dirname(dir)).filter(f => f.endsWith(".html")).map(f => "../" + f);
   for (const f of htmlFiles.concat(siteFiles)) ids[f] = new Set([...fs.readFileSync(path.join(dir, f), "utf8").matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
   const refs = [];
-  const scan = (file, text) => { for (const m of text.matchAll(/((?:\.\.\/)?[a-z]+\.html)#([A-Za-z0-9_-]+)/g)) refs.push([file, m[1], m[2]]); };
+  const scan = (file, text) => { for (const m of text.matchAll(/((?:\.\.\/)?[a-z0-9-]+\.html)#([A-Za-z0-9_-]+)/g)) refs.push([file, m[1], m[2]]); };
   for (const f of htmlFiles) scan(f, fs.readFileSync(path.join(dir, f), "utf8"));
   for (const sub of ["figs", "glossary"]) for (const f of fs.readdirSync(path.join(dir, sub))) scan(sub + "/" + f, fs.readFileSync(path.join(dir, sub, f), "utf8"));
   let bad = 0;
