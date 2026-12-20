@@ -11,6 +11,7 @@ use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::chunked::ChunkedArray;
 use vortex_array::arrays::extension::{Extension, ExtensionArrayExt};
 use vortex_array::arrays::filter::FilterArray;
+use vortex_array::arrays::slice::SliceArray;
 use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_buffer::BufferAllocatorRef;
@@ -19,8 +20,7 @@ use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use super::{
-    ParquetPage, ParquetPageData, ParquetPageDict, decode_dict_payload, is_supported_page,
-    register_parquet_page_kernels,
+    ParquetPage, ParquetPageData, ParquetPageDict, is_supported_page, register_parquet_page_kernels,
 };
 use crate::pages::array_reader::SingleColumnRowGroup;
 use crate::pages::{DefLevelSplitter, ParquetDictDecoder};
@@ -35,10 +35,17 @@ fn parquet_page_session() -> &'static VortexSession {
     &SESSION
 }
 
+enum PageSelectionPlan {
+    Skip,
+    All,
+    Slice(Range<usize>),
+    Filter(Mask),
+}
+
 impl SingleColumnRowGroup<'_> {
     /// Decodes a flat required (`max_def_level == 0`) Parquet column chunk by skipping untouched
     /// pages before decompression, wrapping each touched supported page as a [`ParquetPage`], and
-    /// executing standard Vortex `Filter` / `execute::<Canonical>`.
+    /// executing standard Vortex `Filter` / `Slice` / `execute::<Canonical>`.
     ///
     /// Returns `Ok(None)` when the column encounters an unsupported encoding (e.g. `DELTA_*`,
     /// `BYTE_STREAM_SPLIT`) or lacks page row counts so callers fall back to `ArrayReader`.
@@ -89,7 +96,7 @@ impl SingleColumnRowGroup<'_> {
                 continue;
             }
             let page_end = page_start + n as u64;
-            let mask = page_mask(
+            let plan = page_selection(
                 rows,
                 runs,
                 self.window_range.start,
@@ -100,10 +107,10 @@ impl SingleColumnRowGroup<'_> {
             );
             page_start = page_end;
 
-            let Some(mask) = mask else {
+            if matches!(plan, PageSelectionPlan::Skip) {
                 reader.skip_next_page().map_err(|e| vortex_err!("{e}"))?;
                 continue;
-            };
+            }
 
             let page = reader
                 .get_next_page()
@@ -131,8 +138,13 @@ impl SingleColumnRowGroup<'_> {
                             .ok_or_else(|| vortex_err!("Missing Parquet dictionary page"))?,
                     };
                     let (payload, dict_len) = ParquetDictDecoder::dictionary_payload(&dict_page)?;
-                    let decoded =
-                        decode_dict_payload(payload.clone(), dict_len, phys, type_length, dtype)?;
+                    let decoded = ParquetPageDict::try_decode(
+                        payload.clone(),
+                        dict_len,
+                        phys,
+                        type_length,
+                        dtype,
+                    )?;
                     dict = Some(Arc::new(decoded));
                 }
                 dict.clone()
@@ -143,10 +155,14 @@ impl SingleColumnRowGroup<'_> {
             let (bytes, _) = DefLevelSplitter::split_flat_page(&page, 0)?;
             let data = ParquetPageData::new(bytes, encoding, phys, type_length, n, page_dict);
             let page_arr = ParquetPage::try_new(data, dtype.clone(), n)?;
-            let chunk = match mask {
-                Mask::AllTrue(_) => page_arr.execute::<Canonical>(&mut ctx)?.into_array(),
-                Mask::AllFalse(_) => continue,
-                Mask::Values(_) => FilterArray::try_new(page_arr, mask)?
+            let chunk = match plan {
+                PageSelectionPlan::Skip => continue,
+                PageSelectionPlan::All => page_arr.execute::<Canonical>(&mut ctx)?.into_array(),
+                PageSelectionPlan::Slice(range) => SliceArray::new(page_arr, range)
+                    .into_array()
+                    .execute::<Canonical>(&mut ctx)?
+                    .into_array(),
+                PageSelectionPlan::Filter(mask) => FilterArray::try_new(page_arr, mask)?
                     .into_array()
                     .execute::<Canonical>(&mut ctx)?
                     .into_array(),
@@ -190,9 +206,9 @@ impl SingleColumnRowGroup<'_> {
     }
 }
 
-/// Computes the page-local [`Mask`] over `[page_start .. page_end)`, returning `None` if no row
-/// in this page is selected.
-fn page_mask(
+/// Computes the page-local selection plan over `[page_start .. page_end)`, emitting
+/// `Slice(s..e)` for single contiguous sub-page ranges without allocating a `BitBuffer`.
+fn page_selection(
     rows: &RowSet,
     runs: Option<&[Range<u64>]>,
     window_start: u64,
@@ -200,16 +216,17 @@ fn page_mask(
     last_needed_row: u64,
     page_start: u64,
     page_end: u64,
-) -> Option<Mask> {
+) -> PageSelectionPlan {
     let lo = page_start.max(first_needed_row);
     let hi = page_end.min(last_needed_row);
     if lo >= hi {
-        return None;
+        return PageSelectionPlan::Skip;
     }
-    let page_len = usize::try_from(page_end - page_start).ok()?;
+    let Ok(page_len) = usize::try_from(page_end - page_start) else {
+        return PageSelectionPlan::Skip;
+    };
     if let Some(runs) = runs {
-        let mut selected = false;
-        let mut all_true = true;
+        let mut first_span: Option<(usize, usize)> = None;
         let mut bits: Option<vortex_buffer::BitBufferMut> = None;
         for r in runs {
             if r.end <= lo {
@@ -218,49 +235,65 @@ fn page_mask(
             if r.start >= hi {
                 break;
             }
-            let s = usize::try_from(r.start.max(lo) - page_start).ok()?;
-            let e = usize::try_from(r.end.min(hi) - page_start).ok()?;
+            let Ok(s) = usize::try_from(r.start.max(lo) - page_start) else {
+                return PageSelectionPlan::Skip;
+            };
+            let Ok(e) = usize::try_from(r.end.min(hi) - page_start) else {
+                return PageSelectionPlan::Skip;
+            };
             if s == 0 && e == page_len {
-                return Some(Mask::AllTrue(page_len));
+                return PageSelectionPlan::All;
             }
-            selected = true;
-            all_true = false;
-            let buf = bits.get_or_insert_with(|| vortex_buffer::BitBufferMut::new_unset(page_len));
-            for i in s..e {
-                buf.set(i);
+            if let Some((fs, fe)) = first_span {
+                let buf = bits.get_or_insert_with(|| {
+                    let mut b = vortex_buffer::BitBufferMut::new_unset(page_len);
+                    for i in fs..fe {
+                        b.set(i);
+                    }
+                    b
+                });
+                for i in s..e {
+                    buf.set(i);
+                }
+            } else {
+                first_span = Some((s, e));
             }
         }
-        if !selected {
-            return None;
+        if let Some(b) = bits {
+            return PageSelectionPlan::Filter(Mask::from_buffer(b.freeze()));
         }
-        if all_true {
-            return Some(Mask::AllTrue(page_len));
-        }
-        return bits.map(|b| Mask::from_buffer(b.freeze()));
+        return match first_span {
+            Some((s, e)) => PageSelectionPlan::Slice(s..e),
+            None => PageSelectionPlan::Skip,
+        };
     }
 
     let local = (lo - window_start)..(hi - window_start);
-    let sub = rows.slice_to_mask(local)?;
+    let Some(sub) = rows.slice_to_mask(local) else {
+        return PageSelectionPlan::Skip;
+    };
     if sub.all_false() {
-        return None;
+        return PageSelectionPlan::Skip;
     }
     if lo == page_start && hi == page_end {
-        return Some(sub);
+        return if sub.all_true() {
+            PageSelectionPlan::All
+        } else {
+            PageSelectionPlan::Filter(sub)
+        };
     }
-    let offset = usize::try_from(lo - page_start).ok()?;
-    let mut buf = vortex_buffer::BitBufferMut::new_unset(page_len);
+    let Ok(offset) = usize::try_from(lo - page_start) else {
+        return PageSelectionPlan::Skip;
+    };
     match sub.bit_buffer() {
-        vortex_mask::AllOr::All => {
-            for i in offset..offset + sub.len() {
-                buf.set(i);
-            }
-        }
-        vortex_mask::AllOr::None => return None,
+        vortex_mask::AllOr::All => PageSelectionPlan::Slice(offset..offset + sub.len()),
+        vortex_mask::AllOr::None => PageSelectionPlan::Skip,
         vortex_mask::AllOr::Some(b) => {
+            let mut buf = vortex_buffer::BitBufferMut::new_unset(page_len);
             for i in b.set_indices() {
                 buf.set(offset + i);
             }
+            PageSelectionPlan::Filter(Mask::from_buffer(buf.freeze()))
         }
     }
-    Some(Mask::from_buffer(buf.freeze()))
 }

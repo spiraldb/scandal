@@ -1020,10 +1020,25 @@ impl FastSequentialPageReader {
     }
 
     pub(crate) fn supports_deferred_dictionary(&self) -> bool {
-        if let Some(fb) = &self.fallback {
-            return self.deferred_dict.is_some() || fb.supports_deferred_dictionary();
+        if self.deferred_dict.is_some() {
+            return true;
         }
-        self.deferred_dict.is_some()
+        if let Some(fb) = &self.fallback {
+            return fb.supports_deferred_dictionary();
+        }
+        if self.at_eof() {
+            return false;
+        }
+        let rem = &self.bytes[self.cursor..];
+        let Some((header_len, _uncomp_len, comp_len, sub, _crc)) =
+            FastPageDecompressor::parse_header(rem)
+        else {
+            return false;
+        };
+        let Some(page_len) = header_len.checked_add(comp_len) else {
+            return false;
+        };
+        page_len <= rem.len() && matches!(sub, ParsedSubHeader::Dict { .. })
     }
 
     pub(crate) fn take_deferred_dictionary(&mut self) -> Result<Option<Page>, ParquetError> {

@@ -29,7 +29,15 @@ impl TableBindState {
         if !self.bind.aggregates.is_empty() || self.bind.unnest.is_some() {
             return None;
         }
-        let file = self.snapshot()?;
+        let Some(file) = self.snapshot() else {
+            // Multi-file tables have no single snapshot, but non-nullable schema
+            // columns are still guaranteed null-free across every file.
+            let col = self.bind.columns.get(column)?;
+            return (!col.dtype.is_nullable()).then_some(DuckDbScanStats {
+                no_nulls: true,
+                ..Default::default()
+            });
+        };
         let root = file.dtype();
         let field = FieldOrdinal(column);
         let dtype = root.as_struct_fields_opt()?.field_by_index(column)?;

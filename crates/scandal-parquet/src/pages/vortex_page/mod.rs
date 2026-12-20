@@ -1,28 +1,31 @@
 //! Vortex-native encoded Parquet data page array (`ParquetPage`).
 //!
-//! Instead of parallel hand-rolled decode+filter loops, each decompressed flat required Parquet
-//! data page (`max_def_level == 0`, `PLAIN | RLE_DICTIONARY | PLAIN_DICTIONARY`) is wrapped as a
-//! [`ParquetPage`] Vortex array whose `execute`, `Filter`, `Dict` (`Take`), and `Slice` parent
-//! kernels perform single-pass fused decoding directly into canonical Vortex buffers.
+//! Each decompressed flat required Parquet data page (`max_def_level == 0`,
+//! `PLAIN | RLE_DICTIONARY | PLAIN_DICTIONARY`) is wrapped as a [`ParquetPage`] Vortex array whose
+//! `execute`, `Filter`, `Dict` (`Take`), and `Slice` parent kernels perform single-pass fused
+//! decoding directly into canonical Vortex buffers.
 
 mod decode;
 mod decode_dict;
+mod decode_dict_views;
 mod decode_plain;
+mod dict;
 pub(crate) mod stream;
+mod take;
 #[cfg(test)]
 mod tests;
 
+use std::any::Any;
 use std::fmt::{self, Display, Formatter};
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::ops::Range;
+use std::sync::{Arc, Once};
 
 use bytes::Bytes;
 use parquet::basic::{Encoding, Type as PhysicalType};
-use vortex_array::arrays::dict::{Dict, TakeExecute, TakeExecuteAdaptor};
+use vortex_array::arrays::dict::{Dict, TakeExecuteAdaptor};
 use vortex_array::arrays::filter::{Filter, FilterExecuteAdaptor, FilterKernel};
-use vortex_array::arrays::slice::Slice;
-use vortex_array::arrays::varbinview::BinaryView;
+use vortex_array::arrays::slice::{Slice, SliceReduce, SliceReduceAdaptor};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::kernel::ExecuteParentKernel;
@@ -36,29 +39,29 @@ use vortex_array::{
     Array, ArrayEq, ArrayHash, ArrayId, ArrayParts, ArrayRef, ArrayView, Canonical, EqMode,
     ExecutionCtx, ExecutionResult, IntoArray,
 };
-use vortex_buffer::{Buffer, ByteBuffer};
+use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_mask::Mask;
-use vortex_session::VortexSession;
+use vortex_session::{SessionExt, SessionVar, VortexSession};
 
-use self::decode::{decode_dict_payload, is_supported_page};
+use self::decode::is_supported_page;
+pub use self::dict::ParquetPageDict;
 
-/// Shared decoded dictionary values for a single Parquet RowGroup column chunk.
-#[derive(Debug)]
-pub enum ParquetPageDict {
-    I32(Box<[i32]>),
-    U32(Box<[u32]>),
-    F32(Box<[f32]>),
-    I64(Box<[i64]>),
-    U64(Box<[u64]>),
-    F64(Box<[f64]>),
-    I128(Box<[i128]>),
-    ByteArray {
-        views: Buffer<BinaryView>,
-        backing: ByteBuffer,
-        /// Per-entry lazy UTF-8 validation bitmap (64 entries per word) for `DType::Utf8`.
-        validated: Option<Box<[AtomicU64]>>,
-    },
+/// Session marker guaranteeing [`register_parquet_page_kernels`] runs at most once per
+/// [`VortexSession`].
+#[derive(Clone, Debug, Default)]
+struct ParquetPageSession {
+    initialized: Arc<Once>,
+}
+
+impl SessionVar for ParquetPageSession {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
 }
 
 /// Per-array metadata and payload owned by [`ParquetPage`].
@@ -154,17 +157,25 @@ impl ParquetPage {
     }
 }
 
-/// Registers [`ParquetPage`]'s fused `Filter`, `Dict` (`Take`), and `Slice` parent execution
-/// kernels on `session`.
+/// Idempotently registers [`ParquetPage`]'s fused `Filter`, `Dict` (`Take`), and `Slice`
+/// reduce/execute kernels on `session`.
 pub fn register_parquet_page_kernels(session: &VortexSession) {
-    let kernels = session.kernels();
-    kernels.register_execute_parent_kernel(
-        Filter.id(),
-        ParquetPage,
-        FilterExecuteAdaptor(ParquetPage),
-    );
-    kernels.register_execute_parent_kernel(Dict.id(), ParquetPage, TakeExecuteAdaptor(ParquetPage));
-    kernels.register_execute_parent_kernel(Slice.id(), ParquetPage, ParquetPageSliceKernel);
+    let marker = session.get::<ParquetPageSession>();
+    marker.initialized.call_once(|| {
+        let kernels = session.kernels();
+        kernels.register_execute_parent_kernel(
+            Filter.id(),
+            ParquetPage,
+            FilterExecuteAdaptor(ParquetPage),
+        );
+        kernels.register_execute_parent_kernel(
+            Dict.id(),
+            ParquetPage,
+            TakeExecuteAdaptor(ParquetPage),
+        );
+        kernels.register_execute_parent_kernel(Slice.id(), ParquetPage, ParquetPageSliceKernel);
+        kernels.register_reduce_parent_rule(Slice, ParquetPage, &SliceReduceAdaptor(ParquetPage));
+    });
 }
 
 impl ArrayVTable for ParquetPage {
@@ -207,10 +218,14 @@ impl ArrayVTable for ParquetPage {
             data.encoding,
             Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
         ) {
-            vortex_ensure!(
-                data.dict.is_some() || data.page_rows == 0 || len == 0,
-                "Dictionary-encoded ParquetPage requires a dictionary"
-            );
+            if let Some(dict) = &data.dict {
+                dict.validate_for(data.physical_type, dtype)?;
+            } else {
+                vortex_ensure!(
+                    data.page_rows == 0 || len == 0,
+                    "Dictionary-encoded ParquetPage requires a dictionary"
+                );
+            }
         }
         Ok(())
     }
@@ -248,14 +263,15 @@ impl ArrayVTable for ParquetPage {
             return Ok(ExecutionResult::done(decode::empty_canonical(&dtype)));
         }
         let data = array.data();
-        let allocator = ctx.allocator();
+        let validity = Validity::from(dtype.nullability());
         let decoded = decode::decode_page(
             data,
             &dtype,
             data.slice_offset,
             len,
             decode::PageSelection::All,
-            allocator,
+            validity,
+            ctx.allocator(),
         )?;
         Ok(ExecutionResult::done(decoded))
     }
@@ -269,12 +285,14 @@ impl OperationsVTable<ParquetPage> for ParquetPage {
         index: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar> {
+        let validity = Validity::from(array.dtype().nullability());
         let decoded = decode::decode_page(
             array.data(),
             array.dtype(),
             array.data().slice_offset + index,
             1,
             decode::PageSelection::All,
+            validity,
             ctx.allocator(),
         )?;
         decoded.execute_scalar(0, ctx)
@@ -282,8 +300,8 @@ impl OperationsVTable<ParquetPage> for ParquetPage {
 }
 
 impl ValidityVTable<ParquetPage> for ParquetPage {
-    fn validity(_array: ArrayView<'_, ParquetPage>) -> VortexResult<Validity> {
-        Ok(Validity::AllValid)
+    fn validity(array: ArrayView<'_, ParquetPage>) -> VortexResult<Validity> {
+        Ok(Validity::from(array.dtype().nullability()))
     }
 }
 
@@ -302,12 +320,14 @@ impl FilterKernel for ParquetPage {
                 .map(|c| Some(c.into_array())),
             Mask::Values(_) => {
                 let data = array.data();
+                let validity = Validity::from(array.dtype().nullability());
                 decode::decode_page(
                     data,
                     array.dtype(),
                     data.slice_offset,
                     array.len(),
                     decode::PageSelection::Mask(mask),
+                    validity,
                     ctx.allocator(),
                 )
                 .map(Some)
@@ -316,69 +336,14 @@ impl FilterKernel for ParquetPage {
     }
 }
 
-impl TakeExecute for ParquetPage {
-    fn take(
-        array: ArrayView<'_, Self>,
-        indices: &ArrayRef,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<ArrayRef>> {
-        if indices.is_empty() {
-            return Ok(Some(decode::empty_canonical(array.dtype())));
-        }
-        let prim = indices.clone().execute::<Canonical>(ctx)?.into_primitive();
-        let idx_vec: Vec<usize> = match prim.ptype() {
-            vortex_array::dtype::PType::U8 => {
-                prim.as_slice::<u8>().iter().map(|&i| i as usize).collect()
-            }
-            vortex_array::dtype::PType::U16 => {
-                prim.as_slice::<u16>().iter().map(|&i| i as usize).collect()
-            }
-            vortex_array::dtype::PType::U32 => {
-                prim.as_slice::<u32>().iter().map(|&i| i as usize).collect()
-            }
-            vortex_array::dtype::PType::U64 => {
-                let mut out = Vec::with_capacity(prim.len());
-                for &i in prim.as_slice::<u64>() {
-                    out.push(usize::try_from(i)?);
-                }
-                out
-            }
-            vortex_array::dtype::PType::I8 => prim
-                .as_slice::<i8>()
-                .iter()
-                .map(|&i| usize::try_from(i))
-                .collect::<Result<_, _>>()?,
-            vortex_array::dtype::PType::I16 => prim
-                .as_slice::<i16>()
-                .iter()
-                .map(|&i| usize::try_from(i))
-                .collect::<Result<_, _>>()?,
-            vortex_array::dtype::PType::I32 => prim
-                .as_slice::<i32>()
-                .iter()
-                .map(|&i| usize::try_from(i))
-                .collect::<Result<_, _>>()?,
-            vortex_array::dtype::PType::I64 => prim
-                .as_slice::<i64>()
-                .iter()
-                .map(|&i| usize::try_from(i))
-                .collect::<Result<_, _>>()?,
-            _ => return Ok(None),
-        };
-        let data = array.data();
-        decode::decode_page(
-            data,
-            array.dtype(),
-            data.slice_offset,
-            array.len(),
-            decode::PageSelection::Indices(&idx_vec),
-            ctx.allocator(),
-        )
-        .map(Some)
+impl SliceReduce for ParquetPage {
+    fn slice(array: ArrayView<'_, Self>, range: Range<usize>) -> VortexResult<Option<ArrayRef>> {
+        let data = array.data().sliced(range.start);
+        ParquetPage::try_new(data, array.dtype().clone(), range.len()).map(Some)
     }
 }
 
-/// Zero-decode `O(1)` slice kernel for [`ParquetPage`].
+/// Zero-decode `O(1)` slice execute kernel for [`ParquetPage`].
 #[derive(Debug)]
 struct ParquetPageSliceKernel;
 
@@ -393,7 +358,12 @@ impl ExecuteParentKernel<ParquetPage> for ParquetPageSliceKernel {
         _ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         let range = parent.slice_range();
-        let data = array.data().sliced(range.start);
-        ParquetPage::try_new(data, array.dtype().clone(), range.len()).map(Some)
+        if range.start == 0 && range.end == array.len() {
+            return Ok(Some(array.array().clone()));
+        }
+        if range.is_empty() {
+            return Ok(Some(decode::empty_canonical(array.dtype())));
+        }
+        <ParquetPage as SliceReduce>::slice(array, range.clone())
     }
 }

@@ -75,6 +75,7 @@ impl ParquetSession {
         init_temporal(&session);
         init_parquet_variant(&session);
         init_uuid(&session);
+        crate::pages::vortex_page::register_parquet_page_kernels(&session);
         session
     }
 }
@@ -109,6 +110,7 @@ impl ParquetPlanBuilder {
     /// Creates a new `ParquetPlanBuilder` for `object_id`.
     #[must_use]
     pub fn new(session: VortexSession, object_id: ObjectId) -> Self {
+        crate::pages::vortex_page::register_parquet_page_kernels(&session);
         Self {
             session,
             object_id,

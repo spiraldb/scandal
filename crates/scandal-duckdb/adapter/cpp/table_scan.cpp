@@ -362,12 +362,13 @@ void TableScanPushdownComplexFilter(ClientContext &,
     void *const ffi_bind = GetFfiBind(bind_data);
     duckdb_vx_error error = nullptr;
     for (auto iter = filters.begin(); iter != filters.end();) {
-        // Leave single-column IS [NOT] NULL on columns proven non-null by
-        // TableScanStatistics for DuckDB's FilterPushdown & StatisticsPropagator.
-        // DuckDB already knows exact selectivity (1.0 / 0.0) from `no_nulls` and
-        // needs them visible to simplify `IS NOT DISTINCT FROM` to `=` (unlocking
-        // dynamic join filters, e.g. TPC-H Q4). Nullable columns stay pushed to
-        // Scandal so its null-fraction cardinality estimator sees them.
+        // Leave single-column IS [NOT] NULL in DuckDB's filters when
+        // TableScanStatistics proves `no_nulls` (single-file `null_count == 0`
+        // or multi-file non-nullable schema). DuckDB knows exact selectivity
+        // (1.0 / 0.0) and simplifies `IS NOT DISTINCT FROM` to `=` (unlocking
+        // dynamic join filters, e.g. TPC-H Q4). Nullable columns MUST be erased
+        // into Scandal so DuckDB does not multiply its default 0.2 selectivity
+        // on top of Scandal's exact null-fraction estimate.
         const auto type = (*iter)->GetExpressionType();
         if (type == ExpressionType::OPERATOR_IS_NOT_NULL || type == ExpressionType::OPERATOR_IS_NULL) {
             const auto &op = (*iter)->Cast<BoundOperatorExpression>();

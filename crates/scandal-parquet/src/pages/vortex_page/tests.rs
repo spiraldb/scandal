@@ -13,7 +13,7 @@ use vortex_error::VortexResult;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
-use super::{ParquetPage, ParquetPageData, decode_dict_payload, register_parquet_page_kernels};
+use super::{ParquetPage, ParquetPageData, ParquetPageDict, register_parquet_page_kernels};
 
 fn test_session() -> VortexSession {
     let session = VortexSession::empty();
@@ -165,7 +165,7 @@ fn dict_byte_array_lazy_utf8_validation() -> VortexResult<()> {
     // Entry 1 is invalid UTF-8; entry 0 and entry 2 are valid.
     let dict_bytes = plain_byte_array_bytes(&[b"hello", &[0xFF, 0xFE], b"world_is_longer_than_12"]);
     let dtype = DType::Utf8(Nullability::NonNullable);
-    let dict = Arc::new(decode_dict_payload(
+    let dict = Arc::new(ParquetPageDict::try_decode(
         dict_bytes,
         3,
         PhysicalType::BYTE_ARRAY,
@@ -207,7 +207,7 @@ fn dict_byte_array_lazy_utf8_validation() -> VortexResult<()> {
 fn dict_i32_oob_and_zero_row_page() -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(test_session());
     let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-    let dict = Arc::new(decode_dict_payload(
+    let dict = Arc::new(ParquetPageDict::try_decode(
         plain_i32_bytes(&[100, 200]),
         2,
         PhysicalType::INT32,
@@ -278,5 +278,127 @@ fn flba_decimal128_negative_and_overflow_rejection() -> VortexResult<()> {
     );
     let bad_page = ParquetPage::try_new(bad_data, tight_dt, 2)?;
     assert!(bad_page.execute::<Canonical>(&mut ctx).is_err());
+    Ok(())
+}
+
+#[test]
+fn nullable_take_and_unsorted_duplicate_take() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(test_session());
+
+    // 1. Nullable Take on Decimal32 (null slot must zero-fill & pass checked_decimal)
+    let dec_dt = DType::Decimal(DecimalDType::new(5, 0), Nullability::NonNullable);
+    let dec_page = ParquetPage::try_new(
+        ParquetPageData::new(
+            plain_i32_bytes(&[10, 20, 30]),
+            Encoding::PLAIN,
+            PhysicalType::INT32,
+            0,
+            3,
+            None,
+        ),
+        dec_dt,
+        3,
+    )?;
+    assert!(matches!(
+        dec_page.validity()?,
+        vortex_array::validity::Validity::NonNullable
+    ));
+    let null_indices: ArrayRef =
+        PrimitiveArray::from_option_iter([Some(2_i32), None, Some(0)]).into_array();
+    let taken_dec = DictArray::try_new(null_indices, dec_page.clone())?
+        .into_array()
+        .execute::<Canonical>(&mut ctx)?
+        .into_decimal();
+    assert!(taken_dec.dtype().is_nullable());
+    assert_eq!(taken_dec.len(), 3);
+    assert!(taken_dec.is_valid(0, &mut ctx)?);
+    assert!(!taken_dec.is_valid(1, &mut ctx)?);
+    assert!(taken_dec.is_valid(2, &mut ctx)?);
+    assert_eq!(taken_dec.buffer::<i32>().as_slice()[0], 30);
+    assert_eq!(taken_dec.buffer::<i32>().as_slice()[2], 10);
+
+    // 2. AllFalse nullable Take -> all-null canonical array with union nullability
+    let all_null_idx: ArrayRef = PrimitiveArray::from_option_iter([None::<u32>, None]).into_array();
+    let all_null = DictArray::try_new(all_null_idx, dec_page)?
+        .into_array()
+        .execute::<Canonical>(&mut ctx)?
+        .into_array();
+    assert!(all_null.dtype().is_nullable());
+    assert_eq!(all_null.len(), 2);
+    assert!(!all_null.is_valid(0, &mut ctx)?);
+    assert!(!all_null.is_valid(1, &mut ctx)?);
+
+    // 3. Unsorted & duplicate Take on PLAIN BYTE_ARRAY
+    let utf8_dt = DType::Utf8(Nullability::NonNullable);
+    let ba_page = ParquetPage::try_new(
+        ParquetPageData::new(
+            plain_byte_array_bytes(&[b"aa", b"bb", b"cc_longer_than_12"]),
+            Encoding::PLAIN,
+            PhysicalType::BYTE_ARRAY,
+            0,
+            3,
+            None,
+        ),
+        utf8_dt.clone(),
+        3,
+    )?;
+    let dup_idx: ArrayRef = PrimitiveArray::from_iter([2_u32, 0, 2, 0]).into_array();
+    let taken_ba = DictArray::try_new(dup_idx, ba_page)?
+        .into_array()
+        .execute::<Canonical>(&mut ctx)?
+        .into_varbinview();
+    let got: Vec<String> = (0..taken_ba.len())
+        .map(|i| {
+            String::from_utf8(taken_ba.bytes_at(i).to_vec())
+                .map_err(|e| vortex_error::vortex_err!("{e}"))
+        })
+        .collect::<VortexResult<_>>()?;
+    assert_eq!(
+        got,
+        vec!["cc_longer_than_12", "aa", "cc_longer_than_12", "aa"]
+    );
+
+    // 4. ParquetPage::validate rejects mismatched dict variant / dtype
+    let i32_dict = Arc::new(ParquetPageDict::try_decode(
+        plain_i32_bytes(&[1, 2]),
+        2,
+        PhysicalType::INT32,
+        0,
+        &DType::Primitive(PType::I32, Nullability::NonNullable),
+    )?);
+    let mismatched = ParquetPage::try_new(
+        ParquetPageData::new(
+            rle_single_run(1, 0, 2),
+            Encoding::RLE_DICTIONARY,
+            PhysicalType::INT32,
+            0,
+            2,
+            Some(Arc::clone(&i32_dict)),
+        ),
+        DType::Primitive(PType::U32, Nullability::NonNullable),
+        2,
+    );
+    assert!(mismatched.is_err());
+
+    let bin_dict = Arc::new(ParquetPageDict::try_decode(
+        plain_byte_array_bytes(&[&[0xFF, 0xFE]]),
+        1,
+        PhysicalType::BYTE_ARRAY,
+        0,
+        &DType::Binary(Nullability::NonNullable),
+    )?);
+    let utf8_with_bin_dict = ParquetPage::try_new(
+        ParquetPageData::new(
+            rle_single_run(0, 0, 1),
+            Encoding::RLE_DICTIONARY,
+            PhysicalType::BYTE_ARRAY,
+            0,
+            1,
+            Some(bin_dict),
+        ),
+        utf8_dt,
+        1,
+    );
+    assert!(utf8_with_bin_dict.is_err());
     Ok(())
 }

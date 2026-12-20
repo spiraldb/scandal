@@ -912,7 +912,9 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
         boundary_page_cache,
     )?;
 
-    if descr.max_def_level() == 0
+    let allow_vortex_page = descr.max_def_level() == 0
+        && (descr.physical_type() != PhysicalType::BYTE_ARRAY || eager_dict || !has_dict);
+    if allow_vortex_page
         && let Some(array) = single_rg.decode_vortex_pages(
             allocator,
             dtype,

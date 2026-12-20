@@ -12,7 +12,12 @@ use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use super::decode::{PageSelection, decode_be_i128};
 use crate::pages::{PageValidity, PlainDecoder};
 
-pub(super) fn decode_plain_le<T: Copy + 'static, const N: usize>(
+#[inline]
+pub(super) fn is_strictly_increasing(indices: &[usize]) -> bool {
+    indices.windows(2).all(|w| w[0] < w[1])
+}
+
+pub(super) fn decode_plain_le<T: Copy + Default + 'static, const N: usize>(
     payload: &Bytes,
     page_rows: usize,
     slice_offset: usize,
@@ -58,14 +63,28 @@ pub(super) fn decode_plain_le<T: Copy + 'static, const N: usize>(
             }
             Ok(out.freeze())
         }
-        PageSelection::Indices(indices) => {
+        PageSelection::Indices { indices, valid } => {
             let mut out = allocator.with_capacity::<T>(indices.len());
-            for &i in indices {
-                vortex_ensure!(
-                    i < slice_len,
-                    "Take index {i} out of bounds for ParquetPage length {slice_len}"
-                );
-                out.push(from_le(chunks[slice_offset + i]));
+            if let Some(valid_bits) = valid {
+                for (pos, &i) in indices.iter().enumerate() {
+                    if valid_bits.value(pos) {
+                        vortex_ensure!(
+                            i < slice_len,
+                            "Take index {i} out of bounds for ParquetPage length {slice_len}"
+                        );
+                        out.push(from_le(chunks[slice_offset + i]));
+                    } else {
+                        out.push(T::default());
+                    }
+                }
+            } else {
+                for &i in indices {
+                    vortex_ensure!(
+                        i < slice_len,
+                        "Take index {i} out of bounds for ParquetPage length {slice_len}"
+                    );
+                    out.push(from_le(chunks[slice_offset + i]));
+                }
             }
             Ok(out.freeze())
         }
@@ -106,21 +125,37 @@ pub(super) fn decode_plain_flba_i128(
             }
             Ok(out.freeze())
         }
-        PageSelection::Indices(indices) => {
+        PageSelection::Indices { indices, valid } => {
             let mut out = allocator.with_capacity::<i128>(indices.len());
-            for &i in indices {
-                vortex_ensure!(
-                    i < slice_len,
-                    "Take index {i} out of bounds for ParquetPage length {slice_len}"
-                );
-                let start = (slice_offset + i) * width;
-                out.push(decode_be_i128(&payload[start..start + width]));
+            if let Some(valid_bits) = valid {
+                for (pos, &i) in indices.iter().enumerate() {
+                    if valid_bits.value(pos) {
+                        vortex_ensure!(
+                            i < slice_len,
+                            "Take index {i} out of bounds for ParquetPage length {slice_len}"
+                        );
+                        let start = (slice_offset + i) * width;
+                        out.push(decode_be_i128(&payload[start..start + width]));
+                    } else {
+                        out.push(0);
+                    }
+                }
+            } else {
+                for &i in indices {
+                    vortex_ensure!(
+                        i < slice_len,
+                        "Take index {i} out of bounds for ParquetPage length {slice_len}"
+                    );
+                    let start = (slice_offset + i) * width;
+                    out.push(decode_be_i128(&payload[start..start + width]));
+                }
             }
             Ok(out.freeze())
         }
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 pub(super) fn decode_plain_byte_array(
     payload: &Bytes,
     page_rows: usize,
@@ -129,13 +164,15 @@ pub(super) fn decode_plain_byte_array(
     slice_len: usize,
     sel: PageSelection<'_>,
     validity: Validity,
+    allocator: &BufferAllocatorRef,
 ) -> VortexResult<ArrayRef> {
     let is_utf8 = dtype.is_utf8();
-    let mut views = match &sel {
-        PageSelection::All => BufferMut::<BinaryView>::with_capacity(slice_len),
-        PageSelection::Mask(mask) => BufferMut::<BinaryView>::with_capacity(mask.true_count()),
-        PageSelection::Indices(indices) => BufferMut::<BinaryView>::with_capacity(indices.len()),
+    let cap = match &sel {
+        PageSelection::All => slice_len,
+        PageSelection::Mask(mask) => mask.true_count(),
+        PageSelection::Indices { indices, .. } => indices.len(),
     };
+    let mut views: BufferMut<BinaryView> = allocator.with_capacity(cap);
     match sel {
         PageSelection::All if slice_offset == 0 && slice_len == page_rows => {
             PlainDecoder::append_plain_views_fused(
@@ -165,20 +202,62 @@ pub(super) fn decode_plain_byte_array(
                 &mut views,
             )?;
         }
-        PageSelection::Indices(indices) => {
-            for &i in indices {
-                vortex_ensure!(
-                    i < slice_len,
-                    "Take index {i} out of bounds for ParquetPage length {slice_len}"
-                );
+        PageSelection::Indices { indices, valid } => {
+            if let Some(valid_bits) = valid {
+                for (pos, &i) in indices.iter().enumerate() {
+                    if valid_bits.value(pos) {
+                        vortex_ensure!(
+                            i < slice_len,
+                            "Take index {i} out of bounds for ParquetPage length {slice_len}"
+                        );
+                    }
+                }
+                let mut all_views: BufferMut<BinaryView> = allocator.with_capacity(page_rows);
+                PlainDecoder::append_plain_views_fused(
+                    payload,
+                    &PageValidity::NonNullable(page_rows),
+                    0,
+                    is_utf8,
+                    &mut all_views,
+                )?;
+                let all = all_views.as_slice();
+                for (pos, &i) in indices.iter().enumerate() {
+                    if valid_bits.value(pos) {
+                        views.push(all[slice_offset + i]);
+                    } else {
+                        views.push(BinaryView::empty_view());
+                    }
+                }
+            } else {
+                for &i in indices {
+                    vortex_ensure!(
+                        i < slice_len,
+                        "Take index {i} out of bounds for ParquetPage length {slice_len}"
+                    );
+                }
+                if is_strictly_increasing(indices) {
+                    PlainDecoder::append_selected_views(
+                        payload,
+                        indices.iter().map(|&i| slice_offset + i),
+                        0,
+                        is_utf8,
+                        &mut views,
+                    )?;
+                } else {
+                    let mut all_views: BufferMut<BinaryView> = allocator.with_capacity(page_rows);
+                    PlainDecoder::append_plain_views_fused(
+                        payload,
+                        &PageValidity::NonNullable(page_rows),
+                        0,
+                        is_utf8,
+                        &mut all_views,
+                    )?;
+                    let all = all_views.as_slice();
+                    for &i in indices {
+                        views.push(all[slice_offset + i]);
+                    }
+                }
             }
-            PlainDecoder::append_selected_views(
-                payload,
-                indices.iter().map(|&i| slice_offset + i),
-                0,
-                is_utf8,
-                &mut views,
-            )?;
         }
     }
     let backing = ByteBuffer::from(payload.clone());
