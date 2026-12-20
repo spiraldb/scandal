@@ -5,8 +5,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="description" content="Pushing SUM into Scandal saved time in DuckDB on Parquet and cost time in DataFusion on the same file.">
-<title>Who benefits from SUM pushdown? · Scandal</title>
+<meta name="description" content="Scandal benchmarks for Aggregate pushdown. Timings, measurements and controls.">
+<title>Aggregate pushdown · Scandal</title>
 <link rel="icon" href="explainer/assets/favicon.svg">
 <script src="explainer/appearance.js"></script>
 <link rel="stylesheet" href="explainer/styles.css">
@@ -19,42 +19,59 @@
 <noscript><nav><a href="index.html">Overview</a> · <a href="benchmarks.html">Benchmarks</a> · <a href="docs.html">Documentation</a> · <a href="explainer/index.html">The Book</a></nav></noscript>
 <div class="layout study-page">
 <main id="main">
-<a class="back" href="benchmarks.html">← All studies</a>
-<h1>Who benefits from SUM pushdown?</h1>
-<p>Moving a sum into the scan lowered the median for DuckDB on Parquet and raised it
-for DataFusion on the same file. The effect was smaller in DuckDB on Vortex. Several ranges overlap.</p>
-<pre><code>SELECT SUM(payload) FROM events</code></pre>
-<p>We ran this against the same 524,288 integers in two file formats. The plans confirm that
-each adapter pushed the sum into Scandal when enabled. Every execution returned 2,611,078,018.</p><h2 id="datafusion">DataFusion</h2><div class="study-scroll" tabindex="0" role="region" aria-label="Median ms and range · baseline is native Parquet or Vortex v1">
-<table><caption>Median ms and range · baseline is native Parquet or Vortex v1</caption><thead><tr>
-<th scope="col">File</th>
+<a class="back" href="benchmarks.html">← Benchmarks</a>
+<h1>Aggregate pushdown</h1>
+<p class="conditions"><code>SUM(payload)</code> · 524,288 integers · warm file · 9 rounds · excludes setup</p><p class="note">Median ms with observed ranges · Ratio = Scandal ÷ baseline</p><table class="pairs">
+<thead><tr><th scope="col">Engine</th><th scope="col">Format</th>
+<th scope="col">Baseline (ms)</th><th scope="col">Scandal (ms)</th>
+<th scope="col">Ratio</th><th class="axis" scope="col"><span>
+<i>1/2×</i><i>1×</i><i>2×</i></span></th></tr></thead><tbody>
+<tr data-match="DataFusion Parquet"><th scope="row">DataFusion</th><td>Parquet</td><td>2.12 <small>1.93–<wbr>2.25</small></td><td>2.51 <small>2.40–<wbr>2.77</small></td><td>1.19×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:50.00%;width:12.47%"></i></span></td></tr>
+<tr data-match="DataFusion Vortex"><th scope="row">DataFusion</th><td>Vortex</td><td>1.79 <small>1.66–<wbr>1.87</small></td><td>1.64 <small>1.40–<wbr>2.69</small></td><td>0.92×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:43.98%;width:6.02%"></i></span></td></tr>
+<tr data-match="DuckDB Parquet"><th scope="row">DuckDB</th><td>Parquet</td><td>2.32 <small>2.13–<wbr>3.24</small></td><td>2.08 <small>1.98–<wbr>2.25</small></td><td>0.90×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:42.05%;width:7.95%"></i></span></td></tr>
+<tr data-match="DuckDB Vortex"><th scope="row">DuckDB</th><td>Vortex</td><td>1.34 <small>1.28–<wbr>1.89</small></td><td>1.41 <small>1.30–<wbr>1.60</small></td><td>1.05×</td><td class="axis"><span class="balance" aria-hidden="true"><i style="left:50.00%;width:3.73%"></i></span></td></tr>
+</tbody></table><p>Scandal computes SUM in the scan. The baseline uses native Parquet or Vortex v1.
+All results matched 2,611,078,018. Compare within each row.</p>
+<h2 id="datafusion">Pushdown controls</h2><div class="study-scroll" tabindex="0" role="region" aria-label="Median ms and range · last column compares the two Scandal paths">
+<table><caption>Median ms and range · last column compares the two Scandal paths</caption><thead><tr>
+<th scope="col">Engine and format</th>
 <th scope="col">Baseline</th>
-<th scope="col">Scandal with pushdown</th>
-<th scope="col">Control without pushdown</th>
+<th scope="col">Pushed</th>
+<th scope="col">Host SUM</th>
+<th scope="col">Pushed ÷ host</th>
 </tr></thead><tbody>
-<tr><th scope="row">Parquet</th><td>2.12 <small>1.93–2.25</small></td><td>2.51 <small>2.40–2.77</small></td><td>2.08 <small>1.79–2.57</small></td></tr>
-<tr><th scope="row">Vortex</th><td>1.79 <small>1.66–1.87</small></td><td>1.64 <small>1.40–2.69</small></td><td>1.52 <small>1.30–2.10</small></td></tr>
+<tr><th scope="row">DataFusion · Parquet</th><td>2.12 <small>1.93–<wbr>2.25</small></td><td>2.51 <small>2.40–<wbr>2.77</small></td><td>2.08 <small>1.79–<wbr>2.57</small></td><td>1.21×</td></tr>
+<tr><th scope="row">DataFusion · Vortex</th><td>1.79 <small>1.66–<wbr>1.87</small></td><td>1.64 <small>1.40–<wbr>2.69</small></td><td>1.52 <small>1.30–<wbr>2.10</small></td><td>1.08×</td></tr>
+<tr><th scope="row">DuckDB · Parquet</th><td>2.32 <small>2.13–<wbr>3.24</small></td><td>2.08 <small>1.98–<wbr>2.25</small></td><td>2.44 <small>2.16–<wbr>2.72</small></td><td>0.85×</td></tr>
+<tr><th scope="row">DuckDB · Vortex</th><td>1.34 <small>1.28–<wbr>1.89</small></td><td>1.41 <small>1.30–<wbr>1.60</small></td><td>1.44 <small>1.34–<wbr>1.66</small></td><td>0.98×</td></tr>
 </tbody></table></div>
-<p>DataFusion 56 runs a second query in each new session. We added only the aggregate
-pushdown rule. Scandal produced partial sums and DataFusion combined them.</p><h2 id="duckdb">DuckDB</h2><div class="study-scroll" tabindex="0" role="region" aria-label="Median ms and range · baseline is native Parquet or Vortex v1">
-<table><caption>Median ms and range · baseline is native Parquet or Vortex v1</caption><thead><tr>
-<th scope="col">File</th>
-<th scope="col">Baseline</th>
-<th scope="col">Scandal with pushdown</th>
-<th scope="col">Control without pushdown</th>
+<p>We time the second DataFusion query in each new session. Only the aggregate rule changes.
+DuckDB reuses a database per reader. Its control disables the optimizer extension, which can
+also affect other planning decisions.</p><div class="study-scroll" tabindex="0" role="region" aria-label="DataFusion · measured intervals in ms · median and range">
+<table><caption>DataFusion · measured intervals in ms · median and range</caption><thead><tr>
+<th scope="col">Scandal path</th>
+<th scope="col">Plan</th>
+<th scope="col">Plan ready to end</th>
 </tr></thead><tbody>
-<tr><th scope="row">Parquet</th><td>2.32 <small>2.13–3.24</small></td><td>2.08 <small>1.98–2.25</small></td><td>2.44 <small>2.16–2.72</small></td></tr>
-<tr><th scope="row">Vortex</th><td>1.34 <small>1.28–1.89</small></td><td>1.41 <small>1.30–1.60</small></td><td>1.44 <small>1.34–1.66</small></td></tr>
+<tr><th scope="row">Parquet · scan SUM</th><td>0.69 <small>0.57–<wbr>0.83</small></td><td>1.84 <small>1.70–<wbr>2.10</small></td></tr>
+<tr><th scope="row">Parquet · host SUM</th><td>0.66 <small>0.57–<wbr>0.79</small></td><td>1.31 <small>1.21–<wbr>1.96</small></td></tr>
+<tr><th scope="row">Vortex · scan SUM</th><td>0.61 <small>0.56–<wbr>0.69</small></td><td>1.00 <small>0.83–<wbr>2.11</small></td></tr>
+<tr><th scope="row">Vortex · host SUM</th><td>0.58 <small>0.51–<wbr>0.73</small></td><td>0.88 <small>0.78–<wbr>1.56</small></td></tr>
 </tbody></table></div>
-<p>DuckDB 2.0 reuses one database per reader after warmup. We registered Scandal’s optimizer
-extension for the pushdown case. The aggregate disappeared from the host plan. The extension can
-also change other planning decisions.</p><p>Compare within each row. The hosts have different setup, result collection and
-optimizer paths. This tests a single sum, with no grouping or filtering.</p><h2 id="method">Conditions</h2>
-<p>Scandal based on badb4406 with the benchmark changes in this report. Intel Xeon, four pinned
-physical cores, four workers. Nine rounds, rotating reader order. The filesystem was warm.
-We checked every projected value, unique ID and row count, or the exact sum for aggregates.
-Ranges show the minimum and maximum across rounds.</p><div class="links"><a href="measurements/xeon-badb4406-studies/datafusion.csv">DataFusion CSV</a> <a href="measurements/xeon-badb4406-studies/duckdb.csv">DuckDB CSV</a> <a href="measurements/xeon-badb4406-studies/datafusion.txt">DataFusion plans</a> <a href="measurements/xeon-badb4406-studies/duckdb.txt">DuckDB plans</a> <a href="measurements/xeon-badb4406-studies/manifest.json">Run manifest</a> <a href="https://github.com/spiraldb/scandal/blob/develop/benchmarks/scan-study.md">Reproduce</a></div>
-<div class="links"><a href="benchmarks.html">All studies</a> <a href="benchmarks.html#integrations">Browse by integration</a> <a href="benchmarks.html#method">Method</a></div>
+<p class="profile" data-match="DataFusion Parquet"><strong>Profile next</strong> Parquet SUM after planning · 1.84 ms in Scandal vs 1.31 ms when DataFusion sums Scandal’s output.</p><p>Time the partial sums and final combination separately to locate the difference.</p><p class="profile" data-match="DuckDB Vortex"><strong>Profile next</strong> Compare SUM in Scandal and Vortex v1. Both DuckDB plans push it into the scan.</p><details id="duckdb"><summary>Query and plan checks</summary><pre><code>SELECT SUM(payload) FROM events</code></pre>
+<p>DataFusion combines partial sums from ScandalAggExec. DuckDB’s pushed plans contain
+the sum in the scan. The Vortex v1 baseline in DuckDB also pushes down SUM.
+DuckDB 2.0 times through result materialization and excludes value extraction.</p></details>
+<details id="method"><summary>Method and reader settings</summary><p>DataFusion 56 · four workers · warm filesystem · nine rounds with rotating reader order.
+Each session runs the query twice. Timers include SQL planning and batch collection.
+We checked each projected value, qualifying ID and row count, or the exact sum.</p>
+<p>One file per format unless specified. Parquet has 16 row groups of 32,768 rows, dictionary
+encoding, page indexes and no compression codec. DataFusion enables pruning, page indexes,
+filter pushdown and filter reordering. The Vortex baseline uses upstream v1.</p>
+<p>Scandal base badb4406 with benchmark changes · Intel Xeon · four pinned cores.
+Ranges are the observed minimum and maximum.</p></details>
+<div class="links"><a href="measurements/xeon-badb4406-studies/datafusion.csv">DataFusion CSV</a> <a href="measurements/xeon-badb4406-studies/duckdb.csv">DuckDB CSV</a> <a href="measurements/xeon-badb4406-studies/datafusion.txt">DataFusion plans</a> <a href="measurements/xeon-badb4406-studies/duckdb.txt">DuckDB plans</a> <a href="measurements/xeon-badb4406-studies/manifest.json">Run manifest</a></div>
+<div class="links"><a href="benchmarks.html">All benchmarks</a> <a href="benchmarks.html#method">Method and limits</a> <a href="https://github.com/spiraldb/scandal/blob/develop/benchmarks/scan-study.md">Reproduce</a></div>
 
 </main>
 <nav class="contents" aria-label="On this page"></nav>

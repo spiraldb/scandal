@@ -10,7 +10,7 @@ python3 benchmarks/bench.py export > /tmp/scandal-results.json
 python3 benchmarks/bench.py render
 ```
 
-The [study index](../docs/benchmarks.html) groups experiments by question or integration.
+The [benchmark index](../docs/benchmarks.html) shows results by workload and filters by integration.
 Each study names its controls and links to the measurements. Keep pushdown enabled in the main
 comparison. A paired run without pushdown helps identify where to optimize. Report both
 when that control is available.

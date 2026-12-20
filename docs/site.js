@@ -20,6 +20,10 @@
 
   const nav = document.querySelector(".contents");
   const headings = [...document.querySelectorAll("main h2[id]")];
+  if (!headings.length) {
+    nav.hidden = true;
+    return;
+  }
   const title = document.createElement("strong");
   title.textContent = "On this page";
   nav.append(title);
@@ -31,7 +35,7 @@
     return link;
   });
   function highlight() {
-    const index = headings.findLastIndex(h => h.getBoundingClientRect().top <= 140);
+    const index = headings.findLastIndex(h => !h.closest("[hidden]") && h.getBoundingClientRect().top <= 140);
     const bottom = innerHeight + scrollY >= document.documentElement.scrollHeight - 1;
     links.forEach((link, i) => {
       if (i === (bottom ? links.length - 1 : index)) link.setAttribute("aria-current", "location");

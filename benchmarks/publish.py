@@ -205,7 +205,9 @@ def outputs(index, pending=None):
     fields = ("source", "directory", "label", "rounds", "workers", "data")
     website = {suite: {k: record[k] for k in fields if k in record} for suite, record in results.items()}
     for suite in ("sql", "taxi"):
-        website[suite]["data"] = {k: v for k, v in results[suite]["data"].items() if k != "samples"}
+        website[suite]["data"] = {
+            k: v for k, v in results[suite]["data"].items() if k not in ("samples", "startup")
+        }
     block = headline(results["sql"])
     cores = pinned_cores(DOCS / "measurements/xeon-20261219-cores/samples.csv")
     payload = research_archive()

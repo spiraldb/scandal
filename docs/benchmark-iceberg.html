@@ -5,8 +5,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="description" content="DuckDB finished the first full query sooner, including setup. Scandal had lower warm times for both filtered queries.">
-<title>When does Iceberg pay for setup? · Scandal</title>
+<meta name="description" content="Scandal benchmarks for Iceberg. Timings, measurements and controls.">
+<title>Iceberg · Scandal</title>
 <link rel="icon" href="explainer/assets/favicon.svg">
 <script src="explainer/appearance.js"></script>
 <link rel="stylesheet" href="explainer/styles.css">
@@ -19,15 +19,9 @@
 <noscript><nav><a href="index.html">Overview</a> · <a href="benchmarks.html">Benchmarks</a> · <a href="docs.html">Documentation</a> · <a href="explainer/index.html">The Book</a></nav></noscript>
 <div class="layout study-page">
 <main id="main">
-<a class="back" href="benchmarks.html">← All studies</a>
-<h1>When does Iceberg pay for setup?</h1>
-<p>DuckDB took 105 ms to register the table and run the first full query, Scandal 137 ms
-and Apache Iceberg with DataFusion 362 ms. Scandal had the lowest warm medians for both
-filtered queries. Registration alone hides work the readers defer until the first scan.</p>
-<p>These are three software stacks on one Iceberg v3 snapshot. Apache Iceberg 0.11 requires
-DataFusion 54.2. Scandal uses DataFusion 56. DuckDB 2.0.1 uses its Iceberg extension.
-Those differences prevent us from attributing the timings to the scan layer alone.</p>
-<h2 id="snapshot">Opening and reading a snapshot</h2><div class="study-scroll" tabindex="0" role="region" aria-label="Local ms · first execution and warm median with range (nine repeats)">
+<a class="back" href="benchmarks.html">← Benchmarks</a>
+<h1>Iceberg</h1>
+<p class="conditions">Whole stacks · Iceberg v3 · 33.6M rows · 16 Parquet files · warm local storage</p><div id="snapshot"></div><div class="study-scroll" tabindex="0" role="region" aria-label="Local ms · first execution and warm median with range (nine repeats)">
 <table><caption>Local ms · first execution and warm median with range (nine repeats)</caption><thead><tr>
 <th scope="col">Phase</th>
 <th scope="col">Iceberg + DF 54</th>
@@ -37,38 +31,33 @@ Those differences prevent us from attributing the timings to the scan layer alon
 <tr><th scope="row">Registration</th><td>3.58</td><td>1.71</td><td>6.54</td></tr>
 <tr><th scope="row">Full first</th><td>358.54</td><td>103.76</td><td>130.60</td></tr>
 <tr><th scope="row">Register + first full</th><td>362.11</td><td>105.46</td><td>137.14</td></tr>
-<tr><th scope="row">Full warm</th><td>361.81 <small>352.11–379.77</small></td><td>86.04 <small>81.01–96.57</small></td><td>88.27 <small>80.04–96.46</small></td></tr>
+<tr><th scope="row">Full warm</th><td>361.81 <small>352.11–<wbr>379.77</small></td><td>86.04 <small>81.01–<wbr>96.57</small></td><td>88.27 <small>80.04–<wbr>96.46</small></td></tr>
 <tr><th scope="row">Range first</th><td>32.66</td><td>30.00</td><td>25.38</td></tr>
-<tr><th scope="row">Range warm</th><td>31.79 <small>27.19–33.54</small></td><td>27.77 <small>25.34–29.12</small></td><td>23.53 <small>23.27–24.80</small></td></tr>
+<tr><th scope="row">Range warm</th><td>31.79 <small>27.19–<wbr>33.54</small></td><td>27.77 <small>25.34–<wbr>29.12</small></td><td>23.53 <small>23.27–<wbr>24.80</small></td></tr>
 <tr><th scope="row">Sparse first</th><td>547.35</td><td>93.94</td><td>77.39</td></tr>
-<tr><th scope="row">Sparse warm</th><td>495.71 <small>489.93–514.73</small></td><td>95.84 <small>90.55–101.09</small></td><td>86.93 <small>75.70–94.38</small></td></tr>
+<tr><th scope="row">Sparse warm</th><td>495.71 <small>489.93–<wbr>514.73</small></td><td>95.84 <small>90.55–<wbr>101.09</small></td><td>86.93 <small>75.70–<wbr>94.38</small></td></tr>
 </tbody></table></div>
-<p>16 unpartitioned Parquet files, 33.6 million rows, no deletes or schema changes.
-Range selects 1,024 adjacent IDs. Sparse selects one bucket across every row group.
-All 90 counts and sums matched the generator.</p>
-<p>Scandal based on badb4406, four pinned CPUs, warm filesystem. Only the full query immediately
-followed registration. DuckDB includes conversion to Python. Scandal reads manifests during
-registration. Apache Iceberg defers that work until the scan.</p>
-<p>With the Scandal optimizer rules installed, all three plans pushed partial counts and sums
-into Scandal. DataFusion combined those partial results. We see the range predicates and
-bucket filter in the scan plans too.</p><div class="links"><a href="measurements/xeon-badb4406-studies/iceberg.csv">Samples</a> <a href="measurements/xeon-badb4406-studies/iceberg-plans.txt">Plans</a> <a href="measurements/xeon-badb4406-studies/manifest.json">Manifest</a> <a href="https://github.com/spiraldb/scandal/blob/develop/benchmarks/scan-study.md">Reproduce</a></div>
-<h2 id="deletes">Does it matter which half was deleted?</h2>
-<p>In a separate experiment at badb4406, Scandal read nearly twice as many bytes
-when every other row was deleted as when whole row groups could be skipped.
-The control reads all projected columns with parquet-rs and filters afterwards.</p><div class="study-scroll" tabindex="0" role="region" aria-label="Local files · 50% deleted · median ms and range · Scandal MB from final trial">
+<p>Apache Iceberg 0.11 uses DataFusion 54.2. Scandal uses DataFusion 56.
+DuckDB 2.0.1 includes Python conversion. The stacks differ in planning and execution.</p><details><summary>Method and result checks</summary><p>Base badb4406 · four cores · warm filesystem · unpartitioned snapshot without deletes.
+Only Full immediately follows registration. Scandal reads manifests during registration.
+Apache Iceberg defers that work until the scan.</p><p>Range selects 1,024 consecutive IDs. Sparse selects one bucket across every row group.
+Scandal pushed down partial counts and sums for all three queries. All 90 counts and sums matched the generator.</p></details>
+<div class="links"><a href="measurements/xeon-badb4406-studies/iceberg.csv">Samples</a> <a href="measurements/xeon-badb4406-studies/iceberg-plans.txt">Plans</a> <a href="measurements/xeon-badb4406-studies/manifest.json">Manifest</a> <a href="https://github.com/spiraldb/scandal/blob/develop/benchmarks/scan-study.md">Reproduce</a></div>
+<h2 id="deletes">Position deletes</h2>
+<p>Separate Parquet test · base badb4406. The parquet-rs control decodes projected columns before filtering. Only contiguous deletes cover entire row groups.</p><div class="study-scroll" tabindex="0" role="region" aria-label="Local files · 50% deleted · median ms and range · Scandal MB from final trial">
 <table><caption>Local files · 50% deleted · median ms and range · Scandal MB from final trial</caption><thead><tr>
 <th scope="col">Positions</th>
 <th scope="col">Post-filter</th>
 <th scope="col">Scandal</th>
 <th scope="col">MB</th>
 </tr></thead><tbody>
-<tr><th scope="row">Contiguous</th><td>1,080.08 <small>1,044.30–1,088.12</small></td><td>413.51 <small>409.88–415.70</small></td><td>70.1</td></tr>
-<tr><th scope="row">Alternating</th><td>1,087.33 <small>1,066.32–1,140.13</small></td><td>789.62 <small>784.48–797.22</small></td><td>135.5</td></tr>
+<tr><th scope="row">Contiguous</th><td>1,080.08 <small>1,044.30–<wbr>1,088.12</small></td><td>413.51 <small>409.88–<wbr>415.70</small></td><td>70.1</td></tr>
+<tr><th scope="row">Alternating</th><td>1,087.33 <small>1,066.32–<wbr>1,140.13</small></td><td>789.62 <small>784.48–<wbr>797.22</small></td><td>135.5</td></tr>
 </tbody></table></div>
 <p>Eight generated Parquet files, 1,048,576 rows, four pinned cores.
 One warmup and five trials, control first. We checked the surviving count and ID sum
 between readers for each layout. Neither side includes SQL planning or catalog setup.</p><div class="links"><a href="measurements/xeon-badb4406-studies/deletes.txt">Trials</a> <a href="measurements/xeon-badb4406-studies/manifest.json">Run manifest</a> <a href="https://github.com/spiraldb/scandal/blob/develop/benchmarks/scan-study.md">Reproduce</a></div>
-<h2 id="primitives-iceberg">Historical density sweep</h2>
+<details id="primitives-iceberg"><summary>Earlier delete density sweep</summary>
 <p>This separate experiment compares Scandal with a parquet-rs reader that decodes the projected
 columns before filtering. It uses contiguous ranges of positional deletes in eight files.
 At 50% the deletes cover entire row groups. The settings differ from the newer test above.</p><div class="study-scroll" tabindex="0" role="region" aria-label="Local NVMe · median time in ms">
@@ -96,7 +85,8 @@ At 50% the deletes cover entire row groups. The settings differ from the newer t
 <tr><th scope="row">50%</th><td>1903.5</td><td>753.7</td><td>51.6</td></tr>
 </tbody></table></div>
 <div class="links"><a href="measurements/xeon-20261219-v2/iceberg_deletes.txt">Summary · base 57397a83</a> <a href="https://github.com/spiraldb/scandal/blob/develop/crates/scandal-bench/benches/iceberg_deletes_bench.rs">Delete harness</a></div>
-<div class="links"><a href="benchmarks.html">All studies</a> <a href="benchmarks.html#integrations">Browse by integration</a> <a href="benchmarks.html#method">Method</a></div>
+</details>
+<div class="links"><a href="benchmarks.html">All benchmarks</a> <a href="benchmarks.html#method">Method and limits</a> <a href="https://github.com/spiraldb/scandal/blob/develop/benchmarks/scan-study.md">Reproduce</a></div>
 
 </main>
 <nav class="contents" aria-label="On this page"></nav>

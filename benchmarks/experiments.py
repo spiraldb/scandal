@@ -7,7 +7,17 @@ from collections import defaultdict
 from statistics import median
 
 from measurements import DOCS, positive, require
-from pages import REPO, Study, links, spread, table
+from pages import (
+    REPO,
+    Pair,
+    Study,
+    comparison,
+    disclosure,
+    links,
+    profile,
+    spread,
+    table,
+)
 
 RUN = "measurements/xeon-badb4406-studies"
 FOLDER = DOCS / RUN
@@ -83,217 +93,260 @@ def times(group, *fields):
 
 
 def sources(*extra):
-    return """<h2 id="method">Conditions</h2>
-<p>Scandal based on badb4406 with the benchmark changes in this report. Intel Xeon, four pinned
-physical cores, four workers. Nine rounds, rotating reader order. The filesystem was warm.
-We checked every projected value, unique ID and row count, or the exact sum for aggregates.
-Ranges show the minimum and maximum across rounds.</p>""" + links(
-        ("DataFusion CSV", RUN + "/datafusion.csv"),
-        *extra,
-        ("Run manifest", RUN + "/manifest.json"),
-        ("Reproduce", REPO + "benchmarks/scan-study.md"),
+    method = """<p>DataFusion 56 · four workers · warm filesystem · nine rounds with rotating reader order.
+Each session runs the query twice. Timers include SQL planning and batch collection.
+We checked each projected value, qualifying ID and row count, or the exact sum.</p>
+<p>One file per format unless specified. Parquet has 16 row groups of 32,768 rows, dictionary
+encoding, page indexes and no compression codec. DataFusion enables pruning, page indexes,
+filter pushdown and filter reordering. The Vortex baseline uses upstream v1.</p>
+<p>Scandal base badb4406 with benchmark changes · Intel Xeon · four pinned cores.
+Ranges are the observed minimum and maximum.</p>"""
+    return disclosure("Method and reader settings", method, anchor="method") + links(
+        ("DataFusion CSV", RUN + "/datafusion.csv"), *extra, ("Run manifest", RUN + "/manifest.json")
     )
 
 
 def projection(df):
-    body = """<p>We gave each reader a single file with 524,288 rows and eight integer columns.
-No filters, limits or aggregates. A narrow scan reads two columns. A wide scan reads all eight.
-Both produce Arrow batches in DataFusion 56.</p>
-<h2 id="repeat">Reading the same file twice</h2>
-<p>We timed the second query in each session, including planning. Parquet uses the DataFusion
-reader with pruning and filter pushdown enabled. Vortex uses upstream v1. Scandal uses its defaults.</p>"""
-    rows = []
-    phases = []
+    pairs, phases = [], []
     for fmt in FORMATS:
-        for query in ("narrow", "wide"):
-            rows.append(
-                [
-                    fmt.title() + " · " + query,
-                    *(spread(times(samples(df, fmt, r, query), "total")) for r in READERS),
-                ]
-            )
-        for reader, label in READERS.items():
-            first = samples(df, fmt, reader, "narrow", phase="first")
-            phases.append(
-                [
-                    fmt.title() + " · " + label,
-                    *(f"{median(times(first, k)):.2f}" for k in ("setup", "plan", "first", "total")),
-                    spread(times(first, "setup", "total")),
-                ]
-            )
-    body += table("Second query · median ms and range", ["Projection", "Baseline", "Scandal"], rows)
-    body += """<h2 id="first">What if you run just one query?</h2>
-<p>On Parquet, Scandal’s second narrow query had a lower median, but creating the session
-and registering the file took longer. Including that setup changes which reader finishes first.</p>"""
+        for query, width in (("narrow", 2), ("wide", 8)):
+            for phase, label in (("first", "Setup + first"), ("repeat", "Repeat")):
+                groups = [samples(df, fmt, r, query, phase=phase) for r in READERS]
+                fields = ("setup", "total") if phase == "first" else ("total",)
+                a, b = [times(g, *fields) for g in groups]
+                pairs.append(Pair(f"{fmt.title()} · {width} cols", label, a, b, "DataFusion " + fmt.title()))
+                if phase == "first":
+                    for reader, group in zip(
+                        ("Native" if fmt == "parquet" else "Vortex v1", "Scandal"), groups, strict=True
+                    ):
+                        phases.append(
+                            [
+                                f"{fmt.title()} · {width} cols · {reader}",
+                                *(
+                                    f"{median(times(group, k)):.2f}"
+                                    for k in ("setup", "plan", "first", "total")
+                                ),
+                                spread(times(group, *fields)),
+                            ]
+                        )
+    overview = comparison(pairs, "Projection", "Session")
+    body = '<div id="repeat">' + overview + "</div>"
+    body += """<p>Setup includes session creation and registration. Repeat includes only the second query.
+Both use warm files and known paths. Each column is a 64-bit integer.</p>
+<h2 id="first">First query breakdown</h2>"""
     body += table(
-        "First narrow query · median ms",
+        "Median ms · plan, first nonempty batch and end are cumulative from SQL submission",
         ["Reader", "Setup", "Plan", "First batch", "End", "Setup + end"],
         phases,
     )
-    body += """<p>Plan, first nonempty batch and end all start at SQL submission. They overlap.
-The final column takes the median of each round’s combined time. Each round opens a new
-session with known paths. This does not measure a cold disk or directory discovery.</p>"""
+    body += """<p>Setup + end is the median of per-round totals. Scandal spends more time on Parquet
+registration here. Check which work the two providers defer to planning before attributing the gap.</p>"""
     return Study(
         "projection",
-        "Read a whole file",
-        "Scandal’s second narrow Parquet query was quicker. Including setup reversed the result.",
-        "What does a plain scan cost?",
+        "Column projection",
+        "DataFusion 56 · 524,288 rows · warm local file · 9 rounds",
+        overview,
         body + sources(),
-        {"DataFusion": "", "Parquet": "first", "Vortex": "repeat"},
+        "DataFusion Parquet Vortex",
     )
 
 
 def aggregate(df, duck):
-    body = """<p>Moving a sum into the scan lowered the median for DuckDB on Parquet and raised it
-for DataFusion on the same file. The effect was smaller in DuckDB on Vortex. Several ranges overlap.</p>
-<pre><code>SELECT SUM(payload) FROM events</code></pre>
-<p>We ran this against the same 524,288 integers in two file formats. The plans confirm that
-each adapter pushed the sum into Scandal when enabled. Every execution returned 2,611,078,018.</p>"""
+    pairs, controls, phases = [], [], []
+    execution = {}
     for host in ("DataFusion", "DuckDB"):
-        body += f'<h2 id="{host.lower()}">{host}</h2>'
-        rows = []
         for fmt in FORMATS:
-            cells = []
-            for r in ("native", "pushdown", "scandal"):
-                values = (
-                    times(samples(df, fmt, r, "sum"), "total")
-                    if host == "DataFusion"
-                    else [duck[fmt, r][i] for i in sorted(ROUNDS)]
-                )
-                cells.append(spread(values))
-            rows.append([fmt.title(), *cells])
-        body += table(
-            "Median ms and range · baseline is native Parquet or Vortex v1",
-            ["File", "Baseline", "Scandal with pushdown", "Control without pushdown"],
-            rows,
+            groups = []
+            for reader in ("native", "pushdown", "scandal"):
+                if host == "DataFusion":
+                    runs = samples(df, fmt, reader, "sum")
+                    values = times(runs, "total")
+                    if reader != "native":
+                        after = [(int(r["total_us"]) - int(r["plan_us"])) / 1000 for r in runs]
+                        execution[fmt, reader] = median(after)
+                        phases.append(
+                            [
+                                fmt.title() + " · " + ("scan SUM" if reader == "pushdown" else "host SUM"),
+                                spread(times(runs, "plan")),
+                                spread(after),
+                            ]
+                        )
+                else:
+                    values = [duck[fmt, reader][i] for i in sorted(ROUNDS)]
+                groups.append(values)
+            _, on, off = map(median, groups)
+            pairs.append(Pair(host, fmt.title(), groups[0], groups[1], host + " " + fmt.title()))
+            controls.append([host + " · " + fmt.title(), *map(spread, groups), f"{on / off:.2f}×"])
+    overview = comparison(pairs)
+    note = profile(
+        f"Parquet SUM after planning · {execution['parquet', 'pushdown']:.2f} ms in Scandal vs "
+        f"{execution['parquet', 'scandal']:.2f} ms when DataFusion sums Scandal’s output.",
+        "DataFusion Parquet",
+    )
+    vortex = profile(
+        "Compare SUM in Scandal and Vortex v1. Both DuckDB plans push it into the scan.", "DuckDB Vortex"
+    )
+    caption = "<code>SUM(payload)</code> · 524,288 integers · warm file · 9 rounds · excludes setup"
+    body = (
+        overview
+        + """<p>Scandal computes SUM in the scan. The baseline uses native Parquet or Vortex v1.
+All results matched 2,611,078,018. Compare within each row.</p>
+<h2 id="datafusion">Pushdown controls</h2>"""
+    )
+    body += table(
+        "Median ms and range · last column compares the two Scandal paths",
+        ["Engine and format", "Baseline", "Pushed", "Host SUM", "Pushed ÷ host"],
+        controls,
+    )
+    body += """<p>We time the second DataFusion query in each new session. Only the aggregate rule changes.
+DuckDB reuses a database per reader. Its control disables the optimizer extension, which can
+also affect other planning decisions.</p>"""
+    body += (
+        table(
+            "DataFusion · measured intervals in ms · median and range",
+            ["Scandal path", "Plan", "Plan ready to end"],
+            phases,
         )
-        if host == "DataFusion":
-            body += """<p>DataFusion 56 runs a second query in each new session. We added only the aggregate
-pushdown rule. Scandal produced partial sums and DataFusion combined them.</p>"""
-        else:
-            body += """<p>DuckDB 2.0 reuses one database per reader after warmup. We registered Scandal’s optimizer
-extension for the pushdown case. The aggregate disappeared from the host plan. The extension can
-also change other planning decisions.</p>"""
-    body += """<p>Compare within each row. The hosts have different setup, result collection and
-optimizer paths. This tests a single sum, with no grouping or filtering.</p>"""
+        + note
+    )
+    body += "<p>Time the partial sums and final combination separately to locate the difference.</p>" + vortex
+    body += disclosure(
+        "Query and plan checks",
+        """<pre><code>SELECT SUM(payload) FROM events</code></pre>
+<p>DataFusion combines partial sums from ScandalAggExec. DuckDB’s pushed plans contain
+the sum in the scan. The Vortex v1 baseline in DuckDB also pushes down SUM.
+DuckDB 2.0 times through result materialization and excludes value extraction.</p>""",
+        anchor="duckdb",
+    )
     return Study(
         "aggregate",
-        "Push down a sum",
-        "Pushing SUM into Scandal saved time in DuckDB on Parquet and cost time in DataFusion on the same file.",
-        "Who benefits from SUM pushdown?",
+        "Aggregate pushdown",
+        caption,
+        overview + note,
         body
         + sources(
             ("DuckDB CSV", RUN + "/duckdb.csv"),
             ("DataFusion plans", RUN + "/datafusion.txt"),
             ("DuckDB plans", RUN + "/duckdb.txt"),
         ),
-        {"DataFusion": "datafusion", "DuckDB": "duckdb", "Parquet": "", "Vortex": ""},
+        "DataFusion DuckDB Parquet Vortex",
     )
 
 
 def locality(df, history):
-    body = """<p>Each query found the same 8,192 IDs. Both Parquet readers requested about
-16 times as many bytes when the matches were spread throughout the file.
-They requested the same number of bytes as each other, yet took different amounts of time.</p>
-<pre><code>SELECT id, payload FROM events WHERE id &lt; 8192</code></pre>
-<p>We wrote 524,288 rows in two orders. In one file all matches came first. In the other,
-one row in every 64 matched. Reordering can change both compression and pruning.</p>
-<h2 id="work">How much data did each reader request?</h2>
-<p>DataFusion on simulated storage, with 5 ms per request, a four-request limit
-and 100 MiB/s shared bandwidth. Setup is excluded. We report the second query in each session.</p>"""
-    results = []
+    pairs, rows = [], []
+    work = {}
     for fmt in FORMATS:
-        for reader, label in READERS.items():
-            for layout in ("clustered", "scattered"):
-                trials = samples(df, fmt, reader, "filter", layout, "capped")
-                mid = sorted(trials, key=lambda r: int(r["total_us"]))[4]
-                name = label if fmt == "parquet" or reader == "scandal" else "Vortex v1"
-                results.append(
-                    (
-                        fmt.title() + " · " + name,
+        for layout in ("clustered", "scattered"):
+            groups = [samples(df, fmt, r, "filter", layout, "capped") for r in READERS]
+            a, b = [times(g, "total") for g in groups]
+            pairs.append(Pair(fmt.title(), layout.title(), a, b, "DataFusion " + fmt.title()))
+            for reader, group in zip(
+                ("Native" if fmt == "parquet" else "Vortex v1", "Scandal"), groups, strict=True
+            ):
+                sample = sorted(group, key=lambda r: int(r["total_us"]))[4]
+                work[fmt, layout, reader] = sample
+                rows.append(
+                    [
+                        fmt.title() + " · " + reader,
                         layout.title(),
-                        mid["gets"],
-                        int(mid["bytes"]),
-                        spread(times(trials, "total")),
-                    )
+                        sample["gets"],
+                        f"{int(sample['bytes']) / 1e6:.2f}",
+                        spread(times(group, "total")),
+                    ]
                 )
-    maximum = max(row[3] for row in results)
-    body += table(
-        "Median ms and range · GETs and decimal MB in the median trial · bars start at zero",
-        ["Reader", "Matches", "GET", "MB requested", "Time"],
-        [
-            [
-                name,
-                layout,
-                gets,
-                f'{size / 1e6:.2f}<span aria-hidden="true" class="volume" style="--width:{size / maximum:.2%}"></span>',
-                elapsed,
-            ]
-            for name, layout, gets, size, elapsed in results
-        ],
+    overview = comparison(pairs, "Format", "Matches")
+    native, scandal = (work["parquet", "scattered", r] for r in ("Native", "Scandal"))
+    require(native["bytes"] == scandal["bytes"], "review the Parquet byte comparison")
+    overview += (
+        f'<p class="note" data-match="DataFusion Parquet">Scattered Parquet · {int(native["bytes"]) / 1e6:.2f} MB each · '
+        f"{native['gets']} GETs with native Parquet vs {scandal['gets']} with Scandal.</p>"
     )
-    body += """<p>On scattered Vortex data, Scandal requested more bytes in more GETs and still
-finished sooner. The totals alone cannot explain the difference.</p>"""
-    body += links(("Vary the concurrency limit", "benchmark-budget.html"))
+    caption = "DataFusion · 8,192 of 524,288 rows · simulated 5 ms · 4 requests at once · repeat"
+    body = '<div id="work">' + overview + "</div>"
+    body += """<pre><code>SELECT id, payload FROM events WHERE id &lt; 8192</code></pre>
+<p>Matches occupy the first 8,192 positions or every 64th position. Reordering changes
+encoding and pruning opportunities. Storage shares 100 MiB/s with a 512 KiB burst.</p>"""
+    body += table(
+        "Requests in the median trial · second query · setup excluded",
+        ["Reader", "Matches", "GET", "MB requested", "ms and range"],
+        rows,
+    )
+    body += """<p>GET counts and bytes describe logical reads on the simulated store.</p>"""
+    body += links(("Vary the request cap", "benchmark-budget.html"))
     return Study(
         "locality",
-        "Filter rows",
-        "Both Parquet readers requested 0.44 MB with adjacent matches and 7.11 MB with the same IDs scattered.",
-        "Does row order matter?",
-        body + sources() + history,
-        {"DataFusion": "work", "Parquet": "", "Vortex": "work"},
+        "Filter locality",
+        caption,
+        overview,
+        body + sources() + disclosure("Earlier Parquet experiment", history, anchor="history"),
+        "DataFusion Parquet Vortex",
     )
 
 
 def budget(df):
-    body = """<p>A request limit made little difference on a single scattered Parquet file in this
-run. On the same rows spread over 33 files, both readers took longer under the limit.</p>
-<pre><code>SELECT id, payload FROM events WHERE id &lt; 8192</code></pre>
-<p>We simulated 5 ms per request and 100 MiB/s shared bandwidth over local files in DataFusion.
-Both readers faced the same four-request cap. We then removed the external cap while
-keeping the latency and bandwidth unchanged. The transfer model allows a 512 KiB burst.</p>
-<h2 id="locality">One file or many?</h2>
-<p>We wrote the same 524,288 rows twice. The 8,192 matches either occupy the start of
-the file or occur every 64 rows. The 33-file case uses the same scattered order.
-<a href="benchmark-locality.html">See the effect of row order on bytes read.</a></p>"""
-    for fmt, layouts in [
-        ("parquet", ["clustered", "scattered", "skewed"]),
-        ("vortex", ["clustered", "scattered"]),
-    ]:
-        body += f'<h3 id="{fmt}">{fmt.title()}</h3>'
+    pairs, startup, setup = [], [], {}
+    for layout, label in (("scattered", "1 file"), ("skewed", "33 files")):
+        for mode, limit in (("capped", "4 requests"), ("free", "No cap")):
+            groups = [samples(df, "parquet", r, "filter", layout, mode) for r in READERS]
+            a, b = [times(g, "total") for g in groups]
+            pairs.append(Pair("Parquet · " + label, limit, a, b, "DataFusion Parquet"))
+            if layout == "skewed":
+                first = [samples(df, "parquet", r, "filter", layout, mode, "first") for r in READERS]
+                for reader, group in zip(READERS.values(), first, strict=True):
+                    setup[mode, reader] = median(times(group, "setup"))
+                    startup.append(
+                        [
+                            limit + " · " + reader,
+                            *(
+                                spread(times(group, *fields))
+                                for fields in (("setup",), ("total",), ("setup", "total"))
+                            ),
+                        ]
+                    )
+    for mode, limit in (("capped", "4 requests"), ("free", "No cap")):
+        a, b = [times(samples(df, "vortex", r, "filter", "scattered", mode), "total") for r in READERS]
+        pairs.append(Pair("Vortex · 1 file", limit, a, b, "DataFusion Vortex"))
+    overview = comparison(pairs, "Layout", "Store limit")
+    overview += profile(
+        f"Setup for 33 files at the four-request cap took {setup['capped', 'Scandal']:.1f} ms with Scandal "
+        f"and {setup['capped', 'Native']:.1f} ms with native Parquet.",
+        "DataFusion Parquet",
+    )
+    caption = "DataFusion · scattered matches · simulated 5 ms · 100 MiB/s · second query only"
+    body = """<div id="locality"></div><p>Both readers share the same request limit per run.
+Removing it leaves each reader’s own concurrency limits in place. The store allows a 512 KiB burst.</p>"""
+    for fmt in FORMATS:
+        body += f'<h2 id="{fmt}">{fmt.title()}</h2>'
         rows = []
-        for layout in layouts:
-            for reader, label in READERS.items():
-                capped = samples(df, fmt, reader, "filter", layout, "capped")
-                free = samples(df, fmt, reader, "filter", layout, "free")
-                middle = sorted(capped, key=lambda r: int(r["total_us"]))[4]
-                peak = sorted(free, key=lambda r: int(r["total_us"]))[4]["peak"]
-                case = "33 files" if layout == "skewed" else layout.title()
-                rows.append(
-                    [
-                        case + " · " + label,
-                        spread(times(capped, "total")),
-                        middle["gets"],
-                        f"{int(middle['bytes']) / 1e6:.2f}",
-                        spread(times(free, "total")),
-                        peak,
-                    ]
-                )
+        for layout in ("clustered", "scattered", "skewed"):
+            if layout == "skewed" and fmt == "vortex":
+                continue
+            for reader in READERS:
+                cells = []
+                for mode in ("capped", "free"):
+                    group = samples(df, fmt, reader, "filter", layout, mode)
+                    middle = sorted(group, key=lambda r: int(r["total_us"]))[4]
+                    cells.extend([spread(times(group, "total")), middle["peak"]])
+                name = "Scandal" if reader == "scandal" else ("Native" if fmt == "parquet" else "Vortex v1")
+                rows.append([("33 files" if layout == "skewed" else layout.title()) + " · " + name, *cells])
         body += table(
-            "Second query · ms and range · GETs and MB at the cap · peak without the cap",
-            ["Layout", "Cap 4", "GET", "MB", "Uncapped", "Peak"],
+            "Median ms and range · peak requests in the median trial",
+            ["Layout", "Cap 4", "Peak", "No cap", "Peak"],
             rows,
         )
-    body += """<p>GETs, requested decimal MB and peak concurrent requests come from the corresponding
-median-time execution. Setup is excluded. Native means DataFusion Parquet or upstream Vortex v1.
-The CSV also records HEAD requests.</p>
-<h2 id="directory">What does stale partition information cost?</h2>
-<p>The skewed directory has one large file holding 75% of the scattered rows and 32 small files.
-The small files add a nullable column. We read only the two unchanged fields. We tightened
-the predicate to <code>id &lt; 1024</code>. All matches are in the large file.</p>
-<p>With exact lower bounds the host passes just that file to the reader. To model stale
-but safe bounds, the host assumes every file could contain ID zero and passes all 33.
-This models the resulting file list, without a catalog service.</p>"""
+    body += """<p>Each filter returns the same 8,192 IDs. The single-file layouts place matches together
+or every 64 rows. The 33-file layout scatters them. Setup is excluded above.</p>
+<h2 id="directory">File selection and setup</h2>"""
+    body += table(
+        "33 files · 8,192 matches · median ms and range",
+        ["Store limit · reader", "Setup", "First", "Setup + first"],
+        startup,
+    )
+    body += """<p>For <code>id &lt; 1024</code> the host supplies one file using exact bounds or all 33 using
+conservative bounds. The large file holds 75% of the rows and all matches. The other files
+add an unused nullable field. The timer excludes catalog access.</p>"""
+
     rows = []
     for q, case in [("fresh", "Exact"), ("stale", "Stale")]:
         for reader, label in READERS.items():
@@ -310,15 +363,9 @@ This models the resulting file list, without a catalog service.</p>"""
     body += table(
         "Parquet · four-request cap · median ms", ["Bounds", "Setup", "First", "Setup + first", "Repeat"], rows
     )
-    body += """<p>For Scandal much of the extra work shows up during registration. Timing only the repeat
-would hide it. The first run includes SQL planning through the final batch.</p>"""
+    body += profile("Break down the cost of registering 33 Parquet files in Scandal before the first query.")
     return Study(
-        "budget",
-        "Limit remote reads",
-        "A four-request cap mattered much more across 33 files than on one file in a storage simulation.",
-        "What if we cap concurrent reads?",
-        body + sources(),
-        {"DataFusion": "", "Vortex": "vortex", "Parquet": "parquet"},
+        "budget", "Request concurrency", caption, overview, body + sources(), "DataFusion Parquet Vortex"
     )
 
 
@@ -344,10 +391,8 @@ def delete_layouts():
         require(base["id_sum"] == scan["id_sum"], "inconsistent surviving IDs")
         rows.append([layout.title(), spread(b), spread(s), f"{int(scan['bytes']) / 1e6:.1f}"])
     return (
-        """<h2 id="deletes">Does it matter which half was deleted?</h2>
-<p>In a separate experiment at badb4406, Scandal read nearly twice as many bytes
-when every other row was deleted as when whole row groups could be skipped.
-The control reads all projected columns with parquet-rs and filters afterwards.</p>"""
+        """<h2 id="deletes">Position deletes</h2>
+<p>Separate Parquet test · base badb4406. The parquet-rs control decodes projected columns before filtering. Only contiguous deletes cover entire row groups.</p>"""
         + table(
             "Local files · 50% deleted · median ms and range · Scandal MB from final trial",
             ["Positions", "Post-filter", "Scandal", "MB"],

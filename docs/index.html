@@ -21,22 +21,22 @@
   <div>
     <h1>Scandal</h1>
     <p class="lead">A scan engine for columnar data.</p>
-    <p>We’re rebuilding Vortex’s scan engine. Scandal lets DataFusion and DuckDB share a planner for reading Parquet and Vortex files. It decides which data to read, what to compute and when to stop.</p>
+    <p>Scandal is an experimental rebuild of Vortex’s scan engine. DataFusion and DuckDB share a planner that decides what to read, what to compute and when to stop.</p>
     <div class="links"><a class="primary" href="docs.html">Get started</a><a href="explainer/index.html">Read the book</a></div>
   </div>
   <div class="layers" aria-hidden="true"></div>
 </header>
 
 <h2 id="benchmarks">Benchmarks</h2>
-<p>We ran three queries on New York taxi trips from November 2023 using local files and the same files in Amazon S3.</p>
+<p>NYC taxi trips · November 2023 · one file per format · local and Amazon S3</p>
 <figure class="comparison" data-taxi>
   <noscript>See the <a href="results.md#taxi">full taxi results</a> for local and remote timings.</noscript>
 </figure>
-<p class="note"><span data-source="taxi"></span>. Each chart has its own time scale. <a href="benchmarks.html#method">How we measured</a></p>
-<div class="links"><a href="benchmarks.html">Browse all studies →</a><a href="benchmark-storage.html">Taxi results →</a><a href="benchmark-sql.html">TPC-H and ClickBench →</a></div>
+<p class="note"><span data-source="taxi"></span> · Setup excluded · Caches may serve S3 reads. Each chart has its own scale.</p>
+<div class="links"><a href="benchmarks.html">All benchmarks →</a><a href="benchmark-storage.html">Taxi queries</a><a href="benchmark-lance.html">Lance</a><a href="benchmark-iceberg.html">Iceberg</a><a href="benchmark-sql.html">SQL suites</a></div>
 
 <h2 id="architecture">How it works</h2>
-<p>A query engine knows which rows it needs. A file format knows where those rows live. A scan engine brings the two together. Each engine supplies one adapter and each format describes its layout once.</p>
+<p>The query engine supplies filters and projections. Each format describes its layout. Scandal plans reads and schedules decoding across files.</p>
 <figure class="fig" id="fig-mxn" data-h="350" data-h-sm="560" data-illustrative>
   <div class="fig-stage" role="group" aria-label="Reader integrations for four example formats and six query engines"></div>
   <div class="fig-readout" aria-live="polite"></div>
@@ -52,7 +52,6 @@
 </dl>
 
 <h2 id="integrations">Integrations</h2>
-<p>Scandal is an experimental rebuild of the Vortex scan engine. This repository hosts the prototype while we work toward integration into Vortex.</p>
 <dl class="topics">
   <dt><a href="docs.html#datafusion">DataFusion</a></dt><dd>Register Parquet and Vortex tables and opt into optimizer rules for pushdown.</dd>
   <dt><a href="docs.html#duckdb">DuckDB</a></dt><dd>Compare native Parquet and Vortex v1 with Scandal in the DuckDB harness.</dd>

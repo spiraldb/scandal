@@ -9,7 +9,7 @@ Base `badb4406` with local changes. Xeon 2.80 GHz, warm local files, CPUs 0-7. 8
 | ClickBench 10M · 9 queries | 0.732 | 0.668 | 0.839 | 0.877 |
 <!-- benchmarks:end -->
 
-[Studies by question or integration](benchmarks.html) · [Detailed results and sample sources](results.md) · [Run the suites](../benchmarks/README.md)
+[Results by workload and integration](benchmarks.html) · [Detailed results and sample sources](results.md) · [Run the suites](../benchmarks/README.md)
 
 ## Historical studies
 

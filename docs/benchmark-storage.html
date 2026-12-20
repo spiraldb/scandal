@@ -5,8 +5,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="description" content="With Scandal, DataFusion’s filtered Vortex query went from 439 to 113 ms. DuckDB’s Parquet LIMIT query went from 44 to 51 ms.">
-<title>What changes on S3? · Scandal</title>
+<meta name="description" content="Scandal benchmarks for Amazon S3. Timings, measurements and controls.">
+<title>Amazon S3 · Scandal</title>
 <link rel="icon" href="explainer/assets/favicon.svg">
 <script src="explainer/appearance.js"></script>
 <link rel="stylesheet" href="explainer/styles.css">
@@ -19,58 +19,98 @@
 <noscript><nav><a href="index.html">Overview</a> · <a href="benchmarks.html">Benchmarks</a> · <a href="docs.html">Documentation</a> · <a href="explainer/index.html">The Book</a></nav></noscript>
 <div class="layout study-page">
 <main id="main">
-<a class="back" href="benchmarks.html">← All studies</a>
-<h1>What changes on S3?</h1>
-<p id="storage">With Scandal, DataFusion’s filtered Vortex query went from 439 to 113 ms. DuckDB’s Parquet LIMIT query went from 44 to 51 ms.</p>
-<p>Even on the same Vortex file, the effect depended on the query. A full scan in DataFusion
-took 127 ms with Vortex v1 and 111 ms with Scandal.</p>
-<h2 id="storage-taxi">NYC taxi on live Amazon S3</h2>
-<p>November 2023 trips, one file per format. Each query returns a count and tip checksum.
-The full scan reads all tips. The filter selects longer trips with fares between $20 and $100
-and positive tips. LIMIT stops after 1,024 matches with identical tips.</p>
-<p>Xeon 2.80 GHz, CPUs 8-15, local mirror and public S3 from GCP · badb4406 (modified). We discarded the first round and checked counts and sums.
-Setup is excluded. Network conditions varied. A dash marks a missing remote baseline.</p><div class="study-scroll" tabindex="0" role="region" aria-label="Live S3 · median ms and range over 9 rounds">
+<a class="back" href="benchmarks.html">← Benchmarks</a>
+<h1>Amazon S3</h1>
+<p class="conditions">NYC taxi · S3 from GCP · 9 warm rounds · excludes setup · cache hits possible</p><div id="storage"></div><div id="storage-taxi"></div><h2 id="taxi-s3">Live S3</h2><div class="study-scroll" tabindex="0" role="region" aria-label="Live S3 · median ms and range over 9 rounds">
 <table><caption>Live S3 · median ms and range over 9 rounds</caption><thead><tr>
-<th scope="col">Reader</th>
+<th scope="col">Engine · format</th>
 <th scope="col">Query</th>
 <th scope="col">Native or Vortex v1</th>
 <th scope="col">Scandal + rules</th>
 </tr></thead><tbody>
-<tr><th scope="row">DataFusion · Parquet</th><td>Full</td><td>123.24 <small>110.23–168.39</small></td><td>122.58 <small>112.70–131.40</small></td></tr>
-<tr><th scope="row">DataFusion · Parquet</th><td>Filtered</td><td>305.81 <small>274.25–351.38</small></td><td>194.26 <small>178.25–233.65</small></td></tr>
-<tr><th scope="row">DataFusion · Parquet</th><td>Limit</td><td>241.58 <small>99.08–266.77</small></td><td>114.40 <small>64.06–214.12</small></td></tr>
-<tr><th scope="row">DataFusion · Vortex</th><td>Full</td><td>127.19 <small>105.42–137.88</small></td><td>110.87 <small>103.01–213.68</small></td></tr>
-<tr><th scope="row">DataFusion · Vortex</th><td>Filtered</td><td>439.05 <small>376.79–490.62</small></td><td>113.30 <small>106.02–124.64</small></td></tr>
-<tr><th scope="row">DataFusion · Vortex</th><td>Limit</td><td>231.34 <small>164.49–325.17</small></td><td>56.15 <small>49.42–59.85</small></td></tr>
-<tr><th scope="row">DuckDB · Parquet</th><td>Full</td><td>52.95 <small>52.31–54.54</small></td><td>50.70 <small>47.94–52.09</small></td></tr>
-<tr><th scope="row">DuckDB · Parquet</th><td>Filtered</td><td>61.29 <small>59.99–63.94</small></td><td>60.13 <small>58.65–61.39</small></td></tr>
-<tr><th scope="row">DuckDB · Parquet</th><td>Limit</td><td>44.05 <small>43.00–45.81</small></td><td>50.88 <small>49.10–53.14</small></td></tr>
-<tr><th scope="row">DuckDB · Vortex</th><td>Full</td><td>—</td><td>48.56 <small>48.09–49.91</small></td></tr>
-<tr><th scope="row">DuckDB · Vortex</th><td>Filtered</td><td>—</td><td>61.86 <small>60.71–65.36</small></td></tr>
-<tr><th scope="row">DuckDB · Vortex</th><td>Limit</td><td>—</td><td>42.28 <small>42.05–44.44</small></td></tr>
+<tr><th scope="row">DataFusion · Parquet</th><td>Full</td><td>123.24 <small>110.23–<wbr>168.39</small></td><td>122.58 <small>112.70–<wbr>131.40</small></td></tr>
+<tr><th scope="row">DataFusion · Parquet</th><td>Filtered</td><td>305.81 <small>274.25–<wbr>351.38</small></td><td>194.26 <small>178.25–<wbr>233.65</small></td></tr>
+<tr><th scope="row">DataFusion · Parquet</th><td>LIMIT 1,024</td><td>241.58 <small>99.08–<wbr>266.77</small></td><td>114.40 <small>64.06–<wbr>214.12</small></td></tr>
+<tr><th scope="row">DataFusion · Vortex</th><td>Full</td><td>127.19 <small>105.42–<wbr>137.88</small></td><td>110.87 <small>103.01–<wbr>213.68</small></td></tr>
+<tr><th scope="row">DataFusion · Vortex</th><td>Filtered</td><td>439.05 <small>376.79–<wbr>490.62</small></td><td>113.30 <small>106.02–<wbr>124.64</small></td></tr>
+<tr><th scope="row">DataFusion · Vortex</th><td>LIMIT 1,024</td><td>231.34 <small>164.49–<wbr>325.17</small></td><td>56.15 <small>49.42–<wbr>59.85</small></td></tr>
+<tr><th scope="row">DuckDB · Parquet</th><td>Full</td><td>52.95 <small>52.31–<wbr>54.54</small></td><td>50.70 <small>47.94–<wbr>52.09</small></td></tr>
+<tr><th scope="row">DuckDB · Parquet</th><td>Filtered</td><td>61.29 <small>59.99–<wbr>63.94</small></td><td>60.13 <small>58.65–<wbr>61.39</small></td></tr>
+<tr><th scope="row">DuckDB · Parquet</th><td>LIMIT 1,024</td><td>44.05 <small>43.00–<wbr>45.81</small></td><td>50.88 <small>49.10–<wbr>53.14</small></td></tr>
+<tr><th scope="row">DuckDB · Vortex</th><td>Full</td><td>—</td><td>48.56 <small>48.09–<wbr>49.91</small></td></tr>
+<tr><th scope="row">DuckDB · Vortex</th><td>Filtered</td><td>—</td><td>61.86 <small>60.71–<wbr>65.36</small></td></tr>
+<tr><th scope="row">DuckDB · Vortex</th><td>LIMIT 1,024</td><td>—</td><td>42.28 <small>42.05–<wbr>44.44</small></td></tr>
 </tbody></table></div>
-<div class="study-scroll" tabindex="0" role="region" aria-label="Local mirror · median ms and range over 9 rounds">
+<details><summary>Live S3 · setup + first query</summary><div class="study-scroll" tabindex="0" role="region" aria-label="One observation in ms · engine setup plus round 1 · cache state uncontrolled">
+<table><caption>One observation in ms · engine setup plus round 1 · cache state uncontrolled</caption><thead><tr>
+<th scope="col">Engine · format</th>
+<th scope="col">Query</th>
+<th scope="col">Native or Vortex v1</th>
+<th scope="col">Scandal + rules</th>
+</tr></thead><tbody>
+<tr><th scope="row">DataFusion · Parquet</th><td>Full</td><td>683.53</td><td>197.43</td></tr>
+<tr><th scope="row">DataFusion · Parquet</th><td>Filtered</td><td>833.02</td><td>456.83</td></tr>
+<tr><th scope="row">DataFusion · Parquet</th><td>LIMIT 1,024</td><td>442.16</td><td>248.59</td></tr>
+<tr><th scope="row">DataFusion · Vortex</th><td>Full</td><td>287.78</td><td>289.37</td></tr>
+<tr><th scope="row">DataFusion · Vortex</th><td>Filtered</td><td>698.96</td><td>369.38</td></tr>
+<tr><th scope="row">DataFusion · Vortex</th><td>LIMIT 1,024</td><td>524.50</td><td>117.56</td></tr>
+<tr><th scope="row">DuckDB · Parquet</th><td>Full</td><td>604.19</td><td>716.53</td></tr>
+<tr><th scope="row">DuckDB · Parquet</th><td>Filtered</td><td>668.60</td><td>852.76</td></tr>
+<tr><th scope="row">DuckDB · Parquet</th><td>LIMIT 1,024</td><td>627.23</td><td>543.32</td></tr>
+<tr><th scope="row">DuckDB · Vortex</th><td>Full</td><td>—</td><td>660.68</td></tr>
+<tr><th scope="row">DuckDB · Vortex</th><td>Filtered</td><td>—</td><td>677.45</td></tr>
+<tr><th scope="row">DuckDB · Vortex</th><td>LIMIT 1,024</td><td>—</td><td>451.49</td></tr>
+</tbody></table></div>
+</details>
+<h2 id="taxi-local">Local mirror</h2><div class="study-scroll" tabindex="0" role="region" aria-label="Local mirror · median ms and range over 9 rounds">
 <table><caption>Local mirror · median ms and range over 9 rounds</caption><thead><tr>
-<th scope="col">Reader</th>
+<th scope="col">Engine · format</th>
 <th scope="col">Query</th>
 <th scope="col">Native or Vortex v1</th>
 <th scope="col">Scandal + rules</th>
 </tr></thead><tbody>
-<tr><th scope="row">DataFusion · Parquet</th><td>Full</td><td>16.64 <small>16.02–17.71</small></td><td>9.21 <small>8.52–10.54</small></td></tr>
-<tr><th scope="row">DataFusion · Parquet</th><td>Filtered</td><td>49.46 <small>47.97–51.77</small></td><td>13.92 <small>13.62–15.64</small></td></tr>
-<tr><th scope="row">DataFusion · Parquet</th><td>Limit</td><td>3.64 <small>3.47–3.86</small></td><td>4.36 <small>3.98–4.58</small></td></tr>
-<tr><th scope="row">DataFusion · Vortex</th><td>Full</td><td>10.86 <small>10.40–11.47</small></td><td>9.24 <small>8.96–10.54</small></td></tr>
-<tr><th scope="row">DataFusion · Vortex</th><td>Filtered</td><td>13.68 <small>12.84–15.76</small></td><td>11.81 <small>11.33–12.17</small></td></tr>
-<tr><th scope="row">DataFusion · Vortex</th><td>Limit</td><td>5.83 <small>4.84–6.24</small></td><td>3.80 <small>3.59–4.08</small></td></tr>
-<tr><th scope="row">DuckDB · Parquet</th><td>Full</td><td>14.13 <small>13.80–23.02</small></td><td>7.66 <small>7.44–7.71</small></td></tr>
-<tr><th scope="row">DuckDB · Parquet</th><td>Filtered</td><td>22.29 <small>21.23–25.28</small></td><td>13.12 <small>12.77–13.40</small></td></tr>
-<tr><th scope="row">DuckDB · Parquet</th><td>Limit</td><td>3.54 <small>2.99–4.10</small></td><td>4.33 <small>3.77–4.72</small></td></tr>
-<tr><th scope="row">DuckDB · Vortex</th><td>Full</td><td>7.20 <small>6.77–8.61</small></td><td>7.71 <small>7.28–8.35</small></td></tr>
-<tr><th scope="row">DuckDB · Vortex</th><td>Filtered</td><td>18.52 <small>16.87–19.96</small></td><td>19.89 <small>19.29–20.44</small></td></tr>
-<tr><th scope="row">DuckDB · Vortex</th><td>Limit</td><td>5.74 <small>5.10–6.59</small></td><td>3.45 <small>2.98–3.73</small></td></tr>
+<tr><th scope="row">DataFusion · Parquet</th><td>Full</td><td>16.64 <small>16.02–<wbr>17.71</small></td><td>9.21 <small>8.52–<wbr>10.54</small></td></tr>
+<tr><th scope="row">DataFusion · Parquet</th><td>Filtered</td><td>49.46 <small>47.97–<wbr>51.77</small></td><td>13.92 <small>13.62–<wbr>15.64</small></td></tr>
+<tr><th scope="row">DataFusion · Parquet</th><td>LIMIT 1,024</td><td>3.64 <small>3.47–<wbr>3.86</small></td><td>4.36 <small>3.98–<wbr>4.58</small></td></tr>
+<tr><th scope="row">DataFusion · Vortex</th><td>Full</td><td>10.86 <small>10.40–<wbr>11.47</small></td><td>9.24 <small>8.96–<wbr>10.54</small></td></tr>
+<tr><th scope="row">DataFusion · Vortex</th><td>Filtered</td><td>13.68 <small>12.84–<wbr>15.76</small></td><td>11.81 <small>11.33–<wbr>12.17</small></td></tr>
+<tr><th scope="row">DataFusion · Vortex</th><td>LIMIT 1,024</td><td>5.83 <small>4.84–<wbr>6.24</small></td><td>3.80 <small>3.59–<wbr>4.08</small></td></tr>
+<tr><th scope="row">DuckDB · Parquet</th><td>Full</td><td>14.13 <small>13.80–<wbr>23.02</small></td><td>7.66 <small>7.44–<wbr>7.71</small></td></tr>
+<tr><th scope="row">DuckDB · Parquet</th><td>Filtered</td><td>22.29 <small>21.23–<wbr>25.28</small></td><td>13.12 <small>12.77–<wbr>13.40</small></td></tr>
+<tr><th scope="row">DuckDB · Parquet</th><td>LIMIT 1,024</td><td>3.54 <small>2.99–<wbr>4.10</small></td><td>4.33 <small>3.77–<wbr>4.72</small></td></tr>
+<tr><th scope="row">DuckDB · Vortex</th><td>Full</td><td>7.20 <small>6.77–<wbr>8.61</small></td><td>7.71 <small>7.28–<wbr>8.35</small></td></tr>
+<tr><th scope="row">DuckDB · Vortex</th><td>Filtered</td><td>18.52 <small>16.87–<wbr>19.96</small></td><td>19.89 <small>19.29–<wbr>20.44</small></td></tr>
+<tr><th scope="row">DuckDB · Vortex</th><td>LIMIT 1,024</td><td>5.74 <small>5.10–<wbr>6.59</small></td><td>3.45 <small>2.98–<wbr>3.73</small></td></tr>
 </tbody></table></div>
+<details><summary>Local mirror · setup + first query</summary><div class="study-scroll" tabindex="0" role="region" aria-label="One observation in ms · engine setup plus round 1 · cache state uncontrolled">
+<table><caption>One observation in ms · engine setup plus round 1 · cache state uncontrolled</caption><thead><tr>
+<th scope="col">Engine · format</th>
+<th scope="col">Query</th>
+<th scope="col">Native or Vortex v1</th>
+<th scope="col">Scandal + rules</th>
+</tr></thead><tbody>
+<tr><th scope="row">DataFusion · Parquet</th><td>Full</td><td>23.83</td><td>16.56</td></tr>
+<tr><th scope="row">DataFusion · Parquet</th><td>Filtered</td><td>58.39</td><td>23.80</td></tr>
+<tr><th scope="row">DataFusion · Parquet</th><td>LIMIT 1,024</td><td>9.17</td><td>12.08</td></tr>
+<tr><th scope="row">DataFusion · Vortex</th><td>Full</td><td>16.57</td><td>14.01</td></tr>
+<tr><th scope="row">DataFusion · Vortex</th><td>Filtered</td><td>20.26</td><td>17.10</td></tr>
+<tr><th scope="row">DataFusion · Vortex</th><td>LIMIT 1,024</td><td>10.88</td><td>8.95</td></tr>
+<tr><th scope="row">DuckDB · Parquet</th><td>Full</td><td>59.92</td><td>46.52</td></tr>
+<tr><th scope="row">DuckDB · Parquet</th><td>Filtered</td><td>71.14</td><td>53.46</td></tr>
+<tr><th scope="row">DuckDB · Parquet</th><td>LIMIT 1,024</td><td>49.94</td><td>43.59</td></tr>
+<tr><th scope="row">DuckDB · Vortex</th><td>Full</td><td>39.49</td><td>38.29</td></tr>
+<tr><th scope="row">DuckDB · Vortex</th><td>Filtered</td><td>51.27</td><td>52.04</td></tr>
+<tr><th scope="row">DuckDB · Vortex</th><td>LIMIT 1,024</td><td>38.66</td><td>33.62</td></tr>
+</tbody></table></div>
+</details>
+<details><summary>Queries and validation</summary><p>One file per format · November 2023 NYC trips · Xeon 2.80 GHz, CPUs 8-15, local mirror and public S3 from GCP · badb4406 (modified).
+Full sums tips. Filtered requires at least 5 miles, a $20–100 fare and a positive tip.
+LIMIT stops after 1,024 trips with $2 tips.</p><p>We checked counts and tip checksums,
+then used rounds 2–10 for warm medians. Each reader reuses its session. DataFusion shares an S3 client across readers.
+DuckDB can cache remote data. These times include any cache hits. The remote DuckDB
+Vortex v1 baseline is unavailable.</p></details>
 <div class="links"><a href="measurements/xeon-badb4406-s3/taxi/manifest.json">Taxi run</a> <a href="measurements/xeon-badb4406-s3/taxi/taxi-s3-df-selective.csv">DataFusion filter CSV</a> <a href="measurements/xeon-badb4406-s3/taxi/taxi-s3-duck-limit.csv">DuckDB LIMIT CSV</a> <a href="https://github.com/spiraldb/scandal/tree/develop/docs/measurements/xeon-badb4406-s3/taxi">All samples</a></div>
-<h2 id="storage-work">What changed in the requests?</h2>
+<h2 id="storage-work">Simulated storage</h2>
 <p>These are separate DataFusion experiments on simulated storage. They cannot explain the live S3
 timings above. Xeon 2.80 GHz, CPUs 8-15, simulated 30 ms, simulated 30 ms · badb4406 (modified). Each row shows counters from the
 median-time run. The two ClickBench queries use the synthetic 10 million row fixture.</p><div class="study-scroll" tabindex="0" role="region" aria-label="Elapsed time, requests, decimal MB requested and peak concurrent requests">
@@ -90,9 +130,8 @@ median-time run. The two ClickBench queries use the synthetic 10 million row fix
 <tr><th scope="row">CB-Q24 · Vortex</th><td>Baseline</td><td>1,723.1</td><td>1</td><td>78</td><td>173.22</td><td>29</td></tr>
 <tr><th scope="row">CB-Q24 · Vortex</th><td>Scandal</td><td>68.2</td><td>0</td><td>6</td><td>2.13</td><td>5</td></tr>
 </tbody></table></div>
-<p>Compare the request counts with peak concurrency. Identical byte counts can hide very
-different schedules. These runs let the readers choose their own levels of concurrency.</p><div class="links"><a href="measurements/xeon-badb4406-io/storage/manifest.json">Simulated run</a> <a href="benchmark-archive.html#storage-latency">Latency sweep</a></div>
-<div class="links"><a href="benchmarks.html">All studies</a> <a href="benchmarks.html#integrations">Browse by integration</a> <a href="benchmarks.html#method">Method</a></div>
+<p>Readers choose their own concurrency here. <a href="benchmark-budget.html">Compare with a shared limit.</a></p><div class="links"><a href="measurements/xeon-badb4406-io/storage/manifest.json">Simulated run</a> <a href="benchmark-archive.html#storage-latency">Latency sweep</a></div>
+<div class="links"><a href="benchmarks.html">All benchmarks</a> <a href="benchmarks.html#method">Method and limits</a> <a href="https://github.com/spiraldb/scandal/blob/develop/benchmarks/scan-study.md">Reproduce</a></div>
 
 </main>
 <nav class="contents" aria-label="On this page"></nav>

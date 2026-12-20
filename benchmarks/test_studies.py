@@ -89,3 +89,44 @@ class Studies(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "incomplete DataFusion"),
             ):
                 experiments.trials()
+
+    def test_primary_comparison_keeps_pushdown_even_when_slower(self):
+        df, duck = experiments.trials()
+        for reader, elapsed in (("native", 10000), ("pushdown", 16000), ("scandal", 8000)):
+            for row in experiments.samples(df, "parquet", reader, "sum"):
+                row.update(total_us=str(elapsed), plan_us="2000")
+        for reader, elapsed in (("native", 4), ("pushdown", 5), ("scandal", 3)):
+            duck["vortex", reader] = dict.fromkeys(experiments.ROUNDS, elapsed)
+        with patch.object(experiments, "comparison", return_value="") as render:
+            study = experiments.aggregate(df, duck)
+        results = {(p.label, p.case): p.ratio for p in render.call_args.args[0]}
+        self.assertEqual(results["DataFusion", "Parquet"], 1.6)
+        self.assertEqual(results["DuckDB", "Vortex"], 1.25)
+        self.assertIn("14.00 ms", study.overview)
+        self.assertIn("6.00 ms", study.overview)
+
+    def test_setup_and_first_query_are_combined_before_taking_median(self):
+        df, _ = experiments.trials()
+        rows = experiments.samples(df, "parquet", "native", "narrow", phase="first")
+        for row, (setup, total) in zip(rows, [(2, 9), (8, 6), (9, 3)] * 3, strict=True):
+            row.update(setup_us=str(setup * 1000), total_us=str(total * 1000))
+        with patch.object(experiments, "comparison", return_value="") as render:
+            experiments.projection(df)
+        pair = next(
+            p for p in render.call_args.args[0] if p.label == "Parquet · 2 cols" and p.case == "Setup + first"
+        )
+        self.assertCountEqual(pair.baseline, [11, 14, 12] * 3)
+
+    def test_remote_setup_uses_only_round_one_and_preserves_absent_reader(self):
+        record = publish.selected(json.loads(publish.INDEX.read_text()))["taxi"]
+        data = record["data"]
+        path = measurements.DOCS / record["directory"] / data["files"]["s3/selective/DuckDB"]
+        with path.open() as stream:
+            first = next(
+                row
+                for row in csv.DictReader(stream)
+                if row["round"] == "1" and row["engine"] == "scandal-duckdb-vortex"
+            )
+        baseline, scan = data["startup"]["duck-vx"]["s3"][1]
+        self.assertIsNone(baseline)
+        self.assertEqual(scan, (int(first["setup_us"]) + int(first["total_us"])) / 1000)
