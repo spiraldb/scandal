@@ -35,12 +35,11 @@ The original SQL data covers 124 paired comparisons on a Xeon. Taxi, scaling and
 Run `python3 -m http.server 8000 --bind 127.0.0.1 --directory docs` and open
 [the local index](http://127.0.0.1:8000/benchmarks.html).
 
-For public, same-repository pull requests that change `docs/`, the
-[preview workflow](../.github/workflows/docs-preview.yml) maintains one comment with
-links to the current commit through [raw.githack.com](https://raw.githack.com/).
-Commit the rendered files with the sources. Closing the PR removes the comment.
-The public commit URLs can still be visited. GitHub Pages continues to publish
-`docs/` from `develop`.
+For pull requests that change `docs/`, the [preview workflow](../.github/workflows/docs-preview.yml)
+packages the committed site as a GitHub Actions artifact for 30 days. Sign in to GitHub,
+download it from the workflow run, extract the ZIP and open `benchmarks.html`.
+For same-repository PRs a bot updates a single download link and removes its comment
+when the PR closes. GitHub Pages continues to publish `docs/` from `develop`.
 
 ## Capture
 

@@ -8,16 +8,46 @@ on:
       - '.github/workflows/docs-preview.yml'
 
 permissions:
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: docs-preview-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
-  preview:
-    # Only link public, in-repository commits. No checkout or Pages deployment.
-    if: github.event.repository.visibility == 'public' && github.event.pull_request.head.repo.full_name == github.repository
+  package:
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      url: ${{ steps.upload.outputs.artifact-url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          sparse-checkout: docs
+      - name: Point source links at the preview commit
+        env:
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          find docs -type f -name '*.html' -exec sed -i -E \
+            "s#https://github.com/spiraldb/scandal/(blob|tree)/develop/#https://github.com/spiraldb/scandal/\\1/$SHA/#g" {} +
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: scandal-docs-pr-${{ github.event.pull_request.number }}
+          path: docs/
+          if-no-files-found: error
+          retention-days: 30
+
+  comment:
+    needs: package
+    if: >-
+      !cancelled() && github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.action == 'closed' || needs.package.result == 'success')
+    permissions:
+      pull-requests: write
     runs-on: ubuntu-latest
     timeout-minutes: 3
     env:
@@ -25,8 +55,9 @@ jobs:
       PR: ${{ github.event.pull_request.number }}
       SHA: ${{ github.event.pull_request.head.sha }}
       ACTION: ${{ github.event.action }}
+      URL: ${{ needs.package.outputs.url }}
     steps:
-      - name: Update the preview links on the PR
+      - name: Update the GitHub artifact link on the PR
         shell: bash
         run: |
           set -euo pipefail
@@ -43,12 +74,12 @@ jobs:
             exit 0
           fi
 
-          url="https://raw.githack.com/$GITHUB_REPOSITORY/$SHA/docs"
+          test -n "$URL"
           body=$(cat <<EOF
           $marker
-          **[Preview benchmarks]($url/benchmarks.html)** · [By integration]($url/benchmarks.html#integrations) · [Home]($url/index.html) · [The book]($url/explainer/index.html)
+          **[Download the site preview from GitHub]($URL)** · [${SHA:0:8}]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$SHA)
 
-          Served by raw.githack.com from [${SHA:0:8}]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$SHA). The live Pages site is unchanged.
+          Sign in to GitHub, extract the ZIP and open **benchmarks.html** or **index.html** in a browser. The artifact expires after 30 days.
           EOF
           )
           echo "$body" >> "$GITHUB_STEP_SUMMARY"
