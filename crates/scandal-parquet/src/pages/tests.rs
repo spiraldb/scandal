@@ -4,7 +4,7 @@
 //! `RowSet` selectivities (`#152`).
 
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use arrow_array::{
     Array, ArrayRef as ArrowArrayRef, BooleanArray, Date32Array, Decimal128Array, Float64Array,
@@ -24,7 +24,6 @@ use parquet::file::writer::{SerializedPageWriter, TrackedWrite};
 use parquet::schema::types::{ColumnDescriptor, ColumnPath, Type as SchemaType};
 use scandal::budget::BufferPool;
 use vortex_array::VortexSessionExecute;
-use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::{
     BoolArray, Chunked, Decimal, DecimalArray, Dict, Extension, Primitive, PrimitiveArray,
@@ -40,7 +39,7 @@ use crate::ParquetSession;
 use scandal::plan::RowSet;
 
 use super::{
-    DecodedDictValues, HybridRleDecoder, PageRangePlanner, ParquetDictDecoder, ParquetPageDecoder,
+    HybridRleDecoder, PageRangePlanner, ParquetDictDecoder, ParquetPageDecoder,
     SkippedPageDecoder,
 };
 
@@ -121,6 +120,40 @@ fn row_set_to_arrow_selection(rows: &RowSet, total: usize) -> RowSelection {
         selectors.push(RowSelector::skip(total - cur));
     }
     RowSelection::from(selectors)
+}
+
+#[expect(clippy::too_many_arguments)]
+fn test_decode_column(
+    col_meta: &parquet::file::metadata::ColumnChunkMetaData,
+    descr: &parquet::schema::types::ColumnDescPtr,
+    dtype: &DType,
+    file_len: u64,
+    rg_rows: u64,
+    locations: Option<&[parquet::file::page_index::offset_index::PageLocation]>,
+    window_range: &std::ops::Range<u64>,
+    rows: &RowSet,
+    slices: &[(std::ops::Range<u64>, Bytes)],
+) -> VortexResult<vortex_array::ArrayRef> {
+    let bounds = PageRangePlanner::validate_chunk_bounds(col_meta, file_len)?;
+    let locs = locations
+        .filter(|l| PageRangePlanner::offset_index_is_sound(l, &bounds, rg_rows))
+        .map(Arc::from);
+    super::array_reader::try_decode_flat_column_via_array_reader(
+        vortex_buffer::BufferAllocatorRef::static_ref(),
+        col_meta,
+        descr,
+        dtype,
+        file_len,
+        rg_rows,
+        locs.as_ref(),
+        window_range,
+        rows,
+        slices,
+        None,
+        None,
+        None,
+    )?
+    .ok_or_else(|| vortex_err!("Unsupported flat Parquet column ({dtype})"))
 }
 
 #[test]
@@ -304,8 +337,7 @@ fn differential_plain_dict_across_selectivities_and_codecs() -> VortexResult<()>
                         })
                         .collect();
 
-                    let shared_dict: OnceLock<Arc<DecodedDictValues>> = OnceLock::new();
-                    let got = ParquetPageDecoder::decode_column(
+                    let got = test_decode_column(
                         col_meta,
                         &descr,
                         dt,
@@ -315,19 +347,7 @@ fn differential_plain_dict_across_selectivities_and_codecs() -> VortexResult<()>
                         &(0..rg_rows),
                         sel,
                         &slices,
-                        Some(&shared_dict),
                     )?;
-
-                    if dict_on && col_idx == 5 {
-                        let is_dict_preserved = got.is::<Dict>()
-                            || got
-                                .as_opt::<Chunked>()
-                                .is_some_and(|c| c.chunks().iter().all(|ch| ch.is::<Dict>()));
-                        vortex_ensure!(
-                            is_dict_preserved,
-                            "Expected dictionary Utf8 pages to decode into Vortex DictArray (or Chunked<DictArray>)"
-                        );
-                    }
 
                     let expected_vortex = session.arrow().from_arrow_array(
                         Arc::clone(expected_rb.column(col_idx)),
@@ -556,7 +576,7 @@ fn differential_delta_binary_packed_and_byte_stream_split() -> VortexResult<()> 
         let (start, len) = col_meta.byte_range();
         let s_usize = usize::try_from(start).unwrap_or(0);
         let e_usize = usize::try_from(start + len).unwrap_or(0);
-        let got = ParquetPageDecoder::decode_column(
+        let got = test_decode_column(
             col_meta,
             &descr,
             &dt,
@@ -566,7 +586,6 @@ fn differential_delta_binary_packed_and_byte_stream_split() -> VortexResult<()> 
             &(0..n as u64),
             &sel,
             &[(start..start + len, delta_bytes.slice(s_usize..e_usize))],
-            None,
         )?;
         let exp = session.arrow().from_arrow_array(
             Arc::clone(expected_delta[0].column(col_idx)),
@@ -617,7 +636,7 @@ fn differential_delta_binary_packed_and_byte_stream_split() -> VortexResult<()> 
     let col_meta = bss_meta.row_group(0).column(0);
     let descr = bss_meta.file_metadata().schema_descr().column(0);
     let (start, len) = col_meta.byte_range();
-    let got_bss = ParquetPageDecoder::decode_column(
+    let got_bss = test_decode_column(
         col_meta,
         &descr,
         &DType::Primitive(PType::F64, Nullability::Nullable),
@@ -632,7 +651,6 @@ fn differential_delta_binary_packed_and_byte_stream_split() -> VortexResult<()> 
                 usize::try_from(start).unwrap_or(0)..usize::try_from(start + len).unwrap_or(0),
             ),
         )],
-        None,
     )?;
     let exp_bss = session
         .arrow()
@@ -914,9 +932,8 @@ fn straddling_morsels_hit_page_cache_and_fuse_varbinview_flat() -> VortexResult<
                 (r, b)
             })
             .collect();
-        let arr = ParquetPageDecoder::decode_column(
+        let arr = test_decode_column(
             url_meta, &url_descr, &url_dtype, file_len, rg_rows, url_locs, &win, &rows, &slices,
-            None,
         )?;
         // Multi-page PLAIN BYTE_ARRAY must fuse directly into a flat VarBinViewArray (not ChunkedArray)!
         vortex_ensure!(
@@ -1103,8 +1120,7 @@ fn eager_dict_and_plain_fuse_extension_date32_decimal_and_utf8_on_partial_runs()
                         (r.clone(), pq_bytes.slice(lo..hi))
                     })
                     .collect();
-                let shared_dict: OnceLock<Arc<DecodedDictValues>> = OnceLock::new();
-                let got = ParquetPageDecoder::decode_column_with_options(
+                let got = test_decode_column(
                     col_meta,
                     &descr,
                     dt,
@@ -1114,8 +1130,6 @@ fn eager_dict_and_plain_fuse_extension_date32_decimal_and_utf8_on_partial_runs()
                     &(0..rg_rows),
                     sel,
                     &slices,
-                    Some(&shared_dict),
-                    true,
                 )?;
 
                 // Verify flat single-array fusion (ZERO ChunkedArray / DictArray!) whenever
@@ -1442,7 +1456,6 @@ fn check_scattered_utf8(nullable: bool) -> VortexResult<()> {
                         &window,
                         rows,
                         &slices,
-                        true,
                         None,
                         None,
                         None,
@@ -1533,7 +1546,7 @@ fn required_int_dictionary_with_and_without_page_offsets() -> VortexResult<()> {
                 let prior = allocator.with_capacity::<i32>(data.len());
                 let expected = prior.as_ptr();
                 drop(prior);
-                let a = ParquetPageDecoder::decode_column_with_cache(
+                let a = super::array_reader::try_decode_flat_column_via_array_reader(
                     &allocator,
                     col,
                     &metadata.file_metadata().schema_descr().column(0),
@@ -1545,11 +1558,10 @@ fn required_int_dictionary_with_and_without_page_offsets() -> VortexResult<()> {
                     &RowSet::from_range(range.clone()),
                     &[(0..len, file.clone())],
                     None,
-                    true,
                     None,
                     None,
-                    None,
-                )?;
+                )?
+                .ok_or_else(|| vortex_err!("expected flat decode"))?;
                 let mut ctx = session.create_execution_ctx();
                 let values = a.execute::<PrimitiveArray>(&mut ctx)?;
                 // Indexed and partial reads use Arrow's page reader.

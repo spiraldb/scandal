@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use parquet::basic::{Encoding, Type as PhysicalType};
-use parquet::column::page::Page;
 use parquet::data_type::{
     BoolType, ByteArray, ByteArrayType, DoubleType, FixedLenByteArray, FixedLenByteArrayType,
     FloatType, Int32Type, Int64Type, Int96,
@@ -18,7 +17,6 @@ use parquet::encodings::decoding::{
     ByteStreamSplitDecoder, Decoder, DeltaBitPackDecoder, DeltaByteArrayDecoder,
     DeltaLengthByteArrayDecoder, RleValueDecoder, VariableWidthByteStreamSplitDecoder,
 };
-use parquet::schema::types::ColumnDescPtr;
 use vortex_array::arrays::decimal::check_precision;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::{
@@ -34,7 +32,7 @@ use vortex_buffer::{Alignment, BitBuffer, BitBufferMut, Buffer, BufferMut, ByteB
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 
-use super::hybrid_codes::{DefLevelSplitter, PageValidity};
+use super::hybrid_codes::PageValidity;
 
 /// Physical values only. Null slots consume no bytes.
 struct PlainByteArrays<'a> {
@@ -115,25 +113,6 @@ impl<'a> PlainByteArrays<'a> {
 pub struct PlainDecoder;
 
 impl PlainDecoder {
-    /// Decodes a flat (`max_rep_level == 0`, `max_def_level <= 1`) non-dictionary Parquet data page
-    /// directly into a Vortex [`ArrayRef`] of `dtype`.
-    pub fn decode_data_page(
-        page: &Page,
-        descr: &ColumnDescPtr,
-        dtype: &DType,
-    ) -> VortexResult<ArrayRef> {
-        let encoding = page.encoding();
-        let (values, page_valid) = DefLevelSplitter::split_flat_page(page, descr.max_def_level())?;
-        Self::decode_values_with_validity(
-            encoding,
-            descr.physical_type(),
-            descr.type_length(),
-            &values,
-            &page_valid,
-            dtype,
-        )
-    }
-
     /// Decodes `values` encoded with `encoding` and `page_valid` into a Vortex [`ArrayRef`] of `dtype`.
     pub fn decode_values_with_validity(
         encoding: Encoding,

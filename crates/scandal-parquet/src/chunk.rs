@@ -126,7 +126,6 @@ pub struct ParquetColumnChunk {
     dtype: DType,
     state: Arc<ColumnState>,
     boundary_page_cache: Option<Arc<SharedBoundaryPageCache>>,
-    eager_dict: bool,
 }
 
 impl ParquetColumnChunk {
@@ -190,7 +189,6 @@ impl ParquetColumnChunk {
             dtype,
             state,
             boundary_page_cache: None,
-            eager_dict: false,
         }
     }
 
@@ -200,14 +198,6 @@ impl ParquetColumnChunk {
         boundary_page_cache: Arc<SharedBoundaryPageCache>,
     ) -> Self {
         self.boundary_page_cache = Some(boundary_page_cache);
-        self
-    }
-
-    /// Configures eager dictionary materialization directly into flat `PrimitiveArray` /
-    /// `VarBinViewArray` (`true` for non-filtered projected columns when exporting to flat Arrow!).
-    #[must_use]
-    pub const fn with_eager_dict(mut self, eager_dict: bool) -> Self {
-        self.eager_dict = eager_dict;
         self
     }
 
@@ -334,7 +324,6 @@ impl LeafNode for ParquetColumnChunk {
             dtype: self.dtype.clone(),
             state: Arc::clone(&self.state),
             boundary_page_cache: self.boundary_page_cache.as_ref().map(Arc::clone),
-            eager_dict: self.eager_dict,
         }))
     }
 
@@ -387,38 +376,6 @@ impl LeafNode for ParquetColumnChunk {
         ProjectionReads::Complete
     }
 
-    fn eval_filter(
-        &self,
-        rows: &RowSet,
-        predicate: &scandal::plan::BoundExpression,
-        bufs: &ReadBuffers,
-        _cx: &mut DecodeContext<'_>,
-    ) -> Option<VortexResult<RowSet>> {
-        if rows.is_empty() {
-            return Some(Ok(RowSet::empty()));
-        }
-        let needed = match self.planned_ranges(rows) {
-            Ok(r) => r,
-            Err(e) => return Some(Err(e)),
-        };
-        let slices = match slice_range_pairs_from_read_buffers(self.object_id, &needed, bufs) {
-            Ok(s) => s,
-            Err(e) => return Some(Err(e)),
-        };
-        crate::pages::selective_filter::try_eval_filter_on_chunk(
-            &self.col_meta,
-            &self.col_descr,
-            self.file_len,
-            self.rg_rows,
-            self.window_range.clone(),
-            self.page_locations.as_deref(),
-            &self.dtype,
-            rows,
-            predicate,
-            &slices,
-        )
-    }
-
     fn decode(
         &self,
         rows: &RowSet,
@@ -433,7 +390,13 @@ impl LeafNode for ParquetColumnChunk {
             _ => &needed,
         };
         let slices = slice_range_pairs_from_read_buffers(self.object_id, ranges, bufs)?;
-        ParquetPageDecoder::decode_column_with_cache(
+        vortex_ensure!(
+            self.col_descr.max_rep_level() == 0 && self.col_descr.max_def_level() <= 1,
+            "ParquetColumnChunk handles flat columns (max_rep_level=0, max_def_level<=1); got rep={}, def={}",
+            self.col_descr.max_rep_level(),
+            self.col_descr.max_def_level()
+        );
+        crate::pages::array_reader::try_decode_flat_column_via_array_reader(
             &self.allocator,
             &self.col_meta,
             &self.col_descr,
@@ -444,12 +407,17 @@ impl LeafNode for ParquetColumnChunk {
             &self.window_range,
             rows,
             &slices,
-            Some(&self.state.values),
-            self.eager_dict,
             Some(Arc::clone(&self.state.page)),
             Some(&self.state.metadata),
-            self.boundary_page_cache.as_ref(),
-        )
+            self.boundary_page_cache.clone(),
+        )?
+        .ok_or_else(|| {
+            vortex_err!(
+                "Unsupported flat Parquet column ({:?}, {})",
+                self.col_descr.physical_type(),
+                self.dtype
+            )
+        })
     }
 
     fn probe_sorted(
@@ -1141,8 +1109,7 @@ impl ParquetRowGroupFieldSource {
                     field_dtype,
                     state,
                 )
-                .with_boundary_page_cache(self.shared.shared_dicts.boundary_page_cache())
-                .with_eager_dict(true);
+                .with_boundary_page_cache(self.shared.shared_dicts.boundary_page_cache());
                 return Ok(Arc::new(Plan::Leaf(Arc::new(chunk))));
             }
         }

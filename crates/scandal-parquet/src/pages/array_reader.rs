@@ -504,17 +504,8 @@ impl RowGroups for SingleColumnRowGroup<'_> {
     }
 }
 
-/// Maps `(descr, dtype, eager_dict)` to the optimal Arrow target `DataType` for `ArrayReader`:
-/// - `BYTE_ARRAY` -> `Utf8View` / `BinaryView` (`eager_dict = true`) or `Dictionary(Int32, BinaryView)`
-/// - `Decimal` -> `Decimal32` / `Decimal64` / `Decimal128` / `Decimal256` matching Vortex's `canonical_values_type()`!
-/// - `FIXED_LEN_BYTE_ARRAY(N)` -> `FixedSizeBinary(N)`
-/// - `INT96` -> `Timestamp(Nanosecond, None)`
-fn target_arrow_type_for_flat_column(
-    descr: &ColumnDescPtr,
-    dtype: &DType,
-    eager_dict: bool,
-    has_dictionary: bool,
-) -> Option<ArrowDataType> {
+/// Maps `(descr, dtype)` to the optimal Arrow target `DataType` for `ArrayReader`.
+fn target_arrow_type_for_flat_column(descr: &ColumnDescPtr, dtype: &DType) -> Option<ArrowDataType> {
     let phys = descr.physical_type();
     if let DType::Extension(ext) = dtype {
         if let Some(temporal) = ext.metadata_opt::<AnyTemporal>() {
@@ -556,12 +547,7 @@ fn target_arrow_type_for_flat_column(
                 _ => None,
             };
         }
-        return target_arrow_type_for_flat_column(
-            descr,
-            ext.storage_dtype(),
-            eager_dict,
-            has_dictionary,
-        );
+        return target_arrow_type_for_flat_column(descr, ext.storage_dtype());
     }
 
     match dtype {
@@ -606,25 +592,9 @@ fn target_arrow_type_for_flat_column(
                 DecimalType::I256 => Some(ArrowDataType::Decimal256(p, s)),
             }
         }
-        DType::Utf8(_) => {
-            if !eager_dict && has_dictionary {
-                // `ParquetPageDecoder::decode_column` (`eager_dict = false`) preserves Vortex
-                // `DictArray` with deferred UTF-8 validation on unreferenced dictionary entries.
-                return None;
-            }
-            Some(ArrowDataType::Utf8View)
-        }
+        DType::Utf8(_) => Some(ArrowDataType::Utf8View),
         DType::Binary(_) => match phys {
-            PhysicalType::BYTE_ARRAY => {
-                if !eager_dict && has_dictionary {
-                    Some(ArrowDataType::Dictionary(
-                        Box::new(ArrowDataType::Int32),
-                        Box::new(ArrowDataType::BinaryView),
-                    ))
-                } else {
-                    Some(ArrowDataType::BinaryView)
-                }
-            }
+            PhysicalType::BYTE_ARRAY => Some(ArrowDataType::BinaryView),
             PhysicalType::FIXED_LEN_BYTE_ARRAY => {
                 Some(ArrowDataType::FixedSizeBinary(descr.type_length()))
             }
@@ -810,7 +780,6 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
     window_range: &Range<u64>,
     rows: &RowSet,
     slices: &[(Range<u64>, Bytes)],
-    eager_dict: bool,
     shared_dict_page: Option<Arc<OnceLock<Page>>>,
     cached_meta: Option<&OnceLock<Arc<ParquetMetaData>>>,
     boundary_page_cache: Option<Arc<SharedBoundaryPageCache>>,
@@ -818,9 +787,7 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
     if descr.max_rep_level() != 0 || descr.max_def_level() > 1 {
         return Ok(None);
     }
-    let has_dict = col_meta.dictionary_page_offset().is_some();
-    let Some(arrow_target) = target_arrow_type_for_flat_column(descr, dtype, eager_dict, has_dict)
-    else {
+    let Some(arrow_target) = target_arrow_type_for_flat_column(descr, dtype) else {
         return Ok(None);
     };
 
@@ -912,8 +879,7 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
         boundary_page_cache,
     )?;
 
-    let allow_vortex_page = descr.max_def_level() == 0
-        && (descr.physical_type() != PhysicalType::BYTE_ARRAY || eager_dict || !has_dict);
+    let allow_vortex_page = descr.max_def_level() == 0;
     if allow_vortex_page
         && let Some(array) = single_rg.decode_vortex_pages(
             allocator,
@@ -965,6 +931,49 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
 
     let vortex_arr = convert_arrow_to_vortex(arrow_arr, descr, dtype)?;
     Ok(Some(vortex_arr))
+}
+
+/// Reads each `[start .. end)` span in `spans` starting from `base_row_offset` via a single
+/// `ArrayReader`, skipping untouched gaps between spans.
+fn read_spans_via_array_reader(
+    single_rg: &SingleColumnRowGroup<'_>,
+    descr: &ColumnDescPtr,
+    arrow_target: ArrowDataType,
+    base_row_offset: u64,
+    spans: &[Range<u64>],
+    total_rows: usize,
+) -> VortexResult<arrow_array::ArrayRef> {
+    let mut array_reader =
+        build_leaf_array_reader(single_rg, descr, arrow_target, total_rows.max(1))?;
+    let mut row_cursor = base_row_offset;
+    for span in spans {
+        if span.start > row_cursor {
+            let gap = usize::try_from(span.start - row_cursor)
+                .map_err(|e| vortex_err!("Skip count overflow: {e}"))?;
+            let skipped = array_reader
+                .skip_records(gap)
+                .map_err(|e| vortex_err!("ArrayReader::skip_records failed: {e}"))?;
+            vortex_ensure!(
+                skipped == gap,
+                "ArrayReader::skip_records skipped {skipped} of {gap} rows"
+            );
+        }
+        let to_read = usize::try_from(span.end - span.start)
+            .map_err(|e| vortex_err!("Read count overflow: {e}"))?;
+        if to_read > 0 {
+            let read = array_reader
+                .read_records(to_read)
+                .map_err(|e| vortex_err!("ArrayReader::read_records failed: {e}"))?;
+            vortex_ensure!(
+                read == to_read,
+                "ArrayReader::read_records read {read} of {to_read} rows"
+            );
+        }
+        row_cursor = span.end;
+    }
+    array_reader
+        .consume_batch()
+        .map_err(|e| vortex_err!("ArrayReader::consume_batch failed: {e}"))
 }
 
 /// Fast-path `ArrayReader` driver for `RowSet` (Bitmap): avoids `to_runs_vec()` and
@@ -1020,31 +1029,14 @@ fn drive_array_reader_over_bitmap(
         .iter()
         .map(|c| usize::try_from(c.end - c.start).unwrap_or(0))
         .sum();
-    let mut array_reader =
-        build_leaf_array_reader(single_rg, descr, arrow_target, total_cluster_rows.max(1))?;
-    let mut row_cursor = base_row_offset;
-
-    for cluster in &clusters {
-        if cluster.start > row_cursor {
-            let gap = usize::try_from(cluster.start - row_cursor)
-                .map_err(|e| vortex_err!("Cluster skip overflow: {e}"))?;
-            let skipped = array_reader
-                .skip_records(gap)
-                .map_err(|e| vortex_err!("ArrayReader::skip_records failed: {e}"))?;
-            vortex_ensure!(skipped == gap, "Skipped {skipped} of {gap} cluster rows");
-        }
-        let to_read = usize::try_from(cluster.end - cluster.start)
-            .map_err(|e| vortex_err!("Cluster read overflow: {e}"))?;
-        let read = array_reader
-            .read_records(to_read)
-            .map_err(|e| vortex_err!("ArrayReader::read_records failed: {e}"))?;
-        vortex_ensure!(read == to_read, "Read {read} of {to_read} cluster rows");
-        row_cursor = cluster.end;
-    }
-
-    let unfiltered = array_reader
-        .consume_batch()
-        .map_err(|e| vortex_err!("ArrayReader::consume_batch failed: {e}"))?;
+    let unfiltered = read_spans_via_array_reader(
+        single_rg,
+        descr,
+        arrow_target,
+        base_row_offset,
+        &clusters,
+        total_cluster_rows,
+    )?;
 
     let bool_buf = if clusters.len() == 1 {
         let c = &clusters[0];
@@ -1068,8 +1060,7 @@ fn drive_array_reader_over_bitmap(
         BooleanBuffer::from(bit_builder.freeze())
     };
 
-    let filter_arr = BooleanArray::from(bool_buf);
-    arrow_select::filter::filter(unfiltered.as_ref(), &filter_arr)
+    arrow_select::filter::filter(unfiltered.as_ref(), &BooleanArray::from(bool_buf))
         .map_err(|e| vortex_err!("arrow_select::filter failed: {e}"))
 }
 
@@ -1081,9 +1072,7 @@ fn max_direct_runs(span: usize) -> usize {
 
 /// Drives `ArrayReader` across `rg_runs` starting at `base_row_offset`:
 /// - Uses direct `skip_records` + `read_records` for coarse runs.
-/// - Uses loaded-page-cluster mask batching (`read_records` over each contiguous cluster of touched
-///   pages, skipping untouched page gaps via `skip_records`, followed by a single vectorized
-///   `arrow_select::filter::filter`) when `rg_runs` is heavily fragmented (thousands of 1..5 row runs).
+/// - Uses loaded-page-cluster mask batching when `rg_runs` is heavily fragmented.
 #[expect(clippy::too_many_arguments)]
 fn drive_array_reader_over_runs(
     single_rg: &SingleColumnRowGroup<'_>,
@@ -1113,28 +1102,17 @@ fn drive_array_reader_over_runs(
             .map(|c| usize::try_from(c.end - c.start).unwrap_or(0))
             .sum();
         if total_cluster_rows > 0 {
-            let mut array_reader =
-                build_leaf_array_reader(single_rg, descr, arrow_target, total_cluster_rows.max(1))?;
+            let unfiltered = read_spans_via_array_reader(
+                single_rg,
+                descr,
+                arrow_target,
+                base_row_offset,
+                &clusters,
+                total_cluster_rows,
+            )?;
             let mut mask_builder = BooleanBufferBuilder::new(total_cluster_rows);
-            let mut row_cursor = base_row_offset;
             let mut run_idx = 0usize;
-
             for cluster in &clusters {
-                if cluster.start > row_cursor {
-                    let gap = usize::try_from(cluster.start - row_cursor)
-                        .map_err(|e| vortex_err!("Cluster skip overflow: {e}"))?;
-                    let skipped = array_reader
-                        .skip_records(gap)
-                        .map_err(|e| vortex_err!("ArrayReader::skip_records failed: {e}"))?;
-                    vortex_ensure!(skipped == gap, "Skipped {skipped} of {gap} cluster rows");
-                }
-                let to_read = usize::try_from(cluster.end - cluster.start)
-                    .map_err(|e| vortex_err!("Cluster read overflow: {e}"))?;
-                let read = array_reader
-                    .read_records(to_read)
-                    .map_err(|e| vortex_err!("ArrayReader::read_records failed: {e}"))?;
-                vortex_ensure!(read == to_read, "Read {read} of {to_read} cluster rows");
-
                 let mut mask_pos = cluster.start;
                 while run_idx < rg_runs.len() && rg_runs[run_idx].end <= cluster.start {
                     run_idx += 1;
@@ -1161,51 +1139,23 @@ fn drive_array_reader_over_runs(
                         .append_n(usize::try_from(cluster.end - mask_pos).unwrap_or(0), false);
                 }
                 run_idx = probe;
-                row_cursor = cluster.end;
             }
-
-            let unfiltered = array_reader
-                .consume_batch()
-                .map_err(|e| vortex_err!("ArrayReader::consume_batch failed: {e}"))?;
-            let filter_arr = BooleanArray::from(mask_builder.finish());
-            return arrow_select::filter::filter(unfiltered.as_ref(), &filter_arr)
-                .map_err(|e| vortex_err!("arrow_select::filter failed: {e}"));
+            return arrow_select::filter::filter(
+                unfiltered.as_ref(),
+                &BooleanArray::from(mask_builder.finish()),
+            )
+            .map_err(|e| vortex_err!("arrow_select::filter failed: {e}"));
         }
     }
 
-    let mut array_reader =
-        build_leaf_array_reader(single_rg, descr, arrow_target, total_selected.max(1))?;
-
-    let mut row_cursor = base_row_offset;
-    for run in rg_runs {
-        if run.start > row_cursor {
-            let to_skip = usize::try_from(run.start - row_cursor)
-                .map_err(|e| vortex_err!("Skip count overflow: {e}"))?;
-            let skipped = array_reader
-                .skip_records(to_skip)
-                .map_err(|e| vortex_err!("ArrayReader::skip_records failed: {e}"))?;
-            vortex_ensure!(
-                skipped == to_skip,
-                "ArrayReader::skip_records skipped {skipped} of {to_skip} rows"
-            );
-        }
-        let to_read = usize::try_from(run.end - run.start)
-            .map_err(|e| vortex_err!("Read count overflow: {e}"))?;
-        if to_read > 0 {
-            let read = array_reader
-                .read_records(to_read)
-                .map_err(|e| vortex_err!("ArrayReader::read_records failed: {e}"))?;
-            vortex_ensure!(
-                read == to_read,
-                "ArrayReader::read_records read {read} of {to_read} rows"
-            );
-        }
-        row_cursor = run.end;
-    }
-
-    array_reader
-        .consume_batch()
-        .map_err(|e| vortex_err!("ArrayReader::consume_batch failed: {e}"))
+    read_spans_via_array_reader(
+        single_rg,
+        descr,
+        arrow_target,
+        base_row_offset,
+        rg_runs,
+        total_selected,
+    )
 }
 
 /// Computes merged `[start_row .. end_row)` clusters of pages in `locs[start_page_idx..]` that

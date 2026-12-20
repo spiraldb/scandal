@@ -436,7 +436,6 @@ fn decode_dict_page(
     }
 }
 
-#[expect(clippy::too_many_arguments)]
 fn for_each_selected_code(
     payload: &[u8],
     page_rows: usize,
