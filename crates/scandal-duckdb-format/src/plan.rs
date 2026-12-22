@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use futures::{StreamExt, TryStreamExt, stream};
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::format::ExpansionRequest;
@@ -521,47 +520,24 @@ impl DuckDbPlanBuilder {
         io: &mut IoContext<'_>,
     ) -> VortexResult<Arc<Plan>> {
         if self.lazy_row_groups && request.requires_field_sources() {
-            let snapshot = request.clone();
-            let dtype = self.table.struct_dtype.clone();
-            let columns: Arc<[usize]> = io
-                .compute(move |_| {
-                    let demand = snapshot.demand_for(&dtype);
-                    let mut fields = demand.field_masks().resolve_struct_indices(&dtype);
-                    if let Some(order) = snapshot.requirements().ordered
-                        && !fields.contains(&order.column.0)
-                    {
-                        fields.push(order.column.0);
-                    }
-                    Ok(fields.into())
-                })
-                .await?;
+            let table = &self.table;
+            let store = &self.meta_store;
+            let object = self.object_id;
+            let columns = request.descriptor_columns(&table.struct_dtype, io).await?;
             self.lazy_row_groups = false;
-            let width = io.admission_width(Some(request));
-            let groups = (0..self.table.row_groups.len())
-                .filter(|&i| self.table.row_groups[i].tuple_count > 0);
-            stream::iter(groups)
-                .map(|rg| {
-                    let scope = io.child_scope();
-                    let table = &self.table;
-                    let store = &self.meta_store;
-                    let object = self.object_id;
-                    let columns = Arc::clone(&columns);
-                    async move {
-                        let mut session = scope.session();
-                        table
-                            .resolve_columns(
-                                store,
-                                object,
-                                rg,
-                                columns,
-                                &mut IoContext::new(&scope, &mut session),
-                            )
-                            .await
-                    }
-                })
-                .buffer_unordered(width)
-                .try_collect::<()>()
-                .await?;
+            let groups =
+                (0..table.row_groups.len()).filter(|&i| table.row_groups[i].tuple_count > 0);
+            io.try_for_each_child(request, groups, |rg, scope| {
+                let columns = Arc::clone(&columns);
+                async move {
+                    let mut session = scope.session();
+                    let mut child = IoContext::new(&scope, &mut session);
+                    table
+                        .resolve_columns(store, object, rg, columns, &mut child)
+                        .await
+                }
+            })
+            .await?;
         }
         io.compute(move |_| self.build()).await
     }

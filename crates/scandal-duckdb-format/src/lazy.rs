@@ -9,7 +9,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_ensure};
 
 use scandal::io::ObjectId;
-use scandal::plan::{AggRequest, ExpansionScope, FieldMaskExt, IoContext, LazyNode, Plan};
+use scandal::plan::{AggRequest, ExpansionScope, IoContext, LazyNode, Plan};
 
 use crate::catalog::DuckDbTableMeta;
 use crate::deser::MetadataBlockStore;
@@ -167,22 +167,15 @@ impl LazyNode for DuckDbLazyRowGroup {
             });
         }
         Box::pin(async move {
-            let snapshot = request.clone();
-            let table = Arc::clone(&self.table);
-            let columns = io
-                .compute(move |_| {
-                    let demand = snapshot.demand_for(&table.struct_dtype);
-                    Ok(demand
-                        .field_masks()
-                        .resolve_struct_indices(&table.struct_dtype))
-                })
+            let columns = request
+                .descriptor_columns(&self.table.struct_dtype, io)
                 .await?;
             self.table
                 .resolve_columns(
                     &self.meta_store,
                     self.object_id,
                     self.row_group_idx,
-                    columns.into(),
+                    columns,
                     io,
                 )
                 .await?;
