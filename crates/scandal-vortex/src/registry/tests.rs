@@ -28,10 +28,9 @@ fn a_small_view_cannot_hide_its_segment_from_either_tier() -> VortexResult<()> {
 }
 
 #[test]
-fn decoded_segment_cache_caps_pinned_budget_and_falls_back_to_transient() -> VortexResult<()> {
+fn decoded_segment_cache_evicts_lru_pinned_entries_within_budget() -> VortexResult<()> {
     // Each 128-element i64 PrimitiveArray weighs 1,024 bytes.
     // Pinned budget = 2,500 bytes (fits at most 2 pinned entries = 2,048 bytes).
-    // Transient budget = 2,500 bytes (fits at most 2 transient overflow entries = 2,048 bytes).
     let cache = DecodedSegmentCache::with_budgets(2_500, 2_500);
     for seg in 0..5_u32 {
         let base = i64::from(seg) * 1_000;
@@ -47,21 +46,33 @@ fn decoded_segment_cache_caps_pinned_budget_and_falls_back_to_transient() -> Vor
         cache.pinned_budget_bytes()
     );
     assert_eq!(cache.pinned_len(), 2);
-    assert!(cache.get_pinned_for_object(ObjectId(1), 0).is_some());
-    assert!(cache.get_pinned_for_object(ObjectId(1), 1).is_some());
-    // Overflow `pin = true` insertions fell back to `transient` (so `get_pinned` is `None` and
-    // `transient_bytes` stays within `transient_budget_bytes`).
-    assert!(cache.get_pinned_for_object(ObjectId(1), 2).is_none());
-    assert!(
-        cache.transient_bytes() <= cache.transient_budget_bytes(),
-        "transient_bytes {} exceeded transient_budget_bytes {}",
-        cache.transient_bytes(),
-        cache.transient_budget_bytes()
-    );
-    assert!(cache.transient_len() <= 2);
+    // Oldest pinned entries (0..3) were LRU-evicted so later files' segments (3, 4)
+    // are admitted into the pinned tier without starvation.
+    assert!(cache.get_pinned_for_object(ObjectId(1), 0).is_none());
+    assert!(cache.get_pinned_for_object(ObjectId(1), 3).is_some());
+    assert!(cache.get_pinned_for_object(ObjectId(1), 4).is_some());
 
-    // ObjectId isolation: segment 0 on ObjectId(2) must NOT collide with ObjectId(1).
-    assert!(cache.get_for_object(ObjectId(2), 0).is_none());
+    // Touching segment 3 refreshes its LRU rank so inserting segment 5 evicts 4, not 3.
+    assert!(cache.get_pinned_for_object(ObjectId(1), 3).is_some());
+    let _ = cache.get_or_try_insert_for_object_opts(ObjectId(1), 5, true, || {
+        Ok(PrimitiveArray::from_iter(5_000..5_128_i64).into_array())
+    })?;
+    assert_eq!(cache.pinned_len(), 2);
+    assert!(cache.get_pinned_for_object(ObjectId(1), 3).is_some());
+    assert!(cache.get_pinned_for_object(ObjectId(1), 5).is_some());
+    assert!(cache.get_pinned_for_object(ObjectId(1), 4).is_none());
+
+    // Oversized single entry falls back to transient if it fits there.
+    let oversize = DecodedSegmentCache::with_budgets(2_500, 512);
+    let _ = oversize.get_or_try_insert_for_object_opts(ObjectId(1), 9, true, || {
+        Ok(PrimitiveArray::from_iter(0..128_i64).into_array())
+    })?;
+    assert_eq!(oversize.pinned_len(), 0);
+    assert_eq!(oversize.transient_len(), 1);
+    assert!(oversize.get_for_object(ObjectId(1), 9).is_some());
+
+    // ObjectId isolation: segment 3 on ObjectId(2) must NOT collide with ObjectId(1).
+    assert!(cache.get_for_object(ObjectId(2), 3).is_none());
     Ok(())
 }
 

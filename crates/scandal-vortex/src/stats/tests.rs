@@ -69,24 +69,17 @@ fn extract_zone_stats_decodes_bounded_min_and_bounded_max_struct() -> VortexResu
     ])?;
 
     let col_dt = DType::Utf8(Nullability::Nullable);
-    let legacy = VortexZoneTable::new(&st, 4, 12, col_dt.clone(), Arc::from([]), &mut ctx)?;
+    let legacy = VortexZoneTable::new(&st, 4, 12, col_dt.clone(), Arc::from([]));
     assert!(legacy.stats(&mut ctx)?[0].as_ref().unwrap().min.is_some());
     // With declarations even a correctly named field needs matching options.
     let other = BoundedMin.bind(BoundedMinOptions {
         max_bytes: NonZeroUsize::new(4).unwrap(),
     });
-    let mismatch = VortexZoneTable::new(&st, 4, 12, col_dt.clone(), Arc::from([other]), &mut ctx)?;
+    let mismatch = VortexZoneTable::new(&st, 4, 12, col_dt.clone(), Arc::from([other]));
     let unknown = mismatch.stats(&mut ctx)?;
     let first = unknown[0].as_ref().unwrap();
     assert!(first.min.is_none() && first.max.is_none());
-    let table = VortexZoneTable::new(
-        &st,
-        4,
-        12,
-        col_dt,
-        Arc::from([bmin_fn, bmax_fn, nc_fn]),
-        &mut ctx,
-    )?;
+    let table = VortexZoneTable::new(&st, 4, 12, col_dt, Arc::from([bmin_fn, bmax_fn, nc_fn]));
     let facts = table.stats(&mut ctx)?;
     let zones: Vec<_> = facts.iter().flatten().collect();
     assert_eq!(zones.len(), 3);
@@ -218,8 +211,7 @@ fn scalar_and_columnar_bounds_sanitize_nan_and_signed_zero() -> VortexResult<()>
         9,
         DType::Primitive(PType::F64, Nullability::NonNullable),
         Arc::from([]),
-        &mut ctx,
-    )?;
+    );
     let facts = table.stats(&mut ctx)?;
     for (stat, expected) in [(Stat::Min, -0.0_f64), (Stat::Max, 0.0_f64)] {
         let column = table
@@ -254,7 +246,7 @@ fn equal_legacy_prefixes_require_both_precision_flags() -> VortexResult<()> {
             BoolArray::from_iter([false, false, true]).into_array(),
         ),
     ])?;
-    let table = VortexZoneTable::new(&table, 4, 12, dtype, Arc::from([]), &mut ctx)?;
+    let table = VortexZoneTable::new(&table, 4, 12, dtype, Arc::from([]));
     let facts = table.stats(&mut ctx)?;
     let upper = table
         .proof_column(&Stat::Max.aggregate_fn().unwrap(), &mut ctx)?
@@ -313,8 +305,7 @@ fn zone_table_strict_sorted_distinguishes_non_strict_nulls_and_multi_row_all_nul
         17,
         dtype.clone(),
         Arc::from([non_strict_fn.clone(), strict_fn.clone()]),
-        &mut ctx,
-    )?;
+    );
     let input = root().bind(&dtype)?;
     let mut ask = |strict: bool| -> VortexResult<Vec<Option<bool>>> {
         let req = MetadataRequest::Exact(scandal::plan::AggRequest::expr(
@@ -351,8 +342,7 @@ fn zone_table_strict_sorted_distinguishes_non_strict_nulls_and_multi_row_all_nul
             PrimitiveArray::from_iter([0_u64, 0_u64]).into_array(),
         ),
     ])?;
-    let legacy_table =
-        VortexZoneTable::new(&legacy_raw, 4, 8, dtype.clone(), Arc::from([]), &mut ctx)?;
+    let legacy_table = VortexZoneTable::new(&legacy_raw, 4, 8, dtype.clone(), Arc::from([]));
     for strict in [false, true] {
         let req = MetadataRequest::Exact(scandal::plan::AggRequest::expr(
             input.clone(),

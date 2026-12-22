@@ -7,6 +7,7 @@ mod nested;
 mod partial_satisfaction_e2e;
 #[cfg(feature = "merge")]
 mod passthrough_writer_e2e;
+mod perf_regressions;
 #[cfg(feature = "probe")]
 mod runend_probe;
 #[cfg(feature = "probe")]
@@ -580,7 +581,13 @@ fn reserved_footer_reads_release_each_extent_before_the_next_one() -> VortexResu
             assert_eq!(reads, if initial == 512 { 2 } else { 1 });
             assert_eq!(footer.layout().row_count(), 2048);
             assert!(!footer.segment_map().is_empty());
-            assert!(preloaded.is_empty());
+            if initial == 512 {
+                assert!(preloaded.is_empty());
+            } else {
+                // Full-file tail transfer detaches covered segments for reuse without
+                // holding any `SegmentBudget` grant past open.
+                assert!(!preloaded.is_empty());
+            }
             assert_eq!(budget.total_bytes(), 0);
         }
         Ok(())

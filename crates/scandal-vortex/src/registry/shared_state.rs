@@ -358,6 +358,22 @@ impl VortexSharedState {
         Ok(entry.clone())
     }
 
+    /// Non-blocking slot lookup for read previewing: uses the cached slot when unlocked and falls
+    /// back to reading the resident FlatBuffer directly without acquiring a write lock.
+    pub(crate) fn peek_slot(
+        &self,
+        parent: &LayoutRef,
+        slot_idx: usize,
+    ) -> VortexResult<Option<LayoutRef>> {
+        let key = (Arc::as_ptr(parent) as *const () as usize, slot_idx);
+        if let Some(guard) = self.slot_cache.try_read()
+            && let Some((_, cached)) = guard.get(&key)
+        {
+            return Ok(cached.clone());
+        }
+        parent.slot(slot_idx)
+    }
+
     /// Looks up a preloaded raw segment buffer by `segment_id` (falling back to single-file `preloaded_segments`).
     #[must_use]
     pub fn get_preloaded(&self, segment_id: u32) -> Option<BufferHandle> {

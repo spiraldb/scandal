@@ -10,7 +10,7 @@ use lance_file::version::ConcreteFileVersion;
 use lance_table::format::{DataFile, Fragment};
 use scandal::RowDomain;
 use scandal::format::ExpansionRequest;
-use scandal::io::ObjectSpec;
+use scandal::io::{ObjectId, ObjectSpec};
 use scandal::plan::{
     AggRequest, AsyncLeafNode, ConstantLeaf, FieldMaskExt, FieldSource, IoContext, LazyNode, Plan,
     RowSet,
@@ -178,10 +178,26 @@ impl LazyNode for FragmentNode {
     }
     fn expand<'a>(
         &'a self,
-        _: &'a ExpansionRequest,
-        _: &'a mut IoContext<'_>,
+        request: &'a ExpansionRequest,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
+            let demand = request.demand_for(&self.fields.dtype);
+            let mut bound_owners = Vec::new();
+            let mut object_ids = Vec::new();
+            for field_idx in demand
+                .field_masks()
+                .resolve_struct_indices(&self.fields.dtype)
+            {
+                if let Some((owner, _)) = self.fields.locations.get(field_idx).copied().flatten()
+                    && !bound_owners.contains(&owner)
+                {
+                    bound_owners.push(owner);
+                    if let Ok(id) = io.bind_object(&self.fields.files[owner].object) {
+                        object_ids.push(id);
+                    }
+                }
+            }
             Ok(Arc::new(Plan::Struct {
                 row_count: self.fields.rows,
                 fields: Arc::new(BoundFields {
@@ -192,6 +208,7 @@ impl LazyNode for FragmentNode {
                         .iter()
                         .map(|_| Arc::new(OnceCell::new()))
                         .collect(),
+                    object_ids,
                 }),
             }))
         })
@@ -213,11 +230,15 @@ struct FragmentFields {
 struct BoundFields {
     layout: Arc<FragmentFields>,
     openings: Vec<Arc<OnceCell<Arc<LanceFile>>>>,
+    object_ids: Vec<ObjectId>,
 }
 
 impl FieldSource for BoundFields {
     fn dtype(&self) -> &DType {
         &self.layout.dtype
+    }
+    fn object_ids(&self) -> Option<Vec<ObjectId>> {
+        (!self.object_ids.is_empty()).then(|| self.object_ids.clone())
     }
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         masks

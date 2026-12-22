@@ -80,6 +80,13 @@ pub(super) fn decode_flat_stats_handle(
     handle: BufferHandle,
     session: &VortexSession,
 ) -> VortexResult<StructArray> {
+    // Detach the tiny `zones_0` buffer from any scheduler `SegmentBudget` /
+    // host memory accountant reservation so `VortexFileNode::zone_stats` can
+    // safely cache decoded statistics across queries.
+    let handle = match handle.as_host_opt() {
+        Some(host) => BufferHandle::new_host(host.detach()),
+        None => handle,
+    };
     let nzones = usize::try_from(sl.row_count()).unwrap_or(0);
     let parts = match flat.array_tree() {
         Some(tree) => SerializedArray::from_flatbuffer_and_segment(tree.clone(), handle)?,

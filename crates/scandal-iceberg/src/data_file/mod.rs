@@ -77,7 +77,7 @@ pub struct IcebergDataFile {
     /// The inner file's node, opened by the first expansion that survives manifest pruning.
     inner: OnceLock<Arc<dyn LazyNode>>,
     /// The parsed Puffin deletion vector, read by the first scan that needs it.
-    deletion_vector: Arc<OnceLock<RowSet>>,
+    deletion_vector: Arc<OnceLock<Arc<RowSet>>>,
     dv_cardinality: Option<u64>,
 }
 
@@ -142,6 +142,30 @@ impl IcebergDataFile {
 
     pub(crate) fn has_deletes(&self) -> bool {
         self.deletes.is_some()
+    }
+
+    pub(crate) fn manifest_column_stats(&self, column: FieldOrdinal) -> Option<&ZoneStats> {
+        self.bounds.columns.get(&column)
+    }
+
+    pub(crate) fn row_count(&self) -> u64 {
+        self.bounds.row_count
+    }
+
+    /// Expands this data file after table-level manifest pruning has already
+    /// evaluated open-time conjuncts across all files in the table.
+    pub(crate) async fn expand_after_manifest(
+        &self,
+        request: &ExpansionRequest,
+        io: &mut IoContext<'_>,
+    ) -> VortexResult<Arc<Plan>> {
+        match &self.deletes {
+            Some(deletes) => self.expand_with_deletes(deletes, request, io).await,
+            None => {
+                let inner = self.inner(io).await?;
+                request.expand_table_file(self.dtype(), &inner, io).await
+            }
+        }
     }
 
     /// The inner file's node, opening it through `io` on first use.
@@ -320,13 +344,7 @@ impl LazyNode for IcebergDataFile {
                     dtype: self.bounds.dtype.clone(),
                 }));
             }
-            match &self.deletes {
-                Some(deletes) => self.expand_with_deletes(deletes, request, io).await,
-                None => {
-                    let inner = self.inner(io).await?;
-                    request.expand_table_file(self.dtype(), &inner, io).await
-                }
-            }
+            self.expand_after_manifest(request, io).await
         }
         .boxed()
     }

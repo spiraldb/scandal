@@ -116,10 +116,13 @@ fn metrics<T, U: TryFrom<T>>(pairs: Option<Vec<Metric<T>>>) -> VortexResult<BTre
 }
 
 fn bounds(pairs: Option<Vec<Metric<ByteBuf>>>) -> VortexResult<BTreeMap<i32, Vec<u8>>> {
-    Ok(metrics::<_, ByteBuf>(pairs)?
-        .into_iter()
-        .map(|(k, v)| (k, v.into_vec()))
-        .collect())
+    let mut result = BTreeMap::new();
+    for pair in pairs.unwrap_or_default() {
+        if result.insert(pair.key, pair.value.into_vec()).is_some() {
+            vortex_bail!("duplicate metric for field {}", pair.key);
+        }
+    }
+    Ok(result)
 }
 
 impl File {

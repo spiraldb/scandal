@@ -1,4 +1,6 @@
+use std::future::Future;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 
 use arrow58::{
     array::{
@@ -205,11 +207,7 @@ async fn submits_before_poll_and_preserves_empty_slots_and_duplicates() -> Vorte
         Some(8),
     ));
     driver.insert(object, Bytes::from_static(b"abcdefgh"));
-    let reads = Reads {
-        scope: Arc::new(scheduler.scope()),
-        object,
-        limit: 8,
-    };
+    let reads = Reads::new(scheduler.scope(), object, 8);
     let pending = reads.submit_request(vec![5..8, 2..2, 0..3, 5..8], 0);
     drop(reads);
     assert!(
@@ -252,11 +250,7 @@ async fn exact_summary_answers_row_count_and_empty_reads_skip_scheduler() -> Vor
     assert_eq!(file.exact_summary_with_budget(&req, 1), expected);
     assert_eq!(driver.total_bytes(), bytes_after_open);
 
-    let reads = Reads {
-        scope: Arc::new(scheduler.scope()),
-        object: io.bind_object(&object)?,
-        limit: len,
-    };
+    let reads = Reads::new(scheduler.scope(), io.bind_object(&object)?, len);
     assert!(
         reads
             .submit_request(vec![], 0)
@@ -427,5 +421,101 @@ async fn unequal_column_lengths_fail_only_when_short_field_is_requested() -> Vor
     .err()
     .ok_or_else(|| vortex_err!("accepted short field"))?;
     assert!(error.to_string().contains("1 rows, expected 3"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_lance_cache_reduces_reads_on_warm_split_and_waves_coalesce() -> VortexResult<()> {
+    // 1. Coalescing: 4 adjacent `submit_request` calls in one wave merge into 1 physical read.
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
+    let driver = MemoryObjectDriver::for_scheduler(&scheduler);
+    let object = scheduler.register(ObjectSpec::nvme("coalesced.lance", Some(16)));
+    driver.insert(object, Bytes::from_static(b"0123456789abcdef"));
+    let reads = Reads::new(scheduler.scope(), object, 16);
+    let f0 = reads.submit_request(std::iter::once(0..4).collect(), 0);
+    let f1 = reads.submit_request(std::iter::once(4..8).collect(), 0);
+    let f2 = reads.submit_request(std::iter::once(8..12).collect(), 0);
+    let f3 = reads.submit_request(std::iter::once(12..16).collect(), 0);
+    let (r0, r1, r2, r3) = drive(&scheduler, &driver, async move {
+        let (a, b, c, d) = futures::try_join!(f0, f1, f2, f3).map_err(external)?;
+        Ok((a, b, c, d))
+    })
+    .await?;
+    assert_eq!(r0, vec![Bytes::from_static(b"0123")]);
+    assert_eq!(r1, vec![Bytes::from_static(b"4567")]);
+    assert_eq!(r2, vec![Bytes::from_static(b"89ab")]);
+    assert_eq!(r3, vec![Bytes::from_static(b"cdef")]);
+    assert_eq!(
+        driver.total_gets(),
+        1,
+        "4 contiguous wave requests should coalesce into 1 physical GET"
+    );
+
+    // 2. Shared `LanceCache`: reading two sub-windows of the same Lance page (e.g. across
+    // splits or warm scans) caches page-initialization buffers (repetition indices / miniblock
+    // metadata) on `LanceFile`, cutting read ops on the second split.
+    let bytes = write(ConcreteFileVersion::V2_2).await.map_err(external)?;
+    let len = bytes.len() as u64;
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let driver = MemoryObjectDriver::for_scheduler(&scheduler);
+    let spec = ObjectSpec::nvme("cached.lance", Some(len));
+    let scope = scheduler.scope();
+    let mut session = scope.session();
+    let mut io = IoContext::new(&scope, &mut session);
+    driver.insert(io.bind_object(&spec)?, bytes);
+    let file = drive(&scheduler, &driver, LanceFormat.open_file(&spec, &mut io)).await?;
+    let col = file.column(2, &io)?;
+
+    let before_first = driver.total_gets();
+    let first = drive(
+        &scheduler,
+        &driver,
+        col.execute(&RowSet::from_range(0..2048), &[FieldMask::All], &mut io),
+    )
+    .await?;
+    assert_eq!(first.len(), 2048);
+    let first_gets = driver.total_gets() - before_first;
+
+    let before_second = driver.total_gets();
+    let second = drive(
+        &scheduler,
+        &driver,
+        col.execute(&RowSet::from_range(2048..4096), &[FieldMask::All], &mut io),
+    )
+    .await?;
+    assert_eq!(second.len(), 2048);
+    let second_gets = driver.total_gets() - before_second;
+    assert!(
+        second_gets < first_gets,
+        "shared LanceCache should reduce reads on subsequent splits of a page (first={first_gets}, second={second_gets})"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn wave_sibling_survives_leader_cancellation() -> VortexResult<()> {
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
+    let driver = MemoryObjectDriver::for_scheduler(&scheduler);
+    let object = scheduler.register(ObjectSpec::nvme("cancel.lance", Some(16)));
+    driver.insert(object, Bytes::from_static(b"0123456789abcdef"));
+
+    let reads = Reads::new(scheduler.scope(), object, 16);
+    let mut f0 = reads.submit_request(std::iter::once(0..4).collect(), 0);
+    let f1 = reads.submit_request(std::iter::once(4..8).collect(), 0);
+
+    // Poll `f0` once so it flushes the wave and owns the first `ReadBatch`, then cancel it.
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    assert!(matches!(f0.as_mut().poll(&mut cx), Poll::Pending));
+    drop(f0);
+
+    // Sibling `f1` must re-submit the retained wave targets and resolve cleanly.
+    let res = drive(
+        &scheduler,
+        &driver,
+        async move { f1.await.map_err(external) },
+    )
+    .await?;
+    assert_eq!(res, vec![Bytes::from_static(b"4567")]);
     Ok(())
 }

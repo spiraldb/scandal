@@ -120,6 +120,7 @@ pub(crate) fn compute_split_windows(
             full_rows,
             &[FieldMask::All],
             &mut expansion,
+            shared_state,
         )?);
     }
     let fields = SplitFields::new(layout.dtype(), demand.masks.unwrap_or_default());
@@ -130,7 +131,7 @@ pub(crate) fn compute_split_windows(
             if demand.lengths.contains(&FieldOrdinal(idx))
                 && target_morsel_rows.is_none()
                 && matches!(field_layout.dtype(), DType::List(..))
-                && is_single_flat(&field_layout)?
+                && is_single_flat(&field_layout, Some(shared_state))?
             {
                 // The end still participates in deciding which sibling cuts
                 // are shared by all columns and which can be merged.
@@ -147,6 +148,7 @@ pub(crate) fn compute_split_windows(
                 full_rows,
                 &sub_masks,
                 &mut expansion,
+                shared_state,
             )?);
         }
     }
@@ -161,30 +163,55 @@ pub(crate) fn compute_split_windows(
     ))
 }
 
+fn slot_cached(
+    layout: &LayoutRef,
+    idx: usize,
+    shared_state: Option<&VortexSharedState>,
+) -> VortexResult<Option<LayoutRef>> {
+    match shared_state {
+        Some(state) => state.get_or_try_slot(layout, idx),
+        None => layout.slot(idx),
+    }
+}
+
+#[cfg(feature = "merge")]
 pub(crate) fn unwrap_aux_wrappers(layout: &LayoutRef) -> VortexResult<LayoutRef> {
+    unwrap_aux_wrappers_cached(layout, None)
+}
+
+pub(crate) fn unwrap_aux_wrappers_cached(
+    layout: &LayoutRef,
+    shared_state: Option<&VortexSharedState>,
+) -> VortexResult<LayoutRef> {
     let id = layout.encoding_id();
     if (id == crate::layout_ids::zoned()
         || id == crate::layout_ids::stats()
         || id == crate::layout_ids::indexed())
-        && let Some(data) = layout.slot(0)?
+        && let Some(data) = slot_cached(layout, 0, shared_state)?
     {
-        return unwrap_aux_wrappers(&data);
+        return unwrap_aux_wrappers_cached(&data, shared_state);
     }
     Ok(Arc::clone(layout))
 }
 
-pub(crate) fn is_single_flat(layout: &LayoutRef) -> VortexResult<bool> {
-    let data = unwrap_aux_wrappers(layout)?;
+pub(crate) fn is_single_flat(
+    layout: &LayoutRef,
+    shared_state: Option<&VortexSharedState>,
+) -> VortexResult<bool> {
+    let data = unwrap_aux_wrappers_cached(layout, shared_state)?;
     if let Some(chunks) = data.as_opt::<Chunked>()
         && chunks.nchildren() == 1
-        && let Some(child) = data.slot(0)?
+        && let Some(child) = slot_cached(&data, 0, shared_state)?
     {
-        return is_single_flat(&child);
+        return is_single_flat(&child, shared_state);
     }
     Ok(data.encoding_id() == crate::layout_ids::flat())
 }
 
-fn layout_may_have_interior_splits(layout: &LayoutRef) -> VortexResult<bool> {
+fn layout_may_have_interior_splits(
+    layout: &LayoutRef,
+    shared_state: &VortexSharedState,
+) -> VortexResult<bool> {
     let id = layout.encoding_id();
     if id == crate::layout_ids::flat() {
         return Ok(false);
@@ -196,8 +223,8 @@ fn layout_may_have_interior_splits(layout: &LayoutRef) -> VortexResult<bool> {
         return Ok(true);
     }
     if id == crate::layout_ids::dict() {
-        return match layout.slot(1)? {
-            Some(codes) => layout_may_have_interior_splits(&codes),
+        return match shared_state.get_or_try_slot(layout, 1)? {
+            Some(codes) => layout_may_have_interior_splits(&codes, shared_state),
             None => Ok(false),
         };
     }
@@ -205,8 +232,8 @@ fn layout_may_have_interior_splits(layout: &LayoutRef) -> VortexResult<bool> {
         || id == crate::layout_ids::stats()
         || id == crate::layout_ids::indexed()
     {
-        return match layout.slot(0)? {
-            Some(data) => layout_may_have_interior_splits(&data),
+        return match shared_state.get_or_try_slot(layout, 0)? {
+            Some(data) => layout_may_have_interior_splits(&data, shared_state),
             None => Ok(false),
         };
     }
@@ -219,6 +246,7 @@ fn collect_layout_splits_at(
     outer_rows: u64,
     field_masks: &[FieldMask],
     expansion: &mut Expansion,
+    shared_state: &VortexSharedState,
 ) -> VortexResult<ChunkSplits> {
     let span_end = base_offset
         .saturating_add(layout.row_count())
@@ -231,10 +259,15 @@ fn collect_layout_splits_at(
         || id == crate::layout_ids::stats()
         || id == crate::layout_ids::indexed()
     {
-        return match layout.slot(0)? {
-            Some(data) => {
-                collect_layout_splits_at(&data, base_offset, outer_rows, field_masks, expansion)
-            }
+        return match shared_state.get_or_try_slot(layout, 0)? {
+            Some(data) => collect_layout_splits_at(
+                &data,
+                base_offset,
+                outer_rows,
+                field_masks,
+                expansion,
+                shared_state,
+            ),
             None => Ok(ChunkSplits {
                 boundaries: vec![span_end],
                 soft: Vec::new(),
@@ -242,13 +275,14 @@ fn collect_layout_splits_at(
         };
     }
     if id == crate::layout_ids::dict() {
-        return match layout.slot(1)? {
+        return match shared_state.get_or_try_slot(layout, 1)? {
             Some(codes) => collect_layout_splits_at(
                 &codes,
                 base_offset,
                 outer_rows,
                 &[FieldMask::All],
                 expansion,
+                shared_state,
             ),
             None => Ok(ChunkSplits {
                 boundaries: vec![span_end],
@@ -259,7 +293,7 @@ fn collect_layout_splits_at(
     if id == crate::layout_ids::struct_() {
         let mut children = Vec::new();
         if layout.dtype().is_nullable()
-            && let Some(val_layout) = layout.slot(0)?
+            && let Some(val_layout) = shared_state.get_or_try_slot(layout, 0)?
         {
             children.push(collect_layout_splits_at(
                 &val_layout,
@@ -267,17 +301,19 @@ fn collect_layout_splits_at(
                 outer_rows,
                 &[FieldMask::All],
                 expansion,
+                shared_state,
             )?);
         }
         let fields = SplitFields::new(layout.dtype(), field_masks);
         for idx in fields.nested(layout.nslots().saturating_sub(1)) {
-            if let Some(field_layout) = layout.slot(idx + 1)? {
+            if let Some(field_layout) = shared_state.get_or_try_slot(layout, idx + 1)? {
                 children.push(collect_layout_splits_at(
                     &field_layout,
                     base_offset,
                     outer_rows,
                     &fields.field(idx),
                     expansion,
+                    shared_state,
                 )?);
             }
         }
@@ -286,9 +322,9 @@ fn collect_layout_splits_at(
     if let Some(chunked) = layout.as_opt::<Chunked>() {
         let nchildren = chunked.nchildren();
         let needs_child_walk = if nchildren > 0
-            && let Some(first) = layout.slot(0)?
+            && let Some(first) = shared_state.get_or_try_slot(layout, 0)?
         {
-            layout_may_have_interior_splits(&first)?
+            layout_may_have_interior_splits(&first, shared_state)?
         } else {
             false
         };
@@ -300,27 +336,29 @@ fn collect_layout_splits_at(
             return Ok(ChunkSplits::flat_chunks(base_offset..span_end, sizes));
         }
         return ChunkSplits::try_chunks(base_offset..span_end, sizes, |idx, span| {
-            if let Some(child) = layout.slot(idx)? {
+            if let Some(child) = shared_state.get_or_try_slot(layout, idx)? {
                 return collect_layout_splits_at(
                     &child,
                     span.start,
                     span.end,
                     field_masks,
                     expansion,
+                    shared_state,
                 );
             }
             Ok(ChunkSplits::default())
         });
     }
     if layout.is::<List>() {
-        let elements = layout.slot(0)?;
-        let offsets = match layout.slot(1)? {
+        let elements = shared_state.get_or_try_slot(layout, 0)?;
+        let offsets = match shared_state.get_or_try_slot(layout, 1)? {
             Some(offsets) => collect_layout_splits_at(
                 &offsets,
                 0,
                 offsets.row_count(),
                 &[FieldMask::All],
                 &mut Expansion::default(),
+                shared_state,
             )?,
             None => ChunkSplits::default(),
         };
@@ -340,6 +378,7 @@ fn collect_layout_splits_at(
                     elements.row_count(),
                     &fields.elements(),
                     &mut Expansion::default(),
+                    shared_state,
                 )
             },
         );

@@ -5,13 +5,13 @@ use std::ops::Range;
 #[cfg(any(feature = "probe", feature = "merge", test))]
 use std::sync::Arc;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_file::{DeserializeStep, EOF_SIZE, Footer, SegmentSpec};
-#[cfg(test)]
 use vortex_layout::LayoutRef;
+use vortex_layout::layouts::flat::Flat;
 use vortex_session::VortexSession;
 
 use scandal::budget::{DetachPolicy, SegmentBudget};
@@ -174,6 +174,7 @@ impl VortexPlanBuilder {
 
     /// Whole-file lowering for sorted runs. Optional query evidence is
     /// requested only by a bound scan through `open_for`.
+    #[cfg(test)]
     pub async fn open_sans_io(
         &self,
         known_file_size: Option<u64>,
@@ -182,12 +183,25 @@ impl VortexPlanBuilder {
         self.open_for(known_file_size, None, io).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn open_for(
         &self,
         known_file_size: Option<u64>,
         request: Option<&ExpansionRequest>,
         io: &mut IoContext<'_>,
     ) -> VortexResult<(Footer, Arc<Plan>)> {
+        let (footer, plan, _) = self
+            .open_for_with_state(known_file_size, request, io)
+            .await?;
+        Ok((footer, plan))
+    }
+
+    pub(crate) async fn open_for_with_state(
+        &self,
+        known_file_size: Option<u64>,
+        request: Option<&ExpansionRequest>,
+        io: &mut IoContext<'_>,
+    ) -> VortexResult<(Footer, Arc<Plan>, Arc<VortexSharedState>)> {
         let (footer, preloaded) = open_footer_sans_io(
             self.object_id,
             known_file_size,
@@ -215,7 +229,12 @@ impl VortexPlanBuilder {
             &self.session,
             self.object_id,
             next_share_id,
-            shared_state,
+            Arc::clone(&shared_state),
+        )
+        .with_host_io_metered(
+            io.scheduler()
+                .budget()
+                .is_some_and(|b| b.reserves_host_io()),
         )
         .with_target_morsel_rows(self.target_morsel_rows)
         .with_object_identity(resolved_identity);
@@ -230,25 +249,32 @@ impl VortexPlanBuilder {
                     io,
                 )
                 .await?;
-            return Ok((footer, expanded.into_plan(request)));
+            return Ok((footer, expanded.into_plan(request), shared_state));
         }
         // Probe and merge need the full physical row domain, before any
         // query exists. They do not participate in opening-time pruning.
-        io.compute(move |_| {
-            let data = base_cx.lower(footer.layout())?;
-            let source = VortexFileZoneSource::new(
-                footer.row_count(),
-                footer.statistics().cloned().map(Arc::new),
-                footer.dtype().clone(),
-            );
-            Ok((footer, Arc::new(Plan::zoned(data, Arc::new(source)))))
-        })
-        .await
+        let (footer, plan) = io
+            .compute(move |_| {
+                let data = base_cx.lower(footer.layout())?;
+                let source = VortexFileZoneSource::new(
+                    footer.row_count(),
+                    footer.statistics().cloned().map(Arc::new),
+                    footer.dtype().clone(),
+                );
+                Ok((footer, Arc::new(Plan::zoned(data, Arc::new(source)))))
+            })
+            .await?;
+        Ok((footer, plan, shared_state))
     }
 }
 
-/// Return only segments already covered by the footer transfer. With host
-/// reservations, only separately charged metadata may outlive the transfer.
+/// Return segments already covered by the footer transfer.
+///
+/// When host I/O reservations are active (`tail.budget.is_some()`), arbitrary data
+/// segments are never retained unmetered across the lifetime of an opened file; only
+/// covered `ZonedLayout` statistics metadata segments are detached into standalone
+/// aligned buffers so the footer transfer grant is released immediately when opening
+/// completes without bypassing a host `MemoryPool` cap.
 pub async fn open_footer_sans_io(
     object_id: ObjectId,
     known_file_size: Option<u64>,
@@ -258,25 +284,70 @@ pub async fn open_footer_sans_io(
 ) -> VortexResult<(Footer, FxHashMap<u32, BufferHandle>)> {
     let (footer, tail) =
         read_footer(object_id, known_file_size, initial_read_size, session, io).await?;
-    if !tail.covers_segments(footer.segment_map()) || tail.budget.is_some() {
+    if !tail.covers_segments(footer.segment_map()) {
         return Ok((footer, FxHashMap::default()));
     }
-    // Alignment and detachment can copy every covered segment in a small file.
+    // Alignment and detachment can copy covered segments in a small file.
     io.compute(move |_| {
         let mut preloaded = FxHashMap::default();
         let start = footer
             .segment_map()
             .partition_point(|s| s.offset < tail.start);
-        for (idx, spec) in footer.segment_map().iter().enumerate().skip(start) {
-            if let Ok(id) = u32::try_from(idx)
-                && let Some(handle) = tail.segment(spec)?
-            {
-                preloaded.insert(id, handle);
+        if tail.budget.is_some() {
+            let mut stats_segments = FxHashSet::default();
+            collect_zone_stats_segments(footer.layout(), &mut stats_segments)?;
+            for (idx, spec) in footer.segment_map().iter().enumerate().skip(start) {
+                if let Ok(id) = u32::try_from(idx)
+                    && stats_segments.contains(&id)
+                    && let Some(handle) = tail.detach_metadata_segment(spec)?
+                {
+                    preloaded.insert(id, handle);
+                }
+            }
+        } else {
+            for (idx, spec) in footer.segment_map().iter().enumerate().skip(start) {
+                if let Ok(id) = u32::try_from(idx)
+                    && let Some(handle) = tail.segment(spec)?
+                {
+                    preloaded.insert(id, handle);
+                }
             }
         }
         Ok((footer, preloaded))
     })
     .await
+}
+
+fn collect_zone_stats_segments(layout: &LayoutRef, out: &mut FxHashSet<u32>) -> VortexResult<()> {
+    let id = layout.encoding_id();
+    if id == crate::layout_ids::zoned() {
+        if let Some(stats) = layout.slot(1)? {
+            collect_flat_segments(&stats, out)?;
+        }
+        if let Some(data) = layout.slot(0)? {
+            collect_zone_stats_segments(&data, out)?;
+        }
+    } else if id == crate::layout_ids::struct_() || id == crate::layout_ids::chunked() {
+        for idx in 0..layout.nslots() {
+            if let Some(child) = layout.slot(idx)? {
+                collect_zone_stats_segments(&child, out)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_flat_segments(layout: &LayoutRef, out: &mut FxHashSet<u32>) -> VortexResult<()> {
+    if let Some(flat) = layout.as_opt::<Flat>() {
+        out.insert(*flat.segment_id());
+    } else if layout.encoding_id() == crate::layout_ids::chunked() {
+        for idx in 0..layout.nslots() {
+            if let Some(child) = layout.slot(idx)? {
+                collect_flat_segments(&child, out)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A metered transfer must not become a long-lived segment alias.
@@ -431,6 +502,30 @@ impl FooterTail {
             ))?
         } else {
             DetachPolicy::slice_host(&self.bytes, start..end, spec.alignment, true)
+        };
+        Ok(Some(BufferHandle::new_host(bytes)))
+    }
+
+    /// Detaches a small metadata segment (such as a `ZonedLayout` statistics table) from the
+    /// footer transfer into a standalone aligned buffer so the footer transfer grant drops
+    /// immediately on return.
+    pub(crate) fn detach_metadata_segment(
+        &self,
+        spec: &SegmentSpec,
+    ) -> VortexResult<Option<BufferHandle>> {
+        let Some(offset) = spec.offset.checked_sub(self.start) else {
+            return Ok(None);
+        };
+        let start =
+            usize::try_from(offset).map_err(|e| vortex_err!("segment start overflow: {e}"))?;
+        let end = start
+            .checked_add(spec.length as usize)
+            .filter(|&end| end <= self.bytes.len())
+            .ok_or_else(|| vortex_err!("covered metadata segment slice out of bounds"))?;
+        let bytes = if start == end {
+            ByteBuffer::empty_aligned(spec.alignment)
+        } else {
+            ByteBuffer::copy_from_aligned(&self.bytes.as_slice()[start..end], spec.alignment)
         };
         Ok(Some(BufferHandle::new_host(bytes)))
     }

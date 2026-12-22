@@ -292,6 +292,90 @@ async fn versioned_fragments_and_deletes() -> Result<()> {
             .ok_or("expected deletes")?
             .num_deleted_rows = fragment.physical_rows + 1;
         assert!(super::checked_manifest(corrupt).is_err());
+
+        // Verify `BoundFields::object_ids()` exposes the bound fragment file ObjectIds.
+        let runtime = ScanRuntime::builder().build();
+        let mut objects = HashMap::new();
+        for dir in ["_versions", "data", "_deletions"] {
+            for entry in root.join(dir).read_dir()? {
+                let path = entry?.path();
+                if path.is_file() {
+                    let key = path
+                        .strip_prefix(&root)?
+                        .to_str()
+                        .ok_or("non-UTF8 path")?
+                        .to_owned();
+                    let (id, _) = runtime.register_local_file(path, 8, None)?;
+                    objects.insert(
+                        key,
+                        runtime
+                            .scheduler()
+                            .object_spec(id)
+                            .ok_or("missing object")?,
+                    );
+                }
+            }
+        }
+        let versions = objects
+            .keys()
+            .filter(|s| s.starts_with("_versions/"))
+            .map(String::as_str);
+        let manifest = LanceTable::select_manifest(versions, None)?.to_owned();
+        let scope = runtime.scheduler().scope();
+        let mut session = scope.session();
+        let mut io = IoContext::new(&scope, &mut session);
+        let table = runtime
+            .pump()
+            .drive_open(LanceTable::open(
+                &objects[&manifest],
+                |key, _| {
+                    objects
+                        .get(key)
+                        .cloned()
+                        .ok_or_else(|| vortex_err!("missing {key}"))
+                },
+                &mut io,
+            ))
+            .await?;
+        let plan = table.plan();
+        let Plan::Concat(parts) = plan.as_ref() else {
+            return Err("expected fragments".into());
+        };
+        let frag = parts.partition_plan(0, None)?;
+        let Plan::Deleted { data, .. } = frag.as_ref() else {
+            return Err("expected deleted fragment".into());
+        };
+        let Plan::Lazy(node) = data.as_ref() else {
+            return Err("expected lazy fragment".into());
+        };
+        let req_all = ScanRequest::new(None, Emit::project_all(plan.dtype()))
+            .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
+        let expanded_all = node.expand(&req_all, &mut io).await?;
+        let Plan::Struct { fields, .. } = expanded_all.as_ref() else {
+            return Err("expected BoundFields".into());
+        };
+        let ids_all = fields
+            .object_ids()
+            .ok_or("missing BoundFields::object_ids")?;
+        assert_eq!(ids_all.len(), 2, "two physical files in fragment");
+
+        let req_one = ScanRequest::project_columns(
+            plan.dtype(),
+            None,
+            ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
+        )?
+        .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
+        let expanded_one = node.expand(&req_one, &mut io).await?;
+        let Plan::Struct {
+            fields: fields_one, ..
+        } = expanded_one.as_ref()
+        else {
+            return Err("expected BoundFields".into());
+        };
+        let ids_one = fields_one
+            .object_ids()
+            .ok_or("missing narrowed BoundFields::object_ids")?;
+        assert_eq!(ids_one.len(), 1, "narrow projection binds only 1 file");
     }
     Ok(())
 }

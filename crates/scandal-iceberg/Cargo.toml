@@ -24,6 +24,7 @@ scandal = { workspace = true }
 roaring.workspace = true
 rustc-hash.workspace = true
 futures.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 vortex-array.workspace = true
 vortex-buffer.workspace = true
 vortex-error.workspace = true

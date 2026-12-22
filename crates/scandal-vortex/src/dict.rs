@@ -38,7 +38,8 @@ impl VortexLayoutLowerer for DictLowerer {
         let is_full_window = cx
             .row_window()
             .is_none_or(|w| w.start == 0 && w.end >= layout.row_count());
-        let single_flat_codes = crate::splits::is_single_flat(&codes_layout)?;
+        let single_flat_codes =
+            crate::splits::is_single_flat(&codes_layout, Some(cx.shared_state()))?;
         let shared_values = !is_full_window || !single_flat_codes;
         // Multi-chunk file-wide dictionaries (`!single_flat_codes`) pin in
         // `DecodedSegmentCache::pinned`; sub-windowed single-flat `DictLayout` chunks

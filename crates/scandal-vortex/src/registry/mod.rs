@@ -46,9 +46,9 @@ pub(crate) enum SegmentCacheTier {
     /// Do not retain the decoded segment beyond a single read unless sliced across windows.
     #[default]
     None,
-    /// Retain in the FIFO-bounded `transient` tier (e.g. sub-windowed single-flat `Dict` values).
+    /// Retain in the LRU-bounded `transient` tier (e.g. sub-windowed single-flat `Dict` values).
     Transient,
-    /// Retain in the monotonic `pinned` tier up to `pinned_budget_bytes` (e.g. multi-chunk `Dict` values).
+    /// Retain in the LRU-evicting `pinned` tier up to `pinned_budget_bytes` (e.g. multi-chunk `Dict` values).
     Pinned,
 }
 

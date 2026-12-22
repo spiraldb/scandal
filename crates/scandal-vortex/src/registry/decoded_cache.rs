@@ -1,8 +1,7 @@
 //! Sharded scan-scoped singleflight cache of decoded Vortex `FlatLayout` segment arrays.
 
-use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
@@ -18,12 +17,12 @@ const DECODED_CACHE_SHARDS: usize = 64;
 /// unbounded accumulation over multi-gigabyte scans.
 pub const DEFAULT_TRANSIENT_DECODED_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
-/// Default hard byte ceiling for `DecodedSegmentCache::pinned` (`16 MiB`).
+/// Default byte ceiling for `DecodedSegmentCache::pinned` (`64 MiB`).
 ///
-/// Dictionary `values` and retained small segments enter the monotonic `pinned` tier up to this
-/// budget; any overflow falls back to the FIFO-bounded `transient` tier so `pinned` can never grow
-/// unbounded while `get_pinned` remains strictly monotonic for `LeafNode::reads`!
-pub const DEFAULT_PINNED_DECODED_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+/// Dictionary `values` and retained small segments enter the LRU-evicting `pinned` tier up to this
+/// budget so concurrent workers across multi-file scans never permanently starve later files behind
+/// finished ones; oversized single entries fall back to `transient` when eligible.
+pub const DEFAULT_PINNED_DECODED_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) type DecodedSegmentKey = (ObjectId, u32);
 
@@ -31,11 +30,35 @@ pub(super) type DecodedSegmentKey = (ObjectId, u32);
 /// concurrent workers wanting the same segment block on this cell only, never on the shard.
 type DecodeCell = Arc<Mutex<Option<ArrayRef>>>;
 
+#[derive(Debug)]
+struct CachedSegmentEntry {
+    array: ArrayRef,
+    bytes: usize,
+    last_access: AtomicU64,
+}
+
+impl CachedSegmentEntry {
+    fn new(array: ArrayRef, bytes: usize, stamp: u64) -> Self {
+        Self {
+            array,
+            bytes,
+            last_access: AtomicU64::new(stamp),
+        }
+    }
+
+    fn touch(&self, stamp: u64) {
+        self.last_access.store(stamp, Ordering::Relaxed);
+    }
+
+    fn last_access(&self) -> u64 {
+        self.last_access.load(Ordering::Relaxed)
+    }
+}
+
 #[derive(Debug, Default)]
 struct DecodedCacheShard {
-    pinned: FxHashMap<DecodedSegmentKey, (ArrayRef, usize)>,
-    transient: FxHashMap<DecodedSegmentKey, (ArrayRef, usize)>,
-    fifo: VecDeque<DecodedSegmentKey>,
+    pinned: FxHashMap<DecodedSegmentKey, CachedSegmentEntry>,
+    transient: FxHashMap<DecodedSegmentKey, CachedSegmentEntry>,
     in_flight: FxHashMap<DecodedSegmentKey, DecodeCell>,
 }
 
@@ -54,12 +77,13 @@ struct DecodedCacheShardSlot {
 /// `values` or a coarse chunk spanning adjacent morsels) decode it once, and safely supporting
 /// multi-file scans sharing a single [`DecodedSegmentCache`].
 ///
-/// Scan-wide retained segments (`pin == true`, such as dictionary `values`) enter the monotonic
-/// `pinned` tier up to `pinned_budget_bytes` ([`DEFAULT_PINNED_DECODED_BUDGET_BYTES`]) and fall
-/// back to the bounded `transient` tier when full so neither tier can ever grow unbounded.
+/// Both `pinned` (multi-chunk dictionary `values`) and `transient` (sub-windowed segments) tiers
+/// use approximate LRU eviction bounded by `pinned_budget_bytes` and `transient_budget_bytes` so
+/// finished files are evicted cleanly in favor of active files across multi-file scans.
 #[derive(Debug)]
 pub struct DecodedSegmentCache {
     shards: [DecodedCacheShardSlot; DECODED_CACHE_SHARDS],
+    clock: AtomicU64,
     pinned_bytes: AtomicUsize,
     pinned_budget_bytes: usize,
     transient_bytes: AtomicUsize,
@@ -97,11 +121,17 @@ impl DecodedSegmentCache {
     pub fn with_budgets(transient_budget_bytes: usize, pinned_budget_bytes: usize) -> Self {
         Self {
             shards: std::array::from_fn(|_| DecodedCacheShardSlot::default()),
+            clock: AtomicU64::new(1),
             pinned_bytes: AtomicUsize::new(0),
             pinned_budget_bytes,
             transient_bytes: AtomicUsize::new(0),
             transient_budget_bytes,
         }
+    }
+
+    #[inline]
+    fn tick(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Returns the configured byte ceiling for pinned (`pin == true`) decoded segment arrays.
@@ -160,30 +190,6 @@ impl DecodedSegmentCache {
         ((mixed >> 26) as usize) & (DECODED_CACHE_SHARDS - 1)
     }
 
-    fn try_reserve_pinned(&self, entry_bytes: usize) -> bool {
-        if entry_bytes > self.pinned_budget_bytes {
-            return false;
-        }
-        let mut cur = self.pinned_bytes.load(Ordering::Acquire);
-        loop {
-            let Some(next) = cur.checked_add(entry_bytes) else {
-                return false;
-            };
-            if next > self.pinned_budget_bytes {
-                return false;
-            }
-            match self.pinned_bytes.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-
     /// Looks up a previously decoded segment array by `segment_id` (`ObjectId(0)`).
     #[must_use]
     pub fn get(&self, segment_id: u32) -> Option<ArrayRef> {
@@ -195,32 +201,44 @@ impl DecodedSegmentCache {
     pub fn get_for_object(&self, object_id: ObjectId, segment_id: u32) -> Option<ArrayRef> {
         let key = (object_id, segment_id);
         let guard = self.shards[Self::shard_idx(key)].inner.read();
-        guard
+        let entry = guard
             .pinned
             .get(&key)
-            .map(|(arr, _)| arr.clone())
-            .or_else(|| guard.transient.get(&key).map(|(arr, _)| arr.clone()))
+            .or_else(|| guard.transient.get(&key))?;
+        entry.touch(self.tick());
+        Some(entry.array.clone())
     }
 
-    /// Looks up a pinned (non-evictable) decoded segment array by `segment_id` (`ObjectId(0)`).
+    /// Non-blocking cache probe for read previewing without waiting on a shard lock.
+    #[must_use]
+    pub(crate) fn try_get_for_object(
+        &self,
+        object_id: ObjectId,
+        segment_id: u32,
+    ) -> Option<ArrayRef> {
+        let key = (object_id, segment_id);
+        let guard = self.shards[Self::shard_idx(key)].inner.try_read()?;
+        let entry = guard
+            .pinned
+            .get(&key)
+            .or_else(|| guard.transient.get(&key))?;
+        Some(entry.array.clone())
+    }
+
+    /// Looks up a pinned decoded segment array by `segment_id` (`ObjectId(0)`).
     #[must_use]
     pub fn get_pinned(&self, segment_id: u32) -> Option<ArrayRef> {
         self.get_pinned_for_object(ObjectId(0), segment_id)
     }
 
-    /// Looks up a pinned (non-evictable) decoded segment array by `(object_id, segment_id)`.
-    ///
-    /// Safe to query from [`scandal::plan::LeafNode::reads`] to suppress `IoRequest`s
-    /// monotonically, because admitted `pinned` entries are never evicted during a scan.
+    /// Looks up a pinned decoded segment array by `(object_id, segment_id)`.
     #[must_use]
     pub fn get_pinned_for_object(&self, object_id: ObjectId, segment_id: u32) -> Option<ArrayRef> {
         let key = (object_id, segment_id);
-        self.shards[Self::shard_idx(key)]
-            .inner
-            .read()
-            .pinned
-            .get(&key)
-            .map(|(arr, _)| arr.clone())
+        let guard = self.shards[Self::shard_idx(key)].inner.read();
+        let entry = guard.pinned.get(&key)?;
+        entry.touch(self.tick());
+        Some(entry.array.clone())
     }
 
     /// Inserts or returns the cached transient decoded segment array for `segment_id` (`ObjectId(0)`).
@@ -246,9 +264,9 @@ impl DecodedSegmentCache {
 
     /// Inserts or returns the cached decoded segment array for `(object_id, segment_id)`.
     ///
-    /// When `pin == true`, admits the entry into the non-evictable `pinned` tier if within
-    /// `pinned_budget_bytes`; otherwise falls back to the FIFO-bounded `transient` tier so
-    /// `pinned_bytes` never exceeds `pinned_budget_bytes`.
+    /// When `pin == true`, admits the entry into the LRU-evicting `pinned` tier if it fits within
+    /// `pinned_budget_bytes`; oversized single entries fall back to the LRU-bounded `transient`
+    /// tier when eligible so neither tier exceeds its budget.
     pub fn get_or_try_insert_for_object_opts<F>(
         &self,
         object_id: ObjectId,
@@ -276,11 +294,13 @@ impl DecodedSegmentCache {
         // Phase 0 (shared read lock): fast-path hit without blocking concurrent readers.
         {
             let guard = self.shards[shard_idx].inner.read();
-            if let Some((existing, _)) = guard.pinned.get(&key) {
-                return Ok(existing.clone());
+            if let Some(existing) = guard.pinned.get(&key) {
+                existing.touch(self.tick());
+                return Ok(existing.array.clone());
             }
-            if !pin && let Some((existing, _)) = guard.transient.get(&key) {
-                return Ok(existing.clone());
+            if !pin && let Some(existing) = guard.transient.get(&key) {
+                existing.touch(self.tick());
+                return Ok(existing.array.clone());
             }
         }
 
@@ -288,6 +308,10 @@ impl DecodedSegmentCache {
         let cell = {
             let mut guard = self.shards[shard_idx].inner.write();
             if let Some(hit) = self.lookup_locked(&mut guard, key, pin) {
+                drop(guard);
+                if pin && self.pinned_bytes.load(Ordering::Acquire) > self.pinned_budget_bytes {
+                    self.evict_tier_overflow(true, shard_idx, key);
+                }
                 return Ok(hit);
             }
             Arc::clone(guard.in_flight.entry(key).or_default())
@@ -310,11 +334,15 @@ impl DecodedSegmentCache {
         *slot = Some(decoded.clone());
 
         // Phase 3 (shard lock): admit into a tier and retire the flight before followers resume.
-        let evicted = self.admit_locked(shard_idx, key, &cell, &decoded, pin, backing_bytes);
+        let (evicted, admitted_pinned) =
+            self.admit_locked(shard_idx, key, &cell, &decoded, pin, backing_bytes);
         drop(slot);
         drop(evicted);
+        if admitted_pinned && self.pinned_bytes.load(Ordering::Acquire) > self.pinned_budget_bytes {
+            self.evict_tier_overflow(true, shard_idx, key);
+        }
         if self.transient_bytes.load(Ordering::Acquire) > self.transient_budget_bytes {
-            self.evict_overflow_across_shards(shard_idx);
+            self.evict_tier_overflow(false, shard_idx, key);
         }
         Ok(decoded)
     }
@@ -326,21 +354,23 @@ impl DecodedSegmentCache {
         key: DecodedSegmentKey,
         pin: bool,
     ) -> Option<ArrayRef> {
-        if let Some((existing, _)) = guard.pinned.get(&key) {
-            return Some(existing.clone());
+        let stamp = self.tick();
+        if let Some(existing) = guard.pinned.get(&key) {
+            existing.touch(stamp);
+            return Some(existing.array.clone());
         }
-        let (existing, bytes) = guard.transient.get(&key)?;
-        let cloned = existing.clone();
-        let bytes = *bytes;
-        if pin && self.try_reserve_pinned(bytes) {
-            if let Some((moved, moved_bytes)) = guard.transient.remove(&key) {
-                guard.fifo.retain(|&k| k != key);
-                self.transient_bytes
-                    .fetch_sub(moved_bytes, Ordering::AcqRel);
-                guard.pinned.insert(key, (moved, moved_bytes));
-            } else {
-                self.pinned_bytes.fetch_sub(bytes, Ordering::AcqRel);
-            }
+        let existing = guard.transient.get(&key)?;
+        let cloned = existing.array.clone();
+        let bytes = existing.bytes;
+        existing.touch(stamp);
+        if pin
+            && bytes <= self.pinned_budget_bytes
+            && let Some(moved) = guard.transient.remove(&key)
+        {
+            self.transient_bytes
+                .fetch_sub(moved.bytes, Ordering::AcqRel);
+            self.pinned_bytes.fetch_add(moved.bytes, Ordering::AcqRel);
+            guard.pinned.insert(key, moved);
         }
         Some(cloned)
     }
@@ -358,7 +388,7 @@ impl DecodedSegmentCache {
     }
 
     /// Inserts a freshly decoded segment into the pinned or transient tier and retires its flight,
-    /// returning FIFO-evicted arrays so the caller drops them outside the shard lock.
+    /// returning LRU-evicted arrays from this shard so the caller drops them outside the shard lock.
     fn admit_locked(
         &self,
         shard_idx: usize,
@@ -367,12 +397,13 @@ impl DecodedSegmentCache {
         decoded: &ArrayRef,
         pin: bool,
         backing_bytes: usize,
-    ) -> Vec<ArrayRef> {
+    ) -> (Vec<ArrayRef>, bool) {
         // Codes and other small views may retain the whole detached segment.
         let entry_bytes = usize::try_from(decoded.nbytes())
             .unwrap_or(usize::MAX)
             .max(backing_bytes)
             .max(1);
+        let stamp = self.tick();
         let mut guard = self.shards[shard_idx].inner.write();
         if guard
             .in_flight
@@ -382,53 +413,108 @@ impl DecodedSegmentCache {
             guard.in_flight.remove(&key);
         }
         if guard.pinned.contains_key(&key) || guard.transient.contains_key(&key) {
-            return Vec::new();
+            return (Vec::new(), false);
         }
-        if pin && self.try_reserve_pinned(entry_bytes) {
-            guard.pinned.insert(key, (decoded.clone(), entry_bytes));
-            return Vec::new();
+        if pin && entry_bytes <= self.pinned_budget_bytes {
+            self.pinned_bytes.fetch_add(entry_bytes, Ordering::AcqRel);
+            let evicted = Self::evict_lru_in_map(
+                &mut guard.pinned,
+                &self.pinned_bytes,
+                self.pinned_budget_bytes,
+                key,
+            );
+            guard.pinned.insert(
+                key,
+                CachedSegmentEntry::new(decoded.clone(), entry_bytes, stamp),
+            );
+            return (evicted, true);
         }
         if entry_bytes > self.transient_budget_bytes {
-            return Vec::new();
+            return (Vec::new(), false);
         }
 
         self.transient_bytes
             .fetch_add(entry_bytes, Ordering::AcqRel);
-        let mut evicted: Vec<ArrayRef> = Vec::new();
-        while self.transient_bytes.load(Ordering::Acquire) > self.transient_budget_bytes {
-            let Some(oldest) = guard.fifo.pop_front() else {
+        let evicted = Self::evict_lru_in_map(
+            &mut guard.transient,
+            &self.transient_bytes,
+            self.transient_budget_bytes,
+            key,
+        );
+        guard.transient.insert(
+            key,
+            CachedSegmentEntry::new(decoded.clone(), entry_bytes, stamp),
+        );
+        (evicted, false)
+    }
+
+    fn evict_lru_in_map(
+        map: &mut FxHashMap<DecodedSegmentKey, CachedSegmentEntry>,
+        total_bytes: &AtomicUsize,
+        budget_bytes: usize,
+        protect: DecodedSegmentKey,
+    ) -> Vec<ArrayRef> {
+        let mut evicted = Vec::new();
+        while total_bytes.load(Ordering::Acquire) > budget_bytes {
+            let Some((&oldest_key, _)) = map
+                .iter()
+                .filter(|&(&k, _)| k != protect)
+                .min_by_key(|(_, entry)| entry.last_access())
+            else {
                 break;
             };
-            if let Some((old_arr, old_bytes)) = guard.transient.remove(&oldest) {
-                self.transient_bytes.fetch_sub(old_bytes, Ordering::AcqRel);
-                evicted.push(old_arr);
+            if let Some(old) = map.remove(&oldest_key) {
+                total_bytes.fetch_sub(old.bytes, Ordering::AcqRel);
+                evicted.push(old.array);
             }
         }
-        guard.transient.insert(key, (decoded.clone(), entry_bytes));
-        guard.fifo.push_back(key);
         evicted
     }
 
-    fn evict_overflow_across_shards(&self, start_shard: usize) {
-        for offset in 1..=DECODED_CACHE_SHARDS {
-            if self.transient_bytes.load(Ordering::Acquire) <= self.transient_budget_bytes {
-                return;
-            }
-            let idx = (start_shard + offset) % DECODED_CACHE_SHARDS;
-            let mut evicted: Vec<ArrayRef> = Vec::new();
-            {
-                let mut guard = self.shards[idx].inner.write();
-                while self.transient_bytes.load(Ordering::Acquire) > self.transient_budget_bytes {
-                    let Some(oldest) = guard.fifo.pop_front() else {
-                        break;
-                    };
-                    if let Some((old_arr, old_bytes)) = guard.transient.remove(&oldest) {
-                        self.transient_bytes.fetch_sub(old_bytes, Ordering::AcqRel);
-                        evicted.push(old_arr);
+    fn evict_tier_overflow(&self, is_pinned: bool, start_shard: usize, protect: DecodedSegmentKey) {
+        let (total_bytes, budget_bytes) = if is_pinned {
+            (&self.pinned_bytes, self.pinned_budget_bytes)
+        } else {
+            (&self.transient_bytes, self.transient_budget_bytes)
+        };
+        // Pick the globally oldest entry across shards in each step so active files'
+        // recently touched segments are preserved while finished files are evicted first.
+        while total_bytes.load(Ordering::Acquire) > budget_bytes {
+            let mut victim: Option<(usize, DecodedSegmentKey, u64)> = None;
+            for offset in 0..DECODED_CACHE_SHARDS {
+                let idx = (start_shard + offset) % DECODED_CACHE_SHARDS;
+                let guard = self.shards[idx].inner.read();
+                let map = if is_pinned {
+                    &guard.pinned
+                } else {
+                    &guard.transient
+                };
+                for (&k, entry) in map {
+                    if k == protect {
+                        continue;
+                    }
+                    let ts = entry.last_access();
+                    if victim.is_none_or(|(_, _, best_ts)| ts < best_ts) {
+                        victim = Some((idx, k, ts));
                     }
                 }
             }
-            drop(evicted);
+            let Some((idx, victim_key, _)) = victim else {
+                return;
+            };
+            let removed = {
+                let mut guard = self.shards[idx].inner.write();
+                let map = if is_pinned {
+                    &mut guard.pinned
+                } else {
+                    &mut guard.transient
+                };
+                map.remove(&victim_key).map(|old| {
+                    total_bytes.fetch_sub(old.bytes, Ordering::AcqRel);
+                    old.array
+                })
+            };
+            drop(removed);
         }
     }
 }

@@ -5,7 +5,8 @@ use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
 use scandal::io::{ByteRead, FetchPriority, ObjectSpec, ReadTarget};
-use scandal::plan::{DeleteSource, IoContext, RowSet};
+use scandal::plan::{DeleteSource, IoContext, PreloadedDeletes, RowSet};
+use tokio::sync::OnceCell;
 use vortex_buffer::Alignment;
 use vortex_error::{VortexResult, vortex_err};
 
@@ -36,10 +37,11 @@ pub enum IcebergDeletes {
 
 impl IcebergDeletes {
     /// The delete source for one scan of the file; a Puffin vector is shared through `dv`, so it
-    /// is read at most once per data file however many queries scan it.
+    /// is read at most once per data file however many queries scan it, while an expansion-scoped
+    /// `OnceCell` deduplicates concurrent splits on the first scan without cross-scheduler waits.
     pub(super) fn source(
         &self,
-        dv: &Arc<OnceLock<RowSet>>,
+        dv: &Arc<OnceLock<Arc<RowSet>>>,
         rows: u64,
         cardinality: Option<u64>,
     ) -> Arc<dyn DeleteSource> {
@@ -48,7 +50,8 @@ impl IcebergDeletes {
                 location: location.clone(),
                 rows,
                 cardinality,
-                deleted: Arc::clone(dv),
+                cached: Arc::clone(dv),
+                in_flight: OnceCell::new(),
             }),
             Self::Positional(source) => Arc::clone(source),
         }
@@ -59,20 +62,30 @@ impl IcebergDeletes {
 #[derive(Debug)]
 struct LazyPuffinDv {
     location: PuffinDvLocation,
-    deleted: Arc<OnceLock<RowSet>>,
+    cached: Arc<OnceLock<Arc<RowSet>>>,
+    in_flight: OnceCell<Arc<RowSet>>,
     rows: u64,
     cardinality: Option<u64>,
 }
 
 impl LazyPuffinDv {
-    /// The whole vector, read through `io` unless an earlier scan already did.
-    async fn deleted(&self, io: &mut IoContext<'_>) -> VortexResult<&RowSet> {
-        if let Some(deleted) = self.deleted.get() {
-            return Ok(deleted);
+    /// The whole vector, read once through `io` across concurrent splits of this expansion
+    /// and reused zero-copy (`Arc<RowSet>`) across subsequent splits and warm scans.
+    async fn deleted(&self, io: &mut IoContext<'_>) -> VortexResult<Arc<RowSet>> {
+        if let Some(deleted) = self.cached.get() {
+            return Ok(Arc::clone(deleted));
         }
-        let blob = self.fetch(io).await?;
-        // Concurrent first reads may both fetch; the first parse wins and the rest are dropped.
-        Ok(self.deleted.get_or_init(|| blob))
+        let loaded = self
+            .in_flight
+            .get_or_try_init(|| async {
+                if let Some(deleted) = self.cached.get() {
+                    return VortexResult::Ok(Arc::clone(deleted));
+                }
+                let parsed = Arc::new(self.fetch(io).await?);
+                Ok(Arc::clone(self.cached.get_or_init(|| parsed)))
+            })
+            .await?;
+        Ok(Arc::clone(loaded))
     }
 
     async fn fetch(&self, io: &mut IoContext<'_>) -> VortexResult<RowSet> {
@@ -105,13 +118,24 @@ impl LazyPuffinDv {
 }
 
 impl DeleteSource for LazyPuffinDv {
+    fn is_reusable_metadata(&self) -> bool {
+        true
+    }
+
+    fn preloaded(&self) -> PreloadedDeletes<'_> {
+        match self.cached.get().or_else(|| self.in_flight.get()) {
+            Some(deleted) => PreloadedDeletes::Excluded(deleted.as_ref()),
+            None => PreloadedDeletes::Lazy,
+        }
+    }
+
     fn fetch_deleted<'a>(
         &'a self,
         surviving: &'a RowSet,
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         Box::pin(async move {
-            let deleted = self.deleted(io).await?.clone();
+            let deleted = self.deleted(io).await?;
             let surviving = surviving.clone();
             io.compute(move |_| Ok(deleted.intersect(&surviving))).await
         })

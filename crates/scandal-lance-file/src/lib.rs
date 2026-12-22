@@ -97,6 +97,17 @@ impl LanceFormat {
     }
 }
 
+/// Default per-file `LanceCache` capacity (128 MiB, matching Lance's native file reader)
+/// so page-initialization buffers (repetition indices, miniblock metadata, dictionaries)
+/// are reused across splits and warm scans instead of triggering extra round-trips.
+const DEFAULT_LANCE_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Target rows per Lance decode task for intra-split I/O and decode pipelining.
+const LANCE_PIPELINE_BATCH_ROWS: u64 = 16_384;
+
+/// Maximum in-flight ordered decode tasks polled concurrently per column execution.
+const LANCE_DECODE_CONCURRENCY: usize = 16;
+
 /// Physical facts and the logical field-to-column mapping, without host IDs.
 #[derive(Debug, Clone)]
 pub struct LanceFile {
@@ -149,6 +160,7 @@ impl LanceFile {
                 "Invalid Lance mapping for field {id}"
             );
         }
+        let root_cache = LanceCache::with_capacity(DEFAULT_LANCE_CACHE_BYTES);
         let mut fields = Vec::with_capacity(schema.fields.len());
         for (ordinal, field) in schema.fields.iter().enumerate() {
             let single = Schema {
@@ -167,11 +179,17 @@ impl LanceFile {
             let dtype = types
                 .field_by_index(ordinal)
                 .ok_or_else(|| vortex_err!("Missing Lance field {ordinal}"))?;
+            let bridge = Arc::new(bridge::ColumnBridge::try_new(&projection.schema)?);
+            // Each column is decoded with local `column_indices = 0..infos.len()`, so prefix
+            // its view of the shared `LanceCache` to prevent cross-column key collisions.
+            let cache = Arc::new(root_cache.with_key_prefix(&format!("f{ordinal}/")));
             fields.push(Arc::new(Field {
                 schema: projection.schema,
                 indices: projection.column_indices,
                 dtype,
+                bridge,
                 metadata: OnceLock::new(),
+                cache,
             }));
         }
         Ok(Arc::new(Self {
@@ -269,7 +287,9 @@ struct Field {
     schema: Arc<Schema>,
     indices: Vec<u32>,
     dtype: DType,
+    bridge: Arc<bridge::ColumnBridge>,
     metadata: OnceLock<Vec<Arc<ColumnInfo>>>,
+    cache: Arc<LanceCache>,
 }
 
 #[derive(Debug)]
@@ -317,25 +337,32 @@ impl AsyncLeafNode for Column {
                 }
             };
             let config = SchedulerDecoderConfig {
-                io: Arc::new(io::Reads {
-                    object: self.object,
-                    scope: Arc::new(io.child_scope()),
-                    limit: self.directory.data_end,
-                }),
-                cache: Arc::new(LanceCache::no_cache()),
+                io: Arc::new(io::Reads::new(
+                    io.child_scope(),
+                    self.object,
+                    self.directory.data_end,
+                )),
+                cache: Arc::clone(&field.cache),
                 decoder_plugins: Arc::new(DecoderPlugins {}),
-                batch_size: u32::try_from(rows.len()).unwrap_or(u32::MAX),
+                batch_size: u32::try_from(rows.len().min(LANCE_PIPELINE_BATCH_ROWS))
+                    .unwrap_or(u32::MAX),
                 batch_size_bytes: None,
                 decoder_config: DecoderConfig {
-                    inline_scheduling: Some(true),
+                    inline_scheduling: None,
                     validate_on_decode: true,
                     ..Default::default()
                 },
             };
             let indices = (0..u32::try_from(infos.len())?).collect();
-            let mut stream = schedule_and_decode(
+            let requested = match rows.bounds() {
+                Some(bounds) if bounds.end - bounds.start == rows.len() => {
+                    RequestedRows::Ranges(vec![bounds])
+                }
+                _ => RequestedRows::Ranges(rows.to_runs_vec()),
+            };
+            let stream = schedule_and_decode(
                 infos,
-                RequestedRows::Ranges(rows.to_runs_vec()),
+                requested,
                 FilterExpression::no_filter(),
                 indices,
                 Arc::clone(&field.schema),
@@ -343,12 +370,16 @@ impl AsyncLeafNode for Column {
             )
             .await
             .map_err(external)?;
+            let mut pipelined = stream
+                .map(|task| task.task)
+                .buffered(LANCE_DECODE_CONCURRENCY);
             let mut batches = Vec::new();
-            while let Some(task) = stream.next().await {
-                batches.push(task.task.await.map_err(external)?)
+            while let Some(batch) = pipelined.next().await {
+                batches.push(batch.map_err(external)?);
             }
             let expected = rows.len();
-            io.compute(move |_| {
+            let bridge = Arc::clone(&field.bridge);
+            io.compute(move |ctx| {
                 let first = batches
                     .first()
                     .ok_or_else(|| vortex_err!("Lance returned no rows"))?;
@@ -364,7 +395,7 @@ impl AsyncLeafNode for Column {
                     batch.num_rows() as u64 == expected,
                     "Lance row count mismatch"
                 );
-                bridge::import(batch)
+                bridge::import(batch, &bridge, ctx.session())
             })
             .await
         })

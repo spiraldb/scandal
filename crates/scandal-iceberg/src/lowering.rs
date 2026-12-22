@@ -4,6 +4,8 @@ mod partition;
 #[cfg(test)]
 mod tests;
 
+pub use partition::IdentityPartitionLowerer;
+
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, BinaryArray, FixedSizeBinaryArray, StringArray};

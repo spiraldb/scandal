@@ -146,6 +146,43 @@ impl Store {
         Ok(ids)
     }
 
+    /// Scans `plan` with `request`, returning `(ids, static_zones_pruned)` from scan telemetry.
+    fn scan_ids_and_static_pruned(
+        &mut self,
+        plan: Arc<Plan>,
+        request: ScanRequest,
+    ) -> VortexResult<(Vec<i64>, u64)> {
+        let scan = Scan::open_with_scheduler(
+            plan,
+            request,
+            Arc::clone(&self.scheduler),
+            ScanOrder::RowOrdered,
+        )?;
+        let mut worker = scan.worker();
+        let mut ctx = ExecutionCtx::new(ParquetSession::new());
+        let mut ids = Vec::new();
+        loop {
+            match worker.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    worker.complete(work.execute())?;
+                    continue;
+                }
+                ScanWorkerProgress::Batch(batch) => {
+                    let batch = batch.execute::<StructArray>(&mut ctx)?;
+                    let col = batch
+                        .unmasked_field(0)
+                        .clone()
+                        .execute::<PrimitiveArray>(&mut ctx)?;
+                    ids.extend_from_slice(col.as_slice::<i64>());
+                }
+                ScanWorkerProgress::Done => {
+                    return Ok((ids, scan.telemetry().static_zones_pruned));
+                }
+                ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield => self.pump(),
+            }
+        }
+    }
+
     fn scan_columns<const N: usize>(
         &mut self,
         plan: Arc<Plan>,
