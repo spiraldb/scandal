@@ -102,7 +102,6 @@ enum class CombinerKind {
     Min,
     Max,
     SumV2,
-    SumWide,
     Mean,
     MeanWide,
 };
@@ -251,15 +250,8 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
             measure_types.push_back(child_type);
             planned.push_back({CombinerKind::Max, m_idx, bound_aggr.GetReturnType()});
         } else if (fname == "sum" || fname == "sum_no_overflow") {
-            if (child_type.id() == LogicalTypeId::BIGINT) {
-                const idx_t m_idx = measure_kinds.size();
-                measure_kinds.push_back("wide_sum");
-                measure_exprs.push_back(std::move(child));
-                measure_types.push_back(LogicalType::DECIMAL(38, 0));
-                planned.push_back({CombinerKind::SumWide, m_idx, bound_aggr.GetReturnType()});
-                needs_projection = true;
-                continue;
-            }
+            // Leave BIGINT sums to DuckDB. Exporting wide decimal partials
+            // and recombining them as HUGEINT costs more on small groups.
             const LogicalType sum_ty = PartialSumFieldType(child_type);
             if (sum_ty.id() == LogicalTypeId::INVALID) {
                 return false;
@@ -426,22 +418,6 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
                 post_agg_exprs.push_back(make_uniq<BoundColumnRefExpression>(
                     ret, ColumnBinding(new_agg_index, ProjectionIndex(agg_col))));
             }
-            break;
-        }
-        case CombinerKind::SumWide: {
-            auto wide_ref = BoundCastExpression::AddCastToType(
-                context, make_get_ref(num_keys + p.slot), p.orig_return_type);
-            vector<unique_ptr<Expression>> args;
-            args.push_back(std::move(wide_ref));
-            auto new_expr = BindBuiltinAgg(context, "sum", std::move(args));
-            D_ASSERT(new_expr);
-            const idx_t agg_col = new_agg_exprs.size();
-            const LogicalType ret = new_expr->GetReturnType();
-            new_agg_exprs.push_back(std::move(new_expr));
-            auto ref = make_uniq<BoundColumnRefExpression>(
-                ret, ColumnBinding(new_agg_index, ProjectionIndex(agg_col)));
-            post_agg_exprs.push_back(
-                BoundCastExpression::AddCastToType(context, std::move(ref), p.orig_return_type));
             break;
         }
         case CombinerKind::SumV2: {
