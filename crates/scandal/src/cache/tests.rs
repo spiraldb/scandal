@@ -34,6 +34,7 @@ use crate::plan::{
     lit, lt, select,
 };
 
+use super::fingerprint::is_deterministic_scalar_fn as pure;
 use super::{
     AlwaysStorePolicy, CacheKey, CacheLookupCandidate, CacheNamespace, CachePolicy,
     CacheStoreCandidate, CanonicalFingerprint, CostBenefitPolicy, KvCache, PlanCacheIdentity,
@@ -975,7 +976,6 @@ fn eval_semantics_epoch_is_reviewed_for_the_pinned_vortex_revision() {
 
 #[test]
 fn only_pure_vortex_builtins_are_deterministic() {
-    use super::fingerprint::is_deterministic_scalar_fn as pure;
     for id in [
         "vortex.compare",
         "vortex.like",

@@ -53,7 +53,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
-use scandal::cache::CanonicalFingerprint;
+use scandal::cache::{CanonicalFingerprint, PlanCacheIdentity};
 use scandal::compile::{
     DictPushdownCompiler, DictPushdownEligibility, EvidenceEvaluator, IneligibleReason, ZoneStats,
 };
@@ -1359,8 +1359,10 @@ fn host_scalar_fns_are_never_cache_key_components() -> VortexResult<()> {
         not(CoalesceZeroEq.new_expr(ScalarEmptyOptions, [col("denom")])).bind(&struct_dtype)?;
     let builtin = eq(col("denom"), lit(0_i64)).bind(&struct_dtype)?;
 
-    assert!(!CanonicalFingerprint::is_cacheable_expr(&host));
-    assert!(!CanonicalFingerprint::is_cacheable_expr(&wrapped));
-    assert!(CanonicalFingerprint::is_cacheable_expr(&builtin));
+    let plan = PlanCacheIdentity::new("test", ObjectIdentity::named("host"), 0..100);
+    let key = |expr| CanonicalFingerprint::conjunct_key(&plan, expr, &struct_dtype);
+    assert!(key(&host).is_none());
+    assert!(key(&wrapped).is_none());
+    assert!(key(&builtin).is_some());
     Ok(())
 }
