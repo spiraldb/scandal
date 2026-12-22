@@ -8,6 +8,7 @@ pub mod dict;
 pub mod hybrid_codes;
 pub mod plain;
 pub mod skipped;
+mod snappy;
 pub mod vortex_page;
 
 #[cfg(test)]

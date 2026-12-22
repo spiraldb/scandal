@@ -13,7 +13,6 @@ use vortex_error::VortexResult;
 
 use super::PageRefinement;
 use super::ParquetFile;
-use super::page_indexes::PageIndexed;
 use crate::{ParquetBloomStore, ParquetPlanBuilder, ParquetStatsExtractor};
 
 /// Footer decisions retained across a batched page-index read.
@@ -59,16 +58,20 @@ impl ParquetFile {
             GroupPlanning::Ready(file) => Ok(file),
             GroupPlanning::ReadPages(pending) => {
                 let (plan, pages) = *pending;
-                let metadata = pages
-                    .read(object, &self.metadata, &plan.groups, None, io)
+                let page_index = pages
+                    .read_provider(
+                        object,
+                        &self.metadata,
+                        self.metadata.page_index(),
+                        &plan.groups,
+                        None,
+                        io,
+                    )
                     .await?;
                 let file = self.clone();
                 let snapshot = request.clone();
-                io.compute(move |_| {
-                    let indexed = pages.indexed(&file.schema_map, metadata)?;
-                    file.lower_groups(plan, &snapshot, indexed)
-                })
-                .await
+                io.compute(move |_| file.lower_groups(plan, &snapshot, page_index))
+                    .await
             }
         }
     }
@@ -192,11 +195,7 @@ impl ParquetFile {
                 plan.builder.pages = Some(Arc::new(pages));
             }
         }
-        let indexed = PageIndexed {
-            metadata: Arc::clone(&self.metadata),
-            schema_map: self.schema_map.clone(),
-        };
-        self.lower_groups(plan, request, indexed)
+        self.lower_groups(plan, request, None)
             .map(GroupPlanning::Ready)
     }
 
@@ -204,12 +203,17 @@ impl ParquetFile {
         &self,
         group_plan: GroupPlan,
         request: &ExpansionRequest,
-        indexed: PageIndexed,
+        page_index: Option<Arc<dyn parquet::file::metadata::page_index::PageIndexProvider>>,
     ) -> VortexResult<ExpandedFile> {
         let mut file = group_plan
             .builder
+            .with_page_index(page_index)
             .with_surviving_row_groups(group_plan.groups)
-            .build_expanded(indexed.metadata, indexed.schema_map, Some(request))?;
+            .build_expanded(
+                Arc::clone(&self.metadata),
+                self.schema_map.clone(),
+                Some(request),
+            )?;
         file.static_zones_pruned += group_plan.static_zones_pruned;
         file.dynamic_zones_pruned += group_plan.dynamic_zones_pruned;
         Ok(file)

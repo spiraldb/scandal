@@ -28,7 +28,7 @@ use vortex_mask::Mask;
 use scandal::plan::RowSet;
 
 use super::decompress::{
-    PageRangePlanner, PageStream, SharedBoundaryPageCache, SparseChunkReader,
+    PageRangePlanner, PageStream, SequentialPageStream, SharedBoundaryPageCache, SparseChunkReader,
     should_cache_boundary_page,
 };
 use super::hybrid_codes::{DefLevelSplitter, HybridRleDecoder, PageValidity, SelectedCodes};
@@ -342,7 +342,7 @@ impl super::ParquetPageDecoder {
                 append_page(page, item.page_rows, &item.local_runs)?;
             }
         } else {
-            let mut stream = PageStream::try_new(reader, col_meta, rg_rows, None)?;
+            let mut stream = SequentialPageStream::try_new(reader, col_meta, rg_rows)?;
             let mut page_row_cursor = 0u64;
             let mut run_idx = 0usize;
             let last_needed_row = rg_runs.last().map_or(0, |r| r.end);

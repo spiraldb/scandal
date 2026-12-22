@@ -18,6 +18,7 @@ pub use fields::ParquetRowGroupFieldSource;
 
 use crate::metadata::ParquetSchemaMap;
 use crate::pages::decompress::SharedBoundaryPageCache;
+use crate::pages::vortex_page::ParquetPageDict;
 use crate::pages::{DecodedDictValues, PageRangePlanner};
 use bytes::Bytes;
 use parking_lot::RwLock;
@@ -38,9 +39,12 @@ use vortex_buffer::BufferAllocatorRef;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
-/// Checks `R18`: returns `true` iff `col_meta` has a dictionary page AND `page_encoding_stats_mask`
-/// or `page_encoding_stats` proves **100%** of data pages are dictionary-encoded.
+/// Checks `R18`: returns `true` iff `col_meta` has a dictionary page AND either
+/// `page_encoding_stats_mask` / `page_encoding_stats` proves **100%** of data pages are
+/// dictionary-encoded, or (when encoding stats are omitted on non-`BOOLEAN` chunks)
+/// `col_meta.encodings()` contains dictionary encoding and no non-dictionary value encoding.
 #[must_use]
+#[allow(deprecated)]
 pub fn is_all_dictionary_encoded(col_meta: &ColumnChunkMetaData) -> bool {
     if col_meta.column_type() == PhysicalType::INT96 {
         return false;
@@ -54,11 +58,31 @@ pub fn is_all_dictionary_encoded(col_meta: &ColumnChunkMetaData) -> bool {
     }
 
     let mut encodings = data_page_encodings(col_meta).peekable();
-    encodings.peek().is_some() && encodings.all(uses_dictionary)
+    if encodings.peek().is_some() {
+        return encodings.all(uses_dictionary);
+    }
+
+    // Without `page_encoding_stats`, only treat the chunk as 100%-dict when no other value
+    // encoding (like `PLAIN`, `DELTA_*`, `BYTE_STREAM_SPLIT`, `ALP`) appears in `encodings()`.
+    // (For `BOOLEAN`, `RLE`/`BIT_PACKED` can be value encodings rather than level encodings.)
+    if col_meta.column_type() == PhysicalType::BOOLEAN {
+        return false;
+    }
+    let mut saw_dict = false;
+    for enc in col_meta.encodings() {
+        if uses_dictionary(enc) {
+            saw_dict = true;
+        } else if !matches!(enc, Encoding::RLE | Encoding::BIT_PACKED) {
+            return false;
+        }
+    }
+    saw_dict
 }
 
 /// Only data pages count. A PLAIN dictionary page says nothing about fallback.
-fn data_page_encodings(meta: &ColumnChunkMetaData) -> impl Iterator<Item = Encoding> + '_ {
+pub(crate) fn data_page_encodings(
+    meta: &ColumnChunkMetaData,
+) -> impl Iterator<Item = Encoding> + '_ {
     let mask = meta
         .page_encoding_stats_mask()
         .into_iter()
@@ -78,7 +102,8 @@ fn data_page_encodings(meta: &ColumnChunkMetaData) -> impl Iterator<Item = Encod
     mask.chain(stats)
 }
 
-fn uses_dictionary(encoding: Encoding) -> bool {
+#[allow(deprecated)]
+pub(crate) fn uses_dictionary(encoding: Encoding) -> bool {
     matches!(
         encoding,
         Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
@@ -115,10 +140,11 @@ pub struct ParquetColumnChunk {
     file_len: u64,
     rg_rows: u64,
     window_range: Range<u64>,
-    col_meta: ColumnChunkMetaData,
+    col_meta: Arc<ColumnChunkMetaData>,
     col_descr: ColumnDescPtr,
     page_locations: Option<Arc<[PageLocation]>>,
     dtype: DType,
+    prefer_dict_array: bool,
     state: Arc<ColumnState>,
     boundary_page_cache: Option<Arc<SharedBoundaryPageCache>>,
 }
@@ -139,9 +165,10 @@ pub struct SharedRowGroupDictCache {
 
 #[derive(Debug, Default)]
 struct ColumnState {
+    col_meta: OnceLock<Arc<ColumnChunkMetaData>>,
     values: Arc<OnceLock<Arc<DecodedDictValues>>>,
+    vortex_dict: Arc<OnceLock<Arc<ParquetPageDict>>>,
     page: Arc<OnceLock<Page>>,
-    metadata: OnceLock<Arc<ParquetMetaData>>,
     dictionary: OnceLock<Option<CachedRootDict>>,
     locations: OnceLock<Option<Arc<[PageLocation]>>>,
 }

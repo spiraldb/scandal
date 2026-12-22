@@ -13,6 +13,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_temporal::datetime::AnyTemporal;
 
 use super::{ParquetColumnChunk, slice_range_pairs_from_read_buffers};
+use crate::pages::decompress::SequentialPageStream;
 use crate::pages::{
     DecodedDictValues, DefLevelSplitter, HybridRleDecoder, PageStream, PageValidity,
     ParquetDictDecoder, PlainDecoder, SparseChunkReader,
@@ -120,7 +121,7 @@ impl ParquetColumnChunk {
             }
         } else {
             let mut stream =
-                PageStream::try_new(Arc::clone(&reader), &self.col_meta, self.rg_rows, None)?;
+                SequentialPageStream::try_new(Arc::clone(&reader), &self.col_meta, self.rg_rows)?;
             let mut page_row_cursor = 0u64;
 
             while let Some(peek) = stream.peek_next()? {

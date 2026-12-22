@@ -48,10 +48,11 @@ impl ParquetColumnChunk {
             file_len,
             rg_rows,
             window_range,
-            col_meta,
+            Arc::new(col_meta),
             col_descr,
             page_locations,
             dtype,
+            false,
             Arc::new(ColumnState {
                 values: shared_dict,
                 ..Default::default()
@@ -66,10 +67,11 @@ impl ParquetColumnChunk {
         file_len: u64,
         rg_rows: u64,
         window_range: Range<u64>,
-        col_meta: ColumnChunkMetaData,
+        col_meta: Arc<ColumnChunkMetaData>,
         col_descr: ColumnDescPtr,
         page_locations: Option<Arc<[PageLocation]>>,
         dtype: DType,
+        prefer_dict_array: bool,
         state: Arc<ColumnState>,
     ) -> Self {
         Self {
@@ -82,6 +84,7 @@ impl ParquetColumnChunk {
             col_descr,
             page_locations,
             dtype,
+            prefer_dict_array,
             state,
             boundary_page_cache: None,
         }
@@ -213,10 +216,11 @@ impl LeafNode for ParquetColumnChunk {
             file_len: self.file_len,
             rg_rows: self.rg_rows,
             window_range: start..end,
-            col_meta: self.col_meta.clone(),
+            col_meta: Arc::clone(&self.col_meta),
             col_descr: Arc::clone(&self.col_descr),
             page_locations: self.page_locations.as_ref().map(Arc::clone),
             dtype: self.dtype.clone(),
+            prefer_dict_array: self.prefer_dict_array,
             state: Arc::clone(&self.state),
             boundary_page_cache: self.boundary_page_cache.as_ref().map(Arc::clone),
         }))
@@ -302,8 +306,10 @@ impl LeafNode for ParquetColumnChunk {
             &self.window_range,
             rows,
             &slices,
+            self.prefer_dict_array,
             Some(Arc::clone(&self.state.page)),
-            Some(&self.state.metadata),
+            Some(Arc::clone(&self.state.values)),
+            Some(Arc::clone(&self.state.vortex_dict)),
             self.boundary_page_cache.clone(),
         )?
         .ok_or_else(|| {

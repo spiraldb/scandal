@@ -37,6 +37,7 @@ struct PlainByteArrays<'a> {
     offset: usize,
     run_start: usize,
     check_utf8: bool,
+    has_non_inlined: bool,
 }
 
 impl<'a> PlainByteArrays<'a> {
@@ -46,6 +47,7 @@ impl<'a> PlainByteArrays<'a> {
             offset: 0,
             run_start: 0,
             check_utf8,
+            has_non_inlined: false,
         }
     }
 
@@ -97,10 +99,14 @@ impl<'a> PlainByteArrays<'a> {
 
     fn next_view(&mut self, buf_index: u32) -> VortexResult<BinaryView> {
         let (start, raw_len) = self.advance(true)?;
+        let size = self.offset - start;
+        if size > BinaryView::MAX_INLINED_SIZE {
+            self.has_non_inlined = true;
+        }
         Ok(PlainDecoder::make_binary_view_inline(
             self.buffer,
             start,
-            self.offset - start,
+            size,
             raw_len,
             buf_index,
         ))
@@ -317,13 +323,14 @@ impl PlainDecoder {
 
     /// Appends `BinaryView` entries for `PLAIN` `BYTE_ARRAY` directly into `views`, validating
     /// offsets and (when `check_utf8` is true) UTF-8 for each contiguous run of valid entries.
+    /// Returns `true` iff any appended view references `buffer` (i.e. length > `MAX_INLINED_SIZE`).
     pub(crate) fn append_plain_views_fused(
         buffer: &[u8],
         page_valid: &PageValidity,
         buf_index: u32,
         check_utf8: bool,
         views: &mut BufferMut<BinaryView>,
-    ) -> VortexResult<()> {
+    ) -> VortexResult<bool> {
         let mut cursor = PlainByteArrays::new(buffer, check_utf8);
         match page_valid {
             PageValidity::NonNullable(n) | PageValidity::AllValid(n) => {
@@ -343,17 +350,18 @@ impl PlainDecoder {
                 cursor.validate_run(cursor.offset)?;
             }
         }
-        Ok(())
+        Ok(cursor.has_non_inlined)
     }
 
     /// Appends views for the strictly increasing physical positions yielded by `indices`.
+    /// Returns `true` iff any appended view references `buffer`.
     pub(super) fn append_selected_views(
         buffer: &[u8],
         indices: impl IntoIterator<Item = usize>,
         buf_index: u32,
         check_utf8: bool,
         views: &mut BufferMut<BinaryView>,
-    ) -> VortexResult<()> {
+    ) -> VortexResult<bool> {
         let mut cursor = PlainByteArrays::new(buffer, check_utf8);
         let mut pos = 0usize;
         for target in indices {
@@ -372,7 +380,50 @@ impl PlainDecoder {
             pos = target + 1;
         }
         cursor.validate_run(cursor.offset)?;
-        Ok(())
+        Ok(cursor.has_non_inlined)
+    }
+
+    /// Appends views and validity bits for strictly increasing logical rows of a nullable `PLAIN`
+    /// `BYTE_ARRAY` page. Returns `true` iff any appended view references `buffer`.
+    pub(super) fn append_selected_nullable_views(
+        buffer: &[u8],
+        valid: &BitBuffer,
+        logical_rows: impl IntoIterator<Item = usize>,
+        buf_index: u32,
+        check_utf8: bool,
+        views: &mut BufferMut<BinaryView>,
+        out_valid: &mut vortex_buffer::BitBufferMut,
+    ) -> VortexResult<bool> {
+        let mut cursor = PlainByteArrays::new(buffer, check_utf8);
+        let mut prior_logical = 0usize;
+        let mut physical = 0usize;
+        let mut cursor_phys = 0usize;
+        for row in logical_rows {
+            vortex_ensure!(
+                row >= prior_logical && row < valid.len(),
+                "Invalid selected nullable BYTE_ARRAY row {row}"
+            );
+            physical += valid.count_range(prior_logical, row);
+            prior_logical = row + 1;
+            if !valid.value(row) {
+                views.push(BinaryView::empty_view());
+                out_valid.append(false);
+                continue;
+            }
+            if physical > cursor_phys {
+                cursor.validate_run(cursor.offset)?;
+                for _ in cursor_phys..physical {
+                    cursor.advance(false)?;
+                }
+                cursor.run_start = cursor.offset;
+            }
+            views.push(cursor.next_view(buf_index)?);
+            out_valid.append(true);
+            physical += 1;
+            cursor_phys = physical;
+        }
+        cursor.validate_run(cursor.offset)?;
+        Ok(cursor.has_non_inlined)
     }
 
     /// Validates UTF-8 across `present_count` `PLAIN`-encoded `BYTE_ARRAY` items in `buffer`.

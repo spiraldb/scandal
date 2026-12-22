@@ -13,7 +13,6 @@ use scandal::plan::IoContext;
 use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
 
-use super::PageIndexed;
 use crate::format::ParquetFile;
 use crate::{ChunkIndexes, PageIndexLeaves, PageIndexScan, ParquetSchemaMap};
 
@@ -242,29 +241,6 @@ impl PageRefinement {
         Ok(loaded.or_else(|| base_page_index.cloned()))
     }
 
-    pub(crate) async fn read(
-        &self,
-        object: ObjectId,
-        metadata: &Arc<ParquetMetaData>,
-        row_groups: &[usize],
-        deferred: Option<&Self>,
-        io: &mut IoContext<'_>,
-    ) -> VortexResult<Arc<ParquetMetaData>> {
-        if self.column_index_leaves.is_empty() && self.offset_index_leaves.is_empty() {
-            return Ok(Arc::clone(metadata));
-        }
-        ChunkIndexes {
-            row_groups: row_groups.to_vec(),
-            column_index_leaves: Arc::clone(&self.column_index_leaves),
-            offset_index_leaves: Arc::clone(&self.offset_index_leaves),
-            optional_offsets: deferred
-                .filter(|p| p.column_index_leaves.is_empty())
-                .map(|p| Arc::clone(&p.offset_index_leaves)),
-        }
-        .read(object, metadata, self.tail.as_ref(), io)
-        .await
-    }
-
     /// A transfer seeded by a key may have supplied the whole directory.
     pub(crate) fn satisfied_provider(
         &self,
@@ -285,21 +261,5 @@ impl PageRefinement {
                             || index.offset_index(id, i).is_some()
                     })
                 })
-    }
-
-    /// Refresh Arrow's schema on the same compute turn that consumes the indexes.
-    pub(crate) fn indexed(
-        &self,
-        schema: &ParquetSchemaMap,
-        metadata: Arc<ParquetMetaData>,
-    ) -> VortexResult<PageIndexed> {
-        let mut schema_map = schema.clone();
-        if !Arc::ptr_eq(&metadata, schema.arrow_metadata().metadata()) {
-            schema_map.refresh_metadata(&metadata)?;
-        }
-        Ok(PageIndexed {
-            metadata,
-            schema_map,
-        })
     }
 }
