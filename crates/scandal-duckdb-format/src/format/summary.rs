@@ -25,8 +25,8 @@ impl DuckDbFile {
         }
         if !request.compares_extrema()
             && !request.is::<NullCount>()
-            && !request.is::<NanCount>()
             && !request.is::<Count>()
+            && !request.is::<NanCount>()
         {
             return None;
         }
