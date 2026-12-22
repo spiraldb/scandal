@@ -1,5 +1,7 @@
 //! [`ExpansionRequest`]: scoped inputs for asynchronous format expansion.
 
+mod dictionary;
+pub use dictionary::{DictionaryLayout, DictionaryPolicy, dict_pushdown_cols};
 mod expansion;
 mod file;
 mod host;

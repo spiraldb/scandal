@@ -1,16 +1,21 @@
 //! Search the logical key order after a format has exhausted its encoded
 //! shortcuts. Column casts and dictionaries share this path with plain leaves.
 
-use std::cmp::Ordering;
+mod gallop;
+mod parsed;
+mod segment;
+pub use parsed::ParsedProbeKeys;
+pub use segment::{ProbeAccess, ProbeBounds, SegmentProbe};
 
 use vortex_array::arrays::extension::ExtensionArrayExt;
+use vortex_array::arrays::varbinview::VarBinViewData;
 use vortex_array::arrays::{PrimitiveArray, VarBinViewArray};
 use vortex_array::dtype::{DType, PType};
 use vortex_array::{Canonical, ExecutionCtx, IntoArray, match_each_integer_ptype};
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_temporal::datetime::AnyTemporal;
 
-use super::{CompressedProbe, RowSet, SortOrder, SortedNullSpan, ZoneGallop};
+use super::{CompressedProbe, RowSet, SortOrder, SortedNullSpan};
 use crate::plan::KeySlice;
 
 /// Temporal extensions order signed integers in their declared unit. Do
@@ -112,31 +117,7 @@ impl CompressedProbe {
         F: Fn(usize) -> f64,
     {
         let (_, valid_range) = nulls.split_ranges(order.nulls);
-        if valid_range.is_empty() || keys.is_empty() {
-            return RowSet::empty();
-        }
-        let mut runs = Vec::with_capacity(keys.len());
-        let mut cursor = valid_range.start;
-        for &key in keys {
-            if cursor >= valid_range.end {
-                break;
-            }
-            if key.is_nan() && !order.nan_eq {
-                continue;
-            }
-            let lo = ZoneGallop::partition_point_from(cursor, valid_range.end, |idx| {
-                order.cmp_f64_order(val_at(idx), key) == Ordering::Less
-            });
-            cursor = lo;
-            if lo < valid_range.end && order.float_eq(val_at(lo), key) {
-                let hi = ZoneGallop::partition_point_from(lo, valid_range.end, |idx| {
-                    order.float_eq(val_at(idx), key)
-                });
-                runs.push(lo as u64..hi as u64);
-                cursor = hi;
-            }
-        }
-        RowSet::from_ranges(runs)
+        RowSet::from_ranges(Self::gallop_float(valid_range, val_at, keys, order))
     }
 }
 
@@ -148,39 +129,25 @@ fn probe_varbinview(
 ) -> VortexResult<RowSet> {
     let utf8_keys = keys.decode_bytes()?;
     let (_, valid_range) = nulls.split_ranges(order.nulls);
-    if valid_range.is_empty() || utf8_keys.is_empty() {
-        return Ok(RowSet::empty());
+    Ok(RowSet::from_ranges(CompressedProbe::gallop_ord(
+        valid_range,
+        |i| view_bytes(vbv, i),
+        &utf8_keys,
+        order,
+    )))
+}
+
+/// Borrow inline bytes or the referenced buffer without cloning a ByteBuffer.
+#[inline]
+fn view_bytes(vbv: &VarBinViewData, idx: usize) -> &[u8] {
+    let v = &vbv.views()[idx];
+    if v.is_inlined() {
+        v.as_inlined().value()
+    } else {
+        let view = v.as_view();
+        let off = view.offset as usize;
+        &vbv.buffer(view.buffer_index as usize).as_slice()[off..off + view.size as usize]
     }
-    let views = vbv.views();
-    let slice_at = |idx: usize| -> &[u8] {
-        let v = &views[idx];
-        if v.is_inlined() {
-            v.as_inlined().value()
-        } else {
-            let view = v.as_view();
-            let off = view.offset as usize;
-            let len = view.size as usize;
-            &vbv.buffer(view.buffer_index as usize).as_slice()[off..off + len]
-        }
-    };
-    let mut runs = Vec::with_capacity(utf8_keys.len());
-    let mut cursor = valid_range.start;
-    for &key in &utf8_keys {
-        if cursor >= valid_range.end {
-            break;
-        }
-        let lo = ZoneGallop::partition_point_from(cursor, valid_range.end, |idx| {
-            order.cmp_ord(&slice_at(idx), &key) == Ordering::Less
-        });
-        cursor = lo;
-        if lo < valid_range.end && slice_at(lo) == key {
-            let hi =
-                ZoneGallop::partition_point_from(lo, valid_range.end, |idx| slice_at(idx) == key);
-            runs.push(lo as u64..hi as u64);
-            cursor = hi;
-        }
-    }
-    Ok(RowSet::from_ranges(runs))
 }
 
 impl<'a> KeySlice<'a> {
@@ -215,7 +182,7 @@ impl<'a> KeySlice<'a> {
             let slen = u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]])
                 as usize;
             pos += 4;
-            let Some(slice) = data.get(pos..pos + slen) else {
+            let Some(slice) = data[pos..].get(..slen) else {
                 vortex_bail!("truncated KeySlice payload of {slen}B at byte {pos}");
             };
             out.push(slice);

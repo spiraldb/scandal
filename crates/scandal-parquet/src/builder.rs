@@ -33,15 +33,14 @@ use vortex_uuid::initialize as init_uuid;
 mod groups;
 use groups::RowGroups;
 use scandal::compile::CompiledConjunct;
-use scandal::format::{ExpandedFile, ExpansionRequest};
+use scandal::format::{DictionaryPolicy, ExpandedFile, ExpansionRequest};
 use scandal::io::{
     ByteRead, IoScheduler, ObjectId, ObjectIdentity, PhysicalRead, PhysicalReadResult,
 };
 use scandal::plan::{ColumnSelection, DeleteSource, FieldOrdinal, Plan, RowSet, ZoneSource};
 
 use crate::bloom::ParquetBloomStore;
-use crate::chunk::DictionaryPolicy;
-use crate::format::{PageRefinement, dict_pushdown_cols};
+use crate::format::PageRefinement;
 #[cfg(test)]
 use crate::metadata::ParquetMetadataLoader;
 use crate::metadata::ParquetSchemaMap;
@@ -233,10 +232,7 @@ impl ParquetPlanBuilder {
 
     #[must_use]
     pub fn with_dictionary_columns(mut self, request: &ExpansionRequest) -> Self {
-        self.dictionary_policy = DictionaryPolicy::Projection {
-            hints: dict_pushdown_cols(request.open_conjuncts(), &request.hints().dict_cols),
-            random_access: request.hints().random_access,
-        };
+        self.dictionary_policy = request.dictionary_policy();
         self
     }
 

@@ -17,7 +17,7 @@ use crate::operator::scan::ScanRequest;
 use crate::plan::Emit;
 use crate::plan::Plan;
 use crate::split::SplitterBuilder;
-use crate::sync::{OrderBuffer, RowLimit};
+use crate::sync::OrderBuffer;
 use vortex_error::VortexResult;
 
 use super::worker::ScanWorker;
@@ -72,13 +72,50 @@ impl ScanOrder {
     }
 }
 
-/// Explicit mutually-exclusive output ordering and row-limit state shared between [`Scan`] and
-/// its [`ScanWorker`]s (eliminating impossible `RowOrdered` + `unordered_remaining` combinations).
+/// Workers reserve rows only at delivery. Planning hints never spend this budget.
+#[derive(Debug)]
+pub(super) struct UnorderedLimit {
+    initial: u64,
+    remaining: AtomicU64,
+}
+
+impl UnorderedLimit {
+    fn new(rows: u64) -> Self {
+        Self {
+            initial: rows,
+            remaining: AtomicU64::new(rows),
+        }
+    }
+
+    #[inline]
+    pub(super) fn remaining(&self) -> u64 {
+        self.remaining.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn claim(&self, rows: u64) -> u64 {
+        let mut available = self.remaining();
+        while available != 0 {
+            let take = available.min(rows);
+            match self.remaining.compare_exchange_weak(
+                available,
+                available - take,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return take,
+                Err(actual) => available = actual,
+            }
+        }
+        0
+    }
+}
+
+/// Output ordering and row-limit state shared by the scan and its workers.
 #[derive(Clone, Debug)]
 pub(super) enum OutputControl {
     Unordered {
-        limit: Option<Arc<RowLimit>>,
-        remaining: Option<Arc<AtomicU64>>,
+        limit: Option<Arc<UnorderedLimit>>,
     },
     RowOrdered {
         buffer: Arc<OrderBuffer<OrderedBatch>>,
@@ -88,6 +125,14 @@ pub(super) enum OutputControl {
 }
 
 impl OutputControl {
+    #[inline]
+    pub(super) fn unordered_limit(&self) -> Option<&UnorderedLimit> {
+        match self {
+            Self::Unordered { limit } => limit.as_deref(),
+            Self::RowOrdered { .. } => None,
+        }
+    }
+
     pub(super) fn segments(&self) -> Option<&Arc<OutputSegmentBuffer>> {
         match self {
             Self::RowOrdered { segments, .. } => segments.as_ref(),
@@ -121,9 +166,7 @@ impl OutputControl {
     pub(crate) fn is_done(&self) -> bool {
         match self {
             Self::RowOrdered { buffer, .. } => buffer.is_done(),
-            Self::Unordered { remaining, .. } => remaining
-                .as_ref()
-                .is_some_and(|rem| rem.load(Ordering::Acquire) == 0),
+            Self::Unordered { limit } => limit.as_ref().is_some_and(|limit| limit.remaining() == 0),
         }
     }
 
@@ -135,7 +178,7 @@ impl OutputControl {
     pub(super) fn initial_limit(&self) -> Option<u64> {
         match self {
             Self::RowOrdered { buffer, .. } => buffer.row_limit().initial_limit(),
-            Self::Unordered { limit, .. } => limit.as_ref()?.initial_limit(),
+            Self::Unordered { limit } => limit.as_ref().map(|limit| limit.initial),
         }
     }
 
@@ -145,9 +188,11 @@ impl OutputControl {
             Self::RowOrdered { buffer, .. } => {
                 delivery_row_start >= buffer.row_limit().delivery_cutoff_row_hint()
             }
-            Self::Unordered { limit, .. } => limit
+            // A positive unordered limit cannot exclude any physical row.
+            // MAX is the exclusive end of the representable delivery domain.
+            Self::Unordered { limit } => limit
                 .as_ref()
-                .is_some_and(|rl| delivery_row_start >= rl.delivery_cutoff_row_hint()),
+                .is_some_and(|limit| limit.initial == 0 || delivery_row_start == u64::MAX),
         }
     }
 
@@ -155,7 +200,7 @@ impl OutputControl {
     pub(crate) fn is_pioneer(&self, delivery_row_start: u64) -> bool {
         match self {
             Self::RowOrdered { buffer, .. } => delivery_row_start <= buffer.next_delivery_row(),
-            Self::Unordered { limit, .. } => limit.is_some() && delivery_row_start == 0,
+            Self::Unordered { limit } => limit.is_some() && delivery_row_start == 0,
         }
     }
 

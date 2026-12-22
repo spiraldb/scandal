@@ -1,0 +1,288 @@
+//! Lower flat, dictionary and shredded fields from validated physical metadata.
+use crate::metadata::{arrow_field_to_vortex_dtype, pq_err};
+use crate::pages::{PageRangePlanner, ParquetPageDecoder};
+use crate::shredded_pack::ShreddedPack;
+use parquet::basic::Type as PhysicalType;
+use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
+use parquet::file::page_index::offset_index::PageLocation;
+use parquet::schema::types::ColumnDescPtr;
+use scandal::format::DictionaryLayout;
+use scandal::plan::{FieldOrdinal, Plan, ShareId};
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use vortex_array::dtype::DType;
+use vortex_array::memory::MemorySessionExt;
+use vortex_error::{VortexResult, vortex_err};
+
+use super::ParquetRowGroupFieldSource;
+use crate::chunk::{
+    CachedRootDict, ParquetColumnChunk, ParquetDictCodesLeaf, ParquetDictValuesLeaf,
+    is_all_dictionary_encoded,
+};
+
+impl ParquetRowGroupFieldSource {
+    pub(super) fn get_or_lower_field(
+        &self,
+        field_ordinal: FieldOrdinal,
+    ) -> VortexResult<Arc<Plan>> {
+        if let Some(existing) = self.cached_fields.read().get(&field_ordinal.0) {
+            return Ok(Arc::clone(existing));
+        }
+        let mut lowered = self.lower_single_field(field_ordinal, true)?;
+        if let Some(ref zones) = self.zone_source
+            && let Some(column) =
+                crate::stats::ParquetColumnZoneSource::new(Arc::clone(zones), field_ordinal)
+        {
+            lowered = Arc::new(Plan::zoned(lowered, Arc::new(column)));
+        }
+        let mut guard = self.cached_fields.write();
+        let entry = guard
+            .entry(field_ordinal.0)
+            .or_insert_with(|| Arc::clone(&lowered));
+        Ok(Arc::clone(entry))
+    }
+
+    pub(super) fn lower_single_field(
+        &self,
+        field_ordinal: FieldOrdinal,
+        allow_dictionary: bool,
+    ) -> VortexResult<Arc<Plan>> {
+        let root_idx = field_ordinal.0;
+        let leaf_range = self
+            .shared
+            .schema_map
+            .leaf_range(field_ordinal)
+            .ok_or_else(|| {
+                vortex_err!(
+                    "Parquet FieldOrdinal({root_idx}) out of bounds (num_roots = {})",
+                    self.shared.schema_map.num_roots()
+                )
+            })?;
+        let arrow_field = self
+            .shared
+            .schema_map
+            .arrow_schema()
+            .fields()
+            .get(root_idx)
+            .cloned()
+            .ok_or_else(|| vortex_err!("Missing Arrow field at {root_idx}"))?;
+
+        let field_dtype = match self.shared.schema_map.vortex_dtype() {
+            DType::Struct(sf, _) => sf
+                .field_by_index(root_idx)
+                .ok_or_else(|| vortex_err!("Missing Vortex struct field {root_idx}"))?,
+            _ => arrow_field_to_vortex_dtype(arrow_field.as_ref(), &self.shared.session)?,
+        };
+
+        let parquet_schema = self.shared.metadata.file_metadata().schema_descr();
+        if leaf_range.len() == 1 {
+            let leaf_idx = leaf_range.start;
+            let col_descr = parquet_schema.column(leaf_idx);
+            if ParquetPageDecoder::supports_flat_column(&col_descr, &field_dtype) {
+                let col_meta = self
+                    .shared
+                    .metadata
+                    .column_chunk(self.shared.row_group_idx, leaf_idx)
+                    .map_err(pq_err)?;
+                let chunk_bounds =
+                    PageRangePlanner::validate_chunk_bounds(col_meta, self.shared.file_len)?;
+                let state = self.shared.shared_dicts.column(leaf_idx);
+                let page_locations = state
+                    .locations
+                    .get_or_init(|| self.sound_page_locations(leaf_idx, &chunk_bounds))
+                    .clone();
+
+                // Gate `Plan::Dict` strictly on `R18` (bypassing `Plan::Dict` for `sorted_key_col`
+                // so `ParquetColumnChunk::probe_sorted` probes `RLE_DICTIONARY` pages via
+                // `CompressedProbe`, and for plain `FIXED_LEN_BYTE_ARRAY` `DType::Binary` so Arrow
+                // export consistently emits `VarBinArray` -> `DataType::Binary`!).
+                let is_plain_fixed_binary = col_descr.physical_type()
+                    == PhysicalType::FIXED_LEN_BYTE_ARRAY
+                    && matches!(field_dtype, DType::Binary(_));
+                let layout = DictionaryLayout {
+                    rows: self.shared.rg_rows,
+                    uncompressed_bytes: u64::try_from(col_meta.uncompressed_size()).ok(),
+                    code_width: size_of::<u32>(),
+                    independent_codes: page_locations
+                        .as_ref()
+                        .and_then(|pages| pages.first())
+                        .is_some_and(|page| page.offset == col_meta.data_page_offset()),
+                    null_free: col_descr.max_def_level() == 0
+                        || col_meta.statistics().and_then(|s| s.null_count_opt()) == Some(0),
+                };
+                if self.sorted_key_col != Some(field_ordinal)
+                    && !is_plain_fixed_binary
+                    && is_all_dictionary_encoded(col_meta)
+                    && self.shared.rg_rows > 0
+                    && col_meta.statistics().and_then(|s| s.null_count_opt())
+                        != Some(self.shared.rg_rows)
+                    && allow_dictionary
+                    && self
+                        .dictionary_policy
+                        .retain(field_ordinal, &field_dtype, layout)
+                    && let Some(cached) = state
+                        .dictionary
+                        .get_or_init(|| self.root_dictionary(col_meta, &col_descr, &field_dtype))
+                        .as_ref()
+                {
+                    let codes_leaf = ParquetDictCodesLeaf::from_validated(
+                        self.shared.object_id,
+                        self.shared.file_len,
+                        self.shared.rg_rows,
+                        self.window_range.clone(),
+                        col_meta.clone(),
+                        col_descr,
+                        page_locations,
+                        field_dtype.is_nullable(),
+                    )
+                    .with_boundary_page_cache(self.shared.shared_dicts.boundary_page_cache());
+                    return Ok(Arc::new(Plan::dict(
+                        Arc::new(Plan::Leaf(Arc::new(codes_leaf))),
+                        Arc::clone(&cached.values_plan),
+                        cached.share_id,
+                    )));
+                }
+
+                let chunk = ParquetColumnChunk::from_validated(
+                    self.shared.session.allocator(),
+                    self.shared.object_id,
+                    self.shared.file_len,
+                    self.shared.rg_rows,
+                    self.window_range.clone(),
+                    col_meta.clone(),
+                    col_descr,
+                    page_locations,
+                    field_dtype,
+                    state,
+                )
+                .with_boundary_page_cache(self.shared.shared_dicts.boundary_page_cache());
+                return Ok(Arc::new(Plan::Leaf(Arc::new(chunk))));
+            }
+        }
+
+        // Genuinely nested / repeated / `Variant` columns (`List`, `Struct`, `FixedSizeList`, `Variant`) -> `ShreddedPack`.
+        let pack = self.build_shredded_pack(field_ordinal, leaf_range, arrow_field, field_dtype);
+        Ok(Arc::new(Plan::Leaf(Arc::new(pack))))
+    }
+
+    pub(super) fn lower_projected_subfield(
+        &self,
+        field_ordinal: FieldOrdinal,
+        sub_masks: &[scandal::plan::FieldMask],
+    ) -> VortexResult<Arc<Plan>> {
+        if sub_masks.iter().any(scandal::plan::FieldMask::matches_all) {
+            return self.get_or_lower_field(field_ordinal);
+        }
+        let root_idx = field_ordinal.0;
+        let Some(leaf_range) = self.shared.schema_map.leaf_range(field_ordinal) else {
+            return self.get_or_lower_field(field_ordinal);
+        };
+        let Some(arrow_field) = self
+            .shared
+            .schema_map
+            .arrow_schema()
+            .fields()
+            .get(root_idx)
+            .cloned()
+        else {
+            return self.get_or_lower_field(field_ordinal);
+        };
+        let field_dtype = match self.shared.schema_map.vortex_dtype() {
+            DType::Struct(sf, _) => sf
+                .field_by_index(root_idx)
+                .ok_or_else(|| vortex_err!("Missing Vortex struct field {root_idx}"))?,
+            _ => arrow_field_to_vortex_dtype(arrow_field.as_ref(), &self.shared.session)?,
+        };
+        if leaf_range.len() == 1 {
+            let parquet_schema = self.shared.metadata.file_metadata().schema_descr();
+            let col_descr = parquet_schema.column(leaf_range.start);
+            if ParquetPageDecoder::supports_flat_column(&col_descr, &field_dtype) {
+                return self.get_or_lower_field(field_ordinal);
+            }
+        }
+        let pack = self.build_shredded_pack(field_ordinal, leaf_range, arrow_field, field_dtype);
+        pack.into_projected_leaf(sub_masks)
+    }
+
+    fn build_shredded_pack(
+        &self,
+        field_ordinal: FieldOrdinal,
+        leaf_range: Range<usize>,
+        arrow_field: Arc<arrow_schema::Field>,
+        field_dtype: DType,
+    ) -> ShreddedPack {
+        let has_all_offset_indexes = self.leaves_have_offset_index(&leaf_range);
+        let metadata = match &self.shared.page_index {
+            Some(pi) => Arc::new(
+                ParquetMetaData::clone(&self.shared.metadata)
+                    .into_builder()
+                    .set_page_index(Some(Arc::clone(pi)))
+                    .build(),
+            ),
+            None => Arc::clone(&self.shared.metadata),
+        };
+        ShreddedPack::new(
+            self.shared.object_id,
+            self.shared.row_group_idx,
+            self.shared.rg_rows,
+            self.window_range.clone(),
+            field_ordinal,
+            leaf_range,
+            self.shared.arrow_meta.clone(),
+            arrow_field,
+            field_dtype,
+            has_all_offset_indexes,
+            self.shared.session.clone(),
+        )
+        .with_metadata(metadata)
+        .with_file_len(self.shared.file_len)
+    }
+
+    fn root_dictionary(
+        &self,
+        col_meta: &ColumnChunkMetaData,
+        col_descr: &ColumnDescPtr,
+        field_dtype: &DType,
+    ) -> Option<CachedRootDict> {
+        let share_id = ShareId(self.shared.next_share_id.fetch_add(1, Ordering::Relaxed));
+        // Only codes carry the logical column's nullability.
+        let leaf = ParquetDictValuesLeaf::try_new(
+            self.shared.object_id,
+            self.shared.file_len,
+            share_id,
+            col_meta.clone(),
+            Arc::clone(col_descr),
+            field_dtype.as_nonnullable(),
+        )?;
+        Some(CachedRootDict {
+            share_id,
+            values_plan: Arc::new(Plan::Leaf(Arc::new(leaf))),
+        })
+    }
+
+    pub(super) fn sound_page_locations(
+        &self,
+        leaf_idx: usize,
+        chunk_bounds: &Range<u64>,
+    ) -> Option<Arc<[PageLocation]>> {
+        let pi = self.shared.page_index()?;
+        let oi = pi.offset_index(self.shared.row_group_idx, leaf_idx)?;
+        let locs = oi.page_locations();
+        if PageRangePlanner::offset_index_is_sound(locs, chunk_bounds, self.shared.rg_rows) {
+            Some(Arc::from(locs.as_slice()))
+        } else {
+            None
+        }
+    }
+
+    fn leaves_have_offset_index(&self, leaf_range: &Range<usize>) -> bool {
+        let Some(pi) = self.shared.page_index() else {
+            return false;
+        };
+        leaf_range.clone().all(|leaf_idx| {
+            pi.offset_index(self.shared.row_group_idx, leaf_idx)
+                .is_some_and(|oi| !oi.page_locations().is_empty())
+        })
+    }
+}

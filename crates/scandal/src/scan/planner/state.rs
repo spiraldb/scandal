@@ -126,6 +126,69 @@ impl Planner {
         self.request.program().residuals(proofs).live(&self.updates)
     }
 
+    /// A false or null snapshot rejects the entire morsel. A true snapshot
+    /// discharges its predicate for the lifetime of this generation.
+    pub(in crate::scan) fn apply_dynamic_literals(
+        &self,
+        satisfaction: &mut [ConjunctSatisfaction],
+    ) -> bool {
+        for (c_idx, upd_opt) in self.updates.iter().enumerate() {
+            if upd_opt.is_none() {
+                continue;
+            }
+            let Some(cached) = self.proofs.get(c_idx).and_then(Option::as_ref) else {
+                continue;
+            };
+            if let Some(sc) = cached.snap_eval.as_opt::<Literal>()
+                && let Some(b) = sc.as_bool_opt()
+            {
+                match b.value() {
+                    Some(true) => {
+                        if let Some(slot) = satisfaction.get_mut(c_idx)
+                            && !slot.is_all()
+                        {
+                            *slot = ConjunctSatisfaction::AllAtGen(cached.dyn_gen);
+                        }
+                    }
+                    Some(false) | None => return false,
+                }
+            }
+        }
+        true
+    }
+
+    #[inline]
+    pub(in crate::scan) fn has_expired_proof(&self, proofs: &[ConjunctSatisfaction]) -> bool {
+        self.has_any_dynamic_conjunct()
+            && proofs
+                .iter()
+                .enumerate()
+                .any(|(idx, proof)| self.expired(idx, proof))
+    }
+
+    /// An omitted term can expire too, but only a positive proof contributes
+    /// a generation to the evidence observer.
+    pub(in crate::scan) fn revalidate(
+        &self,
+        proofs: &mut [ConjunctSatisfaction],
+        mut on_expired: impl FnMut(usize, u64),
+    ) -> bool {
+        if !self.has_any_dynamic_conjunct() {
+            return false;
+        }
+        let mut invalidated = false;
+        for (idx, proof) in proofs.iter_mut().enumerate() {
+            if self.expired(idx, proof) {
+                if let ConjunctSatisfaction::AllAtGen(generation) = proof {
+                    on_expired(idx, *generation);
+                }
+                *proof = ConjunctSatisfaction::None;
+                invalidated = true;
+            }
+        }
+        invalidated
+    }
+
     pub(in crate::scan) fn expired(&self, idx: usize, proof: &ConjunctSatisfaction) -> bool {
         // Advisory dynamic filters (e.g. Top-K cutoffs) are re-checked by the host.
         // Never invalidate an already-evaluated pass on an in-flight morsel when

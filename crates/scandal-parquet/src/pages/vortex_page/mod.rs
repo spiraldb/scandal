@@ -61,8 +61,8 @@ impl SessionVar for ParquetPageSession {
 
 /// Opaque shared decoded dictionary for a single Parquet RowGroup column chunk.
 ///
-/// All 4-byte LE fixed-width types share [`Self::Fixed4`] and all 8-byte LE types share
-/// [`Self::Fixed8`]; logical interpretation and decimal precision checks happen on decode.
+/// Fixed-width values share little-endian storage by width (four or eight bytes).
+/// Decoding applies the logical type and checks decimal precision.
 #[derive(Debug)]
 pub struct ParquetPageDict(pub(crate) ParquetPageDictInner);
 

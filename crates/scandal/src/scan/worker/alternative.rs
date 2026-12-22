@@ -232,10 +232,7 @@ impl ScanWorker {
             issued: 0,
             recheck: false,
         };
-        for slot in &mut self.slots {
-            let WorkerTask::PendingEvidence { pending, .. } = slot else {
-                continue;
-            };
+        for pending in self.pipeline.pending_evidence() {
             match pending {
                 PendingEvidence::Resident(_) | PendingEvidence::Retained(_) => {}
                 PendingEvidence::Subtree { task, subtree, .. } => {

@@ -51,3 +51,18 @@ A separate ABBA BAAB run retained materialized batches in both binaries. The sca
 | Tokio | Lazy filtered | 552 → 527 | 712 → 677 | 501 → 473 | 475 → 424 |
 
 The four-thread fixed flat dense result changes direction with the sink. This experiment cannot isolate the relative effects of allocation, copying and work distribution. Eight workers also take longer than four on every dense path in this small workload. Keep the copying regression visible in rollout decisions. These measurements do not establish scalability, database performance or a win against the original release.
+
+## Worker ownership and shared probe kernels
+
+Compared the refactor with `1921fa9c` on a shared Linux x86-64 host using the optimized profile above and Ohm 1.100.0-16 with `-Zohm-defaults=no`. For each configuration, take the median elapsed time per build, then the geometric mean of candidate-to-baseline ratios across configurations. Positive percentages mean slower.
+
+| Worker path | Alternating builds | Concurrent builds, swapping CPU groups |
+| --- | ---: | ---: |
+| Direct control | +11.3% | +2.2% |
+| Flat | +10.9% | +2.0% |
+| Lazy | +11.4% | +3.4% |
+| Million-child prefix | +35.0% | +1.7% |
+
+The first run used ABBA BAAB on CPUs 8–15. The control also slowed, so the repeat ran both executables together on CPUs 0–7 and 8–15, swapping placement in ABBA order. Both used 48 samples per configuration per build. The prefix opened exactly three children throughout. The timing differences varied with placement and load. Small regressions remain possible.
+
+On CPU 12, alternating the ignored `merge_scaling` and `probe_zone_scaling` tests for eight invocations per build gave −3.6% and −1.1% respectively. Merge task, page, window and row counts matched. Probe metadata slots, decoded rows, tasks and zone counts matched. Parquet's `sparse_membership_scaling` initially measured +5.7%. A longer repeat with 80 invocations per build and five measured rounds per invocation gave +1.0% with identical page, read and byte counts. All 21 reported GET and byte comparisons in `parquet_sorted_probe_e2e` matched across builds.

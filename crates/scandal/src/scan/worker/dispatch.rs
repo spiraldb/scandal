@@ -4,13 +4,12 @@
 use std::sync::Arc;
 use vortex_error::VortexResult;
 
-use super::{ExpansionStep, PendingNodeTask, ScanWorker, WorkerTask};
+use super::ScanWorker;
 use crate::kernel::LateMaterializationMode;
 use crate::scan::scheduling::turn::{
-    MIN_PENDING_BYTES, PipelineOccupancy, SchedulingDecision, SchedulingPurpose,
-    SchedulingStopReason, SchedulingTurn, WorkSource, WorkerCapacity,
+    PipelineOccupancy, SchedulingDecision, SchedulingPurpose, SchedulingStopReason, SchedulingTurn,
+    WorkSource, WorkerCapacity,
 };
-use crate::sync::ByteWeighted;
 
 // Cap synchronous expansion between host submissions. A virtual sequence
 // can otherwise keep advancing through empty children without any I/O.
@@ -24,49 +23,11 @@ enum ClaimOutcome {
 
 impl ScanWorker {
     pub(super) fn pipeline_occupancy(&self) -> PipelineOccupancy {
-        let mut pipeline = PipelineOccupancy {
-            tasks: self.registration.deque.summary(),
-            ..PipelineOccupancy::default()
-        };
-        let tasks = &mut pipeline.tasks;
-        // Only pending morsel reads represent compressed input. Ready tasks
-        // carry the same weight whether local or offered to peers.
-        let payload = tasks.pending_bytes;
-        for slot in &self.slots {
-            if slot.is_pending() {
-                pipeline.pending_expansions += usize::from(slot.counts_as_pending_expansion());
-                pipeline.pending_metadata_loads += usize::from(matches!(
-                    slot,
-                    WorkerTask::PendingNodeTask {
-                        pending: PendingNodeTask::Lazy {
-                            step: ExpansionStep::RequiredMetadata
-                                | ExpansionStep::SpeculativeMetadata,
-                            ..
-                        },
-                        ..
-                    }
-                ));
-                tasks.pending_count += 1;
-                tasks.pending_bytes = tasks
-                    .pending_bytes
-                    .saturating_add(slot.estimated_bytes().max(MIN_PENDING_BYTES));
-            } else {
-                tasks.ready_count += 1;
-                tasks.ready_bytes = tasks.ready_bytes.saturating_add(slot.estimated_bytes());
-                if slot.is_ready_unlock() {
-                    tasks.has_ready_unlock = true;
-                } else {
-                    tasks.has_ready_emit = true;
-                }
-            }
-        }
-        pipeline.decoded_overhead = self
-            .ready_batches
-            .iter()
-            .fold(self.scheduling.decoded_overhead(payload), |bytes, batch| {
-                bytes.saturating_add(batch.byte_weight())
-            });
-        pipeline
+        self.pipeline.occupancy(
+            self.registration.deque.summary(),
+            &self.scheduling,
+            self.ready_batches.byte_weight(),
+        )
     }
 
     pub(super) fn worker_capacity(&self) -> WorkerCapacity {
@@ -201,7 +162,9 @@ impl ScanWorker {
                 }
                 WorkSource::ReadySubtree => {
                     let ready = self.registration.frontier.pop_front_if(|start, step| {
-                        if let Err(reason) = decision.admits_ready(step, self.slots.is_empty()) {
+                        if let Err(reason) =
+                            decision.admits_ready(step, self.pipeline.local().is_empty())
+                        {
                             stop = reason;
                             return false;
                         }
@@ -228,7 +191,7 @@ impl ScanWorker {
                         purpose,
                         // Exclude local continuations such as evidence waits.
                         // Only pending deque entries are known payload reads.
-                        if decision.overlap_chunks && self.slots.is_empty() {
+                        if decision.overlap_chunks && self.pipeline.local().is_empty() {
                             run.local_step(ordinal)
                         } else {
                             run.next_step(ordinal)

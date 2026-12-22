@@ -420,7 +420,7 @@ impl ScanWorker {
         let waiter = self.wake_queue.waiter();
         match pending.fut.as_mut().poll(&mut cx) {
             Poll::Pending => {
-                self.slots.push(WorkerTask::PendingKv {
+                self.pipeline.push_local(WorkerTask::PendingKv {
                     pending,
                     estimated_bytes,
                 });

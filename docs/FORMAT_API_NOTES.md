@@ -28,7 +28,7 @@ The mixed-file regression also exposed a pruning hazard. A stored upper bound of
 
 [FieldMapping::RowId](../crates/scandal/src/plan/combinators.rs) adds its base to positions in the current leaf. Passing the same file base to two row groups repeats IDs. A prefix sum of surviving groups also gives the wrong answer after pruning. If the first group has 100 rows and the scan opens a window starting at 7 in the second group, its first file position is 107, even if no earlier row survived.
 
-Expose a file-relative origin and extent on each physical window. Keep that coordinate system through splits, masks and deletes. A format should be able to request a position expression without separately implementing [row group prefix sums](../crates/scandal-parquet/src/metadata.rs) and [window offsets](../crates/scandal-parquet/src/chunk.rs).
+Expose a file-relative origin and extent on each physical window. Keep that coordinate system through splits, masks and deletes. A format should be able to request a position expression without separately implementing [row group prefix sums](../crates/scandal-parquet/src/metadata.rs) and [window offsets](../crates/scandal-parquet/src/chunk/fields.rs).
 
 ### Declare what a computed field reads and what it proves
 
