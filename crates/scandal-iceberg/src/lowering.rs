@@ -15,8 +15,9 @@ use scandal::plan::{FieldOrdinal, SchemaEvolution, TargetField};
 use serde_json::Value;
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::{DType, Nullability, PType};
-use vortex_array::scalar::Scalar;
+use vortex_array::scalar::{DecimalValue, Scalar};
 use vortex_arrow::ArrowSessionExt;
+use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
@@ -288,7 +289,30 @@ fn logical_type(value: &Value) -> VortexResult<DataType> {
 
 impl DataFile {
     /// Decode only unambiguous metrics. A bound may be truncated and never proves an exact extremum.
+    ///
+    /// Fails closed on [`DType::Binary`] because [`SchemaEvolution`] does not preserve whether a
+    /// binary column is an Iceberg v3 `geometry`/`geography` type (whose manifest bounds are
+    /// bounding-box coordinates rather than lexicographic WKB bounds). Use
+    /// [`Self::column_bounds_for_schema`] when the Iceberg [`Schema`] is available.
     pub fn column_bounds(&self, schema: &SchemaEvolution) -> FxHashMap<FieldOrdinal, ZoneStats> {
+        self.column_bounds_impl(schema, None)
+    }
+
+    /// Decode unambiguous manifest metrics using the Iceberg [`Schema`] to safely distinguish
+    /// lexicographic `binary`/`fixed[N]` bounds from spatial `geometry`/`geography` bounding boxes.
+    pub fn column_bounds_for_schema(
+        &self,
+        schema: &SchemaEvolution,
+        iceberg: &Schema,
+    ) -> FxHashMap<FieldOrdinal, ZoneStats> {
+        self.column_bounds_impl(schema, Some(iceberg))
+    }
+
+    fn column_bounds_impl(
+        &self,
+        schema: &SchemaEvolution,
+        iceberg: Option<&Schema>,
+    ) -> FxHashMap<FieldOrdinal, ZoneStats> {
         schema
             .fields()
             .iter()
@@ -301,7 +325,13 @@ impl DataFile {
                 if self.identity_partitions.contains_key(&id) {
                     return None;
                 }
-                let decode = |bytes: &Vec<u8>| decode_bound(&field.dtype, bytes);
+                let allow_binary = iceberg.is_some_and(|s| {
+                    s.fields.iter().any(|f| {
+                        f.id == id
+                            && (f.field_type == "binary" || fixed_length(&f.field_type).is_some())
+                    })
+                });
+                let decode = |bytes: &Vec<u8>| decode_bound(&field.dtype, bytes, allow_binary);
                 let min = self.lower_bounds.get(&id).and_then(decode);
                 let max = self.upper_bounds.get(&id).and_then(decode);
                 let nulls = self
@@ -309,26 +339,46 @@ impl DataFile {
                     .get(&id)
                     .copied()
                     .filter(|n| *n <= self.row_count);
-                if min.is_none() && max.is_none() && nulls.is_none() {
+                let nans = if field.dtype.is_float() {
+                    self.nan_counts
+                        .get(&id)
+                        .copied()
+                        .filter(|n| *n <= self.row_count)
+                } else {
+                    None
+                };
+                let (nulls, nans) = match (nulls, nans) {
+                    (Some(nc), Some(nn))
+                        if nc.checked_add(nn).is_none_or(|sum| sum > self.row_count) =>
+                    {
+                        (None, None)
+                    }
+                    pair => pair,
+                };
+                if min.is_none() && max.is_none() && nulls.is_none() && nans.is_none() {
                     return None;
                 }
                 Some((
                     FieldOrdinal(i),
-                    ZoneStats::from_raw_bounds(
-                        min,
-                        max,
-                        nulls,
-                        self.nan_counts.get(&id).copied(),
-                        false,
-                        &field.dtype,
-                    ),
+                    ZoneStats::from_raw_bounds(min, max, nulls, nans, false, &field.dtype),
                 ))
             })
             .collect()
     }
 }
 
-fn decode_bound(dtype: &DType, bytes: &[u8]) -> Option<Scalar> {
+fn decode_decimal_be(bytes: &[u8]) -> Option<i128> {
+    if bytes.is_empty() || bytes.len() > 16 {
+        return None;
+    }
+    let sign_byte = if bytes[0] & 0x80 != 0 { 0xFF } else { 0x00 };
+    let mut buf = [sign_byte; 16];
+    let offset = 16 - bytes.len();
+    buf[offset..].copy_from_slice(bytes);
+    Some(i128::from_be_bytes(buf))
+}
+
+fn decode_bound(dtype: &DType, bytes: &[u8], allow_binary: bool) -> Option<Scalar> {
     let scalar = match dtype {
         DType::Bool(_) if matches!(bytes, [0] | [1]) => Scalar::from(bytes == [1]),
         DType::Primitive(PType::I32, _) => Scalar::from(i32::from_le_bytes(bytes.try_into().ok()?)),
@@ -342,6 +392,29 @@ fn decode_bound(dtype: &DType, bytes: &[u8]) -> Option<Scalar> {
         }
         DType::Primitive(PType::F64, _) => Scalar::from(f64::from_le_bytes(bytes.try_into().ok()?)),
         DType::Utf8(_) => Scalar::from(std::str::from_utf8(bytes).ok()?.to_owned()),
+        DType::Binary(nullability) if allow_binary => {
+            Scalar::binary(ByteBuffer::copy_from(bytes), *nullability)
+        }
+        DType::Decimal(dec_dtype, nullability) => {
+            let value = DecimalValue::I128(decode_decimal_be(bytes)?);
+            Scalar::try_decimal(value, *dec_dtype, *nullability).ok()?
+        }
+        DType::Extension(ext) => {
+            // Decode temporal extensions strictly at Iceberg Appendix D byte widths without
+            // delegating to `int -> long` promotion widening.
+            let storage = match (ext.id().as_ref(), ext.storage_dtype()) {
+                ("vortex.date", DType::Primitive(PType::I32, nullability)) => {
+                    let days = i32::from_le_bytes(bytes.try_into().ok()?);
+                    Scalar::primitive(days, *nullability)
+                }
+                ("vortex.time" | "vortex.timestamp", DType::Primitive(PType::I64, nullability)) => {
+                    let value = i64::from_le_bytes(bytes.try_into().ok()?);
+                    Scalar::primitive(value, *nullability)
+                }
+                _ => return None,
+            };
+            return Scalar::try_new(dtype.clone(), storage.into_value()).ok();
+        }
         _ => return None,
     };
     scalar.cast(dtype).ok()
