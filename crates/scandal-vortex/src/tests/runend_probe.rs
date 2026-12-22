@@ -90,6 +90,35 @@ fn only_visible_runs_determine_the_sorted_null_prefix() -> VortexResult<()> {
 }
 
 #[test]
+fn sliced_float_runs_match_both_signs_of_zero_at_native_width() -> VortexResult<()> {
+    let session = make_vortex_session();
+    let mut ctx = session.create_execution_ctx();
+    let ends = PrimitiveArray::from_iter([2_u32, 5, 9, 12]);
+    let values = PrimitiveArray::from_iter([-1.0_f32, -0.0, 0.0, 1.0]);
+    let array = RunEnd::try_new(ends.into_array(), values.into_array(), &mut ctx)?;
+    let (leaf, buffers) = flat_leaf(session, array.into_array())?;
+    let slice = leaf
+        .slice_window(3..11)
+        .ok_or_else(|| vortex_err!("missing slice"))?;
+    let lookup = |data: &[u8]| {
+        slice
+            .probe_sorted(
+                &KeySlice { data, len: 1 },
+                &SortOrder::ascending_sql(),
+                &buffers,
+            )
+            .ok_or_else(|| vortex_err!("expected sorted probe support"))?
+    };
+    let expected = 0..6;
+    assert_eq!(
+        lookup(&0_f32.to_le_bytes())?.to_runs_vec(),
+        std::slice::from_ref(&expected)
+    );
+    assert!(lookup(&0_f64.to_le_bytes()).is_err());
+    Ok(())
+}
+
+#[test]
 #[ignore = "paired local CPU timings"]
 fn runend_probe_scaling() -> VortexResult<()> {
     let reps = std::env::var("SCANDAL_RUNEND_REPS")
