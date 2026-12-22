@@ -15,6 +15,7 @@ use scandal::{
     io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec},
     operator::scan::ScanRequest,
     plan::{ColumnSelection, FieldMask, IoContext, LazyNode, Plan, RowSet, gt, lit, root},
+    split::WindowedPlan,
 };
 use vortex_array::{ExecutionCtx, field_path};
 use vortex_error::{VortexResult, vortex_err};
@@ -101,18 +102,20 @@ async fn selected_rows_match_nullable_input_across_versions() -> VortexResult<()
         };
         let plans = fields.field_plans(&[FieldMask::Exact(field_path!(key))])?;
         assert_eq!(plans.len(), 1);
-        let Plan::AsyncLeaf(leaf) = plans[0].1.as_ref() else {
+        let window = WindowedPlan::slice(&plans[0].1, 1..ROWS as u64)?;
+        let Plan::AsyncLeaf(leaf) = window.as_ref() else {
             return Err(vortex_err!("Expected Lance column"));
         };
-        let rows = RowSet::from_indices(vec![0, 1, 4, 4095, 4096, 32767])?;
+        // Physical row 4095 is null. Matches must retain window-local positions.
+        let local = RowSet::from_indices(vec![0, 1, 3, 4094, 4095, 32766])?;
         let predicate = gt(root(), lit(3i64)).bind(leaf.dtype())?;
         let future = leaf
-            .eval_filter(&rows, &predicate, &mut io)
+            .eval_filter(&local, &predicate, &mut io)
             .ok_or_else(|| vortex_err!("Missing Lance filter"))?;
         let matches = drive(&scheduler, &driver, future).await?;
         assert_eq!(
             matches.to_runs_vec(),
-            vec![4..5, 4096..4097, 32767..32768],
+            vec![3..4, 4095..4096, 32766..32767],
             "{version:?}"
         );
         assert!(
@@ -123,6 +126,7 @@ async fn selected_rows_match_nullable_input_across_versions() -> VortexResult<()
         let Plan::AsyncLeaf(leaf) = nested[0].1.as_ref() else {
             return Err(vortex_err!("Expected Lance column"));
         };
+        let rows = RowSet::from_indices(vec![0, 1, 4, 4095, 4096, 32767])?;
         let values = drive(
             &scheduler,
             &driver,

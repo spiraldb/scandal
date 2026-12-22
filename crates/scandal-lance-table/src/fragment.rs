@@ -12,8 +12,7 @@ use scandal::RowDomain;
 use scandal::format::ExpansionRequest;
 use scandal::io::ObjectSpec;
 use scandal::plan::{
-    AsyncLeafNode, BoundExpression, ConstantLeaf, FieldMaskExt, FieldSource, IoContext, LazyNode,
-    Plan, RowSet,
+    AsyncLeafNode, ConstantLeaf, FieldMaskExt, FieldSource, IoContext, LazyNode, Plan, RowSet,
 };
 use scandal_lance_file::{LanceFile, LanceFormat};
 use tokio::sync::OnceCell;
@@ -300,18 +299,7 @@ impl AsyncLeafNode for Column {
         Box::pin(async move { self.bind(io).await?.execute(rows, masks, io).await })
     }
 
-    fn eval_filter<'a>(
-        &'a self,
-        rows: &'a RowSet,
-        predicate: &'a BoundExpression,
-        io: &'a mut IoContext<'_>,
-    ) -> Option<BoxFuture<'a, VortexResult<RowSet>>> {
-        Some(Box::pin(async move {
-            self.bind(io)
-                .await?
-                .eval_filter(rows, predicate, io)
-                .ok_or_else(|| vortex_err!("Lance column cannot evaluate predicate"))?
-                .await
-        }))
+    fn supports_decoded_filter(&self) -> bool {
+        true
     }
 }
