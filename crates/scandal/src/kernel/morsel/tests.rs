@@ -291,7 +291,7 @@ fn pruning_respects_file_relative_key_cuts_and_skips_unneeded_discovery() -> Res
     assert_eq!(small, runs);
     let clipped = ChunkSplits::pruned(runs, 28, None, true, Some(5), |target| {
         assert_eq!(target, None);
-        Ok(vec![0..12, 12..36, 36..44])
+        Ok::<_, ()>(vec![0..12, 12..36, 36..44])
     })?;
     assert_eq!(clipped, [5..12, 12..29, 35..36, 36..39]);
     Ok(())
