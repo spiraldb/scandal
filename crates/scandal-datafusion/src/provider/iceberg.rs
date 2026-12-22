@@ -72,7 +72,7 @@ impl ScandalTableProvider {
             resolve_entry_size(&store, file)
         })
         .await?;
-        let session = config.session();
+        let session = config.resolve_session();
         let entries = entries
             .into_iter()
             .map(|entry| {
@@ -94,7 +94,7 @@ impl ScandalTableProvider {
         entries: Vec<IcebergPartitionEntry<ManifestFile>>,
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
-        let session = config.session();
+        let session = config.resolve_session();
         let storage = ScandalStorage::object_store(
             store,
             entries

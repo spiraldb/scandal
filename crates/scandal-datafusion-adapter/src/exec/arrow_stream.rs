@@ -14,6 +14,7 @@ use datafusion::execution::RecordBatchStream;
 use futures::Stream;
 use scandal_tokio::ScanArrayStream;
 use vortex_array::dtype::DType;
+use vortex_array::stream::ArrayStream;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_arrow::{ArrowExportOptions, ArrowSessionExt, CompactBuffers, ExecuteArrowExt};
 use vortex_session::VortexSession;
@@ -189,10 +190,60 @@ pub fn array_to_record_batch(
     .map_err(Into::into)
 }
 
+/// How a worker-backed stream maps Vortex batches to Arrow target types.
+pub(super) enum ExportTarget {
+    /// Positional row projection with optional column permutation.
+    Rows(RowExport),
+    /// Non-row output (e.g. grouped partial or UNNEST) with desired Arrow types
+    /// matched positionally against the scan's output `DType` so `VarBinArray`
+    /// exports directly as `Utf8View`/`BinaryView` without per-batch casting.
+    Aligned(SchemaRef),
+}
+
+fn target_field_for_scan_dtype(
+    scan_dtype: &DType,
+    desired_schema: &SchemaRef,
+    session: &VortexSession,
+) -> Option<(ArrowField, DType)> {
+    let sf = scan_dtype.as_struct_fields_opt()?;
+    if sf.nfields() != desired_schema.fields().len() {
+        return None;
+    }
+    let mut fields = Vec::with_capacity(sf.nfields());
+    for ((vx_name, vx_dtype), desired) in sf
+        .names()
+        .iter()
+        .zip(sf.fields())
+        .zip(desired_schema.fields())
+    {
+        let desired_nullable = desired.as_ref().clone().with_nullable(true);
+        let field = if session
+            .arrow()
+            .from_arrow_field(&desired_nullable)
+            .is_ok_and(|dt| dtype_matches_target(&vx_dtype, &dt))
+        {
+            ArrowField::new(
+                vx_name.as_ref(),
+                desired.data_type().clone(),
+                desired.is_nullable() || vx_dtype.is_nullable(),
+            )
+        } else {
+            session
+                .arrow()
+                .to_arrow_field(vx_name.as_ref(), &vx_dtype)
+                .ok()?
+        };
+        fields.push(Arc::new(field));
+    }
+    let target = ArrowField::new_struct("", fields, false);
+    let dtype = session.arrow().from_arrow_field(&target).ok()?;
+    Some((target, dtype))
+}
+
 /// A caller-provided export context must never replace the worker's
 /// decoding context. Only the public adapter owns a separate exporter.
 enum ExportMode {
-    Raw,
+    Target(Option<(ArrowField, DType)>),
     Rows(RowExport),
     Explicit {
         ctx: Box<ExecutionCtx>,
@@ -225,15 +276,23 @@ impl ScandalArrowStream {
     }
 
     pub(super) fn from_worker(
-        inner: ScanArrayStream,
+        mut inner: ScanArrayStream,
         schema: SchemaRef,
-        rows: Option<RowExport>,
+        target: ExportTarget,
     ) -> Self {
-        Self::with_mode(
-            inner,
-            schema,
-            rows.map_or(ExportMode::Raw, ExportMode::Rows),
-        )
+        let mode = match target {
+            ExportTarget::Rows(rows) => ExportMode::Rows(rows),
+            ExportTarget::Aligned(desired) => {
+                let scan_dtype = inner.dtype().clone();
+                let target = target_field_for_scan_dtype(
+                    &scan_dtype,
+                    &desired,
+                    inner.execution_ctx().session(),
+                );
+                ExportMode::Target(target)
+            }
+        };
+        Self::with_mode(inner, schema, mode)
     }
 
     fn with_mode(inner: ScanArrayStream, schema: SchemaRef, mode: ExportMode) -> Self {
@@ -295,14 +354,20 @@ impl Stream for ScandalArrowStream {
             }
             Poll::Ready(Some(Ok(arr))) => {
                 let res = match &mut this.mode {
-                    ExportMode::Raw => array_to_record_batch(
-                        arr,
-                        &this.schema,
-                        None,
-                        None,
-                        &this.export_opts,
-                        this.inner.execution_ctx(),
-                    ),
+                    ExportMode::Target(target) => {
+                        let target_field = target
+                            .as_ref()
+                            .filter(|(_, dt)| dtype_matches_target(arr.dtype(), dt))
+                            .map(|(f, _)| f);
+                        array_to_record_batch(
+                            arr,
+                            &this.schema,
+                            target_field,
+                            None,
+                            &this.export_opts,
+                            this.inner.execution_ctx(),
+                        )
+                    }
                     ExportMode::Rows(rows) => {
                         rows.export(arr, &this.export_opts, this.inner.execution_ctx())
                     }

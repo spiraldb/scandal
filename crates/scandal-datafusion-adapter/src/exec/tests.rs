@@ -11,16 +11,20 @@ use datafusion::common::stats::Precision;
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::GreedyMemoryPool;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::logical_expr::Operator;
-use datafusion::physical_expr::PhysicalExpr;
+use datafusion::logical_expr::{Operator, Volatility, create_udf};
 use datafusion::physical_expr::expressions::{
     BinaryExpr, DynamicFilterPhysicalExpr, col as physical_col, lit as physical_lit,
 };
+use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_optimizer::ensure_coop::EnsureCooperative;
 use datafusion::physical_plan::aggregates::AggregateMode;
+use datafusion::physical_plan::execution_plan::SchedulingType;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::filter_pushdown::{
     ChildFilterPushdownResult, ChildPushdownResult, FilterPushdownPhase, PushedDown,
 };
+use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
@@ -28,12 +32,14 @@ use futures::{StreamExt, TryStreamExt};
 use object_store::memory::InMemory;
 use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::ArrowWriter;
+use parquet::file::properties::WriterProperties;
 use scandal::io::CoalesceConfig;
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::plan::FieldOrdinal;
 use scandal_tokio::ScanRuntimeBuilder;
 use vortex::functions::expr::is_null;
 use vortex_expr::{get_item, root};
+use vortex_session::{SessionExt, SessionVar};
 
 use super::ScandalExec;
 use crate::{
@@ -686,6 +692,225 @@ async fn static_and_dynamic_filter_pushdown_preserves_static_conjunct()
         .ok_or("expected ScandalExec")?;
     assert_eq!(updated_exec.pushed_predicates.len(), 1);
     assert_eq!(updated_exec.dynamic_filters.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn default_scandal_session_reuses_cached_session_and_new_session_is_isolated() {
+    #[derive(Debug)]
+    struct Marker;
+    impl SessionVar for Marker {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    let fresh = crate::new_scandal_session();
+    fresh.get_or_insert_with(|| Marker);
+
+    let s1 = crate::default_scandal_session();
+    let s2 = crate::default_scandal_session();
+    assert!(s1.get_opt::<Marker>().is_none());
+    assert!(s2.get_opt::<Marker>().is_none());
+    // Both clones share the same cached session registries.
+    assert!(fresh.get_opt::<Marker>().is_some());
+}
+
+#[tokio::test]
+async fn scandal_project_partial_filter_pushdown_keeps_pushable_sibling()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_ctx, exec) = two_row_scan().await?;
+    let id = physical_col("id", exec.table_schema())?;
+    let projected = ProjectionExec::try_new(
+        vec![
+            ProjectionExpr::new(Arc::clone(&id), "k"),
+            ProjectionExpr::new(
+                Arc::new(BinaryExpr::new(
+                    Arc::clone(&id),
+                    Operator::Gt,
+                    physical_lit(10_i64),
+                )),
+                "computed",
+            ),
+        ],
+        Arc::new(exec),
+    )?;
+    let scandal_proj = super::ScandalProjectExec::try_new(&projected)?
+        .ok_or("expected ScandalProjectExec for computed projection")?;
+    assert_eq!(
+        scandal_proj.properties().scheduling_type,
+        SchedulingType::Cooperative
+    );
+
+    let out_schema = scandal_proj.schema();
+    // Filter 0: pushable through alias `k -> id`.
+    let pushable: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        physical_col("k", &out_schema)?,
+        Operator::Gt,
+        physical_lit(11_i64),
+    ));
+    // Filter 1: dynamic filter on `k` (pushable as advisory).
+    let dyn_pushable: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![physical_col("k", &out_schema)?],
+        physical_lit(true),
+    ));
+    // Filter 2: volatile expression (`random() > 0.0` via custom volatile UDF)
+    // is rejected by ProjectionExec::gather_filters_for_pushdown (PushedDown::No).
+    let volatile_udf = create_udf(
+        "test_volatile",
+        vec![],
+        DataType::Boolean,
+        Volatility::Volatile,
+        Arc::new(|_| unreachable!()),
+    );
+    let volatile_filter: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+        "test_volatile",
+        Arc::new(volatile_udf),
+        vec![],
+        Arc::new(Field::new("v", DataType::Boolean, false)),
+        Arc::new(ConfigOptions::default()),
+    ));
+    let incoming = ChildPushdownResult {
+        parent_filters: vec![
+            ChildFilterPushdownResult {
+                filter: volatile_filter,
+                child_results: vec![],
+            },
+            ChildFilterPushdownResult {
+                filter: pushable,
+                child_results: vec![],
+            },
+            ChildFilterPushdownResult {
+                filter: dyn_pushable,
+                child_results: vec![],
+            },
+        ],
+        self_filters: vec![],
+    };
+    let prop = scandal_proj.handle_child_pushdown_result(
+        FilterPushdownPhase::Post,
+        incoming,
+        &ConfigOptions::default(),
+    )?;
+    assert!(
+        matches!(
+            prop.filters.as_slice(),
+            [PushedDown::No, PushedDown::Yes, PushedDown::No]
+        ),
+        "expected [No, Yes, No], got {:?}",
+        prop.filters
+    );
+    let updated = prop
+        .updated_node
+        .ok_or("expected updated node preserving pushable filters")?;
+    let proj_node = (updated.as_ref() as &dyn Any)
+        .downcast_ref::<ProjectionExec>()
+        .ok_or("expected ProjectionExec wrapping updated ScandalExec")?;
+    let scan_node = (proj_node.input().as_ref() as &dyn Any)
+        .downcast_ref::<ScandalExec>()
+        .ok_or("expected ScandalExec child")?;
+    assert_eq!(scan_node.pushed_predicates().len(), 1);
+    assert_eq!(scan_node.dynamic_filters().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cooperative_scheduling_and_post_export_small_batch_coalescing()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 10 row groups of 16 rows each, with a selective filter matching 2 rows per RG (20 total).
+    // With batch_size = 16, post-export coalescing merges the 10 tiny 2-row batches
+    // into 2 batches (16 + 4 rows) instead of emitting 10 tiny batches, while a LIMIT
+    // scan bypasses coalescing for immediate delivery.
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(16))
+        .build();
+    let mut writer = ArrowWriter::try_new(Vec::new(), Arc::clone(&schema), Some(props))?;
+    for rg in 0..10_i64 {
+        let vals: Vec<i64> = (0..16)
+            .map(|i| if i < 2 { rg * 100 + i } else { -1 })
+            .collect();
+        let batch =
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(vals))])?;
+        writer.write(&batch)?;
+        writer.flush()?;
+    }
+    let dir = tempfile::TempDir::new()?;
+    let path = dir.path().join("filtered_rgs.parquet");
+    std::fs::write(&path, writer.into_inner()?)?;
+    let provider = ScandalTableProvider::try_from_local_path(
+        Arc::new(scandal_parquet::ParquetFormat::new(
+            scandal_parquet::ParquetSession::new(),
+        )),
+        &path,
+        ScandalTableConfig::default(),
+    )
+    .await?;
+
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .with_target_partitions(1)
+            .with_batch_size(16),
+    );
+    let plan = provider
+        .scan(&ctx.state(), None, &[col("id").gt_eq(lit(0_i64))], None)
+        .await?;
+    assert_eq!(
+        plan.properties().scheduling_type,
+        SchedulingType::Cooperative
+    );
+    // EnsureCooperative must not wrap cooperative ScandalExec in CooperativeExec.
+    let coop_checked =
+        EnsureCooperative::new().optimize(Arc::clone(&plan), &ConfigOptions::default())?;
+    assert_eq!(coop_checked.name(), "ScandalExec");
+
+    let batches = collect(plan, ctx.task_ctx()).await?;
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(total_rows, 20);
+    assert!(
+        batches.len() <= 3,
+        "expected post-export coalescing to merge 10 tiny 2-row batches into <=3, got {} batches",
+        batches.len()
+    );
+
+    // With LIMIT, coalescing is bypassed for immediate low-latency delivery.
+    let limited = provider
+        .scan(&ctx.state(), None, &[col("id").gt_eq(lit(0_i64))], Some(5))
+        .await?;
+    let lim_batches = collect(limited, ctx.task_ctx()).await?;
+    assert_eq!(
+        lim_batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        5
+    );
+
+    // Under a tight finite GreedyMemoryPool, external BatchCoalescer is disabled
+    // so ScanWorker's live-pull/OOM contract holds without spurious OOM.
+    let tight_env = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(GreedyMemoryPool::new(4096)))
+        .build_arc()?;
+    let tight_task = Arc::new(
+        TaskContext::default()
+            .with_session_config(
+                SessionConfig::new()
+                    .with_target_partitions(1)
+                    .with_batch_size(16),
+            )
+            .with_runtime(tight_env),
+    );
+    let budgeted_plan = provider
+        .scan(&ctx.state(), None, &[col("id").gt_eq(lit(0_i64))], None)
+        .await?;
+    let budgeted_batches = collect(budgeted_plan, tight_task).await?;
+    assert_eq!(
+        budgeted_batches
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>(),
+        20
+    );
     Ok(())
 }
 

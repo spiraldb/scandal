@@ -9,9 +9,12 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result, Statistics};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_plan::execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
+use datafusion::physical_plan::execution_plan::{
+    ChildrenPropertiesMode, ReplaceChildrenOptions, SchedulingType,
+};
 use datafusion::physical_plan::filter_pushdown::{
-    ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
+    ChildFilterPushdownResult, ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation,
+    PushedDown,
 };
 use datafusion::physical_plan::metrics::MetricsSet;
 use datafusion::physical_plan::projection::{ProjectionExec, all_columns};
@@ -36,6 +39,7 @@ pub(crate) struct ScandalProjectExec {
     projection: Arc<ProjectionExec>,
     source: Arc<ScandalExec>,
     emit: BoundExpression,
+    properties: Arc<PlanProperties>,
 }
 
 impl ScandalProjectExec {
@@ -86,10 +90,16 @@ impl ScandalProjectExec {
         if !emit.dtype().eq_ignore_nullability(&expected) {
             return Ok(None);
         }
+        let properties = Arc::new(
+            (**projection.properties())
+                .clone()
+                .with_scheduling_type(SchedulingType::Cooperative),
+        );
         Ok(Some(Self {
             source: source.reset_scan(),
             projection: Arc::new(projection.clone()),
             emit,
+            properties,
         }))
     }
 
@@ -143,7 +153,7 @@ impl ExecutionPlan for ScandalProjectExec {
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
-        self.projection.properties()
+        &self.properties
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
@@ -185,21 +195,23 @@ impl ExecutionPlan for ScandalProjectExec {
             source: self.source.reset_scan(),
             projection: Arc::clone(&self.projection),
             emit: self.emit.clone(),
+            properties: Arc::clone(&self.properties),
         }))
     }
 
     fn handle_child_pushdown_result(
         &self,
         phase: FilterPushdownPhase,
-        mut incoming: ChildPushdownResult,
+        incoming: ChildPushdownResult,
         config: &ConfigOptions,
     ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
         // A join or Top-K can publish a filter after projection folding.
-        // Let DataFusion remap it through the original expressions. Prefer
-        // the ordinary filtered scan if it can use the new predicate.
+        // Let DataFusion remap each filter independently through the original
+        // expressions so one unsupported sibling never drops pushable filters.
         if incoming.parent_filters.is_empty() {
             return Ok(FilterPushdownPropagation::if_all(incoming));
         }
+        let total = incoming.parent_filters.len();
         let predicates = incoming
             .parent_filters
             .iter()
@@ -211,22 +223,47 @@ impl ExecutionPlan for ScandalProjectExec {
         let Some(remapped) = description.parent_filters().pop() else {
             return Ok(FilterPushdownPropagation::all_unsupported(incoming));
         };
-        for (item, mapped) in incoming.parent_filters.iter_mut().zip(remapped) {
-            if matches!(mapped.discriminant, PushedDown::No) {
-                return Ok(FilterPushdownPropagation::all_unsupported(incoming));
+        let mut pushable_indices = Vec::with_capacity(total);
+        let mut pushable_filters = Vec::with_capacity(total);
+        for (idx, (item, mapped)) in incoming
+            .parent_filters
+            .into_iter()
+            .zip(remapped)
+            .enumerate()
+        {
+            if matches!(mapped.discriminant, PushedDown::Yes) {
+                pushable_indices.push(idx);
+                pushable_filters.push(ChildFilterPushdownResult {
+                    filter: mapped.predicate,
+                    child_results: item.child_results,
+                });
             }
-            item.filter = mapped.predicate;
         }
-        let mut result = self
-            .source
-            .handle_child_pushdown_result(phase, incoming, config)?;
+        if pushable_filters.is_empty() {
+            return Ok(FilterPushdownPropagation::with_parent_pushdown_result(
+                vec![PushedDown::No; total],
+            ));
+        }
+        let mut result = self.source.handle_child_pushdown_result(
+            phase,
+            ChildPushdownResult {
+                parent_filters: pushable_filters,
+                self_filters: incoming.self_filters,
+            },
+            config,
+        )?;
+        let mut statuses = vec![PushedDown::No; total];
+        for (orig_idx, status) in pushable_indices.into_iter().zip(result.filters) {
+            statuses[orig_idx] = status;
+        }
+        let mut prop = FilterPushdownPropagation::with_parent_pushdown_result(statuses);
         if let Some(scan) = result.updated_node.take() {
-            result.updated_node = Some(Arc::clone(&self.projection).replace_children(
+            prop = prop.with_updated_node(Arc::clone(&self.projection).replace_children(
                 vec![scan],
                 ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
             )?);
         }
-        Ok(result)
+        Ok(prop)
     }
 
     fn statistics_from_inputs(

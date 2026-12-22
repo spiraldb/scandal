@@ -18,7 +18,7 @@ use datafusion::physical_expr::{
     DynamicFilterTracking, EquivalenceProperties, Partitioning, PhysicalExpr, PhysicalExprRef,
 };
 use datafusion::physical_plan::execution_plan::{
-    Boundedness, EmissionType, ReplaceChildrenOptions, apply_expression_roots,
+    Boundedness, EmissionType, ReplaceChildrenOptions, SchedulingType, apply_expression_roots,
 };
 use datafusion::physical_plan::filter::batch_filter;
 use datafusion::physical_plan::filter_pushdown::{
@@ -81,12 +81,15 @@ impl ScandalUnnestExec {
         output_col_to_parent_table_expr: Vec<Option<PhysicalExprRef>>,
     ) -> Self {
         let partitions = out_partitions.max(1);
-        let properties = Arc::new(PlanProperties::new(
-            eq_properties,
-            Partitioning::UnknownPartitioning(partitions),
-            EmissionType::Incremental,
-            Boundedness::Bounded,
-        ));
+        let properties = Arc::new(
+            PlanProperties::new(
+                eq_properties,
+                Partitioning::UnknownPartitioning(partitions),
+                EmissionType::Incremental,
+                Boundedness::Bounded,
+            )
+            .with_scheduling_type(SchedulingType::Cooperative),
+        );
         let source =
             Arc::new(raw_source.clone_with_table_filters(
                 parent_predicates.clone(),
@@ -479,11 +482,14 @@ impl ExecutionPlan for ScandalUnnestExec {
     ) -> DFResult<SendableRecordBatchStream> {
         let schema = Arc::clone(&self.schema);
         let post_transform = self.post_transform.clone();
+        let export_schema = post_transform
+            .as_ref()
+            .map_or_else(|| Arc::clone(&schema), |post| Arc::clone(&post.raw_schema));
         self.streams.execute(
             partition,
             self.out_partitions,
             &self.metrics,
-            ScanOutput::raw(Arc::clone(&schema), &context),
+            ScanOutput::aligned(Arc::clone(&schema), export_schema, &context, true),
             || {
                 let exec = self.clone_for_stream();
                 async move { exec.init_shared_state(&context).await }

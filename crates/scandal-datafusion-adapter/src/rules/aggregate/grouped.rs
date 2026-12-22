@@ -152,25 +152,28 @@ pub(super) fn try_rewrite_grouped_aggregate(
         out_partitions,
     ));
 
-    if wrap_in_final {
-        let final_exprs = key_names
-            .into_iter()
-            .enumerate()
-            .map(|(i, name)| (Arc::new(Column::new(&name, i)) as PhysicalExprRef, name))
-            .collect();
-        let final_gby = PhysicalGroupBy::new_single(final_exprs);
-        let final_agg = AggregateExec::try_new(
-            AggregateMode::Final,
-            final_gby,
-            agg.aggr_expr().to_vec(),
-            vec![None; agg.aggr_expr().len()],
-            group_by_exec,
-            agg.input_schema(),
-        )?;
-        Ok(Some(Arc::new(final_agg)))
-    } else {
-        Ok(Some(group_by_exec))
+    if !wrap_in_final {
+        return Ok(Some(group_by_exec));
     }
+
+    let wrapper_exprs = key_names
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| (Arc::new(Column::new(&name, i)) as PhysicalExprRef, name))
+        .collect();
+    let wrapper_gby = PhysicalGroupBy::new_single(wrapper_exprs);
+    let wrapped = AggregateExec::try_new(
+        AggregateMode::Final,
+        wrapper_gby,
+        agg.aggr_expr().to_vec(),
+        vec![None; agg.aggr_expr().len()],
+        group_by_exec,
+        agg.input_schema(),
+    )?;
+    if wrapped.schema() != agg.schema() {
+        return Ok(None);
+    }
+    Ok(Some(Arc::new(wrapped)))
 }
 
 const fn is_supported_group_key_type(dt: &DataType) -> bool {

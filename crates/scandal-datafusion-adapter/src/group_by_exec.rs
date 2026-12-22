@@ -297,7 +297,7 @@ impl ExecutionPlan for ScandalGroupByExec {
             partition,
             self.output_partitions,
             &self.metrics,
-            ScanOutput::raw(Arc::clone(&schema), &context),
+            ScanOutput::aligned(Arc::clone(&schema), Arc::clone(&schema), &context, false),
             || {
                 let exec = self.clone_for_stream();
                 async move { exec.init_shared_state(&context).await }

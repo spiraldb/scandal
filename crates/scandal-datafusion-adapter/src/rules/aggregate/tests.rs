@@ -2,18 +2,20 @@ use std::error::Error;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Date32Type, Int64Type};
-use arrow_array::{Array, ArrayRef, Date32Array, Int64Array, RecordBatch, StringArray};
-use arrow_schema::{DataType, SchemaRef};
+use arrow_array::types::{Date32Type, Float64Type, Int64Type};
+use arrow_array::{
+    Array, ArrayRef, Date32Array, Int16Array, Int64Array, RecordBatch, StringArray, StringViewArray,
+};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::TableProvider;
 use datafusion::common::config::ConfigOptions;
+use datafusion::functions_aggregate::average::avg_udaf;
 use datafusion::functions_aggregate::count::count_udaf;
 use datafusion::functions_aggregate::min_max::{max_udaf, min_udaf};
 use datafusion::functions_aggregate::sum::sum_udaf;
 use datafusion::logical_expr::{Volatility, create_udaf};
 use datafusion::physical_expr::aggregate::{AggregateExprBuilder, AggregateFunctionExpr};
-use datafusion::physical_expr::expressions::col;
-use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, lit};
+use datafusion::physical_expr::expressions::{CastExpr, DynamicFilterPhysicalExpr, col, lit};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
@@ -28,6 +30,8 @@ use object_store::path::Path;
 use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::SortingColumn;
 use parquet::file::properties::WriterProperties;
+use vortex_array::scalar_fn::builtin::cast::Cast;
+use vortex_arrow::ArrowSessionExt;
 
 use super::AggregatePushdownRule;
 use crate::{
@@ -667,7 +671,7 @@ async fn multikey_partial_date32_distinct_two_partitions() -> TestResult<()> {
     let optimized = AggregatePushdownRule::new().optimize(partial, &ConfigOptions::default())?;
     assert!(
         optimized.is::<ScandalGroupByExec>(),
-        "expected multi-key partial DISTINCT to push down to ScandalGroupByExec, got {}",
+        "expected multi-key partial DISTINCT to push down directly to ScandalGroupByExec, got {}",
         optimized.name()
     );
     let final_gby = PhysicalGroupBy::new_single(vec![
@@ -702,6 +706,205 @@ async fn multikey_partial_date32_distinct_two_partitions() -> TestResult<()> {
             (Some(19_000), None),
             (Some(19_000), Some(1)),
             (Some(19_001), Some(2)),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn nullable_avg_uses_raw_count_and_preserves_companion_zone_stats() -> TestResult<()> {
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    // Two constant zones for `const_col` (all 0s in RG 0, all 5s in RG 1) alongside
+    // a nullable Int16 column `w` for `AVG(CAST(w AS Float64))`.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("const_col", DataType::Int64, false),
+        Field::new("w", DataType::Int16, true),
+    ]));
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(4))
+        .build();
+    let mut writer = ArrowWriter::try_new(Vec::new(), Arc::clone(&schema), Some(props))?;
+    let rg0 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![0, 0, 0, 0])) as ArrayRef,
+            Arc::new(Int16Array::from(vec![Some(10), None, Some(20), Some(30)])),
+        ],
+    )?;
+    let rg1 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![5, 5, 5, 5])) as ArrayRef,
+            Arc::new(Int16Array::from(vec![Some(40), Some(50), None, Some(60)])),
+        ],
+    )?;
+    writer.write(&rg0)?;
+    writer.flush()?;
+    writer.write(&rg1)?;
+    let path = Path::from("avg_zone.parquet");
+    let store = Arc::new(InMemory::new());
+    store.put(&path, writer.into_inner()?.into()).await?;
+    let provider = ScandalTableProvider::try_from_object_store(
+        Arc::new(scandal_parquet::ParquetFormat::new(
+            scandal_parquet::ParquetSession::new(),
+        )),
+        store,
+        vec![path],
+        ScandalTableConfig::default().with_arrow_schema(Arc::clone(&schema)),
+    )
+    .await?;
+    let input = provider.scan(&ctx.state(), None, &[], None).await?;
+    let cast_w = Arc::new(CastExpr::new(col("w", &schema)?, DataType::Float64, None));
+    let aggs: Vec<Arc<AggregateFunctionExpr>> = vec![
+        Arc::new(
+            AggregateExprBuilder::new(sum_udaf(), vec![col("const_col", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("sum_const")
+                .build()?,
+        ),
+        Arc::new(
+            AggregateExprBuilder::new(avg_udaf(), vec![cast_w])
+                .schema(Arc::clone(&schema))
+                .alias("avg_w")
+                .build()?,
+        ),
+    ];
+    let plan = aggregate(input, &schema, AggregateMode::Single, aggs)?;
+    let optimized = AggregatePushdownRule::new().optimize(plan, &ConfigOptions::default())?;
+    let scandal_agg = optimized
+        .downcast_ref::<ScandalAggExec>()
+        .ok_or("expected ScandalAggExec")?;
+
+    // Verify AVG COUNT request targets raw `w` directly (no Cast to Float64).
+    let root_dtype = crate::default_scandal_session()
+        .arrow()
+        .from_arrow_schema(schema.as_ref())?;
+    let mut avg_reqs = Vec::new();
+    scandal_agg.aggs()[1].push_agg_requests(&root_dtype, &mut avg_reqs)?;
+    assert_eq!(avg_reqs.len(), 2);
+    let count_input = avg_reqs[0].input().ok_or("expected count input")?;
+    assert!(
+        count_input.as_opt::<Cast>().is_none(),
+        "AVG COUNT should use raw column without Cast, got {count_input}"
+    );
+    assert_eq!(
+        count_input.dtype(),
+        &vortex_array::dtype::DType::Primitive(
+            vortex_array::dtype::PType::I16,
+            vortex_array::dtype::Nullability::Nullable,
+        )
+    );
+    let sum_input = avg_reqs[1].input().ok_or("expected sum input")?;
+    assert!(
+        sum_input.as_opt::<Cast>().is_some(),
+        "AVG SUM should still cast to Float64, got {sum_input}"
+    );
+
+    let rows = collect(Arc::clone(&optimized), ctx.task_ctx()).await?;
+    assert_eq!(rows[0].column(0).as_primitive::<Int64Type>().value(0), 20);
+    assert_eq!(
+        rows[0].column(1).as_primitive::<Float64Type>().value(0),
+        35.0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn grouped_partial_pushes_down_directly_and_exports_utf8view() -> TestResult<()> {
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Utf8View, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    // 10 separate row groups, each repeating the same 3 keys.
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(6))
+        .build();
+    let mut writer = ArrowWriter::try_new(Vec::new(), Arc::clone(&schema), Some(props))?;
+    for _ in 0..10 {
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringViewArray::from(vec!["a", "b", "c", "a", "b", "c"])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5, 6])),
+            ],
+        )?;
+        writer.write(&batch)?;
+        writer.flush()?;
+    }
+    let path = Path::from("grouped_morsels.parquet");
+    let store = Arc::new(InMemory::new());
+    store.put(&path, writer.into_inner()?.into()).await?;
+    let provider = ScandalTableProvider::try_from_object_store(
+        Arc::new(scandal_parquet::ParquetFormat::new(
+            scandal_parquet::ParquetSession::new(),
+        )),
+        store,
+        vec![path],
+        ScandalTableConfig::default().with_arrow_schema(Arc::clone(&schema)),
+    )
+    .await?;
+    let input = provider.scan(&ctx.state(), None, &[], None).await?;
+    let gby = PhysicalGroupBy::new_single(vec![(col("k", &schema)?, "k".to_string())]);
+    let sum_v = Arc::new(
+        AggregateExprBuilder::new(sum_udaf(), vec![col("v", &schema)?])
+            .schema(Arc::clone(&schema))
+            .alias("sum_v")
+            .build()?,
+    );
+    let partial = Arc::new(AggregateExec::try_new(
+        AggregateMode::Partial,
+        gby.clone(),
+        vec![Arc::clone(&sum_v)],
+        vec![None],
+        input,
+        Arc::clone(&schema),
+    )?);
+    let optimized = AggregatePushdownRule::new().optimize(partial, &ConfigOptions::default())?;
+    assert!(
+        optimized.is::<ScandalGroupByExec>(),
+        "expected partial GROUP BY to push down directly to ScandalGroupByExec without PartialReduce, got {}",
+        optimized.name()
+    );
+
+    // Partial output directly preserves Utf8View keys and collapses each 6-row morsel to 3 keys.
+    let partial_batches = collect(Arc::clone(&optimized), ctx.task_ctx()).await?;
+    assert!(!partial_batches.is_empty());
+    assert_eq!(
+        partial_batches[0].column(0).data_type(),
+        &DataType::Utf8View
+    );
+
+    let final_gby = PhysicalGroupBy::new_single(vec![(col("k", &schema)?, "k".to_string())]);
+    let final_agg = Arc::new(AggregateExec::try_new(
+        AggregateMode::Final,
+        final_gby,
+        vec![sum_v],
+        vec![None],
+        optimized,
+        Arc::clone(&schema),
+    )?);
+    let batches = collect(final_agg, ctx.task_ctx()).await?;
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(total_rows, 3);
+    assert_eq!(batches[0].column(0).data_type(), &DataType::Utf8View);
+    let mut pairs: Vec<(String, i64)> = batches
+        .iter()
+        .flat_map(|b| {
+            let ks = b.column(0).as_string_view();
+            let vs = b.column(1).as_primitive::<Int64Type>();
+            (0..b.num_rows())
+                .map(|i| (ks.value(i).to_string(), vs.value(i)))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    pairs.sort();
+    assert_eq!(
+        pairs,
+        vec![
+            ("a".to_string(), 50),
+            ("b".to_string(), 70),
+            ("c".to_string(), 90),
         ]
     );
     Ok(())

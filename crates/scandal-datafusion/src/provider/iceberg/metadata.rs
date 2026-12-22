@@ -245,7 +245,7 @@ impl ScandalTableProvider {
                 .schema
                 .arrow_schema()
                 .map_err(vortex_to_df_err)?;
-            let session = config.session();
+            let session = config.resolve_session();
             let evolution = resolved
                 .snapshot
                 .schema

@@ -72,7 +72,7 @@ pub use group_by_exec::ScandalGroupByExec;
 pub use probe_exec::{ScandalSortedProbeExec, ScandalSortedProbeTelemetry};
 pub use provider::{
     ScandalObjectEntry, ScandalStorage, ScandalTable, ScandalTableConfig, ScandalTableProvider,
-    default_scandal_session,
+    default_scandal_session, new_scandal_session,
 };
 #[cfg(feature = "probe")]
 pub use rules::SortedProbeJoinRule;
