@@ -1,3 +1,5 @@
+use vortex_array::dtype::DType;
+
 use super::*;
 use crate::DuckDbSession;
 use crate::deser::DataBlockPointer;

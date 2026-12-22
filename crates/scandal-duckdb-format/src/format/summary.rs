@@ -3,6 +3,7 @@
 
 use scandal::plan::MetadataRequest;
 use vortex_array::aggregate_fn::fns::count::Count;
+use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::scalar::Scalar;
 
@@ -22,7 +23,11 @@ impl DuckDbFile {
         if request.input().is_none() {
             return request.metadata_partial(None, self.live_rows, None);
         }
-        if !request.compares_extrema() && !request.is::<NullCount>() && !request.is::<Count>() {
+        if !request.compares_extrema()
+            && !request.is::<NullCount>()
+            && !request.is::<Count>()
+            && !request.is::<NanCount>()
+        {
             return None;
         }
         let col = request.physical_field(&self.table.struct_dtype)?;

@@ -156,6 +156,10 @@ impl LazyNode for DuckDbFile {
         scandal::RowDomain::Exact(self.physical_rows)
     }
 
+    fn proves_all_rows_visible(&self) -> bool {
+        !self.has_deletes()
+    }
+
     fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
         self.exact_summary_with_budget(request, usize::MAX)
     }
