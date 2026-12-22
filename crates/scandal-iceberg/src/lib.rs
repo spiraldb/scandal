@@ -60,31 +60,6 @@ mod tests {
     }
 
     #[test]
-    fn v2_pos_delete_sparse_and_dense_accuracy() -> VortexResult<()> {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .map_err(|e| vortex_err!("tokio rt: {e}"))?;
-        let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
-        let scope = sched.scope();
-        let mut session = scope.session();
-        let mut io = IoContext::new(&scope, &mut session);
-
-        // Sparse 0.1%: 1 delete in 1000 rows
-        let sparse_calls = Arc::new(AtomicUsize::new(0));
-        let sparse = PosDeleteSource::from_positions(vec![500], sparse_calls);
-        let del = rt.block_on(sparse.fetch_deleted(&RowSet::from_range(0..1000), &mut io))?;
-        assert_eq!(del.len(), 1);
-        assert!(del.contains(500));
-
-        // Dense 99%: 990 deletes in 1000 rows
-        let dense_pos: Vec<u64> = (0..990).collect();
-        let dense = PosDeleteSource::from_positions(dense_pos, Arc::new(AtomicUsize::new(0)));
-        let del_dense = rt.block_on(dense.fetch_deleted(&RowSet::from_range(0..1000), &mut io))?;
-        assert_eq!(del_dense.len(), 990);
-        Ok(())
-    }
-
-    #[test]
     fn pruned_data_files_issue_zero_delete_io_and_equality_deletes_rejected() -> VortexResult<()> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()

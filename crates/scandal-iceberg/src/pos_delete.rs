@@ -13,7 +13,8 @@ use vortex_error::VortexResult;
 
 use scandal::cache::{CanonicalFingerprint, PlanCacheIdentity};
 use scandal::io::ObjectIdentity;
-use scandal::plan::{DeleteSource, IoContext, RowSet};
+use scandal::kernel::row_set::SortedPositions;
+use scandal::plan::{DeleteSource, IoContext, PreloadedDeletes, RowSet};
 
 /// Physical storage identity of an Iceberg v2 positional-delete file or v3 Puffin Deletion Vector blob.
 ///
@@ -81,12 +82,17 @@ enum DeleteCacheOrigin {
     Unidentifiable,
 }
 
-/// Iceberg positional `DeleteSource` supporting both pre-loaded `initial_mask` (0 I/O)
+#[derive(Clone, Debug)]
+enum PositionalDeletes {
+    Mask(RowSet),
+    Positions(SortedPositions),
+}
+
+/// Iceberg positional `DeleteSource` supporting both preloaded masks (0 I/O)
 /// and deferred mask construction over resident, sorted v2 delete positions.
 #[derive(Debug)]
 pub struct PosDeleteSource {
-    initial: Option<RowSet>,
-    sorted_positions: Arc<[u64]>,
+    deletes: PositionalDeletes,
     fetch_calls: Arc<AtomicUsize>,
     cache_origin: DeleteCacheOrigin,
 }
@@ -96,8 +102,7 @@ impl PosDeleteSource {
     #[must_use]
     pub fn preloaded(mask: RowSet) -> Self {
         Self {
-            initial: Some(mask),
-            sorted_positions: Arc::default(),
+            deletes: PositionalDeletes::Mask(mask),
             fetch_calls: Arc::new(AtomicUsize::new(0)),
             cache_origin: DeleteCacheOrigin::PreloadedRowSet,
         }
@@ -107,12 +112,9 @@ impl PosDeleteSource {
     /// attached file version metadata this fails closed with `cache_digest() == None` unless
     /// [`Self::with_delete_files`] or [`Self::with_unidentifiable`] is configured.
     #[must_use]
-    pub fn from_positions(mut sorted_positions: Vec<u64>, fetch_calls: Arc<AtomicUsize>) -> Self {
-        sorted_positions.sort_unstable();
-        sorted_positions.dedup();
+    pub fn from_positions(positions: Vec<u64>, fetch_calls: Arc<AtomicUsize>) -> Self {
         Self {
-            initial: None,
-            sorted_positions: sorted_positions.into(),
+            deletes: PositionalDeletes::Positions(SortedPositions::new(positions)),
             fetch_calls,
             cache_origin: DeleteCacheOrigin::Unidentifiable,
         }
@@ -151,10 +153,10 @@ impl PosDeleteSource {
 }
 
 impl DeleteSource for PosDeleteSource {
-    fn preloaded(&self) -> scandal::plan::PreloadedDeletes<'_> {
-        match &self.initial {
-            Some(mask) => scandal::plan::PreloadedDeletes::Excluded(mask),
-            None => scandal::plan::PreloadedDeletes::Lazy,
+    fn preloaded(&self) -> PreloadedDeletes<'_> {
+        match &self.deletes {
+            PositionalDeletes::Mask(mask) => PreloadedDeletes::Excluded(mask),
+            PositionalDeletes::Positions(_) => PreloadedDeletes::Lazy,
         }
     }
 
@@ -164,20 +166,13 @@ impl DeleteSource for PosDeleteSource {
         io: &mut IoContext<'_>,
     ) -> BoxFuture<'_, VortexResult<RowSet>> {
         self.fetch_calls.fetch_add(1, Ordering::Relaxed);
-        let positions = Arc::clone(&self.sorted_positions);
+        let deletes = self.deletes.clone();
         let surviving = surviving.clone();
         Box::pin(io.compute(move |_| {
-            let mut deleted = Vec::new();
-            for r in surviving.to_runs_vec() {
-                let start_idx = positions.partition_point(|&p| p < r.start);
-                for &pos in &positions[start_idx..] {
-                    if pos >= r.end {
-                        break;
-                    }
-                    deleted.push(pos);
-                }
-            }
-            RowSet::from_indices(deleted)
+            Ok(match deletes {
+                PositionalDeletes::Mask(mask) => surviving.intersect(&mask),
+                PositionalDeletes::Positions(positions) => positions.intersect(&surviving),
+            })
         }))
     }
 
@@ -185,7 +180,9 @@ impl DeleteSource for PosDeleteSource {
         match &self.cache_origin {
             DeleteCacheOrigin::Unidentifiable => None,
             DeleteCacheOrigin::PreloadedRowSet => {
-                let mask = self.initial.as_ref()?;
+                let PositionalDeletes::Mask(mask) = &self.deletes else {
+                    return None;
+                };
                 Some(CanonicalFingerprint::delete_rowset_digest(mask, false))
             }
             DeleteCacheOrigin::Files(files) => {
@@ -200,7 +197,7 @@ impl DeleteSource for PosDeleteSource {
                 for f in iter {
                     acc = acc.with_delete_digest(f.digest()?);
                 }
-                if let Some(mask) = &self.initial {
+                if let PositionalDeletes::Mask(mask) = &self.deletes {
                     acc = acc.with_delete_digest(CanonicalFingerprint::delete_rowset_digest(
                         mask, false,
                     ));

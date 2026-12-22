@@ -11,11 +11,13 @@ use vortex_error::{VortexResult, vortex_bail};
 use vortex_mask::{AllOr, Mask};
 
 mod bitmap;
+mod positions;
 mod projection;
 mod rank;
 mod segments;
 mod shift;
 
+pub use positions::SortedPositions;
 pub(crate) use segments::SelectedSegments;
 
 /// Adaptive subset of ordinal row space `[0..N)`.

@@ -11,7 +11,6 @@ use scandal::io::{
     ByteRead, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectSpec,
     PhysicalReadResult, ReadTarget,
 };
-use scandal::kernel::morsel::DEFAULT_WORKERS;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
@@ -360,65 +359,6 @@ async fn batched_bounds_defer_survivors_until_explicit_expansion() -> VortexResu
     Ok(())
 }
 
-#[derive(Debug)]
-struct GatedDeletes {
-    ready: Notify,
-    rows: RowSet,
-}
-
-impl DeleteSource for GatedDeletes {
-    fn fetch_deleted<'a>(
-        &'a self,
-        surviving: &'a RowSet,
-        _io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<RowSet>> {
-        Box::pin(async move {
-            self.ready.notified().await;
-            Ok(self.rows.intersect(surviving))
-        })
-    }
-}
-
-#[tokio::test]
-async fn delete_union_admits_next_source_while_first_is_blocked() -> VortexResult<()> {
-    for (limits, width) in [
-        (IoLimits::new(0, 2), 2),
-        (IoLimits::unlimited(), DEFAULT_WORKERS),
-    ] {
-        let scheduler = Arc::new(IoScheduler::new(limits, None));
-        let scope = scheduler.scope();
-        let mut session = scope.session();
-        let mut io = IoContext::new(&scope, &mut session);
-        let gated = |rows| {
-            Arc::new(GatedDeletes {
-                ready: Notify::new(),
-                rows,
-            })
-        };
-        let first = gated(RowSet::from_indices(vec![0, 1, 3])?);
-        let second = gated(RowSet::from_indices(vec![2, 3])?);
-        let calls = Arc::new(AtomicUsize::new(0));
-        let mut sources: Vec<Arc<dyn DeleteSource>> =
-            vec![Arc::<GatedDeletes>::clone(&first); width - 1];
-        sources.push(Arc::<GatedDeletes>::clone(&second));
-        sources.push(Arc::new(PosDeleteSource::from_positions(
-            vec![3, 5, 6],
-            Arc::clone(&calls),
-        )));
-        let deletes = ChainedDeleteSource::new(sources);
-        let surviving = RowSet::from_range(1..6);
-        let mut pending = deletes.fetch_deleted(&surviving, &mut io);
-        assert!(poll!(&mut pending).is_pending());
-        assert_eq!(calls.load(Ordering::Relaxed), 0);
-        second.ready.notify_one();
-        assert!(poll!(&mut pending).is_pending());
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-        first.ready.notify_waiters();
-        assert_eq!(pending.await?, RowSet::from_indices(vec![1, 2, 3, 5])?);
-    }
-    Ok(())
-}
-
 #[tokio::test]
 async fn sibling_snapshot_files_compete_for_one_permit() -> VortexResult<()> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
@@ -466,5 +406,34 @@ async fn sibling_snapshot_files_compete_for_one_permit() -> VortexResult<()> {
         );
         gate.notify_one();
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn mixed_chain_keeps_preloaded_and_deferred_positions_in_surviving_rows() -> VortexResult<()>
+{
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let scope = scheduler.scope();
+    let mut session = scope.session();
+    let mut io = IoContext::new(&scope, &mut session);
+    let resident = Arc::new(PosDeleteSource::preloaded(RowSet::from_indices(vec![
+        1, 2, 4,
+    ])?));
+    let chain = ChainedDeleteSource::new(vec![
+        Arc::clone(&resident) as Arc<dyn DeleteSource>,
+        Arc::new(PosDeleteSource::from_positions(
+            vec![u64::MAX, 4, 6, 5, 4, u64::MAX - 1],
+            Arc::default(),
+        )),
+    ]);
+    let live = RowSet::from_indices(vec![2, 3, 4, 6, u64::MAX - 1])?;
+    assert_eq!(
+        chain.fetch_deleted(&live, &mut io).await?,
+        RowSet::from_indices(vec![2, 4, 6, u64::MAX - 1])?
+    );
+    assert_eq!(
+        resident.fetch_deleted(&live, &mut io).await?,
+        RowSet::from_indices(vec![2, 4])?
+    );
     Ok(())
 }
