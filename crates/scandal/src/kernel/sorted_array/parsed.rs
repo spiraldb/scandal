@@ -75,9 +75,19 @@ impl<'a> ParsedProbeKeys<'a> {
         index: impl Fn(usize) -> usize,
         order: SortOrder,
     ) -> VortexResult<Vec<Range<u64>>> {
+        self.probe_range(array, 0..len, index, order)
+    }
+
+    pub(super) fn probe_range(
+        &self,
+        array: &ArrayRef,
+        rows: Range<usize>,
+        index: impl Fn(usize) -> usize,
+        order: SortOrder,
+    ) -> VortexResult<Vec<Range<u64>>> {
         if let (Self::Bytes(keys), Some(views)) = (self, array.as_opt::<VarBinView>()) {
             return Ok(CompressedProbe::gallop_ord(
-                0..len,
+                rows,
                 |i| view_bytes(&views, index(i)),
                 keys,
                 order,
@@ -92,7 +102,7 @@ impl<'a> ParsedProbeKeys<'a> {
         macro_rules! probe {
             ($ty:ty, $keys:expr, $kernel:ident) => {{
                 let values = prim.as_slice::<$ty>();
-                CompressedProbe::$kernel(0..len, |i| values[index(i)].into(), $keys, order)
+                CompressedProbe::$kernel(rows, |i| values[index(i)].into(), $keys, order)
             }};
         }
         Ok(match (prim.ptype(), self) {

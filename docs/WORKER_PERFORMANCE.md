@@ -66,3 +66,9 @@ Compared the refactor with `1921fa9c` on a shared Linux x86-64 host using the op
 The first run used ABBA BAAB on CPUs 8–15. The control also slowed, so the repeat ran both executables together on CPUs 0–7 and 8–15, swapping placement in ABBA order. Both used 48 samples per configuration per build. The prefix opened exactly three children throughout. The timing differences varied with placement and load. Small regressions remain possible.
 
 On CPU 12, alternating the ignored `merge_scaling` and `probe_zone_scaling` tests for eight invocations per build gave −3.6% and −1.1% respectively. Merge task, page, window and row counts matched. Probe metadata slots, decoded rows, tasks and zone counts matched. Parquet's `sparse_membership_scaling` initially measured +5.7%. A longer repeat with 80 invocations per build and five measured rounds per invocation gave +1.0% with identical page, read and byte counts. All 21 reported GET and byte comparisons in `parquet_sorted_probe_e2e` matched across builds.
+
+## Vortex indexed probes
+
+Compared with `11b2d88d` (the same tree as `ff56e420`) on CPU 12 using the same build and aggregation method. Ten ABBA BAAB sequences gave 40 invocations per build. The serialized Vortex `runend_probe_scaling` test used 1,024 lookups per configuration. Median time per lookup fell in all 16 configurations, with a geometric mean change of −6.6%. These cover whole and sliced leaves, nullable and non-nullable runs, and run lengths from 1 to 16,384 rows. Each lookup checked the exact matching range. All seven reported comparisons in `sorted_probe_e2e` matched on rows, zones, GETs and bytes.
+
+The separate `probe_zone_scaling` random probe control measured +0.8% overall. The two cold 512-chunk cases measured +3.5% and +3.3%. Metadata slots, decoded rows, tasks and zone counts matched throughout. This control does not use the Vortex sorted leaf. The timings cannot rule out small regressions.

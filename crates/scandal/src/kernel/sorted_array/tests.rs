@@ -5,9 +5,11 @@ use std::fmt::Debug;
 
 use vortex_array::arrays::{PrimitiveArray, VarBinViewArray};
 use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_array::scalar::Scalar;
 use vortex_array::{Canonical, IntoArray, VortexSessionExecute};
 use vortex_buffer::BitBuffer;
 use vortex_error::VortexResult;
+use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::kernel::{
@@ -45,6 +47,20 @@ fn check_membership<T: Copy + Debug + PartialEq>(
                     row_count: rows.len(),
                     null_count,
                 };
+                let dict = canonical(&rows.iter().rev().copied().collect::<Vec<_>>());
+                let codes = PrimitiveArray::from_iter(rows.iter().enumerate().map(|(i, value)| {
+                    if value.is_none() {
+                        u64::MAX
+                    } else {
+                        (rows.len() - 1 - i) as u64
+                    }
+                }));
+                let n = rows.len() as u64;
+                let ends = PrimitiveArray::from_iter(
+                    (1..=n).map(|i| 7 + i * (i + 1) / 2 + u64::from(i == n)),
+                );
+                let window = 7..7 + n * (n + 1) / 2;
+                let valid_runs = Mask::from_iter(rows.iter().map(Option::is_some));
                 for &keys in key_sets {
                     let mut keys = keys.to_vec();
                     if direction == SortDirection::Descending {
@@ -67,6 +83,34 @@ fn check_membership<T: Copy + Debug + PartialEq>(
                         .map(|(idx, _)| idx as u64)
                         .collect();
                     assert_eq!(actual, expected, "{order:?} {span:?} keys={keys:?}");
+                    let dict_matches = CompressedProbe::probe_dict_array(
+                        &codes,
+                        span,
+                        dict.clone(),
+                        &slice,
+                        order,
+                    )?;
+                    assert_eq!(dict_matches.to_runs_vec(), matches.to_runs_vec());
+                    let run_matches = CompressedProbe::probe_run_array(
+                        &ends,
+                        window.clone(),
+                        array.clone(),
+                        Some(&valid_runs),
+                        &slice,
+                        order,
+                    )?;
+                    let expanded: Vec<_> = expected
+                        .into_iter()
+                        .flat_map(|i| i * (i + 1) / 2..(i + 1) * (i + 2) / 2)
+                        .collect();
+                    assert_eq!(
+                        run_matches
+                            .to_runs_vec()
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>(),
+                        expanded
+                    );
                 }
             }
         }
@@ -213,9 +257,13 @@ fn malformed_key_batches_fail_before_probing() {
     let float = DType::Primitive(PType::F64, Nullability::NonNullable);
     let bytes = DType::Binary(Nullability::NonNullable);
     for dtype in [&int, &float, &bytes] {
-        assert!(ParsedProbeKeys::parse(dtype, &KeySlice { data: &[], len: 0 }).is_ok());
+        let empty = KeySlice { data: &[], len: 0 };
+        assert!(ParsedProbeKeys::parse(dtype, &empty).is_ok());
+        assert!(empty.validate_exact(dtype).is_ok());
         for len in [0, usize::MAX] {
-            assert!(ParsedProbeKeys::parse(dtype, &KeySlice { data: &[1], len }).is_err());
+            let keys = KeySlice { data: &[1], len };
+            assert!(ParsedProbeKeys::parse(dtype, &keys).is_err());
+            assert!(keys.validate_exact(dtype).is_err());
         }
     }
     for (dtype, len, data) in [
@@ -223,10 +271,75 @@ fn malformed_key_batches_fail_before_probing() {
         (&int, 2, &[0; 9]),
         (&float, 1, &[0; 2]),
         (&bytes, 1, &[0; 3]),
+        (&bytes, 2, &[0; 4]),
         (&bytes, 1, &[2, 0, 0, 0, b'a']),
         (&bytes, 1, &[0, 0, 0, 0, b'a']),
         (&bytes, 1, &[255; 4]),
     ] {
-        assert!(ParsedProbeKeys::parse(dtype, &KeySlice { data, len }).is_err());
+        let keys = KeySlice { data, len };
+        assert!(ParsedProbeKeys::parse(dtype, &keys).is_err());
+        assert!(keys.validate_exact(dtype).is_err());
+    }
+}
+
+#[test]
+fn integer_endpoints_validate_width_before_reading_and_include_equal_bounds() -> VortexResult<()> {
+    let dtype = DType::Primitive(PType::U64, Nullability::NonNullable);
+    let order = SortOrder {
+        direction: SortDirection::Descending,
+        ..SortOrder::ascending_sql()
+    };
+    let malformed = KeySlice {
+        data: &[0; 8],
+        len: 2,
+    };
+    assert!(
+        malformed
+            .disjoint_from_integer_endpoints(&dtype, order, || unreachable!())
+            .is_err()
+    );
+    for (targets, disjoint) in [
+        ([u64::MAX, 100], true),
+        ([100, 99], false),
+        ([10, 0], false),
+        ([9, 0], true),
+    ] {
+        let data: Vec<_> = targets.into_iter().flat_map(u64::to_le_bytes).collect();
+        let keys = KeySlice {
+            data: &data,
+            len: 2,
+        };
+        assert_eq!(
+            keys.disjoint_from_integer_endpoints(&dtype, order, || {
+                Ok((Scalar::from(99_u64), Scalar::from(10_u64)))
+            })?,
+            disjoint
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn indexed_probes_reject_invalid_pivots_and_widened_keys() {
+    let values = || Canonical::Primitive(PrimitiveArray::from_iter([1_i32]));
+    let order = SortOrder::ascending_sql();
+    let span = SortedNullSpan::non_null(1);
+    let keys = KeySlice {
+        data: &1_i32.to_le_bytes(),
+        len: 1,
+    };
+    let wide = KeySlice {
+        data: &1_i64.to_le_bytes(),
+        len: 1,
+    };
+    for (code, batch) in [(0, &wide), (-1_i64, &keys), (1, &keys)] {
+        let codes = PrimitiveArray::from_iter([code]);
+        assert!(CompressedProbe::probe_dict_array(&codes, span, values(), batch, order).is_err());
+    }
+    for (ends, batch) in [(vec![1_u8], &wide), (vec![0], &keys), (vec![], &keys)] {
+        let ends = PrimitiveArray::from_iter(ends);
+        assert!(
+            CompressedProbe::probe_run_array(&ends, 0..1, values(), None, batch, order).is_err()
+        );
     }
 }

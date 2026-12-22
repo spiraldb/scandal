@@ -2,6 +2,7 @@
 //! shortcuts. Column casts and dictionaries share this path with plain leaves.
 
 mod gallop;
+mod indexed;
 mod parsed;
 mod segment;
 pub use parsed::ParsedProbeKeys;
@@ -156,23 +157,50 @@ impl<'a> KeySlice<'a> {
         &self,
         parse: impl Fn([u8; WIDTH]) -> T,
     ) -> VortexResult<Vec<T>> {
-        if WIDTH == 0 || self.len.checked_mul(WIDTH) != Some(self.data.len()) {
+        Ok(self.fixed_chunks()?.iter().copied().map(parse).collect())
+    }
+
+    fn fixed_chunks<const WIDTH: usize>(&self) -> VortexResult<&[[u8; WIDTH]]> {
+        self.validate_width(WIDTH)?;
+        Ok(self.data.as_chunks::<WIDTH>().0)
+    }
+
+    fn validate_width(&self, width: usize) -> VortexResult<()> {
+        if width == 0 || self.len.checked_mul(width) != Some(self.data.len()) {
             vortex_bail!(
-                "KeySlice byte length {} does not match {} keys * {WIDTH}B",
+                "KeySlice byte length {} does not match {} keys * {width}B",
                 self.data.len(),
                 self.len
             );
         }
-        let (keys, _) = self.data.as_chunks::<WIDTH>();
-        Ok(keys.iter().copied().map(parse).collect())
+        Ok(())
+    }
+
+    /// Validate a canonical key batch without allocating or reading a value.
+    /// Empty and all-null blocks can use this before returning no matches.
+    pub fn validate_exact(&self, dtype: &DType) -> VortexResult<()> {
+        match dtype {
+            DType::Extension(ext) if is_temporal(dtype) => self.validate_exact(ext.storage_dtype()),
+            DType::Primitive(p, _) => self.validate_width(p.byte_width()),
+            DType::Utf8(_) | DType::Binary(_) => self.visit_bytes(None),
+            _ => Ok(()),
+        }
     }
 
     /// Borrow length-prefixed byte keys without copying payloads.
     pub fn decode_bytes(&self) -> VortexResult<Vec<&'a [u8]>> {
+        let mut out = Vec::new();
+        self.visit_bytes(Some(&mut out))?;
+        Ok(out)
+    }
+
+    fn visit_bytes(&self, mut out: Option<&mut Vec<&'a [u8]>>) -> VortexResult<()> {
         if self.len > self.data.len() / 4 {
             vortex_bail!("missing length prefixes for {} probe keys", self.len);
         }
-        let mut out = Vec::with_capacity(self.len);
+        if let Some(keys) = &mut out {
+            keys.reserve_exact(self.len);
+        }
         let mut pos = 0usize;
         let data = self.data;
         for _ in 0..self.len {
@@ -185,13 +213,15 @@ impl<'a> KeySlice<'a> {
             let Some(slice) = data[pos..].get(..slen) else {
                 vortex_bail!("truncated KeySlice payload of {slen}B at byte {pos}");
             };
-            out.push(slice);
+            if let Some(keys) = &mut out {
+                keys.push(slice);
+            }
             pos += slen;
         }
         if pos != data.len() {
             vortex_bail!("trailing bytes after length-prefixed keys");
         }
-        Ok(out)
+        Ok(())
     }
 }
 
