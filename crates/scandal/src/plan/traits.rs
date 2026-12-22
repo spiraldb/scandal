@@ -34,6 +34,7 @@ pub use vortex_array::aggregate_fn::{
     AggregateFnRef, AggregateFnSatisfaction, AggregateFnVTable, AggregateFnVTableExt,
     DynAccumulator, EmptyOptions as AggregateEmptyOptions, NumericalAggregateOpts,
 };
+use vortex_array::arrays::{BoolArray, bool::BoolArrayExt};
 use vortex_array::dtype::DType;
 pub use vortex_array::dtype::{Field, FieldMask, FieldName, FieldPath, FieldPathSet};
 pub use vortex_array::expr::BoundExpression;
@@ -699,6 +700,13 @@ pub trait AsyncLeafNode: Send + Sync + fmt::Debug + 'static {
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>>;
 
+    /// Allow Scandal to evaluate predicates on fully decoded values from
+    /// [`Self::execute`] before reading siblings. Split windows inherit this
+    /// capability and intersect matches with their own local selection.
+    fn supports_decoded_filter(&self) -> bool {
+        false
+    }
+
     /// Optional early payload filtering hook.
     ///
     /// When a filter conjunct references only this `AsyncLeafNode`, returning `Some(future)` allows
@@ -709,11 +717,26 @@ pub trait AsyncLeafNode: Send + Sync + fmt::Debug + 'static {
     /// Returning `None` (the default) falls back to residual filtering during the project phase.
     fn eval_filter<'a>(
         &'a self,
-        _rows: &'a RowSet,
-        _predicate: &'a BoundExpression,
-        _io: &'a mut IoContext<'_>,
+        rows: &'a RowSet,
+        predicate: &'a BoundExpression,
+        io: &'a mut IoContext<'_>,
     ) -> Option<BoxFuture<'a, VortexResult<RowSet>>> {
-        None
+        if !self.supports_decoded_filter() {
+            return None;
+        }
+        Some(Box::pin(async move {
+            let values = self.execute(rows, &[FieldMask::All], io).await?;
+            let predicate = predicate.clone();
+            let rows = rows.clone();
+            io.compute(move |ctx| {
+                let mask = values
+                    .apply_bound(&predicate)?
+                    .execute::<BoolArray>(ctx)?
+                    .to_mask_fill_null_false(ctx)?;
+                rows.try_intersect_by_rank(&mask)
+            })
+            .await
+        }))
     }
 }
 

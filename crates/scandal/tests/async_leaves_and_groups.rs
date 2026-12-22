@@ -17,6 +17,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use vortex_array::arrays::bool::BoolArrayExt;
@@ -55,7 +56,7 @@ fn drive_scan_sync(
 ) -> VortexResult<(Vec<ArrayRef>, usize, Vec<usize>)> {
     let mut worker = scan.worker();
     let mut batches = Vec::new();
-    let mut rtt_waves = 0usize;
+    let mut bytes_read = 0usize;
     let mut reads_per_wave = Vec::new();
     let mut reqs = Vec::new();
     loop {
@@ -73,7 +74,6 @@ fn drive_scan_sync(
                     !reqs.is_empty(),
                     "worker returned Blocked with no queued reads"
                 );
-                rtt_waves += 1;
                 reads_per_wave.push(reqs.len());
                 for pr in reqs.drain(..) {
                     let slice = match pr.read {
@@ -91,6 +91,7 @@ fn drive_scan_sync(
                             &backing_bytes[backing_bytes.len() - n..]
                         }
                     };
+                    bytes_read += slice.len();
                     let buf = ByteBuffer::copy_from(slice);
                     scheduler.complete(
                         pr.id,
@@ -101,7 +102,7 @@ fn drive_scan_sync(
             ScanWorkerProgress::Done => break,
         }
     }
-    Ok((batches, rtt_waves, reads_per_wave))
+    Ok((batches, bytes_read, reads_per_wave))
 }
 
 #[derive(Debug)]
@@ -370,6 +371,7 @@ fn root_dictionary_filter_waits_for_suspended_codes_or_values() -> VortexResult<
 
 #[derive(Debug)]
 struct FetchingAsyncLeaf {
+    decoded_filter: bool,
     row_count: u64,
     dtype: DType,
     object: ObjectId,
@@ -378,6 +380,10 @@ struct FetchingAsyncLeaf {
 }
 
 impl AsyncLeafNode for FetchingAsyncLeaf {
+    fn supports_decoded_filter(&self) -> bool {
+        self.decoded_filter
+    }
+
     fn row_count(&self) -> u64 {
         self.row_count
     }
@@ -414,6 +420,94 @@ impl AsyncLeafNode for FetchingAsyncLeaf {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct WindowWork {
+    reads: usize,
+    bytes: usize,
+    rows: usize,
+}
+
+fn rejected_async_window(decoded_filter: bool) -> VortexResult<(WindowWork, Duration)> {
+    let sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
+    let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let column = |name, fill_value| {
+        Arc::new(Plan::AsyncLeaf(Arc::new(FetchingAsyncLeaf {
+            decoded_filter,
+            row_count: 8,
+            dtype: dtype.clone(),
+            object: sched.register(ObjectSpec::object_storage(name, Some(8))),
+            byte_range: 0..8,
+            fill_value,
+        })))
+    };
+    let schema = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["a", "b"]),
+            vec![dtype.clone(), dtype.clone()],
+        ),
+        Nullability::NonNullable,
+    );
+    let plan = Arc::new(Plan::Struct {
+        row_count: 8,
+        fields: Arc::new(SimpleFieldSource {
+            dtype: schema.clone(),
+            cols: vec![column("test://key", 1), column("test://payload", 2)],
+        }),
+    });
+    let request = ScanRequest::project_columns(
+        &schema,
+        Some(gt(col("a"), lit(1i32)).bind(&schema)?),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
+    )?;
+    let window = WindowedPlan::slice(&plan, 2..7)?;
+    let start = Instant::now();
+    let scan =
+        Scan::open_with_scheduler(window, request, Arc::clone(&sched), ScanOrder::RowOrdered)?;
+    let (batches, bytes, reads) = drive_scan_sync(&scan, &sched, &[0; 8])?;
+    let elapsed = start.elapsed();
+    let work = WindowWork {
+        reads: reads.into_iter().sum(),
+        bytes,
+        rows: batches.iter().map(ArrayRef::len).sum(),
+    };
+    Ok((work, elapsed))
+}
+
+#[test]
+fn rejected_async_window_reads_only_the_filter_column() -> VortexResult<()> {
+    let (work, _) = rejected_async_window(true)?;
+    assert_eq!(work.rows, 0);
+    assert_eq!(work.reads, 1, "only the key object should be read");
+    assert_eq!(work.bytes, 8);
+    Ok(())
+}
+
+#[test]
+#[ignore = "paired in-memory scan benchmark"]
+fn benchmark_rejected_async_window() -> VortexResult<()> {
+    // Warm both paths, then alternate their order to balance timing effects.
+    let work = [
+        rejected_async_window(false)?.0,
+        rejected_async_window(true)?.0,
+    ];
+    let mut times = [Vec::new(), Vec::new()];
+    for i in 0..101 {
+        for mode in [i % 2, 1 - i % 2] {
+            let (actual, elapsed) = rejected_async_window(mode == 1)?;
+            assert_eq!(actual, work[mode]);
+            times[mode].push(elapsed);
+        }
+    }
+    for (mode, name) in ["residual", "early"].into_iter().enumerate() {
+        times[mode].sort_unstable();
+        let median = times[mode][times[mode].len() / 2];
+        let WindowWork { reads, bytes, rows } = &work[mode];
+        assert_eq!(*rows, 0);
+        eprintln!("{name} reads={reads} bytes={bytes} rows={rows} median={median:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn morsel_overlaps_io_across_async_leaves() -> VortexResult<()> {
     let i32_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
@@ -433,6 +527,7 @@ fn morsel_overlaps_io_across_async_leaves() -> VortexResult<()> {
 
     // Three independent async leaves on distinct objects so they don't coalesce into 1 GET.
     let n0 = Arc::new(Plan::AsyncLeaf(Arc::new(FetchingAsyncLeaf {
+        decoded_filter: false,
         row_count: 8,
         dtype: i32_dt.clone(),
         object: obj0,
@@ -440,6 +535,7 @@ fn morsel_overlaps_io_across_async_leaves() -> VortexResult<()> {
         fill_value: 1,
     })));
     let n1 = Arc::new(Plan::AsyncLeaf(Arc::new(FetchingAsyncLeaf {
+        decoded_filter: false,
         row_count: 8,
         dtype: i32_dt.clone(),
         object: obj1,
@@ -447,6 +543,7 @@ fn morsel_overlaps_io_across_async_leaves() -> VortexResult<()> {
         fill_value: 2,
     })));
     let n2 = Arc::new(Plan::AsyncLeaf(Arc::new(FetchingAsyncLeaf {
+        decoded_filter: false,
         row_count: 8,
         dtype: i32_dt.clone(),
         object: obj2,
@@ -472,7 +569,8 @@ fn morsel_overlaps_io_across_async_leaves() -> VortexResult<()> {
     let request = ScanRequest::project_columns(&struct_dt, None, ColumnSelection::all())?;
     let scan = Scan::open_with_scheduler(plan, request, Arc::clone(&sched), ScanOrder::RowOrdered)?;
     let backing = vec![0u8; 4096];
-    let (batches, rtt_waves, reads_per_wave) = drive_scan_sync(&scan, &sched, &backing)?;
+    let (batches, _, reads_per_wave) = drive_scan_sync(&scan, &sched, &backing)?;
+    let rtt_waves = reads_per_wave.len();
 
     assert_eq!(
         rtt_waves, 1,

@@ -22,20 +22,15 @@ use scandal::{
     format::{ExpansionRequest, FileFormat, FooterLayout},
     io::{ObjectId, ObjectSpec},
     plan::{
-        AggRequest, ArrayExprExt, AsyncLeafNode, BoundExpression, FieldMask, FieldMaskExt,
-        FieldSource, IoContext, LazyNode, Plan, RowSet,
+        AggRequest, AsyncLeafNode, FieldMask, FieldMaskExt, FieldSource, IoContext, LazyNode, Plan,
+        RowSet,
     },
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, OnceLock},
 };
-use vortex_array::{
-    ArrayRef, Canonical, IntoArray,
-    arrays::{BoolArray, bool::BoolArrayExt},
-    dtype::DType,
-    scalar::Scalar,
-};
+use vortex_array::{ArrayRef, Canonical, IntoArray, dtype::DType, scalar::Scalar};
 use vortex_error::{VortexError, VortexResult, vortex_ensure, vortex_err};
 
 pub use bridge::schema_dtype;
@@ -375,25 +370,8 @@ impl AsyncLeafNode for Column {
         })
     }
 
-    fn eval_filter<'a>(
-        &'a self,
-        rows: &'a RowSet,
-        predicate: &'a BoundExpression,
-        io: &'a mut IoContext<'_>,
-    ) -> Option<BoxFuture<'a, VortexResult<RowSet>>> {
-        Some(Box::pin(async move {
-            let values = self.execute(rows, &[FieldMask::All], io).await?;
-            let predicate = predicate.clone();
-            let rows = rows.clone();
-            io.compute(move |ctx| {
-                let mask = values
-                    .apply_bound(&predicate)?
-                    .execute::<BoolArray>(ctx)?
-                    .to_mask_fill_null_false(ctx)?;
-                rows.try_intersect_by_rank(&mask)
-            })
-            .await
-        }))
+    fn supports_decoded_filter(&self) -> bool {
+        true
     }
 }
 

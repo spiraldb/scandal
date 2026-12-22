@@ -5,6 +5,9 @@ use std::ops::Range;
 use super::DEFAULT_WORKERS;
 use crate::kernel::ZoneGallop;
 
+#[cfg(test)]
+mod tests;
+
 const BYTE_BUDGET: u64 = 8 * 1024 * 1024;
 
 /// Allowed subdivision of a group after required key zones have been resolved.

@@ -72,3 +72,22 @@ On CPU 12, alternating the ignored `merge_scaling` and `probe_zone_scaling` test
 Compared with `11b2d88d` (the same tree as `ff56e420`) on CPU 12 using the same build and aggregation method. Ten ABBA BAAB sequences gave 40 invocations per build. The serialized Vortex `runend_probe_scaling` test used 1,024 lookups per configuration. Median time per lookup fell in all 16 configurations, with a geometric mean change of −6.6%. These cover whole and sliced leaves, nullable and non-nullable runs, and run lengths from 1 to 16,384 rows. Each lookup checked the exact matching range. All seven reported comparisons in `sorted_probe_e2e` matched on rows, zones, GETs and bytes.
 
 The separate `probe_zone_scaling` random probe control measured +0.8% overall. The two cold 512-chunk cases measured +3.5% and +3.3%. Metadata slots, decoded rows, tasks and zone counts matched throughout. This control does not use the Vortex sorted leaf. The timings cannot rule out small regressions.
+
+## Moving format decisions into Scandal
+
+Compared optimized builds against `b4062bbb` on the same shared Linux host. Each pair used the same CPU with builds alternating in ABBA BAAB order. The table reports the median of each executable's reported times. Negative changes mean less elapsed time.
+
+| Workload | Baseline | Candidate | Change | Physical work |
+| --- | ---: | ---: | ---: | --- |
+| Vortex nested split planning | 2.26 µs | 2.12 µs | −6.4% | 8 windows in both |
+| Vortex wide split planning | 25.31 µs | 24.10 µs | −4.8% | 64 windows in both |
+| Sparse positional deletes, 1,024 fetches | 49.62 ms | 45.65 ms | −8.0% | 500 matches among 1,000 survivors per fetch |
+| Dense positional deletes, 32 fetches | 61.12 ms | 32.36 ms | −47.1% | 500,000 matches among 1,000,000 survivors per fetch |
+| DuckDB demand scan, unknown length | 3.35 ms | 3.39 ms | +1.1% | 30 GETs, 1,454,080 bytes in both |
+| DuckDB demand scan, known length | 3.38 ms | 3.33 ms | −1.5% | 30 GETs, 1,454,080 bytes in both |
+
+On CPU 12, `measure_cold_split_windows` ran 40 times per build with 501 fresh split plans per fixture. Constructing empty child results for flat chunks initially cost 34% on the wide layout. The final version walks consecutive chunk lengths directly. The positional delete comparison used 20 invocations per build with 500,000 sorted positions through the Iceberg adapter. The core `position_mask_work` test retains the same selections for timing just the intersection. Independent searches avoided a slowdown from carrying the previous search position across sparse lookups.
+
+On CPU 9, `paired_wide_scan` ran 12 times per build with 41 samples per input. The eager control changed by +0.8% and −1.8% respectively. These small differences do not establish a speedup.
+
+The in-memory `benchmark_rejected_async_window` compared early and residual filtering within the same executable. Across 24 invocations of 101 alternating pairs, early filtering reduced the median from 134 µs to 98 µs and skipped the payload read. Both returned zero rows. The fixture reads 8 bytes per column and measures worker overhead, so the timings do not predict storage latency.

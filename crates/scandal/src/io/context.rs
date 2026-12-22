@@ -6,6 +6,7 @@ use crate::io::{
 };
 use crate::kernel::morsel::DEFAULT_WORKERS;
 use crate::plan::ReadBuffers;
+use futures::{StreamExt, TryStreamExt, stream};
 pub use opening::{BlockLookahead, OpeningBlocks};
 use std::sync::Arc;
 use vortex_buffer::ByteBuffer;
@@ -166,6 +167,24 @@ impl<'a> IoContext<'a> {
             .clamp(1, DEFAULT_WORKERS)
     }
 
+    /// Poll independent operations in isolated child scopes. Construct each
+    /// child only when admitted and drop outstanding siblings on error.
+    pub async fn try_for_each_child<T, F>(
+        &self,
+        request: &ExpansionRequest,
+        items: impl IntoIterator<Item = T>,
+        mut operation: impl FnMut(T, IoScope) -> F,
+    ) -> VortexResult<()>
+    where
+        F: Future<Output = VortexResult<()>>,
+    {
+        stream::iter(items)
+            .map(|item| operation(item, self.child_scope()))
+            .buffer_unordered(self.admission_width(Some(request)))
+            .try_collect()
+            .await
+    }
+
     /// Register a physical object for this execution before requesting its bytes.
     /// Without a host binding, register directly on the scheduler.
     pub fn bind_object(&self, object: &ObjectSpec) -> VortexResult<ObjectId> {
@@ -299,5 +318,52 @@ impl<'a> IoContext<'a> {
             }
         }
         Ok(ReadBuffers::from_placed_entries(entries))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use futures::FutureExt;
+    use vortex_error::vortex_err;
+
+    use super::IoContext;
+    use crate::compile::EvidenceEvaluator;
+    use crate::format::ScanHints;
+    use crate::io::{IoLimits, IoScheduler};
+    use crate::operator::scan::ScanRequest;
+    use crate::plan::{AggRequest, Emit};
+
+    #[test]
+    fn failed_child_cancels_pending_sibling_before_admitting_more() {
+        let request = ScanRequest::new(None, Emit::scalar_aggregate(vec![AggRequest::row_count()]))
+            .with_hints(ScanHints {
+                expected_workers: 2,
+                ..ScanHints::default()
+            })
+            .for_expansion(EvidenceEvaluator::default_session());
+        let scope = Arc::new(IoScheduler::new(IoLimits::unlimited(), None)).scope();
+        let mut session = scope.session();
+        let io = IoContext::new(&scope, &mut session);
+        let mut admitted = Vec::new();
+        let live = Arc::new(());
+        let result = io
+            .try_for_each_child(&request, 0..5, |id, child| {
+                admitted.push(id);
+                let guard = Arc::clone(&live);
+                async move {
+                    let _resources = (child, guard);
+                    if id == 0 {
+                        std::future::pending::<()>().await;
+                    }
+                    Err(vortex_err!("failed child"))
+                }
+            })
+            .now_or_never()
+            .expect("second child should fail immediately");
+        assert!(result.is_err());
+        assert_eq!(admitted, [0, 1]);
+        assert_eq!(Arc::strong_count(&live), 1);
     }
 }

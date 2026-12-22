@@ -76,17 +76,6 @@ impl VortexPlanBuilder {
         root: &LayoutRef,
         cols: Option<&ColumnSelection>,
     ) -> VortexResult<Option<Vec<Range<u64>>>> {
-        Self::natural_chunk_windows_for_cols_with_workers(root, cols, DEFAULT_WORKERS)
-    }
-
-    /// Like [`Self::natural_chunk_windows_for_cols`], scaling the minimum window count
-    /// threshold by `expected_workers`.
-    #[cfg(test)]
-    pub fn natural_chunk_windows_for_cols_with_workers(
-        root: &LayoutRef,
-        cols: Option<&ColumnSelection>,
-        expected_workers: usize,
-    ) -> VortexResult<Option<Vec<Range<u64>>>> {
         let full_rows = root.row_count();
         if full_rows == 0 || !root.dtype().is_struct() {
             return Ok(None);
@@ -100,7 +89,7 @@ impl VortexPlanBuilder {
                 field_masks = Some(mask.to_field_masks(root.dtype()));
             }
         }
-        let shared_state = VortexSharedState::new().with_expected_workers(expected_workers);
+        let shared_state = VortexSharedState::new().with_expected_workers(DEFAULT_WORKERS);
         let windows = crate::splits::compute_split_windows(
             root,
             None,

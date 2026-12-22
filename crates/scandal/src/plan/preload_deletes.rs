@@ -21,6 +21,43 @@ impl dyn DeleteSource {
         if sources.is_empty() || surviving.is_empty() {
             return Ok(RowSet::empty());
         }
+        if sources
+            .iter()
+            .all(|source| matches!(source.preloaded(), PreloadedDeletes::Lazy))
+        {
+            return Self::fetch_lazy_union(sources, surviving, RowSet::empty(), io).await;
+        }
+
+        // Apply resident masks together before admitting any reads.
+        let mut pending = sources.to_vec();
+        let original = surviving.clone();
+        let (remaining, rows, deleted) = io
+            .compute(move |_| {
+                let mut rows = original.clone();
+                pending.retain(|source| {
+                    if let Some(visible) = source.preloaded().visible(&rows) {
+                        rows = visible;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                let deleted = original.difference(&rows);
+                Ok((pending, rows, deleted))
+            })
+            .await?;
+        if remaining.is_empty() || rows.is_empty() {
+            return Ok(deleted);
+        }
+        Self::fetch_lazy_union(&remaining, &rows, deleted, io).await
+    }
+
+    async fn fetch_lazy_union(
+        sources: &[Arc<Self>],
+        surviving: &RowSet,
+        mut combined: RowSet,
+        io: &IoContext<'_>,
+    ) -> VortexResult<RowSet> {
         let width = io.admission_width(None).min(sources.len());
         let mut pending = stream::iter(0..sources.len())
             .map(|index| {
@@ -33,7 +70,6 @@ impl dyn DeleteSource {
                 }
             })
             .buffer_unordered(width);
-        let mut combined = RowSet::empty();
         while let Some(deleted) = pending.try_next().await? {
             combined = io.compute(move |_| Ok(combined.union(&deleted))).await?;
         }
@@ -113,12 +149,15 @@ mod tests {
 
     use futures::FutureExt as _;
     use futures::future::BoxFuture;
+    use futures::poll;
+    use tokio::sync::Notify;
     use vortex_array::scalar::Scalar;
     use vortex_error::VortexResult;
 
     use crate::compile::ScanProgram;
     use crate::format::{OrderedScanRequirement, ScanRequirements};
     use crate::io::{IoLimits, IoScheduler};
+    use crate::kernel::morsel::DEFAULT_WORKERS;
     use crate::operator::scan::ScanRequest;
     use crate::plan::combinators::ConstantLeaf;
     use crate::plan::{DeleteSource, FieldOrdinal, IoContext, Plan, PreloadedDeletes, RowSet};
@@ -140,6 +179,116 @@ mod tests {
             let deleted = surviving.intersect(&self.deleted);
             async move { Ok(deleted) }.boxed()
         }
+    }
+
+    #[derive(Debug)]
+    enum Resident {
+        Included(RowSet),
+        Excluded(RowSet),
+    }
+
+    impl DeleteSource for Resident {
+        fn preloaded(&self) -> PreloadedDeletes<'_> {
+            match self {
+                Self::Included(rows) => PreloadedDeletes::Included(rows),
+                Self::Excluded(rows) => PreloadedDeletes::Excluded(rows),
+            }
+        }
+
+        fn fetch_deleted<'a>(
+            &'a self,
+            _: &'a RowSet,
+            _: &'a mut IoContext<'_>,
+        ) -> BoxFuture<'a, VortexResult<RowSet>> {
+            unreachable!("preloaded masks require no fetch")
+        }
+    }
+
+    #[derive(Debug)]
+    struct GatedDeletes {
+        ready: Notify,
+        rows: RowSet,
+    }
+
+    impl DeleteSource for GatedDeletes {
+        fn fetch_deleted<'a>(
+            &'a self,
+            surviving: &'a RowSet,
+            _io: &'a mut IoContext<'_>,
+        ) -> BoxFuture<'a, VortexResult<RowSet>> {
+            Box::pin(async move {
+                self.ready.notified().await;
+                Ok(self.rows.intersect(surviving))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_union_admits_next_source_while_first_is_blocked() -> VortexResult<()> {
+        for (limits, width) in [
+            (IoLimits::new(0, 2), 2),
+            (IoLimits::unlimited(), DEFAULT_WORKERS),
+        ] {
+            let scheduler = Arc::new(IoScheduler::new(limits, None));
+            let scope = scheduler.scope();
+            let mut session = scope.session();
+            let io = IoContext::new(&scope, &mut session);
+            let gated = |rows| {
+                Arc::new(GatedDeletes {
+                    ready: Notify::new(),
+                    rows,
+                })
+            };
+            let first = gated(RowSet::from_indices(vec![0, 1, 3])?);
+            let second = gated(RowSet::from_indices(vec![2, 3])?);
+            let last = Arc::new(LazyDeletes {
+                deleted: RowSet::from_indices(vec![3, 5, 6])?,
+                fetches: AtomicUsize::new(0),
+            });
+            let mut sources: Vec<Arc<dyn DeleteSource>> =
+                vec![Arc::<GatedDeletes>::clone(&first); width - 1];
+            sources.push(Arc::<GatedDeletes>::clone(&second));
+            sources.push(Arc::clone(&last) as Arc<dyn DeleteSource>);
+            let surviving = RowSet::from_range(1..6);
+            let mut pending = Box::pin(<dyn DeleteSource>::fetch_union(&sources, &surviving, &io));
+            assert!(poll!(&mut pending).is_pending());
+            assert_eq!(last.fetches.load(Ordering::Relaxed), 0);
+            second.ready.notify_one();
+            assert!(poll!(&mut pending).is_pending());
+            assert_eq!(last.fetches.load(Ordering::Relaxed), 1);
+            first.ready.notify_waiters();
+            assert_eq!(pending.await?, RowSet::from_indices(vec![1, 2, 3, 5])?);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resident_masks_prune_lazy_deletes_in_the_surviving_domain() -> VortexResult<()> {
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let scope = scheduler.scope();
+        let mut session = scope.session();
+        let io = IoContext::new(&scope, &mut session);
+        let lazy = Arc::new(LazyDeletes {
+            deleted: RowSet::from_range(4..8),
+            fetches: AtomicUsize::new(0),
+        });
+        let sources: [Arc<dyn DeleteSource>; 3] = [
+            Arc::clone(&lazy) as Arc<dyn DeleteSource>,
+            Arc::new(Resident::Included(RowSet::from_range(2..8))),
+            Arc::new(Resident::Excluded(RowSet::from_range(1..3))),
+        ];
+        let covered = RowSet::from_range(0..3);
+        assert_eq!(
+            <dyn DeleteSource>::fetch_union(&sources, &covered, &io).await?,
+            covered
+        );
+        assert_eq!(lazy.fetches.load(Ordering::Relaxed), 0);
+
+        let live = RowSet::from_indices(vec![1, 2, 3, 4, 7, 9])?;
+        let deleted = <dyn DeleteSource>::fetch_union(&sources, &live, &io).await?;
+        assert_eq!(deleted, RowSet::from_indices(vec![1, 2, 4, 7, 9])?);
+        assert_eq!(lazy.fetches.load(Ordering::Relaxed), 1);
+        Ok(())
     }
 
     #[test]

@@ -255,6 +255,33 @@ impl ZoneFacts {
         }
     }
 
+    /// Split physical chunks only if surviving zones can rank differently.
+    /// An unknown score differs from a known score, including a known NULL.
+    /// Equal scores still support dynamic proofs over the unsplit chunks.
+    #[must_use]
+    pub fn has_distinct_ranking_bounds(&self, windows: &[Range<u64>], bound: &ValueBound) -> bool {
+        let Some((input, stats)) = &self.column else {
+            return false;
+        };
+        if input != &bound.input {
+            return false;
+        }
+        let mut scores = windows
+            .iter()
+            .flat_map(|rows| self.bounds.overlapping(rows.clone()))
+            .map(|zone| {
+                let span = self.bounds.zone_row_range(zone)?;
+                bound.from_zone_stats(
+                    stats.get(zone)?.as_ref()?,
+                    span.end.checked_sub(span.start)?,
+                )
+            });
+        let Some(first) = scores.next() else {
+            return false;
+        };
+        scores.any(|score| score != first)
+    }
+
     /// Project advisory scores from resident facts for the given ordinals,
     /// checking only their coordinates against the provider's partition.
     pub fn zone_ranking_hints(
@@ -339,7 +366,43 @@ mod tests {
 
     use super::{MetadataRequest, ZoneFacts};
     use crate::compile::ZoneStats;
-    use crate::plan::{AggRequest, BoundExpression, ZoneBounds};
+    use crate::plan::{AggRequest, BoundExpression, ValueBound, ZoneBounds};
+
+    #[test]
+    fn ranking_compares_only_surviving_bounds_and_distinguishes_unknowns() -> VortexResult<()> {
+        let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
+        let bound = ValueBound {
+            input: BoundExpression::new_root(dtype.clone()),
+            upper: false,
+        };
+        let minimum = |value: i64| {
+            Some(ZoneStats::from_raw_bounds(
+                Some(Scalar::from(value)),
+                None,
+                Some(0),
+                None,
+                false,
+                &dtype,
+            ))
+        };
+        let nulls = ZoneStats::from_directional_bounds(None, None, Some(4), None);
+        let bounds = ZoneBounds::Fixed {
+            rows_per_zone: 4,
+            row_count: 24,
+        };
+        let facts = ZoneFacts::column(
+            bounds.clone(),
+            bound.input.clone(),
+            vec![minimum(1), minimum(2), minimum(1), None, None, Some(nulls)],
+        )?;
+        assert!(!facts.has_distinct_ranking_bounds(&[1..3, 9..11], &bound));
+        assert!(facts.has_distinct_ranking_bounds(&[1..3, 7..9], &bound));
+        assert!(!facts.has_distinct_ranking_bounds(&[12..14, 16..20], &bound));
+        assert!(facts.has_distinct_ranking_bounds(&[9..11, 12..14], &bound));
+        assert!(facts.has_distinct_ranking_bounds(&[16..20, 20..24], &bound));
+        assert!(!ZoneFacts::rows(bounds).has_distinct_ranking_bounds(&[0..4, 4..8], &bound));
+        Ok(())
+    }
 
     #[test]
     fn sparse_hints_require_the_requested_physical_coordinates() -> VortexResult<()> {

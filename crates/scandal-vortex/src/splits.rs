@@ -10,8 +10,8 @@ use vortex_layout::LayoutRef;
 use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::layouts::list::List;
 
-use scandal::format::SubtreeDemand;
-use scandal::plan::{Field, FieldMask, FieldMaskExt, FieldOrdinal};
+use scandal::format::{SplitFields, SubtreeDemand};
+use scandal::plan::{FieldMask, FieldOrdinal};
 
 use crate::registry::VortexSharedState;
 use scandal::kernel::morsel::{ChunkSplits, Expansion};
@@ -37,57 +37,6 @@ pub fn natural_chunk_boundaries_with_masks(
     shared_state: &VortexSharedState,
 ) -> VortexResult<Arc<[u64]>> {
     SplitDemand::from(field_masks).boundaries(layout, split_cols, shared_state)
-}
-
-fn step_top_field_masks(
-    root_dtype: &DType,
-    field_idx: usize,
-    field_masks: Option<&[FieldMask]>,
-) -> Vec<FieldMask> {
-    let Some(masks) = field_masks.filter(|m| !m.is_empty()) else {
-        return vec![FieldMask::All];
-    };
-    if masks.iter().any(FieldMask::matches_all) {
-        return vec![FieldMask::All];
-    }
-    if let DType::Struct(sf, _) = root_dtype
-        && let Some(name) = sf.field_name(field_idx)
-    {
-        let stepped = masks.step(&Field::Name(name.clone()));
-        if !stepped.is_empty() {
-            return stepped;
-        }
-    }
-    vec![FieldMask::All]
-}
-
-fn resolve_top_split_fields(
-    root_dtype: &DType,
-    num_fields: usize,
-    split_cols: Option<&[FieldOrdinal]>,
-    field_masks: Option<&[FieldMask]>,
-) -> Vec<usize> {
-    if let Some(cols) = split_cols.filter(|c| !c.is_empty()) {
-        return cols
-            .iter()
-            .take(ChunkSplits::PROJECTED_FIELDS)
-            .map(|c| c.0)
-            .filter(|&idx| idx < num_fields)
-            .collect();
-    }
-    if let Some(masks) =
-        field_masks.filter(|m| !m.is_empty() && !m.iter().any(FieldMask::matches_all))
-    {
-        let indices = masks.resolve_struct_indices(root_dtype);
-        if !indices.is_empty() {
-            return indices
-                .into_iter()
-                .take(ChunkSplits::PROJECTED_FIELDS)
-                .filter(|&idx| idx < num_fields)
-                .collect();
-        }
-    }
-    (0..num_fields.min(ChunkSplits::ALL_FIELDS)).collect()
 }
 
 /// The same field masks can refer to the list itself or just its length.
@@ -173,9 +122,8 @@ pub(crate) fn compute_split_windows(
             &mut expansion,
         )?);
     }
-    let field_masks = demand.masks;
-    let top_fields = resolve_top_split_fields(layout.dtype(), num_fields, split_cols, field_masks);
-    for idx in top_fields {
+    let fields = SplitFields::new(layout.dtype(), demand.masks.unwrap_or_default());
+    for idx in fields.root(num_fields, split_cols) {
         if let Some(field_layout) = shared_state.get_or_try_slot(layout, idx + 1)? {
             // Flat lists answer length from their offsets. Synthetic cuts for
             // element expansion only force an otherwise unnecessary cache copy.
@@ -192,7 +140,7 @@ pub(crate) fn compute_split_windows(
                 });
                 continue;
             }
-            let sub_masks = step_top_field_masks(layout.dtype(), idx, field_masks);
+            let sub_masks = fields.field(idx);
             child_splits.push(collect_layout_splits_at(
                 &field_layout,
                 0,
@@ -321,45 +269,16 @@ fn collect_layout_splits_at(
                 expansion,
             )?);
         }
-        if field_masks.is_empty() || field_masks.iter().any(FieldMask::matches_all) {
-            let nfields = layout
-                .nslots()
-                .saturating_sub(1)
-                .min(ChunkSplits::PROJECTED_FIELDS);
-            for idx in 0..nfields {
-                if let Some(field_layout) = layout.slot(idx + 1)? {
-                    children.push(collect_layout_splits_at(
-                        &field_layout,
-                        base_offset,
-                        outer_rows,
-                        &[FieldMask::All],
-                        expansion,
-                    )?);
-                }
-            }
-        } else {
-            let indices = field_masks.resolve_struct_indices(layout.dtype());
-            let sf_opt = match layout.dtype() {
-                DType::Struct(sf, _) => Some(sf),
-                _ => None,
-            };
-            for idx in indices.into_iter().take(ChunkSplits::PROJECTED_FIELDS) {
-                let sub_masks = sf_opt
-                    .and_then(|sf| sf.field_name(idx))
-                    .map(|name| field_masks.step(&Field::Name(name.clone())))
-                    .filter(|m| !m.is_empty())
-                    .unwrap_or_else(|| vec![FieldMask::All]);
-                if idx + 1 < layout.nslots()
-                    && let Some(field_layout) = layout.slot(idx + 1)?
-                {
-                    children.push(collect_layout_splits_at(
-                        &field_layout,
-                        base_offset,
-                        outer_rows,
-                        &sub_masks,
-                        expansion,
-                    )?);
-                }
+        let fields = SplitFields::new(layout.dtype(), field_masks);
+        for idx in fields.nested(layout.nslots().saturating_sub(1)) {
+            if let Some(field_layout) = layout.slot(idx + 1)? {
+                children.push(collect_layout_splits_at(
+                    &field_layout,
+                    base_offset,
+                    outer_rows,
+                    &fields.field(idx),
+                    expansion,
+                )?);
             }
         }
         return Ok(ChunkSplits::combine(children, base_offset, span_end));
@@ -373,116 +292,57 @@ fn collect_layout_splits_at(
         } else {
             false
         };
-        if !needs_child_walk && matches!(layout.dtype(), DType::List(..)) {
-            expansion.opaque_list(nchildren);
-        }
-        let mut boundaries = Vec::with_capacity(nchildren.max(1));
-        let mut soft = Vec::new();
-        let mut acc = base_offset;
-        for c_idx in 0..nchildren {
-            let c_rows = chunked.child_row_count(c_idx);
-            if needs_child_walk && let Some(child) = layout.slot(c_idx)? {
-                let sub =
-                    collect_layout_splits_at(&child, acc, outer_rows, field_masks, expansion)?;
-                boundaries.extend(sub.boundaries);
-                soft.extend(sub.soft);
+        let sizes = (0..nchildren).map(|idx| chunked.child_row_count(idx));
+        if !needs_child_walk {
+            if matches!(layout.dtype(), DType::List(..)) {
+                expansion.opaque_list(nchildren);
             }
-            acc = acc.saturating_add(c_rows);
-            let pos = acc.min(outer_rows);
-            if pos > base_offset {
-                boundaries.push(pos);
+            return Ok(ChunkSplits::flat_chunks(base_offset..span_end, sizes));
+        }
+        return ChunkSplits::try_chunks(base_offset..span_end, sizes, |idx, span| {
+            if let Some(child) = layout.slot(idx)? {
+                return collect_layout_splits_at(
+                    &child,
+                    span.start,
+                    span.end,
+                    field_masks,
+                    expansion,
+                );
             }
-        }
-        if boundaries.last().copied() != Some(span_end) {
-            boundaries.push(span_end);
-        }
-        boundaries.sort_unstable();
-        boundaries.dedup();
-        soft.retain(|&p| p > base_offset && p < span_end);
-        soft.sort_unstable();
-        soft.dedup();
-        return Ok(ChunkSplits { boundaries, soft });
+            Ok(ChunkSplits::default())
+        });
     }
     if layout.is::<List>() {
-        let elems_opt = layout.slot(0)?;
-        let list_rows = layout.row_count().max(1);
-        let fanout = expansion.list(
-            list_rows,
-            elems_opt.as_ref().map_or(0, |elems| elems.row_count()),
-        );
-        let mut boundaries = Vec::new();
-        let mut soft = Vec::new();
-        let mut hard_offsets = Vec::new();
-        if let Some(offsets) = layout.slot(1)? {
-            let off_splits = collect_layout_splits_at(
+        let elements = layout.slot(0)?;
+        let offsets = match layout.slot(1)? {
+            Some(offsets) => collect_layout_splits_at(
                 &offsets,
                 0,
                 offsets.row_count(),
                 &[FieldMask::All],
                 &mut Expansion::default(),
-            )?;
-            for end in off_splits.boundaries {
-                let mapped = base_offset
-                    .saturating_add(end.min(list_rows))
-                    .min(outer_rows);
-                if mapped > base_offset {
-                    boundaries.push(mapped);
-                    if off_splits.soft.binary_search(&end).is_ok() && mapped < span_end {
-                        soft.push(mapped);
-                    } else {
-                        hard_offsets.push(mapped);
-                    }
-                }
-            }
-            hard_offsets.sort_unstable();
-            hard_offsets.dedup();
-        }
-        // When this list is in `ListRegime::Small` (fanout <= 8, e.g. `tpch-nested` 1:1
-        // `List<Struct<...>>`), align outer chunk boundaries to the referenced `elements` columns'
-        // natural chunk boundaries (ignoring unreferenced element fields like `l_comment`) so
-        // workers never straddle element chunks or fragment into tiny sub-chunks.
-        if let Some(elems) = elems_opt
-            && Expansion::map_elements(list_rows, elems.row_count())
-        {
-            let elem_masks =
-                if field_masks.is_empty() || field_masks.iter().any(FieldMask::matches_all) {
-                    vec![FieldMask::All]
-                } else {
-                    let stepped = field_masks.step(&Field::ElementType);
-                    if stepped.is_empty() {
-                        vec![FieldMask::All]
-                    } else {
-                        stepped
-                    }
+            )?,
+            None => ChunkSplits::default(),
+        };
+        return expansion.try_list_splits(
+            base_offset..span_end,
+            layout.row_count(),
+            elements.as_ref().map_or(0, |elements| elements.row_count()),
+            offsets,
+            || {
+                let Some(elements) = elements else {
+                    return Ok(ChunkSplits::default());
                 };
-            let elem_splits = collect_layout_splits_at(
-                &elems,
-                0,
-                elems.row_count(),
-                &elem_masks,
-                &mut Expansion::default(),
-            )?;
-            for e in elem_splits.boundaries {
-                let mapped = base_offset
-                    .saturating_add((e / fanout).min(list_rows))
-                    .min(outer_rows);
-                if mapped > base_offset {
-                    boundaries.push(mapped);
-                    if mapped < span_end && hard_offsets.binary_search(&mapped).is_err() {
-                        soft.push(mapped);
-                    }
-                }
-            }
-        }
-        boundaries.push(span_end);
-        boundaries.sort_unstable();
-        boundaries.dedup();
-        soft.retain(|&p| {
-            p > base_offset && p < span_end && hard_offsets.binary_search(&p).is_err()
-        });
-        soft.sort_unstable();
-        soft.dedup();
-        return Ok(ChunkSplits { boundaries, soft });
+                let fields = SplitFields::new(layout.dtype(), field_masks);
+                collect_layout_splits_at(
+                    &elements,
+                    0,
+                    elements.row_count(),
+                    &fields.elements(),
+                    &mut Expansion::default(),
+                )
+            },
+        );
     }
     if matches!(layout.dtype(), DType::List(..)) {
         expansion.opaque_list(1);

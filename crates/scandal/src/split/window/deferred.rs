@@ -29,7 +29,10 @@ impl AsyncLeafNode for Window<dyn AsyncLeafNode> {
         self.rows.end - self.rows.start
     }
 
-    // Keep the default residual filter until a predicate can also rebase its result.
+    fn supports_decoded_filter(&self) -> bool {
+        self.inner.supports_decoded_filter()
+    }
+
     fn execute<'a>(
         &'a self,
         rows: &'a RowSet,

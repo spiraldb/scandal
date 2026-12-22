@@ -2,6 +2,7 @@
 
 mod adaptive;
 mod chunks;
+mod nested;
 mod pages;
 #[cfg(test)]
 mod tests;

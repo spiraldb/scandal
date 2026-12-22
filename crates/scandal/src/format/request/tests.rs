@@ -2,6 +2,7 @@ use crate::plan::{
     BoundExpression, CompareOperator, DynamicExpression, DynamicExpressionOptions,
     DynamicExpressionSource, and, dynamic, get_item, gt_eq, lt_eq,
 };
+use futures::FutureExt;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,8 +13,10 @@ use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_expr::bound::{col, lit};
 
-use super::{OpenSnapshot, ScanHints, ScanRequest, ScanRequirements};
+use super::{OpenSnapshot, OrderedScanRequirement, ScanHints, ScanRequest, ScanRequirements};
 use crate::compile::ScanProgram;
+use crate::io::{IoLimits, IoScheduler};
+use crate::plan::IoContext;
 use crate::plan::{
     AggRequest, ColumnSelection, ConjunctSatisfaction, Emit, FieldMask, FieldOrdinal, FieldPath,
     RowSet,
@@ -324,6 +327,28 @@ fn residual_demand_releases_only_the_proven_filter_input() -> VortexResult<()> {
             .physical_columns()
             .contains_field(FieldOrdinal(0), &table)
     );
+
+    // A proof releases the filter dependency, but ordering can still
+    // require the same descriptor without projecting that field.
+    let scope = Arc::new(IoScheduler::new(IoLimits::unlimited(), None)).scope();
+    let mut session = scope.session();
+    let io = IoContext::new(&scope, &mut session);
+    let mut ordered = residual;
+    for (key, expected) in [(0, vec![0, 1, 2]), (1, vec![1, 2])] {
+        ordered.request.requirements.ordered = Some(OrderedScanRequirement {
+            column: FieldOrdinal(key),
+            descending: false,
+            verify_within_zones: true,
+            fine_zones: false,
+        });
+        let mut fields = ordered
+            .descriptor_columns(&table, &io)
+            .now_or_never()
+            .expect("standalone compute runs inline")?
+            .to_vec();
+        fields.sort_unstable();
+        assert_eq!(fields, expected);
+    }
     Ok(())
 }
 

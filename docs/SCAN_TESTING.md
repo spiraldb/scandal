@@ -2,6 +2,10 @@
 
 `crates/scandal/tests/generated_execution.rs` checks scans, splits, aggregates, probes and merges against an engine-free oracle. Hand-written tests remain for what it cannot express: specific interleavings, engine counters, real formats, Fixed and Tokio hosts, and Loom.
 
+## Where to add a regression
+
+Put a decision and its oracle together in Scandal. Use [morsel tests](../crates/scandal/src/kernel/morsel/tests.rs) for window sizing, [page cuts](../crates/scandal/src/kernel/morsel/pages/tests.rs) for fragmented runs, [demand tests](../crates/scandal/src/plan/demand/tests.rs) for required fields, and [delete tests](../crates/scandal/src/plan/preload_deletes.rs) for admission and visibility. Test a format when the failure depends on how it interprets a file, exposes evidence or maps coordinates. For example, Parquet checks irregular physical offsets and Scandal checks the windows produced from those offsets.
+
 ## What it generates
 
 Each seed draws a swarm (the allowed node kinds, types, operators and features), then a case:
