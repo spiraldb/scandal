@@ -35,6 +35,7 @@ impl EncodingsIo for Reads {
         // Lance can poll page futures serially. Publish all independent
         // reads now, leaving the scope and cancellation owned by the future.
         let mut builder = ReadBatchBuilder::with_capacity(ranges.len());
+        let mut has_reads = false;
         for range in &ranges {
             if range.start == range.end {
                 continue;
@@ -42,11 +43,16 @@ impl EncodingsIo for Reads {
             match target(self.object, self.limit, range) {
                 Ok(read) => {
                     builder.add_fetch(read);
+                    has_reads = true;
                 }
                 Err(error) => {
                     return Box::pin(async move { Err(lance_core::Error::io(error.to_string())) });
                 }
             }
+        }
+        if !has_reads {
+            let len = ranges.len();
+            return Box::pin(async move { Ok(vec![Bytes::new(); len]) });
         }
         let scope = Arc::clone(&self.scope);
         let batch = scope.submit_batch(&mut scope.session(), builder, FetchPriority::Normal);

@@ -90,7 +90,7 @@ impl Deletes {
                 id,
                 FooterLayout::Transfer { minimum: 1 },
                 size,
-                size.map(u32::try_from).transpose()?,
+                size.and_then(|n| u32::try_from(n).ok()),
             )
             .await?;
         let len = io
