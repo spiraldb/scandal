@@ -87,7 +87,7 @@ fn grouped_sum_and_avg_distinguish_empty_from_zero() -> TestResult {
         &ArrowExportOptions::default(),
         &mut ExecutionCtx::new(VortexSession::default()),
     )?;
-    let batch = convert_raw_group_by_record_batch(&raw, &aggs, &schema)?;
+    let batch = convert_raw_group_by_record_batch(&raw, 1, &aggs, &schema)?;
     assert_eq!(
         batch
             .column(3)

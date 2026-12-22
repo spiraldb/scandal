@@ -51,10 +51,10 @@ use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowExportOptions, CompactBuffers};
 
 use super::sorted_input::SortedInput;
+use super::topk_zone_order::TopKZoneOrderRule;
 use crate::exec::ScandalExec;
 use crate::exec::arrow_stream::RowExport;
 use crate::expr::{extract_dynamic_field_ordinals, rebind_columns};
-use crate::optimizer::TopKZoneOrderRule;
 use crate::provider::{TableIo, vortex_to_df_err};
 
 pub(crate) const ROW_ADDR_ROW_IDX_COL: &str = "__scandal_row_idx";

@@ -34,7 +34,6 @@ use scandal::plan::{Emit, FieldOrdinal, FieldPath, UnnestNullHandling, UnnestSpe
 use vortex_array::dtype::DType;
 use vortex_expr::{Expression, and_collect};
 
-use super::rule::PostUnnestTransform;
 use crate::exec::{
     ScanOutput, ScanStreams, ScandalExec, ScandalExecTelemetry, SharedScanState,
     reconcile_column_array,
@@ -43,6 +42,7 @@ use crate::expr::{
     PushedPredicate, dynamic_conjuncts, extract_open_time_dynamic_pruning, is_infallible,
 };
 use crate::provider::vortex_to_df_err;
+use crate::rules::unnest::PostUnnestTransform;
 
 /// DataFusion 56 [`ExecutionPlan`] executing fused `Emit::Unnest` directly over [`ScandalExec`].
 pub struct ScandalUnnestExec {
@@ -65,7 +65,7 @@ pub struct ScandalUnnestExec {
 
 impl ScandalUnnestExec {
     #[expect(clippy::too_many_arguments)]
-    pub(super) fn new(
+    pub(crate) fn new(
         schema: SchemaRef,
         eq_properties: EquivalenceProperties,
         out_partitions: usize,

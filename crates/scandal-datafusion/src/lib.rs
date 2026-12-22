@@ -16,7 +16,7 @@
 //!   sharing a single `Arc<Scan>` + `Arc<SharedIoPump>` + `SegmentBudget` across all `P` DataFusion
 //!   output partitions, absorbing static filters, `LIMIT` (`fetch`), TopK zone ordering, and runtime
 //!   `HashJoinExec` / `SortExec` `DynamicFilterPhysicalExpr` pushdown.
-//! - [`optimizer`] ([`ScandalOptimizerRules::default()`] / [`SessionStateBuilderExt::with_scandal_optimizer_rules`] /
+//! - [`rules`] ([`ScandalOptimizerRules::default()`] / [`SessionStateBuilderExt::with_scandal_optimizer_rules`] /
 //!   [`register_scandal_rules`]): [`ScandalUnnestRule`] ([`ScandalUnnestExec`]),
 //!   [`AggregatePushdownRule`] ([`ScandalAggExec`] & [`ScandalGroupByExec`]),
 //!   [`NestedFieldProjectionRule`], [`TopKZoneOrderRule`], and (`#[cfg(feature = "probe")]`)

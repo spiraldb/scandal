@@ -2,8 +2,8 @@ use std::error::Error;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::Int64Type;
-use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+use arrow_array::types::{Date32Type, Int64Type};
+use arrow_array::{Array, ArrayRef, Date32Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, SchemaRef};
 use datafusion::catalog::TableProvider;
 use datafusion::common::config::ConfigOptions;
@@ -26,9 +26,13 @@ use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use parquet::arrow::ArrowWriter;
+use parquet::file::metadata::SortingColumn;
+use parquet::file::properties::WriterProperties;
 
 use super::AggregatePushdownRule;
-use crate::{ScandalAggExec, ScandalTableConfig, ScandalTableProvider};
+use crate::{
+    ScandalAggExec, ScandalExec, ScandalGroupByExec, ScandalTableConfig, ScandalTableProvider,
+};
 
 type Plan = Arc<dyn ExecutionPlan>;
 type TestResult<T> = Result<T, Box<dyn Error>>;
@@ -391,6 +395,314 @@ async fn self_originated_agg_dynamic_filter_is_stripped_while_external_is_kept()
         optimized_ext.is::<AggregateExec>(),
         "external dynamic filter must block AggregatePushdownRule, got {}",
         optimized_ext.name()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn multikey_integer_group_by_pushes_down_and_string_int_stays_native() -> TestResult<()> {
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    let batch = RecordBatch::try_from_iter([
+        (
+            "k1",
+            Arc::new(Int64Array::from(vec![
+                Some(1),
+                Some(1),
+                Some(2),
+                None,
+                Some(1),
+                Some(2),
+            ])) as ArrayRef,
+        ),
+        (
+            "k2",
+            Arc::new(Int64Array::from(vec![
+                Some(10),
+                Some(10),
+                Some(20),
+                Some(10),
+                None,
+                Some(20),
+            ])),
+        ),
+        (
+            "s",
+            Arc::new(StringArray::from(vec!["a", "a", "b", "c", "a", "b"])),
+        ),
+        (
+            "v",
+            Arc::new(Int64Array::from(vec![
+                Some(5),
+                Some(7),
+                Some(3),
+                Some(9),
+                Some(2),
+                None,
+            ])),
+        ),
+    ])?;
+    let input = scan_batch(&ctx, batch, false).await?;
+    let schema = input.schema();
+    let rule = AggregatePushdownRule::new();
+    let config = ConfigOptions::default();
+
+    // 1. Multi-key integer GROUP BY (k1, k2) -> pushed down to ScandalGroupByExec with exact parity.
+    let gby_int = PhysicalGroupBy::new_single(vec![
+        (col("k1", &schema)?, "k1".to_string()),
+        (col("k2", &schema)?, "k2".to_string()),
+    ]);
+    let aggs_int: Vec<Arc<AggregateFunctionExpr>> = vec![
+        Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![lit(1_i64)])
+                .schema(Arc::clone(&schema))
+                .alias("cnt")
+                .build()?,
+        ),
+        Arc::new(
+            AggregateExprBuilder::new(sum_udaf(), vec![col("v", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("sum_v")
+                .build()?,
+        ),
+    ];
+    let baseline = Arc::new(AggregateExec::try_new(
+        AggregateMode::Single,
+        gby_int.clone(),
+        aggs_int.clone(),
+        vec![None; aggs_int.len()],
+        Arc::clone(&input),
+        Arc::clone(&schema),
+    )?);
+    let optimized = rule.optimize(Arc::clone(&baseline) as Plan, &config)?;
+    let final_agg = optimized
+        .downcast_ref::<AggregateExec>()
+        .ok_or("expected Final AggregateExec wrapper")?;
+    assert_eq!(*final_agg.mode(), AggregateMode::Final);
+    assert!(
+        final_agg.input().is::<ScandalGroupByExec>(),
+        "expected ScandalGroupByExec beneath Final, got {}",
+        final_agg.input().name()
+    );
+    let collect_rows = |plan: Plan| {
+        let task = ctx.task_ctx();
+        async move {
+            let batches = collect(plan, task).await?;
+            let mut rows = Vec::new();
+            for b in batches {
+                let k1 = b.column(0).as_primitive::<Int64Type>();
+                let k2 = b.column(1).as_primitive::<Int64Type>();
+                let cnt = b.column(2).as_primitive::<Int64Type>();
+                let sum = b.column(3).as_primitive::<Int64Type>();
+                for i in 0..b.num_rows() {
+                    rows.push((
+                        (!k1.is_null(i)).then(|| k1.value(i)),
+                        (!k2.is_null(i)).then(|| k2.value(i)),
+                        cnt.value(i),
+                        (!sum.is_null(i)).then(|| sum.value(i)),
+                    ));
+                }
+            }
+            rows.sort();
+            Ok::<_, Box<dyn Error>>(rows)
+        }
+    };
+    assert_eq!(
+        collect_rows(optimized).await?,
+        collect_rows(baseline).await?
+    );
+
+    // 2. Multi-key string+int GROUP BY (s, k1) -> stays on native DataFusion AggregateExec.
+    let gby_str_int = PhysicalGroupBy::new_single(vec![
+        (col("s", &schema)?, "s".to_string()),
+        (col("k1", &schema)?, "k1".to_string()),
+    ]);
+    let str_plan = Arc::new(AggregateExec::try_new(
+        AggregateMode::Single,
+        gby_str_int,
+        aggs_int,
+        vec![None; 2],
+        input,
+        schema,
+    )?);
+    let str_optimized = rule.optimize(str_plan, &config)?;
+    assert!(
+        str_optimized.is::<AggregateExec>() && str_optimized.children()[0].is::<ScandalExec>(),
+        "string+int multi-key GROUP BY should stay on native DataFusion AggregateExec"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn ordered_grouped_aggregate_is_not_rewritten_to_unordered_scan() -> TestResult<()> {
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    let batch = RecordBatch::try_from_iter([
+        (
+            "k1",
+            Arc::new(Int64Array::from(vec![1, 1, 2, 2, 3])) as ArrayRef,
+        ),
+        ("k2", Arc::new(Int64Array::from(vec![10, 20, 10, 10, 30]))),
+    ])?;
+    let props = WriterProperties::builder()
+        .set_sorting_columns(Some(vec![SortingColumn {
+            column_idx: 0,
+            descending: false,
+            nulls_first: false,
+        }]))
+        .build();
+    let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props))?;
+    writer.write(&batch)?;
+    let path = Path::from("sorted.parquet");
+    let store = Arc::new(InMemory::new());
+    store.put(&path, writer.into_inner()?.into()).await?;
+    let provider = ScandalTableProvider::try_from_object_store(
+        Arc::new(scandal_parquet::ParquetFormat::new(
+            scandal_parquet::ParquetSession::new(),
+        )),
+        store,
+        vec![path],
+        ScandalTableConfig::default().with_arrow_schema(batch.schema()),
+    )
+    .await?;
+    let input = provider.scan(&ctx.state(), None, &[], None).await?;
+    let schema = input.schema();
+    let gby = PhysicalGroupBy::new_single(vec![
+        (col("k1", &schema)?, "k1".to_string()),
+        (col("k2", &schema)?, "k2".to_string()),
+    ]);
+    let cnt = Arc::new(
+        AggregateExprBuilder::new(count_udaf(), vec![lit(1_i64)])
+            .schema(Arc::clone(&schema))
+            .alias("cnt")
+            .build()?,
+    );
+    let agg = Arc::new(AggregateExec::try_new(
+        AggregateMode::Single,
+        gby,
+        vec![cnt],
+        vec![None],
+        input,
+        schema,
+    )?);
+    assert!(
+        agg.properties().output_ordering().is_some(),
+        "precondition: AggregateExec over sorted scan should preserve output ordering"
+    );
+    let optimized = AggregatePushdownRule::new()
+        .optimize(Arc::clone(&agg) as Plan, &ConfigOptions::default())?;
+    assert!(
+        optimized.is::<AggregateExec>() && optimized.properties().output_ordering().is_some(),
+        "ordered AggregateExec must not be rewritten to unordered ScandalGroupByExec"
+    );
+    let batches = collect(optimized, ctx.task_ctx()).await?;
+    let k1s: Vec<i64> = batches
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_primitive::<Int64Type>()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    assert!(
+        k1s.windows(2).all(|w| w[0] <= w[1]),
+        "expected k1 ASC order, got {k1s:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn multikey_partial_date32_distinct_two_partitions() -> TestResult<()> {
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(2));
+    let batch = RecordBatch::try_from_iter([
+        (
+            "d",
+            Arc::new(Date32Array::from(vec![
+                Some(19_000),
+                Some(19_000),
+                Some(19_001),
+                None,
+                Some(19_000),
+            ])) as ArrayRef,
+        ),
+        (
+            "k",
+            Arc::new(Int64Array::from(vec![
+                Some(1),
+                Some(1),
+                Some(2),
+                Some(1),
+                None,
+            ])),
+        ),
+    ])?;
+    let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None)?;
+    writer.write(&batch)?;
+    let path = Path::from("dates.parquet");
+    let store = Arc::new(InMemory::new());
+    store.put(&path, writer.into_inner()?.into()).await?;
+    let provider = ScandalTableProvider::try_from_object_store(
+        Arc::new(scandal_parquet::ParquetFormat::new(
+            scandal_parquet::ParquetSession::new(),
+        )),
+        store,
+        vec![path],
+        ScandalTableConfig::default().with_arrow_schema(batch.schema()),
+    )
+    .await?;
+    let input = provider.scan(&ctx.state(), None, &[], None).await?;
+    let schema = input.schema();
+    let gby = PhysicalGroupBy::new_single(vec![
+        (col("d", &schema)?, "d".to_string()),
+        (col("k", &schema)?, "k".to_string()),
+    ]);
+    let partial = Arc::new(AggregateExec::try_new(
+        AggregateMode::Partial,
+        gby.clone(),
+        vec![],
+        vec![],
+        input,
+        Arc::clone(&schema),
+    )?);
+    let optimized = AggregatePushdownRule::new().optimize(partial, &ConfigOptions::default())?;
+    assert!(
+        optimized.is::<ScandalGroupByExec>(),
+        "expected multi-key partial DISTINCT to push down to ScandalGroupByExec, got {}",
+        optimized.name()
+    );
+    let final_gby = PhysicalGroupBy::new_single(vec![
+        (col("d", &schema)?, "d".to_string()),
+        (col("k", &schema)?, "k".to_string()),
+    ]);
+    let final_agg = Arc::new(AggregateExec::try_new(
+        AggregateMode::Final,
+        final_gby,
+        vec![],
+        vec![],
+        Arc::new(CoalescePartitionsExec::new(optimized)),
+        schema,
+    )?);
+    let batches = collect(final_agg, ctx.task_ctx()).await?;
+    let mut rows = Vec::new();
+    for b in batches {
+        let d = b.column(0).as_primitive::<Date32Type>();
+        let k = b.column(1).as_primitive::<Int64Type>();
+        for i in 0..b.num_rows() {
+            rows.push((
+                (!d.is_null(i)).then(|| d.value(i)),
+                (!k.is_null(i)).then(|| k.value(i)),
+            ));
+        }
+    }
+    rows.sort();
+    assert_eq!(
+        rows,
+        vec![
+            (None, Some(1)),
+            (Some(19_000), None),
+            (Some(19_000), Some(1)),
+            (Some(19_001), Some(2)),
+        ]
     );
     Ok(())
 }
