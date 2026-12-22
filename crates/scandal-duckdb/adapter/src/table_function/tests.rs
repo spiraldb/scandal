@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+use prost::Message;
+use vortex::dtype::DType;
+use vortex::dtype::Nullability;
+use vortex::dtype::PType;
+use vortex::dtype::StructFields;
+use vortex::error::VortexResult;
+use vortex::error::vortex_err;
+use vortex::expr::col;
+use vortex::expr::gt;
+use vortex::expr::lit;
+
+use crate::convert::PushedAggregate;
+use crate::projection::extract_schema_from_dtype;
+
+use super::BindState;
+use super::ColumnAggregate;
+use super::serde::SerializedBindState;
+use super::serde::deserialize;
+use super::serde::serialize;
+
+#[test]
+fn pushed_sum_requires_the_original_physical_schema() -> VortexResult<()> {
+    let bind = |names: [&str; 2], ptype: PType| -> VortexResult<BindState> {
+        let fields = StructFields::from_iter(
+            names.map(|name| (name, DType::Primitive(ptype, Nullability::Nullable))),
+        );
+        let mut bind = BindState::empty();
+        bind.dtype = DType::Struct(fields, Nullability::NonNullable);
+        bind.columns = extract_schema_from_dtype(&bind.dtype)?;
+        Ok(bind)
+    };
+
+    for (original, replacement) in [(PType::I64, PType::F64), (PType::F64, PType::I64)] {
+        let mut source = bind(["a", "b"], original)?;
+        source.aggregates.push(ColumnAggregate::Real {
+            projection_id: 0,
+            aggregate: PushedAggregate::Sum,
+        });
+        let bytes = serialize(&source)?;
+        deserialize(&mut bind(["a", "b"], original)?, &bytes, &[])?;
+
+        // Each replacement independently supports SUM at ordinal zero.
+        // Neither preserves the original aggregate's binding.
+        for mut changed in [bind(["a", "b"], replacement)?, bind(["b", "a"], original)?] {
+            assert!(deserialize(&mut changed, &bytes, &[]).is_err());
+            assert!(changed.aggregates.is_empty());
+        }
+        let mut legacy = SerializedBindState::decode(bytes.as_slice())
+            .map_err(|e| vortex_err!("failed to decode test bind state: {e}"))?;
+        legacy.aggregate_schema = None;
+        let mut same = bind(["a", "b"], original)?;
+        assert!(deserialize(&mut same, &legacy.encode_to_vec(), &[]).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn test_bind_state_clone_preserves_filters_and_mode() -> VortexResult<()> {
+    let mut state = BindState::empty();
+    state.filters.required = vec![gt(col("a"), lit(10i32))];
+    state.filters.advisory = vec![gt(col("a"), lit(20i32))];
+    state.extension_mode = Some(4);
+
+    let cloned = state.clone();
+    assert_eq!(cloned.filters.required, state.filters.required);
+    assert_eq!(cloned.filters.advisory, state.filters.advisory);
+    assert_eq!(cloned.extension_mode, Some(4));
+
+    let bytes = serialize(&state)?;
+    let mut decoded = BindState::empty();
+    decoded.extension_mode = None;
+    deserialize(&mut decoded, &bytes, &[])?;
+    assert_eq!(decoded.extension_mode, Some(4));
+    assert_eq!(decoded.filters.required, state.filters.required);
+    assert_eq!(decoded.filters.advisory, state.filters.advisory);
+    Ok(())
+}

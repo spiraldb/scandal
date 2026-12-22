@@ -81,6 +81,7 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         .enable_edition(CORE_2026_08_3)
         .vortex_expect("DuckDB-supported draft core edition is registered");
     vortex_spatial::initialize(&session);
+    scandal::compile::EvidenceEvaluator::register_rules(&session);
     session
 });
 
