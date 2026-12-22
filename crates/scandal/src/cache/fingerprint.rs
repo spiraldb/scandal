@@ -33,6 +33,35 @@ use super::{CacheKey, CacheNamespace};
 // A v1 key could contain another object's data if its scope ended in a latency suffix.
 const FP_DOMAIN_VERSION: &[u8] = b"scandal.kv.fp.v2";
 
+/// Epoch of expression-evaluation semantics folded into every *derived* key
+/// ([`CanonicalFingerprint::conjunct_key`], [`CanonicalFingerprint::scan_result_key`]).
+///
+/// Raw-byte keys (`metadata_key`, `block_key`) omit it: their values do not depend on evaluation.
+/// Bump it on any change that can alter an evaluated value: a scalar-function or aggregate
+/// kernel fix, a change to encoding compute, or an upgrade of the pinned Vortex revision
+/// ([`EVAL_SEMANTICS_VORTEX_REV`]). A bump orphans old derived entries instead of serving them.
+pub const EVAL_SEMANTICS_EPOCH: u32 = 1;
+
+/// The Vortex revision [`EVAL_SEMANTICS_EPOCH`] was last reviewed against. A test compares it
+/// with the workspace manifest, so upgrading Vortex fails until someone reviews new scalar
+/// functions for determinism, updates this revision and decides whether to bump the epoch.
+pub const EVAL_SEMANTICS_VORTEX_REV: &str = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f";
+
+/// Restrict shared keys to the pinned Vortex namespace. Exclude functions
+/// that depend on row position, plan structure, runtime filters or host state.
+/// Check the namespace once per scalar node, including in nested expressions.
+pub(crate) fn is_deterministic_scalar_fn(id: &str) -> bool {
+    let Some(name) = id.strip_prefix("vortex.") else {
+        return false;
+    };
+    !(name.starts_with("row_idx")
+        || name.starts_with("row_count")
+        || name.starts_with("plan.")
+        || name.starts_with("dynamic")
+        || name.starts_with("datafusion.")
+        || name.starts_with("test."))
+}
+
 /// Physical storage identity of a cacheable [`crate::plan::Plan`] slice.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PlanCacheIdentity {
@@ -137,6 +166,7 @@ impl CanonicalFingerprint {
         let mut h = Hasher::new();
         h.update(FP_DOMAIN_VERSION);
         h.update(b":conjunct_bitmap:");
+        h.update(&EVAL_SEMANTICS_EPOCH.to_le_bytes());
         h.update(&plan_id.fingerprint_bytes());
         if !hash_dtype(&mut h, root_dtype) {
             return None;
@@ -206,6 +236,7 @@ impl CanonicalFingerprint {
         let mut h = Hasher::new();
         h.update(FP_DOMAIN_VERSION);
         h.update(b":scan_output:v3:");
+        h.update(&EVAL_SEMANTICS_EPOCH.to_le_bytes());
         h.update(&plan_id.fingerprint_bytes());
         if !hash_dtype(&mut h, root_dtype) {
             return None;
@@ -436,7 +467,7 @@ fn hash_scalar_fn(h: &mut Hasher, scalar_fn: &ScalarFnRef) -> bool {
     }
 
     let fn_id = scalar_fn.id();
-    if fn_id.as_ref() == "vortex.row_idx" {
+    if !is_deterministic_scalar_fn(fn_id.as_ref()) {
         return false;
     }
     hash_str(h, fn_id.as_ref());
