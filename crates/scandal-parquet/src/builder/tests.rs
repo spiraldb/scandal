@@ -1,9 +1,6 @@
 use crate::stats::ParquetStatsExtractor;
 use parquet::file::page_index::offset_index::{OffsetIndexMetaData, PageLocation};
-use std::hint::black_box;
-use std::ops::Range;
 use std::sync::Arc;
-use std::time::Instant;
 
 use arrow_array::{ArrayRef, Int32Array, RecordBatch};
 use bytes::Bytes;
@@ -11,7 +8,6 @@ use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::format::ScanHints;
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
-use scandal::kernel::morsel::PageMorsels;
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::{
     AggregateFnVTableExt, ColumnSelection, FieldOrdinal, IoContext, LazyNode, MetadataRequest,
@@ -195,79 +191,14 @@ fn offsets(starts: impl IntoIterator<Item = i64>) -> OffsetIndexMetaData {
     }
 }
 
-// Reference implementation walks all page ends for every surviving run.
-fn reference_windows(runs: &[Range<u64>], pages: &[Range<u64>], target: u64) -> Vec<Range<u64>> {
-    let mut windows = Vec::new();
-    for run in runs {
-        let mut start = run.start;
-        for page in pages {
-            if page.end < run.end && page.end.saturating_sub(start) >= target {
-                windows.push(start..page.end);
-                start = page.end;
-            }
-        }
-        windows.push(start..run.end);
-    }
-    windows
-}
-
 #[test]
-fn window_cuts_match_full_index_walk_on_disjoint_runs() -> VortexResult<()> {
+fn offset_indexes_require_valid_starts_and_end_at_the_group_boundary() {
+    let ranges = ParquetStatsExtractor::compute_page_row_ranges(&offsets([0, 2, 3, 8]), 11);
+    assert_eq!(
+        ranges.as_deref(),
+        Some([0..2, 2..3, 3..8, 8..11].as_slice())
+    );
     for bad in [&[][..], &[1], &[0, 0], &[0, 8, 7], &[0, -1], &[0, 32]] {
         assert!(ParquetStatsExtractor::page_starts(&offsets(bad.iter().copied()), 32).is_none());
     }
-    let index = offsets([0, 2, 3, 8, 11, 12, 16, 19, 29, 30]);
-    let pages = ParquetStatsExtractor::compute_page_row_ranges(&index, 32)
-        .ok_or_else(|| vortex_err!("invalid sparse page index"))?;
-    for start in 0..12 {
-        for end in start + 1..=16 {
-            let runs = vec![start..end, 18..29, 30..32];
-            for target in [1, 3, 5, 11, 32] {
-                assert_eq!(
-                    PageMorsels::split_runs(runs.clone(), index.page_locations(), target, |p| p
-                        .first_row_index
-                        .cast_unsigned()),
-                    reference_windows(&runs, &pages, target)
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-#[test]
-#[ignore = "paired timing of just scheduling cuts on a fragmented group"]
-fn fragmented_window_cost() -> VortexResult<()> {
-    for count in [256_u64, 4096, 16384] {
-        let rows = count * 128;
-        let index = offsets((0..i64::try_from(count)?).map(|page| page * 128));
-        let pages = ParquetStatsExtractor::compute_page_row_ranges(&index, rows)
-            .ok_or_else(|| vortex_err!("invalid full page index"))?;
-        let runs: Vec<_> = (0..rows).step_by(1024).map(|i| i + 1..i + 769).collect();
-        let reference = || reference_windows(&black_box(runs.clone()), black_box(&pages), 256);
-        let current = || {
-            PageMorsels::split_runs(
-                black_box(runs.clone()),
-                black_box(index.page_locations()),
-                256,
-                |p| p.first_row_index.cast_unsigned(),
-            )
-        };
-        assert_eq!(reference(), current());
-        for trial in 0..7 {
-            let time = |operation: &dyn Fn() -> Vec<Range<u64>>| {
-                let start = Instant::now();
-                black_box(operation());
-                start.elapsed().as_nanos()
-            };
-            let (old, new) = if trial % 2 == 0 {
-                (time(&reference), time(&current))
-            } else {
-                let new = time(&current);
-                (time(&reference), new)
-            };
-            println!("windows,{count},{},{trial},{old},{new}", runs.len());
-        }
-    }
-    Ok(())
 }

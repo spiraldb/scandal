@@ -8,9 +8,35 @@ use vortex_error::{VortexResult, vortex_err};
 
 use super::{ExpansionRequest, OpenPredicates};
 use crate::compile::ScanMasks;
-use crate::plan::{ColumnSelection, FieldOrdinal, IoContext, LazyNode, Plan, SchemaProjection};
+use crate::format::SubtreeDemand;
+use crate::plan::{
+    BoundFieldExt, ColumnSelection, FieldOrdinal, IoContext, LazyNode, Plan, SchemaProjection,
+    ValueBound,
+};
 
 impl ExpansionRequest {
+    /// Resolve the live ranking key against the schema that owns the statistics.
+    /// A single zone can still reject the file when a later cutoff tightens.
+    #[must_use]
+    pub fn ranking_bound(&self, dtype: &DType) -> Option<(FieldOrdinal, ValueBound)> {
+        let column = self.ranking_column()?;
+        let bound =
+            ValueBound::top_field(dtype, column, self.hints().zone_order?.descending).ok()?;
+        (bound.input.physical_field(dtype) == Some(column)).then_some((column, bound))
+    }
+
+    /// Keep a whole-file source for ordering or resident statistics. When
+    /// positions must survive expansion, the enclosing consumer can still
+    /// reject the file before reading deletes. This never requests a read.
+    #[must_use]
+    pub fn needs_file_evidence(&self, demand: &SubtreeDemand, has_statistics: bool) -> bool {
+        let ordered = self.requirements().ordered.is_some() || self.ranking_column().is_some();
+        (has_statistics && !demand.aggregates().is_empty())
+            || (ordered && self.static_conjuncts().next().is_none())
+            || (!self.allows_open_pruning()
+                && (ordered || (has_statistics && demand.needs_evidence())))
+    }
+
     pub(crate) fn validate_delete_support(&self, file: &dyn LazyNode) -> VortexResult<()> {
         if self.deletes().is_some() && !file.accepts_root_deletes() {
             return Err(vortex_err!(

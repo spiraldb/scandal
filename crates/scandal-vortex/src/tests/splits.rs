@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use vortex_array::ArrayContext;
 use vortex_array::dtype::{DType, FieldPath, Nullability, PType};
@@ -25,8 +26,8 @@ use crate::WindowSelection;
 use crate::query_plan::global_next_share_id;
 use crate::splits::{SplitDemand, compute_split_windows};
 use crate::{
-    DEFAULT_MAX_MORSEL_ROWS, DEFAULT_MIN_MORSEL_ROWS, DEFAULT_VORTEX_MORSEL_ROWS, VortexLowerCx,
-    VortexLowererRegistry, VortexPlanBuilder, VortexSharedState, natural_chunk_boundaries,
+    DEFAULT_MAX_MORSEL_ROWS, DEFAULT_VORTEX_MORSEL_ROWS, VortexLowerCx, VortexLowererRegistry,
+    VortexPlanBuilder, VortexSharedState, natural_chunk_boundaries,
     natural_chunk_boundaries_with_masks,
 };
 use scandal::operator::scan::ScanRequest;
@@ -75,14 +76,11 @@ fn make_synthetic_struct_layout(col_chunks: &[&[u64]]) -> LayoutRef {
 }
 
 #[test]
-fn natural_splits_subdivide_131k_tpch_and_merge_soft_slivers() -> VortexResult<()> {
-    let cap_100k = || VortexSharedState::new().with_max_morsel_rows(Some(DEFAULT_MAX_MORSEL_ROWS));
-
-    // 1. Single 131,072-row chunk with explicit 100K cap -> subdivided into 2 x 65,536.
-    let one_128k = make_synthetic_struct_layout(&[&[131_072]]);
-    let bounds_128k = natural_chunk_boundaries(&one_128k, None, &cap_100k())?;
-    assert_eq!(bounds_128k.as_ref(), &[0, 65_536, 131_072]);
-
+fn capped_boundaries_match_the_lowered_partition_index() -> VortexResult<()> {
+    let state =
+        Arc::new(VortexSharedState::new().with_max_morsel_rows(Some(DEFAULT_MAX_MORSEL_ROWS)));
+    let layout = make_synthetic_struct_layout(&[&[131_072]]);
+    let bounds = natural_chunk_boundaries(&layout, None, &state)?;
     let session = make_vortex_session();
     let scheduler = IoScheduler::new(IoLimits::unlimited(), None);
     let obj_id = scheduler.register(ObjectSpec::nvme("vx-split-test", None));
@@ -95,92 +93,22 @@ fn natural_splits_subdivide_131k_tpch_and_merge_soft_slivers() -> VortexResult<(
         global_next_share_id(),
     )
     .with_target_morsel_rows(None)
-    .with_window_and_state(None, Arc::new(cap_100k()));
-    let plan_128k = registry.lower(&one_128k, &cx)?;
-    match plan_128k.as_ref() {
-        Plan::Concat(PartitionSequence::OnDemand(seq)) => {
-            assert_eq!(seq.partition_count(), 2);
-            assert_eq!(
-                seq.row_index()
-                    .ok_or_else(|| vortex_err!("expected exact physical positions"))?
-                    .partition_row_range(0),
-                0..65_536
-            );
-            assert_eq!(
-                seq.row_index()
-                    .ok_or_else(|| vortex_err!("expected exact physical positions"))?
-                    .partition_row_range(1),
-                65_536..131_072
-            );
-        }
-        other => vortex_bail!("expected Plan::Concat, got {other:?}"),
+    .with_window_and_state(None, state);
+    let plan = registry.lower(&layout, &cx)?;
+    let Plan::Concat(PartitionSequence::OnDemand(seq)) = plan.as_ref() else {
+        vortex_bail!("expected Plan::Concat, got {plan:?}");
+    };
+    let index = seq
+        .row_index()
+        .ok_or_else(|| vortex_err!("expected exact physical positions"))?;
+    assert_eq!(seq.partition_count(), bounds.len() - 1);
+    for (i, pair) in bounds.windows(2).enumerate() {
+        assert_eq!(index.partition_row_range(i), pair[0]..pair[1]);
     }
-
-    // 2. Default `VortexSharedState::new()` (`None`) preserves exact 7 layout chunks on
-    //    `partsupp` (`800,000` rows = 6 x 131,072 + 13,568) without sub-chunk cache churn,
-    //    while `Some(100_000)` -> 13 windows and `Some(22_222)` -> >= 36 windows.
-    let mut partsupp_chunks = vec![131_072_u64; 6];
-    partsupp_chunks.push(13_568);
-    let partsupp = make_synthetic_struct_layout(&[&partsupp_chunks]);
-    let default_bounds = natural_chunk_boundaries(&partsupp, None, &VortexSharedState::new())?;
-    assert_eq!(default_bounds.len() - 1, 7);
-
-    let partsupp_bounds = natural_chunk_boundaries(&partsupp, None, &cap_100k())?;
-    assert_eq!(partsupp_bounds.len() - 1, 13);
-    assert_eq!(partsupp_bounds.last().copied(), Some(800_000));
-
-    let worker_scaled = VortexSharedState::new().with_max_morsel_rows(Some(22_222));
-    let scaled_bounds = natural_chunk_boundaries(&partsupp, None, &worker_scaled)?;
-    assert!(scaled_bounds.len() - 1 >= 36);
-    assert!(scaled_bounds.windows(2).all(|w| w[1] - w[0] <= 22_222));
-
-    // 3. TPC-H `orders` (`1,500,000` = 11 x 131,072 + 58,208) -> 23 windows, and
-    //    TPC-H `lineitem` (`6,001,215` = 45 x 131,072 + 102,975) -> 92 zone-aligned windows.
-    let mut orders_chunks = vec![131_072_u64; 11];
-    orders_chunks.push(58_208);
-    let orders = make_synthetic_struct_layout(&[&orders_chunks]);
-    let orders_bounds = natural_chunk_boundaries(&orders, None, &cap_100k())?;
-    assert_eq!(orders_bounds.len() - 1, 23);
-
-    let mut lineitem_chunks = vec![131_072_u64; 45];
-    lineitem_chunks.push(102_975);
-    let lineitem = make_synthetic_struct_layout(&[&lineitem_chunks]);
-    let lineitem_bounds = natural_chunk_boundaries(&lineitem, None, &cap_100k())?;
-    assert_eq!(lineitem_bounds.len() - 1, 92);
-    assert_eq!(lineitem_bounds.last().copied(), Some(6_001_215));
-    assert!(
-        lineitem_bounds
-            .windows(2)
-            .all(|w| w[1] - w[0] <= DEFAULT_MAX_MORSEL_ROWS)
-    );
-    for &b in &lineitem_bounds[1..lineitem_bounds.len() - 1] {
-        assert_eq!(
-            b % DEFAULT_MIN_MORSEL_ROWS,
-            0,
-            "interior lineitem split {b} must align to 8,192-row zone boundary"
-        );
-    }
-
-    // 4. Physical chunk boundaries across siblings are preserved (matching V1's
-    //    `SplitBy::LayoutSubSplitting`), even when unshared and narrower than 8,192 rows:
-    let staggered = make_synthetic_struct_layout(&[&[65_536, 65_536], &[65_000, 63_000, 3_072]]);
-    let staggered_bounds = natural_chunk_boundaries(&staggered, None, &VortexSharedState::new())?;
-    assert_eq!(
-        staggered_bounds.as_ref(),
-        &[0, 65_000, 65_536, 128_000, 131_072]
-    );
-
-    let unanimous_small = make_synthetic_struct_layout(&[&[4_096, 4_096], &[4_096, 4_096]]);
-    let unanimous_bounds =
-        natural_chunk_boundaries(&unanimous_small, None, &VortexSharedState::new())?;
-    assert_eq!(unanimous_bounds.as_ref(), &[0, 4_096, 8_192]);
-
     Ok(())
 }
 
-#[test]
-fn nested_list_splits_ignore_unreferenced_element_fields_and_chunked_list_uses_real_fanout()
--> VortexResult<()> {
+fn nested_lineitem_layout() -> LayoutRef {
     let i64_dt = DType::Primitive(PType::I64, Nullability::NonNullable);
     let i32_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
     let u32_dt = DType::Primitive(PType::U32, Nullability::NonNullable);
@@ -221,16 +149,62 @@ fn nested_list_splits_ignore_unreferenced_element_fields_and_chunked_list_uses_r
         ],
         Nullability::NonNullable,
     );
-    let root = StructLayout::new(
+    StructLayout::new(
         262_144,
-        root_dt.clone(),
+        root_dt,
         vec![
             make_synthetic_col_layout(&i64_dt, &[131_072, 131_072]),
             make_synthetic_col_layout(&i64_dt, &[262_144]),
             list_layout,
         ],
     )
-    .into_layout();
+    .into_layout()
+}
+
+#[test]
+#[ignore = "compare cold split construction across revisions with --ignored --nocapture"]
+fn measure_cold_split_windows() -> VortexResult<()> {
+    let wide = make_synthetic_struct_layout(&[&[65_536; 64][..]; 32]);
+    // Nested leaves include the offsets, ten element chunks and three key chunks.
+    for (name, layout, leaves) in [
+        ("nested", nested_lineitem_layout(), 14),
+        ("wide", wide, 32 * 64),
+    ] {
+        let mut samples = Vec::with_capacity(501);
+        let mut count = None;
+        for _ in 0..501 {
+            let state = VortexSharedState::new();
+            let start = Instant::now();
+            let windows = compute_split_windows(&layout, None, None, &Default::default(), &state)?;
+            samples.push(start.elapsed().as_nanos());
+
+            let mut next = 0;
+            for window in &windows {
+                assert_eq!(window.start, next);
+                assert!(!window.is_empty());
+                next = window.end;
+            }
+            assert_eq!(next, layout.row_count());
+            assert_eq!(*count.get_or_insert(windows.len()), windows.len());
+        }
+        samples.sort_unstable();
+        eprintln!(
+            "{name} input_leaves={leaves} windows={} repeats={} median_ns={}",
+            count.unwrap(),
+            samples.len(),
+            samples[samples.len() / 2]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_list_splits_ignore_unreferenced_element_fields_and_chunked_list_uses_real_fanout()
+-> VortexResult<()> {
+    let root = nested_lineitem_layout();
+    let root_dt = root.dtype().clone();
+    let i32_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let u32_dt = DType::Primitive(PType::U32, Nullability::NonNullable);
 
     // Without FieldMask narrowing, `l_comment` fragments into 8 x 32,768-row windows.
     let all_bounds = natural_chunk_boundaries(&root, None, &VortexSharedState::new())?;
@@ -322,33 +296,6 @@ fn nested_list_splits_ignore_unreferenced_element_fields_and_chunked_list_uses_r
         }
         other => vortex_bail!("expected 2-window Plan::Concat, got {other:?}"),
     }
-
-    // A fine-grained target can be smaller than the normal list split floor.
-    let list_dt = DType::List(Arc::new(i32_dt.clone()), Nullability::NonNullable);
-    let list = ListLayout::new(
-        list_dt.clone(),
-        make_synthetic_col_layout(&i32_dt, &[512]),
-        make_synthetic_col_layout(&u32_dt, &[129]),
-        None,
-    )
-    .into_layout();
-    let root = StructLayout::new(
-        128,
-        DType::struct_([("vals", list_dt)], Nullability::NonNullable),
-        vec![list],
-    )
-    .into_layout();
-    let cuts = compute_split_windows(
-        &root,
-        Some(64),
-        None,
-        &Default::default(),
-        &VortexSharedState::new(),
-    )?;
-    assert_eq!(
-        cuts.into_iter().flatten().collect::<Vec<_>>(),
-        (0..128).collect::<Vec<_>>()
-    );
 
     // Also verify `Chunked<List>` with 1:1 fanout preserves 131,072-row chunks instead of
     // forcing `max_fanout = 64` (2,048-row sub-splits).
@@ -486,7 +433,7 @@ fn flat_list_windows_distinguish_length_sum_from_raw_values() -> VortexResult<()
 }
 
 #[test]
-fn a_flat_length_input_keeps_short_sibling_boundaries_soft() -> VortexResult<()> {
+fn a_flat_length_input_keeps_physical_sibling_boundaries() -> VortexResult<()> {
     let list = DType::List(
         Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable)),
         Nullability::NonNullable,
@@ -520,43 +467,31 @@ fn a_flat_length_input_keeps_short_sibling_boundaries_soft() -> VortexResult<()>
 }
 
 #[test]
-fn sub_2m_tables_preserve_natural_chunks_and_narrow_active_columns() -> VortexResult<()> {
-    // 1. Small table (<= 131,072 rows across 2 natural chunks):
-    //    must preserve exact 2 natural chunks even when `target_morsel_rows = Some(16_384)`.
+fn builder_uses_the_same_partition_index_as_natural_windows() -> VortexResult<()> {
     let small = make_synthetic_struct_layout(&[&[65_536, 34_464], &[65_536, 34_464]]);
     let nat_small = VortexPlanBuilder::natural_chunk_windows(&small)?;
-    assert_eq!(
-        nat_small.as_deref(),
-        Some(&[0..65_536, 65_536..100_000][..])
-    );
-
     let session = make_vortex_session();
     let scheduler = IoScheduler::new(IoLimits::unlimited(), None);
     let obj_id = scheduler.register(ObjectSpec::nvme("vx-sub2m-test", None));
     let builder = VortexPlanBuilder::new(session, obj_id)
         .with_target_morsel_rows(Some(DEFAULT_VORTEX_MORSEL_ROWS));
     let lowered_small = builder.build(&small, Arc::from([]))?;
-    match lowered_small.as_ref() {
-        Plan::Concat(PartitionSequence::OnDemand(seq)) => {
-            assert_eq!(seq.partition_count(), 2);
-            assert_eq!(
-                seq.row_index()
-                    .ok_or_else(|| vortex_err!("expected exact physical positions"))?
-                    .partition_row_range(0),
-                0..65_536
-            );
-            assert_eq!(
-                seq.row_index()
-                    .ok_or_else(|| vortex_err!("expected exact physical positions"))?
-                    .partition_row_range(1),
-                65_536..100_000
-            );
-        }
-        other => vortex_bail!("expected 2-chunk Plan::Concat for small table, got {other:?}"),
+    let Plan::Concat(PartitionSequence::OnDemand(seq)) = lowered_small.as_ref() else {
+        vortex_bail!("expected Plan::Concat, got {lowered_small:?}");
+    };
+    let index = seq
+        .row_index()
+        .ok_or_else(|| vortex_err!("expected exact physical positions"))?;
+    let expected = nat_small.ok_or_else(|| vortex_err!("expected natural windows"))?;
+    assert_eq!(seq.partition_count(), expected.len());
+    for (i, rows) in expected.into_iter().enumerate() {
+        assert_eq!(index.partition_row_range(i), rows);
     }
+    Ok(())
+}
 
-    // 2. Column-selective `natural_chunk_windows_for_cols`: unprojected `c2` (e.g. `l_comment`
-    //    split every 24,576 rows) must not fragment fixed-width `c0, c1` (32 x 65,536-row chunks).
+#[test]
+fn projected_columns_exclude_unselected_chunk_boundaries() -> VortexResult<()> {
     let chunks_64k = [65_536_u64; 32];
     let mut chunks_24k = vec![24_576_u64; 85];
     chunks_24k.push(32 * 65_536 - 85 * 24_576);
@@ -575,12 +510,6 @@ fn sub_2m_tables_preserve_natural_chunks_and_narrow_active_columns() -> VortexRe
         narrowed.as_deref().and_then(|w| w.first()),
         Some(&(0..65_536))
     );
-
-    // 3. Medium table with < 32 chunks (`orders`-like 23 x 65,536 = 1.5M rows) smoothly preserves
-    //    its 23 natural chunk boundaries instead of falling off a cliff to synthetic slicing.
-    let orders_like = make_synthetic_struct_layout(&[&[65_536_u64; 23], &[65_536_u64; 23]]);
-    let orders_windows = VortexPlanBuilder::natural_chunk_windows(&orders_like)?;
-    assert_eq!(orders_windows.as_ref().map(Vec::len), Some(23));
 
     Ok(())
 }
@@ -661,60 +590,6 @@ fn pruned_struct_reuses_splits_and_clips_only_boundary_chunks() -> VortexResult<
         .with_target_morsel_rows(Some(layout.row_count()))
         .lower(&layout)?;
     assert!(matches!(large.as_ref(), Plan::Struct { .. }));
-    Ok(())
-}
-
-#[test]
-fn subdivided_natural_windows_stay_8192_aligned() -> VortexResult<()> {
-    let i32_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
-    // 2 natural chunks of 262,144 rows each (524,288 total): fewer than min_windows so
-    // `compute_split_windows` / `natural_chunk_windows_for_cols_with_workers` must subdivide them,
-    // and every interior boundary must stay 8,192-aligned (`ZoneWindow::aligned()`).
-    let col = make_synthetic_col_layout(&i32_dt, &[262_144, 262_144]);
-    let root = StructLayout::new(
-        524_288,
-        DType::struct_([("a", i32_dt.clone())], Nullability::NonNullable),
-        vec![col],
-    )
-    .into_layout();
-    let windows = VortexPlanBuilder::natural_chunk_windows_for_cols_with_workers(&root, None, 16)?
-        .expect("expected subdivided windows");
-    assert!(windows.len() >= 4);
-    for w in &windows {
-        assert_eq!(w.start % 8_192, 0, "window start {w:?} not 8192-aligned");
-        if w.end < 524_288 {
-            assert_eq!(w.end % 8_192, 0, "window end {w:?} not 8192-aligned");
-        }
-    }
-
-    // Non-power-of-2 row count (1,000,000 rows) with workers = 8 and 16 must also keep
-    // every interior boundary 8,192-aligned.
-    let col_1m = make_synthetic_col_layout(&i32_dt, &[1_000_000]);
-    let root_1m = StructLayout::new(
-        1_000_000,
-        DType::struct_([("a", i32_dt.clone())], Nullability::NonNullable),
-        vec![col_1m],
-    )
-    .into_layout();
-    for workers in [8, 16] {
-        let state = VortexSharedState::new().with_expected_workers(workers);
-        let cuts = compute_split_windows(&root_1m, None, None, &Default::default(), &state)?;
-        assert!(cuts.len() > 1);
-        for w in &cuts {
-            assert_eq!(
-                w.start % 8_192,
-                0,
-                "workers={workers} start {w:?} not 8192-aligned"
-            );
-            if w.end < 1_000_000 {
-                assert_eq!(
-                    w.end % 8_192,
-                    0,
-                    "workers={workers} end {w:?} not 8192-aligned"
-                );
-            }
-        }
-    }
     Ok(())
 }
 

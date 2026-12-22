@@ -25,6 +25,7 @@ mod index;
 mod parts;
 pub(crate) mod request;
 mod snapshot;
+mod splits;
 mod zones;
 
 use std::fmt;
@@ -44,6 +45,7 @@ pub use self::request::{
 };
 pub(crate) use self::request::{OpenSnapshot, SubtreeRequest};
 pub use self::snapshot::DirectorySnapshot;
+pub use self::splits::SplitFields;
 pub use self::zones::ZoneAnswers;
 use crate::io::ObjectSpec;
 pub use crate::plan::demand::SubtreeDemand;
