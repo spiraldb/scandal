@@ -46,5 +46,5 @@ foreach(THIRD_PARTY_INCLUDE ${DUCKDB_THIRD_PARTY_INCLUDES})
 endforeach()
 
 # Auto-discover C++ source files
-file(GLOB CPP_SOURCES "*.cpp" "../adapter/cpp/*.cpp")
+file(GLOB CPP_SOURCES "*.cpp" "rules/*.cpp" "../adapter/cpp/*.cpp")
 add_library(vortex ${CPP_SOURCES})

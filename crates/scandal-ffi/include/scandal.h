@@ -140,8 +140,39 @@ size_t scandal_splits_len(const ScandalSplits *splits);
 void scandal_splits_free(ScandalSplits *splits);
 
 /**
+ * Fixed-width row-order guarantee requested for a scan.
+ * Stored as `uint32_t` in `ScandalScanOptions` to avoid compiler-dependent C enum widths
+ * and ensure invalid values are safely rejected with `SCANDAL_INVALID_ARG`.
+ */
+typedef uint32_t ScandalScanOrder;
+enum {
+    SCANDAL_SCAN_UNORDERED = 0,
+    SCANDAL_SCAN_ROW_ORDERED = 1,
+    SCANDAL_SCAN_REVERSE_ROW_ORDERED = 2,
+};
+
+/**
+ * Optional scan configuration for `scandal_scan_open_with_options` and
+ * `scandal_scan_open_split_with_options`.
+ *
+ * Prefer `scandal_scan_options_default()` over zero-initialization, since `limit = 0`
+ * means "emit 0 rows" while `limit = -1` means "no row limit".
+ */
+typedef struct ScandalScanOptions {
+    ScandalScanOrder order;
+    int64_t limit;
+    size_t num_workers;
+} ScandalScanOptions;
+
+/**
+ * Returns default `ScandalScanOptions` (`order = SCANDAL_SCAN_UNORDERED`,
+ * `limit = -1`, `num_workers = 0`).
+ */
+ScandalScanOptions scandal_scan_options_default(void);
+
+/**
  * Opens a full-table scan and populates `out_stream` (Arrow C Stream Interface).
- * Pass `projected_cols = NULL` or `num_cols = 0` for all columns; `limit < 0` for no limit.
+ * Pass `num_cols = 0` (with `projected_cols = NULL`) for all columns; `limit < 0` for no limit.
  */
 ScandalStatus scandal_scan_open(
     ScandalRuntime *runtime,
@@ -149,6 +180,19 @@ ScandalStatus scandal_scan_open(
     const char *const *projected_cols,
     size_t num_cols,
     int64_t limit,
+    struct ArrowArrayStream *out_stream,
+    ScandalError *out_err);
+
+/**
+ * Opens a full-table scan with explicit `ScandalScanOptions`.
+ * Pass `num_cols = 0` (with `projected_cols = NULL`) for all columns.
+ */
+ScandalStatus scandal_scan_open_with_options(
+    ScandalRuntime *runtime,
+    const ScandalTable *table,
+    const char *const *projected_cols,
+    size_t num_cols,
+    const ScandalScanOptions *options,
     struct ArrowArrayStream *out_stream,
     ScandalError *out_err);
 
@@ -164,7 +208,22 @@ ScandalStatus scandal_scan_open_split(
     struct ArrowArrayStream *out_stream,
     ScandalError *out_err);
 
-/** Opens a RandomProbe handle on `table` with optional column projection. */
+/** Opens a scan over a single split from `splits` with explicit `ScandalScanOptions`. */
+ScandalStatus scandal_scan_open_split_with_options(
+    ScandalRuntime *runtime,
+    const ScandalTable *table,
+    const ScandalSplits *splits,
+    size_t split_idx,
+    const char *const *projected_cols,
+    size_t num_cols,
+    const ScandalScanOptions *options,
+    struct ArrowArrayStream *out_stream,
+    ScandalError *out_err);
+
+/**
+ * Opens a RandomProbe handle on `table` with optional column projection.
+ * Pass `num_cols = 0` (with `projected_cols = NULL`) for all columns.
+ */
 ScandalStatus scandal_probe_open(
     ScandalRuntime *runtime,
     const ScandalTable *table,

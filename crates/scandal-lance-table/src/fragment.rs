@@ -12,12 +12,14 @@ use scandal::RowDomain;
 use scandal::format::ExpansionRequest;
 use scandal::io::ObjectSpec;
 use scandal::plan::{
-    AsyncLeafNode, ConstantLeaf, FieldMaskExt, FieldSource, IoContext, LazyNode, Plan, RowSet,
+    AggRequest, AsyncLeafNode, ConstantLeaf, FieldMaskExt, FieldSource, IoContext, LazyNode, Plan,
+    RowSet,
 };
 use scandal_lance_file::{LanceFile, LanceFormat};
 use tokio::sync::OnceCell;
 use vortex_array::ArrayRef;
 use vortex_array::dtype::{DType, FieldMask};
+use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use crate::deletes::Deletes;
@@ -155,6 +157,21 @@ impl LazyNode for FragmentNode {
     }
     fn row_domain(&self) -> RowDomain {
         RowDomain::Exact(self.fields.rows)
+    }
+    fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
+        request
+            .is_row_count()
+            .then(|| request.try_satisfy_from_zone_stats(None, self.fields.rows, None))
+            .flatten()
+    }
+    fn exact_summary_with_budget(
+        &self,
+        request: &AggRequest,
+        max_summaries: usize,
+    ) -> Option<Scalar> {
+        (max_summaries > 0)
+            .then(|| self.exact_summary(request))
+            .flatten()
     }
     fn proves_all_rows_visible(&self) -> bool {
         true

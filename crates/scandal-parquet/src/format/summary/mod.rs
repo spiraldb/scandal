@@ -6,14 +6,17 @@ mod list;
 mod tests;
 
 use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
+use scandal::compile::ZoneStats;
 use scandal::plan::MetadataRequest;
+use vortex_array::aggregate_fn::fns::count::Count;
+use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
+use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_session::VortexSession;
 
 use super::ParquetFile;
-use scandal::compile::ZoneStats;
-use vortex_array::dtype::DType;
+use crate::{ParquetSchemaMap, ParquetStatsExtractor};
 
 fn known_counts(mut stats: ZoneStats, dtype: &DType) -> ZoneStats {
     if !dtype.is_nullable() {
@@ -24,7 +27,6 @@ fn known_counts(mut stats: ZoneStats, dtype: &DType) -> ZoneStats {
     }
     stats
 }
-use crate::{ParquetSchemaMap, ParquetStatsExtractor};
 
 impl ParquetFile {
     /// Answers `request` from the footer, or `None` when any row group cannot.
@@ -32,7 +34,11 @@ impl ParquetFile {
         if request.input().is_none() {
             return request.metadata_partial(None, self.row_count, None);
         }
-        if !request.compares_extrema() && !request.is::<NullCount>() {
+        if !request.compares_extrema()
+            && !request.is::<NullCount>()
+            && !request.is::<Count>()
+            && !request.is::<NanCount>()
+        {
             let MetadataRequest::Exact(agg) = request else {
                 return None;
             };

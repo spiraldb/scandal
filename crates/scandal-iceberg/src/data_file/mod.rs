@@ -255,8 +255,10 @@ impl IcebergDataFile {
 
 impl LazyNode for IcebergDataFile {
     fn is_reusable_metadata(&self) -> bool {
-        // A host-provided positional callback has no restartability contract.
-        !matches!(self.deletes, Some(IcebergDeletes::Positional(_)))
+        match &self.deletes {
+            Some(IcebergDeletes::Positional(source)) => source.is_reusable_metadata(),
+            Some(IcebergDeletes::PuffinDv(_)) | None => true,
+        }
     }
 
     fn accepts_root_deletes(&self) -> bool {

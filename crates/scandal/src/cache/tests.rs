@@ -34,6 +34,7 @@ use crate::plan::{
     lit, lt, select,
 };
 
+use super::fingerprint::is_deterministic_scalar_fn as pure;
 use super::{
     AlwaysStorePolicy, CacheKey, CacheLookupCandidate, CacheNamespace, CachePolicy,
     CacheStoreCandidate, CanonicalFingerprint, CostBenefitPolicy, KvCache, PlanCacheIdentity,
@@ -951,4 +952,50 @@ fn plan_cache_identity_propagates_through_indexed_and_fails_closed_on_deleted() 
     let combined = deleted_known.cache_identity().expect("combined identity");
     assert_eq!(combined.delete_digest, Some([0xAB; 32]));
     assert_ne!(combined.fingerprint_bytes(), base_id.fingerprint_bytes());
+}
+
+/// Upgrading Vortex can change evaluated values and add scalar functions. This fails until
+/// someone reviews new functions for determinism, updates `EVAL_SEMANTICS_VORTEX_REV`, and bumps
+/// `EVAL_SEMANTICS_EPOCH` if any evaluated value can differ.
+#[test]
+fn eval_semantics_epoch_is_reviewed_for_the_pinned_vortex_revision() {
+    let manifest = include_str!("../../../../Cargo.toml");
+    let pinned = manifest
+        .lines()
+        .find(|line| line.trim_start().starts_with("vortex-array ="))
+        .and_then(|line| line.split("rev = \"").nth(1))
+        .and_then(|rest| rest.split('"').next())
+        .expect("workspace pins vortex-array by rev");
+    assert_eq!(
+        pinned,
+        super::fingerprint::EVAL_SEMANTICS_VORTEX_REV,
+        "Vortex revision changed: review new scalar functions for determinism, update \
+         EVAL_SEMANTICS_VORTEX_REV and bump EVAL_SEMANTICS_EPOCH if evaluation can differ"
+    );
+}
+
+#[test]
+fn only_pure_vortex_builtins_are_deterministic() {
+    for id in [
+        "vortex.compare",
+        "vortex.like",
+        "vortex.cast",
+        "vortex.list.contains",
+    ] {
+        assert!(pure(id), "{id}");
+    }
+    for id in [
+        "vortex.row_idx",
+        "vortex.row_count",
+        "vortex.plan.take",
+        "vortex.dynamic",
+        "vortex.dynamic_expression",
+        "vortex.datafusion.residual_predicate",
+        "vortex.test.counter",
+        "host.coalesce_zero_eq",
+        "spiral.blob_read",
+        "vortexish.compare",
+    ] {
+        assert!(!pure(id), "{id}");
+    }
 }

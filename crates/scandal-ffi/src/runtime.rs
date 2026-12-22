@@ -17,6 +17,12 @@ use crate::error::{
 };
 use crate::io::{CallbackIoDriver, ScandalIoCallbacks};
 
+/// Default per-object I/O concurrency when the caller passes `max_concurrent_ops = 0`.
+const DEFAULT_MAX_CONCURRENT_OPS: usize = 8;
+
+/// Maximum completed I/O requests drained per synchronous `HostIoDriver::drive_sync` poll.
+pub(crate) const SYNC_DRIVE_POLL_BATCH: usize = 64;
+
 /// Opaque runtime handle owning `ScanRuntime` and the configured `HostIoDriver`.
 pub struct ScandalRuntime {
     pub(crate) inner: Arc<ScanRuntime>,
@@ -46,7 +52,7 @@ impl ScandalRuntime {
             })?;
         }
         let concurrency = if max_concurrent_ops == 0 {
-            8
+            DEFAULT_MAX_CONCURRENT_OPS
         } else {
             max_concurrent_ops
         };

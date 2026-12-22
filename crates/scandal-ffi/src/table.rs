@@ -27,7 +27,7 @@ use vortex_session::VortexSession;
 use crate::error::{
     FfiResult, ScandalError, ScandalStatus, cstr_to_str, ffi_guard, ffi_void_guard,
 };
-use crate::runtime::ScandalRuntime;
+use crate::runtime::{SYNC_DRIVE_POLL_BATCH, ScandalRuntime};
 
 /// Opaque opened table handle (Vortex or Parquet) ready for splitting, scanning, or probing.
 pub struct ScandalTable {
@@ -35,7 +35,6 @@ pub struct ScandalTable {
     pub(crate) schema: SchemaRef,
     pub(crate) io_driver: Arc<dyn HostIoDriver>,
     object_lease: ObjectLease,
-    pub(crate) _file_size: u64,
     pub(crate) runtime: Arc<ScanRuntime>,
 }
 
@@ -58,7 +57,7 @@ where
             }
             Poll::Pending => {
                 let completed = driver
-                    .drive_sync(scheduler, 64)
+                    .drive_sync(scheduler, SYNC_DRIVE_POLL_BATCH)
                     .map_err(|e| (ScandalStatus::Io, e.to_string()))?;
                 if completed == 0 {
                     return Err((
@@ -113,7 +112,7 @@ impl ScandalTable {
 
 /// Retain the opened metadata until the consumer supplies its query.
 fn open_impl(rt: &ScandalRuntime, path: &str, format: &dyn FileFormat) -> FfiResult<ScandalTable> {
-    let (object_lease, file_size) = rt.register_path(path)?;
+    let (object_lease, _file_size) = rt.register_path(path)?;
     let io_driver = rt.io_driver();
     let scheduler = rt.inner.scheduler();
     let spec = scheduler.object_spec(object_lease.id()).ok_or_else(|| {
@@ -148,7 +147,6 @@ fn open_impl(rt: &ScandalRuntime, path: &str, format: &dyn FileFormat) -> FfiRes
         schema: Arc::new(arrow_schema),
         io_driver,
         object_lease,
-        _file_size: file_size,
         runtime: Arc::clone(&rt.inner),
     })
 }
@@ -161,15 +159,16 @@ fn open_parquet_impl(rt: &ScandalRuntime, path: &str) -> FfiResult<ScandalTable>
     open_impl(rt, path, &ParquetFormat::new(ParquetSession::new()))
 }
 
-/// Opens a Vortex file and returns an opaque `ScandalTable*`.
-#[unsafe(no_mangle)]
-#[allow(unsafe_code)]
-pub extern "C" fn scandal_open_vortex_file(
+fn open_file_ffi<F>(
     runtime: *mut ScandalRuntime,
     path: *const c_char,
     out_table: *mut *mut ScandalTable,
     out_err: *mut ScandalError,
-) -> ScandalStatus {
+    open_fn: F,
+) -> ScandalStatus
+where
+    F: FnOnce(&ScandalRuntime, &str) -> FfiResult<ScandalTable>,
+{
     ffi_guard(out_err, || {
         if runtime.is_null() {
             return Err((
@@ -187,11 +186,23 @@ pub extern "C" fn scandal_open_vortex_file(
         let rt = unsafe { &*runtime };
         // SAFETY: `path` is validated in `cstr_to_str`.
         let path_str = unsafe { cstr_to_str(path, "path")? };
-        let table = open_vortex_impl(rt, path_str)?;
+        let table = open_fn(rt, path_str)?;
         // SAFETY: `out_table` was checked non-null.
         unsafe { *out_table = Box::into_raw(Box::new(table)) };
         Ok(())
     })
+}
+
+/// Opens a Vortex file and returns an opaque `ScandalTable*`.
+#[unsafe(no_mangle)]
+#[allow(unsafe_code)]
+pub extern "C" fn scandal_open_vortex_file(
+    runtime: *mut ScandalRuntime,
+    path: *const c_char,
+    out_table: *mut *mut ScandalTable,
+    out_err: *mut ScandalError,
+) -> ScandalStatus {
+    open_file_ffi(runtime, path, out_table, out_err, open_vortex_impl)
 }
 
 /// Opens a Parquet file and returns an opaque `ScandalTable*`.
@@ -203,28 +214,7 @@ pub extern "C" fn scandal_open_parquet_file(
     out_table: *mut *mut ScandalTable,
     out_err: *mut ScandalError,
 ) -> ScandalStatus {
-    ffi_guard(out_err, || {
-        if runtime.is_null() {
-            return Err((
-                ScandalStatus::InvalidArg,
-                "runtime must not be null".to_owned(),
-            ));
-        }
-        if out_table.is_null() {
-            return Err((
-                ScandalStatus::InvalidArg,
-                "out_table must not be null".to_owned(),
-            ));
-        }
-        // SAFETY: `runtime` is non-null and valid.
-        let rt = unsafe { &*runtime };
-        // SAFETY: `path` is validated in `cstr_to_str`.
-        let path_str = unsafe { cstr_to_str(path, "path")? };
-        let table = open_parquet_impl(rt, path_str)?;
-        // SAFETY: `out_table` was checked non-null.
-        unsafe { *out_table = Box::into_raw(Box::new(table)) };
-        Ok(())
-    })
+    open_file_ffi(runtime, path, out_table, out_err, open_parquet_impl)
 }
 
 /// Exports the table's Arrow schema into a caller-provided `FFI_ArrowSchema`.

@@ -7,7 +7,6 @@
 //! 4. Join dynamic filter propagation from upstream `HashJoinExec` onto parent columns.
 
 mod exec;
-mod rule;
 
+pub use crate::rules::unnest::ScandalUnnestRule;
 pub use exec::ScandalUnnestExec;
-pub use rule::ScandalUnnestRule;

@@ -8,6 +8,7 @@ use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
+use vortex_array::aggregate_fn::fns::sum::Sum;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::dtype::Nullability;
 use vortex_array::scalar::Scalar;
@@ -120,5 +121,14 @@ fn nonzero_footer_sum_witnesses_non_null_input() -> VortexResult<()> {
         IntegerSum::wide_value(&ask(&file, 1, wide).unwrap())?,
         Some(1)
     );
+    Ok(())
+}
+
+#[test]
+fn footer_answers_sum_from_footer_statistics() -> VortexResult<()> {
+    let sum_fn = Sum.bind(NumericalAggregateOpts::default());
+    let file = write_with_stats(Some(vec![sum_fn.clone(), min()]))?;
+    assert_eq!(ask(&file, 0, sum_fn.clone()), Some(nullable(18_i64)));
+    assert_eq!(ask(&file, 1, sum_fn), Some(nullable(1_i64)));
     Ok(())
 }

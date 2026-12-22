@@ -1,7 +1,13 @@
 use std::sync::Arc;
 
 use arrow58::{
-    array::{Int64Array, StringArray, StructArray},
+    array::{
+        BinaryArray, BooleanArray, Date32Array, Date64Array, Decimal128Array, FixedSizeListArray,
+        Float32Array, Float64Array, Int8Array, Int32Array, Int64Array, LargeStringArray, ListArray,
+        StringArray, StructArray, TimestampMicrosecondArray, UInt64Array,
+    },
+    buffer::OffsetBuffer,
+    datatypes::{DataType, Field},
     record_batch::RecordBatch,
 };
 use bytes::Bytes;
@@ -14,7 +20,9 @@ use scandal::{
     host::{HostIoDriver, MemoryObjectDriver},
     io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec},
     operator::scan::ScanRequest,
-    plan::{ColumnSelection, FieldMask, IoContext, LazyNode, Plan, RowSet, gt, lit, root},
+    plan::{
+        AggRequest, ColumnSelection, FieldMask, IoContext, LazyNode, Plan, RowSet, gt, lit, root,
+    },
     split::WindowedPlan,
 };
 use vortex_array::{ExecutionCtx, field_path};
@@ -220,6 +228,140 @@ async fn submits_before_poll_and_preserves_empty_slots_and_duplicates() -> Vorte
             Bytes::from_static(b"fgh")
         ]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn exact_summary_answers_row_count_and_empty_reads_skip_scheduler() -> VortexResult<()> {
+    let bytes = write(ConcreteFileVersion::V2_2).await.map_err(external)?;
+    let len = bytes.len() as u64;
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let driver = MemoryObjectDriver::for_scheduler(&scheduler);
+    let object = ObjectSpec::new(ObjectIdentity::unique("summary"), 16, None, Some(len));
+    let scope = scheduler.scope();
+    let mut session = scope.session();
+    let mut io = IoContext::new(&scope, &mut session);
+    driver.insert(io.bind_object(&object)?, bytes);
+    let file = drive(&scheduler, &driver, LanceFormat.open_file(&object, &mut io)).await?;
+    let bytes_after_open = driver.total_bytes();
+    let req = AggRequest::row_count();
+    let expected = req.try_satisfy_from_zone_stats(None, ROWS as u64, None);
+    assert!(expected.is_some());
+    assert_eq!(file.exact_summary(&req), expected);
+    assert_eq!(file.exact_summary_with_budget(&req, 0), None);
+    assert_eq!(file.exact_summary_with_budget(&req, 1), expected);
+    assert_eq!(driver.total_bytes(), bytes_after_open);
+
+    let reads = Reads {
+        scope: Arc::new(scheduler.scope()),
+        object: io.bind_object(&object)?,
+        limit: len,
+    };
+    assert!(
+        reads
+            .submit_request(vec![], 0)
+            .await
+            .map_err(external)?
+            .is_empty()
+    );
+    assert_eq!(
+        reads
+            .submit_request(vec![2..2, 5..5], 0)
+            .await
+            .map_err(external)?,
+        vec![Bytes::new(), Bytes::new()]
+    );
+    assert_eq!(driver.total_bytes(), bytes_after_open);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bridge_round_trips_extended_arrow_types() -> VortexResult<()> {
+    let store = ObjectStore::memory();
+    let path = "types.lance".into();
+    let list_values = Arc::new(Int32Array::from(vec![1, 2, 3, 4])) as arrow58::array::ArrayRef;
+    let list = ListArray::new(
+        Arc::new(Field::new("item", DataType::Int32, true)),
+        OffsetBuffer::new(vec![0, 2, 4].into()),
+        list_values,
+        None,
+    );
+    let fsl = FixedSizeListArray::new(
+        Arc::new(Field::new("item", DataType::Float32, true)),
+        2,
+        Arc::new(Float32Array::from(vec![1.0, 2.0, 3.0, 4.0])),
+        None,
+    );
+    let batch = RecordBatch::try_from_iter(vec![
+        ("b", Arc::new(BooleanArray::from(vec![true, false])) as _),
+        ("i8", Arc::new(Int8Array::from(vec![-1, 2])) as _),
+        ("u64", Arc::new(UInt64Array::from(vec![10, 20])) as _),
+        ("f32", Arc::new(Float32Array::from(vec![1.5, -2.5])) as _),
+        ("f64", Arc::new(Float64Array::from(vec![3.25, 4.75])) as _),
+        ("d32", Arc::new(Date32Array::from(vec![1, 2])) as _),
+        ("d64", Arc::new(Date64Array::from(vec![86_400_000, 0])) as _),
+        (
+            "ts",
+            Arc::new(TimestampMicrosecondArray::from(vec![1_000, 2_000]).with_timezone("UTC")) as _,
+        ),
+        (
+            "dec",
+            Arc::new(
+                Decimal128Array::from(vec![12345, -678])
+                    .with_precision_and_scale(10, 2)
+                    .map_err(external)?,
+            ) as _,
+        ),
+        ("s", Arc::new(StringArray::from(vec!["alpha", "beta"])) as _),
+        (
+            "ls",
+            Arc::new(LargeStringArray::from(vec!["gamma", "delta"])) as _,
+        ),
+        (
+            "bin",
+            Arc::new(BinaryArray::from_vec(vec![b"ab", b"cde"])) as _,
+        ),
+        ("list", Arc::new(list) as _),
+        ("fsl", Arc::new(fsl) as _),
+    ])
+    .map_err(external)?;
+    let col_count = batch.num_columns();
+    let schema = Schema::try_from(batch.schema().as_ref()).map_err(external)?;
+    let mut writer = versions::create_writer(
+        ConcreteFileVersion::V2_2,
+        store.create(&path).await.map_err(external)?,
+        schema,
+        FileWriterOptions::default(),
+    )
+    .map_err(external)?;
+    writer.write_batch(&batch).await.map_err(external)?;
+    writer.finish().await.map_err(external)?;
+    let bytes = store.read_one_all(&path).await.map_err(external)?;
+
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let driver = MemoryObjectDriver::for_scheduler(&scheduler);
+    let object = ObjectSpec::new(
+        ObjectIdentity::unique("types"),
+        16,
+        None,
+        Some(bytes.len() as u64),
+    );
+    let scope = scheduler.scope();
+    let mut session = scope.session();
+    let mut io = IoContext::new(&scope, &mut session);
+    driver.insert(io.bind_object(&object)?, bytes);
+    let file = drive(&scheduler, &driver, LanceFormat.open_file(&object, &mut io)).await?;
+    let rows = RowSet::from_range(0..2);
+    for col in 0..col_count {
+        let leaf = file.column(col, &io)?;
+        let array = drive(
+            &scheduler,
+            &driver,
+            leaf.execute(&rows, &[FieldMask::All], &mut io),
+        )
+        .await?;
+        assert_eq!(array.len(), 2, "column {col}");
+    }
     Ok(())
 }
 

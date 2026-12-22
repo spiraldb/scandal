@@ -14,7 +14,8 @@ use lance_table::format::{DeletionFileType, pb};
 use scandal::io::{IoLimits, IoScheduler, ObjectSpec};
 use scandal::operator::scan::{ScanOrder, ScanRequest};
 use scandal::plan::{
-    ColumnSelection, Emit, FieldMask, FieldOrdinal, IoContext, Plan, RowSet, col, lit, lt,
+    AggRequest, ColumnSelection, Emit, FieldMask, FieldOrdinal, IoContext, Plan, RowSet, col, lit,
+    lt,
 };
 use scandal_tokio::{ScanArrayStream, ScanRuntime};
 use vortex_array::ExecutionCtx;
@@ -125,8 +126,15 @@ async fn compare(
         .await?;
     assert_eq!(table.version(), dataset.version_id());
     let plan = table.plan();
+    let count_req = AggRequest::row_count();
     if version.is_some() {
+        assert_eq!(
+            plan.exact_summary(&count_req),
+            count_req.try_satisfy_from_zone_stats(None, 24_000, None)
+        );
         independent_opens(&plan).await;
+    } else {
+        assert_eq!(plan.exact_summary(&count_req), None);
     }
     if key_only {
         // Even an explicitly projected sibling must stay unopened when the

@@ -187,7 +187,8 @@ impl CallbackIoDriver {
                     .map_err(|(_, msg)| vortex_err!("{msg}"))?;
                 let want = u64::from(len).min(size);
                 let offset = size.saturating_sub(want);
-                let read_len = usize::try_from(want).unwrap_or(usize::MAX);
+                let read_len = usize::try_from(want)
+                    .map_err(|_| vortex_err!("suffix read length {want} overflows usize"))?;
                 let buffer = self.read_range_sync_raw(pr.object, offset, read_len)?;
                 Ok(PhysicalReadResult::new(buffer, Some(size)))
             }

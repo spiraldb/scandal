@@ -62,6 +62,7 @@ fn sum_state(column: &ArrowArrayRef, target: &Field) -> DFResult<ArrowArrayRef> 
 
 pub(super) fn convert_raw_group_by_record_batch(
     raw_batch: &RecordBatch,
+    num_keys: usize,
     aggs: &[ScandalAggExpr],
     output_schema: &SchemaRef,
 ) -> DFResult<RecordBatch> {
@@ -71,7 +72,8 @@ pub(super) fn convert_raw_group_by_record_batch(
     }
     // AVG contributes two slots on both sides. Every other aggregate
     // contributes one, even when the native state is a struct.
-    if raw_batch.num_columns() == 0 || raw_batch.num_columns() != output_schema.fields().len() {
+    if raw_batch.num_columns() < num_keys || raw_batch.num_columns() != output_schema.fields().len()
+    {
         return Err(DataFusionError::Internal(format!(
             "Emit::grouped_aggregate produced {} columns for {} DataFusion fields",
             raw_batch.num_columns(),
@@ -80,10 +82,12 @@ pub(super) fn convert_raw_group_by_record_batch(
     }
 
     let mut columns: Vec<ArrowArrayRef> = Vec::with_capacity(output_schema.fields().len());
-    columns.push(reconcile_column_array(
-        raw_batch.column(0),
-        output_schema.field(0),
-    )?);
+    for key_idx in 0..num_keys {
+        columns.push(reconcile_column_array(
+            raw_batch.column(key_idx),
+            output_schema.field(key_idx),
+        )?);
+    }
 
     for agg in aggs {
         let idx = columns.len();

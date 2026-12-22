@@ -26,7 +26,7 @@
 //!   sharing a single `Arc<Scan>` + `Arc<SharedIoPump>` + `SegmentBudget` across all `P` DataFusion
 //!   output partitions, absorbing static filters, `LIMIT` (`fetch`), TopK zone ordering, and runtime
 //!   `HashJoinExec` / `SortExec` `DynamicFilterPhysicalExpr` pushdown.
-//! - [`optimizer`] ([`ScandalOptimizerRules::default()`] / [`SessionStateBuilderExt::with_scandal_optimizer_rules`] /
+//! - [`rules`] ([`ScandalOptimizerRules::default()`] / [`SessionStateBuilderExt::with_scandal_optimizer_rules`] /
 //!   [`register_scandal_rules`]): [`ScandalUnnestRule`] ([`ScandalUnnestExec`]),
 //!   [`AggregatePushdownRule`] ([`ScandalAggExec`] & [`ScandalGroupByExec`]),
 //!   [`NestedFieldProjectionRule`], [`TopKZoneOrderRule`], and (`#[cfg(feature = "probe")]`)
@@ -49,13 +49,10 @@
 //! Reset a physical plan only after its previous execution has ended.
 
 pub mod agg_exec;
-pub mod agg_pushdown;
 pub mod convert;
 pub mod exec;
 pub mod expr;
 pub mod group_by_exec;
-pub mod nested_proj;
-pub mod optimizer;
 #[cfg(feature = "probe")]
 pub mod probe_exec;
 pub mod provider;
@@ -72,24 +69,22 @@ pub use expr::{
 };
 pub use group_by_exec::ScandalGroupByExec;
 #[cfg(feature = "probe")]
-pub use optimizer::SortedProbeJoinRule;
-pub use optimizer::{
-    AggregatePushdownRule, NestedFieldProjectionRule, ScandalOptimizerRules,
-    SessionStateBuilderExt, TopKZoneOrderRule, register_scandal_rules, scandal_optimizer_rules,
-};
-#[cfg(feature = "probe")]
 pub use probe_exec::{ScandalSortedProbeExec, ScandalSortedProbeTelemetry};
 pub use provider::{
     ScandalObjectEntry, ScandalStorage, ScandalTable, ScandalTableConfig, ScandalTableProvider,
     default_scandal_session,
 };
+#[cfg(feature = "probe")]
+pub use rules::SortedProbeJoinRule;
 pub use rules::{
-    MembershipIndex, RuntimeBloomAttachment, RuntimeBloomFilterPushdown, RuntimeBloomTelemetry,
-    ScandalProbeHydrateExec, ScandalProbeHydrateTelemetry, TopKLateMaterializeProbeRule,
-    register_scandal_new_rules, scandal_new_rules,
+    AggregatePushdownRule, MembershipIndex, NestedFieldProjectionRule, RuntimeBloomAttachment,
+    RuntimeBloomFilterPushdown, RuntimeBloomTelemetry, ScandalOptimizerRules,
+    ScandalProbeHydrateExec, ScandalProbeHydrateTelemetry, ScandalUnnestRule,
+    SessionStateBuilderExt, TopKLateMaterializeProbeRule, TopKZoneOrderRule,
+    register_scandal_new_rules, register_scandal_rules, scandal_new_rules, scandal_optimizer_rules,
 };
 pub use runtime::DataFusionMemoryAccountant;
 pub use scandal::host::HostScanTelemetry;
 pub use scandal::{HostMemoryAccountant, ScanKvCache};
 pub use table_function::{FileArguments, ScandalTableFunction};
-pub use unnest::{ScandalUnnestExec, ScandalUnnestRule};
+pub use unnest::ScandalUnnestExec;

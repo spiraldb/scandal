@@ -22,14 +22,15 @@ use scandal::{
     format::{ExpansionRequest, FileFormat, FooterLayout},
     io::{ObjectId, ObjectSpec},
     plan::{
-        AsyncLeafNode, FieldMask, FieldMaskExt, FieldSource, IoContext, LazyNode, Plan, RowSet,
+        AggRequest, AsyncLeafNode, FieldMask, FieldMaskExt, FieldSource, IoContext, LazyNode, Plan,
+        RowSet,
     },
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, OnceLock},
 };
-use vortex_array::{ArrayRef, Canonical, IntoArray, dtype::DType};
+use vortex_array::{ArrayRef, Canonical, IntoArray, dtype::DType, scalar::Scalar};
 use vortex_error::{VortexError, VortexResult, vortex_ensure, vortex_err};
 
 pub use bridge::schema_dtype;
@@ -192,6 +193,21 @@ impl LazyNode for LanceFile {
     fn row_domain(&self) -> RowDomain {
         RowDomain::Exact(self.directory.rows)
     }
+    fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
+        request
+            .is_row_count()
+            .then(|| request.try_satisfy_from_zone_stats(None, self.directory.rows, None))
+            .flatten()
+    }
+    fn exact_summary_with_budget(
+        &self,
+        request: &AggRequest,
+        max_summaries: usize,
+    ) -> Option<Scalar> {
+        (max_summaries > 0)
+            .then(|| self.exact_summary(request))
+            .flatten()
+    }
     fn dtype(&self) -> &DType {
         &self.dtype
     }
@@ -308,7 +324,7 @@ impl AsyncLeafNode for Column {
                 }),
                 cache: Arc::new(LanceCache::no_cache()),
                 decoder_plugins: Arc::new(DecoderPlugins {}),
-                batch_size: u32::try_from(rows.len())?,
+                batch_size: u32::try_from(rows.len()).unwrap_or(u32::MAX),
                 batch_size_bytes: None,
                 decoder_config: DecoderConfig {
                     inline_scheduling: Some(true),
