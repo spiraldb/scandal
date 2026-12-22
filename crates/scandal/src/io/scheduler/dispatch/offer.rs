@@ -210,9 +210,17 @@ impl ReadOffer {
                         }
                         c
                     });
-                let (physical, member_keys) = stripe_demand
-                    .plan_coalesced_range(placement, offset, len, alignment, config, session);
-                if scheduler.requires_in_place(placement)
+                let requires_in_place = scheduler.requires_in_place(placement);
+                let (physical, member_keys) = stripe_demand.plan_coalesced_range(
+                    placement,
+                    offset,
+                    len,
+                    alignment,
+                    config,
+                    session,
+                    requires_in_place,
+                );
+                if requires_in_place
                     && (!stripe_demand.accepts_backing(physical, &member_keys, physical.len())
                         || member_keys.iter().any(|key| {
                             !physical.preserves_alignment(key.0)

@@ -143,6 +143,7 @@ fn coalescing_cost() {
                     Alignment::new(1),
                     Some(layout.config()),
                     None,
+                    false,
                 ))
             };
             let _ = plan();

@@ -93,7 +93,7 @@ impl ScanWorker {
             .and_then(SegmentBudget::input_progress_guard)
     }
 
-    pub(super) fn poll_turn(
+    pub(super) fn poll_turn<const INLINE: bool>(
         &mut self,
         await_input: bool,
         turn: &mut Option<InputProgressGuard>,
@@ -123,7 +123,7 @@ impl ScanWorker {
             })
         } else {
             pulling = await_input;
-            let polled = self.poll_inner();
+            let polled = self.poll_inner::<INLINE>();
             let mut step = self
                 .settle_input(polled)?
                 .unwrap_or(ReadyStep::Report(ScanWorkerProgress::Done));
@@ -334,7 +334,7 @@ impl ScanWorker {
         }
         let completed = result.and_then(|output| self.complete_inner::<INLINE>(output));
         let out = self.settle_input(completed)?.flatten();
-        if self.registration.needs_input() {
+        if !INLINE && self.registration.needs_input() {
             self.flush_io_if_dirty();
         }
         self.wake_queue.notify_all();

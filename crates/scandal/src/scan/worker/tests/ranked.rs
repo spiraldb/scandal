@@ -462,7 +462,7 @@ fn ranked_resident_zones_bound_startup_like_partition_ranking_hints() -> VortexR
                 eprintln!(
                     "zoned={zoned} first={rows:?} positions={positions} built={built} scored={scored} probes={probes}"
                 );
-                assert!(positions < 128, "{positions} positional lookups");
+                assert!(positions < window * 2, "{positions} positional lookups");
                 assert!(built <= window);
                 if zoned {
                     assert_eq!(scored, 0);
@@ -633,8 +633,61 @@ fn billion_indexed_positions_start_with_and_without_a_pending_threshold() -> Vor
             [SubtreeRanking::WINDOW as i64 - 1]
         );
         assert_eq!(evidence.0.load(Ordering::Relaxed), SubtreeRanking::WINDOW);
-        assert!(source.positions.load(Ordering::Relaxed) < 128);
+        assert!(source.positions.load(Ordering::Relaxed) < SubtreeRanking::WINDOW * 2);
         assert_eq!(source.built.load(Ordering::Relaxed), 1);
     }
+    Ok(())
+}
+
+#[test]
+fn subtree_ranking_bind_enables_zone_ranking_and_ranks_100_files_globally() -> VortexResult<()> {
+    let dtype = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["x"]),
+            vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    // 1. Direct `SubtreeRanking::descending` defaults to `DEFAULT_MIN_ZONE_ROWS`, while
+    //    `SubtreeRanking::bind` (from explicit `ZoneRankingHint`) enables fine-grained zones
+    //    (e.g. 8K-row Vortex zones) via `min_zone_rows == 1`.
+    let default_rank = SubtreeRanking::descending(col("x").bind(&dtype)?);
+    assert_eq!(
+        default_rank.min_zone_rows,
+        SubtreeRanking::DEFAULT_MIN_ZONE_ROWS
+    );
+    let hint = crate::format::ZoneRankingHint {
+        column: crate::plan::FieldOrdinal(0),
+        descending: true,
+        nulls_first: false,
+    };
+    let bound = SubtreeRanking::bind(&dtype, hint).expect("bound ranking");
+    assert_eq!(bound.min_zone_rows, 1);
+
+    // 2. A 100-file table must rank file 99 first instead of hiding files 64..100 behind WINDOW=64.
+    let source = Arc::new_cyclic(|owner| RankedSource {
+        owner: owner.clone(),
+        count: 100,
+        dtype: dtype.clone(),
+        positions: AtomicUsize::default(),
+        complete: true,
+        scored: AtomicUsize::default(),
+        built: AtomicUsize::default(),
+        files: true,
+    });
+    let input = Arc::new(Plan::Concat(crate::plan::PartitionSequence::OnDemand(
+        source,
+    )));
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
+    let scan = Scan::builder_with_scheduler(
+        input,
+        ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)),
+        scheduler.clone(),
+        ScanOrder::Unordered,
+    )?
+    .with_subtree_ranking(bound)
+    .with_row_limit(1)
+    .start();
+    assert_eq!(drain_scan_i64(&scan, &scheduler)?, [99]);
     Ok(())
 }

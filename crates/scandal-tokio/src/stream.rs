@@ -135,12 +135,17 @@ impl ScanArrayStream {
         self
     }
 
-    /// Overrides the `ChunkedArray` coalescing row target (default `8_192`, or `1` for ordered/limited).
+    /// Overrides the `ChunkedArray` coalescing row target (default `8_192`, or `1` for ordered/limited/feedback).
     /// Coalescing stops at a scheduling boundary, even below the target.
-    /// Segmented output and scalar partials always preserve each handoff.
+    /// Ordered, limited, feedback-driven, segmented, and scalar-partial scans always preserve `1`-row latency mode.
     #[must_use]
     pub fn with_target_batch_rows(mut self, target_batch_rows: usize) -> Self {
-        if !self.scan.has_output_segments() && self.scan.partial_output_dtype().is_none() {
+        if !self.scan.has_output_segments()
+            && self.scan.partial_output_dtype().is_none()
+            && self.scan.order_mode() == ScanOrder::Unordered
+            && self.scan.requested_limit().is_none()
+            && !self.scan.has_result_feedback()
+        {
             self.target_batch_rows = target_batch_rows.max(1);
         }
         self
@@ -210,7 +215,7 @@ impl Default for Turn {
 }
 
 impl Turn {
-    fn expired(&self) -> bool {
+    pub(crate) fn expired(&self) -> bool {
         self.remaining == 0
     }
 
@@ -229,37 +234,33 @@ impl Turn {
         if self.expired() {
             return Ok(ScanWorkerProgress::Yield);
         }
-        let start = *self.started.get_or_insert_with(Instant::now);
-        loop {
-            let before = self.remaining;
-            let mut executor = PumpExecutor {
-                pump,
-                remaining: &mut self.remaining,
-                buffered,
-                interval: self.interval,
-            };
-            let chunk_budget = executor.compute_budget();
-            let step = worker.drive(ctx, &mut executor)?;
-            if !self.interval.is_zero() && start.elapsed() >= self.interval {
-                self.remaining = 0;
-            } else if self.remaining == before {
-                self.remaining -= 1;
-            } else if matches!(step, ScanWorkerProgress::Yield)
-                && before - self.remaining == chunk_budget
-                && !self.expired()
-            {
-                continue;
-            }
-            return Ok(step);
+        let check_timer = !self.interval.is_zero() && self.interval != Duration::MAX;
+        let start = check_timer.then(|| *self.started.get_or_insert_with(Instant::now));
+        let before = self.remaining;
+        let session_id = worker.session_id();
+        let mut executor = PumpExecutor {
+            pump,
+            session_id,
+            remaining: &mut self.remaining,
+            buffered,
+        };
+        let step = worker.drive(ctx, &mut executor)?;
+        if start.is_some_and(|t| t.elapsed() >= self.interval)
+            && !(before == COMPUTE_PER_TURN && matches!(step, ScanWorkerProgress::Blocked(_)))
+        {
+            self.remaining = 0;
+        } else if self.remaining == before {
+            self.remaining -= 1;
         }
+        Ok(step)
     }
 }
 
 struct PumpExecutor<'a> {
     pump: &'a Arc<SharedIoPump>,
+    session_id: scandal::io::SessionId,
     remaining: &'a mut usize,
     buffered: bool,
-    interval: Duration,
 }
 
 impl WorkerExecutor for PumpExecutor<'_> {
@@ -267,18 +268,7 @@ impl WorkerExecutor for PumpExecutor<'_> {
         self.buffered
     }
     fn compute_budget(&self) -> usize {
-        if self
-            .pump
-            .scheduler()
-            .budget()
-            .is_some_and(|b| b.accountant().is_some())
-            || self.interval.is_zero()
-            || self.interval == Duration::MAX
-        {
-            *self.remaining
-        } else {
-            (*self.remaining).min(4)
-        }
+        *self.remaining
     }
 
     fn before_compute(&mut self) -> VortexResult<()> {
@@ -289,7 +279,7 @@ impl WorkerExecutor for PumpExecutor<'_> {
 
     #[inline]
     fn kick_io(&mut self) {
-        self.pump.kick();
+        self.pump.kick_for_session(self.session_id);
     }
 }
 
@@ -354,9 +344,10 @@ impl Stream for ScanArrayStream {
                     // A host can discard next() after a self-wake. No
                     // runnable promise survives the executor turn.
                     worker.pause();
-                    this.pump.kick();
+                    this.pump.kick_for_session(worker.session_id());
                     if let Some(batch) = this.flush_pending() {
-                        this.yield_next = true;
+                        this.yield_next = this.turn.interval.is_zero();
+                        this.turn.reset();
                         return Poll::Ready(Some(Ok(batch)));
                     }
                     this.turn.reset();
@@ -368,11 +359,23 @@ impl Stream for ScanArrayStream {
                     // lookahead as indispensable or resume this worker.
                     if !this.pending_batches.is_empty() {
                         worker.pause();
-                        this.pump.kick();
+                        this.pump.kick_for_session(worker.session_id());
                         if let Some(batch) = this.flush_pending() {
                             this.yield_next = this.turn.interval.is_zero();
                             return Poll::Ready(Some(Ok(batch)));
                         }
+                        continue;
+                    }
+                    // Do not synchronously acquire a fresh input grant right before the turn
+                    // expires and yields without consuming it.
+                    if this.turn.expired() && this.pump.io_driver().supports_inline_reads() {
+                        worker.pause();
+                        this.turn.reset();
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    this.pump.kick_for_session(worker.session_id());
+                    if waiter.has_advanced() {
                         continue;
                     }
                     this.pump.kick();

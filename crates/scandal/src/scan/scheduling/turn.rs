@@ -365,16 +365,18 @@ impl WorkerScheduler {
             demand,
             // Until the bound arrives, only coalesce tiny remote reads.
             // Once the predicate can filter, overlap adjacent chunks within
-            // the same task and byte budgets, rechecking at every claim.
-            overlap_chunks: self.rtt_ns >= ObjectLatencyProfile::HIGH_LATENCY_RTT_NS
-                && !demand.prefix
+            // the same task and byte budgets on both NVMe and remote storage,
+            // rechecking at every claim.
+            overlap_chunks: !demand.prefix
                 && pipeline.pending_expansions == 0
                 && (1..REMOTE_CHUNK_WINDOW).contains(&tasks.pending_count)
                 && tasks.ready_count == 0
                 && match demand.feedback {
                     Feedback::BoundPredicate => true,
                     Feedback::InitialFilter | Feedback::AwaitingInitialBound => {
-                        tasks.pending_bytes == tasks.pending_count.saturating_mul(MIN_PENDING_BYTES)
+                        self.rtt_ns >= ObjectLatencyProfile::HIGH_LATENCY_RTT_NS
+                            && tasks.pending_bytes
+                                == tasks.pending_count.saturating_mul(MIN_PENDING_BYTES)
                     }
                     Feedback::None | Feedback::Revisit => false,
                 },

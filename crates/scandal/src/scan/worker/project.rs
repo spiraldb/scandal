@@ -161,11 +161,10 @@ impl ScanWorker {
         input: ProjectInput,
         mut buffers: ReadBuffers,
     ) -> VortexResult<()> {
-        let declared = match execution.morsel.plan.as_ref() {
-            Plan::Leaf(leaf) => leaf.has_fixed_inputs(),
-            Plan::AsyncLeaf(_) | Plan::Empty { .. } => true,
-            _ => false,
-        };
+        let declared = super::filter::has_only_fixed_input_leaves_for_selection(
+            execution.morsel.plan.as_ref(),
+            input.columns(),
+        );
         if declared {
             let dependencies =
                 execution.leaf_dependencies(&self.compute_snapshot(), input, &mut buffers)?;

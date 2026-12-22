@@ -556,6 +556,7 @@ impl StripeDemand {
     ///
     /// Strictly non-mutating on `entries` and `wanted_ranges`: callers MUST invoke
     /// [`Self::commit_coalesced_members`] only after budget reservation succeeds!
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn plan_coalesced_range(
         &self,
         seed_placement: MemoryPlacement,
@@ -564,6 +565,7 @@ impl StripeDemand {
         seed_align: Alignment,
         cfg: Option<CoalesceConfig>,
         session_filter: Option<SessionId>,
+        requires_in_place: bool,
     ) -> (ByteRead, ReadMemberKeys) {
         let mut members = ReadMemberKeys::new();
         let seed = ByteRead::range_aligned(seed_offset, seed_len, seed_align);
@@ -571,6 +573,32 @@ impl StripeDemand {
         let Some(config) = cfg else {
             return (seed, members);
         };
+        if requires_in_place && !seed_offset.is_multiple_of(usize::from(seed_align) as u64) {
+            return (seed, members);
+        }
+
+        let seed_entry = self.entries.get(&members[0]);
+        let mut owner = None;
+        let mut seed_has_inbox_covered = false;
+        if let Some(entry) = seed_entry {
+            for sink in entry.required_covered_sinks() {
+                match sink {
+                    CompletionSink::Batch { batch, .. } => {
+                        let addr = batch.ptr_addr();
+                        if *owner.get_or_insert(addr) != addr {
+                            return (seed, members);
+                        }
+                    }
+                    CompletionSink::Inbox(..) => {
+                        seed_has_inbox_covered = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if seed_has_inbox_covered {
+            return (seed, members);
+        }
 
         let first = (seed_placement, 0, 0);
         let pivot = (seed_placement, seed_offset, 0);
@@ -587,12 +615,9 @@ impl StripeDemand {
                 .rev()
                 .map(|&(_, offset, len)| (offset, len))
         };
-        // Only a covered batch seed constrains neighbor ownership. Leave
-        // coverage, inbox aliases and late subscribers to accepts_backing.
-        let owner = self
-            .entries
-            .get(&members[0])
-            .and_then(|entry| entry.covered_batch_owners().next());
+        let mut covered_start = seed_offset;
+        let mut covered_end = seed_offset.saturating_add(u64::from(seed_len));
+        let mut committed_align = seed_align;
         let physical = config.group(
             Member {
                 offset: seed_offset,
@@ -603,9 +628,30 @@ impl StripeDemand {
             left,
             |offset, len| {
                 let entry = &self.entries[&(ByteRead::range(offset, len), seed_placement)];
-                session_filter
-                    .is_none_or(|id| entry.has_session(id))
-                    .then(|| entry.alignment())
+                if requires_in_place && entry.has_retry() {
+                    return None;
+                }
+                if !session_filter.is_none_or(|id| entry.has_session(id)) {
+                    return None;
+                }
+                // A covered Inbox cannot share a wider backing, and a flexible seed
+                // must not absorb an incompatible covered batch that would abort the group.
+                if owner.is_none() && entry.required_covered_sinks().next().is_some() {
+                    return None;
+                }
+                if let Some(owner_addr) = owner
+                    && entry.required_covered_sinks().any(|sink| match sink {
+                        CompletionSink::Batch { batch, .. } => batch.ptr_addr() != owner_addr,
+                        CompletionSink::Inbox(..) => true,
+                    })
+                {
+                    return None;
+                }
+                let align = entry.alignment();
+                if requires_in_place && !offset.is_multiple_of(usize::from(align) as u64) {
+                    return None;
+                }
+                Some(align)
             },
             |pending, current| {
                 let keys = pending.iter().chain([&current]).map(|member| {
@@ -614,14 +660,47 @@ impl StripeDemand {
                         seed_placement,
                     )
                 });
-                if let Some(owner) = owner
-                    && keys.clone().any(|key| {
-                        self.entries[&key]
+                if let Some(owner_addr) = owner {
+                    // For a `Covered` (non-replayable direct) batch, every byte of the
+                    // proposed physical span must remain densely covered by `owner_addr`
+                    // slots without uncovered gaps, hints, or start-rounding padding.
+                    let mut spans = SmallVec::<[(u64, u64); 4]>::new();
+                    spans.push((covered_start, covered_end));
+                    let mut phys_start = covered_start;
+                    let mut phys_end = covered_end;
+                    let mut max_align = committed_align;
+                    for member in pending.iter().chain([&current]) {
+                        let key = (
+                            ByteRead::range_aligned(member.offset, member.len, member.alignment),
+                            seed_placement,
+                        );
+                        let m_end = member.offset.saturating_add(u64::from(member.len));
+                        phys_start = phys_start.min(member.offset);
+                        phys_end = phys_end.max(m_end);
+                        max_align = max_align.max(member.alignment);
+                        if self.entries[&key]
                             .covered_batch_owners()
-                            .any(|other| other != owner)
-                    })
-                {
-                    return false;
+                            .any(|o| o == owner_addr)
+                        {
+                            spans.push((member.offset, m_end));
+                        }
+                    }
+                    let step = 1u64 << (max_align.exponent() as u64).min(62);
+                    let aligned_start = phys_start & !(step - 1);
+                    spans.sort_unstable();
+                    let mut end = aligned_start;
+                    for (lo, hi) in spans {
+                        if lo > end {
+                            return false;
+                        }
+                        end = end.max(hi);
+                    }
+                    if end < phys_end {
+                        return false;
+                    }
+                    covered_start = aligned_start;
+                    covered_end = phys_end;
+                    committed_align = max_align;
                 }
                 members.extend(keys);
                 true

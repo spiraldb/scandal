@@ -9,7 +9,7 @@ use crate::scan::steal::StealableTask;
 use crate::sync::{OrderedStep, Waiter};
 
 impl ScanWorker {
-    pub(super) fn poll_inner(&mut self) -> VortexResult<ReadyStep> {
+    pub(super) fn poll_inner<const INLINE: bool>(&mut self) -> VortexResult<ReadyStep> {
         let mut fuel = dispatch::PLANNING_QUANTUM;
         self.accumulators.check_valid()?;
 
@@ -57,10 +57,18 @@ impl ScanWorker {
                 return Ok(ReadyStep::Report(ScanWorkerProgress::Done));
             }
 
-            // 3. If idle locally, steal already-ready in-RAM work (`UnlockIo` > `EmitBatch` >
-            //    completed `PendingMorselReads`) from peer deques BEFORE bisect-stealing unstarted
-            //    `PartitionRun` chunks — draining `SegmentBudget` RAM and eliminating stragglers.
-            if (!self.pipeline.has_ready_compute() && !self.registration.deque.has_any_ready())
+            // 3. Steal ready in-RAM peer work (`UnlockIo` > `EmitBatch` > completed
+            //    `PendingMorselReads`) before admitting new work when metered pressure,
+            //    ordered-prefix delivery, or lack of own/discovery work applies.
+            //    When this worker has its own `local_runs` or unopened `Discovery` files
+            //    on an unmetered unordered scan, advance local/discovery work first to
+            //    preserve file-to-partition locality.
+            let prefer_local_work = !self.registration.steal_pool.metered
+                && !self.registration.frontier.uses_prefix()
+                && (!self.local_runs.is_empty() || self.registration.frontier.has_discovery());
+            if !prefer_local_work
+                && !self.pipeline.has_ready_compute()
+                && !self.registration.deque.has_any_ready()
                 && let Some(stolen) = self
                     .registration
                     .steal_pool
@@ -69,15 +77,22 @@ impl ScanWorker {
                 self.stats.steals += 1;
                 match stolen {
                     StealableTask::ReadyCompute { work, .. } => {
-                        let Some(work) = self.try_revalidate_ready_compute(work)? else {
-                            let _ = self.flush_io_if_dirty();
+                        let Some(work) = self.try_revalidate_ready_compute::<INLINE>(work)? else {
+                            if !INLINE {
+                                let _ = self.flush_io_if_dirty();
+                            }
                             continue;
                         };
+                        if !(INLINE && work.unlocks_io()) {
+                            let _ = self.flush_io_if_dirty();
+                        }
                         return Ok(ReadyStep::Compute(work));
                     }
                     StealableTask::PendingMorselReads { pending, .. } => {
                         self.complete_pending_morsel_reads(*pending)?;
-                        let _ = self.flush_io_if_dirty();
+                        if !INLINE {
+                            let _ = self.flush_io_if_dirty();
+                        }
                         continue;
                     }
                     StealableTask::BenchDummy { .. } => {
@@ -96,13 +111,20 @@ impl ScanWorker {
                 continue;
             }
 
-            // 5. Unified planner = stealable lookahead: admit demand + budget-bounded lookahead
-            //    slots into our stealable `WorkerDeque` (including 1-ahead `Plan::Lazy` footer
-            //    overlap) and flush ONCE so `IoScheduler` coalesces the entire wave.
-            //    Publish resolved demand promptly whenever `io_dirty` is set, coalescing
-            //    what is already available without waiting for unrelated `UnlockIo` compute.
+            // 4. Unified planner = stealable lookahead: advance local/discovery work BEFORE
+            //    stealing peer files so multi-file scans preserve per-worker file locality.
+            //    In inline mode, hold staged reads across consecutive `UnlockIo` steps so
+            //    adjacent morsels coalesce into a single flush and physical read wave.
             let admitted = self.advance_subtrees(&mut fuel)?;
-            let flushed = self.flush_io_if_dirty();
+            let defer_flush = INLINE
+                && self.has_ready_unlock()
+                && self.ready_batches.is_empty()
+                && self.scheduling.stop_reason != Some(SchedulingStopReason::PublishReads);
+            let flushed = if defer_flush {
+                false
+            } else {
+                self.flush_io_if_dirty()
+            };
             if self.scheduling.stop_reason == Some(SchedulingStopReason::PublishReads) {
                 return Ok(ReadyStep::Report(ScanWorkerProgress::Yield));
             }
@@ -110,14 +132,19 @@ impl ScanWorker {
                 continue;
             }
 
-            // 6. Hand back the highest-priority ready CPU work unit (`UnlockIo` first, else
-            //    earliest `EmitBatch`) AFTER lookahead I/O has been staged and flushed!
+            // 5. Hand back the highest-priority ready CPU work unit (`UnlockIo` first, else
+            //    earliest `EmitBatch`) AFTER lookahead I/O has been staged (and flushed for
+            //    terminal compute or offloaded callers).
             if let Some(work) = self.pick_ready_compute() {
-                let Some(work) = self.try_revalidate_ready_compute(work)? else {
-                    let _ = self.flush_io_if_dirty();
+                let Some(work) = self.try_revalidate_ready_compute::<INLINE>(work)? else {
+                    if !INLINE {
+                        let _ = self.flush_io_if_dirty();
+                    }
                     continue;
                 };
-                let _ = self.flush_io_if_dirty();
+                if !(INLINE && work.unlocks_io()) {
+                    let _ = self.flush_io_if_dirty();
+                }
                 return Ok(ReadyStep::Compute(work));
             }
 
@@ -127,6 +154,43 @@ impl ScanWorker {
 
             if polled_progress || admitted {
                 continue;
+            }
+
+            // 6. No local compute ready and no local/discovery work could be admitted (either
+            //    blocked on I/O, constrained by memory, or frontier exhausted): steal ready
+            //    in-RAM work (`UnlockIo` > `EmitBatch` > completed `PendingMorselReads`) from
+            //    peer deques before parking, draining `SegmentBudget` RAM and eliminating stragglers.
+            if (!self.pipeline.has_ready_compute() && !self.registration.deque.has_any_ready())
+                && let Some(stolen) = self
+                    .registration
+                    .steal_pool
+                    .try_steal(&self.registration.deque, &mut self.steal_victim_hint)
+            {
+                self.stats.steals += 1;
+                match stolen {
+                    StealableTask::ReadyCompute { work, .. } => {
+                        let Some(work) = self.try_revalidate_ready_compute::<INLINE>(work)? else {
+                            if !INLINE {
+                                let _ = self.flush_io_if_dirty();
+                            }
+                            continue;
+                        };
+                        if !(INLINE && work.unlocks_io()) {
+                            let _ = self.flush_io_if_dirty();
+                        }
+                        return Ok(ReadyStep::Compute(work));
+                    }
+                    StealableTask::PendingMorselReads { pending, .. } => {
+                        self.complete_pending_morsel_reads(*pending)?;
+                        if !INLINE {
+                            let _ = self.flush_io_if_dirty();
+                        }
+                        continue;
+                    }
+                    StealableTask::BenchDummy { .. } => {
+                        unreachable!("BenchDummy is only used in BenchStealPool");
+                    }
+                }
             }
 
             // 7. All active local / deque slots are blocked on I/O/async, or all are empty.

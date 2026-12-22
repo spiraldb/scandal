@@ -2892,4 +2892,43 @@ mod runtime_suite {
         }
         Ok(())
     }
+
+    #[test]
+    fn with_target_batch_rows_preserves_single_row_latency_for_limited_and_ordered_scans()
+    -> VortexResult<()> {
+        let runtime = ScanRuntime::new(4 * 1024 * 1024);
+        let plan = resident_morsels(8, 128);
+        let dtype = plan.dtype().clone();
+        let request = ScanRequest::new(None, Emit::project_all(&dtype));
+
+        // Both RowOrdered and limited Unordered scans must preserve 1-row latency delivery
+        // even when a host calls `.with_target_batch_rows(8_192)`.
+        for (order, limit) in [
+            (ScanOrder::RowOrdered, None),
+            (ScanOrder::Unordered, Some(500)),
+        ] {
+            let mut builder = runtime.scan_builder(Arc::clone(&plan), request.clone(), order)?;
+            if let Some(n) = limit {
+                builder = builder.with_row_limit(n);
+            }
+            let scan = Arc::new(builder.start());
+            let mut stream =
+                scandal_tokio::ScanArrayStream::try_new(scan, Arc::clone(runtime.pump()))?
+                    .with_target_batch_rows(8_192);
+            let wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
+            let waker = Waker::from(wakes);
+            let mut cx = Context::from_waker(&waker);
+            match Pin::new(&mut stream).poll_next(&mut cx) {
+                Poll::Ready(Some(Ok(batch))) => {
+                    assert_eq!(
+                        batch.len(),
+                        128,
+                        "order={order:?} limit={limit:?} must emit first morsel immediately without buffering up to 8192"
+                    );
+                }
+                other => panic!("expected immediate first batch, got {other:?}"),
+            }
+        }
+        Ok(())
+    }
 }

@@ -39,7 +39,7 @@ impl ReadyBatches {
     }
 
     #[inline]
-    fn next(&mut self, scan: &SharedScan) -> Option<OutputBatch> {
+    fn next(&mut self, scan: &SharedScan, has_local_work: bool) -> Option<OutputBatch> {
         let mut batch = self
             .local
             .pop_front()
@@ -54,7 +54,13 @@ impl ReadyBatches {
             .unordered_limit()
             .is_none_or(|limit| limit.remaining() > u64::try_from(first.len()).unwrap_or(u64::MAX));
         if tail_needed && !batch.is_empty() {
-            if scan.options.expected_workers > 1 {
+            // Preserve file-to-partition locality while local or frontier work remains;
+            // only publish the remainder globally once peers would otherwise starve.
+            if scan.options.expected_workers > 1
+                && !has_local_work
+                && !scan.frontier.has_discovery()
+                && !scan.frontier.has_unclaimed_work()
+            {
                 scan.frontier.share_output(batch);
             } else {
                 self.local.push_front(batch);
@@ -150,7 +156,10 @@ impl ScanWorker {
     }
 
     fn claim_unordered(&mut self) -> VortexResult<Option<ArrayRef>> {
-        while let Some(batch) = self.ready_batches.next(&self.registration) {
+        let has_local_work = !self.local_runs.is_empty()
+            || !self.pipeline.local().is_empty()
+            || !self.registration.deque.is_empty();
+        while let Some(batch) = self.ready_batches.next(&self.registration, has_local_work) {
             if batch.is_empty() {
                 continue;
             }

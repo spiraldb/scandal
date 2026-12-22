@@ -243,6 +243,13 @@ fn remote_chunk_overlap_waits_for_a_bound_except_for_tiny_reads() {
             false,
             remote - 1,
             MIN_PENDING_BYTES,
+            true,
+        ),
+        (
+            Feedback::InitialFilter,
+            false,
+            remote - 1,
+            MIN_PENDING_BYTES,
             false,
         ),
     ] {

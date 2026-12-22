@@ -17,6 +17,7 @@ mod boolean;
 mod dictionary;
 mod fast;
 mod groups;
+mod hashed;
 mod multikey;
 mod sums;
 
@@ -275,6 +276,10 @@ fn eval_group_by_key_arrays(
     }
 
     if let Some(out) = try_integer_groups(batch, &key_arrays, aggs, ctx)? {
+        return Ok(out);
+    }
+
+    if let Some(out) = hashed::try_hash_groups(batch, &key_arrays, aggs, ctx)? {
         return Ok(out);
     }
 

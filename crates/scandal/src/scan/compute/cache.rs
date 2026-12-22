@@ -179,7 +179,7 @@ impl CacheTask {
                 CacheOutput::Scalar(contribution)
             } else {
                 CacheOutput::Miss(match reduction {
-                    Reduction::Ordered(prefix) => Some(prefix),
+                    Reduction::Ordered(prefix) | Reduction::InPlace(prefix) => Some(prefix),
                     _ => None,
                 })
             }

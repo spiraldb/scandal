@@ -37,10 +37,6 @@ impl Groups {
         groups.rows.reserve(keys.len());
         let mut map = FxHashMap::default();
         for key in keys {
-            // Leave high cardinality to the host's final hash aggregate.
-            if groups.rows.len() == 1024 && map.len() > 768 {
-                return None;
-            }
             groups.push(map.entry(key).or_insert(u32::MAX));
         }
         Some(groups)

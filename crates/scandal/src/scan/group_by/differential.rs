@@ -122,7 +122,7 @@ fn skipped_nan_is_a_valid_input_but_not_a_counted_value() -> VortexResult<()> {
     check_groups(
         VarBinViewArray::from_iter_str(["a", "b", "c", "c"]).into_array(),
         values,
-        &[&[0], &[1], &[2], &[3]],
+        &[&[0], &[1], &[2, 3]],
     )
 }
 
@@ -383,4 +383,179 @@ fn boolean_keys_preserve_typed_partials() -> VortexResult<()> {
     assert!(valid.dtype().is_nullable());
     check(valid.clone(), &[&[0], &[1, 2]])?;
     check(valid.slice(0..0)?, &[])
+}
+
+#[test]
+fn non_dict_string_binary_and_multikey_hash_grouping_reduce_and_match_oracle() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    // 1. Non-dictionary Utf8 with ClickBench-style skew (empty string, short inline, long >12B, nulls).
+    let strings = VarBinViewArray::from_iter_nullable_str([
+        Some(""),
+        Some("https://example.com/very/long/search/url?q=1"),
+        Some(""),
+        None,
+        Some("short"),
+        Some(""),
+        Some("https://example.com/very/long/search/url?q=1"),
+        None,
+        Some(""),
+    ])
+    .into_array();
+    let values = PrimitiveArray::from_option_iter([
+        Some(10_i64),
+        Some(20),
+        Some(30),
+        Some(40),
+        None,
+        Some(50),
+        Some(60),
+        Some(70),
+        Some(80),
+    ])
+    .into_array();
+    check_groups(
+        strings.clone(),
+        values.clone(),
+        &[&[0, 2, 5, 8], &[1, 6], &[3, 7], &[4]],
+    )?;
+
+    // DISTINCT (`aggs = []`) on non-dict Utf8 must reduce 9 rows down to 4 unique groups.
+    let key_expr = root().bind(strings.dtype())?;
+    let distinct = eval_group_by_chunk(&strings, &[key_expr], &[], &mut ctx)?
+        .execute::<StructArray>(&mut ctx)?;
+    assert_eq!(distinct.len(), 4);
+
+    // 2. Non-dictionary Binary key.
+    let bins = VarBinViewArray::from_iter_bin([
+        b"".as_slice(),
+        b"0123456789abcdef_long",
+        b"",
+        b"0123456789abcdef_long",
+    ])
+    .into_array();
+    check_groups(
+        bins,
+        PrimitiveArray::from_iter([1_i32, 2, 3, 4]).into_array(),
+        &[&[0, 2], &[1, 3]],
+    )?;
+
+    // 3. Multi-key: wide i64 UserID + non-dict Utf8 SearchPhrase + aliased Dict Utf8 with null code.
+    let user_ids =
+        PrimitiveArray::from_iter([i64::MIN, i64::MAX, i64::MIN, i64::MAX, i64::MIN, i64::MIN])
+            .into_array();
+    let phrases = VarBinViewArray::from_iter_nullable_str([
+        Some(""),
+        Some("very_long_search_phrase_value"),
+        Some(""),
+        Some("very_long_search_phrase_value"),
+        None,
+        None,
+    ])
+    .into_array();
+    let dict_codes =
+        PrimitiveArray::from_option_iter([Some(0u8), Some(2), Some(1), None, None, Some(2)])
+            .into_array();
+    let dict_vals =
+        VarBinViewArray::from_iter_nullable_str([Some("ref"), Some("ref"), None]).into_array();
+    let referers = DictArray::try_new(dict_codes, dict_vals)?.into_array();
+    check_keys(
+        &[user_ids, phrases, referers],
+        PrimitiveArray::from_iter([1_i32, 2, 3, 4, 5, 6]).into_array(),
+        &[&[0, 2], &[1, 3], &[4, 5]],
+    )
+}
+
+#[test]
+fn hashed_group_by_bails_out_above_75_pct_distinct_and_reduces_at_or_below() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let n = 2048usize;
+
+    // 769 distinct keys in the first 1024 rows (>75%) -> must bail out to 2048-row passthrough
+    // on both single-key Utf8 and wide multi-key (both DISTINCT and GROUP BY COUNT).
+    let hi_strs: Vec<String> = (0..n).map(|i| format!("k{:05}", i % 769)).collect();
+    let hi_str_arr =
+        VarBinViewArray::from_iter_str(hi_strs.iter().map(String::as_str)).into_array();
+    let hi_str_key = root().bind(hi_str_arr.dtype())?;
+    for aggs in [vec![], vec![AggRequest::row_count()]] {
+        assert!(
+            hashed::try_hash_groups(
+                &hi_str_arr,
+                std::slice::from_ref(&hi_str_arr),
+                &aggs,
+                &mut ctx
+            )?
+            .is_none()
+        );
+        let out = eval_group_by_chunk(
+            &hi_str_arr,
+            std::slice::from_ref(&hi_str_key),
+            &aggs,
+            &mut ctx,
+        )?
+        .execute::<StructArray>(&mut ctx)?;
+        assert_eq!(out.len(), n);
+    }
+
+    let hi_k0 =
+        PrimitiveArray::from_iter((0..n).map(|i| (i % 769) as i64 * 1_000_000_000)).into_array();
+    let hi_k1 = PrimitiveArray::from_iter((0..n).map(|i| ((i % 769) as i64) ^ 0x55AA_55AA_i64))
+        .into_array();
+    let hi_batch = StructArray::try_new(
+        FieldNames::from(["k0", "k1"]),
+        vec![hi_k0.clone(), hi_k1.clone()],
+        n,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let hi_exprs = [
+        get_item("k0", root()).bind(hi_batch.dtype())?,
+        get_item("k1", root()).bind(hi_batch.dtype())?,
+    ];
+    for aggs in [vec![], vec![AggRequest::row_count()]] {
+        assert!(
+            hashed::try_hash_groups(&hi_batch, &[hi_k0.clone(), hi_k1.clone()], &aggs, &mut ctx)?
+                .is_none()
+        );
+        let out = eval_group_by_chunk(&hi_batch, &hi_exprs, &aggs, &mut ctx)?
+            .execute::<StructArray>(&mut ctx)?;
+        assert_eq!(out.len(), n);
+    }
+
+    // Exactly 768 distinct keys in the first 1024 rows (<=75%) -> must reduce 2048 -> 768!
+    let lo_strs: Vec<String> = (0..n).map(|i| format!("k{:05}", i % 768)).collect();
+    let lo_str_arr =
+        VarBinViewArray::from_iter_str(lo_strs.iter().map(String::as_str)).into_array();
+    let lo_str_key = root().bind(lo_str_arr.dtype())?;
+    for aggs in [vec![], vec![AggRequest::row_count()]] {
+        let out = eval_group_by_chunk(
+            &lo_str_arr,
+            std::slice::from_ref(&lo_str_key),
+            &aggs,
+            &mut ctx,
+        )?
+        .execute::<StructArray>(&mut ctx)?;
+        assert_eq!(out.len(), 768);
+    }
+
+    let lo_k0 =
+        PrimitiveArray::from_iter((0..n).map(|i| (i % 768) as i64 * 1_000_000_000)).into_array();
+    let lo_k1 = PrimitiveArray::from_iter((0..n).map(|i| ((i % 768) as i64) ^ 0x55AA_55AA_i64))
+        .into_array();
+    let lo_batch = StructArray::try_new(
+        FieldNames::from(["k0", "k1"]),
+        vec![lo_k0, lo_k1],
+        n,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let lo_exprs = [
+        get_item("k0", root()).bind(lo_batch.dtype())?,
+        get_item("k1", root()).bind(lo_batch.dtype())?,
+    ];
+    for aggs in [vec![], vec![AggRequest::row_count()]] {
+        let out = eval_group_by_chunk(&lo_batch, &lo_exprs, &aggs, &mut ctx)?
+            .execute::<StructArray>(&mut ctx)?;
+        assert_eq!(out.len(), 768);
+    }
+    Ok(())
 }

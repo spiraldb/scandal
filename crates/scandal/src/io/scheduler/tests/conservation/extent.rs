@@ -156,9 +156,9 @@ fn a_direct_batch_pays_for_coverage_even_with_duplicates_and_overlaps() {
         reads.add_announce(ReadTarget::new(file, ByteRead::range(6, 2)));
         let batch = scope.submit_batch(&mut scope.session(), reads, FetchPriority::Normal);
         let issued = io.issue_reads(None, 2);
-        assert_eq!(issued.len(), if gap { 2 } else { 1 });
+        assert_eq!(issued.len(), 1);
         for (read, ack) in issued {
-            assert_eq!(read.read.len(), if gap { 4 } else { 8 });
+            assert_eq!(read.read.len(), if gap { 6 } else { 8 });
             ack.complete(Ok(ledger.read(read.read.len())));
         }
         assert!(matches!(batch.poll(),ReadBatchStep::Ready(Ok(v)) if v.len()==3));
@@ -337,4 +337,79 @@ fn a_malformed_transfer_cannot_export_its_backing_to_a_weaker_late_join() {
     assert!(out[0].result.is_err());
     assert_eq!(ledger.charged(), 0);
     assert!(!io.has_pending_io());
+}
+
+#[test]
+fn bounded_host_coalescing_skips_misaligned_and_preserves_dense_prefix() {
+    // 1. `reserves_host_io() == true` without an external accountant: a single misaligned
+    //    member must be skipped rather than aborting the aligned neighbors back to 1 read.
+    let budget = SegmentBudget::new(1 << 20).with_host_io_reservation(true);
+    let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(budget)));
+    let obj = io.register(ObjectSpec::object_storage("mixed_align", Some(4096)));
+    let scope = io.scope();
+    let mut sess = scope.session();
+    let mut b1 = ReadBatchBuilder::default();
+    b1.add_fetch(ReadTarget::new(
+        obj,
+        ByteRead::range_aligned(0, 64, Alignment::new(8)),
+    ));
+    let mut b2 = ReadBatchBuilder::default();
+    b2.add_fetch(ReadTarget::new(
+        obj,
+        ByteRead::range_aligned(68, 64, Alignment::new(8)),
+    ));
+    let mut b3 = ReadBatchBuilder::default();
+    b3.add_fetch(ReadTarget::new(
+        obj,
+        ByteRead::range_aligned(256, 64, Alignment::new(8)),
+    ));
+    let r1 = scope.submit_batch(&mut sess, b1, FetchPriority::Normal);
+    let r2 = scope.submit_batch(&mut sess, b2, FetchPriority::Normal);
+    let r3 = scope.submit_batch(&mut sess, b3, FetchPriority::Normal);
+    let mut lens = Vec::new();
+    for (read, ack) in io.issue_reads(None, 4) {
+        lens.push((
+            read.read.response_range(None).unwrap(),
+            read.read.alignment(),
+        ));
+        let bytes = ByteBuffer::copy_from_aligned(vec![1; read.read.len()], read.read.alignment());
+        ack.complete(Ok(PhysicalReadResult::new(
+            BufferHandle::new_host(bytes),
+            None,
+        )));
+    }
+    // `0..64` and `256..320` coalesce across the gap into `0..320`, while misaligned `68..132`
+    // runs separately instead of aborting `0..64` + `256..320` back to 3 uncoalesced reads.
+    assert_eq!(
+        lens.len(),
+        2,
+        "expected coalesced aligned pair + isolated misaligned read: {lens:?}"
+    );
+    assert!(lens.iter().any(|(r, _)| *r == (0..320)));
+    assert!(lens.iter().any(|(r, _)| *r == (68..132)));
+    for batch in [r1, r2, r3] {
+        assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))));
+    }
+
+    // 2. Hard `HostMemoryAccountant`: a gap after a dense prefix within one `ReadBatch`
+    //    preserves coalescing of the dense prefix instead of aborting to 3 reads.
+    let ledger = Ledger::new(64 * 1024);
+    let pool = SegmentBudget::new(64 * 1024).with_accountant(ledger.clone());
+    let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(pool)));
+    let obj = io.register(ObjectSpec::object_storage("hard_gap", Some(32 * 1024)));
+    let scope = io.scope();
+    let mut b = ReadBatchBuilder::default();
+    b.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 4096)));
+    b.add_fetch(ReadTarget::new(obj, ByteRead::range(4096, 4096)));
+    b.add_fetch(ReadTarget::new(obj, ByteRead::range(16384, 4096)));
+    let batch = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
+    let mut spans = Vec::new();
+    for (read, ack) in io.issue_reads(None, 4) {
+        spans.push(read.read.response_range(None).unwrap());
+        ack.complete(Ok(ledger.read(read.read.len())));
+    }
+    assert_eq!(spans, vec![0..8192, 16384..20480]);
+    assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(v)) if v.len() == 3));
+    drop(scope);
+    assert_eq!(ledger.charged(), 0);
 }

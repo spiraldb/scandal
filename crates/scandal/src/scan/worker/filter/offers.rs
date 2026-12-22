@@ -416,9 +416,11 @@ impl ScanWorker {
     }
 }
 
-fn has_only_fixed_input_leaves(plan: &Plan) -> bool {
+pub(in crate::scan::worker) fn has_only_fixed_input_leaves(plan: &Plan) -> bool {
     match plan {
         Plan::Leaf(leaf) => leaf.has_fixed_inputs(),
+        Plan::AsyncLeaf(_) | Plan::Empty { .. } => true,
+        Plan::Zoned { data, .. } => has_only_fixed_input_leaves(data),
         Plan::Struct { fields, .. } => fields.dtype().as_struct_fields_opt().is_some_and(|sf| {
             (0..sf.nfields()).all(|i| {
                 fields
@@ -426,6 +428,28 @@ fn has_only_fixed_input_leaves(plan: &Plan) -> bool {
                     .is_some_and(|p| has_only_fixed_input_leaves(&p))
             })
         }),
+        _ => false,
+    }
+}
+
+pub(in crate::scan::worker) fn has_only_fixed_input_leaves_for_selection(
+    plan: &Plan,
+    selection: &crate::plan::ColumnSelection,
+) -> bool {
+    match plan {
+        Plan::Leaf(leaf) => leaf.has_fixed_inputs(),
+        Plan::AsyncLeaf(_) | Plan::Empty { .. } => true,
+        Plan::Struct { fields, .. } => {
+            if let Some(indices) = selection.indices() {
+                indices.iter().all(|&ord| {
+                    fields
+                        .resident_field_plan(ord)
+                        .is_some_and(|p| has_only_fixed_input_leaves(&p))
+                })
+            } else {
+                has_only_fixed_input_leaves(plan)
+            }
+        }
         _ => false,
     }
 }

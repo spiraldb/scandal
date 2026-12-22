@@ -97,8 +97,15 @@ fn drain(reads: &[ByteRead], cfg: CoalesceConfig, separated: bool) -> bool {
         if !pending.contains_key(&(offset, len)) {
             continue;
         }
-        let (physical, group) =
-            stripe_demand.plan_coalesced_range(host, offset, len, alignment, Some(cfg), None);
+        let (physical, group) = stripe_demand.plan_coalesced_range(
+            host,
+            offset,
+            len,
+            alignment,
+            Some(cfg),
+            None,
+            false,
+        );
         assert_eq!(stripe_demand.seeds.len(), pending.len());
         assert!(
             stripe_demand

@@ -69,7 +69,7 @@ impl StripeDemand {
             session,
         );
         let (actual, got) =
-            self.plan_coalesced_range(placement, offset, len, alignment, config, session);
+            self.plan_coalesced_range(placement, offset, len, alignment, config, session, false);
         // ByteRead equality intentionally omits alignment.
         assert_eq!(
             (actual, actual.alignment()),
@@ -178,7 +178,7 @@ fn reverse_policy_can_miss_coverage_or_stop_before_a_spanning_range() {
     let attempt = |distance| {
         let config = Some(CoalesceConfig::new(distance, 128).with_unconditional_gap_bytes(0));
         d.check_group(placement, 100, 1, config, None);
-        d.plan_coalesced_range(placement, 100, 1, Alignment::new(1), config, None)
+        d.plan_coalesced_range(placement, 100, 1, Alignment::new(1), config, None, false)
     };
     // The first gap stops the reverse sweep even though [0,101) covers the seed.
     assert_eq!(attempt(8).1.len(), 1);
@@ -196,7 +196,8 @@ fn reverse_policy_can_miss_coverage_or_stop_before_a_spanning_range() {
     assert!(2 * useful >= 101 - 79);
     let config = Some(CoalesceConfig::new(64, 128).with_unconditional_gap_bytes(0));
     d.check_group(placement, 100, 1, config, None);
-    let (_, members) = d.plan_coalesced_range(placement, 100, 1, Alignment::new(1), config, None);
+    let (_, members) =
+        d.plan_coalesced_range(placement, 100, 1, Alignment::new(1), config, None, false);
     assert_eq!(members.len(), 1);
 }
 
@@ -212,7 +213,8 @@ fn overflowing_exclusive_end_retains_the_legacy_truncation() {
     for cap in [4, 16] {
         let config = Some(CoalesceConfig::new(4, cap));
         demand.check_group(host, start, 4, config, None);
-        let (physical, members) = demand.plan_coalesced_range(host, start, 4, align, config, None);
+        let (physical, members) =
+            demand.plan_coalesced_range(host, start, 4, align, config, None, false);
         assert_eq!(physical, ByteRead::range(start, 1));
         assert!(!physical.covers(members[0].0, physical.len()));
     }
@@ -229,7 +231,7 @@ fn tentative_members_commit_at_exactly_half_density() {
             d.insert_range(placement, offset, len, align, SessionId(1));
         }
         d.check_group(placement, 0, 1, config, None);
-        let (_, group) = d.plan_coalesced_range(placement, 0, 1, align, config, None);
+        let (_, group) = d.plan_coalesced_range(placement, 0, 1, align, config, None, false);
         assert_eq!(group.len(), expected);
     }
 }

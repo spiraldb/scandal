@@ -384,7 +384,7 @@ impl ScanWorker {
     pub fn step(&mut self) -> VortexResult<ScanWorkerProgress> {
         self.transition(|worker| {
             let mut turn = worker.begin_turn();
-            Ok(match worker.poll_turn(true, &mut turn)? {
+            Ok(match worker.poll_turn::<false>(true, &mut turn)? {
                 ReadyStep::Compute(ready) => {
                     let mut issued = worker.compute_issuer.issue(ready);
                     issued.handoff(&worker.registration, turn);
@@ -437,25 +437,31 @@ impl ScanWorker {
             let mut turn = worker.begin_turn();
             let mut remaining = budget.max(1);
             loop {
-                match worker.poll_turn(!exec.has_buffered_output(), &mut turn)? {
+                match worker.poll_turn::<true>(!exec.has_buffered_output(), &mut turn)? {
                     ReadyStep::Report(progress) => {
-                        if matches!(progress, ScanWorkerProgress::Batch(_))
-                            && worker.registration.scheduler.has_formable_io()
-                        {
-                            exec.kick_io();
+                        if matches!(progress, ScanWorkerProgress::Batch(_)) {
+                            let _ = worker.flush_io_if_dirty();
+                            if worker.registration.scheduler.has_formable_io() {
+                                exec.kick_io();
+                            }
                         }
                         return Ok(progress);
                     }
                     ReadyStep::Compute(work) => {
-                        if worker.registration.scheduler.has_formable_io() {
+                        // Do not kick I/O before `UnlockIo` steps that are still gathering
+                        // adjacent morsel reads into `self.io_session`.
+                        if !work.unlocks_io() && worker.registration.scheduler.has_formable_io() {
                             exec.kick_io();
                         }
+                        // Early discard here only happens on cancellation, failure, or
+                        // completed row limit (never while collecting `Reduction::InPlace`).
                         if worker.settle_input(exec.before_compute())?.is_none()
                             || !worker.registration.needs_input()
                         {
                             continue;
                         }
                         if let Some(arr) = worker.complete_turn::<true>(execute(work))? {
+                            let _ = worker.flush_io_if_dirty();
                             if worker.registration.scheduler.has_formable_io() {
                                 exec.kick_io();
                             }

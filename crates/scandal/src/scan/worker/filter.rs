@@ -12,6 +12,7 @@ use crate::scan::planner::evaluation::{
     DictionaryInput, DictionaryValues, ExactFilterPlan, PredicateStep,
 };
 use crate::scan::planner::fields::FieldDemand;
+pub(super) use offers::has_only_fixed_input_leaves_for_selection;
 
 impl ScanWorker {
     pub(super) fn lookup_dict_filter_cache(
@@ -134,11 +135,10 @@ impl ScanWorker {
                     return Ok(());
                 }
 
-                let direct = match execution.morsel.plan.as_ref() {
-                    Plan::Leaf(leaf) => leaf.has_fixed_inputs(),
-                    Plan::AsyncLeaf(_) => true,
-                    _ => false,
-                };
+                let direct = offers::has_only_fixed_input_leaves_for_selection(
+                    execution.morsel.plan.as_ref(),
+                    &self.planner.request.program().masks.filter_cols[c_idx],
+                );
                 if !direct {
                     let can_chain = self.registration.options.kv_cache.is_none()
                         && !self.planner.has_any_dynamic_conjunct();
