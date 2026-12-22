@@ -47,7 +47,7 @@ and the column has no nulls. This rule could move upstream.
 
 ### 9. Make `is_infallible` Public (`vortex-datafusion/src/convert/exprs/mod.rs`)
 - **Problem**: `is_infallible(&Expression)`, which `ExpressionConverter::try_convert_dynamic` uses, is `pub(crate)`.
-- **Impact**: `crates/scandal-datafusion-adapter/src/expr.rs` keeps its own copy so the unnest rule can hoist element filters only when they cannot fail.
+- The [DataFusion adapter](../crates/scandal-datafusion-adapter/src/expr/mod.rs) keeps its own copy so the unnest rule can hoist element filters only when they cannot fail.
 - **Proposed Upstream Fix**: Make it `pub` (or a method on `Expression`) next to `ExpressionConverter`.
 
 ---

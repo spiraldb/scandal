@@ -778,34 +778,13 @@ impl CompressedProbe {
         {
             runs.push(null_range.start as u64..null_range.end as u64);
         }
-        if valid_range.is_empty() || keys.is_empty() {
-            if has_null_key
-                && order.null_eq
-                && !null_range.is_empty()
-                && order.nulls == NullsOrder::Last
-            {
-                runs.push(null_range.start as u64..null_range.end as u64);
-            }
-            return RowSet::from_ranges(runs);
-        }
-
-        let mut cursor = valid_range.start;
-        for key in keys {
-            if cursor >= valid_range.end {
-                break;
-            }
-            let lo = ZoneGallop::partition_point_from(cursor, valid_range.end, |idx| {
-                order.cmp_ord(&values[idx], key) == Ordering::Less
-            });
-            cursor = lo;
-            if lo < valid_range.end && values[lo] == *key {
-                let hi = ZoneGallop::partition_point_from(lo, valid_range.end, |idx| {
-                    values[idx] == *key
-                });
-                runs.push(lo as u64..hi as u64);
-                cursor = hi;
-            }
-        }
+        Self::gallop(
+            valid_range,
+            keys,
+            |i, k| order.cmp_ord(&values[i], k).is_lt(),
+            |i, k| values[i] == *k,
+            &mut runs,
+        );
         if has_null_key
             && order.null_eq
             && !null_range.is_empty()
@@ -857,32 +836,7 @@ impl CompressedProbe {
             }
         };
 
-        let mut cursor = valid_range.start;
-
-        for &key in keys {
-            if cursor >= valid_range.end {
-                break;
-            }
-            if key.is_nan() && !order.nan_eq {
-                continue;
-            }
-
-            // Gallop using exact logical order (resolving patch value if pivot happens to be patched,
-            // and using integer/ALP decode otherwise).
-            let lo = ZoneGallop::partition_point_from(cursor, valid_range.end, |idx| {
-                order.cmp_f64_order(float_at(idx), key) == Ordering::Less
-            });
-            cursor = lo;
-            if lo < valid_range.end && order.float_eq(float_at(lo), key) {
-                let hi = ZoneGallop::partition_point_from(lo, valid_range.end, |idx| {
-                    order.float_eq(float_at(idx), key)
-                });
-                base_runs.push(lo as u64..hi as u64);
-                cursor = hi;
-            }
-        }
-
-        // Both searches compare the logical value, including patched rows.
+        Self::append_float_runs(valid_range, float_at, keys, order, &mut base_runs);
         RowSet::from_ranges(base_runs)
     }
 
@@ -1196,24 +1150,13 @@ impl CompressedProbe {
 
         // Non-order-preserving dictionary over a value-sorted column: `dict_values[codes[idx]]`
         // IS sorted according to `order`!
-        let mut cursor = valid_range.start;
-        for key in keys {
-            if cursor >= valid_range.end {
-                break;
-            }
-            let lo = ZoneGallop::partition_point_from(cursor, valid_range.end, |idx| {
-                let v = &dict_values[codes[idx] as usize];
-                order.cmp_ord(v, key) == Ordering::Less
-            });
-            cursor = lo;
-            if lo < valid_range.end && &dict_values[codes[lo] as usize] == key {
-                let hi = ZoneGallop::partition_point_from(lo, valid_range.end, |idx| {
-                    &dict_values[codes[idx] as usize] == key
-                });
-                runs.push(lo as u64..hi as u64);
-                cursor = hi;
-            }
-        }
+        Self::gallop(
+            valid_range,
+            keys,
+            |i, k| order.cmp_ord(&dict_values[codes[i] as usize], k).is_lt(),
+            |i, k| dict_values[codes[i] as usize] == *k,
+            &mut runs,
+        );
         RowSet::from_ranges(runs)
     }
 

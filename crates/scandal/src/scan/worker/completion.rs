@@ -122,7 +122,7 @@ impl ScanWorker {
                 }
             }
         };
-        self.slots.push(WorkerTask::PendingEvidence {
+        self.pipeline.push_local(WorkerTask::PendingEvidence {
             pending,
             estimated_bytes,
         });

@@ -181,7 +181,7 @@ impl ScanWorker {
                     let waker = Waker::from(Arc::clone(&self.wake_queue));
                     match task.poll(&mut Context::from_waker(&waker))? {
                         Poll::Pending => {
-                            self.slots.push(WorkerTask::PendingNodeTask {
+                            self.pipeline.push_local(WorkerTask::PendingNodeTask {
                                 estimated_bytes: buffers.total_bytes(),
                                 pending: PendingNodeTask::AsyncLeafFilter {
                                     generation,
@@ -415,7 +415,8 @@ impl ScanWorker {
         }
         let dq = self.registration.deque.summary();
         let in_flight_slots = self
-            .slots
+            .pipeline
+            .local()
             .len()
             .saturating_add(dq.pending_count)
             .saturating_add(dq.ready_count);

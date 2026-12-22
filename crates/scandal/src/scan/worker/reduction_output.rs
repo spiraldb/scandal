@@ -61,7 +61,7 @@ impl ScanWorker {
                     batch,
                     permit,
                 )?;
-                self.slots.push(WorkerTask::ReadyCompute {
+                self.pipeline.push_local(WorkerTask::ReadyCompute {
                     work,
                     estimated_bytes,
                 });
@@ -119,7 +119,7 @@ impl ScanWorker {
         if *contributed {
             let running = std::mem::take(&mut self.accumulators);
             *contributed = false;
-            self.slots.push(WorkerTask::ReadyCompute {
+            self.pipeline.push_local(WorkerTask::ReadyCompute {
                 work: ReadyCompute::merge(running, partial),
                 estimated_bytes: 0,
             });

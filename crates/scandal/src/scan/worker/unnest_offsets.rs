@@ -169,8 +169,8 @@ impl ScanWorker {
             None => self.registration.output.has_row_limit() && !self.ready_batches.is_empty(),
         };
         if await_delivery {
-            self.slots
-                .push(WorkerTask::AwaitHead(Box::new(PendingUnnestPage {
+            self.pipeline
+                .push_local(WorkerTask::AwaitHead(Box::new(PendingUnnestPage {
                     execution,
                     target,
                     page: page_offsets,

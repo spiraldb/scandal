@@ -313,12 +313,73 @@ fn run_sorted_probe_batches<K: ProbeKey>(
 
 #[cfg(test)]
 mod tests {
+    use crate::ParquetColumnChunk;
+    use crate::metadata::arrow_field_to_vortex_dtype;
+    use arrow_array::Date32Array;
     use scandal::host::{HostIoDriver, MemoryObjectDriver};
+    use scandal::io::{ByteRead, ReadTarget};
     use scandal::kernel::CompositeKeySpec;
     use scandal::operator::probe::MatchMode;
+    use scandal::plan::{KeySlice, LeafNode, ReadBuffers, RowSet};
+    use vortex_array::buffer::BufferHandle;
     use vortex_array::dtype::{FieldNames, FieldPath};
+    use vortex_buffer::ByteBuffer;
 
     use super::*;
+
+    #[test]
+    fn date_dictionary_probe_borrows_storage_and_preserves_logical_values() -> VortexResult<()> {
+        let dates = Date32Array::from(vec![-10, -10, -1, 0, 0, 0, 8]);
+        let batch = RecordBatch::try_from_iter([("day", Arc::new(dates) as ArrowArrayRef)])
+            .map_err(|e| vortex_err!("{e}"))?;
+        let dtype = arrow_field_to_vortex_dtype(batch.schema().field(0), &ParquetSession::new())?;
+        let bytes = write_parquet_batches(&[batch], true)?;
+        let metadata = ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes)
+            .map_err(|e| vortex_err!("{e}"))?;
+        let column = metadata.row_group(0).column(0);
+        assert!(column.dictionary_page_offset().is_some());
+        let cached = Arc::default();
+        let object = ObjectId(0);
+        let leaf = ParquetColumnChunk::new(
+            object,
+            bytes.len() as u64,
+            7,
+            0..7,
+            column.clone(),
+            column.column_descr_ptr(),
+            None,
+            dtype.clone(),
+            Arc::clone(&cached),
+        );
+        let len = u32::try_from(bytes.len()).map_err(|e| vortex_err!("{e}"))?;
+        let buffers = ReadBuffers::from_entries(vec![(
+            ReadTarget::new(object, ByteRead::range(0, len)),
+            BufferHandle::new_host(ByteBuffer::from(bytes)),
+        )]);
+        let keys = [-10i32, 0].map(i32::to_le_bytes).concat();
+        let hits = leaf
+            .probe_sorted(
+                &KeySlice {
+                    data: &keys,
+                    len: 2,
+                },
+                &SortOrder::ascending_sql(),
+                &buffers,
+            )
+            .ok_or_else(|| vortex_err!("missing date probe"))??;
+        assert_eq!(hits, RowSet::from_ranges([0..2, 3..6]));
+        let dictionary = cached
+            .get()
+            .ok_or_else(|| vortex_err!("dictionary not cached"))?;
+        let array = dictionary.resolve_values_for_codes(&[])?;
+        assert!(matches!(
+            array.dtype(),
+            vortex_array::dtype::DType::Extension(_)
+        ));
+        assert_eq!(array.dtype(), &dtype.as_nonnullable());
+        Ok(())
+    }
 
     #[test]
     fn key_ordered_exclude_merges_on_unprojected_struct_child() -> VortexResult<()> {

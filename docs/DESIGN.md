@@ -21,7 +21,7 @@ These decisions were fixed before implementation and still hold unless noted:
 
 ---
 
-## 1. High-Level Architecture: Shared Core + 3 Finite Access Patterns
+## 1. High-Level Architecture
 
 A physical `Plan` describes data. The host chooses how to access it and wraps one concrete Rust API from `scandal::operator`. The same layout can serve a scan, point lookups, sorted key matching and a merge. Each has its own progress enum and inherent methods.
 
@@ -533,7 +533,20 @@ During scalar aggregation, `aggregate_zones_pruned` counts evidence rejections, 
 ## 7. `spiraldb/scandal` Repository Setup, Coding Standards, Benchmarking & `S0`–`S9` Gates
 
 ### 7.1 Workspace Structure & Tooling Config
-The workspace started with **2 crates** (`crates/scandal` + `crates/scandal-bench`) on Rust **Edition 2024** and now has 10 workspace members. Workspace members build with `cargo test --workspace`. Build the excluded `scandal-duckdb` extension from its own manifest. The workspace uses the pinned upstream `vortex-datafusion` dependency.
+The [workspace manifest](../Cargo.toml) lists the Rust 2024 crates. Build the excluded `scandal-duckdb` extension from its own manifest.
+
+To follow a scan, start at the [operator API](../crates/scandal/src/operator/scan.rs) and [driver](../crates/scandal/src/scan/driver.rs). Use the following boundaries to decide where a change belongs.
+
+| Question | Start here |
+| --- | --- |
+| What can the file expose, and which reads are prerequisites? | [Format contracts](../crates/scandal/src/format/mod.rs) and [physical node traits](../crates/scandal/src/plan/traits.rs). Keep reusable file facts separate from request-specific expansion. |
+| Which evidence is valid for this selection? | [Planner](../crates/scandal/src/scan/planner/mod.rs). Bind proofs against the current subtree and keep a fallback for optional work. |
+| Which legal work is worth doing now? | [Scan scheduling](../crates/scandal/src/scan/scheduling.rs) ranks optional work. The [I/O scheduler](../crates/scandal/src/io/scheduler/mod.rs) funds and coalesces physical reads. |
+| What happens when a worker resumes? | Follow `step` and `complete` in the [worker](../crates/scandal/src/scan/worker/mod.rs). The host executes [compute tasks](../crates/scandal/src/scan/compute/mod.rs) and returns the result to the issuing worker. |
+| When should a scan keep a dictionary? | The format establishes whether codes and values can be read separately. The [request policy](../crates/scandal/src/format/request/dictionary.rs) weighs those facts against the projection and access pattern. |
+| How are sorted keys matched? | [Key decoding](../crates/scandal/src/kernel/sorted_array/parsed.rs) and [search](../crates/scandal/src/kernel/sorted_array/gallop.rs) operate on resident data. Formats expose encoded values. The [segment decision](../crates/scandal/src/kernel/sorted_array/segment.rs) checks bounds before requesting a validity proof. |
+| How are winning rows assembled? | The [merge recipe](../crates/scandal/src/merge/combine/recipe.rs) tracks stream positions. [Column assembly](../crates/scandal/src/merge/combine/mod.rs) dispatches by physical representation. |
+| How do I check a change? | [Correctness gates](SCAN_TESTING.md) and [paired worker measurements](WORKER_PERFORMANCE.md). Check physical work alongside elapsed time. |
 
 ```text
 scandal/
@@ -550,6 +563,7 @@ scandal/
 │   │       │                       #   evidence, cursor, coalesce, late_mat, row_key
 │   │       ├── io/                 # Owned IoScheduler, IoSession, IoScope, ObjectSpec, ReadBatch
 │   │       ├── budget/             # SegmentBudget (Pioneer, Detach-on-Retain), SegmentCache, S3FifoCache
+│   │       ├── cache/              # Reusable scan results, fingerprints and write policy
 │   │       ├── sync/               # FlightTable, Waiter, OrderBuffer, OrderedSpanCompletion
 │   │       ├── morsel/             # CanonicalSlots, ColumnCache, ConjunctEwmaTable
 │   │       ├── operator/           # Public scan, probe and merge APIs
@@ -562,8 +576,13 @@ scandal/
 │   ├── scandal-parquet/
 │   ├── scandal-iceberg/
 │   ├── scandal-duckdb-format/
+│   ├── scandal-lance-file/         # Lance v2 file layout and decoding
+│   ├── scandal-lance-table/        # Fragment and deletion metadata
+│   ├── scandal-lance-bench/        # Lance reader comparisons
 │   ├── scandal-tokio/              # ScanRuntime, shared I/O pump and async streams
-│   ├── scandal-datafusion/         # Hosts
+│   ├── scandal-datafusion-adapter/ # DataFusion execution and optimizer rules
+│   ├── scandal-datafusion/         # Bundled readers and SQL table functions
+│   ├── scandal-datafusion-consumer/ # Example using independent readers
 │   ├── scandal-ffi/                # C ABI (cdylib/staticlib, include/scandal.h)
 │   ├── scandal-duckdb/             # excluded from the workspace (links DuckDB)
 │   └── scandal-bench/              # Benchmarks and simulators

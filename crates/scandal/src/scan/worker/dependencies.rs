@@ -83,7 +83,7 @@ impl ScanWorker {
             stop_reason: self.scheduling.stop_reason,
             ..WorkerDependencies::default()
         };
-        for slot in &self.slots {
+        for slot in self.pipeline.local() {
             result.ready_compute_count += slot.queued_format_jobs();
             match slot {
                 WorkerTask::AwaitHead(_) => result.unnest_count += 1,

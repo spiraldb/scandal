@@ -14,12 +14,12 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
-use scandal::compile::{CompiledConjunct, DictPushdownEligibility};
+pub use scandal::format::dict_pushdown_cols;
 use scandal::format::{ExpansionRequest, FileFormat, FooterLayout};
 use scandal::io::ObjectSpec;
 use scandal::plan::{
-    AggRequest, ColumnOrdering, ColumnSelection, FieldOrdinal, IoContext, LazyNode,
-    MetadataRequest, Plan, SortOrder, ValueBound,
+    AggRequest, ColumnOrdering, FieldOrdinal, IoContext, LazyNode, MetadataRequest, Plan,
+    SortOrder, ValueBound,
 };
 use scandal::{NullsOrder, SortDirection};
 use vortex_array::dtype::DType;
@@ -348,17 +348,4 @@ impl LazyNode for ParquetFile {
             })
         })
     }
-}
-
-/// Columns whose conjuncts can be evaluated on dictionary values, plus `extra`.
-#[must_use]
-pub fn dict_pushdown_cols(
-    conjuncts: &[CompiledConjunct],
-    extra: &[FieldOrdinal],
-) -> ColumnSelection {
-    let filters = conjuncts.iter().filter_map(|c| match c.dict_pushdown() {
-        DictPushdownEligibility::Eligible(col) => Some(col),
-        DictPushdownEligibility::Ineligible(_) => None,
-    });
-    ColumnSelection::from_indices(filters.chain(extra.iter().copied()).collect())
 }

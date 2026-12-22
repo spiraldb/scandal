@@ -29,6 +29,7 @@ pub mod probe;
 pub mod row_key;
 pub mod row_set;
 mod sorted_array;
+pub use sorted_array::{ParsedProbeKeys, ProbeAccess, ProbeBounds, SegmentProbe};
 pub(crate) mod split_advice;
 pub(crate) mod zone_set;
 pub(crate) mod zones;

@@ -5,7 +5,6 @@ use crate::scan::agg::PartialWindow;
 use crate::scan::scheduling::observe::EvidenceObserver;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 
 use super::OutputSegmentBuffer;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
@@ -18,12 +17,12 @@ use crate::kernel::{LateMatCostGate, LateMaterializationMode};
 use crate::morsel::ConjunctEwmaTable;
 use crate::operator::scan::ScanRequest;
 use crate::plan::Plan;
-use crate::sync::{OrderBuffer, RowLimit};
+use crate::sync::OrderBuffer;
 
 use super::shared_scan::{ExecutionConfig, ResultDelivery};
 use super::{
     OutputControl, Scan, ScanOptions, ScanOrder, ScanTraversal, SharedScan, SubtreeRanking,
-    TraversalPolicy,
+    TraversalPolicy, UnorderedLimit,
 };
 
 /// Choose host resources and execution options before starting a scan.
@@ -472,10 +471,7 @@ impl OutputControl {
         let order_mode = traversal.order_mode;
         let requested_limit = traversal.requested_limit;
         if is_aggregate {
-            return Self::Unordered {
-                limit: None,
-                remaining: None,
-            };
+            return Self::Unordered { limit: None };
         }
         if order_mode.requires_order_buffer() {
             let Some(total_rows) = traversal.binding.domain.exact_rows() else {
@@ -501,15 +497,8 @@ impl OutputControl {
                     .then_some(total_rows),
             }
         } else {
-            match requested_limit {
-                Some(limit) => Self::Unordered {
-                    limit: Some(Arc::new(RowLimit::bounded(limit))),
-                    remaining: Some(Arc::new(AtomicU64::new(limit))),
-                },
-                None => Self::Unordered {
-                    limit: None,
-                    remaining: None,
-                },
+            Self::Unordered {
+                limit: requested_limit.map(|rows| Arc::new(UnorderedLimit::new(rows))),
             }
         }
     }

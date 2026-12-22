@@ -169,7 +169,7 @@ impl ScanWorker {
             }
             PendingNodeTask::AsyncLeafFilter { task, .. } => {
                 let Poll::Ready(outcome) = task.poll(&mut cx)? else {
-                    self.slots.push(WorkerTask::PendingNodeTask {
+                    self.pipeline.push_local(WorkerTask::PendingNodeTask {
                         pending,
                         estimated_bytes,
                     });
@@ -210,7 +210,7 @@ impl ScanWorker {
                 return Ok(true);
             }
         };
-        self.slots.push(WorkerTask::PendingNodeTask {
+        self.pipeline.push_local(WorkerTask::PendingNodeTask {
             pending,
             estimated_bytes,
         });

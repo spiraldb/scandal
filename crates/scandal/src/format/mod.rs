@@ -39,8 +39,8 @@ pub use self::footer::FooterLayout;
 pub use self::index::{IndexProbeCounters, IndexProbeSnapshot};
 pub use self::parts::PlanPart;
 pub use self::request::{
-    ExpansionRequest, OrderedScanRequirement, ScanHints, ScanRequirements, ZonePruningCounters,
-    ZoneRankingHint,
+    DictionaryLayout, DictionaryPolicy, ExpansionRequest, OrderedScanRequirement, ScanHints,
+    ScanRequirements, ZonePruningCounters, ZoneRankingHint, dict_pushdown_cols,
 };
 pub(crate) use self::request::{OpenSnapshot, SubtreeRequest};
 pub use self::snapshot::DirectorySnapshot;
