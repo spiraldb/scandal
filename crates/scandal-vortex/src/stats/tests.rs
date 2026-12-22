@@ -25,6 +25,10 @@ use vortex_layout::layouts::zoned::zone_map::ZoneMap;
 use vortex_layout::layouts::zoned::{MAX_IS_TRUNCATED, MIN_IS_TRUNCATED};
 
 use scandal::compile::EvidenceEvaluator;
+#[cfg(any(feature = "probe", feature = "merge"))]
+use scandal::plan::MetadataRequest;
+#[cfg(any(feature = "probe", feature = "merge"))]
+use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
 
 use super::extract::zone_stats_from_aggregate_stats;
 use crate::format::VortexZoneTable;
@@ -262,6 +266,108 @@ fn equal_legacy_prefixes_require_both_precision_flags() -> VortexResult<()> {
             fact.upper_bound().is_some(),
             !upper.execute_scalar(i, &mut ctx)?.is_null()
         );
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "probe", feature = "merge"))]
+#[test]
+fn zone_table_strict_sorted_distinguishes_non_strict_nulls_and_multi_row_all_null()
+-> VortexResult<()> {
+    let session = crate::tests::make_vortex_session();
+    let mut ctx = session.create_execution_ctx();
+    let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
+    let non_strict_fn = IsSorted.bind(IsSortedOptions { strict: false });
+    let strict_fn = IsSorted.bind(IsSortedOptions { strict: true });
+
+    // Zones (zone_len = 4, total_rows = 17):
+    // 0: non-strict only, 0 nulls         -> sorted=true,  strict=null
+    // 1: strict partial,  0 nulls         -> sorted=true,  strict=true
+    // 2: strict partial,  mixed nulls (1) -> sorted=null,  strict=null
+    // 3: strict partial,  all-null (4)    -> sorted=true,  strict=null (multi-row all-null!)
+    // 4: strict partial,  unknown null    -> sorted=null,  strict=null
+    let non_strict_col = StructArray::from_fields(&[(
+        "is_sorted",
+        BoolArray::from_iter([true, false, false, false, false]).into_array(),
+    )])?
+    .into_array();
+    let strict_partial_col = StructArray::from_fields(&[(
+        "is_sorted",
+        BoolArray::from_iter([false, true, true, true, true]).into_array(),
+    )])?
+    .into_array();
+    let null_count_col = PrimitiveArray::new(
+        buffer![0_u64, 0, 1, 4, 0],
+        Validity::Array(BoolArray::from_iter([true, true, true, true, false]).into_array()),
+    )
+    .into_array();
+
+    let raw = StructArray::from_fields(&[
+        (non_strict_fn.to_string().as_str(), non_strict_col),
+        (strict_fn.to_string().as_str(), strict_partial_col),
+        (Stat::NullCount.name(), null_count_col),
+    ])?;
+    let table = VortexZoneTable::new(
+        &raw,
+        4,
+        17,
+        dtype.clone(),
+        Arc::from([non_strict_fn.clone(), strict_fn.clone()]),
+        &mut ctx,
+    )?;
+    let input = root().bind(&dtype)?;
+    let mut ask = |strict: bool| -> VortexResult<Vec<Option<bool>>> {
+        let req = MetadataRequest::Exact(scandal::plan::AggRequest::expr(
+            input.clone(),
+            IsSorted.bind(IsSortedOptions { strict }),
+        ));
+        let col = table.answer(&req, &mut ctx)?.expect("is_sorted answer");
+        (0..5)
+            .map(|z| {
+                let sc = col.execute_scalar(z, &mut ctx)?;
+                Ok(if sc.is_null() {
+                    None
+                } else {
+                    sc.as_bool_opt().and_then(|b| b.value())
+                })
+            })
+            .collect()
+    };
+
+    assert_eq!(
+        ask(false)?,
+        vec![Some(true), Some(true), None, Some(true), None]
+    );
+    assert_eq!(ask(true)?, vec![None, Some(true), None, None, None]);
+
+    // Legacy `is_strict_sorted` bool column also satisfies both strict and non-strict.
+    let legacy_raw = StructArray::from_fields(&[
+        (
+            Stat::IsStrictSorted.name(),
+            BoolArray::from_iter([true, false]).into_array(),
+        ),
+        (
+            Stat::NullCount.name(),
+            PrimitiveArray::from_iter([0_u64, 0_u64]).into_array(),
+        ),
+    ])?;
+    let legacy_table =
+        VortexZoneTable::new(&legacy_raw, 4, 8, dtype.clone(), Arc::from([]), &mut ctx)?;
+    for strict in [false, true] {
+        let req = MetadataRequest::Exact(scandal::plan::AggRequest::expr(
+            input.clone(),
+            IsSorted.bind(IsSortedOptions { strict }),
+        ));
+        let col = legacy_table
+            .answer(&req, &mut ctx)?
+            .expect("legacy is_sorted answer");
+        assert_eq!(
+            col.execute_scalar(0, &mut ctx)?
+                .as_bool_opt()
+                .and_then(|b| b.value()),
+            Some(true)
+        );
+        assert!(col.execute_scalar(1, &mut ctx)?.is_null());
     }
     Ok(())
 }
