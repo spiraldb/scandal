@@ -47,28 +47,19 @@ pub const EVAL_SEMANTICS_EPOCH: u32 = 1;
 /// functions for determinism, updates this revision and decides whether to bump the epoch.
 pub const EVAL_SEMANTICS_VORTEX_REV: &str = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f";
 
-/// Scalar functions inside the `vortex.` namespace whose value depends on something other than
-/// their inputs: row position, plan structure, runtime-updated filters, or a host-side residual.
-const NON_DETERMINISTIC_VORTEX_FN_PREFIXES: &[&str] = &[
-    "vortex.row_idx",
-    "vortex.row_count",
-    "vortex.plan.",
-    "vortex.dynamic",
-    "vortex.datafusion.",
-    "vortex.test.",
-];
-
-/// Returns `true` iff a scalar function's value is a pure function of its inputs and options,
-/// so results that contain it may be shared across queries, users and processes.
-///
-/// Fails closed: only Vortex built-ins qualify, minus [`NON_DETERMINISTIC_VORTEX_FN_PREFIXES`].
-/// Host and plugin functions (DataFusion, DuckDB, SPQL hosts) are refused even when their
-/// options serialize, because nothing declares them free of clocks, randomness or I/O.
+/// Restrict shared keys to the pinned Vortex namespace. Exclude functions
+/// that depend on row position, plan structure, runtime filters or host state.
+/// Check the namespace once per scalar node, including in nested expressions.
 pub(crate) fn is_deterministic_scalar_fn(id: &str) -> bool {
-    id.starts_with("vortex.")
-        && !NON_DETERMINISTIC_VORTEX_FN_PREFIXES
-            .iter()
-            .any(|prefix| id.starts_with(prefix))
+    let Some(name) = id.strip_prefix("vortex.") else {
+        return false;
+    };
+    !(name.starts_with("row_idx")
+        || name.starts_with("row_count")
+        || name.starts_with("plan.")
+        || name.starts_with("dynamic")
+        || name.starts_with("datafusion.")
+        || name.starts_with("test."))
 }
 
 /// Physical storage identity of a cacheable [`crate::plan::Plan`] slice.
