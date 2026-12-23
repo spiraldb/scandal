@@ -8,7 +8,7 @@ use parquet::basic::Encoding;
 use parquet::column::page::Page;
 use parquet::util::bit_util::BitPacking;
 use vortex_array::validity::Validity;
-use vortex_buffer::{BitBuffer, BitBufferMut, Buffer, BufferMut, ByteBuffer};
+use vortex_buffer::{BitBuffer, Buffer, BufferMut, ByteBuffer, ByteBufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 /// Decoded validity representation of a flat Parquet data page (`max_rep_level == 0`).
@@ -133,7 +133,7 @@ impl DefLevelSplitter {
                             buf.len()
                         );
                         let (valid, present_count) =
-                            HybridRleDecoder::decode_bool_levels(&buf[4..end], count)?;
+                            HybridRleDecoder::decode_bool_levels_bytes(buf, 4, end, count)?;
                         if present_count == count {
                             Ok((buf.slice(end..), PageValidity::AllValid(count)))
                         } else {
@@ -214,7 +214,7 @@ impl DefLevelSplitter {
                     return Ok((payload, PageValidity::AllValid(count)));
                 }
                 let (valid, present_count) =
-                    HybridRleDecoder::decode_bool_levels(&buf[..def_end], count)?;
+                    HybridRleDecoder::decode_bool_levels_bytes(buf, 0, def_end, count)?;
                 vortex_ensure!(
                     present_count == usize::try_from(num_values - num_nulls)?,
                     "DataPageV2 null count disagrees with definition levels"
@@ -654,19 +654,59 @@ impl HybridRleDecoder {
         Ok(())
     }
 
-    /// Decodes `count` 1-bit Hybrid RLE definition levels into `(valid, present_count)`.
+    /// Decodes `count` 1-bit Hybrid RLE definition levels from a `Bytes` slice (`start..end`),
+    /// returning a zero-copy `BitBuffer` slice when a single bit-packed run covers all `count` rows.
+    pub fn decode_bool_levels_bytes(
+        buf: &Bytes,
+        start: usize,
+        end: usize,
+        count: usize,
+    ) -> VortexResult<(BitBuffer, usize)> {
+        if count == 0 {
+            return Ok((BitBuffer::empty(), 0));
+        }
+        let mut input = &buf[start..end];
+        let initial_len = input.len();
+        let header = Self::read_uleb_u32(&mut input)
+            .ok_or_else(|| vortex_err!("Truncated 1-bit Hybrid RLE header"))?;
+        let run =
+            usize::try_from(header >> 1).map_err(|_| vortex_err!("Hybrid RLE run overflow"))?;
+        vortex_ensure!(run > 0, "Zero-length 1-bit Hybrid RLE run");
+
+        if (header & 1) == 1 {
+            let vals_in_run = run
+                .checked_mul(8)
+                .ok_or_else(|| vortex_err!("1-bit bitpack count overflow"))?;
+            if vals_in_run >= count {
+                let min_bytes = count.div_ceil(8);
+                vortex_ensure!(
+                    input.len() >= min_bytes,
+                    "Truncated 1-bit bitpack run: need {min_bytes} bytes, have {}",
+                    input.len()
+                );
+                let hdr_len = initial_len - input.len();
+                let present = count_packed_ones(&input[..min_bytes], count);
+                let slice = buf.slice(start + hdr_len..start + hdr_len + min_bytes);
+                return Ok((BitBuffer::new(ByteBuffer::from(slice), count), present));
+            }
+        }
+        Self::decode_bool_levels(&buf[start..end], count)
+    }
+
+    /// Decodes `count` 1-bit Hybrid RLE definition levels into `(valid, present_count)` with zero
+    /// intermediate per-run allocations.
     pub fn decode_bool_levels(mut input: &[u8], count: usize) -> VortexResult<(BitBuffer, usize)> {
-        let mut valid = BitBufferMut::with_capacity(count);
+        let mut writer = RawBitWriter::with_capacity(count);
         let mut present = 0usize;
 
-        while valid.len() < count {
+        while writer.bit_len < count {
             let header = Self::read_uleb_u32(&mut input)
                 .ok_or_else(|| vortex_err!("Truncated 1-bit Hybrid RLE header"))?;
             let run =
                 usize::try_from(header >> 1).map_err(|_| vortex_err!("Hybrid RLE run overflow"))?;
             vortex_ensure!(run > 0, "Zero-length 1-bit Hybrid RLE run");
 
-            let rem = count - valid.len();
+            let rem = count - writer.bit_len;
             if (header & 1) == 0 {
                 // RLE run: 1 byte (`0` or `1`).
                 let (&val_byte, rest) = input
@@ -676,7 +716,7 @@ impl HybridRleDecoder {
                 input = rest;
                 let is_one = val_byte == 1;
                 let n = run.min(rem);
-                valid.append_n(is_one, n);
+                writer.append_n(is_one, n);
                 if is_one {
                     present += n;
                 }
@@ -693,15 +733,14 @@ impl HybridRleDecoder {
                     input.len()
                 );
                 let consume = run.min(input.len());
-                let packed = &input[..consume];
+                let packed = &input[..min_bytes];
                 input = &input[consume..];
 
-                let bits = BitBuffer::new(ByteBuffer::copy_from(&packed[..min_bytes]), take);
-                present += bits.count_range(0, take);
-                valid.append_buffer(&bits);
+                present += count_packed_ones(packed, take);
+                writer.append_packed(packed, take);
             }
         }
-        Ok((valid.freeze(), present))
+        Ok((writer.finish(), present))
     }
 
     fn decode_u32_into(
@@ -1175,4 +1214,228 @@ mod neon {
         step4!(7);
         vmaxvq_u32(max_acc)
     }
+}
+
+#[inline]
+fn count_packed_ones(bytes: &[u8], bit_len: usize) -> usize {
+    if bit_len == 0 {
+        return 0;
+    }
+    let full_bytes = bit_len >> 3;
+    let rem_bits = bit_len & 7;
+    let (chunks, tail) = bytes[..full_bytes].as_chunks::<8>();
+    let mut ones = 0usize;
+    for &c in chunks {
+        ones += u64::from_ne_bytes(c).count_ones() as usize;
+    }
+    for &b in tail {
+        ones += b.count_ones() as usize;
+    }
+    if rem_bits != 0 {
+        let mask = (1u8 << rem_bits) - 1;
+        ones += (bytes[full_bytes] & mask).count_ones() as usize;
+    }
+    ones
+}
+
+/// Zero-allocation LSB-first bit writer for 1-bit Hybrid RLE definition-level decoding.
+///
+/// Invariant: unused high bits of the trailing partial byte (when `bit_len & 7 != 0`) are always 0.
+struct RawBitWriter {
+    bytes: ByteBufferMut,
+    bit_len: usize,
+}
+
+impl RawBitWriter {
+    fn with_capacity(bit_cap: usize) -> Self {
+        Self {
+            bytes: ByteBufferMut::with_capacity(bit_cap.div_ceil(8)),
+            bit_len: 0,
+        }
+    }
+
+    fn append_n(&mut self, value: bool, mut n: usize) {
+        if n == 0 {
+            return;
+        }
+        let bit_off = self.bit_len & 7;
+        if bit_off != 0 {
+            let take = (8 - bit_off).min(n);
+            if value {
+                let mask = ((1u8 << take) - 1) << bit_off;
+                if let Some(last) = self.bytes.as_mut_slice().last_mut() {
+                    *last |= mask;
+                }
+            }
+            self.bit_len += take;
+            n -= take;
+        }
+        if n == 0 {
+            return;
+        }
+        let full = n >> 3;
+        if full > 0 {
+            self.bytes.push_n(if value { 0xFF } else { 0x00 }, full);
+            self.bit_len += full << 3;
+            n &= 7;
+        }
+        if n > 0 {
+            self.bytes.push(if value { (1u8 << n) - 1 } else { 0x00 });
+            self.bit_len += n;
+        }
+    }
+
+    fn append_packed(&mut self, packed: &[u8], take: usize) {
+        if take == 0 {
+            return;
+        }
+        let full_bytes = take >> 3;
+        let rem_bits = take & 7;
+        let bit_off = self.bit_len & 7;
+        if bit_off == 0 {
+            self.bytes.extend_from_slice(&packed[..full_bytes]);
+            if rem_bits != 0 {
+                self.bytes
+                    .push(packed[full_bytes] & ((1u8 << rem_bits) - 1));
+            }
+            self.bit_len += take;
+            return;
+        }
+        let shift_r = 8 - bit_off;
+        self.bytes.reserve(full_bytes + usize::from(rem_bits != 0));
+        for &b in &packed[..full_bytes] {
+            if let Some(last) = self.bytes.as_mut_slice().last_mut() {
+                *last |= b << bit_off;
+            }
+            self.bytes.push(b >> shift_r);
+        }
+        if rem_bits != 0 {
+            let b = packed[full_bytes] & ((1u8 << rem_bits) - 1);
+            if let Some(last) = self.bytes.as_mut_slice().last_mut() {
+                *last |= b << bit_off;
+            }
+            if bit_off + rem_bits > 8 {
+                self.bytes.push(b >> shift_r);
+            }
+        }
+        self.bit_len += take;
+    }
+
+    fn finish(self) -> BitBuffer {
+        BitBuffer::new(self.bytes.freeze(), self.bit_len)
+    }
+}
+
+/// Scatters `present` values into `out` according to `valid` using 64-bit word loops:
+/// - `!0u64`: bulk copy 64 elements
+/// - `0u64`: bulk fill 64 `T::default()`
+/// - mixed word: unboxed `spare_capacity_mut` bit-loop with branchless present-cursor increment
+pub(crate) fn scatter_slice_into<T: Copy + Default + 'static>(
+    valid: &BitBuffer,
+    present: &[T],
+    out: &mut BufferMut<T>,
+) {
+    let total = valid.len();
+    out.reserve(total);
+    let mut p = 0usize;
+    let chunks = valid.chunks();
+    for word in chunks.iter() {
+        if word == !0u64 {
+            out.extend_from_slice(&present[p..p + 64]);
+            p += 64;
+        } else if word == 0 {
+            out.push_n(T::default(), 64);
+        } else {
+            let base = out.len();
+            let dst = &mut out.spare_capacity_mut()[..64];
+            let mut w = word;
+            for slot in dst.iter_mut() {
+                let is_v = (w & 1) != 0;
+                slot.write(if is_v { present[p] } else { T::default() });
+                p += usize::from(is_v);
+                w >>= 1;
+            }
+            // SAFETY: all 64 slots in `dst` were initialized above.
+            unsafe { out.set_len(base + 64) };
+        }
+    }
+    let rem_len = chunks.remainder_len();
+    if rem_len > 0 {
+        let mut w = chunks.remainder_bits();
+        let base = out.len();
+        let dst = &mut out.spare_capacity_mut()[..rem_len];
+        for slot in dst.iter_mut() {
+            let is_v = (w & 1) != 0;
+            slot.write(if is_v { present[p] } else { T::default() });
+            p += usize::from(is_v);
+            w >>= 1;
+        }
+        // SAFETY: all `rem_len` slots in `dst` were initialized above.
+        unsafe { out.set_len(base + rem_len) };
+    }
+}
+
+/// Scatters values produced by `next_present(p)` into `out` according to `valid` using 64-bit word
+/// loops (`!0u64` dense 64-element loop, `0` bulk default fill, mixed bit loop).
+#[inline]
+pub(crate) fn scatter_try_fn_into<T: Copy + 'static>(
+    valid: &BitBuffer,
+    default_val: T,
+    out: &mut BufferMut<T>,
+    mut p: usize,
+    mut next_present: impl FnMut(usize) -> VortexResult<T>,
+) -> VortexResult<usize> {
+    out.reserve(valid.len());
+    let chunks = valid.chunks();
+    for word in chunks.iter() {
+        if word == 0 {
+            out.push_n(default_val, 64);
+        } else if word == !0u64 {
+            let base = out.len();
+            let dst = &mut out.spare_capacity_mut()[..64];
+            for slot in dst.iter_mut() {
+                slot.write(next_present(p)?);
+                p += 1;
+            }
+            // SAFETY: all 64 slots in `dst` were initialized above.
+            unsafe { out.set_len(base + 64) };
+        } else {
+            let base = out.len();
+            let dst = &mut out.spare_capacity_mut()[..64];
+            let mut w = word;
+            for slot in dst.iter_mut() {
+                let val = if (w & 1) != 0 {
+                    let v = next_present(p)?;
+                    p += 1;
+                    v
+                } else {
+                    default_val
+                };
+                slot.write(val);
+                w >>= 1;
+            }
+            // SAFETY: all 64 slots in `dst` were initialized above.
+            unsafe { out.set_len(base + 64) };
+        }
+    }
+    let rem_len = chunks.remainder_len();
+    if rem_len > 0 {
+        let mut w = chunks.remainder_bits();
+        let base = out.len();
+        let dst = &mut out.spare_capacity_mut()[..rem_len];
+        for slot in dst.iter_mut() {
+            let val = if (w & 1) != 0 {
+                let v = next_present(p)?;
+                p += 1;
+                v
+            } else {
+                default_val
+            };
+            slot.write(val);
+            w >>= 1;
+        }
+        // SAFETY: all `rem_len` slots in `dst` were initialized above.
+        unsafe { out.set_len(base + rem_len) };
+    }
+    Ok(p)
 }

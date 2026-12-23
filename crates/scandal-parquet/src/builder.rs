@@ -103,6 +103,8 @@ pub(crate) struct ParquetPlanBuilder {
     pub(crate) pages: Option<Arc<PageRefinement>>,
     pub(crate) page_index: Option<Arc<dyn parquet::file::metadata::page_index::PageIndexProvider>>,
     pub(crate) proofs: Vec<(usize, Arc<dyn ZoneSource>)>,
+    pub(crate) open_rg_stats: Option<Arc<crate::stats::OpenRgStats>>,
+    pub(crate) tail: Option<(Range<u64>, Bytes)>,
     pub(crate) membership_leaves: Vec<usize>,
 }
 
@@ -132,6 +134,8 @@ impl ParquetPlanBuilder {
             pages: None,
             page_index: None,
             proofs: Vec::new(),
+            open_rg_stats: None,
+            tail: None,
             membership_leaves: Vec::new(),
         }
     }
@@ -418,11 +422,14 @@ impl ParquetPlanBuilder {
         }
         let projected_leaves =
             self.compute_projected_leaves(&metadata, &schema_map, relevant_leaves.as_deref());
+        let sibling_groups: Arc<[usize]> = positions.iter().map(|&(rg, _)| rg).collect();
         let layout = RowGroups {
             file_row_offsets: self.file_row_offsets(&metadata),
             bloom_store: Arc::new(
                 ParquetBloomStore::new(self.object_id, Arc::clone(&metadata))
-                    .with_counters(self.counters.take()),
+                    .with_counters(self.counters.take())
+                    .with_tail(self.tail.take())
+                    .with_sibling_groups(sibling_groups),
             ),
             metadata,
             schema_map: Arc::new(schema_map),

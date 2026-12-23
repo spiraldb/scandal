@@ -2,8 +2,8 @@
 //! decoder, with lazy UTF-8 validation **only** on dictionary entries referenced by surviving
 //! non-null codes (`#151`, `#152`).
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use parquet::basic::{Encoding, Type as PhysicalType};
@@ -20,6 +20,10 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use super::hybrid_codes::{DefLevelSplitter, HybridRleDecoder, PageValidity};
 use super::plain::PlainDecoder;
 
+const UTF8_BULK_UNCHECKED: u8 = 0;
+const UTF8_BULK_ALL_VALID: u8 = 1;
+const UTF8_BULK_FAILED: u8 = 2;
+
 /// Decoded Parquet dictionary value table for a single ColumnChunk, shared across data pages.
 ///
 /// For `DType::Utf8`, holds the raw zero-copy `ByteBuffer` + `Buffer<BinaryView>` without eagerly
@@ -29,18 +33,31 @@ pub enum DecodedDictValues {
     /// Non-Utf8 dictionary values (or empty dictionary dummy slot) already in canonical Vortex form.
     Ready { array: ArrayRef, logical_len: usize },
     /// Deferred-UTF-8 `BYTE_ARRAY` dictionary: `views` borrow `backing` (`buffer_index = 0`).
-    /// When `all_utf8_validated` becomes `true`, all entries are known valid UTF-8 and can share
-    /// `cached_utf8` across pages without re-checking!
+    /// Once every entry is proven valid UTF-8, `cached_utf8` caches a single shared `ArrayRef` so
+    /// `values.addr()` remains stable across intra-RG morsels.
     DeferredUtf8 {
         raw_bytes: Bytes,
         backing: Arc<[ByteBuffer]>,
         views: Buffer<BinaryView>,
-        slices: Vec<std::ops::Range<usize>>,
-        all_utf8_validated: AtomicBool,
+        validated: Box<[AtomicU64]>,
+        bulk_state: AtomicU8,
+        cached_utf8: OnceLock<ArrayRef>,
     },
 }
 
 impl DecodedDictValues {
+    /// Borrows the raw bytes referenced by `view` against `raw_bytes`.
+    #[inline]
+    pub(crate) fn view_bytes<'a>(view: &'a BinaryView, raw_bytes: &'a [u8]) -> &'a [u8] {
+        if view.is_inlined() {
+            view.as_inlined().value()
+        } else {
+            let v = view.as_view();
+            let s = v.offset as usize;
+            &raw_bytes[s..s + v.size as usize]
+        }
+    }
+
     /// Number of logical dictionary entries in the Parquet `DICTIONARY_PAGE`.
     #[inline]
     #[must_use]
@@ -66,123 +83,203 @@ impl DecodedDictValues {
         match self {
             Self::Ready { .. } => false,
             Self::DeferredUtf8 {
-                views,
-                all_utf8_validated,
-                ..
-            } => !views.is_empty() && !all_utf8_validated.load(Ordering::Acquire),
+                views, cached_utf8, ..
+            } => !views.is_empty() && cached_utf8.get().is_none(),
         }
+    }
+
+    /// Attempts the dense full-dictionary UTF-8 validation fast path without requiring callers
+    /// to collect a `present_codes` slice first.
+    ///
+    /// Returns `Some(array)` if `self` is already resolved or if `present_count * 2 >= self.len()`
+    /// and bulk UTF-8 validation succeeds (populating `cached_utf8` for stable `values.addr()`).
+    pub fn try_resolve_dense(&self, present_count: usize) -> Option<ArrayRef> {
+        match self {
+            Self::Ready { array, .. } => Some(array.clone()),
+            Self::DeferredUtf8 {
+                raw_bytes,
+                backing,
+                views,
+                bulk_state,
+                cached_utf8,
+                ..
+            } => {
+                if let Some(cached) = cached_utf8.get() {
+                    return Some(cached.clone());
+                }
+                let dict_len = views.len();
+                let utf8_dt = DType::Utf8(Nullability::NonNullable);
+                if dict_len == 0 {
+                    return Some(
+                        cached_utf8
+                            .get_or_init(|| Self::empty_utf8_dummy(utf8_dt))
+                            .clone(),
+                    );
+                }
+                if present_count.saturating_mul(2) >= dict_len
+                    && bulk_state.load(Ordering::Acquire) == UTF8_BULK_UNCHECKED
+                {
+                    if PlainDecoder::validate_plain_utf8(raw_bytes, dict_len).is_ok() {
+                        bulk_state.store(UTF8_BULK_ALL_VALID, Ordering::Release);
+                        let arr = cached_utf8.get_or_init(|| {
+                            // SAFETY: `validate_plain_utf8` verified all `dict_len` entries.
+                            unsafe {
+                                VarBinViewArray::new_unchecked(
+                                    views.clone(),
+                                    Arc::clone(backing),
+                                    utf8_dt,
+                                    Validity::NonNullable,
+                                )
+                            }
+                            .into_array()
+                        });
+                        return Some(arr.clone());
+                    }
+                    bulk_state.store(UTF8_BULK_FAILED, Ordering::Release);
+                }
+                None
+            }
+        }
+    }
+
+    fn empty_utf8_dummy(utf8_dt: DType) -> ArrayRef {
+        let mut dummy = BufferMut::<BinaryView>::with_capacity(1);
+        dummy.push(BinaryView::default());
+        // SAFETY: empty ASCII view is valid UTF-8.
+        unsafe {
+            VarBinViewArray::new_unchecked(
+                dummy.freeze(),
+                Arc::from([] as [ByteBuffer; 0]),
+                utf8_dt,
+                Validity::NonNullable,
+            )
+        }
+        .into_array()
     }
 
     /// Resolves a Vortex `ArrayRef` of `DType` (non-nullable) suitable for `DictArray::try_new(codes, values)`
     /// given the `present_codes` referenced by a page or `RowSet`-filtered batch!
     ///
     /// - For `DeferredUtf8`:
-    ///   - If `all_utf8_validated` is already `true`, constructs `VarBinViewArray` (`Utf8`) in $O(1)$!
+    ///   - If `cached_utf8` is populated, returns a cheap `Arc` clone preserving `values.addr()`!
     ///   - If `present_codes.len() * 2 >= dict_len` (dense reference), bulk-validates the entire
-    ///     `PLAIN` buffer once (`PlainDecoder::validate_plain_utf8`) and sets `all_utf8_validated = true`!
-    ///   - Otherwise (sparse / selective `RowSet`!), validates UTF-8 **only** on the dictionary
-    ///     indices actually appearing in `present_codes`, masking unreferenced entries to `""`
-    ///     (`BinaryView::default()`) so unreferenced invalid-UTF-8 entries never fail or cost CPU!
+    ///     `PLAIN` buffer once (`PlainDecoder::validate_plain_utf8`) and caches `cached_utf8`!
+    ///   - Otherwise (sparse / selective `RowSet`!), validates UTF-8 **only** on dictionary
+    ///     indices not yet recorded in the persistent `validated` bitset, masking unvalidated
+    ///     entries to `""` (`BinaryView::default()`). If every entry has become validated,
+    ///     promotes to `cached_utf8`!
     pub fn resolve_values_for_codes(&self, present_codes: &[u32]) -> VortexResult<ArrayRef> {
-        match self {
-            Self::Ready { array, .. } => Ok(array.clone()),
-            Self::DeferredUtf8 {
-                raw_bytes,
-                backing,
-                views,
-                slices,
-                all_utf8_validated,
-            } => {
-                let dict_len = views.len();
-                let utf8_dt = DType::Utf8(Nullability::NonNullable);
-                if dict_len == 0 {
-                    // Empty dict (only valid when `present_codes.is_empty()`): emit 1-element dummy `""`
-                    // so `DictArray` stays non-empty if nullable null-only codes reference slot 0.
-                    let mut dummy = BufferMut::<BinaryView>::with_capacity(1);
-                    dummy.push(BinaryView::default());
-                    // SAFETY: empty ASCII view is valid UTF-8.
-                    return Ok(unsafe {
-                        VarBinViewArray::new_unchecked(
-                            dummy.freeze(),
-                            Arc::from([] as [ByteBuffer; 0]),
-                            utf8_dt,
-                            Validity::NonNullable,
-                        )
-                    }
-                    .into_array());
-                }
+        if let Some(arr) = self.try_resolve_dense(present_codes.len()) {
+            return Ok(arr);
+        }
+        let Self::DeferredUtf8 {
+            raw_bytes,
+            backing,
+            views,
+            validated,
+            bulk_state,
+            cached_utf8,
+        } = self
+        else {
+            unreachable!("Ready handled by try_resolve_dense")
+        };
 
-                if all_utf8_validated.load(Ordering::Acquire) {
-                    // SAFETY: all views in `self.views` were validated as UTF-8.
-                    return Ok(unsafe {
-                        VarBinViewArray::new_unchecked(
-                            views.clone(),
-                            Arc::clone(backing),
-                            utf8_dt,
-                            Validity::NonNullable,
-                        )
-                    }
-                    .into_array());
-                }
+        let dict_len = views.len();
+        let utf8_dt = DType::Utf8(Nullability::NonNullable);
+        let view_slice = views.as_slice();
 
-                // Dense fast path: validate entire PLAIN buffer in bulk if >= 50% of dict size is probed,
-                // falling back to exact referenced-code check only if an unreferenced entry has bad UTF-8!
-                if present_codes.len().saturating_mul(2) >= dict_len
-                    && PlainDecoder::validate_plain_utf8(raw_bytes, dict_len).is_ok()
-                {
-                    all_utf8_validated.store(true, Ordering::Release);
-                    // SAFETY: `validate_plain_utf8` verified all `dict_len` entries are valid UTF-8.
-                    return Ok(unsafe {
-                        VarBinViewArray::new_unchecked(
-                            views.clone(),
-                            Arc::clone(backing),
-                            utf8_dt,
-                            Validity::NonNullable,
-                        )
-                    }
-                    .into_array());
+        // Sparse / selective UTF-8 validation: check ONLY referenced dictionary codes not yet
+        // marked valid in the persistent per-entry bitset.
+        for &code in present_codes {
+            let idx = usize::try_from(code).unwrap_or(usize::MAX);
+            if idx < dict_len {
+                let (word, bit) = (idx >> 6, 1u64 << (idx & 63));
+                if (validated[word].load(Ordering::Relaxed) & bit) == 0 {
+                    let slice = Self::view_bytes(&view_slice[idx], raw_bytes);
+                    vortex_ensure!(
+                        PlainDecoder::is_valid_utf8_slice(slice),
+                        "Invalid UTF-8 in referenced Parquet dictionary entry {idx}"
+                    );
+                    validated[word].fetch_or(bit, Ordering::Relaxed);
                 }
+            }
+        }
 
-                // Sparse / selective UTF-8 validation: check ONLY referenced dictionary codes!
-                let mut referenced = vec![false; dict_len];
-                for &code in present_codes {
-                    let idx = usize::try_from(code).unwrap_or(usize::MAX);
-                    if let Some(flag) = referenced.get_mut(idx)
-                        && !*flag
-                    {
-                        *flag = true;
-                        let span = &slices[idx];
-                        vortex_ensure!(
-                            PlainDecoder::is_valid_utf8_slice(&raw_bytes[span.clone()]),
-                            "Invalid UTF-8 in referenced Parquet dictionary entry {idx}"
-                        );
-                    }
-                }
-
-                // Build a view buffer retaining validated views and zeroing unreferenced ones so
-                // `VarBinViewArray` (`Utf8`) strictly upholds Vortex's UTF-8 invariant on all slots!
-                let view_slice = views.as_slice();
-                let mut filtered_views = BufferMut::<BinaryView>::with_capacity(dict_len);
-                for (idx, &is_ref) in referenced.iter().enumerate() {
-                    if is_ref {
-                        filtered_views.push(view_slice[idx]);
-                    } else {
-                        filtered_views.push(BinaryView::default());
-                    }
-                }
-                // SAFETY: every `is_ref` view passed `std::str::from_utf8`, and unreferenced slots
-                // hold `BinaryView::default()` (`""`).
-                Ok(unsafe {
+        // Check if every dictionary entry is now validated; if so, promote directly to `cached_utf8`
+        // without allocating a filtered view buffer.
+        let full_words = dict_len >> 6;
+        let rem_bits = dict_len & 63;
+        let all_words_valid = validated[..full_words]
+            .iter()
+            .all(|w| w.load(Ordering::Relaxed) == !0u64)
+            && (rem_bits == 0 || {
+                let tail_mask = (1u64 << rem_bits) - 1;
+                (validated[full_words].load(Ordering::Relaxed) & tail_mask) == tail_mask
+            });
+        if all_words_valid {
+            bulk_state.store(UTF8_BULK_ALL_VALID, Ordering::Release);
+            let arr = cached_utf8.get_or_init(|| {
+                // SAFETY: every entry in `0..dict_len` passed UTF-8 validation above.
+                unsafe {
                     VarBinViewArray::new_unchecked(
-                        filtered_views.freeze(),
+                        views.clone(),
                         Arc::clone(backing),
                         utf8_dt,
                         Validity::NonNullable,
                     )
                 }
-                .into_array())
+                .into_array()
+            });
+            return Ok(arr.clone());
+        }
+
+        // Build a view buffer retaining validated views and zeroing unvalidated ones using a
+        // 64-bit word loop so `VarBinViewArray` (`Utf8`) strictly upholds Vortex's UTF-8 invariant.
+        let mut filtered_views = BufferMut::<BinaryView>::with_capacity(dict_len);
+        for (word_idx, atom) in validated[..full_words].iter().enumerate() {
+            let mut w = atom.load(Ordering::Relaxed);
+            let base = word_idx << 6;
+            if w == !0u64 {
+                filtered_views.extend_from_slice(&view_slice[base..base + 64]);
+            } else if w == 0 {
+                filtered_views.push_n(BinaryView::default(), 64);
+            } else {
+                let dst_base = filtered_views.len();
+                let dst = &mut filtered_views.spare_capacity_mut()[..64];
+                for (i, slot) in dst.iter_mut().enumerate() {
+                    slot.write(if (w & 1) != 0 {
+                        view_slice[base + i]
+                    } else {
+                        BinaryView::default()
+                    });
+                    w >>= 1;
+                }
+                // SAFETY: all 64 slots initialized above.
+                unsafe { filtered_views.set_len(dst_base + 64) };
             }
         }
+        if rem_bits > 0 {
+            let mut w = validated[full_words].load(Ordering::Relaxed);
+            let base = full_words << 6;
+            for i in 0..rem_bits {
+                filtered_views.push(if (w & 1) != 0 {
+                    view_slice[base + i]
+                } else {
+                    BinaryView::default()
+                });
+                w >>= 1;
+            }
+        }
+        // SAFETY: every retained view passed UTF-8 validation and unvalidated slots hold `""`.
+        Ok(unsafe {
+            VarBinViewArray::new_unchecked(
+                filtered_views.freeze(),
+                Arc::clone(backing),
+                utf8_dt,
+                Validity::NonNullable,
+            )
+        }
+        .into_array())
     }
 
     /// Consumes a decoded dictionary, validating any deferred UTF-8 entries.
@@ -193,28 +290,20 @@ impl DecodedDictValues {
                 raw_bytes,
                 backing,
                 views,
-                all_utf8_validated,
+                bulk_state,
+                cached_utf8,
                 ..
             } => {
+                if let Some(cached) = cached_utf8.into_inner() {
+                    return Ok(cached);
+                }
                 let dict_len = views.len();
                 let utf8_dt = DType::Utf8(Nullability::NonNullable);
                 if dict_len == 0 {
-                    let mut dummy = BufferMut::<BinaryView>::with_capacity(1);
-                    dummy.push(BinaryView::default());
-                    // SAFETY: empty ASCII view is valid UTF-8.
-                    return Ok(unsafe {
-                        VarBinViewArray::new_unchecked(
-                            dummy.freeze(),
-                            Arc::from([] as [ByteBuffer; 0]),
-                            utf8_dt,
-                            Validity::NonNullable,
-                        )
-                    }
-                    .into_array());
+                    return Ok(Self::empty_utf8_dummy(utf8_dt));
                 }
-                if !all_utf8_validated.load(Ordering::Acquire) {
+                if bulk_state.load(Ordering::Acquire) != UTF8_BULK_ALL_VALID {
                     PlainDecoder::validate_plain_utf8(&raw_bytes, dict_len)?;
-                    all_utf8_validated.store(true, Ordering::Release);
                 }
                 // SAFETY: all `dict_len` entries validated above.
                 Ok(unsafe {
@@ -244,14 +333,25 @@ impl ParquetDictDecoder {
         let non_null_dt = target_dtype.as_nonnullable();
 
         if descr.physical_type() == PhysicalType::BYTE_ARRAY && non_null_dt.is_utf8() {
-            let (views, slices) = Self::parse_plain_byte_views_and_spans(buf, dict_len)?;
+            let mut views = BufferMut::<BinaryView>::with_capacity(dict_len);
+            PlainDecoder::append_plain_views_fused(
+                buf,
+                &PageValidity::NonNullable(dict_len),
+                0,
+                false,
+                &mut views,
+            )?;
             let backing: Arc<[ByteBuffer]> = Arc::from([ByteBuffer::from(buf.clone())]);
+            let validated = (0..dict_len.div_ceil(64))
+                .map(|_| AtomicU64::new(0))
+                .collect();
             return Ok(DecodedDictValues::DeferredUtf8 {
                 raw_bytes: buf.clone(),
                 backing,
-                views,
-                slices,
-                all_utf8_validated: AtomicBool::new(false),
+                views: views.freeze(),
+                validated,
+                bulk_state: AtomicU8::new(UTF8_BULK_UNCHECKED),
+                cached_utf8: OnceLock::new(),
             });
         }
 
@@ -392,39 +492,6 @@ impl ParquetDictDecoder {
         let validity = page_valid.to_vortex_validity(nullable_codes);
         let codes_buf = PlainDecoder::scatter_slice(present_codes.as_slice(), &page_valid);
         Ok(PrimitiveArray::new(codes_buf, validity).into_array())
-    }
-
-    fn parse_plain_byte_views_and_spans(
-        buffer: &[u8],
-        count: usize,
-    ) -> VortexResult<(Buffer<BinaryView>, Vec<std::ops::Range<usize>>)> {
-        let mut views = BufferMut::<BinaryView>::with_capacity(count);
-        let mut spans = Vec::with_capacity(count);
-        let mut cursor = 0usize;
-        for _ in 0..count {
-            let Some(len_bytes) = buffer.get(cursor..cursor + 4) else {
-                vortex_bail!("Truncated BYTE_ARRAY dictionary length at {cursor}");
-            };
-            let raw_len =
-                u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]);
-            let size = usize::try_from(raw_len)
-                .map_err(|e| vortex_err!("Dictionary item length overflow: {e}"))?;
-            let start = cursor + 4;
-            let end = start
-                .checked_add(size)
-                .ok_or_else(|| vortex_err!("Dictionary item end overflow"))?;
-            vortex_ensure!(
-                end <= buffer.len(),
-                "Truncated BYTE_ARRAY dictionary payload at {start}..{end}"
-            );
-            vortex_ensure!(u32::try_from(start).is_ok(), "Dictionary offset > u32::MAX");
-            views.push(PlainDecoder::make_binary_view_inline(
-                buffer, start, size, raw_len, 0,
-            ));
-            spans.push(start..end);
-            cursor = end;
-        }
-        Ok((views.freeze(), spans))
     }
 
     fn one_zero_value_array(descr: &ColumnDescPtr, non_null_dt: &DType) -> VortexResult<ArrayRef> {

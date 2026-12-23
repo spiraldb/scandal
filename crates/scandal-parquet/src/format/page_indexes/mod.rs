@@ -122,55 +122,56 @@ impl ParquetFile {
             .scheduler()
             .budget()
             .is_none_or(|b| b.allows_file_retention());
-        let footer_tail = if retain { tail.clone() } else { None };
-        let (mut footer, indexes) = io
-            .compute(move |_| {
-                let footer = Self::new(
-                    spec,
-                    metadata,
-                    file_len,
-                    session,
-                    PageIndexes::Leaves {
-                        resident: Vec::new(),
-                        tail: footer_tail,
-                    },
-                )?;
-                let mut leaves: Vec<usize> = cols
-                    .iter()
-                    .filter_map(|&col| footer.single_leaf(col))
-                    .collect();
-                leaves.sort_unstable();
-                leaves.dedup();
-                if leaves.is_empty() || footer.metadata.num_row_groups() == 0 {
-                    return Ok((footer, None));
-                }
-                let row_groups: Vec<usize> = (0..footer.metadata.num_row_groups()).collect();
-                let leaves: Arc<[usize]> = leaves.into();
-                let indexes = ChunkIndexes {
-                    row_groups,
-                    column_index_leaves: Arc::clone(&leaves),
-                    offset_index_leaves: Arc::clone(&leaves),
-                    optional_offsets: None,
-                };
-                Ok((footer, Some((indexes, leaves))))
-            })
-            .await?;
-        let Some((indexes, leaves)) = indexes else {
-            return Ok(footer);
-        };
-        let metadata = indexes
-            .read(object, &footer.metadata, tail.as_ref(), io)
-            .await?;
-        io.compute(move |_| {
-            if !Arc::ptr_eq(&metadata, &footer.metadata) {
-                footer.schema_map.refresh_metadata(&metadata)?;
-                footer.metadata = metadata;
-            }
-            footer.page_indexes = PageIndexes::Leaves {
-                resident: leaves.to_vec(),
-                tail: if retain { tail } else { None },
+        // Resolve single-leaf columns directly from `ParquetMetaData` before constructing
+        // `ParquetSchemaMap` so `ArrowReaderMetadata::try_new` runs ONCE instead of twice!
+        let mut leaves: Vec<usize> = cols
+            .iter()
+            .filter_map(|&col| ParquetSchemaMap::single_leaf_in_metadata(&metadata, col))
+            .collect();
+        leaves.sort_unstable();
+        leaves.dedup();
+        let metadata = if !leaves.is_empty() && metadata.num_row_groups() > 0 {
+            let row_groups: Vec<usize> = (0..metadata.num_row_groups()).collect();
+            let leaves_arc: Arc<[usize]> = leaves.clone().into();
+            let indexes = ChunkIndexes {
+                row_groups,
+                column_index_leaves: Arc::clone(&leaves_arc),
+                offset_index_leaves: leaves_arc,
+                optional_offsets: None,
             };
-            Ok(footer)
+            indexes.read(object, &metadata, tail.as_ref(), io).await?
+        } else {
+            leaves.clear();
+            metadata
+        };
+        let footer_tail = if retain { tail } else { None };
+        let expected_leaves = leaves.clone();
+        io.compute(move |_| {
+            let file = Self::new(
+                spec,
+                metadata,
+                file_len,
+                session,
+                PageIndexes::Leaves {
+                    resident: leaves,
+                    tail: footer_tail,
+                },
+            )?;
+            #[cfg(debug_assertions)]
+            if file.metadata.num_row_groups() > 0 {
+                let mut schema_leaves: Vec<usize> = cols
+                    .iter()
+                    .filter_map(|&col| file.single_leaf(col))
+                    .collect();
+                schema_leaves.sort_unstable();
+                schema_leaves.dedup();
+                debug_assert_eq!(
+                    expected_leaves, schema_leaves,
+                    "single_leaf_in_metadata must match ParquetFile::single_leaf 1:1"
+                );
+            }
+            let _ = expected_leaves;
+            Ok(file)
         })
         .await
     }

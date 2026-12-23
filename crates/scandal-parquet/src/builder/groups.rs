@@ -98,7 +98,8 @@ impl PartitionSource for GroupSequence {
             &layout.builder.session,
             request,
             groups.iter().copied(),
-        )?;
+        )?
+        .into_iter();
         Some(
             ordinals
                 .iter()
@@ -270,6 +271,7 @@ impl RowGroups {
             Arc::clone(&self.bloom_store),
         )
         .with_page_index(page_index)
+        .with_open_rg_stats(self.builder.open_rg_stats.clone())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -333,7 +335,7 @@ impl RowGroups {
             shared_dicts: Arc::new(SharedRowGroupDictCache::new()),
         });
 
-        let seek = shared_rg.seek_hint(self.projected_leaves.as_deref());
+        let seek = shared_rg.seek_hint(projected_leaves);
         let membership = self.builder.has_membership(metadata, rg_idx);
         let runtime_stats = !self.builder.skip_runtime_zone_index;
         let need_evidence = runtime_stats || membership || field_pages;
@@ -473,6 +475,7 @@ impl LazyNode for PendingPages {
             let (page_index, projected) = if request.may_read_page_indexes() {
                 let (mut pages, leaves) = self.pages.residual(
                     base,
+                    base_pi,
                     &layout.schema_map,
                     request,
                     id,

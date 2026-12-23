@@ -76,11 +76,13 @@ impl PageRefinement {
     }
 
     /// Reuse the scan's physical selection rules after group evidence has
-    /// narrowed demand. Intersect with the original unread sets so neither
-    /// resident indexes nor fields outside this file binding are fetched.
+    /// narrowed demand. Intersect with the original unread sets and filter out
+    /// leaves already decoded into `base_page_index` (e.g. partial `carried()` hits).
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn residual(
         &self,
         metadata: &ParquetMetaData,
+        base_page_index: Option<&Arc<dyn PageIndexProvider>>,
         schema: &ParquetSchemaMap,
         request: &ExpansionRequest,
         group: usize,
@@ -104,7 +106,24 @@ impl PageRefinement {
         // Already resident leaves still contribute to the window cost and
         // may supply the anchor even when no further reads are needed.
         let batch = if needed {
-            self.batch.residual(&leaves.filter, &leaves.offset)
+            let provider = base_page_index.or_else(|| metadata.page_index());
+            if let Some(pi) = provider {
+                let unread_filter: Vec<usize> = leaves
+                    .filter
+                    .iter()
+                    .copied()
+                    .filter(|&leaf| pi.column_index(group, leaf).is_none())
+                    .collect();
+                let unread_offset: Vec<usize> = leaves
+                    .offset
+                    .iter()
+                    .copied()
+                    .filter(|&leaf| pi.offset_index(group, leaf).is_none())
+                    .collect();
+                self.batch.residual(&unread_filter, &unread_offset)
+            } else {
+                self.batch.residual(&leaves.filter, &leaves.offset)
+            }
         } else {
             self.batch.residual(&[], &[])
         };

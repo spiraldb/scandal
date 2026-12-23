@@ -4,6 +4,7 @@ mod nested;
 mod parquet_sorted_probe_e2e;
 mod partial_satisfaction_e2e;
 mod prop_parquet_dremel;
+mod review_regressions;
 mod snapshot_reuse;
 
 use std::future::Future;
@@ -33,7 +34,7 @@ use rustc_hash::FxHashSet;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
-use vortex_array::arrays::dict::Dict;
+use vortex_array::arrays::dict::{Dict, DictArraySlotsExt};
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{
@@ -974,11 +975,21 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
     let key_max = AggRequest::root(dtype.clone(), Max.bind(NumericalAggregateOpts::default()));
     let _questions = [MetadataRequest::Exact(key_max.clone())];
     let rank = MetadataRequest::Bound(ValueBound {
-        input: bound::root(dtype),
+        input: bound::root(dtype.clone()),
         upper: true,
     });
     assert!(key_pages.zone_ranking_hints(&rank, &[1]).is_none());
-    let _ = key_pages.zone_bounds();
+    // `zone_bounds()` uses `OffsetIndex` only and must NOT eagerly decode `ColumnIndex` stats.
+    assert_eq!(key_pages.zone_bounds().len(), 2);
+    assert!(key_pages.zone_ranking_hints(&rank, &[1]).is_none());
+    let table = key_pages
+        .resident_zone_table(&bound::root(dtype))?
+        .ok_or_else(|| vortex_err!("missing columnar page table"))?;
+    let mut exec_ctx = session.create_execution_ctx();
+    let max_col = table
+        .proof_column(&Max.bind(NumericalAggregateOpts::default()), &mut exec_ctx)?
+        .ok_or_else(|| vortex_err!("missing columnar max proof"))?;
+    assert_eq!(max_col.len(), 2);
     let ranks = key_pages
         .zone_ranking_hints(&rank, &[1, 0])
         .ok_or_else(|| vortex_err!("missing page ranking"))?;
@@ -1555,26 +1566,14 @@ fn duckdb_style_parquet_without_encoding_stats_emits_dict_array() -> VortexResul
     let session = ParquetSession::new();
     let schema_map =
         ParquetSchemaMap::try_new(&stripped_meta, ArrowReaderOptions::new(), &session)?;
-    let mut request =
-        ScanRequest::project_columns(schema_map.vortex_dtype(), None, ColumnSelection::all())?;
-    // Hint `hinted_int` (col 2) as a GROUP BY / dict key; leave `unhinted_i64` (col 3) unhinted.
-    request.hints.dict_cols = vec![FieldOrdinal(2)];
-    let plan = ParquetPlanBuilder::new(session.clone(), obj_id)
-        .with_file_len(file_len)
-        .with_dictionary_columns(&request.for_expansion(&session))
-        .build_with_schema_map(Arc::clone(&stripped_meta), schema_map)?;
-
-    let Plan::Zoned { data, .. } = plan.without_indexes() else {
-        vortex_bail!("Expected Plan::Zoned");
-    };
-    let Plan::Struct { fields, .. } = data.as_ref() else {
-        vortex_bail!("Expected Plan::Struct");
-    };
-    let all_fields = fields.field_plans(&[FieldMask::All])?;
     let all_rows = RowSet::from_range(0..n as u64);
     let mut ctx = session.create_execution_ctx();
 
-    let decode_leaf = |field_idx: usize, rows: &RowSet| -> VortexResult<vortex_array::ArrayRef> {
+    let decode_plan_leaf = |fields: &Arc<dyn scandal::plan::FieldSource>,
+                            field_idx: usize,
+                            rows: &RowSet|
+     -> VortexResult<vortex_array::ArrayRef> {
+        let all_fields = fields.field_plans(&[FieldMask::All])?;
         let Plan::Leaf(leaf) = all_fields[field_idx].1.as_ref() else {
             vortex_bail!("Expected Plan::Leaf for col {field_idx}");
         };
@@ -1605,22 +1604,47 @@ fn duckdb_style_parquet_without_encoding_stats_emits_dict_array() -> VortexResul
         leaf.decode(rows, &bufs, &mut decode_cx)
     };
 
-    // Col 0 (`search_phrase`, zero-null Utf8), Col 1 (`nullable_url`, nullable Utf8), and
-    // Col 2 (`hinted_int`) MUST emit Vortex `DictArray` directly without `encoding_stats`!
-    let arr0 = decode_leaf(0, &all_rows)?;
+    // 1. Default `DictionaryPolicy::Only(all)` (e.g. DuckDB retaining dictionaries):
+    //    `search_phrase` (col 0), `nullable_url` (col 1), `hinted_int` (col 2), and dict-only
+    //    slice of `mixed_utf8` (col 4) emit `DictArray` directly without `encoding_stats`!
+    let duck_plan = ParquetPlanBuilder::new(session.clone(), obj_id)
+        .with_file_len(file_len)
+        .build_with_schema_map(Arc::clone(&stripped_meta), schema_map.clone())?;
+    let Plan::Zoned {
+        data: duck_data, ..
+    } = duck_plan.without_indexes()
+    else {
+        vortex_bail!("Expected Plan::Zoned");
+    };
+    let Plan::Struct {
+        fields: duck_fields,
+        ..
+    } = duck_data.as_ref()
+    else {
+        vortex_bail!("Expected Plan::Struct");
+    };
+
+    let arr0 = decode_plan_leaf(duck_fields, 0, &all_rows)?;
     assert!(
         arr0.as_opt::<Dict>().is_some(),
-        "search_phrase (Utf8 without encoding_stats) MUST emit DictArray!"
+        "search_phrase under DictionaryPolicy::Only(all) MUST emit DictArray!"
+    );
+    // Re-decoding another morsel from the same RG shares the exact same `values.addr()`!
+    let arr0_second = decode_plan_leaf(duck_fields, 0, &RowSet::from_range(0..64))?;
+    assert_eq!(
+        arr0.as_opt::<Dict>().map(|d| d.values().addr()),
+        arr0_second.as_opt::<Dict>().map(|d| d.values().addr()),
+        "DeferredUtf8 cached_utf8 MUST preserve stable values.addr() across intra-RG morsels!"
     );
     let flat0 = arr0.execute::<VarBinViewArray>(&mut ctx)?;
     for (i, expected) in search_phrase_vals.iter().enumerate() {
         assert_eq!(flat0.bytes_at(i).as_slice(), expected.as_bytes());
     }
 
-    let arr1 = decode_leaf(1, &all_rows)?;
+    let arr1 = decode_plan_leaf(duck_fields, 1, &all_rows)?;
     assert!(
         arr1.as_opt::<Dict>().is_some(),
-        "nullable_url (nullable Utf8 without encoding_stats) MUST emit DictArray!"
+        "nullable_url under DictionaryPolicy::Only(all) MUST emit DictArray!"
     );
     let flat1 = arr1.execute::<VarBinViewArray>(&mut ctx)?;
     for (i, expected) in nullable_url_vals.iter().enumerate() {
@@ -1633,26 +1657,7 @@ fn duckdb_style_parquet_without_encoding_stats_emits_dict_array() -> VortexResul
         }
     }
 
-    let arr2 = decode_leaf(2, &all_rows)?;
-    assert!(
-        arr2.as_opt::<Dict>().is_some(),
-        "hinted_int (dict-hinted Int32 without encoding_stats) MUST emit DictArray!"
-    );
-    let flat2 = arr2.execute::<PrimitiveArray>(&mut ctx)?;
-    assert_eq!(flat2.as_slice::<i32>(), hinted_int_vals.as_slice());
-
-    // Col 3 (`unhinted_i64`) MUST stay flat `PrimitiveArray` (NOT `DictArray` and NOT `Plan::Dict`)!
-    let arr3 = decode_leaf(3, &all_rows)?;
-    assert!(
-        arr3.as_opt::<Dict>().is_none(),
-        "unhinted fixed-width Int64 projection should decode flat, not DictArray"
-    );
-    let flat3 = arr3.execute::<PrimitiveArray>(&mut ctx)?;
-    assert_eq!(flat3.as_slice::<i64>(), unhinted_i64_vals.as_slice());
-
-    // Col 4 (`mixed_utf8`): full scan touches PLAIN fallback -> cleanly decodes flat with exact values;
-    // selecting only the initial dict page -> emits `DictArray`!
-    let arr4_full = decode_leaf(4, &all_rows)?;
+    let arr4_full = decode_plan_leaf(duck_fields, 4, &all_rows)?;
     assert!(
         arr4_full.as_opt::<Dict>().is_none(),
         "mixed dict+PLAIN scan touching PLAIN fallback must decode flat"
@@ -1661,10 +1666,56 @@ fn duckdb_style_parquet_without_encoding_stats_emits_dict_array() -> VortexResul
     for (i, expected) in mixed_fallback_vals.iter().enumerate() {
         assert_eq!(flat4.bytes_at(i).as_slice(), expected.as_bytes());
     }
-    let arr4_dict_only = decode_leaf(4, &RowSet::from_range(0..64))?;
+    let arr4_dict_only = decode_plan_leaf(duck_fields, 4, &RowSet::from_range(0..64))?;
     assert!(
         arr4_dict_only.as_opt::<Dict>().is_some(),
         "selection touching only RLE_DICTIONARY page of mixed column emits DictArray"
     );
+
+    // 2. `DictionaryPolicy::Projection` (DataFusion): only hinted cols (`hinted_int`) retain
+    //    `DictArray`, while unhinted `search_phrase`, `nullable_url`, and `unhinted_i64` expand
+    //    directly via `decode_vortex_pages` without materializing a DictArray!
+    let mut request =
+        ScanRequest::project_columns(schema_map.vortex_dtype(), None, ColumnSelection::all())?;
+    request.hints.dict_cols = vec![FieldOrdinal(2)];
+    let df_plan = ParquetPlanBuilder::new(session.clone(), obj_id)
+        .with_file_len(file_len)
+        .with_dictionary_columns(&request.for_expansion(&session))
+        .build_with_schema_map(Arc::clone(&stripped_meta), schema_map)?;
+    let Plan::Zoned { data: df_data, .. } = df_plan.without_indexes() else {
+        vortex_bail!("Expected Plan::Zoned");
+    };
+    let Plan::Struct {
+        fields: df_fields, ..
+    } = df_data.as_ref()
+    else {
+        vortex_bail!("Expected Plan::Struct");
+    };
+
+    let df_arr0 = decode_plan_leaf(df_fields, 0, &all_rows)?;
+    assert!(
+        df_arr0.as_opt::<Dict>().is_none(),
+        "unhinted search_phrase under Projection policy expands directly to VarBinView"
+    );
+    let df_flat0 = df_arr0.execute::<VarBinViewArray>(&mut ctx)?;
+    for (i, expected) in search_phrase_vals.iter().enumerate() {
+        assert_eq!(df_flat0.bytes_at(i).as_slice(), expected.as_bytes());
+    }
+
+    let df_arr2 = decode_plan_leaf(df_fields, 2, &all_rows)?;
+    assert!(
+        df_arr2.as_opt::<Dict>().is_some(),
+        "hinted_int (dict-hinted Int32 without encoding_stats) MUST emit DictArray!"
+    );
+    let flat2 = df_arr2.execute::<PrimitiveArray>(&mut ctx)?;
+    assert_eq!(flat2.as_slice::<i32>(), hinted_int_vals.as_slice());
+
+    let df_arr3 = decode_plan_leaf(df_fields, 3, &all_rows)?;
+    assert!(
+        df_arr3.as_opt::<Dict>().is_none(),
+        "unhinted fixed-width Int64 projection should decode flat, not DictArray"
+    );
+    let flat3 = df_arr3.execute::<PrimitiveArray>(&mut ctx)?;
+    assert_eq!(flat3.as_slice::<i64>(), unhinted_i64_vals.as_slice());
     Ok(())
 }

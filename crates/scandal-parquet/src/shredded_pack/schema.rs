@@ -67,6 +67,54 @@ impl CompiledNestedField {
         })
     }
 
+    /// Compiles projected masks directly in a single `parquet_to_arrow_field_levels` pass without
+    /// first compiling the unprojected root field.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn compile_projected_masks(
+        parquet_schema: &SchemaDescriptor,
+        full_arrow_fields: &Fields,
+        root_field_idx: usize,
+        leaf_range: &Range<usize>,
+        arrow_field: Arc<Field>,
+        dtype: DType,
+        masks: &[FieldMask],
+        session: &VortexSession,
+    ) -> VortexResult<Self> {
+        let leaf_count = count_arrow_leaves(arrow_field.data_type());
+        vortex_ensure!(
+            leaf_count == leaf_range.len(),
+            "Arrow field leaf count ({leaf_count}) != Parquet leaf span {:?} for root {root_field_idx}",
+            leaf_range
+        );
+        if masks.iter().any(FieldMask::matches_all) || matches!(dtype, DType::Extension(_)) {
+            return Self::compile_root(
+                parquet_schema,
+                full_arrow_fields,
+                root_field_idx,
+                leaf_range,
+                arrow_field,
+                dtype,
+            );
+        }
+        let (proj_arrow, proj_dtype, proj_leaves) = project_subtree(
+            arrow_field.as_ref(),
+            &dtype,
+            leaf_range.start,
+            masks,
+            session,
+        )?;
+        let mask = ProjectionMask::leaves(parquet_schema, proj_leaves.iter().copied());
+        let field_levels =
+            parquet_to_arrow_field_levels(parquet_schema, mask, Some(full_arrow_fields))
+                .map_err(pq_err)?;
+        Ok(Self {
+            field_levels,
+            arrow_field: Arc::new(proj_arrow),
+            leaves: Arc::from(proj_leaves),
+            dtype: proj_dtype,
+        })
+    }
+
     /// Projects sub-fields `ids` of a `Struct<...>` or `List<Struct<...>>`.
     pub(crate) fn project_subfields(
         &self,

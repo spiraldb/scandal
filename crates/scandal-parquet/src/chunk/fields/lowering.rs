@@ -1,9 +1,9 @@
 //! Lower flat, dictionary and shredded fields from validated physical metadata.
 use crate::metadata::{arrow_field_to_vortex_dtype, pq_err};
 use crate::pages::{PageRangePlanner, ParquetPageDecoder};
-use crate::shredded_pack::ShreddedPack;
+use crate::shredded_pack::{CompiledNestedField, ShreddedPack, ShreddedSubFieldLeaf};
 use parquet::basic::Type as PhysicalType;
-use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
+use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::file::page_index::offset_index::PageLocation;
 use parquet::schema::types::ColumnDescPtr;
 use scandal::format::{DictionaryLayout, DictionaryPolicy};
@@ -131,6 +131,8 @@ impl ParquetRowGroupFieldSource {
                                 ))
                     }
                 };
+                let col_meta_arc =
+                    Arc::clone(state.col_meta.get_or_init(|| Arc::new(col_meta.clone())));
                 if self.sorted_key_col != Some(field_ordinal)
                     && !is_plain_fixed_binary
                     && is_all_dictionary_encoded(col_meta)
@@ -141,7 +143,13 @@ impl ParquetRowGroupFieldSource {
                     && should_lower_dict
                     && let Some(cached) = state
                         .dictionary
-                        .get_or_init(|| self.root_dictionary(col_meta, &col_descr, &field_dtype))
+                        .get_or_init(|| {
+                            self.root_dictionary(
+                                Arc::clone(&col_meta_arc),
+                                &col_descr,
+                                &field_dtype,
+                            )
+                        })
                         .as_ref()
                 {
                     let codes_leaf = ParquetDictCodesLeaf::from_validated(
@@ -149,7 +157,7 @@ impl ParquetRowGroupFieldSource {
                         self.shared.file_len,
                         self.shared.rg_rows,
                         self.window_range.clone(),
-                        col_meta.clone(),
+                        col_meta_arc,
                         col_descr,
                         page_locations,
                         field_dtype.is_nullable(),
@@ -162,21 +170,15 @@ impl ParquetRowGroupFieldSource {
                     )));
                 }
 
-                // Preserve `DictArray` on page decode when `page_encoding_stats` was omitted
-                // (e.g. DuckDB-written Parquet files) and dictionary form benefits the consumer
-                // (variable-width strings/binaries or dictionary-hinted filter/group-by columns).
+                // Drive `prefer_dict_array` strictly from `DictionaryPolicy` (AGENTS.md §7) so
+                // consumers that retain dictionaries (e.g. DuckDB or dictionary-hinted filter /
+                // group-by columns) keep `DictArray`, while unhinted projections that prefer flat
+                // canonical output expand directly via `decode_vortex_pages` (`expand_fixed`).
                 let prefer_dict_array = allow_dictionary
                     && self.sorted_key_col != Some(field_ordinal)
                     && !is_plain_fixed_binary
                     && col_meta.dictionary_page_offset().is_some()
-                    && match &self.dictionary_policy {
-                        DictionaryPolicy::Only(mask) => mask.may_contain(field_ordinal),
-                        DictionaryPolicy::Projection { hints, .. } => {
-                            hints.may_contain(field_ordinal) || is_variable_width
-                        }
-                    };
-                let col_meta_arc =
-                    Arc::clone(state.col_meta.get_or_init(|| Arc::new(col_meta.clone())));
+                    && should_lower_dict;
                 let chunk = ParquetColumnChunk::from_validated(
                     self.shared.session.allocator(),
                     self.shared.object_id,
@@ -235,8 +237,34 @@ impl ParquetRowGroupFieldSource {
                 return self.get_or_lower_field(field_ordinal);
             }
         }
-        let pack = self.build_shredded_pack(field_ordinal, leaf_range, arrow_field, field_dtype);
-        pack.into_projected_leaf(sub_masks)
+        // Compile projected masks directly (once per RG, cached in `shared_dicts`) without
+        // compiling the unprojected full-root `FieldLevels`!
+        let parquet_schema = self.shared.metadata.file_metadata().schema_descr();
+        let full_arrow_fields = self.shared.arrow_meta.schema().fields();
+        let projected = self
+            .shared
+            .shared_dicts
+            .nested_projected(root_idx, sub_masks, || {
+                CompiledNestedField::compile_projected_masks(
+                    parquet_schema,
+                    full_arrow_fields,
+                    root_idx,
+                    &leaf_range,
+                    Arc::clone(&arrow_field),
+                    field_dtype.clone(),
+                    sub_masks,
+                    &self.shared.session,
+                )
+            })?;
+        let pack = self.build_shredded_pack_with_compiled(
+            leaf_range,
+            arrow_field,
+            field_dtype,
+            Ok(Arc::clone(&projected)),
+        );
+        Ok(Arc::new(Plan::Leaf(Arc::new(ShreddedSubFieldLeaf::new(
+            pack, projected,
+        )))))
     }
 
     fn build_shredded_pack(
@@ -246,36 +274,51 @@ impl ParquetRowGroupFieldSource {
         arrow_field: Arc<arrow_schema::Field>,
         field_dtype: DType,
     ) -> ShreddedPack {
+        let parquet_schema = self.shared.metadata.file_metadata().schema_descr();
+        let full_arrow_fields = self.shared.arrow_meta.schema().fields();
+        let compiled_root = self.shared.shared_dicts.nested_root(field_ordinal.0, || {
+            CompiledNestedField::compile_root(
+                parquet_schema,
+                full_arrow_fields,
+                field_ordinal.0,
+                &leaf_range,
+                Arc::clone(&arrow_field),
+                field_dtype.clone(),
+            )
+        });
+        self.build_shredded_pack_with_compiled(leaf_range, arrow_field, field_dtype, compiled_root)
+    }
+
+    fn build_shredded_pack_with_compiled(
+        &self,
+        leaf_range: Range<usize>,
+        arrow_field: Arc<arrow_schema::Field>,
+        field_dtype: DType,
+        compiled_root: Result<Arc<CompiledNestedField>, Arc<vortex_error::VortexError>>,
+    ) -> ShreddedPack {
         let has_all_offset_indexes = self.leaves_have_offset_index(&leaf_range);
-        let metadata = match &self.shared.page_index {
-            Some(pi) => Arc::new(
-                ParquetMetaData::clone(&self.shared.metadata)
-                    .into_builder()
-                    .set_page_index(Some(Arc::clone(pi)))
-                    .build(),
-            ),
-            None => Arc::clone(&self.shared.metadata),
-        };
-        ShreddedPack::new(
+        ShreddedPack::from_compiled(
             self.shared.object_id,
             self.shared.row_group_idx,
             self.shared.rg_rows,
             self.window_range.clone(),
-            field_ordinal,
             leaf_range,
-            self.shared.arrow_meta.clone(),
+            Arc::clone(&self.shared.metadata),
+            self.shared.page_index.clone(),
+            Arc::clone(self.shared.arrow_meta.schema()),
             arrow_field,
             field_dtype,
+            compiled_root,
             has_all_offset_indexes,
             self.shared.session.clone(),
         )
-        .with_metadata(metadata)
         .with_file_len(self.shared.file_len)
+        .with_shared_dicts(Arc::clone(&self.shared.shared_dicts))
     }
 
     fn root_dictionary(
         &self,
-        col_meta: &ColumnChunkMetaData,
+        col_meta: Arc<ColumnChunkMetaData>,
         col_descr: &ColumnDescPtr,
         field_dtype: &DType,
     ) -> Option<CachedRootDict> {
@@ -285,7 +328,7 @@ impl ParquetRowGroupFieldSource {
             self.shared.object_id,
             self.shared.file_len,
             share_id,
-            col_meta.clone(),
+            col_meta,
             Arc::clone(col_descr),
             field_dtype.as_nonnullable(),
         )?;

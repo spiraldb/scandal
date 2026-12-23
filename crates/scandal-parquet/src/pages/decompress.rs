@@ -167,9 +167,12 @@ impl PageRangePlanner {
         include_dictionary: bool,
     ) -> VortexResult<Vec<Range<u64>>> {
         let chunk_range = Self::validate_chunk_bounds(col_meta, file_len)?;
+        let data_page_offset =
+            u64::try_from(col_meta.data_page_offset()).unwrap_or(chunk_range.start);
         let locations = locations.filter(|l| Self::offset_index_is_sound(l, &chunk_range, rg_rows));
         Self::plan_validated(
             chunk_range,
+            data_page_offset,
             locations,
             rg_rows,
             window_range,
@@ -178,8 +181,20 @@ impl PageRangePlanner {
         )
     }
 
+    /// Returns the validated byte range covering data pages only when a dictionary page precedes
+    /// `data_page_offset` inside `chunk_range`; otherwise returns `chunk_range`.
+    #[inline]
+    pub(crate) fn data_only_range(chunk_range: Range<u64>, data_page_offset: u64) -> Range<u64> {
+        if data_page_offset > chunk_range.start && data_page_offset < chunk_range.end {
+            data_page_offset..chunk_range.end
+        } else {
+            chunk_range
+        }
+    }
+
     pub(crate) fn plan_validated(
         chunk_range: Range<u64>,
+        data_page_offset: u64,
         locations: Option<&[PageLocation]>,
         rg_rows: u64,
         window_range: &Range<u64>,
@@ -201,6 +216,9 @@ impl PageRangePlanner {
         }
 
         let Some(locs) = locations else {
+            if !include_dictionary {
+                return Ok(vec![Self::data_only_range(chunk_range, data_page_offset)]);
+            }
             return Ok(vec![chunk_range]);
         };
 
@@ -436,6 +454,27 @@ pub struct PagePeek {
     pub num_rows: u64,
 }
 
+/// Builds a fallback [`ColumnChunkMetaData`] scoped to `range` with `dictionary_page_offset = None`
+/// so [`SerializedPageReader`] starts at `range.start` (e.g. `data_page_offset`) instead of seeking
+/// to an unfetched dictionary page.
+fn data_only_fallback_metadata(
+    col_meta: &ColumnChunkMetaData,
+    range: Range<u64>,
+) -> Result<ColumnChunkMetaData, ParquetError> {
+    let data_off = i64::try_from(range.start)
+        .map_err(|_| ParquetError::General("data_page_offset overflow".into()))?;
+    let comp_len = i64::try_from(range.end.saturating_sub(range.start))
+        .map_err(|_| ParquetError::General("data range length overflow".into()))?;
+    ColumnChunkMetaData::builder(col_meta.column_descr_ptr())
+        .set_compression(col_meta.compression())
+        .set_num_values(col_meta.num_values())
+        .set_data_page_offset(data_off)
+        .set_dictionary_page_offset(None)
+        .set_total_compressed_size(comp_len)
+        .set_total_uncompressed_size(col_meta.uncompressed_size())
+        .build()
+}
+
 /// Streaming page iterator over a non-indexed flat Parquet column chunk (`max_rep_level == 0`),
 /// preferring [`FastSequentialPageReader`] (`ThreadCodecPool` + [`PageBufferPool`] + zero-clone
 /// `&ColumnChunkMetaData`) and falling back to [`SerializedPageReader`] only when needed.
@@ -459,6 +498,34 @@ impl<'a> SequentialPageStream<'a> {
             .map_err(|e| vortex_err!("RowGroup row count overflow: {e}"))?;
         let inner = SerializedPageReader::new(reader, col_meta, total_rows, None)
             .map_err(|e| vortex_err!("Failed to construct Parquet SerializedPageReader: {e}"))?;
+        Ok(Self::Fallback(inner))
+    }
+
+    pub(crate) fn try_new_data_only(
+        reader: Arc<SparseChunkReader>,
+        col_meta: &'a ColumnChunkMetaData,
+        rg_rows: u64,
+    ) -> VortexResult<Self> {
+        if let Ok(fast) =
+            FastSequentialPageReader::try_new_data_only(&reader, col_meta, reader.len(), rg_rows)
+        {
+            return Ok(Self::Fast(fast));
+        }
+        let chunk_range = PageRangePlanner::validate_chunk_bounds(col_meta, reader.len())?;
+        let data_off = u64::try_from(col_meta.data_page_offset()).unwrap_or(chunk_range.start);
+        let data_range = PageRangePlanner::data_only_range(chunk_range, data_off);
+        let total_rows = usize::try_from(rg_rows)
+            .map_err(|e| vortex_err!("RowGroup row count overflow: {e}"))?;
+        let inner = if data_range.start != col_meta.byte_range().0
+            || data_range.end.saturating_sub(data_range.start) != col_meta.byte_range().1
+        {
+            let scoped_meta = data_only_fallback_metadata(col_meta, data_range)
+                .map_err(|e| vortex_err!("Failed to scope Parquet column chunk metadata: {e}"))?;
+            SerializedPageReader::new(reader, &scoped_meta, total_rows, None)
+        } else {
+            SerializedPageReader::new(reader, col_meta, total_rows, None)
+        }
+        .map_err(|e| vortex_err!("Failed to construct Parquet SerializedPageReader: {e}"))?;
         Ok(Self::Fallback(inner))
     }
 
@@ -701,6 +768,14 @@ impl ThreadCodecPool {
     ) -> VortexResult<()> {
         if matches!(compression, Compression::SNAPPY) {
             return super::snappy::decompress_into(input, output, uncompressed_size);
+        }
+        if matches!(compression, Compression::LZ4_RAW) {
+            return super::lz4::decompress_raw_into(input, output, uncompressed_size);
+        }
+        if matches!(compression, Compression::LZ4)
+            && super::lz4::try_decompress_hadoop_into(input, output, uncompressed_size)?
+        {
+            return Ok(());
         }
         let opts = CodecOptionsBuilder::default().build();
         let tls_result = THREAD_CODECS
@@ -987,6 +1062,31 @@ impl<M: Borrow<ColumnChunkMetaData>> FastSequentialPageReader<M> {
         let Ok(range) = PageRangePlanner::validate_chunk_bounds(col_meta.borrow(), file_len) else {
             return Err(col_meta);
         };
+        Self::try_new_for_range(reader, col_meta, range, total_rows)
+    }
+
+    pub(crate) fn try_new_data_only(
+        reader: &SparseChunkReader,
+        col_meta: M,
+        file_len: u64,
+        total_rows: u64,
+    ) -> Result<Self, M> {
+        let Ok(chunk_range) = PageRangePlanner::validate_chunk_bounds(col_meta.borrow(), file_len)
+        else {
+            return Err(col_meta);
+        };
+        let data_off =
+            u64::try_from(col_meta.borrow().data_page_offset()).unwrap_or(chunk_range.start);
+        let range = PageRangePlanner::data_only_range(chunk_range, data_off);
+        Self::try_new_for_range(reader, col_meta, range, total_rows)
+    }
+
+    fn try_new_for_range(
+        reader: &SparseChunkReader,
+        col_meta: M,
+        range: Range<u64>,
+        total_rows: u64,
+    ) -> Result<Self, M> {
         let Some(len) = range
             .end
             .checked_sub(range.start)
@@ -1081,9 +1181,9 @@ impl<M: Borrow<ColumnChunkMetaData>> FastSequentialPageReader<M> {
             return Ok(fb);
         }
         self.peeked = None;
-        // Always construct the fallback reader from `base_offset` (the full chunk)
-        // because `SerializedPageReader::new` seeks to `col_meta.byte_range().0`.
-        // Then advance past the pages we already yielded or skipped.
+        // Construct the fallback reader from `base_offset..file_len`, scoping `ColumnChunkMetaData`
+        // when `try_new_data_only` excluded a preceding dictionary page so `SerializedPageReader`
+        // never seeks to an unfetched dictionary offset.
         let file_len = self.base_offset.saturating_add(self.bytes.len() as u64);
         let reader = Arc::new(SparseChunkReader::from_contiguous(
             file_len,
@@ -1092,7 +1192,14 @@ impl<M: Borrow<ColumnChunkMetaData>> FastSequentialPageReader<M> {
         ));
         let total = usize::try_from(self.total_rows)
             .map_err(|e| ParquetError::General(format!("RowGroup row count overflow: {e}")))?;
-        let mut seq = SerializedPageReader::new(reader, self.col_meta.borrow(), total, None)?;
+        let col_meta = self.col_meta.borrow();
+        let (meta_start, meta_len) = col_meta.byte_range();
+        let mut seq = if self.base_offset != meta_start || (self.bytes.len() as u64) != meta_len {
+            let scoped_meta = data_only_fallback_metadata(col_meta, self.base_offset..file_len)?;
+            SerializedPageReader::new(reader, &scoped_meta, total, None)?
+        } else {
+            SerializedPageReader::new(reader, col_meta, total, None)?
+        };
         for _ in 0..self.pages_consumed {
             seq.skip_next_page()?;
         }
@@ -1369,8 +1476,30 @@ impl FastPageDecompressor {
                 "Invalid Parquet DataPageV2 level prefix {prefix_len}"
             );
             let decomp_target = uncomp_len - prefix_len;
-            let mut pooled = PageBufferPool::acquire(uncomp_len);
+            // `read_to_end`-based codecs (GZIP/BROTLI) probe EOF with `reserve(32)`, which would
+            // double-reallocate and memcpy an exact-sized pooled buffer.
+            let extra_slack = match compression {
+                Compression::GZIP(_) | Compression::BROTLI(_) => 32usize,
+                _ => 0usize,
+            };
+            // For DataPageV2 with a non-8-byte-aligned level prefix (e.g. `def_levels_byte_len == 4`),
+            // prepend up to 7 alignment bytes before `prefix_len` and slice them off afterward so
+            // `buf.slice(prefix_len..)` starts 8-byte aligned for zero-copy `PLAIN` decode!
+            let max_pad = if prefix_len > 0 { 7usize } else { 0usize };
+            let mut pooled = PageBufferPool::acquire(
+                uncomp_len
+                    .saturating_add(max_pad)
+                    .saturating_add(extra_slack),
+            );
             let out = pooled.as_mut_vec();
+            let pad = if prefix_len > 0 {
+                (8 - ((out.as_ptr() as usize + prefix_len) & 7)) & 7
+            } else {
+                0
+            };
+            if pad > 0 {
+                out.extend_from_slice(&[0u8; 7][..pad]);
+            }
             if prefix_len > 0 {
                 out.extend_from_slice(&body[..prefix_len]);
             }
@@ -1378,11 +1507,12 @@ impl FastPageDecompressor {
                 ThreadCodecPool::decompress(compression, &body[prefix_len..], out, decomp_target)?;
             }
             vortex_ensure!(
-                out.len() == uncomp_len,
+                out.len() == pad + uncomp_len,
                 "Decompressed Parquet page size mismatch: {} != {uncomp_len}",
-                out.len()
+                out.len().saturating_sub(pad)
             );
-            pooled.into_bytes()
+            let bytes = pooled.into_bytes();
+            if pad > 0 { bytes.slice(pad..) } else { bytes }
         };
 
         let page = match sub {

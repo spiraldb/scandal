@@ -21,8 +21,12 @@ use parquet::basic::{ColumnOrder, ConvertedType, LogicalType, Type as PhysicalTy
 use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use parquet::file::page_index::offset_index::{OffsetIndexMetaData, PageLocation};
 use parquet::schema::types::ColumnDescriptor;
-use vortex_array::{ArrayRef, VortexSessionExecute};
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::dtype::PType;
+use vortex_array::validity::Validity;
+use vortex_array::{ArrayRef, Canonical, IntoArray, VortexSessionExecute};
 use vortex_arrow::ArrowSessionExt;
+use vortex_buffer::{BitBufferMut, BufferMut};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
@@ -34,6 +38,7 @@ mod pruning;
 #[cfg(test)]
 mod tests;
 pub use pages::{ParquetColumnZoneSource, ParquetZoneSource};
+pub(crate) use pruning::OpenRgStats;
 
 use super::metadata::ParquetSchemaMap;
 
@@ -188,6 +193,24 @@ impl ParquetStatsExtractor {
         Some((leaves.start, arrow_field))
     }
 
+    pub(crate) fn is_float_column(col_descr: &ColumnDescriptor) -> bool {
+        matches!(
+            col_descr.physical_type(),
+            PhysicalType::FLOAT | PhysicalType::DOUBLE
+        ) || col_descr.logical_type_ref() == Some(&LogicalType::Float16)
+    }
+
+    pub(crate) fn is_page_type_untruncated(col_descr: &ColumnDescriptor) -> bool {
+        matches!(
+            col_descr.physical_type(),
+            PhysicalType::BOOLEAN
+                | PhysicalType::INT32
+                | PhysicalType::INT64
+                | PhysicalType::FLOAT
+                | PhysicalType::DOUBLE
+        ) && col_descr.logical_type_ref() != Some(&LogicalType::Float16)
+    }
+
     /// Batch only the requested footer entries, keeping the caller's order.
     pub(crate) fn selected_group_stats<'a>(
         metadata: &'a ParquetMetaData,
@@ -218,35 +241,52 @@ impl ParquetStatsExtractor {
             return Ok(None);
         }
 
+        let order_sound = Self::is_column_order_sound(
+            col_descr.as_ref(),
+            Some(metadata.file_metadata().column_order(leaf_idx)),
+        );
+        let is_float = Self::is_float_column(col_descr.as_ref());
+
         let converter =
             StatisticsConverter::from_column_index(leaf_idx, arrow_field, parquet_schema)
                 .map_err(|e| vortex_err!("{e}"))?
                 .with_missing_null_counts_as_zero(false)
                 .with_column_orders(metadata.file_metadata().column_orders().map(Vec::as_slice));
 
-        let mins_arrow = converter
-            .row_group_mins(rgs.clone())
-            .map_err(|e| vortex_err!("{e}"))?;
-        let maxes_arrow = converter
-            .row_group_maxes(rgs.clone())
-            .map_err(|e| vortex_err!("{e}"))?;
-        let min_exact = converter
-            .row_group_is_min_value_exact(rgs.clone())
-            .map_err(|e| vortex_err!("{e}"))?;
-        let max_exact = converter
-            .row_group_is_max_value_exact(rgs.clone())
-            .map_err(|e| vortex_err!("{e}"))?;
         let null_counts = converter
             .row_group_null_counts(rgs.clone())
             .map_err(|e| vortex_err!("{e}"))?;
-        let nan_counts = converter
-            .row_group_nan_counts(rgs.clone())
-            .map_err(|e| vortex_err!("{e}"))?;
+        let nan_counts = is_float
+            .then(|| {
+                converter
+                    .row_group_nan_counts(rgs.clone())
+                    .map_err(|e| vortex_err!("{e}"))
+            })
+            .transpose()?;
 
-        let order_sound = Self::is_column_order_sound(
-            col_descr.as_ref(),
-            Some(metadata.file_metadata().column_order(leaf_idx)),
-        );
+        let need_bounds = order_sound
+            && rgs.clone().any(|rg| {
+                rg.column(leaf_idx)
+                    .statistics()
+                    .is_some_and(|s| !s.is_min_max_deprecated())
+            });
+        let bounds = if need_bounds {
+            let mins_arrow = converter
+                .row_group_mins(rgs.clone())
+                .map_err(|e| vortex_err!("{e}"))?;
+            let maxes_arrow = converter
+                .row_group_maxes(rgs.clone())
+                .map_err(|e| vortex_err!("{e}"))?;
+            let min_exact = converter
+                .row_group_is_min_value_exact(rgs.clone())
+                .map_err(|e| vortex_err!("{e}"))?;
+            let max_exact = converter
+                .row_group_is_max_value_exact(rgs.clone())
+                .map_err(|e| vortex_err!("{e}"))?;
+            Some((mins_arrow, maxes_arrow, min_exact, max_exact))
+        } else {
+            None
+        };
 
         // A singleton probe with absent or deprecated bounds should need
         // neither a Vortex import nor an execution context.
@@ -254,9 +294,20 @@ impl ParquetStatsExtractor {
         Ok(Some(rgs.enumerate().map(move |(idx, rg)| {
             let stats = rg.column(leaf_idx).statistics();
             let null_count = array_u64_opt(&null_counts, idx);
-            let nan_count = Self::effective_nan_count(col_descr.as_ref(), &nan_counts, idx);
-            if !order_sound
-                || stats.is_some_and(|s| s.is_min_max_deprecated())
+            let nan_count = match &nan_counts {
+                Some(arr) => array_u64_opt(arr, idx),
+                None => Some(0),
+            };
+            let Some((mins_arrow, maxes_arrow, min_exact, max_exact)) = &bounds else {
+                return Ok(ZoneStats {
+                    min: None,
+                    max: None,
+                    null_count,
+                    nan_count,
+                    is_exact: false,
+                });
+            };
+            if stats.is_some_and(|s| s.is_min_max_deprecated())
                 || mins_arrow.is_null(idx)
                 || maxes_arrow.is_null(idx)
             {
@@ -272,8 +323,8 @@ impl ParquetStatsExtractor {
             let (mins, maxes, ctx) = match &mut imported {
                 Some(arrays) => arrays,
                 None => imported.insert((
-                    Self::import_stat_bounds_array(Arc::clone(&mins_arrow), arrow_field, session)?,
-                    Self::import_stat_bounds_array(Arc::clone(&maxes_arrow), arrow_field, session)?,
+                    Self::import_stat_bounds_array(Arc::clone(mins_arrow), arrow_field, session)?,
+                    Self::import_stat_bounds_array(Arc::clone(maxes_arrow), arrow_field, session)?,
                     session.create_execution_ctx(),
                 )),
             };
@@ -289,7 +340,7 @@ impl ParquetStatsExtractor {
                 max,
                 null_count,
                 nan_count,
-                bool_opt(&min_exact, idx) && bool_opt(&max_exact, idx),
+                bool_opt(min_exact, idx) && bool_opt(max_exact, idx),
                 mins.dtype(),
             ))
         })))
@@ -375,6 +426,13 @@ impl ParquetStatsExtractor {
             return Ok(None);
         }
 
+        let order_sound = Self::is_column_order_sound(
+            col_descr.as_ref(),
+            Some(metadata.file_metadata().column_order(leaf_idx)),
+        );
+        let is_float = Self::is_float_column(col_descr.as_ref());
+        let page_type_untruncated = Self::is_page_type_untruncated(col_descr.as_ref());
+
         let converter =
             StatisticsConverter::from_column_index(leaf_idx, arrow_field, parquet_schema)
                 .map_err(|e| vortex_err!("{e}"))?
@@ -382,45 +440,42 @@ impl ParquetStatsExtractor {
                 .with_column_orders(metadata.file_metadata().column_orders().map(Vec::as_slice));
 
         let rg_slice = [row_group_idx];
-        let mins_arrow = converter
-            .data_page_mins(page_index.as_ref(), rg_slice.iter())
-            .map_err(|e| vortex_err!("{e}"))?;
-        let maxes_arrow = converter
-            .data_page_maxes(page_index.as_ref(), rg_slice.iter())
-            .map_err(|e| vortex_err!("{e}"))?;
         let null_counts = converter
             .data_page_null_counts(page_index.as_ref(), rg_slice.iter())
             .map_err(|e| vortex_err!("{e}"))?;
-        let nan_counts = converter
-            .data_page_nan_counts(page_index.as_ref(), rg_slice.iter())
-            .map_err(|e| vortex_err!("{e}"))?;
+        let nan_counts = is_float
+            .then(|| {
+                converter
+                    .data_page_nan_counts(page_index.as_ref(), rg_slice.iter())
+                    .map_err(|e| vortex_err!("{e}"))
+            })
+            .transpose()?;
 
-        if mins_arrow.len() != num_pages || maxes_arrow.len() != num_pages {
-            return Ok(None);
-        }
-
-        let order_sound = Self::is_column_order_sound(
-            col_descr.as_ref(),
-            Some(metadata.file_metadata().column_order(leaf_idx)),
-        );
-        // Parquet `ColumnIndex` does not carry per-page `is_min_value_exact` / `is_max_value_exact`
-        // flags and writers truncate `BYTE_ARRAY` / `FIXED_LEN_BYTE_ARRAY` bounds (e.g. 64 bytes).
-        // Fixed-width primitives (`BOOLEAN`, `INT32`, `INT64`, `FLOAT`, `DOUBLE`) are never truncated.
-        let page_type_untruncated = matches!(
-            col_descr.physical_type(),
-            PhysicalType::BOOLEAN
-                | PhysicalType::INT32
-                | PhysicalType::INT64
-                | PhysicalType::FLOAT
-                | PhysicalType::DOUBLE
-        ) && col_descr.logical_type_ref()
-            != Some(&LogicalType::Float16);
-
-        let mins_vx =
-            Self::import_stat_bounds_array(Arc::clone(&mins_arrow), arrow_field, session)?;
-        let maxes_vx =
-            Self::import_stat_bounds_array(Arc::clone(&maxes_arrow), arrow_field, session)?;
-        let mut exec_ctx = session.create_execution_ctx();
+        let bounds = if order_sound {
+            let mins_arrow = converter
+                .data_page_mins(page_index.as_ref(), rg_slice.iter())
+                .map_err(|e| vortex_err!("{e}"))?;
+            let maxes_arrow = converter
+                .data_page_maxes(page_index.as_ref(), rg_slice.iter())
+                .map_err(|e| vortex_err!("{e}"))?;
+            if mins_arrow.len() != num_pages || maxes_arrow.len() != num_pages {
+                return Ok(None);
+            }
+            let mins_vx =
+                Self::import_stat_bounds_array(Arc::clone(&mins_arrow), arrow_field, session)?;
+            let maxes_vx =
+                Self::import_stat_bounds_array(Arc::clone(&maxes_arrow), arrow_field, session)?;
+            Some((
+                mins_arrow,
+                maxes_arrow,
+                mins_vx,
+                maxes_vx,
+                session.create_execution_ctx(),
+            ))
+        } else {
+            None
+        };
+        let mut bounds = bounds;
 
         let mut stats = Vec::with_capacity(num_pages);
         for p in 0..num_pages {
@@ -431,15 +486,19 @@ impl ParquetStatsExtractor {
             } else {
                 array_u64_opt(&null_counts, p)
             };
-            let nan_count = Self::effective_nan_count(col_descr.as_ref(), &nan_counts, p);
+            let nan_count = match &nan_counts {
+                Some(arr) => array_u64_opt(arr, p),
+                None => Some(0),
+            };
 
-            let stats_entry = if order_sound
+            let stats_entry = if let Some((mins_arrow, maxes_arrow, mins_vx, maxes_vx, exec_ctx)) =
+                &mut bounds
                 && !is_all_null_page
                 && !mins_arrow.is_null(p)
                 && !maxes_arrow.is_null(p)
             {
-                let raw_min = mins_vx.execute_scalar(p, &mut exec_ctx)?;
-                let raw_max = maxes_vx.execute_scalar(p, &mut exec_ctx)?;
+                let raw_min = mins_vx.execute_scalar(p, exec_ctx)?;
+                let raw_max = maxes_vx.execute_scalar(p, exec_ctx)?;
                 let (rmin, rmax) =
                     if ZoneStats::is_nan_scalar(&raw_min) || ZoneStats::is_nan_scalar(&raw_max) {
                         (None, None)
@@ -470,20 +529,67 @@ impl ParquetStatsExtractor {
         Ok(Some((page_ranges, stats)))
     }
 
-    fn effective_nan_count(
-        col_descr: &ColumnDescriptor,
-        nan_counts: &UInt64Array,
-        idx: usize,
-    ) -> Option<u64> {
-        let is_float = matches!(
-            col_descr.physical_type(),
-            PhysicalType::FLOAT | PhysicalType::DOUBLE
-        ) || col_descr.logical_type_ref() == Some(&LogicalType::Float16);
-        if is_float {
-            array_u64_opt(nan_counts, idx)
-        } else {
-            // Non-floating-point columns unconditionally have 0 NaNs (required for 4-part `ExactConstant`).
-            Some(0)
+    /// Normalizes a columnar float min/max bound array for IEEE-754 proofs:
+    /// widens `+0.0 -> -0.0` (for `Min`) or `-0.0 -> +0.0` (for `Max`), and masks any `NaN`
+    /// element (in either `arr` or `peer_nan_mask`) to null.
+    pub(crate) fn normalize_float_bound_column(
+        arr: ArrayRef,
+        is_max: bool,
+        invalid_pages: &[bool],
+        ctx: &mut vortex_array::ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let canon = arr.execute::<Canonical>(ctx)?;
+        let Canonical::Primitive(prim) = canon else {
+            return Ok(canon.into_array());
+        };
+        let len = prim.len();
+        let mut valid_bits = BitBufferMut::new_unset(len);
+        match prim.ptype() {
+            PType::F32 => {
+                let src = prim.as_slice::<f32>();
+                let mut out = BufferMut::<f32>::with_capacity(len);
+                let src_valid = prim.as_ref().validity()?.execute_mask(prim.len(), ctx)?;
+                for (i, &v) in src.iter().enumerate() {
+                    if invalid_pages[i] || !src_valid.value(i) || v.is_nan() {
+                        out.push(0.0);
+                    } else {
+                        let widened = if v == 0.0 {
+                            if is_max { 0.0_f32 } else { -0.0_f32 }
+                        } else {
+                            v
+                        };
+                        out.push(widened);
+                        valid_bits.set(i);
+                    }
+                }
+                Ok(
+                    PrimitiveArray::new(out.freeze(), Validity::from(valid_bits.freeze()))
+                        .into_array(),
+                )
+            }
+            PType::F64 => {
+                let src = prim.as_slice::<f64>();
+                let mut out = BufferMut::<f64>::with_capacity(len);
+                let src_valid = prim.as_ref().validity()?.execute_mask(prim.len(), ctx)?;
+                for (i, &v) in src.iter().enumerate() {
+                    if invalid_pages[i] || !src_valid.value(i) || v.is_nan() {
+                        out.push(0.0);
+                    } else {
+                        let widened = if v == 0.0 {
+                            if is_max { 0.0_f64 } else { -0.0_f64 }
+                        } else {
+                            v
+                        };
+                        out.push(widened);
+                        valid_bits.set(i);
+                    }
+                }
+                Ok(
+                    PrimitiveArray::new(out.freeze(), Validity::from(valid_bits.freeze()))
+                        .into_array(),
+                )
+            }
+            _ => Ok(prim.into_array()),
         }
     }
 }

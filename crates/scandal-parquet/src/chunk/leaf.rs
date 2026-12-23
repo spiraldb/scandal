@@ -104,10 +104,15 @@ impl ParquetColumnChunk {
         if rows.is_empty() || self.window_range.is_empty() {
             return Ok(Vec::new());
         }
-        // Both the fast parser and parquet-rs publish a verified page.
-        let include_dictionary = self.state.page.get().is_none();
+        // Both the fast parser and parquet-rs publish a verified page. Without an OffsetIndex,
+        // `ArrayReader` fallback still seeks from `col_meta.byte_range().0`.
+        let include_dictionary = self.state.page.get().is_none() || self.page_locations.is_none();
+        let bounds = PageRangePlanner::validate_chunk_bounds(&self.col_meta, self.file_len)?;
+        let data_page_offset =
+            u64::try_from(self.col_meta.data_page_offset()).unwrap_or(bounds.start);
         PageRangePlanner::plan_validated(
-            PageRangePlanner::validate_chunk_bounds(&self.col_meta, self.file_len)?,
+            bounds,
+            data_page_offset,
             self.page_locations.as_deref(),
             self.rg_rows,
             &self.window_range,

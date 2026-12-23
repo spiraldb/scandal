@@ -17,7 +17,7 @@ use std::any::Any;
 use std::fmt::{self, Display, Formatter};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicU8, AtomicU64};
 use std::sync::{Arc, Once};
 
 use bytes::Bytes;
@@ -27,7 +27,7 @@ use vortex_array::arrays::filter::{Filter, FilterExecuteAdaptor, FilterKernel};
 use vortex_array::arrays::slice::{Slice, SliceReduce, SliceReduceAdaptor};
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::{DType, DecimalDType, DecimalType};
+use vortex_array::dtype::{DType, DecimalDType, DecimalType, PType};
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
@@ -73,8 +73,14 @@ pub struct ParquetPageDict {
     pub(crate) decimal_dtype: Option<DecimalDType>,
 }
 
+pub(crate) const DICT_UTF8_UNCHECKED: u8 = 0;
+pub(crate) const DICT_UTF8_ALL_VALID: u8 = 1;
+pub(crate) const DICT_UTF8_BULK_FAILED: u8 = 2;
+
 #[derive(Debug)]
 pub(crate) enum ParquetPageDictInner {
+    Fixed1(Buffer<u8>),
+    Fixed2(Buffer<u16>),
     Fixed4(Buffer<u32>),
     Fixed8(Buffer<u64>),
     FlbaI128(Buffer<i128>),
@@ -83,8 +89,8 @@ pub(crate) enum ParquetPageDictInner {
         backing: ByteBuffer,
         /// Per-entry lazy UTF-8 validation bitmap (64 entries per word) for `DType::Utf8`.
         validated: Option<Box<[AtomicU64]>>,
-        /// Set once bulk UTF-8 validation succeeds over the full dictionary.
-        all_utf8_validated: AtomicBool,
+        /// 3-state bulk UTF-8 validation flag (`DICT_UTF8_*`) avoiding repeated bulk scans after failure.
+        utf8_bulk_state: AtomicU8,
     },
 }
 
@@ -109,6 +115,131 @@ impl ParquetPageDict {
             _ => None,
         };
         let inner = match layout {
+            PageLayout::NarrowInt32(target_ptype) => {
+                let (chunks, tail) = payload.as_chunks::<4>();
+                vortex_ensure!(
+                    tail.is_empty() && chunks.len() == dict_len,
+                    "Invalid INT32 Parquet dictionary length: expected {dict_len}, got {}",
+                    chunks.len()
+                );
+                match target_ptype {
+                    PType::I8 => {
+                        let mut out = BufferMut::<i8>::with_capacity(dict_len);
+                        for &c in chunks {
+                            let v = i32::from_le_bytes(c);
+                            out.push(
+                                i8::try_from(v)
+                                    .map_err(|_| vortex_err!("INT32 dict value {v} exceeds I8"))?,
+                            );
+                        }
+                        let buf = out.freeze();
+                        if let Some(dec_dt) = decimal_dtype {
+                            check_precision(buf.as_slice(), &Mask::AllTrue(dict_len), dec_dt)?;
+                        }
+                        ParquetPageDictInner::Fixed1(Buffer::<u8>::from_byte_buffer(
+                            buf.into_byte_buffer(),
+                        ))
+                    }
+                    PType::U8 => {
+                        let mut out = BufferMut::<u8>::with_capacity(dict_len);
+                        for &c in chunks {
+                            let v = i32::from_le_bytes(c);
+                            out.push(
+                                u8::try_from(v.cast_unsigned())
+                                    .map_err(|_| vortex_err!("INT32 dict value {v} exceeds U8"))?,
+                            );
+                        }
+                        ParquetPageDictInner::Fixed1(out.freeze())
+                    }
+                    PType::I16 => {
+                        let mut out = BufferMut::<i16>::with_capacity(dict_len);
+                        for &c in chunks {
+                            let v = i32::from_le_bytes(c);
+                            out.push(
+                                i16::try_from(v)
+                                    .map_err(|_| vortex_err!("INT32 dict value {v} exceeds I16"))?,
+                            );
+                        }
+                        let buf = out.freeze();
+                        if let Some(dec_dt) = decimal_dtype {
+                            check_precision(buf.as_slice(), &Mask::AllTrue(dict_len), dec_dt)?;
+                        }
+                        ParquetPageDictInner::Fixed2(Buffer::<u16>::from_byte_buffer(
+                            buf.into_byte_buffer(),
+                        ))
+                    }
+                    PType::U16 => {
+                        let mut out = BufferMut::<u16>::with_capacity(dict_len);
+                        for &c in chunks {
+                            let v = i32::from_le_bytes(c);
+                            out.push(
+                                u16::try_from(v.cast_unsigned())
+                                    .map_err(|_| vortex_err!("INT32 dict value {v} exceeds U16"))?,
+                            );
+                        }
+                        ParquetPageDictInner::Fixed2(out.freeze())
+                    }
+                    other => vortex_bail!("Unexpected NarrowInt32 target {other:?}"),
+                }
+            }
+            PageLayout::NarrowInt64(target_dec) => {
+                let (chunks, tail) = payload.as_chunks::<8>();
+                vortex_ensure!(
+                    tail.is_empty() && chunks.len() == dict_len,
+                    "Invalid INT64 Parquet dictionary length: expected {dict_len}, got {}",
+                    chunks.len()
+                );
+                let dec_dt = decimal_dtype
+                    .ok_or_else(|| vortex_err!("NarrowInt64 requires Decimal dtype"))?;
+                match target_dec {
+                    DecimalType::I8 => {
+                        let mut out = BufferMut::<i8>::with_capacity(dict_len);
+                        for &c in chunks {
+                            let v = i64::from_le_bytes(c);
+                            out.push(
+                                i8::try_from(v)
+                                    .map_err(|_| vortex_err!("INT64 dict value {v} exceeds I8"))?,
+                            );
+                        }
+                        let buf = out.freeze();
+                        check_precision(buf.as_slice(), &Mask::AllTrue(dict_len), dec_dt)?;
+                        ParquetPageDictInner::Fixed1(Buffer::<u8>::from_byte_buffer(
+                            buf.into_byte_buffer(),
+                        ))
+                    }
+                    DecimalType::I16 => {
+                        let mut out = BufferMut::<i16>::with_capacity(dict_len);
+                        for &c in chunks {
+                            let v = i64::from_le_bytes(c);
+                            out.push(
+                                i16::try_from(v)
+                                    .map_err(|_| vortex_err!("INT64 dict value {v} exceeds I16"))?,
+                            );
+                        }
+                        let buf = out.freeze();
+                        check_precision(buf.as_slice(), &Mask::AllTrue(dict_len), dec_dt)?;
+                        ParquetPageDictInner::Fixed2(Buffer::<u16>::from_byte_buffer(
+                            buf.into_byte_buffer(),
+                        ))
+                    }
+                    DecimalType::I32 => {
+                        let mut out = BufferMut::<i32>::with_capacity(dict_len);
+                        for &c in chunks {
+                            let v = i64::from_le_bytes(c);
+                            out.push(
+                                i32::try_from(v)
+                                    .map_err(|_| vortex_err!("INT64 dict value {v} exceeds I32"))?,
+                            );
+                        }
+                        let buf = out.freeze();
+                        check_precision(buf.as_slice(), &Mask::AllTrue(dict_len), dec_dt)?;
+                        ParquetPageDictInner::Fixed4(Buffer::<u32>::from_byte_buffer(
+                            buf.into_byte_buffer(),
+                        ))
+                    }
+                    other => vortex_bail!("Unexpected NarrowInt64 target {other:?}"),
+                }
+            }
             PageLayout::Fixed4 => {
                 let buf = decode_fixed_dict(&payload, dict_len, u32::from_le_bytes)?;
                 if let Some(dec_dt) = decimal_dtype
@@ -129,7 +260,7 @@ impl ParquetPageDict {
                 }
                 ParquetPageDictInner::Fixed8(buf)
             }
-            PageLayout::FlbaI128(width) => {
+            PageLayout::FlbaDecimal { width, target } => {
                 let expected = dict_len
                     .checked_mul(width)
                     .ok_or_else(|| vortex_err!("FLBA dictionary size overflow"))?;
@@ -138,14 +269,74 @@ impl ParquetPageDict {
                     "Invalid FLBA dictionary length: expected {expected}, got {}",
                     payload.len()
                 );
-                let out: Buffer<i128> = payload
-                    .chunks_exact(width)
-                    .map(PlainDecoder::be_twos_complement_to_i128)
-                    .collect();
-                if let Some(dec_dt) = decimal_dtype {
-                    check_precision(out.as_slice(), &Mask::AllTrue(dict_len), dec_dt)?;
+                let dec_dt = decimal_dtype
+                    .ok_or_else(|| vortex_err!("FlbaDecimal requires Decimal dtype"))?;
+                match target {
+                    DecimalType::I8 => {
+                        let out: Buffer<i8> = payload
+                            .chunks_exact(width)
+                            .map(|c| {
+                                i8::try_from(PlainDecoder::be_twos_complement_to_i128(c))
+                                    .map_err(|_| vortex_err!("FLBA dict decimal exceeds I8"))
+                            })
+                            .collect::<VortexResult<_>>()?;
+                        check_precision(out.as_slice(), &Mask::AllTrue(dict_len), dec_dt)?;
+                        ParquetPageDictInner::Fixed1(Buffer::<u8>::from_byte_buffer(
+                            out.into_byte_buffer(),
+                        ))
+                    }
+                    DecimalType::I16 => {
+                        let out: Buffer<i16> = payload
+                            .chunks_exact(width)
+                            .map(|c| {
+                                i16::try_from(PlainDecoder::be_twos_complement_to_i128(c))
+                                    .map_err(|_| vortex_err!("FLBA dict decimal exceeds I16"))
+                            })
+                            .collect::<VortexResult<_>>()?;
+                        check_precision(out.as_slice(), &Mask::AllTrue(dict_len), dec_dt)?;
+                        ParquetPageDictInner::Fixed2(Buffer::<u16>::from_byte_buffer(
+                            out.into_byte_buffer(),
+                        ))
+                    }
+                    DecimalType::I32 => {
+                        let out: Buffer<i32> = payload
+                            .chunks_exact(width)
+                            .map(|c| {
+                                i32::try_from(PlainDecoder::be_twos_complement_to_i128(c))
+                                    .map_err(|_| vortex_err!("FLBA dict decimal exceeds I32"))
+                            })
+                            .collect::<VortexResult<_>>()?;
+                        check_precision(out.as_slice(), &Mask::AllTrue(dict_len), dec_dt)?;
+                        ParquetPageDictInner::Fixed4(Buffer::<u32>::from_byte_buffer(
+                            out.into_byte_buffer(),
+                        ))
+                    }
+                    DecimalType::I64 => {
+                        let out: Buffer<i64> = payload
+                            .chunks_exact(width)
+                            .map(|c| {
+                                i64::try_from(PlainDecoder::be_twos_complement_to_i128(c))
+                                    .map_err(|_| vortex_err!("FLBA dict decimal exceeds I64"))
+                            })
+                            .collect::<VortexResult<_>>()?;
+                        check_precision(out.as_slice(), &Mask::AllTrue(dict_len), dec_dt)?;
+                        ParquetPageDictInner::Fixed8(Buffer::<u64>::from_byte_buffer(
+                            out.into_byte_buffer(),
+                        ))
+                    }
+                    DecimalType::I128 => {
+                        let out: Buffer<i128> = payload
+                            .chunks_exact(width)
+                            .map(PlainDecoder::be_twos_complement_to_i128)
+                            .collect();
+                        check_precision(out.as_slice(), &Mask::AllTrue(dict_len), dec_dt)?;
+                        ParquetPageDictInner::FlbaI128(out)
+                    }
+                    other => vortex_bail!("Unsupported FlbaDecimal target {other:?}"),
                 }
-                ParquetPageDictInner::FlbaI128(out)
+            }
+            PageLayout::Bool => {
+                vortex_bail!("Dictionary-encoded BOOLEAN is unsupported in ParquetPageDict");
             }
             PageLayout::ByteArray { utf8 } => {
                 vortex_ensure!(
@@ -171,7 +362,11 @@ impl ParquetPageDict {
                     views: views.freeze(),
                     backing: ByteBuffer::from(payload),
                     validated,
-                    all_utf8_validated: AtomicBool::new(!utf8),
+                    utf8_bulk_state: AtomicU8::new(if utf8 {
+                        DICT_UTF8_UNCHECKED
+                    } else {
+                        DICT_UTF8_ALL_VALID
+                    }),
                 }
             }
         };
@@ -198,9 +393,56 @@ impl ParquetPageDict {
             );
         }
         let ok = match (PageLayout::classify(phys, type_length, dtype), &self.inner) {
-            (Some(PageLayout::Fixed4), ParquetPageDictInner::Fixed4(_))
-            | (Some(PageLayout::Fixed8), ParquetPageDictInner::Fixed8(_))
-            | (Some(PageLayout::FlbaI128(_)), ParquetPageDictInner::FlbaI128(_)) => true,
+            (
+                Some(
+                    PageLayout::NarrowInt32(PType::I8 | PType::U8)
+                    | PageLayout::NarrowInt64(DecimalType::I8)
+                    | PageLayout::FlbaDecimal {
+                        target: DecimalType::I8,
+                        ..
+                    },
+                ),
+                ParquetPageDictInner::Fixed1(_),
+            )
+            | (
+                Some(
+                    PageLayout::NarrowInt32(PType::I16 | PType::U16)
+                    | PageLayout::NarrowInt64(DecimalType::I16)
+                    | PageLayout::FlbaDecimal {
+                        target: DecimalType::I16,
+                        ..
+                    },
+                ),
+                ParquetPageDictInner::Fixed2(_),
+            )
+            | (
+                Some(
+                    PageLayout::Fixed4
+                    | PageLayout::NarrowInt64(DecimalType::I32)
+                    | PageLayout::FlbaDecimal {
+                        target: DecimalType::I32,
+                        ..
+                    },
+                ),
+                ParquetPageDictInner::Fixed4(_),
+            )
+            | (
+                Some(
+                    PageLayout::Fixed8
+                    | PageLayout::FlbaDecimal {
+                        target: DecimalType::I64,
+                        ..
+                    },
+                ),
+                ParquetPageDictInner::Fixed8(_),
+            )
+            | (
+                Some(PageLayout::FlbaDecimal {
+                    target: DecimalType::I128,
+                    ..
+                }),
+                ParquetPageDictInner::FlbaI128(_),
+            ) => true,
             (
                 Some(PageLayout::ByteArray { utf8 }),
                 ParquetPageDictInner::ByteArray { validated, .. },
