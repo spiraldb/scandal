@@ -6,9 +6,8 @@ use scandal::format::ExpandedFile;
 use scandal::format::ExpansionRequest;
 use scandal::io::{ObjectId, ObjectIdentity};
 use scandal::kernel::ObjectLatencyProfile;
-use scandal::plan::{ColumnSelection, FieldMask, FieldPath, IoContext};
+use scandal::plan::IoContext;
 use std::sync::Arc;
-use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
 use super::PageRefinement;
@@ -83,43 +82,17 @@ impl ParquetFile {
         let mut builder = ParquetPlanBuilder::new(self.session.clone(), object)
             .with_membership_leaves(self.membership_leaves(request))
             .with_probe_counters(request.index_probes().cloned())
-            .with_projected_cols(self.open_cols(request))
+            .with_projected_cols(request.open_columns(self.schema_map.vortex_dtype()))
             .with_dictionary_columns(request)
             .with_dynamic_zone_cols(requirements.dynamic_zone_cols.clone())
             .with_skip_runtime_zone_index(!request.needs_runtime_zones())
             .with_file_len(self.file_len)
             .with_file_deletes(request.deletes().cloned());
         builder.morsels = request.page_morsels(self, self.metadata.num_row_groups(), profile);
-        if let Some(ordered) = requirements.ordered.filter(|order| order.fine_zones) {
-            builder = builder.with_sorted_key_col(ordered.column);
+        if let Some(key) = request.fine_order_key() {
+            builder = builder.with_sorted_key_col(key);
         }
         builder
-    }
-
-    /// The projected columns plus every column the needs ask zone evidence on.
-    pub(super) fn open_cols(&self, request: &ExpansionRequest) -> ColumnSelection {
-        let total = request.physical_columns();
-        let zone_cols = &request.requirements().dynamic_zone_cols;
-        if zone_cols.is_empty() {
-            return total;
-        }
-        if let Some(existing) = total.indices() {
-            let mut merged = existing.to_vec();
-            merged.extend_from_slice(zone_cols);
-            return ColumnSelection::from_indices(merged);
-        }
-        if let Some(masks) = total.field_masks() {
-            let mut merged = masks.to_vec();
-            if let DType::Struct(fields, _) = self.schema_map.vortex_dtype() {
-                for zone_col in zone_cols {
-                    if let Some(name) = fields.names().get(zone_col.0) {
-                        merged.push(FieldMask::Prefix(FieldPath::from_name(name.as_ref())));
-                    }
-                }
-            }
-            return ColumnSelection::from_masks(merged);
-        }
-        total
     }
 
     /// Bind keys once per file. Keeping a predicate for runtime evidence is
@@ -178,19 +151,15 @@ impl ParquetFile {
             static_zones_pruned,
             dynamic_zones_pruned,
         };
+        let indexes = request.page_index_plan();
         if !plan.groups.is_empty()
             && let Some(pages) =
-                self.page_refinement(request, plan.groups.len(), plan.builder.morsels)
+                self.page_refinement(request, indexes, plan.groups.len(), plan.builder.morsels)
         {
-            // A consumer inspecting the fields synchronously needs the final cuts.
-            // Otherwise publish the group first. Its evidence, or cancellation of
-            // the scan, may eliminate refinement before any reads are issued.
-            if request.requires_field_sources() || pages.resident(metadata, &plan.groups) {
+            if indexes.at_open(|| pages.resident(metadata, &plan.groups)) {
                 return Ok(GroupPlanning::ReadPages(Box::new((plan, pages))));
             }
-            if request.may_read_page_indexes() {
-                plan.builder.pages = Some(Arc::new(pages));
-            }
+            plan.builder.pages = Some(Arc::new(pages));
         }
         let indexed = PageIndexed {
             metadata: Arc::clone(&self.metadata),

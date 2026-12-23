@@ -5,7 +5,9 @@ pub use dictionary::{DictionaryLayout, DictionaryPolicy, dict_pushdown_cols};
 mod expansion;
 mod file;
 mod host;
+mod pages;
 pub(crate) use expansion::{OpenSnapshot, SubtreeRequest};
+pub use pages::{PageIndexBatch, PageIndexPlan, PageIndexResidency};
 mod predicates;
 mod reduction;
 use predicates::OpenPredicates;
@@ -28,8 +30,6 @@ use super::IndexProbeCounters;
 use crate::compile::program::{PartialMergeStrategy, ResidualConjuncts};
 use crate::compile::{CompiledConjunct, ScanProgram};
 use crate::format::SubtreeDemand;
-use crate::kernel::ObjectLatencyProfile;
-use crate::kernel::morsel::{PageMorsels, PageTarget};
 use crate::plan::{AggRequest, DeleteSource, FieldOrdinal, IoContext, LazyNode};
 
 pub use host::ScanRequest;
@@ -152,45 +152,6 @@ impl ExpansionRequest {
             // column aggregate can additionally use per-zone partials.
             || (self.is_scalar_aggregate()
                 && self.program().aggregates().iter().any(|r| !r.is_row_count()))
-    }
-
-    /// Optional evidence can be declined independently of mandatory ordered cuts.
-    #[must_use]
-    pub fn may_read_page_indexes(&self) -> bool {
-        self.evidence_policy != crate::scan::EvidencePolicy::SkipOptionalEvidence
-    }
-
-    /// Resolve the page sizing policy once for both index discovery and cutting.
-    /// Fine ordered scans use their key's exact pages when available.
-    #[must_use]
-    pub fn page_morsels(
-        &self,
-        node: &dyn LazyNode,
-        groups: usize,
-        profile: Option<ObjectLatencyProfile>,
-    ) -> PageMorsels {
-        let hints = self.hints();
-        let target = if let Some(order) = self.requirements().ordered {
-            if order.fine_zones {
-                PageTarget::Adaptive
-            } else {
-                PageTarget::Whole
-            }
-        } else if hints.random_access || (self.ranks_dynamic_zones() && groups <= 1) {
-            PageTarget::Values(1)
-        } else if self.can_answer_from_metadata(node) {
-            PageTarget::Whole
-        } else if let Some(rows) = hints.target_morsel_rows {
-            PageTarget::Values(rows)
-        } else if profile.is_some_and(|p| p.is_high_latency()) {
-            PageTarget::Whole
-        } else {
-            PageTarget::Adaptive
-        };
-        PageMorsels {
-            workers: hints.expected_workers.max(1),
-            target,
-        }
     }
 
     /// A rank key warrants keeping zones independently addressable when
