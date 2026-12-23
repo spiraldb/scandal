@@ -154,14 +154,18 @@ impl Open {
 }
 
 impl LazyNode for Open {
-    fn exact_summary(&self, req: &AggRequest) -> Option<Scalar> {
-        self.summary(req)
-    }
-
-    fn exact_summary_with_budget(&self, req: &AggRequest, max: usize) -> Option<Scalar> {
-        (self.groups.len() <= max)
-            .then(|| self.summary(req))
-            .flatten()
+    fn metadata_query(
+        &self,
+        req: &scandal::plan::MetadataRequest,
+        max_summaries: Option<usize>,
+    ) -> Option<Scalar> {
+        let scandal::plan::MetadataRequest::Exact(agg) = req else {
+            return None;
+        };
+        if max_summaries.is_some_and(|max| self.groups.len() > max) {
+            return None;
+        }
+        self.summary(agg)
     }
 
     fn expansion_scope(&self) -> ExpansionScope {

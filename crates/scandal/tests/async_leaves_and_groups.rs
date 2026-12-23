@@ -8,11 +8,10 @@
 )]
 
 //! Focused tests for:
-//! 1. Early async leaf payload filtering (`AsyncLeafNode::eval_filter`).
+//! 1. Early async leaf payload filtering (`AsyncLeafNode::supports_decoded_filter`).
 //! 2. Parallel `AsyncLeafReads` execution across multiple uncached async leaves.
-//! 3. Colocated field groups (`FieldSource::field_groups`).
-//! 4. `FieldSource` metadata hints (`object_ids` / `seek_granularity`) avoiding unprojected probes.
-//! 5. Configurable `ScanOptions::target_pending_expansions_per_worker`.
+//! 3. `FieldSource` metadata hints (`object_ids` / `seek_granularity`) avoiding unprojected probes.
+//! 4. Configurable `ScanOptions::target_pending_expansions_per_worker`.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -20,16 +19,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
-use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray};
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, IntoArray};
 use vortex_buffer::{Buffer, ByteBuffer};
 use vortex_error::VortexResult;
-use vortex_session::VortexSession;
 
 use scandal::compile::EvidenceEvaluator;
 use scandal::io::{
@@ -39,9 +35,9 @@ use scandal::io::{
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    ArrayExprExt, AsyncLeafNode, BoundExpression, ColumnSelection, DecodeContext, FieldGroup,
-    FieldMask, FieldMaskExt, FieldOrdinal, FieldSource, IoContext, LazyNode, LeafNode, Plan,
-    ReadBuffers, RowSet, SeekGranularity, ShareId, and_collect, col, gt, lit, not_eq, root,
+    AsyncLeafNode, ColumnSelection, DecodeContext, FieldMask, FieldMaskExt, FieldOrdinal,
+    FieldSource, IoContext, LazyNode, LeafNode, Plan, ReadBuffers, RowSet, SeekGranularity,
+    ShareId, and_collect, col, gt, lit, not_eq, root,
 };
 use scandal::split::WindowedPlan;
 
@@ -152,7 +148,6 @@ struct FilterableAsyncLeaf {
     values: Vec<i32>,
     dtype: DType,
     mode: FilterMode,
-    eval_filter_calls: Arc<AtomicUsize>,
     execute_calls: Arc<AtomicUsize>,
 }
 
@@ -163,6 +158,10 @@ impl AsyncLeafNode for FilterableAsyncLeaf {
 
     fn dtype(&self) -> &DType {
         &self.dtype
+    }
+
+    fn supports_decoded_filter(&self) -> bool {
+        !matches!(self.mode, FilterMode::Unsupported)
     }
 
     fn execute<'a>(
@@ -183,46 +182,6 @@ impl AsyncLeafNode for FilterableAsyncLeaf {
             }
             Ok(PrimitiveArray::new(Buffer::from(out), Validity::NonNullable).into_array())
         })
-    }
-
-    fn eval_filter<'a>(
-        &'a self,
-        rows: &'a RowSet,
-        predicate: &'a BoundExpression,
-        io: &'a mut IoContext<'_>,
-    ) -> Option<BoxFuture<'a, VortexResult<RowSet>>> {
-        self.eval_filter_calls.fetch_add(1, Ordering::Relaxed);
-        if matches!(self.mode, FilterMode::Unsupported) {
-            return None;
-        }
-        let rows = rows.clone();
-        let values = self.values.clone();
-        let predicate = predicate.clone();
-        let evaluate = move |ctx: &mut ExecutionCtx| {
-            let input: Vec<_> = row_indices(&rows)
-                .map(|r| values[usize::try_from(r).unwrap()])
-                .collect();
-            let mask = PrimitiveArray::new(Buffer::from(input), Validity::NonNullable)
-                .into_array()
-                .apply_bound(&predicate)?
-                .execute::<BoolArray>(ctx)?
-                .to_mask_fill_null_false(ctx)?;
-            Ok(RowSet::from_indices(
-                row_indices(&rows)
-                    .enumerate()
-                    .filter_map(|(i, row)| mask.value(i).then_some(row))
-                    .collect(),
-            )
-            .unwrap())
-        };
-        Some(Box::pin(async move {
-            if matches!(self.mode, FilterMode::Immediate) {
-                return evaluate(&mut EvidenceEvaluator::pruning_execution_ctx());
-            }
-            let mut work = Box::pin(io.compute(evaluate));
-            assert!(futures::poll!(&mut work).is_pending());
-            work.await
-        }))
     }
 }
 
@@ -266,7 +225,6 @@ fn check_async_leaf_filter(mode: FilterMode) -> VortexResult<()> {
     let a_vals: Vec<i32> = (0..n as i32).collect();
     let b_vals: Vec<i32> = (0..n as i32).map(|v| v * 10).collect();
 
-    let eval_filter_calls = Arc::new(AtomicUsize::new(0));
     let execute_calls = Arc::new(AtomicUsize::new(0));
     let b_decode_calls = Arc::new(AtomicUsize::new(0));
     let b_decoded_rows = Arc::new(AtomicUsize::new(0));
@@ -276,7 +234,6 @@ fn check_async_leaf_filter(mode: FilterMode) -> VortexResult<()> {
         values: a_vals,
         dtype: i32_dt.clone(),
         mode,
-        eval_filter_calls: Arc::clone(&eval_filter_calls),
         execute_calls: Arc::clone(&execute_calls),
     })));
     let leaf_b = Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
@@ -299,12 +256,11 @@ fn check_async_leaf_filter(mode: FilterMode) -> VortexResult<()> {
     });
 
     // Use distinct exclusions so interval fusion cannot collapse the long conjunction.
-    let (predicate, expected_calls) = match mode {
-        FilterMode::Immediate | FilterMode::Suspended => (gt(col("a"), lit(94i32)), 1),
-        FilterMode::Unsupported => (
-            and_collect((0..95i32).map(|value| not_eq(col("a"), lit(value)))).unwrap(),
-            95,
-        ),
+    let predicate = match mode {
+        FilterMode::Immediate | FilterMode::Suspended => gt(col("a"), lit(94i32)),
+        FilterMode::Unsupported => {
+            and_collect((0..95i32).map(|value| not_eq(col("a"), lit(value)))).unwrap()
+        }
     };
     let pred = predicate.bind(&struct_dt)?;
     let request = ScanRequest::project_columns(
@@ -316,12 +272,11 @@ fn check_async_leaf_filter(mode: FilterMode) -> VortexResult<()> {
     let scan = Scan::open_with_scheduler(plan, request, Arc::clone(&sched), ScanOrder::RowOrdered)?;
     let (batches, _, _) = drive_scan_sync(&scan, &sched, &[])?;
 
-    assert_eq!(eval_filter_calls.load(Ordering::Relaxed), expected_calls);
+    assert_eq!(execute_calls.load(Ordering::Relaxed), 1);
     if !matches!(mode, FilterMode::Unsupported) {
-        assert_eq!(execute_calls.load(Ordering::Relaxed), 0);
         assert_eq!(b_decoded_rows.load(Ordering::Relaxed), 5);
     } else {
-        assert_eq!(execute_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(b_decoded_rows.load(Ordering::Relaxed), 100);
     }
     let total_rows: usize = batches.iter().map(ArrayRef::len).sum();
     assert_eq!(total_rows, 5);
@@ -338,7 +293,6 @@ fn root_dictionary_filter_waits_for_suspended_codes_or_values() -> VortexResult<
                     values,
                     dtype: dtype.clone(),
                     mode: FilterMode::Suspended,
-                    eval_filter_calls: Arc::default(),
                     execute_calls: Arc::default(),
                 })))
             } else {
@@ -579,177 +533,6 @@ fn morsel_overlaps_io_across_async_leaves() -> VortexResult<()> {
     assert_eq!(reads_per_wave, vec![3]);
     let total_rows: usize = batches.iter().map(ArrayRef::len).sum();
     assert_eq!(total_rows, 8);
-    Ok(())
-}
-
-#[derive(Debug)]
-struct PackedGroupLeaf {
-    a_vals: Vec<i32>,
-    b_vals: Vec<i32>,
-    dtype: DType,
-    decoded_names: FieldNames,
-    decode_calls: Arc<AtomicUsize>,
-}
-
-impl LeafNode for PackedGroupLeaf {
-    fn row_count(&self) -> u64 {
-        self.a_vals.len() as u64
-    }
-
-    fn dtype(&self) -> &DType {
-        &self.dtype
-    }
-
-    fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
-
-    fn decode(
-        &self,
-        rows: &RowSet,
-        _bufs: &ReadBuffers,
-        _cx: &mut DecodeContext<'_>,
-    ) -> VortexResult<ArrayRef> {
-        self.decode_calls.fetch_add(1, Ordering::Relaxed);
-        let a: Vec<i32> = row_indices(rows)
-            .map(|r| self.a_vals[usize::try_from(r).unwrap()])
-            .collect();
-        let b: Vec<i32> = row_indices(rows)
-            .map(|r| self.b_vals[usize::try_from(r).unwrap()])
-            .collect();
-        let len = a.len();
-        let sa = StructArray::try_new(
-            self.decoded_names.clone(),
-            vec![
-                PrimitiveArray::new(Buffer::from(a), Validity::NonNullable).into_array(),
-                PrimitiveArray::new(Buffer::from(b), Validity::NonNullable).into_array(),
-            ],
-            len,
-            Validity::NonNullable,
-        )?;
-        Ok(sa.into_array())
-    }
-}
-
-#[derive(Debug)]
-struct GroupedFieldSource {
-    dtype: DType,
-    group_plan: Arc<dyn LeafNode>,
-    col_c: Arc<Plan>,
-}
-
-impl FieldSource for GroupedFieldSource {
-    fn dtype(&self) -> &DType {
-        &self.dtype
-    }
-
-    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        let indices = masks.resolve_struct_indices(&self.dtype);
-        let mut out = Vec::new();
-        for idx in indices {
-            if idx == 2 {
-                out.push((2, Arc::clone(&self.col_c)));
-            }
-        }
-        Ok(out)
-    }
-
-    fn field_groups(&self, masks: &[FieldMask]) -> VortexResult<Vec<FieldGroup>> {
-        let indices = masks.resolve_struct_indices(&self.dtype);
-        if indices.contains(&0) && indices.contains(&1) {
-            Ok(vec![FieldGroup {
-                field_indices: vec![0, 1],
-                leaf: Arc::clone(&self.group_plan),
-            }])
-        } else {
-            Ok(Vec::new())
-        }
-    }
-}
-
-fn scan_packed_group(
-    declared_names: FieldNames,
-    decoded_names: FieldNames,
-    group_decode_calls: &Arc<AtomicUsize>,
-    c_decode_calls: &Arc<AtomicUsize>,
-) -> VortexResult<Vec<ArrayRef>> {
-    let i32_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
-    let group_dt = DType::Struct(
-        StructFields::new(declared_names, vec![i32_dt.clone(), i32_dt.clone()]),
-        Nullability::NonNullable,
-    );
-    let table_dt = DType::Struct(
-        StructFields::new(
-            FieldNames::from(["a", "b", "c"]),
-            vec![i32_dt.clone(), i32_dt.clone(), i32_dt.clone()],
-        ),
-        Nullability::NonNullable,
-    );
-
-    let group_plan = Arc::new(PackedGroupLeaf {
-        a_vals: vec![1, 2, 3, 4],
-        b_vals: vec![10, 20, 30, 40],
-        dtype: group_dt,
-        decoded_names,
-        decode_calls: Arc::clone(group_decode_calls),
-    });
-    let col_c = Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
-        values: vec![100, 200, 300, 400],
-        dtype: i32_dt,
-        decode_calls: Arc::clone(c_decode_calls),
-        decoded_rows: Arc::new(AtomicUsize::new(0)),
-    })));
-
-    let plan = Arc::new(Plan::Struct {
-        row_count: 4,
-        fields: Arc::new(GroupedFieldSource {
-            dtype: table_dt.clone(),
-            group_plan,
-            col_c,
-        }),
-    });
-
-    let request = ScanRequest::project_columns(&table_dt, None, ColumnSelection::all())?;
-    let sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
-    let scan = Scan::open_with_scheduler(plan, request, Arc::clone(&sched), ScanOrder::RowOrdered)?;
-    let (batches, _, _) = drive_scan_sync(&scan, &sched, &[])?;
-    Ok(batches)
-}
-
-#[test]
-fn field_group_rejects_swapped_same_type_columns() {
-    let group_calls = Arc::new(AtomicUsize::new(0));
-    let c_calls = Arc::new(AtomicUsize::new(0));
-    let ordered = FieldNames::from(["a", "b"]);
-    let swapped = FieldNames::from(["b", "a"]);
-
-    let error =
-        scan_packed_group(swapped.clone(), swapped.clone(), &group_calls, &c_calls).unwrap_err();
-    assert!(error.to_string().contains("FieldGroup column"), "{error}");
-    assert_eq!(group_calls.load(Ordering::Relaxed), 0);
-
-    let error = scan_packed_group(ordered, swapped, &group_calls, &c_calls).unwrap_err();
-    assert!(error.to_string().contains("Decoded FieldGroup"), "{error}");
-    assert_eq!(group_calls.load(Ordering::Relaxed), 1);
-}
-
-#[test]
-fn colocated_field_group_decodes_once_for_multiple_columns() -> VortexResult<()> {
-    let group_decode_calls = Arc::new(AtomicUsize::new(0));
-    let c_decode_calls = Arc::new(AtomicUsize::new(0));
-    let names = FieldNames::from(["a", "b"]);
-    let batches = scan_packed_group(names.clone(), names, &group_decode_calls, &c_decode_calls)?;
-
-    assert_eq!(
-        group_decode_calls.load(Ordering::Relaxed),
-        1,
-        "packed FieldGroup covering (a, b) must decode exactly once"
-    );
-    assert_eq!(c_decode_calls.load(Ordering::Relaxed), 1);
-
-    assert_eq!(batches.len(), 1);
-    let mut ctx = ExecutionCtx::new(VortexSession::empty());
-    let sa = batches[0].clone().execute::<StructArray>(&mut ctx)?;
-    assert_eq!(sa.iter_unmasked_fields().count(), 3);
-    assert_eq!(sa.len(), 4);
     Ok(())
 }
 

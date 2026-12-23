@@ -53,16 +53,15 @@ fn zoned_runs_rebase_pending_deletes_before_combining_nested_masks() -> VortexRe
             vortex_bail!("expected a surviving zone")
         };
         assert_eq!(seg.root_row_range, expected);
-        let data = Arc::new(Plan::Deleted {
-            data: seg.plan,
-            deletes: Arc::new(Positions(RowSet::from_range(0..1))),
-        });
-        let root = Arc::new(Plan::Deleted {
+        let data = Arc::new(Plan::deleted(
+            seg.plan,
+            Arc::new(Positions(RowSet::from_range(0..1))),
+        ));
+        let root = Arc::new(Plan::deleted(
             data,
-            deletes: seg
-                .pending_deletes
+            seg.pending_deletes
                 .ok_or_else(|| vortex_error::vortex_err!("lost outer delete"))?,
-        });
+        ));
         let SplitterProgress::Done(splits) = Splitter::builder(root, 1).start()?.step()? else {
             vortex_bail!("unexpected I/O")
         };
@@ -85,13 +84,13 @@ fn request_candidates_and_stored_deletes_rebase_independently_at_live_cuts() -> 
         crate::RowRestriction::Include(request.clone()),
         crate::RowRestriction::Exclude(RowSet::from_range(0..10).difference(&request)),
     ] {
-        let root = Arc::new(Plan::Selected {
-            data: Arc::new(Plan::Deleted {
-                data: Arc::clone(&data),
-                deletes: Arc::new(Positions(RowSet::from_indices(vec![3, 7]).unwrap())),
-            }),
-            restriction: restriction.clone(),
-        });
+        let root = Arc::new(Plan::selected(
+            Arc::new(Plan::deleted(
+                Arc::clone(&data),
+                Arc::new(Positions(RowSet::from_indices(vec![3, 7]).unwrap())),
+            )),
+            restriction.clone(),
+        ));
         let mut splitter = Splitter::builder(root, 2)
             .with_respect_seek_granularity(false)
             .start()?;
@@ -105,9 +104,9 @@ fn request_candidates_and_stored_deletes_rebase_independently_at_live_cuts() -> 
         for (part, range) in parts.iter().zip([0..2, 2..10]) {
             assert_eq!(part.root_row_range, range);
             assert_eq!(part.estimated_live_rows, 2);
-            let Plan::Selected {
+            let Plan::Visibility {
                 data,
-                restriction: local,
+                visibility: crate::plan::RowVisibility::Preloaded(local),
             } = part.plan.as_ref()
             else {
                 vortex_bail!("lost request provenance")
@@ -118,7 +117,11 @@ fn request_candidates_and_stored_deletes_rebase_independently_at_live_cuts() -> 
             );
             assert_eq!(data.row_domain().estimated_rows(), range.end - range.start);
             if range.start != 0 {
-                let Plan::Deleted { deletes, .. } = data.as_ref() else {
+                let Plan::Visibility {
+                    visibility: crate::plan::RowVisibility::Deferred(deletes),
+                    ..
+                } = data.as_ref()
+                else {
                     vortex_bail!("lost stored deletes")
                 };
                 let crate::PreloadedDeletes::Excluded(mask) = deletes.preloaded() else {
@@ -188,10 +191,10 @@ fn splitter_snaps_cuts_to_split_advice_when_both_sides_have_live_rows() -> Vorte
 
     // If rows 0..45 are deleted, snapping to 40 would leave 0 live rows on the left.
     // Splitter must reject the snap and fall back to the raw live cut so both sides make progress.
-    let deleted = Arc::new(Plan::Deleted {
-        data: leaf,
-        deletes: Arc::new(Positions(RowSet::from_range(0..45))),
-    });
+    let deleted = Arc::new(Plan::deleted(
+        leaf,
+        Arc::new(Positions(RowSet::from_range(0..45))),
+    ));
     let SplitterProgress::Done(splits) = Splitter::builder(deleted, 2).start()?.step()? else {
         vortex_bail!("unexpected I/O")
     };

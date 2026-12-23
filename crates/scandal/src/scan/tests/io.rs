@@ -129,13 +129,11 @@ fn zoned_pruning_issues_zero_leaf_io_requests() {
             }
         }
 
-        fn bind_zone_stat(
-            &self,
-            _input: &BoundExpression,
-            agg: &AggregateFnRef,
-            stat_dtype: &DType,
-            _io: &mut IoContext<'_>,
-        ) -> futures::future::BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+        fn bind_zone_stats<'a>(
+            &'a self,
+            requests: &'a [crate::plan::ZoneStatRequest<'a>],
+            _io: &'a mut IoContext<'_>,
+        ) -> futures::future::BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
             let st = ZoneStats {
                 min: Some(Scalar::from(10_i32)),
                 max: Some(Scalar::from(20_i32)),
@@ -145,17 +143,28 @@ fn zoned_pruning_issues_zero_leaf_io_requests() {
             };
             let col_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
             let bounds = self.zone_bounds();
-            let res = ZoneStats::bind_stat_array(&[Some(st)], &bounds, &col_dt, agg, stat_dtype);
+            let res = requests
+                .iter()
+                .map(|req| {
+                    ZoneStats::bind_stat_array(
+                        &[Some(st.clone())],
+                        &bounds,
+                        &col_dt,
+                        req.agg,
+                        req.stat_dtype,
+                    )
+                })
+                .collect();
             std::future::ready(res).boxed()
         }
 
-        fn eval_aggregate(
-            &self,
-            _req: &AggRequest,
-            selected: &ZoneSelection,
-            _io: &mut IoContext<'_>,
-        ) -> futures::future::BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
-            std::future::ready(Ok(vec![None; selected.selected_count()])).boxed()
+        fn eval_aggregates<'a>(
+            &'a self,
+            reqs: &'a [AggRequest],
+            selected: &'a ZoneSelection,
+            _io: &'a mut IoContext<'_>,
+        ) -> futures::future::BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
+            std::future::ready(Ok(vec![vec![None; selected.selected_count()]; reqs.len()])).boxed()
         }
     }
 

@@ -193,10 +193,10 @@ impl VortexLowerCx {
                     )))
                     .lower(root)?
                     .with_file_deletes(deletes.as_ref(), 0)?;
-                return Ok(finish(Arc::new(Plan::Selected {
+                return Ok(finish(Arc::new(Plan::selected(
                     data,
-                    restriction: RowRestriction::Include(RowSet::from_ranges(pruned.windows)),
-                })));
+                    RowRestriction::Include(RowSet::from_ranges(pruned.windows)),
+                ))));
             }
             if key_rows.is_none() && pruned.windows.len() == 1 {
                 const SMALL_SINGLE_WINDOW_ROWS: u64 = 8_192;

@@ -90,11 +90,17 @@ impl MergePlanIo {
         loop {
             match plan {
                 Plan::Zoned { data, .. } | Plan::Indexed { data, .. } => plan = data,
-                Plan::Selected { data, restriction } => {
+                Plan::Visibility {
+                    data,
+                    visibility: crate::plan::RowVisibility::Preloaded(restriction),
+                } => {
                     restriction.validate(data)?;
                     plan = data;
                 }
-                Plan::Deleted { data, deletes } => {
+                Plan::Visibility {
+                    data,
+                    visibility: crate::plan::RowVisibility::Deferred(deletes),
+                } => {
                     if matches!(deletes.preloaded(), PreloadedDeletes::Lazy) {
                         vortex_bail!("Merge requires preloaded deletes before resolving winners");
                     }
@@ -186,8 +192,7 @@ impl MergePlanIo {
             Plan::Leaf(leaf) => leaf.collect_fetches(rows, out),
             Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
-            | Plan::Selected { data, .. }
-            | Plan::Deleted { data, .. } => {
+            | Plan::Visibility { data, .. } => {
                 Self::collect_plan_reads_at(
                     data,
                     rows,
@@ -382,8 +387,7 @@ impl MergePlanIo {
             Plan::Leaf(_) | Plan::AsyncLeaf(_) | Plan::Lazy(_) | Plan::Empty { .. } => Ok(false),
             Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
-            | Plan::Selected { data, .. }
-            | Plan::Deleted { data, .. } => Self::resolve_plan_lists_at(
+            | Plan::Visibility { data, .. } => Self::resolve_plan_lists_at(
                 data,
                 rows,
                 cols,
@@ -736,8 +740,7 @@ impl MergePlanIo {
             }
             Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
-            | Plan::Selected { data, .. }
-            | Plan::Deleted { data, .. } => Self::decode_projected_col_chunks_at(
+            | Plan::Visibility { data, .. } => Self::decode_projected_col_chunks_at(
                 data,
                 rows,
                 proj_fids,
@@ -877,7 +880,7 @@ impl MergePlanIo {
                 out_chunks.push(leaf.decode(rows, bufs, &mut cx)?);
                 Ok(())
             }
-            Plan::Selected { .. } | Plan::Deleted { .. } => {
+            Plan::Visibility { .. } => {
                 vortex_bail!("Merge cannot align row restrictions nested inside a column")
             }
             Plan::Zoned { data, .. } | Plan::Indexed { data, .. } => {
@@ -1099,8 +1102,7 @@ impl MergePlanIo {
         match plan {
             Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
-            | Plan::Selected { data, .. }
-            | Plan::Deleted { data, .. } => {
+            | Plan::Visibility { data, .. } => {
                 Self::decode_struct_validity(data, rows, bufs, canonical_slots, col_cache, exec_ctx)
             }
             Plan::Struct { fields, .. } => {

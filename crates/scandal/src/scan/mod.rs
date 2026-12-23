@@ -18,9 +18,10 @@ pub mod worker;
 
 pub use agg::AccumulatorSet;
 pub use compute::{ComputeResult, ComputeWork, InlineExecutor, ScanWorkerProgress, WorkerExecutor};
+pub(crate) use driver::SubtreeRanking;
 pub use driver::{
     EvidencePolicy, PreparedScan, Scan, ScanBuilder, ScanLease, ScanOptions, ScanOrder,
-    ScanResourceSnapshot, SubtreeRanking, TraversalPolicy,
+    ScanResourceSnapshot,
 };
 pub(crate) use frontier::Morsel;
 pub use worker::{ScanWorker, WorkerDependencies, WorkerStats, WorkerWaitReason};

@@ -93,7 +93,13 @@ fn summarize_answers_from_the_manifest_and_only_bounds_under_deletes() -> Vortex
     let bytes = data_file()?;
     let dtype = table_dtype(&format, &bytes)?;
     let ask = |file: &IcebergDataFile, func| -> VortexResult<Option<Scalar>> {
-        Ok(file.exact_summary(&AggRequest::top_field(&dtype, FieldOrdinal(0), func)?))
+        Ok(
+            (file as &dyn LazyNode).exact_summary(&AggRequest::top_field(
+                &dtype,
+                FieldOrdinal(0),
+                func,
+            )?),
+        )
     };
     let min = || Min.bind(NumericalAggregateOpts::default());
     let nulls = || NullCount.bind(AggregateEmptyOptions);
@@ -107,7 +113,11 @@ fn summarize_answers_from_the_manifest_and_only_bounds_under_deletes() -> Vortex
         Arc::clone(&format),
     );
     let rows = Scalar::primitive(ROWS as u64, Nullability::NonNullable);
-    assert_eq!(plain.exact_summary(&AggRequest::row_count()), Some(rows));
+    let plain_lazy: &dyn LazyNode = &plain;
+    assert_eq!(
+        plain_lazy.exact_summary(&AggRequest::row_count()),
+        Some(rows)
+    );
     assert_eq!(
         ask(&plain, min())?,
         Some(Scalar::from(0_i64).into_nullable())
@@ -117,7 +127,7 @@ fn summarize_answers_from_the_manifest_and_only_bounds_under_deletes() -> Vortex
         Some(Scalar::primitive(0_u64, Nullability::NonNullable))
     );
     assert_eq!(
-        plain.value_bound(&upper),
+        plain_lazy.value_bound(&upper),
         Some(Scalar::from(ROWS - 1).into_nullable())
     );
 
@@ -128,11 +138,12 @@ fn summarize_answers_from_the_manifest_and_only_bounds_under_deletes() -> Vortex
         dtype.clone(),
         format,
     );
-    assert_eq!(deleted.exact_summary(&AggRequest::row_count()), None);
+    let deleted_lazy: &dyn LazyNode = &deleted;
+    assert_eq!(deleted_lazy.exact_summary(&AggRequest::row_count()), None);
     assert_eq!(ask(&deleted, min())?, None);
     assert_eq!(ask(&deleted, nulls())?, None);
     assert_eq!(
-        deleted.value_bound(&lower),
+        deleted_lazy.value_bound(&lower),
         Some(Scalar::from(0_i64).into_nullable())
     );
     Ok(())

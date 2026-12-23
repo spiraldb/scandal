@@ -81,11 +81,16 @@ fn nullable_proofs_and_sibling_residuals_agree_with_scalar_rows() -> VortexResul
                     });
                     let mut eval = |proof| {
                         let compiled = CompiledProof::compile(proof)?;
-                        EvidenceEvaluator::eval_compiled_proof_in_memory(
-                            &compiled,
+                        compiled.evaluate_bound(
                             &bounds,
-                            |_, agg, dt| {
-                                ZoneStats::bind_stat_array(&zones, &bounds, &dtype, agg, dt)
+                            |slot, _| {
+                                ZoneStats::bind_stat_array(
+                                    &zones,
+                                    &bounds,
+                                    &dtype,
+                                    &slot.agg,
+                                    &slot.stat_dtype,
+                                )
                             },
                             &mut ctx,
                         )
@@ -175,10 +180,11 @@ fn sparse_membership_proofs_match_closed_intervals() -> VortexResult<()> {
             let proof = CompiledProof::compile(
                 EvidenceEvaluator::compile_falsify(&pred).expect("integer membership proof"),
             )?;
-            let mask = EvidenceEvaluator::eval_compiled_proof_in_memory(
-                &proof,
+            let mask = proof.evaluate_bound(
                 &bounds,
-                |_, agg, dt| ZoneStats::bind_stat_array(&zones, &bounds, &dtype, agg, dt),
+                |slot, _| {
+                    ZoneStats::bind_stat_array(&zones, &bounds, &dtype, &slot.agg, &slot.stat_dtype)
+                },
                 &mut ctx,
             )?;
             for (i, &(lo, hi)) in intervals.iter().enumerate() {

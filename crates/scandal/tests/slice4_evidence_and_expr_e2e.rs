@@ -974,10 +974,10 @@ fn multi_child_concat_bare_leaf_and_async_leaf_never_skip_filter_conjuncts() -> 
     });
     let concat_plan = Plan::from_partitions(struct_dt.clone(), vec![ch0, ch1]);
     // Traversal must propagate visibility across the partition boundary.
-    let wrapped_concat = Arc::new(Plan::Deleted {
-        data: concat_plan,
-        deletes: Arc::new(scandal::split::ResolvedDeleteSource::new(RowSet::empty())),
-    });
+    let wrapped_concat = Arc::new(Plan::deleted(
+        concat_plan,
+        Arc::new(scandal::split::ResolvedDeleteSource::new(RowSet::empty())),
+    ));
 
     let pred_concat = gt(col("x"), lit(15_i64)).bind(&struct_dt)?;
     let request_concat = ScanRequest::project_columns(
@@ -1156,20 +1156,20 @@ fn async_and_failing_delete_source_never_drop_deletes_or_errors() -> VortexResul
         0..64,
         PrimitiveArray::from_iter([100_i64, 200, 300, 400, 500]).into_array(),
     );
-    let inner_del = Arc::new(Plan::Deleted {
-        data: leaf1,
-        deletes: Arc::new(AsyncIoDeleteSource {
+    let inner_del = Arc::new(Plan::deleted(
+        leaf1,
+        Arc::new(AsyncIoDeleteSource {
             object: obj_dv2,
             deleted: RowSet::from_range(3..4),
         }),
-    });
-    let outer_del = Arc::new(Plan::Deleted {
-        data: inner_del,
-        deletes: Arc::new(AsyncIoDeleteSource {
+    ));
+    let outer_del = Arc::new(Plan::deleted(
+        inner_del,
+        Arc::new(AsyncIoDeleteSource {
             object: obj_dv1,
             deleted: RowSet::from_range(1..2),
         }),
-    });
+    ));
     let scan_ok = Scan::open_with_scheduler(
         outer_del,
         request.clone(),
@@ -1193,10 +1193,7 @@ fn async_and_failing_delete_source_never_drop_deletes_or_errors() -> VortexResul
         64..128,
         PrimitiveArray::from_iter([1_i64, 2, 3]).into_array(),
     );
-    let fail_plan = Arc::new(Plan::Deleted {
-        data: leaf_fail,
-        deletes: Arc::new(FailingDeleteSource),
-    });
+    let fail_plan = Arc::new(Plan::deleted(leaf_fail, Arc::new(FailingDeleteSource)));
     let scan_fail = Scan::open_with_scheduler(
         fail_plan,
         request.clone(),
@@ -1238,10 +1235,10 @@ fn async_and_failing_delete_source_never_drop_deletes_or_errors() -> VortexResul
         0..64,
         PrimitiveArray::from_iter([1_i64, 2]).into_array(),
     );
-    let zero_plan = Arc::new(Plan::Deleted {
-        data: leaf_zero,
-        deletes: Arc::new(ZeroIoPendingDeleteSource),
-    });
+    let zero_plan = Arc::new(Plan::deleted(
+        leaf_zero,
+        Arc::new(ZeroIoPendingDeleteSource),
+    ));
     let scan_zero =
         Scan::open_with_scheduler(zero_plan, request, sched_zero, ScanOrder::RowOrdered)?;
     let mut w_zero = scan_zero.worker();

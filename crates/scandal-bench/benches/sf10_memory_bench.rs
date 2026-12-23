@@ -1132,7 +1132,8 @@ where
             }
             let prev_gets = pump.metrics().physical_gets;
             pump.kick();
-            if pump.io_driver().is_synchronous() && pump.metrics().physical_gets > prev_gets {
+            if pump.io_driver().mode().is_synchronous() && pump.metrics().physical_gets > prev_gets
+            {
                 continue;
             }
             return std::task::Poll::Pending;

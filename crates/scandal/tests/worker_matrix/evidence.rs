@@ -285,10 +285,10 @@ fn trial(
     ));
     let first = match target {
         EvidenceTarget::PendingSubtree => first,
-        EvidenceTarget::SelectedMorsel => Arc::new(Plan::Deleted {
-            data: first,
-            deletes: Arc::new(ResolvedDeleteSource::new(RowSet::empty())),
-        }),
+        EvidenceTarget::SelectedMorsel => Arc::new(Plan::deleted(
+            first,
+            Arc::new(ResolvedDeleteSource::new(RowSet::empty())),
+        )),
     };
     let plan = with_fallback(first, manifest);
     let filter = gt(root(), lit(0_u64)).bind(&ID)?;

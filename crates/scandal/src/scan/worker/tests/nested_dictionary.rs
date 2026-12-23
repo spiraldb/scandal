@@ -171,7 +171,6 @@ fn nested_struct_dict_filter_and_negative_cost_projection_pushdown_with_nullable
             ScanWorkerProgress::Done => break,
         };
         if got_lens.is_empty() {
-            assert_eq!(worker.registration.bindings.dictionaries.values.len(), 0);
             assert_eq!(
                 worker.registration.bindings.dictionaries.values.eval_len(),
                 1

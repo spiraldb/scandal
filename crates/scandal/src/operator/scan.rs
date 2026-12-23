@@ -16,8 +16,8 @@ pub use crate::scan::{
     AccumulatorSet, ComputeResult, ComputeWork, EvidenceAction, EvidenceCostSnapshot,
     EvidenceEvent, EvidencePolicy, EvidenceSkip, InlineExecutor, PreparedScan, Scan, ScanBuilder,
     ScanLease, ScanOptions, ScanOrder, ScanResourceSnapshot, ScanWorker, ScanWorkerProgress,
-    SchedulingStopReason, SubtreeRanking, TraversalPolicy, WorkSource, WorkerDependencies,
-    WorkerExecutor, WorkerStats, WorkerWaitReason,
+    SchedulingStopReason, WorkSource, WorkerDependencies, WorkerExecutor, WorkerStats,
+    WorkerWaitReason,
 };
 #[doc(hidden)]
 pub use crate::scan::{BenchStealPool, BenchWorkerDeque};

@@ -1,7 +1,6 @@
 //! PendingSubtree ownership and physical extent across metadata and payload boundaries.
 use super::*;
-use crate::plan::{MetadataSource, PruneDecision};
-use vortex_error::vortex_err;
+use crate::plan::MetadataSource;
 
 #[derive(Debug)]
 struct SelectedGroups(IoBlockingLazy, [i64; 2]);
@@ -50,10 +49,10 @@ fn pending_selected_groups_survive_worker_retirement() -> VortexResult<()> {
     let file = Arc::new(Plan::Lazy(Arc::new(QueryRecordingLazyFile {
         dtype,
         recorded_filters: Arc::default(),
-        inner: Arc::new(Plan::Deleted {
-            data: Arc::new(Plan::Lazy(Arc::new(groups))),
-            deletes: Arc::new(StaticDeleteSource(RowSet::from_range(0..1))),
-        }),
+        inner: Arc::new(Plan::deleted(
+            Arc::new(Plan::Lazy(Arc::new(groups))),
+            Arc::new(StaticDeleteSource(RowSet::from_range(0..1))),
+        )),
     })));
     let scan = Scan::builder_with_scheduler(
         file.clone(),
@@ -124,7 +123,6 @@ fn pending_selected_groups_survive_worker_retirement() -> VortexResult<()> {
 #[derive(Debug)]
 struct Descriptor {
     inner: Arc<Plan>,
-    decision: PruneDecision,
     exact: bool,
 }
 
@@ -143,9 +141,6 @@ impl LazyNode for Descriptor {
     fn dtype(&self) -> &DType {
         self.inner.dtype()
     }
-    fn prune(&self, _: &SubtreeDemand) -> PruneDecision {
-        self.decision
-    }
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
@@ -160,9 +155,6 @@ impl MetadataSource for Descriptor {
         &'a self,
         _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
-        if self.decision == PruneDecision::CannotMatch {
-            return ready(Err(vortex_err!("opened pruned descriptor"))).boxed();
-        }
         let opened: Arc<dyn LazyNode> = Arc::new(QueryRecordingLazyFile {
             dtype: self.dtype().clone(),
             inner: self.inner.clone(),
@@ -172,16 +164,15 @@ impl MetadataSource for Descriptor {
     }
 }
 
-fn selected_descriptor(decision: PruneDecision, rows: usize) -> VortexResult<Vec<i64>> {
+fn selected_descriptor(rows: usize) -> VortexResult<Vec<i64>> {
     let file = Descriptor {
         inner: leaf(&[10, 20, 30, 40][..rows]),
-        decision,
         exact: true,
     };
-    let input = Arc::new(Plan::Deleted {
-        data: Arc::new(Plan::Lazy(Arc::new(file))),
-        deletes: Arc::new(StaticDeleteSource(RowSet::from_range(3..4))),
-    });
+    let input = Arc::new(Plan::deleted(
+        Arc::new(Plan::Lazy(Arc::new(file))),
+        Arc::new(StaticDeleteSource(RowSet::from_range(3..4))),
+    ));
     values(&Scan::open(
         input.clone(),
         request(&input),
@@ -190,19 +181,15 @@ fn selected_descriptor(decision: PruneDecision, rows: usize) -> VortexResult<Vec
 }
 
 #[test]
-fn selected_descriptor_prunes_before_required_open() -> VortexResult<()> {
-    assert!(selected_descriptor(PruneDecision::CannotMatch, 4)?.is_empty());
-    assert_eq!(
-        selected_descriptor(PruneDecision::MayMatch, 4)?,
-        [10, 20, 30]
-    );
+fn selected_descriptor_opens_and_applies_deletes() -> VortexResult<()> {
+    assert_eq!(selected_descriptor(4)?, [10, 20, 30]);
     Ok(())
 }
 
 #[test]
 fn selected_open_preserves_the_entire_physical_extent() {
     for rows in [3, 0] {
-        let error = selected_descriptor(PruneDecision::MayMatch, rows).unwrap_err();
+        let error = selected_descriptor(rows).unwrap_err();
         assert!(error.to_string().contains("physical"), "{error}");
     }
 }
@@ -304,13 +291,13 @@ fn sparse_seeks_must_prove_containment_before_retiring_gaps() {
         "{error}"
     );
     for order in [ScanOrder::RowOrdered, ScanOrder::ReverseRowOrdered] {
-        let input = Arc::new(Plan::Deleted {
-            data: Plan::from_partition_source(Arc::new(InvalidTail {
+        let input = Arc::new(Plan::deleted(
+            Plan::from_partition_source(Arc::new(InvalidTail {
                 data: leaf(&[7]),
                 wrong_lookup: true,
             })),
-            deletes: Arc::new(StaticDeleteSource(RowSet::from_range(1..2))),
-        });
+            Arc::new(StaticDeleteSource(RowSet::from_range(1..2))),
+        ));
         let scan = Scan::open(input.clone(), request(&input), order).unwrap();
         let error = values(&scan).unwrap_err();
         assert!(

@@ -248,7 +248,6 @@ fn ancestor_seam_survives_wrapped_estimated_zero_until_file_open() -> VortexResu
     for mode in [ScanOrder::RowOrdered, ScanOrder::ReverseRowOrdered] {
         let file = Arc::new(Plan::Lazy(Arc::new(Descriptor {
             inner: leaf(&[10, 20, 30, 40]),
-            decision: PruneDecision::MayMatch,
             exact: false,
         })));
         let zoned = Arc::new(Plan::zoned(
@@ -256,10 +255,10 @@ fn ancestor_seam_survives_wrapped_estimated_zero_until_file_open() -> VortexResu
             Arc::new(FixedI64ZoneSource { zones: Vec::new() }),
         ));
         for child in [file, zoned] {
-            let input = Arc::new(Plan::Deleted {
-                data: Plan::from_partition_source(Arc::new(OneChild(child, 4))),
-                deletes: Arc::new(StaticDeleteSource(RowSet::from_range(1..3))),
-            });
+            let input = Arc::new(Plan::deleted(
+                Plan::from_partition_source(Arc::new(OneChild(child, 4))),
+                Arc::new(StaticDeleteSource(RowSet::from_range(1..3))),
+            ));
             assert_eq!(
                 values(&Scan::open(input.clone(), request(&input), mode)?)?,
                 [10, 40]

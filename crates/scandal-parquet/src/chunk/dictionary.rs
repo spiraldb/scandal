@@ -22,7 +22,6 @@ use super::{parquet_column_split_advice, slice_range_pairs_from_read_buffers};
 #[derive(Debug)]
 pub struct ParquetDictValuesLeaf {
     object_id: ObjectId,
-    share_id: ShareId,
     dict_range: Range<u64>,
     col_meta: Arc<ColumnChunkMetaData>,
     col_descr: ColumnDescPtr,
@@ -35,7 +34,7 @@ impl ParquetDictValuesLeaf {
     pub fn try_new(
         object_id: ObjectId,
         file_len: u64,
-        share_id: ShareId,
+        _share_id: ShareId,
         col_meta: impl Into<Arc<ColumnChunkMetaData>>,
         col_descr: ColumnDescPtr,
         value_dtype: DType,
@@ -49,7 +48,6 @@ impl ParquetDictValuesLeaf {
         }
         Some(Self {
             object_id,
-            share_id,
             dict_range: dict_off..data_off,
             col_meta,
             col_descr,
@@ -95,14 +93,9 @@ impl LeafNode for ParquetDictValuesLeaf {
         &self,
         _rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut DecodeContext<'_>,
+        _cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         if let Some(cached) = self.cached_values.get() {
-            let _ = cx
-                .canonical_slots()
-                .get_or_insert_with(self.share_id, cached, |v| {
-                    Ok::<_, vortex_error::VortexError>(v.clone())
-                });
             return Ok(cached.clone());
         }
         let (_, dict_bytes) = slice_range_pairs_from_read_buffers(
@@ -120,11 +113,6 @@ impl LeafNode for ParquetDictValuesLeaf {
             &self.value_dtype,
         )?;
         let _ = self.cached_values.set(decoded.clone());
-        let _ = cx
-            .canonical_slots()
-            .get_or_insert_with(self.share_id, &decoded, |v| {
-                Ok::<_, vortex_error::VortexError>(v.clone())
-            });
         Ok(decoded)
     }
 }

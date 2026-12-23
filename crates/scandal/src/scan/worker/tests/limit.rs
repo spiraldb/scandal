@@ -1,7 +1,7 @@
 use futures::channel::oneshot;
 
 use super::*;
-use crate::plan::{ArrayExprExt, AsyncLeafNode};
+use crate::plan::AsyncLeafNode;
 use crate::scan::ScanWorker;
 
 #[derive(Debug)]
@@ -52,21 +52,8 @@ impl AsyncLeafNode for RecordedLeaf {
         })
     }
 
-    fn eval_filter<'a>(
-        &'a self,
-        rows: &'a RowSet,
-        predicate: &'a BoundExpression,
-        io: &'a mut IoContext<'_>,
-    ) -> Option<BoxFuture<'a, VortexResult<RowSet>>> {
-        Some(Box::pin(async move {
-            let values = self.execute(rows, &[FieldMask::All], io).await?;
-            let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
-            let mask = values
-                .apply_bound(predicate)?
-                .execute::<BoolArray>(&mut ctx)?
-                .to_mask_fill_null_false(&mut ctx)?;
-            Ok(rows.intersect_by_rank(&mask))
-        }))
+    fn supports_decoded_filter(&self) -> bool {
+        true
     }
 }
 
@@ -89,10 +76,10 @@ fn filtered_pair(
             cols: vec![Arc::new(key), Arc::new(Plan::AsyncLeaf(payload.clone()))],
         }),
     });
-    let plan = Arc::new(Plan::Deleted {
+    let plan = Arc::new(Plan::deleted(
         data,
-        deletes: Arc::new(StaticDeleteSource(RowSet::from_range(deleted))),
-    });
+        Arc::new(StaticDeleteSource(RowSet::from_range(deleted))),
+    ));
     let request = ScanRequest::new(
         Some(eq(col("key"), lit(1_i64)).bind(&dtype)?),
         Emit::Project(col("payload").bind(&dtype)?),

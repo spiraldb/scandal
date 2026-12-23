@@ -49,12 +49,11 @@ enum CacheEntry {
 
 const DENSE_SLOT_LIMIT: usize = 256;
 
-/// Morsel-local cache of decoded column arrays (`SlotId`) and shared Dremel offsets/validity (`u64` tag).
+/// Morsel-local cache of decoded column arrays (`SlotId`).
 #[derive(Debug, Default)]
 pub struct ColumnCache {
     entries: Vec<SmallVec<[CacheEntry; 1]>>,
     sparse: FxHashMap<SlotId, SmallVec<[CacheEntry; 1]>>,
-    shared: FxHashMap<u64, Vec<(RowSet, ArrayRef)>>,
 }
 
 impl ColumnCache {
@@ -64,10 +63,10 @@ impl ColumnCache {
         Self::default()
     }
 
-    /// Returns `true` if the cache contains no column or shared entries.
+    /// Returns `true` if the cache contains no column entries.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.buckets().all(|(_, bucket)| bucket.is_empty()) && self.shared.is_empty()
+        self.buckets().all(|(_, bucket)| bucket.is_empty())
     }
 
     #[inline]
@@ -117,7 +116,7 @@ impl ColumnCache {
 
     /// Returns `true` if any live slot has a `Narrowed` entry (requiring a relative mask on narrow).
     #[must_use]
-    pub fn has_live_narrowed(&self, mut is_live: impl FnMut(SlotId) -> bool) -> bool {
+    pub(crate) fn has_live_narrowed(&self, mut is_live: impl FnMut(SlotId) -> bool) -> bool {
         self.buckets().any(|(slot, bucket)| {
             !bucket.is_empty()
                 && is_live(slot)
@@ -130,7 +129,7 @@ impl ColumnCache {
     /// Returns `true` if `slot` has a cached entry that can satisfy `rows` (either `FullMorsel`
     /// covering `rows` or `Narrowed` at `cur_rows == rows`).
     #[must_use]
-    pub fn has(&self, slot: SlotId, rows: &RowSet) -> bool {
+    pub(crate) fn has(&self, slot: SlotId, rows: &RowSet) -> bool {
         let Some(bucket) = self.bucket(slot) else {
             return false;
         };
@@ -144,7 +143,7 @@ impl ColumnCache {
 
     /// Retrieves a raw `FullMorsel` array for `(slot, 0..morsel_rows)` in O(1) without filtering.
     #[must_use]
-    pub fn get_full(&self, slot: SlotId, morsel_rows: u64) -> Option<ArrayRef> {
+    pub(crate) fn get_full(&self, slot: SlotId, morsel_rows: u64) -> Option<ArrayRef> {
         self.bucket(slot)?.iter().find_map(|entry| match entry {
             CacheEntry::FullMorsel {
                 morsel_rows: mr,
@@ -160,7 +159,7 @@ impl ColumnCache {
     /// empty `pending`. For general materialization (including applying pending masks or slicing
     /// `FullMorsel`), use [`Self::get_or_materialize`].
     #[must_use]
-    pub fn get(&self, slot: SlotId, rows: &RowSet) -> Option<ArrayRef> {
+    pub(crate) fn get(&self, slot: SlotId, rows: &RowSet) -> Option<ArrayRef> {
         self.bucket(slot)?.iter().find_map(|entry| match entry {
             CacheEntry::FullMorsel { morsel_rows, array }
                 if rows.len() == *morsel_rows && rows.bounds() == Some(0..*morsel_rows) =>
@@ -184,7 +183,7 @@ impl ColumnCache {
     /// - `Narrowed`: if `cur_rows == target_rows`, composes any `pending` relative masks via
     ///   `intersect_by_rank` and filters `base_array` once, caching the compacted result so
     ///   subsequent reads at `target_rows` are O(1).
-    pub fn get_or_materialize(
+    pub(crate) fn get_or_materialize(
         &mut self,
         slot: SlotId,
         target_rows: &RowSet,
@@ -262,7 +261,7 @@ impl ColumnCache {
     }
 
     /// Inserts a decoded `FullMorsel` array for `(slot, 0..morsel_rows)`.
-    pub fn insert_full(&mut self, slot: SlotId, morsel_rows: u64, array: ArrayRef) {
+    pub(crate) fn insert_full(&mut self, slot: SlotId, morsel_rows: u64, array: ArrayRef) {
         let bucket = self.bucket_mut(slot);
         if let Some(existing) = bucket.iter_mut().find(
             |e| matches!(e, CacheEntry::FullMorsel { morsel_rows: mr, .. } if *mr == morsel_rows),
@@ -275,7 +274,7 @@ impl ColumnCache {
 
     /// Inserts a decoded `Narrowed` array at `base_rows` with deferred `pending` relative masks
     /// reaching `cur_rows`.
-    pub fn insert_narrowed(
+    pub(crate) fn insert_narrowed(
         &mut self,
         slot: SlotId,
         base_rows: RowSet,
@@ -295,50 +294,12 @@ impl ColumnCache {
     }
 
     /// Inserts a decoded array for `(slot, rows)`.
-    pub fn insert(&mut self, slot: SlotId, rows: RowSet, array: ArrayRef) {
+    pub(crate) fn insert(&mut self, slot: SlotId, rows: RowSet, array: ArrayRef) {
         let arr_len = array.len() as u64;
         if rows.len() == arr_len && rows.bounds() == Some(0..arr_len) {
             self.insert_full(slot, arr_len, array);
         } else {
             self.insert_narrowed(slot, rows.clone(), array, SmallVec::new(), rows);
-        }
-    }
-
-    /// Inserts or computes a decoded array for `(slot, rows)`.
-    pub fn get_or_insert_with<F, E>(
-        &mut self,
-        slot: SlotId,
-        rows: &RowSet,
-        decode: F,
-    ) -> Result<ArrayRef, E>
-    where
-        F: FnOnce() -> Result<ArrayRef, E>,
-    {
-        if let Some(existing) = self.get(slot, rows) {
-            return Ok(existing);
-        }
-        let arr = decode()?;
-        self.insert(slot, rows.clone(), arr.clone());
-        Ok(arr)
-    }
-
-    /// Retrieves a shared format/Dremel array (e.g. shared list `offsets` or `validity`) by `tag`.
-    #[must_use]
-    pub fn get_shared(&self, tag: u64, rows: &RowSet) -> Option<&ArrayRef> {
-        self.shared
-            .get(&tag)?
-            .iter()
-            .find(|(r, _)| r == rows)
-            .map(|(_, arr)| arr)
-    }
-
-    /// Inserts a shared format/Dremel array under `tag` without colliding with `SlotId`s.
-    pub fn insert_shared(&mut self, tag: u64, rows: RowSet, array: ArrayRef) {
-        let bucket = self.shared.entry(tag).or_default();
-        if let Some((_, existing)) = bucket.iter_mut().find(|(r, _)| r == &rows) {
-            *existing = array;
-        } else {
-            bucket.push((rows, array));
         }
     }
 
@@ -354,7 +315,7 @@ impl ColumnCache {
     ///
     /// - `FullMorsel`: untouched (zero allocations, zero filters).
     /// - `Narrowed`: pushes `mask` onto `pending` and updates `cur_rows = next_rows` in O(1).
-    pub fn narrow_rows_live(
+    pub(crate) fn narrow_rows_live(
         &mut self,
         prev_rows: &RowSet,
         next_rows: &RowSet,
@@ -386,7 +347,7 @@ impl ColumnCache {
 
     /// Evicts any cached slot where `is_live(slot)` returns `false` without computing a
     /// relative narrowing mask.
-    pub fn retain_live(&mut self, mut is_live: impl FnMut(SlotId) -> bool) {
+    pub(crate) fn retain_live(&mut self, mut is_live: impl FnMut(SlotId) -> bool) {
         for (slot, bucket) in self.buckets_mut() {
             if !bucket.is_empty() && !is_live(slot) {
                 bucket.clear();
@@ -398,7 +359,6 @@ impl ColumnCache {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.sparse.clear();
-        self.shared.clear();
     }
 }
 

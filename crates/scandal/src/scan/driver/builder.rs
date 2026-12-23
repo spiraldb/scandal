@@ -6,12 +6,11 @@ use crate::scan::scheduling::observe::EvidenceObserver;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use super::OutputSegmentBuffer;
-use vortex_error::{VortexResult, vortex_ensure, vortex_err};
+use vortex_error::{VortexResult, vortex_ensure};
 use vortex_session::VortexSession;
 
 use crate::cache::ScanKvCache;
-use crate::format::{ExpansionRequest, FileMetadataSink, IndexProbeCounters, ZonePruningCounters};
+use crate::format::{ExpansionRequest, IndexProbeCounters, ZonePruningCounters};
 use crate::io::{IoLimits, IoScheduler, ObjectBinding};
 use crate::kernel::{LateMatCostGate, LateMaterializationMode};
 use crate::morsel::ConjunctEwmaTable;
@@ -22,7 +21,7 @@ use crate::sync::OrderBuffer;
 use super::shared_scan::{ExecutionConfig, ResultDelivery};
 use super::{
     OutputControl, Scan, ScanOptions, ScanOrder, ScanTraversal, SharedScan, SubtreeRanking,
-    TraversalPolicy, UnorderedLimit,
+    UnorderedLimit,
 };
 
 /// Choose host resources and execution options before starting a scan.
@@ -40,12 +39,12 @@ use super::{
 #[derive(Debug)]
 #[must_use = "call start to create a scan"]
 pub struct ScanBuilder {
-    traversal_policy: TraversalPolicy,
+    #[cfg(test)]
+    unranked: bool,
     traversal: ScanTraversal,
     request: Arc<ScanRequest>,
     index_probes: Option<Arc<IndexProbeCounters>>,
     scheduler: Arc<IoScheduler>,
-    file_metadata_sink: Option<Arc<dyn FileMetadataSink>>,
     execution_config: ExecutionConfig,
 }
 
@@ -98,11 +97,11 @@ impl ScanBuilder {
     ) -> Self {
         let workers = request.hints.expected_workers;
         Self {
-            traversal_policy: TraversalPolicy::default(),
+            #[cfg(test)]
+            unranked: false,
             traversal,
             request,
             scheduler,
-            file_metadata_sink: None,
             index_probes: None,
             execution_config: ExecutionConfig {
                 options: ScanOptions::new().with_expected_workers(workers),
@@ -124,15 +123,14 @@ impl ScanBuilder {
         self
     }
 
-    /// Control zone and subtree ranking without changing delivery guarantees.
-    /// [TraversalPolicy::Unranked] disables even explicitly supplied rankings.
-    pub const fn with_traversal_policy(mut self, policy: TraversalPolicy) -> Self {
-        self.traversal_policy = policy;
+    #[cfg(test)]
+    pub(crate) const fn without_ranking(mut self) -> Self {
+        self.unranked = true;
         self
     }
 
-    /// Prefer promising files and zones for unordered Top-K scans.
-    pub fn with_subtree_ranking(mut self, ranking: SubtreeRanking) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_subtree_ranking(mut self, ranking: SubtreeRanking) -> Self {
         self.traversal.subtree_ranking = Some(ranking);
         self
     }
@@ -157,12 +155,6 @@ impl ScanBuilder {
     /// The binding applies to both fresh opens and plans built from cached metadata.
     pub fn with_object_binding(mut self, binding: Arc<dyn ObjectBinding>) -> Self {
         self.execution_config.object_binding = Some(binding);
-        self
-    }
-
-    /// Cache opened file metadata in the host for this execution.
-    pub fn with_file_metadata_sink(mut self, cache: Arc<dyn FileMetadataSink>) -> Self {
-        self.file_metadata_sink = Some(cache);
         self
     }
 
@@ -246,23 +238,6 @@ impl ScanBuilder {
         self
     }
 
-    /// Deliver the surviving rows of each physical segment as one batch.
-    ///
-    /// Supply positive counts in physical input order. Reverse scans reverse
-    /// both the segments and the rows within them. Empty results advance the
-    /// physical frontier without producing a batch. This is for ordered
-    /// projections whose consumer can process a complete segment at a time.
-    /// Workers claim segments in order. Use one output consumer when
-    /// returning batches to a host that needs global delivery order.
-    /// Bound segment sizes to the consumer's working set and apply LIMIT after
-    /// the segment operation. A scan-level limit could truncate its input.
-    pub fn start_segmented_output(
-        self,
-        physical_row_counts: impl DoubleEndedIterator<Item = u64>,
-    ) -> VortexResult<Scan> {
-        self.bind().start_segmented_output(physical_row_counts)
-    }
-
     /// Deliver scalar reductions as a pull stream of one-row partial state
     /// batches instead of retaining the final state on each worker. All
     /// measures must support arbitrary merge order. The host merges each
@@ -293,20 +268,22 @@ impl ScanBuilder {
         } else {
             ResultDelivery::Rows
         };
-        inputs.seed(None, delivery)
+        inputs.seed(delivery)
     }
 
     /// Resolve traversal and reduction contracts on the original root.
     fn bind(self) -> ExecutionInputs {
         let Self {
-            traversal_policy,
+            #[cfg(test)]
+            unranked,
             mut traversal,
             request,
             scheduler,
-            file_metadata_sink,
             mut execution_config,
             index_probes,
         } = self;
+        #[cfg(not(test))]
+        let unranked = false;
         execution_config.options.expected_workers =
             execution_config.options.expected_workers.max(1);
         execution_config
@@ -327,7 +304,6 @@ impl ScanBuilder {
         let mut request = Arc::unwrap_or_clone(request);
         request.hints.expected_workers = execution_config.options.expected_workers;
         let mut bindings = request.for_execution(&session);
-        bindings.file_metadata_sink = file_metadata_sink;
         bindings.index_probes = index_probes;
         bindings.evidence_policy = execution_config.options.evidence_policy;
         bindings.pruned = Some(Arc::new(ZonePruningCounters::default()));
@@ -337,7 +313,7 @@ impl ScanBuilder {
         // which value a First accumulator sees.
         bindings.bound_merge_strategies = traversal.binding.merge_strategies.clone();
         let reduction = bindings.program().is_aggregate();
-        if traversal_policy == TraversalPolicy::Unranked
+        if unranked
             || traversal.order_mode != ScanOrder::Unordered
             || (reduction && !bindings.can_reorder_all())
         {
@@ -363,56 +339,6 @@ impl ScanBuilder {
 }
 
 impl ExecutionInputs {
-    fn start_segmented_output(
-        self,
-        physical_row_counts: impl DoubleEndedIterator<Item = u64>,
-    ) -> VortexResult<Scan> {
-        vortex_ensure!(
-            self.traversal.requested_limit.is_none()
-                && !self.request.program().is_aggregate()
-                && !self.request.program().is_unnest(),
-            "output segments require a projection without a scan-level limit"
-        );
-        vortex_ensure!(
-            self.traversal.order_mode.requires_order_buffer(),
-            "output segments require ordered delivery"
-        );
-        let total = self
-            .traversal
-            .binding
-            .domain
-            .exact_rows()
-            .ok_or_else(|| vortex_err!("output segments require exact physical row counts"))?;
-        let mut end = 0u64;
-        let mut add = |rows: u64| {
-            vortex_ensure!(rows != 0, "empty physical output segment");
-            end = end
-                .checked_add(rows)
-                .ok_or_else(|| vortex_err!("output extent overflow"))?;
-            vortex_ensure!(
-                end <= total,
-                "output segments exceed physical extent {total}"
-            );
-            Ok(end)
-        };
-        let delivery_row_ends: Vec<u64> =
-            if self.traversal.order_mode == ScanOrder::ReverseRowOrdered {
-                physical_row_counts
-                    .rev()
-                    .map(&mut add)
-                    .collect::<VortexResult<_>>()?
-            } else {
-                physical_row_counts
-                    .map(&mut add)
-                    .collect::<VortexResult<_>>()?
-            };
-        vortex_ensure!(
-            end == total,
-            "output segments cover {end} physical rows, expected {total}"
-        );
-        Ok(self.seed(Some(delivery_row_ends.into()), ResultDelivery::Rows))
-    }
-
     /// Publish mergeable partial states in windows of at most the supplied size.
     fn start_partials(self, max_input_rows: NonZeroUsize) -> VortexResult<Scan> {
         vortex_ensure!(
@@ -420,10 +346,10 @@ impl ExecutionInputs {
             "Streamed partials require unordered delivery"
         );
         let partials = PartialWindow::bind(&self.request, max_input_rows)?;
-        Ok(self.seed(None, ResultDelivery::ScalarPartials(partials)))
+        Ok(self.seed(ResultDelivery::ScalarPartials(partials)))
     }
 
-    fn seed(self, delivery_row_ends: Option<Arc<[u64]>>, delivery: ResultDelivery) -> Scan {
+    fn seed(self, delivery: ResultDelivery) -> Scan {
         let Self {
             traversal,
             request,
@@ -433,7 +359,7 @@ impl ExecutionInputs {
         let reduction = !matches!(delivery, ResultDelivery::Rows);
         let max_expansion_permits_per_scan =
             execution_config.options.max_expansion_permits_per_scan;
-        let output = OutputControl::new(&traversal, reduction, &scheduler, delivery_row_ends);
+        let output = OutputControl::new(&traversal, reduction, &scheduler);
         let frontier = traversal.frontier(
             &request,
             execution_config.root_index.take(),
@@ -462,12 +388,7 @@ impl ExecutionInputs {
 }
 
 impl OutputControl {
-    fn new(
-        traversal: &ScanTraversal,
-        is_aggregate: bool,
-        scheduler: &IoScheduler,
-        delivery_row_ends: Option<Arc<[u64]>>,
-    ) -> Self {
+    fn new(traversal: &ScanTraversal, is_aggregate: bool, scheduler: &IoScheduler) -> Self {
         let order_mode = traversal.order_mode;
         let requested_limit = traversal.requested_limit;
         if is_aggregate {
@@ -487,12 +408,6 @@ impl OutputControl {
             }
             Self::RowOrdered {
                 buffer: Arc::new(buffer),
-                segments: delivery_row_ends.map(|delivery_row_ends| {
-                    Arc::new(OutputSegmentBuffer::new(
-                        delivery_row_ends,
-                        order_mode == ScanOrder::ReverseRowOrdered,
-                    ))
-                }),
                 reverse_row_count: (order_mode == ScanOrder::ReverseRowOrdered)
                     .then_some(total_rows),
             }

@@ -378,7 +378,7 @@ impl WorkerScheduler {
                             && tasks.pending_bytes
                                 == tasks.pending_count.saturating_mul(MIN_PENDING_BYTES)
                     }
-                    Feedback::None | Feedback::Revisit => false,
+                    Feedback::None => false,
                 },
             expansion,
             payload,

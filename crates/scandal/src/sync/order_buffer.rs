@@ -28,7 +28,7 @@ use vortex_buffer::ByteBuffer;
 use super::waiter::{WaitQueue, Waiter};
 
 /// Computes the in-memory byte footprint of a batch payload buffered inside [`OrderBuffer`].
-pub trait ByteWeighted {
+pub(crate) trait ByteWeighted {
     /// Returns the in-memory byte weight of `self`.
     fn byte_weight(&self) -> usize;
 }
@@ -128,7 +128,7 @@ impl_scalar_byte_weighted!(
 
 /// Delivery entry committed for a contiguous logical row span `Range<u64>`.
 #[derive(Debug, PartialEq, Eq)]
-pub enum OrderedSpan<T> {
+pub(crate) enum OrderedSpan<T> {
     /// Span pruned in 0 I/O, skipped after `LIMIT`, or aborted via RAII [`OrderedSpanCompletion::drop`].
     Empty(Range<u64>),
     /// Materialized batch covering `delivery_row_range` with `emitted_rows` surviving post-filter rows.
@@ -163,7 +163,7 @@ pub(crate) enum Portion<T> {
 
 /// Result of popping the next contiguous ordered batch from [`OrderBuffer`].
 #[derive(Debug)]
-pub enum OrderedStep<T> {
+pub(crate) enum OrderedStep<T> {
     /// Contiguous batch ready at the frontier (`row_limit_take` caps rows when `LIMIT` finishes mid-batch).
     Batch {
         delivery_row_range: Range<u64>,
@@ -181,7 +181,7 @@ pub enum OrderedStep<T> {
 ///
 /// Exposes an advisory atomic `delivery_cutoff_row_hint` so out-of-order workers can prune spans
 /// cleanly past a known dense prefix, while strict `remaining_limit` decrements happen **only**
-/// inside [`OrderBuffer`] as `next_delivery_row` advances contiguously.
+/// inside `OrderBuffer` as `next_delivery_row` advances contiguously.
 #[derive(Debug)]
 pub struct RowLimit {
     delivery_cutoff_row_hint: AtomicU64,
@@ -326,7 +326,7 @@ impl<T> OrderBufferInner<T> {
 /// dense sequence counter gaps. Enforces a configurable non-Pioneer `reorder_ceiling_bytes`
 /// backpressure gate while always admitting the Pioneer (`delivery_row_start <= next_delivery_row`) for
 /// deadlock freedom.
-pub struct OrderBuffer<T: ByteWeighted> {
+pub(crate) struct OrderBuffer<T: ByteWeighted> {
     inner: Arc<OrderBufferInner<T>>,
 }
 
@@ -382,6 +382,7 @@ impl<T: ByteWeighted> OrderBuffer<T> {
     }
 
     /// Configures the non-Pioneer out-of-order byte ceiling (`reorder_ceiling_bytes`).
+    #[cfg(test)]
     #[must_use]
     pub fn with_reorder_ceiling_bytes(self, ceiling_bytes: usize) -> Self {
         self.inner
@@ -465,6 +466,7 @@ impl<T: ByteWeighted> OrderBuffer<T> {
     ///
     /// The Pioneer (`delivery_row_start <= next_delivery_row`) is **always** admitted regardless of
     /// `buffered_bytes` to guarantee deadlock freedom.
+    #[cfg(test)]
     #[must_use]
     pub fn can_admit(&self, delivery_row_start: u64) -> bool {
         let ceiling = self.reorder_ceiling_bytes();
@@ -481,6 +483,7 @@ impl<T: ByteWeighted> OrderBuffer<T> {
     /// - Returns `Err(waiter)` when `delivery_row_start > next_delivery_row` and
     ///   `buffered_bytes >= reorder_ceiling_bytes`; the returned epoch-checked [`Waiter`] fires as
     ///   soon as `pop_next()` drains bytes, advances `next_delivery_row`, or `cancel()` runs.
+    #[cfg(test)]
     pub fn try_admit(&self, delivery_row_start: u64) -> Result<(), Waiter> {
         let waiter = self.inner.queue.waiter();
         let ceiling = self.reorder_ceiling_bytes();
@@ -497,6 +500,7 @@ impl<T: ByteWeighted> OrderBuffer<T> {
 
     /// Attempts to acquire a [`OrderedSpanCompletion`] for `delivery_row_range`, gating non-Pioneer spans behind
     /// `reorder_ceiling_bytes` while always admitting the Pioneer (`delivery_row_range.start <= next_delivery_row`).
+    #[cfg(test)]
     pub fn try_guard(
         &self,
         delivery_row_range: Range<u64>,
@@ -521,11 +525,6 @@ impl<T: ByteWeighted> OrderBuffer<T> {
         let _ = self.inner.queue.notify_all();
     }
 
-    /// Alias for [`Self::cancel`].
-    pub fn clear(&self) {
-        self.cancel();
-    }
-
     /// Issues an RAII [`OrderedSpanCompletion`] owning `delivery_row_range`.
     ///
     /// Dropping the completion commits any remaining interval as empty so
@@ -540,6 +539,7 @@ impl<T: ByteWeighted> OrderBuffer<T> {
 
     /// Advances contiguous `Empty` tombstones at `next_delivery_row` and pops the next `Batch`
     /// if available, strictly decrementing `remaining_limit` only at `next_delivery_row`.
+    #[cfg(test)]
     pub fn pop_next(&self) -> OrderedStep<T> {
         self.pop_with(|_, _| Portion::Whole)
     }
@@ -547,26 +547,18 @@ impl<T: ByteWeighted> OrderBuffer<T> {
     // Only split the cursor here. Slicing and any array execution happen after unlocking.
     pub(crate) fn pop_with(&self, select: impl FnMut(&mut T, u64) -> Portion<T>) -> OrderedStep<T> {
         let mut wake = false;
-        let step = self.pop_inner(None, &mut wake, select);
+        let step = self.pop_inner(&mut wake, select);
         if wake {
             self.notify_progress();
         }
-        step.unwrap_or(OrderedStep::Done)
-    }
-
-    /// Stop before consuming a batch from the following segment. Empty spans may
-    /// advance beyond the boundary. Return None once the frontier reaches it.
-    /// The caller must notify progress after releasing any outer delivery lock.
-    pub(crate) fn pop_before(&self, end: Option<u64>, wake: &mut bool) -> Option<OrderedStep<T>> {
-        self.pop_inner(end, wake, |_, _| Portion::Whole)
+        step
     }
 
     fn pop_inner(
         &self,
-        end: Option<u64>,
         wake: &mut bool,
         mut select: impl FnMut(&mut T, u64) -> Portion<T>,
-    ) -> Option<OrderedStep<T>> {
+    ) -> OrderedStep<T> {
         let mut dropped_tail: BTreeMap<u64, OrderedSpan<T>> = BTreeMap::new();
         let step = {
             let mut guard = Self::lock_state(&self.inner.state);
@@ -575,15 +567,11 @@ impl<T: ByteWeighted> OrderBuffer<T> {
             let prev_exhausted = guard.exhausted;
 
             let out = loop {
-                if end.is_some_and(|end| guard.next_delivery_row >= end) {
-                    break None;
-                }
-
                 if guard.exhausted || guard.next_delivery_row >= guard.total_rows {
                     guard.exhausted = true;
                     dropped_tail = mem::take(&mut guard.ready);
                     guard.buffered_bytes = 0;
-                    break Some(OrderedStep::Done);
+                    break OrderedStep::Done;
                 }
 
                 if guard.remaining_limit == Some(0) {
@@ -592,13 +580,13 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                     dropped_tail = mem::take(&mut guard.ready);
                     guard.buffered_bytes = 0;
                     self.inner.limit.tighten_cutoff(cutoff);
-                    break Some(OrderedStep::Done);
+                    break OrderedStep::Done;
                 }
 
                 let expected = guard.next_delivery_row;
                 let Some(mut entry) = guard.ready.first_entry().filter(|e| *e.key() <= expected)
                 else {
-                    break Some(OrderedStep::Blocked(self.inner.queue.waiter()));
+                    break OrderedStep::Blocked(self.inner.queue.waiter());
                 };
 
                 let mut advance = true;
@@ -615,12 +603,12 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                             *emitted_rows -= rows;
                             let delivery_row_range = delivery_row_range.clone();
                             let take = guard.take_rows(rows, &self.inner.limit, &mut dropped_tail);
-                            break Some(OrderedStep::Batch {
+                            break OrderedStep::Batch {
                                 delivery_row_range,
                                 emitted_rows: rows,
                                 row_limit_take: take,
                                 payload,
-                            });
+                            };
                         }
                         Portion::EndPage => {
                             advance = false;
@@ -660,12 +648,12 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                         let take =
                             guard.take_rows(emitted_rows, &self.inner.limit, &mut dropped_tail);
 
-                        break Some(OrderedStep::Batch {
+                        break OrderedStep::Batch {
                             delivery_row_range,
                             emitted_rows,
                             row_limit_take: take,
                             payload,
-                        });
+                        };
                     }
                 }
             };
@@ -851,7 +839,7 @@ enum OrderedSpanState {
 /// Supports bisection (`split_off`), sub-morsel emission (`advance_batch`), terminal batch
 /// emission (`emit_batch`), and automatic `Empty(Range<u64>)` tombstone emission on prune,
 /// error unwind, or worker drop (`R2`, `R20`).
-pub struct OrderedSpanCompletion<T: ByteWeighted> {
+pub(crate) struct OrderedSpanCompletion<T: ByteWeighted> {
     order_buffer: Arc<OrderBufferInner<T>>,
     state: OrderedSpanState,
 }
@@ -865,17 +853,9 @@ impl<T: ByteWeighted> fmt::Debug for OrderedSpanCompletion<T> {
 }
 
 impl<T: ByteWeighted> OrderedSpanCompletion<T> {
-    /// Returns the remaining uncommitted logical row range.
-    #[must_use]
-    pub fn delivery_row_range(&self) -> Range<u64> {
-        match &self.state {
-            OrderedSpanState::Active(r) => r.clone(),
-            OrderedSpanState::Committed => 0..0,
-        }
-    }
-
     /// Splits `[mid..end)` off into a sibling `OrderedSpanCompletion` (e.g., on `Cursor::try_bisect` steal),
-    /// shrinking `self` to `[start..mid)`. Returns `None` if `mid` is not strictly inside `self.delivery_row_range()`.
+    /// shrinking `self` to `[start..mid)`. Returns `None` if `mid` is not strictly inside the active range.
+    #[cfg(test)]
     pub fn split_off(&mut self, mid: u64) -> Option<Self> {
         match &mut self.state {
             OrderedSpanState::Active(delivery_row_range)
@@ -890,48 +870,6 @@ impl<T: ByteWeighted> OrderedSpanCompletion<T> {
             }
             _ => None,
         }
-    }
-
-    /// Emits a sub-slice `[delivery_row_range.start..sub_end)` batch using `payload.byte_weight()` and advances
-    /// `self` to `[sub_end..delivery_row_range.end)`.
-    pub fn advance(&mut self, sub_end: u64, emitted_rows: u64, payload: T) {
-        self.advance_batch(sub_end, emitted_rows, payload, 0);
-    }
-
-    /// Emits a sub-slice `[delivery_row_range.start..sub_end)` batch (computing byte weight via
-    /// `payload.byte_weight().max(byte_weight)`) and advances `self` to `[sub_end..delivery_row_range.end)`.
-    pub fn advance_batch(
-        &mut self,
-        sub_end: u64,
-        emitted_rows: u64,
-        payload: T,
-        byte_weight: usize,
-    ) {
-        let sub_range = match &mut self.state {
-            OrderedSpanState::Active(delivery_row_range)
-                if sub_end > delivery_row_range.start && sub_end <= delivery_row_range.end =>
-            {
-                let emitted_range = delivery_row_range.start..sub_end;
-                if sub_end == delivery_row_range.end {
-                    self.state = OrderedSpanState::Committed;
-                } else {
-                    delivery_row_range.start = sub_end;
-                }
-                emitted_range
-            }
-            _ => return,
-        };
-        let actual_weight = payload.byte_weight().max(byte_weight);
-        OrderBuffer::commit_span(
-            &self.order_buffer,
-            OrderedSpan::Batch {
-                delivery_row_range: sub_range,
-                emitted_rows,
-                byte_weight: actual_weight,
-                payload,
-            },
-            actual_weight,
-        );
     }
 
     /// Emits a batch covering the entire remaining `Range<u64>` owned by this guard, weighting via

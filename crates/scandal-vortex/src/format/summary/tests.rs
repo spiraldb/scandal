@@ -53,7 +53,7 @@ fn write_with_stats(stats: Option<Vec<AggregateFnRef>>) -> VortexResult<VortexFi
 
 fn ask(file: &VortexFileNode, col: usize, func: AggregateFnRef) -> Option<Scalar> {
     let request = AggRequest::top_field(file.dtype(), FieldOrdinal(col), func).ok()?;
-    file.exact_summary(&request)
+    (file as &dyn LazyNode).exact_summary(&request)
 }
 
 fn min() -> AggregateFnRef {
@@ -97,7 +97,7 @@ fn absent_statistics_do_not_answer() -> VortexResult<()> {
     assert_eq!(ask(&file, 1, max()), None);
     assert_eq!(ask(&file, 1, null_count()), None);
     assert_eq!(
-        file.exact_summary(&AggRequest::row_count()),
+        (&file as &dyn LazyNode).exact_summary(&AggRequest::row_count()),
         Some(Scalar::primitive(4_u64, Nullability::NonNullable))
     );
     Ok(())

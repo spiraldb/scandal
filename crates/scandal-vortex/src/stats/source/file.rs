@@ -270,18 +270,6 @@ impl ZoneSource for VortexFileZoneSource {
         )?)))
     }
 
-    fn bind_zone_stat<'a>(
-        &'a self,
-        input: &'a BoundExpression,
-        agg: &'a AggregateFnRef,
-        stat_dtype: &'a DType,
-        _io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
-        Box::pin(std::future::ready(
-            self.bind_zone_stat_sync(input, agg, stat_dtype),
-        ))
-    }
-
     fn bind_zone_stats<'a>(
         &'a self,
         requests: &'a [ZoneStatRequest<'a>],
@@ -320,15 +308,6 @@ impl ZoneSource for VortexFileZoneSource {
             .iter()
             .map(|req| self.partials(req, live))
             .collect())))
-    }
-
-    fn eval_aggregate<'a>(
-        &'a self,
-        req: &'a AggRequest,
-        live: &'a ZoneSelection,
-        _io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
-        Box::pin(std::future::ready(Ok(self.partials(req, live))))
     }
 }
 

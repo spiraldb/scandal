@@ -2492,10 +2492,9 @@ fn count_plan_morsels(plan: &Plan) -> usize {
         Plan::Concat(scandal::plan::PartitionSequence::Stored(children)) => {
             children.iter().map(|c| count_plan_morsels(c)).sum()
         }
-        Plan::Zoned { data, .. }
-        | Plan::Indexed { data, .. }
-        | Plan::Selected { data, .. }
-        | Plan::Deleted { data, .. } => count_plan_morsels(data),
+        Plan::Zoned { data, .. } | Plan::Indexed { data, .. } | Plan::Visibility { data, .. } => {
+            count_plan_morsels(data)
+        }
         _ => 1,
     }
 }
@@ -2528,10 +2527,7 @@ fn collect_announce_reads(
                 collect_leaf_reads(&child, &rows, out);
             }
         }
-        Plan::Zoned { data, .. }
-        | Plan::Indexed { data, .. }
-        | Plan::Selected { data, .. }
-        | Plan::Deleted { data, .. } => {
+        Plan::Zoned { data, .. } | Plan::Indexed { data, .. } | Plan::Visibility { data, .. } => {
             collect_announce_reads(data, cols, out)?;
         }
         Plan::Concat(scandal::plan::PartitionSequence::Stored(children)) => {

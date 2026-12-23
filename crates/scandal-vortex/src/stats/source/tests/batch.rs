@@ -9,10 +9,8 @@ use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
 use scandal::plan::{
     AggRequest, Emit, IoContext, Plan, RowIdLeaf, ZoneBounds, ZoneSource, ZoneStatRequest,
 };
-use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::dtype::{DType, FieldPath, Nullability, PType};
-use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::stats::{Precision, Stat};
 use vortex_array::{ArrayRef, IntoArray};
@@ -36,14 +34,22 @@ impl ZoneSource for Sequential {
         self.0.zone_bounds()
     }
 
-    fn bind_zone_stat<'a>(
+    fn bind_zone_stats<'a>(
         &'a self,
-        input: &'a BoundExpression,
-        agg: &'a AggregateFnRef,
-        stat_dtype: &'a DType,
+        requests: &'a [ZoneStatRequest<'a>],
         io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
-        self.0.bind_zone_stat(input, agg, stat_dtype, io)
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(requests.len());
+            for req in requests {
+                out.push(
+                    self.0
+                        .bind_zone_stat(req.input, req.agg, req.stat_dtype, io)
+                        .await?,
+                );
+            }
+            Ok(out)
+        })
     }
 }
 
@@ -112,11 +118,18 @@ fn multi_stat_proof_batches_footer_and_clipped_table() -> VortexResult<()> {
         (Arc::new(file), &[false]),
         (Arc::new(column), &[true, false, true]),
     ];
+    let compiled_proof = scandal::compile::evidence::CompiledProof::compile(proof)?;
     for (source, expected) in cases {
         let bounds = source.zone_bounds();
-        let mask =
-            EvidenceEvaluator::eval_proof_now(&proof, source.as_ref(), &bounds, &mut io, &mut ctx)
-                .expect("resident statistics")?;
+        let mask = EvidenceEvaluator::eval_compiled_proof(
+            &compiled_proof,
+            source.as_ref(),
+            &bounds,
+            &mut io,
+            &mut ctx,
+        )
+        .now_or_never()
+        .expect("resident statistics")?;
         assert_eq!(mask.len(), expected.len());
         for (i, &value) in expected.iter().enumerate() {
             assert_eq!(mask.value(i), value);

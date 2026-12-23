@@ -4,7 +4,7 @@
 mod tests;
 
 use std::sync::LazyLock;
-use std::task::{Context, Poll, Waker};
+use std::task::Poll;
 
 use rustc_hash::FxHashMap;
 use vortex_array::aggregate_fn::fns::all_nan::AllNan;
@@ -135,23 +135,6 @@ impl<'a> ProofBatch<'a> {
             .map(Some)
     }
 
-    pub(crate) fn eval_now(
-        &mut self,
-        proof: &CompiledProof,
-        io: &mut IoContext<'_>,
-        ctx: &mut ExecutionCtx,
-    ) -> Option<VortexResult<Mask>> {
-        let mut task = Context::from_waker(Waker::noop());
-        // A one-shot proof must never enqueue a job whose receiver is
-        // about to be dropped. Cold answers remain in the evidence queue.
-        let mut immediate = io.immediate_proof();
-        let mut future = std::pin::pin!(self.eval(proof, &mut immediate, ctx));
-        match future.as_mut().poll(&mut task) {
-            Poll::Ready(result) => Some(result),
-            Poll::Pending => None,
-        }
-    }
-
     /// The resident phase has its own serial task. Await its CPU jobs, but
     /// decline a callback that actually suspended for external input. Only
     /// the ordinary acquisition queue can commit to waiting for that input.
@@ -177,31 +160,16 @@ impl<'a> ProofBatch<'a> {
         io: &mut IoContext<'_>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Mask> {
-        if let Some(mask) = self.cached(&proof.raw_proof, io, ctx).await? {
+        let zone_count = self.bounds.len();
+        if zone_count == 0 {
+            return Ok(Mask::new_false(0));
+        }
+        if let Some(mask) = self.source.try_cached_proof(&proof.raw_proof, self.bounds)
+            && mask.len() == zone_count
+        {
             return Ok(mask);
         }
         self.eval_uncached(proof, io, ctx).await
-    }
-
-    /// A proof must describe the entire requested partition. A prefix from a
-    /// different window could otherwise discard the wrong rows.
-    pub(super) async fn cached(
-        &self,
-        proof: &BoundExpression,
-        io: &mut IoContext<'_>,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Mask>> {
-        let zone_count = self.bounds.len();
-        if zone_count == 0 {
-            return Ok(Some(Mask::new_false(0)));
-        }
-        if let Some(mask) = self.source.try_cached_proof(proof, self.bounds) {
-            return Ok((mask.len() == zone_count).then_some(mask));
-        }
-        let Some(future) = self.source.eval_proof_cached(proof, self.bounds, io, ctx) else {
-            return Ok(None);
-        };
-        Ok(future.await?.filter(|mask| mask.len() == zone_count))
     }
 
     pub(super) async fn eval_uncached(

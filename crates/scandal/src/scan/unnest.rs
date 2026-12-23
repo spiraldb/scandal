@@ -462,9 +462,7 @@ pub(crate) fn prune_elem_zones<'a>(
                     prune_elem_zones(data, cur_rows, elem_conjuncts, io, exec_ctx).await?;
                 Ok((next_rows, pruned_zones + sub_pruned))
             }
-            Plan::Indexed { data, .. }
-            | Plan::Selected { data, .. }
-            | Plan::Deleted { data, .. } => {
+            Plan::Indexed { data, .. } | Plan::Visibility { data, .. } => {
                 prune_elem_zones(data, elem_rows, elem_conjuncts, io, exec_ctx).await
             }
             Plan::Struct { .. } => {
@@ -893,10 +891,8 @@ fn collect_parent_reads_with_orig_cache(
         }
         return Ok(());
     }
-    if let Plan::Zoned { data, .. }
-    | Plan::Indexed { data, .. }
-    | Plan::Selected { data, .. }
-    | Plan::Deleted { data, .. } = plan
+    if let Plan::Zoned { data, .. } | Plan::Indexed { data, .. } | Plan::Visibility { data, .. } =
+        plan
     {
         return collect_parent_reads_with_orig_cache(
             execution,
@@ -1167,8 +1163,7 @@ fn decode_parent_plan_with_orig_cache(
     let mut cur = plan;
     while let Plan::Zoned { data, .. }
     | Plan::Indexed { data, .. }
-    | Plan::Selected { data, .. }
-    | Plan::Deleted { data, .. } = cur
+    | Plan::Visibility { data, .. } = cur
     {
         cur = data;
     }

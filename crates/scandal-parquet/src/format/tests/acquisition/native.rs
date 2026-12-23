@@ -12,11 +12,11 @@ use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
-use scandal::format::ScanRequirements;
+use scandal::format::{ScanRequirements, ZoneRankingHint};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::operator::scan::{
-    EvidencePolicy, Scan, ScanOptions, ScanOrder, ScanRequest, ScanWorkerProgress, SubtreeRanking,
+    EvidencePolicy, Scan, ScanOptions, ScanOrder, ScanRequest, ScanWorkerProgress,
 };
 use scandal::plan::{
     AggRequest, BoundExpression, ColumnSelection, CompareOperator, DeleteSource, Emit,
@@ -235,10 +235,10 @@ fn unequal_pages_keep_scalar_and_grouped_partials_in_their_own_domains() -> Vort
             Max.bind(NumericalAggregateOpts::default()),
         )
     };
-    let input = Arc::new(Plan::Selected {
-        data: Arc::clone(&plan),
-        restriction: scandal::plan::RowRestriction::Include(RowSet::from_range(0..80)),
-    });
+    let input = Arc::new(Plan::selected(
+        Arc::clone(&plan),
+        scandal::plan::RowRestriction::Include(RowSet::from_range(0..80)),
+    ));
     for grouped in [true, false] {
         let emit = if grouped {
             Emit::grouped_aggregate(vec![bound::col("a", dtype.clone())], vec![max("b")])?
@@ -466,16 +466,21 @@ fn dynamic_rebind_and_ranking_use_only_the_decoded_key_partition() -> VortexResu
     }
     let key = bound::col("a", dtype.clone());
     let _upper = MetadataRequest::Bound(ValueBound {
-        input: key.clone(),
+        input: key,
         upper: true,
+    });
+    let mut rank_req = ScanRequest::project_columns(dtype, None, payload)?;
+    rank_req.hints.zone_order = Some(ZoneRankingHint {
+        column: FieldOrdinal(0),
+        descending: true,
+        nulls_first: false,
     });
     let scan = Scan::builder_with_scheduler(
         Arc::clone(&plan),
-        ScanRequest::project_columns(dtype, None, payload)?,
+        rank_req,
         Arc::clone(&file.scheduler),
         ScanOrder::Unordered,
     )?
-    .with_subtree_ranking(SubtreeRanking::descending(key).with_min_zone_rows(1))
     .start();
     let trace = Trace::drive(&scan, file.object, file.bytes, |_| {})?;
     assert_eq!(
@@ -656,16 +661,21 @@ fn rank_clipped_pages_from_open_without_materializing_key() -> VortexResult<()> 
         fields: Arc::clone(fields),
         requests: AtomicUsize::new(0),
     });
+    let mut rank_req = ScanRequest::project_columns(dtype, None, payload)?;
+    rank_req.hints.zone_order = Some(ZoneRankingHint {
+        column: FieldOrdinal(0),
+        descending: true,
+        nulls_first: false,
+    });
     let scan = Scan::builder_with_scheduler(
         Arc::new(Plan::Struct {
             row_count: *row_count,
             fields: Arc::<RankingFields>::clone(&observed),
         }),
-        ScanRequest::project_columns(dtype, None, payload)?,
+        rank_req,
         Arc::clone(&file.scheduler),
         ScanOrder::Unordered,
     )?
-    .with_subtree_ranking(SubtreeRanking::descending(key).with_min_zone_rows(1))
     .start();
     let trace = Trace::drive(&scan, file.object, file.bytes, |_| {})?;
     assert_eq!(

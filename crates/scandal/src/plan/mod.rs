@@ -20,8 +20,6 @@ mod domain;
 pub use dictionary::DictionaryCoverage;
 mod integer_sum;
 pub use integer_sum::{IntegerSum, SumWidth};
-mod leaf_filter;
-pub use leaf_filter::{LeafFilterPredicate, match_leaf_filter_predicate};
 mod format_compute;
 mod list;
 pub(crate) use format_compute::{FormatDispatch, FormatJob, FormatQueue, FormatReply};
@@ -69,25 +67,25 @@ pub use traits::{
     Accumulator, AccumulatorRef, AggRequest, AggregateArgs, AggregateDTypes, AggregateEmptyOptions,
     AggregateFn, AggregateFnId, AggregateFnRef, AggregateFnSatisfaction, AggregateFnVTable,
     AggregateFnVTableExt, Arity, ArrayExprExt, AsyncLeafNode, Between, BetweenOptions,
-    BooleanOperator, BoundExpression, BoundFieldExt, BoundProjection, ChildName, ColumnOrdering,
-    ColumnSelection, CompareOperator, ConjunctSatisfaction, DecodeContext, DeleteSource,
-    DynAccumulator, DynamicExprUpdates, DynamicExpression, DynamicExpressionOptions,
-    DynamicExpressionSource, Emit, EvidenceCost, ExecutionArgs, ExpansionScope, Expression, Field,
-    FieldGroup, FieldMask, FieldMaskExt, FieldName, FieldOrdinal, FieldPath, FieldPathSet,
-    FieldSource, FloatOrder, IndexEvidence, IoContext, IoRequest, KeySlice, Lambda, LazyNode,
-    LeafNode, LowerBound, MetadataSource, NumericOperator, NumericalAggregateOpts,
-    PartitionRowIndex, PartitionSource, PreloadedDeletes, PreparedIndex, ProjectionReads,
-    PruneDecision, ReadBuffers, ReadPreview, ResidentAggregates, RootIndex, RowSet,
-    ScalarCompareMode, ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId,
-    ScalarFnVTable, ScalarFnVTableExt, SecondaryIndex, SeekGranularity, ShareId, SlotId, SortOrder,
-    SplitAdvice, SplitCost, StrictComparison, TotalOrderFloatExtremum, TotalOrderFloatOpts,
-    TotalOrderFloatPartial, UpperBound, ZoneBounds, ZoneSelection, ZoneSource, ZoneStatRequest,
-    and, and_collect, between, bound, case_when, cast, checked_add, col, compare,
+    BooleanOperator, BoundExpression, BoundFieldExt, ChildName, ColumnOrdering, ColumnSelection,
+    CompareOperator, ConjunctSatisfaction, DecodeContext, DeleteSource, DynAccumulator,
+    DynamicExprUpdates, DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource, Emit,
+    EvidenceCost, ExecutionArgs, ExpansionScope, Expression, Field, FieldMask, FieldMaskExt,
+    FieldName, FieldOrdinal, FieldPath, FieldPathSet, FieldSource, FloatOrder, IndexEvidence,
+    IoContext, IoRequest, KeySlice, Lambda, LazyNode, LeafNode, LowerBound, MetadataSource,
+    NumericOperator, NumericalAggregateOpts, PartitionRowIndex, PartitionSource, PreloadedDeletes,
+    PreparedIndex, ProjectionReads, ReadBuffers, ReadPreview, ResidentAggregates, RootIndex,
+    RowSet, ScalarCompareMode, ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt,
+    ScalarFnId, ScalarFnVTable, ScalarFnVTableExt, SecondaryIndex, SeekGranularity, ShareId,
+    SortOrder, SplitAdvice, SplitCost, StrictComparison, TotalOrderFloatExtremum,
+    TotalOrderFloatOpts, TotalOrderFloatPartial, UpperBound, ZoneBounds, ZoneSelection, ZoneSource,
+    ZoneStatRequest, and, and_collect, between, bound, case_when, cast, checked_add, col, compare,
     compare_with_mode, dynamic, dynamic_expression, eq, get_item, gt, gt_eq, ilike, in_list,
     in_list_of, is_nan, is_not_null, is_null, like, list_contains, list_transform, lit, lt, lt_eq,
     mask, masks_for_indices, not, not_eq, not_ilike, not_like, numeric, or, or_collect, pack, root,
     select, select_exclude, var,
 };
+pub(crate) use traits::{BoundProjection, SlotId};
 pub use unnest::{UnnestNullHandling, UnnestSpec};
 pub use value_bound::{MetadataRequest, ValueBound};
 
@@ -159,6 +157,17 @@ impl<T: ?Sized> From<Arc<T>> for PinnedArcKey<T> {
     }
 }
 
+/// Row-level visibility constraint on a [`Plan`] child.
+#[derive(Clone, Debug)]
+pub enum RowVisibility {
+    /// Preloaded request candidates in the child's physical coordinate system.
+    /// Never proves a predicate or compacts the physical extent.
+    Preloaded(RowRestriction),
+    /// Stored visibility resolved via a [`DeleteSource`], independent of whether
+    /// the source lists live or deleted rows.
+    Deferred(Arc<dyn DeleteSource>),
+}
+
 /// Concrete physical plan IR: pattern-matched directly with plain Rust `match` (zero VTable downcasts).
 #[derive(Clone, Debug)]
 pub enum Plan {
@@ -186,16 +195,11 @@ pub enum Plan {
         share_id: ShareId,
         shared_values: bool,
     },
-    /// Request candidates in the child's physical coordinate system. The
-    /// restriction never proves a predicate or compacts the physical extent.
-    Selected {
+    /// Row visibility constraint (preloaded request candidates or deferred stored deletes)
+    /// in the child's physical coordinate system.
+    Visibility {
         data: Arc<Plan>,
-        restriction: RowRestriction,
-    },
-    /// Stored visibility, independent of whether the source lists live or deleted rows.
-    Deleted {
-        data: Arc<Plan>,
-        deletes: Arc<dyn DeleteSource>,
+        visibility: RowVisibility,
     },
     /// Parent metadata selects positions in a separate element domain.
     List {
@@ -216,6 +220,24 @@ pub enum Plan {
 }
 
 impl Plan {
+    /// Wraps `data` with a preloaded [`RowRestriction`].
+    #[must_use]
+    pub const fn selected(data: Arc<Self>, restriction: RowRestriction) -> Self {
+        Self::Visibility {
+            data,
+            visibility: RowVisibility::Preloaded(restriction),
+        }
+    }
+
+    /// Wraps `data` with a deferred [`DeleteSource`].
+    #[must_use]
+    pub fn deleted(data: Arc<Self>, deletes: Arc<dyn DeleteSource>) -> Self {
+        Self::Visibility {
+            data,
+            visibility: RowVisibility::Deferred(deletes),
+        }
+    }
+
     /// Gather lookups on this physical domain before any zone partition
     /// is processed. Retain the partitions in order and cross no selection,
     /// delete, layout, or coordinate boundary.
@@ -292,8 +314,7 @@ impl Plan {
             Self::Concat(seq) => seq.row_domain(),
             Self::Zoned { data, .. }
             | Self::Indexed { data, .. }
-            | Self::Selected { data, .. }
-            | Self::Deleted { data, .. } => data.row_domain(),
+            | Self::Visibility { data, .. } => data.row_domain(),
             Self::Dict { codes, .. } => codes.row_domain(),
             Self::AsyncLeaf(node) => RowDomain::Exact(node.row_count()),
             Self::Lazy(node) => node.row_domain(),
@@ -311,8 +332,7 @@ impl Plan {
             Self::Struct { fields, .. } => fields.dtype(),
             Self::Zoned { data, .. }
             | Self::Indexed { data, .. }
-            | Self::Selected { data, .. }
-            | Self::Deleted { data, .. } => data.dtype(),
+            | Self::Visibility { data, .. } => data.dtype(),
             Self::AsyncLeaf(node) => node.dtype(),
             Self::Lazy(node) => node.dtype(),
             Self::Leaf(node) => node.dtype(),
@@ -327,8 +347,7 @@ impl Plan {
             Self::Lazy(node) => node.physical_ordering(),
             Self::Zoned { data, .. }
             | Self::Indexed { data, .. }
-            | Self::Selected { data, .. }
-            | Self::Deleted { data, .. } => data.physical_ordering(),
+            | Self::Visibility { data, .. } => data.physical_ordering(),
             Self::Concat(PartitionSequence::Stored(parts)) if parts.len() == 1 => {
                 parts[0].physical_ordering()
             }
@@ -351,12 +370,18 @@ impl Plan {
             Self::Struct { fields, .. } => fields.cache_identity(),
             Self::Leaf(node) => node.cache_identity(),
             Self::Zoned { data, .. } | Self::Indexed { data, .. } => data.cache_identity(),
-            Self::Deleted { data, deletes } => {
+            Self::Visibility {
+                data,
+                visibility: RowVisibility::Deferred(deletes),
+            } => {
                 let base = data.cache_identity()?;
                 let del_digest = deletes.cache_digest()?;
                 Some(base.with_delete_digest(del_digest))
             }
-            Self::Selected { .. }
+            Self::Visibility {
+                visibility: RowVisibility::Preloaded(_),
+                ..
+            }
             | Self::Concat(_)
             | Self::Dict { .. }
             | Self::List { .. }

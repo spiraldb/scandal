@@ -102,7 +102,7 @@ fn write_file(batch: RecordBatch, props: WriterProperties) -> VortexResult<Parqu
 
 fn ask(file: &ParquetFile, col: usize, func: AggregateFnRef) -> Option<Scalar> {
     let request = AggRequest::top_field(file.dtype(), FieldOrdinal(col), func).ok()?;
-    file.exact_summary(&request)
+    (file as &dyn LazyNode).exact_summary(&request)
 }
 
 fn min() -> AggregateFnRef {
@@ -271,7 +271,7 @@ fn combines_every_row_group() -> VortexResult<()> {
         Some(Scalar::primitive(0_u64, Nullability::NonNullable))
     );
     assert_eq!(
-        file.exact_summary(&AggRequest::row_count()),
+        (&file as &dyn LazyNode).exact_summary(&AggRequest::row_count()),
         Some(Scalar::primitive(6_u64, Nullability::NonNullable))
     );
     Ok(())
@@ -425,12 +425,16 @@ fn list_length_sum_counts_null_elements_but_not_empty_or_absent_parents() -> Vor
             Ok(AggRequest::expr(input, IntegerSum.bind(SumWidth::Wide)))
         };
         let agg = sum(PType::I64)?;
-        let answer = file.exact_summary(&agg);
+        let answer = (&file as &dyn LazyNode).exact_summary(&agg);
         assert_eq!(
             answer.as_ref().map(IntegerSum::wide_value).transpose()?,
             expected
         );
-        assert!(file.exact_summary(&sum(PType::I32)?).is_none());
+        assert!(
+            (&file as &dyn LazyNode)
+                .exact_summary(&sum(PType::I32)?)
+                .is_none()
+        );
         if let Some(answer) = answer {
             let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
             let object = scheduler.register(file.object.clone());

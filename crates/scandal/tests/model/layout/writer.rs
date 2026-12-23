@@ -227,12 +227,12 @@ impl Writer<'_> {
                     RowRestriction::Exclude(rows)
                 };
                 let data = self.plan(child, start)?;
-                Ok(Arc::new(Plan::Selected { data, restriction }))
+                Ok(Arc::new(Plan::selected(data, restriction)))
             }
             Node::Deleted { rows, child } => {
                 let deletes = Arc::new(ResolvedDeleteSource::new(Self::rowset(rows)?));
                 let data = self.plan(child, start)?;
-                Ok(Arc::new(Plan::Deleted { data, deletes }))
+                Ok(Arc::new(Plan::deleted(data, deletes)))
             }
             Node::Lazy {
                 opaque,

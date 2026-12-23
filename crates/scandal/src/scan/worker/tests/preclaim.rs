@@ -105,14 +105,12 @@ impl ZoneSource for CountedZones {
         None
     }
 
-    fn bind_zone_stat<'a>(
+    fn bind_zone_stats<'a>(
         &'a self,
-        input: &'a BoundExpression,
-        agg: &'a AggregateFnRef,
-        dtype: &'a DType,
+        requests: &'a [crate::plan::ZoneStatRequest<'a>],
         io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
-        self.stats.bind_zone_stat(input, agg, dtype, io)
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
+        self.stats.bind_zone_stats(requests, io)
     }
 }
 

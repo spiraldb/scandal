@@ -70,10 +70,10 @@ fn values(scan: &Scan) -> VortexResult<Vec<i64>> {
 
 #[test]
 fn deferred_subtrees_use_child_local_extents_and_delete_positions() -> VortexResult<()> {
-    let deleted = Arc::new(Plan::Deleted {
-        data: leaf(&[20, 21, 22, 23]),
-        deletes: Arc::new(StaticDeleteSource(RowSet::from_range(1..3))),
-    });
+    let deleted = Arc::new(Plan::deleted(
+        leaf(&[20, 21, 22, 23]),
+        Arc::new(StaticDeleteSource(RowSet::from_range(1..3))),
+    ));
     let children = vec![leaf(&[10]), deleted, leaf(&[30, 31])];
     for files in [false, true] {
         for parts in [children.clone(), vec![Arc::clone(&children[1])]] {
@@ -173,7 +173,7 @@ fn limit_stops_virtual_directory_after_nested_lazy_discovery() -> VortexResult<(
     });
     let input = Plan::from_partition_source(source.clone());
     let scan = Scan::builder(input.clone(), request(&input), ScanOrder::Unordered)?
-        .with_traversal_policy(TraversalPolicy::Unranked)
+        .without_ranking()
         .with_row_limit(2)
         .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
         .start();
@@ -239,10 +239,10 @@ impl DeleteSource for UnreachableDeletes {
 #[test]
 fn delete_preload_rejects_unplaced_positions_before_fetch() {
     let source = Arc::new(Deferred::new(vec![leaf(&[7])], false));
-    let input = Arc::new(Plan::Deleted {
-        data: Plan::from_partition_source(source.clone()),
-        deletes: Arc::new(UnreachableDeletes),
-    });
+    let input = Arc::new(Plan::deleted(
+        Plan::from_partition_source(source.clone()),
+        Arc::new(UnreachableDeletes),
+    ));
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
@@ -395,10 +395,10 @@ fn split_preserves_row_addresses_across_omitted_children() -> VortexResult<()> {
     let data = Plan::from_partition_source(Arc::new(SparseSplit(leaf(&[1, 2, 3, 4]))));
     let program =
         ScanProgram::compile_emit(None, Emit::Project(test_row_idx_expr().bind(data.dtype())?));
-    let root = Arc::new(Plan::Selected {
+    let root = Arc::new(Plan::selected(
         data,
-        restriction: crate::RowRestriction::Include(RowSet::from_indices(vec![0, 8]).unwrap()),
-    });
+        crate::RowRestriction::Include(RowSet::from_indices(vec![0, 8]).unwrap()),
+    ));
     let crate::split::SplitterProgress::Done(mut splits) =
         Scan::splitter(root, 1).start()?.step()?
     else {

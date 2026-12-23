@@ -8,8 +8,8 @@ use futures::future::BoxFuture;
 use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
 use vortex_error::VortexResult;
 
-use super::{CountKept, int};
-use crate::format::{Directory, ExpansionRequest, FileFormat, FileMetadataSink, ScanRequirements};
+use super::int;
+use crate::format::{Directory, ExpansionRequest, FileFormat, ScanRequirements};
 use crate::io::{IoLimits, IoScheduler, ObjectSpec};
 use crate::operator::scan::ScanRequest;
 use crate::plan::{FieldOrdinal, IoContext, LazyNode, Plan, RowSet, col, eq, lit};
@@ -110,13 +110,11 @@ fn opened_metadata_rebinds_table_ordinals_and_preserves_physical_extent() -> Vor
     let scope = scheduler.scope();
     let mut session = scope.session();
     let mut io = IoContext::new(&scope, &mut session);
-    let kept = Arc::new(CountKept::default());
     let Some(descriptor) = node.metadata_source() else {
         panic!("deferred file")
     };
-    let sink: Arc<dyn FileMetadataSink> = kept.clone();
     let opened = descriptor
-        .load(&mut io.for_metadata(Some(&sink)))
+        .load(&mut io.for_metadata())
         .now_or_never()
         .expect("resident footer")?;
     assert_eq!(footer.expansions.load(Ordering::Relaxed), 0);
@@ -146,6 +144,5 @@ fn opened_metadata_rebinds_table_ordinals_and_preserves_physical_extent() -> Vor
         assert_eq!(parts[0].plan.dtype(), &table);
     }
     assert_eq!(footer.expansions.load(Ordering::Relaxed), 3);
-    assert_eq!(kept.0.load(Ordering::Relaxed), 1);
     Ok(())
 }

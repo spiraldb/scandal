@@ -101,7 +101,7 @@ pub(super) enum PendingNodeTask {
         cursor: FilterCursor,
         eval_rows: RowSet,
         carried_bufs: ReadBuffers,
-        task: NodeTask<Option<RowSet>>,
+        task: NodeTask<RowSet>,
     },
     UnnestElemZones {
         execution: MorselExecution,

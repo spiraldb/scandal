@@ -4,7 +4,7 @@
 //! - [`HostScanTelemetry`]: Unified static vs dynamic zone pruning counts, emitted rows, and
 //!   early-cancellation flag.
 //!
-//! [`SyncArrayScanner::try_new`] checks [`HostIoDriver::supports_blocking`]
+//! [`SyncArrayScanner::try_new`] checks [`HostIoDriver::mode`]
 //! before registering workers. A driver with only asynchronous transports
 //! needs a host that independently drives reads, such as the Tokio pump.
 
@@ -33,9 +33,9 @@ pub mod telemetry;
 #[cfg(feature = "vortex-io")]
 pub mod vortex_io;
 
-pub use io_driver::{HostIoBatchStream, HostIoDriver, LocalFileDriver, MemoryObjectDriver};
+pub use io_driver::{HostIoDriver, IoDriverMode, LocalFileDriver, MemoryObjectDriver};
 pub use issued::{IssuedReads, ReadCompletion};
 pub use sync_scanner::SyncArrayScanner;
 pub use telemetry::HostScanTelemetry;
 #[cfg(feature = "vortex-io")]
-pub use vortex_io::{SegmentSourceDriver, VortexReadAtDriver};
+pub use vortex_io::VortexReadAtDriver;

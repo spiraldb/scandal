@@ -301,7 +301,6 @@ impl ScanStreams {
             let per_partition_cap = budget_cap.map(|cap| cap / partition_count.max(1));
             let immediate = scan.order_mode() != ScanOrder::Unordered
                 || scan.requested_limit().is_some()
-                || scan.has_external_feedback()
                 || (scan.has_subtree_ranking() && scan.has_dynamic_filters())
                 || per_partition_cap.is_some_and(|cap| cap < 256 * 1024)
                 || batch_size <= 1;

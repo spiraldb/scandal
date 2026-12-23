@@ -128,7 +128,10 @@ impl Frontier {
                             next.push(FrontierSlot::ExpandingLazy { seg, task });
                         }
                     }
-                    Plan::Selected { data, restriction } => {
+                    Plan::Visibility {
+                        data,
+                        visibility: crate::plan::RowVisibility::Preloaded(restriction),
+                    } => {
                         restriction.validate(data)?;
                         let before = seg.estimated_live_rows;
                         seg.plan = Arc::clone(data);
@@ -142,7 +145,10 @@ impl Frontier {
                             next.push(FrontierSlot::Unresolved(seg));
                         }
                     }
-                    Plan::Deleted { data, deletes } => {
+                    Plan::Visibility {
+                        data,
+                        visibility: crate::plan::RowVisibility::Deferred(deletes),
+                    } => {
                         match deletes.preloaded() {
                             PreloadedDeletes::Excluded(init_mask) => {
                                 seg.plan = Arc::clone(data);
@@ -311,7 +317,7 @@ impl Frontier {
                 Self::contains_unresolved_inner(data, has_filters, expand_lazy)
             }
             Plan::Lazy(_) => expand_lazy,
-            Plan::Selected { .. } | Plan::Deleted { .. } => true,
+            Plan::Visibility { .. } => true,
             Plan::Zoned { data, .. } | Plan::Indexed { data, .. } => {
                 has_filters || Self::contains_unresolved_inner(data, has_filters, expand_lazy)
             }

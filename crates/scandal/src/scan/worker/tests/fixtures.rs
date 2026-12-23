@@ -45,32 +45,29 @@ impl ZoneSource for FixedI64ZoneSource {
         }
     }
 
-    fn bind_zone_stat(
-        &self,
-        _input: &BoundExpression,
-        agg: &AggregateFnRef,
-        stat_dtype: &DType,
-        _io: &mut IoContext<'_>,
-    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+    fn bind_zone_stats<'a>(
+        &'a self,
+        requests: &'a [crate::plan::ZoneStatRequest<'a>],
+        _io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
         let bounds = self.zone_bounds();
         let col_dt = DType::Primitive(PType::I64, Nullability::NonNullable);
-        ready(ZoneStats::bind_stat_array(
-            &self.zones,
-            &bounds,
-            &col_dt,
-            agg,
-            stat_dtype,
-        ))
-        .boxed()
+        let res = requests
+            .iter()
+            .map(|req| {
+                ZoneStats::bind_stat_array(&self.zones, &bounds, &col_dt, req.agg, req.stat_dtype)
+            })
+            .collect();
+        ready(res).boxed()
     }
 
-    fn eval_aggregate(
-        &self,
-        _req: &AggRequest,
-        selected: &ZoneSelection,
-        _io: &mut IoContext<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
-        ready(Ok(vec![None; selected.selected_count()])).boxed()
+    fn eval_aggregates<'a>(
+        &'a self,
+        reqs: &'a [AggRequest],
+        selected: &'a ZoneSelection,
+        _io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
+        ready(Ok(vec![vec![None; selected.selected_count()]; reqs.len()])).boxed()
     }
 }
 
@@ -215,39 +212,49 @@ impl ZoneSource for FixedElemZoneSource {
         }
     }
 
-    fn bind_zone_stat(
-        &self,
-        _input: &BoundExpression,
-        agg: &AggregateFnRef,
-        stat_dtype: &DType,
-        _io: &mut IoContext<'_>,
-    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+    fn bind_zone_stats<'a>(
+        &'a self,
+        requests: &'a [crate::plan::ZoneStatRequest<'a>],
+        _io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
         let bounds = self.zone_bounds();
-        ready(ZoneStats::bind_stat_array(
-            &self.zones,
-            &bounds,
-            &self.col_dtype,
-            agg,
-            stat_dtype,
-        ))
-        .boxed()
+        let res = requests
+            .iter()
+            .map(|req| {
+                ZoneStats::bind_stat_array(
+                    &self.zones,
+                    &bounds,
+                    &self.col_dtype,
+                    req.agg,
+                    req.stat_dtype,
+                )
+            })
+            .collect();
+        ready(res).boxed()
     }
 
-    fn eval_aggregate(
-        &self,
-        req: &AggRequest,
-        live_zones: &ZoneSelection,
-        _io: &mut IoContext<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
+    fn eval_aggregates<'a>(
+        &'a self,
+        reqs: &'a [AggRequest],
+        live_zones: &'a ZoneSelection,
+        _io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
         let bounds = self.zone_bounds();
-        let mut out = Vec::with_capacity(live_zones.selected_count());
-        for z in live_zones.ordinals() {
-            let opt = &self.zones[z];
-            let z_rows = bounds
-                .zone_row_range(z)
-                .map_or(0, |r| r.end.saturating_sub(r.start));
-            out.push(req.try_satisfy_from_zone_stats(opt.as_ref(), z_rows, Some(&self.col_dtype)));
-        }
+        let out = reqs
+            .iter()
+            .map(|req| {
+                live_zones
+                    .ordinals()
+                    .map(|z| {
+                        let opt = &self.zones[z];
+                        let z_rows = bounds
+                            .zone_row_range(z)
+                            .map_or(0, |r| r.end.saturating_sub(r.start));
+                        req.try_satisfy_from_zone_stats(opt.as_ref(), z_rows, Some(&self.col_dtype))
+                    })
+                    .collect()
+            })
+            .collect();
         ready(Ok(out)).boxed()
     }
 }

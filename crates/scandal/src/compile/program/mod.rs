@@ -3,7 +3,6 @@
 mod dict_projection;
 pub(crate) use dict_projection::DictProjectionNode;
 mod dynamic;
-pub mod eq_set;
 mod intervals;
 #[cfg(test)]
 mod membership_scaling;
@@ -13,8 +12,6 @@ mod residual;
 pub(crate) use residual::ResidualConjuncts;
 #[cfg(test)]
 mod tests;
-
-pub use eq_set::EqSet;
 
 use std::fmt;
 use std::sync::Arc;
@@ -530,7 +527,6 @@ impl ScanProgram {
                 None => (None, None, true),
             };
 
-        let eq_set = EqSet::extract(&eval);
         let is_infallible = DictPushdownCompiler::is_infallible_expr(&eval);
         let sub_struct_expr = if single_col_expr.is_none() {
             Self::compile_sub_struct_expr(&eval, &filter_cols, root_dt)
@@ -555,7 +551,6 @@ impl ScanProgram {
             single_path_satisfy,
             single_path_null_can_satisfy,
             advisory: false,
-            eq_set,
             is_infallible,
             sub_struct_expr,
         }

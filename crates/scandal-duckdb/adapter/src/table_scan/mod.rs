@@ -402,10 +402,10 @@ fn restrict_rows(root: &Arc<Plan>, global: &GlobalState) -> VortexResult<Arc<Pla
         FileRows::None => Arc::new(Plan::Empty {
             dtype: root.dtype().clone(),
         }),
-        FileRows::Some(set) => Arc::new(Plan::Selected {
-            data: Arc::clone(root),
-            restriction: RowRestriction::Include(set),
-        }),
+        FileRows::Some(set) => Arc::new(Plan::selected(
+            Arc::clone(root),
+            RowRestriction::Include(set),
+        )),
     })
 }
 

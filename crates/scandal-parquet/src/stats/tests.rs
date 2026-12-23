@@ -74,7 +74,7 @@ fn sparse_max_preserves_page_coverage_across_sibling_windows() -> VortexResult<(
             .ok_or_else(|| vortex_err!("expected owned page aggregation"))?;
         let columns = kernel(&mut ctx)?;
         assert_eq!(source.zone_bounds().len(), 2);
-        let result = source
+        let result = (source.as_ref() as &dyn ZoneSource)
             .eval_aggregate(&max, &zones, &mut io)
             .now_or_never()
             .ok_or_else(|| vortex_err!("expected resident page statistics"))??;

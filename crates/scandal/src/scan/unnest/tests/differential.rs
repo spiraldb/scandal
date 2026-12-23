@@ -88,10 +88,10 @@ fn input(mapping: ListMapping, elements: Arc<Plan>) -> Arc<Plan> {
             columns: [items, parents],
         }),
     });
-    Arc::new(Plan::Deleted {
+    Arc::new(Plan::deleted(
         data,
-        deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_range(1..2))),
-    })
+        Arc::new(ResolvedDeleteSource::new(RowSet::from_range(1..2))),
+    ))
 }
 
 #[test]
@@ -118,10 +118,10 @@ fn parent_contains_preserves_siblings_across_layouts_and_limits() -> VortexResul
         ListMapping::Offsets(metadata([0_u32, 2, 4, 6, 9, 9, 9])),
         metadata([4_u64, 2, 0, 1, 0, 1, 1, 1, 2]),
     );
-    let selected = Arc::new(Plan::Selected {
-        data: Arc::clone(&views),
-        restriction: crate::RowRestriction::Exclude(RowSet::from_range(2..3)),
-    });
+    let selected = Arc::new(Plan::selected(
+        Arc::clone(&views),
+        crate::RowRestriction::Exclude(RowSet::from_range(2..3)),
+    ));
     for (layout, plan, excluded) in [
         ("views", views, None),
         ("offsets", offsets, None),

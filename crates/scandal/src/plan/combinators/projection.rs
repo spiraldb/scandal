@@ -192,13 +192,9 @@ impl SchemaProjection {
                     }),
                 )))
             }
-            Plan::Selected { data, restriction } => Ok(Arc::new(Plan::Selected {
+            Plan::Visibility { data, visibility } => Ok(Arc::new(Plan::Visibility {
                 data: self.apply(data)?,
-                restriction: restriction.clone(),
-            })),
-            Plan::Deleted { data, deletes } => Ok(Arc::new(Plan::Deleted {
-                data: self.apply(data)?,
-                deletes: Arc::clone(deletes),
+                visibility: visibility.clone(),
             })),
             Plan::Empty { .. } => Ok(Arc::new(Plan::Empty {
                 dtype: self.table.clone(),

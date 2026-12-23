@@ -323,13 +323,11 @@ impl ZoneSource for BrokenFooter {
         }
     }
 
-    fn bind_zone_stat<'a>(
+    fn bind_zone_stats<'a>(
         &'a self,
-        _: &'a BoundExpression,
-        _: &'a AggregateFnRef,
-        _: &'a DType,
+        _: &'a [crate::plan::ZoneStatRequest<'a>],
         _: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
         ready(Err(vortex_err!("broken footer"))).boxed()
     }
 }

@@ -66,10 +66,10 @@ fn deleting_first_row_does_not_fragment_unranked_terminal_decode() -> VortexResu
         let (data, decodes) = tracked(&values);
         let zoned = Arc::new(Plan::zoned(data, Arc::new(Unranked { equal })));
         let input = if skip == 1 {
-            Arc::new(Plan::Deleted {
-                data: zoned,
-                deletes: Arc::new(StaticDeleteSource(RowSet::from_indices(vec![0]).unwrap())),
-            })
+            Arc::new(Plan::deleted(
+                zoned,
+                Arc::new(StaticDeleteSource(RowSet::from_indices(vec![0]).unwrap())),
+            ))
         } else {
             zoned
         };
@@ -169,12 +169,12 @@ fn ragged_hints_rank_selected_children_without_splitting_them() -> VortexResult<
         let data = Arc::new(Plan::Concat(PartitionSequence::OnDemand(source.clone())));
         let zone = |data| Arc::new(Plan::zoned(data, hints.clone()));
         let delete = |data| {
-            Arc::new(Plan::Deleted {
+            Arc::new(Plan::deleted(
                 data,
-                deletes: Arc::new(StaticDeleteSource(
+                Arc::new(StaticDeleteSource(
                     RowSet::from_indices(vec![1, 6, 8, 9, 10, 11, 13, 15]).unwrap(),
                 )),
-            })
+            ))
         };
         let input = if zones_first {
             zone(delete(data))

@@ -8,8 +8,7 @@ use futures::future::BoxFuture;
 use scandal::compile::evidence::{ProofColumn, ZoneFacts};
 use scandal::format::{ExpansionRequest, OpeningEvidence, PlanPart, ZoneInputs};
 use scandal::plan::{
-    AggRequest, BoundFieldExt, ExpansionScope, FieldOrdinal, IoContext, LazyNode, Plan, RowSet,
-    ValueBound, ZoneBounds,
+    BoundFieldExt, ExpansionScope, FieldOrdinal, IoContext, LazyNode, Plan, RowSet, ZoneBounds,
 };
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
@@ -217,28 +216,12 @@ impl LazyNode for ManifestCheckedFile {
         self.0.row_domain()
     }
 
-    fn exact_summary_with_budget(
+    fn metadata_query(
         &self,
-        request: &AggRequest,
-        max_summaries: usize,
+        request: &scandal::plan::MetadataRequest,
+        max_summaries: Option<usize>,
     ) -> Option<Scalar> {
-        self.0.exact_summary_with_budget(request, max_summaries)
-    }
-
-    fn value_bound_with_budget(
-        &self,
-        request: &ValueBound,
-        max_summaries: usize,
-    ) -> Option<Scalar> {
-        self.0.value_bound_with_budget(request, max_summaries)
-    }
-
-    fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
-        self.0.exact_summary(request)
-    }
-
-    fn value_bound(&self, request: &ValueBound) -> Option<Scalar> {
-        self.0.value_bound(request)
+        self.0.metadata_query(request, max_summaries)
     }
 
     fn has_membership_index(&self, column: FieldOrdinal) -> bool {
@@ -302,17 +285,25 @@ impl LazyNode for IcebergTable {
         &self.dtype
     }
 
-    fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
-        // Even a LIMIT 1 scan checks for an empty root. Never reduce all
-        // manifest entries to decide whether to start discovering files.
-        if request.is_row_count() {
-            return request.try_satisfy_from_zone_stats(None, self.live_rows?, None);
+    fn metadata_query(
+        &self,
+        request: &scandal::plan::MetadataRequest,
+        max_summaries: Option<usize>,
+    ) -> Option<Scalar> {
+        if max_summaries.is_some() {
+            return None;
         }
-        self.files.exact_summary(request)
-    }
-
-    fn value_bound(&self, request: &ValueBound) -> Option<Scalar> {
-        self.files.value_bound(request)
+        match request {
+            scandal::plan::MetadataRequest::Exact(req) => {
+                // Even a LIMIT 1 scan checks for an empty root. Never reduce all
+                // manifest entries to decide whether to start discovering files.
+                if req.is_row_count() {
+                    return req.try_satisfy_from_zone_stats(None, self.live_rows?, None);
+                }
+                self.files.exact_summary(req)
+            }
+            scandal::plan::MetadataRequest::Bound(req) => self.files.value_bound(req),
+        }
     }
 
     fn has_membership_index(&self, column: FieldOrdinal) -> bool {

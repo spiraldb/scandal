@@ -141,7 +141,11 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
         vortex_bail!("expected groups")
     };
     let group = sequence.partition_plan(1, None)?;
-    let Plan::Selected { data, restriction } = group.as_ref() else {
+    let Plan::Visibility {
+        data,
+        visibility: scandal::RowVisibility::Preloaded(restriction),
+    } = group.as_ref()
+    else {
         vortex_bail!("expected page candidates")
     };
     assert_eq!(group.row_domain().estimated_rows(), 512);
@@ -166,7 +170,11 @@ fn check_windows(plan: &Plan, expected: [u64; 2]) -> VortexResult<()> {
     };
     assert_eq!(children.len(), 2);
     for (child, row) in children.iter().zip(expected) {
-        let Plan::Deleted { deletes, .. } = child.as_ref() else {
+        let Plan::Visibility {
+            visibility: scandal::RowVisibility::Deferred(deletes),
+            ..
+        } = child.as_ref()
+        else {
             vortex_bail!("expected file deletes on each window");
         };
         let PreloadedDeletes::Included(kept) = deletes.preloaded() else {

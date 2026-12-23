@@ -28,7 +28,7 @@ pub struct ScanRequest {
     /// zero-based physical ordinals in the original file, before any filtering.
     ///
     /// A format applies them to whatever part of the file it plans, wrapping each chunk it keeps
-    /// in a [`crate::plan::Plan::Deleted`] over [`ChunkDeletes`] so pruning still works. A format
+    /// in a [`crate::plan::Plan::deleted`] over [`ChunkDeletes`] so pruning still works. A format
     /// that cannot place its chunks in file rows must fail the plan rather than ignore them.
     ///
     /// [`ChunkDeletes`]: crate::plan::ChunkDeletes
@@ -270,7 +270,6 @@ impl ScanRequest {
             request: self,
             demand: None,
             bound_merge_strategies: None,
-            file_metadata_sink: None,
             index_probes: None,
             evidence_policy: Default::default(),
             pruned: None,

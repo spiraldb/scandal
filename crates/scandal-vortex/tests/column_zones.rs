@@ -385,12 +385,12 @@ impl<'a> ScanRun<'a> {
         } = self;
         let sparse = [5017, 8191, 8192, 12288, 20479, 20480, 61440, CLIP.end - 1];
         let plan = if case == Case::Sparse {
-            Arc::new(Plan::Selected {
-                data: plan,
-                restriction: RowRestriction::Include(RowSet::from_indices(
+            Arc::new(Plan::selected(
+                plan,
+                RowRestriction::Include(RowSet::from_indices(
                     sparse.iter().map(|i| i - CLIP.start).collect(),
                 )?),
-            })
+            ))
         } else {
             plan
         };

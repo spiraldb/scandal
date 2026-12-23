@@ -60,7 +60,7 @@ fn evaluate_table(
         .clone()
         .resident_aggregates(&[AggRequest::row_count(), request.clone()], &selected)
         .expect("resident table");
-    let result = source
+    let result = (source.as_ref() as &dyn ZoneSource)
         .eval_aggregate(request, &selected, &mut io)
         .now_or_never()
         .expect("resident table")?;
@@ -351,10 +351,19 @@ fn static_proof_slices_and_dynamic_cutoffs_use_physical_maxima() -> VortexResult
 
     // A local evaluation cannot narrow a later physical proof. Rebinding
     // the view must read the same physical maxima after a full evaluation.
+    let fixed_compiled = scandal::compile::evidence::CompiledProof::compile(fixed.clone())?;
+    let dynamic_compiled = scandal::compile::evidence::CompiledProof::compile(dynamic.clone())?;
     for source in [view.as_ref(), &root, view.as_ref()] {
         let scope = source.zone_bounds();
-        let mask = EvidenceEvaluator::eval_proof_now(&fixed, source, &scope, &mut io, &mut ctx)
-            .unwrap()?;
+        let mask = EvidenceEvaluator::eval_compiled_proof(
+            &fixed_compiled,
+            source,
+            &scope,
+            &mut io,
+            &mut ctx,
+        )
+        .now_or_never()
+        .unwrap()?;
         let expected: &[bool] = if scope.len() == 4 {
             &[true, true, false, false]
         } else {
@@ -367,9 +376,15 @@ fn static_proof_slices_and_dynamic_cutoffs_use_physical_maxima() -> VortexResult
     }
     for (value, expected) in [(8, [true, false, false]), (12, [true, true, false])] {
         cutoff.store(value, Ordering::Relaxed);
-        let mask =
-            EvidenceEvaluator::eval_proof_now(&dynamic, view.as_ref(), &bounds, &mut io, &mut ctx)
-                .unwrap()?;
+        let mask = EvidenceEvaluator::eval_compiled_proof(
+            &dynamic_compiled,
+            view.as_ref(),
+            &bounds,
+            &mut io,
+            &mut ctx,
+        )
+        .now_or_never()
+        .unwrap()?;
         assert_eq!(std::array::from_fn(|z| mask.value(z)), expected);
         assert!(view.try_cached_proof(&dynamic, &bounds).is_none());
     }

@@ -25,7 +25,6 @@ fn snapshot(spec: UnnestSpec) -> ComputeSnapshot {
             reverse_rows: false,
             output_max_rows: None,
             split_chunked_output: false,
-            delivery_row_ends: None,
             session: WORKER_SESSION.clone(),
         }),
         conjunct_dyn_gens: None,

@@ -611,8 +611,7 @@ fn plan_parallelism(plan: &scandal::Plan) -> usize {
         }
         scandal::Plan::Zoned { data, .. }
         | scandal::Plan::Indexed { data, .. }
-        | scandal::Plan::Selected { data, .. }
-        | scandal::Plan::Deleted { data, .. } => plan_parallelism(data),
+        | scandal::Plan::Visibility { data, .. } => plan_parallelism(data),
         _ => 1,
     }
 }

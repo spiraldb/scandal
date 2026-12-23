@@ -65,12 +65,11 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::Emit;
 use scandal::plan::{
-    AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
-    AggregateFnVTable, AggregateFnVTableExt, Arity, BoundExpression, BoundFieldExt, ChildName,
-    ColumnSelection, DecodeContext, ExecutionArgs, FieldMaskExt, FieldOrdinal, FieldSource,
-    IoContext, LeafNode, Plan, ReadBuffers, RowSet, ScalarEmptyOptions, ScalarFnExecutionResult,
-    ScalarFnExprExt, ScalarFnId, ScalarFnVTable, ShareId, ZoneBounds, ZoneSelection, ZoneSource,
-    and, col, eq, lit, not, pack,
+    AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnVTable,
+    AggregateFnVTableExt, Arity, BoundFieldExt, ChildName, ColumnSelection, DecodeContext,
+    ExecutionArgs, FieldMaskExt, FieldOrdinal, FieldSource, IoContext, LeafNode, Plan, ReadBuffers,
+    RowSet, ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId,
+    ScalarFnVTable, ShareId, ZoneBounds, ZoneSelection, ZoneSource, and, col, eq, lit, not, pack,
 };
 
 fn make_exec_ctx() -> ExecutionCtx {
@@ -704,44 +703,58 @@ impl ZoneSource for TestFloatZoneSource {
         self.bounds.clone()
     }
 
-    fn bind_zone_stat(
-        &self,
-        input: &BoundExpression,
-        agg: &AggregateFnRef,
-        stat_dtype: &DType,
-        _io: &mut IoContext<'_>,
-    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
-        if !input
-            .pure_field_path()
-            .is_some_and(|fp| fp.parts().is_empty())
-        {
-            return Box::pin(async { Ok(None) });
-        }
+    fn bind_zone_stats<'a>(
+        &'a self,
+        requests: &'a [scandal::plan::ZoneStatRequest<'a>],
+        _io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
         let zs: Vec<Option<ZoneStats>> = self.zones.iter().map(|(_, s)| Some(s.clone())).collect();
-        let res = ZoneStats::bind_stat_array(&zs, &self.bounds, input.dtype(), agg, stat_dtype);
-        Box::pin(async move { res })
+        let results: VortexResult<Vec<Option<ArrayRef>>> = requests
+            .iter()
+            .map(|req| {
+                if !req
+                    .input
+                    .pure_field_path()
+                    .is_some_and(|fp| fp.parts().is_empty())
+                {
+                    return Ok(None);
+                }
+                ZoneStats::bind_stat_array(
+                    &zs,
+                    &self.bounds,
+                    req.input.dtype(),
+                    req.agg,
+                    req.stat_dtype,
+                )
+            })
+            .collect();
+        Box::pin(async move { results })
     }
 
-    fn eval_aggregate<'a>(
+    fn eval_aggregates<'a>(
         &'a self,
-        req: &'a AggRequest,
+        requests: &'a [AggRequest],
         live_zones: &'a ZoneSelection,
         _io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
+    ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
         let zones = &self.zones;
         Box::pin(async move {
-            let mut out = Vec::with_capacity(live_zones.selected_count());
-            for z in live_zones.ordinals() {
-                let (range, st) = &zones[z];
-                let z_rows = range.end.saturating_sub(range.start);
-                let partial = if req.func().is::<DuckDbTotalOrderMax>() {
-                    DuckDbTotalOrderMax::try_satisfy_zone(st, z_rows)
-                } else {
-                    req.try_satisfy_from_zone_stats(Some(st), z_rows, None)
-                };
-                out.push(partial);
+            let mut results = Vec::with_capacity(requests.len());
+            for req in requests {
+                let mut out = Vec::with_capacity(live_zones.selected_count());
+                for z in live_zones.ordinals() {
+                    let (range, st) = &zones[z];
+                    let z_rows = range.end.saturating_sub(range.start);
+                    let partial = if req.func().is::<DuckDbTotalOrderMax>() {
+                        DuckDbTotalOrderMax::try_satisfy_zone(st, z_rows)
+                    } else {
+                        req.try_satisfy_from_zone_stats(Some(st), z_rows, None)
+                    };
+                    out.push(partial);
+                }
+                results.push(out);
             }
-            Ok(out)
+            Ok(results)
         })
     }
 }

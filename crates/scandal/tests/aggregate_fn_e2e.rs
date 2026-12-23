@@ -56,11 +56,10 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{AccumulatorSet, Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::Emit;
 use scandal::plan::{
-    AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
-    AggregateFnVTable, AggregateFnVTableExt, BoundExpression, BoundFieldExt, DecodeContext,
-    FieldMask, FieldMaskExt, FieldOrdinal, FieldSource, IoContext, LazyNode, LeafNode,
-    NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ZoneBounds, ZoneSelection, ZoneSource,
-    bound,
+    AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnVTable,
+    AggregateFnVTableExt, BoundFieldExt, DecodeContext, FieldMask, FieldMaskExt, FieldOrdinal,
+    FieldSource, IoContext, LazyNode, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet,
+    ZoneBounds, ZoneSelection, ZoneSource, bound,
 };
 
 // ============================================================================
@@ -230,98 +229,112 @@ impl ZoneSource for MockZoneSource {
         self.bounds.clone()
     }
 
-    fn bind_zone_stat(
-        &self,
-        input: &BoundExpression,
-        agg: &AggregateFnRef,
-        stat_dtype: &DType,
-        _io: &mut IoContext<'_>,
-    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
-        if !input
-            .pure_field_path()
-            .is_some_and(|fp| fp.parts().len() <= 1)
-        {
-            return Box::pin(async { Ok(None) });
-        }
-        let Some(col) = input.top_field_ordinal() else {
-            return Box::pin(async { Ok(None) });
-        };
+    fn bind_zone_stats<'a>(
+        &'a self,
+        requests: &'a [scandal::plan::ZoneStatRequest<'a>],
+        _io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
         let nzones = self.bounds.len();
-        let zones: Vec<Option<ZoneStats>> = (0..nzones)
-            .map(|z| {
-                self.per_zone
-                    .get(z)?
-                    .iter()
-                    .find_map(|(cid, e)| (*cid == col).then(|| e.stats.clone()))
+        let results: VortexResult<Vec<Option<ArrayRef>>> = requests
+            .iter()
+            .map(|req| {
+                if !req
+                    .input
+                    .pure_field_path()
+                    .is_some_and(|fp| fp.parts().len() <= 1)
+                {
+                    return Ok(None);
+                }
+                let Some(col) = req.input.top_field_ordinal() else {
+                    return Ok(None);
+                };
+                let zones: Vec<Option<ZoneStats>> = (0..nzones)
+                    .map(|z| {
+                        self.per_zone
+                            .get(z)?
+                            .iter()
+                            .find_map(|(cid, e)| (*cid == col).then(|| e.stats.clone()))
+                    })
+                    .collect();
+                ZoneStats::bind_stat_array(
+                    &zones,
+                    &self.bounds,
+                    req.input.dtype(),
+                    req.agg,
+                    req.stat_dtype,
+                )
             })
             .collect();
-        let res = ZoneStats::bind_stat_array(&zones, &self.bounds, input.dtype(), agg, stat_dtype);
-        Box::pin(async move { res })
+        Box::pin(async move { results })
     }
 
-    fn eval_aggregate<'a>(
+    fn eval_aggregates<'a>(
         &'a self,
-        req: &'a AggRequest,
+        requests: &'a [AggRequest],
         live_zones: &'a ZoneSelection,
         _io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
+    ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
         let bounds = &self.bounds;
         let per_zone = &self.per_zone;
         Box::pin(async move {
-            let mut out = Vec::with_capacity(live_zones.selected_count());
-            for z in live_zones.ordinals() {
-                let z_rows = bounds
-                    .zone_row_range(z)
-                    .map_or(0, |r| r.end.saturating_sub(r.start));
-                if req.is_row_count() {
-                    out.push(req.try_satisfy_from_zone_stats(None, z_rows, None));
-                    continue;
-                }
-                let Some(fid) = req.top_field_ordinal() else {
-                    out.push(None);
-                    continue;
-                };
-                let entry = per_zone
-                    .get(z)
-                    .and_then(|cols| cols.iter().find_map(|(c, e)| (*c == fid).then_some(e)));
-                let Some(e) = entry else {
-                    out.push(None);
-                    continue;
-                };
-                if req.func().is::<XorHash>() {
-                    out.push(
-                        e.xor_hash
-                            .map(|h| Scalar::primitive(h, Nullability::NonNullable)),
-                    );
-                    continue;
-                }
-                if req.func().is::<SumOfSquares>() {
-                    out.push(
-                        e.sum_sq
-                            .map(|s| Scalar::primitive(s, Nullability::NonNullable)),
-                    );
-                    continue;
-                }
-                if let Some(s) = e.sum {
-                    if req.func().is::<Sum>() {
-                        out.push(Some(Scalar::primitive(s, Nullability::Nullable)));
+            let mut results = Vec::with_capacity(requests.len());
+            for req in requests {
+                let mut out = Vec::with_capacity(live_zones.selected_count());
+                for z in live_zones.ordinals() {
+                    let z_rows = bounds
+                        .zone_row_range(z)
+                        .map_or(0, |r| r.end.saturating_sub(r.start));
+                    if req.is_row_count() {
+                        out.push(req.try_satisfy_from_zone_stats(None, z_rows, None));
                         continue;
                     }
-                    if req.func().is::<SumV2>() {
-                        let is_empty = e.stats.null_count == Some(z_rows);
+                    let Some(fid) = req.top_field_ordinal() else {
+                        out.push(None);
+                        continue;
+                    };
+                    let entry = per_zone
+                        .get(z)
+                        .and_then(|cols| cols.iter().find_map(|(c, e)| (*c == fid).then_some(e)));
+                    let Some(e) = entry else {
+                        out.push(None);
+                        continue;
+                    };
+                    if req.func().is::<XorHash>() {
                         out.push(
-                            SumV2::partial_from_sum(
-                                Scalar::primitive(s, Nullability::Nullable),
-                                is_empty,
-                            )
-                            .ok(),
+                            e.xor_hash
+                                .map(|h| Scalar::primitive(h, Nullability::NonNullable)),
                         );
                         continue;
                     }
+                    if req.func().is::<SumOfSquares>() {
+                        out.push(
+                            e.sum_sq
+                                .map(|s| Scalar::primitive(s, Nullability::NonNullable)),
+                        );
+                        continue;
+                    }
+                    if let Some(s) = e.sum {
+                        if req.func().is::<Sum>() {
+                            out.push(Some(Scalar::primitive(s, Nullability::Nullable)));
+                            continue;
+                        }
+                        if req.func().is::<SumV2>() {
+                            let is_empty = e.stats.null_count == Some(z_rows);
+                            out.push(
+                                SumV2::partial_from_sum(
+                                    Scalar::primitive(s, Nullability::Nullable),
+                                    is_empty,
+                                )
+                                .ok(),
+                            );
+                            continue;
+                        }
+                    }
+                    out.push(req.try_satisfy_from_zone_stats(Some(&e.stats), z_rows, None));
                 }
-                out.push(req.try_satisfy_from_zone_stats(Some(&e.stats), z_rows, None));
+                results.push(out);
             }
-            Ok(out)
+            Ok(results)
         })
     }
 }
@@ -349,7 +362,14 @@ impl LazyNode for SummarizableLazyNode {
         &self.dtype
     }
 
-    fn exact_summary(&self, req: &AggRequest) -> Option<Scalar> {
+    fn metadata_query(
+        &self,
+        req: &scandal::plan::MetadataRequest,
+        _max_summaries: Option<usize>,
+    ) -> Option<Scalar> {
+        let scandal::plan::MetadataRequest::Exact(req) = req else {
+            return None;
+        };
         if req.is_row_count() {
             return Some(Scalar::primitive(self.row_count, Nullability::NonNullable));
         }
@@ -1567,16 +1587,21 @@ impl ZoneSource for OverlappingZones {
         ZoneBounds::Ragged(Arc::from([0..2, 1..3]))
     }
 
-    fn eval_aggregate<'a>(
+    fn eval_aggregates<'a>(
         &'a self,
-        _: &'a AggRequest,
+        requests: &'a [AggRequest],
         selected: &'a ZoneSelection,
         _: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
+    ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
         Box::pin(async move {
-            Ok(selected
-                .ordinals()
-                .map(|z| Some(Scalar::from([2_i64, 3][z])))
+            Ok(requests
+                .iter()
+                .map(|_| {
+                    selected
+                        .ordinals()
+                        .map(|z| Some(Scalar::from([2_i64, 3][z])))
+                        .collect()
+                })
                 .collect())
         })
     }

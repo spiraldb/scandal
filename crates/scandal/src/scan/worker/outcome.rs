@@ -6,7 +6,6 @@ use vortex_error::VortexResult;
 use super::{ScanWorker, WorkerTask};
 use crate::plan::RowSet;
 use crate::scan::compute::{ComputeOutcome, ComputeOutput, DecodedOutput};
-use crate::scan::driver::OrderedBatch;
 
 impl ScanWorker {
     pub(super) fn complete_inner<const INLINE: bool>(
@@ -204,22 +203,6 @@ impl ScanWorker {
                     result_cache,
                     result.expansion_permit,
                 ),
-                DecodedOutput::AcrossSegments(arr, rows) => {
-                    self.scheduling
-                        .observe_payload(result.storage_bytes_read, || arr.nbytes());
-                    let ob = self
-                        .registration
-                        .output
-                        .order_buffer()
-                        .ok_or_else(|| vortex_error::vortex_err!("missing ordered output"))?;
-                    ob.guard(delivery_row_range)
-                        .emit(arr.len() as u64, OrderedBatch::Selected(arr, rows));
-                    if INLINE {
-                        self.try_pop_ordered_batch()
-                    } else {
-                        Ok(None)
-                    }
-                }
                 DecodedOutput::Project(batch, physical) => {
                     self.scheduling
                         .observe_payload(result.storage_bytes_read, || {

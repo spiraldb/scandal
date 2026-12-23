@@ -125,10 +125,10 @@ fn projection_offsets_wait_only_when_they_cost_a_transfer() -> VortexResult<()> 
             .column(1)
             .offset_index_range()
             .ok_or_else(|| vortex_err!("missing offsets"))?;
-        let root = Arc::new(Plan::Selected {
-            data: Arc::new(Plan::Lazy(Arc::new(file))),
-            restriction: RowRestriction::Include(RowSet::from_range(32..64)),
-        });
+        let root = Arc::new(Plan::selected(
+            Arc::new(Plan::Lazy(Arc::new(file))),
+            RowRestriction::Include(RowSet::from_range(32..64)),
+        ));
         let scan = Scan::open_with_scheduler(root, request, scheduler, ScanOrder::RowOrdered)?;
         let trace = Trace::drive(&scan, object, bytes.clone(), |_| {})?;
         assert!(trace.payload.is_empty());

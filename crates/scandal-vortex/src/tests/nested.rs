@@ -1065,10 +1065,7 @@ fn collect_plan_targets(
                 collect_plan_targets(&child, &sub_masks, reqs)?;
             }
         }
-        Plan::Zoned { data, .. }
-        | Plan::Indexed { data, .. }
-        | Plan::Selected { data, .. }
-        | Plan::Deleted { data, .. } => {
+        Plan::Zoned { data, .. } | Plan::Indexed { data, .. } | Plan::Visibility { data, .. } => {
             collect_plan_targets(data, masks, reqs)?;
         }
         Plan::Concat(PartitionSequence::OnDemand(seq)) => {

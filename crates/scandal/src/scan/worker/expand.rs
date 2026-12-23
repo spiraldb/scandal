@@ -125,7 +125,10 @@ impl ScanWorker {
                     ));
                     return Ok(());
                 }
-                Plan::Selected { data, restriction } => {
+                Plan::Visibility {
+                    data,
+                    visibility: crate::plan::RowVisibility::Preloaded(restriction),
+                } => {
                     let count = restriction.validate(data)?;
                     let selection = subtree.selection.get_or_insert_with(|| SubtreeSelection {
                         live_rows: RowSet::from_range(0..count),
@@ -139,7 +142,10 @@ impl ScanWorker {
                     subtree.subtree_context.request_restricted = true;
                     subtree.plan = Arc::clone(data);
                 }
-                Plan::Deleted { data, deletes } => {
+                Plan::Visibility {
+                    data,
+                    visibility: crate::plan::RowVisibility::Deferred(deletes),
+                } => {
                     let count = match subtree.subtree_context.row_placement.exact_physical_rows() {
                         Some(rows) => rows,
                         None => data.require_exact_physical_rows("positional deletes")?,
@@ -248,7 +254,7 @@ impl ScanWorker {
 
     fn expand_subtree(
         &mut self,
-        mut subtree: PendingSubtree,
+        subtree: PendingSubtree,
         discovery_guard: DiscoveryGuard,
         lazy: &Arc<dyn LazyNode>,
         ahead: bool,
@@ -270,9 +276,7 @@ impl ScanWorker {
                     !whole || !subtree.subtree_context.zone_rechecks.is_empty(),
                     &subtree.subtree_context.residual_aggregate_rows,
                 );
-                if subtree_request.is_empty()
-                    || lazy.prune(&subtree_request) == crate::plan::PruneDecision::CannotMatch
-                {
+                if subtree_request.is_empty() {
                     self.registration.output.retire_if_placed(range);
                     return Ok(());
                 }
@@ -345,34 +349,8 @@ impl ScanWorker {
             !whole || !subtree.subtree_context.zone_rechecks.is_empty(),
             &subtree.subtree_context.residual_aggregate_rows,
         );
-        if subtree_request.is_empty()
-            || lazy.prune(&subtree_request) == crate::plan::PruneDecision::CannotMatch
-        {
+        if subtree_request.is_empty() {
             self.registration.output.retire_if_placed(range);
-            return Ok(());
-        }
-        if !pending_deletes && let Some(resident) = lazy.resident_plan() {
-            if resident.dtype() != lazy.dtype() {
-                vortex_error::vortex_bail!(
-                    "resident plan changed its declared type from {} to {}",
-                    lazy.dtype(),
-                    resident.dtype()
-                );
-            }
-            let domain = resident.row_domain();
-            subtree
-                .subtree_context
-                .row_placement
-                .check_discovery(&subtree.plan, domain)?;
-            subtree.expanded(crate::plan::ExpansionScope::Container);
-            subtree.plan = resident.clone();
-            self.resolve_row_placement(
-                &mut subtree.subtree_context,
-                subtree.selection.is_some(),
-                &subtree.plan,
-                domain,
-            )?;
-            self.registration.publish(subtree, None);
             return Ok(());
         }
         let cache = if whole

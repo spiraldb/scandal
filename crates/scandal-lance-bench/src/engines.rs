@@ -275,10 +275,10 @@ impl Engines {
             ColumnSelection::from_indices(q.columns.iter().copied().map(FieldOrdinal).collect());
         let request = ScanRequest::project_columns(plan.dtype(), filter, cols)?;
         let (root, order, workers) = if let Some(offsets) = &q.offsets {
-            let root = Plan::Selected {
-                data: Arc::clone(plan),
-                restriction: RowRestriction::Include(RowSet::from_indices(offsets.clone())?),
-            };
+            let root = Plan::selected(
+                Arc::clone(plan),
+                RowRestriction::Include(RowSet::from_indices(offsets.clone())?),
+            );
             (Arc::new(root), ScanOrder::RowOrdered, 1)
         } else {
             (

@@ -13,8 +13,7 @@ use scandal::RowDomain;
 use scandal::format::ExpansionRequest;
 use scandal::io::{ObjectId, ObjectSpec};
 use scandal::plan::{
-    AggRequest, AsyncLeafNode, ConstantLeaf, FieldMaskExt, FieldSource, IoContext, LazyNode, Plan,
-    RowSet,
+    AsyncLeafNode, ConstantLeaf, FieldMaskExt, FieldSource, IoContext, LazyNode, Plan, RowSet,
 };
 use scandal_lance_file::{LanceFile, LanceFormat};
 use tokio::sync::OnceCell;
@@ -163,18 +162,19 @@ impl LazyNode for FragmentNode {
     fn row_domain(&self) -> RowDomain {
         RowDomain::Exact(self.fields.rows)
     }
-    fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
-        (self.deletes.is_none() && request.is_row_count())
-            .then(|| request.try_satisfy_from_zone_stats(None, self.fields.rows, None))
-            .flatten()
-    }
-    fn exact_summary_with_budget(
+    fn metadata_query(
         &self,
-        request: &AggRequest,
-        max_summaries: usize,
+        request: &scandal::plan::MetadataRequest,
+        max_summaries: Option<usize>,
     ) -> Option<Scalar> {
-        (max_summaries > 0)
-            .then(|| self.exact_summary(request))
+        if max_summaries == Some(0) {
+            return None;
+        }
+        let scandal::plan::MetadataRequest::Exact(agg) = request else {
+            return None;
+        };
+        (self.deletes.is_none() && agg.is_row_count())
+            .then(|| agg.try_satisfy_from_zone_stats(None, self.fields.rows, None))
             .flatten()
     }
     fn proves_all_rows_visible(&self) -> bool {
@@ -219,10 +219,7 @@ impl LazyNode for FragmentNode {
                 }),
             });
             Ok(match &self.deletes {
-                Some(deletes) => Arc::new(Plan::Deleted {
-                    data,
-                    deletes: deletes.bind(),
-                }),
+                Some(deletes) => Arc::new(Plan::deleted(data, deletes.bind())),
                 None => data,
             })
         })

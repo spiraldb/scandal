@@ -81,11 +81,6 @@ fn feedback_only_holds_work_it_can_eliminate() {
     for (feedback, partition, discovery) in [
         (Feedback::None, Ok(Overlap), Overlap),
         (Feedback::BoundPredicate, Ok(Overlap), Metadata),
-        (
-            Feedback::Revisit,
-            Err(SchedulingStopReason::AwaitFeedback),
-            Metadata,
-        ),
     ] {
         let mut scheduler = WorkerScheduler {
             saw_payload: true,
@@ -237,7 +232,6 @@ fn remote_chunk_overlap_waits_for_a_bound_except_for_tiny_reads() {
             MIN_PENDING_BYTES,
             false,
         ),
-        (Feedback::Revisit, false, remote, MIN_PENDING_BYTES, false),
         (
             Feedback::BoundPredicate,
             false,

@@ -122,10 +122,10 @@ impl IcebergSnapshotNode {
             data = data.expand_files(&file, io, width).await?;
         }
         Ok(match request.deletes() {
-            Some(deletes) => Arc::new(Plan::Deleted {
+            Some(deletes) => Arc::new(Plan::deleted(
                 data,
-                deletes: ValidatedDeleteSource::try_new(Arc::clone(deletes), self.row_count)?,
-            }),
+                ValidatedDeleteSource::try_new(Arc::clone(deletes), self.row_count)?,
+            )),
             None => data,
         })
     }
@@ -202,10 +202,10 @@ impl SnapshotFile {
             );
         }
         match &entry.delete_source {
-            Some(source) if entry.row_count != 0 => Ok(Arc::new(Plan::Deleted {
+            Some(source) if entry.row_count != 0 => Ok(Arc::new(Plan::deleted(
                 data,
-                deletes: ValidatedDeleteSource::try_new(Arc::clone(source), entry.row_count)?,
-            })),
+                ValidatedDeleteSource::try_new(Arc::clone(source), entry.row_count)?,
+            ))),
             _ => Ok(data),
         }
     }

@@ -125,15 +125,21 @@ impl Plan {
                         None => child,
                     }
                 }
-                Self::Selected { data, restriction } => Arc::new(Self::Selected {
-                    data: data.preload_deletes(io).await?,
-                    restriction: restriction.clone(),
-                }),
-                Self::Deleted { data, deletes } => {
+                Self::Visibility {
+                    data,
+                    visibility: super::RowVisibility::Preloaded(restriction),
+                } => Arc::new(Self::selected(
+                    data.preload_deletes(io).await?,
+                    restriction.clone(),
+                )),
+                Self::Visibility {
+                    data,
+                    visibility: super::RowVisibility::Deferred(deletes),
+                } => {
                     let count = data.require_exact_physical_rows("positional deletes")?;
                     let data = data.preload_deletes(io).await?;
                     let deletes = deletes.preload(count, io).await?;
-                    Arc::new(Self::Deleted { data, deletes })
+                    Arc::new(Self::deleted(data, deletes))
                 }
                 _ => Arc::clone(self),
             })
@@ -300,13 +306,7 @@ mod tests {
         });
         let chunk = ConstantLeaf::new(Scalar::from(0_i64), 3).into_plan();
         #[cfg(feature = "merge")]
-        assert!(
-            !Plan::Deleted {
-                data: chunk.clone(),
-                deletes: source.clone()
-            }
-            .proves_visible_range(0..1)
-        );
+        assert!(!Plan::deleted(chunk.clone(), source.clone()).proves_visible_range(0..1));
         let program = Arc::new(ScanProgram::project_all(chunk.dtype(), None));
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let scope = scheduler.scope();
@@ -331,7 +331,11 @@ mod tests {
                 .unwrap_or_else(|| unreachable!("in-memory source"))?;
             for (start, local) in [(0, 1), (3, 2)] {
                 let plan = Arc::clone(&chunk).with_file_deletes(bound.deletes(), start)?;
-                let Plan::Deleted { deletes, .. } = plan.as_ref() else {
+                let Plan::Visibility {
+                    visibility: crate::plan::RowVisibility::Deferred(deletes),
+                    ..
+                } = plan.as_ref()
+                else {
                     unreachable!("both chunks contain a delete")
                 };
                 match deletes.preloaded() {
@@ -365,14 +369,11 @@ mod tests {
         let plan = Plan::from_partitions(
             dtype,
             vec![
-                Arc::new(Plan::Deleted {
-                    data: rows(4),
-                    deletes: Arc::clone(&lazy) as Arc<dyn DeleteSource>,
-                }),
-                Arc::new(Plan::Deleted {
-                    data: rows(2),
-                    deletes: preloaded,
-                }),
+                Arc::new(Plan::deleted(
+                    rows(4),
+                    Arc::clone(&lazy) as Arc<dyn DeleteSource>,
+                )),
+                Arc::new(Plan::deleted(rows(2), preloaded)),
             ],
         );
 
@@ -390,7 +391,11 @@ mod tests {
             panic!("preloading changed partition structure")
         };
         for piece in pieces.iter() {
-            let Plan::Deleted { deletes, .. } = piece.as_ref() else {
+            let Plan::Visibility {
+                visibility: crate::plan::RowVisibility::Deferred(deletes),
+                ..
+            } = piece.as_ref()
+            else {
                 unreachable!("each piece keeps its deletes")
             };
             let PreloadedDeletes::Excluded(rows) = deletes.preloaded() else {

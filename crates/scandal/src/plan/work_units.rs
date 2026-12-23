@@ -14,8 +14,7 @@ impl Plan {
             Self::Concat(seq) => seq.partition_count(),
             Self::Zoned { data, .. }
             | Self::Indexed { data, .. }
-            | Self::Selected { data, .. }
-            | Self::Deleted { data, .. } => data.work_units(),
+            | Self::Visibility { data, .. } => data.work_units(),
             Self::Empty { .. } => 0,
             Self::Lazy(_) => 1,
             Self::Struct { .. }
@@ -34,8 +33,7 @@ impl Plan {
             Self::Lazy(_) => true,
             Self::Zoned { data, .. }
             | Self::Indexed { data, .. }
-            | Self::Selected { data, .. }
-            | Self::Deleted { data, .. } => data.has_lazy_nodes(),
+            | Self::Visibility { data, .. } => data.has_lazy_nodes(),
             Self::Concat(PartitionSequence::Stored(children)) => children.has_lazy_nodes(),
             // A partition can expose more work without opening another file.
             // For example a Parquet row group can split into page windows.

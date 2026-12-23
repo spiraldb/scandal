@@ -9,9 +9,8 @@ pub mod waiter;
 pub use flight::{
     FlightAcquire, FlightFollower, FlightLeader, FlightPoll, FlightState, FlightTable,
 };
-pub use order_buffer::{
-    ByteWeighted, OrderBuffer, OrderedSpan, OrderedSpanCompletion, OrderedStep, RowLimit,
-};
+pub use order_buffer::RowLimit;
+pub(crate) use order_buffer::{ByteWeighted, OrderBuffer, OrderedStep};
 pub use waiter::{WaitFuture, WaitQueue, WaitRegistration, Waiter};
 
 /// Choose bits independent of hashbrown's low bucket bits and high control byte.

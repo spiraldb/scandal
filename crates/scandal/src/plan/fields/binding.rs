@@ -1,20 +1,22 @@
 //! Explicit host output requests must resolve completely. Physical demand
 //! is allowed to mention columns outside the current subtree.
 
-use super::{ColumnSelection, FieldMaskExt, FieldOrdinal};
+#[cfg(feature = "merge")]
+use super::FieldMaskExt;
+use super::{ColumnSelection, FieldOrdinal};
 use vortex_array::dtype::{DType, Field, FieldMask};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 /// A projection whose paths and ordinals have been resolved in one schema.
 #[derive(Debug)]
-pub struct BoundProjection<'a> {
+pub(crate) struct BoundProjection<'a> {
     schema: &'a DType,
     masks: Vec<FieldMask>,
 }
 
 impl ColumnSelection {
     /// Check all explicit paths, including paths hidden by a wider selection.
-    pub fn bind<'a>(&self, schema: &'a DType) -> VortexResult<BoundProjection<'a>> {
+    pub(crate) fn bind<'a>(&self, schema: &'a DType) -> VortexResult<BoundProjection<'a>> {
         crate::plan::projection::check_names(schema)?;
         if let Some(&FieldOrdinal(last)) = self.indices().and_then(|ids| ids.last()) {
             let count = schema
@@ -73,6 +75,7 @@ impl BoundProjection<'_> {
     }
 
     /// Resolve a consumer that accepts only entire top-level columns.
+    #[cfg(feature = "merge")]
     pub fn whole_fields(&self) -> VortexResult<Vec<FieldOrdinal>> {
         if !self.schema.is_struct() {
             if self.masks != [FieldMask::All] {

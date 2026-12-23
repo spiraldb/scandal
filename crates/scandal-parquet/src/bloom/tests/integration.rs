@@ -189,7 +189,7 @@ fn indexed_zones(plan: &Arc<Plan>) -> VortexResult<Vec<Zone>> {
                     walk(&seq.partition_plan(idx, None)?, next_row, out)?;
                 }
             }
-            Plan::Selected { data, .. } | Plan::Deleted { data, .. } => walk(data, next_row, out)?,
+            Plan::Visibility { data, .. } => walk(data, next_row, out)?,
             Plan::Indexed {
                 data,
                 index: evidence,
@@ -274,7 +274,7 @@ fn reordered_aggregates_use_file_names_for_footer_and_zones() -> VortexResult<()
     let _v = AggRequest::top_field(file.dtype(), FieldOrdinal(1), max)?;
     let _expected = [3_i64, 103, 203];
     assert_eq!(
-        file.exact_summary(&k),
+        (&file as &dyn LazyNode).exact_summary(&k),
         Some(Scalar::from(203_i64).into_nullable())
     );
     Ok(())

@@ -16,7 +16,7 @@ use futures::future::BoxFuture;
 use scandal::format::{ExpansionRequest, FileFormat};
 use scandal::io::ObjectSpec;
 use scandal::plan::LazyNode;
-use scandal::plan::{AggRequest, IoContext, MetadataRequest, ValueBound};
+use scandal::plan::{IoContext, MetadataRequest};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail};
@@ -160,20 +160,12 @@ impl LazyNode for DuckDbFile {
         !self.has_deletes()
     }
 
-    fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
-        self.exact_summary_with_budget(request, usize::MAX)
-    }
-
-    fn exact_summary_with_budget(&self, request: &AggRequest, budget: usize) -> Option<Scalar> {
-        self.metadata_partial(&MetadataRequest::Exact(request.clone()), budget)
-    }
-
-    fn value_bound(&self, request: &ValueBound) -> Option<Scalar> {
-        self.value_bound_with_budget(request, usize::MAX)
-    }
-
-    fn value_bound_with_budget(&self, request: &ValueBound, budget: usize) -> Option<Scalar> {
-        self.metadata_partial(&MetadataRequest::Bound(request.clone()), budget)
+    fn metadata_query(
+        &self,
+        request: &MetadataRequest,
+        max_summaries: Option<usize>,
+    ) -> Option<Scalar> {
+        self.metadata_partial(request, max_summaries.unwrap_or(usize::MAX))
     }
 
     /// Plans the table's physical `RowGroup`s, each one zone of evidence with its deletes

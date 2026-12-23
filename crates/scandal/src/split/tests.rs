@@ -23,7 +23,7 @@ use crate::kernel::RowSet;
 use crate::operator::scan::ScanRequest;
 use crate::plan::{
     DeleteSource, IoContext, LazyNode, PartitionRowIndex, PartitionSource, Plan, PreloadedDeletes,
-    PruneDecision, RowIdLeaf,
+    RowIdLeaf,
 };
 
 static DTYPE: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
@@ -89,18 +89,6 @@ impl LazyNode for File {
     fn dtype(&self) -> &DType {
         &DTYPE
     }
-    fn prune(&self, demand: &SubtreeDemand) -> PruneDecision {
-        if matches!(self, Self::Predicate)
-            && demand
-                .row_predicates()
-                .iter()
-                .any(|p| p.expression == lit(false))
-        {
-            PruneDecision::CannotMatch
-        } else {
-            PruneDecision::MayMatch
-        }
-    }
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
@@ -111,6 +99,15 @@ impl LazyNode for File {
                 Self::Predicate => {
                     assert!(request.deletes().is_none());
                     let demand = request.demand_for(&DTYPE);
+                    if demand
+                        .row_predicates()
+                        .iter()
+                        .any(|p| p.expression == lit(false))
+                    {
+                        return Ok(Arc::new(Plan::Empty {
+                            dtype: DTYPE.clone(),
+                        }));
+                    }
                     assert!(demand.row_predicates().is_empty());
                     assert!(request.open_conjuncts().is_empty());
                     assert!(!demand.compaction_allowed());
@@ -156,7 +153,7 @@ fn split_pruning_and_expansion_use_one_binding() -> VortexResult<()> {
 
     let mut splitter = Splitter::builder(file, 1).with_request(request).start()?;
     assert!(matches!(splitter.step()?, SplitterProgress::Done(splits) if splits.is_empty()));
-    assert_eq!(splitter.stats().lazy_expansions, 0);
+    assert_eq!(splitter.stats().lazy_expansions, 1);
     Ok(())
 }
 
@@ -220,7 +217,7 @@ fn preloaded() -> Arc<dyn DeleteSource> {
 }
 
 fn split(data: Arc<Plan>, deletes: Arc<dyn DeleteSource>) -> VortexResult<SplitterProgress> {
-    let plan = Plan::Deleted { data, deletes };
+    let plan = Plan::deleted(data, deletes);
     Splitter::builder(Arc::new(plan), 2).start()?.step()
 }
 
@@ -332,7 +329,11 @@ fn pruned_group_preserves_physical_offsets_for_positional_deletes() -> VortexRes
         };
         assert_eq!(live.root_row_range, 3..5);
         assert_eq!(live.estimated_live_rows, 1);
-        let Plan::Deleted { deletes, .. } = live.plan.as_ref() else {
+        let Plan::Visibility {
+            visibility: crate::plan::RowVisibility::Deferred(deletes),
+            ..
+        } = live.plan.as_ref()
+        else {
             vortex_bail!("lost positional delete");
         };
         let PreloadedDeletes::Excluded(mask) = deletes.preloaded() else {
@@ -440,7 +441,11 @@ async fn deferred_windows_keep_parent_positions_and_local_deletes() -> VortexRes
     );
     let request = request.for_expansion(crate::compile::EvidenceEvaluator::default_session());
     let expanded = window.expand_files(&request, &mut io, 1).await?;
-    let Plan::Deleted { data, deletes } = expanded.as_ref() else {
+    let Plan::Visibility {
+        data,
+        visibility: crate::plan::RowVisibility::Deferred(deletes),
+    } = expanded.as_ref()
+    else {
         vortex_bail!("lost mask")
     };
     assert_eq!(data.row_domain().estimated_rows(), 2);

@@ -91,7 +91,10 @@ impl<K: ProbeKey> ZoneKeySpan<K> {
                     Self::read_from_source(col_source.as_ref(), &input, rows, order, io, ctx).await
                 }
                 Plan::Indexed { data, .. } => Self::read_for_plan(data, key, order, io, ctx).await,
-                Plan::Deleted { data, .. } if data.row_domain().exact_rows() == Some(rows) => {
+                Plan::Visibility {
+                    data,
+                    visibility: crate::plan::RowVisibility::Deferred(_),
+                } if data.row_domain().exact_rows() == Some(rows) => {
                     Self::read_for_plan(data, key, order, io, ctx).await
                 }
                 Plan::Zoned { data, zones } => {

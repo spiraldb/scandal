@@ -42,17 +42,15 @@ use crate::kernel::CoalesceConfig;
 use crate::operator::scan::ScanRequest;
 use crate::plan::ListMapping;
 use crate::plan::{
-    AggRequest, AggregateFnRef, ColumnSelection, CompareOperator, DecodeContext, DeleteSource,
-    DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource, Emit, EvidenceCost,
-    Field, FieldMask, FieldMaskExt, FieldOrdinal, FieldPath, FieldSource, IndexEvidence, IoContext,
-    LazyNode, LeafNode, PartitionRowIndex, PartitionSource, Plan, ReadBuffers, RowSet,
-    ScalarFnExprExt, ScalarFnVTable, SecondaryIndex, SeekGranularity, ShareId, UnnestNullHandling,
-    UnnestSpec, ZoneBounds, ZoneSelection, ZoneSource, and, cast, col, dynamic, eq, get_item, gt,
-    gt_eq, is_null, lit, lt, lt_eq, not_eq, or, pack, root,
+    AggRequest, ColumnSelection, CompareOperator, DecodeContext, DeleteSource, DynamicExpression,
+    DynamicExpressionOptions, DynamicExpressionSource, Emit, EvidenceCost, Field, FieldMask,
+    FieldMaskExt, FieldOrdinal, FieldPath, FieldSource, IndexEvidence, IoContext, LazyNode,
+    LeafNode, PartitionRowIndex, PartitionSource, Plan, ReadBuffers, RowSet, ScalarFnExprExt,
+    ScalarFnVTable, SecondaryIndex, SeekGranularity, ShareId, UnnestNullHandling, UnnestSpec,
+    ZoneBounds, ZoneSelection, ZoneSource, and, cast, col, dynamic, eq, get_item, gt, gt_eq,
+    is_null, lit, lt, lt_eq, not_eq, or, pack, root,
 };
-use crate::scan::{
-    EvidencePolicy, Scan, ScanOptions, ScanOrder, ScanWorkerProgress, TraversalPolicy,
-};
+use crate::scan::{EvidencePolicy, Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
 
 use fixtures::*;
 

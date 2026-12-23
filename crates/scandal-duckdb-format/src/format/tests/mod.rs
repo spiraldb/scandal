@@ -214,11 +214,7 @@ fn summarize_matches_brute_force() -> VortexResult<()> {
             for (request, stat) in &requests {
                 let what = format!("{table}.{column} summary");
                 stat.check(
-                    (match request {
-                        MetadataRequest::Exact(req) => metadata.exact_summary(req),
-                        MetadataRequest::Bound(req) => metadata.value_bound(req),
-                    })
-                    .as_ref(),
+                    metadata.metadata_query(request, None).as_ref(),
                     &values,
                     exact,
                     &what,

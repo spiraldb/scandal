@@ -26,8 +26,6 @@ pub struct IoContext<'a> {
     session: &'a mut IoSession,
     opening_tail: Option<Box<(ObjectId, ByteBuffer)>>,
     pub(crate) task_inputs: Option<&'a Arc<TaskInputs>>,
-    pub(crate) file_metadata_sink: Option<&'a Arc<dyn crate::format::FileMetadataSink>>,
-    late_mat_gate: crate::kernel::LateMatCostGate,
 }
 
 impl<'a> IoContext<'a> {
@@ -40,26 +38,15 @@ impl<'a> IoContext<'a> {
             opening_tail: None,
             dispatch: scope.format_dispatch.clone(),
             task_inputs: scope.task_inputs.as_ref(),
-            file_metadata_sink: None,
-            late_mat_gate: crate::kernel::LateMatCostGate::new(),
         }
     }
 
     /// Only for probes polled once with a no-op waker. Never execute a
     /// scheduled format kernel while checking for an immediate answer.
     pub(crate) fn immediate(&mut self) -> IoContext<'_> {
-        let sink = self.file_metadata_sink;
         IoContext {
             dispatch: crate::plan::FormatDispatch::Inspect,
-            ..self.for_metadata(sink)
-        }
-    }
-
-    pub(crate) fn immediate_proof(&mut self) -> IoContext<'_> {
-        if self.inline_compute() {
-            self.for_metadata(self.file_metadata_sink)
-        } else {
-            self.immediate()
+            ..self.for_metadata()
         }
     }
 
@@ -76,31 +63,15 @@ impl<'a> IoContext<'a> {
         matches!(self.dispatch, crate::plan::FormatDispatch::Inline)
     }
 
-    /// Lend the adapter its observer only for the current metadata operation.
-    pub(crate) fn for_metadata<'b>(
-        &'b mut self,
-        sink: Option<&'b Arc<dyn crate::format::FileMetadataSink>>,
-    ) -> IoContext<'b> {
+    /// Re-borrow this context without an opening tail for a metadata operation.
+    pub(crate) fn for_metadata(&mut self) -> IoContext<'_> {
         IoContext {
             scope: self.scope,
             session: self.session,
             opening_tail: None,
             dispatch: self.dispatch.clone(),
             task_inputs: self.task_inputs,
-            late_mat_gate: self.late_mat_gate,
-            file_metadata_sink: sink,
         }
-    }
-
-    /// Configures the active [`crate::kernel::LateMatCostGate`] for format tasks.
-    pub const fn set_late_mat_gate(&mut self, gate: crate::kernel::LateMatCostGate) {
-        self.late_mat_gate = gate;
-    }
-
-    /// Returns the active [`crate::kernel::LateMatCostGate`].
-    #[must_use]
-    pub const fn late_mat_gate(&self) -> crate::kernel::LateMatCostGate {
-        self.late_mat_gate
     }
 
     /// Returns the `IoScheduler`.

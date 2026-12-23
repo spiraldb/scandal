@@ -24,9 +24,9 @@ use crate::io::{
 };
 use crate::operator::scan::ScanRequest;
 use crate::plan::{
-    AggRequest, AggregateFnRef, AggregateFnVTableExt, BoundExpression, ColumnSelection,
-    DecodeContext, FieldOrdinal, FieldSource, IoContext, LeafNode, NumericalAggregateOpts, Plan,
-    ReadBuffers, RowSet, ZoneBounds, ZoneSelection, ZoneSource,
+    AggRequest, AggregateFnVTableExt, ColumnSelection, DecodeContext, FieldOrdinal, FieldSource,
+    IoContext, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ZoneBounds,
+    ZoneSelection, ZoneSource,
 };
 
 use super::{Scan, ScanOrder, ScanWorkerProgress};

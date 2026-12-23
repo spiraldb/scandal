@@ -137,7 +137,7 @@ fn a_sync_route_stays_local_when_the_pump_changes_driver_mode() -> VortexResult<
             let mut b = ReadBatchBuilder::default();
             b.add_fetch(ReadTarget::new(id, ByteRead::range(0, 8)));
             let batch = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
-            assert_eq!(rt.io_router().is_synchronous(), !mixed);
+            assert_eq!(rt.io_router().mode().is_synchronous(), !mixed);
             rt.pump().kick();
             // No await on this thread. A background handoff would still be pending.
             assert!(!rt.pump().is_background_active());

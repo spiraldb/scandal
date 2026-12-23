@@ -32,7 +32,7 @@ impl FileCursor {
 /// One addressable sorted chunk/zone within a `Plan`, paired with optional `[min..=max]` bounds
 /// and any preloaded `Plan::Deleted` mask restricted to local `0..(file_row_range.end - file_row_range.start)`.
 #[derive(Clone, Debug)]
-pub struct SortedChunkPlan<K> {
+pub(crate) struct SortedChunkPlan<K> {
     pub file_row_range: Range<u64>,
     pub plan: Arc<Plan>,
     pub span: Option<ZoneKeySpan<K>>,
@@ -157,7 +157,7 @@ impl<K: ProbeKey> SortedFileState<K> {
 
     /// Returns the addressable chunks of this sorted file.
     #[must_use]
-    pub fn chunks(&self) -> &[SortedChunkPlan<K>] {
+    pub(crate) fn chunks(&self) -> &[SortedChunkPlan<K>] {
         &self.chunks
     }
 
@@ -286,7 +286,10 @@ fn flatten_sorted_chunks<K>(
         Plan::Zoned { data, .. } | Plan::Indexed { data, .. } => {
             flatten_sorted_chunks(data, file_span, visible, candidates, out)?;
         }
-        Plan::Selected { data, restriction } => {
+        Plan::Visibility {
+            data,
+            visibility: crate::plan::RowVisibility::Preloaded(restriction),
+        } => {
             let count = restriction.validate(data)?;
             let current = candidates.unwrap_or_else(|| RowSet::from_range(0..count));
             let candidates = restriction.apply(&current);
@@ -294,7 +297,10 @@ fn flatten_sorted_chunks<K>(
                 flatten_sorted_chunks(data, file_span, visible, Some(candidates), out)?;
             }
         }
-        Plan::Deleted { data, deletes } => {
+        Plan::Visibility {
+            data,
+            visibility: crate::plan::RowVisibility::Deferred(deletes),
+        } => {
             let current = visible.unwrap_or_else(|| RowSet::from_range(0..file_span.row_count()));
             let Some(surviving) = deletes.preloaded().visible(&current) else {
                 vortex_bail!("sorted probes require preloaded deletes")

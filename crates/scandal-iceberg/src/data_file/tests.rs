@@ -141,34 +141,49 @@ fn manifest_exact_summary_answers_count_null_count_and_nan_count_without_deletes
     let null_count = AggRequest::top_field(&dtype, FieldOrdinal(0), NullCount.bind(EmptyOptions))?;
     let nan_count = AggRequest::top_field(&dtype, FieldOrdinal(0), NanCount.bind(EmptyOptions))?;
 
+    let clean_lazy: &dyn LazyNode = f_clean.as_ref();
     assert_eq!(
-        f_clean.exact_summary(&count_all),
+        clean_lazy.exact_summary(&count_all),
         Some(Scalar::from(85_u64))
     );
     assert_eq!(
-        f_clean.exact_summary(&count_no_nan),
+        clean_lazy.exact_summary(&count_no_nan),
         Some(Scalar::from(80_u64))
     );
     assert_eq!(
-        f_clean.exact_summary(&null_count),
+        clean_lazy.exact_summary(&null_count),
         Some(Scalar::from(15_u64))
     );
-    assert_eq!(f_clean.exact_summary(&nan_count), Some(Scalar::from(5_u64)));
+    assert_eq!(
+        clean_lazy.exact_summary(&nan_count),
+        Some(Scalar::from(5_u64))
+    );
 
     // Files with deletes must decline exact manifest summaries.
-    assert!(f_deleted.exact_summary(&count_all).is_none());
-    assert!(f_deleted.exact_summary(&null_count).is_none());
-    assert!(f_deleted.exact_summary(&nan_count).is_none());
+    let deleted_lazy: &dyn LazyNode = f_deleted.as_ref();
+    assert!(deleted_lazy.exact_summary(&count_all).is_none());
+    assert!(deleted_lazy.exact_summary(&null_count).is_none());
+    assert!(deleted_lazy.exact_summary(&nan_count).is_none());
 
     // IcebergTable combines clean files' manifest counts without opening any files.
     let table = IcebergTable::try_new(dtype, vec![Arc::clone(&f_clean), Arc::clone(&f_clean)])?;
-    assert_eq!(table.exact_summary(&count_all), Some(Scalar::from(170_u64)));
+    let table_lazy: &dyn LazyNode = &table;
     assert_eq!(
-        table.exact_summary(&count_no_nan),
+        table_lazy.exact_summary(&count_all),
+        Some(Scalar::from(170_u64))
+    );
+    assert_eq!(
+        table_lazy.exact_summary(&count_no_nan),
         Some(Scalar::from(160_u64))
     );
-    assert_eq!(table.exact_summary(&null_count), Some(Scalar::from(30_u64)));
-    assert_eq!(table.exact_summary(&nan_count), Some(Scalar::from(10_u64)));
+    assert_eq!(
+        table_lazy.exact_summary(&null_count),
+        Some(Scalar::from(30_u64))
+    );
+    assert_eq!(
+        table_lazy.exact_summary(&nan_count),
+        Some(Scalar::from(10_u64))
+    );
     Ok(())
 }
 

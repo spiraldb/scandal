@@ -153,14 +153,14 @@ fn postings_preserve_residuals_and_physical_order() -> VortexResult<()> {
                         let (plan, decodes) = data(|key| if path { wrap(key) } else { key });
                         let plan = if path { plan } else { wrap(plan) };
                         let deleted = RowSet::from_indices(vec![2, 8, 11]).unwrap();
-                        let plan = Arc::new(Plan::Deleted {
-                            data: plan,
-                            deletes: Arc::new(ResolvedDeleteSource::new(deleted.clone())),
-                        });
-                        let plan = Arc::new(Plan::Selected {
-                            data: plan,
-                            restriction: RowRestriction::Include(RowSet::from_range(1..12)),
-                        });
+                        let plan = Arc::new(Plan::deleted(
+                            plan,
+                            Arc::new(ResolvedDeleteSource::new(deleted.clone())),
+                        ));
+                        let plan = Arc::new(Plan::selected(
+                            plan,
+                            RowRestriction::Include(RowSet::from_range(1..12)),
+                        ));
                         let mut expected: Vec<i64> = (1..12)
                             .filter(|&r| !deleted.contains(r) && TAGS[r as usize] == term)
                             .map(|r| r as i64)
@@ -206,12 +206,12 @@ fn split_and_window_keep_the_child_origin_and_residual() -> VortexResult<()> {
         [10, 6]
     );
     assert_eq!(source.probes.load(Ordering::Relaxed), 0);
-    let plan = Arc::new(Plan::Deleted {
-        data: plan,
-        deletes: Arc::new(ResolvedDeleteSource::new(
+    let plan = Arc::new(Plan::deleted(
+        plan,
+        Arc::new(ResolvedDeleteSource::new(
             RowSet::from_indices(vec![6, 9]).unwrap(),
         )),
-    });
+    ));
     let mut splitter = Splitter::builder(plan, 2)
         .with_request(request.clone())
         .start()?;

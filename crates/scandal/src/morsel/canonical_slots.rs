@@ -18,7 +18,6 @@ use vortex_array::ArrayRef;
 use vortex_array::arrays::extension::{Extension, ExtensionArrayExt};
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
-use vortex_mask::Mask;
 
 use crate::kernel::cardinality::AtomicGroupByCardinalityPolicy;
 use crate::morsel::shared::{Shared, SharedArrayExt, SharedArraySlotsExt};
@@ -42,7 +41,6 @@ pub(crate) const MAX_CANONICAL_SLOTS: usize = NUM_SHARDS * MAX_CANONICAL_SLOTS_P
 pub(crate) const DEFAULT_CANONICAL_SLOTS_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 type RawValuesKey = (ShareId, usize);
-type CanonicalSlotKey = (ShareId, usize);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct DictEvalSlotKey {
@@ -93,17 +91,6 @@ impl DictGroupMetaEntry {
 struct DictGroupMetaCache {
     map: FxHashMap<usize, DictGroupMetaEntry>,
     fifo: VecDeque<usize>,
-}
-
-/// Result of a 0-`codes`-I/O short-circuit check on `Plan::Dict` `values`.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum DictShortCircuit {
-    /// All dictionary values evaluate to `false` -> entire morsel is `DefinitelyFalse` (0 `codes` I/O).
-    AllFalse,
-    /// All dictionary values evaluate to `true` and `codes` are non-null -> `DefinitelyTrue` (0 `codes` I/O).
-    AllTrueNonNullCodes,
-    /// Mixed selectivity; must decode `codes`.
-    Mixed,
 }
 
 #[derive(Debug)]
@@ -158,17 +145,11 @@ impl RawSlotCell {
 struct CanonicalShardState {
     raw_map: FxHashMap<RawValuesKey, Arc<RawSlotCell>>,
     raw_fifo: VecDeque<RawValuesKey>,
-    map: FxHashMap<CanonicalSlotKey, Arc<SlotCell>>,
-    fifo: VecDeque<CanonicalSlotKey>,
     eval_map: FxHashMap<DictEvalSlotKey, Arc<SlotCell>>,
     eval_fifo: VecDeque<DictEvalSlotKey>,
 }
 
 enum PendingSlot {
-    Canonical {
-        key: CanonicalSlotKey,
-        cell: Arc<SlotCell>,
-    },
     Raw {
         key: RawValuesKey,
         cell: Arc<RawSlotCell>,
@@ -197,19 +178,6 @@ impl Drop for SlotInitGuard<'_> {
             return;
         };
         match pending {
-            PendingSlot::Canonical { key, cell } => {
-                let removed = {
-                    let mut guard = self.slots.shards()[self.shard_idx].state.write();
-                    if guard.map.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
-                        guard.fifo.retain(|k| *k != key);
-                        guard.map.remove(&key)
-                    } else {
-                        None
-                    }
-                };
-                drop(removed);
-                drop(cell);
-            }
             PendingSlot::Raw { key, cell } => {
                 let removed = {
                     let mut guard = self.slots.shards()[self.shard_idx].state.write();
@@ -344,15 +312,6 @@ impl CanonicalSlots {
         (values.addr() >> 6) & SHARD_MASK
     }
 
-    /// Returns the number of currently cached canonical dictionary entries.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.initialized()
-            .iter()
-            .map(|s| s.state.read().map.len())
-            .sum()
-    }
-
     /// Returns the number of currently cached raw decoded dictionary `values` entries.
     #[must_use]
     pub fn raw_len(&self) -> usize {
@@ -376,140 +335,8 @@ impl CanonicalSlots {
     pub fn is_empty(&self) -> bool {
         self.initialized().iter().all(|s| {
             let guard = s.state.read();
-            guard.raw_map.is_empty() && guard.map.is_empty() && guard.eval_map.is_empty()
+            guard.raw_map.is_empty() && guard.eval_map.is_empty()
         })
-    }
-
-    /// Looks up a previously canonicalized `values` array by `(share_id, values.addr())`.
-    #[must_use]
-    pub fn get(&self, share_id: ShareId, values: &ArrayRef) -> Option<ArrayRef> {
-        let key = (share_id, values.addr());
-        let cell = self
-            .initialized()
-            .get(Self::shard_idx(share_id))?
-            .state
-            .read()
-            .map
-            .get(&key)
-            .filter(|c| c.matches(values))
-            .cloned()?;
-        cell.value.get().cloned()
-    }
-
-    /// Inserts or returns the cached canonical `values` array with singleflight deduplication so
-    /// concurrent worker threads never decompress the same shared dictionary `values` in parallel.
-    pub fn get_or_insert_with<F, E>(
-        &self,
-        share_id: ShareId,
-        values: &ArrayRef,
-        canonicalize: F,
-    ) -> Result<ArrayRef, E>
-    where
-        F: FnOnce(&ArrayRef) -> Result<ArrayRef, E>,
-    {
-        let key = (share_id, values.addr());
-        let shard_idx = Self::shard_idx(share_id);
-        let Some(shard) = self.shards().get(shard_idx) else {
-            return canonicalize(values);
-        };
-        let fast = shard
-            .state
-            .read()
-            .map
-            .get(&key)
-            .filter(|c| c.matches(values))
-            .cloned();
-        let cell = match fast {
-            Some(existing) => existing,
-            None => {
-                let mut evicted: Vec<Arc<SlotCell>> = Vec::new();
-                let inserted = {
-                    let mut guard = shard.state.write();
-                    if self.is_closed() {
-                        drop(guard);
-                        return canonicalize(values);
-                    }
-                    if let Some(existing) = guard.map.get(&key).filter(|c| c.matches(values)) {
-                        Arc::clone(existing)
-                    } else {
-                        while guard.map.len() >= MAX_CANONICAL_SLOTS_PER_SHARD {
-                            let Some(old_key) = guard.fifo.pop_front() else {
-                                break;
-                            };
-                            if let Some(removed) = guard.map.remove(&old_key) {
-                                self.sub_retained(removed.nbytes.swap(0, Ordering::AcqRel));
-                                evicted.push(removed);
-                            }
-                        }
-                        let fresh = Arc::new(SlotCell {
-                            source: values.clone(),
-                            value: OnceLock::new(),
-                            nbytes: AtomicUsize::new(0),
-                            init: Mutex::new(()),
-                        });
-                        if let Some(replaced) = guard.map.insert(key, Arc::clone(&fresh)) {
-                            self.sub_retained(replaced.nbytes.swap(0, Ordering::AcqRel));
-                            evicted.push(replaced);
-                        } else {
-                            guard.fifo.push_back(key);
-                        }
-                        fresh
-                    }
-                };
-                // Drop evicted cells outside the write lock (and strictly AFTER their keys have
-                // been removed from `guard.map`, so subsequent heap reuse of `source.addr()` can
-                // never hit a stale map entry).
-                drop(evicted);
-                inserted
-            }
-        };
-        if let Some(existing) = cell.value.get() {
-            return Ok(existing.clone());
-        }
-        let mut cleanup = SlotInitGuard {
-            slots: self,
-            shard_idx,
-            pending: None,
-        };
-        let _guard = cell.init.lock();
-        if let Some(existing) = cell.value.get() {
-            return Ok(existing.clone());
-        }
-        cleanup.pending = Some(PendingSlot::Canonical {
-            key,
-            cell: Arc::clone(&cell),
-        });
-        let canonical = canonicalize(values)?;
-        let _ = cell.value.set(canonical.clone());
-        let entry_bytes = retained_array_bytes(&canonical);
-        cleanup.disarm();
-        if entry_bytes > self.budget_bytes {
-            let removed = {
-                let mut guard = shard.state.write();
-                if guard.map.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
-                    guard.fifo.retain(|k| *k != key);
-                    guard.map.remove(&key)
-                } else {
-                    None
-                }
-            };
-            drop(removed);
-        } else {
-            let accounted = {
-                let guard = shard.state.read();
-                if guard.map.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
-                    cell.nbytes.store(entry_bytes, Ordering::Release);
-                    self.add_retained(entry_bytes);
-                    true
-                } else {
-                    false
-                }
-            };
-            if accounted && self.retained_bytes.load(Ordering::Acquire) > self.budget_bytes {
-                self.evict_overflow(shard_idx);
-            }
-        }
-        Ok(canonical)
     }
 
     fn evict_overflow(&self, start_shard: usize) {
@@ -541,16 +368,6 @@ impl CanonicalSlots {
                     if let Some(old_key) = guard.eval_fifo.pop_front() {
                         progressed = true;
                         if let Some(removed) = guard.eval_map.remove(&old_key) {
-                            self.sub_retained(removed.nbytes.swap(0, Ordering::AcqRel));
-                            evicted_cells.push(removed);
-                        }
-                        if self.retained_bytes.load(Ordering::Acquire) <= self.budget_bytes {
-                            break;
-                        }
-                    }
-                    if let Some(old_key) = guard.fifo.pop_front() {
-                        progressed = true;
-                        if let Some(removed) = guard.map.remove(&old_key) {
                             self.sub_retained(removed.nbytes.swap(0, Ordering::AcqRel));
                             evicted_cells.push(removed);
                         }
@@ -906,25 +723,6 @@ impl CanonicalSlots {
         Ok(evaluated)
     }
 
-    /// Returns `true` if `live_rows_len * 16 < dict_len` (sparse-take escape hatch:
-    /// gather `values.take(codes[live_rows])` instead of canonicalizing all `D` values).
-    #[must_use]
-    pub fn should_sparse_take(live_rows_len: usize, dict_len: usize) -> bool {
-        live_rows_len.saturating_mul(16) < dict_len
-    }
-
-    /// Evaluates the 0-`codes`-I/O short-circuit from a `D`-bit mask over `values`.
-    #[must_use]
-    pub fn check_short_circuit(values_mask: &Mask, codes_non_null: bool) -> DictShortCircuit {
-        if values_mask.all_false() {
-            DictShortCircuit::AllFalse
-        } else if values_mask.all_true() && codes_non_null {
-            DictShortCircuit::AllTrueNonNullCodes
-        } else {
-            DictShortCircuit::Mixed
-        }
-    }
-
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
@@ -1126,9 +924,6 @@ impl CanonicalSlots {
                 for cell in guard.raw_map.values() {
                     freed = freed.saturating_add(cell.nbytes.swap(0, Ordering::AcqRel));
                 }
-                for cell in guard.map.values() {
-                    freed = freed.saturating_add(cell.nbytes.swap(0, Ordering::AcqRel));
-                }
                 for cell in guard.eval_map.values() {
                     freed = freed.saturating_add(cell.nbytes.swap(0, Ordering::AcqRel));
                 }
@@ -1153,50 +948,17 @@ mod tests {
 
     use crate::plan::{Plan, ShareId};
 
-    use super::{CanonicalSlots, MAX_CANONICAL_SLOTS};
-
-    #[test]
-    fn colliding_share_id_ephemeral_dicts_never_aba_and_bound_cache_size() -> VortexResult<()> {
-        let slots = CanonicalSlots::new();
-        let colliding_id = ShareId(1);
-
-        for iter in 0..1_024_usize {
-            let expected_len = if iter % 2 == 0 { 133 } else { 257 };
-            let values = VarBinViewArray::from_iter_str(
-                (0..expected_len).map(|i| format!("ephemeral_dict_{iter}_{i:016}")),
-            )
-            .into_array();
-
-            let canon =
-                slots.get_or_insert_with(colliding_id, &values, |v| VortexResult::Ok(v.clone()))?;
-            assert_eq!(
-                canon.len(),
-                expected_len,
-                "ABA stale canonical hit at iter={iter}: got len={}, expected={expected_len}",
-                canon.len()
-            );
-            assert!(
-                slots.len() <= MAX_CANONICAL_SLOTS,
-                "CanonicalSlots exceeded cap {}: got {}",
-                MAX_CANONICAL_SLOTS,
-                slots.len()
-            );
-            drop(canon);
-            drop(values);
-        }
-        Ok(())
-    }
+    use super::CanonicalSlots;
 
     #[test]
     fn retirement_before_first_dictionary_does_not_reopen_the_table() -> VortexResult<()> {
         let slots = CanonicalSlots::new();
         slots.close();
         let values = VarBinViewArray::from_iter_str(["a", "b"]).into_array();
-        let _ = slots.get_or_insert_with(ShareId(1), &values, |v| {
-            Ok::<_, vortex_error::VortexError>(v.clone())
-        })?;
+        let dummy_plan = Arc::new(Plan::Empty { dtype: DType::Null });
+        let _ = slots
+            .get_or_decode_values(ShareId(1), &dummy_plan, || VortexResult::Ok(values.clone()))?;
         assert!(slots.is_empty());
-        assert!(slots.get(ShareId(1), &values).is_none());
         Ok(())
     }
 
@@ -1208,12 +970,7 @@ mod tests {
         let dummy_plan = Arc::new(Plan::Empty { dtype: DType::Null });
         let expr = eq(root(), lit("beta")).bind(values.dtype())?;
 
-        // 1. Err during compute must remove the uninitialized cell from all 3 maps.
-        assert!(
-            slots
-                .get_or_insert_with(share_id, &values, |_| Err(vortex_err!("canon failed")))
-                .is_err()
-        );
+        // 1. Err during compute must remove the uninitialized cell from both maps.
         assert!(
             slots
                 .get_or_decode_values(share_id, &dummy_plan, || Err(vortex_err!("decode failed")))
@@ -1225,18 +982,10 @@ mod tests {
                 .is_err()
         );
         assert!(slots.is_empty());
-        assert_eq!(slots.len(), 0);
         assert_eq!(slots.raw_len(), 0);
         assert_eq!(slots.eval_len(), 0);
 
         // 2. Panic unwind during compute must also remove uninitialized cells cleanly without deadlocking.
-        assert!(
-            catch_unwind(AssertUnwindSafe(|| {
-                let _: VortexResult<_> =
-                    slots.get_or_insert_with(share_id, &values, |_| panic!("boom canon"));
-            }))
-            .is_err()
-        );
         assert!(
             catch_unwind(AssertUnwindSafe(|| {
                 let _: VortexResult<_> =
@@ -1253,19 +1002,16 @@ mod tests {
         );
         assert!(slots.is_empty());
 
-        // 3. Subsequent retry with the exact same keys succeeds, and `clear()` purges all 3 tables.
-        let _ = slots.get_or_insert_with(share_id, &values, |v| VortexResult::Ok(v.clone()))?;
+        // 3. Subsequent retry with the exact same keys succeeds, and `clear()` purges both tables.
         let _ = slots
             .get_or_decode_values(share_id, &dummy_plan, || VortexResult::Ok(values.clone()))?;
         let _ = slots.eval_or_insert_with(&values, &expr, |v| VortexResult::Ok(v.clone()))?;
         assert!(!slots.is_empty());
-        assert_eq!(slots.len(), 1);
         assert_eq!(slots.raw_len(), 1);
         assert_eq!(slots.eval_len(), 1);
 
         slots.clear();
         assert!(slots.is_empty());
-        assert_eq!(slots.len(), 0);
         assert_eq!(slots.raw_len(), 0);
         assert_eq!(slots.eval_len(), 0);
         assert_eq!(slots.retained_bytes(), 0);
@@ -1352,8 +1098,6 @@ mod tests {
                     )
                     .into_array();
                     let plan = Arc::new(Plan::Empty { dtype: DType::Null });
-                    let _ = slots
-                        .get_or_insert_with(share_id, &values, |v| VortexResult::Ok(v.clone()));
                     let _ = slots
                         .get_or_decode_values(share_id, &plan, || VortexResult::Ok(values.clone()));
                     let bytes = slots.retained_bytes();

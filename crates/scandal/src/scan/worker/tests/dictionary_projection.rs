@@ -127,7 +127,6 @@ fn dict_projection_pushdown_skips_values_canonicalization_and_caches_eval_across
             }
             ScanWorkerProgress::Batch(b) => {
                 if got_lens.is_empty() {
-                    assert_eq!(worker.registration.bindings.dictionaries.values.len(), 0);
                     assert_eq!(
                         worker.registration.bindings.dictionaries.values.eval_len(),
                         1

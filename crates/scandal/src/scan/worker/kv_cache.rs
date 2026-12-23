@@ -165,10 +165,8 @@ impl ScanWorker {
         };
         // A whole unordered result can be cached before metadata establishes
         // its extent. Ordered delivery needs the original interval to retire.
-        let can_deliver = match delivery_row_range {
-            Some(range) => !self.registration.bindings.crosses_segment(range),
-            None => self.registration.output.order_buffer().is_none(),
-        };
+        let can_deliver =
+            delivery_row_range.is_some() || self.registration.output.order_buffer().is_none();
         (can_deliver && kv.should_lookup(&ctx)).then(|| kv.clone())
     }
 
@@ -248,10 +246,6 @@ impl ScanWorker {
             && morsel.delivery_row_range() == (0..plan_rows)
             && morsel.live_rows.len() == plan_rows;
         if !self.cacheable_result(Some(morsel.live_rows.len()), whole_input)
-            || self
-                .registration
-                .bindings
-                .crosses_segment(&execution.morsel.delivery_row_range())
             || morsel.subtree_context.request_restricted
             || execution.morsel.has_opaque_deletes
         {
@@ -362,9 +356,12 @@ impl ScanWorker {
             Plan::Struct { fields, .. } => fields.cache_identity(),
             Plan::Leaf(leaf) => leaf.cache_identity(),
             Plan::Lazy(lazy) => lazy.cache_identity(),
-            Plan::Zoned { data, .. } | Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
-                Self::raw_plan_identity_without_deletes(data)
-            }
+            Plan::Zoned { data, .. }
+            | Plan::Indexed { data, .. }
+            | Plan::Visibility {
+                data,
+                visibility: crate::plan::RowVisibility::Deferred(_),
+            } => Self::raw_plan_identity_without_deletes(data),
             _ => None,
         }?;
         id.delete_digest = None;

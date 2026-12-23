@@ -12,7 +12,7 @@ use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::stats::Stat;
 use vortex_array::{ArrayRef, ExecutionCtx, VortexSessionExecute};
-use vortex_error::{VortexResult, vortex_err};
+use vortex_error::VortexResult;
 use vortex_file::SegmentSpec;
 use vortex_layout::LayoutRef;
 use vortex_layout::layouts::flat::Flat;
@@ -345,23 +345,6 @@ impl ZoneSource for VortexZoneSource {
             .transpose()
     }
 
-    fn bind_zone_stat<'a>(
-        &'a self,
-        input: &'a BoundExpression,
-        agg: &'a AggregateFnRef,
-        stat_dtype: &'a DType,
-        io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
-        Box::pin(async move {
-            let request = ZoneStatRequest {
-                input,
-                agg,
-                stat_dtype,
-            };
-            Ok(self.bind_zone_stats(&[request], io).await?.pop().flatten())
-        })
-    }
-
     fn bind_zone_stats<'a>(
         &'a self,
         requests: &'a [ZoneStatRequest<'a>],
@@ -457,21 +440,6 @@ impl ZoneSource for VortexZoneSource {
             let input = staged.resolve().await?;
             io.compute(move |_| source.aggregate_columns(input, &requests, &live))
                 .await
-        })
-    }
-
-    fn eval_aggregate<'a>(
-        &'a self,
-        req: &'a AggRequest,
-        live: &'a ZoneSelection,
-        io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
-        let batch = self.eval_aggregates(std::slice::from_ref(req), live, io);
-        Box::pin(async move {
-            batch
-                .await?
-                .pop()
-                .ok_or_else(|| vortex_err!("missing zone aggregate column"))
         })
     }
 }

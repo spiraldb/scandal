@@ -39,18 +39,19 @@ impl ZoneSource for Metadata {
         }
     }
 
-    fn eval_aggregate<'a>(
+    fn eval_aggregates<'a>(
         &'a self,
-        _: &'a AggRequest,
+        reqs: &'a [AggRequest],
         zones: &'a ZoneSelection,
         io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
+    ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
         Box::pin(async move {
             io.bind_object(&self.0)?;
-            Ok(zones
+            let col: Vec<_> = zones
                 .ordinals()
                 .map(|i| Some(Scalar::from([10_i64, 20_i64][i])))
-                .collect())
+                .collect();
+            Ok(vec![col; reqs.len()])
         })
     }
 }
@@ -80,16 +81,16 @@ fn keyed_plan(metadata: Arc<Metadata>) -> Arc<Plan> {
             values: vec![10, 20],
         }))),
     };
-    Arc::new(Plan::Deleted {
-        data: Arc::new(Plan::zoned(
+    Arc::new(Plan::deleted(
+        Arc::new(Plan::zoned(
             Arc::new(Plan::Struct {
                 fields: Arc::new(fields),
                 row_count: 2,
             }),
             metadata.clone(),
         )),
-        deletes: metadata,
-    })
+        metadata,
+    ))
 }
 
 #[test]

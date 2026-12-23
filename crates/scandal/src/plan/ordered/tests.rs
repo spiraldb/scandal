@@ -93,20 +93,20 @@ fn nested_masks_skip_deleted_pages_and_pin_original_leaf_ordinals() -> VortexRes
     let opens = Arc::new(AtomicUsize::new(0));
     let left = leaf(1, 2);
     let right = leaf(2, 4);
-    let page = Arc::new(Plan::Deleted {
-        data: Plan::from_partitions(DTYPE.clone(), vec![leaf(0, 2), Arc::clone(&left)]),
-        deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_range(0..3))),
-    });
-    let plan = Arc::new(Plan::Deleted {
-        data: Plan::from_partition_source(Arc::new(Pages {
+    let page = Arc::new(Plan::deleted(
+        Plan::from_partitions(DTYPE.clone(), vec![leaf(0, 2), Arc::clone(&left)]),
+        Arc::new(ResolvedDeleteSource::new(RowSet::from_range(0..3))),
+    ));
+    let plan = Arc::new(Plan::deleted(
+        Plan::from_partition_source(Arc::new(Pages {
             opens: Arc::clone(&opens),
             allowed: vec![(3, page), (900_000_000, Arc::clone(&right))],
         })),
-        deletes: Arc::new(ResolvedKeepDeleteSource::new(
+        Arc::new(ResolvedKeepDeleteSource::new(
             RowSet::from_indices(vec![1, 14, 15, 3_600_000_000, 3_600_000_002, 3_600_000_003])
                 .unwrap(),
         )),
-    });
+    ));
 
     let window = OrderedWindow::bind(&plan, 5..3_600_000_003, 2)?;
     assert_eq!(window.through, 3_600_000_003);

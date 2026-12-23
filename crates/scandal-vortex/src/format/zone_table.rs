@@ -2,6 +2,7 @@
 //! zone, kept canonical so per-zone questions are answered a whole column at a time.
 
 use scandal::compile::ZoneStats;
+use scandal::compile::evidence::{LazyProofColumns, ProofStat};
 #[cfg(any(feature = "probe", feature = "merge"))]
 use scandal::plan::MetadataRequest;
 use std::sync::{Arc, OnceLock};
@@ -52,7 +53,7 @@ pub(crate) struct VortexZoneTable {
     rows: Buffer<u64>,
     /// Sanitized proof arrays are shared by every aligned view. The
     /// original counts remain available for exact aggregate answers.
-    proofs: [OnceLock<Option<ArrayRef>>; 4],
+    proofs: LazyProofColumns,
     aggregates: Arc<[AggregateFnRef]>,
     /// The column's type in the file.
     dtype: DType,
@@ -128,7 +129,7 @@ impl VortexZoneTable {
         Self {
             raw: stats.clone(),
             rows,
-            proofs: Default::default(),
+            proofs: LazyProofColumns::new(),
             aggregates,
             dtype,
             min: OnceLock::new(),
@@ -342,19 +343,8 @@ impl VortexZoneTable {
                 )
     }
 
-    fn proof_index(agg: &AggregateFnRef) -> Option<usize> {
-        // A skip-NaN extremum cannot prove a NaN-including aggregate.
-        match Stat::from_aggregate_fn(agg)? {
-            Stat::Min => Some(0),
-            Stat::Max => Some(1),
-            Stat::NullCount => Some(2),
-            Stat::NaNCount => Some(3),
-            _ => None,
-        }
-    }
-
     pub(crate) fn cached_proof(&self, agg: &AggregateFnRef) -> Option<&ArrayRef> {
-        self.proofs[Self::proof_index(agg)?].get()?.as_ref()
+        self.proofs.get_cached_for_agg(agg)
     }
 
     /// Pruning uses directional bounds. Exact aggregate states stay in the
@@ -364,27 +354,23 @@ impl VortexZoneTable {
         agg: &AggregateFnRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        let Some(index) = Self::proof_index(agg) else {
-            return Ok(None);
-        };
-        let slot = &self.proofs[index];
-        if let Some(hit) = slot.get() {
-            return Ok(hit.clone());
-        }
-        let column = match index {
-            0 | 1 => self.bound(index == 1, ctx)?,
-            2 => Some(self.counts(self.null_counts(ctx)?, |_| true)),
-            _ => Some(self.counts(self.nan_counts(ctx)?, |_| true)),
-        }
-        .map(|col| {
-            if col.dtype().is_nullable() {
-                Ok(col)
-            } else {
-                col.cast(col.dtype().as_nullable())
-            }
+        self.proofs.get_or_try_init_for_agg(agg, |stat| {
+            let column = match stat {
+                ProofStat::Min => self.bound(false, ctx)?,
+                ProofStat::Max => self.bound(true, ctx)?,
+                ProofStat::NullCount => Some(self.counts(self.null_counts(ctx)?, |_| true)),
+                ProofStat::NaNCount => Some(self.counts(self.nan_counts(ctx)?, |_| true)),
+            };
+            column
+                .map(|col| {
+                    if col.dtype().is_nullable() {
+                        Ok(col)
+                    } else {
+                        col.cast(col.dtype().as_nullable())
+                    }
+                })
+                .transpose()
         })
-        .transpose()?;
-        Ok(slot.get_or_init(|| column).clone())
     }
 
     /// Columnar ranking-bound array for `upper` (`false` = `Min`, `true` = `Max`), cached in
@@ -394,22 +380,17 @@ impl VortexZoneTable {
         upper: bool,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        let index = usize::from(upper);
-        let slot = &self.proofs[index];
-        if let Some(hit) = slot.get() {
-            return Ok(hit.clone());
-        }
-        let column = self
-            .bound(upper, ctx)?
-            .map(|col| {
-                if col.dtype().is_nullable() {
-                    Ok(col)
-                } else {
-                    col.cast(col.dtype().as_nullable())
-                }
-            })
-            .transpose()?;
-        Ok(slot.get_or_init(|| column).clone())
+        self.proofs.get_or_try_init(ProofStat::bound(upper), || {
+            self.bound(upper, ctx)?
+                .map(|col| {
+                    if col.dtype().is_nullable() {
+                        Ok(col)
+                    } else {
+                        col.cast(col.dtype().as_nullable())
+                    }
+                })
+                .transpose()
+        })
     }
 
     /// Returns `true` when at least half of `zones` have a known bound strictly worse than the

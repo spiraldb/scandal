@@ -38,20 +38,28 @@ impl ZoneSource for PerColumnStructZoneSource {
         self.bounds.clone()
     }
 
-    fn eval_aggregate<'a>(
+    fn eval_aggregates<'a>(
         &'a self,
-        req: &'a AggRequest,
+        reqs: &'a [AggRequest],
         mask: &'a ZoneSelection,
         io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
-        let Some(col_id) = req.top_field_ordinal() else {
-            return Box::pin(async move { Ok(vec![None; mask.selected_count()]) });
-        };
-        let Some((col_dtype, ev)) = self.cols.get(&col_id) else {
-            return Box::pin(async move { Ok(vec![None; mask.selected_count()]) });
-        };
-        let root_req = AggRequest::root(col_dtype.clone(), req.func().clone());
-        Box::pin(async move { bound_values(ev, &root_req, mask, io).await })
+    ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(reqs.len());
+            for req in reqs {
+                let Some(col_id) = req.top_field_ordinal() else {
+                    out.push(vec![None; mask.selected_count()]);
+                    continue;
+                };
+                let Some((col_dtype, ev)) = self.cols.get(&col_id) else {
+                    out.push(vec![None; mask.selected_count()]);
+                    continue;
+                };
+                let root_req = AggRequest::root(col_dtype.clone(), req.func().clone());
+                out.push(bound_values(ev, &root_req, mask, io).await?);
+            }
+            Ok(out)
+        })
     }
 }
 

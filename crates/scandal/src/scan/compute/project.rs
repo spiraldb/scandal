@@ -258,15 +258,6 @@ pub(super) fn decode_morsel(
                 };
                 execute_projected_array(applied, exec_ctx)?
             };
-            if snapshot
-                .bindings
-                .crosses_segment(&execution.morsel.delivery_row_range())
-            {
-                return Ok(DecodedOutput::AcrossSegments(
-                    snapshot.bindings.in_delivery_order(arr)?,
-                    Box::new(live_rows),
-                ));
-            }
             snapshot.bindings.project_output(arr, execution)
         }
         Emit::Aggregate {

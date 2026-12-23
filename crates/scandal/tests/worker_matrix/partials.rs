@@ -235,7 +235,14 @@ impl LazyNode for WindowedFile {
         &ID
     }
 
-    fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
+    fn metadata_query(
+        &self,
+        req: &scandal::plan::MetadataRequest,
+        _max_summaries: Option<usize>,
+    ) -> Option<Scalar> {
+        let scandal::plan::MetadataRequest::Exact(request) = req else {
+            return None;
+        };
         if self.sum.is_some() && request.is_row_count() {
             Some(Scalar::from(self.row_domain().estimated_rows()))
         } else if request.func().is::<SumV2>() {

@@ -90,7 +90,7 @@ impl fmt::Debug for RuntimeIoRouter {
             .field("registered_objects", &self.routes.read().active.len())
             .field("has_block_cache", &self.block_cache.is_some())
             .field("has_kv_cache", &self.kv_cache.is_some())
-            .field("is_synchronous", &self.is_synchronous())
+            .field("is_synchronous", &self.mode().is_synchronous())
             .finish()
     }
 }
@@ -387,14 +387,15 @@ impl HostIoDriver for RuntimeIoRouter {
         self.scheduler.as_ref()
     }
 
-    fn is_synchronous(&self) -> bool {
-        self.async_route_count.load(Ordering::Acquire) == 0
-    }
-
-    fn supports_inline_reads(&self) -> bool {
-        // Pure remote storage without an L1 has nothing to try inline.
+    fn mode(&self) -> scandal::host::IoDriverMode {
         let remote = self.async_route_count.load(Ordering::Acquire);
-        remote == 0 || self.block_cache.is_some() || self.routes.read().active.len() > remote
+        if remote == 0 {
+            scandal::host::IoDriverMode::Sync
+        } else if self.block_cache.is_some() || self.routes.read().active.len() > remote {
+            scandal::host::IoDriverMode::Mixed
+        } else {
+            scandal::host::IoDriverMode::Async
+        }
     }
 
     fn unregister_object(&self, id: ObjectId) {

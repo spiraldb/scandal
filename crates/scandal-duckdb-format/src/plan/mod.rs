@@ -281,10 +281,10 @@ impl DuckDbPlanBuilder {
         let zoned_plan = Arc::new(Plan::zoned(fields, Arc::new(evidence)));
 
         if let Some(ref deleted) = rg.deleted_rows {
-            Arc::new(Plan::Deleted {
-                data: zoned_plan,
-                deletes: Arc::new(DuckDbDeleteSource::new(deleted.clone())),
-            })
+            Arc::new(Plan::deleted(
+                zoned_plan,
+                Arc::new(DuckDbDeleteSource::new(deleted.clone())),
+            ))
         } else {
             zoned_plan
         }

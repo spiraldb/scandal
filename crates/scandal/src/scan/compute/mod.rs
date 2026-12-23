@@ -262,7 +262,6 @@ pub(crate) struct ComputeBindings {
     pub(crate) reverse_rows: bool,
     pub(crate) output_max_rows: Option<usize>,
     pub(crate) split_chunked_output: bool,
-    pub(crate) delivery_row_ends: Option<Arc<[u64]>>,
     pub(crate) session: VortexSession,
 }
 
@@ -282,19 +281,6 @@ impl ComputeBindings {
         } else {
             Ok((run()?, None))
         }
-    }
-
-    /// Cached output and dense arrays no longer have physical positions.
-    /// Retain the selection only for projections spanning a delivery boundary.
-    pub(crate) fn crosses_segment(&self, range: &Range<u64>) -> bool {
-        self.delivery_row_ends
-            .as_ref()
-            .is_some_and(|delivery_row_ends| {
-                let next = delivery_row_ends.partition_point(|&end| end <= range.start);
-                delivery_row_ends
-                    .get(next)
-                    .is_some_and(|&end| end < range.end)
-            })
     }
 }
 
@@ -558,7 +544,6 @@ pub(super) enum MorselOperation {
 pub(super) enum DecodedOutput {
     Empty,
     Project(OutputBatch, Option<ArrayRef>),
-    AcrossSegments(ArrayRef, Box<RowSet>),
     Aggregate(AggregateResult),
 }
 

@@ -472,7 +472,7 @@ async fn fetch_targets(
     }
     let batch = scope.submit_batch(session, builder, FetchPriority::Normal);
 
-    if driver.is_synchronous() {
+    if driver.mode().is_synchronous() {
         loop {
             match batch.poll() {
                 ReadBatchStep::Ready(Ok(bufs)) => return Ok(bufs),

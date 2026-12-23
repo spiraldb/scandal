@@ -82,10 +82,7 @@ impl DeleteSource for DeleteAll {
 #[test]
 fn unresolved_delete_cannot_supersede_an_older_key() -> VortexResult<()> {
     let older = ConstantLeaf::new(Scalar::from(7_i64), 1).into_plan();
-    let newer = Arc::new(Plan::Deleted {
-        data: Arc::clone(&older),
-        deletes: Arc::new(DeleteAll),
-    });
+    let newer = Arc::new(Plan::deleted(Arc::clone(&older), Arc::new(DeleteAll)));
     let merge = Merge::<i64>::open_runs(
         vec![(older, None), (newer, None)],
         FieldOrdinal(0),
@@ -199,15 +196,13 @@ impl PartitionRowIndex for PrunedRun {
 
 #[test]
 fn sparse_merge_preserves_physical_deletes_across_pruned_partitions() -> VortexResult<()> {
-    let run = Arc::new(Plan::Deleted {
-        data: Arc::new(Plan::Selected {
-            data: Plan::from_partition_source(Arc::new(PrunedRun)),
-            restriction: crate::RowRestriction::Include(
-                RowSet::from_indices(vec![0, 1, 3, 5]).unwrap(),
-            ),
-        }),
-        deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_range(0..1))),
-    });
+    let run = Arc::new(Plan::deleted(
+        Arc::new(Plan::selected(
+            Plan::from_partition_source(Arc::new(PrunedRun)),
+            crate::RowRestriction::Include(RowSet::from_indices(vec![0, 1, 3, 5]).unwrap()),
+        )),
+        Arc::new(ResolvedDeleteSource::new(RowSet::from_range(0..1))),
+    ));
     let other = ConstantLeaf::new(Scalar::from(3_i64), 1).into_plan();
     let mut merge = Merge::<i64>::open_runs(
         vec![(run, None), (other, None)],

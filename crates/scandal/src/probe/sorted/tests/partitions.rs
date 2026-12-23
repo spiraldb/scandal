@@ -100,13 +100,10 @@ fn pruned_partitions_preserve_physical_deletes_and_zone_bounds() -> VortexResult
     ];
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
     for deletes in masks {
-        let plan = Arc::new(Plan::Selected {
-            data: Arc::new(Plan::Deleted {
-                data: Arc::clone(&data),
-                deletes,
-            }),
-            restriction: crate::RowRestriction::Exclude(RowSet::from_range(8..9)),
-        });
+        let plan = Arc::new(Plan::selected(
+            Arc::new(Plan::deleted(Arc::clone(&data), deletes)),
+            crate::RowRestriction::Exclude(RowSet::from_range(8..9)),
+        ));
         for (mode, expected) in [(MatchMode::Include, vec![3]), (MatchMode::Exclude, vec![9])] {
             let spans = [2_u32, 6, 8]
                 .into_iter()
@@ -155,10 +152,7 @@ impl DeleteSource for Unresolved {
 
 #[test]
 fn invalid_partition_fails_before_emitting_any_run() -> VortexResult<()> {
-    let unresolved = Arc::new(Plan::Deleted {
-        data: leaf(&[2, 3]),
-        deletes: Arc::new(Unresolved),
-    });
+    let unresolved = Arc::new(Plan::deleted(leaf(&[2, 3]), Arc::new(Unresolved)));
     for invalid in [None, Some(leaf(&[2])), Some(unresolved)] {
         let plan = Pairs(vec![Some(leaf(&[0, 1])), invalid]).into_plan();
         for mode in [MatchMode::Include, MatchMode::Exclude] {

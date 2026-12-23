@@ -191,29 +191,25 @@ impl ScanWorker {
         &mut self,
         buffer: &OrderBuffer<OrderedBatch>,
     ) -> VortexResult<OrderedStep<ArrayRef>> {
-        // Both segmented drain and slicing can unwind after advancing
-        // the shared prefix. They own delivery throughout the operation.
+        // Slicing can unwind after advancing the shared prefix. It owns delivery
+        // throughout the operation.
         self.obligation = Obligation::Delivery;
-        let step = if let Some(segments) = self.registration.output.segments() {
-            segments.pop_next(buffer)
-        } else {
-            match buffer.pop_with(OrderedBatch::claim) {
+        let step = match buffer.pop_with(OrderedBatch::claim) {
+            OrderedStep::Batch {
+                delivery_row_range: range,
+                emitted_rows,
+                row_limit_take,
+                payload,
+            } => Self::delivery_slice(payload, row_limit_take as usize).map(|payload| {
                 OrderedStep::Batch {
                     delivery_row_range: range,
                     emitted_rows,
                     row_limit_take,
                     payload,
-                } => Self::delivery_slice(payload, row_limit_take as usize).map(|payload| {
-                    OrderedStep::Batch {
-                        delivery_row_range: range,
-                        emitted_rows,
-                        row_limit_take,
-                        payload,
-                    }
-                }),
-                OrderedStep::Blocked(waiter) => Ok(OrderedStep::Blocked(waiter)),
-                OrderedStep::Done => Ok(OrderedStep::Done),
-            }
+                }
+            }),
+            OrderedStep::Blocked(waiter) => Ok(OrderedStep::Blocked(waiter)),
+            OrderedStep::Done => Ok(OrderedStep::Done),
         };
         if !matches!(step, Ok(OrderedStep::Batch { .. })) {
             self.obligation = Obligation::Input;
@@ -227,9 +223,6 @@ impl ScanWorker {
         let array = match payload {
             OrderedBatch::Page { batch, .. } => return batch.into_view(take),
             OrderedBatch::Whole(array) => array,
-            OrderedBatch::Selected(..) => {
-                return Err(vortex_error::vortex_err!("missing segmented consumer"));
-            }
         };
         if take < array.len() {
             array.slice(0..take)

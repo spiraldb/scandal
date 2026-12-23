@@ -35,7 +35,15 @@ impl LazyNode for File {
         const { &INT }
     }
 
-    fn exact_summary_with_budget(&self, request: &AggRequest, _: usize) -> Option<Scalar> {
+    fn metadata_query(
+        &self,
+        request: &MetadataRequest,
+        max_summaries: Option<usize>,
+    ) -> Option<Scalar> {
+        let MetadataRequest::Exact(request) = request else {
+            panic!("an ordering hint is not an exact extremum")
+        };
+        max_summaries?;
         assert_eq!(request.input_dtype(), INT);
         let n = if request.func().is::<Min>() {
             -5
@@ -45,10 +53,6 @@ impl LazyNode for File {
             return None;
         };
         Some(Scalar::from(n))
-    }
-
-    fn ranking_hint(&self, _: &MetadataRequest, _: usize) -> Option<Scalar> {
-        panic!("an ordering hint is not an exact extremum")
     }
 
     fn expand<'a>(

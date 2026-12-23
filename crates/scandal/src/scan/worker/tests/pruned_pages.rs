@@ -427,14 +427,14 @@ impl LeafNode for PagedElements {
     ) -> VortexResult<ArrayRef> {
         if let Some(old) = self.previous.lock().replace(rows.clone()) {
             assert!(
-                cx.col_cache().get_shared(9, &old).is_none(),
+                cx.col_cache().get(crate::plan::SlotId(9), &old).is_none(),
                 "completed page still cached"
             );
         }
         let elements =
             PrimitiveArray::from_iter(rows.to_runs_vec().into_iter().flatten()).into_array();
         cx.col_cache_mut()
-            .insert_shared(9, rows.clone(), elements.clone());
+            .insert(crate::plan::SlotId(9), rows.clone(), elements.clone());
         Ok(elements)
     }
 }

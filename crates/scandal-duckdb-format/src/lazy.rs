@@ -9,7 +9,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_ensure};
 
 use scandal::io::ObjectId;
-use scandal::plan::{AggRequest, ExpansionScope, IoContext, LazyNode, Plan};
+use scandal::plan::{ExpansionScope, IoContext, LazyNode, Plan};
 
 use crate::catalog::DuckDbTableMeta;
 use crate::deser::MetadataBlockStore;
@@ -255,9 +255,19 @@ impl LazyNode for DuckDbLazyTable {
         &self.dtype
     }
 
-    fn exact_summary(&self, req: &AggRequest) -> Option<Scalar> {
-        if self.has_no_deletes && req.is_row_count() {
-            return req.try_satisfy_from_zone_stats(None, self.row_count, None);
+    fn metadata_query(
+        &self,
+        req: &scandal::plan::MetadataRequest,
+        max_summaries: Option<usize>,
+    ) -> Option<Scalar> {
+        if max_summaries == Some(0) {
+            return None;
+        }
+        let scandal::plan::MetadataRequest::Exact(agg) = req else {
+            return None;
+        };
+        if self.has_no_deletes && agg.is_row_count() {
+            return agg.try_satisfy_from_zone_stats(None, self.row_count, None);
         }
         None
     }

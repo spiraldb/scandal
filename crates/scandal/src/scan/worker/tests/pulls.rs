@@ -7,7 +7,6 @@ use crate::scan::{ScanWorkerProgress, WorkerExecutor};
 use crate::sync::WaitQueue;
 use crate::{HostMemoryAccountant, SegmentBudget};
 use std::task::{Wake, Waker};
-use vortex_mask::Mask;
 #[derive(Debug, Default)]
 struct Ceiling(AtomicUsize, usize);
 impl HostMemoryAccountant for Ceiling {
@@ -237,25 +236,44 @@ impl ZoneSource for ColdZone {
             row_count: 4,
         }
     }
-    fn eval_proof_cached<'a>(
+    fn bind_zone_stats<'a>(
         &'a self,
-        _: &'a BoundExpression,
-        _: &'a ZoneBounds,
+        requests: &'a [crate::plan::ZoneStatRequest<'a>],
         io: &'a mut IoContext<'_>,
-        _: &'a mut ExecutionCtx,
-    ) -> Option<BoxFuture<'a, VortexResult<Option<Mask>>>> {
-        Some(Box::pin(async move {
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
+        Box::pin(async move {
             self.1.fetch_add(1, Ordering::SeqCst);
             let bytes = io
                 .submit_fetch([self.0], FetchPriority::Pioneer)
                 .wait()
                 .await?;
-            Ok(Some(if bytes[0].as_host().as_slice()[0] != 0 {
-                Mask::new_true(1)
+            let max_val = if bytes[0].as_host().as_slice()[0] != 0 {
+                1_i32
             } else {
-                Mask::new_false(1)
-            }))
-        }))
+                10_i32
+            };
+            let st = ZoneStats {
+                min: Some(Scalar::from(0_i32)),
+                max: Some(Scalar::from(max_val)),
+                null_count: Some(0),
+                nan_count: Some(0),
+                is_exact: true,
+            };
+            let bounds = self.zone_bounds();
+            let col_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
+            requests
+                .iter()
+                .map(|req| {
+                    ZoneStats::bind_stat_array(
+                        &[Some(st.clone())],
+                        &bounds,
+                        &col_dt,
+                        req.agg,
+                        req.stat_dtype,
+                    )
+                })
+                .collect()
+        })
     }
 }
 
@@ -308,7 +326,13 @@ fn cold_element_proofs_resume_without_restarting_or_borrowing_a_buffered_pull() 
         BufferHandle::new_host(ByteBuffer::full(1, 4)),
         None,
     )));
-    assert!(matches!(worker.step_inline()?, ScanWorkerProgress::Done));
+    loop {
+        match worker.step_inline()? {
+            ScanWorkerProgress::Yield => continue,
+            ScanWorkerProgress::Done => break,
+            other => panic!("expected Done after cold proof completed, got {other:?}"),
+        }
+    }
     assert_eq!(proof.1.load(Ordering::SeqCst), 1);
     assert_eq!(reads.load(Ordering::SeqCst), 0);
     assert_eq!(decodes.load(Ordering::SeqCst), 0);

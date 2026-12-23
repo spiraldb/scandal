@@ -39,10 +39,9 @@ thread_local! {
 pub(crate) fn plan_is_rowgroup_granular(plan: &Plan) -> bool {
     match plan {
         Plan::Leaf(l) => l.prefers_full_span_eval(),
-        Plan::Zoned { data, .. }
-        | Plan::Indexed { data, .. }
-        | Plan::Selected { data, .. }
-        | Plan::Deleted { data, .. } => plan_is_rowgroup_granular(data),
+        Plan::Zoned { data, .. } | Plan::Indexed { data, .. } | Plan::Visibility { data, .. } => {
+            plan_is_rowgroup_granular(data)
+        }
         Plan::Dict { codes, .. } => plan_is_rowgroup_granular(codes),
         _ => false,
     }

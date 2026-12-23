@@ -936,19 +936,19 @@ fn plan_cache_identity_propagates_through_indexed_and_fails_closed_on_deleted() 
     assert_eq!(indexed.cache_identity(), Some(base_id.clone()));
 
     // Deleted with `cache_digest() == None` MUST fail closed (`None`)!
-    let deleted_opaque = Plan::Deleted {
-        data: Arc::clone(&leaf_plan),
-        deletes: Arc::new(StubDeletes { digest: None }),
-    };
+    let deleted_opaque = Plan::deleted(
+        Arc::clone(&leaf_plan),
+        Arc::new(StubDeletes { digest: None }),
+    );
     assert!(deleted_opaque.cache_identity().is_none());
 
     // Deleted with explicit `cache_digest` combines cleanly and alters fingerprint.
-    let deleted_known = Plan::Deleted {
-        data: leaf_plan,
-        deletes: Arc::new(StubDeletes {
+    let deleted_known = Plan::deleted(
+        leaf_plan,
+        Arc::new(StubDeletes {
             digest: Some([0xAB; 32]),
         }),
-    };
+    );
     let combined = deleted_known.cache_identity().expect("combined identity");
     assert_eq!(combined.delete_digest, Some([0xAB; 32]));
     assert_ne!(combined.fingerprint_bytes(), base_id.fingerprint_bytes());

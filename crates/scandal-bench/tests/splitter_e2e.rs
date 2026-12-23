@@ -37,9 +37,9 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::FieldMaskExt;
 use scandal::plan::{
-    AggregateFnRef, BoundExpression, ColumnSelection, CompareOperator, DeleteSource,
-    ExpansionScope, FieldOrdinal, FloatOrder, IoContext, LazyNode, Plan, ScalarCompareMode,
-    ZoneBounds, ZoneSource, and, col, compare_with_mode, gt_eq, lit, lt, or,
+    BoundExpression, ColumnSelection, CompareOperator, DeleteSource, ExpansionScope, FieldOrdinal,
+    FloatOrder, IoContext, LazyNode, Plan, ScalarCompareMode, ZoneBounds, ZoneSource, and, col,
+    compare_with_mode, gt_eq, lit, lt, or,
 };
 use scandal::split::{ExpansionDepth, Split, SplitterProgress, SplitterState};
 use scandal_bench::open::{full_request, open_planned};
@@ -721,55 +721,55 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
         dt.clone(),
         vec![
             // File 0 (`0..1000`): Pruned by `id >= 1000` -> `CountingDeleteSource` MUST NOT be called!
-            Arc::new(Plan::Deleted {
-                data: Arc::new(Plan::Lazy(Arc::new(
+            Arc::new(Plan::deleted(
+                Arc::new(Plan::Lazy(Arc::new(
                     VortexLazyTableFile::new(id0, dt.clone(), session.clone())
                         .with_known_row_count(1_000)
                         .with_known_file_size(Some(f0_pruned.len() as u64)),
                 ))),
-                deletes: Arc::new(CountingDeleteSource {
+                Arc::new(CountingDeleteSource {
                     deleted: del_quarter.clone(),
                     fetch_calls: Arc::clone(&calls_pruned),
                 }),
-            }),
+            )),
             // File 1 (`1000..2000`): 100% deleted -> dropped from `Vec<Split>`!
-            Arc::new(Plan::Deleted {
-                data: Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new_exact(
+            Arc::new(Plan::deleted(
+                Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new_exact(
                     ParquetMetadataLoader::new(id1, f1_all_deleted.len() as u64),
                     1_000,
                     dt.clone(),
                     session.clone(),
                 )))),
-                deletes: Arc::new(CountingDeleteSource {
+                Arc::new(CountingDeleteSource {
                     deleted: RowSet::from_range(0..1_000),
                     fetch_calls: Arc::clone(&calls_all_del),
                 }),
-            }),
+            )),
             // File 2 (`2000..3000`): 250 deleted -> 750 live!
-            Arc::new(Plan::Deleted {
-                data: Arc::new(Plan::Lazy(Arc::new(
+            Arc::new(Plan::deleted(
+                Arc::new(Plan::Lazy(Arc::new(
                     VortexLazyTableFile::new(id2, dt.clone(), session.clone())
                         .with_known_row_count(1_000)
                         .with_known_file_size(Some(f2_vx.len() as u64)),
                 ))),
-                deletes: Arc::new(CountingDeleteSource {
+                Arc::new(CountingDeleteSource {
                     deleted: del_quarter.clone(),
                     fetch_calls: Arc::clone(&calls_f2),
                 }),
-            }),
+            )),
             // File 3 (`3000..4000`): 250 deleted -> 750 live!
-            Arc::new(Plan::Deleted {
-                data: Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new_exact(
+            Arc::new(Plan::deleted(
+                Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new_exact(
                     ParquetMetadataLoader::new(id3, f3_pq.len() as u64),
                     1_000,
                     dt,
                     session.clone(),
                 )))),
-                deletes: Arc::new(CountingDeleteSource {
+                Arc::new(CountingDeleteSource {
                     deleted: del_quarter,
                     fetch_calls: Arc::clone(&calls_f3),
                 }),
-            }),
+            )),
         ],
     )?;
 
@@ -916,38 +916,43 @@ impl ZoneSource for MultiZoneSource {
         }
     }
 
-    fn bind_zone_stat(
-        &self,
-        input: &BoundExpression,
-        agg: &AggregateFnRef,
-        stat_dtype: &DType,
-        _io: &mut IoContext<'_>,
-    ) -> BoxFuture<'_, VortexResult<Option<vortex_array::ArrayRef>>> {
+    fn bind_zone_stats<'a>(
+        &'a self,
+        requests: &'a [scandal::plan::ZoneStatRequest<'a>],
+        _io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<vortex_array::ArrayRef>>>> {
         let bounds = self.zone_bounds();
-        let col_dt = input.dtype().clone();
-        let agg = agg.clone();
-        let stat_dt = stat_dtype.clone();
-        let is_id = expr_is_field(input, "id");
-        let zones: Vec<Option<ZoneStats>> = if is_id {
-            self.mins
-                .iter()
-                .zip(&self.maxs)
-                .map(|(&lo, &hi)| {
-                    Some(ZoneStats {
-                        min: Some(Scalar::from(lo)),
-                        max: Some(Scalar::from(hi)),
-                        null_count: Some(0),
-                        nan_count: Some(0),
-                        is_exact: true,
-                    })
-                })
-                .collect()
-        } else {
-            vec![None; self.mins.len()]
-        };
-        Box::pin(
-            async move { ZoneStats::bind_stat_array(&zones, &bounds, &col_dt, &agg, &stat_dt) },
-        )
+        let results: VortexResult<Vec<Option<vortex_array::ArrayRef>>> = requests
+            .iter()
+            .map(|req| {
+                let is_id = expr_is_field(req.input, "id");
+                let zones: Vec<Option<ZoneStats>> = if is_id {
+                    self.mins
+                        .iter()
+                        .zip(&self.maxs)
+                        .map(|(&lo, &hi)| {
+                            Some(ZoneStats {
+                                min: Some(Scalar::from(lo)),
+                                max: Some(Scalar::from(hi)),
+                                null_count: Some(0),
+                                nan_count: Some(0),
+                                is_exact: true,
+                            })
+                        })
+                        .collect()
+                } else {
+                    vec![None; self.mins.len()]
+                };
+                ZoneStats::bind_stat_array(
+                    &zones,
+                    &bounds,
+                    req.input.dtype(),
+                    req.agg,
+                    req.stat_dtype,
+                )
+            })
+            .collect();
+        Box::pin(async move { results })
     }
 }
 
@@ -1162,31 +1167,36 @@ impl ZoneSource for FloatZeroZoneSource {
         }
     }
 
-    fn bind_zone_stat(
-        &self,
-        input: &BoundExpression,
-        agg: &AggregateFnRef,
-        stat_dtype: &DType,
-        _io: &mut IoContext<'_>,
-    ) -> BoxFuture<'_, VortexResult<Option<vortex_array::ArrayRef>>> {
+    fn bind_zone_stats<'a>(
+        &'a self,
+        requests: &'a [scandal::plan::ZoneStatRequest<'a>],
+        _io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<vortex_array::ArrayRef>>>> {
         let bounds = self.zone_bounds();
-        let col_dt = input.dtype().clone();
-        let agg = agg.clone();
-        let stat_dt = stat_dtype.clone();
-        let zones = if expr_is_field(input, "score") {
-            vec![Some(ZoneStats {
-                min: Some(Scalar::from(self.min)),
-                max: Some(Scalar::from(self.max)),
-                null_count: Some(0),
-                nan_count: None,
-                is_exact: true,
-            })]
-        } else {
-            vec![None]
-        };
-        Box::pin(
-            async move { ZoneStats::bind_stat_array(&zones, &bounds, &col_dt, &agg, &stat_dt) },
-        )
+        let results: VortexResult<Vec<Option<vortex_array::ArrayRef>>> = requests
+            .iter()
+            .map(|req| {
+                let zones = if expr_is_field(req.input, "score") {
+                    vec![Some(ZoneStats {
+                        min: Some(Scalar::from(self.min)),
+                        max: Some(Scalar::from(self.max)),
+                        null_count: Some(0),
+                        nan_count: None,
+                        is_exact: true,
+                    })]
+                } else {
+                    vec![None]
+                };
+                ZoneStats::bind_stat_array(
+                    &zones,
+                    &bounds,
+                    req.input.dtype(),
+                    req.agg,
+                    req.stat_dtype,
+                )
+            })
+            .collect();
+        Box::pin(async move { results })
     }
 }
 

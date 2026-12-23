@@ -79,7 +79,11 @@ async fn deferred_window_keeps_snapshot_offsets_across_prunable_files() -> Vorte
             .with_deletes(Arc::new(PosDeleteSource::preloaded(deleted.clone())))
             .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         let expanded = snapshot.expand(&request, &mut io).await?;
-        let Plan::Deleted { data, deletes } = expanded.as_ref() else {
+        let Plan::Visibility {
+            data,
+            visibility: scandal::RowVisibility::Deferred(deletes),
+        } = expanded.as_ref()
+        else {
             vortex_bail!("expected a snapshot-wide delete");
         };
         assert_eq!(data.row_domain().estimated_rows(), 8);

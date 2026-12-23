@@ -243,24 +243,6 @@ impl DecodeCache {
                     cur_path,
                     program,
                 )?;
-                for group in &projected.groups {
-                    if group.fields.iter().all(|field| {
-                        field
-                            .slot
-                            .is_some_and(|slot| self.col_cache.has(slot, rows))
-                    }) {
-                        continue;
-                    }
-                    self.collect_inputs(
-                        program,
-                        &group.plan,
-                        rows,
-                        &[FieldMask::All],
-                        &plan_path.push(group.step),
-                        None,
-                        out,
-                    )?;
-                }
                 for (index, child) in &projected.singles {
                     let field = projected.field(*index)?;
                     if field
@@ -295,8 +277,7 @@ impl DecodeCache {
             }
             Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
-            | Plan::Selected { data, .. }
-            | Plan::Deleted { data, .. } => {
+            | Plan::Visibility { data, .. } => {
                 self.collect_inputs(program, data, rows, masks, plan_path, cur_path, out)
             }
             Plan::Concat(seq) => {

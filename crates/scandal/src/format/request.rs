@@ -66,7 +66,6 @@ pub struct ExpansionRequest {
     /// output measure. No allocation when the physical input adds no proof.
     pub(crate) bound_merge_strategies: Option<Arc<[PartialMergeStrategy]>>,
     open: Option<Arc<OpenPredicates>>,
-    pub(crate) file_metadata_sink: Option<Arc<dyn super::FileMetadataSink>>,
     /// Where membership indexes credit probes for this execution.
     pub(crate) index_probes: Option<Arc<IndexProbeCounters>>,
     pub(crate) evidence_policy: crate::scan::EvidencePolicy,

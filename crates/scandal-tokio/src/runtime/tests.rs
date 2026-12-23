@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use vortex_buffer::Alignment;
 use vortex_error::SharedVortexResult;
 
-use scandal::host::{HostIoDriver, MemoryObjectDriver};
+use scandal::host::{HostIoDriver, IoDriverMode, MemoryObjectDriver};
 use scandal::io::{
     ByteRead, CoalesceConfig, DispatchPriority, FetchPriority, IoIntent, IoScheduler,
     MemoryPlacement, ObjectId, ObjectIdentity, ObjectRevision, ObjectSpec, PhysicalRead,
@@ -38,9 +38,9 @@ struct ReplacingDriver {
 }
 
 impl HostIoDriver for ReplacingDriver {
-    fn is_synchronous(&self) -> bool {
+    fn mode(&self) -> IoDriverMode {
         drop(self.previous.lock().take());
-        true
+        IoDriverMode::Sync
     }
 
     fn execute_read_sync(
@@ -212,13 +212,13 @@ fn object_lease_unregisters_scheduler_closes_local_driver_and_drops_weak_object_
         .expect("register");
     let store_obj_id = store_lease.id();
     assert_eq!(runtime.io_router().live_store_driver_count(), 1);
-    assert!(!runtime.io_router().is_synchronous());
+    assert!(!runtime.io_router().mode().is_synchronous());
     assert!(weak_store.upgrade().is_some());
 
     drop(store_lease);
     assert!(runtime.scheduler().registration(store_obj_id).is_none());
     assert_eq!(runtime.io_router().live_store_driver_count(), 0);
-    assert!(runtime.io_router().is_synchronous());
+    assert!(runtime.io_router().mode().is_synchronous());
     assert!(
         weak_store.upgrade().is_none(),
         "RuntimeIoRouter::store_drivers leaked strong Arc<ObjectStoreDriver> / ObjectStore!"

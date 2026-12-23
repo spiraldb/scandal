@@ -8,7 +8,7 @@ use futures::future::BoxFuture;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::VortexResult;
 
-use super::{Directory, FileMetadataSink};
+use super::Directory;
 use crate::format::{ExpansionRequest, FileFormat, ScanHints};
 use crate::io::{IoLimits, IoScheduler, ObjectSpec};
 use crate::operator::scan::ScanRequest;
@@ -88,27 +88,17 @@ impl FileFormat for StubFormat {
     }
 }
 
-#[derive(Debug, Default)]
-struct CountKept(AtomicUsize);
-
-impl FileMetadataSink for CountKept {
-    fn record(&self, _object: &ObjectSpec, _file: &Arc<dyn LazyNode>) {
-        self.0.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
 fn int(nullability: Nullability) -> DType {
     DType::Primitive(PType::I64, nullability)
 }
 
-fn expand(plan: &Arc<Plan>, kept: &Arc<CountKept>) -> VortexResult<Arc<Plan>> {
+fn expand(plan: &Arc<Plan>) -> VortexResult<Arc<Plan>> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
     let mut io = IoContext::new(&scope, &mut session);
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(plan.dtype()));
-    let mut expansion = request.for_expansion(crate::compile::EvidenceEvaluator::default_session());
-    expansion.file_metadata_sink = Some(Arc::clone(kept) as Arc<dyn FileMetadataSink>);
+    let expansion = request.for_expansion(crate::compile::EvidenceEvaluator::default_session());
     plan.expand_files(&expansion, &mut io, 4)
         .now_or_never()
         .unwrap_or_else(|| unreachable!("stub files expand without waiting"))
@@ -189,57 +179,15 @@ fn lazy_partitioning_uses_each_executions_worker_count() -> VortexResult<()> {
     Ok(())
 }
 
+/// Unopened files open once each when expanded; opened files are not opened again.
 #[test]
-fn snapshot_releases_each_execution_cache_independently() -> VortexResult<()> {
+fn unopened_files_open_on_expand() -> VortexResult<()> {
     let dtype = int(Nullability::NonNullable);
     let format = Arc::new(StubFormat {
         dtype: dtype.clone(),
         rows: 10,
         opened: AtomicUsize::new(0),
     });
-    let snapshot = Directory::new(dtype.clone())
-        .unopened(ObjectSpec::nvme("f", None), format)
-        .into_snapshot()?;
-
-    let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
-    let prepared = snapshot.prepare(request, ScanOrder::Unordered)?;
-    for _ in 0..2 {
-        let kept = Arc::new(CountKept::default());
-        let weak = Arc::downgrade(&kept);
-        let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-        let scan = prepared
-            .builder(scheduler)
-            .with_file_metadata_sink(Arc::clone(&kept) as Arc<dyn FileMetadataSink>)
-            .start();
-        let mut worker = scan.worker();
-        let mut progress = worker.step()?;
-        for _ in 0..32 {
-            if !matches!(progress, ScanWorkerProgress::Yield) {
-                break;
-            }
-            progress = worker.step()?;
-        }
-        assert!(matches!(progress, ScanWorkerProgress::Done));
-        assert_eq!(kept.0.load(Ordering::Relaxed), 1);
-        drop(kept);
-        drop(worker);
-        drop(scan);
-        assert!(weak.upgrade().is_none());
-    }
-    Ok(())
-}
-
-/// Unopened files open once each when expanded, and each opened file is handed to the host;
-/// opened files are not opened again.
-#[test]
-fn unopened_files_open_on_expand_and_are_kept() -> VortexResult<()> {
-    let dtype = int(Nullability::NonNullable);
-    let format = Arc::new(StubFormat {
-        dtype: dtype.clone(),
-        rows: 10,
-        opened: AtomicUsize::new(0),
-    });
-    let kept = Arc::new(CountKept::default());
     let opened: Arc<dyn LazyNode> = Arc::new(StubFile {
         workers: AtomicUsize::new(0),
         reusable: true,
@@ -256,15 +204,14 @@ fn unopened_files_open_on_expand_and_are_kept() -> VortexResult<()> {
     let plan = directory.into_plan()?;
     assert_eq!(plan.row_domain().estimated_rows(), 40);
 
-    let expanded = expand(&plan, &kept)?;
+    let expanded = expand(&plan)?;
     assert!(matches!(expanded.as_ref(), Plan::Empty { .. }));
     assert_eq!(format.opened.load(Ordering::Relaxed), 3);
-    assert_eq!(kept.0.load(Ordering::Relaxed), 3);
     Ok(())
 }
 
 /// A file whose type differs from the directory's fails the expansion rather than scanning
-/// rows of the wrong type, and is not kept.
+/// rows of the wrong type.
 #[test]
 fn unopened_file_of_another_type_is_rejected() -> VortexResult<()> {
     let format = Arc::new(StubFormat {
@@ -272,18 +219,16 @@ fn unopened_file_of_another_type_is_rejected() -> VortexResult<()> {
         rows: 10,
         opened: AtomicUsize::new(0),
     });
-    let kept = Arc::new(CountKept::default());
     let plan = Directory::new(int(Nullability::NonNullable))
         .unopened(ObjectSpec::nvme("f", None), format)
         .into_plan()?;
 
-    let err = expand(&plan, &kept).err().map(|err| err.to_string());
+    let err = expand(&plan).err().map(|err| err.to_string());
     assert!(
         err.as_deref()
             .is_some_and(|err| err.contains("does not match the directory's type")),
         "{err:?}"
     );
-    assert_eq!(kept.0.load(Ordering::Relaxed), 0);
     Ok(())
 }
 

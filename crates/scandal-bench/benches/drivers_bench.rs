@@ -2185,18 +2185,18 @@ fn attach_dv_per_morsel(plan: &Arc<Plan>, dv: &RowSet) -> Arc<Plan> {
             if local_del.is_empty() {
                 out_children.push(Arc::clone(child));
             } else {
-                out_children.push(Arc::new(Plan::Deleted {
-                    data: Arc::clone(child),
-                    deletes: Arc::new(PosDeleteSource::preloaded(local_del)),
-                }));
+                out_children.push(Arc::new(Plan::deleted(
+                    Arc::clone(child),
+                    Arc::new(PosDeleteSource::preloaded(local_del)),
+                )));
             }
         }
         return Plan::from_partitions(children.dtype().clone(), out_children);
     }
-    Arc::new(Plan::Deleted {
-        data: Arc::clone(base),
-        deletes: Arc::new(PosDeleteSource::preloaded(dv.clone())),
-    })
+    Arc::new(Plan::deleted(
+        Arc::clone(base),
+        Arc::new(PosDeleteSource::preloaded(dv.clone())),
+    ))
 }
 
 async fn bench_pruned_iceberg_zero_delete_io_s3(
@@ -2295,15 +2295,15 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
                     .with_known_row_count(600_000)
                     .with_known_file_size(Some(vx_sz)),
             )));
-            children.push(Arc::new(Plan::Deleted {
-                data: lazy_vx,
-                deletes: Arc::new(LazyObjectPuffinDvSource {
+            children.push(Arc::new(Plan::deleted(
+                lazy_vx,
+                Arc::new(LazyObjectPuffinDvSource {
                     dv_object_id: dv_id,
                     dv_len: u32::try_from(dv_sz).unwrap_or(u32::MAX),
                     fetch_calls: Arc::clone(&dv_fetches),
                     bytes_read: Arc::clone(&dv_bytes),
                 }),
-            }));
+            )));
         }
 
         let root_plan = Plan::try_from_partitions(dt.clone(), children)?;
@@ -2792,10 +2792,7 @@ fn collect_announce_reads(
                 collect_leaf_reads(&child, &rows, out);
             }
         }
-        Plan::Zoned { data, .. }
-        | Plan::Indexed { data, .. }
-        | Plan::Selected { data, .. }
-        | Plan::Deleted { data, .. } => {
+        Plan::Zoned { data, .. } | Plan::Indexed { data, .. } | Plan::Visibility { data, .. } => {
             collect_announce_reads(data, cols, out)?;
         }
         Plan::Concat(scandal::plan::PartitionSequence::Stored(children)) => {

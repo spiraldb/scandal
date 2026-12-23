@@ -36,7 +36,7 @@ use parking_lot::Mutex;
 use vortex_array::aggregate_fn::fns::sum::Sum;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
-use vortex_array::aggregate_fn::{AggregateFnRef, AggregateFnVTableExt, NumericalAggregateOpts};
+use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_array::arrays::listview::ListViewArrayExt;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{
@@ -200,17 +200,25 @@ impl ZoneSource for SingleZoneEvidence {
         }
     }
 
-    fn bind_zone_stat(
-        &self,
-        _input: &BoundExpression,
-        agg: &AggregateFnRef,
-        stat_dtype: &DType,
-        _io: &mut IoContext<'_>,
-    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+    fn bind_zone_stats<'a>(
+        &'a self,
+        requests: &'a [scandal::plan::ZoneStatRequest<'a>],
+        _io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
         let bounds = self.zone_bounds();
-        let res =
-            ZoneStats::bind_stat_array(&self.stats, &bounds, &self.col_dtype, agg, stat_dtype);
-        Box::pin(async move { res })
+        let results: VortexResult<Vec<Option<ArrayRef>>> = requests
+            .iter()
+            .map(|req| {
+                ZoneStats::bind_stat_array(
+                    &self.stats,
+                    &bounds,
+                    &self.col_dtype,
+                    req.agg,
+                    req.stat_dtype,
+                )
+            })
+            .collect();
+        Box::pin(async move { results })
     }
 }
 
@@ -240,9 +248,18 @@ fn eval_zone_proof(proof: &BoundExpression, col_dtype: &DType, zs: ZoneSummary, 
     let mut node_io = IoContext::new(&scope, &mut sess);
     let mut exec_ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
     let bounds = ev.zone_bounds();
-    EvidenceEvaluator::eval_proof_now(proof, &ev, &bounds, &mut node_io, &mut exec_ctx)
-        .and_then(Result::ok)
-        .is_some_and(|m| m.value(0))
+    let Ok(compiled) = scandal::compile::evidence::CompiledProof::compile(proof.clone()) else {
+        return false;
+    };
+    futures::FutureExt::now_or_never(EvidenceEvaluator::eval_compiled_proof(
+        &compiled,
+        &ev,
+        &bounds,
+        &mut node_io,
+        &mut exec_ctx,
+    ))
+    .and_then(Result::ok)
+    .is_some_and(|m| m.value(0))
 }
 
 #[derive(Clone, Debug)]

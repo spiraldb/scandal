@@ -81,20 +81,19 @@ pub(super) fn resolve_lists(
     }
     match plan {
         Plan::Leaf(_) | Plan::AsyncLeaf(_) | Plan::Lazy(_) | Plan::Empty { .. } => Ok(false),
-        Plan::Zoned { data, .. }
-        | Plan::Indexed { data, .. }
-        | Plan::Selected { data, .. }
-        | Plan::Deleted { data, .. } => resolve_lists(
-            decode_cache,
-            bindings,
-            data,
-            rows,
-            masks,
-            plan_path,
-            is_root,
-            buffers,
-            exec_ctx,
-        ),
+        Plan::Zoned { data, .. } | Plan::Indexed { data, .. } | Plan::Visibility { data, .. } => {
+            resolve_lists(
+                decode_cache,
+                bindings,
+                data,
+                rows,
+                masks,
+                plan_path,
+                is_root,
+                buffers,
+                exec_ctx,
+            )
+        }
         Plan::Struct { fields, row_count } => {
             let root = crate::plan::FieldPath::root();
             let projection = ProjectedFields::resolve(

@@ -334,22 +334,24 @@ fn duckdb_file_summarizes_nan_count_and_visibility() -> VortexResult<()> {
 
     let plain = make_file(None);
     assert!(plain.proves_all_rows_visible());
+    let plain_lazy: &dyn LazyNode = &plain;
     assert_eq!(
-        plain
+        plain_lazy
             .exact_summary(&clean_req)
             .and_then(|s| s.as_primitive().as_::<u64>()),
         Some(0)
     );
-    assert!(plain.exact_summary(&dirty_req).is_none());
+    assert!(plain_lazy.exact_summary(&dirty_req).is_none());
 
     let deleted = make_file(Some(RowSet::from_range(0..2)));
     assert!(!deleted.proves_all_rows_visible());
+    let deleted_lazy: &dyn LazyNode = &deleted;
     assert_eq!(
-        deleted
+        deleted_lazy
             .exact_summary(&clean_req)
             .and_then(|s| s.as_primitive().as_::<u64>()),
         Some(0)
     );
-    assert!(deleted.exact_summary(&dirty_req).is_none());
+    assert!(deleted_lazy.exact_summary(&dirty_req).is_none());
     Ok(())
 }

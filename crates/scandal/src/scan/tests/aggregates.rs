@@ -18,47 +18,47 @@ fn zero_io_pushdown_aggregates_and_fallback() {
                 row_count: 1_000,
             }
         }
-        fn bind_zone_stat(
-            &self,
-            _input: &BoundExpression,
-            _agg: &AggregateFnRef,
-            _stat_dtype: &DType,
-            _io: &mut IoContext<'_>,
-        ) -> futures::future::BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
-            ready(Ok(None)).boxed()
+        fn bind_zone_stats<'a>(
+            &'a self,
+            requests: &'a [crate::plan::ZoneStatRequest<'a>],
+            _io: &'a mut IoContext<'_>,
+        ) -> futures::future::BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
+            ready(Ok(vec![None; requests.len()])).boxed()
         }
-        fn eval_aggregate(
-            &self,
-            req: &AggRequest,
-            selected: &ZoneSelection,
-            _io: &mut IoContext<'_>,
-        ) -> futures::future::BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
-            let s0 = if req.is_row_count() || req.func().is::<Count>() {
-                Some(Scalar::primitive(500_u64, Nullability::NonNullable))
-            } else if req.func().is::<Min>() {
-                Some(Scalar::from(Some(10_i32)))
-            } else if req.func().is::<Max>() {
-                Some(Scalar::from(Some(90_i32)))
-            } else {
-                None
-            };
-            let s1 = if self.fallback_zone1 {
-                None
-            } else if req.is_row_count() || req.func().is::<Count>() {
-                Some(Scalar::primitive(500_u64, Nullability::NonNullable))
-            } else if req.func().is::<Min>() {
-                Some(Scalar::from(Some(5_i32)))
-            } else if req.func().is::<Max>() {
-                Some(Scalar::from(Some(120_i32)))
-            } else {
-                None
-            };
-            let mut partials = [s0, s1];
-            ready(Ok(selected
-                .ordinals()
-                .map(|z| partials[z].take())
-                .collect()))
-            .boxed()
+        fn eval_aggregates<'a>(
+            &'a self,
+            reqs: &'a [AggRequest],
+            selected: &'a ZoneSelection,
+            _io: &'a mut IoContext<'_>,
+        ) -> futures::future::BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
+            let out = reqs
+                .iter()
+                .map(|req| {
+                    let s0 = if req.is_row_count() || req.func().is::<Count>() {
+                        Some(Scalar::primitive(500_u64, Nullability::NonNullable))
+                    } else if req.func().is::<Min>() {
+                        Some(Scalar::from(Some(10_i32)))
+                    } else if req.func().is::<Max>() {
+                        Some(Scalar::from(Some(90_i32)))
+                    } else {
+                        None
+                    };
+                    let s1 = if self.fallback_zone1 {
+                        None
+                    } else if req.is_row_count() || req.func().is::<Count>() {
+                        Some(Scalar::primitive(500_u64, Nullability::NonNullable))
+                    } else if req.func().is::<Min>() {
+                        Some(Scalar::from(Some(5_i32)))
+                    } else if req.func().is::<Max>() {
+                        Some(Scalar::from(Some(120_i32)))
+                    } else {
+                        None
+                    };
+                    let mut partials = [s0, s1];
+                    selected.ordinals().map(|z| partials[z].take()).collect()
+                })
+                .collect();
+            ready(Ok(out)).boxed()
         }
     }
 
