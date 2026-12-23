@@ -134,7 +134,7 @@ impl VortexPlanBuilder {
 
     #[cfg(test)]
     /// Overrides the initial footer tail read size (`None` selects `64 KiB` on local NVMe
-    /// and `1 MiB` [`OBJECT_STORE_INITIAL_READ_SIZE`] on high-TTFB cloud object storage).
+    /// and `1 MiB` [`crate::OBJECT_STORE_INITIAL_READ_SIZE`] on high-TTFB cloud object storage).
     #[must_use]
     pub const fn with_initial_read_size(mut self, bytes: u32) -> Self {
         self.initial_read_size = Some(bytes);
@@ -487,7 +487,7 @@ impl FooterTail {
             .filter(|&end| end <= self.bytes.len())
             .ok_or_else(|| vortex_err!("covered segment slice out of bounds"))?;
         let bytes = if let Some(budget) = &self.budget {
-            if budget.accountant().is_some()
+            if !budget.allows_file_retention()
                 || start == end
                 || spec.alignment > Alignment::DEFAULT_ALIGNMENT
             {

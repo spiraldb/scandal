@@ -358,6 +358,13 @@ impl SegmentBudget {
         self.pools.host.accountant.as_ref()
     }
 
+    /// Whether a reusable file may retain buffers charged to this budget.
+    /// Reservations against a host accountant must end with the execution.
+    #[must_use]
+    pub fn allows_file_retention(&self) -> bool {
+        self.accountant().is_none()
+    }
+
     /// Enables or disables Reserve-Before-Dispatch for `MemoryPlacement::Host` physical reads in
     /// `IoScheduler` (enabled automatically by [`Self::with_accountant`] and `ScandalRuntime`).
     #[must_use]

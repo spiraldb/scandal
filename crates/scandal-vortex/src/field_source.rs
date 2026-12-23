@@ -196,7 +196,7 @@ impl FieldSource for VortexFieldSource {
             &view,
             None,
             Some(shared),
-            Some(shared.decoded_segments()),
+            shared.resident_decoded_segments(),
             field,
             rows,
         )
@@ -412,15 +412,16 @@ fn collect_layout_preview_reads(
     }
     if let Some(flat) = layout.as_opt::<Flat>() {
         let seg_id = *flat.segment_id();
-        let is_preloaded = shared_state
-            .and_then(|s| s.get_preloaded_for_object(object_id, seg_id))
-            .is_some()
-            || preloaded.is_some_and(|p| p.contains_key(&seg_id));
-        if is_preloaded
-            || decoded_cache
-                .and_then(|c| c.try_get_for_object(object_id, seg_id))
-                .is_some()
+        if preloaded.is_some_and(|p| p.contains_key(&seg_id))
+            || shared_state.map_or(Some(false), |s| s.try_is_preloaded(object_id, seg_id))?
         {
+            return Some(());
+        }
+        if let Some(cache) = decoded_cache
+            && cache.try_contains_for_object(object_id, seg_id)?
+        {
+            // A preview retains no array. Either tier can evict this hit before reads().
+            *is_estimate = true;
             return Some(());
         }
         let spec = segment_map.get(usize::try_from(seg_id).ok()?)?;

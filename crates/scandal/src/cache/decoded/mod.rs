@@ -1,4 +1,4 @@
-//! Sharded scan-scoped singleflight cache of decoded Vortex `FlatLayout` segment arrays.
+//! Sharded scan-scoped singleflight cache of decoded segment arrays.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -8,13 +8,17 @@ use rustc_hash::FxHashMap;
 use vortex_array::ArrayRef;
 use vortex_error::VortexResult;
 
-use scandal::io::ObjectId;
+mod retention;
+#[cfg(test)]
+mod tests;
+
+pub use retention::SegmentCacheTier;
+
+use crate::io::ObjectId;
 
 const DECODED_CACHE_SHARDS: usize = 64;
 
-/// Default transient byte budget for [`DecodedSegmentCache`] (`64 MiB`), comfortably holding
-/// hundreds of concurrent sub-chunk / `List::elements` segments across 16+ workers without
-/// unbounded accumulation over multi-gigabyte scans.
+/// Default LRU budget for decoded segments shared across windows (64 MiB).
 pub const DEFAULT_TRANSIENT_DECODED_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 /// Default byte ceiling for `DecodedSegmentCache::pinned` (`64 MiB`).
@@ -24,7 +28,7 @@ pub const DEFAULT_TRANSIENT_DECODED_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 /// finished ones; oversized single entries fall back to `transient` when eligible.
 pub const DEFAULT_PINNED_DECODED_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
-pub(super) type DecodedSegmentKey = (ObjectId, u32);
+type DecodedSegmentKey = (ObjectId, u32);
 
 /// Per-key decode cell: the first worker to miss holds it while decoding outside the shard lock;
 /// concurrent workers wanting the same segment block on this cell only, never on the shard.
@@ -68,8 +72,7 @@ struct DecodedCacheShardSlot {
     inner: parking_lot::RwLock<DecodedCacheShard>,
 }
 
-/// Sharded scan-scoped singleflight cache of decoded Vortex `FlatLayout` segment arrays,
-/// keyed by `(ObjectId, SegmentId)`.
+/// Scan-scoped cache of decoded arrays keyed by object and segment ID.
 ///
 /// 64 independent cache-line-padded `parking_lot::RwLock` shards eliminate cross-segment lock
 /// contention across 16+ worker threads while allowing concurrent shared reads on hot pinned
@@ -209,20 +212,12 @@ impl DecodedSegmentCache {
         Some(entry.array.clone())
     }
 
-    /// Non-blocking cache probe for read previewing without waiting on a shard lock.
+    /// Probe either tier without changing LRU order. Returns `None` on contention.
     #[must_use]
-    pub(crate) fn try_get_for_object(
-        &self,
-        object_id: ObjectId,
-        segment_id: u32,
-    ) -> Option<ArrayRef> {
+    pub fn try_contains_for_object(&self, object_id: ObjectId, segment_id: u32) -> Option<bool> {
         let key = (object_id, segment_id);
         let guard = self.shards[Self::shard_idx(key)].inner.try_read()?;
-        let entry = guard
-            .pinned
-            .get(&key)
-            .or_else(|| guard.transient.get(&key))?;
-        Some(entry.array.clone())
+        Some(guard.pinned.contains_key(&key) || guard.transient.contains_key(&key))
     }
 
     /// Looks up a pinned decoded segment array by `segment_id` (`ObjectId(0)`).
@@ -280,7 +275,9 @@ impl DecodedSegmentCache {
         self.decode_segment(object_id, segment_id, pin, 0, decode)
     }
 
-    pub(crate) fn decode_segment(
+    /// Decode on a miss, charging at least `backing_bytes` for views retaining their input.
+    /// A pin request falls back to transient storage when the entry exceeds the pinned budget.
+    pub fn decode_segment(
         &self,
         object_id: ObjectId,
         segment_id: u32,

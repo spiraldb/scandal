@@ -21,7 +21,6 @@ use super::decode::{
 };
 use crate::chunk::{data_page_encodings, uses_dictionary};
 use crate::pages::array_reader::{PooledColumnPageReader, SingleColumnRowGroup};
-use crate::pages::decompress::row_set_overlaps_range;
 use crate::pages::{DefLevelSplitter, ParquetDictDecoder};
 
 pub(super) enum PageSelectionPlan {
@@ -291,7 +290,7 @@ pub(super) fn page_overlaps_selection(
         let idx = runs.partition_point(|r| r.end <= lo);
         return runs.get(idx).is_some_and(|r| r.start < hi);
     }
-    row_set_overlaps_range(rows, (lo - window_start)..(hi - window_start))
+    rows.overlaps_range((lo - window_start)..(hi - window_start))
 }
 
 /// Computes the page-local selection plan over `[page_start .. page_end)`, emitting

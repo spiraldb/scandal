@@ -144,12 +144,26 @@ fn vortex_flat_leaf_has_fixed_inputs_and_skips_copy_when_unmetered_and_tight() -
             "tight unmetered segment was unexpectedly copied"
         );
 
+        assert!(matches!(
+            fields.preview_reads(FieldOrdinal(0), 1024, &rows),
+            Some(ReadPreview::Estimate(reads)) if reads.is_empty()
+        ));
+
         // Subsequent `reads()` on a fresh leaf sharing the same `DecodedSegmentCache` observes
         // the transient hit, emits 0 IoRequests, and survives subsequent cache eviction.
         let leaf2 = leaf.slice_window(0..512).expect("slice_window");
         let mut reqs2 = Vec::new();
         leaf2.reads(&RowSet::from_range(0..512), &mut reqs2);
         assert!(reqs2.is_empty(), "transient cache hit should suppress I/O");
+        // Charge a second segment for the full transient budget between reads and decode.
+        cache.decode_segment(
+            ObjectId(7),
+            1,
+            false,
+            cache.transient_budget_bytes(),
+            || Ok(PrimitiveArray::from_iter([42_i64]).into_array()),
+        )?;
+        assert!(cache.get_for_object(ObjectId(7), 0).is_none());
         let decoded2 = leaf2.decode(
             &RowSet::from_range(0..512),
             &scandal::plan::ReadBuffers::empty(),
@@ -330,6 +344,16 @@ fn preview_reads_and_visibility_on_field_source_and_lazy_table_file() -> VortexR
         };
         assert_eq!(reads.len(), 1);
         assert_eq!(reads[0].target.object, ObjectId(3));
+
+        let custom = lazy_all
+            .clone()
+            .with_registry(crate::VortexLowererRegistry::new());
+        assert!(!custom.proves_all_rows_visible());
+        assert!(
+            custom
+                .preview_reads(FieldOrdinal(0), 2048, &RowSet::from_range(0..64))
+                .is_none()
+        );
 
         let indices = StrictSortedBuffer::try_new(Buffer::from_iter([0_u64, 1]))?;
         let lazy_filtered = lazy_all.with_row_filter(None, Selection::IncludeByIndex(indices));

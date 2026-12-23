@@ -16,6 +16,7 @@ mod projection;
 mod rank;
 mod segments;
 mod shift;
+mod window;
 
 pub use positions::SortedPositions;
 pub(crate) use segments::SelectedSegments;

@@ -1,5 +1,4 @@
 mod custom_vortex_layout;
-mod decoded_cache;
 mod late_mat_s3_e2e;
 #[cfg(feature = "merge")]
 mod merge_e2e;
@@ -73,9 +72,8 @@ use scandal::plan::{
 use scandal::split::ResolvedDeleteSource;
 
 use crate::{
-    DEFAULT_TRANSIENT_DECODED_BUDGET_BYTES, DecodedSegmentCache, DecodedZoneStatsCache,
-    VortexFileNode, VortexLayoutLowerer, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder,
-    VortexZonePruner,
+    DecodedZoneStatsCache, VortexFileNode, VortexLayoutLowerer, VortexLowerCx,
+    VortexLowererRegistry, VortexPlanBuilder, VortexZonePruner,
 };
 use scandal::operator::scan::ScanRequest;
 
@@ -971,91 +969,4 @@ fn file_pruner_attributes_satisfaction_only_on_live_rows() -> VortexResult<()> {
         assert!(surviving.is_empty() && sat_cols.is_empty());
         Ok(())
     })
-}
-
-#[test]
-fn decoded_segment_cache_evicts_transient_entries_and_retains_pinned() -> VortexResult<()> {
-    // 1. Default 64 MiB byte-budgeted cache retains > 128 transient entries simultaneously
-    //    (e.g. `18 workers * 12 list subfields = 216` active segments on `tpch-nested Q1`)
-    //    without thrashing on a 4-per-shard entry cap!
-    let default_cache = DecodedSegmentCache::new();
-    assert_eq!(
-        default_cache.transient_budget_bytes(),
-        DEFAULT_TRANSIENT_DECODED_BUDGET_BYTES
-    );
-    for seg_id in 0..256_u32 {
-        default_cache.get_or_try_insert_with(seg_id, || {
-            Ok(PrimitiveArray::from_iter([i32::try_from(seg_id).unwrap_or(0); 16]).into_array())
-        })?;
-    }
-    assert_eq!(default_cache.transient_len(), 256);
-    assert!(default_cache.transient_bytes() <= default_cache.transient_budget_bytes());
-    for seg_id in 0..256_u32 {
-        assert!(
-            default_cache.get(seg_id).is_some(),
-            "transient segment {seg_id} should not thrash under 64 MiB budget"
-        );
-    }
-
-    // 2. Byte-budgeted FIFO eviction (64-byte budget = four 16-byte `[i32; 4]` arrays):
-    //    preserves pinned entries, evicts oldest transient entry within/across shards,
-    //    subtracts exact bytes on `transient -> pinned` promotion, and bypasses oversized entries.
-    let cache = DecodedSegmentCache::with_transient_budget_bytes(64);
-    let shard0_ids: Vec<u32> = (0_u32..)
-        .filter(|id| ((id.wrapping_mul(0x9E37_79B9)) >> 26) == 0)
-        .take(6)
-        .collect();
-    let shard1_id = (0_u32..)
-        .find(|id| ((id.wrapping_mul(0x9E37_79B9)) >> 26) == 1)
-        .expect("shard 1 id");
-
-    let pinned_id = shard0_ids[0];
-    cache.get_or_try_insert_opts(pinned_id, true, || {
-        Ok(PrimitiveArray::from_iter([99_i32; 4]).into_array())
-    })?;
-    assert_eq!(cache.transient_bytes(), 0);
-
-    for &seg_id in &shard0_ids[1..6] {
-        let v = i32::try_from(seg_id).unwrap_or(0);
-        cache.get_or_try_insert_with(seg_id, || {
-            Ok(PrimitiveArray::from_iter([v; 4]).into_array())
-        })?;
-    }
-    assert_eq!(cache.transient_len(), 4);
-    assert_eq!(cache.transient_bytes(), 64);
-    assert!(cache.get_pinned(pinned_id).is_some());
-    assert!(cache.get(shard0_ids[1]).is_none());
-    for &seg_id in &shard0_ids[2..6] {
-        assert!(cache.get(seg_id).is_some());
-        assert!(cache.get_pinned(seg_id).is_none());
-    }
-
-    // Cross-shard overflow eviction: inserting 16 bytes into shard 1 evicts from shard 0 so
-    // total `transient_bytes` across all shards stays <= 64.
-    cache.get_or_try_insert_with(shard1_id, || {
-        Ok(PrimitiveArray::from_iter([77_i32; 4]).into_array())
-    })?;
-    assert_eq!(cache.transient_len(), 4);
-    assert_eq!(cache.transient_bytes(), 64);
-    assert!(cache.get(shard1_id).is_some());
-    assert!(cache.get(shard0_ids[2]).is_none());
-
-    // Promoting an existing transient entry (`shard0_ids[3]`) to `pinned` subtracts its 16 bytes.
-    cache.get_or_try_insert_opts(shard0_ids[3], true, || {
-        vortex_bail!("already cached; decode_fn must not run on promotion")
-    })?;
-    assert!(cache.get_pinned(shard0_ids[3]).is_some());
-    assert_eq!(cache.transient_len(), 3);
-    assert_eq!(cache.transient_bytes(), 48);
-
-    // Oversized transient entry (`128 bytes > 64-byte budget`) returns decoded array cleanly
-    // without exceeding `transient_budget_bytes`.
-    let oversized_id = 999_999_u32;
-    let oversized = cache.get_or_try_insert_with(oversized_id, || {
-        Ok(PrimitiveArray::from_iter([5_i32; 32]).into_array())
-    })?;
-    assert_eq!(oversized.len(), 32);
-    assert!(cache.get(oversized_id).is_none());
-    assert!(cache.transient_bytes() <= cache.transient_budget_bytes());
-    Ok(())
 }

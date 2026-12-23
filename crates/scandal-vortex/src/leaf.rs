@@ -22,14 +22,14 @@ use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
 use scandal::budget::DetachPolicy;
-use scandal::cache::PlanCacheIdentity;
+use scandal::cache::{PlanCacheIdentity, SegmentCacheTier};
 use scandal::io::{ByteRead, FetchPriority, IoIntent, ObjectId, ObjectIdentity, ReadTarget};
 use scandal::plan::{
     DecodeContext, IoRequest, KeySlice, LeafNode, Plan, ReadBuffers, RowSet, SeekGranularity,
     SortOrder, SplitAdvice, SplitCost,
 };
 
-use super::registry::{DecodedSegmentCache, SegmentCacheTier, VortexLayoutLowerer, VortexLowerCx};
+use super::registry::{DecodedSegmentCache, VortexLayoutLowerer, VortexLowerCx};
 
 /// `VortexLayoutLowerer` for Vortex `FlatLayout` (`vortex.flat`).
 #[derive(Debug, Default)]
@@ -146,16 +146,14 @@ impl VortexFlatLeaf {
         std::slice::from_ref(&self.segment_id)
     }
 
-    // The row mask is a logical selection, not evidence of multiple
-    // consumers. Only physical windows, explicit shared-owner splits from
-    // Scandal (`shared_owner`), and retained layouts justify decoded-segment reuse.
     fn should_cache_segment(&self, rows: Option<&RowSet>, shared_owner: bool) -> bool {
-        self.cache_tier != SegmentCacheTier::None
-            || self.row_count < self.full_row_count
-            || (self.in_list_elements && rows.is_some_and(|r| r.len() < self.row_count))
-            || (shared_owner
-                && self.full_row_count > 65_536
-                && rows.is_some_and(|r| !r.is_empty() && r.len() < self.full_row_count))
+        self.cache_tier.should_cache(
+            self.full_row_count,
+            self.row_count,
+            rows,
+            self.in_list_elements,
+            shared_owner,
+        )
     }
 
     fn decode_raw_segment(

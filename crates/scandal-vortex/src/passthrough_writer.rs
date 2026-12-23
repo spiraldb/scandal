@@ -11,7 +11,6 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use flatbuffers::{FlatBufferBuilder, WIPOffset};
-use futures::future::select;
 use vortex_array::aggregate_fn::fns::bounded_max::{BoundedMax, BoundedMaxOptions};
 use vortex_array::aggregate_fn::fns::bounded_min::{BoundedMin, BoundedMinOptions};
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -53,7 +52,6 @@ use vortex_layout::{LayoutChildType, LayoutContext, LayoutRef, layout_children};
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
-use scandal::Waiter;
 use scandal::host::HostIoDriver;
 use scandal::io::{ByteRead, FetchPriority, IoScheduler, ReadBatchBuilder, ReadBatchStep};
 use scandal::kernel::ZoneGallop;
@@ -854,7 +852,7 @@ impl VortexPassthroughWriter {
                     continue;
                 }
                 MergeProgress::Blocked(waiter) => {
-                    drive_or_wait(merge.scheduler(), driver, waiter).await?;
+                    merge.scheduler().drive_or_wait(driver, 128, waiter).await?;
                     continue;
                 }
                 MergeProgress::Done => break,
@@ -1472,22 +1470,6 @@ fn collect_data_segments_for_range(
     Ok(())
 }
 
-/// Another driver may already own the read, or a grant may be unavailable.
-/// Snapshot before draining. The scheduler forwards a refund if funding fails.
-async fn drive_or_wait(
-    scheduler: &Arc<IoScheduler>,
-    driver: &dyn HostIoDriver,
-    blocked: Waiter,
-) -> VortexResult<()> {
-    let demand = scheduler.driver_waiter();
-    if driver.drive_async(scheduler, 128).await? != 0 {
-        return Ok(());
-    }
-
-    let _ = select(blocked.wait(), demand.wait()).await;
-    Ok(())
-}
-
 async fn fetch_raw_segments(
     src: &VortexRun,
     seg_ids: &[u32],
@@ -1523,7 +1505,7 @@ async fn fetch_raw_segments(
                 }
                 return Ok(map);
             }
-            ReadBatchStep::Blocked(waiter) => drive_or_wait(scheduler, driver, waiter).await?,
+            ReadBatchStep::Blocked(waiter) => scheduler.drive_or_wait(driver, 128, waiter).await?,
         }
     }
 }
@@ -1737,40 +1719,7 @@ impl vortex_layout::segments::SegmentSource for FetchedMapSegmentSource {
 
 #[cfg(test)]
 mod tests {
-    use futures::FutureExt;
-    use scandal::host::MemoryObjectDriver;
-    use scandal::io::{IoLimits, ObjectSpec, PhysicalReadResult, ReadTarget};
-
     use super::*;
-
-    #[test]
-    fn zero_dispatch_observes_another_drivers_completion() -> VortexResult<()> {
-        for complete_before_drain in [false, true] {
-            let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-            let object = scheduler.register(ObjectSpec::nvme("shared", Some(64)));
-            let scope = scheduler.scope();
-            let mut session = scope.session();
-            let mut builder = ReadBatchBuilder::with_capacity(1);
-            builder.add_fetch(ReadTarget::new(object, ByteRead::range(0, 64)));
-            let batch = scope.submit_batch(&mut session, builder, FetchPriority::Normal);
-            let ReadBatchStep::Blocked(waiter) = batch.poll() else {
-                vortex_bail!("expected an outstanding read");
-            };
-
-            let mut reads = Vec::new();
-            assert_eq!(scheduler.take_reads(1, &mut reads), 1);
-            let driver = MemoryObjectDriver::new();
-            let mut progress = Box::pin(drive_or_wait(&scheduler, &driver, waiter));
-            if !complete_before_drain {
-                assert!(progress.as_mut().now_or_never().is_none());
-            }
-            let payload = BufferHandle::new_host(ByteBuffer::full(42, 64));
-            scheduler.complete(reads[0].id, Ok(PhysicalReadResult::new(payload, None)));
-            assert!(matches!(progress.now_or_never(), Some(Ok(()))));
-            assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))));
-        }
-        Ok(())
-    }
 
     #[test]
     fn nested_chunk_ranges_match_flat_row_ownership() -> VortexResult<()> {
