@@ -27,7 +27,6 @@ use crate::scan::AccumulatorSet;
 use crate::scan::compute::cache::{CacheOutput, KvLookupContinuation};
 use crate::scan::compute::{MorselExecution, ReadyCompute, ResultCacheCandidate};
 use crate::scan::frontier::SubtreeContext;
-use crate::split::WindowedPlan;
 
 use super::{DiscoveryGuard, PendingNodeTask, PendingSubtree, ScanWorker, WorkerTask};
 
@@ -102,7 +101,7 @@ impl ScanWorker {
             return p.rtt_ns;
         }
         if let Some(plan) = plan_opt
-            && let Some(oid) = WindowedPlan::discover_single_object(plan)
+            && let Some(oid) = plan.discover_single_object()
             && let Some(p) = self.registration.scheduler.latency_profile(oid)
             && p.rtt_ns > 0
         {

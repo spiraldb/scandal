@@ -10,8 +10,6 @@
 pub(crate) mod dynamic_key;
 mod fsst;
 mod key;
-#[cfg(any(feature = "merge", test))]
-pub(crate) mod list_rows;
 mod numeric;
 mod order;
 mod primitive;

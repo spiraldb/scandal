@@ -144,7 +144,7 @@ impl PartitionSource for SequenceSlice {
         if local == (0..span.row_count()) {
             return Ok(child);
         }
-        crate::split::WindowedPlan::slice(&child, local)
+        child.slice(local)
     }
 }
 

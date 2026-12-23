@@ -9,19 +9,18 @@
 use std::ops::ControlFlow::{Break, Continue};
 use std::sync::Arc;
 
-use vortex_error::{VortexResult, vortex_err};
+use vortex_array::ExecutionCtx;
+use vortex_error::VortexResult;
 
 use crate::io::IoScheduler;
 use crate::kernel::{CompositeKeySpec, DuplicateKeyPolicy, RowKey, SortOrder};
-use crate::morsel::CanonicalSlots;
 use crate::operator::ordered::{KeySpanInputs, KeySpanReadPlan, OrderedRun, PendingKeySpanReads};
-use crate::operator::{ComputeResult, SerialCompute};
 use crate::plan::ordered::OrderedWindow;
 use crate::plan::{ColumnSelection, FieldOrdinal, Plan, ReadBuffers};
 
 use super::ahead::Lookahead;
 use super::cluster::MergeRunCursor;
-use super::compute::{KeyInputs, MergeOutput};
+use super::compute::{KeyResolution, resolve_key_window};
 use super::key::MergeKey;
 use super::overlap::Overlap;
 use super::plan_io::{MergeListCache, MergePlanIo};
@@ -44,8 +43,6 @@ enum MergeWave<K> {
         )>,
     ),
     Payloads(Pending<(MergeSelection, MergeListCache, ReadBuffers)>),
-    Computing,
-    Ready(MergeOutput<K>),
     Done,
 }
 
@@ -65,10 +62,8 @@ enum MergeWave<K> {
 /// ```
 #[derive(Debug)]
 pub struct Merge<K = i64> {
-    // Expose stable source identities to the writer even while cursors
-    // and their tournament are on the CPU executor.
     sources: Vec<Arc<Plan>>,
-    planner: Option<Box<WindowPlanner<K>>>,
+    planner: Box<WindowPlanner<K>>,
     overlap: Option<Overlap<K>>,
     page_rows: usize,
     started: bool,
@@ -83,8 +78,6 @@ pub struct Merge<K = i64> {
     payloads: PageReads,
     wave: MergeWave<K>,
     next: Box<ReadScope>,
-    canonical_slots: Arc<CanonicalSlots>,
-    compute: SerialCompute<MergeOutput<K>>,
     stats: MergeStats,
 }
 
@@ -195,7 +188,7 @@ impl<K: MergeKey> MergeBuilder<K> {
         let has_live = !planner.exhausted();
         let mut merge = Merge {
             sources,
-            planner: Some(planner),
+            planner,
             overlap: None,
             page_rows,
             started: false,
@@ -214,8 +207,6 @@ impl<K: MergeKey> MergeBuilder<K> {
                 MergeWave::Done
             },
             next: Box::new(ReadScope::new(&scheduler)),
-            canonical_slots: Arc::new(CanonicalSlots::new()),
-            compute: SerialCompute::default(),
             stats: MergeStats::default(),
         };
         if merge.state() != MergeState::Active || read_plans.is_empty() {
@@ -359,8 +350,7 @@ impl<K: MergeKey> Merge<K> {
     #[must_use]
     pub const fn state(&self) -> MergeState {
         match &self.wave {
-            MergeWave::Idle | MergeWave::Ready(_) => MergeState::Active,
-            MergeWave::Computing => MergeState::Computing,
+            MergeWave::Idle => MergeState::Active,
             MergeWave::LoadingKeySpans(_) => MergeState::LoadingZones,
             MergeWave::Keys(_) => MergeState::FetchingKeys,
             MergeWave::Payloads(_) => MergeState::FetchingPayloads,
@@ -393,22 +383,19 @@ impl<K: MergeKey> Merge<K> {
         self.stats
     }
 
-    /// Return one issued computation. The next step plans dependent reads
-    /// or publishes the batch, keeping output and I/O on the driving thread.
-    pub fn complete(&mut self, result: ComputeResult) -> VortexResult<()> {
-        let _callbacks = crate::sync::CallbackPanicGuard::enter();
-        let output = self
-            .compute
-            .accept(result)?
-            .inspect_err(|_| self.finish())?;
-        self.wave = MergeWave::Ready(output);
-        Ok(())
+    /// Advances the sans-IO $K$-way `Merge` state machine by one step (`0` syscalls, `0` blocking).
+    pub fn step(&mut self, ctx: &mut ExecutionCtx) -> VortexResult<MergeProgress> {
+        self.step_with(ctx, || {})
     }
 
-    /// Advances the sans-IO $K$-way `Merge` state machine by one step (`0` syscalls, `0` blocking).
-    pub fn step(&mut self) -> VortexResult<MergeProgress> {
+    /// Like [`Self::step`], invoking `on_io` whenever reads are queued before synchronous CPU work.
+    pub fn step_with(
+        &mut self,
+        ctx: &mut ExecutionCtx,
+        on_io: impl FnMut(),
+    ) -> VortexResult<MergeProgress> {
         self.started = true;
-        let result = self.drive();
+        let result = self.drive(ctx, on_io);
         if result.is_err() || matches!(result, Ok(MergeProgress::Done)) {
             self.finish();
         }
@@ -426,33 +413,22 @@ impl<K: MergeKey> Merge<K> {
 
     #[cfg(test)]
     pub(super) fn step_inline(&mut self) -> VortexResult<MergeProgress> {
-        loop {
-            match self.step()? {
-                MergeProgress::Compute(work) => self.complete(work.execute())?,
-                progress => return Ok(progress),
-            }
-        }
+        let mut ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
+        self.step(&mut ctx)
     }
 
-    fn drive(&mut self) -> VortexResult<MergeProgress> {
+    fn drive(
+        &mut self,
+        ctx: &mut ExecutionCtx,
+        mut on_io: impl FnMut(),
+    ) -> VortexResult<MergeProgress> {
         loop {
             // Moving the pending work out makes a failed transition terminal.
             // A blocked transition returns the unmodified continuation.
             match std::mem::replace(&mut self.wave, MergeWave::Idle) {
                 MergeWave::Done => return Ok(MergeProgress::Done),
                 MergeWave::Idle => {
-                    return self.plan_next_window(None);
-                }
-                MergeWave::Computing => {
-                    let waiter = self
-                        .compute
-                        .blocked()?
-                        .ok_or_else(|| vortex_err!("missing merge computation"))?;
-                    self.wave = MergeWave::Computing;
-                    return Ok(MergeProgress::Blocked(waiter));
-                }
-                MergeWave::Ready(result) => {
-                    if let Some(progress) = self.resume(result)? {
+                    if let Some(progress) = self.plan_next_window(None, &mut on_io)? {
                         return Ok(progress);
                     }
                 }
@@ -462,7 +438,9 @@ impl<K: MergeKey> Merge<K> {
                         return Ok(MergeProgress::Blocked(waiter));
                     }
                     Continue(inputs) => {
-                        return self.plan_next_window(Some(inputs));
+                        if let Some(progress) = self.plan_next_window(Some(inputs), &mut on_io)? {
+                            return Ok(progress);
+                        }
                     }
                 },
                 MergeWave::Keys(mut pending) => match pending.poll()? {
@@ -472,22 +450,57 @@ impl<K: MergeKey> Merge<K> {
                     }
                     Continue(buffers) => {
                         let (overlap, windows, lists, carried) = pending.work;
-                        let inputs = KeyInputs {
+                        match resolve_key_window(
                             overlap,
                             windows,
                             lists,
                             carried,
                             buffers,
-                            projection: Arc::clone(&self.projection),
-                            canonical_slots: Arc::clone(&self.canonical_slots),
-                            composite_spec: self.composite_spec.clone(),
-                            order: self.order,
-                            policy: self.duplicate_key_policy,
-                        };
-                        self.wave = MergeWave::Computing;
-                        return Ok(MergeProgress::Compute(
-                            self.compute.issue(move |ctx| inputs.resolve(ctx)),
-                        ));
+                            &self.projection,
+                            self.composite_spec.as_ref(),
+                            self.order,
+                            self.duplicate_key_policy,
+                            ctx,
+                        )? {
+                            KeyResolution::MoreReads {
+                                overlap,
+                                windows,
+                                lists,
+                                carried,
+                                requests,
+                            } => {
+                                let reuse = overlap.needs_refill();
+                                self.stats.key_io_requests += requests.len();
+                                self.wave = MergeWave::Keys(self.keys.submit(
+                                    &mut self.next,
+                                    (overlap, windows, lists, carried),
+                                    requests,
+                                    reuse,
+                                ));
+                                on_io();
+                            }
+                            KeyResolution::Done {
+                                overlap,
+                                payload,
+                                stats,
+                            } => {
+                                self.overlap = overlap;
+                                self.stats.record_keys(stats);
+                                let Some((selection, lists, requests)) = payload else {
+                                    self.ahead.retire(self.overlap.as_ref());
+                                    return Ok(MergeProgress::Yield);
+                                };
+                                self.stats.payload_io_requests += requests.len();
+                                self.wave = MergeWave::Payloads(self.payloads.submit(
+                                    &mut self.next,
+                                    (selection, lists, ReadBuffers::empty()),
+                                    requests,
+                                    self.overlap.is_some(),
+                                ));
+                                self.ahead.retire(self.overlap.as_ref());
+                                on_io();
+                            }
+                        }
                     }
                 },
                 MergeWave::Payloads(mut pending) => match pending.poll()? {
@@ -496,184 +509,121 @@ impl<K: MergeKey> Merge<K> {
                         return Ok(MergeProgress::Blocked(waiter));
                     }
                     Continue(new_buffers) => {
-                        let projection = Arc::clone(&self.projection);
-                        let slots = Arc::clone(&self.canonical_slots);
-                        let mode = self.payload_combine_mode;
                         let (selection, mut lists, carried) = pending.work;
-                        self.wave = MergeWave::Computing;
-                        return Ok(MergeProgress::Compute(self.compute.issue(move |ctx| {
-                            let mut buffers = if carried.is_empty() {
-                                new_buffers
-                            } else {
-                                carried.merged(new_buffers)
-                            };
-                            while lists.has_unresolved() {
-                                selection.resolve_lists(
-                                    &projection,
-                                    &mut lists,
-                                    &buffers,
-                                    &slots,
-                                    ctx,
-                                )?;
-                                lists.clear_unresolved();
-                                let next_reqs = selection.reads(&projection, &mut lists)?;
-                                let missing = buffers
-                                    .prepare_reads_in_place(next_reqs)
-                                    .required()
-                                    .to_vec();
-                                if !missing.is_empty() {
-                                    return Ok(MergeOutput::MorePayloadReads {
-                                        selection,
-                                        lists,
-                                        carried: buffers,
-                                        requests: missing,
-                                    });
-                                }
+                        let mut buffers = if carried.is_empty() {
+                            new_buffers
+                        } else {
+                            carried.merged(new_buffers)
+                        };
+                        let mut need_more = None;
+                        while lists.has_unresolved() {
+                            let resolved_any = selection.resolve_lists(
+                                &self.projection,
+                                &mut lists,
+                                &buffers,
+                                ctx,
+                            )?;
+                            lists.clear_unresolved();
+                            let next_reqs = selection.reads(&self.projection, &mut lists)?;
+                            let missing = buffers
+                                .prepare_reads_in_place(next_reqs)
+                                .required()
+                                .to_vec();
+                            if !missing.is_empty() {
+                                need_more = Some(missing);
+                                break;
                             }
-                            selection
-                                .assemble(&projection, mode, &lists, &buffers, &slots, ctx)
-                                .map(MergeOutput::Batch)
-                        })));
+                            if !resolved_any && lists.has_unresolved() {
+                                vortex_error::vortex_bail!(
+                                    "merge payload list resolution made no progress"
+                                );
+                            }
+                        }
+                        if let Some(requests) = need_more {
+                            self.stats.payload_io_requests += requests.len();
+                            self.wave = MergeWave::Payloads(self.payloads.submit(
+                                &mut self.next,
+                                (selection, lists, buffers),
+                                requests,
+                                self.overlap.is_some(),
+                            ));
+                            on_io();
+                            continue;
+                        }
+                        let batch = selection.assemble(
+                            &self.projection,
+                            self.payload_combine_mode,
+                            &mut lists,
+                            &buffers,
+                            ctx,
+                        )?;
+                        self.stats.merged_windows += 1;
+                        self.stats.rows_emitted += batch.len() as u64;
+                        return Ok(MergeProgress::Batch(batch));
                     }
                 },
             }
         }
     }
 
-    fn resume(&mut self, result: MergeOutput<K>) -> VortexResult<Option<MergeProgress>> {
-        match result {
-            MergeOutput::Window {
-                planner,
-                window,
-                metadata,
-            } => {
-                // Metadata, when submitted, used the spare scope. Only
-                // retire it after decoding, before submitting the first keys.
-                if metadata {
-                    self.next.scope.clear();
-                }
-                self.planner = Some(planner);
-                match window {
-                    Window::Passthrough {
-                        source_idx,
-                        source_row_range,
-                    } => {
-                        self.stats.passthrough_zones += 1;
-                        self.stats.passthrough_rows +=
-                            source_row_range.end - source_row_range.start;
-                        return Ok(Some(MergeProgress::PassthroughZone {
-                            source_idx,
-                            plan: Arc::clone(&self.sources[source_idx]),
-                            source_row_range,
-                        }));
-                    }
-                    Window::Keys {
-                        overlap,
-                        windows,
-                        lists,
-                        requests,
-                        reuse,
-                        offers,
-                    } => {
-                        self.stats.key_io_requests += requests.len();
-                        self.wave = MergeWave::Keys(self.keys.submit(
-                            &mut self.next,
-                            (overlap, windows, lists, ReadBuffers::empty()),
-                            requests,
-                            reuse,
-                        ));
-                        self.ahead.issue(self.next.scope.scheduler(), offers);
-                    }
-                }
-            }
-            MergeOutput::MoreKeyReads {
-                overlap,
-                windows,
-                lists,
-                carried,
-                requests,
-            } => {
-                let reuse = overlap.needs_refill();
-                self.stats.key_io_requests += requests.len();
-                self.wave = MergeWave::Keys(self.keys.submit(
-                    &mut self.next,
-                    (overlap, windows, lists, carried),
-                    requests,
-                    reuse,
-                ));
-            }
-            MergeOutput::Keys {
-                overlap,
-                payload,
-                stats,
-            } => {
-                self.overlap = overlap;
-                self.stats.record_keys(stats);
-                let Some((selection, lists, requests)) = payload else {
-                    self.ahead.retire(self.overlap.as_ref());
-                    return Ok(Some(MergeProgress::Yield));
-                };
-                self.stats.payload_io_requests += requests.len();
-                self.wave = MergeWave::Payloads(self.payloads.submit(
-                    &mut self.next,
-                    (selection, lists, ReadBuffers::empty()),
-                    requests,
-                    self.overlap.is_some(),
-                ));
-                self.ahead.retire(self.overlap.as_ref());
-            }
-            MergeOutput::MorePayloadReads {
-                selection,
-                lists,
-                carried,
-                requests,
-            } => {
-                self.stats.payload_io_requests += requests.len();
-                self.wave = MergeWave::Payloads(self.payloads.submit(
-                    &mut self.next,
-                    (selection, lists, carried),
-                    requests,
-                    self.overlap.is_some(),
-                ));
-            }
-            MergeOutput::Batch(batch) => {
-                self.stats.merged_windows += 1;
-                self.stats.rows_emitted += batch.len() as u64;
-                return Ok(Some(MergeProgress::Batch(batch)));
-            }
-        }
-        Ok(None)
-    }
-
     fn plan_next_window(
         &mut self,
         inputs: Option<KeySpanInputs<K>>,
-    ) -> VortexResult<MergeProgress> {
-        if self.overlap.is_none() && self.planner.as_ref().is_some_and(|p| p.exhausted()) {
-            return Ok(MergeProgress::Done);
+        on_io: &mut impl FnMut(),
+    ) -> VortexResult<Option<MergeProgress>> {
+        if self.overlap.is_none() && self.planner.exhausted() {
+            return Ok(Some(MergeProgress::Done));
         }
-        let mut planner = self
-            .planner
-            .take()
-            .ok_or_else(|| vortex_err!("missing merge planner"))?;
+        let metadata = inputs.is_some();
+        if let Some(inputs) = inputs {
+            self.planner.install(inputs.decode(self.order)?);
+        }
         let active = self.overlap.take();
         let scheduler = Arc::clone(self.next.scope.scheduler());
-        let policy = self.duplicate_key_policy;
-        let order = self.order;
-        let page_rows = self.page_rows;
-        let projection = Arc::clone(&self.projection);
-        self.wave = MergeWave::Computing;
-        Ok(MergeProgress::Compute(self.compute.issue(move |_| {
-            let metadata = inputs.is_some();
-            if let Some(inputs) = inputs {
-                planner.install(inputs.decode(order)?);
+        let window = self.planner.prepare(
+            active,
+            self.page_rows,
+            &self.projection,
+            &scheduler,
+            self.duplicate_key_policy,
+        )?;
+        // Metadata, when submitted, used the spare scope. Only
+        // retire it after decoding, before submitting the first keys.
+        if metadata {
+            self.next.scope.clear();
+        }
+        match window {
+            Window::Passthrough {
+                source_idx,
+                source_row_range,
+            } => {
+                self.stats.passthrough_zones += 1;
+                self.stats.passthrough_rows += source_row_range.end - source_row_range.start;
+                Ok(Some(MergeProgress::PassthroughZone {
+                    source_idx,
+                    plan: Arc::clone(&self.sources[source_idx]),
+                    source_row_range,
+                }))
             }
-            let window = planner.prepare(active, page_rows, &projection, &scheduler, policy)?;
-            Ok(MergeOutput::Window {
-                planner,
-                window,
-                metadata,
-            })
-        })))
+            Window::Keys {
+                overlap,
+                windows,
+                lists,
+                requests,
+                reuse,
+                offers,
+            } => {
+                self.stats.key_io_requests += requests.len();
+                self.wave = MergeWave::Keys(self.keys.submit(
+                    &mut self.next,
+                    (overlap, windows, lists, ReadBuffers::empty()),
+                    requests,
+                    reuse,
+                ));
+                self.ahead.issue(self.next.scope.scheduler(), offers);
+                on_io();
+                Ok(None)
+            }
+        }
     }
 }

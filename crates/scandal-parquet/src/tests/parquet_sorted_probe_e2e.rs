@@ -281,12 +281,9 @@ fn run_sorted_probe_batches<K: ProbeKey>(
     let mut batch_idx = 0usize;
     let mut finished_pushed = false;
 
+    let mut ctx = ExecutionCtx::new(ParquetSession::new());
     loop {
-        match sorted_probe.step()? {
-            SortedProbeProgress::Compute(work) => {
-                sorted_probe.complete(work.execute())?;
-                continue;
-            }
+        match sorted_probe.step(&mut ctx)? {
             SortedProbeProgress::NeedInput => {
                 assert!(!finished_pushed, "requested more keys after finish_input");
                 seek_row_hints.push(sorted_probe.earliest_run_cursor().seek_row_hint);
@@ -439,11 +436,7 @@ mod tests {
         let mut ctx = session.create_execution_ctx();
         let mut values = Vec::new();
         loop {
-            match probe.step()? {
-                SortedProbeProgress::Compute(work) => {
-                    probe.complete(work.execute())?;
-                    continue;
-                }
+            match probe.step(&mut ctx)? {
                 SortedProbeProgress::Batch(batch) => {
                     let rows = batch.execute::<StructArray>(&mut ctx)?;
                     assert_eq!(rows.names(), &FieldNames::from(["k", "v"]));
@@ -1292,11 +1285,7 @@ mod tests {
         let mut merged_keys = Vec::new();
         let mut merged_tags = Vec::new();
         loop {
-            match multi_probe.step()? {
-                SortedProbeProgress::Compute(work) => {
-                    multi_probe.complete(work.execute())?;
-                    continue;
-                }
+            match multi_probe.step(&mut exec_ctx)? {
                 SortedProbeProgress::Batch(arr) => {
                     let canon = arr.execute::<StructArray>(&mut exec_ctx)?;
                     let ks = canon

@@ -1603,9 +1603,8 @@ fn duckdb_style_parquet_without_encoding_stats_emits_dict_array() -> VortexResul
             })
             .collect::<VortexResult<Vec<_>>>()?;
         let bufs = scandal::plan::ReadBuffers::from_entries(entries);
-        let slots = scandal::CanonicalSlots::new();
         let mut col_cache = scandal::ColumnCache::new();
-        let mut decode_cx = scandal::plan::DecodeContext::new(&slots, &mut col_cache);
+        let mut decode_cx = scandal::plan::DecodeContext::new(&mut col_cache);
         leaf.decode(rows, &bufs, &mut decode_cx)
     };
 

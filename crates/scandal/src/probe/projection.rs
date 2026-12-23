@@ -15,7 +15,6 @@ use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::io::{IoRequest, IoScope, IoSession};
-use crate::morsel::CanonicalSlots;
 use crate::plan::{
     ColumnSelection, FieldMask, FieldMaskExt, FieldOrdinal, LeafNode, Plan, ReadBuffers, RowSet,
 };
@@ -305,11 +304,7 @@ pub(super) struct ListResolution {
 }
 
 impl ListResolution {
-    pub(super) fn resolve(
-        mut self,
-        slots: &CanonicalSlots,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Self> {
+    pub(super) fn resolve(mut self, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
         for index in mem::take(&mut self.stage.dirty) {
             let sel = &mut self.selections[index];
             let decode = sel
@@ -323,7 +318,6 @@ impl ListResolution {
                 &sel.rows,
                 &sel.masks,
                 &self.stage.reads.buffers,
-                slots,
                 ctx,
             )? {
                 vortex_bail!("probe list metadata unavailable after all inputs completed");
@@ -397,7 +391,6 @@ impl ReadyProjection {
     pub(super) fn decode(
         &mut self,
         id: ProjectionId,
-        slots: &CanonicalSlots,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let sel = &mut self.selections[id.0];
@@ -411,8 +404,7 @@ impl ReadyProjection {
                 &mut self.scratch
             }
         };
-        let arr =
-            decode_cache.decode(&sel.plan, &sel.rows, &sel.masks, &self.buffers, slots, ctx)?;
+        let arr = decode_cache.decode(&sel.plan, &sel.rows, &sel.masks, &self.buffers, ctx)?;
         if arr.len() as u64 != sel.rows.len() {
             vortex_bail!("projected row count changed during probe decode");
         }

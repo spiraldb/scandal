@@ -1,6 +1,7 @@
 //! One pass over the rows, emitting mergeable partials in active-slot order.
 
 use super::*;
+use crate::kernel::float_sum::{FLOAT_SUM_LANES, reduce_lanes_16};
 use crate::plan::{IntegerSum, SumWidth};
 use vortex_array::aggregate_fn::combined::Combined;
 use vortex_array::aggregate_fn::fns::mean::Mean;
@@ -402,14 +403,13 @@ impl Slots<'_> {
         values: impl Iterator<Item = f64>,
     ) -> VortexResult<ArrayRef> {
         let (skip_sum, skip_count) = Self::float_nan_flags(kind);
-        const LANES: usize = 16;
         let mut states = vec![Partial::<f64>::default(); self.counts.len()];
         let mut index = vec![usize::MAX; self.counts.len()];
         let mut lanes = Vec::new();
         for &slot in self.active {
-            if self.counts[slot] >= LANES as u64 {
+            if self.counts[slot] >= FLOAT_SUM_LANES as u64 {
                 index[slot] = lanes.len();
-                lanes.push(([0.0; LANES], 0usize));
+                lanes.push(([0.0; FLOAT_SUM_LANES], 0usize));
             }
         }
         for (&slot, x) in self.rows.iter().zip(values) {
@@ -420,21 +420,14 @@ impl Slots<'_> {
             let x = if nan && skip_sum { 0.0 } else { x };
             if let Some((sums, next)) = lanes.get_mut(index[slot]) {
                 sums[*next] += x;
-                *next = (*next + 1) % LANES;
+                *next = (*next + 1) % FLOAT_SUM_LANES;
             } else {
                 state.sum += x;
             }
         }
         for &slot in self.active {
             if let Some((sums, _)) = lanes.get_mut(index[slot]) {
-                let mut width = LANES;
-                while width > 1 {
-                    width /= 2;
-                    for i in 0..width {
-                        sums[i] += sums[i + width];
-                    }
-                }
-                states[slot].sum = sums[0];
+                states[slot].sum = reduce_lanes_16(sums);
             }
         }
         self.finish_sum(kind, &states)

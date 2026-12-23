@@ -47,20 +47,8 @@ use vortex_session::VortexSession;
 
 use crate::plan::{DynamicExprUpdates, IoContext, ZoneBounds, ZoneSource};
 
-pub(crate) static PRUNE_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-    let session = VortexSession::empty()
-        .with::<vortex_array::dtype::session::DTypeSession>()
-        .with::<vortex_array::session::ArraySession>()
-        .with::<vortex_array::optimizer::kernels::KernelSession>()
-        .with::<vortex_array::scalar_fn::session::ScalarFnSession>()
-        .with::<vortex_array::aggregate_fn::session::AggregateFnSession>()
-        .with::<vortex_array::memory::MemorySession>()
-        .with::<StatsSession>();
-    vortex_expr::initialize(&session);
-    vortex_functions::initialize(&session);
-    EvidenceEvaluator::register_rules(&session);
-    session
-});
+pub(crate) static PRUNE_SESSION: LazyLock<VortexSession> =
+    LazyLock::new(crate::session::new_scan_session);
 
 /// Sound IEEE-754 float falsification without requiring `NanCount` (`R6` Parquet):
 /// under `FloatOrder::Ieee754`, any `<`, `<=`, `>`, `>=`, `==` against a `NaN` row evaluates to
@@ -400,6 +388,7 @@ impl EvidenceEvaluator {
             let stats = session.stats();
             stats.register_rewrite(Ieee754FloatFalsifyRule);
             stats.register_rewrite(LikePrefixSatisfyRule);
+            stats.register_rewrite(super::stats_expr::Utf8PrefixInStatsRule);
             membership::register(session);
             crate::morsel::Shared::register_kernels(session);
         });

@@ -119,7 +119,7 @@ impl Host<'_> {
                 let completion = match &mut actor.worker {
                     Worker::Scan(worker) => worker.complete(result),
                     #[cfg(all(feature = "merge", feature = "probe"))]
-                    Worker::Op(op) => op.complete(result),
+                    Worker::Op(_) => unreachable!("probe/merge execute synchronously"),
                 };
                 match completion {
                     Ok(()) => Ok(Observed::Ok),

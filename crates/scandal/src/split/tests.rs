@@ -2,7 +2,6 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::WindowedPlan;
 use crate::io::{IoLimits, IoScheduler};
 use crate::plan::{AsyncLeafNode, FieldMask, ZoneBounds, ZoneSource};
 use futures::future::BoxFuture;
@@ -378,7 +377,7 @@ fn estimated_prefix_cannot_address_an_exact_child() -> VortexResult<()> {
             RowIdLeaf::new(5, 2).into_plan(),
         ],
     )?;
-    assert!(WindowedPlan::slice(&plan, 5..7).is_err());
+    assert!(plan.slice(5..7).is_err());
     assert!(Splitter::builder(plan, 2).start().is_err());
     Ok(())
 }
@@ -426,7 +425,7 @@ async fn deferred_windows_keep_parent_positions_and_local_deletes() -> VortexRes
     let mut session = scope.session();
     let mut io = IoContext::new(&scope, &mut session);
     let async_leaf = Arc::new(Plan::AsyncLeaf(Arc::new(Groups)));
-    let window = WindowedPlan::slice(&async_leaf, 1..4)?;
+    let window = async_leaf.slice(1..4)?;
     let Plan::AsyncLeaf(node) = window.as_ref() else {
         vortex_bail!("expected async leaf window")
     };
@@ -434,7 +433,7 @@ async fn deferred_windows_keep_parent_positions_and_local_deletes() -> VortexRes
     assert_eq!(node.execute(&rows, &[], &mut io).await?.len(), 2);
 
     let lazy = Arc::new(Plan::Lazy(Arc::new(File::QueryAware)));
-    let window = WindowedPlan::slice(&lazy, 3..5)?;
+    let window = lazy.slice(3..5)?;
 
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(&DTYPE)).with_deletes(
         Arc::new(ResolvedDeleteSource::new(RowSet::from_range(1..2))),

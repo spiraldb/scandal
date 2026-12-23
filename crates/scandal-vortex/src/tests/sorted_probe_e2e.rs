@@ -254,12 +254,9 @@ fn run_sorted_probe_batches<K: ProbeKey>(
     let mut batch_idx = 0usize;
     let mut finished = false;
 
+    let mut ctx = make_vortex_session().create_execution_ctx();
     loop {
-        match sorted_probe.step()? {
-            SortedProbeProgress::Compute(work) => {
-                sorted_probe.complete(work.execute())?;
-                continue;
-            }
+        match sorted_probe.step(&mut ctx)? {
             SortedProbeProgress::Batch(arr) => out_batches.push(arr),
             SortedProbeProgress::Yield => {}
             SortedProbeProgress::Blocked(_) => {
@@ -874,11 +871,7 @@ fn sorted_probe_key_ordered_overlapping_multi_file_runs() -> VortexResult<()> {
     let mut emitted_keys = Vec::new();
     let mut exec_ctx = session.create_execution_ctx();
     loop {
-        match sorted_probe.step()? {
-            SortedProbeProgress::Compute(work) => {
-                sorted_probe.complete(work.execute())?;
-                continue;
-            }
+        match sorted_probe.step(&mut exec_ctx)? {
             SortedProbeProgress::Batch(arr) => {
                 let canon = arr.execute::<Canonical>(&mut exec_ctx)?.into_array();
                 let st = canon.execute::<StructArray>(&mut exec_ctx)?;

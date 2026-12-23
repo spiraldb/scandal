@@ -1025,7 +1025,7 @@ fn utf8_prefix_in_single_pass_handles_ascii_multibyte_short_nulls_and_dict()
     };
     let rendered = format!("{}", pred.expr());
     assert!(
-        rendered.contains("scandal.df.utf8_prefix_in"),
+        rendered.contains("scandal.utf8_prefix_in"),
         "expected native Utf8PrefixIn kernel for 7 prefixes, got {rendered}"
     );
     let bound = pred.bind(&root_dt)?;
@@ -1067,9 +1067,9 @@ fn utf8_prefix_in_single_pass_handles_ascii_multibyte_short_nulls_and_dict()
         vortex_array::arrays::PrimitiveArray::from_iter([0u32, 1, 2, 3, 4, 5, 6, 7, 8])
             .into_array();
     let dict_arr = DictArray::try_new(dict_codes, phone_arr)?.into_array();
-    let direct_opts = super::string_prefix::Utf8PrefixInOptions::new(2, &q22_needles, &[]);
+    let direct_opts = scandal::expr::Utf8PrefixInOptions::new(2, &q22_needles, &[]);
     let direct_expr = scandal::plan::ScalarFnExprExt::new_expr(
-        &super::string_prefix::Utf8PrefixIn,
+        &scandal::expr::Utf8PrefixIn,
         direct_opts,
         [vortex_expr::root()],
     );

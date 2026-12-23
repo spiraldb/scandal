@@ -285,6 +285,7 @@ fn open_scan_stream(
         .inner
         .scan_builder(plan, request, scan_order.into())
         .map_err(|e| (ScandalStatus::Internal, format!("failed to bind scan: {e}")))?
+        .with_session(rt.session.clone())
         .with_expected_workers(num_workers);
     if options.limit >= 0 {
         let lim = u64::try_from(options.limit).unwrap_or(u64::MAX);

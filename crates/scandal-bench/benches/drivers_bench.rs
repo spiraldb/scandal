@@ -931,11 +931,7 @@ fn run_sorted_probe_worker_blocking(
     let mut inline_reads = Vec::with_capacity(8);
 
     loop {
-        match sorted_probe.step()? {
-            SortedProbeProgress::Compute(work) => {
-                sorted_probe.complete(work.execute())?;
-                continue;
-            }
+        match sorted_probe.step(&mut exec_ctx)? {
             SortedProbeProgress::Batch(arr) => {
                 let arrow = match vortex_arrow_field {
                     Some(f) => arr.execute_arrow(Some(f), &mut exec_ctx)?,
@@ -1741,12 +1737,9 @@ async fn bench_scandal_merge(
         let mut first_batch_ms = None;
         let mut passthrough_rows = 0usize;
         let mut batch_rows = 0usize;
+        let mut mctx = session.create_execution_ctx();
         loop {
-            match merge.step()? {
-                MergeProgress::Compute(work) => {
-                    merge.complete(work.execute())?;
-                    continue;
-                }
+            match merge.step(&mut mctx)? {
                 MergeProgress::PassthroughZone {
                     source_row_range, ..
                 } => {

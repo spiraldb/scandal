@@ -1,4 +1,4 @@
-//! Sub-plan row windowing (`WindowedPlan`, `WindowedFieldSource`, `WindowedLeaf`, `ResolvedDeleteSource`).
+//! Sub-plan row windowing (`Plan::slice`, `WindowedFieldSource`, `WindowedLeaf`, `ResolvedDeleteSource`).
 //!
 //! Uses only standard `Plan` variants and the 6 core traits (`LeafNode`, `FieldSource`,
 //! `DeleteSource`) so any `Split::plan` produced by `Splitter` executes directly in `Scan` with
@@ -149,7 +149,7 @@ impl DeleteSource for ResolvedKeepDeleteSource {
 
 /// [`DeleteSource`] restricted to a contiguous sub-window `[window.start .. window.end)` of `deletes`,
 /// shifting row coordinates between local `0..win_len` and parent `window.start..window.end` on
-/// lazy `fetch_deleted` so lazy `Plan::Deleted` nodes are never stripped by [`WindowedPlan::slice`].
+/// lazy `fetch_deleted` so lazy `Plan::Deleted` nodes are never stripped by [`Plan::slice`].
 #[derive(Debug)]
 pub(crate) struct WindowedDeleteSource {
     deletes: Arc<dyn DeleteSource>,
@@ -346,7 +346,7 @@ impl WindowedFieldSource {
     }
 
     fn slice(&self, field: &Arc<Plan>) -> VortexResult<Arc<Plan>> {
-        let sliced = WindowedPlan::slice(field, self.window.clone())?;
+        let sliced = field.slice(self.window.clone())?;
         Ok(zones::WindowedZones::attach(field, sliced, &self.window))
     }
 
@@ -458,7 +458,7 @@ impl FieldSource for WindowedFieldSource {
         let sliced = self
             .fields
             .validity()?
-            .map(|p| WindowedPlan::slice(&p, self.window.clone()))
+            .map(|p| p.slice(self.window.clone()))
             .transpose()?;
         let _ = self.validity_cache.set(sliced.clone());
         Ok(self.validity_cache.get().map_or(sliced, Clone::clone))
@@ -478,27 +478,24 @@ impl FieldSource for WindowedFieldSource {
     }
 }
 
-/// Structural `Plan` slicing, `DType` extraction, `SeekGranularity` inspection, and `ObjectId` discovery.
-pub struct WindowedPlan;
-
-impl WindowedPlan {
+impl Plan {
     /// Returns a self-contained `Arc<Plan>` restricted to `[window.start .. window.end)`.
     ///
-    /// Fast path: returns `Arc::clone(plan)` with zero wrapper allocation when `window` covers `0..plan.row_domain().estimated_rows()`.
+    /// Fast path: returns `Arc::clone(self)` with zero wrapper allocation when `window` covers `0..self.row_domain().exact_rows()`.
     /// Estimated extents cannot locate a window, even if the estimate matches its end.
-    pub fn slice(plan: &Arc<Plan>, window: Range<u64>) -> VortexResult<Arc<Plan>> {
-        let Some(total) = plan.row_domain().exact_rows() else {
+    pub fn slice(self: &Arc<Self>, window: Range<u64>) -> VortexResult<Arc<Self>> {
+        let Some(total) = self.row_domain().exact_rows() else {
             vortex_bail!("windowing requires exact physical row counts");
         };
         let start = window.start.min(total);
         let end = window.end.min(total).max(start);
         let clamped = start..end;
         if clamped == (0..total) {
-            return Ok(Arc::clone(plan));
+            return Ok(Arc::clone(self));
         }
         let win_len = clamped.end - clamped.start;
 
-        Ok(match plan.as_ref() {
+        Ok(match self.as_ref() {
             Plan::Empty { dtype } => Arc::new(Plan::Empty {
                 dtype: dtype.clone(),
             }),
@@ -527,11 +524,11 @@ impl WindowedPlan {
                 shared_values,
                 ..
             } => Arc::new(
-                Plan::dict(Self::slice(codes, clamped)?, Arc::clone(values), *share_id)
+                Plan::dict(codes.slice(clamped)?, Arc::clone(values), *share_id)
                     .with_shared_values(*shared_values),
             ),
             Plan::Zoned { data, zones } => {
-                let sliced = Self::slice(data, clamped.clone())?;
+                let sliced = data.slice(clamped.clone())?;
                 match zones
                     .partition(data)
                     .and_then(|source| source.window(clamped))
@@ -540,14 +537,14 @@ impl WindowedPlan {
                     None => sliced,
                 }
             }
-            Plan::Indexed { data, .. } => Self::slice(data, clamped)?,
+            Plan::Indexed { data, .. } => data.slice(clamped)?,
             Plan::Visibility {
                 data,
                 visibility: crate::plan::RowVisibility::Preloaded(restriction),
             } => {
                 restriction.validate(data)?;
                 Arc::new(Plan::selected(
-                    Self::slice(data, clamped.clone())?,
+                    data.slice(clamped.clone())?,
                     restriction.local(RowSpan::new(clamped)),
                 ))
             }
@@ -555,10 +552,10 @@ impl WindowedPlan {
                 data,
                 visibility: crate::plan::RowVisibility::Deferred(deletes),
             } => {
-                let sliced_data = Self::slice(data, clamped.clone())?;
+                let sliced_data = data.slice(clamped.clone())?;
                 match deletes.preloaded() {
                     PreloadedDeletes::Excluded(mask) => {
-                        let local_del = Self::slice_row_set(mask, &clamped);
+                        let local_del = RowSpan::new(clamped).selection_to_local(mask);
                         if local_del.is_empty() {
                             sliced_data
                         } else {
@@ -569,7 +566,7 @@ impl WindowedPlan {
                         }
                     }
                     PreloadedDeletes::Included(keep) => {
-                        let local_keep = Self::slice_row_set(keep, &clamped);
+                        let local_keep = RowSpan::new(clamped).selection_to_local(keep);
                         if local_keep.len() == win_len {
                             sliced_data
                         } else {
@@ -597,7 +594,7 @@ impl WindowedPlan {
                     }
                     let local = span.range_to_local(clamped.clone());
                     if !local.is_empty() {
-                        sliced_children.push(Self::slice(child, local)?);
+                        sliced_children.push(child.slice(local)?);
                     }
                 }
                 if sliced_children.len() == 1
@@ -623,11 +620,11 @@ impl WindowedPlan {
                                 vortex_error::vortex_err!("list offset window overflow")
                             })?
                         };
-                        ListMapping::Offsets(Self::slice(offsets, offsets_win)?)
+                        ListMapping::Offsets(offsets.slice(offsets_win)?)
                     }
                     ListMapping::Views { offsets, sizes } => ListMapping::Views {
-                        offsets: Self::slice(offsets, clamped.clone())?,
-                        sizes: Self::slice(sizes, clamped.clone())?,
+                        offsets: offsets.slice(clamped.clone())?,
+                        sizes: sizes.slice(clamped.clone())?,
                     },
                 };
                 Arc::new(Plan::List {
@@ -635,10 +632,7 @@ impl WindowedPlan {
                     dtype: dtype.clone(),
                     mapping,
                     elements: Arc::clone(elements),
-                    validity: validity
-                        .as_ref()
-                        .map(|v| Self::slice(v, clamped))
-                        .transpose()?,
+                    validity: validity.as_ref().map(|v| v.slice(clamped)).transpose()?,
                 })
             }
             Plan::Lazy(node) => Arc::new(Plan::Lazy(Arc::new(deferred::Window {
@@ -652,22 +646,10 @@ impl WindowedPlan {
         })
     }
 
-    /// Slices `rows` to `window` and shifts surviving coordinates into `0..(window.end - window.start)`.
-    #[must_use]
-    pub fn slice_row_set(rows: &RowSet, window: &Range<u64>) -> RowSet {
-        RowSpan::new(window.clone()).selection_to_local(rows)
-    }
-
-    /// Returns the logical type of the plan.
-    #[must_use]
-    pub fn dtype(plan: &Plan) -> DType {
-        plan.dtype().clone()
-    }
-
     /// Inspect stored seek hints, sampling the first field of a struct.
     #[must_use]
-    pub fn seek_granularity(plan: &Plan) -> SeekGranularity {
-        match plan {
+    pub fn seek_granularity(&self) -> SeekGranularity {
+        match self {
             Plan::Leaf(leaf) => leaf.seekable_granularity(),
             Plan::Struct { fields, .. } => {
                 if let Some(hint) = fields.seek_granularity() {
@@ -677,48 +659,48 @@ impl WindowedPlan {
                 if let Ok(cols) = fields.field_plans(&masks)
                     && let Some((_, first)) = cols.first()
                 {
-                    Self::seek_granularity(first)
+                    first.seek_granularity()
                 } else {
                     SeekGranularity::Row
                 }
             }
-            Plan::Dict { codes, .. } => Self::seek_granularity(codes),
+            Plan::Dict { codes, .. } => codes.seek_granularity(),
             Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
-            | Plan::Visibility { data, .. } => Self::seek_granularity(data),
+            | Plan::Visibility { data, .. } => data.seek_granularity(),
             Plan::Concat(seq @ PartitionSequence::OnDemand(_)) => {
                 if seq.partition_count() > 0
                     && let Ok(first) = seq.partition_plan(0, None)
                 {
-                    Self::seek_granularity(&first)
+                    first.seek_granularity()
                 } else {
                     SeekGranularity::Row
                 }
             }
             Plan::Concat(PartitionSequence::Stored(children)) => {
                 for c in children {
-                    if Self::seek_granularity(c) == SeekGranularity::RowGroup {
+                    if c.seek_granularity() == SeekGranularity::RowGroup {
                         return SeekGranularity::RowGroup;
                     }
                 }
                 SeekGranularity::Row
             }
-            Plan::List { mapping, .. } => Self::seek_granularity(mapping.offsets()),
+            Plan::List { mapping, .. } => mapping.offsets().seek_granularity(),
             Plan::Lazy(_) | Plan::AsyncLeaf(_) => SeekGranularity::RowGroup,
             Plan::Empty { .. } => SeekGranularity::Row,
         }
     }
 
-    /// Returns format-supplied [`SplitAdvice`] for `plan`, peeling wrapper nodes.
+    /// Returns format-supplied [`SplitAdvice`] for `self`, peeling wrapper nodes.
     #[must_use]
-    pub fn split_advice(plan: &Plan, masks: &[FieldMask]) -> Option<SplitAdvice> {
-        match plan {
+    pub fn split_advice(&self, masks: &[FieldMask]) -> Option<SplitAdvice> {
+        match self {
             Plan::Leaf(leaf) => Some(leaf.split_advice()),
             Plan::Struct { fields, .. } => fields.split_advice(masks),
-            Plan::Dict { codes, .. } => Self::split_advice(codes, masks),
+            Plan::Dict { codes, .. } => codes.split_advice(masks),
             Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
-            | Plan::Visibility { data, .. } => Self::split_advice(data, masks),
+            | Plan::Visibility { data, .. } => data.split_advice(masks),
             Plan::Empty { .. }
             | Plan::Concat(_)
             | Plan::List { .. }
@@ -731,17 +713,17 @@ impl WindowedPlan {
     ///
     /// Probes at most `FieldOrdinal(0)` per struct chunk with a 1-row `RowSet` (pure synchronous 0-I/O check!).
     #[must_use]
-    pub fn discover_single_object(plan: &Plan) -> Option<ObjectId> {
+    pub fn discover_single_object(&self) -> Option<ObjectId> {
         let mut found: Option<ObjectId> = None;
-        if Self::visit_objects(plan, &mut found) {
+        if self.visit_objects(&mut found) {
             found
         } else {
             None
         }
     }
 
-    fn visit_objects(plan: &Plan, found: &mut Option<ObjectId>) -> bool {
-        match plan {
+    fn visit_objects(&self, found: &mut Option<ObjectId>) -> bool {
+        match self {
             Plan::Empty { .. } => true,
             Plan::Leaf(leaf) => {
                 let n = leaf.row_count();
@@ -784,7 +766,7 @@ impl WindowedPlan {
                     }
                     if let Ok(cols) = fields.field_plans(&masks) {
                         for (_, f_plan) in cols {
-                            if !Self::visit_objects(&f_plan, found) {
+                            if !f_plan.visit_objects(found) {
                                 return false;
                             }
                         }
@@ -796,11 +778,11 @@ impl WindowedPlan {
                 true
             }
             Plan::Dict { codes, values, .. } => {
-                Self::visit_objects(codes, found) && Self::visit_objects(values, found)
+                codes.visit_objects(found) && values.visit_objects(found)
             }
             Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
-            | Plan::Visibility { data, .. } => Self::visit_objects(data, found),
+            | Plan::Visibility { data, .. } => data.visit_objects(found),
             // Resolving descriptors just to guess the source can open pruned
             // partitions. Discover object IDs after selecting children instead.
             Plan::Concat(PartitionSequence::OnDemand(_)) => false,
@@ -811,7 +793,7 @@ impl WindowedPlan {
                 // Check all children if <= 32; otherwise sample head, midpoint, and tail in O(1).
                 if children.len() <= 32 {
                     for c in children {
-                        if !Self::visit_objects(c, found) {
+                        if !c.visit_objects(found) {
                             return false;
                         }
                     }
@@ -819,7 +801,7 @@ impl WindowedPlan {
                 } else {
                     let sample_limit = children.len().min(8);
                     for c in &children[..sample_limit] {
-                        if !Self::visit_objects(c, found) {
+                        if !c.visit_objects(found) {
                             return false;
                         }
                         if found.is_some() {
@@ -827,8 +809,8 @@ impl WindowedPlan {
                         }
                     }
                     let mid = children.len() / 2;
-                    Self::visit_objects(&children[mid], found)
-                        && Self::visit_objects(&children[children.len() - 1], found)
+                    children[mid].visit_objects(found)
+                        && children[children.len() - 1].visit_objects(found)
                 }
             }
             Plan::List {
@@ -837,11 +819,9 @@ impl WindowedPlan {
                 validity,
                 ..
             } => {
-                mapping.columns().all(|p| Self::visit_objects(p, found))
-                    && validity
-                        .as_deref()
-                        .is_none_or(|p| Self::visit_objects(p, found))
-                    && Self::visit_objects(elements, found)
+                mapping.columns().all(|p| p.visit_objects(found))
+                    && validity.as_deref().is_none_or(|p| p.visit_objects(found))
+                    && elements.visit_objects(found)
             }
             Plan::Lazy(_) | Plan::AsyncLeaf(_) => true,
         }
@@ -873,7 +853,7 @@ mod tests {
     };
     use crate::scan::{Scan, ScanOrder, ScanWorkerProgress};
 
-    use super::{ResolvedDeleteSource, WindowedPlan};
+    use super::ResolvedDeleteSource;
 
     #[derive(Debug)]
     struct ObjectBackedTestLeaf {
@@ -969,10 +949,7 @@ mod tests {
             zoned_plan,
             Arc::new(ResolvedDeleteSource::new(RowSet::from_range(0..10))),
         ));
-        assert_eq!(
-            WindowedPlan::discover_single_object(&deleted_plan),
-            Some(obj_a)
-        );
+        assert_eq!(deleted_plan.discover_single_object(), Some(obj_a));
 
         // Leading fields 0 and 1 cached in RAM (`ConstantLeaf` emits 0 reads), field 2 object-backed:
         let i64_dt = DType::Primitive(PType::I64, Nullability::NonNullable);
@@ -999,7 +976,7 @@ mod tests {
                 ],
             }),
         });
-        assert_eq!(WindowedPlan::discover_single_object(&st_plan), Some(obj_a));
+        assert_eq!(st_plan.discover_single_object(), Some(obj_a));
 
         // Multi-object `PartitionList` must return `None`:
         let other_leaf = Arc::new(Plan::Leaf(Arc::new(ObjectBackedTestLeaf {
@@ -1018,7 +995,7 @@ mod tests {
                 other_leaf,
             ],
         );
-        assert_eq!(WindowedPlan::discover_single_object(&multi), None);
+        assert_eq!(multi.discover_single_object(), None);
     }
 
     #[derive(Debug)]
@@ -1099,13 +1076,13 @@ mod tests {
                 keep: RowSet::from_indices(vec![1, 4, 6, 8]).unwrap(),
             }),
         ));
-        let sliced_included = WindowedPlan::slice(&included_plan, 3..9)?;
+        let sliced_included = included_plan.slice(3..9)?;
         assert_eq!(drain_scan_u64(sliced_included), vec![4, 6, 8]);
 
         // 2. `PreloadedDeletes::Lazy` (deletes odd parent rows `{1, 3, 5, 7, 9}`) sliced to `[3..8)`
         //    must shift local `0..5` -> parent `3..8`, delete `{3, 5, 7}`, and emit `{4, 6}`!
         let lazy_plan = Arc::new(Plan::deleted(base_leaf, Arc::new(LazyOddDeleteSource)));
-        let sliced_lazy = WindowedPlan::slice(&lazy_plan, 3..8)?;
+        let sliced_lazy = lazy_plan.slice(3..8)?;
         assert_eq!(drain_scan_u64(sliced_lazy), vec![4, 6]);
         Ok(())
     }
@@ -1202,7 +1179,7 @@ mod tests {
         let leaf = Arc::new(Plan::Leaf(Arc::new(NativeSliceableTestLeaf {
             window: 0..100,
         })));
-        let sliced = WindowedPlan::slice(&leaf, 20..50)?;
+        let sliced = leaf.slice(20..50)?;
         let Plan::Leaf(sliced_leaf) = sliced.as_ref() else {
             return Err(vortex_error::vortex_err!("expected Plan::Leaf"));
         };
@@ -1229,7 +1206,7 @@ mod tests {
                 Plan::dict(Arc::clone(&codes), Arc::clone(&values), ShareId(7))
                     .with_shared_values(shared),
             );
-            let sliced = WindowedPlan::slice(&dict, 10..40)?;
+            let sliced = dict.slice(10..40)?;
             match sliced.as_ref() {
                 Plan::Dict { shared_values, .. } => assert_eq!(*shared_values, shared),
                 other => {

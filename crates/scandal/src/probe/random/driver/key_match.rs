@@ -18,7 +18,6 @@ use vortex_mask::Mask;
 use crate::kernel::probe::dynamic_key::{DynamicValue, DynamicValueRef, WaveKeyMap};
 use crate::kernel::probe::vbv_bytes;
 use crate::kernel::{SortDirection, SortOrder};
-use crate::morsel::CanonicalSlots;
 use crate::plan::{FieldOrdinal, KeySlice, RowSet};
 use crate::probe::projection::{ProbeOutput, ReadyProjection, logical_keys};
 use crate::probe::random::batch::CompositeKey;
@@ -34,7 +33,6 @@ impl KeySchema {
         &self,
         tasks: &[KeyChunkTask],
         mut wave: ReadyProjection,
-        slots: &CanonicalSlots,
         columns: &ProbeOutput,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Payload> {
@@ -54,7 +52,7 @@ impl KeySchema {
                 wave.narrow(id, &bounded)?;
             }
 
-            let batch = wave.decode(id, slots, ctx)?;
+            let batch = wave.decode(id, ctx)?;
             let decoded_key_cols =
                 logical_keys(batch, wave.plan(id), self.key_cols.iter().copied(), ctx)?;
 

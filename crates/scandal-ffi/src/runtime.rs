@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use scandal::host::HostIoDriver;
+use scandal::session::ScanSessionExt;
 use scandal::{CoalesceConfig, IoLimits, ObjectSpec};
 use scandal_parquet::ParquetSession;
 use scandal_tokio::ScanRuntime;
@@ -26,13 +27,12 @@ const DEFAULT_MAX_CONCURRENT_OPS: usize = 8;
 /// Maximum completed I/O requests drained per synchronous `HostIoDriver::drive_sync` poll.
 pub(crate) const SYNC_DRIVE_POLL_BATCH: usize = 64;
 
-/// Opaque runtime handle owning `ScanRuntime`, shared format sessions, and the configured `HostIoDriver`.
+/// Opaque runtime handle owning `ScanRuntime`, the unified `VortexSession`, and the configured `HostIoDriver`.
 pub struct ScandalRuntime {
     pub(crate) inner: Arc<ScanRuntime>,
     pub(crate) callback_driver: Option<Arc<CallbackIoDriver>>,
     pub(crate) max_concurrent_ops: usize,
-    pub(crate) vortex_session: VortexSession,
-    pub(crate) parquet_session: VortexSession,
+    pub(crate) session: VortexSession,
 }
 
 impl ScandalRuntime {
@@ -41,12 +41,13 @@ impl ScandalRuntime {
         callback_driver: Option<Arc<CallbackIoDriver>>,
         max_concurrent_ops: usize,
     ) -> Self {
+        let session = VortexSession::default().with_scan_plugins();
+        ParquetSession::register(&session);
         Self {
             inner,
             callback_driver,
             max_concurrent_ops,
-            vortex_session: VortexSession::default(),
-            parquet_session: ParquetSession::new(),
+            session,
         }
     }
     fn validate_limits(

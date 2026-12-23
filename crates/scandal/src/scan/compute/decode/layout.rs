@@ -88,7 +88,7 @@ impl Decoder<'_> {
             ),
         )?;
         let slots = self.bindings.canonical_slots;
-        let program = self.bindings.program;
+        let program_present = self.bindings.program.is_some();
         let full_values = scope.masks.iter().any(FieldMask::matches_all);
         let mut decode_values = || {
             let rows = values.dictionary_value_rows()?;
@@ -97,7 +97,10 @@ impl Decoder<'_> {
                 DecodeScope::physical(&rows, scope.masks, &scope.path.push(PlanStep::DictValues)),
             )
         };
-        let values_arr = if program.is_some() && full_values {
+        let values_arr = if let Some(slots) = slots
+            && program_present
+            && full_values
+        {
             slots.get_or_decode_values(share_id, values, || decode_values().map(Shared::wrap))?
         } else {
             decode_values()?

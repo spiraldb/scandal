@@ -1,9 +1,8 @@
-//! Native Vortex wrapping integer arithmetic (`+`, `-`, `*`) matching DataFusion's default
-//! (`fail_on_overflow = false`) semantics without any Arrow↔Vortex roundtrip.
+//! Native Vortex wrapping integer arithmetic (`+`, `-`, `*`) matching two's-complement wrapping
+//! semantics (e.g. DataFusion `fail_on_overflow = false`) without Arrow↔Vortex roundtrips.
 
 use std::fmt;
 
-use scandal::plan::{Arity, ChildName, ExecutionArgs, ScalarFnExprExt, ScalarFnId, ScalarFnVTable};
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::{Constant, ConstantArray, Dict, DictArray, PrimitiveArray};
 use vortex_array::dtype::{DType, NativePType, Nullability};
@@ -11,17 +10,18 @@ use vortex_array::expr::BoundExpression;
 use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar::{NumericOperator, Scalar};
 use vortex_array::scalar_fn::builtin::numeric::Numeric;
+use vortex_array::scalar_fn::{Arity, ChildName, ExecutionArgs, ScalarFnId, ScalarFnVTable};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_integer_ptype};
 use vortex_buffer::BufferMut;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
-use vortex_expr::{Expression, root};
+use vortex_expr::{Expression, ScalarFnExprExt, root};
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
-/// Wrapping integer binary operator matching DataFusion's `fail_on_overflow = false`.
+/// Wrapping integer binary operator matching two's-complement overflow semantics.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum WrappingIntOp {
+pub enum WrappingIntOp {
     Add,
     Sub,
     Mul,
@@ -38,15 +38,15 @@ impl fmt::Display for WrappingIntOp {
 }
 
 /// Native Vortex `ScalarFnVTable` executing wrapping integer `+`, `-`, `*` directly on Vortex
-/// `Constant`, `Dict`, and `PrimitiveArray` slices without Arrow conversion.
+/// `Constant`, `Dict`, and `PrimitiveArray` slices without host conversion.
 #[derive(Clone, Debug)]
-pub(crate) struct WrappingIntMath;
+pub struct WrappingIntMath;
 
 impl ScalarFnVTable for WrappingIntMath {
     type Options = WrappingIntOp;
 
     fn id(&self) -> ScalarFnId {
-        static ID: CachedId = CachedId::new("scandal.df.wrapping_int_math");
+        static ID: CachedId = CachedId::new("scandal.wrapping_int_math");
         *ID
     }
 
@@ -307,10 +307,8 @@ fn apply_array_array<T: WrappingInt>(
 /// Rewrites every integer `Binary(Add | Sub | Mul)` node in `expr` (verified via binding against
 /// `schema_dtype`) into native [`WrappingIntMath`], leaving floating-point, decimal, and
 /// comparison operators untouched.
-pub(crate) fn rewrite_wrapping_int_math(
-    expr: Expression,
-    schema_dtype: &DType,
-) -> Option<Expression> {
+#[must_use]
+pub fn rewrite_wrapping_int_math(expr: Expression, schema_dtype: &DType) -> Option<Expression> {
     let bound = expr.bind(schema_dtype).ok()?;
     rewrite_bound(&bound).ok()
 }

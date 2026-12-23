@@ -1,153 +1,89 @@
-//! Pure point lookup stages exchange owned selections with the driver.
-//! The physical file index has no pending reads or execution resources.
-use super::key_match::WaveIndex;
-use super::prereqs::{Answer, Prerequisites, Request};
-use super::{
-    ChunkRequest, CompositeKey, FileEntry, KeyChunkTask, Payload, RandomProbe, RandomProbeBatch,
-    RandomProbePhase, RandomProbeProgress,
-};
+//! Synchronous point-lookup matching, zone pruning, and projection polling for [`RandomProbe`].
+use std::sync::Arc;
+
+use vortex_array::ExecutionCtx;
+use vortex_error::VortexResult;
+
 use crate::kernel::SortOrder;
 use crate::plan::{ColumnSelection, FieldOrdinal, RowSet};
-use crate::probe::projection::{ListResolution, ProbeOutput, ProjectionBatch, ProjectionPoll};
-use std::mem;
-use std::sync::Arc;
-use vortex_error::{VortexError, VortexResult, vortex_bail};
+use crate::probe::projection::{ProbeOutput, ProjectionBatch, ProjectionPoll};
+
+use super::key_match::WaveIndex;
+use super::prereqs::{Answer, PrereqOutcome, Prerequisites};
+use super::{
+    ChunkRequest, CompositeKey, FileEntry, KeyChunkTask, Payload, RandomProbe, RandomProbePhase,
+    RandomProbeProgress,
+};
 
 #[derive(Default)]
 pub(super) struct KeyCandidates {
-    tasks: Vec<KeyChunkTask>,
-    wave: ProjectionBatch,
-    zones_touched: u64,
-    zones_pruned: u64,
-}
-
-pub(super) enum RandomOutput {
-    InvalidWave(Vec<FileEntry>, VortexError),
-    Resolved(Vec<FileEntry>, VortexResult<Prerequisites>),
-    Request(Vec<FileEntry>, Prerequisites, Request),
-    Continue(Vec<FileEntry>, Prerequisites),
-    Rows(Vec<FileEntry>, usize, Payload),
-    Keys(Vec<FileEntry>, usize, KeyCandidates),
-    Format(crate::plan::FormatReply),
-    Lists(ListResolution),
-    Matches(usize, Payload),
-    Batch(RandomProbeBatch),
+    pub(super) tasks: Vec<KeyChunkTask>,
+    pub(super) wave: ProjectionBatch,
+    pub(super) zones_touched: u64,
+    pub(super) zones_pruned: u64,
 }
 
 impl RandomProbe {
     pub(super) fn poll_wave(
         &mut self,
         wave: &mut ProjectionBatch,
+        ctx: &mut ExecutionCtx,
+        on_io: &mut impl FnMut(),
     ) -> VortexResult<Option<RandomProbeProgress>> {
-        let mut submitted = 0;
-        let result = wave.poll(
-            &self.cache,
-            &self.io_scope,
-            &mut self.io_session,
-            &mut submitted,
-        );
-        self.stats.io_targets_fetched += submitted as u64;
-        Ok(match result? {
-            ProjectionPoll::Ready => None,
-            ProjectionPoll::Format(job) => Some(RandomProbeProgress::Compute(
-                self.compute
-                    .issue(move |ctx| Ok(RandomOutput::Format(job.run(ctx)))),
-            )),
-            ProjectionPoll::Blocked(waiter) => Some(RandomProbeProgress::Blocked(waiter)),
-            ProjectionPoll::Lists(lists) => {
-                let slots = Arc::clone(&self.canonical_slots);
-                Some(RandomProbeProgress::Compute(self.compute.issue(
-                    move |ctx| lists.resolve(&slots, ctx).map(RandomOutput::Lists),
-                )))
+        loop {
+            let mut submitted = 0;
+            let result = wave.poll(
+                &self.cache,
+                &self.io_scope,
+                &mut self.io_session,
+                &mut submitted,
+            );
+            self.stats.io_targets_fetched += submitted as u64;
+            match result? {
+                ProjectionPoll::Ready => return Ok(None),
+                ProjectionPoll::Format(job) => {
+                    on_io();
+                    job.run(ctx).deliver();
+                }
+                ProjectionPoll::Blocked(waiter) => {
+                    return Ok(Some(RandomProbeProgress::Blocked(waiter)));
+                }
+                ProjectionPoll::Lists(lists) => {
+                    on_io();
+                    let resolved = lists.resolve(ctx)?;
+                    wave.resume_lists(resolved)?;
+                }
             }
-        })
-    }
-
-    pub(super) fn resume(&mut self, output: RandomOutput) -> VortexResult<()> {
-        if let RandomProbePhase::Failed(error) = &self.phase {
-            return Err(error.clone());
         }
-        self.phase = match output {
-            RandomOutput::Format(reply) => {
-                reply.deliver();
-                return Ok(());
-            }
-            RandomOutput::Lists(lists) => {
-                let wave = match &mut self.phase {
-                    RandomProbePhase::FetchingKeyColumns { wave, .. }
-                    | RandomProbePhase::FetchingPayload {
-                        payload: Payload { wave, .. },
-                        ..
-                    } => wave,
-                    _ => vortex_bail!("missing point probe projection"),
-                };
-                return wave.resume_lists(lists);
-            }
-            RandomOutput::InvalidWave(files, error) => {
-                // The input was rejected before discovery mutated the index.
-                self.files = files;
-                RandomProbePhase::InvalidWave(error)
-            }
-            RandomOutput::Resolved(files, cursor) => {
-                self.files = files;
-                // Discovery may have populated only a prefix of a file index.
-                // Never retry through that partial state after a layout error.
-                RandomProbePhase::Preparing(cursor?)
-            }
-            RandomOutput::Request(files, cursor, request) => {
-                self.files = files;
-                RandomProbePhase::Resolving {
-                    cursor,
-                    task: request.start(&self.io_scope),
-                }
-            }
-            RandomOutput::Continue(files, cursor) => {
-                self.files = files;
-                RandomProbePhase::Preparing(cursor)
-            }
-            RandomOutput::Rows(files, wave_len, payload) => {
-                self.files = files;
-                self.stats.zones_touched += payload.chunks.len() as u64;
-                RandomProbePhase::FetchingPayload { wave_len, payload }
-            }
-            RandomOutput::Keys(files, wave_len, candidates) => {
-                self.files = files;
-                self.stats.zones_touched += candidates.zones_touched;
-                self.stats.zones_pruned += candidates.zones_pruned;
-                RandomProbePhase::FetchingKeyColumns {
-                    wave_len,
-                    tasks: candidates.tasks,
-                    wave: candidates.wave,
-                }
-            }
-            RandomOutput::Matches(wave_len, payload) => {
-                RandomProbePhase::FetchingPayload { wave_len, payload }
-            }
-            RandomOutput::Batch(batch) => {
-                let found = batch.found.true_count() as u64;
-                self.stats.waves_completed += 1;
-                self.stats.requests_probed += batch.wave_len as u64;
-                self.stats.requests_found += found;
-                self.stats.requests_missing += batch.wave_len as u64 - found;
-                self.stats.rows_emitted += batch.batch.len() as u64;
-                RandomProbePhase::Batch(batch)
-            }
-        };
-        Ok(())
     }
 
     pub(super) fn prepare(
         &mut self,
-        cursor: Prerequisites,
+        mut cursor: Prerequisites,
         answer: Option<Answer>,
-    ) -> RandomProbeProgress {
-        let files = mem::take(&mut self.files);
-        self.phase = RandomProbePhase::Computing;
-        let columns = Arc::clone(&self.output);
-        RandomProbeProgress::Compute(
-            self.compute
-                .issue(move |_| cursor.advance(files, answer, &columns)),
-        )
+    ) -> VortexResult<()> {
+        match cursor.advance(&mut self.files, answer, &self.output)? {
+            PrereqOutcome::Request(request) => {
+                self.phase = RandomProbePhase::Resolving {
+                    cursor,
+                    task: request.start(&self.io_scope),
+                };
+            }
+            PrereqOutcome::Rows(wave_len, payload) => {
+                self.stats.zones_touched += payload.chunks.len() as u64;
+                self.phase = RandomProbePhase::FetchingPayload { wave_len, payload };
+            }
+            PrereqOutcome::Keys(wave_len, candidates) => {
+                self.stats.zones_touched += candidates.zones_touched;
+                self.stats.zones_pruned += candidates.zones_pruned;
+                self.phase = RandomProbePhase::FetchingKeyColumns {
+                    wave_len,
+                    tasks: candidates.tasks,
+                    wave: candidates.wave,
+                };
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn match_rows(

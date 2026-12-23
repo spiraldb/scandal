@@ -132,7 +132,7 @@ fn open_impl(rt: &ScandalRuntime, path: &str, format: &dyn FileFormat) -> FfiRes
         Arc::new(Plan::Lazy(node))
     };
 
-    let arrow_schema = vortex_arrow::ArrowSessionExt::arrow(&rt.vortex_session)
+    let arrow_schema = vortex_arrow::ArrowSessionExt::arrow(&rt.session)
         .to_arrow_schema(plan.dtype())
         .map_err(|e| {
             (
@@ -151,11 +151,11 @@ fn open_impl(rt: &ScandalRuntime, path: &str, format: &dyn FileFormat) -> FfiRes
 }
 
 fn open_vortex_impl(rt: &ScandalRuntime, path: &str) -> FfiResult<ScandalTable> {
-    open_impl(rt, path, &VortexFormat::new(rt.vortex_session.clone()))
+    open_impl(rt, path, &VortexFormat::new(rt.session.clone()))
 }
 
 fn open_parquet_impl(rt: &ScandalRuntime, path: &str) -> FfiResult<ScandalTable> {
-    open_impl(rt, path, &ParquetFormat::new(rt.parquet_session.clone()))
+    open_impl(rt, path, &ParquetFormat::new(rt.session.clone()))
 }
 
 fn open_file_ffi<F>(

@@ -22,8 +22,8 @@ use crate::plan::{
 };
 use crate::probe::sorted::{MatchMode, SortedProbe, SortedProbeOrderMode, SortedProbeProgress};
 use crate::scan::worker::WORKER_SESSION;
+use crate::split::ResolvedDeleteSource;
 use crate::split::window::ResolvedKeepDeleteSource;
-use crate::split::{ResolvedDeleteSource, WindowedPlan};
 
 pub(super) static DTYPE: DType = DType::Primitive(PType::I64, Nullability::NonNullable);
 
@@ -504,7 +504,7 @@ fn partitioned_key_lifts_both_halves_of_a_duplicate_run() -> VortexResult<()> {
 
 #[test]
 fn sortedness_is_local_to_the_window() -> VortexResult<()> {
-    let plan = WindowedPlan::slice(&leaf(&[99, 1, 2, 0]), 1..3)?;
+    let plan = leaf(&[99, 1, 2, 0]).slice(1..3)?;
     let mut probe = SortedProbe::<i64>::new(plan)?;
     probe.push_input(&[1])?;
     probe.finish_input();

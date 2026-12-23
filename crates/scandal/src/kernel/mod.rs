@@ -12,6 +12,7 @@ pub mod coalesce;
 pub mod cursor;
 pub mod dict_filter;
 pub(crate) mod float_extremum;
+pub(crate) mod float_sum;
 pub mod gallop;
 pub(crate) mod integer;
 pub mod key_runs;

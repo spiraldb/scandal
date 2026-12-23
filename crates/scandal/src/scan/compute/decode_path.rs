@@ -35,6 +35,12 @@ impl PlanPath {
         )
     }
 
+    pub(crate) fn is_root_struct(&self) -> bool {
+        self.0
+            .iter()
+            .all(|step| matches!(step, PlanStep::Root | PlanStep::Child(_)))
+    }
+
     pub(crate) fn in_list(&self) -> bool {
         self.0.iter().any(|step| {
             matches!(

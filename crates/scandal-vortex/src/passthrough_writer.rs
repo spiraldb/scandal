@@ -857,11 +857,7 @@ impl VortexPassthroughWriter {
 
         let mut ctx = self.session.create_execution_ctx();
         loop {
-            match merge.step()? {
-                MergeProgress::Compute(work) => {
-                    merge.complete(work.execute_with(&mut ctx))?;
-                    continue;
-                }
+            match merge.step(&mut ctx)? {
                 MergeProgress::PassthroughZone {
                     source_idx,
                     source_row_range,

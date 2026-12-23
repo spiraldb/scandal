@@ -23,7 +23,7 @@ use std::hash::{BuildHasher, Hash};
 
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
-use hashbrown::HashMap;
+use hashbrown::{Equivalent, HashMap};
 use parking_lot::RwLock;
 use rustc_hash::{FxBuildHasher, FxHashSet};
 
@@ -170,7 +170,10 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoShardState<K, V> {
             .saturating_add(self.main_bytes)
     }
 
-    fn get(&self, key: &K) -> Option<V> {
+    fn get<Q>(&self, key: &Q) -> Option<V>
+    where
+        Q: Hash + Equivalent<K> + ?Sized,
+    {
         if let Some(entry) = self.entries.get(key) {
             entry.bump_freq();
             self.hits.fetch_add(1, Ordering::Relaxed);
@@ -179,6 +182,28 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoShardState<K, V> {
             self.misses.fetch_add(1, Ordering::Relaxed);
             None
         }
+    }
+
+    fn remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        Q: Hash + Equivalent<K> + ?Sized,
+    {
+        let entry = self.entries.remove(key)?;
+        match entry.loc {
+            ResidentLoc::Pinned => {
+                self.pinned_bytes = self.pinned_bytes.saturating_sub(entry.weight_bytes);
+                self.pinned_fifo.retain(|k| !key.equivalent(k));
+            }
+            ResidentLoc::Small => {
+                self.small_bytes = self.small_bytes.saturating_sub(entry.weight_bytes);
+                self.small_fifo.retain(|k| !key.equivalent(k));
+            }
+            ResidentLoc::Main => {
+                self.main_bytes = self.main_bytes.saturating_sub(entry.weight_bytes);
+                self.main_fifo.retain(|k| !key.equivalent(k));
+            }
+        }
+        Some(entry.value)
     }
 
     fn contains(&self, key: &K) -> bool {
@@ -346,6 +371,9 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoShardState<K, V> {
             let Some(entry) = self.entries.get_mut(&k) else {
                 continue;
             };
+            if entry.loc != ResidentLoc::Small {
+                continue;
+            }
             self.small_bytes = self.small_bytes.saturating_sub(entry.weight_bytes);
             if *entry.freq.get_mut() > 0 {
                 // Accessed at least once while in Small -> promote to Main with freq reset to 0!
@@ -376,6 +404,9 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoShardState<K, V> {
             let Some(entry) = self.entries.get_mut(&k) else {
                 continue;
             };
+            if entry.loc != ResidentLoc::Main {
+                continue;
+            }
             if *entry.freq.get_mut() > 0 {
                 // Second-chance reinsertion at tail of Main with decremented frequency!
                 *entry.freq.get_mut() -= 1;
@@ -416,6 +447,9 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoShardState<K, V> {
             let Some(entry) = self.entries.get_mut(&k) else {
                 continue;
             };
+            if entry.loc != ResidentLoc::Pinned {
+                continue;
+            }
             if *entry.freq.get_mut() > 1 {
                 *entry.freq.get_mut() -= 1;
                 self.pinned_fifo.push_back(k);
@@ -613,7 +647,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
     }
 
     #[inline]
-    fn shard_idx(&self, key: &K) -> usize {
+    fn shard_idx<Q: Hash + ?Sized>(&self, key: &Q) -> usize {
         if self.shard_mask == 0 {
             return 0;
         }
@@ -624,7 +658,93 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
     /// Looks up a resident entry in its owning shard.
     #[must_use]
     pub fn get(&self, key: &K) -> Option<V> {
+        self.get_equivalent(key)
+    }
+
+    /// Looks up a resident entry using a borrowed key equivalent to `K`.
+    #[must_use]
+    pub fn get_equivalent<Q>(&self, key: &Q) -> Option<V>
+    where
+        Q: Hash + Equivalent<K> + ?Sized,
+    {
         self.shards[self.shard_idx(key)].state.read().get(key)
+    }
+
+    /// Removes and returns a resident entry using a borrowed key equivalent to `K`.
+    pub fn remove_equivalent<Q>(&self, key: &Q) -> Option<V>
+    where
+        Q: Hash + Equivalent<K> + ?Sized,
+    {
+        let _refunds = self
+            .budget
+            .as_ref()
+            .and_then(SegmentBudget::input_progress_guard);
+        self.shards[self.shard_idx(key)].state.write().remove(key)
+    }
+
+    /// Inserts or replaces `(key, value)` and returns the previously resident value, if any.
+    pub fn replace(&self, key: K, value: V, weight_bytes: usize, tier: CacheTier) -> Option<V> {
+        if self.is_disabled() {
+            return None;
+        }
+        let _refunds = self
+            .budget
+            .as_ref()
+            .and_then(SegmentBudget::input_progress_guard);
+        let mut retired = Retired::new();
+        let prev = {
+            let mut guard = self.shards[self.shard_idx(&key)].state.write();
+            let prev = guard.entries.get(&key).map(|e| e.value.clone());
+            guard
+                .insert(key, value, weight_bytes, tier, &mut retired)
+                .then_some(prev)
+                .flatten()
+        };
+        drop(retired);
+        prev
+    }
+
+    /// Returns the existing resident value for `key` if present, otherwise inserts `value`
+    /// and returns a clone of it. Drops evicted values outside the shard lock.
+    pub fn insert_or_get(&self, key: K, value: V, weight_bytes: usize, tier: CacheTier) -> V {
+        if self.is_disabled() {
+            return value;
+        }
+        let _refunds = self
+            .budget
+            .as_ref()
+            .and_then(SegmentBudget::input_progress_guard);
+        let mut retired = Retired::new();
+        let out = {
+            let mut guard = self.shards[self.shard_idx(&key)].state.write();
+            if let Some(existing) = guard.get(&key) {
+                retired.push(value);
+                existing
+            } else {
+                let cloned = value.clone();
+                guard.insert(key, value, weight_bytes, tier, &mut retired);
+                cloned
+            }
+        };
+        drop(retired);
+        out
+    }
+
+    /// Total number of resident entries across all shards.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.state.read().entries.len())
+            .sum()
+    }
+
+    /// Returns `true` when zero entries are resident across all shards.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.shards
+            .iter()
+            .all(|s| s.state.read().entries.is_empty())
     }
 
     /// Non-mutating membership check that does not alter `hits`, `misses`, or frequency counters.
@@ -1133,5 +1253,33 @@ mod tests {
             s3_post_zipf_hr > 0.65 && s3_post_zipf_hr > lru_post_zipf_hr + 0.15,
             "Expected S3-FIFO to strongly outperform scan-polluted LRU on Zipf working set: s3_zipf_hr={s3_post_zipf_hr:.3}, lru_zipf_hr={lru_post_zipf_hr:.3}"
         );
+    }
+
+    #[test]
+    fn remove_reinsert_preserves_byte_accounting_and_replace_rejects_oversized() {
+        let cache = S3FifoCache::<u64, u64>::with_shards(256, 0, 1, 64);
+        assert!(cache.insert(1, 10, 100, CacheTier::Data));
+        // Remove key 1 (in Small), then insert/promote key 1 into Main via ghost/freq.
+        assert_eq!(cache.remove_equivalent(&1), Some(10));
+        assert_eq!(cache.stats().small_bytes, 0);
+        assert_eq!(cache.stats().main_bytes, 0);
+
+        assert!(cache.insert(1, 11, 100, CacheTier::Data));
+        assert_eq!(cache.get(&1), Some(11)); // bump freq so eviction promotes to Main
+        assert!(cache.insert(2, 20, 100, CacheTier::Data));
+        assert!(cache.insert(3, 30, 100, CacheTier::Data));
+        // Evicting key 1 from Main or removing everything must leave 0 leaked bytes.
+        for k in 1..=3 {
+            let _ = cache.remove_equivalent(&k);
+        }
+        let st = cache.stats();
+        assert_eq!(st.small_bytes, 0, "small_bytes leaked: {st:?}");
+        assert_eq!(st.main_bytes, 0, "main_bytes leaked: {st:?}");
+        assert_eq!(st.pinned_bytes, 0, "pinned_bytes leaked: {st:?}");
+
+        // Oversized replace must leave old entry intact and return None.
+        assert!(cache.insert(42, 100, 64, CacheTier::Data));
+        assert_eq!(cache.replace(42, 999, 512, CacheTier::Data), None);
+        assert_eq!(cache.get(&42), Some(100));
     }
 }

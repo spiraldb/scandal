@@ -538,7 +538,6 @@ async fn hydrate_deferred_columns_via_random_probe(
     let cache = ProbeCache::new(io.scope().scheduler(), 16 << 20, 4 << 20);
     let mut probe: RandomProbe =
         RandomProbe::builder_files_in_scope(file_plans, proj_mask, None, io.scope(), cache)
-            .with_session(sess.clone())
             .start()
             .map_err(vortex_to_df_err)?;
 
@@ -549,12 +548,10 @@ async fn hydrate_deferred_columns_via_random_probe(
 
     let mut exec_ctx = sess.create_execution_ctx();
     let probe_batch: RandomProbeBatch = loop {
-        match probe.step().map_err(vortex_to_df_err)? {
-            RandomProbeProgress::Compute(work) => {
-                pump.kick();
-                let result = work.execute_with(&mut exec_ctx);
-                probe.complete(result).map_err(vortex_to_df_err)?;
-            }
+        match probe
+            .step_with(&mut exec_ctx, || pump.kick())
+            .map_err(vortex_to_df_err)?
+        {
             RandomProbeProgress::Batch(b) => break b,
             RandomProbeProgress::Yield => {
                 pump.kick();

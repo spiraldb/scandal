@@ -25,7 +25,6 @@ use scandal::{
     plan::{
         AggRequest, ColumnSelection, FieldMask, IoContext, LazyNode, Plan, RowSet, gt, lit, root,
     },
-    split::WindowedPlan,
 };
 use vortex_array::{ExecutionCtx, field_path};
 use vortex_error::{VortexResult, vortex_err};
@@ -112,7 +111,7 @@ async fn selected_rows_match_nullable_input_across_versions() -> VortexResult<()
         };
         let plans = fields.field_plans(&[FieldMask::Exact(field_path!(key))])?;
         assert_eq!(plans.len(), 1);
-        let window = WindowedPlan::slice(&plans[0].1, 1..ROWS as u64)?;
+        let window = plans[0].1.slice(1..ROWS as u64)?;
         let Plan::AsyncLeaf(leaf) = window.as_ref() else {
             return Err(vortex_err!("Expected Lance column"));
         };

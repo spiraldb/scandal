@@ -1,6 +1,5 @@
 //! Output schema for empty point results and key evidence lookup.
 use super::{RandomPayloadProjection, RandomProbeBatch};
-use crate::morsel::CanonicalSlots;
 use crate::probe::projection::{ProbeOutput, ReadyProjection};
 use std::sync::Arc;
 use vortex_array::arrays::ChunkedArray;
@@ -14,7 +13,6 @@ use crate::plan::{FieldSource, Plan};
 impl RandomProbeBatch {
     pub(super) fn decode_and_scatter(
         output: &ProbeOutput,
-        slots: &CanonicalSlots,
         ctx: &mut ExecutionCtx,
         wave_len: usize,
         chunk_specs: &[RandomPayloadProjection],
@@ -52,7 +50,7 @@ impl RandomProbeBatch {
         let mut take_indices = ctx.allocator().zeroed::<u64>(total);
         let mut position = 0_u64;
         for spec in chunk_specs {
-            let decoded = wave.decode(spec.projection_id, slots, ctx)?;
+            let decoded = wave.decode(spec.projection_id, ctx)?;
 
             // Both producers emit mappings in local row order. Each distinct row
             // advances once, preserving physical order within each request.

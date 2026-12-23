@@ -9,7 +9,7 @@ use vortex_error::{VortexResult, vortex_bail};
 use crate::format::ExpansionRequest;
 use crate::kernel::RowSet;
 use crate::plan::{DeleteSource, PartitionSequence, Plan, RowRestriction, RowSpan};
-use crate::split::window::{WindowedDeleteSource, WindowedPlan};
+use crate::split::window::WindowedDeleteSource;
 
 use super::SplitterStats;
 use super::frontier::FrontierSlot;
@@ -210,10 +210,7 @@ impl PlanSegment {
             }
         } else {
             for range in runs {
-                let child = seg.child(
-                    RowSpan::new(range.clone()),
-                    WindowedPlan::slice(&data, range)?,
-                );
+                let child = seg.child(RowSpan::new(range.clone()), data.slice(range)?);
                 if child.estimated_live_rows > 0 {
                     after += child.estimated_live_rows;
                     next_candidates.push(FrontierSlot::Unresolved(child));

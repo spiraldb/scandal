@@ -71,9 +71,12 @@ static RUNTIME: LazyLock<CurrentThreadRuntime> = LazyLock::new(CurrentThreadRunt
 /// Process-wide registry, so repeated scans against the same bucket share one client.
 static REGISTRY: LazyLock<Registry> = LazyLock::new(Registry::new);
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+    use scandal::session::ScanSessionExt;
     use vortex::array::memory::MemorySessionExt;
 
-    let mut session = VortexSession::default().with_handle(RUNTIME.handle());
+    let mut session = VortexSession::default()
+        .with_handle(RUNTIME.handle())
+        .with_scan_plugins();
     if std::env::var("VORTEX_DUCKDB_ALLOCATOR").as_deref() != Ok("0") {
         session = session.with_allocator(DuckDbAllocator::buffer_allocator());
     }
@@ -81,7 +84,6 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         .enable_edition(CORE_2026_08_3)
         .vortex_expect("DuckDB-supported draft core edition is registered");
     vortex_spatial::initialize(&session);
-    scandal::compile::EvidenceEvaluator::register_rules(&session);
     session
 });
 

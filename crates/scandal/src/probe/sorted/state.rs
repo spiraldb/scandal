@@ -3,7 +3,6 @@
 
 use vortex_array::ArrayRef;
 
-use crate::operator::ComputeWork;
 use crate::sync::Waiter;
 
 /// Row selection semantics for [`super::SortedProbe`].
@@ -42,11 +41,9 @@ pub enum SortedProbeState {
     Done,
 }
 
-/// progress result from [`super::SortedProbe::step`].
+/// Progress result from [`super::SortedProbe::step`].
 #[derive(Debug)]
 pub enum SortedProbeProgress {
-    /// Execute this CPU task and return its result to the issuing probe.
-    Compute(ComputeWork),
     /// A ready output batch.
     Batch(ArrayRef),
     /// Service queued I/O and resume on another turn. No external wake is promised.

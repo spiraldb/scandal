@@ -16,7 +16,6 @@ use crate::plan::{
 use crate::scan::compute::{
     ComputeSnapshot, MorselExecution, ReadGoal, peel_dict_plan, resolve_path_in_plan,
 };
-use crate::split::WindowedPlan;
 
 use super::{Planner, Selection};
 mod exact;
@@ -169,7 +168,7 @@ impl ComputeSnapshot {
         {
             return Ok(None);
         }
-        let nullable = WindowedPlan::dtype(codes).is_nullable() || resolved.any_ancestor_nullable;
+        let nullable = codes.dtype().is_nullable() || resolved.any_ancestor_nullable;
         let eligibility = match conjunct.dict_pushdown_path_for_nullability(nullable) {
             DictPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict)
                 if program.dyn_updates().get(idx).is_some_and(Option::is_some) =>

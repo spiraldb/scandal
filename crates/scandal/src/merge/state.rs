@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use vortex_array::ArrayRef;
 
-use crate::operator::ComputeWork;
 use crate::plan::Plan;
 use crate::sync::Waiter;
 
@@ -20,8 +19,6 @@ pub enum MergeState {
     FetchingKeys,
     /// Wait for the payload columns of selected rows.
     FetchingPayloads,
-    /// A CPU task has been handed to the host.
-    Computing,
     /// All $K$ sorted runs are completely merged.
     Done,
 }
@@ -81,13 +78,9 @@ pub enum MergeProgress {
     },
     /// Materialized merged `ArrayRef` batch from an overlapping key window.
     Batch(ArrayRef),
-    /// Execute once and return the result to [`super::Merge::complete`].
-    /// This merge waits for every slot in its current read batch before
-    /// issuing compute. It submits dependent reads only on a later step.
-    Compute(ComputeWork),
     /// Service queued I/O and resume on another turn. No external wake is promised.
     Yield,
-    /// Waiting for reads or a previously issued computation.
+    /// Waiting for reads.
     Blocked(Waiter),
     /// Compaction finished across all $K$ runs.
     Done,

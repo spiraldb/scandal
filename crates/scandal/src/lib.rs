@@ -55,6 +55,7 @@
 pub mod budget;
 pub mod cache;
 pub mod compile;
+pub mod expr;
 pub mod format;
 pub mod host;
 pub mod io;

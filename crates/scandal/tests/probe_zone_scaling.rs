@@ -156,15 +156,11 @@ impl Fixture {
         let mut wave = || -> VortexResult<Sample> {
             let input = RandomProbeWave::from_scalar_keys(keys.iter().copied());
             let before = probe.stats();
-            let mut tasks = 0;
+            let tasks = 0;
             let start = Instant::now();
             probe.push_input(input)?;
             let batch = loop {
-                match probe.step()? {
-                    RandomProbeProgress::Compute(work) => {
-                        tasks += 1;
-                        probe.complete(work.execute_with(&mut ctx))?;
-                    }
+                match probe.step(&mut ctx)? {
                     RandomProbeProgress::Batch(batch) => break batch,
                     RandomProbeProgress::Yield => continue,
                     RandomProbeProgress::Blocked(waiter) => assert!(waiter.has_advanced()),

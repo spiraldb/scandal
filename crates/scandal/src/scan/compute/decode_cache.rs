@@ -10,7 +10,7 @@ use vortex_error::VortexResult;
 
 use crate::compile::ScanProgram;
 use crate::io::IoRequest;
-use crate::morsel::{CanonicalSlots, ColumnCache};
+use crate::morsel::ColumnCache;
 use crate::plan::{FieldMask, FieldOrdinal, LeafNode, Plan, ReadBuffers, RowSet};
 
 use super::decode::{DecodeBindings, decode_selection};
@@ -23,6 +23,9 @@ pub(crate) trait DecodeInputCollector {
     fn leaf(&mut self, _leaf: &dyn LeafNode, _rows: &RowSet, _path: &PlanPath) {}
     fn async_leaf(&mut self, _node: impl FnOnce() -> PendingAsyncLeaf) {}
     fn unresolved_list(&mut self) {}
+    fn include_root_validity(&self) -> bool {
+        true
+    }
 }
 
 /// Match the requests a filter will issue when offering its inputs for
@@ -122,12 +125,33 @@ impl DecodeCache {
         rows: &RowSet,
         masks: &[FieldMask],
         buffers: &ReadBuffers,
-        slots: &CanonicalSlots,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         decode_selection(
             self,
-            DecodeBindings::positional(slots),
+            DecodeBindings::positional(),
+            plan,
+            rows,
+            buffers,
+            masks,
+            &PlanPath::root(),
+            None,
+            ctx,
+        )
+    }
+
+    #[cfg(feature = "merge")]
+    pub(crate) fn decode_without_root_validity(
+        &mut self,
+        plan: &Plan,
+        rows: &RowSet,
+        masks: &[FieldMask],
+        buffers: &ReadBuffers,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        decode_selection(
+            self,
+            DecodeBindings::positional().without_root_validity(),
             plan,
             rows,
             buffers,
@@ -144,12 +168,11 @@ impl DecodeCache {
         rows: &RowSet,
         masks: &[FieldMask],
         buffers: &ReadBuffers,
-        slots: &CanonicalSlots,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<bool> {
         resolve_lists(
             self,
-            DecodeBindings::positional(slots),
+            DecodeBindings::positional(),
             plan,
             rows,
             masks,
@@ -261,7 +284,9 @@ impl DecodeCache {
                         out,
                     )?;
                 }
-                if let Some(val_plan) = fields.validity()? {
+                if (out.include_root_validity() || !plan_path.is_root_struct())
+                    && let Some(val_plan) = fields.validity()?
+                {
                     let val_plan_path = plan_path.push(PlanStep::StructValidity);
                     self.collect_inputs(
                         program,

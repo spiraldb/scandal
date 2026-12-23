@@ -17,11 +17,21 @@ use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::{PValue, Scalar};
+use vortex_array::scalar_fn::{ScalarFnId, ScalarFnVTable};
 use vortex_array::stats::Stat;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_buffer::BufferAllocatorRef;
 use vortex_error::VortexResult;
+use vortex_expr::bound::{
+    gt as bound_gt, gt_eq as bound_gt_eq, lit as bound_lit, lt as bound_lt,
+    or_collect as bound_or_collect,
+};
+use vortex_expr::stats::rewrite::StatsRewriteRule;
+use vortex_expr::stats::rewrite::helpers::{max as stat_max, min as stat_min};
+use vortex_session::VortexSession;
 
+use crate::expr::Utf8PrefixIn;
+use crate::expr::utf8_prefix_in::PrefixUpperBound;
 use crate::plan::{ColumnSelection, FieldOrdinal, FieldPath, LowerBound, UpperBound, ZoneBounds};
 
 use super::dict_pushdown::DictPushdownEligibility;
@@ -562,5 +572,172 @@ impl CompiledConjunct {
     #[must_use]
     pub const fn is_advisory(&self) -> bool {
         self.advisory
+    }
+}
+
+/// Native [`StatsRewriteRule`] pruning zones directly on [`Utf8PrefixIn`] without requiring a
+/// redundant `and(envelope, prefix_in)` wrapper expression.
+#[derive(Debug)]
+pub(super) struct Utf8PrefixInStatsRule;
+
+impl StatsRewriteRule for Utf8PrefixInStatsRule {
+    fn scalar_fn_id(&self) -> ScalarFnId {
+        Utf8PrefixIn.id()
+    }
+
+    fn falsify(
+        &self,
+        expr: &BoundExpression,
+        session: &VortexSession,
+    ) -> VortexResult<Option<BoundExpression>> {
+        let opts = expr.as_::<Utf8PrefixIn>();
+        let Some((env_lo, env_hi)) = opts.bounding_envelope() else {
+            return Ok(Some(bound_lit(true)));
+        };
+        let source = expr.child(0);
+        let lo_false =
+            stat_max(source, session).map(|src_max| bound_lt(src_max, bound_lit(env_lo)));
+        let hi_false = match env_hi {
+            Some(PrefixUpperBound::Exclusive(hi)) => stat_min(source, session)
+                .map(|src_min| bound_gt_eq(src_min, bound_lit(hi.as_str()))),
+            Some(PrefixUpperBound::Inclusive(hi)) => {
+                stat_min(source, session).map(|src_min| bound_gt(src_min, bound_lit(hi.as_str())))
+            }
+            None => None,
+        };
+        Ok(bound_or_collect(lo_false.into_iter().chain(hi_false)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use futures::FutureExt;
+    use vortex_array::arrays::VarBinViewArray;
+    use vortex_array::arrays::bool::BoolArrayExt;
+    use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
+    use vortex_array::scalar::Scalar;
+    use vortex_array::{ArrayRef, IntoArray};
+    use vortex_error::VortexResult;
+    use vortex_expr::{ScalarFnExprExt, get_item, root};
+
+    use crate::IoContext;
+    use crate::compile::evidence::CompiledProof;
+    use crate::compile::{EvidenceEvaluator, ZoneStats};
+    use crate::expr::{Utf8PrefixIn, Utf8PrefixInOptions};
+    use crate::io::{IoLimits, IoScheduler};
+    use crate::plan::{ZoneBounds, ZoneSource, ZoneStatRequest};
+
+    #[derive(Debug)]
+    struct StaticUtf8Zones {
+        bounds: ZoneBounds,
+        stats: Vec<Option<ZoneStats>>,
+    }
+
+    impl ZoneSource for StaticUtf8Zones {
+        fn zone_bounds(&self) -> ZoneBounds {
+            self.bounds.clone()
+        }
+
+        fn bind_zone_stats<'a>(
+            &'a self,
+            requests: &'a [ZoneStatRequest<'a>],
+            _io: &'a mut IoContext<'_>,
+        ) -> futures::future::BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
+            let col_dtype = DType::Utf8(Nullability::NonNullable);
+            let res = requests
+                .iter()
+                .map(|req| {
+                    ZoneStats::bind_stat_array(
+                        &self.stats,
+                        &self.bounds,
+                        &col_dtype,
+                        req.agg,
+                        req.stat_dtype,
+                    )
+                })
+                .collect();
+            futures::future::ready(res).boxed()
+        }
+    }
+
+    #[test]
+    fn evidence_evaluator_prunes_zones_directly_on_utf8_prefix_in() -> VortexResult<()> {
+        let session = crate::session::new_scan_session();
+        let table_dt = DType::Struct(
+            StructFields::new(
+                FieldNames::from(["phone"]),
+                vec![DType::Utf8(Nullability::NonNullable)],
+            ),
+            Nullability::NonNullable,
+        );
+        // Bare `Utf8PrefixIn` without any `and(envelope, ...)` wrapper.
+        let opts = Utf8PrefixInOptions::new(2, &["13", "31", "23", "29", "30", "18", "17"], &[]);
+        let pred = Utf8PrefixIn
+            .new_expr(opts, [get_item("phone", root())])
+            .bind(&table_dt)?;
+
+        let falsify = EvidenceEvaluator::compile_falsify_with_session(&pred, &session)
+            .expect("Utf8PrefixIn must compile a native falsify proof");
+        let compiled = CompiledProof::compile(falsify)?;
+
+        // 4 zones:
+        // z0: ["01-000", "12-999"] -> max < "13" => PRUNED
+        // z1: ["13-000", "19-999"] -> overlaps   => KEPT
+        // z2: ["31-000", "31-999"] -> overlaps   => KEPT
+        // z3: ["32-000", "99-999"] -> min >= "32" => PRUNED
+        let mk_zone = |lo: &str, hi: &str| {
+            Some(ZoneStats::from_raw_bounds(
+                Some(Scalar::from(lo)),
+                Some(Scalar::from(hi)),
+                Some(0),
+                Some(0),
+                true,
+                &DType::Utf8(Nullability::NonNullable),
+            ))
+        };
+        let bounds = ZoneBounds::Fixed {
+            rows_per_zone: 10,
+            row_count: 40,
+        };
+        let source = StaticUtf8Zones {
+            bounds: bounds.clone(),
+            stats: vec![
+                mk_zone("01-000", "12-999"),
+                mk_zone("13-000", "19-999"),
+                mk_zone("31-000", "31-999"),
+                mk_zone("32-000", "99-999"),
+            ],
+        };
+        let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let scope = sched.scope();
+        let mut io_session = scope.session();
+        let mut io = IoContext::new(&scope, &mut io_session);
+        let mut ctx = vortex_array::ExecutionCtx::new(session.clone());
+        let pruned = futures::FutureExt::now_or_never(EvidenceEvaluator::eval_compiled_proof(
+            &compiled, &source, &bounds, &mut io, &mut ctx,
+        ))
+        .expect("in-memory zone proof completes synchronously")?;
+
+        assert!(pruned.value(0), "zone below min prefix '13' must be pruned");
+        assert!(!pruned.value(1), "zone overlapping '13'..'19' must be kept");
+        assert!(!pruned.value(2), "zone overlapping '31' must be kept");
+        assert!(pruned.value(3), "zone >= '32' must be pruned");
+
+        // Also confirm Utf8PrefixIn executes directly via the unified session.
+        let sample =
+            VarBinViewArray::from_iter_str(["12-999", "13-000", "31-999", "32-000"]).into_array();
+        let root_pred = Utf8PrefixIn
+            .new_expr(Utf8PrefixInOptions::new(2, &["13", "31"], &[]), [root()])
+            .bind(sample.dtype())?;
+        let mask = vortex_expr::ArrayExprExt::apply_bound(sample, &root_pred)?
+            .execute::<vortex_array::arrays::BoolArray>(&mut ctx)?
+            .to_mask_fill_null_false(&mut ctx)?;
+        assert_eq!(
+            (0..4).map(|i| mask.value(i)).collect::<Vec<_>>(),
+            vec![false, true, true, false]
+        );
+        Ok(())
     }
 }

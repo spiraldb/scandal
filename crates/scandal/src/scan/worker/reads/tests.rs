@@ -17,7 +17,6 @@ use crate::merge::plan_io::MergePlanIo;
 use crate::plan::ColumnSelection;
 use crate::plan::{DecodeContext, FieldMask, LeafNode, Plan, ReadBuffers, RowSet};
 use crate::scan::compute::MorselExecution;
-use crate::split::WindowedPlan;
 
 fn request(i: u64, width: u64) -> IoRequest {
     let slot = i % width;
@@ -179,10 +178,7 @@ fn scan_and_merge_ignore_leaf_hints_before_deduplication() -> VortexResult<()> {
     let mut hint = other;
     hint.target.object = ObjectId(2);
     let sample = Plan::Leaf(Arc::new(HintedLeaf([hint; 3])));
-    assert_eq!(
-        WindowedPlan::discover_single_object(&sample),
-        Some(fetch.target.object)
-    );
+    assert_eq!(sample.discover_single_object(), Some(fetch.target.object));
     for inputs in [
         [same, fetch, other],
         [fetch, other, same],

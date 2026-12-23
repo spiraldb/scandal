@@ -13,21 +13,11 @@ use parquet::file::metadata::ParquetMetaData;
 #[cfg(test)]
 use scandal::kernel::morsel::PageTarget;
 use scandal::kernel::morsel::{PageColumn, PageMorsels};
-use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::session::DTypeSession;
-use vortex_array::memory::MemorySession;
-use vortex_array::optimizer::kernels::KernelSession;
-use vortex_array::scalar_fn::session::ScalarFnSession;
-use vortex_array::session::ArraySession;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexError, VortexResult, vortex_err};
-use vortex_expr::initialize as init_expr;
-use vortex_expr::stats::StatsSession;
-use vortex_functions::initialize as init_functions;
 use vortex_parquet_variant::initialize as init_parquet_variant;
 use vortex_session::VortexSession;
-use vortex_temporal::initialize as init_temporal;
 use vortex_uuid::initialize as init_uuid;
 
 mod groups;
@@ -57,24 +47,20 @@ mod tests;
 pub struct ParquetSession;
 
 impl ParquetSession {
-    /// Creates a new sans-IO `VortexSession` with all Parquet extension importers/exporters registered.
+    /// Registers Parquet-specific extension types (`arrow.parquet.variant`, `arrow.json`,
+    /// `arrow.uuid`) and page kernels on an existing [`VortexSession`].
+    pub fn register(session: &VortexSession) {
+        init_parquet_variant(session);
+        init_uuid(session);
+        crate::pages::vortex_page::register_parquet_page_kernels(session);
+    }
+
+    /// Creates a new sans-IO `VortexSession` with all core ScanDAL and Parquet plugins registered.
     #[must_use]
     #[allow(clippy::new_ret_no_self)]
     pub fn new() -> VortexSession {
-        let session = VortexSession::empty()
-            .with::<DTypeSession>()
-            .with::<ArraySession>()
-            .with::<KernelSession>()
-            .with::<ScalarFnSession>()
-            .with::<StatsSession>()
-            .with::<AggregateFnSession>()
-            .with::<MemorySession>();
-        init_expr(&session);
-        init_functions(&session);
-        init_temporal(&session);
-        init_parquet_variant(&session);
-        init_uuid(&session);
-        crate::pages::vortex_page::register_parquet_page_kernels(&session);
+        let session = scandal::session::new_scan_session();
+        Self::register(&session);
         session
     }
 }
