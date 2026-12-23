@@ -180,8 +180,10 @@ impl FieldSource for ParquetRowGroupFieldSource {
         let locations = state
             .locations
             .get_or_init(|| self.sound_page_locations(leaf, &bounds));
+        let data_page_offset = u64::try_from(meta.data_page_offset()).unwrap_or(bounds.start);
         let ranges = PageRangePlanner::plan_validated(
             bounds,
+            data_page_offset,
             locations.as_deref(),
             shared.rg_rows,
             &self.window_range,

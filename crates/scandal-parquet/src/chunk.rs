@@ -150,27 +150,40 @@ pub struct ParquetColumnChunk {
 }
 
 #[derive(Clone, Debug)]
-struct CachedRootDict {
+pub(crate) struct CachedRootDict {
     share_id: ShareId,
     values_plan: Arc<Plan>,
 }
 
-/// Sparse $O(K)$ per-RowGroup cache sharing `(ShareId, ParquetDictValuesLeaf)` and fallback
-/// `DecodedDictValues` across intra-RowGroup morsel windows without allocating $O(N_{\text{cols}})$ arrays!
+type NestedRootCache = FxHashMap<
+    usize,
+    Result<Arc<crate::shredded_pack::CompiledNestedField>, Arc<vortex_error::VortexError>>,
+>;
+type NestedProjectedEntry = (
+    Vec<scandal::plan::FieldMask>,
+    Arc<crate::shredded_pack::CompiledNestedField>,
+);
+type NestedProjectedCache = FxHashMap<usize, Vec<NestedProjectedEntry>>;
+
+/// Sparse $O(K)$ per-RowGroup cache sharing `(ShareId, ParquetDictValuesLeaf)`,
+/// `CompiledNestedField`, and fallback `DecodedDictValues` across intra-RowGroup morsel windows
+/// without allocating $O(N_{\text{cols}})$ arrays!
 #[derive(Debug)]
 pub struct SharedRowGroupDictCache {
     boundary_pages: Arc<SharedBoundaryPageCache>,
     columns: RwLock<FxHashMap<usize, Arc<ColumnState>>>,
+    nested_roots: RwLock<NestedRootCache>,
+    nested_projected: RwLock<NestedProjectedCache>,
 }
 
 #[derive(Debug, Default)]
-struct ColumnState {
-    col_meta: OnceLock<Arc<ColumnChunkMetaData>>,
-    values: Arc<OnceLock<Arc<DecodedDictValues>>>,
-    vortex_dict: Arc<OnceLock<Arc<ParquetPageDict>>>,
-    page: Arc<OnceLock<Page>>,
-    dictionary: OnceLock<Option<CachedRootDict>>,
-    locations: OnceLock<Option<Arc<[PageLocation]>>>,
+pub(crate) struct ColumnState {
+    pub(crate) col_meta: OnceLock<Arc<ColumnChunkMetaData>>,
+    pub(crate) values: Arc<OnceLock<Arc<DecodedDictValues>>>,
+    pub(crate) vortex_dict: Arc<OnceLock<Arc<ParquetPageDict>>>,
+    pub(crate) page: Arc<OnceLock<Page>>,
+    pub(crate) dictionary: OnceLock<Option<CachedRootDict>>,
+    pub(crate) locations: OnceLock<Option<Arc<[PageLocation]>>>,
 }
 
 impl Default for SharedRowGroupDictCache {
@@ -186,6 +199,8 @@ impl SharedRowGroupDictCache {
         Self {
             boundary_pages: Arc::new(SharedBoundaryPageCache::new()),
             columns: RwLock::new(FxHashMap::default()),
+            nested_roots: RwLock::new(FxHashMap::default()),
+            nested_projected: RwLock::new(FxHashMap::default()),
         }
     }
 
@@ -195,11 +210,49 @@ impl SharedRowGroupDictCache {
         Arc::clone(&self.boundary_pages)
     }
 
-    fn column(&self, leaf: usize) -> Arc<ColumnState> {
+    pub(crate) fn column(&self, leaf: usize) -> Arc<ColumnState> {
         if let Some(state) = self.columns.read().get(&leaf) {
             return Arc::clone(state);
         }
         Arc::clone(self.columns.write().entry(leaf).or_default())
+    }
+
+    pub(crate) fn nested_root(
+        &self,
+        root_idx: usize,
+        build: impl FnOnce() -> vortex_error::VortexResult<crate::shredded_pack::CompiledNestedField>,
+    ) -> Result<Arc<crate::shredded_pack::CompiledNestedField>, Arc<vortex_error::VortexError>>
+    {
+        if let Some(hit) = self.nested_roots.read().get(&root_idx) {
+            return hit.clone();
+        }
+        let compiled = build().map(Arc::new).map_err(Arc::new);
+        self.nested_roots
+            .write()
+            .entry(root_idx)
+            .or_insert(compiled)
+            .clone()
+    }
+
+    pub(crate) fn nested_projected(
+        &self,
+        root_idx: usize,
+        masks: &[scandal::plan::FieldMask],
+        build: impl FnOnce() -> vortex_error::VortexResult<crate::shredded_pack::CompiledNestedField>,
+    ) -> vortex_error::VortexResult<Arc<crate::shredded_pack::CompiledNestedField>> {
+        if let Some(entries) = self.nested_projected.read().get(&root_idx)
+            && let Some((_, hit)) = entries.iter().find(|(m, _)| m.as_slice() == masks)
+        {
+            return Ok(Arc::clone(hit));
+        }
+        let compiled = Arc::new(build()?);
+        let mut guard = self.nested_projected.write();
+        let entries = guard.entry(root_idx).or_default();
+        if let Some((_, hit)) = entries.iter().find(|(m, _)| m.as_slice() == masks) {
+            return Ok(Arc::clone(hit));
+        }
+        entries.push((masks.to_vec(), Arc::clone(&compiled)));
+        Ok(compiled)
     }
 }
 
@@ -249,15 +302,21 @@ impl ParquetRowGroupShared {
         };
         let group = self.metadata.row_group(self.row_group_idx);
         let indexed = |leaf| {
-            let state = self.shared_dicts.column(leaf);
-            if let Some(cached) = state.locations.get() {
+            // Check cached locations without allocating `Arc<[PageLocation]>` for unlowered leaves;
+            // each demanded leaf validates & caches its own `Arc<[PageLocation]>` lazily on lowering.
+            if let Some(cached) = self
+                .shared_dicts
+                .columns
+                .read()
+                .get(&leaf)
+                .and_then(|s| s.locations.get())
+            {
                 return cached.is_some();
             }
             let Some(offset) = index.offset_index(self.row_group_idx, leaf) else {
-                let _ = state.locations.set(None);
                 return false;
             };
-            let sound = group.columns().get(leaf).is_some_and(|column| {
+            group.columns().get(leaf).is_some_and(|column| {
                 PageRangePlanner::validate_chunk_bounds(column, self.file_len).is_ok_and(|range| {
                     PageRangePlanner::offset_index_is_sound(
                         offset.page_locations(),
@@ -265,11 +324,7 @@ impl ParquetRowGroupShared {
                         self.rg_rows,
                     )
                 })
-            });
-            let _ = state
-                .locations
-                .set(sound.then(|| Arc::from(offset.page_locations().as_slice())));
-            sound
+            })
         };
         let all_indexed = match projected {
             Some(leaves) => !leaves.is_empty() && leaves.iter().copied().all(indexed),
@@ -283,7 +338,7 @@ impl ParquetRowGroupShared {
     }
 }
 
-fn parquet_column_split_advice(
+pub(crate) fn parquet_column_split_advice(
     col_meta: &ColumnChunkMetaData,
     col_descr: &ColumnDescPtr,
     page_locations: Option<&[PageLocation]>,

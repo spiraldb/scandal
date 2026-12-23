@@ -850,60 +850,59 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
         return Ok(None);
     };
 
-    let (first_needed_row, last_needed_row, total_selected, runs) = if rows.is_bitmap() {
-        let win_len = window_range.end.saturating_sub(window_range.start);
-        if rows.is_empty() || win_len == 0 || window_range.start >= rg_rows {
-            return Ok(Some(vortex_array::Canonical::empty(dtype).into_array()));
-        }
-        let effective_win_len = win_len.min(rg_rows - window_range.start);
-        let Some(local_mask) = rows.slice_to_mask(0..effective_win_len) else {
-            return Ok(Some(vortex_array::Canonical::empty(dtype).into_array()));
+    let (first_needed_row, last_needed_row, total_selected, bitmap_local_mask, mut runs) =
+        if rows.is_bitmap() {
+            let win_len = window_range.end.saturating_sub(window_range.start);
+            if rows.is_empty() || win_len == 0 || window_range.start >= rg_rows {
+                return Ok(Some(vortex_array::Canonical::empty(dtype).into_array()));
+            }
+            let effective_win_len = win_len.min(rg_rows - window_range.start);
+            let Some(local_mask) = rows.slice_to_mask(0..effective_win_len) else {
+                return Ok(Some(vortex_array::Canonical::empty(dtype).into_array()));
+            };
+            let total_selected = local_mask.true_count();
+            if total_selected == 0 {
+                return Ok(Some(vortex_array::Canonical::empty(dtype).into_array()));
+            }
+            let first_rel = u64::try_from(local_mask.first().unwrap_or(0)).unwrap_or(0);
+            let last_rel = u64::try_from(local_mask.last().unwrap_or(0))
+                .unwrap_or(0)
+                .saturating_add(1);
+            let first_needed_row = window_range.start.saturating_add(first_rel);
+            let last_needed_row = window_range.start.saturating_add(last_rel).min(rg_rows);
+            // Defer bitmap -> runs materialization until `ArrayReader` fallback; native decoders
+            // operate directly on `rows` with zero run-vector overhead.
+            (
+                first_needed_row,
+                last_needed_row,
+                total_selected,
+                Some((local_mask, first_rel, last_rel)),
+                None,
+            )
+        } else {
+            let rg_runs = PageRangePlanner::to_rg_row_runs(rows, window_range, rg_rows);
+            if rg_runs.is_empty() {
+                return Ok(Some(vortex_array::Canonical::empty(dtype).into_array()));
+            }
+
+            let total_selected: usize = rg_runs
+                .iter()
+                .map(|r| usize::try_from(r.end.saturating_sub(r.start)).unwrap_or(0))
+                .sum();
+            if total_selected == 0 {
+                return Ok(Some(vortex_array::Canonical::empty(dtype).into_array()));
+            }
+
+            let first_needed_row = rg_runs[0].start;
+            let last_needed_row = rg_runs.last().map_or(0, |r| r.end);
+            (
+                first_needed_row,
+                last_needed_row,
+                total_selected,
+                None,
+                Some(rg_runs),
+            )
         };
-        let total_selected = local_mask.true_count();
-        if total_selected == 0 {
-            return Ok(Some(vortex_array::Canonical::empty(dtype).into_array()));
-        }
-        let first_rel = u64::try_from(local_mask.first().unwrap_or(0)).unwrap_or(0);
-        let last_rel = u64::try_from(local_mask.last().unwrap_or(0))
-            .unwrap_or(0)
-            .saturating_add(1);
-        let first_needed_row = window_range.start.saturating_add(first_rel);
-        let last_needed_row = window_range.start.saturating_add(last_rel).min(rg_rows);
-        let span = usize::try_from(last_rel - first_rel)?;
-        // Selected rows bound the run count. Only probe denser bitmaps,
-        // stopping at the first excess run without allocating selectors.
-        let limit = max_direct_runs(span);
-        let fragmented = total_selected > limit
-            && matches!(local_mask.bit_buffer(), AllOr::Some(bits)
-                    if bits.set_slices().nth(limit).is_some());
-        let runs = (!fragmented)
-            .then(|| RowSet::from_mask(window_range.start, local_mask))
-            .transpose()?
-            .map(|rows| rows.to_runs_vec());
-        (first_needed_row, last_needed_row, total_selected, runs)
-    } else {
-        let rg_runs = PageRangePlanner::to_rg_row_runs(rows, window_range, rg_rows);
-        if rg_runs.is_empty() {
-            return Ok(Some(vortex_array::Canonical::empty(dtype).into_array()));
-        }
-
-        let total_selected: usize = rg_runs
-            .iter()
-            .map(|r| usize::try_from(r.end.saturating_sub(r.start)).unwrap_or(0))
-            .sum();
-        if total_selected == 0 {
-            return Ok(Some(vortex_array::Canonical::empty(dtype).into_array()));
-        }
-
-        let first_needed_row = rg_runs[0].start;
-        let last_needed_row = rg_runs.last().map_or(0, |r| r.end);
-        (
-            first_needed_row,
-            last_needed_row,
-            total_selected,
-            Some(rg_runs),
-        )
-    };
     let sound_locs = locations.map(AsRef::as_ref);
 
     // When `OffsetIndex` is sound, jump directly to the first page covering `first_needed_row` in O(log P)!
@@ -964,6 +963,20 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
         total_selected,
     )? {
         return Ok(Some(array));
+    }
+
+    if runs.is_none()
+        && let Some((local_mask, first_rel, last_rel)) = bitmap_local_mask
+    {
+        let span = usize::try_from(last_rel - first_rel)?;
+        let limit = max_direct_runs(span);
+        let fragmented = total_selected > limit
+            && matches!(local_mask.bit_buffer(), AllOr::Some(bits)
+                if bits.set_slices().nth(limit).is_some());
+        runs = (!fragmented)
+            .then(|| RowSet::from_mask(window_range.start, local_mask))
+            .transpose()?
+            .map(|rows| rows.to_runs_vec());
     }
 
     let arrow_arr = if let Some(runs) = runs {

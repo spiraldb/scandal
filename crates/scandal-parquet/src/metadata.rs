@@ -319,6 +319,36 @@ impl ParquetSchemaMap {
         }
     }
 
+    /// Resolves a single-leaf top-level field's physical Parquet leaf index directly from
+    /// `ParquetMetaData` without constructing `ArrowReaderMetadata` or converting schemas.
+    ///
+    /// Matches [`ParquetSchemaMap::try_new_selective`]'s exact `root_leaf_ranges` mapping and
+    /// total leaf-count validation so every returned leaf index is 1:1 with `ParquetFile::single_leaf`.
+    #[must_use]
+    pub(crate) fn single_leaf_in_metadata(
+        metadata: &ParquetMetaData,
+        field: FieldOrdinal,
+    ) -> Option<usize> {
+        let parquet_schema = metadata.file_metadata().schema_descr();
+        let root_fields = parquet_schema.root_schema().get_fields();
+        if field.0 >= root_fields.len() {
+            return None;
+        }
+        let mut leaf_cursor = 0usize;
+        let mut resolved = None;
+        for (idx, f) in root_fields.iter().enumerate() {
+            let count = Self::count_leaves(f);
+            if idx == field.0 && count == 1 {
+                resolved = Some(leaf_cursor);
+            }
+            leaf_cursor = leaf_cursor.checked_add(count)?;
+        }
+        if leaf_cursor != parquet_schema.num_columns() {
+            return None;
+        }
+        resolved.filter(|&leaf| leaf < parquet_schema.num_columns())
+    }
+
     /// Returns the Arrow `SchemaRef` (preserving `arrow.parquet.variant`, `arrow.uuid`, `arrow.json`).
     #[must_use]
     pub fn arrow_schema(&self) -> &SchemaRef {
@@ -630,6 +660,51 @@ impl ParquetRangeSlicer {
         Ok(Bytes::from(assembled))
     }
 
+    /// Submits an async batch fetch for `ranges` and returns raw `(targets, handles)` without an
+    /// extra `io.compute` hop, so callers with their own decode job can slice inside that job.
+    pub(crate) async fn fetch_targets(
+        object_id: ObjectId,
+        ranges: &[Range<u64>],
+        priority: FetchPriority,
+        io: &mut IoContext<'_>,
+    ) -> VortexResult<(Vec<ReadTarget>, Vec<BufferHandle>)> {
+        let targets = Self::build_targets(object_id, ranges)?;
+        if targets.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let handles = io
+            .submit_fetch(targets.iter().copied(), priority)
+            .wait()
+            .await?;
+        Ok((targets, handles))
+    }
+
+    /// Synchronously slices `(targets, handles)` returned by [`Self::fetch_targets`] back into
+    /// one `Bytes` per requested range in `ranges`.
+    pub(crate) fn slice_fetched_ranges(
+        ranges: &[Range<u64>],
+        targets: Vec<ReadTarget>,
+        handles: Vec<BufferHandle>,
+    ) -> VortexResult<Vec<Bytes>> {
+        if targets.is_empty() {
+            return Ok(vec![Bytes::new(); ranges.len()]);
+        }
+        let entries: Vec<_> = targets.into_iter().zip(handles).collect();
+        let mut remaining = entries.as_slice();
+        ranges
+            .iter()
+            .map(|range| {
+                let chunks =
+                    usize::try_from((range.end - range.start).div_ceil(MAX_SINGLE_READ_BYTES))?;
+                let (parts, rest) = remaining
+                    .split_at_checked(chunks)
+                    .ok_or_else(|| vortex_err!("Missing Parquet range buffers"))?;
+                remaining = rest;
+                Self::slice_exact(range, parts)
+            })
+            .collect()
+    }
+
     /// Drives an async batch fetch of `ranges` through `IoScheduler` (`IoContext` sans-IO coroutine).
     pub async fn fetch_ranges(
         object_id: ObjectId,
@@ -637,14 +712,10 @@ impl ParquetRangeSlicer {
         priority: FetchPriority,
         io: &mut IoContext<'_>,
     ) -> VortexResult<Vec<Bytes>> {
-        let targets = Self::build_targets(object_id, ranges)?;
+        let (targets, mut handles) = Self::fetch_targets(object_id, ranges, priority, io).await?;
         if targets.is_empty() {
             return Ok(vec![Bytes::new(); ranges.len()]);
         }
-        let mut handles = io
-            .submit_fetch(targets.iter().copied(), priority)
-            .wait()
-            .await?;
         // One contiguous response is a cheap buffer view. Multi-range lookup
         // and stitching split ranges can walk or copy the entire response.
         if let [range] = ranges
@@ -654,25 +725,8 @@ impl ParquetRangeSlicer {
             return Ok(vec![Self::slice_exact(range, &[(*target, handle)])?]);
         }
         let ranges = ranges.to_vec();
-        io.compute(move |_| {
-            // submit_fetch returns buffers in target order, including duplicates.
-            // Each range owns consecutive chunks from build_targets.
-            let entries: Vec<_> = targets.into_iter().zip(handles).collect();
-            let mut remaining = entries.as_slice();
-            ranges
-                .iter()
-                .map(|range| {
-                    let chunks =
-                        usize::try_from((range.end - range.start).div_ceil(MAX_SINGLE_READ_BYTES))?;
-                    let (parts, rest) = remaining
-                        .split_at_checked(chunks)
-                        .ok_or_else(|| vortex_err!("Missing Parquet range buffers"))?;
-                    remaining = rest;
-                    Self::slice_exact(range, parts)
-                })
-                .collect()
-        })
-        .await
+        io.compute(move |_| Self::slice_fetched_ranges(&ranges, targets, handles))
+            .await
     }
 }
 

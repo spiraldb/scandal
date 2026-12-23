@@ -21,7 +21,7 @@ use super::decode::finalize_validity;
 use super::stream::{PageSelectionPlan, page_overlaps_selection, page_selection};
 use crate::chunk::{data_page_encodings, uses_dictionary};
 use crate::pages::array_reader::SingleColumnRowGroup;
-use crate::pages::hybrid_codes::SelectedCodes;
+use crate::pages::hybrid_codes::{SelectedCodes, scatter_slice_into};
 use crate::pages::{
     DecodedDictValues, DefLevelSplitter, HybridRleDecoder, PageValidity, ParquetDictDecoder,
 };
@@ -214,14 +214,34 @@ impl SingleColumnRowGroup<'_> {
             dict.resolve_values_for_codes(&[])?
         } else if let Some(vbits) = &validity {
             let bits = vbits.as_slice();
-            let code_slice = codes.as_slice();
-            let mut present_codes = Vec::with_capacity(code_slice.len());
-            for (idx, &c) in code_slice.iter().enumerate() {
-                if (bits[idx >> 3] & (1u8 << (idx & 7))) != 0 {
-                    present_codes.push(c);
-                }
+            let bit_len = vbits.len();
+            let full_bytes = bit_len >> 3;
+            let rem_bits = bit_len & 7;
+            let (chunks, tail) = bits[..full_bytes].as_chunks::<8>();
+            let mut present_count = 0usize;
+            for &c in chunks {
+                present_count += u64::from_ne_bytes(c).count_ones() as usize;
             }
-            dict.resolve_values_for_codes(&present_codes)?
+            for &b in tail {
+                present_count += b.count_ones() as usize;
+            }
+            if rem_bits != 0 {
+                present_count += (bits[full_bytes] & ((1u8 << rem_bits) - 1)).count_ones() as usize;
+            }
+            if let Some(arr) = dict.try_resolve_dense(present_count) {
+                arr
+            } else {
+                let code_slice = codes.as_slice();
+                let mut present_codes = Vec::with_capacity(present_count);
+                for (idx, &c) in code_slice.iter().enumerate() {
+                    if (bits[idx >> 3] & (1u8 << (idx & 7))) != 0 {
+                        present_codes.push(c);
+                    }
+                }
+                dict.resolve_values_for_codes(&present_codes)?
+            }
+        } else if let Some(arr) = dict.try_resolve_dense(codes.len()) {
+            arr
         } else {
             dict.resolve_values_for_codes(codes.as_slice())?
         };
@@ -264,13 +284,14 @@ fn append_dict_codes_from_page(
                     Some(dict_len),
                     codes,
                 )?;
-            } else if selected >= page_rows.div_ceil(32) {
+            } else if selected >= (slice_offset + slice_len).div_ceil(32) {
+                let unpack_end = slice_offset + slice_len;
                 let (&width, stream) = encoded
                     .split_first()
                     .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
                 scratch.clear();
-                HybridRleDecoder::decode_u32_append(stream, width, page_rows, None, scratch)?;
-                let span = &scratch.as_slice()[slice_offset..slice_offset + slice_len];
+                HybridRleDecoder::decode_u32_append(stream, width, unpack_end, None, scratch)?;
+                let span = &scratch.as_slice()[slice_offset..unpack_end];
                 let start = codes.len();
                 match mask {
                     None => codes.extend_from_slice(span),
@@ -360,34 +381,71 @@ fn append_nullable_dict_codes(
     out_valid: &mut BitBufferMut,
 ) -> VortexResult<()> {
     let selected = mask.map_or(slice_len, Mask::true_count);
-    if mask.is_none() && slice_offset == 0 && slice_len == valid.len() {
-        let (&width, stream) = encoded
-            .split_first()
-            .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
-        scratch.clear();
-        HybridRleDecoder::decode_u32_append(stream, width, present_count, Some(dict_len), scratch)?;
-        let present = scratch.as_slice();
-        out_valid.append_buffer(valid);
-        let mut p = 0usize;
-        for is_v in valid.iter() {
-            if is_v {
-                codes.push(present[p]);
-                p += 1;
-            } else {
-                codes.push(0);
+    if mask.is_none() {
+        let is_full = slice_offset == 0 && slice_len == valid.len();
+        let (p_start, unpack_end, sub_valid) = if is_full {
+            (0, present_count, valid.clone())
+        } else {
+            let p_start = valid.count_range(0, slice_offset);
+            let sub = valid.slice(slice_offset..slice_offset + slice_len);
+            let sub_present = sub.true_count();
+            (p_start, p_start + sub_present, sub)
+        };
+        out_valid.append_buffer(&sub_valid);
+        let sub_present = unpack_end - p_start;
+        if sub_present == 0 {
+            codes.push_n(0, slice_len);
+            return Ok(());
+        }
+        if sub_present >= unpack_end.div_ceil(32) {
+            let (&width, stream) = encoded
+                .split_first()
+                .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
+            scratch.clear();
+            HybridRleDecoder::decode_u32_append(
+                stream,
+                width,
+                unpack_end,
+                is_full.then_some(dict_len),
+                scratch,
+            )?;
+            let present = &scratch.as_slice()[p_start..unpack_end];
+            if !is_full {
+                vortex_ensure!(
+                    present.iter().all(|&c| (c as usize) < dict_len),
+                    "Dictionary code out of bounds (dict_len = {dict_len})"
+                );
             }
+            scatter_slice_into(&sub_valid, present, codes);
+        } else {
+            let mut cursor = SelectedCodes::new(encoded, present_count)?;
+            crate::pages::hybrid_codes::scatter_try_fn_into(
+                &sub_valid,
+                0u32,
+                codes,
+                p_start,
+                |p| {
+                    let code = cursor.code(p)?;
+                    vortex_ensure!(
+                        (code as usize) < dict_len,
+                        "Dictionary code {code} out of bounds (dict_len = {dict_len})"
+                    );
+                    Ok(code)
+                },
+            )?;
         }
         return Ok(());
     }
 
+    let unpack_end = valid.count_range(0, slice_offset + slice_len);
     let mut prior = 0usize;
     let mut p = 0usize;
-    if selected >= present_count.div_ceil(32) {
+    if selected >= unpack_end.div_ceil(32) {
         let (&width, stream) = encoded
             .split_first()
             .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
         scratch.clear();
-        HybridRleDecoder::decode_u32_append(stream, width, present_count, None, scratch)?;
+        HybridRleDecoder::decode_u32_append(stream, width, unpack_end, None, scratch)?;
         let present = scratch.as_slice();
         let mut visit = |row: usize| -> VortexResult<()> {
             p += valid.count_range(prior, row);

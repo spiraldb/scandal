@@ -21,10 +21,11 @@ use scandal::compile::{CompiledConjunct, ZoneStats};
 use scandal::format::{ExpansionRequest, ResidentSelection};
 use scandal::plan::{
     BoundFieldExt, ColumnSelection, EvidenceCost, FieldOrdinal, IndexEvidence, IoContext,
-    MetadataRequest, RowSet, SecondaryIndex, ZoneBounds, ZoneSource,
+    MetadataRequest, PreparedIndex, RowSet, SecondaryIndex, ZoneBounds, ZoneSource,
 };
 
 use super::ParquetStatsExtractor;
+use super::pruning::OpenRgStats;
 use crate::{ParquetBloomStore, ParquetSchemaMap};
 pub use column::ParquetColumnZoneSource;
 use column::RowGroupZoneCache;
@@ -42,6 +43,7 @@ pub struct ParquetZoneSource {
     prior_offers: Option<Arc<[BoundExpression]>>,
     window: Range<u64>,
     shared_cache: RowGroupZoneCache,
+    open_rg_stats: Option<Arc<OpenRgStats>>,
 }
 
 impl std::fmt::Debug for ParquetZoneSource {
@@ -87,7 +89,14 @@ impl ParquetZoneSource {
             prior_offers: None,
             window: 0..rg_rows,
             shared_cache: RowGroupZoneCache::default(),
+            open_rg_stats: None,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn with_open_rg_stats(mut self, stats: Option<Arc<OpenRgStats>>) -> Self {
+        self.open_rg_stats = stats;
+        self
     }
 
     #[must_use]
@@ -330,6 +339,59 @@ impl SecondaryIndex for ParquetZoneSource {
                     io,
                     move |leaf| source.rejected_zones(leaf),
                 )
+                .await?
+            {
+                return Ok(IndexEvidence::Candidates(RowSet::empty()));
+            }
+            Ok(IndexEvidence::Unknown)
+        })
+    }
+
+    fn prepare_index(
+        &self,
+        conjunct: &CompiledConjunct,
+    ) -> Option<(EvidenceCost, Box<dyn PreparedIndex>)> {
+        if self
+            .prior_offers
+            .as_ref()
+            .is_some_and(|offers| offers.contains(&conjunct.eval))
+        {
+            return None;
+        }
+        let (cost, probes) = self.bloom_store.prepare_probes(
+            self.row_group_idx,
+            &self.schema_map,
+            &conjunct.eval,
+        )?;
+        Some((
+            cost,
+            Box::new(PreparedParquetBloom {
+                source: self.clone(),
+                probes,
+            }),
+        ))
+    }
+}
+
+#[derive(Debug)]
+struct PreparedParquetBloom {
+    source: ParquetZoneSource,
+    probes: Vec<crate::bloom::PreparedBloomProbe>,
+}
+
+impl PreparedIndex for PreparedParquetBloom {
+    fn eval<'a>(
+        &'a self,
+        _row_range: Range<u64>,
+        io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
+        Box::pin(async move {
+            if self
+                .source
+                .bloom_store
+                .refutes_prepared(self.source.row_group_idx, &self.probes, io, |leaf| {
+                    self.source.rejected_zones(leaf)
+                })
                 .await?
             {
                 return Ok(IndexEvidence::Candidates(RowSet::empty()));

@@ -24,7 +24,7 @@ pub struct ParquetDictValuesLeaf {
     object_id: ObjectId,
     share_id: ShareId,
     dict_range: Range<u64>,
-    col_meta: ColumnChunkMetaData,
+    col_meta: Arc<ColumnChunkMetaData>,
     col_descr: ColumnDescPtr,
     value_dtype: DType,
     cached_values: OnceLock<ArrayRef>,
@@ -36,10 +36,11 @@ impl ParquetDictValuesLeaf {
         object_id: ObjectId,
         file_len: u64,
         share_id: ShareId,
-        col_meta: ColumnChunkMetaData,
+        col_meta: impl Into<Arc<ColumnChunkMetaData>>,
         col_descr: ColumnDescPtr,
         value_dtype: DType,
     ) -> Option<Self> {
+        let col_meta = col_meta.into();
         let _ = PageRangePlanner::validate_chunk_bounds(&col_meta, file_len).ok()?;
         let dict_off = u64::try_from(col_meta.dictionary_page_offset()?).ok()?;
         let data_off = u64::try_from(col_meta.data_page_offset()).ok()?;
@@ -137,7 +138,7 @@ pub struct ParquetDictCodesLeaf {
     file_len: u64,
     rg_rows: u64,
     window_range: Range<u64>,
-    col_meta: ColumnChunkMetaData,
+    col_meta: Arc<ColumnChunkMetaData>,
     col_descr: ColumnDescPtr,
     page_locations: Option<Arc<[PageLocation]>>,
     nullable_codes: bool,
@@ -154,11 +155,12 @@ impl ParquetDictCodesLeaf {
         file_len: u64,
         rg_rows: u64,
         window_range: Range<u64>,
-        col_meta: ColumnChunkMetaData,
+        col_meta: impl Into<Arc<ColumnChunkMetaData>>,
         col_descr: ColumnDescPtr,
         page_locations: Option<Arc<[PageLocation]>>,
         nullable_codes: bool,
     ) -> Self {
+        let col_meta = col_meta.into();
         let page_locations = page_locations.filter(|locs| {
             PageRangePlanner::validate_chunk_bounds(&col_meta, file_len)
                 .is_ok_and(|range| PageRangePlanner::offset_index_is_sound(locs, &range, rg_rows))
@@ -181,7 +183,7 @@ impl ParquetDictCodesLeaf {
         file_len: u64,
         rg_rows: u64,
         window_range: Range<u64>,
-        col_meta: ColumnChunkMetaData,
+        col_meta: Arc<ColumnChunkMetaData>,
         col_descr: ColumnDescPtr,
         page_locations: Option<Arc<[PageLocation]>>,
         nullable_codes: bool,
@@ -220,8 +222,12 @@ impl ParquetDictCodesLeaf {
         if rows.is_empty() || self.window_range.is_empty() {
             return Ok(Vec::new());
         }
+        let bounds = PageRangePlanner::validate_chunk_bounds(&self.col_meta, self.file_len)?;
+        let data_page_offset =
+            u64::try_from(self.col_meta.data_page_offset()).unwrap_or(bounds.start);
         PageRangePlanner::plan_validated(
-            PageRangePlanner::validate_chunk_bounds(&self.col_meta, self.file_len)?,
+            bounds,
+            data_page_offset,
             self.page_locations.as_deref(),
             self.rg_rows,
             &self.window_range,
@@ -276,7 +282,7 @@ impl LeafNode for ParquetDictCodesLeaf {
             file_len: self.file_len,
             rg_rows: self.rg_rows,
             window_range: start..end,
-            col_meta: self.col_meta.clone(),
+            col_meta: Arc::clone(&self.col_meta),
             col_descr: Arc::clone(&self.col_descr),
             page_locations: self.page_locations.as_ref().map(Arc::clone),
             nullable_codes: self.nullable_codes,

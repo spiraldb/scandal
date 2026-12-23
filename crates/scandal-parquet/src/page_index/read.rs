@@ -85,15 +85,15 @@ impl ChunkIndexes {
                     metadata,
                     tail,
                 };
-                let missing: Vec<_> = read
-                    .entries
-                    .iter()
-                    .filter(|entry| !read.in_tail(entry))
-                    .map(|entry| entry.range.clone())
-                    .collect();
+                let missing = coalesce_adjacent_ranges(
+                    read.entries
+                        .iter()
+                        .filter(|entry| !read.in_tail(entry))
+                        .map(|entry| entry.range.clone()),
+                );
                 if missing.is_empty() {
                     return read
-                        .decode_provider(Vec::new(), None, base_pi_tail.as_ref())
+                        .decode_provider(&[], Vec::new(), None, base_pi_tail.as_ref())
                         .map(|pi| ProviderStep::Ready(Some(pi)));
                 }
                 Ok(ProviderStep::Fetch(read, missing))
@@ -102,14 +102,16 @@ impl ChunkIndexes {
         match step {
             ProviderStep::Ready(pi) => Ok(pi),
             ProviderStep::Fetch(read, missing) => {
-                let fetched =
-                    ParquetRangeSlicer::fetch_ranges(object, &missing, FetchPriority::Pioneer, io)
+                let (targets, handles) =
+                    ParquetRangeSlicer::fetch_targets(object, &missing, FetchPriority::Pioneer, io)
                         .await?;
                 let scheduler = Arc::clone(io.scheduler());
                 io.compute(move |_| {
+                    let fetched =
+                        ParquetRangeSlicer::slice_fetched_ranges(&missing, targets, handles)?;
                     let carried =
                         optional.and_then(|offsets| read.carried(&scheduler, object, &offsets));
-                    read.decode_provider(fetched, carried, base_pi.as_ref())
+                    read.decode_provider(&missing, fetched, carried, base_pi.as_ref())
                         .map(Some)
                 })
                 .await
@@ -141,14 +143,14 @@ impl ChunkIndexes {
                     metadata,
                     tail,
                 };
-                let missing: Vec<_> = read
-                    .entries
-                    .iter()
-                    .filter(|entry| !read.in_tail(entry))
-                    .map(|entry| entry.range.clone())
-                    .collect();
+                let missing = coalesce_adjacent_ranges(
+                    read.entries
+                        .iter()
+                        .filter(|entry| !read.in_tail(entry))
+                        .map(|entry| entry.range.clone()),
+                );
                 if missing.is_empty() {
-                    return read.decode(Vec::new(), None).map(IndexStep::Ready);
+                    return read.decode(&[], Vec::new(), None).map(IndexStep::Ready);
                 }
                 Ok(IndexStep::Fetch(read, missing))
             })
@@ -156,14 +158,16 @@ impl ChunkIndexes {
         match step {
             IndexStep::Ready(metadata) => Ok(metadata),
             IndexStep::Fetch(read, missing) => {
-                let fetched =
-                    ParquetRangeSlicer::fetch_ranges(object, &missing, FetchPriority::Pioneer, io)
+                let (targets, handles) =
+                    ParquetRangeSlicer::fetch_targets(object, &missing, FetchPriority::Pioneer, io)
                         .await?;
                 let scheduler = Arc::clone(io.scheduler());
                 io.compute(move |_| {
+                    let fetched =
+                        ParquetRangeSlicer::slice_fetched_ranges(&missing, targets, handles)?;
                     let carried =
                         optional.and_then(|offsets| read.carried(&scheduler, object, &offsets));
-                    read.decode(fetched, carried)
+                    read.decode(&missing, fetched, carried)
                 })
                 .await
             }
@@ -171,9 +175,30 @@ impl ChunkIndexes {
     }
 }
 
+/// Coalesces strictly adjacent or overlapping ranges (entries are already in file order,
+/// sorted defensively) so contiguous `ColumnIndex`/`OffsetIndex` entries issue one fetch.
+fn coalesce_adjacent_ranges(ranges: impl Iterator<Item = Range<u64>>) -> Vec<Range<u64>> {
+    let mut raw: Vec<Range<u64>> = ranges.filter(|r| !r.is_empty()).collect();
+    if raw.len() <= 1 {
+        return raw;
+    }
+    raw.sort_unstable_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<Range<u64>> = Vec::with_capacity(raw.len());
+    for r in raw {
+        if let Some(last) = merged.last_mut()
+            && r.start <= last.end
+        {
+            last.end = last.end.max(r.end);
+            continue;
+        }
+        merged.push(r);
+    }
+    merged
+}
+
 impl IndexRead {
     // A miss or an invalid optional offset leaves the ordinary demand
-    // path intact. Only that path may report an error to a surviving group.
+    // path intact, while preserving every valid resident optional offset that DID hit.
     fn carried(
         &self,
         scheduler: &IoScheduler,
@@ -188,15 +213,27 @@ impl IndexRead {
             };
             let bytes = match &self.tail {
                 Some((tail, bytes)) if tail.start <= range.start && range.end <= tail.end => {
-                    let start = usize::try_from(range.start - tail.start).ok()?;
-                    let end = usize::try_from(range.end - tail.start).ok()?;
+                    let (Ok(start), Ok(end)) = (
+                        usize::try_from(range.start - tail.start),
+                        usize::try_from(range.end - tail.start),
+                    ) else {
+                        continue;
+                    };
                     bytes.slice(start..end)
                 }
-                _ => Self::resident(scheduler, object, &range)?,
+                _ => {
+                    let Some(bytes) = Self::resident(scheduler, object, &range) else {
+                        continue;
+                    };
+                    bytes
+                }
             };
-            result.push((leaf, decode_offset_index(&bytes).ok()?));
+            let Ok(index) = decode_offset_index(&bytes) else {
+                continue;
+            };
+            result.push((leaf, index));
         }
-        Some(result)
+        (!result.is_empty()).then_some(result)
     }
 
     fn resident(scheduler: &IoScheduler, object: ObjectId, range: &Range<u64>) -> Option<Bytes> {
@@ -212,13 +249,34 @@ impl IndexRead {
         })
     }
 
+    fn slice_from_coalesced(
+        entry_range: &Range<u64>,
+        coalesced_ranges: &[Range<u64>],
+        fetched: &[Bytes],
+    ) -> VortexResult<Bytes> {
+        let idx = coalesced_ranges
+            .partition_point(|r| r.start <= entry_range.start)
+            .saturating_sub(1);
+        let parent = coalesced_ranges
+            .get(idx)
+            .ok_or_else(|| vortex_err!("page index range {entry_range:?} missing from fetch"))?;
+        if entry_range.start < parent.start || entry_range.end > parent.end {
+            return Err(vortex_err!(
+                "page index range {entry_range:?} not covered by {parent:?}"
+            ));
+        }
+        let s = usize::try_from(entry_range.start - parent.start)?;
+        let e = usize::try_from(entry_range.end - parent.start)?;
+        Ok(fetched[idx].slice(s..e))
+    }
+
     fn decode_provider(
         self,
+        coalesced_ranges: &[Range<u64>],
         fetched: Vec<Bytes>,
         carried: Option<Vec<(usize, OffsetIndexMetaData)>>,
         base_page_index: Option<&Arc<dyn PageIndexProvider>>,
     ) -> VortexResult<Arc<dyn PageIndexProvider>> {
-        let mut fetched = fetched.into_iter();
         let metadata = &self.metadata;
 
         // parquet-rs stores the dimensions as bounds only. Its sparse
@@ -233,9 +291,7 @@ impl IndexRead {
                     let end = usize::try_from(entry.range.end - range.start)?;
                     bytes.slice(start..end)
                 }
-                _ => fetched
-                    .next()
-                    .ok_or_else(|| vortex_err!("page index read returned too few ranges"))?,
+                _ => Self::slice_from_coalesced(&entry.range, coalesced_ranges, &fetched)?,
             };
             entry.decode_into(metadata, &bytes, &mut builder)?;
         }
@@ -261,11 +317,12 @@ impl IndexRead {
 
     fn decode(
         self,
+        coalesced_ranges: &[Range<u64>],
         fetched: Vec<Bytes>,
         carried: Option<Vec<(usize, OffsetIndexMetaData)>>,
     ) -> VortexResult<Arc<ParquetMetaData>> {
         let metadata = Arc::clone(&self.metadata);
-        let page_index = self.decode_provider(fetched, carried, None)?;
+        let page_index = self.decode_provider(coalesced_ranges, fetched, carried, None)?;
         Ok(Arc::new(
             ParquetMetaData::clone(&metadata)
                 .into_builder()

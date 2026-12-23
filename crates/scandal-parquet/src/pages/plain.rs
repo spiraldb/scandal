@@ -25,7 +25,7 @@ use vortex_array::dtype::{
 };
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
-use vortex_buffer::{BitBuffer, Buffer, BufferMut, ByteBuffer};
+use vortex_buffer::{Alignment, BitBuffer, Buffer, BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 
@@ -85,13 +85,10 @@ impl<'a> PlainByteArrays<'a> {
         );
         vortex_ensure!(u32::try_from(start).is_ok(), "BYTE_ARRAY offset > u32::MAX");
         if validate && self.check_utf8 && raw_len >= 128 {
-            // Length prefix has non-ASCII bytes; flush prior ASCII-header run and validate payload only.
+            // Length prefix has non-ASCII bytes; flush prior ASCII-header run and coalesce this
+            // string payload with the following run.
             self.validate_run(self.offset)?;
-            vortex_ensure!(
-                PlainDecoder::is_valid_utf8_slice(&self.buffer[start..next]),
-                "Invalid UTF-8 in PLAIN BYTE_ARRAY"
-            );
-            self.run_start = next;
+            self.run_start = start;
         }
         self.offset = next;
         Ok((start, raw_len))
@@ -146,75 +143,165 @@ impl PlainDecoder {
         let out = match phys {
             PhysicalType::BOOLEAN => {
                 vortex_ensure!(matches!(dtype, DType::Bool(_)), "Expected Bool for BOOLEAN");
-                let raw = decode_via_parquet::<BoolType>(phys, encoding, values, n)?;
-                BoolArray::new(BitBuffer::from_iter(raw), Validity::NonNullable).into_array()
-            }
-            PhysicalType::INT32 => {
-                let raw = decode_fixed_or_parquet::<Int32Type, i32, 4>(
-                    encoding,
-                    phys,
-                    values,
-                    n,
-                    i32::from_le_bytes,
-                )?;
-                match dtype {
-                    DType::Decimal(d, _) => {
-                        decode_i128_iter_to_decimal(raw.into_iter().map(i128::from), *d)?
-                    }
-                    DType::Primitive(p, _) => i32_vec_to_primitive(raw, *p)?,
-                    other => vortex_bail!("Unsupported DType {other} for INT32"),
+                if encoding == Encoding::PLAIN {
+                    let need = n.div_ceil(8);
+                    vortex_ensure!(values.len() >= need, "Truncated PLAIN BOOLEAN page");
+                    BoolArray::new(
+                        BitBuffer::new(ByteBuffer::from(values.slice(..need)), n),
+                        Validity::NonNullable,
+                    )
+                    .into_array()
+                } else {
+                    let raw = decode_via_parquet::<BoolType>(phys, encoding, values, n)?;
+                    BoolArray::new(BitBuffer::from_iter(raw), Validity::NonNullable).into_array()
                 }
             }
-            PhysicalType::INT64 => {
-                let raw = decode_fixed_or_parquet::<Int64Type, i64, 8>(
-                    encoding,
-                    phys,
-                    values,
-                    n,
-                    i64::from_le_bytes,
-                )?;
-                match dtype {
-                    DType::Decimal(d, _) => {
-                        decode_i128_iter_to_decimal(raw.into_iter().map(i128::from), *d)?
-                    }
-                    DType::Primitive(PType::I64, _) => {
-                        PrimitiveArray::new(Buffer::from_iter(raw), Validity::NonNullable)
-                            .into_array()
-                    }
-                    DType::Primitive(PType::U64, _) => {
-                        let buf: Buffer<u64> = raw.into_iter().map(i64::cast_unsigned).collect();
-                        PrimitiveArray::new(buf, Validity::NonNullable).into_array()
-                    }
-                    other => vortex_bail!("Unsupported DType {other} for INT64"),
+            PhysicalType::INT32 => match dtype {
+                DType::Primitive(PType::I32, _) => {
+                    let buf = decode_fixed_buffer_or_parquet::<Int32Type, i32, 4>(
+                        encoding,
+                        phys,
+                        values,
+                        n,
+                        i32::from_le_bytes,
+                    )?;
+                    PrimitiveArray::new(buf, Validity::NonNullable).into_array()
                 }
-            }
+                DType::Primitive(PType::U32, _) => {
+                    let buf = decode_fixed_buffer_or_parquet::<Int32Type, i32, 4>(
+                        encoding,
+                        phys,
+                        values,
+                        n,
+                        i32::from_le_bytes,
+                    )?;
+                    let u_buf = Buffer::<u32>::from_byte_buffer(buf.into_byte_buffer());
+                    PrimitiveArray::new(u_buf, Validity::NonNullable).into_array()
+                }
+                DType::Decimal(d, _) if d.canonical_values_type() == DecimalType::I32 => {
+                    let buf = decode_fixed_buffer_or_parquet::<Int32Type, i32, 4>(
+                        encoding,
+                        phys,
+                        values,
+                        n,
+                        i32::from_le_bytes,
+                    )?;
+                    Self::checked_decimal(buf, *d, Validity::NonNullable)?
+                }
+                DType::Decimal(d, _) if encoding == Encoding::PLAIN => {
+                    let need = n
+                        .checked_mul(4)
+                        .ok_or_else(|| vortex_err!("PLAIN INT32 byte_len overflow"))?;
+                    vortex_ensure!(values.len() >= need, "Truncated PLAIN INT32 page");
+                    let iter = values[..need]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&c| i128::from(i32::from_le_bytes(c)));
+                    decode_i128_iter_to_decimal(iter, *d)?
+                }
+                DType::Primitive(p, _) if encoding == Encoding::PLAIN => {
+                    let need = n
+                        .checked_mul(4)
+                        .ok_or_else(|| vortex_err!("PLAIN INT32 byte_len overflow"))?;
+                    vortex_ensure!(values.len() >= need, "Truncated PLAIN INT32 page");
+                    i32_iter_to_primitive(
+                        values[..need]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|&c| i32::from_le_bytes(c)),
+                        n,
+                        *p,
+                    )?
+                }
+                DType::Decimal(d, _) => {
+                    let raw = decode_via_parquet::<Int32Type>(phys, encoding, values, n)?;
+                    decode_i128_iter_to_decimal(raw.into_iter().map(i128::from), *d)?
+                }
+                DType::Primitive(p, _) => {
+                    let raw = decode_via_parquet::<Int32Type>(phys, encoding, values, n)?;
+                    i32_iter_to_primitive(raw.into_iter(), n, *p)?
+                }
+                other => vortex_bail!("Unsupported DType {other} for INT32"),
+            },
+            PhysicalType::INT64 => match dtype {
+                DType::Primitive(PType::I64, _) => {
+                    let buf = decode_fixed_buffer_or_parquet::<Int64Type, i64, 8>(
+                        encoding,
+                        phys,
+                        values,
+                        n,
+                        i64::from_le_bytes,
+                    )?;
+                    PrimitiveArray::new(buf, Validity::NonNullable).into_array()
+                }
+                DType::Primitive(PType::U64, _) => {
+                    let buf = decode_fixed_buffer_or_parquet::<Int64Type, i64, 8>(
+                        encoding,
+                        phys,
+                        values,
+                        n,
+                        i64::from_le_bytes,
+                    )?;
+                    let u_buf = Buffer::<u64>::from_byte_buffer(buf.into_byte_buffer());
+                    PrimitiveArray::new(u_buf, Validity::NonNullable).into_array()
+                }
+                DType::Decimal(d, _) if d.canonical_values_type() == DecimalType::I64 => {
+                    let buf = decode_fixed_buffer_or_parquet::<Int64Type, i64, 8>(
+                        encoding,
+                        phys,
+                        values,
+                        n,
+                        i64::from_le_bytes,
+                    )?;
+                    Self::checked_decimal(buf, *d, Validity::NonNullable)?
+                }
+                DType::Decimal(d, _) if encoding == Encoding::PLAIN => {
+                    let need = n
+                        .checked_mul(8)
+                        .ok_or_else(|| vortex_err!("PLAIN INT64 byte_len overflow"))?;
+                    vortex_ensure!(values.len() >= need, "Truncated PLAIN INT64 page");
+                    let iter = values[..need]
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|&c| i128::from(i64::from_le_bytes(c)));
+                    decode_i128_iter_to_decimal(iter, *d)?
+                }
+                DType::Decimal(d, _) => {
+                    let raw = decode_via_parquet::<Int64Type>(phys, encoding, values, n)?;
+                    decode_i128_iter_to_decimal(raw.into_iter().map(i128::from), *d)?
+                }
+                other => vortex_bail!("Unsupported DType {other} for INT64"),
+            },
             PhysicalType::FLOAT => {
                 vortex_ensure!(
                     matches!(dtype, DType::Primitive(PType::F32, _)),
                     "Expected F32 for FLOAT"
                 );
-                let raw = decode_fixed_or_parquet::<FloatType, f32, 4>(
+                let buf = decode_fixed_buffer_or_parquet::<FloatType, f32, 4>(
                     encoding,
                     phys,
                     values,
                     n,
                     f32::from_le_bytes,
                 )?;
-                PrimitiveArray::new(Buffer::from_iter(raw), Validity::NonNullable).into_array()
+                PrimitiveArray::new(buf, Validity::NonNullable).into_array()
             }
             PhysicalType::DOUBLE => {
                 vortex_ensure!(
                     matches!(dtype, DType::Primitive(PType::F64, _)),
                     "Expected F64 for DOUBLE"
                 );
-                let raw = decode_fixed_or_parquet::<DoubleType, f64, 8>(
+                let buf = decode_fixed_buffer_or_parquet::<DoubleType, f64, 8>(
                     encoding,
                     phys,
                     values,
                     n,
                     f64::from_le_bytes,
                 )?;
-                PrimitiveArray::new(Buffer::from_iter(raw), Validity::NonNullable).into_array()
+                PrimitiveArray::new(buf, Validity::NonNullable).into_array()
             }
             PhysicalType::INT96 => {
                 vortex_ensure!(
@@ -334,18 +421,63 @@ impl PlainDecoder {
         let mut cursor = PlainByteArrays::new(buffer, check_utf8);
         match page_valid {
             PageValidity::NonNullable(n) | PageValidity::AllValid(n) => {
-                for _ in 0..*n {
-                    views.push(cursor.next_view(buf_index)?);
+                let count = *n;
+                views.reserve(count);
+                let base = views.len();
+                let dst = &mut views.spare_capacity_mut()[..count];
+                for slot in dst.iter_mut() {
+                    slot.write(cursor.next_view(buf_index)?);
                 }
+                // SAFETY: all `count` slots in `dst` were initialized above.
+                unsafe { views.set_len(base + count) };
                 cursor.validate_run(cursor.offset)?;
             }
             PageValidity::Nullable { valid, .. } => {
-                for is_v in valid.iter() {
-                    if is_v {
-                        views.push(cursor.next_view(buf_index)?);
+                let count = valid.len();
+                views.reserve(count);
+                let chunks = valid.chunks();
+                for word in chunks.iter() {
+                    if word == 0 {
+                        views.push_n(BinaryView::empty_view(), 64);
+                    } else if word == !0u64 {
+                        let base = views.len();
+                        let dst = &mut views.spare_capacity_mut()[..64];
+                        for slot in dst.iter_mut() {
+                            slot.write(cursor.next_view(buf_index)?);
+                        }
+                        // SAFETY: all 64 slots initialized above.
+                        unsafe { views.set_len(base + 64) };
                     } else {
-                        views.push(BinaryView::empty_view());
+                        let mut w = word;
+                        let base = views.len();
+                        let dst = &mut views.spare_capacity_mut()[..64];
+                        for slot in dst.iter_mut() {
+                            slot.write(if (w & 1) != 0 {
+                                cursor.next_view(buf_index)?
+                            } else {
+                                BinaryView::empty_view()
+                            });
+                            w >>= 1;
+                        }
+                        // SAFETY: all 64 slots initialized above.
+                        unsafe { views.set_len(base + 64) };
                     }
+                }
+                let rem_len = chunks.remainder_len();
+                if rem_len > 0 {
+                    let mut w = chunks.remainder_bits();
+                    let base = views.len();
+                    let dst = &mut views.spare_capacity_mut()[..rem_len];
+                    for slot in dst.iter_mut() {
+                        slot.write(if (w & 1) != 0 {
+                            cursor.next_view(buf_index)?
+                        } else {
+                            BinaryView::empty_view()
+                        });
+                        w >>= 1;
+                    }
+                    // SAFETY: all `rem_len` slots initialized above.
+                    unsafe { views.set_len(base + rem_len) };
                 }
                 cursor.validate_run(cursor.offset)?;
             }
@@ -517,14 +649,7 @@ impl PlainDecoder {
             PageValidity::NonNullable(_) | PageValidity::AllValid(_) => Buffer::copy_from(present),
             PageValidity::Nullable { valid, .. } => {
                 let mut out = BufferMut::<T>::with_capacity(valid.len());
-                let mut it = present.iter().copied();
-                for is_v in valid.iter() {
-                    out.push(if is_v {
-                        it.next().unwrap_or_default()
-                    } else {
-                        T::default()
-                    });
-                }
+                super::hybrid_codes::scatter_slice_into(valid, present, &mut out);
                 out.freeze()
             }
         }
@@ -565,26 +690,55 @@ where
     Ok(out)
 }
 
-fn decode_fixed_or_parquet<DT: DataType<T = T>, T: Copy + Default + 'static, const N: usize>(
+fn decode_fixed_buffer_or_parquet<
+    DT: DataType<T = T>,
+    T: Copy + Default + 'static,
+    const N: usize,
+>(
     encoding: Encoding,
     phys: PhysicalType,
     values: &Bytes,
     n: usize,
     from_le: fn([u8; N]) -> T,
-) -> VortexResult<Vec<T>> {
+) -> VortexResult<Buffer<T>> {
     if encoding == Encoding::PLAIN {
         let need = n
             .checked_mul(N)
             .ok_or_else(|| vortex_err!("PLAIN page byte_len overflow"))?;
         vortex_ensure!(values.len() >= need, "Truncated PLAIN {phys:?} page");
-        return Ok(values[..need]
-            .as_chunks::<N>()
-            .0
-            .iter()
-            .map(|&c| from_le(c))
-            .collect());
+        #[cfg(target_endian = "little")]
+        {
+            debug_assert_eq!(std::mem::size_of::<T>(), N);
+            let byte_buf = ByteBuffer::from(values.slice(..need));
+            if byte_buf.is_aligned(Alignment::of::<T>()) {
+                return Ok(Buffer::<T>::from_byte_buffer(byte_buf));
+            }
+            let mut out = BufferMut::<T>::with_capacity(n);
+            // SAFETY: `need == n * size_of::<T>()`, `values.len() >= need`, and `out` has capacity `n`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    values.as_ptr(),
+                    out.spare_capacity_mut().as_mut_ptr().cast::<u8>(),
+                    need,
+                );
+                out.set_len(n);
+            }
+            return Ok(out.freeze());
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            return Ok(values[..need]
+                .as_chunks::<N>()
+                .0
+                .iter()
+                .map(|&c| from_le(c))
+                .collect());
+        }
     }
-    decode_via_parquet::<DT>(phys, encoding, values, n)
+    let _ = from_le;
+    Ok(Buffer::from_iter(decode_via_parquet::<DT>(
+        phys, encoding, values, n,
+    )?))
 }
 
 fn decode_flba_bytes(
@@ -635,11 +789,15 @@ fn decode_flba_bytes(
     Ok(Bytes::from(out))
 }
 
-fn i32_vec_to_primitive(raw: Vec<i32>, ptype: PType) -> VortexResult<ArrayRef> {
+fn i32_iter_to_primitive(
+    iter: impl Iterator<Item = i32>,
+    len: usize,
+    ptype: PType,
+) -> VortexResult<ArrayRef> {
     macro_rules! narrow {
         ($t:ty) => {{
-            let mut out = BufferMut::<$t>::with_capacity(raw.len());
-            for v in raw {
+            let mut out = BufferMut::<$t>::with_capacity(len);
+            for v in iter {
                 out.push(
                     <$t>::try_from(v)
                         .map_err(|_| vortex_err!("Value {v} out of range for {:?}", ptype))?,
@@ -650,10 +808,10 @@ fn i32_vec_to_primitive(raw: Vec<i32>, ptype: PType) -> VortexResult<ArrayRef> {
     }
     Ok(match ptype {
         PType::I32 => {
-            PrimitiveArray::new(Buffer::from_iter(raw), Validity::NonNullable).into_array()
+            PrimitiveArray::new(Buffer::from_iter(iter), Validity::NonNullable).into_array()
         }
         PType::U32 => {
-            let buf: Buffer<u32> = raw.into_iter().map(i32::cast_unsigned).collect();
+            let buf: Buffer<u32> = iter.map(i32::cast_unsigned).collect();
             PrimitiveArray::new(buf, Validity::NonNullable).into_array()
         }
         PType::I8 => narrow!(i8),
@@ -772,21 +930,66 @@ fn decode_be_decimal(
         (1..=32).contains(&width),
         "Invalid FLBA decimal width {width}: expected 1..=32"
     );
-    if dec_dt.canonical_values_type() == DecimalType::I256 {
-        vortex_ensure!(n == 0 || width <= 32, "FLBA decimal width {width} > 32");
-        return PlainDecoder::checked_decimal(
+    let v = Validity::NonNullable;
+    match dec_dt.canonical_values_type() {
+        DecimalType::I256 => {
+            vortex_ensure!(n == 0 || width <= 32, "FLBA decimal width {width} > 32");
+            PlainDecoder::checked_decimal(
+                raw.chunks_exact(width)
+                    .map(PlainDecoder::be_twos_complement_to_i256)
+                    .collect::<Buffer<i256>>(),
+                dec_dt,
+                v,
+            )
+        }
+        DecimalType::I128 => PlainDecoder::checked_decimal(
             raw.chunks_exact(width)
-                .map(PlainDecoder::be_twos_complement_to_i256)
-                .collect::<Buffer<i256>>(),
+                .map(checked_be_i128)
+                .collect::<VortexResult<Buffer<i128>>>()?,
             dec_dt,
-            Validity::NonNullable,
-        );
+            v,
+        ),
+        DecimalType::I64 => PlainDecoder::checked_decimal(
+            raw.chunks_exact(width)
+                .map(|c| {
+                    i64::try_from(checked_be_i128(c)?)
+                        .map_err(|_| vortex_err!("Decimal i64 overflow"))
+                })
+                .collect::<VortexResult<Buffer<i64>>>()?,
+            dec_dt,
+            v,
+        ),
+        DecimalType::I32 => PlainDecoder::checked_decimal(
+            raw.chunks_exact(width)
+                .map(|c| {
+                    i32::try_from(checked_be_i128(c)?)
+                        .map_err(|_| vortex_err!("Decimal i32 overflow"))
+                })
+                .collect::<VortexResult<Buffer<i32>>>()?,
+            dec_dt,
+            v,
+        ),
+        DecimalType::I16 => PlainDecoder::checked_decimal(
+            raw.chunks_exact(width)
+                .map(|c| {
+                    i16::try_from(checked_be_i128(c)?)
+                        .map_err(|_| vortex_err!("Decimal i16 overflow"))
+                })
+                .collect::<VortexResult<Buffer<i16>>>()?,
+            dec_dt,
+            v,
+        ),
+        DecimalType::I8 => PlainDecoder::checked_decimal(
+            raw.chunks_exact(width)
+                .map(|c| {
+                    i8::try_from(checked_be_i128(c)?)
+                        .map_err(|_| vortex_err!("Decimal i8 overflow"))
+                })
+                .collect::<VortexResult<Buffer<i8>>>()?,
+            dec_dt,
+            v,
+        ),
     }
-    let vals = raw
-        .chunks_exact(width)
-        .map(checked_be_i128)
-        .collect::<VortexResult<Vec<i128>>>()?;
-    decode_i128_iter_to_decimal(vals.into_iter(), dec_dt)
 }
 
 fn build_fixed_offsets<T: NativePType + std::ops::AddAssign>(

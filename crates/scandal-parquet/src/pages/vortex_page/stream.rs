@@ -27,7 +27,7 @@ pub(super) enum PageSelectionPlan {
     Skip,
     All,
     Slice(Range<usize>),
-    Filter(Mask),
+    Filter { offset: usize, mask: Mask },
 }
 
 impl PageSelectionPlan {
@@ -37,7 +37,7 @@ impl PageSelectionPlan {
             Self::Skip => 0,
             Self::All => page_rows,
             Self::Slice(r) => r.len(),
-            Self::Filter(m) => m.true_count(),
+            Self::Filter { mask, .. } => mask.true_count(),
         }
     }
 
@@ -47,7 +47,7 @@ impl PageSelectionPlan {
             Self::Skip => (0, 0, None),
             Self::All => (0, page_rows, None),
             Self::Slice(r) => (r.start, r.len(), None),
-            Self::Filter(m) => (0, page_rows, Some(m)),
+            Self::Filter { offset, mask } => (*offset, mask.len(), Some(mask)),
         }
     }
 }
@@ -164,7 +164,9 @@ impl SingleColumnRowGroup<'_> {
                 "Parquet page row count mismatch"
             );
             let encoding = page.encoding();
-            if !is_supported_encoding(encoding) {
+            if !is_supported_encoding(encoding)
+                || (layout == PageLayout::Bool && encoding != Encoding::PLAIN)
+            {
                 return Ok(None);
             }
 
@@ -313,12 +315,10 @@ pub(super) fn page_selection(
         return PageSelectionPlan::Skip;
     };
     if let Some(runs) = runs {
+        let start_idx = runs.partition_point(|r| r.end <= lo);
         let mut first_span: Option<(usize, usize)> = None;
         let mut bits: Option<vortex_buffer::BitBufferMut> = None;
-        for r in runs {
-            if r.end <= lo {
-                continue;
-            }
+        for r in &runs[start_idx..] {
             if r.start >= hi {
                 break;
             }
@@ -334,20 +334,19 @@ pub(super) fn page_selection(
             if let Some((fs, fe)) = first_span {
                 let buf = bits.get_or_insert_with(|| {
                     let mut b = vortex_buffer::BitBufferMut::new_unset(page_len);
-                    for i in fs..fe {
-                        b.set(i);
-                    }
+                    b.fill_range(fs, fe, true);
                     b
                 });
-                for i in s..e {
-                    buf.set(i);
-                }
+                buf.fill_range(s, e, true);
             } else {
                 first_span = Some((s, e));
             }
         }
         if let Some(b) = bits {
-            return PageSelectionPlan::Filter(Mask::from_buffer(b.freeze()));
+            return PageSelectionPlan::Filter {
+                offset: 0,
+                mask: Mask::from_buffer(b.freeze()),
+            };
         }
         return match first_span {
             Some((s, e)) => PageSelectionPlan::Slice(s..e),
@@ -366,21 +365,18 @@ pub(super) fn page_selection(
         return if sub.all_true() {
             PageSelectionPlan::All
         } else {
-            PageSelectionPlan::Filter(sub)
+            PageSelectionPlan::Filter {
+                offset: 0,
+                mask: sub,
+            }
         };
     }
     let Ok(offset) = usize::try_from(lo - page_start) else {
         return PageSelectionPlan::Skip;
     };
-    match sub.bit_buffer() {
-        vortex_mask::AllOr::All => PageSelectionPlan::Slice(offset..offset + sub.len()),
-        vortex_mask::AllOr::None => PageSelectionPlan::Skip,
-        vortex_mask::AllOr::Some(b) => {
-            let mut buf = vortex_buffer::BitBufferMut::new_unset(page_len);
-            for i in b.set_indices() {
-                buf.set(offset + i);
-            }
-            PageSelectionPlan::Filter(Mask::from_buffer(buf.freeze()))
-        }
+    if sub.all_true() {
+        PageSelectionPlan::Slice(offset..offset + sub.len())
+    } else {
+        PageSelectionPlan::Filter { offset, mask: sub }
     }
 }

@@ -92,6 +92,22 @@ impl ParquetFile {
             .with_file_len(self.file_len)
             .with_file_deletes(request.deletes().cloned());
         builder.morsels = request.page_morsels(self, self.metadata.num_row_groups(), profile);
+        if let super::page_indexes::PageIndexes::Leaves {
+            tail: Some((tail_range, tail_bytes)),
+            ..
+        } = &self.page_indexes
+            && self.metadata.row_groups().iter().any(|rg| {
+                builder.membership_leaves.iter().any(|&leaf| {
+                    rg.columns()
+                        .get(leaf)
+                        .and_then(|chunk| chunk.bloom_filter_offset())
+                        .and_then(|off| u64::try_from(off).ok())
+                        .is_some_and(|off| off >= tail_range.start && off < tail_range.end)
+                })
+            })
+        {
+            builder.tail = Some((tail_range.clone(), tail_bytes.clone()));
+        }
         if let Some(key) = request.fine_order_key() {
             builder = builder.with_sorted_key_col(key);
         }
@@ -140,6 +156,9 @@ impl ParquetFile {
                 &self.session,
             )?;
             builder.proofs = footer.proofs;
+            if !footer.open_rg_stats.is_empty() {
+                builder.open_rg_stats = Some(footer.open_rg_stats);
+            }
             (
                 footer.kept,
                 footer.selection.static_zones_pruned,

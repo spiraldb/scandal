@@ -993,13 +993,38 @@ async fn runtime_bloom_filter_pushdown_prunes_non_monotonic_uuid_joins_parquet_a
 
     // Tiny-leaf ROI gate check: 2 zones of 16 rows (each 16-row `hash_id` leaf is 128 bytes, whereas
     // the Parquet SBBF filter is >= 64 bytes > 20% * 128 = 25.6 bytes -> ROI gate skips SBBF I/O!).
+    // Pad the Thrift footer past the 64 KiB initial tail read so the SBBF genuinely requires cold
+    // I/O rather than being served at zero I/O cost from the already-resident footer tail.
     let tiny_batch = build_non_monotonic_uuid_fact_batch(2, 16)?;
     let tiny_pq_path = tmp.path().join("tiny_uuid.parquet");
-    std::fs::write(
-        &tiny_pq_path,
-        write_parquet_bytes(&tiny_batch, 16, &["hash_id"])?,
-    )
-    .map_err(|e| vortex_err!("{e}"))?;
+    let tiny_pq_bytes = {
+        let path = ColumnPath::from("hash_id");
+        let props = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_max_row_group_row_count(Some(16))
+            .set_data_page_row_count_limit(64)
+            .set_column_bloom_filter_enabled(path.clone(), true)
+            .set_column_bloom_filter_fpp(path.clone(), 0.005)
+            .set_column_bloom_filter_max_ndv(path, 64)
+            .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new(
+                "scandal.test.pad_footer".to_owned(),
+                "x".repeat(72 * 1024),
+            )]))
+            .build();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, tiny_batch.schema(), Some(props))
+            .map_err(|e| vortex_err!("{e}"))?;
+        writer
+            .write(&tiny_batch.slice(0, 16))
+            .map_err(|e| vortex_err!("{e}"))?;
+        writer
+            .write(&tiny_batch.slice(16, 16))
+            .map_err(|e| vortex_err!("{e}"))?;
+        writer.close().map_err(|e| vortex_err!("{e}"))?;
+        buf
+    };
+    std::fs::write(&tiny_pq_path, tiny_pq_bytes).map_err(|e| vortex_err!("{e}"))?;
     let tiny_prov = ScandalTableProvider::try_from_local_path(
         ScandalFormat::Parquet,
         &tiny_pq_path,

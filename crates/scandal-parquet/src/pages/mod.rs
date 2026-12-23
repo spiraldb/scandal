@@ -6,6 +6,7 @@ pub mod buffer_pool;
 pub mod decompress;
 pub mod dict;
 pub mod hybrid_codes;
+mod lz4;
 pub mod plain;
 pub mod skipped;
 mod snappy;

@@ -9,10 +9,8 @@ use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
-use scandal::compile::CompiledConjunct;
-#[cfg(feature = "probe")]
-use scandal::compile::ZoneStats;
 use scandal::compile::evidence::ZoneFacts;
+use scandal::compile::{CompiledConjunct, ZoneStats};
 use scandal::format::{ExpansionRequest, ResidentSelection};
 #[cfg(feature = "probe")]
 use scandal::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
@@ -24,10 +22,13 @@ use scandal::plan::{BoundFieldExt, ZoneBounds, ZoneSource};
 
 use super::{ParquetSchemaMap, ParquetStatsExtractor};
 
+pub(crate) type OpenRgStats = FxHashMap<usize, Arc<[Option<ZoneStats>]>>;
+
 pub(crate) struct FooterSelection {
     pub kept: Vec<usize>,
     pub selection: ResidentSelection,
     pub proofs: Vec<(usize, Arc<dyn ZoneSource>)>,
+    pub open_rg_stats: Arc<OpenRgStats>,
 }
 
 impl ParquetStatsExtractor {
@@ -64,12 +65,14 @@ impl ParquetStatsExtractor {
         let ranges: Arc<[_]> = ranges.into();
         let bounds = ZoneBounds::Ragged(Arc::clone(&ranges));
         let schema = metadata.file_metadata().schema_descr();
-        let mut columns = FxHashMap::default();
+        let num_rgs = metadata.num_row_groups();
+        type LeafRgStats = (usize, Arc<[Option<ZoneStats>]>);
+        let mut columns: FxHashMap<scandal::plan::FieldPath, LeafRgStats> = FxHashMap::default();
         let mut resolve = |input: &BoundExpression| {
             let Some(path) = input.pure_field_path() else {
                 return Ok(None);
             };
-            let column = match columns.entry(path) {
+            let (_, column) = match columns.entry(path) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     let Some((idx, field)) = schema_map.resolve_leaf_for_path(entry.key(), schema)
@@ -83,11 +86,10 @@ impl ParquetStatsExtractor {
                     else {
                         return Ok(None);
                     };
-                    entry.insert(
-                        stats
-                            .map(|s| s.map(Some))
-                            .collect::<VortexResult<Arc<[_]>>>()?,
-                    )
+                    let extracted = stats
+                        .map(|s| s.map(Some))
+                        .collect::<VortexResult<Arc<[_]>>>()?;
+                    entry.insert((idx, extracted))
                 }
             };
             Ok(Some(Arc::new(ZoneFacts::shared_column(
@@ -125,10 +127,22 @@ impl ParquetStatsExtractor {
             Vec::new()
         };
         let kept = partitions.map(|(id, _)| id).collect();
+        let mut open_rg_stats: OpenRgStats = FxHashMap::default();
+        if !columns.is_empty() {
+            open_rg_stats.reserve(columns.len());
+            for (_, (leaf_idx, col_stats)) in columns {
+                let mut by_rg = vec![None; num_rgs];
+                for (&rg_id, stat) in groups.iter().zip(col_stats.iter()) {
+                    by_rg[rg_id] = stat.clone();
+                }
+                open_rg_stats.insert(leaf_idx, by_rg.into());
+            }
+        }
         Ok(FooterSelection {
             kept,
             selection,
             proofs,
+            open_rg_stats: Arc::new(open_rg_stats),
         })
     }
 

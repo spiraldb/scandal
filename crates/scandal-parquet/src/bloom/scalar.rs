@@ -11,6 +11,45 @@ use scandal::plan::FloatOrder;
 use super::ParquetBloomStore;
 
 impl ParquetBloomStore {
+    /// Pre-encodes every literal in `literals` into its physical Parquet SBBF byte representation
+    /// (including both `+0.0` and `-0.0` when `float_order != TotalOrder`) so repeated probes across
+    /// windows never re-extract or re-encode `Scalar`s!
+    pub(super) fn encode_literals_bytes(
+        col_descr: &ColumnDescriptor,
+        literals: &[Scalar],
+        float_order: FloatOrder,
+    ) -> Option<Vec<Vec<u8>>> {
+        if literals.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(literals.len());
+        for lit in literals {
+            if lit.is_null() {
+                return None;
+            }
+            let mut collected = false;
+            Self::visit_bytes(col_descr, lit, float_order, |bytes| {
+                out.push(bytes.to_vec());
+                collected = true;
+                // Return `false` so `visit_bytes` visits BOTH `+0.0` and `-0.0` on IEEE zero!
+                false
+            })?;
+            if !collected {
+                return None;
+            }
+        }
+        Some(out)
+    }
+
+    pub(super) fn all_encoded_absent(sbbf: &Sbbf, encoded_literals: &[Vec<u8>]) -> bool {
+        if encoded_literals.is_empty() {
+            return false;
+        }
+        !encoded_literals
+            .iter()
+            .any(|bytes| sbbf.check(bytes.as_slice()))
+    }
+
     pub(super) fn all_literals_absent(
         sbbf: &Sbbf,
         col_descr: &ColumnDescriptor,
@@ -49,7 +88,7 @@ impl ParquetBloomStore {
         col_descr: &ColumnDescriptor,
         scalar: &Scalar,
         float_order: FloatOrder,
-        check: impl Fn(&[u8]) -> bool,
+        mut check: impl FnMut(&[u8]) -> bool,
     ) -> Option<bool> {
         let storage = match scalar.as_extension_opt() {
             Some(ext) => ext.to_storage_scalar(),
