@@ -139,7 +139,7 @@ fn test_decode_column(
         .map(Arc::from);
     super::array_reader::try_decode_flat_column_via_array_reader(
         vortex_buffer::BufferAllocatorRef::static_ref(),
-        col_meta,
+        &Arc::new(col_meta.clone()),
         descr,
         dtype,
         file_len,
@@ -148,6 +148,8 @@ fn test_decode_column(
         window_range,
         rows,
         slices,
+        false,
+        None,
         None,
         None,
         None,
@@ -970,7 +972,7 @@ fn straddling_morsels_hit_page_cache_and_fuse_varbinview_flat() -> VortexResult<
         }
         let arr = super::array_reader::try_decode_flat_column_via_array_reader(
             BufferAllocatorRef::static_ref(),
-            url_meta,
+            &Arc::new(url_meta.clone()),
             &url_descr,
             &url_dtype,
             file_len,
@@ -979,6 +981,8 @@ fn straddling_morsels_hit_page_cache_and_fuse_varbinview_flat() -> VortexResult<
             &win,
             &rows,
             &slices,
+            false,
+            None,
             None,
             None,
             Some(Arc::clone(&cache)),
@@ -1507,7 +1511,7 @@ fn check_scattered_utf8(nullable: bool) -> VortexResult<()> {
                         .collect::<Vec<_>>();
                     let got = super::array_reader::try_decode_flat_column_via_array_reader(
                         BufferAllocatorRef::static_ref(),
-                        col,
+                        &Arc::new(col.clone()),
                         &descr,
                         expected.dtype(),
                         len,
@@ -1516,6 +1520,8 @@ fn check_scattered_utf8(nullable: bool) -> VortexResult<()> {
                         &window,
                         rows,
                         &slices,
+                        false,
+                        None,
                         None,
                         None,
                         None,
@@ -1608,7 +1614,7 @@ fn required_int_dictionary_with_and_without_page_offsets() -> VortexResult<()> {
                 drop(prior);
                 let a = super::array_reader::try_decode_flat_column_via_array_reader(
                     &allocator,
-                    col,
+                    &Arc::new(col.clone()),
                     &metadata.file_metadata().schema_descr().column(0),
                     &DType::Primitive(PType::I32, Nullability::NonNullable),
                     len,
@@ -1617,6 +1623,8 @@ fn required_int_dictionary_with_and_without_page_offsets() -> VortexResult<()> {
                     &(0..n),
                     &RowSet::from_range(range.clone()),
                     &[(0..len, file.clone())],
+                    false,
+                    None,
                     None,
                     None,
                     None,
@@ -1827,12 +1835,12 @@ fn plain_present_values_guards_decimal_width_flba_zero_and_nullability() -> Vort
     let meta = ParquetMetaDataReader::new()
         .parse_and_finish(&bytes)
         .map_err(|e| vortex_err!("{e}"))?;
-    let col = meta.row_group(0).column(0);
+    let col = Arc::new(meta.row_group(0).column(0).clone());
     let descr = meta.file_metadata().schema_descr().column(0);
     let dt = DType::Primitive(PType::I32, Nullability::NonNullable);
     let empty_sel = super::array_reader::try_decode_flat_column_via_array_reader(
         vortex_buffer::BufferAllocatorRef::static_ref(),
-        col,
+        &col,
         &descr,
         &dt,
         bytes.len() as u64,
@@ -1841,6 +1849,8 @@ fn plain_present_values_guards_decimal_width_flba_zero_and_nullability() -> Vort
         &(0..2),
         &RowSet::empty(),
         &[],
+        false,
+        None,
         None,
         None,
         None,
@@ -1848,7 +1858,7 @@ fn plain_present_values_guards_decimal_width_flba_zero_and_nullability() -> Vort
     assert_eq!(empty_sel.map(|a| a.len()), Some(0));
     let oob_win = super::array_reader::try_decode_flat_column_via_array_reader(
         vortex_buffer::BufferAllocatorRef::static_ref(),
-        col,
+        &col,
         &descr,
         &dt,
         bytes.len() as u64,
@@ -1857,10 +1867,154 @@ fn plain_present_values_guards_decimal_width_flba_zero_and_nullability() -> Vort
         &(5..10),
         &RowSet::from_range(0..5),
         &[],
+        false,
+        None,
         None,
         None,
         None,
     )?;
     assert_eq!(oob_win.map(|a| a.len()), Some(0));
+    Ok(())
+}
+
+#[test]
+fn differential_expand_fixed_simd_vs_scalar_oracle() -> VortexResult<()> {
+    fn pack_lsb_stream(codes: &[u32], bw: usize) -> Vec<u8> {
+        let groups = codes.len().div_ceil(8);
+        let mut out = Vec::new();
+        let mut hdr = ((groups as u64) << 1) | 1;
+        loop {
+            let mut b = u8::try_from(hdr & 0x7F).unwrap_or(0);
+            hdr >>= 7;
+            if hdr != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if hdr == 0 {
+                break;
+            }
+        }
+        let mut acc = 0u64;
+        let mut acc_bits = 0usize;
+        let mask = if bw == 32 {
+            u64::from(u32::MAX)
+        } else {
+            (1u64 << bw) - 1
+        };
+        for chunk in codes.chunks(8) {
+            for i in 0..8 {
+                let v = u64::from(chunk.get(i).copied().unwrap_or(0)) & mask;
+                acc |= v << acc_bits;
+                acc_bits += bw;
+                while acc_bits >= 8 {
+                    out.push(u8::try_from(acc & 0xFF).unwrap_or(0));
+                    acc >>= 8;
+                    acc_bits -= 8;
+                }
+            }
+        }
+        if acc_bits > 0 {
+            out.push(u8::try_from(acc & 0xFF).unwrap_or(0));
+        }
+        out
+    }
+
+    fn encode_rle_run(val: u32, count: usize, bw: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut hdr = (count as u64) << 1;
+        loop {
+            let mut b = u8::try_from(hdr & 0x7F).unwrap_or(0);
+            hdr >>= 7;
+            if hdr != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if hdr == 0 {
+                break;
+            }
+        }
+        let byte_len = bw.div_ceil(8);
+        out.extend_from_slice(&val.to_le_bytes()[..byte_len]);
+        out
+    }
+
+    // Cover every SIMD width (1..=24), width 0, and wide fallback widths (25..=32) across
+    // sizes exercising multi-batch AVX2/NEON loops (256+ codes), exact 32-code boundaries,
+    // and non-multiple tails, both with and without bounds-check elision (`dict.len() == 1 << bw`).
+    let counts = [0usize, 1, 7, 8, 31, 32, 33, 63, 64, 255, 256, 257, 600];
+    for bw in (0..=24).chain([25, 29, 32]) {
+        let bw_u8 = u8::try_from(bw)?;
+        let full_domain = if bw <= 11 { 1usize << bw } else { 1024 };
+        let shrunk_domain = if bw == 0 { 1 } else { (full_domain - 1).max(1) };
+        for dict_len in [full_domain, shrunk_domain] {
+            let dict_u64: Vec<u64> = (0..dict_len)
+                .map(|i| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A)
+                .collect();
+            for &count in &counts {
+                let mut codes = Vec::with_capacity(count);
+                for i in 0..count {
+                    codes.push(u32::try_from((i * 37 + 13) % dict_len).unwrap_or(0));
+                }
+                let stream = if bw == 0 {
+                    if count == 0 {
+                        Vec::new()
+                    } else {
+                        encode_rle_run(0, count, 0)
+                    }
+                } else if count >= 40 {
+                    // Mix RLE prefix + 8-aligned packed middle + RLE suffix (Parquet packed runs
+                    // are always multiples of 8 except when clipped by the end of the page).
+                    let prefix_len = 11usize;
+                    let packed_len = ((count - prefix_len - 9) / 8) * 8;
+                    let suffix_start = prefix_len + packed_len;
+                    let suffix_len = count - suffix_start;
+                    let mut mixed = encode_rle_run(codes[0], prefix_len, bw);
+                    mixed.extend_from_slice(&pack_lsb_stream(&codes[prefix_len..suffix_start], bw));
+                    mixed.extend_from_slice(&encode_rle_run(codes[count - 1], suffix_len, bw));
+                    let head_val = codes[0];
+                    for c in &mut codes[..prefix_len] {
+                        *c = head_val;
+                    }
+                    let tail_val = codes[count - 1];
+                    for c in &mut codes[suffix_start..] {
+                        *c = tail_val;
+                    }
+                    mixed
+                } else if count == 0 {
+                    Vec::new()
+                } else {
+                    pack_lsb_stream(&codes, bw)
+                };
+
+                let oracle: Vec<u64> = codes.iter().map(|&c| dict_u64[c as usize]).collect();
+                let mut got = vortex_buffer::BufferMut::<u64>::empty();
+                HybridRleDecoder::expand_fixed(&stream, bw_u8, &dict_u64, count, &mut got)?;
+                assert_eq!(
+                    got.as_slice(),
+                    oracle.as_slice(),
+                    "expand_fixed mismatch for bw={bw}, dict_len={dict_len}, count={count}"
+                );
+            }
+        }
+
+        // OOB rejection in start, middle (batch 2), and final tail block.
+        if (2..=20).contains(&bw) {
+            let dict_len = (1usize << bw) - 1;
+            let dict: Vec<u32> = (0..dict_len)
+                .map(|i| u32::try_from(i).unwrap_or(0))
+                .collect();
+            let bad = u32::try_from(dict_len)?;
+            for (len, bad_pos) in [(32usize, 0usize), (300, 270), (275, 274)] {
+                let mut codes = vec![0u32; len];
+                codes[bad_pos] = bad;
+                let stream = pack_lsb_stream(&codes, bw);
+                let mut out = vortex_buffer::BufferMut::<u32>::empty();
+                assert!(
+                    HybridRleDecoder::expand_fixed(&stream, bw_u8, &dict, len, &mut out).is_err(),
+                    "expected OOB error for bw={bw}, len={len}, bad_pos={bad_pos}"
+                );
+            }
+        }
+    }
     Ok(())
 }

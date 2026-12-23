@@ -2,8 +2,8 @@
 //! decompression and multi-segment stitching.
 //!
 //! Eliminates macOS/Linux kernel `mmap` / `munmap` (`mach_vm_map` `vm_map` lock + 16-core TLB
-//! shootdown IPIs) on `[16 KiB ..= 2 MiB]` page buffers by keeping up to 16 pre-faulted buffers
-//! (`<= 8 MiB` per thread) in each worker thread's zero-lock TLS cache and spilling cross-thread
+//! shootdown IPIs) on `[16 KiB ..= 8 MiB]` page buffers by keeping up to 16 pre-faulted buffers
+//! (`<= 16 MiB` per thread) in each worker thread's zero-lock TLS cache and spilling cross-thread
 //! `Bytes::from_owner` drops into a `try_lock` global ring (`128` slots).
 
 use std::cell::RefCell;
@@ -13,8 +13,8 @@ use parking_lot::Mutex;
 use vortex_buffer::ByteBuffer;
 
 const MIN_POOLED_BYTES: usize = 16 * 1024;
-const MAX_POOLED_BUF_CAP: usize = 2 * 1024 * 1024;
-const MAX_LOCAL_POOL_BYTES: usize = 8 * 1024 * 1024;
+const MAX_POOLED_BUF_CAP: usize = 8 * 1024 * 1024;
+const MAX_LOCAL_POOL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_LOCAL_BUFFERS: usize = 16;
 const MAX_POOLED_BUFFERS: usize = 128;
 
@@ -67,10 +67,11 @@ impl PageBufferPool {
 
     #[inline]
     fn take_best_fit(pool: &mut Vec<Vec<u8>>, capacity: usize) -> Option<Vec<u8>> {
+        let max_reusable_cap = capacity.saturating_mul(4).max(256 * 1024);
         if let Some(best_idx) = pool
             .iter()
             .enumerate()
-            .filter(|(_, b)| b.capacity() >= capacity)
+            .filter(|(_, b)| b.capacity() >= capacity && b.capacity() <= max_reusable_cap)
             .min_by_key(|(_, b)| b.capacity())
             .map(|(idx, _)| idx)
         {
@@ -78,11 +79,12 @@ impl PageBufferPool {
             buf.clear();
             return Some(buf);
         }
-        // Reuse the largest pre-faulted buffer if present and grow it in-place rather than leaving
-        // smaller buffers stranded when page sizes drift slightly upward.
+        // Reuse the largest pre-faulted buffer smaller than `capacity` and grow it in-place rather
+        // than leaving smaller buffers stranded when page sizes drift upward.
         if let Some(largest_idx) = pool
             .iter()
             .enumerate()
+            .filter(|(_, b)| b.capacity() < capacity)
             .max_by_key(|(_, b)| b.capacity())
             .map(|(idx, _)| idx)
         {
@@ -113,7 +115,7 @@ impl PageBuffer {
     }
 
     /// Converts this `PageBuffer` into `Bytes`, retaining pool ownership when its capacity falls
-    /// within `[16 KiB ..= 2 MiB]` so dropping the last slice recycles the allocation.
+    /// within `[16 KiB ..= 8 MiB]` so dropping the last slice recycles the allocation.
     #[must_use]
     pub fn into_bytes(mut self) -> Bytes {
         if (MIN_POOLED_BYTES..=MAX_POOLED_BUF_CAP).contains(&self.buf.capacity()) {

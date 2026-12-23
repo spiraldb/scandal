@@ -15,6 +15,7 @@ use scandal::plan::RowSet;
 
 use super::super::metadata::pq_err;
 use super::super::pages::array_reader::{PooledColumnPageReader, SingleChunkPageIterator};
+use super::super::pages::decompress::ColMetaHandle;
 use super::super::pages::decompress::{PageRangePlanner, SparseChunkReader};
 
 /// Plans minimal sorted, non-overlapping byte ranges across `leaves` for parent `rows` (`0..N_parent`)
@@ -76,7 +77,7 @@ pub(crate) fn plan_multi_leaf_ranges(
 
 /// Sans-IO `RowGroups` adapter over a single Parquet RowGroup backed by `SparseChunkReader`.
 pub(crate) struct SparseRowGroup<'a> {
-    pub metadata: &'a ParquetMetaData,
+    pub metadata: &'a Arc<ParquetMetaData>,
     pub row_group_idx: usize,
     pub rg_rows: usize,
     pub file_len: u64,
@@ -105,7 +106,11 @@ impl RowGroups for SparseRowGroup<'_> {
 
         let page_reader = PooledColumnPageReader::try_new_with_window(
             Arc::clone(&self.reader),
-            col_meta,
+            ColMetaHandle::File {
+                metadata: Arc::clone(self.metadata),
+                row_group_idx: self.row_group_idx,
+                col_idx,
+            },
             self.file_len,
             rg_rows_u64,
             sound_locs.map(Arc::from).as_ref(),

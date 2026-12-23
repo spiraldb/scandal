@@ -101,6 +101,7 @@ pub(crate) struct ParquetPlanBuilder {
     file_deletes: Option<Arc<dyn DeleteSource>>,
     counters: Option<Arc<IndexProbeCounters>>,
     pub(crate) pages: Option<Arc<PageRefinement>>,
+    pub(crate) page_index: Option<Arc<dyn parquet::file::metadata::page_index::PageIndexProvider>>,
     pub(crate) proofs: Vec<(usize, Arc<dyn ZoneSource>)>,
     pub(crate) membership_leaves: Vec<usize>,
 }
@@ -129,6 +130,7 @@ impl ParquetPlanBuilder {
             file_deletes: None,
             counters: None,
             pages: None,
+            page_index: None,
             proofs: Vec::new(),
             membership_leaves: Vec::new(),
         }
@@ -201,6 +203,16 @@ impl ParquetPlanBuilder {
             first_row = first_row.saturating_add(u64::try_from(group.num_rows()).unwrap_or(0));
         }
         Some(offsets)
+    }
+
+    /// Attaches an out-of-band page index provider without cloning `ParquetMetaData`.
+    #[must_use]
+    pub(crate) fn with_page_index(
+        mut self,
+        page_index: Option<Arc<dyn parquet::file::metadata::page_index::PageIndexProvider>>,
+    ) -> Self {
+        self.page_index = page_index;
+        self
     }
 
     /// Restricts lowering to pre-pruned `surviving_row_groups`.

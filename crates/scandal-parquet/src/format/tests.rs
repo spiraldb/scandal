@@ -320,3 +320,65 @@ fn a_file_without_page_indexes_plans_from_its_footer() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn resident_footer_tail_read_pages_shares_metadata_without_cloning() -> VortexResult<()> {
+    let file = File::write()?;
+    let (footer_only, open_gets) = file.open(Open::FooterOnly)?;
+    assert_eq!(open_gets, 1);
+    assert!(
+        footer_only.metadata().page_index().is_none(),
+        "footer-only open must keep page indexes out of the shared ParquetMetaData"
+    );
+    let before_refs = Arc::strong_count(footer_only.metadata());
+
+    let page = i64::try_from(PAGE_ROWS).unwrap_or(1);
+    let session = ParquetSession::new();
+    let pred = bound::and(
+        bound::gt_eq(
+            bound::col("k", footer_only.dtype().clone()),
+            bound::lit(3 * page + 1),
+        ),
+        bound::lt_eq(
+            bound::col("k", footer_only.dtype().clone()),
+            bound::lit(3 * page + 2),
+        ),
+    );
+    let request = ScanRequest::project_columns(
+        footer_only.dtype(),
+        Some(pred),
+        ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1)]),
+    )?
+    .for_expansion(&session);
+
+    let scope = file.scheduler.scope();
+    let mut io_sess = scope.session();
+    let mut io = IoContext::new(&scope, &mut io_sess);
+    let (expanded, gets, _) = run_sans_io(
+        &file.scheduler,
+        &file.bytes,
+        footer_only.plan_bound(file.object, &request, &mut io, None),
+    )?;
+    assert_eq!(
+        gets, 0,
+        "resident footer-tail ReadPages must parse page indexes with zero extra I/O"
+    );
+    assert!(
+        expanded.static_zones_pruned > 0,
+        "resident footer-tail ReadPages must prune unmatched pages via out-of-band PageIndexProvider"
+    );
+    assert_eq!(
+        expanded.plan.row_domain().estimated_rows(),
+        PAGE_ROWS as u64,
+        "page pruning must narrow surviving rows to the single matching page"
+    );
+    assert!(
+        Arc::strong_count(footer_only.metadata()) > before_refs,
+        "lowered plan must share the original Arc<ParquetMetaData> instead of deep-cloning it"
+    );
+    assert!(
+        footer_only.metadata().page_index().is_none(),
+        "shared ParquetMetaData remains untouched without embedded page indexes"
+    );
+    Ok(())
+}

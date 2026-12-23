@@ -22,12 +22,6 @@ use crate::{
     ChunkIndexes, PageIndexLeaves, PageIndexScan, ParquetMetadataLoader, ParquetSchemaMap,
 };
 
-/// The footer and column mapping one plan reads its file with.
-pub(crate) struct PageIndexed {
-    pub(crate) metadata: Arc<ParquetMetaData>,
-    pub(crate) schema_map: ParquetSchemaMap,
-}
-
 /// The page indexes an opened file keeps in memory.
 #[derive(Clone, Debug)]
 pub(super) enum PageIndexes {

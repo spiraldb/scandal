@@ -6,7 +6,7 @@ use parquet::basic::Type as PhysicalType;
 use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
 use parquet::file::page_index::offset_index::PageLocation;
 use parquet::schema::types::ColumnDescPtr;
-use scandal::format::DictionaryLayout;
+use scandal::format::{DictionaryLayout, DictionaryPolicy};
 use scandal::plan::{FieldOrdinal, Plan, ShareId};
 use std::ops::Range;
 use std::sync::Arc;
@@ -111,6 +111,26 @@ impl ParquetRowGroupFieldSource {
                     null_free: col_descr.max_def_level() == 0
                         || col_meta.statistics().and_then(|s| s.null_count_opt()) == Some(0),
                 };
+                // Don't split unfiltered fixed-width numeric/decimal/date projections into
+                // 2-leaf `Plan::Dict` + `Buffer<u32>` + `take()` flattening during normal scans
+                // (`random_access == false`) unless the column is hinted for dict filter/group-by
+                // or is variable-width (`Utf8` / `Binary`).
+                let is_variable_width = matches!(field_dtype, DType::Utf8(_) | DType::Binary(_));
+                let should_lower_dict = match &self.dictionary_policy {
+                    DictionaryPolicy::Only(mask) => mask.may_contain(field_ordinal),
+                    DictionaryPolicy::Projection {
+                        hints,
+                        random_access,
+                    } => {
+                        hints.may_contain(field_ordinal)
+                            || ((*random_access || is_variable_width)
+                                && self.dictionary_policy.retain(
+                                    field_ordinal,
+                                    &field_dtype,
+                                    layout,
+                                ))
+                    }
+                };
                 if self.sorted_key_col != Some(field_ordinal)
                     && !is_plain_fixed_binary
                     && is_all_dictionary_encoded(col_meta)
@@ -118,9 +138,7 @@ impl ParquetRowGroupFieldSource {
                     && col_meta.statistics().and_then(|s| s.null_count_opt())
                         != Some(self.shared.rg_rows)
                     && allow_dictionary
-                    && self
-                        .dictionary_policy
-                        .retain(field_ordinal, &field_dtype, layout)
+                    && should_lower_dict
                     && let Some(cached) = state
                         .dictionary
                         .get_or_init(|| self.root_dictionary(col_meta, &col_descr, &field_dtype))
@@ -144,16 +162,32 @@ impl ParquetRowGroupFieldSource {
                     )));
                 }
 
+                // Preserve `DictArray` on page decode when `page_encoding_stats` was omitted
+                // (e.g. DuckDB-written Parquet files) and dictionary form benefits the consumer
+                // (variable-width strings/binaries or dictionary-hinted filter/group-by columns).
+                let prefer_dict_array = allow_dictionary
+                    && self.sorted_key_col != Some(field_ordinal)
+                    && !is_plain_fixed_binary
+                    && col_meta.dictionary_page_offset().is_some()
+                    && match &self.dictionary_policy {
+                        DictionaryPolicy::Only(mask) => mask.may_contain(field_ordinal),
+                        DictionaryPolicy::Projection { hints, .. } => {
+                            hints.may_contain(field_ordinal) || is_variable_width
+                        }
+                    };
+                let col_meta_arc =
+                    Arc::clone(state.col_meta.get_or_init(|| Arc::new(col_meta.clone())));
                 let chunk = ParquetColumnChunk::from_validated(
                     self.shared.session.allocator(),
                     self.shared.object_id,
                     self.shared.file_len,
                     self.shared.rg_rows,
                     self.window_range.clone(),
-                    col_meta.clone(),
+                    col_meta_arc,
                     col_descr,
                     page_locations,
                     field_dtype,
+                    prefer_dict_array,
                     state,
                 )
                 .with_boundary_page_cache(self.shared.shared_dicts.boundary_page_cache());

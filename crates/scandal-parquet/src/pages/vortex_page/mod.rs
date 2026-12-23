@@ -6,6 +6,9 @@
 //! canonical Vortex buffers.
 
 mod decode;
+mod dict;
+mod dict_array;
+mod plain;
 pub(crate) mod stream;
 #[cfg(test)]
 mod tests;
@@ -14,16 +17,17 @@ use std::any::Any;
 use std::fmt::{self, Display, Formatter};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Once};
 
 use bytes::Bytes;
 use parquet::basic::{Encoding, Type as PhysicalType};
+use vortex_array::arrays::decimal::check_precision;
 use vortex_array::arrays::filter::{Filter, FilterExecuteAdaptor, FilterKernel};
 use vortex_array::arrays::slice::{Slice, SliceReduce, SliceReduceAdaptor};
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::DType;
+use vortex_array::dtype::{DType, DecimalDType, DecimalType};
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
@@ -62,9 +66,12 @@ impl SessionVar for ParquetPageSession {
 /// Opaque shared decoded dictionary for a single Parquet RowGroup column chunk.
 ///
 /// Fixed-width values share little-endian storage by width (four or eight bytes).
-/// Decoding applies the logical type and checks decimal precision.
+/// Decimal precision is validated once on dictionary construction rather than per expanded row.
 #[derive(Debug)]
-pub struct ParquetPageDict(pub(crate) ParquetPageDictInner);
+pub struct ParquetPageDict {
+    pub(crate) inner: ParquetPageDictInner,
+    pub(crate) decimal_dtype: Option<DecimalDType>,
+}
 
 #[derive(Debug)]
 pub(crate) enum ParquetPageDictInner {
@@ -76,6 +83,8 @@ pub(crate) enum ParquetPageDictInner {
         backing: ByteBuffer,
         /// Per-entry lazy UTF-8 validation bitmap (64 entries per word) for `DType::Utf8`.
         validated: Option<Box<[AtomicU64]>>,
+        /// Set once bulk UTF-8 validation succeeds over the full dictionary.
+        all_utf8_validated: AtomicBool,
     },
 }
 
@@ -95,17 +104,31 @@ impl ParquetPageDict {
         let Some(layout) = PageLayout::classify(phys, type_length, dtype) else {
             vortex_bail!("Unsupported ParquetPageDict ({phys:?}, {dtype})");
         };
+        let decimal_dtype = match dtype {
+            DType::Decimal(dec_dt, _) => Some(*dec_dt),
+            _ => None,
+        };
         let inner = match layout {
-            PageLayout::Fixed4 => ParquetPageDictInner::Fixed4(decode_fixed_dict(
-                &payload,
-                dict_len,
-                u32::from_le_bytes,
-            )?),
-            PageLayout::Fixed8 => ParquetPageDictInner::Fixed8(decode_fixed_dict(
-                &payload,
-                dict_len,
-                u64::from_le_bytes,
-            )?),
+            PageLayout::Fixed4 => {
+                let buf = decode_fixed_dict(&payload, dict_len, u32::from_le_bytes)?;
+                if let Some(dec_dt) = decimal_dtype
+                    && dec_dt.canonical_values_type() == DecimalType::I32
+                {
+                    let i32_buf = Buffer::<i32>::from_byte_buffer(buf.clone().into_byte_buffer());
+                    check_precision(i32_buf.as_slice(), &Mask::AllTrue(dict_len), dec_dt)?;
+                }
+                ParquetPageDictInner::Fixed4(buf)
+            }
+            PageLayout::Fixed8 => {
+                let buf = decode_fixed_dict(&payload, dict_len, u64::from_le_bytes)?;
+                if let Some(dec_dt) = decimal_dtype
+                    && dec_dt.canonical_values_type() == DecimalType::I64
+                {
+                    let i64_buf = Buffer::<i64>::from_byte_buffer(buf.clone().into_byte_buffer());
+                    check_precision(i64_buf.as_slice(), &Mask::AllTrue(dict_len), dec_dt)?;
+                }
+                ParquetPageDictInner::Fixed8(buf)
+            }
             PageLayout::FlbaI128(width) => {
                 let expected = dict_len
                     .checked_mul(width)
@@ -115,10 +138,13 @@ impl ParquetPageDict {
                     "Invalid FLBA dictionary length: expected {expected}, got {}",
                     payload.len()
                 );
-                let out = payload
+                let out: Buffer<i128> = payload
                     .chunks_exact(width)
                     .map(PlainDecoder::be_twos_complement_to_i128)
                     .collect();
+                if let Some(dec_dt) = decimal_dtype {
+                    check_precision(out.as_slice(), &Mask::AllTrue(dict_len), dec_dt)?;
+                }
                 ParquetPageDictInner::FlbaI128(out)
             }
             PageLayout::ByteArray { utf8 } => {
@@ -127,7 +153,8 @@ impl ParquetPageDict {
                     "Truncated dictionary lengths"
                 );
                 let mut views = BufferMut::<BinaryView>::with_capacity(dict_len);
-                // Defer UTF-8 validation until a dictionary entry is actually referenced.
+                // Defer UTF-8 validation until a dictionary entry is actually referenced (or bulk-
+                // validate once on dense scans).
                 PlainDecoder::append_plain_views_fused(
                     &payload,
                     &PageValidity::NonNullable(dict_len),
@@ -144,10 +171,14 @@ impl ParquetPageDict {
                     views: views.freeze(),
                     backing: ByteBuffer::from(payload),
                     validated,
+                    all_utf8_validated: AtomicBool::new(!utf8),
                 }
             }
         };
-        Ok(Self(inner))
+        Ok(Self {
+            inner,
+            decimal_dtype,
+        })
     }
 
     fn validate_for(
@@ -156,7 +187,17 @@ impl ParquetPageDict {
         type_length: i32,
         dtype: &DType,
     ) -> VortexResult<()> {
-        let ok = match (PageLayout::classify(phys, type_length, dtype), &self.0) {
+        if let DType::Extension(ext) = dtype {
+            return self.validate_for(phys, type_length, ext.storage_dtype());
+        }
+        if let DType::Decimal(dec_dt, _) = dtype {
+            vortex_ensure!(
+                self.decimal_dtype == Some(*dec_dt),
+                "ParquetPageDict decimal dtype {:?} does not match {dec_dt}",
+                self.decimal_dtype
+            );
+        }
+        let ok = match (PageLayout::classify(phys, type_length, dtype), &self.inner) {
             (Some(PageLayout::Fixed4), ParquetPageDictInner::Fixed4(_))
             | (Some(PageLayout::Fixed8), ParquetPageDictInner::Fixed8(_))
             | (Some(PageLayout::FlbaI128(_)), ParquetPageDictInner::FlbaI128(_)) => true,

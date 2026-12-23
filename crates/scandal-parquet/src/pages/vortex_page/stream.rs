@@ -1,53 +1,81 @@
-//! Unified page-assembly driver that wraps flat required Parquet data pages in [`ParquetPage`]
-//! and executes them via standard Vortex `Filter` / `Slice` / `execute::<Canonical>`.
+//! Single-pass flat page-assembly driver (`decode_vortex_pages`) and shared page selection
+//! helpers for flat Parquet columns (`max_def_level <= 1`).
 
 use std::ops::Range;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use parquet::basic::{Encoding, Type as PhysicalType};
 use parquet::column::page::{Page, PageReader};
+use parquet::file::metadata::ColumnChunkMetaData;
 use scandal::plan::RowSet;
-use vortex_array::arrays::ExtensionArray;
-use vortex_array::arrays::chunked::ChunkedArray;
-use vortex_array::arrays::extension::{Extension, ExtensionArrayExt};
-use vortex_array::arrays::filter::FilterArray;
-use vortex_array::arrays::slice::SliceArray;
+use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
-use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_buffer::BufferAllocatorRef;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
-use vortex_session::VortexSession;
 
-use super::decode::is_supported_page;
-use super::{ParquetPage, ParquetPageData, ParquetPageDict, register_parquet_page_kernels};
-use crate::pages::array_reader::SingleColumnRowGroup;
+use super::ParquetPageDict;
+use super::decode::{
+    PageAccumulator, PageLayout, empty_canonical, is_supported_encoding,
+    try_decode_single_plain_zero_copy,
+};
+use crate::chunk::{data_page_encodings, uses_dictionary};
+use crate::pages::array_reader::{PooledColumnPageReader, SingleColumnRowGroup};
 use crate::pages::{DefLevelSplitter, ParquetDictDecoder};
 
-/// Shared session with [`ParquetPage`] parent execution kernels registered.
-fn parquet_page_session() -> &'static VortexSession {
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-        let session = VortexSession::empty();
-        register_parquet_page_kernels(&session);
-        session
-    });
-    &SESSION
-}
-
-enum PageSelectionPlan {
+pub(super) enum PageSelectionPlan {
     Skip,
     All,
     Slice(Range<usize>),
     Filter(Mask),
 }
 
+impl PageSelectionPlan {
+    #[inline]
+    pub(super) fn selected_count(&self, page_rows: usize) -> usize {
+        match self {
+            Self::Skip => 0,
+            Self::All => page_rows,
+            Self::Slice(r) => r.len(),
+            Self::Filter(m) => m.true_count(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_slice_and_mask(&self, page_rows: usize) -> (usize, usize, Option<&Mask>) {
+        match self {
+            Self::Skip => (0, 0, None),
+            Self::All => (0, page_rows, None),
+            Self::Slice(r) => (r.start, r.len(), None),
+            Self::Filter(m) => (0, page_rows, Some(m)),
+        }
+    }
+}
+
+/// Upfront metadata check avoiding wasted decompression on `DELTA_*` / `BYTE_STREAM_SPLIT` / `ALP`
+/// columns before entering [`SingleColumnRowGroup::decode_vortex_pages`].
+#[allow(deprecated)]
+fn col_meta_supports_vortex_pages(col_meta: &ColumnChunkMetaData) -> bool {
+    let mut stats = data_page_encodings(col_meta).peekable();
+    if stats.peek().is_some() {
+        return stats.all(is_supported_encoding);
+    }
+    col_meta.encodings().all(|enc| {
+        is_supported_encoding(enc) || matches!(enc, Encoding::RLE | Encoding::BIT_PACKED)
+    })
+}
+
 impl SingleColumnRowGroup<'_> {
-    /// Decodes a flat required (`max_def_level == 0`) Parquet column chunk by skipping untouched
-    /// pages before decompression, wrapping each touched supported page as a [`ParquetPage`], and
-    /// executing standard Vortex `Filter` / `Slice` / `execute::<Canonical>`.
+    /// Single-pass direct page decoder for flat (`max_def_level <= 1`) Parquet columns supporting
+    /// `PLAIN`, `RLE_DICTIONARY`, and `PLAIN_DICTIONARY` pages.
     ///
-    /// Returns `Ok(None)` when the column encounters an unsupported encoding (e.g. `DELTA_*`,
-    /// `BYTE_STREAM_SPLIT`) or lacks page row counts so callers fall back to `ArrayReader`.
+    /// - Zero-copy slices single-page aligned `PLAIN` fixed-width columns (including
+    ///   `max_def_level == 1` single-present-run zero-null pages via `buf.slice(8..)`).
+    /// - Multi-page columns decode directly into a single pre-sized [`PageAccumulator`] with zero
+    ///   `ChunkedArray` double-copy, zero duplicate dictionary backing handles, and at most one
+    ///   live `PageBuffer` per iteration.
+    /// - Returns `Ok(None)` when the column uses an unsupported type or encoding (`DELTA_*`,
+    ///   `BYTE_STREAM_SPLIT`, `ALP`) so callers fall back cleanly to `ArrayReader`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn decode_vortex_pages(
         &self,
@@ -55,21 +83,31 @@ impl SingleColumnRowGroup<'_> {
         dtype: &DType,
         phys: PhysicalType,
         type_length: i32,
+        max_def_level: i16,
         rows: &RowSet,
         runs: Option<&[Range<u64>]>,
         mut page_start: u64,
         expected_count: usize,
     ) -> VortexResult<Option<ArrayRef>> {
-        if !is_supported_page(phys, type_length, dtype, Encoding::PLAIN) {
+        let Some(layout) = PageLayout::classify(phys, type_length, dtype) else {
+            return Ok(None);
+        };
+        if !col_meta_supports_vortex_pages(self.col_meta) {
             return Ok(None);
         }
-        let mut reader = self.page_reader().map_err(|e| vortex_err!("{e}"))?;
-        let mut dict: Option<Arc<ParquetPageDict>> = None;
+        if expected_count == 0 {
+            return Ok(Some(empty_canonical(dtype)));
+        }
+
+        let mut reader = self
+            .page_reader_borrowed()
+            .map_err(|e| vortex_err!("{e}"))?;
+        let mut dict: Option<Arc<ParquetPageDict>> = self
+            .shared_vortex_dict
+            .as_ref()
+            .and_then(|c| c.get().map(Arc::clone));
         let mut saved_dict_page: Option<Page> = None;
-        let mut chunks: Vec<ArrayRef> = Vec::new();
-        let mut decoded_rows = 0usize;
-        let mut ctx =
-            ExecutionCtx::new(parquet_page_session().clone()).with_allocator(allocator.clone());
+        let mut acc: Option<PageAccumulator> = None;
 
         while page_start < self.last_needed_row {
             let Some(meta) = reader.peek_next_page().map_err(|e| vortex_err!("{e}"))? else {
@@ -88,7 +126,7 @@ impl SingleColumnRowGroup<'_> {
             };
             vortex_ensure!(
                 n as u64 <= self.rg_rows.saturating_sub(page_start),
-                "Invalid required Parquet page row count {n}"
+                "Invalid flat Parquet page row count {n}"
             );
             if n == 0 {
                 reader.skip_next_page().map_err(|e| vortex_err!("{e}"))?;
@@ -111,6 +149,12 @@ impl SingleColumnRowGroup<'_> {
                 continue;
             }
 
+            if let Some(enc) = reader.peek_next_encoding()
+                && !is_supported_encoding(enc)
+            {
+                return Ok(None);
+            }
+
             let page = reader
                 .get_next_page()
                 .map_err(|e| vortex_err!("{e}"))?
@@ -120,94 +164,138 @@ impl SingleColumnRowGroup<'_> {
                 "Parquet page row count mismatch"
             );
             let encoding = page.encoding();
-            if !is_supported_page(phys, type_length, dtype, encoding) {
+            if !is_supported_encoding(encoding) {
                 return Ok(None);
             }
 
-            let page_dict = if matches!(
-                encoding,
-                Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
-            ) {
+            let (bytes, page_valid) = DefLevelSplitter::split_flat_page(&page, max_def_level)?;
+            let (slice_offset, slice_len, mask) = plan.as_slice_and_mask(n);
+            let selected = plan.selected_count(n);
+
+            // Zero-copy fast path for a single contiguous aligned `PLAIN` fixed-width page
+            // covering the entire selection (including `max_def_level == 1` zero-null pages!).
+            if acc.is_none()
+                && selected == expected_count
+                && encoding == Encoding::PLAIN
+                && let Some(zero_copy) = try_decode_single_plain_zero_copy(
+                    layout,
+                    &bytes,
+                    n,
+                    &page_valid,
+                    dtype,
+                    slice_offset,
+                    slice_len,
+                    mask,
+                )?
+            {
+                return Ok(Some(zero_copy));
+            }
+
+            let page_dict = if uses_dictionary(encoding) && page_valid.present_count() > 0 {
                 if dict.is_none() {
-                    let dict_page = match saved_dict_page.take() {
-                        Some(p) => p,
-                        None => reader
-                            .take_deferred_dictionary()
-                            .map_err(|e| vortex_err!("{e}"))?
-                            .ok_or_else(|| vortex_err!("Missing Parquet dictionary page"))?,
-                    };
+                    let dict_page = self
+                        .resolve_raw_dict_page(&mut reader, &mut saved_dict_page)?
+                        .ok_or_else(|| vortex_err!("Missing Parquet dictionary page"))?;
                     let (payload, dict_len) = ParquetDictDecoder::dictionary_payload(&dict_page)?;
-                    let decoded = ParquetPageDict::try_decode(
+                    let decoded = Arc::new(ParquetPageDict::try_decode(
                         payload.clone(),
                         dict_len,
                         phys,
                         type_length,
                         dtype,
-                    )?;
-                    dict = Some(Arc::new(decoded));
+                    )?);
+                    if let Some(slot) = &self.shared_vortex_dict {
+                        let _ = slot.set(Arc::clone(&decoded));
+                    }
+                    dict = Some(decoded);
                 }
-                dict.clone()
+                dict.as_deref()
             } else {
                 None
             };
 
-            let (bytes, _) = DefLevelSplitter::split_flat_page(&page, 0)?;
-            let data = ParquetPageData::new(bytes, encoding, phys, type_length, n, page_dict);
-            let page_arr = ParquetPage::try_new(data, dtype.clone(), n)?;
-            let chunk = match plan {
-                PageSelectionPlan::Skip => continue,
-                PageSelectionPlan::All => page_arr.execute::<Canonical>(&mut ctx)?.into_array(),
-                PageSelectionPlan::Slice(range) => SliceArray::new(page_arr, range)
-                    .into_array()
-                    .execute::<Canonical>(&mut ctx)?
-                    .into_array(),
-                PageSelectionPlan::Filter(mask) => FilterArray::try_new(page_arr, mask)?
-                    .into_array()
-                    .execute::<Canonical>(&mut ctx)?
-                    .into_array(),
-            };
-            decoded_rows += chunk.len();
-            chunks.push(chunk);
+            let accumulator =
+                acc.get_or_insert_with(|| PageAccumulator::new(layout, expected_count, allocator));
+            accumulator.append_page(
+                &bytes,
+                encoding,
+                n,
+                &page_valid,
+                page_dict,
+                slice_offset,
+                slice_len,
+                mask,
+            )?;
         }
 
+        let Some(accumulator) = acc else {
+            vortex_ensure!(
+                expected_count == 0,
+                "ParquetPage decoded 0 rows, expected {expected_count}"
+            );
+            return Ok(Some(empty_canonical(dtype)));
+        };
         vortex_ensure!(
-            decoded_rows == expected_count,
-            "ParquetPage decoded {decoded_rows} rows, expected {expected_count}"
+            accumulator.len() == expected_count,
+            "ParquetPage decoded {} rows, expected {expected_count}",
+            accumulator.len()
         );
-        if chunks.is_empty() {
-            return Ok(Some(Canonical::empty(dtype).into_array()));
-        }
-        if chunks.len() == 1 {
-            return Ok(Some(
-                chunks
-                    .pop()
-                    .unwrap_or_else(|| Canonical::empty(dtype).into_array()),
-            ));
-        }
-        if let DType::Extension(ext) = dtype {
-            let mut storage_chunks = Vec::with_capacity(chunks.len());
-            for chunk in chunks {
-                let ext_arr = chunk
-                    .as_opt::<Extension>()
-                    .ok_or_else(|| vortex_err!("Expected ExtensionArray chunk for {dtype}"))?;
-                storage_chunks.push(ext_arr.storage_array().clone());
-            }
-            let flat_storage = ChunkedArray::try_new(storage_chunks, ext.storage_dtype().clone())?
-                .into_array()
-                .execute::<Canonical>(&mut ctx)?
-                .into_array();
-            return Ok(Some(
-                ExtensionArray::try_new(ext.clone(), flat_storage)?.into_array(),
-            ));
-        }
-        let chunked = ChunkedArray::try_new(chunks, dtype.clone())?.into_array();
-        Ok(Some(chunked.execute::<Canonical>(&mut ctx)?.into_array()))
+        Ok(Some(accumulator.finish(dtype, None)?))
     }
+
+    pub(super) fn resolve_raw_dict_page(
+        &self,
+        reader: &mut PooledColumnPageReader<&ColumnChunkMetaData>,
+        saved_dict_page: &mut Option<Page>,
+    ) -> VortexResult<Option<Page>> {
+        if let Some(page) = saved_dict_page.take() {
+            if let Some(slot) = &self.shared_dict_page {
+                let _ = slot.set(page.clone());
+            }
+            return Ok(Some(page));
+        }
+        if let Some(slot) = &self.shared_dict_page
+            && let Some(cached) = slot.get()
+        {
+            return Ok(Some(cached.clone()));
+        }
+        let page = reader
+            .take_deferred_dictionary()
+            .map_err(|e| vortex_err!("{e}"))?;
+        if let Some(ref p) = page
+            && let Some(slot) = &self.shared_dict_page
+        {
+            let _ = slot.set(p.clone());
+        }
+        Ok(page)
+    }
+}
+
+/// Fast O(1)/O(log R) check for whether `[page_start .. page_end)` overlaps the requested rows.
+pub(super) fn page_overlaps_selection(
+    rows: &RowSet,
+    runs: Option<&[Range<u64>]>,
+    window_start: u64,
+    first_needed_row: u64,
+    last_needed_row: u64,
+    page_start: u64,
+    page_end: u64,
+) -> bool {
+    let lo = page_start.max(first_needed_row);
+    let hi = page_end.min(last_needed_row);
+    if lo >= hi {
+        return false;
+    }
+    if let Some(runs) = runs {
+        let idx = runs.partition_point(|r| r.end <= lo);
+        return runs.get(idx).is_some_and(|r| r.start < hi);
+    }
+    rows.overlaps_range((lo - window_start)..(hi - window_start))
 }
 
 /// Computes the page-local selection plan over `[page_start .. page_end)`, emitting
 /// `Slice(s..e)` for single contiguous sub-page ranges without allocating a `BitBuffer`.
-fn page_selection(
+pub(super) fn page_selection(
     rows: &RowSet,
     runs: Option<&[Range<u64>]>,
     window_start: u64,

@@ -439,51 +439,162 @@ impl HybridRleDecoder {
         u32::unpack_batch(block, codes, width);
     }
 
-    /// Expand required dictionary-encoded fixed-width values without materializing a page of
-    /// dictionary indices.
+    /// Expand required dictionary-encoded fixed-width values directly into `output` without
+    /// materializing a full-page `Buffer<u32>` of dictionary indices, using AVX2/NEON SIMD
+    /// unpacking and hoisting bounds checks out of the gather loop.
     pub(super) fn expand_fixed<T: Copy>(
-        mut input: &[u8],
+        input: &[u8],
         width: u8,
         dict: &[T],
-        mut count: usize,
+        count: usize,
         output: &mut BufferMut<T>,
     ) -> VortexResult<()> {
         vortex_ensure!(width <= 32, "Invalid Parquet dictionary bit_width {width}");
-        let lookup = |i: usize| {
-            dict.get(i).copied().ok_or_else(|| {
-                vortex_err!(
-                    "Parquet dictionary index {i} out of bounds (dict_len = {})",
-                    dict.len()
-                )
-            })
-        };
-        let width = usize::from(width);
-        while count > 0 {
-            let (run, n) = Self::read_run(&mut input, width, count)?;
-            count -= n;
+        if count == 0 {
+            return Ok(());
+        }
+        let base_len = output.len();
+        output.reserve(count);
+        let dst = &mut output.spare_capacity_mut()[..count];
+        Self::expand_fixed_into(input, usize::from(width), dict, dst)?;
+        // SAFETY: `expand_fixed_into` initialized all `count` slots in `dst`.
+        unsafe { output.set_len(base_len + count) };
+        Ok(())
+    }
+
+    fn expand_fixed_into<T: Copy>(
+        mut input: &[u8],
+        width: usize,
+        dict: &[T],
+        mut output: &mut [MaybeUninit<T>],
+    ) -> VortexResult<()> {
+        let dict_len = dict.len();
+        let needs_bounds_check = (dict_len as u64) < (1u64 << width);
+        let block_bytes = width * 4;
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = width > 0 && width <= 24 && is_x86_feature_detected!("avx2");
+        let mut code_blocks = [[MaybeUninit::<u32>::uninit(); 32]; 8];
+
+        while !output.is_empty() {
+            let (run, n) = Self::read_run(&mut input, width, output.len())?;
+            let (head, rest) = output.split_at_mut(n);
+            output = rest;
             match run {
-                Run::Repeated(code) => output.push_n(lookup(usize::try_from(code)?)?, n),
-                Run::Packed(_) if width == 0 => output.push_n(lookup(0)?, n),
+                Run::Repeated(code) => {
+                    let idx = usize::try_from(code)?;
+                    let val = *dict.get(idx).ok_or_else(|| {
+                        vortex_err!(
+                            "Parquet dictionary index {idx} out of bounds (dict_len = {dict_len})"
+                        )
+                    })?;
+                    head.fill(MaybeUninit::new(val));
+                }
+                Run::Packed(_) if width == 0 => {
+                    let val = *dict.first().ok_or_else(|| {
+                        vortex_err!("Empty Parquet dictionary with non-null code 0")
+                    })?;
+                    head.fill(MaybeUninit::new(val));
+                }
                 Run::Packed(bytes) if width == 8 => {
-                    for &code in bytes {
-                        output.push(lookup(usize::from(code))?);
+                    let codes = &bytes[..n];
+                    if needs_bounds_check {
+                        let max_code = usize::from(codes.iter().copied().max().unwrap_or(0));
+                        vortex_ensure!(
+                            max_code < dict_len,
+                            "Dictionary code {max_code} out of bounds for dictionary of length {dict_len}"
+                        );
+                    }
+                    for (slot, &code) in head.iter_mut().zip(codes.iter()) {
+                        // SAFETY: Either `dict_len >= 256` or `max_code < dict_len` was verified above.
+                        slot.write(unsafe { *dict.get_unchecked(usize::from(code)) });
                     }
                 }
-                Run::Packed(bytes) => {
-                    let mut codes = [0u32; 32];
-                    let block_bytes = width * 4;
-                    for (block_idx, block) in bytes.chunks(block_bytes).enumerate() {
-                        Self::unpack_block(block, width, &mut codes);
-                        let take = (n - block_idx * 32).min(32);
-                        let slice = &codes[..take];
-                        let max_code = slice.iter().copied().max().unwrap_or(0) as usize;
-                        vortex_ensure!(
-                            max_code < dict.len(),
-                            "Dictionary code {max_code} out of bounds for dictionary of length {}",
-                            dict.len()
+                Run::Packed(mut packed) => {
+                    let (out_chunks, out_tail) = head.as_chunks_mut::<32>();
+                    for batch in out_chunks.chunks_mut(code_blocks.len()) {
+                        let num_blocks = batch.len();
+                        let dst_blocks = &mut code_blocks[..num_blocks];
+                        let mut max_code = 0u32;
+
+                        #[cfg(target_arch = "x86_64")]
+                        let unpacked = if use_avx2 {
+                            let suffix = 16usize.saturating_sub(width);
+                            if packed.len() >= block_bytes + suffix {
+                                let avx_blocks =
+                                    ((packed.len() - suffix) / block_bytes).min(num_blocks);
+                                if avx_blocks > 0 {
+                                    // SAFETY: AVX2 was detected and `packed` retains the required suffix.
+                                    let max = unsafe {
+                                        avx2::unpack(packed, &mut dst_blocks[..avx_blocks], width)
+                                    };
+                                    max_code = max_code.max(max);
+                                    packed = &packed[avx_blocks * block_bytes..];
+                                    avx_blocks
+                                } else {
+                                    0
+                                }
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        };
+                        #[cfg(not(target_arch = "x86_64"))]
+                        let unpacked = 0usize;
+
+                        for block in &mut dst_blocks[unpacked..] {
+                            let (bytes, remaining) = packed.split_at(block_bytes);
+                            packed = remaining;
+                            #[cfg(all(
+                                target_arch = "aarch64",
+                                target_endian = "little",
+                                target_feature = "neon"
+                            ))]
+                            if let Some(max) = neon::unpack(bytes, block, width) {
+                                max_code = max_code.max(max);
+                                continue;
+                            }
+                            max_code =
+                                max_code.max(Self::unpack(bytes, block, width, needs_bounds_check));
+                        }
+
+                        if needs_bounds_check {
+                            vortex_ensure!(
+                                usize::try_from(max_code).unwrap_or(usize::MAX) < dict_len,
+                                "Dictionary code {max_code} out of bounds for dictionary of length {dict_len}"
+                            );
+                        }
+
+                        for (out_block, code_block) in batch.iter_mut().zip(dst_blocks.iter()) {
+                            for (slot, code_slot) in out_block.iter_mut().zip(code_block.iter()) {
+                                // SAFETY: Every code in `code_block` was initialized by unpacking
+                                // above and proven `< dict_len` (either by `width` bits or `max_code`).
+                                let code = unsafe { code_slot.assume_init() } as usize;
+                                slot.write(unsafe { *dict.get_unchecked(code) });
+                            }
+                        }
+                    }
+
+                    if !out_tail.is_empty() {
+                        let mut padded = [0u8; 128];
+                        padded[..packed.len()].copy_from_slice(packed);
+                        let tail_codes = &mut code_blocks[0][..out_tail.len()];
+                        let max_code = Self::unpack(
+                            &padded[..block_bytes],
+                            tail_codes,
+                            width,
+                            needs_bounds_check,
                         );
-                        for &code in slice {
-                            output.push(dict[code as usize]);
+                        if needs_bounds_check {
+                            vortex_ensure!(
+                                usize::try_from(max_code).unwrap_or(usize::MAX) < dict_len,
+                                "Dictionary code {max_code} out of bounds for dictionary of length {dict_len}"
+                            );
+                        }
+                        for (slot, code_slot) in out_tail.iter_mut().zip(tail_codes.iter()) {
+                            // SAFETY: Every code in `tail_codes` was initialized above and `< dict_len`.
+                            let code = unsafe { code_slot.assume_init() } as usize;
+                            slot.write(unsafe { *dict.get_unchecked(code) });
                         }
                     }
                 }

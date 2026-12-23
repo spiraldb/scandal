@@ -149,7 +149,8 @@ impl RowGroups {
         let mut candidates = Vec::new();
         let mut static_zones_pruned = 0;
         let mut dynamic_zones_pruned = 0;
-        if self.metadata.page_index().is_some()
+        let resident_page_index = self.builder.page_index.as_ref();
+        if (resident_page_index.is_some() || self.metadata.page_index().is_some())
             && let Some(filters) = self
                 .builder
                 .page_filters
@@ -161,7 +162,7 @@ impl RowGroups {
                     candidates.push(None);
                     continue;
                 }
-                let group = self.zones(id, &self.metadata, None);
+                let group = self.zones(id, &self.metadata, resident_page_index.cloned());
                 let selection = group.select_pages(filters, request)?;
                 static_zones_pruned += selection.static_zones_pruned;
                 dynamic_zones_pruned += selection.dynamic_zones_pruned;
@@ -220,7 +221,7 @@ impl RowGroups {
                 id,
                 row_count: u64::try_from(self.metadata.row_group(id).num_rows())?,
                 pages: Arc::clone(pages),
-                refined: None,
+                refined: self.builder.page_index.clone(),
             };
             let data = Arc::new(Plan::Lazy(Arc::new(group)));
             let membership = self.builder.has_membership(&self.metadata, id);
@@ -228,26 +229,26 @@ impl RowGroups {
                 return Ok(if membership {
                     Arc::new(Plan::indexed(
                         data,
-                        Arc::new(self.zones(id, &self.metadata, None)),
+                        Arc::new(self.zones(id, &self.metadata, self.builder.page_index.clone())),
                     ))
                 } else {
                     data
                 });
             }
-            let evidence = self.zones(id, &self.metadata, None);
+            let evidence = self.zones(id, &self.metadata, self.builder.page_index.clone());
             return Ok(Arc::new(evidence).attach(data, membership));
         }
         let ResidentGroup {
             evidence,
             candidates,
         } = resident.unwrap_or_else(|| ResidentGroup {
-            evidence: self.zones(id, &self.metadata, None),
+            evidence: self.zones(id, &self.metadata, self.builder.page_index.clone()),
             candidates: None,
         });
         self.windows(
             id,
             &self.metadata,
-            None,
+            self.builder.page_index.clone(),
             self.projected_leaves.as_deref(),
             evidence,
             false,

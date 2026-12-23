@@ -1,6 +1,7 @@
 //! Sans-IO Parquet page range planning, hostile-footer validation, sparse `ChunkReader`, and
 //! on-demand `SerializedPageReader` stream with deferred dictionary & zero-decompress page skipping.
 
+use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use parquet::basic::{Compression, Encoding, PageType};
 use parquet::column::page::{Page, PageReader};
 use parquet::compression::{Codec, CodecOptionsBuilder, create_codec};
 use parquet::errors::ParquetError;
-use parquet::file::metadata::ColumnChunkMetaData;
+use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
 use parquet::file::page_index::offset_index::PageLocation;
 use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::serialized_reader::SerializedPageReader;
@@ -435,6 +436,106 @@ pub struct PagePeek {
     pub num_rows: u64,
 }
 
+/// Streaming page iterator over a non-indexed flat Parquet column chunk (`max_rep_level == 0`),
+/// preferring [`FastSequentialPageReader`] (`ThreadCodecPool` + [`PageBufferPool`] + zero-clone
+/// `&ColumnChunkMetaData`) and falling back to [`SerializedPageReader`] only when needed.
+pub(crate) enum SequentialPageStream<'a> {
+    Fast(FastSequentialPageReader<&'a ColumnChunkMetaData>),
+    Fallback(SerializedPageReader<SparseChunkReader>),
+}
+
+impl<'a> SequentialPageStream<'a> {
+    pub(crate) fn try_new(
+        reader: Arc<SparseChunkReader>,
+        col_meta: &'a ColumnChunkMetaData,
+        rg_rows: u64,
+    ) -> VortexResult<Self> {
+        if let Ok(fast) =
+            FastSequentialPageReader::try_new(&reader, col_meta, reader.len(), rg_rows)
+        {
+            return Ok(Self::Fast(fast));
+        }
+        let total_rows = usize::try_from(rg_rows)
+            .map_err(|e| vortex_err!("RowGroup row count overflow: {e}"))?;
+        let inner = SerializedPageReader::new(reader, col_meta, total_rows, None)
+            .map_err(|e| vortex_err!("Failed to construct Parquet SerializedPageReader: {e}"))?;
+        Ok(Self::Fallback(inner))
+    }
+
+    pub(crate) fn peek_next(&mut self) -> VortexResult<Option<PagePeek>> {
+        let meta_opt = match self {
+            Self::Fast(fast) => fast.peek_next_page(),
+            Self::Fallback(fb) => fb.peek_next_page(),
+        }
+        .map_err(|e| vortex_err!("Failed to peek Parquet page header: {e}"))?;
+        let Some(meta) = meta_opt else {
+            return Ok(None);
+        };
+        if meta.is_dict {
+            return Ok(Some(PagePeek {
+                is_dictionary: true,
+                num_rows: 0,
+            }));
+        }
+        let rows_usize = meta
+            .num_rows
+            .or(meta.num_levels)
+            .ok_or_else(|| vortex_err!("Flat Parquet data page missing row/level count"))?;
+        Ok(Some(PagePeek {
+            is_dictionary: false,
+            num_rows: rows_usize as u64,
+        }))
+    }
+
+    pub(crate) fn skip_next(&mut self) -> VortexResult<()> {
+        match self {
+            Self::Fast(fast) => fast.skip_next_page(),
+            Self::Fallback(fb) => fb.skip_next_page(),
+        }
+        .map_err(|e| vortex_err!("Failed to skip Parquet page: {e}"))
+    }
+
+    pub(crate) fn next_page(&mut self) -> VortexResult<Option<Page>> {
+        match self {
+            Self::Fast(fast) => fast.get_next_page(),
+            Self::Fallback(fb) => fb.get_next_page().inspect(crate::pages::observe_fallback),
+        }
+        .map_err(|e| vortex_err!("Failed to read/decompress Parquet page: {e}"))
+    }
+}
+
+/// Zero-clone handle to a `ColumnChunkMetaData` for `'static` `PageReader` implementations.
+#[derive(Clone)]
+pub(crate) enum ColMetaHandle {
+    Shared(Arc<ColumnChunkMetaData>),
+    File {
+        metadata: Arc<ParquetMetaData>,
+        row_group_idx: usize,
+        col_idx: usize,
+    },
+}
+
+impl ColMetaHandle {
+    #[inline]
+    pub(crate) fn as_meta(&self) -> &ColumnChunkMetaData {
+        match self {
+            Self::Shared(meta) => meta,
+            Self::File {
+                metadata,
+                row_group_idx,
+                col_idx,
+            } => metadata.row_group(*row_group_idx).column(*col_idx),
+        }
+    }
+}
+
+impl Borrow<ColumnChunkMetaData> for ColMetaHandle {
+    #[inline]
+    fn borrow(&self) -> &ColumnChunkMetaData {
+        self.as_meta()
+    }
+}
+
 /// Streaming page iterator over [`SerializedPageReader<SparseChunkReader>`] supporting:
 /// - $O(1)$ zero-decompress `skip_next()` over untouched pages (both with and without `OffsetIndex`!)
 /// - Deferred dictionary decompression (`take_deferred_dictionary()`) when initial data pages are skipped!
@@ -598,6 +699,9 @@ impl ThreadCodecPool {
         output: &mut Vec<u8>,
         uncompressed_size: usize,
     ) -> VortexResult<()> {
+        if matches!(compression, Compression::SNAPPY) {
+            return super::snappy::decompress_into(input, output, uncompressed_size);
+        }
         let opts = CodecOptionsBuilder::default().build();
         let tls_result = THREAD_CODECS
             .try_with(|cell| -> Option<VortexResult<()>> {
@@ -803,6 +907,7 @@ impl<'a> FastThriftReader<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
 enum ParsedSubHeader {
     DataV1 {
         num_values: u32,
@@ -826,6 +931,31 @@ enum ParsedSubHeader {
     },
 }
 
+#[derive(Clone, Copy)]
+struct ParsedPageHeader {
+    header_len: usize,
+    uncomp_len: usize,
+    comp_len: usize,
+    sub: ParsedSubHeader,
+    crc: Option<u32>,
+}
+
+impl ParsedPageHeader {
+    #[inline]
+    fn page_len(&self) -> Option<usize> {
+        self.header_len.checked_add(self.comp_len)
+    }
+
+    #[inline]
+    const fn encoding(&self) -> Encoding {
+        match self.sub {
+            ParsedSubHeader::DataV1 { encoding, .. }
+            | ParsedSubHeader::DataV2 { encoding, .. }
+            | ParsedSubHeader::Dict { encoding, .. } => encoding,
+        }
+    }
+}
+
 /// Zero-page-fault Parquet page decompressor writing directly into [`PageBufferPool`] (`Bytes::from_owner`)
 /// via [`ThreadCodecPool`], bypassing `SerializedPageReader`'s per-page `Vec::with_capacity` Darwin
 /// `mach_vm_map` / `vm_map_lock` churn and per-morsel `ZSTD_DCtx` allocation!
@@ -833,40 +963,115 @@ pub(crate) struct FastPageDecompressor;
 
 /// Sequential Parquet page reader for **flat** (`is_flat == true`) columns backed by
 /// [`FastPageDecompressor`] (`ThreadCodecPool` + [`PageBufferPool`]), reusing one `ZSTD_DCtx`
-/// per worker thread instead of allocating a fresh codec context per column chunk.
-pub(crate) struct FastSequentialPageReader {
-    col_meta: Box<ColumnChunkMetaData>,
+/// per worker thread and parsing each page's Thrift header at most once.
+pub(crate) struct FastSequentialPageReader<M: Borrow<ColumnChunkMetaData>> {
+    col_meta: M,
     bytes: Bytes,
     base_offset: u64,
     cursor: usize,
     total_rows: u64,
     rows_read: u64,
     pages_consumed: usize,
-    deferred_dict: Option<(usize, usize)>,
+    peeked: Option<ParsedPageHeader>,
+    deferred_dict: Option<(usize, ParsedPageHeader)>,
     fallback: Option<SerializedPageReader<SparseChunkReader>>,
 }
 
-impl FastSequentialPageReader {
+impl<M: Borrow<ColumnChunkMetaData>> FastSequentialPageReader<M> {
     pub(crate) fn try_new(
         reader: &SparseChunkReader,
-        col_meta: &ColumnChunkMetaData,
+        col_meta: M,
         file_len: u64,
         total_rows: u64,
-    ) -> Option<Self> {
-        let range = PageRangePlanner::validate_chunk_bounds(col_meta, file_len).ok()?;
-        let len = usize::try_from(range.end.checked_sub(range.start)?).ok()?;
-        let bytes = reader.slice_range(range.start, len).ok()?;
-        Some(Self {
-            col_meta: Box::new(col_meta.clone()),
+    ) -> Result<Self, M> {
+        let Ok(range) = PageRangePlanner::validate_chunk_bounds(col_meta.borrow(), file_len) else {
+            return Err(col_meta);
+        };
+        let Some(len) = range
+            .end
+            .checked_sub(range.start)
+            .and_then(|diff| usize::try_from(diff).ok())
+        else {
+            return Err(col_meta);
+        };
+        let Ok(bytes) = reader.slice_range(range.start, len) else {
+            return Err(col_meta);
+        };
+        Ok(Self {
+            col_meta,
             bytes,
             base_offset: range.start,
             cursor: 0,
             total_rows,
             rows_read: 0,
             pages_consumed: 0,
+            peeked: None,
             deferred_dict: None,
             fallback: None,
         })
+    }
+
+    /// Walks resident Thrift page headers without decompressing any payload and returns `true`
+    /// iff a dictionary page is present and every touched data page up to `last_needed_row` uses
+    /// `RLE_DICTIONARY` or `PLAIN_DICTIONARY`.
+    pub(crate) fn all_touched_data_pages_dictionary(
+        &self,
+        last_needed_row: u64,
+        mut is_touched: impl FnMut(u64, u64) -> bool,
+    ) -> bool {
+        if self.fallback.is_some() {
+            return false;
+        }
+        let mut pos = self.cursor;
+        let mut row = self.rows_read;
+        let mut saw_dict = self.deferred_dict.is_some();
+        let mut saw_touched_data = false;
+
+        while pos < self.bytes.len() && row < self.total_rows && row < last_needed_row {
+            let rem = &self.bytes[pos..];
+            let Some(hdr) = FastPageDecompressor::parse_header(rem) else {
+                return false;
+            };
+            let Some(page_len) = hdr.page_len() else {
+                return false;
+            };
+            if page_len > rem.len() {
+                return false;
+            }
+            pos += page_len;
+            match hdr.sub {
+                ParsedSubHeader::Dict { .. } => {
+                    saw_dict = true;
+                }
+                ParsedSubHeader::DataV1 {
+                    num_values,
+                    encoding,
+                    ..
+                } => {
+                    let page_end = row.saturating_add(u64::from(num_values));
+                    if is_touched(row, page_end) {
+                        if !crate::chunk::uses_dictionary(encoding) {
+                            return false;
+                        }
+                        saw_touched_data = true;
+                    }
+                    row = page_end;
+                }
+                ParsedSubHeader::DataV2 {
+                    num_rows, encoding, ..
+                } => {
+                    let page_end = row.saturating_add(u64::from(num_rows));
+                    if is_touched(row, page_end) {
+                        if !crate::chunk::uses_dictionary(encoding) {
+                            return false;
+                        }
+                        saw_touched_data = true;
+                    }
+                    row = page_end;
+                }
+            }
+        }
+        saw_dict && saw_touched_data
     }
 
     fn enter_fallback(
@@ -875,6 +1080,7 @@ impl FastSequentialPageReader {
         if let Some(ref mut fb) = self.fallback {
             return Ok(fb);
         }
+        self.peeked = None;
         // Always construct the fallback reader from `base_offset` (the full chunk)
         // because `SerializedPageReader::new` seeks to `col_meta.byte_range().0`.
         // Then advance past the pages we already yielded or skipped.
@@ -886,7 +1092,7 @@ impl FastSequentialPageReader {
         ));
         let total = usize::try_from(self.total_rows)
             .map_err(|e| ParquetError::General(format!("RowGroup row count overflow: {e}")))?;
-        let mut seq = SerializedPageReader::new(reader, &self.col_meta, total, None)?;
+        let mut seq = SerializedPageReader::new(reader, self.col_meta.borrow(), total, None)?;
         for _ in 0..self.pages_consumed {
             seq.skip_next_page()?;
         }
@@ -910,6 +1116,31 @@ impl FastSequentialPageReader {
         self.cursor >= self.bytes.len() || self.rows_read >= self.total_rows
     }
 
+    #[inline]
+    fn peek_header(&mut self) -> Option<ParsedPageHeader> {
+        if let Some(hdr) = self.peeked {
+            return Some(hdr);
+        }
+        let rem = &self.bytes[self.cursor..];
+        let hdr = FastPageDecompressor::parse_header(rem)?;
+        let page_len = hdr.page_len()?;
+        if page_len > rem.len() {
+            return None;
+        }
+        self.peeked = Some(hdr);
+        Some(hdr)
+    }
+
+    /// Returns the encoding of the next unread page from the cached Thrift header without
+    /// decompressing its payload.
+    #[inline]
+    pub(crate) fn peek_next_encoding(&mut self) -> Option<Encoding> {
+        if self.fallback.is_some() || self.at_eof() {
+            return None;
+        }
+        self.peek_header().map(|h| h.encoding())
+    }
+
     pub(crate) fn get_next_page(&mut self) -> Result<Option<Page>, ParquetError> {
         if let Some(fb) = &mut self.fallback {
             return fb.get_next_page();
@@ -917,24 +1148,24 @@ impl FastSequentialPageReader {
         if self.at_eof() {
             return Ok(None);
         }
-        let rem = &self.bytes[self.cursor..];
-        let Some((header_len, _uncomp_len, comp_len, sub, _crc)) =
-            FastPageDecompressor::parse_header(rem)
-        else {
+        let Some(hdr) = self.peeked.take().or_else(|| self.peek_header()) else {
             return self.enter_fallback()?.get_next_page();
         };
-        let Some(page_len) = header_len.checked_add(comp_len) else {
+        self.peeked = None;
+        let Some(page_len) = hdr.page_len() else {
             return self.enter_fallback()?.get_next_page();
         };
-        if page_len > rem.len() {
-            return self.enter_fallback()?.get_next_page();
-        }
         let page_bytes = self.bytes.slice(self.cursor..self.cursor + page_len);
         let page_off = self.base_offset.saturating_add(self.cursor as u64);
-        match FastPageDecompressor::try_decode_page(&page_bytes, page_off, &self.col_meta) {
+        match FastPageDecompressor::decode_parsed_page(
+            &page_bytes,
+            page_off,
+            self.col_meta.borrow().compression(),
+            hdr,
+        ) {
             Ok(Some(page)) => {
                 self.cursor += page_len;
-                self.record_page(&sub);
+                self.record_page(&hdr.sub);
                 Ok(Some(page))
             }
             Ok(None) => self.enter_fallback()?.get_next_page(),
@@ -951,13 +1182,10 @@ impl FastSequentialPageReader {
         if self.at_eof() {
             return Ok(None);
         }
-        let rem = &self.bytes[self.cursor..];
-        let Some((_header_len, _uncomp_len, _comp_len, sub, _crc)) =
-            FastPageDecompressor::parse_header(rem)
-        else {
+        let Some(hdr) = self.peek_header() else {
             return self.enter_fallback()?.peek_next_page();
         };
-        let meta = match sub {
+        let meta = match hdr.sub {
             ParsedSubHeader::Dict { .. } => parquet::column::page::PageMetadata {
                 num_rows: None,
                 num_levels: None,
@@ -991,23 +1219,18 @@ impl FastSequentialPageReader {
         if self.at_eof() {
             return Ok(());
         }
-        let rem = &self.bytes[self.cursor..];
-        let Some((header_len, _uncomp_len, comp_len, sub, _crc)) =
-            FastPageDecompressor::parse_header(rem)
-        else {
+        let Some(hdr) = self.peeked.take().or_else(|| self.peek_header()) else {
             return self.enter_fallback()?.skip_next_page();
         };
-        let Some(page_len) = header_len.checked_add(comp_len) else {
+        self.peeked = None;
+        let Some(page_len) = hdr.page_len() else {
             return self.enter_fallback()?.skip_next_page();
         };
-        if page_len > rem.len() {
-            return self.enter_fallback()?.skip_next_page();
-        }
-        if matches!(sub, ParsedSubHeader::Dict { .. }) && self.deferred_dict.is_none() {
-            self.deferred_dict = Some((self.cursor, page_len));
+        if matches!(hdr.sub, ParsedSubHeader::Dict { .. }) && self.deferred_dict.is_none() {
+            self.deferred_dict = Some((self.cursor, hdr));
         }
         self.cursor += page_len;
-        self.record_page(&sub);
+        self.record_page(&hdr.sub);
         Ok(())
     }
 
@@ -1021,23 +1244,32 @@ impl FastSequentialPageReader {
         if self.at_eof() {
             return false;
         }
+        if let Some(hdr) = self.peeked {
+            return matches!(hdr.sub, ParsedSubHeader::Dict { .. });
+        }
         let rem = &self.bytes[self.cursor..];
-        let Some((header_len, _uncomp_len, comp_len, sub, _crc)) =
-            FastPageDecompressor::parse_header(rem)
-        else {
+        let Some(hdr) = FastPageDecompressor::parse_header(rem) else {
             return false;
         };
-        let Some(page_len) = header_len.checked_add(comp_len) else {
+        let Some(page_len) = hdr.page_len() else {
             return false;
         };
-        page_len <= rem.len() && matches!(sub, ParsedSubHeader::Dict { .. })
+        page_len <= rem.len() && matches!(hdr.sub, ParsedSubHeader::Dict { .. })
     }
 
     pub(crate) fn take_deferred_dictionary(&mut self) -> Result<Option<Page>, ParquetError> {
-        if let Some((start, len)) = self.deferred_dict.take() {
-            let dict_bytes = self.bytes.slice(start..start + len);
+        if let Some((start, hdr)) = self.deferred_dict.take() {
+            let page_len = hdr.page_len().ok_or_else(|| {
+                ParquetError::General("Deferred Parquet dictionary page length overflow".into())
+            })?;
+            let dict_bytes = self.bytes.slice(start..start + page_len);
             let dict_off = self.base_offset.saturating_add(start as u64);
-            match FastPageDecompressor::try_decode_page(&dict_bytes, dict_off, &self.col_meta) {
+            match FastPageDecompressor::decode_parsed_page(
+                &dict_bytes,
+                dict_off,
+                self.col_meta.borrow().compression(),
+                hdr,
+            ) {
                 Ok(Some(page)) => return Ok(Some(page)),
                 Ok(None) => {
                     let file_len = self.base_offset.saturating_add(self.bytes.len() as u64);
@@ -1049,7 +1281,8 @@ impl FastSequentialPageReader {
                     let total = usize::try_from(self.total_rows).map_err(|e| {
                         ParquetError::General(format!("RowGroup row count overflow: {e}"))
                     })?;
-                    let mut seq = SerializedPageReader::new(reader, &self.col_meta, total, None)?;
+                    let mut seq =
+                        SerializedPageReader::new(reader, self.col_meta.borrow(), total, None)?;
                     return seq.get_next_page();
                 }
                 Err(err) => return Err(ParquetError::General(err.to_string())),
@@ -1071,10 +1304,25 @@ impl FastPageDecompressor {
         offset: u64,
         col_meta: &ColumnChunkMetaData,
     ) -> VortexResult<Option<Page>> {
-        let Some((header_len, uncomp_len, comp_len, sub, crc)) = Self::parse_header(raw.as_ref())
-        else {
+        let Some(hdr) = Self::parse_header(raw.as_ref()) else {
             return Ok(None);
         };
+        Self::decode_parsed_page(raw, offset, col_meta.compression(), hdr)
+    }
+
+    fn decode_parsed_page(
+        raw: &Bytes,
+        offset: u64,
+        compression: Compression,
+        hdr: ParsedPageHeader,
+    ) -> VortexResult<Option<Page>> {
+        let ParsedPageHeader {
+            header_len,
+            uncomp_len,
+            comp_len,
+            sub,
+            crc,
+        } = hdr;
         if header_len.checked_add(comp_len) != Some(raw.len()) {
             return Ok(None);
         }
@@ -1108,7 +1356,6 @@ impl FastPageDecompressor {
             ParsedSubHeader::DataV1 { .. } | ParsedSubHeader::Dict { .. } => (0usize, true),
         };
 
-        let compression = col_meta.compression();
         let buf = if matches!(compression, Compression::UNCOMPRESSED) || !can_decompress {
             vortex_ensure!(
                 body.len() == uncomp_len,
@@ -1228,6 +1475,20 @@ impl FastPageDecompressor {
         }
     }
 
+    /// Parses only the Thrift header of a single compressed page slice and returns its data-page
+    /// encoding without decompressing the payload.
+    pub(crate) fn parse_data_page_encoding(bytes: &[u8]) -> Option<Encoding> {
+        let hdr = Self::parse_header(bytes)?;
+        match hdr.sub {
+            ParsedSubHeader::DataV1 { encoding, .. } | ParsedSubHeader::DataV2 { encoding, .. }
+                if hdr.page_len() == Some(bytes.len()) =>
+            {
+                Some(encoding)
+            }
+            _ => None,
+        }
+    }
+
     /// A coalesced range contains whole pages. Decline on an unknown header
     /// or if its length disagrees with the offset index.
     pub(crate) fn pages_without_dictionary(mut bytes: &[u8], locations: &[PageLocation]) -> bool {
@@ -1238,15 +1499,15 @@ impl FastPageDecompressor {
             let Some((page, rest)) = bytes.split_at_checked(len) else {
                 return false;
             };
-            let Some((header, _, body, sub, _)) = Self::parse_header(page) else {
+            let Some(hdr) = Self::parse_header(page) else {
                 return false;
             };
             let (ParsedSubHeader::DataV1 { encoding, .. }
-            | ParsedSubHeader::DataV2 { encoding, .. }) = sub
+            | ParsedSubHeader::DataV2 { encoding, .. }) = hdr.sub
             else {
                 return false;
             };
-            if header.checked_add(body) != Some(len)
+            if hdr.page_len() != Some(len)
                 || matches!(
                     encoding,
                     Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
@@ -1262,7 +1523,7 @@ impl FastPageDecompressor {
         false
     }
 
-    fn parse_header(bytes: &[u8]) -> Option<(usize, usize, usize, ParsedSubHeader, Option<u32>)> {
+    fn parse_header(bytes: &[u8]) -> Option<ParsedPageHeader> {
         let mut r = FastThriftReader::new(bytes);
         let mut crc = None;
         let mut page_type: Option<PageType> = None;
@@ -1303,7 +1564,13 @@ impl FastPageDecompressor {
         if !matches_type {
             return None;
         }
-        Some((r.pos, u_len, c_len, parsed, crc))
+        Some(ParsedPageHeader {
+            header_len: r.pos,
+            uncomp_len: u_len,
+            comp_len: c_len,
+            sub: parsed,
+            crc,
+        })
     }
 
     fn parse_v1(r: &mut FastThriftReader<'_>) -> Option<ParsedSubHeader> {
