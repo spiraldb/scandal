@@ -247,7 +247,7 @@ impl Trial {
                     if self.query == "sum" {
                         let text = displayable(plan.as_ref()).indent(true).to_string();
                         assert_eq!(
-                            text.contains("ScandalAggExec"),
+                            text.contains("emit=aggregate("),
                             *reader == "pushdown",
                             "{text}"
                         );

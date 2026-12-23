@@ -1398,20 +1398,19 @@ fn host_metrics(plan: &dyn ExecutionPlan, query: &str) -> BenchResult<String> {
     while let Some(child) = source.children().into_iter().next() {
         source = child.as_ref();
     }
-    let expected = if query == "H-MIXED" {
-        "ScandalAggExec"
-    } else {
-        "ScandalExec"
-    };
-    if source.name() != expected {
-        return Err(format!("{query} expected {expected}, got {}", source.name()).into());
+    let scan = (source as &dyn std::any::Any)
+        .downcast_ref::<ScandalExec>()
+        .ok_or_else(|| format!("{query} expected ScandalExec, got {}", source.name()))?;
+    if query == "H-MIXED" && !scan.is_aggregate() {
+        return Err(format!(
+            "{query} expected ScanEmit::Aggregate, got {:?}",
+            scan.emit()
+        )
+        .into());
     }
     if query != "H-TOPK" {
         return Ok(String::new());
     }
-    let scan = (source as &dyn std::any::Any)
-        .downcast_ref::<ScandalExec>()
-        .ok_or("missing scan")?;
     let [filter] = scan.dynamic_filters() else {
         return Err("expected a single Top-K dynamic filter".into());
     };

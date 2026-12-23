@@ -2,21 +2,22 @@
 //!
 //! Everything else in the crate reads files through [`FileFormat`] and
 //! [`scandal::plan::LazyNode`] alone: a table is a list of files, each with its own format, so a
-//! table may mix formats and a caller may bring any [`FileFormat`] of its own. [`ScandalFormat`] and [`ScandalPartition`] are the
-//! conveniences for the formats this workspace implements.
+//! table may mix formats and a caller may bring any [`FileFormat`] of its own. [`ScandalFormat`]
+//! and [`ScandalPartition`] are the conveniences for the formats this workspace implements.
 
 use std::fmt;
 use std::sync::Arc;
 
 use scandal::format::FileFormat;
-use scandal_datafusion_adapter::provider::PartitionFile;
 #[cfg(feature = "duckdb")]
 use scandal_duckdb_format::DuckDbFormat;
+#[cfg(feature = "parquet")]
 use scandal_parquet::ParquetFormat;
+#[cfg(feature = "vortex")]
 use scandal_vortex::VortexFormat;
 use vortex_session::VortexSession;
 
-use crate::provider::{ScandalObjectEntry, ScandalTableConfig};
+use crate::provider::{PartitionFile, ScandalObjectEntry, ScandalTableConfig};
 
 #[cfg(feature = "duckdb")]
 mod duckdb;
@@ -30,13 +31,15 @@ pub use iceberg::{IcebergDataFormat, IcebergPartitionEntry, IcebergPuffinLocatio
 
 /// A file format this workspace implements, by name.
 ///
-/// A Cargo feature gates the DuckDB variant.
+/// Cargo features gate each variant (`vortex`, `parquet`, `duckdb`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ScandalFormat {
     /// Vortex files.
+    #[cfg(feature = "vortex")]
     Vortex,
     /// Apache Parquet files.
+    #[cfg(feature = "parquet")]
     Parquet,
     /// One table of each `.duckdb` (v1.5.2) database file, named by
     /// [`ScandalTableConfig::duckdb_table`].
@@ -49,7 +52,9 @@ impl ScandalFormat {
     #[must_use]
     pub const fn extension(self) -> &'static str {
         match self {
+            #[cfg(feature = "vortex")]
             Self::Vortex => "vortex",
+            #[cfg(feature = "parquet")]
             Self::Parquet => "parquet",
             #[cfg(feature = "duckdb")]
             Self::DuckDb => "duckdb",
@@ -62,10 +67,12 @@ impl ScandalFormat {
         session: &VortexSession,
         config: &ScandalTableConfig,
     ) -> datafusion::common::Result<Arc<dyn FileFormat>> {
-        let _ = config;
-        Ok(match self {
-            Self::Vortex => Arc::new(VortexFormat::new(session.clone())),
-            Self::Parquet => Arc::new(ParquetFormat::new(session.clone())),
+        let _ = (session, config);
+        match self {
+            #[cfg(feature = "vortex")]
+            Self::Vortex => Ok(Arc::new(VortexFormat::new(session.clone()))),
+            #[cfg(feature = "parquet")]
+            Self::Parquet => Ok(Arc::new(ParquetFormat::new(session.clone()))),
             #[cfg(feature = "duckdb")]
             Self::DuckDb => {
                 let table = config.duckdb_table.as_deref().ok_or_else(|| {
@@ -73,9 +80,9 @@ impl ScandalFormat {
                         "DuckDB tables need ScandalTableConfig::duckdb_table".to_string(),
                     )
                 })?;
-                Arc::new(DuckDbFormat::table(table))
+                Ok(Arc::new(DuckDbFormat::table(table)))
             }
-        })
+        }
     }
 
     /// Names of the positional arguments its SQL table function takes after the path.
@@ -84,6 +91,7 @@ impl ScandalFormat {
         match self {
             #[cfg(feature = "duckdb")]
             Self::DuckDb => &["table"],
+            #[allow(unreachable_patterns)]
             _ => &[],
         }
     }
@@ -99,6 +107,7 @@ impl ScandalFormat {
                 config.duckdb_table = args.first().cloned();
                 config
             }
+            #[allow(unreachable_patterns)]
             _ => {
                 let _ = args;
                 config
@@ -152,6 +161,12 @@ impl From<Arc<dyn FileFormat>> for TableFormat {
     }
 }
 
+impl<F: FileFormat + 'static> From<Arc<F>> for TableFormat {
+    fn from(format: Arc<F>) -> Self {
+        Self::Custom(format)
+    }
+}
+
 /// One file of a heterogeneous [`ScandalTableProvider::try_from_mixed`] table, each in its own
 /// format.
 ///
@@ -159,8 +174,10 @@ impl From<Arc<dyn FileFormat>> for TableFormat {
 #[derive(Clone, Debug)]
 pub enum ScandalPartition {
     /// A Vortex file.
+    #[cfg(feature = "vortex")]
     Vortex(ScandalObjectEntry),
     /// An Apache Parquet file.
+    #[cfg(feature = "parquet")]
     Parquet(ScandalObjectEntry),
     /// A table of a `.duckdb` file.
     #[cfg(feature = "duckdb")]
@@ -182,15 +199,18 @@ impl ScandalPartition {
         session: &VortexSession,
         config: &ScandalTableConfig,
     ) -> datafusion::common::Result<PartitionFile> {
-        let plain = |object, format: ScandalFormat| {
-            Ok(PartitionFile::new(
-                object,
-                format.file_format(session, config)?,
-            ))
-        };
+        let _ = (session, config);
         match self {
-            Self::Vortex(object) => plain(object, ScandalFormat::Vortex),
-            Self::Parquet(object) => plain(object, ScandalFormat::Parquet),
+            #[cfg(feature = "vortex")]
+            Self::Vortex(object) => Ok(PartitionFile::new(
+                object,
+                ScandalFormat::Vortex.file_format(session, config)?,
+            )),
+            #[cfg(feature = "parquet")]
+            Self::Parquet(object) => Ok(PartitionFile::new(
+                object,
+                ScandalFormat::Parquet.file_format(session, config)?,
+            )),
             #[cfg(feature = "duckdb")]
             Self::DuckDb(entry) => Ok(PartitionFile {
                 has_deletes: entry.has_deletes,

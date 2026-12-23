@@ -58,8 +58,8 @@ use scandal::plan::SortOrder;
 #[cfg(feature = "probe")]
 use scandal_datafusion::ScandalSortedProbeExec;
 use scandal_datafusion::{
-    DataFusionMemoryAccountant, ScandalAggExec, ScandalExec, ScandalFormat, ScandalObjectEntry,
-    ScandalTableConfig, ScandalTableProvider, register_scandal_rules,
+    DataFusionMemoryAccountant, ScandalExec, ScandalFormat, ScandalObjectEntry, ScandalTableConfig,
+    ScandalTableProvider, register_scandal_rules,
 };
 use scandal_tokio::ScanRuntimeBuilder;
 use tempfile::TempDir;
@@ -493,11 +493,11 @@ async fn sql_parity_vortex_and_parquet() -> VortexResult<()> {
             vortex_ensure!(
                 match columns {
                     Some(expected) =>
-                        matches!(scans.as_slice(), [scan] if scan.projection() == expected),
+                        matches!(scans.as_slice(), [scan] if scan.table_slot_projection() == Some(expected)),
                     None => datafusion::physical_plan::displayable(plan.as_ref())
                         .indent(false)
                         .to_string()
-                        .contains("ScandalProjectExec:"),
+                        .contains("emit=project("),
                 },
                 "Unexpected scan projection on {format:?} for {sql}: {}",
                 datafusion::physical_plan::displayable(plan.as_ref()).indent(false)
@@ -520,7 +520,7 @@ async fn sql_parity_vortex_and_parquet() -> VortexResult<()> {
             .indent(false)
             .to_string();
         vortex_ensure!(
-            rendered.contains("ScandalProjectExec:")
+            rendered.contains("emit=project(")
                 && rendered.contains("dynamic_filters=1")
                 && !rendered.contains("scandal.df.physical_expr"),
             "Missing in-place Top-K filter or native wrapping math on {format:?}: {rendered}"
@@ -2058,25 +2058,11 @@ fn make_scandal_ctx(partitions: usize) -> SessionContext {
     SessionContext::new_with_state(state)
 }
 
-fn collect_scandal_agg_execs(plan: &Arc<dyn ExecutionPlan>) -> Vec<Arc<ScandalAggExec>> {
-    fn walk(node: &Arc<dyn ExecutionPlan>, acc: &mut Vec<Arc<dyn ExecutionPlan>>) {
-        if (node.as_ref() as &dyn std::any::Any).is::<ScandalAggExec>() {
-            acc.push(Arc::clone(node));
-        }
-        for child in node.children() {
-            walk(child, acc);
-        }
-    }
-    let mut raw = Vec::new();
-    walk(plan, &mut raw);
-    let mut out = Vec::new();
-    for r in raw {
-        if let Ok(down) = Arc::downcast::<ScandalAggExec>(r as Arc<dyn std::any::Any + Send + Sync>)
-        {
-            out.push(down);
-        }
-    }
-    out
+fn collect_scandal_agg_execs(plan: &Arc<dyn ExecutionPlan>) -> Vec<Arc<ScandalExec>> {
+    collect_scandal_execs(plan)
+        .into_iter()
+        .filter(|scan| scan.is_aggregate())
+        .collect()
 }
 
 #[tokio::test]
@@ -2222,8 +2208,8 @@ async fn aggregate_pushdown_rule_folds_satisfied_zones_in_zero_leaf_io() -> Vort
             .map_err(|e| vortex_err!("{e}"))?;
         let explain_txt = format_batches_canonical(&explain_batches)?.join("\n");
         vortex_ensure!(
-            explain_txt.contains("ScandalAggExec"),
-            "Expected ScandalAggExec in EXPLAIN for {fmt:?}, got:\n{explain_txt}"
+            explain_txt.contains("emit=aggregate("),
+            "Expected ScanEmit::Aggregate in EXPLAIN for {fmt:?}, got:\n{explain_txt}"
         );
 
         // 2. Execute `zero_io_sql` and assert **0 leaf I/O** (`physical_gets == 0`, `zones_with_residual_rows == 0`)!
@@ -2245,9 +2231,10 @@ async fn aggregate_pushdown_rule_folds_satisfied_zones_in_zero_leaf_io() -> Vort
             .map_err(|e| vortex_err!("{e}"))?;
         let tel = agg_nodes[0].telemetry();
         vortex_ensure!(
-            tel.physical_gets == 0
-                && tel.zones_with_residual_rows == 0
-                && (tel.zones_answered_from_metadata > 0 || tel.nodes_answered_from_metadata > 0),
+            tel.pump.physical_gets == 0
+                && tel.scan.zones_with_residual_rows == 0
+                && (tel.scan.zones_answered_from_metadata > 0
+                    || tel.scan.nodes_answered_from_metadata > 0),
             "Expected 0 leaf I/O GETs on satisfied zones for {fmt:?}, got {tel:?}"
         );
 
@@ -2300,23 +2287,23 @@ async fn aggregate_pushdown_rule_folds_satisfied_zones_in_zero_leaf_io() -> Vort
         };
         assert_eq!(
             counter("aggregate_zones_pruned"),
-            Some(b_tel.aggregate_zones_pruned)
+            Some(b_tel.scan.aggregate_zones_pruned)
         );
         assert_eq!(
             counter("nodes_answered_from_metadata"),
-            Some(b_tel.nodes_answered_from_metadata)
+            Some(b_tel.scan.nodes_answered_from_metadata)
         );
         assert_eq!(
             counter("zones_answered_from_metadata"),
-            Some(b_tel.zones_answered_from_metadata)
+            Some(b_tel.scan.zones_answered_from_metadata)
         );
         assert_eq!(counter("zones_with_residual_rows"), Some(1));
-        assert_eq!(counter("physical_gets"), Some(b_tel.physical_gets));
-        assert_eq!(counter("bytes_read"), Some(b_tel.bytes_read));
+        assert_eq!(counter("physical_gets"), Some(b_tel.pump.physical_gets));
+        assert_eq!(counter("bytes_read"), Some(b_tel.pump.bytes_read));
         vortex_ensure!(
-            b_tel.zones_answered_from_metadata == 5
-                && b_tel.nodes_answered_from_metadata == 0
-                && b_tel.zones_with_residual_rows == 1,
+            b_tel.scan.zones_answered_from_metadata == 5
+                && b_tel.scan.nodes_answered_from_metadata == 0
+                && b_tel.scan.zones_with_residual_rows == 1,
             "Expected five zone answers and one boundary zone with residual rows on {fmt:?}, got {b_tel:?}"
         );
     }

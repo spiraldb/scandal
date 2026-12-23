@@ -58,8 +58,8 @@ use scandal_bench::plan_metrics::extract_scandal_plan_metrics;
 use scandal_bench::tpch_gen::SqlDatasetGen;
 use scandal_bench::{ThrottledMetrics, ThrottledObjectStore};
 use scandal_datafusion::{
-    ScandalAggExec, ScandalExec, ScandalFormat, ScandalObjectEntry, ScandalSortedProbeExec,
-    ScandalTableConfig, ScandalTableProvider, default_scandal_session, register_scandal_rules,
+    ScandalExec, ScandalFormat, ScandalObjectEntry, ScandalSortedProbeExec, ScandalTableConfig,
+    ScandalTableProvider, default_scandal_session, register_scandal_rules,
 };
 use vortex_array::IntoArray;
 use vortex_array::arrays::ChunkedArray;
@@ -636,7 +636,9 @@ fn verify_expected_rule_in_plan(
         let any_node = node.as_ref() as &dyn Any;
         match expected {
             ExpectedRuleKind::AggPushdown => {
-                if any_node.is::<ScandalAggExec>() {
+                if let Some(sc) = any_node.downcast_ref::<ScandalExec>()
+                    && sc.is_aggregate()
+                {
                     matched = true;
                 }
             }
@@ -655,10 +657,6 @@ fn verify_expected_rule_in_plan(
             ExpectedRuleKind::NestedFieldProj => {
                 if let Some(sc) = any_node.downcast_ref::<ScandalExec>()
                     && sc.nested_field_masks().is_some()
-                {
-                    matched = true;
-                } else if let Some(agg) = any_node.downcast_ref::<ScandalAggExec>()
-                    && agg.source().nested_field_masks().is_some()
                 {
                     matched = true;
                 }

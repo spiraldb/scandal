@@ -16,15 +16,19 @@ use crate::provider::ScandalObjectEntry;
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum IcebergDataFormat {
     /// A Vortex file.
+    #[cfg(feature = "vortex")]
     Vortex,
     /// An Apache Parquet file.
+    #[cfg(feature = "parquet")]
     Parquet,
 }
 
 impl From<IcebergDataFormat> for ScandalFormat {
     fn from(format: IcebergDataFormat) -> Self {
         match format {
+            #[cfg(feature = "vortex")]
             IcebergDataFormat::Vortex => Self::Vortex,
+            #[cfg(feature = "parquet")]
             IcebergDataFormat::Parquet => Self::Parquet,
         }
     }

@@ -14,7 +14,7 @@ use scandal::io::{ByteRead, ObjectSpec, ReadTarget};
 use scandal::plan::{
     ConstantLeaf, FieldMask, FieldMaskExt, FieldSource, IoContext, LazyNode, Plan,
 };
-use scandal_datafusion_adapter::{ScandalTableConfig, ScandalTableFunction, ScandalTableProvider};
+use scandal_datafusion::{ScandalTableConfig, ScandalTableFunction, ScandalTableProvider};
 use vortex_array::dtype::DType;
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_err};
@@ -114,7 +114,7 @@ pub struct Sample {
 
 impl Sample {
     pub fn new(id: i64, value: i64, domain: RowDomain) -> VortexResult<Self> {
-        let dtype = scandal_datafusion_adapter::default_scandal_session()
+        let dtype = scandal_datafusion::default_scandal_session()
             .arrow()
             .from_arrow_schema(&schema())?;
         Ok(Self {

@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-scandal-datafusion-adapter = { path = "../scandal-datafusion-adapter" }
+scandal-datafusion = { path = "../scandal-datafusion", default-features = false }
 scandal.workspace = true
 datafusion = { workspace = true, features = ["sql"] }
 futures.workspace = true
