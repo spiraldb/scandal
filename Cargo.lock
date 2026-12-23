@@ -6581,7 +6581,6 @@ dependencies = [
  "lance-encoding",
  "lance-file",
  "lance-io",
- "parking_lot 0.12.5",
  "prost",
  "scandal",
  "tokio",

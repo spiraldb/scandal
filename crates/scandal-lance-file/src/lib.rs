@@ -102,12 +102,6 @@ impl LanceFormat {
 /// are reused across splits and warm scans instead of triggering extra round-trips.
 const DEFAULT_LANCE_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
-/// Target rows per Lance decode task for intra-split I/O and decode pipelining.
-const LANCE_PIPELINE_BATCH_ROWS: u64 = 16_384;
-
-/// Maximum in-flight ordered decode tasks polled concurrently per column execution.
-const LANCE_DECODE_CONCURRENCY: usize = 16;
-
 /// Physical facts and the logical field-to-column mapping, without host IDs.
 #[derive(Debug, Clone)]
 pub struct LanceFile {
@@ -344,8 +338,7 @@ impl AsyncLeafNode for Column {
                 )),
                 cache: Arc::clone(&field.cache),
                 decoder_plugins: Arc::new(DecoderPlugins {}),
-                batch_size: u32::try_from(rows.len().min(LANCE_PIPELINE_BATCH_ROWS))
-                    .unwrap_or(u32::MAX),
+                batch_size: io.decode_batch_rows(rows.len()),
                 batch_size_bytes: None,
                 decoder_config: DecoderConfig {
                     inline_scheduling: None,
@@ -370,9 +363,7 @@ impl AsyncLeafNode for Column {
             )
             .await
             .map_err(external)?;
-            let mut pipelined = stream
-                .map(|task| task.task)
-                .buffered(LANCE_DECODE_CONCURRENCY);
+            let mut pipelined = io.ordered_decodes(stream.map(|task| task.task));
             let mut batches = Vec::new();
             while let Some(batch) = pipelined.next().await {
                 batches.push(batch.map_err(external)?);
