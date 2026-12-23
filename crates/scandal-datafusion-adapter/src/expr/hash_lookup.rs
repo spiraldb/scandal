@@ -31,7 +31,7 @@ impl SessionVar for Registration {
     }
 }
 
-pub(super) fn register(session: &VortexSession) {
+pub(crate) fn register(session: &VortexSession) {
     let Some(stats) = session.get_opt::<StatsSession>() else {
         return;
     };

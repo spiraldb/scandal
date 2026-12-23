@@ -24,7 +24,7 @@ use scandal_tokio::ScanRuntime;
 #[cfg(feature = "duckdb")]
 use crate::ScandalFormat;
 use crate::{ScandalPartition, TableFormat, VortexZoneBloomIndex};
-pub use config::{ScandalTableConfig, default_scandal_session};
+pub use config::{ScandalTableConfig, default_scandal_session, new_scandal_session};
 pub use scandal_datafusion_adapter::{ScandalObjectEntry, ScandalStorage, ScandalTable};
 
 /// DataFusion provider with the workspace reader constructors.
@@ -83,7 +83,9 @@ impl ScandalTableProvider {
         objects: impl IntoIterator<Item = impl Into<ScandalObjectEntry>>,
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
-        let reader = format.into().file_format(&config.session(), &config)?;
+        let reader = format
+            .into()
+            .file_format(&config.resolve_session(), &config)?;
         Provider::try_from_lazy_files(reader, schema, store, objects, config.into()).map(Self)
     }
 
@@ -93,7 +95,9 @@ impl ScandalTableProvider {
         paths: impl IntoIterator<Item = (PathBuf, u64)>,
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
-        let reader = format.into().file_format(&config.session(), &config)?;
+        let reader = format
+            .into()
+            .file_format(&config.resolve_session(), &config)?;
         Provider::try_from_lazy_local_paths(reader, schema, paths, config.into()).map(Self)
     }
 
@@ -102,7 +106,9 @@ impl ScandalTableProvider {
         path: impl AsRef<Path>,
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
-        let reader = format.into().file_format(&config.session(), &config)?;
+        let reader = format
+            .into()
+            .file_format(&config.resolve_session(), &config)?;
         Provider::try_from_local_path(reader, path, config.into())
             .await
             .map(Self)
@@ -113,7 +119,9 @@ impl ScandalTableProvider {
         paths: impl IntoIterator<Item = PathBuf>,
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
-        let reader = format.into().file_format(&config.session(), &config)?;
+        let reader = format
+            .into()
+            .file_format(&config.resolve_session(), &config)?;
         Provider::try_from_local_paths(reader, paths, config.into())
             .await
             .map(Self)
@@ -124,7 +132,9 @@ impl ScandalTableProvider {
         dir: impl AsRef<Path>,
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
-        let reader = format.into().file_format(&config.session(), &config)?;
+        let reader = format
+            .into()
+            .file_format(&config.resolve_session(), &config)?;
         Provider::try_from_local_dir(reader, dir, config.into())
             .await
             .map(Self)
@@ -136,7 +146,9 @@ impl ScandalTableProvider {
         objects: impl IntoIterator<Item = impl Into<ScandalObjectEntry>>,
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
-        let reader = format.into().file_format(&config.session(), &config)?;
+        let reader = format
+            .into()
+            .file_format(&config.resolve_session(), &config)?;
         Provider::try_from_object_store(reader, store, objects, config.into())
             .await
             .map(Self)
@@ -148,7 +160,9 @@ impl ScandalTableProvider {
         prefix: Option<&ObjectPath>,
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
-        let reader = format.into().file_format(&config.session(), &config)?;
+        let reader = format
+            .into()
+            .file_format(&config.resolve_session(), &config)?;
         Provider::try_from_object_store_prefix(reader, store, prefix, config.into())
             .await
             .map(Self)
@@ -201,7 +215,7 @@ impl ScandalTableProvider {
         partitions: impl IntoIterator<Item = ScandalPartition>,
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
-        let session = config.session();
+        let session = config.resolve_session();
         let files = partitions
             .into_iter()
             .map(|partition| partition.into_file(&session, &config))

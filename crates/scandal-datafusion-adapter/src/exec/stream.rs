@@ -11,7 +11,7 @@ use arrow_schema::{DataType, Field as ArrowField, SchemaRef};
 use datafusion::common::{DataFusionError, Result as DFResult};
 use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, Partitioning};
 use datafusion::physical_plan::PlanProperties;
-use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType, SchedulingType};
 
 pub(crate) fn reconcile_batch(
     batch: RecordBatch,
@@ -474,4 +474,5 @@ pub(super) fn build_plan_properties_with_ordering(
         EmissionType::Incremental,
         Boundedness::Bounded,
     )
+    .with_scheduling_type(SchedulingType::Cooperative)
 }

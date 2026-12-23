@@ -27,7 +27,7 @@ use crate::expr::{TranslatedFilter, translate_logical_expr};
 pub use builder::resolve_entry_size;
 pub(crate) use builder::{build_schema_statistics, vortex_to_df_err};
 use builder::{extract_column_facts, normalize_exposed_schema};
-pub use config::{ScandalTableConfig, default_scandal_session};
+pub use config::{ScandalTableConfig, default_scandal_session, new_scandal_session};
 pub use object::ScandalObjectEntry;
 pub use register::{PartitionFile, exposed_schema};
 pub use storage::ScandalStorage;

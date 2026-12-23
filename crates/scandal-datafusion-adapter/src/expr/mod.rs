@@ -44,6 +44,7 @@ pub(crate) use dynamic::{
 pub use dynamic::{
     contains_dynamic_filter, extract_dynamic_field_ordinals, is_pure_dynamic_filter,
 };
+pub(crate) use hash_lookup::register as register_hash_lookup;
 pub(crate) use membership::df_scalar_to_vortex_for_field;
 use membership::try_translate_pure_col_in_list;
 use opaque::DataFusionExprFn;

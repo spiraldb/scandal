@@ -1,6 +1,6 @@
 //! Distribution-specific reader options layered on the execution config.
 use std::ops::{Deref, DerefMut};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use arrow_schema::SchemaRef;
 use scandal::ScanKvCache;
@@ -13,11 +13,18 @@ use vortex_session::VortexSession;
 use crate::VortexZoneBloomIndex;
 use crate::expressions::VortexExpressions;
 
+/// Builds a fresh bundled `VortexSession` with `VortexExpressions` installed.
 #[must_use]
-pub fn default_scandal_session() -> VortexSession {
-    let session = scandal_datafusion_adapter::default_scandal_session();
+pub fn new_scandal_session() -> VortexSession {
+    let session = scandal_datafusion_adapter::new_scandal_session();
     scandal_datafusion_adapter::convert::install(&session, VortexExpressions);
     session
+}
+
+#[must_use]
+pub fn default_scandal_session() -> VortexSession {
+    static DEFAULT_SESSION: LazyLock<VortexSession> = LazyLock::new(new_scandal_session);
+    DEFAULT_SESSION.clone()
 }
 
 /// Execution settings plus options for the bundled readers.
@@ -44,7 +51,7 @@ impl DerefMut for ScandalTableConfig {
 
 impl From<ScandalTableConfig> for ExecutionConfig {
     fn from(config: ScandalTableConfig) -> Self {
-        let session = config.session();
+        let session = config.resolve_session();
         config.execution.with_vortex_session(session)
     }
 }
@@ -66,9 +73,24 @@ impl ScandalTableConfig {
         Self::default()
     }
 
+    /// Fast internal read-only session lookup for provider construction.
+    /// Honors an explicit `with_vortex_session(...)` override or a previously
+    /// customized `config.session()`, otherwise clones the cached default.
+    pub(crate) fn resolve_session(&self) -> VortexSession {
+        if let Some(session) = &self.execution.vortex_session {
+            scandal_datafusion_adapter::convert::install(session, VortexExpressions);
+            return session.clone();
+        }
+        if let Some(session) = self.default_session.get() {
+            return session.clone();
+        }
+        default_scandal_session()
+    }
+
     /// Resolve the same registry for file readers, schema conversion and execution.
     /// Cloning a config preserves an initialized session. Before first use,
-    /// each clone can still initialize its own default.
+    /// each clone initializes its own isolated default so caller policy tweaks
+    /// (such as `allow_unknown()`) never leak across independent providers.
     #[must_use]
     pub fn session(&self) -> VortexSession {
         if let Some(session) = &self.execution.vortex_session {
@@ -76,7 +98,7 @@ impl ScandalTableConfig {
             return session.clone();
         }
         self.default_session
-            .get_or_init(default_scandal_session)
+            .get_or_init(new_scandal_session)
             .clone()
     }
 

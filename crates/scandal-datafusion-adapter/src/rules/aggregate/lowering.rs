@@ -396,10 +396,12 @@ pub(super) fn try_lower_aggs_full(
             if exprs.len() != 1 {
                 return Ok(None);
             }
-            let Some(table_expr) = inline_expr_to_table_schema(&exprs[0], proj_exprs, scandal_exec)
+            let Some(raw_table_expr) =
+                inline_expr_to_table_schema(&exprs[0], proj_exprs, scandal_exec)
             else {
                 return Ok(None);
             };
+            let table_expr = unwrap_avg_f64_cast(raw_table_expr, table_schema)?;
             let in_dt = table_expr.data_type(table_schema)?;
             if !is_supported_avg_input(&in_dt) {
                 return Ok(None);
@@ -472,6 +474,19 @@ const fn is_supported_avg_input(dt: &DataType) -> bool {
             | DataType::Float32
             | DataType::Float64
     )
+}
+
+fn unwrap_avg_f64_cast(expr: PhysicalExprRef, schema: &Schema) -> DFResult<PhysicalExprRef> {
+    if let Some(cast) = (expr.as_ref() as &dyn Any).downcast_ref::<CastExpr>()
+        && *cast.cast_type() == DataType::Float64
+    {
+        let inner = cast.expr();
+        let inner_dt = inner.data_type(schema)?;
+        if is_supported_avg_input(&inner_dt) {
+            return Ok(Arc::clone(inner));
+        }
+    }
+    Ok(expr)
 }
 
 fn unwrap_sum_widening_cast(

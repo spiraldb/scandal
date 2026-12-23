@@ -9,13 +9,11 @@ use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::common::{DataFusionError, Result as DFResult};
 use rustc_hash::FxHashSet;
 use scandal::plan::{AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnVTable};
-use vortex::VortexSessionDefault;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, Canonical, Columnar, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
-use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use super::partial::MAX_INPUT_ROWS;
@@ -194,7 +192,7 @@ impl AggregateFnVTable for DistinctCount {
         _: AggregateArgs<'_, Self::Options>,
         states: ArrayRef,
     ) -> VortexResult<ArrayRef> {
-        let mut ctx = ExecutionCtx::new(VortexSession::default());
+        let mut ctx = ExecutionCtx::new(crate::default_scandal_session());
         let mut counts = Vec::with_capacity(states.len());
         for i in 0..states.len() {
             let partial = states.execute_scalar(i, &mut ctx)?;

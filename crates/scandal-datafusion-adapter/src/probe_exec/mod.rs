@@ -38,7 +38,7 @@ use scandal::plan::{ColumnSelection, FieldOrdinal};
 
 use scandal_tokio::IoPumpMetrics;
 use vortex_array::VortexSessionExecute;
-use vortex_arrow::ArrowExportOptions;
+use vortex_arrow::{ArrowExportOptions, CompactBuffers};
 use vortex_session::VortexSession;
 
 mod build;
@@ -707,7 +707,7 @@ fn build_partition_probe_stream<K: ProbeKey + Send + Sync + 'static>(
         queue,
         active: None,
         exec_ctx: session.create_execution_ctx(),
-        export_opts: ArrowExportOptions::default(),
+        export_opts: ArrowExportOptions::default().with(CompactBuffers(false)),
         rows: RowExport::new(
             Arc::clone(&out_schema),
             col_perm,

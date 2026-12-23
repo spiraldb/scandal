@@ -772,7 +772,16 @@ impl ScandalExec {
         let budget = self.config.lazy_footer_concurrency.max(1);
         #[cfg(test)]
         let expansion = request.for_expansion(&self.vortex_session);
-        let target_batch_rows = task.session_config().batch_size().max(1);
+        // Decouple pre-export scan slicing from DataFusion's 8,192-row batch_size:
+        // natural 64K Vortex chunks and ~100K-128K Parquet row groups export in one
+        // pass without slicing compressed dictionaries/frames 8x-16x, while multi-million-row
+        // morsels still split into stealable chunks. BatchSplitStream zero-copy slices
+        // Arrow batches down to DataFusion's batch_size post-export.
+        const TARGET_EXPORT_BATCH_ROWS: usize = 131_072;
+        let export_batch_rows = task
+            .session_config()
+            .batch_size()
+            .max(TARGET_EXPORT_BATCH_ROWS);
         let mut builder = Scan::builder_with_scheduler(
             Arc::clone(&root),
             request,
@@ -782,7 +791,7 @@ impl ScandalExec {
         .map_err(vortex_to_df_err)?
         .with_object_binding(io.binding())
         .with_predicate_timing()
-        .with_target_output_batch_rows(target_batch_rows)
+        .with_target_output_batch_rows(export_batch_rows)
         .with_session(self.vortex_session.clone())
         .map_options(|options| {
             options

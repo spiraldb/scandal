@@ -20,7 +20,7 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
 use datafusion::physical_plan::aggregates::AggregateMode;
 use datafusion::physical_plan::execution_plan::{
-    Boundedness, EmissionType, ReplaceChildrenOptions,
+    Boundedness, EmissionType, ReplaceChildrenOptions, SchedulingType,
 };
 use datafusion::physical_plan::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
@@ -41,7 +41,10 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::dtype::{DType, PType};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar_fn::{ScalarFnVTableExt, builtin::cast::Cast};
+use vortex_array::scalar_fn::{
+    ScalarFnVTableExt,
+    builtin::{cast::Cast, get_item::GetItem},
+};
 use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_arrow::ExecuteArrowExt;
 use vortex_expr::Expression;
@@ -272,27 +275,49 @@ impl ScandalAggExpr {
                 out.push(AggRequest::expr(bound, bind_sum_fn(data_type)?));
             }
             Self::AvgPartial { expr, non_null, .. } | Self::AvgSingle { expr, non_null, .. } => {
-                // DataFusion's AVG state contains a Float64 sum. Cast each
-                // input before reduction, even for a direct integer column.
-                // Casting the final integer partial changes overflow and rounding.
                 let bound = expr
                     .bind(root_dtype)
                     .and_then(|b| b.optimize_recursive())
                     .map_err(vortex_to_df_err)?;
-                let target = DType::Primitive(PType::F64, bound.dtype().nullability());
-                let input = if bound.dtype() == &target {
-                    bound
+                // Peel lossless numeric -> F64 casts for COUNT so nullable AVG(col)
+                // reads the raw column (enabling null_count metadata and avoiding
+                // an extra F64 cast allocation solely to count non-nulls).
+                let count_bound = if bound.as_opt::<Cast>().is_some()
+                    && matches!(bound.dtype(), DType::Primitive(PType::F64, _))
+                    && bound.children().len() == 1
+                    && (bound.child(0).dtype().is_int() || bound.child(0).dtype().is_float())
+                {
+                    bound.child(0).clone()
                 } else {
-                    BoundExpression::try_new(Cast.bind(target), [bound])
-                        .map_err(vortex_to_df_err)?
+                    bound.clone()
                 };
                 let opts = NumericalAggregateOpts { skip_nans: false };
                 out.push(if *non_null {
                     AggRequest::row_count()
+                } else if let Some(col) = top_field_ordinal(&count_bound, root_dtype) {
+                    AggRequest::top_field(root_dtype, col, VxCount.bind(opts))
+                        .map_err(vortex_to_df_err)?
                 } else {
-                    AggRequest::expr(input.clone(), VxCount.bind(opts))
+                    AggRequest::expr(count_bound, VxCount.bind(opts))
                 });
-                out.push(AggRequest::expr(input, SumV2.bind(opts)));
+                // DataFusion's AVG state contains a Float64 sum. Cast each
+                // input before reduction, even for a direct integer column.
+                // Casting the final integer partial changes overflow and rounding.
+                let target = DType::Primitive(PType::F64, bound.dtype().nullability());
+                if bound.dtype() == &target {
+                    if let Some(col) = top_field_ordinal(&bound, root_dtype) {
+                        out.push(
+                            AggRequest::top_field(root_dtype, col, SumV2.bind(opts))
+                                .map_err(vortex_to_df_err)?,
+                        );
+                    } else {
+                        out.push(AggRequest::expr(bound, SumV2.bind(opts)));
+                    }
+                } else {
+                    let sum_input = BoundExpression::try_new(Cast.bind(target), [bound])
+                        .map_err(vortex_to_df_err)?;
+                    out.push(AggRequest::expr(sum_input, SumV2.bind(opts)));
+                }
             }
         }
         Ok(())
@@ -310,6 +335,15 @@ impl ScandalAggExpr {
         reqs.pop()
             .ok_or_else(|| DataFusionError::Internal("Expected 1 AggRequest".to_string()))
     }
+}
+
+fn top_field_ordinal(expr: &BoundExpression, root_dtype: &DType) -> Option<FieldOrdinal> {
+    let name = expr.as_opt::<GetItem>()?;
+    expr.child(0).is_root().then_some(())?;
+    root_dtype
+        .as_struct_fields_opt()?
+        .find(name.as_ref())
+        .map(FieldOrdinal)
 }
 
 fn bind_sum_fn(data_type: &DataType) -> DFResult<AggregateFnRef> {
@@ -511,16 +545,19 @@ impl ScandalAggExec {
         output_partitions: usize,
     ) -> Self {
         let partitions = output_partitions.max(1);
-        let cache = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(Arc::clone(&output_schema)),
-            Partitioning::UnknownPartitioning(partitions),
-            if aggs.iter().any(ScandalAggExpr::requires_streaming_partial) {
-                EmissionType::Incremental
-            } else {
-                EmissionType::Final
-            },
-            Boundedness::Bounded,
-        ));
+        let cache = Arc::new(
+            PlanProperties::new(
+                EquivalenceProperties::new(Arc::clone(&output_schema)),
+                Partitioning::UnknownPartitioning(partitions),
+                if aggs.iter().any(ScandalAggExpr::requires_streaming_partial) {
+                    EmissionType::Incremental
+                } else {
+                    EmissionType::Final
+                },
+                Boundedness::Bounded,
+            )
+            .with_scheduling_type(SchedulingType::Cooperative),
+        );
         let metrics = ExecutionPlanMetricsSet::new();
         let counters = Arc::new(SharedAggCounters::new(&metrics));
         Self {
@@ -577,7 +614,6 @@ impl ScandalAggExec {
     ) -> DFResult<SharedAggScanState> {
         let streaming = aggs.iter().any(ScandalAggExpr::requires_streaming_partial);
         let pushed_preds = source.pushed_predicates();
-        let prefer_zone_stats = aggs.iter().all(ScandalAggExpr::prefers_zone_stats);
         let predicates_support_pruning = pushed_preds.is_empty()
             || pushed_preds.iter().all(|p| {
                 p.expr()
@@ -586,15 +622,15 @@ impl ScandalAggExec {
                     .and_then(|b| EvidenceEvaluator::compile_falsify(&b))
                     .is_some()
             });
-        // A DISTINCT measure needs keys, but its companions can still use
-        // metadata. Request statistics only for the independent measures.
-        let request_zone_stats = (streaming || prefer_zone_stats) && predicates_support_pruning;
 
+        // Request zone statistics per measure so metadata-eligible measures
+        // (e.g. SUM(AdvEngineID)) keep 0-I/O zone folding even alongside
+        // AVG(col) or COUNT(DISTINCT col).
         let mut zone_cols = Vec::new();
-        if request_zone_stats {
+        if predicates_support_pruning {
             // Static predicate columns already belong to the compiled
             // filter. Marking them dynamic forces per-group rechecks.
-            for agg in aggs.iter().filter(|agg| !agg.requires_streaming_partial()) {
+            for agg in aggs.iter().filter(|agg| agg.prefers_zone_stats()) {
                 agg.collect_referenced_cols(&mut zone_cols);
             }
             zone_cols.sort_unstable();

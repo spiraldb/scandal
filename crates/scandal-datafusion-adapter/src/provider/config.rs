@@ -1,6 +1,6 @@
 //! Execution resources and policies for a DataFusion scan.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use arrow_schema::SchemaRef;
 use datafusion::execution::TaskContext;
@@ -17,16 +17,27 @@ use vortex_session::VortexSession;
 use super::ScandalStorage;
 use crate::runtime::DataFusionMemoryAccountant;
 
-/// Default array, expression, extension and statistics registries.
-/// Applications may supply additional encodings through a custom session.
+/// Builds a fresh default `VortexSession` with Scandal's standard registries.
+/// Callers that register additional encodings or custom expression converters
+/// should start from this instead of mutating [`default_scandal_session()`].
 #[must_use]
-pub fn default_scandal_session() -> VortexSession {
+pub fn new_scandal_session() -> VortexSession {
     let session = VortexSession::default();
     vortex_temporal::initialize(&session);
     vortex_parquet_variant::initialize(&session);
     vortex_uuid::initialize(&session);
     EvidenceEvaluator::register_rules(&session);
+    crate::expr::register_hash_lookup(&session);
     session
+}
+
+/// Default array, expression, extension and statistics registries.
+/// Clones a process-wide cached session; applications that supply custom
+/// encodings or converters should use [`new_scandal_session()`].
+#[must_use]
+pub fn default_scandal_session() -> VortexSession {
+    static DEFAULT_SESSION: LazyLock<VortexSession> = LazyLock::new(new_scandal_session);
+    DEFAULT_SESSION.clone()
 }
 
 /// Execution, memory-budget, and I/O coalescing configuration for [`super::ScandalTableProvider`].

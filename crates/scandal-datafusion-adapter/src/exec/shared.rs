@@ -3,12 +3,15 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, ready};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
+use arrow_select::coalesce::BatchCoalescer;
 use datafusion::common::{DataFusionError, Result as DFResult};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_plan::coop::cooperative;
 use datafusion::physical_plan::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, Gauge, MetricBuilder, SplitMetrics,
 };
@@ -16,10 +19,10 @@ use datafusion::physical_plan::stream::{BatchSplitStream, RecordBatchStreamAdapt
 use futures::{Stream, TryStreamExt, stream};
 use parking_lot::Mutex;
 use scandal::host::HostScanTelemetry;
-use scandal::operator::scan::{Scan, ScanLease, ScanResourceSnapshot};
+use scandal::operator::scan::{Scan, ScanLease, ScanOrder, ScanResourceSnapshot};
 use scandal_tokio::{IoPumpMetrics, ScanArrayStream};
 
-use super::arrow_stream::{RowExport, ScandalArrowStream};
+use super::arrow_stream::{ExportTarget, RowExport, ScandalArrowStream};
 use super::execution::{Execution, Partition, RunState};
 use crate::provider::TableIo;
 
@@ -181,27 +184,36 @@ impl RunState for ActiveScan {
 }
 
 /// Grouped states and UNNEST require their own physical-to-logical
-/// translation. Only row projections have a positional Arrow target.
+/// translation, while still supplying explicit Arrow target types (e.g.
+/// `Utf8View`) to avoid per-batch casts after export.
 pub(crate) struct ScanOutput {
     schema: SchemaRef,
-    rows: Option<RowExport>,
+    target: ExportTarget,
     batch_size: usize,
+    coalesce_small_batches: bool,
 }
 
 impl ScanOutput {
-    pub(crate) fn raw(schema: SchemaRef, task: &TaskContext) -> Self {
+    pub(crate) fn aligned(
+        schema: SchemaRef,
+        export_schema: SchemaRef,
+        task: &TaskContext,
+        coalesce_small_batches: bool,
+    ) -> Self {
         Self {
             schema,
-            rows: None,
+            target: ExportTarget::Aligned(export_schema),
             batch_size: task.session_config().batch_size(),
+            coalesce_small_batches,
         }
     }
 
     pub(crate) fn rows(rows: RowExport, task: &TaskContext) -> Self {
         Self {
             schema: Arc::clone(&rows.schema),
-            rows: Some(rows),
+            target: ExportTarget::Rows(rows),
             batch_size: task.session_config().batch_size(),
+            coalesce_small_batches: true,
         }
     }
 }
@@ -247,8 +259,9 @@ impl ScanStreams {
     ) -> DFResult<SendableRecordBatchStream> {
         let ScanOutput {
             schema,
-            rows,
+            target,
             batch_size,
+            coalesce_small_batches,
         } = output;
         let counters = Arc::clone(&self.metrics);
         let ticket = self.execution.claim(partition, partition_count, || {
@@ -272,12 +285,26 @@ impl ScanStreams {
         let split_baseline = baseline.clone();
         let open = async move {
             let run = ticket.start().await?;
-            let arrays = run.state.arrays_with_target_batch_rows(batch_size)?;
-            let inner = ScandalArrowStream::from_worker(arrays, schema, rows);
+            let scan = run.state.scan();
+            // Never concatenate batches into a ChunkedArray before Arrow export:
+            // natural chunks export once without extra copies, and LIMIT / ordered /
+            // dynamic-feedback scans keep 1-row immediate delivery latency.
+            let arrays = run.state.arrays_with_target_batch_rows(1)?;
+            let immediate = scan.order_mode() != ScanOrder::Unordered
+                || scan.requested_limit().is_some()
+                || scan.has_result_feedback()
+                || run.state.io.scheduler().budget().is_some()
+                || batch_size <= 1;
+            let coalescer = (coalesce_small_batches && !immediate && !schema.fields().is_empty())
+                .then(|| BatchCoalescer::new(Arc::clone(&schema), batch_size));
+            let inner = ScandalArrowStream::from_worker(arrays, schema, target);
             Ok::<_, DataFusionError>(Converted {
                 active: Some((inner, ticket)),
                 baseline,
                 convert,
+                coalescer,
+                coalesce_threshold: batch_size / 2,
+                draining_eof: false,
             })
         };
         // Output size is independent of physical morsels. Changing the
@@ -289,12 +316,28 @@ impl ScanStreams {
             batch_size,
             SplitMetrics::new(metrics, partition),
         );
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
+        Ok(Box::pin(cooperative(RecordBatchStreamAdapter::new(
             output,
             split.inspect_ok(move |batch| {
                 split_baseline.output_rows().add(batch.num_rows());
             }),
-        )))
+        ))))
+    }
+}
+
+struct WakeProbe {
+    woken: AtomicBool,
+    inner: Waker,
+}
+
+impl Wake for WakeProbe {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.woken.store(true, Ordering::Release);
+        self.inner.wake_by_ref();
     }
 }
 
@@ -303,6 +346,12 @@ struct Converted<F> {
     active: Option<(ScandalArrowStream, Partition<ActiveScan>)>,
     baseline: BaselineMetrics,
     convert: F,
+    // Post-export coalescer for tiny filtered batches (< batch_size / 2) on
+    // unordered, unlimited, non-feedback scans. Larger batches bypass it with
+    // zero copy so BatchSplitStream slices them directly.
+    coalescer: Option<BatchCoalescer>,
+    coalesce_threshold: usize,
+    draining_eof: bool,
 }
 
 impl<F: FnMut(RecordBatch) -> DFResult<RecordBatch> + Unpin> Stream for Converted<F> {
@@ -317,19 +366,83 @@ impl<F: FnMut(RecordBatch) -> DFResult<RecordBatch> + Unpin> Stream for Converte
             if let Err(error) = ticket.check() {
                 break Some(Err(error));
             }
-            let Some(batch) = ready!(Pin::new(&mut *inner).poll_next(cx)) else {
+            if let Some(coalescer) = &mut this.coalescer
+                && let Some(ready) = coalescer.next_completed_batch()
+            {
+                ticket.delivered_batch();
+                return Poll::Ready(Some(Ok(ready)));
+            }
+            if this.draining_eof {
+                ticket.complete();
+                break ticket.check().err().map(Err);
+            }
+            let has_buffered = this
+                .coalescer
+                .as_ref()
+                .is_some_and(|c| c.get_buffered_rows() > 0);
+            let next = if has_buffered {
+                let probe = Arc::new(WakeProbe {
+                    woken: AtomicBool::new(false),
+                    inner: cx.waker().clone(),
+                });
+                let waker = Waker::from(Arc::clone(&probe));
+                let mut probe_cx = Context::from_waker(&waker);
+                match Pin::new(&mut *inner).poll_next(&mut probe_cx) {
+                    Poll::Pending => {
+                        // A cooperative yield self-wakes synchronously: keep
+                        // coalescing across the yield. Only flush when parked
+                        // on pending I/O so ready rows never stall behind a
+                        // blocked file.
+                        if !probe.woken.load(Ordering::Acquire)
+                            && let Some(coalescer) = &mut this.coalescer
+                            && coalescer.get_buffered_rows() > 0
+                        {
+                            if let Err(error) = coalescer.finish_buffered_batch() {
+                                break Some(Err(ticket.fail(DataFusionError::from(error))));
+                            }
+                            continue;
+                        }
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(next) => next,
+                }
+            } else {
+                match Pin::new(&mut *inner).poll_next(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(next) => next,
+                }
+            };
+            let Some(batch) = next else {
+                if let Some(coalescer) = &mut this.coalescer
+                    && coalescer.get_buffered_rows() > 0
+                {
+                    if let Err(error) = coalescer.finish_buffered_batch() {
+                        break Some(Err(ticket.fail(DataFusionError::from(error))));
+                    }
+                    this.draining_eof = true;
+                    continue;
+                }
                 ticket.complete();
                 break ticket.check().err().map(Err);
             };
             match batch.and_then(&mut this.convert) {
                 Ok(batch) if batch.num_rows() == 0 => continue,
                 Ok(batch) => {
+                    if let Some(coalescer) = &mut this.coalescer
+                        && batch.num_rows() < this.coalesce_threshold
+                    {
+                        if let Err(error) = coalescer.push_batch(batch) {
+                            break Some(Err(ticket.fail(DataFusionError::from(error))));
+                        }
+                        continue;
+                    }
                     ticket.delivered_batch();
                     return Poll::Ready(Some(Ok(batch)));
                 }
                 Err(error) => break Some(Err(ticket.fail(error))),
             }
         };
+        this.coalescer = None;
         this.active = None;
         this.baseline.done();
         Poll::Ready(result)

@@ -4,15 +4,17 @@ use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{
     BinaryExpr as PhysicalBinaryExpr, CastExpr, Column as PhysicalColumn,
-    DynamicFilterPhysicalExpr, InListExpr as PhysicalInListExpr, IsNullExpr,
+    DynamicFilterPhysicalExpr, InListExpr as PhysicalInListExpr, IsNullExpr, LikeExpr,
     Literal as PhysicalLiteral,
 };
 use scandal::plan::FieldOrdinal;
 use std::sync::Arc;
+use vortex_array::dtype::DType;
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_session::VortexSession;
 
+use super::opaque::{HASH_LOOKUP_SAMPLE_ROWS, SelectivityGate};
 use super::{
     PushedPredicate, TranslatedFilter, convert_dynamic_filter_to_vortex, expr_any,
     translate_physical_expr, try_translate_pure_col_in_list,
@@ -107,17 +109,40 @@ fn independent_dynamic_leaves_only_subscribe_to_their_own_fields()
     let only_b = session.arrow().from_arrow_schema(&schema.project(&[1])?)?;
     let left = pred.expr().child(0).bind(&only_a)?;
     let right = pred.expr().child(1).bind(&only_b)?;
-    let left = left.as_opt::<DynamicExpression>().ok_or("left source")?;
-    let right = right.as_opt::<DynamicExpression>().ok_or("right source")?;
-    let before = (left.source().generation(), right.source().generation());
+    // Each dynamic leaf splits into `(NativeBounds, OpaqueLookup)` conjuncts,
+    // both subscribing exclusively to that leaf's columns.
+    let left_native = left
+        .child(0)
+        .as_opt::<DynamicExpression>()
+        .ok_or("left native source")?;
+    let left_opaque = left
+        .child(1)
+        .as_opt::<DynamicExpression>()
+        .ok_or("left opaque source")?;
+    let right_native = right
+        .child(0)
+        .as_opt::<DynamicExpression>()
+        .ok_or("right native source")?;
+    let right_opaque = right
+        .child(1)
+        .as_opt::<DynamicExpression>()
+        .ok_or("right opaque source")?;
+    let before = (
+        left_native.source().generation(),
+        left_opaque.source().generation(),
+        right_native.source().generation(),
+        right_opaque.source().generation(),
+    );
     expr_any(&a)
         .downcast_ref::<DynamicFilterPhysicalExpr>()
         .ok_or("physical source")?
         .update(Arc::new(PhysicalLiteral::new(ScalarValue::Boolean(Some(
             false,
         )))))?;
-    assert_ne!(left.source().generation(), before.0);
-    assert_eq!(right.source().generation(), before.1);
+    assert_ne!(left_native.source().generation(), before.0);
+    assert_ne!(left_opaque.source().generation(), before.1);
+    assert_eq!(right_native.source().generation(), before.2);
+    assert_eq!(right_opaque.source().generation(), before.3);
 
     let mixed: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
         a,
@@ -176,7 +201,11 @@ fn runtime_in_list_is_shared_until_the_build_keys_change() -> Result<(), Box<dyn
     let pred = convert_dynamic_filter_to_vortex(&dynamic, &[0], &schema, &schema, &session)
         .ok_or("missing dynamic filter")?
         .bind(&session.arrow().from_arrow_schema(&schema)?)?;
-    let options = pred.as_opt::<DynamicExpression>().ok_or("missing source")?;
+    // `child(0)` is the native bounds/IN-list DynamicExpression conjunct.
+    let options = pred
+        .child(0)
+        .as_opt::<DynamicExpression>()
+        .ok_or("missing native source")?;
     let scope = session
         .arrow()
         .from_arrow_schema(&Schema::new(vec![Field::new("0", DataType::Int32, false)]))?;
@@ -380,5 +409,117 @@ fn decimal_cast_float64_exact_and_inexact_verification() -> VortexResult<()> {
         TranslatedFilter::Inexact(_)
     ));
 
+    Ok(())
+}
+
+#[test]
+fn selectivity_gate_trips_for_non_selective_and_keeps_selective_active() {
+    // Selective probe (25% pass rate) stays active even well past the sample window.
+    let selective = SelectivityGate::default();
+    for _ in 0..4 {
+        selective.record(HASH_LOOKUP_SAMPLE_ROWS / 2, HASH_LOOKUP_SAMPLE_ROWS / 8);
+    }
+    assert!(!selective.is_disabled());
+
+    // Non-selective probe (60% pass rate) stays active until the sample window is
+    // reached, then trips permanently.
+    let non_selective = SelectivityGate::default();
+    non_selective.record(
+        HASH_LOOKUP_SAMPLE_ROWS / 2,
+        HASH_LOOKUP_SAMPLE_ROWS * 3 / 10,
+    );
+    assert!(!non_selective.is_disabled());
+    non_selective.record(
+        HASH_LOOKUP_SAMPLE_ROWS / 2,
+        HASH_LOOKUP_SAMPLE_ROWS * 3 / 10,
+    );
+    assert!(non_selective.is_disabled());
+}
+
+#[test]
+fn dynamic_filter_separates_native_bounds_from_opaque_conjunct()
+-> Result<(), Box<dyn std::error::Error>> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("tag", DataType::Utf8, false),
+    ]));
+    let session = crate::default_scandal_session();
+    let dtype = session.arrow().from_arrow_schema(&schema)?;
+    let id_col: Arc<dyn PhysicalExpr> = Arc::new(PhysicalColumn::new("id", 0));
+    let tag_col: Arc<dyn PhysicalExpr> = Arc::new(PhysicalColumn::new("tag", 1));
+    let dyn_filter = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![Arc::clone(&id_col), Arc::clone(&tag_col)],
+        Arc::new(PhysicalLiteral::new(ScalarValue::Boolean(Some(true)))),
+    ));
+
+    // Combine a cheap native range bound (`id >= 10 AND id <= 20`) with an
+    // opaque predicate (`LikeExpr`, not handled by the base adapter converter).
+    let ge: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
+        Arc::clone(&id_col),
+        Operator::GtEq,
+        Arc::new(PhysicalLiteral::new(ScalarValue::Int64(Some(10)))),
+    ));
+    let le: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
+        id_col,
+        Operator::LtEq,
+        Arc::new(PhysicalLiteral::new(ScalarValue::Int64(Some(20)))),
+    ));
+    let opaque: Arc<dyn PhysicalExpr> = Arc::new(LikeExpr::new(
+        false,
+        false,
+        tag_col,
+        Arc::new(PhysicalLiteral::new(ScalarValue::Utf8(Some(
+            "%foo%".to_string(),
+        )))),
+    ));
+    let combined: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
+        Arc::new(PhysicalBinaryExpr::new(ge, Operator::And, le)),
+        Operator::And,
+        opaque,
+    ));
+    dyn_filter.update(combined)?;
+
+    let dyn_expr: Arc<dyn PhysicalExpr> = dyn_filter;
+    let pred = convert_dynamic_filter_to_vortex(&dyn_expr, &[0, 1], &schema, &schema, &session)
+        .ok_or("expected dynamic filter predicate")?;
+    let bound = pred.bind(&dtype)?;
+    // Top-level must be an `And` of TWO separate DynamicExpression conjuncts
+    // so Scandal's EWMA ordering can schedule cheap bounds ahead of opaque probes.
+    let children = bound.children();
+    assert_eq!(children.len(), 2);
+    let scope = DType::Struct(
+        vortex_array::dtype::StructFields::new(
+            FieldNames::from(["0", "1"]),
+            vec![
+                dtype
+                    .as_struct_fields_opt()
+                    .ok_or("struct dtype")?
+                    .field_by_index(0)
+                    .ok_or("field 0")?,
+                dtype
+                    .as_struct_fields_opt()
+                    .ok_or("struct dtype")?
+                    .field_by_index(1)
+                    .ok_or("field 1")?,
+            ],
+        ),
+        Nullability::NonNullable,
+    );
+    let mut native_seen = false;
+    let mut opaque_seen = false;
+    for conj in children {
+        let dyn_node = conj
+            .as_opt::<DynamicExpression>()
+            .ok_or("expected DynamicExpression conjunct")?;
+        let resolved = dyn_node.source().current(&scope)?;
+        let rendered = format!("{resolved}");
+        if rendered.contains("scandal.df.physical_expr") {
+            opaque_seen = true;
+        } else if rendered.contains("between") || rendered.contains("10i64") {
+            native_seen = true;
+        }
+    }
+    assert!(native_seen, "expected separate native bounds conjunct");
+    assert!(opaque_seen, "expected separate opaque lookup conjunct");
     Ok(())
 }
