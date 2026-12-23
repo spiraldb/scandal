@@ -5315,7 +5315,7 @@ dependencies = [
  "loom",
  "num-traits",
  "parking_lot",
- "paste",
+ "pastey",
  "prost",
  "reqwest 0.13.5",
  "rstest",
