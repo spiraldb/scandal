@@ -7,6 +7,7 @@ mod cursor;
 mod merge;
 mod partials;
 mod position;
+mod widen;
 pub(in crate::scan) use cursor::PartialCursor;
 use merge::MergeDomain;
 pub(in crate::scan) use partials::PartialWindow;
@@ -15,17 +16,21 @@ use position::WinningSourcePosition;
 
 use std::fmt;
 
+use smallvec::SmallVec;
 use vortex_array::aggregate_fn::fns::sum::Sum;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
+use vortex_array::arrays::Struct;
+use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
+use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::compute::subset_positional_mask;
 use super::planner::metadata_aggregates::AggregateInputs;
-use crate::plan::{AccumulatorRef, AggRequest, AggregateFnRef};
+use crate::plan::{AccumulatorRef, AggRequest, AggregateFnRef, BoundFieldExt, Field};
 
 /// Projection batches are aligned with the input plan, not with the
 /// output schema. The ordinary case retains one encoded array.
@@ -118,7 +123,12 @@ impl AccumulatorSlot {
         }
     }
 
-    fn accumulate_array(&mut self, batch: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+    fn accumulate_array(
+        &mut self,
+        batch: &ArrayRef,
+        cse: &mut SmallVec<[(BoundExpression, ArrayRef); 4]>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<()> {
         let n = batch.len() as u64;
         match self {
             AccumulatorSlot::CountStar(total) => {
@@ -135,11 +145,14 @@ impl AccumulatorSlot {
                 if n > 0 {
                     domain.record_input();
                 }
-                let evaluated = if expr.is_root() {
-                    batch.clone()
-                } else {
-                    crate::compile::apply_bound_rebound(batch.clone(), expr)?
-                };
+                if widen::supports_widened_cast(func)
+                    && let Some(inner_expr) = widen::unwrap_int_to_f64_cast(expr)
+                {
+                    let inner = eval_expr_cached(batch, inner_expr, cse)?;
+                    widen::accumulate_widened(func, acc, &inner, expr.dtype(), ctx)?;
+                    return Ok(());
+                }
+                let evaluated = eval_expr_cached(batch, expr, cse)?;
                 let input_dtype = expr.dtype();
                 let typed_batch = if evaluated.dtype() != input_dtype
                     && evaluated.dtype().eq_ignore_nullability(input_dtype)
@@ -214,6 +227,12 @@ impl AccumulatorSet {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
+    }
+
+    /// Number of aggregate slots currently owned by this set.
+    #[inline]
+    pub(in crate::scan) fn slot_count(&self) -> usize {
+        self.slots.len()
     }
 
     /// Adds an exact row count directly into all `CountStar` slots (`0` leaf reads/decodes).
@@ -293,14 +312,16 @@ impl AccumulatorSet {
         }
     }
 
-    /// Evaluate the inputs bound at construction against this batch.
+    /// Evaluate the inputs bound at construction against this batch, deduplicating
+    /// shared input expressions across slots (e.g. `COUNT(expr)` + `SUM(expr)`).
     pub fn accumulate_batch(
         &mut self,
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
+        let mut cse = SmallVec::new();
         for slot in &mut self.slots {
-            slot.accumulate_array(batch, ctx)?;
+            slot.accumulate_array(batch, &mut cse, ctx)?;
         }
         Ok(())
     }
@@ -325,8 +346,8 @@ impl AccumulatorSet {
                 inputs, batches, ..
             } => {
                 self.merge_partials(inputs)?;
-                Self::visit_projected(inputs, batches, |slot, batch| {
-                    self.slots[slot].accumulate_array(batch, ctx)
+                Self::visit_projected(inputs, batches, |slot, batch, cse| {
+                    self.slots[slot].accumulate_array(batch, cse, ctx)
                 })
             }
         }
@@ -338,22 +359,28 @@ impl AccumulatorSet {
     fn visit_projected(
         inputs: &AggregateInputs,
         batches: &[ArrayRef],
-        mut visit: impl FnMut(usize, &ArrayRef) -> VortexResult<()>,
+        mut visit: impl FnMut(
+            usize,
+            &ArrayRef,
+            &mut SmallVec<[(BoundExpression, ArrayRef); 4]>,
+        ) -> VortexResult<()>,
     ) -> VortexResult<()> {
         if inputs.projections.len() != batches.len() {
             vortex_bail!("aggregate projection count does not match the batch count");
         }
         for (group, batch) in inputs.projections.iter().zip(batches) {
+            let mut full_cse = SmallVec::new();
             for &slot in &group.slots {
                 let rows = &inputs.remaining[slot];
                 if rows.is_empty() {
                     continue;
                 }
                 if rows.len() == group.rows.len() {
-                    visit(slot, batch)?;
+                    visit(slot, batch, &mut full_cse)?;
                 } else {
                     let selected = batch.filter(subset_positional_mask(&group.rows, rows))?;
-                    visit(slot, &selected)?;
+                    let mut filtered_cse = SmallVec::new();
+                    visit(slot, &selected, &mut filtered_cse)?;
                 }
             }
         }
@@ -428,6 +455,47 @@ impl AccumulatorSet {
         }
         Ok(out)
     }
+}
+
+fn eval_expr_cached(
+    batch: &ArrayRef,
+    expr: &BoundExpression,
+    cse: &mut SmallVec<[(BoundExpression, ArrayRef); 4]>,
+) -> VortexResult<ArrayRef> {
+    if expr.is_root() {
+        return Ok(batch.clone());
+    }
+    if let Some((_, arr)) = cse.iter().find(|(cached, _)| cached == expr) {
+        return Ok(arr.clone());
+    }
+    let evaluated = if let Some(fp) = expr.pure_field_path() {
+        let mut cur = batch.clone();
+        let mut ok = true;
+        for part in fp.parts() {
+            let Field::Name(name) = part else {
+                ok = false;
+                break;
+            };
+            if let Some(st) = cur.as_opt::<Struct>()
+                && matches!(st.validity()?, Validity::NonNullable | Validity::AllValid)
+                && let Some(child) = st.unmasked_field_by_name_opt(name)
+            {
+                cur = child.clone();
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            cur
+        } else {
+            crate::compile::apply_bound_rebound(batch.clone(), expr)?
+        }
+    } else {
+        crate::compile::apply_bound_rebound(batch.clone(), expr)?
+    };
+    cse.push((expr.clone(), evaluated.clone()));
+    Ok(evaluated)
 }
 
 fn align_scalar_nullability(scalar: &Scalar, expected_dt: &DType) -> VortexResult<Scalar> {

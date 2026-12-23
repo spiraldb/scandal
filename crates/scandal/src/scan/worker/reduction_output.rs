@@ -15,12 +15,30 @@ impl ScanWorker {
 
     // Only bind after stealing, handoff and generation checks. While the
     // ordered prefix is away, poll_turn waits for the issuer to complete.
-    pub(super) fn bind_reduction(&mut self, mut work: ReadyCompute) -> ReadyCompute {
+    // Inline execution exclusively owns `self.accumulators` and accumulates
+    // directly in-place without allocating a fresh `AccumulatorSet` or
+    // scheduling a boxed `Merge` task per morsel.
+    pub(super) fn bind_reduction<const INLINE: bool>(
+        &mut self,
+        mut work: ReadyCompute,
+    ) -> ReadyCompute {
         let mut destination = || match &self.registration.delivery {
             ResultDelivery::Rows | ResultDelivery::GroupedPartials => None,
             ResultDelivery::ScalarPartials(window) => Some(Reduction::Stream(Arc::clone(window))),
             _ if self.reduction_phase == WorkerReductionPhase::Driving => {
                 Some(Reduction::Ordered(std::mem::take(&mut self.accumulators)))
+            }
+            ResultDelivery::WorkerAccumulators
+                if INLINE
+                    && matches!(
+                        self.reduction_phase,
+                        WorkerReductionPhase::Independent { .. }
+                    )
+                    && self.compute_issuer.outstanding() == 0
+                    && self.accumulators.slot_count()
+                        == self.planner.request.program().aggregates().len() =>
+            {
+                Some(Reduction::InPlace(std::mem::take(&mut self.accumulators)))
             }
             ResultDelivery::WorkerAccumulators => Some(Reduction::Independent),
         };
@@ -46,7 +64,7 @@ impl ScanWorker {
         permit: Option<Arc<ExpansionPermit>>,
     ) -> VortexResult<Option<ArrayRef>> {
         match aggregate {
-            AggregateResult::EmptyPrefix(prefix) => {
+            AggregateResult::EmptyPrefix(prefix) | AggregateResult::EmptyInPlace(prefix) => {
                 self.accumulators = prefix;
                 if let Some(meta) = result_cache {
                     self.maybe_enqueue_empty_result_cache(meta);
@@ -104,6 +122,13 @@ impl ScanWorker {
     pub(super) fn complete_contribution(&mut self, contribution: Contribution) -> Option<ArrayRef> {
         match contribution {
             Contribution::Prefix(state) => self.accumulators = state,
+            Contribution::InPlace(state) => {
+                self.accumulators = state;
+                if let WorkerReductionPhase::Independent { contributed } = &mut self.reduction_phase
+                {
+                    *contributed = true;
+                }
+            }
             Contribution::Partial(state) => self.accept_partial(state),
             Contribution::Batch(batch) => return Some(batch),
         }

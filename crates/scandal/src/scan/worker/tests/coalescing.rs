@@ -1,4 +1,5 @@
 use super::*;
+use crate::scan::WorkerExecutor;
 
 #[test]
 fn budget_driven_lookahead_coalesces_column_major_chunks_and_leaks_zero_bytes() -> VortexResult<()>
@@ -271,5 +272,140 @@ fn prefilter_evidence_wave_coalesces_multi_column_zone_stats_into_one_rtt() -> V
         0,
         "pruned morsel must decode zero leaf columns"
     );
+    Ok(())
+}
+
+#[test]
+fn inline_drive_coalesces_cross_morsel_unlock_io_reads_into_one_physical_read() -> VortexResult<()>
+{
+    // A leaf with `has_fixed_inputs() == false` forces `MorselOperation::Project` (`unlocks_io`)
+    // on every morsel. `ScanWorker::drive` must gather all 8 morsels' reads before flushing
+    // and kicking I/O so `IoScheduler` coalesces them into a single 32 KiB `PhysicalRead`.
+    #[derive(Debug)]
+    struct DynamicPlanLeaf {
+        arr: ArrayRef,
+        object: ObjectId,
+        offset: u64,
+        byte_len: u32,
+    }
+
+    impl LeafNode for DynamicPlanLeaf {
+        fn row_count(&self) -> u64 {
+            self.arr.len() as u64
+        }
+
+        fn dtype(&self) -> &DType {
+            self.arr.dtype()
+        }
+
+        fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+            if !rows.is_empty() {
+                out.push(IoRequest::new(
+                    ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len)),
+                    IoIntent::Fetch(FetchPriority::Normal),
+                ));
+            }
+        }
+
+        fn decode(
+            &self,
+            _rows: &RowSet,
+            bufs: &ReadBuffers,
+            _cx: &mut DecodeContext<'_>,
+        ) -> VortexResult<ArrayRef> {
+            let target = ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len));
+            assert!(bufs.get(&target).is_some(), "missing coalesced buffer");
+            Ok(self.arr.clone())
+        }
+    }
+
+    struct ImmediateKickExecutor<'a> {
+        sched: &'a IoScheduler,
+        physical_reads: usize,
+    }
+
+    impl WorkerExecutor for ImmediateKickExecutor<'_> {
+        fn compute_budget(&self) -> usize {
+            32
+        }
+
+        fn kick_io(&mut self) {
+            let mut prs = Vec::new();
+            self.sched.take_reads(64, &mut prs);
+            self.physical_reads += prs.len();
+            for pr in prs {
+                let len = pr.read.len();
+                let buf = BufferHandle::new_host(ByteBuffer::zeroed(len));
+                self.sched
+                    .complete(pr.id, Ok(PhysicalReadResult::new(buf, None)));
+            }
+        }
+    }
+
+    let st_dt = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["v"]),
+            vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    let budget = crate::budget::SegmentBudget::new(1024 * 1024);
+    let sched = Arc::new(IoScheduler::new(
+        IoLimits::object_storage(),
+        Some(budget.clone()),
+    ));
+    let object = sched.register(ObjectSpec::object_storage(
+        "s3://bucket/inline_coalesce.vortex",
+        Some(32 * 1024),
+    ));
+    let children: Vec<Arc<Plan>> = (0..8_u64)
+        .map(|c| {
+            let leaf = Arc::new(Plan::Leaf(Arc::new(DynamicPlanLeaf {
+                arr: PrimitiveArray::from_iter([c as i64]).into_array(),
+                object,
+                offset: c * 4096,
+                byte_len: 4096,
+            })));
+            Arc::new(Plan::Struct {
+                row_count: 1,
+                fields: Arc::new(VecFieldSource {
+                    dtype: st_dt.clone(),
+                    cols: vec![leaf],
+                }),
+            })
+        })
+        .collect();
+    let root = Plan::from_partitions(st_dt.clone(), children);
+    let request = ScanRequest::project_columns(
+        &st_dt,
+        None,
+        ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
+    )?;
+    let scan = Scan::open_with_scheduler(root, request, Arc::clone(&sched), ScanOrder::Unordered)?;
+    let mut worker = scan.worker();
+    let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+    let mut exec = ImmediateKickExecutor {
+        sched: &sched,
+        physical_reads: 0,
+    };
+    let mut batches = 0usize;
+    loop {
+        match worker.drive(&mut ctx, &mut exec)? {
+            ScanWorkerProgress::Compute(_) => unreachable!("drive executes inline"),
+            ScanWorkerProgress::Batch(_) => batches += 1,
+            ScanWorkerProgress::Yield => exec.kick_io(),
+            ScanWorkerProgress::Blocked(_) => exec.kick_io(),
+            ScanWorkerProgress::Done => break,
+        }
+    }
+    assert_eq!(batches, 8);
+    assert_eq!(
+        exec.physical_reads, 1,
+        "inline drive must batch all 8 UnlockIo morsels before kicking so they coalesce into 1 GET (got {})",
+        exec.physical_reads
+    );
+    drop(worker);
+    drop(scan);
+    assert_eq!(budget.total_bytes(), 0);
     Ok(())
 }

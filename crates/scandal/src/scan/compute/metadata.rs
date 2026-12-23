@@ -276,7 +276,7 @@ impl MetadataTask {
         }
         // No compatible partial was accepted. Return the prefix unchanged
         // before residual discovery or decode can issue another operation.
-        if let Some(Reduction::Ordered(prefix)) = reduction {
+        if let Some(Reduction::Ordered(prefix) | Reduction::InPlace(prefix)) = reduction {
             output = MetadataOutput::Descend(Some(prefix));
         }
         Ok(ComputeOutput {

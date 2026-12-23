@@ -421,11 +421,23 @@ impl SharedIoPump {
                 ScanWorkerProgress::Yield => {
                     // The executor can retain this future without polling it.
                     worker.pause();
-                    self.kick();
+                    self.kick_for_session(worker.session_id());
                     tokio::task::yield_now().await;
                     turn = Turn::default();
                 }
                 ScanWorkerProgress::Blocked(waiter) => {
+                    // Do not synchronously acquire a fresh input grant right before the turn
+                    // expires and yields without consuming it.
+                    if turn.expired() && self.io_driver.supports_inline_reads() {
+                        worker.pause();
+                        tokio::task::yield_now().await;
+                        turn = Turn::default();
+                        continue;
+                    }
+                    self.kick_for_session(worker.session_id());
+                    if waiter.has_advanced() {
+                        continue;
+                    }
                     self.kick();
                     if waiter.has_advanced() {
                         continue;
@@ -451,21 +463,48 @@ impl SharedIoPump {
         self.kick_inner(Some(session_id));
     }
 
+    fn in_flight_is_inline_only(&self) -> bool {
+        for _ in 0..2 {
+            let in_flight = self.scheduler.in_flight_reads();
+            if in_flight == 0 {
+                return true;
+            }
+            let inline = self.telemetry.hot.inline_in_flight.load(Ordering::Acquire);
+            if inline >= in_flight {
+                return true;
+            }
+            if self.scheduler.in_flight_reads() == 0 {
+                return true;
+            }
+        }
+        false
+    }
+
     fn kick_inner(self: &Arc<Self>, session_id: Option<scandal::io::SessionId>) {
         if self.permanently_closed.load(Ordering::Acquire) {
             return;
         }
         if self.io_driver.supports_inline_reads() {
-            self.drive_inline_sync(INLINE_SYNC_KICK_BUDGET, session_id);
-            if !self.scheduler.has_queued_reads() {
-                let in_flight = self.scheduler.in_flight_reads();
-                let inline = self.telemetry.hot.inline_in_flight.load(Ordering::Acquire);
-                // Only wake the background pump when reads remain queued or an external host
-                // (not a sibling inline worker on this pump) holds an in-flight read whose
-                // retry would otherwise have no driver.
-                if in_flight == 0 || inline >= in_flight {
-                    return;
-                }
+            let (executed, handed_off) =
+                self.drive_inline_sync(INLINE_SYNC_KICK_BUDGET, session_id);
+            if handed_off {
+                return;
+            }
+            let queue_empty = !self.scheduler.has_queued_reads();
+            if queue_empty && executed > 0 {
+                self.telemetry
+                    .wake
+                    .pending_wake_ns
+                    .store(0, Ordering::Release);
+            }
+            // On pure synchronous drivers, a session-scoped kick that drained its own
+            // session without hitting the budget must not wake the background pump just
+            // because another active worker's session has queued reads.
+            let session_drained_sync = self.io_driver.is_synchronous()
+                && session_id.is_some()
+                && executed < INLINE_SYNC_KICK_BUDGET;
+            if (queue_empty || session_drained_sync) && self.in_flight_is_inline_only() {
+                return;
             }
         }
 
@@ -481,43 +520,43 @@ impl SharedIoPump {
 
     /// Executes up to `max_reads` formable reads inline on the calling thread, dequeuing
     /// [`INLINE_SYNC_TAKE_BATCH`] per `take_reads` so the per-object scheduler lock is taken once
-    /// per batch rather than once per read. Returns the number of reads executed.
+    /// per batch rather than once per read. Returns `(executed, handed_off_to_bg)`.
     fn drive_inline_sync(
         self: &Arc<Self>,
         max_reads: usize,
         session_id: Option<scandal::io::SessionId>,
-    ) -> usize {
+    ) -> (usize, bool) {
         if max_reads == 0 {
-            return 0;
+            return (0, false);
         }
         let mut executed = 0;
+        let mut handed_off = false;
         let mut inline = InlineBatch::new(&self.telemetry);
         while executed < max_reads && !self.permanently_closed.load(Ordering::Acquire) {
             let batch_limit = (max_reads - executed).min(INLINE_SYNC_TAKE_BATCH);
-            let reads = self.scheduler.issue_owned_reads(session_id, batch_limit);
-            let read_count = reads.len();
-            if read_count == 0 {
-                break;
-            }
-            struct InlineInFlightGuard<'a> {
-                counter: &'a AtomicUsize,
-                count: usize,
-            }
-            impl Drop for InlineInFlightGuard<'_> {
-                fn drop(&mut self) {
-                    if self.count > 0 {
-                        self.counter.fetch_sub(self.count, Ordering::AcqRel);
-                    }
-                }
-            }
+            // Reserve inline in-flight credit BEFORE `issue_owned_reads` increments
+            // `scheduler.in_flight_reads` so concurrent peers never observe
+            // `in_flight > inline` and spuriously wake the background pump.
             self.telemetry
                 .hot
                 .inline_in_flight
-                .fetch_add(read_count, Ordering::AcqRel);
-            let _inline_guard = InlineInFlightGuard {
+                .fetch_add(batch_limit, Ordering::AcqRel);
+            let mut inline_guard = InlineInFlightGuard {
                 counter: &self.telemetry.hot.inline_in_flight,
-                count: read_count,
+                count: batch_limit,
             };
+            let reads = self.scheduler.issue_owned_reads(session_id, batch_limit);
+            let read_count = reads.len();
+            if read_count < batch_limit {
+                self.telemetry
+                    .hot
+                    .inline_in_flight
+                    .fetch_sub(batch_limit - read_count, Ordering::AcqRel);
+                inline_guard.count = read_count;
+            }
+            if read_count == 0 {
+                break;
+            }
             // Keep fallback operations in this scope until all inline calls
             // survive. A panic then retires the whole unsubmitted tail.
             let mut fallback = Vec::new();
@@ -533,6 +572,7 @@ impl SharedIoPump {
             if !fallback.is_empty() {
                 let generation = self.ensure_background_started();
                 self.handoff(&generation, fallback);
+                handed_off = true;
                 break;
             }
         }
@@ -542,7 +582,7 @@ impl SharedIoPump {
                 .pump_wakes
                 .fetch_add(1, Ordering::Relaxed);
         }
-        executed
+        (executed, handed_off)
     }
 
     fn handoff(&self, generation: &Arc<Notify>, mut reads: Vec<(PhysicalRead, PumpRead)>) {
@@ -693,8 +733,16 @@ pub(crate) fn pump_runtime(executor: Option<&TokioHandle>) -> VortexResult<&Toki
 fn fallback_runtime() -> VortexResult<&'static tokio::runtime::Runtime> {
     static FALLBACK_RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
     match FALLBACK_RT.get_or_init(|| {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "process-global Tokio host fallback runtime sizing"
+        )]
+        let workers = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4)
+            .clamp(4, 16);
         TokioBuilder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(workers)
             .thread_name("scandal-io")
             .enable_all()
             .build()
@@ -704,6 +752,20 @@ fn fallback_runtime() -> VortexResult<&'static tokio::runtime::Runtime> {
         Err(e) => Err(vortex_err!(
             "Failed to build fallback runtime for async read: {e}"
         )),
+    }
+}
+
+// Releases reserved `inline_in_flight` credit even on unwind.
+struct InlineInFlightGuard<'a> {
+    counter: &'a AtomicUsize,
+    count: usize,
+}
+
+impl Drop for InlineInFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.count > 0 {
+            self.counter.fetch_sub(self.count, Ordering::AcqRel);
+        }
     }
 }
 
@@ -1151,7 +1213,7 @@ mod tests {
             IoIntent::Fetch(FetchPriority::Normal),
         );
         scope.flush(&mut session);
-        assert_eq!(pump.drive_inline_sync(4, None), 1);
+        assert_eq!(pump.drive_inline_sync(4, None).0, 1);
         assert!(!scheduler.has_pending_io());
     }
 
@@ -1696,5 +1758,56 @@ mod tests {
             assert!(batch.wait().await.is_err());
             Ok::<(), vortex_error::VortexError>(())
         })
+    }
+
+    #[test]
+    fn session_scoped_sync_kick_drains_only_own_session_without_waking_bg_pump() -> VortexResult<()>
+    {
+        let sched = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
+        let obj = sched.register(ObjectSpec::new(
+            ObjectIdentity::named("mem://session_scoped.bin"),
+            16,
+            None,
+            Some(512),
+        ));
+        let driver = Arc::new(MemoryObjectDriver::new());
+        driver.insert(obj, Bytes::from_static(&[0x42; 512]));
+        let pump = SharedIoPump::try_new(Arc::clone(&sched), driver)?;
+
+        let scope = sched.scope();
+        let mut sess_a = scope.session();
+        let mut sess_b = scope.session();
+        let mut b_a = ReadBatchBuilder::with_capacity(2);
+        b_a.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 32)));
+        b_a.add_fetch(ReadTarget::new(obj, ByteRead::range(64, 32)));
+        let batch_a = scope.submit_batch(&mut sess_a, b_a, FetchPriority::Normal);
+
+        let mut b_b = ReadBatchBuilder::with_capacity(2);
+        b_b.add_fetch(ReadTarget::new(obj, ByteRead::range(128, 32)));
+        b_b.add_fetch(ReadTarget::new(obj, ByteRead::range(192, 32)));
+        let batch_b = scope.submit_batch(&mut sess_b, b_b, FetchPriority::Normal);
+
+        // Session-scoped kick drains ONLY session A without hijacking session B's reads
+        // or spuriously spawning/waking the background pump.
+        pump.kick_for_session(sess_a.id());
+        assert!(batch_a.is_ready());
+        assert!(!batch_b.is_ready());
+        assert!(!pump.is_background_active());
+        assert_eq!(pump.metrics().physical_gets, 2);
+        assert_eq!(
+            pump.telemetry.wake.pending_wake_ns.load(Ordering::Acquire),
+            0
+        );
+
+        // Now session B drains its own reads inline and clears any pending wake state.
+        pump.kick_for_session(sess_b.id());
+        assert!(batch_b.is_ready());
+        assert!(!pump.is_background_active());
+        assert_eq!(pump.metrics().physical_gets, 4);
+        assert_eq!(
+            pump.telemetry.wake.pending_wake_ns.load(Ordering::Acquire),
+            0
+        );
+        Ok(())
     }
 }

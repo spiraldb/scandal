@@ -56,6 +56,7 @@ impl StripeDemand {
             seed.alignment,
             Some(config),
             None,
+            false,
         );
         assert_eq!(actual, ByteRead::range(physical.offset, physical.len));
         assert_eq!(actual.alignment(), physical.alignment);

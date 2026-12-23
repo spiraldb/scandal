@@ -129,3 +129,48 @@ fn ordered_and_reverse_output_slicing_preserves_order_and_limit() -> VortexResul
     }
     Ok(())
 }
+
+#[test]
+fn unordered_output_slicing_keeps_tail_local_while_unclaimed_work_exists() -> VortexResult<()> {
+    let (p0, request) = single_column_leaf(0..64);
+    let (p1, _) = single_column_leaf(100..164);
+    let dtype = p0.dtype().clone();
+    let plan = Plan::from_partitions(dtype, vec![p0, p1]);
+    let scan = Scan::builder(plan, request, ScanOrder::Unordered)?
+        .with_expected_workers(4)
+        .with_target_output_batch_rows(16)
+        .start();
+
+    let mut w0 = scan.worker();
+    let mut w1 = scan.worker();
+
+    // While partition 1 is still unclaimed, w0 keeps its [16..64] remainder local
+    // rather than dumping it to the global queue, so w1 claims partition 1 directly.
+    let b0 = drive_one_batch(&mut w0)?.expect("w0 first slice");
+    assert_eq!(b0.len(), 16);
+    let b0_vals = collect_values(vec![b0])?;
+    assert_eq!(b0_vals, (0..16).collect::<Vec<_>>());
+
+    let b1 = drive_one_batch(&mut w1)?.expect("w1 own partition");
+    assert_eq!(b1.len(), 16);
+    let b1_vals = collect_values(vec![b1])?;
+    assert_eq!(
+        b1_vals,
+        (100..116).collect::<Vec<_>>(),
+        "w1 must claim its own unclaimed partition instead of stealing w0's slice"
+    );
+
+    // Drain remaining batches across both workers and verify exact completeness.
+    let mut values = b0_vals;
+    values.extend(b1_vals);
+    for worker in [&mut w0, &mut w1] {
+        while let Some(batch) = drive_one_batch(worker)? {
+            assert!(batch.len() <= 16);
+            values.extend(collect_values(vec![batch])?);
+        }
+    }
+    values.sort_unstable();
+    let expected: Vec<i64> = (0..64).chain(100..164).collect();
+    assert_eq!(values, expected);
+    Ok(())
+}

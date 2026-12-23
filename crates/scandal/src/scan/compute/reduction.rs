@@ -20,12 +20,14 @@ use crate::scan::frontier::{DiscoveryGuard, PendingSubtree, SourcePosition};
 
 pub(in crate::scan) enum Reduction {
     Ordered(AccumulatorSet),
+    InPlace(AccumulatorSet),
     Independent,
     Stream(Arc<PartialWindow>),
 }
 
 pub(in crate::scan) enum AggregateResult {
     EmptyPrefix(AccumulatorSet),
+    EmptyInPlace(AccumulatorSet),
     Windowed(Arc<PartialWindow>, AggregateBatch),
     Reduced {
         contribution: Contribution,
@@ -35,6 +37,7 @@ pub(in crate::scan) enum AggregateResult {
 
 pub(in crate::scan) enum Contribution {
     Prefix(AccumulatorSet),
+    InPlace(AccumulatorSet),
     Partial(AccumulatorSet),
     Batch(ArrayRef),
 }
@@ -151,6 +154,9 @@ impl Reduction {
                     Self::Ordered(state) => {
                         DecodedOutput::Aggregate(AggregateResult::EmptyPrefix(state))
                     }
+                    Self::InPlace(state) => {
+                        DecodedOutput::Aggregate(AggregateResult::EmptyInPlace(state))
+                    }
                     _ => DecodedOutput::Empty,
                 };
                 return Ok(ComputeOutcome::Decoded {
@@ -229,6 +235,16 @@ impl Reduction {
                     accumulate,
                 )?;
                 (Contribution::Prefix(state), cache)
+            }
+            Self::InPlace(mut state) => {
+                let cache = state.reduce_region(
+                    requests,
+                    &position,
+                    scratch.as_mut(),
+                    candidate,
+                    accumulate,
+                )?;
+                (Contribution::InPlace(state), cache)
             }
             destination => {
                 let mut state = AccumulatorSet::try_new(requests)?;

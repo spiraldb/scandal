@@ -30,7 +30,7 @@ pub struct SubtreeRanking {
 }
 
 impl SubtreeRanking {
-    pub(in crate::scan) const WINDOW: usize = 64;
+    pub(in crate::scan) const WINDOW: usize = 1024;
 
     /// Default minimum zone span (64K rows) for intra-file zone reordering.
     pub const DEFAULT_MIN_ZONE_ROWS: u64 = 65_536;
@@ -98,7 +98,7 @@ impl SubtreeRanking {
         self
     }
 
-    pub(super) fn bind(dtype: &DType, hint: ZoneRankingHint) -> Option<Self> {
+    pub(in crate::scan) fn bind(dtype: &DType, hint: ZoneRankingHint) -> Option<Self> {
         let expr = hint.column.bind_input(dtype).ok()?;
         let order = if hint.descending {
             Self::descending(expr)

@@ -57,12 +57,13 @@ impl PartialCursor {
                 // Apply each positional mask once. Retain only slots that
                 // need more pulls, dropping metadata and row sets now.
                 let mut selected = Vec::new();
-                AccumulatorSet::visit_projected(inputs, batches, |slot, array| {
+                AccumulatorSet::visit_projected(inputs, batches, |slot, array, cse| {
                     if array.len() <= limit {
-                        state.slots[slot].accumulate_array(array, ctx)
+                        state.slots[slot].accumulate_array(array, cse, ctx)
                     } else {
                         let slice = array.slice(0..limit)?;
-                        state.slots[slot].accumulate_array(&slice, ctx)?;
+                        let mut slice_cse = smallvec::SmallVec::new();
+                        state.slots[slot].accumulate_array(&slice, &mut slice_cse, ctx)?;
                         selected.push((slot, array.clone()));
                         Ok(())
                     }
@@ -74,7 +75,8 @@ impl PartialCursor {
             Source::Selected(slots) => {
                 for (slot, array) in slots.iter() {
                     let slice = array.slice(start..limit.min(array.len()))?;
-                    state.slots[*slot].accumulate_array(&slice, ctx)?;
+                    let mut slice_cse = smallvec::SmallVec::new();
+                    state.slots[*slot].accumulate_array(&slice, &mut slice_cse, ctx)?;
                 }
                 slots.retain(|(_, array)| array.len() > limit);
                 !slots.is_empty()

@@ -52,7 +52,7 @@ impl ScanWorker {
         })
     }
 
-    pub(super) fn try_revalidate_ready_compute(
+    pub(super) fn try_revalidate_ready_compute<const INLINE: bool>(
         &mut self,
         work: ReadyCompute,
     ) -> VortexResult<Option<ReadyCompute>> {
@@ -80,7 +80,7 @@ impl ScanWorker {
             {
                 morsel_task
             }
-            _ => return Ok(Some(self.bind_reduction(work))),
+            _ => return Ok(Some(self.bind_reduction::<INLINE>(work))),
         };
         let crate::scan::compute::MorselTask {
             mut execution,

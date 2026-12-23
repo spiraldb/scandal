@@ -77,9 +77,58 @@ impl ScanWorker {
 
     pub(super) fn schedule_recheck(
         &mut self,
-        missing: MissingProofs,
+        mut missing: MissingProofs,
         next: Recheck,
     ) -> VortexResult<()> {
+        // Fast path: evaluate resident zone statistics directly on this worker's
+        // `ExecutionCtx` without boxing a `NodeTask` or allocating a fresh `ExecutionCtx`.
+        let mut async_sources = Vec::new();
+        for zones in missing.sources.drain(..) {
+            let observed = zones.falsified.load_full();
+            if observed
+                .as_ref()
+                .is_some_and(|e| e.0 == missing.generations)
+            {
+                continue;
+            }
+            if zones.source.resident_snapshot().is_none() {
+                async_sources.push(zones);
+                continue;
+            }
+            let mut batch = ProofBatch::new(
+                zones.source.as_ref(),
+                &zones.bounds,
+                missing.proofs.len() > 1,
+            );
+            let mut combined = Mask::new_false(zones.bounds.len());
+            let mut resolved_sync = true;
+            for proof in &missing.proofs {
+                match batch.eval_resident_sync(proof, &mut self.exec_ctx)? {
+                    Some(mask) => combined = combined | &mask,
+                    None => {
+                        resolved_sync = false;
+                        break;
+                    }
+                }
+            }
+            if resolved_sync {
+                if observed.as_ref().is_none_or(|e| {
+                    e.0.iter()
+                        .zip(&missing.generations)
+                        .all(|(old, new)| old <= new)
+                }) {
+                    let entry = Arc::new((missing.generations.clone(), combined));
+                    zones.falsified.compare_and_swap(&observed, Some(entry));
+                }
+            } else {
+                async_sources.push(zones);
+            }
+        }
+        if async_sources.is_empty() {
+            return self.resume_recheck(next);
+        }
+        missing.sources = async_sources;
+
         let bytes = match &next {
             Recheck::Filter(_, buffers) => buffers.total_bytes(),
             _ => 0,
