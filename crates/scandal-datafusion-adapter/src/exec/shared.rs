@@ -208,7 +208,7 @@ impl ScanOutput {
         }
     }
 
-    pub(crate) fn rows(rows: RowExport, task: &TaskContext) -> Self {
+    pub(crate) fn rows(rows: Arc<RowExport>, task: &TaskContext) -> Self {
         Self {
             schema: Arc::clone(&rows.schema),
             target: ExportTarget::Rows(rows),
@@ -288,13 +288,25 @@ impl ScanStreams {
             let scan = run.state.scan();
             // Never concatenate batches into a ChunkedArray before Arrow export:
             // natural chunks export once without extra copies, and LIMIT / ordered /
-            // dynamic-feedback scans keep 1-row immediate delivery latency.
+            // external-feedback (e.g. TopK) scans keep 1-row immediate delivery latency.
+            // HashJoin dynamic filters are one-shot (published before probe reads)
+            // and do not feed back into the build side, so coalescing stays active.
             let arrays = run.state.arrays_with_target_batch_rows(1)?;
+            let budget_cap = run
+                .state
+                .io
+                .scheduler()
+                .budget()
+                .map(|budget| budget.capacity_bytes());
+            let per_partition_cap = budget_cap.map(|cap| cap / partition_count.max(1));
             let immediate = scan.order_mode() != ScanOrder::Unordered
                 || scan.requested_limit().is_some()
-                || scan.has_result_feedback()
-                || run.state.io.scheduler().budget().is_some()
+                || scan.has_external_feedback()
+                || (scan.has_subtree_ranking() && scan.has_dynamic_filters())
+                || per_partition_cap.is_some_and(|cap| cap < 256 * 1024)
                 || batch_size <= 1;
+            let max_buffered_bytes =
+                per_partition_cap.map(|cap| (cap / 8).clamp(64 * 1024, 8 * 1024 * 1024));
             let coalescer = (coalesce_small_batches && !immediate && !schema.fields().is_empty())
                 .then(|| BatchCoalescer::new(Arc::clone(&schema), batch_size));
             let inner = ScandalArrowStream::from_worker(arrays, schema, target);
@@ -304,6 +316,9 @@ impl ScanStreams {
                 convert,
                 coalescer,
                 coalesce_threshold: batch_size / 2,
+                buffered_bytes: 0,
+                max_buffered_bytes,
+                wake_probe: None,
                 draining_eof: false,
             })
         };
@@ -351,6 +366,9 @@ struct Converted<F> {
     // zero copy so BatchSplitStream slices them directly.
     coalescer: Option<BatchCoalescer>,
     coalesce_threshold: usize,
+    buffered_bytes: usize,
+    max_buffered_bytes: Option<usize>,
+    wake_probe: Option<(Arc<WakeProbe>, Waker)>,
     draining_eof: bool,
 }
 
@@ -369,6 +387,9 @@ impl<F: FnMut(RecordBatch) -> DFResult<RecordBatch> + Unpin> Stream for Converte
             if let Some(coalescer) = &mut this.coalescer
                 && let Some(ready) = coalescer.next_completed_batch()
             {
+                if coalescer.get_buffered_rows() == 0 {
+                    this.buffered_bytes = 0;
+                }
                 ticket.delivered_batch();
                 return Poll::Ready(Some(Ok(ready)));
             }
@@ -381,12 +402,20 @@ impl<F: FnMut(RecordBatch) -> DFResult<RecordBatch> + Unpin> Stream for Converte
                 .as_ref()
                 .is_some_and(|c| c.get_buffered_rows() > 0);
             let next = if has_buffered {
-                let probe = Arc::new(WakeProbe {
-                    woken: AtomicBool::new(false),
-                    inner: cx.waker().clone(),
-                });
-                let waker = Waker::from(Arc::clone(&probe));
-                let mut probe_cx = Context::from_waker(&waker);
+                let (probe, waker) = match &mut this.wake_probe {
+                    Some(cached) if cached.0.inner.will_wake(cx.waker()) => (&cached.0, &cached.1),
+                    slot => {
+                        let probe = Arc::new(WakeProbe {
+                            woken: AtomicBool::new(false),
+                            inner: cx.waker().clone(),
+                        });
+                        let waker = Waker::from(Arc::clone(&probe));
+                        let cached = slot.insert((probe, waker));
+                        (&cached.0, &cached.1)
+                    }
+                };
+                probe.woken.store(false, Ordering::Release);
+                let mut probe_cx = Context::from_waker(waker);
                 match Pin::new(&mut *inner).poll_next(&mut probe_cx) {
                     Poll::Pending => {
                         // A cooperative yield self-wakes synchronously: keep
@@ -400,6 +429,7 @@ impl<F: FnMut(RecordBatch) -> DFResult<RecordBatch> + Unpin> Stream for Converte
                             if let Err(error) = coalescer.finish_buffered_batch() {
                                 break Some(Err(ticket.fail(DataFusionError::from(error))));
                             }
+                            this.buffered_bytes = 0;
                             continue;
                         }
                         return Poll::Pending;
@@ -419,6 +449,7 @@ impl<F: FnMut(RecordBatch) -> DFResult<RecordBatch> + Unpin> Stream for Converte
                     if let Err(error) = coalescer.finish_buffered_batch() {
                         break Some(Err(ticket.fail(DataFusionError::from(error))));
                     }
+                    this.buffered_bytes = 0;
                     this.draining_eof = true;
                     continue;
                 }
@@ -431,8 +462,27 @@ impl<F: FnMut(RecordBatch) -> DFResult<RecordBatch> + Unpin> Stream for Converte
                     if let Some(coalescer) = &mut this.coalescer
                         && batch.num_rows() < this.coalesce_threshold
                     {
+                        let batch_bytes = if this.max_buffered_bytes.is_some() {
+                            batch.get_array_memory_size()
+                        } else {
+                            0
+                        };
                         if let Err(error) = coalescer.push_batch(batch) {
                             break Some(Err(ticket.fail(DataFusionError::from(error))));
+                        }
+                        if let Some(cap) = this.max_buffered_bytes {
+                            if coalescer.get_buffered_rows() == 0 {
+                                this.buffered_bytes = 0;
+                            } else {
+                                this.buffered_bytes =
+                                    this.buffered_bytes.saturating_add(batch_bytes);
+                                if this.buffered_bytes >= cap {
+                                    if let Err(error) = coalescer.finish_buffered_batch() {
+                                        break Some(Err(ticket.fail(DataFusionError::from(error))));
+                                    }
+                                    this.buffered_bytes = 0;
+                                }
+                            }
                         }
                         continue;
                     }
@@ -443,6 +493,7 @@ impl<F: FnMut(RecordBatch) -> DFResult<RecordBatch> + Unpin> Stream for Converte
             }
         };
         this.coalescer = None;
+        this.wake_probe = None;
         this.active = None;
         this.baseline.done();
         Poll::Ready(result)

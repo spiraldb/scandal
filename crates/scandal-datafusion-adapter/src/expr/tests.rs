@@ -341,21 +341,79 @@ fn decimal_cast_comparison_pushdown_edge_cases() -> VortexResult<()> {
         vec![false, true, true]
     );
 
-    // 6. Decimal128 scale widening `CAST(d AS Decimal128(15, 4)) >= 0.0625` (`625` -> `k >= 7`).
+    // 6. Decimal128 scale widening `CAST(d AS Decimal128(15, 4)) >= 0.0625` (`625` -> exact `k >= 7`).
     let dec_wide = mk_cast_cmp(
         DataType::Decimal128(15, 4),
         Operator::GtEq,
         ScalarValue::Decimal128(Some(625), 15, 4),
     );
-    let TranslatedFilter::Inexact(wide_pred) =
+    let TranslatedFilter::Exact(wide_pred) =
         translate_physical_expr(&dec_wide, &proj, &schema, &session)
     else {
-        vortex_bail!("Expected Inexact pushdown for Decimal128 scale widening");
+        vortex_bail!("Expected Exact pushdown for infallible Decimal128 scale widening");
     };
     assert_eq!(
         eval_decimal4_2_filter(&wide_pred, &schema, &session, &[6, 7, 8])?,
         vec![false, true, true]
     );
+
+    // 7. Strict `>` / `<` and exact `=` on infallible Decimal128 scale widening.
+    let dec_gt = mk_cast_cmp(
+        DataType::Decimal128(15, 4),
+        Operator::Gt,
+        ScalarValue::Decimal128(Some(600), 15, 4),
+    );
+    let TranslatedFilter::Exact(gt_pred) =
+        translate_physical_expr(&dec_gt, &proj, &schema, &session)
+    else {
+        vortex_bail!("Expected Exact pushdown for Decimal128 scale widening >");
+    };
+    assert_eq!(
+        eval_decimal4_2_filter(&gt_pred, &schema, &session, &[5, 6, 7])?,
+        vec![false, false, true]
+    );
+
+    let dec_lt = mk_cast_cmp(
+        DataType::Decimal128(15, 4),
+        Operator::Lt,
+        ScalarValue::Decimal128(Some(600), 15, 4),
+    );
+    let TranslatedFilter::Exact(lt_pred) =
+        translate_physical_expr(&dec_lt, &proj, &schema, &session)
+    else {
+        vortex_bail!("Expected Exact pushdown for Decimal128 scale widening <");
+    };
+    assert_eq!(
+        eval_decimal4_2_filter(&lt_pred, &schema, &session, &[5, 6, 7])?,
+        vec![true, false, false]
+    );
+
+    let dec_eq = mk_cast_cmp(
+        DataType::Decimal128(15, 4),
+        Operator::Eq,
+        ScalarValue::Decimal128(Some(600), 15, 4),
+    );
+    let TranslatedFilter::Exact(eq_pred) =
+        translate_physical_expr(&dec_eq, &proj, &schema, &session)
+    else {
+        vortex_bail!("Expected Exact pushdown for Decimal128 scale widening =");
+    };
+    assert_eq!(
+        eval_decimal4_2_filter(&eq_pred, &schema, &session, &[5, 6, 7])?,
+        vec![false, true, false]
+    );
+
+    // Narrowing integer digits (`Decimal128(4, 2)` -> `Decimal128(5, 4)` has 1 int digit < 2)
+    // can overflow on cast, so it must remain `Inexact`.
+    let dec_narrow = mk_cast_cmp(
+        DataType::Decimal128(5, 4),
+        Operator::GtEq,
+        ScalarValue::Decimal128(Some(625), 5, 4),
+    );
+    assert!(matches!(
+        translate_physical_expr(&dec_narrow, &proj, &schema, &session),
+        TranslatedFilter::Inexact(_)
+    ));
 
     Ok(())
 }
@@ -521,5 +579,609 @@ fn dynamic_filter_separates_native_bounds_from_opaque_conjunct()
     }
     assert!(native_seen, "expected separate native bounds conjunct");
     assert!(opaque_seen, "expected separate opaque lookup conjunct");
+    Ok(())
+}
+
+#[test]
+fn wrapping_int_math_handles_overflow_nulls_constants_and_dicts()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::convert::ExpressionConverter;
+    use vortex_array::arrays::{DictArray, PrimitiveArray, VarBinViewArray};
+    use vortex_buffer::Buffer;
+
+    let session = crate::default_scandal_session();
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int64, true),
+        Field::new("b", DataType::UInt8, false),
+        Field::new("s", DataType::Utf8View, true),
+    ]);
+    let root_dt = session.arrow().from_arrow_schema(&schema)?;
+    let converter = ExpressionConverter::new(session.clone());
+
+    // Wrapping `a + 1` (default DataFusion BinaryExpr) lowers to WrappingIntMath, never DataFusionExprFn.
+    let wrap_add: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
+        Arc::new(PhysicalColumn::new("a", 0)),
+        Operator::Plus,
+        Arc::new(PhysicalLiteral::new(ScalarValue::Int64(Some(1)))),
+    ));
+    let vx_wrap = converter
+        .try_convert(&wrap_add, &schema)?
+        .ok_or("expected wrapping add")?;
+    assert!(!super::expr_contains_opaque(&vx_wrap));
+
+    // Checked `a + 1` (`fail_on_overflow = true`) lowers to Vortex checked Numeric and errors on overflow.
+    let checked_add: Arc<dyn PhysicalExpr> = Arc::new(
+        PhysicalBinaryExpr::new(
+            Arc::new(PhysicalColumn::new("a", 0)),
+            Operator::Plus,
+            Arc::new(PhysicalLiteral::new(ScalarValue::Int64(Some(1)))),
+        )
+        .with_fail_on_overflow(true),
+    );
+    let vx_checked = converter
+        .try_convert(&checked_add, &schema)?
+        .ok_or("expected checked add")?;
+    assert!(!super::expr_contains_opaque(&vx_checked));
+
+    // Unsigned wrapping `b - 1` wraps 0u8 -> 255u8.
+    let wrap_sub: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
+        Arc::new(PhysicalColumn::new("b", 1)),
+        Operator::Minus,
+        Arc::new(PhysicalLiteral::new(ScalarValue::UInt8(Some(1)))),
+    ));
+    let vx_sub = converter
+        .try_convert(&wrap_sub, &schema)?
+        .ok_or("expected wrapping sub")?;
+
+    // Build a batch with a Dict-encoded `a` containing `i64::MAX` and `None`, plus `u8` `[0, 5, 255]`.
+    let dict_vals = PrimitiveArray::from_option_iter([Some(i64::MAX), Some(10_i64), None]);
+    let dict_codes = PrimitiveArray::new(Buffer::from_iter([0_u32, 1, 2]), Validity::NonNullable);
+    let a_col = DictArray::try_new(dict_codes.into_array(), dict_vals.into_array())?.into_array();
+    let b_col =
+        PrimitiveArray::new(Buffer::from_iter([0_u8, 5, 255]), Validity::NonNullable).into_array();
+    let s_col =
+        VarBinViewArray::from_iter_nullable_str([Some("13-1"), Some("30-9"), None]).into_array();
+    let batch = StructArray::try_new(
+        FieldNames::from(["a", "b", "s"]),
+        vec![a_col, b_col, s_col],
+        3,
+        Validity::NonNullable,
+    )?
+    .into_array();
+
+    let mut ctx = session.create_execution_ctx();
+    let out_wrap = batch.clone().apply_bound(&vx_wrap.bind(&root_dt)?)?;
+    // Dict + Constant stays Dict-encoded!
+    let prim_wrap = out_wrap.execute::<PrimitiveArray>(&mut ctx)?;
+    assert_eq!(prim_wrap.as_slice::<i64>()[0], i64::MIN);
+    assert_eq!(prim_wrap.as_slice::<i64>()[1], 11);
+    assert!(!prim_wrap.validity()?.execute_mask(3, &mut ctx)?.value(2));
+
+    // Checked add must error on i64::MAX + 1.
+    let checked_err = batch
+        .clone()
+        .apply_bound(&vx_checked.bind(&root_dt)?)?
+        .execute::<PrimitiveArray>(&mut ctx);
+    assert!(
+        checked_err.is_err(),
+        "checked add must fail on i64::MAX + 1"
+    );
+
+    let prim_sub = batch
+        .apply_bound(&vx_sub.bind(&root_dt)?)?
+        .execute::<PrimitiveArray>(&mut ctx)?;
+    assert_eq!(prim_sub.as_slice::<u8>(), &[255, 4, 254]);
+    Ok(())
+}
+
+#[test]
+fn substr_prefix_and_lossless_cast_and_multikey_topk_prefix_bound()
+-> Result<(), Box<dyn std::error::Error>> {
+    use datafusion::functions::unicode::substr;
+    use datafusion::physical_expr::ScalarFunctionExpr;
+    use vortex_array::arrays::VarBinViewArray;
+
+    let session = crate::default_scandal_session();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("phone", DataType::Utf8View, true),
+        Field::new("a", DataType::Int64, false),
+        Field::new("b", DataType::Int64, false),
+    ]));
+    let root_dt = session.arrow().from_arrow_schema(&schema)?;
+
+    // 1. TPC-H Q22 shape: `substr(phone, 1, 2) IN ('13', '29', '30', '31')`
+    let substr_call: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+        "substr",
+        substr(),
+        vec![
+            Arc::new(PhysicalColumn::new("phone", 0)),
+            Arc::new(PhysicalLiteral::new(ScalarValue::Int64(Some(1)))),
+            Arc::new(PhysicalLiteral::new(ScalarValue::Int64(Some(2)))),
+        ],
+        Arc::new(Field::new("sub", DataType::Utf8View, true)),
+        Arc::new(datafusion::common::config::ConfigOptions::default()),
+    ));
+    let in_list = datafusion::physical_expr::expressions::in_list(
+        substr_call,
+        vec![
+            Arc::new(PhysicalLiteral::new(ScalarValue::Utf8View(Some(
+                "13".into(),
+            )))),
+            Arc::new(PhysicalLiteral::new(ScalarValue::Utf8View(Some(
+                "29".into(),
+            )))),
+            Arc::new(PhysicalLiteral::new(ScalarValue::Utf8View(Some(
+                "30".into(),
+            )))),
+            Arc::new(PhysicalLiteral::new(ScalarValue::Utf8View(Some(
+                "31".into(),
+            )))),
+        ],
+        &false,
+        &schema,
+    )?;
+    let TranslatedFilter::Exact(pred) =
+        translate_physical_expr(&in_list, &[0, 1, 2], &schema, &session)
+    else {
+        return Err("expected Exact prefix range for substr IN list".into());
+    };
+    let phones = VarBinViewArray::from_iter_nullable_str([
+        Some("13-555"),
+        Some("14-555"),
+        Some("29-111"),
+        Some("30-222"),
+        Some("31-333"),
+        Some("32-444"),
+        Some("1"),
+        None,
+    ])
+    .into_array();
+    let dummy_a = vortex_array::arrays::PrimitiveArray::from_iter(0_i64..8).into_array();
+    let dummy_b = vortex_array::arrays::PrimitiveArray::from_iter(0_i64..8).into_array();
+    let batch = StructArray::try_new(
+        FieldNames::from(["phone", "a", "b"]),
+        vec![phones, dummy_a, dummy_b],
+        8,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let mut ctx = session.create_execution_ctx();
+    let mask = batch
+        .apply_bound(&pred.bind(&root_dt)?)?
+        .execute::<BoolArray>(&mut ctx)?
+        .to_mask_fill_null_false(&mut ctx)?;
+    let got: Vec<bool> = (0..8).map(|i| mask.value(i)).collect();
+    assert_eq!(
+        got,
+        vec![true, false, true, true, true, false, false, false]
+    );
+
+    // 2. Lossless `CAST(phone AS Utf8) = '13-555'` unwraps cast into direct column comparison.
+    let cast_eq: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
+        Arc::new(CastExpr::new(
+            Arc::new(PhysicalColumn::new("phone", 0)),
+            DataType::Utf8,
+            None,
+        )),
+        Operator::Eq,
+        Arc::new(PhysicalLiteral::new(ScalarValue::Utf8(Some(
+            "13-555".into(),
+        )))),
+    ));
+    let TranslatedFilter::Exact(cast_pred) =
+        translate_physical_expr(&cast_eq, &[0, 1, 2], &schema, &session)
+    else {
+        return Err("expected Exact pushdown for lossless Utf8View->Utf8 cast".into());
+    };
+    let clauses = MembershipClause::extract_all(&cast_pred.bind(&root_dt)?);
+    assert_eq!(clauses.len(), 1);
+    assert_eq!(clauses[0].column, FieldOrdinal(0));
+
+    // 3. Multi-key TopK `(a > 500) OR (a = 500 AND b < 10)` emits relaxed `a >= 500`
+    //    alongside the exact `OR` predicate.
+    let col_a: Arc<dyn PhysicalExpr> = Arc::new(PhysicalColumn::new("a", 1));
+    let col_b: Arc<dyn PhysicalExpr> = Arc::new(PhysicalColumn::new("b", 2));
+    let topk_or: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
+        Arc::new(PhysicalBinaryExpr::new(
+            Arc::clone(&col_a),
+            Operator::Gt,
+            Arc::new(PhysicalLiteral::new(ScalarValue::Int64(Some(500)))),
+        )),
+        Operator::Or,
+        Arc::new(PhysicalBinaryExpr::new(
+            Arc::new(PhysicalBinaryExpr::new(
+                Arc::clone(&col_a),
+                Operator::Eq,
+                Arc::new(PhysicalLiteral::new(ScalarValue::Int64(Some(500)))),
+            )),
+            Operator::And,
+            Arc::new(PhysicalBinaryExpr::new(
+                Arc::clone(&col_b),
+                Operator::Lt,
+                Arc::new(PhysicalLiteral::new(ScalarValue::Int64(Some(10)))),
+            )),
+        )),
+    ));
+    let dyn_expr: Arc<dyn PhysicalExpr> =
+        Arc::new(DynamicFilterPhysicalExpr::new(vec![col_a, col_b], topk_or));
+    let dyn_pred =
+        convert_dynamic_filter_to_vortex(&dyn_expr, &[0, 1, 2], &schema, &schema, &session)
+            .ok_or("expected dynamic filter")?;
+    let bound_dyn = dyn_pred.bind(&root_dt)?;
+    let native_dyn = bound_dyn
+        .child(0)
+        .as_opt::<DynamicExpression>()
+        .ok_or("expected native DynamicExpression")?;
+    let scope = DType::Struct(
+        vortex_array::dtype::StructFields::new(
+            FieldNames::from(["0", "1"]),
+            vec![
+                DType::Primitive(vortex_array::dtype::PType::I64, Nullability::NonNullable),
+                DType::Primitive(vortex_array::dtype::PType::I64, Nullability::NonNullable),
+            ],
+        ),
+        Nullability::NonNullable,
+    );
+    let resolved = native_dyn.source().current(&scope)?;
+    let rendered = format!("{resolved}");
+    assert!(
+        rendered.contains(">=") && rendered.contains("or"),
+        "expected both relaxed `>=` prefix bound and exact `or`, got: {rendered}"
+    );
+    Ok(())
+}
+
+#[test]
+fn substr_prefix_edge_cases_and_safe_cast_gating() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::convert::ExpressionConverter;
+    use datafusion::functions::unicode::substr;
+    use datafusion::physical_expr::ScalarFunctionExpr;
+    use vortex_array::arrays::VarBinViewArray;
+
+    let session = crate::default_scandal_session();
+    let schema = Schema::new(vec![
+        Field::new("s", DataType::Utf8View, true),
+        Field::new("i64_col", DataType::Int64, true),
+        Field::new("i16_col", DataType::Int16, true),
+    ]);
+    let root_dt = session.arrow().from_arrow_schema(&schema)?;
+
+    let mk_substr_eq = |start: i64, len: i64, needle: &str| -> Arc<dyn PhysicalExpr> {
+        let call: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+            "substr",
+            substr(),
+            vec![
+                Arc::new(PhysicalColumn::new("s", 0)),
+                Arc::new(PhysicalLiteral::new(ScalarValue::Int64(Some(start)))),
+                Arc::new(PhysicalLiteral::new(ScalarValue::Int64(Some(len)))),
+            ],
+            Arc::new(Field::new("sub", DataType::Utf8View, true)),
+            Arc::new(datafusion::common::config::ConfigOptions::default()),
+        ));
+        Arc::new(PhysicalBinaryExpr::new(
+            call,
+            Operator::Eq,
+            Arc::new(PhysicalLiteral::new(ScalarValue::Utf8View(Some(
+                needle.to_owned(),
+            )))),
+        ))
+    };
+
+    // 1. k = 0 and start != 1 are rejected (Unsupported).
+    assert_eq!(
+        translate_physical_expr(&mk_substr_eq(1, 0, ""), &[0, 1, 2], &schema, &session),
+        TranslatedFilter::Unsupported
+    );
+    assert_eq!(
+        translate_physical_expr(&mk_substr_eq(2, 2, "ab"), &[0, 1, 2], &schema, &session),
+        TranslatedFilter::Unsupported
+    );
+
+    // 2. Multi-byte UTF-8 ("éa"), surrogate boundary (\u{D7FF} -> \u{E000}), max char (\u{10FFFF}),
+    //    and shorter needles ("" and "a" for k=3) evaluate with exact parity.
+    let samples = [
+        Some("éa-ok"),
+        Some("éb-no"),
+        Some("\u{D7FF}tail"),
+        Some("\u{E000}tail"),
+        Some("\u{10FFFF}tail"),
+        Some(""),
+        Some("a"),
+        Some("ab"),
+        None,
+    ];
+    let s_arr = VarBinViewArray::from_iter_nullable_str(samples).into_array();
+    let dummy_i64 =
+        vortex_array::arrays::PrimitiveArray::from_option_iter([Some(0_i64); 9]).into_array();
+    let dummy_i16 =
+        vortex_array::arrays::PrimitiveArray::from_option_iter([Some(0_i16); 9]).into_array();
+    let batch = StructArray::try_new(
+        FieldNames::from(["s", "i64_col", "i16_col"]),
+        vec![s_arr, dummy_i64, dummy_i16],
+        9,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let mut ctx = session.create_execution_ctx();
+
+    let eval_pred = |expr: &Arc<dyn PhysicalExpr>,
+                     ctx: &mut vortex_array::ExecutionCtx|
+     -> Result<Vec<bool>, Box<dyn std::error::Error>> {
+        let TranslatedFilter::Exact(pred) =
+            translate_physical_expr(expr, &[0, 1, 2], &schema, &session)
+        else {
+            return Err(format!("expected Exact translation for {expr}").into());
+        };
+        let mask = batch
+            .clone()
+            .apply_bound(&pred.bind(&root_dt)?)?
+            .execute::<BoolArray>(ctx)?
+            .to_mask_fill_null_false(ctx)?;
+        Ok((0..9).map(|i| mask.value(i)).collect())
+    };
+
+    assert_eq!(
+        eval_pred(&mk_substr_eq(1, 2, "éa"), &mut ctx)?,
+        vec![true, false, false, false, false, false, false, false, false]
+    );
+    assert_eq!(
+        eval_pred(&mk_substr_eq(1, 1, "\u{D7FF}"), &mut ctx)?,
+        vec![false, false, true, false, false, false, false, false, false]
+    );
+    assert_eq!(
+        eval_pred(&mk_substr_eq(1, 1, "\u{10FFFF}"), &mut ctx)?,
+        vec![false, false, false, false, true, false, false, false, false]
+    );
+    assert_eq!(
+        eval_pred(&mk_substr_eq(1, 3, ""), &mut ctx)?,
+        vec![false, false, false, false, false, true, false, false, false]
+    );
+    assert_eq!(
+        eval_pred(&mk_substr_eq(1, 3, "a"), &mut ctx)?,
+        vec![false, false, false, false, false, false, true, false, false]
+    );
+
+    // 3. Safe narrowing CastExpr (`Int64 -> Int8`, safe: true) is declined by ExpressionConverter::basic,
+    //    while lossless widening (`Int16 -> Int64`, safe: true) is accepted natively.
+    let converter = ExpressionConverter::new(session.clone());
+    let safe_opts = arrow_cast::CastOptions {
+        safe: true,
+        ..Default::default()
+    };
+    let narrow_safe: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
+        Arc::new(PhysicalColumn::new("i64_col", 1)),
+        DataType::Int8,
+        Some(safe_opts.clone()),
+    ));
+    assert!(
+        converter.try_convert(&narrow_safe, &schema)?.is_none(),
+        "safe narrowing int cast must not lower to checked Vortex Cast"
+    );
+    let widen_safe: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
+        Arc::new(PhysicalColumn::new("i16_col", 2)),
+        DataType::Int64,
+        Some(safe_opts),
+    ));
+    assert!(
+        converter.try_convert(&widen_safe, &schema)?.is_some(),
+        "lossless widening int cast should lower natively"
+    );
+    Ok(())
+}
+
+#[test]
+fn utf8_prefix_in_single_pass_handles_ascii_multibyte_short_nulls_and_dict()
+-> Result<(), Box<dyn std::error::Error>> {
+    use datafusion::physical_expr::ScalarFunctionExpr;
+    use datafusion::physical_expr::expressions::in_list;
+    use vortex_array::arrays::{
+        BoolArray, ConstantArray, Dict, DictArray, StructArray, VarBinViewArray,
+    };
+    use vortex_array::dtype::{FieldNames, Nullability};
+    use vortex_array::scalar::Scalar;
+    use vortex_array::validity::Validity;
+    use vortex_array::{IntoArray, VortexSessionExecute};
+
+    let session = VortexSession::empty();
+    let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
+    let root_dt = DType::struct_(
+        [("s", DType::Utf8(Nullability::Nullable))],
+        Nullability::NonNullable,
+    );
+    let substr_udf = datafusion::functions::unicode::substr();
+
+    let mk_substr_in =
+        |k: i64, needles: &[&str]| -> Result<Arc<dyn PhysicalExpr>, Box<dyn std::error::Error>> {
+            let s_col: Arc<dyn PhysicalExpr> = Arc::new(PhysicalColumn::new("s", 0));
+            let substr_call: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+                "substr",
+                Arc::clone(&substr_udf),
+                vec![
+                    s_col,
+                    Arc::new(PhysicalLiteral::new(ScalarValue::Int64(Some(1)))),
+                    Arc::new(PhysicalLiteral::new(ScalarValue::Int64(Some(k)))),
+                ],
+                Arc::new(Field::new("r", DataType::Utf8, true)),
+                Arc::new(datafusion::config::ConfigOptions::default()),
+            ));
+            let list: Vec<Arc<dyn PhysicalExpr>> = needles
+                .iter()
+                .map(|&n| {
+                    Arc::new(PhysicalLiteral::new(ScalarValue::Utf8(Some(n.to_owned()))))
+                        as Arc<dyn PhysicalExpr>
+                })
+                .collect();
+            Ok(in_list(substr_call, list, &false, schema.as_ref())?)
+        };
+
+    let mut ctx = session.create_execution_ctx();
+
+    // 1. TPC-H Q22 shape: 7 ASCII 2-byte prefixes (inline BinaryView::prefix() fast path).
+    let q22_needles = ["13", "31", "23", "29", "30", "18", "17"];
+    let q22_expr = mk_substr_in(2, &q22_needles)?;
+    let TranslatedFilter::Exact(pred) = translate_physical_expr(&q22_expr, &[0], &schema, &session)
+    else {
+        return Err("expected Exact translation for Q22 prefix IN-list".into());
+    };
+    let rendered = format!("{}", pred.expr());
+    assert!(
+        rendered.contains("scandal.df.utf8_prefix_in"),
+        "expected native Utf8PrefixIn kernel for 7 prefixes, got {rendered}"
+    );
+    let bound = pred.bind(&root_dt)?;
+
+    // Mix short inline (<=12B), long out-of-line (>12B), 1-char, empty, and NULL strings.
+    let phone_samples = [
+        Some("13-123-456-7890"), // long out-of-line, match
+        Some("10-999-888-7777"), // below envelope, no
+        Some("31-000"),          // inline, match
+        Some("32-000-000-0000"), // above envelope, no
+        Some("23-555-666-7777"), // long out-of-line, match
+        Some("24-555-666-7777"), // inside envelope, not in set, no
+        Some("1"),               // shorter than k=2, no
+        Some(""),                // empty, no
+        None,                    // NULL -> NULL (false in filter)
+    ];
+    let expected_q22 = vec![true, false, true, false, true, false, false, false, false];
+    let phone_arr = VarBinViewArray::from_iter_nullable_str(phone_samples).into_array();
+    let phone_batch = StructArray::try_new(
+        FieldNames::from(["s"]),
+        vec![phone_arr.clone()],
+        phone_samples.len(),
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let out_mask = phone_batch
+        .apply_bound(&bound)?
+        .execute::<BoolArray>(&mut ctx)?
+        .to_mask_fill_null_false(&mut ctx)?;
+    assert_eq!(
+        (0..phone_samples.len())
+            .map(|i| out_mask.value(i))
+            .collect::<Vec<_>>(),
+        expected_q22
+    );
+
+    // DictArray stays dictionary-encoded when evaluating Utf8PrefixIn directly.
+    let dict_codes =
+        vortex_array::arrays::PrimitiveArray::from_iter([0u32, 1, 2, 3, 4, 5, 6, 7, 8])
+            .into_array();
+    let dict_arr = DictArray::try_new(dict_codes, phone_arr)?.into_array();
+    let direct_opts = super::string_prefix::Utf8PrefixInOptions::new(2, &q22_needles, &[]);
+    let direct_expr = scandal::plan::ScalarFnExprExt::new_expr(
+        &super::string_prefix::Utf8PrefixIn,
+        direct_opts,
+        [vortex_expr::root()],
+    );
+    let direct_bound = direct_expr.bind(dict_arr.dtype())?;
+    let dict_out = dict_arr
+        .apply_bound(&direct_bound)?
+        .execute::<vortex_array::ArrayRef>(&mut ctx)?;
+    assert!(
+        dict_out.is::<Dict>(),
+        "Utf8PrefixIn on DictArray must preserve Dict encoding"
+    );
+    let dict_mask = dict_out
+        .execute::<BoolArray>(&mut ctx)?
+        .to_mask_fill_null_false(&mut ctx)?;
+    assert_eq!(
+        (0..phone_samples.len())
+            .map(|i| dict_mask.value(i))
+            .collect::<Vec<_>>(),
+        expected_q22
+    );
+
+    // ConstantArray fast path (non-null match, non-null miss, and null).
+    for (scalar, expected) in [
+        (
+            Scalar::utf8("29-999-000", vortex_array::dtype::Nullability::Nullable),
+            Some(true),
+        ),
+        (
+            Scalar::utf8("99-999-000", vortex_array::dtype::Nullability::Nullable),
+            Some(false),
+        ),
+        (
+            Scalar::null(DType::Utf8(vortex_array::dtype::Nullability::Nullable)),
+            None,
+        ),
+    ] {
+        let const_arr = ConstantArray::new(scalar, 4).into_array();
+        let res = const_arr
+            .apply_bound(&direct_bound)?
+            .execute::<BoolArray>(&mut ctx)?;
+        assert_eq!(res.len(), 4);
+        assert_eq!(res.execute_scalar(0, &mut ctx)?.as_bool().value(), expected);
+    }
+
+    // 2. ASCII prefix_len > 4 (`k = 5`, bytes-slice path).
+    let long_expr = mk_substr_in(5, &["alpha", "bravo", "charl", "hi"])?;
+    let TranslatedFilter::Exact(long_pred) =
+        translate_physical_expr(&long_expr, &[0], &schema, &session)
+    else {
+        return Err("expected Exact translation for k=5 ASCII prefix IN-list".into());
+    };
+    let long_samples = [
+        Some("alpha-long-payload-12345"),
+        Some("bravo"),
+        Some("charlie-extra"),
+        Some("hi"),
+        Some("hi-there"),
+        Some("delta-long-payload"),
+        None,
+    ];
+    let long_batch = StructArray::try_new(
+        FieldNames::from(["s"]),
+        vec![VarBinViewArray::from_iter_nullable_str(long_samples).into_array()],
+        long_samples.len(),
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let long_mask = long_batch
+        .apply_bound(&long_pred.bind(&root_dt)?)?
+        .execute::<BoolArray>(&mut ctx)?
+        .to_mask_fill_null_false(&mut ctx)?;
+    assert_eq!(
+        (0..long_samples.len())
+            .map(|i| long_mask.value(i))
+            .collect::<Vec<_>>(),
+        vec![true, true, true, true, false, false, false]
+    );
+
+    // 3. Multi-byte UTF-8 prefixes + shorter exact_eq + empty string + NULL.
+    let utf8_expr = mk_substr_in(2, &["éa", "日本", "zz", "a", ""])?;
+    let TranslatedFilter::Exact(utf8_pred) =
+        translate_physical_expr(&utf8_expr, &[0], &schema, &session)
+    else {
+        return Err("expected Exact translation for multi-byte UTF-8 prefix IN-list".into());
+    };
+    let utf8_samples = [
+        Some("éa-suffix-out-of-line-bytes"),
+        Some("éb-no"),
+        Some("日本語テスト"),
+        Some("日"),
+        Some("a"),
+        Some("ab"),
+        Some(""),
+        Some("zz-tail"),
+        None,
+    ];
+    let utf8_batch = StructArray::try_new(
+        FieldNames::from(["s"]),
+        vec![VarBinViewArray::from_iter_nullable_str(utf8_samples).into_array()],
+        utf8_samples.len(),
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let utf8_mask = utf8_batch
+        .apply_bound(&utf8_pred.bind(&root_dt)?)?
+        .execute::<BoolArray>(&mut ctx)?
+        .to_mask_fill_null_false(&mut ctx)?;
+    assert_eq!(
+        (0..utf8_samples.len())
+            .map(|i| utf8_mask.value(i))
+            .collect::<Vec<_>>(),
+        vec![true, false, true, false, true, false, true, true, false]
+    );
     Ok(())
 }

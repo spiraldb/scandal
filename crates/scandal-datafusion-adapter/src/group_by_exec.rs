@@ -17,6 +17,7 @@ use datafusion::physical_plan::execution_plan::ReplaceChildrenOptions;
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
+use scandal::compile::EvidenceEvaluator;
 use scandal::plan::FieldOrdinal;
 use vortex_array::dtype::DType;
 use vortex_expr::Expression;
@@ -133,19 +134,28 @@ impl ScandalGroupByExec {
 
     async fn init_shared_state(&self, task: &TaskContext) -> DFResult<SharedScanState> {
         let prefer_zone_stats = self.aggs.iter().all(ScandalAggExpr::prefers_zone_stats);
-        let key_is_fixed_width = self.key_cols.len() == 1
-            && self.key_cols[0]
-                .and_then(|col| {
-                    self.source
-                        .table()
-                        .plan()
-                        .dtype()
-                        .as_struct_fields_opt()
-                        .and_then(|sf| sf.field_by_index(col.0))
-                })
+        let non_null_key_cols: Vec<FieldOrdinal> =
+            self.key_cols.iter().copied().flatten().collect();
+        let key_is_fixed_width = non_null_key_cols.len() == 1
+            && self
+                .source
+                .table()
+                .plan()
+                .dtype()
+                .as_struct_fields_opt()
+                .and_then(|sf| sf.field_by_index(non_null_key_cols[0].0))
                 .is_some_and(|dt| !matches!(dt, DType::Utf8(_) | DType::Binary(_)));
+        let pushed_preds = self.source.pushed_predicates();
+        let predicates_support_pruning = pushed_preds.is_empty()
+            || pushed_preds.iter().all(|p| {
+                p.expr()
+                    .bind(self.source.table().plan().dtype())
+                    .ok()
+                    .and_then(|b| EvidenceEvaluator::compile_falsify(&b))
+                    .is_some()
+            });
         let mut zone_cols = Vec::new();
-        if key_is_fixed_width && prefer_zone_stats && self.source.pushed_predicates().is_empty() {
+        if key_is_fixed_width && prefer_zone_stats && predicates_support_pruning {
             zone_cols.extend_from_slice(&self.key_referenced_cols);
             for agg in self.aggs.iter() {
                 agg.collect_referenced_cols(&mut zone_cols);
@@ -297,7 +307,7 @@ impl ExecutionPlan for ScandalGroupByExec {
             partition,
             self.output_partitions,
             &self.metrics,
-            ScanOutput::aligned(Arc::clone(&schema), Arc::clone(&schema), &context, false),
+            ScanOutput::aligned(Arc::clone(&schema), Arc::clone(&schema), &context, true),
             || {
                 let exec = self.clone_for_stream();
                 async move { exec.init_shared_state(&context).await }

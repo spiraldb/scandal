@@ -10,12 +10,6 @@ use std::sync::Arc;
 
 use super::{expr_any, extract_physical_lit, flip_operator, is_lossless_string_view_cast};
 
-fn extract_physical_proj_idx(expr: &Arc<dyn PhysicalExpr>) -> Option<usize> {
-    expr_any(expr)
-        .downcast_ref::<PhysicalColumn>()
-        .map(PhysicalColumn::index)
-}
-
 fn extract_physical_col<'a>(
     expr: &Arc<dyn PhysicalExpr>,
     projection: &[usize],
@@ -80,7 +74,7 @@ fn extract_simple_col_cmp(
     expr: &Arc<dyn PhysicalExpr>,
     projection: &[usize],
     table_schema: &Schema,
-) -> Option<(FieldOrdinal, usize, Operator, ScalarValue)> {
+) -> Option<(FieldOrdinal, Operator, ScalarValue)> {
     let mut cur = Arc::clone(expr);
     while let Some(b) = expr_any(&cur).downcast_ref::<PhysicalBinaryExpr>() {
         if *b.op() != Operator::Or {
@@ -92,20 +86,18 @@ fn extract_simple_col_cmp(
         cur = next;
     }
     let b = expr_any(&cur).downcast_ref::<PhysicalBinaryExpr>()?;
-    if let (Some((col, _)), Some(proj_idx), Some(sv)) = (
+    if let (Some((col, _)), Some(sv)) = (
         extract_physical_col(b.left(), projection, table_schema),
-        extract_physical_proj_idx(b.left()),
         extract_physical_lit(b.right()),
     ) {
-        return Some((col, proj_idx, *b.op(), sv.clone()));
+        return Some((col, *b.op(), sv.clone()));
     }
-    if let (Some(sv), Some((col, _)), Some(proj_idx), Some(flipped)) = (
+    if let (Some(sv), Some((col, _)), Some(flipped)) = (
         extract_physical_lit(b.left()),
         extract_physical_col(b.right(), projection, table_schema),
-        extract_physical_proj_idx(b.right()),
         flip_operator(*b.op()),
     ) {
-        return Some((col, proj_idx, flipped, sv.clone()));
+        return Some((col, flipped, sv.clone()));
     }
     None
 }
@@ -114,9 +106,8 @@ pub(super) fn extract_topk_lex_prefix_bound(
     or_bin: &PhysicalBinaryExpr,
     projection: &[usize],
     table_schema: &Schema,
-) -> Option<(FieldOrdinal, usize, Operator, ScalarValue)> {
-    let (col, proj_idx, strict_op, sv) =
-        extract_simple_col_cmp(or_bin.left(), projection, table_schema)?;
+) -> Option<(FieldOrdinal, Operator, ScalarValue)> {
+    let (col, strict_op, sv) = extract_simple_col_cmp(or_bin.left(), projection, table_schema)?;
     let relaxed_op = match strict_op {
         Operator::Gt | Operator::GtEq => Operator::GtEq,
         Operator::Lt | Operator::LtEq => Operator::LtEq,
@@ -124,9 +115,8 @@ pub(super) fn extract_topk_lex_prefix_bound(
     };
     let right_conjuncts = split_physical_conjunction(or_bin.right());
     let has_matching_eq = right_conjuncts.iter().any(|c| {
-        extract_simple_col_cmp(c, projection, table_schema).is_some_and(|(r_col, _, r_op, r_sv)| {
-            r_col == col && r_op == Operator::Eq && r_sv == sv
-        })
+        extract_simple_col_cmp(c, projection, table_schema)
+            .is_some_and(|(r_col, r_op, r_sv)| r_col == col && r_op == Operator::Eq && r_sv == sv)
     });
-    has_matching_eq.then_some((col, proj_idx, relaxed_op, sv))
+    has_matching_eq.then_some((col, relaxed_op, sv))
 }

@@ -27,14 +27,14 @@ const MIXED: &str =
     "SELECT COUNT(DISTINCT a), COUNT(DISTINCT b), COUNT(*), COUNT(a), MIN(a), MAX(b) FROM t";
 
 fn input() -> TestResult<RecordBatch> {
-    // Both domains exceed one window, then repeat. Summing per-batch cardinalities
-    // is incorrect, as is accumulating only the first or last window.
-    let rows = 0_i64..196_613;
+    // Both domains exceed one 65,536-key window, then repeat. Summing per-batch
+    // cardinalities is incorrect, as is accumulating only the first or last window.
+    let rows = 0_i64..262_157;
     let a = Int64Array::from_iter(
         rows.clone()
-            .map(|i| (i % 17 != 0 && i % 12_289 != 0).then_some(i % 10_007 - 5_000)),
+            .map(|i| (i % 17 != 0 && i % 99_991 != 0).then_some(i % 70_001 - 35_000)),
     );
-    let b = Int64Array::from_iter_values(rows.map(|i| i % 12_289));
+    let b = Int64Array::from_iter_values(rows.map(|i| i % 80_021));
     Ok(RecordBatch::try_new(
         Arc::new(Schema::new(vec![
             Field::new("a", DataType::Int64, true),
@@ -78,7 +78,7 @@ fn check_partials(partials: &[RecordBatch], batch: &RecordBatch) -> TestResult<(
             let values = list.value(0);
             let values = values.as_primitive::<Int64Type>();
             assert_eq!(values.null_count(), 0);
-            assert!(values.len() <= 8_192);
+            assert!(values.len() <= 65_536 * 2);
             keys += values.len();
             union.extend(values.values().iter().copied());
         }

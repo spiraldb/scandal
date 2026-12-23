@@ -388,21 +388,14 @@ impl SharedDynamicState {
                 opaque_parts.push(predicate);
                 continue;
             }
-            let translated = eff_dtype.and_then(|dtype| {
-                let remapped =
-                    remap_physical_expr_to_table(conj, &self.compact_projection, eff_schema)?;
-                Some(translate_leaf(&remapped, eff_schema, dtype, &self.session))
-            });
-            match translated.unwrap_or(TranslatedFilter::Unsupported) {
-                TranslatedFilter::Exact(pred) | TranslatedFilter::Inexact(pred) => {
-                    native_parts.push(pred.expr().clone());
-                    continue;
-                }
-                TranslatedFilter::Unsupported => {}
-            }
+            // For multi-key TopK (`(a > k) OR (a = k AND b < m)`), always emit the
+            // single-column relaxed bound (`a >= k`) alongside the exact `OR` so zone
+            // pruning and early filtering can eliminate non-qualifying rows on `a`
+            // without reading `b`.
+            let mut emitted_prefix = false;
             if let Some(or_bin) = expr_any(conj).downcast_ref::<PhysicalBinaryExpr>()
                 && *or_bin.op() == Operator::Or
-                && let Some((col, _, relaxed_op, sv)) =
+                && let Some((col, relaxed_op, sv)) =
                     extract_topk_lex_prefix_bound(or_bin, &self.compact_projection, eff_schema)
                 && let Some(dtype) = eff_dtype
             {
@@ -416,7 +409,23 @@ impl SharedDynamicState {
                     translate_leaf(&synthetic, eff_schema, dtype, &self.session)
                 {
                     native_parts.push(pred.expr().clone());
+                    emitted_prefix = true;
+                }
+            }
+            let translated = eff_dtype.and_then(|dtype| {
+                let remapped =
+                    remap_physical_expr_to_table(conj, &self.compact_projection, eff_schema)?;
+                Some(translate_leaf(&remapped, eff_schema, dtype, &self.session))
+            });
+            match translated.unwrap_or(TranslatedFilter::Unsupported) {
+                TranslatedFilter::Exact(pred) | TranslatedFilter::Inexact(pred) => {
+                    native_parts.push(pred.expr().clone());
                     continue;
+                }
+                TranslatedFilter::Unsupported => {
+                    if emitted_prefix {
+                        continue;
+                    }
                 }
             }
 

@@ -419,6 +419,7 @@ async fn late_partial_preserves_empty_state_validity_per_aggregate() -> TestResu
                 expr: get_item("id", root()),
                 cols: Arc::from([id]),
                 non_null: true,
+                sum_data_type: DataType::Float64,
             },
         ],
         Arc::new(Schema::new(vec![

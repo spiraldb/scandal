@@ -506,7 +506,8 @@ async fn sql_parity_vortex_and_parquet() -> VortexResult<()> {
         }
 
         // A Top-K filter is published after projection folding. It must
-        // still reach the original id column through the alias.
+        // reach the original id column through the alias while staying fused
+        // inside `ScandalProjectExec` (no unwrap back to `ProjectionExec`).
         let topk = "SELECT id AS k, region_id + 1 AS bucket FROM fact ORDER BY k DESC LIMIT 10";
         let plan = single
             .sql(topk)
@@ -515,10 +516,14 @@ async fn sql_parity_vortex_and_parquet() -> VortexResult<()> {
             .create_physical_plan()
             .await
             .map_err(|e| vortex_err!("{e}"))?;
+        let rendered = datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(false)
+            .to_string();
         vortex_ensure!(
-            matches!(collect_scandal_execs(&plan).as_slice(), [scan] if !scan.dynamic_filters().is_empty()),
-            "Missing Top-K filter on {format:?}: {}",
-            datafusion::physical_plan::displayable(plan.as_ref()).indent(false)
+            rendered.contains("ScandalProjectExec:")
+                && rendered.contains("dynamic_filters=1")
+                && !rendered.contains("scandal.df.physical_expr"),
+            "Missing in-place Top-K filter or native wrapping math on {format:?}: {rendered}"
         );
         assert_sql_parity(&oracle_ctx, &single, topk, true).await?;
 
@@ -1868,7 +1873,9 @@ async fn optimizer_column_bounds_and_partitioned_multi_join_plan() -> VortexResu
             fw_stats.column_statistics[0]
         );
 
-        // 2. Projecting variable-width `tag` (`Utf8`) marks `total_byte_size` as `Precision::Absent`.
+        // 2. Projecting variable-width `tag` (`Utf8`) marks `total_byte_size` as `Precision::Absent`
+        //    (matching DataFusion's `ParquetSource` so `JoinSelection` falls back to row counts
+        //    rather than comparing pre-projection filter byte-size guesses).
         let vw_plan = ctx
             .sql("SELECT k_order, tag FROM fact_a")
             .await

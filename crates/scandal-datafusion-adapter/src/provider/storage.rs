@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 use datafusion::execution::TaskContext;
 use object_store::ObjectStore;
 use scandal::format::{FileCatalog, FileFormat};
-use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectSpec};
+use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, MetadataCache, ObjectSpec};
 use scandal_tokio::runtime::{LocalFileSnapshot, StoreNamespace};
 use scandal_tokio::{IoPumpMetrics, ScanRuntime, SharedIoPump};
 use vortex_error::{VortexResult, vortex_err};
@@ -41,6 +41,7 @@ pub(crate) struct SnapshotNamespace {
 pub struct ScandalStorage {
     source: Source,
     binding: Option<Arc<Binding>>,
+    standalone_metadata_cache: Arc<MetadataCache>,
 }
 
 #[derive(Debug)]
@@ -111,6 +112,7 @@ impl ScandalStorage {
         Self {
             source: Source::Local(files.into()),
             binding: None,
+            standalone_metadata_cache: Arc::new(MetadataCache::new()),
         }
     }
 
@@ -145,6 +147,7 @@ impl ScandalStorage {
                 sidecars: Arc::from([]),
             },
             binding: None,
+            standalone_metadata_cache: Arc::new(MetadataCache::new()),
         }
     }
 
@@ -263,7 +266,10 @@ impl ScandalStorage {
                 IoLimits::default()
             }
         });
-        let scheduler = Arc::new(IoScheduler::new(limits, config.budget_for_task(task)));
+        let scheduler = Arc::new(
+            IoScheduler::new(limits, config.budget_for_task(task))
+                .with_metadata_cache(Arc::clone(&self.standalone_metadata_cache)),
+        );
         TableIo::standalone(self.source.clone(), scheduler, coalesce)
     }
 }

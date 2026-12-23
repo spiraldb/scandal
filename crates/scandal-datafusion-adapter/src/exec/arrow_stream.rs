@@ -8,10 +8,11 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use arrow_array::{Array, RecordBatch, RecordBatchOptions, StructArray};
-use arrow_schema::{Field as ArrowField, Schema, SchemaRef};
+use arrow_schema::{DataType, Field as ArrowField, Schema, SchemaRef};
 use datafusion::common::{DataFusionError, Result as DfResult};
 use datafusion::execution::RecordBatchStream;
 use futures::Stream;
+use parking_lot::Mutex;
 use scandal_tokio::ScanArrayStream;
 use vortex_array::dtype::DType;
 use vortex_array::stream::ArrayStream;
@@ -23,11 +24,16 @@ use super::reconcile_batch;
 
 /// Arrow's target fields are positional. Invert the output permutation once,
 /// before export, and apply it to the exported buffers only after conversion.
+#[derive(Debug)]
 pub(crate) struct RowExport {
     pub(super) schema: SchemaRef,
     perm: Arc<[usize]>,
     identity: bool,
     target: Option<(ArrowField, DType)>,
+    /// Cached per-field aligned fallback target for pruned nested structs or
+    /// mismatched physical layouts so surviving sibling `VarBin` columns still
+    /// export zero-copy to `Utf8View`/`BinaryView` without per-batch casting.
+    fallback_target: Mutex<Option<(DType, ArrowField)>>,
 }
 
 impl RowExport {
@@ -43,6 +49,7 @@ impl RowExport {
             perm,
             identity,
             target,
+            fallback_target: Mutex::new(None),
         }
     }
 
@@ -74,6 +81,45 @@ impl RowExport {
         Some((field, dtype))
     }
 
+    fn cached_aligned_target(&self, actual: &DType, session: &VortexSession) -> Option<ArrowField> {
+        {
+            let guard = self.fallback_target.lock();
+            if let Some((cached_dt, cached_field)) = guard.as_ref()
+                && cached_dt == actual
+            {
+                return Some(cached_field.clone());
+            }
+        }
+        let built = self.build_aligned_target(actual, session)?;
+        *self.fallback_target.lock() = Some((actual.clone(), built.clone()));
+        Some(built)
+    }
+
+    fn build_aligned_target(&self, actual: &DType, session: &VortexSession) -> Option<ArrowField> {
+        let sf = actual.as_struct_fields_opt()?;
+        let mut aligned_fields = Vec::with_capacity(sf.nfields());
+        for (slot, (vx_name, vx_dt)) in sf.names().iter().zip(sf.fields()).enumerate() {
+            let desired = self
+                .target
+                .as_ref()
+                .and_then(|(tf, _)| match tf.data_type() {
+                    DataType::Struct(fields) => fields
+                        .get(slot)
+                        .filter(|f| f.name() == vx_name.as_ref())
+                        .map(Arc::as_ref),
+                    _ => None,
+                })
+                .or_else(|| self.schema.field_with_name(vx_name.as_ref()).ok());
+            let aligned = align_field_to_desired(vx_name.as_ref(), &vx_dt, desired, session)?;
+            aligned_fields.push(Arc::new(aligned));
+        }
+        Some(ArrowField::new_struct(
+            "",
+            aligned_fields,
+            actual.is_nullable(),
+        ))
+    }
+
     pub(crate) fn export(
         &self,
         array: ArrayRef,
@@ -100,10 +146,13 @@ impl RowExport {
                 ctx,
             );
         }
-        // Pruned nested structs require placeholder synthesis. Name-based
-        // matching also handles probe layouts with a different physical order.
+        // Pruned nested structs require placeholder synthesis, and probe layouts
+        // may have a different physical field order. Build and cache a per-field
+        // aligned Arrow target so surviving sibling VarBin columns still export
+        // directly to Utf8View/BinaryView without per-batch arrow_cast::cast.
         let raw = if array.dtype().is_struct() {
-            array_to_record_batch(array, &self.schema, None, None, opts, ctx)?
+            let aligned = self.cached_aligned_target(array.dtype(), ctx.session());
+            array_to_record_batch(array, &self.schema, aligned.as_ref(), None, opts, ctx)?
         } else {
             let col = array
                 .execute_arrow_with_options(None, opts, ctx)
@@ -115,34 +164,69 @@ impl RowExport {
     }
 }
 
+fn align_field_to_desired(
+    vx_name: &str,
+    vx_dt: &DType,
+    desired: Option<&ArrowField>,
+    session: &VortexSession,
+) -> Option<ArrowField> {
+    if let Some(desired_field) = desired {
+        if session
+            .arrow()
+            .from_arrow_field(desired_field)
+            .is_ok_and(|target_dt| dtype_matches_target(vx_dt, &target_dt))
+        {
+            return Some(desired_field.clone());
+        }
+        if let (DType::Struct(vx_sub, vx_null), DataType::Struct(desired_sub)) =
+            (vx_dt, desired_field.data_type())
+        {
+            let mut sub_fields = Vec::with_capacity(vx_sub.nfields());
+            for (sub_name, sub_dt) in vx_sub.names().iter().zip(vx_sub.fields()) {
+                let desired_child = desired_sub
+                    .iter()
+                    .find(|f| f.name() == sub_name.as_ref())
+                    .map(Arc::as_ref);
+                let aligned_child =
+                    align_field_to_desired(sub_name.as_ref(), &sub_dt, desired_child, session)?;
+                sub_fields.push(Arc::new(aligned_child));
+            }
+            return Some(
+                ArrowField::new_struct(
+                    vx_name,
+                    sub_fields,
+                    desired_field.is_nullable() || vx_null.is_nullable(),
+                )
+                .with_metadata(desired_field.metadata().clone()),
+            );
+        }
+    }
+    session.arrow().to_arrow_field(vx_name, vx_dt).ok()
+}
+
+/// Checks whether `actual` can be exported directly into an Arrow field with Vortex type `target`.
+///
+/// Allows `actual.is_nullable() && !target.is_nullable()` because `vortex-arrow` validates
+/// `field.is_nullable() || arrow_field.null_count() == 0` on export, returning an error if any
+/// null is actually present while exporting all-valid nullable arrays zero-copy.
 fn dtype_matches_target(actual: &DType, target: &DType) -> bool {
     if actual == target {
         return true;
     }
     match (actual, target) {
-        (DType::Struct(a_fields, a_null), DType::Struct(t_fields, t_null)) => {
-            (!a_null.is_nullable() || t_null.is_nullable())
-                && a_fields.names() == t_fields.names()
+        (DType::Struct(a_fields, _), DType::Struct(t_fields, _)) => {
+            a_fields.names() == t_fields.names()
                 && a_fields.fields().len() == t_fields.fields().len()
                 && a_fields
                     .fields()
                     .zip(t_fields.fields())
                     .all(|(af, tf)| dtype_matches_target(&af, &tf))
         }
-        (DType::List(a_elem, a_null), DType::List(t_elem, t_null)) => {
-            (!a_null.is_nullable() || t_null.is_nullable()) && dtype_matches_target(a_elem, t_elem)
+        (DType::List(a_elem, _), DType::List(t_elem, _)) => dtype_matches_target(a_elem, t_elem),
+        (DType::FixedSizeList(a_elem, a_size, _), DType::FixedSizeList(t_elem, t_size, _)) => {
+            a_size == t_size && dtype_matches_target(a_elem, t_elem)
         }
-        (
-            DType::FixedSizeList(a_elem, a_size, a_null),
-            DType::FixedSizeList(t_elem, t_size, t_null),
-        ) => {
-            a_size == t_size
-                && (!a_null.is_nullable() || t_null.is_nullable())
-                && dtype_matches_target(a_elem, t_elem)
-        }
-        _ => {
-            actual.eq_ignore_nullability(target) && (!actual.is_nullable() || target.is_nullable())
-        }
+        _ => actual.eq_ignore_nullability(target),
     }
 }
 
@@ -193,7 +277,7 @@ pub fn array_to_record_batch(
 /// How a worker-backed stream maps Vortex batches to Arrow target types.
 pub(super) enum ExportTarget {
     /// Positional row projection with optional column permutation.
-    Rows(RowExport),
+    Rows(Arc<RowExport>),
     /// Non-row output (e.g. grouped partial or UNNEST) with desired Arrow types
     /// matched positionally against the scan's output `DType` so `VarBinArray`
     /// exports directly as `Utf8View`/`BinaryView` without per-batch casting.
@@ -244,7 +328,7 @@ fn target_field_for_scan_dtype(
 /// decoding context. Only the public adapter owns a separate exporter.
 enum ExportMode {
     Target(Option<(ArrowField, DType)>),
-    Rows(RowExport),
+    Rows(Arc<RowExport>),
     Explicit {
         ctx: Box<ExecutionCtx>,
         target: Option<Arc<ArrowField>>,
@@ -389,5 +473,128 @@ impl Stream for ScandalArrowStream {
 impl RecordBatchStream for ScandalArrowStream {
     fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_schema::Fields;
+    use vortex_array::arrays::{PrimitiveArray, StructArray as VxStructArray, VarBinArray};
+    use vortex_array::dtype::FieldNames;
+    use vortex_array::validity::Validity;
+    use vortex_array::{IntoArray, VortexSessionExecute};
+    use vortex_buffer::Buffer;
+
+    #[test]
+    fn row_export_nullable_all_valid_to_non_nullable_and_rejects_actual_nulls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let session = crate::default_scandal_session();
+        let schema = Arc::new(Schema::new(vec![
+            ArrowField::new("id", DataType::Int64, false),
+            ArrowField::new("name", DataType::Utf8View, false),
+        ]));
+        let export = RowExport::identity(Arc::clone(&schema), &session);
+        let opts = ArrowExportOptions::default().with(CompactBuffers(false));
+        let mut ctx = session.create_execution_ctx();
+
+        // Nullable Vortex arrays with zero actual nulls export directly to non-nullable Arrow
+        // schema (including VarBin -> Utf8View) on the fast path.
+        let ids_valid =
+            PrimitiveArray::new(Buffer::from_iter([1_i64, 2, 3]), Validity::AllValid).into_array();
+        let names_valid = VarBinArray::from_iter(
+            [Some("alpha"), Some("beta"), Some("gamma")],
+            DType::Utf8(vortex_array::dtype::Nullability::Nullable),
+        )
+        .into_array();
+        let batch_valid = VxStructArray::try_new(
+            FieldNames::from(["id", "name"]),
+            vec![ids_valid, names_valid],
+            3,
+            Validity::NonNullable,
+        )?
+        .into_array();
+        let exported = export.export(batch_valid, &opts, &mut ctx)?;
+        assert_eq!(exported.schema(), schema);
+        assert_eq!(exported.column(1).data_type(), &DataType::Utf8View);
+        assert_eq!(exported.num_rows(), 3);
+
+        // A nullable Vortex array containing an actual null MUST fail export to a non-nullable field.
+        let ids_null = PrimitiveArray::from_option_iter([Some(1_i64), None, Some(3)]).into_array();
+        let names_valid2 = VarBinArray::from_iter(
+            [Some("a"), Some("b"), Some("c")],
+            DType::Utf8(vortex_array::dtype::Nullability::Nullable),
+        )
+        .into_array();
+        let batch_with_null = VxStructArray::try_new(
+            FieldNames::from(["id", "name"]),
+            vec![ids_null, names_valid2],
+            3,
+            Validity::NonNullable,
+        )?
+        .into_array();
+        assert!(
+            export.export(batch_with_null, &opts, &mut ctx).is_err(),
+            "must reject actual null in non-nullable Arrow field"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn row_export_pruned_nested_struct_preserves_sibling_utf8view_target()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let session = crate::default_scandal_session();
+        let nested_fields = Fields::from(vec![
+            ArrowField::new("keep", DataType::Utf8View, true),
+            ArrowField::new("pruned", DataType::Int64, true),
+        ]);
+        let schema = Arc::new(Schema::new(vec![
+            ArrowField::new("label", DataType::Utf8View, false),
+            ArrowField::new("meta", DataType::Struct(nested_fields), false),
+        ]));
+        let export = RowExport::identity(Arc::clone(&schema), &session);
+        let opts = ArrowExportOptions::default().with(CompactBuffers(false));
+        let mut ctx = session.create_execution_ctx();
+
+        // Physical batch only contains `meta.keep` (pruned `meta.pruned`), with VarBin strings.
+        let label = VarBinArray::from_iter(
+            [Some("x"), Some("y")],
+            DType::Utf8(vortex_array::dtype::Nullability::NonNullable),
+        )
+        .into_array();
+        let meta_keep = VarBinArray::from_iter(
+            [Some("k1"), Some("k2")],
+            DType::Utf8(vortex_array::dtype::Nullability::Nullable),
+        )
+        .into_array();
+        let meta = VxStructArray::try_new(
+            FieldNames::from(["keep"]),
+            vec![meta_keep],
+            2,
+            Validity::NonNullable,
+        )?
+        .into_array();
+        let root_batch = VxStructArray::try_new(
+            FieldNames::from(["label", "meta"]),
+            vec![label, meta],
+            2,
+            Validity::NonNullable,
+        )?
+        .into_array();
+
+        let exported = export.export(root_batch, &opts, &mut ctx)?;
+        assert_eq!(exported.schema(), schema);
+        assert_eq!(exported.column(0).data_type(), &DataType::Utf8View);
+        let cached = export.fallback_target.lock();
+        let (_, cached_field) = cached.as_ref().ok_or("expected cached fallback target")?;
+        let DataType::Struct(fields) = cached_field.data_type() else {
+            return Err("expected struct fallback target".into());
+        };
+        assert_eq!(fields[0].data_type(), &DataType::Utf8View);
+        let DataType::Struct(meta_fields) = fields[1].data_type() else {
+            return Err("expected nested struct fallback target".into());
+        };
+        assert_eq!(meta_fields[0].data_type(), &DataType::Utf8View);
+        Ok(())
     }
 }

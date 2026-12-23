@@ -17,7 +17,7 @@ use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 
-use crate::exec::ScandalExec;
+use crate::exec::{ScandalExec, ScandalProjectExec};
 
 type Plan = Arc<dyn ExecutionPlan>;
 
@@ -25,6 +25,8 @@ pub(super) struct SortedInput<'a> {
     pub sort: &'a SortExec,
     pub fetch: Option<usize>,
     pub scan: &'a ScandalExec,
+    /// Original projection fused inside a leaf [`ScandalProjectExec`], if recognized.
+    pub leaf_projection: Option<&'a ProjectionExec>,
     /// Operators to rebuild above the replacement scan, in execution order.
     pub steps: Vec<&'a Plan>,
     outer_projection: Option<&'a ProjectionExec>,
@@ -70,6 +72,22 @@ impl<'a> SortedInput<'a> {
                     sort,
                     fetch,
                     scan,
+                    leaf_projection: None,
+                    steps,
+                    outer_projection,
+                });
+            }
+            if let Some(proj) = exact(input).downcast_ref::<ScandalProjectExec>() {
+                let scan = proj.source().as_ref();
+                if scan.limit().is_some() {
+                    return None;
+                }
+                steps.reverse();
+                return Some(Self {
+                    sort,
+                    fetch,
+                    scan,
+                    leaf_projection: Some(proj.projection().as_ref()),
                     steps,
                     outer_projection,
                 });

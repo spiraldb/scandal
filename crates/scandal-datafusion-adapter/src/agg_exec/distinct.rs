@@ -13,6 +13,7 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, Canonical, Columnar, ExecutionCtx, IntoArray};
+use vortex_buffer::{Alignment, Buffer, BufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::registry::CachedId;
 
@@ -40,27 +41,85 @@ impl DistinctCount {
         Ok(words)
     }
 
+    pub(super) fn key_count(scalar: &Scalar) -> VortexResult<usize> {
+        Ok(Self::words(scalar)?.len())
+    }
+
+    pub(super) fn extend_set(scalar: &Scalar, out: &mut FxHashSet<i64>) -> VortexResult<()> {
+        let words = Self::words(scalar)?;
+        for &word in words {
+            out.insert(i64::from_le_bytes(word));
+        }
+        Ok(())
+    }
+
     fn count(len: usize) -> VortexResult<i64> {
         i64::try_from(len).map_err(|_| vortex_err!("COUNT(DISTINCT) exceeds Int64"))
     }
 
-    /// Convert one Vortex partial to DataFusion's single-row List<Int64> state.
+    /// Convert one Vortex partial to DataFusion's single-row `List<Int64>` state.
+    /// Zero-copies aligned little-endian buffers directly into Arrow `ScalarBuffer<i64>`.
     pub(super) fn arrow_state(scalar: &Scalar, target: &DataType) -> DFResult<ArrowArrayRef> {
         let DataType::List(field) = target else {
             return Err(DataFusionError::Internal(format!(
                 "Expected List<Int64> DISTINCT state, got {target}"
             )));
         };
-        let words = Self::words(scalar).map_err(vortex_to_df_err)?;
-        if words.len() > MAX_INPUT_ROWS.get() {
+        if !matches!(scalar.dtype(), DType::Binary(_)) {
+            return Err(DataFusionError::Internal(format!(
+                "Expected binary DISTINCT partial, got {}",
+                scalar.dtype()
+            )));
+        }
+        let bytes = scalar
+            .as_binary()
+            .value()
+            .ok_or_else(|| DataFusionError::Internal("Null DISTINCT partial".into()))?;
+        if bytes.len() % size_of::<i64>() != 0 {
+            return Err(DataFusionError::Internal(
+                "Truncated DISTINCT partial".into(),
+            ));
+        }
+        let num_keys = bytes.len() / size_of::<i64>();
+        if num_keys > MAX_INPUT_ROWS.get() {
             return Err(DataFusionError::Internal(
                 "DISTINCT partial exceeds the scan input window".into(),
             ));
         }
-        let end = i32::try_from(words.len()).map_err(|_| {
+        let end = i32::try_from(num_keys).map_err(|_| {
             DataFusionError::Execution("DISTINCT state exceeds Arrow List capacity".into())
         })?;
-        let values = Int64Array::from_iter_values(words.iter().copied().map(i64::from_le_bytes));
+        let values = if cfg!(target_endian = "little") && bytes.is_aligned(Alignment::of::<i64>()) {
+            let scalar_buf =
+                Buffer::<i64>::from_byte_buffer(bytes.clone()).into_arrow_scalar_buffer();
+            Int64Array::new(scalar_buf, None)
+        } else {
+            let words = Self::words(scalar).map_err(vortex_to_df_err)?;
+            Int64Array::from_iter_values(words.iter().copied().map(i64::from_le_bytes))
+        };
+        Ok(Arc::new(ListArray::try_new(
+            Arc::clone(field),
+            OffsetBuffer::new(vec![0, end].into()),
+            Arc::new(values),
+            None,
+        )?))
+    }
+
+    /// Convert an in-memory `FxHashSet<i64>` directly into DataFusion's single-row `List<Int64>`
+    /// state without any intermediate `Scalar::binary` serialization.
+    pub(super) fn arrow_state_from_set(
+        keys: &FxHashSet<i64>,
+        target: &DataType,
+    ) -> DFResult<ArrowArrayRef> {
+        let DataType::List(field) = target else {
+            return Err(DataFusionError::Internal(format!(
+                "Expected List<Int64> DISTINCT state, got {target}"
+            )));
+        };
+        let end = i32::try_from(keys.len()).map_err(|_| {
+            DataFusionError::Execution("DISTINCT state exceeds Arrow List capacity".into())
+        })?;
+        let values = Int64Array::from_iter_values(keys.iter().copied());
         Ok(Arc::new(ListArray::try_new(
             Arc::clone(field),
             OffsetBuffer::new(vec![0, end].into()),
@@ -127,14 +186,23 @@ impl AggregateFnVTable for DistinctCount {
     ) -> VortexResult<Scalar> {
         #[cfg(test)]
         tests::observe(partial);
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(partial.len().saturating_mul(size_of::<i64>()))
-            .map_err(|err| vortex_err!("Cannot allocate DISTINCT partial: {err}"))?;
-        for key in partial {
-            bytes.extend_from_slice(&key.to_le_bytes());
+        if cfg!(target_endian = "little") {
+            let mut buf = BufferMut::<i64>::with_capacity(partial.len());
+            buf.extend(partial.iter().copied());
+            Ok(Scalar::binary(
+                buf.freeze().into_byte_buffer(),
+                Nullability::NonNullable,
+            ))
+        } else {
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(partial.len().saturating_mul(size_of::<i64>()))
+                .map_err(|err| vortex_err!("Cannot allocate DISTINCT partial: {err}"))?;
+            for key in partial {
+                bytes.extend_from_slice(&key.to_le_bytes());
+            }
+            Ok(Scalar::binary(bytes, Nullability::NonNullable))
         }
-        Ok(Scalar::binary(bytes, Nullability::NonNullable))
     }
 
     fn is_saturated(&self, _: AggregateArgs<'_, Self::Options>, _: &Self::Partial) -> bool {

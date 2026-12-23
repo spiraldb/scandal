@@ -76,9 +76,11 @@ pub(super) fn normalize_exposed_schema(schema: &SchemaRef) -> SchemaRef {
     }
 }
 
-/// Builds DataFusion [`Statistics`] with uncompressed Arrow primitive byte widths and exact
-/// file-level integer/date `[min, max]` + `null_count = 0` bounds (matching DataFusion's
-/// `ListingTable` / `DataSourceExec` cardinality & `JoinSelection` contract).
+/// Builds DataFusion [`Statistics`] with uncompressed Arrow primitive byte widths (leaving
+/// `total_byte_size` `Precision::Absent` for variable-width schemas so `JoinSelection` falls back
+/// to row counts, matching DataFusion's `ParquetSource` and avoiding pre-projection `FilterExec`
+/// byte-size inflation on queries like TPC-H Q12) and exact file-level integer/date `[min, max]`
+/// + `null_count = 0` bounds.
 pub(crate) fn build_schema_statistics(
     schema: &Schema,
     projection: Option<&[usize]>,

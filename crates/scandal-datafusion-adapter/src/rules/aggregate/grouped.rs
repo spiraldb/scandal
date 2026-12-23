@@ -1,10 +1,11 @@
 //! Grouped aggregate (`GROUP BY` / `DISTINCT`) rewriting for [`super::AggregatePushdownRule`].
 
+use std::any::Any;
 use std::sync::Arc;
 
 use arrow_schema::{DataType, FieldRef, Schema};
 use datafusion::common::Result as DFResult;
-use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_expr::{Partitioning, PhysicalExprRef};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
@@ -62,23 +63,36 @@ pub(super) fn try_rewrite_grouped_aggregate(
     };
     let table_schema = scandal_exec.table_schema().as_ref();
 
+    let mut key_table_exprs = Vec::with_capacity(num_keys);
+    for (key_input_expr, _) in gby.expr() {
+        let Some(key_table_expr) =
+            inline_expr_to_table_schema(key_input_expr, proj_exprs.as_deref(), &scandal_exec)
+        else {
+            return Ok(None);
+        };
+        key_table_exprs.push(key_table_expr);
+    }
+    // Count only non-literal grouping keys (e.g. ClickBench Q34 `GROUP BY 1, "URL"`
+    // has 1 non-literal key `"URL"` and should use the single-key type policy).
+    let non_literal_keys = key_table_exprs
+        .iter()
+        .filter(|expr| !(expr.as_ref() as &dyn Any).is::<Literal>())
+        .count();
+
     let mut key_vx_exprs: Vec<Expression> = Vec::with_capacity(num_keys);
     let mut key_cols: Vec<Option<FieldOrdinal>> = Vec::with_capacity(num_keys);
     let mut key_ref_cols: Vec<FieldOrdinal> = Vec::new();
     let mut key_fields: Vec<FieldRef> = Vec::with_capacity(num_keys);
     let mut key_names: Vec<String> = Vec::with_capacity(num_keys);
 
-    for (key_idx, (key_input_expr, key_name)) in gby.expr().iter().enumerate() {
-        let Some(key_table_expr) =
-            inline_expr_to_table_schema(key_input_expr, proj_exprs.as_deref(), &scandal_exec)
-        else {
-            return Ok(None);
-        };
+    for (key_idx, (key_table_expr, (_, key_name))) in
+        key_table_exprs.into_iter().zip(gby.expr()).enumerate()
+    {
         let Some(key_field) = agg.schema().fields().get(key_idx).cloned() else {
             return Ok(None);
         };
         let dt = key_field.data_type();
-        let key_type_ok = if num_keys == 1 {
+        let key_type_ok = if non_literal_keys <= 1 {
             is_supported_group_key_type(dt)
         } else {
             is_supported_multikey_group_key_type(dt)
@@ -109,6 +123,30 @@ pub(super) fn try_rewrite_grouped_aggregate(
     else {
         return Ok(None);
     };
+    // Grouped execution requires reorderable partials; Decimal SumV2 is only
+    // proven overflow-free across arbitrary merge orders when exact rows <= 10^10.
+    let has_decimal_sum = lowered_aggs.iter().any(|agg| match agg {
+        ScandalAggExpr::Sum { data_type, .. }
+        | ScandalAggExpr::SumExpr { data_type, .. }
+        | ScandalAggExpr::AvgPartial {
+            sum_data_type: data_type,
+            ..
+        } => matches!(
+            data_type,
+            DataType::Decimal32(_, _) | DataType::Decimal64(_, _) | DataType::Decimal128(_, _)
+        ),
+        _ => false,
+    });
+    if has_decimal_sum
+        && !scandal_exec
+            .table()
+            .plan()
+            .row_domain()
+            .exact_rows()
+            .is_some_and(|n| n <= 10_000_000_000)
+    {
+        return Ok(None);
+    }
 
     let partial_schema = if wrap_in_final {
         let mut fields: Vec<FieldRef> = Vec::with_capacity(num_keys + lowered_aggs.len() * 2);
@@ -190,6 +228,9 @@ const fn is_supported_group_key_type(dt: &DataType) -> bool {
             | DataType::UInt64
             | DataType::Float32
             | DataType::Float64
+            | DataType::Decimal32(_, _)
+            | DataType::Decimal64(_, _)
+            | DataType::Decimal128(_, _)
             | DataType::Date32
             | DataType::Date64
             | DataType::Timestamp(_, _)

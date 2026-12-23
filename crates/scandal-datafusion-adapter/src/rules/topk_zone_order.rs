@@ -11,6 +11,7 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
+use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
@@ -18,7 +19,7 @@ use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMerge
 use scandal::plan::FieldOrdinal;
 
 use super::{downcast_plan, has_global_sort_prefix, is_buffer, supports_minmax_or_count_col};
-use crate::exec::ScandalExec;
+use crate::exec::{ScandalExec, ScandalProjectExec};
 
 /// Asks the scan beneath `SortExec(fetch=K)` to visit promising regions first
 /// (`min` ASC / `max` DESC) so the sort can tighten its dynamic filter early.
@@ -140,6 +141,45 @@ fn try_attach_zone_sort(
             TopKZoneOrderRule::hinted_scan(scandal, projected_col_idx, options)
                 .map(|scan| Arc::new(scan) as Arc<dyn ExecutionPlan>),
         );
+    }
+
+    if let Some(scandal_proj) = downcast_plan::<ScandalProjectExec>(&cur) {
+        let Some(proj_expr) = scandal_proj.projection().expr().get(projected_col_idx) else {
+            return Ok(None);
+        };
+        let Some(inner_col) = (proj_expr.expr.as_ref() as &dyn Any).downcast_ref::<Column>() else {
+            return Ok(None);
+        };
+        let Some(hinted) =
+            TopKZoneOrderRule::hinted_scan(scandal_proj.source(), inner_col.index(), options)
+        else {
+            return Ok(None);
+        };
+        return Ok(Some(
+            Arc::new(scandal_proj.with_source(Arc::new(hinted))?) as Arc<dyn ExecutionPlan>
+        ));
+    }
+
+    if let Some(filter) = downcast_plan::<FilterExec>(&cur) {
+        let inner_idx = match filter.projection() {
+            Some(proj) => {
+                let Some(&idx) = proj.get(projected_col_idx) else {
+                    return Ok(None);
+                };
+                idx
+            }
+            None => projected_col_idx,
+        };
+        let Some(new_child) = try_attach_zone_sort(Arc::clone(filter.input()), inner_idx, options)?
+        else {
+            return Ok(None);
+        };
+        return cur
+            .replace_children(
+                vec![new_child],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )
+            .map(Some);
     }
 
     if let Some(proj) = downcast_plan::<ProjectionExec>(&cur) {

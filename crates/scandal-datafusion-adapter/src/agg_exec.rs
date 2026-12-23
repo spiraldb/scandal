@@ -125,7 +125,7 @@ pub enum ScandalAggExpr {
         /// Output Arrow data type.
         data_type: DataType,
     },
-    /// `AVG(expr)` in `AggregateMode::Partial` (`[count: UInt64, sum: Float64]`).
+    /// `AVG(expr)` in `AggregateMode::Partial` (`[count: UInt64, sum: Float64 | Decimal64 | Decimal128]`).
     AvgPartial {
         /// Open Vortex scalar expression in `table_schema` coordinates.
         expr: Expression,
@@ -133,6 +133,8 @@ pub enum ScandalAggExpr {
         cols: Arc<[FieldOrdinal]>,
         /// Whether the input expression is provably non-nullable (`COUNT(*)` fast path).
         non_null: bool,
+        /// Target Arrow sum state type (`Float64`, `Decimal64`, or `Decimal128`).
+        sum_data_type: DataType,
     },
     /// `AVG(expr)` in `AggregateMode::Single` (`Float64`).
     AvgSingle {
@@ -186,6 +188,7 @@ impl ScandalAggExpr {
                 expr,
                 cols,
                 non_null,
+                sum_data_type: DataType::Float64,
             } => Self::AvgSingle {
                 expr,
                 cols,
@@ -274,7 +277,66 @@ impl ScandalAggExpr {
                     .map_err(vortex_to_df_err)?;
                 out.push(AggRequest::expr(bound, bind_sum_fn(data_type)?));
             }
-            Self::AvgPartial { expr, non_null, .. } | Self::AvgSingle { expr, non_null, .. } => {
+            Self::AvgPartial {
+                expr,
+                non_null,
+                sum_data_type,
+                ..
+            } => {
+                let bound = expr
+                    .bind(root_dtype)
+                    .and_then(|b| b.optimize_recursive())
+                    .map_err(vortex_to_df_err)?;
+                let opts = NumericalAggregateOpts { skip_nans: false };
+                let count_bound = if bound.as_opt::<Cast>().is_some()
+                    && matches!(bound.dtype(), DType::Primitive(PType::F64, _))
+                    && bound.children().len() == 1
+                    && (bound.child(0).dtype().is_int() || bound.child(0).dtype().is_float())
+                {
+                    bound.child(0).clone()
+                } else {
+                    bound.clone()
+                };
+                out.push(if *non_null {
+                    AggRequest::row_count()
+                } else if let Some(col) = top_field_ordinal(&count_bound, root_dtype) {
+                    AggRequest::top_field(root_dtype, col, VxCount.bind(opts))
+                        .map_err(vortex_to_df_err)?
+                } else {
+                    AggRequest::expr(count_bound, VxCount.bind(opts))
+                });
+                if matches!(
+                    sum_data_type,
+                    DataType::Decimal64(_, _) | DataType::Decimal128(_, _)
+                ) {
+                    if let Some(col) = top_field_ordinal(&bound, root_dtype) {
+                        out.push(
+                            AggRequest::top_field(root_dtype, col, SumV2.bind(opts))
+                                .map_err(vortex_to_df_err)?,
+                        );
+                    } else {
+                        out.push(AggRequest::expr(bound, SumV2.bind(opts)));
+                    }
+                } else {
+                    let target = DType::Primitive(PType::F64, bound.dtype().nullability());
+                    if bound.dtype() == &target {
+                        if let Some(col) = top_field_ordinal(&bound, root_dtype) {
+                            out.push(
+                                AggRequest::top_field(root_dtype, col, SumV2.bind(opts))
+                                    .map_err(vortex_to_df_err)?,
+                            );
+                        } else {
+                            out.push(AggRequest::expr(bound, SumV2.bind(opts)));
+                        }
+                    } else {
+                        let sum_input = BoundExpression::try_new(Cast.bind(target), [bound])
+                            .and_then(|b| b.optimize_recursive())
+                            .map_err(vortex_to_df_err)?;
+                        out.push(AggRequest::expr(sum_input, SumV2.bind(opts)));
+                    }
+                }
+            }
+            Self::AvgSingle { expr, non_null, .. } => {
                 let bound = expr
                     .bind(root_dtype)
                     .and_then(|b| b.optimize_recursive())
@@ -315,6 +377,7 @@ impl ScandalAggExpr {
                     }
                 } else {
                     let sum_input = BoundExpression::try_new(Cast.bind(target), [bound])
+                        .and_then(|b| b.optimize_recursive())
                         .map_err(vortex_to_df_err)?;
                     out.push(AggRequest::expr(sum_input, SumV2.bind(opts)));
                 }
@@ -349,7 +412,10 @@ fn top_field_ordinal(expr: &BoundExpression, root_dtype: &DType) -> Option<Field
 fn bind_sum_fn(data_type: &DataType) -> DFResult<AggregateFnRef> {
     match data_type {
         DataType::Int64 | DataType::UInt64 => Ok(IntegerSum.bind(SumWidth::Wrapping)),
-        DataType::Float64 => Ok(SumV2.bind(NumericalAggregateOpts { skip_nans: false })),
+        DataType::Float64
+        | DataType::Decimal32(_, _)
+        | DataType::Decimal64(_, _)
+        | DataType::Decimal128(_, _) => Ok(SumV2.bind(NumericalAggregateOpts { skip_nans: false })),
         _ => Err(DataFusionError::Plan(format!(
             "Unsupported SUM output type {data_type}"
         ))),
@@ -385,9 +451,19 @@ impl ScandalExec {
         };
         // Set union is exact. DataFusion also permits floating reductions to
         // round differently across batch boundaries and parallel partitions.
+        // For Decimal SumV2, output precision widens by +10 digits (`min(76, p + 10)`),
+        // so when exact row count <= 10^10 and `p <= 66`, intermediate sums cannot
+        // overflow in any merge order.
+        let exact_rows = self.table().plan().row_domain().exact_rows();
         let request = ScanRequest::new_with_session(filter, emit, self.vortex_session())
             .with_reorderable_aggregates(|req| {
-                req.func().is::<DistinctCount>() || req.is_floating_sum()
+                req.func().is::<DistinctCount>()
+                    || req.is_floating_sum()
+                    || (req.func().is::<SumV2>()
+                        && exact_rows.is_some_and(|n| n <= 10_000_000_000)
+                        && req.input().is_some_and(|inp| {
+                            matches!(inp.dtype(), DType::Decimal(dec, _) if dec.precision() <= 66)
+                        }))
             });
         Ok(request)
     }
@@ -906,23 +982,24 @@ fn output_agg_batch(
             | ScandalAggExpr::SumExpr { .. } => {
                 columns.push(output_scalar(ctx, value.as_ref(), target)?.to_array_of_size(1)?);
             }
-            ScandalAggExpr::AvgPartial { .. } | ScandalAggExpr::AvgSingle { .. } => {
+            ScandalAggExpr::AvgPartial { sum_data_type, .. } => {
+                let count = count_value(value.as_ref())?;
+                let sum = output_scalar(ctx, next()?.as_ref(), sum_data_type)?;
+                // DataFusion uses two null slots as the empty AVG state.
+                columns.push(Arc::new(UInt64Array::from(vec![
+                    (count != 0).then_some(count),
+                ])));
+                columns.push(sum.to_array_of_size(1)?);
+            }
+            ScandalAggExpr::AvgSingle { .. } => {
                 let count = count_value(value.as_ref())?;
                 let sum = output_scalar(ctx, next()?.as_ref(), &DataType::Float64)?;
-                if matches!(agg, ScandalAggExpr::AvgPartial { .. }) {
-                    // DataFusion uses two null slots as the empty AVG state.
-                    columns.push(Arc::new(UInt64Array::from(vec![
-                        (count != 0).then_some(count),
-                    ])));
-                    columns.push(sum.to_array_of_size(1)?);
-                } else {
-                    let avg = match sum {
-                        #[expect(clippy::cast_precision_loss)]
-                        ScalarValue::Float64(Some(sum)) if count != 0 => Some(sum / count as f64),
-                        _ => None,
-                    };
-                    columns.push(ScalarValue::Float64(avg).to_array_of_size(1)?);
-                }
+                let avg = match sum {
+                    #[expect(clippy::cast_precision_loss)]
+                    ScalarValue::Float64(Some(sum)) if count != 0 => Some(sum / count as f64),
+                    _ => None,
+                };
+                columns.push(ScalarValue::Float64(avg).to_array_of_size(1)?);
             }
         }
     }

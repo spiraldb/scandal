@@ -218,7 +218,11 @@ impl ScandalAggExpr {
             Self::Sum { data_type, .. } | Self::SumExpr { data_type, .. } => {
                 function.is::<Sum>() && dtype == data_type
             }
-            Self::AvgPartial { .. } => function.is::<Avg>() && dtype == &DataType::Float64,
+            Self::AvgPartial { sum_data_type, .. } => {
+                function.is::<Avg>()
+                    && sum_data_type == &DataType::Float64
+                    && dtype == &DataType::Float64
+            }
             Self::CountDistinct { .. } | Self::AvgSingle { .. } => false,
         }
     }
@@ -290,10 +294,12 @@ pub(super) fn try_lower_aggs_full(
                 out.push(ScandalAggExpr::CountStar);
                 continue;
             }
-            let Some(table_expr) = inline_expr_to_table_schema(&exprs[0], proj_exprs, scandal_exec)
+            let Some(raw_table_expr) =
+                inline_expr_to_table_schema(&exprs[0], proj_exprs, scandal_exec)
             else {
                 return Ok(None);
             };
+            let table_expr = unwrap_count_infallible_cast(raw_table_expr, table_schema)?;
             if let Some(col) = direct_table_col(&table_expr, table_schema) {
                 let col_dt = table_schema.field(col.0).data_type();
                 if !supports_minmax_or_count_col(col_dt) || (streamed && !col_dt.is_integer()) {
@@ -319,10 +325,12 @@ pub(super) fn try_lower_aggs_full(
             if !supports_minmax_or_count_col(&ret_dt) {
                 return Ok(None);
             }
-            let Some(table_expr) = inline_expr_to_table_schema(&exprs[0], proj_exprs, scandal_exec)
+            let Some(raw_table_expr) =
+                inline_expr_to_table_schema(&exprs[0], proj_exprs, scandal_exec)
             else {
                 return Ok(None);
             };
+            let table_expr = unwrap_count_infallible_cast(raw_table_expr, table_schema)?;
             if table_expr.data_type(table_schema)? != ret_dt {
                 return Ok(None);
             }
@@ -414,19 +422,39 @@ pub(super) fn try_lower_aggs_full(
             };
             let cols = collect_table_cols(&table_expr, table_schema);
             if is_partial {
-                if state_or_ret.len() != 2
-                    || state_or_ret[0].data_type() != &DataType::UInt64
-                    || state_or_ret[1].data_type() != &DataType::Float64
-                {
+                if state_or_ret.len() != 2 || state_or_ret[0].data_type() != &DataType::UInt64 {
+                    return Ok(None);
+                }
+                let sum_dt = state_or_ret[1].data_type();
+                let sum_type_ok = match &in_dt {
+                    DataType::Decimal32(_, s)
+                    | DataType::Decimal64(_, s)
+                    | DataType::Decimal128(_, s) => matches!(
+                        sum_dt,
+                        DataType::Decimal64(_, sum_s) | DataType::Decimal128(_, sum_s)
+                            if sum_s == s
+                    ),
+                    _ => sum_dt == &DataType::Float64,
+                };
+                if !sum_type_ok {
                     return Ok(None);
                 }
                 out.push(ScandalAggExpr::AvgPartial {
                     expr: vx_expr,
                     cols,
                     non_null,
+                    sum_data_type: sum_dt.clone(),
                 });
             } else {
                 if state_or_ret.len() != 1 || state_or_ret[0].data_type() != &DataType::Float64 {
+                    return Ok(None);
+                }
+                if matches!(
+                    in_dt,
+                    DataType::Decimal32(_, _)
+                        | DataType::Decimal64(_, _)
+                        | DataType::Decimal128(_, _)
+                ) {
                     return Ok(None);
                 }
                 out.push(ScandalAggExpr::AvgSingle {
@@ -448,16 +476,24 @@ pub(super) fn try_lower_aggs_full(
 }
 
 const fn is_supported_sum_types(in_type: &DataType, out_type: &DataType) -> bool {
-    matches!(
-        (in_type, out_type),
-        (
-            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64,
-            DataType::Int64,
-        ) | (
+    match (in_type, out_type) {
+        (DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64, DataType::Int64)
+        | (
             DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64,
             DataType::UInt64,
-        ) | (DataType::Float32 | DataType::Float64, DataType::Float64)
-    )
+        )
+        | (DataType::Float32 | DataType::Float64, DataType::Float64) => true,
+        (DataType::Decimal32(in_p, in_s), DataType::Decimal32(out_p, out_s)) => {
+            *in_s == *out_s && *out_p == if *in_p + 10 > 9 { 9 } else { *in_p + 10 }
+        }
+        (DataType::Decimal64(in_p, in_s), DataType::Decimal64(out_p, out_s)) => {
+            *in_s == *out_s && *out_p == if *in_p + 10 > 18 { 18 } else { *in_p + 10 }
+        }
+        (DataType::Decimal128(in_p, in_s), DataType::Decimal128(out_p, out_s)) => {
+            *in_s == *out_s && *out_p == if *in_p + 10 > 38 { 38 } else { *in_p + 10 }
+        }
+        _ => false,
+    }
 }
 
 const fn is_supported_avg_input(dt: &DataType) -> bool {
@@ -473,6 +509,9 @@ const fn is_supported_avg_input(dt: &DataType) -> bool {
             | DataType::UInt64
             | DataType::Float32
             | DataType::Float64
+            | DataType::Decimal32(_, _)
+            | DataType::Decimal64(_, _)
+            | DataType::Decimal128(_, _)
     )
 }
 
@@ -482,7 +521,19 @@ fn unwrap_avg_f64_cast(expr: PhysicalExprRef, schema: &Schema) -> DFResult<Physi
     {
         let inner = cast.expr();
         let inner_dt = inner.data_type(schema)?;
-        if is_supported_avg_input(&inner_dt) {
+        if matches!(
+            inner_dt,
+            DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+                | DataType::Float32
+                | DataType::Float64
+        ) {
             return Ok(Arc::clone(inner));
         }
     }
@@ -512,6 +563,44 @@ fn unwrap_sum_widening_cast(
         if matches_sum_widening {
             return Ok(Arc::clone(inner));
         }
+    }
+    Ok(expr)
+}
+
+fn unwrap_count_infallible_cast(
+    mut expr: PhysicalExprRef,
+    schema: &Schema,
+) -> DFResult<PhysicalExprRef> {
+    while let Some(cast) = (expr.as_ref() as &dyn Any).downcast_ref::<CastExpr>() {
+        let inner = cast.expr();
+        let inner_dt = inner.data_type(schema)?;
+        let target_dt = cast.cast_type();
+        let infallible = inner_dt == *target_dt
+            || matches!(
+                (&inner_dt, target_dt),
+                (
+                    DataType::Int8,
+                    DataType::Int16 | DataType::Int32 | DataType::Int64
+                ) | (DataType::Int16, DataType::Int32 | DataType::Int64)
+                    | (DataType::Int32, DataType::Int64)
+                    | (
+                        DataType::UInt8,
+                        DataType::UInt16 | DataType::UInt32 | DataType::UInt64
+                    )
+                    | (DataType::UInt16, DataType::UInt32 | DataType::UInt64)
+                    | (DataType::UInt32, DataType::UInt64)
+                    | (
+                        DataType::UInt8,
+                        DataType::Int16 | DataType::Int32 | DataType::Int64
+                    )
+                    | (DataType::UInt16, DataType::Int32 | DataType::Int64)
+                    | (DataType::UInt32, DataType::Int64)
+                    | (DataType::Float32, DataType::Float64)
+            );
+        if !infallible {
+            break;
+        }
+        expr = Arc::clone(inner);
     }
     Ok(expr)
 }
