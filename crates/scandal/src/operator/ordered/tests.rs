@@ -42,7 +42,6 @@ fn spans(
     let answers = ZoneAnswers {
         zone_row_counts: zones.iter().map(|z| z.rows).collect(),
         columns,
-        fine: false,
     };
     let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
     ZoneKeySpan::from_answers(&answers, order, &mut ctx).expect("well-formed answers")
@@ -156,7 +155,6 @@ fn a_float_zone_that_may_hold_nan_stretches_to_nan() {
             PrimitiveArray::from_option_iter([Some(0_u64), Some(0)]).into_array(),
             PrimitiveArray::from_option_iter([Some(0_u64), Some(2)]).into_array(),
         ],
-        fine: false,
     };
     let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
     for (order, nan_is_max) in [

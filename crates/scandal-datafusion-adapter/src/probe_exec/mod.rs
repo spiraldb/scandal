@@ -199,16 +199,11 @@ impl ScandalSortedProbeExec {
         output_schema: SchemaRef,
         output_partitions: usize,
     ) -> DFResult<Self> {
-        let mut sorted_unique = final_table_projection.clone();
-        sorted_unique.sort_unstable();
-        sorted_unique.dedup();
-        let mut perm_vec = Vec::with_capacity(final_table_projection.len());
-        for &idx in &final_table_projection {
-            let pos = sorted_unique.binary_search(&idx).unwrap_or(0);
-            perm_vec.push(pos);
-        }
-        let is_identity_perm = final_table_projection.len() == sorted_unique.len()
-            && perm_vec.iter().enumerate().all(|(i, &p)| i == p);
+        let proj = scandal_tokio::arrow_export::ArrowProjection::try_new(
+            probe_source.table_schema(),
+            &final_table_projection,
+        )
+        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
         let partitions = output_partitions.max(1);
         let cache = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&output_schema)),
@@ -229,8 +224,8 @@ impl ScandalSortedProbeExec {
                 match_mode,
                 null_aware,
                 final_table_projection,
-                col_perm: Arc::from(perm_vec),
-                is_identity_perm,
+                col_perm: proj.col_perm,
+                is_identity_perm: proj.is_identity_perm,
                 output_schema,
                 output_partitions: partitions,
                 counters,

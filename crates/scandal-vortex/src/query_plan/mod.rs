@@ -15,10 +15,12 @@ use rustc_hash::FxHashMap;
 use scandal::cache::PlanCacheIdentity;
 use scandal::format::SubtreeDemand;
 use scandal::io::{ObjectId, ObjectIdentity};
-pub use scandal::plan::WindowSelection;
+mod window;
+pub use window::{SelectionPolarity, WindowSelection};
+
 use scandal::plan::{
     FieldMaskExt, FieldOrdinal, IoContext, LazyNode, MetadataRequest, Plan, ReadPreview, RowSet,
-    SelectionPolarity, ZoneSelection, ZoneSource,
+    ZoneSelection, ZoneSource,
 };
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;

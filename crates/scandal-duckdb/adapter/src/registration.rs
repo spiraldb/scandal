@@ -110,17 +110,20 @@ pub struct TableScan {
     pub(crate) source: Source,
     pub(crate) replayable: bool,
     pub(crate) footer: Option<Arc<LastFooter>>,
+    pub(crate) remote_footer_reuse: bool,
     pub(crate) cleanup: Option<fn()>,
 }
 
 impl TableScan {
     fn new(arguments: usize, source: Source) -> Self {
+        let footer = matches!(source, Source::Files { .. }).then(|| Arc::new(LastFooter::default()));
         Self {
             arguments,
             session: crate::SESSION.clone(),
             source,
             replayable: false,
-            footer: None,
+            footer,
+            remote_footer_reuse: false,
             cleanup: None,
         }
     }
@@ -178,7 +181,11 @@ impl TableScan {
     /// this disabled.
     #[must_use]
     pub fn with_remote_footer_reuse(mut self) -> Self {
-        self.footer = self.extension().map(|_| Arc::new(LastFooter::default()));
+        if self.extension().is_some() {
+            self.remote_footer_reuse = true;
+            self.footer
+                .get_or_insert_with(|| Arc::new(LastFooter::default()));
+        }
         self
     }
 

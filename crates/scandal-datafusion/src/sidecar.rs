@@ -20,12 +20,11 @@ mod values;
 
 use values::{all_vortex_scalars_absent, populate_sbbf_from_arrow};
 
-/// Per-zone Split-Block Bloom Filter (`Sbbf`) secondary index for Vortex files, enabling
-/// [`super::RuntimeBloomFilterPushdown`] to prune
-/// dead Vortex zones on non-monotonic equality / `IN`-list / hash-join predicates where min-max
-/// zone maps span the entire key domain.
+/// Format-agnostic per-zone Split-Block Bloom Filter (`Sbbf`) secondary index, enabling
+/// [`super::RuntimeBloomFilterPushdown`] to prune dead zones on non-monotonic equality /
+/// `IN`-list / hash-join predicates where min-max zone maps span the entire key domain.
 #[derive(Debug)]
-pub struct VortexZoneBloomIndex {
+pub struct ZoneBloomIndex {
     // Keep the allocation identity alive without retaining the table.
     snapshot: Weak<Plan>,
     zone_rows: u64,
@@ -33,6 +32,9 @@ pub struct VortexZoneBloomIndex {
     fields: FxHashMap<FieldOrdinal, FieldRef>,
     simulated_io_cost: bool,
 }
+
+/// Backwards-compatible alias for [`ZoneBloomIndex`].
+pub type VortexZoneBloomIndex = ZoneBloomIndex;
 
 /// The filters of one range of the table's rows, its zones counted from the range's start.
 #[derive(Debug)]
@@ -48,7 +50,7 @@ fn compatible_key_type(left: &DataType, right: &DataType) -> bool {
         || (left.is_binary() && right.is_binary())
 }
 
-impl crate::MembershipIndex for VortexZoneBloomIndex {
+impl crate::MembershipIndex for ZoneBloomIndex {
     fn compatible_with(&self, root: &Arc<Plan>, schema: &Schema) -> bool {
         self.snapshot.ptr_eq(&Arc::downgrade(root))
             && self.fields.iter().all(|(col, expected)| {
@@ -72,8 +74,8 @@ impl crate::MembershipIndex for VortexZoneBloomIndex {
     }
 }
 
-impl VortexZoneBloomIndex {
-    /// Builds a [`VortexZoneBloomIndex`] across `file_batches`, consecutive ranges of the table's
+impl ZoneBloomIndex {
+    /// Builds a [`ZoneBloomIndex`] across `file_batches`, consecutive ranges of the table's
     /// rows in row order (each file of a directory, say, or each data file of an Iceberg table),
     /// for `indexed_cols` at `zone_rows` granularity (`8_192` rows in standard Vortex
     /// `ZonedLayout`), zones counted from each range's start, and target false-positive
@@ -282,14 +284,14 @@ impl ZoneSegment<'_> {
 /// The sidecar's table binding survives rebinding the query to physical file schemas.
 #[derive(Debug)]
 pub(crate) struct BoundSidecar {
-    index: Arc<VortexZoneBloomIndex>,
+    index: Arc<ZoneBloomIndex>,
     table: DType,
     counters: Arc<IndexProbeCounters>,
 }
 
 impl BoundSidecar {
     pub(crate) fn new(
-        index: Arc<VortexZoneBloomIndex>,
+        index: Arc<ZoneBloomIndex>,
         table: DType,
         counters: Arc<IndexProbeCounters>,
     ) -> Self {
@@ -316,7 +318,7 @@ impl RootIndex for BoundSidecar {
         if rows.is_empty() || !self.index.has_filters_over(rows.clone()) {
             return None;
         }
-        Some(Arc::new(VortexBloomEvidenceSource {
+        Some(Arc::new(ZoneBloomEvidenceSource {
             sidecar: self,
             rows,
         }))
@@ -324,12 +326,12 @@ impl RootIndex for BoundSidecar {
 }
 
 #[derive(Debug)]
-struct VortexBloomEvidenceSource {
+struct ZoneBloomEvidenceSource {
     sidecar: Arc<BoundSidecar>,
     rows: Range<u64>,
 }
 
-impl SecondaryIndex for VortexBloomEvidenceSource {
+impl SecondaryIndex for ZoneBloomEvidenceSource {
     fn index_cost(&self, predicate: &BoundExpression) -> Option<EvidenceCost> {
         let clauses = self.sidecar.clauses(predicate);
         let mut filter_bytes = None::<u64>;

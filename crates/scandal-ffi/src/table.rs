@@ -24,7 +24,8 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use crate::error::{
-    FfiResult, ScandalError, ScandalStatus, cstr_to_str, ffi_guard, ffi_void_guard,
+    FfiResult, ScandalError, ScandalStatus, cstr_to_str, ffi_guard, ffi_void_guard, require_out,
+    require_ref,
 };
 use crate::runtime::{SYNC_DRIVE_POLL_BATCH, ScandalRuntime};
 
@@ -169,21 +170,9 @@ where
     F: FnOnce(&ScandalRuntime, &str) -> FfiResult<ScandalTable>,
 {
     ffi_guard(out_err, || {
-        if runtime.is_null() {
-            return Err((
-                ScandalStatus::InvalidArg,
-                "runtime must not be null".to_owned(),
-            ));
-        }
-        if out_table.is_null() {
-            return Err((
-                ScandalStatus::InvalidArg,
-                "out_table must not be null".to_owned(),
-            ));
-        }
-        // SAFETY: `runtime` is non-null and valid.
-        let rt = unsafe { &*runtime };
-        // SAFETY: `path` is validated in `cstr_to_str`.
+        // SAFETY: Caller guarantees non-null pointers are valid handles.
+        let rt = unsafe { require_ref(runtime, "runtime")? };
+        let out_table = require_out(out_table, "out_table")?;
         let path_str = unsafe { cstr_to_str(path, "path")? };
         let table = open_fn(rt, path_str)?;
         // SAFETY: `out_table` was checked non-null.
@@ -225,20 +214,9 @@ pub extern "C" fn scandal_table_schema(
     out_err: *mut ScandalError,
 ) -> ScandalStatus {
     ffi_guard(out_err, || {
-        if table.is_null() {
-            return Err((
-                ScandalStatus::InvalidArg,
-                "table must not be null".to_owned(),
-            ));
-        }
-        if out_schema.is_null() {
-            return Err((
-                ScandalStatus::InvalidArg,
-                "out_schema must not be null".to_owned(),
-            ));
-        }
-        // SAFETY: `table` is non-null and valid.
-        let tbl = unsafe { &*table };
+        // SAFETY: Caller guarantees non-null pointers are valid handles.
+        let tbl = unsafe { require_ref(table, "table")? };
+        let out_schema = require_out(out_schema, "out_schema")?;
         let ffi_schema = FFI_ArrowSchema::try_from(tbl.schema.as_ref()).map_err(|e| {
             (
                 ScandalStatus::Internal,

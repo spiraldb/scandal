@@ -1,18 +1,13 @@
-//! Iceberg manifest entries as the data files of one [`scandal_iceberg::IcebergTable`], each
-//! answered from its manifest entry and planned through its data file's own format.
+//! Iceberg partition-entry builders for [`crate::ScandalTableProvider::try_from_iceberg_partitions`].
 
 use std::sync::Arc;
 
-use datafusion::common::{DataFusionError, Result as DFResult};
 use object_store::path::Path as ObjectPath;
 use rustc_hash::FxHashMap;
 use scandal::compile::ZoneStats;
 use scandal::format::FileFormat;
-use scandal::io::ObjectSpec;
-use scandal::plan::{FieldOrdinal, SchemaEvolution};
-use scandal_iceberg::metadata::NameMapping;
-use scandal_iceberg::{IcebergDataFile, IcebergDeletes, IcebergManifestEntry, PuffinDvLocation};
-use vortex_array::dtype::DType;
+use scandal::plan::FieldOrdinal;
+use scandal_iceberg::{OpenedIcebergFile, OpenedPuffinDv};
 
 use super::ScandalFormat;
 use crate::provider::ScandalObjectEntry;
@@ -71,15 +66,6 @@ impl IcebergPuffinLocation {
             object_size: None,
         }
     }
-
-    // Snapshot-referenced Puffin paths identify immutable objects. Reuse
-    // that binding even when the manifest omits the object length.
-    fn object(&self) -> ScandalObjectEntry {
-        match self.object_size {
-            Some(size) => ScandalObjectEntry::with_size(self.path.clone(), size),
-            None => ScandalObjectEntry::new(self.path.clone()),
-        }
-    }
 }
 
 /// One Iceberg v3 data file: its manifest record count and column bounds, and its Puffin deletion
@@ -125,64 +111,34 @@ impl<F> IcebergPartitionEntry<F> {
         self
     }
 
-    /// Replace the format descriptor while retaining all manifest evidence.
-    pub(crate) fn with_format<T>(self, format: T) -> IcebergPartitionEntry<T> {
-        IcebergPartitionEntry {
-            data_format: format,
-            data_file: self.data_file,
-            row_count: self.row_count,
-            puffin_dv: self.puffin_dv,
-            bounds: self.bounds,
-        }
-    }
-
-    /// The object of the file's deletion vector, if it has one.
-    pub(crate) fn deletes_object(&self) -> Option<ScandalObjectEntry> {
-        self.puffin_dv.as_ref().map(IcebergPuffinLocation::object)
-    }
-}
-
-pub(crate) struct ManifestFile {
-    pub format: Arc<dyn FileFormat>,
-    pub schema: Option<Arc<SchemaEvolution>>,
-    pub name_mapping: Option<Arc<NameMapping>>,
-    pub dv_cardinality: Option<u64>,
-}
-
-impl IcebergPartitionEntry<ManifestFile> {
-    /// The entry as a data file of a table of type `dtype`, described by its manifest entry
-    /// alone, never opened: its data at `data`.
-    pub(crate) fn into_data_file(
+    /// Converts this entry into a host-agnostic [`OpenedIcebergFile`] paired with
+    /// its object-store descriptor.
+    pub(crate) fn into_opened(
         self,
-        data: ObjectSpec,
-        sidecars: &mut impl Iterator<Item = ObjectSpec>,
-        dtype: &DType,
-    ) -> DFResult<IcebergDataFile> {
-        let mut manifest = IcebergManifestEntry::new(self.row_count);
-        for (column, stats) in self.bounds {
-            manifest = manifest.with_column_bounds(column, stats);
-        }
-        if let Some(dv) = self.puffin_dv {
-            let object = sidecars.next().ok_or_else(|| {
-                DataFusionError::Internal("missing Iceberg deletion vector descriptor".into())
-            })?;
-            manifest = manifest.with_deletes(IcebergDeletes::PuffinDv(PuffinDvLocation {
-                object,
-                offset: dv.offset,
-                length: dv.length,
-            }));
-        }
-        let binding = self.data_format;
-        let mut file = IcebergDataFile::new(data, manifest, dtype.clone(), binding.format);
-        if let Some(schema) = binding.schema {
-            file = file.with_schema_evolution(schema);
-        }
-        if let Some(mapping) = binding.name_mapping {
-            file = file.with_name_mapping(mapping);
-        }
-        if let Some(count) = binding.dv_cardinality {
-            file = file.with_dv_cardinality(count);
-        }
-        Ok(file)
+        format: Arc<dyn FileFormat>,
+    ) -> (ScandalObjectEntry, OpenedIcebergFile) {
+        let path = self.data_file.path().to_string();
+        let file_size = self.data_file.size().unwrap_or(0);
+        let deletion_vector = self.puffin_dv.map(|dv| OpenedPuffinDv {
+            path: dv.path.to_string(),
+            offset: dv.offset,
+            length: dv.length,
+            object_size: dv.object_size,
+            cardinality: None,
+        });
+        (
+            self.data_file,
+            OpenedIcebergFile {
+                path,
+                file_size,
+                immutable_token: None,
+                row_count: self.row_count,
+                format,
+                schema_evolution: None,
+                name_mapping: None,
+                bounds: self.bounds,
+                deletion_vector,
+            },
+        )
     }
 }

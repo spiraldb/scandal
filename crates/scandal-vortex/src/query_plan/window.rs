@@ -3,8 +3,7 @@
 use std::ops::Range;
 
 use roaring::RoaringTreemap;
-
-use super::{RowRestriction, RowSet};
+use scandal::plan::{RowRestriction, RowSet};
 
 /// Whether the supplied physical ordinals identify candidates or exclusions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,9 +55,10 @@ impl WindowSelection {
         window: &Range<u64>,
         polarity: SelectionPolarity,
     ) -> Self {
-        polarity
-            .restrict(RowSet::strictly_sorted_window(indices, window))
-            .normalize(window)
+        normalize(
+            polarity.restrict(RowSet::strictly_sorted_window(indices, window)),
+            window,
+        )
     }
 
     /// Clip a file-wide bitmap without materializing its complement.
@@ -68,35 +68,35 @@ impl WindowSelection {
         window: &Range<u64>,
         polarity: SelectionPolarity,
     ) -> Self {
-        polarity
-            .restrict(RowSet::roaring_window(rows, window))
-            .normalize(window)
+        normalize(
+            polarity.restrict(RowSet::roaring_window(rows, window)),
+            window,
+        )
     }
 }
 
-impl RowRestriction {
-    fn normalize(self, window: &Range<u64>) -> WindowSelection {
-        let len = window.end.saturating_sub(window.start);
-        let selected = match &self {
-            Self::Include(rows) => rows.len(),
-            Self::Exclude(rows) => len - rows.len(),
-        };
-        if selected == 0 {
-            WindowSelection::Empty
-        } else if selected == len {
-            WindowSelection::All
-        } else {
-            WindowSelection::Restricted(self)
-        }
+fn normalize(restriction: RowRestriction, window: &Range<u64>) -> WindowSelection {
+    let len = window.end.saturating_sub(window.start);
+    let selected = match &restriction {
+        RowRestriction::Include(rows) => rows.len(),
+        RowRestriction::Exclude(rows) => len - rows.len(),
+    };
+    if selected == 0 {
+        WindowSelection::Empty
+    } else if selected == len {
+        WindowSelection::All
+    } else {
+        WindowSelection::Restricted(restriction)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use roaring::RoaringTreemap;
+    use scandal::plan::{RowRestriction, RowSet};
     use vortex_error::VortexResult;
 
-    use super::{RowRestriction, RowSet, SelectionPolarity, WindowSelection};
+    use super::{SelectionPolarity, WindowSelection};
 
     #[test]
     fn local_selection_matches_physical_membership() -> VortexResult<()> {
@@ -158,10 +158,7 @@ mod tests {
             let WindowSelection::Restricted(RowRestriction::Exclude(local)) = actual else {
                 unreachable!("partial exclusion")
             };
-            assert!(matches!(
-                local.repr(),
-                crate::kernel::row_set::RowSetRepr::Indices(rows) if rows.len() == 3
-            ));
+            assert_eq!(local.len(), 3);
             assert!(local.contains(0) && local.contains(3) && local.contains(u64::MAX - 101));
         }
     }

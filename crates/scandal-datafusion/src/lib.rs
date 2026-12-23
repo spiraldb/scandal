@@ -63,14 +63,14 @@ pub use scandal_iceberg::metadata::SnapshotSelector;
 pub use share::{
     ReuseGroupedSums, ShareExistenceChecks, ShareFilteredAggregates, ShareGroupedAggregates,
 };
-pub use sidecar::VortexZoneBloomIndex;
+pub use sidecar::{VortexZoneBloomIndex, ZoneBloomIndex};
 pub use table_function::{ScandalTableFunction, register_scandal_table_functions};
 
 pub mod rules {
-    pub use crate::VortexZoneBloomIndex;
+    pub use crate::{VortexZoneBloomIndex, ZoneBloomIndex};
     pub use scandal_datafusion_adapter::rules::*;
     pub mod runtime_bloom {
-        pub use crate::VortexZoneBloomIndex;
+        pub use crate::{VortexZoneBloomIndex, ZoneBloomIndex};
         pub use scandal_datafusion_adapter::rules::runtime_bloom::*;
     }
 }

@@ -3,10 +3,9 @@
 
 use std::ops::Range;
 
-use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::{BoolArray, ChunkedArray, PrimitiveArray};
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::{DType, Nullability, PType};
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::Buffer;
 use vortex_error::{VortexResult, vortex_bail};
 
@@ -23,16 +22,12 @@ pub struct ZoneAnswers {
     /// result over its input). A zone is null where metadata cannot prove its result.
     /// Exact aggregate results and inclusive bounds occupy distinct [`MetadataRequest`] slots.
     pub columns: Vec<ArrayRef>,
-    /// The zones are finer than the format's default scan unit (Parquet pages rather than row
-    /// groups), so an ordered scan relying on them must ask for
-    /// [`OrderedScanRequirement::fine_zones`](super::OrderedScanRequirement::fine_zones).
-    pub fine: bool,
 }
 
 impl ZoneAnswers {
     /// Whether this table has the requested shape and partitions a known physical extent.
     /// Zone starts are implicit prefix sums, so consuming exactly the extent with positive
-    /// lengths establishes contiguous coverage. Check each source before concatenating.
+    /// lengths establishes contiguous coverage.
     #[must_use]
     pub fn covers(&self, requests: &[MetadataRequest], physical_rows: u64) -> bool {
         if self.columns.len() != requests.len() {
@@ -80,41 +75,6 @@ impl ZoneAnswers {
         })
     }
 
-    /// The answers of sources scanned one after another, as one table: their zones in order,
-    /// fine if every part is. `None` for no parts.
-    pub fn concat(parts: Vec<Self>) -> VortexResult<Option<Self>> {
-        let Some(first) = parts.first() else {
-            return Ok(None);
-        };
-        if let [_] = parts.as_slice() {
-            return Ok(parts.into_iter().next());
-        }
-        let width = first.columns.len();
-        if parts.iter().any(|part| part.columns.len() != width) {
-            vortex_bail!("zone answers to concatenate answer different requests");
-        }
-        let fine = parts.iter().all(|part| part.fine);
-        let zone_row_counts: Buffer<u64> = parts
-            .iter()
-            .flat_map(|part| part.zone_row_counts.iter().copied())
-            .collect();
-        let columns = (0..width)
-            .map(|request| {
-                let chunks: Vec<ArrayRef> = parts
-                    .iter()
-                    .map(|part| part.columns[request].clone())
-                    .collect();
-                let dtype = chunks[0].dtype().clone();
-                Ok(ChunkedArray::try_new(chunks, dtype)?.into_array())
-            })
-            .collect::<VortexResult<_>>()?;
-        Ok(Some(Self {
-            zone_row_counts,
-            columns,
-            fine,
-        }))
-    }
-
     /// The answers to count request `request` (such as `NullCount`), `None` per unproven zone.
     /// A column that is not a count (a request with no result over its input) proves nothing.
     pub fn counts(&self, request: usize, ctx: &mut ExecutionCtx) -> VortexResult<Vec<Option<u64>>> {
@@ -129,19 +89,6 @@ impl ZoneAnswers {
             .iter()
             .enumerate()
             .map(|(zone, &count)| mask.value(zone).then_some(count))
-            .collect())
-    }
-
-    /// The answers to boolean request `request` (such as `IsSorted`), `None` per unproven zone.
-    pub fn flags(&self, request: usize, ctx: &mut ExecutionCtx) -> VortexResult<Vec<Option<bool>>> {
-        let column = self.column(request)?;
-        if !matches!(column.dtype(), DType::Bool(_)) {
-            return Ok(vec![None; column.len()]);
-        }
-        let mask = column.validity()?.execute_mask(column.len(), ctx)?;
-        let bits = column.clone().execute::<BoolArray>(ctx)?.to_bit_buffer();
-        Ok((0..column.len())
-            .map(|zone| mask.value(zone).then(|| bits.value(zone)))
             .collect())
     }
 

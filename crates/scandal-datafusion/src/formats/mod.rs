@@ -26,8 +26,6 @@ mod iceberg;
 #[cfg(feature = "duckdb")]
 pub use duckdb::{DuckDbPartitionEntry, IntoDuckDbObjects};
 #[cfg(feature = "iceberg")]
-pub(crate) use iceberg::ManifestFile;
-#[cfg(feature = "iceberg")]
 pub use iceberg::{IcebergDataFormat, IcebergPartitionEntry, IcebergPuffinLocation};
 
 /// A file format this workspace implements, by name.

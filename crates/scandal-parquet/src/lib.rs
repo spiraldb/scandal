@@ -8,6 +8,7 @@
 mod bloom;
 mod builder;
 pub mod chunk;
+mod dictionary;
 pub mod format;
 pub mod metadata;
 mod page_index;
@@ -26,6 +27,7 @@ pub use chunk::{
     ParquetColumnChunk, ParquetDictCodesLeaf, ParquetDictValuesLeaf, ParquetRowGroupFieldSource,
     SharedRowGroupDictCache, is_all_dictionary_encoded,
 };
+pub use dictionary::{DictionaryLayout, DictionaryPolicy, dict_pushdown_cols};
 pub use format::{ParquetFile, ParquetFormat};
 pub use metadata::{
     ParquetLazyFileNode, ParquetMetadataLoader, ParquetRangeSlicer, ParquetSchemaMap,

@@ -21,9 +21,10 @@ use vortex_session::VortexSession;
 use vortex_uuid::initialize as init_uuid;
 
 mod groups;
+use crate::dictionary::DictionaryPolicy;
 use groups::RowGroups;
 use scandal::compile::CompiledConjunct;
-use scandal::format::{DictionaryPolicy, ExpandedFile, ExpansionRequest};
+use scandal::format::{ExpandedFile, ExpansionRequest};
 use scandal::io::{
     ByteRead, IoScheduler, ObjectId, ObjectIdentity, PhysicalRead, PhysicalReadResult,
 };
@@ -234,7 +235,7 @@ impl ParquetPlanBuilder {
 
     #[must_use]
     pub fn with_dictionary_columns(mut self, request: &ExpansionRequest) -> Self {
-        self.dictionary_policy = request.dictionary_policy();
+        self.dictionary_policy = DictionaryPolicy::from_request(request);
         self
     }
 

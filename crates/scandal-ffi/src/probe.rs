@@ -8,28 +8,24 @@ use std::sync::Arc;
 
 use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema, to_ffi};
 use arrow_array::{Array, RecordBatch, StructArray};
-use arrow_schema::SchemaRef;
 use arrow_select::concat::concat_batches;
-use scandal::ColumnSelection;
-use scandal::host::HostIoDriver;
-use scandal::operator::probe::{RandomProbe, RandomProbeProgress, RandomProbeWave};
+use scandal::host::SyncRandomProber;
+use scandal::operator::probe::RandomProbe;
+use scandal_tokio::arrow_export::ArrowBatchExport;
 use scandal_tokio::runtime::ObjectLease;
-use vortex_array::{ExecutionCtx, VortexSessionExecute};
-use vortex_arrow::ExecuteArrowExt;
+use vortex_arrow::ArrowExportOptions;
 
-use crate::error::{ScandalError, ScandalStatus, ffi_guard, ffi_void_guard};
+use crate::error::{
+    ScandalError, ScandalStatus, ffi_guard, ffi_void_guard, require_mut, require_out, require_ref,
+};
 use crate::runtime::{SYNC_DRIVE_POLL_BATCH, ScandalRuntime};
-use crate::scan::{parse_projection, permute_record_batch};
+use crate::scan::parse_projection;
 use crate::table::ScandalTable;
 
 /// Opaque random-probe handle for point lookups by global row ID.
 pub struct ScandalProbe {
-    probe: Option<RandomProbe>,
-    io_driver: Arc<dyn HostIoDriver>,
-    exec_ctx: ExecutionCtx,
-    schema: SchemaRef,
-    col_perm: Vec<usize>,
-    is_identity_perm: bool,
+    prober: SyncRandomProber,
+    exporter: ArrowBatchExport,
     _route: ObjectLease,
 }
 
@@ -47,32 +43,13 @@ pub extern "C" fn scandal_probe_open(
     out_err: *mut ScandalError,
 ) -> ScandalStatus {
     ffi_guard(out_err, || {
-        if runtime.is_null() {
-            return Err((
-                ScandalStatus::InvalidArg,
-                "runtime must not be null".to_owned(),
-            ));
-        }
-        if table.is_null() {
-            return Err((
-                ScandalStatus::InvalidArg,
-                "table must not be null".to_owned(),
-            ));
-        }
-        if out_probe.is_null() {
-            return Err((
-                ScandalStatus::InvalidArg,
-                "out_probe must not be null".to_owned(),
-            ));
-        }
-        // SAFETY: `runtime` and `table` are non-null and valid.
-        let rt = unsafe { &*runtime };
-        // SAFETY: `table` is non-null and valid.
-        let tbl = unsafe { &*table };
+        // SAFETY: Caller guarantees non-null pointers are valid handles/out-slots.
+        let rt = unsafe { require_ref(runtime, "runtime")? };
+        let tbl = unsafe { require_ref(table, "table")? };
+        let out_probe = require_out(out_probe, "out_probe")?;
         let route = tbl.bind(rt)?;
-        // SAFETY: `projected_cols` and `num_cols` are validated inside `parse_projection`.
         let parsed = unsafe { parse_projection(tbl.schema.as_ref(), projected_cols, num_cols)? };
-        let proj = parsed.column_selection.unwrap_or_else(ColumnSelection::all);
+        let proj = parsed.column_selection.clone();
 
         let probe = RandomProbe::open(
             tbl.probe_plan(proj.clone(), &rt.session)?,
@@ -85,13 +62,12 @@ pub extern "C" fn scandal_probe_open(
                 format!("invalid point probe: {e}"),
             )
         })?;
+        let prober = SyncRandomProber::try_new(probe, rt.io_driver(), &rt.session)
+            .map_err(|e| (ScandalStatus::Internal, e.to_string()))?
+            .with_poll_batch(SYNC_DRIVE_POLL_BATCH);
         let handle = ScandalProbe {
-            probe: Some(probe),
-            io_driver: rt.io_driver(),
-            exec_ctx: rt.session.create_execution_ctx(),
-            schema: parsed.projected_schema,
-            col_perm: parsed.col_perm,
-            is_identity_perm: parsed.is_identity_perm,
+            prober,
+            exporter: ArrowBatchExport::from_projection(&parsed, &rt.session),
             _route: route,
         };
         // SAFETY: `out_probe` was checked non-null.
@@ -112,135 +88,67 @@ pub extern "C" fn scandal_probe_row_ids(
     out_err: *mut ScandalError,
 ) -> ScandalStatus {
     ffi_guard(out_err, || {
-        if probe.is_null() {
-            return Err((
-                ScandalStatus::InvalidArg,
-                "probe must not be null".to_owned(),
-            ));
-        }
-        if out_array.is_null() {
-            return Err((
-                ScandalStatus::InvalidArg,
-                "out_array must not be null".to_owned(),
-            ));
-        }
-        if out_schema.is_null() {
-            return Err((
-                ScandalStatus::InvalidArg,
-                "out_schema must not be null".to_owned(),
-            ));
-        }
-        if len > 0 && row_ids.is_null() {
-            return Err((
-                ScandalStatus::InvalidArg,
-                "row_ids must not be null when len > 0".to_owned(),
-            ));
-        }
-        // SAFETY: `probe` is non-null and valid.
-        let p = unsafe { &mut *probe };
+        // SAFETY: Caller guarantees non-null pointers are valid handles/out-slots.
+        let p = unsafe { require_mut(probe, "probe")? };
+        let out_array = require_out(out_array, "out_array")?;
+        let out_schema = require_out(out_schema, "out_schema")?;
         let ids: &[u64] = if len == 0 {
             &[]
         } else {
+            if row_ids.is_null() {
+                return Err((
+                    ScandalStatus::InvalidArg,
+                    "row_ids must not be null when len > 0".to_owned(),
+                ));
+            }
             // SAFETY: `row_ids` was checked non-null for `len > 0`.
             unsafe { std::slice::from_raw_parts(row_ids, len) }
         };
 
-        let mut batches: Vec<RecordBatch> = Vec::new();
-        // An error or unwind during a wave must release pending reads even
-        // when the C caller retains the handle. Only NeedInput permits reuse.
-        let mut point = p.probe.take().ok_or_else(|| {
-            (
-                ScandalStatus::Internal,
-                "probe failed during a previous request".to_owned(),
-            )
-        })?;
-        if !ids.is_empty() {
-            let wave = RandomProbeWave::from_global_row_ids(ids.iter().copied());
-            point.push_input(wave).map_err(|e| {
-                (
-                    ScandalStatus::Internal,
-                    format!("failed to push probe wave: {e}"),
-                )
+        let raw_batches = p
+            .prober
+            .probe_global_row_ids(ids.iter().copied())
+            .map_err(|e| {
+                let is_io = std::iter::successors(std::error::Error::source(&e), |s| s.source())
+                    .any(|s| s.is::<std::io::Error>());
+                let status = if is_io {
+                    ScandalStatus::Io
+                } else {
+                    ScandalStatus::Internal
+                };
+                (status, format!("probe failed: {e}"))
             })?;
 
-            loop {
-                match point
-                    .step(&mut p.exec_ctx)
-                    .map_err(|e| (ScandalStatus::Internal, format!("probe step failed: {e}")))?
-                {
-                    RandomProbeProgress::Batch(pb) => {
-                        // Keep default `CompactBuffers(true)` on sparse point probes so small
-                        // 1..16-row string slices do not pin full 64K-row Vortex segments and
-                        // `SegmentBudget` charges across the C FFI boundary.
-                        let arrow_arr =
-                            pb.batch.execute_arrow(None, &mut p.exec_ctx).map_err(|e| {
-                                (
-                                    ScandalStatus::Internal,
-                                    format!("failed to convert probe batch to Arrow: {e}"),
-                                )
-                            })?;
-                        let struct_arr = arrow_arr
-                            .as_any()
-                            .downcast_ref::<StructArray>()
-                            .ok_or_else(|| {
-                                (
-                                    ScandalStatus::Internal,
-                                    "probe batch is not a StructArray".to_owned(),
-                                )
-                            })?;
-                        batches.push(RecordBatch::from(struct_arr));
-                    }
-                    RandomProbeProgress::Blocked(waiter) => {
-                        let completed = p
-                            .io_driver
-                            .drive_sync(point.scheduler(), SYNC_DRIVE_POLL_BATCH)
-                            .map_err(|e| (ScandalStatus::Io, e.to_string()))?;
-                        // A deferred decoder may have woken itself during the poll.
-                        if completed == 0 && !waiter.has_advanced() {
-                            return Err((
-                                ScandalStatus::Internal,
-                                "probe stalled with no pending I/O".to_owned(),
-                            ));
-                        }
-                    }
-                    // The synchronous caller owns the next turn immediately.
-                    RandomProbeProgress::Yield => continue,
-                    RandomProbeProgress::NeedInput => break,
-                    RandomProbeProgress::Done => {
-                        return Err((
+        // Keep default `CompactBuffers(true)` on sparse point probes so small slices
+        // do not pin full 64K-row Vortex segments across the C FFI boundary.
+        let export_opts = ArrowExportOptions::default();
+        let exec_ctx = p.prober.execution_ctx_mut();
+        let mut batches = Vec::with_capacity(raw_batches.len());
+        for pb in raw_batches {
+            batches.push(
+                p.exporter
+                    .export(pb.batch, &export_opts, exec_ctx)
+                    .map_err(|e| {
+                        (
                             ScandalStatus::Internal,
-                            "reusable probe ended unexpectedly".to_owned(),
-                        ));
-                    }
-                }
-            }
+                            format!("failed to convert probe batch to Arrow: {e}"),
+                        )
+                    })?,
+            );
         }
 
-        p.probe = Some(point);
+        let schema = p.exporter.schema();
         let combined = if batches.is_empty() {
-            RecordBatch::new_empty(Arc::clone(&p.schema))
+            RecordBatch::new_empty(Arc::clone(schema))
+        } else if batches.len() == 1 {
+            batches.remove(0)
         } else {
-            let merged = if batches.len() == 1 {
-                batches.remove(0)
-            } else {
-                let schema = batches[0].schema();
-                concat_batches(&schema, &batches).map_err(|e| {
-                    (
-                        ScandalStatus::Internal,
-                        format!("failed to concat probe batches: {e}"),
-                    )
-                })?
-            };
-            if p.is_identity_perm {
-                merged
-            } else {
-                permute_record_batch(&merged, &p.schema, &p.col_perm).map_err(|e| {
-                    (
-                        ScandalStatus::Internal,
-                        format!("failed to permute probe batch columns: {e}"),
-                    )
-                })?
-            }
+            concat_batches(schema, &batches).map_err(|e| {
+                (
+                    ScandalStatus::Internal,
+                    format!("failed to concat probe batches: {e}"),
+                )
+            })?
         };
 
         let struct_arr = StructArray::from(combined);
@@ -250,7 +158,6 @@ pub extern "C" fn scandal_probe_row_ids(
                 format!("failed to export probe batch via Arrow FFI: {e}"),
             )
         })?;
-
         // SAFETY: `out_array` and `out_schema` were checked non-null and are valid for writes.
         unsafe {
             std::ptr::write(out_array, ffi_arr);

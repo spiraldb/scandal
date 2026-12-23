@@ -11,7 +11,7 @@ probe = ["scandal/probe"]
 
 [dependencies]
 scandal = { workspace = true, features = ["vortex-io", "probe"] }
-scandal-tokio = { workspace = true }
+scandal-tokio = { workspace = true, features = ["arrow"] }
 datafusion = { workspace = true, features = ["sql", "string_expressions"] }
 datafusion-datasource.workspace = true
 datafusion-functions.workspace = true

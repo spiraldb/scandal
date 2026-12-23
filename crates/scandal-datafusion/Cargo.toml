@@ -8,11 +8,10 @@ license.workspace = true
 [features]
 default = []
 duckdb = ["dep:scandal-duckdb-format"]
-iceberg = ["dep:scandal-iceberg", "dep:url"]
+iceberg = ["dep:scandal-iceberg"]
 probe = ["scandal-datafusion-adapter/probe", "scandal/probe", "scandal-vortex/probe", "scandal-parquet/probe"]
 
 [dependencies]
-url = { version = "2", optional = true }
 scandal-datafusion-adapter = { path = "../scandal-datafusion-adapter" }
 scandal = { workspace = true, features = ["vortex-io", "probe"] }
 scandal-tokio = { workspace = true }

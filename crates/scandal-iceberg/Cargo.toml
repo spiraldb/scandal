@@ -6,12 +6,14 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-lowering = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-cast", "dep:vortex-arrow", "dep:vortex-session"]
+lowering = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-cast", "dep:bytes", "dep:url", "dep:vortex-arrow", "dep:vortex-session"]
 
 [dependencies]
 arrow-array = { workspace = true, optional = true }
 arrow-schema = { workspace = true, optional = true }
 arrow-cast = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+url = { version = "2", optional = true }
 vortex-arrow = { workspace = true, optional = true }
 vortex-session = { workspace = true, optional = true }
 apache-avro = { version = "0.22", features = ["snappy", "zstandard"] }

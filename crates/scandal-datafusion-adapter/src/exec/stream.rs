@@ -4,14 +4,15 @@ use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
 use arrow_array::{
-    Array as _, ArrayRef as ArrowArrayRef, RecordBatch, RecordBatchOptions,
-    StructArray as ArrowStructArray, new_null_array,
+    Array as _, ArrayRef as ArrowArrayRef, RecordBatch, StructArray as ArrowStructArray,
+    new_null_array,
 };
 use arrow_schema::{DataType, Field as ArrowField, SchemaRef};
 use datafusion::common::{DataFusionError, Result as DFResult};
 use datafusion::physical_expr::{ConstExpr, EquivalenceProperties, LexOrdering, Partitioning};
 use datafusion::physical_plan::PlanProperties;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType, SchedulingType};
+use scandal_tokio::arrow_export::empty_projection_batch;
 
 pub(crate) fn reconcile_batch(
     batch: RecordBatch,
@@ -21,12 +22,8 @@ pub(crate) fn reconcile_batch(
 ) -> DFResult<RecordBatch> {
     let target_fields = projected_schema.fields();
     if target_fields.is_empty() {
-        return RecordBatch::try_new_with_options(
-            Arc::clone(projected_schema),
-            Vec::new(),
-            &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
-        )
-        .map_err(DataFusionError::from);
+        return empty_projection_batch(projected_schema, batch.num_rows())
+            .map_err(DataFusionError::from);
     }
 
     let source = batch.schema();

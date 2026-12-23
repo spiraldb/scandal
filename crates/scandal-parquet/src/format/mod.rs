@@ -9,12 +9,12 @@ mod tests;
 
 use std::sync::Arc;
 
+pub use crate::dictionary::dict_pushdown_cols;
 use arrow_schema::{DataType, Schema, SchemaRef};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
-pub use scandal::format::dict_pushdown_cols;
 use scandal::format::{ExpansionRequest, FileFormat, FooterLayout};
 use scandal::io::ObjectSpec;
 use scandal::plan::{
@@ -121,6 +121,14 @@ impl FileFormat for ParquetFormat {
 
     fn footer_layout(&self) -> Option<FooterLayout> {
         Some(crate::metadata::ParquetMetadataLoader::FOOTER_LAYOUT)
+    }
+
+    fn supports_primary_object_footer_reuse(&self) -> bool {
+        true
+    }
+
+    fn on_worker_idle(&self) {
+        crate::pages::trim_thread_local_page_caches();
     }
 
     fn open<'a>(

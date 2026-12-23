@@ -7,17 +7,19 @@ use std::ffi::c_char;
 use std::sync::Arc;
 
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
-use arrow_array::{RecordBatch, RecordBatchReader, StructArray};
-use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
+use arrow_array::{RecordBatch, RecordBatchReader};
+use arrow_schema::{ArrowError, Schema, SchemaRef};
+use scandal::Plan;
 use scandal::host::SyncArrayScanner;
-use scandal::operator::scan::ScanOrder;
-use scandal::operator::scan::ScanRequest;
-use scandal::{ColumnSelection, FieldOrdinal, Plan};
+use scandal::operator::scan::{ScanOrder, ScanRequest};
+use scandal_tokio::arrow_export::{ArrowBatchExport, ArrowProjection};
 use scandal_tokio::runtime::ObjectLease;
 use vortex_array::ExecutionCtx;
-use vortex_arrow::{ArrowExportOptions, CompactBuffers, ExecuteArrowExt};
+use vortex_arrow::{ArrowExportOptions, CompactBuffers};
 
-use crate::error::{FfiResult, ScandalError, ScandalStatus, cstr_to_str, ffi_guard};
+use crate::error::{
+    FfiResult, ScandalError, ScandalStatus, cstr_to_str, ffi_guard, require_out, require_ref,
+};
 use crate::runtime::ScandalRuntime;
 use crate::split::ScandalSplits;
 use crate::table::ScandalTable;
@@ -95,9 +97,7 @@ pub extern "C" fn scandal_scan_options_default() -> ScandalScanOptions {
 
 struct ScandalStreamReader {
     scanner: SyncArrayScanner,
-    schema: SchemaRef,
-    col_perm: Vec<usize>,
-    is_identity_perm: bool,
+    exporter: ArrowBatchExport,
     _route: ObjectLease,
     exec_ctx: ExecutionCtx,
     export_opts: ArrowExportOptions,
@@ -108,27 +108,11 @@ impl Iterator for ScandalStreamReader {
 
     fn next(&mut self) -> Option<Self::Item> {
         match self.scanner.next_array() {
-            Ok(Some(arr)) => {
-                let arrow_arr = match arr.execute_arrow_with_options(
-                    None,
-                    &self.export_opts,
-                    &mut self.exec_ctx,
-                ) {
-                    Ok(a) => a,
-                    Err(e) => return Some(Err(ArrowError::ExternalError(Box::new(e)))),
-                };
-                let Some(sa) = arrow_arr.as_any().downcast_ref::<StructArray>() else {
-                    return Some(Err(ArrowError::ExternalError(Box::new(
-                        std::io::Error::other("expected StructArray from vortex_arrow"),
-                    ))));
-                };
-                let batch = RecordBatch::from(sa);
-                if self.is_identity_perm {
-                    Some(Ok(batch))
-                } else {
-                    Some(permute_record_batch(&batch, &self.schema, &self.col_perm))
-                }
-            }
+            Ok(Some(arr)) => Some(
+                self.exporter
+                    .export(arr, &self.export_opts, &mut self.exec_ctx)
+                    .map_err(|e| ArrowError::ExternalError(Box::new(e))),
+            ),
             Ok(None) => None,
             Err(e) => Some(Err(ArrowError::ExternalError(Box::new(e)))),
         }
@@ -137,31 +121,8 @@ impl Iterator for ScandalStreamReader {
 
 impl RecordBatchReader for ScandalStreamReader {
     fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
+        Arc::clone(self.exporter.schema())
     }
-}
-
-pub(crate) fn permute_record_batch(
-    batch: &RecordBatch,
-    target_schema: &SchemaRef,
-    col_perm: &[usize],
-) -> Result<RecordBatch, ArrowError> {
-    let cols = col_perm
-        .iter()
-        .map(|&idx| {
-            batch.columns().get(idx).cloned().ok_or_else(|| {
-                ArrowError::InvalidArgumentError(format!("column index {idx} out of bounds"))
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    RecordBatch::try_new(Arc::clone(target_schema), cols)
-}
-
-pub(crate) struct ParsedProjection {
-    pub(crate) column_selection: Option<ColumnSelection>,
-    pub(crate) projected_schema: SchemaRef,
-    pub(crate) col_perm: Vec<usize>,
-    pub(crate) is_identity_perm: bool,
 }
 
 #[allow(unsafe_code)]
@@ -169,15 +130,9 @@ pub(crate) unsafe fn parse_projection(
     table_schema: &Schema,
     projected_cols: *const *const c_char,
     num_cols: usize,
-) -> FfiResult<ParsedProjection> {
+) -> FfiResult<ArrowProjection> {
     if num_cols == 0 {
-        let full = Arc::new(table_schema.clone());
-        return Ok(ParsedProjection {
-            column_selection: None,
-            projected_schema: full,
-            col_perm: Vec::new(),
-            is_identity_perm: true,
-        });
+        return Ok(ArrowProjection::full(table_schema));
     }
     if projected_cols.is_null() {
         return Err((
@@ -187,52 +142,26 @@ pub(crate) unsafe fn parse_projection(
     }
     // SAFETY: Caller guarantees `projected_cols` points to `num_cols` C-string pointers.
     let col_ptrs = unsafe { std::slice::from_raw_parts(projected_cols, num_cols) };
-    let mut fields: Vec<Field> = Vec::with_capacity(num_cols);
-    let mut field_ordinals: Vec<FieldOrdinal> = Vec::with_capacity(num_cols);
+    let mut indices: Vec<usize> = Vec::with_capacity(num_cols);
     for (idx, &ptr) in col_ptrs.iter().enumerate() {
         // SAFETY: Each pointer is validated in `cstr_to_str`.
         let name = unsafe { cstr_to_str(ptr, &format!("projected_cols[{idx}]"))? };
-        let (col_idx, field) = table_schema.column_with_name(name).ok_or_else(|| {
+        let (col_idx, _) = table_schema.column_with_name(name).ok_or_else(|| {
             (
                 ScandalStatus::Format,
                 format!("column '{name}' not found in table schema"),
             )
         })?;
-        let fid = FieldOrdinal(col_idx);
-        if field_ordinals.contains(&fid) {
+        if indices.contains(&col_idx) {
             return Err((
                 ScandalStatus::InvalidArg,
                 format!("duplicate projected column '{name}'"),
             ));
         }
-        field_ordinals.push(fid);
-        fields.push(field.clone());
+        indices.push(col_idx);
     }
-    let mut sorted_ids = field_ordinals.clone();
-    sorted_ids.sort_unstable();
-    let col_perm: Vec<usize> = field_ordinals
-        .iter()
-        .map(|fid| {
-            sorted_ids.binary_search(fid).map_err(|_| {
-                (
-                    ScandalStatus::Internal,
-                    format!("projected field ordinal {fid:?} missing after sort"),
-                )
-            })
-        })
-        .collect::<FfiResult<Vec<_>>>()?;
-    let is_identity_perm = col_perm.iter().enumerate().all(|(i, &p)| i == p);
-    let mask = ColumnSelection::from_indices(sorted_ids);
-    let projected_schema = Arc::new(Schema::new_with_metadata(
-        fields,
-        table_schema.metadata().clone(),
-    ));
-    Ok(ParsedProjection {
-        column_selection: Some(mask),
-        projected_schema,
-        col_perm,
-        is_identity_perm,
-    })
+    ArrowProjection::try_new(table_schema, &indices)
+        .map_err(|e| (ScandalStatus::Internal, e.to_string()))
 }
 
 fn default_full_scan_workers() -> usize {
@@ -252,12 +181,7 @@ fn open_scan_stream(
     default_workers: usize,
     out_stream: *mut FFI_ArrowArrayStream,
 ) -> FfiResult<()> {
-    if out_stream.is_null() {
-        return Err((
-            ScandalStatus::InvalidArg,
-            "out_stream must not be null".to_owned(),
-        ));
-    }
+    let out_stream = require_out(out_stream, "out_stream")?;
     let route = tbl.bind(rt)?;
     // SAFETY: `projected_cols` and `num_cols` are validated inside `parse_projection`.
     let parsed = unsafe { parse_projection(tbl.schema.as_ref(), projected_cols, num_cols)? };
@@ -270,17 +194,13 @@ fn open_scan_stream(
     }
     .max(1);
 
-    let request = ScanRequest::project_columns(
-        plan.dtype(),
-        None,
-        parsed.column_selection.unwrap_or_else(ColumnSelection::all),
-    )
-    .map_err(|e| {
-        (
-            ScandalStatus::Internal,
-            format!("failed to compile scan request: {e}"),
-        )
-    })?;
+    let request = ScanRequest::project_columns(plan.dtype(), None, parsed.column_selection.clone())
+        .map_err(|e| {
+            (
+                ScandalStatus::Internal,
+                format!("failed to compile scan request: {e}"),
+            )
+        })?;
     let mut builder = rt
         .inner
         .scan_builder(plan, request, scan_order.into())
@@ -298,9 +218,7 @@ fn open_scan_stream(
         .map_err(|e| (ScandalStatus::Internal, e.to_string()))?;
     let reader = ScandalStreamReader {
         scanner,
-        schema: parsed.projected_schema,
-        col_perm: parsed.col_perm,
-        is_identity_perm: parsed.is_identity_perm,
+        exporter: ArrowBatchExport::from_projection(&parsed, &rt.session),
         _route: route,
         exec_ctx,
         export_opts,
@@ -357,30 +275,10 @@ pub extern "C" fn scandal_scan_open_with_options(
     out_err: *mut ScandalError,
 ) -> ScandalStatus {
     ffi_guard(out_err, || {
-        if runtime.is_null() {
-            return Err((
-                ScandalStatus::InvalidArg,
-                "runtime must not be null".to_owned(),
-            ));
-        }
-        if table.is_null() {
-            return Err((
-                ScandalStatus::InvalidArg,
-                "table must not be null".to_owned(),
-            ));
-        }
-        if options.is_null() {
-            return Err((
-                ScandalStatus::InvalidArg,
-                "options must not be null".to_owned(),
-            ));
-        }
-        // SAFETY: `runtime`, `table`, and `options` are non-null and valid.
-        let rt = unsafe { &*runtime };
-        // SAFETY: `table` is non-null and valid.
-        let tbl = unsafe { &*table };
-        // SAFETY: `options` is non-null and valid.
-        let opts = unsafe { *options };
+        // SAFETY: Caller guarantees non-null pointers are valid handles.
+        let rt = unsafe { require_ref(runtime, "runtime")? };
+        let tbl = unsafe { require_ref(table, "table")? };
+        let opts = *unsafe { require_ref(options, "options")? };
         open_scan_stream(
             rt,
             tbl,
@@ -441,38 +339,11 @@ pub extern "C" fn scandal_scan_open_split_with_options(
     out_err: *mut ScandalError,
 ) -> ScandalStatus {
     ffi_guard(out_err, || {
-        if runtime.is_null() {
-            return Err((
-                ScandalStatus::InvalidArg,
-                "runtime must not be null".to_owned(),
-            ));
-        }
-        if table.is_null() {
-            return Err((
-                ScandalStatus::InvalidArg,
-                "table must not be null".to_owned(),
-            ));
-        }
-        if splits.is_null() {
-            return Err((
-                ScandalStatus::InvalidArg,
-                "splits must not be null".to_owned(),
-            ));
-        }
-        if options.is_null() {
-            return Err((
-                ScandalStatus::InvalidArg,
-                "options must not be null".to_owned(),
-            ));
-        }
-        // SAFETY: `runtime`, `table`, `splits`, and `options` are non-null and valid.
-        let rt = unsafe { &*runtime };
-        // SAFETY: `table` is non-null and valid.
-        let tbl = unsafe { &*table };
-        // SAFETY: `splits` is non-null and valid.
-        let sp = unsafe { &*splits };
-        // SAFETY: `options` is non-null and valid.
-        let opts = unsafe { *options };
+        // SAFETY: Caller guarantees non-null pointers are valid handles.
+        let rt = unsafe { require_ref(runtime, "runtime")? };
+        let tbl = unsafe { require_ref(table, "table")? };
+        let sp = unsafe { require_ref(splits, "splits")? };
+        let opts = *unsafe { require_ref(options, "options")? };
         if !Arc::ptr_eq(&sp.root, &tbl.plan) {
             return Err((
                 ScandalStatus::InvalidArg,

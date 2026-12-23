@@ -210,7 +210,7 @@ impl ScanOutput {
 
     pub(crate) fn rows(rows: Arc<RowExport>, task: &TaskContext) -> Self {
         Self {
-            schema: Arc::clone(&rows.schema),
+            schema: Arc::clone(rows.schema()),
             target: ExportTarget::Rows(rows),
             batch_size: task.session_config().batch_size(),
             coalesce_small_batches: true,
