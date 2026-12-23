@@ -10,6 +10,7 @@ pub(crate) mod admission;
 pub(crate) mod cardinality;
 pub mod coalesce;
 pub mod cursor;
+pub(crate) mod decode;
 pub mod dict_filter;
 pub(crate) mod float_extremum;
 pub mod gallop;

@@ -6575,6 +6575,7 @@ version = "0.1.0"
 dependencies = [
  "arrow 58.4.2",
  "arrow 60.2.0",
+ "async-trait",
  "bytes",
  "futures",
  "lance-core",

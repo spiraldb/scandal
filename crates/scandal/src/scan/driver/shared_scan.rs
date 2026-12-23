@@ -231,7 +231,13 @@ impl SharedScan {
         delivery: ResultDelivery,
         execution_config: ExecutionConfig,
     ) -> Self {
-        let scope = scheduler.scope().with_cancellation_group();
+        let scope = scheduler
+            .scope()
+            .with_decode_limits(
+                execution_config.options.expected_workers,
+                execution_config.options.max_decoded_lookahead_bytes,
+            )
+            .with_cancellation_group();
         let io_scope = Arc::new(match execution_config.object_binding {
             Some(binding) => scope.with_object_binding(binding),
             None => scope,

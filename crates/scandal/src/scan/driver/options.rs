@@ -50,6 +50,8 @@ pub struct ScanOptions {
     /// releases provisional capacity at publication. Defaults to unlimited.
     pub max_expansion_permits_per_scan: usize,
     /// Optional cap on effective pending + queued decoded bytes for lookahead admission.
+    /// Ordered decoders also apply this limit across the scan to the estimated
+    /// output of extra tasks, independently of worker queue accounting.
     /// Demand and Pioneer progress are never blocked by this cap.
     pub max_decoded_lookahead_bytes: Option<usize>,
 }

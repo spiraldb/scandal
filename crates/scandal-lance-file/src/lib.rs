@@ -7,11 +7,12 @@
 //! runs and may fetch shared dictionaries and repetition levels.
 
 mod bridge;
+mod cache;
 mod io;
 mod metadata;
 
 use futures::{StreamExt, future::BoxFuture};
-use lance_core::{cache::LanceCache, datatypes::Schema};
+use lance_core::datatypes::Schema;
 use lance_encoding::decoder::{
     ColumnInfo, DecoderConfig, DecoderPlugins, FilterExpression, RequestedRows,
     SchedulerDecoderConfig, schedule_and_decode,
@@ -28,7 +29,11 @@ use scandal::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, OnceLock},
+    num::NonZeroU32,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use vortex_array::{ArrayRef, Canonical, IntoArray, dtype::DType, scalar::Scalar};
 use vortex_error::{VortexError, VortexResult, vortex_ensure, vortex_err};
@@ -97,10 +102,9 @@ impl LanceFormat {
     }
 }
 
-/// Default per-file `LanceCache` capacity (128 MiB, matching Lance's native file reader)
-/// so page-initialization buffers (repetition indices, miniblock metadata, dictionaries)
-/// are reused across splits and warm scans instead of triggering extra round-trips.
-const DEFAULT_LANCE_CACHE_BYTES: usize = 128 * 1024 * 1024;
+// Lance numbers projected columns locally from zero. Give every opened
+// schema mapping its own namespace, including reopens of the same path.
+static NEXT_OPEN: AtomicU64 = AtomicU64::new(0);
 
 /// Physical facts and the logical field-to-column mapping, without host IDs.
 #[derive(Debug, Clone)]
@@ -154,7 +158,9 @@ impl LanceFile {
                 "Invalid Lance mapping for field {id}"
             );
         }
-        let root_cache = LanceCache::with_capacity(DEFAULT_LANCE_CACHE_BYTES);
+        let open = NEXT_OPEN
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| vortex_err!("Lance cache namespace exhausted"))?;
         let mut fields = Vec::with_capacity(schema.fields.len());
         for (ordinal, field) in schema.fields.iter().enumerate() {
             let single = Schema {
@@ -174,16 +180,13 @@ impl LanceFile {
                 .field_by_index(ordinal)
                 .ok_or_else(|| vortex_err!("Missing Lance field {ordinal}"))?;
             let bridge = Arc::new(bridge::ColumnBridge::try_new(&projection.schema)?);
-            // Each column is decoded with local `column_indices = 0..infos.len()`, so prefix
-            // its view of the shared `LanceCache` to prevent cross-column key collisions.
-            let cache = Arc::new(root_cache.with_key_prefix(&format!("f{ordinal}/")));
             fields.push(Arc::new(Field {
                 schema: projection.schema,
                 indices: projection.column_indices,
                 dtype,
                 bridge,
                 metadata: OnceLock::new(),
-                cache,
+                cache_prefix: format!("{open}/{ordinal}"),
             }));
         }
         Ok(Arc::new(Self {
@@ -283,7 +286,7 @@ struct Field {
     dtype: DType,
     bridge: Arc<bridge::ColumnBridge>,
     metadata: OnceLock<Vec<Arc<ColumnInfo>>>,
-    cache: Arc<LanceCache>,
+    cache_prefix: String,
 }
 
 #[derive(Debug)]
@@ -330,15 +333,17 @@ impl AsyncLeafNode for Column {
                     infos
                 }
             };
+            let plan = io.plan_decodes(rows.len(), &field.dtype, NonZeroU32::MAX);
+            let cache = cache::Pages::column(io.scheduler(), &field.cache_prefix);
             let config = SchedulerDecoderConfig {
                 io: Arc::new(io::Reads::new(
                     io.child_scope(),
                     self.object,
                     self.directory.data_end,
                 )),
-                cache: Arc::clone(&field.cache),
+                cache,
                 decoder_plugins: Arc::new(DecoderPlugins {}),
-                batch_size: io.decode_batch_rows(rows.len()),
+                batch_size: plan.batch_rows(),
                 batch_size_bytes: None,
                 decoder_config: DecoderConfig {
                     inline_scheduling: None,
@@ -363,7 +368,7 @@ impl AsyncLeafNode for Column {
             )
             .await
             .map_err(external)?;
-            let mut pipelined = io.ordered_decodes(stream.map(|task| task.task));
+            let mut pipelined = plan.ordered(stream.map(|task| task.task));
             let mut batches = Vec::new();
             while let Some(batch) = pipelined.next().await {
                 batches.push(batch.map_err(external)?);

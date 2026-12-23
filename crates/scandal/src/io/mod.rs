@@ -14,6 +14,7 @@ pub mod session;
 pub mod types;
 
 pub use batcher::ReadBatcher;
+pub use context::DecodePlan;
 pub use metadata_cache::MetadataCache;
 pub use object::{ObjectId, ObjectIdentity, ObjectRevision, ObjectSpec, ObjectValidators};
 pub use read_batch::{BatchSlotId, FormatBatch, ReadBatch, ReadBatchBuilder, ReadBatchStep};

@@ -1,12 +1,14 @@
+mod decode;
 mod opening;
 use crate::format::ExpansionRequest;
 use crate::io::read_batch::TaskInputs;
 use crate::io::{
     FormatBatch, IoScheduler, IoScope, IoSession, ObjectId, ObjectSpec, ReadBatch, ReadTarget,
 };
-use crate::kernel::morsel::{DEFAULT_CHUNK_ROWS, DEFAULT_WORKERS};
+use crate::kernel::morsel::DEFAULT_WORKERS;
 use crate::plan::ReadBuffers;
-use futures::{Stream, StreamExt, TryStreamExt, stream};
+pub use decode::DecodePlan;
+use futures::{StreamExt, TryStreamExt, stream};
 pub use opening::{BlockLookahead, OpeningBlocks};
 use std::sync::Arc;
 use vortex_buffer::ByteBuffer;
@@ -165,22 +167,6 @@ impl<'a> IoContext<'a> {
             .concurrency
             .min(workers)
             .clamp(1, DEFAULT_WORKERS)
-    }
-
-    /// Target rows per task for a column decoded in ordered batches.
-    #[must_use]
-    pub fn decode_batch_rows(&self, rows: u64) -> u32 {
-        u32::try_from(rows.min(DEFAULT_CHUNK_ROWS)).unwrap_or(u32::MAX)
-    }
-
-    /// Pipeline decode tasks within a column while preserving output order.
-    /// The scheduler separately limits the physical reads these tasks request.
-    pub fn ordered_decodes<S>(&self, tasks: S) -> stream::Buffered<S>
-    where
-        S: Stream,
-        S::Item: Future,
-    {
-        tasks.buffered(DEFAULT_WORKERS)
     }
 
     /// Poll independent operations in isolated child scopes. Construct each

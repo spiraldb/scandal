@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 arrow.workspace = true
 arrow58.workspace = true
+async-trait.workspace = true
 bytes.workspace = true
 futures.workspace = true
 lance-core.workspace = true

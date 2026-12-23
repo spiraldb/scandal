@@ -17,6 +17,7 @@ use lance_encoding::EncodingsIo;
 use lance_file::{version::ConcreteFileVersion, versions, writer::FileWriterOptions};
 use lance_io::object_store::ObjectStore;
 use scandal::{
+    budget::SegmentBudget,
     compile::EvidenceEvaluator,
     host::{HostIoDriver, MemoryObjectDriver},
     io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec},
@@ -30,11 +31,18 @@ use vortex_array::{ExecutionCtx, field_path};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
-use crate::{LanceFormat, external, io::Reads};
+use crate::{LanceFormat, cache::Pages, external, io::Reads};
 
 const ROWS: i64 = 32768;
 
 async fn write(version: ConcreteFileVersion) -> lance_core::Result<Bytes> {
+    write_fixture(version, false).await
+}
+
+async fn write_fixture(
+    version: ConcreteFileVersion,
+    with_sibling: bool,
+) -> lance_core::Result<Bytes> {
     let store = ObjectStore::memory();
     let path = "fixture.lance".into();
     let keys = Int64Array::from_iter((0..ROWS).map(|i| (i % 3 != 0).then_some(i)));
@@ -43,11 +51,16 @@ async fn write(version: ConcreteFileVersion) -> lance_core::Result<Bytes> {
         ("position", Arc::new(Int64Array::from_iter_values(0..ROWS))),
     ])?);
     let payload = StringArray::from_iter_values((0..ROWS).map(|i| format!("{i:0100}")));
-    let batch = RecordBatch::try_from_iter(vec![
+    let mut columns = vec![
         ("key", Arc::new(keys) as arrow58::array::ArrayRef),
         ("nested", Arc::new(nested)),
         ("payload", Arc::new(payload)),
-    ])?;
+    ];
+    if with_sibling {
+        let sibling = StringArray::from_iter_values((0..ROWS).map(|i| format!("sibling-{i:040}")));
+        columns.push(("sibling", Arc::new(sibling)));
+    }
+    let batch = RecordBatch::try_from_iter(columns)?;
     let schema = Schema::try_from(batch.schema().as_ref())?;
     let mut writer = versions::create_writer(
         version,
@@ -425,43 +438,90 @@ async fn unequal_column_lengths_fail_only_when_short_field_is_requested() -> Vor
 
 #[tokio::test]
 async fn shared_lance_cache_reduces_reads_on_warm_split() -> VortexResult<()> {
-    // Reading two sub-windows of the same Lance page (e.g. across
-    // splits or warm scans) caches page-initialization buffers (repetition indices / miniblock
-    // metadata) on `LanceFile`, cutting read ops on the second split.
-    let bytes = write(ConcreteFileVersion::V2_2).await.map_err(external)?;
+    let bytes = write_fixture(ConcreteFileVersion::V2_2, true)
+        .await
+        .map_err(external)?;
     let len = bytes.len() as u64;
-    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let capacity = 4 * 1024 * 1024;
+    let budget = SegmentBudget::new(capacity * 8);
+    let scheduler = Arc::new(
+        IoScheduler::new(IoLimits::unlimited(), Some(budget.clone()))
+            .with_decoder_cache_bytes(capacity),
+    );
     let driver = MemoryObjectDriver::for_scheduler(&scheduler);
     let spec = ObjectSpec::nvme("cached.lance", Some(len));
     let scope = scheduler.scope();
     let mut session = scope.session();
     let mut io = IoContext::new(&scope, &mut session);
-    driver.insert(io.bind_object(&spec)?, bytes);
+    driver.insert(io.bind_object(&spec)?, bytes.clone());
     let file = drive(&scheduler, &driver, LanceFormat.open_file(&spec, &mut io)).await?;
     let col = file.column(2, &io)?;
 
-    let before_first = driver.total_gets();
-    let first = drive(
+    // Load column metadata first so only decoder state differs between reads.
+    drive(
         &scheduler,
         &driver,
         col.execute(&RowSet::from_range(0..2048), &[FieldMask::All], &mut io),
     )
     .await?;
-    assert_eq!(first.len(), 2048);
-    let first_gets = driver.total_gets() - before_first;
-
-    let before_second = driver.total_gets();
-    let second = drive(
+    let root = Pages::root(&scheduler).ok_or_else(|| vortex_err!("missing decoder cache"))?;
+    let cache = &root.0;
+    assert_eq!(cache.capacity_bytes(), Some(capacity));
+    let cold = cache.stats().await;
+    assert!(cold.size_bytes > 0);
+    assert!(budget.resident_bytes() >= cold.size_bytes);
+    let rows = RowSet::from_range(2048..4096);
+    let before = driver.total_gets();
+    let warm = drive(
         &scheduler,
         &driver,
-        col.execute(&RowSet::from_range(2048..4096), &[FieldMask::All], &mut io),
+        col.execute(&rows, &[FieldMask::All], &mut io),
     )
     .await?;
-    assert_eq!(second.len(), 2048);
-    let second_gets = driver.total_gets() - before_second;
-    assert!(
-        second_gets < first_gets,
-        "shared LanceCache should reduce reads on subsequent splits of a page (first={first_gets}, second={second_gets})"
-    );
+    assert_eq!(warm.len(), 2048);
+    let warm_gets = driver.total_gets() - before;
+    let stats = cache.stats().await;
+    assert!(stats.hits > cold.hits);
+
+    // Reopening the same path must not hit entries for a prior schema mapping.
+    let reopened = drive(&scheduler, &driver, LanceFormat.open_file(&spec, &mut io)).await?;
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    for (index, expected) in [
+        (2, format!("{:0100}", 2048)),
+        (3, format!("sibling-{:040}", 2048)),
+    ] {
+        let col = reopened.column(index, &io)?;
+        let values = drive(
+            &scheduler,
+            &driver,
+            col.execute(&rows, &[FieldMask::All], &mut io),
+        )
+        .await?;
+        let first = values.execute_scalar(0, &mut ctx)?;
+        assert_eq!(
+            first.as_utf8().value().map(|v| v.as_str()),
+            Some(expected.as_str())
+        );
+        assert_eq!(cache.stats().await.hits, stats.hits);
+    }
+    assert!(cache.stats().await.misses > stats.misses);
+
+    // Rebind the original metadata to a scheduler that disallows retention.
+    let disabled = Arc::new(IoScheduler::default().with_decoder_cache_bytes(0));
+    let driver = MemoryObjectDriver::for_scheduler(&disabled);
+    let scope = disabled.scope();
+    let mut session = scope.session();
+    let mut io = IoContext::new(&scope, &mut session);
+    driver.insert(io.bind_object(&spec)?, bytes);
+    let col = file.column(2, &io)?;
+    let uncached = drive(
+        &disabled,
+        &driver,
+        col.execute(&rows, &[FieldMask::All], &mut io),
+    )
+    .await?;
+    assert_eq!(uncached.len(), warm.len());
+    assert!(driver.total_gets() > warm_gets);
+    assert_eq!(cache.stats().await.hits, stats.hits);
     Ok(())
 }

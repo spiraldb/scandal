@@ -1,7 +1,11 @@
 //! RAII `IoScope` tracking touched objects for automatic `Announce`/`Held` interest cleanup (`PR #12594`, `R20`).
 
+#[cfg(all(loom, feature = "loom"))]
+pub(super) use loom::sync::atomic::AtomicUsize as DecodeCredit;
 use std::fmt;
 use std::sync::Arc;
+#[cfg(not(all(loom, feature = "loom")))]
+pub(super) use std::sync::atomic::AtomicUsize as DecodeCredit;
 
 use hashbrown::HashMap;
 use parking_lot::Mutex;
@@ -157,6 +161,8 @@ pub struct IoScope {
     pub(super) reuse_reads: bool,
     scheduler: Arc<IoScheduler>,
     binding: Option<Arc<dyn ObjectBinding>>,
+    pub(super) expected_workers: usize,
+    pub(super) decode_credit: Option<Arc<DecodeCredit>>,
     pub(crate) format_dispatch: crate::plan::FormatDispatch,
     pub(crate) task_inputs: Option<Arc<TaskInputs>>,
     touched: Interests,
@@ -185,6 +191,8 @@ impl IoScope {
             id,
             scheduler,
             binding: None,
+            expected_workers: crate::kernel::morsel::DEFAULT_WORKERS,
+            decode_credit: None,
             task_inputs: None,
             format_dispatch: Default::default(),
             fetch_policy: FetchPolicy::Normal,
@@ -215,6 +223,12 @@ impl IoScope {
     #[must_use]
     pub fn with_object_binding(mut self, binding: Arc<dyn ObjectBinding>) -> Self {
         self.binding = Some(binding);
+        self
+    }
+
+    pub(crate) fn with_decode_limits(mut self, workers: usize, lookahead: Option<usize>) -> Self {
+        self.expected_workers = workers.max(1);
+        self.decode_credit = lookahead.map(|bytes| Arc::new(DecodeCredit::new(bytes)));
         self
     }
 
@@ -255,6 +269,8 @@ impl IoScope {
     pub fn child(&self) -> Self {
         let mut child = self.scheduler.scope();
         child.binding.clone_from(&self.binding);
+        child.expected_workers = self.expected_workers;
+        child.decode_credit.clone_from(&self.decode_credit);
         child.fetch_policy = self.fetch_policy;
         child.reuse_reads = self.reuse_reads;
         child.format_dispatch.clone_from(&self.format_dispatch);

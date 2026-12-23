@@ -62,6 +62,7 @@ mod aggregate_order;
 mod boundaries;
 mod cancellation;
 mod coalescing;
+mod decode;
 mod deferred;
 mod dictionary_cache;
 mod dictionary_projection;

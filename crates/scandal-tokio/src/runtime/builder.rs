@@ -35,6 +35,7 @@ pub struct ScanRuntimeBuilder {
     budget: Budget,
     accountant: Option<Arc<dyn HostMemoryAccountant>>,
     io_limits: IoLimits,
+    decoder_cache_bytes: Option<usize>,
     block_cache_cfg: Option<BlockCacheConfig>,
     kv_cache: Option<Arc<ScanKvCache>>,
     tokio_handle: Option<TokioHandle>,
@@ -52,6 +53,7 @@ impl fmt::Debug for ScanRuntimeBuilder {
             .field("budget", &self.budget)
             .field("has_accountant", &self.accountant.is_some())
             .field("io_limits", &self.io_limits)
+            .field("decoder_cache_bytes", &self.decoder_cache_bytes)
             .field("block_cache_cfg", &self.block_cache_cfg)
             .field("has_kv_cache", &self.kv_cache.is_some())
             .finish()
@@ -67,6 +69,7 @@ impl ScanRuntimeBuilder {
             budget: Budget::Bytes(DEFAULT_RUNTIME_BUDGET_BYTES),
             accountant: None,
             io_limits: IoLimits::default(),
+            decoder_cache_bytes: None,
             block_cache_cfg: None,
             kv_cache: None,
             tokio_handle: None,
@@ -99,6 +102,16 @@ impl ScanRuntimeBuilder {
     #[must_use]
     pub const fn with_io_limits(mut self, limits: IoLimits) -> Self {
         self.io_limits = limits;
+        self
+    }
+
+    /// Overrides the scheduler's default decoder cache capacity per backend,
+    /// shared across all files. Zero disables retention. A finite segment
+    /// budget may further limit capacity, including disabling retention.
+    /// A host memory accountant always disables decoder cache retention.
+    #[must_use]
+    pub const fn with_decoder_cache_bytes(mut self, bytes: usize) -> Self {
+        self.decoder_cache_bytes = Some(bytes);
         self
     }
 
@@ -220,7 +233,11 @@ impl ScanRuntimeBuilder {
         });
 
         let budget_arc = Arc::new(budget.clone());
-        let scheduler = Arc::new(IoScheduler::new(self.io_limits, Some(budget)));
+        let mut scheduler = IoScheduler::new(self.io_limits, Some(budget));
+        if let Some(bytes) = self.decoder_cache_bytes {
+            scheduler = scheduler.with_decoder_cache_bytes(bytes);
+        }
+        let scheduler = Arc::new(scheduler);
         let kv_block_size = block_cache_pair
             .as_ref()
             .map_or(DEFAULT_RUNTIME_BLOCK_CACHE_BLOCK_BYTES, |(_, b)| *b);
