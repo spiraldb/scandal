@@ -1,6 +1,7 @@
 //! Schedule a stream of independently pollable decoder tasks in output order.
 
 use std::num::NonZeroU32;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
@@ -12,7 +13,8 @@ use vortex_array::dtype::DType;
 use super::IoContext;
 use crate::io::IoScheduler;
 use crate::io::scope::DecodeCredit;
-use crate::kernel::decode::DecodeWindow;
+use crate::kernel::RowSet;
+use crate::kernel::decode::{DecodeRanges, DecodeWindow};
 
 /// A decoder's batch size and the resources used to pipeline its tasks.
 #[derive(Debug)]
@@ -102,6 +104,48 @@ impl DecodePlan {
         self.window.rows
     }
 
+    fn width(&self) -> usize {
+        let slots = self
+            .scheduler
+            .limits()
+            .concurrency
+            .saturating_sub(self.scheduler.in_flight_reads());
+        self.window
+            .width(slots, self.scheduler.prefetch_headroom_bytes())
+    }
+
+    /// Bound the input of decoders that schedule reads before yielding tasks.
+    /// Each item contains the original row ranges, selected row count and a
+    /// plan for those rows. Finish one window before requesting the next so
+    /// its size reflects current read capacity and optional decode credit.
+    ///
+    /// Planning reserves nothing. Each window can make progress with one
+    /// mandatory batch. Its ordered stream acquires shared credit for extras.
+    pub fn windows(
+        &self,
+        rows: &RowSet,
+    ) -> impl Iterator<Item = (Vec<Range<u64>>, u64, DecodePlan)> {
+        let mut ranges = DecodeRanges::new(rows);
+        std::iter::from_fn(move || {
+            let mut width = self.width();
+            if let Some(credit) = &self.credit.remaining {
+                let optional = credit.load(Ordering::Relaxed) / self.window.bytes;
+                width = width.min(optional.saturating_add(1));
+            }
+            let limit = u64::from(self.batch_rows()).saturating_mul(width as u64);
+            let (runs, count) = ranges.take(limit)?;
+            let plan = Self {
+                scheduler: Arc::clone(&self.scheduler),
+                window: self.window,
+                credit: Lookahead {
+                    remaining: self.credit.remaining.clone(),
+                    held: 0,
+                },
+            };
+            Some((runs, count, plan))
+        })
+    }
+
     /// Yield results in input order. Completed results waiting behind a
     /// slower task still occupy slots. Every stream may pull one mandatory
     /// task. Extra tasks share the scan's decoded lookahead allowance, estimated
@@ -127,14 +171,7 @@ impl DecodePlan {
         let mut source = tasks.fuse();
         let mut active = FuturesOrdered::new();
         stream::poll_fn(move |cx| {
-            let slots = self
-                .scheduler
-                .limits()
-                .concurrency
-                .saturating_sub(self.scheduler.in_flight_reads());
-            let width = self
-                .window
-                .width(slots, self.scheduler.prefetch_headroom_bytes());
+            let width = self.width();
             while active.len() < width {
                 let optional = !active.is_empty();
                 if optional && !self.credit.take(self.window.bytes) {

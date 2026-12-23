@@ -1,8 +1,11 @@
 //! Batch geometry and live admission for ordered decoders.
 
+use std::ops::Range;
+
+use super::RowSet;
 use super::morsel::{DEFAULT_CHUNK_ROWS, DEFAULT_WORKERS};
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct DecodeWindow {
     pub(crate) rows: u32,
     pub(crate) bytes: usize,
@@ -50,6 +53,49 @@ impl DecodeWindow {
     }
 }
 
+/// Split in selected-row order. Each run is visited once plus one visit
+/// per window boundary inside it, regardless of the size of the gaps.
+pub(crate) struct DecodeRanges<'a> {
+    input: Option<&'a RowSet>,
+    runs: std::vec::IntoIter<Range<u64>>,
+}
+
+impl<'a> DecodeRanges<'a> {
+    pub(crate) fn new(rows: &'a RowSet) -> Self {
+        Self {
+            input: Some(rows),
+            runs: Default::default(),
+        }
+    }
+
+    pub(crate) fn take(&mut self, limit: u64) -> Option<(Vec<Range<u64>>, u64)> {
+        debug_assert!(limit > 0);
+        if let Some(rows) = self.input.take() {
+            let len = rows.len();
+            if len <= limit {
+                // Hand the decoder the original allocation for a single window.
+                return (len != 0).then(|| (rows.to_runs_vec(), len));
+            }
+            self.runs = rows.to_runs_vec().into_iter();
+        }
+        let mut ranges = Vec::new();
+        let mut count = 0;
+        while count < limit {
+            let Some(run) = self.runs.as_mut_slice().first_mut() else {
+                break;
+            };
+            let n = (run.end - run.start).min(limit - count);
+            ranges.push(run.start..run.start + n);
+            count += n;
+            run.start += n;
+            if run.is_empty() {
+                self.runs.next();
+            }
+        }
+        (count != 0).then_some((ranges, count))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,5 +126,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn windows_match_selected_rank_chunks_across_gaps_and_exclusive_max() {
+        let end = u64::MAX;
+        let selected = RowSet::from_ranges([3..7, 10..12, 15..16, end - 7..end]);
+        let points: Vec<_> = selected.to_runs_vec().into_iter().flatten().collect();
+        for width in 1..=points.len() + 1 {
+            let mut cursor = DecodeRanges::new(&selected);
+            for chunk in points.chunks(width) {
+                let (runs, count) = cursor.take(width as u64).unwrap();
+                assert_eq!(count, chunk.len() as u64);
+                assert_eq!(runs.into_iter().flatten().collect::<Vec<_>>(), chunk);
+            }
+            assert!(cursor.take(width as u64).is_none());
+        }
+        assert!(DecodeRanges::new(&RowSet::empty()).take(1).is_none());
     }
 }

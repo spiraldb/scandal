@@ -5,6 +5,7 @@ use hashbrown::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
+use futures::lock::Mutex;
 use lance_core::datatypes::{Field, Schema};
 use lance_file::version::ConcreteFileVersion;
 use lance_table::format::{DataFile, Fragment};
@@ -16,7 +17,6 @@ use scandal::plan::{
     RowSet,
 };
 use scandal_lance_file::{LanceFile, LanceFormat};
-use tokio::sync::OnceCell;
 use vortex_array::ArrayRef;
 use vortex_array::dtype::{DType, FieldMask};
 use vortex_array::scalar::Scalar;
@@ -206,7 +206,7 @@ impl LazyNode for FragmentNode {
                         .fields
                         .files
                         .iter()
-                        .map(|_| Arc::new(OnceCell::new()))
+                        .map(|_| Arc::new(Mutex::new(())))
                         .collect(),
                     object_ids,
                 }),
@@ -229,7 +229,7 @@ struct FragmentFields {
 #[derive(Debug)]
 struct BoundFields {
     layout: Arc<FragmentFields>,
-    openings: Vec<Arc<OnceCell<Arc<LanceFile>>>>,
+    openings: Vec<Arc<Mutex<()>>>,
     object_ids: Vec<ObjectId>,
 }
 
@@ -269,7 +269,7 @@ impl FieldSource for BoundFields {
 }
 
 impl File {
-    async fn open(&self, io: &mut IoContext<'_>) -> VortexResult<Arc<LanceFile>> {
+    async fn open(&self, io: &mut IoContext<'_>) -> VortexResult<&Arc<LanceFile>> {
         let schema = Schema {
             fields: self
                 .ordinals
@@ -296,7 +296,7 @@ impl File {
             file.row_domain() == RowDomain::Exact(self.rows),
             "Lance file and fragment extents disagree"
         );
-        Ok(Arc::clone(self.opened.get_or_init(|| file)))
+        Ok(self.opened.get_or_init(|| file))
     }
 }
 
@@ -304,7 +304,7 @@ impl File {
 // rows from this column. Share only immutable metadata across scan scopes.
 #[derive(Debug)]
 struct Column {
-    opening: Arc<OnceCell<Arc<LanceFile>>>,
+    opening: Arc<Mutex<()>>,
     file: Arc<File>,
     local: usize,
     dtype: DType,
@@ -314,7 +314,14 @@ impl Column {
     async fn bind(&self, io: &mut IoContext<'_>) -> VortexResult<Arc<dyn AsyncLeafNode>> {
         let file = match self.file.opened.get() {
             Some(file) => file,
-            None => self.opening.get_or_try_init(|| self.file.open(io)).await?,
+            None => {
+                // A failed or cancelled opener releases the gate without publishing.
+                let _guard = self.opening.lock().await;
+                match self.file.opened.get() {
+                    Some(file) => file,
+                    None => self.file.open(io).await?,
+                }
+            }
         };
         file.column(self.local, io)
     }

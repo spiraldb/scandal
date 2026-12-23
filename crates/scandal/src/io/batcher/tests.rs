@@ -49,6 +49,28 @@ impl Wake for WakeFlag {
     }
 }
 
+#[test]
+fn dropping_an_abandoned_wave_never_wakes_the_driver() -> VortexResult<()> {
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
+    let driver = MemoryObjectDriver::for_scheduler(&scheduler);
+    let object = scheduler.register(ObjectSpec::nvme("abandoned", Some(8)));
+    driver.insert(object, Bytes::from_static(b"01234567"));
+    let reads = ReadBatcher::new(scheduler.scope());
+    let staged =
+        [0, 4].map(|offset| reads.stage(vec![ReadTarget::new(object, ByteRead::range(offset, 4))]));
+    let flag = Arc::new(WakeFlag::default());
+    let _registration = scheduler
+        .driver_waiter()
+        .register_scoped(Waker::from(Arc::clone(&flag)));
+    // A later page failed during scheduling, before any future was polled.
+    drop(staged);
+    drop(reads);
+    assert!(!flag.0.load(Ordering::Acquire));
+    assert_eq!(driver.drive_sync(&scheduler, 64)?, 0);
+    assert_eq!(driver.total_gets(), 0);
+    Ok(())
+}
+
 #[tokio::test]
 async fn cancelling_leader_wakes_pending_sibling_to_retry() -> VortexResult<()> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));

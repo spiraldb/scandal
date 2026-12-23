@@ -201,9 +201,9 @@ For a direct physical root call `Scan::open(plan, request, order)?`. Start worke
 
 ### Read Lance files
 
-Register `scandal_lance_file::LanceFormat` wherever a host accepts a [`FileFormat`](crates/scandal/src/format/mod.rs). For a single self-described file, drive `LanceFormat.open_file(&object, &mut io)` and pass the returned node to `Plan::Lazy`. The host supplies the object identity, services reads and polls the scan in a Tokio runtime. Scandal requests individual fields and row ranges. Lance decodes the pages and uses Tokio for batch decoding.
+Register `scandal_lance_file::LanceFormat` wherever a host accepts a [`FileFormat`](crates/scandal/src/format/mod.rs). For a single self-described file, drive `LanceFormat.open_file(&object, &mut io)` and pass the returned node to `Plan::Lazy`. The host supplies the object identity, services reads and executes compute work. Scandal admits selected row windows and drives Lance's page decoders. The reader runs without a Tokio runtime.
 
-The reader targets rectangular files in versions 2.0, 2.1 and 2.2. Projection selects whole top-level fields, including their nested children. It uses Lance 14.0.3 because Lance 15 pins a Pcodec version incompatible with Vortex. The [Arrow C Data Interface](crates/scandal-lance-file/src/bridge.rs) carries buffers from Lance’s Arrow 58 to the workspace’s Arrow 60. Install `protoc` (the `protobuf-compiler` package on Ubuntu) to build the Lance crates or test the entire workspace.
+The reader targets rectangular files in versions 2.0 through 2.3. Projection selects whole top-level fields, including their nested children. Some v2.0 encodings and v2.3 indexed sparse dictionaries require runtime tasks inside Lance. Affected projections return an error. See [supported paths and upstream changes](docs/LANCE.md). It uses Lance 14.0.3 because Lance 15 pins a Pcodec version incompatible with Vortex. The [Arrow C Data Interface](crates/scandal-lance-file/src/bridge.rs) carries buffers from Lance’s Arrow 58 to the workspace’s Arrow 60. Install `protoc` (the `protobuf-compiler` package on Ubuntu) to build the Lance crates or test the entire workspace.
 
 ### Read a Lance table
 

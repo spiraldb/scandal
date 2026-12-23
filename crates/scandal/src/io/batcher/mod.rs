@@ -99,6 +99,11 @@ impl Drop for ReadBatcher {
         let Some(wave) = session.active.take() else {
             return;
         };
+        // Only staged futures can still own this detached wave. If all were
+        // cancelled before the producer dropped, there is no demand to flush.
+        if Arc::strong_count(&wave) == 1 {
+            return;
+        }
         let mut state = wave.state.lock();
         let (batch, io) = self.shared.prepare(&mut session, &state);
         state.phase = Phase::Submitted(batch);

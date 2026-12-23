@@ -178,3 +178,51 @@ fn decoder_respects_the_tighter_byte_limit_and_progresses_below_one_row() {
         assert_eq!(rows.len(), 256 / expected as usize);
     }
 }
+
+#[test]
+fn windows_follow_live_pressure_and_only_charge_admitted_tasks() {
+    let budget = SegmentBudget::new(4096);
+    let scheduler = Arc::new(IoScheduler::new(
+        IoLimits::unlimited(),
+        Some(budget.clone()),
+    ));
+    let scope = scheduler.scope().with_decode_limits(4, Some(1024));
+    let mut session = scope.session();
+    let io = IoContext::new(&scope, &mut session);
+    let rows = RowSet::from_range(10..585);
+    let dtype = DType::Primitive(PType::U64, Nullability::NonNullable);
+    let plan = io.plan_decodes(rows.len(), &dtype, NonZeroU32::new(64).unwrap());
+    let mut windows = plan.windows(&rows);
+    let (_, first, child) = windows.next().unwrap();
+    assert_eq!(first, 192);
+    // A second consumer can still use the full allowance before the child polls.
+    assert_eq!(plan.windows(&rows).next().unwrap().1, 192);
+    let mut active = child.ordered(stream::repeat_with(future::pending::<()>));
+    assert!(active.next().now_or_never().is_none());
+    assert_eq!(windows.next().unwrap().1, 64);
+    drop(active);
+    assert_eq!(windows.next().unwrap().1, 192);
+    let pressure = budget.try_force_acquire(4096).unwrap();
+    assert_eq!(windows.next().unwrap().1, 64);
+    drop(pressure);
+    let (tail, count, _) = windows.next().unwrap();
+    assert_eq!(tail.as_slice(), std::slice::from_ref(&(522..585)));
+    assert_eq!(count, 63);
+    assert!(windows.next().is_none());
+}
+
+#[test]
+fn window_width_respects_read_slots_workers_and_saturating_credit() {
+    let rows = RowSet::from_range(0..u64::MAX);
+    for (slots, workers, expected) in [(2, 1, 2), (16, 6, 3), (16, 32, 1)] {
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::new(0, slots), None));
+        let scope = scheduler
+            .scope()
+            .with_decode_limits(workers, Some(usize::MAX));
+        let mut session = scope.session();
+        let io = IoContext::new(&scope, &mut session);
+        let dtype = DType::Primitive(PType::U8, Nullability::NonNullable);
+        let plan = io.plan_decodes(rows.len(), &dtype, NonZeroU32::MIN);
+        assert_eq!(plan.windows(&rows).next().unwrap().1, expected);
+    }
+}

@@ -1,29 +1,24 @@
+mod fixtures;
+
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
 
-use arrow58::{
-    array::{
-        BinaryArray, BooleanArray, Date32Array, Date64Array, Decimal128Array, FixedSizeListArray,
-        Float32Array, Float64Array, Int8Array, Int32Array, Int64Array, LargeStringArray, ListArray,
-        StringArray, StructArray, TimestampMicrosecondArray, UInt64Array,
-    },
-    buffer::OffsetBuffer,
-    datatypes::{DataType, Field},
-    record_batch::RecordBatch,
-};
 use bytes::Bytes;
-use lance_core::datatypes::Schema;
+use fixtures::{ROWS, write, write_fixture};
+use futures::FutureExt;
 use lance_encoding::EncodingsIo;
-use lance_file::{version::ConcreteFileVersion, versions, writer::FileWriterOptions};
-use lance_io::object_store::ObjectStore;
+use lance_file::version::ConcreteFileVersion;
 use scandal::{
     budget::SegmentBudget,
     compile::EvidenceEvaluator,
     host::{HostIoDriver, MemoryObjectDriver},
     io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec},
-    operator::scan::ScanRequest,
+    operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress},
     plan::{
-        AggRequest, ColumnSelection, FieldMask, IoContext, LazyNode, Plan, RowSet, gt, lit, root,
+        AggRequest, ColumnSelection, Emit, FieldMask, IoContext, LazyNode, Plan, RowSet, gt, lit,
+        root,
     },
     split::WindowedPlan,
 };
@@ -33,92 +28,114 @@ use vortex_session::VortexSession;
 
 use crate::{LanceFormat, cache::Pages, external, io::Reads};
 
-const ROWS: i64 = 32768;
-
-async fn write(version: ConcreteFileVersion) -> lance_core::Result<Bytes> {
-    write_fixture(version, false).await
+fn immediate<T>(future: impl Future<Output = T>) -> VortexResult<T> {
+    future
+        .now_or_never()
+        .ok_or_else(|| vortex_err!("Expected immediate in-memory completion"))
 }
 
-async fn write_fixture(
-    version: ConcreteFileVersion,
-    with_sibling: bool,
-) -> lance_core::Result<Bytes> {
-    let store = ObjectStore::memory();
-    let path = "fixture.lance".into();
-    let keys = Int64Array::from_iter((0..ROWS).map(|i| (i % 3 != 0).then_some(i)));
-    let nested = StructArray::from(RecordBatch::try_from_iter(vec![
-        ("key", Arc::new(keys.clone()) as arrow58::array::ArrayRef),
-        ("position", Arc::new(Int64Array::from_iter_values(0..ROWS))),
-    ])?);
-    let payload = StringArray::from_iter_values((0..ROWS).map(|i| format!("{i:0100}")));
-    let mut columns = vec![
-        ("key", Arc::new(keys) as arrow58::array::ArrayRef),
-        ("nested", Arc::new(nested)),
-        ("payload", Arc::new(payload)),
-    ];
-    if with_sibling {
-        let sibling = StringArray::from_iter_values((0..ROWS).map(|i| format!("sibling-{i:040}")));
-        columns.push(("sibling", Arc::new(sibling)));
+#[derive(Default)]
+struct Signal(AtomicBool);
+
+impl Wake for Signal {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Relaxed);
     }
-    let batch = RecordBatch::try_from_iter(columns)?;
-    let schema = Schema::try_from(batch.schema().as_ref())?;
-    let mut writer = versions::create_writer(
-        version,
-        store.create(&path).await?,
-        schema,
-        FileWriterOptions {
-            data_cache_bytes: Some(8192),
-            ..Default::default()
-        },
-    )?;
-    for i in 0..8 {
-        writer.write_batch(&batch.slice(i * 4096, 4096)).await?;
-    }
-    writer.finish().await?;
-    store.read_one_all(&path).await
 }
 
-async fn drive<T>(
+fn drive<T>(
     scheduler: &IoScheduler,
     driver: &MemoryObjectDriver,
     future: impl Future<Output = VortexResult<T>>,
 ) -> VortexResult<T> {
+    assert!(tokio::runtime::Handle::try_current().is_err());
     let mut future = std::pin::pin!(future);
+    let signal = Arc::new(Signal::default());
+    let waker = Waker::from(Arc::clone(&signal));
+    let mut cx = Context::from_waker(&waker);
     loop {
-        if let std::task::Poll::Ready(result) = futures::poll!(&mut future) {
+        signal.0.store(false, Ordering::Relaxed);
+        if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
             return result;
         }
-        if scheduler
-            .drive_reads(64, |read| driver.execute_read(read))
-            .await
-            == 0
-        {
-            tokio::task::yield_now().await;
-        }
+        let reads = immediate(scheduler.drive_reads(64, |read| driver.execute_read(read)))?;
+        assert!(
+            reads > 0 || signal.0.load(Ordering::Relaxed),
+            "Lance stalled without a read or wake"
+        );
     }
 }
 
-#[tokio::test]
-async fn selected_rows_match_nullable_input_across_versions() -> VortexResult<()> {
+// Exercise the host compute queue as well as the standalone leaf's inline path.
+fn scan_keys(
+    window: Arc<Plan>,
+    scheduler: &Arc<IoScheduler>,
+    driver: &MemoryObjectDriver,
+) -> VortexResult<()> {
+    let request = ScanRequest::new(None, Emit::project_all(window.dtype()));
+    let scan = Scan::builder_with_scheduler(
+        window,
+        request,
+        Arc::clone(scheduler),
+        ScanOrder::RowOrdered,
+    )?
+    .start();
+    let mut worker = scan.worker();
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let mut start = 1;
+    let mut computed = false;
+    loop {
+        match worker.step()? {
+            ScanWorkerProgress::Yield => continue,
+            ScanWorkerProgress::Blocked(waiter) => {
+                immediate(scheduler.drive_or_wait(driver, 64, waiter))??;
+            }
+            ScanWorkerProgress::Compute(work) => {
+                computed = true;
+                worker.complete(work.execute())?;
+            }
+            ScanWorkerProgress::Batch(batch) => {
+                assert!(!batch.is_empty());
+                for index in (0..batch.len()).step_by(4096).chain([batch.len() - 1]) {
+                    let id = start + index as i64;
+                    let actual = batch
+                        .execute_scalar(index, &mut ctx)?
+                        .as_primitive()
+                        .typed_value::<i64>();
+                    assert_eq!(actual, (id % 3 != 0).then_some(id), "scan row {id}");
+                }
+                start += batch.len() as i64;
+            }
+            ScanWorkerProgress::Done => break,
+        }
+    }
+    assert!(computed);
+    assert_eq!(start, ROWS);
+    Ok(())
+}
+
+#[test]
+fn selected_rows_match_nullable_input_across_versions() -> VortexResult<()> {
     for version in [
         ConcreteFileVersion::V2_0,
         ConcreteFileVersion::V2_1,
         ConcreteFileVersion::V2_2,
         ConcreteFileVersion::V2_3,
     ] {
-        let bytes = write(version).await.map_err(external)?;
+        let bytes = write(version)?;
         let len = bytes.len() as u64;
-        let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        // One read slot forces the dense selection through multiple decode windows.
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::new(0, 1), None));
         let driver = MemoryObjectDriver::for_scheduler(&scheduler);
         let object = ObjectSpec::new(ObjectIdentity::unique("fixture"), 16, None, Some(len));
         let scope = scheduler.scope();
         let mut session = scope.session();
         let mut io = IoContext::new(&scope, &mut session);
         driver.insert(io.bind_object(&object)?, bytes);
-        let file = drive(&scheduler, &driver, LanceFormat.open_file(&object, &mut io)).await?;
+        let file = drive(&scheduler, &driver, LanceFormat.open_file(&object, &mut io))?;
         let request = ScanRequest::project_columns(file.dtype(), None, ColumnSelection::all())?
             .for_expansion(EvidenceEvaluator::default_session());
-        let plan = file.expand(&request, &mut io).await?;
+        let plan = drive(&scheduler, &driver, file.expand(&request, &mut io))?;
         let Plan::Struct { fields, .. } = plan.as_ref() else {
             return Err(vortex_err!("Expected Lance struct"));
         };
@@ -134,7 +151,7 @@ async fn selected_rows_match_nullable_input_across_versions() -> VortexResult<()
         let future = leaf
             .eval_filter(&local, &predicate, &mut io)
             .ok_or_else(|| vortex_err!("Missing Lance filter"))?;
-        let matches = drive(&scheduler, &driver, future).await?;
+        let matches = drive(&scheduler, &driver, future)?;
         assert_eq!(
             matches.to_runs_vec(),
             vec![3..4, 4095..4096, 32766..32767],
@@ -144,6 +161,28 @@ async fn selected_rows_match_nullable_input_across_versions() -> VortexResult<()
             driver.total_bytes() < len,
             "projected key read whole file for {version:?}"
         );
+        // Cross the decoder batch boundary in a nonzero window, with a short final batch.
+        let dense = RowSet::from_range(0..ROWS as u64 - 1);
+        let keys = drive(
+            &scheduler,
+            &driver,
+            leaf.execute(&dense, &[FieldMask::All], &mut io),
+        )?;
+        assert_eq!(keys.len() as i64, ROWS - 1);
+        let mut ctx = ExecutionCtx::new(VortexSession::empty());
+        for position in [0, 4094, 4095, 16383, 16384, 16385, 32766] {
+            let id = position as i64 + 1;
+            let actual = keys
+                .execute_scalar(position, &mut ctx)?
+                .as_primitive()
+                .typed_value::<i64>();
+            assert_eq!(
+                actual,
+                (id % 3 != 0).then_some(id),
+                "{version:?}, physical row {id}"
+            );
+        }
+        scan_keys(window, &scheduler, &driver)?;
         let nested = fields.field_plans(&[FieldMask::Prefix(field_path!(nested))])?;
         let Plan::AsyncLeaf(leaf) = nested[0].1.as_ref() else {
             return Err(vortex_err!("Expected Lance column"));
@@ -153,9 +192,7 @@ async fn selected_rows_match_nullable_input_across_versions() -> VortexResult<()
             &scheduler,
             &driver,
             leaf.execute(&rows, &[FieldMask::All], &mut io),
-        )
-        .await?;
-        let mut ctx = ExecutionCtx::new(VortexSession::empty());
+        )?;
         assert_eq!(values.len(), 6);
         for (position, id) in [0i64, 1, 4, 4095, 4096, 32767].into_iter().enumerate() {
             let actual = values
@@ -179,12 +216,9 @@ async fn selected_rows_match_nullable_input_across_versions() -> VortexResult<()
     Ok(())
 }
 
-#[tokio::test]
-async fn rejects_out_of_bounds_column_metadata_before_issuing_a_read() -> VortexResult<()> {
-    let mut bytes = write(ConcreteFileVersion::V2_2)
-        .await
-        .map_err(external)?
-        .to_vec();
+#[test]
+fn rejects_out_of_bounds_column_metadata_before_issuing_a_read() -> VortexResult<()> {
+    let mut bytes = write(ConcreteFileVersion::V2_2)?.to_vec();
     let trailer = bytes.len() - 40;
     bytes[trailer + 8..trailer + 16].copy_from_slice(&u64::MAX.to_le_bytes());
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
@@ -200,7 +234,6 @@ async fn rejects_out_of_bounds_column_metadata_before_issuing_a_read() -> Vortex
     let mut io = IoContext::new(&scope, &mut session);
     driver.insert(io.bind_object(&object)?, bytes.into());
     let error = drive(&scheduler, &driver, LanceFormat.open_file(&object, &mut io))
-        .await
         .err()
         .ok_or_else(|| vortex_err!("accepted invalid offsets"))?;
     assert!(error.to_string().contains("Invalid Lance offset directory"));
@@ -208,8 +241,8 @@ async fn rejects_out_of_bounds_column_metadata_before_issuing_a_read() -> Vortex
     Ok(())
 }
 
-#[tokio::test]
-async fn submits_before_poll_and_preserves_empty_slots_and_duplicates() -> VortexResult<()> {
+#[test]
+fn submits_before_poll_and_preserves_empty_slots_and_duplicates() -> VortexResult<()> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let driver = MemoryObjectDriver::for_scheduler(&scheduler);
     let object = scheduler.register(ObjectSpec::new(
@@ -222,13 +255,8 @@ async fn submits_before_poll_and_preserves_empty_slots_and_duplicates() -> Vorte
     let reads = Reads::new(scheduler.scope(), object, 8);
     let pending = reads.submit_request(vec![5..8, 2..2, 0..3, 5..8], 0);
     drop(reads);
-    assert!(
-        scheduler
-            .drive_reads(64, |read| driver.execute_read(read))
-            .await
-            > 0
-    );
-    let buffers = pending.await.map_err(external)?;
+    assert!(immediate(scheduler.drive_reads(64, |read| driver.execute_read(read)))? > 0);
+    let buffers = immediate(pending)?.map_err(external)?;
     assert_eq!(
         buffers,
         vec![
@@ -241,9 +269,9 @@ async fn submits_before_poll_and_preserves_empty_slots_and_duplicates() -> Vorte
     Ok(())
 }
 
-#[tokio::test]
-async fn exact_summary_answers_row_count_and_empty_reads_skip_scheduler() -> VortexResult<()> {
-    let bytes = write(ConcreteFileVersion::V2_2).await.map_err(external)?;
+#[test]
+fn exact_summary_answers_row_count_and_empty_reads_skip_scheduler() -> VortexResult<()> {
+    let bytes = write(ConcreteFileVersion::V2_2)?;
     let len = bytes.len() as u64;
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let driver = MemoryObjectDriver::for_scheduler(&scheduler);
@@ -252,7 +280,7 @@ async fn exact_summary_answers_row_count_and_empty_reads_skip_scheduler() -> Vor
     let mut session = scope.session();
     let mut io = IoContext::new(&scope, &mut session);
     driver.insert(io.bind_object(&object)?, bytes);
-    let file = drive(&scheduler, &driver, LanceFormat.open_file(&object, &mut io)).await?;
+    let file = drive(&scheduler, &driver, LanceFormat.open_file(&object, &mut io))?;
     let bytes_after_open = driver.total_bytes();
     let req = AggRequest::row_count();
     let expected = req.try_satisfy_from_zone_stats(None, ROWS as u64, None);
@@ -264,86 +292,21 @@ async fn exact_summary_answers_row_count_and_empty_reads_skip_scheduler() -> Vor
 
     let reads = Reads::new(scheduler.scope(), io.bind_object(&object)?, len);
     assert!(
-        reads
-            .submit_request(vec![], 0)
-            .await
+        immediate(reads.submit_request(vec![], 0))?
             .map_err(external)?
             .is_empty()
     );
     assert_eq!(
-        reads
-            .submit_request(vec![2..2, 5..5], 0)
-            .await
-            .map_err(external)?,
+        immediate(reads.submit_request(vec![2..2, 5..5], 0))?.map_err(external)?,
         vec![Bytes::new(), Bytes::new()]
     );
     assert_eq!(driver.total_bytes(), bytes_after_open);
     Ok(())
 }
 
-#[tokio::test]
-async fn bridge_round_trips_extended_arrow_types() -> VortexResult<()> {
-    let store = ObjectStore::memory();
-    let path = "types.lance".into();
-    let list_values = Arc::new(Int32Array::from(vec![1, 2, 3, 4])) as arrow58::array::ArrayRef;
-    let list = ListArray::new(
-        Arc::new(Field::new("item", DataType::Int32, true)),
-        OffsetBuffer::new(vec![0, 2, 4].into()),
-        list_values,
-        None,
-    );
-    let fsl = FixedSizeListArray::new(
-        Arc::new(Field::new("item", DataType::Float32, true)),
-        2,
-        Arc::new(Float32Array::from(vec![1.0, 2.0, 3.0, 4.0])),
-        None,
-    );
-    let batch = RecordBatch::try_from_iter(vec![
-        ("b", Arc::new(BooleanArray::from(vec![true, false])) as _),
-        ("i8", Arc::new(Int8Array::from(vec![-1, 2])) as _),
-        ("u64", Arc::new(UInt64Array::from(vec![10, 20])) as _),
-        ("f32", Arc::new(Float32Array::from(vec![1.5, -2.5])) as _),
-        ("f64", Arc::new(Float64Array::from(vec![3.25, 4.75])) as _),
-        ("d32", Arc::new(Date32Array::from(vec![1, 2])) as _),
-        ("d64", Arc::new(Date64Array::from(vec![86_400_000, 0])) as _),
-        (
-            "ts",
-            Arc::new(TimestampMicrosecondArray::from(vec![1_000, 2_000]).with_timezone("UTC")) as _,
-        ),
-        (
-            "dec",
-            Arc::new(
-                Decimal128Array::from(vec![12345, -678])
-                    .with_precision_and_scale(10, 2)
-                    .map_err(external)?,
-            ) as _,
-        ),
-        ("s", Arc::new(StringArray::from(vec!["alpha", "beta"])) as _),
-        (
-            "ls",
-            Arc::new(LargeStringArray::from(vec!["gamma", "delta"])) as _,
-        ),
-        (
-            "bin",
-            Arc::new(BinaryArray::from_vec(vec![b"ab", b"cde"])) as _,
-        ),
-        ("list", Arc::new(list) as _),
-        ("fsl", Arc::new(fsl) as _),
-    ])
-    .map_err(external)?;
-    let col_count = batch.num_columns();
-    let schema = Schema::try_from(batch.schema().as_ref()).map_err(external)?;
-    let mut writer = versions::create_writer(
-        ConcreteFileVersion::V2_2,
-        store.create(&path).await.map_err(external)?,
-        schema,
-        FileWriterOptions::default(),
-    )
-    .map_err(external)?;
-    writer.write_batch(&batch).await.map_err(external)?;
-    writer.finish().await.map_err(external)?;
-    let bytes = store.read_one_all(&path).await.map_err(external)?;
-
+#[test]
+fn bridge_round_trips_extended_arrow_types() -> VortexResult<()> {
+    let (bytes, col_count) = fixtures::types()?;
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let driver = MemoryObjectDriver::for_scheduler(&scheduler);
     let object = ObjectSpec::new(
@@ -356,7 +319,7 @@ async fn bridge_round_trips_extended_arrow_types() -> VortexResult<()> {
     let mut session = scope.session();
     let mut io = IoContext::new(&scope, &mut session);
     driver.insert(io.bind_object(&object)?, bytes);
-    let file = drive(&scheduler, &driver, LanceFormat.open_file(&object, &mut io)).await?;
+    let file = drive(&scheduler, &driver, LanceFormat.open_file(&object, &mut io))?;
     let rows = RowSet::from_range(0..2);
     for col in 0..col_count {
         let leaf = file.column(col, &io)?;
@@ -364,40 +327,15 @@ async fn bridge_round_trips_extended_arrow_types() -> VortexResult<()> {
             &scheduler,
             &driver,
             leaf.execute(&rows, &[FieldMask::All], &mut io),
-        )
-        .await?;
+        )?;
         assert_eq!(array.len(), 2, "column {col}");
     }
     Ok(())
 }
 
-#[tokio::test]
-async fn unequal_column_lengths_fail_only_when_short_field_is_requested() -> VortexResult<()> {
-    let store = ObjectStore::memory();
-    let path = "unequal.lance".into();
-    let array = Arc::new(Int64Array::from(vec![10, 20, 30])) as arrow58::array::ArrayRef;
-    let batch = RecordBatch::try_from_iter(vec![
-        ("long", Arc::clone(&array)),
-        ("short", Arc::clone(&array)),
-    ])
-    .map_err(external)?;
-    let schema = Schema::try_from(batch.schema().as_ref()).map_err(external)?;
-    let mut writer = versions::v2_1::create_writer(
-        store.create(&path).await.map_err(external)?,
-        schema,
-        FileWriterOptions::default(),
-    )
-    .map_err(external)?;
-    writer
-        .write_column(0, Arc::clone(&array))
-        .await
-        .map_err(external)?;
-    writer
-        .write_column(1, array.slice(0, 1))
-        .await
-        .map_err(external)?;
-    writer.finish().await.map_err(external)?;
-    let bytes = store.read_one_all(&path).await.map_err(external)?;
+#[test]
+fn unequal_column_lengths_fail_only_when_short_field_is_requested() -> VortexResult<()> {
+    let bytes = fixtures::unequal()?;
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let driver = MemoryObjectDriver::for_scheduler(&scheduler);
     let object = ObjectSpec::new(
@@ -410,7 +348,7 @@ async fn unequal_column_lengths_fail_only_when_short_field_is_requested() -> Vor
     let mut session = scope.session();
     let mut io = IoContext::new(&scope, &mut session);
     driver.insert(io.bind_object(&object)?, bytes);
-    let file = drive(&scheduler, &driver, LanceFormat.open_file(&object, &mut io)).await?;
+    let file = drive(&scheduler, &driver, LanceFormat.open_file(&object, &mut io))?;
     let rows = RowSet::from_range(0..3);
     let long = file.column(0, &io)?;
     let short = file.column(1, &io)?;
@@ -419,8 +357,7 @@ async fn unequal_column_lengths_fail_only_when_short_field_is_requested() -> Vor
             &scheduler,
             &driver,
             long.execute(&rows, &[FieldMask::All], &mut io)
-        )
-        .await?
+        )?
         .len(),
         3
     );
@@ -429,18 +366,15 @@ async fn unequal_column_lengths_fail_only_when_short_field_is_requested() -> Vor
         &driver,
         short.execute(&rows, &[FieldMask::All], &mut io),
     )
-    .await
     .err()
     .ok_or_else(|| vortex_err!("accepted short field"))?;
     assert!(error.to_string().contains("1 rows, expected 3"));
     Ok(())
 }
 
-#[tokio::test]
-async fn shared_lance_cache_reduces_reads_on_warm_split() -> VortexResult<()> {
-    let bytes = write_fixture(ConcreteFileVersion::V2_2, true)
-        .await
-        .map_err(external)?;
+#[test]
+fn shared_lance_cache_reduces_reads_on_warm_split() -> VortexResult<()> {
+    let bytes = write_fixture(ConcreteFileVersion::V2_2, true)?;
     let len = bytes.len() as u64;
     let capacity = 4 * 1024 * 1024;
     let budget = SegmentBudget::new(capacity * 8);
@@ -454,7 +388,7 @@ async fn shared_lance_cache_reduces_reads_on_warm_split() -> VortexResult<()> {
     let mut session = scope.session();
     let mut io = IoContext::new(&scope, &mut session);
     driver.insert(io.bind_object(&spec)?, bytes.clone());
-    let file = drive(&scheduler, &driver, LanceFormat.open_file(&spec, &mut io)).await?;
+    let file = drive(&scheduler, &driver, LanceFormat.open_file(&spec, &mut io))?;
     let col = file.column(2, &io)?;
 
     // Load column metadata first so only decoder state differs between reads.
@@ -462,12 +396,11 @@ async fn shared_lance_cache_reduces_reads_on_warm_split() -> VortexResult<()> {
         &scheduler,
         &driver,
         col.execute(&RowSet::from_range(0..2048), &[FieldMask::All], &mut io),
-    )
-    .await?;
+    )?;
     let root = Pages::root(&scheduler).ok_or_else(|| vortex_err!("missing decoder cache"))?;
     let cache = &root.0;
     assert_eq!(cache.capacity_bytes(), Some(capacity));
-    let cold = cache.stats().await;
+    let cold = immediate(cache.stats())?;
     assert!(cold.size_bytes > 0);
     assert!(budget.resident_bytes() >= cold.size_bytes);
     let rows = RowSet::from_range(2048..4096);
@@ -476,15 +409,14 @@ async fn shared_lance_cache_reduces_reads_on_warm_split() -> VortexResult<()> {
         &scheduler,
         &driver,
         col.execute(&rows, &[FieldMask::All], &mut io),
-    )
-    .await?;
+    )?;
     assert_eq!(warm.len(), 2048);
     let warm_gets = driver.total_gets() - before;
-    let stats = cache.stats().await;
+    let stats = immediate(cache.stats())?;
     assert!(stats.hits > cold.hits);
 
     // Reopening the same path must not hit entries for a prior schema mapping.
-    let reopened = drive(&scheduler, &driver, LanceFormat.open_file(&spec, &mut io)).await?;
+    let reopened = drive(&scheduler, &driver, LanceFormat.open_file(&spec, &mut io))?;
     let mut ctx = ExecutionCtx::new(VortexSession::empty());
     for (index, expected) in [
         (2, format!("{:0100}", 2048)),
@@ -495,16 +427,15 @@ async fn shared_lance_cache_reduces_reads_on_warm_split() -> VortexResult<()> {
             &scheduler,
             &driver,
             col.execute(&rows, &[FieldMask::All], &mut io),
-        )
-        .await?;
+        )?;
         let first = values.execute_scalar(0, &mut ctx)?;
         assert_eq!(
             first.as_utf8().value().map(|v| v.as_str()),
             Some(expected.as_str())
         );
-        assert_eq!(cache.stats().await.hits, stats.hits);
+        assert_eq!(immediate(cache.stats())?.hits, stats.hits);
     }
-    assert!(cache.stats().await.misses > stats.misses);
+    assert!(immediate(cache.stats())?.misses > stats.misses);
 
     // Rebind the original metadata to a scheduler that disallows retention.
     let disabled = Arc::new(IoScheduler::default().with_decoder_cache_bytes(0));
@@ -518,10 +449,9 @@ async fn shared_lance_cache_reduces_reads_on_warm_split() -> VortexResult<()> {
         &disabled,
         &driver,
         col.execute(&rows, &[FieldMask::All], &mut io),
-    )
-    .await?;
+    )?;
     assert_eq!(uncached.len(), warm.len());
     assert!(driver.total_gets() > warm_gets);
-    assert_eq!(cache.stats().await.hits, stats.hits);
+    assert_eq!(immediate(cache.stats())?.hits, stats.hits);
     Ok(())
 }

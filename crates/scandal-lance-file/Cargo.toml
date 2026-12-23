@@ -16,7 +16,6 @@ lance-encoding.workspace = true
 lance-file.workspace = true
 prost.workspace = true
 scandal.workspace = true
-tokio.workspace = true
 vortex-array.workspace = true
 vortex-arrow.workspace = true
 vortex-error.workspace = true

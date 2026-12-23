@@ -1,6 +1,6 @@
 //! Read-only rectangular Lance v2 files. Scandal owns selection, projection and physical
-//! I/O. Lance supplies the exact page grammar and range decoder. Poll scans
-//! in a Tokio host, as the Lance codec uses Tokio for batch decompression.
+//! I/O. Lance supplies the exact page grammar and range decoder.
+//! The host drives page reads and batch decompression.
 //!
 //! Projection granularity is a top-level field including its nested leaves.
 //! Column metadata is decoded on first demand. The codec handles sparse row
@@ -8,14 +8,16 @@
 
 mod bridge;
 mod cache;
+mod decode;
 mod io;
+mod legacy;
 mod metadata;
 
-use futures::{StreamExt, future::BoxFuture};
+use futures::future::BoxFuture;
 use lance_core::datatypes::Schema;
-use lance_encoding::decoder::{
-    ColumnInfo, DecoderConfig, DecoderPlugins, FilterExpression, RequestedRows,
-    SchedulerDecoderConfig, schedule_and_decode,
+use lance_encoding::{
+    EncodingsIo,
+    decoder::{ColumnInfo, SchedulerContext},
 };
 use lance_file::{version::ConcreteFileVersion, versions};
 use scandal::{
@@ -310,10 +312,6 @@ impl AsyncLeafNode for Column {
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         Box::pin(async move {
-            vortex_ensure!(
-                tokio::runtime::Handle::try_current().is_ok(),
-                "Lance page decode requires a Tokio host"
-            );
             if rows.is_empty() {
                 return Ok(Canonical::try_empty(self.dtype())?.into_array());
             }
@@ -323,55 +321,58 @@ impl AsyncLeafNode for Column {
             );
             let field = &self.field;
             let infos = match field.metadata.get() {
-                Some(infos) => infos.clone(),
+                Some(infos) => infos,
                 None => {
                     let infos = self
                         .directory
                         .load(self.object, io, &field.indices, &field.schema)
                         .await?;
-                    let _ = field.metadata.set(infos.clone());
-                    infos
+                    field.metadata.get_or_init(|| infos)
                 }
             };
             let plan = io.plan_decodes(rows.len(), &field.dtype, NonZeroU32::MAX);
             let cache = cache::Pages::column(io.scheduler(), &field.cache_prefix);
-            let config = SchedulerDecoderConfig {
-                io: Arc::new(io::Reads::new(
-                    io.child_scope(),
-                    self.object,
-                    self.directory.data_end,
-                )),
-                cache,
-                decoder_plugins: Arc::new(DecoderPlugins {}),
-                batch_size: plan.batch_rows(),
-                batch_size_bytes: None,
-                decoder_config: DecoderConfig {
-                    inline_scheduling: None,
-                    validate_on_decode: true,
-                    ..Default::default()
-                },
-            };
-            let indices = (0..u32::try_from(infos.len())?).collect();
-            let requested = match rows.bounds() {
-                Some(bounds) if bounds.end - bounds.start == rows.len() => {
-                    RequestedRows::Ranges(vec![bounds])
-                }
-                _ => RequestedRows::Ranges(rows.to_runs_vec()),
-            };
-            let stream = schedule_and_decode(
-                infos,
-                requested,
-                FilterExpression::no_filter(),
-                indices,
-                Arc::clone(&field.schema),
-                config,
-            )
-            .await
-            .map_err(external)?;
-            let mut pipelined = plan.ordered(stream.map(|task| task.task));
+            let reads: Arc<dyn EncodingsIo> = Arc::new(io::Reads::new(
+                io.child_scope(),
+                self.object,
+                self.directory.data_end,
+            ));
             let mut batches = Vec::new();
-            while let Some(batch) = pipelined.next().await {
-                batches.push(batch.map_err(external)?);
+            // Lance stages page requests while scheduling. Finish each window
+            // before asking Scandal how many rows it can admit next.
+            for (ranges, count, window) in plan.windows(rows) {
+                let reads = Arc::clone(&reads);
+                let cache = Arc::clone(&cache);
+                let decoded = if self.directory.version == ConcreteFileVersion::V2_0 {
+                    legacy::decode(
+                        &field.schema,
+                        infos.clone(),
+                        &ranges,
+                        count,
+                        reads,
+                        cache,
+                        io,
+                        window,
+                    )
+                    .await?
+                } else {
+                    let context = SchedulerContext::new(reads, cache);
+                    decode::structural(
+                        &field.schema,
+                        infos.clone(),
+                        &ranges,
+                        count,
+                        context,
+                        io,
+                        window,
+                    )
+                    .await?
+                };
+                if batches.is_empty() {
+                    batches = decoded;
+                } else {
+                    batches.extend(decoded);
+                }
             }
             let expected = rows.len();
             let bridge = Arc::clone(&field.bridge);
