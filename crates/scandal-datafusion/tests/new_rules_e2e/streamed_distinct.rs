@@ -13,7 +13,7 @@ use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
 use datafusion::prelude::SessionContext;
 use futures::TryStreamExt;
-use scandal_datafusion::{ScandalAggExec, ScandalFormat, ScandalTableConfig, ScandalTableProvider};
+use scandal_datafusion::{ScandalExec, ScandalFormat, ScandalTableConfig, ScandalTableProvider};
 use tempfile::TempDir;
 
 use super::{
@@ -46,7 +46,10 @@ fn input() -> TestResult<RecordBatch> {
 
 async fn check_states(ctx: &SessionContext, batch: &RecordBatch) -> TestResult<()> {
     let plan = ctx.sql(COUNTS).await?.create_physical_plan().await?;
-    let scans = collect_nodes_of_type::<ScandalAggExec>(&plan);
+    let scans: Vec<_> = collect_nodes_of_type::<ScandalExec>(&plan)
+        .into_iter()
+        .filter(|s| s.is_aggregate())
+        .collect();
     let [scan] = scans.as_slice() else {
         return Err(format!(
             "Missing partial scan: {}",
@@ -104,7 +107,10 @@ async fn streamed_distinct_only_abandoned_workers_fail_siblings() -> TestResult<
     .await?;
     ctx.register_table("t", Arc::new(provider))?;
     let plan = ctx.sql(COUNTS).await?.create_physical_plan().await?;
-    let scans = collect_nodes_of_type::<ScandalAggExec>(&plan);
+    let scans: Vec<_> = collect_nodes_of_type::<ScandalExec>(&plan)
+        .into_iter()
+        .filter(|s| s.is_aggregate())
+        .collect();
     let [scan] = scans.as_slice() else {
         return Err("expected one partial scan".into());
     };
@@ -169,7 +175,10 @@ async fn streamed_distinct_unions_overlapping_sets_and_preserves_scalar_states()
                 format!("{MIXED} WHERE b < 0"),
             ] {
                 let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
-                let scans = collect_nodes_of_type::<ScandalAggExec>(&plan);
+                let scans: Vec<_> = collect_nodes_of_type::<ScandalExec>(&plan)
+                    .into_iter()
+                    .filter(|s| s.is_aggregate())
+                    .collect();
                 let finals = collect_nodes_of_type::<AggregateExec>(&plan);
                 assert!(
                     matches!(scans.as_slice(), [scan] if scan.streams_partials())
@@ -217,7 +226,9 @@ async fn streamed_distinct_declines_unsupported_calls() -> TestResult<()> {
     ] {
         let plan = ctx.sql(sql).await?.create_physical_plan().await?;
         assert!(
-            collect_nodes_of_type::<ScandalAggExec>(&plan).is_empty(),
+            collect_nodes_of_type::<ScandalExec>(&plan)
+                .into_iter()
+                .all(|s| !s.is_aggregate()),
             "{sql}"
         );
     }

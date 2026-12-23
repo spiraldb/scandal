@@ -12,7 +12,7 @@ use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 use scandal::RowDomain;
 use scandal::plan::Plan;
-use scandal_datafusion_adapter::{
+use scandal_datafusion::{
     ScandalExec, ScandalStorage, ScandalTable, ScandalTableConfig, ScandalTableFunction,
     ScandalTableProvider,
 };

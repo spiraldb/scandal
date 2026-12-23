@@ -542,16 +542,16 @@ async fn default_rules_aggregate_distinct_groupby_topk_parity_vortex_parquet_mix
         )
         .await?;
         assert!(
-            agg_plan.contains("ScandalAggExec"),
-            "Expected ScandalAggExec on {tbl}, got:\n{agg_plan}"
+            agg_plan.contains("emit=aggregate("),
+            "Expected ScanEmit::Aggregate on {tbl}, got:\n{agg_plan}"
         );
 
         let distinct_plan =
             physical_plan_string(&scandal_ctx, &format!("SELECT DISTINCT region FROM {tbl}"))
                 .await?;
         assert!(
-            distinct_plan.contains("ScandalGroupByExec"),
-            "Expected ScandalGroupByExec for DISTINCT on {tbl}, got:\n{distinct_plan}"
+            distinct_plan.contains("emit=group_by("),
+            "Expected ScanEmit::GroupBy for DISTINCT on {tbl}, got:\n{distinct_plan}"
         );
 
         let gb_plan = physical_plan_string(
@@ -560,8 +560,8 @@ async fn default_rules_aggregate_distinct_groupby_topk_parity_vortex_parquet_mix
         )
         .await?;
         assert!(
-            gb_plan.contains("ScandalGroupByExec"),
-            "Expected ScandalGroupByExec for GROUP BY on {tbl}, got:\n{gb_plan}"
+            gb_plan.contains("emit=group_by("),
+            "Expected ScanEmit::GroupBy for GROUP BY on {tbl}, got:\n{gb_plan}"
         );
 
         let topk_plan = physical_plan_string(
@@ -701,8 +701,7 @@ async fn reuse_filtered_grouped_sum_for_scalar_max() -> DFResult<()> {
             "{plan}"
         );
         // A pushed grouping owns its scan and is itself a leaf.
-        let scan_count =
-            |p: &str| p.matches("ScandalExec:").count() + p.matches("ScandalGroupByExec:").count();
+        let scan_count = |p: &str| p.matches("ScandalExec:").count();
         assert_eq!(scan_count(&plan), 1, "{plan}");
         assert_query_parity(&baseline, &ctx, sql, sql, false, name).await?;
 
@@ -805,11 +804,7 @@ async fn reuse_grouped_sums_preserves_decimal_type_and_join_multiplicity() -> DF
     let sql = "SELECT d.k, SUM(fact.amount) FROM dim d JOIN fact ON d.k = fact.k
                WHERE d.k IN (SELECT k FROM fact GROUP BY k HAVING SUM(amount) > 0)
                GROUP BY d.k";
-    let scans = |plan: &str| {
-        plan.matches("ScandalExec:").count()
-            + plan.matches("ScandalProjectExec:").count()
-            + plan.matches("ScandalGroupByExec:").count()
-    };
+    let scans = |plan: &str| plan.matches("ScandalExec:").count();
     let plan = physical_plan_string(&ctx, sql).await?;
     assert_eq!(scans(&plan), 1, "{plan}");
     let expected = baseline.sql(sql).await?.collect().await?;
@@ -891,11 +886,7 @@ async fn share_existence_checks_preserves_duplicates_and_null_semantics() -> DFR
                WHERE EXISTS (SELECT 1 FROM r a WHERE a.k = c.k AND a.val <> c.val)
                AND NOT EXISTS (SELECT 1 FROM r b WHERE b.k = c.k AND b.val <> c.val
                                AND b.end_date > b.start_date)";
-    let scans = |plan: &str| {
-        plan.matches("ScandalExec:").count()
-            + plan.matches("ScandalProjectExec:").count()
-            + plan.matches("ScandalGroupByExec:").count()
-    };
+    let scans = |plan: &str| plan.matches("ScandalExec:").count();
     let plan = physical_plan_string(&ctx, sql).await?;
     assert_eq!(scans(&plan), 2, "{plan}");
     let expected = baseline.sql(sql).await?.collect().await?;
@@ -1247,8 +1238,8 @@ async fn default_rules_unnest_nested_structs_filters_and_joins_parity_vortex_par
         )
         .await?;
         assert!(
-            unnest_plan.contains("ScandalUnnestExec"),
-            "Expected ScandalUnnestExec on {tbl}, got:\n{unnest_plan}"
+            unnest_plan.contains("emit=unnest("),
+            "Expected ScanEmit::Unnest on {tbl}, got:\n{unnest_plan}"
         );
 
         let nested_unnest_plan = physical_plan_string(
@@ -1257,8 +1248,8 @@ async fn default_rules_unnest_nested_structs_filters_and_joins_parity_vortex_par
         )
         .await?;
         assert!(
-            nested_unnest_plan.contains("ScandalUnnestExec"),
-            "Expected ScandalUnnestExec for nested Struct->List on {tbl}, got:\n{nested_unnest_plan}"
+            nested_unnest_plan.contains("emit=unnest("),
+            "Expected ScanEmit::Unnest for nested Struct->List on {tbl}, got:\n{nested_unnest_plan}"
         );
 
         let nested_proj_plan = physical_plan_string(
@@ -1841,8 +1832,8 @@ async fn default_rules_residual_filters_limit_offset_and_sorted_probe_parity() -
         )
         .await?;
         assert!(
-            !inexact_agg_plan.contains("ScandalAggExec"),
-            "ScandalAggExec must NOT bypass residual FilterExec on inexact Decimal cast ({tbl}):\n{inexact_agg_plan}"
+            !inexact_agg_plan.contains("emit=aggregate("),
+            "ScanEmit::Aggregate must NOT bypass residual FilterExec on inexact Decimal cast ({tbl}):\n{inexact_agg_plan}"
         );
 
         let exact_agg_plan = physical_plan_string(
@@ -1851,8 +1842,8 @@ async fn default_rules_residual_filters_limit_offset_and_sorted_probe_parity() -
         )
         .await?;
         assert!(
-            exact_agg_plan.contains("ScandalAggExec"),
-            "ScandalAggExec should push provably exact Decimal(p<=15)->Float64 cast ({tbl}):\n{exact_agg_plan}"
+            exact_agg_plan.contains("emit=aggregate("),
+            "ScanEmit::Aggregate should push provably exact Decimal(p<=15)->Float64 cast ({tbl}):\n{exact_agg_plan}"
         );
 
         let residual_udf_plan = physical_plan_string(
@@ -1861,8 +1852,8 @@ async fn default_rules_residual_filters_limit_offset_and_sorted_probe_parity() -
         )
         .await?;
         assert!(
-            !residual_udf_plan.contains("ScandalAggExec"),
-            "ScandalAggExec must NOT bypass unpushed FilterExec ({tbl}):\n{residual_udf_plan}"
+            !residual_udf_plan.contains("emit=aggregate("),
+            "ScanEmit::Aggregate must NOT bypass unpushed FilterExec ({tbl}):\n{residual_udf_plan}"
         );
     }
 

@@ -9,42 +9,41 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use scandal::format::FileFormat;
 use scandal::plan::{LazyNode, Plan};
-use scandal_datafusion_adapter::provider::{
-    ScandalTableProvider as Provider, exposed_schema, join_format_names, resolve_entry_size,
-};
 use scandal_iceberg::metadata::SnapshotSelector;
 use scandal_iceberg::{IcebergSnapshotOpener, IcebergTable, OpenedIcebergFile, OpenedPuffinDv};
+#[cfg(feature = "parquet")]
 use scandal_parquet::ParquetFormat;
+#[cfg(feature = "vortex")]
 use scandal_vortex::VortexFormat;
 use vortex_arrow::ArrowSessionExt;
-use vortex_error::{VortexError, vortex_err};
+use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 
 use super::{
     ScandalObjectEntry, ScandalStorage, ScandalTable, ScandalTableConfig, ScandalTableProvider,
+    exposed_schema, join_format_names, resolve_entry_size, vortex_to_df_err,
 };
 use crate::{IcebergPartitionEntry, ScandalFormat};
-
-fn vortex_to_df_err(err: VortexError) -> DataFusionError {
-    DataFusionError::External(Box::new(err))
-}
 
 fn builtin_format(
     name: &str,
     schema: &SchemaRef,
     session: &VortexSession,
 ) -> DFResult<Arc<dyn FileFormat>> {
+    let _ = (schema, session);
+    #[cfg(feature = "parquet")]
     if name.eq_ignore_ascii_case("parquet") {
-        Ok(Arc::new(
+        return Ok(Arc::new(
             ParquetFormat::new(session.clone()).with_nested_field_ids(Arc::clone(schema)),
-        ))
-    } else if name.eq_ignore_ascii_case("vortex") {
-        Ok(Arc::new(VortexFormat::new(session.clone())))
-    } else {
-        Err(DataFusionError::Plan(format!(
-            "unsupported Iceberg data file format {name}"
-        )))
+        ));
     }
+    #[cfg(feature = "vortex")]
+    if name.eq_ignore_ascii_case("vortex") {
+        return Ok(Arc::new(VortexFormat::new(session.clone())));
+    }
+    Err(DataFusionError::Plan(format!(
+        "unsupported Iceberg data file format {name}"
+    )))
 }
 
 fn parse_obj_path(path: &str) -> DFResult<Path> {
@@ -280,11 +279,12 @@ impl ScandalTableProvider {
         if config.has_deletes || has_deletion_vectors {
             table = table.with_deletes(true);
         }
-        Provider::try_from_root(table, storage, schema, config.into()).map(Self)
+        Self::try_from_root(table, storage, schema, config)
     }
 }
 
 #[cfg(test)]
+#[cfg(feature = "parquet")]
 mod tests {
     use std::cell::Cell;
     use std::sync::Arc;

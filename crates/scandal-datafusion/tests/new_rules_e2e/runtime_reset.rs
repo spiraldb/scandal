@@ -19,8 +19,7 @@ use datafusion::prelude::SessionContext;
 use futures::{TryStreamExt, stream};
 use parking_lot::RwLock;
 use scandal_datafusion::{
-    RuntimeBloomAttachment, ScandalAggExec, ScandalExec, ScandalFormat, ScandalGroupByExec,
-    ScandalTableConfig, ScandalTableProvider,
+    RuntimeBloomAttachment, ScandalExec, ScandalFormat, ScandalTableConfig, ScandalTableProvider,
 };
 use tempfile::TempDir;
 
@@ -199,21 +198,16 @@ async fn embedded_aggregate_scans_reset_membership_state() -> TestResult<()> {
         let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
         let attachment =
             |plan: &Arc<dyn ExecutionPlan>| -> TestResult<Arc<RuntimeBloomAttachment>> {
-                let source = if suffix.is_empty() {
-                    Arc::clone(
-                        collect_nodes_of_type::<ScandalAggExec>(plan)
-                            .first()
-                            .ok_or("missing aggregate")?
-                            .source(),
-                    )
-                } else {
-                    Arc::clone(
-                        collect_nodes_of_type::<ScandalGroupByExec>(plan)
-                            .first()
-                            .ok_or("missing grouped aggregate")?
-                            .source(),
-                    )
-                };
+                let source = collect_nodes_of_type::<ScandalExec>(plan)
+                    .into_iter()
+                    .find(|scan| {
+                        if suffix.is_empty() {
+                            scan.is_aggregate()
+                        } else {
+                            scan.is_group_by()
+                        }
+                    })
+                    .ok_or("missing aggregate scan")?;
                 Ok(Arc::clone(source.runtime_bloom().ok_or("missing index")?))
             };
         let original = attachment(&plan)?;

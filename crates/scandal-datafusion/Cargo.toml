@@ -6,20 +6,30 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = []
+default = ["parquet", "vortex"]
+parquet = ["dep:scandal-parquet", "dep:parquet", "datafusion/parquet"]
+vortex = [
+    "dep:scandal-vortex",
+    "dep:vortex-datafusion",
+    "vortex/files",
+    "vortex/object_store",
+    "vortex/zstd",
+]
 duckdb = ["dep:scandal-duckdb-format"]
 iceberg = ["dep:scandal-iceberg"]
-probe = ["scandal-datafusion-adapter/probe", "scandal/probe", "scandal-vortex/probe", "scandal-parquet/probe"]
+probe = ["scandal/probe", "scandal-vortex?/probe", "scandal-parquet?/probe"]
 
 [dependencies]
-scandal-datafusion-adapter = { path = "../scandal-datafusion-adapter" }
 scandal = { workspace = true, features = ["vortex-io", "probe"] }
-scandal-tokio = { workspace = true }
-scandal-vortex = { workspace = true }
-scandal-parquet = { path = "../scandal-parquet", default-features = false }
+scandal-tokio = { workspace = true, features = ["arrow"] }
+scandal-vortex = { workspace = true, optional = true }
+scandal-parquet = { path = "../scandal-parquet", default-features = false, optional = true }
 scandal-duckdb-format = { workspace = true, optional = true }
 scandal-iceberg = { path = "../scandal-iceberg", optional = true, features = ["lowering"] }
-datafusion = { workspace = true, features = ["sql", "string_expressions", "parquet"] }
+datafusion = { workspace = true, features = ["sql", "string_expressions"] }
+datafusion-datasource.workspace = true
+datafusion-functions.workspace = true
+datafusion-physical-expr-common.workspace = true
 arrow-array.workspace = true
 arrow-cast.workspace = true
 arrow-ord.workspace = true
@@ -30,35 +40,87 @@ bytes.workspace = true
 futures.workspace = true
 object_store.workspace = true
 parking_lot.workspace = true
-parquet.workspace = true
+parquet = { workspace = true, optional = true }
 rustc-hash.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
-vortex = { workspace = true, features = ["files", "object_store", "tokio", "zstd"] }
+vortex = { workspace = true, features = ["tokio"] }
 vortex-array.workspace = true
 vortex-arrow.workspace = true
 vortex-buffer.workspace = true
-vortex-datafusion.workspace = true
+vortex-datafusion = { workspace = true, optional = true }
 vortex-error.workspace = true
 vortex-expr.workspace = true
-vortex-file.workspace = true
 vortex-layout.workspace = true
+vortex-parquet-variant.workspace = true
 vortex-session.workspace = true
+vortex-temporal.workspace = true
 vortex-uuid.workspace = true
 
 [dev-dependencies]
+scandal-parquet = { path = "../scandal-parquet", default-features = false }
+parquet.workspace = true
 serde_json = "1"
 apache-avro = "0.22"
 serde = { version = "1", features = ["derive"] }
 roaring.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs"] }
+vortex-file.workspace = true
 vortex-functions.workspace = true
 vortex-io.workspace = true
 vortex-scan.workspace = true
 
 [[example]]
 name = "iceberg_bench"
-required-features = ["iceberg"]
+required-features = ["iceberg", "parquet", "vortex"]
+
+[[test]]
+name = "default_rules_parity"
+required-features = ["parquet", "vortex"]
+
+[[test]]
+name = "df_e2e"
+required-features = ["parquet", "vortex"]
+
+[[test]]
+name = "generated_formats"
+required-features = ["parquet", "vortex"]
+
+[[test]]
+name = "iceberg_metadata_e2e"
+required-features = ["iceberg", "parquet", "vortex"]
+
+[[test]]
+name = "iceberg_table_e2e"
+required-features = ["iceberg", "parquet", "vortex"]
+
+[[test]]
+name = "io_budget_e2e"
+required-features = ["parquet", "vortex"]
+
+[[test]]
+name = "lazy_schema_e2e"
+required-features = ["parquet", "vortex"]
+
+[[test]]
+name = "new_rules_e2e"
+required-features = ["parquet", "vortex"]
+
+[[test]]
+name = "sorted_probe_keys_e2e"
+required-features = ["parquet", "vortex"]
+
+[[test]]
+name = "storage_binding_e2e"
+required-features = ["parquet", "vortex"]
+
+[[test]]
+name = "table_function"
+required-features = ["parquet", "vortex"]
+
+[[test]]
+name = "table_plan_e2e"
+required-features = ["parquet", "vortex"]
 
 [lints]
 workspace = true

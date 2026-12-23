@@ -324,10 +324,7 @@ async fn sql(cases: &[Case; 2], path: &Path, format: ScandalFormat, rules: bool)
     let explain = displayable(plan.as_ref()).indent(true).to_string();
     let pushed = explain
         .lines()
-        .filter(|line| {
-            (line.contains("ScandalExec:") || line.contains("ScandalProjectExec:"))
-                && line.contains(", filters=1")
-        })
+        .filter(|line| line.contains("ScandalExec:") && line.contains(", filters=1"))
         .count();
     assert_eq!(pushed, 2, "{explain}");
     let batches = collect(plan, ctx.task_ctx()).await?;
@@ -350,7 +347,7 @@ async fn sql(cases: &[Case; 2], path: &Path, format: ScandalFormat, rules: bool)
         .create_physical_plan()
         .await?;
     let explain = displayable(plan.as_ref()).indent(true).to_string();
-    assert_eq!(explain.contains("ScandalAggExec"), rules, "{explain}");
+    assert_eq!(explain.contains("emit=aggregate("), rules, "{explain}");
     let mut actual = Vec::new();
     for batch in collect(plan, ctx.task_ctx()).await? {
         assert_eq!(batch.num_columns(), 3);

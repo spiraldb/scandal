@@ -195,7 +195,7 @@ async fn check_aggregates(files: &[RecordBatch], schema: SchemaRef, expected: [i
                     .await
                     .unwrap();
                 let explain = displayable(plan.as_ref()).indent(false).to_string();
-                assert!(explain.contains("ScandalAggExec"), "{case}\n{explain}");
+                assert!(explain.contains("emit=aggregate("), "{case}\n{explain}");
                 let result = collect(plan, ctx.task_ctx()).await;
                 assert!(result.is_ok(), "{case}: {result:?}");
                 let batches = result.unwrap();
@@ -277,7 +277,7 @@ async fn avg_rounds_each_integer_before_summing() {
                     .await
                     .unwrap();
                 let explain = displayable(plan.as_ref()).indent(false).to_string();
-                assert!(explain.contains("ScandalAggExec"), "{explain}");
+                assert!(explain.contains("emit=aggregate("), "{explain}");
                 let batches = collect(plan, ctx.task_ctx()).await.unwrap();
                 let batch = concat_batches(&batches[0].schema(), &batches).unwrap();
                 assert_eq!(
@@ -325,23 +325,23 @@ async fn pushed_integer_sums_match_datafusion_across_files_and_groups() {
     for format in FORMATS {
         let ctx = context(format, files[0].schema(), &files, ScandalTableConfig::new()).await;
         for (sql, operator) in [
-            ("SELECT SUM(x), SUM(y), SUM(z) FROM t", "ScandalAggExec"),
+            ("SELECT SUM(x), SUM(y), SUM(z) FROM t", "emit=aggregate("),
             (
                 "SELECT SUM(x + 1), AVG(x + 1), MIN(y - 1), MAX(z * arrow_cast(2, 'UInt64')) FROM t",
-                "ScandalAggExec",
+                "emit=aggregate(",
             ),
-            ("SELECT SUM(x) FROM t WHERE x + 1 < 0", "ScandalAggExec"),
+            ("SELECT SUM(x) FROM t WHERE x + 1 < 0", "emit=aggregate("),
             (
                 "SELECT x + 1 AS key_x, SUM(y - 1), AVG(x + 1) FROM t GROUP BY x + 1 ORDER BY key_x",
-                "ScandalGroupByExec",
+                "emit=group_by(",
             ),
             (
                 "SELECT k, SUM(x + 1), AVG(x + 1) FROM t GROUP BY k ORDER BY k",
-                "ScandalGroupByExec",
+                "emit=group_by(",
             ),
             (
                 "SELECT k, SUM(x), SUM(y), SUM(z) FROM t GROUP BY k ORDER BY k",
-                "ScandalGroupByExec",
+                "emit=group_by(",
             ),
         ] {
             let expected = reference.sql(sql).await.unwrap().collect().await.unwrap();
@@ -429,7 +429,7 @@ async fn evolved_directory_matches_declared_rows() {
                 if sql.starts_with("SELECT SUM") || sql.contains("DISTINCT") {
                     let explain = displayable(plan.as_ref()).indent(false).to_string();
                     assert!(
-                        explain.contains("ScandalAggExec"),
+                        explain.contains("emit=aggregate("),
                         "{format:?} {sql}\n{explain}"
                     );
                 }
