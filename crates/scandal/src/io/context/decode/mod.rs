@@ -109,9 +109,11 @@ impl DecodePlan {
     /// pending and queued outputs against the same configured limit.
     /// A zero allowance disables overlap within each stream.
     ///
-    /// The execution's worker count, available read slots and byte headroom
-    /// bound new admissions on each poll. Already admitted tasks may finish
-    /// as headroom shrinks.
+    /// A single scan worker can drive several futures. Each stream targets
+    /// a share of the pipeline divided among expected scan workers, rounded
+    /// up. Standalone streams use the full target. Available read slots and
+    /// byte headroom bound new admissions on each poll. Already admitted
+    /// tasks may finish as headroom shrinks.
     ///
     /// Admission controls pulling and polling futures from this source.
     /// Dropping the stream drops those futures and releases its credit.

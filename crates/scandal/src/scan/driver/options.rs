@@ -29,6 +29,8 @@ pub struct ScanOptions {
     /// Decouples internal compute morsel size from the slice handed to each host thread.
     pub target_output_batch_rows: Option<usize>,
     /// Expected number of concurrent [`ScanWorker`](crate::operator::scan::ScanWorker)s joining this scan (`1` default).
+    /// Ordered decoders divide the pipeline target among these consumers.
+    /// One worker can poll multiple independent decode tasks.
     pub expected_workers: usize,
     /// Global row-index base offset added to `vortex.row_idx` projections (`0` default).
     pub row_idx_offset: u64,

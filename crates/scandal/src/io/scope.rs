@@ -191,7 +191,8 @@ impl IoScope {
             id,
             scheduler,
             binding: None,
-            expected_workers: crate::kernel::morsel::DEFAULT_WORKERS,
+            // A standalone decoder has the full pipeline to itself.
+            expected_workers: 1,
             decode_credit: None,
             task_inputs: None,
             format_dispatch: Default::default(),

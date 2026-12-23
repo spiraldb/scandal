@@ -6,7 +6,7 @@ use super::morsel::{DEFAULT_CHUNK_ROWS, DEFAULT_WORKERS};
 pub(crate) struct DecodeWindow {
     pub(crate) rows: u32,
     pub(crate) bytes: usize,
-    workers: usize,
+    pipeline_share: usize,
 }
 
 impl DecodeWindow {
@@ -14,7 +14,7 @@ impl DecodeWindow {
         rows: u64,
         max_rows: u32,
         row_bytes: usize,
-        workers: usize,
+        expected_workers: usize,
         capacity: usize,
     ) -> Self {
         // A decoder generally fixes its geometry before producing any tasks.
@@ -33,14 +33,17 @@ impl DecodeWindow {
         Self {
             rows,
             bytes: (rows as usize).saturating_mul(row_bytes),
-            workers: workers.clamp(1, DEFAULT_WORKERS),
+            // One scan worker can drive many independent decoder futures.
+            // Divide the pipeline target among expected consumers, rounding
+            // up so even oversized worker pools can make progress.
+            pipeline_share: DEFAULT_WORKERS.div_ceil(expected_workers.max(1)),
         }
     }
 
     pub(crate) fn width(&self, read_slots: usize, headroom: usize) -> usize {
         // The next result is mandatory. Waiting for capacity here could
         // strand the very task that releases the current inputs.
-        self.workers
+        self.pipeline_share
             .min(read_slots)
             .min(headroom / self.bytes)
             .max(1)

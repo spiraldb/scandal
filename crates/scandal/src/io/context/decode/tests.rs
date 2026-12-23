@@ -16,7 +16,7 @@ fn ordered_tasks_recover_parallelism_and_keep_completed_results_bounded() {
         IoLimits::unlimited(),
         Some(budget.clone()),
     ));
-    let scope = scheduler.scope().with_decode_limits(3, Some(2048)).child();
+    let scope = scheduler.scope().with_decode_limits(6, Some(2048)).child();
     let mut session = scope.session();
     let io = IoContext::new(&scope, &mut session);
     let dtype = DType::Primitive(PType::U64, Nullability::NonNullable);
@@ -41,6 +41,7 @@ fn ordered_tasks_recover_parallelism_and_keep_completed_results_bounded() {
     drop(pressure);
     assert!(results.next().now_or_never().is_none());
     assert!(results.next().now_or_never().is_none());
+    // Six consumers share a target of sixteen tasks, rounded up per stream.
     assert_eq!(admitted.get(), 3);
     release.send(()).unwrap();
     assert_eq!(
