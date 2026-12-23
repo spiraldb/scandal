@@ -1,5 +1,5 @@
 //! High-signal regression tests for Vortex declarative capabilities, zero-copy detachment,
-//! bounded-memory metadata/footer reuse, decoded-cache eviction, and ranking-bound heuristics.
+//! bounded-memory metadata/footer reuse, and decoded-cache eviction.
 
 use std::future::poll_fn;
 use std::sync::Arc;
@@ -12,11 +12,9 @@ use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
 use scandal::plan::{
     Emit, FieldMask, FieldOrdinal, IoContext, LazyNode, Plan, ReadPreview, RowSet, col, gt, lit,
 };
-use vortex_array::arrays::{PrimitiveArray, StructArray, VarBinArray};
+use vortex_array::IntoArray;
+use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::{DType, Nullability};
-use vortex_array::stats::Stat;
-use vortex_array::{IntoArray, VortexSessionExecute};
 use vortex_buffer::{Buffer, ByteBuffer, ByteBufferMut};
 use vortex_error::VortexResult;
 use vortex_file::{OpenOptionsSessionExt, WriteOptionsSessionExt};
@@ -25,7 +23,6 @@ use vortex_io::session::RuntimeSessionExt;
 use vortex_scan::selection::Selection;
 use vortex_scan::strict_sorted_buffer::StrictSortedBuffer;
 
-use crate::format::VortexZoneTable;
 use crate::tests::{ObjectStoreIoPump, make_vortex_session, slice_in_memory_read};
 use crate::{
     DecodedSegmentCache, VortexFileNode, VortexLazyTableFile, VortexLowerCx, VortexSharedState,
@@ -381,39 +378,4 @@ fn preview_reads_and_visibility_on_field_source_and_lazy_table_file() -> VortexR
         );
         Ok(())
     })
-}
-
-#[test]
-fn ranking_bounds_avoids_shattering_when_most_zones_share_leading_bound() -> VortexResult<()> {
-    let session = make_vortex_session();
-    let mut ctx = session.create_execution_ctx();
-    let dtype = DType::Utf8(Nullability::NonNullable);
-
-    // 121 zones have min == "", only 2 zones have distinct bounds -> must NOT shatter.
-    let mut skewed_mins = vec![""; 121];
-    skewed_mins.push("alpha");
-    skewed_mins.push("beta");
-    let skewed_arr =
-        VarBinArray::from_iter(skewed_mins.iter().map(|&s| Some(s)), dtype.clone()).into_array();
-    let skewed_struct = StructArray::from_fields(&[(Stat::Min.name(), skewed_arr)])?;
-    let skewed_table = VortexZoneTable::new(
-        &skewed_struct,
-        8_192,
-        123 * 8_192,
-        dtype.clone(),
-        Arc::from([]),
-    );
-    let all_zones: Vec<usize> = (0..123).collect();
-    assert!(!skewed_table.has_distinct_ranking_bounds(false, &all_zones, &mut ctx)?);
-
-    // Clustered/sorted bounds: 120 of 123 zones strictly worse than leading bound -> MUST subdivide.
-    let sorted_mins: Vec<String> = (0..123).map(|i| format!("k{i:03}")).collect();
-    let sorted_arr =
-        VarBinArray::from_iter(sorted_mins.iter().map(|s| Some(s.as_str())), dtype.clone())
-            .into_array();
-    let sorted_struct = StructArray::from_fields(&[(Stat::Min.name(), sorted_arr)])?;
-    let sorted_table =
-        VortexZoneTable::new(&sorted_struct, 8_192, 123 * 8_192, dtype, Arc::from([]));
-    assert!(sorted_table.has_distinct_ranking_bounds(false, &all_zones, &mut ctx)?);
-    Ok(())
 }

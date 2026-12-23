@@ -296,21 +296,23 @@ impl VortexRankedZoneSource {
         windows: &[Range<u64>],
         upper: bool,
     ) -> VortexResult<bool> {
-        let bounds = &self.window.local;
-        let mut zones = Vec::new();
-        for win in windows {
-            for z in bounds.overlapping(win.clone()) {
-                if let Some(phys) = self.window.ordinals.start.checked_add(z) {
-                    zones.push(phys);
-                }
-            }
-        }
-        zones.sort_unstable();
-        zones.dedup();
+        let Some(zones) =
+            self.window
+                .local
+                .ranking_zones(windows, self.window.ordinals.start, upper)
+        else {
+            return Ok(false);
+        };
         let mut ctx = self.session.create_execution_ctx();
-        self.table
-            .columns
-            .has_distinct_ranking_bounds(upper, &zones, &mut ctx)
+        let table = &self.table.columns;
+        if let Some(column) = table.ranking_bound_column(upper, &mut ctx)? {
+            return zones.should_split_column(column, &mut ctx);
+        }
+        // Mixed stored and bounded statistics require per-zone extraction.
+        zones.should_split_scalars(|z| {
+            let stats = table.stat_at(z, &mut ctx)?;
+            Ok(if upper { stats.max } else { stats.min })
+        })
     }
 }
 

@@ -25,6 +25,8 @@ pub(crate) mod partitions;
 #[cfg(feature = "merge")]
 pub(crate) mod prefix;
 pub mod probe;
+mod ranking;
+pub use ranking::RankingZones;
 #[cfg(any(feature = "probe", feature = "merge"))]
 pub mod row_key;
 pub mod row_set;
