@@ -480,11 +480,7 @@ impl LazyNode for PendingPages {
                     layout.builder.morsels,
                 );
                 let object = layout.builder.object_id;
-                let deferred = if !request.open_conjuncts().is_empty() {
-                    pages.defer(base, base_pi, id, &leaves.filter, self.refined.is_none())
-                } else {
-                    None
-                };
+                let deferred = pages.defer(request, base, base_pi, id, &leaves.filter);
                 pages.describe_neighbors(
                     object,
                     base,

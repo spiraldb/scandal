@@ -6,6 +6,8 @@
 
 Put a decision and its oracle together in Scandal. Use [morsel tests](../crates/scandal/src/kernel/morsel/tests.rs) for window sizing, [page cuts](../crates/scandal/src/kernel/morsel/pages/tests.rs) for fragmented runs, [demand tests](../crates/scandal/src/plan/demand/tests.rs) for required fields, and [delete tests](../crates/scandal/src/plan/preload_deletes.rs) for admission and visibility. Test a format when the failure depends on how it interprets a file, exposes evidence or maps coordinates. For example, Parquet checks irregular physical offsets and Scandal checks the windows produced from those offsets.
 
+Use [page demand tests](../crates/scandal/src/format/request/pages/tests.rs) for refinement order and progress, [boundary cache tests](../crates/scandal/src/cache/boundary.rs) for FIFO admission and [decoded segment tests](../crates/scandal/src/cache/decoded/tests.rs) for reuse and eviction. Check [window construction](../crates/scandal/src/kernel/row_set/window.rs) against [physical membership](../crates/scandal/src/plan/restriction/window.rs). Keep [Parquet index reads](../crates/scandal-parquet/src/format/tests/acquisition/refinement.rs) and [page buffer ownership](../crates/scandal-parquet/src/pages/tests.rs) with the adapter.
+
 ## What it generates
 
 Each seed draws a swarm (the allowed node kinds, types, operators and features), then a case:
