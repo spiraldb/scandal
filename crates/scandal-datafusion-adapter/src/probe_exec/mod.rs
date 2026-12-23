@@ -824,10 +824,10 @@ fn eval_key_array(
 }
 
 fn sort_and_dedup<K: ProbeKey + Ord>(keys: &mut Vec<K>, dir: SortDirection) {
-    keys.sort_by(|a, b| match dir {
-        SortDirection::Ascending => a.cmp(b),
-        SortDirection::Descending => b.cmp(a),
-    });
+    match dir {
+        SortDirection::Ascending => keys.sort_unstable(),
+        SortDirection::Descending => keys.sort_unstable_by(|a, b| b.cmp(a)),
+    }
     keys.dedup();
 }
 
@@ -836,7 +836,8 @@ fn extract_sorted_keys_i64(
     expr: &Arc<dyn PhysicalExpr>,
     dir: SortDirection,
 ) -> DFResult<(Vec<i64>, bool)> {
-    let mut keys = Vec::new();
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    let mut keys = Vec::with_capacity(total_rows);
     let mut has_null = false;
     for b in batches {
         let raw = eval_key_array(b, expr)?;
@@ -845,13 +846,15 @@ fn extract_sorted_keys_i64(
         } else {
             arrow_cast::cast(raw.as_ref(), &DataType::Int64).map_err(DataFusionError::from)?
         };
-        if arr.null_count() > 0 {
-            has_null = true;
-        }
         let prim = arr.as_primitive::<Int64Type>();
-        for i in 0..prim.len() {
-            if prim.is_valid(i) {
-                keys.push(prim.value(i));
+        if arr.null_count() == 0 {
+            keys.extend_from_slice(prim.values());
+        } else {
+            has_null = true;
+            for i in 0..prim.len() {
+                if prim.is_valid(i) {
+                    keys.push(prim.value(i));
+                }
             }
         }
     }
@@ -864,18 +867,21 @@ fn extract_sorted_keys_i32(
     expr: &Arc<dyn PhysicalExpr>,
     dir: SortDirection,
 ) -> DFResult<(Vec<i32>, bool)> {
-    let mut keys = Vec::new();
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    let mut keys = Vec::with_capacity(total_rows);
     let mut has_null = false;
     for b in batches {
         let raw = eval_key_array(b, expr)?;
-        if raw.null_count() > 0 {
-            has_null = true;
-        }
         if raw.data_type() == &DataType::Date32 {
             let prim = raw.as_primitive::<Date32Type>();
-            for i in 0..prim.len() {
-                if prim.is_valid(i) {
-                    keys.push(prim.value(i));
+            if raw.null_count() == 0 {
+                keys.extend_from_slice(prim.values());
+            } else {
+                has_null = true;
+                for i in 0..prim.len() {
+                    if prim.is_valid(i) {
+                        keys.push(prim.value(i));
+                    }
                 }
             }
         } else {
@@ -885,9 +891,14 @@ fn extract_sorted_keys_i32(
                 arrow_cast::cast(raw.as_ref(), &DataType::Int32).map_err(DataFusionError::from)?
             };
             let prim = arr.as_primitive::<Int32Type>();
-            for i in 0..prim.len() {
-                if prim.is_valid(i) {
-                    keys.push(prim.value(i));
+            if arr.null_count() == 0 {
+                keys.extend_from_slice(prim.values());
+            } else {
+                has_null = true;
+                for i in 0..prim.len() {
+                    if prim.is_valid(i) {
+                        keys.push(prim.value(i));
+                    }
                 }
             }
         }
@@ -901,7 +912,8 @@ fn extract_sorted_keys_u64(
     expr: &Arc<dyn PhysicalExpr>,
     dir: SortDirection,
 ) -> DFResult<(Vec<u64>, bool)> {
-    let mut keys = Vec::new();
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    let mut keys = Vec::with_capacity(total_rows);
     let mut has_null = false;
     for b in batches {
         let raw = eval_key_array(b, expr)?;
@@ -910,13 +922,15 @@ fn extract_sorted_keys_u64(
         } else {
             arrow_cast::cast(raw.as_ref(), &DataType::UInt64).map_err(DataFusionError::from)?
         };
-        if arr.null_count() > 0 {
-            has_null = true;
-        }
         let prim = arr.as_primitive::<UInt64Type>();
-        for i in 0..prim.len() {
-            if prim.is_valid(i) {
-                keys.push(prim.value(i));
+        if arr.null_count() == 0 {
+            keys.extend_from_slice(prim.values());
+        } else {
+            has_null = true;
+            for i in 0..prim.len() {
+                if prim.is_valid(i) {
+                    keys.push(prim.value(i));
+                }
             }
         }
     }
@@ -929,7 +943,8 @@ fn extract_sorted_keys_f64(
     expr: &Arc<dyn PhysicalExpr>,
     dir: SortDirection,
 ) -> DFResult<(Vec<f64>, bool)> {
-    let mut keys = Vec::new();
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    let mut keys = Vec::with_capacity(total_rows);
     let mut has_null = false;
     for b in batches {
         let raw = eval_key_array(b, expr)?;
@@ -938,17 +953,19 @@ fn extract_sorted_keys_f64(
         } else {
             arrow_cast::cast(raw.as_ref(), &DataType::Float64).map_err(DataFusionError::from)?
         };
-        if arr.null_count() > 0 {
-            has_null = true;
-        }
         let prim = arr.as_primitive::<Float64Type>();
-        for i in 0..prim.len() {
-            if prim.is_valid(i) {
-                keys.push(prim.value(i));
+        if arr.null_count() == 0 {
+            keys.extend_from_slice(prim.values());
+        } else {
+            has_null = true;
+            for i in 0..prim.len() {
+                if prim.is_valid(i) {
+                    keys.push(prim.value(i));
+                }
             }
         }
     }
-    keys.sort_by(|a, b| match dir {
+    keys.sort_unstable_by(|a, b| match dir {
         SortDirection::Ascending => a.total_cmp(b),
         SortDirection::Descending => b.total_cmp(a),
     });
@@ -961,18 +978,21 @@ fn extract_sorted_keys_bytes(
     expr: &Arc<dyn PhysicalExpr>,
     dir: SortDirection,
 ) -> DFResult<(Vec<Vec<u8>>, bool)> {
-    let mut keys: Vec<Vec<u8>> = Vec::new();
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    let mut keys: Vec<Vec<u8>> = Vec::with_capacity(total_rows);
     let mut has_null = false;
     for b in batches {
         let raw = eval_key_array(b, expr)?;
-        if raw.null_count() > 0 {
-            has_null = true;
-        }
         if raw.data_type() == &DataType::Utf8View {
             let sv = raw.as_string_view();
-            for i in 0..sv.len() {
-                if sv.is_valid(i) {
-                    keys.push(sv.value(i).as_bytes().to_vec());
+            if raw.null_count() == 0 {
+                keys.extend((0..sv.len()).map(|i| sv.value(i).as_bytes().to_vec()));
+            } else {
+                has_null = true;
+                for i in 0..sv.len() {
+                    if sv.is_valid(i) {
+                        keys.push(sv.value(i).as_bytes().to_vec());
+                    }
                 }
             }
         } else {
@@ -982,9 +1002,14 @@ fn extract_sorted_keys_bytes(
                 arrow_cast::cast(raw.as_ref(), &DataType::Utf8).map_err(DataFusionError::from)?
             };
             let s = arr.as_string::<i32>();
-            for i in 0..s.len() {
-                if s.is_valid(i) {
-                    keys.push(s.value(i).as_bytes().to_vec());
+            if arr.null_count() == 0 {
+                keys.extend((0..s.len()).map(|i| s.value(i).as_bytes().to_vec()));
+            } else {
+                has_null = true;
+                for i in 0..s.len() {
+                    if s.is_valid(i) {
+                        keys.push(s.value(i).as_bytes().to_vec());
+                    }
                 }
             }
         }

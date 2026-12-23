@@ -196,6 +196,12 @@ pub(super) fn physical_expr_options(
 #[derive(Clone, Debug)]
 pub(super) struct DataFusionExprFn;
 
+/// Returns `true` if any node in `expr` is an opaque [`DataFusionExprFn`] that would require an
+/// Arrow↔Vortex roundtrip per batch.
+pub(crate) fn expr_contains_opaque(expr: &Expression) -> bool {
+    expr.contains::<DataFusionExprFn>().unwrap_or(false)
+}
+
 impl ScalarFnVTable for DataFusionExprFn {
     type Options = PhysicalExprOptions;
 

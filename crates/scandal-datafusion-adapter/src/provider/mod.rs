@@ -13,7 +13,7 @@ use std::sync::Arc;
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::{Result as DFResult, Statistics};
+use datafusion::common::{DFSchema, Result as DFResult, Statistics};
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use rustc_hash::FxHashMap;
@@ -23,7 +23,7 @@ use scandal_tokio::ScanRuntime;
 use vortex_session::VortexSession;
 
 use crate::exec::ScandalExec;
-use crate::expr::{TranslatedFilter, translate_logical_expr};
+use crate::expr::{TranslatedFilter, translate_logical_expr_with_cached};
 pub use builder::resolve_entry_size;
 pub(crate) use builder::{build_schema_statistics, vortex_to_df_err};
 use builder::{extract_column_facts, normalize_exposed_schema};
@@ -42,6 +42,7 @@ pub struct ScandalTableProvider {
     table: ScandalTable,
     storage: ScandalStorage,
     schema: SchemaRef,
+    df_schema: Option<Arc<DFSchema>>,
     cardinality: Cardinality,
     total_bytes: u64,
     lazy_files: bool,
@@ -129,10 +130,14 @@ impl ScandalTableProvider {
             }
             _ => Arc::default(),
         };
+        let df_schema = DFSchema::try_from(Arc::clone(&final_schema))
+            .ok()
+            .map(Arc::new);
         Ok(Self {
             table,
             storage: storage.bind(config.runtime.as_ref()),
             schema: final_schema,
+            df_schema,
             cardinality: match live {
                 Cardinality::Exact(_) => live,
                 Cardinality::Estimate(_) => Cardinality::Estimate(total_rows),
@@ -229,15 +234,28 @@ impl TableProvider for ScandalTableProvider {
         &self,
         filters: &[&Expr],
     ) -> DFResult<Vec<TableProviderFilterPushDown>> {
+        let Some(df_schema) = &self.df_schema else {
+            return Ok(vec![
+                TableProviderFilterPushDown::Unsupported;
+                filters.len()
+            ]);
+        };
+        let table_dtype = self.table.plan().dtype();
         Ok(filters
             .iter()
-            .map(
-                |f| match translate_logical_expr(f, self.schema.as_ref(), &self.vortex_session) {
+            .map(|f| {
+                match translate_logical_expr_with_cached(
+                    f,
+                    self.schema.as_ref(),
+                    df_schema,
+                    table_dtype,
+                    &self.vortex_session,
+                ) {
                     TranslatedFilter::Exact(_) => TableProviderFilterPushDown::Exact,
                     TranslatedFilter::Inexact(_) => TableProviderFilterPushDown::Inexact,
                     TranslatedFilter::Unsupported => TableProviderFilterPushDown::Unsupported,
-                },
-            )
+                }
+            })
             .collect())
     }
 
@@ -255,10 +273,21 @@ impl TableProvider for ScandalTableProvider {
 
         let mut pushed_predicates = Vec::new();
         let mut unsupported = false;
+        let table_dtype = self.table.plan().dtype();
         for f in filters {
-            match translate_logical_expr(f, self.schema.as_ref(), &self.vortex_session)
-                .into_predicate()
-            {
+            let translated =
+                self.df_schema
+                    .as_ref()
+                    .map_or(TranslatedFilter::Unsupported, |df_schema| {
+                        translate_logical_expr_with_cached(
+                            f,
+                            self.schema.as_ref(),
+                            df_schema,
+                            table_dtype,
+                            &self.vortex_session,
+                        )
+                    });
+            match translated.into_predicate() {
                 Some(pred) => pushed_predicates.push(pred),
                 None => unsupported = true,
             }

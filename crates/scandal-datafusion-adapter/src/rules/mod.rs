@@ -254,6 +254,9 @@ pub(crate) const fn supports_minmax_or_count_col(dt: &DataType) -> bool {
             | DataType::UInt64
             | DataType::Float32
             | DataType::Float64
+            | DataType::Decimal32(_, _)
+            | DataType::Decimal64(_, _)
+            | DataType::Decimal128(_, _)
             | DataType::Date32
             | DataType::Date64
             | DataType::Timestamp(_, _)

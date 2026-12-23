@@ -16,6 +16,7 @@ use datafusion::physical_plan::joins::HashJoinExec;
 use datafusion::physical_plan::limit::LocalLimitExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 
+use crate::exec::ScandalProjectExec;
 use crate::{ScandalExec, ScandalUnnestExec};
 
 #[derive(Debug)]
@@ -59,14 +60,22 @@ impl RestoreFetch {
     ) -> Result<(Transformed<Plan>, bool)> {
         // A delegated downcast would discard the wrapper when replacing the node.
         let concrete = plan.as_ref() as &dyn Any;
-        if let Some(rows) = budget
-            && let Some(scan) = concrete.downcast_ref::<ScandalExec>()
-            && let Some(limited) = scan.with_shared_budget(rows)
-        {
-            return Ok((Transformed::yes(Arc::new(limited)), true));
+        if let Some(rows) = budget {
+            if let Some(scan) = concrete.downcast_ref::<ScandalExec>()
+                && let Some(limited) = scan.with_shared_budget(rows)
+            {
+                return Ok((Transformed::yes(Arc::new(limited)), true));
+            }
+            if let Some(proj) = concrete.downcast_ref::<ScandalProjectExec>()
+                && let Some(limited) = proj.with_shared_budget(rows)
+            {
+                return Ok((Transformed::yes(Arc::new(limited)), true));
+            }
         }
         let child_budget = Self::child_budget(plan.as_ref(), budget);
-        let mut has_scan = plan.is::<ScandalExec>() || plan.is::<ScandalUnnestExec>();
+        let mut has_scan = plan.is::<ScandalExec>()
+            || plan.is::<ScandalProjectExec>()
+            || plan.is::<ScandalUnnestExec>();
         let guards_child = concrete.is::<LocalLimitExec>();
         let rewritten = plan.map_children(|child| {
             let (child, found) = Self::rewrite(child, guards_child, child_budget)?;

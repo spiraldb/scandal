@@ -9,7 +9,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field as ArrowField, SchemaRef};
 use datafusion::common::{DataFusionError, Result as DFResult};
-use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, Partitioning};
+use datafusion::physical_expr::{ConstExpr, EquivalenceProperties, LexOrdering, Partitioning};
 use datafusion::physical_plan::PlanProperties;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType, SchedulingType};
 
@@ -458,16 +458,20 @@ pub(super) fn try_dummy_non_null_array(dt: &DataType, len: usize) -> Option<Arro
 }
 
 pub(crate) fn build_plan_properties(schema: &SchemaRef, partitions: usize) -> PlanProperties {
-    build_plan_properties_with_ordering(schema, partitions, None)
+    build_plan_properties_with_ordering(schema, partitions, None, Vec::new())
 }
 
 pub(super) fn build_plan_properties_with_ordering(
     schema: &SchemaRef,
     partitions: usize,
     ordering: Option<LexOrdering>,
+    constants: Vec<ConstExpr>,
 ) -> PlanProperties {
     let p = partitions.max(1);
-    let eq = EquivalenceProperties::new_with_orderings(Arc::clone(schema), ordering);
+    let mut eq = EquivalenceProperties::new_with_orderings(Arc::clone(schema), ordering);
+    if !constants.is_empty() {
+        let _ = eq.add_constants(constants);
+    }
     PlanProperties::new(
         eq,
         Partitioning::UnknownPartitioning(p),

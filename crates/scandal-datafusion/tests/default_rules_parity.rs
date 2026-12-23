@@ -806,7 +806,9 @@ async fn reuse_grouped_sums_preserves_decimal_type_and_join_multiplicity() -> DF
                WHERE d.k IN (SELECT k FROM fact GROUP BY k HAVING SUM(amount) > 0)
                GROUP BY d.k";
     let scans = |plan: &str| {
-        plan.matches("ScandalExec:").count() + plan.matches("ScandalGroupByExec:").count()
+        plan.matches("ScandalExec:").count()
+            + plan.matches("ScandalProjectExec:").count()
+            + plan.matches("ScandalGroupByExec:").count()
     };
     let plan = physical_plan_string(&ctx, sql).await?;
     assert_eq!(scans(&plan), 1, "{plan}");
@@ -890,7 +892,9 @@ async fn share_existence_checks_preserves_duplicates_and_null_semantics() -> DFR
                AND NOT EXISTS (SELECT 1 FROM r b WHERE b.k = c.k AND b.val <> c.val
                                AND b.end_date > b.start_date)";
     let scans = |plan: &str| {
-        plan.matches("ScandalExec:").count() + plan.matches("ScandalGroupByExec:").count()
+        plan.matches("ScandalExec:").count()
+            + plan.matches("ScandalProjectExec:").count()
+            + plan.matches("ScandalGroupByExec:").count()
     };
     let plan = physical_plan_string(&ctx, sql).await?;
     assert_eq!(scans(&plan), 2, "{plan}");

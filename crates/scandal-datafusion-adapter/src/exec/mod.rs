@@ -41,7 +41,7 @@ use crate::expr::{
     OpenTimeDynamicPruning, PushedPredicate, contains_dynamic_filter,
     convert_dynamic_filter_to_vortex, dynamic_conjuncts, extract_dynamic_field_ordinals,
     extract_open_time_dynamic_pruning, rebind_columns, remap_physical_expr_to_table,
-    translate_physical_expr,
+    translate_physical_expr_with_dtype,
 };
 use crate::provider::{
     ScandalStorage, ScandalTable, ScandalTableConfig, build_schema_statistics, vortex_to_df_err,
@@ -99,6 +99,7 @@ pub struct ScandalExec {
     kv_cache: Option<Arc<ScanKvCache>>,
     config: ScandalTableConfig,
     vortex_session: VortexSession,
+    row_export: Arc<arrow_stream::RowExport>,
     cache: Arc<PlanProperties>,
     streams: ScanStreams,
     init_exec: Arc<std::sync::OnceLock<Arc<Self>>>,
@@ -157,8 +158,16 @@ impl ScandalExec {
             &table_schema,
             &projected_schema,
             &projection,
+            &pushed_predicates,
+            &vortex_session,
             partitions,
         );
+        let row_export = Arc::new(arrow_stream::RowExport::new(
+            Arc::clone(&projected_schema),
+            Arc::clone(&col_perm),
+            is_identity_perm,
+            &vortex_session,
+        ));
         let metrics = ExecutionPlanMetricsSet::new();
         let streams = ScanStreams::new(&metrics);
 
@@ -199,6 +208,7 @@ impl ScandalExec {
             kv_cache,
             config,
             vortex_session,
+            row_export,
             cache,
             streams,
             init_exec: Arc::new(std::sync::OnceLock::new()),
@@ -422,6 +432,12 @@ impl ScandalExec {
         next.col_perm = Arc::from(perm_vec);
         next.is_identity_perm = is_identity_perm;
         next.with_row_address = with_row_address;
+        next.row_export = Arc::new(arrow_stream::RowExport::new(
+            Arc::clone(&next.projected_schema),
+            Arc::clone(&next.col_perm),
+            next.is_identity_perm,
+            &next.vortex_session,
+        ));
         next.refresh_properties();
         Ok(next)
     }
@@ -517,6 +533,12 @@ impl ScandalExec {
         next.projection = identity;
         next.col_perm = col_perm;
         next.is_identity_perm = true;
+        next.row_export = Arc::new(arrow_stream::RowExport::new(
+            Arc::clone(&next.projected_schema),
+            Arc::clone(&next.col_perm),
+            true,
+            &next.vortex_session,
+        ));
         next.pushed_predicates = pushed_predicates;
         next.dynamic_filters = dynamic_filters;
         next.limit = None;
@@ -583,6 +605,7 @@ impl ScandalExec {
             kv_cache: self.kv_cache.as_ref().map(Arc::clone),
             config: self.config.clone(),
             vortex_session: self.vortex_session.clone(),
+            row_export: Arc::clone(&self.row_export),
             cache: Arc::clone(&self.cache),
             streams,
             init_exec: Arc::new(std::sync::OnceLock::new()),
@@ -1067,10 +1090,11 @@ impl ExecutionPlan for ScandalExec {
                             }
                         }
                     } else {
-                        let translated = translate_physical_expr(
+                        let translated = translate_physical_expr_with_dtype(
                             conjunct,
                             &updated.projection,
                             updated.table_schema.as_ref(),
+                            updated.table.plan().dtype(),
                             &updated.vortex_session,
                         );
                         if let Some(pred) = translated.into_predicate() {
@@ -1085,10 +1109,11 @@ impl ExecutionPlan for ScandalExec {
                 continue;
             }
 
-            let translated = translate_physical_expr(
+            let translated = translate_physical_expr_with_dtype(
                 &expr,
                 &updated.projection,
                 updated.table_schema.as_ref(),
+                updated.table.plan().dtype(),
                 &updated.vortex_session,
             );
             results.push(if translated.is_exact() {
@@ -1106,6 +1131,7 @@ impl ExecutionPlan for ScandalExec {
 
         let mut prop = FilterPushdownPropagation::with_parent_pushdown_result(results);
         if changed {
+            updated.refresh_properties();
             prop = prop.with_updated_node(Arc::new(updated) as Arc<dyn ExecutionPlan>);
         }
         Ok(prop)
@@ -1168,22 +1194,11 @@ impl ExecutionPlan for ScandalExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let projected_schema = Arc::clone(&self.projected_schema);
-        let col_perm = Arc::clone(&self.col_perm);
-        let is_identity_perm = self.is_identity_perm;
         self.streams.execute(
             partition,
             self.output_partitions,
             &self.metrics,
-            ScanOutput::rows(
-                arrow_stream::RowExport::new(
-                    projected_schema,
-                    col_perm,
-                    is_identity_perm,
-                    &self.vortex_session,
-                ),
-                &context,
-            ),
+            ScanOutput::rows(Arc::clone(&self.row_export), &context),
             || {
                 let exec = Arc::clone(self.init_exec.get_or_init(|| Arc::new(self.fresh_clone())));
                 async move { exec.init_shared_state(&context) }

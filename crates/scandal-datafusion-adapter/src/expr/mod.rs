@@ -7,7 +7,9 @@ mod decimal;
 mod dynamic;
 mod membership;
 mod opaque;
+mod string_prefix;
 mod topk;
+mod wrapping_math;
 
 #[cfg(test)]
 mod tests;
@@ -48,7 +50,9 @@ pub(crate) use hash_lookup::register as register_hash_lookup;
 pub(crate) use membership::df_scalar_to_vortex_for_field;
 use membership::try_translate_pure_col_in_list;
 use opaque::DataFusionExprFn;
-pub(crate) use opaque::opaque_expr;
+pub(crate) use opaque::{expr_contains_opaque, opaque_expr};
+use string_prefix::{try_translate_substr_prefix, unwrap_lossless_string_binary_casts};
+pub(crate) use wrapping_math::{WrappingIntMath, WrappingIntOp, rewrite_wrapping_int_math};
 
 #[inline]
 fn expr_any(expr: &Arc<dyn PhysicalExpr>) -> &dyn Any {
@@ -173,12 +177,27 @@ pub fn translate_logical_expr(
     let Ok(df_schema) = DFSchema::try_from(table_schema.clone()) else {
         return TranslatedFilter::Unsupported;
     };
-    let props = ExecutionProps::new();
-    let planning_ctx = PhysicalPlanningContext::default();
-    let Ok(phys) = create_physical_expr(expr, &df_schema, &props, &planning_ctx) else {
+    let Ok(table_dtype) = session.arrow().from_arrow_schema(table_schema) else {
         return TranslatedFilter::Unsupported;
     };
-    translate_remapped_physical_expr(&phys, table_schema, session)
+    translate_logical_expr_with_cached(expr, table_schema, &df_schema, &table_dtype, session)
+}
+
+/// Translates a DataFusion logical [`Expr`] reusing a pre-built `DFSchema` and Vortex `table_dtype`.
+#[must_use]
+pub(crate) fn translate_logical_expr_with_cached(
+    expr: &Expr,
+    table_schema: &Schema,
+    df_schema: &DFSchema,
+    table_dtype: &DType,
+    session: &VortexSession,
+) -> TranslatedFilter {
+    let props = ExecutionProps::new();
+    let planning_ctx = PhysicalPlanningContext::default();
+    let Ok(phys) = create_physical_expr(expr, df_schema, &props, &planning_ctx) else {
+        return TranslatedFilter::Unsupported;
+    };
+    translate_remapped_physical_expr_with_dtype(&phys, table_schema, table_dtype, session)
 }
 
 /// Translates a DataFusion physical [`PhysicalExpr`] (whose column indices refer to `projection`
@@ -190,27 +209,40 @@ pub fn translate_physical_expr(
     table_schema: &Schema,
     session: &VortexSession,
 ) -> TranslatedFilter {
+    let Ok(table_dtype) = session.arrow().from_arrow_schema(table_schema) else {
+        return TranslatedFilter::Unsupported;
+    };
+    translate_physical_expr_with_dtype(expr, projection, table_schema, &table_dtype, session)
+}
+
+/// Translates a DataFusion physical [`PhysicalExpr`] reusing a pre-converted Vortex `table_dtype`.
+#[must_use]
+pub(crate) fn translate_physical_expr_with_dtype(
+    expr: &Arc<dyn PhysicalExpr>,
+    projection: &[usize],
+    table_schema: &Schema,
+    table_dtype: &DType,
+    session: &VortexSession,
+) -> TranslatedFilter {
     let Some(remapped) = remap_physical_expr_to_table(expr, projection, table_schema) else {
         return TranslatedFilter::Unsupported;
     };
-    translate_remapped_physical_expr(&remapped, table_schema, session)
+    translate_remapped_physical_expr_with_dtype(&remapped, table_schema, table_dtype, session)
 }
 
-fn translate_remapped_physical_expr(
+fn translate_remapped_physical_expr_with_dtype(
     remapped: &Arc<dyn PhysicalExpr>,
     table_schema: &Schema,
+    table_dtype: &DType,
     session: &VortexSession,
 ) -> TranslatedFilter {
     if contains_dynamic_filter(remapped) {
         return TranslatedFilter::Unsupported;
     }
 
-    let Ok(table_dtype) = session.arrow().from_arrow_schema(table_schema) else {
-        return TranslatedFilter::Unsupported;
-    };
     split_physical_conjunction(remapped)
         .into_iter()
-        .map(|leaf| translate_leaf(leaf, table_schema, &table_dtype, session))
+        .map(|leaf| translate_leaf(leaf, table_schema, table_dtype, session))
         .reduce(combine_and)
         .unwrap_or(TranslatedFilter::Unsupported)
 }
@@ -221,14 +253,18 @@ fn translate_leaf(
     table_dtype: &DType,
     session: &VortexSession,
 ) -> TranslatedFilter {
+    let remapped = unwrap_lossless_string_binary_casts(remapped, table_schema);
     if let Some(in_list_filter) =
-        try_translate_pure_col_in_list(remapped, table_schema, table_dtype, session)
+        try_translate_pure_col_in_list(&remapped, table_schema, table_dtype, session)
     {
         return in_list_filter;
     }
-    let Ok(Some(vx_expr)) = convert_table_expr(remapped, table_schema, session) else {
+    if let Some(substr_filter) = try_translate_substr_prefix(&remapped, table_schema, table_dtype) {
+        return substr_filter;
+    }
+    let Ok(Some(vx_expr)) = convert_table_expr(&remapped, table_schema, session) else {
         return try_translate_decimal_cast_comparison(
-            remapped,
+            &remapped,
             table_schema,
             table_dtype,
             &ExpressionConverter::new(session.clone()),
@@ -242,7 +278,7 @@ fn translate_leaf(
         return TranslatedFilter::Unsupported;
     }
 
-    let mut cols: Vec<FieldOrdinal> = collect_columns(remapped)
+    let mut cols: Vec<FieldOrdinal> = collect_columns(&remapped)
         .into_iter()
         .filter_map(|c| {
             let idx = c.index();
@@ -341,6 +377,13 @@ const fn is_lossless_string_view_cast(dt: &DataType) -> bool {
     matches!(
         dt,
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    )
+}
+
+const fn is_lossless_binary_cast(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView
     )
 }
 

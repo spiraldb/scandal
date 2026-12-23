@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
-use datafusion::common::{DataFusionError, Result as DFResult};
+use datafusion::common::{DFSchema, DataFusionError, Result as DFResult};
 use futures::{StreamExt, TryStreamExt, stream};
 use rustc_hash::FxHashMap;
 use scandal::format::{Directory, FileFormat};
@@ -168,10 +168,12 @@ impl ScandalTableProvider {
                 .with_deletes(may_have_deletes);
         let total_bytes = storage.total_bytes();
 
+        let df_schema = DFSchema::try_from(Arc::clone(&schema)).ok().map(Arc::new);
         Ok(Self {
             table,
             storage,
             schema,
+            df_schema,
             cardinality,
             total_bytes,
             lazy_files: false,

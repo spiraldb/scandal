@@ -51,6 +51,7 @@ fn grouped_sum_and_avg_distinguish_empty_from_zero() -> TestResult {
             expr: get_item("x", root()),
             cols: Arc::from([FieldOrdinal(0)]),
             non_null: false,
+            sum_data_type: DataType::Float64,
         },
     ];
     let mut requests = Vec::new();

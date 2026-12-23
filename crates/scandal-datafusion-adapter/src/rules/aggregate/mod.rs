@@ -175,14 +175,32 @@ impl PhysicalOptimizerRule for AggregatePushdownRule {
                     } else {
                         AggOutput::Final
                     };
-                    let Some(lowered) = try_lower_aggs_full(
+                    let lowered = try_lower_aggs_full(
                         agg_exec.aggr_expr(),
                         output,
                         &scandal_exec,
                         proj_exprs.as_deref(),
-                    )?
-                    else {
-                        return Ok(Transformed::no(node));
+                    )?;
+                    let (lowered, wrap_single_in_final) = match lowered {
+                        Some(lowered) => (lowered, matches!(output, AggOutput::Streamed)),
+                        None if *agg_exec.mode() == AggregateMode::Single
+                            && matches!(output, AggOutput::Final) =>
+                        {
+                            // Single-partition Decimal AVG uses Partial states (count + sum)
+                            // followed by a 1-row DataFusion Final merge for exact DecimalAverager
+                            // precision/rounding parity.
+                            let Some(partial_lowered) = try_lower_aggs_full(
+                                agg_exec.aggr_expr(),
+                                AggOutput::Partial,
+                                &scandal_exec,
+                                proj_exprs.as_deref(),
+                            )?
+                            else {
+                                return Ok(Transformed::no(node));
+                            };
+                            (partial_lowered, true)
+                        }
+                        None => return Ok(Transformed::no(node)),
                     };
                     let out_parts = if is_partial {
                         agg_exec.properties().partitioning.partition_count().max(1)
@@ -190,8 +208,9 @@ impl PhysicalOptimizerRule for AggregatePushdownRule {
                         1
                     };
                     // DataFusion may have combined Partial and Final for a single
-                    // partition. A stream of sets still needs a final union.
-                    if matches!(output, AggOutput::Streamed) {
+                    // partition. Streamed DISTINCT sets and Decimal AVG states still
+                    // need a final merge.
+                    if wrap_single_in_final {
                         let mut states = Vec::with_capacity(lowered.len());
                         for agg in agg_exec.aggr_expr() {
                             states.extend(agg.state_fields()?);

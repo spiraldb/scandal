@@ -54,10 +54,26 @@ fn sum_state(column: &ArrowArrayRef, target: &Field) -> DFResult<ArrowArrayRef> 
         )));
     }
     let empty = flag("is_empty")?;
-    if empty.true_count() == 0 {
-        return reconcile_column_array(sum, target);
+    let sum_arr = if empty.true_count() == 0 {
+        Arc::clone(sum)
+    } else {
+        nullif(sum.as_ref(), empty)?
+    };
+    if sum_arr.data_type() == target.data_type() {
+        return Ok(sum_arr);
     }
-    reconcile_column_array(&nullif(sum.as_ref(), empty)?, target)
+    if matches!(
+        target.data_type(),
+        DataType::Decimal32(_, _) | DataType::Decimal64(_, _) | DataType::Decimal128(_, _)
+    ) {
+        let opts = arrow_cast::CastOptions {
+            safe: false,
+            ..Default::default()
+        };
+        return arrow_cast::cast_with_options(sum_arr.as_ref(), target.data_type(), &opts)
+            .map_err(DataFusionError::from);
+    }
+    reconcile_column_array(&sum_arr, target)
 }
 
 pub(super) fn convert_raw_group_by_record_batch(

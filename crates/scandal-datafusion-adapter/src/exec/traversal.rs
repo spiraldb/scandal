@@ -2,17 +2,25 @@
 
 use std::sync::Arc;
 
-use arrow_schema::{Schema, SchemaRef, SortOptions};
+use arrow_schema::{DataType, Field as ArrowField, Schema, SchemaRef, SortOptions};
+use datafusion::common::ScalarValue;
 use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+use datafusion::physical_expr::{AcrossPartitions, ConstExpr, LexOrdering, PhysicalSortExpr};
 use datafusion::physical_plan::PlanProperties;
+use scandal::compile::MembershipClause;
 use scandal::format::{ScanRequirements, ZoneRankingHint};
 use scandal::kernel::{NullsOrder, SortDirection};
 use scandal::operator::scan::ScanOrder;
 use scandal::plan::{ColumnOrdering, FieldOrdinal};
+use vortex_array::arrays::ConstantArray;
+use vortex_array::scalar::Scalar;
+use vortex_array::{IntoArray, VortexSessionExecute};
+use vortex_arrow::ExecuteArrowExt;
+use vortex_session::VortexSession;
 
 use super::stream::build_plan_properties_with_ordering;
 use super::{ScandalExec, ScandalTable};
+use crate::expr::PushedPredicate;
 
 #[derive(Clone, Debug)]
 pub(super) enum Traversal {
@@ -21,12 +29,15 @@ pub(super) enum Traversal {
 }
 
 impl Traversal {
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn properties(
         &self,
         table: &ScandalTable,
         schema: &Schema,
         projected: &SchemaRef,
         projection: &[usize],
+        pushed_predicates: &[PushedPredicate],
+        session: &VortexSession,
         partitions: usize,
     ) -> Arc<PlanProperties> {
         let ordering = if partitions == 1 && matches!(self, Self::Unordered) {
@@ -37,8 +48,15 @@ impl Traversal {
         } else {
             None
         };
+        let constants = extract_exact_predicate_constants(
+            table.plan().dtype(),
+            pushed_predicates,
+            projected,
+            projection,
+            session,
+        );
         Arc::new(build_plan_properties_with_ordering(
-            projected, partitions, ordering,
+            projected, partitions, ordering, constants,
         ))
     }
 
@@ -115,6 +133,8 @@ impl ScandalExec {
             &self.table_schema,
             &self.projected_schema,
             &self.projection,
+            &self.pushed_predicates,
+            &self.vortex_session,
             self.output_partitions,
         );
     }
@@ -155,6 +175,94 @@ impl ScandalExec {
         next.output_partitions = output_partitions.max(1);
         next.refresh_properties();
         next
+    }
+}
+
+/// Extracts exact single-value equality constants (`col = non_null_lit` / `col IN (lit)`) from
+/// pushed predicates without residual filters so DataFusion's `EquivalenceProperties` can simplify
+/// downstream sorts, groupings, and join orderings.
+fn extract_exact_predicate_constants(
+    table_dtype: &vortex_array::dtype::DType,
+    pushed_predicates: &[PushedPredicate],
+    projected_schema: &Schema,
+    projection: &[usize],
+    session: &VortexSession,
+) -> Vec<ConstExpr> {
+    if pushed_predicates.is_empty() || projection.is_empty() {
+        return Vec::new();
+    }
+    let mut ctx = None;
+    let mut out = Vec::new();
+    let mut seen_slots = Vec::new();
+    for pred in pushed_predicates {
+        if pred.has_residual() {
+            continue;
+        }
+        let Ok(bound) = pred.bind(table_dtype) else {
+            continue;
+        };
+        for clause in MembershipClause::extract_all(&bound) {
+            let [scalar] = clause.literals.as_slice() else {
+                continue;
+            };
+            if scalar.is_null() {
+                continue;
+            }
+            for (slot, &tbl_idx) in projection.iter().enumerate() {
+                if tbl_idx != clause.column.0 || seen_slots.contains(&slot) {
+                    continue;
+                }
+                let Some(field) = projected_schema.fields().get(slot) else {
+                    continue;
+                };
+                // Float `ZerosEqual` treats `-0.0 == +0.0`, so `x = 0.0` does not guarantee
+                // bit-identical constant values across rows.
+                if is_ambiguous_float_constant(field.data_type(), scalar) {
+                    continue;
+                }
+                let exec_ctx = ctx.get_or_insert_with(|| session.create_execution_ctx());
+                if let Some(sv) = vortex_scalar_to_df(scalar, field.as_ref(), exec_ctx) {
+                    seen_slots.push(slot);
+                    out.push(ConstExpr::new(
+                        Arc::new(Column::new(field.name(), slot)),
+                        AcrossPartitions::Uniform(Some(sv)),
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_ambiguous_float_constant(dt: &DataType, scalar: &Scalar) -> bool {
+    match dt {
+        DataType::Float16 => true,
+        DataType::Float32 => scalar
+            .as_primitive_opt()
+            .and_then(|p| p.as_::<f32>())
+            .is_none_or(|v| v == 0.0 || v.is_nan()),
+        DataType::Float64 => scalar
+            .as_primitive_opt()
+            .and_then(|p| p.as_::<f64>())
+            .is_none_or(|v| v == 0.0 || v.is_nan()),
+        _ => false,
+    }
+}
+
+fn vortex_scalar_to_df(
+    scalar: &Scalar,
+    field: &ArrowField,
+    ctx: &mut vortex_array::ExecutionCtx,
+) -> Option<ScalarValue> {
+    let arr = ConstantArray::new(scalar.clone(), 1)
+        .into_array()
+        .execute_arrow(Some(field), ctx)
+        .ok()?;
+    let sv = ScalarValue::try_from_array(&arr, 0).ok()?;
+    if sv.data_type() == *field.data_type() {
+        Some(sv)
+    } else {
+        sv.cast_to(field.data_type()).ok()
     }
 }
 

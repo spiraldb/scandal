@@ -909,3 +909,276 @@ async fn grouped_partial_pushes_down_directly_and_exports_utf8view() -> TestResu
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn literal_plus_string_group_by_and_decimal_aggregates_push_down_with_exact_parity()
+-> TestResult<()> {
+    use arrow_array::{Decimal32Array, Decimal64Array, Decimal128Array};
+
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    let batch = RecordBatch::try_from_iter([
+        (
+            "url",
+            Arc::new(StringViewArray::from(vec![
+                Some("https://a"),
+                Some("https://b"),
+                Some("https://a"),
+                None,
+                Some("https://b"),
+            ])) as ArrayRef,
+        ),
+        (
+            "d32",
+            Arc::new(
+                Decimal32Array::from(vec![Some(100), Some(250), None, Some(50), Some(-100)])
+                    .with_precision_and_scale(6, 2)?,
+            ),
+        ),
+        (
+            "d64",
+            Arc::new(
+                Decimal64Array::from(vec![Some(1000), Some(2000), Some(3000), None, Some(-500)])
+                    .with_precision_and_scale(10, 2)?,
+            ),
+        ),
+        (
+            "d128",
+            Arc::new(
+                Decimal128Array::from(vec![
+                    Some(10_000),
+                    Some(20_000),
+                    Some(30_000),
+                    Some(40_000),
+                    None,
+                ])
+                .with_precision_and_scale(15, 2)?,
+            ),
+        ),
+    ])?;
+    let input = scan_batch(&ctx, batch, false).await?;
+    let schema = input.schema();
+    let rule = AggregatePushdownRule::new();
+    let config = ConfigOptions::default();
+
+    // 1. CB-Q34 shape: `GROUP BY 1, url` with Decimal32/64/128 MIN/MAX/SUM/AVG.
+    let gby = PhysicalGroupBy::new_single(vec![
+        (lit(1_i64), "const_1".to_string()),
+        (col("url", &schema)?, "url".to_string()),
+    ]);
+    let aggs: Vec<Arc<AggregateFunctionExpr>> = vec![
+        Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![lit(1_i64)])
+                .schema(Arc::clone(&schema))
+                .alias("cnt")
+                .build()?,
+        ),
+        Arc::new(
+            AggregateExprBuilder::new(min_udaf(), vec![col("d128", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("min_d128")
+                .build()?,
+        ),
+        Arc::new(
+            AggregateExprBuilder::new(max_udaf(), vec![col("d64", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("max_d64")
+                .build()?,
+        ),
+        Arc::new(
+            AggregateExprBuilder::new(sum_udaf(), vec![col("d32", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("sum_d32")
+                .build()?,
+        ),
+        Arc::new(
+            AggregateExprBuilder::new(sum_udaf(), vec![col("d128", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("sum_d128")
+                .build()?,
+        ),
+        Arc::new(
+            AggregateExprBuilder::new(avg_udaf(), vec![col("d128", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("avg_d128")
+                .build()?,
+        ),
+    ];
+    let baseline = Arc::new(AggregateExec::try_new(
+        AggregateMode::Single,
+        gby,
+        aggs.clone(),
+        vec![None; aggs.len()],
+        Arc::clone(&input),
+        Arc::clone(&schema),
+    )?);
+    let optimized = rule.optimize(Arc::clone(&baseline) as Plan, &config)?;
+    let final_agg = optimized
+        .downcast_ref::<AggregateExec>()
+        .ok_or("expected Final wrapper around ScandalGroupByExec")?;
+    assert!(
+        final_agg.input().is::<ScandalGroupByExec>(),
+        "expected GROUP BY 1, url + Decimal aggs to push into ScandalGroupByExec, got {}",
+        final_agg.input().name()
+    );
+    let expected = collect(baseline, ctx.task_ctx()).await?;
+    let actual = collect(optimized, ctx.task_ctx()).await?;
+    let fmt = |batches: &[RecordBatch]| -> TestResult<Vec<String>> {
+        let mut lines: Vec<String> = arrow_cast::pretty::pretty_format_batches(batches)?
+            .to_string()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        lines.sort();
+        Ok(lines)
+    };
+    assert_eq!(fmt(&actual)?, fmt(&expected)?);
+
+    // 2. Ungrouped Single Decimal SUM + AVG pushes down via ScandalAggExec(Partial) + Final.
+    let ungrouped_base = aggregate(Arc::clone(&input), &schema, AggregateMode::Single, aggs)?;
+    let ungrouped_opt = rule.optimize(Arc::clone(&ungrouped_base), &config)?;
+    assert!(
+        ungrouped_opt.children()[0].is::<ScandalAggExec>(),
+        "expected ScandalAggExec beneath Final for ungrouped Decimal AVG, got {}",
+        ungrouped_opt.children()[0].name()
+    );
+    assert_eq!(
+        fmt(&collect(ungrouped_opt, ctx.task_ctx()).await?)?,
+        fmt(&collect(ungrouped_base, ctx.task_ctx()).await?)?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn count_unwraps_infallible_widening_cast_only() -> TestResult<()> {
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    let batch = RecordBatch::try_from_iter([
+        (
+            "w",
+            Arc::new(Int16Array::from(vec![Some(1), None, Some(-3), Some(4)])) as ArrayRef,
+        ),
+        (
+            "big",
+            Arc::new(Int64Array::from(vec![
+                Some(1),
+                Some(100_000),
+                None,
+                Some(2),
+            ])),
+        ),
+    ])?;
+    let input = scan_batch(&ctx, batch, false).await?;
+    let schema = input.schema();
+    let rule = AggregatePushdownRule::new();
+    let config = ConfigOptions::default();
+    let safe_opts = arrow_cast::CastOptions {
+        safe: true,
+        ..Default::default()
+    };
+
+    // 1. Widening Int16 -> Int64 cast (CB-Q29 shape, safe or checked) unwraps to CountCol.
+    let widen_checked: Arc<dyn datafusion::physical_expr::PhysicalExpr> =
+        Arc::new(CastExpr::new(col("w", &schema)?, DataType::Int64, None));
+    let widen_safe: Arc<dyn datafusion::physical_expr::PhysicalExpr> = Arc::new(CastExpr::new(
+        col("w", &schema)?,
+        DataType::Int64,
+        Some(safe_opts.clone()),
+    ));
+    let widen_aggs = vec![
+        Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![widen_checked])
+                .schema(Arc::clone(&schema))
+                .alias("cnt_w_checked")
+                .build()?,
+        ),
+        Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![widen_safe])
+                .schema(Arc::clone(&schema))
+                .alias("cnt_w_safe")
+                .build()?,
+        ),
+    ];
+    let baseline = aggregate(
+        Arc::clone(&input),
+        &schema,
+        AggregateMode::Single,
+        widen_aggs,
+    )?;
+    let optimized = rule.optimize(Arc::clone(&baseline), &config)?;
+    let agg_exec = optimized
+        .downcast_ref::<ScandalAggExec>()
+        .ok_or("expected ScandalAggExec")?;
+    for agg in agg_exec.aggs() {
+        assert!(
+            matches!(agg, crate::agg_exec::ScandalAggExpr::CountCol { .. }),
+            "expected widening COUNT(CAST(Int16 AS Int64)) to lower to CountCol, got {agg:?}"
+        );
+    }
+    let expected = collect(baseline, ctx.task_ctx()).await?;
+    let actual = collect(optimized, ctx.task_ctx()).await?;
+    assert_eq!(actual[0].column(0).as_primitive::<Int64Type>().value(0), 3);
+    assert_eq!(actual[0].column(1).as_primitive::<Int64Type>().value(0), 3);
+    assert_eq!(
+        expected[0].column(0).as_primitive::<Int64Type>().value(0),
+        3
+    );
+
+    // 2. Narrowing Int64 -> Int16 cast with safe=true turns overflowing 100_000 into NULL,
+    //    so it must NOT unwrap to CountCol (result must be 2, not 3).
+    let narrow_safe: Arc<dyn datafusion::physical_expr::PhysicalExpr> = Arc::new(CastExpr::new(
+        col("big", &schema)?,
+        DataType::Int16,
+        Some(safe_opts),
+    ));
+    let narrow_base = aggregate(
+        Arc::clone(&input),
+        &schema,
+        AggregateMode::Single,
+        vec![Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![narrow_safe])
+                .schema(Arc::clone(&schema))
+                .alias("cnt_big_safe")
+                .build()?,
+        )],
+    )?;
+    let narrow_opt = rule.optimize(Arc::clone(&narrow_base), &config)?;
+    assert!(
+        narrow_opt.downcast_ref::<ScandalAggExec>().is_none(),
+        "safe narrowing COUNT(CAST(Int64 AS Int16)) must not unwrap to CountCol"
+    );
+    let narrow_actual = collect(narrow_opt, ctx.task_ctx()).await?;
+    assert_eq!(
+        narrow_actual[0]
+            .column(0)
+            .as_primitive::<Int64Type>()
+            .value(0),
+        2
+    );
+
+    // 3. Checked narrowing Int64 -> Int16 cast must stay CountExpr (not unwrapped to CountCol).
+    let narrow_checked: Arc<dyn datafusion::physical_expr::PhysicalExpr> =
+        Arc::new(CastExpr::new(col("big", &schema)?, DataType::Int16, None));
+    let checked_base = aggregate(
+        input,
+        &schema,
+        AggregateMode::Single,
+        vec![Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![narrow_checked])
+                .schema(Arc::clone(&schema))
+                .alias("cnt_big_checked")
+                .build()?,
+        )],
+    )?;
+    let checked_opt = rule.optimize(checked_base, &config)?;
+    let checked_agg = checked_opt
+        .downcast_ref::<ScandalAggExec>()
+        .ok_or("expected ScandalAggExec for checked narrowing CountExpr")?;
+    assert!(
+        matches!(
+            checked_agg.aggs()[0],
+            crate::agg_exec::ScandalAggExpr::CountExpr { .. }
+        ),
+        "checked narrowing COUNT(CAST) must stay CountExpr, got {:?}",
+        checked_agg.aggs()[0]
+    );
+    Ok(())
+}

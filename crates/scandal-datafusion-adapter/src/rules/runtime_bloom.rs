@@ -13,9 +13,8 @@ use scandal::format::IndexProbeCounters;
 use scandal::plan::FieldOrdinal;
 use std::any::Any;
 use std::sync::Arc;
-use vortex_arrow::ArrowSessionExt;
 
-use crate::exec::ScandalExec;
+use crate::exec::{ScandalExec, ScandalProjectExec};
 use crate::expr::extract_dynamic_field_ordinals;
 
 /// Host-built membership evidence bound to a single physical snapshot.
@@ -118,7 +117,14 @@ impl PhysicalOptimizerRule for RuntimeBloomFilterPushdown {
             if let Some(scandal) = (node.as_ref() as &dyn Any).downcast_ref::<ScandalExec>()
                 && let Some(rewritten) = attach_indexes(scandal)
             {
-                return Ok(Transformed::yes(rewritten));
+                return Ok(Transformed::yes(Arc::new(rewritten)));
+            }
+            if let Some(proj) = (node.as_ref() as &dyn Any).downcast_ref::<ScandalProjectExec>()
+                && let Some(rewritten_scan) = attach_indexes(proj.source())
+            {
+                return Ok(Transformed::yes(Arc::new(
+                    proj.with_source(Arc::new(rewritten_scan))?,
+                )));
             }
             Ok(Transformed::no(node))
         })?;
@@ -174,7 +180,7 @@ fn is_bloom_eligible_arrow_type(dt: &DataType) -> bool {
     )
 }
 
-fn attach_indexes(scandal: &ScandalExec) -> Option<Arc<dyn ExecutionPlan>> {
+fn attach_indexes(scandal: &ScandalExec) -> Option<ScandalExec> {
     if scandal.dynamic_filters().is_empty() && scandal.pushed_predicates().is_empty() {
         return None;
     }
@@ -183,18 +189,12 @@ fn attach_indexes(scandal: &ScandalExec) -> Option<Arc<dyn ExecutionPlan>> {
         scandal.projection(),
         scandal.table_schema().as_ref(),
     );
-    let table_dtype = scandal
-        .vortex_session()
-        .arrow()
-        .from_arrow_schema(scandal.table_schema().as_ref())
-        .ok();
-    if let Some(ref root_dt) = table_dtype {
-        for pred in scandal.pushed_predicates() {
-            if let Ok(bound) = pred.bind(root_dt) {
-                for c in MembershipClause::extract_all(&bound) {
-                    if !cols.contains(&c.column) {
-                        cols.push(c.column);
-                    }
+    let root_dt = scandal.table().plan().dtype();
+    for pred in scandal.pushed_predicates() {
+        if let Ok(bound) = pred.bind(root_dt) {
+            for c in MembershipClause::extract_all(&bound) {
+                if !cols.contains(&c.column) {
+                    cols.push(c.column);
                 }
             }
         }
@@ -218,7 +218,7 @@ fn attach_indexes(scandal: &ScandalExec) -> Option<Arc<dyn ExecutionPlan>> {
         cols.extend_from_slice(cur);
     }
     let attachment = Arc::new(RuntimeBloomAttachment::new(cols));
-    Some(Arc::new(scandal.clone_with_runtime_bloom(attachment)))
+    Some(scandal.clone_with_runtime_bloom(attachment))
 }
 
 #[cfg(test)]

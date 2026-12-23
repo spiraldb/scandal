@@ -25,7 +25,6 @@ use datafusion::physical_expr::{
     EquivalenceProperties, LexOrdering, Partitioning, PhysicalExpr, PhysicalSortExpr,
 };
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
-use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::{
     Boundedness, ChildrenPropertiesMode, EmissionType, ReplaceChildrenOptions,
 };
@@ -35,6 +34,7 @@ use datafusion::physical_plan::metrics::{
 };
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::TryStreamExt;
@@ -631,8 +631,47 @@ fn try_rewrite_topk_probe(
 
     // Hydration restores the scan schema. All intermediate operators must
     // preserve its slots so sort and predicate columns address the same input.
+    let mut sort_exprs_in_scan_slots: Vec<PhysicalSortExpr> =
+        Vec::with_capacity(sort_exec.expr().len());
+    if let Some(leaf_proj) = input.leaf_projection {
+        // When a ScandalProjectExec is below SortExec, allow hydration if there are
+        // no intermediate filters/projections operating on the projected schema and
+        // every sort expression maps cleanly through `leaf_proj` onto scan columns.
+        if input
+            .steps
+            .iter()
+            .any(|s| s.is::<FilterExec>() || s.is::<ProjectionExec>())
+        {
+            return Ok(None);
+        }
+        let proj_exprs = leaf_proj.expr();
+        for se in sort_exec.expr().iter() {
+            let mut ok = true;
+            let inlined = Arc::clone(&se.expr)
+                .transform(|n| {
+                    if let Some(col) = (n.as_ref() as &dyn Any).downcast_ref::<Column>() {
+                        if let Some(pe) = proj_exprs.get(col.index()) {
+                            return Ok(Transformed::yes(Arc::clone(&pe.expr)));
+                        }
+                        ok = false;
+                    }
+                    Ok(Transformed::no(n))
+                })?
+                .data;
+            if !ok || datafusion_physical_expr_common::physical_expr::is_volatile(&inlined) {
+                return Ok(None);
+            }
+            sort_exprs_in_scan_slots.push(PhysicalSortExpr {
+                expr: inlined,
+                options: se.options,
+            });
+        }
+    } else {
+        sort_exprs_in_scan_slots.extend(sort_exec.expr().iter().cloned());
+    }
+
     let mut needed_slots = Vec::new();
-    for se in sort_exec.expr().iter() {
+    for se in &sort_exprs_in_scan_slots {
         needed_slots.extend(collect_columns(&se.expr).iter().map(Column::index));
     }
     for step in &input.steps {
@@ -702,8 +741,8 @@ fn try_rewrite_topk_probe(
     let mut narrow_scandal =
         scandal.clone_with_projection_and_row_address(kept_table_cols.clone(), true)?;
 
-    // The sort still references the original slots until we rebuild it below.
-    let primary_sort = sort_exec.expr().first();
+    // The sort still references the original scan slots until we rebuild it below.
+    let primary_sort = &sort_exprs_in_scan_slots[0];
     if let Some(key) = (primary_sort.expr.as_ref() as &dyn Any).downcast_ref::<Column>()
         && let Some(&slot) = old_slot_to_narrow.get(&key.index())
         && let Some(hinted) =
@@ -733,12 +772,8 @@ fn try_rewrite_topk_probe(
         };
     }
 
-    if narrow_plan.properties().partitioning.partition_count() > 1 {
-        narrow_plan = Arc::new(CoalescePartitionsExec::new(narrow_plan));
-    }
-
-    let mut remapped_sort_exprs = Vec::with_capacity(sort_exec.expr().len());
-    for se in sort_exec.expr().iter() {
+    let mut remapped_sort_exprs = Vec::with_capacity(sort_exprs_in_scan_slots.len());
+    for se in &sort_exprs_in_scan_slots {
         let Some(new_expr) =
             remap_expr_slots(&se.expr, &old_slot_to_narrow, narrow_schema.as_ref())
         else {
@@ -752,17 +787,33 @@ fn try_rewrite_topk_probe(
     let Some(narrow_ordering) = LexOrdering::new(remapped_sort_exprs) else {
         return Ok(None);
     };
+    let Some(scan_ordering) = LexOrdering::new(sort_exprs_in_scan_slots) else {
+        return Ok(None);
+    };
 
-    let narrow_topk: Arc<dyn ExecutionPlan> = Arc::new(
-        SortExec::new(narrow_ordering, narrow_plan)
-            .with_fetch(Some(k))
-            .with_preserve_partitioning(false),
-    );
+    // Keep Top-K heap sorting parallel across partitions (`SortExec(fetch=k,
+    // preserve_partitioning=true) -> SortPreservingMergeExec(fetch=k)`) instead of
+    // funneling all partitions into a single-threaded `CoalescePartitionsExec`.
+    let narrow_topk: Arc<dyn ExecutionPlan> =
+        if narrow_plan.properties().partitioning.partition_count() > 1 {
+            let local_sort: Arc<dyn ExecutionPlan> = Arc::new(
+                SortExec::new(narrow_ordering.clone(), narrow_plan)
+                    .with_fetch(Some(k))
+                    .with_preserve_partitioning(true),
+            );
+            Arc::new(SortPreservingMergeExec::new(narrow_ordering, local_sort).with_fetch(Some(k)))
+        } else {
+            Arc::new(
+                SortExec::new(narrow_ordering, narrow_plan)
+                    .with_fetch(Some(k))
+                    .with_preserve_partitioning(false),
+            )
+        };
 
     let row_idx_col_idx = kept_table_cols.len();
     let clean_probe_source = Arc::new(scandal.clone_clean_for_probe());
 
-    let result = Arc::new(ScandalProbeHydrateExec::new(
+    let mut result: Arc<dyn ExecutionPlan> = Arc::new(ScandalProbeHydrateExec::new(
         narrow_topk,
         clean_probe_source,
         orig_proj,
@@ -770,8 +821,11 @@ fn try_rewrite_topk_probe(
         deferred_table_cols,
         row_idx_col_idx,
         scandal.schema(),
-        sort_exec.expr().clone(),
+        scan_ordering,
     ));
+    if let Some(leaf_proj) = input.leaf_projection {
+        result = Arc::new(ProjectionExec::try_new(leaf_proj.expr().to_vec(), result)?);
+    }
 
     Ok(Some(input.project(result)?))
 }

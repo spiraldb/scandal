@@ -807,13 +807,108 @@ async fn scandal_project_partial_filter_pushdown_keeps_pushable_sibling()
         .updated_node
         .ok_or("expected updated node preserving pushable filters")?;
     let proj_node = (updated.as_ref() as &dyn Any)
-        .downcast_ref::<ProjectionExec>()
-        .ok_or("expected ProjectionExec wrapping updated ScandalExec")?;
-    let scan_node = (proj_node.input().as_ref() as &dyn Any)
-        .downcast_ref::<ScandalExec>()
-        .ok_or("expected ScandalExec child")?;
-    assert_eq!(scan_node.pushed_predicates().len(), 1);
-    assert_eq!(scan_node.dynamic_filters().len(), 1);
+        .downcast_ref::<super::ScandalProjectExec>()
+        .ok_or("expected ScandalProjectExec updated in place")?;
+    assert_eq!(proj_node.source().pushed_predicates().len(), 1);
+    assert_eq!(proj_node.source().dynamic_filters().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn scandal_exec_populates_equivalence_constants_from_exact_predicates()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_ctx, exec) = two_row_scan().await?;
+    let id = physical_col("id", exec.table_schema())?;
+    let eq_pred: Arc<dyn PhysicalExpr> =
+        Arc::new(BinaryExpr::new(id, Operator::Eq, physical_lit(11_i64)));
+    let prop = exec.handle_child_pushdown_result(
+        FilterPushdownPhase::Pre,
+        ChildPushdownResult {
+            parent_filters: vec![ChildFilterPushdownResult {
+                filter: eq_pred,
+                child_results: vec![],
+            }],
+            self_filters: vec![],
+        },
+        &ConfigOptions::default(),
+    )?;
+    let updated = prop.updated_node.ok_or("expected updated ScandalExec")?;
+    let constants = updated.properties().eq_properties.constants();
+    assert_eq!(constants.len(), 1);
+    assert_eq!(
+        constants[0].across_partitions,
+        datafusion::physical_expr::AcrossPartitions::Uniform(Some(ScalarValue::Int64(Some(11))))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn scandal_project_exec_supports_fetch_and_topk_zone_order()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::rules::TopKZoneOrderRule;
+    use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+    use datafusion::physical_plan::sorts::sort::SortExec;
+
+    let (ctx, exec) = two_row_scan().await?;
+    let id = physical_col("id", exec.table_schema())?;
+    let projected = ProjectionExec::try_new(
+        vec![
+            ProjectionExpr::new(Arc::clone(&id), "k"),
+            ProjectionExpr::new(
+                Arc::new(BinaryExpr::new(
+                    Arc::clone(&id),
+                    Operator::Plus,
+                    physical_lit(1_i64),
+                )),
+                "k_plus_1",
+            ),
+        ],
+        Arc::new(exec),
+    )?;
+    let scandal_proj = Arc::new(
+        super::ScandalProjectExec::try_new(&projected)?
+            .ok_or("expected ScandalProjectExec for native wrapping add")?,
+    );
+
+    // 1. `with_fetch` / `fetch` work in place on single-partition ScandalProjectExec.
+    let limited = scandal_proj
+        .with_fetch(Some(1))
+        .ok_or("expected with_fetch on ScandalProjectExec")?;
+    assert_eq!(limited.fetch(), Some(1));
+    let batches = collect(limited, ctx.task_ctx()).await?;
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+
+    // 2. TopKZoneOrderRule attaches zone_sort_order directly onto ScandalProjectExec.
+    let sort_schema = scandal_proj.schema();
+    let ordering = LexOrdering::new([PhysicalSortExpr {
+        expr: physical_col("k", &sort_schema)?,
+        options: SortOptions {
+            descending: true,
+            nulls_first: false,
+        },
+    }])
+    .ok_or("missing sort expr")?;
+    let sort: Arc<dyn ExecutionPlan> = Arc::new(
+        SortExec::new(
+            ordering,
+            Arc::clone(&scandal_proj) as Arc<dyn ExecutionPlan>,
+        )
+        .with_fetch(Some(1)),
+    );
+    let optimized = TopKZoneOrderRule::new().optimize(sort, &ConfigOptions::default())?;
+    let hinted_proj = (optimized.children()[0].as_ref() as &dyn Any)
+        .downcast_ref::<super::ScandalProjectExec>()
+        .ok_or("expected ScandalProjectExec beneath SortExec")?;
+    assert_eq!(
+        hinted_proj.source().zone_sort_order(),
+        Some((
+            FieldOrdinal(0),
+            SortOptions {
+                descending: true,
+                nulls_first: false,
+            }
+        ))
+    );
     Ok(())
 }
 
@@ -912,6 +1007,65 @@ async fn cooperative_scheduling_and_post_export_small_batch_coalescing()
         20
     );
     Ok(())
+}
+
+#[test]
+fn variable_width_schema_statistics_keeps_total_byte_size_absent_for_join_selection() {
+    use super::Cardinality;
+    use datafusion::common::stats::Precision;
+    use rustc_hash::FxHashMap;
+
+    use crate::provider::build_schema_statistics;
+
+    // TPC-H Q12 shape: variable-width Utf8 projections leave `total_byte_size` `Precision::Absent`
+    // (matching DataFusion's `ParquetSource`) so `JoinSelection` compares row counts rather than
+    // pre-projection `FilterExec` byte-size estimates that include filter-only columns.
+    let orders_schema = Schema::new(vec![
+        Field::new("o_orderkey", DataType::Int64, false),
+        Field::new("o_orderpriority", DataType::Utf8, false),
+    ]);
+    let orders_stats = build_schema_statistics(
+        &orders_schema,
+        None,
+        Cardinality::Exact(1_500_000),
+        &FxHashMap::default(),
+        false,
+    );
+    assert_eq!(orders_stats.num_rows, Precision::Exact(1_500_000));
+    assert_eq!(orders_stats.total_byte_size, Precision::Absent);
+
+    let lineitem_filtered_stats = build_schema_statistics(
+        &Schema::new(vec![
+            Field::new("l_orderkey", DataType::Int64, false),
+            Field::new("l_shipdate", DataType::Date32, false),
+            Field::new("l_commitdate", DataType::Date32, false),
+            Field::new("l_receiptdate", DataType::Date32, false),
+            Field::new("l_shipmode", DataType::Utf8, false),
+        ]),
+        None,
+        Cardinality::Estimate(1_200_243),
+        &FxHashMap::default(),
+        false,
+    );
+    assert_eq!(
+        lineitem_filtered_stats.num_rows,
+        Precision::Inexact(1_200_243)
+    );
+    assert_eq!(lineitem_filtered_stats.total_byte_size, Precision::Absent);
+
+    // Fixed-width schemas continue to report exact uncompressed byte sizes.
+    let fixed_schema = Schema::new(vec![
+        Field::new("k_order", DataType::Int64, false),
+        Field::new("k_supp", DataType::Int64, false),
+    ]);
+    let fixed_stats = build_schema_statistics(
+        &fixed_schema,
+        None,
+        Cardinality::Exact(80_000),
+        &FxHashMap::default(),
+        false,
+    );
+    assert_eq!(fixed_stats.total_byte_size, Precision::Exact(1_280_000));
 }
 
 mod partitions;

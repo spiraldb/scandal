@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
-use datafusion::common::{DataFusionError, Result as DFResult};
+use datafusion::common::{DFSchema, DataFusionError, Result as DFResult};
 use futures::StreamExt;
 use object_store::ObjectStore;
 use object_store::path::Path as ObjectPath;
@@ -101,10 +101,14 @@ impl ScandalTableProvider {
             .arrow_schema
             .as_ref()
             .map_or_else(|| normalize_exposed_schema(&schema), Arc::clone);
+        let df_schema = DFSchema::try_from(Arc::clone(&final_schema))
+            .ok()
+            .map(Arc::new);
         Ok(Self {
             table,
             storage: storage.bind(config.runtime.as_ref()),
             schema: final_schema,
+            df_schema,
             cardinality: Cardinality::Estimate(0),
             total_bytes,
             lazy_files: true,
