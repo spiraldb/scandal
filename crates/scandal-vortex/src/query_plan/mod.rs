@@ -5,7 +5,6 @@
 //! from the active scan. Only physical metadata belongs to a lazy file.
 
 use std::fmt;
-use std::ops::Not as _;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -16,10 +15,10 @@ use rustc_hash::FxHashMap;
 use scandal::cache::PlanCacheIdentity;
 use scandal::format::SubtreeDemand;
 use scandal::io::{ObjectId, ObjectIdentity};
-use scandal::kernel::RowSet;
+pub use scandal::plan::WindowSelection;
 use scandal::plan::{
     AggRequest, FieldMaskExt, FieldOrdinal, IoContext, LazyNode, MetadataRequest, Plan,
-    RowRestriction, ValueBound, ZoneSelection, ZoneSource,
+    SelectionPolarity, ValueBound, ZoneSelection, ZoneSource,
 };
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
@@ -57,62 +56,26 @@ pub fn builtin_lowerer_registry() -> &'static VortexLowererRegistry {
     &BUILTIN_REGISTRY
 }
 
-/// Query candidates in the local physical positions of a Vortex window.
-#[derive(Debug, PartialEq, Eq)]
-pub enum WindowSelection {
-    All,
-    Empty,
-    Restricted(RowRestriction),
-}
-
-impl WindowSelection {
-    #[must_use]
-    pub const fn is_all(&self) -> bool {
-        matches!(self, Self::All)
-    }
-}
-
-/// Converts a Vortex [`Selection`] over `active_range` into a [`WindowSelection`] summary.
+/// Translate Vortex file ordinals to a selection local to the active window.
 #[must_use]
 pub fn window_selection(selection: &Selection, active_range: &Range<u64>) -> WindowSelection {
-    if active_range.is_empty() {
-        return WindowSelection::Empty;
-    }
     match selection {
-        Selection::All => WindowSelection::All,
-        Selection::IncludeByIndex(indices) => {
-            let slice = indices.as_ref();
-            let lo = slice.partition_point(|&idx| idx < active_range.start);
-            let hi = slice.partition_point(|&idx| idx < active_range.end);
-            if lo >= hi {
-                return WindowSelection::Empty;
-            }
-            let win_len = active_range.end - active_range.start;
-            let count = u64::try_from(hi - lo).unwrap_or(u64::MAX);
-            if count == win_len {
-                return WindowSelection::All;
-            }
-            let local: Vec<u64> = slice[lo..hi]
-                .iter()
-                .map(|&idx| idx - active_range.start)
-                .collect();
-            WindowSelection::Restricted(RowRestriction::Include(
-                RowSet::from_indices(local)
-                    .unwrap_or_else(|_| unreachable!("indices are inside the active range")),
-            ))
+        Selection::All => WindowSelection::all(active_range),
+        Selection::IncludeByIndex(indices) => WindowSelection::from_strictly_sorted_indices(
+            indices,
+            active_range,
+            SelectionPolarity::Include,
+        ),
+        Selection::ExcludeByIndex(indices) => WindowSelection::from_strictly_sorted_indices(
+            indices,
+            active_range,
+            SelectionPolarity::Exclude,
+        ),
+        Selection::IncludeRoaring(rows) => {
+            WindowSelection::from_roaring(rows, active_range, SelectionPolarity::Include)
         }
-        _ => {
-            let keep = selection.row_mask(active_range).mask().clone();
-            if keep.all_false() {
-                WindowSelection::Empty
-            } else if keep.all_true() {
-                WindowSelection::All
-            } else {
-                WindowSelection::Restricted(RowRestriction::Exclude(
-                    RowSet::from_mask(0, keep.not())
-                        .unwrap_or_else(|_| unreachable!("a zero-based mask always fits")),
-                ))
-            }
+        Selection::ExcludeRoaring(rows) => {
+            WindowSelection::from_roaring(rows, active_range, SelectionPolarity::Exclude)
         }
     }
 }
@@ -194,7 +157,8 @@ pub struct VortexLazyTableFile {
     cached_segments: Arc<FxHashMap<u32, BufferHandle>>,
     on_footer: Option<FooterCacheHook>,
     row_range: Option<Range<u64>>,
-    selection: Selection,
+    // None selects every row. Share owned Roaring positions with dispatched work.
+    selection: Option<Arc<Selection>>,
     registry: Option<VortexLowererRegistry>,
     shared_state: Option<Arc<VortexSharedState>>,
     decoded_cache: Option<Arc<DecodedSegmentCache>>,
@@ -238,7 +202,7 @@ impl VortexLazyTableFile {
             cached_segments: Arc::default(),
             on_footer: None,
             row_range: None,
-            selection: Selection::All,
+            selection: None,
             registry: None,
             shared_state: None,
             decoded_cache: None,
@@ -327,7 +291,10 @@ impl VortexLazyTableFile {
     #[must_use]
     pub fn with_row_filter(mut self, row_range: Option<Range<u64>>, selection: Selection) -> Self {
         self.row_range = row_range;
-        self.selection = selection;
+        self.selection = match selection {
+            Selection::All => None,
+            other => Some(Arc::new(other)),
+        };
         self
     }
 
@@ -374,13 +341,13 @@ impl VortexLazyTableFile {
         let active_range = self.row_range.as_ref().map_or(0..file_rows, |r| {
             r.start.min(file_rows)..r.end.min(file_rows)
         });
-        let selection = if matches!(self.selection, Selection::All) {
-            window_selection(&self.selection, &active_range)
-        } else {
-            let selection = self.selection.clone();
+        let selection = if let Some(selection) = &self.selection {
+            let selection = Arc::clone(selection);
             let range = active_range.clone();
             io.compute(move |_| Ok(window_selection(&selection, &range)))
                 .await?
+        } else {
+            WindowSelection::all(&active_range)
         };
         let whole = active_range == (0..file_rows) && selection.is_all();
 
@@ -453,7 +420,7 @@ impl LazyNode for VortexLazyTableFile {
     }
 
     fn value_bound(&self, req: &ValueBound) -> Option<Scalar> {
-        if self.row_range.is_some() || !matches!(self.selection, Selection::All) {
+        if self.row_range.is_some() || self.selection.is_some() {
             return None;
         }
         let source = self.cached_source()?;
@@ -482,7 +449,7 @@ impl LazyNode for VortexLazyTableFile {
     }
 
     fn exact_summary(&self, req: &AggRequest) -> Option<Scalar> {
-        if self.row_range.is_some() || !matches!(self.selection, Selection::All) {
+        if self.row_range.is_some() || self.selection.is_some() {
             return None;
         }
         self.cached_source()?.eval_aggregate_sync(req)
@@ -499,7 +466,7 @@ impl LazyNode for VortexLazyTableFile {
             r.start.min(file_rows)..r.end.min(file_rows)
         });
         // The persisted delete digest describes stored visibility only.
-        if !matches!(self.selection, Selection::All) || active.is_empty() {
+        if self.selection.is_some() || active.is_empty() {
             return None;
         }
         Some(PlanCacheIdentity::new("vortex", object, active))

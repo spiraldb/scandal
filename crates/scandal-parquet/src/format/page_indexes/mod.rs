@@ -10,7 +10,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
-use scandal::format::ExpansionRequest;
+use scandal::format::{ExpansionRequest, PageIndexPlan};
 use scandal::io::ObjectSpec;
 use scandal::kernel::morsel::PageMorsels;
 use scandal::plan::{FieldOrdinal, IoContext};
@@ -74,16 +74,11 @@ impl ParquetFile {
             let schema = if request.requires_field_sources() {
                 ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &session)?
             } else {
-                let mut extra = Self::indexed_hint_cols(&request);
-                if let Some(order) = request.requirements().ordered.filter(|o| o.fine_zones) {
-                    extra.push(order.column);
-                }
-                extra.extend_from_slice(&request.hints().dict_cols);
                 ParquetSchemaMap::for_scan(
                     &metadata,
                     &request.physical_columns(),
                     request.open_conjuncts(),
-                    &extra,
+                    &request.schema_hint_columns(),
                     &session,
                 )?
             };
@@ -129,10 +124,10 @@ impl ParquetFile {
         let cols = cols.to_vec();
         // A reusable file must not pin a transfer charged to the opening
         // execution. Keep the tail only when the host allows retention.
-        let retain = !io
+        let retain = io
             .scheduler()
             .budget()
-            .is_some_and(|b| b.accountant().is_some());
+            .is_none_or(|b| b.allows_file_retention());
         let footer_tail = if retain { tail.clone() } else { None };
         let (mut footer, indexes) = io
             .compute(move |_| {
@@ -229,73 +224,47 @@ impl ParquetFile {
     pub(super) fn page_refinement(
         &self,
         request: &ExpansionRequest,
+        indexes: PageIndexPlan,
         group_count: usize,
         morsels: PageMorsels,
     ) -> Option<PageRefinement> {
         let PageIndexes::Leaves { resident, tail } = &self.page_indexes else {
             return None;
         };
-        let unread = |leaves: Vec<usize>| -> Vec<usize> {
-            leaves
-                .into_iter()
-                .filter(|leaf| resident.binary_search(leaf).is_err())
-                .collect()
-        };
-        let finest: Vec<usize> = request
-            .requirements()
-            .ordered
-            .filter(|o| o.fine_zones)
-            .and_then(|o| self.single_leaf(o.column))
-            .into_iter()
-            .collect();
-        let finest = unread(finest);
-        if !request.may_read_page_indexes() {
-            // Schema remapping and row addresses need concrete fields, not
-            // page statistics. Only fine ordering requires the key's cuts.
-            return (!finest.is_empty()).then(|| {
-                PageRefinement::new(Arc::from([]), finest.into(), Arc::from([]), tail.clone())
-            });
+        let unread = |leaf: &usize| resident.binary_search(leaf).is_err();
+        match indexes {
+            PageIndexPlan::Skip => return None,
+            PageIndexPlan::KeyOffsets(key) => {
+                let leaf = self.single_leaf(key).filter(unread)?;
+                return Some(PageRefinement::new(
+                    Arc::from([]),
+                    Arc::from([leaf]),
+                    Arc::from([]),
+                    tail.clone(),
+                ));
+            }
+            PageIndexPlan::AtOpen | PageIndexPlan::OnDemand => {}
         }
-        let cols = self.open_cols(request);
-        let extra = Self::indexed_hint_cols(request);
         let conjuncts = request.open_conjuncts();
         let scan = PageIndexScan {
-            cols: &cols,
+            cols: &request.physical_columns(),
             conjuncts,
-            extra_indexed_cols: &extra,
+            extra_indexed_cols: &request.index_columns(),
             load_offset_index: true,
             surviving_row_groups: group_count,
             morsels,
         };
-        let (mut column_index_leaves, mut offset_index_leaves) =
-            match PageIndexLeaves::for_scan(&self.metadata, &self.schema_map, scan) {
-                Some(leaves) => (unread(leaves.filter), unread(leaves.offset)),
-                None => (Vec::new(), Vec::new()),
-            };
-        for leaves in [&mut column_index_leaves, &mut offset_index_leaves] {
-            leaves.extend_from_slice(&finest);
-            leaves.sort_unstable();
-            leaves.dedup();
-        }
-        if column_index_leaves.is_empty() && offset_index_leaves.is_empty() {
+        let mut leaves = PageIndexLeaves::for_scan(&self.metadata, &self.schema_map, scan)?;
+        leaves.filter.retain(unread);
+        leaves.offset.retain(unread);
+        if leaves.filter.is_empty() && leaves.offset.is_empty() {
             return None;
         }
         Some(PageRefinement::new(
-            column_index_leaves.into(),
-            offset_index_leaves.into(),
+            leaves.filter.into(),
+            leaves.offset.into(),
             conjuncts.iter().map(|c| c.eval.clone()).collect(),
             tail.clone(),
         ))
-    }
-
-    /// Columns the needs keep per-page evidence on though no conjunct filters them: those
-    /// dynamic filters tighten on, and the columns zones are ordered or reordered by.
-    pub(super) fn indexed_hint_cols(request: &ExpansionRequest) -> Vec<FieldOrdinal> {
-        let requirements = request.requirements();
-        let mut cols = requirements.dynamic_zone_cols.clone();
-        cols.extend(requirements.ordered.map(|ordered| ordered.column));
-        cols.sort_unstable();
-        cols.dedup();
-        cols
     }
 }

@@ -1,4 +1,4 @@
-//! Sharded scan-scoped singleflight cache of decoded Vortex `FlatLayout` segment arrays.
+//! Sharded scan-scoped singleflight cache of decoded segment arrays.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -9,23 +9,23 @@ use rustc_hash::FxHashMap;
 use vortex_array::ArrayRef;
 use vortex_error::VortexResult;
 
-use scandal::io::ObjectId;
+mod retention;
+#[cfg(test)]
+mod tests;
+
+pub use retention::SegmentCacheTier;
+
+use crate::io::ObjectId;
 
 const DECODED_CACHE_SHARDS: usize = 64;
 
-/// Default transient byte budget for [`DecodedSegmentCache`] (`64 MiB`), comfortably holding
-/// hundreds of concurrent sub-chunk / `List::elements` segments across 16+ workers without
-/// unbounded accumulation over multi-gigabyte scans.
+/// Default FIFO budget for decoded segments shared across windows (64 MiB).
 pub const DEFAULT_TRANSIENT_DECODED_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
-/// Default hard byte ceiling for `DecodedSegmentCache::pinned` (`16 MiB`).
-///
-/// Dictionary `values` and retained small segments enter the monotonic `pinned` tier up to this
-/// budget; any overflow falls back to the FIFO-bounded `transient` tier so `pinned` can never grow
-/// unbounded while `get_pinned` remains strictly monotonic for `LeafNode::reads`!
+/// Default ceiling for decoded segments pinned for the scan (16 MiB).
 pub const DEFAULT_PINNED_DECODED_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 
-pub(super) type DecodedSegmentKey = (ObjectId, u32);
+type DecodedSegmentKey = (ObjectId, u32);
 
 /// Per-key decode cell: the first worker to miss holds it while decoding outside the shard lock;
 /// concurrent workers wanting the same segment block on this cell only, never on the shard.
@@ -45,18 +45,11 @@ struct DecodedCacheShardSlot {
     inner: parking_lot::RwLock<DecodedCacheShard>,
 }
 
-/// Sharded scan-scoped singleflight cache of decoded Vortex `FlatLayout` segment arrays,
-/// keyed by `(ObjectId, SegmentId)`.
+/// Scan-scoped cache of decoded arrays keyed by object and segment ID.
 ///
-/// 64 independent cache-line-padded `parking_lot::RwLock` shards eliminate cross-segment lock
-/// contention across 16+ worker threads while allowing concurrent shared reads on hot pinned
-/// segments, guaranteeing that two workers hitting the same shared segment (e.g., dictionary
-/// `values` or a coarse chunk spanning adjacent morsels) decode it once, and safely supporting
-/// multi-file scans sharing a single [`DecodedSegmentCache`].
-///
-/// Scan-wide retained segments (`pin == true`, such as dictionary `values`) enter the monotonic
-/// `pinned` tier up to `pinned_budget_bytes` ([`DEFAULT_PINNED_DECODED_BUDGET_BYTES`]) and fall
-/// back to the bounded `transient` tier when full so neither tier can ever grow unbounded.
+/// Workers share a decode for each key. Other keys can decode concurrently,
+/// even within the same shard. Pinned entries stay resident for the scan so
+/// leaves can safely omit reads. Overflow uses the transient FIFO tier.
 #[derive(Debug)]
 pub struct DecodedSegmentCache {
     shards: [DecodedCacheShardSlot; DECODED_CACHE_SHARDS],
@@ -210,7 +203,7 @@ impl DecodedSegmentCache {
 
     /// Looks up a pinned (non-evictable) decoded segment array by `(object_id, segment_id)`.
     ///
-    /// Safe to query from [`scandal::plan::LeafNode::reads`] to suppress `IoRequest`s
+    /// Safe to query from [`crate::plan::LeafNode::reads`] to suppress `IoRequest`s
     /// monotonically, because admitted `pinned` entries are never evicted during a scan.
     #[must_use]
     pub fn get_pinned_for_object(&self, object_id: ObjectId, segment_id: u32) -> Option<ArrayRef> {
@@ -262,7 +255,9 @@ impl DecodedSegmentCache {
         self.decode_segment(object_id, segment_id, pin, 0, decode)
     }
 
-    pub(crate) fn decode_segment(
+    /// Decode on a miss, charging at least `backing_bytes` for views retaining their input.
+    /// A pin request falls back to transient storage when the pinned budget is exhausted.
+    pub fn decode_segment(
         &self,
         object_id: ObjectId,
         segment_id: u32,

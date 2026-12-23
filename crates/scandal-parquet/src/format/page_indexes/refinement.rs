@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use parquet::file::metadata::ParquetMetaData;
-use scandal::format::ExpansionRequest;
+use parquet::file::metadata::page_index::PageIndexProvider;
+use scandal::format::{ExpansionRequest, PageIndexBatch, PageIndexResidency};
 use scandal::io::ObjectId;
 use scandal::kernel::morsel::PageMorsels;
 use scandal::plan::IoContext;
@@ -14,15 +15,51 @@ use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
 
 use super::PageIndexed;
-use crate::format::ParquetFile;
 use crate::{ChunkIndexes, PageIndexLeaves, PageIndexScan, ParquetSchemaMap};
 
 #[derive(Debug)]
 pub(crate) struct PageRefinement {
     pub(crate) offered: Arc<[BoundExpression]>,
-    column_index_leaves: Arc<[usize]>,
-    offset_index_leaves: Arc<[usize]>,
+    batch: PageIndexBatch,
     tail: Option<(Range<u64>, Bytes)>,
+}
+
+struct GroupIndexes<'a> {
+    pages: &'a PageRefinement,
+    metadata: &'a ParquetMetaData,
+    provider: Option<&'a Arc<dyn PageIndexProvider>>,
+    id: usize,
+}
+
+impl PageIndexResidency for GroupIndexes<'_> {
+    fn all_resident(&self) -> bool {
+        self.pages.resident(self.metadata, &[self.id])
+    }
+
+    fn decoded(&self, leaf: usize) -> bool {
+        self.provider.is_some_and(|index| {
+            index.column_index(self.id, leaf).is_some()
+                && index.offset_index(self.id, leaf).is_some()
+        })
+    }
+
+    fn local_pair(&self, leaf: usize) -> bool {
+        let column = self.metadata.row_group(self.id).column(leaf);
+        column
+            .column_index_range()
+            .is_some_and(|r| self.pages.in_tail(&r))
+            && column
+                .offset_index_range()
+                .is_some_and(|r| self.pages.in_tail(&r))
+    }
+
+    fn cold_offset(&self, leaf: usize) -> bool {
+        self.metadata
+            .row_group(self.id)
+            .column(leaf)
+            .offset_index_range()
+            .is_some_and(|r| !self.pages.in_tail(&r))
+    }
 }
 
 impl PageRefinement {
@@ -34,8 +71,7 @@ impl PageRefinement {
     ) -> Self {
         Self {
             offered,
-            column_index_leaves,
-            offset_index_leaves,
+            batch: PageIndexBatch::new(column_index_leaves, offset_index_leaves),
             tail,
         }
     }
@@ -55,7 +91,7 @@ impl PageRefinement {
         let scan = PageIndexScan {
             cols: &request.physical_columns(),
             conjuncts: request.open_conjuncts(),
-            extra_indexed_cols: &ParquetFile::indexed_hint_cols(request),
+            extra_indexed_cols: &request.index_columns(),
             load_offset_index: true,
             surviving_row_groups: group_count,
             morsels,
@@ -68,88 +104,39 @@ impl PageRefinement {
         );
         // Already resident leaves still contribute to the window cost and
         // may supply the anchor even when no further reads are needed.
-        let unread = |initial: &[usize], remaining: &[usize]| {
-            remaining
-                .iter()
-                .copied()
-                .filter(|leaf| needed && initial.binary_search(leaf).is_ok())
-                .collect()
+        let batch = if needed {
+            self.batch.residual(&leaves.filter, &leaves.offset)
+        } else {
+            self.batch.residual(&[], &[])
         };
-        let pages = Self {
-            column_index_leaves: unread(&self.column_index_leaves, &leaves.filter),
-            offset_index_leaves: unread(&self.offset_index_leaves, &leaves.offset),
-            offered: Arc::clone(&self.offered),
-            tail: self.tail.clone(),
-        };
-        (pages, leaves)
+        (self.with_batch(batch), leaves)
     }
 
-    /// Resident evidence precedes any cold dependency. A predicate needs
-    /// statistics and locations together, a projection only locations.
-    pub(crate) fn defer(
-        &mut self,
-        metadata: &ParquetMetaData,
-        page_index: Option<&Arc<dyn parquet::file::metadata::page_index::PageIndexProvider>>,
-        id: usize,
-        filter: &[usize],
-        initial: bool,
-    ) -> Option<Self> {
-        if filter.is_empty() || self.offset_index_leaves.is_empty() {
-            return None;
-        }
-        let group = metadata.row_group(id);
-        let local = |&leaf: &usize| {
-            let col = group.column(leaf);
-            col.column_index_range().is_some_and(|r| self.in_tail(&r))
-                && col.offset_index_range().is_some_and(|r| self.in_tail(&r))
-        };
-        let pi = page_index.or_else(|| metadata.page_index());
-        if initial
-            && !self.resident(metadata, &[id])
-            && (pi.is_some_and(|index| {
-                filter.iter().any(|&i| {
-                    index.column_index(id, i).is_some() && index.offset_index(id, i).is_some()
-                })
-            }) || self.column_index_leaves.iter().any(local))
-        {
-            let (now, later): (Vec<_>, Vec<_>) =
-                self.column_index_leaves.iter().copied().partition(local);
-            let (locations, pending): (Vec<_>, Vec<_>) = self
-                .offset_index_leaves
-                .iter()
-                .copied()
-                .partition(|leaf| now.binary_search(leaf).is_ok());
-            self.column_index_leaves = now.into();
-            self.offset_index_leaves = locations.into();
-            return Some(Self {
-                column_index_leaves: later.into(),
-                offset_index_leaves: pending.into(),
-                offered: Arc::clone(&self.offered),
-                tail: self.tail.clone(),
-            });
-        }
-        if self.column_index_leaves.is_empty() {
-            return None;
-        }
-        let (keys, payload): (Vec<_>, Vec<_>) = self
-            .offset_index_leaves
-            .iter()
-            .copied()
-            .partition(|c| filter.binary_search(c).is_ok());
-        if payload.is_empty() {
-            return None;
-        }
-        let offsets = Self {
-            column_index_leaves: Arc::from([]),
-            offset_index_leaves: payload.into(),
+    fn with_batch(&self, batch: PageIndexBatch) -> Self {
+        Self {
+            batch,
             offered: Arc::clone(&self.offered),
             tail: self.tail.clone(),
-        };
-        if !offsets.ranges(metadata, id).any(|r| !offsets.in_tail(&r)) {
-            return None;
         }
-        self.offset_index_leaves = keys.into();
-        Some(offsets)
+    }
+
+    pub(crate) fn defer(
+        &mut self,
+        request: &ExpansionRequest,
+        metadata: &ParquetMetaData,
+        page_index: Option<&Arc<dyn PageIndexProvider>>,
+        id: usize,
+        filter: &[usize],
+    ) -> Option<Self> {
+        let group = GroupIndexes {
+            pages: self,
+            metadata,
+            provider: page_index.or_else(|| metadata.page_index()),
+            id,
+        };
+        let (now, later) = self.batch.split(request, filter, &group)?;
+        self.batch = now;
+        Some(self.with_batch(later))
     }
 
     fn in_tail(&self, r: &Range<u64>) -> bool {
@@ -202,11 +189,13 @@ impl PageRefinement {
         group: usize,
     ) -> impl Iterator<Item = Range<u64>> + 'a {
         let cols = metadata.row_group(group).columns();
-        self.column_index_leaves
+        self.batch
+            .statistics
             .iter()
             .filter_map(|&i| cols.get(i)?.column_index_range())
             .chain(
-                self.offset_index_leaves
+                self.batch
+                    .offsets
                     .iter()
                     .filter_map(|&i| cols.get(i)?.offset_index_range()),
             )
@@ -221,21 +210,21 @@ impl PageRefinement {
         &self,
         object: ObjectId,
         metadata: &Arc<ParquetMetaData>,
-        base_page_index: Option<&Arc<dyn parquet::file::metadata::page_index::PageIndexProvider>>,
+        base_page_index: Option<&Arc<dyn PageIndexProvider>>,
         row_groups: &[usize],
         deferred: Option<&Self>,
         io: &mut IoContext<'_>,
-    ) -> VortexResult<Option<Arc<dyn parquet::file::metadata::page_index::PageIndexProvider>>> {
-        if self.column_index_leaves.is_empty() && self.offset_index_leaves.is_empty() {
+    ) -> VortexResult<Option<Arc<dyn PageIndexProvider>>> {
+        if self.batch.statistics.is_empty() && self.batch.offsets.is_empty() {
             return Ok(base_page_index.cloned());
         }
         let loaded = ChunkIndexes {
             row_groups: row_groups.to_vec(),
-            column_index_leaves: Arc::clone(&self.column_index_leaves),
-            offset_index_leaves: Arc::clone(&self.offset_index_leaves),
+            column_index_leaves: Arc::clone(&self.batch.statistics),
+            offset_index_leaves: Arc::clone(&self.batch.offsets),
             optional_offsets: deferred
-                .filter(|p| p.column_index_leaves.is_empty())
-                .map(|p| Arc::clone(&p.offset_index_leaves)),
+                .filter(|p| p.batch.statistics.is_empty())
+                .map(|p| Arc::clone(&p.batch.offsets)),
         }
         .read_provider(object, metadata, base_page_index, self.tail.as_ref(), io)
         .await?;
@@ -250,16 +239,16 @@ impl PageRefinement {
         deferred: Option<&Self>,
         io: &mut IoContext<'_>,
     ) -> VortexResult<Arc<ParquetMetaData>> {
-        if self.column_index_leaves.is_empty() && self.offset_index_leaves.is_empty() {
+        if self.batch.statistics.is_empty() && self.batch.offsets.is_empty() {
             return Ok(Arc::clone(metadata));
         }
         ChunkIndexes {
             row_groups: row_groups.to_vec(),
-            column_index_leaves: Arc::clone(&self.column_index_leaves),
-            offset_index_leaves: Arc::clone(&self.offset_index_leaves),
+            column_index_leaves: Arc::clone(&self.batch.statistics),
+            offset_index_leaves: Arc::clone(&self.batch.offsets),
             optional_offsets: deferred
-                .filter(|p| p.column_index_leaves.is_empty())
-                .map(|p| Arc::clone(&p.offset_index_leaves)),
+                .filter(|p| p.batch.statistics.is_empty())
+                .map(|p| Arc::clone(&p.batch.offsets)),
         }
         .read(object, metadata, self.tail.as_ref(), io)
         .await
@@ -269,14 +258,14 @@ impl PageRefinement {
     pub(crate) fn satisfied_provider(
         &self,
         metadata: &ParquetMetaData,
-        page_index: Option<&Arc<dyn parquet::file::metadata::page_index::PageIndexProvider>>,
+        page_index: Option<&Arc<dyn PageIndexProvider>>,
         id: usize,
     ) -> bool {
-        self.column_index_leaves.is_empty()
+        self.batch.statistics.is_empty()
             && page_index
                 .or_else(|| metadata.page_index())
                 .is_some_and(|index| {
-                    self.offset_index_leaves.iter().all(|&i| {
+                    self.batch.offsets.iter().all(|&i| {
                         metadata
                             .row_group(id)
                             .column(i)

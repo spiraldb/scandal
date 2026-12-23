@@ -3,7 +3,6 @@
 //! `UNCOMPRESSED`/`SNAPPY`/`ZSTD`, required/optional-all-valid/nullable, and `1%`/`10%`/`50%`/`100%`
 //! `RowSet` selectivities (`#152`).
 
-use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::{
@@ -38,6 +37,7 @@ use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use crate::ParquetSession;
 use scandal::plan::RowSet;
 
+use super::decompress::SharedBoundaryPageCache;
 use super::{
     HybridRleDecoder, PageRangePlanner, ParquetDictDecoder, ParquetPageDecoder, SkippedPageDecoder,
 };
@@ -853,6 +853,27 @@ fn eager_utf8_dictionary_matches_arrow_for_legacy_headers_and_long_views() -> Vo
 }
 
 #[test]
+fn uncompressed_v2_boundary_does_not_pin_the_input_transfer() {
+    let transfer: Arc<[u8]> = vec![0; 8192].into();
+    let page = Page::DataPageV2 {
+        buf: Bytes::from_owner(Arc::clone(&transfer)).slice(16..80),
+        num_values: 8,
+        num_rows: 8,
+        num_nulls: 0,
+        encoding: Encoding::PLAIN,
+        def_levels_byte_len: 0,
+        rep_levels_byte_len: 0,
+        is_compressed: false,
+        statistics: None,
+    };
+    let cache = SharedBoundaryPageCache::new();
+    cache.insert(16, 64, &page);
+    drop(page);
+    assert_eq!(Arc::strong_count(&transfer), 1);
+    assert!(cache.get(16, 64).is_none());
+}
+
+#[test]
 fn straddling_morsels_hit_page_cache_and_fuse_varbinview_flat() -> VortexResult<()> {
     let n = 4_000usize;
     let id_col: ArrowArrayRef = Arc::new(Int64Array::from_iter_values(0..n as i64));
@@ -899,41 +920,81 @@ fn straddling_morsels_hit_page_cache_and_fuse_varbinview_flat() -> VortexResult<
     let rg_rows = n as u64;
     let url_meta = rg.column(1);
     let url_descr = rg.schema_descr().column(1);
-    let url_locs = meta
+    let locations: Arc<[PageLocation]> = meta
         .page_index()
         .and_then(|pi| pi.offset_index(0, 1))
-        .map(|oi| oi.page_locations().as_slice());
+        .map(|oi| oi.page_locations().as_slice().into())
+        .ok_or_else(|| vortex_err!("missing URL page locations"))?;
+    let window_rows = 700_u64;
+    let next = locations.partition_point(|loc| loc.first_row_index.cast_unsigned() < window_rows);
     vortex_ensure!(
-        url_locs.is_some_and(|l| l.len() >= 4),
-        "Expected >= 4 URL pages to test straddling morsels"
+        next >= 2
+            && next < locations.len()
+            && locations[next].first_row_index.cast_unsigned() > window_rows,
+        "expected an interior page and a page crossing the first cut"
     );
-
+    let cache = Arc::new(SharedBoundaryPageCache::new());
     let session = ParquetSession::new();
     let mut exec_ctx = session.create_execution_ctx();
     let url_dtype = DType::Utf8(Nullability::NonNullable);
 
-    // Deliberately cut morsels at 700-row unaligned boundaries so every morsel straddles 2+ 512-row Zstd pages!
     let mut gathered_batches = Vec::new();
     let mut cursor = 0u64;
     while cursor < rg_rows {
-        let end = (cursor + 700).min(rg_rows);
+        let end = (cursor + window_rows).min(rg_rows);
         let win = cursor..end;
         let rows = RowSet::from_range(0..(end - cursor));
-        let ranges = ParquetPageDecoder::plan_ranges(
-            url_meta, url_locs, file_len, rg_rows, &win, &rows, true,
+        let mut ranges = ParquetPageDecoder::plan_ranges(
+            url_meta,
+            Some(&locations),
+            file_len,
+            rg_rows,
+            &win,
+            &rows,
+            true,
         )?;
-        let slices: Vec<(Range<u64>, Bytes)> = ranges
-            .into_iter()
-            .map(|r| {
-                let lo = usize::try_from(r.start).unwrap_or(0);
-                let hi = usize::try_from(r.end).unwrap_or(0);
-                let b = parquet_bytes.slice(lo..hi);
-                (r, b)
-            })
-            .collect();
-        let arr = test_decode_column(
-            url_meta, &url_descr, &url_dtype, file_len, rg_rows, url_locs, &win, &rows, &slices,
-        )?;
+        if cursor == window_rows {
+            // Withhold the shared page's compressed bytes. Only a cache
+            // hit can supply the first rows of the second window.
+            let start = u64::try_from(locations[next].offset)?;
+            ranges.retain_mut(|range| {
+                range.start = range.start.max(start);
+                !range.is_empty()
+            });
+        }
+        let mut slices = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            let bytes =
+                parquet_bytes.slice(usize::try_from(range.start)?..usize::try_from(range.end)?);
+            slices.push((range, bytes));
+        }
+        let arr = super::array_reader::try_decode_flat_column_via_array_reader(
+            BufferAllocatorRef::static_ref(),
+            url_meta,
+            &url_descr,
+            &url_dtype,
+            file_len,
+            rg_rows,
+            Some(&locations),
+            &win,
+            &rows,
+            &slices,
+            None,
+            None,
+            Some(Arc::clone(&cache)),
+        )?
+        .ok_or_else(|| vortex_err!("unsupported URL column"))?;
+        if cursor == 0 {
+            let interior = &locations[0];
+            assert!(
+                cache
+                    .get(
+                        u64::try_from(interior.offset)?,
+                        usize::try_from(interior.compressed_page_size)?,
+                    )
+                    .is_none()
+            );
+        }
         // Multi-page PLAIN BYTE_ARRAY must fuse directly into a flat VarBinViewArray (not ChunkedArray)!
         vortex_ensure!(
             arr.is::<VarBinView>(),

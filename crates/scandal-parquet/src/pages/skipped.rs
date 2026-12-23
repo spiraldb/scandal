@@ -25,12 +25,10 @@ use vortex_buffer::{BitBuffer, BitBufferMut, Buffer, BufferMut};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 
+use scandal::cache::BoundaryPageCache;
 use scandal::plan::RowSet;
 
-use super::decompress::{
-    PageRangePlanner, PageStream, SharedBoundaryPageCache, SparseChunkReader,
-    should_cache_boundary_page,
-};
+use super::decompress::{PageRangePlanner, PageStream, SharedBoundaryPageCache, SparseChunkReader};
 use super::hybrid_codes::{DefLevelSplitter, HybridRleDecoder, PageValidity, SelectedCodes};
 
 /// Compatibility name for the unified flat column decoder.
@@ -159,7 +157,6 @@ impl super::ParquetPageDecoder {
                     col_meta,
                     rg_rows,
                     window_range,
-                    None,
                     &item,
                     boundary_page_cache,
                 )?;
@@ -335,7 +332,6 @@ impl super::ParquetPageDecoder {
                     col_meta,
                     rg_rows,
                     window_range,
-                    None,
                     item,
                     boundary_page_cache,
                 )?;
@@ -484,17 +480,15 @@ impl super::ParquetPageDecoder {
         col_meta: &ColumnChunkMetaData,
         rg_rows: u64,
         window_range: &Range<u64>,
-        req_bounds: Option<(u64, u64)>,
         item: &PlannedPageWork<'_>,
         boundary_page_cache: Option<&SharedBoundaryPageCache>,
     ) -> VortexResult<Page> {
         let cache = boundary_page_cache.filter(|_| {
-            should_cache_boundary_page(
-                item.page_start,
-                item.page_end,
+            BoundaryPageCache::<Page>::should_cache(
+                item.page_start..item.page_end,
                 rg_rows,
                 window_range,
-                req_bounds,
+                None,
             )
         });
         PageStream::indexed_page(reader, col_meta, rg_rows, item.loc, cache)

@@ -11,14 +11,15 @@ use vortex_file::SegmentSpec;
 use vortex_layout::LayoutRef;
 use vortex_session::VortexSession;
 
+use scandal::cache::SegmentCacheTier;
 use scandal::format::SubtreeDemand;
 use scandal::io::{ObjectId, ObjectIdentity};
 use scandal::plan::{FieldOrdinal, Plan, ShareId};
 
+use super::VortexLowererRegistry;
 use super::shared_state::VortexSharedState;
-use super::{SegmentCacheTier, VortexLowererRegistry};
 
-/// Context passed to [`VortexLayoutLowerer::lower`] during recursive layout lowering.
+/// Context passed to [`super::VortexLayoutLowerer::lower`] during recursive layout lowering.
 #[derive(Clone)]
 pub struct VortexLowerCx {
     registry: VortexLowererRegistry,
@@ -259,21 +260,17 @@ impl VortexLowerCx {
     }
 
     /// Marks lowered `FlatLayout` leaves in this subtree (e.g. multi-chunk `Dict` `values`)
-    /// to retain decoded segment arrays across morsels in [`DecodedSegmentCache`]'s pinned tier.
+    /// to retain decoded segment arrays across morsels in [`crate::DecodedSegmentCache`]'s pinned tier.
     #[must_use]
     pub fn with_retained_segments(mut self) -> Self {
         self.segment_cache_tier = SegmentCacheTier::Pinned;
         self
     }
 
-    /// Marks lowered `FlatLayout` leaves in this subtree (e.g. sub-windowed single-flat `Dict`
-    /// `values`) to retain decoded segment arrays in [`DecodedSegmentCache`]'s FIFO-bounded
-    /// transient tier without pinning scan-wide memory.
+    /// Preserve stronger retention inherited from an enclosing dictionary.
     #[must_use]
-    pub(crate) fn with_transient_segments(mut self) -> Self {
-        if self.segment_cache_tier == SegmentCacheTier::None {
-            self.segment_cache_tier = SegmentCacheTier::Transient;
-        }
+    pub(crate) fn with_segment_cache_tier(mut self, tier: SegmentCacheTier) -> Self {
+        self.segment_cache_tier = self.segment_cache_tier.max(tier);
         self
     }
 
@@ -283,14 +280,14 @@ impl VortexLowerCx {
         self.segment_cache_tier
     }
 
-    /// Returns `true` if `FlatLayout` leaves should pin decoded segments in [`DecodedSegmentCache`].
+    /// Returns `true` if `FlatLayout` leaves should pin decoded segments in [`crate::DecodedSegmentCache`].
     #[must_use]
     pub fn retain_segments(&self) -> bool {
         self.segment_cache_tier == SegmentCacheTier::Pinned
     }
 
     /// Marks this lowering context as inside a [`Plan::List`] `elements` subtree so `FlatLayout`
-    /// leaves sliced across multiple outer chunks automatically cache in [`DecodedSegmentCache`].
+    /// leaves sliced across multiple outer chunks automatically cache in [`crate::DecodedSegmentCache`].
     #[must_use]
     pub const fn with_in_list_elements(mut self) -> Self {
         self.in_list_elements = true;
