@@ -20,15 +20,12 @@ use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 #[cfg(any(feature = "probe", feature = "merge"))]
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::{
-    BoolArray, ConstantArray, PrimitiveArray, StructArray, VarBinViewArray,
-};
+use vortex_array::arrays::{BoolArray, ConstantArray, PrimitiveArray, StructArray};
 use vortex_array::builtins::ArrayBuiltins;
-use vortex_array::dtype::{DType, NativePType, Nullability, PType};
+use vortex_array::dtype::{DType, Nullability, PType};
 #[cfg(any(feature = "probe", feature = "merge"))]
 use vortex_array::expr::BoundExpression;
 use vortex_array::match_each_float_ptype;
-use vortex_array::match_each_native_ptype;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator};
 use vortex_array::stats::Stat;
@@ -412,144 +409,6 @@ impl VortexZoneTable {
         Ok(slot.get_or_init(|| column).clone())
     }
 
-    /// Returns `true` when at least half of `zones` have a known bound strictly worse than the
-    /// leading (best) bound across `zones`, evaluated directly on the columnar bound array with
-    /// zero per-zone heap `Scalar` allocations for primitive and UTF-8/Binary columns.
-    pub(crate) fn has_distinct_ranking_bounds(
-        &self,
-        upper: bool,
-        zones: &[usize],
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<bool> {
-        let total = zones.len();
-        if total < 2 {
-            return Ok(false);
-        }
-        let Some(column) = self.ranking_bound_column(upper, ctx)? else {
-            // Column has both stored and bounded stats; fall back to scalar comparison.
-            return self.has_distinct_ranking_bounds_scalar(upper, zones, ctx);
-        };
-        if column.as_opt::<vortex_array::arrays::Constant>().is_some() {
-            return Ok(false);
-        }
-        let valid = validity_bits(&column, ctx)?;
-        let canon = column.execute::<Canonical>(ctx)?;
-        let prunable = match canon {
-            Canonical::Primitive(prim) => {
-                match_each_native_ptype!(prim.ptype(), |T| {
-                    let slice = prim.as_slice::<T>();
-                    let mut best: Option<T> = None;
-                    for &z in zones {
-                        if z >= slice.len() || !valid.value(z) {
-                            continue;
-                        }
-                        let v = slice[z];
-                        let is_better = match best {
-                            None => true,
-                            Some(b) => {
-                                let ord = v.total_compare(b);
-                                if upper { ord.is_gt() } else { ord.is_lt() }
-                            }
-                        };
-                        if is_better {
-                            best = Some(v);
-                        }
-                    }
-                    let Some(best) = best else {
-                        return Ok(false);
-                    };
-                    zones
-                        .iter()
-                        .filter(|&&z| {
-                            z < slice.len()
-                                && valid.value(z)
-                                && !slice[z].total_compare(best).is_eq()
-                        })
-                        .count()
-                })
-            }
-            Canonical::VarBinView(vbv) => count_prunable_bytes(&vbv, &valid, zones, upper),
-            other => {
-                let arr = other.into_array();
-                let mut best: Option<Scalar> = None;
-                let mut vals = Vec::with_capacity(zones.len());
-                for &z in zones {
-                    if z >= arr.len() || !valid.value(z) {
-                        vals.push(None);
-                        continue;
-                    }
-                    let s = arr.execute_scalar(z, ctx)?;
-                    if s.is_null() {
-                        vals.push(None);
-                        continue;
-                    }
-                    let is_better = match &best {
-                        None => true,
-                        Some(b) => {
-                            let ord = s.partial_cmp(b);
-                            if upper {
-                                ord == Some(std::cmp::Ordering::Greater)
-                            } else {
-                                ord == Some(std::cmp::Ordering::Less)
-                            }
-                        }
-                    };
-                    if is_better {
-                        best = Some(s.clone());
-                    }
-                    vals.push(Some(s));
-                }
-                let Some(best) = best else {
-                    return Ok(false);
-                };
-                vals.iter()
-                    .filter(|v| v.as_ref().is_some_and(|s| s != &best))
-                    .count()
-            }
-        };
-        Ok(prunable.saturating_mul(2) >= total)
-    }
-
-    fn has_distinct_ranking_bounds_scalar(
-        &self,
-        upper: bool,
-        zones: &[usize],
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<bool> {
-        let total = zones.len();
-        let mut best: Option<Scalar> = None;
-        let mut vals = Vec::with_capacity(total);
-        for &z in zones {
-            let st = self.stat_at(z, ctx)?;
-            let val = if upper { st.max } else { st.min }.filter(|s| !s.is_null());
-            if let Some(ref v) = val {
-                let is_better = match &best {
-                    None => true,
-                    Some(b) => {
-                        let ord = v.partial_cmp(b);
-                        if upper {
-                            ord == Some(std::cmp::Ordering::Greater)
-                        } else {
-                            ord == Some(std::cmp::Ordering::Less)
-                        }
-                    }
-                };
-                if is_better {
-                    best = Some(v.clone());
-                }
-            }
-            vals.push(val);
-        }
-        let Some(best) = best else {
-            return Ok(false);
-        };
-        let prunable = vals
-            .iter()
-            .filter(|v| v.as_ref().is_some_and(|s| s != &best))
-            .count();
-        Ok(prunable.saturating_mul(2) >= total)
-    }
-
     /// Materialize the full set of scalar facts only for whole-table consumers.
     pub(crate) fn stats(&self, ctx: &mut ExecutionCtx) -> VortexResult<Arc<[Option<ZoneStats>]>> {
         (0..self.zones())
@@ -806,43 +665,6 @@ impl VortexZoneTable {
         )
         .into_array()
     }
-}
-
-fn count_prunable_bytes(
-    vbv: &VarBinViewArray,
-    valid: &BitBuffer,
-    zones: &[usize],
-    upper: bool,
-) -> usize {
-    let len = vbv.len();
-    let mut best: Option<vortex_buffer::ByteBuffer> = None;
-    for &z in zones {
-        if z >= len || !valid.value(z) {
-            continue;
-        }
-        let bytes = vbv.bytes_at(z);
-        let is_better = match &best {
-            None => true,
-            Some(b) => {
-                if upper {
-                    bytes.as_slice() > b.as_slice()
-                } else {
-                    bytes.as_slice() < b.as_slice()
-                }
-            }
-        };
-        if is_better {
-            best = Some(bytes);
-        }
-    }
-    let Some(best) = best else {
-        return 0;
-    };
-    let best_slice = best.as_slice();
-    zones
-        .iter()
-        .filter(|&&z| z < len && valid.value(z) && vbv.bytes_at(z).as_slice() != best_slice)
-        .count()
 }
 
 /// `column` with every zone outside `keep` nulled.

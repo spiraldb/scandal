@@ -6,7 +6,7 @@ use parquet::basic::Type as PhysicalType;
 use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
 use parquet::file::page_index::offset_index::PageLocation;
 use parquet::schema::types::ColumnDescPtr;
-use scandal::format::{DictionaryLayout, DictionaryPolicy};
+use scandal::format::DictionaryLayout;
 use scandal::plan::{FieldOrdinal, Plan, ShareId};
 use std::ops::Range;
 use std::sync::Arc;
@@ -93,52 +93,37 @@ impl ParquetRowGroupFieldSource {
                     .get_or_init(|| self.sound_page_locations(leaf_idx, &chunk_bounds))
                     .clone();
 
-                // Gate `Plan::Dict` strictly on `R18` (bypassing `Plan::Dict` for `sorted_key_col`
-                // so `ParquetColumnChunk::probe_sorted` probes `RLE_DICTIONARY` pages via
-                // `CompressedProbe`, and for plain `FIXED_LEN_BYTE_ARRAY` `DType::Binary` so Arrow
-                // export consistently emits `VarBinArray` -> `DataType::Binary`!).
+                // Sorted probes need the compressed pages. Plain fixed binary
+                // must retain its Arrow Binary export representation.
                 let is_plain_fixed_binary = col_descr.physical_type()
                     == PhysicalType::FIXED_LEN_BYTE_ARRAY
                     && matches!(field_dtype, DType::Binary(_));
-                let layout = DictionaryLayout {
-                    rows: self.shared.rg_rows,
-                    uncompressed_bytes: u64::try_from(col_meta.uncompressed_size()).ok(),
-                    code_width: size_of::<u32>(),
-                    independent_codes: page_locations
-                        .as_ref()
-                        .and_then(|pages| pages.first())
-                        .is_some_and(|page| page.offset == col_meta.data_page_offset()),
-                    null_free: col_descr.max_def_level() == 0
-                        || col_meta.statistics().and_then(|s| s.null_count_opt()) == Some(0),
-                };
-                // Don't split unfiltered fixed-width numeric/decimal/date projections into
-                // 2-leaf `Plan::Dict` + `Buffer<u32>` + `take()` flattening during normal scans
-                // (`random_access == false`) unless the column is hinted for dict filter/group-by
-                // or is variable-width (`Utf8` / `Binary`).
-                let is_variable_width = matches!(field_dtype, DType::Utf8(_) | DType::Binary(_));
-                let should_lower_dict = match &self.dictionary_policy {
-                    DictionaryPolicy::Only(mask) => mask.may_contain(field_ordinal),
-                    DictionaryPolicy::Projection {
-                        hints,
-                        random_access,
-                    } => {
-                        hints.may_contain(field_ordinal)
-                            || ((*random_access || is_variable_width)
-                                && self.dictionary_policy.retain(
-                                    field_ordinal,
-                                    &field_dtype,
-                                    layout,
-                                ))
-                    }
-                };
-                if self.sorted_key_col != Some(field_ordinal)
+                let preference = if allow_dictionary
+                    && self.sorted_key_col != Some(field_ordinal)
                     && !is_plain_fixed_binary
+                    && col_meta.dictionary_page_offset().is_some()
+                {
+                    let layout = DictionaryLayout {
+                        rows: self.shared.rg_rows,
+                        uncompressed_bytes: u64::try_from(col_meta.uncompressed_size()).ok(),
+                        code_width: size_of::<u32>(),
+                        independent_codes: page_locations
+                            .as_ref()
+                            .and_then(|pages| pages.first())
+                            .is_some_and(|page| page.offset == col_meta.data_page_offset()),
+                        null_free: col_descr.max_def_level() == 0
+                            || col_meta.statistics().and_then(|s| s.null_count_opt()) == Some(0),
+                    };
+                    self.dictionary_policy
+                        .preference(field_ordinal, &field_dtype, layout)
+                } else {
+                    Default::default()
+                };
+                if preference.split_plan
                     && is_all_dictionary_encoded(col_meta)
                     && self.shared.rg_rows > 0
                     && col_meta.statistics().and_then(|s| s.null_count_opt())
                         != Some(self.shared.rg_rows)
-                    && allow_dictionary
-                    && should_lower_dict
                     && let Some(cached) = state
                         .dictionary
                         .get_or_init(|| self.root_dictionary(col_meta, &col_descr, &field_dtype))
@@ -162,19 +147,6 @@ impl ParquetRowGroupFieldSource {
                     )));
                 }
 
-                // Preserve `DictArray` on page decode when `page_encoding_stats` was omitted
-                // (e.g. DuckDB-written Parquet files) and dictionary form benefits the consumer
-                // (variable-width strings/binaries or dictionary-hinted filter/group-by columns).
-                let prefer_dict_array = allow_dictionary
-                    && self.sorted_key_col != Some(field_ordinal)
-                    && !is_plain_fixed_binary
-                    && col_meta.dictionary_page_offset().is_some()
-                    && match &self.dictionary_policy {
-                        DictionaryPolicy::Only(mask) => mask.may_contain(field_ordinal),
-                        DictionaryPolicy::Projection { hints, .. } => {
-                            hints.may_contain(field_ordinal) || is_variable_width
-                        }
-                    };
                 let col_meta_arc =
                     Arc::clone(state.col_meta.get_or_init(|| Arc::new(col_meta.clone())));
                 let chunk = ParquetColumnChunk::from_validated(
@@ -187,7 +159,7 @@ impl ParquetRowGroupFieldSource {
                     col_descr,
                     page_locations,
                     field_dtype,
-                    prefer_dict_array,
+                    preference.preserve_on_decode,
                     state,
                 )
                 .with_boundary_page_cache(self.shared.shared_dicts.boundary_page_cache());

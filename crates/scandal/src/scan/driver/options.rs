@@ -29,6 +29,8 @@ pub struct ScanOptions {
     /// Decouples internal compute morsel size from the slice handed to each host thread.
     pub target_output_batch_rows: Option<usize>,
     /// Expected number of concurrent [`ScanWorker`](crate::operator::scan::ScanWorker)s joining this scan (`1` default).
+    /// Ordered decoders divide the pipeline target among these consumers.
+    /// One worker can poll multiple independent decode tasks.
     pub expected_workers: usize,
     /// Global row-index base offset added to `vortex.row_idx` projections (`0` default).
     pub row_idx_offset: u64,
@@ -50,6 +52,8 @@ pub struct ScanOptions {
     /// releases provisional capacity at publication. Defaults to unlimited.
     pub max_expansion_permits_per_scan: usize,
     /// Optional cap on effective pending + queued decoded bytes for lookahead admission.
+    /// Ordered decoders also apply this limit across the scan to the estimated
+    /// output of extra tasks, independently of worker queue accounting.
     /// Demand and Pioneer progress are never blocked by this cap.
     pub max_decoded_lookahead_bytes: Option<usize>,
 }

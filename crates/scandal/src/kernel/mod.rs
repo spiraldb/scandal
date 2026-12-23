@@ -10,6 +10,7 @@ pub(crate) mod admission;
 pub(crate) mod cardinality;
 pub mod coalesce;
 pub mod cursor;
+pub(crate) mod decode;
 pub mod dict_filter;
 pub(crate) mod float_extremum;
 pub mod gallop;
@@ -25,6 +26,8 @@ pub(crate) mod partitions;
 #[cfg(feature = "merge")]
 pub(crate) mod prefix;
 pub mod probe;
+mod ranking;
+pub use ranking::RankingZones;
 #[cfg(any(feature = "probe", feature = "merge"))]
 pub mod row_key;
 pub mod row_set;

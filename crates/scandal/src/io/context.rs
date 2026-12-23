@@ -1,3 +1,4 @@
+mod decode;
 mod opening;
 use crate::format::ExpansionRequest;
 use crate::io::read_batch::TaskInputs;
@@ -6,6 +7,7 @@ use crate::io::{
 };
 use crate::kernel::morsel::DEFAULT_WORKERS;
 use crate::plan::ReadBuffers;
+pub use decode::DecodePlan;
 use futures::{StreamExt, TryStreamExt, stream};
 pub use opening::{BlockLookahead, OpeningBlocks};
 use std::sync::Arc;

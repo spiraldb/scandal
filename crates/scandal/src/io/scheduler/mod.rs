@@ -4,6 +4,8 @@ mod admission;
 mod ahead;
 pub(crate) use ahead::{InterestSink, ReadAheadLease};
 mod completion;
+mod decoder_cache;
+pub use decoder_cache::DecoderCache;
 mod demand;
 mod dispatch;
 mod drivers;
@@ -224,6 +226,7 @@ pub struct IoScheduler {
     drivers: drivers::Drivers,
     orphan_epoch: PaddedU64,
     metadata_cache: Arc<crate::io::MetadataCache>,
+    decoder_cache: decoder_cache::DecoderCaches,
 }
 
 impl fmt::Debug for IoScheduler {
@@ -272,6 +275,7 @@ impl IoScheduler {
             drivers: drivers::Drivers::default(),
             orphan_epoch: PaddedU64(AtomicU64::new(0)),
             metadata_cache: Arc::new(crate::io::MetadataCache::new()),
+            decoder_cache: decoder_cache::DecoderCaches::new(128 * 1024 * 1024),
         }
     }
 

@@ -496,8 +496,10 @@ struct S3FifoShard<K, V> {
 /// Designed for `RandomProbe` and point-lookup workloads where hot index/dictionary pages and
 /// Zipfian working-set data segments must survive interleaved cold scan/point-probe bursts.
 ///
-/// Weights limit index residency. Values that own allocations must carry
-/// their grants through eviction and through any clones returned to clients.
+/// Weights limit index residency. All aliases of a budgeted allocation must
+/// carry its backing grant, even after eviction. For opaque decoder state,
+/// the cache may separately charge an estimate of optional retention. That
+/// estimate expires at eviction and covers only the cache's own reference.
 pub struct S3FifoCache<K, V> {
     shards: Box<[S3FifoShard<K, V>]>,
     budget: Option<SegmentBudget>,
@@ -821,6 +823,14 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
         target_bytes - remaining
     }
 
+    /// Count entries still indexed across all shards, excluding ghost keys.
+    pub(crate) fn resident_count(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.state.read().entries.len())
+            .sum()
+    }
+
     /// Total resident bytes (`pinned_bytes + small_bytes + main_bytes`) across all shards.
     #[must_use]
     pub fn resident_bytes(&self) -> usize {
@@ -857,8 +867,9 @@ where
     K: Clone + Eq + Hash + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
 {
-    /// Construct an index bound to a single pool. Values must carry
-    /// their own grants. Eviction only withdraws the index's aliases.
+    /// Construct an index bound to a single pool. Eviction withdraws the
+    /// index's aliases and any separate decoder retention charge. Backing
+    /// grants remain attached to every surviving allocation alias.
     pub fn for_pool(
         data: usize,
         pinned: usize,

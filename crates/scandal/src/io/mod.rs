@@ -1,5 +1,6 @@
 //! Owned hardened sans-IO I/O scheduler, swap-buffer session, RAII scope, and $O(1)$ `ReadBatch`.
 
+mod batcher;
 pub(crate) mod context;
 mod dependencies;
 pub(crate) mod read_buffers;
@@ -12,6 +13,8 @@ pub mod scope;
 pub mod session;
 pub mod types;
 
+pub use batcher::ReadBatcher;
+pub use context::DecodePlan;
 pub use metadata_cache::MetadataCache;
 pub use object::{ObjectId, ObjectIdentity, ObjectRevision, ObjectSpec, ObjectValidators};
 pub use read_batch::{BatchSlotId, FormatBatch, ReadBatch, ReadBatchBuilder, ReadBatchStep};
