@@ -40,9 +40,9 @@ pub use self::footer::FooterLayout;
 pub use self::index::{IndexProbeCounters, IndexProbeSnapshot};
 pub use self::parts::PlanPart;
 pub use self::request::{
-    DictionaryLayout, DictionaryPolicy, ExpansionRequest, OrderedScanRequirement, PageIndexBatch,
-    PageIndexPlan, PageIndexResidency, ScanHints, ScanRequirements, ZonePruningCounters,
-    ZoneRankingHint, dict_pushdown_cols,
+    DictionaryLayout, DictionaryPolicy, DictionaryPreference, ExpansionRequest,
+    OrderedScanRequirement, PageIndexBatch, PageIndexPlan, PageIndexResidency, ScanHints,
+    ScanRequirements, ZonePruningCounters, ZoneRankingHint, dict_pushdown_cols,
 };
 pub(crate) use self::request::{OpenSnapshot, SubtreeRequest};
 pub use self::snapshot::DirectorySnapshot;

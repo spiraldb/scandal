@@ -44,30 +44,88 @@ impl ExpansionRequest {
     }
 }
 
+/// Preferences among physically legal dictionary representations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DictionaryPreference {
+    /// Build a separate values plan and codes plan when possible.
+    pub split_plan: bool,
+    /// Preserve dictionary arrays when decoding pages without a split plan.
+    pub preserve_on_decode: bool,
+}
+
+enum FieldPolicy {
+    Explicit(bool),
+    Automatic { random_access: bool },
+}
+
 impl DictionaryPolicy {
+    fn for_field(&self, field: FieldOrdinal) -> FieldPolicy {
+        match self {
+            Self::Only(mask) => FieldPolicy::Explicit(mask.may_contain(field)),
+            Self::Projection { hints, .. } if hints.may_contain(field) => {
+                FieldPolicy::Explicit(true)
+            }
+            Self::Projection { random_access, .. } => FieldPolicy::Automatic {
+                random_access: *random_access,
+            },
+        }
+    }
+
     /// Call only for a legal dictionary plan. Explicit hints may justify
     /// duplicating a dictionary read or retaining nullable codes.
     #[must_use]
     pub fn retain(&self, field: FieldOrdinal, dtype: &DType, layout: DictionaryLayout) -> bool {
-        let random_access = match self {
-            Self::Only(mask) => return mask.may_contain(field),
-            Self::Projection { hints, .. } if hints.may_contain(field) => return true,
-            Self::Projection { random_access, .. } => *random_access,
-        };
-        if !layout.independent_codes || !layout.null_free {
+        match self.for_field(field) {
+            FieldPolicy::Explicit(selected) => selected,
+            FieldPolicy::Automatic { random_access } => {
+                layout.worth_retaining(dtype, random_access)
+            }
+        }
+    }
+
+    /// Choose a plan and a page decoder fallback in one field lookup.
+    /// Even when [`Self::retain`] approves the storage cost, sequential
+    /// fixed-width projections avoid materializing codes just to flatten them.
+    #[must_use]
+    pub fn preference(
+        &self,
+        field: FieldOrdinal,
+        dtype: &DType,
+        layout: DictionaryLayout,
+    ) -> DictionaryPreference {
+        match self.for_field(field) {
+            FieldPolicy::Explicit(selected) => DictionaryPreference {
+                split_plan: selected,
+                preserve_on_decode: selected,
+            },
+            FieldPolicy::Automatic { random_access } => {
+                let variable_width = matches!(dtype, DType::Utf8(_) | DType::Binary(_));
+                DictionaryPreference {
+                    split_plan: (random_access || variable_width)
+                        && layout.worth_retaining(dtype, random_access),
+                    preserve_on_decode: variable_width,
+                }
+            }
+        }
+    }
+}
+
+impl DictionaryLayout {
+    fn worth_retaining(self, dtype: &DType, random_access: bool) -> bool {
+        if !self.independent_codes || !self.null_free {
             return false;
         }
         // For strings the code width is the only known per-row cost.
         let width = if dtype.is_utf8() {
-            layout.code_width
+            self.code_width
         } else {
             dtype.element_size().unwrap_or(0)
         };
         // Sparse primitive lookups can reuse values across many indexed pages.
         let share_values = random_access && matches!(dtype, DType::Primitive(..));
-        width >= layout.code_width
-            && layout.uncompressed_bytes.is_some_and(|size| {
-                size > 0 && (share_values || size <= layout.rows.saturating_mul(width as u64))
+        width >= self.code_width
+            && self.uncompressed_bytes.is_some_and(|size| {
+                size > 0 && (share_values || size <= self.rows.saturating_mul(width as u64))
             })
     }
 }
@@ -86,53 +144,4 @@ pub fn dict_pushdown_cols(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{ColumnSelection, DictionaryLayout, DictionaryPolicy, FieldOrdinal};
-    use vortex_array::dtype::{DType, Nullability, PType};
-
-    #[test]
-    fn dictionary_hints_and_masks_take_precedence_over_projection_cost() {
-        let selected = FieldOrdinal(1);
-        let other = FieldOrdinal(0);
-        let fields = ColumnSelection::from_indices(vec![selected]);
-        let policy = |random_access| DictionaryPolicy::Projection {
-            hints: fields.clone(),
-            random_access,
-        };
-        let only = DictionaryPolicy::Only(fields.clone());
-        let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
-        let cheap = DictionaryLayout {
-            rows: 100,
-            uncompressed_bytes: Some(800),
-            code_width: 4,
-            independent_codes: true,
-            null_free: true,
-        };
-        let expensive = DictionaryLayout {
-            uncompressed_bytes: Some(801),
-            ..cheap
-        };
-        assert!(policy(false).retain(other, &dtype, cheap));
-        assert!(!only.retain(other, &dtype, cheap));
-        assert!(!policy(false).retain(other, &dtype, expensive));
-        assert!(policy(true).retain(other, &dtype, expensive));
-        for layout in [
-            DictionaryLayout {
-                independent_codes: false,
-                ..cheap
-            },
-            DictionaryLayout {
-                null_free: false,
-                ..cheap
-            },
-            DictionaryLayout {
-                uncompressed_bytes: None,
-                ..cheap
-            },
-        ] {
-            assert!(!policy(true).retain(other, &dtype, layout));
-            assert!(policy(false).retain(selected, &dtype, layout));
-            assert!(only.retain(selected, &dtype, layout));
-        }
-    }
-}
+mod tests;
