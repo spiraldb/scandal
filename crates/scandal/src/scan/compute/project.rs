@@ -23,11 +23,11 @@ use vortex_expr::traversal::{NodeExt, Transformed};
 use vortex_functions::list_transform::ListTransform;
 use vortex_functions::select::{FieldSelection, Select};
 
+use crate::compile::program::DictProjectionNode;
 use crate::compile::{DictPushdownCompiler, ScanProgram, apply_bound_rebound, rebind_bound_expr};
 use crate::morsel::Shared;
 use crate::plan::{ColumnSelection, Emit, Field, FieldOrdinal, Plan, ReadBuffers, RowSet};
 use crate::scan::agg::AggregateBatch;
-use crate::scan::group_by::eval_group_by_chunk;
 use crate::scan::planner::fields::FieldDemand;
 use crate::scan::unnest::execute_unnest_on_decoded_batch;
 
@@ -221,24 +221,41 @@ pub(super) fn decode_morsel(
 
     match snapshot.bindings.program.emit() {
         Emit::Project(proj_expr) => {
+            let compiled_dict = snapshot.bindings.program.dict_projection();
             let arr = if is_direct_projection(proj_expr, decoded.dtype()) {
                 decoded
             } else if expr_contains_row_idx(proj_expr) {
                 let row_ids_arr = snapshot
                     .row_indices(execution.morsel.physical_row_range().start, &live_rows)?;
                 let rebound = rebind_bound_expr(proj_expr, decoded.dtype())?;
-                let applied = eval_expr_with_dict_pushdown(
-                    &rebound,
-                    &decoded,
-                    Some(&row_ids_arr),
-                    snapshot,
-                    exec_ctx,
-                )?;
+                let applied = match compiled_dict {
+                    Some(plan_node) => eval_expr_with_compiled_dict_pushdown(
+                        &rebound,
+                        plan_node,
+                        &decoded,
+                        Some(&row_ids_arr),
+                        snapshot,
+                        exec_ctx,
+                    )?,
+                    None => eval_expr_with_dict_pushdown(
+                        &rebound,
+                        &decoded,
+                        Some(&row_ids_arr),
+                        snapshot,
+                        exec_ctx,
+                    )?,
+                };
                 execute_projected_array(applied, exec_ctx)?
             } else {
                 let rebound = rebind_bound_expr(proj_expr, decoded.dtype())?;
-                let applied =
-                    eval_expr_with_dict_pushdown(&rebound, &decoded, None, snapshot, exec_ctx)?;
+                let applied = match compiled_dict {
+                    Some(plan_node) => eval_expr_with_compiled_dict_pushdown(
+                        &rebound, plan_node, &decoded, None, snapshot, exec_ctx,
+                    )?,
+                    None => {
+                        eval_expr_with_dict_pushdown(&rebound, &decoded, None, snapshot, exec_ctx)?
+                    }
+                };
                 execute_projected_array(applied, exec_ctx)?
             };
             if snapshot
@@ -256,7 +273,7 @@ pub(super) fn decode_morsel(
             keys,
             measures: aggs,
         } => {
-            let partial = eval_group_by_chunk(&decoded, keys, aggs, exec_ctx)?;
+            let partial = snapshot.eval_group_by_chunk(&decoded, keys, aggs, exec_ctx)?;
             if partial.is_empty() {
                 Ok(DecodedOutput::Empty)
             } else {
@@ -502,6 +519,131 @@ fn subtree_has_dict_pushdown(node: &BoundExpression, decoded: &ArrayRef) -> bool
         .any(|c| subtree_has_dict_pushdown(c, decoded))
 }
 
+fn try_resolve_compiled_dict_target(
+    plan_node: &DictProjectionNode,
+    decoded: &ArrayRef,
+) -> Option<(ArrayRef, BoundExpression)> {
+    let target = plan_node.target.as_ref()?;
+    let mut cur = decoded.clone();
+    for (idx_in_path, part) in target.field_path.parts().iter().enumerate() {
+        if let Some(dict) = cur.as_opt::<Dict>() {
+            let rewrapped = target.rewrap_intermediate(idx_in_path, cur.dtype())?;
+            if ScanProgram::is_dict_pushable_col_expr(
+                &rewrapped,
+                dict.codes().dtype().is_nullable(),
+            ) {
+                return Some((cur, rewrapped));
+            }
+            return None;
+        }
+        let Field::Name(fname) = part else {
+            return None;
+        };
+        let st = cur.as_opt::<Struct>()?;
+        if cur.dtype().is_nullable()
+            && !matches!(
+                st.struct_validity(),
+                Validity::NonNullable | Validity::AllValid
+            )
+        {
+            return None;
+        }
+        cur = st.unmasked_field_by_name(fname).ok()?.clone();
+    }
+    let dict = cur.as_opt::<Dict>()?;
+    if target.leaf_pushable(dict.codes().dtype().is_nullable()) {
+        Some((cur, target.leaf_expr.clone()))
+    } else {
+        None
+    }
+}
+
+fn eval_dict_pushdown_leaf(
+    node: &BoundExpression,
+    dict: vortex_array::ArrayView<'_, Dict>,
+    col_expr: &BoundExpression,
+    snapshot: &ComputeSnapshot,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    // Unwrap `Shared` so negative-cost kernels (e.g. FSST `byte_length`) run directly on the
+    // uncanonical source without triggering lazy canonicalization.
+    let uncanonical_vals = Shared::unwrap_current(dict.values());
+    let mut eval_values = snapshot.bindings.dictionaries.values.eval_or_insert_with(
+        &uncanonical_vals,
+        col_expr,
+        |raw_vals| {
+            let applied = apply_bound_rebound(raw_vals.clone(), col_expr)?;
+            execute_projected_array(applied, exec_ctx)
+        },
+    )?;
+    if node.dtype().is_nullable()
+        && !eval_values.dtype().is_nullable()
+        && !dict.codes().dtype().is_nullable()
+    {
+        eval_values = execute_projected_array(
+            eval_values.cast(eval_values.dtype().as_nullable())?,
+            exec_ctx,
+        )?;
+    }
+    let mut out_dict_arr = DictArray::try_new(dict.codes().clone(), eval_values)?;
+    if dict.has_all_values_referenced() {
+        // SAFETY: evaluating a per-entry scalar expression preserves 1-to-1 value indexing.
+        out_dict_arr = unsafe { out_dict_arr.set_all_values_referenced(true) };
+    }
+    let mut out_dict = out_dict_arr.into_array();
+    if out_dict.dtype() != node.dtype() && out_dict.dtype().eq_ignore_nullability(node.dtype()) {
+        out_dict = out_dict.cast(node.dtype().clone())?;
+    }
+    Ok(out_dict)
+}
+
+fn eval_expr_with_compiled_dict_pushdown(
+    node: &BoundExpression,
+    plan_node: &DictProjectionNode,
+    decoded: &ArrayRef,
+    row_ids: Option<&ArrayRef>,
+    snapshot: &ComputeSnapshot,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    if !plan_node.any_pushable_in_subtree {
+        return match row_ids {
+            Some(rids) => apply_bound_with_row_idx(node, decoded, rids),
+            None => decoded.clone().apply_bound(node),
+        };
+    }
+
+    if let Some((target_arr, col_expr)) = try_resolve_compiled_dict_target(plan_node, decoded)
+        && let Some(dict) = target_arr.as_opt::<Dict>()
+    {
+        return eval_dict_pushdown_leaf(node, dict, &col_expr, snapshot, exec_ctx);
+    }
+
+    if let Some(rids) = row_ids
+        && node
+            .as_scalar()
+            .is_some_and(|sf| sf.id().as_ref() == "vortex.row_idx")
+    {
+        return Ok(rids.clone());
+    }
+
+    if let Some(sf) = node.as_scalar()
+        && node.children().len() == plan_node.children.len()
+    {
+        let mut children = Vec::with_capacity(node.children().len());
+        for (child, child_plan) in node.children().iter().zip(plan_node.children.iter()) {
+            children.push(eval_expr_with_compiled_dict_pushdown(
+                child, child_plan, decoded, row_ids, snapshot, exec_ctx,
+            )?);
+        }
+        return Ok(ScalarFnArray::try_new(sf.clone(), children)?.into_array());
+    }
+
+    match row_ids {
+        Some(rids) => apply_bound_with_row_idx(node, decoded, rids),
+        None => decoded.clone().apply_bound(node),
+    }
+}
+
 pub(crate) fn eval_expr_with_dict_pushdown(
     node: &BoundExpression,
     decoded: &ArrayRef,
@@ -513,37 +655,7 @@ pub(crate) fn eval_expr_with_dict_pushdown(
         && let Some(dict) = target_arr.as_opt::<Dict>()
         && ScanProgram::is_dict_pushable_col_expr(&col_expr, dict.codes().dtype().is_nullable())
     {
-        // Unwrap `Shared` so negative-cost kernels (e.g. FSST `byte_length`) run directly on the
-        // uncanonical source without triggering lazy canonicalization.
-        let uncanonical_vals = Shared::unwrap_current(dict.values());
-        let mut eval_values = snapshot.bindings.dictionaries.values.eval_or_insert_with(
-            &uncanonical_vals,
-            &col_expr,
-            |raw_vals| {
-                let applied = apply_bound_rebound(raw_vals.clone(), &col_expr)?;
-                execute_projected_array(applied, exec_ctx)
-            },
-        )?;
-        if node.dtype().is_nullable()
-            && !eval_values.dtype().is_nullable()
-            && !dict.codes().dtype().is_nullable()
-        {
-            eval_values = execute_projected_array(
-                eval_values.cast(eval_values.dtype().as_nullable())?,
-                exec_ctx,
-            )?;
-        }
-        let mut out_dict_arr = DictArray::try_new(dict.codes().clone(), eval_values)?;
-        if dict.has_all_values_referenced() {
-            // SAFETY: evaluating a per-entry scalar expression preserves 1-to-1 value indexing.
-            out_dict_arr = unsafe { out_dict_arr.set_all_values_referenced(true) };
-        }
-        let mut out_dict = out_dict_arr.into_array();
-        if out_dict.dtype() != node.dtype() && out_dict.dtype().eq_ignore_nullability(node.dtype())
-        {
-            out_dict = out_dict.cast(node.dtype().clone())?;
-        }
-        return Ok(out_dict);
+        return eval_dict_pushdown_leaf(node, dict, &col_expr, snapshot, exec_ctx);
     }
 
     if !subtree_has_dict_pushdown(node, decoded) {

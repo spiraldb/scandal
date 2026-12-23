@@ -21,6 +21,7 @@ pub(super) enum Piece {
 #[derive(Debug)]
 pub struct RuntimeBlockCache {
     index: Arc<S3FifoCache<(RuntimeBlockKey, Piece), ByteBuffer>>,
+    has_accountant: bool,
 }
 
 impl RuntimeBlockCache {
@@ -38,9 +39,16 @@ impl RuntimeBlockCache {
         block_size: usize,
         budget: SegmentBudget,
     ) -> Self {
+        let has_accountant = budget.accountant().is_some();
         Self {
             index: S3FifoCache::for_pool(data, pinned, block_size, &budget),
+            has_accountant,
         }
+    }
+
+    #[inline]
+    pub(super) fn has_accountant(&self) -> bool {
+        self.has_accountant
     }
 
     pub(super) fn reserve(&self, bytes: usize) -> Option<ResidentBytesPermit> {
@@ -57,6 +65,20 @@ impl RuntimeBlockCache {
         self.insert((key, Piece::Full), bytes, grant, tier);
     }
 
+    pub(super) fn store_funded(&self, key: RuntimeBlockKey, funded: ByteBuffer, tier: CacheTier) {
+        self.insert_funded((key, Piece::Full), funded, tier);
+    }
+
+    pub(super) fn insert_funded(
+        &self,
+        key: (RuntimeBlockKey, Piece),
+        funded: ByteBuffer,
+        tier: CacheTier,
+    ) {
+        let weight = funded.len();
+        self.index.insert(key, funded, weight, tier);
+    }
+
     fn insert(
         &self,
         key: (RuntimeBlockKey, Piece),
@@ -64,10 +86,23 @@ impl RuntimeBlockCache {
         grant: ResidentBytesPermit,
         tier: CacheTier,
     ) {
-        let weight = bytes.len();
         if let Ok(funded) = grant.attach_host(bytes) {
-            self.index.insert(key, funded, weight, tier);
+            self.insert_funded(key, funded, tier);
         }
+    }
+
+    pub(super) fn should_insert_edge(
+        &self,
+        key: &RuntimeBlockKey,
+        piece: Piece,
+        len: usize,
+    ) -> bool {
+        debug_assert!(piece != Piece::Full);
+        !self.contains(key)
+            && !self
+                .index
+                .resident_weight(&(*key, piece))
+                .is_some_and(|n| n >= len)
     }
 
     pub(super) fn copy(&self, key: RuntimeBlockKey, bytes: &[u8], tier: CacheTier) {
@@ -91,18 +126,11 @@ impl RuntimeBlockCache {
         bytes: &[u8],
         tier: CacheTier,
     ) {
-        debug_assert!(piece != Piece::Full);
-        let edge = (key, piece);
-        if self.contains(&key)
-            || self
-                .index
-                .resident_weight(&edge)
-                .is_some_and(|n| n >= bytes.len())
-        {
+        if !self.should_insert_edge(&key, piece, bytes.len()) {
             return;
         }
         if let Some(grant) = self.reserve(bytes.len()) {
-            self.insert(edge, ByteBuffer::copy_from(bytes), grant, tier);
+            self.insert((key, piece), ByteBuffer::copy_from(bytes), grant, tier);
         }
     }
 

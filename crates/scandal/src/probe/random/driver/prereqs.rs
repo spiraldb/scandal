@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use crate::io::IoScope;
+use crate::kernel::SortOrder;
 use crate::kernel::zone_set::ZoneSet;
 use futures::future::BoxFuture;
 use rustc_hash::FxHashMap;
@@ -81,6 +82,7 @@ async fn bound_values(
 pub(super) struct Prerequisites {
     pub(super) wave: ResolvedWave,
     columns: Vec<FieldOrdinal>,
+    primary_sort: Option<SortOrder>,
     file: usize,
     chunk: usize,
     column: usize,
@@ -149,10 +151,15 @@ impl Pending {
 }
 
 impl Prerequisites {
-    pub(super) fn new(wave: ResolvedWave, columns: Vec<FieldOrdinal>) -> Self {
+    pub(super) fn new(
+        wave: ResolvedWave,
+        columns: Vec<FieldOrdinal>,
+        primary_sort: Option<SortOrder>,
+    ) -> Self {
         Self {
             wave,
             columns,
+            primary_sort,
             file: 0,
             chunk: 0,
             column: 0,
@@ -195,7 +202,12 @@ impl Prerequisites {
                 }
                 ResolvedWave::Keys(keys) => {
                     let Some(file) = files.get(self.file) else {
-                        let candidates = RandomProbe::prune_keys(&files, &self.columns, keys)?;
+                        let candidates = RandomProbe::prune_keys(
+                            &files,
+                            &self.columns,
+                            self.primary_sort,
+                            keys,
+                        )?;
                         return Ok(RandomOutput::Keys(files, keys.len(), candidates));
                     };
                     if self.chunk == file.chunks.len() {

@@ -80,7 +80,10 @@ impl ScanWorker {
             hint_payload,
             hint_codes,
         };
-        if has_only_fixed_input_leaves(execution.morsel.plan.as_ref()) {
+        if has_only_fixed_input_leaves_for_selection(
+            execution.morsel.plan.as_ref(),
+            &self.planner.request.program().masks.total_cols,
+        ) {
             let offers = admission.collect(
                 &execution,
                 &self.compute_snapshot(),
@@ -196,6 +199,7 @@ impl ScanWorker {
             }
             observed_ppms.push(self.registration.bindings.ewma.selectivity_ppm(c_idx));
         }
+        let ewma_warm = observed_ppms.iter().any(Option::is_some);
         let row_sel_ppm = gate.combined_selectivity_ppm(&observed_ppms);
         let remaining_conjuncts = observed_ppms.len().saturating_sub(1) as u64;
         let decode_cols = FieldDemand::payload(self.planner.request.program(), &execution.morsel);
@@ -205,15 +209,18 @@ impl ScanWorker {
             .or_else(|| decode_cols.field_masks().map(<[_]>::len))
             .unwrap_or(1) as u64;
         let remaining_cols = remaining_conjuncts.saturating_add(decode_col_count).max(1);
-        let remaining_bytes = active_rows
-            .len()
-            .saturating_mul(8)
-            .saturating_mul(remaining_cols);
+        let declared_col_bytes = ReadDependencies::bytes(reads.required()).max(1);
+        let remaining_bytes = declared_col_bytes.saturating_mul(remaining_cols);
         let step_sel_ppm = observed_ppms.first().copied().flatten().unwrap_or(500_000);
+        let nvme_rows = if ewma_warm { active_rows.len() } else { 1 };
         if gate.mode == crate::kernel::LateMaterializationMode::Adaptive
             && profile.rtt_ns < gate.min_rtt_ns_for_fusion
             && remaining_conjuncts == 0
-            && gate.should_short_circuit_nvme(&profile, remaining_bytes, row_sel_ppm)
+            && gate.should_short_circuit_nvme_for_chunks(
+                &profile,
+                &[(nvme_rows, remaining_bytes)],
+                row_sel_ppm,
+            )
         {
             execution.late_mat_recorded = true;
             self.stats.morsels_with_deferred_reads += 1;
@@ -229,6 +236,7 @@ impl ScanWorker {
         Some(Fusion {
             row_sel_ppm,
             step_sel_ppm,
+            ewma_warm,
         })
     }
 
@@ -245,6 +253,7 @@ impl ScanWorker {
         let Fusion {
             row_sel_ppm,
             step_sel_ppm,
+            ewma_warm,
         } = fusion;
         let Offers {
             staged,
@@ -330,15 +339,55 @@ impl ScanWorker {
             .latency_profile(obj_id)
             .unwrap_or_else(ObjectLatencyProfile::in_memory);
 
-        let eval_bytes = if payload_only_bytes > 0 {
-            total_extra_bytes
-        } else {
-            filter_extra_bytes
+        let live_rows = execution.morsel.live_rows.len().max(1);
+        let decode_cols = FieldDemand::payload(self.planner.request.program(), &execution.morsel);
+        let decode_col_count = decode_cols
+            .indices()
+            .map(<[_]>::len)
+            .or_else(|| decode_cols.field_masks().map(<[_]>::len))
+            .unwrap_or(1)
+            .max(1) as u64;
+        // Once EWMA has empirical selectivity observations (`ewma_warm`), price each declared
+        // chunk at its real row span via `expected_saved_bytes(chunks, s)`. On cold Wave 1
+        // (no observations yet), evaluate the cold prior at morsel granularity (`rows = 1`) so
+        // tiny payloads fuse immediately while multi-MiB payloads probe Wave 1 in 2-RTT.
+        let filter_chunks: SmallVec<[(u64, u64); 8]> = {
+            let mut out = SmallVec::with_capacity(extra_filters.len());
+            if !extra_filters.is_empty() {
+                let rows_per_chunk = if ewma_warm { live_rows } else { 1 };
+                for req in extra_filters {
+                    out.push((
+                        rows_per_chunk,
+                        ReadDependencies::bytes(std::slice::from_ref(req)),
+                    ));
+                }
+            }
+            out
         };
-        let decision = gate.evaluate_pipelined(
+        let eval_chunks: SmallVec<[(u64, u64); 16]> = if payload_only_bytes > 0 {
+            let reqs_per_col = (payload.len() as u64).div_ceil(decode_col_count).max(1);
+            let payload_rows_per_chunk = if ewma_warm {
+                live_rows.div_ceil(reqs_per_col).max(1)
+            } else {
+                1
+            };
+            let mut out = SmallVec::with_capacity(filter_chunks.len() + payload.len());
+            out.extend_from_slice(&filter_chunks);
+            for req in payload {
+                out.push((
+                    payload_rows_per_chunk,
+                    ReadDependencies::bytes(std::slice::from_ref(req)),
+                ));
+            }
+            out
+        } else {
+            let mut out = SmallVec::with_capacity(filter_chunks.len());
+            out.extend_from_slice(&filter_chunks);
+            out
+        };
+        let decision = gate.decide_for_chunks(
             profile,
-            eval_bytes,
-            execution.morsel.live_rows.len(),
+            &eval_chunks,
             row_sel_ppm,
             headroom_bytes,
             pipelined_morsels,
@@ -361,10 +410,9 @@ impl ScanWorker {
                 let fits_wave = if staged {
                     decision.should_fuse()
                 } else {
-                    gate.evaluate_pipelined(
+                    gate.decide_for_chunks(
                         profile,
-                        filter_extra_bytes,
-                        execution.morsel.live_rows.len(),
+                        &filter_chunks,
                         row_sel_ppm,
                         headroom_bytes,
                         pipelined_morsels,
@@ -420,7 +468,15 @@ pub(in crate::scan::worker) fn has_only_fixed_input_leaves(plan: &Plan) -> bool 
     match plan {
         Plan::Leaf(leaf) => leaf.has_fixed_inputs(),
         Plan::AsyncLeaf(_) | Plan::Empty { .. } => true,
-        Plan::Zoned { data, .. } => has_only_fixed_input_leaves(data),
+        Plan::Zoned { data, .. } | Plan::Indexed { data, .. } | Plan::Selected { data, .. } => {
+            has_only_fixed_input_leaves(data)
+        }
+        Plan::Dict { codes, values, .. } => {
+            has_only_fixed_input_leaves(codes) && has_only_fixed_input_leaves(values)
+        }
+        Plan::Concat(crate::plan::PartitionSequence::Stored(parts)) => {
+            parts.iter().all(|p| has_only_fixed_input_leaves(p))
+        }
         Plan::Struct { fields, .. } => fields.dtype().as_struct_fields_opt().is_some_and(|sf| {
             (0..sf.nfields()).all(|i| {
                 fields
@@ -439,6 +495,15 @@ pub(in crate::scan::worker) fn has_only_fixed_input_leaves_for_selection(
     match plan {
         Plan::Leaf(leaf) => leaf.has_fixed_inputs(),
         Plan::AsyncLeaf(_) | Plan::Empty { .. } => true,
+        Plan::Zoned { data, .. } | Plan::Indexed { data, .. } | Plan::Selected { data, .. } => {
+            has_only_fixed_input_leaves_for_selection(data, selection)
+        }
+        Plan::Dict { codes, values, .. } => {
+            has_only_fixed_input_leaves(codes) && has_only_fixed_input_leaves(values)
+        }
+        Plan::Concat(crate::plan::PartitionSequence::Stored(parts)) => parts
+            .iter()
+            .all(|p| has_only_fixed_input_leaves_for_selection(p, selection)),
         Plan::Struct { fields, .. } => {
             if let Some(indices) = selection.indices() {
                 indices.iter().all(|&ord| {

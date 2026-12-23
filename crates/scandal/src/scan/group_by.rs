@@ -26,6 +26,12 @@ use fast::FastAggKind;
 use groups::{Slots, singleton_groups};
 use multikey::try_integer_groups;
 
+use crate::kernel::cardinality::AtomicGroupByCardinalityPolicy;
+#[cfg(test)]
+use crate::kernel::cardinality::GroupByCardinalityPolicy;
+use crate::morsel::CanonicalSlots;
+use vortex_array::arrays::dict::DictArraySlotsExt;
+
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
@@ -149,11 +155,104 @@ pub fn build_zone_group_batch(
     Ok(StructArray::try_new(names, cols, n, Validity::NonNullable)?.into_array())
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct GroupByExecOpts<'a> {
+    pub(super) slots: Option<&'a CanonicalSlots>,
+    pub(super) reorderable_floats: bool,
+}
+
+enum PolicyHandle<'a> {
+    #[cfg(test)]
+    Local(&'a mut GroupByCardinalityPolicy),
+    Shared(&'a AtomicGroupByCardinalityPolicy),
+}
+
+impl PolicyHandle<'_> {
+    #[inline]
+    fn should_group(&self) -> bool {
+        match self {
+            #[cfg(test)]
+            Self::Local(p) => p.should_group(),
+            Self::Shared(p) => p.should_group(),
+        }
+    }
+
+    #[inline]
+    fn observe_morsel(&mut self, input_rows: u64, output_groups: u64) {
+        match self {
+            #[cfg(test)]
+            Self::Local(p) => {
+                let _ = p.observe_morsel(input_rows, output_groups);
+            }
+            Self::Shared(p) => {
+                let _ = p.observe_morsel(input_rows, output_groups);
+            }
+        }
+    }
+}
+
 /// Evaluates streaming partial `GROUP BY` / `DISTINCT` on a single surviving morsel batch.
+#[cfg(test)]
 pub fn eval_group_by_chunk(
     batch: &ArrayRef,
     keys: &[BoundExpression],
     aggs: &[AggRequest],
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let mut policy = GroupByCardinalityPolicy::new();
+    eval_group_by_chunk_with_policy(batch, keys, aggs, &mut policy, ctx)
+}
+
+/// Evaluates streaming partial `GROUP BY` / `DISTINCT` using a caller-owned sticky adaptive
+/// [`GroupByCardinalityPolicy`] across morsels.
+#[cfg(test)]
+pub fn eval_group_by_chunk_with_policy(
+    batch: &ArrayRef,
+    keys: &[BoundExpression],
+    aggs: &[AggRequest],
+    policy: &mut GroupByCardinalityPolicy,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    eval_group_by_chunk_inner(
+        batch,
+        keys,
+        aggs,
+        &mut PolicyHandle::Local(policy),
+        GroupByExecOpts::default(),
+        ctx,
+    )
+}
+
+/// Evaluates streaming partial `GROUP BY` / `DISTINCT` with scan-shared sticky cardinality
+/// policy, dictionary hash/distinct cache, and float reorderability configuration.
+pub(crate) fn eval_group_by_chunk_with_scan_state(
+    batch: &ArrayRef,
+    keys: &[BoundExpression],
+    aggs: &[AggRequest],
+    policy: &AtomicGroupByCardinalityPolicy,
+    slots: Option<&CanonicalSlots>,
+    reorderable_floats: bool,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    eval_group_by_chunk_inner(
+        batch,
+        keys,
+        aggs,
+        &mut PolicyHandle::Shared(policy),
+        GroupByExecOpts {
+            slots,
+            reorderable_floats,
+        },
+        ctx,
+    )
+}
+
+fn eval_group_by_chunk_inner(
+    batch: &ArrayRef,
+    keys: &[BoundExpression],
+    aggs: &[AggRequest],
+    policy: &mut PolicyHandle<'_>,
+    opts: GroupByExecOpts<'_>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let n = batch.len();
@@ -174,16 +273,18 @@ pub fn eval_group_by_chunk(
     // single-key `Dict` / `Boolean` / `Constant` / `Primitive` fast paths (e.g. ClickBench Q34:
     // `GROUP BY 1, "URL"`).
     if key_arrays.len() > 1 && key_arrays.iter().any(|k| k.is::<Constant>()) {
-        return eval_group_by_with_constant_keys(batch, key_arrays, aggs, ctx);
+        return eval_group_by_with_constant_keys(batch, key_arrays, aggs, policy, opts, ctx);
     }
 
-    eval_group_by_key_arrays(batch, key_arrays, aggs, ctx)
+    eval_group_by_key_arrays(batch, key_arrays, aggs, policy, opts, ctx)
 }
 
 fn eval_group_by_with_constant_keys(
     batch: &ArrayRef,
     key_arrays: Vec<ArrayRef>,
     aggs: &[AggRequest],
+    policy: &mut PolicyHandle<'_>,
+    opts: GroupByExecOpts<'_>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let total_keys = key_arrays.len();
@@ -213,7 +314,7 @@ fn eval_group_by_with_constant_keys(
         return Ok(StructArray::try_new(names, cols, 1, Validity::NonNullable)?.into_array());
     }
 
-    let inner = eval_group_by_key_arrays(batch, remaining_keys, aggs, ctx)?;
+    let inner = eval_group_by_key_arrays(batch, remaining_keys, aggs, policy, opts, ctx)?;
     let out_rows = inner.len();
     let inner_struct = inner.as_opt::<Struct>().ok_or_else(|| {
         vortex_err!(
@@ -248,8 +349,11 @@ fn eval_group_by_key_arrays(
     batch: &ArrayRef,
     key_arrays: Vec<ArrayRef>,
     aggs: &[AggRequest],
+    policy: &mut PolicyHandle<'_>,
+    opts: GroupByExecOpts<'_>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
+    let n = batch.len();
     // Fast paths for single-key GROUP BY / DISTINCT (covers ClickBench Q4/Q5/Q7/Q12/Q13/Q15/Q19/Q32-34).
     if key_arrays.len() == 1 {
         let key_arr = &key_arrays[0];
@@ -264,23 +368,31 @@ fn eval_group_by_key_arrays(
         } else {
             key_arr
         };
-        if let Some(dict_key) = storage.as_opt::<Dict>()
-            && let Some(out) =
-                try_eval_dict_key_group_by(batch, dict_key, key_arr.dtype(), aggs, ctx)?
-        {
-            return Ok(out);
+        if let Some(dict_key) = storage.as_opt::<Dict>() {
+            let small_dict = dict_key.values().len().saturating_mul(4) <= n;
+            if (aggs.is_empty() || policy.should_group() || small_dict)
+                && let Some(out) =
+                    try_eval_dict_key_group_by(batch, dict_key, key_arr.dtype(), aggs, opts, ctx)?
+            {
+                policy.observe_morsel(n as u64, out.len() as u64);
+                return Ok(out);
+            }
         }
         if matches!(key_arr.dtype(), DType::Bool(_)) {
-            return boolean::eval_group_by(batch, key_arr, aggs, ctx);
+            return boolean::eval_group_by(batch, key_arr, aggs, opts, ctx);
         }
     }
 
-    if let Some(out) = try_integer_groups(batch, &key_arrays, aggs, ctx)? {
-        return Ok(out);
-    }
+    if policy.should_group() {
+        if let Some(out) = try_integer_groups(batch, &key_arrays, aggs, opts, ctx)? {
+            policy.observe_morsel(n as u64, out.len() as u64);
+            return Ok(out);
+        }
 
-    if let Some(out) = hashed::try_hash_groups(batch, &key_arrays, aggs, ctx)? {
-        return Ok(out);
+        if let Some(out) = hashed::try_hash_groups(batch, &key_arrays, aggs, opts, ctx)? {
+            policy.observe_morsel(n as u64, out.len() as u64);
+            return Ok(out);
+        }
     }
 
     // Exact residual streaming-partial fallback (1 partial row per input row).

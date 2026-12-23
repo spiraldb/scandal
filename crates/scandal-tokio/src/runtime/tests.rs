@@ -383,6 +383,7 @@ async fn versioned_suffix_stays_warm_across_route_retirement() {
         .await
         .expect("seed tail block");
     assert_eq!(result.bytes.as_host().as_slice(), &[42; 4]);
+    drop(result);
     drop(first);
     store.delete(&path).await.expect("remove backing object");
 
@@ -605,4 +606,85 @@ fn adjacent_transfers_keep_both_edges_without_filling_the_gap() {
     assert_eq!(cache.stats().hits, before.hits + 3);
     read(11, 14);
     assert_eq!(cache.stats().misses, before.misses + 1);
+}
+
+#[tokio::test]
+async fn zero_copy_expanded_subrange_and_detach_bounded_publish() {
+    let runtime = ScanRuntime::builder()
+        .with_block_cache_tiered(1024 * 1024, 1024 * 1024, 64)
+        .build();
+    let store = Arc::new(InMemory::new());
+    let path = ObjectPath::from("zero_copy.bin");
+    let data: Vec<u8> = (0_u8..=255).cycle().take(512).collect();
+    store.put(&path, data.clone().into()).await.expect("seed");
+
+    let identity = ObjectIdentity::immutable("zero_copy.bin", "v1");
+    let lease = runtime
+        .register_object_store_with_spec_leased(
+            ObjectSpec::new(identity.clone(), 4, None, Some(512)),
+            Arc::<InMemory>::clone(&store),
+            path,
+        )
+        .expect("register");
+    let router = runtime.io_router();
+    let req =
+        |off: u64, len: u32| block_read(lease.id(), identity.clone(), ByteRead::range(off, len));
+
+    // 1. Expanded single-block subrange (16 bytes inside block 0 = 0..64):
+    //    returned slice must alias the cached block zero-copy.
+    let expanded = router.execute_read(req(8, 16)).await.expect("expanded");
+    let hit = router
+        .execute_read_sync(&req(0, 64))
+        .expect("cached block 0")
+        .expect("read");
+    assert_eq!(expanded.bytes.as_host().as_slice(), &data[8..24]);
+    assert_eq!(
+        expanded.bytes.as_host().as_ptr(),
+        hit.bytes.as_host().as_ptr().wrapping_add(8),
+        "expanded subrange must alias the funded cache block zero-copy"
+    );
+    drop((expanded, hit));
+
+    // 2. Non-detached multi-block publish (2 blocks = 128 bytes, each 50% >= 25%):
+    //    cached blocks must alias the published response zero-copy.
+    let two_blocks = router.execute_read(req(64, 128)).await.expect("two blocks");
+    let b1 = router
+        .execute_read_sync(&req(64, 64))
+        .expect("cached block 1")
+        .expect("read");
+    let b2 = router
+        .execute_read_sync(&req(128, 64))
+        .expect("cached block 2")
+        .expect("read");
+    assert_eq!(
+        b1.bytes.as_host().as_ptr(),
+        two_blocks.bytes.as_host().as_ptr(),
+        "non-detached multi-block fill must share backing zero-copy"
+    );
+    assert_eq!(
+        b2.bytes.as_host().as_ptr(),
+        two_blocks.bytes.as_host().as_ptr().wrapping_add(64)
+    );
+    drop((two_blocks, b1, b2));
+
+    // 3. Detached large publish (5 blocks = 320 bytes, each 64 * 4 = 256 < 320):
+    //    cached blocks must be detached from the 320-byte response allocation.
+    let five_blocks = router
+        .execute_read(req(192, 320))
+        .await
+        .expect("five blocks");
+    let base = five_blocks.bytes.as_host().as_ptr().addr();
+    let span = base..(base + five_blocks.bytes.as_host().len());
+    let b3 = router
+        .execute_read_sync(&req(192, 64))
+        .expect("cached block 3")
+        .expect("read");
+    assert_eq!(b3.bytes.as_host().as_slice(), &data[192..256]);
+    assert!(
+        !span.contains(&b3.bytes.as_host().as_ptr().addr()),
+        "blocks < 25% of response must detach so retaining one block never pins the large response"
+    );
+    drop((five_blocks, b3));
+    runtime.clear_caches();
+    assert_eq!(runtime.budget().resident_bytes(), 0);
 }

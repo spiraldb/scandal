@@ -7,7 +7,8 @@ mod recipe;
 mod validity;
 mod varbin;
 
-use vortex_array::arrays::{BoolArray, NullArray, StructArray};
+use vortex_array::arrays::extension::{Extension, ExtensionArrayExt};
+use vortex_array::arrays::{BoolArray, ExtensionArray, NullArray, StructArray};
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
@@ -147,6 +148,32 @@ fn assemble_column(
         ),
         DType::FixedSizeList(..) => {
             assemble_fixed_size_list(dtype, per_stream_chunks, recipe, out_len, mode, ctx)
+        }
+        DType::Extension(ext_dtype) => {
+            let mut storage_chunks: Vec<Vec<ArrayRef>> =
+                Vec::with_capacity(per_stream_chunks.len());
+            for &chunks in per_stream_chunks {
+                let mut stream_storage = Vec::with_capacity(chunks.len());
+                for chunk in chunks {
+                    if let Some(ext) = chunk.as_opt::<Extension>() {
+                        stream_storage.push(ext.storage_array().clone());
+                    } else {
+                        let ext = chunk.clone().execute::<ExtensionArray>(ctx)?;
+                        stream_storage.push(ext.storage_array().clone());
+                    }
+                }
+                storage_chunks.push(stream_storage);
+            }
+            let refs: Vec<&[ArrayRef]> = storage_chunks.iter().map(Vec::as_slice).collect();
+            let storage = assemble_column(
+                ext_dtype.storage_dtype(),
+                &refs,
+                recipe,
+                out_len,
+                PayloadCombineMode::LatestNonNull,
+                ctx,
+            )?;
+            Ok(ExtensionArray::try_new(ext_dtype.clone(), storage)?.into_array())
         }
         other => assemble_generic_via_builder(other, per_stream_chunks, recipe, out_len, ctx),
     }

@@ -1,11 +1,14 @@
 //! Gallop, match, complement and order completed sorted probe inputs.
+use std::ops::Range;
 use std::sync::Arc;
 use vortex_array::arrays::{ChunkedArray, PrimitiveArray};
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_err};
+use vortex_mask::Mask;
 
 use crate::kernel::{
-    CompositeKeySpec, CompressedProbe, KeyRun, ProbeKey, SortOrder, SortedNullSpan,
+    CompositeKeySpec, CompressedProbe, KeyRun, ProbeKey, RowKeyTable, SortOrder, SortedNullSpan,
+    ZoneGallop,
 };
 use crate::morsel::CanonicalSlots;
 use crate::plan::{ColumnSelection, FieldOrdinal, KeySlice, Plan, RowSet};
@@ -60,8 +63,14 @@ impl<K: ProbeKey> SortedRuns<K> {
                 if key_count == 0 {
                     continue;
                 }
-                let rows = RowSet::from_range(0..chunk.row_count());
-                let projection_id = wave.bind_keys(chunk_plan, rows, &mask)?;
+                let projection_id = if keys.composite_spec.is_some()
+                    && file_state.has_cached_composite_keys(chunk_idx)
+                {
+                    None
+                } else {
+                    let rows = RowSet::from_range(0..chunk.row_count());
+                    Some(wave.bind_keys(chunk_plan, rows, &mask)?)
+                };
                 tasks.push(ChunkProbeTask {
                     projection_id,
                     file_idx,
@@ -88,13 +97,36 @@ impl<K: ProbeKey> SortedRuns<K> {
     ) -> VortexResult<(Vec<SortedPayloadProjection>, ProjectionBatch)> {
         let mut matches = Vec::new();
         for task in tasks {
-            let chunk = &self.files[task.file_idx].chunks()[task.chunk_idx];
             let key_slice = KeySlice {
                 data: &task.key_bytes,
                 len: task.key_count,
             };
-            let mut matched =
-                keys.probe_chunk_plan(&chunk.plan, &key_slice, &mut wave, task.projection_id, ctx)?;
+            let mut matched = if let Some(spec) = &keys.composite_spec {
+                let probe_bytes = key_slice.decode_bytes()?;
+                if let Some((table, eligible)) =
+                    self.files[task.file_idx].cached_composite_keys(task.chunk_idx)
+                {
+                    probe_encoded_table(table, eligible, &probe_bytes)
+                } else {
+                    let pid = task
+                        .projection_id
+                        .ok_or_else(|| vortex_err!("missing composite key projection"))?;
+                    let chunk_plan = &self.files[task.file_idx].chunks()[task.chunk_idx].plan;
+                    let batch = wave.decode(pid, &keys.canonical_slots, ctx)?;
+                    let columns = keys.key_columns(batch, chunk_plan, ctx)?;
+                    let (table, eligible) = spec.encode_probe_columns(&columns, ctx)?;
+                    let result = probe_encoded_table(&table, &eligible, &probe_bytes);
+                    self.files[task.file_idx].cache_composite_keys(task.chunk_idx, table, eligible);
+                    result
+                }
+            } else {
+                let pid = task
+                    .projection_id
+                    .ok_or_else(|| vortex_err!("missing sorted key projection"))?;
+                let chunk_plan = &self.files[task.file_idx].chunks()[task.chunk_idx].plan;
+                keys.probe_chunk_plan(chunk_plan, &key_slice, &mut wave, pid, ctx)?
+            };
+            let chunk = &self.files[task.file_idx].chunks()[task.chunk_idx];
             if mode == MatchMode::Include {
                 if let Some(rows) = &chunk.candidates {
                     matched = matched.intersect(rows);
@@ -283,13 +315,34 @@ impl SortedKeys {
         }
         let batch = wave.decode(projection_id, &self.canonical_slots, ctx)?;
         let mut columns = self.key_columns(batch, plan, ctx)?;
-        if let Some(spec) = &self.composite_spec {
-            spec.probe_sorted(&columns, &keys.decode_bytes()?, ctx)
-        } else {
-            let values = columns
-                .pop()
-                .ok_or_else(|| vortex_err!("missing sorted key"))?;
-            self.probe_values(values, keys, ctx)
+        let values = columns
+            .pop()
+            .ok_or_else(|| vortex_err!("missing sorted key"))?;
+        self.probe_values(values, keys, ctx)
+    }
+}
+
+fn probe_encoded_table(table: &RowKeyTable, eligible: &Mask, probe_bytes: &[&[u8]]) -> RowSet {
+    let n = table.len();
+    let mut runs: Vec<Range<u64>> = Vec::with_capacity(probe_bytes.len());
+    let mut cursor = 0usize;
+
+    for &target_key in probe_bytes {
+        if cursor >= n {
+            break;
+        }
+        let lo =
+            ZoneGallop::partition_point_from(cursor, n, |idx| table.bytes_at(idx) < target_key);
+        cursor = lo;
+        if lo < n && table.bytes_at(lo) == target_key {
+            let hi =
+                ZoneGallop::partition_point_from(lo, n, |idx| table.bytes_at(idx) == target_key);
+            // Equal encodings share null and NaN status in every key column.
+            if eligible.value(lo) {
+                runs.push(lo as u64..hi as u64);
+            }
+            cursor = hi;
         }
     }
+    RowSet::from_ranges(runs)
 }

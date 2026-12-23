@@ -85,16 +85,23 @@ impl ScanWorker {
             execution.morsel.plan.dtype(),
             self.planner.residuals(&execution.satisfaction_by_slot),
         );
-        if !execution
+        let has_residual_rows = !execution
             .morsel
             .subtree_context
             .residual_aggregate_rows
-            .uses_common_selection()
-            || (matches!(
-                demand.projection,
-                Projection::MetadataAggregates | Projection::MetadataGroups
-            ) && matches!(execution.morsel.plan.as_ref(), Plan::Struct { .. }))
-        {
+            .uses_common_selection();
+        let may_use_meta = matches!(
+            demand.projection,
+            Projection::MetadataAggregates | Projection::MetadataGroups
+        ) && matches!(
+            execution.morsel.plan.as_ref(),
+            Plan::Struct { fields, .. }
+                if self.planner.request.program().may_use_field_aggregates(
+                    fields.as_ref(),
+                    demand.projection == Projection::MetadataGroups,
+                )
+        );
+        if has_residual_rows || may_use_meta {
             return self.start_field_aggregates(execution, buffers.clone(), demand);
         }
         self.project_remaining(execution, buffers, demand)

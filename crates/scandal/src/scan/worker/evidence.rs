@@ -104,15 +104,20 @@ impl ScanWorker {
     ) -> VortexResult<()> {
         let conjunct = &self.planner.request.program().conjuncts[c_idx];
         let path = conjunct.single_path_expr.as_ref().map(|(path, _)| path);
-        // A plain, already described child has no path index or zones.
+        // A plain, already described child has no path index or zones (`Sources::gather_with`
+        // only extracts top-level `Plan::Zoned` / `Plan::Indexed`).
         // This only declines optional evidence. Exact evaluation still
         // binds the physical field and parent validity on compute.
         if let Some(path) = path
             && path.parts().len() == 1
             && let Plan::Struct { fields, row_count } = execution.morsel.plan.as_ref()
             && let Some(id) = Self::preview_field(&conjunct.eval, fields.dtype())
-            && let Some(Plan::Leaf(leaf)) = fields.resident_field_plan(id).as_deref()
-            && leaf.row_count() == *row_count
+            && let Some(child) = fields.resident_field_plan(id)
+            && !matches!(
+                child.as_ref(),
+                Plan::Zoned { .. } | Plan::Indexed { .. } | Plan::Lazy(_)
+            )
+            && child.row_domain().exact_rows() == Some(*row_count)
         {
             return Ok(());
         }

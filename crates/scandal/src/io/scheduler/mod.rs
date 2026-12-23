@@ -48,10 +48,11 @@ pub(super) const NUM_SUB_SHARDS: usize = 16;
 #[inline]
 pub(super) fn stripe_shift_for_coalesce(max_span_bytes: u64) -> u32 {
     max_span_bytes
+        .saturating_mul(4)
         .max(1 << 22)
-        .next_power_of_two()
-        .trailing_zeros()
-        .clamp(22, 24)
+        .checked_next_power_of_two()
+        .map_or(28, u64::trailing_zeros)
+        .clamp(22, 28)
 }
 
 #[repr(align(128))]
@@ -217,6 +218,7 @@ pub struct IoScheduler {
     ready_stripes: ready::ReadyStripes,
     forming_reads: PaddedUsize,
     in_flight_reads: PaddedUsize,
+    non_inline_in_flight_reads: PaddedUsize,
     pending_fetches: Arc<PaddedUsize>,
     in_flight_bytes: PaddedUsize,
     next_owner_id: AtomicU64,
@@ -265,6 +267,7 @@ impl IoScheduler {
             ready_stripes: ready::ReadyStripes::default(),
             forming_reads: PaddedUsize(AtomicUsize::new(0)),
             in_flight_reads: PaddedUsize(AtomicUsize::new(0)),
+            non_inline_in_flight_reads: PaddedUsize(AtomicUsize::new(0)),
             pending_fetches: Arc::new(PaddedUsize(AtomicUsize::new(0))),
             in_flight_bytes: PaddedUsize(AtomicUsize::new(0)),
             next_owner_id: AtomicU64::new(1),
@@ -624,6 +627,30 @@ impl IoScheduler {
     #[must_use]
     pub fn in_flight_reads(&self) -> usize {
         self.in_flight_reads.0.load(Ordering::Acquire)
+    }
+
+    /// Current number of in-flight `PhysicalRead`s that are not owned by an inline caller
+    /// (`take_reads`, `issue_reads`, `issue_owned_reads`, or promoted inline reads).
+    #[inline]
+    #[must_use]
+    pub fn non_inline_in_flight_reads(&self) -> usize {
+        self.non_inline_in_flight_reads.0.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn add_non_inline_in_flight(&self) {
+        self.non_inline_in_flight_reads
+            .0
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub(crate) fn sub_non_inline_in_flight(&self) {
+        let prev = self
+            .non_inline_in_flight_reads
+            .0
+            .fetch_sub(1, Ordering::AcqRel);
+        debug_assert_ne!(prev, 0);
     }
 
     /// Current bytes in flight across all active `PhysicalRead`s.

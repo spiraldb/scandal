@@ -4,7 +4,10 @@ use super::super::{ComputeOutcome, DecodedOutput, resolve_ready_lists};
 use super::MorselComputeContext;
 use crate::plan::RowSet;
 use crate::scan::unnest::{UnnestFinalPlan, UnnestListTarget, UnnestOffsetsPlan};
-use crate::scan::unnest::{eval_unnest_elem_filter, execute_unnest_decode, resolve_unnest_offsets};
+use crate::scan::unnest::{
+    eval_unnest_elem_filter, execute_unnest_decode, resolve_unnest_offsets,
+    retain_parent_buffers_for_next_page,
+};
 use std::sync::Arc;
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_bail};
@@ -142,7 +145,7 @@ impl MorselComputeContext {
             mut execution,
             buffers,
         } = self;
-        let Some(cu) = snapshot.bindings.program.compiled_unnest().cloned() else {
+        let Some(cu) = snapshot.bindings.program.compiled_unnest() else {
             vortex_bail!("Internal error: UnnestEvalElemFilter on non-Unnest ScanProgram");
         };
         let final_opt = eval_unnest_elem_filter(
@@ -151,7 +154,7 @@ impl MorselComputeContext {
             &target,
             &offsets_plan,
             elem_rows,
-            &cu,
+            cu,
             &buffers,
             exec_ctx,
         )?;
@@ -163,10 +166,15 @@ impl MorselComputeContext {
                 final_plan,
                 buffers,
             }
-        } else if let Some(next_offsets) = rem_offsets {
+        } else if let Some(mut next_offsets) = rem_offsets {
             execution.pending_result_cache = None;
             execution.finish_unnest_page();
-            drop(buffers);
+            retain_parent_buffers_for_next_page(
+                &execution,
+                &snapshot.bindings.program,
+                &mut next_offsets,
+                buffers,
+            );
             ComputeOutcome::UnnestPage {
                 output: None,
                 execution,
@@ -253,10 +261,15 @@ impl MorselComputeContext {
             &buffers,
             exec_ctx,
         )?;
-        Ok(if let Some(next_offsets) = rem_offsets {
+        Ok(if let Some(mut next_offsets) = rem_offsets {
             execution.pending_result_cache = None;
             execution.finish_unnest_page();
-            drop(buffers);
+            retain_parent_buffers_for_next_page(
+                &execution,
+                &snapshot.bindings.program,
+                &mut next_offsets,
+                buffers,
+            );
             ComputeOutcome::UnnestPage {
                 execution,
                 target,

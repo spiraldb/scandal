@@ -35,7 +35,7 @@ impl ScanWorker {
         &mut self,
         mut execution: MorselExecution,
         target: super::unnest::UnnestListTarget,
-        next_offsets: super::unnest::UnnestOffsetsPlan,
+        mut next_offsets: super::unnest::UnnestOffsetsPlan,
         page: Option<OutputBatch>,
     ) -> VortexResult<Option<ArrayRef>> {
         if !self.registration.needs_input() {
@@ -67,13 +67,11 @@ impl ScanWorker {
             None
         };
         if self.registration.needs_input() {
+            // Retain parent-side ReadBuffers across unnest pages (consumed element buffers were dropped).
+            let parent_bufs = next_offsets.take_retained_parent_buffers();
             // Only inline execution can have claimed a batch before setup.
-            let next = self.after_unnest_offsets_resolved(
-                execution,
-                target,
-                next_offsets,
-                &ReadBuffers::empty(),
-            );
+            let next =
+                self.after_unnest_offsets_resolved(execution, target, next_offsets, &parent_bufs);
             self.settle_input(next)?;
             if !self.has_ready_unlock() {
                 self.flush_io_if_dirty();
@@ -135,7 +133,7 @@ impl ScanWorker {
         if !self.registration.needs_input() {
             return Ok(());
         }
-        let Some(cu) = self.planner.request.program().compiled_unnest().cloned() else {
+        let Some(cu) = self.planner.request.program().compiled_unnest() else {
             vortex_bail!("Internal error: unnest phase on non-Unnest ScanProgram");
         };
         let has_elem_or_post_filter = !cu.elem_conjuncts.is_empty()
@@ -186,17 +184,40 @@ impl ScanWorker {
     fn start_unnest_page(
         &mut self,
         execution: MorselExecution,
-        target: super::unnest::UnnestListTarget,
+        mut target: super::unnest::UnnestListTarget,
         page_offsets: super::unnest::UnnestOffsetsPlan,
         rem_offsets: Option<Box<super::unnest::UnnestOffsetsPlan>>,
         buffers: &ReadBuffers,
     ) -> VortexResult<()> {
-        let Some(cu) = self.planner.request.program().compiled_unnest().cloned() else {
+        let Some(cu) = self.planner.request.program().compiled_unnest_arc() else {
             vortex_bail!("missing compiled UNNEST");
         };
         if !page_offsets.raw_elem_rows.is_empty() && !cu.elem_conjuncts.is_empty() {
-            let elem_conjuncts =
-                snapshot_elem_conjuncts(&cu.elem_conjuncts, self.registration.request.session());
+            let has_dynamic = cu.updates().next().is_some();
+            let elem_conjuncts = if !has_dynamic {
+                let any_proof = cu
+                    .elem_conjuncts
+                    .iter()
+                    .any(|c| c.falsify_proof.is_some() || c.single_path_falsify.is_some());
+                if !any_proof {
+                    let raw_rows = page_offsets.raw_elem_rows.clone();
+                    return self.after_unnest_elem_zones_pruned(
+                        execution,
+                        target,
+                        page_offsets,
+                        rem_offsets,
+                        raw_rows,
+                        buffers,
+                    );
+                }
+                cu.elem_conjuncts.clone()
+            } else {
+                let gens: SmallVec<[u64; 4]> = cu.updates().map(|u| u.version()).collect();
+                let session = self.registration.request.session();
+                target.cached_elem_conjuncts(&gens, || {
+                    snapshot_elem_conjuncts(&cu.elem_conjuncts, session)
+                })
+            };
             let task = self.spawn_unnest_elem_zones_task(
                 Arc::clone(&target.elements),
                 page_offsets.raw_elem_rows.clone(),
@@ -234,7 +255,7 @@ impl ScanWorker {
         elem_rows: RowSet,
         buffers: &ReadBuffers,
     ) -> VortexResult<()> {
-        let Some(cu) = self.planner.request.program().compiled_unnest().cloned() else {
+        let Some(cu) = self.planner.request.program().compiled_unnest() else {
             vortex_bail!("Internal error: unnest phase on non-Unnest ScanProgram");
         };
         if elem_rows.is_empty() && rem_offsets.is_none() && !offsets_plan.has_any_synth_null {

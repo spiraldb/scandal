@@ -36,7 +36,7 @@ const DEFAULT_KEY_ORDERED_WAVE_KEYS: usize = 64;
 
 #[derive(Debug)]
 struct ChunkProbeTask {
-    projection_id: ProjectionId,
+    projection_id: Option<ProjectionId>,
     file_idx: usize,
     chunk_idx: usize,
     key_bytes: Bytes,

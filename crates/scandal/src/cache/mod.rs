@@ -34,7 +34,7 @@ pub use decoded::{
     DEFAULT_PINNED_DECODED_BUDGET_BYTES, DEFAULT_TRANSIENT_DECODED_BUDGET_BYTES,
     DecodedSegmentCache, SegmentCacheTier,
 };
-pub use fingerprint::{CanonicalFingerprint, PlanCacheIdentity};
+pub use fingerprint::{BlockKeyHasher, CanonicalFingerprint, PlanCacheIdentity};
 pub use handle::ScanKvCache;
 pub use policy::{
     AlwaysStorePolicy, CacheLookupCandidate, CachePolicy, CacheStoreCandidate, CostBenefitPolicy,

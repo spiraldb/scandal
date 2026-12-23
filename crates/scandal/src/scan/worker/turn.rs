@@ -16,6 +16,7 @@ use crate::scan::compute::{ComputeOutput, ReadyCompute, ScanWorkerProgress};
 use crate::scan::driver::DeferredInputProgressGuard;
 use crate::scan::frontier::WorkerReductionPhase;
 use crate::scan::scheduling::turn::MAX_PIPELINED_TASKS;
+use crate::scan::steal::ParkedMeteredGuard;
 use crate::sync::{CallbackPanicGuard, WaitQueue, WaitRegistration, Waiter};
 
 // Only actual dependencies can arm a storage pull. A cooperative
@@ -30,6 +31,7 @@ pub(super) enum WorkerSuspension {
         host: Waiter,
         _registrations: SmallVec<[WaitRegistration; 4]>,
         wait: Option<Arc<InputWait>>,
+        _metered_park: Option<ParkedMeteredGuard>,
     },
 }
 
@@ -234,6 +236,9 @@ impl ScanWorker {
         for waiter in dependencies {
             pending.push(waiter.register_scoped(bridge.clone())?);
         }
+        let metered_park = wait
+            .as_ref()
+            .map(|_| self.registration.steal_pool.enter_parked_metered());
         if host.has_advanced() {
             return None;
         }
@@ -243,6 +248,7 @@ impl ScanWorker {
             reason,
             _registrations: pending,
             wait,
+            _metered_park: metered_park,
         });
         Some(host)
     }

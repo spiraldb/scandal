@@ -72,14 +72,21 @@ impl RowSet {
                 usize::try_from(base + u64::from(low) - window.start)
                     .unwrap_or_else(|_| unreachable!("row fits window"))
             };
+            const MAX_CONSECUTIVE_SINGLETONS: usize = 16;
             let mut points = bitmap.range(start..=end);
+            let mut singletons = 0usize;
             while let Some(run) = points.next_range() {
                 let (first, last) = run.into_inner();
                 if first == last {
                     bits.set(local(first));
-                    points.for_each(|row| bits.set(local(row)));
-                    break;
+                    singletons += 1;
+                    if singletons >= MAX_CONSECUTIVE_SINGLETONS {
+                        points.for_each(|row| bits.set(local(row)));
+                        break;
+                    }
+                    continue;
                 }
+                singletons = 0;
                 bits.fill_range(local(first), local(last) + 1, true);
             }
         }
@@ -153,5 +160,20 @@ mod tests {
             assert!(!local.is_bitmap());
             assert!(indices[1..].iter().all(|&i| local.contains(i - 5)));
         }
+    }
+
+    #[test]
+    fn dense_roaring_leading_singletons_followed_by_runs_match_oracle() {
+        let base = 100_u64;
+        let window = base..base + 20_000;
+        let mut indices = Vec::new();
+        // Leading isolated singletons followed by long contiguous runs and alternating points.
+        indices.extend([base + 1, base + 5, base + 9]);
+        indices.extend(base + 100..base + 12_000);
+        indices.extend((base + 12_010..base + 12_100).step_by(2));
+        indices.extend(base + 13_000..base + 19_500);
+        let rows = indices.iter().copied().collect();
+        let local = RowSet::roaring_window(&rows, &window);
+        assert_eq!(local, RowSet::strictly_sorted_window(&indices, &window));
     }
 }

@@ -91,17 +91,26 @@ impl<'a> ProofBatch<'a> {
                 fields.push(column.clone());
                 continue;
             }
-            let Some(facts) = snapshot.resident_zone_facts(Some(&slot.input))? else {
-                return Ok(None);
+            let column = if let Some(table) = snapshot.resident_zone_table(&slot.input)?
+                && table.zones() == nzones
+                && snapshot.zone_bounds() == *self.bounds
+                && let Some(col) = table.proof_column(&slot.agg, ctx)?
+                && col.len() == nzones
+            {
+                Some(col)
+            } else {
+                let Some(facts) = snapshot.resident_zone_facts(Some(&slot.input))? else {
+                    return Ok(None);
+                };
+                if !facts.matches_bounds(self.bounds) {
+                    return Ok(None);
+                }
+                facts.bind(ZoneStatRequest {
+                    input: &slot.input,
+                    agg: &slot.agg,
+                    stat_dtype: &slot.stat_dtype,
+                })?
             };
-            if !facts.matches_bounds(self.bounds) {
-                return Ok(None);
-            }
-            let column = facts.bind(ZoneStatRequest {
-                input: &slot.input,
-                agg: &slot.agg,
-                stat_dtype: &slot.stat_dtype,
-            })?;
             if column.is_none() {
                 // Missing column stat may require async synthesis (e.g. null/NaN count).
                 return Ok(None);

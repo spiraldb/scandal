@@ -560,8 +560,12 @@ pub struct CompiledConjunct {
     pub filter_cols: ColumnSelection,
     /// `Plan::Dict` values-pushdown eligibility (`nullable_codes = true` conservative check).
     pub dict_pushdown: DictPushdownEligibility<FieldOrdinal>,
+    /// `Plan::Dict` values-pushdown eligibility (`nullable_codes = false` non-nullable check).
+    pub dict_pushdown_non_nullable: DictPushdownEligibility<FieldOrdinal>,
     /// Arbitrary-depth [`FieldPath`] `Plan::Dict` values-pushdown eligibility (`nullable_codes = true`).
     pub dict_pushdown_path: DictPushdownEligibility<FieldPath>,
+    /// Arbitrary-depth [`FieldPath`] `Plan::Dict` values-pushdown eligibility (`nullable_codes = false`).
+    pub dict_pushdown_path_non_nullable: DictPushdownEligibility<FieldPath>,
     /// When `eval` references a single top-level column `col_id`, holds `(col_id, col_rooted_expr)`
     /// where `get_item(col_name, root())` has been rewritten to `root()` at `col_dtype`.
     pub single_col_expr: Option<(FieldOrdinal, BoundExpression)>,
@@ -599,11 +603,39 @@ impl CompiledConjunct {
         self.dict_pushdown
     }
 
+    /// Returns precomputed top-level `Plan::Dict` pushdown eligibility for `nullable_codes`.
+    #[inline]
+    #[must_use]
+    pub const fn dict_pushdown_for_nullability(
+        &self,
+        nullable_codes: bool,
+    ) -> DictPushdownEligibility<FieldOrdinal> {
+        if nullable_codes {
+            self.dict_pushdown
+        } else {
+            self.dict_pushdown_non_nullable
+        }
+    }
+
     /// Returns arbitrary-depth [`FieldPath`] `Plan::Dict` pushdown eligibility (`nullable_codes = true`).
     #[inline]
     #[must_use]
     pub const fn dict_pushdown_path(&self) -> &DictPushdownEligibility<FieldPath> {
         &self.dict_pushdown_path
+    }
+
+    /// Returns precomputed [`FieldPath`] `Plan::Dict` pushdown eligibility for `nullable_codes`.
+    #[inline]
+    #[must_use]
+    pub const fn dict_pushdown_path_for_nullability(
+        &self,
+        nullable_codes: bool,
+    ) -> &DictPushdownEligibility<FieldPath> {
+        if nullable_codes {
+            &self.dict_pushdown_path
+        } else {
+            &self.dict_pushdown_path_non_nullable
+        }
     }
 
     /// Whether the host rechecks this static or dynamic predicate.

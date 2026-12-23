@@ -1,6 +1,7 @@
 //! Immutable `ScanProgram` produced by Stage 1 compilation over open `BoundExpression`s.
 
 mod dict_projection;
+pub(crate) use dict_projection::DictProjectionNode;
 mod dynamic;
 pub mod eq_set;
 mod intervals;
@@ -35,8 +36,8 @@ use vortex_functions::select::{FieldSelection, Select};
 use vortex_session::VortexSession;
 
 use crate::plan::{
-    AggRequest, ColumnSelection, DynamicExprUpdates, Emit, Field, FieldMask, FieldOrdinal,
-    FieldPath, SlotId, UnnestSpec,
+    AggRequest, BoundFieldExt, ColumnSelection, DynamicExprUpdates, Emit, Field, FieldMask,
+    FieldOrdinal, FieldPath, FieldSource, SlotId, UnnestSpec,
 };
 
 use super::dict_pushdown::DictPushdownCompiler;
@@ -94,7 +95,20 @@ pub(crate) struct ScanProgram {
     /// Aligned with aggregate requests, independent of interned field paths.
     partials: Box<[AggregatePartialPolicy]>,
     /// Precompiled element conjuncts and mask split when `self.emit` is [`Emit::Unnest`].
-    pub(crate) unnest: Option<CompiledUnnest>,
+    pub(crate) unnest: Option<Arc<CompiledUnnest>>,
+    /// Precompiled dict-pushdown lookup tree when `self.emit` is [`Emit::Project`].
+    dict_projection: Option<DictProjectionNode>,
+    /// `true` iff scalar `Emit::Aggregate` has at least one non-root pure-field aggregate
+    /// that can potentially be answered by field-level `Plan::Zoned` metadata.
+    has_pure_field_aggregates: bool,
+    /// `true` iff grouped `Emit::Aggregate` has a single non-float static pure-field key
+    /// and all non-row-count measures are pure-field paths eligible for metadata groups.
+    has_metadata_groups: bool,
+    /// Top-level field ordinals referenced by pure-field aggregates / metadata groups.
+    metadata_agg_top_cols: SmallVec<[FieldOrdinal; 4]>,
+    /// `true` if any pure-field aggregate / group key uses a nested (`parts.len() > 1`) or
+    /// unresolved path that requires inspecting nested plans rather than top-level ordinals.
+    metadata_agg_has_nested: bool,
     /// Deterministic ordered table of interned [`FieldPath`]s (`SlotId(0..slots.len())`).
     pub(crate) slots: Arc<[FieldPath]>,
     slot_by_path: FxHashMap<FieldPath, SlotId>,
@@ -312,7 +326,7 @@ impl ScanProgram {
                         })
                         .collect();
                 }
-                Some(CompiledUnnest {
+                Some(Arc::new(CompiledUnnest {
                     masks: split,
                     updates: SharedDynamicUpdates(
                         spec.element_filter
@@ -323,23 +337,109 @@ impl ScanProgram {
                             .collect(),
                     ),
                     elem_conjuncts,
-                })
+                }))
             }
             Emit::Project(_) | Emit::Aggregate { .. } => None,
         };
 
+        let partials = AggregatePartialPolicy::compile(&emit);
+        let dict_projection = match &emit {
+            Emit::Project(proj) => Some(DictProjectionNode::compile(proj)),
+            Emit::Aggregate { .. } | Emit::Unnest(_) => None,
+        };
+        let (
+            has_pure_field_aggregates,
+            has_metadata_groups,
+            metadata_agg_top_cols,
+            metadata_agg_has_nested,
+        ) = Self::compile_metadata_aggregate_hints(&emit, &partials);
+
         Self {
-            partials: AggregatePartialPolicy::compile(&emit),
+            partials,
             conjuncts,
             masks,
             emit: Arc::new(emit),
             unnest,
+            dict_projection,
+            has_pure_field_aggregates,
+            has_metadata_groups,
+            metadata_agg_top_cols,
+            metadata_agg_has_nested,
             slots: Arc::from(slots_vec),
             slot_by_path,
             slot_by_field_id,
             field_consumers,
             extremal_self_prune_col,
             dyn_updates,
+        }
+    }
+
+    fn compile_metadata_aggregate_hints(
+        emit: &Emit,
+        partials: &[AggregatePartialPolicy],
+    ) -> (bool, bool, SmallVec<[FieldOrdinal; 4]>, bool) {
+        let Emit::Aggregate {
+            keys,
+            measures: aggregates,
+        } = emit
+        else {
+            return (false, false, SmallVec::new(), false);
+        };
+        let root_dt = ScanMasks::aggregate_root_dtype(emit);
+        let root_sf = root_dt.and_then(DType::as_struct_fields_opt);
+        let mut top_cols = SmallVec::<[FieldOrdinal; 4]>::new();
+        let mut has_nested = false;
+        let mut record_path = |path: &FieldPath| {
+            if path.parts().len() == 1
+                && let Field::Name(name) = &path.parts()[0]
+                && let Some(sf) = root_sf
+                && let Some(idx) = sf.find(name)
+            {
+                let ord = FieldOrdinal(idx);
+                if !top_cols.contains(&ord) {
+                    top_cols.push(ord);
+                }
+            } else {
+                has_nested = true;
+            }
+        };
+
+        if keys.is_empty() {
+            let mut any_pure = false;
+            for (slot, req) in aggregates.iter().enumerate() {
+                if partials.get(slot).is_some_and(|p| !p.is_stable_input()) {
+                    continue;
+                }
+                if let Some(path) = req.pure_field_path().filter(|p| !p.is_root()) {
+                    any_pure = true;
+                    record_path(&path);
+                }
+            }
+            (any_pure, false, top_cols, has_nested)
+        } else {
+            let [key] = keys.as_slice() else {
+                return (false, false, SmallVec::new(), false);
+            };
+            if key.dtype().is_float()
+                || DynamicExprUpdates::new(key).is_some()
+                || partials.iter().any(|p| !p.is_stable_input())
+            {
+                return (false, false, SmallVec::new(), false);
+            }
+            let Some(key_path) = key.pure_field_path().filter(|p| !p.is_root()) else {
+                return (false, false, SmallVec::new(), false);
+            };
+            record_path(&key_path);
+            for req in aggregates {
+                if req.is_row_count() {
+                    continue;
+                }
+                let Some(path) = req.pure_field_path().filter(|p| !p.is_root()) else {
+                    return (false, false, SmallVec::new(), false);
+                };
+                record_path(&path);
+            }
+            (false, true, top_cols, has_nested)
         }
     }
 
@@ -384,6 +484,8 @@ impl ScanProgram {
 
         let single_col_expr = DictPushdownCompiler::rewrite_single_column(&eval);
         let dict_pushdown = DictPushdownCompiler::check_rewrite(single_col_expr.as_ref(), true);
+        let dict_pushdown_non_nullable =
+            DictPushdownCompiler::check_rewrite(single_col_expr.as_ref(), false);
         let (single_col_falsify, single_col_satisfy) = match &single_col_expr {
             Some((_, col_expr)) => {
                 let col_snap = if is_dynamic {
@@ -403,6 +505,8 @@ impl ScanProgram {
         let single_path_expr = DictPushdownCompiler::rewrite_single_field_path(&eval);
         let dict_pushdown_path =
             DictPushdownCompiler::check_rewrite(single_path_expr.as_ref(), true);
+        let dict_pushdown_path_non_nullable =
+            DictPushdownCompiler::check_rewrite(single_path_expr.as_ref(), false);
         let (single_path_falsify, single_path_satisfy, single_path_null_can_satisfy) =
             match &single_path_expr {
                 Some((fp, path_expr)) => {
@@ -440,7 +544,9 @@ impl ScanProgram {
             satisfy_proof,
             filter_cols,
             dict_pushdown,
+            dict_pushdown_non_nullable,
             dict_pushdown_path,
+            dict_pushdown_path_non_nullable,
             single_col_expr,
             single_col_falsify,
             single_col_satisfy,
@@ -650,8 +756,73 @@ impl ScanProgram {
     /// Returns the precompiled [`CompiledUnnest`] when `self.emit` is [`Emit::Unnest`].
     #[inline]
     #[must_use]
-    pub const fn compiled_unnest(&self) -> Option<&CompiledUnnest> {
-        self.unnest.as_ref()
+    pub fn compiled_unnest(&self) -> Option<&CompiledUnnest> {
+        self.unnest.as_deref()
+    }
+
+    /// Returns a cheap `Arc` clone of the precompiled [`CompiledUnnest`] when `self.emit` is [`Emit::Unnest`].
+    #[inline]
+    #[must_use]
+    pub fn compiled_unnest_arc(&self) -> Option<Arc<CompiledUnnest>> {
+        self.unnest.clone()
+    }
+
+    /// Returns the precompiled dict-pushdown projection table when `self.emit` is [`Emit::Project`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn dict_projection(&self) -> Option<&DictProjectionNode> {
+        self.dict_projection.as_ref()
+    }
+
+    /// Whether this scalar aggregate program has any pure-field measures eligible for
+    /// field-level `Plan::Zoned` metadata aggregation.
+    #[inline]
+    #[must_use]
+    pub const fn has_pure_field_aggregates(&self) -> bool {
+        self.has_pure_field_aggregates
+    }
+
+    /// Whether this grouped aggregate program is eligible for field-level `Plan::Zoned`
+    /// constant-key metadata grouping.
+    #[inline]
+    #[must_use]
+    pub const fn has_metadata_groups(&self) -> bool {
+        self.has_metadata_groups
+    }
+
+    /// Synchronous fast check for whether `fields` can possibly answer any field-level
+    /// metadata aggregate or metadata group. Returns `false` when no candidate field is
+    /// a resident `Plan::Zoned` (or deferred/nested), allowing `start_project_phase` to
+    /// bypass `start_field_aggregates` without spawning a boxed `NodeTask` / `FormatJob`.
+    #[must_use]
+    pub(crate) fn may_use_field_aggregates(&self, fields: &dyn FieldSource, grouped: bool) -> bool {
+        let eligible = if grouped {
+            self.has_metadata_groups()
+        } else {
+            self.has_pure_field_aggregates()
+        };
+        if !eligible {
+            return false;
+        }
+        if self.metadata_agg_has_nested {
+            return true;
+        }
+        if grouped {
+            // Metadata groups require ALL referenced fields to share a common zone partition.
+            // If any resident top-level field has no zone partition, metadata groups cannot run.
+            !self.metadata_agg_top_cols.is_empty()
+                && self.metadata_agg_top_cols.iter().all(|&ord| {
+                    fields
+                        .resident_field_plan(ord)
+                        .is_none_or(|p| p.zone_partition().is_some())
+                })
+        } else {
+            self.metadata_agg_top_cols.iter().any(|&ord| {
+                fields
+                    .resident_field_plan(ord)
+                    .is_none_or(|p| p.zone_partition().is_some())
+            })
+        }
     }
 
     /// Measures for either aggregate shape, in slot order.

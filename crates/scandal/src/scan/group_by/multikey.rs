@@ -130,6 +130,7 @@ pub(super) fn try_integer_groups(
     batch: &ArrayRef,
     keys: &[ArrayRef],
     aggs: &[AggRequest],
+    opts: GroupByExecOpts<'_>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let integer = |key: &ArrayRef| {
@@ -164,7 +165,14 @@ pub(super) fn try_integer_groups(
             let extension = key.as_opt::<Extension>();
             let storage = extension.as_ref().map_or(key, |ext| ext.storage_array());
             if let Some(dict) = storage.as_opt::<Dict>()
-                && dictionary::pack_dictionary(dict, &mut packed, &mut bits, ordered, ctx)?
+                && dictionary::pack_dictionary(
+                    dict,
+                    &mut packed,
+                    &mut bits,
+                    ordered,
+                    opts.slots,
+                    ctx,
+                )?
             {
                 continue;
             }
@@ -196,6 +204,7 @@ pub(super) fn try_integer_groups(
         rows: &groups.rows,
         counts: &groups.counts,
         active: &(0..groups.counts.len()).collect::<Vec<_>>(),
+        reorderable_floats: opts.reorderable_floats,
     }
     .aggregate(batch, cols, aggs, ctx)
     .map(Some)

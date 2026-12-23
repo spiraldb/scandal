@@ -8,7 +8,7 @@ mod deferred;
 mod zones;
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
 use vortex_array::ArrayRef;
@@ -19,9 +19,9 @@ use crate::format::SubtreeDemand;
 use crate::io::{IoRequest, ObjectId};
 use crate::kernel::RowSet;
 use crate::plan::{
-    BoundExpression, DecodeContext, DeleteSource, FieldMask, FieldOrdinal, FieldSource, IoContext,
-    KeySlice, LeafNode, PartitionSequence, Plan, PreloadedDeletes, ProjectionReads, ReadBuffers,
-    RowSpan, SeekGranularity, SortOrder, SplitAdvice, ZoneSource, masks_for_indices,
+    BoundExpression, DecodeContext, DeleteSource, Field, FieldMask, FieldOrdinal, FieldSource,
+    IoContext, KeySlice, LeafNode, PartitionSequence, Plan, PreloadedDeletes, ProjectionReads,
+    ReadBuffers, RowSpan, SeekGranularity, SortOrder, SplitAdvice, ZoneSource, masks_for_indices,
 };
 use crate::plan::{ListMapping, PartitionRowIndex, PartitionSource};
 
@@ -318,6 +318,8 @@ pub struct WindowedFieldSource {
     parent_rows: u64,
     fields: Arc<dyn FieldSource>,
     window: Range<u64>,
+    sliced_fields: Box<[OnceLock<Arc<Plan>>]>,
+    validity_cache: OnceLock<Option<Arc<Plan>>>,
 }
 
 impl WindowedFieldSource {
@@ -330,16 +332,67 @@ impl WindowedFieldSource {
         if window.start > window.end || window.end > parent_rows {
             vortex_bail!("field window {window:?} exceeds {parent_rows} physical rows");
         }
+        let nfields = fields
+            .dtype()
+            .as_struct_fields_opt()
+            .map_or(0, |sf| sf.nfields());
         Ok(Self {
             fields,
             parent_rows,
             window,
+            sliced_fields: (0..nfields).map(|_| OnceLock::new()).collect(),
+            validity_cache: OnceLock::new(),
         })
     }
 
     fn slice(&self, field: &Arc<Plan>) -> VortexResult<Arc<Plan>> {
         let sliced = WindowedPlan::slice(field, self.window.clone())?;
         Ok(zones::WindowedZones::attach(field, sliced, &self.window))
+    }
+
+    fn try_cached_field_plans(&self, masks: &[FieldMask]) -> Option<Vec<(usize, Arc<Plan>)>> {
+        if masks.is_empty() {
+            return Some(Vec::new());
+        }
+        let sf = self.fields.dtype().as_struct_fields_opt()?;
+        let mut out = Vec::with_capacity(masks.len());
+        for mask in masks {
+            let fp = match mask {
+                FieldMask::Exact(fp) | FieldMask::Prefix(fp) => fp,
+                FieldMask::All => return None,
+            };
+            // Only whole-field masks (`parts.len() == 1`) may use the whole-field cache;
+            // nested subfield masks (e.g. `s.a`) may have pruned sibling subfields.
+            if fp.parts().len() != 1 {
+                return None;
+            }
+            let Field::Name(name) = fp.parts().first()? else {
+                return None;
+            };
+            let idx = sf.find(name)?;
+            let cached = self.sliced_fields.get(idx)?.get()?;
+            if !out.iter().any(|(seen, _)| *seen == idx) {
+                out.push((idx, Arc::clone(cached)));
+            }
+        }
+        Some(out)
+    }
+
+    /// Returns `true` iff `masks` selects the entire field at `idx` (not a pruned subfield).
+    fn mask_selects_whole_field(&self, masks: &[FieldMask], idx: usize) -> bool {
+        let Some(sf) = self.fields.dtype().as_struct_fields_opt() else {
+            return false;
+        };
+        let Some(field_name) = sf.field_name(idx) else {
+            return false;
+        };
+        masks.iter().any(|mask| match mask {
+            FieldMask::All => true,
+            FieldMask::Exact(fp) | FieldMask::Prefix(fp) => {
+                fp.parts().len() == 1
+                    && matches!(fp.parts().first(), Some(Field::Name(n)) if n == field_name)
+            }
+        })
     }
 }
 
@@ -349,14 +402,42 @@ impl FieldSource for WindowedFieldSource {
     }
 
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        self.fields
-            .field_plans(masks)?
-            .into_iter()
-            .map(|(idx, field)| Ok((idx, self.slice(&field)?)))
+        if let Some(cached) = self.try_cached_field_plans(masks) {
+            return Ok(cached);
+        }
+        let raw = self.fields.field_plans(masks)?;
+        let has_dups = raw
+            .iter()
+            .enumerate()
+            .any(|(i, (idx, _))| raw[..i].iter().any(|(prev, _)| prev == idx));
+        raw.into_iter()
+            .map(|(idx, field)| {
+                if !has_dups
+                    && self.mask_selects_whole_field(masks, idx)
+                    && let Some(slot) = self.sliced_fields.get(idx)
+                {
+                    if let Some(cached) = slot.get() {
+                        return Ok((idx, Arc::clone(cached)));
+                    }
+                    let sliced = self.slice(&field)?;
+                    let _ = slot.set(Arc::clone(&sliced));
+                    return Ok((idx, slot.get().map_or(sliced, Arc::clone)));
+                }
+                Ok((idx, self.slice(&field)?))
+            })
             .collect()
     }
 
     fn resident_field_plan(&self, field: FieldOrdinal) -> Option<Arc<Plan>> {
+        if let Some(slot) = self.sliced_fields.get(field.0) {
+            if let Some(cached) = slot.get() {
+                return Some(Arc::clone(cached));
+            }
+            let parent = self.fields.resident_field_plan(field)?;
+            let sliced = self.slice(&parent).ok()?;
+            let _ = slot.set(Arc::clone(&sliced));
+            return Some(slot.get().map_or(sliced, Arc::clone));
+        }
         self.slice(&self.fields.resident_field_plan(field)?).ok()
     }
 
@@ -371,9 +452,16 @@ impl FieldSource for WindowedFieldSource {
     }
 
     fn validity(&self) -> VortexResult<Option<Arc<Plan>>> {
-        let opt = self.fields.validity()?;
-        opt.map(|p| WindowedPlan::slice(&p, self.window.clone()))
-            .transpose()
+        if let Some(cached) = self.validity_cache.get() {
+            return Ok(cached.clone());
+        }
+        let sliced = self
+            .fields
+            .validity()?
+            .map(|p| WindowedPlan::slice(&p, self.window.clone()))
+            .transpose()?;
+        let _ = self.validity_cache.set(sliced.clone());
+        Ok(self.validity_cache.get().map_or(sliced, Clone::clone))
     }
 
     fn field_groups(&self, masks: &[FieldMask]) -> VortexResult<Vec<crate::plan::FieldGroup>> {
@@ -447,12 +535,12 @@ impl WindowedPlan {
                 codes,
                 values,
                 share_id,
+                shared_values,
                 ..
-            } => Arc::new(Plan::dict(
-                Self::slice(codes, clamped)?,
-                Arc::clone(values),
-                *share_id,
-            )),
+            } => Arc::new(
+                Plan::dict(Self::slice(codes, clamped)?, Arc::clone(values), *share_id)
+                    .with_shared_values(*shared_values),
+            ),
             Plan::Zoned { data, zones } => {
                 let sliced = Self::slice(data, clamped.clone())?;
                 match zones
@@ -775,7 +863,7 @@ mod tests {
     use futures::future::BoxFuture;
     use vortex_array::ExecutionCtx;
     use vortex_array::arrays::{ConstantArray, PrimitiveArray};
-    use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
+    use vortex_array::dtype::{DType, FieldNames, FieldPath, Nullability, PType, StructFields};
     use vortex_array::scalar::Scalar;
     use vortex_array::{ArrayRef, IntoArray};
     use vortex_error::VortexResult;
@@ -788,8 +876,8 @@ mod tests {
     use crate::kernel::RowSet;
     use crate::plan::{
         ConstantEvidenceSource, ConstantLeaf, DecodeContext, DeleteSource, FieldMask, FieldMaskExt,
-        FieldSource, IoContext, LeafNode, Plan, PreloadedDeletes, ReadBuffers, RowIdLeaf,
-        SeekGranularity, ShareId,
+        FieldOrdinal, FieldSource, IoContext, LeafNode, Plan, PreloadedDeletes, ReadBuffers,
+        RowIdLeaf, SeekGranularity, ShareId,
     };
     use crate::scan::{Scan, ScanOrder, ScanWorkerProgress};
 
@@ -1137,6 +1225,215 @@ mod tests {
             &ReadBuffers::default(),
         );
         assert!(matches!(probed, Some(Ok(rows)) if rows == RowSet::from_range(0..1)));
+        Ok(())
+    }
+
+    #[test]
+    fn windowed_plan_slice_preserves_dict_shared_values() -> VortexResult<()> {
+        let codes = Arc::new(Plan::Leaf(Arc::new(RowIdLeaf::new(0, 100))));
+        let values = Arc::new(Plan::Leaf(Arc::new(ConstantLeaf::new(
+            Scalar::from(42_i32),
+            8,
+        ))));
+        for shared in [false, true] {
+            let dict = Arc::new(
+                Plan::dict(Arc::clone(&codes), Arc::clone(&values), ShareId(7))
+                    .with_shared_values(shared),
+            );
+            let sliced = WindowedPlan::slice(&dict, 10..40)?;
+            match sliced.as_ref() {
+                Plan::Dict { shared_values, .. } => assert_eq!(*shared_values, shared),
+                other => {
+                    return Err(vortex_error::vortex_err!(
+                        "expected Plan::Dict, got {other:?}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn windowed_field_source_memoizes_sliced_fields_and_validity() -> VortexResult<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CountingFields {
+            dtype: DType,
+            col: Arc<Plan>,
+            val: Arc<Plan>,
+            field_calls: AtomicUsize,
+            validity_calls: AtomicUsize,
+        }
+
+        impl FieldSource for CountingFields {
+            fn dtype(&self) -> &DType {
+                &self.dtype
+            }
+
+            fn field_plans(&self, _masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+                self.field_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(vec![(0, Arc::clone(&self.col))])
+            }
+
+            fn resident_field_plan(&self, field: FieldOrdinal) -> Option<Arc<Plan>> {
+                (field.0 == 0).then(|| Arc::clone(&self.col))
+            }
+
+            fn validity(&self) -> VortexResult<Option<Arc<Plan>>> {
+                self.validity_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(Arc::clone(&self.val)))
+            }
+        }
+
+        let schema = DType::Struct(
+            StructFields::new(
+                FieldNames::from(["a"]),
+                vec![DType::Primitive(PType::U64, Nullability::NonNullable)],
+            ),
+            Nullability::Nullable,
+        );
+        let inner = Arc::new(CountingFields {
+            dtype: schema.clone(),
+            col: Arc::new(Plan::Leaf(Arc::new(RowIdLeaf::new(0, 100)))),
+            val: Arc::new(Plan::Leaf(Arc::new(ConstantLeaf::new(
+                Scalar::from(true),
+                100,
+            )))),
+            field_calls: AtomicUsize::new(0),
+            validity_calls: AtomicUsize::new(0),
+        });
+        let windowed = super::WindowedFieldSource::new(Arc::clone(&inner) as _, 100, 10..60)?;
+        let mask_a = [FieldMask::Exact(FieldPath::from_name("a"))];
+
+        let first = windowed.field_plans(&mask_a)?;
+        let second = windowed.field_plans(&mask_a)?;
+        assert_eq!(first.len(), 1);
+        assert_eq!(second.len(), 1);
+        assert!(Arc::ptr_eq(&first[0].1, &second[0].1));
+        assert_eq!(inner.field_calls.load(Ordering::Relaxed), 1);
+
+        let resident = windowed.resident_field_plan(FieldOrdinal(0)).unwrap();
+        assert!(Arc::ptr_eq(&first[0].1, &resident));
+
+        let v1 = windowed.validity()?.unwrap();
+        let v2 = windowed.validity()?.unwrap();
+        assert!(Arc::ptr_eq(&v1, &v2));
+        assert_eq!(inner.validity_calls.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn windowed_field_source_does_not_cache_pruned_nested_subfield_as_whole_field()
+    -> VortexResult<()> {
+        use crate::plan::Field;
+        #[derive(Debug)]
+        struct NestedFields {
+            dtype: DType,
+            only_a: Arc<Plan>,
+            only_b: Arc<Plan>,
+            whole: Arc<Plan>,
+        }
+
+        impl FieldSource for NestedFields {
+            fn dtype(&self) -> &DType {
+                &self.dtype
+            }
+
+            fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+                let plan = if masks.iter().any(|m| matches!(m, FieldMask::All)) {
+                    Arc::clone(&self.whole)
+                } else if masks.iter().any(|m| match m {
+                    FieldMask::Exact(fp) | FieldMask::Prefix(fp) => {
+                        fp.parts().len() == 2 && fp.parts()[1] == Field::from("a")
+                    }
+                    FieldMask::All => false,
+                }) {
+                    Arc::clone(&self.only_a)
+                } else if masks.iter().any(|m| match m {
+                    FieldMask::Exact(fp) | FieldMask::Prefix(fp) => {
+                        fp.parts().len() == 2 && fp.parts()[1] == Field::from("b")
+                    }
+                    FieldMask::All => false,
+                }) {
+                    Arc::clone(&self.only_b)
+                } else {
+                    Arc::clone(&self.whole)
+                };
+                Ok(vec![(0, plan)])
+            }
+
+            fn resident_field_plan(&self, field: FieldOrdinal) -> Option<Arc<Plan>> {
+                (field.0 == 0).then(|| Arc::clone(&self.whole))
+            }
+        }
+
+        let make_struct_leaf = |names: &[&str]| -> Arc<Plan> {
+            let fields = vec![DType::Primitive(PType::I32, Nullability::NonNullable); names.len()];
+            let dt = DType::Struct(
+                StructFields::new(FieldNames::from_iter(names.iter().copied()), fields),
+                Nullability::NonNullable,
+            );
+            Arc::new(Plan::Empty { dtype: dt })
+        };
+        let nested_dt = DType::Struct(
+            StructFields::new(
+                FieldNames::from(["a", "b"]),
+                vec![
+                    DType::Primitive(PType::I32, Nullability::NonNullable),
+                    DType::Primitive(PType::I32, Nullability::NonNullable),
+                ],
+            ),
+            Nullability::NonNullable,
+        );
+        let schema = DType::Struct(
+            StructFields::new(FieldNames::from(["s"]), vec![nested_dt]),
+            Nullability::NonNullable,
+        );
+        let inner = Arc::new(NestedFields {
+            dtype: schema,
+            only_a: make_struct_leaf(&["a"]),
+            only_b: make_struct_leaf(&["b"]),
+            whole: make_struct_leaf(&["a", "b"]),
+        });
+        let windowed = super::WindowedFieldSource::new(inner, 100, 10..60)?;
+
+        // Querying pruned nested subfield `s.a` must NOT populate `sliced_fields[0]`.
+        let mask_sa = [FieldMask::Exact(FieldPath::from_iter([
+            Field::from("s"),
+            Field::from("a"),
+        ]))];
+        let pa = windowed.field_plans(&mask_sa)?;
+        assert_eq!(pa[0].1.dtype().as_struct_fields_opt().unwrap().nfields(), 1);
+
+        // Subsequent `s.b`, `FieldMask::All`, and `resident_field_plan(0)` must NOT see stale `only_a`.
+        let mask_sb = [FieldMask::Exact(FieldPath::from_iter([
+            Field::from("s"),
+            Field::from("b"),
+        ]))];
+        let pb = windowed.field_plans(&mask_sb)?;
+        assert_eq!(
+            pb[0]
+                .1
+                .dtype()
+                .as_struct_fields_opt()
+                .unwrap()
+                .field_name(0),
+            Some(&vortex_array::dtype::FieldName::from("b"))
+        );
+
+        let all = windowed.field_plans(&[FieldMask::All])?;
+        assert_eq!(
+            all[0].1.dtype().as_struct_fields_opt().unwrap().nfields(),
+            2
+        );
+
+        let resident = windowed.resident_field_plan(FieldOrdinal(0)).unwrap();
+        assert_eq!(
+            resident.dtype().as_struct_fields_opt().unwrap().nfields(),
+            2
+        );
+        assert!(Arc::ptr_eq(&all[0].1, &resident));
         Ok(())
     }
 }

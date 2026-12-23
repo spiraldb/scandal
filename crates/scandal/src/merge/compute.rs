@@ -10,7 +10,7 @@ use vortex_error::VortexResult;
 use super::key::{ExtractedKeys, MergeKey};
 use super::overlap::Overlap;
 use super::page::KeyPage;
-use super::plan_io::MergePlanIo;
+use super::plan_io::{MergeListCache, MergePlanIo};
 use super::projection::MergeProjection;
 use super::state::MergeStats;
 use super::window::{Window, WindowPlanner};
@@ -47,10 +47,23 @@ pub(super) enum MergeOutput<K> {
         window: Window<K>,
         metadata: bool,
     },
+    MoreKeyReads {
+        overlap: Overlap<K>,
+        windows: Vec<Option<OrderedWindow>>,
+        lists: MergeListCache,
+        carried: ReadBuffers,
+        requests: Vec<IoRequest>,
+    },
     Keys {
         overlap: Option<Overlap<K>>,
-        payload: Option<(MergeSelection, Vec<IoRequest>)>,
+        payload: Option<(MergeSelection, MergeListCache, Vec<IoRequest>)>,
         stats: KeyStats,
+    },
+    MorePayloadReads {
+        selection: MergeSelection,
+        lists: MergeListCache,
+        carried: ReadBuffers,
+        requests: Vec<IoRequest>,
     },
     Batch(ArrayRef),
 }
@@ -58,6 +71,8 @@ pub(super) enum MergeOutput<K> {
 pub(super) struct KeyInputs<K> {
     pub overlap: Overlap<K>,
     pub windows: Vec<Option<OrderedWindow>>,
+    pub lists: MergeListCache,
+    pub carried: ReadBuffers,
     pub buffers: ReadBuffers,
     pub projection: Arc<MergeProjection>,
     pub canonical_slots: Arc<CanonicalSlots>,
@@ -68,10 +83,60 @@ pub(super) struct KeyInputs<K> {
 
 impl<K: MergeKey> KeyInputs<K> {
     pub fn resolve(mut self, ctx: &mut ExecutionCtx) -> VortexResult<MergeOutput<K>> {
+        if !self.carried.is_empty() {
+            self.buffers = std::mem::take(&mut self.carried).merged(self.buffers);
+        }
+        while self.lists.has_unresolved() {
+            for (source, window) in self.windows.iter().enumerate() {
+                if let Some(window) = window {
+                    let mut cache = ColumnCache::new();
+                    MergePlanIo::resolve_plan_lists(
+                        &window.plan,
+                        &window.rows,
+                        &self.projection.key_mask,
+                        source,
+                        &mut self.lists,
+                        &self.buffers,
+                        &self.canonical_slots,
+                        &mut cache,
+                        ctx,
+                    )?;
+                }
+            }
+            self.lists.clear_unresolved();
+            let mut next_reqs = Vec::new();
+            for (source, window) in self.windows.iter().enumerate() {
+                if let Some(window) = window {
+                    MergePlanIo::collect_plan_reads_with_lists(
+                        &window.plan,
+                        &window.rows,
+                        &self.projection.key_mask,
+                        window.plan.dtype().is_nullable(),
+                        source,
+                        &mut self.lists,
+                        &mut next_reqs,
+                    )?;
+                }
+            }
+            let missing = self
+                .buffers
+                .prepare_reads_in_place(next_reqs)
+                .required()
+                .to_vec();
+            if !missing.is_empty() {
+                return Ok(MergeOutput::MoreKeyReads {
+                    overlap: self.overlap,
+                    windows: self.windows,
+                    lists: self.lists,
+                    carried: self.buffers,
+                    requests: missing,
+                });
+            }
+        }
         let mut stats = KeyStats::default();
         for (source, window) in std::mem::take(&mut self.windows).into_iter().enumerate() {
             if let Some(window) = window {
-                let page = self.decode_page(window, ctx)?;
+                let page = self.decode_page(source, window, ctx)?;
                 stats.pages += 1;
                 self.overlap.install(source, page);
             }
@@ -84,8 +149,9 @@ impl<K: MergeKey> KeyInputs<K> {
             let prefixes = active.take_prefix(self.policy, self.order, ctx)?;
             let selection =
                 MergeSelection::select(prefixes, self.policy, self.order, &mut stats, ctx)?;
-            let reads = selection.reads(&self.projection)?;
-            Some((selection, reads))
+            let mut payload_lists = MergeListCache::default();
+            let reads = selection.reads(&self.projection, &mut payload_lists)?;
+            Some((selection, payload_lists, reads))
         };
         Ok(MergeOutput::Keys {
             overlap: (!active.exhausted()).then_some(active),
@@ -96,6 +162,7 @@ impl<K: MergeKey> KeyInputs<K> {
 
     fn decode_page(
         &self,
+        source: usize,
         window: OrderedWindow,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<KeyPage<K>> {
@@ -111,9 +178,12 @@ impl<K: MergeKey> KeyInputs<K> {
             rows,
             key_fids,
             &self.projection.key_mask,
+            source,
+            &self.lists,
             &self.buffers,
             &self.canonical_slots,
             &mut cache,
+            ctx,
             &mut col_slots,
         )?;
         self.projection.validate_keys(&col_slots, rows.len())?;

@@ -6,8 +6,12 @@
 //! underflow), `Dict` / `RunEnd` / `BitPacked` direct encoded probing, and `FSST` sparse scalar
 //! decode vs dense L1 `VarBinView` decode (since `FSST` symbol codes are NOT order-preserving).
 
+#[cfg(any(feature = "probe", test))]
+pub(crate) mod dynamic_key;
 mod fsst;
 mod key;
+#[cfg(any(feature = "merge", test))]
+pub(crate) mod list_rows;
 mod numeric;
 mod order;
 mod primitive;
@@ -21,6 +25,8 @@ use std::ops::Range;
 use vortex_mask::Mask;
 
 pub use self::fsst::{FsstChunk, FsstSymbolTable};
+#[cfg(feature = "probe")]
+pub(crate) use self::key::vbv_bytes;
 pub use self::key::{KeyEncode, ProbeKey};
 pub use self::numeric::{AlpExponents, AlpF64Chunk, ForI64Chunk};
 pub use self::order::{NullsOrder, SortDirection, SortOrder, SortedNullSpan};

@@ -14,17 +14,12 @@ use vortex_mask::Mask;
 use self::key::{HashedKey, NULL_HASH, hash_bytes, mix_hash, vbv_bytes};
 use super::*;
 
-/// Probe sample size after which we check whether local partial hashing is reducing rows.
-const HIGH_CARD_PROBE_ROW: usize = 1024;
-/// Bail out to zero-overhead passthrough when >75% of sampled rows are distinct
-/// (matching DataFusion's `skip_partial_aggregation_probe_ratio_threshold`).
-const HIGH_CARD_MAX_DISTINCT: usize = 768;
-
 /// Fast specialized hash grouping for a single non-dictionary `Utf8` or `Binary` key column.
 fn eval_single_bytes_group_by(
     batch: &ArrayRef,
     key_arr: &ArrayRef,
     aggs: &[AggRequest],
+    opts: GroupByExecOpts<'_>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let n = batch.len();
@@ -53,9 +48,6 @@ fn eval_single_bytes_group_by(
     if aggs.is_empty() {
         // DISTINCT fast path: skip `rows` and `counts` allocations completely.
         for row in 0..n {
-            if row == HIGH_CARD_PROBE_ROW && first.len() > HIGH_CARD_MAX_DISTINCT {
-                return Ok(None);
-            }
             let key = row_bytes(&views, all_valid, &valid, row);
             let h = key.map_or(NULL_HASH, hash_bytes);
             if table
@@ -84,15 +76,9 @@ fn eval_single_bytes_group_by(
         ));
     }
 
-    let mut rows: Vec<u32> = Vec::with_capacity(n.min(HIGH_CARD_PROBE_ROW));
+    let mut rows: Vec<u32> = Vec::with_capacity(n);
     let mut counts: Vec<u64> = Vec::new();
     for row in 0..n {
-        if row == HIGH_CARD_PROBE_ROW {
-            if first.len() > HIGH_CARD_MAX_DISTINCT {
-                return Ok(None);
-            }
-            rows.reserve(n - row);
-        }
         let key = row_bytes(&views, all_valid, &valid, row);
         let h = key.map_or(NULL_HASH, hash_bytes);
         let slot = match table.find(h, |&slot| {
@@ -119,6 +105,7 @@ fn eval_single_bytes_group_by(
         rows: &rows,
         counts: &counts,
         active: &active,
+        reorderable_floats: opts.reorderable_floats,
     }
     .aggregate(batch, vec![key_col], aggs, ctx)
     .map(Some)
@@ -142,6 +129,7 @@ pub(super) fn try_hash_groups(
     batch: &ArrayRef,
     keys: &[ArrayRef],
     aggs: &[AggRequest],
+    opts: GroupByExecOpts<'_>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let n = batch.len();
@@ -153,7 +141,7 @@ pub(super) fn try_hash_groups(
         && key.as_opt::<Dict>().is_none()
         && matches!(key.dtype(), DType::Utf8(_) | DType::Binary(_))
     {
-        return eval_single_bytes_group_by(batch, key, aggs, ctx);
+        return eval_single_bytes_group_by(batch, key, aggs, opts, ctx);
     }
 
     let mut hashed_keys = Vec::with_capacity(keys.len());
@@ -161,7 +149,7 @@ pub(super) fn try_hash_groups(
         if key.as_opt::<Constant>().is_some() {
             continue;
         }
-        let Some(hk) = HashedKey::try_from_array(key, ctx)? else {
+        let Some(hk) = HashedKey::try_from_array(key, opts.slots, ctx)? else {
             return Ok(None);
         };
         hashed_keys.push(hk);
@@ -176,9 +164,6 @@ pub(super) fn try_hash_groups(
 
     if aggs.is_empty() {
         for row in 0..n {
-            if row == HIGH_CARD_PROBE_ROW && first.len() > HIGH_CARD_MAX_DISTINCT {
-                return Ok(None);
-            }
             let h = hash_tuple(&hashed_keys, row);
             if table
                 .find(h, |&slot| {
@@ -209,15 +194,9 @@ pub(super) fn try_hash_groups(
         ));
     }
 
-    let mut rows: Vec<u32> = Vec::with_capacity(n.min(HIGH_CARD_PROBE_ROW));
+    let mut rows: Vec<u32> = Vec::with_capacity(n);
     let mut counts: Vec<u64> = Vec::new();
     for row in 0..n {
-        if row == HIGH_CARD_PROBE_ROW {
-            if first.len() > HIGH_CARD_MAX_DISTINCT {
-                return Ok(None);
-            }
-            rows.reserve(n - row);
-        }
         let h = hash_tuple(&hashed_keys, row);
         let slot = match table.find(h, |&slot| {
             eq_tuple(&hashed_keys, first[slot as usize] as usize, row)
@@ -246,6 +225,7 @@ pub(super) fn try_hash_groups(
         rows: &rows,
         counts: &counts,
         active: &active,
+        reorderable_floats: opts.reorderable_floats,
     }
     .aggregate(batch, cols, aggs, ctx)
     .map(Some)

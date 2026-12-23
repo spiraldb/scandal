@@ -17,14 +17,14 @@ use crate::morsel::CanonicalSlots;
 use crate::operator::ordered::{KeySpanInputs, KeySpanReadPlan, OrderedRun, PendingKeySpanReads};
 use crate::operator::{ComputeResult, SerialCompute};
 use crate::plan::ordered::OrderedWindow;
-use crate::plan::{ColumnSelection, FieldOrdinal, Plan};
+use crate::plan::{ColumnSelection, FieldOrdinal, Plan, ReadBuffers};
 
 use super::ahead::Lookahead;
 use super::cluster::MergeRunCursor;
 use super::compute::{KeyInputs, MergeOutput};
 use super::key::MergeKey;
 use super::overlap::Overlap;
-use super::plan_io::MergePlanIo;
+use super::plan_io::{MergeListCache, MergePlanIo};
 use super::projection::MergeProjection;
 use super::reads::{PageReads, Pending, ReadScope};
 use super::state::{MergeProgress, MergeState, MergeStats, PayloadCombineMode};
@@ -35,8 +35,15 @@ use super::winners::MergeSelection;
 enum MergeWave<K> {
     Idle,
     LoadingKeySpans(PendingKeySpanReads<K>),
-    Keys(Pending<(Overlap<K>, Vec<Option<OrderedWindow>>)>),
-    Payloads(Pending<MergeSelection>),
+    Keys(
+        Pending<(
+            Overlap<K>,
+            Vec<Option<OrderedWindow>>,
+            MergeListCache,
+            ReadBuffers,
+        )>,
+    ),
+    Payloads(Pending<(MergeSelection, MergeListCache, ReadBuffers)>),
     Computing,
     Ready(MergeOutput<K>),
     Done,
@@ -464,10 +471,12 @@ impl<K: MergeKey> Merge<K> {
                         return Ok(MergeProgress::Blocked(waiter));
                     }
                     Continue(buffers) => {
-                        let (overlap, windows) = pending.work;
+                        let (overlap, windows, lists, carried) = pending.work;
                         let inputs = KeyInputs {
                             overlap,
                             windows,
+                            lists,
+                            carried,
                             buffers,
                             projection: Arc::clone(&self.projection),
                             canonical_slots: Arc::clone(&self.canonical_slots),
@@ -486,15 +495,43 @@ impl<K: MergeKey> Merge<K> {
                         self.wave = MergeWave::Payloads(pending);
                         return Ok(MergeProgress::Blocked(waiter));
                     }
-                    Continue(buffers) => {
+                    Continue(new_buffers) => {
                         let projection = Arc::clone(&self.projection);
                         let slots = Arc::clone(&self.canonical_slots);
                         let mode = self.payload_combine_mode;
-                        let selection = pending.work;
+                        let (selection, mut lists, carried) = pending.work;
                         self.wave = MergeWave::Computing;
                         return Ok(MergeProgress::Compute(self.compute.issue(move |ctx| {
+                            let mut buffers = if carried.is_empty() {
+                                new_buffers
+                            } else {
+                                carried.merged(new_buffers)
+                            };
+                            while lists.has_unresolved() {
+                                selection.resolve_lists(
+                                    &projection,
+                                    &mut lists,
+                                    &buffers,
+                                    &slots,
+                                    ctx,
+                                )?;
+                                lists.clear_unresolved();
+                                let next_reqs = selection.reads(&projection, &mut lists)?;
+                                let missing = buffers
+                                    .prepare_reads_in_place(next_reqs)
+                                    .required()
+                                    .to_vec();
+                                if !missing.is_empty() {
+                                    return Ok(MergeOutput::MorePayloadReads {
+                                        selection,
+                                        lists,
+                                        carried: buffers,
+                                        requests: missing,
+                                    });
+                                }
+                            }
                             selection
-                                .assemble(&projection, mode, &buffers, &slots, ctx)
+                                .assemble(&projection, mode, &lists, &buffers, &slots, ctx)
                                 .map(MergeOutput::Batch)
                         })));
                     }
@@ -533,6 +570,7 @@ impl<K: MergeKey> Merge<K> {
                     Window::Keys {
                         overlap,
                         windows,
+                        lists,
                         requests,
                         reuse,
                         offers,
@@ -540,13 +578,29 @@ impl<K: MergeKey> Merge<K> {
                         self.stats.key_io_requests += requests.len();
                         self.wave = MergeWave::Keys(self.keys.submit(
                             &mut self.next,
-                            (overlap, windows),
+                            (overlap, windows, lists, ReadBuffers::empty()),
                             requests,
                             reuse,
                         ));
                         self.ahead.issue(self.next.scope.scheduler(), offers);
                     }
                 }
+            }
+            MergeOutput::MoreKeyReads {
+                overlap,
+                windows,
+                lists,
+                carried,
+                requests,
+            } => {
+                let reuse = overlap.needs_refill();
+                self.stats.key_io_requests += requests.len();
+                self.wave = MergeWave::Keys(self.keys.submit(
+                    &mut self.next,
+                    (overlap, windows, lists, carried),
+                    requests,
+                    reuse,
+                ));
             }
             MergeOutput::Keys {
                 overlap,
@@ -555,18 +609,32 @@ impl<K: MergeKey> Merge<K> {
             } => {
                 self.overlap = overlap;
                 self.stats.record_keys(stats);
-                let Some((selection, requests)) = payload else {
+                let Some((selection, lists, requests)) = payload else {
                     self.ahead.retire(self.overlap.as_ref());
                     return Ok(Some(MergeProgress::Yield));
                 };
                 self.stats.payload_io_requests += requests.len();
                 self.wave = MergeWave::Payloads(self.payloads.submit(
                     &mut self.next,
-                    selection,
+                    (selection, lists, ReadBuffers::empty()),
                     requests,
                     self.overlap.is_some(),
                 ));
                 self.ahead.retire(self.overlap.as_ref());
+            }
+            MergeOutput::MorePayloadReads {
+                selection,
+                lists,
+                carried,
+                requests,
+            } => {
+                self.stats.payload_io_requests += requests.len();
+                self.wave = MergeWave::Payloads(self.payloads.submit(
+                    &mut self.next,
+                    (selection, lists, carried),
+                    requests,
+                    self.overlap.is_some(),
+                ));
             }
             MergeOutput::Batch(batch) => {
                 self.stats.merged_windows += 1;

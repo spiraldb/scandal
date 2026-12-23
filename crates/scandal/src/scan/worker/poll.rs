@@ -59,13 +59,15 @@ impl ScanWorker {
 
             // 3. Steal ready in-RAM peer work (`UnlockIo` > `EmitBatch` > completed
             //    `PendingMorselReads`) before admitting new work when metered pressure,
-            //    ordered-prefix delivery, or lack of own/discovery work applies.
-            //    When this worker has its own `local_runs` or unopened `Discovery` files
-            //    on an unmetered unordered scan, advance local/discovery work first to
-            //    preserve file-to-partition locality.
+            //    ordered-prefix delivery, or lack of own/discovery/bisectable-run work applies.
+            //    On unmetered unordered scans, prefer local runs, discovery files, or
+            //    unowned/bisectable `SharedRun`s in `Frontier::state.runs` so idle workers
+            //    bisect multi-RG/multi-chunk files before stealing single morsels from peers.
             let prefer_local_work = !self.registration.steal_pool.metered
                 && !self.registration.frontier.uses_prefix()
-                && (!self.local_runs.is_empty() || self.registration.frontier.has_discovery());
+                && (!self.local_runs.is_empty()
+                    || self.registration.frontier.has_discovery()
+                    || self.registration.frontier.has_bisectable_run());
             if !prefer_local_work
                 && !self.pipeline.has_ready_compute()
                 && !self.registration.deque.has_any_ready()

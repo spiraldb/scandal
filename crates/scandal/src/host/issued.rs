@@ -18,7 +18,7 @@ pub type IssuedReads<S> = std::vec::IntoIter<(PhysicalRead, ReadCompletion<S>)>;
 impl IoScheduler {
     /// Issue a structured batch. Keep all operations within this borrow.
     pub fn issue_reads(&self, session: Option<SessionId>, max: usize) -> IssuedReads<&Self> {
-        issue(self, session, max)
+        issue(self, session, max, false)
     }
 
     /// Issue operations that can move to an independent task or worker.
@@ -27,7 +27,20 @@ impl IoScheduler {
         session: Option<SessionId>,
         max: usize,
     ) -> IssuedReads<Arc<Self>> {
-        issue(Arc::clone(self), session, max)
+        issue(Arc::clone(self), session, max, false)
+    }
+
+    /// Issue operations intended to execute synchronously inline on the calling thread.
+    ///
+    /// Inline reads count toward [`IoScheduler::in_flight_reads`] and concurrency limits, but
+    /// do not increment [`IoScheduler::non_inline_in_flight_reads`] unless promoted via
+    /// [`ReadCompletion::promote_to_background`].
+    pub fn issue_inline_reads(
+        self: &Arc<Self>,
+        session: Option<SessionId>,
+        max: usize,
+    ) -> IssuedReads<Arc<Self>> {
+        issue(Arc::clone(self), session, max, true)
     }
 }
 
@@ -38,12 +51,15 @@ fn issue<S: Deref<Target = IoScheduler> + Clone>(
     scheduler: S,
     session: Option<SessionId>,
     max: usize,
+    inline: bool,
 ) -> IssuedReads<S> {
     let mut reads = Vec::new();
-    scheduler.take_reads_inner(session, max, &mut reads, |read| {
+    scheduler.take_reads_inner(session, max, inline, &mut reads, |read| {
         let ack = ReadCompletion {
             scheduler: scheduler.clone(),
             id: Some(read.id),
+            inline,
+            promoted_non_inline: false,
         };
         (read, ack)
     });
@@ -59,6 +75,8 @@ fn issue<S: Deref<Target = IoScheduler> + Clone>(
 pub struct ReadCompletion<S: Deref<Target = IoScheduler> = Arc<IoScheduler>> {
     scheduler: S,
     id: Option<PhysicalReadId>,
+    inline: bool,
+    promoted_non_inline: bool,
 }
 
 impl<S: Deref<Target = IoScheduler>> ReadCompletion<S> {
@@ -67,7 +85,18 @@ impl<S: Deref<Target = IoScheduler>> ReadCompletion<S> {
         &self.scheduler
     }
 
+    /// Promotes an inline read to non-inline/background tracking before handing it off to
+    /// asynchronous execution. Idempotent and a no-op for non-inline reads.
+    pub fn promote_to_background(&mut self) {
+        if self.inline && self.id.is_some() {
+            self.inline = false;
+            self.promoted_non_inline = true;
+            self.scheduler.add_non_inline_in_flight();
+        }
+    }
+
     pub(crate) fn into_raw(mut self) {
+        debug_assert!(!self.promoted_non_inline);
         self.id = None;
     }
 
@@ -75,7 +104,8 @@ impl<S: Deref<Target = IoScheduler>> ReadCompletion<S> {
     /// Returns the payload length observed during settlement, or zero when
     /// no payload was measured. A device buffer is measured only by the scheduler.
     pub fn complete(mut self, result: SharedVortexResult<PhysicalReadResult>) -> usize {
-        // A wake may reenter the scheduler or unwind.
+        // A wake may reenter the scheduler or unwind; `Drop` releases any
+        // `promoted_non_inline` count deterministically on return or unwind.
         if let Some(id) = self.id.take() {
             self.scheduler.complete_measured(id, result)
         } else {
@@ -84,8 +114,20 @@ impl<S: Deref<Target = IoScheduler>> ReadCompletion<S> {
     }
 }
 
+struct PromotedNonInlineGuard<'a>(&'a IoScheduler);
+
+impl Drop for PromotedNonInlineGuard<'_> {
+    fn drop(&mut self) {
+        self.0.sub_non_inline_in_flight();
+    }
+}
+
 impl<S: Deref<Target = IoScheduler>> Drop for ReadCompletion<S> {
     fn drop(&mut self) {
+        let _promoted = self
+            .promoted_non_inline
+            .then(|| PromotedNonInlineGuard(&self.scheduler));
+        self.promoted_non_inline = false;
         if let Some(id) = self.id.take() {
             cancel(&self.scheduler, id);
         }

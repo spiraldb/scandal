@@ -4,9 +4,10 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
+use vortex_mask::Mask;
 
 use crate::kernel::key_span::Endpoint;
-use crate::kernel::{KeyRun, ProbeKey, SortOrder, ZoneGallop, ZoneKeySpan};
+use crate::kernel::{KeyRun, ProbeKey, RowKeyTable, SortOrder, ZoneGallop, ZoneKeySpan};
 use crate::plan::{Plan, RowSet, RowSpan};
 
 /// Physical position within a sorted run.
@@ -56,6 +57,9 @@ pub struct SortedFileState<K> {
     cursor: FileCursor,
     total_rows: u64,
     probed_zone_flags: Vec<bool>,
+    /// Cached per-chunk `(RowKeyTable, eligible Mask)` for composite-key sorted probes,
+    /// built once on first wave touch and dropped monotonically in `seal_to`.
+    cached_composite_keys: Vec<Option<(RowKeyTable, Mask)>>,
     probed: usize,
     skipped: usize,
 }
@@ -84,6 +88,7 @@ impl<K: ProbeKey> SortedFileState<K> {
             cursor: FileCursor::new(),
             total_rows: file.row_count(),
             probed_zone_flags: vec![false; n],
+            cached_composite_keys: vec![None; n],
             probed: 0,
             skipped: 0,
         };
@@ -186,7 +191,35 @@ impl<K: ProbeKey> SortedFileState<K> {
             .iter()
             .filter(|&&probed| !probed)
             .count();
+        for slot in &mut self.cached_composite_keys[self.cursor.zone_idx..end] {
+            *slot = None;
+        }
         self.cursor.zone_idx = end;
+    }
+
+    pub(super) fn has_cached_composite_keys(&self, chunk_idx: usize) -> bool {
+        self.cached_composite_keys
+            .get(chunk_idx)
+            .is_some_and(Option::is_some)
+    }
+
+    pub(super) fn cached_composite_keys(&self, chunk_idx: usize) -> Option<&(RowKeyTable, Mask)> {
+        self.cached_composite_keys
+            .get(chunk_idx)
+            .and_then(Option::as_ref)
+    }
+
+    pub(super) fn cache_composite_keys(
+        &mut self,
+        chunk_idx: usize,
+        table: RowKeyTable,
+        eligible: Mask,
+    ) {
+        if chunk_idx >= self.cursor.zone_idx
+            && let Some(slot) = self.cached_composite_keys.get_mut(chunk_idx)
+        {
+            *slot = Some((table, eligible));
+        }
     }
 
     /// Minimum key of the next unscanned zone (if bounded), enabling build-side index seek!

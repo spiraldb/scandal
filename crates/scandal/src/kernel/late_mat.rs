@@ -236,6 +236,10 @@ impl LateMatCostGate {
     pub const DEFAULT_MAX_WAVE_AMORTIZATION_WAYS: u64 = 8;
     /// Default per-morsel payload byte cap (`8 MiB`) for adaptive 1-RTT fusion.
     pub const DEFAULT_MAX_FUSED_PAYLOAD_BYTES: u64 = 8 * 1024 * 1024;
+    /// Fixed-point scale (`10^18`) for exact chunk-level skip decay `(1 - s)^rows_c`.
+    const SKIP_FIXED_SCALE: u128 = 1_000_000_000_000_000_000;
+    /// Conversion factor from parts-per-million (`10^6`) to `SKIP_FIXED_SCALE` (`10^18`).
+    const SKIP_PPM_TO_FIXED: u128 = 1_000_000_000_000;
 
     /// Constructs the default [`LateMatCostGate`] (`Adaptive`, `1 ms` min RTT, `1.0%` cold prior,
     /// `8`-way max wave amortization, `8 MiB` max fused payload per morsel).
@@ -279,6 +283,29 @@ impl LateMatCostGate {
         let saved_bytes = remaining_bytes.saturating_mul(skip_ppm) / 1_000_000;
         let saved_ns = saved_bytes.saturating_mul(1_000_000_000) / bw;
         saved_ns >= Self::NVME_WAVE_OVERHEAD_NS
+    }
+
+    /// Chunk-granularity NVMe short-circuit check: compares bandwidth time saved across declared
+    /// `(rows_c, bytes_c)` chunks against [`Self::NVME_WAVE_OVERHEAD_NS`], without a 64-row clamp
+    /// or fixed bytes-per-row guess.
+    #[must_use]
+    pub const fn should_short_circuit_nvme_for_chunks(
+        &self,
+        profile: &ObjectLatencyProfile,
+        chunks: &[(u64, u64)],
+        row_selectivity_ppm: u64,
+    ) -> bool {
+        if row_selectivity_ppm < Self::ULTRA_SELECTIVE_PPM {
+            return true;
+        }
+        let bw = if profile.bandwidth_bytes_per_sec == 0 {
+            1
+        } else {
+            profile.bandwidth_bytes_per_sec
+        };
+        let saved_bytes = Self::expected_saved_bytes(chunks, row_selectivity_ppm);
+        let saved_ns = (saved_bytes as u128).saturating_mul(1_000_000_000) / (bw as u128);
+        saved_ns >= (Self::NVME_WAVE_OVERHEAD_NS as u128)
     }
 
     /// Overrides [`Self::min_rtt_ns_for_fusion`].
@@ -476,6 +503,110 @@ impl LateMatCostGate {
         )
     }
 
+    /// Computes `(1 - s)^chunk_rows` in 18-digit fixed-point (`[0..=SKIP_FIXED_SCALE]`) using
+    /// exponentiation by squaring, with no 64-row clamp.
+    #[inline]
+    const fn chunk_skip_prob_fixed(row_selectivity_ppm: u64, chunk_rows: u64) -> u128 {
+        if chunk_rows == 0 {
+            return Self::SKIP_FIXED_SCALE;
+        }
+        let s = if row_selectivity_ppm > 1_000_000 {
+            1_000_000
+        } else {
+            row_selectivity_ppm
+        };
+        if s == 0 {
+            return Self::SKIP_FIXED_SCALE;
+        }
+        if s >= 1_000_000 {
+            return 0;
+        }
+        let mut base: u128 = (1_000_000 - (s as u128)) * Self::SKIP_PPM_TO_FIXED;
+        let mut acc: u128 = Self::SKIP_FIXED_SCALE;
+        let mut exp = chunk_rows;
+        while exp > 0 {
+            if (exp & 1) == 1 {
+                acc = (acc * base + (Self::SKIP_FIXED_SCALE / 2)) / Self::SKIP_FIXED_SCALE;
+                if acc == 0 {
+                    return 0;
+                }
+            }
+            exp >>= 1;
+            if exp > 0 {
+                base = (base * base + (Self::SKIP_FIXED_SCALE / 2)) / Self::SKIP_FIXED_SCALE;
+                if base == 0 {
+                    return 0;
+                }
+            }
+        }
+        acc
+    }
+
+    /// Computes expected payload bytes saved by 2-RTT late materialization across declared
+    /// physical chunks `chunks: &[(rows_c, bytes_c)]`:
+    ///
+    /// `Σ bytes_c * (1 - s)^rows_c`
+    ///
+    /// where `s = row_selectivity_ppm / 1_000_000`. Uses exact 18-digit fixed-point exponentiation
+    /// by squaring without a 64-row clamp or fixed bytes-per-row guess.
+    #[must_use]
+    pub const fn expected_saved_bytes(chunks: &[(u64, u64)], row_selectivity_ppm: u64) -> u64 {
+        let mut total_whole: u64 = 0;
+        let mut total_frac: u128 = 0;
+        let mut i = 0;
+        while i < chunks.len() {
+            let (rows_c, bytes_c) = chunks[i];
+            i += 1;
+            if bytes_c == 0 {
+                continue;
+            }
+            let skip_fixed = Self::chunk_skip_prob_fixed(row_selectivity_ppm, rows_c);
+            if skip_fixed == 0 {
+                continue;
+            }
+            let prod = (bytes_c as u128) * skip_fixed;
+            total_whole = total_whole.saturating_add((prod / Self::SKIP_FIXED_SCALE) as u64);
+            total_frac += prod % Self::SKIP_FIXED_SCALE;
+            if total_frac >= Self::SKIP_FIXED_SCALE {
+                total_whole = total_whole.saturating_add(1);
+                total_frac -= Self::SKIP_FIXED_SCALE;
+            }
+        }
+        if total_frac >= Self::SKIP_FIXED_SCALE / 2 {
+            total_whole = total_whole.saturating_add(1);
+        }
+        total_whole
+    }
+
+    /// Evaluates the sans-IO cost gate across declared physical payload chunks
+    /// `chunks: &[(rows_c, bytes_c)]`, using [`Self::expected_saved_bytes`] instead of the
+    /// clamped 64-row model.
+    #[must_use]
+    pub const fn decide_for_chunks(
+        &self,
+        profile: ObjectLatencyProfile,
+        chunks: &[(u64, u64)],
+        row_selectivity_ppm: u64,
+        available_headroom_bytes: u64,
+        pipelined_morsels: u64,
+    ) -> LateMatDecision {
+        let mut payload_bytes: u64 = 0;
+        let mut i = 0;
+        while i < chunks.len() {
+            payload_bytes = payload_bytes.saturating_add(chunks[i].1);
+            i += 1;
+        }
+        let expected_saved_bytes = Self::expected_saved_bytes(chunks, row_selectivity_ppm);
+        self.decide_with_saved_bytes(
+            profile,
+            payload_bytes,
+            expected_saved_bytes,
+            row_selectivity_ppm,
+            available_headroom_bytes,
+            pipelined_morsels,
+        )
+    }
+
     /// Evaluates the sans-IO cost gate for a morsel inside a pipelined wave of
     /// `pipelined_morsels` concurrent morsels sharing the object's transfer bandwidth.
     ///
@@ -503,6 +634,25 @@ impl LateMatCostGate {
         let skip_ppm = Self::expected_morsel_skip_ppm(row_selectivity_ppm, morsel_rows);
         let expected_saved_bytes =
             ((payload_bytes as u128) * (skip_ppm as u128) / 1_000_000) as u64;
+        self.decide_with_saved_bytes(
+            profile,
+            payload_bytes,
+            expected_saved_bytes,
+            row_selectivity_ppm,
+            available_headroom_bytes,
+            pipelined_morsels,
+        )
+    }
+
+    const fn decide_with_saved_bytes(
+        &self,
+        profile: ObjectLatencyProfile,
+        payload_bytes: u64,
+        expected_saved_bytes: u64,
+        row_selectivity_ppm: u64,
+        available_headroom_bytes: u64,
+        pipelined_morsels: u64,
+    ) -> LateMatDecision {
         let expected_saved_ns = if profile.bandwidth_bytes_per_sec == 0 {
             u64::MAX
         } else {
@@ -992,5 +1142,168 @@ mod tests {
         // Non-rowgroup-granular: 20_000 ppm threshold
         assert!(gate.should_fuse_filter_reads(20_000, false, 64 * 1024, 2, 1024 * 1024));
         assert!(!gate.should_fuse_filter_reads(19_999, false, 64 * 1024, 2, 1024 * 1024));
+    }
+
+    #[test]
+    fn expected_saved_bytes_differential_against_f64_oracle() {
+        let selectivities = [
+            0_u64, 1, 100, 1_000, 10_000, 150_000, 500_000, 999_000, 1_000_000,
+        ];
+        let single_row_counts = [0_u64, 1, 8, 64, 512, 8_192, 65_536];
+        let chunk_sets: Vec<Vec<(u64, u64)>> = vec![
+            vec![],
+            vec![(1, 0), (64, 0)],
+            vec![(1, 4_096)],
+            vec![(64, 65_536)],
+            vec![(8_192, 1_048_576)],
+            vec![(65_536, 4_194_304)],
+            // Mixed chunk granularities in one morsel (dictionary + fine pages + coarse segment).
+            vec![(1, 4_096), (64, 65_536), (512, 262_144), (8_192, 1_048_576)],
+            // Many tiny 1-byte chunks verifying fractional accumulation across chunks.
+            vec![(1, 1); 1_000],
+            // Multi-chunk with zero-row and zero-byte entries mixed in.
+            vec![(0, 1_024), (8, 0), (16, 8_192), (128, 32_768)],
+        ];
+
+        let oracle = |chunks: &[(u64, u64)], ppm: u64| -> f64 {
+            let s = (ppm.min(1_000_000) as f64) / 1_000_000.0;
+            chunks
+                .iter()
+                .map(|&(rows, bytes)| (bytes as f64) * (1.0 - s).powf(rows as f64))
+                .sum()
+        };
+
+        for &rows in &single_row_counts {
+            let chunks = [(rows, 1_048_576_u64)];
+            let mut prev = u64::MAX;
+            for &ppm in &selectivities {
+                let actual = LateMatCostGate::expected_saved_bytes(&chunks, ppm);
+                let expected = oracle(&chunks, ppm);
+                let diff = (actual as f64 - expected).abs();
+                assert!(
+                    diff <= 1.0 + expected * 1e-11,
+                    "single chunk divergence at rows={rows}, ppm={ppm}: actual={actual}, oracle={expected:.3}"
+                );
+                assert!(
+                    actual <= prev,
+                    "expected_saved_bytes must be monotone non-increasing in selectivity (rows={rows}, ppm={ppm})"
+                );
+                prev = actual;
+            }
+        }
+
+        for chunks in &chunk_sets {
+            let mut prev = u64::MAX;
+            for &ppm in &selectivities {
+                let actual = LateMatCostGate::expected_saved_bytes(chunks, ppm);
+                let expected = oracle(chunks, ppm);
+                let diff = (actual as f64 - expected).abs();
+                assert!(
+                    diff <= 1.0 + expected * 1e-11,
+                    "mixed chunk divergence at ppm={ppm}: actual={actual}, oracle={expected:.3}, chunks={chunks:?}"
+                );
+                assert!(
+                    actual <= prev,
+                    "expected_saved_bytes must be monotone non-increasing in selectivity (ppm={ppm})"
+                );
+                prev = actual;
+            }
+        }
+
+        // Exact boundary values & overflow safety.
+        let large = [(1, u64::MAX / 2), (1, u64::MAX / 2)];
+        assert_eq!(
+            LateMatCostGate::expected_saved_bytes(&large, 0),
+            u64::MAX - 1
+        );
+        assert_eq!(LateMatCostGate::expected_saved_bytes(&large, 1_000_000), 0);
+        assert_eq!(
+            LateMatCostGate::expected_saved_bytes(&[(1, u64::MAX), (1, 100)], 0),
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn decide_for_chunks_respects_true_chunk_granularity_without_64_row_clamp() {
+        let gate = LateMatCostGate::new();
+        let s3 = ObjectLatencyProfile::object_store(); // 30 ms RTT, 100 MiB/s -> 3.75 ms at 8 ways
+        let nvme = ObjectLatencyProfile::nvme();
+        let mem = ObjectLatencyProfile::in_memory();
+        let headroom = 64 * 1024 * 1024;
+
+        // Coarse 8,192-row 1 MiB chunk at 0.1% selectivity: (0.999)^8192 ~= 0.000276 (~289 B saved).
+        // True model fuses into 1-RTT instead of wasting a round-trip!
+        let coarse = [(8_192_u64, 1_048_576_u64)];
+        let d_coarse = gate.decide_for_chunks(s3, &coarse, 1_000, headroom, 8);
+        assert!(
+            d_coarse.should_fuse(),
+            "coarse 8192-row chunk at 0.1% saves ~289 B and must fuse on S3: {d_coarse:?}"
+        );
+
+        // Fine 64-row pages totaling 1 MiB at 0.1% selectivity: (0.999)^64 ~= 93.8% (~960 KiB saved,
+        // ~9.4 ms > 3.75 ms penalty) -> stays 2-RTT!
+        let fine = [(64_u64, 65_536_u64); 16];
+        let d_fine = gate.decide_for_chunks(s3, &fine, 1_000, headroom, 8);
+        assert!(
+            !d_fine.should_fuse(),
+            "fine 64-row pages at 0.1% save ~9.4 ms > 3.75 ms and must defer: {d_fine:?}"
+        );
+
+        // Very fine 8-row pages totaling 4 MiB at 15% selectivity: (0.85)^8 ~= 27.2% (~1.09 MiB,
+        // ~10.9 ms saved). Defers at 8-way (10.9 ms > 3.75 ms) and fuses at 1-way (10.9 ms < 30 ms).
+        let micro = [(8_u64, 32_768_u64); 128];
+        assert!(
+            !gate
+                .decide_for_chunks(s3, &micro, 150_000, headroom, 8)
+                .should_fuse()
+        );
+        assert!(
+            gate.decide_for_chunks(s3, &micro, 150_000, headroom, 1)
+                .should_fuse()
+        );
+
+        // Empty chunks, headroom cap, policy overrides, and low-RTT NVMe / in-memory checks.
+        assert!(
+            !gate
+                .decide_for_chunks(s3, &[], 500_000, headroom, 1)
+                .should_fuse()
+        );
+        assert!(
+            !gate
+                .decide_for_chunks(s3, &coarse, 500_000, 512 * 1024, 1)
+                .should_fuse()
+        );
+        assert!(
+            !gate
+                .decide_for_chunks(mem, &coarse, 999_000, headroom, 1)
+                .should_fuse()
+        );
+        assert!(
+            !gate
+                .decide_for_chunks(nvme, &coarse, 500_000, headroom, 1)
+                .should_fuse()
+        );
+        assert!(
+            gate.decide_for_chunks(nvme, &coarse, 850_000, headroom, 1)
+                .should_fuse()
+        );
+        assert!(
+            !gate
+                .with_mode(LateMaterializationMode::AlwaysLate)
+                .decide_for_chunks(s3, &coarse, 1_000_000, headroom, 1)
+                .should_fuse()
+        );
+        assert!(
+            gate.with_mode(LateMaterializationMode::AlwaysFuseSingleRtt)
+                .decide_for_chunks(nvme, &fine, 0, headroom, 1)
+                .should_fuse()
+        );
+
+        // Chunk-aware NVMe short-circuit helper: coarse 8192-row 1 MiB chunk at 5% selectivity
+        // saves 0 bytes (< 75 us overhead -> false), while 16 fine 1-row 256 KiB chunks at 5% save
+        // 3.8 MiB (~1.2 ms >= 75 us overhead -> true).
+        assert!(!gate.should_short_circuit_nvme_for_chunks(&nvme, &coarse, 50_000));
+        assert!(gate.should_short_circuit_nvme_for_chunks(&nvme, &[(1, 262_144); 16], 50_000));
+        assert!(gate.should_short_circuit_nvme_for_chunks(&nvme, &coarse, 5_000));
     }
 }

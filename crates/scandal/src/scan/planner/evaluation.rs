@@ -170,10 +170,7 @@ impl ComputeSnapshot {
             return Ok(None);
         }
         let nullable = WindowedPlan::dtype(codes).is_nullable() || resolved.any_ancestor_nullable;
-        let eligibility = match conjunct.dict_pushdown_path() {
-            DictPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict) if !nullable => {
-                DictPushdownCompiler::check_path_with_nullability(&conjunct.eval, false)
-            }
+        let eligibility = match conjunct.dict_pushdown_path_for_nullability(nullable) {
             DictPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict)
                 if program.dyn_updates().get(idx).is_some_and(Option::is_some) =>
             {

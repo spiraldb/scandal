@@ -17,7 +17,7 @@ use vortex_array::arrays::{
     BoolArray, ConstantArray, DictArray, Filter, PrimitiveArray, RunEnd, StructArray,
 };
 use vortex_array::builtins::ArrayBuiltins;
-use vortex_array::dtype::{DType, Field, FieldMask, FieldNames, FieldPath, Nullability, PType};
+use vortex_array::dtype::{DType, Field, FieldMask, FieldNames, FieldPath, Nullability};
 use vortex_array::matcher::Matcher;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
@@ -90,6 +90,10 @@ pub(crate) struct UnnestOffsetsPlan {
     consumed_entries: usize,
     /// Remaining span boundary (inclusive start forward, exclusive end in reverse).
     partial_span_offset: Option<u64>,
+    /// Traversal direction recorded when paging out entries.
+    reverse: bool,
+    /// Parent-side `ReadBuffers` retained across unnest pages (consumed element buffers dropped).
+    retained_parent_buffers: ReadBuffers,
 }
 
 /// First unconsumed physical parent and, for a split list, its element boundary.
@@ -139,6 +143,7 @@ impl UnnestOffsetsPlan {
         if self.is_exhausted() {
             return None;
         }
+        self.reverse = reverse;
         let budget = u64::try_from(max_rows.max(1)).unwrap_or(u64::MAX);
         if self.consumed_entries == 0 && self.partial_span_offset.is_none() {
             let synth_bound = if self.has_any_synth_null {
@@ -148,9 +153,10 @@ impl UnnestOffsetsPlan {
             };
             let upper_bound = self.raw_elem_rows.len().saturating_add(synth_bound);
             if upper_bound <= budget && self.is_monotonic_disjoint {
-                let page = self.clone();
-                self.consumed_entries = self.entries.len();
-                self.partial_span_offset = None;
+                let mut page = std::mem::take(self);
+                page.retained_parent_buffers = ReadBuffers::empty();
+                page.consumed_entries = page.entries.len();
+                page.partial_span_offset = None;
                 return Some(page);
             }
         }
@@ -240,8 +246,80 @@ impl UnnestOffsetsPlan {
             has_any_synth_null,
             consumed_entries: 0,
             partial_span_offset: None,
+            reverse: false,
+            retained_parent_buffers: ReadBuffers::empty(),
         }
     }
+
+    /// Physical parent rows still unconsumed across all remaining pages.
+    pub(crate) fn remaining_parent_rows(&self) -> RowSet {
+        let remaining = if self.reverse {
+            let end = self.entries.len().saturating_sub(self.consumed_entries);
+            &self.parent_ordinals[..end]
+        } else {
+            let start = self.consumed_entries.min(self.parent_ordinals.len());
+            &self.parent_ordinals[start..]
+        };
+        let mut runs = Vec::new();
+        for &parent in remaining {
+            push_coalesced_row(&mut runs, parent);
+        }
+        RowSet::from_ranges(runs)
+    }
+
+    pub(crate) fn set_retained_parent_buffers(&mut self, buffers: ReadBuffers) {
+        self.retained_parent_buffers = buffers;
+    }
+
+    pub(crate) fn take_retained_parent_buffers(&mut self) -> ReadBuffers {
+        std::mem::take(&mut self.retained_parent_buffers)
+    }
+}
+
+/// Retains only the parent-side `ReadBuffers` needed by remaining unnest pages (dropping all
+/// consumed element buffers) so multi-page unnest avoids re-reading parent columns every page.
+pub(crate) fn retain_parent_buffers_for_next_page(
+    execution: &MorselExecution,
+    program: &ScanProgram,
+    next_offsets: &mut UnnestOffsetsPlan,
+    mut buffers: ReadBuffers,
+) {
+    let Some(cu) = program.compiled_unnest() else {
+        return;
+    };
+    if cu.masks.parent_masks.is_empty() || buffers.is_empty() {
+        next_offsets.set_retained_parent_buffers(ReadBuffers::empty());
+        return;
+    }
+    let rem_parents = next_offsets.remaining_parent_rows();
+    if rem_parents.is_empty() {
+        next_offsets.set_retained_parent_buffers(ReadBuffers::empty());
+        return;
+    }
+    let mut parent_reqs = Vec::new();
+    if execution
+        .collect_reads_with_masks(
+            program,
+            &execution.morsel.plan,
+            &rem_parents,
+            &cu.masks.parent_masks,
+            true,
+            &mut parent_reqs,
+        )
+        .is_err()
+    {
+        next_offsets.set_retained_parent_buffers(ReadBuffers::empty());
+        return;
+    }
+    let mut kept = Vec::with_capacity(parent_reqs.len());
+    for req in &parent_reqs {
+        if buffers.ensure_subrange_entry(req)
+            && let Some(handle) = buffers.get_request(req)
+        {
+            kept.push(((req.target, req.placement()), handle.clone()));
+        }
+    }
+    next_offsets.set_retained_parent_buffers(ReadBuffers::from_placed_entries(kept));
 }
 
 /// Resolved Wave-U2 surviving parent & element row mapping ready for Wave-U3 projection decode.
@@ -563,15 +641,22 @@ fn filter_elements(
     cu: &CompiledUnnest,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<(RowSet, ArrayRef)> {
+    let has_dynamic = cu.updates().next().is_some();
     for conj in &cu.elem_conjuncts {
         let len = elem_arr.len();
         if len == 0 {
             return Ok((RowSet::empty(), elem_arr));
         }
-        let live_eval = ScanProgram::snapshot_dynamic_expr(&conj.eval);
-        let mask = apply_bound_rebound(elem_arr.clone(), &live_eval)?
-            .execute::<BoolArray>(exec_ctx)?
-            .to_mask_fill_null_false(exec_ctx)?;
+        let mask = if has_dynamic {
+            let live_eval = ScanProgram::snapshot_dynamic_expr(&conj.eval);
+            apply_bound_rebound(elem_arr.clone(), &live_eval)?
+                .execute::<BoolArray>(exec_ctx)?
+                .to_mask_fill_null_false(exec_ctx)?
+        } else {
+            apply_bound_rebound(elem_arr.clone(), &conj.eval)?
+                .execute::<BoolArray>(exec_ctx)?
+                .to_mask_fill_null_false(exec_ctx)?
+        };
         let surv = mask.true_count();
         if surv == 0 {
             return Ok((RowSet::empty(), elem_arr));
@@ -705,10 +790,13 @@ fn push_coalesced_row(runs: &mut Vec<Range<u64>>, row: u64) {
 
 fn build_ends_array(ends_u64: &[u64], last_end: u64) -> ArrayRef {
     if last_end <= u64::try_from(i32::MAX).unwrap_or(u64::MAX) {
-        let ends_u32: Vec<u32> = ends_u64.iter().map(|&e| e as u32).collect();
-        PrimitiveArray::from_iter(ends_u32).into_array()
+        let mut buf = BufferMut::<u32>::with_capacity(ends_u64.len());
+        buf.extend(ends_u64.iter().map(|&e| e as u32));
+        PrimitiveArray::new(buf.freeze(), Validity::NonNullable).into_array()
     } else {
-        PrimitiveArray::from_iter(ends_u64.iter().copied()).into_array()
+        let mut buf = BufferMut::<u64>::with_capacity(ends_u64.len());
+        buf.extend_from_slice(ends_u64);
+        PrimitiveArray::new(buf.freeze(), Validity::NonNullable).into_array()
     }
 }
 
@@ -1396,27 +1484,25 @@ fn finish_unnest_virtual_row(
     }
 }
 
-fn filter_virtual_row_preserving_run_end(
-    virtual_row: ArrayRef,
-    ends_arr: &ArrayRef,
-    post_mask: &Mask,
-    surv_len: usize,
-    exec_ctx: &mut ExecutionCtx,
-) -> VortexResult<(ArrayRef, ArrayRef, Mask)> {
-    let ends_u64 = ends_arr
-        .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?
-        .execute::<PrimitiveArray>(exec_ctx)?;
-    let ends_slice = ends_u64.as_slice::<u64>();
-    let post_bits = post_mask.to_bit_buffer();
-
-    let mut new_ends_u64: Vec<u64> = Vec::with_capacity(ends_slice.len());
-    let mut run_keep_bits = BitBufferMut::with_capacity(ends_slice.len());
-    let mut prev_end = 0usize;
+fn compact_run_ends<E: Copy + TryInto<usize>>(ends: &[E], bits: &BitBuffer) -> (ArrayRef, Mask) {
+    let total_len = bits.len();
+    let mut new_ends_u64: Vec<u64> = Vec::with_capacity(ends.len());
+    let mut run_keep_bits = BitBufferMut::with_capacity(ends.len());
     let mut new_cum = 0_u64;
+    let mut set_iter = bits.set_indices();
+    let mut cur = set_iter.next();
 
-    for &end_u64 in ends_slice {
-        let end = usize::try_from(end_u64).unwrap_or(post_bits.len());
-        let kept_in_run = post_bits.slice(prev_end..end).true_count() as u64;
+    for &end_val in ends {
+        let end = end_val.try_into().unwrap_or(total_len).min(total_len);
+        let mut kept_in_run = 0_u64;
+        while let Some(idx) = cur {
+            if idx < end {
+                kept_in_run += 1;
+                cur = set_iter.next();
+            } else {
+                break;
+            }
+        }
         if kept_in_run > 0 {
             new_cum += kept_in_run;
             new_ends_u64.push(new_cum);
@@ -1424,11 +1510,35 @@ fn filter_virtual_row_preserving_run_end(
         } else {
             run_keep_bits.append(false);
         }
-        prev_end = end;
     }
 
     let new_ends_arr = build_ends_array(&new_ends_u64, new_cum);
     let run_keep_mask = Mask::from_buffer(run_keep_bits.freeze());
+    (new_ends_arr, run_keep_mask)
+}
+
+fn filter_virtual_row_preserving_run_end(
+    virtual_row: ArrayRef,
+    ends_arr: &ArrayRef,
+    post_mask: &Mask,
+    surv_len: usize,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<(ArrayRef, ArrayRef, Mask)> {
+    let ends_prim = ends_arr.clone().execute::<PrimitiveArray>(exec_ctx)?;
+    let (new_ends_arr, run_keep_mask) = match post_mask {
+        Mask::Values(values) => {
+            let bits = values.bit_buffer();
+            vortex_array::match_each_integer_ptype!(ends_prim.ptype(), |E| {
+                compact_run_ends(ends_prim.as_slice::<E>(), bits)
+            })
+        }
+        _ => {
+            let bits = post_mask.to_bit_buffer();
+            vortex_array::match_each_integer_ptype!(ends_prim.ptype(), |E| {
+                compact_run_ends(ends_prim.as_slice::<E>(), &bits)
+            })
+        }
+    };
 
     let filtered = filter_node_preserving_run_end(
         virtual_row,

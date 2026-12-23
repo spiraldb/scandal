@@ -148,6 +148,7 @@ impl Frontier {
             });
         }
         self.has_discovery.store(true, Ordering::Release);
+        self.sync_unclaimed_hint(&state);
         drop(state);
         self.notify_waiters();
     }
@@ -183,6 +184,7 @@ impl Frontier {
         let discovery_guard = self.discovery_guard(&mut state);
         self.has_discovery
             .store(state.discovery.unclaimed != 0, Ordering::Release);
+        self.sync_unclaimed_hint(&state);
         Some(MetadataOpen {
             ordinal,
             physical_index,
@@ -228,6 +230,7 @@ impl Frontier {
         if queue.unclaimed == 0 {
             self.has_discovery.store(false, Ordering::Release);
         }
+        self.sync_unclaimed_hint(&state);
         let discovery_guard = self.discovery_guard(&mut state);
         DiscoveryResult::Child(run, ordinal, expansion_permit, discovery_guard)
     }

@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::dict::{DictArrayExt, DictArraySlotsExt};
 use vortex_array::stats::{Stat, StatsProvider};
 use vortex_mask::Mask;
 
 use super::*;
+use crate::morsel::CanonicalSlots;
 
 struct DictionaryCodes {
     codes: PrimitiveArray,
@@ -89,6 +90,27 @@ fn distinct_keys(keys: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> 
     Ok((0..keys.len()).all(|i| seen.insert(valid.value(i).then(|| views.bytes_at(i)))))
 }
 
+fn dict_all_valid_and_distinct_cached(
+    values: &ArrayRef,
+    slots: Option<&CanonicalSlots>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<bool> {
+    let mut compute = || -> VortexResult<bool> {
+        if !values
+            .validity()?
+            .execute_mask(values.len(), ctx)?
+            .all_true()
+        {
+            return Ok(false);
+        }
+        distinct_keys(values, ctx)
+    };
+    match slots {
+        Some(cache) => cache.get_or_insert_dict_distinct(values, compute),
+        None => compute(),
+    }
+}
+
 /// Aliased codes create extra partials for one logical key. Only order-sensitive
 /// measures need a proof that those partials cannot reorder the input.
 pub(super) fn pack_dictionary(
@@ -96,18 +118,13 @@ pub(super) fn pack_dictionary(
     packed: &mut [u64],
     bits: &mut u32,
     ordered: bool,
+    slots_cache: Option<&CanonicalSlots>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
     let values = dict.values();
     let width = usize::BITS - values.len().leading_zeros();
-    if values.len() > 65_536
-        || *bits + width > 64
-        || (ordered
-            && (!values
-                .validity()?
-                .execute_mask(values.len(), ctx)?
-                .all_true()
-                || !distinct_keys(values, ctx)?))
+    if *bits + width > 64
+        || (ordered && !dict_all_valid_and_distinct_cached(values, slots_cache, ctx)?)
     {
         return Ok(false);
     }
@@ -143,9 +160,11 @@ pub(super) fn try_eval_dict_key_group_by(
     dict: ArrayView<'_, Dict>,
     key_dtype: &DType,
     aggs: &[AggRequest],
+    opts: GroupByExecOpts<'_>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
-    let values = wrap_storage(dict.values().clone(), key_dtype)?;
+    let raw_values = dict.values();
+    let values = wrap_storage(raw_values.clone(), key_dtype)?;
     let dict_len = values.len();
     // The reference proof covers values, not null codes. A null code
     // can add another group even when every value occurs.
@@ -172,30 +191,39 @@ pub(super) fn try_eval_dict_key_group_by(
             .into_array(),
         ));
     }
-    let slots = DictionaryCodes::new(dict, ctx)?;
-    // Even when bypassing slot allocation, never return an invalid key.
-    if dict_len > 262_144 {
-        slots.for_each(|_| {})?;
+    if batch.len() > u32::MAX as usize || dict_len > u32::MAX as usize {
         return Ok(None);
     }
+    let slots = DictionaryCodes::new(dict, ctx)?;
+    let n = slots.codes.len();
 
     if aggs.is_empty() {
         let names = group_by_field_names(1, 0);
-        let mut seen = vec![false; dict_len];
+        let mut hit_codes: Vec<u32> = Vec::new();
         let mut saw_null = false;
-        slots.for_each(|slot| {
-            if slot == dict_len {
-                saw_null = true;
-            } else {
-                seen[slot] = true;
-            }
-        })?;
+        if dict_len <= n {
+            // Dense direct-indexed seen bitmap (`O(dict_len <= n)`).
+            let mut seen = vec![false; dict_len];
+            slots.for_each(|slot| {
+                if slot == dict_len {
+                    saw_null = true;
+                } else if !seen[slot] {
+                    seen[slot] = true;
+                    hit_codes.push(slot as u32);
+                }
+            })?;
+        } else {
+            // Sparse `O(n)` hash set when `dict_len > n`: never allocate `O(dict_len)`.
+            let mut seen = FxHashSet::default();
+            slots.for_each(|slot| {
+                if slot == dict_len {
+                    saw_null = true;
+                } else if seen.insert(slot as u32) {
+                    hit_codes.push(slot as u32);
+                }
+            })?;
+        }
 
-        let hit_codes: Vec<u32> = seen
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &s)| s.then_some(i as u32))
-            .collect();
         let key_col = materialize_dict_hit_keys(&values, &hit_codes, saw_null, key_dtype)?;
         let out_len = key_col.len();
         return Ok(Some(
@@ -204,28 +232,76 @@ pub(super) fn try_eval_dict_key_group_by(
         ));
     }
 
-    let mut group_counts = vec![0u64; dict_len + 1];
-    let mut row_slots = Vec::with_capacity(slots.codes.len());
-    slots.for_each(|slot| {
-        group_counts[slot] += 1;
-        row_slots.push(slot as u32);
-    })?;
+    // Compact slots to `0..num_active` so downstream accumulators allocate strictly
+    // `O(num_active)` instead of `O(dict_len)`.
+    let mut hit_codes: Vec<u32> = Vec::new();
+    let mut group_counts: Vec<u64> = Vec::new();
+    let mut row_slots = Vec::with_capacity(n);
+    let mut null_slot = u32::MAX;
 
-    let hit_codes: Vec<u32> = (0..dict_len)
-        .filter(|&i| group_counts[i] > 0)
-        .map(|i| i as u32)
-        .collect();
-    let saw_null = group_counts[dict_len] > 0;
-    let mut active_slots: Vec<usize> = hit_codes.iter().map(|&c| c as usize).collect();
+    if dict_len <= n {
+        let mut code_to_slot = vec![u32::MAX; dict_len];
+        slots.for_each(|code| {
+            let compact = if code == dict_len {
+                if null_slot == u32::MAX {
+                    null_slot = group_counts.len() as u32;
+                    group_counts.push(0);
+                }
+                null_slot
+            } else {
+                let entry = &mut code_to_slot[code];
+                if *entry == u32::MAX {
+                    *entry = group_counts.len() as u32;
+                    hit_codes.push(code as u32);
+                    group_counts.push(0);
+                }
+                *entry
+            };
+            group_counts[compact as usize] += 1;
+            row_slots.push(compact);
+        })?;
+    } else {
+        let mut code_to_slot: FxHashMap<u32, u32> = FxHashMap::default();
+        slots.for_each(|code| {
+            let compact = if code == dict_len {
+                if null_slot == u32::MAX {
+                    null_slot = group_counts.len() as u32;
+                    group_counts.push(0);
+                }
+                null_slot
+            } else {
+                let next_slot = group_counts.len() as u32;
+                let entry = code_to_slot.entry(code as u32).or_insert_with(|| {
+                    hit_codes.push(code as u32);
+                    group_counts.push(0);
+                    next_slot
+                });
+                *entry
+            };
+            group_counts[compact as usize] += 1;
+            row_slots.push(compact);
+        })?;
+    }
+
+    let saw_null = null_slot != u32::MAX;
+    let mut active_slots: Vec<usize> = Vec::with_capacity(group_counts.len());
+    for s in 0..group_counts.len() {
+        if s as u32 != null_slot {
+            active_slots.push(s);
+        }
+    }
     if saw_null {
-        active_slots.push(dict_len);
+        active_slots.push(null_slot as usize);
     }
 
     let key_col = materialize_dict_hit_keys(&values, &hit_codes, saw_null, key_dtype)?;
     // Codes need not be unique by logical value. For example a null code
     // and a code pointing at a null value belong to one group. Splitting a
     // group by code can reorder its rows even if each slot is stable.
-    if aggs.iter().any(|req| !req.permits_reordered_partials()) && !distinct_keys(&key_col, ctx)? {
+    if aggs.iter().any(|req| !req.permits_reordered_partials())
+        && !dict_all_valid_and_distinct_cached(raw_values, opts.slots, ctx)?
+        && !distinct_keys(&key_col, ctx)?
+    {
         // Integer keys can be grouped by decoded value. Other keys retain
         // the original row order through the streaming singleton path.
         return Ok(None);
@@ -234,6 +310,7 @@ pub(super) fn try_eval_dict_key_group_by(
         rows: &row_slots,
         counts: &group_counts,
         active: &active_slots,
+        reorderable_floats: opts.reorderable_floats,
     }
     .aggregate(batch, vec![key_col], aggs, ctx)
     .map(Some)

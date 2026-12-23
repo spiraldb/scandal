@@ -4,11 +4,15 @@
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
+use parking_lot::RwLock;
+use rustc_hash::FxHashMap;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use crate::compile::evidence::ZoneFacts;
 use crate::plan::{BoundExpression, EvidenceCost, MetadataRequest, Plan, ZoneBounds, ZoneSource};
+
+type FactsByInputCache = RwLock<FxHashMap<BoundExpression, Arc<ZoneFacts>>>;
 
 #[derive(Clone, Debug)]
 pub(super) struct WindowedZones {
@@ -16,6 +20,8 @@ pub(super) struct WindowedZones {
     window: Range<u64>,
     rows: u64,
     bounds: Arc<OnceLock<ZoneBounds>>,
+    facts_none: Arc<OnceLock<Arc<ZoneFacts>>>,
+    facts_by_input: Arc<OnceLock<FactsByInputCache>>,
 }
 
 impl WindowedZones {
@@ -48,6 +54,8 @@ impl WindowedZones {
             window: window.clone(),
             rows,
             bounds: Arc::default(),
+            facts_none: Arc::default(),
+            facts_by_input: Arc::default(),
         }))
     }
 }
@@ -109,13 +117,42 @@ impl ZoneSource for WindowedZones {
         &self,
         input: Option<&BoundExpression>,
     ) -> VortexResult<Option<Arc<ZoneFacts>>> {
-        let Some(facts) = self.source.resident_zone_facts(input)? else {
-            return Ok(None);
-        };
-        if !facts.covers(&self.source.zone_bounds(), self.rows) {
-            return Ok(None);
+        match input {
+            None => {
+                if let Some(cached) = self.facts_none.get() {
+                    return Ok(Some(Arc::clone(cached)));
+                }
+                let Some(facts) = self.source.resident_zone_facts(None)? else {
+                    return Ok(None);
+                };
+                if !facts.covers(&self.source.zone_bounds(), self.rows) {
+                    return Ok(None);
+                }
+                let windowed = Arc::new(facts.window(&self.window));
+                let _ = self.facts_none.set(Arc::clone(&windowed));
+                Ok(Some(self.facts_none.get().map_or(windowed, Arc::clone)))
+            }
+            Some(expr) => {
+                if let Some(map) = self.facts_by_input.get()
+                    && let Some(cached) = map.read().get(expr)
+                {
+                    return Ok(Some(Arc::clone(cached)));
+                }
+                let Some(facts) = self.source.resident_zone_facts(Some(expr))? else {
+                    return Ok(None);
+                };
+                if !facts.covers(&self.source.zone_bounds(), self.rows) {
+                    return Ok(None);
+                }
+                let windowed = Arc::new(facts.window(&self.window));
+                let map = self.facts_by_input.get_or_init(Default::default);
+                let mut guard = map.write();
+                let entry = guard
+                    .entry(expr.clone())
+                    .or_insert_with(|| Arc::clone(&windowed));
+                Ok(Some(Arc::clone(entry)))
+            }
         }
-        Ok(Some(Arc::new(facts.window(&self.window))))
     }
 }
 
@@ -171,6 +208,44 @@ mod tests {
             columns,
             [vec![Some(Scalar::from(3_u64)), Some(Scalar::from(2_u64))]]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn windowed_zone_facts_memoize_across_calls_and_snapshots() -> VortexResult<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CountingParent(AtomicUsize);
+
+        impl ZoneSource for CountingParent {
+            fn zone_bounds(&self) -> ZoneBounds {
+                ZoneBounds::Fixed {
+                    rows_per_zone: 4,
+                    row_count: 12,
+                }
+            }
+
+            fn resident_zone_facts(
+                &self,
+                _: Option<&BoundExpression>,
+            ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(Arc::new(ZoneFacts::rows(self.zone_bounds()))))
+            }
+        }
+
+        let parent = Arc::new(CountingParent(AtomicUsize::new(0)));
+        let source = WindowedZones::clipped(Arc::clone(&parent) as _, 12, &(1..10))
+            .ok_or_else(|| vortex_err!("expected window"))?;
+        let snap = source.resident_snapshot().unwrap();
+
+        let f1 = source.resident_zone_facts(None)?.unwrap();
+        let f2 = source.resident_zone_facts(None)?.unwrap();
+        let f3 = snap.resident_zone_facts(None)?.unwrap();
+        assert!(Arc::ptr_eq(&f1, &f2));
+        assert!(Arc::ptr_eq(&f1, &f3));
+        assert_eq!(parent.0.load(Ordering::Relaxed), 1);
         Ok(())
     }
 }

@@ -41,7 +41,6 @@ impl DiscoveryReceipt {
     }
 }
 
-#[derive(Clone)]
 struct StorePath {
     path: ObjectPath,
     size: Option<u64>,
@@ -56,7 +55,7 @@ struct StorePath {
 pub struct ObjectStoreDriver {
     store: Arc<dyn ObjectStore>,
     require_registration: bool,
-    paths: RwLock<FxHashMap<ObjectId, StorePath>>,
+    paths: RwLock<FxHashMap<ObjectId, Arc<StorePath>>>,
     runtime: Option<TokioHandle>,
     total_gets: AtomicUsize,
     total_bytes: AtomicU64,
@@ -106,11 +105,11 @@ impl ObjectStoreDriver {
     pub fn register_path_with_size(&self, id: ObjectId, path: ObjectPath, size: Option<u64>) {
         self.paths.write().insert(
             id,
-            StorePath {
+            Arc::new(StorePath {
                 path,
                 size,
                 discovery: None,
-            },
+            }),
         );
     }
 
@@ -120,11 +119,11 @@ impl ObjectStoreDriver {
         let discovery = Arc::new(DiscoveryReceipt(OnceLock::new()));
         self.paths.write().insert(
             id,
-            StorePath {
+            Arc::new(StorePath {
                 path,
                 size: None,
                 discovery: Some(Arc::clone(&discovery)),
-            },
+            }),
         );
         discovery
     }
@@ -196,28 +195,28 @@ impl ObjectStoreDriver {
         pr: PhysicalRead,
         scheduler: Option<&IoScheduler>,
     ) -> SharedVortexResult<(PhysicalReadResult, ObjectMeta)> {
-        let path_opt = self.paths.read().get(&pr.object).cloned();
+        let store_path = self.paths.read().get(&pr.object).map(Arc::clone);
         // A retired scoped route must never fall back to an unconditional GET.
         // Standalone drivers can still use unscoped locations without registration.
-        if path_opt.is_none() && (self.require_registration || !pr.identity.scope.is_empty()) {
+        if store_path.is_none() && (self.require_registration || !pr.identity.scope.is_empty()) {
             return Err(Arc::new(vortex_err!(
                 "object store route is no longer registered"
             )));
         }
-        let StorePath {
-            path,
-            size,
-            discovery,
-        } = path_opt.unwrap_or_else(|| StorePath {
-            path: ObjectPath::from(pr.identity.location.as_ref()),
-            size: None,
-            discovery: None,
-        });
+        let fallback_path;
+        let (path, size, discovery): (&ObjectPath, Option<u64>, Option<&Arc<DiscoveryReceipt>>) =
+            match &store_path {
+                Some(entry) => (&entry.path, entry.size, entry.discovery.as_ref()),
+                None => {
+                    fallback_path = ObjectPath::from(pr.identity.location.as_ref());
+                    (&fallback_path, None, None)
+                }
+            };
         self.total_gets.fetch_add(1, Ordering::Relaxed);
         let opts = Self::get_options(&pr);
         let validators = pr.identity.revision.validators();
         let dispatch = Instant::now();
-        let result = self.store.get_opts(&path, opts).await.map_err(|e| {
+        let result = self.store.get_opts(path, opts).await.map_err(|e| {
             Arc::new(match e {
                 object_store::Error::Precondition { .. } => {
                     PhysicalReadResult::object_conflict(e.to_string())

@@ -98,11 +98,16 @@ impl StripeSchedule {
 pub(super) struct ReadyStripes {
     schedule: Mutex<StripeSchedule>,
     len: AtomicUsize,
+    seeded: AtomicUsize,
 }
 
 impl ReadyStripes {
     pub(super) fn len(&self) -> usize {
         self.len.load(Ordering::Acquire)
+    }
+
+    pub(super) fn seeded(&self) -> usize {
+        self.seeded.load(Ordering::Acquire)
     }
 
     fn update(
@@ -144,8 +149,10 @@ impl ReadyStripes {
         });
         if old.is_none() {
             schedule.seeded += 1;
+            self.seeded.store(schedule.seeded, Ordering::Release);
         } else if new.is_none() {
             schedule.seeded -= 1;
+            self.seeded.store(schedule.seeded, Ordering::Release);
         }
         for pass in [Pass::Pioneer, Pass::Ordinary] {
             let from = old.and_then(|p| p.stripe_rank(pass, stripe_key));
@@ -227,6 +234,9 @@ impl IoScheduler {
         if issued == 0 || issued >= self.limits.concurrency {
             return false;
         }
+        if self.ready_stripes.seeded() != 0 || self.forming_reads.0.load(Ordering::Acquire) != 0 {
+            return false;
+        }
         let Some(schedule) = self.ready_stripes.schedule.try_lock() else {
             return false;
         };
@@ -241,6 +251,9 @@ impl IoScheduler {
     /// in-flight reads (for example, inline synchronous `pread` calls owned by sibling workers).
     #[must_use]
     pub fn has_queued_reads(&self) -> bool {
+        if self.ready_stripes.seeded() != 0 || self.forming_reads.0.load(Ordering::Acquire) != 0 {
+            return true;
+        }
         let schedule = self.ready_stripes.schedule.lock();
         schedule.seeded != 0 || self.forming_reads.0.load(Ordering::Acquire) != 0
     }
@@ -252,7 +265,10 @@ impl IoScheduler {
     pub fn needs_driver(&self) -> bool {
         // An active subscriber alone suffices. When there are none, a
         // provisional hint can still be moving between formation and a seed.
-        if self.has_live_io() {
+        if self.has_live_io()
+            || self.ready_stripes.seeded() != 0
+            || self.forming_reads.0.load(Ordering::Acquire) != 0
+        {
             return true;
         }
         // A drain publishes its ReadFormationGuard before removing a seed, and

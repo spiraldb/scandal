@@ -68,10 +68,6 @@ impl BoundFilterInputs {
         let is_struct_root = matches!(self.root, FilterRoot::Struct(_));
         let filter_fields = self.fields;
         let conjunct = &program.conjuncts[c_idx];
-        let static_values = snapshot
-            .generation(c_idx)
-            .is_none()
-            .then_some(&snapshot.bindings.dictionaries.values);
 
         let morsel_len = usize::try_from(morsel_rows).unwrap_or(0);
         let full_rows = RowSet::from_range(0..morsel_rows);
@@ -122,7 +118,8 @@ impl BoundFilterInputs {
 
         let full_eval_mask = eval_conjunct_mask(
             conjunct,
-            static_values,
+            snapshot,
+            c_idx,
             &eval_cols,
             morsel_len,
             execution.morsel.plan.dtype(),
@@ -143,7 +140,7 @@ impl BoundFilterInputs {
             .slice_to_mask(0..morsel_rows)
             .unwrap_or_else(|| Mask::new_false(morsel_len));
 
-        let combined = &full_eval_mask.to_bit_buffer() & &active_mask.to_bit_buffer();
+        let combined = &full_eval_mask & &active_mask;
         let surv = combined.true_count();
         let active_len = usize::try_from(active_rows.len()).unwrap_or(1).max(1);
         if surv == 0 {
@@ -151,7 +148,7 @@ impl BoundFilterInputs {
         }
         if surv < active_len {
             let prev_rows = active_rows.clone();
-            *active_rows = RowSet::from_mask(0, Mask::from_buffer(combined))?;
+            *active_rows = RowSet::from_mask(0, combined)?;
             if !execution.decode_cache.col_cache.is_empty() {
                 let live = LiveInputs::new(
                     program,
@@ -200,10 +197,6 @@ impl BoundFilterInputs {
         let is_struct_root = matches!(self.root, FilterRoot::Struct(_));
         let filter_fields = self.fields;
         let conjunct = &program.conjuncts[c_idx];
-        let static_values = snapshot
-            .generation(c_idx)
-            .is_none()
-            .then_some(&snapshot.bindings.dictionaries.values);
 
         let eval_pos_mask = if is_partial {
             Some(subset_positional_mask(active_rows, eval_rows))
@@ -367,7 +360,8 @@ impl BoundFilterInputs {
         let eval_len = usize::try_from(eval_rows.len()).unwrap_or(0);
         let eval_mask = eval_conjunct_mask(
             conjunct,
-            static_values,
+            snapshot,
+            c_idx,
             &eval_cols,
             eval_len,
             execution.morsel.plan.dtype(),

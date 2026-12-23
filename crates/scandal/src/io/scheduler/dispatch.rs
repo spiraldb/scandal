@@ -70,6 +70,7 @@ impl IoScheduler {
         &self,
         session_filter: Option<SessionId>,
         max: usize,
+        inline: bool,
         out: &mut Vec<T>,
         bind: impl Fn(PhysicalRead) -> T,
     ) -> usize {
@@ -280,7 +281,7 @@ impl IoScheduler {
                         continue;
                     }
                 };
-                match self.try_admit_read(&shard, charge, offer.can_borrow_bytes()) {
+                match self.try_admit_read(&shard, charge, offer.can_borrow_bytes(), inline) {
                     Ok(reservation) => {
                         out.push(bind(offer.commit(
                             &mut stripe_demand,

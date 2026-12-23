@@ -1,8 +1,6 @@
 use std::sync::Arc;
 
-use crate::kernel::row_set::RowSetRepr;
 use vortex_array::dtype::{DType, FieldPath};
-use vortex_buffer::BitBufferMut;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
@@ -52,31 +50,7 @@ pub(crate) fn dtype_contains_list(dtype: &DType) -> bool {
 }
 
 pub(crate) fn subset_positional_mask(superset: &RowSet, subset: &RowSet) -> Mask {
-    let total = usize::try_from(superset.len()).unwrap_or(0);
-    if subset.is_empty() || total == 0 {
-        return Mask::new_false(total);
-    }
-    if subset.len() == superset.len() {
-        return Mask::new_true(total);
-    }
-    if let RowSetRepr::Range(range) = superset.repr()
-        && let Some(mask) = subset.slice_to_mask(range.clone())
-    {
-        return mask;
-    }
-    let sub_runs = subset.to_runs_vec();
-    let mut sub_idx = 0usize;
-    let mut bits = BitBufferMut::with_capacity(total);
-    for run in superset.to_runs_vec() {
-        for ord in run {
-            while sub_idx < sub_runs.len() && sub_runs[sub_idx].end <= ord {
-                sub_idx += 1;
-            }
-            let hit = sub_idx < sub_runs.len() && sub_runs[sub_idx].start <= ord;
-            bits.append(hit);
-        }
-    }
-    Mask::from_buffer(bits.freeze())
+    superset.subset_positional_mask(subset)
 }
 
 #[derive(Clone, Debug)]

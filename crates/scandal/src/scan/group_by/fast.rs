@@ -5,9 +5,10 @@ use super::sums::SlotSum;
 use super::*;
 use crate::plan::{IntegerSum, SumWidth};
 use std::cmp::Ordering;
-use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::dict::DictArraySlotsExt;
-use vortex_array::dtype::NativePType;
+use vortex_array::arrays::{DecimalArray, VarBinViewArray};
+use vortex_array::dtype::{NativeDecimalType, NativePType};
+use vortex_array::match_each_decimal_value_type;
 use vortex_mask::Mask;
 
 #[derive(Clone, Copy, Debug)]
@@ -17,6 +18,12 @@ pub(super) enum IntegerOp {
     WrappingSum,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum DecimalOp {
+    Min,
+    Max,
+}
+
 /// Supported fast-path aggregate kinds for compressed `Dict` / primitive group-by accumulation.
 #[derive(Clone, Debug)]
 pub(super) enum FastAggKind {
@@ -24,6 +31,7 @@ pub(super) enum FastAggKind {
     CountExpr,
     NullCount,
     Integer(IntegerOp),
+    Decimal(DecimalOp),
     ByteExtremum(Ordering),
     Sum(SlotSum),
     MinF64 { skip_nans: bool },
@@ -53,6 +61,7 @@ impl FastAggKind {
             return match input_dtype {
                 DType::Utf8(_) | DType::Binary(_) => Some(Self::ByteExtremum(Ordering::Less)),
                 DType::Primitive(p, _) if p.is_int() => Some(Self::Integer(IntegerOp::Min)),
+                DType::Decimal(..) => Some(Self::Decimal(DecimalOp::Min)),
                 DType::Primitive(PType::F32 | PType::F64, _) => Some(Self::MinF64 {
                     skip_nans: opts.skip_nans,
                 }),
@@ -63,6 +72,7 @@ impl FastAggKind {
             return match input_dtype {
                 DType::Utf8(_) | DType::Binary(_) => Some(Self::ByteExtremum(Ordering::Greater)),
                 DType::Primitive(p, _) if p.is_int() => Some(Self::Integer(IntegerOp::Max)),
+                DType::Decimal(..) => Some(Self::Decimal(DecimalOp::Max)),
                 DType::Primitive(PType::F32 | PType::F64, _) => Some(Self::MaxF64 {
                     skip_nans: opts.skip_nans,
                 }),
@@ -108,11 +118,43 @@ impl Slots<'_> {
         .into_array()
     }
 
+    fn decimals<T: NativeDecimalType>(
+        &self,
+        input: &[T],
+        valid: &Mask,
+        op: DecimalOp,
+        dec_dtype: vortex_array::dtype::DecimalDType,
+    ) -> ArrayRef {
+        let mut states = vec![T::default(); self.counts.len()];
+        let mut present = vec![false; self.counts.len()];
+        let all_valid = valid.all_true();
+        for (row, (&value, &slot)) in input.iter().zip(self.rows).enumerate() {
+            if all_valid || valid.value(row) {
+                let s = slot as usize;
+                states[s] = if present[s] {
+                    match op {
+                        DecimalOp::Min => states[s].min(value),
+                        DecimalOp::Max => states[s].max(value),
+                    }
+                } else {
+                    value
+                };
+                present[s] = true;
+            }
+        }
+        DecimalArray::from_option_iter(
+            self.active.iter().map(|&s| present[s].then_some(states[s])),
+            dec_dtype,
+        )
+        .into_array()
+    }
+
     pub(super) fn accumulate(
         &self,
         kind: &FastAggKind,
         input_arr: Option<ArrayRef>,
         out_dt: &DType,
+        widen_to_f64: bool,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let row_slots = self.rows;
@@ -176,11 +218,37 @@ impl Slots<'_> {
                 let arr = input_arr.ok_or_else(|| vortex_err!("missing sum input"))?;
                 if let Some(dict) = arr.as_opt::<Dict>() {
                     let codes_prim = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
+                    if arr.dtype().is_decimal() {
+                        let vals_dec = dict.values().clone().execute::<DecimalArray>(ctx)?;
+                        return self.sum_decimal_dict(*sum, &codes_prim, &vals_dec, out_dt, ctx);
+                    }
                     let vals_prim = dict.values().clone().execute::<PrimitiveArray>(ctx)?;
-                    return self.sum_dict(*sum, &codes_prim, &vals_prim, out_dt, ctx);
+                    return self.sum_dict(*sum, &codes_prim, &vals_prim, out_dt, widen_to_f64, ctx);
+                }
+                if arr.dtype().is_decimal() {
+                    let dec = arr.execute::<DecimalArray>(ctx)?;
+                    return self.sum_decimal(*sum, &dec, out_dt, ctx);
                 }
                 let prim = arr.execute::<PrimitiveArray>(ctx)?;
-                self.sum(*sum, &prim, out_dt, ctx)
+                self.sum(*sum, &prim, out_dt, widen_to_f64, ctx)
+            }
+            FastAggKind::Decimal(operation) => {
+                let dec = input_arr
+                    .ok_or_else(|| vortex_err!("missing decimal aggregate input"))?
+                    .execute::<DecimalArray>(ctx)?;
+                let valid = dec.validity()?.execute_mask(dec.len(), ctx)?;
+                let out_dec = out_dt
+                    .as_decimal_opt()
+                    .copied()
+                    .ok_or_else(|| vortex_err!("expected decimal output dtype, got {out_dt}"))?;
+                let states = match_each_decimal_value_type!(dec.values_type(), |T| {
+                    self.decimals(dec.buffer::<T>().as_slice(), &valid, *operation, out_dec)
+                });
+                if states.dtype() == out_dt {
+                    Ok(states)
+                } else {
+                    states.cast(out_dt.clone())
+                }
             }
             FastAggKind::Integer(operation) => {
                 let prim = input_arr

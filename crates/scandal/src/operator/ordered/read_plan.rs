@@ -19,6 +19,18 @@ use crate::sync::Waiter;
 type Decoder<K> =
     Box<dyn FnOnce(BufferHandle, SortOrder) -> VortexResult<Option<ZoneKeySpans<K>>> + Send>;
 
+enum GroupSource<K> {
+    Fetch(ReadTarget, Decoder<K>),
+    ResidentBuffer(BufferHandle, Decoder<K>),
+    ResidentSpans(Option<ZoneKeySpans<K>>),
+}
+
+enum DecodeStep<K> {
+    Fetched(Decoder<K>),
+    ResidentBuffer(BufferHandle, Decoder<K>),
+    ResidentSpans(Option<ZoneKeySpans<K>>),
+}
+
 /// Statistics reads for one sorted run. The physical plan and scheduler identify
 /// the open file. The format must derive the plan, read targets and decoders
 /// from the same snapshot and physical key. The scheduler checks object
@@ -29,7 +41,7 @@ pub struct KeySpanReadPlan<K> {
     scheduler: Arc<IoScheduler>,
     key: FieldOrdinal,
     composite: Option<CompositeKeySpec>,
-    groups: Vec<(ReadTarget, Decoder<K>)>,
+    groups: Vec<GroupSource<K>>,
 }
 
 impl<K> KeySpanReadPlan<K> {
@@ -59,13 +71,33 @@ impl<K> KeySpanReadPlan<K> {
         + Send
         + 'static,
     ) {
-        self.groups.push((target, Box::new(decode)));
+        self.groups
+            .push(GroupSource::Fetch(target, Box::new(decode)));
+    }
+
+    /// Adds already-decoded resident bounds for a physical group in row order without
+    /// submitting a `ReadTarget` I/O. Passing `None` records an unknown-bounds gap.
+    pub fn push_resident(&mut self, spans: Option<ZoneKeySpans<K>>) {
+        self.groups.push(GroupSource::ResidentSpans(spans));
+    }
+
+    /// Adds a preloaded resident buffer (e.g. from a footer tail) for a physical group in row
+    /// order without submitting a `ReadTarget` I/O. Decoding still runs off the driver thread.
+    pub fn push_resident_buffer(
+        &mut self,
+        buffer: BufferHandle,
+        decode: impl FnOnce(BufferHandle, SortOrder) -> VortexResult<Option<ZoneKeySpans<K>>>
+        + Send
+        + 'static,
+    ) {
+        self.groups
+            .push(GroupSource::ResidentBuffer(buffer, Box::new(decode)));
     }
 }
 
 pub(crate) struct PendingKeySpanReads<K> {
-    batch: ReadBatch,
-    runs: Vec<(usize, Vec<Decoder<K>>)>,
+    batch: Option<ReadBatch>,
+    runs: Vec<(usize, Vec<DecodeStep<K>>)>,
 }
 
 impl<K> fmt::Debug for PendingKeySpanReads<K> {
@@ -90,38 +122,60 @@ impl<K> PendingKeySpanReads<K> {
         let mut builder = ReadBatchBuilder::default();
         let mut runs = Vec::new();
         for (index, read_plan) in read_plans {
-            let Some((first, _)) = read_plan.groups.first() else {
+            if read_plan.groups.is_empty() {
                 continue;
-            };
+            }
+            let mut first_object = None;
+            let objects_consistent = read_plan.groups.iter().all(|group| match group {
+                GroupSource::Fetch(target, _) => {
+                    *first_object.get_or_insert(target.object) == target.object
+                }
+                GroupSource::ResidentBuffer(..) | GroupSource::ResidentSpans(..) => true,
+            });
             vortex_ensure!(
                 plan(index).is_some_and(|p| Arc::ptr_eq(p, &read_plan.plan))
                     && Arc::ptr_eq(scope.scheduler(), &read_plan.scheduler)
                     && read_plan.key == key
                     && read_plan.composite.as_ref() == composite
-                    && read_plan
-                        .groups
-                        .iter()
-                        .all(|(target, _)| target.object == first.object),
+                    && objects_consistent,
                 "Key metadata does not belong to sorted run {index}"
             );
-            let mut decoders = Vec::with_capacity(read_plan.groups.len());
-            for (target, decode) in read_plan.groups {
-                builder.add_fetch(target);
-                decoders.push(decode);
+            let mut steps = Vec::with_capacity(read_plan.groups.len());
+            for group in read_plan.groups {
+                match group {
+                    GroupSource::Fetch(target, decode) => {
+                        builder.add_fetch(target);
+                        steps.push(DecodeStep::Fetched(decode));
+                    }
+                    GroupSource::ResidentBuffer(buffer, decode) => {
+                        steps.push(DecodeStep::ResidentBuffer(buffer, decode));
+                    }
+                    GroupSource::ResidentSpans(spans) => {
+                        steps.push(DecodeStep::ResidentSpans(spans));
+                    }
+                }
             }
-            runs.push((index, decoders));
+            runs.push((index, steps));
         }
         if runs.is_empty() {
             return Ok(None);
         }
-        *requests += builder.fetch_len();
-        let batch = scope.submit_batch(session, builder, FetchPriority::Pioneer);
+        let fetch_count = builder.fetch_len();
+        *requests += fetch_count;
+        let batch =
+            (fetch_count > 0).then(|| scope.submit_batch(session, builder, FetchPriority::Pioneer));
         Ok(Some(Self { batch, runs }))
     }
 
     /// Detach the ready slots and their decoders from the I/O continuation.
     pub(crate) fn poll(&mut self) -> VortexResult<ControlFlow<Waiter, KeySpanInputs<K>>> {
-        match self.batch.poll() {
+        let Some(batch) = &mut self.batch else {
+            return Ok(ControlFlow::Continue(KeySpanInputs {
+                handles: Vec::new(),
+                runs: std::mem::take(&mut self.runs),
+            }));
+        };
+        match batch.poll() {
             ReadBatchStep::Blocked(waiter) => Ok(ControlFlow::Break(waiter)),
             ReadBatchStep::Ready(result) => Ok(ControlFlow::Continue(KeySpanInputs {
                 handles: result.map_err(|e| vortex_err!("{e}"))?,
@@ -133,7 +187,7 @@ impl<K> PendingKeySpanReads<K> {
 
 pub(crate) struct KeySpanInputs<K> {
     handles: Vec<BufferHandle>,
-    runs: Vec<(usize, Vec<Decoder<K>>)>,
+    runs: Vec<(usize, Vec<DecodeStep<K>>)>,
 }
 
 impl<K> KeySpanInputs<K> {
@@ -145,11 +199,18 @@ impl<K> KeySpanInputs<K> {
         let mut decoded = Vec::with_capacity(self.runs.len());
         for (index, groups) in self.runs {
             let mut spans = Vec::new();
-            for decode in groups {
-                let handle = handles
-                    .next()
-                    .ok_or_else(|| vortex_err!("Missing key metadata slot"))?;
-                if let Some(group) = decode(handle, order)? {
+            for step in groups {
+                let group = match step {
+                    DecodeStep::Fetched(decode) => {
+                        let handle = handles
+                            .next()
+                            .ok_or_else(|| vortex_err!("Missing key metadata slot"))?;
+                        decode(handle, order)?
+                    }
+                    DecodeStep::ResidentBuffer(handle, decode) => decode(handle, order)?,
+                    DecodeStep::ResidentSpans(group) => group,
+                };
+                if let Some(group) = group {
                     if spans.is_empty() {
                         spans = group;
                     } else {
@@ -174,7 +235,7 @@ mod tests {
     use vortex_buffer::ByteBuffer;
     use vortex_error::VortexResult;
 
-    use super::{Decoder, KeySpanReadPlan, PendingKeySpanReads};
+    use super::{DecodeStep, Decoder, KeySpanReadPlan, PendingKeySpanReads};
     use crate::io::{
         ByteRead, FetchPriority, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
         PhysicalReadResult, ReadBatchBuilder, ReadTarget,
@@ -261,10 +322,20 @@ mod tests {
         let mut reads = Vec::new();
         assert_eq!(io.take_reads(5, &mut reads), 5);
         let mut wave = PendingKeySpanReads {
-            batch,
+            batch: Some(batch),
             runs: vec![
-                (0, vec![group(0), group(1), group(2)]),
-                (2, vec![group(0), group(1)]),
+                (
+                    0,
+                    vec![
+                        DecodeStep::Fetched(group(0)),
+                        DecodeStep::Fetched(group(1)),
+                        DecodeStep::Fetched(group(2)),
+                    ],
+                ),
+                (
+                    2,
+                    vec![DecodeStep::Fetched(group(0)), DecodeStep::Fetched(group(1))],
+                ),
             ],
         };
         let order = SortOrder::ascending_sql();
@@ -298,6 +369,119 @@ mod tests {
             complete[0].1,
             ZoneKeySpan::Bounded { min: 41, .. }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn resident_and_mixed_groups_preserve_order_without_extra_io() -> VortexResult<()> {
+        let io = Arc::new(IoScheduler::default());
+        let scope = io.scope();
+        let mut session = scope.session();
+        let plan = Arc::new(Plan::Empty { dtype: DType::Null });
+        let key = FieldOrdinal(0);
+        let object = io.register(ObjectSpec::new(
+            ObjectIdentity::named("mixed"),
+            4,
+            None,
+            Some(4),
+        ));
+
+        // Run 0: purely resident (spans + resident buffer) -> 0 I/O fetches.
+        let mut run0 = KeySpanReadPlan::<i64>::new(Arc::clone(&plan), Arc::clone(&io), key, None);
+        run0.push_resident(Some(vec![(
+            0..1,
+            ZoneKeySpan::Bounded {
+                min: 10,
+                max: 10,
+                has_nulls: false,
+            },
+        )]));
+        run0.push_resident_buffer(BufferHandle::new_host(ByteBuffer::full(20, 1)), group(1));
+
+        let mut requests = 0;
+        let mut resident_only = PendingKeySpanReads::submit(
+            vec![(0, run0)],
+            |_| Some(&plan),
+            key,
+            None,
+            &scope,
+            &mut session,
+            &mut requests,
+        )?
+        .expect("resident run produces inputs");
+        assert_eq!(requests, 0);
+        let mut reads = Vec::new();
+        assert_eq!(io.take_reads(4, &mut reads), 0);
+        let inputs = resident_only
+            .poll()?
+            .continue_value()
+            .expect("resident-only wave completes immediately");
+        let installed = inputs.decode(SortOrder::ascending_sql())?;
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].0, 0);
+        assert_eq!(installed[0].1.len(), 2);
+        assert_eq!(installed[0].1[0].0, 0..1);
+        assert_eq!(installed[0].1[1].0, 1..2);
+        assert!(ZoneKeySpan::covers(
+            &installed[0].1,
+            2,
+            SortOrder::ascending_sql()
+        ));
+
+        // Run 1: mixed resident -> fetched -> resident gap -> resident buffer -> fetched.
+        let mut run1 = KeySpanReadPlan::<i64>::new(Arc::clone(&plan), Arc::clone(&io), key, None);
+        run1.push_resident(Some(vec![(
+            0..1,
+            ZoneKeySpan::Bounded {
+                min: 5,
+                max: 5,
+                has_nulls: false,
+            },
+        )]));
+        run1.push(ReadTarget::new(object, ByteRead::range(0, 1)), group(1));
+        run1.push_resident(None);
+        run1.push_resident_buffer(BufferHandle::new_host(ByteBuffer::full(30, 1)), group(3));
+        run1.push(ReadTarget::new(object, ByteRead::range(1, 1)), group(4));
+
+        let mut mixed = PendingKeySpanReads::submit(
+            vec![(1, run1)],
+            |_| Some(&plan),
+            key,
+            None,
+            &scope,
+            &mut session,
+            &mut requests,
+        )?
+        .expect("mixed wave");
+        assert_eq!(requests, 2);
+        assert_eq!(io.take_reads(4, &mut reads), 2);
+        assert!(mixed.poll()?.is_break());
+        for (offset, val) in [(1, 40), (0, 15)] {
+            let read = reads
+                .iter()
+                .find(|r| r.read == ByteRead::range(offset, 1))
+                .expect("fetched group");
+            io.complete(
+                read.id,
+                Ok(PhysicalReadResult::new(
+                    BufferHandle::new_host(ByteBuffer::full(val, 1)),
+                    None,
+                )),
+            );
+        }
+        let inputs = mixed.poll()?.continue_value().expect("mixed ready");
+        let installed = inputs.decode(SortOrder::ascending_sql())?;
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].0, 1);
+        let spans = &installed[0].1;
+        assert_eq!(spans.len(), 4);
+        assert_eq!(spans[0].0, 0..1);
+        assert_eq!(spans[1].0, 1..2);
+        assert_eq!(spans[2].0, 3..4);
+        assert_eq!(spans[3].0, 4..5);
+        assert!(matches!(spans[1].1, ZoneKeySpan::Bounded { min: 15, .. }));
+        assert!(matches!(spans[2].1, ZoneKeySpan::Bounded { min: 30, .. }));
+        assert!(matches!(spans[3].1, ZoneKeySpan::Bounded { min: 40, .. }));
         Ok(())
     }
 }

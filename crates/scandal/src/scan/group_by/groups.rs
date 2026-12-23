@@ -3,11 +3,13 @@
 
 //! Materialize groups only for functions without a direct slot kernel.
 
+use super::sums::{SlotSum, singleton_sum};
 use super::*;
 use crate::compile::ScanProgram;
 use crate::compile::dict_pushdown::DictPushdownCompiler;
 use crate::morsel::Shared;
 use crate::plan::Field;
+use crate::scan::agg::{AggregateExprCse, ExprUseCounts, unwrap_int_to_f64_cast};
 use vortex_array::arrays::dict::{DictArrayExt, DictArraySlotsExt};
 use vortex_array::arrays::{DictArray, FixedSizeListArray, ListViewArray};
 use vortex_array::scalar_fn::ScalarFnVTableExt;
@@ -63,6 +65,20 @@ pub(super) struct Slots<'a> {
     pub(super) rows: &'a [u32],
     pub(super) counts: &'a [u64],
     pub(super) active: &'a [usize],
+    pub(super) reorderable_floats: bool,
+}
+
+fn unwrap_group_by_widened(req: &AggRequest) -> Option<&BoundExpression> {
+    let expr = req.input()?;
+    let inner = unwrap_int_to_f64_cast(expr)?;
+    match FastAggKind::classify(req, expr.dtype()) {
+        Some(
+            FastAggKind::CountExpr
+            | FastAggKind::NullCount
+            | FastAggKind::Sum(SlotSum::SumV2 { .. } | SlotSum::Mean { .. }),
+        ) => Some(inner),
+        _ => None,
+    }
 }
 
 impl Slots<'_> {
@@ -75,29 +91,45 @@ impl Slots<'_> {
     ) -> VortexResult<ArrayRef> {
         let num_keys = cols.len();
         let mut lists = None;
+        let use_counts = ExprUseCounts::from_requests(aggs, unwrap_group_by_widened);
+        let mut cse = AggregateExprCse::new(&use_counts);
         cols.reserve(aggs.len());
         for req in aggs {
-            let input = req
-                .input()
-                .map(|expr| eval_expr_preserving_dict(batch, expr, ctx))
-                .transpose()?;
             let kind = FastAggKind::classify(req, &req.input_dtype());
+            let widened_inner = unwrap_group_by_widened(req);
+            let widen_to_f64 = widened_inner.is_some();
+            let input = if let Some(inner_expr) = widened_inner {
+                Some(eval_group_by_input(batch, inner_expr, &mut cse, ctx)?)
+            } else {
+                req.input()
+                    .map(|expr| eval_group_by_input(batch, expr, &mut cse, ctx))
+                    .transpose()?
+            };
             // Vortex groups SumV2 by contiguous valid runs, but Mean uses
-            // masked lanes. Keep those distinct reduction orders for nulls.
-            let masked_float = match (&kind, &input) {
-                (Some(FastAggKind::Sum(_)), Some(arr))
-                    if arr.dtype().is_float() && arr.dtype().is_nullable() =>
-                {
-                    !arr.validity()?.execute_mask(arr.len(), ctx)?.all_true()
+            // masked lanes. Keep those distinct reduction orders for nulls
+            // only when float sums are not reorderable.
+            let masked_float = if self.reorderable_floats {
+                false
+            } else {
+                match (&kind, &input) {
+                    (Some(FastAggKind::Sum(_)), Some(arr))
+                        if (arr.dtype().is_float() || widen_to_f64)
+                            && arr.dtype().is_nullable() =>
+                    {
+                        !arr.validity()?.execute_mask(arr.len(), ctx)?.all_true()
+                    }
+                    _ => false,
                 }
-                _ => false,
             };
             let column = if let Some(kind) = kind
                 && !masked_float
             {
-                self.accumulate(&kind, input, &output_dtype(req)?, ctx)?
+                self.accumulate(&kind, input, &output_dtype(req)?, widen_to_f64, ctx)?
             } else {
-                let input = input.ok_or_else(|| vortex_err!("missing aggregate input"))?;
+                let mut input = input.ok_or_else(|| vortex_err!("missing aggregate input"))?;
+                if widen_to_f64 {
+                    input = input.cast(req.input_dtype())?;
+                }
                 let groups = lists
                     .get_or_insert_with(|| GroupLists::new(self))
                     .gather(input, ctx)?;
@@ -159,16 +191,13 @@ fn try_resolve_dict_target(
     Some((cur, leaf_expr))
 }
 
-/// Evaluates `expr` over `batch`, pushing single-column dict-pushable scalar expressions
-/// (such as `CAST(OCTET_LENGTH(url) AS Float64)`) directly onto `DictArray::values()` so
-/// downstream slot accumulators never expand the full row array.
-fn eval_expr_preserving_dict(
+fn try_eval_dict_pushed(
     batch: &ArrayRef,
     expr: &BoundExpression,
     ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
+) -> VortexResult<Option<ArrayRef>> {
     if expr.is_root() || expr.pure_field_path().is_some() {
-        return eval_expr_preserving_encoding(batch, expr);
+        return Ok(None);
     }
     if let Some((target_arr, col_expr)) = try_resolve_dict_target(expr, batch)
         && let Some(dict) = target_arr.as_opt::<Dict>()
@@ -198,7 +227,42 @@ fn eval_expr_preserving_dict(
         {
             out_dict = out_dict.cast(expr.dtype().clone())?;
         }
-        return Ok(out_dict);
+        return Ok(Some(out_dict));
+    }
+    Ok(None)
+}
+
+fn eval_group_by_input(
+    batch: &ArrayRef,
+    expr: &BoundExpression,
+    cse: &mut AggregateExprCse<'_>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let arr = cse.eval_with(batch, expr, &mut try_eval_dict_pushed, ctx)?;
+    if arr.dtype() == expr.dtype() {
+        Ok(arr)
+    } else if arr.dtype().eq_ignore_nullability(expr.dtype()) {
+        arr.cast(expr.dtype().clone())
+    } else {
+        vortex_bail!(
+            "expected grouped input {}, got {}",
+            expr.dtype(),
+            arr.dtype()
+        )
+    }
+}
+
+/// Evaluates `expr` over `batch`, pushing single-column dict-pushable scalar expressions
+/// (such as `CAST(OCTET_LENGTH(url) AS Float64)`) directly onto `DictArray::values()` so
+/// downstream slot accumulators never expand the full row array.
+#[cfg(test)]
+fn eval_expr_preserving_dict(
+    batch: &ArrayRef,
+    expr: &BoundExpression,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    if let Some(pushed) = try_eval_dict_pushed(batch, expr, ctx)? {
+        return Ok(pushed);
     }
     eval_expr_preserving_encoding(batch, expr)
 }
@@ -213,8 +277,8 @@ fn aggregate_lists(
     acc.flush()
 }
 
-/// One partial per row for arbitrary keys and high cardinalities. Only
-/// identity-on-singletons functions can be implemented as a cast.
+/// One partial per row for arbitrary keys and high cardinalities. Vectorizes
+/// counts, sums, means, and identity-on-singletons extrema without per-row `Scalar` calls.
 pub(super) fn singleton_groups(
     batch: &ArrayRef,
     mut cols: Vec<ArrayRef>,
@@ -223,13 +287,19 @@ pub(super) fn singleton_groups(
 ) -> VortexResult<ArrayRef> {
     let n = batch.len();
     let names = group_by_field_names(cols.len(), aggs.len());
+    let use_counts = ExprUseCounts::from_requests(aggs, unwrap_group_by_widened);
+    let mut cse = AggregateExprCse::new(&use_counts);
     for req in aggs {
         let Some(inp) = req.input() else {
             cols.push(ConstantArray::new(Scalar::from(1u64), n).into_array());
             continue;
         };
-        let input = eval_expr_preserving_dict(batch, inp, ctx)?;
-        let col = match FastAggKind::classify(req, input.dtype()) {
+        let kind = FastAggKind::classify(req, inp.dtype());
+        let widened_inner = unwrap_group_by_widened(req);
+        let widen_to_f64 = widened_inner.is_some();
+        let eval_target = widened_inner.unwrap_or(inp);
+        let input = eval_group_by_input(batch, eval_target, &mut cse, ctx)?;
+        let col = match kind {
             Some(kind @ (FastAggKind::CountExpr | FastAggKind::NullCount)) => {
                 let valid = input.validity()?.execute_mask(n, ctx)?;
                 let count_valid = matches!(kind, FastAggKind::CountExpr);
@@ -241,13 +311,22 @@ pub(super) fn singleton_groups(
                         .into_array()
                 }
             }
+            Some(FastAggKind::Sum(sum)) => {
+                singleton_sum(sum, input, &output_dtype(req)?, widen_to_f64, ctx)?
+            }
             Some(
                 FastAggKind::ByteExtremum(_)
                 | FastAggKind::Integer(_)
+                | FastAggKind::Decimal(_)
                 | FastAggKind::TotalMinF64
                 | FastAggKind::TotalMaxF64,
             ) => input.cast(output_dtype(req)?)?,
             _ => {
+                let input = if widen_to_f64 {
+                    input.cast(req.input_dtype())?
+                } else {
+                    input
+                };
                 let groups = FixedSizeListArray::try_new(input, 1, Validity::NonNullable, n)?;
                 aggregate_lists(req, groups.into_array(), ctx)?
             }
@@ -275,6 +354,7 @@ mod tests {
             rows: &[1, 3, 4, 3, 1, 4, 3, 1],
             counts: &[0, 3, 0, 3, 2],
             active: &[4, 1, 3],
+            reorderable_floats: false,
         };
         let opts = NumericalAggregateOpts::include_nans();
         for input in [
@@ -346,6 +426,7 @@ mod tests {
                 rows: &rows,
                 counts: &counts,
                 active: &[1, 4],
+                reorderable_floats: false,
             };
             for masked in [false, true] {
                 // The first three values cancel differently under a left
@@ -515,6 +596,7 @@ mod tests {
                 rows: &rows,
                 counts: &counts,
                 active: &[0, 1, 2],
+                reorderable_floats: false,
             };
             let keys = PrimitiveArray::from_iter([0u32, 1, 2]).into_array();
             let reqs = [
@@ -569,6 +651,7 @@ mod tests {
             rows: &rows,
             counts: &counts,
             active: &[0, 1, 2],
+            reorderable_floats: false,
         };
         let keys = PrimitiveArray::from_iter([0u32, 1, 2]).into_array();
 
@@ -662,6 +745,263 @@ mod tests {
                     expected_partials.execute_scalar(row, &mut ctx)?,
                     "singleton_groups mismatch use_i32={use_i32}, row={row}"
                 );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn singleton_mean_sum_v2_and_widened_int_to_f64_match_oracle() -> VortexResult<()> {
+        use vortex_array::dtype::Nullability;
+        use vortex_array::scalar_fn::builtin::cast::Cast;
+        use vortex_expr::get_item;
+
+        let mut ctx = ExecutionCtx::new(VortexSession::empty());
+        let skip = NumericalAggregateOpts { skip_nans: true };
+        let include = NumericalAggregateOpts::include_nans();
+
+        let i32_col = PrimitiveArray::from_option_iter([
+            Some(-10_i32),
+            None,
+            Some(0),
+            Some(42),
+            None,
+            Some(100),
+        ])
+        .into_array();
+        let u16_col =
+            PrimitiveArray::from_option_iter([Some(1_u16), Some(2), None, Some(5), Some(8), None])
+                .into_array();
+        let f64_col = PrimitiveArray::from_option_iter([
+            Some(1.5_f64),
+            None,
+            Some(f64::NAN),
+            Some(-3.25),
+            Some(0.0),
+            None,
+        ])
+        .into_array();
+        let all_null_f64 = PrimitiveArray::from_option_iter([None::<f64>; 6]).into_array();
+
+        let batch = StructArray::try_new(
+            FieldNames::from(["i", "u", "f", "n"]),
+            vec![i32_col, u16_col, f64_col, all_null_f64],
+            6,
+            Validity::NonNullable,
+        )?
+        .into_array();
+
+        let i_e = get_item("i", root()).bind(batch.dtype())?;
+        let u_e = get_item("u", root()).bind(batch.dtype())?;
+        let f_e = get_item("f", root()).bind(batch.dtype())?;
+        let n_e = get_item("n", root()).bind(batch.dtype())?;
+        let i_f64 = BoundExpression::try_new(
+            Cast.bind(DType::Primitive(PType::F64, Nullability::Nullable)),
+            [i_e.clone()],
+        )?;
+
+        let reqs = [
+            AggRequest::expr(i_e.clone(), Mean::combined().bind(PairOptions(skip, skip))),
+            AggRequest::expr(u_e.clone(), Mean::combined().bind(PairOptions(skip, skip))),
+            AggRequest::expr(f_e.clone(), Mean::combined().bind(PairOptions(skip, skip))),
+            AggRequest::expr(
+                f_e.clone(),
+                Mean::combined().bind(PairOptions(skip, include)),
+            ),
+            AggRequest::expr(
+                f_e.clone(),
+                Mean::combined().bind(PairOptions(include, include)),
+            ),
+            AggRequest::expr(n_e.clone(), Mean::combined().bind(PairOptions(skip, skip))),
+            AggRequest::expr(
+                i_f64.clone(),
+                Mean::combined().bind(PairOptions(skip, skip)),
+            ),
+            AggRequest::expr(i_f64.clone(), SumV2.bind(skip)),
+            AggRequest::expr(f_e.clone(), SumV2.bind(skip)),
+            AggRequest::expr(f_e, SumV2.bind(include)),
+            AggRequest::expr(i_e, SumV2.bind(skip)),
+            AggRequest::expr(u_e, SumV2.bind(skip)),
+            AggRequest::expr(n_e, SumV2.bind(skip)),
+        ];
+
+        let row_keys = PrimitiveArray::from_iter(0_u32..6).into_array();
+        let actual = singleton_groups(&batch, vec![row_keys], &reqs, &mut ctx)?
+            .execute::<StructArray>(&mut ctx)?;
+
+        for (idx, req) in reqs.iter().enumerate() {
+            let expanded = apply_bound_rebound(batch.clone(), req.input().unwrap())?
+                .execute::<Canonical>(&mut ctx)?
+                .into_array();
+            let lists = FixedSizeListArray::try_new(expanded, 1, Validity::NonNullable, 6)?;
+            let expected = aggregate_lists(req, lists.into_array(), &mut ctx)?;
+            assert_eq!(actual.unmasked_field(idx + 1).dtype(), expected.dtype());
+            for row in 0..6 {
+                assert_eq!(
+                    actual
+                        .unmasked_field(idx + 1)
+                        .execute_scalar(row, &mut ctx)?,
+                    expected.execute_scalar(row, &mut ctx)?,
+                    "singleton mismatch agg={idx} row={row}"
+                );
+            }
+        }
+
+        // Verify reorderable masked floats + direct int->f64 widening on grouped `Slots`.
+        let rows = [0_u32, 1, 0, 1, 0, 1];
+        let counts = [3_u64, 3];
+        let reorderable = Slots {
+            rows: &rows,
+            counts: &counts,
+            active: &[0, 1],
+            reorderable_floats: true,
+        };
+        let keys = PrimitiveArray::from_iter([0_u32, 1]).into_array();
+        let grouped = reorderable
+            .aggregate(&batch, vec![keys], &reqs, &mut ctx)?
+            .execute::<StructArray>(&mut ctx)?;
+        for (idx, req) in reqs.iter().enumerate() {
+            let expanded = apply_bound_rebound(batch.clone(), req.input().unwrap())?
+                .execute::<Canonical>(&mut ctx)?
+                .into_array();
+            let groups = GroupLists::new(&reorderable).gather(expanded, &mut ctx)?;
+            let expected = aggregate_lists(req, groups, &mut ctx)?;
+            for g in 0..2 {
+                assert_eq!(
+                    grouped
+                        .unmasked_field(idx + 1)
+                        .execute_scalar(g, &mut ctx)?,
+                    expected.execute_scalar(g, &mut ctx)?,
+                    "reorderable grouped mismatch agg={idx} group={g}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decimal_grouped_and_singleton_match_aggregate_lists() -> VortexResult<()> {
+        use vortex_array::arrays::DecimalArray;
+        use vortex_array::dtype::DecimalDType;
+
+        let mut ctx = ExecutionCtx::new(VortexSession::empty());
+        let opts = NumericalAggregateOpts::default();
+
+        // Cover Decimal(I8, I16, I32, I64, I128), non-null & nullable, all-null group,
+        // DictArray<Decimal>, and precision/backing overflow!
+        let d8 = DecimalArray::from_option_iter(
+            [Some(12i8), None, Some(-5), Some(90), None, Some(10)],
+            DecimalDType::new(2, 1),
+        )
+        .into_array();
+        let d16 =
+            DecimalArray::from_iter([100i16, -250, 300, 400, -100, 50], DecimalDType::new(4, 2))
+                .into_array();
+        let d32 = DecimalArray::from_option_iter(
+            [Some(1_000i32), Some(2_000), None, Some(-500), None, Some(0)],
+            DecimalDType::new(8, 2),
+        )
+        .into_array();
+        let d64 = DecimalArray::from_option_iter(
+            [
+                Some(100_000_000i64),
+                None,
+                Some(-50_000_000),
+                Some(25_000_000),
+                None,
+                Some(75_000_000),
+            ],
+            DecimalDType::new(15, 2),
+        )
+        .into_array();
+        // TPC-H Q18 shape: non-null Decimal128(15, 2) stored as i128 (zero-copy singleton path!)
+        let d128_nn = DecimalArray::from_iter(
+            [1500i128, 2500, 3500, 4500, 5500, 6500],
+            DecimalDType::new(15, 2),
+        )
+        .into_array();
+        // Nullable Decimal128(38, 2) with values summing past i128::MAX into i256 partial!
+        let d128_wide = DecimalArray::from_option_iter(
+            [
+                Some(10i128.pow(37)),
+                None,
+                Some(10i128.pow(37)),
+                Some(-5i128 * 10i128.pow(36)),
+                None,
+                Some(10i128.pow(37)),
+            ],
+            DecimalDType::new(38, 2),
+        )
+        .into_array();
+        // Dict-encoded DecimalArray.
+        let dict_vals = DecimalArray::from_option_iter(
+            [Some(1234i64), None, Some(-5678)],
+            DecimalDType::new(10, 2),
+        )
+        .into_array();
+        let dict_codes = PrimitiveArray::from_iter([0u32, 1, 2, 0, 1, 2]).into_array();
+        let d_dict = DictArray::try_new(dict_codes, dict_vals)?.into_array();
+
+        let slots = Slots {
+            rows: &[0, 1, 0, 2, 1, 0],
+            counts: &[3, 2, 1],
+            active: &[2, 0, 1],
+            reorderable_floats: false,
+        };
+
+        for input in [d8, d16, d32, d64, d128_nn, d128_wide, d_dict] {
+            let expr = root().bind(input.dtype())?;
+            let reqs = [
+                AggRequest::expr(expr.clone(), SumV2.bind(opts)),
+                AggRequest::expr(expr.clone(), Mean::combined().bind(PairOptions(opts, opts))),
+                AggRequest::expr(expr.clone(), Min.bind(opts)),
+                AggRequest::expr(expr.clone(), Max.bind(opts)),
+                AggRequest::expr(expr, Count.bind(opts)),
+            ];
+            for req in &reqs {
+                assert!(
+                    FastAggKind::classify(req, &req.input_dtype()).is_some(),
+                    "expected FastAggKind fast path for Decimal agg {:?}",
+                    req.func()
+                );
+            }
+
+            let keys = PrimitiveArray::from_iter([2u32, 0, 1]).into_array();
+            let grouped = slots
+                .aggregate(&input, vec![keys], &reqs, &mut ctx)?
+                .execute::<StructArray>(&mut ctx)?;
+            let canonical_in = input.clone().execute::<Canonical>(&mut ctx)?.into_array();
+            let groups = GroupLists::new(&slots).gather(canonical_in.clone(), &mut ctx)?;
+            for (idx, req) in reqs.iter().enumerate() {
+                let expected = aggregate_lists(req, groups.clone(), &mut ctx)?;
+                let actual_col = grouped.unmasked_field(idx + 1);
+                assert_eq!(actual_col.dtype(), expected.dtype());
+                for g in 0..3 {
+                    assert_eq!(
+                        actual_col.execute_scalar(g, &mut ctx)?,
+                        expected.execute_scalar(g, &mut ctx)?,
+                        "grouped decimal mismatch dtype={} agg={idx} group={g}",
+                        input.dtype()
+                    );
+                }
+            }
+
+            let single_keys = PrimitiveArray::from_iter(0u32..6).into_array();
+            let singles = singleton_groups(&input, vec![single_keys], &reqs, &mut ctx)?
+                .execute::<StructArray>(&mut ctx)?;
+            let lists = FixedSizeListArray::try_new(canonical_in, 1, Validity::NonNullable, 6)?;
+            for (idx, req) in reqs.iter().enumerate() {
+                let expected = aggregate_lists(req, lists.clone().into_array(), &mut ctx)?;
+                let actual_col = singles.unmasked_field(idx + 1);
+                assert_eq!(actual_col.dtype(), expected.dtype());
+                for row in 0..6 {
+                    assert_eq!(
+                        actual_col.execute_scalar(row, &mut ctx)?,
+                        expected.execute_scalar(row, &mut ctx)?,
+                        "singleton decimal mismatch dtype={} agg={idx} row={row}",
+                        input.dtype()
+                    );
+                }
             }
         }
         Ok(())

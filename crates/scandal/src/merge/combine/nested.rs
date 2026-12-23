@@ -194,8 +194,9 @@ pub(super) fn assemble_generic_via_builder(
         match step {
             Step::Span { stream, start, len } => {
                 if let Some(arr) = &stream_arrays[stream] {
-                    for row in start..start + len {
-                        builder.append_scalar(&arr.execute_scalar(row, ctx)?)?;
+                    if len > 0 {
+                        arr.slice(start..start + len)?
+                            .append_to_builder(&mut *builder, ctx)?;
                     }
                 } else {
                     builder.append_nulls(len);

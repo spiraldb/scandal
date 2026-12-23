@@ -51,15 +51,20 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
-use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
+use vortex_array::expr::BoundExpression;
+use vortex_array::scalar_fn::builtin::literal::Literal;
+use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
-use crate::compile::ScanProgram;
-use crate::compile::program::ResidualConjuncts;
+use crate::compile::program::{PartialMergeStrategy, ResidualConjuncts};
+use crate::compile::{DictPushdownCompiler, DictPushdownEligibility, ScanProgram};
 use crate::morsel::ConjunctEwmaTable;
-use crate::plan::{ConjunctSatisfaction, Plan, ReadBuffers, RowSet};
+use crate::morsel::canonical_slots::DynamicConjunctSnapshot;
+use crate::plan::{
+    AggRequest, ConjunctSatisfaction, DynamicExprUpdates, Plan, ReadBuffers, RowSet,
+};
 use crate::sync::Waiter;
 
 use super::agg::AccumulatorSet;
@@ -298,6 +303,106 @@ impl ComputeSnapshot {
         self.conjunct_dyn_gens
             .as_deref()
             .and_then(|gens| gens.get(idx).copied().flatten())
+    }
+
+    /// Returns the cached per-`(c_idx, dyn_gen)` dynamic conjunct snapshot & pushdown rewrites,
+    /// or `None` when conjunct `c_idx` is static.
+    /// Returns `(cacheable_gen, snapshot)` for dynamic conjunct `c_idx`.
+    ///
+    /// Retries snapshotting if a concurrent dynamic update changes the version mid-snapshot;
+    /// if retries still observe a concurrent mutation, `cacheable_gen` is `None` so callers
+    /// never poison `CanonicalSlots::eval_map` under a newer generation.
+    pub(crate) fn dynamic_conjunct_snapshot(
+        &self,
+        c_idx: usize,
+    ) -> Option<(Option<u64>, Arc<DynamicConjunctSnapshot>)> {
+        let expected_gen = self.generation(c_idx)?;
+        let cache = &self.bindings.dictionaries.values;
+        if let Some(hit) = cache.get_dynamic_conjunct(c_idx, expected_gen) {
+            return Some((Some(expected_gen), hit));
+        }
+        let program = &self.bindings.program;
+        let conjunct = program.conjuncts.get(c_idx)?;
+        let updater = program.dyn_updates().get(c_idx).and_then(Option::as_ref);
+
+        let mut ver_before = updater.map(DynamicExprUpdates::version);
+        let mut eval = ScanProgram::snapshot_dynamic_expr(&conjunct.eval);
+        let mut ver_after = updater.map(DynamicExprUpdates::version);
+        for _ in 0..8 {
+            if ver_before == ver_after {
+                break;
+            }
+            ver_before = updater.map(DynamicExprUpdates::version);
+            eval = ScanProgram::snapshot_dynamic_expr(&conjunct.eval);
+            ver_after = updater.map(DynamicExprUpdates::version);
+        }
+        let stable = ver_before == ver_after;
+        let effective_gen = ver_after.unwrap_or(expected_gen);
+        if stable && let Some(hit) = cache.get_dynamic_conjunct(c_idx, effective_gen) {
+            return Some((Some(effective_gen), hit));
+        }
+
+        let const_bool = eval.as_opt::<Literal>().and_then(|s| s.as_bool_opt());
+        let is_const_false = const_bool.is_some_and(|b| b.value() != Some(true));
+        let is_const_true = const_bool.is_some_and(|b| b.value() == Some(true));
+        let rewritten = DictPushdownCompiler::rewrite_single_column(&eval);
+        let dict_pushdown_nullable = matches!(
+            DictPushdownCompiler::check_with_nullability(&eval, true),
+            DictPushdownEligibility::Eligible(_)
+        );
+        let dict_pushdown_non_nullable = if dict_pushdown_nullable {
+            true
+        } else {
+            matches!(
+                DictPushdownCompiler::check_with_nullability(&eval, false),
+                DictPushdownEligibility::Eligible(_)
+            )
+        };
+        let single_col_expr = rewritten.map(|(_, e)| e);
+        let needs_canonical_utf8 =
+            filter::expr_needs_canonical_utf8_or_binary(single_col_expr.as_ref().unwrap_or(&eval));
+
+        let snap = Arc::new(DynamicConjunctSnapshot {
+            is_const_false,
+            is_const_true,
+            single_col_expr,
+            dict_pushdown_nullable,
+            dict_pushdown_non_nullable,
+            needs_canonical_utf8,
+        });
+        if stable {
+            cache.insert_dynamic_conjunct(c_idx, effective_gen, Arc::clone(&snap));
+            Some((Some(effective_gen), snap))
+        } else {
+            Some((None, snap))
+        }
+    }
+
+    /// Evaluates streaming partial `GROUP BY` / `DISTINCT` using the scan-shared sticky
+    /// cardinality policy, `Shared`-keyed dictionary hash/distinct cache, and float
+    /// reorderability policy from [`ScanProgram`].
+    pub(crate) fn eval_group_by_chunk(
+        &self,
+        batch: &ArrayRef,
+        keys: &[BoundExpression],
+        aggs: &[AggRequest],
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let program = &self.bindings.program;
+        let reorderable_floats = aggs.iter().enumerate().all(|(slot, req)| {
+            !req.is_floating_sum()
+                || program.partial_merge_strategy(slot) == PartialMergeStrategy::Reorderable
+        });
+        let slots = &self.bindings.dictionaries.values;
+        crate::scan::group_by::eval_group_by_chunk_with_scan_state(
+            batch,
+            keys,
+            aggs,
+            slots.group_by_policy(),
+            Some(slots),
+            reorderable_floats,
+            exec_ctx,
+        )
     }
 
     fn resolve(&self, execution: &mut MorselExecution, idx: usize, live: &RowSet) {

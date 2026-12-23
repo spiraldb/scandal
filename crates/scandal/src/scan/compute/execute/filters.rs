@@ -16,7 +16,6 @@ use crate::scan::planner::evaluation::{
 };
 use std::sync::Arc;
 use vortex_array::ExecutionCtx;
-use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_mask::Mask;
 impl MorselComputeContext {
@@ -32,29 +31,16 @@ impl MorselComputeContext {
             mut execution,
             buffers,
         } = self;
-        let program = Arc::clone(&snapshot.bindings.program);
         let c_idx = cursor.current();
-        let conjunct = &program.conjuncts[c_idx];
         if !binding.is_partial()
-            && snapshot
-                .conjunct_dyn_gens
-                .as_ref()
-                .and_then(|g| g.get(c_idx))
-                .and_then(Option::as_ref)
-                .is_some()
+            && let Some((_, dyn_snap)) = snapshot.dynamic_conjunct_snapshot(c_idx)
+            && dyn_snap.is_const_false
         {
-            let live_eval = ScanProgram::snapshot_dynamic_expr(&conjunct.eval);
-            if live_eval
-                .as_opt::<Literal>()
-                .and_then(|s| s.as_bool_opt())
-                .is_some_and(|b| b.value() != Some(true))
-            {
-                return Ok(ComputeOutcome::Pruned {
-                    delivery_row_range: execution.morsel.delivery_row_range(),
-                    kv_empty_filter: None,
-                    result_cache: None,
-                });
-            }
+            return Ok(ComputeOutcome::Pruned {
+                delivery_row_range: execution.morsel.delivery_row_range(),
+                kv_empty_filter: None,
+                result_cache: None,
+            });
         }
         let mut rows = std::mem::take(&mut execution.morsel.live_rows);
         let survived = binding.evaluate(

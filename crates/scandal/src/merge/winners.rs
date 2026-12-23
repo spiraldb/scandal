@@ -11,7 +11,7 @@ use super::combine::{MergeBatchAssembler, MergeRecipe};
 use super::compute::KeyStats;
 use super::key::{ExtractedKeys, MergeKey, NullableKey};
 use super::page::PagePrefix;
-use super::plan_io::MergePlanIo;
+use super::plan_io::{MergeListCache, MergePlanIo};
 use super::projection::MergeProjection;
 use super::slice_merger::SliceMergeOutcome;
 use super::state::PayloadCombineMode;
@@ -140,33 +140,71 @@ impl MergeSelection {
         })
     }
 
-    pub fn reads(&self, projection: &MergeProjection) -> VortexResult<Vec<IoRequest>> {
+    pub fn reads(
+        &self,
+        projection: &MergeProjection,
+        lists: &mut MergeListCache,
+    ) -> VortexResult<Vec<IoRequest>> {
         let mut requests = Vec::new();
         if !projection.payload_mask.is_empty() {
-            for source in self.sources.iter().flatten() {
-                MergePlanIo::collect_plan_reads(
-                    &source.plan,
-                    &source.rows,
-                    &projection.payload_mask,
-                    false,
-                    &mut requests,
-                )?;
+            for (source_idx, source) in self.sources.iter().enumerate() {
+                if let Some(source) = source {
+                    MergePlanIo::collect_plan_reads_with_lists(
+                        &source.plan,
+                        &source.rows,
+                        &projection.payload_mask,
+                        false,
+                        source_idx,
+                        lists,
+                        &mut requests,
+                    )?;
+                }
             }
         }
         Ok(requests)
+    }
+
+    pub fn resolve_lists(
+        &self,
+        projection: &MergeProjection,
+        lists: &mut MergeListCache,
+        buffers: &ReadBuffers,
+        slots: &CanonicalSlots,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<()> {
+        if projection.payload_mask.is_empty() {
+            return Ok(());
+        }
+        for (source_idx, source) in self.sources.iter().enumerate() {
+            if let Some(source) = source {
+                MergePlanIo::resolve_plan_lists(
+                    &source.plan,
+                    &source.rows,
+                    &projection.payload_mask,
+                    source_idx,
+                    lists,
+                    buffers,
+                    slots,
+                    &mut ColumnCache::new(),
+                    ctx,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     pub fn assemble(
         self,
         projection: &MergeProjection,
         mode: PayloadCombineMode,
+        lists: &MergeListCache,
         buffers: &ReadBuffers,
         slots: &CanonicalSlots,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let mut columns = Vec::with_capacity(self.sources.len());
         let mut validity = Vec::with_capacity(self.sources.len());
-        for source in self.sources {
+        for (source_idx, source) in self.sources.into_iter().enumerate() {
             let mut output = vec![Vec::new(); projection.dtypes.len()];
             if let Some(mut source) = source {
                 for &(slot, position) in &projection.projected_keys {
@@ -179,9 +217,12 @@ impl MergeSelection {
                         &source.rows,
                         &projection.payload,
                         &projection.payload_mask,
+                        source_idx,
+                        lists,
                         buffers,
                         slots,
                         &mut ColumnCache::new(),
+                        ctx,
                         &mut payload,
                     )?;
                     for (slot, chunks) in payload.into_iter().enumerate() {

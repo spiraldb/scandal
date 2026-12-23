@@ -94,7 +94,7 @@ fn typed_partials_across_key_encodings() -> VortexResult<()> {
         .into_array();
     let dictionary = VarBinViewArray::from_iter_str(["a", "unused", "b"]).into_array();
     let dict = DictArray::try_new(codes.clone(), dictionary)?.into_array();
-    check_groups(dict, values.clone(), &[&[1, 4], &[0, 2], &[3]])?;
+    check_groups(dict, values.clone(), &[&[0, 2], &[1, 4], &[3]])?;
     check_groups(codes, values.clone(), &[&[0, 2], &[1, 4], &[3]])?;
     check_groups(
         ConstantArray::new(Scalar::from(1u32), 5).into_array(),
@@ -466,44 +466,106 @@ fn non_dict_string_binary_and_multikey_hash_grouping_reduce_and_match_oracle() -
 }
 
 #[test]
-fn hashed_group_by_bails_out_above_75_pct_distinct_and_reduces_at_or_below() -> VortexResult<()> {
-    let mut ctx = ExecutionCtx::new(VortexSession::empty());
-    let n = 2048usize;
+fn adaptive_cardinality_policy_reduces_medium_card_and_bypasses_high_card_stickily()
+-> VortexResult<()> {
+    use crate::kernel::cardinality::{GroupByCardinalityConfig, GroupByCardinalityPolicy};
 
-    // 769 distinct keys in the first 1024 rows (>75%) -> must bail out to 2048-row passthrough
-    // on both single-key Utf8 and wide multi-key (both DISTINCT and GROUP BY COUNT).
-    let hi_strs: Vec<String> = (0..n).map(|i| format!("k{:05}", i % 769)).collect();
-    let hi_str_arr =
-        VarBinViewArray::from_iter_str(hi_strs.iter().map(String::as_str)).into_array();
-    let hi_str_key = root().bind(hi_str_arr.dtype())?;
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    // Medium cardinality (2048 rows, 769 distinct = 37.5%): previously bailed out at 1024 rows!
+    // Must reduce cleanly to 769 groups on single-key Utf8, integer, and wide multi-key.
+    let med_n = 2048usize;
+    let med_strs: Vec<String> = (0..med_n).map(|i| format!("k{:05}", i % 769)).collect();
+    let med_str_arr =
+        VarBinViewArray::from_iter_str(med_strs.iter().map(String::as_str)).into_array();
+    let med_str_key = root().bind(med_str_arr.dtype())?;
     for aggs in [vec![], vec![AggRequest::row_count()]] {
-        assert!(
-            hashed::try_hash_groups(
-                &hi_str_arr,
-                std::slice::from_ref(&hi_str_arr),
-                &aggs,
-                &mut ctx
-            )?
-            .is_none()
-        );
-        let out = eval_group_by_chunk(
-            &hi_str_arr,
-            std::slice::from_ref(&hi_str_key),
+        let mut policy = GroupByCardinalityPolicy::new();
+        let out = eval_group_by_chunk_with_policy(
+            &med_str_arr,
+            std::slice::from_ref(&med_str_key),
             &aggs,
+            &mut policy,
             &mut ctx,
         )?
         .execute::<StructArray>(&mut ctx)?;
-        assert_eq!(out.len(), n);
+        assert_eq!(out.len(), 769);
+        assert!(!policy.is_bypassed());
     }
 
-    let hi_k0 =
-        PrimitiveArray::from_iter((0..n).map(|i| (i % 769) as i64 * 1_000_000_000)).into_array();
-    let hi_k1 = PrimitiveArray::from_iter((0..n).map(|i| ((i % 769) as i64) ^ 0x55AA_55AA_i64))
-        .into_array();
+    // High cardinality (>75% distinct across >= min_decision_rows): first morsel measures full
+    // ratio and flips sticky bypass; second morsel skips grouping immediately across single-key
+    // bytes, single-key integer, and multi-key paths.
+    let cfg = GroupByCardinalityConfig {
+        min_decision_rows: 1024,
+        max_group_ratio_ppm: 750_000,
+    };
+    let hi_n = 1200usize;
+    let hi_strs: Vec<String> = (0..hi_n).map(|i| format!("u{:06}", i)).collect();
+    let hi_str_arr =
+        VarBinViewArray::from_iter_str(hi_strs.iter().map(String::as_str)).into_array();
+    let hi_str_key = root().bind(hi_str_arr.dtype())?;
+    {
+        let mut policy = GroupByCardinalityPolicy::with_config(cfg);
+        let aggs = vec![AggRequest::row_count()];
+        let out1 = eval_group_by_chunk_with_policy(
+            &hi_str_arr,
+            std::slice::from_ref(&hi_str_key),
+            &aggs,
+            &mut policy,
+            &mut ctx,
+        )?
+        .execute::<StructArray>(&mut ctx)?;
+        assert_eq!(out1.len(), hi_n);
+        assert!(policy.is_bypassed());
+
+        // Sticky bypass: even a low-cardinality second morsel passes straight through to singletons.
+        let out2 = eval_group_by_chunk_with_policy(
+            &med_str_arr,
+            std::slice::from_ref(&med_str_key),
+            &aggs,
+            &mut policy,
+            &mut ctx,
+        )?
+        .execute::<StructArray>(&mut ctx)?;
+        assert_eq!(out2.len(), med_n);
+    }
+
+    // Unified across integer/multikey path (`multikey.rs`):
+    let hi_ints = PrimitiveArray::from_iter(0..hi_n as i64).into_array();
+    let hi_int_key = root().bind(hi_ints.dtype())?;
+    let med_ints = PrimitiveArray::from_iter((0..med_n).map(|i| (i % 16) as i64)).into_array();
+    {
+        let mut policy = GroupByCardinalityPolicy::with_config(cfg);
+        let aggs = vec![AggRequest::row_count()];
+        let out1 = eval_group_by_chunk_with_policy(
+            &hi_ints,
+            std::slice::from_ref(&hi_int_key),
+            &aggs,
+            &mut policy,
+            &mut ctx,
+        )?
+        .execute::<StructArray>(&mut ctx)?;
+        assert_eq!(out1.len(), hi_n);
+        assert!(policy.is_bypassed());
+
+        let out2 = eval_group_by_chunk_with_policy(
+            &med_ints,
+            std::slice::from_ref(&hi_int_key),
+            &aggs,
+            &mut policy,
+            &mut ctx,
+        )?
+        .execute::<StructArray>(&mut ctx)?;
+        assert_eq!(out2.len(), med_n);
+    }
+
+    let hi_k0 = PrimitiveArray::from_iter((0..hi_n).map(|i| i as i64 * 1_000_000_000)).into_array();
+    let hi_k1 =
+        PrimitiveArray::from_iter((0..hi_n).map(|i| (i as i64) ^ 0x55AA_55AA_i64)).into_array();
     let hi_batch = StructArray::try_new(
         FieldNames::from(["k0", "k1"]),
-        vec![hi_k0.clone(), hi_k1.clone()],
-        n,
+        vec![hi_k0, hi_k1],
+        hi_n,
         Validity::NonNullable,
     )?
     .into_array();
@@ -511,51 +573,114 @@ fn hashed_group_by_bails_out_above_75_pct_distinct_and_reduces_at_or_below() -> 
         get_item("k0", root()).bind(hi_batch.dtype())?,
         get_item("k1", root()).bind(hi_batch.dtype())?,
     ];
-    for aggs in [vec![], vec![AggRequest::row_count()]] {
-        assert!(
-            hashed::try_hash_groups(&hi_batch, &[hi_k0.clone(), hi_k1.clone()], &aggs, &mut ctx)?
-                .is_none()
-        );
-        let out = eval_group_by_chunk(&hi_batch, &hi_exprs, &aggs, &mut ctx)?
-            .execute::<StructArray>(&mut ctx)?;
-        assert_eq!(out.len(), n);
-    }
-
-    // Exactly 768 distinct keys in the first 1024 rows (<=75%) -> must reduce 2048 -> 768!
-    let lo_strs: Vec<String> = (0..n).map(|i| format!("k{:05}", i % 768)).collect();
-    let lo_str_arr =
-        VarBinViewArray::from_iter_str(lo_strs.iter().map(String::as_str)).into_array();
-    let lo_str_key = root().bind(lo_str_arr.dtype())?;
-    for aggs in [vec![], vec![AggRequest::row_count()]] {
-        let out = eval_group_by_chunk(
-            &lo_str_arr,
-            std::slice::from_ref(&lo_str_key),
-            &aggs,
-            &mut ctx,
-        )?
-        .execute::<StructArray>(&mut ctx)?;
-        assert_eq!(out.len(), 768);
-    }
-
-    let lo_k0 =
-        PrimitiveArray::from_iter((0..n).map(|i| (i % 768) as i64 * 1_000_000_000)).into_array();
-    let lo_k1 = PrimitiveArray::from_iter((0..n).map(|i| ((i % 768) as i64) ^ 0x55AA_55AA_i64))
+    let med_k0 =
+        PrimitiveArray::from_iter((0..med_n).map(|i| (i % 8) as i64 * 1_000_000_000)).into_array();
+    let med_k1 = PrimitiveArray::from_iter((0..med_n).map(|i| ((i % 8) as i64) ^ 0x55AA_55AA_i64))
         .into_array();
-    let lo_batch = StructArray::try_new(
+    let med_batch = StructArray::try_new(
         FieldNames::from(["k0", "k1"]),
-        vec![lo_k0, lo_k1],
-        n,
+        vec![med_k0, med_k1],
+        med_n,
         Validity::NonNullable,
     )?
     .into_array();
-    let lo_exprs = [
-        get_item("k0", root()).bind(lo_batch.dtype())?,
-        get_item("k1", root()).bind(lo_batch.dtype())?,
-    ];
-    for aggs in [vec![], vec![AggRequest::row_count()]] {
-        let out = eval_group_by_chunk(&lo_batch, &lo_exprs, &aggs, &mut ctx)?
-            .execute::<StructArray>(&mut ctx)?;
-        assert_eq!(out.len(), 768);
+    {
+        let mut policy = GroupByCardinalityPolicy::with_config(cfg);
+        let aggs = vec![AggRequest::row_count()];
+        let out1 =
+            eval_group_by_chunk_with_policy(&hi_batch, &hi_exprs, &aggs, &mut policy, &mut ctx)?
+                .execute::<StructArray>(&mut ctx)?;
+        assert_eq!(out1.len(), hi_n);
+        assert!(policy.is_bypassed());
+
+        let out2 =
+            eval_group_by_chunk_with_policy(&med_batch, &hi_exprs, &aggs, &mut policy, &mut ctx)?
+                .execute::<StructArray>(&mut ctx)?;
+        assert_eq!(out2.len(), med_n);
     }
+
+    Ok(())
+}
+
+#[test]
+fn sparse_big_dictionary_group_by_and_shared_hash_cache_match_oracle() -> VortexResult<()> {
+    use crate::kernel::cardinality::AtomicGroupByCardinalityPolicy;
+    use crate::morsel::{CanonicalSlots, Shared};
+    use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
+    use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
+
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    // Big dictionary (`dict_len = 4096`) with sparse morsel (`n = 32`, `dict_len > n`)
+    // and nulls in codes: exercises sparse O(n) code->slot compaction and lazy hashing.
+    let dict_vals_raw =
+        VarBinViewArray::from_iter_str((0..4096).map(|i| format!("url_{i:05}"))).into_array();
+    let dict_vals = Shared::wrap(dict_vals_raw);
+    let codes = PrimitiveArray::from_option_iter((0..32).map(|i| {
+        if i % 7 == 0 {
+            None
+        } else {
+            Some(((i % 5) * 700 + 13) as u32)
+        }
+    }))
+    .into_array();
+    let dict_key = DictArray::try_new(codes, dict_vals.clone())?.into_array();
+    let k2 = PrimitiveArray::from_iter((0..32).map(|i| (i % 2) as i64)).into_array();
+    let measure = PrimitiveArray::from_iter((0..32).map(|i| i as i64 + 1)).into_array();
+
+    let batch = StructArray::try_new(
+        FieldNames::from(["k0", "k1", "v"]),
+        vec![dict_key, k2, measure],
+        32,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let k0_e = get_item("k0", root()).bind(batch.dtype())?;
+    let k1_e = get_item("k1", root()).bind(batch.dtype())?;
+    let v_e = get_item("v", root()).bind(batch.dtype())?;
+    let aggs = vec![
+        AggRequest::row_count(),
+        AggRequest::expr(v_e, SumV2.bind(NumericalAggregateOpts::default())),
+    ];
+
+    let policy = AtomicGroupByCardinalityPolicy::new();
+    let slots = CanonicalSlots::new();
+
+    // 1. Single-key sparse big-dict GROUP BY (6 groups: 5 codes + 1 null) & DISTINCT.
+    let single = eval_group_by_chunk_with_scan_state(
+        &batch,
+        std::slice::from_ref(&k0_e),
+        &aggs,
+        &policy,
+        Some(&slots),
+        true,
+        &mut ctx,
+    )?
+    .execute::<StructArray>(&mut ctx)?;
+    assert_eq!(single.len(), 6);
+
+    let single_distinct = eval_group_by_chunk_with_scan_state(
+        &batch,
+        std::slice::from_ref(&k0_e),
+        &[],
+        &policy,
+        Some(&slots),
+        true,
+        &mut ctx,
+    )?
+    .execute::<StructArray>(&mut ctx)?;
+    assert_eq!(single_distinct.len(), 6);
+
+    // 2. Multi-key with big-dict (`dict_len > n`) exercises lazy hashing in `hashed/key.rs`.
+    let multi = eval_group_by_chunk_with_scan_state(
+        &batch,
+        &[k0_e, k1_e],
+        &aggs,
+        &policy,
+        Some(&slots),
+        true,
+        &mut ctx,
+    )?
+    .execute::<StructArray>(&mut ctx)?;
+    assert!(multi.len() <= 12);
     Ok(())
 }
