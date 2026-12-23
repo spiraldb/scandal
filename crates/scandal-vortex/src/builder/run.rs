@@ -52,6 +52,12 @@ impl VortexRun {
         self.object_id
     }
 
+    #[cfg(feature = "merge")]
+    pub(crate) fn preloaded_segment(&self, seg_id: u32) -> Option<BufferHandle> {
+        self.shared_state
+            .get_preloaded_for_object(self.object_id, seg_id)
+    }
+
     /// Returns the whole-file plan after checking the object ID namespace.
     pub fn plan_on(&self, scheduler: &Arc<IoScheduler>) -> VortexResult<Arc<Plan>> {
         if !Arc::ptr_eq(scheduler, &self.scheduler) {
@@ -113,9 +119,17 @@ impl VortexRun {
         );
         for spec in groups {
             let decode = decode.clone();
-            read_plan.push(spec.target, move |handle, order| {
-                decode(&spec, handle, order)
-            });
+            if let Some(pre) = self
+                .shared_state
+                .get_preloaded_for_object(self.object_id, spec.segment_id)
+            {
+                read_plan
+                    .push_resident_buffer(pre, move |handle, order| decode(&spec, handle, order));
+            } else {
+                read_plan.push(spec.target, move |handle, order| {
+                    decode(&spec, handle, order)
+                });
+            }
         }
         Ok(Some(read_plan))
     }

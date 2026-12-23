@@ -1,7 +1,7 @@
 //! DuckDB `VALIDITY` and `COMPRESSION_ROARING` (`13`) 2048-bit container decoders.
 
 use vortex_array::validity::Validity;
-use vortex_buffer::{BitBuffer, BitBufferMut};
+use vortex_buffer::{BitBuffer, BitBufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use scandal::kernel::RowSet;
@@ -122,10 +122,7 @@ impl ValidityDecoder {
         if validity_segs.is_empty() {
             let any_null = data_segs.iter().any(|s| {
                 let seg_end = s.row_start.saturating_add(s.tuple_count);
-                !rows
-                    .intersect(&RowSet::from_range(s.row_start..seg_end))
-                    .is_empty()
-                    && s.stats.has_null
+                s.stats.has_null && rows.overlaps_range(s.row_start..seg_end)
             });
             return if any_null {
                 vortex_bail!(
@@ -142,10 +139,7 @@ impl ValidityDecoder {
         let mut any_valid = false;
         for seg in validity_segs {
             let seg_end = seg.row_start.saturating_add(seg.tuple_count);
-            if rows
-                .intersect(&RowSet::from_range(seg.row_start..seg_end))
-                .is_empty()
-            {
+            if !rows.overlaps_range(seg.row_start..seg_end) {
                 continue;
             }
             if seg.compression == DuckDbCompression::Empty {
@@ -167,10 +161,11 @@ impl ValidityDecoder {
         let mut out_bits = BitBufferMut::with_capacity(total_selected);
         for seg in validity_segs {
             let seg_end = seg.row_start.saturating_add(seg.tuple_count);
-            let overlap = rows.intersect(&RowSet::from_range(seg.row_start..seg_end));
-            if overlap.is_empty() {
+            let span = seg.row_start..seg_end;
+            if !rows.overlaps_range(span.clone()) {
                 continue;
             }
+            let overlap = rows.intersect(&RowSet::from_range(span));
             let local_rows = shift_row_set_left(&overlap, seg.row_start);
             Self::append_segment_bits(seg, blocks, &local_rows, &mut out_bits)?;
         }
@@ -208,28 +203,36 @@ impl ValidityDecoder {
                 Ok(())
             }
             DuckDbCompression::Uncompressed => {
-                let seg_bytes = blocks.segment_slice(seg)?;
+                let seg_buf = blocks.segment_buffer(seg)?;
                 let needed_bytes = seg_count.div_ceil(8);
                 vortex_ensure!(
-                    seg_bytes.len() >= needed_bytes,
+                    seg_buf.len() >= needed_bytes,
                     "Truncated Uncompressed VALIDITY segment: need {needed_bytes}, have {}",
-                    seg_bytes.len()
+                    seg_buf.len()
                 );
+                let seg_bits = BitBuffer::new(seg_buf, seg_count);
                 for r in local_rows.to_runs_vec() {
                     #[expect(clippy::cast_possible_truncation)]
                     let s = r.start as usize;
                     #[expect(clippy::cast_possible_truncation)]
                     let e = r.end as usize;
-                    for idx in s..e {
-                        let byte = seg_bytes[idx / 8];
-                        out.append(((byte >> (idx % 8)) & 1) != 0);
-                    }
+                    vortex_ensure!(
+                        e <= seg_count,
+                        "Uncompressed VALIDITY run [{s}..{e}) exceeds tuple_count {seg_count}"
+                    );
+                    out.append_buffer(&seg_bits.slice(s..e));
                 }
                 Ok(())
             }
             DuckDbCompression::Roaring => {
-                let seg_bytes = blocks.segment_slice(seg)?;
-                Self::decode_roaring_segment(seg_bytes, seg_count, local_rows, out)
+                let seg_buf = blocks.segment_buffer(seg)?;
+                Self::decode_roaring_segment(
+                    seg_buf.as_slice(),
+                    Some(&seg_buf),
+                    seg_count,
+                    local_rows,
+                    out,
+                )
             }
             other => vortex_bail!("Unsupported VALIDITY/Roaring compression {other:?}"),
         }
@@ -244,12 +247,13 @@ impl ValidityDecoder {
         let cap = usize::try_from(local_rows.len())
             .map_err(|_| vortex_err!("Roaring bit count overflow"))?;
         let mut out = BitBufferMut::with_capacity(cap);
-        Self::decode_roaring_segment(seg_bytes, seg_count, local_rows, &mut out)?;
+        Self::decode_roaring_segment(seg_bytes, None, seg_count, local_rows, &mut out)?;
         Ok(out.freeze())
     }
 
     fn decode_roaring_segment(
         seg_bytes: &[u8],
+        seg_buf: Option<&ByteBuffer>,
         seg_count: usize,
         local_rows: &RowSet,
         out: &mut BitBufferMut,
@@ -339,20 +343,36 @@ impl ValidityDecoder {
         for c_idx in 0..container_count {
             let c_row_start = c_idx * ROARING_CONTAINER_SIZE;
             let c_size = (seg_count - c_row_start).min(ROARING_CONTAINER_SIZE);
-            let sub = local_rows.intersect(&RowSet::from_range(
-                (c_row_start as u64)..((c_row_start + c_size) as u64),
-            ));
-            if sub.is_empty() {
+            let span = (c_row_start as u64)..((c_row_start + c_size) as u64);
+            if !local_rows.overlaps_range(span.clone()) {
                 continue;
             }
+            let sub = local_rows.intersect(&RowSet::from_range(span));
             let c_pos = data_positions[c_idx];
+            vortex_ensure!(
+                c_pos <= metadata_offset,
+                "Roaring container {c_idx} offset {c_pos} exceeds metadata_offset {metadata_offset}"
+            );
             let meta = containers[c_idx];
-            decode_single_roaring_container(
-                &data_slice[c_pos..metadata_offset],
-                meta,
-                c_size,
-                &mut c_bits[..c_size],
-            )?;
+            let src = &data_slice[c_pos..metadata_offset];
+            if matches!(meta, RoaringContainerMeta::Bitset) {
+                let need = c_size.div_ceil(8);
+                vortex_ensure!(src.len() >= need, "Truncated Roaring Bitset container");
+                let c_bytes = match seg_buf {
+                    Some(buf) => buf.slice((8 + c_pos)..(8 + c_pos + need)),
+                    None => ByteBuffer::copy_from(&src[..need]),
+                };
+                let c_bitset = BitBuffer::new(c_bytes, c_size);
+                for r in sub.to_runs_vec() {
+                    #[expect(clippy::cast_possible_truncation)]
+                    let s = (r.start as usize) - c_row_start;
+                    #[expect(clippy::cast_possible_truncation)]
+                    let e = (r.end as usize) - c_row_start;
+                    out.append_buffer(&c_bitset.slice(s..e));
+                }
+                continue;
+            }
+            decode_single_roaring_container(src, meta, c_size, &mut c_bits[..c_size])?;
             for r in sub.to_runs_vec() {
                 #[expect(clippy::cast_possible_truncation)]
                 let s = (r.start as usize) - c_row_start;
@@ -482,4 +502,112 @@ pub(crate) fn shift_row_set_left(rows: &RowSet, offset: u64) -> RowSet {
         .map(|r| (r.start - offset)..(r.end - offset))
         .collect();
     RowSet::from_ranges(shifted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deser::DataBlockPointer;
+    use crate::types::DuckDbStats;
+
+    #[test]
+    fn bulk_bitset_copy_matches_oracle_uncompressed_and_roaring() -> VortexResult<()> {
+        let total_rows = 2100usize;
+        let bit_at = |i: usize| ((i.wrapping_mul(37) ^ (i >> 3)) & 3) != 0;
+        let mut raw_bits = vec![0u8; total_rows.div_ceil(8)];
+        for i in 0..total_rows {
+            if bit_at(i) {
+                raw_bits[i / 8] |= 1u8 << (i % 8);
+            }
+        }
+
+        // Prefix with odd byte offset (3) to exercise unaligned segment starts.
+        let mut uncomp_payload = vec![0xAAu8; 3];
+        uncomp_payload.extend_from_slice(&raw_bits);
+        let mut blocks = BlockPayloadMap::default();
+        blocks.insert(1, ByteBuffer::from(uncomp_payload));
+        let uncomp_seg = DuckDbSegmentDesc {
+            row_start: 0,
+            tuple_count: total_rows as u64,
+            block: DataBlockPointer {
+                block_id: 1,
+                offset: 3,
+            },
+            compression: DuckDbCompression::Uncompressed,
+            stats: DuckDbStats {
+                has_null: true,
+                has_no_null: true,
+                distinct_count: 2,
+                min_val: None,
+                max_val: None,
+                min_is_exact: false,
+                max_is_exact: false,
+                max_string_length: None,
+            },
+            overflow_blocks: vec![],
+            byte_size: Some(u32::try_from(raw_bits.len()).map_err(|e| vortex_err!("{e}"))?),
+        };
+
+        // Construct a 2-container Roaring segment where both containers are Bitset (sentinel 249).
+        // Container 0: 256 bytes (2048 bits), Container 1: 256 bytes (aligned to 8).
+        let mut roaring_data = Vec::with_capacity(512);
+        roaring_data.extend_from_slice(&raw_bits[..UNCOMPRESSED_BYTES]);
+        let mut c1_bytes = [0u8; UNCOMPRESSED_BYTES];
+        c1_bytes[..raw_bits.len() - UNCOMPRESSED_BYTES]
+            .copy_from_slice(&raw_bits[UNCOMPRESSED_BYTES..]);
+        roaring_data.extend_from_slice(&c1_bytes);
+        let metadata_offset = roaring_data.len() as u64;
+
+        // Metadata: 2 containers, both type=0 (Array/Bitset, not run) packed in 2 bits (32-group = 8 bytes),
+        // followed by 2 cardinalities = [BITSET_SENTINEL, BITSET_SENTINEL].
+        let mut roaring_seg_bytes = Vec::new();
+        roaring_seg_bytes.extend_from_slice(&metadata_offset.to_le_bytes());
+        roaring_seg_bytes.extend_from_slice(&roaring_data);
+        roaring_seg_bytes.extend_from_slice(&[0u8; 8]); // 32 * 2 bits = 8 bytes of container types (all 0)
+        roaring_seg_bytes.push(BITSET_SENTINEL);
+        roaring_seg_bytes.push(BITSET_SENTINEL);
+
+        let mut roaring_payload = vec![0x55u8; 5];
+        roaring_payload.extend_from_slice(&roaring_seg_bytes);
+        blocks.insert(2, ByteBuffer::from(roaring_payload));
+        let roaring_seg = DuckDbSegmentDesc {
+            row_start: 0,
+            tuple_count: total_rows as u64,
+            block: DataBlockPointer {
+                block_id: 2,
+                offset: 5,
+            },
+            compression: DuckDbCompression::Roaring,
+            stats: uncomp_seg.stats.clone(),
+            overflow_blocks: vec![],
+            byte_size: Some(
+                u32::try_from(roaring_seg_bytes.len()).map_err(|e| vortex_err!("{e}"))?,
+            ),
+        };
+
+        // Mix of unaligned, partial-byte, cross-word, and cross-container runs.
+        let rows = RowSet::from_ranges([0..1, 1..7, 7..16, 63..131, 2040..2055, 2090..2100]);
+        let expected: Vec<bool> = rows
+            .to_runs_vec()
+            .into_iter()
+            .flatten()
+            .map(|r| bit_at(usize::try_from(r).unwrap_or(0)))
+            .collect();
+
+        let mut uncomp_out = BitBufferMut::with_capacity(expected.len());
+        ValidityDecoder::append_segment_bits(&uncomp_seg, &blocks, &rows, &mut uncomp_out)?;
+        let uncomp_actual: Vec<bool> = uncomp_out.freeze().iter().collect();
+        assert_eq!(uncomp_actual, expected);
+
+        let mut roaring_out = BitBufferMut::with_capacity(expected.len());
+        ValidityDecoder::append_segment_bits(&roaring_seg, &blocks, &rows, &mut roaring_out)?;
+        let roaring_actual: Vec<bool> = roaring_out.freeze().iter().collect();
+        assert_eq!(roaring_actual, expected);
+
+        let roaring_slice_out =
+            ValidityDecoder::decode_roaring_to_bit_buffer(&roaring_seg_bytes, total_rows, &rows)?;
+        let roaring_slice_actual: Vec<bool> = roaring_slice_out.iter().collect();
+        assert_eq!(roaring_slice_actual, expected);
+        Ok(())
+    }
 }

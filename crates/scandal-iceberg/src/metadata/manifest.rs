@@ -67,32 +67,31 @@ fn reader<'a>(bytes: &'a [u8], path: &str) -> VortexResult<Reader<'a, &'a [u8]>>
     Reader::new(bytes).map_err(|e| vortex_err!("invalid Avro header in {path}: {e}"))
 }
 
-fn records<T: DeserializeOwned>(
-    reader: Reader<'_, &[u8]>,
-    path: &str,
-    extract: impl Fn(&mut T, Value),
-) -> VortexResult<Vec<T>> {
+fn records<T: DeserializeOwned>(reader: Reader<'_, &[u8]>, path: &str) -> VortexResult<Vec<T>> {
     reader
         .map(|record| {
             record
-                .and_then(|v| {
-                    let mut result = from_value(&v)?;
-                    extract(&mut result, v);
-                    Ok(result)
-                })
+                .and_then(|v| from_value(&v))
                 .map_err(|e| vortex_err!("invalid Avro record in {path}: {e}"))
         })
         .collect()
 }
 
+fn is_deleted_entry(value: &Value) -> bool {
+    let Value::Record(fields) = value else {
+        return false;
+    };
+    fields
+        .iter()
+        .find(|(key, _)| key == "status")
+        .is_some_and(|(_, value)| matches!(value, Value::Int(2)))
+}
+
 impl SelectedSnapshot {
     /// Register the full set of prerequisites before scheduling individual manifest reads.
     pub fn manifests(&mut self, bytes: &[u8]) -> VortexResult<Vec<Manifest>> {
-        let manifests: Vec<Manifest> = records(
-            reader(bytes, &self.manifest_list)?,
-            &self.manifest_list,
-            |_, _| {},
-        )?;
+        let manifests: Vec<Manifest> =
+            records(reader(bytes, &self.manifest_list)?, &self.manifest_list)?;
         let mut paths = BTreeSet::new();
         for m in &manifests {
             if self.first_row_id.is_some() && m.content == 0 && m.first_row_id.is_none() {
@@ -130,17 +129,28 @@ impl Manifest {
             vortex_bail!("manifest length mismatch for {}", self.manifest_path);
         }
         let reader = reader(bytes, &self.manifest_path)?;
+        let partition_ids = super::partition::physical_ids(reader.writer_schema())?;
+        let mut entries = Vec::new();
+        for record in reader {
+            let value = record
+                .map_err(|e| vortex_err!("invalid Avro record in {}: {e}", self.manifest_path))?;
+            if is_deleted_entry(&value) {
+                continue;
+            }
+            let mut entry: Entry = from_value(&value)
+                .map_err(|e| vortex_err!("invalid Avro record in {}: {e}", self.manifest_path))?;
+            // Preserve logical and binary partition values without a JSON conversion.
+            if let Some(Value::Record(partition)) =
+                field(value, "data_file").and_then(|f| field(f, "partition"))
+            {
+                entry.data_file.partition = partition.into_iter().collect();
+            }
+            entries.push(entry);
+        }
         Ok(DecodedManifest {
-            partition_ids: super::partition::physical_ids(reader.writer_schema())?,
+            partition_ids,
             descriptor: self.clone(),
-            entries: records(reader, &self.manifest_path, |entry: &mut Entry, record| {
-                // Preserve logical and binary partition values without a JSON conversion.
-                if let Some(Value::Record(partition)) =
-                    field(record, "data_file").and_then(|f| field(f, "partition"))
-                {
-                    entry.data_file.partition = partition.into_iter().collect();
-                }
-            })?,
+            entries,
         })
     }
 }

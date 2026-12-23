@@ -18,8 +18,8 @@ use vortex_layout::layouts::file_stats::AggregateStats;
 use scandal::compile::ZoneStats;
 use scandal::compile::evidence::ZoneFacts;
 use scandal::plan::{
-    AggRequest, BoundFieldExt, Field, IntegerSum, IoContext, MetadataRequest, ResidentAggregates,
-    ZoneBounds, ZoneSelection, ZoneSource, ZoneStatRequest,
+    AggRequest, BoundFieldExt, EvidenceCost, Field, IntegerSum, IoContext, MetadataRequest,
+    ResidentAggregates, ZoneBounds, ZoneSelection, ZoneSource, ZoneStatRequest,
 };
 
 use crate::stats::extract::zone_stats_from_aggregate_stats;
@@ -232,6 +232,14 @@ impl ZoneSource for VortexFileZoneSource {
         }
     }
 
+    fn zone_stat_cost(&self) -> Option<EvidenceCost> {
+        Some(EvidenceCost::InMemory)
+    }
+
+    fn resident_snapshot(&self) -> Option<Arc<dyn ZoneSource>> {
+        Some(Arc::new(self.clone()))
+    }
+
     fn resident_zone_facts(
         &self,
         input: Option<&BoundExpression>,
@@ -300,6 +308,18 @@ impl ZoneSource for VortexFileZoneSource {
                 .map(|req| self.partials(req, &live))
                 .collect())
         }))
+    }
+
+    fn eval_aggregates<'a>(
+        &'a self,
+        requests: &'a [AggRequest],
+        live: &'a ZoneSelection,
+        _io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
+        Box::pin(std::future::ready(Ok(requests
+            .iter()
+            .map(|req| self.partials(req, live))
+            .collect())))
     }
 
     fn eval_aggregate<'a>(

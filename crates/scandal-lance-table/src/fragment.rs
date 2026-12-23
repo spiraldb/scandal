@@ -5,6 +5,7 @@ use hashbrown::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
+use lance_core::cache::LanceCache;
 use lance_core::datatypes::{Field, Schema};
 use lance_file::version::ConcreteFileVersion;
 use lance_table::format::{DataFile, Fragment};
@@ -18,11 +19,11 @@ use scandal::plan::{
 use scandal_lance_file::{LanceFile, LanceFormat};
 use tokio::sync::OnceCell;
 use vortex_array::ArrayRef;
-use vortex_array::dtype::{DType, FieldMask};
+use vortex_array::dtype::{DType, FieldMask, Nullability, StructFields};
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
-use crate::deletes::Deletes;
+use crate::deletes::DeletesSpec;
 use crate::validate_path;
 
 #[derive(Debug)]
@@ -33,12 +34,15 @@ struct File {
     opened: OnceLock<Arc<LanceFile>>,
     ordinals: Vec<usize>,
     schema: Arc<Schema>,
+    table_dtype: DType,
+    cache: Arc<LanceCache>,
     rows: u64,
 }
 
 #[derive(Debug)]
 pub(super) struct FragmentNode {
     fields: Arc<FragmentFields>,
+    deletes: Option<DeletesSpec>,
 }
 
 impl FragmentNode {
@@ -64,6 +68,7 @@ impl FragmentNode {
         fragment: &Fragment,
         schema: &Arc<Schema>,
         dtype: &DType,
+        cache: &Arc<LanceCache>,
         resolve: &impl Fn(&str, Option<u64>) -> VortexResult<ObjectSpec>,
     ) -> VortexResult<Arc<Plan>> {
         vortex_ensure!(
@@ -107,6 +112,8 @@ impl FragmentNode {
                 opened: OnceLock::new(),
                 ordinals: Vec::new(),
                 schema: Arc::clone(schema),
+                table_dtype: dtype.clone(),
+                cache: Arc::clone(cache),
                 rows,
             });
         }
@@ -127,14 +134,12 @@ impl FragmentNode {
             files: files.into_iter().map(Arc::new).collect(),
             locations,
         });
-        let data = Arc::new(Plan::Lazy(Arc::new(Self { fields })));
-        match &fragment.deletion_file {
-            Some(file) => Ok(Arc::new(Plan::Deleted {
-                data,
-                deletes: Arc::new(Deletes::new(fragment.id, file, rows, resolve)?),
-            })),
-            None => Ok(data),
-        }
+        let deletes = fragment
+            .deletion_file
+            .as_ref()
+            .map(|file| DeletesSpec::new(fragment.id, file, rows, resolve))
+            .transpose()?;
+        Ok(Arc::new(Plan::Lazy(Arc::new(Self { fields, deletes }))))
     }
 }
 
@@ -159,8 +164,7 @@ impl LazyNode for FragmentNode {
         RowDomain::Exact(self.fields.rows)
     }
     fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
-        request
-            .is_row_count()
+        (self.deletes.is_none() && request.is_row_count())
             .then(|| request.try_satisfy_from_zone_stats(None, self.fields.rows, None))
             .flatten()
     }
@@ -174,7 +178,7 @@ impl LazyNode for FragmentNode {
             .flatten()
     }
     fn proves_all_rows_visible(&self) -> bool {
-        true
+        self.deletes.is_none()
     }
     fn expand<'a>(
         &'a self,
@@ -198,7 +202,7 @@ impl LazyNode for FragmentNode {
                     }
                 }
             }
-            Ok(Arc::new(Plan::Struct {
+            let data = Arc::new(Plan::Struct {
                 row_count: self.fields.rows,
                 fields: Arc::new(BoundFields {
                     layout: Arc::clone(&self.fields),
@@ -208,9 +212,19 @@ impl LazyNode for FragmentNode {
                         .iter()
                         .map(|_| Arc::new(OnceCell::new()))
                         .collect(),
+                    columns: (0..self.fields.locations.len())
+                        .map(|_| Arc::new(OnceCell::new()))
+                        .collect(),
                     object_ids,
                 }),
-            }))
+            });
+            Ok(match &self.deletes {
+                Some(deletes) => Arc::new(Plan::Deleted {
+                    data,
+                    deletes: deletes.bind(),
+                }),
+                None => data,
+            })
         })
     }
 }
@@ -230,6 +244,7 @@ struct FragmentFields {
 struct BoundFields {
     layout: Arc<FragmentFields>,
     openings: Vec<Arc<OnceCell<Arc<LanceFile>>>>,
+    columns: Vec<Arc<OnceCell<Arc<dyn AsyncLeafNode>>>>,
     object_ids: Vec<ObjectId>,
 }
 
@@ -255,6 +270,7 @@ impl FieldSource for BoundFields {
                     Arc::new(Plan::AsyncLeaf(Arc::new(Column {
                         file: Arc::clone(&self.layout.files[owner]),
                         opening: Arc::clone(&self.openings[owner]),
+                        bound: Arc::clone(&self.columns[index]),
                         local,
                         dtype,
                     })))
@@ -269,6 +285,36 @@ impl FieldSource for BoundFields {
 }
 
 impl File {
+    fn file_dtype(&self) -> VortexResult<DType> {
+        let table_fields = self
+            .table_dtype
+            .as_struct_fields_opt()
+            .ok_or_else(|| vortex_err!("Expected Lance struct"))?;
+        if self.ordinals.len() == table_fields.nfields()
+            && self
+                .ordinals
+                .iter()
+                .enumerate()
+                .all(|(local, &table)| local == table)
+        {
+            return Ok(self.table_dtype.clone());
+        }
+        let struct_fields = self
+            .ordinals
+            .iter()
+            .map(|&index| {
+                let name = table_fields
+                    .field_name(index)
+                    .ok_or_else(|| vortex_err!("missing Lance field name {index}"))?;
+                let field_dtype = table_fields
+                    .field_by_index(index)
+                    .ok_or_else(|| vortex_err!("missing Lance field {index}"))?;
+                Ok((name.clone(), field_dtype))
+            })
+            .collect::<VortexResult<StructFields>>()?;
+        Ok(DType::Struct(struct_fields, Nullability::NonNullable))
+    }
+
     async fn open(&self, io: &mut IoContext<'_>) -> VortexResult<Arc<LanceFile>> {
         let schema = Schema {
             fields: self
@@ -285,8 +331,16 @@ impl File {
             .copied()
             .zip(self.data.column_indices.iter().copied())
             .collect::<Vec<_>>();
+        let file_dtype = self.file_dtype()?;
         let file = LanceFormat
-            .open_fragment_file(&self.object, &fields, &schema, io)
+            .open_fragment_file(
+                &self.object,
+                &fields,
+                &schema,
+                Some(file_dtype),
+                Some(&self.cache),
+                io,
+            )
             .await?;
         vortex_ensure!(
             file.version() == self.version,
@@ -305,6 +359,7 @@ impl File {
 #[derive(Debug)]
 struct Column {
     opening: Arc<OnceCell<Arc<LanceFile>>>,
+    bound: Arc<OnceCell<Arc<dyn AsyncLeafNode>>>,
     file: Arc<File>,
     local: usize,
     dtype: DType,
@@ -312,11 +367,17 @@ struct Column {
 
 impl Column {
     async fn bind(&self, io: &mut IoContext<'_>) -> VortexResult<Arc<dyn AsyncLeafNode>> {
-        let file = match self.file.opened.get() {
-            Some(file) => file,
-            None => self.opening.get_or_try_init(|| self.file.open(io)).await?,
-        };
-        file.column(self.local, io)
+        let bound = self
+            .bound
+            .get_or_try_init(|| async {
+                let file = match self.file.opened.get() {
+                    Some(file) => file,
+                    None => self.opening.get_or_try_init(|| self.file.open(io)).await?,
+                };
+                file.column(self.local, io)
+            })
+            .await?;
+        Ok(Arc::clone(bound))
     }
 }
 

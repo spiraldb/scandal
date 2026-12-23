@@ -215,19 +215,17 @@ impl VortexZoneSource {
         projected: &mut Option<Vec<Option<ZoneStats>>>,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         let aligned = self.window.aligned();
-        if let Some(arr) =
-            self.window
-                .proof_column(table, agg, &mut self.session.create_execution_ctx())?
-        {
+        if let Some(arr) = self.window.proof_column(table, agg, ctx)? {
             return align_stat_dtype(arr, stat_dtype).map(Some);
         }
         // Dynamic proofs use the same weakened counts as resident proofs.
         let projected = match projected {
             Some(zones) => zones,
             None => {
-                let stats = table.stats(&mut self.session.create_execution_ctx())?;
+                let stats = table.stats(ctx)?;
                 projected.insert(self.window.projected_stats(&stats))
             }
         };
@@ -303,6 +301,11 @@ impl ZoneSource for VortexZoneSource {
 
     fn zone_stat_cost(&self) -> Option<EvidenceCost> {
         self.cost()
+    }
+
+    fn resident_snapshot(&self) -> Option<Arc<dyn ZoneSource>> {
+        self.decoded()?;
+        Some(Arc::new(self.clone()))
     }
 
     fn resident_zone_table(
@@ -412,11 +415,12 @@ impl ZoneSource for VortexZoneSource {
                     return Ok(vec![None; slots.len()]);
                 };
                 let mut projected = None;
+                let mut ctx = source.session.create_execution_ctx();
                 slots
                     .into_iter()
                     .map(|slot| match slot {
                         Some((agg, dtype)) => {
-                            source.bind_stat(&table, &mut projected, &agg, &dtype)
+                            source.bind_stat(&table, &mut projected, &agg, &dtype, &mut ctx)
                         }
                         None => Ok(None),
                     })

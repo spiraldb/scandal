@@ -209,11 +209,14 @@ impl VortexFlatLeaf {
             let mut raw = parts.decode(&self.dtype, full_rows, &self.array_ctx, &self.session)?;
             // For shared cached segments when eager canonicalization is requested (`!defer_canonical`),
             // canonicalize embedded `DictArray::values()` or retained segments ONCE inside
-            // `DecodedSegmentCache`. When `defer_canonical` is true, preserve compressed encodings
-            // (`FSST`, `OnPair`, `BitPacked`, `Dict`) so filter pushdown kernels (`Like(FSST)`,
-            // `Like(OnPair)`, compressed comparisons) run directly on encoded bytes while dense
-            // projections memoize canonical values on demand via `CanonicalSlots`.
-            if use_cache && !self.defer_canonical {
+            // `DecodedSegmentCache`. When `defer_canonical` is true, wrap non-canonical embedded
+            // dictionary `values` in `Shared` so compressed filter pushdown kernels (`Like(FSST)`,
+            // `Like(OnPair)`, compressed comparisons) still run on encoded bytes via
+            // `Shared::unwrap_current` while canonicalization on Arrow export or ordered
+            // comparisons is memoized once across all sibling morsels.
+            if use_cache && self.defer_canonical {
+                raw = wrap_embedded_dict_values_shared(raw)?;
+            } else if use_cache && !self.defer_canonical {
                 if let Some(dict) = raw.as_opt::<Dict>() {
                     let mut exec_ctx = self.session.create_execution_ctx();
                     let canon_vals = dict
@@ -245,6 +248,28 @@ impl VortexFlatLeaf {
             decode_fn()
         }
     }
+}
+
+fn wrap_embedded_dict_values_shared(raw: ArrayRef) -> VortexResult<ArrayRef> {
+    if let Some(dict) = raw.as_opt::<Dict>() {
+        let vals = dict.values();
+        if !vals.is_canonical() && !vals.is::<scandal::morsel::Shared>() {
+            let shared_vals = scandal::morsel::Shared::wrap(vals.clone());
+            return Ok(DictArray::try_new(dict.codes().clone(), shared_vals)?.into_array());
+        }
+    } else if let Some(ext) = raw.as_opt::<Extension>() {
+        let storage = ext.storage_array();
+        if let Some(dict) = storage.as_opt::<Dict>() {
+            let vals = dict.values();
+            if !vals.is_canonical() && !vals.is::<scandal::morsel::Shared>() {
+                let shared_vals = scandal::morsel::Shared::wrap(vals.clone());
+                let wrapped_dict =
+                    DictArray::try_new(dict.codes().clone(), shared_vals)?.into_array();
+                return Ok(ExtensionArray::new(ext.ext_dtype().clone(), wrapped_dict).into_array());
+            }
+        }
+    }
+    Ok(raw)
 }
 
 impl LeafNode for VortexFlatLeaf {
@@ -340,9 +365,10 @@ impl LeafNode for VortexFlatLeaf {
         // Check both pinned and transient tiers of `DecodedSegmentCache`, pinning the
         // returned `ArrayRef` locally on this leaf so LRU eviction between `reads()` and
         // `decode()` can never drop a skipped fetch.
-        if let Some(hit) = self
-            .decoded_cache
-            .get_for_object(self.object_id, *self.segment_id)
+        if !self.decoded_cache.is_empty()
+            && let Some(hit) = self
+                .decoded_cache
+                .get_for_object(self.object_id, *self.segment_id)
         {
             let _ = self.cached_hit.set(hit);
             return;

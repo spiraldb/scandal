@@ -14,7 +14,7 @@ use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use scandal::kernel::RowSet;
 
 use self::primitive::PrimitiveDecoder;
-use self::string::StringDecoder;
+use self::string::{SegmentDictCache, StringDecoder};
 use self::validity::ValidityDecoder;
 use crate::catalog::{DuckDbColumnDef, DuckDbColumnSegments, DuckDbSegmentDesc};
 use crate::types::DuckDbType;
@@ -77,6 +77,35 @@ impl BlockPayloadMap {
             Ok(&payload[start..])
         }
     }
+
+    /// Returns a zero-copy [`ByteBuffer`] slice for `seg` (`payload[offset..offset + byte_size]` or `payload[offset..]`).
+    pub fn segment_buffer(&self, seg: &DuckDbSegmentDesc) -> VortexResult<ByteBuffer> {
+        let payload = self.blocks.get(&seg.block.block_id).ok_or_else(|| {
+            vortex_err!(
+                "Missing DuckDB data block {} in ReadBuffers",
+                seg.block.block_id
+            )
+        })?;
+        let start = seg.block.offset as usize;
+        vortex_ensure!(
+            start <= payload.len(),
+            "DuckDB segment offset {start} exceeds block payload length {}",
+            payload.len()
+        );
+        if let Some(sz) = seg.byte_size {
+            let end = start
+                .checked_add(sz as usize)
+                .ok_or_else(|| vortex_err!("Segment byte_size overflow"))?;
+            vortex_ensure!(
+                end <= payload.len(),
+                "DuckDB segment end {end} exceeds block payload length {}",
+                payload.len()
+            );
+            Ok(payload.slice(start..end))
+        } else {
+            Ok(payload.slice(start..payload.len()))
+        }
+    }
 }
 
 /// Top-level column decoder dispatching fixed-width vs variable-width DuckDB segments into Vortex [`ArrayRef`].
@@ -90,6 +119,18 @@ impl DuckDbColumnDecoder {
         blocks: &BlockPayloadMap,
         rows: &RowSet,
     ) -> VortexResult<ArrayRef> {
+        Self::decode_column_with_dict_cache(col, segments, blocks, rows, None)
+    }
+
+    /// Decodes row-group-local `rows` for `col`, reusing decoded `Dictionary`/`DictFsst` value
+    /// arrays from `dict_cache` when provided.
+    pub(crate) fn decode_column_with_dict_cache(
+        col: &DuckDbColumnDef,
+        segments: &DuckDbColumnSegments,
+        blocks: &BlockPayloadMap,
+        rows: &RowSet,
+        dict_cache: Option<&SegmentDictCache>,
+    ) -> VortexResult<ArrayRef> {
         let validity = ValidityDecoder::decode_column_validity(
             &segments.validity,
             &segments.data,
@@ -99,7 +140,14 @@ impl DuckDbColumnDecoder {
         )?;
         match col.duckdb_type {
             DuckDbType::Varchar | DuckDbType::Blob | DuckDbType::Uuid | DuckDbType::UHugeInt => {
-                StringDecoder::decode_varbin_column(col, &segments.data, blocks, rows, &validity)
+                StringDecoder::decode_varbin_column_cached(
+                    col,
+                    &segments.data,
+                    blocks,
+                    rows,
+                    &validity,
+                    dict_cache,
+                )
             }
             _ => {
                 PrimitiveDecoder::decode_fixed_column(col, &segments.data, blocks, rows, &validity)

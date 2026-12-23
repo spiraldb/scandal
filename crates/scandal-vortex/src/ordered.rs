@@ -29,6 +29,7 @@ use scandal::plan::{FieldOrdinal, IoContext, MetadataRequest};
 #[derive(Clone, Debug)]
 pub struct VortexZoneMetaSpec {
     pub target: ReadTarget,
+    pub(crate) segment_id: u32,
     /// Key type, narrowed to non-nullable when proven by the footer.
     pub column_dtype: DType,
     pub base_row: u64,
@@ -325,6 +326,7 @@ fn collect_zoned_specs_recursive(
         );
         out.push(VortexZoneMetaSpec {
             target,
+            segment_id: *seg_id,
             column_dtype: layout.dtype().clone(),
             base_row,
             zone_len,

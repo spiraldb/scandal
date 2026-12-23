@@ -127,7 +127,8 @@ impl PartitionSource for VortexStructSequence {
             .with_exhaustive_morsel_split(exhaustive)
             .with_demand(demand);
         let table = VortexFieldSource::new(Arc::clone(&self.layout), cx)
-            .with_shared_field_demands(shared_demands);
+            .with_shared_field_demands(shared_demands)
+            .pre_lower_demanded();
         Ok(Arc::new(Plan::Struct {
             row_count: win_rows,
             fields: Arc::new(table),
@@ -207,7 +208,8 @@ impl VortexLayoutLowerer for StructLowerer {
             let win_rows = clamped
                 .as_ref()
                 .map_or(full_rows, |w| w.end.saturating_sub(w.start));
-            let table = VortexFieldSource::new(Arc::clone(layout), cx.window(clamped));
+            let table =
+                VortexFieldSource::new(Arc::clone(layout), cx.window(clamped)).pre_lower_demanded();
             return Ok(Arc::new(Plan::Struct {
                 row_count: win_rows,
                 fields: Arc::new(table),
@@ -250,7 +252,8 @@ impl VortexLayoutLowerer for StructLowerer {
                 Arc::clone(layout),
                 cx.window(row_window)
                     .with_exhaustive_morsel_split(exhaustive_morsel_split),
-            );
+            )
+            .pre_lower_demanded();
             return Ok(Arc::new(Plan::Struct {
                 row_count: win_rows,
                 fields: Arc::new(table),

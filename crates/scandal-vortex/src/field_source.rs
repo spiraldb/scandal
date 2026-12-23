@@ -20,7 +20,7 @@ use crate::stats::VortexZoneSource;
 use scandal::cache::PlanCacheIdentity;
 use scandal::format::SubtreeDemand;
 use scandal::io::{ByteRead, FetchPriority, IoIntent, ObjectId, ReadTarget};
-use scandal::kernel::RowSet;
+use scandal::kernel::{RowSet, ZoneGallop};
 use scandal::plan::{
     BoundExpression, BoundFieldExt, FieldMask, FieldMaskExt, FieldOrdinal, FieldSource, IoRequest,
     LeafNode, Plan, ReadPreview, SplitAdvice, SplitCost, ZoneSource,
@@ -71,6 +71,33 @@ impl VortexFieldSource {
     #[must_use]
     pub(crate) fn with_shared_field_demands(mut self, shared: Option<SharedFieldDemands>) -> Self {
         self.shared_field_demands = shared;
+        self
+    }
+
+    /// Synchronously pre-lowers a small demanded column set for built-in layouts so
+    /// [`FieldSource::resident_field_plan`] immediately hits fixed-input fast paths without
+    /// compute-queue roundtrips per morsel. Wide projections (`> 32` columns) stay lazy.
+    #[must_use]
+    pub(crate) fn pre_lower_demanded(self) -> Self {
+        const MAX_EAGER_PRELOWER_FIELDS: usize = 32;
+        if !self.cx.registry().is_builtin() {
+            return self;
+        }
+        let Some(demand) = self.cx.demand() else {
+            return self;
+        };
+        let num_fields = self.layout.nslots().saturating_sub(1);
+        let indices = demand
+            .field_masks()
+            .resolve_struct_indices(self.layout.dtype());
+        if indices.is_empty() || indices.len() > MAX_EAGER_PRELOWER_FIELDS {
+            return self;
+        }
+        for idx in indices {
+            if idx < num_fields {
+                let _ = self.get_or_lower_field(idx, num_fields);
+            }
+        }
         self
     }
 
@@ -436,8 +463,58 @@ fn collect_layout_preview_reads(
         return Some(());
     }
     if let Some(chunked) = layout.as_opt::<Chunked>() {
+        let nchildren = chunked.nchildren();
+        if nchildren == 0 {
+            return Some(());
+        }
+        let start = |idx: usize| -> Option<u64> {
+            layout_offset.checked_add(chunked.slot_type(idx)?.row_offset()?)
+        };
+        if start(0).is_some() {
+            let first = ZoneGallop::partition_point_from(0, nchildren, |idx| {
+                start(idx).is_some_and(|s| s <= view.start)
+            });
+            for idx in first.saturating_sub(1)..nchildren {
+                let pos = start(idx)?;
+                if pos >= view.end {
+                    break;
+                }
+                let child_rows = chunked.child_row_count(idx);
+                let child_end = pos.checked_add(child_rows)?;
+                let ov_start = pos.max(view.start);
+                let ov_end = child_end.min(view.end);
+                if ov_start < ov_end {
+                    let needed = match local_rows {
+                        Some(rows) => {
+                            rows.overlaps_range((ov_start - view.start)..(ov_end - view.start))
+                        }
+                        None => true,
+                    };
+                    if needed {
+                        let child = peek_slot(layout, idx, shared_state)?;
+                        collect_layout_preview_reads(
+                            &child,
+                            pos,
+                            view,
+                            local_rows,
+                            segment_map,
+                            object_id,
+                            preloaded,
+                            shared_state,
+                            decoded_cache,
+                            out,
+                            is_estimate,
+                        )?;
+                    }
+                }
+            }
+            return Some(());
+        }
         let mut pos = layout_offset;
-        for idx in 0..chunked.nchildren() {
+        for idx in 0..nchildren {
+            if pos >= view.end {
+                break;
+            }
             let child_rows = chunked.child_row_count(idx);
             let child_end = pos.checked_add(child_rows)?;
             let ov_start = pos.max(view.start);

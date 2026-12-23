@@ -14,8 +14,8 @@ use lance_table::format::{DeletionFileType, pb};
 use scandal::io::{IoLimits, IoScheduler, ObjectSpec};
 use scandal::operator::scan::{ScanOrder, ScanRequest};
 use scandal::plan::{
-    AggRequest, ColumnSelection, Emit, FieldMask, FieldOrdinal, IoContext, Plan, RowSet, col, lit,
-    lt,
+    AggRequest, ColumnSelection, Emit, FieldMask, FieldOrdinal, IoContext, Plan, PreloadedDeletes,
+    RowSet, col, lit, lt,
 };
 use scandal_tokio::{ScanArrayStream, ScanRuntime};
 use vortex_array::ExecutionCtx;
@@ -342,22 +342,79 @@ async fn versioned_fragments_and_deletes() -> Result<()> {
             return Err("expected fragments".into());
         };
         let frag = parts.partition_plan(0, None)?;
-        let Plan::Deleted { data, .. } = frag.as_ref() else {
-            return Err("expected deleted fragment".into());
-        };
-        let Plan::Lazy(node) = data.as_ref() else {
+        let Plan::Lazy(node) = frag.as_ref() else {
             return Err("expected lazy fragment".into());
         };
+        assert!(!node.proves_all_rows_visible());
+        assert_eq!(node.exact_summary(&AggRequest::row_count()), None);
+
+        // Verify two independent schedulers do not share a deletion `OnceCell`.
+        let sched_a = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let sched_b = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let req_all = ScanRequest::new(None, Emit::project_all(plan.dtype()))
             .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
+        {
+            let sa = sched_a.scope();
+            let sb = sched_b.scope();
+            let mut sessa = sa.session();
+            let mut sessb = sb.session();
+            let mut io_a = IoContext::new(&sa, &mut sessa);
+            let mut io_b = IoContext::new(&sb, &mut sessb);
+            let exp_a = node.expand(&req_all, &mut io_a).await?;
+            let exp_b = node.expand(&req_all, &mut io_b).await?;
+            let (Plan::Deleted { deletes: del_a, .. }, Plan::Deleted { deletes: del_b, .. }) =
+                (exp_a.as_ref(), exp_b.as_ref())
+            else {
+                return Err("expected deleted fragment expansion".into());
+            };
+            assert!(matches!(del_a.preloaded(), PreloadedDeletes::Lazy));
+            let rows = RowSet::from_range(0..12_000);
+            let mut fa = Box::pin(del_a.fetch_deleted(&rows, &mut io_a));
+            assert!(futures::poll!(&mut fa).is_pending());
+            let mut fb = Box::pin(del_b.fetch_deleted(&rows, &mut io_b));
+            assert!(futures::poll!(&mut fb).is_pending());
+            assert_eq!(sched_a.issue_reads(None, 4).len(), 1);
+            assert_eq!(sched_b.issue_reads(None, 4).len(), 1);
+        }
+
         let expanded_all = node.expand(&req_all, &mut io).await?;
-        let Plan::Struct { fields, .. } = expanded_all.as_ref() else {
+        let Plan::Deleted {
+            data: data_all,
+            deletes: deletes_all,
+        } = expanded_all.as_ref()
+        else {
+            return Err("expected deleted fragment expansion".into());
+        };
+        let Plan::Struct { fields, .. } = data_all.as_ref() else {
             return Err("expected BoundFields".into());
         };
         let ids_all = fields
             .object_ids()
             .ok_or("missing BoundFields::object_ids")?;
         assert_eq!(ids_all.len(), 2, "two physical files in fragment");
+
+        // Concurrent `fetch_deleted` on the same expansion single-flights and populates `preloaded()`.
+        let all_rows = RowSet::from_range(0..12_000);
+        let (d1, d2) = runtime
+            .pump()
+            .drive_open(async {
+                let s1 = runtime.scheduler().scope();
+                let s2 = runtime.scheduler().scope();
+                let mut sess1 = s1.session();
+                let mut sess2 = s2.session();
+                let mut io1 = IoContext::new(&s1, &mut sess1);
+                let mut io2 = IoContext::new(&s2, &mut sess2);
+                futures::try_join!(
+                    deletes_all.fetch_deleted(&all_rows, &mut io1),
+                    deletes_all.fetch_deleted(&all_rows, &mut io2),
+                )
+            })
+            .await?;
+        assert_eq!(d1, d2);
+        assert!(matches!(
+            deletes_all.preloaded(),
+            PreloadedDeletes::Excluded(_)
+        ));
 
         let req_one = ScanRequest::project_columns(
             plan.dtype(),
@@ -366,9 +423,21 @@ async fn versioned_fragments_and_deletes() -> Result<()> {
         )?
         .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         let expanded_one = node.expand(&req_one, &mut io).await?;
+        let Plan::Deleted {
+            data: data_one,
+            deletes: deletes_one,
+        } = expanded_one.as_ref()
+        else {
+            return Err("expected deleted fragment expansion".into());
+        };
+        // Warm second expansion immediately exposes cached deletes with 0 I/O.
+        assert!(matches!(
+            deletes_one.preloaded(),
+            PreloadedDeletes::Excluded(_)
+        ));
         let Plan::Struct {
             fields: fields_one, ..
-        } = expanded_one.as_ref()
+        } = data_one.as_ref()
         else {
             return Err("expected BoundFields".into());
         };

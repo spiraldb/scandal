@@ -14,10 +14,11 @@ use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use crate::catalog::{DuckDbColumnDef, DuckDbColumnSegments, DuckDbSegmentDesc, DuckDbTableMeta};
+use crate::codec::string::SegmentDictCache;
 use crate::codec::{BlockPayloadMap, DuckDbColumnDecoder};
 use crate::deser::{MetaReadError, MetadataBlockStore};
 use crate::header::{DEFAULT_BLOCK_HEADER_SIZE, DuckDbChecksum, DuckDbFileHeader};
-use crate::types::DuckDbCompression;
+use crate::types::{DuckDbCompression, DuckDbType};
 
 /// Sans-IO `LeafNode` for a single column inside a single DuckDB `RowGroup`.
 pub struct DuckDbColumnLeaf {
@@ -27,6 +28,7 @@ pub struct DuckDbColumnLeaf {
     rg_rows: u64,
     segments: Arc<DuckDbColumnSegments>,
     verified_blocks: RwLock<FxHashSet<i64>>,
+    dict_values_cache: SegmentDictCache,
 }
 
 impl std::fmt::Debug for DuckDbColumnLeaf {
@@ -49,6 +51,18 @@ impl DuckDbColumnLeaf {
         rg_rows: u64,
         segments: Arc<DuckDbColumnSegments>,
     ) -> Self {
+        let has_dict_segments = matches!(col.duckdb_type, DuckDbType::Varchar | DuckDbType::Blob)
+            && segments.data.iter().any(|s| {
+                matches!(
+                    s.compression,
+                    DuckDbCompression::Dictionary | DuckDbCompression::DictFsst
+                )
+            });
+        let dict_values_cache = if has_dict_segments {
+            SegmentDictCache::new(segments.data.len())
+        } else {
+            SegmentDictCache::empty()
+        };
         Self {
             object_id,
             header,
@@ -56,6 +70,7 @@ impl DuckDbColumnLeaf {
             rg_rows,
             segments,
             verified_blocks: RwLock::new(FxHashSet::default()),
+            dict_values_cache,
         }
     }
 
@@ -209,7 +224,13 @@ impl LeafNode for DuckDbColumnLeaf {
         _cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let block_map = self.build_block_payload_map(rows, bufs)?;
-        DuckDbColumnDecoder::decode_column(&self.col, &self.segments, &block_map, rows)
+        DuckDbColumnDecoder::decode_column_with_dict_cache(
+            &self.col,
+            &self.segments,
+            &block_map,
+            rows,
+            Some(&self.dict_values_cache),
+        )
     }
 
     fn probe_sorted(
@@ -225,9 +246,7 @@ impl LeafNode for DuckDbColumnLeaf {
 #[inline]
 fn segment_overlaps(seg: &DuckDbSegmentDesc, rows: &RowSet) -> bool {
     let end = seg.row_start.saturating_add(seg.tuple_count);
-    !rows
-        .intersect(&RowSet::from_range(seg.row_start..end))
-        .is_empty()
+    rows.overlaps_range(seg.row_start..end)
 }
 
 /// $O(K)$ lazy `FieldSource` for a single DuckDB `RowGroup`.

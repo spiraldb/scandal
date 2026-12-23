@@ -16,11 +16,10 @@ use scandal::io::IoScheduler;
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::ColumnSelection;
 use scandal::{IoContext, Plan};
-use scandal_parquet::{ParquetFormat, ParquetSession};
+use scandal_parquet::ParquetFormat;
 use scandal_tokio::ScanRuntime;
 use scandal_tokio::runtime::ObjectLease;
 use scandal_vortex::VortexFormat;
-use vortex::VortexSessionDefault;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
@@ -133,7 +132,7 @@ fn open_impl(rt: &ScandalRuntime, path: &str, format: &dyn FileFormat) -> FfiRes
         Arc::new(Plan::Lazy(node))
     };
 
-    let arrow_schema = vortex_arrow::ArrowSessionExt::arrow(&VortexSession::default())
+    let arrow_schema = vortex_arrow::ArrowSessionExt::arrow(&rt.vortex_session)
         .to_arrow_schema(plan.dtype())
         .map_err(|e| {
             (
@@ -152,11 +151,11 @@ fn open_impl(rt: &ScandalRuntime, path: &str, format: &dyn FileFormat) -> FfiRes
 }
 
 fn open_vortex_impl(rt: &ScandalRuntime, path: &str) -> FfiResult<ScandalTable> {
-    open_impl(rt, path, &VortexFormat::new(VortexSession::default()))
+    open_impl(rt, path, &VortexFormat::new(rt.vortex_session.clone()))
 }
 
 fn open_parquet_impl(rt: &ScandalRuntime, path: &str) -> FfiResult<ScandalTable> {
-    open_impl(rt, path, &ParquetFormat::new(ParquetSession::new()))
+    open_impl(rt, path, &ParquetFormat::new(rt.parquet_session.clone()))
 }
 
 fn open_file_ffi<F>(

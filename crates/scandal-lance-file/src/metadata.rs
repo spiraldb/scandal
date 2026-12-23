@@ -45,6 +45,18 @@ fn descriptor(buf: &mut Bytes, bounds: Range<u64>) -> VortexResult<Range<u64>> {
 }
 
 impl Directory {
+    #[cfg(test)]
+    pub(crate) fn without_tail(&self) -> Self {
+        Self {
+            version: self.version,
+            rows: self.rows,
+            data_end: self.data_end,
+            columns: self.columns.clone(),
+            tail_start: self.tail_start + self.tail.len() as u64,
+            tail: Bytes::new(),
+        }
+    }
+
     pub async fn open(id: ObjectId, io: &mut IoContext<'_>) -> VortexResult<(Self, Schema)> {
         let tail = io
             .read_footer_tail(id, LAYOUT, None, None)

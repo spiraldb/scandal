@@ -11,7 +11,9 @@ use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_file::{DeserializeStep, EOF_SIZE, Footer, SegmentSpec};
 use vortex_layout::LayoutRef;
+use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::layouts::flat::Flat;
+use vortex_layout::layouts::struct_::Struct;
 use vortex_session::VortexSession;
 
 use scandal::budget::{DetachPolicy, SegmentBudget};
@@ -270,11 +272,15 @@ impl VortexPlanBuilder {
 
 /// Return segments already covered by the footer transfer.
 ///
-/// When host I/O reservations are active (`tail.budget.is_some()`), arbitrary data
-/// segments are never retained unmetered across the lifetime of an opened file; only
-/// covered `ZonedLayout` statistics metadata segments are detached into standalone
-/// aligned buffers so the footer transfer grant is released immediately when opening
-/// completes without bypassing a host `MemoryPool` cap.
+/// When host I/O reservations disallow file-lifetime retention
+/// (`!budget.allows_file_retention()`), arbitrary data segments are never retained
+/// unmetered across the lifetime of an opened file; only covered `ZonedLayout`
+/// statistics metadata segments are detached into standalone aligned buffers so the
+/// footer transfer grant is released immediately when opening completes without
+/// bypassing a host `MemoryPool` cap. When file retention is allowed, covered
+/// segments are retained directly via `FooterTail::segment` (with metadata fallback
+/// if a covered `ZonedLayout` stats segment exceeds default alignment or transient
+/// budget headroom).
 pub async fn open_footer_sans_io(
     object_id: ObjectId,
     known_file_size: Option<u64>,
@@ -293,21 +299,41 @@ pub async fn open_footer_sans_io(
         let start = footer
             .segment_map()
             .partition_point(|s| s.offset < tail.start);
-        if tail.budget.is_some() {
+        let allows_retention = tail
+            .budget
+            .as_ref()
+            .is_none_or(SegmentBudget::allows_file_retention);
+        if allows_retention {
+            let mut stats_segments: Option<FxHashSet<u32>> = None;
+            for (idx, spec) in footer.segment_map().iter().enumerate().skip(start) {
+                let Ok(id) = u32::try_from(idx) else {
+                    continue;
+                };
+                if let Some(handle) = tail.segment(spec)? {
+                    preloaded.insert(id, handle);
+                } else if tail.budget.is_some() {
+                    let stats = match &mut stats_segments {
+                        Some(set) => set,
+                        None => {
+                            let mut set = FxHashSet::default();
+                            collect_zone_stats_segments(footer.layout(), &mut set)?;
+                            stats_segments.insert(set)
+                        }
+                    };
+                    if stats.contains(&id)
+                        && let Some(handle) = tail.detach_metadata_segment(spec)?
+                    {
+                        preloaded.insert(id, handle);
+                    }
+                }
+            }
+        } else {
             let mut stats_segments = FxHashSet::default();
             collect_zone_stats_segments(footer.layout(), &mut stats_segments)?;
             for (idx, spec) in footer.segment_map().iter().enumerate().skip(start) {
                 if let Ok(id) = u32::try_from(idx)
                     && stats_segments.contains(&id)
                     && let Some(handle) = tail.detach_metadata_segment(spec)?
-                {
-                    preloaded.insert(id, handle);
-                }
-            }
-        } else {
-            for (idx, spec) in footer.segment_map().iter().enumerate().skip(start) {
-                if let Ok(id) = u32::try_from(idx)
-                    && let Some(handle) = tail.segment(spec)?
                 {
                     preloaded.insert(id, handle);
                 }
@@ -324,11 +350,31 @@ fn collect_zone_stats_segments(layout: &LayoutRef, out: &mut FxHashSet<u32>) -> 
         if let Some(stats) = layout.slot(1)? {
             collect_flat_segments(&stats, out)?;
         }
-        if let Some(data) = layout.slot(0)? {
+        // Only struct-typed Zoned layouts can contain nested child ZonedLayouts in slot(0);
+        // scalar/non-struct Zoned layouts hold data chunks that never carry nested zone stats.
+        if layout.dtype().is_struct()
+            && let Some(data) = layout.slot(0)?
+        {
             collect_zone_stats_segments(&data, out)?;
         }
-    } else if id == crate::layout_ids::struct_() || id == crate::layout_ids::chunked() {
-        for idx in 0..layout.nslots() {
+    } else if let Some(st) = layout.as_opt::<Struct>() {
+        let children = st.children();
+        for slot in 0..layout.nslots() {
+            if let Some(child_idx) = st.slot_to_child(slot)
+                && children.child_is_indivisible(child_idx)
+            {
+                continue;
+            }
+            if let Some(child) = layout.slot(slot)? {
+                collect_zone_stats_segments(&child, out)?;
+            }
+        }
+    } else if let Some(chunked) = layout.as_opt::<Chunked>() {
+        let children = chunked.children();
+        for idx in 0..chunked.nchildren() {
+            if children.child_is_indivisible(idx) {
+                continue;
+            }
             if let Some(child) = layout.slot(idx)? {
                 collect_zone_stats_segments(&child, out)?;
             }

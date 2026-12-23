@@ -2,7 +2,7 @@
 //! domain until the engine intersects them with surviving candidates.
 
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::read_prefix;
 use arrow_array::{Array, UInt32Array};
@@ -14,20 +14,36 @@ use lance_table::io::deletion::relative_deletion_file_path;
 use roaring::{RoaringBitmap, RoaringTreemap};
 use scandal::format::FooterLayout;
 use scandal::io::ObjectSpec;
-use scandal::plan::{DeleteSource, IoContext, RowSet};
+use scandal::plan::{DeleteSource, IoContext, PreloadedDeletes, RowSet};
+use tokio::sync::OnceCell;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
+/// Fragment-scoped descriptor for a Lance deletion file. Holds only immutable
+/// metadata (`OnceLock`) across scans; each expansion binds its own `Deletes`
+/// with a fresh `OnceCell` so pending waits are never shared across schedulers.
 #[derive(Debug)]
-pub(super) struct Deletes {
+pub(super) struct DeletesSpec {
     object: ObjectSpec,
     kind: DeletionFileType,
     count: Option<usize>,
     rows: u64,
+    cached: Arc<OnceLock<Arc<Offsets>>>,
 }
 
+#[derive(Debug)]
+struct Deletes {
+    object: ObjectSpec,
+    kind: DeletionFileType,
+    count: Option<usize>,
+    rows: u64,
+    cached: Arc<OnceLock<Arc<Offsets>>>,
+    in_flight: OnceCell<Arc<Offsets>>,
+}
+
+#[derive(Debug)]
 struct Offsets(RowSet);
 
-impl Deletes {
+impl DeletesSpec {
     pub(super) fn new(
         fragment: u64,
         file: &DeletionFile,
@@ -44,9 +60,23 @@ impl Deletes {
             kind: file.file_type.clone(),
             count: file.num_deleted_rows,
             rows,
+            cached: Arc::new(OnceLock::new()),
         })
     }
 
+    pub(super) fn bind(&self) -> Arc<dyn DeleteSource> {
+        Arc::new(Deletes {
+            object: self.object.clone(),
+            kind: self.kind.clone(),
+            count: self.count,
+            rows: self.rows,
+            cached: Arc::clone(&self.cached),
+            in_flight: OnceCell::new(),
+        })
+    }
+}
+
+impl Deletes {
     fn decode(kind: DeletionFileType, bytes: &[u8]) -> VortexResult<RowSet> {
         let bitmap = match kind {
             DeletionFileType::Bitmap => RoaringBitmap::deserialize_from(bytes)?,
@@ -75,49 +105,81 @@ impl Deletes {
         RowSet::from_roaring(RoaringTreemap::from_bitmaps([(0, bitmap)]))
     }
 
+    fn validate(&self, offsets: &RowSet) -> VortexResult<()> {
+        vortex_ensure!(
+            offsets
+                .bounds()
+                .is_none_or(|bounds| bounds.end <= self.rows)
+                && self.count.is_none_or(|n| n as u64 == offsets.len()),
+            "Lance deletion offsets disagree with fragment"
+        );
+        Ok(())
+    }
+
     async fn load(&self, io: &mut IoContext<'_>) -> VortexResult<Arc<Offsets>> {
-        let id = io.bind_object(&self.object)?;
-        let key = &self.object.identity;
-        if let Some(offsets) = io.metadata_cache().get::<Offsets>(key) {
-            return Ok(offsets);
+        if let Some(offsets) = self.cached.get() {
+            return Ok(Arc::clone(offsets));
         }
-        let size = self
-            .object
-            .object_len_bytes
-            .or_else(|| io.scheduler().object_len(id));
-        let tail = io
-            .read_footer_tail(
-                id,
-                FooterLayout::Transfer { minimum: 1 },
-                size,
-                size.and_then(|n| u32::try_from(n).ok()),
-            )
-            .await?;
-        let len = io
-            .scheduler()
-            .object_len(id)
-            .ok_or_else(|| vortex_err!("unknown deletion length"))?;
-        let prefix = read_prefix(io, id, 0, len, tail.len()).await?;
-        let kind = self.kind.clone();
-        let rows = io
-            .compute(move |_| {
-                if let Some(prefix) = prefix {
-                    let mut bytes = prefix.as_ref().chain(tail.as_ref());
-                    Self::decode(kind, &bytes.copy_to_bytes(bytes.remaining()))
-                } else {
-                    Self::decode(kind, &tail)
+        let loaded = self
+            .in_flight
+            .get_or_try_init(|| async {
+                if let Some(offsets) = self.cached.get() {
+                    return VortexResult::Ok(Arc::clone(offsets));
                 }
+                let id = io.bind_object(&self.object)?;
+                let key = &self.object.identity;
+                let offsets = if let Some(offsets) = io.metadata_cache().get::<Offsets>(key) {
+                    offsets
+                } else {
+                    let size = self
+                        .object
+                        .object_len_bytes
+                        .or_else(|| io.scheduler().object_len(id));
+                    let tail = io
+                        .read_footer_tail(
+                            id,
+                            FooterLayout::Transfer { minimum: 1 },
+                            size,
+                            size.and_then(|n| u32::try_from(n).ok()),
+                        )
+                        .await?;
+                    let len = io
+                        .scheduler()
+                        .object_len(id)
+                        .ok_or_else(|| vortex_err!("unknown deletion length"))?;
+                    let prefix = read_prefix(io, id, 0, len, tail.len()).await?;
+                    let kind = self.kind.clone();
+                    let rows = io
+                        .compute(move |_| {
+                            if let Some(prefix) = prefix {
+                                let mut bytes = prefix.as_ref().chain(tail.as_ref());
+                                Self::decode(kind, &bytes.copy_to_bytes(bytes.remaining()))
+                            } else {
+                                Self::decode(kind, &tail)
+                            }
+                        })
+                        .await?;
+                    io.metadata_cache()
+                        .get_or_insert_with(key, || Arc::new(Offsets(rows)))
+                };
+                self.validate(&offsets.0)?;
+                Ok(Arc::clone(self.cached.get_or_init(|| offsets)))
             })
             .await?;
-        Ok(io
-            .metadata_cache()
-            .get_or_insert_with(key, || Arc::new(Offsets(rows))))
+        Ok(Arc::clone(loaded))
     }
 }
 
 impl DeleteSource for Deletes {
     fn is_reusable_metadata(&self) -> bool {
         true
+    }
+
+    fn preloaded(&self) -> PreloadedDeletes<'_> {
+        match self.cached.get().or_else(|| self.in_flight.get()) {
+            Some(offsets) => PreloadedDeletes::Excluded(&offsets.0),
+            None => PreloadedDeletes::Lazy,
+        }
     }
 
     fn fetch_deleted<'a>(
@@ -127,14 +189,6 @@ impl DeleteSource for Deletes {
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         Box::pin(async move {
             let offsets = self.load(io).await?;
-            vortex_ensure!(
-                offsets
-                    .0
-                    .bounds()
-                    .is_none_or(|bounds| bounds.end <= self.rows)
-                    && self.count.is_none_or(|n| n as u64 == offsets.0.len()),
-                "Lance deletion offsets disagree with fragment"
-            );
             Ok(offsets.0.intersect(surviving))
         })
     }
