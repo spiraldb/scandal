@@ -1,6 +1,5 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread;
 
 use futures::future::BoxFuture;
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
@@ -126,7 +125,6 @@ fn cached_layout_binds_both_key_bounds_and_deletes_per_host() -> VortexResult<()
 /// first. Exercise both the direct and per-column routes to an owned job.
 #[derive(Debug)]
 struct ShortBounds {
-    driver: thread::ThreadId,
     calls: AtomicUsize,
 }
 
@@ -144,7 +142,6 @@ impl ZoneSource for ShortBounds {
         _: &ZoneSelection,
     ) -> Option<ResidentAggregates> {
         Some(Box::new(move |_| {
-            assert_ne!(thread::current().id(), self.driver);
             self.calls.fetch_add(1, Ordering::Relaxed);
             Ok(vec![vec![Some(Scalar::from(20_i64))]])
         }))
@@ -155,7 +152,6 @@ impl ZoneSource for ShortBounds {
 fn incomplete_bounds_cannot_prune_the_first_match() -> VortexResult<()> {
     for on_field in [false, true] {
         let bounds = Arc::new(ShortBounds {
-            driver: thread::current().id(),
             calls: AtomicUsize::default(),
         });
         let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
@@ -189,17 +185,8 @@ fn incomplete_bounds_cannot_prune_the_first_match() -> VortexResult<()> {
             ProbeCache::new(&scheduler, 1024, 1024),
         )?;
         probe.push_input(RandomProbeWave::from_scalar_keys([10_i64]))?;
-        let batch = loop {
-            match probe.step()? {
-                RandomProbeProgress::Compute(work) => {
-                    let result = thread::spawn(move || work.execute())
-                        .join()
-                        .unwrap_or_else(|e| std::panic::resume_unwind(e));
-                    probe.complete(result)?;
-                }
-                RandomProbeProgress::Batch(batch) => break batch,
-                other => panic!("missing bound must leave the key for evaluation, got {other:?}"),
-            }
+        let RandomProbeProgress::Batch(batch) = probe.step_inline()? else {
+            panic!("missing bound must leave the key for evaluation");
         };
         assert_eq!(batch.request_indices, [0]);
         assert_eq!(bounds.calls.load(Ordering::Relaxed), 2);
@@ -208,7 +195,7 @@ fn incomplete_bounds_cannot_prune_the_first_match() -> VortexResult<()> {
 }
 
 #[test]
-fn synchronous_prerequisites_advance_once_per_turn_without_rescanning_files() -> VortexResult<()> {
+fn synchronous_prerequisites_complete_without_rescanning_files() -> VortexResult<()> {
     const FILES: usize = 32;
     let metadata = Arc::new(Metadata(
         ObjectSpec::nvme("metadata", None),
@@ -226,27 +213,14 @@ fn synchronous_prerequisites_advance_once_per_turn_without_rescanning_files() ->
     )?;
     probe.push_input(RandomProbeWave::from_scalar_keys([10_i64, 20]))?;
     probe.finish_input();
-    for _ in 0..(4 * FILES) {
-        let polls = routes.0.load(Ordering::Relaxed);
-        let progress = probe.step()?;
-        let after = routes.0.load(Ordering::Relaxed);
-        assert!(after - polls <= 1, "a turn polled unrelated format tasks");
-        match progress {
-            RandomProbeProgress::Compute(work) => {
-                probe.complete(work.execute())?;
-                assert_eq!(routes.0.load(Ordering::Relaxed), after);
-            }
-            RandomProbeProgress::Batch(batch) => {
-                assert_eq!(batch.request_indices, vec![1; FILES]);
-                assert_eq!(after, 3 * FILES);
-                // Includes layout checks and pruning, but no prefix replay.
-                assert!(metadata.1.load(Ordering::Relaxed) < 10 * FILES);
-                return Ok(());
-            }
-            other => panic!("unexpected immediate progress {other:?}"),
-        }
-    }
-    panic!("point lookup stalled");
+    let RandomProbeProgress::Batch(batch) = probe.step_inline()? else {
+        panic!("expected immediate batch");
+    };
+    assert_eq!(batch.request_indices, vec![1; FILES]);
+    assert_eq!(routes.0.load(Ordering::Relaxed), 3 * FILES);
+    // Includes layout checks and pruning, but no prefix replay.
+    assert!(metadata.1.load(Ordering::Relaxed) < 10 * FILES);
+    Ok(())
 }
 
 #[test]

@@ -2,7 +2,7 @@
 //! posting order, duplicates and where the index sits relative to a zone map.
 use super::*;
 use crate::plan::RowRestriction;
-use crate::split::{ResolvedDeleteSource, Splitter, SplitterProgress, WindowedPlan};
+use crate::split::{ResolvedDeleteSource, Splitter, SplitterProgress};
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicI64;
 
@@ -200,7 +200,7 @@ fn split_and_window_keep_the_child_origin_and_residual() -> VortexResult<()> {
     let source = Postings::new(predicate, 7, 8);
     let (child, _) = data(|key| key);
     let plan = Arc::new(Plan::indexed(child, source.clone()));
-    let window = WindowedPlan::slice(&plan, 4..12)?;
+    let window = plan.slice(4..12)?;
     assert_eq!(
         scan_rows(window, request.clone(), ScanOrder::ReverseRowOrdered)?,
         [10, 6]

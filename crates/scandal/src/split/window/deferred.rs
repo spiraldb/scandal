@@ -8,7 +8,6 @@ use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail};
 
-use super::WindowedPlan;
 use crate::format::ExpansionRequest;
 use crate::plan::{
     AsyncLeafNode, ExpansionScope, FieldMask, IoContext, LazyNode, Plan, RowSet, RowSpan,
@@ -85,7 +84,7 @@ impl LazyNode for Window<dyn LazyNode> {
             if actual != Some(rows) {
                 vortex_bail!("lazy window lost its physical row coordinates");
             }
-            let data = WindowedPlan::slice(&expanded, self.rows.clone())?;
+            let data = expanded.slice(self.rows.clone())?;
             // A request-level mask belongs to the slice, not to the parent file.
             Ok(match request.deletes() {
                 Some(deletes) => Arc::new(Plan::deleted(data, Arc::clone(deletes))),

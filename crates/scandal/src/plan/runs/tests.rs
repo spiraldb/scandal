@@ -14,7 +14,7 @@ use crate::plan::{
 };
 use crate::plan::{PartitionSequence, RowDomain, SeekGranularity};
 use crate::scan::frontier::PartitionRun;
-use crate::split::{ExpansionDepth, Splitter, SplitterProgress, WindowedPlan};
+use crate::split::{ExpansionDepth, Splitter, SplitterProgress};
 
 #[derive(Debug, Default)]
 struct UnevenSequence {
@@ -284,7 +284,7 @@ fn sequence_errors_survive_splitting_and_windowing() -> VortexResult<()> {
         .step()?;
     assert!(matches!(deferred, SplitterProgress::Done(parts) if parts.len() == 1));
 
-    let window = WindowedPlan::slice(&plan, 2..8)?;
+    let window = plan.slice(2..8)?;
     let Plan::Concat(PartitionSequence::OnDemand(seq)) = window.as_ref() else {
         vortex_bail!("expected a sequence window");
     };

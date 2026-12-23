@@ -8,7 +8,7 @@ pub use splitter::{
     ExpansionDepth, Split, Splitter, SplitterBuilder, SplitterProgress, SplitterState,
     SplitterStats,
 };
-pub use window::{ResolvedDeleteSource, WindowedPlan};
+pub use window::ResolvedDeleteSource;
 
 #[cfg(test)]
 mod tests;

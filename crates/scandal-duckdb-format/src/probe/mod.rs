@@ -13,7 +13,6 @@ use scandal::operator::probe::{RandomProbe, RandomProbeBuilder};
 use scandal::operator::probe::{SortedProbe, SortedProbeBuilder, SortedProbeOrderMode};
 use scandal::plan::{ColumnSelection, FieldOrdinal, Plan, RowSet};
 
-use crate::DuckDbSession;
 use crate::catalog::{DuckDbStatsVecExt, DuckDbTableMeta};
 use crate::deser::{MetaReadError, MetadataBlockStore};
 use crate::plan::{DuckDbDatabase, DuckDbPlanBuilder};
@@ -208,10 +207,13 @@ impl DuckDbDatabase {
         let tbl = self.table_on(table_name, &scheduler)?;
         cache.check_scheduler(&scheduler)?;
         let plan = tbl.random_probe_plan(self.object_id(), self.metadata_store())?;
-        Ok(
-            RandomProbe::builder_files_with_cache(vec![plan], proj_cols, None, scheduler, cache)
-                .with_session(DuckDbSession::new()),
-        )
+        Ok(RandomProbe::builder_files_with_cache(
+            vec![plan],
+            proj_cols,
+            None,
+            scheduler,
+            cache,
+        ))
     }
 }
 

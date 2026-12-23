@@ -23,7 +23,6 @@ use scandal::plan::{
     FieldMapping, FieldMask, FieldOrdinal, FieldSource, IoContext, MetadataRequest, Plan,
     RemapFieldSource, RowSet, ValueBound, ZoneSource, bound, col, dynamic,
 };
-use scandal::split::WindowedPlan;
 use scandal::{LazyNode, Splitter, SplitterProgress};
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -626,7 +625,7 @@ fn rank_clipped_pages_from_open_without_materializing_key() -> VortexResult<()> 
     // coordinates without probing the same ranking source recursively.
     let mut clipped = plan;
     for i in 0..20 {
-        clipped = WindowedPlan::slice(&clipped, 1..(119 - 2 * i))?;
+        clipped = clipped.slice(1..(119 - 2 * i))?;
     }
     let Plan::Struct { fields, row_count } = clipped.as_ref() else {
         vortex_bail!("expected a clipped struct")

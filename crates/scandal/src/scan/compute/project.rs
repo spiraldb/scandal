@@ -26,7 +26,9 @@ use vortex_functions::select::{FieldSelection, Select};
 use crate::compile::program::DictProjectionNode;
 use crate::compile::{DictPushdownCompiler, ScanProgram, apply_bound_rebound, rebind_bound_expr};
 use crate::morsel::Shared;
-use crate::plan::{ColumnSelection, Emit, Field, FieldOrdinal, Plan, ReadBuffers, RowSet};
+use crate::plan::{
+    BoundFieldExt, ColumnSelection, Emit, Field, FieldOrdinal, Plan, ReadBuffers, RowSet,
+};
 use crate::scan::agg::AggregateBatch;
 use crate::scan::planner::fields::FieldDemand;
 use crate::scan::unnest::execute_unnest_on_decoded_batch;
@@ -549,32 +551,19 @@ fn try_resolve_compiled_dict_target(
     }
 }
 
-fn eval_dict_pushdown_leaf(
+fn wrap_dict_pushdown_values(
     node: &BoundExpression,
     dict: vortex_array::ArrayView<'_, Dict>,
-    col_expr: &BoundExpression,
-    snapshot: &ComputeSnapshot,
+    mut eval_values: ArrayRef,
+    cast_values: impl FnOnce(ArrayRef, &DType, &mut ExecutionCtx) -> VortexResult<ArrayRef>,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    // Unwrap `Shared` so negative-cost kernels (e.g. FSST `byte_length`) run directly on the
-    // uncanonical source without triggering lazy canonicalization.
-    let uncanonical_vals = Shared::unwrap_current(dict.values());
-    let mut eval_values = snapshot.bindings.dictionaries.values.eval_or_insert_with(
-        &uncanonical_vals,
-        col_expr,
-        |raw_vals| {
-            let applied = apply_bound_rebound(raw_vals.clone(), col_expr)?;
-            execute_projected_array(applied, exec_ctx)
-        },
-    )?;
     if node.dtype().is_nullable()
         && !eval_values.dtype().is_nullable()
         && !dict.codes().dtype().is_nullable()
     {
-        eval_values = execute_projected_array(
-            eval_values.cast(eval_values.dtype().as_nullable())?,
-            exec_ctx,
-        )?;
+        let target = eval_values.dtype().as_nullable();
+        eval_values = cast_values(eval_values, &target, exec_ctx)?;
     }
     let mut out_dict_arr = DictArray::try_new(dict.codes().clone(), eval_values)?;
     if dict.has_all_values_referenced() {
@@ -586,6 +575,73 @@ fn eval_dict_pushdown_leaf(
         out_dict = out_dict.cast(node.dtype().clone())?;
     }
     Ok(out_dict)
+}
+
+/// Evaluates a single-column dict-pushable expression directly over `DictArray::values()`,
+/// returning `Ok(Some(dict_out))` when pushdown applies and `Ok(None)` otherwise.
+pub(in crate::scan) fn try_eval_dict_pushdown_canonical(
+    batch: &ArrayRef,
+    expr: &BoundExpression,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    if expr.is_root() || expr.pure_field_path().is_some() {
+        return Ok(None);
+    }
+    let Some((target_arr, col_expr)) = try_resolve_dict_target(expr, batch) else {
+        return Ok(None);
+    };
+    let Some(dict) = target_arr.as_opt::<Dict>() else {
+        return Ok(None);
+    };
+    if !ScanProgram::is_dict_pushable_col_expr(&col_expr, dict.codes().dtype().is_nullable()) {
+        return Ok(None);
+    }
+    // Unwrap `Shared` so negative-cost kernels (e.g. FSST `byte_length`) run directly on the
+    // uncanonical source without triggering lazy canonicalization.
+    let uncanonical_vals = Shared::unwrap_current(dict.values());
+    let eval_values = apply_bound_rebound(uncanonical_vals, &col_expr)?
+        .execute::<Canonical>(exec_ctx)?
+        .into_array();
+    let out = wrap_dict_pushdown_values(
+        expr,
+        dict,
+        eval_values,
+        |vals, target, ctx| {
+            Ok(vals
+                .cast(target.clone())?
+                .execute::<Canonical>(ctx)?
+                .into_array())
+        },
+        exec_ctx,
+    )?;
+    Ok(Some(out))
+}
+
+fn eval_dict_pushdown_leaf(
+    node: &BoundExpression,
+    dict: vortex_array::ArrayView<'_, Dict>,
+    col_expr: &BoundExpression,
+    snapshot: &ComputeSnapshot,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    // Unwrap `Shared` so negative-cost kernels (e.g. FSST `byte_length`) run directly on the
+    // uncanonical source without triggering lazy canonicalization.
+    let uncanonical_vals = Shared::unwrap_current(dict.values());
+    let eval_values = snapshot.bindings.dictionaries.values.eval_or_insert_with(
+        &uncanonical_vals,
+        col_expr,
+        |raw_vals| {
+            let applied = apply_bound_rebound(raw_vals.clone(), col_expr)?;
+            execute_projected_array(applied, exec_ctx)
+        },
+    )?;
+    wrap_dict_pushdown_values(
+        node,
+        dict,
+        eval_values,
+        |vals, target, ctx| execute_projected_array(vals.cast(target.clone())?, ctx),
+        exec_ctx,
+    )
 }
 
 fn eval_expr_with_compiled_dict_pushdown(

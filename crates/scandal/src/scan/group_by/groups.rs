@@ -5,16 +5,9 @@
 
 use super::sums::{SlotSum, singleton_sum};
 use super::*;
-use crate::compile::ScanProgram;
-use crate::compile::dict_pushdown::DictPushdownCompiler;
-use crate::morsel::Shared;
-use crate::plan::Field;
 use crate::scan::agg::{AggregateExprCse, ExprUseCounts, unwrap_int_to_f64_cast};
-use vortex_array::arrays::dict::{DictArrayExt, DictArraySlotsExt};
-use vortex_array::arrays::{DictArray, FixedSizeListArray, ListViewArray};
-use vortex_array::scalar_fn::ScalarFnVTableExt;
-use vortex_array::scalar_fn::builtin::get_item::GetItem;
-use vortex_expr::traversal::{NodeExt, Transformed};
+use crate::scan::compute::try_eval_dict_pushdown_canonical;
+use vortex_array::arrays::{FixedSizeListArray, ListViewArray};
 
 /// Stable counting permutation. The output order follows the keys, and rows
 /// within each group keep input order even for order-sensitive functions.
@@ -147,98 +140,13 @@ impl Slots<'_> {
     }
 }
 
-fn try_resolve_dict_target(
-    node: &BoundExpression,
-    batch: &ArrayRef,
-) -> Option<(ArrayRef, BoundExpression)> {
-    let (fp, leaf_expr) = DictPushdownCompiler::rewrite_single_field_path(node)?;
-    let mut cur = batch.clone();
-    for (idx_in_path, part) in fp.parts().iter().enumerate() {
-        if cur.is::<Dict>() {
-            let mut sub_expr = BoundExpression::new_root(cur.dtype().clone());
-            for rem in &fp.parts()[idx_in_path..] {
-                let Field::Name(fname) = rem else {
-                    return None;
-                };
-                sub_expr =
-                    BoundExpression::try_new(GetItem.bind(fname.clone()), [sub_expr]).ok()?;
-            }
-            let rewrapped = leaf_expr
-                .transform_down(|n| {
-                    if n.is_root() {
-                        return Ok(Transformed::yes(sub_expr.clone()));
-                    }
-                    Ok(Transformed::no(n))
-                })
-                .ok()?
-                .into_inner();
-            return Some((cur, rewrapped));
-        }
-        let Field::Name(fname) = part else {
-            return None;
-        };
-        let st = cur.as_opt::<Struct>()?;
-        if cur.dtype().is_nullable()
-            && !matches!(
-                st.struct_validity(),
-                Validity::NonNullable | Validity::AllValid
-            )
-        {
-            return None;
-        }
-        cur = st.unmasked_field_by_name(fname).ok()?.clone();
-    }
-    Some((cur, leaf_expr))
-}
-
-fn try_eval_dict_pushed(
-    batch: &ArrayRef,
-    expr: &BoundExpression,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<ArrayRef>> {
-    if expr.is_root() || expr.pure_field_path().is_some() {
-        return Ok(None);
-    }
-    if let Some((target_arr, col_expr)) = try_resolve_dict_target(expr, batch)
-        && let Some(dict) = target_arr.as_opt::<Dict>()
-        && ScanProgram::is_dict_pushable_col_expr(&col_expr, dict.codes().dtype().is_nullable())
-    {
-        // Unwrap `Shared` so negative-cost kernels (e.g. FSST `byte_length`) run directly on the
-        // uncanonical source without triggering lazy canonicalization.
-        let uncanonical_vals = Shared::unwrap_current(dict.values());
-        let applied = apply_bound_rebound(uncanonical_vals, &col_expr)?;
-        let mut eval_values = applied.execute::<Canonical>(ctx)?.into_array();
-        if expr.dtype().is_nullable()
-            && !eval_values.dtype().is_nullable()
-            && !dict.codes().dtype().is_nullable()
-        {
-            eval_values = eval_values
-                .cast(eval_values.dtype().as_nullable())?
-                .execute::<Canonical>(ctx)?
-                .into_array();
-        }
-        let mut out_dict_arr = DictArray::try_new(dict.codes().clone(), eval_values)?;
-        if dict.has_all_values_referenced() {
-            // SAFETY: evaluating a per-entry scalar expression preserves 1-to-1 value indexing.
-            out_dict_arr = unsafe { out_dict_arr.set_all_values_referenced(true) };
-        }
-        let mut out_dict = out_dict_arr.into_array();
-        if out_dict.dtype() != expr.dtype() && out_dict.dtype().eq_ignore_nullability(expr.dtype())
-        {
-            out_dict = out_dict.cast(expr.dtype().clone())?;
-        }
-        return Ok(Some(out_dict));
-    }
-    Ok(None)
-}
-
 fn eval_group_by_input(
     batch: &ArrayRef,
     expr: &BoundExpression,
     cse: &mut AggregateExprCse<'_>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let arr = cse.eval_with(batch, expr, &mut try_eval_dict_pushed, ctx)?;
+    let arr = cse.eval_with(batch, expr, &mut try_eval_dict_pushdown_canonical, ctx)?;
     if arr.dtype() == expr.dtype() {
         Ok(arr)
     } else if arr.dtype().eq_ignore_nullability(expr.dtype()) {
@@ -261,7 +169,7 @@ fn eval_expr_preserving_dict(
     expr: &BoundExpression,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    if let Some(pushed) = try_eval_dict_pushed(batch, expr, ctx)? {
+    if let Some(pushed) = try_eval_dict_pushdown_canonical(batch, expr, ctx)? {
         return Ok(pushed);
     }
     eval_expr_preserving_encoding(batch, expr)
@@ -339,11 +247,13 @@ pub(super) fn singleton_groups(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::morsel::Shared;
     use vortex_array::aggregate_fn::combined::PairOptions;
     use vortex_array::aggregate_fn::fns::mean::Mean;
     use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
     use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
-    use vortex_array::arrays::VarBinViewArray;
+    use vortex_array::arrays::{DictArray, VarBinViewArray};
+    use vortex_array::scalar_fn::ScalarFnVTableExt;
     use vortex_expr::root;
     use vortex_session::VortexSession;
 

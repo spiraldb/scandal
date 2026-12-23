@@ -5,7 +5,6 @@ use vortex_array::dtype::{DType, Nullability};
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_ensure};
 
-use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::ListMapping;
 use crate::plan::combinators::ConstantLeaf;
 use crate::plan::{ColumnSelection, DecodeContext, IoRequest, LeafNode, Plan, ReadBuffers, RowSet};
@@ -87,8 +86,6 @@ fn sparse_winners_fetch_every_offset_and_validity_row_used_by_list_decode() -> V
         0,
         &mut lists,
         &ReadBuffers::empty(),
-        &CanonicalSlots::new(),
-        &mut ColumnCache::new(),
         &mut ctx,
     )?);
     lists.clear_unresolved();
@@ -102,17 +99,21 @@ fn sparse_winners_fetch_every_offset_and_validity_row_used_by_list_decode() -> V
         &mut Vec::new(),
     )?;
     assert!(!lists.has_unresolved());
-    let mut chunks = Vec::new();
-    MergePlanIo::decode_scalar_col_chunks(
+    let mut out_cols = vec![Vec::new()];
+    MergePlanIo::decode_projected_col_chunks(
         &list,
         &winners,
+        &[crate::plan::FieldOrdinal(0)],
+        &ColumnSelection::all(),
+        true,
+        0,
+        &mut lists,
         &ReadBuffers::empty(),
-        &CanonicalSlots::new(),
-        &mut ColumnCache::new(),
-        &mut chunks,
+        &mut ctx,
+        &mut out_cols,
     )?;
-    assert_eq!(chunks[0].len(), 2);
-    assert_eq!(chunks[0].dtype(), list.dtype());
+    assert_eq!(out_cols[0][0].len(), 2);
+    assert_eq!(out_cols[0][0].dtype(), list.dtype());
     Ok(())
 }
 
@@ -216,8 +217,6 @@ fn two_phase_list_window_reads_only_selected_offsets_and_elements() -> VortexRes
         0,
         &mut lists,
         &ReadBuffers::empty(),
-        &CanonicalSlots::new(),
-        &mut ColumnCache::new(),
         &mut ctx,
     )?);
     lists.clear_unresolved();
@@ -245,11 +244,10 @@ fn two_phase_list_window_reads_only_selected_offsets_and_elements() -> VortexRes
         &winners,
         &[crate::plan::FieldOrdinal(0)],
         &ColumnSelection::all(),
+        true,
         0,
-        &lists,
+        &mut lists,
         &ReadBuffers::empty(),
-        &CanonicalSlots::new(),
-        &mut ColumnCache::new(),
         &mut ctx,
         &mut out_cols,
     )?;

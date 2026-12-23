@@ -360,9 +360,8 @@ fn shredded_pack_mixed_offset_index_fragmented_bitmap() -> VortexResult<()> {
         })
         .collect::<VortexResult<Vec<_>>>()?;
     let bufs = ReadBuffers::from_entries(entries);
-    let slots = scandal::CanonicalSlots::new();
     let mut col_cache = scandal::ColumnCache::new();
-    let mut decode_cx = DecodeContext::new(&slots, &mut col_cache);
+    let mut decode_cx = DecodeContext::new(&mut col_cache);
 
     let out = pack.decode(&rows, &bufs, &mut decode_cx)?;
     let mut ctx = session.create_execution_ctx();
@@ -1031,9 +1030,8 @@ fn shredded_pack_windowed_cached_dict_and_unfetched_prefix_pages() -> VortexResu
                 })
                 .collect::<VortexResult<Vec<_>>>()?;
             let bufs = ReadBuffers::from_entries(entries);
-            let slots = scandal::CanonicalSlots::new();
             let mut col_cache = scandal::ColumnCache::new();
-            let mut decode_cx = DecodeContext::new(&slots, &mut col_cache);
+            let mut decode_cx = DecodeContext::new(&mut col_cache);
             leaf.decode(rows, &bufs, &mut decode_cx)
         };
 

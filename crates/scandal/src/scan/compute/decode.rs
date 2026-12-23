@@ -150,7 +150,8 @@ pub(crate) fn decode_plan_at_plan_path(
 pub(super) struct DecodeBindings<'a> {
     cache_root_fields: bool,
     shared_owner: bool,
-    pub(super) canonical_slots: &'a CanonicalSlots,
+    pub(super) skip_root_validity: bool,
+    pub(super) canonical_slots: Option<&'a CanonicalSlots>,
     pub(super) program: Option<&'a ScanProgram>,
 }
 
@@ -159,13 +160,20 @@ impl<'a> DecodeBindings<'a> {
         Self {
             cache_root_fields: true,
             shared_owner: false,
-            canonical_slots: &snapshot.bindings.dictionaries.values,
+            skip_root_validity: false,
+            canonical_slots: Some(&snapshot.bindings.dictionaries.values),
             program: Some(&snapshot.bindings.program),
         }
     }
 
     pub(super) const fn with_shared_owner(mut self, shared_owner: bool) -> Self {
         self.shared_owner = shared_owner;
+        self
+    }
+
+    #[cfg(feature = "merge")]
+    pub(super) const fn without_root_validity(mut self) -> Self {
+        self.skip_root_validity = true;
         self
     }
 
@@ -186,11 +194,12 @@ impl<'a> DecodeBindings<'a> {
         crate::plan::projection::project_array(array, &output, true, ctx)
     }
 
-    pub(super) fn positional(canonical_slots: &'a CanonicalSlots) -> Self {
+    pub(super) fn positional() -> Self {
         Self {
-            canonical_slots,
+            canonical_slots: None,
             cache_root_fields: false,
             shared_owner: false,
+            skip_root_validity: false,
             program: None,
         }
     }
@@ -269,9 +278,8 @@ impl Decoder<'_> {
                     .project_leaf(array, scope.masks, scope.is_root(), self.ctx)
             }
             Plan::Leaf(leaf) => {
-                let mut cx =
-                    DecodeContext::new(self.bindings.canonical_slots, &mut self.cache.col_cache)
-                        .with_shared_owner(self.bindings.shared_owner);
+                let mut cx = DecodeContext::new(&mut self.cache.col_cache)
+                    .with_shared_owner(self.bindings.shared_owner);
                 let array = leaf.decode(scope.rows, self.buffers, &mut cx)?;
                 self.bindings
                     .project_leaf(array, scope.masks, scope.is_root(), self.ctx)

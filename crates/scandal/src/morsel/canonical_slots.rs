@@ -7,13 +7,8 @@
 //! file plans even if external callers reuse `ShareId`s, while capping resident entries across
 //! multi-hundred-file scans.
 
-use std::collections::VecDeque;
-use std::mem;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-use parking_lot::{Mutex, RwLock};
-use rustc_hash::FxHashMap;
 use vortex_array::ArrayRef;
 use vortex_array::arrays::extension::{Extension, ExtensionArrayExt};
 use vortex_array::dtype::DType;
@@ -22,10 +17,10 @@ use vortex_array::expr::BoundExpression;
 use crate::kernel::cardinality::AtomicGroupByCardinalityPolicy;
 use crate::morsel::shared::{Shared, SharedArrayExt, SharedArraySlotsExt};
 use crate::plan::{Plan, ShareId};
+use crate::sync::sharded_fifo::{FifoByteBudget, ShardedFifoCache, SingleflightCell, SizedEntry};
 
 /// Number of cache-line-padded shards in [`CanonicalSlots`].
 const NUM_SHARDS: usize = 64;
-const SHARD_MASK: usize = NUM_SHARDS - 1;
 
 /// Maximum number of canonicalized dictionary `values` arrays retained concurrently per shard
 /// before FIFO eviction reclaims the oldest entry.
@@ -39,6 +34,9 @@ pub(crate) const MAX_CANONICAL_SLOTS: usize = NUM_SHARDS * MAX_CANONICAL_SLOTS_P
 /// Default byte budget for cached canonical dictionary `values` arrays (`64 MiB`).
 /// Prevents multi-hundred-file scans with large string dictionaries from pinning gigabytes in RAM.
 pub(crate) const DEFAULT_CANONICAL_SLOTS_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+const MAX_DYNAMIC_CONJUNCT_CACHE_ENTRIES: usize = 256;
+const MAX_DICT_GROUP_META_ENTRIES: usize = 256;
 
 type RawValuesKey = (ShareId, usize);
 
@@ -67,9 +65,6 @@ pub(crate) struct DynamicConjunctSnapshot {
     pub(crate) needs_canonical_utf8: bool,
 }
 
-const MAX_DYNAMIC_CONJUNCT_CACHE_ENTRIES: usize = 256;
-const MAX_DICT_GROUP_META_ENTRIES: usize = 256;
-
 #[derive(Debug)]
 struct DictGroupMetaEntry {
     /// Pinned dictionary values array so `source.addr()` cannot experience ABA reuse while cached.
@@ -87,29 +82,11 @@ impl DictGroupMetaEntry {
     }
 }
 
-#[derive(Debug, Default)]
-struct DictGroupMetaCache {
-    map: FxHashMap<usize, DictGroupMetaEntry>,
-    fifo: VecDeque<usize>,
-}
-
-#[derive(Debug)]
-struct SlotCell {
-    /// Pinned source `values` array: keeps `source.addr()` allocated on the heap for as long as
-    /// this cell remains in `CanonicalSlots`, making allocator ABA reuse impossible while cached.
-    source: ArrayRef,
-    value: OnceLock<ArrayRef>,
-    nbytes: AtomicUsize,
-    init: Mutex<()>,
-}
-
-impl SlotCell {
-    #[inline]
-    fn matches(&self, values: &ArrayRef) -> bool {
-        self.source.addr() == values.addr()
-            && self.source.len() == values.len()
-            && self.source.dtype() == values.dtype()
-    }
+#[inline]
+fn array_pin_matches(source: &ArrayRef, values: &ArrayRef) -> bool {
+    source.addr() == values.addr()
+        && source.len() == values.len()
+        && source.dtype() == values.dtype()
 }
 
 #[inline]
@@ -125,139 +102,55 @@ fn retained_array_bytes(array: &ArrayRef) -> usize {
     }
 }
 
-#[derive(Debug)]
-struct RawSlotCell {
-    /// Pinned `values` `Arc<Plan>` so `Arc::as_ptr(&self.plan)` cannot suffer ABA reuse while cached.
-    plan: Arc<Plan>,
-    value: OnceLock<ArrayRef>,
-    nbytes: AtomicUsize,
-    init: Mutex<()>,
+#[inline]
+fn refresh_shared_bytes(array: &ArrayRef) -> Option<usize> {
+    array.is::<Shared>().then(|| retained_array_bytes(array))
 }
-
-impl RawSlotCell {
-    #[inline]
-    fn matches(&self, values_plan: &Arc<Plan>) -> bool {
-        Arc::ptr_eq(&self.plan, values_plan)
-    }
-}
-
-#[derive(Debug, Default)]
-struct CanonicalShardState {
-    raw_map: FxHashMap<RawValuesKey, Arc<RawSlotCell>>,
-    raw_fifo: VecDeque<RawValuesKey>,
-    eval_map: FxHashMap<DictEvalSlotKey, Arc<SlotCell>>,
-    eval_fifo: VecDeque<DictEvalSlotKey>,
-}
-
-enum PendingSlot {
-    Raw {
-        key: RawValuesKey,
-        cell: Arc<RawSlotCell>,
-    },
-    Eval {
-        key: DictEvalSlotKey,
-        cell: Arc<SlotCell>,
-    },
-}
-
-struct SlotInitGuard<'a> {
-    slots: &'a CanonicalSlots,
-    shard_idx: usize,
-    pending: Option<PendingSlot>,
-}
-
-impl SlotInitGuard<'_> {
-    fn disarm(&mut self) {
-        self.pending = None;
-    }
-}
-
-impl Drop for SlotInitGuard<'_> {
-    fn drop(&mut self) {
-        let Some(pending) = self.pending.take() else {
-            return;
-        };
-        match pending {
-            PendingSlot::Raw { key, cell } => {
-                let removed = {
-                    let mut guard = self.slots.shards()[self.shard_idx].state.write();
-                    if guard
-                        .raw_map
-                        .get(&key)
-                        .is_some_and(|c| Arc::ptr_eq(c, &cell))
-                    {
-                        guard.raw_fifo.retain(|k| *k != key);
-                        guard.raw_map.remove(&key)
-                    } else {
-                        None
-                    }
-                };
-                drop(removed);
-                drop(cell);
-            }
-            PendingSlot::Eval { key, cell } => {
-                let removed = {
-                    let mut guard = self.slots.shards()[self.shard_idx].state.write();
-                    if guard
-                        .eval_map
-                        .get(&key)
-                        .is_some_and(|c| Arc::ptr_eq(c, &cell))
-                    {
-                        guard.eval_fifo.retain(|k| *k != key);
-                        guard.eval_map.remove(&key)
-                    } else {
-                        None
-                    }
-                };
-                drop(removed);
-                drop(cell);
-            }
-        }
-    }
-}
-
-#[repr(align(128))]
-#[derive(Debug, Default)]
-struct CanonicalShard {
-    state: RwLock<CanonicalShardState>,
-}
-
-type DynamicConjunctCache = RwLock<FxHashMap<(usize, u64), Arc<DynamicConjunctSnapshot>>>;
 
 /// Scan-scoped singleflight cache of canonicalized and pushdown-evaluated `Plan::Dict` `values` arrays.
 #[derive(Debug)]
 pub struct CanonicalSlots {
-    shards: OnceLock<Box<[CanonicalShard]>>,
-    retained_bytes: AtomicUsize,
-    budget_bytes: usize,
-    closed: AtomicBool,
-    dynamic_conjuncts: OnceLock<DynamicConjunctCache>,
-    dict_group_meta: OnceLock<RwLock<DictGroupMetaCache>>,
+    budget: Arc<FifoByteBudget>,
+    raw: ShardedFifoCache<RawValuesKey, Arc<SingleflightCell<Arc<Plan>, ArrayRef>>>,
+    eval: ShardedFifoCache<DictEvalSlotKey, Arc<SingleflightCell<ArrayRef, ArrayRef>>>,
+    dynamic_conjuncts: ShardedFifoCache<(usize, u64), SizedEntry<Arc<DynamicConjunctSnapshot>>>,
+    dict_group_meta: ShardedFifoCache<usize, SizedEntry<DictGroupMetaEntry>>,
     group_by_policy: AtomicGroupByCardinalityPolicy,
 }
 
 impl Default for CanonicalSlots {
     fn default() -> Self {
-        Self {
-            shards: OnceLock::new(),
-            retained_bytes: AtomicUsize::new(0),
-            budget_bytes: DEFAULT_CANONICAL_SLOTS_BUDGET_BYTES,
-            closed: AtomicBool::new(false),
-            dynamic_conjuncts: OnceLock::new(),
-            dict_group_meta: OnceLock::new(),
-            group_by_policy: AtomicGroupByCardinalityPolicy::new(),
-        }
+        Self::with_budget_bytes_inner(DEFAULT_CANONICAL_SLOTS_BUDGET_BYTES)
     }
 }
 
 impl CanonicalSlots {
-    fn initialized(&self) -> &[CanonicalShard] {
-        self.shards.get().map_or(&[], AsRef::as_ref)
-    }
-
-    fn shards(&self) -> &[CanonicalShard] {
-        self.shards
-            .get_or_init(|| (0..NUM_SHARDS).map(|_| CanonicalShard::default()).collect())
+    fn with_budget_bytes_inner(budget_bytes: usize) -> Self {
+        let budget = Arc::new(FifoByteBudget::new(budget_bytes));
+        Self {
+            raw: ShardedFifoCache::new(
+                NUM_SHARDS,
+                MAX_CANONICAL_SLOTS_PER_SHARD,
+                Arc::clone(&budget),
+            ),
+            eval: ShardedFifoCache::new(
+                NUM_SHARDS,
+                MAX_CANONICAL_SLOTS_PER_SHARD,
+                Arc::clone(&budget),
+            ),
+            dynamic_conjuncts: ShardedFifoCache::new(
+                1,
+                MAX_DYNAMIC_CONJUNCT_CACHE_ENTRIES,
+                Arc::clone(&budget),
+            ),
+            dict_group_meta: ShardedFifoCache::new(
+                1,
+                MAX_DICT_GROUP_META_ENTRIES,
+                Arc::clone(&budget),
+            ),
+            budget,
+            group_by_policy: AtomicGroupByCardinalityPolicy::new(),
+        }
     }
 
     /// Creates an empty `CanonicalSlots` cache.
@@ -270,164 +163,32 @@ impl CanonicalSlots {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn with_budget_bytes(budget_bytes: usize) -> Self {
-        Self {
-            shards: OnceLock::new(),
-            retained_bytes: AtomicUsize::new(0),
-            budget_bytes,
-            closed: AtomicBool::new(false),
-            dynamic_conjuncts: OnceLock::new(),
-            dict_group_meta: OnceLock::new(),
-            group_by_policy: AtomicGroupByCardinalityPolicy::new(),
-        }
+        Self::with_budget_bytes_inner(budget_bytes)
     }
 
     /// Returns the total bytes currently accounted across all cached maps.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn retained_bytes(&self) -> usize {
-        self.retained_bytes.load(Ordering::Acquire)
-    }
-
-    #[inline]
-    fn sub_retained(&self, bytes: usize) {
-        if bytes > 0 {
-            self.retained_bytes.fetch_sub(bytes, Ordering::AcqRel);
-        }
-    }
-
-    #[inline]
-    fn add_retained(&self, bytes: usize) {
-        if bytes > 0 {
-            self.retained_bytes.fetch_add(bytes, Ordering::AcqRel);
-        }
-    }
-
-    #[inline]
-    fn shard_idx(share_id: ShareId) -> usize {
-        (share_id.0 as usize) & SHARD_MASK
-    }
-
-    #[inline]
-    fn eval_shard_idx(values: &ArrayRef) -> usize {
-        (values.addr() >> 6) & SHARD_MASK
+        self.budget.retained_bytes()
     }
 
     /// Returns the number of currently cached raw decoded dictionary `values` entries.
     #[must_use]
     pub fn raw_len(&self) -> usize {
-        self.initialized()
-            .iter()
-            .map(|s| s.state.read().raw_map.len())
-            .sum()
+        self.raw.len()
     }
 
     /// Returns the number of currently cached pushdown-evaluated dictionary `values` entries.
     #[must_use]
     pub fn eval_len(&self) -> usize {
-        self.initialized()
-            .iter()
-            .map(|s| s.state.read().eval_map.len())
-            .sum()
+        self.eval.len()
     }
 
     /// Returns `true` when zero dictionary entries are cached across all tables.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.initialized().iter().all(|s| {
-            let guard = s.state.read();
-            guard.raw_map.is_empty() && guard.eval_map.is_empty()
-        })
-    }
-
-    fn evict_overflow(&self, start_shard: usize) {
-        let shards = self.initialized();
-        if shards.is_empty() {
-            return;
-        }
-        for offset in 0..shards.len() {
-            if self.retained_bytes.load(Ordering::Acquire) <= self.budget_bytes {
-                return;
-            }
-            let idx = (start_shard + offset) % shards.len();
-            let mut evicted_cells: Vec<Arc<SlotCell>> = Vec::new();
-            let mut evicted_raw: Vec<Arc<RawSlotCell>> = Vec::new();
-            {
-                let mut guard = shards[idx].state.write();
-                while self.retained_bytes.load(Ordering::Acquire) > self.budget_bytes {
-                    let mut progressed = false;
-                    if let Some(old_key) = guard.raw_fifo.pop_front() {
-                        progressed = true;
-                        if let Some(removed) = guard.raw_map.remove(&old_key) {
-                            self.sub_retained(removed.nbytes.swap(0, Ordering::AcqRel));
-                            evicted_raw.push(removed);
-                        }
-                        if self.retained_bytes.load(Ordering::Acquire) <= self.budget_bytes {
-                            break;
-                        }
-                    }
-                    if let Some(old_key) = guard.eval_fifo.pop_front() {
-                        progressed = true;
-                        if let Some(removed) = guard.eval_map.remove(&old_key) {
-                            self.sub_retained(removed.nbytes.swap(0, Ordering::AcqRel));
-                            evicted_cells.push(removed);
-                        }
-                    }
-                    if !progressed {
-                        break;
-                    }
-                }
-            }
-            drop(evicted_cells);
-            drop(evicted_raw);
-        }
-    }
-
-    fn refresh_raw_bytes(
-        &self,
-        shard_idx: usize,
-        key: &RawValuesKey,
-        cell: &Arc<RawSlotCell>,
-        arr: &ArrayRef,
-    ) {
-        if !arr.is::<Shared>() {
-            return;
-        }
-        let prev = cell.nbytes.load(Ordering::Acquire);
-        if prev == 0 {
-            return;
-        }
-        let current = retained_array_bytes(arr);
-        if current <= prev {
-            return;
-        }
-        let over_budget = {
-            let guard = self.shards()[shard_idx].state.read();
-            if guard.raw_map.get(key).is_some_and(|c| Arc::ptr_eq(c, cell)) {
-                let mut observed = cell.nbytes.load(Ordering::Acquire);
-                loop {
-                    if observed == 0 || current <= observed {
-                        break false;
-                    }
-                    match cell.nbytes.compare_exchange_weak(
-                        observed,
-                        current,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => {
-                            self.add_retained(current - observed);
-                            break self.retained_bytes.load(Ordering::Acquire) > self.budget_bytes;
-                        }
-                        Err(actual) => observed = actual,
-                    }
-                }
-            } else {
-                false
-            }
-        };
-        if over_budget {
-            self.evict_overflow(shard_idx);
-        }
+        self.raw.is_empty() && self.eval.is_empty()
     }
 
     /// Decodes or returns the cached uncanonical `values` array for `(share_id, values_plan)`
@@ -443,117 +204,18 @@ impl CanonicalSlots {
         F: FnOnce() -> Result<ArrayRef, E>,
     {
         let key = (share_id, Arc::as_ptr(values_plan) as usize);
-        let shard_idx = Self::shard_idx(share_id);
-        let Some(shard) = self.shards().get(shard_idx) else {
-            return decode();
-        };
-        let fast = shard
-            .state
-            .read()
-            .raw_map
-            .get(&key)
-            .filter(|c| c.matches(values_plan))
-            .cloned();
-        let cell = match fast {
-            Some(existing) => existing,
-            None => {
-                let mut evicted: Vec<Arc<RawSlotCell>> = Vec::new();
-                let inserted = {
-                    let mut guard = shard.state.write();
-                    if self.is_closed() {
-                        drop(guard);
-                        return decode();
-                    }
-                    if let Some(existing) =
-                        guard.raw_map.get(&key).filter(|c| c.matches(values_plan))
-                    {
-                        Arc::clone(existing)
-                    } else {
-                        while guard.raw_map.len() >= MAX_CANONICAL_SLOTS_PER_SHARD {
-                            let Some(old_key) = guard.raw_fifo.pop_front() else {
-                                break;
-                            };
-                            if let Some(removed) = guard.raw_map.remove(&old_key) {
-                                self.sub_retained(removed.nbytes.swap(0, Ordering::AcqRel));
-                                evicted.push(removed);
-                            }
-                        }
-                        let fresh = Arc::new(RawSlotCell {
-                            plan: Arc::clone(values_plan),
-                            value: OnceLock::new(),
-                            nbytes: AtomicUsize::new(0),
-                            init: Mutex::new(()),
-                        });
-                        if let Some(replaced) = guard.raw_map.insert(key, Arc::clone(&fresh)) {
-                            self.sub_retained(replaced.nbytes.swap(0, Ordering::AcqRel));
-                            evicted.push(replaced);
-                        } else {
-                            guard.raw_fifo.push_back(key);
-                        }
-                        fresh
-                    }
-                };
-                drop(evicted);
-                inserted
-            }
-        };
-        if let Some(existing) = cell.value.get() {
-            let cloned = existing.clone();
-            self.refresh_raw_bytes(shard_idx, &key, &cell, &cloned);
-            return Ok(cloned);
-        }
-        let mut cleanup = SlotInitGuard {
-            slots: self,
-            shard_idx,
-            pending: None,
-        };
-        let _guard = cell.init.lock();
-        if let Some(existing) = cell.value.get() {
-            let cloned = existing.clone();
-            self.refresh_raw_bytes(shard_idx, &key, &cell, &cloned);
-            return Ok(cloned);
-        }
-        cleanup.pending = Some(PendingSlot::Raw {
+        let shard_idx = share_id.0 as usize;
+        let (decoded, still_over) = self.raw.get_or_try_init_singleflight(
             key,
-            cell: Arc::clone(&cell),
-        });
-        let decoded = decode()?;
-        let _ = cell.value.set(decoded.clone());
-        let entry_bytes = retained_array_bytes(&decoded);
-        cleanup.disarm();
-        if entry_bytes > self.budget_bytes {
-            let removed = {
-                let mut guard = shard.state.write();
-                if guard
-                    .raw_map
-                    .get(&key)
-                    .is_some_and(|c| Arc::ptr_eq(c, &cell))
-                {
-                    guard.raw_fifo.retain(|k| *k != key);
-                    guard.raw_map.remove(&key)
-                } else {
-                    None
-                }
-            };
-            drop(removed);
-        } else {
-            let accounted = {
-                let guard = shard.state.read();
-                if guard
-                    .raw_map
-                    .get(&key)
-                    .is_some_and(|c| Arc::ptr_eq(c, &cell))
-                {
-                    cell.nbytes.store(entry_bytes, Ordering::Release);
-                    self.add_retained(entry_bytes);
-                    true
-                } else {
-                    false
-                }
-            };
-            if accounted && self.retained_bytes.load(Ordering::Acquire) > self.budget_bytes {
-                self.evict_overflow(shard_idx);
-            }
+            shard_idx,
+            |pin| Arc::ptr_eq(pin, values_plan),
+            || Arc::clone(values_plan),
+            decode,
+            retained_array_bytes,
+            Some(refresh_shared_bytes),
+        )?;
+        if still_over {
+            self.eval.evict_overflow(shard_idx);
         }
         Ok(decoded)
     }
@@ -607,136 +269,35 @@ impl CanonicalSlots {
             expr: expr.clone(),
             dyn_gen,
         };
-        let shard_idx = Self::eval_shard_idx(storage_values);
-        let Some(shard) = self.shards().get(shard_idx) else {
-            return evaluate(storage_values);
-        };
-        let fast = shard
-            .state
-            .read()
-            .eval_map
-            .get(&key)
-            .filter(|c| c.matches(storage_values))
-            .cloned();
-        let cell = match fast {
-            Some(existing) => existing,
-            None => {
-                let mut evicted: Vec<Arc<SlotCell>> = Vec::new();
-                let inserted = {
-                    let mut guard = shard.state.write();
-                    if self.is_closed() {
-                        drop(guard);
-                        return evaluate(storage_values);
-                    }
-                    if let Some(existing) = guard
-                        .eval_map
-                        .get(&key)
-                        .filter(|c| c.matches(storage_values))
-                    {
-                        Arc::clone(existing)
-                    } else {
-                        while guard.eval_map.len() >= MAX_CANONICAL_SLOTS_PER_SHARD {
-                            let Some(old_key) = guard.eval_fifo.pop_front() else {
-                                break;
-                            };
-                            if let Some(removed) = guard.eval_map.remove(&old_key) {
-                                self.sub_retained(removed.nbytes.swap(0, Ordering::AcqRel));
-                                evicted.push(removed);
-                            }
-                        }
-                        let fresh = Arc::new(SlotCell {
-                            source: storage_values.clone(),
-                            value: OnceLock::new(),
-                            nbytes: AtomicUsize::new(0),
-                            init: Mutex::new(()),
-                        });
-                        if let Some(replaced) =
-                            guard.eval_map.insert(key.clone(), Arc::clone(&fresh))
-                        {
-                            self.sub_retained(replaced.nbytes.swap(0, Ordering::AcqRel));
-                            evicted.push(replaced);
-                        } else {
-                            guard.eval_fifo.push_back(key.clone());
-                        }
-                        fresh
-                    }
-                };
-                drop(evicted);
-                inserted
-            }
-        };
-        if let Some(existing) = cell.value.get() {
-            return Ok(existing.clone());
-        }
-        let mut cleanup = SlotInitGuard {
-            slots: self,
+        let shard_idx = storage_values.addr() >> 6;
+        let (evaluated, still_over) = self.eval.get_or_try_init_singleflight(
+            key,
             shard_idx,
-            pending: None,
-        };
-        let _guard = cell.init.lock();
-        if let Some(existing) = cell.value.get() {
-            return Ok(existing.clone());
-        }
-        cleanup.pending = Some(PendingSlot::Eval {
-            key: key.clone(),
-            cell: Arc::clone(&cell),
-        });
-        let evaluated = evaluate(storage_values)?;
-        let _ = cell.value.set(evaluated.clone());
-        let entry_bytes =
-            retained_array_bytes(storage_values).saturating_add(retained_array_bytes(&evaluated));
-        cleanup.disarm();
-        if entry_bytes > self.budget_bytes {
-            let removed = {
-                let mut guard = shard.state.write();
-                if guard
-                    .eval_map
-                    .get(&key)
-                    .is_some_and(|c| Arc::ptr_eq(c, &cell))
-                {
-                    guard.eval_fifo.retain(|k| *k != key);
-                    guard.eval_map.remove(&key)
-                } else {
-                    None
-                }
-            };
-            drop(removed);
-        } else {
-            let accounted = {
-                let guard = shard.state.read();
-                if guard
-                    .eval_map
-                    .get(&key)
-                    .is_some_and(|c| Arc::ptr_eq(c, &cell))
-                {
-                    cell.nbytes.store(entry_bytes, Ordering::Release);
-                    self.add_retained(entry_bytes);
-                    true
-                } else {
-                    false
-                }
-            };
-            if accounted && self.retained_bytes.load(Ordering::Acquire) > self.budget_bytes {
-                self.evict_overflow(shard_idx);
-            }
+            |pin| array_pin_matches(pin, storage_values),
+            || storage_values.clone(),
+            || evaluate(storage_values),
+            |evaluated| {
+                retained_array_bytes(storage_values).saturating_add(retained_array_bytes(evaluated))
+            },
+            None,
+        )?;
+        if still_over {
+            self.raw.evict_overflow(shard_idx);
         }
         Ok(evaluated)
     }
 
     pub(crate) fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.budget.is_closed()
     }
 
     // Close publication before detaching any entries. Previously acquired
     // cells can finish without repopulating the cache or holding a shard.
     pub(crate) fn close(&self) {
-        self.closed.store(true, Ordering::Release);
-        // Serialize retirement with first use. If close wins, publish empty
-        // tables. Otherwise clear synchronizes with each writer under its lock.
-        self.shards.get_or_init(Box::default);
-        self.dynamic_conjuncts.get_or_init(Default::default);
-        self.dict_group_meta.get_or_init(Default::default);
-        self.clear();
+        self.raw.close();
+        self.eval.close();
+        self.dynamic_conjuncts.close();
+        self.dict_group_meta.close();
     }
 
     /// Returns the scan-shared sticky adaptive cardinality policy for grouped aggregation.
@@ -753,11 +314,7 @@ impl CanonicalSlots {
         c_idx: usize,
         dyn_gen: u64,
     ) -> Option<Arc<DynamicConjunctSnapshot>> {
-        self.dynamic_conjuncts
-            .get()?
-            .read()
-            .get(&(c_idx, dyn_gen))
-            .cloned()
+        self.dynamic_conjuncts.get(&(c_idx, dyn_gen), 0)
     }
 
     /// Inserts a dynamic conjunct snapshot for `(c_idx, dyn_gen)` into the bounded cache.
@@ -767,30 +324,18 @@ impl CanonicalSlots {
         dyn_gen: u64,
         snap: Arc<DynamicConjunctSnapshot>,
     ) {
-        if self.is_closed() {
-            return;
-        }
-        let cache = self.dynamic_conjuncts.get_or_init(Default::default);
-        let mut guard = cache.write();
-        if self.is_closed() {
-            return;
-        }
-        if guard.len() >= MAX_DYNAMIC_CONJUNCT_CACHE_ENTRIES {
-            guard.clear();
-        }
-        guard.insert((c_idx, dyn_gen), snap);
+        self.dynamic_conjuncts.insert((c_idx, dyn_gen), snap, 0, 0);
     }
 
     /// Looks up previously cached full-dictionary value hashes for `values` (`O(1)`).
     #[must_use]
     pub(crate) fn get_dict_hashes(&self, values: &ArrayRef) -> Option<Arc<[u64]>> {
-        let cache = self.dict_group_meta.get()?;
-        let guard = cache.read();
-        let entry = guard.map.get(&values.addr())?;
-        entry
-            .matches(values)
-            .then(|| entry.hashes.clone())
-            .flatten()
+        self.dict_group_meta.get_with(&values.addr(), 0, |entry| {
+            entry
+                .matches(values)
+                .then(|| entry.hashes.clone())
+                .flatten()
+        })
     }
 
     /// Returns or computes full-dictionary value hashes keyed by `values.addr()` with ABA-safe pinning.
@@ -803,47 +348,26 @@ impl CanonicalSlots {
             return Ok(hit);
         }
         let computed = compute()?;
-        if self.is_closed() {
-            return Ok(computed);
-        }
-        let cache = self.dict_group_meta.get_or_init(Default::default);
-        let evicted = {
-            let mut guard = cache.write();
-            if self.is_closed() {
-                return Ok(computed);
-            }
-            let addr = values.addr();
-            if let Some(existing) = guard.map.get_mut(&addr)
-                && existing.matches(values)
-            {
-                let stored = existing.hashes.get_or_insert_with(|| Arc::clone(&computed));
-                return Ok(Arc::clone(stored));
-            }
-            let mut evicted = Vec::new();
-            while guard.map.len() >= MAX_DICT_GROUP_META_ENTRIES {
-                let Some(old) = guard.fifo.pop_front() else {
-                    break;
-                };
-                if let Some(removed) = guard.map.remove(&old) {
-                    evicted.push(removed);
-                }
-            }
-            if let Some(replaced) = guard.map.insert(
-                addr,
-                DictGroupMetaEntry {
-                    source: values.clone(),
-                    hashes: Some(Arc::clone(&computed)),
-                    all_valid_and_distinct: None,
-                },
-            ) {
-                evicted.push(replaced);
-            } else {
-                guard.fifo.push_back(addr);
-            }
-            evicted
-        };
-        drop(evicted);
-        Ok(computed)
+        let stored = self.dict_group_meta.update_or_insert(
+            values.addr(),
+            0,
+            |existing| {
+                existing.matches(values).then(|| {
+                    Arc::clone(existing.hashes.get_or_insert_with(|| Arc::clone(&computed)))
+                })
+            },
+            || {
+                (
+                    DictGroupMetaEntry {
+                        source: values.clone(),
+                        hashes: Some(Arc::clone(&computed)),
+                        all_valid_and_distinct: None,
+                    },
+                    Arc::clone(&computed),
+                )
+            },
+        );
+        Ok(stored.unwrap_or(computed))
     }
 
     /// Returns or computes whether `values` is all-valid and globally distinct across entries,
@@ -853,85 +377,44 @@ impl CanonicalSlots {
         values: &ArrayRef,
         compute: impl FnOnce() -> Result<bool, E>,
     ) -> Result<bool, E> {
-        if let Some(cache) = self.dict_group_meta.get() {
-            let guard = cache.read();
-            if let Some(entry) = guard.map.get(&values.addr())
-                && entry.matches(values)
-                && let Some(flag) = entry.all_valid_and_distinct
-            {
-                return Ok(flag);
-            }
+        if let Some(flag) = self.dict_group_meta.get_with(&values.addr(), 0, |entry| {
+            entry
+                .matches(values)
+                .then_some(entry.all_valid_and_distinct)
+                .flatten()
+        }) {
+            return Ok(flag);
         }
         let distinct = compute()?;
-        if self.is_closed() {
-            return Ok(distinct);
-        }
-        let cache = self.dict_group_meta.get_or_init(Default::default);
-        let evicted = {
-            let mut guard = cache.write();
-            if self.is_closed() {
-                return Ok(distinct);
-            }
-            let addr = values.addr();
-            if let Some(existing) = guard.map.get_mut(&addr)
-                && existing.matches(values)
-            {
-                existing.all_valid_and_distinct = Some(distinct);
-                return Ok(distinct);
-            }
-            let mut evicted = Vec::new();
-            while guard.map.len() >= MAX_DICT_GROUP_META_ENTRIES {
-                let Some(old) = guard.fifo.pop_front() else {
-                    break;
-                };
-                if let Some(removed) = guard.map.remove(&old) {
-                    evicted.push(removed);
-                }
-            }
-            if let Some(replaced) = guard.map.insert(
-                addr,
-                DictGroupMetaEntry {
-                    source: values.clone(),
-                    hashes: None,
-                    all_valid_and_distinct: Some(distinct),
-                },
-            ) {
-                evicted.push(replaced);
-            } else {
-                guard.fifo.push_back(addr);
-            }
-            evicted
-        };
-        drop(evicted);
+        let _ = self.dict_group_meta.update_or_insert(
+            values.addr(),
+            0,
+            |existing| {
+                existing.matches(values).then(|| {
+                    existing.all_valid_and_distinct = Some(distinct);
+                })
+            },
+            || {
+                (
+                    DictGroupMetaEntry {
+                        source: values.clone(),
+                        hashes: None,
+                        all_valid_and_distinct: Some(distinct),
+                    },
+                    (),
+                )
+            },
+        );
         Ok(distinct)
     }
 
     /// Non-blockingly clears all cached entries (e.g., on scan completion or `Scan::cancel`),
     /// dropping all pinned `ArrayRef`s and `Arc<Plan>`s outside the internal `RwLock`.
     pub fn clear(&self) {
-        if let Some(dyn_cache) = self.dynamic_conjuncts.get() {
-            let old = mem::take(&mut *dyn_cache.write());
-            drop(old);
-        }
-        if let Some(meta_cache) = self.dict_group_meta.get() {
-            let old = mem::take(&mut *meta_cache.write());
-            drop(old);
-        }
-        for shard in self.initialized() {
-            let old = {
-                let mut guard = shard.state.write();
-                let mut freed = 0usize;
-                for cell in guard.raw_map.values() {
-                    freed = freed.saturating_add(cell.nbytes.swap(0, Ordering::AcqRel));
-                }
-                for cell in guard.eval_map.values() {
-                    freed = freed.saturating_add(cell.nbytes.swap(0, Ordering::AcqRel));
-                }
-                self.sub_retained(freed);
-                mem::take(&mut *guard)
-            };
-            drop(old);
-        }
+        self.dynamic_conjuncts.clear();
+        self.dict_group_meta.clear();
+        self.raw.clear();
+        self.eval.clear();
     }
 }
 
@@ -1142,8 +625,6 @@ mod tests {
 
         use crate::morsel::shared::{Shared, SharedArrayExt};
 
-        // `ConstantArray` is non-canonical and small (~8 bytes), while its canonicalized
-        // `PrimitiveArray<i64>` of length 256 is 2,048 bytes.
         let source = ConstantArray::new(Scalar::from(42i64), 256).into_array();
         let source_bytes = usize::try_from(source.nbytes()).unwrap();
         let canon_bytes = 256 * size_of::<i64>();
@@ -1161,7 +642,6 @@ mod tests {
         assert_eq!(slots.retained_bytes(), source_bytes);
         assert_eq!(slots.raw_len(), 1);
 
-        // Execute `Shared` so it materializes the much larger canonical array inside its OnceLock.
         let mut ctx = ExecutionCtx::new(VortexSession::empty());
         let _ = decoded.clone().execute::<Canonical>(&mut ctx)?;
         assert!(
@@ -1172,8 +652,6 @@ mod tests {
                 .is_some()
         );
 
-        // Subsequent cache hit must observe the larger retained bytes and evict because it now
-        // exceeds `budget`.
         let _ = slots.get_or_decode_values(share_id, &plan, || -> VortexResult<_> {
             panic!("should hit cached Shared cell before eviction")
         })?;
@@ -1200,7 +678,6 @@ mod tests {
         let ext_dt = DType::Extension(ext_dtype.clone());
         let expr = eq(root(), lit(2i32)).bind(storage.dtype())?;
 
-        // Two distinct ExtensionArray wrappers over the exact same `storage` must hit the cache.
         let misses = AtomicUsize::new(0);
         let ext1 = ExtensionArray::try_new(ext_dtype.clone(), storage.clone())?.into_array();
         let ext2 = ExtensionArray::try_new(ext_dtype.clone(), storage.clone())?.into_array();
@@ -1217,8 +694,6 @@ mod tests {
         assert_eq!(r1.addr(), r2.addr());
         assert_eq!(misses.load(Ordering::Relaxed), 1);
 
-        // Storage-keyed `eval_ext_with_gen_or_insert_with` hits the same static entry and
-        // separates distinct dynamic generations cleanly.
         let r3 =
             slots.eval_ext_with_gen_or_insert_with(&storage, Some(&ext_dt), &expr, None, |_| {
                 misses.fetch_add(1, Ordering::Relaxed);

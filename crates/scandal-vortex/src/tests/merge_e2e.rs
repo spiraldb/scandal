@@ -383,11 +383,7 @@ fn drive_merge_to_completion<K: MergeKey>(
     let mut segments = Vec::new();
     let mut merge_io = PumpMetrics::default();
     for _ in 0..4_096 {
-        match merge.step()? {
-            MergeProgress::Compute(work) => {
-                merge.complete(work.execute())?;
-                continue;
-            }
+        match merge.step(ctx)? {
             MergeProgress::PassthroughZone {
                 source_idx,
                 plan,
@@ -834,11 +830,7 @@ fn merge_nullable_keys_guard_passthrough_and_descending_strings() -> VortexResul
     .start()?;
     let mut out_keys: Vec<Option<i64>> = Vec::new();
     loop {
-        match merge_n.step()? {
-            MergeProgress::Compute(work) => {
-                merge_n.complete(work.execute())?;
-                continue;
-            }
+        match merge_n.step(&mut ctx)? {
             MergeProgress::PassthroughZone { .. } => {
                 return Err(vortex_err!(
                     "Zone with has_nulls=true must NEVER emit PassthroughZone!"
@@ -931,11 +923,7 @@ fn merge_nullable_keys_guard_passthrough_and_descending_strings() -> VortexResul
     let mut passthrough_cnt = 0usize;
     let mut merged_rows = 0usize;
     loop {
-        match merge_d.step()? {
-            MergeProgress::Compute(work) => {
-                merge_d.complete(work.execute())?;
-                continue;
-            }
+        match merge_d.step(&mut ctx)? {
             MergeProgress::PassthroughZone {
                 source_row_range, ..
             } => {

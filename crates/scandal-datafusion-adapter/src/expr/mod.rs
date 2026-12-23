@@ -9,7 +9,6 @@ mod membership;
 mod opaque;
 mod string_prefix;
 mod topk;
-mod wrapping_math;
 
 #[cfg(test)]
 mod tests;
@@ -51,8 +50,8 @@ pub(crate) use membership::df_scalar_to_vortex_for_field;
 use membership::try_translate_pure_col_in_list;
 use opaque::DataFusionExprFn;
 pub(crate) use opaque::{expr_contains_opaque, opaque_expr};
+pub(crate) use scandal::expr::{WrappingIntMath, WrappingIntOp, rewrite_wrapping_int_math};
 use string_prefix::{try_translate_substr_prefix, unwrap_lossless_string_binary_casts};
-pub(crate) use wrapping_math::{WrappingIntMath, WrappingIntOp, rewrite_wrapping_int_math};
 
 #[inline]
 fn expr_any(expr: &Arc<dyn PhysicalExpr>) -> &dyn Any {

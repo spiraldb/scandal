@@ -34,14 +34,13 @@ use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
     PhysicalReadResult, ReadTarget,
 };
-use scandal::morsel::{CanonicalSlots, ColumnCache};
+use scandal::morsel::ColumnCache;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
     ColumnSelection, CompareOperator, DecodeContext, Field as MaskStep, FieldMask, FieldOrdinal,
     FieldPath, FloatOrder, IoContext, LeafNode, Plan, ReadBuffers, RowSet, ScalarCompareMode,
     bound,
 };
-use scandal::split::WindowedPlan;
 
 use crate::metadata::pq_err;
 use crate::{
@@ -75,9 +74,8 @@ fn nested_offsets_are_local_to_one_pack_window_in_a_reused_decode_context() -> V
     let session = ParquetSession::new();
     let field = Arc::clone(&meta.schema().fields()[0]);
     let dtype = session.arrow().from_arrow_field(&field)?;
-    let slots = CanonicalSlots::new();
     let mut cache = ColumnCache::new();
-    let mut decode = DecodeContext::new(&slots, &mut cache);
+    let mut decode = DecodeContext::new(&mut cache);
     let mut ctx = session.create_execution_ctx();
     let rows = RowSet::from_range(0..2);
 
@@ -228,9 +226,8 @@ fn shredded_pack_sibling_projections_and_fixed_size_list_skip() -> VortexResult<
         session.clone(),
     );
 
-    let canonical_slots = CanonicalSlots::new();
     let mut col_cache = ColumnCache::new();
-    let mut decode_ctx = DecodeContext::new(&canonical_slots, &mut col_cache);
+    let mut decode_ctx = DecodeContext::new(&mut col_cache);
     let sel_rows = RowSet::from_ranges([10..25, 140..155]);
 
     let indices = Int32Array::from_iter_values((10..25).chain(140..155));
@@ -810,10 +807,7 @@ fn nested_field_mask_prunes_parquet_struct_and_shredded_variant_leaves_with_zero
         .with_file_len(file_len)
         .with_target_morsel_rows(None)
         .build(Arc::clone(&meta))?;
-    for (input, expected, pruned) in [
-        (WindowedPlan::slice(&filtered, 79..224)?, 96, 1),
-        (filtered, 128, 2),
-    ] {
+    for (input, expected, pruned) in [(filtered.slice(79..224)?, 96, 1), (filtered, 128, 2)] {
         let scan = Scan::open_with_scheduler(
             input,
             request.clone(),

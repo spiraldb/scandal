@@ -375,7 +375,7 @@ impl ScanWorker {
             execution.morsel.plan.dtype(),
         ) || live.filter_path(dictionary.top_col, &dictionary.target_path);
         if cached.val_mask.all_true()
-            && !WindowedPlan::dtype(&dictionary.codes_plan).is_nullable()
+            && !dictionary.codes_plan.dtype().is_nullable()
             && dictionary.ancestor_validities.is_empty()
             && !still_needed
         {

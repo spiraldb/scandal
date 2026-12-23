@@ -35,6 +35,7 @@ mod morsel_execution;
 mod partial;
 mod preview;
 mod project;
+pub(in crate::scan) use project::try_eval_dict_pushdown_canonical;
 mod projection;
 pub(super) use projection::{ProjectDependencies, ProjectResume};
 mod reduction;

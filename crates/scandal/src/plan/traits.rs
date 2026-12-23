@@ -10,7 +10,7 @@ pub use crate::io::read_buffers::ReadBuffers;
 pub use crate::kernel::float_extremum::TotalOrderFloatPartial;
 pub use crate::kernel::split_advice::{SeekGranularity, SplitAdvice, SplitCost};
 pub use crate::kernel::{RowSet, SortOrder};
-use crate::morsel::{CanonicalSlots, ColumnCache};
+use crate::morsel::ColumnCache;
 pub use crate::plan::aggregate::AggRequest;
 pub use crate::plan::bounds::{LowerBound, UpperBound, ZoneBounds};
 pub use crate::plan::emit::Emit;
@@ -65,17 +65,15 @@ pub use vortex_functions::expr::{
 /// Plan-facing evaluation context passed to `LeafNode::decode`.
 #[derive(Debug)]
 pub struct DecodeContext<'a> {
-    canonical_slots: &'a CanonicalSlots,
     col_cache: &'a mut ColumnCache,
     shared_owner: bool,
 }
 
 impl<'a> DecodeContext<'a> {
-    /// Creates a new `DecodeContext` with shared `CanonicalSlots` and morsel-local `ColumnCache`.
+    /// Creates a new `DecodeContext` with a morsel-local `ColumnCache`.
     #[must_use]
-    pub fn new(canonical_slots: &'a CanonicalSlots, col_cache: &'a mut ColumnCache) -> Self {
+    pub fn new(col_cache: &'a mut ColumnCache) -> Self {
         Self {
-            canonical_slots,
             col_cache,
             shared_owner: false,
         }
@@ -94,12 +92,6 @@ impl<'a> DecodeContext<'a> {
     #[must_use]
     pub fn shared_owner(&self) -> bool {
         self.shared_owner
-    }
-
-    /// Returns the shared `CanonicalSlots`.
-    #[must_use]
-    pub fn canonical_slots(&self) -> &CanonicalSlots {
-        self.canonical_slots
     }
 
     /// Returns the morsel-local `ColumnCache`.

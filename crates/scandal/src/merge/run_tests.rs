@@ -147,7 +147,7 @@ fn disjoint_prefixes_pass_through_before_overlapping_keys_merge() -> VortexResul
             batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>(),
             expected
         );
-        assert!(matches!(merge.step()?, MergeProgress::Done));
+        assert!(matches!(merge.step_inline()?, MergeProgress::Done));
     }
     Ok(())
 }
@@ -220,7 +220,7 @@ fn sparse_merge_preserves_physical_deletes_across_pruned_partitions() -> VortexR
         batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>(),
         &[1, 3, 5]
     );
-    assert!(matches!(merge.step()?, MergeProgress::Done));
+    assert!(matches!(merge.step_inline()?, MergeProgress::Done));
     Ok(())
 }
 
@@ -279,7 +279,7 @@ fn leading_bound_must_include_full_keys_with_the_same_prefix() -> VortexResult<(
             .clone()
             .execute::<PrimitiveArray>(&mut ctx)?;
         assert_eq!(suffixes.as_slice::<i64>(), expected);
-        assert!(matches!(merge.step()?, MergeProgress::Done));
+        assert!(matches!(merge.step_inline()?, MergeProgress::Done));
     }
     Ok(())
 }

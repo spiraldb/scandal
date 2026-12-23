@@ -82,7 +82,9 @@ pub mod extension {
 mod cpp;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-    let mut session = VortexSession::default();
+    use scandal::session::ScanSessionExt;
+
+    let mut session = VortexSession::default().with_scan_plugins();
     if std::env::var("VORTEX_DUCKDB_ALLOCATOR").as_deref() != Ok("0") {
         session = session.with_allocator(DuckDbAllocator::buffer_allocator());
     }

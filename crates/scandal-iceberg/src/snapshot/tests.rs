@@ -18,7 +18,6 @@ use scandal::plan::{
     RowSet, bound,
 };
 use scandal::plan::{DecodeContext, LeafNode, ReadBuffers};
-use scandal::split::WindowedPlan;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, Nullability, PType};
@@ -50,7 +49,7 @@ async fn deferred_window_keeps_snapshot_offsets_across_prunable_files() -> Vorte
         files.to_vec(),
     )?);
     let plan = Arc::new(Plan::Lazy(Arc::clone(&snapshot) as Arc<dyn LazyNode>));
-    let second = WindowedPlan::slice(&plan, 4..8)?;
+    let second = plan.slice(4..8)?;
     let Plan::Lazy(window) = second.as_ref() else {
         vortex_bail!("expected a deferred snapshot window");
     };

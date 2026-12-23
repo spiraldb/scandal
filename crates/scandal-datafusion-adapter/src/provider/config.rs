@@ -7,9 +7,9 @@ use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::MemoryLimit;
 use scandal::ScanKvCache;
 use scandal::budget::SegmentBudget;
-use scandal::compile::EvidenceEvaluator;
 use scandal::io::{CoalesceConfig, IoLimits};
 use scandal::plan::SortOrder;
+use scandal::session::ScanSessionExt;
 use scandal_tokio::ScanRuntime;
 use vortex::VortexSessionDefault;
 use vortex_session::VortexSession;
@@ -22,11 +22,9 @@ use crate::runtime::DataFusionMemoryAccountant;
 /// should start from this instead of mutating [`default_scandal_session()`].
 #[must_use]
 pub fn new_scandal_session() -> VortexSession {
-    let session = VortexSession::default();
-    vortex_temporal::initialize(&session);
+    let session = VortexSession::default().with_scan_plugins();
     vortex_parquet_variant::initialize(&session);
     vortex_uuid::initialize(&session);
-    EvidenceEvaluator::register_rules(&session);
     crate::expr::register_hash_lookup(&session);
     session
 }

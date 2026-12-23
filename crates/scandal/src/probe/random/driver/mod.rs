@@ -14,21 +14,18 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use rustc_hash::FxHashMap;
+use vortex_array::ExecutionCtx;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
-use vortex_session::VortexSession;
 
 use crate::io::{IoLimits, IoScheduler, IoScope, IoSession};
 use crate::kernel::SortOrder;
-use crate::morsel::CanonicalSlots;
-use crate::operator::{ComputeResult, SerialCompute};
 use crate::plan::{ColumnSelection, DeleteSource, FieldOrdinal, Plan, RowSet, ZoneSource};
 use crate::probe::ProbeCache;
 use crate::probe::projection::{ProbeOutput, ProjectionBatch, ProjectionId};
 use crate::sync::WaitQueue;
 
 use self::chunks::FileEntry;
-use self::compute::RandomOutput;
 use self::prereqs::{Pending, Prerequisites};
 use super::batch::{
     CompositeKey, RandomProbeBatch, RandomProbeProgress, RandomProbeState, RandomProbeStats,
@@ -206,10 +203,6 @@ enum ResolvedWave {
 #[derive(Debug)]
 enum RandomProbePhase {
     Idle,
-    Computing,
-    Preparing(Prerequisites),
-    InvalidWave(VortexError),
-    Batch(RandomProbeBatch),
     Failed(VortexError),
     Resolving {
         cursor: Prerequisites,
@@ -249,8 +242,6 @@ pub struct RandomProbe {
     pub(super) io_scope: IoScope,
     pub(super) io_session: IoSession,
     cache: ProbeCache,
-    canonical_slots: Arc<CanonicalSlots>,
-    compute: SerialCompute<RandomOutput>,
     pub(super) stats: RandomProbeStats,
 }
 
@@ -261,19 +252,12 @@ pub struct RandomProbeBuilder {
     key_schema: Option<KeySchema>,
     io_scope: IoScope,
     cache: ProbeCache,
-    session: Option<VortexSession>,
 }
 impl RandomProbeBuilder {
     /// Bind the key columns for every wave.
     #[must_use]
     pub fn with_key_schema(mut self, key_schema: KeySchema) -> Self {
         self.key_schema = Some(key_schema);
-        self
-    }
-    /// Override the session for [crate::operator::ComputeWork::execute].
-    #[must_use]
-    pub fn with_session(mut self, session: VortexSession) -> Self {
-        self.session = Some(session);
         self
     }
     /// Bind the physical row addresses and create the input queue.
@@ -284,12 +268,7 @@ impl RandomProbeBuilder {
             key_schema,
             io_scope,
             cache,
-            session,
         } = self;
-        let mut compute = SerialCompute::default();
-        if let Some(session) = session {
-            compute.set_session(session);
-        }
         let mut files = Vec::with_capacity(file_plans.len());
         let mut global_cursor = 0_u64;
         cache.check_scheduler(io_scope.scheduler())?;
@@ -320,8 +299,6 @@ impl RandomProbeBuilder {
             io_scope,
             io_session,
             cache,
-            canonical_slots: Arc::default(),
-            compute,
             stats: RandomProbeStats::default(),
         })
     }
@@ -400,7 +377,6 @@ impl RandomProbe {
             key_schema,
             io_scope,
             cache,
-            session: None,
         }
     }
 
@@ -424,9 +400,6 @@ impl RandomProbe {
         if let RandomProbePhase::Failed(error) = &self.phase {
             return Err(error.clone());
         }
-        self.compute
-            .check_live()
-            .inspect_err(|e| self.fail(e.clone()))?;
         if self.finished_input {
             vortex_bail!("cannot submit a wave after RandomProbe::finish_input()");
         }
@@ -479,36 +452,34 @@ impl RandomProbe {
     }
 
     /// Advances the sans-IO `RandomProbe` state machine by one non-blocking step (`0` syscalls).
-    pub fn step(&mut self) -> VortexResult<RandomProbeProgress> {
-        // An invalid input wave is recoverable because it was rejected before
-        // discovery. Execution errors may leave the index partially populated.
-        match &self.phase {
-            RandomProbePhase::Failed(error) => Err(error.clone()),
-            RandomProbePhase::InvalidWave(_) => self.advance(),
-            _ => self.advance().inspect_err(|error| self.fail(error.clone())),
+    pub fn step(&mut self, ctx: &mut ExecutionCtx) -> VortexResult<RandomProbeProgress> {
+        self.step_with(ctx, || {})
+    }
+
+    /// Like [`Self::step`], invoking `on_io` whenever reads are queued before synchronous CPU work.
+    pub fn step_with(
+        &mut self,
+        ctx: &mut ExecutionCtx,
+        on_io: impl FnMut(),
+    ) -> VortexResult<RandomProbeProgress> {
+        if let RandomProbePhase::Failed(error) = &self.phase {
+            return Err(error.clone());
         }
+        self.advance(ctx, on_io)
     }
 
-    /// Accept the result once. The next step publishes any completed batch.
-    pub fn complete(&mut self, result: ComputeResult) -> VortexResult<()> {
-        let _callbacks = crate::sync::CallbackPanicGuard::enter();
-        let output = self.compute.accept(result)?;
-        output
-            .and_then(|value| self.resume(value))
-            .inspect_err(|error| self.fail(error.clone()))
-    }
-
-    fn fail(&mut self, error: VortexError) {
-        self.phase = RandomProbePhase::Failed(error);
+    fn fail(&mut self, error: VortexError) -> VortexError {
+        self.phase = RandomProbePhase::Failed(error.clone());
         self.queued_waves.clear();
         self.io_scope.clear();
-        self.compute.wake_on_abort();
+        error
     }
 
-    fn advance(&mut self) -> VortexResult<RandomProbeProgress> {
-        if let Some(waiter) = self.compute.blocked()? {
-            return Ok(RandomProbeProgress::Blocked(waiter));
-        }
+    fn advance(
+        &mut self,
+        ctx: &mut ExecutionCtx,
+        mut on_io: impl FnMut(),
+    ) -> VortexResult<RandomProbeProgress> {
         loop {
             match mem::replace(&mut self.phase, RandomProbePhase::Idle) {
                 RandomProbePhase::Failed(err) => {
@@ -529,63 +500,53 @@ impl RandomProbe {
                         };
                         continue;
                     }
-                    let mut files = mem::take(&mut self.files);
-                    let total_rows = self.total_rows;
-                    let binding = self.key_schema.clone();
-                    self.phase = RandomProbePhase::Computing;
-                    return Ok(RandomProbeProgress::Compute(self.compute.issue(
-                        move |_| {
-                            let (columns, primary_sort) = if let RandomProbeWave::Keys(keys) = &wave
-                            {
-                                let Some(bound) = binding else {
-                                    return Ok(RandomOutput::InvalidWave(
-                                        files,
-                                        vortex_err!("missing KeySchema for point keys"),
-                                    ));
-                                };
-                                if let Err(error) = bound.validate(keys) {
-                                    return Ok(RandomOutput::InvalidWave(files, error));
-                                }
-                                (bound.schema.key_cols.clone(), bound.schema.primary_sort)
-                            } else {
-                                (Vec::new(), None)
-                            };
-                            let cursor =
-                                FileEntry::resolve_wave_chunks(&mut files, total_rows, wave)
-                                    .map(|wave| Prerequisites::new(wave, columns, primary_sort));
-                            Ok(RandomOutput::Resolved(files, cursor))
-                        },
-                    )));
+                    // An invalid input wave is recoverable because it is rejected before
+                    // discovery mutates the file index.
+                    let (columns, primary_sort) = if let RandomProbeWave::Keys(keys) = &wave {
+                        let Some(bound) = &self.key_schema else {
+                            return Err(vortex_err!("missing KeySchema for point keys"));
+                        };
+                        bound.validate(keys)?;
+                        (bound.schema.key_cols.clone(), bound.schema.primary_sort)
+                    } else {
+                        (Vec::new(), None)
+                    };
+                    let resolved =
+                        FileEntry::resolve_wave_chunks(&mut self.files, self.total_rows, wave)
+                            .map_err(|e| self.fail(e))?;
+                    let cursor = Prerequisites::new(resolved, columns, primary_sort);
+                    self.prepare(cursor, None).map_err(|e| self.fail(e))?;
                 }
-                RandomProbePhase::InvalidWave(error) => return Err(error),
-                RandomProbePhase::Preparing(cursor) => return Ok(self.prepare(cursor, None)),
-                RandomProbePhase::Computing => vortex_bail!("missing point probe computation"),
-                RandomProbePhase::Batch(batch) => return Ok(RandomProbeProgress::Batch(batch)),
                 RandomProbePhase::Resolving { cursor, mut task } => {
                     let waiter = self.prereq_wake.waiter();
                     let waker = Waker::from(self.prereq_wake.clone());
                     match task.poll(&mut Context::from_waker(&waker)) {
-                        Poll::Ready(answer) => return Ok(self.prepare(cursor, Some(answer?))),
+                        Poll::Ready(answer) => {
+                            let answer = answer.map_err(|e| self.fail(e))?;
+                            self.prepare(cursor, Some(answer))
+                                .map_err(|e| self.fail(e))?;
+                        }
                         Poll::Pending => {
                             let job = task.take_compute();
                             self.phase = RandomProbePhase::Resolving { cursor, task };
                             if let Some(job) = job {
-                                return Ok(RandomProbeProgress::Compute(
-                                    self.compute
-                                        .issue(move |ctx| Ok(RandomOutput::Format(job.run(ctx)))),
-                                ));
+                                on_io();
+                                job.run(ctx).deliver();
+                                continue;
                             }
                             return Ok(RandomProbeProgress::Blocked(waiter));
                         }
                     }
                 }
-
                 RandomProbePhase::FetchingKeyColumns {
                     wave_len,
                     tasks,
                     mut wave,
                 } => {
-                    if let Some(progress) = self.poll_wave(&mut wave)? {
+                    if let Some(progress) = self
+                        .poll_wave(&mut wave, ctx, &mut on_io)
+                        .map_err(|e| self.fail(e))?
+                    {
                         self.phase = RandomProbePhase::FetchingKeyColumns {
                             wave_len,
                             tasks,
@@ -593,44 +554,43 @@ impl RandomProbe {
                         };
                         return Ok(progress);
                     }
-                    let ks = self
-                        .key_schema
-                        .clone()
-                        .ok_or_else(|| vortex_err!("missing KeySchema"))?;
-                    let slots = Arc::clone(&self.canonical_slots);
-                    let wave = wave.into_ready();
-                    let columns = Arc::clone(&self.output);
-                    self.phase = RandomProbePhase::Computing;
-                    return Ok(RandomProbeProgress::Compute(self.compute.issue(
-                        move |ctx| {
-                            let payload = ks
-                                .schema
-                                .evaluate_key_tasks(&tasks, wave, &slots, &columns, ctx)?;
-                            Ok(RandomOutput::Matches(wave_len, payload))
-                        },
-                    )));
+                    let Some(ks) = self.key_schema.as_ref() else {
+                        return Err(self.fail(vortex_err!("missing KeySchema")));
+                    };
+                    let payload = ks
+                        .schema
+                        .evaluate_key_tasks(&tasks, wave.into_ready(), &self.output, ctx)
+                        .map_err(|e| self.fail(e))?;
+                    self.phase = RandomProbePhase::FetchingPayload { wave_len, payload };
                 }
                 RandomProbePhase::FetchingPayload {
                     wave_len,
                     mut payload,
                 } => {
-                    if let Some(progress) = self.poll_wave(&mut payload.wave)? {
+                    if let Some(progress) = self
+                        .poll_wave(&mut payload.wave, ctx, &mut on_io)
+                        .map_err(|e| self.fail(e))?
+                    {
                         self.phase = RandomProbePhase::FetchingPayload { wave_len, payload };
                         return Ok(progress);
                     }
-                    let output = Arc::clone(&self.output);
-                    let slots = Arc::clone(&self.canonical_slots);
                     let Payload { chunks, wave } = payload;
                     let mut wave = wave.into_ready();
-                    self.phase = RandomProbePhase::Computing;
-                    return Ok(RandomProbeProgress::Compute(self.compute.issue(
-                        move |ctx| {
-                            RandomProbeBatch::decode_and_scatter(
-                                &output, &slots, ctx, wave_len, &chunks, &mut wave,
-                            )
-                            .map(RandomOutput::Batch)
-                        },
-                    )));
+                    let batch = RandomProbeBatch::decode_and_scatter(
+                        &self.output,
+                        ctx,
+                        wave_len,
+                        &chunks,
+                        &mut wave,
+                    )
+                    .map_err(|e| self.fail(e))?;
+                    let found = batch.found.true_count() as u64;
+                    self.stats.waves_completed += 1;
+                    self.stats.requests_probed += batch.wave_len as u64;
+                    self.stats.requests_found += found;
+                    self.stats.requests_missing += batch.wave_len as u64 - found;
+                    self.stats.rows_emitted += batch.batch.len() as u64;
+                    return Ok(RandomProbeProgress::Batch(batch));
                 }
             }
         }

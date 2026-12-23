@@ -275,7 +275,7 @@ impl ScanWorker {
             Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
             | Plan::Visibility { data, .. } => Self::leaf_row_elem_bytes(data, filter_cols),
-            Plan::Dict { codes, .. } => Self::dtype_elem_bytes(&WindowedPlan::dtype(codes)),
+            Plan::Dict { codes, .. } => Self::dtype_elem_bytes(codes.dtype()),
             _ => match data.dtype() {
                 DType::Struct(sf, _) => {
                     let masks = filter_cols.to_field_masks(data.dtype());

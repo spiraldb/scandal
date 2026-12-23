@@ -16,6 +16,7 @@ use vortex_buffer::Buffer;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
+use crate::kernel::float_sum::sum_slice_as_f64;
 use crate::plan::{AccumulatorRef, AggregateFnRef};
 
 /// Returns the inner integer expression when `expr` is an infallible widening
@@ -141,39 +142,6 @@ fn feed_f64_sum(
     };
     let single = PrimitiveArray::new(Buffer::from_iter([total]), validity).into_array();
     acc.accumulate(&single, ctx)
-}
-
-/// Matches Vortex `sum_float_all` 16-lane interleaved reduction so `SumV2` on
-/// `Cast(int, f64)` preserves lane-reduction accuracy and auto-vectorizes in registers
-/// with zero intermediate `PrimitiveArray<f64>` allocation.
-#[inline]
-fn sum_slice_as_f64<T: Copy>(values: &[T], to_f64: impl Fn(T) -> f64) -> f64 {
-    const LANES: usize = 16;
-    if values.len() < LANES {
-        let mut sum = 0.0_f64;
-        for &v in values {
-            sum += to_f64(v);
-        }
-        return sum;
-    }
-    let mut lanes = [0.0_f64; LANES];
-    let (chunks, remainder) = values.as_chunks::<LANES>();
-    for chunk in chunks {
-        for (lane, &v) in lanes.iter_mut().zip(chunk.iter()) {
-            *lane += to_f64(v);
-        }
-    }
-    for (lane, &v) in lanes.iter_mut().zip(remainder.iter()) {
-        *lane += to_f64(v);
-    }
-    let mut width = LANES;
-    while width > 1 {
-        width /= 2;
-        for i in 0..width {
-            lanes[i] += lanes[i + width];
-        }
-    }
-    lanes[0]
 }
 
 #[inline]

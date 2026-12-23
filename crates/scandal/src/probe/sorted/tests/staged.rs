@@ -2,7 +2,6 @@
 //! row addresses, key hits, semi joins and anti joins.
 use std::sync::Arc;
 use std::task::Poll;
-use std::thread::{self, ThreadId};
 
 use futures::future::{BoxFuture, poll_fn};
 use vortex_array::arrays::listview::ListViewArrayExt;
@@ -19,10 +18,10 @@ use crate::io::{
     ObjectSpec, PhysicalReadResult, ReadHint, ReadTarget,
 };
 use crate::kernel::SortOrder;
-use crate::operator::{ComputeResult, ComputeWork};
+use crate::plan::IoContext;
 use crate::plan::{
-    AsyncLeafNode, ColumnSelection, DecodeContext, FieldMask, FieldOrdinal, FieldSource, IoContext,
-    LeafNode, ListMapping, Plan, ReadBuffers, RowSet,
+    AsyncLeafNode, ColumnSelection, DecodeContext, FieldMask, FieldOrdinal, LeafNode, ListMapping,
+    Plan, ReadBuffers, RowSet,
 };
 use crate::probe::{
     KeySchema, MatchMode, RandomProbe, RandomProbeProgress, RandomProbeState, RandomProbeWave,
@@ -64,7 +63,7 @@ impl AsyncLeafNode for Offsets {
 }
 
 #[derive(Debug)]
-struct Elements(ReadTarget, ThreadId);
+struct Elements(ReadTarget);
 
 impl LeafNode for Elements {
     fn row_count(&self) -> u64 {
@@ -74,11 +73,6 @@ impl LeafNode for Elements {
         &DTYPE
     }
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
-        assert_ne!(
-            thread::current().id(),
-            self.1,
-            "element planning ran on the driver"
-        );
         assert_eq!(rows.to_runs_vec(), RowSet::from_range(4..6).to_runs_vec());
         out.push(IoRequest::new(
             self.0,
@@ -99,30 +93,6 @@ impl LeafNode for Elements {
     }
 }
 
-#[derive(Debug)]
-struct OffloadedFields(TwoColTable, ThreadId);
-
-impl FieldSource for OffloadedFields {
-    fn dtype(&self) -> &DType {
-        self.0.dtype()
-    }
-
-    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        assert_ne!(
-            thread::current().id(),
-            self.1,
-            "field planning ran on the driver"
-        );
-        self.0.field_plans(masks)
-    }
-}
-
-fn offload(work: ComputeWork) -> ComputeResult {
-    thread::spawn(move || work.execute())
-        .join()
-        .unwrap_or_else(|e| std::panic::resume_unwind(e))
-}
-
 fn layout(io: &IoScheduler) -> Arc<Plan> {
     let obj = io.register(ObjectSpec::new(
         ObjectIdentity::named("lists"),
@@ -135,28 +105,22 @@ fn layout(io: &IoScheduler) -> Arc<Plan> {
         row_count: 3,
         dtype: DType::List(Arc::new(DTYPE.clone()), Nullability::NonNullable),
         mapping: ListMapping::Offsets(Arc::new(Plan::AsyncLeaf(Arc::new(Offsets(at(0)))))),
-        elements: Arc::new(Plan::Leaf(Arc::new(Elements(
-            at(1),
-            thread::current().id(),
-        )))),
+        elements: Arc::new(Plan::Leaf(Arc::new(Elements(at(1))))),
         validity: None,
     });
     Arc::new(Plan::Struct {
         row_count: 3,
-        fields: Arc::new(OffloadedFields(
-            TwoColTable {
-                dtype: DType::Struct(
-                    StructFields::new(
-                        FieldNames::from(["id", "items"]),
-                        vec![DTYPE.clone(), payload.dtype().clone()],
-                    ),
-                    Nullability::NonNullable,
+        fields: Arc::new(TwoColTable {
+            dtype: DType::Struct(
+                StructFields::new(
+                    FieldNames::from(["id", "items"]),
+                    vec![DTYPE.clone(), payload.dtype().clone()],
                 ),
-                key: leaf(&[10, 20, 30]),
-                payload,
-            },
-            thread::current().id(),
-        )),
+                Nullability::NonNullable,
+            ),
+            key: leaf(&[10, 20, 30]),
+            payload,
+        }),
     })
 }
 
@@ -207,40 +171,15 @@ fn point_wave_resumes_mapping_before_fetching_only_selected_elements() -> Vortex
         .start()?;
         probe.push_input(wave)?;
         probe.finish_input();
-        let offsets = loop {
-            match probe.step()? {
-                RandomProbeProgress::Compute(work) => {
-                    probe.complete(offload(work))?;
-                }
-                RandomProbeProgress::Blocked(offsets) => break offsets,
-                other => panic!("expected offset page, got {other:?}"),
-            }
+        let RandomProbeProgress::Blocked(offsets) = probe.step_inline()? else {
+            panic!("expected offset page");
         };
         complete(&io, &offsets, 0);
-        // The terminal reader suspends on host compute before list resolution.
-        let RandomProbeProgress::Compute(decode) = probe.step()? else {
-            panic!("expected async leaf decode")
-        };
-        let result = offload(decode);
-        let RandomProbeProgress::Blocked(waiter) = probe.step()? else {
-            panic!("decode has not been accepted")
-        };
-        assert_eq!(io.take_reads(1, &mut Vec::new()), 0);
-        probe.complete(result)?;
-        assert!(waiter.has_advanced());
-        let RandomProbeProgress::Compute(resolve) = probe.step()? else {
-            panic!("expected list resolution after async leaf decode")
-        };
-        probe.complete(offload(resolve))?;
-        let RandomProbeProgress::Blocked(elements) = probe.step()? else {
+        let RandomProbeProgress::Blocked(elements) = probe.step_inline()? else {
             panic!("expected selected elements")
         };
         complete(&io, &elements, 1);
-        let RandomProbeProgress::Compute(work) = probe.step()? else {
-            panic!("expected point decode")
-        };
-        probe.complete(offload(work))?;
-        let RandomProbeProgress::Batch(batch) = probe.step()? else {
+        let RandomProbeProgress::Batch(batch) = probe.step_inline()? else {
             panic!("expected payload")
         };
         assert_eq!(batch.request_indices, [0, 1]);
@@ -269,21 +208,13 @@ fn semi_and_anti_probe_stage_only_surviving_list_positions() -> VortexResult<()>
         .start()?;
         probe.push_input(&keys)?;
         probe.finish_input();
-        let mut next = || loop {
-            match probe.step()? {
-                SortedProbeProgress::Compute(work) => {
-                    probe.complete(offload(work))?;
-                }
-                other => return VortexResult::Ok(other),
-            }
-        };
         for offset in 0..2 {
-            let SortedProbeProgress::Blocked(waiter) = next()? else {
+            let SortedProbeProgress::Blocked(waiter) = probe.step_inline()? else {
                 panic!("expected blocked stage {offset}")
             };
             complete(&io, &waiter, offset);
         }
-        let SortedProbeProgress::Batch(batch) = next()? else {
+        let SortedProbeProgress::Batch(batch) = probe.step_inline()? else {
             panic!("expected payload")
         };
         assert_eq!(probe.stats().payload_io_requests, 2);
@@ -445,10 +376,7 @@ fn elements_before_sibling(async_leaf: bool) -> VortexResult<()> {
         row_count: 3,
         dtype: DType::List(Arc::new(DTYPE.clone()), Nullability::NonNullable),
         mapping: ListMapping::Offsets(Arc::new(Plan::Leaf(Arc::new(Offsets(at(0)))))),
-        elements: Arc::new(Plan::Leaf(Arc::new(Elements(
-            at(1),
-            thread::current().id(),
-        )))),
+        elements: Arc::new(Plan::Leaf(Arc::new(Elements(at(1))))),
         validity: None,
     });
     let plan = Arc::new(Plan::Struct {
@@ -500,19 +428,7 @@ fn elements_before_sibling(async_leaf: bool) -> VortexResult<()> {
         )),
     );
     assert!(wait.has_advanced());
-    // The offset job plans the selected elements while the sibling stays
-    // pending on the issuer. Only acceptance can publish the new reads.
-    let RandomProbeProgress::Compute(work) = probe.step()? else {
-        panic!("expected offset resolution")
-    };
-    let result = offload(work);
-    let RandomProbeProgress::Blocked(pending) = probe.step()? else {
-        panic!("waiting for offset job")
-    };
-    assert_eq!(io.take_reads(1, &mut Vec::new()), 0);
-    probe.complete(result)?;
-    assert!(pending.has_advanced());
-    let RandomProbeProgress::Blocked(elements) = probe.step()? else {
+    let RandomProbeProgress::Blocked(elements) = probe.step_inline()? else {
         panic!("expected elements")
     };
     complete(&io, &elements, 1);
@@ -598,7 +514,7 @@ fn point_read_error_releases_pending_sibling_before_drop() -> VortexResult<()> {
     probe.finish_input();
     assert!(probe.step_inline().is_err());
     assert_eq!(probe.state(), RandomProbeState::Failed);
-    assert!(probe.step().is_err());
+    assert!(probe.step_inline().is_err());
     assert!(
         probe
             .push_input(RandomProbeWave::from_global_row_ids([0]))

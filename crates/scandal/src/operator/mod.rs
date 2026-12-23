@@ -14,8 +14,6 @@
 //! are shared services and inputs.
 
 mod compute;
-#[cfg(any(feature = "probe", feature = "merge"))]
-pub(crate) use compute::SerialCompute;
 pub use compute::{ComputeResult, ComputeWork};
 
 #[cfg(feature = "merge")]

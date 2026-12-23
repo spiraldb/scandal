@@ -74,7 +74,6 @@ use crate::scan::agg::PartialWindow;
 use crate::scan::compute::{ComputeTask, OutputBatch, ProjectResume};
 use crate::scan::driver::ResultDelivery;
 use crate::scan::planner::expansion::DeleteAction;
-use crate::split::WindowedPlan;
 use crate::sync::{CallbackPanicGuard, WaitQueue, Waiter};
 
 use self::application::{AppliedFields, AppliedSubtree, ColumnEvidence};

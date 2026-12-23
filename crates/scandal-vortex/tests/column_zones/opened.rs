@@ -10,7 +10,6 @@ use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
 use scandal::plan::{Emit, FieldOrdinal, IoContext, LazyNode, Plan, root};
-use scandal::split::WindowedPlan;
 use scandal_vortex::{
     VortexFileNode, VortexLazyTableFile, VortexLowerCx, builtin_lowerer_registry,
 };
@@ -129,9 +128,7 @@ pub(super) async fn check_opened(
         let parent = cx.lower(footer.layout())?;
         let children = CLIP
             .step_by(super::BLOCK)
-            .map(|start| {
-                WindowedPlan::slice(&parent, start..CLIP.end.min(start + super::BLOCK as u64))
-            })
+            .map(|start| parent.slice(start..CLIP.end.min(start + super::BLOCK as u64)))
             .collect::<VortexResult<Vec<_>>>()?;
         let splits = Plan::try_from_partitions(footer.dtype().clone(), children)?;
         let windows = window_rows(&splits)?;
@@ -153,7 +150,7 @@ pub(super) async fn check_opened(
         .with_target_morsel_rows(Some(ROWS as u64))
         .lower(footer.layout())?;
         // No mapped stats, field plans or reads before slicing the struct.
-        let split = WindowedPlan::slice(&parent, CLIP)?;
+        let split = parent.slice(CLIP)?;
         let windows = window_rows(&split)?;
         assert_eq!(windows, [CLIP.end - CLIP.start]);
         run.check(split, request, Split::Windowed, case, CLIP, &windows)?;
@@ -196,10 +193,7 @@ fn check_segment_budget(
         let leaf = cx.lower(chunk)?;
         let plan = Plan::try_from_partitions(
             chunk.dtype().clone(),
-            vec![
-                WindowedPlan::slice(&leaf, 17..129)?,
-                WindowedPlan::slice(&leaf, 129..257)?,
-            ],
+            vec![leaf.slice(17..129)?, leaf.slice(129..257)?],
         )?;
         let request = ScanRequest::new(None, Emit::Project(root().bind(chunk.dtype())?));
         let scan = Scan::builder_with_scheduler(

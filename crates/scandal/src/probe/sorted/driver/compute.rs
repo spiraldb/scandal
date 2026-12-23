@@ -1,6 +1,5 @@
 //! Gallop, match, complement and order completed sorted probe inputs.
 use std::ops::Range;
-use std::sync::Arc;
 use vortex_array::arrays::{ChunkedArray, PrimitiveArray};
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_err};
@@ -10,7 +9,6 @@ use crate::kernel::{
     CompositeKeySpec, CompressedProbe, KeyRun, ProbeKey, RowKeyTable, SortOrder, SortedNullSpan,
     ZoneGallop,
 };
-use crate::morsel::CanonicalSlots;
 use crate::plan::{ColumnSelection, FieldOrdinal, KeySlice, Plan, RowSet};
 use crate::probe::projection::{
     ProbeOutput, ProjectionBatch, ProjectionId, ReadyProjection, logical_keys,
@@ -112,7 +110,7 @@ impl<K: ProbeKey> SortedRuns<K> {
                         .projection_id
                         .ok_or_else(|| vortex_err!("missing composite key projection"))?;
                     let chunk_plan = &self.files[task.file_idx].chunks()[task.chunk_idx].plan;
-                    let batch = wave.decode(pid, &keys.canonical_slots, ctx)?;
+                    let batch = wave.decode(pid, ctx)?;
                     let columns = keys.key_columns(batch, chunk_plan, ctx)?;
                     let (table, eligible) = spec.encode_probe_columns(&columns, ctx)?;
                     let result = probe_encoded_table(&table, &eligible, &probe_bytes);
@@ -224,7 +222,6 @@ pub(super) struct SortedKeys {
     pub(super) key_col: FieldOrdinal,
     pub(super) composite_spec: Option<CompositeKeySpec>,
     pub(super) order: SortOrder,
-    pub(super) canonical_slots: Arc<CanonicalSlots>,
 }
 
 impl SortedKeys {
@@ -245,11 +242,9 @@ impl SortedKeys {
         let mut keys = Vec::with_capacity(matches.len());
         let mut batches = Vec::with_capacity(matches.len());
         for m in matches {
-            let payload = wave.decode(m.projection_id, &self.canonical_slots, ctx)?;
+            let payload = wave.decode(m.projection_id, ctx)?;
             let key_batch = match m.order_key {
-                Some(key) if key != m.projection_id => {
-                    wave.decode(key, &self.canonical_slots, ctx)?
-                }
+                Some(key) if key != m.projection_id => wave.decode(key, ctx)?,
                 _ => payload.clone(),
             };
             keys.push(self.key_columns(key_batch, wave.plan(m.projection_id), ctx)?);
@@ -313,7 +308,7 @@ impl SortedKeys {
         {
             return Ok(result);
         }
-        let batch = wave.decode(projection_id, &self.canonical_slots, ctx)?;
+        let batch = wave.decode(projection_id, ctx)?;
         let mut columns = self.key_columns(batch, plan, ctx)?;
         let values = columns
             .pop()

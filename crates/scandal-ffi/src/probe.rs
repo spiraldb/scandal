@@ -75,7 +75,7 @@ pub extern "C" fn scandal_probe_open(
         let proj = parsed.column_selection.unwrap_or_else(ColumnSelection::all);
 
         let probe = RandomProbe::open(
-            tbl.probe_plan(proj.clone(), &rt.vortex_session)?,
+            tbl.probe_plan(proj.clone(), &rt.session)?,
             proj,
             Arc::clone(rt.inner.scheduler()),
         )
@@ -88,7 +88,7 @@ pub extern "C" fn scandal_probe_open(
         let handle = ScandalProbe {
             probe: Some(probe),
             io_driver: rt.io_driver(),
-            exec_ctx: rt.vortex_session.create_execution_ctx(),
+            exec_ctx: rt.session.create_execution_ctx(),
             schema: parsed.projected_schema,
             col_perm: parsed.col_perm,
             is_identity_perm: parsed.is_identity_perm,
@@ -165,22 +165,9 @@ pub extern "C" fn scandal_probe_row_ids(
 
             loop {
                 match point
-                    .step()
+                    .step(&mut p.exec_ctx)
                     .map_err(|e| (ScandalStatus::Internal, format!("probe step failed: {e}")))?
                 {
-                    RandomProbeProgress::Compute(work) => {
-                        p.io_driver
-                            .drive_sync(point.scheduler(), SYNC_DRIVE_POLL_BATCH)
-                            .map_err(|e| (ScandalStatus::Io, e.to_string()))?;
-                        point
-                            .complete(work.execute_with(&mut p.exec_ctx))
-                            .map_err(|e| {
-                                (
-                                    ScandalStatus::Internal,
-                                    format!("probe computation failed: {e}"),
-                                )
-                            })?;
-                    }
                     RandomProbeProgress::Batch(pb) => {
                         // Keep default `CompactBuffers(true)` on sparse point probes so small
                         // 1..16-row string slices do not pin full 64K-row Vortex segments and

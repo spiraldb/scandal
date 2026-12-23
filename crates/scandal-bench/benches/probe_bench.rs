@@ -314,12 +314,9 @@ async fn drive_single_probe_wave(
     driver: &dyn HostIoDriver,
 ) -> VortexResult<RandomProbeBatch> {
     let sched = Arc::clone(probe.scheduler());
+    let mut ctx = VortexSession::default().create_execution_ctx();
     loop {
-        match probe.step()? {
-            RandomProbeProgress::Compute(work) => {
-                probe.complete(work.execute())?;
-                continue;
-            }
+        match probe.step(&mut ctx)? {
             RandomProbeProgress::Batch(b) => return Ok(b),
             RandomProbeProgress::Yield => {}
             RandomProbeProgress::Blocked(_) => {
@@ -614,7 +611,6 @@ async fn bench_random_probe_mode(
             Arc::clone(&scheduler),
             cache.clone(),
         )
-        .with_session(session.clone())
         .start()?;
 
         let t_total = Instant::now();
@@ -1497,11 +1493,7 @@ async fn bench_sorted_probe_mode(
                 let mut sd_sum = 0_i128;
 
                 loop {
-                    match sp.step()? {
-                        SortedProbeProgress::Compute(work) => {
-                            sp.complete(work.execute())?;
-                            continue;
-                        }
+                    match sp.step(&mut ctx)? {
                         SortedProbeProgress::Batch(arr) => {
                             let arrow = arr.execute_arrow_with_options(None, &opts, &mut ctx)?;
                             let rb = RecordBatch::from(arrow.as_struct().clone());

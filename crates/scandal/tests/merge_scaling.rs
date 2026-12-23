@@ -77,7 +77,7 @@ fn measure(fan_in: usize, active: usize, indexed: bool, reps: usize) -> VortexRe
         let inputs = runs.clone();
         let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let mut output = Vec::with_capacity(ZONES);
-        let mut tasks = 0;
+        let tasks = 0;
         let start = Instant::now();
         let mut merge = Merge::open_runs(
             inputs,
@@ -88,11 +88,7 @@ fn measure(fan_in: usize, active: usize, indexed: bool, reps: usize) -> VortexRe
             scheduler,
         )?;
         loop {
-            match merge.step()? {
-                MergeProgress::Compute(work) => {
-                    tasks += 1;
-                    merge.complete(work.execute_with(&mut ctx))?;
-                }
+            match merge.step(&mut ctx)? {
                 item @ (MergeProgress::Batch(_) | MergeProgress::PassthroughZone { .. }) => {
                     output.push(item);
                 }

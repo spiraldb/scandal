@@ -21,7 +21,7 @@ use crate::probe::random::{
     KeySchema, RandomProbe, RandomProbeProgress, RandomProbeWave, RowAddress,
 };
 use crate::scan::worker::WORKER_SESSION;
-use crate::split::{ResolvedDeleteSource, WindowedPlan};
+use crate::split::ResolvedDeleteSource;
 
 use super::{MemLeaf, SingleColTable};
 
@@ -204,7 +204,7 @@ fn matching_edge_reads_do_not_predict_middle_row_reads() -> VortexResult<()> {
 #[test]
 fn a_complete_window_can_still_lack_pages_for_the_inner_search() -> VortexResult<()> {
     let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-    let plan = WindowedPlan::slice(&paged_struct(&io), 1..2)?;
+    let plan = paged_struct(&io).slice(1..2)?;
     let mut probe = RandomProbe::builder(plan, ColumnSelection::all(), io.clone())
         .with_key_schema(KeySchema::sorted_primary(
             FieldOrdinal(0),

@@ -9,7 +9,7 @@ use vortex_error::{VortexResult, vortex_bail};
 use crate::format::ExpansionRequest;
 use crate::kernel::RowSet;
 use crate::plan::{PartitionSequence, Plan, RowSpan, SeekGranularity};
-use crate::split::window::{ResolvedDeleteSource, WindowedPlan, skipped_interval};
+use crate::split::window::{ResolvedDeleteSource, skipped_interval};
 
 use super::segment::PlanSegment;
 use super::{Split, Splitter};
@@ -113,9 +113,9 @@ impl Splitter {
                 return Ok(true);
             }
             let child = seq.partition_plan(index, None)?;
-            return Ok(WindowedPlan::seek_granularity(&child) == SeekGranularity::Row);
+            return Ok(child.seek_granularity() == SeekGranularity::Row);
         }
-        Ok(WindowedPlan::seek_granularity(&seg.plan) == SeekGranularity::Row)
+        Ok(seg.plan.seek_granularity() == SeekGranularity::Row)
     }
 
     fn split_segment_at_live_rows(
@@ -133,7 +133,7 @@ impl Splitter {
             .output_cols
             .to_field_masks(seg.plan.dtype());
         let max_drift = raw_cut.min(total_phys.saturating_sub(raw_cut)) / 2;
-        let cut = if let Some(advice) = WindowedPlan::split_advice(&seg.plan, &masks)
+        let cut = if let Some(advice) = seg.plan.split_advice(&masks)
             && let Some(snapped) = advice.snap_cut(raw_cut, 0..total_phys, max_drift)
             && !live_set.intersect_range(0..snapped).is_empty()
             && !live_set.intersect_range(snapped..total_phys).is_empty()
@@ -143,10 +143,7 @@ impl Splitter {
             raw_cut
         };
         let slice = |span: RowSpan| -> VortexResult<PlanSegment> {
-            Ok(seg.child(
-                span,
-                WindowedPlan::slice(&seg.plan, span.parent_row_range())?,
-            ))
+            Ok(seg.child(span, seg.plan.slice(span.parent_row_range())?))
         };
         let left = slice(RowSpan::new(0..cut))?;
         let right = slice(RowSpan::new(cut..total_phys))?;

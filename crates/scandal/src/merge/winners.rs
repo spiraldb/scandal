@@ -16,7 +16,6 @@ use super::projection::MergeProjection;
 use super::slice_merger::SliceMergeOutcome;
 use super::state::PayloadCombineMode;
 use crate::kernel::{DuplicateKeyPolicy, SortOrder};
-use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::{IoRequest, Plan, ReadBuffers, RowSet};
 
 #[derive(Debug)]
@@ -169,37 +168,34 @@ impl MergeSelection {
         projection: &MergeProjection,
         lists: &mut MergeListCache,
         buffers: &ReadBuffers,
-        slots: &CanonicalSlots,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<()> {
+    ) -> VortexResult<bool> {
         if projection.payload_mask.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
+        let mut resolved_any = false;
         for (source_idx, source) in self.sources.iter().enumerate() {
             if let Some(source) = source {
-                MergePlanIo::resolve_plan_lists(
+                resolved_any |= MergePlanIo::resolve_plan_lists(
                     &source.plan,
                     &source.rows,
                     &projection.payload_mask,
                     source_idx,
                     lists,
                     buffers,
-                    slots,
-                    &mut ColumnCache::new(),
                     ctx,
                 )?;
             }
         }
-        Ok(())
+        Ok(resolved_any)
     }
 
     pub fn assemble(
         self,
         projection: &MergeProjection,
         mode: PayloadCombineMode,
-        lists: &MergeListCache,
+        lists: &mut MergeListCache,
         buffers: &ReadBuffers,
-        slots: &CanonicalSlots,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let mut columns = Vec::with_capacity(self.sources.len());
@@ -217,11 +213,10 @@ impl MergeSelection {
                         &source.rows,
                         &projection.payload,
                         &projection.payload_mask,
+                        false,
                         source_idx,
                         lists,
                         buffers,
-                        slots,
-                        &mut ColumnCache::new(),
                         ctx,
                         &mut payload,
                     )?;

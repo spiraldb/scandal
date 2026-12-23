@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+use vortex_array::ExecutionCtx;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
@@ -9,6 +10,7 @@ use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::{KeyEncode, ProbeKey, SortOrder, ZoneKeySpan};
 use crate::plan::{ColumnSelection, FieldOrdinal};
 use crate::probe::sorted::{SortedProbe, SortedProbeOrderMode, SortedProbeProgress};
+use crate::scan::worker::WORKER_SESSION;
 
 use super::partitions::leaf;
 
@@ -33,7 +35,7 @@ impl ProbeKey for Key {
 }
 
 #[test]
-fn issuing_a_wave_never_compares_keys_and_only_acceptance_advances_hints() -> VortexResult<()> {
+fn exhausting_one_run_suppresses_global_hint_and_counts_skipped_zones() -> VortexResult<()> {
     let comparisons = Arc::new(AtomicUsize::new(0));
     let key = |n| Key(n, Arc::clone(&comparisons));
     let runs = [9, 1].map(|n| {
@@ -44,39 +46,23 @@ fn issuing_a_wave_never_compares_keys_and_only_acceptance_advances_hints() -> Vo
         };
         (leaf(&[n]), Some(vec![(0..1, span)]))
     });
-    for cancel in [false, true] {
-        let mut probe = SortedProbe::open_runs(
-            runs.clone().into(),
-            FieldOrdinal(0),
-            ColumnSelection::all(),
-            SortOrder::ascending_sql(),
-            SortedProbeOrderMode::Unordered,
-            Arc::new(IoScheduler::new(IoLimits::default(), None)),
-        )?;
-        probe.push_input(&[key(3)])?;
-        probe.finish_input();
-        comparisons.store(0, Relaxed);
-        let SortedProbeProgress::Compute(job) = probe.step()? else {
-            panic!("expected candidate job");
-        };
-        assert_eq!(comparisons.load(Relaxed), 0);
-        let result = job.execute();
-        assert!(comparisons.load(Relaxed) > 0);
-        assert_eq!(probe.seek_key_hint().map(|k| k.0), Some(1));
-        assert_eq!(probe.stats().zones_skipped, 0);
-        if cancel {
-            drop(result);
-            assert!(probe.step().is_err());
-            assert_eq!(probe.seek_key_hint().map(|k| k.0), Some(1));
-            assert_eq!(probe.stats().zones_skipped, 0);
-        } else {
-            probe.complete(result)?;
-            // Exhausting even one run suppresses the global hint.
-            assert!(probe.seek_key_hint().is_none());
-            assert_eq!(probe.stats().zones_skipped, 1);
-            assert!(matches!(probe.step()?, SortedProbeProgress::Done));
-            assert_eq!(probe.stats().zones_skipped, 2);
-        }
-    }
+    let mut probe = SortedProbe::open_runs(
+        runs.into(),
+        FieldOrdinal(0),
+        ColumnSelection::all(),
+        SortOrder::ascending_sql(),
+        SortedProbeOrderMode::Unordered,
+        Arc::new(IoScheduler::new(IoLimits::default(), None)),
+    )?;
+    assert_eq!(probe.seek_key_hint().map(|k| k.0), Some(1));
+    assert_eq!(probe.stats().zones_skipped, 0);
+    probe.push_input(&[key(3)])?;
+    probe.finish_input();
+    comparisons.store(0, Relaxed);
+    let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
+    assert!(matches!(probe.step(&mut ctx)?, SortedProbeProgress::Done));
+    assert!(comparisons.load(Relaxed) > 0);
+    assert!(probe.seek_key_hint().is_none());
+    assert_eq!(probe.stats().zones_skipped, 2);
     Ok(())
 }

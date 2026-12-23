@@ -96,18 +96,14 @@ fn measure(chunks: u64, width: usize, pattern: Pattern, reps: usize) -> VortexRe
             .collect::<Vec<_>>()
             .into_iter();
         let mut output = Vec::with_capacity(waves);
-        let mut tasks = 0;
+        let tasks = 0;
         let start = Instant::now();
         loop {
-            match probe.step()? {
+            match probe.step(&mut ctx)? {
                 RandomProbeProgress::NeedInput => match inputs.next() {
                     Some(input) => probe.push_input(input)?,
                     None => probe.finish_input(),
                 },
-                RandomProbeProgress::Compute(work) => {
-                    tasks += 1;
-                    probe.complete(work.execute_with(&mut ctx))?;
-                }
                 RandomProbeProgress::Batch(batch) => output.push(batch),
                 RandomProbeProgress::Yield => continue,
                 RandomProbeProgress::Blocked(_) => vortex_bail!("resident probe stalled"),

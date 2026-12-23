@@ -177,13 +177,10 @@ mod tests {
         driver: &MemoryObjectDriver,
         expected: super::SortedProbeState,
     ) -> VortexResult<Vec<ArrayRef>> {
+        let mut ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
         let mut batches = Vec::new();
         loop {
-            match probe.step()? {
-                SortedProbeProgress::Compute(work) => {
-                    driver.drive_sync(scheduler, 64)?;
-                    probe.complete(work.execute())?;
-                }
+            match probe.step(&mut ctx)? {
                 SortedProbeProgress::Batch(b) => batches.push(b),
                 SortedProbeProgress::Yield => {}
                 SortedProbeProgress::Blocked(_) => {

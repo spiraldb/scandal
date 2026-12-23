@@ -101,6 +101,13 @@ impl Decoder<'_> {
         scope: DecodeScope<'_>,
         fields: &dyn FieldSource,
     ) -> VortexResult<Validity> {
+        if self.bindings.skip_root_validity && scope.path.is_root_struct() {
+            return Ok(if fields.dtype().is_nullable() {
+                Validity::AllValid
+            } else {
+                Validity::NonNullable
+            });
+        }
         if let Some(plan) = fields.validity()? {
             let array = self.decode(
                 &plan,

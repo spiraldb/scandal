@@ -21,10 +21,10 @@ use crate::plan::{
     ZoneBounds, ZoneSelection, ZoneSource, masks_for_indices,
 };
 
-use super::compute::RandomOutput;
+use super::compute::KeyCandidates;
 use super::decode::unwrap_top_struct;
 use super::key_match::{shift_row_set_left, shift_row_set_right};
-use super::{ChunkDesc, FileEntry, RandomProbe, ResolvedWave};
+use super::{ChunkDesc, FileEntry, Payload, RandomProbe, ResolvedWave};
 use crate::probe::projection::ProbeOutput;
 
 #[derive(Debug)]
@@ -158,6 +158,12 @@ impl Pending {
     }
 }
 
+pub(super) enum PrereqOutcome {
+    Request(Request),
+    Rows(usize, Payload),
+    Keys(usize, KeyCandidates),
+}
+
 impl Prerequisites {
     pub(super) fn new(
         wave: ResolvedWave,
@@ -177,19 +183,18 @@ impl Prerequisites {
         }
     }
 
-    /// The worker never constructs an I/O session. Its output either names
-    /// the next format operation or retains a cursor for another CPU turn.
+    /// Advances prerequisites synchronously against `files` until either an async format
+    /// request is required or the wave is ready for key/payload projection.
     pub(super) fn advance(
-        mut self,
-        mut files: Vec<FileEntry>,
+        &mut self,
+        files: &mut [FileEntry],
         answer: Option<Answer>,
         projection: &ProbeOutput,
-    ) -> VortexResult<RandomOutput> {
+    ) -> VortexResult<PrereqOutcome> {
         if let Some(answer) = answer {
             self.apply(&mut files[self.file].chunks[self.chunk], answer)?;
         }
-        // Bound even runs of empty files and entirely cached chunks.
-        for _ in 0..128 {
+        loop {
             match &mut self.wave {
                 ResolvedWave::Rows {
                     wave_len,
@@ -197,8 +202,8 @@ impl Prerequisites {
                     next,
                 } if self.surviving.is_none() => {
                     let Some(first) = requests.get(*next) else {
-                        let payload = RandomProbe::match_rows(&files, requests, projection)?;
-                        return Ok(RandomOutput::Rows(files, *wave_len, payload));
+                        let payload = RandomProbe::match_rows(files, requests, projection)?;
+                        return Ok(PrereqOutcome::Rows(*wave_len, payload));
                     };
                     self.file = first.file_idx;
                     self.chunk = first.chunk_idx;
@@ -210,13 +215,9 @@ impl Prerequisites {
                 }
                 ResolvedWave::Keys(keys) => {
                     let Some(file) = files.get(self.file) else {
-                        let candidates = RandomProbe::prune_keys(
-                            &files,
-                            &self.columns,
-                            self.primary_sort,
-                            keys,
-                        )?;
-                        return Ok(RandomOutput::Keys(files, keys.len(), candidates));
+                        let candidates =
+                            RandomProbe::prune_keys(files, &self.columns, self.primary_sort, keys)?;
+                        return Ok(PrereqOutcome::Keys(keys.len(), candidates));
                     };
                     if self.chunk == file.chunks.len() {
                         self.file += 1;
@@ -228,14 +229,13 @@ impl Prerequisites {
             }
             let chunk = &mut files[self.file].chunks[self.chunk];
             if let Some(request) = self.next_bound(chunk).or_else(|| self.next_delete(chunk)) {
-                return Ok(RandomOutput::Request(files, self, request));
+                return Ok(PrereqOutcome::Request(request));
             }
             self.chunk += 1;
             self.column = 0;
             self.delete = 0;
             self.surviving = None;
         }
-        Ok(RandomOutput::Continue(files, self))
     }
 
     fn apply(&mut self, chunk: &mut ChunkDesc, answer: Answer) -> VortexResult<()> {

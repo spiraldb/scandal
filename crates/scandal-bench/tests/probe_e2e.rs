@@ -40,7 +40,7 @@ use vortex_array::optimizer::kernels::KernelSession;
 use vortex_array::scalar_fn::session::ScalarFnSession;
 use vortex_array::session::ArraySession;
 use vortex_array::validity::Validity;
-use vortex_array::{IntoArray, VortexSessionExecute};
+use vortex_array::{ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex_buffer::{ByteBuffer, ByteBufferMut};
 use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
 use vortex_expr::stats::StatsSession;
@@ -128,13 +128,10 @@ fn drive_probe_wave(
     probe: &mut RandomProbe,
     objects: &FxHashMap<ObjectId, Bytes>,
 ) -> VortexResult<(RandomProbeBatch, PumpStats)> {
+    let mut ctx = ExecutionCtx::new(make_vortex_session());
     let mut io = PumpStats::default();
     for _ in 0..1_024 {
-        match probe.step()? {
-            RandomProbeProgress::Compute(work) => {
-                probe.complete(work.execute())?;
-                continue;
-            }
+        match probe.step(&mut ctx)? {
             RandomProbeProgress::Batch(b) => return Ok((b, io)),
             RandomProbeProgress::Yield => {}
             RandomProbeProgress::Blocked(_) => {
@@ -445,7 +442,10 @@ fn unsorted_multi_file_row_id_probe_vortex_and_parquet_with_deletes_and_coalesci
     probe.finish_input();
 
     let (res, io_stats) = drive_probe_wave(&mut probe, &objects)?;
-    assert!(matches!(probe.step()?, RandomProbeProgress::Done));
+    assert!(matches!(
+        probe.step(&mut ExecutionCtx::new(vx_sess.clone()))?,
+        RandomProbeProgress::Done
+    ));
 
     // Verify exact `found` bitmask (`req 1`, `req 4`, `req 7` are `false`; `req 8` is `true`!)
     assert_eq!(res.wave_len, 9);
@@ -611,7 +611,10 @@ fn composite_key_waves_prune_zones_and_warm_s3_fifo_under_zipf_and_cold_bursts()
             warm_gets += io_w.gets;
         }
         probe.finish_input();
-        assert!(matches!(probe.step()?, RandomProbeProgress::Done));
+        assert!(matches!(
+            probe.step(&mut ExecutionCtx::new(vx_sess.clone()))?,
+            RandomProbeProgress::Done
+        ));
 
         let delta_hits = cache.stats().hits - pre_hits;
         let delta_misses = cache.stats().misses - pre_misses;

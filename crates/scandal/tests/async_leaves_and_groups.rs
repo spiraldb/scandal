@@ -39,7 +39,6 @@ use scandal::plan::{
     FieldSource, IoContext, LazyNode, LeafNode, Plan, ReadBuffers, RowSet, SeekGranularity,
     ShareId, and_collect, col, gt, lit, not_eq, root,
 };
-use scandal::split::WindowedPlan;
 
 fn row_indices(rows: &RowSet) -> impl Iterator<Item = u64> + '_ {
     rows.to_runs_vec().into_iter().flatten()
@@ -413,7 +412,7 @@ fn rejected_async_window(decoded_filter: bool) -> VortexResult<(WindowWork, Dura
         Some(gt(col("a"), lit(1i32)).bind(&schema)?),
         ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
     )?;
-    let window = WindowedPlan::slice(&plan, 2..7)?;
+    let window = plan.slice(2..7)?;
     let start = Instant::now();
     let scan =
         Scan::open_with_scheduler(window, request, Arc::clone(&sched), ScanOrder::RowOrdered)?;
@@ -580,11 +579,8 @@ fn windowed_plan_uses_field_source_hints_without_probing_unprojected_columns() {
         }),
     };
 
-    assert_eq!(WindowedPlan::discover_single_object(&plan), Some(obj_id));
-    assert_eq!(
-        WindowedPlan::seek_granularity(&plan),
-        SeekGranularity::RowGroup
-    );
+    assert_eq!(plan.discover_single_object(), Some(obj_id));
+    assert_eq!(plan.seek_granularity(), SeekGranularity::RowGroup);
     assert_eq!(
         fields_calls.load(Ordering::Relaxed),
         0,

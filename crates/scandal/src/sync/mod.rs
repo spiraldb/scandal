@@ -4,6 +4,7 @@ mod callbacks;
 pub(crate) use callbacks::CallbackPanicGuard;
 pub mod flight;
 pub mod order_buffer;
+pub(crate) mod sharded_fifo;
 pub mod waiter;
 
 pub use flight::{

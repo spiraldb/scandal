@@ -126,9 +126,8 @@ fn vortex_flat_leaf_has_fixed_inputs_and_skips_copy_when_unmetered_and_tight() -
             target,
             BufferHandle::new_host(tight_buf),
         )]);
-        let canonical_slots = scandal::morsel::CanonicalSlots::default();
         let mut col_cache = scandal::morsel::ColumnCache::default();
-        let mut decode_cx = scandal::plan::DecodeContext::new(&canonical_slots, &mut col_cache);
+        let mut decode_cx = scandal::plan::DecodeContext::new(&mut col_cache);
         let decoded = leaf.decode(&rows, &bufs, &mut decode_cx)?;
         assert_eq!(decoded.len(), 1024);
         // Cached decoded array retains a zero-copy view inside `tight_buf`.
@@ -652,9 +651,8 @@ fn embedded_dict_on_subwindowed_flat_leaf_wraps_values_in_shared() -> VortexResu
         let left = leaf.slice_window(0..128).expect("left slice");
         let right = leaf.slice_window(128..256).expect("right slice");
         let bufs = ReadBuffers::default();
-        let canonical_slots = scandal::morsel::CanonicalSlots::default();
         let mut col_cache = scandal::morsel::ColumnCache::default();
-        let mut dcx = DecodeContext::new(&canonical_slots, &mut col_cache);
+        let mut dcx = DecodeContext::new(&mut col_cache);
         let arr_left = left.decode(&RowSet::from_range(0..128), &bufs, &mut dcx)?;
         let arr_right = right.decode(&RowSet::from_range(0..128), &bufs, &mut dcx)?;
 

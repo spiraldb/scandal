@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use futures::future::BoxFuture;
 use scandal::compile::EvidenceEvaluator;
 use scandal::format::SubtreeDemand;
-use scandal::morsel::{CanonicalSlots, ColumnCache};
+use scandal::morsel::ColumnCache;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorker, ScanWorkerProgress};
 use scandal::plan::{
@@ -211,9 +211,8 @@ impl Output {
         start: Instant,
     ) -> VortexResult<Self> {
         let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
-        let slots = CanonicalSlots::new();
         let mut cache = ColumnCache::new();
-        let mut cx = DecodeContext::new(&slots, &mut cache);
+        let mut cx = DecodeContext::new(&mut cache);
         let rows = RowSet::from_range(0..ROWS);
         let bufs = ReadBuffers::empty();
         let mut out = Self {
