@@ -16,6 +16,7 @@ use vortex_layout::layouts::zoned::Zoned;
 use vortex_session::VortexSession;
 
 use crate::format::VortexZoneTable;
+use crate::registry::VortexSharedState;
 use crate::stats::{VortexFileZoneSource, decode_flat_stats_handle};
 use scandal::format::ZoneAnswers;
 use scandal::io::{ByteRead, FetchPriority, ObjectId, ReadBatch, ReadTarget};
@@ -58,6 +59,16 @@ impl VortexKeySpans {
         object_id: ObjectId,
         session: &VortexSession,
     ) -> VortexResult<Option<Vec<VortexZoneMetaSpec>>> {
+        Self::resolve_specs_with_state(footer, key_col, object_id, session, None)
+    }
+
+    pub(crate) fn resolve_specs_with_state(
+        footer: &Footer,
+        key_col: FieldOrdinal,
+        object_id: ObjectId,
+        session: &VortexSession,
+        shared_state: Option<&VortexSharedState>,
+    ) -> VortexResult<Option<Vec<VortexZoneMetaSpec>>> {
         let root = footer.layout();
         let row_count = root.row_count();
         if row_count == 0 {
@@ -75,7 +86,7 @@ impl VortexKeySpans {
             else {
                 return Ok(None);
             };
-            let Some(fl) = root.slot(key_col.0 + 1)? else {
+            let Some(fl) = slot_cached(root, key_col.0 + 1, shared_state)? else {
                 return Ok(None);
             };
             if fl.dtype() != &expected {
@@ -98,6 +109,7 @@ impl VortexKeySpans {
             footer.segment_map(),
             object_id,
             session,
+            shared_state,
             &mut out,
         )? || out.is_empty()
         {
@@ -235,8 +247,7 @@ impl VortexZoneMetaSpec {
             self.row_count,
             self.column_dtype.clone(),
             Arc::clone(&self.aggregate_fns),
-            &mut ctx,
-        )?;
+        );
         let Some(columns) = requests
             .iter()
             .map(|request| table.answer(request, &mut ctx))
@@ -262,12 +273,24 @@ impl VortexZoneMetaSpec {
     }
 }
 
+fn slot_cached(
+    layout: &LayoutRef,
+    idx: usize,
+    shared_state: Option<&VortexSharedState>,
+) -> VortexResult<Option<LayoutRef>> {
+    match shared_state {
+        Some(state) => state.get_or_try_slot(layout, idx),
+        None => layout.slot(idx),
+    }
+}
+
 fn collect_zoned_specs_recursive(
     layout: &LayoutRef,
     base_row: u64,
     segment_map: &[SegmentSpec],
     object_id: ObjectId,
     session: &VortexSession,
+    shared_state: Option<&VortexSharedState>,
     out: &mut Vec<VortexZoneMetaSpec>,
 ) -> VortexResult<bool> {
     let row_count = layout.row_count();
@@ -282,7 +305,7 @@ fn collect_zoned_specs_recursive(
         if zone_len == 0 {
             return Ok(false);
         }
-        let Some(stats_layout) = layout.slot(1)? else {
+        let Some(stats_layout) = slot_cached(layout, 1, shared_state)? else {
             return Ok(false);
         };
         if stats_layout.as_opt::<Flat>().is_none() {
@@ -317,7 +340,7 @@ fn collect_zoned_specs_recursive(
         for idx in 0..chunked.nchildren() {
             let c_len = chunked.child_row_count(idx);
             if c_len > 0 {
-                let Some(child) = layout.slot(idx)? else {
+                let Some(child) = slot_cached(layout, idx, shared_state)? else {
                     return Ok(false);
                 };
                 if child.row_count() != c_len || child.dtype() != layout.dtype() {
@@ -329,6 +352,7 @@ fn collect_zoned_specs_recursive(
                     segment_map,
                     object_id,
                     session,
+                    shared_state,
                     out,
                 )? {
                     return Ok(false);

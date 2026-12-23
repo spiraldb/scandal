@@ -6,9 +6,9 @@ pub enum SegmentCacheTier {
     /// Retain only if the physical segment is reused across windows.
     #[default]
     None,
-    /// Allow FIFO eviction under memory pressure.
+    /// Allow LRU eviction under memory pressure.
     Transient,
-    /// Prefer scan-wide retention, falling back to transient storage.
+    /// Prefer the separate pinned LRU tier, falling back to transient storage for oversized entries.
     Pinned,
 }
 

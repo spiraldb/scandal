@@ -7,6 +7,8 @@ use scandal::{
     plan::{FieldMapping, FieldOrdinal},
 };
 use serde_json::json;
+#[cfg(feature = "lowering")]
+use std::collections::BTreeMap;
 use std::io::Write;
 use vortex_array::dtype::{DType, Nullability};
 #[cfg(feature = "lowering")]
@@ -234,6 +236,131 @@ fn embedded_field_ids_precede_identity_partitions_then_aliases_then_defaults()
         [Some(8)]
     );
     assert!(file.column_bounds(&evolution).is_empty());
+    Ok(())
+}
+
+#[cfg(feature = "lowering")]
+#[test]
+fn identity_partition_lowerer_handles_temporal_and_primitive_types() -> VortexResult<()> {
+    let schema = crate::metadata::Schema {
+        schema_id: 0,
+        fields: vec![
+            crate::metadata::Field {
+                id: 1,
+                name: "d".into(),
+                required: false,
+                field_type: json!("date"),
+                initial_default: None,
+            },
+            crate::metadata::Field {
+                id: 2,
+                name: "t".into(),
+                required: false,
+                field_type: json!("time"),
+                initial_default: None,
+            },
+            crate::metadata::Field {
+                id: 3,
+                name: "ts".into(),
+                required: false,
+                field_type: json!("timestamp"),
+                initial_default: None,
+            },
+            crate::metadata::Field {
+                id: 4,
+                name: "tstz".into(),
+                required: false,
+                field_type: json!("timestamptz"),
+                initial_default: None,
+            },
+            crate::metadata::Field {
+                id: 5,
+                name: "tsns".into(),
+                required: false,
+                field_type: json!("timestamp_ns"),
+                initial_default: None,
+            },
+            crate::metadata::Field {
+                id: 6,
+                name: "label".into(),
+                required: false,
+                field_type: json!("string"),
+                initial_default: None,
+            },
+            crate::metadata::Field {
+                id: 7,
+                name: "nullable_int".into(),
+                required: false,
+                field_type: json!("int"),
+                initial_default: None,
+            },
+        ],
+    };
+    let session = EvidenceEvaluator::default_session();
+    let base_evolution = schema.evolution(session)?;
+    let lowerer = schema.identity_partition_lowerer(&base_evolution);
+
+    let mut identity_partitions = BTreeMap::new();
+    identity_partitions.insert(1, AvroValue::Date(19_000));
+    identity_partitions.insert(2, AvroValue::TimeMicros(123_456));
+    identity_partitions.insert(3, AvroValue::TimestampMicros(1_700_000_000_000_000));
+    identity_partitions.insert(4, AvroValue::TimestampMicros(1_700_000_000_000_000));
+    identity_partitions.insert(5, AvroValue::TimestampNanos(1_700_000_000_000_000_000));
+    identity_partitions.insert(6, AvroValue::String("us-east".into()));
+    identity_partitions.insert(7, AvroValue::Null);
+
+    let file = crate::metadata::DataFile {
+        file_format: "PARQUET".into(),
+        path: "p.parquet".into(),
+        file_size: 100,
+        row_count: 10,
+        first_row_id: None,
+        sequence_number: 1,
+        file_sequence_number: 1,
+        snapshot_id: 1,
+        partition_spec_id: 0,
+        partition: BTreeMap::new(),
+        identity_partitions,
+        lower_bounds: BTreeMap::new(),
+        upper_bounds: BTreeMap::new(),
+        null_counts: BTreeMap::new(),
+        nan_counts: BTreeMap::new(),
+        value_counts: BTreeMap::new(),
+        dv: None,
+    };
+
+    let mut evo_fast = base_evolution.clone();
+    lowerer.apply(&file, &mut evo_fast)?;
+    let mut evo_direct = base_evolution;
+    file.apply_identity_partitions(&schema, &mut evo_direct, session)?;
+
+    for id in 1..=7 {
+        let fast = evo_fast
+            .missing_default(id)
+            .ok_or_else(|| vortex_error::vortex_err!("fast missing default for {id}"))?;
+        let direct = evo_direct
+            .missing_default(id)
+            .ok_or_else(|| vortex_error::vortex_err!("direct missing default for {id}"))?;
+        assert_eq!(fast, direct, "mismatch for field id {id}");
+    }
+    assert!(
+        evo_fast
+            .missing_default(7)
+            .ok_or_else(|| vortex_error::vortex_err!("missing default for 7"))?
+            .is_null()
+    );
+    assert!(
+        !evo_fast
+            .missing_default(1)
+            .ok_or_else(|| vortex_error::vortex_err!("missing default for 1"))?
+            .is_null()
+    );
+    assert_eq!(
+        evo_fast
+            .missing_default(6)
+            .ok_or_else(|| vortex_error::vortex_err!("missing default for 6"))?,
+        &Scalar::from("us-east").cast(&evo_fast.fields()[5].dtype)?
+    );
     Ok(())
 }
 

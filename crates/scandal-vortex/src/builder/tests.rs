@@ -137,19 +137,41 @@ fn lazy_open_dispatches_lowering_and_reuses_tail() -> VortexResult<()> {
 }
 
 #[test]
-fn metered_tail_declines_alignment_beyond_the_grant() -> VortexResult<()> {
+fn metered_tail_reserves_data_segments_and_detaches_metadata_only_when_bounded() -> VortexResult<()>
+{
     let budget = SegmentBudget::new(4096);
     let tail = FooterTail {
         budget: Some(budget.clone()),
         start: 0,
-        bytes: ByteBuffer::full(0, 1024),
+        bytes: ByteBuffer::full(7, 1024),
     };
-    let spec = SegmentSpec {
+    let data_spec = SegmentSpec {
+        offset: 0,
+        length: 512,
+        alignment: Alignment::DEFAULT_ALIGNMENT,
+    };
+    let reserved = tail
+        .segment(&data_spec)?
+        .expect("default-aligned data segment reserves from SegmentBudget");
+    assert_eq!(budget.total_bytes(), 512);
+    drop(reserved);
+    assert_eq!(budget.total_bytes(), 0);
+
+    // Over-aligned data segments are declined under a metered SegmentBudget.
+    let aligned_spec = SegmentSpec {
         offset: 0,
         length: 512,
         alignment: Alignment::new(512),
     };
-    assert!(tail.segment(&spec)?.is_none());
+    assert!(tail.segment(&aligned_spec)?.is_none());
+
+    // Metadata segments (e.g. `ZonedLayout` stats) detach cleanly without holding budget.
+    let detached = tail
+        .detach_metadata_segment(&aligned_spec)?
+        .expect("covered metadata segment should detach");
+    let host = detached.as_host_opt().expect("host buffer");
+    assert_eq!(host.len(), 512);
+    assert!(host.is_aligned(aligned_spec.alignment));
     assert_eq!(budget.total_bytes(), 0);
     Ok(())
 }

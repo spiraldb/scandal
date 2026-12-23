@@ -18,7 +18,7 @@ use scandal::io::{ObjectId, ObjectIdentity};
 pub use scandal::plan::WindowSelection;
 use scandal::plan::{
     AggRequest, FieldMaskExt, FieldOrdinal, IoContext, LazyNode, MetadataRequest, Plan,
-    SelectionPolarity, ValueBound, ZoneSelection, ZoneSource,
+    ReadPreview, RowSet, SelectionPolarity, ValueBound, ZoneSelection, ZoneSource,
 };
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
@@ -373,6 +373,11 @@ impl VortexLazyTableFile {
             global_next_share_id(),
             Arc::clone(&shared_state),
         )
+        .with_host_io_metered(
+            io.scheduler()
+                .budget()
+                .is_some_and(|b| b.reserves_host_io()),
+        )
         .with_target_morsel_rows(request.hints().target_morsel_rows)
         .with_object_identity(self.physical_identity());
 
@@ -398,6 +403,54 @@ impl VortexLazyTableFile {
 }
 
 impl LazyNode for VortexLazyTableFile {
+    fn proves_all_rows_visible(&self) -> bool {
+        self.registry.is_none() && self.selection.is_none()
+    }
+
+    fn preview_reads(
+        &self,
+        field: FieldOrdinal,
+        row_count: u64,
+        rows: &RowSet,
+    ) -> Option<ReadPreview> {
+        if self.registry.is_some() {
+            return None;
+        }
+        let footer = self.cached_footer.as_ref()?;
+        if footer.dtype() != &self.dtype {
+            return None;
+        }
+        let file_rows = footer.row_count();
+        let active = self.row_range.as_ref().map_or(0..file_rows, |r| {
+            r.start.min(file_rows)..r.end.min(file_rows)
+        });
+        if active.end.checked_sub(active.start)? != row_count {
+            return None;
+        }
+        let decoded_cache = self.decoded_cache.as_deref().or_else(|| {
+            self.shared_state
+                .as_deref()
+                .and_then(VortexSharedState::resident_decoded_segments)
+        });
+        let preview = crate::field_source::preview_struct_field_reads(
+            footer.layout(),
+            footer.segment_map(),
+            self.object_id,
+            &active,
+            Some(&self.cached_segments),
+            self.shared_state.as_deref(),
+            decoded_cache,
+            field,
+            rows,
+        )?;
+        // Expansion has not run yet (and may prune or apply a selection); expose as an estimate.
+        Some(match preview {
+            ReadPreview::Exact(reads) | ReadPreview::Estimate(reads) => {
+                ReadPreview::Estimate(reads)
+            }
+        })
+    }
+
     fn row_domain(&self) -> scandal::RowDomain {
         let Some(file_rows) = self.known_row_count else {
             return scandal::RowDomain::Estimated(0);

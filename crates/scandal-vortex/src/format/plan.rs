@@ -7,7 +7,7 @@ use rustc_hash::FxHashMap;
 use scandal::format::{ExpandedFile, ExpansionRequest, SubtreeDemand};
 use scandal::io::ObjectId;
 use scandal::kernel::RowSet;
-use scandal::plan::{IoContext, Plan, RowRestriction};
+use scandal::plan::{IoContext, Plan, RowRestriction, ZoneSource};
 use vortex_array::buffer::BufferHandle;
 use vortex_error::VortexResult;
 use vortex_file::Footer;
@@ -17,8 +17,7 @@ use super::VortexFileNode;
 use crate::query_plan::global_next_share_id;
 use crate::stats::{FileZoneMaps, VortexFileZoneSource, VortexZoneSource};
 use crate::{
-    DecodedSegmentCache, DecodedZoneStatsCache, StructLowerer, VortexLowerCx, VortexSharedState,
-    builtin_lowerer_registry,
+    DecodedSegmentCache, StructLowerer, VortexLowerCx, VortexSharedState, builtin_lowerer_registry,
 };
 
 impl VortexFileNode {
@@ -29,18 +28,10 @@ impl VortexFileNode {
         request: &ExpansionRequest,
         io: &mut IoContext<'_>,
     ) -> VortexResult<ExpandedFile> {
-        // Decoded statistics can alias a fetched segment. Share those
-        // aliases across pruning and lowering, but never keep a host's
-        // reservation in the reusable file after its execution ends.
-        let stats = if io
-            .scheduler()
-            .budget()
-            .is_none_or(|b| b.allows_file_retention())
-        {
-            Arc::clone(&self.zone_stats)
-        } else {
-            Arc::new(DecodedZoneStatsCache::new())
-        };
+        // `decode_flat_stats_handle` detaches the tiny `zones_0` buffer from any
+        // scheduler reservation, so `self.zone_stats` is safe to reuse across
+        // queries even when a host memory accountant is attached.
+        let stats = Arc::clone(&self.zone_stats);
         let decoded_cache = request.scan_extension::<DecodedSegmentCache>();
         let state = VortexSharedState::with_shared_segments(Arc::clone(&self.resident_segments))
             .with_zone_stats_cache(stats)
@@ -54,6 +45,11 @@ impl VortexFileNode {
             object,
             global_next_share_id(),
             Arc::new(state),
+        )
+        .with_host_io_metered(
+            io.scheduler()
+                .budget()
+                .is_some_and(|b| b.reserves_host_io()),
         )
         .with_object_identity(io.scheduler().object_identity(object))
         .with_target_morsel_rows(request.hints().target_morsel_rows)
@@ -78,7 +74,7 @@ impl VortexLowerCx {
         request: &ExpansionRequest,
         io: &mut IoContext<'_>,
     ) -> VortexResult<ExpandedFile> {
-        let base_cx = self.with_demand(Some(Arc::clone(&demand)));
+        let mut base_cx = self.with_demand(Some(Arc::clone(&demand)));
         let maps = FileZoneMaps {
             state: Some(base_cx.shared_state()),
             footer: &footer,
@@ -101,6 +97,39 @@ impl VortexLowerCx {
             })));
         }
 
+        // Open-time pruning (`OpeningEvidence::prune`) always honors `allows_open_pruning()`,
+        // `evidence_policy`, and `admission_width`. Only skip per-morsel `VortexZoneSource`
+        // re-exposure when open-time static conjuncts were already evaluated and no runtime
+        // zones (`!needs_runtime_zones()`), metadata aggregates, deferred optional evidence, or
+        // satisfiable static zones remain. Unfiltered/pre-expanded plans keep zone sources so
+        // downstream scans with dynamic filters can still prune zones at runtime.
+        let skip_zone_evidence = if !request.needs_runtime_zones()
+            && demand.aggregates().is_empty()
+            && !request.open_conjuncts().is_empty()
+        {
+            if !request.may_read_page_indexes() {
+                false
+            } else if request
+                .open_conjuncts()
+                .iter()
+                .all(|c| c.satisfy_proof.is_none())
+            {
+                true
+            } else if maps.all_proof_inputs_resident(request.open_conjuncts())? {
+                // All referenced zone tables are already resident in `zone_cache`/`preloaded`,
+                // so this satisfaction check performs 0 I/O without bypassing admission width.
+                let (_, sat) = maps
+                    .evidence()
+                    .evaluate::<true>(request.open_conjuncts(), io)
+                    .await?;
+                sat.is_empty()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         let root = footer.layout();
         let ordered_key = request.requirements().ordered.map(|o| o.column);
         let key_rows = ordered_key.and_then(|key| maps.zone_len(key));
@@ -113,12 +142,16 @@ impl VortexLowerCx {
             && let Some(source) = VortexZoneSource::for_layout(&field, &base_cx)?
         {
             source
-                .prepare_stats(bound.input.clone(), io)
+                .prepare_ranking(bound.input.clone(), bound.upper, io)
                 .await?
-                .map(|facts| (facts, bound))
+                .map(|ranked| (ranked, bound))
         } else {
             None
         };
+
+        if skip_zone_evidence {
+            base_cx = base_cx.with_skip_zone_evidence(true);
+        }
 
         let deletes = request.deletes().cloned();
         let use_footer = request.needs_file_evidence(&demand, footer.statistics().is_some());
@@ -135,11 +168,13 @@ impl VortexLowerCx {
                 }
                 Plan::try_from_partitions(root.dtype().clone(), children)
             };
-            if let Some((facts, bound)) = ranking {
-                let subdivide_zones = facts.has_distinct_ranking_bounds(&pruned.windows, &bound);
-                // Bind one set of key facts above the children so a tighter dynamic
+            if let Some((ranked, bound)) = ranking {
+                let subdivide_zones =
+                    ranked.has_distinct_ranking_bounds(&pruned.windows, bound.upper)?;
+                // Bind one set of columnar key facts above the children so a tighter dynamic
                 // cutoff can still prune siblings before lowering them.
-                let facts = Arc::new(facts);
+                let ranked = Arc::new(ranked);
+                let bounds = ranked.zone_bounds();
                 let children = pruned
                     .windows
                     .into_iter()
@@ -147,22 +182,19 @@ impl VortexLowerCx {
                         let first = rows.start;
                         let is_full = rows == (0..full_rows);
                         let data = if subdivide_zones {
-                            StructLowerer::ranked(
-                                root,
-                                &base_cx,
-                                rows.clone(),
-                                facts.bounds().clone(),
-                            )
+                            StructLowerer::ranked(root, &base_cx, rows.clone(), bounds.clone())
                         } else {
                             base_cx
                                 .with_row_window((!is_full).then_some(rows.clone()))
                                 .lower(root)?
                         }
                         .with_file_deletes(deletes.as_ref(), first)?;
-                        let zones = if is_full {
-                            Arc::clone(&facts)
+                        let zones: Arc<dyn ZoneSource> = if is_full {
+                            Arc::clone(&ranked) as Arc<dyn ZoneSource>
                         } else {
-                            Arc::new(facts.window(&rows))
+                            ranked
+                                .window(rows)
+                                .unwrap_or_else(|| Arc::clone(&ranked) as Arc<dyn ZoneSource>)
                         };
                         Ok(Arc::new(Plan::zoned(data, zones)))
                     })

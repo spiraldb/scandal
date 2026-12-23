@@ -143,12 +143,20 @@ fn table_prunes_files_by_manifest_without_reading_them() -> VortexResult<()> {
     let dv_obj = store.put(dv_spec, dv);
     let req = request(&dtype, 500);
     let planned = store.plan(&table, &req)?;
-    // The pruned file, and the kept file's two row groups below 500.
-    assert_eq!(planned.static_zones_pruned, 3);
+    // Container expansion prunes the rejected file from manifests without opening any file yet.
+    assert_eq!(planned.static_zones_pruned, 1);
     assert_eq!(
-        store.scan_ids(planned.plan, req.clone())?,
-        (500..ROWS).collect::<Vec<_>>()
+        (
+            store.gets(kept_obj),
+            store.gets(pruned_obj),
+            store.gets(dv_obj)
+        ),
+        (0, 0, 0)
     );
+    // Scanning expands the surviving file and prunes its two Parquet row groups below 500.
+    let (ids, scan_pruned) = store.scan_ids_and_static_pruned(planned.plan, req.clone())?;
+    assert_eq!(planned.static_zones_pruned + scan_pruned, 3);
+    assert_eq!(ids, (500..ROWS).collect::<Vec<_>>());
     assert!(store.gets(kept_obj) > 0);
     assert_eq!((store.gets(pruned_obj), store.gets(dv_obj)), (0, 0));
 

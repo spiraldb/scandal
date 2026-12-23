@@ -3,7 +3,7 @@
 mod probe;
 use std::fmt;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::extension::ExtensionArrayExt;
@@ -21,6 +21,7 @@ use vortex_layout::{LayoutId, LayoutRef};
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
+use scandal::budget::DetachPolicy;
 use scandal::cache::{PlanCacheIdentity, SegmentCacheTier};
 use scandal::io::{ByteRead, FetchPriority, IoIntent, ObjectId, ObjectIdentity, ReadTarget};
 use scandal::plan::{
@@ -81,7 +82,9 @@ impl VortexLayoutLowerer for FlatLowerer {
             cache_tier: cx.segment_cache_tier(),
             in_list_elements: cx.in_list_elements(),
             defer_canonical: cx.shared_state().defer_canonical(),
+            host_io_metered: cx.host_io_metered(),
             decoded_cache: Arc::clone(cx.shared_state().decoded_segments()),
+            cached_hit: OnceLock::new(),
             object_id: cx.object_id(),
             object_identity,
             session: cx.session().clone(),
@@ -108,7 +111,11 @@ pub struct VortexFlatLeaf {
     cache_tier: SegmentCacheTier,
     in_list_elements: bool,
     defer_canonical: bool,
+    host_io_metered: bool,
     decoded_cache: Arc<DecodedSegmentCache>,
+    /// Pinned reference to a segment observed in `decoded_cache` (either during `reads()` or on
+    /// first decode) so subsequent LRU eviction cannot cause `decode()` to miss a skipped read.
+    cached_hit: OnceLock<ArrayRef>,
     object_id: ObjectId,
     object_identity: Option<ObjectIdentity>,
     session: VortexSession,
@@ -155,6 +162,9 @@ impl VortexFlatLeaf {
         shared_owner: bool,
         bufs: &ReadBuffers,
     ) -> VortexResult<ArrayRef> {
+        if let Some(hit) = self.cached_hit.get() {
+            return Ok(hit.clone());
+        }
         let seg_id = self.segment_id;
         let use_cache = self.should_cache_segment(rows, shared_owner);
         if use_cache
@@ -180,12 +190,13 @@ impl VortexFlatLeaf {
 
         let is_pinned = self.cache_tier == SegmentCacheTier::Pinned;
         let decode_fn = || -> VortexResult<ArrayRef> {
-            // An array can retain a view of its input. The decoded cache
-            // has an independent lifetime and cannot hold the scheduler's
-            // reservation after the last read consumer releases it.
+            // Only copy-detach when the cached array could otherwise pin a host I/O
+            // memory reservation or a much larger coalesced backing slab.
             let buf = if use_cache
                 && self.preloaded.is_none()
                 && let Some(host) = buf.as_host_opt()
+                && (self.host_io_metered
+                    || DetachPolicy::should_detach(host.len(), host.backing_capacity()))
             {
                 BufferHandle::new_host(host.detach())
             } else {
@@ -302,7 +313,9 @@ impl LeafNode for VortexFlatLeaf {
             array_tree: self.array_tree.clone(),
             cache_tier: self.cache_tier,
             defer_canonical: self.defer_canonical,
+            host_io_metered: self.host_io_metered,
             decoded_cache: Arc::clone(&self.decoded_cache),
+            cached_hit: OnceLock::new(),
             object_id: self.object_id,
             object_identity: self.object_identity.clone(),
             session: self.session.clone(),
@@ -313,20 +326,25 @@ impl LeafNode for VortexFlatLeaf {
         true
     }
 
+    fn has_fixed_inputs(&self) -> bool {
+        true
+    }
+
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
         if rows.is_empty() || self.row_count == 0 || self.preloaded.is_some() {
             return;
         }
-        // Only suppress `IoRequest`s in `reads()` when the segment is permanently pinned
-        // (`self.cache_segment == true` and admitted into `DecodedSegmentCache::pinned`),
-        // keeping `reads()` strictly monotonic across concurrent workers even when FIFO-bounded
-        // transient entries in `DecodedSegmentCache` are evicted.
-        if self.cache_tier == SegmentCacheTier::Pinned
-            && self
-                .decoded_cache
-                .get_pinned_for_object(self.object_id, *self.segment_id)
-                .is_some()
+        if self.cached_hit.get().is_some() {
+            return;
+        }
+        // Check both pinned and transient tiers of `DecodedSegmentCache`, pinning the
+        // returned `ArrayRef` locally on this leaf so LRU eviction between `reads()` and
+        // `decode()` can never drop a skipped fetch.
+        if let Some(hit) = self
+            .decoded_cache
+            .get_for_object(self.object_id, *self.segment_id)
         {
+            let _ = self.cached_hit.set(hit);
             return;
         }
         let spec = self.segment_spec;

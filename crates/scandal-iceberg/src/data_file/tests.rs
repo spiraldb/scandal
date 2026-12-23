@@ -1,24 +1,31 @@
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Waker};
 
 use futures::future::BoxFuture;
+use roaring::RoaringTreemap;
+use scandal::compile::EvidenceEvaluator;
 use scandal::compile::ZoneStats;
 use scandal::format::FileFormat;
-use scandal::io::{IoLimits, IoScheduler, ObjectSpec};
+use scandal::io::{IoLimits, IoScheduler, ObjectSpec, PhysicalReadResult};
+use scandal::operator::scan::ScanRequest;
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, DeleteSource, FieldOrdinal, IoContext, LazyNode,
-    NumericalAggregateOpts, RowSet, bound,
+    AggRequest, AggregateFnVTableExt, ConstantLeaf, DeleteSource, Emit, FieldOrdinal, IoContext,
+    LazyNode, NumericalAggregateOpts, Plan, PreloadedDeletes, RowSet, bound, col, dynamic, lit, lt,
 };
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
+use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType};
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::{IcebergDataFile, IcebergDeletes, IcebergManifestEntry, PuffinDvLocation};
-use crate::IcebergTable;
+use crate::{IcebergTable, PuffinDv};
 
 #[derive(Debug)]
 struct UnopenedFormat;
@@ -183,4 +190,271 @@ fn data_file_reusable_metadata_forwards_positional_delete_contract() {
     };
     assert!(make(true).is_reusable_metadata());
     assert!(!make(false).is_reusable_metadata());
+}
+
+#[derive(Debug)]
+struct CountingFormat {
+    opens: Arc<AtomicUsize>,
+    dtype: DType,
+    rows: u64,
+}
+
+impl FileFormat for CountingFormat {
+    fn name(&self) -> &'static str {
+        "counting"
+    }
+
+    fn open<'a>(
+        &'a self,
+        _object: &'a ObjectSpec,
+        _io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
+        self.opens.fetch_add(1, Ordering::Relaxed);
+        let Some(col_dt) = self
+            .dtype
+            .as_struct_fields_opt()
+            .and_then(|sf| sf.field_by_index(0))
+        else {
+            return Box::pin(async { Err(vortex_err!("expected struct field")) });
+        };
+        let plan = ConstantLeaf::new(
+            Scalar::struct_(self.dtype.clone(), vec![Scalar::null(col_dt)]),
+            self.rows,
+        )
+        .into_plan();
+        let dtype = self.dtype.clone();
+        let rows = self.rows;
+        Box::pin(async move { Ok(Arc::new(StaticNode { plan, dtype, rows }) as Arc<dyn LazyNode>) })
+    }
+}
+
+#[derive(Debug)]
+struct StaticNode {
+    plan: Arc<Plan>,
+    dtype: DType,
+    rows: u64,
+}
+
+impl LazyNode for StaticNode {
+    fn is_reusable_metadata(&self) -> bool {
+        true
+    }
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+    fn row_domain(&self) -> scandal::RowDomain {
+        scandal::RowDomain::Exact(self.rows)
+    }
+    fn expand<'a>(
+        &'a self,
+        _request: &'a scandal::format::ExpansionRequest,
+        _io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        let plan = Arc::clone(&self.plan);
+        Box::pin(async move { Ok(plan) })
+    }
+}
+
+#[tokio::test]
+async fn lazy_puffin_dv_single_flight_and_preloaded_reuse() -> VortexResult<()> {
+    let blob = PuffinDv::encode(&RoaringTreemap::from_iter([2_u64, 15, 99]))?;
+    let blob_len = u32::try_from(blob.len())?;
+    let shared_dv = Arc::new(OnceLock::new());
+    let deletes = IcebergDeletes::PuffinDv(PuffinDvLocation {
+        object: ObjectSpec::nvme("deletes.puffin", Some(u64::from(blob_len))),
+        offset: 0,
+        length: blob_len,
+    });
+    let source = deletes.source(&shared_dv, 100, Some(3));
+    assert_eq!(source.preloaded(), PreloadedDeletes::Lazy);
+
+    // 4 concurrent `fetch_deleted` callers on the same cold `LazyPuffinDv` must deduplicate
+    // into exactly 1 physical Puffin GET via `tokio::sync::OnceCell`.
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let scope1 = scheduler.scope();
+    let scope2 = scheduler.scope();
+    let scope3 = scheduler.scope();
+    let scope4 = scheduler.scope();
+    let mut s1 = scope1.session();
+    let mut s2 = scope2.session();
+    let mut s3 = scope3.session();
+    let mut s4 = scope4.session();
+    let mut io1 = IoContext::new(&scope1, &mut s1);
+    let mut io2 = IoContext::new(&scope2, &mut s2);
+    let mut io3 = IoContext::new(&scope3, &mut s3);
+    let mut io4 = IoContext::new(&scope4, &mut s4);
+
+    let surviving = RowSet::from_range(0..100);
+    let mut f1 = source.fetch_deleted(&surviving, &mut io1);
+    let mut f2 = source.fetch_deleted(&surviving, &mut io2);
+    let mut f3 = source.fetch_deleted(&surviving, &mut io3);
+    let mut f4 = source.fetch_deleted(&surviving, &mut io4);
+
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(f1.as_mut().poll(&mut cx).is_pending());
+    assert!(f2.as_mut().poll(&mut cx).is_pending());
+    assert!(f3.as_mut().poll(&mut cx).is_pending());
+    assert!(f4.as_mut().poll(&mut cx).is_pending());
+
+    let mut reads = Vec::new();
+    assert_eq!(
+        scheduler.take_reads(8, &mut reads),
+        1,
+        "single-flight OnceCell must issue exactly 1 Puffin read across 4 concurrent callers"
+    );
+    let handle = BufferHandle::new_host(ByteBuffer::copy_from(&blob));
+    scheduler.complete(reads[0].id, Ok(PhysicalReadResult::new(handle, None)));
+
+    let expected = RowSet::from_indices(vec![2, 15, 99])?;
+    assert_eq!(f1.await?, expected);
+    assert_eq!(f2.await?, expected);
+    assert_eq!(f3.await?, expected);
+    assert_eq!(f4.await?, expected);
+
+    // Both the existing source and a fresh warm-scan source now report `PreloadedDeletes::Excluded`.
+    assert_eq!(source.preloaded(), PreloadedDeletes::Excluded(&expected));
+    let warm_source = deletes.source(&shared_dv, 100, Some(3));
+    assert_eq!(
+        warm_source.preloaded(),
+        PreloadedDeletes::Excluded(&expected)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn iceberg_table_batches_manifest_pruning_and_preserves_expand_parts_ranges()
+-> VortexResult<()> {
+    let dtype = DType::struct_(
+        [("id", DType::Primitive(PType::I64, Nullability::Nullable))],
+        Nullability::NonNullable,
+    );
+    let col_dt = DType::Primitive(PType::I64, Nullability::Nullable);
+    let opens = Arc::new(AtomicUsize::new(0));
+    let format = Arc::new(CountingFormat {
+        opens: Arc::clone(&opens),
+        dtype: dtype.clone(),
+        rows: 100,
+    });
+
+    let mut files = Vec::new();
+    for i in 0_i64..16 {
+        let stats = ZoneStats::from_raw_bounds(
+            Some(Scalar::from(i * 100)),
+            Some(Scalar::from(i * 100 + 99)),
+            Some(0),
+            Some(0),
+            false,
+            &col_dt,
+        );
+        let entry = IcebergManifestEntry::new(100).with_column_bounds(FieldOrdinal(0), stats);
+        files.push(Arc::new(IcebergDataFile::new(
+            ObjectSpec::nvme(format!("file-{i}.parquet"), Some(1024)),
+            entry,
+            dtype.clone(),
+            Arc::clone(&format) as Arc<dyn FileFormat>,
+        )));
+    }
+    let table = IcebergTable::try_new(dtype.clone(), files)?;
+
+    let filter = lt(col("id"), lit(50_i64)).bind(&dtype)?;
+    let request = ScanRequest::new(Some(filter), Emit::project_all(&dtype))
+        .for_expansion(EvidenceEvaluator::default_session());
+
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let scope = scheduler.scope();
+    let mut session = scope.session();
+    let mut io = IoContext::new(&scope, &mut session);
+
+    // 1. `expand` runs batched manifest pruning and publishes only the 1 surviving lazy file
+    // without opening any file yet.
+    let expanded = table.expand(&request, &mut io).await?;
+    assert_eq!(opens.load(Ordering::Relaxed), 0);
+    assert_eq!(expanded.row_domain().exact_rows(), Some(100));
+
+    // 2. `expand_parts` preserves all 16 prefix-sum ranges while opening ONLY the 1 surviving file.
+    let parts = table
+        .expand_parts(&request, &mut io)
+        .ok_or_else(|| vortex_err!("expected expand_parts"))?
+        .await?;
+    assert_eq!(parts.len(), 16);
+    assert_eq!(opens.load(Ordering::Relaxed), 1);
+    for (i, part) in parts.iter().enumerate() {
+        let start = (i as u64) * 100;
+        assert_eq!(part.parent_row_range, start..start + 100);
+        if i == 0 {
+            assert!(!matches!(part.plan.as_ref(), Plan::Empty { .. }));
+        } else {
+            assert!(matches!(part.plan.as_ref(), Plan::Empty { .. }));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn iceberg_table_retains_manifest_pruning_for_dynamic_filters_tightened_after_expand()
+-> VortexResult<()> {
+    let col_dt = DType::Primitive(PType::I64, Nullability::Nullable);
+    let dtype = DType::struct_([("k", col_dt.clone())], Nullability::NonNullable);
+    let opens = Arc::new(AtomicUsize::new(0));
+    let format: Arc<dyn FileFormat> = Arc::new(CountingFormat {
+        opens: Arc::clone(&opens),
+        dtype: dtype.clone(),
+        rows: 100,
+    });
+    let mut files = Vec::new();
+    for i in 0..4_i64 {
+        let stats = ZoneStats::from_raw_bounds(
+            Some(Scalar::from(i * 100)),
+            Some(Scalar::from(i * 100 + 99)),
+            Some(0),
+            Some(0),
+            false,
+            &col_dt,
+        );
+        let entry = IcebergManifestEntry::new(100).with_column_bounds(FieldOrdinal(0), stats);
+        files.push(Arc::new(IcebergDataFile::new(
+            ObjectSpec::nvme(format!("dyn-{i}.parquet"), Some(1024)),
+            entry,
+            dtype.clone(),
+            Arc::clone(&format),
+        )));
+    }
+    let table = IcebergTable::try_new(dtype.clone(), files)?;
+
+    let cutoff = Arc::new(AtomicI64::new(250));
+    let cutoff_r = Arc::clone(&cutoff);
+    let dyn_pred = dynamic(
+        CompareOperator::Lt,
+        move || Scalar::from(cutoff_r.load(Ordering::Relaxed)).into_value(),
+        col_dt,
+        true,
+        col("k"),
+    )
+    .bind(&dtype)?;
+
+    let sched = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
+    let scope = sched.scope();
+    let mut sess = scope.session();
+    let mut io = IoContext::new(&scope, &mut sess);
+
+    let base_req = ScanRequest::new(Some(dyn_pred), Emit::project_all(&dtype));
+    let open_req = base_req.for_expansion(EvidenceEvaluator::default_session());
+    // Table-level open pass runs with cutoff=250 -> file 3 (300..399) is pruned at table level,
+    // leaving files 0, 1, 2 (300 rows) with 0 file opens.
+    let expanded = table.expand(&open_req, &mut io).await?;
+    assert_eq!(opens.load(Ordering::Relaxed), 0);
+    assert_eq!(expanded.row_domain().exact_rows(), Some(300));
+
+    // Tighten the dynamic cutoff to 50 AFTER `IcebergTable::expand` returned.
+    cutoff.store(50, Ordering::Relaxed);
+    let tighter_req = base_req.for_expansion(EvidenceEvaluator::default_session());
+    let materialized = expanded.expand_files(&tighter_req, &mut io, 4).await?;
+    // Files 1 (100..199) and 2 (200..299) must be pruned by manifest bounds at 0 opens!
+    assert_eq!(
+        opens.load(Ordering::Relaxed),
+        1,
+        "only file 0 should open after dynamic cutoff tightens to 50"
+    );
+    assert_eq!(materialized.row_domain().exact_rows(), Some(100));
+    Ok(())
 }

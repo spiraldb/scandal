@@ -13,9 +13,12 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rustc_hash::FxHashMap;
 use scandal::format::{ExpandedFile, ExpansionRequest, FileFormat, FooterLayout};
-use scandal::io::ObjectSpec;
-use scandal::kernel::{NullsOrder, SortDirection};
-use scandal::plan::{AggRequest, ColumnOrdering, IoContext, LazyNode, SortOrder, ValueBound};
+use scandal::io::{ObjectId, ObjectSpec};
+use scandal::kernel::{NullsOrder, RowSet, SortDirection};
+use scandal::plan::{
+    AggRequest, ColumnOrdering, FieldOrdinal, IoContext, LazyNode, ReadPreview, SortOrder,
+    ValueBound,
+};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -141,6 +144,42 @@ impl LazyNode for VortexFileNode {
 
     fn is_reusable_metadata(&self) -> bool {
         true
+    }
+
+    fn proves_all_rows_visible(&self) -> bool {
+        true
+    }
+
+    fn preview_reads(
+        &self,
+        field: FieldOrdinal,
+        row_count: u64,
+        rows: &RowSet,
+    ) -> Option<ReadPreview> {
+        let root = self.footer.layout();
+        if row_count != root.row_count() {
+            return None;
+        }
+        // `VortexFileNode` is reusable metadata unbound to a scan-local `ObjectId`.
+        // Only advertise a preview when every segment for `field` is already resident
+        // in `self.resident_segments` (0 physical reads, no `ObjectId` emitted).
+        let preview = crate::field_source::preview_struct_field_reads(
+            root,
+            self.footer.segment_map(),
+            ObjectId(0),
+            &(0..row_count),
+            Some(&self.resident_segments),
+            None,
+            None,
+            field,
+            rows,
+        )?;
+        match preview {
+            ReadPreview::Exact(reads) | ReadPreview::Estimate(reads) if reads.is_empty() => {
+                Some(ReadPreview::Estimate(Vec::new()))
+            }
+            _ => None,
+        }
     }
 
     fn physical_ordering(&self) -> Option<Vec<ColumnOrdering>> {

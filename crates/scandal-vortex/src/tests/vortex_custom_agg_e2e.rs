@@ -405,7 +405,7 @@ fn custom_aggregate_with_a_bounded_prefix_cannot_reject_rows() -> VortexResult<(
     // 10000. Neither declared nor legacy lookup may treat that sum as Min.
     let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
     for declarations in [Arc::<[AggregateFnRef]>::from([custom]), Arc::from([])] {
-        let table = VortexZoneTable::new(&raw, 1, 1, dtype.clone(), declarations, &mut ctx)?;
+        let table = VortexZoneTable::new(&raw, 1, 1, dtype.clone(), declarations);
         let facts = table.stats(&mut ctx)?;
         assert!(facts[0].as_ref().unwrap().min.is_none());
         let low = table

@@ -39,7 +39,8 @@ impl VortexLayoutLowerer for DictLowerer {
         let is_full_window = cx
             .row_window()
             .is_none_or(|w| w.start == 0 && w.end >= layout.row_count());
-        let single_flat_codes = crate::splits::is_single_flat(&codes_layout)?;
+        let single_flat_codes =
+            crate::splits::is_single_flat(&codes_layout, Some(cx.shared_state()))?;
         let shared_values = !is_full_window || !single_flat_codes;
         let (share_id, values) = cx.shared_state().get_or_try_insert_dict(dict_key, || {
             // `values` live in dictionary domain `0..D` (NOT parent row_window!).

@@ -61,6 +61,27 @@ impl FileZoneMaps<'_> {
         });
         OpeningEvidence::new(root.row_count(), root.dtype(), whole, self, self.session)
     }
+
+    /// Returns `true` when every `ZonedLayout` statistics table referenced by any
+    /// `falsify_proof` or `satisfy_proof` in `conjuncts` is already resident (in
+    /// `preloaded` or `zone_cache`), guaranteeing 0-I/O satisfaction checks.
+    pub(crate) fn all_proof_inputs_resident(
+        &self,
+        conjuncts: &[CompiledConjunct],
+    ) -> VortexResult<bool> {
+        for c in conjuncts {
+            for proof in [&c.falsify_proof, &c.satisfy_proof].into_iter().flatten() {
+                for slot in proof.stat_slots.iter() {
+                    if let Some(parts) = self.describe(&slot.input)?
+                        && !Self::resident(&parts)
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
 }
 
 impl ZoneInputs for FileZoneMaps<'_> {

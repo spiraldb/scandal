@@ -34,6 +34,7 @@ pub struct VortexLowerCx {
     is_partitioned_struct: bool,
     is_exhaustive_morsel_split: bool,
     skip_zone_evidence: bool,
+    host_io_metered: bool,
     split_cols: Option<Arc<[FieldOrdinal]>>,
     demand: Option<Arc<SubtreeDemand>>,
     object_identity: Option<ObjectIdentity>,
@@ -91,6 +92,7 @@ impl VortexLowerCx {
             is_partitioned_struct: false,
             is_exhaustive_morsel_split: false,
             skip_zone_evidence: false,
+            host_io_metered: true,
             split_cols: None,
             demand: None,
             object_identity: None,
@@ -198,6 +200,21 @@ impl VortexLowerCx {
     #[must_use]
     pub fn should_skip_zone_evidence(&self) -> bool {
         self.skip_zone_evidence
+    }
+
+    /// Configures whether raw host I/O buffers carry a metered memory reservation
+    /// (e.g. `ScanRuntime` / `SegmentBudget` with `reserves_host_io() == true`) and therefore
+    /// must be detached before caching or returning decoded Vortex arrays.
+    #[must_use]
+    pub(crate) const fn with_host_io_metered(mut self, metered: bool) -> Self {
+        self.host_io_metered = metered;
+        self
+    }
+
+    /// Returns `true` when host I/O buffers carry a metered memory reservation and must be detached.
+    #[must_use]
+    pub(crate) const fn host_io_metered(&self) -> bool {
+        self.host_io_metered
     }
 
     /// Attaches an optional `[lo..hi)` row window and shared state for morsel-partitioned lowering.

@@ -10,19 +10,25 @@ use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::arrays::StructArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::expr::BoundExpression;
+use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_layout::layouts::flat::Flat;
 
+use futures::future::BoxFuture;
 use scandal::compile::ZoneStats;
 use scandal::compile::evidence::{ZoneFacts, ZoneTable};
 use scandal::io::{ByteRead, FormatBatch, ReadTarget};
-use scandal::plan::{EvidenceCost, IoContext};
+use scandal::plan::{
+    EvidenceCost, IoContext, MetadataRequest, ZoneBounds, ZoneSource, ZoneStatRequest,
+};
+use std::ops::Range;
 use vortex_array::ArrayRef;
 use vortex_array::{ExecutionCtx, dtype::DType};
 use vortex_session::VortexSession;
 
-use super::VortexZoneSource;
+use super::{VortexZoneSource, ZoneWindow};
 
+use crate::stats::extract::align_stat_dtype;
 use crate::stats::{await_zone_read_batch, decode_flat_stats_handle, stage_zone_read_batch};
 
 impl ZoneTable for DecodedTable {
@@ -243,24 +249,250 @@ impl VortexZoneSource {
     }
 
     /// Bind the same physical partition for ranking and for dynamic
-    /// proofs over the parent struct. Scoring alone never rejects a row.
-    pub(crate) async fn prepare_stats(
+    /// proofs over the parent struct, staying purely columnar without
+    /// per-zone scalar extraction.
+    pub(crate) async fn prepare_ranking(
         &self,
         field: BoundExpression,
+        upper: bool,
         io: &mut IoContext<'_>,
-    ) -> VortexResult<Option<ZoneFacts>> {
+    ) -> VortexResult<Option<VortexRankedZoneSource>> {
         let input = self
             .prepare_table(self.resident_table(), io)
             .resolve()
             .await?;
         let source = self.clone();
         io.compute(move |_| {
-            source
-                .decode_table(input)?
-                .map(|table| source.facts(&table, field))
-                .transpose()
+            let Some(table) = source.decode_table(input)? else {
+                return Ok(None);
+            };
+            // Pre-warm only the single requested directional bound column.
+            let mut ctx = source.session.create_execution_ctx();
+            let _ = table.columns.ranking_bound_column(upper, &mut ctx)?;
+            Ok(Some(VortexRankedZoneSource {
+                input: field,
+                window: source.window,
+                table,
+                session: source.session,
+            }))
         })
         .await
+    }
+}
+
+/// Resident columnar [`ZoneSource`] bound to a single struct field for Top-K ranking and dynamic
+/// cutoff pruning, avoiding eager per-zone scalar `ZoneStats` extraction.
+#[derive(Clone, Debug)]
+pub(crate) struct VortexRankedZoneSource {
+    input: BoundExpression,
+    window: ZoneWindow,
+    table: Arc<DecodedTable>,
+    session: VortexSession,
+}
+
+impl VortexRankedZoneSource {
+    pub(crate) fn has_distinct_ranking_bounds(
+        &self,
+        windows: &[Range<u64>],
+        upper: bool,
+    ) -> VortexResult<bool> {
+        let bounds = &self.window.local;
+        let mut zones = Vec::new();
+        for win in windows {
+            for z in bounds.overlapping(win.clone()) {
+                if let Some(phys) = self.window.ordinals.start.checked_add(z) {
+                    zones.push(phys);
+                }
+            }
+        }
+        zones.sort_unstable();
+        zones.dedup();
+        let mut ctx = self.session.create_execution_ctx();
+        self.table
+            .columns
+            .has_distinct_ranking_bounds(upper, &zones, &mut ctx)
+    }
+}
+
+impl ZoneSource for VortexRankedZoneSource {
+    fn zone_bounds(&self) -> ZoneBounds {
+        self.window.local.clone()
+    }
+
+    fn known_zone_bounds(&self) -> Option<ZoneBounds> {
+        Some(self.zone_bounds())
+    }
+
+    fn zone_stat_cost(&self) -> Option<EvidenceCost> {
+        Some(EvidenceCost::InMemory)
+    }
+
+    fn resident_snapshot(&self) -> Option<Arc<dyn ZoneSource>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn window(&self, rows: Range<u64>) -> Option<Arc<dyn ZoneSource>> {
+        let base = self.window.rows.start;
+        let local_len = self.window.rows.end.saturating_sub(base);
+        if rows.is_empty() || rows.end > local_len {
+            return None;
+        }
+        let window = ZoneWindow::new(
+            self.window.zone_len,
+            self.window.full_rows,
+            base + rows.start..base + rows.end,
+        )?;
+        Some(Arc::new(Self {
+            window,
+            ..self.clone()
+        }))
+    }
+
+    fn zone_ranking_hints(
+        &self,
+        req: &MetadataRequest,
+        zones: &[usize],
+    ) -> Option<Vec<Option<Scalar>>> {
+        if req.input()? != &self.input {
+            return None;
+        }
+        let mut ctx = self.session.create_execution_ctx();
+        if let MetadataRequest::Bound(bound) = req
+            && let Ok(Some(col)) = self
+                .table
+                .columns
+                .ranking_bound_column(bound.upper, &mut ctx)
+        {
+            let mut out = Vec::with_capacity(zones.len());
+            for &z in zones {
+                let Some(phys) = self.window.ordinals.start.checked_add(z) else {
+                    out.push(None);
+                    continue;
+                };
+                if phys >= col.len() {
+                    out.push(None);
+                    continue;
+                }
+                let sc = col.execute_scalar(phys, &mut ctx).ok()?;
+                out.push((!sc.is_null()).then_some(sc));
+            }
+            return Some(out);
+        }
+        let stats = self.table.stats(&mut ctx).ok()?;
+        req.zone_ranking_hints(&self.window.local, zones, |z| {
+            self.window.project(&stats, z)
+        })
+    }
+
+    fn resident_zone_table(
+        &self,
+        input: &BoundExpression,
+    ) -> VortexResult<Option<Arc<dyn ZoneTable>>> {
+        if input != &self.input {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(WindowTable {
+            table: Arc::clone(&self.table),
+            window: self.window.clone(),
+            session: self.session.clone(),
+        })))
+    }
+
+    fn resident_zone_facts(
+        &self,
+        input: Option<&BoundExpression>,
+    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+        let Some(input) = input else {
+            return Ok(Some(Arc::new(ZoneFacts::rows(self.zone_bounds()))));
+        };
+        if input != &self.input {
+            return Ok(None);
+        }
+        let stats = self.table.stats(&mut self.session.create_execution_ctx())?;
+        let facts = if self.window.local == self.window.physical
+            && self.window.rows == (0..self.window.full_rows)
+        {
+            ZoneFacts::shared_column(self.window.local.clone(), input.clone(), stats)?
+        } else {
+            ZoneFacts::column(
+                self.window.local.clone(),
+                input.clone(),
+                self.window.projected_stats(&stats),
+            )?
+        };
+        Ok(Some(Arc::new(facts)))
+    }
+
+    fn bind_zone_stats<'a>(
+        &'a self,
+        requests: &'a [ZoneStatRequest<'a>],
+        io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
+        if self.window.aligned()
+            && requests.iter().all(|req| {
+                req.input != &self.input
+                    || self
+                        .table
+                        .columns
+                        .cached_proof(req.agg)
+                        .is_some_and(|col| col.dtype() == &req.stat_dtype.as_nullable())
+            })
+        {
+            let window = &self.window.ordinals;
+            let answer = requests
+                .iter()
+                .map(|req| {
+                    if req.input != &self.input {
+                        return Ok(None);
+                    }
+                    self.table
+                        .columns
+                        .cached_proof(req.agg)
+                        .map(|col| col.slice(window.clone()))
+                        .transpose()
+                })
+                .collect();
+            return Box::pin(std::future::ready(answer));
+        }
+        let slots: Vec<_> = requests
+            .iter()
+            .map(|req| {
+                (req.input == &self.input).then(|| (req.agg.clone(), req.stat_dtype.clone()))
+            })
+            .collect();
+        let this = self.clone();
+        Box::pin(async move {
+            io.compute(move |_| {
+                let mut ctx = this.session.create_execution_ctx();
+                let mut projected = None;
+                slots
+                    .iter()
+                    .map(|slot| {
+                        let Some((agg, stat_dtype)) = slot else {
+                            return Ok(None);
+                        };
+                        if let Some(arr) = this.window.proof_column(&this.table, agg, &mut ctx)? {
+                            return align_stat_dtype(arr, stat_dtype).map(Some);
+                        }
+                        let projected = match &mut projected {
+                            Some(zones) => zones,
+                            slot @ None => {
+                                let stats = this.table.stats(&mut ctx)?;
+                                slot.insert(this.window.projected_stats(&stats))
+                            }
+                        };
+                        ZoneStats::bind_stat_array(
+                            projected,
+                            &this.window.local,
+                            this.input.dtype(),
+                            agg,
+                            stat_dtype,
+                        )
+                    })
+                    .collect()
+            })
+            .await
+        })
     }
 }
 
@@ -276,7 +508,7 @@ impl DecodedTable {
         if zone_len == 0 || raw.len() as u64 != rows.div_ceil(zone_len) || !raw.all_valid(ctx)? {
             return Ok(None);
         }
-        let columns = VortexZoneTable::new(&raw, zone_len, rows, dtype.clone(), aggregates, ctx)?;
+        let columns = VortexZoneTable::new(&raw, zone_len, rows, dtype.clone(), aggregates);
         Ok(Some(Self {
             raw,
             columns,

@@ -1,24 +1,30 @@
 //! Lazy $O(K)$ `FieldSource` implementation for Vortex `StructLayout`.
 
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
+use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail};
+use vortex_file::SegmentSpec;
 use vortex_layout::LayoutRef;
+use vortex_layout::layouts::chunked::Chunked;
+use vortex_layout::layouts::flat::Flat;
+use vortex_layout::layouts::struct_::Struct;
 
+use crate::registry::{DecodedSegmentCache, VortexLowerCx, VortexSharedState};
 use crate::stats::VortexZoneSource;
 use scandal::cache::PlanCacheIdentity;
 use scandal::format::SubtreeDemand;
+use scandal::io::{ByteRead, FetchPriority, IoIntent, ObjectId, ReadTarget};
+use scandal::kernel::RowSet;
 use scandal::plan::{
-    BoundExpression, BoundFieldExt, FieldMask, FieldOrdinal, FieldSource, LeafNode, Plan,
-    SplitAdvice, SplitCost, ZoneSource,
+    BoundExpression, BoundFieldExt, FieldMask, FieldMaskExt, FieldOrdinal, FieldSource, IoRequest,
+    LeafNode, Plan, ReadPreview, SplitAdvice, SplitCost, ZoneSource,
 };
-
-use super::registry::VortexLowerCx;
-use scandal::plan::FieldMaskExt;
 
 /// Shared memo table of narrowed per-field [`SubtreeDemand`]s across all morsels of one `StructLayout`.
 pub type SharedFieldDemands = Arc<RwLock<FxHashMap<usize, Option<Arc<SubtreeDemand>>>>>;
@@ -169,6 +175,37 @@ impl FieldSource for VortexFieldSource {
         self.cached_fields.try_read()?.get(&field.0).cloned()
     }
 
+    fn preview_reads(
+        &self,
+        field: FieldOrdinal,
+        row_count: u64,
+        rows: &RowSet,
+    ) -> Option<ReadPreview> {
+        if !self.cx.registry().is_builtin() {
+            return None;
+        }
+        let view = self.cx.row_window().unwrap_or(0..self.layout.row_count());
+        if view.end.checked_sub(view.start)? != row_count || view.end > self.layout.row_count() {
+            return None;
+        }
+        let shared = self.cx.shared_state();
+        preview_struct_field_reads(
+            &self.layout,
+            self.cx.segment_map(),
+            self.cx.object_id(),
+            &view,
+            None,
+            Some(shared),
+            shared.resident_decoded_segments(),
+            field,
+            rows,
+        )
+    }
+
+    fn object_ids(&self) -> Option<Vec<ObjectId>> {
+        Some(vec![self.cx.object_id()])
+    }
+
     fn dtype(&self) -> &DType {
         self.layout.dtype()
     }
@@ -276,4 +313,195 @@ impl VortexLowerCx {
             .with_demand(demand)
             .with_object_identity(None))
     }
+}
+
+/// Non-blocking preview of physical reads required for a single top-level struct `field` over
+/// `view` and local selection `rows`, without lowering the field or performing I/O.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn preview_struct_field_reads(
+    root: &LayoutRef,
+    segment_map: &[SegmentSpec],
+    object_id: ObjectId,
+    view: &Range<u64>,
+    preloaded: Option<&FxHashMap<u32, BufferHandle>>,
+    shared_state: Option<&VortexSharedState>,
+    decoded_cache: Option<&DecodedSegmentCache>,
+    field: FieldOrdinal,
+    rows: &RowSet,
+) -> Option<ReadPreview> {
+    if root.as_opt::<Struct>().is_none() || view.end > root.row_count() {
+        return None;
+    }
+    let num_fields = root.nslots().saturating_sub(1);
+    if field.0 >= num_fields {
+        return None;
+    }
+    if rows.is_empty() || view.is_empty() {
+        return Some(ReadPreview::Exact(Vec::new()));
+    }
+    let child = peek_slot(root, field.0 + 1, shared_state)?;
+    if child.row_count() != root.row_count() {
+        return None;
+    }
+    let mut reads = Vec::new();
+    let mut is_estimate = false;
+    collect_layout_preview_reads(
+        &child,
+        0,
+        view,
+        Some(rows),
+        segment_map,
+        object_id,
+        preloaded,
+        shared_state,
+        decoded_cache,
+        &mut reads,
+        &mut is_estimate,
+    )?;
+    Some(if is_estimate {
+        ReadPreview::Estimate(reads)
+    } else {
+        ReadPreview::Exact(reads)
+    })
+}
+
+fn peek_slot(
+    layout: &LayoutRef,
+    slot_idx: usize,
+    shared_state: Option<&VortexSharedState>,
+) -> Option<LayoutRef> {
+    match shared_state {
+        Some(state) => state.peek_slot(layout, slot_idx).ok()?,
+        None => layout.slot(slot_idx).ok()?,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_layout_preview_reads(
+    layout: &LayoutRef,
+    layout_offset: u64,
+    view: &Range<u64>,
+    local_rows: Option<&RowSet>,
+    segment_map: &[SegmentSpec],
+    object_id: ObjectId,
+    preloaded: Option<&FxHashMap<u32, BufferHandle>>,
+    shared_state: Option<&VortexSharedState>,
+    decoded_cache: Option<&DecodedSegmentCache>,
+    out: &mut Vec<IoRequest>,
+    is_estimate: &mut bool,
+) -> Option<()> {
+    let id = layout.encoding_id();
+    if id == crate::layout_ids::zoned()
+        || id == crate::layout_ids::stats()
+        || id == crate::layout_ids::indexed()
+    {
+        let data = peek_slot(layout, 0, shared_state)?;
+        return collect_layout_preview_reads(
+            &data,
+            layout_offset,
+            view,
+            local_rows,
+            segment_map,
+            object_id,
+            preloaded,
+            shared_state,
+            decoded_cache,
+            out,
+            is_estimate,
+        );
+    }
+    if let Some(flat) = layout.as_opt::<Flat>() {
+        let seg_id = *flat.segment_id();
+        if preloaded.is_some_and(|p| p.contains_key(&seg_id))
+            || shared_state.map_or(Some(false), |s| s.try_is_preloaded(object_id, seg_id))?
+        {
+            return Some(());
+        }
+        if let Some(cache) = decoded_cache
+            && cache.try_contains_for_object(object_id, seg_id)?
+        {
+            // A preview retains no array. Either tier can evict this hit before reads().
+            *is_estimate = true;
+            return Some(());
+        }
+        let spec = segment_map.get(usize::try_from(seg_id).ok()?)?;
+        let target = ReadTarget::new(
+            object_id,
+            ByteRead::range_aligned(spec.offset, spec.length, spec.alignment),
+        );
+        out.push(IoRequest::new(
+            target,
+            IoIntent::Fetch(FetchPriority::Normal),
+        ));
+        return Some(());
+    }
+    if let Some(chunked) = layout.as_opt::<Chunked>() {
+        let mut pos = layout_offset;
+        for idx in 0..chunked.nchildren() {
+            let child_rows = chunked.child_row_count(idx);
+            let child_end = pos.checked_add(child_rows)?;
+            let ov_start = pos.max(view.start);
+            let ov_end = child_end.min(view.end);
+            if ov_start < ov_end {
+                let needed = match local_rows {
+                    Some(rows) => {
+                        rows.overlaps_range((ov_start - view.start)..(ov_end - view.start))
+                    }
+                    None => true,
+                };
+                if needed {
+                    let child = peek_slot(layout, idx, shared_state)?;
+                    collect_layout_preview_reads(
+                        &child,
+                        pos,
+                        view,
+                        local_rows,
+                        segment_map,
+                        object_id,
+                        preloaded,
+                        shared_state,
+                        decoded_cache,
+                        out,
+                        is_estimate,
+                    )?;
+                }
+            }
+            pos = child_end;
+        }
+        return Some(());
+    }
+    if id == crate::layout_ids::dict() {
+        // Dictionary values may be shared, already decoded, or read separately.
+        *is_estimate = true;
+        let values = peek_slot(layout, 0, shared_state)?;
+        let codes = peek_slot(layout, 1, shared_state)?;
+        let values_view = 0..values.row_count();
+        collect_layout_preview_reads(
+            &values,
+            0,
+            &values_view,
+            None,
+            segment_map,
+            object_id,
+            preloaded,
+            shared_state,
+            decoded_cache,
+            out,
+            is_estimate,
+        )?;
+        return collect_layout_preview_reads(
+            &codes,
+            layout_offset,
+            view,
+            local_rows,
+            segment_map,
+            object_id,
+            preloaded,
+            shared_state,
+            decoded_cache,
+            out,
+            is_estimate,
+        );
+    }
+    None
 }

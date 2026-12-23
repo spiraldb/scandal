@@ -367,6 +367,22 @@ impl VortexSharedState {
         Ok(entry.clone())
     }
 
+    /// Non-blocking slot lookup for read previewing: uses the cached slot when unlocked and falls
+    /// back to reading the resident FlatBuffer directly without acquiring a write lock.
+    pub(crate) fn peek_slot(
+        &self,
+        parent: &LayoutRef,
+        slot_idx: usize,
+    ) -> VortexResult<Option<LayoutRef>> {
+        let key = (Arc::as_ptr(parent) as *const () as usize, slot_idx);
+        if let Some(guard) = self.slot_cache.try_read()
+            && let Some((_, cached)) = guard.get(&key)
+        {
+            return Ok(cached.clone());
+        }
+        parent.slot(slot_idx)
+    }
+
     /// Looks up a preloaded raw segment buffer by `segment_id` (falling back to single-file `preloaded_segments`).
     #[must_use]
     pub fn get_preloaded(&self, segment_id: u32) -> Option<BufferHandle> {
@@ -385,6 +401,22 @@ impl VortexSharedState {
             .get()
             .and_then(|map| map.read().get(&(object_id, segment_id)).cloned())
             .or_else(|| self.preloaded_segments.get(&segment_id).cloned())
+    }
+
+    /// A contended registration leaves the preview cost unknown.
+    pub(crate) fn try_is_preloaded(&self, object_id: ObjectId, segment_id: u32) -> Option<bool> {
+        if self.preloaded_segments.contains_key(&segment_id) {
+            return Some(true);
+        }
+        let Some(map) = self.preloaded_by_object.get() else {
+            return Some(false);
+        };
+        Some(map.try_read()?.contains_key(&(object_id, segment_id)))
+    }
+
+    /// Preview without initializing the cache or waiting for another worker to do so.
+    pub(crate) fn resident_decoded_segments(&self) -> Option<&DecodedSegmentCache> {
+        self.decoded_segments.get().map(Arc::as_ref)
     }
 
     /// Returns the shared [`DecodedSegmentCache`].

@@ -13,6 +13,7 @@ use vortex_session::VortexSession;
 
 use super::VortexPlanBuilder;
 use crate::ordered::{VortexKeySpans, VortexZoneMetaSpec};
+use crate::registry::VortexSharedState;
 
 /// A whole-file plan and the physical metadata from the same open. Object IDs
 /// are local to the scheduler that opened the run.
@@ -20,6 +21,7 @@ use crate::ordered::{VortexKeySpans, VortexZoneMetaSpec};
 pub struct VortexRun {
     footer: Footer,
     plan: Arc<Plan>,
+    shared_state: Arc<VortexSharedState>,
     object_id: ObjectId,
     session: VortexSession,
     scheduler: Arc<IoScheduler>,
@@ -93,8 +95,13 @@ impl VortexRun {
         + Send
         + 'static,
     ) -> VortexResult<Option<KeySpanReadPlan<K>>> {
-        let Some(groups) =
-            VortexKeySpans::resolve_specs(&self.footer, key, self.object_id, &self.session)?
+        let Some(groups) = VortexKeySpans::resolve_specs_with_state(
+            &self.footer,
+            key,
+            self.object_id,
+            &self.session,
+            Some(&self.shared_state),
+        )?
         else {
             return Ok(None);
         };
@@ -122,8 +129,8 @@ impl VortexRun {
 impl VortexPlanBuilder {
     pub(crate) async fn open_run(self, io: &mut IoContext<'_>) -> VortexResult<VortexRun> {
         let scheduler = Arc::clone(io.scheduler());
-        let (footer, plan) = self
-            .open_sans_io(scheduler.object_len(self.object_id), io)
+        let (footer, plan, shared_state) = self
+            .open_for_with_state(scheduler.object_len(self.object_id), None, io)
             .await?;
         if plan.row_domain().exact_rows() != Some(footer.layout().row_count())
             || plan.dtype() != footer.layout().dtype()
@@ -133,6 +140,7 @@ impl VortexPlanBuilder {
         Ok(VortexRun {
             footer,
             plan,
+            shared_state,
             object_id: self.object_id,
             session: self.session,
             scheduler,
