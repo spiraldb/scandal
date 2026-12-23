@@ -11,7 +11,6 @@ use vortex_error::VortexResult;
 use scandal::compile::ZoneStats;
 use scandal::io::ObjectId;
 
-use super::decoded_cache::DecodedSegmentKey;
 use crate::format::VortexZoneTable;
 
 /// Immutable decoded statistics. Both opening and runtime consumers use
@@ -33,7 +32,7 @@ impl DecodedTable {
     }
 }
 
-type DecodedTables = FxHashMap<DecodedSegmentKey, Arc<DecodedTable>>;
+type DecodedTables = FxHashMap<(ObjectId, u32), Arc<DecodedTable>>;
 
 /// Multi-object caches use the scheduler's object id. A private cache
 /// owned by an immutable open file survives scheduler re-registration.

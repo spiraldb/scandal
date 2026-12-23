@@ -1,6 +1,5 @@
 //! Extensible registry for lowering Vortex `LayoutRef`s into `scandal::Plan`.
 
-mod decoded_cache;
 mod lower_cx;
 mod shared_state;
 #[cfg(test)]
@@ -22,14 +21,14 @@ use crate::list_pack::{ListLowerer, ListViewLowerer};
 use crate::stats::{LegacyStatsLowerer, ZonedLowerer};
 use crate::{ChunkedLowerer, DictLowerer, IndexedLowerer, StructLowerer};
 
-pub use self::decoded_cache::{
-    DEFAULT_PINNED_DECODED_BUDGET_BYTES, DEFAULT_TRANSIENT_DECODED_BUDGET_BYTES,
-    DecodedSegmentCache,
-};
 pub use self::lower_cx::VortexLowerCx;
 pub use self::shared_state::VortexSharedState;
 pub(crate) use self::zone_cache::DecodedTable;
 pub use self::zone_cache::DecodedZoneStatsCache;
+pub use scandal::cache::{
+    DEFAULT_PINNED_DECODED_BUDGET_BYTES, DEFAULT_TRANSIENT_DECODED_BUDGET_BYTES,
+    DecodedSegmentCache,
+};
 
 /// ABA-safe, [`ObjectId`]-scoped dictionary `values` cache key for [`DictLowerer`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -38,18 +37,6 @@ pub enum DictCacheKey {
     Segment(ObjectId, u32),
     /// Segment-less dictionary `values` backed by `(object_id, pinned_layout)`.
     Layout(ObjectId, PinnedArcKey<dyn DynLayout>),
-}
-
-/// Caching tier for decoded [`crate::VortexFlatLeaf`] segments in [`DecodedSegmentCache`].
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum SegmentCacheTier {
-    /// Do not retain the decoded segment beyond a single read unless sliced across windows.
-    #[default]
-    None,
-    /// Retain in the FIFO-bounded `transient` tier (e.g. sub-windowed single-flat `Dict` values).
-    Transient,
-    /// Retain in the monotonic `pinned` tier up to `pinned_budget_bytes` (e.g. multi-chunk `Dict` values).
-    Pinned,
 }
 
 /// Public plug-in trait for lowering a Vortex `LayoutRef` (identified by [`LayoutId`])

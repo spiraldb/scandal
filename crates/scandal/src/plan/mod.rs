@@ -33,7 +33,7 @@ mod preload_deletes;
 pub(crate) mod projection;
 mod restriction;
 mod runs;
-pub use restriction::RowRestriction;
+pub use restriction::{RowRestriction, SelectionPolarity, WindowSelection};
 mod sequence;
 #[cfg(all(test, any(feature = "probe", feature = "merge")))]
 pub(crate) mod test_rows;

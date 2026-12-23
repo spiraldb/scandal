@@ -17,20 +17,6 @@ use crate::field_source::{SharedFieldDemands, VortexFieldSource};
 use crate::registry::{VortexLayoutLowerer, VortexLowerCx};
 use crate::splits::SplitDemand;
 
-enum StructWindows {
-    Chunks(Arc<[Range<u64>]>),
-    Ranked(ZoneBounds),
-}
-
-impl StructWindows {
-    fn rows(&self, index: usize) -> Option<Range<u64>> {
-        match self {
-            Self::Chunks(windows) => windows.get(index).cloned(),
-            Self::Ranked(bounds) => bounds.zone_row_range(index),
-        }
-    }
-}
-
 /// On-demand synchronous [`PartitionSource`] over the morsel windows of a multi-chunk `StructLayout`.
 ///
 /// Shares the file split index with other windows, uses constant space per sequence,
@@ -45,7 +31,7 @@ struct VortexStructSequence {
     /// 1-entry cache so consecutive windows sharing the same late-narrowed runtime `SubtreeDemand`
     /// (e.g. after a file-level zone map satisfied a filter conjunct) share one memoized table.
     last_runtime_demands: Mutex<Option<(SubtreeDemand, Arc<SubtreeDemand>, SharedFieldDemands)>>,
-    windows: StructWindows,
+    windows: ZoneBounds,
     /// Indices into the shared split index and the file rows covered by this view.
     indices: Range<usize>,
     rows: Range<u64>,
@@ -96,7 +82,7 @@ impl PartitionSource for VortexStructSequence {
             .indices
             .clone()
             .nth(idx)
-            .and_then(|i| self.windows.rows(i))
+            .and_then(|i| self.windows.zone_row_range(i))
         else {
             vortex_bail!(
                 "VortexStructSequence index {idx} out of bounds (len={})",
@@ -157,7 +143,7 @@ impl PartitionRowIndex for VortexStructSequence {
     fn partition_row_range(&self, idx: usize) -> Range<u64> {
         let win = self
             .windows
-            .rows(self.indices.start + idx)
+            .zone_row_range(self.indices.start + idx)
             .expect("valid partition index");
         win.start.saturating_sub(self.rows.start)..win.end.min(self.rows.end) - self.rows.start
     }
@@ -182,20 +168,13 @@ impl StructLowerer {
         bounds: ZoneBounds,
     ) -> Arc<Plan> {
         let indices = bounds.overlapping(rows.clone());
-        Self::sequence(
-            layout,
-            cx,
-            StructWindows::Ranked(bounds),
-            indices,
-            rows,
-            false,
-        )
+        Self::sequence(layout, cx, bounds, indices, rows, false)
     }
 
     fn sequence(
         layout: &LayoutRef,
         cx: &VortexLowerCx,
-        windows: StructWindows,
+        windows: ZoneBounds,
         indices: Range<usize>,
         rows: Range<u64>,
         exhaustive_morsel_split: bool,
@@ -241,25 +220,23 @@ impl VortexLayoutLowerer for StructLowerer {
         let exhaustive_morsel_split = covers_full_struct;
 
         let demand = SplitDemand::new(cx.demand(), layout.dtype());
-        let windows = demand.windows(
+        let windows = ZoneBounds::Ragged(demand.windows(
             layout,
             cx.split_cols(),
             cx.target_morsel_rows(),
             cx.shared_state(),
-        )?;
+        )?);
 
         // A pruned scan can call us once per surviving chunk. Keep a view of the shared
         // index so these calls never copy or walk the entire file's split list.
         let (indices, rows) = if let Some(window) = cx.row_window() {
             let rows = window.start.min(full_rows)..window.end.min(full_rows);
-            let first = windows.partition_point(|w| w.end <= rows.start);
-            let last = windows.partition_point(|w| w.start < rows.end);
-            (first..last, rows)
+            (windows.overlapping(rows.clone()), rows)
         } else {
             (0..windows.len(), 0..full_rows)
         };
 
-        if indices.is_empty() || (rows.is_empty() && cx.row_window().is_some()) {
+        if indices.is_empty() {
             return Ok(Arc::new(Plan::Empty {
                 dtype: layout.dtype().clone(),
             }));
@@ -283,7 +260,7 @@ impl VortexLayoutLowerer for StructLowerer {
         Ok(Self::sequence(
             layout,
             cx,
-            StructWindows::Chunks(windows),
+            windows,
             indices,
             rows,
             exhaustive_morsel_split,

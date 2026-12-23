@@ -196,3 +196,47 @@ fn malformed_passive_offset_fails_only_when_required() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn resident_mixed_key_page_advances_to_cold_payload_offsets() -> VortexResult<()> {
+    let bytes = super::write_keys(UInt64Array::from_iter_values(0..64), 64)?;
+    let spec = ObjectSpec::new(
+        ObjectIdentity::unique("mixed-key.parquet"),
+        16,
+        None,
+        Some(u64::try_from(bytes.len())?),
+    );
+    let (scheduler, object, file) = super::open_columns(&bytes, spec, Open::Key)?;
+    let metadata = Arc::clone(file.metadata());
+    let dtype = file.dtype();
+    // The page spanning 32..48 still needs a residual. Consulting the
+    // preloaded key creates no new provider for the next expansion.
+    let request = ScanRequest::project_columns(
+        dtype,
+        Some(bound::gt_eq(
+            bound::col("id", dtype.clone()),
+            bound::lit(35_u64),
+        )),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
+    )?;
+    let scan = Scan::open_with_scheduler(
+        Arc::new(Plan::Lazy(Arc::new(file))),
+        request,
+        scheduler,
+        ScanOrder::RowOrdered,
+    )?;
+    let trace = Trace::drive(&scan, object, bytes, |_| {})?;
+    assert_eq!(trace.payload, (35..64).collect::<Vec<_>>());
+    let key = metadata.row_group(0).column(0);
+    for range in [key.column_index_range(), key.offset_index_range()] {
+        assert!(!trace.touches(range.ok_or_else(|| vortex_err!("missing key index"))?));
+    }
+    let payload = metadata.row_group(0).column(1);
+    let offsets = payload
+        .offset_index_range()
+        .ok_or_else(|| vortex_err!("missing payload offsets"))?;
+    assert!(trace.touches(offsets));
+    let (start, len) = payload.byte_range();
+    assert!(trace.touches(start..start + len));
+    Ok(())
+}

@@ -717,15 +717,26 @@ fn vortex_cache_identity_declines_query_selections() -> VortexResult<()> {
 
 #[test]
 fn selection_polarity_and_origin_survive_windowing() -> VortexResult<()> {
-    let indices = StrictSortedBuffer::try_new(Buffer::from_iter([1_u64, 100, 103, 111]))?;
+    let rows = [1_u64, 100, 103, 111];
+    let indices = StrictSortedBuffer::try_new(Buffer::from_iter(rows))?;
     let local = RowSet::from_indices(vec![0, 3])?;
-    assert_eq!(
-        window_selection(&Selection::IncludeByIndex(indices.clone()), &(100..110)),
-        WindowSelection::Restricted(RowRestriction::Include(local.clone()))
-    );
-    assert_eq!(
-        window_selection(&Selection::ExcludeByIndex(indices), &(100..110)),
-        WindowSelection::Restricted(RowRestriction::Exclude(local))
-    );
+    for selection in [
+        Selection::IncludeByIndex(indices.clone()),
+        Selection::IncludeRoaring(rows.into_iter().collect()),
+    ] {
+        assert_eq!(
+            window_selection(&selection, &(100..110)),
+            WindowSelection::Restricted(RowRestriction::Include(local.clone()))
+        );
+    }
+    for selection in [
+        Selection::ExcludeByIndex(indices),
+        Selection::ExcludeRoaring(rows.into_iter().collect()),
+    ] {
+        assert_eq!(
+            window_selection(&selection, &(100..110)),
+            WindowSelection::Restricted(RowRestriction::Exclude(local.clone()))
+        );
+    }
     Ok(())
 }

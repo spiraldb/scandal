@@ -2,11 +2,8 @@
 //! on-demand `SerializedPageReader` stream with deferred dictionary & zero-decompress page skipping.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
-
-use parking_lot::RwLock;
 
 use bytes::{Buf, Bytes};
 use parquet::basic::{Compression, Encoding, PageType};
@@ -19,7 +16,7 @@ use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::serialized_reader::SerializedPageReader;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
-use rustc_hash::FxHashMap;
+use scandal::cache::BoundaryPageCache;
 use scandal::plan::RowSet;
 
 use super::buffer_pool::PageBufferPool;
@@ -28,11 +25,6 @@ use super::buffer_pool::PageBufferPool;
 /// for a Parquet column chunk given an optional `OffsetIndex` and morsel-local `RowSet`.
 #[derive(Debug, Default)]
 pub struct PageRangePlanner;
-
-#[inline]
-pub(crate) fn row_set_overlaps_range(rows: &RowSet, span: Range<u64>) -> bool {
-    rows.overlaps_range(span)
-}
 
 impl PageRangePlanner {
     /// Validates a `ColumnChunkMetaData` against hostile/corrupt footer fields (`vortex-parquet` guards):
@@ -203,7 +195,7 @@ impl PageRangePlanner {
         };
         let local_lo = bounds.start.min(effective_win_len);
         let local_hi = bounds.end.min(effective_win_len);
-        if local_lo >= local_hi || !row_set_overlaps_range(rows, local_lo..local_hi) {
+        if local_lo >= local_hi || !rows.overlaps_range(local_lo..local_hi) {
             return Ok(Vec::new());
         }
 
@@ -248,7 +240,7 @@ impl PageRangePlanner {
             if page_local_span.start >= local_hi {
                 break;
             }
-            if row_set_overlaps_range(rows, page_local_span) {
+            if rows.overlaps_range(page_local_span) {
                 let b_start = u64::try_from(loc.offset).unwrap_or(0);
                 let b_len = u64::try_from(loc.compressed_page_size).unwrap_or(0);
                 let b_end = b_start.saturating_add(b_len);
@@ -1407,57 +1399,22 @@ impl FastPageDecompressor {
     }
 }
 
-const MAX_BOUNDARY_PAGE_CACHE_ENTRIES: usize = 64;
-const MAX_BOUNDARY_PAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_BOUNDARY_SINGLE_PAGE_BYTES: usize = 4 * 1024 * 1024;
-
-#[derive(Default)]
-struct BoundaryPageCacheInner {
-    entries: FxHashMap<(u64, usize), Page>,
-    order: VecDeque<(u64, usize)>,
-    total_bytes: usize,
-}
-
-/// RowGroup-shared bounded FIFO cache of decompressed Parquet data pages for straddling
-/// boundary pages and `probe_sorted` lookups.
-///
-/// Keyed by `(page_offset, compressed_len)` and bounded to 64 entries / 16 MiB total
-/// (with a 4 MiB single-page cap), automatically freed when the RowGroup's
-/// `Arc<ParquetRowGroupShared>` drops.
-#[derive(Default)]
-pub struct SharedBoundaryPageCache {
-    inner: RwLock<BoundaryPageCacheInner>,
-}
-
-impl std::fmt::Debug for SharedBoundaryPageCache {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let guard = self.inner.read();
-        f.debug_struct("SharedBoundaryPageCache")
-            .field("entries", &guard.entries.len())
-            .field("total_bytes", &guard.total_bytes)
-            .finish()
-    }
-}
+/// Decompressed Parquet pages shared across windows and probes of one row group.
+#[derive(Debug, Default)]
+pub struct SharedBoundaryPageCache(BoundaryPageCache<Page>);
 
 impl SharedBoundaryPageCache {
-    /// Creates an empty `SharedBoundaryPageCache`.
+    /// Creates an empty cache for one physical row group.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Looks up a previously cached decompressed page by `(page_offset, compressed_len)`.
     #[inline]
     pub(crate) fn get(&self, page_offset: u64, compressed_len: usize) -> Option<Page> {
-        self.inner
-            .read()
-            .entries
-            .get(&(page_offset, compressed_len))
-            .cloned()
+        self.0.get((page_offset, compressed_len))
     }
 
-    /// Inserts a decompressed page if it fits within `MAX_BOUNDARY_SINGLE_PAGE_BYTES`,
-    /// evicting oldest FIFO entries to stay within entry and byte limits.
     #[inline]
     pub(crate) fn insert(&self, page_offset: u64, compressed_len: usize, page: &Page) {
         // A V2 page may opt out of its chunk's codec. Its bytes can still
@@ -1471,52 +1428,9 @@ impl SharedBoundaryPageCache {
         ) {
             return;
         }
-        let byte_len = page.buffer().len();
-        if byte_len > MAX_BOUNDARY_SINGLE_PAGE_BYTES {
-            return;
-        }
-        let mut guard = self.inner.write();
-        let key = (page_offset, compressed_len);
-        if guard.entries.contains_key(&key) {
-            return;
-        }
-        while !guard.order.is_empty()
-            && (guard.entries.len() >= MAX_BOUNDARY_PAGE_CACHE_ENTRIES
-                || guard.total_bytes.saturating_add(byte_len) > MAX_BOUNDARY_PAGE_CACHE_BYTES)
-        {
-            if let Some(oldest) = guard.order.pop_front()
-                && let Some(evicted) = guard.entries.remove(&oldest)
-            {
-                guard.total_bytes -= evicted.buffer().len();
-            }
-        }
-        guard.total_bytes += byte_len;
-        guard.order.push_back(key);
-        guard.entries.insert(key, page.clone());
+        self.0
+            .insert((page_offset, compressed_len), page, page.buffer().len());
     }
-}
-
-/// Returns `true` iff a page spanning `page_start..page_end` should be cached in
-/// `SharedBoundaryPageCache` (straddles `window_range`, or `window_range == 0..rg_rows` and
-/// requested `RowSet` bounds start/end strictly inside the page).
-#[inline]
-pub(crate) fn should_cache_boundary_page(
-    page_start: u64,
-    page_end: u64,
-    rg_rows: u64,
-    window_range: &Range<u64>,
-    row_bounds: Option<(u64, u64)>,
-) -> bool {
-    if page_start < window_range.start || page_end > window_range.end {
-        return true;
-    }
-    if window_range.start == 0
-        && window_range.end == rg_rows
-        && let Some((req_start, req_end)) = row_bounds
-    {
-        return req_start > page_start || req_end < page_end;
-    }
-    false
 }
 
 /// Clears thread-local Parquet page buffer pools on the calling thread.

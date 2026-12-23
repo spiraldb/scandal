@@ -91,3 +91,46 @@ On CPU 12, `measure_cold_split_windows` ran 40 times per build with 501 fresh sp
 On CPU 9, `paired_wide_scan` ran 12 times per build with 41 samples per input. The eager control changed by +0.8% and −1.8% respectively. These small differences do not establish a speedup.
 
 The in-memory `benchmark_rejected_async_window` compared early and residual filtering within the same executable. Across 24 invocations of 101 alternating pairs, early filtering reduced the median from 134 µs to 98 µs and skipped the payload read. Both returned zero rows. The fixture reads 8 bytes per column and measures worker overhead, so the timings do not predict storage latency.
+
+## Page refinement, cache reuse and window selection
+
+Compared optimized `samply` builds against `c2fdddb8` on CPU 12 of a shared host. Temporary timing loops ran in ABBA BAAB order. Times are medians of the per-invocation medians. Counts below give invocations per build × trials per invocation.
+
+| Workload | Samples | Baseline | Candidate | Physical work in both |
+| --- | --- | --- | --- | --- |
+| Parquet Bloom acquisition | 12 × 17 | 105.55 ms | 105.45 ms | Identical requests, bytes and dispatch counts before first completion in all 20 cases |
+| Parquet worker handoff | 12 × 17 | 4.08 ms | 4.04 ms | One read covered all four key indexes |
+| Decoded segments, 100,000 mixed accesses | 32 × 7 | 19.61 ms | 19.63 ms | 25,139 decodes, 24,995 evictions, 4,096 pinned bytes and 32,768 transient bytes |
+| Vortex nested cold splits | 32 × 501 | 3.78 µs | 3.75 µs | 8 windows |
+| Vortex wide cold splits | 32 × 501 | 41.84 µs | 40.67 µs | 64 windows |
+
+A separate comparison isolated the boundary page FIFO move using the same CPU and launch order with `opt-level = 3` for Scandal and Parquet in the `ci` profile. Across 16 invocations per build and 15 trials each, 400,000 synthetic accesses took 69.70 → 68.27 ms. Both builds recorded 199,992 hits and 200,008 misses. The misses represented 28,673,146,880 bytes of potential decompression per trial. The loop performed no storage reads. Timing noise precludes a speedup claim for the cache, split and page acquisition comparisons.
+
+The [mixed key page regression](../crates/scandal-parquet/src/format/tests/acquisition/refinement.rs) stalled on the baseline. After consuming the resident proof once, the worker advanced to the cold payload offsets and returned all 29 matching rows without rereading key metadata.
+
+### Constructing window selections
+
+Timed only `window_selection` construction with no I/O. Each build ran 12 invocations with 16 repetitions for sparse inputs and 32 for alternating sorted indices. Times are medians of the per-invocation averages. Matching cardinalities were checked outside timing. The sparse window started at `2^33 − 512` with 100 evenly spaced positions across 100 million rows.
+
+| Selection | Baseline | Candidate |
+| --- | --- | --- |
+| Sparse sorted exclusions | 30.81 ms | 0.19 µs |
+| Sparse Roaring inclusion | 26.43 ms | 5.79 µs |
+| Sparse Roaring exclusion | 30.30 ms | 6.06 µs |
+| 1M alternating sorted indices, inclusion | 2.20 ms | 1.12 ms |
+| 1M alternating sorted indices, exclusion | 2.98 ms | 1.13 ms |
+
+Pointwise `RoaringTreemap` iteration slowed dense selections. Scandal now fills bitmap runs in bulk and bounds the prefix walk before falling back to a tree seek. The first three fixtures cover one million rows starting at `2^33 − 512`. The late alternating fixture covers the last million rows before `u64::MAX` (exclusive). One point in each of 64 earlier high-word partitions forces a tree seek.
+
+This independent comparison ran the old Vortex `selection.row_mask` and complement path alongside Scandal in one optimized `samply` binary on CPU 12 of the same shared host. Workspace crates used 32 codegen units and no debug symbols. Times are medians of six invocation means, each with 32 calls per path per case in ABBA BAAB blocks. Neither path performed storage I/O. Exact `RowSet` equality and cardinality were checked outside timing.
+
+| Dense Roaring selection | Vortex | Scandal |
+| --- | --- | --- |
+| Alternating inclusion | 6.24 ms | 2.56 ms |
+| Alternating exclusion | 6.21 ms | 2.56 ms |
+| 99.9% included | 12.40 ms | 53.60 µs |
+| 99.9% excluded | 12.29 ms | 53.24 µs |
+| Four disjoint runs of 125,000 rows, inclusion | 6.24 ms | 23.28 µs |
+| Four disjoint runs of 125,000 rows, exclusion | 6.21 ms | 22.80 µs |
+| Late alternating inclusion | 6.24 ms | 5.95 ms |
+| Late alternating exclusion | 6.20 ms | 5.96 ms |

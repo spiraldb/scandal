@@ -647,3 +647,19 @@ fn projections_differing_after_sixteen_fields_keep_independent_split_indexes() -
     assert!(Arc::ptr_eq(&hit, &first));
     Ok(())
 }
+
+#[test]
+fn invalid_split_windows_do_not_poison_the_shared_index() -> VortexResult<()> {
+    let layout = make_synthetic_struct_layout(&[&[4, 6]]);
+    let state = VortexSharedState::new();
+    for invalid in [vec![0..4, 5..10], vec![0..5, 4..10], vec![0..4, 4..9]] {
+        assert!(
+            state
+                .get_or_try_natural_windows(&layout, None, || Ok(invalid))
+                .is_err()
+        );
+    }
+    let windows = state.get_or_try_natural_windows(&layout, None, || Ok(vec![0..4, 4..10]))?;
+    assert_eq!(windows.as_ref(), &[0..4, 4..10]);
+    Ok(())
+}
