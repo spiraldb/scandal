@@ -8,7 +8,7 @@ use vortex_array::dtype::Nullability;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use vortex_array::aggregate_fn::{AggregateFnRef, AggregateFnVTableExt, NumericalAggregateOpts};
+use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_array::arrays::{BoolArray, DictArray, VarBinViewArray};
 use vortex_expr::{get_item, root};
 use vortex_session::VortexSession;
@@ -111,33 +111,49 @@ impl ZoneSource for ColZoneEvidence {
         self.bounds.clone()
     }
 
-    fn bind_zone_stat(
-        &self,
-        _input: &BoundExpression,
-        agg: &AggregateFnRef,
-        stat_dtype: &DType,
-        _io: &mut IoContext<'_>,
-    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+    fn bind_zone_stats<'a>(
+        &'a self,
+        requests: &'a [crate::plan::ZoneStatRequest<'a>],
+        _io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
         let opts: Vec<Option<ZoneStats>> = self.zones.iter().cloned().map(Some).collect();
-        let res = ZoneStats::bind_stat_array(&opts, &self.bounds, &self.col_dtype, agg, stat_dtype);
+        let res = requests
+            .iter()
+            .map(|req| {
+                ZoneStats::bind_stat_array(
+                    &opts,
+                    &self.bounds,
+                    &self.col_dtype,
+                    req.agg,
+                    req.stat_dtype,
+                )
+            })
+            .collect();
         async move { res }.boxed()
     }
 
-    fn eval_aggregate(
-        &self,
-        req: &AggRequest,
-        live_zones: &ZoneSelection,
-        _io: &mut IoContext<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
-        let mut out = Vec::with_capacity(live_zones.selected_count());
-        for z in live_zones.ordinals() {
-            let zr = self.bounds.zone_row_range(z).unwrap();
-            out.push(req.try_satisfy_from_zone_stats(
-                self.zones.get(z),
-                zr.end - zr.start,
-                Some(&self.col_dtype),
-            ));
-        }
+    fn eval_aggregates<'a>(
+        &'a self,
+        reqs: &'a [AggRequest],
+        live_zones: &'a ZoneSelection,
+        _io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
+        let out = reqs
+            .iter()
+            .map(|req| {
+                live_zones
+                    .ordinals()
+                    .map(|z| {
+                        let zr = self.bounds.zone_row_range(z).unwrap();
+                        req.try_satisfy_from_zone_stats(
+                            self.zones.get(z),
+                            zr.end - zr.start,
+                            Some(&self.col_dtype),
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
         async move { Ok(out) }.boxed()
     }
 }

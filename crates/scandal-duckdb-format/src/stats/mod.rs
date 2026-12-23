@@ -289,46 +289,60 @@ impl ZoneSource for DuckDbRowGroupEvidence {
         })
     }
 
-    fn bind_zone_stat<'a>(
+    fn bind_zone_stats<'a>(
         &'a self,
-        input: &'a BoundExpression,
-        agg: &'a AggregateFnRef,
-        stat_dtype: &'a DType,
+        requests: &'a [scandal::plan::ZoneStatRequest<'a>],
         io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
-        let Some(col) = input.physical_field(&self.table.struct_dtype) else {
-            return Box::pin(async { Ok(None) });
-        };
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
         Box::pin(async move {
-            self.ensure_segments(col, io).await?;
-            let source = self.clone();
-            let input = input.clone();
-            let agg = agg.clone();
-            let stat_dtype = stat_dtype.clone();
-            io.compute(move |_| source.bind_resident(&input, &agg, &stat_dtype))
-                .await
+            let mut out = Vec::with_capacity(requests.len());
+            for req in requests {
+                let Some(col) = req.input.physical_field(&self.table.struct_dtype) else {
+                    out.push(None);
+                    continue;
+                };
+                self.ensure_segments(col, io).await?;
+                let source = self.clone();
+                let input = req.input.clone();
+                let agg = req.agg.clone();
+                let stat_dtype = req.stat_dtype.clone();
+                out.push(
+                    io.compute(move |_| source.bind_resident(&input, &agg, &stat_dtype))
+                        .await?,
+                );
+            }
+            Ok(out)
         })
     }
 
-    fn eval_aggregate<'a>(
+    fn eval_aggregates<'a>(
         &'a self,
-        req: &'a AggRequest,
+        reqs: &'a [AggRequest],
         live_zones: &'a ZoneSelection,
         io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
-        let col = match self.aggregate_input(req, live_zones) {
-            Break(answer) => return Box::pin(async move { Ok(answer) }),
-            Continue(col) => col,
-        };
+    ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
         Box::pin(async move {
-            self.ensure_segments(col, io).await?;
-            let source = self.clone();
-            let req = req.clone();
-            io.compute(move |_| {
-                let stats = source.column_zone_stats(col)?;
-                Ok(source.aggregate_column(&req, stats.as_ref()))
-            })
-            .await
+            let mut out = Vec::with_capacity(reqs.len());
+            for req in reqs {
+                let col = match self.aggregate_input(req, live_zones) {
+                    Break(answer) => {
+                        out.push(answer);
+                        continue;
+                    }
+                    Continue(col) => col,
+                };
+                self.ensure_segments(col, io).await?;
+                let source = self.clone();
+                let req = req.clone();
+                out.push(
+                    io.compute(move |_| {
+                        let stats = source.column_zone_stats(col)?;
+                        Ok(source.aggregate_column(&req, stats.as_ref()))
+                    })
+                    .await?,
+                );
+            }
+            Ok(out)
         })
     }
 }

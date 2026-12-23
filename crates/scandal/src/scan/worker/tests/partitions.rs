@@ -94,7 +94,7 @@ fn discovery_opens_a_file_before_enumerating_sibling_directories() -> VortexResu
         Arc::clone(&scheduler),
         ScanOrder::Unordered,
     )?
-    .with_traversal_policy(TraversalPolicy::Unranked)
+    .without_ranking()
     .with_row_limit(1)
     .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
     .start();
@@ -204,10 +204,7 @@ fn singleton_survivor_seeks_directly_to_virtual_tail() -> VortexResult<()> {
         let deleted = RowSet::from_ranges([0..survivor, survivor + 1..last + 1]);
         let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scan = Scan::builder_with_scheduler(
-            Arc::new(Plan::Deleted {
-                data,
-                deletes: Arc::new(StaticDeleteSource(deleted)),
-            }),
+            Arc::new(Plan::deleted(data, Arc::new(StaticDeleteSource(deleted)))),
             ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)),
             Arc::clone(&scheduler),
             order,
@@ -373,10 +370,10 @@ fn zero_prefetch_grant_skips_unrequested_list_elements() -> VortexResult<()> {
         }),
     });
     let scan = Scan::builder_with_scheduler(
-        Arc::new(Plan::Deleted {
+        Arc::new(Plan::deleted(
             data,
-            deletes: Arc::new(StaticDeleteSource(RowSet::from_range(1..2))),
-        }),
+            Arc::new(StaticDeleteSource(RowSet::from_range(1..2))),
+        )),
         ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)),
         scheduler.clone(),
         ScanOrder::RowOrdered,

@@ -140,8 +140,7 @@ impl ScanArrayStream {
     /// Ordered, limited, feedback-driven, segmented, and scalar-partial scans always preserve `1`-row latency mode.
     #[must_use]
     pub fn with_target_batch_rows(mut self, target_batch_rows: usize) -> Self {
-        if !self.scan.has_output_segments()
-            && self.scan.partial_output_dtype().is_none()
+        if self.scan.partial_output_dtype().is_none()
             && self.scan.order_mode() == ScanOrder::Unordered
             && self.scan.requested_limit().is_none()
             && !self.scan.has_result_feedback()

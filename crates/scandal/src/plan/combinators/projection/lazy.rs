@@ -80,37 +80,13 @@ impl LazyNode for ProjectedNode {
         self.input.accepts_root_deletes()
     }
 
-    fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
-        self.input
-            .exact_summary(&self.projection.rebind_exact(request)?)
-    }
-
-    fn exact_summary_with_budget(
+    fn metadata_query(
         &self,
-        request: &AggRequest,
-        max_summaries: usize,
+        request: &MetadataRequest,
+        max_summaries: Option<usize>,
     ) -> Option<Scalar> {
         self.input
-            .exact_summary_with_budget(&self.projection.rebind_exact(request)?, max_summaries)
-    }
-
-    fn value_bound(&self, request: &ValueBound) -> Option<Scalar> {
-        self.input
-            .value_bound(&self.projection.rebind_bound(request)?)
-    }
-
-    fn value_bound_with_budget(
-        &self,
-        request: &ValueBound,
-        max_summaries: usize,
-    ) -> Option<Scalar> {
-        self.input
-            .value_bound_with_budget(&self.projection.rebind_bound(request)?, max_summaries)
-    }
-
-    fn ranking_hint(&self, request: &MetadataRequest, max_summaries: usize) -> Option<Scalar> {
-        self.input
-            .ranking_hint(&self.projection.rebind(request)?, max_summaries)
+            .metadata_query(&self.projection.rebind(request)?, max_summaries)
     }
 
     fn has_membership_index(&self, column: FieldOrdinal) -> bool {

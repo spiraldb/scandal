@@ -362,8 +362,16 @@ async fn versioned_fragments_and_deletes() -> Result<()> {
             let mut io_b = IoContext::new(&sb, &mut sessb);
             let exp_a = node.expand(&req_all, &mut io_a).await?;
             let exp_b = node.expand(&req_all, &mut io_b).await?;
-            let (Plan::Deleted { deletes: del_a, .. }, Plan::Deleted { deletes: del_b, .. }) =
-                (exp_a.as_ref(), exp_b.as_ref())
+            let (
+                Plan::Visibility {
+                    visibility: scandal::RowVisibility::Deferred(del_a),
+                    ..
+                },
+                Plan::Visibility {
+                    visibility: scandal::RowVisibility::Deferred(del_b),
+                    ..
+                },
+            ) = (exp_a.as_ref(), exp_b.as_ref())
             else {
                 return Err("expected deleted fragment expansion".into());
             };
@@ -378,9 +386,9 @@ async fn versioned_fragments_and_deletes() -> Result<()> {
         }
 
         let expanded_all = node.expand(&req_all, &mut io).await?;
-        let Plan::Deleted {
+        let Plan::Visibility {
             data: data_all,
-            deletes: deletes_all,
+            visibility: scandal::RowVisibility::Deferred(deletes_all),
         } = expanded_all.as_ref()
         else {
             return Err("expected deleted fragment expansion".into());
@@ -423,9 +431,9 @@ async fn versioned_fragments_and_deletes() -> Result<()> {
         )?
         .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         let expanded_one = node.expand(&req_one, &mut io).await?;
-        let Plan::Deleted {
+        let Plan::Visibility {
             data: data_one,
-            deletes: deletes_one,
+            visibility: scandal::RowVisibility::Deferred(deletes_one),
         } = expanded_one.as_ref()
         else {
             return Err("expected deleted fragment expansion".into());

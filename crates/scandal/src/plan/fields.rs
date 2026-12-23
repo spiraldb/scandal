@@ -1,6 +1,6 @@
 mod binding;
 use crate::plan::ScalarFnVTableExt;
-pub use binding::BoundProjection;
+pub(crate) use binding::BoundProjection;
 use std::sync::Arc;
 use vortex_array::dtype::{
     DType, Field, FieldMask, FieldNames, FieldPath, FieldPathSet, StructFields,
@@ -15,13 +15,13 @@ pub struct ShareId(pub u64);
 
 /// Dense compile-time slot identifier (`0..K`) assigned to each referenced [`FieldPath`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SlotId(pub usize);
+pub(crate) struct SlotId(pub usize);
 
 /// Column / field ordinal within a `FieldSource`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FieldOrdinal(pub usize);
 
-/// Conservative physical demand. Use [ColumnSelection::bind] for explicit host output.
+/// Conservative physical demand. Use `ColumnSelection::bind` for explicit host output.
 pub trait FieldMaskExt {
     /// Steps `self` one level into `field` without ever calling `FieldPath::starts_with_field`
     /// (which panics on `FieldPath::root()` and `Field::ElementType`).
@@ -306,7 +306,7 @@ impl ColumnSelection {
     }
 
     /// Conservative physical demand. A subtree may lack an ordinal from a
-    /// wider schema. Bind explicit host projections with [Self::bind] first.
+    /// wider schema. Bind explicit host projections with `Self::bind` first.
     #[must_use]
     pub fn to_field_masks(&self, dtype: &DType) -> Vec<FieldMask> {
         match &self.0 {

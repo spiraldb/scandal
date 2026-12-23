@@ -18,8 +18,7 @@ pub use scandal::format::dict_pushdown_cols;
 use scandal::format::{ExpansionRequest, FileFormat, FooterLayout};
 use scandal::io::ObjectSpec;
 use scandal::plan::{
-    AggRequest, ColumnOrdering, FieldOrdinal, IoContext, LazyNode, MetadataRequest, Plan,
-    SortOrder, ValueBound,
+    ColumnOrdering, FieldOrdinal, IoContext, LazyNode, MetadataRequest, Plan, SortOrder,
 };
 use scandal::{NullsOrder, SortDirection};
 use vortex_array::dtype::DType;
@@ -300,34 +299,15 @@ impl LazyNode for ParquetFile {
         scandal::RowDomain::Exact(self.row_count)
     }
 
-    fn exact_summary_with_budget(
+    fn metadata_query(
         &self,
-        request: &AggRequest,
-        max_summaries: usize,
+        request: &MetadataRequest,
+        max_summaries: Option<usize>,
     ) -> Option<Scalar> {
-        if self.metadata.num_row_groups() > max_summaries {
+        if max_summaries.is_some_and(|max| self.metadata.num_row_groups() > max) {
             return None;
         }
-        self.exact_summary(request)
-    }
-
-    fn value_bound_with_budget(
-        &self,
-        request: &ValueBound,
-        max_summaries: usize,
-    ) -> Option<Scalar> {
-        if self.metadata.num_row_groups() > max_summaries {
-            return None;
-        }
-        self.value_bound(request)
-    }
-
-    fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
-        self.metadata_partial(&MetadataRequest::Exact(request.clone()))
-    }
-
-    fn value_bound(&self, request: &ValueBound) -> Option<Scalar> {
-        self.metadata_partial(&MetadataRequest::Bound(request.clone()))
+        self.metadata_partial(request)
     }
 
     fn expand<'a>(

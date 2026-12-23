@@ -2,7 +2,7 @@
 //!
 //! Deletes from outside a file (an Iceberg deletion vector, say) name file rows, but a format
 //! that prunes plans only the chunks that survive, each numbering its rows from 0. Wrapping each
-//! kept chunk in a [`Plan::Deleted`] over its slice of the file's deletes keeps pruning and
+//! kept chunk in a [`Plan::deleted`] over its slice of the file's deletes keeps pruning and
 //! deletes independent, and keeps a lazily fetched delete file lazy: nothing is read until a
 //! scan reaches a chunk that survived.
 
@@ -154,10 +154,7 @@ impl Plan {
         if chunk.deletes_nothing() {
             return Ok(self);
         }
-        Ok(Arc::new(Self::Deleted {
-            data: self,
-            deletes: Arc::new(chunk),
-        }))
+        Ok(Arc::new(Self::deleted(self, Arc::new(chunk))))
     }
 }
 

@@ -200,10 +200,9 @@ fn morsels(plan: &Arc<Plan>) -> VortexResult<usize> {
         Plan::Concat(PartitionSequence::OnDemand(seq)) => (0..seq.partition_count())
             .map(|idx| morsels(&seq.partition_plan(idx, None)?))
             .sum(),
-        Plan::Zoned { data, .. }
-        | Plan::Indexed { data, .. }
-        | Plan::Selected { data, .. }
-        | Plan::Deleted { data, .. } => morsels(data),
+        Plan::Zoned { data, .. } | Plan::Indexed { data, .. } | Plan::Visibility { data, .. } => {
+            morsels(data)
+        }
         _ => Ok(1),
     }
 }

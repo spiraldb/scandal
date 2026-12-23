@@ -58,12 +58,11 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::Emit;
 use scandal::plan::{
-    AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, ArrayExprExt,
-    BoundExpression, BoundFieldExt, CastLeaf, ColumnSelection, ConstantEvidenceSource,
-    ConstantLeaf, DecodeContext, DeleteSource, FieldMapping, FieldMaskExt, FieldOrdinal, FieldPath,
-    FieldSource, IoContext, LeafNode, NumericOperator, Plan, ReadBuffers, RemapFieldSource, RowSet,
-    ShareId, ZoneBounds, ZoneSelection, ZoneSource, and, col, eq, gt, gt_eq, is_null, like, lit,
-    not, numeric, root,
+    AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, ArrayExprExt, BoundExpression,
+    BoundFieldExt, CastLeaf, ColumnSelection, ConstantEvidenceSource, ConstantLeaf, DecodeContext,
+    DeleteSource, FieldMapping, FieldMaskExt, FieldOrdinal, FieldPath, FieldSource, IoContext,
+    LeafNode, NumericOperator, Plan, ReadBuffers, RemapFieldSource, RowSet, ShareId, ZoneBounds,
+    ZoneSelection, ZoneSource, and, col, eq, gt, gt_eq, is_null, like, lit, not, numeric, root,
 };
 
 fn make_exec_ctx() -> ExecutionCtx {
@@ -83,7 +82,7 @@ fn plan_zoned(data: Arc<Plan>, zones: Arc<dyn ZoneSource>) -> Arc<Plan> {
 }
 
 fn plan_deleted(data: Arc<Plan>, deletes: Arc<dyn DeleteSource>) -> Arc<Plan> {
-    Arc::new(Plan::Deleted { data, deletes })
+    Arc::new(Plan::deleted(data, deletes))
 }
 
 fn plan_dict(codes: Arc<Plan>, values: Arc<Plan>, share_id: u64) -> Arc<Plan> {
@@ -293,33 +292,43 @@ impl ZoneSource for MultiZoneStatsSource {
         self.bounds.clone()
     }
 
-    fn bind_zone_stat(
-        &self,
-        input: &BoundExpression,
-        agg: &AggregateFnRef,
-        stat_dtype: &DType,
-        _io: &mut IoContext<'_>,
-    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
-        if !input
-            .pure_field_path()
-            .is_some_and(|fp| fp.parts().len() <= 1)
-        {
-            return Box::pin(async { Ok(None) });
-        }
-        let Some(col_id) = input.top_field_ordinal() else {
-            return Box::pin(async { Ok(None) });
-        };
+    fn bind_zone_stats<'a>(
+        &'a self,
+        requests: &'a [scandal::plan::ZoneStatRequest<'a>],
+        _io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
         let nzones = self.bounds.len();
-        let zones: Vec<Option<ZoneStats>> = (0..nzones)
-            .map(|z| {
-                self.per_zone
-                    .get(z)?
-                    .iter()
-                    .find_map(|(fid, st)| (*fid == col_id).then(|| st.clone()))
+        let results: VortexResult<Vec<Option<ArrayRef>>> = requests
+            .iter()
+            .map(|req| {
+                if !req
+                    .input
+                    .pure_field_path()
+                    .is_some_and(|fp| fp.parts().len() <= 1)
+                {
+                    return Ok(None);
+                }
+                let Some(col_id) = req.input.top_field_ordinal() else {
+                    return Ok(None);
+                };
+                let zones: Vec<Option<ZoneStats>> = (0..nzones)
+                    .map(|z| {
+                        self.per_zone
+                            .get(z)?
+                            .iter()
+                            .find_map(|(fid, st)| (*fid == col_id).then(|| st.clone()))
+                    })
+                    .collect();
+                ZoneStats::bind_stat_array(
+                    &zones,
+                    &self.bounds,
+                    req.input.dtype(),
+                    req.agg,
+                    req.stat_dtype,
+                )
             })
             .collect();
-        let res = ZoneStats::bind_stat_array(&zones, &self.bounds, input.dtype(), agg, stat_dtype);
-        Box::pin(async move { res })
+        Box::pin(async move { results })
     }
 }
 
@@ -418,7 +427,7 @@ fn partition_null_counts_require_the_same_physical_column() -> VortexResult<()> 
     let mut io = IoContext::new(&scope, &mut session);
     let mask = ZoneSelection::all(1);
     let mut answer = |req: AggRequest| {
-        evidence
+        (&evidence as &dyn ZoneSource)
             .eval_aggregate(&req, &mask, &mut io)
             .now_or_never()
             .unwrap()
@@ -1250,7 +1259,10 @@ fn starts_with_ends_with_dict_pushdown_utf8_bounds_and_custom_predicate_late_mat
         let mut sess = scope.session();
         let mut node_io = IoContext::new(&scope, &mut sess);
         let mut ctx = make_exec_ctx();
-        EvidenceEvaluator::eval_proof_now(proof, &src, &src.bounds, &mut node_io, &mut ctx)
+        let compiled =
+            scandal::compile::evidence::CompiledProof::compile(proof.clone()).expect("compile");
+        EvidenceEvaluator::eval_compiled_proof(&compiled, &src, &src.bounds, &mut node_io, &mut ctx)
+            .now_or_never()
             .expect("ready")
             .expect("ok")
             .value(0)

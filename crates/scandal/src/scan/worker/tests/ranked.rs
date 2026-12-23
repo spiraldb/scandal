@@ -42,8 +42,14 @@ impl LazyNode for RankedFile {
     fn dtype(&self) -> &DType {
         self.data.dtype()
     }
-    fn ranking_hint(&self, _: &MetadataRequest, _: usize) -> Option<Scalar> {
-        self.summaries.fetch_add(1, Ordering::Relaxed);
+    fn metadata_query(
+        &self,
+        req: &MetadataRequest,
+        max_summaries: Option<usize>,
+    ) -> Option<Scalar> {
+        if matches!(req, MetadataRequest::Bound(_)) || max_summaries.is_some() {
+            self.summaries.fetch_add(1, Ordering::Relaxed);
+        }
         None
     }
     fn expand<'a>(
@@ -94,8 +100,8 @@ fn strongest_zone_runs_first_without_rescoring_sibling_partitions() -> VortexRes
             Arc::new(RankedZones),
         ));
         let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-        for policy in [TraversalPolicy::Adaptive, TraversalPolicy::Unranked] {
-            let scan = Scan::builder_with_scheduler(
+        for unranked in [false, true] {
+            let builder = Scan::builder_with_scheduler(
                 Arc::clone(&input),
                 ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)),
                 Arc::clone(&scheduler),
@@ -103,16 +109,17 @@ fn strongest_zone_runs_first_without_rescoring_sibling_partitions() -> VortexRes
             )?
             .with_subtree_ranking(
                 SubtreeRanking::descending(col("x").bind(&dtype)?).with_min_zone_rows(1),
-            )
-            .with_traversal_policy(policy)
+            );
+            let scan = if unranked {
+                builder.without_ranking()
+            } else {
+                builder
+            }
             .start();
             assert_eq!(scan.order_mode(), ScanOrder::Unordered);
             let rows = drain_scan_i64(&scan, &scheduler)?;
-            let expected = match policy {
-                TraversalPolicy::Adaptive => [3, 2, 1],
-                TraversalPolicy::Unranked => [2, 1, 3],
-            };
-            assert_eq!(rows, expected, "lazy={lazy}, policy={policy:?}");
+            let expected = if unranked { [2, 1, 3] } else { [3, 2, 1] };
+            assert_eq!(rows, expected, "lazy={lazy}, unranked={unranked}");
             assert_eq!(summaries.load(Ordering::Relaxed), 0);
         }
     }
@@ -129,12 +136,12 @@ fn selected_lazy_partition_cannot_renumber_its_survivors() -> VortexResult<()> {
         summaries: Arc::default(),
     })));
     for order in [ScanOrder::Unordered, ScanOrder::RowOrdered] {
-        let input = Arc::new(Plan::Deleted {
-            data: Plan::try_from_partitions(dtype.clone(), vec![source.clone()])?,
-            deletes: Arc::new(StaticDeleteSource(
+        let input = Arc::new(Plan::deleted(
+            Plan::try_from_partitions(dtype.clone(), vec![source.clone()])?,
+            Arc::new(StaticDeleteSource(
                 RowSet::from_indices(vec![0, 2]).unwrap(),
             )),
-        });
+        ));
         let scan = Scan::open(
             input,
             ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)),
@@ -530,10 +537,10 @@ fn ranked_ragged_zones_preserve_sparse_physical_rows_across_windows() -> VortexR
     // ends of the physical domain and occasional adjacent rows in a single zone.
     let visible = |i: &u64| i % 9 < 2 || *i == count - 1;
     let deleted = (0..count).filter(|i| !visible(i)).collect();
-    let input = Arc::new(Plan::Deleted {
-        data: zoned,
-        deletes: Arc::new(StaticDeleteSource(RowSet::from_indices(deleted).unwrap())),
-    });
+    let input = Arc::new(Plan::deleted(
+        zoned,
+        Arc::new(StaticDeleteSource(RowSet::from_indices(deleted).unwrap())),
+    ));
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scan = Scan::builder_with_scheduler(
         input,

@@ -235,8 +235,7 @@ impl MorselExecution {
         match plan {
             Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
-            | Plan::Selected { data, .. }
-            | Plan::Deleted { data, .. } => self.collect_speculative_list_candidates_at_path(
+            | Plan::Visibility { data, .. } => self.collect_speculative_list_candidates_at_path(
                 program, data, rows, masks, plan_path, is_root, out,
             ),
             Plan::Struct { fields, .. } => {
@@ -384,8 +383,7 @@ impl MorselExecution {
             Plan::Leaf(_) | Plan::AsyncLeaf(_) | Plan::Lazy(_) | Plan::Empty { .. } => Ok(false),
             Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
-            | Plan::Selected { data, .. }
-            | Plan::Deleted { data, .. } => self.has_ready_unresolved_lists_at_plan_path(
+            | Plan::Visibility { data, .. } => self.has_ready_unresolved_lists_at_plan_path(
                 program, data, rows, masks, plan_path, is_root, buffers,
             ),
             Plan::Struct { fields, row_count } => {

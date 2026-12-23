@@ -13,7 +13,6 @@ pub use dict_pushdown::{DictPushdownCompiler, DictPushdownEligibility, Ineligibl
 pub use evidence::EvidenceEvaluator;
 pub use mask::{ScanMasks, UnnestMaskSplit, apply_bound_rebound, rebind_bound_expr};
 pub use membership::MembershipClause;
-pub use program::EqSet;
 pub(crate) use program::{CompiledUnnest, ScanProgram};
 pub use stats_expr::{CompiledConjunct, ZoneStats};
 
@@ -26,9 +25,7 @@ mod tests {
     use vortex_array::aggregate_fn::fns::max::Max;
     use vortex_array::aggregate_fn::fns::min::Min;
     use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
-    use vortex_array::aggregate_fn::{
-        AggregateFnRef, AggregateFnVTableExt, NumericalAggregateOpts,
-    };
+    use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
     use vortex_array::dtype::{DType, Nullability, PType};
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::builtin::operators::{
@@ -63,26 +60,34 @@ mod tests {
             }
         }
 
-        fn bind_zone_stat(
-            &self,
-            _input: &BoundExpression,
-            agg: &AggregateFnRef,
-            stat_dtype: &DType,
-            _io: &mut IoContext<'_>,
-        ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+        fn bind_zone_stats<'a>(
+            &'a self,
+            requests: &'a [crate::plan::ZoneStatRequest<'a>],
+            _io: &'a mut IoContext<'_>,
+        ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
             let bounds = self.zone_bounds();
-            let res =
-                ZoneStats::bind_stat_array(&self.zones, &bounds, &self.col_dtype, agg, stat_dtype);
+            let res = requests
+                .iter()
+                .map(|req| {
+                    ZoneStats::bind_stat_array(
+                        &self.zones,
+                        &bounds,
+                        &self.col_dtype,
+                        req.agg,
+                        req.stat_dtype,
+                    )
+                })
+                .collect();
             ready(res).boxed()
         }
 
-        fn eval_aggregate(
-            &self,
-            _req: &AggRequest,
-            selected: &ZoneSelection,
-            _io: &mut IoContext<'_>,
-        ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
-            ready(Ok(vec![None; selected.selected_count()])).boxed()
+        fn eval_aggregates<'a>(
+            &'a self,
+            reqs: &'a [AggRequest],
+            selected: &'a ZoneSelection,
+            _io: &'a mut IoContext<'_>,
+        ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
+            ready(Ok(vec![vec![None; selected.selected_count()]; reqs.len()])).boxed()
         }
     }
 
@@ -90,6 +95,7 @@ mod tests {
         let Some(proof) = proof else {
             return false;
         };
+        let compiled = super::evidence::CompiledProof::compile(proof.clone()).expect("compile");
         let ev = SingleColZones {
             col_dtype: dt,
             zones: vec![Some(st)],
@@ -100,7 +106,8 @@ mod tests {
         let mut node_io = IoContext::new(&scope, &mut sess);
         let mut exec_ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
         let bounds = ev.zone_bounds();
-        EvidenceEvaluator::eval_proof_now(proof, &ev, &bounds, &mut node_io, &mut exec_ctx)
+        EvidenceEvaluator::eval_compiled_proof(&compiled, &ev, &bounds, &mut node_io, &mut exec_ctx)
+            .now_or_never()
             .expect("sync proof")
             .expect("valid proof")
             .value(0)
@@ -271,18 +278,16 @@ mod tests {
             raw_unincremented
         ));
 
-        // 2. `ZoneStats::from_truncated_utf8("aaa", "aaa")` increments `max -> "aab"` (`InclusiveUpper`),
-        //    sets `nan_count = Some(0)` and `is_exact = false`:
-        //    - `col == "aaa"` and `col <= "aaa"` are NOT satisfied (zone could hold `"aaa_z"`),
-        //    - `col <= "aab"` IS soundly satisfied (since every string `< "aab"` is `<= "aab"`),
-        //    - `col > "aab"` IS soundly falsified!
-        let trunc = ZoneStats::from_truncated_utf8(
-            Some(Scalar::from("aaa")),
-            Some(Scalar::from("aaa")),
-            Some(0),
-        );
-        assert!(!trunc.is_exact);
-        assert_eq!(trunc.nan_count, Some(0));
+        // 2. Incremented truncated bounds (`min = "aaa", max = "aab", is_exact: false`)
+        //    never satisfy `col == "aaa"` or `col <= "aaa"`, soundly satisfy `col <= "aab"`,
+        //    and soundly falsify `col > "aab"`.
+        let trunc = ZoneStats {
+            min: Some(Scalar::from("aaa")),
+            max: Some(Scalar::from("aab")),
+            null_count: Some(0),
+            nan_count: Some(0),
+            is_exact: false,
+        };
         assert_eq!(
             trunc.lower_bound(),
             Some(LowerBound::InclusiveLower(Scalar::from("aaa")))
@@ -312,26 +317,14 @@ mod tests {
             trunc
         ));
 
-        // 3. Overflowing `\u{10FFFF}` truncated max discards `max` (`None`) cleanly.
-        let overflow_max = "\u{10FFFF}\u{10FFFF}";
-        let trunc_overflow = ZoneStats::from_truncated_utf8(
-            Some(Scalar::from("aaa")),
-            Some(Scalar::from(overflow_max)),
-            Some(0),
-        );
-        assert_eq!(trunc_overflow.max, None);
-        assert_eq!(trunc_overflow.upper_bound(), None);
-
-        // 4. Exact directional bounds (`LowerBound::Exact`, `UpperBound::Exact`) set `is_exact = true`
-        //    and DO satisfy `col == "aaa"`!
-        let exact_dir = ZoneStats::from_directional_bounds(
-            Some(LowerBound::Exact(Scalar::from("aaa"))),
-            Some(UpperBound::Exact(Scalar::from("aaa"))),
-            Some(0),
-            None,
-        );
-        assert!(exact_dir.is_exact);
-        assert_eq!(exact_dir.nan_count, Some(0));
+        // 3. Exact bounds (`is_exact: true`) DO satisfy `col == "aaa"`.
+        let exact_dir = ZoneStats {
+            min: Some(Scalar::from("aaa")),
+            max: Some(Scalar::from("aaa")),
+            null_count: Some(0),
+            nan_count: Some(0),
+            is_exact: true,
+        };
         assert!(eval_proof_single(sat_eq.as_ref(), utf8_dt, exact_dir));
     }
 

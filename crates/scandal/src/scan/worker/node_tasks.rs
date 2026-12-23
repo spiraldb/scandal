@@ -1,6 +1,9 @@
 //! Start format operations and route their decoded arrays to the waiting morsel.
 
+use vortex_array::arrays::BoolArray;
+use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_error::vortex_bail;
+use vortex_expr::ArrayExprExt;
 use vortex_mask::Mask;
 
 use super::*;
@@ -47,33 +50,26 @@ impl ScanWorker {
                 Arc::clone(&self.registration.io_scope),
             )
         };
-        let task = NodeTask::for_worker(
-            lazy,
-            self.planner.request.file_metadata_sink.clone(),
-            scope,
-            |node, sink, io| {
-                Box::pin(async move {
-                    let Some(source) = node.metadata_source() else {
-                        vortex_bail!("node no longer offers metadata discovery");
-                    };
-                    let scope = node.expansion_scope();
-                    let loaded = source.load(&mut io.for_metadata(sink.as_ref())).await?;
-                    if loaded.dtype() != node.dtype() {
-                        vortex_bail!(
-                            "loaded metadata changed the descriptor type from {} to {}",
-                            node.dtype(),
-                            loaded.dtype()
-                        );
-                    }
-                    if loaded.metadata_source().is_some() || loaded.expansion_scope() != scope {
-                        vortex_bail!(
-                            "metadata discovery must terminate in the same expansion scope"
-                        );
-                    }
-                    Ok(Arc::new(Plan::Lazy(loaded)))
-                })
-            },
-        );
+        let task = NodeTask::for_worker(lazy, (), scope, |node, (), io| {
+            Box::pin(async move {
+                let Some(source) = node.metadata_source() else {
+                    vortex_bail!("node no longer offers metadata discovery");
+                };
+                let scope = node.expansion_scope();
+                let loaded = source.load(&mut io.for_metadata()).await?;
+                if loaded.dtype() != node.dtype() {
+                    vortex_bail!(
+                        "loaded metadata changed the descriptor type from {} to {}",
+                        node.dtype(),
+                        loaded.dtype()
+                    );
+                }
+                if loaded.metadata_source().is_some() || loaded.expansion_scope() != scope {
+                    vortex_bail!("metadata discovery must terminate in the same expansion scope");
+                }
+                Ok(Arc::new(Plan::Lazy(loaded)))
+            })
+        });
         (step, task)
     }
 
@@ -106,13 +102,11 @@ impl ScanWorker {
         masks: Vec<FieldMask>,
         span: Option<(RowSet, Mask)>,
     ) -> NodeTask<ArrayRef> {
-        let gate = self.registration.options.late_mat_gate;
         NodeTask::for_worker(
             async_leaf,
             (rows, masks),
             Arc::clone(&self.registration.io_scope),
             move |node, (r, m), node_io| {
-                node_io.set_late_mat_gate(gate);
                 let Some((span, mask)) = span else {
                     return node.execute(r, m, node_io);
                 };
@@ -154,19 +148,25 @@ impl ScanWorker {
         async_leaf: Arc<dyn AsyncLeafNode>,
         rows: RowSet,
         predicate: BoundExpression,
-    ) -> NodeTask<Option<RowSet>> {
-        let gate = self.registration.options.late_mat_gate;
+    ) -> NodeTask<RowSet> {
         NodeTask::for_worker(
             async_leaf,
             (rows, predicate),
             Arc::clone(&self.registration.io_scope),
             move |node, (r, pred), node_io| {
-                node_io.set_late_mat_gate(gate);
                 Box::pin(async move {
-                    match node.eval_filter(r, pred, node_io) {
-                        None => Ok(None),
-                        Some(task) => task.await.map(Some),
-                    }
+                    let values = node.execute(r, &[FieldMask::All], node_io).await?;
+                    let predicate = pred.clone();
+                    let rows = r.clone();
+                    node_io
+                        .compute(move |ctx| {
+                            let mask = values
+                                .apply_bound(&predicate)?
+                                .execute::<BoolArray>(ctx)?
+                                .to_mask_fill_null_false(ctx)?;
+                            rows.try_intersect_by_rank(&mask)
+                        })
+                        .await
                 })
             },
         )

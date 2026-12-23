@@ -40,8 +40,7 @@ impl PlanSegment {
         } else {
             Arc::clone(request)
         };
-        (lazy.prune(&bound.demand_for(lazy.dtype())) != crate::plan::PruneDecision::CannotMatch)
-            .then_some(bound)
+        Some(bound)
     }
     pub(super) fn split_virtual_runs(
         self,
@@ -257,8 +256,7 @@ impl PlanSegment {
     pub(super) fn has_opaque_window(plan: &Plan) -> bool {
         match plan {
             Plan::Lazy(_) | Plan::AsyncLeaf(_) => true,
-            Plan::Selected { data, .. }
-            | Plan::Deleted { data, .. }
+            Plan::Visibility { data, .. }
             | Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. } => Self::has_opaque_window(data),
             Plan::Dict { codes, .. } => Self::has_opaque_window(codes),

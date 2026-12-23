@@ -52,12 +52,10 @@ impl PartitionSource for SparseSource {
                 });
                 let data = Plan::from_partitions(DTYPE.clone(), children.to_vec());
                 if let Some(row) = self.delete_local {
-                    Ok(Arc::new(Plan::Deleted {
+                    Ok(Arc::new(Plan::deleted(
                         data,
-                        deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_range(
-                            row..row + 1,
-                        ))),
-                    }))
+                        Arc::new(ResolvedDeleteSource::new(RowSet::from_range(row..row + 1))),
+                    )))
                 } else {
                     Ok(data)
                 }
@@ -89,13 +87,13 @@ fn sibling_waves_reuse_the_group_and_preserve_nested_delete_origins() -> VortexR
         ..SparseSource::default()
     });
     let far = LAST as u64 * 4;
-    let mut probe = RandomProbe::new(Arc::new(Plan::Selected {
-        data: Arc::new(Plan::Deleted {
-            data: Plan::from_partition_source(source.clone()),
-            deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_range(far..far + 1))),
-        }),
-        restriction: crate::RowRestriction::Include(RowSet::from_range(far..far + 4)),
-    }))?;
+    let mut probe = RandomProbe::new(Arc::new(Plan::selected(
+        Arc::new(Plan::deleted(
+            Plan::from_partition_source(source.clone()),
+            Arc::new(ResolvedDeleteSource::new(RowSet::from_range(far..far + 1))),
+        )),
+        crate::RowRestriction::Include(RowSet::from_range(far..far + 4)),
+    )))?;
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
     for (start, survivor) in [(far, 1u32), (far + 2, 0)] {
         probe.push_input(RandomProbeWave::from_row_ids(vec![
@@ -121,12 +119,12 @@ fn sibling_waves_reuse_the_group_and_preserve_nested_delete_origins() -> VortexR
 fn sparse_points_cache_physical_hits_and_pruned_spans_across_waves() -> VortexResult<()> {
     let source = Arc::new(SparseSource::default());
     let far = LAST as u64 * 4;
-    let mut probe = RandomProbe::new(Arc::new(Plan::Deleted {
-        data: Plan::from_partition_source(source.clone()),
-        deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_range(
+    let mut probe = RandomProbe::new(Arc::new(Plan::deleted(
+        Plan::from_partition_source(source.clone()),
+        Arc::new(ResolvedDeleteSource::new(RowSet::from_range(
             far + 2..far + 3,
         ))),
-    }))?;
+    )))?;
     assert_eq!(source.opens.load(Ordering::Relaxed), 0);
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
     for _ in 0..2 {

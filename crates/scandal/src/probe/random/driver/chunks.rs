@@ -108,8 +108,7 @@ impl FileEntry {
         let mut inner = child.as_ref();
         while let Plan::Zoned { data, .. }
         | Plan::Indexed { data, .. }
-        | Plan::Selected { data, .. }
-        | Plan::Deleted { data, .. } = inner
+        | Plan::Visibility { data, .. } = inner
         {
             inner = data;
         }
@@ -151,7 +150,10 @@ impl FileEntry {
                 self.visit(data, span, depth, rows, candidates, zones, deletes)?;
                 zones.pop();
             }
-            Plan::Selected { data, restriction } => {
+            Plan::Visibility {
+                data,
+                visibility: crate::plan::RowVisibility::Preloaded(restriction),
+            } => {
                 let count = restriction.validate(data)?;
                 let current = candidates.unwrap_or_else(|| RowSet::from_range(0..count));
                 let candidates = restriction.apply(&current);
@@ -170,9 +172,9 @@ impl FileEntry {
                     )?;
                 }
             }
-            Plan::Deleted {
+            Plan::Visibility {
                 data,
-                deletes: source,
+                visibility: crate::plan::RowVisibility::Deferred(source),
             } => {
                 deletes.push((Arc::clone(source), range.start));
                 self.visit(data, span, depth, rows, candidates, zones, deletes)?;

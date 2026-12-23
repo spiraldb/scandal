@@ -9,6 +9,7 @@ use arrow_array::Array;
 use arrow_schema::Field;
 use parking_lot::RwLock;
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
+use parquet::file::metadata::ParquetMetaData;
 use rustc_hash::FxHashMap;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::arrays::{ConstantArray, PrimitiveArray};
@@ -16,14 +17,14 @@ use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
-use vortex_array::stats::Stat;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::{BitBufferMut, BufferMut};
 use vortex_error::{VortexResult, vortex_err};
+use vortex_session::VortexSession;
 
 use scandal::compile::ZoneStats;
-use scandal::compile::evidence::{ZoneFacts, ZoneTable};
+use scandal::compile::evidence::{LazyProofColumns, ProofStat, ZoneFacts, ZoneTable};
 use scandal::plan::{FieldOrdinal, MetadataRequest, ZoneBounds, ZoneSource};
 
 use super::{ParquetStatsExtractor, ParquetZoneSource};
@@ -36,104 +37,93 @@ pub(crate) struct RowGroupZoneCache(Arc<RwLock<FxHashMap<usize, LeafStats>>>);
 #[derive(Debug, Default)]
 struct LeafStats {
     footer: Option<Option<ZoneStats>>,
-    pages: Option<Option<Arc<Pages>>>,
-    page_ranges: Option<Option<Arc<[Range<u64>]>>>,
-    column_table: Option<Option<Arc<ParquetColumnPageTable>>>,
-}
-
-#[derive(Debug)]
-struct Pages {
-    bounds: ZoneBounds,
-    stats: Arc<[Option<ZoneStats>]>,
-}
-
-impl Pages {
-    fn project(
-        &self,
-        window: &Range<u64>,
-        input: &BoundExpression,
-    ) -> VortexResult<Arc<ZoneFacts>> {
-        let facts =
-            ZoneFacts::shared_column(self.bounds.clone(), input.clone(), Arc::clone(&self.stats))?;
-        let whole = self
-            .bounds
-            .zone_row_range(self.bounds.len().saturating_sub(1))
-            .is_some_and(|last| window.start == 0 && window.end == last.end);
-        Ok(Arc::new(if whole { facts } else { facts.window(window) }))
-    }
+    page_table: Option<Option<Arc<ParquetColumnPageTable>>>,
 }
 
 /// Shared row-group-level lazy columnar page statistics for a single physical leaf.
 ///
-/// Extracts ONLY the requested statistic column (`Min`, `Max`, `NullCount`, or `NanCount`) on
-/// demand directly as a Vortex `ArrayRef`, avoiding per-page `Scalar` materialization.
-#[derive(Debug)]
+/// Holds the physical page row ranges once, extracts ONLY the requested proof statistic column
+/// (`Min`, `Max`, `NullCount`, or `NaNCount`) on demand via [`LazyProofColumns`], and materializes
+/// per-page scalar [`ZoneStats`] lazily only when a scalar fallback runs.
 struct ParquetColumnPageTable {
-    parent: Arc<ParquetZoneSource>,
+    row_group_idx: usize,
+    metadata: Arc<ParquetMetaData>,
+    page_index: Option<Arc<dyn parquet::file::metadata::page_index::PageIndexProvider>>,
+    session: VortexSession,
     leaf: usize,
     field: Arc<Field>,
     dtype: DType,
+    bounds: ZoneBounds,
     ranges: Arc<[Range<u64>]>,
-    /// Lazy cached proof columns: `[0]=Min, [1]=Max, [2]=NullCount, [3]=NanCount`.
-    proofs: [OnceLock<Option<ArrayRef>>; 4],
+    /// Lazy cached proof columns: `Min`, `Max`, `NullCount`, `NaNCount`.
+    proofs: LazyProofColumns,
     /// Lazy cached full-RG per-page `ZoneStats` (only materialized if scalar fallback runs).
-    stats: OnceLock<Arc<[Option<ZoneStats>]>>,
+    stats: OnceLock<Option<Arc<[Option<ZoneStats>]>>>,
+}
+
+impl std::fmt::Debug for ParquetColumnPageTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParquetColumnPageTable")
+            .field("row_group_idx", &self.row_group_idx)
+            .field("leaf", &self.leaf)
+            .field("pages", &self.ranges.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ParquetColumnPageTable {
     fn new(
-        parent: Arc<ParquetZoneSource>,
+        parent: &ParquetZoneSource,
         leaf: usize,
         field: Arc<Field>,
         dtype: DType,
         ranges: Arc<[Range<u64>]>,
     ) -> Self {
+        let bounds = ZoneBounds::Ragged(Arc::clone(&ranges));
         Self {
-            parent,
+            row_group_idx: parent.row_group_idx,
+            metadata: Arc::clone(&parent.metadata),
+            page_index: parent.page_index.clone(),
+            session: parent.session.clone(),
             leaf,
             field,
             dtype,
+            bounds,
             ranges,
-            proofs: [const { OnceLock::new() }; 4],
+            proofs: LazyProofColumns::new(),
             stats: OnceLock::new(),
         }
     }
 
-    fn proof_index(agg: &AggregateFnRef) -> Option<usize> {
-        match Stat::from_aggregate_fn(agg)? {
-            Stat::Min => Some(0),
-            Stat::Max => Some(1),
-            Stat::NullCount => Some(2),
-            Stat::NaNCount => Some(3),
-            _ => None,
-        }
+    fn page_index(
+        &self,
+    ) -> Option<&Arc<dyn parquet::file::metadata::page_index::PageIndexProvider>> {
+        self.page_index
+            .as_ref()
+            .or_else(|| self.metadata.page_index())
     }
 
     fn full_proof_column(
         &self,
-        index: usize,
+        stat: ProofStat,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        if let Some(hit) = self.proofs[index].get() {
-            return Ok(hit.clone());
-        }
-        let col = self.compute_full_proof_column(index, ctx)?;
-        Ok(self.proofs[index].get_or_init(|| col).clone())
+        self.proofs
+            .get_or_try_init(stat, || self.compute_full_proof_column(stat, ctx))
     }
 
     fn compute_full_proof_column(
         &self,
-        index: usize,
+        stat: ProofStat,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        let Some(page_index) = self.parent.page_index() else {
+        let Some(page_index) = self.page_index() else {
             return Ok(None);
         };
-        let metadata = &self.parent.metadata;
+        let metadata = &self.metadata;
         let parquet_schema = metadata.file_metadata().schema_descr();
         let col_descr = parquet_schema.column(self.leaf);
-        let Some(col_idx_meta) = page_index.column_index(self.parent.row_group_idx, self.leaf)
-        else {
+        let Some(col_idx_meta) = page_index.column_index(self.row_group_idx, self.leaf) else {
             return Ok(None);
         };
         let num_pages = self.ranges.len();
@@ -148,11 +138,11 @@ impl ParquetColumnPageTable {
         );
         let page_type_untruncated =
             ParquetStatsExtractor::is_page_type_untruncated(col_descr.as_ref());
-        let rg_slice = [self.parent.row_group_idx];
+        let rg_slice = [self.row_group_idx];
 
-        match index {
-            0 | 1 => {
-                let is_max = index == 1;
+        match stat {
+            ProofStat::Min | ProofStat::Max => {
+                let is_max = stat == ProofStat::Max;
                 // Truncated variable-width `Max` requires prefix-incrementing (`ZoneStats::from_raw_bounds`),
                 // so decline columnar Max on truncated types and let `stats()` handle it soundly.
                 if is_max && !page_type_untruncated {
@@ -208,7 +198,7 @@ impl ParquetColumnPageTable {
                     let peer_vx = ParquetStatsExtractor::import_stat_bounds_array(
                         peer_arrow,
                         self.field.as_ref(),
-                        &self.parent.session,
+                        &self.session,
                     )?;
                     let peer_canon = peer_vx.execute::<vortex_array::Canonical>(ctx)?;
                     if let vortex_array::Canonical::Primitive(prim) = peer_canon {
@@ -235,7 +225,7 @@ impl ParquetColumnPageTable {
                     let vx = ParquetStatsExtractor::import_stat_bounds_array(
                         arrow_col,
                         self.field.as_ref(),
-                        &self.parent.session,
+                        &self.session,
                     )?;
                     let norm = ParquetStatsExtractor::normalize_float_bound_column(
                         vx, is_max, &invalid, ctx,
@@ -256,7 +246,7 @@ impl ParquetColumnPageTable {
                 let vx = ParquetStatsExtractor::import_stat_bounds_array(
                     arrow_col,
                     self.field.as_ref(),
-                    &self.parent.session,
+                    &self.session,
                 )?;
                 let col = if vx.dtype() == &nullable_dt {
                     vx
@@ -265,7 +255,7 @@ impl ParquetColumnPageTable {
                 };
                 Ok(Some(col))
             }
-            2 => {
+            ProofStat::NullCount => {
                 // NullCount
                 if !self.dtype.is_nullable() || col_descr.max_def_level() == 0 {
                     return Ok(Some(
@@ -303,7 +293,7 @@ impl ParquetColumnPageTable {
                     PrimitiveArray::new(vals.freeze(), Validity::from(valid.freeze())).into_array(),
                 ))
             }
-            _ => {
+            ProofStat::NaNCount => {
                 // NanCount
                 if !is_float {
                     return Ok(Some(
@@ -341,17 +331,39 @@ impl ParquetColumnPageTable {
         }
     }
 
-    fn full_stats(&self) -> VortexResult<&Arc<[Option<ZoneStats>]>> {
-        if let Some(s) = self.stats.get() {
-            return Ok(s);
+    fn cached_stats(&self) -> Option<&Arc<[Option<ZoneStats>]>> {
+        self.stats.get()?.as_ref()
+    }
+
+    fn full_stats_opt(&self) -> VortexResult<Option<&Arc<[Option<ZoneStats>]>>> {
+        if let Some(hit) = self.stats.get() {
+            return Ok(hit.as_ref());
         }
-        let stats: Arc<[Option<ZoneStats>]> =
-            if let Some(pages) = self.parent.pages(self.leaf, &self.field)? {
-                Arc::clone(&pages.stats)
-            } else {
-                vec![None; self.ranges.len()].into()
-            };
-        Ok(self.stats.get_or_init(|| stats))
+        let extracted = ParquetStatsExtractor::extract_page_stats_for_leaf_with_index(
+            &self.metadata,
+            self.page_index(),
+            self.row_group_idx,
+            self.leaf,
+            &self.field,
+            &self.session,
+        )?
+        .map(|(_, stats)| stats.into_iter().map(Some).collect::<Arc<[_]>>());
+        Ok(self.stats.get_or_init(|| extracted).as_ref())
+    }
+
+    fn project_facts(
+        &self,
+        stats: &Arc<[Option<ZoneStats>]>,
+        window: &Range<u64>,
+        input: &BoundExpression,
+    ) -> VortexResult<Arc<ZoneFacts>> {
+        let facts =
+            ZoneFacts::shared_column(self.bounds.clone(), input.clone(), Arc::clone(stats))?;
+        let whole = self
+            .bounds
+            .zone_row_range(self.bounds.len().saturating_sub(1))
+            .is_some_and(|last| window.start == 0 && window.end == last.end);
+        Ok(Arc::new(if whole { facts } else { facts.window(window) }))
     }
 }
 
@@ -391,7 +403,9 @@ impl ZoneTable for WindowedParquetPageTable {
     }
 
     fn stats(&self, _ctx: &mut ExecutionCtx) -> VortexResult<Arc<[Option<ZoneStats>]>> {
-        let full = self.table.full_stats()?;
+        let Some(full) = self.table.full_stats_opt()? else {
+            return Ok(vec![None; self.page_slice.len()].into());
+        };
         if self.is_whole_rg() {
             return Ok(Arc::clone(full));
         }
@@ -414,104 +428,33 @@ impl ZoneTable for WindowedParquetPageTable {
         agg: &AggregateFnRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        let Some(index) = ParquetColumnPageTable::proof_index(agg) else {
+        let Some(stat) = ProofStat::from_aggregate_fn(agg) else {
             return Ok(None);
         };
-        let Some(full) = self.table.full_proof_column(index, ctx)? else {
+        let Some(full) = self.table.full_proof_column(stat, ctx)? else {
             return Ok(None);
         };
         if self.is_whole_rg() {
             return Ok(Some(full));
         }
-        let sliced = full.slice(self.page_slice.clone())?;
-        // For Min/Max, directional bounds stay valid on clipped subranges!
-        if index <= 1 {
-            return Ok(Some(sliced));
-        }
-        // For NullCount / NanCount, adjust at-most-2 clipped edge pages (first & last).
         let n = self.page_slice.len();
-        if n == 0 {
-            return Ok(Some(sliced));
-        }
-        let first_clip = self.edge_clipped(0);
-        let last_clip = if n > 1 {
-            self.edge_clipped(n - 1)
-        } else {
-            None
-        };
-        if first_clip.is_none() && last_clip.is_none() {
-            return Ok(Some(sliced));
-        }
-        // Constant 0 NullCount (required column) or NanCount (non-float) stays constant 0 across any subrange.
-        if index >= 2 && sliced.as_opt::<vortex_array::arrays::Constant>().is_some() {
-            return Ok(Some(sliced));
-        }
-        let prim = sliced.execute::<PrimitiveArray>(ctx)?;
-        let src = prim.as_slice::<u64>();
-        let src_mask = prim.as_ref().validity()?.execute_mask(prim.len(), ctx)?;
-        let mut vals = BufferMut::<u64>::with_capacity(n);
-        let mut valid = BitBufferMut::new_unset(n);
-        for (i, &v) in src.iter().enumerate() {
-            let is_v = src_mask.value(i);
-            let clip = if i == 0 {
-                first_clip
-            } else if i == n - 1 {
-                last_clip
-            } else {
-                None
-            };
-            match (is_v, clip) {
-                (false, _) => vals.push(0),
-                (true, None) => {
-                    vals.push(v);
-                    valid.set(i);
-                }
-                (true, Some((clip_len, full_len))) => {
-                    if v == 0 {
-                        vals.push(0);
-                        valid.set(i);
-                    } else if index == 2 && v == full_len {
-                        vals.push(clip_len);
-                        valid.set(i);
-                    } else {
-                        vals.push(0);
-                    }
-                }
-            }
-        }
-        Ok(Some(
-            PrimitiveArray::new(vals.freeze(), Validity::from(valid.freeze())).into_array(),
-        ))
+        let first_clip = (n > 0).then(|| self.edge_clipped(0)).flatten();
+        let last_clip = (n > 1).then(|| self.edge_clipped(n - 1)).flatten();
+        LazyProofColumns::slice_clipped(
+            &full,
+            stat,
+            self.page_slice.clone(),
+            first_clip,
+            last_clip,
+            ctx,
+        )
+        .map(Some)
     }
 }
 
 impl ParquetZoneSource {
-    /// Computes page row ranges strictly from `OffsetIndex` (never decodes `ColumnIndex` stats).
-    pub(super) fn offset_page_ranges(&self, leaf: usize) -> Option<Arc<[Range<u64>]>> {
-        if let Some(hit) = self
-            .shared_cache
-            .0
-            .read()
-            .get(&leaf)
-            .and_then(|e| e.page_ranges.clone())
-        {
-            return hit;
-        }
-        let computed = self
-            .page_index()
-            .and_then(|pi| pi.offset_index(self.row_group_idx, leaf))
-            .and_then(|oi| ParquetStatsExtractor::compute_page_row_ranges(oi, self.rg_rows));
-        let mut cache = self.shared_cache.0.write();
-        cache
-            .entry(leaf)
-            .or_default()
-            .page_ranges
-            .get_or_insert(computed)
-            .clone()
-    }
-
     fn column_page_table(
-        self: &Arc<Self>,
+        &self,
         leaf: usize,
         field: &Arc<Field>,
         dtype: &DType,
@@ -521,18 +464,19 @@ impl ParquetZoneSource {
             .0
             .read()
             .get(&leaf)
-            .and_then(|e| e.column_table.clone())
+            .and_then(|e| e.page_table.clone())
         {
             return hit;
         }
-        let table = self.offset_page_ranges(leaf).and_then(|ranges| {
-            let pi = self.page_index()?;
+        let table = self.page_index().and_then(|pi| {
             let col_idx = pi.column_index(self.row_group_idx, leaf)?;
+            let oi = pi.offset_index(self.row_group_idx, leaf)?;
+            let ranges = ParquetStatsExtractor::compute_page_row_ranges(oi, self.rg_rows)?;
             if usize::try_from(col_idx.num_pages()).ok() != Some(ranges.len()) {
                 return None;
             }
             Some(Arc::new(ParquetColumnPageTable::new(
-                Arc::clone(self),
+                self,
                 leaf,
                 Arc::clone(field),
                 dtype.clone(),
@@ -543,7 +487,7 @@ impl ParquetZoneSource {
         cache
             .entry(leaf)
             .or_default()
-            .column_table
+            .page_table
             .get_or_insert(table)
             .clone()
     }
@@ -553,41 +497,8 @@ impl ParquetZoneSource {
             .0
             .try_read()?
             .get(&leaf)?
-            .column_table
+            .page_table
             .clone()?
-    }
-
-    fn pages(&self, leaf: usize, field: &Field) -> VortexResult<Option<Arc<Pages>>> {
-        if let Some(hit) = self
-            .shared_cache
-            .0
-            .read()
-            .get(&leaf)
-            .and_then(|e| e.pages.clone())
-        {
-            return Ok(hit);
-        }
-        let pages = ParquetStatsExtractor::extract_page_stats_for_leaf_with_index(
-            &self.metadata,
-            self.page_index(),
-            self.row_group_idx,
-            leaf,
-            field,
-            &self.session,
-        )?
-        .map(|(ranges, stats)| {
-            Arc::new(Pages {
-                bounds: ZoneBounds::Ragged(ranges),
-                stats: stats.into_iter().map(Some).collect(),
-            })
-        });
-        let mut cache = self.shared_cache.0.write();
-        Ok(cache
-            .entry(leaf)
-            .or_default()
-            .pages
-            .get_or_insert(pages)
-            .clone())
     }
 
     pub(crate) fn page_facts(
@@ -597,14 +508,13 @@ impl ParquetZoneSource {
         let Some((leaf, field)) = self.resolve_stat_leaf(input)? else {
             return Ok(None);
         };
-        let Some(pages) = self.pages(leaf, &field)? else {
+        let Some(table) = self.column_page_table(leaf, &field, input.dtype()) else {
             return Ok(None);
         };
-        pages.project(&self.window, input).map(Some)
-    }
-
-    fn cached_pages(&self, leaf: usize) -> Option<Arc<Pages>> {
-        self.shared_cache.0.try_read()?.get(&leaf)?.pages.clone()?
+        let Some(stats) = table.full_stats_opt()? else {
+            return Ok(None);
+        };
+        table.project_facts(stats, &self.window, input).map(Some)
     }
 
     pub(super) fn cached_footer(&self, leaf: usize) -> Option<ZoneStats> {
@@ -738,18 +648,16 @@ impl ParquetColumnZoneSource {
     /// (without decoding `ColumnIndex` statistics!), falling back to the parent row-group bounds
     /// when this leaf has no `ColumnIndex` (matching `resident_zone_facts`).
     fn compute_bounds(&self) -> ZoneBounds {
-        if let Some(pi) = self.parent.page_index()
-            && let Some(col_idx) = pi.column_index(self.parent.row_group_idx, self.leaf)
-            && let Some(ranges) = self.parent.offset_page_ranges(self.leaf)
-            && usize::try_from(col_idx.num_pages()).ok() == Some(ranges.len())
+        if let Some(table) = self
+            .parent
+            .column_page_table(self.leaf, &self.field, &self.dtype)
         {
-            let full = ZoneBounds::Ragged(ranges);
             let window = &self.parent.window;
             let whole = window.start == 0 && window.end == self.parent.rg_rows;
             if whole {
-                return full;
+                return table.bounds.clone();
             }
-            return full.window(window);
+            return table.bounds.window(window);
         }
         self.parent.zone_bounds()
     }
@@ -758,14 +666,20 @@ impl ParquetColumnZoneSource {
         if let Some(facts) = self.facts.get() {
             return Ok(Some(facts));
         }
-        let pages = if cached_only {
-            self.parent.cached_pages(self.leaf)
-        } else {
-            self.parent.pages(self.leaf, &self.field)?
-        };
         let input = BoundExpression::new_root(self.dtype.clone());
-        let facts = if let Some(pages) = pages {
-            pages.project(&self.parent.window, &input)?
+        let page_table = if cached_only {
+            self.parent.cached_column_page_table(self.leaf)
+        } else {
+            self.parent
+                .column_page_table(self.leaf, &self.field, &self.dtype)
+        };
+        let facts = if let Some(table) = page_table
+            && let Some(stats) = if cached_only {
+                table.cached_stats()
+            } else {
+                table.full_stats_opt()?
+            } {
+            table.project_facts(stats, &self.parent.window, &input)?
         } else {
             // A peer may have finer cuts. Its proof can still use this
             // column's row-group bounds over the same physical window.
@@ -852,9 +766,8 @@ impl ZoneSource for ParquetColumnZoneSource {
             return None;
         }
         let table = self.parent.cached_column_page_table(self.leaf)?;
-        let col = table.proofs[usize::from(bound.upper)].get()?.as_ref()?;
-        let full = ZoneBounds::Ragged(Arc::clone(&table.ranges));
-        let page_slice = full.overlapping(self.parent.window.clone());
+        let col = table.proofs.get_cached(ProofStat::bound(bound.upper))?;
+        let page_slice = table.bounds.overlapping(self.parent.window.clone());
         let mut ctx = vortex_array::ExecutionCtx::new(self.parent.session.clone());
         Some(
             zones

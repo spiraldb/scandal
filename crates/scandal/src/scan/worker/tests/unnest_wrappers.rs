@@ -80,10 +80,10 @@ fn unnest_regression_tests_for_nested_merge_run_end_elements_and_deleted_wrapper
     });
 
     // Also verify `try_resolve_unnest_list_target` refuses to strip an inner `Plan::Deleted`!
-    let inner_deleted_list = Arc::new(Plan::Deleted {
-        data: list_plan,
-        deletes: Arc::new(StaticDeleteSource(RowSet::from_range(0..1))),
-    });
+    let inner_deleted_list = Arc::new(Plan::deleted(
+        list_plan,
+        Arc::new(StaticDeleteSource(RowSet::from_range(0..1))),
+    ));
     let root_with_inner_del = Arc::new(Plan::Struct {
         row_count: 2,
         fields: Arc::new(VecFieldSource {

@@ -19,8 +19,6 @@ pub(in crate::scan) enum Feedback {
     /// Before this worker's first non-aggregate batch, a static filter can
     /// fragment the input ahead of dynamic feedback.
     InitialFilter,
-    /// A pending result can also change which local partition to visit.
-    Revisit,
 }
 
 /// What the next subtree can do before returning to admission. A local
@@ -76,7 +74,6 @@ impl Feedback {
                 | SubtreeStep::Recheck
                 | SubtreeStep::RecheckRows => true,
             },
-            Self::Revisit => true,
         }
     }
 }
@@ -96,11 +93,9 @@ impl Planner {
         prefix: bool,
         limited: bool,
         before_first_batch: bool,
-        priority: Option<&SubtreeRanking>,
+        _priority: Option<&SubtreeRanking>,
     ) -> TraversalConstraints {
-        let feedback = if priority.is_some_and(|p| p.external_feedback) {
-            Feedback::Revisit
-        } else if !self.has_any_dynamic_conjunct() {
+        let feedback = if !self.has_any_dynamic_conjunct() {
             Feedback::None
         } else if !self.awaiting_initial_bound() {
             Feedback::BoundPredicate

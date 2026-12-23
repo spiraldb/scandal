@@ -74,19 +74,23 @@ impl ZoneSource for SparseFile {
         }
     }
 
-    fn eval_aggregate<'a>(
+    fn eval_aggregates<'a>(
         &'a self,
-        req: &'a AggRequest,
+        requests: &'a [AggRequest],
         zones: &'a ZoneSelection,
         _: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
+    ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
         Box::pin(async move {
-            assert!(req.is_row_count());
-            assert_eq!(zones.zone_count(), self.zones);
-            assert!(zones.ordinals().eq([0, self.zones - 1]));
-            self.answered
-                .fetch_add(zones.selected_count(), Ordering::Relaxed);
-            Ok(vec![Some(Scalar::from(1_u64)); zones.selected_count()])
+            let mut out = Vec::with_capacity(requests.len());
+            for req in requests {
+                assert!(req.is_row_count());
+                assert_eq!(zones.zone_count(), self.zones);
+                assert!(zones.ordinals().eq([0, self.zones - 1]));
+                self.answered
+                    .fetch_add(zones.selected_count(), Ordering::Relaxed);
+                out.push(vec![Some(Scalar::from(1_u64)); zones.selected_count()]);
+            }
+            Ok(out)
         })
     }
 }

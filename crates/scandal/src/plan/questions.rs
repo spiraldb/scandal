@@ -57,9 +57,7 @@ impl Plan {
             }
             Self::Zoned { data, .. } => data.evidence(),
             Self::Concat(PartitionSequence::Stored(children)) => EvidenceView::Partitions(children),
-            Self::Selected { data, .. } | Self::Deleted { data, .. } => {
-                EvidenceView::Restricted(data)
-            }
+            Self::Visibility { data, .. } => EvidenceView::Restricted(data),
             Self::Empty { .. } => EvidenceView::Empty,
             _ => EvidenceView::Unavailable,
         }
@@ -67,7 +65,7 @@ impl Plan {
 
     /// Answers an aggregate over the plan's live rows as a partial state from its nodes'
     /// metadata, combining a concatenation's children, or `None` when any part cannot answer
-    /// exactly. See [`super::LazyNode::exact_summary`].
+    /// exactly. See [`super::LazyNode::metadata_query`].
     #[must_use]
     pub fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
         self.evidence().exact_summary(request)

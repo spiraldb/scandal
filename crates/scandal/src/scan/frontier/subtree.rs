@@ -127,11 +127,8 @@ impl SubtreeContext {
             child = data;
         }
         match child {
-            Plan::Concat(_) | Plan::Selected { .. } | Plan::Deleted { .. } => return,
-            Plan::Lazy(node)
-                if !root_deletes
-                    && (node.metadata_source().is_some() || node.resident_plan().is_some()) =>
-            {
+            Plan::Concat(_) | Plan::Visibility { .. } => return,
+            Plan::Lazy(node) if !root_deletes && node.metadata_source().is_some() => {
                 return;
             }
             _ => {}

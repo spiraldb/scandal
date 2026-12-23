@@ -55,8 +55,7 @@ impl Preview {
             }
             Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
-            | Plan::Selected { data, .. }
-            | Plan::Deleted { data, .. } => {
+            | Plan::Visibility { data, .. } => {
                 self.visit(data, rows, masks)?;
             }
             Plan::Dict { codes, values, .. } => {

@@ -141,7 +141,7 @@ fn iceberg_snapshot_deleted_scan_omits_deleted_rows() -> VortexResult<()> {
     let deletes = Arc::new(PosDeleteSource::preloaded(RowSet::from_indices(vec![
         1, 3,
     ])?));
-    let deleted_plan = Arc::new(Plan::Deleted { data, deletes });
+    let deleted_plan = Arc::new(Plan::deleted(data, deletes));
     let request = ScanRequest::new(None, scandal::plan::Emit::project_all(&dtype));
     let scan = Scan::open(deleted_plan, request, ScanOrder::RowOrdered)?;
     let mut w = scan.worker();

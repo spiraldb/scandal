@@ -11,16 +11,15 @@ pub(super) enum ProjectionLayout {
     Shared,
     /// All physical inputs share one decode, but its rows are still selectable.
     Indivisible,
-    /// Each field is independent unless the format declares a packed group.
-    Fields(FxHashMap<usize, usize>),
+    /// Each field is decoded independently.
+    Fields,
 }
 
 impl ProjectionLayout {
     pub(super) fn resolve(plan: &Plan, columns: &ColumnSelection) -> Self {
         if let Plan::Zoned { data, .. }
         | Plan::Indexed { data, .. }
-        | Plan::Selected { data, .. }
-        | Plan::Deleted { data, .. } = plan
+        | Plan::Visibility { data, .. } = plan
         {
             return Self::resolve(data, columns);
         }
@@ -32,17 +31,7 @@ impl ProjectionLayout {
         if columns.is_all() || !matches!(fields.validity(), Ok(None)) {
             return Self::Indivisible;
         }
-        let Ok(groups) = fields.field_groups(&columns.to_field_masks(plan.dtype())) else {
-            // Keep the combined request intact for normal decode validation.
-            return Self::Indivisible;
-        };
-        let mut packed = FxHashMap::default();
-        for group in groups {
-            if let Some((&first, rest)) = group.field_indices.split_first() {
-                packed.extend(rest.iter().map(|&field| (field, first)));
-            }
-        }
-        Self::Fields(packed)
+        Self::Fields
     }
 }
 
@@ -108,9 +97,9 @@ impl AggregateProjection {
                     parents[right] = left;
                 }
             };
-            if let ProjectionLayout::Fields(packed) = &layout {
+            if matches!(layout, ProjectionLayout::Fields) {
                 for field in masks.resolve_struct_indices(dtype) {
-                    connect(packed.get(&field).copied().unwrap_or(field));
+                    connect(field);
                 }
             } else {
                 connect(0);
@@ -203,13 +192,11 @@ mod tests {
                 })
                 .unwrap()
             });
-            for (shared, packed) in [(true, false), (false, false), (false, true)] {
+            for shared in [true, false] {
                 let layout = if shared {
                     ProjectionLayout::Shared
-                } else if packed {
-                    ProjectionLayout::Fields([(1, 0)].into_iter().collect())
                 } else {
-                    ProjectionLayout::Fields(FxHashMap::default())
+                    ProjectionLayout::Fields
                 };
                 let plan =
                     AggregateProjection::plan(&requests, &remaining, &dtype, &active, layout);
@@ -223,7 +210,7 @@ mod tests {
                             .filter(|&row| {
                                 if shared {
                                     active.contains(row)
-                                } else if slot == 1 || (!packed && remaining[3].is_empty()) {
+                                } else if slot == 1 || remaining[3].is_empty() {
                                     remaining[slot].contains(row)
                                 } else {
                                     [0, 2, 3].iter().any(|&s| remaining[s].contains(row))
@@ -274,7 +261,7 @@ mod tests {
             &remaining,
             &dtype,
             &active,
-            ProjectionLayout::Fields(FxHashMap::default()),
+            ProjectionLayout::Fields,
         );
         assert_eq!(plan.len(), 2);
         assert_eq!(plan[0].slots, [0, 2]);

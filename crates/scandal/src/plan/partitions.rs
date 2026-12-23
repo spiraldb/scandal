@@ -46,8 +46,7 @@ impl Plan {
     fn may_require_staging(&self) -> bool {
         match self {
             Self::Leaf(_) | Self::Empty { .. } => false,
-            Self::Selected { data, .. }
-            | Self::Deleted { data, .. }
+            Self::Visibility { data, .. }
             | Self::Zoned { data, .. }
             | Self::Indexed { data, .. } => data.may_require_staging(),
             Self::Concat(seq) => seq.may_require_staging(),
@@ -62,8 +61,7 @@ impl Plan {
     pub(crate) fn expansion_scope(&self) -> Option<ExpansionScope> {
         match self {
             Self::Lazy(node) => Some(node.expansion_scope()),
-            Self::Selected { data, .. }
-            | Self::Deleted { data, .. }
+            Self::Visibility { data, .. }
             | Self::Zoned { data, .. }
             | Self::Indexed { data, .. } => data.expansion_scope(),
             _ => None,
@@ -80,8 +78,7 @@ impl Plan {
     fn may_need_expansion_permit(&self) -> bool {
         match self {
             Self::Concat(seq) => seq.may_need_expansion_permit(),
-            Self::Selected { data, .. }
-            | Self::Deleted { data, .. }
+            Self::Visibility { data, .. }
             | Self::Zoned { data, .. }
             | Self::Indexed { data, .. } => data.may_need_expansion_permit(),
             Self::Lazy(node) => node.expansion_scope().needs_expansion_permit(),

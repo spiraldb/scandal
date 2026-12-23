@@ -62,10 +62,10 @@ fn disjoint_replay_matches_flat_sort_with_uneven_and_empty_runs() {
 fn equal_heads_and_deletes_share_the_passthrough_tournament() {
     let order = SortOrder::ascending_sql();
     let mut runs = [run([1, 3, 5]), run([3, 4, 6])];
-    runs[0].plan = Arc::new(Plan::Deleted {
-        data: Arc::clone(&runs[0].plan),
-        deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_range(2..3))),
-    });
+    runs[0].plan = Arc::new(Plan::deleted(
+        Arc::clone(&runs[0].plan),
+        Arc::new(ResolvedDeleteSource::new(RowSet::from_range(2..3))),
+    ));
     let mut planner = ZoneClusterPlanner::new(&runs, order);
     for (winner, overlap) in [(0, [Some(1..2), Some(0..1)]), (1, [Some(2..3), None])] {
         let actual = planner.try_pop_passthrough(&mut runs);
@@ -129,10 +129,10 @@ fn nulls_last_does_not_seed_a_cluster_before_non_null_keys() {
 #[test]
 fn deletes_affect_only_their_own_physical_positions() {
     let leaf = ConstantLeaf::new(Scalar::from(11_i64), 10).into_plan();
-    let masked = Arc::new(Plan::Deleted {
-        data: Arc::clone(&leaf),
-        deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_range(2..3))),
-    });
+    let masked = Arc::new(Plan::deleted(
+        Arc::clone(&leaf),
+        Arc::new(ResolvedDeleteSource::new(RowSet::from_range(2..3))),
+    ));
     let run = Plan::from_partitions(leaf.dtype().clone(), vec![Arc::clone(&leaf), masked]);
     assert!(run.proves_visible_range(0..10));
     assert!(run.proves_visible_range(10..12));

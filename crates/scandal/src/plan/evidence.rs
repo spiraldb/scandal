@@ -168,7 +168,7 @@ impl IndexEvidence {
 /// Stateful, pre-prepared secondary-index probe bound to a single [`crate::compile::CompiledConjunct`].
 ///
 /// Created once per `(SecondaryIndex, CompiledConjunct)` via [`SecondaryIndex::prepare_index`],
-/// allowing bloom filters, roaring bitmaps, or inverted indexes to hash `EqSet` / `IN`-list keys
+/// allowing bloom filters, roaring bitmaps, or inverted indexes to hash membership keys
 /// once instead of re-parsing the expression and re-hashing on every row group or morsel.
 pub trait PreparedIndex: Send + Sync + fmt::Debug + 'static {
     /// Evaluates the prepared index over `row_range`.
@@ -295,64 +295,12 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
         None
     }
 
-    /// Binds an abstract `StatFn(input, agg)` request to an `N_zones`-length `ArrayRef`
-    /// (`Ok(None)` when this statistic is unavailable, which safely binds to typed `NULL`).
-    fn bind_zone_stat<'a>(
-        &'a self,
-        input: &'a BoundExpression,
-        agg: &'a AggregateFnRef,
-        stat_dtype: &'a DType,
-        io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
-        if let Some(source) = self.resident_snapshot() {
-            let request = ZoneStatRequest {
-                input,
-                agg,
-                stat_dtype,
-            };
-            let batch = ZoneFacts::bind_batch(source, &[request], io);
-            return Box::pin(async move { Ok(batch.await?.pop().flatten()) });
-        }
-        Box::pin(async move {
-            let Some(facts) = self.resident_zone_facts(Some(input))? else {
-                return Ok(None);
-            };
-            let bounds = self.zone_bounds();
-            if !io.inline_compute() {
-                let input = input.clone();
-                let agg = agg.clone();
-                let stat_dtype = stat_dtype.clone();
-                return io
-                    .compute(move |_| {
-                        if !facts.matches_bounds(&bounds) {
-                            return Ok(None);
-                        }
-                        facts.bind(ZoneStatRequest {
-                            input: &input,
-                            agg: &agg,
-                            stat_dtype: &stat_dtype,
-                        })
-                    })
-                    .await;
-            }
-            if !facts.matches_bounds(&bounds) {
-                return Ok(None);
-            }
-            facts.bind(ZoneStatRequest {
-                input,
-                agg,
-                stat_dtype,
-            })
-        })
-    }
-
-    /// Batched variant of [`Self::bind_zone_stat`] that resolves all stat requests for a proof
-    /// wave in one call. Return one entry per request, in order, using
-    /// `None` where a column is unavailable. A length mismatch invalidates
-    /// the batch because the remaining columns cannot be identified.
+    /// Batched zone-stat binding resolving all stat requests for a proof wave in one call.
+    /// Return one entry per request, in order, using `None` where a column is unavailable.
+    /// A length mismatch invalidates the batch because the remaining columns cannot be identified.
     ///
     /// An owned resident snapshot binds the entire batch in one job. Otherwise
-    /// the default delegates sequentially to [`Self::bind_zone_stat`].
+    /// the default binds each request from [`Self::resident_zone_facts`].
     fn bind_zone_stats<'a>(
         &'a self,
         requests: &'a [ZoneStatRequest<'a>],
@@ -362,19 +310,44 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
             return ZoneFacts::bind_batch(source, requests, io);
         }
         Box::pin(async move {
+            let mut bounds = None;
             let mut out = Vec::with_capacity(requests.len());
             for req in requests {
-                out.push(
-                    self.bind_zone_stat(req.input, req.agg, req.stat_dtype, io)
+                let Some(facts) = self.resident_zone_facts(Some(req.input))? else {
+                    out.push(None);
+                    continue;
+                };
+                let bounds = bounds.get_or_insert_with(|| self.zone_bounds());
+                if !io.inline_compute() {
+                    let input = req.input.clone();
+                    let agg = req.agg.clone();
+                    let stat_dtype = req.stat_dtype.clone();
+                    let bounds = bounds.clone();
+                    out.push(
+                        io.compute(move |_| {
+                            if !facts.matches_bounds(&bounds) {
+                                return Ok(None);
+                            }
+                            facts.bind(ZoneStatRequest {
+                                input: &input,
+                                agg: &agg,
+                                stat_dtype: &stat_dtype,
+                            })
+                        })
                         .await?,
-                );
+                    );
+                } else if !facts.matches_bounds(bounds) {
+                    out.push(None);
+                } else {
+                    out.push(facts.bind(*req)?);
+                }
             }
             Ok(out)
         })
     }
 
-    /// Synchronous cache probe for a static zone proof (`falsify_proof` / `satisfy_proof`)
-    /// matching [`Self::eval_proof_cached`]. Returns `Some(mask)` in O(1) when already cached.
+    /// Synchronous cache probe for a static zone proof (`falsify_proof` / `satisfy_proof`).
+    /// Returns `Some(mask)` in O(1) when already cached.
     fn try_cached_proof(
         &self,
         _proof: &BoundExpression,
@@ -383,56 +356,12 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
         None
     }
 
-    /// Optional source-level cached proof evaluation (e.g. evaluating a static `ZonedLayout`
-    /// proof once across the entire file and slicing per morsel). Returning `Ok(None)` falls back
-    /// to standard per-morsel `EvidenceEvaluator::eval_proof_uncached`.
-    fn eval_proof_cached<'a>(
-        &'a self,
-        _proof: &'a BoundExpression,
-        _bounds: &'a ZoneBounds,
-        _io: &'a mut IoContext<'_>,
-        _ctx: &'a mut vortex_array::ExecutionCtx,
-    ) -> Option<BoxFuture<'a, VortexResult<Option<vortex_mask::Mask>>>> {
-        None
-    }
-
-    /// Return one partial state per requested zone, in the order of
-    /// [`ZoneSelection::ordinals`]. Use `None` for an unavailable state.
-    /// Unrequested zones have no entry. The answer must contain exactly
-    /// [`ZoneSelection::selected_count`] entries.
-    fn eval_aggregate<'a>(
-        &'a self,
-        req: &'a AggRequest,
-        live_zones: &'a ZoneSelection,
-        io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
-        if let Some(source) = self.resident_snapshot() {
-            let job = ZoneFacts::aggregate_job(source, std::slice::from_ref(req), live_zones);
-            let batch = io.compute(job);
-            return Box::pin(async move { Ok(batch.await?.pop().unwrap_or_default()) });
-        }
-        Box::pin(async move {
-            let facts = self.resident_zone_facts(req.input())?;
-            let bounds = facts.as_ref().map(|_| self.zone_bounds());
-            let req = req.clone();
-            let live = live_zones.clone();
-            io.compute(move |_| {
-                Ok(match (facts, bounds) {
-                    (Some(facts), Some(bounds)) if facts.matches_bounds(&bounds) => {
-                        facts.partials(&req, &live)
-                    }
-                    _ => vec![None; live.selected_count()],
-                })
-            })
-            .await
-        })
-    }
-
-    /// Batched variant of [`Self::eval_aggregate`] that evaluates multiple aggregate requests over
-    /// `live_zones` in one call. Return one compact column per request, in request order.
+    /// Evaluates multiple aggregate requests over `live_zones` in one call.
+    /// Return one compact column per request, in request order, with exactly
+    /// [`ZoneSelection::selected_count`] entries per column (`None` for unavailable states).
     ///
     /// An owned resident snapshot evaluates the entire batch in one job. Otherwise
-    /// the default delegates sequentially to [`Self::eval_aggregate`].
+    /// the default evaluates each request from [`Self::resident_zone_facts`].
     fn eval_aggregates<'a>(
         &'a self,
         reqs: &'a [AggRequest],
@@ -445,7 +374,21 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
         Box::pin(async move {
             let mut out = Vec::with_capacity(reqs.len());
             for req in reqs {
-                out.push(self.eval_aggregate(req, live_zones, io).await?);
+                let facts = self.resident_zone_facts(req.input())?;
+                let bounds = facts.as_ref().map(|_| self.zone_bounds());
+                let req = req.clone();
+                let live = live_zones.clone();
+                out.push(
+                    io.compute(move |_| {
+                        Ok(match (facts, bounds) {
+                            (Some(facts), Some(bounds)) if facts.matches_bounds(&bounds) => {
+                                facts.partials(&req, &live)
+                            }
+                            _ => vec![None; live.selected_count()],
+                        })
+                    })
+                    .await?,
+                );
             }
             Ok(out)
         })
@@ -461,6 +404,46 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
     /// Cost to acquire statistics for this source. Resident stats require no I/O.
     fn zone_stat_cost(&self) -> Option<EvidenceCost> {
         Some(EvidenceCost::InMemory)
+    }
+}
+
+impl dyn ZoneSource {
+    /// Convenience wrapper over [`ZoneSource::bind_zone_stats`] for a single stat request.
+    pub fn bind_zone_stat<'a>(
+        &'a self,
+        input: &'a BoundExpression,
+        agg: &'a AggregateFnRef,
+        stat_dtype: &'a DType,
+        io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
+        Box::pin(async move {
+            let request = ZoneStatRequest {
+                input,
+                agg,
+                stat_dtype,
+            };
+            Ok(self
+                .bind_zone_stats(std::slice::from_ref(&request), io)
+                .await?
+                .pop()
+                .flatten())
+        })
+    }
+
+    /// Convenience wrapper over [`ZoneSource::eval_aggregates`] for a single aggregate request.
+    pub fn eval_aggregate<'a>(
+        &'a self,
+        req: &'a AggRequest,
+        live_zones: &'a ZoneSelection,
+        io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
+        Box::pin(async move {
+            Ok(self
+                .eval_aggregates(std::slice::from_ref(req), live_zones, io)
+                .await?
+                .pop()
+                .unwrap_or_default())
+        })
     }
 }
 
@@ -500,8 +483,8 @@ pub trait SecondaryIndex: Send + Sync + fmt::Debug + 'static {
         Box::pin(async { Ok(IndexEvidence::Unknown) })
     }
 
-    /// Prepares a reusable [`PreparedIndex`] for `conjunct` (including its pre-normalized
-    /// [`crate::compile::EqSet`]), returning `Some((cost, prepared))` when an index applies.
+    /// Prepares a reusable [`PreparedIndex`] for `conjunct`, returning
+    /// `Some((cost, prepared))` when an index applies.
     /// The cursor caches one result per source and conjunct. Concurrent misses
     /// may prepare independently, so callbacks must tolerate redundant calls.
     ///

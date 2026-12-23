@@ -91,10 +91,7 @@ impl SplitterBuilder {
         // Move file-relative deletes exactly once, before any child can
         // reinterpret their positions in a narrower coordinate system.
         let root_plan = match request.deletes.take() {
-            Some(deletes) => Arc::new(Plan::Deleted {
-                data: self.plan,
-                deletes,
-            }),
+            Some(deletes) => Arc::new(Plan::deleted(self.plan, deletes)),
             None => self.plan,
         };
         let mut request = request.for_execution(&self.session);

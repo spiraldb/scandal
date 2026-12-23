@@ -117,12 +117,29 @@ async fn selected_rows_match_nullable_input_across_versions() -> VortexResult<()
             return Err(vortex_err!("Expected Lance column"));
         };
         // Physical row 4095 is null. Matches must retain window-local positions.
+        assert!(leaf.supports_decoded_filter(), "{version:?}");
         let local = RowSet::from_indices(vec![0, 1, 3, 4094, 4095, 32766])?;
         let predicate = gt(root(), lit(3i64)).bind(leaf.dtype())?;
-        let future = leaf
-            .eval_filter(&local, &predicate, &mut io)
-            .ok_or_else(|| vortex_err!("Missing Lance filter"))?;
-        let matches = drive(&scheduler, &driver, future).await?;
+        let decoded = drive(
+            &scheduler,
+            &driver,
+            leaf.execute(&local, &[FieldMask::All], &mut io),
+        )
+        .await?;
+        let mut ctx = ExecutionCtx::new(VortexSession::empty());
+        let mask = scandal::plan::ArrayExprExt::apply_bound(decoded, &predicate)?
+            .execute::<vortex_array::arrays::BoolArray>(&mut ctx)?;
+        let mask =
+            vortex_array::arrays::bool::BoolArrayExt::to_mask_fill_null_false(&mask, &mut ctx)?;
+        let matches = RowSet::from_indices(
+            local
+                .to_runs_vec()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter_map(|(i, row)| mask.value(i).then_some(row))
+                .collect(),
+        )?;
         assert_eq!(
             matches.to_runs_vec(),
             vec![3..4, 4095..4096, 32766..32767],
@@ -249,9 +266,10 @@ async fn exact_summary_answers_row_count_and_empty_reads_skip_scheduler() -> Vor
     let req = AggRequest::row_count();
     let expected = req.try_satisfy_from_zone_stats(None, ROWS as u64, None);
     assert!(expected.is_some());
-    assert_eq!(file.exact_summary(&req), expected);
-    assert_eq!(file.exact_summary_with_budget(&req, 0), None);
-    assert_eq!(file.exact_summary_with_budget(&req, 1), expected);
+    let lazy: &dyn LazyNode = file.as_ref();
+    assert_eq!(lazy.exact_summary(&req), expected);
+    assert_eq!(lazy.exact_summary_with_budget(&req, 0), None);
+    assert_eq!(lazy.exact_summary_with_budget(&req, 1), expected);
     assert_eq!(driver.total_bytes(), bytes_after_open);
 
     let reads = Reads::new(scheduler.scope(), io.bind_object(&object)?, len);

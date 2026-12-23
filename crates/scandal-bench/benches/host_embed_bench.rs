@@ -183,8 +183,8 @@ impl NvmePreadDriver {
 }
 
 impl HostIoDriver for NvmePreadDriver {
-    fn is_synchronous(&self) -> bool {
-        true
+    fn mode(&self) -> scandal::host::IoDriverMode {
+        scandal::host::IoDriverMode::Sync
     }
 
     fn execute_read_sync(
@@ -1320,10 +1320,7 @@ fn collect_leaf_requests(
                 collect_inner_leaf(&child, &rows, out);
             }
         }
-        Plan::Zoned { data, .. }
-        | Plan::Indexed { data, .. }
-        | Plan::Selected { data, .. }
-        | Plan::Deleted { data, .. } => {
+        Plan::Zoned { data, .. } | Plan::Indexed { data, .. } | Plan::Visibility { data, .. } => {
             collect_leaf_requests(data, cols, out)?;
         }
         Plan::Concat(scandal::plan::PartitionSequence::Stored(children)) => {

@@ -113,13 +113,13 @@ fn resident_proofs_precede_delete_admission_and_survive_handoff() -> VortexResul
             decoded: OnceLock::new(),
         });
         let fields = Arc::new(Columns(dtype.clone(), field.then(|| facts.clone())));
-        let mut plan = Arc::new(Plan::Deleted {
-            data: Arc::new(Plan::Struct {
+        let mut plan = Arc::new(Plan::deleted(
+            Arc::new(Plan::Struct {
                 row_count: 4,
                 fields: fields.clone(),
             }),
-            deletes: fields,
-        });
+            fields,
+        ));
         if !field {
             plan = Arc::new(Plan::zoned(plan, facts));
         }

@@ -17,8 +17,8 @@ use scandal::format::SubtreeDemand;
 use scandal::io::{ObjectId, ObjectIdentity};
 pub use scandal::plan::WindowSelection;
 use scandal::plan::{
-    AggRequest, FieldMaskExt, FieldOrdinal, IoContext, LazyNode, MetadataRequest, Plan,
-    ReadPreview, RowSet, SelectionPolarity, ValueBound, ZoneSelection, ZoneSource,
+    FieldMaskExt, FieldOrdinal, IoContext, LazyNode, MetadataRequest, Plan, ReadPreview, RowSet,
+    SelectionPolarity, ZoneSelection, ZoneSource,
 };
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
@@ -111,9 +111,7 @@ impl VortexLowerCx {
             .with_window_and_state(window, shared_state);
         let data = cx.lower(layout)?;
         Ok(match selection {
-            WindowSelection::Restricted(restriction) => {
-                Arc::new(Plan::Selected { data, restriction })
-            }
+            WindowSelection::Restricted(restriction) => Arc::new(Plan::selected(data, restriction)),
             WindowSelection::All | WindowSelection::Empty => data,
         })
     }
@@ -178,7 +176,7 @@ impl fmt::Debug for VortexLazyTableFile {
 impl VortexLazyTableFile {
     /// Combines lazy table files into one [`Plan::Concat`] for cross-file work-stealing inside a
     /// single [`scandal::operator::scan::Scan`]. The layout retains physical file order. Supply ranking
-    /// per execution through [`scandal::operator::scan::ScanBuilder::with_subtree_ranking`].
+    /// per execution through [`scandal::format::ZoneRankingHint`].
     #[must_use]
     pub fn build_table_plan(files: Vec<Arc<VortexLazyTableFile>>, dtype: DType) -> Arc<Plan> {
         let children: Vec<Arc<Plan>> = files
@@ -465,47 +463,34 @@ impl LazyNode for VortexLazyTableFile {
         &self.dtype
     }
 
-    fn exact_summary_with_budget(&self, req: &AggRequest, max_summaries: usize) -> Option<Scalar> {
-        if max_summaries == 0 {
+    fn metadata_query(
+        &self,
+        req: &MetadataRequest,
+        max_summaries: Option<usize>,
+    ) -> Option<Scalar> {
+        if max_summaries == Some(0) {
             return None;
         }
-        self.exact_summary(req)
-    }
-
-    fn value_bound(&self, req: &ValueBound) -> Option<Scalar> {
-        if self.row_range.is_some() || self.selection.is_some() {
-            return None;
-        }
-        let source = self.cached_source()?;
-        let facts = source.resident_zone_facts(Some(&req.input)).ok()??;
-        facts.value_bounds(req, &ZoneSelection::all(1)).pop()?
-    }
-
-    fn value_bound_with_budget(&self, req: &ValueBound, max_summaries: usize) -> Option<Scalar> {
-        if max_summaries == 0 {
-            return None;
-        }
-        self.value_bound(req)
-    }
-
-    fn ranking_hint(&self, req: &MetadataRequest, max_summaries: usize) -> Option<Scalar> {
-        if max_summaries == 0 {
-            return None;
-        }
-        // Only a scheduling estimate can ignore row visibility.
         match req {
-            MetadataRequest::Bound(_) => {
-                self.cached_source()?.zone_ranking_hints(req, &[0])?.pop()?
+            MetadataRequest::Exact(agg) => {
+                if self.row_range.is_some() || self.selection.is_some() {
+                    return None;
+                }
+                self.cached_source()?.eval_aggregate_sync(agg)
             }
-            MetadataRequest::Exact(req) => self.exact_summary_with_budget(req, max_summaries),
+            MetadataRequest::Bound(bound) => {
+                let source = self.cached_source()?;
+                if self.row_range.is_some() || self.selection.is_some() {
+                    if max_summaries.is_some() {
+                        // Only a budgeted scheduling estimate can ignore row visibility.
+                        return source.zone_ranking_hints(req, &[0])?.pop()?;
+                    }
+                    return None;
+                }
+                let facts = source.resident_zone_facts(Some(&bound.input)).ok()??;
+                facts.value_bounds(bound, &ZoneSelection::all(1)).pop()?
+            }
         }
-    }
-
-    fn exact_summary(&self, req: &AggRequest) -> Option<Scalar> {
-        if self.row_range.is_some() || self.selection.is_some() {
-            return None;
-        }
-        self.cached_source()?.eval_aggregate_sync(req)
     }
 
     fn cache_identity(&self) -> Option<PlanCacheIdentity> {

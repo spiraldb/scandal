@@ -1140,8 +1140,12 @@ mod tests {
     }
 
     impl HostIoDriver for GatedDriver {
-        fn is_synchronous(&self) -> bool {
-            self.fallback
+        fn mode(&self) -> scandal::host::IoDriverMode {
+            if self.fallback {
+                scandal::host::IoDriverMode::Sync
+            } else {
+                scandal::host::IoDriverMode::Async
+            }
         }
 
         fn execute_read<'a>(
@@ -1173,8 +1177,8 @@ mod tests {
     }
 
     impl HostIoDriver for FaultingSync {
-        fn is_synchronous(&self) -> bool {
-            true
+        fn mode(&self) -> scandal::host::IoDriverMode {
+            scandal::host::IoDriverMode::Sync
         }
 
         fn execute_read_sync(

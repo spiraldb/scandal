@@ -4,12 +4,13 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use crate::{ScandalDataSource, VortexFileEntry};
 use futures::TryStreamExt;
+use scandal::format::ZoneRankingHint;
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
     PhysicalReadResult,
 };
 use scandal::kernel::RowSet;
-use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress, SubtreeRanking};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, ColumnSelection, FieldOrdinal, LazyNode, MetadataRequest,
     NumericalAggregateOpts, Plan, RowRestriction, ValueBound,
@@ -443,10 +444,7 @@ fn reusing_table_in_opposite_orders_prunes_files_beyond_the_first_wave() -> Vort
         lazy_files.reverse();
         let key = col("event_time").bind(&root_dt)?;
         let plan = VortexLazyTableFile::build_table_plan(lazy_files, root_dt.clone());
-        for (best, priority) in [
-            (0, SubtreeRanking::ascending(key.clone())),
-            (num_files - 1, SubtreeRanking::descending(key.clone())),
-        ] {
+        for (best, descending) in [(0, false), (num_files - 1, true)] {
             // A cutoff belongs to one execution. No state on a physical
             // file is reset when another scan chooses the opposite order.
             let (op, initial, limit) = if best == 0 {
@@ -464,11 +462,16 @@ fn reusing_table_in_opposite_orders_prunes_files_beyond_the_first_wave() -> Vort
                 col("event_time"),
             )
             .bind(&root_dt)?;
-            let request = scandal::operator::scan::ScanRequest::project_columns(
+            let mut request = scandal::operator::scan::ScanRequest::project_columns(
                 &root_dt,
                 Some(predicate),
                 ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
             )?;
+            request.hints.zone_order = Some(ZoneRankingHint {
+                column: FieldOrdinal(0),
+                descending,
+                nulls_first: false,
+            });
             let scan = Scan::builder_with_scheduler(
                 Arc::clone(&plan),
                 request,
@@ -476,7 +479,6 @@ fn reusing_table_in_opposite_orders_prunes_files_beyond_the_first_wave() -> Vort
                 ScanOrder::Unordered,
             )?
             .with_session(session.clone())
-            .with_subtree_ranking(priority.with_external_feedback())
             .with_expected_workers(4)
             .start();
 

@@ -19,9 +19,9 @@ pub use crate::plan::evidence::{
     RootIndex, SecondaryIndex, ZoneSource, ZoneStatRequest,
 };
 pub use crate::plan::fields::{
-    BoundFieldExt, BoundProjection, ColumnSelection, FieldMaskExt, FieldOrdinal, ShareId, SlotId,
-    masks_for_indices,
+    BoundFieldExt, ColumnSelection, FieldMaskExt, FieldOrdinal, ShareId, masks_for_indices,
 };
+pub(crate) use crate::plan::fields::{BoundProjection, SlotId};
 pub use crate::plan::float_extremum::{TotalOrderFloatExtremum, TotalOrderFloatOpts};
 use crate::plan::{MetadataRequest, Plan, ValueBound};
 use futures::future::BoxFuture;
@@ -34,7 +34,6 @@ pub use vortex_array::aggregate_fn::{
     AggregateFnRef, AggregateFnSatisfaction, AggregateFnVTable, AggregateFnVTableExt,
     DynAccumulator, EmptyOptions as AggregateEmptyOptions, NumericalAggregateOpts,
 };
-use vortex_array::arrays::{BoolArray, bool::BoolArrayExt};
 use vortex_array::dtype::DType;
 pub use vortex_array::dtype::{Field, FieldMask, FieldName, FieldPath, FieldPathSet};
 pub use vortex_array::expr::BoundExpression;
@@ -172,10 +171,10 @@ pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
     /// even when a hint names the same target and placement as a fetch.
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>);
 
-    /// Append all fetches for a predicate or speculative scan read. Both
-    /// [`Self::eval_filter`] and [`Self::decode`] must work after one round
-    /// of fetches. A leaf can match earlier reads when no part is buffered.
-    /// Fixed inputs and list metadata always use [`Self::reads`].
+    /// Append all fetches for a predicate or speculative scan read.
+    /// [`Self::decode`] must work after one round of fetches. A leaf can match
+    /// earlier reads when no part is buffered. Fixed inputs and list metadata
+    /// always use [`Self::reads`].
     fn scan_reads(&self, rows: &RowSet, _buffers: &ReadBuffers, out: &mut Vec<IoRequest>) {
         self.reads(rows, out);
     }
@@ -209,20 +208,6 @@ pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
     ) -> Option<VortexResult<RowSet>> {
         None
     }
-    /// Optional fused filter-during-decode returning surviving row ordinals within `rows`.
-    ///
-    /// Returns `None` when the leaf cannot evaluate `_predicate` directly (for example,
-    /// unsupported expression or encoding), in which case the caller falls back to
-    /// [`LeafNode::decode`] + expression evaluation.
-    fn eval_filter(
-        &self,
-        _rows: &RowSet,
-        _predicate: &BoundExpression,
-        _bufs: &ReadBuffers,
-        _cx: &mut DecodeContext<'_>,
-    ) -> Option<VortexResult<RowSet>> {
-        None
-    }
     /// Optional physical storage identity for KV caching (`None` disables KV cache on this leaf).
     fn cache_identity(&self) -> Option<crate::cache::PlanCacheIdentity> {
         None
@@ -239,16 +224,6 @@ impl dyn LeafNode {
         out.extract_if(start.., |req| !req.intent.delivers_completion())
             .for_each(drop);
     }
-}
-
-/// Pre-expansion pruning decision returned by [`LazyNode::prune`].
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum PruneDecision {
-    /// Fragment may contain matching rows and must be expanded.
-    #[default]
-    MayMatch,
-    /// Fragment is provably falsified by the request and can be skipped without calling `expand`.
-    CannotMatch,
 }
 
 /// Request-independent metadata discovery. Loading must preserve the node's
@@ -293,7 +268,7 @@ pub struct ColumnOrdering {
 /// one, which plans itself when the scan reaches it.
 ///
 /// A node answers plan-time questions from metadata already in memory (row count, type,
-/// whole-node aggregates through [`Self::exact_summary`]). [`Self::expand`] plans the node for
+/// whole-node aggregates through [`Self::metadata_query`]). [`Self::expand`] plans the node for
 /// one request's [`ExpansionRequest`], reading what metadata it needs.
 pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     /// Stable capacity boundary for the ordinary expansion path.
@@ -304,13 +279,6 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     /// Optional discovery before request-specific expansion. Loading may suspend.
     /// Callers can skip this shortcut, so [`Self::expand`] must also work directly.
     fn metadata_source(&self) -> Option<&dyn MetadataSource> {
-        None
-    }
-
-    /// Already available children in this exact physical domain, including
-    /// schema and visibility. Publishing them releases only provisional capacity.
-    /// Wrappers must adapt the plan or decline this shortcut.
-    fn resident_plan(&self) -> Option<&Arc<Plan>> {
         None
     }
 
@@ -368,53 +336,15 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     fn physical_ordering(&self) -> Option<Vec<ColumnOrdering>> {
         None
     }
-    /// Answers an aggregate over the node's live rows (`min`, `max`, `null_count`, `count`, ...)
-    /// as a partial state from metadata, or `None` when metadata cannot answer it exactly.
-    fn exact_summary(&self, _req: &AggRequest) -> Option<Scalar> {
-        None
-    }
-    /// Same exact answer as [`Self::exact_summary`], subject to a planning budget.
-    /// Decline if this would inspect more than `max_summaries` summaries.
-    /// Never open a child. The default leaves order-sensitive expressions
-    /// in source order unless the physical type alone proves reordering safe.
-    fn exact_summary_with_budget(
+    /// Answers a resident metadata query (exact aggregate summary or conservative value bound),
+    /// optionally bounded to inspect at most `_max_summaries` resident summaries without opening
+    /// children.
+    fn metadata_query(
         &self,
-        _request: &AggRequest,
-        _max_summaries: usize,
+        _req: &MetadataRequest,
+        _max_summaries: Option<usize>,
     ) -> Option<Scalar> {
         None
-    }
-    /// Conservative inclusive bound over the live rows. Physical statistics
-    /// over a superset remain valid after a selection or deletes.
-    fn value_bound(&self, _request: &ValueBound) -> Option<Scalar> {
-        None
-    }
-
-    /// As above, inspecting at most this many resident summaries and opening no children.
-    fn value_bound_with_budget(
-        &self,
-        _request: &ValueBound,
-        _max_summaries: usize,
-    ) -> Option<Scalar> {
-        None
-    }
-
-    /// Advisory physical statistic for ranking one subtree. Unlike
-    /// [`Self::exact_summary`], this may describe a superset of the live rows.
-    /// Use only resident metadata and decline if computing a hint would
-    /// inspect more than `max_summaries` summaries. Never open a child.
-    fn ranking_hint(&self, request: &MetadataRequest, max_summaries: usize) -> Option<Scalar> {
-        match request {
-            MetadataRequest::Exact(req) => self.exact_summary_with_budget(req, max_summaries),
-            MetadataRequest::Bound(req) => self.value_bound_with_budget(req, max_summaries),
-        }
-    }
-
-    /// Lightweight synchronous pre-expansion prune hook checked before calling [`Self::expand`].
-    /// Returning [`PruneDecision::CannotMatch`] skips the entire fragment without performing I/O or
-    /// constructing field tables/schema maps.
-    fn prune(&self, _demand: &crate::format::SubtreeDemand) -> PruneDecision {
-        PruneDecision::MayMatch
     }
 
     /// Whether the node keeps a membership index (such as a bloom filter) on top-level column
@@ -461,6 +391,46 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     /// Optional physical storage identity for KV caching (`None` disables KV cache on this lazy node).
     fn cache_identity(&self) -> Option<crate::cache::PlanCacheIdentity> {
         None
+    }
+}
+
+impl dyn LazyNode {
+    /// Answers an aggregate over the node's live rows from resident metadata.
+    #[must_use]
+    pub fn exact_summary(&self, req: &AggRequest) -> Option<Scalar> {
+        self.metadata_query(&MetadataRequest::Exact(req.clone()), None)
+    }
+
+    /// Answers an aggregate over the node's live rows subject to a `max_summaries` budget.
+    #[must_use]
+    pub fn exact_summary_with_budget(
+        &self,
+        req: &AggRequest,
+        max_summaries: usize,
+    ) -> Option<Scalar> {
+        self.metadata_query(&MetadataRequest::Exact(req.clone()), Some(max_summaries))
+    }
+
+    /// Conservative inclusive bound over the live rows from resident metadata.
+    #[must_use]
+    pub fn value_bound(&self, req: &ValueBound) -> Option<Scalar> {
+        self.metadata_query(&MetadataRequest::Bound(req.clone()), None)
+    }
+
+    /// Conservative inclusive bound over the live rows subject to a `max_summaries` budget.
+    #[must_use]
+    pub fn value_bound_with_budget(
+        &self,
+        req: &ValueBound,
+        max_summaries: usize,
+    ) -> Option<Scalar> {
+        self.metadata_query(&MetadataRequest::Bound(req.clone()), Some(max_summaries))
+    }
+
+    /// Advisory physical statistic for ranking one subtree subject to a `max_summaries` budget.
+    #[must_use]
+    pub fn ranking_hint(&self, req: &MetadataRequest, max_summaries: usize) -> Option<Scalar> {
+        self.metadata_query(req, Some(max_summaries))
     }
 }
 
@@ -589,18 +559,6 @@ pub enum ReadPreview {
     Estimate(Vec<IoRequest>),
 }
 
-/// A declarative group of colocated fields in a [`FieldSource`] that share physical storage
-/// and can be fetched and decoded together in a single pass.
-#[derive(Clone, Debug)]
-pub struct FieldGroup {
-    /// Top-level field indices within the parent [`FieldSource`] covered by this group.
-    pub field_indices: Vec<usize>,
-    /// One packed leaf over the parent rows producing a non-nullable `StructArray`.
-    /// Its fields must match `field_indices` in order, name and dtype. The parent table
-    /// supplies struct validity separately. Groups must be nonempty and disjoint.
-    pub leaf: Arc<dyn LeafNode>,
-}
-
 pub trait FieldSource: Send + Sync + fmt::Debug + 'static {
     /// Original physical position of the first row, before pruning or deletes.
     fn file_row_offset(&self) -> Option<u64> {
@@ -651,15 +609,6 @@ pub trait FieldSource: Send + Sync + fmt::Debug + 'static {
     ) -> Option<ReadPreview> {
         None
     }
-    /// Optional declarative colocated field groups for the requested `masks`.
-    ///
-    /// Formats with packed or colocated scalar fields can return one [`FieldGroup`] per physical
-    /// group covering a subset of the requested fields so the scan engine fetches and decodes
-    /// each group once instead of once per column. Fields not covered by any returned
-    /// [`FieldGroup`] are resolved normally via [`FieldSource::field_plans`].
-    fn field_groups(&self, _masks: &[FieldMask]) -> VortexResult<Vec<FieldGroup>> {
-        Ok(Vec::new())
-    }
     /// Optional struct-level validity plan (e.g. Vortex `StructLayout` `slot(0)`).
     fn validity(&self) -> VortexResult<Option<Arc<Plan>>> {
         Ok(None)
@@ -705,38 +654,6 @@ pub trait AsyncLeafNode: Send + Sync + fmt::Debug + 'static {
     /// capability and intersect matches with their own local selection.
     fn supports_decoded_filter(&self) -> bool {
         false
-    }
-
-    /// Optional early payload filtering hook.
-    ///
-    /// When a filter conjunct references only this `AsyncLeafNode`, returning `Some(future)` allows
-    /// the scan worker to evaluate `predicate` (bound to `self.dtype()`) against `rows` during
-    /// Wave-1 filtering and return the surviving [`RowSet`] *before* decoding projected sibling
-    /// columns.
-    ///
-    /// Returning `None` (the default) falls back to residual filtering during the project phase.
-    fn eval_filter<'a>(
-        &'a self,
-        rows: &'a RowSet,
-        predicate: &'a BoundExpression,
-        io: &'a mut IoContext<'_>,
-    ) -> Option<BoxFuture<'a, VortexResult<RowSet>>> {
-        if !self.supports_decoded_filter() {
-            return None;
-        }
-        Some(Box::pin(async move {
-            let values = self.execute(rows, &[FieldMask::All], io).await?;
-            let predicate = predicate.clone();
-            let rows = rows.clone();
-            io.compute(move |ctx| {
-                let mask = values
-                    .apply_bound(&predicate)?
-                    .execute::<BoolArray>(ctx)?
-                    .to_mask_fill_null_false(ctx)?;
-                rows.try_intersect_by_rank(&mask)
-            })
-            .await
-        }))
     }
 }
 

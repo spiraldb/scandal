@@ -77,12 +77,12 @@ pub(crate) fn tagged_run(rows: &[(i64, Option<i64>)], deleted: Vec<u64>) -> Arc<
     if deleted.is_empty() {
         return data;
     }
-    Arc::new(Plan::Deleted {
+    Arc::new(Plan::deleted(
         data,
-        deletes: Arc::new(ResolvedDeleteSource::new(
+        Arc::new(ResolvedDeleteSource::new(
             RowSet::from_indices(deleted).unwrap(),
         )),
-    })
+    ))
 }
 
 pub(crate) fn read_tags(

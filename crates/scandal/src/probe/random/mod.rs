@@ -194,13 +194,13 @@ mod tests {
             Some(1),
         ));
         let target = ReadTarget::new(object, ByteRead::range(0, 1));
-        let plan = Arc::new(Plan::Deleted {
-            data: Arc::new(Plan::Leaf(Arc::new(MemLeaf {
+        let plan = Arc::new(Plan::deleted(
+            Arc::new(Plan::Leaf(Arc::new(MemLeaf {
                 dtype: DType::Primitive(PType::I64, Nullability::NonNullable),
                 values: vec![10, 20],
             }))),
-            deletes: Arc::new(RemoteDelete(target)),
-        });
+            Arc::new(RemoteDelete(target)),
+        ));
         let first = Arc::new(Plan::Leaf(Arc::new(MemLeaf {
             dtype: DType::Primitive(PType::I64, Nullability::NonNullable),
             values: vec![5],
@@ -209,12 +209,12 @@ mod tests {
             vec![
                 Arc::clone(&first),
                 plan,
-                Arc::new(Plan::Deleted {
-                    data: first,
-                    deletes: Arc::new(crate::split::ResolvedDeleteSource::new(RowSet::from_range(
+                Arc::new(Plan::deleted(
+                    first,
+                    Arc::new(crate::split::ResolvedDeleteSource::new(RowSet::from_range(
                         0..1,
                     ))),
-                }),
+                )),
             ],
             ColumnSelection::all(),
             None,
@@ -362,13 +362,13 @@ mod tests {
 
         // 1. Pure `initial_mask() -> Some(deleted_rows)`: delete row 1 (`20`) and row 6 (`70`).
         let init_calls = Arc::new(AtomicUsize::new(0));
-        let deleted_plan = Arc::new(Plan::Deleted {
-            data: Arc::clone(&concat),
-            deletes: Arc::new(InitialMaskOnlyDelete {
+        let deleted_plan = Arc::new(Plan::deleted(
+            Arc::clone(&concat),
+            Arc::new(InitialMaskOnlyDelete {
                 deleted: RowSet::from_indices(vec![1, 6]).unwrap(),
                 fetch_calls: Arc::clone(&init_calls),
             }),
-        });
+        ));
 
         let mut probe: RandomProbe = RandomProbe::new(deleted_plan).expect("valid random probe");
         probe
@@ -417,20 +417,20 @@ mod tests {
         });
         let mixed_init_calls = Arc::new(AtomicUsize::new(0));
         let lazy_calls = Arc::new(AtomicUsize::new(0));
-        let inner_del = Arc::new(Plan::Deleted {
-            data: base_struct,
-            deletes: Arc::new(InitialMaskOnlyDelete {
+        let inner_del = Arc::new(Plan::deleted(
+            base_struct,
+            Arc::new(InitialMaskOnlyDelete {
                 deleted: RowSet::from_indices(vec![1]).unwrap(), // deletes key 200 synchronously
                 fetch_calls: Arc::clone(&mixed_init_calls),
             }),
-        });
-        let outer_del = Arc::new(Plan::Deleted {
-            data: inner_del,
-            deletes: Arc::new(LazyDelete {
+        ));
+        let outer_del = Arc::new(Plan::deleted(
+            inner_del,
+            Arc::new(LazyDelete {
                 deleted: RowSet::from_indices(vec![2]).unwrap(), // deletes key 300 lazily
                 fetch_calls: Arc::clone(&lazy_calls),
             }),
-        });
+        ));
 
         let mut key_probe = RandomProbe::builder_default(outer_del)
             .with_key_schema(KeySchema::single(FieldOrdinal(0)))

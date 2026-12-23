@@ -209,8 +209,8 @@ impl Drop for CallbackIoDriver {
 }
 
 impl HostIoDriver for CallbackIoDriver {
-    fn is_synchronous(&self) -> bool {
-        true
+    fn mode(&self) -> scandal::host::IoDriverMode {
+        scandal::host::IoDriverMode::Sync
     }
 
     fn execute_read_sync(

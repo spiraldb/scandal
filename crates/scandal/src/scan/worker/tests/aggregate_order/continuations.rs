@@ -123,8 +123,15 @@ impl LazyNode for SummaryFile {
         crate::RowDomain::Exact(1)
     }
 
-    fn exact_summary(&self, req: &AggRequest) -> Option<Scalar> {
-        req.func()
+    fn metadata_query(
+        &self,
+        req: &crate::plan::MetadataRequest,
+        _: Option<usize>,
+    ) -> Option<Scalar> {
+        let crate::plan::MetadataRequest::Exact(agg) = req else {
+            return None;
+        };
+        agg.func()
             .is::<SummaryTotal>()
             .then(|| Scalar::from(self.1))
     }

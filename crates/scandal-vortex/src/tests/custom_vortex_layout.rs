@@ -79,9 +79,9 @@ use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::{
-    AggRequest, AggregateFnRef, BoundExpression, BoundFieldExt, ColumnSelection, DecodeContext,
-    FieldMaskExt, FieldOrdinal, FieldSource, IoContext, LeafNode, PartitionSequence, Plan,
-    ReadBuffers, RowSet, SeekGranularity, ZoneBounds, ZoneSelection, ZoneSource, bound,
+    AggRequest, BoundFieldExt, ColumnSelection, DecodeContext, FieldMaskExt, FieldOrdinal,
+    FieldSource, IoContext, LeafNode, PartitionSequence, Plan, ReadBuffers, RowSet,
+    SeekGranularity, ZoneBounds, ZoneSelection, ZoneSource, bound,
 };
 use scandal::split::SplitterProgress;
 use scandal_tokio::{ScanArrayStream, SharedIoPump};
@@ -293,21 +293,11 @@ impl ZoneSource for CustomTenantZoneSource {
         }
     }
 
-    fn bind_zone_stat(
-        &self,
-        input: &BoundExpression,
-        agg: &AggregateFnRef,
-        stat_dtype: &DType,
-        _io: &mut IoContext<'_>,
-    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
-        if self.rows == 0
-            || !input
-                .pure_field_path()
-                .is_some_and(|fp| fp.parts().len() <= 1)
-            || input.top_field_ordinal() != Some(FieldOrdinal(0))
-        {
-            return Box::pin(async { Ok(None) });
-        }
+    fn bind_zone_stats<'a>(
+        &'a self,
+        requests: &'a [scandal::plan::ZoneStatRequest<'a>],
+        _io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
         let zs = ZoneStats {
             min: Some(Scalar::from(self.min_key)),
             max: Some(Scalar::from(self.max_key)),
@@ -316,37 +306,67 @@ impl ZoneSource for CustomTenantZoneSource {
             is_exact: true,
         };
         let bounds = self.zone_bounds();
-        let res = ZoneStats::bind_stat_array(&[Some(zs)], &bounds, input.dtype(), agg, stat_dtype);
-        Box::pin(async move { res })
+        let results: VortexResult<Vec<Option<ArrayRef>>> = requests
+            .iter()
+            .map(|req| {
+                if self.rows == 0
+                    || !req
+                        .input
+                        .pure_field_path()
+                        .is_some_and(|fp| fp.parts().len() <= 1)
+                    || req.input.top_field_ordinal() != Some(FieldOrdinal(0))
+                {
+                    return Ok(None);
+                }
+                ZoneStats::bind_stat_array(
+                    &[Some(zs.clone())],
+                    &bounds,
+                    req.input.dtype(),
+                    req.agg,
+                    req.stat_dtype,
+                )
+            })
+            .collect();
+        Box::pin(async move { results })
     }
 
-    fn eval_aggregate(
-        &self,
-        req: &AggRequest,
-        live_zones: &ZoneSelection,
-        _io: &mut IoContext<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
-        self.metrics
-            .zone_agg_queries
-            .fetch_add(1, Ordering::Relaxed);
-        if !live_zones.contains(0) {
-            return Box::pin(async { Ok(Vec::new()) });
-        }
+    fn eval_aggregates<'a>(
+        &'a self,
+        requests: &'a [AggRequest],
+        live_zones: &'a ZoneSelection,
+        _io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
         let rows = self.rows;
         let min_key = self.min_key;
         let max_key = self.max_key;
-        let partial = if req.is_row_count()
-            || (req.func().is::<Count>() && req.top_field_ordinal() == Some(FieldOrdinal(0)))
-        {
-            Some(Scalar::primitive(rows, Nullability::NonNullable))
-        } else if req.func().is::<Min>() && req.top_field_ordinal() == Some(FieldOrdinal(0)) {
-            Some(Scalar::from(Some(min_key)))
-        } else if req.func().is::<Max>() && req.top_field_ordinal() == Some(FieldOrdinal(0)) {
-            Some(Scalar::from(Some(max_key)))
-        } else {
-            None
-        };
-        Box::pin(async move { Ok(vec![partial]) })
+        Box::pin(async move {
+            let mut results = Vec::with_capacity(requests.len());
+            for req in requests {
+                self.metrics
+                    .zone_agg_queries
+                    .fetch_add(1, Ordering::Relaxed);
+                if !live_zones.contains(0) {
+                    results.push(Vec::new());
+                    continue;
+                }
+                let partial = if req.is_row_count()
+                    || (req.func().is::<Count>()
+                        && req.top_field_ordinal() == Some(FieldOrdinal(0)))
+                {
+                    Some(Scalar::primitive(rows, Nullability::NonNullable))
+                } else if req.func().is::<Min>() && req.top_field_ordinal() == Some(FieldOrdinal(0))
+                {
+                    Some(Scalar::from(Some(min_key)))
+                } else if req.func().is::<Max>() && req.top_field_ordinal() == Some(FieldOrdinal(0))
+                {
+                    Some(Scalar::from(Some(max_key)))
+                } else {
+                    None
+                };
+                results.push(vec![partial]);
+            }
+            Ok(results)
+        })
     }
 }
 

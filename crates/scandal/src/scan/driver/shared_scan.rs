@@ -113,13 +113,8 @@ impl SharedScan {
         self.io_scope.cancel_group();
         self.bindings.dictionaries.close();
         self.frontier.cancel();
-        if discard_output {
-            if let Some(segments) = self.output.segments() {
-                segments.cancel();
-            }
-            if let Some(ob) = self.output.order_buffer() {
-                ob.cancel();
-            }
+        if discard_output && let Some(ob) = self.output.order_buffer() {
+            ob.cancel();
         }
         self.steal_pool.notify_all();
     }
@@ -262,15 +257,12 @@ impl SharedScan {
                             .map_or(options.unnest_max_rows, |t| t.min(options.unnest_max_rows))
                             .max(1),
                     )
-                } else if matches!(request.program().emit(), crate::plan::Emit::Project(_))
-                    && output.segments().is_none()
-                {
+                } else if matches!(request.program().emit(), crate::plan::Emit::Project(_)) {
                     options.target_output_batch_rows.map(|rows| rows.max(1))
                 } else {
                     None
                 },
                 split_chunked_output: request.program().is_unnest(),
-                delivery_row_ends: output.segments().map(|s| Arc::clone(s.delivery_row_ends())),
                 session: request.session().clone(),
             }),
             telemetry: Arc::new(SharedScanTelemetry::new()),

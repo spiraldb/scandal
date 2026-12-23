@@ -385,7 +385,13 @@ mod tests {
                 &dtype,
             ))
         };
-        let nulls = ZoneStats::from_directional_bounds(None, None, Some(4), None);
+        let nulls = ZoneStats {
+            min: None,
+            max: None,
+            null_count: Some(4),
+            nan_count: None,
+            is_exact: false,
+        };
         let bounds = ZoneBounds::Fixed {
             rows_per_zone: 4,
             row_count: 24,
@@ -412,12 +418,13 @@ mod tests {
             ZoneBounds::Ragged(Arc::from([0..4, 4..8, 8..12])),
             input,
             vec![
-                Some(ZoneStats::from_directional_bounds(
-                    None,
-                    None,
-                    Some(1),
-                    None
-                ));
+                Some(ZoneStats {
+                    min: None,
+                    max: None,
+                    null_count: Some(1),
+                    nan_count: None,
+                    is_exact: false,
+                });
                 3
             ],
         )?;

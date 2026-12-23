@@ -213,10 +213,9 @@ fn plan_contains_list_or_lazy(plan: &Plan) -> bool {
     match plan {
         Plan::List { .. } | Plan::Lazy(_) => true,
         Plan::Leaf(_) | Plan::AsyncLeaf(_) | Plan::Empty { .. } => false,
-        Plan::Zoned { data, .. }
-        | Plan::Indexed { data, .. }
-        | Plan::Selected { data, .. }
-        | Plan::Deleted { data, .. } => plan_contains_list_or_lazy(data),
+        Plan::Zoned { data, .. } | Plan::Indexed { data, .. } | Plan::Visibility { data, .. } => {
+            plan_contains_list_or_lazy(data)
+        }
         Plan::Dict { codes, values, .. } => {
             plan_contains_list_or_lazy(codes) || plan_contains_list_or_lazy(values)
         }

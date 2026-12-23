@@ -25,8 +25,7 @@ impl DictValuesKey {
             Plan::Leaf(leaf) => Self::Leaf(PinnedArcKey::new(Arc::clone(leaf))),
             Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
-            | Plan::Selected { data, .. }
-            | Plan::Deleted { data, .. } => Self::from_values_plan(data),
+            | Plan::Visibility { data, .. } => Self::from_values_plan(data),
             _ => Self::Plan(PinnedArcKey::new(Arc::clone(values))),
         }
     }

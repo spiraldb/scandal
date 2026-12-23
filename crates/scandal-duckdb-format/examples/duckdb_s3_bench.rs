@@ -165,8 +165,8 @@ impl SimS3Driver {
 }
 
 impl HostIoDriver for SimS3Driver {
-    fn is_synchronous(&self) -> bool {
-        false
+    fn mode(&self) -> scandal::host::IoDriverMode {
+        scandal::host::IoDriverMode::Async
     }
 
     fn execute_read<'a>(

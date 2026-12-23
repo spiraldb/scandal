@@ -188,15 +188,13 @@ impl ScanWorker {
                 };
                 let mut cursor = cursor;
                 let c_idx = cursor.current();
-                if let Some(matched) = outcome {
-                    self.apply_async_leaf_filter(
-                        &mut execution,
-                        c_idx,
-                        generation,
-                        &eval_rows,
-                        matched,
-                    );
-                }
+                self.apply_async_leaf_filter(
+                    &mut execution,
+                    c_idx,
+                    generation,
+                    &eval_rows,
+                    outcome,
+                );
                 if execution.morsel.live_rows.is_empty() {
                     self.prune_morsel(execution);
                     return Ok(true);

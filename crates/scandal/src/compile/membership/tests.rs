@@ -142,12 +142,6 @@ fn compiled_membership_shares_one_set_across_filter_roots() -> VortexResult<()> 
             filter.dict_pushdown,
             DictPushdownEligibility::Eligible(FieldOrdinal(0))
         );
-        if filter.eval.is::<InList>() {
-            assert_eq!(
-                filter.eq_set.as_ref().expect("IN keys").values.as_slice(),
-                std::slice::from_ref(&hit)
-            );
-        }
         assert_eq!(
             CanonicalFingerprint::conjunct_key(&plan, &filter.eval, &table()),
             Some(fingerprint)

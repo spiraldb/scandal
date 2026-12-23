@@ -395,10 +395,10 @@ impl RowGroups {
         if compact.is_none()
             && let Some(candidates) = candidate_rows
         {
-            return Ok(Arc::new(Plan::Selected {
-                data: rg_plan,
-                restriction: RowRestriction::Include(candidates),
-            }));
+            return Ok(Arc::new(Plan::selected(
+                rg_plan,
+                RowRestriction::Include(candidates),
+            )));
         }
         Ok(rg_plan)
     }

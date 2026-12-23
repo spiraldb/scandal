@@ -14,7 +14,7 @@ use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
 use futures::future::{BoxFuture, select};
-use futures::stream::{BoxStream, FuturesUnordered, StreamExt};
+use futures::stream::{FuturesUnordered, StreamExt};
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use vortex_array::buffer::BufferHandle;
@@ -22,14 +22,47 @@ use vortex_buffer::{Alignment, ByteBuffer, ByteBufferMut};
 use vortex_error::{SharedVortexResult, VortexResult, vortex_err};
 
 use crate::Waiter;
-use crate::io::{
-    ByteRead, IoScheduler, ObjectId, PhysicalRead, PhysicalReadId, PhysicalReadResult,
-};
+use crate::io::{ByteRead, IoScheduler, ObjectId, PhysicalRead, PhysicalReadResult};
 
-/// Stream of `(PhysicalReadId, SharedVortexResult<PhysicalReadResult>)` completions yielded as each
-/// individual read in a [`HostIoDriver::execute_batch`] submission finishes.
-pub type HostIoBatchStream =
-    BoxStream<'static, (PhysicalReadId, SharedVortexResult<PhysicalReadResult>)>;
+/// Execution capability mode of a [`HostIoDriver`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum IoDriverMode {
+    /// Satisfies all reads synchronously on the calling thread in minimal CPU time
+    /// (e.g., [`MemoryObjectDriver`] or [`LocalFileDriver`]).
+    Sync,
+    /// Can complete every scheduled read via [`HostIoDriver::drive_sync`] on the calling
+    /// thread without an independent pump, though too slow for inline executor polling.
+    Blocking,
+    /// Asynchronous transport requiring an independent I/O pump.
+    #[default]
+    Async,
+    /// Mixed transport where some reads may complete inline via
+    /// [`HostIoDriver::execute_read_sync`] while others require async submission.
+    Mixed,
+}
+
+impl IoDriverMode {
+    /// Returns `true` when all reads complete synchronously in minimal CPU time.
+    #[inline]
+    #[must_use]
+    pub const fn is_synchronous(self) -> bool {
+        matches!(self, Self::Sync)
+    }
+
+    /// Returns `true` when every scheduled read can complete via [`HostIoDriver::drive_sync`].
+    #[inline]
+    #[must_use]
+    pub const fn supports_blocking(self) -> bool {
+        matches!(self, Self::Sync | Self::Blocking)
+    }
+
+    /// Returns `true` when individual reads may complete inline via [`HostIoDriver::execute_read_sync`].
+    #[inline]
+    #[must_use]
+    pub const fn supports_inline_reads(self) -> bool {
+        matches!(self, Self::Sync | Self::Mixed)
+    }
+}
 
 impl IoScheduler {
     /// Drive up to `max_batch` reads for a blocked operation. If another driver
@@ -102,24 +135,9 @@ pub trait HostIoDriver: Send + Sync + fmt::Debug + std::any::Any {
         Ok(())
     }
 
-    /// Returns `true` when this driver satisfies reads synchronously on the calling thread in minimal
-    /// CPU time (e.g. [`MemoryObjectDriver`] or [`LocalFileDriver`] `pread`), allowing `scandal_tokio::SharedIoPump`
-    /// and `PartitionStream` to pump inline without async task hops.
-    fn is_synchronous(&self) -> bool {
-        false
-    }
-
-    /// Can this driver complete every scheduled read via [`Self::drive_sync`]
-    /// on this thread without an independent I/O pump? Blocking transports
-    /// can opt in even when they are too slow to run inline on an executor.
-    fn supports_blocking(&self) -> bool {
-        self.is_synchronous()
-    }
-
-    /// May some reads complete inline? Mixed transports can decline individual
-    /// requests by returning `None` from [`Self::execute_read_sync`].
-    fn supports_inline_reads(&self) -> bool {
-        self.is_synchronous()
+    /// Execution capability mode of this driver (default: [`IoDriverMode::Async`]).
+    fn mode(&self) -> IoDriverMode {
+        IoDriverMode::Async
     }
 
     /// The caller must validate the scheduler before popping reads.
@@ -153,23 +171,6 @@ pub trait HostIoDriver: Send + Sync + fmt::Debug + std::any::Any {
             return Box::pin(async move { Err(Arc::new(error)) });
         }
         self.execute_read(pr)
-    }
-
-    /// Transport only. Retain the corresponding [`super::ReadCompletion`] tokens
-    /// until each result or until the stream has stopped the operations.
-    /// Submits a batch of popped [`PhysicalRead`]s together and yields each `(PhysicalReadId, result)`
-    /// as soon as it completes (avoiding per-read async task spawns when the underlying storage
-    /// supports multi-range batching such as `VortexReadAt::read_ranges`).
-    fn execute_batch(self: Arc<Self>, reads: Vec<PhysicalRead>) -> HostIoBatchStream {
-        let futs: FuturesUnordered<_> = reads
-            .into_iter()
-            .map(move |pr| {
-                let driver = Arc::clone(&self);
-                let id = pr.id;
-                async move { (id, driver.execute_read(pr).await) }
-            })
-            .collect();
-        Box::pin(futs)
     }
 
     /// Drains up to `max_batch` queued [`PhysicalRead`]s from `scheduler` and completes them synchronously.
@@ -209,6 +210,29 @@ pub trait HostIoDriver: Send + Sync + fmt::Debug + std::any::Any {
                 })
                 .await)
         })
+    }
+}
+
+impl dyn HostIoDriver {
+    /// Returns `true` when all reads complete synchronously in minimal CPU time.
+    #[inline]
+    #[must_use]
+    pub fn is_synchronous(&self) -> bool {
+        self.mode().is_synchronous()
+    }
+
+    /// Returns `true` when every scheduled read can complete via [`HostIoDriver::drive_sync`].
+    #[inline]
+    #[must_use]
+    pub fn supports_blocking(&self) -> bool {
+        self.mode().supports_blocking()
+    }
+
+    /// Returns `true` when individual reads may complete inline via [`HostIoDriver::execute_read_sync`].
+    #[inline]
+    #[must_use]
+    pub fn supports_inline_reads(&self) -> bool {
+        self.mode().supports_inline_reads()
     }
 }
 
@@ -341,8 +365,8 @@ impl HostIoDriver for MemoryObjectDriver {
         self.owner.as_ref()
     }
 
-    fn is_synchronous(&self) -> bool {
-        true
+    fn mode(&self) -> IoDriverMode {
+        IoDriverMode::Sync
     }
 
     fn execute_read_sync(
@@ -616,8 +640,8 @@ impl HostIoDriver for LocalFileDriver {
         self.owner.as_ref()
     }
 
-    fn is_synchronous(&self) -> bool {
-        true
+    fn mode(&self) -> IoDriverMode {
+        IoDriverMode::Sync
     }
 
     fn execute_read_sync(

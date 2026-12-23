@@ -1058,13 +1058,13 @@ mod kv_cache_e2e_suite {
             Plan::from_partitions(fixture.dtype.clone(), vec![lazy, Arc::clone(&fixture.plan)]);
         assert_eq!(run(siblings).await?, 2 * total);
         let excluded = RowSet::from_range(1..2_000);
-        let prefix = Arc::new(Plan::Deleted {
-            data: Arc::clone(&fixture.plan),
-            deletes: Arc::new(VersionedDeleteMask {
+        let prefix = Arc::new(Plan::deleted(
+            Arc::clone(&fixture.plan),
+            Arc::new(VersionedDeleteMask {
                 digest: Some(CanonicalFingerprint::delete_rowset_digest(&excluded, false)),
                 excluded,
             }),
-        });
+        ));
         assert_eq!(run(prefix).await?, 3);
         assert_eq!(cache.stats().lookups, warm.lookups);
         assert_eq!(cache.stats().writes_admitted, warm.writes_admitted);
@@ -1172,24 +1172,24 @@ mod kv_cache_e2e_suite {
         // 5b. DeleteSource::cache_digest invalidation + `None` fail-closed guard.
         let del_set_1 = RowSet::from_range(0..100);
         let del_set_2 = RowSet::from_range(0..300);
-        let plan_del_1 = Arc::new(Plan::Deleted {
-            data: Arc::clone(&fix_v1.plan),
-            deletes: Arc::new(VersionedDeleteMask {
+        let plan_del_1 = Arc::new(Plan::deleted(
+            Arc::clone(&fix_v1.plan),
+            Arc::new(VersionedDeleteMask {
                 excluded: del_set_1.clone(),
                 digest: Some(CanonicalFingerprint::delete_rowset_digest(
                     &del_set_1, false,
                 )),
             }),
-        });
-        let plan_del_2 = Arc::new(Plan::Deleted {
-            data: Arc::clone(&fix_v1.plan),
-            deletes: Arc::new(VersionedDeleteMask {
+        ));
+        let plan_del_2 = Arc::new(Plan::deleted(
+            Arc::clone(&fix_v1.plan),
+            Arc::new(VersionedDeleteMask {
                 excluded: del_set_2.clone(),
                 digest: Some(CanonicalFingerprint::delete_rowset_digest(
                     &del_set_2, false,
                 )),
             }),
-        });
+        ));
 
         let mut exec_ctx = EvidenceEvaluator::default_session().create_execution_ctx();
         let scan_d1 = Scan::builder_with_scheduler(
@@ -1232,10 +1232,7 @@ mod kv_cache_e2e_suite {
             scandal::RowRestriction::Include(RowSet::from_range(100..1_000)),
         ] {
             fix_v1.reset_counters();
-            let plan = Arc::new(Plan::Selected {
-                data: Arc::clone(&fix_v1.plan),
-                restriction,
-            });
+            let plan = Arc::new(Plan::selected(Arc::clone(&fix_v1.plan), restriction));
             assert!(plan.cache_identity().is_none());
             let scan = Scan::builder_with_scheduler(
                 plan,
@@ -1274,13 +1271,13 @@ mod kv_cache_e2e_suite {
         // Opaque delete mask (`cache_digest() == None`) must fail closed (never hit/store Tier-2).
         // Use a dedicated `fix_opaque` fixture so even Tier-1 bitmap isn't already populated!
         let fix_opaque = FourColFixture::build(1_000, "etag-opaque-del-v1");
-        let plan_opaque_fresh = Arc::new(Plan::Deleted {
-            data: Arc::clone(&fix_opaque.plan),
-            deletes: Arc::new(VersionedDeleteMask {
+        let plan_opaque_fresh = Arc::new(Plan::deleted(
+            Arc::clone(&fix_opaque.plan),
+            Arc::new(VersionedDeleteMask {
                 excluded: RowSet::from_range(0..300),
                 digest: None,
             }),
-        });
+        ));
         let opaque_backend = SlowPutKvCache::new(Duration::ZERO, 0);
         let opaque_kv = Arc::new(ScanKvCache::new(
             Arc::clone(&opaque_backend) as Arc<dyn KvCache>
@@ -1508,8 +1505,8 @@ mod kv_cache_e2e_suite {
     }
 
     impl HostIoDriver for CountingCloudObjectDriver {
-        fn is_synchronous(&self) -> bool {
-            false
+        fn mode(&self) -> scandal::host::IoDriverMode {
+            scandal::host::IoDriverMode::Async
         }
 
         fn execute_read<'a>(

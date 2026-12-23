@@ -1,7 +1,6 @@
 use super::*;
 use crate::scan::InlineExecutor;
 use vortex_error::vortex_err;
-use vortex_mask::Mask;
 
 #[derive(Debug, Default)]
 struct FirstPageOnly(AtomicUsize);
@@ -14,19 +13,17 @@ impl ZoneSource for FirstPageOnly {
         }
     }
 
-    fn eval_proof_cached<'a>(
+    fn bind_zone_stats<'a>(
         &'a self,
-        _: &'a BoundExpression,
-        bounds: &'a ZoneBounds,
+        requests: &'a [crate::plan::ZoneStatRequest<'a>],
         _: &'a mut IoContext<'_>,
-        _: &'a mut ExecutionCtx,
-    ) -> Option<BoxFuture<'a, VortexResult<Option<Mask>>>> {
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
         let result = if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
-            Ok(Some(Mask::new_false(bounds.len())))
+            Ok(vec![None; requests.len()])
         } else {
             Err(vortex_err!("started element evidence beyond LIMIT"))
         };
-        Some(ready(result).boxed())
+        ready(result).boxed()
     }
 }
 

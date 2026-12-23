@@ -25,31 +25,6 @@ use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::RowIdLeaf;
 use vortex_array::stream::ArrayStream;
 
-#[tokio::test]
-async fn host_batch_target_cannot_join_distinct_ordered_segments() -> vortex_error::VortexResult<()>
-{
-    let plan = RowIdLeaf::new(0, 9).into_plan();
-    let dtype = plan.dtype().clone();
-    let request =
-        scandal::operator::scan::ScanRequest::new(None, scandal::plan::Emit::project_all(&dtype));
-    let scan = Arc::new(
-        Scan::builder(plan, request, ScanOrder::RowOrdered)?
-            .start_segmented_output([3, 2, 4].into_iter())?,
-    );
-    let pump = SharedIoPump::try_new(
-        Arc::clone(scan.scheduler()),
-        Arc::new(StalledFirstRead::default()),
-    )
-    .expect("compatible scheduler");
-    let mut stream = ScanArrayStream::try_new(scan, pump)?.with_target_batch_rows(1024);
-    let mut sizes = Vec::new();
-    while let Some(array) = stream.next().await {
-        sizes.push(array?.len());
-    }
-    assert_eq!(sizes, [3, 2, 4]);
-    Ok(())
-}
-
 #[derive(Debug, Default)]
 struct StalledFirstRead(Notify);
 

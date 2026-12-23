@@ -361,11 +361,16 @@ impl HostIoDriver for ObjectStoreDriver {
         Box::pin(self.fetch_result(pr, scheduler))
     }
 
-    fn supports_blocking(&self) -> bool {
-        self.runtime.as_ref().is_some_and(|handle| {
+    fn mode(&self) -> scandal::host::IoDriverMode {
+        let blocking = self.runtime.as_ref().is_some_and(|handle| {
             handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
                 && TokioHandle::try_current().is_err()
-        })
+        });
+        if blocking {
+            scandal::host::IoDriverMode::Blocking
+        } else {
+            scandal::host::IoDriverMode::Async
+        }
     }
 
     fn drive_sync(

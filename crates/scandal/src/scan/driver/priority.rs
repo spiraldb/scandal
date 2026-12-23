@@ -17,51 +17,48 @@ use crate::plan::{
 /// Advisory traversal of unordered input. Bound estimates have no effect
 /// on the coordinates or eligibility of a visit.
 #[derive(Clone, Debug)]
-pub struct SubtreeRanking {
+pub(crate) struct SubtreeRanking {
     /// Bound sort-key expression evaluated against file/zone `min`/`max` stats.
-    pub expr: BoundExpression,
+    pub(crate) expr: BoundExpression,
     /// `true` for `DESC` (visit highest `max` first), `false` for `ASC` (visit lowest `min` first).
-    pub descending: bool,
+    pub(crate) descending: bool,
     /// Minimum average zone span (in rows) before intra-file zone reordering activates,
     /// preserving contiguous read coalescing on fine-grained object-store layouts.
-    pub min_zone_rows: u64,
+    pub(crate) min_zone_rows: u64,
     nulls_first: bool,
-    pub(in crate::scan) external_feedback: bool,
 }
 
 impl SubtreeRanking {
     pub(in crate::scan) const WINDOW: usize = 1024;
 
     /// Default minimum zone span (64K rows) for intra-file zone reordering.
-    pub const DEFAULT_MIN_ZONE_ROWS: u64 = 65_536;
+    pub(crate) const DEFAULT_MIN_ZONE_ROWS: u64 = 65_536;
 
     /// Constructs an ascending (`min`-first) priority scheduling hint.
     #[must_use]
-    pub const fn ascending(expr: BoundExpression) -> Self {
+    pub(crate) const fn ascending(expr: BoundExpression) -> Self {
         Self {
             expr,
             descending: false,
             min_zone_rows: Self::DEFAULT_MIN_ZONE_ROWS,
             nulls_first: false,
-            external_feedback: false,
         }
     }
 
     /// Constructs a descending (`max`-first) priority scheduling hint.
     #[must_use]
-    pub const fn descending(expr: BoundExpression) -> Self {
+    pub(crate) const fn descending(expr: BoundExpression) -> Self {
         Self {
             expr,
             descending: true,
             min_zone_rows: Self::DEFAULT_MIN_ZONE_ROWS,
             nulls_first: false,
-            external_feedback: false,
         }
     }
 
     /// Overrides the minimum average zone span (in rows) for intra-file zone reordering.
     #[must_use]
-    pub const fn with_min_zone_rows(mut self, min_zone_rows: u64) -> Self {
+    pub(crate) const fn with_min_zone_rows(mut self, min_zone_rows: u64) -> Self {
         self.min_zone_rows = min_zone_rows;
         self
     }
@@ -84,16 +81,8 @@ impl SubtreeRanking {
         })
     }
 
-    /// Earlier results can prune later partitions through an execution-specific
-    /// consumer outside the compiled request, such as a file pruner.
     #[must_use]
-    pub const fn with_external_feedback(mut self) -> Self {
-        self.external_feedback = true;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_nulls_first(mut self, enabled: bool) -> Self {
+    pub(crate) const fn with_nulls_first(mut self, enabled: bool) -> Self {
         self.nulls_first = enabled;
         self
     }

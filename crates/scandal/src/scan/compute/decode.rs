@@ -279,14 +279,20 @@ impl Decoder<'_> {
             Plan::Struct { fields, row_count } => {
                 self.structure(scope, fields.as_ref(), *row_count)
             }
-            Plan::Selected { data, restriction } => {
+            Plan::Visibility {
+                data,
+                visibility: crate::plan::RowVisibility::Preloaded(restriction),
+            } => {
                 restriction.validate(data)?;
                 if restriction.apply(scope.rows).len() != scope.rows.len() {
                     vortex_bail!("Nested request selection cannot shift positions within a column")
                 }
                 self.decode(data, scope)
             }
-            Plan::Deleted { data, deletes } => {
+            Plan::Visibility {
+                data,
+                visibility: crate::plan::RowVisibility::Deferred(deletes),
+            } => {
                 if !matches!(
                     DeleteAction::choose(deletes.preloaded(), scope.rows),
                     DeleteAction::Keep(kept) if kept.len() == scope.rows.len()

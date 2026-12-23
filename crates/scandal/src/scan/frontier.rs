@@ -895,7 +895,7 @@ mod tests {
     }
 
     impl LazyNode for DummyLazyFile {
-        fn ranking_hint(&self, _: &MetadataRequest, _: usize) -> Option<Scalar> {
+        fn metadata_query(&self, _: &MetadataRequest, _: Option<usize>) -> Option<Scalar> {
             self.score.clone()
         }
 

@@ -21,7 +21,6 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersi
 use parquet::file::statistics::Statistics;
 use parquet::file::writer::{SerializedPageWriter, TrackedWrite};
 use parquet::schema::types::{ColumnDescriptor, ColumnPath, Type as SchemaType};
-use scandal::budget::BufferPool;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::{
@@ -1573,10 +1572,7 @@ fn selected_plain_views_check_lengths_and_validate_only_the_live_span() -> Vorte
 
 #[test]
 fn required_int_dictionary_with_and_without_page_offsets() -> VortexResult<()> {
-    let session = ParquetSession::new().with_allocator(BufferAllocatorRef::new(BufferPool::new(
-        BufferAllocatorRef::statically_allocated(),
-        256 * 1024,
-    )));
+    let session = ParquetSession::new().with_allocator(BufferAllocatorRef::statically_allocated());
     let data: Vec<i32> = (0..32768)
         .map(|i| {
             if i % 512 < 128 {

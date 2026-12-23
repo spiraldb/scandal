@@ -4,7 +4,6 @@
 mod catalog;
 pub use catalog::FileCatalog;
 
-use std::fmt;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
@@ -18,13 +17,6 @@ use crate::plan::{
     ExpansionScope, IoContext, LazyNode, MetadataSource, PartitionSequence, Plan, SchemaEvolution,
     SchemaProjection,
 };
-
-/// Keeps the files a directory opens while the scan runs, so the host can hand them to later
-/// directories already open.
-pub trait FileMetadataSink: Send + Sync + fmt::Debug {
-    /// `file` is reusable metadata for the file at `object`, just opened.
-    fn record(&self, object: &ObjectSpec, file: &Arc<dyn LazyNode>);
-}
 
 /// How each newly opened file relates to its declared table schema.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,7 +36,7 @@ impl FileSchemaPolicy {
         table: &DType,
         file: Arc<dyn LazyNode>,
     ) -> VortexResult<Arc<dyn LazyNode>> {
-        self.resolve(table, file, None, None)
+        self.resolve(table, file, None)
     }
 
     /// Bind externally resolved physical IDs (for example from an explicit
@@ -60,14 +52,13 @@ impl FileSchemaPolicy {
         {
             vortex_bail!("explicit field IDs require a target schema with complete identities");
         }
-        self.resolve(table, file, None, Some(ids))
+        self.resolve(table, file, Some(ids))
     }
 
     fn resolve(
         &self,
         table: &DType,
         file: Arc<dyn LazyNode>,
-        retain: Option<(&dyn FileMetadataSink, &ObjectSpec)>,
         ids: Option<&[Option<i32>]>,
     ) -> VortexResult<Arc<dyn LazyNode>> {
         let projection = match self {
@@ -94,13 +85,6 @@ impl FileSchemaPolicy {
                 }
             }
         };
-        // Cache only validated physical metadata. Another directory may
-        // resolve this file against a different table schema.
-        if let Some((sink, object)) = retain
-            && file.is_reusable_metadata()
-        {
-            sink.record(object, &file);
-        }
         Ok(match projection {
             Some(projection) => projection.project_node(file),
             None => file,
@@ -163,7 +147,7 @@ impl Directory {
     /// Use this before consulting statistics during registration, even for files
     /// that may subsequently be discarded. Matching schemas retain the same node.
     pub fn resolve_file(&self, file: Arc<dyn LazyNode>) -> VortexResult<Arc<dyn LazyNode>> {
-        self.schema.resolve(&self.dtype, file, None, None)
+        self.schema.resolve(&self.dtype, file, None)
     }
 
     /// Add opened metadata or a transient file node. Only reusable metadata
@@ -231,11 +215,7 @@ struct UnopenedFile {
 }
 
 impl UnopenedFile {
-    async fn load_metadata(
-        &self,
-        sink: Option<&dyn FileMetadataSink>,
-        io: &mut IoContext<'_>,
-    ) -> VortexResult<Arc<dyn LazyNode>> {
+    async fn load_metadata(&self, io: &mut IoContext<'_>) -> VortexResult<Arc<dyn LazyNode>> {
         let descriptor;
         let (object, format) = match &self.source {
             FileSource::Known(object, format) => (object, format),
@@ -248,9 +228,7 @@ impl UnopenedFile {
         // how to look up an existing identity on the scheduler.
         io.bind_object(object)?;
         let file = format.open(object, io).await?;
-        if file.metadata_source().is_some()
-            || file.expansion_scope() != ExpansionScope::Independent
-            || file.resident_plan().is_some()
+        if file.metadata_source().is_some() || file.expansion_scope() != ExpansionScope::Independent
         {
             vortex_bail!(
                 "{}: expected self-contained file metadata",
@@ -258,7 +236,7 @@ impl UnopenedFile {
             );
         }
         self.schema
-            .resolve(&self.dtype, file, sink.map(|sink| (sink, object)), None)
+            .resolve(&self.dtype, file, None)
             .map_err(|err| vortex_err!("{}: {err}", object.identity.location))
     }
 
@@ -267,9 +245,7 @@ impl UnopenedFile {
         request: &ExpansionRequest,
         io: &mut IoContext<'_>,
     ) -> VortexResult<(Arc<Plan>, Option<u64>)> {
-        let file = self
-            .load_metadata(request.file_metadata_sink.as_deref(), io)
-            .await?;
+        let file = self.load_metadata(io).await?;
         request.validate_delete_support(file.as_ref())?;
         // Preserve the original physical extent for consumers collecting
         // placed parts. Open-time pruning can change the expanded length.
@@ -288,8 +264,7 @@ impl MetadataSource for UnopenedFile {
         &'a self,
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
-        self.load_metadata(io.file_metadata_sink.map(Arc::as_ref), io)
-            .boxed()
+        self.load_metadata(io).boxed()
     }
 }
 

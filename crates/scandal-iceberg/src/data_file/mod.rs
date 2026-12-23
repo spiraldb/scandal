@@ -19,9 +19,7 @@ use scandal::compile::ZoneStats;
 use scandal::format::{ExpansionRequest, FileFormat, FileSchemaPolicy, OpeningEvidence};
 use scandal::io::ObjectSpec;
 use scandal::plan::LazyNode;
-use scandal::plan::{
-    AggRequest, FieldOrdinal, IoContext, Plan, RowSet, SchemaEvolution, ValueBound,
-};
+use scandal::plan::{FieldOrdinal, IoContext, Plan, RowSet, SchemaEvolution};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail};
@@ -297,34 +295,20 @@ impl LazyNode for IcebergDataFile {
         scandal::RowDomain::Exact(self.bounds.row_count)
     }
 
-    fn exact_summary_with_budget(
+    fn metadata_query(
         &self,
-        request: &AggRequest,
-        max_summaries: usize,
+        request: &scandal::plan::MetadataRequest,
+        max_summaries: Option<usize>,
     ) -> Option<Scalar> {
-        if max_summaries == 0 {
+        if max_summaries == Some(0) {
             return None;
         }
-        self.exact_summary(request)
-    }
-
-    fn value_bound_with_budget(
-        &self,
-        request: &ValueBound,
-        max_summaries: usize,
-    ) -> Option<Scalar> {
-        if max_summaries == 0 {
-            return None;
+        match request {
+            scandal::plan::MetadataRequest::Exact(req) => {
+                self.bounds.exact_summary(req, self.deletes.is_some())
+            }
+            scandal::plan::MetadataRequest::Bound(req) => self.bounds.value_bound(req),
         }
-        self.value_bound(request)
-    }
-
-    fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
-        self.bounds.exact_summary(request, self.deletes.is_some())
-    }
-
-    fn value_bound(&self, request: &ValueBound) -> Option<Scalar> {
-        self.bounds.value_bound(request)
     }
 
     fn has_membership_index(&self, column: FieldOrdinal) -> bool {

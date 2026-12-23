@@ -322,7 +322,11 @@ impl ScanWorker {
     fn prune_before_io(&mut self, mut next: BeforeIo) -> VortexResult<()> {
         let (subtree, _) = next.scope();
         let mut plan = &subtree.plan;
-        while let Plan::Deleted { data, .. } = plan.as_ref() {
+        while let Plan::Visibility {
+            data,
+            visibility: crate::plan::RowVisibility::Deferred(_),
+        } = plan.as_ref()
+        {
             plan = data;
         }
         let n = self.planner.request.program().conjuncts.len();

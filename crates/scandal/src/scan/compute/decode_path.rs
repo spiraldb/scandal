@@ -13,7 +13,6 @@ pub(crate) enum PlanStep {
     Root,
     SubRoot,
     Field(usize),
-    Group(usize),
     StructValidity,
     Child(usize),
     DictCodes,

@@ -9,13 +9,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use allocator_api2::alloc::{AllocError, Allocator};
 use parking_lot::Mutex;
-use vortex_buffer::BufferAllocator;
+use vortex::buffer::BufferAllocator;
 
 // Leave small allocations on the host's fast path. Reuse matters most
 // for buffers large enough to trigger virtual memory operations.
 const MIN_BYTES: usize = 128 * 1024;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
-const MAX_BLOCKS: usize = MAX_BYTES / MIN_BYTES;
 const MAX_SHARDS: usize = 32;
 
 thread_local! {
@@ -85,12 +84,10 @@ impl<A: BufferAllocator> BufferPool<A> {
     /// A concurrent return can replenish the pool while this runs.
     pub fn trim(&self) {
         for shard in &self.shards {
-            let blocks = {
+            let blocks: Vec<Block> = {
                 let mut idle = shard.lock();
                 idle.bytes = 0;
-                idle.blocks
-                    .drain(..)
-                    .collect::<smallvec::SmallVec<[_; MAX_BLOCKS]>>()
+                idle.blocks.drain(..).collect()
             };
             for block in blocks {
                 // SAFETY: draining transfers unique ownership of each idle allocation.
@@ -185,7 +182,7 @@ mod tests {
     use super::*;
     use allocator_api2::vec::Vec as AllocVec;
     use std::thread;
-    use vortex_buffer::BufferAllocatorRef;
+    use vortex::buffer::BufferAllocatorRef;
 
     #[test]
     fn aliases_delay_return_and_workers_can_reuse_storage() {

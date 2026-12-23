@@ -39,27 +39,31 @@ impl ZoneSource for Zones {
         }
     }
 
-    fn eval_aggregate<'a>(
+    fn eval_aggregates<'a>(
         &'a self,
-        request: &'a AggRequest,
+        requests: &'a [AggRequest],
         mask: &'a ZoneSelection,
         _: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
+    ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
         Box::pin(async move {
-            let upper = request.func().is::<Max>();
-            assert!(upper || request.func().is::<Min>());
-            self.slots
-                .fetch_add(mask.selected_count(), Ordering::Relaxed);
-            Ok(mask
-                .ordinals()
-                .map(|ordinal| {
-                    let start = ordinal as u64 * WIDTH;
-                    let key = if upper {
-                        (start + WIDTH).min(self.rows) - 1
-                    } else {
-                        start
-                    };
-                    Some(Scalar::from(key as i64))
+            Ok(requests
+                .iter()
+                .map(|request| {
+                    let upper = request.func().is::<Max>();
+                    assert!(upper || request.func().is::<Min>());
+                    self.slots
+                        .fetch_add(mask.selected_count(), Ordering::Relaxed);
+                    mask.ordinals()
+                        .map(|ordinal| {
+                            let start = ordinal as u64 * WIDTH;
+                            let key = if upper {
+                                (start + WIDTH).min(self.rows) - 1
+                            } else {
+                                start
+                            };
+                            Some(Scalar::from(key as i64))
+                        })
+                        .collect()
                 })
                 .collect())
         })

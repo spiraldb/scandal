@@ -14,22 +14,21 @@ fn zoned_wrapping_multi_child_concat_projects_chunked_dtype() {
                 row_count: self.len,
             }
         }
-        fn bind_zone_stat(
-            &self,
-            _input: &BoundExpression,
-            _agg: &AggregateFnRef,
-            _stat_dtype: &DType,
-            _io: &mut IoContext<'_>,
-        ) -> futures::future::BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
-            futures::future::ready(Ok(None)).boxed()
+        fn bind_zone_stats<'a>(
+            &'a self,
+            requests: &'a [crate::plan::ZoneStatRequest<'a>],
+            _io: &'a mut IoContext<'_>,
+        ) -> futures::future::BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
+            futures::future::ready(Ok(vec![None; requests.len()])).boxed()
         }
-        fn eval_aggregate(
-            &self,
-            _req: &AggRequest,
-            selected: &ZoneSelection,
-            _io: &mut IoContext<'_>,
-        ) -> futures::future::BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
-            futures::future::ready(Ok(vec![None; selected.selected_count()])).boxed()
+        fn eval_aggregates<'a>(
+            &'a self,
+            reqs: &'a [AggRequest],
+            selected: &'a ZoneSelection,
+            _io: &'a mut IoContext<'_>,
+        ) -> futures::future::BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
+            futures::future::ready(Ok(vec![vec![None; selected.selected_count()]; reqs.len()]))
+                .boxed()
         }
     }
 

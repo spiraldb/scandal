@@ -193,33 +193,30 @@ impl ZoneSource for RecordingZoneSource {
         }
     }
 
-    fn bind_zone_stat(
-        &self,
-        _input: &BoundExpression,
-        agg: &AggregateFnRef,
-        stat_dtype: &DType,
-        _io: &mut IoContext<'_>,
-    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
-        self.calls.lock().push(self.label);
+    fn bind_zone_stats<'a>(
+        &'a self,
+        requests: &'a [crate::plan::ZoneStatRequest<'a>],
+        _io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
         let bounds = self.zone_bounds();
         let col_dt = DType::Primitive(PType::I64, Nullability::NonNullable);
-        ready(ZoneStats::bind_stat_array(
-            &self.zones,
-            &bounds,
-            &col_dt,
-            agg,
-            stat_dtype,
-        ))
-        .boxed()
+        let res = requests
+            .iter()
+            .map(|req| {
+                self.calls.lock().push(self.label);
+                ZoneStats::bind_stat_array(&self.zones, &bounds, &col_dt, req.agg, req.stat_dtype)
+            })
+            .collect();
+        ready(res).boxed()
     }
 
-    fn eval_aggregate(
-        &self,
-        _req: &AggRequest,
-        selected: &ZoneSelection,
-        _io: &mut IoContext<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
-        ready(Ok(vec![None; selected.selected_count()])).boxed()
+    fn eval_aggregates<'a>(
+        &'a self,
+        reqs: &'a [AggRequest],
+        selected: &'a ZoneSelection,
+        _io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
+        ready(Ok(vec![vec![None; selected.selected_count()]; reqs.len()])).boxed()
     }
 }
 

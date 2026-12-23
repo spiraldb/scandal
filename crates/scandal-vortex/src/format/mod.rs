@@ -16,8 +16,7 @@ use scandal::format::{ExpandedFile, ExpansionRequest, FileFormat, FooterLayout};
 use scandal::io::{ObjectId, ObjectSpec};
 use scandal::kernel::{NullsOrder, RowSet, SortDirection};
 use scandal::plan::{
-    AggRequest, ColumnOrdering, FieldOrdinal, IoContext, LazyNode, ReadPreview, SortOrder,
-    ValueBound,
+    ColumnOrdering, FieldOrdinal, IoContext, LazyNode, MetadataRequest, ReadPreview, SortOrder,
 };
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
@@ -250,34 +249,18 @@ impl LazyNode for VortexFileNode {
         scandal::RowDomain::Exact(self.footer.layout().row_count())
     }
 
-    fn exact_summary_with_budget(
+    fn metadata_query(
         &self,
-        request: &AggRequest,
-        max_summaries: usize,
+        request: &MetadataRequest,
+        max_summaries: Option<usize>,
     ) -> Option<Scalar> {
-        if max_summaries == 0 {
+        if max_summaries == Some(0) {
             return None;
         }
-        self.exact_summary(request)
-    }
-
-    fn value_bound_with_budget(
-        &self,
-        request: &ValueBound,
-        max_summaries: usize,
-    ) -> Option<Scalar> {
-        if max_summaries == 0 {
-            return None;
+        match request {
+            MetadataRequest::Exact(req) => self.exact_from_footer(req),
+            MetadataRequest::Bound(req) => self.bound_from_footer(req),
         }
-        self.value_bound(request)
-    }
-
-    fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
-        self.exact_from_footer(request)
-    }
-
-    fn value_bound(&self, request: &ValueBound) -> Option<Scalar> {
-        self.bound_from_footer(request)
     }
 
     fn expand<'a>(

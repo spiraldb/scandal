@@ -468,9 +468,12 @@ pub(in crate::scan::worker) fn has_only_fixed_input_leaves(plan: &Plan) -> bool 
     match plan {
         Plan::Leaf(leaf) => leaf.has_fixed_inputs(),
         Plan::AsyncLeaf(_) | Plan::Empty { .. } => true,
-        Plan::Zoned { data, .. } | Plan::Indexed { data, .. } | Plan::Selected { data, .. } => {
-            has_only_fixed_input_leaves(data)
-        }
+        Plan::Zoned { data, .. }
+        | Plan::Indexed { data, .. }
+        | Plan::Visibility {
+            data,
+            visibility: crate::plan::RowVisibility::Preloaded(_),
+        } => has_only_fixed_input_leaves(data),
         Plan::Dict { codes, values, .. } => {
             has_only_fixed_input_leaves(codes) && has_only_fixed_input_leaves(values)
         }
@@ -495,9 +498,12 @@ pub(in crate::scan::worker) fn has_only_fixed_input_leaves_for_selection(
     match plan {
         Plan::Leaf(leaf) => leaf.has_fixed_inputs(),
         Plan::AsyncLeaf(_) | Plan::Empty { .. } => true,
-        Plan::Zoned { data, .. } | Plan::Indexed { data, .. } | Plan::Selected { data, .. } => {
-            has_only_fixed_input_leaves_for_selection(data, selection)
-        }
+        Plan::Zoned { data, .. }
+        | Plan::Indexed { data, .. }
+        | Plan::Visibility {
+            data,
+            visibility: crate::plan::RowVisibility::Preloaded(_),
+        } => has_only_fixed_input_leaves_for_selection(data, selection),
         Plan::Dict { codes, values, .. } => {
             has_only_fixed_input_leaves(codes) && has_only_fixed_input_leaves(values)
         }

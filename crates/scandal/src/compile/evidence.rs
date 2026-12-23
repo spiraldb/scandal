@@ -3,8 +3,10 @@
 mod batch;
 mod facts;
 mod membership;
+mod proof_columns;
 mod resident;
 pub use membership::IntegerMembership;
+pub use proof_columns::{LazyProofColumns, ProofStat};
 pub use resident::{ProofColumn, ResidentProof, ZoneTable};
 
 pub(crate) use batch::ProofBatch;
@@ -12,7 +14,6 @@ pub(crate) use batch::ProofBatch;
 pub use facts::ZoneFacts;
 
 use std::sync::{Arc, LazyLock};
-use std::task::{Context, Poll, Waker};
 
 use futures::future::BoxFuture;
 use rustc_hash::FxHashMap;
@@ -302,7 +303,7 @@ pub struct CompiledProof {
 }
 
 impl CompiledProof {
-    fn evaluate_bound(
+    pub(crate) fn evaluate_bound(
         &self,
         bounds: &ZoneBounds,
         mut bind: impl FnMut(&CompiledStatSlot, &mut ExecutionCtx) -> VortexResult<Option<ArrayRef>>,
@@ -460,7 +461,7 @@ impl EvidenceEvaluator {
 
     /// Evaluates a pre-compiled `falsify` or `satisfy` `proof` vector-wise across all zones of
     /// `evidence` in a single pass (`true` at index `z` => zone `z` is proven), using any
-    /// source-level file-wide proof cache when available.
+    /// source-level cached proof when available.
     pub fn eval_compiled_proof<'a>(
         proof: &'a CompiledProof,
         evidence: &'a dyn ZoneSource,
@@ -473,96 +474,6 @@ impl EvidenceEvaluator {
                 .eval(proof, io, ctx)
                 .await
         })
-    }
-
-    /// Synchronously evaluates a pre-compiled `falsify` or `satisfy` `proof` using an in-memory
-    /// stat binder closure (`(input, agg, stat_dtype) -> VortexResult<Option<ArrayRef>>`).
-    pub fn eval_compiled_proof_in_memory<F>(
-        proof: &CompiledProof,
-        bounds: &ZoneBounds,
-        mut bind_stat: F,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Mask>
-    where
-        F: FnMut(&BoundExpression, &AggregateFnRef, &DType) -> VortexResult<Option<ArrayRef>>,
-    {
-        proof.evaluate_bound(
-            bounds,
-            |slot, _| bind_stat(&slot.input, &slot.agg, &slot.stat_dtype),
-            ctx,
-        )
-    }
-
-    /// Polls [`Self::eval_compiled_proof`] synchronously once (`0` I/O wait), returning `Some(res)`
-    /// when `evidence` resolves immediately from in-memory / preloaded metadata or `None` if `Pending`.
-    pub fn eval_compiled_proof_now(
-        proof: &CompiledProof,
-        evidence: &dyn ZoneSource,
-        bounds: &ZoneBounds,
-        io: &mut IoContext<'_>,
-        ctx: &mut ExecutionCtx,
-    ) -> Option<VortexResult<Mask>> {
-        ProofBatch::new(evidence, bounds, false).eval_now(proof, io, ctx)
-    }
-
-    /// Evaluates a `falsify` or `satisfy` `proof` vector-wise across all zones of `evidence`
-    /// in a single pass (`true` at index `z` => zone `z` is proven), using any source-level
-    /// file-wide proof cache when available.
-    pub fn eval_proof<'a>(
-        proof: &'a BoundExpression,
-        evidence: &'a dyn ZoneSource,
-        bounds: &'a ZoneBounds,
-        io: &'a mut IoContext<'_>,
-        ctx: &'a mut ExecutionCtx,
-    ) -> BoxFuture<'a, VortexResult<Mask>> {
-        Box::pin(async move {
-            let mut batch = ProofBatch::new(evidence, bounds, false);
-            if let Some(mask) = batch.cached(proof, io, ctx).await? {
-                return Ok(mask);
-            }
-            let compiled = CompiledProof::compile(proof.clone())?;
-            batch.eval_uncached(&compiled, io, ctx).await
-        })
-    }
-
-    /// Evaluates a `falsify` or `satisfy` `proof` directly against `evidence` without consulting
-    /// [`ZoneSource::eval_proof_cached`] (used both as the default path and by sources
-    /// populating a file-wide cache).
-    pub fn eval_proof_uncached<'a>(
-        proof: &'a BoundExpression,
-        evidence: &'a dyn ZoneSource,
-        bounds: &'a ZoneBounds,
-        io: &'a mut IoContext<'_>,
-        ctx: &'a mut ExecutionCtx,
-    ) -> BoxFuture<'a, VortexResult<Mask>> {
-        Box::pin(async move {
-            if bounds.is_empty() {
-                return Ok(Mask::new_false(0));
-            }
-            let compiled = CompiledProof::compile(proof.clone())?;
-            ProofBatch::new(evidence, bounds, false)
-                .eval_uncached(&compiled, io, ctx)
-                .await
-        })
-    }
-
-    /// Polls [`Self::eval_proof`] synchronously once (`0` I/O wait), returning `Some(res)` when
-    /// `evidence` resolves immediately from in-memory / preloaded metadata or `None` if `Pending`.
-    pub fn eval_proof_now(
-        proof: &BoundExpression,
-        evidence: &dyn ZoneSource,
-        bounds: &ZoneBounds,
-        io: &mut IoContext<'_>,
-        ctx: &mut ExecutionCtx,
-    ) -> Option<VortexResult<Mask>> {
-        let waker = Waker::noop();
-        let mut task_cx = Context::from_waker(waker);
-        let mut immediate = io.immediate_proof();
-        let mut fut = Self::eval_proof(proof, evidence, bounds, &mut immediate, ctx);
-        match fut.as_mut().poll(&mut task_cx) {
-            Poll::Ready(res) => Some(res),
-            Poll::Pending => None,
-        }
     }
 
     /// Creates a pre-initialized [`ExecutionCtx`] backed by Scandal's pruning `VortexSession`.

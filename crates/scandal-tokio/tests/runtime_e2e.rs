@@ -193,8 +193,8 @@ mod runtime_suite {
     }
 
     impl HostIoDriver for YieldingAsyncDriver {
-        fn is_synchronous(&self) -> bool {
-            false
+        fn mode(&self) -> scandal::host::IoDriverMode {
+            scandal::host::IoDriverMode::Async
         }
 
         fn execute_read<'a>(
@@ -1350,8 +1350,12 @@ mod runtime_suite {
         }
     }
     impl HostIoDriver for FaultyBlock {
-        fn is_synchronous(&self) -> bool {
-            self.synchronous
+        fn mode(&self) -> scandal::host::IoDriverMode {
+            if self.synchronous {
+                scandal::host::IoDriverMode::Sync
+            } else {
+                scandal::host::IoDriverMode::Async
+            }
         }
         fn execute_read_sync(
             &self,

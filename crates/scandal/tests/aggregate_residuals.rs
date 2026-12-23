@@ -427,39 +427,44 @@ impl ZoneSource for PairSums {
         }
     }
 
-    fn eval_aggregate<'a>(
+    fn eval_aggregates<'a>(
         &'a self,
-        request: &'a AggRequest,
+        requests: &'a [AggRequest],
         zones: &'a ZoneSelection,
         _: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
+    ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
         Box::pin(async move {
-            zones
-                .ordinals()
-                .map(|z| {
-                    let (a, b) = (self.values[2 * z], self.values[2 * z + 1]);
-                    if request.func().is::<SumV2>() {
-                        SumV2::partial_from_sum(
-                            Scalar::primitive(a + b, Nullability::Nullable),
-                            false,
-                        )
-                        .map(Some)
-                    } else if self.with_max
-                        && request.func().is::<Max>()
-                        && request.top_field_ordinal() == Some(FieldOrdinal(1))
-                    {
-                        Ok(Some(Scalar::from([40_i64, 70, 90][z])))
-                    } else if request.top_field_ordinal() != Some(FieldOrdinal(1))
-                        && request.func().is::<Min>()
-                    {
-                        Ok(Some(Scalar::from(a.min(b))))
-                    } else if request.top_field_ordinal() != Some(FieldOrdinal(1))
-                        && request.func().is::<Max>()
-                    {
-                        Ok(Some(Scalar::from(a.max(b))))
-                    } else {
-                        Ok(None)
-                    }
+            requests
+                .iter()
+                .map(|request| {
+                    zones
+                        .ordinals()
+                        .map(|z| {
+                            let (a, b) = (self.values[2 * z], self.values[2 * z + 1]);
+                            if request.func().is::<SumV2>() {
+                                SumV2::partial_from_sum(
+                                    Scalar::primitive(a + b, Nullability::Nullable),
+                                    false,
+                                )
+                                .map(Some)
+                            } else if self.with_max
+                                && request.func().is::<Max>()
+                                && request.top_field_ordinal() == Some(FieldOrdinal(1))
+                            {
+                                Ok(Some(Scalar::from([40_i64, 70, 90][z])))
+                            } else if request.top_field_ordinal() != Some(FieldOrdinal(1))
+                                && request.func().is::<Min>()
+                            {
+                                Ok(Some(Scalar::from(a.min(b))))
+                            } else if request.top_field_ordinal() != Some(FieldOrdinal(1))
+                                && request.func().is::<Max>()
+                            {
+                                Ok(Some(Scalar::from(a.max(b))))
+                            } else {
+                                Ok(None)
+                            }
+                        })
+                        .collect()
                 })
                 .collect()
         })

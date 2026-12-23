@@ -19,10 +19,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
-use scandal::budget::{DetachPolicy, SegmentBudget};
+use scandal::budget::DetachPolicy;
 use scandal::compile::{DictPushdownCompiler, DictPushdownEligibility, IneligibleReason};
 use scandal::io::IoRequest;
-use scandal::morsel::{CanonicalSlots, DictShortCircuit, ListReadState, ListRegime};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::FieldMaskExt;
@@ -36,7 +35,6 @@ use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::VortexResult;
-use vortex_mask::Mask;
 
 #[test]
 fn s1_dict_pushdown_fallible_rejection_and_zero_codes_short_circuit() {
@@ -50,11 +48,6 @@ fn s1_dict_pushdown_fallible_rejection_and_zero_codes_short_circuit() {
     assert_eq!(
         DictPushdownCompiler::check(&fallible),
         DictPushdownEligibility::Ineligible(IneligibleReason::Fallible)
-    );
-    assert!(CanonicalSlots::should_sparse_take(10, 1000));
-    assert_eq!(
-        CanonicalSlots::check_short_circuit(&Mask::new_false(64), false),
-        DictShortCircuit::AllFalse
     );
 }
 
@@ -191,36 +184,6 @@ fn s3_deep_16_level_nullable_structs_and_v3_initial_default() {
         .execute_mask(4, &mut ctx)
         .expect("mask");
     assert!(top_mask.value(0) && !top_mask.value(1));
-}
-
-#[test]
-fn s4_large_list_statpopgen_fanout_drops_offsets_permit() {
-    assert_eq!(ListRegime::classify(20_755_000, 5_000), ListRegime::Large);
-    let budget = SegmentBudget::new(1024 * 1024);
-    let permit = match budget.try_acquire(
-        4096,
-        scandal::budget::BudgetIntent::RankedDemand(scandal::budget::PioneerKey::new(0, 0, 0)),
-    ) {
-        scandal::budget::BudgetAcquire::Granted(p) => Some(p),
-        _ => panic!("expected permit"),
-    };
-    let state = ListReadState::NeedOffsets {
-        parent_rows: RowSet::from_range(0..128),
-        offsets_permit: permit,
-    };
-    // Transitioning to NeedElements drops offsets_permit before reading elements.
-    if let ListReadState::NeedOffsets {
-        parent_rows,
-        offsets_permit,
-    } = state
-    {
-        drop(offsets_permit);
-        assert_eq!(budget.active_bytes(), 0);
-        let _next = ListReadState::NeedElements {
-            parent_rows,
-            elem_rows: RowSet::from_range(0..531_328),
-        };
-    }
 }
 
 #[test]

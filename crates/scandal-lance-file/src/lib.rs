@@ -22,8 +22,7 @@ use scandal::{
     format::{ExpansionRequest, FileFormat, FooterLayout},
     io::{ObjectId, ObjectIdentity, ObjectSpec},
     plan::{
-        AggRequest, AsyncLeafNode, FieldMask, FieldMaskExt, FieldSource, IoContext, LazyNode, Plan,
-        RowSet,
+        AsyncLeafNode, FieldMask, FieldMaskExt, FieldSource, IoContext, LazyNode, Plan, RowSet,
     },
 };
 use std::{
@@ -272,19 +271,19 @@ impl LazyNode for LanceFile {
     fn row_domain(&self) -> RowDomain {
         RowDomain::Exact(self.directory.rows)
     }
-    fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
-        request
-            .is_row_count()
-            .then(|| request.try_satisfy_from_zone_stats(None, self.directory.rows, None))
-            .flatten()
-    }
-    fn exact_summary_with_budget(
+    fn metadata_query(
         &self,
-        request: &AggRequest,
-        max_summaries: usize,
+        request: &scandal::plan::MetadataRequest,
+        max_summaries: Option<usize>,
     ) -> Option<Scalar> {
-        (max_summaries > 0)
-            .then(|| self.exact_summary(request))
+        if max_summaries == Some(0) {
+            return None;
+        }
+        let scandal::plan::MetadataRequest::Exact(agg) = request else {
+            return None;
+        };
+        agg.is_row_count()
+            .then(|| agg.try_satisfy_from_zone_stats(None, self.directory.rows, None))
             .flatten()
     }
     fn dtype(&self) -> &DType {

@@ -1125,7 +1125,7 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
     let (full, _, _) = run_sans_io(
         &scheduler,
         &file_bytes,
-        windowed.eval_aggregate(&key_max, &one, &mut io),
+        (&windowed as &dyn ZoneSource).eval_aggregate(&key_max, &one, &mut io),
     )?;
     assert_eq!(
         full[0]
@@ -1136,13 +1136,18 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
     let (partial, _, _) = run_sans_io(
         &scheduler,
         &file_bytes,
-        clipped.eval_aggregate(&max, &one, &mut io),
+        (clipped.as_ref() as &dyn ZoneSource).eval_aggregate(&max, &one, &mut io),
     )?;
     assert_eq!(partial, vec![None]);
     let (bound, _, _) = run_sans_io(
         &scheduler,
         &file_bytes,
-        clipped.bind_zone_stat(&key, max.func(), key.dtype(), &mut io),
+        (clipped.as_ref() as &dyn ZoneSource).bind_zone_stat(
+            &key,
+            max.func(),
+            key.dtype(),
+            &mut io,
+        ),
     )?;
     assert!(bound.is_some());
 

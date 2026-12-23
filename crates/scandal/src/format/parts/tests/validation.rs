@@ -50,14 +50,14 @@ impl LazyNode for OpenedChunk {
 #[test]
 fn expanded_roots_cannot_drop_request_deletes() {
     let leaf = ConstantLeaf::new(Scalar::from(0_i64), 4).into_plan();
-    let selected = Arc::new(Plan::Selected {
-        data: leaf.clone(),
-        restriction: RowRestriction::Include(RowSet::from_range(0..3)),
-    });
-    let deleted = Arc::new(Plan::Deleted {
-        data: leaf.clone(),
-        deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_range(2..3))),
-    });
+    let selected = Arc::new(Plan::selected(
+        leaf.clone(),
+        RowRestriction::Include(RowSet::from_range(0..3)),
+    ));
+    let deleted = Arc::new(Plan::deleted(
+        leaf.clone(),
+        Arc::new(ResolvedDeleteSource::new(RowSet::from_range(2..3))),
+    ));
     let request = ScanRequest::new(None, Emit::project_all(&int())).with_deletes(Arc::new(
         ResolvedDeleteSource::new(RowSet::from_range(1..2)),
     ));

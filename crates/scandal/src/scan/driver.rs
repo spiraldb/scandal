@@ -5,6 +5,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 use vortex_session::VortexSession;
 
@@ -16,8 +17,10 @@ use crate::morsel::ConjunctEwmaTable;
 use crate::operator::scan::ScanRequest;
 use crate::plan::Emit;
 use crate::plan::Plan;
+use crate::scan::compute::OutputBatch;
 use crate::split::SplitterBuilder;
-use crate::sync::OrderBuffer;
+use crate::sync::order_buffer::Portion;
+use crate::sync::{ByteWeighted, OrderBuffer};
 use vortex_error::VortexResult;
 
 use super::worker::ScanWorker;
@@ -28,9 +31,6 @@ mod participation;
 pub use participation::ScanLease;
 pub(super) use participation::WorkerRegistration;
 mod plan;
-mod segments;
-pub(in crate::scan) use segments::OrderedBatch;
-use segments::OutputSegmentBuffer;
 mod shared_scan;
 pub use builder::ScanBuilder;
 pub use options::{EvidencePolicy, ScanOptions};
@@ -40,7 +40,62 @@ pub(super) use shared_scan::{DeferredInputProgressGuard, ResultDelivery, SharedS
 
 mod priority;
 pub(super) use priority::SubtreeRank;
-pub use priority::SubtreeRanking;
+pub(crate) use priority::SubtreeRanking;
+
+/// Ordered output payload stored in [`OrderBuffer`].
+#[derive(Debug)]
+pub(crate) enum OrderedBatch {
+    Whole(ArrayRef),
+    Page { batch: OutputBatch, terminal: bool },
+}
+
+impl From<ArrayRef> for OrderedBatch {
+    fn from(array: ArrayRef) -> Self {
+        Self::Whole(array)
+    }
+}
+
+impl ByteWeighted for OrderedBatch {
+    fn byte_weight(&self) -> usize {
+        match self {
+            Self::Whole(a) => a.byte_weight(),
+            Self::Page { batch, .. } => batch.byte_weight(),
+        }
+        .max(size_of::<Self>())
+    }
+}
+
+impl OrderedBatch {
+    pub(super) fn is_terminal(&self) -> bool {
+        !matches!(
+            self,
+            Self::Page {
+                terminal: false,
+                ..
+            }
+        )
+    }
+
+    pub(in crate::scan) fn claim(&mut self, remaining: u64) -> Portion<Self> {
+        let Self::Page { batch, terminal } = self else {
+            return Portion::Whole;
+        };
+        debug_assert_eq!(batch.len() as u64, remaining);
+        if let Some(first) = batch.take_prefix() {
+            Portion::Prefix {
+                rows: first.len() as u64,
+                payload: Self::Page {
+                    batch: first,
+                    terminal: false,
+                },
+            }
+        } else if *terminal {
+            Portion::Whole
+        } else {
+            Portion::EndPage
+        }
+    }
+}
 
 /// Output ordering contract for `Scan`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -53,17 +108,6 @@ pub enum ScanOrder {
     /// preserving `OrderBuffer` + `RowLimit` early-stop semantics (`ORDER BY col DESC LIMIT k` on
     /// ascending-sorted zones).
     ReverseRowOrdered,
-}
-
-/// Scheduling preference independent of the output order and row coordinates.
-/// Set on [ScanBuilder::with_traversal_policy] for one execution.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum TraversalPolicy {
-    /// Use available subtree and zone rankings when the query permits reordering.
-    #[default]
-    Adaptive,
-    /// Ignore rankings. Concurrent work may still finish out of input order.
-    Unranked,
 }
 
 impl ScanOrder {
@@ -119,7 +163,6 @@ pub(super) enum OutputControl {
     },
     RowOrdered {
         buffer: Arc<OrderBuffer<OrderedBatch>>,
-        segments: Option<Arc<OutputSegmentBuffer>>,
         reverse_row_count: Option<u64>,
     },
 }
@@ -130,13 +173,6 @@ impl OutputControl {
         match self {
             Self::Unordered { limit } => limit.as_deref(),
             Self::RowOrdered { .. } => None,
-        }
-    }
-
-    pub(super) fn segments(&self) -> Option<&Arc<OutputSegmentBuffer>> {
-        match self {
-            Self::RowOrdered { segments, .. } => segments.as_ref(),
-            Self::Unordered { .. } => None,
         }
     }
 
@@ -398,38 +434,17 @@ impl Scan {
             .any(Option::is_some)
     }
 
-    /// Each emitted batch is one complete physical segment. A host applying
-    /// a segment-local operation must preserve these batch boundaries.
-    #[must_use]
-    pub fn has_output_segments(&self) -> bool {
-        self.shared_scan.output.segments().is_some()
-    }
-
     /// Returns `true` when the scan ranks subtrees before visiting them.
     #[must_use]
     pub const fn has_subtree_ranking(&self) -> bool {
         self.traversal.subtree_ranking.is_some()
     }
 
-    /// Returns `true` when an external consumer (such as a TopK operator) feeds
-    /// back from emitted scan batches to tighten pruning on remaining work.
-    ///
-    /// Unlike [`Self::has_result_feedback`], one-shot dynamic filters (such as a
-    /// HashJoin build-side bloom or min/max filter) do not consume emitted probe
-    /// batches as feedback, so output batch coalescing can remain active.
-    #[must_use]
-    pub fn has_external_feedback(&self) -> bool {
-        self.traversal
-            .subtree_ranking
-            .as_ref()
-            .is_some_and(|p| p.external_feedback)
-    }
-
     /// Return early batches promptly when a consumer can use them to
     /// eliminate later work. A static visitation preference has no such need.
     #[must_use]
     pub fn has_result_feedback(&self) -> bool {
-        self.has_dynamic_filters() || self.has_external_feedback()
+        self.has_dynamic_filters()
     }
 
     /// Returns the scan's shared [`ConjunctEwmaTable`].
@@ -551,13 +566,7 @@ impl Scan {
                 .shared_scan
                 .output
                 .order_buffer()
-                .map_or(0, |buffer| buffer.buffered_bytes())
-                .saturating_add(
-                    self.shared_scan
-                        .output
-                        .segments()
-                        .map_or(0, |s| s.buffered_bytes()),
-                ),
+                .map_or(0, |buffer| buffer.buffered_bytes()),
             scheduler: self.shared_scan.scheduler.resource_snapshot(),
             active_segment_bytes: budget.map(|b| b.active_bytes()),
             resident_segment_bytes: budget.map(|b| b.resident_bytes()),
@@ -612,12 +621,8 @@ impl Scan {
 
 impl SharedScan {
     fn queued_delivery(&self) -> usize {
-        let Some(buffer) = self.output.order_buffer() else {
-            return 0;
-        };
-        let queued = buffer.queued_spans();
-        queued.saturating_add(usize::from(
-            self.output.segments().is_some_and(|s| s.has_pending()),
-        ))
+        self.output
+            .order_buffer()
+            .map_or(0, |buffer| buffer.queued_spans())
     }
 }

@@ -239,10 +239,9 @@ fn contains_async_leaf(plan: &Plan) -> bool {
                         .any(|(_, child)| contains_async_leaf(child.as_ref()))
                 })
         }
-        Plan::Zoned { data, .. }
-        | Plan::Indexed { data, .. }
-        | Plan::Selected { data, .. }
-        | Plan::Deleted { data, .. } => contains_async_leaf(data),
+        Plan::Zoned { data, .. } | Plan::Indexed { data, .. } | Plan::Visibility { data, .. } => {
+            contains_async_leaf(data)
+        }
         Plan::Dict { codes, values, .. } => {
             contains_async_leaf(codes) || contains_async_leaf(values)
         }

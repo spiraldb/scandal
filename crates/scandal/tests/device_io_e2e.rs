@@ -513,7 +513,6 @@ fn encode_i64s(vals: &[i64]) -> Vec<u8> {
 mod vortex_io_mocks {
     use super::*;
     use vortex_io::VortexReadAt;
-    use vortex_io::segments::{SegmentFuture, SegmentId, SegmentSource};
 
     pub(super) struct MockGpuVortexReadAt {
         pub(super) device: DeviceId,
@@ -557,17 +556,6 @@ mod vortex_io_mocks {
                     copies,
                 )))
             })
-        }
-    }
-
-    pub(super) struct MockHybridSegmentSource {
-        pub(super) segments: FxHashMap<SegmentId, BufferHandle>,
-    }
-
-    impl SegmentSource for MockHybridSegmentSource {
-        fn request(&self, id: SegmentId) -> SegmentFuture {
-            let found = self.segments.get(&id).cloned();
-            Box::pin(async move { found.ok_or_else(|| vortex_err!("unknown SegmentId({})", *id)) })
         }
     }
 }
@@ -1513,15 +1501,14 @@ mod tests {
 
     #[cfg(feature = "vortex-io")]
     #[test]
-    fn vortex_read_at_and_segment_source_drivers_preserve_device_buffers() -> VortexResult<()> {
-        use scandal::host::{SegmentSourceDriver, VortexReadAtDriver};
+    fn vortex_read_at_driver_preserves_device_buffers() -> VortexResult<()> {
+        use scandal::host::VortexReadAtDriver;
         use vortex_io::VortexReadAt;
-        use vortex_io::segments::{SegmentId, SegmentSource};
-        use vortex_io_mocks::{MockGpuVortexReadAt, MockHybridSegmentSource};
+        use vortex_io_mocks::MockGpuVortexReadAt;
 
         let host_copies = Arc::new(AtomicUsize::new(0));
 
-        // Part A: `VortexReadAtDriver` (`ByteRead::Range` via `Scan` + `ByteRead::Suffix` via `IoSession`)
+        // `VortexReadAtDriver` (`ByteRead::Range` via `Scan` + `ByteRead::Suffix` via `IoSession`)
         let scheduler_a = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let read_at_driver = VortexReadAtDriver::new();
         let vals_a: Vec<i64> = (1..=32).collect();
@@ -1581,89 +1568,10 @@ mod tests {
         let out_a = drive_scan(&scan_a, &read_at_driver, 2)?;
         assert_eq!(out_a, vals_a);
         assert_eq!(read_at_driver.total_gets(), 2);
-
-        // Part B: `SegmentSourceDriver` one-`ObjectId`-per-`SegmentId` (Device + Host hybrid segments)
-        let scheduler_b = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-        let seg_driver = SegmentSourceDriver::new();
-
-        let seg0_vals = [10_i64, 20, 30, 40];
-        let seg1_vals = [50_i64, 60, 70, 80];
-        let mut segments = FxHashMap::default();
-        segments.insert(
-            SegmentId::from(0_u32),
-            BufferHandle::new_device(MockDeviceBuffer::new(
-                DeviceId(0),
-                encode_i64s(&seg0_vals),
-                Alignment::new(64),
-                Arc::clone(&host_copies),
-            )),
-        );
-        segments.insert(
-            SegmentId::from(1_u32),
-            BufferHandle::new_host(
-                ByteBuffer::from(Bytes::from(encode_i64s(&seg1_vals))).aligned(Alignment::new(64)),
-            ),
-        );
-        let source: Arc<dyn SegmentSource> = Arc::new(MockHybridSegmentSource { segments });
-
-        let obj_s0 = seg_driver.register_segment(
-            &scheduler_b,
-            "hybrid_layout",
-            Arc::clone(&source),
-            SegmentId::from(0_u32),
-            Some(32),
-        );
-        let obj_s1 = seg_driver.register_segment(
-            &scheduler_b,
-            "hybrid_layout",
-            Arc::clone(&source),
-            SegmentId::from(1_u32),
-            Some(32),
-        );
-
-        let tbl_s0 = SingleColTable::new(
-            "x",
-            Arc::new(Plan::Leaf(PlacedI64Leaf::new(
-                obj_s0,
-                0,
-                4,
-                MemoryPlacement::Device(DeviceId(0)),
-                Alignment::new(64),
-            ))),
-        );
-        let struct_dt = tbl_s0.dtype().clone();
-        let c0 = Arc::new(Plan::Struct {
-            row_count: 4,
-            fields: tbl_s0,
-        });
-        let c1 = Arc::new(Plan::Struct {
-            row_count: 4,
-            fields: SingleColTable::new(
-                "x",
-                Arc::new(Plan::Leaf(PlacedI64Leaf::new(
-                    obj_s1,
-                    0,
-                    4,
-                    MemoryPlacement::Host,
-                    Alignment::new(64),
-                ))),
-            ),
-        });
-        let root_b = Plan::from_partitions(struct_dt, vec![c0, c1]);
-        let request_b = ScanRequest::project_columns(
-            root_b.dtype(),
-            None,
-            ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
-        )?;
-        let scan_b =
-            Scan::open_with_scheduler(root_b, request_b, scheduler_b, ScanOrder::RowOrdered)?;
-        let out_b = drive_scan(&scan_b, &seg_driver, 2)?;
-        assert_eq!(out_b, vec![10, 20, 30, 40, 50, 60, 70, 80]);
-        assert_eq!(seg_driver.total_requests(), 2);
         assert_eq!(
             host_copies.load(Ordering::Acquire),
             0,
-            "VortexReadAtDriver + SegmentSourceDriver must preserve DeviceBuffer with ZERO host copies"
+            "VortexReadAtDriver must preserve DeviceBuffer with ZERO host copies"
         );
         Ok(())
     }

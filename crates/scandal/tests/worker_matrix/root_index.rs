@@ -5,13 +5,12 @@ use parking_lot::Mutex;
 use std::ops::Range;
 use std::sync::Arc;
 
-use scandal::format::ExpansionRequest;
 use scandal::format::SubtreeDemand;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::{
-    BoundExpression, EvidenceCost, IndexEvidence, IoContext, LazyNode, PartitionSource, Plan,
-    RootIndex, RowIdLeaf, RowSet, SecondaryIndex, eq, lit, root,
+    BoundExpression, EvidenceCost, IndexEvidence, IoContext, PartitionSource, Plan, RootIndex,
+    RowIdLeaf, RowSet, SecondaryIndex, eq, lit, root,
 };
 use scandal::split::ResolvedDeleteSource;
 use vortex_array::ExecutionCtx;
@@ -95,29 +94,6 @@ fn only_demanded_regions_receive_physical_coordinates() -> VortexResult<()> {
 }
 
 #[derive(Debug)]
-struct Directory(Arc<Plan>);
-
-impl LazyNode for Directory {
-    fn resident_plan(&self) -> Option<&Arc<Plan>> {
-        Some(&self.0)
-    }
-
-    fn row_domain(&self) -> scandal::RowDomain {
-        scandal::RowDomain::Exact(4)
-    }
-    fn dtype(&self) -> &DType {
-        &ID
-    }
-    fn expand<'a>(
-        &'a self,
-        _: &'a ExpansionRequest,
-        _: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        panic!("resident directory must be traversed directly")
-    }
-}
-
-#[derive(Debug)]
 struct Unplaced;
 impl PartitionSource for Unplaced {
     fn partition_count(&self) -> usize {
@@ -172,9 +148,8 @@ fn an_exact_directory_cannot_place_unpositioned_children() -> VortexResult<()> {
             } else {
                 Plan::from_partition_source(Arc::new(Unplaced))
             };
-            let plan = Arc::new(Plan::Lazy(Arc::new(Directory(layout))));
             let index = Arc::new(ExcludePrefix::default());
-            let scan = Scan::builder(plan, request.clone(), ScanOrder::Unordered)?
+            let scan = Scan::builder(layout, request.clone(), ScanOrder::Unordered)?
                 .with_root_index(Arc::<ExcludePrefix>::clone(&index))
                 .start();
             let mut ctx = ExecutionCtx::new(scan.session().clone());
@@ -209,10 +184,10 @@ fn sparse_directory_selection_precedes_external_evidence() -> VortexResult<()> {
             1..CHILD_ROWS,
             CHILD_ROWS + 1..source.row_domain().estimated_rows(),
         ]);
-        let plan = Arc::new(Plan::Deleted {
-            data: Arc::new(Plan::zoned(source, Arc::new(Unopened))),
-            deletes: Arc::new(ResolvedDeleteSource::new(deletes)),
-        });
+        let plan = Arc::new(Plan::deleted(
+            Arc::new(Plan::zoned(source, Arc::new(Unopened))),
+            Arc::new(ResolvedDeleteSource::new(deletes)),
+        ));
         let index = Arc::new(ExcludePrefix::default());
         let scan = Scan::builder(plan, request.clone(), ScanOrder::ReverseRowOrdered)?
             .with_root_index(Arc::<ExcludePrefix>::clone(&index))

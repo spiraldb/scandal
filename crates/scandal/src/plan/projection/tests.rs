@@ -113,7 +113,6 @@ fn mixed_list_partitions_project_x_without_remapping_elements() -> VortexResult<
             reverse_rows: false,
             output_max_rows: None,
             split_chunked_output: false,
-            delivery_row_ends: None,
             session: WORKER_SESSION.clone(),
         }),
         conjunct_dyn_gens: None,

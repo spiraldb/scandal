@@ -401,22 +401,22 @@ fn unsorted_multi_file_row_id_probe_vortex_and_parquet_with_deletes_and_coalesci
     let vx_plan =
         open_vortex_zoned_plan(&vx_sess, &scheduler, vx_obj, &vx_bytes, &[FieldOrdinal(0)])?;
     // Mark row 500 in Vortex file 0 as deleted via `Plan::Deleted`!
-    let vx_deleted = Arc::new(Plan::Deleted {
-        data: vx_plan,
-        deletes: Arc::new(StaticDeleteRow {
+    let vx_deleted = Arc::new(Plan::deleted(
+        vx_plan,
+        Arc::new(StaticDeleteRow {
             deleted: RowSet::from_indices(vec![500])?,
         }),
-    });
+    ));
     let pq_plan = open_parquet_plan(&pq_sess, &scheduler, pq_obj, &pq_bytes)?;
     // Wrap multi-RowGroup `pq_plan` (`RG_ROWS = 2,048`) in `Plan::Deleted` with a deleted row in
     // RG 1 (`file_row = 2_500`, chunk-local offset `452` inside `2048..2560`), while keeping the
     // SAME chunk-local offset `452` in RG 0 (`file_row = 452`) LIVE!
-    let pq_deleted = Arc::new(Plan::Deleted {
-        data: pq_plan,
-        deletes: Arc::new(StaticDeleteRow {
+    let pq_deleted = Arc::new(Plan::deleted(
+        pq_plan,
+        Arc::new(StaticDeleteRow {
             deleted: RowSet::from_indices(vec![2_500])?,
         }),
-    });
+    ));
 
     let cache = ProbeCache::new(&scheduler, 8 << 20, 2 << 20);
     let mut probe = RandomProbe::open_files_with_cache(
@@ -690,12 +690,12 @@ fn non_ascending_composite_key_schema_and_deleted_key_filtering() -> VortexResul
     let pq_plan = open_parquet_plan(&pq_sess, &scheduler, obj, &pq_bytes)?;
     // Delete row `3_000` (in RG 1: `sub_id = (3000 % 7) * 100 = 400, tenant_id = 30_000`) while
     // keeping row `952` (`3000 - 2048 = 952`, same local offset in RG 0!) live!
-    let deleted_plan = Arc::new(Plan::Deleted {
-        data: pq_plan,
-        deletes: Arc::new(StaticDeleteRow {
+    let deleted_plan = Arc::new(Plan::deleted(
+        pq_plan,
+        Arc::new(StaticDeleteRow {
             deleted: RowSet::from_indices(vec![3_000])?,
         }),
-    });
+    ));
 
     // Non-ascending composite key schema: `[FieldOrdinal(1) (sub_id), FieldOrdinal(0) (tenant_id)]`!
     let rev_schema = KeySchema::composite(vec![FieldOrdinal(1), FieldOrdinal(0)], None);

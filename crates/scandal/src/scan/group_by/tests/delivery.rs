@@ -8,7 +8,6 @@ use vortex_array::aggregate_fn::fns::mean::Mean;
 
 use super::*;
 use crate::plan::FieldOrdinal;
-use crate::scan::TraversalPolicy;
 
 #[test]
 fn repeated_keys_merge_states_before_finalization() -> VortexResult<()> {
@@ -125,10 +124,14 @@ fn empty_input_only_has_a_global_group() -> VortexResult<()> {
         assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
         assert!(worker.finish_aggregates().is_err());
     }
-    for policy in [TraversalPolicy::Adaptive, TraversalPolicy::Unranked] {
-        let scan = Scan::builder(Arc::clone(&plan), scalar.clone(), ScanOrder::Unordered)?
-            .with_traversal_policy(policy)
-            .start_partials(NonZeroUsize::MIN)?;
+    for unranked in [false, true] {
+        let builder = Scan::builder(Arc::clone(&plan), scalar.clone(), ScanOrder::Unordered)?;
+        let scan = if unranked {
+            builder.without_ranking()
+        } else {
+            builder
+        }
+        .start_partials(NonZeroUsize::MIN)?;
         let mut worker = scan.worker();
         assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
         assert!(worker.take_accumulators().is_err());

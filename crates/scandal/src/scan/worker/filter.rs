@@ -168,6 +168,10 @@ impl ScanWorker {
                     continue;
                 }
                 ExactFilterPlan::AsyncLeaf(node, predicate, eval_rows) => {
+                    if !node.supports_decoded_filter() {
+                        cursor.advance();
+                        continue;
+                    }
                     let generation = self
                         .planner
                         .updates
@@ -176,7 +180,7 @@ impl ScanWorker {
                         .map(|updates| updates.version());
                     let mut task =
                         self.spawn_async_leaf_filter_task(node, eval_rows.clone(), predicate);
-                    // Keep immediate completions in this loop, including unsupported hooks.
+                    // Keep immediate completions in this loop.
                     // Only a suspended filter needs to own the morsel and its continuation.
                     let waker = Waker::from(Arc::clone(&self.wake_queue));
                     match task.poll(&mut Context::from_waker(&waker))? {
@@ -194,8 +198,7 @@ impl ScanWorker {
                             });
                             return Ok(());
                         }
-                        Poll::Ready(None) => {} // Leave the conjunct in the residual.
-                        Poll::Ready(Some(matched)) => {
+                        Poll::Ready(matched) => {
                             self.apply_async_leaf_filter(
                                 &mut execution,
                                 c_idx,

@@ -158,7 +158,10 @@ mod tests {
             let WindowSelection::Restricted(RowRestriction::Exclude(local)) = actual else {
                 unreachable!("partial exclusion")
             };
-            assert_eq!(local.selection_bytes(), 3 * size_of::<u64>());
+            assert!(matches!(
+                local.repr(),
+                crate::kernel::row_set::RowSetRepr::Indices(rows) if rows.len() == 3
+            ));
             assert!(local.contains(0) && local.contains(3) && local.contains(u64::MAX - 101));
         }
     }

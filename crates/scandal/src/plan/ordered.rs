@@ -93,11 +93,17 @@ impl Prefix {
         }
         match plan.as_ref() {
             Plan::Zoned { data, .. } | Plan::Indexed { data, .. } => self.visit(data, rows),
-            Plan::Selected { data, restriction } => {
+            Plan::Visibility {
+                data,
+                visibility: super::RowVisibility::Preloaded(restriction),
+            } => {
                 restriction.validate(data)?;
                 self.visit(data, restriction.apply(&rows))
             }
-            Plan::Deleted { data, deletes } => {
+            Plan::Visibility {
+                data,
+                visibility: super::RowVisibility::Deferred(deletes),
+            } => {
                 let Some(visible) = deletes.preloaded().visible(&rows) else {
                     vortex_bail!("ordered windows require preloaded deletes")
                 };

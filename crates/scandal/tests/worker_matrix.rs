@@ -288,12 +288,12 @@ fn million_child_limit_stops_mid_child_on_both_hosts() {
 #[test]
 fn ordered_limit_skips_deleted_children_without_opening_the_tail() {
     let children = Arc::new(MillionChildren::default());
-    let plan = Arc::new(Plan::Deleted {
-        data: Plan::from_partition_source(Arc::<MillionChildren>::clone(&children)),
-        deletes: Arc::new(scandal::split::ResolvedDeleteSource::new(
+    let plan = Arc::new(Plan::deleted(
+        Plan::from_partition_source(Arc::<MillionChildren>::clone(&children)),
+        Arc::new(scandal::split::ResolvedDeleteSource::new(
             scandal::plan::RowSet::from_range(0..CHILD_ROWS + 5),
         )),
-    });
+    ));
     let request = ScanRequest::new(None, scandal::plan::Emit::project_all(plan.dtype()));
     let scan = Scan::builder(plan, request, ScanOrder::RowOrdered)
         .expect("valid scan")
@@ -589,9 +589,6 @@ mod partials;
 #[path = "worker_matrix/payload.rs"]
 mod payload;
 
-#[path = "worker_matrix/segments.rs"]
-mod segments;
-
 #[path = "worker_matrix/coordination.rs"]
 mod coordination;
 
@@ -640,10 +637,7 @@ fn zoned_zero_estimate_still_discovers_rows_on_both_hosts() -> VortexResult<()> 
     let deletes = Arc::new(scandal::split::ResolvedDeleteSource::new(
         RowSet::from_range(0..1),
     ));
-    let deleted = Arc::new(Plan::Deleted {
-        data: Arc::clone(&plan),
-        deletes,
-    });
+    let deleted = Arc::new(Plan::deleted(Arc::clone(&plan), deletes));
     let scan = Scan::open(deleted, request.clone(), ScanOrder::Unordered)?;
     assert!(scan.worker().step().is_err());
     for host in [Host::Fixed, Host::Tokio] {

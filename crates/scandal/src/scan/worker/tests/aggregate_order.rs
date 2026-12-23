@@ -26,23 +26,29 @@ impl ZoneSource for LaterFact {
         }
     }
 
-    fn eval_aggregate<'a>(
+    fn eval_aggregates<'a>(
         &'a self,
-        request: &'a AggRequest,
+        requests: &'a [AggRequest],
         zones: &'a ZoneSelection,
         _: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
-        let partial = match self {
-            Self::Selectors if request.func().is::<First>() => {
-                Some(Scalar::primitive(7_i64, Nullability::Nullable))
-            }
-            Self::Selectors if request.func().is::<Last>() => {
-                Some(Scalar::primitive(8_i64, Nullability::Nullable))
-            }
-            Self::Max if request.func().is::<Max>() => Some(Scalar::from(9_i64)),
-            _ => None,
-        };
-        ready(Ok(vec![partial; zones.selected_count()])).boxed()
+    ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
+        let out = requests
+            .iter()
+            .map(|request| {
+                let partial = match self {
+                    Self::Selectors if request.func().is::<First>() => {
+                        Some(Scalar::primitive(7_i64, Nullability::Nullable))
+                    }
+                    Self::Selectors if request.func().is::<Last>() => {
+                        Some(Scalar::primitive(8_i64, Nullability::Nullable))
+                    }
+                    Self::Max if request.func().is::<Max>() => Some(Scalar::from(9_i64)),
+                    _ => None,
+                };
+                vec![partial; zones.selected_count()]
+            })
+            .collect();
+        ready(Ok(out)).boxed()
     }
 }
 
@@ -538,9 +544,6 @@ impl LazyNode for Manifest {
         } else {
             ExpansionScope::Container
         }
-    }
-    fn resident_plan(&self) -> Option<&Arc<Plan>> {
-        self.1.then_some(&self.0)
     }
     fn dtype(&self) -> &DType {
         self.0.dtype()

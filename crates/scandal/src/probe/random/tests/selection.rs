@@ -177,12 +177,12 @@ fn assert_middle_read(mut probe: RandomProbe, io: &IoScheduler, index: u32) -> V
 #[test]
 fn deleted_keys_leave_too_few_pages_for_whole_leaf_search() -> VortexResult<()> {
     let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-    let plan = Arc::new(Plan::Deleted {
-        data: paged_struct(&io),
-        deletes: Arc::new(ResolvedDeleteSource::new(
+    let plan = Arc::new(Plan::deleted(
+        paged_struct(&io),
+        Arc::new(ResolvedDeleteSource::new(
             RowSet::from_indices(vec![0, 2]).unwrap(),
         )),
-    });
+    ));
     let mut probe = RandomProbe::builder(plan, ColumnSelection::all(), Arc::clone(&io))
         .with_key_schema(KeySchema::sorted_primary(
             FieldOrdinal(0),

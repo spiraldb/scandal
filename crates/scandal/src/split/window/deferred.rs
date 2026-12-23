@@ -88,10 +88,7 @@ impl LazyNode for Window<dyn LazyNode> {
             let data = WindowedPlan::slice(&expanded, self.rows.clone())?;
             // A request-level mask belongs to the slice, not to the parent file.
             Ok(match request.deletes() {
-                Some(deletes) => Arc::new(Plan::Deleted {
-                    data,
-                    deletes: Arc::clone(deletes),
-                }),
+                Some(deletes) => Arc::new(Plan::deleted(data, Arc::clone(deletes))),
                 None => data,
             })
         })

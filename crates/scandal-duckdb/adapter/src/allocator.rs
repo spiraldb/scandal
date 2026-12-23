@@ -17,7 +17,7 @@ use std::sync::LazyLock;
 
 use allocator_api2::alloc::AllocError;
 use allocator_api2::alloc::Allocator;
-use scandal::budget::BufferPool;
+use crate::buffer_pool::BufferPool;
 use vortex::buffer::BufferAllocatorRef;
 
 use crate::cpp;

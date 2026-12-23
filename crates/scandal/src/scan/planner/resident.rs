@@ -323,10 +323,11 @@ mod tests {
                     .map(|proof| proof.expect("integer range proof"))
             };
             let proof = compile(Arc::clone(&snapshot))?;
-            let mask = EvidenceEvaluator::eval_compiled_proof_in_memory(
-                &CompiledProof::compile(proof.clone())?,
+            let mask = CompiledProof::compile(proof.clone())?.evaluate_bound(
                 &bounds,
-                |_, agg, dt| ZoneStats::bind_stat_array(&zones, &bounds, &dtype, agg, dt),
+                |slot, _| {
+                    ZoneStats::bind_stat_array(&zones, &bounds, &dtype, &slot.agg, &slot.stat_dtype)
+                },
                 &mut ctx,
             )?;
             let source = RegionProof {

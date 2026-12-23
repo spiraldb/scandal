@@ -98,115 +98,23 @@ pub use kernel::{
 };
 #[cfg(any(feature = "probe", feature = "merge"))]
 pub use kernel::{CompositeKeySpec, RowKey, RowKeyTable, RowKeyView, SortKeyColumn};
-pub use morsel::{
-    CanonicalSlots, ColumnCache, ConjunctEwmaTable, DictShortCircuit, ListReadState, ListRegime,
-};
+pub use morsel::{CanonicalSlots, ColumnCache, ConjunctEwmaTable};
 pub use plan::traits::{
     Accumulator, AccumulatorRef, AggRequest, AggregateArgs, AggregateDTypes, AggregateEmptyOptions,
     AggregateFn, AggregateFnId, AggregateFnRef, AggregateFnSatisfaction, AggregateFnVTable,
     AggregateFnVTableExt, ArrayExprExt, AsyncLeafNode, Between, BetweenOptions, BoundExpression,
-    BoundFieldExt, BoundProjection, ColumnSelection, ConjunctSatisfaction, DecodeContext,
-    DeleteSource, DynAccumulator, DynamicExprUpdates, DynamicExpression, DynamicExpressionOptions,
+    BoundFieldExt, ColumnSelection, ConjunctSatisfaction, DecodeContext, DeleteSource,
+    DynAccumulator, DynamicExprUpdates, DynamicExpression, DynamicExpressionOptions,
     DynamicExpressionSource, Emit, EvidenceCost, Expression, Field, FieldMask, FieldMaskExt,
     FieldName, FieldOrdinal, FieldPath, FieldPathSet, FieldSource, IndexEvidence, IoContext,
     KeySlice, Lambda, LazyNode, LeafNode, LowerBound, NumericalAggregateOpts, PartitionRowIndex,
     PartitionSource, PreloadedDeletes, ReadBuffers, ScalarFnExprExt, SecondaryIndex,
-    SeekGranularity, ShareId, SlotId, StrictComparison, UpperBound, ZoneBounds, ZoneSelection,
-    ZoneSource,
+    SeekGranularity, ShareId, StrictComparison, UpperBound, ZoneBounds, ZoneSelection, ZoneSource,
 };
 pub use plan::{
-    ConstantEvidenceSource, PinnedArcKey, Plan, RowDomain, RowRestriction, RowSpan,
+    ConstantEvidenceSource, PinnedArcKey, Plan, RowDomain, RowRestriction, RowSpan, RowVisibility,
     UnnestNullHandling, UnnestSpec,
 };
 pub use session::{ScanSession, ScanSessionExt};
 pub use split::{Split, Splitter, SplitterBuilder, SplitterProgress, SplitterState};
-pub use sync::{FlightTable, OrderBuffer, OrderedSpanCompletion, RowLimit, Waiter};
-
-/// Unified Vortex scan engine selection across DataFusion, DuckDB, and benchmark CLIs.
-///
-/// Configured via the `VORTEX_SCAN` environment variable (`v1` or `v2`), with
-/// backwards-compatible fallback to legacy `VORTEX_SCAN_V2=1`.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum ScanEngineMode {
-    /// Legacy `LayoutReader`-based V1 scan.
-    #[default]
-    V1 = 1,
-    /// Planner-driven V2 scan (`vortex-scan::planning`).
-    V2 = 2,
-}
-
-impl ScanEngineMode {
-    /// Environment variable name controlling the default scan mode (`v1|v2`).
-    pub const ENV_VAR: &'static str = "VORTEX_SCAN";
-
-    /// Parses a scan mode string (`v1`, `v2`).
-    #[must_use]
-    pub fn parse_str(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "v1" | "1" => Some(Self::V1),
-            "v2" | "2" => Some(Self::V2),
-            _ => None,
-        }
-    }
-
-    /// Reads the scan mode from `VORTEX_SCAN` (falling back to legacy `VORTEX_SCAN_V2=1` if
-    /// `VORTEX_SCAN` is unset). Returns `None` if no env var is set.
-    #[must_use]
-    pub fn from_env_opt() -> Option<Self> {
-        if let Ok(val) = std::env::var(Self::ENV_VAR)
-            && let Some(mode) = Self::parse_str(&val)
-        {
-            return Some(mode);
-        }
-        if std::env::var("VORTEX_SCAN_V2").is_ok_and(|v| v == "1") {
-            return Some(Self::V2);
-        }
-        None
-    }
-
-    /// Reads the scan mode from the environment, defaulting to [`Self::V1`].
-    #[must_use]
-    pub fn from_env() -> Self {
-        Self::from_env_opt().unwrap_or(Self::V1)
-    }
-
-    /// Canonical string representation (`"v1"` or `"v2"`).
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::V1 => "v1",
-            Self::V2 => "v2",
-        }
-    }
-
-    /// Returns `true` for [`Self::V2`].
-    #[must_use]
-    pub const fn uses_v2(self) -> bool {
-        matches!(self, Self::V2)
-    }
-
-    /// Converts from the `repr(u8)` discriminant.
-    #[must_use]
-    pub const fn from_u8(v: u8) -> Self {
-        match v {
-            2 => Self::V2,
-            _ => Self::V1,
-        }
-    }
-}
-
-impl std::fmt::Display for ScanEngineMode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for ScanEngineMode {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse_str(s)
-            .ok_or_else(|| format!("invalid scan mode '{s}'; expected one of: v1, v2"))
-    }
-}
+pub use sync::{FlightTable, RowLimit, Waiter};

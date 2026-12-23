@@ -193,10 +193,10 @@ fn invalid_mappings_fail_before_projecting_selected_positions() {
         assert!(scan(mapping, leaf(vec![10, 11])).is_err());
     }
 
-    let deleted = Arc::new(Plan::Deleted {
-        data: leaf(vec![10, 11]),
-        deletes: Arc::new(StaticDeleteSource(RowSet::from_range(1..2))),
-    });
+    let deleted = Arc::new(Plan::deleted(
+        leaf(vec![10, 11]),
+        Arc::new(StaticDeleteSource(RowSet::from_range(1..2))),
+    ));
     let views = |offset| ListMapping::Views {
         offsets: leaf(vec![offset]),
         sizes: leaf(vec![1]),

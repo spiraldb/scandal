@@ -175,17 +175,14 @@ impl Splitter {
             }
             next = seg.root_row_range.end;
             let node_plan = match seg.deleted {
-                Some(del) if !del.is_empty() => Arc::new(Plan::Deleted {
-                    data: seg.plan,
-                    deletes: Arc::new(ResolvedDeleteSource::new(del)),
-                }),
+                Some(del) if !del.is_empty() => Arc::new(Plan::deleted(
+                    seg.plan,
+                    Arc::new(ResolvedDeleteSource::new(del)),
+                )),
                 _ => seg.plan,
             };
             children.push(match seg.restriction {
-                Some(restriction) => Arc::new(Plan::Selected {
-                    data: node_plan,
-                    restriction,
-                }),
+                Some(restriction) => Arc::new(Plan::selected(node_plan, restriction)),
                 None => node_plan,
             });
         }

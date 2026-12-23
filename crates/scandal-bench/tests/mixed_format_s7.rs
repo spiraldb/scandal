@@ -227,12 +227,12 @@ fn s7_mixed_format_vortex_parquet_iceberg_single_scan() {
             }
         }
     };
-    let ice_plan = Arc::new(Plan::Deleted {
-        data: ice_inner,
-        deletes: Arc::new(PosDeleteSource::preloaded(
+    let ice_plan = Arc::new(Plan::deleted(
+        ice_inner,
+        Arc::new(PosDeleteSource::preloaded(
             scandal::kernel::RowSet::from_indices(vec![1]).unwrap(),
         )),
-    });
+    ));
 
     let struct_dtype = DType::struct_(
         [("c0", DType::Primitive(PType::I32, Nullability::NonNullable))],

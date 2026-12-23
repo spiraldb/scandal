@@ -34,7 +34,7 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use vortex_error::VortexResult;
 
-pub use self::directory::{Directory, FileCatalog, FileMetadataSink, FileSchemaPolicy};
+pub use self::directory::{Directory, FileCatalog, FileSchemaPolicy};
 pub use self::file_plan::ExpandedFile;
 pub use self::footer::FooterLayout;
 pub use self::index::{IndexProbeCounters, IndexProbeSnapshot};

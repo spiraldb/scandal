@@ -151,7 +151,7 @@ impl DeleteSource for ResolvedKeepDeleteSource {
 /// shifting row coordinates between local `0..win_len` and parent `window.start..window.end` on
 /// lazy `fetch_deleted` so lazy `Plan::Deleted` nodes are never stripped by [`WindowedPlan::slice`].
 #[derive(Debug)]
-pub struct WindowedDeleteSource {
+pub(crate) struct WindowedDeleteSource {
     deletes: Arc<dyn DeleteSource>,
     window: Range<u64>,
 }
@@ -180,7 +180,7 @@ impl DeleteSource for WindowedDeleteSource {
 
 /// [`LeafNode`] restricted to a contiguous sub-window `[window.start .. window.end)` of `leaf`.
 #[derive(Debug)]
-pub struct WindowedLeaf {
+pub(crate) struct WindowedLeaf {
     leaf: Arc<dyn LeafNode>,
     window: Range<u64>,
 }
@@ -314,7 +314,7 @@ impl LeafNode for WindowedLeaf {
 
 /// Lazy $O(K)$ [`FieldSource`] wrapper restricting projected field plans to `window`.
 #[derive(Debug)]
-pub struct WindowedFieldSource {
+pub(crate) struct WindowedFieldSource {
     parent_rows: u64,
     fields: Arc<dyn FieldSource>,
     window: Range<u64>,
@@ -464,17 +464,6 @@ impl FieldSource for WindowedFieldSource {
         Ok(self.validity_cache.get().map_or(sliced, Clone::clone))
     }
 
-    fn field_groups(&self, masks: &[FieldMask]) -> VortexResult<Vec<crate::plan::FieldGroup>> {
-        let groups = self.fields.field_groups(masks)?;
-        Ok(groups
-            .into_iter()
-            .map(|g| crate::plan::FieldGroup {
-                field_indices: g.field_indices,
-                leaf: Arc::new(WindowedLeaf::new(g.leaf, self.window.clone())),
-            })
-            .collect())
-    }
-
     fn object_ids(&self) -> Option<Vec<crate::io::ObjectId>> {
         self.fields.object_ids()
     }
@@ -552,14 +541,20 @@ impl WindowedPlan {
                 }
             }
             Plan::Indexed { data, .. } => Self::slice(data, clamped)?,
-            Plan::Selected { data, restriction } => {
+            Plan::Visibility {
+                data,
+                visibility: crate::plan::RowVisibility::Preloaded(restriction),
+            } => {
                 restriction.validate(data)?;
-                Arc::new(Plan::Selected {
-                    data: Self::slice(data, clamped.clone())?,
-                    restriction: restriction.local(RowSpan::new(clamped)),
-                })
+                Arc::new(Plan::selected(
+                    Self::slice(data, clamped.clone())?,
+                    restriction.local(RowSpan::new(clamped)),
+                ))
             }
-            Plan::Deleted { data, deletes } => {
+            Plan::Visibility {
+                data,
+                visibility: crate::plan::RowVisibility::Deferred(deletes),
+            } => {
                 let sliced_data = Self::slice(data, clamped.clone())?;
                 match deletes.preloaded() {
                     PreloadedDeletes::Excluded(mask) => {
@@ -567,10 +562,10 @@ impl WindowedPlan {
                         if local_del.is_empty() {
                             sliced_data
                         } else {
-                            Arc::new(Plan::Deleted {
-                                data: sliced_data,
-                                deletes: Arc::new(ResolvedDeleteSource::new(local_del)),
-                            })
+                            Arc::new(Plan::deleted(
+                                sliced_data,
+                                Arc::new(ResolvedDeleteSource::new(local_del)),
+                            ))
                         }
                     }
                     PreloadedDeletes::Included(keep) => {
@@ -578,16 +573,16 @@ impl WindowedPlan {
                         if local_keep.len() == win_len {
                             sliced_data
                         } else {
-                            Arc::new(Plan::Deleted {
-                                data: sliced_data,
-                                deletes: Arc::new(ResolvedKeepDeleteSource::new(local_keep)),
-                            })
+                            Arc::new(Plan::deleted(
+                                sliced_data,
+                                Arc::new(ResolvedKeepDeleteSource::new(local_keep)),
+                            ))
                         }
                     }
-                    PreloadedDeletes::Lazy => Arc::new(Plan::Deleted {
-                        data: sliced_data,
-                        deletes: Arc::new(WindowedDeleteSource::new(Arc::clone(deletes), clamped)),
-                    }),
+                    PreloadedDeletes::Lazy => Arc::new(Plan::deleted(
+                        sliced_data,
+                        Arc::new(WindowedDeleteSource::new(Arc::clone(deletes), clamped)),
+                    )),
                 }
             }
             Plan::Concat(PartitionSequence::OnDemand(seq)) => Plan::sequence_window(seq, clamped)?,
@@ -690,8 +685,7 @@ impl WindowedPlan {
             Plan::Dict { codes, .. } => Self::seek_granularity(codes),
             Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
-            | Plan::Selected { data, .. }
-            | Plan::Deleted { data, .. } => Self::seek_granularity(data),
+            | Plan::Visibility { data, .. } => Self::seek_granularity(data),
             Plan::Concat(seq @ PartitionSequence::OnDemand(_)) => {
                 if seq.partition_count() > 0
                     && let Ok(first) = seq.partition_plan(0, None)
@@ -724,8 +718,7 @@ impl WindowedPlan {
             Plan::Dict { codes, .. } => Self::split_advice(codes, masks),
             Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
-            | Plan::Selected { data, .. }
-            | Plan::Deleted { data, .. } => Self::split_advice(data, masks),
+            | Plan::Visibility { data, .. } => Self::split_advice(data, masks),
             Plan::Empty { .. }
             | Plan::Concat(_)
             | Plan::List { .. }
@@ -807,8 +800,7 @@ impl WindowedPlan {
             }
             Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
-            | Plan::Selected { data, .. }
-            | Plan::Deleted { data, .. } => Self::visit_objects(data, found),
+            | Plan::Visibility { data, .. } => Self::visit_objects(data, found),
             // Resolving descriptors just to guess the source can open pruned
             // partitions. Discover object IDs after selecting children instead.
             Plan::Concat(PartitionSequence::OnDemand(_)) => false,
@@ -973,10 +965,10 @@ mod tests {
         ))));
         let dict_plan = Arc::new(Plan::dict(codes_leaf, cached_vals, ShareId(1)));
         let zoned_plan = ConstantEvidenceSource::wrap(dict_plan, []);
-        let deleted_plan = Arc::new(Plan::Deleted {
-            data: zoned_plan,
-            deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_range(0..10))),
-        });
+        let deleted_plan = Arc::new(Plan::deleted(
+            zoned_plan,
+            Arc::new(ResolvedDeleteSource::new(RowSet::from_range(0..10))),
+        ));
         assert_eq!(
             WindowedPlan::discover_single_object(&deleted_plan),
             Some(obj_a)
@@ -1101,21 +1093,18 @@ mod tests {
 
         // 1. `PreloadedDeletes::Included` (`keep = {1, 4, 6, 8}`) sliced to `[3..9)`
         //    must retain ONLY `{4, 6, 8}` (never silently strip `Plan::Deleted`!).
-        let included_plan = Arc::new(Plan::Deleted {
-            data: Arc::clone(&base_leaf),
-            deletes: Arc::new(KeepOnlyDeleteSource {
+        let included_plan = Arc::new(Plan::deleted(
+            Arc::clone(&base_leaf),
+            Arc::new(KeepOnlyDeleteSource {
                 keep: RowSet::from_indices(vec![1, 4, 6, 8]).unwrap(),
             }),
-        });
+        ));
         let sliced_included = WindowedPlan::slice(&included_plan, 3..9)?;
         assert_eq!(drain_scan_u64(sliced_included), vec![4, 6, 8]);
 
         // 2. `PreloadedDeletes::Lazy` (deletes odd parent rows `{1, 3, 5, 7, 9}`) sliced to `[3..8)`
         //    must shift local `0..5` -> parent `3..8`, delete `{3, 5, 7}`, and emit `{4, 6}`!
-        let lazy_plan = Arc::new(Plan::Deleted {
-            data: base_leaf,
-            deletes: Arc::new(LazyOddDeleteSource),
-        });
+        let lazy_plan = Arc::new(Plan::deleted(base_leaf, Arc::new(LazyOddDeleteSource)));
         let sliced_lazy = WindowedPlan::slice(&lazy_plan, 3..8)?;
         assert_eq!(drain_scan_u64(sliced_lazy), vec![4, 6]);
         Ok(())

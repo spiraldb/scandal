@@ -6,14 +6,14 @@ use std::ops::Range;
 
 use super::{PartitionSequence, Plan};
 #[cfg(feature = "merge")]
-use super::{PreloadedDeletes, RowRestriction, RowSpan};
+use super::{PreloadedDeletes, RowRestriction, RowSpan, RowVisibility};
 
 impl Plan {
     /// Cheap whole-input certificate, cached at stored partition boundaries.
     /// This says nothing about predicates, ordering or column identity.
     pub(crate) fn proves_all_rows_visible(&self) -> bool {
         match self {
-            Self::Selected { .. } | Self::Deleted { .. } => false,
+            Self::Visibility { .. } => false,
             Self::Lazy(node) => {
                 node.proves_all_rows_visible() && node.row_domain().exact_rows().is_some()
             }
@@ -79,7 +79,10 @@ impl Plan {
             Self::Zoned { data, .. } | Self::Indexed { data, .. } => {
                 data.visible_in(rows, count, remaining)
             }
-            Self::Selected { data, restriction } => {
+            Self::Visibility {
+                data,
+                visibility: RowVisibility::Preloaded(restriction),
+            } => {
                 let (RowRestriction::Include(mask) | RowRestriction::Exclude(mask)) = restriction;
                 if mask.bounds().is_some_and(|bounds| bounds.end > count) {
                     return false;
@@ -90,7 +93,10 @@ impl Plan {
                 };
                 visible && data.visible_in(rows, count, remaining)
             }
-            Self::Deleted { data, deletes } => {
+            Self::Visibility {
+                data,
+                visibility: RowVisibility::Deferred(deletes),
+            } => {
                 let visible = match deletes.preloaded() {
                     PreloadedDeletes::Excluded(mask) => !mask.overlaps_range(rows.clone()),
                     PreloadedDeletes::Included(keep) => keep.covers_range(rows.clone()),
@@ -112,10 +118,10 @@ mod tests {
     #[test]
     fn range_proofs_are_local_and_share_a_traversal_budget() {
         let leaf = RowIdLeaf::new(0, 3).into_plan();
-        let selected = Arc::new(Plan::Selected {
-            data: leaf.clone(),
-            restriction: RowRestriction::Include(RowSet::from_range(0..2)),
-        });
+        let selected = Arc::new(Plan::selected(
+            leaf.clone(),
+            RowRestriction::Include(RowSet::from_range(0..2)),
+        ));
         let empty = Arc::new(Plan::Empty {
             dtype: leaf.dtype().clone(),
         });
@@ -132,10 +138,10 @@ mod tests {
                 );
             }
         }
-        let all = Arc::new(Plan::Selected {
-            data: leaf.clone(),
-            restriction: RowRestriction::Exclude(RowSet::empty()),
-        });
+        let all = Arc::new(Plan::selected(
+            leaf.clone(),
+            RowRestriction::Exclude(RowSet::empty()),
+        ));
         let wide = Plan::from_partitions(leaf.dtype().clone(), vec![all; 100]);
         assert!(!wide.proves_visible_range(0..300));
         assert!(wide.proves_visible_range(297..300));
