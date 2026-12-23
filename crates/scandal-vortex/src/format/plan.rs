@@ -35,11 +35,11 @@ impl VortexFileNode {
         let stats = if io
             .scheduler()
             .budget()
-            .is_some_and(|b| b.accountant().is_some())
+            .is_none_or(|b| b.allows_file_retention())
         {
-            Arc::new(DecodedZoneStatsCache::new())
-        } else {
             Arc::clone(&self.zone_stats)
+        } else {
+            Arc::new(DecodedZoneStatsCache::new())
         };
         let decoded_cache = request.scan_extension::<DecodedSegmentCache>();
         let state = VortexSharedState::with_shared_segments(Arc::clone(&self.resident_segments))

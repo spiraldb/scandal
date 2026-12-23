@@ -7,9 +7,10 @@ use vortex_layout::layouts::dict::Dict;
 use vortex_layout::{LayoutId, LayoutRef};
 
 use scandal::PinnedArcKey;
+use scandal::cache::SegmentCacheTier;
 use scandal::plan::Plan;
 
-use crate::registry::{DictCacheKey, SegmentCacheTier, VortexLayoutLowerer, VortexLowerCx};
+use crate::registry::{DictCacheKey, VortexLayoutLowerer, VortexLowerCx};
 
 /// `VortexLayoutLowerer` for Vortex `DictLayout` (`vortex.dict`).
 ///
@@ -40,29 +41,16 @@ impl VortexLayoutLowerer for DictLowerer {
             .is_none_or(|w| w.start == 0 && w.end >= layout.row_count());
         let single_flat_codes = crate::splits::is_single_flat(&codes_layout)?;
         let shared_values = !is_full_window || !single_flat_codes;
-        // Multi-chunk file-wide dictionaries (`!single_flat_codes`) pin in
-        // `DecodedSegmentCache::pinned`; sub-windowed single-flat `DictLayout` chunks
-        // (`!is_full_window && single_flat_codes`) use the FIFO-bounded `transient` tier
-        // with `scope_retain = true` so sibling sub-windows never re-read or re-decode
-        // `values` without pinning gigabytes across multi-file scans.
-        let cache_tier = if !single_flat_codes {
-            SegmentCacheTier::Pinned
-        } else if !is_full_window {
-            SegmentCacheTier::Transient
-        } else {
-            SegmentCacheTier::None
-        };
         let (share_id, values) = cx.shared_state().get_or_try_insert_dict(dict_key, || {
             // `values` live in dictionary domain `0..D` (NOT parent row_window!).
             let values_cx = cx
                 .with_row_window(None)
                 .with_demand(None)
-                .with_object_identity(None);
-            let values_cx = match cache_tier {
-                SegmentCacheTier::Pinned => values_cx.with_retained_segments(),
-                SegmentCacheTier::Transient => values_cx.with_transient_segments(),
-                SegmentCacheTier::None => values_cx,
-            };
+                .with_object_identity(None)
+                .with_segment_cache_tier(SegmentCacheTier::dictionary_values(
+                    single_flat_codes,
+                    is_full_window,
+                ));
             let vals = values_cx.lower(&values_layout)?;
             Ok((cx.alloc_share_id(), vals))
         })?;

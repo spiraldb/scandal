@@ -7,15 +7,15 @@ use std::sync::{Arc, OnceLock, Weak};
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHasher};
 use vortex_array::buffer::BufferHandle;
-use vortex_error::VortexResult;
+use vortex_error::{VortexResult, vortex_ensure};
 use vortex_layout::LayoutRef;
 
+use scandal::cache::DecodedSegmentCache;
 use scandal::format::SubtreeDemand;
 use scandal::io::ObjectId;
-use scandal::plan::{FieldMask, FieldOrdinal, Plan, ShareId};
+use scandal::plan::{FieldMask, FieldOrdinal, Plan, ShareId, ZoneBounds};
 
 use super::DictCacheKey;
-use super::decoded_cache::DecodedSegmentCache;
 use super::zone_cache::DecodedZoneStatsCache;
 use crate::splits::SplitDemand;
 
@@ -254,6 +254,15 @@ impl VortexSharedState {
             return Ok(Arc::clone(windows));
         }
         let computed: Arc<[Range<u64>]> = Arc::from(compute()?);
+        // Public callbacks can populate the same index as StructLowerer.
+        // Validate once before publication. Empty layouts may retain their
+        // single zero-length struct window.
+        let rows = layout.row_count();
+        vortex_ensure!(
+            (rows == 0 && matches!(computed.as_ref(), [range] if *range == (0..0)))
+                || ZoneBounds::Ragged(Arc::clone(&computed)).covers(rows),
+            "Vortex split windows must partition all {rows} layout rows"
+        );
         guard.insert(
             key,
             (

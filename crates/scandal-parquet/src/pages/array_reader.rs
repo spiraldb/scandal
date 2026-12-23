@@ -40,11 +40,12 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_mask::AllOr;
 use vortex_temporal::datetime::{AnyTemporal, TemporalMetadata, TimeUnit as VortexTimeUnit};
 
+use scandal::cache::BoundaryPageCache;
 use scandal::plan::RowSet;
 
 use super::decompress::{
     FastSequentialPageReader, PageRangePlanner, PageStream, SharedBoundaryPageCache,
-    SparseChunkReader, row_set_overlaps_range, should_cache_boundary_page,
+    SparseChunkReader,
 };
 
 /// Single-column `PageReader` backed by [`SparseChunkReader`], `FastPageDecompressor`
@@ -234,12 +235,11 @@ impl PageReader for PooledColumnPageReader {
                     .unwrap_or(*rg_rows);
                 *next_page_idx += 1;
                 let cache = boundary_page_cache.as_deref().filter(|_| {
-                    should_cache_boundary_page(
-                        page_start,
-                        page_end,
+                    BoundaryPageCache::<Page>::should_cache(
+                        page_start..page_end,
                         *rg_rows,
                         window_range,
-                        Some((*first_needed_row, *last_needed_row)),
+                        Some(*first_needed_row..*last_needed_row),
                     )
                 });
                 let page = PageStream::indexed_page(reader, col_meta, *rg_rows, loc, cache)
@@ -1013,7 +1013,7 @@ fn drive_array_reader_over_bitmap(
                 continue;
             }
             let local_span = (c_start - window_range.start)..(c_end - window_range.start);
-            if row_set_overlaps_range(rows, local_span) {
+            if rows.overlaps_range(local_span) {
                 if let Some(last) = out.last_mut()
                     && last.end == c_start
                 {
