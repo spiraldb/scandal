@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, select};
 use futures::stream::{BoxStream, FuturesUnordered, StreamExt};
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
@@ -21,6 +21,7 @@ use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{Alignment, ByteBuffer, ByteBufferMut};
 use vortex_error::{SharedVortexResult, VortexResult, vortex_err};
 
+use crate::Waiter;
 use crate::io::{
     ByteRead, IoScheduler, ObjectId, PhysicalRead, PhysicalReadId, PhysicalReadResult,
 };
@@ -31,6 +32,26 @@ pub type HostIoBatchStream =
     BoxStream<'static, (PhysicalReadId, SharedVortexResult<PhysicalReadResult>)>;
 
 impl IoScheduler {
+    /// Drive up to `max_batch` reads for a blocked operation. If another driver
+    /// owns its reads or a grant is pending, wait for completion or new demand.
+    /// A zero batch size cannot make progress and returns an error.
+    pub async fn drive_or_wait(
+        self: &Arc<Self>,
+        driver: &dyn HostIoDriver,
+        max_batch: usize,
+        blocked: Waiter,
+    ) -> VortexResult<()> {
+        if max_batch == 0 {
+            return Err(vortex_err!("drive_or_wait requires a nonzero batch size"));
+        }
+        // Snapshot before dispatch so a grant refund during the drain wakes us.
+        let demand = self.driver_waiter();
+        if driver.drive_async(self, max_batch).await? == 0 {
+            let _ = select(blocked.wait(), demand.wait()).await;
+        }
+        Ok(())
+    }
+
     /// Drive one batch of reads, acknowledging every issued ID even if the
     /// batch is dropped mid-flight. Dropping a read future must cancel its I/O.
     pub async fn drive_reads<F>(
@@ -637,18 +658,49 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Weak};
 
+    use futures::FutureExt;
     use futures::future::{BoxFuture, pending};
     use std::task::{Context, Waker};
-    use vortex_buffer::Alignment;
-    use vortex_error::SharedVortexResult;
+    use vortex_array::buffer::BufferHandle;
+    use vortex_buffer::{Alignment, ByteBuffer};
+    use vortex_error::{SharedVortexResult, VortexResult, vortex_bail};
 
     use crate::io::{
-        ByteRead, DispatchPriority, FetchPriority, IoIntent, IoScheduler, MemoryPlacement,
-        ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, PhysicalReadId, PhysicalReadResult,
-        ReadTarget,
+        ByteRead, DispatchPriority, FetchPriority, IoIntent, IoLimits, IoScheduler,
+        MemoryPlacement, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, PhysicalReadId,
+        PhysicalReadResult, ReadBatchBuilder, ReadBatchStep, ReadTarget,
     };
 
     use super::{Bytes, HostIoDriver, LocalFileDriver, MemoryObjectDriver};
+
+    #[test]
+    fn zero_dispatch_observes_another_drivers_completion() -> VortexResult<()> {
+        for complete_before_drain in [false, true] {
+            let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+            let object = scheduler.register(ObjectSpec::nvme("shared", Some(64)));
+            let scope = scheduler.scope();
+            let mut session = scope.session();
+            let mut builder = ReadBatchBuilder::with_capacity(1);
+            builder.add_fetch(ReadTarget::new(object, ByteRead::range(0, 64)));
+            let batch = scope.submit_batch(&mut session, builder, FetchPriority::Normal);
+            let ReadBatchStep::Blocked(waiter) = batch.poll() else {
+                vortex_bail!("expected an outstanding read");
+            };
+
+            let mut reads = Vec::new();
+            assert_eq!(scheduler.take_reads(1, &mut reads), 1);
+            let driver = MemoryObjectDriver::new();
+            let mut progress = std::pin::pin!(scheduler.drive_or_wait(&driver, 128, waiter));
+            if !complete_before_drain {
+                assert!(progress.as_mut().now_or_never().is_none());
+            }
+            let payload = BufferHandle::new_host(ByteBuffer::full(42, 64));
+            scheduler.complete(reads[0].id, Ok(PhysicalReadResult::new(payload, None)));
+            assert!(matches!(progress.now_or_never(), Some(Ok(()))));
+            assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))));
+        }
+        Ok(())
+    }
 
     #[test]
     fn retired_memory_owners_can_observe_the_new_mapping() {
