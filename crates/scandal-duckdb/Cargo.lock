@@ -4003,7 +4003,7 @@ dependencies = [
  "itertools 0.14.0",
  "num-traits",
  "parking_lot",
- "paste",
+ "pastey",
  "prost",
  "reqwest",
  "rstest",

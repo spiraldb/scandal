@@ -36,7 +36,7 @@ bitvec = "1.0.1"
 itertools = "0.14.0"
 num-traits = "0.2.19"
 parking_lot = "0.12.5"
-paste = "1.0.15"
+pastey = "0.2.3"
 prost = "0.14"
 scandal = { path = "../../scandal", default-features = false }
 static_assertions = "1.1"
