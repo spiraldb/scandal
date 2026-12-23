@@ -1,39 +1,33 @@
 //! Thin `ScanArrayStream -> SendableRecordBatchStream` adapter for DataFusion.
 //!
-//! Converts Vortex [`ArrayRef`] batches to Arrow [`RecordBatch`]es in one pass using
-//! `execute_arrow_with_options` with a positional target and optional column permutation.
+//! Delegates Vortex -> Arrow batch export, positional target alignment, and column
+//! permutation to [`scandal_tokio::arrow_export`], adding DataFusion's schema
+//! reconciliation fallback and [`RecordBatchStream`] implementation.
 
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use arrow_array::{Array, RecordBatch, RecordBatchOptions, StructArray};
-use arrow_schema::{DataType, Field as ArrowField, Schema, SchemaRef};
+use arrow_array::RecordBatch;
+use arrow_schema::{Field as ArrowField, SchemaRef};
 use datafusion::common::{DataFusionError, Result as DfResult};
 use datafusion::execution::RecordBatchStream;
 use futures::Stream;
-use parking_lot::Mutex;
 use scandal_tokio::ScanArrayStream;
+use scandal_tokio::arrow_export::{ArrowBatchExport, dtype_matches_target};
 use vortex_array::dtype::DType;
 use vortex_array::stream::ArrayStream;
 use vortex_array::{ArrayRef, ExecutionCtx};
-use vortex_arrow::{ArrowExportOptions, ArrowSessionExt, CompactBuffers, ExecuteArrowExt};
+use vortex_arrow::{ArrowExportOptions, ArrowSessionExt, CompactBuffers};
 use vortex_session::VortexSession;
 
 use super::reconcile_batch;
 
-/// Arrow's target fields are positional. Invert the output permutation once,
-/// before export, and apply it to the exported buffers only after conversion.
+/// DataFusion wrapper over [`ArrowBatchExport`] adding placeholder synthesis and
+/// cast reconciliation on mismatched physical schemas.
 #[derive(Debug)]
 pub(crate) struct RowExport {
-    pub(super) schema: SchemaRef,
-    perm: Arc<[usize]>,
-    identity: bool,
-    target: Option<(ArrowField, DType)>,
-    /// Cached per-field aligned fallback target for pruned nested structs or
-    /// mismatched physical layouts so surviving sibling `VarBin` columns still
-    /// export zero-copy to `Utf8View`/`BinaryView` without per-batch casting.
-    fallback_target: Mutex<Option<(DType, ArrowField)>>,
+    inner: ArrowBatchExport,
 }
 
 impl RowExport {
@@ -43,81 +37,19 @@ impl RowExport {
         identity: bool,
         session: &VortexSession,
     ) -> Self {
-        let target = Self::physical_target(&schema, &perm, session);
         Self {
-            schema,
-            perm,
-            identity,
-            target,
-            fallback_target: Mutex::new(None),
+            inner: ArrowBatchExport::new(schema, perm, identity, session),
         }
     }
 
     pub(crate) fn identity(schema: SchemaRef, session: &VortexSession) -> Self {
-        let perm = (0..schema.fields().len()).collect();
-        Self::new(schema, perm, true, session)
+        Self {
+            inner: ArrowBatchExport::identity(schema, session),
+        }
     }
 
-    fn physical_target(
-        schema: &SchemaRef,
-        perm: &[usize],
-        session: &VortexSession,
-    ) -> Option<(ArrowField, DType)> {
-        if perm.len() != schema.fields().len() {
-            return None;
-        }
-        let mut fields = vec![None; perm.len()];
-        let mut count = 0;
-        for (field, &slot) in schema.fields().iter().zip(perm) {
-            let physical = fields.get_mut(slot)?;
-            if physical.get_or_insert_with(|| Arc::clone(field)) != field {
-                return None;
-            }
-            count = count.max(slot + 1);
-        }
-        let physical = fields.into_iter().take(count).collect::<Option<Vec<_>>>()?;
-        let field = ArrowField::new_struct("", physical, false);
-        let dtype = session.arrow().from_arrow_field(&field).ok()?;
-        Some((field, dtype))
-    }
-
-    fn cached_aligned_target(&self, actual: &DType, session: &VortexSession) -> Option<ArrowField> {
-        {
-            let guard = self.fallback_target.lock();
-            if let Some((cached_dt, cached_field)) = guard.as_ref()
-                && cached_dt == actual
-            {
-                return Some(cached_field.clone());
-            }
-        }
-        let built = self.build_aligned_target(actual, session)?;
-        *self.fallback_target.lock() = Some((actual.clone(), built.clone()));
-        Some(built)
-    }
-
-    fn build_aligned_target(&self, actual: &DType, session: &VortexSession) -> Option<ArrowField> {
-        let sf = actual.as_struct_fields_opt()?;
-        let mut aligned_fields = Vec::with_capacity(sf.nfields());
-        for (slot, (vx_name, vx_dt)) in sf.names().iter().zip(sf.fields()).enumerate() {
-            let desired = self
-                .target
-                .as_ref()
-                .and_then(|(tf, _)| match tf.data_type() {
-                    DataType::Struct(fields) => fields
-                        .get(slot)
-                        .filter(|f| f.name() == vx_name.as_ref())
-                        .map(Arc::as_ref),
-                    _ => None,
-                })
-                .or_else(|| self.schema.field_with_name(vx_name.as_ref()).ok());
-            let aligned = align_field_to_desired(vx_name.as_ref(), &vx_dt, desired, session)?;
-            aligned_fields.push(Arc::new(aligned));
-        }
-        Some(ArrowField::new_struct(
-            "",
-            aligned_fields,
-            actual.is_nullable(),
-        ))
+    pub(super) fn schema(&self) -> &SchemaRef {
+        self.inner.schema()
     }
 
     pub(crate) fn export(
@@ -126,107 +58,14 @@ impl RowExport {
         opts: &ArrowExportOptions,
         ctx: &mut ExecutionCtx,
     ) -> DfResult<RecordBatch> {
-        if self.perm.is_empty() {
-            return RecordBatch::try_new_with_options(
-                Arc::clone(&self.schema),
-                vec![],
-                &RecordBatchOptions::new().with_row_count(Some(array.len())),
-            )
-            .map_err(Into::into);
-        }
-        if let Some((field, dtype)) = &self.target
-            && dtype_matches_target(array.dtype(), dtype)
-        {
-            return array_to_record_batch(
-                array,
-                &self.schema,
-                Some(field),
-                Some(&self.perm),
-                opts,
-                ctx,
-            );
-        }
-        // Pruned nested structs require placeholder synthesis, and probe layouts
-        // may have a different physical field order. Build and cache a per-field
-        // aligned Arrow target so surviving sibling VarBin columns still export
-        // directly to Utf8View/BinaryView without per-batch arrow_cast::cast.
-        let raw = if array.dtype().is_struct() {
-            let aligned = self.cached_aligned_target(array.dtype(), ctx.session());
-            array_to_record_batch(array, &self.schema, aligned.as_ref(), None, opts, ctx)?
-        } else {
-            let col = array
-                .execute_arrow_with_options(None, opts, ctx)
-                .map_err(crate::provider::vortex_to_df_err)?;
-            let field = ArrowField::new("value", col.data_type().clone(), col.is_nullable());
-            RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![col])?
-        };
-        reconcile_batch(raw, &self.schema, &self.perm, self.identity)
-    }
-}
-
-fn align_field_to_desired(
-    vx_name: &str,
-    vx_dt: &DType,
-    desired: Option<&ArrowField>,
-    session: &VortexSession,
-) -> Option<ArrowField> {
-    if let Some(desired_field) = desired {
-        if session
-            .arrow()
-            .from_arrow_field(desired_field)
-            .is_ok_and(|target_dt| dtype_matches_target(vx_dt, &target_dt))
-        {
-            return Some(desired_field.clone());
-        }
-        if let (DType::Struct(vx_sub, vx_null), DataType::Struct(desired_sub)) =
-            (vx_dt, desired_field.data_type())
-        {
-            let mut sub_fields = Vec::with_capacity(vx_sub.nfields());
-            for (sub_name, sub_dt) in vx_sub.names().iter().zip(vx_sub.fields()) {
-                let desired_child = desired_sub
-                    .iter()
-                    .find(|f| f.name() == sub_name.as_ref())
-                    .map(Arc::as_ref);
-                let aligned_child =
-                    align_field_to_desired(sub_name.as_ref(), &sub_dt, desired_child, session)?;
-                sub_fields.push(Arc::new(aligned_child));
-            }
-            return Some(
-                ArrowField::new_struct(
-                    vx_name,
-                    sub_fields,
-                    desired_field.is_nullable() || vx_null.is_nullable(),
-                )
-                .with_metadata(desired_field.metadata().clone()),
-            );
-        }
-    }
-    session.arrow().to_arrow_field(vx_name, vx_dt).ok()
-}
-
-/// Checks whether `actual` can be exported directly into an Arrow field with Vortex type `target`.
-///
-/// Allows `actual.is_nullable() && !target.is_nullable()` because `vortex-arrow` validates
-/// `field.is_nullable() || arrow_field.null_count() == 0` on export, returning an error if any
-/// null is actually present while exporting all-valid nullable arrays zero-copy.
-fn dtype_matches_target(actual: &DType, target: &DType) -> bool {
-    if actual == target {
-        return true;
-    }
-    match (actual, target) {
-        (DType::Struct(a_fields, _), DType::Struct(t_fields, _)) => {
-            a_fields.names() == t_fields.names()
-                && a_fields.fields().len() == t_fields.fields().len()
-                && a_fields
-                    .fields()
-                    .zip(t_fields.fields())
-                    .all(|(af, tf)| dtype_matches_target(&af, &tf))
-        }
-        (DType::List(a_elem, _), DType::List(t_elem, _)) => dtype_matches_target(a_elem, t_elem),
-        (DType::FixedSizeList(a_elem, a_size, _), DType::FixedSizeList(t_elem, t_size, _)) => {
-            a_size == t_size && dtype_matches_target(a_elem, t_elem)
-        }
-        _ => actual.eq_ignore_nullability(target),
+        self.inner.export_with(
+            array,
+            opts,
+            ctx,
+            crate::provider::vortex_to_df_err,
+            DataFusionError::from,
+            reconcile_batch,
+        )
     }
 }
 
@@ -239,39 +78,15 @@ pub fn array_to_record_batch(
     export_opts: &ArrowExportOptions,
     exec_ctx: &mut ExecutionCtx,
 ) -> DfResult<RecordBatch> {
-    let arrow_arr = array
-        .execute_arrow_with_options(target_struct_field, export_opts, exec_ctx)
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let sa = arrow_arr
-        .as_any()
-        .downcast_ref::<StructArray>()
-        .ok_or_else(|| {
-            DataFusionError::Internal("expected StructArray from vortex_arrow".to_owned())
-        })?;
-    // Arrow RecordBatch has no parent validity. Neither projection nor
-    // conversion may silently expose the physical children of a null row.
-    if sa.null_count() != 0 {
-        return Err(DataFusionError::Execution(
-            "cannot export null struct rows as an Arrow record batch".into(),
-        ));
-    }
-    let Some(perm) = col_perm else {
-        return Ok(RecordBatch::from(sa));
-    };
-    let cols = perm
-        .iter()
-        .map(|&idx| {
-            sa.columns().get(idx).cloned().ok_or_else(|| {
-                DataFusionError::Internal(format!("Invalid Arrow projection slot {idx}"))
-            })
-        })
-        .collect::<DfResult<Vec<_>>>()?;
-    RecordBatch::try_new_with_options(
-        Arc::clone(schema),
-        cols,
-        &RecordBatchOptions::new().with_row_count(Some(sa.len())),
+    scandal_tokio::arrow_export::array_to_record_batch(
+        array,
+        schema,
+        target_struct_field,
+        col_perm,
+        export_opts,
+        exec_ctx,
     )
-    .map_err(Into::into)
+    .map_err(crate::provider::vortex_to_df_err)
 }
 
 /// How a worker-backed stream maps Vortex batches to Arrow target types.
@@ -479,7 +294,7 @@ impl RecordBatchStream for ScandalArrowStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_schema::Fields;
+    use arrow_schema::{DataType, Fields, Schema};
     use vortex_array::arrays::{PrimitiveArray, StructArray as VxStructArray, VarBinArray};
     use vortex_array::dtype::FieldNames;
     use vortex_array::validity::Validity;
@@ -585,7 +400,7 @@ mod tests {
         let exported = export.export(root_batch, &opts, &mut ctx)?;
         assert_eq!(exported.schema(), schema);
         assert_eq!(exported.column(0).data_type(), &DataType::Utf8View);
-        let cached = export.fallback_target.lock();
+        let cached = export.inner.cached_fallback_target();
         let (_, cached_field) = cached.as_ref().ok_or("expected cached fallback target")?;
         let DataType::Struct(fields) = cached_field.data_type() else {
             return Err("expected struct fallback target".into());

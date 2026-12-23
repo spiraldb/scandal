@@ -5,9 +5,6 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use super::{Plan, RowSet, RowSpan};
 
-mod window;
-pub use window::{SelectionPolarity, WindowSelection};
-
 /// Candidate positions, independent of stored visibility and predicate proofs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RowRestriction {

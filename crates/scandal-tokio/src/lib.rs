@@ -6,6 +6,8 @@
 //! service the scan's own scheduler. For worker-local scalar accumulators,
 //! use [`SharedIoPump::drive_aggregate`] on that same pump.
 
+#[cfg(feature = "arrow")]
+pub mod arrow_export;
 pub mod object_store_driver;
 #[cfg(test)]
 mod participation;

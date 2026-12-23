@@ -4111,6 +4111,7 @@ dependencies = [
  "futures",
  "object_store",
  "parking_lot",
+ "roaring",
  "rustc-hash",
  "scandal",
  "scandal-tokio",

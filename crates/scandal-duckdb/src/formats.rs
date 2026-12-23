@@ -7,7 +7,6 @@ use std::sync::Arc;
 use scandal::format::FileFormat;
 use scandal_duckdb_format::DuckDbFormat;
 use scandal_parquet::ParquetFormat;
-use scandal_parquet::pages::trim_thread_local_page_caches;
 use scandal_vortex::VortexFormat;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
@@ -65,18 +64,11 @@ impl ScandalFormat {
 
 impl ScandalFormat {
     pub(crate) fn registration(self) -> TableScan {
-        let scan = TableScan::files(self.extension(), self.arguments().len(), move |input| {
+        TableScan::files(self.extension(), self.arguments().len(), move |input| {
             self.file_format(input.args)
         })
         .with_session(SESSION.clone())
-        .with_file_replay();
-        match self {
-            Self::Parquet => scan
-                .with_remote_footer_reuse()
-                .with_worker_cleanup(trim_thread_local_page_caches),
-            Self::Vortex => scan.with_remote_footer_reuse(),
-            Self::DuckDb => scan,
-        }
+        .with_file_replay()
     }
 }
 

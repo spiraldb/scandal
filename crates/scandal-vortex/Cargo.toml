@@ -18,6 +18,7 @@ flatbuffers = { workspace = true }
 futures = { workspace = true, features = ["alloc"] }
 object_store = { workspace = true }
 parking_lot = { workspace = true }
+roaring = { workspace = true }
 rustc-hash = { workspace = true }
 scandal = { workspace = true, features = ["vortex-io"] }
 scandal-tokio = { workspace = true }

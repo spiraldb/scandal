@@ -175,6 +175,14 @@ impl FileFormat for CachingFileFormat {
         self.inner.footer_layout()
     }
 
+    fn supports_primary_object_footer_reuse(&self) -> bool {
+        self.inner.supports_primary_object_footer_reuse()
+    }
+
+    fn on_worker_idle(&self) {
+        self.inner.on_worker_idle();
+    }
+
     fn open<'a>(
         &'a self,
         object: &'a ObjectSpec,
@@ -316,7 +324,11 @@ impl BoundFiles {
         let lease = io.register_object(first.clone());
         let query = Query::current(context);
         let first_is_remote = is_remote_path(&first.identity.location);
-        let reuse = registration.footer.as_ref().zip(query);
+        let footer_cache = (registration.remote_footer_reuse
+            || format.supports_primary_object_footer_reuse())
+        .then_some(registration.footer.as_ref())
+        .flatten();
+        let reuse = footer_cache.zip(query);
         let pin_local = allow_statistics && paths.len() == 1;
         let hit = if let Some((cache, query)) = reuse {
             validate_footer(
@@ -407,7 +419,7 @@ impl BoundFiles {
                 objects,
                 paths: paths.to_vec(),
                 args: Arc::from(args),
-                footer: registration.footer.as_ref().map(Arc::clone),
+                footer: footer_cache.map(Arc::clone),
                 snapshot,
                 unpinned_first,
             },

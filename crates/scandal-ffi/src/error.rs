@@ -99,6 +99,40 @@ where
 }
 
 #[allow(unsafe_code)]
+pub(crate) unsafe fn require_ref<'a, T>(ptr: *const T, name: &str) -> FfiResult<&'a T> {
+    if ptr.is_null() {
+        return Err((
+            ScandalStatus::InvalidArg,
+            format!("{name} must not be null"),
+        ));
+    }
+    // SAFETY: Caller guarantees `ptr` points to a valid `T` when non-null.
+    Ok(unsafe { &*ptr })
+}
+
+#[allow(unsafe_code)]
+pub(crate) unsafe fn require_mut<'a, T>(ptr: *mut T, name: &str) -> FfiResult<&'a mut T> {
+    if ptr.is_null() {
+        return Err((
+            ScandalStatus::InvalidArg,
+            format!("{name} must not be null"),
+        ));
+    }
+    // SAFETY: Caller guarantees `ptr` points to a valid mutable `T` when non-null.
+    Ok(unsafe { &mut *ptr })
+}
+
+pub(crate) fn require_out<T>(ptr: *mut T, name: &str) -> FfiResult<*mut T> {
+    if ptr.is_null() {
+        return Err((
+            ScandalStatus::InvalidArg,
+            format!("{name} must not be null"),
+        ));
+    }
+    Ok(ptr)
+}
+
+#[allow(unsafe_code)]
 pub(crate) unsafe fn cstr_to_str<'a>(ptr: *const c_char, name: &str) -> FfiResult<&'a str> {
     if ptr.is_null() {
         return Err((

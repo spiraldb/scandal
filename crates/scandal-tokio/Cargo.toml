@@ -6,8 +6,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:vortex-arrow", "dep:vortex-session"]
+
 [dependencies]
 arc-swap = { workspace = true }
+arrow-array = { workspace = true, optional = true }
+arrow-schema = { workspace = true, optional = true }
 bytes = { workspace = true }
 futures = { workspace = true, features = ["alloc"] }
 object_store = { workspace = true, features = ["fs"] }
@@ -17,8 +23,10 @@ scandal = { workspace = true, features = ["tokio"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 uuid = { workspace = true, features = ["v4"] }
 vortex-array = { workspace = true }
+vortex-arrow = { workspace = true, optional = true }
 vortex-buffer = { workspace = true }
 vortex-error = { workspace = true }
+vortex-session = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

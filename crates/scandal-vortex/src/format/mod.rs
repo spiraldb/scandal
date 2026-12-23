@@ -58,6 +58,10 @@ impl FileFormat for VortexFormat {
         Some(crate::builder::footer_layout())
     }
 
+    fn supports_primary_object_footer_reuse(&self) -> bool {
+        true
+    }
+
     fn open<'a>(
         &'a self,
         object: &'a ObjectSpec,

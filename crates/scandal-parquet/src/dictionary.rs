@@ -1,10 +1,9 @@
 //! Choose between a flat projection and an independently addressable
-//! dictionary once the format has established that both plans are legal.
+//! dictionary once Parquet lowering has established that both plans are legal.
+use scandal::compile::{CompiledConjunct, DictPushdownEligibility};
+use scandal::format::ExpansionRequest;
+use scandal::plan::{ColumnSelection, FieldOrdinal};
 use vortex_array::dtype::DType;
-
-use super::ExpansionRequest;
-use crate::compile::{CompiledConjunct, DictPushdownEligibility};
-use crate::plan::{ColumnSelection, FieldOrdinal};
 
 /// Physical facts for a dictionary and its codes in one storage unit.
 #[derive(Clone, Copy, Debug)]
@@ -33,18 +32,16 @@ pub enum DictionaryPolicy {
     },
 }
 
-impl ExpansionRequest {
-    /// Combine this subtree's dictionary predicates with the scan hints.
+impl DictionaryPolicy {
+    /// Combine an [`ExpansionRequest`]'s dictionary predicates with its scan hints.
     #[must_use]
-    pub fn dictionary_policy(&self) -> DictionaryPolicy {
-        DictionaryPolicy::Projection {
-            hints: dict_pushdown_cols(self.open_conjuncts(), &self.hints().dict_cols),
-            random_access: self.hints().random_access,
+    pub fn from_request(request: &ExpansionRequest) -> Self {
+        Self::Projection {
+            hints: dict_pushdown_cols(request.open_conjuncts(), &request.hints().dict_cols),
+            random_access: request.hints().random_access,
         }
     }
-}
 
-impl DictionaryPolicy {
     /// Call only for a legal dictionary plan. Explicit hints may justify
     /// duplicating a dictionary read or retaining nullable codes.
     #[must_use]

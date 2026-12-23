@@ -17,7 +17,8 @@ use vortex::VortexSessionDefault;
 use vortex_session::VortexSession;
 
 use crate::error::{
-    FfiResult, ScandalError, ScandalStatus, cstr_to_str, ffi_guard, ffi_void_guard,
+    FfiResult, ScandalError, ScandalStatus, cstr_to_str, ffi_guard, ffi_void_guard, require_out,
+    require_ref,
 };
 use crate::io::{CallbackIoDriver, ScandalIoCallbacks};
 
@@ -154,12 +155,7 @@ pub extern "C" fn scandal_runtime_new(
     out_err: *mut ScandalError,
 ) -> ScandalStatus {
     ffi_guard(out_err, || {
-        if out_runtime.is_null() {
-            return Err((
-                ScandalStatus::InvalidArg,
-                "out_runtime must not be null".to_owned(),
-            ));
-        }
+        let out_runtime = require_out(out_runtime, "out_runtime")?;
         let rt = ScandalRuntime::build(
             memory_budget_bytes,
             max_in_flight_bytes,
@@ -184,12 +180,7 @@ pub extern "C" fn scandal_runtime_with_io_callbacks(
     out_err: *mut ScandalError,
 ) -> ScandalStatus {
     ffi_guard(out_err, || {
-        if out_runtime.is_null() {
-            return Err((
-                ScandalStatus::InvalidArg,
-                "out_runtime must not be null".to_owned(),
-            ));
-        }
+        let out_runtime = require_out(out_runtime, "out_runtime")?;
         // Validate numeric limits BEFORE wrapping `callbacks` so `drop_ctx_fn` is never invoked
         // on an error return (ownership only transfers to `ScandalRuntime` on `SCANDAL_OK`).
         let (budget, limits, concurrency) = ScandalRuntime::validate_limits(
@@ -231,21 +222,9 @@ pub extern "C" fn scandal_register_local_file(
     out_err: *mut ScandalError,
 ) -> ScandalStatus {
     ffi_guard(out_err, || {
-        if runtime.is_null() {
-            return Err((
-                ScandalStatus::InvalidArg,
-                "runtime must not be null".to_owned(),
-            ));
-        }
-        if out_object_id.is_null() {
-            return Err((
-                ScandalStatus::InvalidArg,
-                "out_object_id must not be null".to_owned(),
-            ));
-        }
-        // SAFETY: `runtime` is non-null and valid.
-        let rt = unsafe { &*runtime };
-        // SAFETY: `path` is validated in `cstr_to_str`.
+        // SAFETY: Caller guarantees non-null pointers are valid handles.
+        let rt = unsafe { require_ref(runtime, "runtime")? };
+        let out_object_id = require_out(out_object_id, "out_object_id")?;
         let path_str = unsafe { cstr_to_str(path, "path")? };
         let (id, _) = rt
             .inner

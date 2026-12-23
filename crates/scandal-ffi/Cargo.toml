@@ -13,7 +13,7 @@ workspace = true
 
 [dependencies]
 scandal = { workspace = true, features = ["probe"] }
-scandal-tokio = { workspace = true }
+scandal-tokio = { workspace = true, features = ["arrow"] }
 scandal-vortex = { workspace = true }
 scandal-parquet = { workspace = true }
 arrow-array = { workspace = true, features = ["ffi"] }

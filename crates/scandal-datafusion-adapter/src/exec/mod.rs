@@ -2,10 +2,11 @@
 //! `Arc<SharedIoPump>` across all `P` DataFusion output partitions.
 
 use scandal_tokio::ScanRuntime;
+use scandal_tokio::arrow_export::ArrowProjection;
 use std::fmt;
 use std::sync::Arc;
 
-use arrow_schema::{DataType, Field as ArrowField, Schema, SchemaRef};
+use arrow_schema::{DataType, Field as ArrowField, SchemaRef};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result as DFResult, Statistics};
@@ -125,32 +126,11 @@ impl ScandalExec {
         vortex_session: VortexSession,
     ) -> DFResult<Self> {
         table.validate_schema(&vortex_session, &table_schema)?;
-        let mut proj_fields = Vec::with_capacity(projection.len());
-        for &idx in &projection {
-            let field = table_schema.fields().get(idx).ok_or_else(|| {
-                DataFusionError::Plan(format!(
-                    "Projection index {idx} out of bounds for schema with {} fields",
-                    table_schema.fields().len()
-                ))
-            })?;
-            proj_fields.push(Arc::clone(field));
-        }
-        let mut sorted_unique = projection.clone();
-        sorted_unique.sort_unstable();
-        sorted_unique.dedup();
-        let mut perm_vec = Vec::with_capacity(projection.len());
-        for &idx in &projection {
-            let pos = sorted_unique.binary_search(&idx).unwrap_or(0);
-            perm_vec.push(pos);
-        }
-        let is_identity_perm = projection.len() == sorted_unique.len()
-            && perm_vec.iter().enumerate().all(|(i, &p)| i == p);
-        let col_perm: Arc<[usize]> = Arc::from(perm_vec);
-
-        let projected_schema = Arc::new(Schema::new_with_metadata(
-            proj_fields,
-            table_schema.metadata().clone(),
-        ));
+        let proj = ArrowProjection::try_new(&table_schema, &projection)
+            .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+        let projected_schema = proj.projected_schema;
+        let col_perm = proj.col_perm;
+        let is_identity_perm = proj.is_identity_perm;
         let partitions = output_partitions.max(1);
         let traversal = Traversal::Unordered;
         let cache = traversal.properties(
@@ -384,39 +364,16 @@ impl ScandalExec {
         projection: Vec<usize>,
         with_row_address: bool,
     ) -> DFResult<Self> {
-        let extra = usize::from(with_row_address);
-        let mut proj_fields = Vec::with_capacity(projection.len() + extra);
-        for &idx in &projection {
-            let field = self.table_schema.fields().get(idx).ok_or_else(|| {
-                DataFusionError::Plan(format!(
-                    "Projection index {idx} out of bounds for schema with {} fields",
-                    self.table_schema.fields().len()
-                ))
-            })?;
-            proj_fields.push(Arc::clone(field));
-        }
-        let mut sorted_unique = projection.clone();
-        sorted_unique.sort_unstable();
-        sorted_unique.dedup();
-        let mut perm_vec = Vec::with_capacity(projection.len() + extra);
-        for &idx in &projection {
-            let pos = sorted_unique.binary_search(&idx).unwrap_or(0);
-            perm_vec.push(pos);
-        }
-        if with_row_address {
-            proj_fields.push(Arc::new(ArrowField::new(
+        let extra = with_row_address.then(|| {
+            ArrowField::new(
                 crate::rules::topk_probe::ROW_ADDR_ROW_IDX_COL,
                 DataType::UInt64,
                 false,
-            )));
-            perm_vec.push(sorted_unique.len());
-        }
-        let is_identity_perm = (projection.len() + extra) == (sorted_unique.len() + extra)
-            && perm_vec.iter().enumerate().all(|(i, &p)| i == p);
-        let projected_schema = Arc::new(Schema::new_with_metadata(
-            proj_fields,
-            self.table_schema.metadata().clone(),
-        ));
+            )
+        });
+        let proj = ArrowProjection::try_new_with_extra(&self.table_schema, &projection, extra)
+            .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+        let projected_schema = proj.projected_schema;
 
         let mut next = self.fresh_clone();
         // Dynamic predicates and physical sort keys use projected slots.
@@ -429,8 +386,8 @@ impl ScandalExec {
         }
         next.projection = projection;
         next.projected_schema = projected_schema;
-        next.col_perm = Arc::from(perm_vec);
-        next.is_identity_perm = is_identity_perm;
+        next.col_perm = proj.col_perm;
+        next.is_identity_perm = proj.is_identity_perm;
         next.with_row_address = with_row_address;
         next.row_export = Arc::new(arrow_stream::RowExport::new(
             Arc::clone(&next.projected_schema),

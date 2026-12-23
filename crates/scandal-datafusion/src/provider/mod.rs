@@ -23,7 +23,7 @@ use scandal_tokio::ScanRuntime;
 
 #[cfg(feature = "duckdb")]
 use crate::ScandalFormat;
-use crate::{ScandalPartition, TableFormat, VortexZoneBloomIndex};
+use crate::{ScandalPartition, TableFormat, ZoneBloomIndex};
 pub use config::{ScandalTableConfig, default_scandal_session, new_scandal_session};
 pub use scandal_datafusion_adapter::{ScandalObjectEntry, ScandalStorage, ScandalTable};
 
@@ -40,8 +40,13 @@ impl Deref for ScandalTableProvider {
 
 impl ScandalTableProvider {
     #[must_use]
-    pub fn with_vortex_bloom_index(self, index: Arc<VortexZoneBloomIndex>) -> Self {
+    pub fn with_zone_bloom_index(self, index: Arc<ZoneBloomIndex>) -> Self {
         Self(self.0.with_membership_index(index))
+    }
+
+    #[must_use]
+    pub fn with_vortex_bloom_index(self, index: Arc<ZoneBloomIndex>) -> Self {
+        self.with_zone_bloom_index(index)
     }
 
     #[must_use]

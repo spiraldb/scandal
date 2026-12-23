@@ -10,7 +10,7 @@ use scandal_datafusion_adapter::ScandalTableConfig as ExecutionConfig;
 use scandal_tokio::ScanRuntime;
 use vortex_session::VortexSession;
 
-use crate::VortexZoneBloomIndex;
+use crate::ZoneBloomIndex;
 use crate::expressions::VortexExpressions;
 
 /// Builds a fresh bundled `VortexSession` with `VortexExpressions` installed.
@@ -103,9 +103,14 @@ impl ScandalTableConfig {
     }
 
     #[must_use]
-    pub fn with_vortex_bloom_index(mut self, index: Arc<VortexZoneBloomIndex>) -> Self {
+    pub fn with_zone_bloom_index(mut self, index: Arc<ZoneBloomIndex>) -> Self {
         self.execution = self.execution.with_membership_index(index);
         self
+    }
+
+    #[must_use]
+    pub fn with_vortex_bloom_index(self, index: Arc<ZoneBloomIndex>) -> Self {
+        self.with_zone_bloom_index(index)
     }
 
     #[must_use]

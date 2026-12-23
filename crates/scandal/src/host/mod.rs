@@ -28,6 +28,8 @@ impl HostSampler {
 
 pub mod io_driver;
 mod issued;
+#[cfg(feature = "probe")]
+pub mod sync_prober;
 pub mod sync_scanner;
 pub mod telemetry;
 #[cfg(feature = "vortex-io")]
@@ -35,6 +37,8 @@ pub mod vortex_io;
 
 pub use io_driver::{HostIoDriver, IoDriverMode, LocalFileDriver, MemoryObjectDriver};
 pub use issued::{IssuedReads, ReadCompletion};
+#[cfg(feature = "probe")]
+pub use sync_prober::SyncRandomProber;
 pub use sync_scanner::SyncArrayScanner;
 pub use telemetry::HostScanTelemetry;
 #[cfg(feature = "vortex-io")]

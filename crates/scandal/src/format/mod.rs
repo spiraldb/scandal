@@ -40,9 +40,8 @@ pub use self::footer::FooterLayout;
 pub use self::index::{IndexProbeCounters, IndexProbeSnapshot};
 pub use self::parts::PlanPart;
 pub use self::request::{
-    DictionaryLayout, DictionaryPolicy, ExpansionRequest, OrderedScanRequirement, PageIndexBatch,
-    PageIndexPlan, PageIndexResidency, ScanHints, ScanRequirements, ZonePruningCounters,
-    ZoneRankingHint, dict_pushdown_cols,
+    ExpansionRequest, OrderedScanRequirement, PageIndexBatch, PageIndexPlan, PageIndexResidency,
+    ScanHints, ScanRequirements, ZonePruningCounters, ZoneRankingHint,
 };
 pub(crate) use self::request::{OpenSnapshot, SubtreeRequest};
 pub use self::snapshot::DirectorySnapshot;
@@ -78,6 +77,18 @@ pub trait FileFormat: Send + Sync + fmt::Debug + 'static {
     fn footer_layout(&self) -> Option<FooterLayout> {
         None
     }
+
+    /// Whether the primary object's bytes, path and bind arguments completely
+    /// determine all reusable metadata opened by [`Self::open`], allowing hosts
+    /// to cache and reuse parsed footers keyed on the primary object validator.
+    /// Formats with mutable sidecars should leave this `false`.
+    fn supports_primary_object_footer_reuse(&self) -> bool {
+        false
+    }
+
+    /// Release any thread-local scratch caches owned by this format when a host
+    /// scan worker finishes or goes idle.
+    fn on_worker_idle(&self) {}
 
     /// Read only the metadata needed to start [`LazyNode::expand`]. Use
     /// [`IoContext::bind_object`] before reading bytes. A reusable node retains the

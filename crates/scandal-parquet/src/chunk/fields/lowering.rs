@@ -1,4 +1,5 @@
 //! Lower flat, dictionary and shredded fields from validated physical metadata.
+use crate::dictionary::{DictionaryLayout, DictionaryPolicy};
 use crate::metadata::{arrow_field_to_vortex_dtype, pq_err};
 use crate::pages::{PageRangePlanner, ParquetPageDecoder};
 use crate::shredded_pack::{CompiledNestedField, ShreddedPack, ShreddedSubFieldLeaf};
@@ -6,7 +7,6 @@ use parquet::basic::Type as PhysicalType;
 use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::file::page_index::offset_index::PageLocation;
 use parquet::schema::types::ColumnDescPtr;
-use scandal::format::{DictionaryLayout, DictionaryPolicy};
 use scandal::plan::{FieldOrdinal, Plan, ShareId};
 use std::ops::Range;
 use std::sync::Arc;

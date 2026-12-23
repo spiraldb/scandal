@@ -259,7 +259,6 @@ impl VortexZoneMetaSpec {
         let answers = ZoneAnswers {
             zone_row_counts: table.rows().clone(),
             columns,
-            fine: false,
         };
         Ok(Some(answers))
     }

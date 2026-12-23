@@ -1,33 +1,64 @@
-//! Registering an Apache Iceberg table: its manifest entries become one [`IcebergTable`] node,
-//! described by the manifests alone.
-
-mod metadata;
+//! DataFusion registration glue for Apache Iceberg v3 tables backed by [`scandal_iceberg`].
 
 use std::sync::Arc;
 
+use arrow_schema::SchemaRef;
 use datafusion::common::{DataFusionError, Result as DFResult};
 use futures::{StreamExt, TryStreamExt, stream};
-use object_store::ObjectStore;
-
-use crate::formats::ManifestFile;
+use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt};
+use scandal::format::FileFormat;
 use scandal::plan::{LazyNode, Plan};
-use scandal_iceberg::IcebergTable;
+use scandal_datafusion_adapter::provider::{
+    ScandalTableProvider as Provider, exposed_schema, join_format_names, resolve_entry_size,
+};
+use scandal_iceberg::metadata::SnapshotSelector;
+use scandal_iceberg::{IcebergSnapshotOpener, IcebergTable, OpenedIcebergFile, OpenedPuffinDv};
+use scandal_parquet::ParquetFormat;
+use scandal_vortex::VortexFormat;
 use vortex_arrow::ArrowSessionExt;
+use vortex_error::{VortexError, vortex_err};
+use vortex_session::VortexSession;
 
 use super::{
     ScandalObjectEntry, ScandalStorage, ScandalTable, ScandalTableConfig, ScandalTableProvider,
 };
 use crate::{IcebergPartitionEntry, ScandalFormat};
-use scandal_datafusion_adapter::provider::{
-    ScandalTableProvider as Provider, exposed_schema, join_format_names, resolve_entry_size,
-};
-use vortex_error::VortexError;
 
 fn vortex_to_df_err(err: VortexError) -> DataFusionError {
     DataFusionError::External(Box::new(err))
 }
 
-// Resolve in place so a slow HEAD neither blocks later requests nor reorders the manifest.
+fn builtin_format(
+    name: &str,
+    schema: &SchemaRef,
+    session: &VortexSession,
+) -> DFResult<Arc<dyn FileFormat>> {
+    if name.eq_ignore_ascii_case("parquet") {
+        Ok(Arc::new(
+            ParquetFormat::new(session.clone()).with_nested_field_ids(Arc::clone(schema)),
+        ))
+    } else if name.eq_ignore_ascii_case("vortex") {
+        Ok(Arc::new(VortexFormat::new(session.clone())))
+    } else {
+        Err(DataFusionError::Plan(format!(
+            "unsupported Iceberg data file format {name}"
+        )))
+    }
+}
+
+fn parse_obj_path(path: &str) -> DFResult<Path> {
+    Path::parse(path).map_err(|e| DataFusionError::Plan(format!("invalid Iceberg path: {e}")))
+}
+
+fn dv_entry(dv: &OpenedPuffinDv) -> DFResult<ScandalObjectEntry> {
+    let path = parse_obj_path(&dv.path)?;
+    Ok(match dv.object_size {
+        Some(size) => ScandalObjectEntry::with_size(path, size),
+        None => ScandalObjectEntry::new(path),
+    })
+}
+
 async fn pin_data_files<F>(
     entries: &mut [IcebergPartitionEntry],
     concurrency: usize,
@@ -53,15 +84,123 @@ where
 }
 
 impl ScandalTableProvider {
-    /// Opens an Apache Iceberg v3 snapshot from its manifest entries as one [`IcebergTable`].
-    /// The caller must resolve Iceberg field IDs to table columns before registration. This
-    /// adapter does not handle column renames or reuse of a name for a different field ID.
-    ///
-    /// Registration issues HEAD only for unpinned files to capture store validators and
-    /// check any declared size. [`ScandalTableConfig::with_lazy_footer_concurrency`] limits
-    /// these requests. Pinned files of unknown length discover it on the first footer read.
-    /// Supplying the table schema avoids opening the first file's footer
-    /// and is required for an empty table. Scans read deletion vectors only for kept files.
+    /// Pin a read-only Iceberg v3 snapshot from its metadata JSON object using bundled readers.
+    pub async fn try_from_iceberg_metadata(
+        store: Arc<dyn ObjectStore>,
+        metadata_path: impl Into<Path>,
+        selector: SnapshotSelector<'_>,
+        config: ScandalTableConfig,
+    ) -> DFResult<Self> {
+        Self::open_iceberg_snapshot(
+            store,
+            metadata_path.into(),
+            selector,
+            config,
+            false,
+            builtin_format,
+        )
+        .await
+    }
+
+    /// As [`Self::try_from_iceberg_metadata`], exposing nullable Int64 `_row_id` and
+    /// `_last_updated_sequence_number`.
+    pub async fn try_from_iceberg_metadata_with_lineage(
+        store: Arc<dyn ObjectStore>,
+        metadata_path: impl Into<Path>,
+        selector: SnapshotSelector<'_>,
+        config: ScandalTableConfig,
+    ) -> DFResult<Self> {
+        Self::open_iceberg_snapshot(
+            store,
+            metadata_path.into(),
+            selector,
+            config,
+            true,
+            builtin_format,
+        )
+        .await
+    }
+
+    /// As [`Self::try_from_iceberg_metadata`], resolving each manifest format via `resolve`.
+    pub async fn try_from_iceberg_metadata_with_formats(
+        store: Arc<dyn ObjectStore>,
+        metadata_path: impl Into<Path>,
+        selector: SnapshotSelector<'_>,
+        config: ScandalTableConfig,
+        resolve: impl Fn(&str, &SchemaRef, &VortexSession) -> DFResult<Arc<dyn FileFormat>>,
+    ) -> DFResult<Self> {
+        Self::open_iceberg_snapshot(
+            store,
+            metadata_path.into(),
+            selector,
+            config,
+            false,
+            resolve,
+        )
+        .await
+    }
+
+    async fn open_iceberg_snapshot(
+        store: Arc<dyn ObjectStore>,
+        metadata_path: Path,
+        selector: SnapshotSelector<'_>,
+        config: ScandalTableConfig,
+        lineage: bool,
+        resolve: impl Fn(&str, &SchemaRef, &VortexSession) -> DFResult<Arc<dyn FileFormat>>,
+    ) -> DFResult<Self> {
+        let opener = IcebergSnapshotOpener::new(config.resolve_session())
+            .with_concurrency(config.lazy_footer_concurrency)
+            .with_lineage(lineage);
+        let opened = opener
+            .open(
+                metadata_path.as_ref(),
+                selector,
+                |path| {
+                    let store = Arc::clone(&store);
+                    async move {
+                        let obj = Path::parse(&path)
+                            .map_err(|e| vortex_err!("invalid Iceberg path: {e}"))?;
+                        store
+                            .get(&obj)
+                            .await
+                            .map_err(|e| vortex_err!("{e}"))?
+                            .bytes()
+                            .await
+                            .map_err(|e| vortex_err!("{e}"))
+                    }
+                },
+                |name, schema, session| {
+                    resolve(name, schema, session).map_err(|e| vortex_err!("{e}"))
+                },
+            )
+            .await
+            .map_err(vortex_to_df_err)?;
+
+        if config
+            .arrow_schema
+            .as_ref()
+            .is_some_and(|e| e.fields() != opened.schema.fields())
+        {
+            return Err(DataFusionError::Plan(
+                "configured schema disagrees with Iceberg metadata".into(),
+            ));
+        }
+        let files = opened
+            .files
+            .into_iter()
+            .map(|file| {
+                let mut object =
+                    ScandalObjectEntry::with_size(parse_obj_path(&file.path)?, file.file_size);
+                if let Some(token) = &file.immutable_token {
+                    object = object.with_immutable_token(token.clone());
+                }
+                Ok((object, file))
+            })
+            .collect::<DFResult<Vec<_>>>()?;
+        Self::register_iceberg(store, files, config.with_arrow_schema(opened.schema)).await
+    }
+
+    /// Opens an Apache Iceberg v3 snapshot from manifest entries as one [`IcebergTable`].
     pub async fn try_from_iceberg_partitions(
         store: Arc<dyn ObjectStore>,
         entries: impl IntoIterator<Item = IcebergPartitionEntry>,
@@ -73,81 +212,69 @@ impl ScandalTableProvider {
         })
         .await?;
         let session = config.resolve_session();
-        let entries = entries
+        let files = entries
             .into_iter()
             .map(|entry| {
                 let format =
                     ScandalFormat::from(entry.data_format).file_format(&session, &config)?;
-                Ok(entry.with_format(ManifestFile {
-                    format,
-                    schema: None,
-                    name_mapping: None,
-                    dv_cardinality: None,
-                }))
+                Ok(entry.into_opened(format))
             })
             .collect::<DFResult<Vec<_>>>()?;
-        Self::register_iceberg(store, entries, config).await
+        Self::register_iceberg(store, files, config).await
     }
 
     async fn register_iceberg(
         store: Arc<dyn ObjectStore>,
-        entries: Vec<IcebergPartitionEntry<ManifestFile>>,
+        entries: Vec<(ScandalObjectEntry, OpenedIcebergFile)>,
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
         let session = config.resolve_session();
-        let storage = ScandalStorage::object_store(
-            store,
-            entries
-                .iter()
-                .map(|entry| entry.data_file.clone())
-                .collect::<Vec<_>>(),
-        )
-        .with_sidecars(
-            entries
-                .iter()
-                .filter_map(IcebergPartitionEntry::deletes_object)
-                .collect(),
-        )
-        .map_err(vortex_to_df_err)?;
+        let data_entries: Vec<_> = entries.iter().map(|(object, _)| object.clone()).collect();
+        let dv_entries = entries
+            .iter()
+            .filter_map(|(_, file)| file.deletion_vector.as_ref())
+            .map(dv_entry)
+            .collect::<DFResult<Vec<_>>>()?;
+        let has_deletion_vectors = !dv_entries.is_empty();
+        let storage = ScandalStorage::object_store(store, data_entries)
+            .with_sidecars(dv_entries.into())
+            .map_err(vortex_to_df_err)?;
 
         let dtype = match &config.arrow_schema {
             Some(schema) => session
                 .arrow()
                 .from_arrow_schema(schema)
                 .map_err(vortex_to_df_err)?,
-            // The first data file says what the table holds.
             None => match entries.first() {
-                Some(entry) => {
-                    storage
-                        .infer_dtype(entry.data_format.format.as_ref(), &config)
-                        .await?
-                }
+                Some((_, file)) => storage.infer_dtype(file.format.as_ref(), &config).await?,
                 None => {
                     return Err(DataFusionError::Plan(
-                        "an Iceberg table with no data files needs its schema".to_string(),
+                        "an Iceberg table with no data files needs its schema".into(),
                     ));
                 }
             },
         };
         let schema = exposed_schema(&config, &dtype)?;
-        let has_deletion_vectors = entries.iter().any(|entry| entry.puffin_dv.is_some());
-        let format_names =
-            join_format_names(entries.iter().map(|entry| entry.data_format.format.name()));
+        let format_names = join_format_names(entries.iter().map(|(_, file)| file.format.name()));
         let files = {
             let mut sidecars = storage.sidecar_specs();
             entries
                 .into_iter()
                 .zip(storage.object_specs())
-                .map(|(entry, object)| {
-                    entry
-                        .into_data_file(object, &mut sidecars, &dtype)
+                .map(|((_, file), object)| {
+                    let dv = file
+                        .deletion_vector
+                        .is_some()
+                        .then(|| sidecars.next())
+                        .flatten();
+                    file.into_data_file(object, dv, &dtype)
                         .map(Arc::new)
+                        .map_err(vortex_to_df_err)
                 })
                 .collect::<DFResult<Vec<_>>>()?
         };
         let node: Arc<dyn LazyNode> =
             Arc::new(IcebergTable::try_new(dtype, files).map_err(vortex_to_df_err)?);
-
         let mut table =
             ScandalTable::from_metadata(Arc::new(Plan::Lazy(node)))?.with_formats(format_names);
         if config.has_deletes || has_deletion_vectors {
@@ -177,7 +304,6 @@ mod tests {
         for path in ["first", "pinned", "second", "third", "fourth"] {
             let file = ScandalObjectEntry::with_size(path, 4);
             let file = if path == "pinned" {
-                // Absent from the store. This file must never enter the resolution queue.
                 let pinned = file.with_immutable_token("snapshot");
                 expected.push(pinned.clone());
                 pinned

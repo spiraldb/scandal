@@ -35,7 +35,7 @@ use crate::ObjectReader;
 use crate::duckdb::duckdb_vector_size;
 use crate::scan_request::FileRows;
 use ::vortex::scan::selection::Selection;
-use scandal::format::ExpansionRequest;
+use scandal::format::{ExpansionRequest, FileFormat};
 use scandal::operator::scan::Scan;
 use scandal::operator::scan::ScanOrder;
 use scandal::plan::{Emit, PartitionSequence, Plan, RowRestriction};
@@ -85,6 +85,7 @@ pub(crate) struct TableBindState {
     pub bind: BindState,
     source: Arc<BoundSource>,
     file_count: u64,
+    format: Option<Arc<dyn FileFormat>>,
     cleanup: Option<fn()>,
 }
 
@@ -110,9 +111,10 @@ pub(crate) fn table_scan_bind(
         session,
         remote,
     };
-    let (source, dtype, rows, is_remote) = match &registration.source {
+    let (source, dtype, rows, is_remote, format) = match &registration.source {
         Source::Files { bind, .. } => {
             let reader = bind(input)?;
+            let format = Arc::clone(&reader);
             let (files, dtype, rows) = BoundFiles::bind(
                 reader,
                 &paths,
@@ -122,7 +124,7 @@ pub(crate) fn table_scan_bind(
                 remote,
                 allow_statistics,
             )?;
-            (BoundSource::Files(files), dtype, rows, remote)
+            (BoundSource::Files(files), dtype, rows, remote, Some(format))
         }
         Source::Plan(bind) => {
             let plan = bind(input)?;
@@ -134,7 +136,7 @@ pub(crate) fn table_scan_bind(
                 .objects
                 .iter()
                 .any(|spec| is_remote_path(&spec.identity.location));
-            (BoundSource::Plan(plan), dtype, rows, remote)
+            (BoundSource::Plan(plan), dtype, rows, remote, None)
         }
     };
     let mut bind = BindState::from_dtype(dtype, rows, session.clone(), is_remote, result)?;
@@ -143,6 +145,7 @@ pub(crate) fn table_scan_bind(
         bind,
         source: Arc::new(source),
         file_count: paths.len() as u64,
+        format,
         cleanup: registration.cleanup,
     })
 }
@@ -156,10 +159,19 @@ pub(crate) struct TableGlobalState {
     max_threads: u64,
     session: VortexSession,
     has_wide_sum: bool,
+    format: Option<Arc<dyn FileFormat>>,
     cleanup: Option<fn()>,
 }
 
 impl TableGlobalState {
+    fn on_worker_idle(&self) {
+        if let Some(format) = &self.format {
+            format.on_worker_idle();
+        }
+        if let Some(cleanup) = self.cleanup {
+            cleanup();
+        }
+    }
     pub(crate) fn cancel(&self) {
         self.scan.cancel();
     }
@@ -387,6 +399,7 @@ pub(crate) fn table_scan_init_global(
         max_threads,
         session: table.bind.session.clone(),
         has_wide_sum,
+        format: table.format.clone(),
         cleanup: table.cleanup,
     })
 }
@@ -453,9 +466,7 @@ pub(crate) fn table_scan_scan(
             }
             None => {
                 local.worker = None;
-                if let Some(cleanup) = global.cleanup {
-                    cleanup();
-                }
+                global.on_worker_idle();
                 ReaderScan::Finished
             }
         });
@@ -482,9 +493,7 @@ pub(crate) fn table_scan_scan(
                         return Err(err);
                     }
                     local.worker = None;
-                    if let Some(cleanup) = global.cleanup {
-                        cleanup();
-                    }
+                    global.on_worker_idle();
                     return Ok(
                         if global.scan.is_drained()? && finalize_scan(&global.global, chunk)? {
                             ReaderScan::HaveMoreOutput
@@ -504,9 +513,7 @@ pub(crate) fn table_scan_scan(
                 match global.scan.next_array(worker, waiting) {
                     Polled::Ready(None) => {
                         local.worker = None;
-                        if let Some(cleanup) = global.cleanup {
-                            cleanup();
-                        }
+                        global.on_worker_idle();
                         return Ok(ReaderScan::Finished);
                     }
                     Polled::Ready(Some(res)) => {

@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use scandal::{Plan, Split, Splitter, SplitterProgress};
 
-use crate::error::{ScandalError, ScandalStatus, ffi_guard, ffi_void_guard};
+use crate::error::{
+    ScandalError, ScandalStatus, ffi_guard, ffi_void_guard, require_out, require_ref,
+};
 use crate::runtime::SYNC_DRIVE_POLL_BATCH;
 use crate::table::ScandalTable;
 
@@ -28,26 +30,15 @@ pub extern "C" fn scandal_table_split(
     out_err: *mut ScandalError,
 ) -> ScandalStatus {
     ffi_guard(out_err, || {
-        if table.is_null() {
-            return Err((
-                ScandalStatus::InvalidArg,
-                "table must not be null".to_owned(),
-            ));
-        }
-        if out_splits.is_null() {
-            return Err((
-                ScandalStatus::InvalidArg,
-                "out_splits must not be null".to_owned(),
-            ));
-        }
+        // SAFETY: Caller guarantees non-null pointers are valid handles.
+        let tbl = unsafe { require_ref(table, "table")? };
+        let out_splits = require_out(out_splits, "out_splits")?;
         if num_splits == 0 {
             return Err((
                 ScandalStatus::InvalidArg,
                 "num_splits must be >= 1".to_owned(),
             ));
         }
-        // SAFETY: `table` is non-null and valid.
-        let tbl = unsafe { &*table };
         let scheduler = Arc::clone(tbl.runtime.scheduler());
         let mut splitter = Splitter::builder(Arc::clone(&tbl.plan), num_splits)
             .with_scheduler(Arc::clone(&scheduler))

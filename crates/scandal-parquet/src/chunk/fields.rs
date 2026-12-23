@@ -1,11 +1,11 @@
 //! Lazy field plans and physical previews for one row-group window.
 mod lowering;
+use crate::dictionary::DictionaryPolicy;
 use crate::metadata::ParquetRangeSlicer;
 use crate::pages::{PageRangePlanner, ParquetPageDecoder};
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use scandal::cache::PlanCacheIdentity;
-use scandal::format::DictionaryPolicy;
 use scandal::io::{FetchPriority, IoIntent, IoRequest};
 use scandal::plan::{
     ColumnSelection, FieldMask, FieldMaskExt, FieldOrdinal, FieldSource, LeafNode, Plan,

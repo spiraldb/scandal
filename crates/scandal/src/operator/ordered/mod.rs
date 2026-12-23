@@ -234,7 +234,6 @@ impl<K: ProbeKey> ZoneKeySpan<K> {
         let answers = ZoneAnswers {
             zone_row_counts: zone_row_counts.into(),
             columns,
-            fine: !source.requires_fine_zones(),
         };
         Self::from_answers(&answers, order, ctx)
     }
@@ -296,7 +295,6 @@ impl<K: ProbeKey> ZoneKeySpan<K> {
         let answers = ZoneAnswers {
             zone_row_counts,
             columns,
-            fine: true,
         };
         Self::from_answers(&answers, order, ctx)
     }

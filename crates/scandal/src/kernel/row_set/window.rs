@@ -9,7 +9,11 @@ use vortex_mask::Mask;
 use super::RowSet;
 
 impl RowSet {
-    pub(crate) fn strictly_sorted_window(indices: &[u64], window: &Range<u64>) -> Self {
+    /// Clips `indices` to `window` and shifts surviving ordinals into `0..window.len()`.
+    ///
+    /// Precondition: `indices` must be strictly increasing (sorted with no duplicates).
+    #[must_use]
+    pub fn strictly_sorted_window(indices: &[u64], window: &Range<u64>) -> Self {
         if window.is_empty() {
             return Self::empty();
         }
@@ -24,7 +28,9 @@ impl RowSet {
         Self::local_points(window, points.len() as u64, points.iter().copied())
     }
 
-    pub(crate) fn roaring_window(rows: &RoaringTreemap, window: &Range<u64>) -> Self {
+    /// Clips `rows` to `window` and shifts surviving ordinals into `0..window.len()`.
+    #[must_use]
+    pub fn roaring_window(rows: &RoaringTreemap, window: &Range<u64>) -> Self {
         if window.is_empty() {
             return Self::empty();
         }
