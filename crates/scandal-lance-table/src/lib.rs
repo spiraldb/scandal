@@ -9,6 +9,7 @@ use hashbrown::HashSet;
 use std::sync::Arc;
 
 use bytes::Buf;
+use lance_core::cache::LanceCache;
 use lance_table::feature_flags::ensure_can_read_manifest;
 use lance_table::format::{MAGIC, Manifest, pb};
 use lance_table::io::commit::ManifestNamingScheme;
@@ -16,7 +17,7 @@ use prost::Message;
 use scandal::format::FooterLayout;
 use scandal::io::{ByteRead, ObjectId, ObjectSpec, ReadTarget};
 use scandal::plan::{IoContext, Plan};
-use scandal_lance_file::schema_dtype;
+use scandal_lance_file::{DEFAULT_LANCE_CACHE_BYTES, schema_dtype};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
@@ -65,10 +66,11 @@ impl LanceTable {
         ensure_can_read_manifest(&snapshot).map_err(|e| vortex_err!("Lance snapshot: {e}"))?;
         let dtype = schema_dtype(&snapshot.schema)?;
         let schema = Arc::new(snapshot.schema);
+        let cache = Arc::new(LanceCache::with_capacity(DEFAULT_LANCE_CACHE_BYTES));
         let parts = snapshot
             .fragments
             .iter()
-            .map(|fragment| FragmentNode::plan(fragment, &schema, &dtype, &resolve))
+            .map(|fragment| FragmentNode::plan(fragment, &schema, &dtype, &cache, &resolve))
             .collect::<VortexResult<Vec<_>>>()?;
         Ok(Self {
             version: snapshot.version,

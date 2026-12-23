@@ -132,19 +132,19 @@ impl AlpDecoder {
         for (v_idx, &(v_start, v_end)) in spans.iter().enumerate() {
             let row_base = v_idx * ALP_VECTOR_SIZE;
             let v_len = (seg_count - row_base).min(ALP_VECTOR_SIZE);
-            let sub = local_rows.intersect(&RowSet::from_range(
-                (row_base as u64)..((row_base + v_len) as u64),
-            ));
-            if sub.is_empty() {
+            let span = (row_base as u64)..((row_base + v_len) as u64);
+            if !local_rows.overlaps_range(span.clone()) {
                 continue;
             }
+            let sub = local_rows.intersect(&RowSet::from_range(span));
             let buf = &seg_bytes[v_start..v_end];
             vortex_ensure!(!buf.is_empty(), "Empty ALP(f32) vector");
             let exp = buf[0];
             if exp == ALP_UNCOMPRESSED_SENTINEL {
                 vortex_ensure!(buf.len() > v_len * 4, "Truncated uncompressed ALP(f32)");
-                for (i, slot) in decoded[..v_len].iter_mut().enumerate() {
-                    *slot = f32::from_bits(read_u32_le_infallible(buf, 1 + i * 4));
+                let (chunks, _) = buf[1..1 + v_len * 4].as_chunks::<4>();
+                for (slot, &c) in decoded[..v_len].iter_mut().zip(chunks) {
+                    *slot = f32::from_le_bytes(c);
                 }
             } else {
                 vortex_ensure!(
@@ -214,19 +214,19 @@ impl AlpDecoder {
         for (v_idx, &(v_start, v_end)) in spans.iter().enumerate() {
             let row_base = v_idx * ALP_VECTOR_SIZE;
             let v_len = (seg_count - row_base).min(ALP_VECTOR_SIZE);
-            let sub = local_rows.intersect(&RowSet::from_range(
-                (row_base as u64)..((row_base + v_len) as u64),
-            ));
-            if sub.is_empty() {
+            let span = (row_base as u64)..((row_base + v_len) as u64);
+            if !local_rows.overlaps_range(span.clone()) {
                 continue;
             }
+            let sub = local_rows.intersect(&RowSet::from_range(span));
             let buf = &seg_bytes[v_start..v_end];
             vortex_ensure!(!buf.is_empty(), "Empty ALP(f64) vector");
             let exp = buf[0];
             if exp == ALP_UNCOMPRESSED_SENTINEL {
                 vortex_ensure!(buf.len() > v_len * 8, "Truncated uncompressed ALP(f64)");
-                for (i, slot) in decoded[..v_len].iter_mut().enumerate() {
-                    *slot = f64::from_bits(read_u64_le_infallible(buf, 1 + i * 8));
+                let (chunks, _) = buf[1..1 + v_len * 8].as_chunks::<8>();
+                for (slot, &c) in decoded[..v_len].iter_mut().zip(chunks) {
+                    *slot = f64::from_le_bytes(c);
                 }
             } else {
                 vortex_ensure!(
@@ -312,19 +312,19 @@ impl AlpDecoder {
         for (v_idx, &(v_start, v_end)) in spans.iter().enumerate() {
             let row_base = v_idx * ALP_VECTOR_SIZE;
             let v_len = (seg_count - row_base).min(ALP_VECTOR_SIZE);
-            let sub = local_rows.intersect(&RowSet::from_range(
-                (row_base as u64)..((row_base + v_len) as u64),
-            ));
-            if sub.is_empty() {
+            let span = (row_base as u64)..((row_base + v_len) as u64);
+            if !local_rows.overlaps_range(span.clone()) {
                 continue;
             }
+            let sub = local_rows.intersect(&RowSet::from_range(span));
             let buf = &seg_bytes[v_start..v_end];
             vortex_ensure!(buf.len() >= 2, "Short ALPRD(f32) vector");
             let exc_raw = read_u16_le_infallible(buf, 0);
             if exc_raw == ALPRD_UNCOMPRESSED_SENTINEL {
                 vortex_ensure!(buf.len() >= 2 + v_len * 4, "Truncated raw ALPRD(f32)");
-                for (i, slot) in decoded[..v_len].iter_mut().enumerate() {
-                    *slot = f32::from_bits(read_u32_le_infallible(buf, 2 + i * 4));
+                let (chunks, _) = buf[2..2 + v_len * 4].as_chunks::<4>();
+                for (slot, &c) in decoded[..v_len].iter_mut().zip(chunks) {
+                    *slot = f32::from_le_bytes(c);
                 }
             } else {
                 let exc_cnt = usize::from(exc_raw);
@@ -400,19 +400,19 @@ impl AlpDecoder {
         for (v_idx, &(v_start, v_end)) in spans.iter().enumerate() {
             let row_base = v_idx * ALP_VECTOR_SIZE;
             let v_len = (seg_count - row_base).min(ALP_VECTOR_SIZE);
-            let sub = local_rows.intersect(&RowSet::from_range(
-                (row_base as u64)..((row_base + v_len) as u64),
-            ));
-            if sub.is_empty() {
+            let span = (row_base as u64)..((row_base + v_len) as u64);
+            if !local_rows.overlaps_range(span.clone()) {
                 continue;
             }
+            let sub = local_rows.intersect(&RowSet::from_range(span));
             let buf = &seg_bytes[v_start..v_end];
             vortex_ensure!(buf.len() >= 2, "Short ALPRD(f64) vector");
             let exc_raw = read_u16_le_infallible(buf, 0);
             if exc_raw == ALPRD_UNCOMPRESSED_SENTINEL {
                 vortex_ensure!(buf.len() >= 2 + v_len * 8, "Truncated raw ALPRD(f64)");
-                for (i, slot) in decoded[..v_len].iter_mut().enumerate() {
-                    *slot = f64::from_bits(read_u64_le_infallible(buf, 2 + i * 8));
+                let (chunks, _) = buf[2..2 + v_len * 8].as_chunks::<8>();
+                for (slot, &c) in decoded[..v_len].iter_mut().zip(chunks) {
+                    *slot = f64::from_le_bytes(c);
                 }
             } else {
                 let exc_cnt = usize::from(exc_raw);

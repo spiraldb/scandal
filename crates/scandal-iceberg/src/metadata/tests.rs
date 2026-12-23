@@ -109,6 +109,8 @@ fn unordered_manifests_lineage_metrics_and_deletes() -> Result<(), Box<dyn std::
     let manifests = snapshot.manifests(&list)?;
     assert!(manifests[0].decode(&data[1..]).is_err());
     let data = manifests[0].decode(&data)?;
+    // Deleted (`status == 2`) entries are skipped before `from_value`.
+    assert_eq!(data.entries.len(), 3);
     let deletes = manifests[1].decode(&deletes)?;
     assert!(ResolvedSnapshot::resolve(snapshot.clone(), vec![data.clone()]).is_err());
     let resolved =

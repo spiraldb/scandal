@@ -157,11 +157,15 @@ impl ColumnZoneBuilder {
     /// source SST's `ZonedLayout` stats segment (supporting both top-level `ZonedLayout` and
     /// `ChunkedLayout` of per-group `ZonedLayout` children from prior L1->L2 compactions!) with
     /// `0` data decode!
+    #[expect(clippy::too_many_arguments)]
     fn extract_from_source_zoned(
         &self,
+        source_idx: usize,
+        src: &VortexRun,
         source_field_layout: &LayoutRef,
         row_range: &Range<u64>,
         seg_buffers: &rustc_hash::FxHashMap<u32, BufferHandle>,
+        decoded_zone_tables: &mut rustc_hash::FxHashMap<(usize, u32), Option<StructArray>>,
         session: &VortexSession,
     ) -> VortexResult<Option<Vec<ZoneSummaryPiece>>> {
         if !self.is_supported() {
@@ -194,19 +198,38 @@ impl ColumnZoneBuilder {
             let Some(flat) = stats_layout.as_opt::<Flat>() else {
                 return Ok(None);
             };
-            let Some(buf) = seg_buffers.get(&*flat.segment_id()) else {
-                return Ok(None);
-            };
-            let stats_struct =
-                crate::stats::decode_flat_stats_handle(&stats_layout, flat, buf.clone(), session)?;
+            let seg_id = *flat.segment_id();
             let mut ctx = session.create_execution_ctx();
-            let nzones = stats_struct.len();
-            if !stats_struct.all_valid(&mut ctx)?
-                || nzones as u64 != full_rows.div_ceil(src_zone_len)
+            let stats_struct = if let Some(cached) = decoded_zone_tables.get(&(source_idx, seg_id))
             {
+                let Some(st) = cached else {
+                    return Ok(None);
+                };
+                st.clone()
+            } else {
+                let raw_handle = seg_buffers
+                    .get(&seg_id)
+                    .cloned()
+                    .or_else(|| src.preloaded_segment(seg_id));
+                let Some(buf) = raw_handle else {
+                    return Ok(None);
+                };
+                let decoded =
+                    crate::stats::decode_flat_stats_handle(&stats_layout, flat, buf, session)?;
+                let valid = decoded.all_valid(&mut ctx)?;
+                if valid {
+                    decoded_zone_tables.insert((source_idx, seg_id), Some(decoded.clone()));
+                    decoded
+                } else {
+                    decoded_zone_tables.insert((source_idx, seg_id), None);
+                    return Ok(None);
+                }
+            };
+            let nzones = stats_struct.len();
+            if nzones as u64 != full_rows.div_ceil(src_zone_len) {
                 return Ok(None);
             }
-            let col_map: Vec<_> = self
+            let mut probes: Vec<_> = self
                 .agg_fns
                 .iter()
                 .zip(&self.state_dtypes)
@@ -217,9 +240,10 @@ impl ColumnZoneBuilder {
                     stats_struct
                         .unmasked_field_by_name_opt(af.to_string())
                         .filter(|field| field.dtype().eq_ignore_nullability(dtype))
+                        .map(|field| field.repeated_probe())
                 })
                 .collect();
-            if col_map.iter().all(Option::is_none) {
+            if probes.iter().all(Option::is_none) {
                 return Ok(None);
             }
 
@@ -238,9 +262,9 @@ impl ColumnZoneBuilder {
                     continue;
                 }
                 let mut partials = Vec::with_capacity(self.agg_fns.len());
-                for (agg_i, col_opt) in col_map.iter().enumerate() {
-                    if let Some(field_arr) = col_opt {
-                        let sc = field_arr.execute_scalar(z, &mut ctx)?;
+                for (agg_i, probe_opt) in probes.iter_mut().enumerate() {
+                    if let Some(probe) = probe_opt {
+                        let sc = probe.execute_scalar(z, &mut ctx)?;
                         if self.non_nullable_partial[agg_i] && sc.is_null() {
                             partials.push(None);
                         } else {
@@ -264,8 +288,15 @@ impl ColumnZoneBuilder {
                 let Some(child) = chunked.slot(idx)? else {
                     return Ok(None);
                 };
-                let Some(sub_pieces) =
-                    self.extract_from_source_zoned(&child, &sub_range, seg_buffers, session)?
+                let Some(sub_pieces) = self.extract_from_source_zoned(
+                    source_idx,
+                    src,
+                    &child,
+                    &sub_range,
+                    seg_buffers,
+                    decoded_zone_tables,
+                    session,
+                )?
                 else {
                     return Ok(None);
                 };
@@ -717,6 +748,8 @@ pub struct VortexPassthroughWriter {
     field_pieces: Vec<Vec<ColumnPiece>>,
     /// Per-field (`0..nfields`) zone-map builders.
     field_zone_builders: Vec<ColumnZoneBuilder>,
+    /// Cached decoded `zones_0` `StructArray`s per `(source_idx, seg_id)` across passthrough zones.
+    decoded_zone_tables: rustc_hash::FxHashMap<(usize, u32), Option<StructArray>>,
     total_rows: u64,
     stats: PassthroughWriteStats,
 }
@@ -760,6 +793,7 @@ impl VortexPassthroughWriter {
             validity_chunks: Vec::new(),
             field_pieces: (0..nfields).map(|_| Vec::new()).collect(),
             field_zone_builders,
+            decoded_zone_tables: rustc_hash::FxHashMap::default(),
             total_rows: 0,
             stats: PassthroughWriteStats::default(),
         })
@@ -926,11 +960,19 @@ impl VortexPassthroughWriter {
                         }
                     }
                     if slot_idx >= 1 && !nullable_struct {
+                        let mut stats_seg_ids = Vec::new();
                         collect_zoned_stats_segments_for_range(
                             &slot_layout,
                             &source_row_range,
-                            &mut needed_seg_ids,
+                            &mut stats_seg_ids,
                         )?;
+                        for sid in stats_seg_ids {
+                            if !self.decoded_zone_tables.contains_key(&(source_idx, sid))
+                                && src.preloaded_segment(sid).is_none()
+                            {
+                                needed_seg_ids.push(sid);
+                            }
+                        }
                     }
                 }
                 SlotAction::ReencodeSlot { layout, rows } => {
@@ -1008,9 +1050,12 @@ impl VortexPassthroughWriter {
                                 .slot(slot_idx)?
                                 .ok_or_else(|| vortex_err!("missing struct slot {slot_idx}"))?;
                             self.field_zone_builders[field_idx].extract_from_source_zoned(
+                                source_idx,
+                                src,
                                 &slot_layout,
                                 &source_row_range,
                                 &seg_buffers,
+                                &mut self.decoded_zone_tables,
                                 &self.session,
                             )?
                         } else {
@@ -1403,13 +1448,14 @@ fn collect_zoned_stats_segments_for_range(
                 }
             }
         }
-        if let Some(data) = layout.slot(0)? {
-            collect_zoned_stats_segments_for_range(&data, row_range, out)?;
-        }
         return Ok(());
     }
     if let Some(chunked) = layout.as_opt::<Chunked>() {
+        let children = chunked.children();
         for (idx, sub_range) in overlapping_chunks(chunked, row_range) {
+            if children.child_is_indivisible(idx) {
+                continue;
+            }
             if let Some(child) = chunked.slot(idx)? {
                 collect_zoned_stats_segments_for_range(&child, &sub_range, out)?;
             }
@@ -1480,10 +1526,21 @@ async fn fetch_raw_segments(
     if seg_ids.is_empty() {
         return Ok(map);
     }
+    let mut missing = Vec::with_capacity(seg_ids.len());
+    for &sid in seg_ids {
+        if let Some(pre) = src.preloaded_segment(sid) {
+            map.insert(sid, pre);
+        } else {
+            missing.push(sid);
+        }
+    }
+    if missing.is_empty() {
+        return Ok(map);
+    }
     let scope = scheduler.scope();
     let mut io_sess = scope.session();
-    let mut builder = ReadBatchBuilder::with_capacity(seg_ids.len());
-    for &sid in seg_ids {
+    let mut builder = ReadBatchBuilder::with_capacity(missing.len());
+    for &sid in &missing {
         let spec = src
             .footer()
             .segment_map()
@@ -1500,7 +1557,7 @@ async fn fetch_raw_segments(
         match batch.poll() {
             ReadBatchStep::Ready(res) => {
                 let handles = res.map_err(|e| vortex_err!("{e}"))?;
-                for (&sid, h) in seg_ids.iter().zip(handles) {
+                for (&sid, h) in missing.iter().zip(handles) {
                     map.insert(sid, h);
                 }
                 return Ok(map);

@@ -11,17 +11,23 @@ use super::super::bitpack::{DuckDbFastPFor, read_u32_le_infallible, read_u64_le_
 use super::super::validity::DecodedValidity;
 use super::fsst::{FsstImport, FsstSymbolTable, align8};
 
-pub(super) struct ParsedDictFsst<'a> {
+pub(super) struct DictFsstHeader<'a> {
     pub(super) mode: u8,
     pub(super) dict_count: usize,
+    pub(super) str_len_width: u8,
     pub(super) indices_width: u8,
     pub(super) dict_bytes: &'a [u8],
+    pub(super) sym_bytes: &'a [u8],
+    pub(super) str_len_bytes: &'a [u8],
     pub(super) indices_bytes: &'a [u8],
+}
+
+pub(super) struct ParsedDictFsstDict {
     pub(super) string_lengths: Vec<u32>,
     pub(super) fsst: Option<Box<FsstSymbolTable>>,
 }
 
-impl<'a> ParsedDictFsst<'a> {
+impl<'a> DictFsstHeader<'a> {
     pub(super) fn parse(seg_bytes: &'a [u8], seg_count: usize) -> VortexResult<Self> {
         vortex_ensure!(seg_bytes.len() >= 16, "Truncated DictFsst segment header");
         let dict_size = read_u32_le_infallible(seg_bytes, 0) as usize;
@@ -50,8 +56,21 @@ impl<'a> ParsedDictFsst<'a> {
             "DictFsst segment layout exceeds available bytes"
         );
 
-        let fsst = if mode == 1 || mode == 2 {
-            match FsstSymbolTable::import(&seg_bytes[sym_dest..sym_dest + sym_size])? {
+        Ok(Self {
+            mode,
+            dict_count,
+            str_len_width: str_len_w,
+            indices_width: indices_w,
+            dict_bytes: &seg_bytes[dict_dest..dict_dest + dict_size],
+            sym_bytes: &seg_bytes[sym_dest..sym_dest + sym_size],
+            str_len_bytes: &seg_bytes[str_len_dest..str_len_dest + str_len_space],
+            indices_bytes: &seg_bytes[indices_dest..indices_dest + indices_space],
+        })
+    }
+
+    pub(super) fn parse_dictionary(&self) -> VortexResult<ParsedDictFsstDict> {
+        let fsst = if self.mode == 1 || self.mode == 2 {
+            match FsstSymbolTable::import(self.sym_bytes)? {
                 FsstImport::Loaded { table, .. } => Some(table),
                 FsstImport::VersionMismatch => {
                     vortex_bail!("DictFsst segment in FSST mode has invalid symbol table")
@@ -61,20 +80,15 @@ impl<'a> ParsedDictFsst<'a> {
             None
         };
 
-        let mut string_lengths = vec![0u32; DuckDbFastPFor::round_up_group(dict_count)];
+        let mut string_lengths = vec![0u32; DuckDbFastPFor::round_up_group(self.dict_count)];
         DuckDbFastPFor::unpack_u32(
-            &seg_bytes[str_len_dest..str_len_dest + str_len_space],
-            dict_count,
-            str_len_w,
+            self.str_len_bytes,
+            self.dict_count,
+            self.str_len_width,
             &mut string_lengths,
         )?;
 
-        Ok(Self {
-            mode,
-            dict_count,
-            indices_width: indices_w,
-            dict_bytes: &seg_bytes[dict_dest..dict_dest + dict_size],
-            indices_bytes: &seg_bytes[indices_dest..indices_dest + indices_space],
+        Ok(ParsedDictFsstDict {
             string_lengths,
             fsst,
         })
@@ -179,14 +193,6 @@ pub(super) fn read_overflow_string(
 #[inline]
 pub(super) fn new_vbv_builder(dtype: DType, capacity: usize) -> VarBinViewBuilder {
     VarBinViewBuilder::with_capacity_in(dtype, capacity, BufferAllocatorRef::statically_allocated())
-}
-
-pub(super) fn validity_to_bool_vec(validity: &DecodedValidity, len: usize) -> Vec<bool> {
-    match validity {
-        DecodedValidity::NonNullable | DecodedValidity::AllValid => vec![true; len],
-        DecodedValidity::AllInvalid => vec![false; len],
-        DecodedValidity::Bitmap(bits) => (0..len).map(|i| bits.value(i)).collect(),
-    }
 }
 
 pub(super) fn apply_validity_to_zero_code(codes: &mut [u32], validity: &DecodedValidity) {

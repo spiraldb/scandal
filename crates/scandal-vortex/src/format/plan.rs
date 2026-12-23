@@ -7,8 +7,9 @@ use rustc_hash::FxHashMap;
 use scandal::format::{ExpandedFile, ExpansionRequest, SubtreeDemand};
 use scandal::io::ObjectId;
 use scandal::kernel::RowSet;
-use scandal::plan::{IoContext, Plan, RowRestriction, ZoneSource};
+use scandal::plan::{FieldMaskExt, IoContext, Plan, RowRestriction, ZoneSource};
 use vortex_array::buffer::BufferHandle;
+use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 use vortex_file::Footer;
 use vortex_layout::layouts::struct_::Struct;
@@ -83,7 +84,20 @@ impl VortexLowerCx {
             object_id: base_cx.object_id(),
             session: base_cx.session(),
         };
-        let pruned = maps.evidence().prune(request, io).await?;
+        // Open-time pruning (`OpeningEvidence::prune_checking_satisfaction`) always honors
+        // `allows_open_pruning()`, `evidence_policy`, and `admission_width`. Only skip per-morsel
+        // `VortexZoneSource` re-exposure when open-time static conjuncts were already evaluated
+        // and no runtime zones (`!needs_runtime_zones()`), metadata aggregates, deferred optional
+        // evidence, or satisfiable static zones remain. Unfiltered/pre-expanded plans keep zone
+        // sources so downstream scans with dynamic filters can still prune zones at runtime.
+        let check_sat = !request.needs_runtime_zones()
+            && demand.aggregates().is_empty()
+            && !request.open_conjuncts().is_empty()
+            && request.may_read_page_indexes();
+        let (pruned, satisfiable) = maps
+            .evidence()
+            .prune_checking_satisfaction(request, check_sat, io)
+            .await?;
         let static_zones_pruned = pruned.static_zones;
         let dynamic_zones_pruned = pruned.dynamic_zones;
         let finish = move |plan| ExpandedFile {
@@ -96,39 +110,7 @@ impl VortexLowerCx {
                 dtype: footer.dtype().clone(),
             })));
         }
-
-        // Open-time pruning (`OpeningEvidence::prune`) always honors `allows_open_pruning()`,
-        // `evidence_policy`, and `admission_width`. Only skip per-morsel `VortexZoneSource`
-        // re-exposure when open-time static conjuncts were already evaluated and no runtime
-        // zones (`!needs_runtime_zones()`), metadata aggregates, deferred optional evidence, or
-        // satisfiable static zones remain. Unfiltered/pre-expanded plans keep zone sources so
-        // downstream scans with dynamic filters can still prune zones at runtime.
-        let skip_zone_evidence = if !request.needs_runtime_zones()
-            && demand.aggregates().is_empty()
-            && !request.open_conjuncts().is_empty()
-        {
-            if !request.may_read_page_indexes() {
-                false
-            } else if request
-                .open_conjuncts()
-                .iter()
-                .all(|c| c.satisfy_proof.is_none())
-            {
-                true
-            } else if maps.all_proof_inputs_resident(request.open_conjuncts())? {
-                // All referenced zone tables are already resident in `zone_cache`/`preloaded`,
-                // so this satisfaction check performs 0 I/O without bypassing admission width.
-                let (_, sat) = maps
-                    .evidence()
-                    .evaluate::<true>(request.open_conjuncts(), io)
-                    .await?;
-                sat.is_empty()
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        let skip_zone_evidence = check_sat && satisfiable.is_some_and(|sat| sat.is_empty());
 
         let root = footer.layout();
         let ordered_key = request.requirements().ordered.map(|o| o.column);
@@ -155,6 +137,7 @@ impl VortexLowerCx {
 
         let deletes = request.deletes().cloned();
         let use_footer = request.needs_file_evidence(&demand, footer.statistics().is_some());
+        let needs_runtime_zones = request.needs_runtime_zones();
         let target_rows = base_cx.target_morsel_rows();
         let natural = target_rows.is_none() && ordered_key.is_none();
         io.compute(move |_| {
@@ -216,11 +199,23 @@ impl VortexLowerCx {
                 })));
             }
             if key_rows.is_none() && pruned.windows.len() == 1 {
+                const SMALL_SINGLE_WINDOW_ROWS: u64 = 8_192;
                 let win = pruned.windows[0].clone();
                 let is_full = win == (0..full_rows);
                 let first_row = win.start;
-                let data = base_cx
-                    .with_row_window((!is_full).then_some(win))
+                let win_rows = win.end.saturating_sub(win.start);
+                let cap = SMALL_SINGLE_WINDOW_ROWS
+                    .min(target_rows.unwrap_or(u64::MAX))
+                    .min(base_cx.shared_state().max_morsel_rows().unwrap_or(u64::MAX));
+                let mut cx = base_cx.with_row_window((!is_full).then_some(win));
+                if !is_full
+                    && !needs_runtime_zones
+                    && win_rows <= cap
+                    && !demand_includes_list(root.dtype(), &demand)
+                {
+                    cx = cx.with_partitioned_struct();
+                }
+                let data = cx
                     .lower(root)?
                     .with_file_deletes(deletes.as_ref(), first_row)?;
                 if is_full && use_footer {
@@ -264,5 +259,27 @@ impl VortexLowerCx {
             Ok(finish(concat(children)?))
         })
         .await
+    }
+}
+
+fn demand_includes_list(root_dtype: &DType, demand: &SubtreeDemand) -> bool {
+    let Some(sf) = root_dtype.as_struct_fields_opt() else {
+        return matches!(root_dtype, DType::List(..) | DType::FixedSizeList(..));
+    };
+    demand
+        .field_masks()
+        .resolve_struct_indices(root_dtype)
+        .into_iter()
+        .any(|idx| {
+            sf.field_by_index(idx)
+                .is_some_and(|dt| dtype_contains_list(&dt))
+        })
+}
+
+fn dtype_contains_list(dtype: &DType) -> bool {
+    match dtype {
+        DType::List(..) | DType::FixedSizeList(..) => true,
+        DType::Struct(sf, _) => sf.fields().any(|f| dtype_contains_list(&f)),
+        _ => false,
     }
 }

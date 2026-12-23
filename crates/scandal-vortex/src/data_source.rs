@@ -269,6 +269,7 @@ impl ScandalDataSource {
             (false, Some(n)) => FileLimit::Shared(Arc::new(PartitionLimit::new(n))),
             (_, n) => FileLimit::Local(n),
         };
+        let shared_decoded_cache = Arc::new(DecodedSegmentCache::new());
         let partitions: Vec<PartitionRef> = files
             .into_iter()
             .map(|(index, entry, object_id)| {
@@ -276,6 +277,7 @@ impl ScandalDataSource {
                     index,
                     object_id,
                     pump: Arc::clone(&io_poller),
+                    decoded_cache: Arc::clone(&shared_decoded_cache),
                     entry,
                     table_dtype: self.dtype.clone(),
                     output_dtype: output_dtype.clone(),
@@ -393,6 +395,7 @@ impl Partition for SharedScanPartition {
 struct OrderedFilePartition {
     object_id: ObjectId,
     pump: Arc<SharedIoPump>,
+    decoded_cache: Arc<DecodedSegmentCache>,
     index: usize,
     entry: VortexFileEntry,
     table_dtype: DType,
@@ -539,6 +542,7 @@ impl OrderedFilePartition {
         // Layout windows rebase positions to zero. Row indices refer to the original file.
         let row_idx_offset = self.row_range.as_ref().map_or(0, |range| range.start);
         let lazy = VortexLazyTableFile::new(object_id, self.table_dtype, self.session.clone())
+            .with_decoded_cache(self.decoded_cache)
             .with_known_file_size(self.entry.byte_size)
             .with_row_filter(self.row_range, self.selection);
 

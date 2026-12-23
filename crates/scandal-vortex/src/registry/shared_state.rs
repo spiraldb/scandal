@@ -19,7 +19,6 @@ use super::DictCacheKey;
 use super::zone_cache::DecodedZoneStatsCache;
 use crate::splits::SplitDemand;
 
-type CachedSlotEntry = (LayoutRef, Option<LayoutRef>);
 type CachedMorselWindowsEntry = (
     LayoutRef,
     Option<Box<[FieldOrdinal]>>,
@@ -60,13 +59,11 @@ fn hash_field_masks_key(field_masks: Option<&[FieldMask]>) -> u64 {
 }
 
 /// Shared scan-scoped state for `Dict` `ShareId`s, preloaded initial-tail segments,
-/// cached decoded data segments, cached `LayoutRef` slots, and
-/// cached decoded `ZonedLayout` statistics.
+/// cached decoded data segments, and cached decoded `ZonedLayout` statistics.
 #[derive(Debug)]
 pub struct VortexSharedState {
     dict_values: RwLock<FxHashMap<DictCacheKey, (ShareId, Arc<Plan>)>>,
     list_elements: RwLock<FxHashMap<(usize, ObjectId), CachedListElementsEntry>>,
-    slot_cache: RwLock<FxHashMap<(usize, usize), CachedSlotEntry>>,
     morsel_windows: RwLock<FxHashMap<MorselWindowsKey, CachedMorselWindowsEntry>>,
     decoded_segments: OnceLock<Arc<DecodedSegmentCache>>,
     decoded_zone_stats: OnceLock<Arc<DecodedZoneStatsCache>>,
@@ -115,7 +112,6 @@ impl VortexSharedState {
         Self {
             dict_values: RwLock::new(FxHashMap::default()),
             list_elements: RwLock::new(FxHashMap::default()),
-            slot_cache: RwLock::new(FxHashMap::default()),
             morsel_windows: RwLock::new(FxHashMap::default()),
             decoded_segments: OnceLock::new(),
             decoded_zone_stats: OnceLock::new(),
@@ -348,38 +344,23 @@ impl VortexSharedState {
         Ok(built)
     }
 
-    /// Memoizes `parent.slot(slot_idx)` across morsels (retaining `Arc::clone(parent)` inside the
-    /// entry so the pointer key is ABA-proof for the lifetime of `VortexSharedState`).
+    /// Resolves `parent.slot(slot_idx)` directly through `ViewedLayoutChildren`'s lock-free
+    /// `OnceCell` slot cache.
     pub fn get_or_try_slot(
         &self,
         parent: &LayoutRef,
         slot_idx: usize,
     ) -> VortexResult<Option<LayoutRef>> {
-        let key = (Arc::as_ptr(parent) as *const () as usize, slot_idx);
-        if let Some((_, cached)) = self.slot_cache.read().get(&key) {
-            return Ok(cached.clone());
-        }
-        let resolved = parent.slot(slot_idx)?;
-        let mut guard = self.slot_cache.write();
-        let (_, entry) = guard
-            .entry(key)
-            .or_insert_with(|| (Arc::clone(parent), resolved.clone()));
-        Ok(entry.clone())
+        parent.slot(slot_idx)
     }
 
-    /// Non-blocking slot lookup for read previewing: uses the cached slot when unlocked and falls
-    /// back to reading the resident FlatBuffer directly without acquiring a write lock.
+    /// Non-blocking slot lookup for read previewing via `ViewedLayoutChildren`'s lock-free slot
+    /// cache.
     pub(crate) fn peek_slot(
         &self,
         parent: &LayoutRef,
         slot_idx: usize,
     ) -> VortexResult<Option<LayoutRef>> {
-        let key = (Arc::as_ptr(parent) as *const () as usize, slot_idx);
-        if let Some(guard) = self.slot_cache.try_read()
-            && let Some((_, cached)) = guard.get(&key)
-        {
-            return Ok(cached.clone());
-        }
         parent.slot(slot_idx)
     }
 

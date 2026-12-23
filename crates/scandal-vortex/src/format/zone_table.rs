@@ -856,7 +856,7 @@ fn mask(column: ArrayRef, keep: BitBuffer) -> VortexResult<ArrayRef> {
 /// Each row of `column` is non-null.
 fn validity_bits(column: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<BitBuffer> {
     let mask = column.validity()?.execute_mask(column.len(), ctx)?;
-    Ok(BitBuffer::collect_bool(column.len(), |i| mask.value(i)))
+    Ok(mask.to_bit_buffer())
 }
 
 // Missing legacy flags mean untruncated. Null flags carry no proof.

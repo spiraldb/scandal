@@ -6,16 +6,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 
+use futures::FutureExt as _;
 use scandal::budget::{HostMemoryAccountant, SegmentBudget};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectSpec};
 use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
 use scandal::plan::{
-    Emit, FieldMask, FieldOrdinal, IoContext, LazyNode, Plan, ReadPreview, RowSet, col, gt, lit,
+    AggRequest, ColumnSelection, DecodeContext, Emit, FieldMask, FieldOrdinal, IoContext, LazyNode,
+    Plan, ReadBuffers, ReadPreview, RowSet, ZoneSelection, ZoneSource, col, gt, lit, root,
 };
-use vortex_array::arrays::{PrimitiveArray, StructArray, VarBinArray};
+use vortex_array::arrays::dict::DictArraySlotsExt;
+use vortex_array::arrays::{Dict, DictArray, PrimitiveArray, StructArray, VarBinArray};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::stats::Stat;
+use vortex_array::validity::Validity;
 use vortex_array::{IntoArray, VortexSessionExecute};
 use vortex_buffer::{Buffer, ByteBuffer, ByteBufferMut};
 use vortex_error::VortexResult;
@@ -416,4 +420,254 @@ fn ranking_bounds_avoids_shattering_when_most_zones_share_leading_bound() -> Vor
         VortexZoneTable::new(&sorted_struct, 8_192, 123 * 8_192, dtype, Arc::from([]));
     assert!(sorted_table.has_distinct_ranking_bounds(false, &all_zones, &mut ctx)?);
     Ok(())
+}
+
+#[test]
+fn resident_snapshot_prelower_and_nullable_zero_null_ordering() -> VortexResult<()> {
+    vx_block_on(|handle| async {
+        let session = make_vortex_session().with_handle(handle);
+        let n = 16_384_i64;
+        // Nullable sorted column with 0 actual nulls -> physical_ordering must detect it.
+        let sorted_no_nulls =
+            PrimitiveArray::new(Buffer::from_iter(0..n), Validity::AllValid).into_array();
+        let unsorted = PrimitiveArray::from_iter((0..n).rev()).into_array();
+        let batch =
+            StructArray::from_fields(&[("k", sorted_no_nulls), ("v", unsorted)])?.into_array();
+        let dtype = batch.dtype().clone();
+
+        let file_stats = vec![
+            Stat::NullCount.aggregate_fn().unwrap(),
+            Stat::Sum.aggregate_fn().unwrap(),
+            vortex_array::aggregate_fn::AggregateFnVTableExt::bind(
+                &vortex_array::aggregate_fn::fns::is_sorted::IsSorted,
+                vortex_array::aggregate_fn::fns::is_sorted::IsSortedOptions { strict: false },
+            ),
+        ];
+        let mut buf = ByteBufferMut::empty();
+        session
+            .write_options()
+            .disable_editions()
+            .include_nested_statistics()
+            .with_file_statistics(file_stats.clone())
+            .write(&mut buf, batch.to_array_stream())
+            .await?;
+        let bytes = buf.freeze();
+        let footer = session
+            .open_options()
+            .open_buffer(bytes.clone())?
+            .footer()
+            .clone();
+
+        let node = VortexFileNode::from_footer(
+            ObjectSpec::nvme("sorted-nullable", Some(bytes.len() as u64)),
+            footer.clone(),
+            session.clone(),
+        );
+        let ordering = node
+            .physical_ordering()
+            .expect("nullable sorted column with NullCount == 0 must expose physical ordering");
+        assert_eq!(ordering[0].column, "k");
+
+        // Nullable sorted column with an actual null must NOT claim non-null physical ordering.
+        let with_null =
+            PrimitiveArray::from_option_iter([None, Some(1_i64), Some(2), Some(3)]).into_array();
+        let null_batch = StructArray::from_fields(&[("k", with_null)])?.into_array();
+        let mut null_buf = ByteBufferMut::empty();
+        session
+            .write_options()
+            .disable_editions()
+            .include_nested_statistics()
+            .with_file_statistics(file_stats)
+            .write(&mut null_buf, null_batch.to_array_stream())
+            .await?;
+        let null_bytes = null_buf.freeze();
+        let null_footer = session
+            .open_options()
+            .open_buffer(null_bytes.clone())?
+            .footer()
+            .clone();
+        let null_node = VortexFileNode::from_footer(
+            ObjectSpec::nvme("sorted-with-null", Some(null_bytes.len() as u64)),
+            null_footer,
+            session.clone(),
+        );
+        assert!(null_node.physical_ordering().is_none());
+
+        // VortexFileZoneSource exposes resident_snapshot() AND its eval_aggregates()
+        // override resolves stored Sum partials immediately (Ready, not deferred through ZoneFacts).
+        let file_zone = crate::VortexFileZoneSource::new(
+            footer.row_count(),
+            footer.statistics().cloned().map(Arc::new),
+            footer.dtype().clone(),
+        );
+        assert!(file_zone.resident_snapshot().is_some());
+        let sum_req =
+            AggRequest::top_field(&dtype, FieldOrdinal(0), Stat::Sum.aggregate_fn().unwrap())?;
+        let sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let scope = sched.scope();
+        let mut io_sess = scope.session();
+        let mut io = IoContext::new(&scope, &mut io_sess);
+        let live = ZoneSelection::all(1);
+        let agg_cols = file_zone
+            .eval_aggregates(&[sum_req], &live, &mut io)
+            .now_or_never()
+            .expect("VortexFileZoneSource::eval_aggregates must resolve immediately")?;
+        let expected_sum: i64 = (0..n).sum();
+        assert_eq!(
+            agg_cols[0][0]
+                .as_ref()
+                .and_then(|s| s.as_primitive_opt()?.as_::<i64>()),
+            Some(expected_sum)
+        );
+
+        // VortexZoneSource exposes resident_snapshot() only after its stats table is decoded
+        // (never for cold or raw-preloaded-only tables that still need compute-thread decoding).
+        let cold_cx = VortexLowerCx::for_footer(&footer, &session, ObjectId(1));
+        let col_k = footer.layout().slot(1)?.expect("k layout");
+        let cold_zone =
+            crate::stats::VortexZoneSource::for_layout(&col_k, &cold_cx)?.expect("zoned column k");
+        assert!(cold_zone.resident_snapshot().is_none());
+
+        let mut preloaded = rustc_hash::FxHashMap::default();
+        for (idx, spec) in footer.segment_map().iter().enumerate() {
+            let start = usize::try_from(spec.offset).unwrap();
+            let end = start + spec.length as usize;
+            preloaded.insert(
+                u32::try_from(idx).unwrap(),
+                BufferHandle::new_host(ByteBuffer::copy_from_aligned(
+                    &bytes.as_slice()[start..end],
+                    spec.alignment,
+                )),
+            );
+        }
+        let warm_state = Arc::new(VortexSharedState::with_preloaded_segments(preloaded));
+        let warm_cx = VortexLowerCx::with_state(
+            builtin_lowerer_registry(),
+            Arc::clone(footer.segment_map()),
+            &session,
+            ObjectId(2),
+            Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            warm_state,
+        );
+        let warm_zone = crate::stats::VortexZoneSource::for_layout(&col_k, &warm_cx)?
+            .expect("warm zoned column k");
+        assert!(
+            warm_zone.resident_snapshot().is_none(),
+            "undecoded preloaded zone stats must not claim a decoded resident_snapshot"
+        );
+        let root_k = root().bind(col_k.dtype())?;
+        assert!(warm_zone.resident_zone_table(&root_k)?.is_some());
+        assert!(
+            warm_zone.resident_snapshot().is_some(),
+            "decoded zone stats must expose resident_snapshot"
+        );
+
+        // Small demanded column set pre-lowers eagerly into `resident_field_plan`.
+        let req = ScanRequest::project_columns(
+            &dtype,
+            None,
+            ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
+        )?;
+        let demand = req.for_expansion(&session).demand_for(&dtype);
+        let plan = warm_cx
+            .with_partitioned_struct()
+            .with_demand(Some(demand))
+            .lower(footer.layout())?;
+        let Plan::Struct { fields, .. } = plan.as_ref() else {
+            panic!("expected Plan::Struct");
+        };
+        assert!(
+            fields.resident_field_plan(FieldOrdinal(0)).is_some(),
+            "demanded column 0 must be pre-lowered into resident_field_plan"
+        );
+        assert!(
+            fields.resident_field_plan(FieldOrdinal(1)).is_none(),
+            "undemanded column 1 must remain lazy"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn embedded_dict_on_subwindowed_flat_leaf_wraps_values_in_shared() -> VortexResult<()> {
+    vx_block_on(|handle| async {
+        let session = make_vortex_session().with_handle(handle);
+        // Build an embedded DictArray with non-canonical (VarBin, not VarBinView) values.
+        let dict_vals = VarBinArray::from_iter(
+            [
+                "alpha_long_prefix_0",
+                "beta_long_prefix_1",
+                "gamma_long_prefix_2",
+            ]
+            .into_iter()
+            .map(Some),
+            DType::Utf8(Nullability::NonNullable),
+        )
+        .into_array();
+        assert!(!dict_vals.is_canonical());
+        let codes = PrimitiveArray::from_iter((0..256_u32).map(|i| i % 3)).into_array();
+        let dict = DictArray::try_new(codes, dict_vals)?.into_array();
+
+        let ctx = vortex_array::ArrayContext::empty();
+        let serialized = dict.serialize(&ctx, &session, &Default::default())?;
+        let mut flat_buf = ByteBufferMut::empty();
+        for buf in serialized {
+            flat_buf.extend_from_slice(buf.as_slice());
+        }
+        let seg_bytes = flat_buf.freeze();
+        let seg_len = u32::try_from(seg_bytes.len()).unwrap();
+        let seg_spec = vortex_file::SegmentSpec {
+            offset: 0,
+            length: seg_len,
+            alignment: vortex_buffer::Alignment::new(1),
+        };
+        let array_ctx = vortex_session::registry::ReadContext::new(ctx.to_ids());
+        let flat_layout = vortex_layout::layouts::flat::FlatLayout::new(
+            256,
+            dict.dtype().clone(),
+            vortex_layout::segments::SegmentId::from(0_u32),
+            array_ctx,
+        )
+        .into_layout();
+
+        let mut preloaded = rustc_hash::FxHashMap::default();
+        preloaded.insert(0_u32, BufferHandle::new_host(seg_bytes));
+        let state = Arc::new(
+            VortexSharedState::with_preloaded_segments(preloaded).with_defer_canonical(true),
+        );
+        let cx = VortexLowerCx::with_state(
+            builtin_lowerer_registry(),
+            Arc::from([seg_spec]),
+            &session,
+            ObjectId(7),
+            Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            state,
+        );
+        let plan = cx.lower(&flat_layout)?;
+        let Plan::Leaf(leaf) = plan.as_ref() else {
+            panic!("expected Plan::Leaf");
+        };
+
+        // Slice into two sibling morsel windows so `DecodedSegmentCache` caches the segment.
+        let left = leaf.slice_window(0..128).expect("left slice");
+        let right = leaf.slice_window(128..256).expect("right slice");
+        let bufs = ReadBuffers::default();
+        let canonical_slots = scandal::morsel::CanonicalSlots::default();
+        let mut col_cache = scandal::morsel::ColumnCache::default();
+        let mut dcx = DecodeContext::new(&canonical_slots, &mut col_cache);
+        let arr_left = left.decode(&RowSet::from_range(0..128), &bufs, &mut dcx)?;
+        let arr_right = right.decode(&RowSet::from_range(0..128), &bufs, &mut dcx)?;
+
+        let left_dict = arr_left.as_opt::<Dict>().expect("left DictArray");
+        let right_dict = arr_right.as_opt::<Dict>().expect("right DictArray");
+        assert!(
+            left_dict.values().is::<scandal::morsel::Shared>(),
+            "embedded non-canonical DictArray values must be wrapped in Shared"
+        );
+        assert!(
+            vortex_array::ArrayRef::ptr_eq(left_dict.values(), right_dict.values()),
+            "sibling morsels must share the same Shared values ArrayRef"
+        );
+        Ok(())
+    })
 }

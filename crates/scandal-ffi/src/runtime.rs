@@ -9,8 +9,11 @@ use std::sync::Arc;
 
 use scandal::host::HostIoDriver;
 use scandal::{CoalesceConfig, IoLimits, ObjectSpec};
+use scandal_parquet::ParquetSession;
 use scandal_tokio::ScanRuntime;
 use scandal_tokio::runtime::ObjectLease;
+use vortex::VortexSessionDefault;
+use vortex_session::VortexSession;
 
 use crate::error::{
     FfiResult, ScandalError, ScandalStatus, cstr_to_str, ffi_guard, ffi_void_guard,
@@ -23,14 +26,29 @@ const DEFAULT_MAX_CONCURRENT_OPS: usize = 8;
 /// Maximum completed I/O requests drained per synchronous `HostIoDriver::drive_sync` poll.
 pub(crate) const SYNC_DRIVE_POLL_BATCH: usize = 64;
 
-/// Opaque runtime handle owning `ScanRuntime` and the configured `HostIoDriver`.
+/// Opaque runtime handle owning `ScanRuntime`, shared format sessions, and the configured `HostIoDriver`.
 pub struct ScandalRuntime {
     pub(crate) inner: Arc<ScanRuntime>,
     pub(crate) callback_driver: Option<Arc<CallbackIoDriver>>,
     pub(crate) max_concurrent_ops: usize,
+    pub(crate) vortex_session: VortexSession,
+    pub(crate) parquet_session: VortexSession,
 }
 
 impl ScandalRuntime {
+    fn from_parts(
+        inner: Arc<ScanRuntime>,
+        callback_driver: Option<Arc<CallbackIoDriver>>,
+        max_concurrent_ops: usize,
+    ) -> Self {
+        Self {
+            inner,
+            callback_driver,
+            max_concurrent_ops,
+            vortex_session: VortexSession::default(),
+            parquet_session: ParquetSession::new(),
+        }
+    }
     fn validate_limits(
         memory_budget_bytes: u64,
         max_in_flight_bytes: u64,
@@ -71,11 +89,7 @@ impl ScandalRuntime {
             .with_memory_budget_bytes(budget)
             .with_io_limits(limits)
             .build();
-        Ok(Self {
-            inner,
-            callback_driver,
-            max_concurrent_ops: concurrency,
-        })
+        Ok(Self::from_parts(inner, callback_driver, concurrency))
     }
 
     pub(crate) fn io_driver(&self) -> Arc<dyn HostIoDriver> {
@@ -187,11 +201,7 @@ pub extern "C" fn scandal_runtime_with_io_callbacks(
             .with_memory_budget_bytes(budget)
             .with_io_limits(limits)
             .build();
-        let rt = ScandalRuntime {
-            inner,
-            callback_driver: Some(cb_driver),
-            max_concurrent_ops: concurrency,
-        };
+        let rt = ScandalRuntime::from_parts(inner, Some(cb_driver), concurrency);
         // SAFETY: `out_runtime` was checked non-null.
         unsafe { *out_runtime = Box::into_raw(Box::new(rt)) };
         Ok(())

@@ -208,38 +208,6 @@ pub(crate) fn is_single_flat(
     Ok(data.encoding_id() == crate::layout_ids::flat())
 }
 
-fn layout_may_have_interior_splits(
-    layout: &LayoutRef,
-    shared_state: &VortexSharedState,
-) -> VortexResult<bool> {
-    let id = layout.encoding_id();
-    if id == crate::layout_ids::flat() {
-        return Ok(false);
-    }
-    if id == crate::layout_ids::chunked()
-        || id == crate::layout_ids::struct_()
-        || layout.is::<List>()
-    {
-        return Ok(true);
-    }
-    if id == crate::layout_ids::dict() {
-        return match shared_state.get_or_try_slot(layout, 1)? {
-            Some(codes) => layout_may_have_interior_splits(&codes, shared_state),
-            None => Ok(false),
-        };
-    }
-    if id == crate::layout_ids::zoned()
-        || id == crate::layout_ids::stats()
-        || id == crate::layout_ids::indexed()
-    {
-        return match shared_state.get_or_try_slot(layout, 0)? {
-            Some(data) => layout_may_have_interior_splits(&data, shared_state),
-            None => Ok(false),
-        };
-    }
-    Ok(false)
-}
-
 fn collect_layout_splits_at(
     layout: &LayoutRef,
     base_offset: u64,
@@ -321,13 +289,8 @@ fn collect_layout_splits_at(
     }
     if let Some(chunked) = layout.as_opt::<Chunked>() {
         let nchildren = chunked.nchildren();
-        let needs_child_walk = if nchildren > 0
-            && let Some(first) = shared_state.get_or_try_slot(layout, 0)?
-        {
-            layout_may_have_interior_splits(&first, shared_state)?
-        } else {
-            false
-        };
+        let children = chunked.children();
+        let needs_child_walk = !(0..nchildren).all(|idx| children.child_is_indivisible(idx));
         let sizes = (0..nchildren).map(|idx| chunked.child_row_count(idx));
         if !needs_child_walk {
             if matches!(layout.dtype(), DType::List(..)) {

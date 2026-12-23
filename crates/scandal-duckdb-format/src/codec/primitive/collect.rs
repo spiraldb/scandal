@@ -1,12 +1,14 @@
 //! Per-width segment collectors (`u8`/`u16`/`u32`/`u64`/`u128`/`f32`/`f64`/`DECIMAL`).
 
+use std::ops::Range;
+
 use scandal::kernel::RowSet;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
-use vortex_array::arrays::ExtensionArray;
-use vortex_array::builders::{ArrayBuilder, DecimalBuilder};
+use vortex_array::arrays::{DecimalArray, ExtensionArray};
+use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, DecimalDType, DecimalType};
-use vortex_buffer::BufferAllocatorRef;
+use vortex_buffer::Buffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use super::super::BlockPayloadMap;
@@ -91,10 +93,7 @@ impl PrimitiveDecoder {
                         "Truncated Uncompressed u16 segment"
                     );
                     for r in local.to_runs_vec() {
-                        #[expect(clippy::cast_possible_truncation)]
-                        for idx in (r.start as usize)..(r.end as usize) {
-                            out.push(read_u16_le_infallible(b, idx * 2));
-                        }
+                        extend_le_run(b, r, u16::from_le_bytes, &mut out);
                     }
                 }
                 DuckDbCompression::BitPacking => {
@@ -145,10 +144,7 @@ impl PrimitiveDecoder {
                         "Truncated Uncompressed u32 segment"
                     );
                     for r in local.to_runs_vec() {
-                        #[expect(clippy::cast_possible_truncation)]
-                        for idx in (r.start as usize)..(r.end as usize) {
-                            out.push(read_u32_le_infallible(b, idx * 4));
-                        }
+                        extend_le_run(b, r, u32::from_le_bytes, &mut out);
                     }
                 }
                 DuckDbCompression::BitPacking => {
@@ -199,10 +195,7 @@ impl PrimitiveDecoder {
                         "Truncated Uncompressed u64 segment"
                     );
                     for r in local.to_runs_vec() {
-                        #[expect(clippy::cast_possible_truncation)]
-                        for idx in (r.start as usize)..(r.end as usize) {
-                            out.push(read_u64_le_infallible(b, idx * 8));
-                        }
+                        extend_le_run(b, r, u64::from_le_bytes, &mut out);
                     }
                 }
                 DuckDbCompression::BitPacking => {
@@ -253,10 +246,7 @@ impl PrimitiveDecoder {
                         "Truncated Uncompressed u128 segment"
                     );
                     for r in local.to_runs_vec() {
-                        #[expect(clippy::cast_possible_truncation)]
-                        for idx in (r.start as usize)..(r.end as usize) {
-                            out.push(read_u128_le_infallible(b, idx * 16));
-                        }
+                        extend_le_run(b, r, u128::from_le_bytes, &mut out);
                     }
                 }
                 DuckDbCompression::BitPacking => {
@@ -306,10 +296,7 @@ impl PrimitiveDecoder {
                         "Truncated Uncompressed f32 segment"
                     );
                     for r in local.to_runs_vec() {
-                        #[expect(clippy::cast_possible_truncation)]
-                        for idx in (r.start as usize)..(r.end as usize) {
-                            out.push(f32::from_bits(read_u32_le_infallible(b, idx * 4)));
-                        }
+                        extend_le_run(b, r, f32::from_le_bytes, &mut out);
                     }
                 }
                 DuckDbCompression::Rle => {
@@ -363,10 +350,7 @@ impl PrimitiveDecoder {
                         "Truncated Uncompressed f64 segment"
                     );
                     for r in local.to_runs_vec() {
-                        #[expect(clippy::cast_possible_truncation)]
-                        for idx in (r.start as usize)..(r.end as usize) {
-                            out.push(f64::from_bits(read_u64_le_infallible(b, idx * 8)));
-                        }
+                        extend_le_run(b, r, f64::from_le_bytes, &mut out);
                     }
                 }
                 DuckDbCompression::Rle => {
@@ -404,95 +388,94 @@ impl PrimitiveDecoder {
         validity: &DecodedValidity,
     ) -> VortexResult<ArrayRef> {
         let phys_bytes = DuckDbType::decimal_physical_bytes(duck_width);
-        let vals_i128: Vec<i128> = match phys_bytes {
-            2 => Self::collect_u16(data_segs, blocks, rows)?
-                .into_iter()
-                .map(|v| i128::from(i16::from_ne_bytes(v.to_ne_bytes())))
-                .collect(),
-            4 => Self::collect_u32(data_segs, blocks, rows)?
-                .into_iter()
-                .map(|v| i128::from(i32::from_ne_bytes(v.to_ne_bytes())))
-                .collect(),
-            8 => Self::collect_u64(data_segs, blocks, rows)?
-                .into_iter()
-                .map(|v| i128::from(i64::from_ne_bytes(v.to_ne_bytes())))
-                .collect(),
-            _ => Self::collect_u128(data_segs, blocks, rows)?
-                .into_iter()
-                .map(|v| i128::from_ne_bytes(v.to_ne_bytes()))
-                .collect(),
-        };
-
-        let mut builder = DecimalBuilder::with_capacity_in(
-            vals_i128.len(),
-            dec_dt,
-            nullability,
-            BufferAllocatorRef::static_ref(),
+        let vx_val = validity.to_vortex();
+        vortex_ensure!(
+            vx_val.nullability() == nullability,
+            "DECIMAL validity nullability {:?} does not match dtype {nullability:?}",
+            vx_val.nullability()
         );
-        match dec_dt.canonical_values_type() {
-            DecimalType::I8 => {
-                for (i, v) in vals_i128.into_iter().enumerate() {
-                    if validity.is_valid(i) {
-                        builder.append_value(
-                            i8::try_from(v)
-                                .map_err(|_| vortex_err!("DECIMAL value {v} overflows i8"))?,
-                        );
-                    } else {
-                        builder.append_null();
+
+        let (values_type, byte_buf) = match (phys_bytes, dec_dt.canonical_values_type()) {
+            (2, DecimalType::I8) => {
+                let raw = Self::collect_u16(data_segs, blocks, rows)?;
+                let mut narrowed = Vec::with_capacity(raw.len());
+                match validity {
+                    DecodedValidity::NonNullable | DecodedValidity::AllValid => {
+                        for v in raw {
+                            let s = i16::from_ne_bytes(v.to_ne_bytes());
+                            narrowed.push(
+                                i8::try_from(s)
+                                    .map_err(|_| vortex_err!("DECIMAL value {s} overflows i8"))?,
+                            );
+                        }
+                    }
+                    DecodedValidity::AllInvalid => {
+                        narrowed.resize(raw.len(), 0i8);
+                    }
+                    DecodedValidity::Bitmap(bits) => {
+                        for (i, v) in raw.into_iter().enumerate() {
+                            if bits.value(i) {
+                                let s = i16::from_ne_bytes(v.to_ne_bytes());
+                                narrowed.push(
+                                    i8::try_from(s).map_err(|_| {
+                                        vortex_err!("DECIMAL value {s} overflows i8")
+                                    })?,
+                                );
+                            } else {
+                                narrowed.push(0i8);
+                            }
+                        }
                     }
                 }
+                (DecimalType::I8, Buffer::from(narrowed).into_byte_buffer())
             }
-            DecimalType::I16 => {
-                for (i, v) in vals_i128.into_iter().enumerate() {
-                    if validity.is_valid(i) {
-                        builder.append_value(
-                            i16::try_from(v)
-                                .map_err(|_| vortex_err!("DECIMAL value {v} overflows i16"))?,
-                        );
-                    } else {
-                        builder.append_null();
-                    }
-                }
+            (2, DecimalType::I16) => {
+                let raw = Self::collect_u16(data_segs, blocks, rows)?;
+                (DecimalType::I16, Buffer::from(raw).into_byte_buffer())
             }
-            DecimalType::I32 => {
-                for (i, v) in vals_i128.into_iter().enumerate() {
-                    if validity.is_valid(i) {
-                        builder.append_value(
-                            i32::try_from(v)
-                                .map_err(|_| vortex_err!("DECIMAL value {v} overflows i32"))?,
-                        );
-                    } else {
-                        builder.append_null();
-                    }
-                }
+            (4, DecimalType::I32) => {
+                let raw = Self::collect_u32(data_segs, blocks, rows)?;
+                (DecimalType::I32, Buffer::from(raw).into_byte_buffer())
             }
-            DecimalType::I64 => {
-                for (i, v) in vals_i128.into_iter().enumerate() {
-                    if validity.is_valid(i) {
-                        builder.append_value(
-                            i64::try_from(v)
-                                .map_err(|_| vortex_err!("DECIMAL value {v} overflows i64"))?,
-                        );
-                    } else {
-                        builder.append_null();
-                    }
-                }
+            (8, DecimalType::I64) => {
+                let raw = Self::collect_u64(data_segs, blocks, rows)?;
+                (DecimalType::I64, Buffer::from(raw).into_byte_buffer())
             }
-            DecimalType::I128 => {
-                for (i, v) in vals_i128.into_iter().enumerate() {
-                    if validity.is_valid(i) {
-                        builder.append_value(v);
-                    } else {
-                        builder.append_null();
-                    }
-                }
+            (16, DecimalType::I128) => {
+                let raw = Self::collect_u128(data_segs, blocks, rows)?;
+                (DecimalType::I128, Buffer::from(raw).into_byte_buffer())
             }
-            DecimalType::I256 => {
+            (_, DecimalType::I256) => {
                 vortex_bail!("DuckDB DECIMAL precision > 38 is not supported")
             }
-        }
-        Ok(builder.finish_into_decimal().into_array())
+            (bytes, dec_type) => {
+                vortex_bail!(
+                    "DuckDB DECIMAL physical width {bytes} bytes incompatible with canonical {dec_type:?}"
+                )
+            }
+        };
+
+        let handle = BufferHandle::new_host(byte_buf);
+        Ok(
+            DecimalArray::try_new_handle_from_trusted_values(handle, values_type, dec_dt, vx_val)?
+                .into_array(),
+        )
     }
+}
+
+#[inline]
+fn extend_le_run<T, const N: usize>(
+    seg_bytes: &[u8],
+    run: Range<u64>,
+    from_le: impl Fn([u8; N]) -> T,
+    out: &mut Vec<T>,
+) {
+    #[expect(clippy::cast_possible_truncation)]
+    let start = (run.start as usize) * N;
+    #[expect(clippy::cast_possible_truncation)]
+    let end = (run.end as usize) * N;
+    let (chunks, _) = seg_bytes[start..end].as_chunks::<N>();
+    out.extend(chunks.iter().map(|&c| from_le(c)));
 }
 
 pub(crate) fn overlapping_segments<'a>(
@@ -502,10 +485,12 @@ pub(crate) fn overlapping_segments<'a>(
     let mut out = Vec::new();
     for seg in segs {
         let end = seg.row_start.saturating_add(seg.tuple_count);
-        let overlap = rows.intersect(&RowSet::from_range(seg.row_start..end));
-        if !overlap.is_empty() {
-            out.push((seg, shift_row_set_left(&overlap, seg.row_start)));
+        let span = seg.row_start..end;
+        if !rows.overlaps_range(span.clone()) {
+            continue;
         }
+        let overlap = rows.intersect(&RowSet::from_range(span));
+        out.push((seg, shift_row_set_left(&overlap, seg.row_start)));
     }
     out
 }

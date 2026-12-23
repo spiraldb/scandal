@@ -144,7 +144,7 @@ impl VortexZoneSource {
         })
     }
 
-    fn decoded(&self) -> Option<Arc<DecodedTable>> {
+    pub(super) fn decoded(&self) -> Option<Arc<DecodedTable>> {
         let table = self
             .shared_state
             .decoded_zone_stats()
@@ -363,6 +363,7 @@ impl ZoneSource for VortexRankedZoneSource {
                 .columns
                 .ranking_bound_column(bound.upper, &mut ctx)
         {
+            let mut probe = col.repeated_probe();
             let mut out = Vec::with_capacity(zones.len());
             for &z in zones {
                 let Some(phys) = self.window.ordinals.start.checked_add(z) else {
@@ -373,7 +374,7 @@ impl ZoneSource for VortexRankedZoneSource {
                     out.push(None);
                     continue;
                 }
-                let sc = col.execute_scalar(phys, &mut ctx).ok()?;
+                let sc = probe.execute_scalar(phys, &mut ctx).ok()?;
                 out.push((!sc.is_null()).then_some(sc));
             }
             return Some(out);

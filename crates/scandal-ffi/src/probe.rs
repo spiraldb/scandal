@@ -14,10 +14,8 @@ use scandal::ColumnSelection;
 use scandal::host::HostIoDriver;
 use scandal::operator::probe::{RandomProbe, RandomProbeProgress, RandomProbeWave};
 use scandal_tokio::runtime::ObjectLease;
-use vortex::VortexSessionDefault;
-use vortex_array::VortexSessionExecute;
+use vortex_array::{ExecutionCtx, VortexSessionExecute};
 use vortex_arrow::ExecuteArrowExt;
-use vortex_session::VortexSession;
 
 use crate::error::{ScandalError, ScandalStatus, ffi_guard, ffi_void_guard};
 use crate::runtime::{SYNC_DRIVE_POLL_BATCH, ScandalRuntime};
@@ -28,7 +26,7 @@ use crate::table::ScandalTable;
 pub struct ScandalProbe {
     probe: Option<RandomProbe>,
     io_driver: Arc<dyn HostIoDriver>,
-    session: VortexSession,
+    exec_ctx: ExecutionCtx,
     schema: SchemaRef,
     col_perm: Vec<usize>,
     is_identity_perm: bool,
@@ -76,9 +74,8 @@ pub extern "C" fn scandal_probe_open(
         let parsed = unsafe { parse_projection(tbl.schema.as_ref(), projected_cols, num_cols)? };
         let proj = parsed.column_selection.unwrap_or_else(ColumnSelection::all);
 
-        let session = VortexSession::default();
         let probe = RandomProbe::open(
-            tbl.probe_plan(proj.clone(), &session)?,
+            tbl.probe_plan(proj.clone(), &rt.vortex_session)?,
             proj,
             Arc::clone(rt.inner.scheduler()),
         )
@@ -91,7 +88,7 @@ pub extern "C" fn scandal_probe_open(
         let handle = ScandalProbe {
             probe: Some(probe),
             io_driver: rt.io_driver(),
-            session,
+            exec_ctx: rt.vortex_session.create_execution_ctx(),
             schema: parsed.projected_schema,
             col_perm: parsed.col_perm,
             is_identity_perm: parsed.is_identity_perm,
@@ -166,7 +163,6 @@ pub extern "C" fn scandal_probe_row_ids(
                 )
             })?;
 
-            let mut ctx = p.session.create_execution_ctx();
             loop {
                 match point
                     .step()
@@ -176,20 +172,26 @@ pub extern "C" fn scandal_probe_row_ids(
                         p.io_driver
                             .drive_sync(point.scheduler(), SYNC_DRIVE_POLL_BATCH)
                             .map_err(|e| (ScandalStatus::Io, e.to_string()))?;
-                        point.complete(work.execute_with(&mut ctx)).map_err(|e| {
-                            (
-                                ScandalStatus::Internal,
-                                format!("probe computation failed: {e}"),
-                            )
-                        })?;
+                        point
+                            .complete(work.execute_with(&mut p.exec_ctx))
+                            .map_err(|e| {
+                                (
+                                    ScandalStatus::Internal,
+                                    format!("probe computation failed: {e}"),
+                                )
+                            })?;
                     }
                     RandomProbeProgress::Batch(pb) => {
-                        let arrow_arr = pb.batch.execute_arrow(None, &mut ctx).map_err(|e| {
-                            (
-                                ScandalStatus::Internal,
-                                format!("failed to convert probe batch to Arrow: {e}"),
-                            )
-                        })?;
+                        // Keep default `CompactBuffers(true)` on sparse point probes so small
+                        // 1..16-row string slices do not pin full 64K-row Vortex segments and
+                        // `SegmentBudget` charges across the C FFI boundary.
+                        let arrow_arr =
+                            pb.batch.execute_arrow(None, &mut p.exec_ctx).map_err(|e| {
+                                (
+                                    ScandalStatus::Internal,
+                                    format!("failed to convert probe batch to Arrow: {e}"),
+                                )
+                            })?;
                         let struct_arr = arrow_arr
                             .as_any()
                             .downcast_ref::<StructArray>()

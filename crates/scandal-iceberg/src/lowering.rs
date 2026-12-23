@@ -327,12 +327,16 @@ impl DataFile {
                 if self.identity_partitions.contains_key(&id) {
                     return None;
                 }
-                let allow_binary = iceberg.is_some_and(|s| {
-                    s.fields.iter().any(|f| {
-                        f.id == id
-                            && (f.field_type == "binary" || fixed_length(&f.field_type).is_some())
-                    })
-                });
+                let allow_binary = matches!(field.dtype, DType::Binary(_))
+                    && iceberg.is_some_and(|s| {
+                        s.fields
+                            .get(i)
+                            .filter(|f| f.id == id)
+                            .or_else(|| s.fields.iter().find(|f| f.id == id))
+                            .is_some_and(|f| {
+                                f.field_type == "binary" || fixed_length(&f.field_type).is_some()
+                            })
+                    });
                 let decode = |bytes: &Vec<u8>| decode_bound(&field.dtype, bytes, allow_binary);
                 let min = self.lower_bounds.get(&id).and_then(decode);
                 let max = self.upper_bounds.get(&id).and_then(decode);

@@ -163,6 +163,10 @@ async fn selected_rows_match_nullable_input_across_versions() -> VortexResult<()
             file.fields[2].metadata.get().is_none(),
             "decoded unprojected payload"
         );
+        assert!(
+            file.fields[2].bridge.get().is_none(),
+            "built ColumnBridge for unprojected payload"
+        );
     }
     Ok(())
 }
@@ -517,5 +521,119 @@ async fn wave_sibling_survives_leader_cancellation() -> VortexResult<()> {
     )
     .await?;
     assert_eq!(res, vec![Bytes::from_static(b"4567")]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn multi_batch_split_returns_zero_copy_chunks_and_single_flights_metadata() -> VortexResult<()>
+{
+    let bytes = write(ConcreteFileVersion::V2_2).await.map_err(external)?;
+    let len = bytes.len() as u64;
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let driver = MemoryObjectDriver::for_scheduler(&scheduler);
+    let spec = ObjectSpec::nvme("chunked.lance", Some(len));
+    let scope = scheduler.scope();
+    let mut session = scope.session();
+    let mut io = IoContext::new(&scope, &mut session);
+    driver.insert(io.bind_object(&spec)?, bytes);
+    let mut file =
+        (*drive(&scheduler, &driver, LanceFormat.open_file(&spec, &mut io)).await?).clone();
+    // Simulate a wide table whose column metadata sits before the initial footer tail read.
+    file.directory = Arc::new(file.directory.without_tail());
+
+    // Lazy `ColumnBridge`: untouched before decode.
+    assert!(file.fields.iter().all(|f| f.bridge.get().is_none()));
+
+    let request = ScanRequest::project_columns(file.dtype(), None, ColumnSelection::all())?
+        .for_expansion(EvidenceEvaluator::default_session());
+    let plan = file.expand(&request, &mut io).await?;
+    let Plan::Struct { fields, .. } = plan.as_ref() else {
+        return Err(vortex_err!("Expected Lance struct"));
+    };
+    let plans = fields.field_plans(&[FieldMask::Exact(field_path!(key))])?;
+    let Plan::AsyncLeaf(leaf) = plans[0].1.as_ref() else {
+        return Err(vortex_err!("Expected Lance column"));
+    };
+
+    // Request all 32_768 rows (> LANCE_PIPELINE_BATCH_ROWS = 16_384) concurrently with a
+    // second split on the same expanded column to exercise multi-batch `ChunkedArray` import
+    // and expansion-scoped metadata single-flighting.
+    let all_rows = RowSet::from_range(0..ROWS as u64);
+    let sub_rows = RowSet::from_range(0..64);
+    let scope_a = scheduler.scope();
+    let scope_b = scheduler.scope();
+    let leaf_a = Arc::clone(leaf);
+    let leaf_b = Arc::clone(leaf);
+    let (full, sub) = drive(&scheduler, &driver, async move {
+        let mut sess_a = scope_a.session();
+        let mut io_a = IoContext::new(&scope_a, &mut sess_a);
+        let mut sess_b = scope_b.session();
+        let mut io_b = IoContext::new(&scope_b, &mut sess_b);
+        futures::try_join!(
+            leaf_a.execute(&all_rows, &[FieldMask::All], &mut io_a),
+            leaf_b.execute(&sub_rows, &[FieldMask::All], &mut io_b),
+        )
+    })
+    .await?;
+
+    let rows_usize = usize::try_from(ROWS)?;
+    assert_eq!(full.len(), rows_usize);
+    assert_eq!(sub.len(), 64);
+    assert!(file.fields[0].bridge.get().is_some());
+    assert!(file.fields[1].bridge.get().is_none());
+    assert!(file.fields[2].bridge.get().is_none());
+
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    for pos in [0usize, 1, 16_383, 16_384, 16_385, rows_usize - 1] {
+        let actual = full
+            .execute_scalar(pos, &mut ctx)?
+            .as_primitive()
+            .typed_value::<i64>();
+        let i = pos as i64;
+        assert_eq!(actual, (i % 3 != 0).then_some(i), "row {pos}");
+    }
+
+    // Verify independent expansions on separate schedulers do not share a metadata `OnceCell`,
+    // while two splits on the same expansion single-flight into exactly 1 metadata read.
+    let sched1 = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let sched2 = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let s1a = sched1.scope();
+    let s1b = sched1.scope();
+    let s2 = sched2.scope();
+    let mut sess1a = s1a.session();
+    let mut sess1b = s1b.session();
+    let mut sess2 = s2.session();
+    let mut io1a = IoContext::new(&s1a, &mut sess1a);
+    let mut io1b = IoContext::new(&s1b, &mut sess1b);
+    let mut io2 = IoContext::new(&s2, &mut sess2);
+    let p1 = file.expand(&request, &mut io1a).await?;
+    let p2 = file.expand(&request, &mut io2).await?;
+    let (Plan::Struct { fields: f1, .. }, Plan::Struct { fields: f2, .. }) =
+        (p1.as_ref(), p2.as_ref())
+    else {
+        return Err(vortex_err!("Expected Lance struct"));
+    };
+    let c1 = f1.field_plans(&[FieldMask::Exact(field_path!(payload))])?;
+    let c2 = f2.field_plans(&[FieldMask::Exact(field_path!(payload))])?;
+    let (Plan::AsyncLeaf(l1), Plan::AsyncLeaf(l2)) = (c1[0].1.as_ref(), c2[0].1.as_ref()) else {
+        return Err(vortex_err!("Expected Lance column"));
+    };
+    let one = RowSet::from_range(0..1);
+    let mut fut1a = Box::pin(l1.execute(&one, &[FieldMask::All], &mut io1a));
+    let mut fut1b = Box::pin(l1.execute(&one, &[FieldMask::All], &mut io1b));
+    assert!(futures::poll!(&mut fut1a).is_pending());
+    assert!(futures::poll!(&mut fut1b).is_pending());
+    assert_eq!(
+        sched1.issue_reads(None, 4).len(),
+        1,
+        "two splits on the same expansion must single-flight into 1 metadata read"
+    );
+    let mut fut2 = Box::pin(l2.execute(&one, &[FieldMask::All], &mut io2));
+    assert!(futures::poll!(&mut fut2).is_pending());
+    assert_eq!(
+        sched2.issue_reads(None, 4).len(),
+        1,
+        "independent schedulers must each issue their own metadata read without sharing a OnceCell"
+    );
     Ok(())
 }

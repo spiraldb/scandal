@@ -19,6 +19,8 @@ use scandal::plan::{
     AggRequest, ColumnOrdering, FieldOrdinal, IoContext, LazyNode, ReadPreview, SortOrder,
     ValueBound,
 };
+use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -189,7 +191,7 @@ impl LazyNode for VortexFileNode {
             return None;
         };
         for (name, col_dtype) in fields.names().iter().zip(fields.fields()) {
-            if col_dtype.is_nullable() || col_dtype.is_float() || col_dtype.is_nested() {
+            if col_dtype.is_float() || col_dtype.is_nested() {
                 continue;
             }
             let path = vortex_array::dtype::FieldPath::from_name(name.clone());
@@ -199,12 +201,25 @@ impl LazyNode for VortexFileNode {
             if stat_dtype != &col_dtype {
                 continue;
             }
+            if col_dtype.is_nullable() {
+                let zero_nulls = vortex_array::stats::Stat::NullCount
+                    .aggregate_fn()
+                    .and_then(|agg_fn| {
+                        stats
+                            .get(&agg_fn)
+                            .as_exact()
+                            .and_then(|s| crate::stats::extract::scalar_as_u64(&s))
+                    })
+                    == Some(0);
+                if !zero_nulls {
+                    continue;
+                }
+            }
             let is_sorted = [
-                vortex_array::stats::Stat::IsStrictSorted,
-                vortex_array::stats::Stat::IsSorted,
+                IsSorted.bind(IsSortedOptions { strict: true }),
+                IsSorted.bind(IsSortedOptions { strict: false }),
             ]
             .into_iter()
-            .filter_map(|stat| stat.aggregate_fn())
             .any(|agg_fn| {
                 stats
                     .get(&agg_fn)
