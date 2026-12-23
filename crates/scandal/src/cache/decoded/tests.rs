@@ -146,8 +146,8 @@ fn decoded_segment_cache_evicts_lru_pinned_entries_within_budget() -> VortexResu
     // Oldest pinned entries (0..3) were LRU-evicted so later files' segments (3, 4)
     // are admitted into the pinned tier without starvation.
     assert!(cache.get_pinned_for_object(ObjectId(1), 0).is_none());
-    assert!(cache.get_pinned_for_object(ObjectId(1), 3).is_some());
-    assert!(cache.get_pinned_for_object(ObjectId(1), 4).is_some());
+    assert_eq!(cache.try_contains_for_object(ObjectId(1), 3), Some(true));
+    assert_eq!(cache.try_contains_for_object(ObjectId(1), 4), Some(true));
 
     // Touching segment 3 refreshes its LRU rank so inserting segment 5 evicts 4, not 3.
     assert!(cache.get_pinned_for_object(ObjectId(1), 3).is_some());
@@ -273,4 +273,51 @@ fn partial_selection_requires_physical_reuse() {
     ));
     assert!(tier.should_cache(10, 10, rows, true, false));
     assert!(tier.should_cache(10, 5, None, false, false));
+}
+
+#[test]
+fn global_overflow_evicts_stale_other_shards_without_nuking_hot_local_shard() -> VortexResult<()> {
+    // Budget fits 4 entries of 64 bytes each (256 bytes total).
+    let cache = DecodedSegmentCache::with_budgets(256, 256);
+    assert!(cache.is_empty());
+
+    let shard0: Vec<_> = shard_ids(0).take(3).collect();
+    let shard1: Vec<_> = shard_ids(1).take(3).collect();
+
+    // Populate shard 1 with 3 older entries (192 bytes).
+    for &id in &shard1 {
+        cache.get_or_try_insert_for_object_opts(ObjectId(1), id, true, || {
+            Ok(PrimitiveArray::from_iter([id; 16]).into_array())
+        })?;
+    }
+    assert!(!cache.is_empty());
+
+    // Now insert 3 hot entries into shard 0 (exceeding 256 bytes on the 2nd & 3rd).
+    // Old local-shard nuke would wipe shard 0 while leaving stale shard 1 untouched.
+    // Global cross-shard eviction must keep ALL 3 fresh shard 0 entries and evict oldest shard 1 entries.
+    for &id in &shard0 {
+        cache.get_or_try_insert_for_object_opts(ObjectId(1), id, true, || {
+            Ok(PrimitiveArray::from_iter([id; 16]).into_array())
+        })?;
+    }
+
+    assert!(cache.pinned_bytes() <= cache.pinned_budget_bytes());
+    for &id in &shard0 {
+        assert!(
+            cache.get_pinned_for_object(ObjectId(1), id).is_some(),
+            "fresh hot entry {id} in shard 0 must not be nuked by global overflow"
+        );
+    }
+    // Oldest entries in shard 1 were evicted.
+    assert!(
+        cache
+            .get_pinned_for_object(ObjectId(1), shard1[0])
+            .is_none()
+    );
+    assert!(
+        cache
+            .get_pinned_for_object(ObjectId(1), shard1[1])
+            .is_none()
+    );
+    Ok(())
 }

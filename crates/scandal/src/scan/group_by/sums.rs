@@ -6,8 +6,55 @@ use vortex_array::aggregate_fn::combined::Combined;
 use vortex_array::aggregate_fn::fns::mean::Mean;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::arrays::{BoolArray, DecimalArray};
-use vortex_array::dtype::NativePType;
+use vortex_array::dtype::{DecimalDType, NativeDecimalType, NativePType, Nullability, i256};
+use vortex_array::match_each_decimal_value_type;
+use vortex_buffer::BufferMut;
 use vortex_mask::Mask;
+
+trait DecimalAdd: NativeDecimalType {
+    fn checked_add_dec(self, rhs: Self) -> Option<Self>;
+}
+
+macro_rules! impl_decimal_add {
+    ($($t:ty),+ $(,)?) => {
+        $(
+            impl DecimalAdd for $t {
+                #[inline]
+                fn checked_add_dec(self, rhs: Self) -> Option<Self> {
+                    self.checked_add(rhs)
+                }
+            }
+        )+
+    };
+}
+
+impl_decimal_add!(i8, i16, i32, i64, i128);
+
+impl DecimalAdd for i256 {
+    #[inline]
+    fn checked_add_dec(self, rhs: Self) -> Option<Self> {
+        let sum = self.wrapping_add(rhs);
+        let zero = Self::default();
+        if (self < zero) == (rhs < zero) && (sum < zero) != (self < zero) {
+            None
+        } else {
+            Some(sum)
+        }
+    }
+}
+
+fn decimal_sum_out_dtype(out: &DType) -> VortexResult<DecimalDType> {
+    out.as_struct_fields_opt()
+        .and_then(|sf| sf.field("sum"))
+        .and_then(|dt| dt.as_decimal_opt().copied())
+        .ok_or_else(|| vortex_err!("expected decimal sum field in partial dtype {out}"))
+}
+
+#[inline]
+fn decimal_fits_precision<I: NativeDecimalType>(value: I, out_dec: DecimalDType) -> bool {
+    let p = usize::from(out_dec.precision());
+    value >= I::MIN_BY_PRECISION[p] && value <= I::MAX_BY_PRECISION[p]
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum SlotSum {
@@ -26,7 +73,10 @@ impl SlotSum {
         if req.func().as_opt::<IntegerSum>() == Some(&SumWidth::Wide) && dtype.is_signed_int() {
             return Some(Self::Wide);
         }
-        if !dtype.is_int() && !matches!(dtype, DType::Primitive(PType::F32 | PType::F64, _)) {
+        if !dtype.is_int()
+            && !matches!(dtype, DType::Primitive(PType::F32 | PType::F64, _))
+            && !dtype.is_decimal()
+        {
             return None;
         }
         if let Some(opts) = req.func().as_opt::<SumV2>() {
@@ -43,6 +93,18 @@ impl SlotSum {
     }
 }
 
+#[inline]
+fn dict_code_index<C>(code: C, values_len: usize) -> VortexResult<usize>
+where
+    usize: TryFrom<C>,
+{
+    let idx = usize::try_from(code).map_err(|_| vortex_err!("dictionary code out of range"))?;
+    if idx >= values_len {
+        vortex_bail!("dictionary code {idx} out of range for values len {values_len}");
+    }
+    Ok(idx)
+}
+
 #[derive(Default, Clone, Copy)]
 struct Partial<S> {
     sum: S,
@@ -51,21 +113,43 @@ struct Partial<S> {
 }
 
 impl Slots<'_> {
-    /// Floating-point input must be all valid. Groups with nulls use Vortex
-    /// to preserve the reduction order across validity runs.
+    /// Floating-point input with nulls is permitted when `self.reorderable_floats` is set;
+    /// otherwise the caller routes masked floats through Vortex to preserve validity-run order.
     pub(super) fn sum(
         &self,
         kind: SlotSum,
         input: &PrimitiveArray,
         out: &DType,
+        widen_to_f64: bool,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
+        let valid = input.validity()?.execute_mask(input.len(), ctx)?;
+        if widen_to_f64 {
+            return match_each_integer_ptype!(input.ptype(), |T| {
+                self.floats_with_valid(
+                    kind,
+                    input.as_slice::<T>().iter().map(|&v| v as f64),
+                    &valid,
+                )
+            });
+        }
         match input.ptype() {
-            PType::F32 => return self.floats(kind, input.as_slice::<f32>()),
-            PType::F64 => return self.floats(kind, input.as_slice::<f64>()),
+            PType::F32 => {
+                return self.floats_with_valid(
+                    kind,
+                    input.as_slice::<f32>().iter().map(|&v| f64::from(v)),
+                    &valid,
+                );
+            }
+            PType::F64 => {
+                return self.floats_with_valid(
+                    kind,
+                    input.as_slice::<f64>().iter().copied(),
+                    &valid,
+                );
+            }
             _ => {}
         }
-        let valid = input.validity()?.execute_mask(input.len(), ctx)?;
         if let SlotSum::Wide = kind {
             // At most usize::MAX signed 64-bit inputs fit in i128.
             let mut sums = vec![None; self.counts.len()];
@@ -103,28 +187,15 @@ impl Slots<'_> {
 
     /// Zero-expansion `DictArray` accumulation: indexes `values[code]` directly per group slot
     /// without materializing an expanded row-length `PrimitiveArray`.
-    /// Floating-point input must be all valid (enforced by the caller).
     pub(super) fn sum_dict(
         &self,
         kind: SlotSum,
         codes: &PrimitiveArray,
         values: &PrimitiveArray,
         out: &DType,
+        widen_to_f64: bool,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        #[inline]
-        fn code_index<C>(code: C, values_len: usize) -> VortexResult<usize>
-        where
-            usize: TryFrom<C>,
-        {
-            let idx =
-                usize::try_from(code).map_err(|_| vortex_err!("dictionary code out of range"))?;
-            if idx >= values_len {
-                vortex_bail!("dictionary code {idx} out of range for values len {values_len}");
-            }
-            Ok(idx)
-        }
-
         let code_valid = codes.validity()?.execute_mask(codes.len(), ctx)?;
         let val_valid = values.validity()?.execute_mask(values.len(), ctx)?;
         let all_valid = code_valid.all_true() && val_valid.all_true();
@@ -133,14 +204,51 @@ impl Slots<'_> {
                 let vals = $vals;
                 match_each_integer_ptype!(codes.ptype(), |C| {
                     let code_slice = codes.as_slice::<C>();
-                    if !C::PTYPE.is_unsigned_int() {
-                        for &c in code_slice {
-                            code_index(c, vals.len())?;
+                    let mut all_refs_valid = code_valid.all_true();
+                    if all_refs_valid {
+                        if val_valid.all_true() {
+                            for &c in code_slice {
+                                dict_code_index(c, vals.len())?;
+                            }
+                        } else {
+                            for &c in code_slice {
+                                let idx = dict_code_index(c, vals.len())?;
+                                if !val_valid.value(idx) {
+                                    all_refs_valid = false;
+                                }
+                            }
                         }
                     }
-                    self.floats_iter(kind, code_slice.iter().map(|&c| $conv(vals[c as usize])))
+                    if all_refs_valid {
+                        // All referenced rows are valid (including when `dict.values()` contains
+                        // only unreferenced nulls): preserve exact 16-lane `floats_iter` order.
+                        self.floats_iter(kind, code_slice.iter().map(|&c| $conv(vals[c as usize])))
+                    } else {
+                        let (skip_sum, skip_count) = Self::float_nan_flags(kind);
+                        let mut states = vec![Partial::<f64>::default(); self.counts.len()];
+                        for (row, (&c, &slot)) in code_slice.iter().zip(self.rows).enumerate() {
+                            if !code_valid.value(row) {
+                                continue;
+                            }
+                            let idx = dict_code_index(c, vals.len())?;
+                            if !val_valid.value(idx) {
+                                continue;
+                            }
+                            let x: f64 = $conv(vals[idx]);
+                            let state = &mut states[slot as usize];
+                            let nan = x.is_nan();
+                            state.count += u64::from(!skip_count || !nan);
+                            state.sum += if nan && skip_sum { 0.0 } else { x };
+                        }
+                        self.finish_sum(kind, &states)
+                    }
                 })
             }};
+        }
+        if widen_to_f64 {
+            return match_each_integer_ptype!(values.ptype(), |T| {
+                sum_float_dict!(values.as_slice::<T>(), |v: T| v as f64)
+            });
         }
         match values.ptype() {
             PType::F32 => sum_float_dict!(values.as_slice::<f32>(), f64::from),
@@ -156,11 +264,7 @@ impl Slots<'_> {
                                 if !all_valid && !code_valid.value(row) {
                                     continue;
                                 }
-                                let idx = if C::PTYPE.is_unsigned_int() {
-                                    c as usize
-                                } else {
-                                    code_index(c, vals.len())?
-                                };
+                                let idx = dict_code_index(c, vals.len())?;
                                 if all_valid || val_valid.value(idx) {
                                     *sums[slot as usize].get_or_insert(0i128) +=
                                         i128::from(vals[idx]);
@@ -187,11 +291,7 @@ impl Slots<'_> {
                                 if !all_valid && !code_valid.value(row) {
                                     continue;
                                 }
-                                let idx = if C::PTYPE.is_unsigned_int() {
-                                    c as usize
-                                } else {
-                                    code_index(c, vals.len())?
-                                };
+                                let idx = dict_code_index(c, vals.len())?;
                                 if all_valid || val_valid.value(idx) {
                                     let state = &mut states[slot as usize];
                                     let value = <$s as From<$t>>::from(vals[idx]);
@@ -254,19 +354,9 @@ impl Slots<'_> {
         self.finish_sum(kind, &states)
     }
 
-    // Match Vortex sum_float_all: short groups fold in order, larger
-    // groups use sixteen interleaved sums merged by halving the lane count.
-    // A skipped NaN occupies a lane even if it does not contribute to Count.
-    fn floats<T: Copy + Into<f64>>(&self, kind: SlotSum, values: &[T]) -> VortexResult<ArrayRef> {
-        self.floats_iter(kind, values.iter().map(|&v| v.into()))
-    }
-
-    fn floats_iter(
-        &self,
-        kind: SlotSum,
-        values: impl Iterator<Item = f64>,
-    ) -> VortexResult<ArrayRef> {
-        let (skip_sum, skip_count) = match kind {
+    #[inline]
+    fn float_nan_flags(kind: SlotSum) -> (bool, bool) {
+        match kind {
             // A skipped NaN still makes a SumV2 partial nonempty.
             SlotSum::SumV2 { skip_nans } => (skip_nans, false),
             SlotSum::Mean {
@@ -274,7 +364,44 @@ impl Slots<'_> {
                 skip_count_nans,
             } => (skip_nans, skip_count_nans),
             SlotSum::Wide => unreachable!(),
-        };
+        }
+    }
+
+    fn floats_with_valid(
+        &self,
+        kind: SlotSum,
+        values: impl Iterator<Item = f64>,
+        valid: &Mask,
+    ) -> VortexResult<ArrayRef> {
+        if valid.all_true() {
+            return self.floats_iter(kind, values);
+        }
+        let mut states = vec![Partial::<f64>::default(); self.counts.len()];
+        if valid.all_false() {
+            return self.finish_sum(kind, &states);
+        }
+        let (skip_sum, skip_count) = Self::float_nan_flags(kind);
+        for (row, (&slot, x)) in self.rows.iter().zip(values).enumerate() {
+            if !valid.value(row) {
+                continue;
+            }
+            let state = &mut states[slot as usize];
+            let nan = x.is_nan();
+            state.count += u64::from(!skip_count || !nan);
+            state.sum += if nan && skip_sum { 0.0 } else { x };
+        }
+        self.finish_sum(kind, &states)
+    }
+
+    // Match Vortex sum_float_all: short groups fold in order, larger
+    // groups use sixteen interleaved sums merged by halving the lane count.
+    // A skipped NaN occupies a lane even if it does not contribute to Count.
+    fn floats_iter(
+        &self,
+        kind: SlotSum,
+        values: impl Iterator<Item = f64>,
+    ) -> VortexResult<ArrayRef> {
+        let (skip_sum, skip_count) = Self::float_nan_flags(kind);
         const LANES: usize = 16;
         let mut states = vec![Partial::<f64>::default(); self.counts.len()];
         let mut index = vec![usize::MAX; self.counts.len()];
@@ -346,5 +473,624 @@ impl Slots<'_> {
             SlotSum::Wide => unreachable!(),
         };
         Ok(partials.into_array())
+    }
+
+    pub(super) fn sum_decimal(
+        &self,
+        kind: SlotSum,
+        input: &DecimalArray,
+        out: &DType,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let out_dec = decimal_sum_out_dtype(out)?;
+        let valid = input.validity()?.execute_mask(input.len(), ctx)?;
+        match_each_decimal_value_type!(input.values_type(), |T| {
+            let values = input.buffer::<T>();
+            match_each_decimal_value_type!(out_dec.canonical_values_type(), |I| {
+                self.reduce_decimal::<T, I>(kind, values.as_slice(), &valid, out_dec, ctx)
+            })
+        })
+    }
+
+    pub(super) fn sum_decimal_dict(
+        &self,
+        kind: SlotSum,
+        codes: &PrimitiveArray,
+        values: &DecimalArray,
+        out: &DType,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let out_dec = decimal_sum_out_dtype(out)?;
+        let code_valid = codes.validity()?.execute_mask(codes.len(), ctx)?;
+        let val_valid = values.validity()?.execute_mask(values.len(), ctx)?;
+        let all_valid = code_valid.all_true() && val_valid.all_true();
+        match_each_decimal_value_type!(values.values_type(), |T| {
+            let val_buf = values.buffer::<T>();
+            let vals = val_buf.as_slice();
+            match_each_decimal_value_type!(out_dec.canonical_values_type(), |I| {
+                let mut states = vec![Partial::<I>::default(); self.counts.len()];
+                match_each_integer_ptype!(codes.ptype(), |C| {
+                    let code_slice = codes.as_slice::<C>();
+                    for (row, (&c, &slot)) in code_slice.iter().zip(self.rows).enumerate() {
+                        if !all_valid && !code_valid.value(row) {
+                            continue;
+                        }
+                        let idx = dict_code_index(c, vals.len())?;
+                        if all_valid || val_valid.value(idx) {
+                            let state = &mut states[slot as usize];
+                            state.count += 1;
+                            if !state.overflow {
+                                match <I as vortex_array::dtype::BigCast>::from(vals[idx])
+                                    .and_then(|x| state.sum.checked_add_dec(x))
+                                {
+                                    Some(sum) => state.sum = sum,
+                                    None => state.overflow = true,
+                                }
+                            }
+                        }
+                    }
+                });
+                self.finish_decimal_sum(kind, &states, out_dec, ctx)
+            })
+        })
+    }
+
+    fn reduce_decimal<T: NativeDecimalType, I: DecimalAdd>(
+        &self,
+        kind: SlotSum,
+        values: &[T],
+        valid: &Mask,
+        out_dec: DecimalDType,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let mut states = vec![Partial::<I>::default(); self.counts.len()];
+        self.visit(values, valid, |slot, value| {
+            let state = &mut states[slot];
+            state.count += 1;
+            if !state.overflow {
+                match <I as vortex_array::dtype::BigCast>::from(value)
+                    .and_then(|x| state.sum.checked_add_dec(x))
+                {
+                    Some(sum) => state.sum = sum,
+                    None => state.overflow = true,
+                }
+            }
+        });
+        self.finish_decimal_sum(kind, &states, out_dec, ctx)
+    }
+
+    fn finish_decimal_sum<I: NativeDecimalType>(
+        &self,
+        kind: SlotSum,
+        states: &[Partial<I>],
+        out_dec: DecimalDType,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let n = self.active.len();
+        let partials = match kind {
+            SlotSum::SumV2 { .. } => {
+                let mut sums = BufferMut::<I>::with_capacity(n);
+                let mut overflows = Vec::with_capacity(n);
+                let mut empties = Vec::with_capacity(n);
+                for &s in self.active {
+                    let p = states[s];
+                    let overflow = p.overflow || !decimal_fits_precision(p.sum, out_dec);
+                    let empty = p.count == 0 && !overflow;
+                    sums.push(if overflow || empty {
+                        I::default()
+                    } else {
+                        p.sum
+                    });
+                    overflows.push(overflow);
+                    empties.push(empty);
+                }
+                StructArray::try_new(
+                    FieldNames::from(["sum", "is_overflow", "is_empty"]),
+                    vec![
+                        DecimalArray::new(sums.freeze(), out_dec, Validity::NonNullable, ctx)
+                            .into_array(),
+                        BoolArray::from_iter(overflows).into_array(),
+                        BoolArray::from_iter(empties).into_array(),
+                    ],
+                    n,
+                    Validity::AllValid,
+                )?
+            }
+            SlotSum::Mean { .. } => {
+                let sum_arr = DecimalArray::from_option_iter(
+                    self.active.iter().map(|&s| {
+                        let p = states[s];
+                        let overflow = p.overflow || !decimal_fits_precision(p.sum, out_dec);
+                        (!overflow).then_some(p.sum)
+                    }),
+                    out_dec,
+                )
+                .into_array();
+                let count_arr =
+                    PrimitiveArray::from_iter(self.active.iter().map(|&s| states[s].count))
+                        .into_array();
+                StructArray::try_new(
+                    FieldNames::from(["sum", "count"]),
+                    vec![sum_arr, count_arr],
+                    n,
+                    Validity::NonNullable,
+                )?
+            }
+            SlotSum::Wide => unreachable!(),
+        };
+        Ok(partials.into_array())
+    }
+}
+
+/// Vectorized 1-row partial builder for `SlotSum::Mean`, `SlotSum::SumV2`, and `SlotSum::Wide`
+/// used on high-cardinality streaming passthrough (`singleton_groups`), avoiding per-row
+/// `FixedSizeListArray` + `Scalar` `aggregate_lists` overhead.
+pub(super) fn singleton_sum(
+    kind: SlotSum,
+    input: ArrayRef,
+    out: &DType,
+    widen_to_f64: bool,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let n = input.len();
+    if input.dtype().is_decimal() {
+        let dec = input.execute::<DecimalArray>(ctx)?;
+        return singleton_sum_decimal(kind, &dec, out, ctx);
+    }
+    let prim = input.execute::<PrimitiveArray>(ctx)?;
+    let valid = prim.validity()?.execute_mask(n, ctx)?;
+
+    match kind {
+        SlotSum::Wide => {
+            let decimal = out
+                .as_decimal_opt()
+                .ok_or_else(|| vortex_err!("expected wide decimal"))?;
+            let all_valid = valid.all_true();
+            Ok(match_each_integer_ptype!(prim.ptype(), |T| {
+                DecimalArray::from_option_iter(
+                    prim.as_slice::<T>()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &v)| (all_valid || valid.value(i)).then(|| i128::from(v))),
+                    *decimal,
+                )
+                .into_array()
+            }))
+        }
+        SlotSum::Mean {
+            skip_nans,
+            skip_count_nans,
+        } => {
+            let (sum_col, count_col) =
+                if widen_to_f64 || matches!(prim.ptype(), PType::F32 | PType::F64) {
+                    singleton_mean_f64(&prim, &valid, widen_to_f64, skip_nans, skip_count_nans)?
+                } else {
+                    singleton_mean_int(&prim, &valid)?
+                };
+            Ok(StructArray::try_new(
+                FieldNames::from(["sum", "count"]),
+                vec![sum_col, count_col],
+                n,
+                Validity::NonNullable,
+            )?
+            .into_array())
+        }
+        SlotSum::SumV2 { skip_nans } => {
+            let sum_col = if widen_to_f64 || matches!(prim.ptype(), PType::F32 | PType::F64) {
+                singleton_sum_v2_f64(&prim, &valid, widen_to_f64, skip_nans)?
+            } else {
+                singleton_sum_v2_int(&prim, &valid)?
+            };
+            let is_overflow = ConstantArray::new(Scalar::from(false), n).into_array();
+            let is_empty = if valid.all_true() {
+                ConstantArray::new(Scalar::from(false), n).into_array()
+            } else if valid.all_false() {
+                ConstantArray::new(Scalar::from(true), n).into_array()
+            } else {
+                BoolArray::new((!&valid).to_bit_buffer(), Validity::NonNullable).into_array()
+            };
+            Ok(StructArray::try_new(
+                FieldNames::from(["sum", "is_overflow", "is_empty"]),
+                vec![sum_col, is_overflow, is_empty],
+                n,
+                Validity::AllValid,
+            )?
+            .into_array())
+        }
+    }
+}
+
+fn singleton_mean_f64(
+    prim: &PrimitiveArray,
+    valid: &Mask,
+    widen_to_f64: bool,
+    skip_nans: bool,
+    skip_count_nans: bool,
+) -> VortexResult<(ArrayRef, ArrayRef)> {
+    let n = prim.len();
+    if valid.all_false() {
+        return Ok((
+            ConstantArray::new(Scalar::primitive(0.0_f64, Nullability::Nullable), n).into_array(),
+            ConstantArray::new(Scalar::from(0u64), n).into_array(),
+        ));
+    }
+    if widen_to_f64 {
+        return match_each_integer_ptype!(prim.ptype(), |T| {
+            let slice = prim.as_slice::<T>();
+            if valid.all_true() {
+                let mut sums = BufferMut::<f64>::with_capacity(n);
+                for &v in slice {
+                    sums.push(v as f64);
+                }
+                Ok((
+                    PrimitiveArray::new(sums.freeze(), Validity::AllValid).into_array(),
+                    ConstantArray::new(Scalar::from(1u64), n).into_array(),
+                ))
+            } else {
+                let mut sums = BufferMut::<f64>::with_capacity(n);
+                let mut counts = BufferMut::<u64>::with_capacity(n);
+                for (row, &v) in slice.iter().enumerate() {
+                    if valid.value(row) {
+                        sums.push(v as f64);
+                        counts.push(1);
+                    } else {
+                        sums.push(0.0);
+                        counts.push(0);
+                    }
+                }
+                Ok((
+                    PrimitiveArray::new(sums.freeze(), Validity::AllValid).into_array(),
+                    PrimitiveArray::new(counts.freeze(), Validity::NonNullable).into_array(),
+                ))
+            }
+        });
+    }
+    macro_rules! build_float_mean {
+        ($t:ty, $to_f64:expr) => {{
+            let slice = prim.as_slice::<$t>();
+            if valid.all_true() && !skip_nans && !skip_count_nans {
+                let mut sums = BufferMut::<f64>::with_capacity(n);
+                for &v in slice {
+                    sums.push(0.0 + $to_f64(v));
+                }
+                let sum_col = PrimitiveArray::new(sums.freeze(), Validity::AllValid).into_array();
+                Ok((
+                    sum_col,
+                    ConstantArray::new(Scalar::from(1u64), n).into_array(),
+                ))
+            } else if valid.all_true() {
+                let mut sums = BufferMut::<f64>::with_capacity(n);
+                let mut counts = BufferMut::<u64>::with_capacity(n);
+                for &v in slice {
+                    let x = $to_f64(v);
+                    let nan = x.is_nan();
+                    sums.push(if nan && skip_nans { 0.0 } else { 0.0 + x });
+                    counts.push(u64::from(!skip_count_nans || !nan));
+                }
+                Ok((
+                    PrimitiveArray::new(sums.freeze(), Validity::AllValid).into_array(),
+                    PrimitiveArray::new(counts.freeze(), Validity::NonNullable).into_array(),
+                ))
+            } else {
+                let mut sums = BufferMut::<f64>::with_capacity(n);
+                let mut counts = BufferMut::<u64>::with_capacity(n);
+                for (row, &v) in slice.iter().enumerate() {
+                    if valid.value(row) {
+                        let x = $to_f64(v);
+                        let nan = x.is_nan();
+                        sums.push(if nan && skip_nans { 0.0 } else { 0.0 + x });
+                        counts.push(u64::from(!skip_count_nans || !nan));
+                    } else {
+                        sums.push(0.0);
+                        counts.push(0);
+                    }
+                }
+                Ok((
+                    PrimitiveArray::new(sums.freeze(), Validity::AllValid).into_array(),
+                    PrimitiveArray::new(counts.freeze(), Validity::NonNullable).into_array(),
+                ))
+            }
+        }};
+    }
+    match prim.ptype() {
+        PType::F32 => build_float_mean!(f32, f64::from),
+        PType::F64 => build_float_mean!(f64, |v: f64| v),
+        other => vortex_bail!("unsupported float singleton mean input {other}"),
+    }
+}
+
+fn singleton_mean_int(prim: &PrimitiveArray, valid: &Mask) -> VortexResult<(ArrayRef, ArrayRef)> {
+    let n = prim.len();
+    macro_rules! build_int_mean {
+        ($t:ty, $s:ty) => {{
+            if valid.all_false() {
+                return Ok((
+                    ConstantArray::new(Scalar::primitive(0 as $s, Nullability::Nullable), n)
+                        .into_array(),
+                    ConstantArray::new(Scalar::from(0u64), n).into_array(),
+                ));
+            }
+            let slice = prim.as_slice::<$t>();
+            if valid.all_true() {
+                let sum_col = if prim.ptype() == <$s as NativePType>::PTYPE {
+                    PrimitiveArray::new(prim.clone().into_buffer::<$s>(), Validity::AllValid)
+                        .into_array()
+                } else {
+                    let mut sums = BufferMut::<$s>::with_capacity(n);
+                    for &v in slice {
+                        sums.push(<$s as From<$t>>::from(v));
+                    }
+                    PrimitiveArray::new(sums.freeze(), Validity::AllValid).into_array()
+                };
+                Ok((
+                    sum_col,
+                    ConstantArray::new(Scalar::from(1u64), n).into_array(),
+                ))
+            } else {
+                let mut sums = BufferMut::<$s>::with_capacity(n);
+                let mut counts = BufferMut::<u64>::with_capacity(n);
+                for (row, &v) in slice.iter().enumerate() {
+                    if valid.value(row) {
+                        sums.push(<$s as From<$t>>::from(v));
+                        counts.push(1);
+                    } else {
+                        sums.push(0 as $s);
+                        counts.push(0);
+                    }
+                }
+                Ok((
+                    PrimitiveArray::new(sums.freeze(), Validity::AllValid).into_array(),
+                    PrimitiveArray::new(counts.freeze(), Validity::NonNullable).into_array(),
+                ))
+            }
+        }};
+    }
+    match prim.ptype() {
+        PType::I8 => build_int_mean!(i8, i64),
+        PType::I16 => build_int_mean!(i16, i64),
+        PType::I32 => build_int_mean!(i32, i64),
+        PType::I64 => build_int_mean!(i64, i64),
+        PType::U8 => build_int_mean!(u8, u64),
+        PType::U16 => build_int_mean!(u16, u64),
+        PType::U32 => build_int_mean!(u32, u64),
+        PType::U64 => build_int_mean!(u64, u64),
+        other => vortex_bail!("unsupported integer singleton mean input {other}"),
+    }
+}
+
+fn singleton_sum_v2_f64(
+    prim: &PrimitiveArray,
+    valid: &Mask,
+    widen_to_f64: bool,
+    skip_nans: bool,
+) -> VortexResult<ArrayRef> {
+    let n = prim.len();
+    if valid.all_false() {
+        return Ok(ConstantArray::new(Scalar::from(0.0_f64), n).into_array());
+    }
+    if widen_to_f64 {
+        return match_each_integer_ptype!(prim.ptype(), |T| {
+            let slice = prim.as_slice::<T>();
+            let all_valid = valid.all_true();
+            let mut sums = BufferMut::<f64>::with_capacity(n);
+            for (row, &v) in slice.iter().enumerate() {
+                sums.push(if all_valid || valid.value(row) {
+                    v as f64
+                } else {
+                    0.0
+                });
+            }
+            Ok(PrimitiveArray::new(sums.freeze(), Validity::NonNullable).into_array())
+        });
+    }
+    macro_rules! build_float_sum {
+        ($t:ty, $to_f64:expr) => {{
+            let slice = prim.as_slice::<$t>();
+            let all_valid = valid.all_true();
+            let mut sums = BufferMut::<f64>::with_capacity(n);
+            for (row, &v) in slice.iter().enumerate() {
+                if all_valid || valid.value(row) {
+                    let x = $to_f64(v);
+                    sums.push(if skip_nans && x.is_nan() {
+                        0.0
+                    } else {
+                        0.0 + x
+                    });
+                } else {
+                    sums.push(0.0);
+                }
+            }
+            Ok(PrimitiveArray::new(sums.freeze(), Validity::NonNullable).into_array())
+        }};
+    }
+    match prim.ptype() {
+        PType::F32 => build_float_sum!(f32, f64::from),
+        PType::F64 => build_float_sum!(f64, |v: f64| v),
+        other => vortex_bail!("unsupported float singleton sum input {other}"),
+    }
+}
+
+fn singleton_sum_v2_int(prim: &PrimitiveArray, valid: &Mask) -> VortexResult<ArrayRef> {
+    let n = prim.len();
+    macro_rules! build_int_sum {
+        ($t:ty, $s:ty) => {{
+            if valid.all_false() {
+                return Ok(ConstantArray::new(Scalar::from(0 as $s), n).into_array());
+            }
+            if valid.all_true() && prim.ptype() == <$s as NativePType>::PTYPE {
+                return Ok(PrimitiveArray::new(
+                    prim.clone().into_buffer::<$s>(),
+                    Validity::NonNullable,
+                )
+                .into_array());
+            }
+            let slice = prim.as_slice::<$t>();
+            let all_valid = valid.all_true();
+            let mut sums = BufferMut::<$s>::with_capacity(n);
+            for (row, &v) in slice.iter().enumerate() {
+                sums.push(if all_valid || valid.value(row) {
+                    <$s as From<$t>>::from(v)
+                } else {
+                    0 as $s
+                });
+            }
+            Ok(PrimitiveArray::new(sums.freeze(), Validity::NonNullable).into_array())
+        }};
+    }
+    match prim.ptype() {
+        PType::I8 => build_int_sum!(i8, i64),
+        PType::I16 => build_int_sum!(i16, i64),
+        PType::I32 => build_int_sum!(i32, i64),
+        PType::I64 => build_int_sum!(i64, i64),
+        PType::U8 => build_int_sum!(u8, u64),
+        PType::U16 => build_int_sum!(u16, u64),
+        PType::U32 => build_int_sum!(u32, u64),
+        PType::U64 => build_int_sum!(u64, u64),
+        other => vortex_bail!("unsupported integer singleton sum input {other}"),
+    }
+}
+
+fn singleton_sum_decimal(
+    kind: SlotSum,
+    dec: &DecimalArray,
+    out: &DType,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let n = dec.len();
+    let out_dec = decimal_sum_out_dtype(out)?;
+    let valid = dec.validity()?.execute_mask(n, ctx)?;
+    let in_fits_out = dec.decimal_dtype().precision() <= out_dec.precision();
+    let zero_copy =
+        valid.all_true() && dec.values_type() == out_dec.canonical_values_type() && in_fits_out;
+
+    match kind {
+        SlotSum::SumV2 { .. } => {
+            let (sum_col, is_overflow) = if zero_copy {
+                let col = match_each_decimal_value_type!(out_dec.canonical_values_type(), |I| {
+                    DecimalArray::new(dec.buffer::<I>(), out_dec, Validity::NonNullable, ctx)
+                        .into_array()
+                });
+                (col, ConstantArray::new(Scalar::from(false), n).into_array())
+            } else {
+                match_each_decimal_value_type!(dec.values_type(), |T| {
+                    let in_buf = dec.buffer::<T>();
+                    let slice = in_buf.as_slice();
+                    match_each_decimal_value_type!(out_dec.canonical_values_type(), |I| {
+                        let all_valid = valid.all_true();
+                        let mut sums = BufferMut::<I>::with_capacity(n);
+                        let mut any_overflow = false;
+                        let mut overflows = if in_fits_out {
+                            Vec::new()
+                        } else {
+                            Vec::with_capacity(n)
+                        };
+                        for (row, &v) in slice.iter().enumerate() {
+                            if all_valid || valid.value(row) {
+                                let wide = <I as vortex_array::dtype::BigCast>::from(v)
+                                    .filter(|&x| decimal_fits_precision(x, out_dec));
+                                if let Some(x) = wide {
+                                    sums.push(x);
+                                    if !in_fits_out {
+                                        overflows.push(false);
+                                    }
+                                } else {
+                                    sums.push(I::default());
+                                    any_overflow = true;
+                                    if !in_fits_out {
+                                        overflows.push(true);
+                                    }
+                                }
+                            } else {
+                                sums.push(I::default());
+                                if !in_fits_out {
+                                    overflows.push(false);
+                                }
+                            }
+                        }
+                        let sum_col =
+                            DecimalArray::new(sums.freeze(), out_dec, Validity::NonNullable, ctx)
+                                .into_array();
+                        let ov_col = if any_overflow {
+                            BoolArray::from_iter(overflows).into_array()
+                        } else {
+                            ConstantArray::new(Scalar::from(false), n).into_array()
+                        };
+                        (sum_col, ov_col)
+                    })
+                })
+            };
+            let is_empty = if valid.all_true() {
+                ConstantArray::new(Scalar::from(false), n).into_array()
+            } else if valid.all_false() {
+                ConstantArray::new(Scalar::from(true), n).into_array()
+            } else {
+                BoolArray::new((!&valid).to_bit_buffer(), Validity::NonNullable).into_array()
+            };
+            Ok(StructArray::try_new(
+                FieldNames::from(["sum", "is_overflow", "is_empty"]),
+                vec![sum_col, is_overflow, is_empty],
+                n,
+                Validity::AllValid,
+            )?
+            .into_array())
+        }
+        SlotSum::Mean { .. } => {
+            let (sum_col, count_col) = if zero_copy {
+                let col = match_each_decimal_value_type!(out_dec.canonical_values_type(), |I| {
+                    DecimalArray::new(dec.buffer::<I>(), out_dec, Validity::AllValid, ctx)
+                        .into_array()
+                });
+                (col, ConstantArray::new(Scalar::from(1u64), n).into_array())
+            } else if valid.all_false() {
+                let col = match_each_decimal_value_type!(out_dec.canonical_values_type(), |I| {
+                    ConstantArray::new(
+                        Scalar::decimal(
+                            vortex_array::scalar::DecimalValue::from(I::default()),
+                            out_dec,
+                            Nullability::Nullable,
+                        ),
+                        n,
+                    )
+                    .into_array()
+                });
+                (col, ConstantArray::new(Scalar::from(0u64), n).into_array())
+            } else {
+                match_each_decimal_value_type!(dec.values_type(), |T| {
+                    let in_buf = dec.buffer::<T>();
+                    let slice = in_buf.as_slice();
+                    match_each_decimal_value_type!(out_dec.canonical_values_type(), |I| {
+                        let all_valid = valid.all_true();
+                        let mut sums: Vec<Option<I>> = Vec::with_capacity(n);
+                        let mut counts = BufferMut::<u64>::with_capacity(n);
+                        for (row, &v) in slice.iter().enumerate() {
+                            if all_valid || valid.value(row) {
+                                let wide = <I as vortex_array::dtype::BigCast>::from(v)
+                                    .filter(|&x| decimal_fits_precision(x, out_dec));
+                                sums.push(wide);
+                                counts.push(1);
+                            } else {
+                                sums.push(Some(I::default()));
+                                counts.push(0);
+                            }
+                        }
+                        let sum_col = DecimalArray::from_option_iter(sums, out_dec).into_array();
+                        let count_col = if all_valid {
+                            ConstantArray::new(Scalar::from(1u64), n).into_array()
+                        } else {
+                            PrimitiveArray::new(counts.freeze(), Validity::NonNullable).into_array()
+                        };
+                        (sum_col, count_col)
+                    })
+                })
+            };
+            Ok(StructArray::try_new(
+                FieldNames::from(["sum", "count"]),
+                vec![sum_col, count_col],
+                n,
+                Validity::NonNullable,
+            )?
+            .into_array())
+        }
+        SlotSum::Wide => vortex_bail!("SlotSum::Wide is only defined for signed integers"),
     }
 }

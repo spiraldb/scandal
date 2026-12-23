@@ -1,21 +1,24 @@
-//! Zone pruning, sorted-primary `LeafNode::probe_sorted` narrowing, and `DynamicValue` composite
-//! key matching for [`super::RandomProbe`].
+//! Zone pruning, sorted-primary `LeafNode::probe_sorted` narrowing, and zero-alloc borrowed
+//! `DynamicValueRef` composite key matching for [`super::RandomProbe`].
 
-use crate::morsel::CanonicalSlots;
 use std::cmp::Ordering;
 use std::ops::Range;
 
-use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::arrays::{BoolArray, PrimitiveArray, VarBinViewArray};
+use vortex_array::dtype::half::f16;
 use vortex_array::dtype::{DType, PType};
-use vortex_array::scalar::{PValue, Scalar};
-use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, match_each_native_ptype};
-use vortex_buffer::ByteBuffer;
+use vortex_array::scalar::Scalar;
+use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
+use vortex_buffer::BitBufferView;
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_mask::Mask;
 
+use crate::kernel::probe::dynamic_key::{DynamicValue, DynamicValueRef, WaveKeyMap};
+use crate::kernel::probe::vbv_bytes;
 use crate::kernel::{SortDirection, SortOrder};
+use crate::morsel::CanonicalSlots;
 use crate::plan::{FieldOrdinal, KeySlice, RowSet};
 use crate::probe::projection::{ProbeOutput, ReadyProjection, logical_keys};
 use crate::probe::random::batch::CompositeKey;
@@ -24,7 +27,7 @@ use crate::probe::search::Search;
 use super::{ChunkDesc, KeyChunkTask, KeySchema, Payload};
 
 mod zones;
-pub(super) use zones::WaveIndex;
+pub(super) use zones::{ChunkCandidates, WaveIndex};
 
 impl KeySchema {
     pub(super) fn evaluate_key_tasks(
@@ -98,28 +101,76 @@ fn try_probe_sorted_primary(
     task: &KeyChunkTask,
     order: SortOrder,
 ) -> VortexResult<Option<RowSet>> {
-    let mut scalar_keys: Vec<&Scalar> = Vec::with_capacity(task.candidates.len());
-    for &idx in &task.candidates {
-        let ck = &task.keys[idx as usize];
-        let Some(first) = ck.fields().first() else {
+    // Check unordered keys (nulls / NaNs / cross-domain). Nulls or non-NaN unordered values
+    // fall back to full decode; NaNs are placed at the end (Ascending) or start (Descending).
+    let mut nan_sample: Option<&DynamicValue> = None;
+    for &id in &task.candidates.unordered_ids {
+        let Some(first) = task.wave.primary_value(id) else {
             return Ok(None);
         };
-        if first.is_null() {
+        if !first.is_nan() {
             return Ok(None);
         }
-        scalar_keys.push(first);
+        nan_sample = Some(first);
     }
-    scalar_keys.sort_by(|a, b| cmp_probe_scalars(a, b, order));
-    scalar_keys.dedup();
 
-    let mut encoded = Vec::with_capacity(scalar_keys.len() * 8);
+    let leaf_dtype = search.plan.dtype();
+    let ordered_ids = &task.candidates.ordered_ids;
+    let mut encoded =
+        Vec::with_capacity((ordered_ids.len() + usize::from(nan_sample.is_some())) * 8);
     let mut encoded_count = 0usize;
-    for s in scalar_keys {
-        if !encode_scalar_key_le(s, search.plan.dtype(), &mut encoded) {
+
+    if order.direction == SortDirection::Descending
+        && let Some(nan) = nan_sample
+    {
+        if !nan.encode_le_for_dtype(leaf_dtype, &mut encoded) {
             return Ok(None);
         }
         encoded_count += 1;
     }
+
+    // `ordered_ids` is already sorted in ascending primary-key order by `WaveIndex::prune`.
+    let mut prev: Option<&DynamicValue> = None;
+    let mut encode_one = |id: u32| -> bool {
+        let Some(val) = task.wave.primary_value(id) else {
+            return false;
+        };
+        if prev == Some(val) {
+            return true;
+        }
+        prev = Some(val);
+        if !val.encode_le_for_dtype(leaf_dtype, &mut encoded) {
+            return false;
+        }
+        encoded_count += 1;
+        true
+    };
+    match order.direction {
+        SortDirection::Ascending => {
+            for &id in ordered_ids {
+                if !encode_one(id) {
+                    return Ok(None);
+                }
+            }
+        }
+        SortDirection::Descending => {
+            for &id in ordered_ids.iter().rev() {
+                if !encode_one(id) {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    if order.direction == SortDirection::Ascending
+        && let Some(nan) = nan_sample
+    {
+        if !nan.encode_le_for_dtype(leaf_dtype, &mut encoded) {
+            return Ok(None);
+        }
+        encoded_count += 1;
+    }
+
     if encoded_count == 0 {
         return Ok(Some(RowSet::empty()));
     }
@@ -131,88 +182,6 @@ fn try_probe_sorted_primary(
     search.probe(&key_slice, &order)
 }
 
-fn cmp_probe_scalars(a: &Scalar, b: &Scalar, order: SortOrder) -> Ordering {
-    let (Some(da), Some(db)) = (DynamicValue::from_scalar(a), DynamicValue::from_scalar(b)) else {
-        return Ordering::Equal;
-    };
-    if let (DynamicValue::F64Bits(a), DynamicValue::F64Bits(b)) = (&da, &db) {
-        return order.cmp_f64_order(f64::from_bits(*a), f64::from_bits(*b));
-    }
-    if let Some(ord) = da.partial_cmp_value(&db) {
-        return match order.direction {
-            SortDirection::Ascending => ord,
-            SortDirection::Descending => ord.reverse(),
-        };
-    }
-    Ordering::Equal
-}
-
-fn encode_scalar_key_le(s: &Scalar, leaf_dtype: &DType, out: &mut Vec<u8>) -> bool {
-    if let DType::Primitive(pt, _) = leaf_dtype
-        && let Some(ps) = s.as_primitive_opt()
-        && let Some(pv) = ps.pvalue()
-    {
-        match (pt, pv) {
-            (PType::I32, PValue::I32(v)) => {
-                out.extend_from_slice(&v.to_le_bytes());
-                return true;
-            }
-            (PType::I32, PValue::I64(v)) => {
-                if let Ok(v32) = i32::try_from(v) {
-                    out.extend_from_slice(&v32.to_le_bytes());
-                    return true;
-                }
-            }
-            (PType::I64, PValue::I64(v)) => {
-                out.extend_from_slice(&v.to_le_bytes());
-                return true;
-            }
-            (PType::I64, PValue::I32(v)) => {
-                out.extend_from_slice(&i64::from(v).to_le_bytes());
-                return true;
-            }
-            (PType::U32, PValue::U32(v)) => {
-                out.extend_from_slice(&v.to_le_bytes());
-                return true;
-            }
-            (PType::U64, PValue::U64(v)) => {
-                out.extend_from_slice(&v.to_le_bytes());
-                return true;
-            }
-            (PType::F64, PValue::F64(v)) => {
-                out.extend_from_slice(&v.to_le_bytes());
-                return true;
-            }
-            (PType::F32, PValue::F32(v)) => {
-                out.extend_from_slice(&v.to_le_bytes());
-                return true;
-            }
-            _ => return false,
-        }
-    }
-    if matches!(leaf_dtype, DType::Utf8(_))
-        && let Some(u) = s.as_utf8_opt()
-        && let Some(val) = u.value()
-    {
-        let bytes = val.as_bytes();
-        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(bytes);
-        return true;
-    }
-    if matches!(leaf_dtype, DType::Binary(_))
-        && let Some(b) = s.as_binary_opt()
-        && let Some(val) = b.value()
-    {
-        let bytes = val.as_slice();
-        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(bytes);
-        return true;
-    }
-    false
-}
-
 fn match_decoded_keys_to_requests(
     decoded_cols: &[ArrayRef],
     local_ordinals: &[u64],
@@ -222,11 +191,12 @@ fn match_decoded_keys_to_requests(
 ) -> VortexResult<Vec<(u64, u32)>> {
     let nrows = local_ordinals.len();
     let ncols = decoded_cols.len();
-    if nrows == 0 || ncols == 0 {
+    let index = task.wave.hash_index();
+    if nrows == 0 || ncols == 0 || index.is_empty() {
         return Ok(Vec::new());
     }
 
-    let mut columns = Vec::with_capacity(ncols);
+    let mut owned_cols = Vec::with_capacity(ncols);
     for col in decoded_cols {
         if col.len() != nrows {
             vortex_bail!("decoded point keys have a different length than their selection");
@@ -237,87 +207,204 @@ fn match_decoded_keys_to_requests(
             .into_array()
             .validity()?
             .execute_mask(nrows, ctx)?;
-        columns.push(KeyColumn { array, valid });
+        let all_valid = valid.all_true();
+        let data = match array {
+            Canonical::Primitive(prim) => KeyColumnOwned::Primitive(prim),
+            Canonical::Bool(b) => KeyColumnOwned::Bool(b),
+            Canonical::VarBinView(vbv) => KeyColumnOwned::VarBinView {
+                is_utf8: matches!(vbv.dtype(), DType::Utf8(_)),
+                array: vbv,
+            },
+            other => KeyColumnOwned::Other(other.into_array()),
+        };
+        owned_cols.push(PreparedKeyColumn {
+            data,
+            valid,
+            all_valid,
+        });
     }
 
-    // Hash the entire tuple. A popular leading field must not force a
-    // linear scan of every request for each matching physical row.
-    type Tuple = SmallVec<[DynamicValue; 2]>;
-    let mut index: FxHashMap<Tuple, SmallVec<[u32; 1]>> = FxHashMap::default();
-    let equality = |pos| {
-        if pos == 0 {
-            primary
-        } else {
-            SortOrder::ascending_sql()
-        }
-    };
-    for &idx in &task.candidates {
-        let key = &task.keys[idx as usize];
-        let tuple = key
-            .fields()
-            .iter()
-            .enumerate()
-            .map(|(pos, value)| DynamicValue::key(value, equality(pos)))
-            .collect::<Option<Tuple>>();
-        if let Some(tuple) = tuple {
-            index.entry(tuple).or_default().push(idx);
-        }
-    }
+    let views: Vec<KeyColumnView<'_>> = owned_cols.iter().map(PreparedKeyColumn::view).collect();
+    let tail_order = SortOrder::ascending_sql();
     let mut out = Vec::new();
-    if index.is_empty() {
+
+    // Fast path: all columns are natively borrowable (zero scalar allocations per row).
+    let has_other = views
+        .iter()
+        .any(|v| matches!(v.kind, KeyColumnKind::Other(_)));
+
+    if !has_other {
+        let mut tuple: SmallVec<[DynamicValueRef<'_>; 2]> = SmallVec::with_capacity(ncols);
+        'rows: for (row, &local) in local_ordinals.iter().enumerate() {
+            tuple.clear();
+            for (pos, col) in views.iter().enumerate() {
+                let order = if pos == 0 { primary } else { tail_order };
+                let Some(val) = col.borrow_native(row, order) else {
+                    continue 'rows;
+                };
+                tuple.push(val);
+            }
+            if let Some(requests) = index.get(&tuple) {
+                for &idx in requests {
+                    if task.candidates.contains(idx) {
+                        out.push((local, idx));
+                    }
+                }
+            }
+        }
         return Ok(out);
     }
-    let mut tuple = Tuple::with_capacity(ncols);
-    'rows: for (row, &local) in local_ordinals.iter().enumerate() {
-        tuple.clear();
-        for (pos, col) in columns.iter().enumerate() {
-            let Some(value) = col.key(row, equality(pos), ctx)? else {
-                continue 'rows;
-            };
-            tuple.push(value);
+
+    let mut scratch_owned: SmallVec<[DynamicValue; 1]> = SmallVec::new();
+    'rows_fallback: for (row, &local) in local_ordinals.iter().enumerate() {
+        scratch_owned.clear();
+        let mut owned_slots: SmallVec<[Option<usize>; 2]> = SmallVec::with_capacity(ncols);
+        let mut native_vals: SmallVec<[DynamicValueRef<'_>; 2]> = SmallVec::with_capacity(ncols);
+        for (pos, col) in views.iter().enumerate() {
+            let order = if pos == 0 { primary } else { tail_order };
+            if !col.all_valid && !col.valid.value(row) {
+                if order.null_eq {
+                    owned_slots.push(None);
+                    native_vals.push(DynamicValueRef::Null);
+                    continue;
+                }
+                continue 'rows_fallback;
+            }
+            match col.kind {
+                KeyColumnKind::Other(arr) => {
+                    let Some(val) = DynamicValue::key(&arr.execute_scalar(row, ctx)?, order) else {
+                        continue 'rows_fallback;
+                    };
+                    let slot = scratch_owned.len();
+                    scratch_owned.push(val);
+                    owned_slots.push(Some(slot));
+                    native_vals.push(DynamicValueRef::Null);
+                }
+                _ => {
+                    let Some(val) = col.borrow_native(row, order) else {
+                        continue 'rows_fallback;
+                    };
+                    owned_slots.push(None);
+                    native_vals.push(val);
+                }
+            }
+        }
+        let mut tuple: SmallVec<[DynamicValueRef<'_>; 2]> = SmallVec::with_capacity(ncols);
+        for (slot, native) in owned_slots.into_iter().zip(native_vals) {
+            tuple.push(match slot {
+                Some(i) => scratch_owned[i].as_ref(),
+                None => native,
+            });
         }
         if let Some(requests) = index.get(&tuple) {
-            out.extend(requests.iter().map(|&idx| (local, idx)));
+            for &idx in requests {
+                if task.candidates.contains(idx) {
+                    out.push((local, idx));
+                }
+            }
         }
     }
     Ok(out)
 }
 
-struct KeyColumn {
-    array: Canonical,
-    valid: Mask,
+enum KeyColumnOwned {
+    Primitive(PrimitiveArray),
+    Bool(BoolArray),
+    VarBinView {
+        is_utf8: bool,
+        array: VarBinViewArray,
+    },
+    Other(ArrayRef),
 }
 
-impl KeyColumn {
-    fn key(
-        &self,
-        row: usize,
-        order: SortOrder,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<DynamicValue>> {
-        if !self.valid.value(row) {
-            return Ok(order.null_eq.then_some(DynamicValue::Null));
-        }
-        let value = match &self.array {
-            Canonical::Primitive(array) => match_each_native_ptype!(array.ptype(), |T| {
-                DynamicValue::primitive(PValue::from(array.as_slice::<T>()[row]))
-            }),
-            Canonical::Bool(array) => DynamicValue::Bool(array.to_bit_buffer().value(row)),
-            Canonical::VarBinView(array) => {
-                if matches!(array.dtype(), DType::Utf8(_)) {
-                    DynamicValue::Utf8(array.bytes_at(row))
+struct PreparedKeyColumn {
+    data: KeyColumnOwned,
+    valid: Mask,
+    all_valid: bool,
+}
+
+impl PreparedKeyColumn {
+    fn view(&self) -> KeyColumnView<'_> {
+        let kind = match &self.data {
+            KeyColumnOwned::Primitive(array) => match array.ptype() {
+                PType::I8 => KeyColumnKind::I8(array.as_slice::<i8>()),
+                PType::I16 => KeyColumnKind::I16(array.as_slice::<i16>()),
+                PType::I32 => KeyColumnKind::I32(array.as_slice::<i32>()),
+                PType::I64 => KeyColumnKind::I64(array.as_slice::<i64>()),
+                PType::U8 => KeyColumnKind::U8(array.as_slice::<u8>()),
+                PType::U16 => KeyColumnKind::U16(array.as_slice::<u16>()),
+                PType::U32 => KeyColumnKind::U32(array.as_slice::<u32>()),
+                PType::U64 => KeyColumnKind::U64(array.as_slice::<u64>()),
+                PType::F16 => KeyColumnKind::F16(array.as_slice::<f16>()),
+                PType::F32 => KeyColumnKind::F32(array.as_slice::<f32>()),
+                PType::F64 => KeyColumnKind::F64(array.as_slice::<f64>()),
+            },
+            KeyColumnOwned::Bool(array) => KeyColumnKind::Bool(array.bit_buffer_view()),
+            KeyColumnOwned::VarBinView { is_utf8, array } => {
+                if *is_utf8 {
+                    KeyColumnKind::Utf8(array)
                 } else {
-                    DynamicValue::Bytes(array.bytes_at(row))
+                    KeyColumnKind::Binary(array)
                 }
             }
-            other => {
-                return Ok(DynamicValue::key(
-                    &other.clone().into_array().execute_scalar(row, ctx)?,
-                    order,
-                ));
-            }
+            KeyColumnOwned::Other(array) => KeyColumnKind::Other(array),
         };
-        Ok(value.normalize(order))
+        KeyColumnView {
+            kind,
+            valid: &self.valid,
+            all_valid: self.all_valid,
+        }
+    }
+}
+
+enum KeyColumnKind<'a> {
+    I8(&'a [i8]),
+    I16(&'a [i16]),
+    I32(&'a [i32]),
+    I64(&'a [i64]),
+    U8(&'a [u8]),
+    U16(&'a [u16]),
+    U32(&'a [u32]),
+    U64(&'a [u64]),
+    F16(&'a [f16]),
+    F32(&'a [f32]),
+    F64(&'a [f64]),
+    Bool(BitBufferView<'a>),
+    Utf8(&'a VarBinViewArray),
+    Binary(&'a VarBinViewArray),
+    Other(&'a ArrayRef),
+}
+
+struct KeyColumnView<'a> {
+    kind: KeyColumnKind<'a>,
+    valid: &'a Mask,
+    all_valid: bool,
+}
+
+impl<'a> KeyColumnView<'a> {
+    #[inline]
+    fn borrow_native(&self, row: usize, order: SortOrder) -> Option<DynamicValueRef<'a>> {
+        if !self.all_valid && !self.valid.value(row) {
+            return order.null_eq.then_some(DynamicValueRef::Null);
+        }
+        let value = match &self.kind {
+            KeyColumnKind::I8(s) => DynamicValueRef::I64(i64::from(s[row])),
+            KeyColumnKind::I16(s) => DynamicValueRef::I64(i64::from(s[row])),
+            KeyColumnKind::I32(s) => DynamicValueRef::I64(i64::from(s[row])),
+            KeyColumnKind::I64(s) => DynamicValueRef::I64(s[row]),
+            KeyColumnKind::U8(s) => DynamicValueRef::U64(u64::from(s[row])),
+            KeyColumnKind::U16(s) => DynamicValueRef::U64(u64::from(s[row])),
+            KeyColumnKind::U32(s) => DynamicValueRef::U64(u64::from(s[row])),
+            KeyColumnKind::U64(s) => DynamicValueRef::U64(s[row]),
+            KeyColumnKind::F16(s) => DynamicValueRef::from_f16(s[row]),
+            KeyColumnKind::F32(s) => DynamicValueRef::from_f32(s[row]),
+            KeyColumnKind::F64(s) => DynamicValueRef::from_f64(s[row]),
+            KeyColumnKind::Bool(bits) => DynamicValueRef::Bool(bits.value(row)),
+            KeyColumnKind::Utf8(vbv) => DynamicValueRef::Utf8(vbv_bytes(vbv, row)),
+            KeyColumnKind::Binary(vbv) => DynamicValueRef::Bytes(vbv_bytes(vbv, row)),
+            KeyColumnKind::Other(_) => return None,
+        };
+        value.normalize(order)
     }
 }
 
@@ -391,101 +478,5 @@ impl KeyType {
             vortex_bail!("expected {self:?} point key, got {dtype}");
         }
         Ok(actual)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum DynamicValue {
-    Null,
-    I64(i64),
-    U64(u64),
-    F64Bits(u64),
-    Bool(bool),
-    Utf8(ByteBuffer),
-    Bytes(ByteBuffer),
-}
-
-impl DynamicValue {
-    fn key(s: &Scalar, order: SortOrder) -> Option<Self> {
-        if s.is_null() {
-            return order.null_eq.then_some(Self::Null);
-        }
-        Self::from_scalar(s)?.normalize(order)
-    }
-
-    fn normalize(self, order: SortOrder) -> Option<Self> {
-        match self {
-            Self::F64Bits(bits) if f64::from_bits(bits).is_nan() => {
-                order.nan_eq.then_some(Self::F64Bits(f64::NAN.to_bits()))
-            }
-            value => Some(value),
-        }
-    }
-
-    fn from_scalar(s: &Scalar) -> Option<Self> {
-        if s.is_null() {
-            return None;
-        }
-        if let Some(p) = s.as_primitive_opt() {
-            return Some(Self::primitive(p.pvalue()?));
-        }
-        if let Some(b) = s.as_bool_opt() {
-            return b.value().map(Self::Bool);
-        }
-        if let Some(u) = s.as_utf8_opt() {
-            return u.value().map(|bs| Self::Utf8(bs.inner().clone()));
-        }
-        if let Some(bin) = s.as_binary_opt() {
-            return bin.value().map(|b| Self::Bytes(b.clone()));
-        }
-        None
-    }
-
-    fn primitive(value: PValue) -> Self {
-        match value {
-            PValue::I8(v) => Self::I64(i64::from(v)),
-            PValue::I16(v) => Self::I64(i64::from(v)),
-            PValue::I32(v) => Self::I64(i64::from(v)),
-            PValue::I64(v) => Self::I64(v),
-            PValue::U8(v) => Self::U64(u64::from(v)),
-            PValue::U16(v) => Self::U64(u64::from(v)),
-            PValue::U32(v) => Self::U64(u64::from(v)),
-            PValue::U64(v) => Self::U64(v),
-            PValue::F16(v) => {
-                let f = f64::from(v.to_f32());
-                Self::F64Bits(if f == 0.0 {
-                    0.0_f64.to_bits()
-                } else {
-                    f.to_bits()
-                })
-            }
-            PValue::F32(v) => {
-                let f = f64::from(v);
-                Self::F64Bits(if f == 0.0 {
-                    0.0_f64.to_bits()
-                } else {
-                    f.to_bits()
-                })
-            }
-            PValue::F64(v) => Self::F64Bits(if v == 0.0 {
-                0.0_f64.to_bits()
-            } else {
-                v.to_bits()
-            }),
-        }
-    }
-
-    fn partial_cmp_value(&self, other: &Self) -> Option<Ordering> {
-        match (self, other) {
-            (Self::I64(a), Self::I64(b)) => Some(a.cmp(b)),
-            (Self::U64(a), Self::U64(b)) => Some(a.cmp(b)),
-            (Self::F64Bits(a), Self::F64Bits(b)) => {
-                f64::from_bits(*a).partial_cmp(&f64::from_bits(*b))
-            }
-            (Self::Bool(a), Self::Bool(b)) => Some(a.cmp(b)),
-            (Self::Utf8(a), Self::Utf8(b)) => Some(a.cmp(b)),
-            (Self::Bytes(a), Self::Bytes(b)) => Some(a.cmp(b)),
-            _ => None,
-        }
     }
 }

@@ -126,10 +126,7 @@ impl SharedScan {
 
     pub(in crate::scan) fn peers(&self) -> usize {
         self.steal_pool
-            .registry
-            .read()
-            .deques
-            .len()
+            .peer_count()
             .max(self.options.expected_workers)
             .max(1)
     }

@@ -61,7 +61,7 @@ impl ScanWorker {
             Vec::new()
         };
         let plan = subtree.plan.clone();
-        let bind = move |(sources, data): (Sources, Arc<Plan>)| {
+        let make_acquisition = move |(sources, data): (Sources, Arc<Plan>)| -> SubtreeAcquisition {
             subtree.plan = data;
             let progress = PruningEvidence::new(sources.bounds().map_or(0, ZoneBounds::len));
             SubtreeAcquisition {
@@ -74,13 +74,59 @@ impl ScanWorker {
                 progress,
             }
         };
+        // Fast path: when `known` sources are already resident, evaluate all
+        // `EvidenceCost::InMemory` bindings synchronously on `self.exec_ctx` without
+        // boxing a `NodeTask` or allocating a fresh `ExecutionCtx`.
+        let pending_acquisition = match known {
+            Some(known_sources) => {
+                let mut acquisition = make_acquisition(known_sources);
+                if acquisition.bindings.is_empty() {
+                    return self.check_before_lookup(acquisition);
+                }
+                let share = n > 1
+                    || acquisition.bindings.first().is_some_and(|(_, _, binding)| {
+                        binding.falsify.is_some() && binding.satisfy.is_some()
+                    });
+                let mut all_sync = true;
+                if let Some(mut batch) = acquisition.sources.batch(share) {
+                    acquisition
+                        .bindings
+                        .sort_by_key(|(_, generation, _)| generation.is_some());
+                    for (idx, _, binding) in &mut acquisition.bindings {
+                        if acquisition.sources.cost(&binding.columns)
+                            != Some(EvidenceCost::InMemory)
+                        {
+                            continue;
+                        }
+                        if !binding.consume_resident_sync(
+                            *idx,
+                            &mut batch,
+                            &mut acquisition.progress,
+                            &mut self.exec_ctx,
+                        )? {
+                            all_sync = false;
+                        }
+                        if acquisition.progress.exhausted() {
+                            all_sync = true;
+                            break;
+                        }
+                    }
+                }
+                if all_sync {
+                    return self.check_before_lookup(acquisition);
+                }
+                Ok(acquisition)
+            }
+            None => Err(make_acquisition),
+        };
+
         let session = self.registration.request.session().clone();
         self.poll_resident(0, move |io| {
             Box::pin(async move {
-                let mut acquisition = match known {
-                    Some(sources) => bind(sources),
-                    None => {
-                        io.compute(move |_| Ok(bind(Sources::gather(&plan, rows))))
+                let mut acquisition = match pending_acquisition {
+                    Ok(acq) => acq,
+                    Err(make_acquisition) => {
+                        io.compute(move |_| Ok(make_acquisition(Sources::gather(&plan, rows))))
                             .await?
                     }
                 };

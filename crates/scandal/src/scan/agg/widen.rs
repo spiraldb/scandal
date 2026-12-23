@@ -20,7 +20,7 @@ use crate::plan::{AccumulatorRef, AggregateFnRef};
 
 /// Returns the inner integer expression when `expr` is an infallible widening
 /// `Cast(int_expr, Float64)` whose validity is identical to `int_expr`.
-pub(super) fn unwrap_int_to_f64_cast(expr: &BoundExpression) -> Option<&BoundExpression> {
+pub(in crate::scan) fn unwrap_int_to_f64_cast(expr: &BoundExpression) -> Option<&BoundExpression> {
     if !matches!(expr.dtype(), DType::Primitive(PType::F64, _)) {
         return None;
     }

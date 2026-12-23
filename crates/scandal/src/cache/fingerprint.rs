@@ -33,6 +33,28 @@ use super::{CacheKey, CacheNamespace};
 // A v1 key could contain another object's data if its scope ended in a latency suffix.
 const FP_DOMAIN_VERSION: &[u8] = b"scandal.kv.fp.v2";
 
+/// Pre-hashed prefix for [`CacheNamespace::Block`] keys sharing one `(identity, object_len)`.
+///
+/// Cloning the internal `blake3::Hasher` per block avoids re-hashing `ObjectIdentity` strings
+/// on every block probe of a multi-block read.
+#[derive(Clone, Debug)]
+pub struct BlockKeyHasher {
+    hasher: Hasher,
+}
+
+impl BlockKeyHasher {
+    /// Finalizes a [`CacheNamespace::Block`] key for `(block_idx, block_size)` from the
+    /// pre-hashed `(identity, object_len)` state.
+    #[inline]
+    #[must_use]
+    pub fn key(&self, block_idx: u64, block_size: u32) -> CacheKey {
+        let mut h = self.hasher.clone();
+        h.update(&block_idx.to_le_bytes());
+        h.update(&block_size.to_le_bytes());
+        CacheKey::new(CacheNamespace::Block, *h.finalize().as_bytes())
+    }
+}
+
 /// Epoch of expression-evaluation semantics folded into every *derived* key
 /// ([`CanonicalFingerprint::conjunct_key`], [`CanonicalFingerprint::scan_result_key`]).
 ///
@@ -280,16 +302,10 @@ impl CanonicalFingerprint {
         CacheKey::new(CacheNamespace::Metadata, *h.finalize().as_bytes())
     }
 
-    /// Include the object extent in a [`CacheNamespace::Block`] key. A later
-    /// registration with a contradictory length must miss, even when its
-    /// purported tail coincides with an entire cached interior block.
+    /// Pre-hashes the `(identity, object_len)` prefix for [`Self::block_key`] so multi-block
+    /// lookups/publishes avoid re-hashing the object identity on every block.
     #[must_use]
-    pub fn block_key(
-        identity: &ObjectIdentity,
-        object_len: Option<u64>,
-        block_idx: u64,
-        block_size: u32,
-    ) -> CacheKey {
+    pub fn block_key_hasher(identity: &ObjectIdentity, object_len: Option<u64>) -> BlockKeyHasher {
         let mut h = Hasher::new();
         h.update(FP_DOMAIN_VERSION);
         h.update(b":block:");
@@ -303,9 +319,20 @@ impl CanonicalFingerprint {
                 h.update(&[0]);
             }
         }
-        h.update(&block_idx.to_le_bytes());
-        h.update(&block_size.to_le_bytes());
-        CacheKey::new(CacheNamespace::Block, *h.finalize().as_bytes())
+        BlockKeyHasher { hasher: h }
+    }
+
+    /// Include the object extent in a [`CacheNamespace::Block`] key. A later
+    /// registration with a contradictory length must miss, even when its
+    /// purported tail coincides with an entire cached interior block.
+    #[must_use]
+    pub fn block_key(
+        identity: &ObjectIdentity,
+        object_len: Option<u64>,
+        block_idx: u64,
+        block_size: u32,
+    ) -> CacheKey {
+        Self::block_key_hasher(identity, object_len).key(block_idx, block_size)
     }
 
     /// Computes a canonical 32-byte digest of a delete or keep [`RowSet`].

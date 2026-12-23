@@ -14,7 +14,7 @@ impl ScanWorker {
         elem_rows: RowSet,
         buffers: &ReadBuffers,
     ) -> VortexResult<()> {
-        let Some(cu) = self.planner.request.program().compiled_unnest().cloned() else {
+        let Some(cu) = self.planner.request.program().compiled_unnest_arc() else {
             vortex_bail!("Internal error: unnest phase on non-Unnest ScanProgram");
         };
         let mut reqs = Vec::new();
@@ -111,7 +111,7 @@ impl ScanWorker {
         buffers: &ReadBuffers,
         check_missing_reads: bool,
     ) -> VortexResult<()> {
-        let Some(cu) = self.planner.request.program().compiled_unnest().cloned() else {
+        let Some(cu) = self.planner.request.program().compiled_unnest_arc() else {
             vortex_bail!("Internal error: unnest phase on non-Unnest ScanProgram");
         };
 

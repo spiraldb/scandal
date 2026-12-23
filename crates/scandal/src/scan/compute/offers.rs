@@ -55,6 +55,7 @@ pub(in crate::scan) enum MorselContinuation {
 pub(in crate::scan) struct Fusion {
     pub(in crate::scan) row_sel_ppm: u64,
     pub(in crate::scan) step_sel_ppm: u64,
+    pub(in crate::scan) ewma_warm: bool,
 }
 
 pub(in crate::scan) struct Admission {

@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use smallvec::SmallVec;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::bool::BoolArrayExt;
@@ -9,12 +10,14 @@ use vortex_array::dtype::{DType, Field, FieldMask, FieldPath};
 use vortex_buffer::BitBuffer;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
-use crate::compile::ScanProgram;
+use crate::compile::{CompiledConjunct, ScanProgram};
 use crate::io::IoRequest;
 use crate::plan::{ListMapping, Plan, ReadBuffers, RowSet, UnnestSpec};
 use crate::scan::compute::{ComputeSnapshot, MorselExecution, ReadGoal, decode_plan_with_masks};
 
 use super::{ParentListEntry, UnnestOffsetsPlan};
+
+type ElemConjunctsSnapshot = (SmallVec<[u64; 4]>, Vec<CompiledConjunct>);
 
 /// Resolved `Plan::List` target at `UnnestSpec::list_path` inside a morsel's root `Plan`.
 #[derive(Clone, Debug)]
@@ -26,6 +29,8 @@ pub(crate) struct UnnestListTarget {
     validity: Option<Arc<Plan>>,
     /// Validity plans of any nullable enclosing `Plan::Struct`s traversed along `list_path`.
     ancestor_validities: Vec<(usize, Arc<Plan>)>,
+    /// Generation-keyed cache for dynamic element conjunct snapshots across unnest pages.
+    elem_conjuncts_snapshot: Option<Arc<ElemConjunctsSnapshot>>,
 }
 
 /// Attempts to resolve `list_path` inside `plan` to a direct [`Plan::List`] node (traversing
@@ -87,6 +92,7 @@ pub(crate) fn try_resolve_unnest_list_target(
                 elements: Arc::clone(elements),
                 validity: validity.clone(),
                 ancestor_validities,
+                elem_conjuncts_snapshot: None,
             }))
         }
         _ => Ok(None),
@@ -133,6 +139,23 @@ impl UnnestListTarget {
             .iter()
             .map(|(distance, plan)| (*distance, plan))
             .chain(self.validity.iter().map(|plan| (0, plan)))
+    }
+
+    /// Returns a cached snapshot of dynamic element conjuncts for `gens`, rebuilding only when
+    /// a dynamic generation advances.
+    pub(crate) fn cached_elem_conjuncts(
+        &mut self,
+        gens: &[u64],
+        build: impl FnOnce() -> Vec<CompiledConjunct>,
+    ) -> Vec<CompiledConjunct> {
+        if let Some(cached) = &self.elem_conjuncts_snapshot
+            && cached.0.as_slice() == gens
+        {
+            return cached.1.clone();
+        }
+        let built = build();
+        self.elem_conjuncts_snapshot = Some(Arc::new((SmallVec::from_slice(gens), built.clone())));
+        built
     }
 }
 

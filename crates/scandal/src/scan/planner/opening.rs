@@ -140,9 +140,39 @@ impl<'a, S: ZoneInputs> OpeningEvidence<'a, S> {
         self.policy = request.evidence_policy;
         self.width = io.admission_width(Some(request));
         Ok(self
-            .run::<false>(request.open_conjuncts(), request.dynamic_slots(), io)
+            .run::<false, false>(request.open_conjuncts(), request.dynamic_slots(), io)
             .await?
             .0)
+    }
+
+    /// Prunes windows and, when `check_satisfaction` is `true`, checks static
+    /// `satisfy_proof`s in the same pass using already-resolved resident inputs
+    /// and the surviving `live` [`RowSet`].
+    ///
+    /// Returns `Some(satisfiable)` when all `satisfy_proof`s could be evaluated
+    /// without issuing cold I/O (or when `live` is empty), and `None` when
+    /// open pruning is disabled, `check_satisfaction` is `false`, or any
+    /// `satisfy_proof` still needs non-resident inputs.
+    pub async fn prune_checking_satisfaction(
+        mut self,
+        request: &ExpansionRequest,
+        check_satisfaction: bool,
+        io: &mut IoContext<'_>,
+    ) -> VortexResult<(PrunedWindows, Option<FxHashSet<FieldOrdinal>>)> {
+        if !request.allows_open_pruning() {
+            return Ok((PrunedWindows::all(self.rows), None));
+        }
+        self.policy = request.evidence_policy;
+        self.width = io.admission_width(Some(request));
+        if check_satisfaction {
+            self.run::<true, true>(request.open_conjuncts(), request.dynamic_slots(), io)
+                .await
+        } else {
+            let (pruned, _) = self
+                .run::<false, false>(request.open_conjuncts(), request.dynamic_slots(), io)
+                .await?;
+            Ok((pruned, None))
+        }
     }
 
     pub async fn evaluate<const SATISFACTION: bool>(
@@ -150,20 +180,24 @@ impl<'a, S: ZoneInputs> OpeningEvidence<'a, S> {
         conjuncts: &[CompiledConjunct],
         io: &mut IoContext<'_>,
     ) -> VortexResult<(PrunedWindows, FxHashSet<FieldOrdinal>)> {
-        self.run::<SATISFACTION>(conjuncts, &[], io).await
+        let (pruned, sat) = self.run::<SATISFACTION, false>(conjuncts, &[], io).await?;
+        Ok((pruned, sat.unwrap_or_default()))
     }
 
-    async fn run<const SATISFACTION: bool>(
+    async fn run<const SATISFACTION: bool, const RESIDENT_SAT_ONLY: bool>(
         mut self,
         conjuncts: &[CompiledConjunct],
         dynamic: &[usize],
         io: &mut IoContext<'_>,
-    ) -> VortexResult<(PrunedWindows, FxHashSet<FieldOrdinal>)> {
+    ) -> VortexResult<(PrunedWindows, Option<FxHashSet<FieldOrdinal>>)> {
         if self.rows == 0 {
-            return Ok(Default::default());
+            return Ok((Default::default(), SATISFACTION.then(FxHashSet::default)));
         }
         if conjuncts.is_empty() {
-            return Ok((PrunedWindows::all(self.rows), FxHashSet::default()));
+            return Ok((
+                PrunedWindows::all(self.rows),
+                SATISFACTION.then(FxHashSet::default),
+            ));
         }
         let proofs = || ResidentSelection::proofs(conjuncts, dynamic);
         if let Some(whole) = self.whole.take() {
@@ -182,7 +216,7 @@ impl<'a, S: ZoneInputs> OpeningEvidence<'a, S> {
                                 dynamic_zones: u64::from(snapshot),
                                 ..Default::default()
                             },
-                            FxHashSet::default(),
+                            SATISFACTION.then(FxHashSet::default),
                         ));
                     }
                 }
@@ -217,26 +251,41 @@ impl<'a, S: ZoneInputs> OpeningEvidence<'a, S> {
             }
         }
         let live = selection.candidates;
-        let mut satisfiable = FxHashSet::default();
+        let mut satisfiable = SATISFACTION.then(FxHashSet::default);
         if SATISFACTION && !live.is_empty() {
             for c in conjuncts {
                 if let Some(proof) = &c.satisfy_proof {
-                    let rows = live.clone();
                     self.describe(proof)?;
-                    let inputs = self.dependencies(proof, false);
-                    if !inputs.is_empty()
-                        && self
+                    let available = self.dependencies(proof, false);
+                    let inputs = if RESIDENT_SAT_ONLY {
+                        let resident = self.dependencies(proof, true);
+                        if resident != available {
+                            satisfiable = None;
+                            break;
+                        }
+                        resident
+                    } else {
+                        available
+                    };
+                    if !inputs.is_empty() {
+                        let rows = live.clone();
+                        if self
                             .apply(proof, inputs, &live, io, move |proof| {
                                 proof.is_some_and(|p| !rows.intersect(&p.rows()).is_empty())
                             })
                             .await?
-                    {
-                        match c.filter_cols.indices() {
-                            Some(ids) => satisfiable.extend(ids.iter().copied()),
-                            None => satisfiable.extend(
-                                (0..self.dtype.as_struct_fields_opt().map_or(1, |f| f.nfields()))
-                                    .map(FieldOrdinal),
-                            ),
+                            && let Some(sat) = &mut satisfiable
+                        {
+                            match c.filter_cols.indices() {
+                                Some(ids) => sat.extend(ids.iter().copied()),
+                                None => sat.extend(
+                                    (0..self
+                                        .dtype
+                                        .as_struct_fields_opt()
+                                        .map_or(1, |f| f.nfields()))
+                                        .map(FieldOrdinal),
+                                ),
+                            }
                         }
                     }
                 }

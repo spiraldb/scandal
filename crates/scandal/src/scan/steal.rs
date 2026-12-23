@@ -179,7 +179,12 @@ impl WorkerDeque {
                 }
             };
             self.len.fetch_add(1, Ordering::Release);
-            self.pool.total_len.fetch_add(1, Ordering::AcqRel);
+            let total_order = if shared_input {
+                Ordering::SeqCst
+            } else {
+                Ordering::AcqRel
+            };
+            self.pool.total_len.fetch_add(1, total_order);
             // A new registration pass can skip empty deques, so publish
             // both lengths before releasing the cache lock.
             if let Some(mut cache) = cache {
@@ -206,9 +211,9 @@ impl WorkerDeque {
                 }
             }
         };
-        if shared_input {
-            // A newly visible dependency can need an already parked
-            // peer to sponsor it before it can ever become ready.
+        if shared_input && self.pool.has_parked_metered_waiters() {
+            // Only broadcast sponsorship wakes when at least one metered peer is
+            // actually parked and able to sponsor this dependency.
             self.pool.notify_all();
         } else if notify_now {
             self.pool.notify_one();
@@ -421,6 +426,24 @@ impl WorkerRegistry {
     }
 }
 
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct PaddedAtomicUsize(AtomicUsize);
+
+/// RAII guard tracking a parked metered worker eligible to sponsor pending reads.
+pub(crate) struct ParkedMeteredGuard {
+    pool: Arc<StealPool>,
+}
+
+impl Drop for ParkedMeteredGuard {
+    fn drop(&mut self) {
+        self.pool
+            .parked_metered_waiters
+            .0
+            .fetch_sub(1, Ordering::Release);
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct StealPool {
     pub(super) metered: bool,
@@ -431,6 +454,8 @@ pub(crate) struct StealPool {
     // deque, wave, group. No callbacks or notifications under these locks.
     pulls: Mutex<Weak<ParkedPulls>>,
     total_len: AtomicUsize,
+    peer_count: PaddedAtomicUsize,
+    parked_metered_waiters: PaddedAtomicUsize,
     wake_queue: Arc<WaitQueue>,
 }
 
@@ -444,8 +469,33 @@ impl StealPool {
             registry: RwLock::default(),
             pulls: Mutex::default(),
             total_len: AtomicUsize::new(0),
+            peer_count: PaddedAtomicUsize(AtomicUsize::new(0)),
+            parked_metered_waiters: PaddedAtomicUsize(AtomicUsize::new(0)),
             wake_queue,
         })
+    }
+
+    /// Lock-free count of currently registered worker deques.
+    #[inline]
+    #[must_use]
+    pub(super) fn peer_count(&self) -> usize {
+        self.peer_count.0.load(Ordering::Relaxed)
+    }
+
+    /// Marks a metered worker as parked (and eligible to sponsor newly pushed reads).
+    /// Uses `SeqCst` to pair with `push_back`'s `total_len` publication so a concurrent
+    /// push either sees `parked_metered_waiters > 0` or is observed by `sponsor()`.
+    #[inline]
+    pub(crate) fn enter_parked_metered(self: &Arc<Self>) -> ParkedMeteredGuard {
+        self.parked_metered_waiters.0.fetch_add(1, Ordering::SeqCst);
+        ParkedMeteredGuard {
+            pool: Arc::clone(self),
+        }
+    }
+
+    #[inline]
+    fn has_parked_metered_waiters(&self) -> bool {
+        self.parked_metered_waiters.0.load(Ordering::SeqCst) > 0
     }
 
     /// Publish the deque and check admission in one registry transaction.
@@ -461,6 +511,9 @@ impl StealPool {
             return None;
         }
         registry.deques.push(Arc::clone(&deque));
+        self.peer_count
+            .0
+            .store(registry.deques.len(), Ordering::Release);
         Some((index, deque))
     }
 
@@ -472,7 +525,11 @@ impl StealPool {
 
     fn unregister(&self, deque: &Arc<WorkerDeque>) {
         deque.clear();
-        self.registry.write().remove(deque);
+        let mut registry = self.registry.write();
+        registry.remove(deque);
+        self.peer_count
+            .0
+            .store(registry.deques.len(), Ordering::Release);
     }
 
     /// Total number of stealable slots across all active workers (lock-free).
@@ -549,7 +606,9 @@ impl StealPool {
     /// The payload stays put until it can actually run. A notification
     /// invalidates this registration across all of its dependencies.
     pub(super) fn sponsor(&self, wait: &Arc<InputWait>) -> bool {
-        if self.total_len() == 0 || !wait.pending() {
+        // Pair `SeqCst` load of `total_len` with `enter_parked_metered`'s `SeqCst` increment
+        // and `push_back`'s `SeqCst` `total_len` increment + `parked_metered_waiters` load.
+        if self.total_len.load(Ordering::SeqCst) == 0 || !wait.pending() {
             return false;
         }
         let cache = self.order.is_none().then(|| self.pulls.lock());

@@ -200,6 +200,15 @@ where
             if matches!(direction, Direction::Right) && gap > self.config.max_gap_bytes {
                 break;
             }
+            if matches!(direction, Direction::Left) {
+                // `tentative.end` is non-decreasing and Left `offset` is non-increasing,
+                // so once `tentative.end - offset` exceeds the span bound no later
+                // candidate can ever fit regardless of eligibility or length.
+                let min_span = tentative.end.saturating_sub(offset);
+                if min_span > self.config.max_span_bytes || min_span > u64::from(u32::MAX) {
+                    break;
+                }
+            }
             let Some(alignment) = (self.eligible)(offset, len) else {
                 continue;
             };
@@ -353,5 +362,183 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Reference Left sweep without the `tentative.end - offset > max_span_bytes` early break,
+    /// matching the historical unbounded scan over descending offsets.
+    fn unbounded_left_oracle(
+        config: CoalesceConfig,
+        seed: Member,
+        left: &[(u64, u32)],
+        eligible: impl Fn(u64, u32) -> Option<Alignment>,
+    ) -> (Member, Vec<(u64, u32)>) {
+        let mut committed = Span {
+            start: seed.offset,
+            end: seed.end(),
+            alignment: seed.alignment,
+            useful: seed.end().saturating_sub(seed.offset),
+        };
+        let mut tentative = committed;
+        let mut frontier = seed.offset;
+        let mut pending: smallvec::SmallVec<[Member; 8]> = smallvec::SmallVec::new();
+        let mut emitted = Vec::new();
+        if u64::from(seed.len) < config.max_span_bytes {
+            for &(offset, len) in left {
+                let end = offset.saturating_add(u64::from(len));
+                let gap = committed.start.saturating_sub(end);
+                let Some(alignment) = eligible(offset, len) else {
+                    continue;
+                };
+                if gap > config.max_gap_bytes {
+                    break;
+                }
+                let max_alignment = tentative.alignment.max(alignment);
+                let step = 1u64 << (max_alignment.exponent() as u64).min(62);
+                let start = tentative.start.min(offset) & !(step - 1);
+                let stop = tentative.end.max(end);
+                let span = stop.saturating_sub(start);
+                if span > config.max_span_bytes || span > u64::from(u32::MAX) {
+                    continue;
+                }
+                let extra = end.min(frontier).saturating_sub(offset);
+                frontier = frontier.min(offset);
+                tentative = Span {
+                    start,
+                    end: stop,
+                    alignment: max_alignment,
+                    useful: tentative.useful.saturating_add(extra),
+                };
+                let member = Member {
+                    offset,
+                    len,
+                    alignment,
+                };
+                if gap <= config.unconditional_gap_bytes
+                    || span <= tentative.useful.saturating_mul(2)
+                {
+                    emitted.extend(pending.drain(..).map(|m| (m.offset, m.len)));
+                    emitted.push((member.offset, member.len));
+                    committed = tentative;
+                } else {
+                    pending.push(member);
+                }
+            }
+        }
+        (
+            Member {
+                offset: committed.start,
+                len: u32::try_from(committed.end - committed.start).unwrap_or(u32::MAX),
+                alignment: committed.alignment,
+            },
+            emitted,
+        )
+    }
+
+    #[test]
+    fn bounded_left_sweep_matches_unbounded_oracle_on_skewed_eligibility_mixes() {
+        let mut rng = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        // Test skewed eligibility ratios (0%, 5%, 50%, 95%, 100%) across varied configs.
+        let eligibility_pcts = [0_u64, 5, 50, 95, 100];
+        let configs = [
+            CoalesceConfig::new(64, 128).with_unconditional_gap_bytes(16),
+            CoalesceConfig::new(256, 256).with_unconditional_gap_bytes(0),
+            CoalesceConfig::new(32, 512).with_unconditional_gap_bytes(32),
+        ];
+
+        for &config in &configs {
+            for &elig_pct in &eligibility_pcts {
+                for _ in 0..64 {
+                    let seed = Member {
+                        offset: 2_000,
+                        len: (next_u64() % 48 + 1) as u32,
+                        alignment: Alignment::new(1 << (next_u64() % 4)),
+                    };
+                    let mut left = Vec::with_capacity(48);
+                    let mut flags = Vec::with_capacity(48);
+                    let mut cursor = seed.offset;
+                    for _ in 0..48 {
+                        let step = (next_u64() % 40) + 1;
+                        if cursor < step {
+                            break;
+                        }
+                        cursor -= step;
+                        // Include long overlapping spans (that may exceed max_span via `end`)
+                        // alongside short spans.
+                        let len = if next_u64() % 5 == 0 {
+                            (next_u64() % 400 + 1) as u32
+                        } else {
+                            (next_u64() % 48 + 1) as u32
+                        };
+                        let align = if next_u64() % 100 < elig_pct {
+                            Some(Alignment::new(1 << (next_u64() % 4)))
+                        } else {
+                            None
+                        };
+                        left.push((cursor, len));
+                        flags.push(align);
+                    }
+
+                    let lookup = |off: u64, len: u32| -> Option<Alignment> {
+                        left.iter()
+                            .position(|&x| x == (off, len))
+                            .and_then(|i| flags[i])
+                    };
+
+                    let (oracle_phys, oracle_emitted) =
+                        unbounded_left_oracle(config, seed, &left, lookup);
+
+                    let mut actual_emitted = Vec::new();
+                    let actual_phys = config.group(
+                        seed,
+                        std::iter::empty,
+                        || left.iter().copied(),
+                        lookup,
+                        |pending, current| {
+                            actual_emitted.extend(pending.iter().map(|m| (m.offset, m.len)));
+                            actual_emitted.push((current.offset, current.len));
+                            true
+                        },
+                    );
+
+                    assert_eq!(
+                        (actual_phys.offset, actual_phys.len, actual_phys.alignment),
+                        (oracle_phys.offset, oracle_phys.len, oracle_phys.alignment),
+                        "bounded Left sweep diverged from unbounded oracle (elig_pct={elig_pct})"
+                    );
+                    assert_eq!(actual_emitted, oracle_emitted);
+                }
+            }
+        }
+
+        // Verify the Left sweep actually stops early instead of scanning thousands of ineligible
+        // entries far beyond `max_span_bytes`.
+        let config = CoalesceConfig::new(64, 128);
+        let seed = Member {
+            offset: 100_000,
+            len: 32,
+            alignment: Alignment::new(1),
+        };
+        let mut probed = 0usize;
+        let _ = config.group(
+            seed,
+            std::iter::empty,
+            || (0..10_000_u64).map(|i| (seed.offset - (i + 1) * 8, 4)),
+            |_, _| {
+                probed += 1;
+                None
+            },
+            |_, _| true,
+        );
+        assert!(
+            probed <= 16,
+            "Left sweep must break once `tentative.end - offset > max_span_bytes`, probed={probed}"
+        );
     }
 }

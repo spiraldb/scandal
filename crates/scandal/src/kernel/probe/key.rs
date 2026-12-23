@@ -165,6 +165,15 @@ impl ProbeKey for String {
                 .map_err(|e| vortex_err!("invalid UTF-8 in key column: {e}"))
         })
     }
+
+    #[cfg(feature = "probe")]
+    fn merge_indices<'a>(
+        columns: impl ExactSizeIterator<Item = &'a ArrayRef>,
+        order: SortOrder,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Vec<u64>> {
+        crate::kernel::ordered_rows::merge_bytes(columns, false, order, ctx)
+    }
 }
 
 impl ProbeKey for Vec<u8> {
@@ -198,6 +207,28 @@ impl ProbeKey for Vec<u8> {
     fn from_column(column: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<Option<Self>>> {
         bytes_column(column, ctx, |bytes| Ok(bytes.to_vec()))
     }
+
+    #[cfg(feature = "probe")]
+    fn merge_indices<'a>(
+        columns: impl ExactSizeIterator<Item = &'a ArrayRef>,
+        order: SortOrder,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Vec<u64>> {
+        crate::kernel::ordered_rows::merge_bytes(columns, true, order, ctx)
+    }
+}
+
+/// Zero-allocation borrow of row `idx`'s bytes from a `VarBinViewArray`.
+#[inline]
+pub(crate) fn vbv_bytes(vbv: &VarBinViewArray, idx: usize) -> &[u8] {
+    let v = &vbv.views()[idx];
+    if v.is_inlined() {
+        v.as_inlined().value()
+    } else {
+        let view = v.as_view();
+        let off = view.offset as usize;
+        &vbv.buffer(view.buffer_index as usize).as_slice()[off..off + view.size as usize]
+    }
 }
 
 /// `column`'s UTF-8 or binary values, each converted by `convert`.
@@ -211,7 +242,7 @@ fn bytes_column<K>(
     (0..column.len())
         .map(|idx| {
             mask.value(idx)
-                .then(|| convert(views.bytes_at(idx).as_slice()))
+                .then(|| convert(vbv_bytes(&views, idx)))
                 .transpose()
         })
         .collect()

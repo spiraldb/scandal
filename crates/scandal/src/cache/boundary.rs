@@ -85,20 +85,25 @@ impl<P: Clone> BoundaryPageCache<P> {
         if bytes > MAX_PAGE_BYTES {
             return;
         }
-        let mut pages = self.pages.write();
-        if pages.entries.contains_key(&key) {
-            return;
-        }
-        while (pages.entries.len() >= MAX_ENTRIES || pages.bytes + bytes > MAX_BYTES)
-            && let Some(oldest) = pages.order.pop_front()
+        let mut evicted = Vec::new();
         {
-            if let Some((_, cost)) = pages.entries.remove(&oldest) {
-                pages.bytes -= cost;
+            let mut pages = self.pages.write();
+            if pages.entries.contains_key(&key) {
+                return;
             }
+            while (pages.entries.len() >= MAX_ENTRIES || pages.bytes + bytes > MAX_BYTES)
+                && let Some(oldest) = pages.order.pop_front()
+            {
+                if let Some((old_page, cost)) = pages.entries.remove(&oldest) {
+                    pages.bytes -= cost;
+                    evicted.push(old_page);
+                }
+            }
+            pages.entries.insert(key, (page.clone(), bytes));
+            pages.order.push_back(key);
+            pages.bytes += bytes;
         }
-        pages.entries.insert(key, (page.clone(), bytes));
-        pages.order.push_back(key);
-        pages.bytes += bytes;
+        drop(evicted);
     }
 }
 

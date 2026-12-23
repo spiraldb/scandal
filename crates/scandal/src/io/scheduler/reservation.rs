@@ -117,6 +117,7 @@ pub(super) struct TransferCharge {
 pub(super) struct PhysicalReadReservation {
     slots: Arc<ReadSlots>,
     charge: TransferCharge,
+    non_inline: bool,
 }
 
 /// Once removed from the in-flight table the reservation is owned by
@@ -127,6 +128,7 @@ pub(super) struct ReadReleaseGuard<'a> {
     live: Option<&'a Arc<ObjectShard>>,
     slots: Arc<ReadSlots>,
     charge: TransferCharge,
+    non_inline: bool,
 }
 
 impl PhysicalReadReservation {
@@ -141,6 +143,7 @@ impl PhysicalReadReservation {
             live,
             slots: self.slots,
             charge: self.charge,
+            non_inline: self.non_inline,
         }
     }
 }
@@ -195,6 +198,9 @@ impl Drop for ReadReleaseGuard<'_> {
             .in_flight_reads
             .0
             .fetch_sub(1, Ordering::AcqRel);
+        if self.non_inline {
+            self.scheduler.sub_non_inline_in_flight();
+        }
         let owner = self.slots.release(self.scheduler);
         self.scheduler.wake_after_release(owner, self.live);
         drop(self.charge.permit.take());
@@ -264,6 +270,7 @@ impl IoScheduler {
         shard: &ObjectShard,
         charge: TransferCharge,
         can_borrow_bytes: bool,
+        inline: bool,
     ) -> Result<PhysicalReadReservation, TransferCharge> {
         let bytes = charge.bytes;
         let reads = &self.in_flight_reads.0;
@@ -286,9 +293,13 @@ impl IoScheduler {
         }
 
         if shard.slots.acquire(shard) {
+            if !inline {
+                self.add_non_inline_in_flight();
+            }
             return Ok(PhysicalReadReservation {
                 slots: Arc::clone(&shard.slots),
                 charge,
+                non_inline: !inline,
             });
         }
         in_flight.fetch_sub(bytes, Ordering::AcqRel);

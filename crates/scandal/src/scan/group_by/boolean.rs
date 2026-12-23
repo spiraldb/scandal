@@ -7,12 +7,13 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
-use super::{AggRequest, Slots};
+use super::{AggRequest, GroupByExecOpts, Slots};
 
 pub(super) fn eval_group_by(
     batch: &ArrayRef,
     key: &ArrayRef,
     aggs: &[AggRequest],
+    opts: GroupByExecOpts<'_>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let values = key.clone().execute::<BoolArray>(ctx)?;
@@ -55,6 +56,7 @@ pub(super) fn eval_group_by(
         rows: &rows,
         counts: &counts,
         active: &active,
+        reorderable_floats: opts.reorderable_floats,
     }
     .aggregate(batch, vec![keys.into_array()], aggs, ctx)
 }

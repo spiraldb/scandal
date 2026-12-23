@@ -150,8 +150,8 @@ pub(super) struct RandomPayloadProjection {
 #[derive(Debug)]
 pub(super) struct KeyChunkTask {
     projection_id: ProjectionId,
-    keys: Arc<[CompositeKey]>,
-    candidates: Vec<u32>,
+    wave: Arc<key_match::WaveIndex>,
+    candidates: key_match::ChunkCandidates,
 }
 
 #[derive(Debug, Default)]
@@ -535,7 +535,8 @@ impl RandomProbe {
                     self.phase = RandomProbePhase::Computing;
                     return Ok(RandomProbeProgress::Compute(self.compute.issue(
                         move |_| {
-                            let columns = if let RandomProbeWave::Keys(keys) = &wave {
+                            let (columns, primary_sort) = if let RandomProbeWave::Keys(keys) = &wave
+                            {
                                 let Some(bound) = binding else {
                                     return Ok(RandomOutput::InvalidWave(
                                         files,
@@ -545,13 +546,13 @@ impl RandomProbe {
                                 if let Err(error) = bound.validate(keys) {
                                     return Ok(RandomOutput::InvalidWave(files, error));
                                 }
-                                bound.schema.key_cols.clone()
+                                (bound.schema.key_cols.clone(), bound.schema.primary_sort)
                             } else {
-                                Vec::new()
+                                (Vec::new(), None)
                             };
                             let cursor =
                                 FileEntry::resolve_wave_chunks(&mut files, total_rows, wave)
-                                    .map(|wave| Prerequisites::new(wave, columns));
+                                    .map(|wave| Prerequisites::new(wave, columns, primary_sort));
                             Ok(RandomOutput::Resolved(files, cursor))
                         },
                     )));

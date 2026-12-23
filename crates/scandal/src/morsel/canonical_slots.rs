@@ -15,9 +15,12 @@ use std::sync::{Arc, OnceLock};
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use vortex_array::ArrayRef;
+use vortex_array::arrays::extension::{Extension, ExtensionArrayExt};
+use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_mask::Mask;
 
+use crate::kernel::cardinality::AtomicGroupByCardinalityPolicy;
 use crate::morsel::shared::{Shared, SharedArrayExt, SharedArraySlotsExt};
 use crate::plan::{Plan, ShareId};
 
@@ -40,7 +43,57 @@ pub(crate) const DEFAULT_CANONICAL_SLOTS_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 type RawValuesKey = (ShareId, usize);
 type CanonicalSlotKey = (ShareId, usize);
-type DictEvalSlotKey = (usize, BoundExpression);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DictEvalSlotKey {
+    values_addr: usize,
+    ext_dtype: Option<DType>,
+    expr: BoundExpression,
+    dyn_gen: Option<u64>,
+}
+
+/// Cached per-`(c_idx, dyn_gen)` snapshot and pushdown rewrites for dynamic conjuncts.
+#[derive(Clone, Debug)]
+pub(crate) struct DynamicConjunctSnapshot {
+    /// `true` iff `eval` simplified to a constant false/null literal (`!= Some(true)`).
+    pub(crate) is_const_false: bool,
+    /// `true` iff `eval` simplified to a constant `true` literal.
+    pub(crate) is_const_true: bool,
+    /// Rewritten single-column expression for `eval`, if any.
+    pub(crate) single_col_expr: Option<BoundExpression>,
+    /// Dict pushdown eligibility of `eval` with `nullable_codes = true`.
+    pub(crate) dict_pushdown_nullable: bool,
+    /// Dict pushdown eligibility of `eval` with `nullable_codes = false`.
+    pub(crate) dict_pushdown_non_nullable: bool,
+    /// Whether `eval` (or its single-col rewrite) has ordered comparisons on `Utf8`/`Binary`.
+    pub(crate) needs_canonical_utf8: bool,
+}
+
+const MAX_DYNAMIC_CONJUNCT_CACHE_ENTRIES: usize = 256;
+const MAX_DICT_GROUP_META_ENTRIES: usize = 256;
+
+#[derive(Debug)]
+struct DictGroupMetaEntry {
+    /// Pinned dictionary values array so `source.addr()` cannot experience ABA reuse while cached.
+    source: ArrayRef,
+    hashes: Option<Arc<[u64]>>,
+    all_valid_and_distinct: Option<bool>,
+}
+
+impl DictGroupMetaEntry {
+    #[inline]
+    fn matches(&self, values: &ArrayRef) -> bool {
+        self.source.addr() == values.addr()
+            && self.source.len() == values.len()
+            && self.source.dtype() == values.dtype()
+    }
+}
+
+#[derive(Debug, Default)]
+struct DictGroupMetaCache {
+    map: FxHashMap<usize, DictGroupMetaEntry>,
+    fifo: VecDeque<usize>,
+}
 
 /// Result of a 0-`codes`-I/O short-circuit check on `Plan::Dict` `values`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -201,6 +254,8 @@ struct CanonicalShard {
     state: RwLock<CanonicalShardState>,
 }
 
+type DynamicConjunctCache = RwLock<FxHashMap<(usize, u64), Arc<DynamicConjunctSnapshot>>>;
+
 /// Scan-scoped singleflight cache of canonicalized and pushdown-evaluated `Plan::Dict` `values` arrays.
 #[derive(Debug)]
 pub struct CanonicalSlots {
@@ -208,6 +263,9 @@ pub struct CanonicalSlots {
     retained_bytes: AtomicUsize,
     budget_bytes: usize,
     closed: AtomicBool,
+    dynamic_conjuncts: OnceLock<DynamicConjunctCache>,
+    dict_group_meta: OnceLock<RwLock<DictGroupMetaCache>>,
+    group_by_policy: AtomicGroupByCardinalityPolicy,
 }
 
 impl Default for CanonicalSlots {
@@ -217,6 +275,9 @@ impl Default for CanonicalSlots {
             retained_bytes: AtomicUsize::new(0),
             budget_bytes: DEFAULT_CANONICAL_SLOTS_BUDGET_BYTES,
             closed: AtomicBool::new(false),
+            dynamic_conjuncts: OnceLock::new(),
+            dict_group_meta: OnceLock::new(),
+            group_by_policy: AtomicGroupByCardinalityPolicy::new(),
         }
     }
 }
@@ -246,6 +307,9 @@ impl CanonicalSlots {
             retained_bytes: AtomicUsize::new(0),
             budget_bytes,
             closed: AtomicBool::new(false),
+            dynamic_conjuncts: OnceLock::new(),
+            dict_group_meta: OnceLock::new(),
+            group_by_policy: AtomicGroupByCardinalityPolicy::new(),
         }
     }
 
@@ -680,6 +744,9 @@ impl CanonicalSlots {
     /// Evaluates or returns a cached pushdown subexpression `expr(values)` over uncanonical
     /// dictionary `values` (`O(|dict|)`) with singleflight deduplication and ABA-safe `source`
     /// pinning bounded to `MAX_CANONICAL_SLOTS` entries.
+    ///
+    /// For `ExtensionArray` inputs, keys on the underlying storage `values.addr()` plus extension
+    /// `DType` so repeated morsels wrapping the same shared storage array hit the cache.
     pub fn eval_or_insert_with<F, E>(
         &self,
         values: &ArrayRef,
@@ -689,17 +756,50 @@ impl CanonicalSlots {
     where
         F: FnOnce(&ArrayRef) -> Result<ArrayRef, E>,
     {
-        let key = (values.addr(), expr.clone());
-        let shard_idx = Self::eval_shard_idx(values);
+        if let Some(ext) = values.as_opt::<Extension>() {
+            let storage = ext.storage_array();
+            return self.eval_ext_with_gen_or_insert_with(
+                storage,
+                Some(values.dtype()),
+                expr,
+                None,
+                |_| evaluate(values),
+            );
+        }
+        self.eval_ext_with_gen_or_insert_with(values, None, expr, None, evaluate)
+    }
+
+    /// Evaluates or returns a cached pushdown subexpression keyed by
+    /// `(storage_values.addr(), ext_dtype, expr, dyn_gen)` so callers handling `Extension`-typed
+    /// dictionaries can construct the `ExtensionArray` wrapper strictly inside the miss closure,
+    /// and dynamic conjuncts cache per generation without thrashing or colliding with static ones.
+    pub fn eval_ext_with_gen_or_insert_with<F, E>(
+        &self,
+        storage_values: &ArrayRef,
+        ext_dtype: Option<&DType>,
+        expr: &BoundExpression,
+        dyn_gen: Option<u64>,
+        evaluate: F,
+    ) -> Result<ArrayRef, E>
+    where
+        F: FnOnce(&ArrayRef) -> Result<ArrayRef, E>,
+    {
+        let key = DictEvalSlotKey {
+            values_addr: storage_values.addr(),
+            ext_dtype: ext_dtype.cloned(),
+            expr: expr.clone(),
+            dyn_gen,
+        };
+        let shard_idx = Self::eval_shard_idx(storage_values);
         let Some(shard) = self.shards().get(shard_idx) else {
-            return evaluate(values);
+            return evaluate(storage_values);
         };
         let fast = shard
             .state
             .read()
             .eval_map
             .get(&key)
-            .filter(|c| c.matches(values))
+            .filter(|c| c.matches(storage_values))
             .cloned();
         let cell = match fast {
             Some(existing) => existing,
@@ -709,9 +809,13 @@ impl CanonicalSlots {
                     let mut guard = shard.state.write();
                     if self.is_closed() {
                         drop(guard);
-                        return evaluate(values);
+                        return evaluate(storage_values);
                     }
-                    if let Some(existing) = guard.eval_map.get(&key).filter(|c| c.matches(values)) {
+                    if let Some(existing) = guard
+                        .eval_map
+                        .get(&key)
+                        .filter(|c| c.matches(storage_values))
+                    {
                         Arc::clone(existing)
                     } else {
                         while guard.eval_map.len() >= MAX_CANONICAL_SLOTS_PER_SHARD {
@@ -724,7 +828,7 @@ impl CanonicalSlots {
                             }
                         }
                         let fresh = Arc::new(SlotCell {
-                            source: values.clone(),
+                            source: storage_values.clone(),
                             value: OnceLock::new(),
                             nbytes: AtomicUsize::new(0),
                             init: Mutex::new(()),
@@ -760,10 +864,10 @@ impl CanonicalSlots {
             key: key.clone(),
             cell: Arc::clone(&cell),
         });
-        let evaluated = evaluate(values)?;
+        let evaluated = evaluate(storage_values)?;
         let _ = cell.value.set(evaluated.clone());
         let entry_bytes =
-            retained_array_bytes(values).saturating_add(retained_array_bytes(&evaluated));
+            retained_array_bytes(storage_values).saturating_add(retained_array_bytes(&evaluated));
         cleanup.disarm();
         if entry_bytes > self.budget_bytes {
             let removed = {
@@ -829,15 +933,192 @@ impl CanonicalSlots {
     // cells can finish without repopulating the cache or holding a shard.
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        // Serialize retirement with first use. If close wins, publish an empty
-        // table. Otherwise clear synchronizes with each writer under its lock.
+        // Serialize retirement with first use. If close wins, publish empty
+        // tables. Otherwise clear synchronizes with each writer under its lock.
         self.shards.get_or_init(Box::default);
+        self.dynamic_conjuncts.get_or_init(Default::default);
+        self.dict_group_meta.get_or_init(Default::default);
         self.clear();
+    }
+
+    /// Returns the scan-shared sticky adaptive cardinality policy for grouped aggregation.
+    #[inline]
+    #[must_use]
+    pub(crate) fn group_by_policy(&self) -> &AtomicGroupByCardinalityPolicy {
+        &self.group_by_policy
+    }
+
+    /// Looks up a cached dynamic conjunct snapshot for `(c_idx, dyn_gen)`.
+    #[must_use]
+    pub(crate) fn get_dynamic_conjunct(
+        &self,
+        c_idx: usize,
+        dyn_gen: u64,
+    ) -> Option<Arc<DynamicConjunctSnapshot>> {
+        self.dynamic_conjuncts
+            .get()?
+            .read()
+            .get(&(c_idx, dyn_gen))
+            .cloned()
+    }
+
+    /// Inserts a dynamic conjunct snapshot for `(c_idx, dyn_gen)` into the bounded cache.
+    pub(crate) fn insert_dynamic_conjunct(
+        &self,
+        c_idx: usize,
+        dyn_gen: u64,
+        snap: Arc<DynamicConjunctSnapshot>,
+    ) {
+        if self.is_closed() {
+            return;
+        }
+        let cache = self.dynamic_conjuncts.get_or_init(Default::default);
+        let mut guard = cache.write();
+        if self.is_closed() {
+            return;
+        }
+        if guard.len() >= MAX_DYNAMIC_CONJUNCT_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert((c_idx, dyn_gen), snap);
+    }
+
+    /// Looks up previously cached full-dictionary value hashes for `values` (`O(1)`).
+    #[must_use]
+    pub(crate) fn get_dict_hashes(&self, values: &ArrayRef) -> Option<Arc<[u64]>> {
+        let cache = self.dict_group_meta.get()?;
+        let guard = cache.read();
+        let entry = guard.map.get(&values.addr())?;
+        entry
+            .matches(values)
+            .then(|| entry.hashes.clone())
+            .flatten()
+    }
+
+    /// Returns or computes full-dictionary value hashes keyed by `values.addr()` with ABA-safe pinning.
+    pub(crate) fn get_or_insert_dict_hashes<E>(
+        &self,
+        values: &ArrayRef,
+        compute: impl FnOnce() -> Result<Arc<[u64]>, E>,
+    ) -> Result<Arc<[u64]>, E> {
+        if let Some(hit) = self.get_dict_hashes(values) {
+            return Ok(hit);
+        }
+        let computed = compute()?;
+        if self.is_closed() {
+            return Ok(computed);
+        }
+        let cache = self.dict_group_meta.get_or_init(Default::default);
+        let evicted = {
+            let mut guard = cache.write();
+            if self.is_closed() {
+                return Ok(computed);
+            }
+            let addr = values.addr();
+            if let Some(existing) = guard.map.get_mut(&addr)
+                && existing.matches(values)
+            {
+                let stored = existing.hashes.get_or_insert_with(|| Arc::clone(&computed));
+                return Ok(Arc::clone(stored));
+            }
+            let mut evicted = Vec::new();
+            while guard.map.len() >= MAX_DICT_GROUP_META_ENTRIES {
+                let Some(old) = guard.fifo.pop_front() else {
+                    break;
+                };
+                if let Some(removed) = guard.map.remove(&old) {
+                    evicted.push(removed);
+                }
+            }
+            if let Some(replaced) = guard.map.insert(
+                addr,
+                DictGroupMetaEntry {
+                    source: values.clone(),
+                    hashes: Some(Arc::clone(&computed)),
+                    all_valid_and_distinct: None,
+                },
+            ) {
+                evicted.push(replaced);
+            } else {
+                guard.fifo.push_back(addr);
+            }
+            evicted
+        };
+        drop(evicted);
+        Ok(computed)
+    }
+
+    /// Returns or computes whether `values` is all-valid and globally distinct across entries,
+    /// keyed by `values.addr()` with ABA-safe pinning.
+    pub(crate) fn get_or_insert_dict_distinct<E>(
+        &self,
+        values: &ArrayRef,
+        compute: impl FnOnce() -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        if let Some(cache) = self.dict_group_meta.get() {
+            let guard = cache.read();
+            if let Some(entry) = guard.map.get(&values.addr())
+                && entry.matches(values)
+                && let Some(flag) = entry.all_valid_and_distinct
+            {
+                return Ok(flag);
+            }
+        }
+        let distinct = compute()?;
+        if self.is_closed() {
+            return Ok(distinct);
+        }
+        let cache = self.dict_group_meta.get_or_init(Default::default);
+        let evicted = {
+            let mut guard = cache.write();
+            if self.is_closed() {
+                return Ok(distinct);
+            }
+            let addr = values.addr();
+            if let Some(existing) = guard.map.get_mut(&addr)
+                && existing.matches(values)
+            {
+                existing.all_valid_and_distinct = Some(distinct);
+                return Ok(distinct);
+            }
+            let mut evicted = Vec::new();
+            while guard.map.len() >= MAX_DICT_GROUP_META_ENTRIES {
+                let Some(old) = guard.fifo.pop_front() else {
+                    break;
+                };
+                if let Some(removed) = guard.map.remove(&old) {
+                    evicted.push(removed);
+                }
+            }
+            if let Some(replaced) = guard.map.insert(
+                addr,
+                DictGroupMetaEntry {
+                    source: values.clone(),
+                    hashes: None,
+                    all_valid_and_distinct: Some(distinct),
+                },
+            ) {
+                evicted.push(replaced);
+            } else {
+                guard.fifo.push_back(addr);
+            }
+            evicted
+        };
+        drop(evicted);
+        Ok(distinct)
     }
 
     /// Non-blockingly clears all cached entries (e.g., on scan completion or `Scan::cancel`),
     /// dropping all pinned `ArrayRef`s and `Arc<Plan>`s outside the internal `RwLock`.
     pub fn clear(&self) {
+        if let Some(dyn_cache) = self.dynamic_conjuncts.get() {
+            let old = mem::take(&mut *dyn_cache.write());
+            drop(old);
+        }
+        if let Some(meta_cache) = self.dict_group_meta.get() {
+            let old = mem::take(&mut *meta_cache.write());
+            drop(old);
+        }
         for shard in self.initialized() {
             let old = {
                 let mut guard = shard.state.write();
@@ -1159,6 +1440,83 @@ mod tests {
         );
         assert_eq!(slots.raw_len(), 0);
         assert_eq!(slots.retained_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn eval_ext_and_dynamic_gen_hit_cache_without_rebuilding_wrapper() -> VortexResult<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use vortex_array::arrays::{ExtensionArray, PrimitiveArray};
+        use vortex_array::dtype::Nullability;
+        use vortex_temporal::datetime::{Date, TimeUnit};
+
+        let slots = CanonicalSlots::new();
+        let storage = PrimitiveArray::from_iter([1i32, 2, 3, 4]).into_array();
+        let ext_dtype = Date::new(TimeUnit::Days, Nullability::NonNullable).erased();
+        let ext_dt = DType::Extension(ext_dtype.clone());
+        let expr = eq(root(), lit(2i32)).bind(storage.dtype())?;
+
+        // Two distinct ExtensionArray wrappers over the exact same `storage` must hit the cache.
+        let misses = AtomicUsize::new(0);
+        let ext1 = ExtensionArray::try_new(ext_dtype.clone(), storage.clone())?.into_array();
+        let ext2 = ExtensionArray::try_new(ext_dtype.clone(), storage.clone())?.into_array();
+        assert_ne!(ext1.addr(), ext2.addr());
+
+        let r1 = slots.eval_or_insert_with(&ext1, &expr, |_| {
+            misses.fetch_add(1, Ordering::Relaxed);
+            VortexResult::Ok(storage.clone())
+        })?;
+        let r2 = slots.eval_or_insert_with(&ext2, &expr, |_| {
+            misses.fetch_add(1, Ordering::Relaxed);
+            VortexResult::Ok(storage.clone())
+        })?;
+        assert_eq!(r1.addr(), r2.addr());
+        assert_eq!(misses.load(Ordering::Relaxed), 1);
+
+        // Storage-keyed `eval_ext_with_gen_or_insert_with` hits the same static entry and
+        // separates distinct dynamic generations cleanly.
+        let r3 =
+            slots.eval_ext_with_gen_or_insert_with(&storage, Some(&ext_dt), &expr, None, |_| {
+                misses.fetch_add(1, Ordering::Relaxed);
+                VortexResult::Ok(storage.clone())
+            })?;
+        assert_eq!(r1.addr(), r3.addr());
+        assert_eq!(misses.load(Ordering::Relaxed), 1);
+
+        let d0_a = slots.eval_ext_with_gen_or_insert_with(
+            &storage,
+            Some(&ext_dt),
+            &expr,
+            Some(0),
+            |_| {
+                misses.fetch_add(1, Ordering::Relaxed);
+                VortexResult::Ok(storage.clone())
+            },
+        )?;
+        let d0_b = slots.eval_ext_with_gen_or_insert_with(
+            &storage,
+            Some(&ext_dt),
+            &expr,
+            Some(0),
+            |_| {
+                misses.fetch_add(1, Ordering::Relaxed);
+                VortexResult::Ok(storage.clone())
+            },
+        )?;
+        assert_eq!(d0_a.addr(), d0_b.addr());
+        assert_eq!(misses.load(Ordering::Relaxed), 2);
+
+        let _d1 = slots.eval_ext_with_gen_or_insert_with(
+            &storage,
+            Some(&ext_dt),
+            &expr,
+            Some(1),
+            |_| {
+                misses.fetch_add(1, Ordering::Relaxed);
+                VortexResult::Ok(storage.clone())
+            },
+        )?;
+        assert_eq!(misses.load(Ordering::Relaxed), 3);
         Ok(())
     }
 }

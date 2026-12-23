@@ -72,6 +72,40 @@ impl FieldJob {
 }
 
 impl EvidenceBinding {
+    /// Synchronous fast path using `ProofBatch::eval_resident_sync` on the worker's
+    /// `ExecutionCtx`. Returns `Ok(true)` if every proof on this binding was resolved
+    /// synchronously, or `Ok(false)` if any proof requires async fallback.
+    pub(super) fn consume_resident_sync(
+        &mut self,
+        idx: usize,
+        batch: &mut ProofBatch<'_>,
+        progress: &mut PruningEvidence,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        let mut all_sync = true;
+        if let Some(proof) = &self.falsify {
+            match batch.eval_resident_sync(proof, ctx)? {
+                Some(mask) => {
+                    progress.falsify(&mask, self.strength);
+                    self.falsify = None;
+                }
+                None => all_sync = false,
+            }
+        }
+        if !progress.exhausted()
+            && let Some(proof) = &self.satisfy
+        {
+            match batch.eval_resident_sync(proof, ctx)? {
+                Some(mask) => {
+                    progress.satisfy(idx, mask, self.strength);
+                    self.satisfy = None;
+                }
+                None => all_sync = false,
+            }
+        }
+        Ok(all_sync)
+    }
+
     pub(super) async fn consume_resident(
         &mut self,
         idx: usize,

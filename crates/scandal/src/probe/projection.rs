@@ -248,10 +248,10 @@ impl ProjectionBatch {
             if list.is_none() && !deferred.stage.dirty.is_empty() {
                 // An async leaf or a sibling with declared reads can still have outstanding I/O.
                 // Leave the futures, registrations and pending reads here.
-                return Ok(ProjectionPoll::Lists(ListResolution {
+                return Ok(ProjectionPoll::Lists(Box::new(ListResolution {
                     selections: mem::take(&mut self.selections),
                     stage: mem::take(&mut deferred.stage),
-                }));
+                })));
             }
             if list.is_some() || ordinary.is_some() || !deferred.is_idle() {
                 deferred.bridge(ordinary.as_ref(), list.as_ref());
@@ -296,7 +296,7 @@ pub(super) enum ProjectionPoll {
     Format(crate::plan::FormatJob),
     Ready,
     Blocked(Waiter),
-    Lists(ListResolution),
+    Lists(Box<ListResolution>),
 }
 
 pub(super) struct ListResolution {

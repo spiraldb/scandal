@@ -28,6 +28,7 @@ use vortex_row::{RowEncoder, RowEncodingOptions, RowSortField};
 
 use crate::kernel::{KeyEncode, NullsOrder, ProbeKey, SortDirection, SortOrder, ZoneKeySpan};
 #[cfg(feature = "probe")]
+#[cfg(test)]
 use crate::kernel::{RowSet, ZoneGallop};
 use crate::plan::{ColumnSelection, FieldOrdinal};
 
@@ -238,7 +239,8 @@ impl CompositeKeySpec {
 
     /// Match sorted distinct encoded keys against the complete sorted row
     /// domain, including ineligible rows in the ordering.
-    #[cfg(feature = "probe")]
+    #[cfg(all(test, feature = "probe"))]
+    #[allow(dead_code)]
     pub(crate) fn probe_sorted(
         &self,
         cols: &[ArrayRef],

@@ -22,7 +22,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use arc_swap::ArcSwapOption;
 use parking_lot::Mutex;
@@ -292,7 +292,25 @@ struct FrontierState {
     cancelled: bool,
 }
 
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct PaddedAtomicUsize(AtomicUsize);
+
 impl FrontierState {
+    fn unclaimed_work(&self) -> usize {
+        let queued = self.queued_subtrees.len() as u128
+            + self.open_retries.len() as u128
+            + self.prefix.unclaimed
+            + self.discovery.unclaimed()
+            + self.returned.len() as u128
+            + self.output.len() as u128
+            + u128::from(self.reduction_owner.needs_driver());
+        let queued = usize::try_from(queued).unwrap_or(usize::MAX);
+        self.runs.iter().fold(queued, |count, run| {
+            count.saturating_add(run.cursor.remaining())
+        })
+    }
+
     fn is_exhausted(&self) -> bool {
         (self.closed || self.active_discoveries == 0)
             && !self.reduction_owner.needs_driver()
@@ -327,6 +345,8 @@ pub struct Frontier {
     expansion_permits: Arc<expansion_permits::ExpansionPermitPool>,
     has_returned: AtomicBool,
     has_output: AtomicBool,
+    has_runs: AtomicBool,
+    unclaimed_hint: PaddedAtomicUsize,
 }
 
 impl Frontier {
@@ -476,6 +496,7 @@ impl Frontier {
         } else {
             state.queued_subtrees.push_back(entry);
         }
+        self.sync_unclaimed_hint(&state);
         drop(state);
         let _ = self.waiters.notify_one();
     }
@@ -507,6 +528,7 @@ impl Frontier {
         }
         if self.uses_prefix() {
             state.prefix.offer_run(run);
+            self.sync_unclaimed_hint(&state);
             drop(state);
             self.notify_waiters();
             return;
@@ -517,6 +539,8 @@ impl Frontier {
             state.runs.pop();
         }
         state.runs.push(run);
+        self.has_runs.store(true, Ordering::Release);
+        self.sync_unclaimed_hint(&state);
         drop(state);
         let _ = self.waiters.notify_all();
     }
@@ -556,6 +580,7 @@ impl Frontier {
         if let Some(expansion_permit) = pending_expansion_permit {
             subtree.pending_expansion_permit = Some(expansion_permit);
         }
+        self.sync_unclaimed_hint(&state);
         Some((subtree, self.discovery_guard(&mut state)))
     }
 
@@ -592,8 +617,40 @@ impl Frontier {
     pub fn steal_run(&self) -> Option<(Arc<PartitionRun>, bool)> {
         let mut state = self.state.lock();
         state.runs.retain(|r| r.cursor.remaining() > 0);
-        Self::try_steal_tier(&mut state.runs, true)
-            .or_else(|| Self::try_steal_tier(&mut state.runs, false))
+        let result = Self::try_steal_tier(&mut state.runs, true)
+            .or_else(|| Self::try_steal_tier(&mut state.runs, false));
+        self.has_runs
+            .store(!state.runs.is_empty(), Ordering::Release);
+        self.sync_unclaimed_hint(&state);
+        result
+    }
+
+    /// Returns `true` when `state.runs` contains an unowned run or a bisectable run
+    /// (`remaining >= 2`) that an idle worker should claim/bisect before stealing
+    /// individual morsels from peer deques.
+    pub(crate) fn has_bisectable_run(&self) -> bool {
+        if !self.has_runs.load(Ordering::Acquire) {
+            return false;
+        }
+        let state = self.state.lock();
+        let mut any_remaining = false;
+        for r in &state.runs {
+            let rem = r.cursor.remaining();
+            if rem > 0 {
+                any_remaining = true;
+                if !r.owned.load(Ordering::Relaxed)
+                    || (rem >= 2
+                        && !r.ranked()
+                        && r.cursor.granularity() != SeekGranularity::RowGroup)
+                {
+                    return true;
+                }
+            }
+        }
+        if !any_remaining {
+            self.has_runs.store(false, Ordering::Release);
+        }
+        false
     }
 
     fn try_steal_tier(
@@ -647,6 +704,7 @@ impl Frontier {
         if !state.cancelled {
             state.output.append(batches);
             self.has_output.store(true, Ordering::Release);
+            self.sync_unclaimed_hint(&state);
             drop(state);
             self.notify_waiters();
         }
@@ -662,6 +720,7 @@ impl Frontier {
         if !state.cancelled {
             state.output.push_back(batch);
             self.has_output.store(true, Ordering::Release);
+            self.sync_unclaimed_hint(&state);
             drop(state);
             self.notify_waiters();
         }
@@ -690,6 +749,7 @@ impl Frontier {
         };
         self.has_output
             .store(!state.output.is_empty(), Ordering::Release);
+        self.sync_unclaimed_hint(&state);
         let drained = next.is_some() && state.is_exhausted();
         drop(state);
         if drained {
@@ -714,6 +774,7 @@ impl Frontier {
         if !state.closed {
             state.returned.push(pending);
             self.has_returned.store(true, Ordering::Release);
+            self.sync_unclaimed_hint(&state);
         }
     }
 
@@ -725,6 +786,7 @@ impl Frontier {
         let pending = state.returned.pop();
         self.has_returned
             .store(!state.returned.is_empty(), Ordering::Release);
+        self.sync_unclaimed_hint(&state);
         let drained = pending.is_some() && state.is_exhausted();
         drop(state);
         if drained {
@@ -744,6 +806,8 @@ impl Frontier {
             state.closed = true;
             self.has_discovery.store(false, Ordering::Release);
             self.has_returned.store(false, Ordering::Release);
+            self.has_runs.store(false, Ordering::Release);
+            self.unclaimed_hint.0.store(0, Ordering::Release);
             (
                 std::mem::take(&mut state.reduction_owner),
                 (
@@ -761,22 +825,28 @@ impl Frontier {
         self.notify_waiters();
     }
 
+    #[inline]
+    fn sync_unclaimed_hint(&self, state: &FrontierState) {
+        self.unclaimed_hint
+            .0
+            .store(state.unclaimed_work(), Ordering::Relaxed);
+    }
+
+    /// Coarse lock-free advisory estimate of unclaimed work on the frontier.
+    #[inline]
+    #[must_use]
+    pub(crate) fn unclaimed_work_hint(&self) -> usize {
+        self.unclaimed_hint.0.load(Ordering::Relaxed)
+    }
+
     /// Queued work estimate, saturating at `usize::MAX` across multiple virtual
     /// directories. The queues themselves retain their full claim counts.
     #[must_use]
     pub fn unclaimed_work(&self) -> usize {
         let state = self.state.lock();
-        let queued = state.queued_subtrees.len() as u128
-            + state.open_retries.len() as u128
-            + state.prefix.unclaimed
-            + state.discovery.unclaimed()
-            + state.returned.len() as u128
-            + state.output.len() as u128
-            + u128::from(state.reduction_owner.needs_driver());
-        let queued = usize::try_from(queued).unwrap_or(usize::MAX);
-        state.runs.iter().fold(queued, |count, run| {
-            count.saturating_add(run.cursor.remaining())
-        })
+        let total = state.unclaimed_work();
+        self.unclaimed_hint.0.store(total, Ordering::Relaxed);
+        total
     }
 
     /// Returns `true` if there is unclaimed work or an active discovery operation that may still publish work.

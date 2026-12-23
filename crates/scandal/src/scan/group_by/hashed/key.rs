@@ -4,8 +4,9 @@
 //! Per-column hashing and row equality for hash-based grouped aggregation.
 
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
-use rustc_hash::FxHasher;
+use rustc_hash::{FxHashMap, FxHasher};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::{BoolArray, DecimalArray, VarBinViewArray};
@@ -14,6 +15,7 @@ use vortex_buffer::BitBuffer;
 use vortex_mask::Mask;
 
 use super::super::*;
+use crate::morsel::CanonicalSlots;
 
 pub(super) const NULL_HASH: u64 = 0x9e37_79b9_7f4a_7c15;
 
@@ -62,6 +64,13 @@ fn checked_slot(
     Ok(slot as u32)
 }
 
+pub(super) enum DictValueHashes {
+    /// Cached full-dictionary value hashes (`Arc<[u64]>`), indexed directly by dictionary code.
+    Full(Arc<[u64]>),
+    /// Lazy per-morsel row hashes computed strictly for referenced codes (`O(n)`).
+    PerRow(Vec<u64>),
+}
+
 pub(super) enum HashedKey {
     Bool {
         bits: BitBuffer,
@@ -83,12 +92,12 @@ pub(super) enum HashedKey {
         valid: Mask,
         all_valid: bool,
     },
-    /// Dictionary key with pre-hashed values and zero expansion.
+    /// Dictionary key with lazy/cached value hashes and zero expansion.
     Dict {
         codes: Vec<u32>,
         codes_valid: Mask,
         all_valid: bool,
-        value_hashes: Vec<u64>,
+        value_hashes: DictValueHashes,
         values: Box<HashedKey>,
     },
 }
@@ -96,6 +105,7 @@ pub(super) enum HashedKey {
 impl HashedKey {
     pub(super) fn try_from_array(
         arr: &ArrayRef,
+        slots: Option<&CanonicalSlots>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<Self>> {
         let n = arr.len();
@@ -104,10 +114,11 @@ impl HashedKey {
         let extension = temporal.then(|| arr.as_opt::<Extension>()).flatten();
         let storage = extension.as_ref().map_or(arr, |ext| ext.storage_array());
         if let Some(dict) = storage.as_opt::<Dict>() {
-            let Some(values) = Self::try_from_array(dict.values(), ctx)? else {
+            let raw_values = dict.values();
+            let Some(values) = Self::try_from_array(raw_values, slots, ctx)? else {
                 return Ok(None);
             };
-            let dict_len = dict.values().len();
+            let dict_len = raw_values.len();
             let codes_prim = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
             let codes_valid = codes_prim.validity()?.execute_mask(n, ctx)?;
             let all_valid = codes_valid.all_true();
@@ -121,7 +132,46 @@ impl HashedKey {
                     codes.push(checked_slot(code, dict_len)?);
                 }
             });
-            let value_hashes: Vec<u64> = (0..dict_len).map(|i| values.hash_row(i)).collect();
+            let value_hashes =
+                if let Some(cached) = slots.and_then(|s| s.get_dict_hashes(raw_values)) {
+                    DictValueHashes::Full(cached)
+                } else if dict_len <= n
+                    && let Some(cache) = slots
+                {
+                    let cached = cache.get_or_insert_dict_hashes(raw_values, || {
+                        let hashes: Vec<u64> = (0..dict_len).map(|i| values.hash_row(i)).collect();
+                        Ok::<_, vortex_error::VortexError>(Arc::from(hashes))
+                    })?;
+                    DictValueHashes::Full(cached)
+                } else if dict_len <= n {
+                    let mut computed: Vec<Option<u64>> = vec![None; dict_len];
+                    let mut row_hashes = Vec::with_capacity(n);
+                    for (row, &code) in codes.iter().enumerate() {
+                        if !all_valid && !codes_valid.value(row) {
+                            row_hashes.push(NULL_HASH);
+                        } else {
+                            let h = *computed[code as usize]
+                                .get_or_insert_with(|| values.hash_row(code as usize));
+                            row_hashes.push(h);
+                        }
+                    }
+                    DictValueHashes::PerRow(row_hashes)
+                } else {
+                    // Sparse dictionary (`dict_len > n`): hash ONLY codes referenced in this morsel.
+                    let mut seen: FxHashMap<u32, u64> = FxHashMap::default();
+                    let mut row_hashes = Vec::with_capacity(n);
+                    for (row, &code) in codes.iter().enumerate() {
+                        if !all_valid && !codes_valid.value(row) {
+                            row_hashes.push(NULL_HASH);
+                        } else {
+                            let h = *seen
+                                .entry(code)
+                                .or_insert_with(|| values.hash_row(code as usize));
+                            row_hashes.push(h);
+                        }
+                    }
+                    DictValueHashes::PerRow(row_hashes)
+                };
             return Ok(Some(Self::Dict {
                 codes,
                 codes_valid,
@@ -279,13 +329,16 @@ impl HashedKey {
                 all_valid,
                 value_hashes,
                 ..
-            } => {
-                if !*all_valid && !codes_valid.value(row) {
-                    NULL_HASH
-                } else {
-                    value_hashes[codes[row] as usize]
+            } => match value_hashes {
+                DictValueHashes::Full(hashes) => {
+                    if !*all_valid && !codes_valid.value(row) {
+                        NULL_HASH
+                    } else {
+                        hashes[codes[row] as usize]
+                    }
                 }
-            }
+                DictValueHashes::PerRow(hashes) => hashes[row],
+            },
         }
     }
 

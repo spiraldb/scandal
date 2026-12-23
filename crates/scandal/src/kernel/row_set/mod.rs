@@ -77,8 +77,12 @@ impl PartialEq for RowSet {
         match (self, other) {
             (Self(RowSetRepr::Empty), Self(RowSetRepr::Empty)) => true,
             (Self(RowSetRepr::Range(a)), Self(RowSetRepr::Range(b))) => a == b,
-            (Self(RowSetRepr::Runs(a)), Self(RowSetRepr::Runs(b))) => a == b,
-            (Self(RowSetRepr::Indices(a)), Self(RowSetRepr::Indices(b))) => a == b,
+            (Self(RowSetRepr::Runs(a)), Self(RowSetRepr::Runs(b))) => {
+                Arc::ptr_eq(&a.ranges, &b.ranges) || a == b
+            }
+            (Self(RowSetRepr::Indices(a)), Self(RowSetRepr::Indices(b))) => {
+                Arc::ptr_eq(a, b) || a == b
+            }
             (Self(RowSetRepr::Roaring(a)), Self(RowSetRepr::Roaring(b))) => {
                 Arc::ptr_eq(a, b) || a == b
             }

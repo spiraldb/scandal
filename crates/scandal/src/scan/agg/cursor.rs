@@ -57,25 +57,33 @@ impl PartialCursor {
                 // Apply each positional mask once. Retain only slots that
                 // need more pulls, dropping metadata and row sets now.
                 let mut selected = Vec::new();
-                AccumulatorSet::visit_projected(inputs, batches, |slot, array, cse| {
-                    if array.len() <= limit {
-                        state.slots[slot].accumulate_array(array, cse, ctx)
-                    } else {
-                        let slice = array.slice(0..limit)?;
-                        let mut slice_cse = smallvec::SmallVec::new();
-                        state.slots[slot].accumulate_array(&slice, &mut slice_cse, ctx)?;
-                        selected.push((slot, array.clone()));
-                        Ok(())
-                    }
-                })?;
+                let use_counts = &state.use_counts;
+                let slots = &mut state.slots;
+                AccumulatorSet::visit_projected(
+                    inputs,
+                    batches,
+                    use_counts,
+                    |slot, array, cse| {
+                        if array.len() <= limit {
+                            slots[slot].accumulate_array(array, cse, ctx)
+                        } else {
+                            let slice = array.slice(0..limit)?;
+                            let mut slice_cse = super::AggregateExprCse::new(use_counts);
+                            slots[slot].accumulate_array(&slice, &mut slice_cse, ctx)?;
+                            selected.push((slot, array.clone()));
+                            Ok(())
+                        }
+                    },
+                )?;
                 let more = !selected.is_empty();
                 self.source = Source::Selected(selected);
                 more
             }
             Source::Selected(slots) => {
+                let use_counts = &state.use_counts;
                 for (slot, array) in slots.iter() {
                     let slice = array.slice(start..limit.min(array.len()))?;
-                    let mut slice_cse = smallvec::SmallVec::new();
+                    let mut slice_cse = super::AggregateExprCse::new(use_counts);
                     state.slots[*slot].accumulate_array(&slice, &mut slice_cse, ctx)?;
                 }
                 slots.retain(|(_, array)| array.len() > limit);

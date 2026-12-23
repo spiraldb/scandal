@@ -374,12 +374,10 @@ impl Stream for ScanArrayStream {
                         cx.waker().wake_by_ref();
                         return Poll::Pending;
                     }
-                    this.pump.kick_for_session(worker.session_id());
-                    if waiter.has_advanced() {
-                        continue;
-                    }
-                    this.pump.kick();
-                    if waiter.has_advanced() {
+                    if this
+                        .pump
+                        .kick_for_blocked_session(worker.session_id(), &waiter)
+                    {
                         continue;
                     }
                     let Some(reg) = waiter.register_scoped(cx.waker().clone()) else {

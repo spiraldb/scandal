@@ -16,11 +16,12 @@ use vortex_expr::ArrayExprExt;
 use vortex_mask::Mask;
 
 use crate::compile::{
-    CompiledConjunct, DictPushdownCompiler, DictPushdownEligibility, IneligibleReason, ScanProgram,
-    apply_bound_rebound,
+    CompiledConjunct, DictPushdownEligibility, IneligibleReason, ScanProgram, apply_bound_rebound,
 };
-use crate::morsel::{CanonicalSlots, Shared};
-use crate::plan::{ColumnSelection, FieldMask, FieldOrdinal, Plan, ReadBuffers, RowSet};
+use crate::morsel::Shared;
+use crate::plan::{
+    ColumnSelection, DynamicExprUpdates, FieldMask, FieldOrdinal, Plan, ReadBuffers, RowSet,
+};
 use crate::scan::planner::Selection;
 use crate::scan::planner::evaluation::DictionaryInput;
 use crate::scan::planner::fields::FieldDemand;
@@ -57,15 +58,9 @@ fn expr_has_like(expr: &BoundExpression) -> bool {
     expr.children().iter().any(expr_has_like)
 }
 
-/// Returns `true` when `expr` contains an ordered comparison (`<`, `<=`, `>`, `>=`, or
-/// `between`) over a variable-width `Utf8`/`Binary` array. Compressed dictionary encodings
-/// (e.g. FSST) typically cannot evaluate ordered comparisons in compressed space, so without
-/// memoizing canonical `values`, every chunk and dynamic cutoff update decompresses the
-/// entire dictionary again. `Eq`/`NotEq` and `Like`/`ILike` stay untouched in compressed space.
-pub(crate) fn expr_needs_canonical_dict_values(expr: &BoundExpression, dtype: &DType) -> bool {
-    if !matches!(dtype, DType::Utf8(_) | DType::Binary(_)) {
-        return false;
-    }
+/// Dtype-independent check for ordered comparisons (`<`, `<=`, `>`, `>=`, `between`) that
+/// benefit from canonical `Utf8`/`Binary` dictionary values.
+pub(super) fn expr_needs_canonical_utf8_or_binary(expr: &BoundExpression) -> bool {
     if expr.as_opt::<Compare>().is_some_and(|c| {
         matches!(
             c.operator(),
@@ -79,22 +74,39 @@ pub(crate) fn expr_needs_canonical_dict_values(expr: &BoundExpression, dtype: &D
     }
     expr.children()
         .iter()
-        .any(|child| expr_needs_canonical_dict_values(child, dtype))
+        .any(expr_needs_canonical_utf8_or_binary)
+}
+
+/// Returns `true` when `expr` contains an ordered comparison (`<`, `<=`, `>`, `>=`, or
+/// `between`) over a variable-width `Utf8`/`Binary` array. Compressed dictionary encodings
+/// (e.g. FSST) typically cannot evaluate ordered comparisons in compressed space, so without
+/// memoizing canonical `values`, every chunk and dynamic cutoff update decompresses the
+/// entire dictionary again. `Eq`/`NotEq` and `Like`/`ILike` stay untouched in compressed space.
+pub(crate) fn expr_needs_canonical_dict_values(expr: &BoundExpression, dtype: &DType) -> bool {
+    matches!(dtype, DType::Utf8(_) | DType::Binary(_)) && expr_needs_canonical_utf8_or_binary(expr)
 }
 
 #[inline]
-fn values_for_expr(values: &ArrayRef, expr: &BoundExpression) -> ArrayRef {
-    let needs_canon = expr_needs_canonical_dict_values(expr, values.dtype())
-        || expr_needs_canonical_dict_values(
-            &ScanProgram::snapshot_dynamic_expr(expr),
-            values.dtype(),
-        );
-    if needs_canon {
+fn values_for_static_expr(values: &ArrayRef, expr: &BoundExpression) -> ArrayRef {
+    if expr_needs_canonical_dict_values(expr, values.dtype()) {
         // Keep `Shared` wrapper so ordered comparisons trigger and memoize canonicalization once.
         values.clone()
     } else {
         // Unwrap `Shared` so compressed kernels (e.g. FSST `LIKE`/`Eq`/`NotEq`) run without
         // triggering lazy canonicalization.
+        Shared::unwrap_current(values)
+    }
+}
+
+#[inline]
+fn values_for_expr(values: &ArrayRef, expr: &BoundExpression) -> ArrayRef {
+    let needs_canon = expr_needs_canonical_dict_values(expr, values.dtype())
+        || (matches!(values.dtype(), DType::Utf8(_) | DType::Binary(_))
+            && DynamicExprUpdates::new(expr).is_some()
+            && expr_needs_canonical_utf8_or_binary(&ScanProgram::snapshot_dynamic_expr(expr)));
+    if needs_canon {
+        values.clone()
+    } else {
         Shared::unwrap_current(values)
     }
 }
@@ -202,7 +214,8 @@ pub(crate) fn cache_remaining_filter_cols(
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn eval_conjunct_mask(
     conjunct: &CompiledConjunct,
-    static_values: Option<&CanonicalSlots>,
+    snapshot: &ComputeSnapshot,
+    c_idx: usize,
     cols: &[(FieldOrdinal, ArrayRef)],
     len: usize,
     root_dtype: &DType,
@@ -248,61 +261,109 @@ pub(crate) fn eval_conjunct_mask(
         };
         if let Some((codes, values, ext_dtype)) = dict_info {
             let codes_nullable = codes.dtype().is_nullable();
-            let is_dynamic = static_values.is_none();
-            let dyn_col_expr = match &conjunct.dict_pushdown {
-                DictPushdownEligibility::Eligible(_) => Some(None),
-                DictPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict)
-                    if is_dynamic =>
-                {
-                    let snap = ScanProgram::snapshot_dynamic_expr(&conjunct.eval);
-                    let eligible = matches!(
-                        DictPushdownCompiler::check_with_nullability(&snap, codes_nullable),
-                        DictPushdownEligibility::Eligible(_)
-                    );
+            let dyn_snap = snapshot.dynamic_conjunct_snapshot(c_idx);
+            // Constant-simplified dynamic snapshots settle the predicate directly without
+            // falling back to live un-snapshotted expressions or touching `eval_map`.
+            if let Some((_, dsnap)) = &dyn_snap {
+                if dsnap.is_const_false {
+                    return Ok(Mask::new_false(len));
+                }
+                if dsnap.is_const_true {
+                    return Ok(Mask::new_true(len));
+                }
+            }
+            let pushdown_plan = match &dyn_snap {
+                Some((cache_gen, dsnap)) => {
+                    let eligible = match conjunct.dict_pushdown_for_nullability(codes_nullable) {
+                        DictPushdownEligibility::Eligible(_) => true,
+                        DictPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict) => {
+                            if codes_nullable {
+                                dsnap.dict_pushdown_nullable
+                            } else {
+                                dsnap.dict_pushdown_non_nullable
+                            }
+                        }
+                        _ => false,
+                    };
+                    // Require the snapshotted single-column rewrite; never cache a live
+                    // un-snapshotted expression under a dynamic generation key.
                     eligible
-                        .then(|| DictPushdownCompiler::rewrite_single_column(&snap).map(|(_, e)| e))
+                        .then_some(dsnap.single_col_expr.as_ref())
                         .flatten()
-                        .map(Some)
+                        .map(|eval_expr| {
+                            let needs_canon =
+                                matches!(values.dtype(), DType::Utf8(_) | DType::Binary(_))
+                                    && (dsnap.needs_canonical_utf8
+                                        || expr_needs_canonical_utf8_or_binary(col_expr));
+                            let storage = if needs_canon {
+                                values.clone()
+                            } else {
+                                Shared::unwrap_current(&values)
+                            };
+                            (storage, eval_expr, *cache_gen, true)
+                        })
                 }
-                DictPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict)
-                    if !codes_nullable =>
-                {
-                    matches!(
-                        DictPushdownCompiler::check_with_nullability(&conjunct.eval, false),
-                        DictPushdownEligibility::Eligible(_)
+                None => matches!(
+                    conjunct.dict_pushdown_for_nullability(codes_nullable),
+                    DictPushdownEligibility::Eligible(_)
+                )
+                .then(|| {
+                    (
+                        values_for_static_expr(&values, col_expr),
+                        col_expr,
+                        None,
+                        false,
                     )
-                    .then_some(None)
-                }
-                _ => None,
+                }),
             };
-            if let Some(snap_col_expr) = dyn_col_expr {
-                let eval_expr = snap_col_expr.as_ref().unwrap_or(col_expr);
-                let values = values_for_expr(&values, eval_expr);
-                let eval_values = match ext_dtype {
-                    Some(edt) => ExtensionArray::try_new(
-                        edt.with_nullability(values.dtype().nullability()),
-                        values,
-                    )?
-                    .into_array(),
-                    None => values,
-                };
-                // Narrowing changes codes but preserves dictionary values.
-                // Pin the actual values, since another plan for this field
-                // can have a different code ordering or reuse a ShareId.
-                // Preserve nulls for projections sharing the expression.
-                // Never cache dynamic expressions in `static_values`.
-                let evaluated = if snap_col_expr.is_none()
-                    && let Some(slots) = static_values
-                {
-                    slots.eval_or_insert_with(&eval_values, eval_expr, |values| {
-                        #[cfg(test)]
-                        RETAINED_DICT_EVALS.set(RETAINED_DICT_EVALS.get() + 1);
-                        apply_bound_rebound(values.clone(), eval_expr)?
-                            .execute::<BoolArray>(exec_ctx)
-                            .map(IntoArray::into_array)
-                    })?
-                } else {
+            if let Some((storage_values, eval_expr, cache_gen, is_dynamic)) = pushdown_plan {
+                let evaluated = if is_dynamic && cache_gen.is_none() {
+                    // Concurrent dynamic update prevented a stable generation key: evaluate
+                    // directly without caching so we never poison `CanonicalSlots::eval_map`.
+                    let eval_values = match ext_dtype.as_ref() {
+                        Some(edt) => ExtensionArray::try_new(
+                            edt.with_nullability(storage_values.dtype().nullability()),
+                            storage_values.clone(),
+                        )?
+                        .into_array(),
+                        None => storage_values.clone(),
+                    };
                     apply_bound_rebound(eval_values, eval_expr)?
+                        .execute::<BoolArray>(exec_ctx)
+                        .map(IntoArray::into_array)?
+                } else {
+                    let ext_key_dtype = ext_dtype.as_ref().map(|edt| {
+                        DType::Extension(edt.with_nullability(storage_values.dtype().nullability()))
+                    });
+                    // Narrowing changes codes but preserves dictionary values.
+                    // Key on storage `values.addr()` (+ ext_dtype, expr, dyn_gen) and build any
+                    // `ExtensionArray` wrapper strictly inside the miss closure so Date/Timestamp/UUID
+                    // dicts and dynamic conjuncts reuse cached evaluations across morsels.
+                    snapshot
+                        .bindings
+                        .dictionaries
+                        .values
+                        .eval_ext_with_gen_or_insert_with(
+                            &storage_values,
+                            ext_key_dtype.as_ref(),
+                            col_expr,
+                            cache_gen,
+                            |raw_storage| {
+                                #[cfg(test)]
+                                RETAINED_DICT_EVALS.set(RETAINED_DICT_EVALS.get() + 1);
+                                let eval_values = match ext_dtype.as_ref() {
+                                    Some(edt) => ExtensionArray::try_new(
+                                        edt.with_nullability(raw_storage.dtype().nullability()),
+                                        raw_storage.clone(),
+                                    )?
+                                    .into_array(),
+                                    None => raw_storage.clone(),
+                                };
+                                apply_bound_rebound(eval_values, eval_expr)?
+                                    .execute::<BoolArray>(exec_ctx)
+                                    .map(IntoArray::into_array)
+                            },
+                        )?
                 };
                 let val_mask = evaluated
                     .execute::<BoolArray>(exec_ctx)?
@@ -458,7 +519,7 @@ pub(in crate::scan) fn apply_dict_codes_filter(
             let anc_mask = anc_arr
                 .execute::<BoolArray>(exec_ctx)?
                 .to_mask_fill_null_false(exec_ctx)?;
-            mask = Mask::from_buffer(&mask.to_bit_buffer() & &anc_mask.to_bit_buffer());
+            mask = &mask & &anc_mask;
         }
         Ok((codes_arr, mask))
     })?;

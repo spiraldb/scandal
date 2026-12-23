@@ -149,6 +149,7 @@ impl Frontier {
                 item.subtree.pending_expansion_permit = Some(expansion_permit);
             }
             state.prefix.unclaimed -= 1;
+            self.sync_unclaimed_hint(&state);
             (
                 head.work,
                 expansion_permit,
@@ -178,6 +179,7 @@ impl Frontier {
         state
             .prefix
             .push(delivery_row_start, PrefixWork::Run(Arc::clone(run), next));
+        self.sync_unclaimed_hint(&state);
         drop(state);
         let _ = self.waiters.notify_one();
         true

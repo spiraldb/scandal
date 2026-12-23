@@ -1,5 +1,6 @@
 use crate::io::read_batch::PlacedBuffer;
-use crate::io::{ByteRead, IoRequest, ReadTarget};
+use crate::io::{ByteRead, IoRequest, ObjectId, ReadTarget};
+use smallvec::SmallVec;
 use std::ops::Range;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::ByteBuffer;
@@ -9,13 +10,56 @@ const READ_BUFFERS_SORT_THRESHOLD: usize = 16;
 #[inline]
 const fn read_target_key(target: &ReadTarget) -> (u32, u8, u64, u32) {
     match target.read {
-        crate::io::ByteRead::Range {
+        ByteRead::Range {
             byte_offset: offset,
             len_bytes: len,
             ..
         } => (target.object.0, 0, offset, len),
-        crate::io::ByteRead::Suffix { len_bytes: len } => (target.object.0, 1, 0, len),
+        ByteRead::Suffix { len_bytes: len } => (target.object.0, 1, 0, len),
     }
+}
+
+#[inline]
+const fn range_offset_key(target: &ReadTarget) -> (u32, bool, u64) {
+    match target.read {
+        ByteRead::Range {
+            byte_offset: offset,
+            ..
+        } => (target.object.0, false, offset),
+        ByteRead::Suffix { .. } => (target.object.0, true, 0),
+    }
+}
+
+/// Pure binary-search + `max_len`-bounded backward scan over entries sorted by
+/// `(object_id, is_suffix, byte_offset)`.
+///
+/// Visits only `Range` entries for `object_id` with `offset` in
+/// `[range.end.saturating_sub(max_len)..=range.start]` in descending offset order and returns the
+/// first match accepted by `accept`.
+fn find_covering_sorted<'a, T, R>(
+    entries: &'a [T],
+    object_id: u32,
+    range: Range<u64>,
+    max_len: u64,
+    range_key: impl Fn(&T) -> (u32, bool, u64),
+    mut accept: impl FnMut(&'a T) -> Option<R>,
+) -> Option<R> {
+    let req_len = range.end.checked_sub(range.start)?;
+    if req_len > max_len {
+        return None;
+    }
+    let min_offset = range.end.saturating_sub(max_len);
+    let hi = entries.partition_point(|entry| range_key(entry) <= (object_id, false, range.start));
+    for entry in entries[..hi].iter().rev() {
+        let (obj, is_suffix, offset) = range_key(entry);
+        if obj != object_id || is_suffix || offset < min_offset {
+            break;
+        }
+        if let Some(found) = accept(entry) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 #[inline]
@@ -41,6 +85,10 @@ const fn placed_target_key(
 #[derive(Clone, Debug, Default)]
 pub struct ReadBuffers {
     entries: Vec<PlacedBuffer>,
+    /// Per-object maximum byte length (`max(declared_len, host_buf_len)`) across buffered host
+    /// `ByteRead::Range` entries, sorted by `ObjectId`. Bounds backward scans in sorted subrange
+    /// lookups to $O(\log n + k)$ instead of $O(n)$.
+    max_host_range_len: SmallVec<[(ObjectId, u64); 2]>,
     sorted: bool,
 }
 
@@ -50,6 +98,7 @@ impl ReadBuffers {
     pub fn empty() -> Self {
         Self {
             entries: Vec::new(),
+            max_host_range_len: SmallVec::new(),
             sorted: false,
         }
     }
@@ -90,7 +139,64 @@ impl ReadBuffers {
             }
             entries.truncate(unique);
         }
-        Self { entries, sorted }
+        let mut this = Self {
+            entries,
+            max_host_range_len: SmallVec::new(),
+            sorted,
+        };
+        for i in 0..this.entries.len() {
+            let entry = &this.entries[i];
+            if entry.0.1.is_host()
+                && let ByteRead::Range { len_bytes, .. } = entry.0.0.read
+            {
+                let obj = entry.0.0.object;
+                let max_len = u64::from(len_bytes).max(entry.1.len() as u64);
+                this.record_host_range_len(obj, max_len);
+            }
+        }
+        this
+    }
+
+    fn record_host_range_len(&mut self, object: ObjectId, len: u64) {
+        if self.max_host_range_len.len() <= 4 {
+            for (idx, (id, max_len)) in self.max_host_range_len.iter_mut().enumerate() {
+                if *id == object {
+                    *max_len = (*max_len).max(len);
+                    return;
+                }
+                if id.0 > object.0 {
+                    self.max_host_range_len.insert(idx, (object, len));
+                    return;
+                }
+            }
+            self.max_host_range_len.push((object, len));
+            return;
+        }
+        match self
+            .max_host_range_len
+            .binary_search_by_key(&object.0, |(id, _)| id.0)
+        {
+            Ok(idx) => {
+                let slot = &mut self.max_host_range_len[idx].1;
+                *slot = (*slot).max(len);
+            }
+            Err(idx) => self.max_host_range_len.insert(idx, (object, len)),
+        }
+    }
+
+    #[inline]
+    fn max_host_range_len(&self, object: ObjectId) -> Option<u64> {
+        if self.max_host_range_len.len() <= 4 {
+            return self
+                .max_host_range_len
+                .iter()
+                .find(|(id, _)| *id == object)
+                .map(|&(_, len)| len);
+        }
+        self.max_host_range_len
+            .binary_search_by_key(&object.0, |(id, _)| id.0)
+            .ok()
+            .map(|idx| self.max_host_range_len[idx].1)
     }
 
     // ByteRead equality ignores alignment. A completed read can upgrade a
@@ -207,7 +313,7 @@ impl ReadBuffers {
     }
 
     // Borrow the slice so availability checks need not clone the backing.
-    fn host_subrange(&self, req: &IoRequest) -> Option<(&ByteBuffer, &[u8])> {
+    fn host_subrange<'a>(&'a self, req: &IoRequest) -> Option<(&'a ByteBuffer, &'a [u8])> {
         let ByteRead::Range {
             byte_offset,
             len_bytes,
@@ -220,29 +326,45 @@ impl ReadBuffers {
             return None;
         }
         let end = byte_offset.checked_add(u64::from(len_bytes))?;
-        self.entries.iter().find_map(|((target, placement), buf)| {
-            if target.object != req.target.object || !placement.is_host() {
-                return None;
-            }
-            let ByteRead::Range {
-                byte_offset: base,
-                len_bytes: len,
-                ..
-            } = target.read
-            else {
-                return None;
+        let max_len = self.max_host_range_len(req.target.object)?;
+        if u64::from(len_bytes) > max_len {
+            return None;
+        }
+        let check =
+            |((target, placement), buf): &'a PlacedBuffer| -> Option<(&'a ByteBuffer, &'a [u8])> {
+                if target.object != req.target.object || !placement.is_host() {
+                    return None;
+                }
+                let ByteRead::Range {
+                    byte_offset: base,
+                    len_bytes: len,
+                    ..
+                } = target.read
+                else {
+                    return None;
+                };
+                if end > base.checked_add(u64::from(len))? || !buf.is_aligned_to(alignment) {
+                    return None;
+                }
+                let start = usize::try_from(byte_offset.checked_sub(base)?).ok()?;
+                if !start.is_multiple_of(usize::from(alignment)) {
+                    return None;
+                }
+                let host = buf.as_host_opt()?;
+                let stop = usize::try_from(end - base).ok()?;
+                Some((host, host.as_slice().get(start..stop)?))
             };
-            if end > base.checked_add(u64::from(len))? || !buf.is_aligned_to(alignment) {
-                return None;
-            }
-            let start = usize::try_from(byte_offset.checked_sub(base)?).ok()?;
-            if !start.is_multiple_of(usize::from(alignment)) {
-                return None;
-            }
-            let host = buf.as_host_opt()?;
-            let stop = usize::try_from(end - base).ok()?;
-            Some((host, host.as_slice().get(start..stop)?))
-        })
+        if self.sorted {
+            return find_covering_sorted(
+                &self.entries,
+                req.target.object.0,
+                byte_offset..end,
+                max_len,
+                |((t, _), _)| range_offset_key(t),
+                check,
+            );
+        }
+        self.entries.iter().find_map(check)
     }
 
     /// Ensure an exact entry for `req`, slicing an enclosing host buffer zero-copy if needed.
@@ -257,12 +379,30 @@ impl ReadBuffers {
         };
         let slice = host.slice_ref_with_alignment(bytes, req.alignment());
         let entry = ((req.target, req.placement()), BufferHandle::new_host(slice));
+        if entry.0.1.is_host()
+            && let ByteRead::Range { len_bytes, .. } = entry.0.0.read
+        {
+            self.record_host_range_len(
+                entry.0.0.object,
+                u64::from(len_bytes).max(entry.1.len() as u64),
+            );
+        }
         if let Some(i) = exact {
             // Alignment is not part of the sort key. Upgrade a weak match in place.
             self.entries[i] = entry;
+        } else if self.sorted {
+            let key = placed_target_key(&entry.0.0, entry.0.1);
+            let pos = self
+                .entries
+                .partition_point(|((t, p), _)| placed_target_key(t, *p) < key);
+            self.entries.insert(pos, entry);
         } else {
             self.entries.push(entry);
-            self.sorted = false;
+            if self.entries.len() > READ_BUFFERS_SORT_THRESHOLD {
+                self.entries
+                    .sort_unstable_by_key(|((t, p), _)| placed_target_key(t, *p));
+                self.sorted = true;
+            }
         }
         true
     }
@@ -313,30 +453,42 @@ impl ReadBuffers {
                 }
             }
         }
-        for ((target, placement), handle) in &self.entries {
+        let max_len = self.max_host_range_len(object_id)?;
+        if len > max_len {
+            return None;
+        }
+        let (range_start, range_end) = (range.start, range.end);
+        let check = |((target, placement), handle): &PlacedBuffer| -> Option<bytes::Bytes> {
             if target.object != object_id || !placement.is_host() {
-                continue;
+                return None;
             }
-            let crate::io::ByteRead::Range {
+            let ByteRead::Range {
                 byte_offset: offset,
                 ..
             } = target.read
             else {
-                continue;
+                return None;
             };
-            let Some(host) = handle.as_host_opt() else {
-                continue;
-            };
-            let Some(end) = offset.checked_add(host.len() as u64) else {
-                continue;
-            };
-            if offset <= range.start && range.end <= end {
-                let rel_start = usize::try_from(range.start - offset).ok()?;
-                let rel_end = usize::try_from(range.end - offset).ok()?;
+            let host = handle.as_host_opt()?;
+            let end = offset.checked_add(host.len() as u64)?;
+            if offset <= range_start && range_end <= end {
+                let rel_start = usize::try_from(range_start - offset).ok()?;
+                let rel_end = usize::try_from(range_end - offset).ok()?;
                 return Some(host.slice_unaligned(rel_start..rel_end).into_bytes());
             }
+            None
+        };
+        if self.sorted {
+            return find_covering_sorted(
+                &self.entries,
+                object_id.0,
+                range,
+                max_len,
+                |((t, _), _)| range_offset_key(t),
+                check,
+            );
         }
-        None
+        self.entries.iter().find_map(check)
     }
 }
 
@@ -346,7 +498,10 @@ mod tests {
     use vortex_buffer::{Alignment, ByteBuffer};
 
     use super::*;
-    use crate::io::{ByteRead, FetchPriority, IoIntent, IoRequest, ObjectId, ReadTarget};
+    use crate::io::{
+        ByteRead, DeviceId, FetchPriority, IoIntent, IoRequest, MemoryPlacement, ObjectId,
+        ReadTarget,
+    };
 
     #[test]
     fn carried_buffer_is_replaced_by_stronger_alignment() {
@@ -505,5 +660,240 @@ mod tests {
         );
         assert!(!bufs.satisfies_request(&wrong_obj));
         assert!(!bufs.ensure_subrange_entry(&wrong_obj));
+    }
+
+    #[test]
+    fn find_covering_sorted_matches_linear_oracle_across_varied_ranges() {
+        #[derive(Clone, Copy, Debug)]
+        struct Entry {
+            obj: u32,
+            is_suffix: bool,
+            offset: u64,
+            len: u64,
+            is_host: bool,
+            align: usize,
+        }
+
+        let mut rng = 0xD1B5_4A32_D192_ED03_u64;
+        let mut next = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            rng
+        };
+
+        for _ in 0..32 {
+            let mut entries = Vec::new();
+            let mut max_lens = [0_u64; 5];
+            for _ in 0..64 {
+                let obj = (next() % 4) as u32 + 1;
+                let is_suffix = next() % 10 == 0;
+                let is_host = next() % 8 != 0;
+                let offset = if is_suffix { 0 } else { next() % 256 };
+                let len = match next() % 5 {
+                    0 => 0,
+                    1 => 1,
+                    2 => (next() % 16) + 1,
+                    3 => (next() % 64) + 16,
+                    _ => (next() % 128) + 64,
+                };
+                let align = 1usize << (next() % 4);
+                entries.push(Entry {
+                    obj,
+                    is_suffix,
+                    offset,
+                    len,
+                    is_host,
+                    align,
+                });
+                if is_host && !is_suffix {
+                    max_lens[obj as usize] = max_lens[obj as usize].max(len);
+                }
+            }
+            entries.sort_unstable_by_key(|e| (e.obj, e.is_suffix, e.offset, e.len, !e.is_host));
+
+            for obj in 1..=5_u32 {
+                let max_len = if (obj as usize) < max_lens.len() {
+                    max_lens[obj as usize]
+                } else {
+                    0
+                };
+                for _ in 0..80 {
+                    let start = next() % 300;
+                    let req_len = match next() % 5 {
+                        0 => 0,
+                        1 => 1,
+                        2 => (next() % 12) + 1,
+                        3 => (next() % 80) + 1,
+                        _ => (next() % 200) + 1,
+                    };
+                    let end = start + req_len;
+                    let req_align = 1usize << (next() % 4);
+
+                    let accept = |e: &Entry| -> Option<Entry> {
+                        if e.obj != obj || e.is_suffix || !e.is_host {
+                            return None;
+                        }
+                        let e_end = e.offset.checked_add(e.len)?;
+                        if e.offset <= start
+                            && end <= e_end
+                            && e.align >= req_align
+                            && ((start - e.offset) as usize).is_multiple_of(req_align)
+                        {
+                            Some(*e)
+                        } else {
+                            None
+                        }
+                    };
+
+                    let linear = entries.iter().find_map(accept);
+                    let sorted = find_covering_sorted(
+                        &entries,
+                        obj,
+                        start..end,
+                        max_len,
+                        |e| (e.obj, e.is_suffix, e.offset),
+                        accept,
+                    );
+
+                    assert_eq!(
+                        sorted.is_some(),
+                        linear.is_some(),
+                        "existence mismatch for obj={obj}, range={start}..{end}, align={req_align}, max_len={max_len}"
+                    );
+                    if let Some(hit) = sorted {
+                        assert!(accept(&hit).is_some());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sorted_read_buffers_stays_sorted_across_ensure_subrange_and_matches_oracle() {
+        let objects = [ObjectId(1), ObjectId(2), ObjectId(3)];
+        let data: Vec<Vec<u8>> = objects
+            .iter()
+            .map(|id| {
+                (0..512_usize)
+                    .map(|i| ((i as u32 + id.0 * 31) & 0xFF) as u8)
+                    .collect()
+            })
+            .collect();
+
+        let mut entries: Vec<PlacedBuffer> = Vec::new();
+        for (oi, &obj) in objects.iter().enumerate() {
+            // Mix overlapping, adjacent, non-overlapping, Suffix, and Device ranges (> 16 total).
+            for &(off, len, align_pow) in &[
+                (0_u64, 64_u32, 3_u32),
+                (32, 96, 2),
+                (128, 64, 3),
+                (192, 32, 0),
+                (256, 128, 3),
+                (300, 16, 0),
+                (400, 64, 3),
+            ] {
+                let align = Alignment::new(1 << align_pow);
+                let slice = &data[oi][off as usize..(off as usize + len as usize)];
+                let buf = ByteBuffer::copy_from_aligned(slice, align);
+                entries.push((
+                    (
+                        ReadTarget::new(obj, ByteRead::range_aligned(off, len, align)),
+                        MemoryPlacement::Host,
+                    ),
+                    BufferHandle::new_host(buf),
+                ));
+            }
+            entries.push((
+                (
+                    ReadTarget::new(obj, ByteRead::suffix(32)),
+                    MemoryPlacement::Host,
+                ),
+                BufferHandle::new_host(ByteBuffer::copy_from(&data[oi][480..512])),
+            ));
+            entries.push((
+                (
+                    ReadTarget::new(obj, ByteRead::range(200, 48)),
+                    MemoryPlacement::Device(DeviceId(0)),
+                ),
+                BufferHandle::new_host(ByteBuffer::copy_from(&data[oi][200..248])),
+            ));
+        }
+
+        let mut bufs = ReadBuffers::from_placed_entries(entries.clone());
+        assert!(bufs.sorted);
+
+        let linear_satisfies = |req: &IoRequest| -> bool {
+            let ByteRead::Range {
+                byte_offset,
+                len_bytes,
+                alignment,
+            } = req.target.read
+            else {
+                return false;
+            };
+            let end = byte_offset + u64::from(len_bytes);
+            entries.iter().any(|((t, p), b)| {
+                if t.object != req.target.object || !p.is_host() {
+                    return false;
+                }
+                let ByteRead::Range {
+                    byte_offset: base,
+                    len_bytes: len,
+                    ..
+                } = t.read
+                else {
+                    return false;
+                };
+                if byte_offset < base || end > base + u64::from(len) || !b.is_aligned_to(alignment)
+                {
+                    return false;
+                }
+                ((byte_offset - base) as usize).is_multiple_of(usize::from(alignment))
+            })
+        };
+
+        for (oi, &obj) in objects.iter().enumerate() {
+            for off in (0..500_u64).step_by(11) {
+                for &len in &[8_u32, 16, 40, 100] {
+                    for &align in &[Alignment::new(1), Alignment::of::<u64>()] {
+                        let req = IoRequest::new(
+                            ReadTarget::new(obj, ByteRead::range_aligned(off, len, align)),
+                            IoIntent::Fetch(FetchPriority::Normal),
+                        );
+                        let expected = linear_satisfies(&req);
+                        assert_eq!(bufs.satisfies_request(&req), expected);
+                        if align == Alignment::new(1) {
+                            // Exercise `slice_range` before `ensure_subrange_entry` inserts an
+                            // exact entry, covering the binary-search fallback path directly.
+                            let sliced = bufs.slice_range(obj, off..(off + u64::from(len)));
+                            assert_eq!(sliced.is_some(), expected);
+                            if let Some(bytes) = sliced {
+                                assert_eq!(
+                                    bytes.as_ref(),
+                                    &data[oi][off as usize..(off as usize + len as usize)]
+                                );
+                            }
+                        }
+                        let inserted = bufs.ensure_subrange_entry(&req);
+                        assert_eq!(inserted, expected);
+                        assert!(
+                            bufs.sorted,
+                            "ensure_subrange_entry must keep ReadBuffers sorted"
+                        );
+                        if inserted {
+                            let handle = bufs.get_request(&req).expect("inserted entry");
+                            assert_eq!(
+                                handle.as_host().as_slice(),
+                                &data[oi][off as usize..(off as usize + len as usize)]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify entries are strictly non-decreasing by `placed_target_key`.
+        assert!(bufs.entries.windows(2).all(
+            |w| placed_target_key(&w[0].0.0, w[0].0.1) < placed_target_key(&w[1].0.0, w[1].0.1)
+        ));
     }
 }

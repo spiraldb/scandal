@@ -39,6 +39,10 @@ pub(super) struct AggregatePartialPolicy {
 }
 
 impl AggregatePartialPolicy {
+    pub(super) const fn is_stable_input(&self) -> bool {
+        self.stable_input
+    }
+
     pub(super) fn compile(emit: &Emit) -> Box<[Self]> {
         emit.aggregates()
             .iter()

@@ -411,16 +411,25 @@ impl Scan {
         self.traversal.subtree_ranking.is_some()
     }
 
+    /// Returns `true` when an external consumer (such as a TopK operator) feeds
+    /// back from emitted scan batches to tighten pruning on remaining work.
+    ///
+    /// Unlike [`Self::has_result_feedback`], one-shot dynamic filters (such as a
+    /// HashJoin build-side bloom or min/max filter) do not consume emitted probe
+    /// batches as feedback, so output batch coalescing can remain active.
+    #[must_use]
+    pub fn has_external_feedback(&self) -> bool {
+        self.traversal
+            .subtree_ranking
+            .as_ref()
+            .is_some_and(|p| p.external_feedback)
+    }
+
     /// Return early batches promptly when a consumer can use them to
     /// eliminate later work. A static visitation preference has no such need.
     #[must_use]
     pub fn has_result_feedback(&self) -> bool {
-        self.has_dynamic_filters()
-            || self
-                .traversal
-                .subtree_ranking
-                .as_ref()
-                .is_some_and(|p| p.external_feedback)
+        self.has_dynamic_filters() || self.has_external_feedback()
     }
 
     /// Returns the scan's shared [`ConjunctEwmaTable`].

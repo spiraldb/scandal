@@ -693,6 +693,14 @@ impl<T: ByteWeighted> OrderBuffer<T> {
     }
 
     pub(crate) fn input_done(&self, terminal: impl Fn(&T) -> bool) -> bool {
+        if self.is_done() {
+            return true;
+        }
+        if self.inner.limit.initial_limit().is_none()
+            || self.inner.limit.delivery_cutoff_row_hint() == u64::MAX
+        {
+            return false;
+        }
         let state = Self::lock_state(&self.inner.state);
         state.exhausted
             || (state

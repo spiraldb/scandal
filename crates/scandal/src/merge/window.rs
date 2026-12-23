@@ -10,7 +10,7 @@ use super::ahead::Offers;
 use super::cluster::{MergeRunCursor, ZoneClusterPlanner};
 use super::key::MergeKey;
 use super::overlap::Overlap;
-use super::plan_io::MergePlanIo;
+use super::plan_io::{MergeListCache, MergePlanIo};
 use super::projection::MergeProjection;
 use crate::io::IoScheduler;
 use crate::kernel::{DuplicateKeyPolicy, SortOrder};
@@ -36,6 +36,7 @@ pub(super) enum Window<K> {
     Keys {
         overlap: Overlap<K>,
         windows: Vec<Option<OrderedWindow>>,
+        lists: MergeListCache,
         requests: Vec<IoRequest>,
         reuse: bool,
         offers: Offers,
@@ -106,14 +107,19 @@ impl<K: MergeKey> WindowPlanner<K> {
 
         let windows = overlap.refill(&self.runs, page_rows)?;
         let mut requests = Vec::new();
-        for window in windows.iter().flatten() {
-            MergePlanIo::collect_plan_reads(
-                &window.plan,
-                &window.rows,
-                &projection.key_mask,
-                window.plan.dtype().is_nullable(),
-                &mut requests,
-            )?;
+        let mut lists = MergeListCache::default();
+        for (source, window) in windows.iter().enumerate() {
+            if let Some(window) = window {
+                MergePlanIo::collect_plan_reads_with_lists(
+                    &window.plan,
+                    &window.rows,
+                    &projection.key_mask,
+                    window.plan.dtype().is_nullable(),
+                    source,
+                    &mut lists,
+                    &mut requests,
+                )?;
+            }
         }
         let reuse = overlap.needs_refill();
         let offers = Offers::for_pages(&windows, &requests, projection, scheduler, policy);
@@ -121,6 +127,7 @@ impl<K: MergeKey> WindowPlanner<K> {
             offers,
             overlap,
             windows,
+            lists,
             requests,
             reuse,
         })

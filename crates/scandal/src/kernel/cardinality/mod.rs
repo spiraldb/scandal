@@ -2,9 +2,13 @@
 //! change a physical row domain or consume execution-time selectivity samples.
 
 mod facts;
+mod group_by;
 mod ranges;
 
 pub use facts::ColumnFacts;
+pub use group_by::AtomicGroupByCardinalityPolicy;
+#[cfg(test)]
+pub use group_by::{GroupByCardinalityConfig, GroupByCardinalityPolicy};
 use ranges::Selection;
 use rustc_hash::FxHashMap;
 use std::collections::hash_map::Entry;

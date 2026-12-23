@@ -3,9 +3,13 @@
 
 use std::cmp::Ordering;
 
+use vortex_array::arrays::VarBinViewArray;
+use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::{VortexResult, vortex_bail};
+use vortex_mask::Mask;
 
+use super::probe::vbv_bytes;
 use super::{
     CompositeKeySpec, DuplicateKeyPolicy, KeyMergeResult, LoserTree, NullsOrder, ProbeKey,
     SortOrder,
@@ -55,6 +59,67 @@ pub(super) fn merge_scalar<'a, T: ProbeKey>(
         keys.iter().map(Vec::len),
         |(a, i), (b, j)| match (&keys[a][i], &keys[b][j]) {
             (Some(x), Some(y)) => x.cmp_order(y, order),
+            (x, y) => match order.nulls {
+                NullsOrder::First => x.is_some().cmp(&y.is_some()),
+                NullsOrder::Last => x.is_none().cmp(&y.is_none()),
+            },
+        },
+    ))
+}
+
+pub(super) fn merge_bytes<'a>(
+    columns: impl ExactSizeIterator<Item = &'a ArrayRef>,
+    allow_binary: bool,
+    order: SortOrder,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Vec<u64>> {
+    struct ByteStream {
+        views: Option<VarBinViewArray>,
+        valid: Mask,
+        all_valid: bool,
+        len: usize,
+    }
+
+    let mut cols = Vec::with_capacity(columns.len());
+    for column in columns {
+        let len = column.len();
+        if matches!(column.dtype(), DType::Null) {
+            cols.push(ByteStream {
+                views: None,
+                valid: Mask::new_false(len),
+                all_valid: false,
+                len,
+            });
+            continue;
+        }
+        let ok_dtype = matches!(column.dtype(), DType::Utf8(_))
+            || (allow_binary && matches!(column.dtype(), DType::Binary(_)));
+        if !ok_dtype {
+            vortex_bail!("incompatible ordered merge key {}", column.dtype());
+        }
+        let valid = column.validity()?.execute_mask(len, ctx)?;
+        let all_valid = valid.all_true();
+        let views = column.clone().execute::<VarBinViewArray>(ctx)?;
+        cols.push(ByteStream {
+            views: Some(views),
+            valid,
+            all_valid,
+            len,
+        });
+    }
+
+    let value_at = |source: usize, row: usize| -> Option<&[u8]> {
+        let col = &cols[source];
+        if !col.all_valid && !col.valid.value(row) {
+            return None;
+        }
+        col.views.as_ref().map(|views| vbv_bytes(views, row))
+    };
+
+    Ok(merge_by(
+        cols.iter().map(|c| c.len),
+        |(a, i), (b, j)| match (value_at(a, i), value_at(b, j)) {
+            (Some(x), Some(y)) => order.cmp_ord(&x, &y),
             (x, y) => match order.nulls {
                 NullsOrder::First => x.is_some().cmp(&y.is_some()),
                 NullsOrder::Last => x.is_none().cmp(&y.is_none()),
@@ -131,6 +196,86 @@ mod tests {
         let indices =
             merge_positions::<Magnitude>(&batches, None, SortOrder::ascending_sql(), &mut ctx)?;
         assert_eq!(indices, [6, 0, 3, 4, 7, 1, 8, 2, 5]);
+        Ok(())
+    }
+
+    #[test]
+    fn zero_alloc_bytes_merge_matches_scalar_oracle_across_orders() -> VortexResult<()> {
+        use crate::kernel::{NullsOrder, SortDirection};
+        use vortex_array::arrays::VarBinViewArray;
+
+        let mut ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
+        let orders = [
+            SortOrder {
+                direction: SortDirection::Ascending,
+                nulls: NullsOrder::First,
+                null_eq: true,
+                nan_eq: false,
+            },
+            SortOrder {
+                direction: SortDirection::Ascending,
+                nulls: NullsOrder::Last,
+                null_eq: true,
+                nan_eq: false,
+            },
+            SortOrder {
+                direction: SortDirection::Descending,
+                nulls: NullsOrder::First,
+                null_eq: true,
+                nan_eq: false,
+            },
+            SortOrder {
+                direction: SortDirection::Descending,
+                nulls: NullsOrder::Last,
+                null_eq: true,
+                nan_eq: false,
+            },
+        ];
+
+        for order in orders {
+            let mut s0: Vec<Option<&str>> = vec![
+                None,
+                Some(""),
+                Some("alpha"),
+                Some("outline-string-longer-than-twelve-bytes-01"),
+                Some("zeta"),
+            ];
+            let mut s1: Vec<Option<&str>> = vec![
+                Some("alpha"),
+                Some("beta"),
+                Some("outline-string-longer-than-twelve-bytes-02"),
+                None,
+            ];
+            let sort_opt = |a: &Option<&str>, b: &Option<&str>| match (a, b) {
+                (Some(x), Some(y)) => order.cmp_ord(x, y),
+                (x, y) => match order.nulls {
+                    NullsOrder::First => x.is_some().cmp(&y.is_some()),
+                    NullsOrder::Last => x.is_none().cmp(&y.is_none()),
+                },
+            };
+            s0.sort_by(sort_opt);
+            s1.sort_by(sort_opt);
+
+            let batches = [
+                vec![VarBinViewArray::from_iter_nullable_str(s0).into_array()],
+                vec![VarBinViewArray::from_iter_nullable_str(s1).into_array()],
+            ];
+            let fast_str = merge_positions::<String>(&batches, None, order, &mut ctx)?;
+            let oracle_str = super::merge_scalar::<String>(
+                batches.iter().map(|cols| &cols[0]),
+                order,
+                &mut ctx,
+            )?;
+            assert_eq!(fast_str, oracle_str);
+
+            let fast_bytes = merge_positions::<Vec<u8>>(&batches, None, order, &mut ctx)?;
+            let oracle_bytes = super::merge_scalar::<Vec<u8>>(
+                batches.iter().map(|cols| &cols[0]),
+                order,
+                &mut ctx,
+            )?;
+            assert_eq!(fast_bytes, oracle_bytes);
+        }
         Ok(())
     }
 }

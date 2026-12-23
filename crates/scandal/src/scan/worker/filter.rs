@@ -384,9 +384,43 @@ impl ScanWorker {
             cursor.advance();
             return self.advance_filter_step(execution, cursor, buffers);
         }
-        // Only a surviving mask can demand codes. Its selection may need
-        // page planning, including an independently encoded ancestor validity.
+        // Only a surviving mask can demand codes. Inline code-read collection when
+        // codes and ancestor validities are all fixed-input leaves, avoiding a boxed
+        // `MorselOperation::BindCodes` round-trip that stalls cross-morsel coalescing.
         let scope = scope.into_owned();
+        let fixed_codes = offers::has_only_fixed_input_leaves(&dictionary.codes_plan)
+            && dictionary
+                .ancestor_validities
+                .iter()
+                .all(|v| offers::has_only_fixed_input_leaves(v));
+        if fixed_codes {
+            let mut reads = Vec::new();
+            execution.collect_dictionary_codes(
+                &program,
+                &dictionary.codes_plan,
+                &dictionary.ancestor_validities,
+                &scope,
+                &mut reads,
+            )?;
+            let kv_store_meta = self.build_filter_bitmap_store_meta(
+                &execution,
+                c_idx,
+                &scope,
+                scope.len() < execution.morsel.live_rows.len(),
+                ReadDependencies::bytes(&reads),
+            );
+            let (carried, missing) = buffers.prepare_reads(reads);
+            let resume = FilterContinuation::DictCodes {
+                cursor,
+                dictionary,
+                cached,
+                kv_store_meta,
+            };
+            if missing.is_empty() {
+                return self.resume_morsel(execution, MorselContinuation::Filter(resume), carried);
+            }
+            return self.submit_filter_io(execution, resume, missing, carried);
+        }
         self.queue_decode(
             execution,
             buffers.clone(),
@@ -431,7 +465,7 @@ impl ScanWorker {
             }
         }
         let unclaimed =
-            u64::try_from(self.registration.frontier.unclaimed_work()).unwrap_or(u64::MAX);
+            u64::try_from(self.registration.frontier.unclaimed_work_hint()).unwrap_or(u64::MAX);
         total.saturating_add(unclaimed).min(cap)
     }
 }
