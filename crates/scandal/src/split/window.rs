@@ -459,6 +459,10 @@ impl FieldSource for WindowedFieldSource {
             .or_else(|| zones::WindowedZones::clipped(source, self.parent_rows, &self.window))
     }
 
+    fn may_have_field_index(&self, field: FieldOrdinal) -> bool {
+        self.fields.may_have_field_index(field)
+    }
+
     fn validity(&self) -> VortexResult<Option<Arc<Plan>>> {
         if let Some(cached) = self.validity_cache.get() {
             return Ok(cached.clone());

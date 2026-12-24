@@ -202,6 +202,10 @@ impl FieldSource for VortexFieldSource {
         self.cached_fields.try_read()?.get(&field.0).cloned()
     }
 
+    fn may_have_field_index(&self, _field: FieldOrdinal) -> bool {
+        !self.cx.registry().is_builtin()
+    }
+
     fn preview_reads(
         &self,
         field: FieldOrdinal,

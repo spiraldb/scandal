@@ -9,7 +9,7 @@ use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
-use scandal::compile::evidence::ZoneFacts;
+use scandal::compile::evidence::{ProofColumn, ZoneFacts};
 use scandal::compile::{CompiledConjunct, ZoneStats};
 use scandal::format::{ExpansionRequest, ResidentSelection};
 #[cfg(feature = "probe")]
@@ -92,11 +92,9 @@ impl ParquetStatsExtractor {
                     entry.insert((idx, extracted))
                 }
             };
-            Ok(Some(Arc::new(ZoneFacts::shared_column(
-                bounds.clone(),
-                input.clone(),
-                Arc::clone(column),
-            )?)))
+            Ok(Some(ProofColumn::Facts(Arc::new(
+                ZoneFacts::shared_column(bounds.clone(), input.clone(), Arc::clone(column))?,
+            ))))
         };
         let mut ctx = session.create_execution_ctx();
         let selection = match request {

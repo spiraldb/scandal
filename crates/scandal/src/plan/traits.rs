@@ -15,8 +15,8 @@ pub use crate::plan::aggregate::AggRequest;
 pub use crate::plan::bounds::{LowerBound, UpperBound, ZoneBounds};
 pub use crate::plan::emit::Emit;
 pub use crate::plan::evidence::{
-    ConjunctSatisfaction, EvidenceCost, IndexEvidence, PreparedIndex, ResidentAggregates,
-    RootIndex, SecondaryIndex, ZoneSource, ZoneStatRequest,
+    BoundIndex, ConjunctSatisfaction, EvidenceCost, IndexEvidence, ResidentAggregates, RootIndex,
+    SecondaryIndex, ZoneSource, ZoneStatRequest,
 };
 pub use crate::plan::fields::{
     BoundFieldExt, ColumnSelection, FieldMaskExt, FieldOrdinal, ShareId, masks_for_indices,
@@ -589,6 +589,20 @@ pub trait FieldSource: Send + Sync + fmt::Debug + 'static {
     /// return `None`. The caller uses the same row coordinates as [`Self::field_plans`].
     fn resident_field_plan(&self, _field: FieldOrdinal) -> Option<Arc<Plan>> {
         None
+    }
+    /// Whether lowering `field` via [`Self::field_plans`] may attach a per-field
+    /// [`Plan::Indexed`] secondary index (either directly or on a nested child).
+    ///
+    /// Defaults conservatively to `true` unless [`Self::resident_field_plan`] is
+    /// already a plain non-indexed leaf. Formats that never wrap per-field plans in
+    /// `Plan::Indexed` (attaching indexes at the row-group/file level instead) override
+    /// this to return `false` so resident [`Self::field_zones`] can avoid lowering
+    /// unproved fields solely to check for secondary indexes.
+    fn may_have_field_index(&self, field: FieldOrdinal) -> bool {
+        !matches!(
+            self.resident_field_plan(field).as_deref(),
+            Some(Plan::Leaf(_) | Plan::AsyncLeaf(_) | Plan::Empty { .. })
+        )
     }
     /// Price a physical field from resident metadata without lowering it,
     /// waiting on a cache, or performing I/O. Check the parent `row_count`

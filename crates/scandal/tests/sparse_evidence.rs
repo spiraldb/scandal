@@ -161,21 +161,26 @@ fn two_hits_have_the_same_physical_work_at_any_distance() -> VortexResult<()> {
 }
 
 impl SecondaryIndex for SparseFile {
-    fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
-        Some(EvidenceCost::InMemory)
-    }
-
-    fn eval_index<'a>(
-        &'a self,
-        _: &'a BoundExpression,
-        span: Range<u64>,
-        _: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
-        Box::pin(async move {
-            let hits = RowSet::from_indices(vec![0, self.row_count() - 1])?;
-            Ok(IndexEvidence::Exact(
-                hits.intersect(&RowSet::from_range(span)),
-            ))
-        })
+    fn bind_index(&self, _: &BoundExpression) -> Option<Box<dyn scandal::plan::BoundIndex>> {
+        #[derive(Debug)]
+        struct Bound(u64);
+        impl scandal::plan::BoundIndex for Bound {
+            fn cost(&self) -> Option<EvidenceCost> {
+                Some(EvidenceCost::InMemory)
+            }
+            fn eval<'a>(
+                &'a self,
+                span: Range<u64>,
+                _: &'a mut IoContext<'_>,
+            ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
+                Box::pin(async move {
+                    let hits = RowSet::from_indices(vec![0, self.0 - 1])?;
+                    Ok(IndexEvidence::Exact(
+                        hits.intersect(&RowSet::from_range(span)),
+                    ))
+                })
+            }
+        }
+        Some(Box::new(Bound(self.row_count())))
     }
 }

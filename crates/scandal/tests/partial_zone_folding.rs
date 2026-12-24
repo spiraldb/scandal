@@ -318,20 +318,25 @@ fn check_sum(scan: &Scan) -> VortexResult<()> {
 }
 
 impl SecondaryIndex for LessThanTen {
-    fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
-        Some(EvidenceCost::InMemory)
-    }
-
-    fn eval_index<'a>(
-        &'a self,
-        _: &'a BoundExpression,
-        span: Range<u64>,
-        _: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
-        Box::pin(async move {
-            let hits = RowSet::from_ranges([0..4, 7..8, 10..12]);
-            let selected = hits.intersect(&RowSet::from_range(span));
-            Ok(IndexEvidence::Exact(selected))
-        })
+    fn bind_index(&self, _: &BoundExpression) -> Option<Box<dyn scandal::plan::BoundIndex>> {
+        #[derive(Debug)]
+        struct Bound;
+        impl scandal::plan::BoundIndex for Bound {
+            fn cost(&self) -> Option<EvidenceCost> {
+                Some(EvidenceCost::InMemory)
+            }
+            fn eval<'a>(
+                &'a self,
+                span: Range<u64>,
+                _: &'a mut IoContext<'_>,
+            ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
+                Box::pin(async move {
+                    let hits = RowSet::from_ranges([0..4, 7..8, 10..12]);
+                    let selected = hits.intersect(&RowSet::from_range(span));
+                    Ok(IndexEvidence::Exact(selected))
+                })
+            }
+        }
+        Some(Box::new(Bound))
     }
 }

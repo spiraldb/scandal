@@ -179,20 +179,25 @@ fn nested_struct_zone_pruning_and_nullable_ancestor_soundness() -> VortexResult<
     // downgrade `IndexEvidence::Exact` -> `IndexEvidence::Candidates` so residual evaluation
     // enforces `a`'s struct validity (narrowing `b` decode to 2 candidate rows `[1, 3]` and
     // emitting ONLY `id = [3]`)!
-    #[derive(Debug)]
+    #[derive(Debug, Clone)]
     struct MockExactIndexSource {
         cost: EvidenceCost,
         exact_rows: RowSet,
     }
 
     impl SecondaryIndex for MockExactIndexSource {
-        fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
+        fn bind_index(&self, _: &BoundExpression) -> Option<Box<dyn crate::plan::BoundIndex>> {
+            Some(Box::new(self.clone()))
+        }
+    }
+
+    impl crate::plan::BoundIndex for MockExactIndexSource {
+        fn cost(&self) -> Option<EvidenceCost> {
             Some(self.cost)
         }
 
-        fn eval_index(
+        fn eval(
             &self,
-            _predicate: &BoundExpression,
             _row_span: Range<u64>,
             _io: &mut IoContext<'_>,
         ) -> BoxFuture<'_, VortexResult<IndexEvidence>> {

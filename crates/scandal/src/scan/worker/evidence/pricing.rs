@@ -2,13 +2,14 @@
 //! Admission compares its physical targets against live read commitments.
 
 use super::*;
+use crate::plan::BoundIndex;
 
 pub(in crate::scan::worker) struct Offer {
     pub(super) idx: usize,
     pub(super) generation: Option<u64>,
     binding: EvidenceBinding,
     zones: Option<EvidenceCost>,
-    lookup: Option<(EvidenceCost, IndexProbe)>,
+    lookup: Option<(EvidenceCost, Arc<dyn BoundIndex>)>,
     preview: InputPreview,
 }
 
@@ -18,7 +19,7 @@ impl Offer {
         generation: Option<u64>,
         binding: EvidenceBinding,
         zones: Option<EvidenceCost>,
-        lookup: Option<(EvidenceCost, IndexProbe)>,
+        lookup: Option<(EvidenceCost, Arc<dyn BoundIndex>)>,
         policy: EvidencePolicy,
         preview: impl FnOnce(&EvidenceBinding) -> InputPreview,
     ) -> Self {

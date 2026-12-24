@@ -50,31 +50,7 @@ impl ParquetBloomStore {
             .any(|bytes| sbbf.check(bytes.as_slice()))
     }
 
-    pub(super) fn all_literals_absent(
-        sbbf: &Sbbf,
-        col_descr: &ColumnDescriptor,
-        literals: &[Scalar],
-        float_order: FloatOrder,
-    ) -> bool {
-        if literals.is_empty() {
-            return false;
-        }
-        for lit in literals {
-            if lit.is_null() {
-                return false;
-            }
-            let Some(might_contain) = Self::probe_scalar(sbbf, col_descr, lit, float_order) else {
-                return false;
-            };
-            if might_contain {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Check the same conversion when discovering an offer and when using
-    /// a decoded filter. Missing or inexact conversions give no proof.
+    #[cfg(test)]
     pub(super) fn probe_scalar(
         sbbf: &Sbbf,
         col_descr: &ColumnDescriptor,

@@ -1,7 +1,7 @@
 //! Differential scans against the original physical rows, independent of
 //! posting order, duplicates and where the index sits relative to a zone map.
 use super::*;
-use crate::plan::RowRestriction;
+use crate::plan::{BoundIndex, RowRestriction};
 use crate::split::{ResolvedDeleteSource, Splitter, SplitterProgress};
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicI64;
@@ -14,7 +14,7 @@ struct Postings {
     term: i64,
     covered: u64,
     postings: BTreeMap<i64, Vec<u64>>,
-    probes: AtomicUsize,
+    probes: Arc<AtomicUsize>,
 }
 
 impl Postings {
@@ -32,22 +32,43 @@ impl Postings {
             term,
             covered,
             postings,
-            probes: AtomicUsize::new(0),
+            probes: Arc::new(AtomicUsize::new(0)),
         })
     }
 }
 
 impl SecondaryIndex for Postings {
-    fn index_cost(&self, expr: &BoundExpression) -> Option<EvidenceCost> {
-        (expr == &self.predicate).then_some(EvidenceCost::InMemory)
+    fn bind_index(&self, expr: &BoundExpression) -> Option<Box<dyn BoundIndex>> {
+        if expr != &self.predicate {
+            return None;
+        }
+        Some(Box::new(BoundPostings {
+            term: self.term,
+            covered: self.covered,
+            postings: self.postings.clone(),
+            probes: Arc::clone(&self.probes),
+        }))
     }
-    fn eval_index<'a>(
+}
+
+#[derive(Debug)]
+struct BoundPostings {
+    term: i64,
+    covered: u64,
+    postings: BTreeMap<i64, Vec<u64>>,
+    probes: Arc<AtomicUsize>,
+}
+
+impl BoundIndex for BoundPostings {
+    fn cost(&self) -> Option<EvidenceCost> {
+        Some(EvidenceCost::InMemory)
+    }
+
+    fn eval<'a>(
         &'a self,
-        expr: &'a BoundExpression,
         rows: Range<u64>,
         _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
-        assert_eq!(expr, &self.predicate);
         self.probes.fetch_add(1, Ordering::Relaxed);
         let hits = RowSet::from_indices(
             self.postings
@@ -233,15 +254,19 @@ fn split_and_window_keep_the_child_origin_and_residual() -> VortexResult<()> {
     Ok(())
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Tighten(Arc<AtomicI64>);
 impl SecondaryIndex for Tighten {
-    fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
+    fn bind_index(&self, _: &BoundExpression) -> Option<Box<dyn BoundIndex>> {
+        Some(Box::new(self.clone()))
+    }
+}
+impl BoundIndex for Tighten {
+    fn cost(&self) -> Option<EvidenceCost> {
         Some(EvidenceCost::InMemory)
     }
-    fn eval_index<'a>(
+    fn eval<'a>(
         &'a self,
-        _: &'a BoundExpression,
         rows: Range<u64>,
         _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
@@ -284,7 +309,11 @@ struct PreparedPostings {
 #[derive(Debug)]
 struct Matches(RowSet);
 
-impl crate::plan::PreparedIndex for Matches {
+impl BoundIndex for Matches {
+    fn cost(&self) -> Option<EvidenceCost> {
+        Some(EvidenceCost::InMemory)
+    }
+
     fn eval<'a>(
         &'a self,
         rows: Range<u64>,
@@ -296,12 +325,9 @@ impl crate::plan::PreparedIndex for Matches {
 }
 
 impl SecondaryIndex for PreparedPostings {
-    fn prepare_index(
-        &self,
-        _: &crate::compile::CompiledConjunct,
-    ) -> Option<(EvidenceCost, Box<dyn crate::plan::PreparedIndex>)> {
+    fn bind_index(&self, _: &BoundExpression) -> Option<Box<dyn BoundIndex>> {
         self.preparations.fetch_add(1, Ordering::Relaxed);
-        Some((EvidenceCost::InMemory, Box::new(Matches(self.hits.clone()))))
+        Some(Box::new(Matches(self.hits.clone())))
     }
 }
 

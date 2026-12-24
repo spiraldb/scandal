@@ -2,6 +2,7 @@
 //! A cold source remains a candidate until the worker prices the residual.
 
 use crate::scan::planner::evaluation::FilterCursor;
+use futures::future::BoxFuture;
 use rustc_hash::FxHashSet;
 
 use super::subtree::{BeforeIo, SubtreeAcquisition};
@@ -232,9 +233,44 @@ impl ScanWorker {
                         {
                             let answered: FxHashSet<_> = answers.iter().map(|a| a.idx).collect();
                             for candidate in wave.pending {
-                                if !answered.contains(&candidate.idx)
-                                    && let Some(path) =
+                                let was_answered = answered.contains(&candidate.idx);
+                                if was_answered {
+                                    // Preserve per-field `Plan::Indexed` lookups even when
+                                    // `field_zones` already ran resident zone stats without
+                                    // proving the conjunct. Only skip lowering when the field
+                                    // source explicitly declares no per-field secondary index.
+                                    let already_proven = answers.iter().any(|a| {
+                                        a.idx == candidate.idx && a.progress.proven(candidate.idx)
+                                    });
+                                    let needs_index_lookup = !already_proven
+                                        && match filter.execution.morsel.plan.as_ref() {
+                                            Plan::Struct { fields, .. } => {
+                                                match ScanWorker::preview_field(
+                                                    &program.conjuncts[candidate.idx].eval,
+                                                    fields.dtype(),
+                                                ) {
+                                                    Some(id) => fields.may_have_field_index(id),
+                                                    None => true,
+                                                }
+                                            }
+                                            _ => false,
+                                        };
+                                    if !needs_index_lookup {
+                                        continue;
+                                    }
+                                    if let Some(mut path) =
                                         candidate.resolve(&program, &filter.execution)?
+                                    {
+                                        path.binding.falsify = None;
+                                        path.binding.satisfy = None;
+                                        if path.sources.has_indexes() {
+                                            filter.paths.push(path);
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if let Some(path) =
+                                    candidate.resolve(&program, &filter.execution)?
                                 {
                                     filter.paths.push(path);
                                 }

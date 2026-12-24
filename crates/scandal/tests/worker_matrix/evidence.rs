@@ -93,17 +93,22 @@ impl LeafNode for Page {
 }
 
 /// One-bit membership index for the fixture's only predicate, value > 0.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct PositiveIndex(ReadTarget);
 
 impl SecondaryIndex for PositiveIndex {
-    fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
+    fn bind_index(&self, _: &BoundExpression) -> Option<Box<dyn scandal::plan::BoundIndex>> {
+        Some(Box::new(self.clone()))
+    }
+}
+
+impl scandal::plan::BoundIndex for PositiveIndex {
+    fn cost(&self) -> Option<EvidenceCost> {
         Some(EvidenceCost::RequiresIo { estimated_bytes: 1 })
     }
 
-    fn eval_index<'a>(
+    fn eval<'a>(
         &'a self,
-        _: &'a BoundExpression,
         rows: Range<u64>,
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {

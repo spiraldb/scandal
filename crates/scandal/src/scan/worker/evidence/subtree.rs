@@ -226,13 +226,14 @@ impl ScanWorker {
                 if demand.is_empty() {
                     continue;
                 }
-                let lookup = sources.lookup(&binding.predicate, |source| {
-                    if !binding.can_prepare {
-                        return None;
+                let lookup = sources.lookup(|source| {
+                    if binding.can_prepare {
+                        indexes.get_or_bind(&snapshot.bindings.program, source, idx)
+                    } else {
+                        source
+                            .bind_index(&binding.predicate)
+                            .map(Arc::<dyn crate::plan::BoundIndex>::from)
                     }
-                    indexes
-                        .get_or_prepare(&snapshot.bindings.program, source, idx)
-                        .map(|(cost, index)| (cost, IndexProbe::Prepared(index)))
                 });
                 let cost = sources.cost(&binding.columns);
                 offers.push(Offer::new(

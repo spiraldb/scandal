@@ -98,8 +98,12 @@ impl ZonePruner {
 
     fn advance_conjunct(&mut self, mut c_idx: usize, scheduler: &Arc<IoScheduler>) {
         while c_idx < self.request.open_conjuncts().len() {
-            if self.evidence.zone_stat_cost().is_some()
-                && let Some(proof) = &self.request.open_conjuncts()[c_idx].falsify_proof
+            let conjunct = &self.request.open_conjuncts()[c_idx];
+            if self
+                .evidence
+                .zone_stat_cost(&conjunct.filter_cols)
+                .is_some()
+                && let Some(proof) = &conjunct.falsify_proof
             {
                 let ev = Arc::clone(&self.evidence);
                 let arg = (
@@ -168,34 +172,118 @@ pub(super) fn lookup_rows(
             let mut candidates: Option<RowSet> = None;
             for conjunct in request.open_conjuncts() {
                 for source in indexes {
-                    let answer = match source.prepare_index(conjunct) {
-                        Some((EvidenceCost::InMemory, prepared)) => {
-                            prepared.eval(0..rows, io).await?
-                        }
-                        Some(_) => continue,
-                        None if source.index_cost(&conjunct.eval)
-                            == Some(EvidenceCost::InMemory) =>
-                        {
-                            source.eval_index(&conjunct.eval, 0..rows, io).await?
-                        }
-                        None => continue,
+                    let Some(bound) = source.bind_index(&conjunct.eval) else {
+                        continue;
                     };
-                    if let IndexEvidence::Candidates(hits) | IndexEvidence::Exact(hits) =
-                        answer.within_child(rows)
-                    {
-                        let hits = match candidates.take() {
-                            Some(previous) => previous.intersect(&hits),
-                            None => hits,
-                        };
-                        if hits.is_empty() {
-                            return Ok(Some(hits));
-                        }
-                        candidates = Some(hits);
+                    if bound.cost() != Some(EvidenceCost::InMemory) {
+                        continue;
                     }
-                    break;
+                    let answer = bound.eval(0..rows, io).await?;
+                    match answer.within_child(rows) {
+                        IndexEvidence::Unknown => continue,
+                        IndexEvidence::Candidates(hits) => {
+                            let hits = match candidates.take() {
+                                Some(previous) => previous.intersect(&hits),
+                                None => hits,
+                            };
+                            if hits.is_empty() {
+                                return Ok(Some(hits));
+                            }
+                            candidates = Some(hits);
+                        }
+                        IndexEvidence::Exact(hits) => {
+                            let hits = match candidates.take() {
+                                Some(previous) => previous.intersect(&hits),
+                                None => hits,
+                            };
+                            if hits.is_empty() {
+                                return Ok(Some(hits));
+                            }
+                            candidates = Some(hits);
+                            break;
+                        }
+                    }
                 }
             }
             Ok(candidates)
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::Range;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
+
+    use futures::future::BoxFuture;
+    use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
+    use vortex_error::VortexResult;
+
+    use super::lookup_rows;
+    use crate::compile::EvidenceEvaluator;
+    use crate::io::{IoLimits, IoScheduler};
+    use crate::operator::scan::ScanRequest;
+    use crate::plan::{
+        BoundExpression, BoundIndex, Emit, EvidenceCost, IndexEvidence, IoContext, RowSet,
+        SecondaryIndex, col, eq, lit,
+    };
+
+    #[derive(Debug, Clone)]
+    struct FixedIndex(IndexEvidence);
+
+    impl SecondaryIndex for FixedIndex {
+        fn bind_index(&self, _: &BoundExpression) -> Option<Box<dyn BoundIndex>> {
+            Some(Box::new(self.clone()))
+        }
+    }
+
+    impl BoundIndex for FixedIndex {
+        fn cost(&self) -> Option<EvidenceCost> {
+            Some(EvidenceCost::InMemory)
+        }
+
+        fn eval<'a>(
+            &'a self,
+            _: Range<u64>,
+            _: &'a mut IoContext<'_>,
+        ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
+            let answer = self.0.clone();
+            Box::pin(async move { Ok(answer) })
+        }
+    }
+
+    #[test]
+    fn lookup_rows_continues_past_unknown_and_intersects_candidates() -> VortexResult<()> {
+        let dtype = DType::Struct(
+            StructFields::new(
+                FieldNames::from(["k"]),
+                vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+            ),
+            Nullability::NonNullable,
+        );
+        let filter = eq(col("k"), lit(7_i64)).bind(&dtype)?;
+        let request = Arc::new(
+            ScanRequest::new(Some(filter), Emit::project_all(&dtype))
+                .for_expansion(EvidenceEvaluator::default_session()),
+        );
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+
+        // Unknown from index 0 must NOT short-circuit index 1 (`Candidates`) or index 2 (`Exact`).
+        let indexes: Vec<Arc<dyn SecondaryIndex>> = vec![
+            Arc::new(FixedIndex(IndexEvidence::Unknown)),
+            Arc::new(FixedIndex(IndexEvidence::Candidates(RowSet::from_indices(
+                vec![1, 3, 5],
+            )?))),
+            Arc::new(FixedIndex(IndexEvidence::Exact(RowSet::from_indices(
+                vec![3, 5, 7],
+            )?))),
+        ];
+        let mut task = lookup_rows(indexes, request, 10, &scheduler);
+        let Poll::Ready(res) = task.poll(&mut Context::from_waker(Waker::noop())) else {
+            panic!("in-memory lookup_rows must resolve immediately");
+        };
+        assert_eq!(res?, Some(RowSet::from_indices(vec![3, 5])?));
+        Ok(())
+    }
 }

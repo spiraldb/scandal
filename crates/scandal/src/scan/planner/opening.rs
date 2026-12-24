@@ -19,8 +19,13 @@ use super::resident::ResidentSelection;
 use crate::compile::CompiledConjunct;
 use crate::compile::evidence::{CompiledProof, ProofBatch, ProofColumn, ResidentProof, ZoneFacts};
 use crate::format::ExpansionRequest;
-use crate::plan::{BooleanOperator, FieldOrdinal, IoContext, RowSet, ValueBound, ZoneSource};
+use crate::io::ObjectId;
+use crate::kernel::ObjectLatencyProfile;
+use crate::plan::{
+    BooleanOperator, EvidenceCost, FieldOrdinal, IoContext, RowSet, ValueBound, ZoneSource,
+};
 use crate::scan::EvidencePolicy;
+use crate::scan::scheduling::EvidenceAction;
 
 mod parts;
 #[cfg(test)]
@@ -57,6 +62,23 @@ pub trait ZoneInputs: Sync {
         agg: &AggregateFnRef,
     ) -> Option<Self::Descriptor> {
         Self::supports(&descriptor, agg).then_some(descriptor)
+    }
+
+    /// Backing object for latency-profile and payload-size ROI gating on cold parts.
+    fn cold_object(&self) -> Option<ObjectId> {
+        None
+    }
+
+    /// Estimated physical bytes required to acquire the cold parts of `descriptor`
+    /// (`None` when resident or unknown).
+    fn cold_evidence_bytes(&self, _descriptor: &Self::Descriptor) -> Option<usize> {
+        None
+    }
+
+    /// Estimated payload bytes (`cold_bytes`) that pruning can avoid reading.
+    /// Defaults to `io.scheduler().object_len(object)` when [`Self::cold_object`] is `Some`.
+    fn estimated_payload_bytes(&self, _io: &IoContext<'_>) -> Option<u64> {
+        None
     }
 
     fn column(
@@ -161,10 +183,10 @@ impl<'a, S: ZoneInputs> OpeningEvidence<'a, S> {
             return Ok(None);
         }
         let demand = ZoneDemand {
-            session: self.session,
             live,
             policy: EvidencePolicy::SkipOptionalEvidence,
             width: io.admission_width(Some(request)),
+            session: self.session,
         };
         let Some(column) = self.source.column(&bound.input, &desc, &demand, io).await? else {
             return Ok(None);
@@ -420,6 +442,51 @@ impl<'a, S: ZoneInputs> OpeningEvidence<'a, S> {
         any || !alternative
     }
 
+    fn cold_policy_for(&self, missing: &[usize], io: &IoContext<'_>) -> EvidencePolicy {
+        if self.policy != EvidencePolicy::Adaptive || missing.is_empty() {
+            return self.policy;
+        }
+        let Some(object) = self.source.cold_object() else {
+            return self.policy;
+        };
+        let mut has_cold = false;
+        let mut estimated_bytes = 0usize;
+        for &id in missing {
+            if let Some(desc) = &self.inputs[id].descriptor
+                && !S::resident(desc)
+            {
+                has_cold = true;
+                if let Some(bytes) = self.source.cold_evidence_bytes(desc) {
+                    estimated_bytes = estimated_bytes.saturating_add(bytes);
+                }
+            }
+        }
+        if !has_cold {
+            return self.policy;
+        }
+        let cold_bytes = self
+            .source
+            .estimated_payload_bytes(io)
+            .or_else(|| io.scheduler().object_len(object))
+            .unwrap_or(0);
+        let profile = io
+            .scheduler()
+            .latency_profile(object)
+            .unwrap_or_else(ObjectLatencyProfile::in_memory);
+        let action = EvidenceAction::admit_cold_evidence(
+            self.policy,
+            Some(EvidenceCost::RequiresIo { estimated_bytes }),
+            cold_bytes,
+            profile,
+            io.scheduler().has_io_overlap(),
+        );
+        if action.should_probe() {
+            self.policy
+        } else {
+            EvidencePolicy::SkipOptionalEvidence
+        }
+    }
+
     async fn reject(
         &mut self,
         proof: &Arc<CompiledProof>,
@@ -453,13 +520,22 @@ impl<'a, S: ZoneInputs> OpeningEvidence<'a, S> {
                 missing.push(id);
             }
         }
+        let effective_policy = self.cold_policy_for(&missing, io);
+        if effective_policy == EvidencePolicy::SkipOptionalEvidence {
+            missing.retain(|&id| {
+                bindings[id]
+                    .descriptor
+                    .as_ref()
+                    .is_some_and(|desc| S::resident(desc) || self.source.has_resident_parts(desc))
+            });
+        }
         let budget = io.admission_width(None).min(self.width);
         let width = budget.min(missing.len().max(1));
         let demand = &ZoneDemand {
-            session: self.session,
             live,
-            policy: self.policy,
+            policy: effective_policy,
             width: budget / width,
+            session: self.session,
         };
         if let [id] = missing.as_slice() {
             let input = &bindings[*id];

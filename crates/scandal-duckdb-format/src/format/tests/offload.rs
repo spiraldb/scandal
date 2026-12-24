@@ -73,11 +73,11 @@ fn a_missing_metadata_block_leaves_resident_aggregate_siblings_intact() -> Vorte
     // The cold projected column cannot turn the cached predicate into
     // optional I/O under a policy that permits only resident evidence.
     assert_eq!(
-        source.zone_stat_cost_for(&ColumnSelection::from_paths([FieldPath::from_name("id")])),
+        source.zone_stat_cost(&ColumnSelection::from_paths([FieldPath::from_name("id")])),
         Some(EvidenceCost::InMemory)
     );
     assert!(matches!(
-        source.zone_stat_cost(),
+        source.zone_stat_cost(&ColumnSelection::all()),
         Some(EvidenceCost::RequiresIo { .. })
     ));
     let requests = [minimum("v")?, AggRequest::row_count(), id];

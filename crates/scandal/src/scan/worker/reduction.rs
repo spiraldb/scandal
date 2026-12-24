@@ -39,7 +39,7 @@ impl ScanWorker {
             return Ok(Some((subtree, guard)));
         };
         if let Some(gens) = &subtree_evidence.generations
-            && evidence.zone_stat_cost() == Some(EvidenceCost::InMemory)
+            && evidence.zone_stat_cost_all() == Some(EvidenceCost::InMemory)
         {
             subtree.subtree_context.zone_rechecks.push(ZoneRecheck::new(
                 evidence.clone(),

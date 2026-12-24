@@ -172,6 +172,16 @@ fn manifest_exact_summary_answers_count_null_count_and_nan_count_without_deletes
         table_lazy.exact_summary(&count_all),
         Some(Scalar::from(170_u64))
     );
+    // O(1) row count (`COUNT(*)`) succeeds under any positive summary budget (`>= 1`),
+    // declines `0`, and non-row-count summaries still decline under a finite budget.
+    let row_count = AggRequest::row_count();
+    assert_eq!(
+        table_lazy.exact_summary_with_budget(&row_count, 1),
+        Some(Scalar::from(200_u64))
+    );
+    assert_eq!(table_lazy.exact_summary_with_budget(&row_count, 0), None);
+    assert_eq!(table_lazy.exact_summary_with_budget(&count_all, 1), None);
+    assert_eq!(table_lazy.exact_summary_with_budget(&null_count, 1), None);
     assert_eq!(
         table_lazy.exact_summary(&count_no_nan),
         Some(Scalar::from(160_u64))

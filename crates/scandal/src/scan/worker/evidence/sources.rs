@@ -1,9 +1,8 @@
 //! Collect adjacent capabilities before choosing work. Each zone mask
 //! belongs to one partition. Additional partitions remain on the child.
 use super::*;
-use crate::plan::SecondaryIndex;
+use crate::plan::{BoundIndex, SecondaryIndex};
 use std::convert::Infallible;
-use vortex_array::expr::BoundExpression;
 
 #[derive(Debug, Default)]
 pub(in crate::scan::worker) struct Sources {
@@ -65,7 +64,7 @@ impl Sources {
     }
 
     pub(super) fn cost(&self, columns: &crate::plan::ColumnSelection) -> Option<EvidenceCost> {
-        self.zones.as_ref()?.0.zone_stat_cost_for(columns)
+        self.zones.as_ref()?.0.zone_stat_cost(columns)
     }
 
     pub(super) fn batch(&self, share: bool) -> Option<ProofBatch<'_>> {
@@ -75,16 +74,14 @@ impl Sources {
 
     pub(super) fn lookup(
         &self,
-        predicate: &BoundExpression,
-        mut prepare: impl FnMut(&Arc<dyn SecondaryIndex>) -> Option<(EvidenceCost, IndexProbe)>,
-    ) -> Option<(EvidenceCost, IndexProbe)> {
+        mut bind: impl FnMut(&Arc<dyn SecondaryIndex>) -> Option<Arc<dyn BoundIndex>>,
+    ) -> Option<(EvidenceCost, Arc<dyn BoundIndex>)> {
         self.indexes
             .iter()
             .filter_map(|source| {
-                prepare(source).or_else(|| {
-                    let cost = source.index_cost(predicate)?;
-                    Some((cost, IndexProbe::Direct(source.clone(), predicate.clone())))
-                })
+                let bound = bind(source)?;
+                let cost = bound.cost()?;
+                Some((cost, bound))
             })
             .min_by_key(|(cost, _)| *cost)
     }

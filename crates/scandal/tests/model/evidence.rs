@@ -92,7 +92,7 @@ impl Probe {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct IntegerIndex {
     predicate: BoundExpression,
     partition: Range<usize>,
@@ -102,17 +102,25 @@ struct IntegerIndex {
 }
 
 impl SecondaryIndex for IntegerIndex {
-    fn index_cost(&self, predicate: &BoundExpression) -> Option<EvidenceCost> {
-        (predicate == &self.predicate).then_some(EvidenceCost::InMemory)
+    fn bind_index(
+        &self,
+        predicate: &BoundExpression,
+    ) -> Option<Box<dyn scandal::plan::BoundIndex>> {
+        (predicate == &self.predicate)
+            .then(|| Box::new(self.clone()) as Box<dyn scandal::plan::BoundIndex>)
+    }
+}
+
+impl scandal::plan::BoundIndex for IntegerIndex {
+    fn cost(&self) -> Option<EvidenceCost> {
+        Some(EvidenceCost::InMemory)
     }
 
-    fn eval_index<'a>(
+    fn eval<'a>(
         &'a self,
-        predicate: &'a BoundExpression,
         scope: Range<u64>,
         _io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
-        assert_eq!(predicate, &self.predicate);
         Box::pin(async move {
             let rows: Vec<_> = self
                 .postings

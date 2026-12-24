@@ -15,8 +15,7 @@ use crate::compile::program::ResidualConjuncts;
 use crate::compile::{EvidenceEvaluator, ScanProgram};
 use crate::format::{ExpansionRequest, OpenSnapshot, SubtreeRequest};
 use crate::plan::{
-    ConjunctSatisfaction, DynamicExprUpdates, EvidenceCost, PinnedArcKey, PreparedIndex,
-    SecondaryIndex,
+    BoundIndex, ConjunctSatisfaction, DynamicExprUpdates, PinnedArcKey, SecondaryIndex,
 };
 
 use super::CachedDynamicProofs;
@@ -24,7 +23,6 @@ use super::fields::FieldDemand;
 use super::metadata_aggregates::ResidualAggregateRows;
 
 type PreparedKey = (PinnedArcKey<dyn SecondaryIndex>, usize);
-type Prepared = (EvidenceCost, Arc<dyn PreparedIndex>);
 
 /// One independent cursor over a scan's request. Reuse is local to the driver
 /// advancing it, so dynamic snapshot changes require no global coordination.
@@ -275,37 +273,41 @@ impl Planner {
 }
 
 /// Independent offers from one cursor may execute concurrently. A source
-/// callback must never run while the prepared-index map is locked.
+/// callback must never run while the bound-index map is locked.
+///
+/// Only the bound handle (never its [`crate::plan::EvidenceCost`]) is cached,
+/// so repricing always queries [`BoundIndex::cost`] live.
 #[derive(Default)]
 pub(in crate::scan) struct PreparedIndexes {
-    entries: Mutex<FxHashMap<PreparedKey, Prepared>>,
+    entries: Mutex<FxHashMap<PreparedKey, Option<Arc<dyn BoundIndex>>>>,
 }
 
 impl PreparedIndexes {
     const MAX_PREPARED: usize = 256;
 
-    pub(in crate::scan) fn get_or_prepare(
+    pub(in crate::scan) fn get_or_bind(
         &self,
         program: &ScanProgram,
         evidence: &Arc<dyn SecondaryIndex>,
         idx: usize,
-    ) -> Option<Prepared> {
+    ) -> Option<Arc<dyn BoundIndex>> {
         let key = (PinnedArcKey::new(Arc::clone(evidence)), idx);
         if let Some(cached) = self.entries.lock().get(&key) {
-            return Some(cached.clone());
+            return cached.clone();
         }
-        let (cost, prepared) = evidence.prepare_index(program.conjuncts.get(idx)?)?;
-        let prepared: Prepared = (cost, Arc::from(prepared));
+        let bound = evidence
+            .bind_index(&program.conjuncts.get(idx)?.eval)
+            .map(Arc::<dyn BoundIndex>::from);
         let mut entries = self.entries.lock();
         if let Some(cached) = entries.get(&key) {
-            return Some(cached.clone());
+            return cached.clone();
         }
         // A pinned source can own a whole file. Drop evicted providers
         // outside the lock, just as for a concurrent losing preparation.
         let retired = (entries.len() >= Self::MAX_PREPARED).then(|| std::mem::take(&mut *entries));
-        entries.insert(key, prepared.clone());
+        entries.insert(key, bound.clone());
         drop(entries);
         drop(retired);
-        Some(prepared)
+        bound
     }
 }

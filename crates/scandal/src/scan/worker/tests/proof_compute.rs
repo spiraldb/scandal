@@ -5,7 +5,8 @@ use std::sync::OnceLock;
 use std::thread::{self, ThreadId};
 
 use super::*;
-use crate::compile::evidence::ZoneFacts;
+use crate::compile::evidence::{ProofColumn, ZoneFacts};
+use crate::plan::BoundIndex;
 use crate::scan::EvidenceEvent;
 use crate::{HostMemoryAccountant, SegmentBudget};
 
@@ -36,12 +37,12 @@ impl ZoneSource for Facts {
         self.facts.bounds().clone()
     }
 
-    fn resident_zone_facts(
+    fn resident_proof_column(
         &self,
         _: Option<&BoundExpression>,
-    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+    ) -> VortexResult<Option<ProofColumn>> {
         self.decode();
-        Ok(Some(self.facts.clone()))
+        Ok(Some(ProofColumn::Facts(self.facts.clone())))
     }
 }
 
@@ -184,17 +185,22 @@ impl HostMemoryAccountant for ProbeMemory {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Postings(ReadTarget, RowSet);
 
 impl SecondaryIndex for Postings {
-    fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
+    fn bind_index(&self, _: &BoundExpression) -> Option<Box<dyn BoundIndex>> {
+        Some(Box::new(self.clone()))
+    }
+}
+
+impl BoundIndex for Postings {
+    fn cost(&self) -> Option<EvidenceCost> {
         Some(EvidenceCost::RequiresIo { estimated_bytes: 1 })
     }
 
-    fn eval_index<'a>(
+    fn eval<'a>(
         &'a self,
-        _: &'a BoundExpression,
         _: Range<u64>,
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
@@ -335,13 +341,28 @@ struct PricedPage {
 }
 
 impl SecondaryIndex for PricedPage {
-    fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
+    fn bind_index(&self, _: &BoundExpression) -> Option<Box<dyn BoundIndex>> {
         assert_ne!(
             thread::current().id(),
             self.driver,
             "priced index on issuer"
         );
-        Some(EvidenceCost::RequiresIo { estimated_bytes: 1 })
+        #[derive(Debug)]
+        struct CostOnly(ThreadId);
+        impl BoundIndex for CostOnly {
+            fn cost(&self) -> Option<EvidenceCost> {
+                assert_ne!(thread::current().id(), self.0, "priced index on issuer");
+                Some(EvidenceCost::RequiresIo { estimated_bytes: 1 })
+            }
+            fn eval<'a>(
+                &'a self,
+                _: Range<u64>,
+                _: &'a mut IoContext<'_>,
+            ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
+                Box::pin(async { Ok(IndexEvidence::Unknown) })
+            }
+        }
+        Some(Box::new(CostOnly(self.driver)))
     }
 }
 
@@ -434,5 +455,209 @@ fn preview_observes_peer_commitments_added_while_result_is_held() -> VortexResul
         None,
     )));
     assert_eq!(io.in_flight_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn single_segment_path_evidence_uses_field_zones_without_lowering_field_plans() -> VortexResult<()>
+{
+    let item = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let dtype = DType::Struct(
+        StructFields::new(FieldNames::from(["k"]), vec![item.clone()]),
+        Nullability::NonNullable,
+    );
+    let stats = [1_i64, 2].map(|key| {
+        Some(ZoneStats {
+            min: Some(Scalar::from(key)),
+            max: Some(Scalar::from(key)),
+            null_count: Some(0),
+            nan_count: Some(0),
+            is_exact: true,
+        })
+    });
+    let facts = Arc::new(Facts {
+        facts: Arc::new(ZoneFacts::column(
+            ZoneBounds::Fixed {
+                rows_per_zone: 2,
+                row_count: 4,
+            },
+            root().bind(&item)?,
+            stats.into(),
+        )?),
+        driver: thread::current().id(),
+        decoded: OnceLock::new(),
+    });
+    // Plain `Plan::Struct` (no `Plan::Zoned` / `Plan::Deleted` wrapper): a 1-segment
+    // filter must check `FieldSource::field_zones` before calling `field_plans`, which
+    // panics in `Columns`.
+    let plan = Arc::new(Plan::Struct {
+        row_count: 4,
+        fields: Arc::new(Columns(dtype.clone(), Some(facts))),
+    });
+    let scan = Scan::builder(
+        plan,
+        ScanRequest::new(
+            Some(gt(col("k"), lit(7_i64)).bind(&dtype)?),
+            Emit::project_all(&dtype),
+        ),
+        ScanOrder::RowOrdered,
+    )?
+    .start();
+    let mut worker = scan.worker();
+    let mut emitted = 0usize;
+    for _ in 0..32 {
+        match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                let result = thread::scope(|s| s.spawn(move || work.execute()).join().unwrap());
+                worker.complete(result)?;
+            }
+            ScanWorkerProgress::Batch(_) => emitted += 1,
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Done => break,
+            other => panic!("unexpected progress: {other:?}"),
+        }
+    }
+    assert_eq!(emitted, 0);
+    assert_eq!(worker.stats().static_zones_pruned, 2);
+    Ok(())
+}
+
+#[test]
+fn lazy_field_source_with_field_zones_preserves_per_field_plan_indexed() -> VortexResult<()> {
+    #[derive(Debug)]
+    struct NeverReadLeaf(DType);
+    impl LeafNode for NeverReadLeaf {
+        fn dtype(&self) -> &DType {
+            &self.0
+        }
+        fn row_count(&self) -> u64 {
+            4
+        }
+        fn reads(&self, _: &RowSet, _: &mut Vec<IoRequest>) {
+            panic!("per-field Plan::Indexed should have rejected all rows before reads")
+        }
+        fn decode(
+            &self,
+            _: &RowSet,
+            _: &ReadBuffers,
+            _: &mut DecodeContext<'_>,
+        ) -> VortexResult<ArrayRef> {
+            panic!("per-field Plan::Indexed should have rejected all rows before decode")
+        }
+    }
+
+    #[derive(Debug)]
+    struct RejectAllIndex(Arc<AtomicUsize>);
+    impl SecondaryIndex for RejectAllIndex {
+        fn bind_index(&self, _: &BoundExpression) -> Option<Box<dyn BoundIndex>> {
+            #[derive(Debug)]
+            struct RejectBound(Arc<AtomicUsize>);
+            impl BoundIndex for RejectBound {
+                fn cost(&self) -> Option<EvidenceCost> {
+                    Some(EvidenceCost::InMemory)
+                }
+                fn eval<'a>(
+                    &'a self,
+                    _: Range<u64>,
+                    _: &'a mut IoContext<'_>,
+                ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async { Ok(IndexEvidence::Exact(RowSet::empty())) })
+                }
+            }
+            Some(Box::new(RejectBound(Arc::clone(&self.0))))
+        }
+    }
+
+    #[derive(Debug)]
+    struct LazyIndexedFields {
+        dtype: DType,
+        item: DType,
+        facts: Arc<Facts>,
+        index_hits: Arc<AtomicUsize>,
+    }
+    impl FieldSource for LazyIndexedFields {
+        fn dtype(&self) -> &DType {
+            &self.dtype
+        }
+        fn field_zones(&self, _: &BoundExpression, _: u64) -> Option<Arc<dyn ZoneSource>> {
+            Some(Arc::clone(&self.facts) as Arc<dyn ZoneSource>)
+        }
+        // Intentionally leave `resident_field_plan` as `None` (lazy field lowering).
+        fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+            let mut out = Vec::new();
+            for id in masks.resolve_struct_indices(&self.dtype) {
+                let leaf = Arc::new(Plan::Leaf(Arc::new(NeverReadLeaf(self.item.clone()))));
+                let indexed = Arc::new(Plan::indexed(
+                    leaf,
+                    Arc::new(RejectAllIndex(Arc::clone(&self.index_hits))),
+                ));
+                out.push((id, indexed));
+            }
+            Ok(out)
+        }
+    }
+
+    let item = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let dtype = DType::Struct(
+        StructFields::new(FieldNames::from(["k"]), vec![item.clone()]),
+        Nullability::NonNullable,
+    );
+    // Zone bounds `[1, 10]` do NOT prove or refute `k == 5`, so `field_zones` answers
+    // without proving the conjunct; `Plan::Indexed` from `field_plans` must still run.
+    let stats = [Some(ZoneStats {
+        min: Some(Scalar::from(1_i64)),
+        max: Some(Scalar::from(10_i64)),
+        null_count: Some(0),
+        nan_count: Some(0),
+        is_exact: true,
+    })];
+    let facts = Arc::new(Facts {
+        facts: Arc::new(ZoneFacts::column(
+            ZoneBounds::Fixed {
+                rows_per_zone: 4,
+                row_count: 4,
+            },
+            root().bind(&item)?,
+            stats.into(),
+        )?),
+        driver: thread::current().id(),
+        decoded: OnceLock::new(),
+    });
+    let index_hits = Arc::new(AtomicUsize::new(0));
+    let plan = Arc::new(Plan::Struct {
+        row_count: 4,
+        fields: Arc::new(LazyIndexedFields {
+            dtype: dtype.clone(),
+            item,
+            facts,
+            index_hits: Arc::clone(&index_hits),
+        }),
+    });
+    let scan = Scan::builder(
+        plan,
+        ScanRequest::new(
+            Some(eq(col("k"), lit(5_i64)).bind(&dtype)?),
+            Emit::project_all(&dtype),
+        ),
+        ScanOrder::RowOrdered,
+    )?
+    .start();
+    let mut worker = scan.worker();
+    let mut emitted = 0usize;
+    for _ in 0..32 {
+        match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                let result = thread::scope(|s| s.spawn(move || work.execute()).join().unwrap());
+                worker.complete(result)?;
+            }
+            ScanWorkerProgress::Batch(_) => emitted += 1,
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Done => break,
+            other => panic!("unexpected progress: {other:?}"),
+        }
+    }
+    assert_eq!(emitted, 0);
+    assert_eq!(index_hits.load(Ordering::SeqCst), 1);
     Ok(())
 }

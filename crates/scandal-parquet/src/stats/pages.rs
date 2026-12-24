@@ -16,12 +16,12 @@ use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
-use scandal::compile::evidence::ZoneFacts;
+use scandal::compile::evidence::{ProofColumn, ZoneFacts};
 use scandal::compile::{CompiledConjunct, ZoneStats};
 use scandal::format::{ExpansionRequest, ResidentSelection};
 use scandal::plan::{
-    BoundFieldExt, ColumnSelection, EvidenceCost, FieldOrdinal, IndexEvidence, IoContext,
-    MetadataRequest, PreparedIndex, RowSet, SecondaryIndex, ZoneBounds, ZoneSource,
+    BoundFieldExt, BoundIndex, ColumnSelection, EvidenceCost, FieldOrdinal, IndexEvidence,
+    IoContext, MetadataRequest, RowSet, SecondaryIndex, ZoneBounds, ZoneSource,
 };
 
 use super::ParquetStatsExtractor;
@@ -208,10 +208,10 @@ impl ParquetZoneSource {
         Ok(self.select_pages(conjuncts, None)?.candidates)
     }
 
-    fn proof_input(&self, input: &BoundExpression) -> VortexResult<Option<Arc<ZoneFacts>>> {
-        match self.page_facts(input)? {
-            Some(facts) => Ok(Some(facts)),
-            None => self.resident_zone_facts(Some(input)),
+    fn proof_input(&self, input: &BoundExpression) -> VortexResult<Option<ProofColumn>> {
+        match self.page_column(input)? {
+            Some(col) => Ok(Some(col)),
+            None => self.resident_proof_column(Some(input)),
         }
     }
 
@@ -299,11 +299,11 @@ impl SecondaryIndex for ParquetZoneSource {
     }
 
     fn supports_projected_index(&self) -> bool {
-        // Both paths use ParquetBloomStore::probes to resolve typed names.
+        // `ParquetBloomStore::bind_probes` resolves columns by typed name.
         true
     }
 
-    fn index_cost(&self, predicate: &BoundExpression) -> Option<EvidenceCost> {
+    fn bind_index(&self, predicate: &BoundExpression) -> Option<Box<dyn BoundIndex>> {
         if self
             .prior_offers
             .as_ref()
@@ -311,86 +311,41 @@ impl SecondaryIndex for ParquetZoneSource {
         {
             return None;
         }
-        self.bloom_store
-            .index_cost(self.row_group_idx, &self.schema_map, predicate)
-    }
-
-    fn eval_index<'a>(
-        &'a self,
-        conjunct: &'a BoundExpression,
-        _row_range: Range<u64>,
-        io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
-        Box::pin(async move {
-            if self
-                .prior_offers
-                .as_ref()
-                .is_some_and(|offers| offers.contains(conjunct))
-            {
-                return Ok(IndexEvidence::Unknown);
-            }
-            let source = self.clone();
-            if self
-                .bloom_store
-                .refutes(
-                    self.row_group_idx,
-                    &self.schema_map,
-                    conjunct,
-                    io,
-                    move |leaf| source.rejected_zones(leaf),
-                )
-                .await?
-            {
-                return Ok(IndexEvidence::Candidates(RowSet::empty()));
-            }
-            Ok(IndexEvidence::Unknown)
-        })
-    }
-
-    fn prepare_index(
-        &self,
-        conjunct: &CompiledConjunct,
-    ) -> Option<(EvidenceCost, Box<dyn PreparedIndex>)> {
-        if self
-            .prior_offers
-            .as_ref()
-            .is_some_and(|offers| offers.contains(&conjunct.eval))
-        {
-            return None;
-        }
-        let (cost, probes) = self.bloom_store.prepare_probes(
-            self.row_group_idx,
-            &self.schema_map,
-            &conjunct.eval,
-        )?;
-        Some((
-            cost,
-            Box::new(PreparedParquetBloom {
-                source: self.clone(),
-                probes,
-            }),
-        ))
+        let probes =
+            self.bloom_store
+                .bind_probes(self.row_group_idx, &self.schema_map, predicate)?;
+        Some(Box::new(BoundParquetBloom {
+            source: self.clone(),
+            probes: Arc::from(probes),
+        }))
     }
 }
 
 #[derive(Debug)]
-struct PreparedParquetBloom {
+struct BoundParquetBloom {
     source: ParquetZoneSource,
-    probes: Vec<crate::bloom::PreparedBloomProbe>,
+    probes: Arc<[crate::bloom::BoundBloomProbe]>,
 }
 
-impl PreparedIndex for PreparedParquetBloom {
+impl BoundIndex for BoundParquetBloom {
+    fn cost(&self) -> Option<EvidenceCost> {
+        self.source
+            .bloom_store
+            .probes_cost(self.source.row_group_idx, &self.probes)
+    }
+
     fn eval<'a>(
         &'a self,
         _row_range: Range<u64>,
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         Box::pin(async move {
+            let source = self.source.clone();
             if self
                 .source
                 .bloom_store
-                .refutes_prepared(self.source.row_group_idx, &self.probes, io, |leaf| {
-                    self.source.rejected_zones(leaf)
+                .refutes_prepared(self.source.row_group_idx, &self.probes, io, move |leaf| {
+                    source.rejected_zones(leaf)
                 })
                 .await?
             {
@@ -418,12 +373,14 @@ impl ZoneSource for ParquetZoneSource {
         }
     }
 
-    fn resident_zone_facts(
+    fn resident_proof_column(
         &self,
         input: Option<&BoundExpression>,
-    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+    ) -> VortexResult<Option<ProofColumn>> {
         let Some(input) = input else {
-            return Ok(Some(Arc::new(ZoneFacts::rows(self.zone_bounds()))));
+            return Ok(Some(ProofColumn::Facts(Arc::new(ZoneFacts::rows(
+                self.zone_bounds(),
+            )))));
         };
         let Some((leaf, field)) = self.resolve_stat_leaf(input)? else {
             return Ok(None);
@@ -436,7 +393,7 @@ impl ZoneSource for ParquetZoneSource {
             input.clone(),
             vec![Some(stat)],
         )?);
-        Ok(Some(facts))
+        Ok(Some(ProofColumn::Facts(facts)))
     }
 
     fn zone_ranking_hints(

@@ -480,11 +480,14 @@ fn bloom_filter_1rtt_and_2rtt_arrow_sbbf_and_signed_zero_pruning() -> VortexResu
 
     // `tiny == 25` sits INSIDE min..max `[10, 30]`, so min/max CANNOT prune it — ONLY 2-RTT `ArrowSbbf` prunes it!
     let eq_absent = bound::eq(bound::col("tiny", root_dt.clone()), bound::lit(25_i8));
+    let bound_absent = zone_src
+        .bind_index(&eq_absent)
+        .ok_or_else(|| vortex_err!("expected bound bloom index"))?;
     let mut node_io = IoContext::new(&scope, &mut io_sess);
     let (answer, gets, _) = run_sans_io(
         &scheduler,
         &file_bytes,
-        zone_src.eval_index(&eq_absent, 0..3, &mut node_io),
+        bound_absent.eval(0..3, &mut node_io),
     )?;
     assert_eq!(
         answer,
@@ -503,11 +506,14 @@ fn bloom_filter_1rtt_and_2rtt_arrow_sbbf_and_signed_zero_pruning() -> VortexResu
         bound::col("flt", root_dt),
         bound::lit(0.0_f64),
     );
+    let bound_pos_zero = zone_src
+        .bind_index(&eq_pos_zero)
+        .ok_or_else(|| vortex_err!("expected bound bloom index"))?;
     let mut node_io2 = IoContext::new(&scope, &mut io_sess);
     let (answer, gets, _) = run_sans_io(
         &scheduler,
         &file_bytes,
-        zone_src.eval_index(&eq_pos_zero, 0..3, &mut node_io2),
+        bound_pos_zero.eval(0..3, &mut node_io2),
     )?;
     assert_eq!(gets, 1, "A known filter length needs only one read");
     assert_eq!(
@@ -982,9 +988,12 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
     // `zone_bounds()` uses `OffsetIndex` only and must NOT eagerly decode `ColumnIndex` stats.
     assert_eq!(key_pages.zone_bounds().len(), 2);
     assert!(key_pages.zone_ranking_hints(&rank, &[1]).is_none());
-    let table = key_pages
-        .resident_zone_table(&bound::root(dtype))?
-        .ok_or_else(|| vortex_err!("missing columnar page table"))?;
+    let scandal::compile::evidence::ProofColumn::Table { table, .. } = key_pages
+        .resident_proof_column(Some(&bound::root(dtype)))?
+        .ok_or_else(|| vortex_err!("missing columnar page table"))?
+    else {
+        vortex_bail!("expected ProofColumn::Table");
+    };
     let mut exec_ctx = session.create_execution_ctx();
     let max_col = table
         .proof_column(&Max.bind(NumericalAggregateOpts::default()), &mut exec_ctx)?
@@ -1084,7 +1093,7 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
         FieldOrdinal(0),
         Max.bind(NumericalAggregateOpts::default()),
     )?;
-    let facts = scoped
+    let facts = (&scoped as &dyn ZoneSource)
         .resident_zone_facts(Some(&key))?
         .ok_or_else(|| vortex_err!("missing key facts"))?;
     let clipped = scoped.window(100..150);
@@ -1109,7 +1118,7 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
             .zone_ranking_hints(&MetadataRequest::Exact(max.clone()), &[0])
             .is_none()
     );
-    let clipped_facts = clipped_pages
+    let clipped_facts = (&clipped_pages as &dyn ZoneSource)
         .resident_zone_facts(key_max.input())?
         .ok_or_else(|| vortex_err!("missing window facts"))?;
     assert_eq!(
@@ -1252,11 +1261,11 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
         Some(PValue::I32(1597))
     );
     assert!(
-        scoped
+        (scoped.as_ref() as &dyn ZoneSource)
             .resident_zone_facts(Some(&bound::root(projected)))?
             .is_none()
     );
-    let reused = scoped
+    let reused = (scoped.as_ref() as &dyn ZoneSource)
         .resident_zone_facts(max.input())?
         .ok_or_else(|| vortex_err!("lost key facts"))?;
     assert_eq!(facts.partials(&max, &one), [answer]);

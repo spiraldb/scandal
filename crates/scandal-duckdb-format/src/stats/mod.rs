@@ -15,6 +15,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
 
 use scandal::compile::ZoneStats;
+use scandal::compile::evidence::{ProofColumn, ZoneFacts};
 use scandal::io::ObjectId;
 use scandal::plan::{
     AggRequest, BoundFieldExt, ColumnSelection, EvidenceCost, FieldMaskExt, FieldOrdinal,
@@ -145,20 +146,37 @@ impl DuckDbRowGroupEvidence {
         ZoneStats::bind_stat_array(&[Some(st)], &self.bounds, input.dtype(), agg, stat_dtype)
     }
 
-    async fn ensure_segments(&self, col: FieldOrdinal, io: &mut IoContext<'_>) -> VortexResult<()> {
-        if let Some(object) = self.object_id
-            && !self.col_cache.read().contains_key(&col)
-            && self.table.columns.get(col.0).is_some()
-            && !self
-                .table
-                .has_cached_column_segments(self.row_group_idx, col.0)
-        {
+    async fn ensure_columns(
+        &self,
+        cols: &[FieldOrdinal],
+        io: &mut IoContext<'_>,
+    ) -> VortexResult<()> {
+        let Some(object) = self.object_id else {
+            return Ok(());
+        };
+        let missing: Vec<usize> = {
+            let cache = self.col_cache.read();
+            let mut missing = Vec::new();
+            for &col in cols {
+                if !cache.contains_key(&col)
+                    && self.table.columns.get(col.0).is_some()
+                    && !self
+                        .table
+                        .has_cached_column_segments(self.row_group_idx, col.0)
+                    && !missing.contains(&col.0)
+                {
+                    missing.push(col.0);
+                }
+            }
+            missing
+        };
+        if !missing.is_empty() {
             self.table
                 .resolve_columns(
                     &self.meta_store,
                     object,
                     self.row_group_idx,
-                    Arc::from([col.0]),
+                    Arc::from(missing),
                     io,
                 )
                 .await?;
@@ -199,7 +217,77 @@ impl DuckDbRowGroupEvidence {
     }
 }
 
+/// Driver-safe resident snapshot of [`DuckDbRowGroupEvidence`] that serves only
+/// already-cached column stats from `col_cache` without ever parsing descriptors
+/// synchronously on the scan driver thread. Uncached columns return `Ok(None)` so
+/// callers fall back cleanly to batched compute-thread `bind_zone_stats`.
+#[derive(Debug)]
+struct DuckDbCachedSnapshot(DuckDbRowGroupEvidence);
+
+impl ZoneSource for DuckDbCachedSnapshot {
+    fn known_zone_bounds(&self) -> Option<ZoneBounds> {
+        Some(self.0.bounds.clone())
+    }
+
+    fn zone_bounds(&self) -> ZoneBounds {
+        self.0.bounds.clone()
+    }
+
+    fn zone_stat_cost(&self, columns: &ColumnSelection) -> Option<EvidenceCost> {
+        self.0.zone_stat_cost(columns)
+    }
+
+    fn resident_proof_column(
+        &self,
+        input: Option<&BoundExpression>,
+    ) -> VortexResult<Option<ProofColumn>> {
+        let Some(input) = input else {
+            return Ok(Some(ProofColumn::Facts(Arc::new(ZoneFacts::rows(
+                self.0.bounds.clone(),
+            )))));
+        };
+        let Some(col) = input.physical_field(&self.0.table.struct_dtype) else {
+            return Ok(None);
+        };
+        let Some(Some(stats)) = self.0.col_cache.read().get(&col).cloned() else {
+            return Ok(None);
+        };
+        Ok(Some(ProofColumn::Facts(Arc::new(ZoneFacts::column(
+            self.0.bounds.clone(),
+            input.clone(),
+            vec![Some(stats)],
+        )?))))
+    }
+}
+
 impl ZoneSource for DuckDbRowGroupEvidence {
+    fn resident_snapshot(&self) -> Option<Arc<dyn ZoneSource>> {
+        Some(Arc::new(DuckDbCachedSnapshot(self.clone())))
+    }
+
+    fn resident_proof_column(
+        &self,
+        input: Option<&BoundExpression>,
+    ) -> VortexResult<Option<ProofColumn>> {
+        let Some(input) = input else {
+            return Ok(Some(ProofColumn::Facts(Arc::new(ZoneFacts::rows(
+                self.bounds.clone(),
+            )))));
+        };
+        let Some(col) = input.physical_field(&self.table.struct_dtype) else {
+            return Ok(None);
+        };
+        match self.try_column_zone_stats_sync(col) {
+            Ok(Some(stats)) => Ok(Some(ProofColumn::Facts(Arc::new(ZoneFacts::column(
+                self.bounds.clone(),
+                input.clone(),
+                vec![Some(stats)],
+            )?)))),
+            Ok(None) | Err(MetaReadError::NeedBlock(_)) => Ok(None),
+            Err(MetaReadError::Corrupt(err)) => Err(err),
+        }
+    }
+
     fn resident_aggregates(
         self: Arc<Self>,
         requests: &[AggRequest],
@@ -236,11 +324,7 @@ impl ZoneSource for DuckDbRowGroupEvidence {
         self.bounds.clone()
     }
 
-    fn zone_stat_cost(&self) -> Option<EvidenceCost> {
-        self.zone_stat_cost_for(&ColumnSelection::all())
-    }
-
-    fn zone_stat_cost_for(&self, columns: &ColumnSelection) -> Option<EvidenceCost> {
+    fn zone_stat_cost(&self, columns: &ColumnSelection) -> Option<EvidenceCost> {
         if self.object_id.is_none() {
             return Some(EvidenceCost::InMemory);
         }
@@ -295,23 +379,29 @@ impl ZoneSource for DuckDbRowGroupEvidence {
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
         Box::pin(async move {
-            let mut out = Vec::with_capacity(requests.len());
-            for req in requests {
-                let Some(col) = req.input.physical_field(&self.table.struct_dtype) else {
-                    out.push(None);
-                    continue;
-                };
-                self.ensure_segments(col, io).await?;
-                let source = self.clone();
-                let input = req.input.clone();
-                let agg = req.agg.clone();
-                let stat_dtype = req.stat_dtype.clone();
-                out.push(
-                    io.compute(move |_| source.bind_resident(&input, &agg, &stat_dtype))
-                        .await?,
-                );
+            if requests.is_empty() {
+                return Ok(Vec::new());
             }
-            Ok(out)
+            let needed_cols: Vec<FieldOrdinal> = requests
+                .iter()
+                .filter_map(|req| req.input.physical_field(&self.table.struct_dtype))
+                .collect();
+            if needed_cols.is_empty() {
+                return Ok(vec![None; requests.len()]);
+            }
+            self.ensure_columns(&needed_cols, io).await?;
+            let source = self.clone();
+            let owned: Vec<_> = requests
+                .iter()
+                .map(|req| (req.input.clone(), req.agg.clone(), req.stat_dtype.clone()))
+                .collect();
+            io.compute(move |_| {
+                owned
+                    .iter()
+                    .map(|(input, agg, stat_dtype)| source.bind_resident(input, agg, stat_dtype))
+                    .collect()
+            })
+            .await
         })
     }
 
@@ -322,27 +412,44 @@ impl ZoneSource for DuckDbRowGroupEvidence {
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
         Box::pin(async move {
-            let mut out = Vec::with_capacity(reqs.len());
-            for req in reqs {
-                let col = match self.aggregate_input(req, live_zones) {
-                    Break(answer) => {
-                        out.push(answer);
-                        continue;
-                    }
-                    Continue(col) => col,
-                };
-                self.ensure_segments(col, io).await?;
-                let source = self.clone();
-                let req = req.clone();
-                out.push(
-                    io.compute(move |_| {
-                        let stats = source.column_zone_stats(col)?;
-                        Ok(source.aggregate_column(&req, stats.as_ref()))
-                    })
-                    .await?,
-                );
+            if reqs.is_empty() {
+                return Ok(Vec::new());
             }
-            Ok(out)
+            let mut needed_cols = Vec::new();
+            let mut resolved = Vec::with_capacity(reqs.len());
+            for req in reqs {
+                match self.aggregate_input(req, live_zones) {
+                    Break(answer) => resolved.push(Break(answer)),
+                    Continue(col) => {
+                        needed_cols.push(col);
+                        resolved.push(Continue((col, req.clone())));
+                    }
+                }
+            }
+            if needed_cols.is_empty() {
+                return Ok(resolved
+                    .into_iter()
+                    .map(|entry| match entry {
+                        Break(answer) => answer,
+                        Continue(_) => unreachable!(),
+                    })
+                    .collect());
+            }
+            self.ensure_columns(&needed_cols, io).await?;
+            let source = self.clone();
+            io.compute(move |_| {
+                resolved
+                    .into_iter()
+                    .map(|entry| match entry {
+                        Break(answer) => Ok(answer),
+                        Continue((col, req)) => {
+                            let stats = source.column_zone_stats(col)?;
+                            Ok(source.aggregate_column(&req, stats.as_ref()))
+                        }
+                    })
+                    .collect()
+            })
+            .await
         })
     }
 }

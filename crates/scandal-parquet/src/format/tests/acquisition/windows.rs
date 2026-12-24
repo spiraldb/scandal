@@ -156,12 +156,17 @@ fn discharged_group_skips_cold_indexes_but_preserves_requested_cuts() -> VortexR
             target_morsel_rows: (!coarse).then_some(16),
             ..ScanHints::default()
         });
-        let scan = Scan::open_with_scheduler(
+        let scan = Scan::builder_with_scheduler(
             Arc::new(Plan::Lazy(Arc::new(file.clone()))),
             request,
             scheduler,
             ScanOrder::RowOrdered,
-        )?;
+        )?
+        .with_options(
+            scandal::operator::scan::ScanOptions::new()
+                .with_evidence_policy(scandal::operator::scan::EvidencePolicy::WaitForEvidence),
+        )
+        .start();
         let trace = Trace::drive(&scan, object, bytes.clone(), |_| {})?;
         assert_eq!(trace.payload, (32..128).collect::<Vec<_>>());
         for (id, group) in file.metadata().row_groups().iter().enumerate() {
@@ -191,6 +196,104 @@ fn discharged_group_skips_cold_indexes_but_preserves_requested_cuts() -> VortexR
             }
         }
     }
+
+    // Under Adaptive on high-TTFB S3, mandatory projected OffsetIndex needs (target_morsel_rows)
+    // are still honored even on a tiny row group.
+    let (scheduler, object, file) = open_file(&bytes, ObjectLatencyProfile::object_store(), false)?;
+    let dtype = file.dtype();
+    let request = ScanRequest::project_columns(
+        dtype,
+        Some(bound::gt_eq(
+            bound::col("id", dtype.clone()),
+            bound::lit(32_u64),
+        )),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
+    )?
+    .with_hints(ScanHints {
+        target_morsel_rows: Some(16),
+        ..ScanHints::default()
+    });
+    let scan = Scan::open_with_scheduler(
+        Arc::new(Plan::Lazy(Arc::new(file.clone()))),
+        request,
+        scheduler,
+        ScanOrder::RowOrdered,
+    )?;
+    let trace = Trace::drive(&scan, object, bytes, |_| {})?;
+    assert_eq!(trace.payload, (32..128).collect::<Vec<_>>());
+    let payload_offsets = file
+        .metadata()
+        .row_group(0)
+        .column(1)
+        .offset_index_range()
+        .ok_or_else(|| vortex_err!("missing payload offsets"))?;
+    assert!(
+        trace.touches(payload_offsets),
+        "mandatory projected OffsetIndex must still be fetched on S3 under Adaptive"
+    );
+
+    // P1-3 regression: when the filter column's OffsetIndex is already cached in `base_pi`
+    // while its ColumnIndex and a projected column's OffsetIndex (`batch.later`) are cold,
+    // high-TTFB S3 ROI gating may skip the cold ColumnIndex (`batch.proofs`) but must still
+    // fetch the mandatory projected OffsetIndex from `batch.later`.
+    let single_rg = super::write_keys(UInt64Array::from_iter_values(0..64), 64)?;
+    let (scheduler, object, file) =
+        open_file(&single_rg, ObjectLatencyProfile::object_store(), false)?;
+    let dtype = file.dtype();
+    let warm_key_offsets = ScanRequest::project_columns(
+        dtype,
+        None,
+        ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
+    )?
+    .with_hints(ScanHints {
+        target_morsel_rows: Some(16),
+        ..ScanHints::default()
+    });
+    let warm_scan = Scan::open_with_scheduler(
+        Arc::new(Plan::Lazy(Arc::new(file.clone()))),
+        warm_key_offsets,
+        Arc::clone(&scheduler),
+        ScanOrder::RowOrdered,
+    )?;
+    let _ = Trace::drive(&warm_scan, object, single_rg.clone(), |_| {})?;
+
+    let filtered = ScanRequest::project_columns(
+        dtype,
+        Some(bound::gt_eq(
+            bound::col("id", dtype.clone()),
+            bound::lit(32_u64),
+        )),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
+    )?
+    .with_hints(ScanHints {
+        target_morsel_rows: Some(16),
+        ..ScanHints::default()
+    });
+    let scan = Scan::open_with_scheduler(
+        Arc::new(Plan::Lazy(Arc::new(file.clone()))),
+        filtered,
+        scheduler,
+        ScanOrder::RowOrdered,
+    )?;
+    let trace = Trace::drive(&scan, object, single_rg, |_| {})?;
+    assert_eq!(trace.payload, (32..64).collect::<Vec<_>>());
+    let rg0 = file.metadata().row_group(0);
+    let key_stats = rg0
+        .column(0)
+        .column_index_range()
+        .ok_or_else(|| vortex_err!("missing key column index"))?;
+    let payload_offsets = rg0
+        .column(1)
+        .offset_index_range()
+        .ok_or_else(|| vortex_err!("missing payload offsets"))?;
+    assert!(
+        !trace.touches(key_stats),
+        "cold filter ColumnIndex on tiny S3 row group should be skipped by ROI gate"
+    );
+    assert!(
+        trace.touches(payload_offsets),
+        "mandatory deferred payload OffsetIndex (`batch.later`) must still be fetched"
+    );
     Ok(())
 }
 

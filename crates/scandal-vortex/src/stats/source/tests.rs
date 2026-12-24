@@ -223,9 +223,11 @@ fn clipped_resident_table_binds_bounds_before_projecting_counts() -> VortexResul
             counts.func().clone(),
         ]),
     );
-    let table = source
-        .resident_zone_table(counts.input().unwrap())?
-        .unwrap();
+    let scandal::compile::evidence::ProofColumn::Table { table, .. } =
+        source.resident_proof_column(counts.input())?.unwrap()
+    else {
+        panic!("expected ProofColumn::Table");
+    };
     let mut ctx = source.session.create_execution_ctx();
     for (stat, expected) in [
         (Stat::Min, [Some(4_i64), Some(8), Some(12)]),
@@ -292,6 +294,10 @@ fn clipped_counts_use_identical_coordinates_for_proofs_ranking_and_partials() ->
     assert_eq!(partials, exact);
     let facts = source.resident_zone_facts(counts.input())?.unwrap();
     assert_eq!(facts.partials(&counts, &live), exact);
+    // Clipped `WindowTable::stats` intentionally avoids unpacking unrelated zones;
+    // warming full-table stats via `root` enables `zone_ranking_hints` on both views.
+    assert!(source.zone_ranking_hints(&ranking, &[0]).is_none());
+    let _ = (&root as &dyn ZoneSource).resident_zone_facts(counts.input())?;
     assert_eq!(
         source.zone_ranking_hints(&ranking, &[1, 0, 2, 3]).unwrap(),
         [Some(Scalar::from(0_u64)), None, None, None],

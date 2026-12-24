@@ -209,6 +209,10 @@ impl FieldSource for ParquetRowGroupFieldSource {
         self.cached_fields.try_read()?.get(&field.0).cloned()
     }
 
+    fn may_have_field_index(&self, _field: FieldOrdinal) -> bool {
+        false
+    }
+
     fn dtype(&self) -> &DType {
         self.shared.schema_map.vortex_dtype()
     }

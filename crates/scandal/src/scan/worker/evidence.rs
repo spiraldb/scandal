@@ -16,22 +16,8 @@ use crate::scan::EvidenceEvent;
 use crate::scan::EvidencePolicy;
 use crate::scan::planner::{CachedDynamicProofs, EvidenceBinding, EvidenceScope};
 use crate::scan::scheduling::BindingTrace;
-use crate::scan::scheduling::{Acquisition, EvidencePlan, EvidenceQueue, IndexProbe};
-use futures::future::BoxFuture;
+use crate::scan::scheduling::{Acquisition, EvidencePlan, EvidenceQueue};
 use resident::FieldJob;
-
-impl IndexProbe {
-    fn probe<'a>(
-        &'a self,
-        rows: Range<u64>,
-        io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
-        match self {
-            Self::Direct(source, predicate) => source.eval_index(predicate, rows, io),
-            Self::Prepared(index) => index.eval(rows, io),
-        }
-    }
-}
 
 struct PathCandidate {
     // None while a preceding field proof can still settle this predicate.
@@ -122,7 +108,7 @@ impl ScanWorker {
             return Ok(());
         }
         if matches!(execution.morsel.plan.as_ref(), Plan::Struct { .. })
-            && path.is_none_or(|path| path.parts().len() > 1)
+            && path.is_none_or(|path| !path.parts().is_empty())
             && let Some(binding) = self.planner.evidence_binding(
                 c_idx,
                 EvidenceScope::Root,
@@ -266,7 +252,11 @@ impl ComputeSnapshot {
             if residuals.covers(c_idx) || generation != self.generation(c_idx) {
                 continue;
             }
-            let lookup = sources.lookup(&binding.predicate, |_| None);
+            let lookup = sources.lookup(|source| {
+                source
+                    .bind_index(&binding.predicate)
+                    .map(Arc::<dyn crate::plan::BoundIndex>::from)
+            });
             let offer = Offer::new(c_idx, generation, binding, zones, lookup, policy, |_| {
                 InputPreview::collect(
                     &execution.morsel.plan,
@@ -390,7 +380,7 @@ impl ScanWorker {
                                     id: plan.decision_id,
                                 });
                             }
-                            lookup = Some(probe.probe(row_range.clone(), io).await?);
+                            lookup = Some(probe.eval(row_range.clone(), io).await?);
                         }
                         Ok(())
                     };

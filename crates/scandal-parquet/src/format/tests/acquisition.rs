@@ -479,7 +479,7 @@ fn adaptive_probe_prices_the_extra_round_trip_for_an_isolated_group() -> VortexR
         .start();
         let trace = Trace::drive(&scan, object, bytes.clone(), |_| {})?;
         assert!(trace.payload.is_empty());
-        trace.check_reads(&metadata, probe, true)?;
+        trace.check_reads(&metadata, probe, probe)?;
     }
     Ok(())
 }

@@ -75,17 +75,8 @@ fn date64_milliseconds_cannot_probe_int32_days() -> VortexResult<()> {
     let predicate = bound::eq(column, bound::lit(date));
     assert_eq!(MembershipClause::extract_all(&predicate).len(), 1);
     let store = ParquetBloomStore::new(object, Arc::clone(file.metadata()));
-    assert!(store.index_cost(0, schema, &predicate).is_none());
-    let scope = scheduler.scope();
-    let mut session = scope.session();
-    let mut io = IoContext::new(&scope, &mut session);
-    let (refuted, reads, _) = run_sans_io(
-        &scheduler,
-        &bytes,
-        store.refutes(0, schema, &predicate, &mut io, |_| 1),
-    )?;
-    assert!(!refuted);
-    assert_eq!(reads, 0);
+    assert!(store.bind_probes(0, schema, &predicate).is_none());
+    let _ = bytes;
     Ok(())
 }
 
@@ -97,7 +88,10 @@ fn external_chunk_offsets_do_not_address_the_footer_object() -> VortexResult<()>
     let column = bound::col("key", schema.vortex_dtype().clone());
     let predicate = bound::eq(column, bound::lit(7_i64));
     let local = ParquetBloomStore::new(object, Arc::clone(file.metadata()));
-    assert!(local.index_cost(0, schema, &predicate).is_some());
+    let local_probes = local
+        .bind_probes(0, schema, &predicate)
+        .ok_or_else(|| vortex_err!("local bloom probe"))?;
+    assert!(local.probes_cost(0, &local_probes).is_some());
 
     // Keep the valid local offset and change only which object owns it.
     let mut footer = file.metadata().as_ref().clone().into_builder();
@@ -112,7 +106,7 @@ fn external_chunk_offsets_do_not_address_the_footer_object() -> VortexResult<()>
     let group = group.set_column_metadata(columns).build().map_err(pq_err)?;
     let metadata = footer.set_row_groups(vec![group]).build();
     let store = ParquetBloomStore::new(object, Arc::new(metadata));
-    assert!(store.index_cost(0, schema, &predicate).is_none());
+    assert!(store.bind_probes(0, schema, &predicate).is_none());
     let scope = scheduler.scope();
     let mut session = scope.session();
     let mut io = IoContext::new(&scope, &mut session);

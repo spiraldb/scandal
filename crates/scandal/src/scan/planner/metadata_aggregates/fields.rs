@@ -166,7 +166,7 @@ impl FieldBatches {
                         .exact_rows()
                         .is_none_or(|rows| plan.row_domain().exact_rows() != Some(rows))
                     || !data.proves_all_rows_visible()
-                    || evidence.zone_stat_cost() != Some(EvidenceCost::InMemory)
+                    || evidence.zone_stat_cost_all() != Some(EvidenceCost::InMemory)
                 {
                     continue;
                 }

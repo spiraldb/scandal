@@ -10,7 +10,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use super::SchemaProjection;
-use crate::compile::evidence::{ZoneFacts, ZoneTable};
+use crate::compile::evidence::ProofColumn;
 use crate::compile::{ScanMasks, ZoneStats};
 use crate::plan::combinators::scalar_to_exact_zone_stats;
 use crate::plan::{
@@ -149,7 +149,7 @@ impl ZoneSource for ProjectedZoneSource {
         } else if has_constant
             && (self.source.resident_snapshot().is_some()
                 || self.source.known_zone_bounds().is_some()
-                || self.source.zone_stat_cost() == Some(EvidenceCost::InMemory))
+                || self.source.zone_stat_cost_all() == Some(EvidenceCost::InMemory))
         {
             None
         } else {
@@ -186,12 +186,12 @@ impl ZoneSource for ProjectedZoneSource {
         Some(Arc::new(Self::new(windowed, Arc::clone(&self.projection))))
     }
 
-    fn resident_zone_facts(
+    fn resident_proof_column(
         &self,
         input: Option<&BoundExpression>,
-    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+    ) -> VortexResult<Option<ProofColumn>> {
         let Some(input) = input else {
-            return self.source.resident_zone_facts(None);
+            return self.source.resident_proof_column(None);
         };
         if let Some((val, _)) = self.projection.constant_column_for_expr(input) {
             let Some(bounds) = self
@@ -204,28 +204,19 @@ impl ZoneSource for ProjectedZoneSource {
             let Some(stats) = Self::constant_zone_stats(&val, &bounds) else {
                 return Ok(None);
             };
-            return ZoneFacts::column(bounds, input.clone(), stats).map(|f| Some(Arc::new(f)));
+            return crate::compile::evidence::ZoneFacts::column(bounds, input.clone(), stats)
+                .map(|f| Some(ProofColumn::Facts(Arc::new(f))));
         }
         let Some(phys_input) = self.projection.rebind_expr_to_physical(input) else {
             return Ok(None);
         };
-        let Some(facts) = self.source.resident_zone_facts(Some(&phys_input))? else {
+        let Some(col) = self.source.resident_proof_column(Some(&phys_input))? else {
             return Ok(None);
         };
-        if !facts.describes(&phys_input) {
+        if !col.describes(&phys_input) {
             return Ok(None);
         }
-        Ok(Some(Arc::new(facts.for_field(input))))
-    }
-
-    fn resident_zone_table(
-        &self,
-        input: &BoundExpression,
-    ) -> VortexResult<Option<Arc<dyn ZoneTable>>> {
-        let Some(phys_input) = self.projection.rebind_expr_to_physical(input) else {
-            return Ok(None);
-        };
-        self.source.resident_zone_table(&phys_input)
+        Ok(Some(col.for_field(input)))
     }
 
     fn requires_fine_zones(&self) -> bool {
@@ -348,9 +339,9 @@ impl ZoneSource for ProjectedZoneSource {
         })
     }
 
-    fn zone_stat_cost_for(&self, columns: &ColumnSelection) -> Option<EvidenceCost> {
+    fn zone_stat_cost(&self, columns: &ColumnSelection) -> Option<EvidenceCost> {
         if columns.is_empty() {
-            return self.source.zone_stat_cost_for(columns);
+            return self.source.zone_stat_cost(columns);
         }
         let table = self.projection.table_dtype();
         let physical = self.projection.physical_dtype();
@@ -393,12 +384,8 @@ impl ZoneSource for ProjectedZoneSource {
             None
         } else {
             let phys_sel = ScanMasks::masks_to_column_selection(&unchanged_masks, Some(physical));
-            self.source.zone_stat_cost_for(&phys_sel)
+            self.source.zone_stat_cost(&phys_sel)
         };
         phys_cost.or_else(|| has_constant.then_some(EvidenceCost::InMemory))
-    }
-
-    fn zone_stat_cost(&self) -> Option<EvidenceCost> {
-        self.source.zone_stat_cost()
     }
 }
