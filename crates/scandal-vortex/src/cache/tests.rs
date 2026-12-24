@@ -11,8 +11,8 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::{DEFAULT_TRANSIENT_DECODED_BUDGET_BYTES, DecodedSegmentCache, SegmentCacheTier};
-use crate::io::ObjectId;
-use crate::kernel::RowSet;
+use scandal::io::ObjectId;
+use scandal::kernel::RowSet;
 
 fn shard_ids(shard: usize) -> impl Iterator<Item = u32> {
     (0_u32..).filter(move |&id| DecodedSegmentCache::shard_idx((ObjectId(0), id)) == shard)

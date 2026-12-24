@@ -28,13 +28,19 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
             SeekGranularity::Row
         }
 
-        fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+        fn reads(
+            &self,
+            rows: &RowSet,
+            _: &crate::plan::ReadBuffers,
+            out: &mut Vec<IoRequest>,
+        ) -> VortexResult<crate::plan::ReadDiscovery> {
             if !rows.is_empty() {
                 out.push(IoRequest::new(
                     ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len)),
                     IoIntent::Fetch(FetchPriority::Normal),
                 ));
             }
+            Ok(crate::plan::ReadDiscovery::Complete)
         }
 
         fn decode(

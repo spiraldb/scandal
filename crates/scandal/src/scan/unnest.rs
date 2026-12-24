@@ -30,7 +30,6 @@ use crate::compile::{
     CompiledConjunct, CompiledUnnest, EvidenceEvaluator, ScanProgram, apply_bound_rebound,
     rebind_bound_expr,
 };
-use crate::io::IoRequest;
 use crate::plan::{
     FieldMaskExt, FieldOrdinal, IoContext, ListSelection, Plan, ReadBuffers, RowSet, UnnestSpec,
     ZoneBounds, ZoneSource,
@@ -297,6 +296,7 @@ pub(crate) fn retain_parent_buffers_for_next_page(
         return;
     }
     let mut parent_reqs = Vec::new();
+    let mut scan_reads = super::compute::ScanReads::new(&buffers, &mut parent_reqs);
     if execution
         .collect_reads_with_masks(
             program,
@@ -304,7 +304,7 @@ pub(crate) fn retain_parent_buffers_for_next_page(
             &rem_parents,
             &cu.masks.parent_masks,
             true,
-            &mut parent_reqs,
+            &mut scan_reads,
         )
         .is_err()
     {
@@ -808,7 +808,7 @@ pub(crate) fn collect_unnest_project_reads(
     target: &UnnestListTarget,
     final_plan: &UnnestFinalPlan,
     cu: &CompiledUnnest,
-    out: &mut Vec<IoRequest>,
+    out: &mut impl crate::scan::compute::DecodeInputCollector,
 ) -> VortexResult<()> {
     if !cu.masks.parent_masks.is_empty() && !final_plan.surviving_parent_rows.is_empty() {
         collect_parent_reads_with_orig_cache(
@@ -844,7 +844,7 @@ fn collect_parent_reads_with_orig_cache(
     surviving_parent_rows: &RowSet,
     masks: &[FieldMask],
     is_root: bool,
-    out: &mut Vec<IoRequest>,
+    out: &mut impl crate::scan::compute::DecodeInputCollector,
 ) -> VortexResult<()> {
     if masks.is_empty() || surviving_parent_rows.is_empty() {
         return Ok(());

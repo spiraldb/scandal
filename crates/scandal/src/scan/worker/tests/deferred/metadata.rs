@@ -11,7 +11,7 @@ enum Stage {
 }
 
 #[derive(Debug)]
-struct Source {
+pub(crate) struct Source {
     dtype: DType,
     stage: Stage,
     after_load: Stage,
@@ -19,6 +19,10 @@ struct Source {
 }
 
 impl Source {
+    pub(crate) fn as_metadata_source(&self) -> Option<&dyn MetadataSource> {
+        matches!(self.stage, Stage::Descriptor).then_some(self)
+    }
+
     fn root(after_load: Stage) -> (Arc<Plan>, Arc<AtomicUsize>) {
         let loads = Arc::new(AtomicUsize::new(0));
         let source = Self {
@@ -59,9 +63,6 @@ impl LazyNode for Source {
     }
     fn row_domain(&self) -> crate::plan::RowDomain {
         crate::plan::RowDomain::Estimated(0)
-    }
-    fn metadata_source(&self) -> Option<&dyn MetadataSource> {
-        matches!(self.stage, Stage::Descriptor).then_some(self)
     }
     fn expansion_scope(&self) -> ExpansionScope {
         match self.stage {

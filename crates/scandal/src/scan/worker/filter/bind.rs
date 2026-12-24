@@ -13,7 +13,7 @@ impl ScanWorker {
         buffers: ReadBuffers,
         binding: BoundFilterInputs,
     ) -> VortexResult<()> {
-        let operation = if binding.lists {
+        let operation = if binding.lists || binding.revisit {
             MorselOperation::ResolveFilterLists { cursor, binding }
         } else {
             let kv_store_meta = self.build_filter_bitmap_store_meta(

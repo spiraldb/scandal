@@ -9,7 +9,7 @@ use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::VortexResult;
 
 use super::Directory;
-use crate::format::{ExpansionRequest, FileFormat, ScanHints};
+use crate::format::{ExpansionRequest, FileFormat, OpenedFile, ScanHints};
 use crate::io::{IoLimits, IoScheduler, ObjectSpec};
 use crate::operator::scan::ScanRequest;
 use crate::plan::{DeleteSource, IoContext, LazyNode, Plan, RowSet};
@@ -76,7 +76,7 @@ impl FileFormat for StubFormat {
         &'a self,
         _object: &'a ObjectSpec,
         _io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
+    ) -> BoxFuture<'a, VortexResult<OpenedFile>> {
         self.opened.fetch_add(1, Ordering::Relaxed);
         let file: Arc<dyn LazyNode> = Arc::new(StubFile {
             workers: AtomicUsize::new(0),
@@ -84,7 +84,7 @@ impl FileFormat for StubFormat {
             dtype: self.dtype.clone(),
             rows: self.rows,
         });
-        async move { Ok(file) }.boxed()
+        async move { OpenedFile::reusable(file) }.boxed()
     }
 }
 
@@ -402,5 +402,139 @@ fn deferred_file_cannot_bypass_a_second_directorys_field_ids() -> VortexResult<(
         .unopened(file, format.clone())
         .into_snapshot()?;
     assert_eq!(format.opened.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct ScopedNode {
+    scope: crate::plan::ExpansionScope,
+    reusable: bool,
+    dtype: DType,
+}
+
+impl LazyNode for ScopedNode {
+    fn expansion_scope(&self) -> crate::plan::ExpansionScope {
+        self.scope
+    }
+
+    fn is_reusable_metadata(&self) -> bool {
+        self.reusable
+    }
+
+    fn row_domain(&self) -> crate::RowDomain {
+        crate::RowDomain::Exact(1)
+    }
+
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+
+    fn expand<'a>(
+        &'a self,
+        _request: &'a ExpansionRequest,
+        _io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        let plan = Arc::new(Plan::Empty {
+            dtype: self.dtype.clone(),
+        });
+        async move { Ok(plan) }.boxed()
+    }
+}
+
+#[derive(Debug)]
+struct ExecutionScopedFormat {
+    dtype: DType,
+    opened: AtomicUsize,
+}
+
+impl FileFormat for ExecutionScopedFormat {
+    fn is_reusable(&self) -> bool {
+        false
+    }
+
+    fn open<'a>(
+        &'a self,
+        _object: &'a ObjectSpec,
+        _io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<OpenedFile>> {
+        self.opened.fetch_add(1, Ordering::Relaxed);
+        let node: Arc<dyn LazyNode> = Arc::new(ScopedNode {
+            scope: crate::plan::ExpansionScope::Independent,
+            reusable: false,
+            dtype: self.dtype.clone(),
+        });
+        async move { OpenedFile::scoped(node) }.boxed()
+    }
+}
+
+#[test]
+fn opened_file_enforces_scope_reusability_and_unopened_invariants() -> VortexResult<()> {
+    use crate::plan::ExpansionScope;
+
+    let dtype = int(Nullability::NonNullable);
+    let reusable_node: Arc<dyn LazyNode> = Arc::new(ScopedNode {
+        scope: ExpansionScope::Independent,
+        reusable: true,
+        dtype: dtype.clone(),
+    });
+    let opened = OpenedFile::reusable(reusable_node)?;
+    assert!(opened.is_reusable());
+    assert_eq!(opened.row_domain(), crate::RowDomain::Exact(1));
+
+    let non_reusable: Arc<dyn LazyNode> = Arc::new(ScopedNode {
+        scope: ExpansionScope::Independent,
+        reusable: false,
+        dtype: dtype.clone(),
+    });
+    assert!(OpenedFile::reusable(Arc::clone(&non_reusable)).is_err());
+    let scoped = OpenedFile::scoped(non_reusable)?;
+    assert!(!scoped.is_reusable());
+
+    for bad_scope in [ExpansionScope::Inherited, ExpansionScope::Container] {
+        let bad: Arc<dyn LazyNode> = Arc::new(ScopedNode {
+            scope: bad_scope,
+            reusable: true,
+            dtype: dtype.clone(),
+        });
+        assert!(OpenedFile::reusable(Arc::clone(&bad)).is_err());
+        assert!(OpenedFile::scoped(bad).is_err());
+    }
+
+    // An unopened descriptor (has internal metadata_source) cannot masquerade as an OpenedFile.
+    let unopened_plan = Directory::new(dtype.clone())
+        .unopened(
+            ObjectSpec::nvme("unopened", None),
+            Arc::new(StubFormat {
+                dtype: dtype.clone(),
+                rows: 1,
+                opened: AtomicUsize::new(0),
+            }),
+        )
+        .into_plan()?;
+    let Plan::Lazy(unopened_node) = unopened_plan.as_ref() else {
+        panic!("expected lazy unopened node");
+    };
+    assert!(OpenedFile::reusable(Arc::clone(unopened_node)).is_err());
+    assert!(OpenedFile::scoped(Arc::clone(unopened_node)).is_err());
+
+    // A non-reusable FileFormat is rejected by Directory::into_snapshot() but allowed by into_plan().
+    let scoped_fmt = Arc::new(ExecutionScopedFormat {
+        dtype: dtype.clone(),
+        opened: AtomicUsize::new(0),
+    });
+    assert!(
+        Directory::new(dtype.clone())
+            .unopened(ObjectSpec::nvme("scoped", None), scoped_fmt.clone())
+            .into_snapshot()
+            .is_err()
+    );
+    let plan = Directory::new(dtype.clone())
+        .unopened(ObjectSpec::nvme("scoped", None), scoped_fmt.clone())
+        .into_plan()?;
+    let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
+    let scan = crate::scan::Scan::open(plan, request, ScanOrder::Unordered)?;
+    let mut worker = scan.worker();
+    assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
+    assert_eq!(scoped_fmt.opened.load(Ordering::Relaxed), 1);
     Ok(())
 }

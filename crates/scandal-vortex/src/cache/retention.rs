@@ -1,4 +1,4 @@
-use crate::kernel::RowSet;
+use scandal::kernel::RowSet;
 
 /// Retention requested for decoded segments. Actual pinning depends on available space.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]

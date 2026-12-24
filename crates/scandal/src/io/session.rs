@@ -249,6 +249,7 @@ impl IoSession {
         }
     }
 
+    #[cfg(any(feature = "probe", test))]
     #[inline]
     pub(crate) fn flushed_fetches_counter(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.route.flushed_fetches)

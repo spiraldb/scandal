@@ -914,7 +914,7 @@ async fn run_single_scandal_parquet(
             ..ScanHints::default()
         };
         let open_fut = async {
-            let node = format.open(&obj_spec, &mut node_io).await?;
+            let node = format.open(&obj_spec, &mut node_io).await?.into_node();
             expand_request(
                 node.as_ref(),
                 session,
@@ -1364,13 +1364,13 @@ fn collect_announce_reads(
     match plan {
         Plan::Leaf(leaf) => {
             let rows = RowSet::from_range(0..leaf.row_count());
-            leaf.reads(&rows, out);
+            leaf.reads(&rows, &scandal::plan::ReadBuffers::empty(), out)?;
         }
         Plan::Struct { row_count, fields } => {
             let rows = RowSet::from_range(0..*row_count);
             let masks = cols.to_field_masks(fields.dtype());
             for (_, child) in fields.field_plans(&masks)? {
-                collect_leaf_reads(&child, &rows, out);
+                collect_leaf_reads(&child, &rows, out)?;
             }
         }
         Plan::Zoned { data, .. } | Plan::Indexed { data, .. } | Plan::Visibility { data, .. } => {
@@ -1383,25 +1383,32 @@ fn collect_announce_reads(
         }
         Plan::Dict { codes, values, .. } => {
             let c_rows = RowSet::from_range(0..codes.row_domain().estimated_rows());
-            collect_leaf_reads(codes, &c_rows, out);
+            collect_leaf_reads(codes, &c_rows, out)?;
             let v_rows = RowSet::from_range(0..values.row_domain().estimated_rows());
-            collect_leaf_reads(values, &v_rows, out);
+            collect_leaf_reads(values, &v_rows, out)?;
         }
         _ => {}
     }
     Ok(())
 }
 
-fn collect_leaf_reads(plan: &Plan, rows: &RowSet, out: &mut Vec<IoRequest>) {
+fn collect_leaf_reads(
+    plan: &Plan,
+    rows: &RowSet,
+    out: &mut Vec<IoRequest>,
+) -> vortex::error::VortexResult<()> {
     match plan {
-        Plan::Leaf(leaf) => leaf.reads(rows, out),
+        Plan::Leaf(leaf) => {
+            let _ = leaf.reads(rows, &scandal::plan::ReadBuffers::empty(), out)?;
+        }
         Plan::Dict { codes, values, .. } => {
-            collect_leaf_reads(codes, rows, out);
+            collect_leaf_reads(codes, rows, out)?;
             let v_rows = RowSet::from_range(0..values.row_domain().estimated_rows());
-            collect_leaf_reads(values, &v_rows, out);
+            collect_leaf_reads(values, &v_rows, out)?;
         }
         _ => {}
     }
+    Ok(())
 }
 
 #[cfg(unix)]

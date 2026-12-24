@@ -13,7 +13,7 @@ use crate::io::{
     ByteRead, FetchPriority, IoRequest, IoScope, IoSession, MemoryPlacement, ReadBatch,
     ReadDependencies, ReadTarget,
 };
-use crate::plan::{LeafNode, ReadBuffers};
+use crate::plan::{LeafNode, ReadBuffers, ReadDiscovery};
 use crate::sync::Waiter;
 
 use super::ProbeCache;
@@ -112,18 +112,39 @@ impl Reads {
         self.buffers = ReadBuffers::from_placed_entries(carried);
     }
 
+    pub(super) fn request_count(&self) -> usize {
+        self.requests.len()
+    }
+
+    pub(super) fn has_unsatisfied_requests_since(&self, start: usize) -> bool {
+        self.requests[start..]
+            .iter()
+            .any(|r| self.buffers.get_request(r).is_none())
+    }
+
+    pub(super) fn push_requests(&mut self, reqs: Vec<IoRequest>, dictionary: bool) {
+        let start = self.requests.len();
+        self.requests.extend(reqs);
+        if dictionary {
+            self.pinned
+                .extend(self.requests[start..].iter().map(|r| r.target));
+        }
+    }
+
     pub(super) fn collect(
         &mut self,
         leaf: &dyn LeafNode,
         rows: &crate::plan::RowSet,
         dictionary: bool,
-    ) {
+    ) -> VortexResult<ReadDiscovery> {
         let start = self.requests.len();
-        leaf.collect_fetches(rows, &mut self.requests);
+        let discovery =
+            leaf.collect_fetches_with_buffers(rows, &self.buffers, &mut self.requests)?;
         if dictionary {
             self.pinned
                 .extend(self.requests[start..].iter().map(|r| r.target));
         }
+        Ok(discovery)
     }
 
     pub(super) fn poll(

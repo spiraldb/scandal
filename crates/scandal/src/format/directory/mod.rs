@@ -14,8 +14,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use super::{DirectorySnapshot, ExpansionRequest, FileFormat, PlanPart};
 use crate::io::ObjectSpec;
 use crate::plan::{
-    ExpansionScope, IoContext, LazyNode, MetadataSource, PartitionSequence, Plan, SchemaEvolution,
-    SchemaProjection,
+    IoContext, LazyNode, MetadataSource, PartitionSequence, Plan, SchemaEvolution, SchemaProjection,
 };
 
 /// How each newly opened file relates to its declared table schema.
@@ -206,7 +205,7 @@ enum FileSource {
 }
 
 #[derive(Debug)]
-struct UnopenedFile {
+pub(crate) struct UnopenedFile {
     source: FileSource,
     dtype: DType,
     /// The rows the file is expected to hold, until it is open.
@@ -227,14 +226,7 @@ impl UnopenedFile {
         // Make the route available even to custom openers that only know
         // how to look up an existing identity on the scheduler.
         io.bind_object(object)?;
-        let file = format.open(object, io).await?;
-        if file.metadata_source().is_some() || file.expansion_scope() != ExpansionScope::Independent
-        {
-            vortex_bail!(
-                "{}: expected self-contained file metadata",
-                object.identity.location
-            );
-        }
+        let file = format.open(object, io).await?.into_node();
         self.schema
             .resolve(&self.dtype, file, None)
             .map_err(|err| vortex_err!("{}: {err}", object.identity.location))
@@ -269,15 +261,15 @@ impl MetadataSource for UnopenedFile {
 }
 
 impl LazyNode for UnopenedFile {
-    fn metadata_source(&self) -> Option<&dyn MetadataSource> {
-        Some(self)
-    }
     fn accepts_root_deletes(&self) -> bool {
         true
     }
 
     fn is_reusable_metadata(&self) -> bool {
-        true
+        match &self.source {
+            FileSource::Known(_, format) => format.is_reusable(),
+            FileSource::Catalog(..) => true,
+        }
     }
 
     fn row_domain(&self) -> crate::RowDomain {

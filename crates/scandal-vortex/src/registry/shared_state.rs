@@ -10,7 +10,7 @@ use vortex_array::buffer::BufferHandle;
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_layout::LayoutRef;
 
-use scandal::cache::DecodedSegmentCache;
+use crate::cache::DecodedSegmentCache;
 use scandal::format::SubtreeDemand;
 use scandal::io::ObjectId;
 use scandal::plan::{FieldMask, FieldOrdinal, Plan, ShareId, ZoneBounds};

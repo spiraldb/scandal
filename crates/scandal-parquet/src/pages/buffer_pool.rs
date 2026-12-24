@@ -3,8 +3,9 @@
 //!
 //! Eliminates macOS/Linux kernel `mmap` / `munmap` (`mach_vm_map` `vm_map` lock + 16-core TLB
 //! shootdown IPIs) on `[16 KiB ..= 8 MiB]` page buffers by keeping up to 16 pre-faulted buffers
-//! (`<= 16 MiB` per thread) in each worker thread's zero-lock TLS cache and spilling cross-thread
-//! `Bytes::from_owner` drops into a `try_lock` global ring (`128` slots).
+//! (`<= 2 MiB` per thread, each `<= 256 KiB`) in each worker thread's zero-lock TLS cache and
+//! spilling cross-thread `Bytes::from_owner` drops and oversized buffers into a `try_lock` global
+//! ring (`128` slots).
 
 use std::cell::RefCell;
 
@@ -13,8 +14,11 @@ use parking_lot::Mutex;
 use vortex_buffer::ByteBuffer;
 
 const MIN_POOLED_BYTES: usize = 16 * 1024;
+/// Upper capacity bound for thread-local scratch retention so worker TLS memory stays tightly
+/// bounded on every host without requiring explicit host idle callbacks.
+const MAX_LOCAL_BUF_CAP: usize = 256 * 1024;
 const MAX_POOLED_BUF_CAP: usize = 8 * 1024 * 1024;
-const MAX_LOCAL_POOL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LOCAL_POOL_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LOCAL_BUFFERS: usize = 16;
 const MAX_POOLED_BUFFERS: usize = 128;
 
@@ -42,21 +46,27 @@ impl PageBufferPool {
     #[must_use]
     pub fn acquire(capacity: usize) -> PageBuffer {
         if (MIN_POOLED_BYTES..=MAX_POOLED_BUF_CAP).contains(&capacity) {
-            if let Some(buf) = LOCAL_BUFFERS
-                .try_with(|cell| {
-                    let Ok(mut local) = cell.try_borrow_mut() else {
-                        return None;
-                    };
-                    Self::take_best_fit(&mut local, capacity)
-                })
-                .ok()
-                .flatten()
-            {
-                return PageBuffer { buf };
-            }
-            if let Some(mut pool) = RELEASED_BUFFERS.try_lock()
-                && let Some(buf) = Self::take_best_fit(&mut pool, capacity)
-            {
+            let take_local = || {
+                LOCAL_BUFFERS
+                    .try_with(|cell| {
+                        let Ok(mut local) = cell.try_borrow_mut() else {
+                            return None;
+                        };
+                        Self::take_best_fit(&mut local, capacity)
+                    })
+                    .ok()
+                    .flatten()
+            };
+            let take_global = || {
+                RELEASED_BUFFERS
+                    .try_lock()
+                    .and_then(|mut pool| Self::take_best_fit(&mut pool, capacity))
+            };
+            if capacity > MAX_LOCAL_BUF_CAP {
+                if let Some(buf) = take_global().or_else(take_local) {
+                    return PageBuffer { buf };
+                }
+            } else if let Some(buf) = take_local().or_else(take_global) {
                 return PageBuffer { buf };
             }
         }
@@ -146,24 +156,30 @@ impl Drop for PageBuffer {
         }
         self.buf.clear();
         let recycled = std::mem::take(&mut self.buf);
-        let leftover = match LOCAL_BUFFERS.try_with(|cell| {
-            let Ok(mut local) = cell.try_borrow_mut() else {
-                return Some(recycled);
-            };
-            let local_bytes: usize = local.iter().map(Vec::capacity).sum();
-            if local.len() < MAX_LOCAL_BUFFERS
-                && local_bytes + recycled.capacity() <= MAX_LOCAL_POOL_BYTES
-            {
-                local.push(recycled);
-                None
-            } else {
-                Some(recycled)
+        let leftover = if recycled.capacity() <= MAX_LOCAL_BUF_CAP {
+            match LOCAL_BUFFERS.try_with(|cell| {
+                let Ok(mut local) = cell.try_borrow_mut() else {
+                    return Some(recycled);
+                };
+                let local_bytes: usize = local.iter().map(Vec::capacity).sum();
+                if local.len() < MAX_LOCAL_BUFFERS
+                    && local_bytes + recycled.capacity() <= MAX_LOCAL_POOL_BYTES
+                {
+                    local.push(recycled);
+                    None
+                } else {
+                    Some(recycled)
+                }
+            }) {
+                Ok(opt) => opt,
+                // During thread teardown (`LOCAL_BUFFERS` already destroyed), simply drop the buffer
+                // cleanly rather than touching TLS!
+                Err(_) => return,
             }
-        }) {
-            Ok(opt) => opt,
-            // During thread teardown (`LOCAL_BUFFERS` already destroyed), simply drop the buffer
-            // cleanly rather than touching TLS!
-            Err(_) => return,
+        } else {
+            // Drop oversized >256 KiB scratch buffers from TLS immediately; bounded global overflow
+            // may still recycle them across workers without pinning per-thread memory.
+            Some(recycled)
         };
         if let Some(buf) = leftover
             && let Some(mut pool) = RELEASED_BUFFERS.try_lock()

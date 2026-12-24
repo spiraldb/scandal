@@ -1,7 +1,7 @@
 //! Parquet as a [`FileFormat`]: opens footers and plans page-index reads per scan.
 
 mod page_indexes;
-pub(crate) use page_indexes::PageRefinement;
+pub(crate) use page_indexes::{PageRefinement, ParquetRequestExt};
 mod plan;
 mod summary;
 #[cfg(test)]
@@ -15,7 +15,8 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
-use scandal::format::{ExpansionRequest, FileFormat, FooterLayout};
+use scandal::cache::PlanCacheIdentity;
+use scandal::format::{ExpansionRequest, FileFormat, FooterLayout, OpenedFile};
 use scandal::io::ObjectSpec;
 use scandal::plan::{
     ColumnOrdering, FieldOrdinal, IoContext, LazyNode, MetadataRequest, Plan, SortOrder,
@@ -127,19 +128,15 @@ impl FileFormat for ParquetFormat {
         true
     }
 
-    fn on_worker_idle(&self) {
-        crate::pages::trim_thread_local_page_caches();
-    }
-
     fn open<'a>(
         &'a self,
         object: &'a ObjectSpec,
         io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
+    ) -> BoxFuture<'a, VortexResult<OpenedFile>> {
         async move {
             let file = ParquetFile::open(object, self.session.clone(), io).await?;
             self.validate_nested_ids(file.schema_map.arrow_schema())?;
-            Ok(Arc::new(file) as Arc<dyn LazyNode>)
+            OpenedFile::reusable(Arc::new(file))
         }
         .boxed()
     }
@@ -165,6 +162,25 @@ pub struct ParquetFile {
 }
 
 impl ParquetFile {
+    /// Wraps an already-parsed Parquet footer without fetching page indexes.
+    pub fn from_metadata(
+        object: ObjectSpec,
+        metadata: Arc<ParquetMetaData>,
+        file_len: u64,
+        session: VortexSession,
+    ) -> VortexResult<Self> {
+        Self::new(
+            object,
+            metadata,
+            file_len,
+            session,
+            PageIndexes::Leaves {
+                resident: Vec::new(),
+                tail: None,
+            },
+        )
+    }
+
     fn new(
         object: ObjectSpec,
         metadata: Arc<ParquetMetaData>,
@@ -335,5 +351,15 @@ impl LazyNode for ParquetFile {
                     .is_some()
             })
         })
+    }
+
+    fn cache_identity(&self) -> Option<PlanCacheIdentity> {
+        if !self.object.identity.revision.is_pinned() {
+            return None;
+        }
+        Some(
+            PlanCacheIdentity::new("parquet", self.object.identity.clone(), 0..self.row_count)
+                .with_extra(b"lazy_whole_file".to_vec()),
+        )
     }
 }

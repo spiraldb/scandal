@@ -334,15 +334,21 @@ impl LeafNode for PlacedI64Leaf {
         &self.dtype
     }
 
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        rows: &RowSet,
+        _: &scandal::plan::ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<scandal::plan::ReadDiscovery> {
         if rows.is_empty() {
-            return;
+            return Ok(scandal::plan::ReadDiscovery::Complete);
         }
         out.push(
             IoRequest::new(self.target(), IoIntent::Fetch(FetchPriority::Normal))
                 .with_placement(self.placement)
                 .with_alignment(self.alignment),
         );
+        Ok(scandal::plan::ReadDiscovery::Complete)
     }
 
     fn decode(

@@ -51,7 +51,12 @@ impl LeafNode for PanicLeaf {
         &self.dtype
     }
 
-    fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        _rows: &RowSet,
+        _: &crate::plan::ReadBuffers,
+        _out: &mut Vec<IoRequest>,
+    ) -> VortexResult<crate::plan::ReadDiscovery> {
         panic!("PanicLeaf::reads must never be called on 0-I/O fast path");
     }
 
@@ -79,7 +84,14 @@ impl LeafNode for InMemLeaf {
         self.arr.dtype()
     }
 
-    fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
+    fn reads(
+        &self,
+        _rows: &RowSet,
+        _: &crate::plan::ReadBuffers,
+        _out: &mut Vec<IoRequest>,
+    ) -> VortexResult<crate::plan::ReadDiscovery> {
+        Ok(crate::plan::ReadDiscovery::Complete)
+    }
 
     fn decode(
         &self,

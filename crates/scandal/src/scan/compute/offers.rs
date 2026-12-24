@@ -20,12 +20,14 @@ pub(in crate::scan) enum FilterContinuation {
     DictValues {
         cursor: FilterCursor,
         dictionary: DictionaryInput,
+        revisit: bool,
     },
     DictCodes {
         cursor: FilterCursor,
         dictionary: DictionaryInput,
         cached: CachedDictFilter,
         kv_store_meta: Option<ResultCacheCandidate>,
+        revisit: bool,
     },
 }
 
@@ -35,9 +37,11 @@ pub(in crate::scan) enum MorselContinuation {
     DistinctDictValues {
         values_plan: Arc<Plan>,
         key_dtype: DType,
+        revisit: bool,
     },
     UnnestOffsets {
         target: crate::scan::unnest::UnnestListTarget,
+        revisit: bool,
     },
     UnnestElemFilter {
         target: crate::scan::unnest::UnnestListTarget,
@@ -48,6 +52,7 @@ pub(in crate::scan) enum MorselContinuation {
     UnnestProject {
         target: crate::scan::unnest::UnnestListTarget,
         final_plan: crate::scan::unnest::UnnestFinalPlan,
+        revisit: bool,
     },
     Project(ProjectResume),
 }
@@ -148,7 +153,7 @@ impl Admission {
                     codes_plan,
                     ancestor_validities,
                     &scope,
-                    out,
+                    &mut ScanReads::new(buffers, out),
                 )
             });
         }

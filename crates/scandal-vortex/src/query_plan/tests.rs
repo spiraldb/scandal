@@ -742,3 +742,124 @@ fn selection_polarity_and_origin_survive_windowing() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn cache_identity_separates_columns_nested_structs_and_pinned_file_revisions() -> VortexResult<()> {
+    vx_block_on(|handle| async {
+        let session = test_session().with_handle(handle);
+        let n = 64_i64;
+        let col_a = PrimitiveArray::from_iter(0..n).into_array();
+        let col_b = PrimitiveArray::from_iter((0..n).map(|x| x * 3 + 1)).into_array();
+        let s1 = StructArray::from_fields(&[(
+            "x",
+            PrimitiveArray::from_iter((0..n).map(|x| x + 10)).into_array(),
+        )])?
+        .into_array();
+        let s2 = StructArray::from_fields(&[(
+            "x",
+            PrimitiveArray::from_iter((0..n).map(|x| x + 20)).into_array(),
+        )])?
+        .into_array();
+        let root = StructArray::from_fields(&[("a", col_a), ("b", col_b), ("s1", s1), ("s2", s2)])?
+            .into_array();
+
+        let mut out = ByteBufferMut::empty();
+        session
+            .write_options()
+            .disable_editions()
+            .write(&mut out, root.to_array_stream())
+            .await?;
+        let file_bytes = out.freeze();
+        let vxf = session.open_options().open_buffer(file_bytes.clone())?;
+
+        // 1. VortexFileNode::cache_identity() is None when unpinned and distinct across revisions.
+        let unpinned_node = crate::VortexFileNode::from_footer(
+            ObjectSpec::new(
+                ObjectIdentity::named("vxf-cache-id"),
+                16,
+                None,
+                Some(file_bytes.len() as u64),
+            ),
+            vxf.footer().clone(),
+            session.clone(),
+        );
+        assert!(scandal::plan::LazyNode::cache_identity(&unpinned_node).is_none());
+
+        let pinned_v1 = crate::VortexFileNode::from_footer(
+            ObjectSpec::new(
+                ObjectIdentity::immutable("vxf-cache-id", "rev-1"),
+                16,
+                None,
+                Some(file_bytes.len() as u64),
+            ),
+            vxf.footer().clone(),
+            session.clone(),
+        );
+        let pinned_v2 = crate::VortexFileNode::from_footer(
+            ObjectSpec::new(
+                ObjectIdentity::immutable("vxf-cache-id", "rev-2"),
+                16,
+                None,
+                Some(file_bytes.len() as u64),
+            ),
+            vxf.footer().clone(),
+            session.clone(),
+        );
+        let fp_v1 = scandal::plan::LazyNode::cache_identity(&pinned_v1)
+            .ok_or_else(|| vortex_error::vortex_err!("expected pinned_v1 cache_identity"))?
+            .fingerprint_bytes();
+        let fp_v2 = scandal::plan::LazyNode::cache_identity(&pinned_v2)
+            .ok_or_else(|| vortex_error::vortex_err!("expected pinned_v2 cache_identity"))?
+            .fingerprint_bytes();
+        assert_ne!(fp_v1, fp_v2);
+
+        // 2. Distinct flat columns and distinct identical-schema nested struct columns over the
+        //    same row_window must produce distinct PlanCacheIdentity fingerprints.
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let obj_id = scheduler.register(ObjectSpec::new(
+            ObjectIdentity::immutable("vxf-cache-id", "rev-1"),
+            16,
+            None,
+            Some(file_bytes.len() as u64),
+        ));
+        let cx = VortexLowerCx::for_footer(vxf.footer(), &session, obj_id)
+            .with_object_identity(Some(ObjectIdentity::immutable("vxf-cache-id", "rev-1")));
+        let full = cx.lower(vxf.footer().layout())?;
+        let Plan::Struct { fields, .. } = full.as_ref() else {
+            vortex_error::vortex_bail!("expected top-level Plan::Struct, got {full:?}");
+        };
+        let plans = fields.field_plans(&[scandal::plan::FieldMask::All])?;
+        assert_eq!(plans.len(), 4);
+
+        let fp_col_a = plans[0]
+            .1
+            .cache_identity()
+            .ok_or_else(|| vortex_error::vortex_err!("missing col a cache_identity"))?
+            .fingerprint_bytes();
+        let fp_col_b = plans[1]
+            .1
+            .cache_identity()
+            .ok_or_else(|| vortex_error::vortex_err!("missing col b cache_identity"))?
+            .fingerprint_bytes();
+        assert_ne!(
+            fp_col_a, fp_col_b,
+            "distinct flat columns over the same row window must not collide in KV cache"
+        );
+
+        let fp_struct_1 = plans[2]
+            .1
+            .cache_identity()
+            .ok_or_else(|| vortex_error::vortex_err!("missing struct s1 cache_identity"))?
+            .fingerprint_bytes();
+        let fp_struct_2 = plans[3]
+            .1
+            .cache_identity()
+            .ok_or_else(|| vortex_error::vortex_err!("missing struct s2 cache_identity"))?
+            .fingerprint_bytes();
+        assert_ne!(
+            fp_struct_1, fp_struct_2,
+            "distinct nested structs with identical child schema over the same row window must not collide in KV cache"
+        );
+        Ok(())
+    })
+}

@@ -148,6 +148,7 @@ fn measure_full_parquet_scan_io(
         .ok_or_else(|| vortex_err!("the object is not registered"))?;
     let (file, mut total_io) =
         drive_sans_io(&scheduler, file_bytes, format.open(&spec, &mut node_io))?;
+    let file = file.into_node();
     let request = ScanRequest::project_columns(file.dtype(), None, proj)?;
     let expansion = request.clone().with_hints(ScanHints {
         target_morsel_rows: Some(PAGE_ROWS as u64),
@@ -221,6 +222,7 @@ fn open_with_spans<K: ProbeKey>(
         .object_spec(obj_id)
         .ok_or_else(|| vortex_err!("the object is not registered"))?;
     let (file, open_io) = drive_sans_io(&scheduler, file_bytes, format.open(&spec, &mut node_io))?;
+    let file = file.into_node();
     let read_cols = match proj_cols.indices() {
         Some(cols) => {
             ColumnSelection::from_indices(cols.iter().copied().chain([key_col]).collect())

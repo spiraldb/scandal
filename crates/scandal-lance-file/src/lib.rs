@@ -19,7 +19,7 @@ use lance_encoding::decoder::{
 use lance_file::{version::ConcreteFileVersion, versions};
 use scandal::{
     RowDomain,
-    format::{ExpansionRequest, FileFormat, FooterLayout},
+    format::{ExpansionRequest, FileFormat, FooterLayout, OpenedFile},
     io::{ObjectId, ObjectSpec},
     plan::{
         AsyncLeafNode, FieldMask, FieldMaskExt, FieldSource, IoContext, LazyNode, Plan, RowSet,
@@ -58,8 +58,8 @@ impl FileFormat for LanceFormat {
         &'a self,
         object: &'a ObjectSpec,
         io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
-        Box::pin(async move { Ok(self.open_file(object, io).await? as Arc<dyn LazyNode>) })
+    ) -> BoxFuture<'a, VortexResult<OpenedFile>> {
+        Box::pin(async move { OpenedFile::reusable(self.open_file(object, io).await?) })
     }
 }
 

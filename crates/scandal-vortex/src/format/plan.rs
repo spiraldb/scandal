@@ -41,7 +41,7 @@ impl VortexFileNode {
         } else {
             Arc::new(DecodedZoneStatsCache::new())
         };
-        let decoded_cache = request.scan_extension::<DecodedSegmentCache>();
+        let decoded_cache = Arc::new(DecodedSegmentCache::new());
         let state = VortexSharedState::with_shared_segments(Arc::clone(&self.resident_segments))
             .with_zone_stats_cache(stats)
             .with_decoded_segment_cache(decoded_cache)
@@ -101,7 +101,8 @@ impl VortexLowerCx {
         let check_sat = !request.needs_runtime_zones()
             && demand.aggregates().is_empty()
             && !request.open_conjuncts().is_empty()
-            && request.may_read_page_indexes();
+            && request.evidence_policy()
+                != scandal::operator::scan::EvidencePolicy::SkipOptionalEvidence;
         let (pruned, satisfiable) = maps
             .evidence()
             .prune_checking_satisfaction(request, check_sat, io)
@@ -236,7 +237,7 @@ impl VortexLowerCx {
                 return Ok(finish(data));
             }
 
-            let morsels = scandal::kernel::morsel::ChunkSplits::pruned(
+            let morsels = crate::splits::ChunkSplits::pruned(
                 pruned.windows,
                 pruned.rows,
                 key_rows,

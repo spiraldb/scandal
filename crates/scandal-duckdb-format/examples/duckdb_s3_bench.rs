@@ -25,7 +25,7 @@ use scandal::plan::{
     FloatOrder, IoContext, NumericOperator, NumericalAggregateOpts, Plan, ScalarCompareMode, bound,
 };
 use scandal_duckdb_format::{
-    DuckDbCatalog, DuckDbDatabase, DuckDbLazyTable, DuckDbOpenOptions, DuckDbSession,
+    DuckDbCatalog, DuckDbDatabase, DuckDbFile, DuckDbOpenOptions, DuckDbSession,
 };
 use scandal_tokio::SharedIoPump;
 use vortex_array::VortexSessionExecute;
@@ -590,19 +590,19 @@ async fn main() -> VortexResult<()> {
         );
     }
 
-    // 1d. Unopened `DuckDbLazyTable` (`COUNT(*)` summary in 0 S3 GETs!)
+    // 1d. Opened `DuckDbFile` (`COUNT(*)` summary in 0 S3 GETs!)
     {
         let (oid, sched, drv, pump) = new_s3_harness(&raw_bytes)?;
+        let spec = sched
+            .object_spec(oid)
+            .ok_or_else(|| vortex_err!("missing object spec"))?;
         let t0 = Instant::now();
-        let plan = DuckDbLazyTable::new(
-            oid,
-            "lineitem",
-            li_meta.struct_dtype.clone(),
-            li_meta.total_rows,
-            DuckDbOpenOptions::s3(),
-        )
-        .with_guaranteed_no_deletes(true)
-        .into_plan();
+        let file = DuckDbFile::new(
+            spec,
+            Arc::new(li_meta.clone()),
+            Arc::clone(ref_db.metadata_store()),
+        );
+        let plan = Arc::new(Plan::Lazy(Arc::new(file)));
         let request = ScanRequest::new(
             None,
             scandal::plan::Emit::scalar_aggregate(vec![AggRequest::row_count()]),
@@ -612,15 +612,15 @@ async fn main() -> VortexResult<()> {
         let m = drv.metrics();
         vortex_ensure!(
             scalars[0].as_primitive().pvalue() == Some(PValue::U64(li_meta.total_rows)),
-            "Unopened DuckDbLazyTable COUNT(*) mismatch"
+            "Opened DuckDbFile COUNT(*) mismatch"
         );
         vortex_ensure!(
             m.gets == 0,
-            "Expected 0 S3 GETs on DuckDbLazyTable exact_summary"
+            "Expected 0 S3 GETs on DuckDbFile exact_summary"
         );
         println!(
             "| {:<34} | {:>9.2} | {:>7} | {:>9.3} | {:<28} |",
-            "Unopened `DuckDbLazyTable` COUNT(*)", ms, m.gets, 0.0, "0 S3 GETs via LazyNode!"
+            "Opened `DuckDbFile` COUNT(*)", ms, m.gets, 0.0, "0 S3 GETs via LazyNode!"
         );
     }
 

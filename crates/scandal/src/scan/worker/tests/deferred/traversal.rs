@@ -121,16 +121,12 @@ fn pending_selected_groups_survive_worker_retirement() -> VortexResult<()> {
 }
 
 #[derive(Debug)]
-struct Descriptor {
+pub(crate) struct Descriptor {
     inner: Arc<Plan>,
     exact: bool,
 }
 
 impl LazyNode for Descriptor {
-    fn metadata_source(&self) -> Option<&dyn MetadataSource> {
-        Some(self)
-    }
-
     fn row_domain(&self) -> crate::RowDomain {
         if self.exact {
             crate::RowDomain::Exact(4)

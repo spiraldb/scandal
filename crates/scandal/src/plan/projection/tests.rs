@@ -37,7 +37,14 @@ impl LeafNode for Packed {
         self.0.dtype()
     }
 
-    fn reads(&self, _: &RowSet, _: &mut Vec<IoRequest>) {}
+    fn reads(
+        &self,
+        _: &RowSet,
+        _: &crate::plan::ReadBuffers,
+        _: &mut Vec<IoRequest>,
+    ) -> VortexResult<crate::plan::ReadDiscovery> {
+        Ok(crate::plan::ReadDiscovery::Complete)
+    }
 
     fn decode(
         &self,

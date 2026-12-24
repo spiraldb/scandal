@@ -92,6 +92,7 @@ struct ProbeSelection {
 struct ProjectionDecode {
     decode_cache: DecodeCache,
     lists: bool,
+    revisit_paths: FxHashSet<PlanPath>,
     pending_metadata: usize,
     active: FxHashSet<PlanPath>,
 }
@@ -99,6 +100,7 @@ struct ProjectionDecode {
 #[derive(Default)]
 struct Dependencies {
     lists: bool,
+    revisit_paths: FxHashSet<PlanPath>,
     async_leaves: Vec<PendingAsyncLeaf>,
 }
 
@@ -107,9 +109,14 @@ struct Inputs<F> {
     dependencies: Dependencies,
 }
 
-impl<F: FnMut(&dyn LeafNode, &RowSet, &PlanPath)> DecodeInputCollector for Inputs<F> {
-    fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, path: &PlanPath) {
-        (self.leaf)(leaf, rows, path);
+impl<F: FnMut(&dyn LeafNode, &RowSet, &PlanPath) -> VortexResult<crate::plan::ReadDiscovery>>
+    DecodeInputCollector for Inputs<F>
+{
+    fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, path: &PlanPath) -> VortexResult<()> {
+        if (self.leaf)(leaf, rows, path)? == crate::plan::ReadDiscovery::Revisit {
+            self.dependencies.revisit_paths.insert(path.clone());
+        }
+        Ok(())
     }
     fn async_leaf(&mut self, node: impl FnOnce() -> PendingAsyncLeaf) {
         self.dependencies.async_leaves.push(node());
@@ -125,7 +132,7 @@ impl DecodeCache {
         plan: &Plan,
         rows: &RowSet,
         masks: &[FieldMask],
-        leaf: impl FnMut(&dyn LeafNode, &RowSet, &PlanPath),
+        leaf: impl FnMut(&dyn LeafNode, &RowSet, &PlanPath) -> VortexResult<crate::plan::ReadDiscovery>,
     ) -> VortexResult<Dependencies> {
         let mut inputs = Inputs {
             leaf,
@@ -205,15 +212,30 @@ impl ProjectionBatch {
             &selection.rows,
             &selection.masks,
             |leaf, rows, path| {
-                let reads = if path.in_list() {
-                    &mut self.staged.get_or_insert_with(Box::default).stage.reads
+                if path.in_list() {
+                    self.staged
+                        .get_or_insert_with(Box::default)
+                        .stage
+                        .reads
+                        .collect(leaf, rows, path.in_dictionary())
                 } else {
-                    &mut self.reads
-                };
-                reads.collect(leaf, rows, path.in_dictionary());
+                    let mut reqs = Vec::new();
+                    let discovery =
+                        leaf.collect_fetches_with_buffers(rows, &self.reads.buffers, &mut reqs)?;
+                    if discovery == crate::plan::ReadDiscovery::Revisit {
+                        self.staged
+                            .get_or_insert_with(Box::default)
+                            .stage
+                            .reads
+                            .push_requests(reqs, path.in_dictionary());
+                    } else {
+                        self.reads.push_requests(reqs, path.in_dictionary());
+                    }
+                    Ok(discovery)
+                }
             },
         )?;
-        if deps.lists || !deps.async_leaves.is_empty() {
+        if deps.lists || !deps.revisit_paths.is_empty() || !deps.async_leaves.is_empty() {
             self.staged
                 .get_or_insert_with(Box::default)
                 .stage
@@ -260,7 +282,7 @@ impl ProjectionBatch {
                 self.selections
                     .iter()
                     .filter_map(|s| s.decode.as_ref())
-                    .all(|s| !s.lists && s.active.is_empty())
+                    .all(|s| !s.lists && s.revisit_paths.is_empty() && s.active.is_empty())
             );
             self.reads.buffers = mem::take(&mut self.reads.buffers)
                 .merged(mem::take(&mut deferred.stage.reads.buffers));
@@ -311,27 +333,42 @@ impl ListResolution {
                 .decode
                 .as_mut()
                 .ok_or_else(|| vortex_err!("list probe lost its decode cache"))?;
-            debug_assert!(decode.lists);
+            debug_assert!(decode.lists || !decode.revisit_paths.is_empty());
             debug_assert_eq!(decode.pending_metadata, 0);
-            if !decode.decode_cache.resolve_lists(
-                &sel.plan,
-                &sel.rows,
-                &sel.masks,
-                &self.stage.reads.buffers,
-                ctx,
-            )? {
+            let had_lists = decode.lists;
+            let revisit_paths = mem::take(&mut decode.revisit_paths);
+            let had_revisit = !revisit_paths.is_empty();
+            if had_lists
+                && !decode.decode_cache.resolve_lists(
+                    &sel.plan,
+                    &sel.rows,
+                    &sel.masks,
+                    &self.stage.reads.buffers,
+                    ctx,
+                )?
+            {
                 vortex_bail!("probe list metadata unavailable after all inputs completed");
             }
+            let req_start = self.stage.reads.request_count();
             let deps = decode.decode_cache.probe_inputs(
                 &sel.plan,
                 &sel.rows,
                 &sel.masks,
                 |leaf, rows, path| {
-                    if path.in_list() {
-                        self.stage.reads.collect(leaf, rows, path.in_dictionary());
+                    if path.in_list() || revisit_paths.contains(path) {
+                        self.stage.reads.collect(leaf, rows, path.in_dictionary())
+                    } else {
+                        Ok(crate::plan::ReadDiscovery::Complete)
                     }
                 },
             )?;
+            if had_revisit
+                && !had_lists
+                && !deps.revisit_paths.is_empty()
+                && !self.stage.reads.has_unsatisfied_requests_since(req_start)
+            {
+                vortex_bail!("Probe leaf requested a revisit without missing inputs");
+            }
             self.stage.plan(index, sel, deps);
         }
         Ok(self)
@@ -426,18 +463,17 @@ impl ReadyProjection {
             return Ok(());
         }
         let mut requests = Vec::<IoRequest>::new();
-        self.scratch.collect_inputs(
-            None,
-            &sel.plan,
-            rows,
-            &sel.masks,
-            &PlanPath::root(),
-            None,
-            &mut requests,
-        )?;
-        if !requests
-            .iter()
-            .all(|r| self.buffers.get_request(r).is_some())
+        let deps = self
+            .scratch
+            .probe_inputs(&sel.plan, rows, &sel.masks, |leaf, rows, _| {
+                leaf.collect_fetches_with_buffers(rows, &self.buffers, &mut requests)
+            })?;
+        if deps.lists
+            || !deps.revisit_paths.is_empty()
+            || !deps.async_leaves.is_empty()
+            || !requests
+                .iter()
+                .all(|r| self.buffers.get_request(r).is_some())
         {
             return Ok(());
         }

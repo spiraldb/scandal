@@ -1,5 +1,17 @@
 //! Natural chunk boundary detection and morsel window sub-splitting for Vortex `StructLayout`s.
 
+mod chunks;
+mod fields;
+mod nested;
+#[cfg(test)]
+mod tests;
+mod windows;
+
+pub use chunks::{
+    ChunkSplits, DEFAULT_CHUNK_ROWS, DEFAULT_MAX_MORSEL_ROWS, DEFAULT_MIN_MORSEL_ROWS, Expansion,
+};
+pub use fields::SplitFields;
+
 use std::iter;
 use std::ops::Range;
 use std::sync::Arc;
@@ -10,11 +22,10 @@ use vortex_layout::LayoutRef;
 use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::layouts::list::List;
 
-use scandal::format::{SplitFields, SubtreeDemand};
+use scandal::format::SubtreeDemand;
 use scandal::plan::{FieldMask, FieldOrdinal};
 
 use crate::registry::VortexSharedState;
-use scandal::kernel::morsel::{ChunkSplits, Expansion};
 
 /// Returns sorted natural row boundaries `[0, w0.end, ..., full_rows]` for `layout` using the
 /// same column inspection logic as [`crate::StructLowerer`], enabling host splitters (e.g. DataFusion

@@ -43,8 +43,8 @@ use scandal::plan::{
 };
 use scandal::split::{ExpansionDepth, Split, SplitterProgress, SplitterState};
 use scandal_bench::open::{full_request, open_planned};
-use scandal_parquet::{ParquetFormat, ParquetLazyFileNode, ParquetMetadataLoader, ParquetSession};
-use scandal_vortex::{VortexFormat, VortexLazyTableFile};
+use scandal_parquet::{ParquetFormat, ParquetSession};
+use scandal_vortex::VortexFormat;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray, VarBinViewArray};
@@ -402,6 +402,57 @@ fn open_eager_multi_file_plan(
     Plan::try_from_partitions(table_dtype(), children)
 }
 
+#[derive(Debug)]
+struct ExactLazyFile {
+    spec: ObjectSpec,
+    format: Arc<dyn FileFormat>,
+    dtype: DType,
+    rows: u64,
+}
+
+impl ExactLazyFile {
+    fn plan(
+        scheduler: &IoScheduler,
+        id: ObjectId,
+        format: Arc<dyn FileFormat>,
+        dtype: DType,
+        rows: u64,
+    ) -> Arc<Plan> {
+        let spec = scheduler.object_spec(id).expect("registered object");
+        Arc::new(Plan::Lazy(Arc::new(Self {
+            spec,
+            format,
+            dtype,
+            rows,
+        })))
+    }
+}
+
+impl LazyNode for ExactLazyFile {
+    fn accepts_root_deletes(&self) -> bool {
+        true
+    }
+
+    fn row_domain(&self) -> scandal::RowDomain {
+        scandal::RowDomain::Exact(self.rows)
+    }
+
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+
+    fn expand<'a>(
+        &'a self,
+        request: &'a scandal::format::ExpansionRequest,
+        io: &'a mut IoContext<'_>,
+    ) -> futures::future::BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        Box::pin(async move {
+            let opened = self.format.open(&self.spec, io).await?.into_node();
+            opened.expand(request, io).await
+        })
+    }
+}
+
 #[test]
 fn splitter_balanced_mixed_lazy_vortex_and_parquet_bit_identical_to_unsplit_scan()
 -> VortexResult<()> {
@@ -420,30 +471,14 @@ fn splitter_balanced_mixed_lazy_vortex_and_parquet_bit_identical_to_unsplit_scan
     let id_2 = store.register_object(&scheduler, "s3://lake/part-2.vortex", vx_2.clone(), None);
     let id_3 = store.register_object(&scheduler, "s3://lake/part-3.parquet", pq_3.clone(), None);
 
+    let vx_fmt: Arc<dyn FileFormat> = Arc::new(VortexFormat::new(session.clone()));
+    let pq_fmt: Arc<dyn FileFormat> = Arc::new(ParquetFormat::new(session.clone()));
     let dt = table_dtype();
     let lazy_children: Vec<Arc<Plan>> = vec![
-        Arc::new(Plan::Lazy(Arc::new(
-            VortexLazyTableFile::new(id_0, dt.clone(), session.clone())
-                .with_known_row_count(600)
-                .with_known_file_size(Some(vx_0.len() as u64)),
-        ))),
-        Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new_exact(
-            ParquetMetadataLoader::new(id_1, pq_1.len() as u64),
-            2_400,
-            dt.clone(),
-            session.clone(),
-        )))),
-        Arc::new(Plan::Lazy(Arc::new(
-            VortexLazyTableFile::new(id_2, dt.clone(), session.clone())
-                .with_known_row_count(1_500)
-                .with_known_file_size(Some(vx_2.len() as u64)),
-        ))),
-        Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new_exact(
-            ParquetMetadataLoader::new(id_3, pq_3.len() as u64),
-            3_500,
-            dt.clone(),
-            session.clone(),
-        )))),
+        ExactLazyFile::plan(&scheduler, id_0, Arc::clone(&vx_fmt), dt.clone(), 600),
+        ExactLazyFile::plan(&scheduler, id_1, Arc::clone(&pq_fmt), dt.clone(), 2_400),
+        ExactLazyFile::plan(&scheduler, id_2, Arc::clone(&vx_fmt), dt.clone(), 1_500),
+        ExactLazyFile::plan(&scheduler, id_3, Arc::clone(&pq_fmt), dt.clone(), 3_500),
     ];
     let root_lazy_plan = Plan::try_from_partitions(dt, lazy_children)?;
 
@@ -551,42 +586,17 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
     let id4 = store.register_object(&scheduler, "f4.vortex", f4_vx.clone(), None);
     let id5 = store.register_object(&scheduler, "f5.parquet", f5_pq.clone(), None);
 
+    let vx_fmt: Arc<dyn FileFormat> = Arc::new(VortexFormat::new(session.clone()));
+    let pq_fmt: Arc<dyn FileFormat> = Arc::new(ParquetFormat::new(session.clone()));
     let plan = Plan::try_from_partitions(
         dt.clone(),
         vec![
-            Arc::new(Plan::Lazy(Arc::new(
-                VortexLazyTableFile::new(id0, dt.clone(), session.clone())
-                    .with_known_row_count(1_000)
-                    .with_known_file_size(Some(f0_vx.len() as u64)),
-            ))),
-            Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new_exact(
-                ParquetMetadataLoader::new(id1, f1_pq.len() as u64),
-                1_000,
-                dt.clone(),
-                session.clone(),
-            )))),
-            Arc::new(Plan::Lazy(Arc::new(
-                VortexLazyTableFile::new(id2, dt.clone(), session.clone())
-                    .with_known_row_count(1_000)
-                    .with_known_file_size(Some(f2_vx.len() as u64)),
-            ))),
-            Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new_exact(
-                ParquetMetadataLoader::new(id3, f3_pq.len() as u64),
-                1_000,
-                dt.clone(),
-                session.clone(),
-            )))),
-            Arc::new(Plan::Lazy(Arc::new(
-                VortexLazyTableFile::new(id4, dt.clone(), session.clone())
-                    .with_known_row_count(1_000)
-                    .with_known_file_size(Some(f4_vx.len() as u64)),
-            ))),
-            Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new_exact(
-                ParquetMetadataLoader::new(id5, f5_pq.len() as u64),
-                1_000,
-                dt,
-                session.clone(),
-            )))),
+            ExactLazyFile::plan(&scheduler, id0, Arc::clone(&vx_fmt), dt.clone(), 1_000),
+            ExactLazyFile::plan(&scheduler, id1, Arc::clone(&pq_fmt), dt.clone(), 1_000),
+            ExactLazyFile::plan(&scheduler, id2, Arc::clone(&vx_fmt), dt.clone(), 1_000),
+            ExactLazyFile::plan(&scheduler, id3, Arc::clone(&pq_fmt), dt.clone(), 1_000),
+            ExactLazyFile::plan(&scheduler, id4, Arc::clone(&vx_fmt), dt.clone(), 1_000),
+            ExactLazyFile::plan(&scheduler, id5, Arc::clone(&pq_fmt), dt, 1_000),
         ],
     )?;
 
@@ -700,10 +710,10 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
 
     let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
     let mut store = InMemStore::default();
-    let id0 = store.register_object(&scheduler, "del-0.vortex", f0_pruned.clone(), None);
-    let id1 = store.register_object(&scheduler, "del-1.parquet", f1_all_deleted.clone(), None);
-    let id2 = store.register_object(&scheduler, "del-2.vortex", f2_vx.clone(), None);
-    let id3 = store.register_object(&scheduler, "del-3.parquet", f3_pq.clone(), None);
+    let id0 = store.register_object(&scheduler, "del-0.vortex", f0_pruned, None);
+    let id1 = store.register_object(&scheduler, "del-1.parquet", f1_all_deleted, None);
+    let id2 = store.register_object(&scheduler, "del-2.vortex", f2_vx, None);
+    let id3 = store.register_object(&scheduler, "del-3.parquet", f3_pq, None);
 
     let dt = table_dtype();
     let pred = gt_eq(col("id"), lit(1_000_i64)).bind(&dt)?;
@@ -717,16 +727,14 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
     let every_4th: Vec<u64> = (0..1_000_u64).filter(|r| r % 4 == 0).collect();
     let del_quarter = RowSet::from_indices(every_4th)?;
 
+    let vx_fmt: Arc<dyn FileFormat> = Arc::new(VortexFormat::new(session.clone()));
+    let pq_fmt: Arc<dyn FileFormat> = Arc::new(ParquetFormat::new(session.clone()));
     let plan = Plan::try_from_partitions(
         dt.clone(),
         vec![
             // File 0 (`0..1000`): Pruned by `id >= 1000` -> `CountingDeleteSource` MUST NOT be called!
             Arc::new(Plan::deleted(
-                Arc::new(Plan::Lazy(Arc::new(
-                    VortexLazyTableFile::new(id0, dt.clone(), session.clone())
-                        .with_known_row_count(1_000)
-                        .with_known_file_size(Some(f0_pruned.len() as u64)),
-                ))),
+                ExactLazyFile::plan(&scheduler, id0, Arc::clone(&vx_fmt), dt.clone(), 1_000),
                 Arc::new(CountingDeleteSource {
                     deleted: del_quarter.clone(),
                     fetch_calls: Arc::clone(&calls_pruned),
@@ -734,12 +742,7 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
             )),
             // File 1 (`1000..2000`): 100% deleted -> dropped from `Vec<Split>`!
             Arc::new(Plan::deleted(
-                Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new_exact(
-                    ParquetMetadataLoader::new(id1, f1_all_deleted.len() as u64),
-                    1_000,
-                    dt.clone(),
-                    session.clone(),
-                )))),
+                ExactLazyFile::plan(&scheduler, id1, Arc::clone(&pq_fmt), dt.clone(), 1_000),
                 Arc::new(CountingDeleteSource {
                     deleted: RowSet::from_range(0..1_000),
                     fetch_calls: Arc::clone(&calls_all_del),
@@ -747,11 +750,7 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
             )),
             // File 2 (`2000..3000`): 250 deleted -> 750 live!
             Arc::new(Plan::deleted(
-                Arc::new(Plan::Lazy(Arc::new(
-                    VortexLazyTableFile::new(id2, dt.clone(), session.clone())
-                        .with_known_row_count(1_000)
-                        .with_known_file_size(Some(f2_vx.len() as u64)),
-                ))),
+                ExactLazyFile::plan(&scheduler, id2, Arc::clone(&vx_fmt), dt.clone(), 1_000),
                 Arc::new(CountingDeleteSource {
                     deleted: del_quarter.clone(),
                     fetch_calls: Arc::clone(&calls_f2),
@@ -759,12 +758,7 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
             )),
             // File 3 (`3000..4000`): 250 deleted -> 750 live!
             Arc::new(Plan::deleted(
-                Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new_exact(
-                    ParquetMetadataLoader::new(id3, f3_pq.len() as u64),
-                    1_000,
-                    dt,
-                    session.clone(),
-                )))),
+                ExactLazyFile::plan(&scheduler, id3, Arc::clone(&pq_fmt), dt, 1_000),
                 Arc::new(CountingDeleteSource {
                     deleted: del_quarter,
                     fetch_calls: Arc::clone(&calls_f3),
@@ -1045,13 +1039,14 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
     let pq_v1_bytes = Bytes::from(pq_v1_out);
     let rg_sched = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
     let mut rg_store = InMemStore::default();
-    let rg_id = rg_store.register_object(&rg_sched, "legacy_v1.parquet", pq_v1_bytes.clone(), None);
-    let rg_lazy = Arc::new(Plan::Lazy(Arc::new(ParquetLazyFileNode::new_exact(
-        ParquetMetadataLoader::new(rg_id, pq_v1_bytes.len() as u64),
-        1_000,
+    let rg_id = rg_store.register_object(&rg_sched, "legacy_v1.parquet", pq_v1_bytes, None);
+    let rg_lazy = ExactLazyFile::plan(
+        &rg_sched,
+        rg_id,
+        Arc::new(ParquetFormat::new(session.clone())),
         table_dtype(),
-        session.clone(),
-    ))));
+        1_000,
+    );
     let mut rg_splitter = Scan::splitter(rg_lazy, 4)
         .with_scheduler(Arc::clone(&rg_sched))
         .start()?;
@@ -1068,11 +1063,13 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
     let err_sched = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
     let bad_id = err_sched.register(ObjectSpec::nvme("broken.vortex", Some(4_096)));
     let bad_dt = table_dtype();
-    let bad_lazy = Arc::new(Plan::Lazy(Arc::new(
-        VortexLazyTableFile::new(bad_id, bad_dt, session)
-            .with_known_row_count(1_000)
-            .with_known_file_size(Some(4_096)),
-    )));
+    let bad_lazy = ExactLazyFile::plan(
+        &err_sched,
+        bad_id,
+        Arc::new(VortexFormat::new(session)),
+        bad_dt,
+        1_000,
+    );
     let mut bad_splitter = Scan::splitter(bad_lazy, 2)
         .with_scheduler(Arc::clone(&err_sched))
         .start()?;

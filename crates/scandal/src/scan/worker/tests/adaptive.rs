@@ -60,14 +60,20 @@ impl LeafNode for IoByteLeaf {
         &self.dtype
     }
 
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        rows: &RowSet,
+        _: &crate::plan::ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<crate::plan::ReadDiscovery> {
         if rows.is_empty() {
-            return;
+            return Ok(crate::plan::ReadDiscovery::Complete);
         }
         out.push(IoRequest::new(
             ReadTarget::new(self.object, ByteRead::range(self.offset, self.len)),
             IoIntent::Fetch(FetchPriority::Normal),
         ));
+        Ok(crate::plan::ReadDiscovery::Complete)
     }
 
     fn decode(
@@ -277,7 +283,14 @@ impl LeafNode for MemLeaf {
         self.0.dtype()
     }
 
-    fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
+    fn reads(
+        &self,
+        _rows: &RowSet,
+        _: &crate::plan::ReadBuffers,
+        _out: &mut Vec<IoRequest>,
+    ) -> VortexResult<crate::plan::ReadDiscovery> {
+        Ok(crate::plan::ReadDiscovery::Complete)
+    }
 
     fn decode(
         &self,

@@ -39,8 +39,8 @@ pub use codec::{BlockPayloadMap, DuckDbColumnDecoder};
 pub use deser::{DataBlockPointer, MetaBlockPointer, MetadataBlockStore};
 pub use format::{DuckDbFile, DuckDbFormat};
 pub use header::{DatabaseHeader, DuckDbChecksum, DuckDbFileHeader, MainHeader};
-pub use lazy::{DuckDbLazyTable, DuckDbOpenOptions};
-pub use merge::{DuckDbMergeExt, DuckDbMergeRun, RawMergeRun};
+pub use lazy::DuckDbOpenOptions;
+pub use merge::DuckDbMergeExt;
 pub use plan::{
     DuckDbColumnLeaf, DuckDbDatabase, DuckDbDeleteSource, DuckDbFieldSource, DuckDbPlanBuilder,
 };

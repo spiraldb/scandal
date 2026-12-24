@@ -1,9 +1,9 @@
 //! Bound the layout walk while preserving nested projection masks.
 
+use scandal::plan::{Field, FieldMask, FieldMaskExt, FieldOrdinal};
 use vortex_array::dtype::DType;
 
-use crate::kernel::morsel::ChunkSplits;
-use crate::plan::{Field, FieldMask, FieldMaskExt, FieldOrdinal};
+use super::ChunkSplits;
 
 /// Fields worth visiting for natural cuts at one level of the physical schema.
 /// An empty mask slice means unrestricted inspection within the field budget.

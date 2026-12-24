@@ -57,7 +57,14 @@ mod tests {
             &self.dtype
         }
 
-        fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
+        fn reads(
+            &self,
+            _rows: &RowSet,
+            _: &crate::plan::ReadBuffers,
+            _out: &mut Vec<IoRequest>,
+        ) -> VortexResult<crate::plan::ReadDiscovery> {
+            Ok(crate::plan::ReadDiscovery::Complete)
+        }
 
         fn decode(
             &self,

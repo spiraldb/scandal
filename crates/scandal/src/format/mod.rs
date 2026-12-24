@@ -38,7 +38,6 @@ mod index;
 mod parts;
 pub(crate) mod request;
 mod snapshot;
-mod splits;
 mod zones;
 
 use std::fmt;
@@ -47,6 +46,7 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use vortex_error::VortexResult;
 
+pub(crate) use self::directory::UnopenedFile;
 pub use self::directory::{Directory, FileCatalog, FileSchemaPolicy};
 pub use self::fetch::{FetchDecode, ResidentBytes, RetainedTail};
 pub use self::file_plan::ExpandedFile;
@@ -54,24 +54,101 @@ pub use self::footer::FooterLayout;
 pub use self::index::{IndexProbeCounters, IndexProbeSnapshot};
 pub use self::parts::PlanPart;
 pub use self::request::{
-    ExpansionRequest, OrderedScanRequirement, PageIndexPlan, ScanHints, ScanRequirements,
-    ZonePruningCounters, ZoneRankingHint,
+    ExpansionRequest, OrderedScanRequirement, ScanHints, ScanRequirements, ZonePruningCounters,
+    ZoneRankingHint,
 };
 pub(crate) use self::request::{OpenSnapshot, SubtreeRequest};
 pub use self::snapshot::DirectorySnapshot;
-pub use self::splits::SplitFields;
 pub use self::zones::ZoneAnswers;
 use crate::io::ObjectSpec;
 pub use crate::plan::demand::SubtreeDemand;
-use crate::plan::{IoContext, LazyNode};
-pub use crate::scan::planner::opening::{
-    OpeningEvidence, PrunedWindows, ZoneDemand, ZoneInputs, ZonePart,
-};
+use crate::plan::{ExpansionScope, IoContext, LazyNode};
+pub use crate::scan::planner::opening::{OpeningEvidence, PrunedWindows, ZoneDemand, ZoneInputs};
 pub use crate::scan::planner::resident::ResidentSelection;
+use vortex_array::dtype::DType;
+use vortex_error::vortex_ensure;
 
-/// Opens a file as reusable physical metadata.
+/// Validated physical-metadata node produced by [`FileFormat::open`].
 ///
-/// Both the format and the returned node can outlive the host that opened the file.
+/// Guarantees at construction that the wrapped [`LazyNode`] is self-contained
+/// (`ExpansionScope::Independent` and not itself an unopened metadata descriptor),
+/// making the `ObjectSpec -> OpenedFile -> Plan` lifecycle explicit.
+#[derive(Clone, Debug)]
+pub struct OpenedFile {
+    node: Arc<dyn LazyNode>,
+}
+
+impl OpenedFile {
+    fn validate(node: &Arc<dyn LazyNode>) -> VortexResult<()> {
+        vortex_ensure!(
+            node.expansion_scope() == ExpansionScope::Independent
+                && node.metadata_source().is_none(),
+            "opened file metadata must be self-contained (ExpansionScope::Independent)"
+        );
+        Ok(())
+    }
+
+    /// Wrap validated, host-independent reusable physical metadata.
+    ///
+    /// Fails if `node` is not self-contained or does not declare
+    /// [`LazyNode::is_reusable_metadata`] as `true`.
+    pub fn reusable(node: Arc<dyn LazyNode>) -> VortexResult<Self> {
+        Self::validate(&node)?;
+        vortex_ensure!(
+            node.is_reusable_metadata(),
+            "reusable OpenedFile requires LazyNode::is_reusable_metadata() == true"
+        );
+        Ok(Self { node })
+    }
+
+    /// Wrap validated physical metadata that may be scoped to the current
+    /// execution (not necessarily restartable across independent hosts).
+    pub fn scoped(node: Arc<dyn LazyNode>) -> VortexResult<Self> {
+        Self::validate(&node)?;
+        Ok(Self { node })
+    }
+
+    /// Whether the wrapped metadata can be shared across independent scans and
+    /// entered into a [`DirectorySnapshot`].
+    #[must_use]
+    pub fn is_reusable(&self) -> bool {
+        self.node.is_reusable_metadata()
+    }
+
+    /// The opened file's physical schema.
+    #[must_use]
+    pub fn dtype(&self) -> &DType {
+        self.node.dtype()
+    }
+
+    /// The opened file's physical row domain before deletes.
+    #[must_use]
+    pub fn row_domain(&self) -> crate::RowDomain {
+        self.node.row_domain()
+    }
+
+    /// Borrow the underlying [`LazyNode`].
+    #[must_use]
+    pub const fn node(&self) -> &Arc<dyn LazyNode> {
+        &self.node
+    }
+
+    /// Unwrap the underlying [`LazyNode`].
+    #[must_use]
+    pub fn into_node(self) -> Arc<dyn LazyNode> {
+        self.node
+    }
+}
+
+impl From<OpenedFile> for Arc<dyn LazyNode> {
+    fn from(file: OpenedFile) -> Self {
+        file.into_node()
+    }
+}
+
+/// Opens a file as physical metadata ([`OpenedFile`]).
+///
+/// Both the format and a reusable returned node can outlive the host that opened the file.
 /// Keep the object description and immutable metadata here. Scheduler registrations,
 /// host callbacks and request-specific pruning belong to the individual expansion.
 pub trait FileFormat: Send + Sync + fmt::Debug + 'static {
@@ -92,6 +169,12 @@ pub trait FileFormat: Send + Sync + fmt::Debug + 'static {
         None
     }
 
+    /// Whether this format instance is free of execution-scoped state and safe
+    /// to retain inside a restartable [`DirectorySnapshot`].
+    fn is_reusable(&self) -> bool {
+        true
+    }
+
     /// Whether the primary object's bytes, path and bind arguments completely
     /// determine all reusable metadata opened by [`Self::open`], allowing hosts
     /// to cache and reuse parsed footers keyed on the primary object validator.
@@ -100,10 +183,6 @@ pub trait FileFormat: Send + Sync + fmt::Debug + 'static {
         false
     }
 
-    /// Release any thread-local scratch caches owned by this format when a host
-    /// scan worker finishes or goes idle.
-    fn on_worker_idle(&self) {}
-
     /// Read only the metadata needed to start [`LazyNode::expand`]. Use
     /// [`IoContext::bind_object`] before reading bytes. A reusable node retains the
     /// descriptor and binds it again at expansion on the current host.
@@ -111,5 +190,5 @@ pub trait FileFormat: Send + Sync + fmt::Debug + 'static {
         &'a self,
         object: &'a ObjectSpec,
         io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>>;
+    ) -> BoxFuture<'a, VortexResult<OpenedFile>>;
 }

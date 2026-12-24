@@ -2,7 +2,6 @@ use crate::plan::{
     BoundExpression, CompareOperator, DynamicExpression, DynamicExpressionOptions,
     DynamicExpressionSource, and, dynamic, get_item, gt_eq, lt_eq,
 };
-use futures::FutureExt;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,10 +12,8 @@ use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_expr::bound::{col, lit};
 
-use super::{OpenSnapshot, OrderedScanRequirement, ScanHints, ScanRequest, ScanRequirements};
+use super::{OpenSnapshot, ScanHints, ScanRequest, ScanRequirements};
 use crate::compile::ScanProgram;
-use crate::io::{IoLimits, IoScheduler};
-use crate::plan::IoContext;
 use crate::plan::{
     AggRequest, ColumnSelection, ConjunctSatisfaction, Emit, FieldMask, FieldOrdinal, FieldPath,
     RowSet,
@@ -327,58 +324,5 @@ fn residual_demand_releases_only_the_proven_filter_input() -> VortexResult<()> {
             .physical_columns()
             .contains_field(FieldOrdinal(0), &table)
     );
-
-    // A proof releases the filter dependency, but ordering can still
-    // require the same descriptor without projecting that field.
-    let scope = Arc::new(IoScheduler::new(IoLimits::unlimited(), None)).scope();
-    let mut session = scope.session();
-    let io = IoContext::new(&scope, &mut session);
-    let mut ordered = residual;
-    for (key, expected) in [(0, vec![0, 1, 2]), (1, vec![1, 2])] {
-        ordered.request.requirements.ordered = Some(OrderedScanRequirement {
-            column: FieldOrdinal(key),
-            descending: false,
-            verify_within_zones: true,
-            fine_zones: false,
-        });
-        let mut fields = ordered
-            .descriptor_columns(&table, &io)
-            .now_or_never()
-            .expect("standalone compute runs inline")?
-            .to_vec();
-        fields.sort_unstable();
-        assert_eq!(fields, expected);
-    }
     Ok(())
-}
-
-#[test]
-fn scan_extension_is_shared_within_scan_and_isolated_across_scans() {
-    #[derive(Debug, Default)]
-    struct TestExt(AtomicU64);
-
-    let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
-    let session = crate::compile::EvidenceEvaluator::default_session();
-    let host = ScanRequest::new(None, Emit::project_all(&dtype));
-
-    let scan_a = host.for_expansion(session);
-    let scan_a_file2 = scan_a.clone();
-    let ext_a1 = scan_a.scan_extension::<TestExt>();
-    let ext_a2 = scan_a_file2.scan_extension::<TestExt>();
-    assert!(Arc::ptr_eq(&ext_a1, &ext_a2));
-    ext_a1.0.store(7, Ordering::Release);
-    assert_eq!(ext_a2.0.load(Ordering::Acquire), 7);
-
-    // Subtree expansion clones still share the same scan extension.
-    let snapshot = OpenSnapshot::snapshot(&scan_a, &dtype);
-    let residual = snapshot
-        .residual(&scan_a.request.program.residuals(&[]), false)
-        .into_expansion_request();
-    assert!(Arc::ptr_eq(&ext_a1, &residual.scan_extension::<TestExt>()));
-
-    // A separate scan gets a completely distinct instance.
-    let scan_b = host.for_expansion(session);
-    let ext_b = scan_b.scan_extension::<TestExt>();
-    assert!(!Arc::ptr_eq(&ext_a1, &ext_b));
-    assert_eq!(ext_b.0.load(Ordering::Acquire), 0);
 }

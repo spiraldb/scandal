@@ -141,17 +141,20 @@ impl MorselComputeContext {
                 .residuals(&execution.satisfaction_by_slot)
                 .outstanding(c_idx, &execution.morsel.live_rows);
             let mut reads = Vec::new();
-            if execution
+            let mut scan_reads = super::super::ScanReads::new(&buffers, &mut reads);
+            let codes_ready = execution
                 .collect_dictionary_codes(
                     &program,
                     &dictionary.codes_plan,
                     &dictionary.ancestor_validities,
                     &scope,
-                    &mut reads,
+                    &mut scan_reads,
                 )
                 .is_ok()
-                && reads.iter().all(|r| buffers.satisfies_request(r))
-            {
+                && !scan_reads.revisit
+                && !scan_reads.lists
+                && reads.iter().all(|r| buffers.satisfies_request(r));
+            if codes_ready {
                 for r in &reads {
                     let _ = buffers.ensure_subrange_entry(r);
                 }
@@ -230,49 +233,51 @@ impl MorselComputeContext {
             EvaluationScope::FullSpan(len) => Some(RowSet::from_range(0..len)),
             _ => None,
         };
-        for BoundFilterField {
-            id,
-            plan: child,
-            masks: child_masks,
-            read_extent,
-        } in &binding.fields
-        {
-            let target_rows = full_span.as_ref().unwrap_or(match read_extent {
-                ReadExtent::Live => &active_rows,
-                ReadExtent::Evaluated => eval_rows,
-            });
-            let slot = program.slot_for_field_ordinal(*id);
-            if !execution.decode_cache.col_cache.has(slot, target_rows)
-                && (!is_partial || !execution.decode_cache.col_cache.has(slot, &active_rows))
+        if binding.lists {
+            for BoundFilterField {
+                id,
+                plan: child,
+                masks: child_masks,
+                read_extent,
+            } in &binding.fields
             {
+                let target_rows = full_span.as_ref().unwrap_or(match read_extent {
+                    ReadExtent::Live => &active_rows,
+                    ReadExtent::Evaluated => eval_rows,
+                });
+                let slot = program.slot_for_field_ordinal(*id);
+                if !execution.decode_cache.col_cache.has(slot, target_rows)
+                    && (!is_partial || !execution.decode_cache.col_cache.has(slot, &active_rows))
+                {
+                    resolved |= resolve_ready_lists_at_plan_path(
+                        &mut execution,
+                        &snapshot,
+                        child,
+                        target_rows,
+                        child_masks,
+                        &PlanPath::root_field(id.0),
+                        false,
+                        &buffers,
+                        exec_ctx,
+                    )?;
+                }
+            }
+            if let Some(vp) = binding.root.validity() {
                 resolved |= resolve_ready_lists_at_plan_path(
                     &mut execution,
                     &snapshot,
-                    child,
-                    target_rows,
-                    child_masks,
-                    &PlanPath::root_field(id.0),
+                    vp,
+                    eval_rows,
+                    &[FieldMask::All],
+                    &PlanPath::root_validity(),
                     false,
                     &buffers,
                     exec_ctx,
                 )?;
             }
-        }
-        if let Some(vp) = binding.root.validity() {
-            resolved |= resolve_ready_lists_at_plan_path(
-                &mut execution,
-                &snapshot,
-                vp,
-                eval_rows,
-                &[FieldMask::All],
-                &PlanPath::root_validity(),
-                false,
-                &buffers,
-                exec_ctx,
-            )?;
-        }
-        if !resolved {
-            vortex_bail!("Filter has an unresolved list without pending inputs");
+            if !resolved {
+                vortex_bail!("Filter has an unresolved list without pending inputs");
+            }
         }
 
         execution.morsel.live_rows = active_rows;
@@ -400,23 +405,28 @@ fn run_sync_filter_loop(
             break;
         };
         let (fields, reqs) = match binding {
-            ExactFilterPlan::Fields(fields, reads) if !fields.lists => (fields, reads),
+            ExactFilterPlan::Fields(fields, reads) if !fields.lists && !fields.revisit => {
+                (fields, reads)
+            }
             ExactFilterPlan::Dictionary(dict, DictionaryValues::Cached(cached))
                 if matches!(cached.val_mask, Mask::Values(_))
                     && dict.ancestor_validities.is_empty() =>
             {
                 let mut reads = Vec::new();
-                if execution
+                let mut scan_reads = super::super::ScanReads::new(buffers, &mut reads);
+                let codes_ready = execution
                     .collect_dictionary_codes(
                         program,
                         &dict.codes_plan,
                         &dict.ancestor_validities,
                         active_rows,
-                        &mut reads,
+                        &mut scan_reads,
                     )
-                    .is_err()
-                    || reads.iter().any(|r| !buffers.satisfies_request(r))
-                {
+                    .is_ok()
+                    && !scan_reads.revisit
+                    && !scan_reads.lists
+                    && reads.iter().all(|r| buffers.satisfies_request(r));
+                if !codes_ready {
                     break;
                 }
                 for r in &reads {
@@ -502,17 +512,23 @@ fn try_chain_morsel_decode(
         return Ok(None);
     }
     let mut decode_reqs = Vec::new();
-    let decode_ready = packed_ready
-        || execution
+    let decode_ready = if packed_ready {
+        true
+    } else {
+        let mut scan_reads = super::super::ScanReads::new(buffers, &mut decode_reqs);
+        execution
             .collect_reads_masked(
                 program,
                 &execution.morsel.plan,
                 active_rows,
                 decode_cols,
-                &mut decode_reqs,
+                &mut scan_reads,
             )
             .is_ok()
-            && decode_reqs.iter().all(|r| buffers.satisfies_request(r));
+            && !scan_reads.revisit
+            && !scan_reads.lists
+            && decode_reqs.iter().all(|r| buffers.satisfies_request(r))
+    };
     if !decode_ready {
         return Ok(None);
     }

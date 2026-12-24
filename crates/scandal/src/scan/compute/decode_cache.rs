@@ -4,23 +4,30 @@
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
+use vortex_array::ArrayRef;
+#[cfg(any(feature = "probe", feature = "merge"))]
+use vortex_array::ExecutionCtx;
 use vortex_array::dtype::FieldPath;
-use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
 
 use crate::compile::ScanProgram;
 use crate::io::IoRequest;
 use crate::morsel::ColumnCache;
-use crate::plan::{FieldMask, FieldOrdinal, LeafNode, Plan, ReadBuffers, RowSet};
+use crate::plan::{FieldMask, FieldOrdinal, LeafNode, Plan, ReadBuffers, ReadDiscovery, RowSet};
 
+#[cfg(any(feature = "probe", feature = "merge"))]
 use super::decode::{DecodeBindings, decode_selection};
 use super::fields::ProjectedFields;
-use super::lists::{ListMetadata, ResolvedList, resolve_lists};
+#[cfg(any(feature = "probe", feature = "merge"))]
+use super::lists::resolve_lists;
+use super::lists::{ListMetadata, ResolvedList};
 use super::{AsyncLeafCacheKey, PendingAsyncLeaf, PlanPath, PlanStep, step_list_element_masks};
 
 /// Consumers select which physical dependencies to retain during one traversal.
 pub(crate) trait DecodeInputCollector {
-    fn leaf(&mut self, _leaf: &dyn LeafNode, _rows: &RowSet, _path: &PlanPath) {}
+    fn leaf(&mut self, _leaf: &dyn LeafNode, _rows: &RowSet, _path: &PlanPath) -> VortexResult<()> {
+        Ok(())
+    }
     fn async_leaf(&mut self, _node: impl FnOnce() -> PendingAsyncLeaf) {}
     fn unresolved_list(&mut self) {}
     fn include_root_validity(&self) -> bool {
@@ -34,6 +41,7 @@ pub(in crate::scan) struct ScanReads<'a> {
     buffers: &'a ReadBuffers,
     reads: &'a mut Vec<IoRequest>,
     pub(in crate::scan) lists: bool,
+    pub(in crate::scan) revisit: bool,
 }
 
 impl<'a> ScanReads<'a> {
@@ -42,31 +50,23 @@ impl<'a> ScanReads<'a> {
             buffers,
             reads,
             lists: false,
+            revisit: false,
         }
     }
 }
 
 impl DecodeInputCollector for ScanReads<'_> {
-    fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, path: &PlanPath) {
-        if leaf.has_fixed_inputs() || path.in_list_metadata() {
-            leaf.collect_fetches(rows, self.reads);
-        } else {
-            let start = self.reads.len();
-            leaf.scan_reads(rows, self.buffers, self.reads);
-            self.reads
-                .extract_if(start.., |req| !req.intent.delivers_completion())
-                .for_each(drop);
+    fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, _: &PlanPath) -> VortexResult<()> {
+        if leaf.collect_fetches_with_buffers(rows, self.buffers, self.reads)?
+            == ReadDiscovery::Revisit
+        {
+            self.revisit = true;
         }
+        Ok(())
     }
 
     fn unresolved_list(&mut self) {
         self.lists = true;
-    }
-}
-
-impl DecodeInputCollector for Vec<IoRequest> {
-    fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, _: &PlanPath) {
-        leaf.collect_fetches(rows, self);
     }
 }
 
@@ -92,6 +92,7 @@ impl DecodeCache {
 
     /// A column can be searched directly only if it is independently
     /// readable. Values hidden by parent validity need not be ordered.
+    #[cfg(feature = "probe")]
     pub(crate) fn direct_column(
         plan: &Arc<Plan>,
         masks: &[FieldMask],
@@ -119,6 +120,7 @@ impl DecodeCache {
         }
     }
 
+    #[cfg(any(feature = "probe", feature = "merge"))]
     pub(crate) fn decode(
         &mut self,
         plan: &Plan,
@@ -162,6 +164,7 @@ impl DecodeCache {
         )
     }
 
+    #[cfg(any(feature = "probe", feature = "merge"))]
     pub(crate) fn resolve_lists(
         &mut self,
         plan: &Plan,
@@ -254,7 +257,7 @@ impl DecodeCache {
                             .is_some()
                     });
                 if !cached && (program.is_none() || !masks.is_empty()) && !rows.is_empty() {
-                    out.leaf(leaf.as_ref(), rows, plan_path);
+                    out.leaf(leaf.as_ref(), rows, plan_path)?;
                 }
                 Ok(())
             }

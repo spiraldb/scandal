@@ -57,7 +57,7 @@ impl EvidenceAction {
     }
 
     /// Shared ROI admission gate for optional cold evidence (opening zone maps,
-    /// deferred Parquet page indexes, etc.), matching [`EvidenceBinding::plan_acquisition`].
+    /// deferred Parquet page indexes, etc.), matching `EvidenceBinding::plan_acquisition`.
     #[must_use]
     pub fn admit_cold_evidence(
         policy: EvidencePolicy,
@@ -79,7 +79,7 @@ impl EvidenceAction {
 
     /// Shared ROI admission gate for optional cold evidence backed by `object`
     /// on `scheduler`, querying its latency profile and I/O overlap consistently
-    /// with [`EvidenceBinding::plan_acquisition`].
+    /// with `EvidenceBinding::plan_acquisition`.
     #[must_use]
     pub fn admit_cold_evidence_for_object(
         policy: EvidencePolicy,

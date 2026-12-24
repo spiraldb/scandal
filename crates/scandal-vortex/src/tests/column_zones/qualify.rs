@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::{VortexLazyTableFile, VortexSharedState};
 use futures::{Stream, TryStreamExt};
 use scandal::host::VortexReadAtDriver;
 use scandal::io::{IoLimits, IoScheduler};
@@ -18,7 +19,6 @@ use scandal::operator::scan::{Scan, ScanOrder, ScanRequest};
 use scandal::plan::{Emit, Plan, and, col, gt_eq, lit, lt, or};
 use scandal::{HostMemoryAccountant, SegmentBudget};
 use scandal_tokio::{ScanArrayStream, SharedIoPump};
-use scandal_vortex::{VortexLazyTableFile, VortexSharedState};
 use tokio::runtime::Builder;
 use tokio::task::JoinSet;
 use vortex_array::arrays::PrimitiveArray;

@@ -39,13 +39,19 @@ impl LeafNode for Packed {
     fn dtype(&self) -> &DType {
         self.0.dtype()
     }
-    fn reads(&self, _: &RowSet, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        _: &RowSet,
+        _: &crate::plan::ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<crate::plan::ReadDiscovery> {
         if let Some(target) = self.1 {
             out.push(IoRequest::new(
                 target,
                 IoIntent::Fetch(FetchPriority::Normal),
             ));
         }
+        Ok(crate::plan::ReadDiscovery::Complete)
     }
     fn decode(
         &self,
@@ -454,5 +460,215 @@ fn repeated_composite_keys_scatter_nullable_strings_and_mixed_widths() -> Vortex
     };
     assert_eq!(batch.request_indices, [0, 0, 1, 2, 2]);
     assert!(!batch.found.value(3));
+    Ok(())
+}
+
+#[test]
+fn revisit_without_missing_inputs_fails_and_multicol_revisit_does_not_duplicate_ordinary_io()
+-> VortexResult<()> {
+    // 1. A leaf returning ReadDiscovery::Revisit with no missing inputs must fail cleanly
+    //    rather than looping forever in Probe's ListResolution::resolve.
+    #[derive(Debug)]
+    struct StuckRevisitLeaf {
+        dtype: DType,
+    }
+    impl LeafNode for StuckRevisitLeaf {
+        fn row_count(&self) -> u64 {
+            2
+        }
+        fn dtype(&self) -> &DType {
+            &self.dtype
+        }
+        fn reads(
+            &self,
+            _: &RowSet,
+            _: &ReadBuffers,
+            _: &mut Vec<IoRequest>,
+        ) -> VortexResult<crate::plan::ReadDiscovery> {
+            Ok(crate::plan::ReadDiscovery::Revisit)
+        }
+        fn decode(
+            &self,
+            _: &RowSet,
+            _: &ReadBuffers,
+            _: &mut DecodeContext<'_>,
+        ) -> VortexResult<ArrayRef> {
+            unreachable!("decode must not run when revisit makes no progress")
+        }
+    }
+
+    let stuck_plan = Arc::new(Plan::Leaf(Arc::new(StuckRevisitLeaf {
+        dtype: DType::Primitive(vortex_array::dtype::PType::I64, Nullability::NonNullable),
+    })));
+    let mut stuck_probe = RandomProbe::open(
+        stuck_plan,
+        ColumnSelection::all(),
+        Arc::new(IoScheduler::new(IoLimits::unlimited(), None)),
+    )?;
+    stuck_probe.push_input(RandomProbeWave::from_global_row_ids([0, 1]))?;
+    stuck_probe.finish_input();
+    let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
+    let mut stuck_err = None;
+    for _ in 0..16 {
+        match stuck_probe.step(&mut ctx) {
+            Ok(RandomProbeProgress::Yield) => continue,
+            Ok(other) => panic!("expected progress-guard error before {other:?}"),
+            Err(e) => {
+                stuck_err = Some(e);
+                break;
+            }
+        }
+    }
+    assert!(
+        stuck_err
+            .expect("stuck revisit must return Err")
+            .to_string()
+            .contains("revisit without missing inputs")
+    );
+
+    // 2. Multi-column revisit: col 0 is ordinary (Complete, target 0..8) and col 1 revisits
+    //    (pass 1: target 8..16 + Revisit; pass 2: target 16..24 + Complete). Completing col 1's
+    //    pass-1 read while col 0 is still in-flight must NOT re-submit col 0's read.
+    #[derive(Debug)]
+    struct TwoPassRevisitLeaf {
+        values: ArrayRef,
+        first: ReadTarget,
+        second: ReadTarget,
+    }
+    impl LeafNode for TwoPassRevisitLeaf {
+        fn row_count(&self) -> u64 {
+            self.values.len() as u64
+        }
+        fn dtype(&self) -> &DType {
+            self.values.dtype()
+        }
+        fn reads(
+            &self,
+            _: &RowSet,
+            buffers: &ReadBuffers,
+            out: &mut Vec<IoRequest>,
+        ) -> VortexResult<crate::plan::ReadDiscovery> {
+            if buffers.get(&self.first).is_none() {
+                out.push(IoRequest::new(
+                    self.first,
+                    IoIntent::Fetch(FetchPriority::Normal),
+                ));
+                return Ok(crate::plan::ReadDiscovery::Revisit);
+            }
+            out.push(IoRequest::new(
+                self.first,
+                IoIntent::Fetch(FetchPriority::Normal),
+            ));
+            out.push(IoRequest::new(
+                self.second,
+                IoIntent::Fetch(FetchPriority::Normal),
+            ));
+            Ok(crate::plan::ReadDiscovery::Complete)
+        }
+        fn decode(
+            &self,
+            rows: &RowSet,
+            bufs: &ReadBuffers,
+            _: &mut DecodeContext<'_>,
+        ) -> VortexResult<ArrayRef> {
+            assert!(bufs.get(&self.first).is_some());
+            assert!(bufs.get(&self.second).is_some());
+            let indices = PrimitiveArray::from_iter(rows.to_runs_vec().into_iter().flatten());
+            self.values.clone().take(indices.into_array())
+        }
+    }
+
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let obj = scheduler.register(ObjectSpec::new(
+        ObjectIdentity::unique("probe-revisit-no-dup"),
+        16,
+        None,
+        Some(64),
+    ));
+    let t_ordinary = ReadTarget::new(obj, ByteRead::range(0, 8));
+    let t_revisit_1 = ReadTarget::new(obj, ByteRead::range(8, 8));
+    let t_revisit_2 = ReadTarget::new(obj, ByteRead::range(16, 8));
+
+    let col0 = PrimitiveArray::from_iter([10_i64, 20]).into_array();
+    let col1 = PrimitiveArray::from_iter([100_i64, 200]).into_array();
+    let root_dtype = DType::Struct(
+        vortex_array::dtype::StructFields::new(
+            FieldNames::from(["a", "b"]),
+            vec![col0.dtype().clone(), col1.dtype().clone()],
+        ),
+        Nullability::NonNullable,
+    );
+    let plan = Arc::new(Plan::Struct {
+        row_count: 2,
+        fields: Arc::new(Split {
+            dtype: root_dtype,
+            children: [
+                Arc::new(Plan::Leaf(Arc::new(Packed(col0, Some(t_ordinary))))),
+                Arc::new(Plan::Leaf(Arc::new(TwoPassRevisitLeaf {
+                    values: col1,
+                    first: t_revisit_1,
+                    second: t_revisit_2,
+                }))),
+            ],
+            validity: None,
+        }),
+    });
+
+    let mut probe = RandomProbe::open(plan, ColumnSelection::all(), Arc::clone(&scheduler))?;
+    probe.push_input(RandomProbeWave::from_global_row_ids([1, 0]))?;
+    probe.finish_input();
+
+    // Hold back col 0's read while completing col 1's pass-1 read to force `ListResolution::resolve`
+    // to run while col 0 is still in-flight!
+    let mut held_ordinary = None;
+    let mut ordinary_submissions = 0usize;
+    let mut got = None;
+    for _ in 0..32 {
+        match probe.step(&mut ctx)? {
+            RandomProbeProgress::Batch(batch) => got = Some(batch),
+            RandomProbeProgress::Done => break,
+            RandomProbeProgress::Yield | RandomProbeProgress::Blocked(_) => {
+                let mut issued_any = false;
+                for (read, ack) in scheduler.issue_reads(None, 16) {
+                    issued_any = true;
+                    let target = ReadTarget::new(read.object, read.read);
+                    if target == t_ordinary {
+                        ordinary_submissions += 1;
+                        held_ordinary = Some(ack);
+                    } else {
+                        ack.complete(Ok(PhysicalReadResult::new(
+                            BufferHandle::new_host(ByteBuffer::from(vec![0u8; 8])),
+                            Some(64),
+                        )));
+                    }
+                }
+                // Once col 1's second read has been issued/completed and nothing else is ready,
+                // release the held ordinary col 0 read.
+                if !issued_any && let Some(ack) = held_ordinary.take() {
+                    ack.complete(Ok(PhysicalReadResult::new(
+                        BufferHandle::new_host(ByteBuffer::from(vec![0u8; 8])),
+                        Some(64),
+                    )));
+                }
+            }
+            RandomProbeProgress::NeedInput => {}
+        }
+    }
+    assert_eq!(
+        ordinary_submissions, 1,
+        "revisiting col 1 while col 0 is in-flight must not duplicate col 0's read"
+    );
+    let batch = got.expect("expected output batch");
+    let st = batch.batch.execute::<StructArray>(&mut ctx)?;
+    let a = st
+        .unmasked_field(0)
+        .clone()
+        .execute::<PrimitiveArray>(&mut ctx)?;
+    let b = st
+        .unmasked_field(1)
+        .clone()
+        .execute::<PrimitiveArray>(&mut ctx)?;
+    assert_eq!(a.as_slice::<i64>(), &[20, 10]);
+    assert_eq!(b.as_slice::<i64>(), &[200, 100]);
     Ok(())
 }

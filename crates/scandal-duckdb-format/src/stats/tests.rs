@@ -533,9 +533,17 @@ fn duckdb_evidence_resident_proof_column_snapshot_and_single_hop_batched_bind() 
         fn row_count(&self) -> u64 {
             10
         }
-        fn reads(&self, _: &RowSet, _: &mut Vec<scandal::plan::IoRequest>) {
+        fn reads(
+            &self,
+            _: &RowSet,
+            _: &scandal::plan::ReadBuffers,
+            _: &mut Vec<scandal::plan::IoRequest>,
+        ) -> VortexResult<scandal::plan::ReadDiscovery> {
             self.reads_called
                 .store(true, std::sync::atomic::Ordering::Relaxed);
+            Err(vortex_err!(
+                "should prune via single-hop batched bind_zone_stats"
+            ))
         }
         fn decode(
             &self,

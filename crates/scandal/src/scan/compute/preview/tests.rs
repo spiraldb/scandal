@@ -45,11 +45,17 @@ impl LeafNode for Pages {
         self.count
     }
 
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        rows: &RowSet,
+        _: &crate::plan::ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<crate::plan::ReadDiscovery> {
         if let Some(range) = rows.bounds() {
             assert!(range.end <= self.count);
             out.extend(range.map(|row| request(self.object, row)));
         }
+        Ok(crate::plan::ReadDiscovery::Complete)
     }
 
     fn decode(

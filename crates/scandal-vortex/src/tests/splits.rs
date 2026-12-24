@@ -397,11 +397,21 @@ fn flat_list_windows_distinguish_length_sum_from_raw_values() -> VortexResult<()
             vortex_bail!("expected flat list");
         };
         let mut reads = Vec::new();
-        leaf.reads(&RowSet::from_range(0..5_000), &mut reads);
+        leaf.reads(
+            &RowSet::from_range(0..5_000),
+            &scandal::plan::ReadBuffers::empty(),
+            &mut reads,
+        )
+        .expect("leaf reads");
         assert_eq!(reads.len(), 1);
         assert!(!reads[0].scope_retain());
         reads.clear();
-        leaf.reads(&RowSet::from_range(400..420), &mut reads);
+        leaf.reads(
+            &RowSet::from_range(400..420),
+            &scandal::plan::ReadBuffers::empty(),
+            &mut reads,
+        )
+        .expect("leaf reads");
         assert!(
             !reads[0].scope_retain(),
             "a selective filter does not split a physical leaf"
@@ -409,7 +419,12 @@ fn flat_list_windows_distinguish_length_sum_from_raw_values() -> VortexResult<()
         reads.clear();
         leaf.slice_window(400..420)
             .unwrap()
-            .reads(&RowSet::from_range(0..20), &mut reads);
+            .reads(
+                &RowSet::from_range(0..20),
+                &scandal::plan::ReadBuffers::empty(),
+                &mut reads,
+            )
+            .expect("leaf reads");
         assert!(
             reads[0].scope_retain(),
             "sibling windows can reuse the physical segment"

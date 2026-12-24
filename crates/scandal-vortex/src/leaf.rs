@@ -21,8 +21,9 @@ use vortex_layout::{LayoutId, LayoutRef};
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
+use crate::cache::SegmentCacheTier;
 use scandal::budget::DetachPolicy;
-use scandal::cache::{PlanCacheIdentity, SegmentCacheTier};
+use scandal::cache::PlanCacheIdentity;
 use scandal::io::{ByteRead, FetchPriority, IoIntent, ObjectId, ObjectIdentity, ReadTarget};
 use scandal::plan::{
     DecodeContext, IoRequest, KeySlice, LeafNode, Plan, ReadBuffers, RowSet, SeekGranularity,
@@ -62,7 +63,7 @@ impl VortexLayoutLowerer for FlatLowerer {
             .shared_state()
             .get_preloaded_for_object(cx.object_id(), *segment_id);
 
-        let object_identity = if cx.is_partitioned_struct() || cx.in_list_elements() {
+        let object_identity = if cx.in_list_elements() {
             None
         } else {
             cx.object_identity().cloned()
@@ -355,12 +356,17 @@ impl LeafNode for VortexFlatLeaf {
         true
     }
 
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        rows: &RowSet,
+        _buffers: &ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<scandal::plan::ReadDiscovery> {
         if rows.is_empty() || self.row_count == 0 || self.preloaded.is_some() {
-            return;
+            return Ok(scandal::plan::ReadDiscovery::Complete);
         }
         if self.cached_hit.get().is_some() {
-            return;
+            return Ok(scandal::plan::ReadDiscovery::Complete);
         }
         // Check both pinned and transient tiers of `DecodedSegmentCache`, pinning the
         // returned `ArrayRef` locally on this leaf so LRU eviction between `reads()` and
@@ -371,7 +377,7 @@ impl LeafNode for VortexFlatLeaf {
                 .get_for_object(self.object_id, *self.segment_id)
         {
             let _ = self.cached_hit.set(hit);
-            return;
+            return Ok(scandal::plan::ReadDiscovery::Complete);
         }
         let spec = self.segment_spec;
         let target = ReadTarget::new(
@@ -382,6 +388,7 @@ impl LeafNode for VortexFlatLeaf {
             IoRequest::new(target, IoIntent::Fetch(FetchPriority::Normal))
                 .with_scope_retain(self.should_cache_segment(Some(rows), false)),
         );
+        Ok(scandal::plan::ReadDiscovery::Complete)
     }
 
     fn decode(
@@ -507,11 +514,15 @@ impl LeafNode for VortexFlatLeaf {
     }
 
     fn cache_identity(&self) -> Option<PlanCacheIdentity> {
+        if self.in_list_elements {
+            return None;
+        }
         let object = self.object_identity.clone()?;
-        Some(PlanCacheIdentity::new(
-            "vortex",
-            object,
-            self.row_window.clone(),
-        ))
+        let mut extra = Vec::with_capacity(28);
+        extra.extend_from_slice(b"vortex.flat:");
+        extra.extend_from_slice(&(*self.segment_id).to_le_bytes());
+        extra.extend_from_slice(&self.segment_spec.offset.to_le_bytes());
+        extra.extend_from_slice(&self.segment_spec.length.to_le_bytes());
+        Some(PlanCacheIdentity::new("vortex", object, self.row_window.clone()).with_extra(extra))
     }
 }

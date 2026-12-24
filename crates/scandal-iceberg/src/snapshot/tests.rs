@@ -114,11 +114,17 @@ impl LeafNode for PayloadByte {
     fn dtype(&self) -> &DType {
         &self.1
     }
-    fn reads(&self, _: &RowSet, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        _: &RowSet,
+        _: &scandal::plan::ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<scandal::plan::ReadDiscovery> {
         out.push(IoRequest::new(
             self.0,
             IoIntent::Fetch(FetchPriority::Normal),
         ));
+        Ok(scandal::plan::ReadDiscovery::Complete)
     }
     fn decode(
         &self,

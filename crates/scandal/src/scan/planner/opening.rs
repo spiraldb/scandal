@@ -27,10 +27,42 @@ use crate::plan::{
 use crate::scan::EvidencePolicy;
 use crate::scan::scheduling::EvidenceAction;
 
-mod parts;
 #[cfg(test)]
 mod tests;
-pub use parts::{ZoneDemand, ZonePart};
+
+/// Only ranges that still contain candidates can require more evidence.
+pub struct ZoneDemand<'a> {
+    pub(super) live: &'a RowSet,
+    pub(super) policy: EvidencePolicy,
+    pub(super) width: usize,
+    pub(super) session: &'a VortexSession,
+}
+
+impl<'a> ZoneDemand<'a> {
+    /// Surviving physical row positions that still need evidence.
+    #[must_use]
+    pub const fn live(&self) -> &'a RowSet {
+        self.live
+    }
+
+    /// Active optional-evidence admission policy for this resolution.
+    #[must_use]
+    pub const fn policy(&self) -> EvidencePolicy {
+        self.policy
+    }
+
+    /// Maximum concurrent child evidence fetches allowed for this input.
+    #[must_use]
+    pub const fn width(&self) -> usize {
+        self.width
+    }
+
+    /// Session used to decode statistics tables.
+    #[must_use]
+    pub const fn session(&self) -> &'a VortexSession {
+        self.session
+    }
+}
 
 /// File-relative physical facts. Unknown ranges stay unknown after alignment.
 pub trait ZoneInputs: Sync {

@@ -246,7 +246,7 @@ fn shredded_pack_sibling_projections_and_fixed_size_list_skip() -> VortexResult<
     for sub_idx in 0..50 {
         let sub_leaf = pack_50.subfield_leaf(sub_idx)?;
         let mut reqs = Vec::new();
-        sub_leaf.reads(&sel_rows, &mut reqs);
+        sub_leaf.reads(&sel_rows, &scandal::plan::ReadBuffers::empty(), &mut reqs)?;
         let mut entries = Vec::with_capacity(reqs.len());
         for r in reqs {
             if let ByteRead::Range {
@@ -297,7 +297,7 @@ fn shredded_pack_sibling_projections_and_fixed_size_list_skip() -> VortexResult<
         vortex_bail!("expected a projected Parquet leaf")
     };
     let mut reads = Vec::new();
-    leaf.reads(&sel_rows, &mut reads);
+    leaf.reads(&sel_rows, &scandal::plan::ReadBuffers::empty(), &mut reads)?;
     let scope = scheduler.scope();
     let mut io_sess = scope.session();
     let mut node_io = IoContext::new(&scope, &mut io_sess);

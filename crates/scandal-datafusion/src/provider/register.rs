@@ -87,6 +87,7 @@ impl TableIo {
         self.pump
             .drive_open(format.open(&spec, &mut io))
             .await
+            .map(|opened| opened.into_node())
             .map_err(vortex_to_df_err)
     }
 }

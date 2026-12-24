@@ -25,7 +25,7 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx};
-use vortex_error::VortexResult;
+use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
 fn run(keys: &[i64]) -> Arc<Plan> {
@@ -235,5 +235,191 @@ fn merge_interleaves_copied_prefixes_and_decoded_rows() -> VortexResult<()> {
     );
     assert_eq!(copied, 2);
     assert_eq!(sink.keys, [-1, 0, 1, 2, 3, 3, 4, 5]);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct FailingReadsLeaf {
+    dtype: DType,
+    rows: u64,
+}
+
+impl scandal::plan::LeafNode for FailingReadsLeaf {
+    fn row_count(&self) -> u64 {
+        self.rows
+    }
+
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+
+    fn reads(
+        &self,
+        _rows: &scandal::plan::RowSet,
+        _buffers: &scandal::plan::ReadBuffers,
+        _out: &mut Vec<scandal::io::IoRequest>,
+    ) -> VortexResult<scandal::plan::ReadDiscovery> {
+        vortex_error::vortex_bail!("injected leaf reads failure")
+    }
+
+    fn decode(
+        &self,
+        _rows: &scandal::plan::RowSet,
+        _bufs: &scandal::plan::ReadBuffers,
+        _cx: &mut scandal::plan::DecodeContext<'_>,
+    ) -> VortexResult<ArrayRef> {
+        vortex_error::vortex_bail!("decode should never run when reads fails")
+    }
+}
+
+fn failing_leaf_plan() -> Arc<Plan> {
+    Arc::new(Plan::Leaf(Arc::new(FailingReadsLeaf {
+        dtype: DType::Primitive(PType::I64, Nullability::NonNullable),
+        rows: 4,
+    })))
+}
+
+#[test]
+fn leaf_reads_error_propagates_across_scan_probe_and_merge() -> VortexResult<()> {
+    // 1. Scan projection path
+    let plan = failing_leaf_plan();
+    let request = ScanRequest::new(None, Emit::project_all(plan.dtype()));
+    let scan = Scan::open(plan, request, ScanOrder::RowOrdered)?;
+    let mut worker = scan.worker();
+    let mut err = None;
+    for _ in 0..32 {
+        match worker.step() {
+            Ok(ScanWorkerProgress::Compute(work)) => {
+                if let Err(e) = worker.complete(work.execute()) {
+                    err = Some(e);
+                    break;
+                }
+            }
+            Ok(ScanWorkerProgress::Yield) => continue,
+            Ok(other) => return Err(vortex_err!("expected error before {other:?}")),
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    assert!(
+        err.ok_or_else(|| vortex_err!("scan projection must surface reads error"))?
+            .to_string()
+            .contains("injected leaf reads failure")
+    );
+
+    // 2. Scan filter path
+    #[derive(Debug)]
+    struct SingleField(DType, Arc<Plan>);
+
+    impl scandal::plan::FieldSource for SingleField {
+        fn dtype(&self) -> &DType {
+            &self.0
+        }
+
+        fn field_plans(
+            &self,
+            _masks: &[scandal::plan::FieldMask],
+        ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+            Ok(vec![(0, Arc::clone(&self.1))])
+        }
+    }
+
+    let struct_dtype = DType::Struct(
+        vortex_array::dtype::StructFields::new(
+            vortex_array::dtype::FieldNames::from(["k"]),
+            vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    let struct_plan = Arc::new(Plan::Struct {
+        row_count: 4,
+        fields: Arc::new(SingleField(struct_dtype.clone(), failing_leaf_plan())),
+    });
+    let pred = scandal::plan::gt_eq(scandal::plan::col("k"), scandal::plan::lit(0_i64))
+        .bind(&struct_dtype)?;
+    let request = ScanRequest::new(Some(pred), Emit::project_all(&struct_dtype));
+    let scan = Scan::open(struct_plan, request, ScanOrder::RowOrdered)?;
+    let mut worker = scan.worker();
+    let mut err = None;
+    for _ in 0..32 {
+        match worker.step() {
+            Ok(ScanWorkerProgress::Compute(work)) => {
+                if let Err(e) = worker.complete(work.execute()) {
+                    err = Some(e);
+                    break;
+                }
+            }
+            Ok(ScanWorkerProgress::Yield) => continue,
+            Ok(other) => return Err(vortex_err!("expected error before {other:?}")),
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    assert!(
+        err.ok_or_else(|| vortex_err!("scan filter must surface reads error"))?
+            .to_string()
+            .contains("injected leaf reads failure")
+    );
+
+    // 3. RandomProbe path
+    #[cfg(feature = "probe")]
+    {
+        let mut probe =
+            RandomProbe::open(failing_leaf_plan(), ColumnSelection::all(), scheduler())?;
+        let mut ctx = ExecutionCtx::new(VortexSession::empty());
+        probe.push_input(RandomProbeWave::from_global_row_ids([0, 2]))?;
+        probe.finish_input();
+        let mut err = None;
+        for _ in 0..32 {
+            match probe.step(&mut ctx) {
+                Ok(RandomProbeProgress::Yield) => continue,
+                Ok(other) => return Err(vortex_err!("expected error before {other:?}")),
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        assert!(
+            err.ok_or_else(|| vortex_err!("random probe must surface reads error"))?
+                .to_string()
+                .contains("injected leaf reads failure")
+        );
+    }
+
+    // 4. Merge path
+    #[cfg(feature = "merge")]
+    {
+        let mut merge = Merge::<i64>::open_runs(
+            vec![(failing_leaf_plan(), None), (run(&[1, 2]), None)],
+            FieldOrdinal(0),
+            ColumnSelection::all(),
+            SortOrder::ascending_sql(),
+            DuplicateKeyPolicy::KeepAll,
+            scheduler(),
+        )?;
+        let mut ctx = ExecutionCtx::new(VortexSession::empty());
+        let mut err = None;
+        for _ in 0..32 {
+            match merge.step(&mut ctx) {
+                Ok(MergeProgress::Yield) => continue,
+                Ok(other) => return Err(vortex_err!("expected error before {other:?}")),
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        assert!(
+            err.ok_or_else(|| vortex_err!("merge must surface reads error"))?
+                .to_string()
+                .contains("injected leaf reads failure")
+        );
+    }
+
     Ok(())
 }

@@ -90,11 +90,17 @@ impl LeafNode for PagedKey {
         self.values.dtype()
     }
 
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        rows: &RowSet,
+        _: &crate::plan::ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<crate::plan::ReadDiscovery> {
         out.push(
             IoRequest::new(self.target(rows), IoIntent::Fetch(FetchPriority::Normal))
                 .with_scope_retain(true),
         );
+        Ok(crate::plan::ReadDiscovery::Complete)
     }
 
     fn decode(

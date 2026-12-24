@@ -1158,7 +1158,14 @@ fn projected_node_and_cast_leaf_forward_metadata_ordering_ids_locate_and_window(
         fn prefers_full_span_eval(&self) -> bool {
             true
         }
-        fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
+        fn reads(
+            &self,
+            _rows: &RowSet,
+            _: &crate::plan::ReadBuffers,
+            _out: &mut Vec<IoRequest>,
+        ) -> VortexResult<crate::plan::ReadDiscovery> {
+            Ok(crate::plan::ReadDiscovery::Complete)
+        }
         fn decode(
             &self,
             rows: &RowSet,

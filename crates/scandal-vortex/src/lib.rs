@@ -35,6 +35,7 @@
 )]
 
 mod builder;
+pub mod cache;
 pub mod data_source;
 mod dict;
 pub mod field_source;
@@ -105,6 +106,10 @@ pub(crate) use builder::VortexPlanBuilder;
 pub use builder::open_footer_sans_io;
 #[cfg(any(feature = "probe", feature = "merge"))]
 pub use builder::run::VortexRun;
+pub use cache::{
+    DEFAULT_PINNED_DECODED_BUDGET_BYTES, DEFAULT_TRANSIENT_DECODED_BUDGET_BYTES,
+    DecodedSegmentCache, SegmentCacheTier,
+};
 pub use data_source::{ScandalDataSource, VortexFileEntry};
 pub use dict::DictLowerer;
 pub use field_source::VortexFieldSource;
@@ -120,13 +125,12 @@ pub use ordered::{PendingVortexZoneRead, VortexKeySpans, VortexZoneMetaSpec};
 pub use passthrough_writer::{
     PassthroughWriteResult, PassthroughWriteStats, VortexPassthroughWriter,
 };
-pub use query_plan::{
-    VortexLazyTableFile, WindowSelection, builtin_lowerer_registry, window_selection,
-};
+#[cfg(test)]
+pub(crate) use query_plan::VortexLazyTableFile;
+pub use query_plan::{WindowSelection, builtin_lowerer_registry, window_selection};
 pub use registry::{
-    DEFAULT_PINNED_DECODED_BUDGET_BYTES, DEFAULT_TRANSIENT_DECODED_BUDGET_BYTES,
-    DecodedSegmentCache, DecodedZoneStatsCache, DictCacheKey, VortexLayoutLowerer, VortexLowerCx,
-    VortexLowererRegistry, VortexSharedState,
+    DecodedZoneStatsCache, DictCacheKey, VortexLayoutLowerer, VortexLowerCx, VortexLowererRegistry,
+    VortexSharedState,
 };
 #[cfg(feature = "probe")]
 pub use sorted_probe::{VortexCompositeSortedProbeExt, VortexSortedProbeExt};
@@ -138,15 +142,15 @@ pub use stats::{
 pub(crate) use tests::ObjectStoreIoPump;
 
 /// Default target rows per morsel when partitioning multi-block Vortex `StructLayout`s (`16,384` rows = 2 zones).
-pub use scandal::kernel::morsel::DEFAULT_CHUNK_ROWS as DEFAULT_VORTEX_MORSEL_ROWS;
+pub use splits::DEFAULT_CHUNK_ROWS as DEFAULT_VORTEX_MORSEL_ROWS;
 
 /// Default maximum rows per natural split window (`100,000` rows, matching `vortex-layout`'s
 /// `IDEAL_SPLIT_SIZE` so `131,072`-row chunks sub-split cleanly into `2 x 65,536` rows).
-pub use scandal::kernel::morsel::DEFAULT_MAX_MORSEL_ROWS;
+pub use splits::DEFAULT_MAX_MORSEL_ROWS;
 
 /// Minimum span ending at a partial-column ("soft") chunk boundary (`8,192` rows = 1 Vortex zone,
 /// matching `vortex-layout`'s `DEFAULT_MIN_SPLIT_ROWS`); narrower soft slivers merge into neighbors.
-pub use scandal::kernel::morsel::DEFAULT_MIN_MORSEL_ROWS;
+pub use splits::DEFAULT_MIN_MORSEL_ROWS;
 
 /// Default initial tail read size on high-TTFB cloud object storage (`1 MiB`), matching upstream
 /// `vortex-file` so sub-1-MiB files resolve in 1 RTT (`0` data GETs) and wide 1,000-column

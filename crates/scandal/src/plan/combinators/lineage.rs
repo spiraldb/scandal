@@ -12,7 +12,7 @@ use vortex_session::VortexSession;
 use super::{ConstantLeaf, FileDefault, RemapFieldSource, RowIdLeaf};
 use crate::io::IoRequest;
 use crate::plan::{
-    DecodeContext, FieldOrdinal, LeafNode, Plan, ProjectionReads, ReadBuffers, RowSet,
+    DecodeContext, FieldOrdinal, LeafNode, Plan, ReadBuffers, ReadDiscovery, RowSet,
 };
 
 impl RemapFieldSource {
@@ -90,19 +90,13 @@ impl LeafNode for FillNulls {
     fn has_fixed_inputs(&self) -> bool {
         self.input.has_fixed_inputs()
     }
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
-        self.input.reads(rows, out)
-    }
-    fn scan_reads(&self, rows: &RowSet, buffers: &ReadBuffers, out: &mut Vec<IoRequest>) {
-        self.input.scan_reads(rows, buffers, out)
-    }
-    fn projection_reads(
+    fn reads(
         &self,
         rows: &RowSet,
         buffers: &ReadBuffers,
         out: &mut Vec<IoRequest>,
-    ) -> ProjectionReads {
-        self.input.projection_reads(rows, buffers, out)
+    ) -> VortexResult<ReadDiscovery> {
+        self.input.reads(rows, buffers, out)
     }
     fn decode(
         &self,

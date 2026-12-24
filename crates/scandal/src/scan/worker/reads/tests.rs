@@ -148,13 +148,19 @@ impl LeafNode for HintedLeaf {
         &DType::Null
     }
 
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        rows: &RowSet,
+        _: &crate::plan::ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<crate::plan::ReadDiscovery> {
         if rows.contains(0) {
             out.extend(self.0);
         }
         if rows.contains(1) {
             out.push(request(2, 4));
         }
+        Ok(crate::plan::ReadDiscovery::Complete)
     }
 
     fn decode(
@@ -193,7 +199,8 @@ fn scan_and_merge_ignore_leaf_hints_before_deduplication() -> VortexResult<()> {
             &rows,
             &[FieldMask::All],
             &mut scan,
-        );
+        )
+        .expect("leaf reads");
         #[cfg(feature = "merge")]
         MergePlanIo::collect_plan_reads(
             &Plan::Leaf(leaf),

@@ -139,7 +139,7 @@ pub enum EvidenceCost {
     RequiresIo { estimated_bytes: usize },
 }
 
-/// Row-level narrowing evidence returned by [`SecondaryIndex::eval_index`].
+/// Row-level narrowing evidence returned by [`BoundIndex::eval`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum IndexEvidence {
     /// Index cannot narrow this conjunct.

@@ -66,8 +66,14 @@ impl LeafNode for Column {
         self.values.dtype()
     }
 
-    fn reads(&self, _: &RowSet, _: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        _: &RowSet,
+        _: &scandal::plan::ReadBuffers,
+        _: &mut Vec<IoRequest>,
+    ) -> VortexResult<scandal::plan::ReadDiscovery> {
         assert!(self.min.is_none(), "covered column requested for I/O");
+        Ok(scandal::plan::ReadDiscovery::Complete)
     }
 
     fn decode(

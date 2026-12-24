@@ -25,7 +25,7 @@ use vortex_buffer::{BitBuffer, BitBufferMut, BufferMut};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 
-use scandal::cache::BoundaryPageCache;
+use super::BoundaryPageCache;
 use scandal::plan::RowSet;
 
 use super::decompress::{

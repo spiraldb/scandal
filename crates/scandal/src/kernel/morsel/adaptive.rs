@@ -107,9 +107,56 @@ fn snap_to_preferred(cuts: &[u64], ideal: u64, lo: u64, hi: u64) -> Option<u64> 
     best
 }
 
+/// Async decoders have a fixed startup cost per requested range.
+/// Offer at most one balanced span per peer, and avoid multiplying
+/// requests for small files or sparse selections.
+pub(crate) fn projection_parallelism(survivors: u64, workers: usize) -> u64 {
+    (survivors / AdaptiveWindow::MIN_WINDOW_ROWS).min(workers as u64)
+}
+
+/// Split only the live extent, keeping the outer edges in the owner's
+/// coordinate system. Align internal cuts like other synthetic splits.
+pub(crate) fn projection_windows(rows: u64, live: Range<u64>, parallelism: u64) -> Vec<Range<u64>> {
+    let width = (live.end - live.start).div_ceil(parallelism);
+    let mut start = 0;
+    let mut windows = Vec::new();
+    for i in 1..parallelism {
+        let cut = live.start.saturating_add(i.saturating_mul(width));
+        let end = cut - cut % DEFAULT_MIN_MORSEL_ROWS;
+        if end >= live.end {
+            break;
+        }
+        windows.push(start..end);
+        start = end;
+    }
+    windows.push(start..rows);
+    windows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projection_cuts_cover_the_owner_and_share_a_clustered_selection() {
+        for rows in [10_000_000, u64::MAX] {
+            for start in [1, rows - 524_307] {
+                let live = start..start + 524_307;
+                for workers in [2, 3, 8, 64] {
+                    let parallelism = projection_parallelism(524_307, workers);
+                    let windows = projection_windows(rows, live.clone(), parallelism);
+                    assert_eq!(windows.len(), workers.min(8));
+                    let mut cursor = 0;
+                    for span in windows {
+                        assert_eq!(span.start, cursor);
+                        assert!(span.start.max(live.start) < span.end.min(live.end));
+                        cursor = span.end;
+                    }
+                    assert_eq!(cursor, rows);
+                }
+            }
+        }
+    }
 
     #[test]
     fn normal_sized_owners_stay_intact() {

@@ -931,7 +931,9 @@ async fn bench_dynamic_filter_case(
             let mut sess = scope.session();
             let mut io = IoContext::new(&scope, &mut sess);
             let mut open = format.open(&object, &mut io);
-            drive_host_driver_future(open.as_mut(), &scheduler, host_drv.as_ref()).await?
+            drive_host_driver_future(open.as_mut(), &scheduler, host_drv.as_ref())
+                .await?
+                .into_node()
         };
         let filter = if publish_dynamic {
             Some(DynamicExpression.try_new_bound_expr(
@@ -1311,13 +1313,13 @@ fn collect_leaf_requests(
     match plan {
         Plan::Leaf(leaf) => {
             let rows = RowSet::from_range(0..leaf.row_count());
-            leaf.reads(&rows, out);
+            leaf.reads(&rows, &scandal::plan::ReadBuffers::empty(), out)?;
         }
         Plan::Struct { row_count, fields } => {
             let rows = RowSet::from_range(0..*row_count);
             let masks = cols.to_field_masks(fields.dtype());
             for (_, child) in fields.field_plans(&masks)? {
-                collect_inner_leaf(&child, &rows, out);
+                collect_inner_leaf(&child, &rows, out)?;
             }
         }
         Plan::Zoned { data, .. } | Plan::Indexed { data, .. } | Plan::Visibility { data, .. } => {
@@ -1330,23 +1332,30 @@ fn collect_leaf_requests(
         }
         Plan::Dict { codes, values, .. } => {
             let c_rows = RowSet::from_range(0..codes.row_domain().estimated_rows());
-            collect_inner_leaf(codes, &c_rows, out);
+            collect_inner_leaf(codes, &c_rows, out)?;
             let v_rows = RowSet::from_range(0..values.row_domain().estimated_rows());
-            collect_inner_leaf(values, &v_rows, out);
+            collect_inner_leaf(values, &v_rows, out)?;
         }
         _ => {}
     }
     Ok(())
 }
 
-fn collect_inner_leaf(plan: &Plan, rows: &RowSet, out: &mut Vec<IoRequest>) {
+fn collect_inner_leaf(
+    plan: &Plan,
+    rows: &RowSet,
+    out: &mut Vec<IoRequest>,
+) -> vortex::error::VortexResult<()> {
     match plan {
-        Plan::Leaf(leaf) => leaf.reads(rows, out),
+        Plan::Leaf(leaf) => {
+            let _ = leaf.reads(rows, &scandal::plan::ReadBuffers::empty(), out)?;
+        }
         Plan::Dict { codes, values, .. } => {
-            collect_inner_leaf(codes, rows, out);
+            collect_inner_leaf(codes, rows, out)?;
             let v_rows = RowSet::from_range(0..values.row_domain().estimated_rows());
-            collect_inner_leaf(values, &v_rows, out);
+            collect_inner_leaf(values, &v_rows, out)?;
         }
         _ => {}
     }
+    Ok(())
 }

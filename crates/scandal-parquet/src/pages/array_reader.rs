@@ -39,7 +39,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_mask::AllOr;
 use vortex_temporal::datetime::{AnyTemporal, TemporalMetadata, TimeUnit as VortexTimeUnit};
 
-use scandal::cache::BoundaryPageCache;
+use super::BoundaryPageCache;
 use scandal::plan::RowSet;
 
 use super::decompress::{

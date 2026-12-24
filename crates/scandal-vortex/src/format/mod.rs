@@ -12,7 +12,8 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rustc_hash::FxHashMap;
-use scandal::format::{ExpandedFile, ExpansionRequest, FileFormat, FooterLayout};
+use scandal::cache::PlanCacheIdentity;
+use scandal::format::{ExpandedFile, ExpansionRequest, FileFormat, FooterLayout, OpenedFile};
 use scandal::io::{ObjectId, ObjectSpec};
 use scandal::kernel::{NullsOrder, RowSet, SortDirection};
 use scandal::plan::{
@@ -66,10 +67,10 @@ impl FileFormat for VortexFormat {
         &'a self,
         object: &'a ObjectSpec,
         io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
+    ) -> BoxFuture<'a, VortexResult<OpenedFile>> {
         async move {
             let file = VortexFileNode::open(object, self.session.clone(), io).await?;
-            Ok(Arc::new(file) as Arc<dyn LazyNode>)
+            OpenedFile::reusable(Arc::new(file))
         }
         .boxed()
     }
@@ -274,6 +275,20 @@ impl LazyNode for VortexFileNode {
     ) -> BoxFuture<'a, VortexResult<Arc<scandal::plan::Plan>>> {
         let planned = self.plan_for(request, io);
         async move { Ok(planned.await?.into_plan(request)) }.boxed()
+    }
+
+    fn cache_identity(&self) -> Option<PlanCacheIdentity> {
+        if !self.object.identity.revision.is_pinned() {
+            return None;
+        }
+        Some(
+            PlanCacheIdentity::new(
+                "vortex",
+                self.object.identity.clone(),
+                0..self.footer.layout().row_count(),
+            )
+            .with_extra(b"lazy_whole_file".to_vec()),
+        )
     }
 }
 

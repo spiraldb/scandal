@@ -247,9 +247,14 @@ impl LeafNode for IoBackedLeaf {
         u64::try_from(self.array.len()).unwrap_or(0)
     }
 
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        rows: &RowSet,
+        _: &scandal::plan::ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<scandal::plan::ReadDiscovery> {
         if rows.is_empty() {
-            return;
+            return Ok(scandal::plan::ReadDiscovery::Complete);
         }
         self.reads.fetch_add(1, Ordering::Relaxed);
         let len_u32 =
@@ -258,6 +263,7 @@ impl LeafNode for IoBackedLeaf {
             ReadTarget::new(self.object, ByteRead::range(self.byte_range.start, len_u32)),
             IoIntent::Fetch(FetchPriority::Normal),
         ));
+        Ok(scandal::plan::ReadDiscovery::Complete)
     }
 
     fn decode(

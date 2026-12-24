@@ -139,11 +139,17 @@ impl LeafNode for Export {
     fn row_count(&self) -> u64 {
         4
     }
-    fn reads(&self, _: &RowSet, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        _: &RowSet,
+        _: &crate::plan::ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<crate::plan::ReadDiscovery> {
         out.push(IoRequest::new(
             self.0,
             IoIntent::Fetch(FetchPriority::Normal),
         ));
+        Ok(crate::plan::ReadDiscovery::Complete)
     }
     fn decode(
         &self,

@@ -47,7 +47,7 @@ impl Preview {
             Plan::Empty { .. } => {}
             Plan::Leaf(leaf) => {
                 let start = self.reads.len();
-                leaf.collect_fetches(rows, &mut self.reads);
+                leaf.collect_fetches(rows, &mut self.reads).ok()?;
                 if self.reads.len() > MAX_REQUESTS {
                     return None;
                 }

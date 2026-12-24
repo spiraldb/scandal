@@ -25,7 +25,7 @@ pub use self::lower_cx::VortexLowerCx;
 pub use self::shared_state::VortexSharedState;
 pub(crate) use self::zone_cache::DecodedTable;
 pub use self::zone_cache::DecodedZoneStatsCache;
-pub use scandal::cache::{
+pub use crate::cache::{
     DEFAULT_PINNED_DECODED_BUDGET_BYTES, DEFAULT_TRANSIENT_DECODED_BUDGET_BYTES,
     DecodedSegmentCache,
 };

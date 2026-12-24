@@ -467,7 +467,7 @@ fn open_sync(
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     loop {
         match fut.as_mut().poll(&mut cx) {
-            std::task::Poll::Ready(res) => return res.expect("open file"),
+            std::task::Poll::Ready(res) => return res.expect("open file").into_node(),
             std::task::Poll::Pending => {
                 let _ = driver.drive_sync(sched, 64).expect("compatible scheduler");
             }

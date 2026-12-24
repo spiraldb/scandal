@@ -29,9 +29,7 @@ pub use chunk::{
 };
 pub use dictionary::{DictionaryLayout, DictionaryPolicy, dict_pushdown_cols};
 pub use format::{ParquetFile, ParquetFormat};
-pub use metadata::{
-    ParquetLazyFileNode, ParquetMetadataLoader, ParquetRangeSlicer, ParquetSchemaMap,
-};
+pub use metadata::{ParquetMetadataLoader, ParquetRangeSlicer, ParquetSchemaMap};
 pub(crate) use page_index::ChunkIndexes;
 pub use page_index::{PageIndexLeaves, PageIndexScan};
 pub use pages::ParquetPageDecoder;

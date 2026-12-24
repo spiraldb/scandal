@@ -73,19 +73,19 @@ pub use traits::{
     DynamicExpressionSource, Emit, EvidenceCost, ExecutionArgs, ExpansionScope, Expression, Field,
     FieldMask, FieldMaskExt, FieldName, FieldOrdinal, FieldPath, FieldPathSet, FieldSource,
     FloatOrder, IndexEvidence, IoContext, IoRequest, KeySlice, Lambda, LazyNode, LeafNode,
-    LowerBound, MetadataSource, NumericOperator, NumericalAggregateOpts, PartitionRowIndex,
-    PartitionSource, PreloadedDeletes, ProjectionReads, ReadBuffers, ReadPreview,
-    ResidentAggregates, RootIndex, RowSet, ScalarCompareMode, ScalarEmptyOptions,
-    ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId, ScalarFnVTable, ScalarFnVTableExt,
-    SecondaryIndex, SeekGranularity, ShareId, SortOrder, SplitAdvice, SplitCost, StrictComparison,
-    TotalOrderFloatExtremum, TotalOrderFloatOpts, TotalOrderFloatPartial, UpperBound, ZoneBounds,
-    ZoneSelection, ZoneSource, ZoneStatRequest, and, and_collect, between, bound, case_when, cast,
-    checked_add, col, compare, compare_with_mode, dynamic, dynamic_expression, eq, get_item, gt,
-    gt_eq, ilike, in_list, in_list_of, is_nan, is_not_null, is_null, like, list_contains,
-    list_transform, lit, lt, lt_eq, mask, masks_for_indices, not, not_eq, not_ilike, not_like,
-    numeric, or, or_collect, pack, root, select, select_exclude, var,
+    LowerBound, NumericOperator, NumericalAggregateOpts, PartitionRowIndex, PartitionSource,
+    PreloadedDeletes, ReadBuffers, ReadDiscovery, ReadPreview, ResidentAggregates, RootIndex,
+    RowSet, ScalarCompareMode, ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt,
+    ScalarFnId, ScalarFnVTable, ScalarFnVTableExt, SecondaryIndex, SeekGranularity, ShareId,
+    SortOrder, SplitAdvice, SplitCost, StrictComparison, TotalOrderFloatExtremum,
+    TotalOrderFloatOpts, TotalOrderFloatPartial, UpperBound, ZoneBounds, ZoneSelection, ZoneSource,
+    ZoneStatRequest, and, and_collect, between, bound, case_when, cast, checked_add, col, compare,
+    compare_with_mode, dynamic, dynamic_expression, eq, get_item, gt, gt_eq, ilike, in_list,
+    in_list_of, is_nan, is_not_null, is_null, like, list_contains, list_transform, lit, lt, lt_eq,
+    mask, masks_for_indices, not, not_eq, not_ilike, not_like, numeric, or, or_collect, pack, root,
+    select, select_exclude, var,
 };
-pub(crate) use traits::{BoundProjection, SlotId};
+pub(crate) use traits::{BoundProjection, MetadataSource, SlotId};
 pub use unnest::{UnnestNullHandling, UnnestSpec};
 pub use value_bound::{MetadataRequest, ValueBound};
 

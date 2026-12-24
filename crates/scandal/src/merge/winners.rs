@@ -143,6 +143,7 @@ impl MergeSelection {
         &self,
         projection: &MergeProjection,
         lists: &mut MergeListCache,
+        buffers: &ReadBuffers,
     ) -> VortexResult<Vec<IoRequest>> {
         let mut requests = Vec::new();
         if !projection.payload_mask.is_empty() {
@@ -155,6 +156,7 @@ impl MergeSelection {
                         false,
                         source_idx,
                         lists,
+                        buffers,
                         &mut requests,
                     )?;
                 }

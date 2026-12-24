@@ -117,6 +117,7 @@ impl<K: MergeKey> WindowPlanner<K> {
                     window.plan.dtype().is_nullable(),
                     source,
                     &mut lists,
+                    &crate::plan::ReadBuffers::empty(),
                     &mut requests,
                 )?;
             }

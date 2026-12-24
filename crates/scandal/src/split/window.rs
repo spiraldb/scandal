@@ -20,8 +20,8 @@ use crate::io::{IoRequest, ObjectId};
 use crate::kernel::RowSet;
 use crate::plan::{
     BoundExpression, DecodeContext, DeleteSource, Field, FieldMask, FieldOrdinal, FieldSource,
-    IoContext, KeySlice, LeafNode, PartitionSequence, Plan, PreloadedDeletes, ProjectionReads,
-    ReadBuffers, RowSpan, SeekGranularity, SortOrder, SplitAdvice, ZoneSource, masks_for_indices,
+    IoContext, KeySlice, LeafNode, PartitionSequence, Plan, PreloadedDeletes, ReadBuffers,
+    ReadDiscovery, RowSpan, SeekGranularity, SortOrder, SplitAdvice, ZoneSource, masks_for_indices,
 };
 use crate::plan::{ListMapping, PartitionRowIndex, PartitionSource};
 
@@ -268,31 +268,17 @@ impl LeafNode for WindowedLeaf {
         Some(Arc::new(Self::new(Arc::clone(&self.leaf), start..end)))
     }
 
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
-        let shifted = self.shift_rows(rows);
-        if !shifted.is_empty() {
-            self.leaf.reads(&shifted, out);
-        }
-    }
-
-    fn scan_reads(&self, rows: &RowSet, buffers: &ReadBuffers, out: &mut Vec<IoRequest>) {
-        let shifted = self.shift_rows(rows);
-        if !shifted.is_empty() {
-            self.leaf.scan_reads(&shifted, buffers, out);
-        }
-    }
-
-    fn projection_reads(
+    fn reads(
         &self,
         rows: &RowSet,
         buffers: &ReadBuffers,
         out: &mut Vec<IoRequest>,
-    ) -> ProjectionReads {
+    ) -> VortexResult<ReadDiscovery> {
         let shifted = self.shift_rows(rows);
         if shifted.is_empty() {
-            return ProjectionReads::Complete;
+            return Ok(ReadDiscovery::Complete);
         }
-        self.leaf.projection_reads(&shifted, buffers, out)
+        self.leaf.reads(&shifted, buffers, out)
     }
 
     fn decode(
@@ -743,9 +729,19 @@ impl Plan {
                     return true;
                 }
                 let mut reqs = Vec::with_capacity(2);
-                leaf.collect_fetches(&RowSet::from_range(0..1), &mut reqs);
-                if reqs.is_empty() && n > 1 {
-                    leaf.collect_fetches(&RowSet::from_range((n - 1)..n), &mut reqs);
+                if leaf
+                    .collect_fetches(&RowSet::from_range(0..1), &mut reqs)
+                    .is_err()
+                {
+                    return false;
+                }
+                if reqs.is_empty()
+                    && n > 1
+                    && leaf
+                        .collect_fetches(&RowSet::from_range((n - 1)..n), &mut reqs)
+                        .is_err()
+                {
+                    return false;
                 }
                 for r in reqs {
                     match *found {
@@ -887,13 +883,19 @@ mod tests {
             SeekGranularity::Row
         }
 
-        fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+        fn reads(
+            &self,
+            rows: &RowSet,
+            _: &crate::plan::ReadBuffers,
+            out: &mut Vec<IoRequest>,
+        ) -> VortexResult<crate::plan::ReadDiscovery> {
             if !rows.is_empty() {
                 out.push(IoRequest::new(
                     ReadTarget::new(self.object, ByteRead::range(0, 4096)),
                     IoIntent::Fetch(FetchPriority::Normal),
                 ));
             }
+            Ok(crate::plan::ReadDiscovery::Complete)
         }
 
         fn decode(
@@ -1159,7 +1161,14 @@ mod tests {
             Some(Arc::new(Self { window: start..end }))
         }
 
-        fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
+        fn reads(
+            &self,
+            _rows: &RowSet,
+            _: &crate::plan::ReadBuffers,
+            _out: &mut Vec<IoRequest>,
+        ) -> VortexResult<crate::plan::ReadDiscovery> {
+            Ok(crate::plan::ReadDiscovery::Complete)
+        }
 
         fn decode(
             &self,
@@ -1437,7 +1446,14 @@ mod tests {
             fn has_fixed_inputs(&self) -> bool {
                 self.fixed
             }
-            fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
+            fn reads(
+                &self,
+                _rows: &RowSet,
+                _: &crate::plan::ReadBuffers,
+                _out: &mut Vec<IoRequest>,
+            ) -> VortexResult<crate::plan::ReadDiscovery> {
+                Ok(crate::plan::ReadDiscovery::Complete)
+            }
             fn decode(
                 &self,
                 _rows: &RowSet,

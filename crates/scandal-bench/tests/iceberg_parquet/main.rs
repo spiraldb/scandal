@@ -89,7 +89,7 @@ impl Store {
         let scope = scheduler.scope();
         let mut session = scope.session();
         let mut io = IoContext::new(&scope, &mut session);
-        drive(&scheduler, &mut self.objects, format.open(object, &mut io))?
+        drive(&scheduler, &mut self.objects, format.open(object, &mut io))?.map(|f| f.into_node())
     }
 
     /// Plans `request` against `file`.

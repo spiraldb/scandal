@@ -701,10 +701,16 @@ impl LeafNode for ShreddedPack {
         Some(Arc::new(self.sliced_pack(rows)))
     }
 
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        rows: &RowSet,
+        _buffers: &ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<scandal::plan::ReadDiscovery> {
         if let Ok(root) = &self.compiled_root {
             self.field_reads(root, rows, out);
         }
+        Ok(scandal::plan::ReadDiscovery::Complete)
     }
 
     fn decode(
@@ -756,8 +762,14 @@ impl LeafNode for ShreddedSubFieldLeaf {
         }))
     }
 
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        rows: &RowSet,
+        _buffers: &ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<scandal::plan::ReadDiscovery> {
         self.pack.field_reads(&self.projected, rows, out);
+        Ok(scandal::plan::ReadDiscovery::Complete)
     }
 
     fn decode(

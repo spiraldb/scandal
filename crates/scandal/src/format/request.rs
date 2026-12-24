@@ -3,9 +3,7 @@
 mod expansion;
 mod file;
 mod host;
-mod pages;
 pub(crate) use expansion::{OpenSnapshot, SubtreeRequest};
-pub use pages::PageIndexPlan;
 mod predicates;
 mod reduction;
 use predicates::OpenPredicates;
@@ -13,10 +11,6 @@ use predicates::OpenPredicates;
 #[cfg(test)]
 mod tests;
 
-use parking_lot::Mutex;
-use rustc_hash::FxHashMap;
-use std::any::{Any, TypeId};
-use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use vortex_session::VortexSession;
@@ -31,17 +25,6 @@ use crate::format::SubtreeDemand;
 use crate::plan::{AggRequest, DeleteSource, FieldOrdinal, IoContext, LazyNode};
 
 pub use host::ScanRequest;
-
-#[derive(Default)]
-struct ScanExtensions(Mutex<FxHashMap<TypeId, Arc<dyn Any + Send + Sync>>>);
-
-impl fmt::Debug for ScanExtensions {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ScanExtensions")
-            .field("len", &self.0.lock().len())
-            .finish()
-    }
-}
 
 /// A snapshot for format expansion. A child can carry proofs and physical
 /// ordinals that hold only inside that subtree. It cannot start a scan.
@@ -71,25 +54,14 @@ pub struct ExpansionRequest {
     pub(crate) evidence_policy: crate::scan::EvidencePolicy,
     /// Where nodes count zones pruned while expanding.
     pub(crate) pruned: Option<Arc<ZonePruningCounters>>,
-    /// Strictly scan-scoped typed extension cache shared across all files of one scan.
-    extensions: Arc<ScanExtensions>,
 }
 
 impl ExpansionRequest {
-    /// Returns a scan-scoped extension value of type `T` shared across all files
-    /// and subtrees expanded under this request, and dropped when the scan ends.
+    /// Override the optional-evidence admission policy for this expansion.
     #[must_use]
-    pub fn scan_extension<T: Default + Send + Sync + 'static>(&self) -> Arc<T> {
-        let mut map = self.extensions.0.lock();
-        let id = TypeId::of::<T>();
-        if let Some(existing) = map.get(&id)
-            && let Ok(typed) = Arc::clone(existing).downcast::<T>()
-        {
-            return typed;
-        }
-        let value = Arc::new(T::default());
-        map.insert(id, Arc::clone(&value) as Arc<dyn Any + Send + Sync>);
-        value
+    pub const fn with_evidence_policy(mut self, policy: crate::scan::EvidencePolicy) -> Self {
+        self.evidence_policy = policy;
+        self
     }
 
     /// The compiled request. For scoped inputs and proofs use [Self::demand_for].

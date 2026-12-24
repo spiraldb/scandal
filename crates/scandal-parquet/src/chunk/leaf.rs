@@ -8,7 +8,7 @@ use parquet::schema::types::ColumnDescPtr;
 use scandal::io::{FetchPriority, IoIntent, IoRequest, ObjectId, ReadBatchBuilder};
 use scandal::kernel::SortOrder;
 use scandal::plan::{
-    DecodeContext, KeySlice, LeafNode, ProjectionReads, ReadBuffers, RowSet, SeekGranularity,
+    DecodeContext, KeySlice, LeafNode, ReadBuffers, ReadDiscovery, RowSet, SeekGranularity,
     SplitAdvice,
 };
 use std::ops::Range;
@@ -154,14 +154,14 @@ impl ParquetColumnChunk {
             .then_some((prefix, data))
     }
 
-    fn append_reads(&self, ranges: &[Range<u64>], out: &mut Vec<IoRequest>) {
-        if let Ok(targets) = ParquetRangeSlicer::build_targets(self.object_id, ranges) {
-            out.extend(
-                targets
-                    .into_iter()
-                    .map(|target| IoRequest::new(target, IoIntent::Fetch(FetchPriority::Normal))),
-            );
-        }
+    fn append_reads(&self, ranges: &[Range<u64>], out: &mut Vec<IoRequest>) -> VortexResult<()> {
+        let targets = ParquetRangeSlicer::build_targets(self.object_id, ranges)?;
+        out.extend(
+            targets
+                .into_iter()
+                .map(|target| IoRequest::new(target, IoIntent::Fetch(FetchPriority::Normal))),
+        );
+        Ok(())
     }
 
     /// Stages opportunistic `IoIntent::Hint(ReadHint::Announce)` hints for this column chunk into `builder`
@@ -231,27 +231,13 @@ impl LeafNode for ParquetColumnChunk {
         }))
     }
 
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
-        if let Ok(ranges) = self.planned_ranges(rows) {
-            self.append_reads(&ranges, out);
-        }
-    }
-
-    fn scan_reads(&self, rows: &RowSet, buffers: &ReadBuffers, out: &mut Vec<IoRequest>) {
-        if let Ok(ranges) = self.scan_ranges(rows, buffers) {
-            self.append_reads(&ranges, out);
-        }
-    }
-
-    fn projection_reads(
+    fn reads(
         &self,
         rows: &RowSet,
         buffers: &ReadBuffers,
         out: &mut Vec<IoRequest>,
-    ) -> ProjectionReads {
-        let Ok(ranges) = self.scan_ranges(rows, buffers) else {
-            return ProjectionReads::Complete;
-        };
+    ) -> VortexResult<ReadDiscovery> {
+        let ranges = self.scan_ranges(rows, buffers)?;
         if let Some((prefix, data)) = self.split_dictionary(&ranges)
             && data_page_encodings(&self.col_meta).any(|encoding| !uses_dictionary(encoding))
             && let Some(locations) = self.page_locations.as_deref()
@@ -263,21 +249,21 @@ impl LeafNode for ParquetColumnChunk {
             // whether this selection actually references the dictionary.
             for range in data {
                 let Some(bytes) = buffers.slice_range(self.object_id, range.clone()) else {
-                    self.append_reads(data, out);
-                    return ProjectionReads::Revisit;
+                    self.append_reads(data, out)?;
+                    return Ok(ReadDiscovery::Revisit);
                 };
                 let start =
                     locations.partition_point(|loc| loc.offset.cast_unsigned() < range.start);
                 if !FastPageDecompressor::pages_without_dictionary(&bytes, &locations[start..]) {
-                    self.append_reads(&ranges, out);
-                    return ProjectionReads::Complete;
+                    self.append_reads(&ranges, out)?;
+                    return Ok(ReadDiscovery::Complete);
                 }
             }
-            self.append_reads(data, out);
+            self.append_reads(data, out)?;
         } else {
-            self.append_reads(&ranges, out);
+            self.append_reads(&ranges, out)?;
         }
-        ProjectionReads::Complete
+        Ok(ReadDiscovery::Complete)
     }
 
     fn decode(

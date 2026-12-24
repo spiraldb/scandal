@@ -14,7 +14,7 @@ use vortex_utils::aliases::hash_map::HashMap;
 
 use parking_lot::Mutex;
 use scandal::ScanSessionExt;
-use scandal::format::{Directory, FileFormat, FooterLayout};
+use scandal::format::{Directory, FileFormat, FooterLayout, OpenedFile};
 use scandal::io::{IoScheduler, ObjectId, ObjectRevision, ObjectSpec};
 use scandal::plan::{IoContext, LazyNode};
 use vortex::dtype::DType;
@@ -149,7 +149,6 @@ struct CachingFileFormat {
     connection: u64,
     path: String,
     args: Arc<[String]>,
-    object_id: ObjectId,
     is_remote: bool,
 }
 
@@ -175,31 +174,32 @@ impl FileFormat for CachingFileFormat {
         self.inner.footer_layout()
     }
 
-    fn supports_primary_object_footer_reuse(&self) -> bool {
-        self.inner.supports_primary_object_footer_reuse()
+    fn is_reusable(&self) -> bool {
+        false
     }
 
-    fn on_worker_idle(&self) {
-        self.inner.on_worker_idle();
+    fn supports_primary_object_footer_reuse(&self) -> bool {
+        self.inner.supports_primary_object_footer_reuse()
     }
 
     fn open<'a>(
         &'a self,
         object: &'a ObjectSpec,
         io: &'a mut IoContext<'_>,
-    ) -> Pin<Box<dyn Future<Output = VortexResult<Arc<dyn LazyNode>>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = VortexResult<OpenedFile>> + Send + 'a>> {
         Box::pin(async move {
-            let metadata = self.inner.open(object, io).await?;
-            if metadata.is_reusable_metadata()
+            let object_id = io.bind_object(object)?;
+            let opened = self.inner.open(object, io).await?;
+            if opened.is_reusable()
                 && let Some(filesystem) = self.filesystem.upgrade()
             {
                 let version = if self.is_remote {
                     filesystem
-                        .footer_version(self.object_id, None)?
+                        .footer_version(object_id, None)?
                         .map(|(rev, len)| FooterVersion::Remote(rev, len))
                 } else {
                     filesystem
-                        .local_footer_identity(self.object_id, None)?
+                        .local_footer_identity(object_id, None)?
                         .and_then(cacheable_local_version)
                 };
                 if let Some(version) = version {
@@ -210,13 +210,13 @@ impl FileFormat for CachingFileFormat {
                             args: self.args.to_vec(),
                         },
                         Arc::new(Footer {
-                            metadata: Arc::clone(&metadata),
+                            metadata: Arc::clone(opened.node()),
                             version,
                         }),
                     );
                 }
             }
-            Ok(metadata)
+            Ok(opened)
         })
     }
 }
@@ -350,7 +350,7 @@ impl BoundFiles {
             let scope = io.scheduler().scope();
             let mut session = scope.session();
             let mut cx = IoContext::new(&scope, &mut session);
-            let metadata = io.block_on(format.open(first, &mut cx))?;
+            let metadata = io.block_on(format.open(first, &mut cx))?.into_node();
             if let Some((cache, query)) = reuse
                 && metadata.is_reusable_metadata()
             {
@@ -478,6 +478,7 @@ impl BoundFiles {
             directory = directory.opened(Arc::clone(metadata));
             start = 1;
         }
+        let mut uses_caching_hook = false;
         for i in start..self.objects.len() {
             let spec = &self.objects[i];
             let path = &self.paths[i];
@@ -500,6 +501,7 @@ impl BoundFiles {
                     directory = directory.opened(hit);
                     continue;
                 }
+                uses_caching_hook = true;
                 let format: Arc<dyn FileFormat> = Arc::new(CachingFileFormat {
                     inner: Arc::clone(&self.format),
                     cache: Arc::clone(cache),
@@ -507,7 +509,6 @@ impl BoundFiles {
                     connection: query.connection,
                     path: path.clone(),
                     args: Arc::clone(&self.args),
-                    object_id,
                     is_remote,
                 });
                 directory = directory.unopened(spec.clone(), format);
@@ -515,9 +516,12 @@ impl BoundFiles {
                 directory = directory.unopened(spec.clone(), Arc::clone(&self.format));
             }
         }
-        let snapshot = directory.into_snapshot()?;
-        let plan =
-            PlanBinding::from(Arc::clone(snapshot.root())).with_objects(self.objects.clone());
+        let root = if uses_caching_hook {
+            directory.into_plan()?
+        } else {
+            Arc::clone(directory.into_snapshot()?.root())
+        };
+        let plan = PlanBinding::from(root).with_objects(self.objects.clone());
         Ok((plan, registered))
     }
 }
@@ -528,5 +532,104 @@ pub fn file_spec(path: &str) -> ObjectSpec {
         ObjectSpec::object_storage(path, None)
     } else {
         ObjectSpec::nvme(path, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scandal::io::{IoLimits, IoScheduler};
+    use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
+    use scandal::plan::{Emit, Plan};
+    use vortex::dtype::{Nullability, PType};
+
+    #[derive(Debug)]
+    struct BindingCheckFormat {
+        dtype: DType,
+    }
+
+    #[derive(Debug)]
+    struct EmptyNode {
+        dtype: DType,
+    }
+
+    impl LazyNode for EmptyNode {
+        fn is_reusable_metadata(&self) -> bool {
+            true
+        }
+
+        fn row_domain(&self) -> scandal::RowDomain {
+            scandal::RowDomain::Exact(0)
+        }
+
+        fn dtype(&self) -> &DType {
+            &self.dtype
+        }
+
+        fn expand<'a>(
+            &'a self,
+            _request: &'a scandal::format::ExpansionRequest,
+            _io: &'a mut IoContext<'_>,
+        ) -> Pin<Box<dyn Future<Output = VortexResult<Arc<Plan>>> + Send + 'a>> {
+            let plan = Arc::new(Plan::Empty {
+                dtype: self.dtype.clone(),
+            });
+            Box::pin(async move { Ok(plan) })
+        }
+    }
+
+    impl FileFormat for BindingCheckFormat {
+        fn open<'a>(
+            &'a self,
+            object: &'a ObjectSpec,
+            io: &'a mut IoContext<'_>,
+        ) -> Pin<Box<dyn Future<Output = VortexResult<OpenedFile>> + Send + 'a>> {
+            let dtype = self.dtype.clone();
+            Box::pin(async move {
+                let _ = io.bind_object(object)?;
+                OpenedFile::reusable(Arc::new(EmptyNode { dtype }))
+            })
+        }
+    }
+
+    #[test]
+    fn caching_file_format_is_rejected_from_directory_snapshot_and_binds_dynamically()
+    -> VortexResult<()> {
+        let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let format: Arc<dyn FileFormat> = Arc::new(CachingFileFormat {
+            inner: Arc::new(BindingCheckFormat {
+                dtype: dtype.clone(),
+            }),
+            cache: Arc::new(LastFooter::default()),
+            filesystem: Weak::new(),
+            connection: 1,
+            path: "test.parquet".to_owned(),
+            args: Arc::from([]),
+            is_remote: false,
+        });
+        assert!(!format.is_reusable());
+
+        let spec = ObjectSpec::nvme("test.parquet", None);
+        assert!(
+            Directory::new(dtype.clone())
+                .unopened(spec.clone(), Arc::clone(&format))
+                .into_snapshot()
+                .is_err(),
+            "execution-bound CachingFileFormat must never enter a restartable DirectorySnapshot"
+        );
+
+        let plan = Directory::new(dtype.clone())
+            .unopened(spec.clone(), format)
+            .into_plan()?;
+        // Running on a fresh scheduler without pre-registering an ObjectId proves
+        // CachingFileFormat resolves the object dynamically via io.bind_object(object).
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let _ = scheduler.register(spec);
+        let request = ScanRequest::new(None, Emit::project_all(&dtype));
+        let scan =
+            Scan::builder_with_scheduler(plan, request, scheduler, ScanOrder::Unordered)?.start();
+        let mut worker = scan.worker();
+        assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
+        Ok(())
     }
 }

@@ -36,8 +36,14 @@ impl LeafNode for RequestedRows {
         self.leaf.dtype()
     }
 
-    fn reads(&self, rows: &RowSet, _: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        rows: &RowSet,
+        _: &crate::plan::ReadBuffers,
+        _: &mut Vec<IoRequest>,
+    ) -> VortexResult<crate::plan::ReadDiscovery> {
         let _ = self.requested.set(rows.clone());
+        Ok(crate::plan::ReadDiscovery::Complete)
     }
 
     fn decode(
@@ -75,6 +81,7 @@ fn sparse_winners_fetch_every_offset_and_validity_row_used_by_list_decode() -> V
         true,
         0,
         &mut lists,
+        &ReadBuffers::empty(),
         &mut Vec::new(),
     )?;
     assert!(lists.has_unresolved());
@@ -96,6 +103,7 @@ fn sparse_winners_fetch_every_offset_and_validity_row_used_by_list_decode() -> V
         true,
         0,
         &mut lists,
+        &ReadBuffers::empty(),
         &mut Vec::new(),
     )?;
     assert!(!lists.has_unresolved());
@@ -150,8 +158,14 @@ fn two_phase_list_window_reads_only_selected_offsets_and_elements() -> VortexRes
             self.arr.dtype()
         }
 
-        fn reads(&self, rows: &RowSet, _: &mut Vec<IoRequest>) {
+        fn reads(
+            &self,
+            rows: &RowSet,
+            _: &crate::plan::ReadBuffers,
+            _: &mut Vec<IoRequest>,
+        ) -> VortexResult<crate::plan::ReadDiscovery> {
             self.reads.lock().push(rows.clone());
+            Ok(crate::plan::ReadDiscovery::Complete)
         }
 
         fn decode(
@@ -198,6 +212,7 @@ fn two_phase_list_window_reads_only_selected_offsets_and_elements() -> VortexRes
         true,
         0,
         &mut lists,
+        &ReadBuffers::empty(),
         &mut phase1_reqs,
     )?;
     assert!(lists.has_unresolved());
@@ -229,6 +244,7 @@ fn two_phase_list_window_reads_only_selected_offsets_and_elements() -> VortexRes
         true,
         0,
         &mut lists,
+        &ReadBuffers::empty(),
         &mut phase2_reqs,
     )?;
     assert!(!lists.has_unresolved());

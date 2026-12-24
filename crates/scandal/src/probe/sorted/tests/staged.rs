@@ -72,12 +72,18 @@ impl LeafNode for Elements {
     fn dtype(&self) -> &DType {
         &DTYPE
     }
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        rows: &RowSet,
+        _: &crate::plan::ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<crate::plan::ReadDiscovery> {
         assert_eq!(rows.to_runs_vec(), RowSet::from_range(4..6).to_runs_vec());
         out.push(IoRequest::new(
             self.0,
             IoIntent::Fetch(FetchPriority::Normal),
         ));
+        Ok(crate::plan::ReadDiscovery::Complete)
     }
     fn decode(
         &self,
@@ -298,7 +304,12 @@ impl LeafNode for Offsets {
     fn dtype(&self) -> &DType {
         &DType::Primitive(PType::U64, Nullability::NonNullable)
     }
-    fn reads(&self, _: &RowSet, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        _: &RowSet,
+        _: &crate::plan::ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<crate::plan::ReadDiscovery> {
         // A passive announcement cannot replace the mapping fetch during deduplication.
         out.push(IoRequest::new(self.0, IoIntent::Hint(ReadHint::Announce)));
         out.push(IoRequest::new(
@@ -314,6 +325,7 @@ impl LeafNode for Offsets {
                 intent,
             ));
         }
+        Ok(crate::plan::ReadDiscovery::Complete)
     }
     fn decode(
         &self,

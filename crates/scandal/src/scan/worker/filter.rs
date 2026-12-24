@@ -222,21 +222,34 @@ impl ScanWorker {
                     continue;
                 }
                 ExactFilterPlan::Dictionary(dictionary, values) => {
-                    let val_reqs = match values {
+                    let (val_reqs, revisit) = match values {
                         DictionaryValues::Cached(cached) => {
                             return self.apply_cached_dict_values_step(
                                 execution, cursor, dictionary, cached, buffers,
                             );
                         }
-                        DictionaryValues::Reads(requests) => requests,
+                        DictionaryValues::Reads { requests, revisit } => (requests, revisit),
                     };
+                    let before = buffers.len();
                     let (carried, missing_vals) = buffers.prepare_reads(val_reqs);
                     if !missing_vals.is_empty() {
                         return self.submit_filter_io(
                             execution,
-                            FilterContinuation::DictValues { cursor, dictionary },
+                            FilterContinuation::DictValues {
+                                cursor,
+                                dictionary,
+                                revisit,
+                            },
                             missing_vals,
                             carried,
+                        );
+                    }
+                    if revisit {
+                        if carried.len() > before {
+                            return self.advance_bound(execution, cursor, &carried, None);
+                        }
+                        vortex_error::vortex_bail!(
+                            "Dictionary values leaf requested a revisit without missing inputs"
                         );
                     }
                     return self.queue_dict_values_compute(execution, cursor, dictionary, carried);
@@ -247,6 +260,7 @@ impl ScanWorker {
                     cached,
                     scope,
                     reads,
+                    revisit,
                 } => {
                     let kv_store_meta = self.build_filter_bitmap_store_meta(
                         &execution,
@@ -255,14 +269,28 @@ impl ScanWorker {
                         scope.len() < execution.morsel.live_rows.len(),
                         ReadDependencies::bytes(&reads),
                     );
+                    let before = buffers.len();
                     let (carried, missing) = buffers.prepare_reads(reads);
                     let resume = FilterContinuation::DictCodes {
                         cursor,
                         dictionary,
                         cached,
                         kv_store_meta,
+                        revisit,
                     };
                     if missing.is_empty() {
+                        if revisit {
+                            if carried.len() > before {
+                                return self.resume_morsel(
+                                    execution,
+                                    MorselContinuation::Filter(resume),
+                                    carried,
+                                );
+                            }
+                            vortex_error::vortex_bail!(
+                                "Dictionary codes leaf requested a revisit without missing inputs"
+                            );
+                        }
                         return self.resume_morsel(
                             execution,
                             MorselContinuation::Filter(resume),
@@ -272,8 +300,17 @@ impl ScanWorker {
                     return self.submit_filter_io(execution, resume, missing, carried);
                 }
                 ExactFilterPlan::Fields(binding, requests) => {
+                    let before = buffers.len();
                     let (carried, missing) = buffers.prepare_reads(requests);
                     if missing.is_empty() {
+                        if binding.revisit && !binding.lists {
+                            if carried.len() > before {
+                                return self.advance_bound(execution, cursor, &carried, None);
+                            }
+                            vortex_error::vortex_bail!(
+                                "Filter leaf requested a revisit without missing inputs"
+                            );
+                        }
                         return self.queue_bound_filter(execution, cursor, carried, binding);
                     }
                     (binding, carried, missing)
@@ -398,13 +435,15 @@ impl ScanWorker {
                 .all(|v| offers::has_only_fixed_input_leaves(v));
         if fixed_codes {
             let mut reads = Vec::new();
+            let mut scan_reads = crate::scan::compute::ScanReads::new(buffers, &mut reads);
             execution.collect_dictionary_codes(
                 &program,
                 &dictionary.codes_plan,
                 &dictionary.ancestor_validities,
                 &scope,
-                &mut reads,
+                &mut scan_reads,
             )?;
+            let revisit = scan_reads.revisit;
             let kv_store_meta = self.build_filter_bitmap_store_meta(
                 &execution,
                 c_idx,
@@ -412,14 +451,28 @@ impl ScanWorker {
                 scope.len() < execution.morsel.live_rows.len(),
                 ReadDependencies::bytes(&reads),
             );
+            let before = buffers.len();
             let (carried, missing) = buffers.prepare_reads(reads);
             let resume = FilterContinuation::DictCodes {
                 cursor,
                 dictionary,
                 cached,
                 kv_store_meta,
+                revisit,
             };
             if missing.is_empty() {
+                if revisit {
+                    if carried.len() > before {
+                        return self.resume_morsel(
+                            execution,
+                            MorselContinuation::Filter(resume),
+                            carried,
+                        );
+                    }
+                    vortex_error::vortex_bail!(
+                        "Dictionary codes leaf requested a revisit without missing inputs"
+                    );
+                }
                 return self.resume_morsel(execution, MorselContinuation::Filter(resume), carried);
             }
             return self.submit_filter_io(execution, resume, missing, carried);

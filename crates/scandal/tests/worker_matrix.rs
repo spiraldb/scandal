@@ -356,13 +356,19 @@ impl LeafNode for DataPage {
         &ID
     }
 
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        rows: &RowSet,
+        _: &scandal::plan::ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<scandal::plan::ReadDiscovery> {
         if !rows.is_empty() {
             out.push(IoRequest::new(
                 self.0,
                 IoIntent::Fetch(FetchPriority::Normal),
             ));
         }
+        Ok(scandal::plan::ReadDiscovery::Complete)
     }
 
     fn decode(

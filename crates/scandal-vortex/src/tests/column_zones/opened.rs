@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::{VortexFileNode, VortexLazyTableFile, VortexLowerCx, builtin_lowerer_registry};
 use bytes::Bytes;
 use scandal::SegmentBudget;
 use scandal::format::ZoneRankingHint;
@@ -10,9 +11,6 @@ use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
 use scandal::plan::{Emit, FieldOrdinal, IoContext, LazyNode, Plan, root};
-use scandal_vortex::{
-    VortexFileNode, VortexLazyTableFile, VortexLowerCx, builtin_lowerer_registry,
-};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_error::{VortexResult, vortex_err};

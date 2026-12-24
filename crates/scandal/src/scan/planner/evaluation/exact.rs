@@ -8,8 +8,8 @@ use crate::plan::{
     RowSet,
 };
 use crate::scan::compute::{
-    CachedDictFilter, ComputeSnapshot, DictValuesKey, MorselExecution, PlanPath, ReadGoal,
-    ScanReads, peel_dict_plan, should_use_full_span,
+    CachedDictFilter, ComputeSnapshot, DecodeInputCollector, DictValuesKey, MorselExecution,
+    PlanPath, ReadGoal, ScanReads, peel_dict_plan, should_use_full_span,
 };
 use crate::scan::planner::fields::FieldDemand;
 use std::sync::Arc;
@@ -63,6 +63,7 @@ pub(in crate::scan) struct BoundFilterInputs {
     pub(in crate::scan) fields: Vec<BoundFilterField>,
     pub(in crate::scan) filter_req_bytes: u64,
     pub(in crate::scan) lists: bool,
+    pub(in crate::scan) revisit: bool,
 }
 
 impl BoundFilterInputs {
@@ -73,7 +74,10 @@ impl BoundFilterInputs {
 
 pub(in crate::scan) enum DictionaryValues {
     Cached(CachedDictFilter),
-    Reads(Vec<IoRequest>),
+    Reads {
+        requests: Vec<IoRequest>,
+        revisit: bool,
+    },
 }
 
 pub(in crate::scan) enum ExactFilterPlan {
@@ -85,6 +89,7 @@ pub(in crate::scan) enum ExactFilterPlan {
         cached: CachedDictFilter,
         scope: RowSet,
         reads: Vec<IoRequest>,
+        revisit: bool,
     },
     Fields(BoundFilterInputs, Vec<IoRequest>),
     /// Exact slices are already present in the accompanying compute buffers.
@@ -174,8 +179,13 @@ impl ExactFilterPlan {
             }
             let mut requests = Vec::new();
             let rows = dict.values_plan.dictionary_value_rows()?;
-            execution.collect_reads(program, &dict.values_plan, &rows, &mut requests)?;
-            return Ok(Self::Dictionary(dict, DictionaryValues::Reads(requests)));
+            let mut scan_reads = ScanReads::new(buffers, &mut requests);
+            execution.collect_reads(program, &dict.values_plan, &rows, &mut scan_reads)?;
+            let revisit = scan_reads.revisit;
+            return Ok(Self::Dictionary(
+                dict,
+                DictionaryValues::Reads { requests, revisit },
+            ));
         }
         let decode_cols = FieldDemand::payload(program, &execution.morsel);
         // Bind physical reads for the exact evaluation.
@@ -276,6 +286,7 @@ impl ExactFilterPlan {
         }
 
         let lists = reqs.lists;
+        let revisit = reqs.revisit;
         let filter_req_bytes: u64 = reads
             .iter()
             .map(|r| u64::try_from(r.target.read.len()).unwrap_or(u64::MAX))
@@ -299,6 +310,7 @@ impl ExactFilterPlan {
                 fields,
                 filter_req_bytes,
                 lists,
+                revisit,
             },
             reads,
         ))
@@ -314,7 +326,7 @@ impl MorselExecution {
         codes: &Plan,
         ancestors: &[Arc<Plan>],
         scope: &RowSet,
-        reads: &mut Vec<IoRequest>,
+        reads: &mut impl DecodeInputCollector,
     ) -> VortexResult<()> {
         self.collect_reads(program, codes, scope, reads)?;
         for validity in ancestors {

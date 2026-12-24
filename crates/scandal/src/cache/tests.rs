@@ -5,14 +5,18 @@
 
 use std::fmt;
 use std::sync::Arc;
+#[cfg(feature = "tokio")]
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(feature = "tokio")]
 use std::time::Duration;
 #[cfg(feature = "tokio")]
 use std::time::Instant;
 
 use futures::future::BoxFuture;
+#[cfg(feature = "tokio")]
 use parking_lot::Mutex;
 use roaring::RoaringTreemap;
+#[cfg(feature = "tokio")]
 use rustc_hash::FxHashMap;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
@@ -37,12 +41,12 @@ use crate::plan::{
 use super::fingerprint::is_deterministic_scalar_fn as pure;
 use super::{
     AlwaysStorePolicy, CacheKey, CacheLookupCandidate, CacheNamespace, CachePolicy,
-    CacheStoreCandidate, CanonicalFingerprint, CostBenefitPolicy, KvCache, PlanCacheIdentity,
+    CacheStoreCandidate, CanonicalFingerprint, CostBenefitPolicy, PlanCacheIdentity,
     ReadOnlyPolicy, SecondHitPolicy, StoreDecision, decode_aggregate_partials, decode_array,
     decode_row_set, encode_aggregate_partials, encode_array, encode_row_set,
 };
 #[cfg(feature = "tokio")]
-use super::{CacheWritePayload, MemoryKvCache, NullKvCache, ScanKvCache};
+use super::{CacheWritePayload, KvCache, MemoryKvCache, NullKvCache, ScanKvCache};
 use crate::operator::scan::ScanRequest;
 
 fn test_session() -> VortexSession {
@@ -654,6 +658,7 @@ fn policies_cost_benefit_second_hit_always_store_and_read_only() {
     assert_eq!(ro.should_store(&agg_cand), StoreDecision::Skip);
 }
 
+#[cfg(feature = "tokio")]
 #[derive(Debug)]
 struct SlowMockKvCache {
     get_calls: AtomicUsize,
@@ -664,6 +669,7 @@ struct SlowMockKvCache {
     store: Mutex<FxHashMap<CacheKey, ByteBuffer>>,
 }
 
+#[cfg(feature = "tokio")]
 impl SlowMockKvCache {
     fn new(get_delay: Duration, put_delay: Duration) -> Self {
         Self {
@@ -677,6 +683,7 @@ impl SlowMockKvCache {
     }
 }
 
+#[cfg(feature = "tokio")]
 impl KvCache for SlowMockKvCache {
     fn get(&self, key: CacheKey) -> BoxFuture<'_, VortexResult<Option<ByteBuffer>>> {
         Box::pin(async move {
@@ -713,6 +720,7 @@ impl KvCache for SlowMockKvCache {
     }
 }
 
+#[cfg(feature = "tokio")]
 async fn async_delay(duration: Duration) {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
@@ -883,7 +891,14 @@ impl LeafNode for IdentLeaf {
         &self.dt
     }
 
-    fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
+    fn reads(
+        &self,
+        _rows: &RowSet,
+        _: &crate::plan::ReadBuffers,
+        _out: &mut Vec<IoRequest>,
+    ) -> VortexResult<crate::plan::ReadDiscovery> {
+        Ok(crate::plan::ReadDiscovery::Complete)
+    }
 
     fn decode(
         &self,

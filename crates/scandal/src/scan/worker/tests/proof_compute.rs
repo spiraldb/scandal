@@ -373,7 +373,12 @@ impl LeafNode for PricedPage {
     fn row_count(&self) -> u64 {
         1
     }
-    fn reads(&self, _: &RowSet, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        _: &RowSet,
+        _: &crate::plan::ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<crate::plan::ReadDiscovery> {
         assert_ne!(
             thread::current().id(),
             self.driver,
@@ -384,6 +389,7 @@ impl LeafNode for PricedPage {
             self.target,
             IoIntent::Fetch(FetchPriority::Normal),
         ));
+        Ok(crate::plan::ReadDiscovery::Complete)
     }
     fn decode(
         &self,
@@ -533,8 +539,13 @@ fn lazy_field_source_with_field_zones_preserves_per_field_plan_indexed() -> Vort
         fn row_count(&self) -> u64 {
             4
         }
-        fn reads(&self, _: &RowSet, _: &mut Vec<IoRequest>) {
-            panic!("per-field Plan::Indexed should have rejected all rows before reads")
+        fn reads(
+            &self,
+            _: &RowSet,
+            _: &crate::plan::ReadBuffers,
+            _: &mut Vec<IoRequest>,
+        ) -> VortexResult<crate::plan::ReadDiscovery> {
+            panic!("per-field Plan::Indexed should have rejected all rows before reads");
         }
         fn decode(
             &self,

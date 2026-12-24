@@ -1,7 +1,9 @@
 //! Owned futures for format operations that borrow a node, arguments and an I/O context.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(any(feature = "probe", test))]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, Waker};
 
@@ -46,6 +48,7 @@ pub(crate) struct NodeTask<Out> {
     future: Option<BoxFuture<'static, VortexResult<Out>>>,
 
     // Probe reports this count as a metric. Only the current poll can authorize a wait.
+    #[cfg(any(feature = "probe", test))]
     flushed_fetches: Arc<AtomicUsize>,
 }
 
@@ -184,6 +187,7 @@ impl<Out: Send + 'static> NodeTask<Out> {
             + 'static,
     {
         let mut session = scope.session();
+        #[cfg(any(feature = "probe", test))]
         let flushed_fetches = session.flushed_fetches_counter();
         let task = inputs.clone();
         let port = compute.as_ref().map(Arc::downgrade);
@@ -201,10 +205,12 @@ impl<Out: Send + 'static> NodeTask<Out> {
             parent: None,
             resources: NodeResources { compute, inputs },
             future: Some(future),
+            #[cfg(any(feature = "probe", test))]
             flushed_fetches,
         }
     }
 
+    #[cfg(any(feature = "probe", test))]
     pub(crate) fn flushed_fetches(&self) -> usize {
         self.flushed_fetches.load(Ordering::Acquire)
     }

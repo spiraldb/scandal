@@ -998,7 +998,14 @@ fn dynamic_filter_constant_zone_and_single_leaf() -> VortexResult<()> {
         fn dtype(&self) -> &DType {
             self.0.dtype()
         }
-        fn reads(&self, _rows: &scandal::plan::RowSet, _out: &mut Vec<scandal::io::IoRequest>) {}
+        fn reads(
+            &self,
+            _rows: &scandal::plan::RowSet,
+            _buffers: &scandal::plan::ReadBuffers,
+            _out: &mut Vec<scandal::io::IoRequest>,
+        ) -> vortex_error::VortexResult<scandal::plan::ReadDiscovery> {
+            Ok(scandal::plan::ReadDiscovery::Complete)
+        }
         fn decode(
             &self,
             rows: &scandal::plan::RowSet,

@@ -72,21 +72,26 @@ impl LeafNode for ParquetDictValuesLeaf {
         SeekGranularity::RowGroup
     }
 
-    fn reads(&self, _rows: &RowSet, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        _rows: &RowSet,
+        _buffers: &ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<scandal::plan::ReadDiscovery> {
         if self.cached_values.get().is_some() {
-            return;
+            return Ok(scandal::plan::ReadDiscovery::Complete);
         }
-        if let Ok(targets) = ParquetRangeSlicer::build_targets(
+        let targets = ParquetRangeSlicer::build_targets(
             self.object_id,
             std::slice::from_ref(&self.dict_range),
-        ) {
-            for target in targets {
-                out.push(IoRequest::new(
-                    target,
-                    IoIntent::Fetch(FetchPriority::Normal),
-                ));
-            }
+        )?;
+        for target in targets {
+            out.push(IoRequest::new(
+                target,
+                IoIntent::Fetch(FetchPriority::Normal),
+            ));
         }
+        Ok(scandal::plan::ReadDiscovery::Complete)
     }
 
     fn decode(
@@ -279,17 +284,21 @@ impl LeafNode for ParquetDictCodesLeaf {
         }))
     }
 
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
-        if let Ok(ranges) = self.planned_ranges(rows)
-            && let Ok(targets) = ParquetRangeSlicer::build_targets(self.object_id, &ranges)
-        {
-            for target in targets {
-                out.push(IoRequest::new(
-                    target,
-                    IoIntent::Fetch(FetchPriority::Normal),
-                ));
-            }
+    fn reads(
+        &self,
+        rows: &RowSet,
+        _buffers: &ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<scandal::plan::ReadDiscovery> {
+        let ranges = self.planned_ranges(rows)?;
+        let targets = ParquetRangeSlicer::build_targets(self.object_id, &ranges)?;
+        for target in targets {
+            out.push(IoRequest::new(
+                target,
+                IoIntent::Fetch(FetchPriority::Normal),
+            ));
         }
+        Ok(scandal::plan::ReadDiscovery::Complete)
     }
 
     fn decode(

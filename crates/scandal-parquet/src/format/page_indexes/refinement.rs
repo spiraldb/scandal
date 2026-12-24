@@ -3,12 +3,13 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use super::ParquetRequestExt;
+use crate::page_index::PageMorsels;
 use bytes::Bytes;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::metadata::page_index::PageIndexProvider;
 use scandal::format::ExpansionRequest;
 use scandal::io::ObjectId;
-use scandal::kernel::morsel::PageMorsels;
 use scandal::plan::{EvidenceCost, IoContext};
 use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;

@@ -630,15 +630,21 @@ impl LeafNode for IoBackedArrayLeaf {
         self.array.dtype()
     }
 
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        rows: &RowSet,
+        _: &scandal::plan::ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<scandal::plan::ReadDiscovery> {
         if rows.is_empty() {
-            return;
+            return Ok(scandal::plan::ReadDiscovery::Complete);
         }
         self.reads_requested.fetch_add(1, Ordering::Relaxed);
         out.push(IoRequest::new(
             ReadTarget::new(self.object, ByteRead::range(self.offset, self.len_bytes)),
             IoIntent::Fetch(FetchPriority::Normal),
         ));
+        Ok(scandal::plan::ReadDiscovery::Complete)
     }
 
     fn decode(

@@ -1,21 +1,11 @@
-//! Partition surviving runs using a layout's legal page cuts or sliceable chunks.
+//! Adaptive morsel windowing and concurrency constants for core scan scheduling.
 
 mod adaptive;
-mod chunks;
-mod nested;
-mod pages;
-#[cfg(test)]
-mod tests;
-mod windows;
 
-pub(crate) use adaptive::AdaptiveWindow;
-pub use chunks::{ChunkSplits, DEFAULT_MIN_MORSEL_ROWS, Expansion};
-pub use pages::{PageColumn, PageCost, PageMorsels, PageTarget};
+pub(crate) use adaptive::{AdaptiveWindow, projection_parallelism, projection_windows};
+
+/// Default alignment for synthetic cuts.
+pub const DEFAULT_MIN_MORSEL_ROWS: u64 = 8_192;
 
 /// Concurrency assumed by standalone builders without an execution binding.
 pub const DEFAULT_WORKERS: usize = 16;
-
-/// Standalone target for sliceable chunks.
-pub const DEFAULT_CHUNK_ROWS: u64 = 16_384;
-/// Optional cap for natural chunk windows.
-pub const DEFAULT_MAX_MORSEL_ROWS: u64 = 100_000;

@@ -40,7 +40,7 @@ pub(crate) use projection::{OrderingMapping, SchemaProjection};
 use super::Plan;
 use super::traits::{
     BoundExpression, BoundFieldExt, DecodeContext, Field, FieldMask, FieldMaskExt, FieldOrdinal,
-    FieldPath, FieldSource, IoRequest, LeafNode, ProjectionReads, ReadBuffers, ReadPreview, RowSet,
+    FieldPath, FieldSource, IoRequest, LeafNode, ReadBuffers, ReadDiscovery, ReadPreview, RowSet,
     SeekGranularity, ZoneBounds, ZoneSource, masks_for_indices,
 };
 
@@ -100,7 +100,14 @@ impl LeafNode for ConstantLeaf {
         self.value.dtype()
     }
 
-    fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
+    fn reads(
+        &self,
+        _rows: &RowSet,
+        _buffers: &ReadBuffers,
+        _out: &mut Vec<IoRequest>,
+    ) -> VortexResult<ReadDiscovery> {
+        Ok(ReadDiscovery::Complete)
+    }
 
     fn decode(
         &self,
@@ -439,7 +446,14 @@ impl LeafNode for RowIdLeaf {
         &self.dtype
     }
 
-    fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
+    fn reads(
+        &self,
+        _rows: &RowSet,
+        _buffers: &ReadBuffers,
+        _out: &mut Vec<IoRequest>,
+    ) -> VortexResult<ReadDiscovery> {
+        Ok(ReadDiscovery::Complete)
+    }
 
     fn decode(
         &self,
@@ -540,21 +554,13 @@ impl LeafNode for CastLeaf {
         self.input.prefers_full_span_eval()
     }
 
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
-        self.input.reads(rows, out);
-    }
-
-    fn scan_reads(&self, rows: &RowSet, buffers: &ReadBuffers, out: &mut Vec<IoRequest>) {
-        self.input.scan_reads(rows, buffers, out);
-    }
-
-    fn projection_reads(
+    fn reads(
         &self,
         rows: &RowSet,
         buffers: &ReadBuffers,
         out: &mut Vec<IoRequest>,
-    ) -> ProjectionReads {
-        self.input.projection_reads(rows, buffers, out)
+    ) -> VortexResult<ReadDiscovery> {
+        self.input.reads(rows, buffers, out)
     }
 
     fn decode(

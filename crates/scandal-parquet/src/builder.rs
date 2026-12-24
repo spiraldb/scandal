@@ -4,15 +4,15 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
+#[cfg(test)]
+use crate::page_index::PageTarget;
+use crate::page_index::{PageColumn, PageMorsels};
 use bytes::Bytes;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 #[cfg(test)]
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
-#[cfg(test)]
-use scandal::kernel::morsel::PageTarget;
-use scandal::kernel::morsel::{PageColumn, PageMorsels};
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexError, VortexResult, vortex_err};

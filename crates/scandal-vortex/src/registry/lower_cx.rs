@@ -11,7 +11,7 @@ use vortex_file::SegmentSpec;
 use vortex_layout::LayoutRef;
 use vortex_session::VortexSession;
 
-use scandal::cache::SegmentCacheTier;
+use crate::cache::SegmentCacheTier;
 use scandal::format::SubtreeDemand;
 use scandal::io::{ObjectId, ObjectIdentity};
 use scandal::plan::{FieldOrdinal, Plan, ShareId};

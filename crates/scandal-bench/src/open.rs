@@ -43,7 +43,7 @@ pub async fn open_planned(
     request: impl FnOnce(&DType) -> VortexResult<ScanRequest>,
     io: &mut IoContext<'_>,
 ) -> VortexResult<(Arc<dyn LazyNode>, Arc<Plan>, ScanRequest)> {
-    let node = format.open(object, io).await?;
+    let node = format.open(object, io).await?.into_node();
     let request = request(node.dtype())?;
     let plan = node.expand(&request.for_expansion(session), io).await?;
     Ok((node, plan, request))

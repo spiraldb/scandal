@@ -130,14 +130,21 @@ impl LeafNode for TenantEpochLeaf {
         SeekGranularity::Row
     }
 
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        rows: &RowSet,
+        _: &scandal::plan::ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<scandal::plan::ReadDiscovery> {
         if rows.is_empty() {
-            return;
+            return Ok(scandal::plan::ReadDiscovery::Complete);
         }
         self.metrics.leaf_reads.fetch_add(1, Ordering::Relaxed);
         if let Plan::Leaf(l) = self.inner.as_ref() {
-            l.reads(rows, out);
+            l.reads(rows, &scandal::plan::ReadBuffers::empty(), out)
+                .expect("leaf reads");
         }
+        Ok(scandal::plan::ReadDiscovery::Complete)
     }
 
     fn decode(

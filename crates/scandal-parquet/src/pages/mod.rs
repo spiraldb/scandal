@@ -2,6 +2,7 @@
 //! materialization for selected views, dictionary values and codes.
 
 pub mod array_reader;
+mod boundary_cache;
 pub mod buffer_pool;
 pub mod decompress;
 pub mod dict;
@@ -14,6 +15,8 @@ pub mod vortex_page;
 
 #[cfg(test)]
 mod tests;
+
+pub use boundary_cache::BoundaryPageCache;
 
 pub use buffer_pool::{PageBuffer, PageBufferPool};
 pub use decompress::{

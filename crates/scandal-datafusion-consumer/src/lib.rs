@@ -9,7 +9,7 @@ use datafusion::common::{DataFusionError, Result as DFResult, ScalarValue, plan_
 use datafusion::logical_expr::Expr;
 use futures::future::BoxFuture;
 use scandal::RowDomain;
-use scandal::format::{ExpansionRequest, FileFormat};
+use scandal::format::{ExpansionRequest, FileFormat, OpenedFile};
 use scandal::io::{ByteRead, ObjectSpec, ReadTarget};
 use scandal::plan::{
     ConstantLeaf, FieldMask, FieldMaskExt, FieldSource, IoContext, LazyNode, Plan,
@@ -75,7 +75,7 @@ impl FileFormat for SampleReader {
         &'a self,
         object: &'a ObjectSpec,
         io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
+    ) -> BoxFuture<'a, VortexResult<OpenedFile>> {
         Box::pin(async move {
             let bound = io.bind_object(object)?;
             // The key is physical metadata shared across calls. A value depends
@@ -100,7 +100,7 @@ impl FileFormat for SampleReader {
             let value = id
                 .checked_add(self.0)
                 .ok_or_else(|| vortex_err!("offset overflow"))?;
-            Ok(Arc::new(Sample::new(id, value, RowDomain::Exact(1))?) as Arc<dyn LazyNode>)
+            OpenedFile::reusable(Arc::new(Sample::new(id, value, RowDomain::Exact(1))?))
         })
     }
 }
