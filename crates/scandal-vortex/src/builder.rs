@@ -8,8 +8,8 @@ use std::sync::Arc;
 use rustc_hash::{FxHashMap, FxHashSet};
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{Alignment, ByteBuffer};
-use vortex_error::{VortexResult, vortex_bail, vortex_err};
-use vortex_file::{DeserializeStep, EOF_SIZE, Footer, SegmentSpec};
+use vortex_error::{VortexResult, vortex_err};
+use vortex_file::{EOF_SIZE, Footer, SegmentSpec};
 use vortex_layout::LayoutRef;
 use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::layouts::flat::Flat;
@@ -20,9 +20,9 @@ use scandal::budget::{DetachPolicy, SegmentBudget};
 #[cfg(any(feature = "probe", feature = "merge", test))]
 use scandal::format::ExpansionRequest;
 use scandal::format::FooterLayout;
+use scandal::io::ObjectId;
 #[cfg(any(feature = "probe", feature = "merge", test))]
 use scandal::io::ObjectIdentity;
-use scandal::io::{ByteRead, FetchPriority, ObjectId, ReadTarget};
 #[cfg(any(feature = "probe", feature = "merge", test))]
 use scandal::kernel::morsel::DEFAULT_WORKERS;
 #[cfg(test)]
@@ -40,6 +40,7 @@ use crate::registry::{VortexLowerCx, VortexLowererRegistry, VortexSharedState};
 #[cfg(any(feature = "probe", feature = "merge", test))]
 use crate::stats::VortexFileZoneSource;
 
+mod footer;
 #[cfg(any(feature = "probe", feature = "merge"))]
 pub(crate) mod run;
 #[cfg(test)]
@@ -435,84 +436,19 @@ pub(crate) async fn read_footer(
             vortex_err!("IoScheduler did not resolve Vortex object_len on Suffix read")
         })?;
 
-    let mut deserializer = Footer::deserializer(tail_host, session.clone()).with_size(file_size);
-    let mut prefix = None;
-    let footer = loop {
-        // Keep the parser and its backing grant together across turns. Only
-        // the driver can request another range after accepting this result.
-        let (decoder, step) = io
-            .compute(move |_| {
-                if let Some(bytes) = prefix {
-                    deserializer.prefix_data(bytes);
-                }
-                let step = deserializer.deserialize()?;
-                if let DeserializeStep::Done(footer) = &step {
-                    for (idx, spec) in footer.segment_map().iter().enumerate() {
-                        let end = spec
-                            .offset
-                            .checked_add(u64::from(spec.length))
-                            .ok_or_else(|| vortex_err!("SegmentId({idx}) range overflowed u64"))?;
-                        if end > file_size {
-                            vortex_bail!(
-                                "SegmentId({idx}) range {}..{end} exceeds Vortex file size {file_size}",
-                                spec.offset
-                            );
-                        }
-                    }
-                }
-                Ok((deserializer, step))
-            })
-            .await?;
-        deserializer = decoder;
-        prefix = None;
-        match step {
-            DeserializeStep::NeedMoreData { offset, len } => {
-                if budget.is_some() {
-                    // Vortex concatenates a prefix by allocating a second
-                    // complete tail. Release the first grant before asking
-                    // for the contiguous metadata extent instead.
-                    let bytes = file_size
-                        .checked_sub(offset)
-                        .filter(|&n| n > deserializer.buffer().len() as u64)
-                        .and_then(|n| u32::try_from(n).ok())
-                        .ok_or_else(|| vortex_err!("invalid extended footer range"))?;
-                    drop(deserializer);
-                    let target = ReadTarget::new(object_id, ByteRead::range(offset, bytes));
-                    let full = fetch_single_target(io, target).await?;
-                    deserializer = Footer::deserializer(full, session.clone()).with_size(file_size);
-                } else {
-                    let len = u32::try_from(len)
-                        .map_err(|e| vortex_err!("footer prefix len overflow: {e}"))?;
-                    let target = ReadTarget::new(object_id, ByteRead::range(offset, len));
-                    prefix = Some(fetch_single_target(io, target).await?);
-                }
-                io.check_footer_extent(object_id, file_size)?;
-            }
-            DeserializeStep::NeedFileSize => {
-                vortex_bail!("FooterDeserializer requested file_size after with_size")
-            }
-            DeserializeStep::Done(footer) => break footer,
-        }
-    };
+    let replace = budget.is_some();
+    let session = session.clone();
+    let (footer, bytes) = io
+        .discover(move |_| {
+            footer::FooterRead::start(object_id, file_size, tail_host, session, replace)
+        })
+        .await?;
     let tail = FooterTail {
         budget,
-        start: file_size.saturating_sub(deserializer.buffer().len() as u64),
-        bytes: deserializer.buffer().clone(),
+        start: file_size.saturating_sub(bytes.len() as u64),
+        bytes,
     };
     Ok((footer, tail))
-}
-
-async fn fetch_single_target(
-    io: &mut IoContext<'_>,
-    target: ReadTarget,
-) -> VortexResult<ByteBuffer> {
-    io.submit_fetch([target], FetchPriority::Pioneer)
-        .wait()
-        .await?
-        .into_iter()
-        .next()
-        .and_then(|handle| handle.as_host_opt().cloned())
-        .ok_or_else(|| vortex_err!("expected host buffer for Vortex footer read"))
 }
 
 impl FooterTail {
@@ -533,10 +469,8 @@ impl FooterTail {
             .filter(|&end| end <= self.bytes.len())
             .ok_or_else(|| vortex_err!("covered segment slice out of bounds"))?;
         let bytes = if let Some(budget) = &self.budget {
-            if !budget.allows_file_retention()
-                || start == end
-                || spec.alignment > Alignment::DEFAULT_ALIGNMENT
-            {
+            debug_assert!(budget.allows_file_retention());
+            if start == end || spec.alignment > Alignment::DEFAULT_ALIGNMENT {
                 return Ok(None);
             }
             let Some(grant) = budget.try_reserve_resident_bytes(end - start) else {

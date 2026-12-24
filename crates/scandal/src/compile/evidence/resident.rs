@@ -64,7 +64,7 @@ impl ProofColumn {
         }
     }
 
-    fn facts(&self, ctx: &mut ExecutionCtx) -> VortexResult<Arc<ZoneFacts>> {
+    pub(crate) fn facts(&self, ctx: &mut ExecutionCtx) -> VortexResult<Arc<ZoneFacts>> {
         match self {
             Self::Facts(facts) => Ok(Arc::clone(facts)),
             Self::Table {

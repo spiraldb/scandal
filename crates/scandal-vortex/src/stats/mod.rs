@@ -2,25 +2,23 @@
 
 pub(crate) mod extract;
 mod pruner;
+mod read;
 mod source;
 #[cfg(test)]
 mod tests;
 
 use std::sync::Arc;
 
-use rustc_hash::FxHashMap;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::StructArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::serde::SerializedArray;
-use vortex_error::{VortexResult, vortex_bail, vortex_err};
-use vortex_file::SegmentSpec;
+use vortex_error::{VortexResult, vortex_bail};
 use vortex_layout::layouts::flat::FlatLayout;
 use vortex_layout::{LayoutId, LayoutRef};
 use vortex_session::VortexSession;
 
-use scandal::io::{ByteRead, FetchPriority, FormatBatch, ObjectId, ReadBatchBuilder, ReadTarget};
-use scandal::plan::{IoContext, Plan};
+use scandal::plan::Plan;
 
 use crate::registry::{VortexLayoutLowerer, VortexLowerCx};
 
@@ -95,47 +93,4 @@ pub(super) fn decode_flat_stats_handle(
     let arr = parts.decode(sl.dtype(), nzones, flat.array_ctx(), session)?;
     let mut exec_ctx = session.create_execution_ctx();
     arr.execute::<StructArray>(&mut exec_ctx)
-}
-
-pub(super) fn stage_zone_read_batch<'s>(
-    io: &mut IoContext<'s>,
-    target: ReadTarget,
-    retain: bool,
-) -> FormatBatch<'s> {
-    let mut b = ReadBatchBuilder::with_capacity(1);
-    b.add_fetch_retained(target, retain);
-    io.submit_batch(b, FetchPriority::Pioneer)
-}
-
-pub(super) async fn await_zone_read_batch(batch: FormatBatch<'_>) -> VortexResult<BufferHandle> {
-    batch
-        .wait()
-        .await?
-        .pop()
-        .ok_or_else(|| vortex_err!("empty zone FormatBatch"))
-}
-
-pub(super) async fn resolve_preloaded_or_fetch_segment(
-    raw_id: u32,
-    preloaded: &FxHashMap<u32, BufferHandle>,
-    segment_map: &[SegmentSpec],
-    object_id: ObjectId,
-    io: &mut IoContext<'_>,
-) -> VortexResult<Option<BufferHandle>> {
-    if let Some(pre) = preloaded.get(&raw_id) {
-        return Ok(Some(pre.clone()));
-    }
-    let Some(spec) = usize::try_from(raw_id)
-        .ok()
-        .and_then(|idx| segment_map.get(idx))
-    else {
-        return Ok(None);
-    };
-    let target = ReadTarget::new(
-        object_id,
-        ByteRead::range_aligned(spec.offset, spec.length, spec.alignment),
-    );
-    await_zone_read_batch(stage_zone_read_batch(io, target, false))
-        .await
-        .map(Some)
 }

@@ -2,7 +2,6 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use futures::{StreamExt, TryStreamExt, stream};
 use vortex_array::VortexSessionExecute;
 use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
@@ -80,27 +79,24 @@ impl ZoneDemand<'_> {
         // binding regardless of the order in which requests complete.
         pending.sort_by_key(|&i| !parts[i].resident);
         let width = self.width.min(pending.len());
-        let mut decoded: Vec<_> = stream::iter(pending)
-            .map(|i| {
-                let part = &parts[i];
-                let task = load(&part.table, io.child_scope());
-                let io = &*io;
-                async move {
-                    let stats = if let Some(table) = task.await? {
-                        let session = self.session.clone();
-                        Some(
-                            io.compute(move |_| table.stats(&mut session.create_execution_ctx()))
-                                .await?,
-                        )
-                    } else {
-                        None
-                    };
-                    Ok::<_, vortex_error::VortexError>((part.rows.clone(), part.zone_rows, stats))
-                }
-            })
-            .buffer_unordered(width)
-            .try_collect()
-            .await?;
+        let mut decoded: Vec<_> = IoContext::try_collect_children(pending, width, |i| {
+            let part = &parts[i];
+            let task = load(&part.table, io.child_scope());
+            let io = &*io;
+            async move {
+                let stats = if let Some(table) = task.await? {
+                    let session = self.session.clone();
+                    Some(
+                        io.compute(move |_| table.stats(&mut session.create_execution_ctx()))
+                            .await?,
+                    )
+                } else {
+                    None
+                };
+                Ok::<_, vortex_error::VortexError>((part.rows.clone(), part.zone_rows, stats))
+            }
+        })
+        .await?;
         let input = input.clone();
         io.compute(move |_| {
             decoded.sort_by_key(|(span, _, _)| span.start);

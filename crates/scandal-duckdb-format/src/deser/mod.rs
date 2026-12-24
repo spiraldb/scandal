@@ -7,7 +7,13 @@ use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
-use super::header::{DuckDbFileHeader, INVALID_BLOCK_ID, INVALID_INDEX, METADATA_BLOCK_COUNT};
+use super::header::{
+    DEFAULT_BLOCK_HEADER_SIZE, DuckDbChecksum, DuckDbFileHeader, INVALID_BLOCK_ID, INVALID_INDEX,
+    METADATA_BLOCK_COUNT,
+};
+
+/// Maximum metadata blocks retained inside a reusable `DuckDbFile`'s in-file block map.
+pub(crate) const MAX_RETAINED_BLOCKS: usize = 512;
 
 /// Field tag (`0xFFFF`) terminating every serialized DuckDB TLV object.
 pub const MESSAGE_TERMINATOR_FIELD_ID: u16 = 0xFFFF;
@@ -135,6 +141,51 @@ impl MetadataBlockStore {
         self.header.as_ref()
     }
 
+    pub(crate) fn file_header(&self) -> VortexResult<&DuckDbFileHeader> {
+        self.header
+            .as_ref()
+            .ok_or_else(|| vortex_err!("missing DuckDB header"))
+    }
+
+    pub(crate) fn width(&self) -> VortexResult<u32> {
+        u32::try_from(self.file_header()?.active_db.block_alloc_size)
+            .map_err(|_| vortex_err!("oversized DuckDB block"))
+    }
+
+    pub(crate) fn offset(&self, id: i64) -> VortexResult<u64> {
+        self.file_header()?.active_db.block_file_offset(id)
+    }
+
+    pub(crate) fn valid_hint(&self, id: i64) -> bool {
+        self.header.as_ref().is_some_and(|header| {
+            u64::try_from(id).is_ok_and(|value| value < header.active_db.block_count)
+        })
+    }
+
+    pub(crate) fn verify(&self, id: i64, raw: Bytes) -> VortexResult<Bytes> {
+        let len = self.width()? as usize;
+        let offset = self.offset(id)?;
+        vortex_ensure!(
+            raw.len() == len && raw.len() >= DEFAULT_BLOCK_HEADER_SIZE,
+            "unexpected length for DuckDB block {id}"
+        );
+        DuckDbChecksum::verify_block(&raw, offset)?;
+        Ok(raw.slice(DEFAULT_BLOCK_HEADER_SIZE..))
+    }
+
+    pub(crate) fn load_image(&self, id: i64, bytes: &Bytes) -> VortexResult<()> {
+        let offset = self.offset(id)?;
+        let len = self.width()? as usize;
+        let start =
+            usize::try_from(offset).map_err(|_| vortex_err!("DuckDB block offset overflow"))?;
+        let end = start
+            .checked_add(len)
+            .filter(|&end| end <= bytes.len())
+            .ok_or_else(|| vortex_err!("truncated DuckDB image at block {id}"))?;
+        self.insert(id, self.verify(id, bytes.slice(start..end))?);
+        Ok(())
+    }
+
     pub(crate) fn execution(header: DuckDbFileHeader) -> Self {
         Self {
             retention: Retention::Execution,
@@ -164,6 +215,37 @@ impl MetadataBlockStore {
             retention: Retention::Operation(Arc::clone(self)),
             header: self.header.clone(),
             ..Self::new(self.sub_block_size)
+        }
+    }
+
+    /// Creates a private read-only overlay containing `extra` verified blocks
+    /// above `self` so `FetchDecode::decode` can verify and advance in one
+    /// compute turn without mutating the shared store prior to acceptance.
+    pub(crate) fn overlay(&self, extra: &[(i64, Bytes)]) -> Self {
+        let mut map = FxHashMap::with_capacity_and_hasher(extra.len(), Default::default());
+        for (id, payload) in extra {
+            map.insert(*id, payload.clone());
+        }
+        Self {
+            header: self.header.clone(),
+            sub_block_size: self.sub_block_size,
+            blocks: Arc::new(RwLock::new(map)),
+            retention: Retention::Operation(Arc::new(self.clone())),
+        }
+    }
+
+    /// Commits a verified block payload into the store. When `detach` is true,
+    /// copies the bytes to release any host-reserving transfer grant while
+    /// keeping the reusable file independent of the opening execution.
+    pub(crate) fn insert_retained(&self, block_id: i64, payload: Bytes, detach: bool) {
+        let payload = if detach {
+            Bytes::copy_from_slice(&payload)
+        } else {
+            payload
+        };
+        let mut blocks = self.blocks.write();
+        if let std::collections::hash_map::Entry::Vacant(entry) = blocks.entry(block_id) {
+            entry.insert(payload);
         }
     }
 
@@ -216,10 +298,7 @@ impl MetadataBlockStore {
             return match &self.retention {
                 Retention::Operation(base) => base.sub_block(ptr),
                 Retention::Image(bytes) => {
-                    let header = self
-                        .header()
-                        .ok_or_else(|| vortex_err!("missing image header"))?;
-                    crate::metadata::Block::new(header, bid)?.load(self, bytes)?;
+                    self.load_image(bid, bytes)?;
                     self.sub_block(ptr)
                 }
                 _ => Err(MetaReadError::NeedBlock(bid)),

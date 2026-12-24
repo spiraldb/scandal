@@ -5,7 +5,6 @@ use std::iter;
 use std::ops::Range;
 use std::sync::Arc;
 
-use futures::{StreamExt, TryStreamExt, stream};
 use rustc_hash::FxHashSet;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
@@ -18,10 +17,9 @@ use vortex_session::VortexSession;
 
 use super::resident::ResidentSelection;
 use crate::compile::CompiledConjunct;
-use crate::compile::evidence::ProofBatch;
-use crate::compile::evidence::{CompiledProof, ProofColumn, ResidentProof};
+use crate::compile::evidence::{CompiledProof, ProofBatch, ProofColumn, ResidentProof, ZoneFacts};
 use crate::format::ExpansionRequest;
-use crate::plan::{BooleanOperator, FieldOrdinal, IoContext, RowSet, ZoneSource};
+use crate::plan::{BooleanOperator, FieldOrdinal, IoContext, RowSet, ValueBound, ZoneSource};
 use crate::scan::EvidencePolicy;
 
 mod parts;
@@ -50,6 +48,15 @@ pub trait ZoneInputs: Sync {
     /// Reject requests known to be absent before loading the table.
     fn supports(_descriptor: &Self::Descriptor, _agg: &AggregateFnRef) -> bool {
         true
+    }
+
+    /// Narrow a descriptor for a single aggregate. Mixed inputs can omit
+    /// tables that would only provide facts for other aggregates.
+    fn for_aggregate(
+        descriptor: Self::Descriptor,
+        agg: &AggregateFnRef,
+    ) -> Option<Self::Descriptor> {
+        Self::supports(&descriptor, agg).then_some(descriptor)
     }
 
     fn column(
@@ -127,6 +134,47 @@ impl<'a, S: ZoneInputs> OpeningEvidence<'a, S> {
             width: usize::MAX,
             inputs: Vec::new(),
         }
+    }
+
+    /// Acquire an eligible ranking key only from resident statistics covering
+    /// physical spans that survived opening proofs. Its bounds affect
+    /// scheduling, never row membership, and must never trigger cold I/O.
+    pub async fn ranking(
+        self,
+        request: &ExpansionRequest,
+        live: &RowSet,
+        io: &mut IoContext<'_>,
+    ) -> VortexResult<Option<(Arc<ZoneFacts>, ValueBound)>> {
+        let Some((_, bound)) = request.ranking_bound(self.dtype) else {
+            return Ok(None);
+        };
+        if live.is_empty() {
+            return Ok(None);
+        }
+        let Some(desc) = self.source.describe(&bound.input)? else {
+            return Ok(None);
+        };
+        let Some(desc) = S::for_aggregate(desc, &bound.merge_function()) else {
+            return Ok(None);
+        };
+        if !S::resident(&desc) && !self.source.has_resident_parts(&desc) {
+            return Ok(None);
+        }
+        let demand = ZoneDemand {
+            session: self.session,
+            live,
+            policy: EvidencePolicy::SkipOptionalEvidence,
+            width: io.admission_width(Some(request)),
+        };
+        let Some(column) = self.source.column(&bound.input, &desc, &demand, io).await? else {
+            return Ok(None);
+        };
+        let session = self.session.clone();
+        io.compute(move |_| {
+            let facts = column.facts(&mut session.create_execution_ctx())?;
+            Ok(Some((facts, bound)))
+        })
+        .await
     }
 
     pub async fn prune(
@@ -421,31 +469,28 @@ impl<'a, S: ZoneInputs> OpeningEvidence<'a, S> {
             }
         } else if !missing.is_empty() {
             let source = self.source;
-            let acquired: Vec<_> = stream::iter(missing)
-                .map(|id| {
-                    let input = &bindings[id];
-                    let scope = io.child_scope();
-                    async move {
-                        let mut session = scope.session();
-                        let facts = match &input.descriptor {
-                            Some(desc) => {
-                                source
-                                    .column(
-                                        &input.key,
-                                        desc,
-                                        demand,
-                                        &mut IoContext::new(&scope, &mut session),
-                                    )
-                                    .await?
-                            }
-                            None => None,
-                        };
-                        Ok::<_, vortex_error::VortexError>((id, facts))
-                    }
-                })
-                .buffer_unordered(width)
-                .try_collect()
-                .await?;
+            let acquired: Vec<_> = IoContext::try_collect_children(missing, width, |id| {
+                let input = &bindings[id];
+                let scope = io.child_scope();
+                async move {
+                    let mut session = scope.session();
+                    let facts = match &input.descriptor {
+                        Some(desc) => {
+                            source
+                                .column(
+                                    &input.key,
+                                    desc,
+                                    demand,
+                                    &mut IoContext::new(&scope, &mut session),
+                                )
+                                .await?
+                        }
+                        None => None,
+                    };
+                    Ok::<_, vortex_error::VortexError>((id, facts))
+                }
+            })
+            .await?;
             for (id, facts) in acquired {
                 self.inputs[id].resolve(facts);
             }

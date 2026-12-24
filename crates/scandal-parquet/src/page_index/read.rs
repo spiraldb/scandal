@@ -16,8 +16,11 @@ use parquet::file::metadata::page_index::{PageIndex, PageIndexBuilder, PageIndex
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::page_index::index_reader::{decode_column_index, decode_offset_index};
 use parquet::file::page_index::offset_index::OffsetIndexMetaData;
-use scandal::io::{ByteRead, FetchPriority, IoScheduler, ObjectId, ReadTarget};
-use scandal::plan::IoContext;
+use scandal::format::{FetchDecode, ResidentBytes, RetainedTail};
+use scandal::io::{ObjectId, ReadTarget};
+use vortex_array::ExecutionCtx;
+use vortex_array::buffer::BufferHandle;
+use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::ParquetRangeSlicer;
@@ -29,7 +32,6 @@ pub(crate) struct ChunkIndexes {
     pub row_groups: Vec<usize>,
     pub column_index_leaves: Arc<[usize]>,
     pub offset_index_leaves: Arc<[usize]>,
-    pub optional_offsets: Option<Arc<[usize]>>,
 }
 
 /// One serialized index of one column chunk.
@@ -41,168 +43,160 @@ struct Entry {
     range: Range<u64>,
 }
 
-struct IndexRead {
+/// One file-ordered batch. Entries in the footer suffix need no targets.
+pub(crate) struct IndexRead {
+    object: ObjectId,
+    extent: Option<u64>,
     entries: Vec<Entry>,
     metadata: Arc<ParquetMetaData>,
-    tail: Option<(Range<u64>, Bytes)>,
+    tail: RetainedTail,
+    provider: Option<Arc<dyn PageIndexProvider>>,
+    optional_offsets: Option<Arc<[usize]>>,
+    missing: Vec<Range<u64>>,
+    targets: Vec<ReadTarget>,
 }
 
-enum IndexStep {
-    Ready(Arc<ParquetMetaData>),
-    Fetch(IndexRead, Vec<Range<u64>>),
+/// Opening a reusable file also updates the footer. Group refinement
+/// instead keeps a sparse provider alongside the original footer.
+pub(crate) struct FooterIndexes(IndexRead);
+
+impl FetchDecode for FooterIndexes {
+    type Output = Arc<ParquetMetaData>;
+
+    fn targets(&self) -> &[ReadTarget] {
+        self.0.targets()
+    }
+
+    fn extent(&self) -> Option<(ObjectId, u64)> {
+        self.0.extent()
+    }
+
+    fn decode(
+        self,
+        buffers: Vec<BufferHandle>,
+        resident: &ResidentBytes<'_>,
+        _: &mut ExecutionCtx,
+    ) -> VortexResult<Self::Output> {
+        let metadata = Arc::clone(&self.0.metadata);
+        let Some(index) = self.0.indexes(buffers, resident)? else {
+            return Ok(metadata);
+        };
+        Ok(Arc::new(
+            ParquetMetaData::clone(&metadata)
+                .into_builder()
+                .set_page_index(Some(index))
+                .build(),
+        ))
+    }
 }
 
-enum ProviderStep {
-    Ready(Option<Arc<dyn PageIndexProvider>>),
-    Fetch(IndexRead, Vec<Range<u64>>),
+impl FetchDecode for IndexRead {
+    type Output = Option<Arc<dyn PageIndexProvider>>;
+
+    fn targets(&self) -> &[ReadTarget] {
+        &self.targets
+    }
+
+    fn extent(&self) -> Option<(ObjectId, u64)> {
+        Some((self.object, self.extent?))
+    }
+
+    fn decode(
+        self,
+        buffers: Vec<BufferHandle>,
+        resident: &ResidentBytes<'_>,
+        _: &mut ExecutionCtx,
+    ) -> VortexResult<Self::Output> {
+        self.indexes(buffers, resident)
+    }
+}
+
+impl IndexRead {
+    pub(crate) fn is_local(&self) -> bool {
+        self.targets.is_empty()
+    }
+
+    pub(crate) fn indexes(
+        mut self,
+        buffers: Vec<BufferHandle>,
+        resident: &ResidentBytes<'_>,
+    ) -> VortexResult<Option<Arc<dyn PageIndexProvider>>> {
+        if self.entries.is_empty() {
+            return Ok(self.provider);
+        }
+        let carried = if self.missing.is_empty() {
+            None
+        } else {
+            self.optional_offsets
+                .as_deref()
+                .and_then(|offsets| self.carried(resident, offsets))
+        };
+        let fetched = ParquetRangeSlicer::slice_ranges(
+            &self.missing,
+            std::mem::take(&mut self.targets),
+            buffers,
+        )?;
+        self.decode_provider(fetched, carried).map(Some)
+    }
 }
 
 impl ChunkIndexes {
-    /// Reads these indexes of `metadata`'s file, registered as `object`, and returns the layered
-    /// [`PageIndexProvider`] directly with zero `ParquetMetaData::clone`. Returns `Ok(None)` when
-    /// the footer locates none of them.
-    pub(crate) async fn read_provider(
+    pub(crate) fn footer(
         self,
         object: ObjectId,
-        metadata: &Arc<ParquetMetaData>,
-        base_page_index: Option<&Arc<dyn PageIndexProvider>>,
-        tail: Option<&(Range<u64>, Bytes)>,
-        io: &mut IoContext<'_>,
-    ) -> VortexResult<Option<Arc<dyn PageIndexProvider>>> {
-        let metadata = Arc::clone(metadata);
-        let base_pi = base_page_index.cloned();
-        let base_pi_tail = base_pi.clone();
-        let tail = tail.cloned();
-        let optional = self.optional_offsets.clone();
-        let step = io
-            .compute(move |_| {
-                let entries = self.entries(&metadata);
-                if entries.is_empty() {
-                    return Ok(ProviderStep::Ready(None));
-                }
-                let read = IndexRead {
-                    entries,
-                    metadata,
-                    tail,
-                };
-                let missing = coalesce_adjacent_ranges(
-                    read.entries
-                        .iter()
-                        .filter(|entry| !read.in_tail(entry))
-                        .map(|entry| entry.range.clone()),
-                );
-                if missing.is_empty() {
-                    return read
-                        .decode_provider(&[], Vec::new(), None, base_pi_tail.as_ref())
-                        .map(|pi| ProviderStep::Ready(Some(pi)));
-                }
-                Ok(ProviderStep::Fetch(read, missing))
-            })
-            .await?;
-        match step {
-            ProviderStep::Ready(pi) => Ok(pi),
-            ProviderStep::Fetch(read, missing) => {
-                let (targets, handles) =
-                    ParquetRangeSlicer::fetch_targets(object, &missing, FetchPriority::Pioneer, io)
-                        .await?;
-                let scheduler = Arc::clone(io.scheduler());
-                io.compute(move |_| {
-                    let fetched =
-                        ParquetRangeSlicer::slice_fetched_ranges(&missing, targets, handles)?;
-                    let carried =
-                        optional.and_then(|offsets| read.carried(&scheduler, object, &offsets));
-                    read.decode_provider(&missing, fetched, carried, base_pi.as_ref())
-                        .map(Some)
-                })
-                .await
-            }
-        }
+        extent: Option<u64>,
+        metadata: Arc<ParquetMetaData>,
+        tail: Option<(Range<u64>, Bytes)>,
+    ) -> VortexResult<FooterIndexes> {
+        self.describe(object, extent, metadata, tail, None, None)
+            .map(FooterIndexes)
     }
-    /// Reads these indexes of `metadata`'s file, registered as `object`, and returns `metadata`
-    /// carrying them over the page indexes it already had; `metadata` itself when the footer
-    /// locates none of them. Entries inside `tail`, bytes already read from the end of the file,
-    /// cost no request.
-    pub(crate) async fn read(
-        self,
-        object: ObjectId,
-        metadata: &Arc<ParquetMetaData>,
-        tail: Option<&(Range<u64>, Bytes)>,
-        io: &mut IoContext<'_>,
-    ) -> VortexResult<Arc<ParquetMetaData>> {
-        let metadata = Arc::clone(metadata);
-        let tail = tail.cloned();
-        let optional = self.optional_offsets.clone();
-        let step = io
-            .compute(move |_| {
-                let entries = self.entries(&metadata);
-                if entries.is_empty() {
-                    return Ok(IndexStep::Ready(metadata));
-                }
-                let read = IndexRead {
-                    entries,
-                    metadata,
-                    tail,
-                };
-                let missing = coalesce_adjacent_ranges(
-                    read.entries
-                        .iter()
-                        .filter(|entry| !read.in_tail(entry))
-                        .map(|entry| entry.range.clone()),
-                );
-                if missing.is_empty() {
-                    return read.decode(&[], Vec::new(), None).map(IndexStep::Ready);
-                }
-                Ok(IndexStep::Fetch(read, missing))
-            })
-            .await?;
-        match step {
-            IndexStep::Ready(metadata) => Ok(metadata),
-            IndexStep::Fetch(read, missing) => {
-                let (targets, handles) =
-                    ParquetRangeSlicer::fetch_targets(object, &missing, FetchPriority::Pioneer, io)
-                        .await?;
-                let scheduler = Arc::clone(io.scheduler());
-                io.compute(move |_| {
-                    let fetched =
-                        ParquetRangeSlicer::slice_fetched_ranges(&missing, targets, handles)?;
-                    let carried =
-                        optional.and_then(|offsets| read.carried(&scheduler, object, &offsets));
-                    read.decode(&missing, fetched, carried)
-                })
-                .await
-            }
-        }
-    }
-}
 
-/// Coalesces strictly adjacent or overlapping ranges (entries are already in file order,
-/// sorted defensively) so contiguous `ColumnIndex`/`OffsetIndex` entries issue one fetch.
-fn coalesce_adjacent_ranges(ranges: impl Iterator<Item = Range<u64>>) -> Vec<Range<u64>> {
-    let mut raw: Vec<Range<u64>> = ranges.filter(|r| !r.is_empty()).collect();
-    if raw.len() <= 1 {
-        return raw;
-    }
-    raw.sort_unstable_by_key(|r| (r.start, r.end));
-    let mut merged: Vec<Range<u64>> = Vec::with_capacity(raw.len());
-    for r in raw {
-        if let Some(last) = merged.last_mut()
-            && r.start <= last.end
-        {
-            last.end = last.end.max(r.end);
-            continue;
+    pub(crate) fn describe(
+        self,
+        object: ObjectId,
+        extent: Option<u64>,
+        metadata: Arc<ParquetMetaData>,
+        tail: Option<(Range<u64>, Bytes)>,
+        provider: Option<Arc<dyn PageIndexProvider>>,
+        optional_offsets: Option<Arc<[usize]>>,
+    ) -> VortexResult<IndexRead> {
+        let entries = self.entries(&metadata);
+        let tail = match tail {
+            Some((range, bytes)) => RetainedTail::new(object, range.start, bytes),
+            // Without a suffix even optional entries beyond the last
+            // required range are eligible for a coalesced transfer.
+            None => RetainedTail::new(object, u64::MAX, Bytes::new()),
+        };
+        // Keep the ordinary chunk size cap even for a very large index.
+        let mut missing = Vec::new();
+        for entry in &entries {
+            if let Some(range) = tail.missing_range(entry.range.clone())? {
+                missing.push(range);
+            }
         }
-        merged.push(r);
+        let targets = ParquetRangeSlicer::build_targets(object, &missing)?;
+        Ok(IndexRead {
+            object,
+            extent,
+            entries,
+            metadata,
+            tail,
+            provider,
+            optional_offsets,
+            missing,
+            targets,
+        })
     }
-    merged
 }
 
 impl IndexRead {
     // A miss or an invalid optional offset leaves the ordinary demand
-    // path intact, while preserving every valid resident optional offset that DID hit.
+    // path intact, while preserving every valid resident optional offset
+    // that arrived with the transfer or lives in the retained tail.
     fn carried(
         &self,
-        scheduler: &IoScheduler,
-        object: ObjectId,
+        resident: &ResidentBytes<'_>,
         offsets: &[usize],
     ) -> Option<Vec<(usize, OffsetIndexMetaData)>> {
         let group = self.metadata.row_group(self.entries.first()?.row_group);
@@ -211,22 +205,20 @@ impl IndexRead {
             let Some(range) = group.column(leaf).offset_index_range() else {
                 continue;
             };
-            let bytes = match &self.tail {
-                Some((tail, bytes)) if tail.start <= range.start && range.end <= tail.end => {
-                    let (Ok(start), Ok(end)) = (
-                        usize::try_from(range.start - tail.start),
-                        usize::try_from(range.end - tail.start),
-                    ) else {
+            let Ok(missing) = self.tail.missing(range.clone()) else {
+                continue;
+            };
+            let prefix = match missing {
+                Some(target) => {
+                    let Some(buffer) = resident.get(target) else {
                         continue;
                     };
-                    bytes.slice(start..end)
+                    Some(buffer)
                 }
-                _ => {
-                    let Some(bytes) = Self::resident(scheduler, object, &range) else {
-                        continue;
-                    };
-                    bytes
-                }
+                None => None,
+            };
+            let Ok(bytes) = self.tail.resolve(range, &mut prefix.into_iter()) else {
+                continue;
             };
             let Ok(index) = decode_offset_index(&bytes) else {
                 continue;
@@ -236,47 +228,14 @@ impl IndexRead {
         (!result.is_empty()).then_some(result)
     }
 
-    fn resident(scheduler: &IoScheduler, object: ObjectId, range: &Range<u64>) -> Option<Bytes> {
-        let len = u32::try_from(range.end.checked_sub(range.start)?).ok()?;
-        let target = ReadTarget::new(object, ByteRead::range(range.start, len));
-        let handle = scheduler.resident_metadata(target)?;
-        ParquetRangeSlicer::slice_exact(range, &[(target, handle)]).ok()
-    }
-
-    fn in_tail(&self, entry: &Entry) -> bool {
-        self.tail.as_ref().is_some_and(|(range, _)| {
-            range.start <= entry.range.start && entry.range.end <= range.end
-        })
-    }
-
-    fn slice_from_coalesced(
-        entry_range: &Range<u64>,
-        coalesced_ranges: &[Range<u64>],
-        fetched: &[Bytes],
-    ) -> VortexResult<Bytes> {
-        let idx = coalesced_ranges
-            .partition_point(|r| r.start <= entry_range.start)
-            .saturating_sub(1);
-        let parent = coalesced_ranges
-            .get(idx)
-            .ok_or_else(|| vortex_err!("page index range {entry_range:?} missing from fetch"))?;
-        if entry_range.start < parent.start || entry_range.end > parent.end {
-            return Err(vortex_err!(
-                "page index range {entry_range:?} not covered by {parent:?}"
-            ));
-        }
-        let s = usize::try_from(entry_range.start - parent.start)?;
-        let e = usize::try_from(entry_range.end - parent.start)?;
-        Ok(fetched[idx].slice(s..e))
-    }
-
     fn decode_provider(
         self,
-        coalesced_ranges: &[Range<u64>],
         fetched: Vec<Bytes>,
         carried: Option<Vec<(usize, OffsetIndexMetaData)>>,
-        base_page_index: Option<&Arc<dyn PageIndexProvider>>,
     ) -> VortexResult<Arc<dyn PageIndexProvider>> {
+        let mut fetched = fetched
+            .into_iter()
+            .map(|bytes| BufferHandle::new_host(ByteBuffer::from(bytes)));
         let metadata = &self.metadata;
 
         // parquet-rs stores the dimensions as bounds only. Its sparse
@@ -285,14 +244,7 @@ impl IndexRead {
         let mut builder = PageIndexBuilder::try_new(metadata.num_row_groups(), num_leaves)
             .map_err(|e| vortex_err!("{e}"))?;
         for entry in &self.entries {
-            let bytes = match &self.tail {
-                Some((range, bytes)) if self.in_tail(entry) => {
-                    let start = usize::try_from(entry.range.start - range.start)?;
-                    let end = usize::try_from(entry.range.end - range.start)?;
-                    bytes.slice(start..end)
-                }
-                _ => Self::slice_from_coalesced(&entry.range, coalesced_ranges, &fetched)?,
-            };
+            let bytes = self.tail.resolve(entry.range.clone(), &mut fetched)?;
             entry.decode_into(metadata, &bytes, &mut builder)?;
         }
         if let Some(carried) = carried {
@@ -305,7 +257,7 @@ impl IndexRead {
         }
         let read = builder.try_build().map_err(|e| vortex_err!("{e}"))?;
         let page_index: Arc<dyn PageIndexProvider> =
-            match base_page_index.or_else(|| metadata.page_index()) {
+            match self.provider.as_ref().or_else(|| metadata.page_index()) {
                 Some(base) => Arc::new(LayeredPageIndex {
                     top: read,
                     base: Arc::clone(base),
@@ -314,25 +266,29 @@ impl IndexRead {
             };
         Ok(page_index)
     }
-
-    fn decode(
-        self,
-        coalesced_ranges: &[Range<u64>],
-        fetched: Vec<Bytes>,
-        carried: Option<Vec<(usize, OffsetIndexMetaData)>>,
-    ) -> VortexResult<Arc<ParquetMetaData>> {
-        let metadata = Arc::clone(&self.metadata);
-        let page_index = self.decode_provider(coalesced_ranges, fetched, carried, None)?;
-        Ok(Arc::new(
-            ParquetMetaData::clone(&metadata)
-                .into_builder()
-                .set_page_index(Some(page_index))
-                .build(),
-        ))
-    }
 }
 
 impl ChunkIndexes {
+    /// Page statistics describe physical rows only for a non-repeated
+    /// column with a coordinate map. Offsets alone remain useful for cuts.
+    pub(crate) fn statistics_range(
+        metadata: &ParquetMetaData,
+        group: usize,
+        leaf: usize,
+    ) -> Option<Range<u64>> {
+        let chunk = metadata.row_groups().get(group)?.columns().get(leaf)?;
+        if chunk.column_descr().max_rep_level() != 0
+            || (chunk.offset_index_range().is_none()
+                && metadata
+                    .page_index()
+                    .and_then(|p| p.offset_index(group, leaf))
+                    .is_none())
+        {
+            return None;
+        }
+        chunk.column_index_range()
+    }
+
     /// Every chosen index the footer locates, in file order.
     fn entries(&self, metadata: &ParquetMetaData) -> Vec<Entry> {
         let mut entries = Vec::new();
@@ -347,7 +303,7 @@ impl ChunkIndexes {
                 for &leaf in leaves.iter().filter(|&&leaf| leaf < rg.num_columns()) {
                     let chunk = rg.column(leaf);
                     let range = if column_index {
-                        chunk.column_index_range()
+                        Self::statistics_range(metadata, row_group, leaf)
                     } else {
                         chunk.offset_index_range()
                     };
@@ -417,5 +373,107 @@ impl PageIndexProvider for LayeredPageIndex {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::properties::{EnabledStatistics, WriterProperties};
+    use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, PhysicalReadResult};
+    use std::sync::Arc;
+
+    #[test]
+    fn carried_retains_partial_resident_offsets_when_sibling_misses() -> VortexResult<()> {
+        use arrow_array::{Int64Array, RecordBatch};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v1", DataType::Int64, false),
+            Field::new("v2", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..128)),
+                Arc::new(Int64Array::from_iter_values(1000..1128)),
+                Arc::new(Int64Array::from_iter_values(2000..2128)),
+            ],
+        )
+        .map_err(|e| vortex_err!("{e}"))?;
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .build();
+        let mut buf = Vec::new();
+        {
+            let mut writer = ArrowWriter::try_new(&mut buf, schema, Some(props))
+                .map_err(|e| vortex_err!("{e}"))?;
+            writer.write(&batch).map_err(|e| vortex_err!("{e}"))?;
+            writer.close().map_err(|e| vortex_err!("{e}"))?;
+        }
+        let file_bytes = Bytes::from(buf);
+        let file_len = file_bytes.len() as u64;
+        let metadata = Arc::new(
+            parquet::file::metadata::ParquetMetaDataReader::new()
+                .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Skip)
+                .parse_and_finish(&file_bytes)
+                .map_err(|e| vortex_err!("{e}"))?,
+        );
+        let rg = metadata.row_group(0);
+        let v1_off = rg
+            .column(1)
+            .offset_index_range()
+            .ok_or_else(|| vortex_err!("v1 offset index"))?;
+        let v2_off = rg
+            .column(2)
+            .offset_index_range()
+            .ok_or_else(|| vortex_err!("v2 offset index"))?;
+        assert!(v1_off.start < v2_off.start);
+
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
+        let object =
+            scheduler.register(ObjectSpec::nvme("partial-carried.parquet", Some(file_len)));
+        let scope = scheduler.scope();
+        let mut session = scope.session();
+        // Make ONLY v1's offset index resident via an announced + completed read; leave v2 cold!
+        let v1_len = u32::try_from(v1_off.end - v1_off.start)?;
+        let target = ReadTarget::new(object, ByteRead::range(v1_off.start, v1_len));
+        let mut builder = scandal::io::ReadBatchBuilder::with_capacity(1);
+        builder.add_fetch_retained(target, true);
+        let _batch = scope.submit_batch(&mut session, builder, scandal::io::FetchPriority::Pioneer);
+        let (_, ack) = scheduler
+            .issue_reads(None, 1)
+            .next()
+            .ok_or_else(|| vortex_err!("read"))?;
+        let v1_start = usize::try_from(v1_off.start)?;
+        let v1_end = usize::try_from(v1_off.end)?;
+        ack.complete(Ok(PhysicalReadResult::new(
+            BufferHandle::new_host(ByteBuffer::from(file_bytes.slice(v1_start..v1_end))),
+            None,
+        )));
+
+        let read = ChunkIndexes {
+            row_groups: vec![0],
+            column_index_leaves: Arc::from([0]),
+            offset_index_leaves: Arc::from([0]),
+        }
+        .describe(
+            object,
+            Some(file_len),
+            Arc::clone(&metadata),
+            None,
+            None,
+            Some(Arc::from([1, 2])),
+        )?;
+
+        let resident = ResidentBytes::new(&scheduler);
+        let carried = read
+            .carried(&resident, &[1, 2])
+            .ok_or_else(|| vortex_err!("partial carried offsets must be retained"))?;
+        assert_eq!(carried.len(), 1);
+        assert_eq!(carried[0].0, 1);
+        Ok(())
     }
 }

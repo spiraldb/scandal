@@ -1,109 +1,289 @@
 //! A metadata block has one physical owner. Deferred operations share
 //! parsed segment descriptors, never execution-funded raw fills.
-use bytes::Bytes;
-use scandal::io::{ByteRead, FetchPriority, ObjectId, ReadTarget};
-use scandal::plan::IoContext;
+
 use std::sync::Arc;
+
+use bytes::Bytes;
+use scandal::format::{FetchDecode, ResidentBytes};
+use scandal::io::{ByteRead, ObjectId, ReadTarget};
+use scandal::plan::IoContext;
+use vortex_array::ExecutionCtx;
 use vortex_array::buffer::BufferHandle;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
-use crate::catalog::DuckDbTableMeta;
-use crate::deser::{MetaReadError, MetadataBlockStore};
-use crate::header::{DEFAULT_BLOCK_HEADER_SIZE, DuckDbChecksum, DuckDbFileHeader};
+use crate::catalog::{DuckDbCatalog, DuckDbColumnSegments, DuckDbTableMeta};
+use crate::deser::{MAX_RETAINED_BLOCKS, MetaReadError, MetadataBlockStore};
 
-pub(crate) fn metered(io: &IoContext<'_>) -> bool {
+/// Whether the host budget allows retaining reusable metadata across scans.
+pub(crate) fn allows_file_retention(io: &IoContext<'_>) -> bool {
     io.scheduler()
         .budget()
-        .is_some_and(|b| b.reserves_host_io())
+        .is_none_or(|b| b.allows_file_retention())
+}
+
+/// Whether retained bytes must be detached from the opening transfer grant so
+/// a host-reserving budget releases its reservation as soon as opening finishes.
+pub(crate) fn detach_retained(io: &IoContext<'_>) -> bool {
+    io.scheduler()
+        .budget()
+        .is_some_and(|b| b.reserves_host_io() && b.allows_file_retention())
 }
 
 pub(crate) fn host_bytes(handle: &BufferHandle) -> VortexResult<Bytes> {
     let host = handle
         .as_host_opt()
-        .ok_or_else(|| vortex_err!("expected DuckDB host buffer"))?;
+        .ok_or_else(|| vortex_err!("expected metadata host buffer"))?;
     Ok(Bytes::from_owner(host.clone()))
 }
 
-pub(crate) struct Block {
-    pub(crate) id: i64,
-    pub(crate) offset: u64,
-    len: u32,
+pub(crate) enum Step<T> {
+    Need(Vec<i64>),
+    Ready(T),
 }
 
-impl Block {
-    pub(crate) fn new(header: &DuckDbFileHeader, id: i64) -> VortexResult<Self> {
-        let len = u32::try_from(header.active_db.block_alloc_size)
-            .map_err(|_| vortex_err!("oversized DuckDB block"))?;
-        let offset = header.active_db.block_file_offset(id)?;
-        Ok(Self { id, offset, len })
+pub(crate) trait Cursor: Send + 'static {
+    type Output: Send + 'static;
+
+    fn step(&mut self, store: &MetadataBlockStore) -> VortexResult<Step<Self::Output>>;
+}
+
+/// Result of one verify-and-advance compute turn. The async driver commits
+/// `verified` block deltas to `MetadataBlockStore` only after `.await?`
+/// succeeds, so cancelled compute jobs never mutate shared state.
+pub(crate) enum BatchStep<C: Cursor> {
+    Done {
+        verified: Vec<(i64, Bytes)>,
+        store: MetadataBlockStore,
+        output: C::Output,
+    },
+    More {
+        verified: Vec<(i64, Bytes)>,
+        next: Batch<C>,
+    },
+}
+
+/// One resumable DuckDB metadata read batch. Verifies delivered blocks and
+/// advances the cursor in a single `io.compute` turn.
+pub(crate) struct Batch<C> {
+    object: ObjectId,
+    extent: Option<u64>,
+    store: MetadataBlockStore,
+    cursor: C,
+    ids: Vec<i64>,
+    targets: Vec<ReadTarget>,
+    probe: bool,
+    seed: Option<i64>,
+    offsets: Vec<u64>,
+}
+
+impl<C: Cursor> Batch<C> {
+    pub(crate) fn start(
+        object: ObjectId,
+        extent: Option<u64>,
+        store: MetadataBlockStore,
+        cursor: C,
+        probe: bool,
+    ) -> VortexResult<BatchStep<C>> {
+        let batch = Self {
+            object,
+            extent,
+            store,
+            cursor,
+            ids: Vec::new(),
+            targets: Vec::new(),
+            probe,
+            seed: None,
+            offsets: Vec::new(),
+        };
+        let view = batch.store.clone();
+        batch.advance_with(&view, Vec::new())
     }
 
-    pub(crate) fn missing(
-        header: &DuckDbFileHeader,
-        store: &MetadataBlockStore,
-        mut ids: Vec<i64>,
-    ) -> VortexResult<Vec<Self>> {
+    pub(crate) fn store(&self) -> &MetadataBlockStore {
+        &self.store
+    }
+
+    /// Optional lookahead directory `(loaded_blocks, block_width, offsets)` for
+    /// `BlockLookahead::offer_directory`.
+    pub(crate) fn lookahead(&self) -> Option<(usize, u32, &[u64])> {
+        (!self.targets.is_empty() && !self.offsets.is_empty()).then(|| {
+            let width = self.store.width().ok()?;
+            Some((self.store.len(), width, self.offsets.as_slice()))
+        })?
+    }
+
+    fn missing(store: &MetadataBlockStore, mut ids: Vec<i64>) -> Vec<i64> {
         ids.sort_unstable();
         ids.dedup();
-        ids.into_iter()
-            .filter(|&id| !store.contains(id))
-            .map(|id| Self::new(header, id))
-            .collect()
+        ids.retain(|&id| !store.contains(id));
+        ids
     }
 
-    pub(crate) fn target(&self, object: ObjectId) -> ReadTarget {
-        ReadTarget::new(object, ByteRead::range(self.offset, self.len))
-    }
-
-    pub(crate) fn verify(&self, raw: Bytes) -> VortexResult<Bytes> {
-        vortex_ensure!(
-            raw.len() == self.len as usize && raw.len() >= DEFAULT_BLOCK_HEADER_SIZE,
-            "unexpected length for DuckDB block {}",
-            self.id
-        );
-        DuckDbChecksum::verify_block(&raw, self.offset)?;
-        Ok(raw.slice(DEFAULT_BLOCK_HEADER_SIZE..))
-    }
-
-    pub(crate) fn load(&self, store: &MetadataBlockStore, bytes: &Bytes) -> VortexResult<()> {
-        let start = usize::try_from(self.offset)
-            .map_err(|_| vortex_err!("DuckDB block offset overflow"))?;
-        let end = start
-            .checked_add(self.len as usize)
-            .filter(|&end| end <= bytes.len())
-            .ok_or_else(|| vortex_err!("truncated DuckDB image at block {}", self.id))?;
-        store.insert(self.id, self.verify(bytes.slice(start..end))?);
-        Ok(())
-    }
-
-    /// Keep the batch in the format future. Only complete, verified
-    /// payloads can become visible to another operation on this store.
-    pub(crate) async fn fetch(
-        blocks: Vec<Self>,
-        object: ObjectId,
-        store: &MetadataBlockStore,
-        io: &mut IoContext<'_>,
-    ) -> VortexResult<()> {
-        debug_assert!(!blocks.is_empty());
-        let batch = io.submit_fetch(
-            blocks.iter().map(|block| block.target(object)),
-            FetchPriority::Pioneer,
-        );
-        let handles = batch.wait().await?;
-        let verified = io
-            .compute(move |_| {
-                debug_assert_eq!(blocks.len(), handles.len());
-                blocks
-                    .into_iter()
-                    .zip(handles)
-                    .map(|(block, handle)| Ok((block.id, block.verify(host_bytes(&handle)?)?)))
-                    .collect::<VortexResult<Vec<_>>>()
-            })
-            .await?;
-        for (id, payload) in verified {
-            store.insert(id, payload);
+    fn dependencies(&mut self, store: &MetadataBlockStore) -> VortexResult<Step<C::Output>> {
+        loop {
+            let ids = match self.cursor.step(store)? {
+                Step::Ready(output) => return Ok(Step::Ready(output)),
+                Step::Need(ids) => ids,
+            };
+            let missing = Self::missing(store, ids);
+            if !missing.is_empty() {
+                return Ok(Step::Need(missing));
+            }
         }
-        Ok(())
+    }
+
+    // Read the free-list directory only alongside a real dependency. The
+    // normal catalog path never waits for the free list or its continuations.
+    fn alternatives(&mut self, store: &MetadataBlockStore) -> Option<Vec<u64>> {
+        let header = store.header()?;
+        let ids = match DuckDbCatalog::read_registered_metadata_blocks(header, store) {
+            Ok(ids) => ids,
+            Err(MetaReadError::NeedBlock(id)) => {
+                if !store.valid_hint(id) {
+                    return None;
+                }
+                if self.ids.contains(&id) {
+                    self.probe = true;
+                    return None;
+                }
+                self.seed = Some(id);
+                return store.offset(id).ok().map(|offset| vec![offset]);
+            }
+            Err(MetaReadError::Corrupt(_)) => return None,
+        };
+        if !ids.iter().all(|&id| store.valid_hint(id)) {
+            return None;
+        }
+        Self::missing(store, ids)
+            .into_iter()
+            .map(|id| store.offset(id))
+            .collect::<VortexResult<_>>()
+            .ok()
+    }
+
+    fn advance_with(
+        mut self,
+        view: &MetadataBlockStore,
+        mut verified: Vec<(i64, Bytes)>,
+    ) -> VortexResult<BatchStep<C>> {
+        loop {
+            self.ids = match self.dependencies(view)? {
+                Step::Ready(output) => {
+                    return Ok(BatchStep::Done {
+                        verified,
+                        store: self.store,
+                        output,
+                    });
+                }
+                Step::Need(ids) => ids,
+            };
+            let Some(image) = view.image() else {
+                break;
+            };
+            for &id in &self.ids {
+                view.load_image(id, image)?;
+                // Image blocks stay accessible through `self.store`'s retained image.
+                let _ = &mut verified;
+            }
+        }
+        let width = view.width()?;
+        self.targets.clear();
+        for &id in &self.ids {
+            self.targets.push(ReadTarget::new(
+                self.object,
+                ByteRead::range(view.offset(id)?, width),
+            ));
+        }
+        if std::mem::take(&mut self.probe) {
+            self.offsets = self.alternatives(view).unwrap_or_default();
+        }
+        Ok(BatchStep::More {
+            verified,
+            next: self,
+        })
+    }
+}
+
+impl<C: Cursor> FetchDecode for Batch<C> {
+    type Output = BatchStep<C>;
+
+    fn targets(&self) -> &[ReadTarget] {
+        &self.targets
+    }
+
+    fn extent(&self) -> Option<(ObjectId, u64)> {
+        Some((self.object, self.extent?))
+    }
+
+    fn decode(
+        mut self,
+        buffers: Vec<BufferHandle>,
+        resident: &ResidentBytes<'_>,
+        _: &mut ExecutionCtx,
+    ) -> VortexResult<BatchStep<C>> {
+        vortex_ensure!(buffers.len() == self.ids.len(), "incomplete metadata read");
+        let mut verified = Vec::with_capacity(self.ids.len() + 1);
+        for (id, handle) in self.ids.drain(..).zip(buffers) {
+            verified.push((id, self.store.verify(id, host_bytes(&handle)?)?));
+        }
+        if let Some(id) = self.seed.take()
+            && let Some(&offset) = self.offsets.first()
+            && let Some(buffer) = resident.get(ReadTarget::new(
+                self.object,
+                ByteRead::range(offset, self.store.width()?),
+            ))
+            && let Ok(payload) = host_bytes(&buffer).and_then(|bytes| self.store.verify(id, bytes))
+        {
+            verified.push((id, payload));
+            self.probe = true;
+        }
+        self.offsets.clear();
+        self.targets.clear();
+        // Advance immediately in the same compute turn against a private overlay
+        // so the shared `MetadataBlockStore` is never mutated before acceptance.
+        let view = self.store.overlay(&verified);
+        self.advance_with(&view, verified)
+    }
+}
+
+pub(crate) fn commit_verified(
+    store: &MetadataBlockStore,
+    verified: Vec<(i64, Bytes)>,
+    detach: bool,
+) {
+    for (id, payload) in verified {
+        store.insert_retained(id, payload, detach);
+    }
+}
+
+struct ColumnCursor {
+    table: Arc<DuckDbTableMeta>,
+    row_group: usize,
+    columns: Arc<[usize]>,
+    parsed: Vec<(usize, Arc<DuckDbColumnSegments>)>,
+}
+
+impl Cursor for ColumnCursor {
+    type Output = Vec<(usize, Arc<DuckDbColumnSegments>)>;
+
+    fn step(&mut self, store: &MetadataBlockStore) -> VortexResult<Step<Self::Output>> {
+        let mut ids = Vec::new();
+        for &col in self.columns.iter() {
+            if self.parsed.iter().any(|(done, _)| *done == col) {
+                continue;
+            }
+            match self.table.parse_column_segments(store, self.row_group, col) {
+                Ok(Some(segments)) => self.parsed.push((col, segments)),
+                Ok(None) => {}
+                Err(MetaReadError::NeedBlock(id)) => ids.push(id),
+                Err(MetaReadError::Corrupt(e)) => return Err(e),
+            }
+        }
+        if ids.is_empty() {
+            Ok(Step::Ready(std::mem::take(&mut self.parsed)))
+        } else {
+            Ok(Step::Need(ids))
+        }
     }
 }
 
@@ -121,51 +301,40 @@ impl DuckDbTableMeta {
         if columns.is_empty() {
             return Ok(());
         }
-        let store = if metered(io) {
-            base.operation()
-        } else {
+        let allows_retention = allows_file_retention(io);
+        let use_shared = allows_retention && base.reusable() && base.len() < MAX_RETAINED_BLOCKS;
+        let detach = use_shared && detach_retained(io);
+        let store = if use_shared {
             base.as_ref().clone()
+        } else {
+            base.operation()
         };
+        let extent = io.scheduler().object_len(object);
+        let cursor = ColumnCursor {
+            table: Arc::clone(self),
+            row_group,
+            columns,
+            parsed: Vec::new(),
+        };
+        let mut step = io
+            .compute(move |_| Batch::start(object, extent, store, cursor, false))
+            .await?;
         loop {
-            let table = Arc::clone(self);
-            let inputs = store.clone();
-            let requested = Arc::clone(&columns);
-            let blocks = io
-                .compute(move |_| table.parse_columns(&inputs, row_group, &requested))
-                .await?;
-            if blocks.is_empty() {
-                return Ok(());
-            }
-            Block::fetch(blocks, object, &store, io).await?;
-        }
-    }
-
-    fn parse_columns(
-        &self,
-        store: &MetadataBlockStore,
-        row_group: usize,
-        columns: &[usize],
-    ) -> VortexResult<Vec<Block>> {
-        loop {
-            let mut ids = Vec::new();
-            for &col in columns {
-                match self.load_column_segments(store, row_group, col) {
-                    Ok(_) => {}
-                    Err(MetaReadError::NeedBlock(id)) => ids.push(id),
-                    Err(MetaReadError::Corrupt(e)) => return Err(e),
+            match step {
+                BatchStep::Done {
+                    verified,
+                    store,
+                    output,
+                } => {
+                    commit_verified(&store, verified, detach);
+                    self.publish_column_segments(row_group, output);
+                    return Ok(());
+                }
+                BatchStep::More { verified, next } => {
+                    commit_verified(next.store(), verified, detach);
+                    step = io.fetch_decode(next).await?;
                 }
             }
-            if ids.is_empty() {
-                return Ok(Vec::new());
-            }
-            let header = store
-                .header()
-                .ok_or_else(|| vortex_err!("missing DuckDB header"))?;
-            let blocks = Block::missing(header, store, ids)?;
-            if !blocks.is_empty() {
-                return Ok(blocks);
-            }
-            // A concurrent fill won between parsing and staging.
         }
     }
 }

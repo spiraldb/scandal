@@ -22,16 +22,18 @@ pub struct BlockLookahead<'a> {
     object: ObjectId,
     interests: Vec<ReadAheadLease>,
     reserved: usize,
-    width: u64,
+    bound_width: u64,
+    credit_width: u64,
 }
 
 impl BlockLookahead<'_> {
     /// Withdraw incompatible guesses. They may still be in flight, so
     /// their credit cannot be spent again by a later offer.
     pub fn bind_width(&mut self, width: u64) {
-        if self.width != width {
+        if self.bound_width != width {
             self.interests.clear();
-            self.width = self.width.max(width);
+            self.bound_width = width;
+            self.credit_width = self.credit_width.max(width);
         }
     }
 
@@ -51,7 +53,7 @@ impl BlockLookahead<'_> {
         {
             return;
         }
-        let capacity = io.lookahead_slots(self.object, self.width.max(width));
+        let capacity = io.lookahead_slots(self.object, self.credit_width.max(width));
         let count = offsets.len().min(capacity.saturating_sub(self.reserved));
         let Ok(width @ 1..) = u32::try_from(width) else {
             return;
@@ -177,7 +179,8 @@ impl<'a> IoContext<'a> {
                     object,
                     interests: Vec::new(),
                     reserved: 0,
-                    width: block_bytes,
+                    bound_width: block_bytes,
+                    credit_width: block_bytes,
                 };
                 if let Some((count, lease)) = lookahead {
                     blocks.interests.push(lease);
@@ -200,6 +203,39 @@ mod tests {
     use futures::FutureExt;
     use std::sync::Arc;
     use vortex_error::{VortexResult, vortex_err};
+
+    #[test]
+    fn rebinding_smaller_blocks_preserves_directory_and_credit_limit() -> VortexResult<()> {
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::new(64, 8), None));
+        let object = scheduler.register(
+            ObjectSpec::new(ObjectIdentity::named("directory"), 8, None, Some(136))
+                .with_rtt_ns(30_000_000),
+        );
+        let driver = MemoryObjectDriver::new();
+        driver.insert(object, vec![0; 136].into());
+        let scope = scheduler.scope();
+        let mut session = scope.session();
+        let mut io = IoContext::new(&scope, &mut session);
+        let opening = io.read_opening_blocks(object, 8, 32, 0, 0);
+        driver.drive_sync(&scheduler, 1)?;
+        let OpeningBlocks::Header { mut lookahead, .. } = opening
+            .now_or_never()
+            .ok_or_else(|| vortex_err!("missing header"))??
+        else {
+            return Err(vortex_err!("unexpected image"));
+        };
+        lookahead.bind_width(16);
+        lookahead.offer_directory(&mut io, 0, 16, [40].into_iter());
+        lookahead.bind_width(16);
+        lookahead.offer_directory(&mut io, 1, 16, [88].into_iter());
+        let _required = io.submit_fetch(
+            [ReadTarget::new(object, ByteRead::range(8, 16))],
+            FetchPriority::Pioneer,
+        );
+        // Only one directory block fits alongside demand at the original width.
+        assert_eq!(scheduler.resource_snapshot().queued_logical_reads, 2);
+        Ok(())
+    }
 
     #[test]
     fn stalled_tail_and_new_directory_share_the_same_allowance() -> VortexResult<()> {

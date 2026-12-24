@@ -32,6 +32,10 @@ impl DecodedTable {
     }
 }
 
+/// Maximum decoded zone-stats tables retained in one cache to prevent
+/// unbounded growth on wide files.
+const MAX_CACHED_TABLES: usize = 1024;
+
 type DecodedTables = FxHashMap<(ObjectId, u32), Arc<DecodedTable>>;
 
 /// Multi-object caches use the scheduler's object id. A private cache
@@ -77,13 +81,19 @@ impl DecodedZoneStatsCache {
         &self,
         object: ObjectId,
         id: u32,
-        table: DecodedTable,
+        table: impl Into<Arc<DecodedTable>>,
     ) -> Arc<DecodedTable> {
-        self.entries
-            .write()
-            .entry(self.key(object, id))
-            .or_insert_with(|| Arc::new(table))
-            .clone()
+        let table = table.into();
+        let mut guard = self.entries.write();
+        let key = self.key(object, id);
+        if let Some(existing) = guard.get(&key) {
+            return Arc::clone(existing);
+        }
+        if guard.len() >= MAX_CACHED_TABLES {
+            return table;
+        }
+        guard.insert(key, Arc::clone(&table));
+        table
     }
 
     /// Number of distinct cached physical tables.

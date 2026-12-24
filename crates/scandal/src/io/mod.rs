@@ -1,5 +1,9 @@
 //! Owned hardened sans-IO I/O scheduler, swap-buffer session, RAII scope, and $O(1)$ `ReadBatch`.
 
+use futures::{StreamExt, TryStreamExt, stream};
+
+use self::context::IoContext;
+
 pub(crate) mod context;
 mod dependencies;
 pub(crate) mod read_buffers;
@@ -23,3 +27,26 @@ pub use types::{
     IoRequest, IoRequestId, IoResponse, MemoryPlacement, PhysicalRead, PhysicalReadId,
     PhysicalReadResult, ReadHint, ReadTarget,
 };
+
+impl IoContext<'_> {
+    /// Admit independent work up to the supplied concurrency limit (at least
+    /// one), including host operations before an execution scope exists.
+    /// Results arrive in completion order. Keep the input identity with each
+    /// result when assembling an ordered snapshot or binding physical rows.
+    /// The first error drops outstanding siblings and the partial collection.
+    pub async fn try_collect_children<T, F, V, E, C>(
+        items: impl IntoIterator<Item = T>,
+        width: usize,
+        operation: impl FnMut(T) -> F,
+    ) -> Result<C, E>
+    where
+        F: Future<Output = Result<V, E>>,
+        C: Default + Extend<V>,
+    {
+        stream::iter(items)
+            .map(operation)
+            .buffer_unordered(width.max(1))
+            .try_collect()
+            .await
+    }
+}

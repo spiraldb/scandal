@@ -4,7 +4,6 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::{AggregateFnRef, AggregateFnSatisfaction};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
@@ -26,9 +25,8 @@ use scandal::plan::{BoundFieldExt, FieldOrdinal, IoContext, ZoneSource};
 
 use crate::registry::{DecodedZoneStatsCache, VortexSharedState};
 
+use super::read::{TableInput, TableRead};
 use super::source::VortexFileZoneSource;
-use super::{decode_flat_stats_handle, resolve_preloaded_or_fetch_segment};
-use crate::registry::DecodedTable;
 
 use scandal::format::{OpeningEvidence, PrunedWindows, ZoneDemand, ZoneInputs, ZonePart};
 
@@ -100,24 +98,15 @@ impl ZoneInputs for FileZoneMaps<'_> {
     }
 
     fn supports(parts: &Self::Descriptor, agg: &AggregateFnRef) -> bool {
-        // Extrema can come from current, bounded or legacy zone tables.
-        // Other requests can be synthesized (e.g. all-null from null counts).
-        let Some(stat @ (Stat::Min | Stat::Max)) = Stat::from_aggregate_fn(agg) else {
-            return true;
-        };
-        parts.iter().any(|part| {
-            let table = &part.table;
-            let Some(fields) = table.layout.dtype().as_struct_fields_opt() else {
-                return false;
-            };
-            fields.find(stat.name()).is_some()
-                || fields.find(agg.to_string()).is_some()
-                || table.aggregates.iter().any(|stored| {
-                    !matches!(stored.can_satisfy(agg), AggregateFnSatisfaction::No)
-                        && fields.find(stored.to_string()).is_some()
-                })
-                || super::extract::bounded_field(fields, &table.aggregates, stat).is_some()
-        })
+        parts.iter().any(|part| part.table.supports(agg))
+    }
+
+    fn for_aggregate(
+        mut parts: Self::Descriptor,
+        agg: &AggregateFnRef,
+    ) -> Option<Self::Descriptor> {
+        parts.retain(|part| part.table.supports(agg));
+        (!parts.is_empty()).then_some(parts)
     }
 
     async fn column(
@@ -150,6 +139,26 @@ pub(crate) struct StatsTable {
     aggregates: Arc<[AggregateFnRef]>,
     zone_len: u64,
     rows: u64,
+}
+
+impl StatsTable {
+    fn supports(&self, agg: &AggregateFnRef) -> bool {
+        // Extrema can come from current, bounded or legacy zone tables.
+        // Other requests can be synthesized (e.g. all-null from null counts).
+        let Some(stat @ (Stat::Min | Stat::Max)) = Stat::from_aggregate_fn(agg) else {
+            return true;
+        };
+        let Some(fields) = self.layout.dtype().as_struct_fields_opt() else {
+            return false;
+        };
+        fields.find(stat.name()).is_some()
+            || fields.find(agg.to_string()).is_some()
+            || self.aggregates.iter().any(|stored| {
+                !matches!(stored.can_satisfy(agg), AggregateFnSatisfaction::No)
+                    && fields.find(stored.to_string()).is_some()
+            })
+            || super::extract::bounded_field(fields, &self.aggregates, stat).is_some()
+    }
 }
 
 impl FileZoneMaps<'_> {
@@ -248,78 +257,39 @@ impl FileZoneMaps<'_> {
         dtype: &DType,
         io: &mut IoContext<'_>,
     ) -> VortexResult<Option<Arc<dyn ZoneTable>>> {
-        let table = &part.layout;
-        let aggregates = Arc::clone(&part.aggregates);
-        let zone_len = part.zone_len;
-        let rows = part.rows;
-        if let Some(flat) = table.as_opt::<Flat>() {
-            let id = *flat.segment_id();
-            let zones = usize::try_from(table.row_count()).unwrap_or(0);
-            let object = self.object_id;
-            let cache = self.zone_cache.cloned();
-            if let Some(hit) = cache.as_ref().and_then(|c| c.table(object, id))
-                && hit.raw.len() == zones
-                && hit.columns.matches(dtype, zone_len, rows, &aggregates)
+        let Some(flat) = part.layout.as_opt::<Flat>() else {
+            return Ok(None);
+        };
+        let id = *flat.segment_id();
+        if let Some(hit) = self
+            .zone_cache
+            .and_then(|cache| cache.table(self.object_id, id))
+        {
+            if hit.raw.len() as u64 == part.layout.row_count()
+                && hit
+                    .columns
+                    .matches(dtype, part.zone_len, part.rows, &part.aggregates)
             {
                 return Ok(Some(hit));
             }
-            let handle = if cache
-                .as_ref()
-                .is_some_and(|c| c.contains_for_object(object, id))
-            {
-                None
-            } else {
-                resolve_preloaded_or_fetch_segment(
-                    id,
-                    self.preloaded,
-                    self.footer.segment_map(),
-                    object,
-                    io,
-                )
-                .await?
-            };
-            let table = table.clone();
-            let dtype = dtype.clone();
-            let session = self.session.clone();
-            return io
-                .compute(move |_| {
-                    let mut ctx = session.create_execution_ctx();
-                    let decoded = if let Some(hit) =
-                        cache.as_ref().and_then(|c| c.table(object, id))
-                    {
-                        hit
-                    } else {
-                        let (Some(handle), Some(flat)) = (handle, table.as_opt::<Flat>()) else {
-                            return Ok(None);
-                        };
-                        let raw = decode_flat_stats_handle(&table, flat, handle, &session)?;
-                        let Some(decoded) = DecodedTable::new(
-                            raw,
-                            &dtype,
-                            zone_len,
-                            rows,
-                            Arc::clone(&aggregates),
-                            &mut ctx,
-                        )?
-                        else {
-                            return Ok(None);
-                        };
-                        match cache {
-                            Some(cache) => cache.insert(object, id, decoded),
-                            None => Arc::new(decoded),
-                        }
-                    };
-                    if decoded.raw.len() != zones
-                        || !decoded.columns.matches(&dtype, zone_len, rows, &aggregates)
-                    {
-                        return Ok(None);
-                    }
-                    Ok(Some(decoded as Arc<dyn ZoneTable>))
-                })
-                .await;
+            return Ok(None);
         }
-
-        Ok(None)
+        let input = self.preloaded.get(&id).cloned().map(TableInput::Encoded);
+        TableRead {
+            object: self.object_id,
+            id,
+            cache: self.zone_cache.cloned(),
+            session: self.session.clone(),
+            layout: part.layout.clone(),
+            dtype: dtype.clone(),
+            aggregates: Arc::clone(&part.aggregates),
+            zone_len: part.zone_len,
+            rows: part.rows,
+        }
+        .stage(input, self.footer.segment_map(), false, io, |table| {
+            Ok(table.map(|table| table as Arc<dyn ZoneTable>))
+        })
+        .await
     }
 }
 

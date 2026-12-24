@@ -39,8 +39,8 @@ mod table;
 #[cfg(test)]
 mod tests;
 
+use super::read::TableInput;
 pub use file::VortexFileZoneSource;
-use table::TableInput;
 
 /// The table remains in physical ordinals. A partial first zone shifts
 /// every local cut. The last physical zone can itself be short.
@@ -389,12 +389,10 @@ impl ZoneSource for VortexZoneSource {
         if slots.iter().all(Option::is_none) {
             return Box::pin(async move { Ok(vec![None; slots.len()]) });
         }
-        let staged = self.prepare_table(resident, io);
         let source = self.clone();
-        Box::pin(async move {
-            let input = staged.resolve().await?;
-            io.compute(move |_| {
-                let Some(table) = source.decode_table(input)? else {
+        self.table_read()
+            .stage(resident, &self.segment_map, true, io, move |table| {
+                let Some(table) = table else {
                     return Ok(vec![None; slots.len()]);
                 };
                 let mut projected = None;
@@ -409,8 +407,6 @@ impl ZoneSource for VortexZoneSource {
                     })
                     .collect()
             })
-            .await
-        })
     }
 
     fn resident_aggregates(
@@ -422,7 +418,7 @@ impl ZoneSource for VortexZoneSource {
         let requests = requests.to_vec();
         let live = live.clone();
         Some(Box::new(move |_| {
-            self.aggregate_columns(input, &requests, &live)
+            self.aggregate_columns(self.decode_table(input)?.as_deref(), &requests, &live)
         }))
     }
 
@@ -432,14 +428,13 @@ impl ZoneSource for VortexZoneSource {
         live: &'a ZoneSelection,
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
-        let staged = self.prepare_table(self.aggregate_input(requests, live), io);
+        let input = self.aggregate_input(requests, live);
         let source = self.clone();
         let requests = requests.to_vec();
         let live = live.clone();
-        Box::pin(async move {
-            let input = staged.resolve().await?;
-            io.compute(move |_| source.aggregate_columns(input, &requests, &live))
-                .await
-        })
+        self.table_read()
+            .stage(input, &self.segment_map, true, io, move |table| {
+                source.aggregate_columns(table.as_deref(), &requests, &live)
+            })
     }
 }

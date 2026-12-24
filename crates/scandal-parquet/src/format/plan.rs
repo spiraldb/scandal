@@ -58,12 +58,11 @@ impl ParquetFile {
             GroupPlanning::ReadPages(pending) => {
                 let (plan, pages) = *pending;
                 let page_index = pages
-                    .read_provider(
+                    .read_open(
                         object,
+                        Some(self.file_len),
                         &self.metadata,
-                        self.metadata.page_index(),
                         &plan.groups,
-                        None,
                         io,
                     )
                     .await?;

@@ -8,8 +8,7 @@ use std::sync::atomic::AtomicU64;
 
 use futures::future::BoxFuture;
 use parquet::file::metadata::ParquetMetaData;
-use scandal::format::SubtreeDemand;
-use scandal::format::{ExpandedFile, ExpansionRequest};
+use scandal::format::{ExpandedFile, ExpansionRequest, ResidentBytes, SubtreeDemand};
 use scandal::io::{FetchPriority, IoIntent, IoRequest};
 use scandal::plan::{
     ExpansionScope, FieldOrdinal, IoContext, LazyNode, MetadataRequest, PartitionRowIndex,
@@ -223,6 +222,7 @@ impl RowGroups {
                 row_count: u64::try_from(self.metadata.row_group(id).num_rows())?,
                 pages: Arc::clone(pages),
                 refined: self.builder.page_index.clone(),
+                completed: Vec::new(),
             };
             let data = Arc::new(Plan::Lazy(Arc::new(group)));
             let membership = self.builder.has_membership(&self.metadata, id);
@@ -413,6 +413,44 @@ struct PendingPages {
     row_count: u64,
     pages: Arc<crate::format::PageRefinement>,
     refined: Option<Arc<dyn parquet::file::metadata::page_index::PageIndexProvider>>,
+    completed: Vec<usize>,
+}
+
+impl PendingPages {
+    /// Lower this group into windows, running pre-window page pruning whenever
+    /// page indexes are already available so 0-match groups collapse to
+    /// `Plan::Empty` instead of being split into unpruned morsels.
+    fn lower_with_pruning(
+        layout: &RowGroups,
+        id: usize,
+        row_count: u64,
+        page_index: Option<Arc<dyn parquet::file::metadata::page_index::PageIndexProvider>>,
+        projected: Option<&[usize]>,
+        request: &ExpansionRequest,
+    ) -> VortexResult<Arc<Plan>> {
+        let group = layout.zones(id, &layout.metadata, page_index.clone());
+        let has_index = page_index.is_some() || layout.metadata.page_index().is_some();
+        let filters = request.open_conjuncts();
+        let candidate_rows = if has_index && request.allows_open_pruning() && !filters.is_empty() {
+            let selection = group.select_pages(filters, Some(request))?;
+            request.record_pruned(
+                selection.static_zones_pruned,
+                selection.dynamic_zones_pruned,
+            );
+            (selection.candidates.len() < row_count).then_some(selection.candidates)
+        } else {
+            None
+        };
+        layout.windows(
+            id,
+            &layout.metadata,
+            page_index,
+            projected,
+            group,
+            true,
+            candidate_rows,
+        )
+    }
 }
 
 impl LazyNode for PendingPages {
@@ -468,73 +506,218 @@ impl LazyNode for PendingPages {
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
+            if let Some(len) = self.layout.builder.file_len {
+                io.check_footer_extent(self.layout.builder.object_id, len)?;
+            }
             let layout = Arc::clone(&self.layout);
             let id = self.id;
-            let base = &layout.metadata;
-            let base_pi = self.refined.as_ref();
-            let (page_index, projected) = if request.may_read_page_indexes() {
-                let (mut pages, leaves) = self.pages.residual(
-                    base,
-                    base_pi,
-                    &layout.schema_map,
-                    request,
-                    id,
-                    layout.positions.len(),
-                    layout.builder.morsels,
-                );
-                let object = layout.builder.object_id;
-                let deferred = pages.defer(request, base, base_pi, id, &leaves.filter);
-                pages.describe_neighbors(
-                    object,
-                    base,
-                    &layout.positions,
-                    id,
-                    deferred.as_ref(),
-                    io,
-                );
-                let page_index = pages
-                    .read_provider(object, base, base_pi, &[id], deferred.as_ref(), io)
-                    .await?;
-                if let Some(pages) =
-                    deferred.filter(|d| !d.satisfied_provider(base, page_index.as_ref(), id))
-                {
-                    let snapshot = request.clone();
-                    let row_count = self.row_count;
-                    return io
-                        .compute(move |ctx| {
-                            let zones = layout.zones(id, &layout.metadata, page_index.clone());
-                            let next = PendingPages {
-                                layout,
+            let row_count = self.row_count;
+            let base_pi = self.refined.clone();
+            if !request.may_read_page_indexes() {
+                let snapshot = request.clone();
+                return io
+                    .compute(move |_| {
+                        Self::lower_with_pruning(
+                            &layout,
+                            id,
+                            row_count,
+                            base_pi,
+                            layout.projected_leaves.as_deref(),
+                            &snapshot,
+                        )
+                    })
+                    .await;
+            }
+
+            enum Prepared {
+                Done(Arc<Plan>),
+                Fetch {
+                    read: Box<crate::page_index::IndexRead>,
+                    later: Vec<usize>,
+                    more_proofs: bool,
+                    cold: bool,
+                    completed: Vec<usize>,
+                    projected: Vec<usize>,
+                },
+            }
+
+            let pages = Arc::clone(&self.pages);
+            let mut completed = self.completed.clone();
+            let snapshot = request.clone();
+            let scheduler = Arc::clone(io.scheduler());
+            let prepared = io
+                .compute(move |ctx| {
+                    let batch = pages.select_batch(
+                        &layout.metadata,
+                        base_pi.as_deref(),
+                        &layout.schema_map,
+                        &snapshot,
+                        id,
+                        layout.positions.len(),
+                        layout.builder.morsels,
+                        &completed,
+                    );
+                    if batch.proofs.is_empty() && batch.fields.is_empty() {
+                        return Self::lower_with_pruning(
+                            &layout,
+                            id,
+                            row_count,
+                            base_pi,
+                            Some(&batch.projected),
+                            &snapshot,
+                        )
+                        .map(Prepared::Done);
+                    }
+                    if batch.more_proofs || !batch.later.is_empty() {
+                        completed.extend_from_slice(&batch.proofs);
+                        completed.sort_unstable();
+                        completed.dedup();
+                    }
+                    let optional = if batch.more_proofs {
+                        &[][..]
+                    } else {
+                        &batch.later
+                    };
+                    let read = pages.group_read(
+                        layout.builder.object_id,
+                        layout.builder.file_len,
+                        &layout.metadata,
+                        base_pi.as_ref(),
+                        id,
+                        batch.proofs,
+                        batch.fields,
+                        optional,
+                    )?;
+                    let Some(read) = read else {
+                        // All selected leaves are already decoded in `base_pi`.
+                        let satisfied = !batch.more_proofs
+                            && pages.satisfied_offsets(
+                                &layout.metadata,
+                                base_pi.as_ref(),
+                                id,
+                                &batch.later,
+                            );
+                        if satisfied {
+                            return Self::lower_with_pruning(
+                                &layout,
                                 id,
                                 row_count,
-                                pages: Arc::new(pages),
-                                refined: page_index,
-                            };
-                            zones.before_refinement(
-                                Arc::new(Plan::Lazy(Arc::new(next))),
+                                base_pi,
+                                Some(&batch.projected),
                                 &snapshot,
-                                ctx,
                             )
-                        })
-                        .await;
-                }
-                (page_index, Some(Arc::<[usize]>::from(leaves.offset)))
-            } else {
-                (base_pi.cloned(), layout.projected_leaves.clone())
+                            .map(Prepared::Done);
+                        }
+                        let zones = layout.zones(id, &layout.metadata, base_pi.clone());
+                        let next = PendingPages {
+                            layout,
+                            id,
+                            row_count,
+                            pages,
+                            refined: base_pi,
+                            completed,
+                        };
+                        return zones
+                            .before_refinement(Arc::new(Plan::Lazy(Arc::new(next))), &snapshot, ctx)
+                            .map(Prepared::Done);
+                    };
+                    if read.is_local() {
+                        // Resident tail decode short-circuits on the same compute turn.
+                        let provider = read.indexes(Vec::new(), &ResidentBytes::new(&scheduler))?;
+                        let satisfied = !batch.more_proofs
+                            && pages.satisfied_offsets(
+                                &layout.metadata,
+                                provider.as_ref(),
+                                id,
+                                &batch.later,
+                            );
+                        if satisfied {
+                            return Self::lower_with_pruning(
+                                &layout,
+                                id,
+                                row_count,
+                                provider,
+                                Some(&batch.projected),
+                                &snapshot,
+                            )
+                            .map(Prepared::Done);
+                        }
+                        let zones = layout.zones(id, &layout.metadata, provider.clone());
+                        let next = PendingPages {
+                            layout,
+                            id,
+                            row_count,
+                            pages,
+                            refined: provider,
+                            completed,
+                        };
+                        return zones
+                            .before_refinement(Arc::new(Plan::Lazy(Arc::new(next))), &snapshot, ctx)
+                            .map(Prepared::Done);
+                    }
+                    Ok(Prepared::Fetch {
+                        read: Box::new(read),
+                        later: batch.later,
+                        more_proofs: batch.more_proofs,
+                        cold: batch.cold,
+                        completed,
+                        projected: batch.projected,
+                    })
+                })
+                .await?;
+
+            let Prepared::Fetch {
+                read,
+                later,
+                more_proofs,
+                cold,
+                completed,
+                projected,
+            } = prepared
+            else {
+                let Prepared::Done(plan) = prepared else {
+                    unreachable!()
+                };
+                return Ok(plan);
             };
-            io.compute(move |_| {
-                // Page indexes change locations, never the Arrow schema.
-                // Nested readers receive the enriched group metadata separately.
-                let group = layout.zones(id, &layout.metadata, page_index.clone());
-                layout.windows(
+
+            if cold {
+                self.pages.announce_neighbors(
+                    self.layout.builder.object_id,
+                    &self.layout.metadata,
+                    &self.layout.positions,
                     id,
-                    &layout.metadata,
-                    page_index,
-                    projected.as_deref(),
-                    group,
-                    true,
-                    None,
-                )
+                    &later,
+                    io,
+                );
+            }
+            let page_index = io.fetch_decode(*read).await?;
+            let layout = Arc::clone(&self.layout);
+            let pages = Arc::clone(&self.pages);
+            let snapshot = request.clone();
+            io.compute(move |ctx| {
+                let satisfied = !more_proofs
+                    && pages.satisfied_offsets(&layout.metadata, page_index.as_ref(), id, &later);
+                if satisfied {
+                    return Self::lower_with_pruning(
+                        &layout,
+                        id,
+                        row_count,
+                        page_index,
+                        Some(&projected),
+                        &snapshot,
+                    );
+                }
+                let zones = layout.zones(id, &layout.metadata, page_index.clone());
+                let next = PendingPages {
+                    layout,
+                    id,
+                    row_count,
+                    pages,
+                    refined: page_index,
+                    completed,
+                };
+                zones.before_refinement(Arc::new(Plan::Lazy(Arc::new(next))), &snapshot, ctx)
             })
             .await
         })

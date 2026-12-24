@@ -37,7 +37,7 @@ impl ValueBound {
 
     // Combining lower bounds takes their minimum, upper bounds their maximum.
     // Only the merge law is shared with exact extrema.
-    pub(super) fn merge_function(&self) -> AggregateFnRef {
+    pub(crate) fn merge_function(&self) -> AggregateFnRef {
         let opts = NumericalAggregateOpts::skip_nans();
         if self.upper {
             Max.bind(opts)

@@ -4,12 +4,8 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use lance_encoding::EncodingsIo;
 use parking_lot::Mutex;
-use scandal::{
-    io::{
-        ByteRead, FetchPriority, IoScope, IoSession, ObjectId, ReadBatch, ReadBatchBuilder,
-        ReadTarget,
-    },
-    plan::IoContext,
+use scandal::io::{
+    ByteRead, FetchPriority, IoScope, IoSession, ObjectId, ReadBatch, ReadBatchBuilder, ReadTarget,
 };
 use std::{ops::Range, sync::Arc};
 use tokio::sync::OnceCell;
@@ -208,29 +204,4 @@ impl EncodingsIo for Reads {
                 .collect()
         })
     }
-}
-
-pub(crate) async fn fetch(
-    io: &mut IoContext<'_>,
-    object: ObjectId,
-    limit: u64,
-    ranges: &[Range<u64>],
-) -> VortexResult<Vec<Bytes>> {
-    if ranges.is_empty() {
-        return Ok(Vec::new());
-    }
-    let targets = ranges
-        .iter()
-        .map(|r| target(object, limit, r))
-        .collect::<VortexResult<Vec<_>>>()?;
-    io.submit_fetch(targets, FetchPriority::Normal)
-        .wait()
-        .await?
-        .into_iter()
-        .map(|buffer| {
-            let bytes = buffer.try_into_host_sync()?.into_bytes();
-            vortex_ensure!(!bytes.is_empty(), "Empty Lance metadata response");
-            Ok(bytes)
-        })
-        .collect()
 }

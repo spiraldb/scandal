@@ -6,7 +6,6 @@ use crate::io::{
 };
 use crate::kernel::morsel::DEFAULT_WORKERS;
 use crate::plan::ReadBuffers;
-use futures::{StreamExt, TryStreamExt, stream};
 pub use opening::{BlockLookahead, OpeningBlocks};
 use std::sync::Arc;
 use vortex_buffer::ByteBuffer;
@@ -149,11 +148,10 @@ impl<'a> IoContext<'a> {
     where
         F: Future<Output = VortexResult<()>>,
     {
-        stream::iter(items)
-            .map(|item| operation(item, self.child_scope()))
-            .buffer_unordered(self.admission_width(Some(request)))
-            .try_collect()
-            .await
+        Self::try_collect_children(items, self.admission_width(Some(request)), |item| {
+            operation(item, self.child_scope())
+        })
+        .await
     }
 
     /// Register a physical object for this execution before requesting its bytes.
@@ -237,7 +235,7 @@ impl<'a> IoContext<'a> {
         self.submit_fetches(targets, priority, false)
     }
 
-    fn submit_fetches<T: IntoIterator<Item = ReadTarget>>(
+    pub(crate) fn submit_fetches<T: IntoIterator<Item = ReadTarget>>(
         &mut self,
         targets: T,
         priority: crate::io::FetchPriority,

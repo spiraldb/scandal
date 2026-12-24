@@ -1,7 +1,7 @@
 //! Parquet split-block Bloom filters. The footer advertises each filter.
 //! Only a worker evaluating an admitted offer may fetch it.
 
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::sync::Arc;
 
 use arrow_schema::DataType;
@@ -13,12 +13,15 @@ use parquet::bloom_filter::{BITSET_MAX_LENGTH, Sbbf, SbbfPushDecoder};
 use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
 use parquet::schema::types::ColumnDescPtr;
 use rustc_hash::FxHashMap;
+use vortex_array::ExecutionCtx;
+use vortex_array::buffer::BufferHandle;
 use vortex_array::expr::BoundExpression;
+use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 
 use scandal::compile::MembershipClause;
-use scandal::format::IndexProbeCounters;
-use scandal::io::{FetchPriority, ObjectId};
+use scandal::format::{FetchDecode, IndexProbeCounters, ResidentBytes, RetainedTail};
+use scandal::io::{FetchPriority, ObjectId, ReadTarget};
 use scandal::plan::{EvidenceCost, FieldOrdinal, IoContext};
 use scandal::sync::{FlightAcquire, FlightLeader, FlightPoll, FlightTable};
 
@@ -167,18 +170,31 @@ impl ParquetBloomStore {
             .is_some_and(|(t, _)| t.start <= range.start && range.end <= t.end)
     }
 
-    fn slice_from_tail(&self, ranges: &[Range<u64>]) -> Option<Vec<Bytes>> {
-        let (tail_range, tail_bytes) = self.tail.as_ref()?;
-        let mut out = Vec::with_capacity(ranges.len());
-        for range in ranges {
-            if range.start < tail_range.start || range.end > tail_range.end {
-                return None;
+    fn probe_cost(
+        &self,
+        cache: &SbbfCacheMap,
+        group: usize,
+        probe: &BloomProbe,
+    ) -> Option<EvidenceCost> {
+        match cache.get(&(group, probe.leaf)) {
+            Some(None) => None,
+            Some(Some(_)) => Some(EvidenceCost::InMemory),
+            None => {
+                let in_tail = self
+                    .metadata
+                    .column_chunk(group, probe.leaf)
+                    .ok()
+                    .and_then(Self::known_filter_range)
+                    .is_some_and(|r| self.in_tail(&r));
+                if in_tail {
+                    Some(EvidenceCost::InMemory)
+                } else {
+                    Some(EvidenceCost::RequiresIo {
+                        estimated_bytes: probe.bytes,
+                    })
+                }
             }
-            let s = usize::try_from(range.start - tail_range.start).ok()?;
-            let e = usize::try_from(range.end - tail_range.start).ok()?;
-            out.push(tail_bytes.slice(s..e));
         }
-        Some(out)
     }
 
     pub(crate) fn membership_leaf(
@@ -289,18 +305,10 @@ impl ParquetBloomStore {
     ) -> Option<EvidenceCost> {
         let cache = self.cache.read();
         let estimated_bytes = Self::probes(&self.metadata, group, schema, predicate)
-            .filter_map(|probe| match cache.get(&(group, probe.leaf)) {
-                Some(None) => None,
-                Some(Some(_)) => Some(0),
-                None => {
-                    let in_tail = self
-                        .metadata
-                        .column_chunk(group, probe.leaf)
-                        .ok()
-                        .and_then(Self::known_filter_range)
-                        .is_some_and(|r| self.in_tail(&r));
-                    Some(if in_tail { 0 } else { probe.bytes })
-                }
+            .filter_map(|probe| self.probe_cost(&cache, group, &probe))
+            .map(|cost| match cost {
+                EvidenceCost::InMemory => 0,
+                EvidenceCost::RequiresIo { estimated_bytes } => estimated_bytes,
             })
             .reduce(usize::saturating_add)?;
         Some(if estimated_bytes == 0 {
@@ -422,11 +430,16 @@ impl ParquetBloomStore {
         let metadata = Arc::clone(&self.metadata);
         let schema = schema.clone();
         let predicate = predicate.clone();
-        let probes = io
+        let mut probes = io
             .compute(move |_| {
                 Ok(Self::probes(&metadata, group, &schema, &predicate).collect::<Vec<_>>())
             })
             .await?;
+        {
+            let cache = self.cache.read();
+            probes.retain(|probe| self.probe_cost(&cache, group, probe).is_some());
+            probes.sort_by_key(|probe| self.probe_cost(&cache, group, probe));
+        }
         let leaves: Vec<usize> = probes.iter().map(|p| p.leaf).collect();
         self.announce_sibling_blooms(group, &leaves, io);
 
@@ -535,55 +548,133 @@ impl ParquetBloomStore {
         let Some(budget) = Self::filter_bytes(chunk) else {
             return Ok(None);
         };
-        let mut remaining = budget as u64;
-        let filter = if let Ok(Some(mut decoder)) = SbbfPushDecoder::try_new(chunk) {
-            // Without input the decoder can only name its first range.
-            // Every turn with bytes (including an older writer's header)
-            // runs on compute. Only completed filters enter the cache.
-            let mut step = decoder.try_decode();
-            loop {
-                match step {
-                    Ok(DecodeResult::Data(filter)) => break Some(Arc::new(filter)),
-                    Ok(DecodeResult::NeedsData(ranges)) => {
-                        let requested = ranges.iter().try_fold(0_u64, |sum, range| {
-                            sum.checked_add(range.end.checked_sub(range.start)?)
-                        });
-                        let Some(after) = requested.and_then(|bytes| remaining.checked_sub(bytes))
-                        else {
-                            break None;
-                        };
-                        remaining = after;
-                        if let Some(len) = io.scheduler().object_len(self.object_id)
-                            && ranges.iter().any(|range| range.end > len)
-                        {
-                            break None;
-                        }
-                        let bufs = if let Some(tail_bufs) = self.slice_from_tail(&ranges) {
-                            tail_bufs
-                        } else {
-                            ParquetRangeSlicer::fetch_ranges(
-                                self.object_id,
-                                &ranges,
-                                FetchPriority::Normal,
-                                io,
-                            )
-                            .await?
-                        };
-                        (decoder, step) = io
-                            .compute(move |_| {
-                                decoder.push_ranges(ranges, bufs).map_err(pq_err)?;
-                                let step = decoder.try_decode();
-                                Ok((decoder, step))
-                            })
-                            .await?;
-                    }
-                    Ok(DecodeResult::Finished) | Err(_) => break None,
-                }
-            }
-        } else {
-            None
+        let Ok(Some(decoder)) = SbbfPushDecoder::try_new(chunk) else {
+            return Ok(None);
         };
-        Ok(filter)
+        let object = self.object_id;
+        let extent = io.scheduler().object_len(object);
+        let tail = self.tail.clone();
+        io.discover(move |_| BloomRead::start(object, extent, tail, budget as u64, decoder))
+            .await
+    }
+}
+
+struct BloomRead {
+    object: ObjectId,
+    extent: Option<u64>,
+    tail: Option<(Range<u64>, Bytes)>,
+    remaining: u64,
+    decoder: SbbfPushDecoder,
+    ranges: Vec<Range<u64>>,
+    missing: Vec<Range<u64>>,
+    targets: Vec<ReadTarget>,
+}
+
+impl BloomRead {
+    fn start(
+        object: ObjectId,
+        extent: Option<u64>,
+        tail: Option<(Range<u64>, Bytes)>,
+        remaining: u64,
+        decoder: SbbfPushDecoder,
+    ) -> VortexResult<ControlFlow<Option<Arc<Sbbf>>, Self>> {
+        Self {
+            object,
+            extent,
+            tail,
+            remaining,
+            decoder,
+            ranges: Vec::new(),
+            missing: Vec::new(),
+            targets: Vec::new(),
+        }
+        .advance()
+    }
+
+    fn tail_view(&self, ranges: &[Range<u64>]) -> RetainedTail {
+        if let Some((tail_range, bytes)) = &self.tail
+            && ranges.iter().all(|r| r.end <= tail_range.end)
+        {
+            return RetainedTail::new(self.object, tail_range.start, bytes.clone());
+        }
+        RetainedTail::new(self.object, u64::MAX, Bytes::new())
+    }
+
+    fn advance(mut self) -> VortexResult<ControlFlow<Option<Arc<Sbbf>>, Self>> {
+        match self.decoder.try_decode() {
+            Ok(DecodeResult::Data(filter)) => Ok(ControlFlow::Break(Some(Arc::new(filter)))),
+            Ok(DecodeResult::NeedsData(ranges)) => {
+                let requested = ranges.iter().try_fold(0_u64, |sum, range| {
+                    sum.checked_add(range.end.checked_sub(range.start)?)
+                });
+                let Some(after) = requested.and_then(|bytes| self.remaining.checked_sub(bytes))
+                else {
+                    return Ok(ControlFlow::Break(None));
+                };
+                if let Some(len) = self.extent
+                    && ranges.iter().any(|range| range.end > len)
+                {
+                    return Ok(ControlFlow::Break(None));
+                }
+                let tail = self.tail_view(&ranges);
+                let mut missing = Vec::new();
+                for range in &ranges {
+                    let Ok(opt) = tail.missing_range(range.clone()) else {
+                        return Ok(ControlFlow::Break(None));
+                    };
+                    if let Some(miss) = opt {
+                        missing.push(miss);
+                    }
+                }
+                self.targets = ParquetRangeSlicer::build_targets(self.object, &missing)?;
+                self.remaining = after;
+                self.ranges = ranges;
+                self.missing = missing;
+                Ok(ControlFlow::Continue(self))
+            }
+            Ok(DecodeResult::Finished) | Err(_) => Ok(ControlFlow::Break(None)),
+        }
+    }
+}
+
+impl FetchDecode for BloomRead {
+    type Output = ControlFlow<Option<Arc<Sbbf>>, Self>;
+
+    fn targets(&self) -> &[ReadTarget] {
+        &self.targets
+    }
+
+    fn extent(&self) -> Option<(ObjectId, u64)> {
+        Some((self.object, self.extent?))
+    }
+
+    fn priority(&self) -> FetchPriority {
+        FetchPriority::Normal
+    }
+
+    fn decode(
+        mut self,
+        buffers: Vec<BufferHandle>,
+        _: &ResidentBytes<'_>,
+        _: &mut ExecutionCtx,
+    ) -> VortexResult<Self::Output> {
+        let fetched = ParquetRangeSlicer::slice_ranges(
+            &self.missing,
+            std::mem::take(&mut self.targets),
+            buffers,
+        )?;
+        let tail = self.tail_view(&self.ranges);
+        let mut fetched_handles = fetched
+            .into_iter()
+            .map(|bytes| BufferHandle::new_host(ByteBuffer::from(bytes)));
+        let mut resolved = Vec::with_capacity(self.ranges.len());
+        for range in &self.ranges {
+            resolved.push(tail.resolve(range.clone(), &mut fetched_handles)?);
+        }
+        let ranges = std::mem::take(&mut self.ranges);
+        self.missing.clear();
+        self.decoder.push_ranges(ranges, resolved).map_err(pq_err)?;
+        self.advance()
     }
 }
 

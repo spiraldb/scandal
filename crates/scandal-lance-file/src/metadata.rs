@@ -15,11 +15,19 @@ use lance_file::{
     versions::physical_column_count,
 };
 use prost::Message;
-use scandal::{format::FooterLayout, io::ObjectId, plan::IoContext};
-use std::{ops::Range, sync::Arc};
+use scandal::{
+    format::{FetchDecode, FooterLayout, ResidentBytes, RetainedTail},
+    io::{FetchPriority, ObjectId, ReadTarget},
+    plan::IoContext,
+};
+use std::{
+    ops::{ControlFlow, Range},
+    sync::Arc,
+};
+use vortex_array::{ExecutionCtx, buffer::BufferHandle};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
-use crate::{external, io::fetch};
+use crate::external;
 
 pub(crate) const LAYOUT: FooterLayout = FooterLayout::Transfer { minimum: 40 };
 
@@ -29,7 +37,8 @@ pub(crate) struct Directory {
     pub rows: u64,
     pub data_end: u64,
     pub columns: Vec<Range<u64>>,
-    tail_start: u64,
+    size: u64,
+    column_end: u64,
     tail: Bytes,
 }
 
@@ -52,12 +61,17 @@ impl Directory {
             rows: self.rows,
             data_end: self.data_end,
             columns: self.columns.clone(),
-            tail_start: self.tail_start + self.tail.len() as u64,
+            size: self.size,
+            column_end: self.column_end,
             tail: Bytes::new(),
         }
     }
 
     pub async fn open(id: ObjectId, io: &mut IoContext<'_>) -> VortexResult<(Self, Schema)> {
+        let retain = io
+            .scheduler()
+            .budget()
+            .is_none_or(|b| b.allows_file_retention());
         let tail = io
             .read_footer_tail(id, LAYOUT, None, None)
             .await?
@@ -66,6 +80,47 @@ impl Directory {
             .scheduler()
             .object_len(id)
             .ok_or_else(|| vortex_err!("Missing Lance file length"))?;
+        io.discover(move |_| Opening::start(id, size, tail, retain))
+            .await
+    }
+
+    fn opening_tail(&self, id: ObjectId) -> RetainedTail {
+        RetainedTail::new(id, self.size - self.tail.len() as u64, self.tail.clone())
+    }
+
+    pub async fn load(
+        self: &Arc<Self>,
+        id: ObjectId,
+        io: &mut IoContext<'_>,
+        field: Arc<crate::Field>,
+    ) -> VortexResult<Vec<Arc<ColumnInfo>>> {
+        let directory = Arc::clone(self);
+        io.resolve_decode(move |_| ColumnRead::new(directory, id, field))
+            .await
+    }
+}
+
+enum Section {
+    Offsets { count: u32 },
+    Schema,
+}
+
+struct Opening {
+    directory: Directory,
+    id: ObjectId,
+    retain: bool,
+    section: Section,
+    range: Range<u64>,
+    targets: Option<ReadTarget>,
+}
+
+impl Opening {
+    fn start(
+        id: ObjectId,
+        size: u64,
+        tail: Bytes,
+        retain: bool,
+    ) -> VortexResult<ControlFlow<(Directory, Schema), Self>> {
         vortex_ensure!(
             tail.len() >= 40 && size >= tail.len() as u64,
             "Truncated Lance footer"
@@ -93,23 +148,81 @@ impl Directory {
             "Invalid Lance offset directory or missing schema"
         );
 
-        let mut directory = Self {
+        let directory = Directory {
             version,
             rows: 0,
             data_end,
             columns: vec![],
-            tail_start: size - tail.len() as u64,
+            size,
+            column_end: cmo,
             tail,
         };
-        let mut offsets = directory.read(id, io, cmo..gbo + 16).await?;
-        for _ in 0..count {
-            directory
-                .columns
-                .push(descriptor(&mut offsets, data_end..cmo)?);
+        Self::request(
+            directory,
+            id,
+            retain,
+            Section::Offsets { count },
+            cmo..gbo + 16,
+        )
+    }
+
+    fn request(
+        directory: Directory,
+        id: ObjectId,
+        retain: bool,
+        section: Section,
+        range: Range<u64>,
+    ) -> VortexResult<ControlFlow<(Directory, Schema), Self>> {
+        let targets = directory.opening_tail(id).missing(range.clone())?;
+        Ok(ControlFlow::Continue(Self {
+            directory,
+            id,
+            retain,
+            section,
+            range,
+            targets,
+        }))
+    }
+}
+
+impl FetchDecode for Opening {
+    type Output = ControlFlow<(Directory, Schema), Self>;
+
+    fn extent(&self) -> Option<(ObjectId, u64)> {
+        Some((self.id, self.directory.size))
+    }
+
+    fn targets(&self) -> &[ReadTarget] {
+        self.targets.as_slice()
+    }
+
+    fn decode(
+        self,
+        buffers: Vec<BufferHandle>,
+        _: &ResidentBytes<'_>,
+        _: &mut ExecutionCtx,
+    ) -> VortexResult<Self::Output> {
+        let Self {
+            mut directory,
+            id,
+            retain,
+            section,
+            range,
+            ..
+        } = self;
+        let tail = directory.opening_tail(id);
+        let mut bytes = tail.resolve(range.clone(), &mut buffers.into_iter())?;
+        if let Section::Offsets { count } = section {
+            let cmo = range.start;
+            for _ in 0..count {
+                directory
+                    .columns
+                    .push(descriptor(&mut bytes, directory.data_end..cmo)?);
+            }
+            let schema = descriptor(&mut bytes, 0..directory.data_end)?;
+            return Self::request(directory, id, retain, Section::Schema, schema);
         }
-        let schema_range = descriptor(&mut offsets, 0..data_end)?;
-        let file = pb::FileDescriptor::decode(directory.read(id, io, schema_range).await?)
-            .map_err(external)?;
+        let file = pb::FileDescriptor::decode(bytes).map_err(external)?;
         directory.rows = file.length;
         let schema = file
             .schema
@@ -119,102 +232,64 @@ impl Directory {
             metadata: schema.metadata,
         })
         .map_err(external)?;
-        // Retain only column metadata already covered by the opening read.
-        let start = directory.tail_start.max(data_end).min(cmo);
-        directory.tail = if start < cmo {
+        // Retain only the detached part of the opening transfer containing column
+        // messages when the host budget allows file-lifetime retention.
+        let start = tail.start().max(directory.data_end);
+        directory.tail = if retain && start < directory.column_end {
             Bytes::copy_from_slice(
-                &directory.tail[usize::try_from(start - directory.tail_start)?
-                    ..usize::try_from(cmo - directory.tail_start)?],
+                &tail.resolve(start..directory.column_end, &mut std::iter::empty())?,
             )
         } else {
             Bytes::new()
         };
-        directory.tail_start = start;
-        Ok((directory, schema))
+        Ok(ControlFlow::Break((directory, schema)))
     }
+}
 
-    async fn read(
-        &self,
-        id: ObjectId,
-        io: &mut IoContext<'_>,
-        range: Range<u64>,
-    ) -> VortexResult<Bytes> {
-        if range.start >= self.tail_start {
-            vortex_ensure!(
-                range.end <= self.tail_start + self.tail.len() as u64,
-                "Invalid Lance tail range"
-            );
-            return Ok(self.tail.slice(
-                usize::try_from(range.start - self.tail_start)?
-                    ..usize::try_from(range.end - self.tail_start)?,
-            ));
-        }
-        Ok(fetch(io, id, range.end, &[range]).await?.remove(0))
-    }
+struct ColumnRead {
+    directory: Arc<Directory>,
+    id: ObjectId,
+    tail: RetainedTail,
+    ranges: Vec<Range<u64>>,
+    targets: Vec<ReadTarget>,
+    field: Arc<crate::Field>,
+}
 
-    pub async fn load(
-        &self,
+impl ColumnRead {
+    fn new(
+        directory: Arc<Directory>,
         id: ObjectId,
-        io: &mut IoContext<'_>,
-        indices: &[u32],
-        schema: &Schema,
-    ) -> VortexResult<Vec<Arc<ColumnInfo>>> {
-        let ranges = indices
+        field: Arc<crate::Field>,
+    ) -> VortexResult<Self> {
+        let tail = RetainedTail::new(
+            id,
+            directory.column_end - directory.tail.len() as u64,
+            directory.tail.clone(),
+        );
+        let ranges = field
+            .indices
             .iter()
             .map(|&index| {
-                self.columns
+                directory
+                    .columns
                     .get(index as usize)
                     .cloned()
                     .ok_or_else(|| vortex_err!("Invalid Lance column {index}"))
             })
             .collect::<VortexResult<Vec<_>>>()?;
-        let missing = ranges
+        let targets = ranges
             .iter()
-            .filter(|r| r.start < self.tail_start)
             .cloned()
-            .collect::<Vec<_>>();
-        let mut fetched = fetch(io, id, self.tail_start + self.tail.len() as u64, &missing)
-            .await?
-            .into_iter();
-        // Lance's exact per-version grammar validators are private. Give its
-        // public mini-file parser a compact directory containing just the
-        // requested metadata. Page offsets still address the original file.
-        let mut bytes = BytesMut::new();
-        let mut offsets = BytesMut::new();
-        for range in ranges {
-            let message = if range.start < self.tail_start {
-                fetched
-                    .next()
-                    .ok_or_else(|| vortex_err!("Missing Lance metadata"))?
-            } else {
-                self.read(id, io, range).await?
-            };
-            offsets.put_u64_le(bytes.len() as u64);
-            offsets.put_u64_le(message.len() as u64);
-            bytes.extend_from_slice(&message);
-        }
-        let cmo = bytes.len() as u64;
-        bytes.extend_from_slice(&offsets);
-        let gbo = bytes.len() as u64;
-        bytes.put_u64_le(0);
-        bytes.put_u64_le(cmo);
-        bytes.put_u64_le(gbo);
-        bytes.put_u32_le(0);
-        bytes.put_u32_le(u32::try_from(indices.len())?);
-        let (major, minor) = self.version.to_embedded_footer_numbers();
-        bytes.put_u16_le(major);
-        bytes.put_u16_le(minor);
-        bytes.extend_from_slice(MAGIC);
-        let schema = schema.clone();
-        let rows = self.rows;
-        let version = self.version;
-        io.compute(move |_| {
-            let batch =
-                EncodedBatch::try_from_mini_lance(bytes.freeze(), &schema).map_err(external)?;
-            Self::check_rows(version, &schema.fields[0], &batch.page_table, rows)?;
-            Ok(batch.page_table)
+            .filter_map(|range| tail.missing(range).transpose())
+            .collect::<VortexResult<Vec<_>>>()?;
+        Ok(Self {
+            directory,
+            id,
+            tail,
+            ranges,
+            targets,
+            field,
         })
-        .await
     }
 
     // Struct children share their parent's row domain. Stop at list
@@ -260,5 +335,62 @@ impl Directory {
             }
         }
         Ok(())
+    }
+}
+
+impl FetchDecode for ColumnRead {
+    type Output = Vec<Arc<ColumnInfo>>;
+
+    fn targets(&self) -> &[ReadTarget] {
+        &self.targets
+    }
+
+    fn extent(&self) -> Option<(ObjectId, u64)> {
+        Some((self.id, self.directory.size))
+    }
+
+    fn priority(&self) -> FetchPriority {
+        FetchPriority::Normal
+    }
+
+    fn decode(
+        self,
+        buffers: Vec<BufferHandle>,
+        _: &ResidentBytes<'_>,
+        _: &mut ExecutionCtx,
+    ) -> VortexResult<Self::Output> {
+        let mut buffers = buffers.into_iter();
+        // Lance's exact per-version grammar validators are private. Give its
+        // public mini-file parser a compact directory containing just the
+        // requested metadata. Page offsets still address the original file.
+        let mut bytes = BytesMut::new();
+        let mut offsets = BytesMut::new();
+        for range in self.ranges {
+            let message = self.tail.resolve(range, &mut buffers)?;
+            offsets.put_u64_le(bytes.len() as u64);
+            offsets.put_u64_le(message.len() as u64);
+            bytes.extend_from_slice(&message);
+        }
+        let cmo = bytes.len() as u64;
+        bytes.extend_from_slice(&offsets);
+        let gbo = bytes.len() as u64;
+        bytes.put_u64_le(0);
+        bytes.put_u64_le(cmo);
+        bytes.put_u64_le(gbo);
+        bytes.put_u32_le(0);
+        bytes.put_u32_le(u32::try_from(self.field.indices.len())?);
+        let (major, minor) = self.directory.version.to_embedded_footer_numbers();
+        bytes.put_u16_le(major);
+        bytes.put_u16_le(minor);
+        bytes.extend_from_slice(MAGIC);
+        let schema = &self.field.schema;
+        let batch = EncodedBatch::try_from_mini_lance(bytes.freeze(), schema).map_err(external)?;
+        Self::check_rows(
+            self.directory.version,
+            &schema.fields[0],
+            &batch.page_table,
+            self.directory.rows,
+        )?;
+        Ok(batch.page_table)
     }
 }

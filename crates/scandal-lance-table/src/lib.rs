@@ -6,19 +6,20 @@ mod deletes;
 mod fragment;
 
 use hashbrown::HashSet;
+use std::ops::Range;
 use std::sync::Arc;
 
-use bytes::Buf;
-use lance_core::cache::LanceCache;
+use bytes::{Buf, Bytes};
 use lance_table::feature_flags::ensure_can_read_manifest;
 use lance_table::format::{MAGIC, Manifest, pb};
 use lance_table::io::commit::ManifestNamingScheme;
 use prost::Message;
-use scandal::format::FooterLayout;
-use scandal::io::{ByteRead, ObjectId, ObjectSpec, ReadTarget};
+use scandal::format::{FetchDecode, FooterLayout, ResidentBytes, RetainedTail};
+use scandal::io::{ObjectId, ObjectSpec, ReadTarget};
 use scandal::plan::{IoContext, Plan};
-use scandal_lance_file::{DEFAULT_LANCE_CACHE_BYTES, schema_dtype};
-use vortex_buffer::ByteBuffer;
+use scandal_lance_file::schema_dtype;
+use vortex_array::ExecutionCtx;
+use vortex_array::buffer::BufferHandle;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use crate::fragment::FragmentNode;
@@ -66,11 +67,10 @@ impl LanceTable {
         ensure_can_read_manifest(&snapshot).map_err(|e| vortex_err!("Lance snapshot: {e}"))?;
         let dtype = schema_dtype(&snapshot.schema)?;
         let schema = Arc::new(snapshot.schema);
-        let cache = Arc::new(LanceCache::with_capacity(DEFAULT_LANCE_CACHE_BYTES));
         let parts = snapshot
             .fragments
             .iter()
-            .map(|fragment| FragmentNode::plan(fragment, &schema, &dtype, &cache, &resolve))
+            .map(|fragment| FragmentNode::plan(fragment, &schema, &dtype, &resolve))
             .collect::<VortexResult<Vec<_>>>()?;
         Ok(Self {
             version: snapshot.version,
@@ -107,30 +107,35 @@ async fn read_manifest(spec: &ObjectSpec, io: &mut IoContext<'_>) -> VortexResul
             None,
         )
         .await?;
-    vortex_ensure!(
-        tail.len() >= 20 && tail.ends_with(MAGIC),
-        "invalid Lance manifest trailer"
-    );
     let end = io
         .scheduler()
         .object_len(id)
         .ok_or_else(|| vortex_err!("unknown Lance manifest length"))?;
-    let offset = (&tail[tail.len() - 16..]).get_u64_le();
-    let length = end
-        .checked_sub(offset)
-        .filter(|n| *n >= 20 && *n <= u64::from(u32::MAX) + 20)
-        .ok_or_else(|| vortex_err!("invalid Lance manifest offset"))?;
-    let prefix = read_prefix(io, id, offset, length, tail.len()).await?;
-    io.compute(move |_| {
-        let suffix = &tail[tail.len().saturating_sub(usize::try_from(length)?)..tail.len() - 16];
-        let mut bytes = prefix.as_deref().unwrap_or_default().chain(suffix);
+    io.resolve_decode(move |_| {
         vortex_ensure!(
-            bytes.remaining() >= 4 && bytes.get_u32_le() as usize == bytes.remaining(),
-            "invalid Lance manifest length"
+            tail.len() >= 20 && tail.ends_with(MAGIC),
+            "invalid Lance manifest trailer"
         );
-        let proto =
-            pb::Manifest::decode(bytes).map_err(|e| vortex_err!("Lance manifest protobuf: {e}"))?;
-        checked_manifest(proto)
+        let offset = (&tail[tail.len() - 16..]).get_u64_le();
+        let length = end
+            .checked_sub(offset)
+            .filter(|n| *n >= 20 && *n <= u64::from(u32::MAX) + 20)
+            .ok_or_else(|| vortex_err!("invalid Lance manifest offset"))?;
+        MessageRead::new(
+            id,
+            end,
+            tail.into_bytes(),
+            offset..offset + (length - 16),
+            |mut bytes| {
+                vortex_ensure!(
+                    bytes.remaining() >= 4 && bytes.get_u32_le() as usize == bytes.remaining(),
+                    "invalid Lance manifest length"
+                );
+                let proto = pb::Manifest::decode(bytes)
+                    .map_err(|e| vortex_err!("Lance manifest protobuf: {e}"))?;
+                checked_manifest(proto)
+            },
+        )
     })
     .await
 }
@@ -162,27 +167,65 @@ fn checked_manifest(proto: pb::Manifest) -> VortexResult<Manifest> {
     Manifest::try_from(proto).map_err(|e| vortex_err!("Lance manifest: {e}"))
 }
 
-// A suffix probe establishes object length. Retain those bytes and request
-// just the uncovered prefix of the message, even for large deletion files.
-async fn read_prefix(
-    io: &mut IoContext<'_>,
+// Manifest messages and deletion files both need at most one more range
+// after the length probe. Keep their parsers on the compute executor.
+pub(crate) struct MessageRead<F> {
     id: ObjectId,
-    offset: u64,
-    length: u64,
-    tail: usize,
-) -> VortexResult<Option<ByteBuffer>> {
-    let missing = length.saturating_sub(tail as u64);
-    if missing == 0 {
-        return Ok(None);
+    end: u64,
+    range: Range<u64>,
+    tail: RetainedTail,
+    target: Option<ReadTarget>,
+    parse: F,
+}
+
+impl<F> MessageRead<F> {
+    pub(crate) fn new<T>(
+        id: ObjectId,
+        end: u64,
+        bytes: Bytes,
+        range: Range<u64>,
+        parse: F,
+    ) -> VortexResult<Self>
+    where
+        F: FnOnce(Bytes) -> VortexResult<T>,
+    {
+        let start = end
+            .checked_sub(bytes.len() as u64)
+            .ok_or_else(|| vortex_err!("Lance tail exceeds object length"))?;
+        let tail = RetainedTail::new(id, start, bytes);
+        let target = tail.missing(range.clone())?;
+        Ok(Self {
+            id,
+            end,
+            range,
+            tail,
+            target,
+            parse,
+        })
     }
-    let target = ReadTarget::new(id, ByteRead::range(offset, u32::try_from(missing)?));
-    let buffers = io.fetch([target]).await?;
-    let prefix = buffers
-        .get_index(0)
-        .and_then(|b| b.as_host_opt())
-        .filter(|bytes| bytes.len() as u64 == missing)
-        .ok_or_else(|| vortex_err!("missing Lance metadata bytes"))?;
-    Ok(Some(prefix.clone()))
+}
+
+impl<T: Send + 'static, F: FnOnce(Bytes) -> VortexResult<T> + Send + 'static> FetchDecode
+    for MessageRead<F>
+{
+    type Output = T;
+
+    fn extent(&self) -> Option<(ObjectId, u64)> {
+        Some((self.id, self.end))
+    }
+
+    fn targets(&self) -> &[ReadTarget] {
+        self.target.as_slice()
+    }
+
+    fn decode(
+        self,
+        buffers: Vec<BufferHandle>,
+        _: &ResidentBytes<'_>,
+        _: &mut ExecutionCtx,
+    ) -> VortexResult<T> {
+        (self.parse)(self.tail.resolve(self.range, &mut buffers.into_iter())?)
+    }
 }
 
 fn validate_path(path: &str) -> VortexResult<()> {

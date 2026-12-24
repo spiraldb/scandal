@@ -281,6 +281,7 @@ async fn lazy_puffin_dv_single_flight_and_preloaded_reuse() -> VortexResult<()> 
         length: blob_len,
     });
     let source = deletes.source(&shared_dv, 100, Some(3));
+    assert!(source.is_reusable_metadata());
     assert_eq!(source.preloaded(), PreloadedDeletes::Lazy);
 
     // 4 concurrent `fetch_deleted` callers on the same cold `LazyPuffinDv` must deduplicate

@@ -17,8 +17,21 @@
 //!
 //! Every method answers from metadata already in memory except those that take a [`IoContext`]; the
 //! sync ones run inside engine optimizer rules, which cannot wait for I/O.
+//!
+//! ## Fetch-decode dependencies
+//!
+//! A [`FetchDecode`] lists the required targets for one decode. Scandal
+//! submits them together and supplies the buffers in declaration order.
+//! A decoder can also inspect [`ResidentBytes`] for optional inputs that
+//! arrived with the transfer. Missing optional bytes create no demand.
+//!
+//! When decoding reveals another dependency, [`IoContext::discover`]
+//! drives the continuation. A parser returns [`std::ops::ControlFlow::Continue`]
+//! with the next batch or [`std::ops::ControlFlow::Break`] with the result.
+//! A [`RetainedTail`] lets a decoder reuse partial opening transfers.
 
 mod directory;
+mod fetch;
 mod file_plan;
 mod footer;
 mod index;
@@ -35,13 +48,14 @@ use futures::future::BoxFuture;
 use vortex_error::VortexResult;
 
 pub use self::directory::{Directory, FileCatalog, FileSchemaPolicy};
+pub use self::fetch::{FetchDecode, ResidentBytes, RetainedTail};
 pub use self::file_plan::ExpandedFile;
 pub use self::footer::FooterLayout;
 pub use self::index::{IndexProbeCounters, IndexProbeSnapshot};
 pub use self::parts::PlanPart;
 pub use self::request::{
-    ExpansionRequest, OrderedScanRequirement, PageIndexBatch, PageIndexPlan, PageIndexResidency,
-    ScanHints, ScanRequirements, ZonePruningCounters, ZoneRankingHint,
+    ExpansionRequest, OrderedScanRequirement, PageIndexPlan, ScanHints, ScanRequirements,
+    ZonePruningCounters, ZoneRankingHint,
 };
 pub(crate) use self::request::{OpenSnapshot, SubtreeRequest};
 pub use self::snapshot::DirectorySnapshot;

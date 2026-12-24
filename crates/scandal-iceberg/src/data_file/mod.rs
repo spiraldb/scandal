@@ -220,9 +220,14 @@ impl IcebergDataFile {
             }
             opened
         };
-        // A format may return a transient node bound to this scheduler.
-        // Only independently bindable metadata can survive the expansion.
-        if !opened.is_reusable_metadata() {
+        // A format may return a transient node bound to this scheduler, or the
+        // host budget may disallow cross-execution retention on reusable files.
+        let retain = opened.is_reusable_metadata()
+            && io
+                .scheduler()
+                .budget()
+                .is_none_or(|b| b.allows_file_retention());
+        if !retain {
             return Ok(opened);
         }
         Ok(Arc::clone(self.inner.get_or_init(|| opened)))
