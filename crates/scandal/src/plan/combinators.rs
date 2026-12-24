@@ -16,6 +16,7 @@ mod schema_evolution;
 
 pub use schema_evolution::*;
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
@@ -32,7 +33,9 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use crate::compile::ZoneStats;
 use crate::compile::evidence::ZoneFacts;
 
-pub(crate) use projection::SchemaProjection;
+use crate::plan::MetadataRequest;
+
+pub(crate) use projection::{OrderingMapping, SchemaProjection};
 
 use super::Plan;
 use super::traits::{
@@ -111,6 +114,18 @@ impl LeafNode for ConstantLeaf {
     }
 }
 
+#[derive(Clone, Debug)]
+enum ConstantEvidenceMode {
+    Struct {
+        dtype: DType,
+        cols: FxHashMap<FieldOrdinal, (Scalar, ZoneStats)>,
+    },
+    Scalar {
+        value: Scalar,
+        stats: Box<ZoneStats>,
+    },
+}
+
 /// Zero-I/O [`ZoneSource`] exposing exact `ZoneStats` for one or more constant columns over
 /// `[0..row_count)`.
 ///
@@ -121,9 +136,8 @@ impl LeafNode for ConstantLeaf {
 ///    `satisfy`!
 #[derive(Clone, Debug)]
 pub struct ConstantEvidenceSource {
-    dtype: DType,
     row_count: u64,
-    cols: FxHashMap<FieldOrdinal, (Scalar, ZoneStats)>,
+    mode: ConstantEvidenceMode,
 }
 
 impl ConstantEvidenceSource {
@@ -137,22 +151,34 @@ impl ConstantEvidenceSource {
             cols.insert(id, (val, stats));
         }
         Self {
-            dtype: data.dtype().clone(),
             row_count,
-            cols,
+            mode: ConstantEvidenceMode::Struct {
+                dtype: data.dtype().clone(),
+                cols,
+            },
         }
     }
 
-    /// Creates a [`ConstantEvidenceSource`] for a single constant column.
+    /// Creates a [`ConstantEvidenceSource`] for a single constant column on a struct `dtype`.
     #[must_use]
     pub fn for_field(dtype: DType, row_count: u64, col: FieldOrdinal, val: Scalar) -> Self {
         let mut cols = FxHashMap::default();
         let stats = scalar_to_exact_zone_stats(&val, row_count);
         cols.insert(col, (val, stats));
         Self {
-            dtype,
             row_count,
-            cols,
+            mode: ConstantEvidenceMode::Struct { dtype, cols },
+        }
+    }
+
+    /// Creates a scalar-root [`ConstantEvidenceSource`] matching `BoundExpression::new_root(dtype)`
+    /// (the contract required by [`FieldSource::field_zones`]).
+    #[must_use]
+    pub fn for_scalar(row_count: u64, val: Scalar) -> Self {
+        let stats = Box::new(scalar_to_exact_zone_stats(&val, row_count));
+        Self {
+            row_count,
+            mode: ConstantEvidenceMode::Scalar { value: val, stats },
         }
     }
 
@@ -169,17 +195,41 @@ impl ConstantEvidenceSource {
     /// Looks up the precomputed [`ZoneStats`] for `col`, if registered.
     #[must_use]
     pub fn stats_for(&self, col: FieldOrdinal) -> Option<&ZoneStats> {
-        self.cols.get(&col).map(|(_, st)| st)
+        match &self.mode {
+            ConstantEvidenceMode::Struct { cols, .. } => cols.get(&col).map(|(_, st)| st),
+            ConstantEvidenceMode::Scalar { stats, .. } => (col == FieldOrdinal(0)).then_some(stats),
+        }
+    }
+
+    fn lookup_input(&self, input: &BoundExpression) -> Option<(&Scalar, &ZoneStats)> {
+        match &self.mode {
+            ConstantEvidenceMode::Struct { dtype, cols } => {
+                let col = input.physical_field(dtype)?;
+                let (value, stats) = cols.get(&col)?;
+                Some((value, stats))
+            }
+            ConstantEvidenceMode::Scalar { value, stats } => {
+                input.is_root().then_some((value, stats))
+            }
+        }
     }
 }
 
 impl ZoneSource for ConstantEvidenceSource {
+    fn resident_snapshot(&self) -> Option<Arc<dyn ZoneSource>> {
+        Some(Arc::new(self.clone()))
+    }
+
     fn resident_aggregates(
         self: Arc<Self>,
         requests: &[crate::plan::AggRequest],
         live: &crate::plan::ZoneSelection,
     ) -> Option<crate::plan::ResidentAggregates> {
         Some(ZoneFacts::aggregate_job(self, requests, live))
+    }
+
+    fn known_zone_bounds(&self) -> Option<ZoneBounds> {
+        Some(self.zone_bounds())
     }
 
     fn zone_bounds(&self) -> ZoneBounds {
@@ -189,6 +239,36 @@ impl ZoneSource for ConstantEvidenceSource {
         }
     }
 
+    fn window(&self, rows: Range<u64>) -> Option<Arc<dyn ZoneSource>> {
+        if rows.start > rows.end || rows.end > self.row_count {
+            return None;
+        }
+        let new_count = rows.end - rows.start;
+        let mode = match &self.mode {
+            ConstantEvidenceMode::Struct { dtype, cols } => {
+                let cols = cols
+                    .iter()
+                    .map(|(&id, (val, _))| {
+                        let stats = scalar_to_exact_zone_stats(val, new_count);
+                        (id, (val.clone(), stats))
+                    })
+                    .collect();
+                ConstantEvidenceMode::Struct {
+                    dtype: dtype.clone(),
+                    cols,
+                }
+            }
+            ConstantEvidenceMode::Scalar { value, .. } => ConstantEvidenceMode::Scalar {
+                value: value.clone(),
+                stats: Box::new(scalar_to_exact_zone_stats(value, new_count)),
+            },
+        };
+        Some(Arc::new(Self {
+            row_count: new_count,
+            mode,
+        }))
+    }
+
     fn resident_zone_facts(
         &self,
         input: Option<&BoundExpression>,
@@ -196,10 +276,7 @@ impl ZoneSource for ConstantEvidenceSource {
         let Some(input) = input else {
             return Ok(Some(Arc::new(ZoneFacts::rows(self.zone_bounds()))));
         };
-        let Some((value, stats)) = input
-            .physical_field(&self.dtype)
-            .and_then(|col| self.cols.get(&col))
-        else {
+        let Some((value, stats)) = self.lookup_input(input) else {
             return Ok(None);
         };
         if self.row_count == 0 || !value.dtype().eq_ignore_nullability(input.dtype()) {
@@ -208,9 +285,23 @@ impl ZoneSource for ConstantEvidenceSource {
         ZoneFacts::column(self.zone_bounds(), input.clone(), vec![Some(stats.clone())])
             .map(|facts| Some(Arc::new(facts)))
     }
+
+    fn zone_ranking_hints(
+        &self,
+        req: &MetadataRequest,
+        zones: &[usize],
+    ) -> Option<Vec<Option<Scalar>>> {
+        let input = req.input()?;
+        let (value, stats) = self.lookup_input(input)?;
+        if self.row_count == 0 || !value.dtype().eq_ignore_nullability(input.dtype()) {
+            return None;
+        }
+        let bounds = self.zone_bounds();
+        req.zone_ranking_hints(&bounds, zones, |z| (z == 0).then_some(stats))
+    }
 }
 
-fn scalar_to_exact_zone_stats(val: &Scalar, row_count: u64) -> ZoneStats {
+pub(super) fn scalar_to_exact_zone_stats(val: &Scalar, row_count: u64) -> ZoneStats {
     if val.is_null() {
         return ZoneStats {
             min: None,
@@ -429,6 +520,19 @@ impl LeafNode for CastLeaf {
         self.input.seekable_granularity()
     }
 
+    fn split_advice(&self) -> crate::plan::SplitAdvice {
+        self.input.split_advice()
+    }
+
+    fn slice_window(&self, rows: Range<u64>) -> Option<Arc<dyn LeafNode>> {
+        let sliced = self.input.slice_window(rows)?;
+        Some(Arc::new(Self::new(sliced, self.target_dtype.clone())))
+    }
+
+    fn prefers_full_span_eval(&self) -> bool {
+        self.input.prefers_full_span_eval()
+    }
+
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
         self.input.reads(rows, out);
     }
@@ -583,6 +687,32 @@ impl RemapFieldSource {
 }
 
 impl FieldSource for RemapFieldSource {
+    fn file_row_offset(&self) -> Option<u64> {
+        self.physical_fields.file_row_offset()
+    }
+
+    fn flat_field_leaf(&self, field: FieldOrdinal) -> VortexResult<Option<Arc<dyn LeafNode>>> {
+        if self.table_dtype.is_nullable() || self.physical_fields.dtype().is_nullable() {
+            return Ok(None);
+        }
+        let Some(FieldMapping::Physical(phys_id)) = self.mappings.get(field.0) else {
+            return Ok(None);
+        };
+        let table_dt = self
+            .table_dtype
+            .as_struct_fields_opt()
+            .and_then(|sf| sf.field_by_index(field.0));
+        let phys_dt = self
+            .physical_fields
+            .dtype()
+            .as_struct_fields_opt()
+            .and_then(|sf| sf.field_by_index(phys_id.0));
+        if table_dt.is_none() || table_dt != phys_dt {
+            return Ok(None);
+        }
+        self.physical_fields.flat_field_leaf(*phys_id)
+    }
+
     fn dtype(&self) -> &DType {
         &self.table_dtype
     }
@@ -602,14 +732,36 @@ impl FieldSource for RemapFieldSource {
                 self.physical_fields.field_zones(&physical, rows)
             }
             FieldMapping::Constant(val) => {
-                if rows != self.row_count || self.table_dtype.is_nullable() {
+                if rows != self.row_count
+                    || self.table_dtype.is_nullable()
+                    || self.physical_fields.dtype().is_nullable()
+                {
                     return None;
                 }
-                Some(Arc::new(ConstantEvidenceSource::for_field(
-                    self.table_dtype.clone(),
+                let val = if val.dtype() == input.dtype() {
+                    val.clone()
+                } else {
+                    val.cast(input.dtype()).ok()?
+                };
+                Some(Arc::new(ConstantEvidenceSource::for_scalar(
                     self.row_count,
-                    field,
-                    val.clone(),
+                    val,
+                )))
+            }
+            FieldMapping::FileDefault {
+                source: None,
+                default: FileDefault::Constant(v),
+            } => {
+                if rows != self.row_count
+                    || self.table_dtype.is_nullable()
+                    || self.physical_fields.dtype().is_nullable()
+                {
+                    return None;
+                }
+                let val = Scalar::from(*v).cast(input.dtype()).ok()?;
+                Some(Arc::new(ConstantEvidenceSource::for_scalar(
+                    self.row_count,
+                    val,
                 )))
             }
             FieldMapping::RowId { .. } | FieldMapping::FileDefault { .. } => None,

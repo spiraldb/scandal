@@ -58,6 +58,8 @@ pub struct ExpansionRequest {
     request: ScanRequest,
     // A projected file must expose fields for the table-schema remap.
     require_exact_schema: bool,
+    // Sticky field-source requirement preserved even if projection clears `ordered`.
+    require_field_sources: bool,
     session: VortexSession,
     demand: Option<Arc<SubtreeDemand>>,
     /// Execution-local refinement of the compiled partial merge orders, indexed by
@@ -187,7 +189,7 @@ impl ExpansionRequest {
     /// Whether the consumer needs to inspect fields before worker execution.
     #[must_use]
     pub fn requires_field_sources(&self) -> bool {
-        self.require_exact_schema
+        self.require_field_sources
             || self.request.hints.random_access
             || self.request.requirements.ordered.is_some()
     }

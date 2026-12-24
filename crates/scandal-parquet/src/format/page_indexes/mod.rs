@@ -62,10 +62,10 @@ impl ParquetFile {
         let file_len = loader.file_len();
         let request = request.clone();
         io.compute(move |_| {
-            // Field-table consumers resolve a physical schema before they
-            // select columns. Null placeholders would change that schema when
-            // the table reorders fields or inserts missing columns.
-            let schema = if request.requires_field_sources() {
+            // Field-table and schema-projected consumers resolve a physical schema
+            // before selecting columns. Null placeholders would change that schema
+            // when the table reorders fields or inserts missing columns.
+            let schema = if request.requires_exact_schema() || request.requires_field_sources() {
                 ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &session)?
             } else {
                 ParquetSchemaMap::for_scan(

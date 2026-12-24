@@ -265,6 +265,7 @@ impl ScanRequest {
     pub(crate) fn for_execution(self, session: &VortexSession) -> ExpansionRequest {
         ExpansionRequest {
             require_exact_schema: false,
+            require_field_sources: false,
             open: None,
             session: session.clone(),
             request: self,

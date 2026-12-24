@@ -593,3 +593,67 @@ fn range_predicate_defers_indexes_until_execution_without_membership() -> Vortex
     }
     Ok(())
 }
+
+#[test]
+fn schema_evolved_range_predicate_defers_page_indexes_until_execution() -> VortexResult<()> {
+    use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
+
+    let bytes = write_file()?;
+    let (scheduler, object, file) = cold_file(&bytes, ObjectLatencyProfile::in_memory())?;
+    let phys_fields = file
+        .dtype()
+        .as_struct_fields_opt()
+        .ok_or_else(|| vortex_err!("expected struct dtype"))?;
+    let id_dt = phys_fields
+        .field("id")
+        .ok_or_else(|| vortex_err!("missing id field"))?;
+    let payload_dt = phys_fields
+        .field("payload")
+        .ok_or_else(|| vortex_err!("missing payload field"))?;
+    let table = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["payload", "id", "extra"]),
+            vec![payload_dt, id_dt, DType::Utf8(Nullability::Nullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    let request = ScanRequest::project_columns(
+        &table,
+        Some(bound::gt(
+            bound::col("id", table.clone()),
+            bound::lit(PROBE),
+        )),
+        ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
+    )?;
+    let scope = scheduler.scope();
+    let mut session = scope.session();
+    let mut io = IoContext::new(&scope, &mut session);
+    let expansion = request.for_expansion(&ParquetSession::new());
+    let lazy: Arc<dyn LazyNode> = Arc::new(file.clone());
+    let (plan, gets, transferred) = run_sans_io(
+        &scheduler,
+        &bytes,
+        expansion.expand_table_file(&table, &lazy, &mut io),
+    )?;
+    // Decoupling `require_exact_schema` from `requires_field_sources()` keeps
+    // `PageIndexPlan::OnDemand`, so zero page-index I/O happens at file open.
+    assert_eq!((gets, transferred), (0, 0));
+    let scan = Scan::open_with_scheduler(plan, request, scheduler, ScanOrder::RowOrdered)?;
+    let trace = Trace::drive(&scan, object, bytes, |_| {})?;
+    let expected = (0..128)
+        .filter(|row| row % 64 >= 3 && *row != 67)
+        .collect::<Vec<_>>();
+    assert_eq!(trace.payload, expected);
+    for (idx, group) in file.metadata().row_groups().iter().enumerate() {
+        let range = group
+            .column(0)
+            .column_index_range()
+            .ok_or_else(|| vortex_err!("missing column index"))?;
+        assert!(
+            trace.touches(range.clone()),
+            "group {idx} did not touch col_index {range:?}; reads={:?}",
+            trace.reads
+        );
+    }
+    Ok(())
+}

@@ -10,10 +10,11 @@ use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use super::SchemaProjection;
-use crate::format::ExpansionRequest;
+use crate::format::{ExpansionRequest, PlanPart};
+use crate::plan::combinators::scalar_to_exact_zone_stats;
 use crate::plan::{
-    AggRequest, BoundFieldExt, ExpansionScope, FieldOrdinal, IoContext, LazyNode, MetadataRequest,
-    Plan, ValueBound,
+    AggRequest, BoundFieldExt, ColumnOrdering, ExpansionScope, FieldOrdinal, IoContext, LazyNode,
+    MetadataRequest, Plan, ReadPreview, RowSet, ValueBound,
 };
 
 /// A changed schema preserves positions. Only unchanged columns can also
@@ -33,22 +34,12 @@ impl SchemaProjection {
     }
 
     pub(crate) fn unchanged_column(&self, column: FieldOrdinal) -> Option<FieldOrdinal> {
-        let physical = &self.physical;
-        if self.table.is_nullable() || physical.is_nullable() {
-            return None;
-        }
-        let source = self.physical_column(column)?;
-        let from = physical.as_struct_fields_opt()?.field_by_index(source.0)?;
-        let to = self
-            .table
-            .as_struct_fields_opt()?
-            .field_by_index(column.0)?;
-        (from == to).then_some(source)
+        self.field_mapping(column)?.unchanged_physical()
     }
 
     pub(crate) fn rebind(&self, request: &MetadataRequest) -> Option<MetadataRequest> {
         Some(match request {
-            MetadataRequest::Exact(req) => MetadataRequest::Exact(self.rebind_exact(req)?),
+            MetadataRequest::Exact(req) => MetadataRequest::Exact(self.rebind_agg_request(req)?),
             MetadataRequest::Bound(req) => MetadataRequest::Bound(self.rebind_bound(req)?),
         })
     }
@@ -63,12 +54,17 @@ impl SchemaProjection {
         .ok()
     }
 
-    fn rebind_exact(&self, request: &AggRequest) -> Option<AggRequest> {
+    pub(crate) fn rebind_agg_request(&self, request: &AggRequest) -> Option<AggRequest> {
         if request.is_row_count() {
             return Some(request.clone());
         }
-        let source = self.unchanged_column(request.physical_field(&self.table)?)?;
-        AggRequest::top_field(&self.physical, source, request.func().clone()).ok()
+        let input = request.input()?;
+        if let Some(column) = input.physical_field(&self.table) {
+            let source = self.unchanged_column(column)?;
+            return AggRequest::top_field(&self.physical, source, request.func().clone()).ok();
+        }
+        let phys_input = self.rebind_expr_to_physical(input)?;
+        Some(AggRequest::expr(phys_input, request.func().clone()))
     }
 }
 
@@ -76,8 +72,51 @@ impl LazyNode for ProjectedNode {
     fn expansion_scope(&self) -> ExpansionScope {
         self.input.expansion_scope()
     }
+
     fn accepts_root_deletes(&self) -> bool {
         self.input.accepts_root_deletes()
+    }
+
+    fn proves_all_rows_visible(&self) -> bool {
+        self.input.proves_all_rows_visible()
+    }
+
+    fn physical_ordering(&self) -> Option<Vec<ColumnOrdering>> {
+        self.projection
+            .translate_physical_ordering(self.input.physical_ordering()?)
+    }
+
+    fn field_ids(&self) -> Option<Vec<Option<i32>>> {
+        self.projection
+            .translate_field_ids(&self.input.field_ids()?)
+    }
+
+    fn preview_reads(
+        &self,
+        field: FieldOrdinal,
+        row_count: u64,
+        rows: &RowSet,
+    ) -> Option<ReadPreview> {
+        let resolved = self.projection.field_mapping(field)?;
+        match resolved.physical_input() {
+            Some(phys_id) => self.input.preview_reads(phys_id, row_count, rows),
+            None => (self.input.row_domain().exact_rows() == Some(row_count))
+                .then(|| ReadPreview::Exact(Vec::new())),
+        }
+    }
+
+    fn locate_rows(&self, rows: &[u64]) -> Option<Vec<PlanPart>> {
+        let parts = self.input.locate_rows(rows)?;
+        parts
+            .into_iter()
+            .map(|part| {
+                let plan = self.projection.apply(&part.plan).ok()?;
+                Some(PlanPart {
+                    parent_row_range: part.parent_row_range,
+                    plan,
+                })
+            })
+            .collect()
     }
 
     fn metadata_query(
@@ -85,6 +124,27 @@ impl LazyNode for ProjectedNode {
         request: &MetadataRequest,
         max_summaries: Option<usize>,
     ) -> Option<Scalar> {
+        if let Some((val, input_dtype)) = self.projection.constant_column_for_request(request) {
+            if max_summaries == Some(0) {
+                return None;
+            }
+            let live_rows = if self.input.proves_all_rows_visible() {
+                self.input.row_domain().exact_rows()
+            } else {
+                None
+            }
+            .or_else(|| {
+                self.input
+                    .metadata_query(
+                        &MetadataRequest::Exact(AggRequest::row_count()),
+                        max_summaries,
+                    )?
+                    .as_primitive_opt()?
+                    .typed_value::<u64>()
+            })?;
+            let stats = scalar_to_exact_zone_stats(&val, live_rows);
+            return request.metadata_partial(Some(&stats), live_rows, Some(&input_dtype));
+        }
         self.input
             .metadata_query(&self.projection.rebind(request)?, max_summaries)
     }

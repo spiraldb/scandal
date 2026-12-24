@@ -432,7 +432,9 @@ async fn sorted_probe_rebinds_reordered_file_zones() -> Result<(), Box<dyn std::
     for (physical, schema, skip) in [
         (table.project(&[1, 0])?, table.schema(), true),
         (narrow.project(&[1, 0])?, table.schema(), false),
-        (table.project(&[1])?, optional, false),
+        // Missing nullable key synthesizes Constant(Null) -> ZoneKeySpan::NullOnly, so SEMI JOIN
+        // skips every zone in 0 I/O while LEFT ANTI JOIN still retains all rows.
+        (table.project(&[1])?, optional, true),
         (dates.project(&[1, 0])?, date_schema, false),
     ] {
         let missing = physical.num_columns() == 1;

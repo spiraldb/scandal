@@ -461,8 +461,9 @@ pub trait SecondaryIndex: Send + Sync + fmt::Debug + 'static {
 
     /// Opt in to index lookups after file schema projection. Both cost and
     /// evaluation must resolve columns by name and type, never by request
-    /// ordinal. The projection checks that referenced fields are unchanged
-    /// and does not forward prepared indexes, statistics or cached proofs.
+    /// ordinal. The projection translates unchanged referenced fields into
+    /// physical coordinates and forwards cost, evaluation, and `prepare_index`,
+    /// without forwarding cached proofs.
     fn supports_projected_index(&self) -> bool {
         false
     }
