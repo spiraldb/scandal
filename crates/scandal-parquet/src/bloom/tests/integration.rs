@@ -189,7 +189,7 @@ fn indexed_zones(plan: &Arc<Plan>) -> VortexResult<Vec<Zone>> {
                     walk(&seq.partition_plan(idx, None)?, next_row, out)?;
                 }
             }
-            Plan::Visibility { data, .. } => walk(data, next_row, out)?,
+            Plan::Visibility { data, .. } | Plan::Zoned { data, .. } => walk(data, next_row, out)?,
             Plan::Indexed {
                 data,
                 index: evidence,
@@ -373,6 +373,12 @@ fn file_projection_retains_only_unchanged_named_indexes() -> VortexResult<()> {
         let plan = file.projected_plan(&table, &counters)?;
         assert_eq!(plan.dtype(), &table);
         let zones = indexed_zones(&plan)?;
+        if key != int {
+            // Widened columns cannot use physical zone stats or membership indexes,
+            // so `physical_request` drops them from `dynamic_zone_cols` upfront.
+            assert!(zones.is_empty());
+            continue;
+        }
         assert_eq!(zones.len(), GROUPS);
         let (rows, evidence) = &zones[0];
         let k = bound::col("k", table.clone());
@@ -385,15 +391,27 @@ fn file_projection_retains_only_unchanged_named_indexes() -> VortexResult<()> {
             );
         }
         let absent = bound::eq(k, bound::lit(42_i64));
-        assert_eq!(evidence.index_cost(&absent).is_some(), key == int);
+        assert!(evidence.index_cost(&absent).is_some());
         let result = file.probe(evidence, &absent, rows.clone())?;
-        if key == int {
-            assert!(is_refuted(&result));
-        } else {
-            assert_eq!(result, IndexEvidence::Unknown);
-        }
+        assert!(is_refuted(&result));
+
+        // ProjectedIndex::prepare_index forwards to ParquetZoneSource::prepare_index.
+        let prep_req = ScanRequest::new(Some(absent), scandal::plan::Emit::project_all(&table))
+            .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
+        let (_, prepared) = evidence
+            .prepare_index(&prep_req.open_conjuncts()[0])
+            .ok_or_else(|| vortex_err!("ProjectedIndex must retain PreparedParquetBloom"))?;
+        let scope = file.scheduler.scope();
+        let mut session = scope.session();
+        let mut io = IoContext::new(&scope, &mut session);
+        let (prep_result, _, _) = run_sans_io(
+            &file.scheduler,
+            &file.bytes,
+            prepared.eval(rows.clone(), &mut io),
+        )?;
+        assert!(is_refuted(&prep_result));
     }
-    assert_eq!(counters.snapshot().probes, 1);
+    assert_eq!(counters.snapshot().probes, 2);
     Ok(())
 }
 

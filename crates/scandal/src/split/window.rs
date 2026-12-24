@@ -238,6 +238,14 @@ impl LeafNode for WindowedLeaf {
         self.leaf.seekable_granularity()
     }
 
+    fn prefers_full_span_eval(&self) -> bool {
+        self.leaf.prefers_full_span_eval()
+    }
+
+    fn has_fixed_inputs(&self) -> bool {
+        self.leaf.has_fixed_inputs()
+    }
+
     fn split_advice(&self) -> SplitAdvice {
         shift_split_advice(
             self.leaf.split_advice(),
@@ -1401,5 +1409,51 @@ mod tests {
         );
         assert!(Arc::ptr_eq(&all[0].1, &resident));
         Ok(())
+    }
+
+    #[test]
+    fn windowed_leaf_forwards_full_span_eval_and_fixed_inputs() {
+        #[derive(Debug)]
+        struct FlagLeaf {
+            dtype: DType,
+            full_span: bool,
+            fixed: bool,
+        }
+
+        impl LeafNode for FlagLeaf {
+            fn row_count(&self) -> u64 {
+                10
+            }
+            fn dtype(&self) -> &DType {
+                &self.dtype
+            }
+            fn prefers_full_span_eval(&self) -> bool {
+                self.full_span
+            }
+            fn has_fixed_inputs(&self) -> bool {
+                self.fixed
+            }
+            fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
+            fn decode(
+                &self,
+                _rows: &RowSet,
+                _bufs: &ReadBuffers,
+                _cx: &mut DecodeContext<'_>,
+            ) -> VortexResult<ArrayRef> {
+                unreachable!()
+            }
+        }
+
+        let dt = DType::Primitive(PType::I64, Nullability::NonNullable);
+        for (full_span, fixed) in [(false, false), (true, false), (false, true), (true, true)] {
+            let leaf: Arc<dyn LeafNode> = Arc::new(FlagLeaf {
+                dtype: dt.clone(),
+                full_span,
+                fixed,
+            });
+            let windowed = super::WindowedLeaf::new(leaf, 2..7);
+            assert_eq!(windowed.prefers_full_span_eval(), full_span);
+            assert_eq!(windowed.has_fixed_inputs(), fixed);
+        }
     }
 }

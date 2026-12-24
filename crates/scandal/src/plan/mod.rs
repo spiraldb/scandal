@@ -49,11 +49,11 @@ use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_err};
 
 pub use chunk_deletes::ChunkDeletes;
-pub(crate) use combinators::SchemaProjection;
 pub use combinators::{
     CastLeaf, ConstantEvidenceSource, ConstantLeaf, FieldMapping, FileDefault, RemapFieldSource,
     RowIdLeaf, SchemaEvolution, TargetField,
 };
+pub(crate) use combinators::{OrderingMapping, SchemaProjection};
 pub use demand::{PredicateId, SubtreeOutput, SubtreePredicate, SubtreeRestrictions};
 pub use domain::{RowDomain, RowSpan};
 pub use list::ListMapping;

@@ -208,8 +208,8 @@ impl DuckDbPlanBuilder {
         &self.table
     }
 
-    /// Ordered, positional and schema-adapted callers traverse fields
-    /// synchronously. Resolve their inputs before publishing the layout.
+    /// Ordered and positional callers traverse fields synchronously.
+    /// Resolve their inputs before publishing the layout.
     pub(crate) async fn expand(
         mut self,
         request: &ExpansionRequest,
