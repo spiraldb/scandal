@@ -604,6 +604,11 @@ impl crate::plan::ZoneSource for StubZones {
     }
 }
 
+#[derive(Debug)]
+struct StubIndex;
+
+impl crate::plan::SecondaryIndex for StubIndex {}
+
 #[test]
 fn expand_files_and_parts_expand_wrapped_visibility_and_zoned_lazy_children() -> VortexResult<()> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
@@ -673,13 +678,16 @@ fn expand_files_and_parts_expand_wrapped_visibility_and_zoned_lazy_children() ->
     //    and drops the stale ZoneBinding when open pruning compacts rows.
     let zoned_root = Plan::from_partitions(
         int(),
-        vec![Arc::new(Plan::zoned(
-            lazy(RecordingLazy {
-                rows: 10,
-                pruned_rows: 4,
-                saw_allows_pruning: Arc::new(Mutex::new(Vec::new())),
-            }),
-            Arc::new(StubZones { rows: 10 }),
+        vec![Arc::new(Plan::indexed(
+            Arc::new(Plan::zoned(
+                lazy(RecordingLazy {
+                    rows: 10,
+                    pruned_rows: 4,
+                    saw_allows_pruning: Arc::new(Mutex::new(Vec::new())),
+                }),
+                Arc::new(StubZones { rows: 10 }),
+            )),
+            Arc::new(StubIndex),
         ))],
     );
     let pos_req = ScanRequest::new(None, crate::plan::Emit::project_all(&int()))
@@ -692,13 +700,15 @@ fn expand_files_and_parts_expand_wrapped_visibility_and_zoned_lazy_children() ->
         .expand_files(&pos_req, &mut io, 2)
         .now_or_never()
         .expect("resident")?;
-    assert!(
-        matches!(
-            preserved.as_ref(),
-            Plan::Zoned { data, .. } if matches!(data.as_ref(), Plan::Leaf(_))
-        ),
-        "bound Plan::Zoned(Plan::Lazy) must expand inner leaf and preserve zones under row_address, got {preserved:?}"
-    );
+    let Plan::Indexed { data, index } = preserved.as_ref() else {
+        panic!("expected index over expanded zones")
+    };
+    assert!(index.source(data).is_some());
+    let Plan::Zoned { data, zones } = data.as_ref() else {
+        panic!("expected zones beneath the index")
+    };
+    assert!(zones.partition(data).is_some());
+    assert!(matches!(data.as_ref(), Plan::Leaf(_)));
 
     let pruning_req = ScanRequest::new(None, crate::plan::Emit::project_all(&int()))
         .for_expansion(crate::compile::EvidenceEvaluator::default_session());

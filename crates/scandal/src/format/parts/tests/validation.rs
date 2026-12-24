@@ -173,6 +173,19 @@ fn zone_verification_requires_exact_positions_before_and_after_open() -> VortexR
         file.expand_parts(&expansion, &mut io, 1).now_or_never(),
         Some(Err(_))
     ));
+    // An unplaced expansion still needs exact positions under a parent mask.
+    // Even an in-bounds selection would address the wrong rows after compaction.
+    let masked = Arc::new(Plan::selected(
+        file,
+        RowRestriction::Include(RowSet::from_range(1..2)),
+    ));
+    let ordinary = request(false).for_expansion(EvidenceEvaluator::default_session());
+    let error = masked
+        .expand_files(&ordinary, &mut io, 1)
+        .now_or_never()
+        .expect("resident expansion")
+        .expect_err("compaction invalidates the mask");
+    assert!(error.to_string().contains("original physical extent"));
     Ok(())
 }
 
