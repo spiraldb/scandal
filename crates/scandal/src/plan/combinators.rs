@@ -35,6 +35,7 @@ use crate::compile::evidence::ZoneFacts;
 
 use crate::plan::MetadataRequest;
 
+use projection::ResolvedFieldMapping;
 pub(crate) use projection::{OrderingMapping, SchemaProjection};
 
 use super::Plan;
@@ -600,16 +601,18 @@ pub enum FieldMapping {
 fn translate_masks(
     table: &DType,
     physical: &DType,
-    mappings: &[FieldMapping],
+    mappings: &[ResolvedFieldMapping],
     masks: &[FieldMask],
     include_flat_inputs: bool,
 ) -> Vec<FieldMask> {
     // Flat inputs contribute to physical demand and split hints, but are lowered
     // separately so a dictionary plan need never be built and discarded.
-    let ordinal = |mapping: &FieldMapping| match mapping {
-        FieldMapping::Physical(id) => Some(*id),
-        FieldMapping::FileDefault { source, .. } if include_flat_inputs => *source,
-        _ => None,
+    let ordinal = |field: &ResolvedFieldMapping| {
+        if include_flat_inputs || matches!(field.mapping(), FieldMapping::Physical(_)) {
+            field.physical_input()
+        } else {
+            None
+        }
     };
     // Wildcards select table fields, not all columns of a wider physical file.
     if masks.iter().any(FieldMask::matches_all) {
@@ -656,7 +659,7 @@ pub struct RemapFieldSource {
     physical_fields: Arc<dyn FieldSource>,
     row_count: u64,
     table_dtype: DType,
-    mappings: Arc<[FieldMapping]>,
+    mappings: Arc<[ResolvedFieldMapping]>,
 }
 
 impl RemapFieldSource {
@@ -680,11 +683,13 @@ impl RemapFieldSource {
                 fields.nfields()
             );
         }
+        let mappings =
+            ResolvedFieldMapping::resolve_all(&table_dtype, physical_fields.dtype(), mappings);
         Ok(Self {
             physical_fields,
             row_count,
             table_dtype,
-            mappings: Arc::from(mappings),
+            mappings,
         })
     }
 
@@ -705,25 +710,14 @@ impl FieldSource for RemapFieldSource {
     }
 
     fn flat_field_leaf(&self, field: FieldOrdinal) -> VortexResult<Option<Arc<dyn LeafNode>>> {
-        if self.table_dtype.is_nullable() || self.physical_fields.dtype().is_nullable() {
-            return Ok(None);
-        }
-        let Some(FieldMapping::Physical(phys_id)) = self.mappings.get(field.0) else {
+        let Some(id) = self
+            .mappings
+            .get(field.0)
+            .and_then(ResolvedFieldMapping::unchanged_physical)
+        else {
             return Ok(None);
         };
-        let table_dt = self
-            .table_dtype
-            .as_struct_fields_opt()
-            .and_then(|sf| sf.field_by_index(field.0));
-        let phys_dt = self
-            .physical_fields
-            .dtype()
-            .as_struct_fields_opt()
-            .and_then(|sf| sf.field_by_index(phys_id.0));
-        if table_dt.is_none() || table_dt != phys_dt {
-            return Ok(None);
-        }
-        self.physical_fields.flat_field_leaf(*phys_id)
+        self.physical_fields.flat_field_leaf(id)
     }
 
     fn dtype(&self) -> &DType {
@@ -731,66 +725,23 @@ impl FieldSource for RemapFieldSource {
     }
 
     fn may_have_field_index(&self, field: FieldOrdinal) -> bool {
-        match self.mappings.get(field.0) {
-            Some(FieldMapping::Physical(id)) => self.physical_fields.may_have_field_index(*id),
-            Some(
-                FieldMapping::Constant(_)
-                | FieldMapping::FileDefault { .. }
-                | FieldMapping::RowId { .. },
-            )
-            | None => false,
-        }
+        matches!(self.mappings.get(field.0).map(ResolvedFieldMapping::mapping),
+            Some(FieldMapping::Physical(id)) if self.physical_fields.may_have_field_index(*id))
     }
 
     fn field_zones(&self, input: &BoundExpression, rows: u64) -> Option<Arc<dyn ZoneSource>> {
-        let field = input.physical_field(&self.table_dtype)?;
-        match self.mappings.get(field.0)? {
-            FieldMapping::Physical(id) => {
-                let dtype = self.physical_fields.dtype();
-                let physical = id.bind_input(dtype).ok()?;
-                if rows != self.row_count
-                    || dtype.is_nullable()
-                    || physical.dtype() != input.dtype()
-                {
-                    return None;
-                }
-                self.physical_fields.field_zones(&physical, rows)
-            }
-            FieldMapping::Constant(val) => {
-                if rows != self.row_count
-                    || self.table_dtype.is_nullable()
-                    || self.physical_fields.dtype().is_nullable()
-                {
-                    return None;
-                }
-                let val = if val.dtype() == input.dtype() {
-                    val.clone()
-                } else {
-                    val.cast(input.dtype()).ok()?
-                };
-                Some(Arc::new(ConstantEvidenceSource::for_scalar(
-                    self.row_count,
-                    val,
-                )))
-            }
-            FieldMapping::FileDefault {
-                source: None,
-                default: FileDefault::Constant(v),
-            } => {
-                if rows != self.row_count
-                    || self.table_dtype.is_nullable()
-                    || self.physical_fields.dtype().is_nullable()
-                {
-                    return None;
-                }
-                let val = Scalar::from(*v).cast(input.dtype()).ok()?;
-                Some(Arc::new(ConstantEvidenceSource::for_scalar(
-                    self.row_count,
-                    val,
-                )))
-            }
-            FieldMapping::RowId { .. } | FieldMapping::FileDefault { .. } => None,
+        if rows != self.row_count {
+            return None;
         }
+        let field = input.physical_field(&self.table_dtype)?;
+        let mapping = self.mappings.get(field.0)?;
+        let dtype = self.physical_fields.dtype();
+        if let Some(id) = mapping.stats_column() {
+            let physical = id.bind_input(dtype).ok()?;
+            return self.physical_fields.field_zones(&physical, rows);
+        }
+        let val = mapping.constant_scalar(&self.table_dtype, dtype)?;
+        Some(Arc::new(ConstantEvidenceSource::for_scalar(rows, val)))
     }
 
     fn preview_reads(
@@ -802,15 +753,9 @@ impl FieldSource for RemapFieldSource {
         if row_count != self.row_count {
             return None;
         }
-        match self.mappings.get(field.0)? {
-            // A cast changes the decoded values, but reads the same physical rows.
-            FieldMapping::Physical(id)
-            | FieldMapping::FileDefault {
-                source: Some(id), ..
-            } => self.physical_fields.preview_reads(*id, row_count, rows),
-            FieldMapping::FileDefault { source: None, .. }
-            | FieldMapping::Constant(_)
-            | FieldMapping::RowId { .. } => Some(ReadPreview::Exact(Vec::new())),
+        match self.mappings.get(field.0)?.physical_input() {
+            Some(id) => self.physical_fields.preview_reads(id, row_count, rows),
+            None => Some(ReadPreview::Exact(Vec::new())),
         }
     }
 
@@ -841,7 +786,7 @@ impl FieldSource for RemapFieldSource {
             let target_dt = struct_fields
                 .field_by_index(t_idx)
                 .ok_or_else(|| vortex_err!("missing struct field {t_idx}"))?;
-            let plan = match &self.mappings[t_idx] {
+            let plan = match self.mappings[t_idx].mapping() {
                 FieldMapping::Physical(src_id) => {
                     let src_plan = phys_plans.get(&src_id.0).ok_or_else(|| {
                         vortex_err!("RemapFieldSource missing physical field {:?}", src_id)

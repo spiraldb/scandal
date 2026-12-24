@@ -25,8 +25,8 @@ pub(super) struct ProjectedZoneSource {
     projection: Arc<SchemaProjection>,
 }
 
-enum ClassifiedAgg {
-    Physical(usize),
+enum Slot {
+    Physical,
     Constant(Scalar),
     Unsupported,
 }
@@ -65,30 +65,22 @@ impl ProjectedZoneSource {
             .collect()
     }
 
-    fn classify_aggregates(
-        &self,
-        requests: &[AggRequest],
-    ) -> (Vec<ClassifiedAgg>, Vec<AggRequest>, bool) {
+    fn classify_aggregates(&self, requests: &[AggRequest]) -> (Vec<Slot>, Vec<AggRequest>, bool) {
         let mut classified = Vec::with_capacity(requests.len());
         let mut phys_reqs = Vec::new();
         let mut has_constant = false;
         for req in requests {
-            if req.is_row_count() {
-                let slot = phys_reqs.len();
-                phys_reqs.push(req.clone());
-                classified.push(ClassifiedAgg::Physical(slot));
-            } else if let Some(phys_req) = self.projection.rebind_agg_request(req) {
-                let slot = phys_reqs.len();
+            if let Some(phys_req) = self.projection.rebind_agg_request(req) {
                 phys_reqs.push(phys_req);
-                classified.push(ClassifiedAgg::Physical(slot));
+                classified.push(Slot::Physical);
             } else if let Some((val, _)) = req
                 .input()
                 .and_then(|input| self.projection.constant_column_for_expr(input))
             {
                 has_constant = true;
-                classified.push(ClassifiedAgg::Constant(val));
+                classified.push(Slot::Constant(val));
             } else {
-                classified.push(ClassifiedAgg::Unsupported);
+                classified.push(Slot::Unsupported);
             }
         }
         (classified, phys_reqs, has_constant)
@@ -96,33 +88,31 @@ impl ProjectedZoneSource {
 
     fn assemble_aggregates(
         &self,
-        classified: Vec<ClassifiedAgg>,
+        classified: Vec<Slot>,
         reqs: &[AggRequest],
         expected_phys: usize,
         phys_results: Vec<Vec<Option<Scalar>>>,
         live: &ZoneSelection,
     ) -> Vec<Vec<Option<Scalar>>> {
-        let valid_phys = phys_results.len() == expected_phys;
+        // Physical requests were submitted in classification order.
+        let mut physical = (phys_results.len() == expected_phys)
+            .then_some(phys_results)
+            .into_iter()
+            .flatten();
         let mut bounds: Option<ZoneBounds> = None;
         let mut out = Vec::with_capacity(classified.len());
         for (idx, kind) in classified.into_iter().enumerate() {
             match kind {
-                ClassifiedAgg::Physical(slot) => {
-                    let col = if valid_phys {
-                        phys_results
-                            .get(slot)
-                            .cloned()
-                            .unwrap_or_else(|| vec![None; live.selected_count()])
-                    } else {
-                        vec![None; live.selected_count()]
-                    };
-                    out.push(col);
-                }
-                ClassifiedAgg::Constant(val) => {
+                Slot::Physical => out.push(
+                    physical
+                        .next()
+                        .unwrap_or_else(|| vec![None; live.selected_count()]),
+                ),
+                Slot::Constant(val) => {
                     let bounds = bounds.get_or_insert_with(|| self.source.zone_bounds());
                     out.push(Self::constant_partials(&reqs[idx], &val, bounds, live));
                 }
-                ClassifiedAgg::Unsupported => {
+                Slot::Unsupported => {
                     out.push(vec![None; live.selected_count()]);
                 }
             }
@@ -246,12 +236,6 @@ impl ZoneSource for ProjectedZoneSource {
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
         Box::pin(async move {
-            enum Slot {
-                Physical(usize),
-                Constant(Scalar),
-                Unsupported,
-            }
-
             let mut slots = Vec::with_capacity(requests.len());
             let mut phys_inputs: Vec<BoundExpression> = Vec::new();
             let mut phys_indices: Vec<usize> = Vec::new();
@@ -261,10 +245,9 @@ impl ZoneSource for ProjectedZoneSource {
                     slots.push(Slot::Constant(val));
                 } else if let Some(phys_input) = self.projection.rebind_expr_to_physical(req.input)
                 {
-                    let phys_slot = phys_inputs.len();
                     phys_inputs.push(phys_input);
                     phys_indices.push(idx);
-                    slots.push(Slot::Physical(phys_slot));
+                    slots.push(Slot::Physical);
                 } else {
                     slots.push(Slot::Unsupported);
                 }
@@ -290,13 +273,12 @@ impl ZoneSource for ProjectedZoneSource {
                 }
             };
 
+            let mut physical = phys_arrays.into_iter();
             let mut bounds: Option<ZoneBounds> = None;
             let mut out = Vec::with_capacity(requests.len());
             for (idx, slot) in slots.into_iter().enumerate() {
                 match slot {
-                    Slot::Physical(phys_slot) => {
-                        out.push(phys_arrays.get(phys_slot).cloned().flatten());
-                    }
+                    Slot::Physical => out.push(physical.next().flatten()),
                     Slot::Constant(val) => {
                         let bounds = bounds.get_or_insert_with(|| self.source.zone_bounds());
                         let req = &requests[idx];

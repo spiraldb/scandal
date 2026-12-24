@@ -44,6 +44,18 @@ pub(crate) struct ResolvedFieldMapping {
 }
 
 impl ResolvedFieldMapping {
+    pub(super) fn resolve_all(
+        table: &DType,
+        physical: &DType,
+        mappings: impl IntoIterator<Item = FieldMapping>,
+    ) -> Arc<[Self]> {
+        mappings
+            .into_iter()
+            .enumerate()
+            .map(|(i, mapping)| Self::resolve(FieldOrdinal(i), mapping, table, physical))
+            .collect()
+    }
+
     fn resolve(
         table_ord: FieldOrdinal,
         mapping: FieldMapping,
@@ -170,16 +182,10 @@ impl ResolvedFieldMapping {
 }
 
 #[derive(Debug)]
-struct StructMapping {
-    raw: Arc<[FieldMapping]>,
-    resolved: Arc<[ResolvedFieldMapping]>,
-}
-
-#[derive(Debug)]
 pub(crate) struct SchemaProjection {
     physical: DType,
     table: DType,
-    mappings: Option<StructMapping>,
+    mappings: Option<Arc<[ResolvedFieldMapping]>>,
 }
 
 impl SchemaProjection {
@@ -218,20 +224,10 @@ impl SchemaProjection {
         {
             return None;
         }
-        let resolved: Vec<ResolvedFieldMapping> = mappings
-            .iter()
-            .enumerate()
-            .map(|(i, m)| {
-                ResolvedFieldMapping::resolve(FieldOrdinal(i), m.clone(), table, physical)
-            })
-            .collect();
         Some(Arc::new(Self {
             physical: physical.clone(),
             table: table.clone(),
-            mappings: Some(StructMapping {
-                raw: mappings.into(),
-                resolved: resolved.into(),
-            }),
+            mappings: Some(ResolvedFieldMapping::resolve_all(table, physical, mappings)),
         }))
     }
 
@@ -260,27 +256,22 @@ impl SchemaProjection {
     /// Authoritative per-field resolution for `table` column ordinal.
     #[must_use]
     pub(crate) fn field_mapping(&self, table: FieldOrdinal) -> Option<&ResolvedFieldMapping> {
-        self.mappings.as_ref()?.resolved.get(table.0)
+        self.mappings.as_ref()?.get(table.0)
     }
 
     /// All resolved per-field mappings in table column order.
     #[must_use]
     pub(crate) fn resolved_mappings(&self) -> Option<&[ResolvedFieldMapping]> {
-        self.mappings.as_ref().map(|m| m.resolved.as_ref())
+        self.mappings.as_deref()
     }
 
     /// Supply the physical inputs, keeping the output and any residual
     /// predicate above the projection. Missing fields are constants.
     pub(crate) fn input_demand(&self, demand: &SubtreeDemand, prune: bool) -> SubtreeDemand {
-        let raw_mappings = self
-            .mappings
-            .as_ref()
-            .map(|m| m.raw.as_ref())
-            .unwrap_or_default();
         let masks = translate_masks(
             &self.table,
             &self.physical,
-            raw_mappings,
+            self.mappings.as_deref().unwrap_or_default(),
             demand.field_masks(),
             true,
         );
@@ -457,7 +448,7 @@ impl SchemaProjection {
                 mappings: self
                     .mappings
                     .as_ref()
-                    .map(|m| Arc::clone(&m.raw))
+                    .cloned()
                     .ok_or_else(|| vortex_err!("cannot cast struct to {}", self.table))?,
             }
             .into_plan()),
@@ -529,24 +520,12 @@ impl SchemaProjection {
                 let values = if values.dtype() == &self.physical {
                     self.apply(values)?
                 } else {
-                    let mappings = self.mappings.as_ref().map(|m| {
-                        let resolved: Vec<ResolvedFieldMapping> = m
-                            .raw
-                            .iter()
-                            .enumerate()
-                            .map(|(i, raw)| {
-                                ResolvedFieldMapping::resolve(
-                                    FieldOrdinal(i),
-                                    raw.clone(),
-                                    &self.table,
-                                    values.dtype(),
-                                )
-                            })
-                            .collect();
-                        StructMapping {
-                            raw: Arc::clone(&m.raw),
-                            resolved: resolved.into(),
-                        }
+                    let mappings = self.mappings.as_ref().map(|fields| {
+                        ResolvedFieldMapping::resolve_all(
+                            &self.table,
+                            values.dtype(),
+                            fields.iter().map(|field| field.mapping.clone()),
+                        )
                     });
                     Arc::new(Self {
                         physical: values.dtype().clone(),
