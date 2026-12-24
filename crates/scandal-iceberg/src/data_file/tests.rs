@@ -249,7 +249,7 @@ impl FileFormat for CountingFormat {
         .into_plan();
         let dtype = self.dtype.clone();
         let rows = self.rows;
-        Box::pin(async move { OpenedFile::scoped(Arc::new(StaticNode { plan, dtype, rows })) })
+        Box::pin(async move { OpenedFile::try_new(Arc::new(StaticNode { plan, dtype, rows })) })
     }
 }
 

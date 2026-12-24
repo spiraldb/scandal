@@ -166,7 +166,7 @@ impl FileFormat for TransientFormat {
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<scandal::format::OpenedFile>> {
         let node = TransientNode(self.0.clone(), Arc::clone(io.scheduler()));
-        Box::pin(async move { scandal::format::OpenedFile::scoped(Arc::new(node)) })
+        Box::pin(async move { scandal::format::OpenedFile::try_new(Arc::new(node)) })
     }
 }
 

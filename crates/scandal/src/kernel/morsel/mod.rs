@@ -1,6 +1,8 @@
 //! Adaptive morsel windowing and concurrency constants for core scan scheduling.
 
 mod adaptive;
+mod pages;
+pub use pages::{PageColumn, PageCost, PageMorsels, PageTarget};
 
 pub(crate) use adaptive::{AdaptiveWindow, projection_parallelism, projection_windows};
 

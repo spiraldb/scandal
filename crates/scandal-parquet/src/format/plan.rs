@@ -10,7 +10,7 @@ use scandal::plan::IoContext;
 use std::sync::Arc;
 use vortex_error::VortexResult;
 
-use super::{PageRefinement, ParquetFile, ParquetRequestExt};
+use super::{PageRefinement, ParquetFile};
 use crate::{ParquetBloomStore, ParquetPlanBuilder, ParquetStatsExtractor};
 
 /// Footer decisions retained across a batched page-index read.

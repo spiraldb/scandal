@@ -84,7 +84,7 @@ impl FileFormat for StubFormat {
             dtype: self.dtype.clone(),
             rows: self.rows,
         });
-        async move { OpenedFile::reusable(file) }.boxed()
+        async move { OpenedFile::try_new(file) }.boxed()
     }
 }
 
@@ -463,7 +463,7 @@ impl FileFormat for ExecutionScopedFormat {
             reusable: false,
             dtype: self.dtype.clone(),
         });
-        async move { OpenedFile::scoped(node) }.boxed()
+        async move { OpenedFile::try_new(node) }.boxed()
     }
 }
 
@@ -477,7 +477,7 @@ fn opened_file_enforces_scope_reusability_and_unopened_invariants() -> VortexRes
         reusable: true,
         dtype: dtype.clone(),
     });
-    let opened = OpenedFile::reusable(reusable_node)?;
+    let opened = OpenedFile::try_new(reusable_node)?;
     assert!(opened.is_reusable());
     assert_eq!(opened.row_domain(), crate::RowDomain::Exact(1));
 
@@ -486,8 +486,7 @@ fn opened_file_enforces_scope_reusability_and_unopened_invariants() -> VortexRes
         reusable: false,
         dtype: dtype.clone(),
     });
-    assert!(OpenedFile::reusable(Arc::clone(&non_reusable)).is_err());
-    let scoped = OpenedFile::scoped(non_reusable)?;
+    let scoped = OpenedFile::try_new(non_reusable)?;
     assert!(!scoped.is_reusable());
 
     for bad_scope in [ExpansionScope::Inherited, ExpansionScope::Container] {
@@ -496,8 +495,7 @@ fn opened_file_enforces_scope_reusability_and_unopened_invariants() -> VortexRes
             reusable: true,
             dtype: dtype.clone(),
         });
-        assert!(OpenedFile::reusable(Arc::clone(&bad)).is_err());
-        assert!(OpenedFile::scoped(bad).is_err());
+        assert!(OpenedFile::try_new(bad).is_err());
     }
 
     // An unopened descriptor (has internal metadata_source) cannot masquerade as an OpenedFile.
@@ -514,8 +512,7 @@ fn opened_file_enforces_scope_reusability_and_unopened_invariants() -> VortexRes
     let Plan::Lazy(unopened_node) = unopened_plan.as_ref() else {
         panic!("expected lazy unopened node");
     };
-    assert!(OpenedFile::reusable(Arc::clone(unopened_node)).is_err());
-    assert!(OpenedFile::scoped(Arc::clone(unopened_node)).is_err());
+    assert!(OpenedFile::try_new(Arc::clone(unopened_node)).is_err());
 
     // A non-reusable FileFormat is rejected by Directory::into_snapshot() but allowed by into_plan().
     let scoped_fmt = Arc::new(ExecutionScopedFormat {

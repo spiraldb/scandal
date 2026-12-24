@@ -73,6 +73,19 @@ impl<'a> IoContext<'a> {
         }
     }
 
+    pub(crate) fn opened(
+        &self,
+        id: ObjectId,
+        object: &ObjectSpec,
+        file: &crate::format::OpenedFile,
+    ) {
+        if let Some(binding) = &self.scope.binding
+            && file.is_reusable()
+        {
+            binding.opened(id, object, file);
+        }
+    }
+
     /// Returns the `IoScheduler`.
     #[must_use]
     pub fn scheduler(&self) -> &Arc<IoScheduler> {
@@ -88,6 +101,18 @@ impl<'a> IoContext<'a> {
         ranges: impl Iterator<Item = std::ops::Range<u64>>,
     ) {
         self.scope.announce_metadata(object, ranges);
+    }
+
+    /// Offer deferred ranges for this group and a shared directory of
+    /// sibling ranges. Walk the directory at most once per object and scope
+    /// generation, even if every group reaches the same refinement step.
+    pub fn announce_group_metadata(
+        &mut self,
+        object: ObjectId,
+        group: impl Iterator<Item = std::ops::Range<u64>>,
+        siblings: impl Iterator<Item = std::ops::Range<u64>>,
+    ) {
+        self.scope.announce_ranges(object, group, Some(siblings));
     }
 
     /// Prefer a parallel directory over serial pointer chasing when each

@@ -63,11 +63,7 @@ impl FileFormat for DuckDbFormat {
     ) -> BoxFuture<'a, VortexResult<OpenedFile>> {
         async move {
             let metadata = DuckDbFile::open(object, &self.table, io).await?;
-            if metadata.is_reusable_metadata() {
-                OpenedFile::reusable(Arc::new(metadata))
-            } else {
-                OpenedFile::scoped(Arc::new(metadata))
-            }
+            OpenedFile::try_new(Arc::new(metadata))
         }
         .boxed()
     }

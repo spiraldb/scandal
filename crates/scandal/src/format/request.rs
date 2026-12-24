@@ -1,12 +1,17 @@
 //! [`ExpansionRequest`]: scoped inputs for asynchronous format expansion.
 
+mod cache;
 mod expansion;
 mod file;
+mod pages;
+pub use pages::PageIndexPlan;
 mod host;
 pub(crate) use expansion::{OpenSnapshot, SubtreeRequest};
 mod predicates;
 mod reduction;
+mod refinement;
 use predicates::OpenPredicates;
+pub use refinement::{PageDemand, RefinementBatch};
 
 #[cfg(test)]
 mod tests;
@@ -39,6 +44,7 @@ pub use host::ScanRequest;
 #[derive(Clone, Debug)]
 pub struct ExpansionRequest {
     request: ScanRequest,
+    caches: cache::ScanCaches,
     // A projected file must expose fields for the table-schema remap.
     require_exact_schema: bool,
     // Sticky field-source requirement preserved even if projection clears `ordered`.

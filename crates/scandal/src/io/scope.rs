@@ -25,7 +25,23 @@ use crate::sync::Waiter;
 pub trait ObjectBinding: Send + Sync + fmt::Debug + 'static {
     /// Return an ID on `scheduler` whose reads the host is ready to serve.
     /// Return an error if the object cannot be served by this execution.
-    fn bind(&self, scheduler: &Arc<IoScheduler>, object: &ObjectSpec) -> VortexResult<ObjectId>;
+    fn bind(&self, scheduler: &Arc<IoScheduler>, object: &ObjectSpec) -> VortexResult<ObjectId> {
+        scheduler.bind_object(object)
+    }
+
+    /// Publish reusable physical metadata before any table-schema remapping.
+    /// Use only validators already observed by the host's read driver.
+    fn opened(&self, _id: ObjectId, _object: &ObjectSpec, _file: &crate::format::OpenedFile) {}
+}
+
+impl IoScheduler {
+    fn bind_object(&self, object: &ObjectSpec) -> VortexResult<ObjectId> {
+        let id = self.register(object.clone());
+        if let Some(size) = object.object_len_bytes {
+            self.check_object_len(id, size)?;
+        }
+        Ok(id)
+    }
 }
 
 /// Compact identifier for an [`IoScope`].
@@ -156,7 +172,7 @@ pub struct IoScope {
     pub(super) fetch_policy: FetchPolicy,
     pub(super) reuse_reads: bool,
     scheduler: Arc<IoScheduler>,
-    binding: Option<Arc<dyn ObjectBinding>>,
+    pub(super) binding: Option<Arc<dyn ObjectBinding>>,
     pub(crate) format_dispatch: crate::plan::FormatDispatch,
     pub(crate) task_inputs: Option<Arc<TaskInputs>>,
     touched: Interests,
@@ -291,13 +307,7 @@ impl IoScope {
     pub(crate) fn bind_object(&self, object: &ObjectSpec) -> VortexResult<ObjectId> {
         match &self.binding {
             Some(binding) => binding.bind(&self.scheduler, object),
-            None => {
-                let id = self.scheduler.register(object.clone());
-                if let Some(size) = object.object_len_bytes {
-                    self.scheduler.check_object_len(id, size)?;
-                }
-                Ok(id)
-            }
+            None => self.scheduler.bind_object(object),
         }
     }
 

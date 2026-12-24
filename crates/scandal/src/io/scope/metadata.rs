@@ -10,6 +10,7 @@ use crate::io::{ByteRead, IoIntent, ObjectId, ReadHint, ReadTarget};
 #[derive(Default)]
 struct ObjectHints {
     bytes: u64,
+    offered_siblings: bool,
     ranges: HashSet<(u64, u32), FxBuildHasher>,
 }
 
@@ -31,6 +32,15 @@ impl IoScope {
         object: ObjectId,
         ranges: impl Iterator<Item = std::ops::Range<u64>>,
     ) {
+        self.announce_ranges(object, ranges, None::<std::iter::Empty<_>>);
+    }
+
+    pub(in crate::io) fn announce_ranges(
+        &self,
+        object: ObjectId,
+        ranges: impl Iterator<Item = std::ops::Range<u64>>,
+        mut siblings: Option<impl Iterator<Item = std::ops::Range<u64>>>,
+    ) {
         const MAX_HINTS: usize = 4096;
         const MAX_OBJECTS: usize = 4096;
         if !self.fetch_policy.accepts_hints() {
@@ -49,13 +59,18 @@ impl IoScope {
             if hints.targets >= MAX_HINTS {
                 return;
             }
-            let obj_bytes = match hints.objects.get(&object) {
-                Some(entry) => entry.bytes,
-                None if hints.objects.len() >= MAX_OBJECTS => return,
-                None => 0,
-            };
+            if hints.objects.len() >= MAX_OBJECTS && !hints.objects.contains_key(&object) {
+                return;
+            }
+            let entry = hints.objects.entry(object).or_default();
+            let obj_bytes = entry.bytes;
             if obj_bytes >= config.max_span_bytes {
                 return;
+            }
+            if entry.offered_siblings {
+                siblings = None;
+            } else {
+                entry.offered_siblings = siblings.is_some();
             }
             (
                 g.id,
@@ -69,7 +84,7 @@ impl IoScope {
         let mut seen = HashSet::with_hasher(FxBuildHasher);
         let mut candidates = Vec::new();
         let mut candidate_bytes = 0_u64;
-        for range in ranges {
+        for range in ranges.chain(siblings.into_iter().flatten()) {
             if candidates.len() >= remaining_targets {
                 break;
             }
@@ -168,8 +183,13 @@ mod tests {
 
         // Multi-row-group announcements on the same object (RG 0 then RG 1)
         // must both be admitted without permanently suppressing later calls.
-        scope.announce_metadata(second, [8..16, 16..128].into_iter());
-        scope.announce_metadata(second, [16..24, 8..16].into_iter());
+        scope.announce_ranges(
+            second,
+            std::iter::once(8..16),
+            Some(std::iter::once(16..128)),
+        );
+        let repeated = std::iter::from_fn(|| panic!("walked the sibling directory twice"));
+        scope.announce_ranges(second, [16..24, 8..16].into_iter(), Some(repeated));
         session.submit(
             ReadTarget::new(second, ByteRead::range(0, 8)),
             IoIntent::Fetch(FetchPriority::Normal),

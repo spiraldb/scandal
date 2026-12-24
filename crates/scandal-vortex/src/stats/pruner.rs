@@ -20,16 +20,17 @@ use vortex_session::VortexSession;
 
 use scandal::compile::CompiledConjunct;
 use scandal::compile::evidence::{ProofColumn, ZoneTable};
-use scandal::io::ObjectId;
-use scandal::plan::{BoundFieldExt, FieldOrdinal, IoContext, ZoneSource};
+use scandal::io::{ObjectId, ReadTarget};
+use scandal::plan::{BoundFieldExt, ColumnSelection, FieldOrdinal, IoContext, RowSet, ZoneSource};
 
 use crate::registry::{DecodedZoneStatsCache, VortexSharedState};
 
-use super::parts::{ZonePart, resolve_zone_parts};
 use super::read::{TableInput, TableRead};
 use super::source::VortexFileZoneSource;
 
-use scandal::format::{OpeningEvidence, PrunedWindows, ZoneDemand, ZoneInputs};
+use scandal::format::{OpeningEvidence, PrunedWindows, ZoneDemand, ZoneInputs, ZonePart};
+
+mod preview;
 
 /// Resolve physical statistics in their native chunk and zone coordinates.
 pub(crate) struct FileZoneMaps<'a> {
@@ -110,36 +111,29 @@ impl ZoneInputs for FileZoneMaps<'_> {
         (!parts.is_empty()).then_some(parts)
     }
 
-    fn cold_object(&self) -> Option<ObjectId> {
-        Some(self.object_id)
-    }
-
-    fn cold_evidence_bytes(&self, parts: &Self::Descriptor) -> Option<usize> {
-        let segment_map = self.footer.segment_map();
-        let mut total = 0usize;
+    fn evidence_reads(&self, parts: &Self::Descriptor, live: &RowSet, out: &mut Vec<ReadTarget>) {
         for part in parts {
-            if part.resident {
-                continue;
-            }
-            if let Some(flat) = part.table.layout.as_opt::<Flat>()
-                && let Some(spec) = segment_map.get(*flat.segment_id() as usize)
+            if !part.resident
+                && live.overlaps_range(part.rows.clone())
+                && let Some(flat) = part.table.layout.as_opt::<Flat>()
+                && let Some(target) = self.segment_target(*flat.segment_id())
             {
-                total = total.saturating_add(usize::try_from(spec.length).unwrap_or(usize::MAX));
+                out.push(target);
             }
         }
-        (total > 0).then_some(total)
     }
 
-    fn estimated_payload_bytes(&self, io: &IoContext<'_>) -> Option<u64> {
-        io.scheduler().object_len(self.object_id).or_else(|| {
-            let sum: u64 = self
-                .footer
-                .segment_map()
-                .iter()
-                .map(|spec| u64::from(spec.length))
-                .sum();
-            (sum > 0).then_some(sum)
-        })
+    fn visit_payload(
+        &self,
+        columns: &ColumnSelection,
+        live: &RowSet,
+        visit: &mut dyn FnMut(ReadTarget) -> bool,
+    ) {
+        if live.is_empty() || columns.is_empty() {
+            return;
+        }
+        let root = self.footer.layout();
+        self.visit_data(root, 0, &columns.to_field_masks(root.dtype()), live, visit);
     }
 
     async fn column(
@@ -151,19 +145,19 @@ impl ZoneInputs for FileZoneMaps<'_> {
     ) -> VortexResult<Option<ProofColumn>> {
         let root = self.footer.layout();
         let dtype = input.dtype();
-        resolve_zone_parts(
-            demand,
-            root.row_count(),
-            input,
-            parts,
-            io,
-            |part, scope| async move {
-                let mut session = scope.session();
-                let mut io = IoContext::new(&scope, &mut session);
-                self.decode_table(part, dtype, &mut io).await
-            },
-        )
-        .await
+        demand
+            .resolve(
+                root.row_count(),
+                input,
+                parts,
+                io,
+                |part, scope| async move {
+                    let mut session = scope.session();
+                    let mut io = IoContext::new(&scope, &mut session);
+                    self.decode_table(part, dtype, &mut io).await
+                },
+            )
+            .await
     }
 }
 

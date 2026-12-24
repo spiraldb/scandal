@@ -95,7 +95,7 @@ impl ResidentSelection {
             let mask = if result.bounds == bounds {
                 result.mask
             } else {
-                project_mask_to_refinement(&result.bounds, &result.mask, &bounds)
+                result.bounds.project_mask(&result.mask, &bounds)
             };
             if let Some((_, existing)) = proofs.iter_mut().find(|(e, _)| e == &expr) {
                 *existing = &*existing | &mask;
@@ -254,29 +254,6 @@ impl ZoneSource for PartitionProofs {
             },
         )
     }
-}
-
-fn project_mask_to_refinement(
-    parent_bounds: &ZoneBounds,
-    parent_mask: &Mask,
-    refined: &ZoneBounds,
-) -> Mask {
-    let mut parent = 0;
-    Mask::from_iter((0..refined.len()).map(|idx| {
-        let Some(child) = refined.zone_row_range(idx) else {
-            return false;
-        };
-        while let Some(span) = parent_bounds.zone_row_range(parent) {
-            if span.end <= child.start {
-                parent += 1;
-            } else {
-                return child.start >= span.start
-                    && child.end <= span.end
-                    && parent_mask.value(parent);
-            }
-        }
-        false
-    }))
 }
 
 #[derive(Debug)]

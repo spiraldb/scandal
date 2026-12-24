@@ -41,7 +41,9 @@ impl VortexFileNode {
         } else {
             Arc::new(DecodedZoneStatsCache::new())
         };
-        let decoded_cache = Arc::new(DecodedSegmentCache::new());
+        let decoded_cache = request.shared_cache(io, |bytes| {
+            DecodedSegmentCache::with_budgets(bytes / 2, bytes - bytes / 2)
+        });
         let state = VortexSharedState::with_shared_segments(Arc::clone(&self.resident_segments))
             .with_zone_stats_cache(stats)
             .with_decoded_segment_cache(decoded_cache)

@@ -148,13 +148,15 @@ impl VortexFlatLeaf {
     }
 
     fn should_cache_segment(&self, rows: Option<&RowSet>, shared_owner: bool) -> bool {
-        self.cache_tier.should_cache(
-            self.full_row_count,
-            self.row_count,
-            rows,
-            self.in_list_elements,
-            shared_owner,
-        )
+        (self.decoded_cache.pinned_budget_bytes() != 0
+            || self.decoded_cache.transient_budget_bytes() != 0)
+            && self.cache_tier.should_cache(
+                self.full_row_count,
+                self.row_count,
+                rows,
+                self.in_list_elements,
+                shared_owner,
+            )
     }
 
     fn decode_raw_segment(

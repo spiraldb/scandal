@@ -27,7 +27,10 @@ use scandal::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tokio::sync::OnceCell;
 use vortex_array::{ArrayRef, Canonical, IntoArray, dtype::DType, scalar::Scalar};
@@ -59,11 +62,17 @@ impl FileFormat for LanceFormat {
         object: &'a ObjectSpec,
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<OpenedFile>> {
-        Box::pin(async move { OpenedFile::reusable(self.open_file(object, io).await?) })
+        Box::pin(async move { OpenedFile::try_new(self.open_file(object, io).await?) })
     }
 }
 
 impl LanceFormat {
+    /// Share one page-cache budget across the scan's files and fragments.
+    #[must_use]
+    pub fn scan_cache(request: &ExpansionRequest, io: &IoContext<'_>) -> Arc<LanceCache> {
+        request.shared_cache(io, page_cache)
+    }
+
     /// Bind physical columns to a snapshot's stable field IDs, including renames and drops.
     pub async fn open_fragment_file(
         &self,
@@ -100,26 +109,17 @@ impl LanceFormat {
     }
 }
 
-/// Default expansion-scoped `LanceCache` capacity (128 MiB, matching Lance's native
-/// file reader) used when the host budget allows retention so splits within a scan
-/// share page-initialization buffers without pinning a cache across scans.
-pub const DEFAULT_LANCE_CACHE_BYTES: usize = 128 * 1024 * 1024;
-
 /// Target rows per Lance decode task for intra-split I/O and decode pipelining.
 const LANCE_PIPELINE_BATCH_ROWS: u64 = 16_384;
 
 /// Maximum in-flight ordered decode tasks polled concurrently per column execution.
 const LANCE_DECODE_CONCURRENCY: usize = 16;
 
-fn expansion_lance_cache(io: &IoContext<'_>) -> LanceCache {
-    if io
-        .scheduler()
-        .budget()
-        .is_none_or(|b| b.allows_file_retention())
-    {
-        LanceCache::with_capacity(DEFAULT_LANCE_CACHE_BYTES)
-    } else {
+fn page_cache(bytes: usize) -> LanceCache {
+    if bytes == 0 {
         LanceCache::no_cache()
+    } else {
+        LanceCache::with_capacity(bytes)
     }
 }
 
@@ -127,6 +127,8 @@ fn expansion_lance_cache(io: &IoContext<'_>) -> LanceCache {
 /// or scheduler-scoped caches.
 #[derive(Debug, Clone)]
 pub struct LanceFile {
+    // The same physical object may be opened under different fragment mappings.
+    namespace: u64,
     object: ObjectSpec,
     directory: Arc<Directory>,
     dtype: DType,
@@ -141,16 +143,10 @@ impl LanceFile {
 
     /// Bind one field directly when a fragment spans multiple physical files.
     pub fn column(&self, index: usize, io: &IoContext<'_>) -> VortexResult<Arc<dyn AsyncLeafNode>> {
-        let cache = Arc::new(expansion_lance_cache(io));
-        self.bound_column(
-            index,
-            io.bind_object(&self.object)?,
-            Arc::new(OnceCell::new()),
-            cache,
-        )
+        self.column_with_cache(index, Arc::new(page_cache(io.decoded_cache_bytes())), io)
     }
 
-    /// Bind one field sharing an expansion-local `LanceCache` across a fragment's columns.
+    /// Bind one field with a cache shared across files and fields.
     pub fn column_with_cache(
         &self,
         index: usize,
@@ -161,7 +157,7 @@ impl LanceFile {
             index,
             io.bind_object(&self.object)?,
             Arc::new(OnceCell::new()),
-            cache,
+            &cache,
         )
     }
 
@@ -170,7 +166,7 @@ impl LanceFile {
         index: usize,
         object: ObjectId,
         metadata_load: Arc<OnceCell<Vec<Arc<ColumnInfo>>>>,
-        cache: Arc<LanceCache>,
+        cache: &LanceCache,
     ) -> VortexResult<Arc<dyn AsyncLeafNode>> {
         let field = self
             .fields
@@ -181,7 +177,9 @@ impl LanceFile {
             directory: Arc::clone(&self.directory),
             field: Arc::clone(field),
             metadata_load,
-            cache,
+            // The mini-file decoder numbers columns from zero for each field.
+            // Its cache keys include neither the source file nor the field.
+            cache: Arc::new(cache.with_key_prefix(&format!("{}:{index}", self.namespace))),
         }))
     }
 
@@ -248,7 +246,9 @@ impl LanceFile {
                 metadata: OnceLock::new(),
             }));
         }
+        static NEXT_NAMESPACE: AtomicU64 = AtomicU64::new(1);
         Ok(Arc::new(Self {
+            namespace: NEXT_NAMESPACE.fetch_add(1, Ordering::Relaxed),
             object: object.clone(),
             directory,
             dtype,
@@ -295,7 +295,7 @@ impl LazyNode for LanceFile {
     }
     fn expand<'a>(
         &'a self,
-        _: &'a ExpansionRequest,
+        request: &'a ExpansionRequest,
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
@@ -303,7 +303,7 @@ impl LazyNode for LanceFile {
             let metadata_loads = (0..self.fields.len())
                 .map(|_| Arc::new(OnceCell::new()))
                 .collect();
-            let cache = expansion_lance_cache(io);
+            let cache = LanceFormat::scan_cache(request, io);
             Ok(Arc::new(Plan::Struct {
                 row_count: self.directory.rows,
                 fields: Arc::new(Bound {
@@ -322,8 +322,7 @@ struct Bound {
     object: ObjectId,
     file: LanceFile,
     metadata_loads: Vec<Arc<OnceCell<Vec<Arc<ColumnInfo>>>>>,
-    /// Expansion-scoped page/dictionary cache; dropped when the scan ends.
-    cache: LanceCache,
+    cache: Arc<LanceCache>,
 }
 
 impl FieldSource for Bound {
@@ -343,14 +342,13 @@ impl FieldSource for Bound {
                     .get(i)
                     .map(Arc::clone)
                     .ok_or_else(|| vortex_err!("Missing Lance field {i}"))?;
-                let field_cache = Arc::new(self.cache.with_key_prefix(&format!("f{i}")));
                 Ok((
                     i,
                     Arc::new(Plan::AsyncLeaf(self.file.bound_column(
                         i,
                         self.object,
                         metadata_load,
-                        field_cache,
+                        &self.cache,
                     )?)),
                 ))
             })
@@ -384,7 +382,7 @@ struct Column {
     field: Arc<Field>,
     /// Expansion-scoped single-flight cell for column metadata loads; never shared across schedulers.
     metadata_load: Arc<OnceCell<Vec<Arc<ColumnInfo>>>>,
-    /// Expansion-scoped page cache; never retained on reusable `LanceFile` fields.
+    /// Scan-scoped page cache; never retained on reusable `LanceFile` fields.
     cache: Arc<LanceCache>,
 }
 

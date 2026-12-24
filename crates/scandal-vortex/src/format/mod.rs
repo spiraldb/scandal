@@ -70,7 +70,7 @@ impl FileFormat for VortexFormat {
     ) -> BoxFuture<'a, VortexResult<OpenedFile>> {
         async move {
             let file = VortexFileNode::open(object, self.session.clone(), io).await?;
-            OpenedFile::reusable(Arc::new(file))
+            OpenedFile::try_new(Arc::new(file))
         }
         .boxed()
     }

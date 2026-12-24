@@ -42,9 +42,9 @@ use scandal::plan::{Emit, PartitionSequence, Plan, RowRestriction};
 use vortex::session::VortexSession;
 
 use self::files::BoundFiles;
-pub(crate) use self::files::LastFooter;
 #[cfg(feature = "_extension")]
 pub use self::files::file_spec;
+pub(crate) use self::files::{FooterBinding, FooterVersion, LastFooter, cacheable_local_version};
 use crate::cpp;
 use crate::duckdb::BindResultRef;
 use crate::duckdb::DataChunkRef;

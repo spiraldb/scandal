@@ -70,7 +70,7 @@ impl FileFormat for StubFormat {
         _io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<OpenedFile>> {
         let file: Arc<dyn LazyNode> = Arc::new(StubFile(self.0.clone()));
-        async move { OpenedFile::reusable(file) }.boxed()
+        async move { OpenedFile::try_new(file) }.boxed()
     }
 }
 

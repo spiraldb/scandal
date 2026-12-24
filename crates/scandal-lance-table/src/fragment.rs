@@ -15,7 +15,7 @@ use scandal::io::{ObjectId, ObjectSpec};
 use scandal::plan::{
     AsyncLeafNode, ConstantLeaf, FieldMaskExt, FieldSource, IoContext, LazyNode, Plan, RowSet,
 };
-use scandal_lance_file::{DEFAULT_LANCE_CACHE_BYTES, LanceFile, LanceFormat};
+use scandal_lance_file::{LanceFile, LanceFormat};
 use tokio::sync::OnceCell;
 use vortex_array::ArrayRef;
 use vortex_array::dtype::{DType, FieldMask, Nullability, StructFields};
@@ -199,15 +199,6 @@ impl LazyNode for FragmentNode {
                     }
                 }
             }
-            let cache = if io
-                .scheduler()
-                .budget()
-                .is_none_or(|b| b.allows_file_retention())
-            {
-                LanceCache::with_capacity(DEFAULT_LANCE_CACHE_BYTES)
-            } else {
-                LanceCache::no_cache()
-            };
             let data = Arc::new(Plan::Struct {
                 row_count: self.fields.rows,
                 fields: Arc::new(BoundFields {
@@ -222,7 +213,7 @@ impl LazyNode for FragmentNode {
                         .map(|_| Arc::new(OnceCell::new()))
                         .collect(),
                     object_ids,
-                    cache,
+                    cache: LanceFormat::scan_cache(request, io),
                 }),
             });
             Ok(match &self.deletes {
@@ -250,7 +241,7 @@ struct BoundFields {
     openings: Vec<Arc<OnceCell<Arc<LanceFile>>>>,
     columns: Vec<Arc<OnceCell<Arc<dyn AsyncLeafNode>>>>,
     object_ids: Vec<ObjectId>,
-    cache: LanceCache,
+    cache: Arc<LanceCache>,
 }
 
 impl FieldSource for BoundFields {
@@ -272,13 +263,11 @@ impl FieldSource for BoundFields {
                     .and_then(|fields| fields.field_by_index(index))
                     .ok_or_else(|| vortex_err!("invalid Lance field {index}"))?;
                 let plan = if let Some((owner, local)) = self.layout.locations[index] {
-                    let column_cache =
-                        Arc::new(self.cache.with_key_prefix(&format!("file{owner}_f{local}")));
                     Arc::new(Plan::AsyncLeaf(Arc::new(Column {
                         file: Arc::clone(&self.layout.files[owner]),
                         opening: Arc::clone(&self.openings[owner]),
                         bound: Arc::clone(&self.columns[index]),
-                        cache: column_cache,
+                        cache: Arc::clone(&self.cache),
                         local,
                         dtype,
                     })))

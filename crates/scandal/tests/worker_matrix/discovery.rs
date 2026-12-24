@@ -91,7 +91,7 @@ impl FileFormat for FooterFormat {
                 },
                 lowered: Arc::clone(&self.0),
             });
-            OpenedFile::scoped(file)
+            OpenedFile::try_new(file)
         })
     }
 }

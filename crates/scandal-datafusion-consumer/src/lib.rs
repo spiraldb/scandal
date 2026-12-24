@@ -100,7 +100,7 @@ impl FileFormat for SampleReader {
             let value = id
                 .checked_add(self.0)
                 .ok_or_else(|| vortex_err!("offset overflow"))?;
-            OpenedFile::reusable(Arc::new(Sample::new(id, value, RowDomain::Exact(1))?))
+            OpenedFile::try_new(Arc::new(Sample::new(id, value, RowDomain::Exact(1))?))
         })
     }
 }

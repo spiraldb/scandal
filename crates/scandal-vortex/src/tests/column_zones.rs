@@ -12,14 +12,17 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
+use crate::stats::FileZoneMaps;
 use crate::{VortexLazyTableFile, VortexLowerCx, VortexSharedState, builtin_lowerer_registry};
 use bytes::Bytes;
+use scandal::format::ZoneInputs;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectId, ObjectSpec};
 use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, CompareOperator, Emit, FieldOrdinal, IoContext, LazyNode,
-    NumericalAggregateOpts, Plan, RowRestriction, RowSet, and, col, dynamic, gt_eq, lit, lt,
+    AggRequest, AggregateFnVTableExt, ColumnSelection, CompareOperator, Emit, FieldOrdinal,
+    IoContext, LazyNode, NumericalAggregateOpts, Plan, RowRestriction, RowSet, and, col, dynamic,
+    gt_eq, lit, lt,
 };
 use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
 use vortex_array::aggregate_fn::session::AggregateFnSession;
@@ -246,6 +249,35 @@ fn misaligned_column_zones() -> VortexResult<()> {
         let buffer = write_file(&session, [2, 3]).await?;
         let bytes = Bytes::copy_from_slice(buffer.as_slice());
         let file = session.open_options().open_buffer(buffer)?;
+        // Only the first and last chunks of b can be eliminated by this
+        // selection. Neither the unprojected a nor a zone map is payload.
+        let footer = file.footer();
+        let reads = Reads::from_footer(footer, [2, 3])?;
+        let maps = FileZoneMaps {
+            state: None,
+            footer,
+            preloaded: &Default::default(),
+            zone_cache: None,
+            object_id: ObjectId(0),
+            session: &session,
+        };
+        let mut preview = Vec::new();
+        maps.visit_payload(
+            &ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
+            &RowSet::from_indices(vec![1, ROWS as u64 - 1])?,
+            &mut |target| {
+                preview.push(target.read.response_range(None).unwrap());
+                false
+            },
+        );
+        let first_b = ROWS.div_ceil(3 * BLOCK);
+        assert_eq!(
+            preview,
+            [
+                reads.payload[first_b].clone(),
+                reads.payload.last().unwrap().clone()
+            ]
+        );
         opened::check_opened(&session, &file, &bytes).await?;
         for split in [Split::Unsplit, Split::Natural, Split::Capped] {
             for case in [

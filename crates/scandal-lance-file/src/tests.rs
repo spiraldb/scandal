@@ -472,9 +472,7 @@ async fn shared_lance_cache_reduces_reads_on_warm_split_and_waves_coalesce() -> 
         "4 contiguous wave requests should coalesce into 1 physical GET"
     );
 
-    // 2. Shared `LanceCache`: reading two sub-windows of the same Lance page (e.g. across
-    // splits or warm scans) caches page-initialization buffers (repetition indices / miniblock
-    // metadata) on `LanceFile`, cutting read ops on the second split.
+    // Independently bound splits of the same page share its initialization buffers.
     let bytes = write(ConcreteFileVersion::V2_2).await.map_err(external)?;
     let len = bytes.len() as u64;
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
@@ -485,7 +483,10 @@ async fn shared_lance_cache_reduces_reads_on_warm_split_and_waves_coalesce() -> 
     let mut io = IoContext::new(&scope, &mut session);
     driver.insert(io.bind_object(&spec)?, bytes);
     let file = drive(&scheduler, &driver, LanceFormat.open_file(&spec, &mut io)).await?;
-    let col = file.column(2, &io)?;
+    let scan = ScanRequest::project_columns(file.dtype(), None, ColumnSelection::all())?;
+    let request = scan.for_expansion(EvidenceEvaluator::default_session());
+    let cache = LanceFormat::scan_cache(&request, &io);
+    let col = file.column_with_cache(2, Arc::clone(&cache), &io)?;
 
     let before_first = driver.total_gets();
     let first = drive(
@@ -497,6 +498,7 @@ async fn shared_lance_cache_reduces_reads_on_warm_split_and_waves_coalesce() -> 
     assert_eq!(first.len(), 2048);
     let first_gets = driver.total_gets() - before_first;
 
+    let col = file.column_with_cache(2, LanceFormat::scan_cache(&request, &io), &io)?;
     let before_second = driver.total_gets();
     let second = drive(
         &scheduler,
@@ -506,10 +508,92 @@ async fn shared_lance_cache_reduces_reads_on_warm_split_and_waves_coalesce() -> 
     .await?;
     assert_eq!(second.len(), 2048);
     let second_gets = driver.total_gets() - before_second;
+    assert!(cache.stats().await.hits > 0);
+    let next = scan.for_expansion(EvidenceEvaluator::default_session());
+    assert_eq!(
+        LanceFormat::scan_cache(&next, &io)
+            .stats()
+            .await
+            .num_entries,
+        0
+    );
     assert!(
         second_gets < first_gets,
         "shared LanceCache should reduce reads on subsequent splits of a page (first={first_gets}, second={second_gets})"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_page_cache_isolates_same_type_fields_and_files() -> VortexResult<()> {
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let driver = MemoryObjectDriver::for_scheduler(&scheduler);
+    let scope = scheduler.scope();
+    let mut session = scope.session();
+    let mut io = IoContext::new(&scope, &mut session);
+    let mut files = Vec::new();
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let rows = RowSet::from_indices(vec![1, 4095, 8192])?;
+    for name in ["first", "second"] {
+        let store = ObjectStore::memory();
+        let path = "strings.lance".into();
+        let values = |field: &str| {
+            Arc::new(StringArray::from_iter_values(
+                (0..ROWS).map(|i| format!("{name}-{field}-{}", i % 11)),
+            )) as arrow58::array::ArrayRef
+        };
+        let batch = RecordBatch::try_from_iter([("a", values("a")), ("b", values("b"))])
+            .map_err(external)?;
+        let mut writer = versions::create_writer(
+            ConcreteFileVersion::V2_2,
+            store.create(&path).await.map_err(external)?,
+            Schema::try_from(batch.schema().as_ref()).map_err(external)?,
+            FileWriterOptions::default(),
+        )
+        .map_err(external)?;
+        writer.write_batch(&batch).await.map_err(external)?;
+        writer.finish().await.map_err(external)?;
+        let bytes = store.read_one_all(&path).await.map_err(external)?;
+        let spec = ObjectSpec::nvme(name, Some(bytes.len() as u64));
+        driver.insert(io.bind_object(&spec)?, bytes);
+        let file = drive(&scheduler, &driver, LanceFormat.open_file(&spec, &mut io)).await?;
+        files.push((name, file));
+    }
+    let request = ScanRequest::project_columns(files[0].1.dtype(), None, ColumnSelection::all())?
+        .for_expansion(EvidenceEvaluator::default_session());
+    let shared = LanceFormat::scan_cache(&request, &io);
+    for (name, file) in files {
+        // File expansions receive independent clones of the same request.
+        let file_request = request.clone();
+        let cache = LanceFormat::scan_cache(&file_request, &io);
+        assert!(Arc::ptr_eq(&shared, &cache));
+        for (index, field) in ["a", "b"].into_iter().enumerate() {
+            let leaf = file.column_with_cache(index, Arc::clone(&cache), &io)?;
+            let before = cache.stats().await;
+            let values = drive(
+                &scheduler,
+                &driver,
+                leaf.execute(&rows, &[FieldMask::All], &mut io),
+            )
+            .await?;
+            assert_eq!(
+                cache.stats().await.hits,
+                before.hits,
+                "unexpected cache hit for {name}.{field}"
+            );
+            for (pos, row) in [1, 4095, 8192].into_iter().enumerate() {
+                let actual = values.execute_scalar(pos, &mut ctx)?;
+                assert_eq!(
+                    actual
+                        .as_utf8()
+                        .value()
+                        .ok_or_else(|| vortex_err!("unexpected null"))?
+                        .as_str(),
+                    format!("{name}-{field}-{}", row % 11)
+                );
+            }
+        }
+    }
     Ok(())
 }
 

@@ -1,14 +1,14 @@
-//! Parquet page-index demand and morsel sizing derived from [`ExpansionRequest`].
+//! Page-index demand and morsel sizing derived from [`ExpansionRequest`].
 
-use scandal::format::ExpansionRequest;
-use scandal::kernel::ObjectLatencyProfile;
-use scandal::operator::scan::EvidencePolicy;
-use scandal::plan::{ColumnSelection, FieldMask, FieldOrdinal, FieldPath, LazyNode};
+use crate::format::ExpansionRequest;
+use crate::kernel::ObjectLatencyProfile;
+use crate::operator::scan::EvidencePolicy;
+use crate::plan::{ColumnSelection, FieldMask, FieldOrdinal, FieldPath, LazyNode};
 use vortex_array::dtype::DType;
 
-use crate::page_index::{PageMorsels, PageTarget};
+use crate::kernel::morsel::{PageMorsels, PageTarget};
 
-/// Which page indexes to acquire before exposing a Parquet file's row groups.
+/// Which page indexes to acquire before exposing a file's groups.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageIndexPlan {
     /// Do not request additional indexes.
@@ -32,23 +32,10 @@ impl PageIndexPlan {
     }
 }
 
-/// Parquet-specific page-index and morsel planning helpers over [`ExpansionRequest`].
-pub(crate) trait ParquetRequestExt {
-    fn open_columns(&self, dtype: &DType) -> ColumnSelection;
-    fn fine_order_key(&self) -> Option<FieldOrdinal>;
-    fn index_columns(&self) -> Vec<FieldOrdinal>;
-    fn may_read_page_indexes(&self) -> bool;
-    fn page_index_plan(&self) -> PageIndexPlan;
-    fn page_morsels(
-        &self,
-        node: &dyn LazyNode,
-        groups: usize,
-        profile: Option<ObjectLatencyProfile>,
-    ) -> PageMorsels;
-}
-
-impl ParquetRequestExt for ExpansionRequest {
-    fn open_columns(&self, dtype: &DType) -> ColumnSelection {
+impl ExpansionRequest {
+    /// Include fields that may receive dynamic bounds without losing nested paths.
+    #[must_use]
+    pub fn open_columns(&self, dtype: &DType) -> ColumnSelection {
         let total = self.physical_columns();
         let zones = &self.requirements().dynamic_zone_cols;
         if zones.is_empty() || total.is_all() {
@@ -69,14 +56,18 @@ impl ParquetRequestExt for ExpansionRequest {
         ColumnSelection::from_masks(masks)
     }
 
-    fn fine_order_key(&self) -> Option<FieldOrdinal> {
+    /// Ordered key requiring fine legal cuts.
+    #[must_use]
+    pub fn fine_order_key(&self) -> Option<FieldOrdinal> {
         self.requirements()
             .ordered
             .filter(|o| o.fine_zones)
             .map(|o| o.column)
     }
 
-    fn index_columns(&self) -> Vec<FieldOrdinal> {
+    /// Fields requiring evidence even without a static predicate.
+    #[must_use]
+    pub fn index_columns(&self) -> Vec<FieldOrdinal> {
         let requirements = self.requirements();
         let mut columns = requirements.dynamic_zone_cols.clone();
         columns.extend(requirements.ordered.map(|order| order.column));
@@ -85,11 +76,15 @@ impl ParquetRequestExt for ExpansionRequest {
         columns
     }
 
-    fn may_read_page_indexes(&self) -> bool {
+    /// Whether optional page evidence may be acquired.
+    #[must_use]
+    pub fn may_read_page_indexes(&self) -> bool {
         self.evidence_policy() != EvidencePolicy::SkipOptionalEvidence
     }
 
-    fn page_index_plan(&self) -> PageIndexPlan {
+    /// Choose when to resolve page boundaries and statistics.
+    #[must_use]
+    pub fn page_index_plan(&self) -> PageIndexPlan {
         if !self.may_read_page_indexes() {
             return self
                 .fine_order_key()
@@ -102,7 +97,9 @@ impl ParquetRequestExt for ExpansionRequest {
         }
     }
 
-    fn page_morsels(
+    /// Choose the window target before asking a format for legal cuts.
+    #[must_use]
+    pub fn page_morsels(
         &self,
         node: &dyn LazyNode,
         groups: usize,
@@ -135,14 +132,14 @@ impl ParquetRequestExt for ExpansionRequest {
 
 #[cfg(test)]
 mod tests {
-    use scandal::compile::EvidenceEvaluator;
-    use scandal::format::{OrderedScanRequirement, ScanHints, ScanRequirements};
-    use scandal::operator::scan::{EvidencePolicy, ScanRequest};
-    use scandal::plan::{ColumnSelection, Emit, FieldMask, FieldOrdinal, FieldPath};
+    use crate::compile::EvidenceEvaluator;
+    use crate::format::{OrderedScanRequirement, ScanHints, ScanRequirements};
+    use crate::operator::scan::{EvidencePolicy, ScanRequest};
+    use crate::plan::{ColumnSelection, Emit, FieldMask, FieldOrdinal, FieldPath};
     use vortex_array::dtype::{DType, Nullability, PType, StructFields};
     use vortex_error::VortexResult;
 
-    use super::{PageIndexPlan, ParquetRequestExt};
+    use super::PageIndexPlan;
 
     #[test]
     fn nested_projection_keeps_dynamic_fields_in_open_columns() -> VortexResult<()> {

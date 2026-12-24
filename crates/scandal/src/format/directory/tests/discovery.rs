@@ -32,7 +32,7 @@ impl FileFormat for Format {
         _: &'a ObjectSpec,
         _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<OpenedFile>> {
-        Box::pin(async move { OpenedFile::reusable(self.0.clone()) })
+        Box::pin(async move { OpenedFile::try_new(self.0.clone()) })
     }
 }
 

@@ -9,9 +9,10 @@ pub(super) mod turn;
 use super::EvidencePolicy;
 use super::planner::{EvidenceBinding, ProofStrength};
 use crate::compile::evidence::CompiledProof;
-use crate::io::IoRequest;
+use crate::io::{FetchPriority, IoIntent, IoRequest, IoScheduler, ReadTarget};
 use crate::kernel::ObjectLatencyProfile;
 use crate::plan::{BoundIndex, ColumnSelection, EvidenceCost, IoContext, ZoneSource};
+use rustc_hash::FxHashSet;
 use std::sync::Arc;
 use vortex_error::VortexResult;
 
@@ -55,49 +56,59 @@ impl EvidenceAction {
     pub fn should_probe(self) -> bool {
         !matches!(self, Self::Skip(_))
     }
+}
 
-    /// Shared ROI admission gate for optional cold evidence (opening zone maps,
-    /// deferred Parquet page indexes, etc.), matching `EvidenceBinding::plan_acquisition`.
-    #[must_use]
-    pub fn admit_cold_evidence(
-        policy: EvidencePolicy,
-        cost: Option<EvidenceCost>,
-        cold_bytes: u64,
-        profile: ObjectLatencyProfile,
-        independent_work: bool,
-    ) -> Self {
-        Self::choose(cost, || EvidenceCostInputs {
-            policy,
-            cold_bytes,
-            profile,
-            independent_work,
+impl EvidencePolicy {
+    /// Compare the uncommitted inputs of an optional proof with the
+    /// projected bytes it could eliminate. Stop visiting payload as soon
+    /// as the lower bound on savings is sufficient to admit the proof.
+    pub(crate) fn admits_reads(
+        self,
+        scheduler: &IoScheduler,
+        targets: &[ReadTarget],
+        payload: impl FnOnce(&mut dyn FnMut(ReadTarget) -> bool),
+    ) -> bool {
+        if self == Self::WaitForEvidence || targets.is_empty() {
+            return true;
+        }
+        let mut seen = FxHashSet::default();
+        let mut missing = |target| {
+            seen.insert(target)
+                && !scheduler.read_commitment_hint(IoRequest::new(
+                    target,
+                    IoIntent::Fetch(FetchPriority::Normal),
+                ))
+        };
+        let mut cold = targets.iter().copied().filter(|&target| missing(target));
+        let Some(first) = cold.next() else {
+            return true;
+        };
+        let estimated_bytes =
+            cold.fold(first.read.len(), |sum, t| sum.saturating_add(t.read.len()));
+        let mut inputs = EvidenceCostInputs {
+            policy: self,
+            cold_bytes: 0,
+            profile: scheduler
+                .latency_profile(first.object)
+                .unwrap_or_else(ObjectLatencyProfile::in_memory),
+            independent_work: scheduler.has_io_overlap(),
             overlap: None,
             probe_headroom_bytes: None,
             complete_input: false,
-        })
-    }
-
-    /// Shared ROI admission gate for optional cold evidence backed by `object`
-    /// on `scheduler`, querying its latency profile and I/O overlap consistently
-    /// with `EvidenceBinding::plan_acquisition`.
-    #[must_use]
-    pub fn admit_cold_evidence_for_object(
-        policy: EvidencePolicy,
-        cost: Option<EvidenceCost>,
-        cold_bytes: u64,
-        object: crate::io::ObjectId,
-        scheduler: &crate::io::IoScheduler,
-    ) -> Self {
-        let profile = scheduler
-            .latency_profile(object)
-            .unwrap_or_else(ObjectLatencyProfile::in_memory);
-        Self::admit_cold_evidence(
-            policy,
-            cost,
-            cold_bytes,
-            profile,
-            scheduler.has_io_overlap(),
-        )
+        };
+        let mut admitted = false;
+        payload(&mut |target| {
+            if missing(target) {
+                inputs.cold_bytes = inputs.cold_bytes.saturating_add(target.read.len() as u64);
+                admitted = EvidenceAction::choose(
+                    Some(EvidenceCost::RequiresIo { estimated_bytes }),
+                    || inputs,
+                )
+                .should_probe();
+            }
+            admitted
+        });
+        admitted
     }
 }
 

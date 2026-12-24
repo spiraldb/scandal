@@ -7,11 +7,10 @@ use scandal::plan::{ColumnSelection, FieldOrdinal};
 
 use crate::ParquetSchemaMap;
 
-mod morsels;
 mod read;
 
-pub(crate) use morsels::{PageColumn, PageCost, PageMorsels, PageTarget};
 pub(crate) use read::{ChunkIndexes, IndexRead};
+pub(crate) use scandal::kernel::morsel::{PageColumn, PageCost, PageMorsels};
 
 /// The leaf columns whose page indexes one scan of a file's surviving row groups reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -42,67 +41,7 @@ pub struct PageIndexScan<'a> {
     pub morsels: PageMorsels,
 }
 
-/// Sorted physical leaves for the remaining predicates and projection.
-pub(crate) struct PageDemand {
-    /// Leaves referenced by predicates executable in this generation.
-    pub active: Vec<usize>,
-    /// Leaves used for proofs, including any already decoded.
-    pub filters: Vec<usize>,
-    /// All leaves participating in window sizing, including filter leaves.
-    pub offsets: Vec<usize>,
-    // A predicate may reference no physical leaves. Its presence still
-    // distinguishes this request from an unfiltered projection.
-    indexed: bool,
-}
-
-impl PageDemand {
-    /// A predicate needs locations alongside statistics. Only an optional
-    /// projection can omit locations when whole groups already suffice.
-    #[must_use]
-    pub fn from_columns(
-        projection: Option<&ColumnSelection>,
-        conjuncts: &[CompiledConjunct],
-        extra: &[FieldOrdinal],
-        mut leaves: impl FnMut(&ColumnSelection) -> Vec<usize>,
-    ) -> Self {
-        let mut filters = Vec::new();
-        for conjunct in conjuncts {
-            filters.extend(leaves(&conjunct.filter_cols));
-        }
-        filters.sort_unstable();
-        filters.dedup();
-        let active = filters.clone();
-        if !extra.is_empty() {
-            filters.extend(leaves(&ColumnSelection::from_indices(extra.to_vec())));
-        }
-        filters.sort_unstable();
-        filters.dedup();
-
-        let mut offsets = projection.map(leaves).unwrap_or_default();
-        offsets.extend_from_slice(&filters);
-        offsets.sort_unstable();
-        offsets.dedup();
-        Self {
-            active,
-            filters,
-            offsets,
-            indexed: !conjuncts.is_empty() || !extra.is_empty(),
-        }
-    }
-
-    /// Price the group's own chunks during refinement and the whole
-    /// directory at open. Both use the surviving group count for parallelism.
-    pub fn needed(
-        &self,
-        groups: usize,
-        morsels: PageMorsels,
-        costs: impl Iterator<Item = PageCost>,
-    ) -> bool {
-        groups != 0
-            && !self.offsets.is_empty()
-            && (self.indexed || morsels.needs_offsets(groups, costs))
-    }
-}
+pub(crate) use scandal::format::PageDemand;
 
 impl PageIndexLeaves {
     /// The page indexes `scan` should read, or `None` when reading none costs nothing: no

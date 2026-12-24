@@ -35,6 +35,26 @@ impl ZoneBounds {
         Some(Self::Ragged(spans.into()))
     }
 
+    /// Lift a proof onto a common refinement of this validated partition.
+    /// Each refined span lies wholly within one parent by construction.
+    pub(crate) fn project_mask(&self, mask: &Mask, refined: &Self) -> Mask {
+        let mut parent = 0;
+        Mask::from_iter((0..refined.len()).map(|idx| {
+            let Some(child) = refined.zone_row_range(idx) else {
+                return false;
+            };
+            while let Some(span) = self.zone_row_range(parent) {
+                if span.end > child.start {
+                    return child.start >= span.start
+                        && child.end <= span.end
+                        && mask.value(parent);
+                }
+                parent += 1;
+            }
+            false
+        }))
+    }
+
     /// Clip an already validated partition and rebase it to the split origin.
     #[must_use]
     pub fn window(&self, window: &Range<u64>) -> Self {
@@ -192,7 +212,7 @@ impl<'a> ZoneWindow<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::ZoneBounds;
+    use super::{Mask, ZoneBounds};
 
     #[test]
     fn refinement_matches_rowwise_changes_of_page_identity() {
@@ -218,6 +238,14 @@ mod tests {
                     ZoneBounds::refinement([left, right].into_iter()).expect("nonempty inputs");
                 assert!(result.covers(7));
                 let page = |bounds: &ZoneBounds, row| bounds.overlapping(row..row + 1).start;
+                let alternating = Mask::from_iter((0..left.len()).map(|i| i % 2 == 0));
+                let projected = left.project_mask(&alternating, &result);
+                for row in 0..7 {
+                    assert_eq!(
+                        projected.value(page(&result, row)),
+                        page(left, row) % 2 == 0
+                    );
+                }
                 for row in 1..7 {
                     let changed = |bounds: &ZoneBounds| page(bounds, row - 1) != page(bounds, row);
                     assert_eq!(changed(&result), changed(left) || changed(right));

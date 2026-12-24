@@ -54,8 +54,8 @@ pub use self::footer::FooterLayout;
 pub use self::index::{IndexProbeCounters, IndexProbeSnapshot};
 pub use self::parts::PlanPart;
 pub use self::request::{
-    ExpansionRequest, OrderedScanRequirement, ScanHints, ScanRequirements, ZonePruningCounters,
-    ZoneRankingHint,
+    ExpansionRequest, OrderedScanRequirement, PageDemand, PageIndexPlan, RefinementBatch,
+    ScanHints, ScanRequirements, ZonePruningCounters, ZoneRankingHint,
 };
 pub(crate) use self::request::{OpenSnapshot, SubtreeRequest};
 pub use self::snapshot::DirectorySnapshot;
@@ -63,7 +63,9 @@ pub use self::zones::ZoneAnswers;
 use crate::io::ObjectSpec;
 pub use crate::plan::demand::SubtreeDemand;
 use crate::plan::{ExpansionScope, IoContext, LazyNode};
-pub use crate::scan::planner::opening::{OpeningEvidence, PrunedWindows, ZoneDemand, ZoneInputs};
+pub use crate::scan::planner::opening::{
+    OpeningEvidence, PrunedWindows, ZoneDemand, ZoneInputs, ZonePart,
+};
 pub use crate::scan::planner::resident::ResidentSelection;
 use vortex_array::dtype::DType;
 use vortex_error::vortex_ensure;
@@ -79,32 +81,13 @@ pub struct OpenedFile {
 }
 
 impl OpenedFile {
-    fn validate(node: &Arc<dyn LazyNode>) -> VortexResult<()> {
+    /// Validate a physical descriptor. Reusability is a property of its node.
+    pub fn try_new(node: Arc<dyn LazyNode>) -> VortexResult<Self> {
         vortex_ensure!(
             node.expansion_scope() == ExpansionScope::Independent
                 && node.metadata_source().is_none(),
             "opened file metadata must be self-contained (ExpansionScope::Independent)"
         );
-        Ok(())
-    }
-
-    /// Wrap validated, host-independent reusable physical metadata.
-    ///
-    /// Fails if `node` is not self-contained or does not declare
-    /// [`LazyNode::is_reusable_metadata`] as `true`.
-    pub fn reusable(node: Arc<dyn LazyNode>) -> VortexResult<Self> {
-        Self::validate(&node)?;
-        vortex_ensure!(
-            node.is_reusable_metadata(),
-            "reusable OpenedFile requires LazyNode::is_reusable_metadata() == true"
-        );
-        Ok(Self { node })
-    }
-
-    /// Wrap validated physical metadata that may be scoped to the current
-    /// execution (not necessarily restartable across independent hosts).
-    pub fn scoped(node: Arc<dyn LazyNode>) -> VortexResult<Self> {
-        Self::validate(&node)?;
         Ok(Self { node })
     }
 

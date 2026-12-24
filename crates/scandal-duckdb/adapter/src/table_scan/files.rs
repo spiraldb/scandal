@@ -6,16 +6,14 @@
 //! validator matches, while never letting PREPARE freeze an unversioned path.
 
 use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use vortex_utils::aliases::hash_map::HashMap;
+use vortex_utils::aliases::hash_map::{Entry, HashMap};
 
-use parking_lot::Mutex;
 use scandal::ScanSessionExt;
-use scandal::format::{Directory, FileFormat, FooterLayout, OpenedFile};
-use scandal::io::{IoScheduler, ObjectId, ObjectRevision, ObjectSpec};
+use scandal::budget::{CacheTier, S3FifoCache};
+use scandal::format::{Directory, FileFormat, OpenedFile};
+use scandal::io::{IoScheduler, ObjectBinding, ObjectId, ObjectRevision, ObjectSpec};
 use scandal::plan::{IoContext, LazyNode};
 use vortex::dtype::DType;
 use vortex::error::{VortexResult, vortex_err};
@@ -48,17 +46,13 @@ impl Query {
     }
 }
 
-/// Bounded LRU of versioned footers per registration (covers multi-file datasets
-/// like ClickBench's 100 partitions plus multiple tables without unbounded growth).
-const MAX_CACHED_FOOTERS: usize = 1024;
+/// One unit per footer. Core owns admission and eviction.
+pub(crate) struct LastFooter(S3FifoCache<FooterLookupKey, Arc<Footer>>);
 
-#[derive(Default)]
-pub(crate) struct LastFooter(Mutex<FooterCacheState>);
-
-#[derive(Default)]
-struct FooterCacheState {
-    entries: HashMap<FooterLookupKey, CachedFooter>,
-    clock: u64,
+impl Default for LastFooter {
+    fn default() -> Self {
+        Self(S3FifoCache::new(1024, 0))
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -68,13 +62,8 @@ struct FooterLookupKey {
     args: Vec<String>,
 }
 
-struct CachedFooter {
-    footer: Arc<Footer>,
-    last_used: u64,
-}
-
 #[derive(Clone, PartialEq, Eq)]
-enum FooterVersion {
+pub(crate) enum FooterVersion {
     Remote(ObjectRevision, u64),
     Local(LocalFileIdentity),
 }
@@ -84,7 +73,7 @@ enum FooterVersion {
 /// within a coarse filesystem timestamp tick.
 const LOCAL_FOOTER_MIN_AGE_US: i64 = 1_000_000;
 
-fn cacheable_local_version(identity: LocalFileIdentity) -> Option<FooterVersion> {
+pub(crate) fn cacheable_local_version(identity: LocalFileIdentity) -> Option<FooterVersion> {
     let now_us = i64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -102,122 +91,61 @@ struct Footer {
 }
 
 impl LastFooter {
-    fn candidate(&self, connection: u64, path: &str, args: &[String]) -> Option<Arc<Footer>> {
-        let mut state = self.0.lock();
-        state.clock = state.clock.wrapping_add(1);
-        let tick = state.clock;
-        let entry = state.entries.get_mut(&FooterLookupKey {
-            connection,
-            path: path.to_owned(),
-            args: args.to_vec(),
-        })?;
-        entry.last_used = tick;
-        Some(Arc::clone(&entry.footer))
-    }
-
     fn insert(&self, key: FooterLookupKey, footer: Arc<Footer>) {
-        let evicted = {
-            let mut state = self.0.lock();
-            state.clock = state.clock.wrapping_add(1);
-            let tick = state.clock;
-            state.entries.insert(
-                key,
-                CachedFooter {
-                    footer,
-                    last_used: tick,
-                },
-            );
-            if state.entries.len() > MAX_CACHED_FOOTERS {
-                state
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, v)| v.last_used)
-                    .map(|(k, _)| k.clone())
-                    .and_then(|oldest| state.entries.remove(&oldest))
-            } else {
-                None
-            }
-        };
-        drop(evicted);
+        self.0.replace(key, footer, 1, CacheTier::Data);
     }
 }
 
-struct CachingFileFormat {
-    inner: Arc<dyn FileFormat>,
+/// Only the execution binding sees object IDs. The driver records the
+/// validator of the handle serving each cold open before delivering bytes.
+pub(crate) struct FooterBinding {
     cache: Arc<LastFooter>,
-    filesystem: Weak<DuckDbFileSystem>,
     connection: u64,
-    path: String,
     args: Arc<[String]>,
-    is_remote: bool,
+    versions: HashMap<ObjectId, Validation>,
 }
 
-impl fmt::Debug for CachingFileFormat {
+impl fmt::Debug for FooterBinding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CachingFileFormat")
-            .field("inner", &self.inner)
-            .field("path", &self.path)
-            .finish()
+        f.debug_struct("FooterBinding").finish_non_exhaustive()
     }
 }
 
-impl FileFormat for CachingFileFormat {
-    fn name(&self) -> &'static str {
-        self.inner.name()
+impl FooterBinding {
+    /// The first handle determines whether this execution can publish.
+    /// A later strong validator cannot qualify an earlier weak read.
+    pub(crate) fn observe(&self, id: ObjectId, version: Option<FooterVersion>) -> VortexResult<()> {
+        let expected = match self.versions.get(&id) {
+            Some(Validation::Hit(hit)) => Some(&hit.version),
+            Some(Validation::Miss(slot)) => slot.get_or_init(|| version.clone()).as_ref(),
+            None => return Ok(()),
+        };
+        if expected.is_some() && expected != version.as_ref() {
+            return Err(vortex_err!("object changed since DuckDB opened its footer"));
+        }
+        Ok(())
     }
+}
 
-    fn extension(&self) -> &'static str {
-        self.inner.extension()
-    }
-
-    fn footer_layout(&self) -> Option<FooterLayout> {
-        self.inner.footer_layout()
-    }
-
-    fn is_reusable(&self) -> bool {
-        false
-    }
-
-    fn supports_primary_object_footer_reuse(&self) -> bool {
-        self.inner.supports_primary_object_footer_reuse()
-    }
-
-    fn open<'a>(
-        &'a self,
-        object: &'a ObjectSpec,
-        io: &'a mut IoContext<'_>,
-    ) -> Pin<Box<dyn Future<Output = VortexResult<OpenedFile>> + Send + 'a>> {
-        Box::pin(async move {
-            let object_id = io.bind_object(object)?;
-            let opened = self.inner.open(object, io).await?;
-            if opened.is_reusable()
-                && let Some(filesystem) = self.filesystem.upgrade()
-            {
-                let version = if self.is_remote {
-                    filesystem
-                        .footer_version(object_id, None)?
-                        .map(|(rev, len)| FooterVersion::Remote(rev, len))
-                } else {
-                    filesystem
-                        .local_footer_identity(object_id, None)?
-                        .and_then(cacheable_local_version)
-                };
-                if let Some(version) = version {
-                    self.cache.insert(
-                        FooterLookupKey {
-                            connection: self.connection,
-                            path: self.path.clone(),
-                            args: self.args.to_vec(),
-                        },
-                        Arc::new(Footer {
-                            metadata: Arc::clone(opened.node()),
-                            version,
-                        }),
-                    );
-                }
-            }
-            Ok(opened)
-        })
+impl ObjectBinding for FooterBinding {
+    fn opened(&self, id: ObjectId, object: &ObjectSpec, file: &OpenedFile) {
+        let Some(Validation::Miss(slot)) = self.versions.get(&id) else {
+            return;
+        };
+        let Some(Some(version)) = slot.get() else {
+            return;
+        };
+        self.cache.insert(
+            FooterLookupKey {
+                connection: self.connection,
+                path: object.identity.location.to_string(),
+                args: self.args.to_vec(),
+            },
+            Arc::new(Footer {
+                metadata: Arc::clone(file.node()),
+                version: version.clone(),
+            }),
+        );
     }
 }
 
@@ -261,6 +189,11 @@ fn stat_local_footer_identity(_path: &str) -> Option<LocalFileIdentity> {
     None
 }
 
+enum Validation {
+    Hit(Arc<Footer>),
+    Miss(OnceLock<Option<FooterVersion>>),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_footer(
     cache: &LastFooter,
@@ -271,9 +204,13 @@ fn validate_footer(
     args: &[String],
     is_remote: bool,
     pin_local: bool,
-) -> VortexResult<Option<Arc<dyn LazyNode>>> {
-    let Some(footer) = cache.candidate(connection, path, args) else {
-        return Ok(None);
+) -> VortexResult<Validation> {
+    let Some(footer) = cache.0.get(&FooterLookupKey {
+        connection,
+        path: path.to_owned(),
+        args: args.to_vec(),
+    }) else {
+        return Ok(Validation::Miss(OnceLock::new()));
     };
     let current = if is_remote {
         filesystem
@@ -285,13 +222,35 @@ fn validate_footer(
     {
         // Multi-file scans validate cached footers via stat() so metadata-only
         // queries (e.g. COUNT(*), MIN/MAX) avoid opening and closing every file.
-        cacheable_local_version(identity)
+        return Ok(
+            if cacheable_local_version(identity).as_ref() == Some(&footer.version) {
+                Validation::Hit(footer)
+            } else {
+                Validation::Miss(OnceLock::new())
+            },
+        );
     } else {
         filesystem
             .local_footer_identity(object_id, Some(path))?
             .and_then(cacheable_local_version)
     };
-    Ok((current.as_ref() == Some(&footer.version)).then(|| Arc::clone(&footer.metadata)))
+    Ok(if current.as_ref() == Some(&footer.version) {
+        Validation::Hit(footer)
+    } else {
+        Validation::Miss(OnceLock::from(current))
+    })
+}
+
+impl DuckDbFileSystem {
+    fn current_version(&self, id: ObjectId, remote: bool) -> VortexResult<Option<FooterVersion>> {
+        Ok(if remote {
+            self.footer_version(id, None)?
+                .map(|(rev, len)| FooterVersion::Remote(rev, len))
+        } else {
+            self.local_footer_identity(id, None)?
+                .and_then(cacheable_local_version)
+        })
+    }
 }
 
 impl BoundFiles {
@@ -342,42 +301,38 @@ impl BoundFiles {
                 pin_local,
             )?
         } else {
-            None
+            Validation::Miss(OnceLock::new())
         };
-        let metadata = if let Some(hit) = hit {
-            hit
-        } else {
-            let scope = io.scheduler().scope();
-            let mut session = scope.session();
-            let mut cx = IoContext::new(&scope, &mut session);
-            let metadata = io.block_on(format.open(first, &mut cx))?.into_node();
-            if let Some((cache, query)) = reuse
-                && metadata.is_reusable_metadata()
-            {
-                let version = if first_is_remote {
-                    filesystem
-                        .footer_version(lease.id(), None)?
-                        .map(|(rev, len)| FooterVersion::Remote(rev, len))
-                } else {
-                    filesystem
-                        .local_footer_identity(lease.id(), None)?
-                        .and_then(cacheable_local_version)
-                };
-                if let Some(version) = version {
-                    cache.insert(
-                        FooterLookupKey {
-                            connection: query.connection,
-                            path: first_path.clone(),
-                            args: args.to_vec(),
-                        },
-                        Arc::new(Footer {
-                            metadata: Arc::clone(&metadata),
-                            version,
-                        }),
-                    );
+        let metadata = match hit {
+            Validation::Hit(hit) => Arc::clone(&hit.metadata),
+            Validation::Miss(slot) => {
+                let scope = io.scheduler().scope();
+                let mut session = scope.session();
+                let mut cx = IoContext::new(&scope, &mut session);
+                let metadata = io.block_on(format.open(first, &mut cx))?.into_node();
+                if let Some((cache, query)) = reuse
+                    && metadata.is_reusable_metadata()
+                {
+                    let version = match slot.into_inner() {
+                        Some(observed) => observed,
+                        None => filesystem.current_version(lease.id(), first_is_remote)?,
+                    };
+                    if let Some(version) = version {
+                        cache.insert(
+                            FooterLookupKey {
+                                connection: query.connection,
+                                path: first_path.clone(),
+                                args: args.to_vec(),
+                            },
+                            Arc::new(Footer {
+                                metadata: Arc::clone(&metadata),
+                                version,
+                            }),
+                        );
+                    }
                 }
+                metadata
             }
-            metadata
         };
         let dtype = metadata.dtype().clone();
         let estimate = metadata.row_domain().estimated_rows().max(1);
@@ -478,7 +433,7 @@ impl BoundFiles {
             directory = directory.opened(Arc::clone(metadata));
             start = 1;
         }
-        let mut uses_caching_hook = false;
+        let mut versions = HashMap::default();
         for i in start..self.objects.len() {
             let spec = &self.objects[i];
             let path = &self.paths[i];
@@ -487,41 +442,43 @@ impl BoundFiles {
             registered.push(lease);
 
             if let (Some(cache), Some(query), Some(fs)) = (&self.footer, query, filesystem) {
-                let is_remote = is_remote_path(&spec.identity.location);
-                if let Some(hit) = validate_footer(
-                    cache,
-                    fs,
-                    object_id,
-                    query.connection,
-                    path,
-                    &self.args,
-                    is_remote,
-                    false,
-                )? {
-                    directory = directory.opened(hit);
+                // Repeated paths share a handle pool. Validate once so two
+                // occurrences cannot seed that pool with different revisions.
+                let validation = match versions.entry(object_id) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(validate_footer(
+                        cache,
+                        fs,
+                        object_id,
+                        query.connection,
+                        path,
+                        &self.args,
+                        is_remote_path(&spec.identity.location),
+                        false,
+                    )?),
+                };
+                if let Validation::Hit(hit) = validation {
+                    directory = directory.opened(Arc::clone(&hit.metadata));
                     continue;
                 }
-                uses_caching_hook = true;
-                let format: Arc<dyn FileFormat> = Arc::new(CachingFileFormat {
-                    inner: Arc::clone(&self.format),
-                    cache: Arc::clone(cache),
-                    filesystem: Arc::downgrade(fs),
-                    connection: query.connection,
-                    path: path.clone(),
-                    args: Arc::clone(&self.args),
-                    is_remote,
-                });
-                directory = directory.unopened(spec.clone(), format);
-            } else {
-                directory = directory.unopened(spec.clone(), Arc::clone(&self.format));
             }
+            directory = directory.unopened(spec.clone(), Arc::clone(&self.format));
         }
-        let root = if uses_caching_hook {
-            directory.into_plan()?
-        } else {
-            Arc::clone(directory.into_snapshot()?.root())
-        };
-        let plan = PlanBinding::from(root).with_objects(self.objects.clone());
+        let mut plan = PlanBinding::from(directory.into_plan()?);
+        if !versions.is_empty()
+            && let (Some(cache), Some(query), Some(fs)) = (&self.footer, query, filesystem)
+        {
+            let binding = Arc::new(FooterBinding {
+                cache: Arc::clone(cache),
+                connection: query.connection,
+                args: Arc::clone(&self.args),
+                versions,
+            });
+            fs.footers
+                .set(Arc::clone(&binding))
+                .map_err(|_| vortex_err!("duplicate footer binding"))?;
+            plan = plan.with_object_binding(binding);
+        }
         Ok((plan, registered))
     }
 }
@@ -538,98 +495,37 @@ pub fn file_spec(path: &str) -> ObjectSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use scandal::io::{IoLimits, IoScheduler};
-    use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
-    use scandal::plan::{Emit, Plan};
-    use vortex::dtype::{Nullability, PType};
-
-    #[derive(Debug)]
-    struct BindingCheckFormat {
-        dtype: DType,
-    }
-
-    #[derive(Debug)]
-    struct EmptyNode {
-        dtype: DType,
-    }
-
-    impl LazyNode for EmptyNode {
-        fn is_reusable_metadata(&self) -> bool {
-            true
-        }
-
-        fn row_domain(&self) -> scandal::RowDomain {
-            scandal::RowDomain::Exact(0)
-        }
-
-        fn dtype(&self) -> &DType {
-            &self.dtype
-        }
-
-        fn expand<'a>(
-            &'a self,
-            _request: &'a scandal::format::ExpansionRequest,
-            _io: &'a mut IoContext<'_>,
-        ) -> Pin<Box<dyn Future<Output = VortexResult<Arc<Plan>>> + Send + 'a>> {
-            let plan = Arc::new(Plan::Empty {
-                dtype: self.dtype.clone(),
-            });
-            Box::pin(async move { Ok(plan) })
-        }
-    }
-
-    impl FileFormat for BindingCheckFormat {
-        fn open<'a>(
-            &'a self,
-            object: &'a ObjectSpec,
-            io: &'a mut IoContext<'_>,
-        ) -> Pin<Box<dyn Future<Output = VortexResult<OpenedFile>> + Send + 'a>> {
-            let dtype = self.dtype.clone();
-            Box::pin(async move {
-                let _ = io.bind_object(object)?;
-                OpenedFile::reusable(Arc::new(EmptyNode { dtype }))
-            })
-        }
-    }
 
     #[test]
-    fn caching_file_format_is_rejected_from_directory_snapshot_and_binds_dynamically()
-    -> VortexResult<()> {
-        let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
-        let format: Arc<dyn FileFormat> = Arc::new(CachingFileFormat {
-            inner: Arc::new(BindingCheckFormat {
-                dtype: dtype.clone(),
-            }),
-            cache: Arc::new(LastFooter::default()),
-            filesystem: Weak::new(),
+    fn reopening_cannot_promote_weak_reads_or_mix_versions() -> VortexResult<()> {
+        let weak = ObjectId(1);
+        let strong = ObjectId(2);
+        let binding = FooterBinding {
+            cache: Arc::default(),
             connection: 1,
-            path: "test.parquet".to_owned(),
-            args: Arc::from([]),
-            is_remote: false,
-        });
-        assert!(!format.is_reusable());
-
-        let spec = ObjectSpec::nvme("test.parquet", None);
+            args: Arc::default(),
+            versions: [weak, strong]
+                .map(|id| (id, Validation::Miss(OnceLock::new())))
+                .into_iter()
+                .collect(),
+        };
+        let version = |ino| {
+            Some(FooterVersion::Local(LocalFileIdentity {
+                len: 32,
+                mtime_us: 0,
+                dev: 1,
+                ino,
+            }))
+        };
+        binding.observe(weak, None)?;
+        binding.observe(weak, version(1))?;
         assert!(
-            Directory::new(dtype.clone())
-                .unopened(spec.clone(), Arc::clone(&format))
-                .into_snapshot()
-                .is_err(),
-            "execution-bound CachingFileFormat must never enter a restartable DirectorySnapshot"
+            matches!(&binding.versions[&weak], Validation::Miss(slot) if matches!(slot.get(), Some(None)))
         );
-
-        let plan = Directory::new(dtype.clone())
-            .unopened(spec.clone(), format)
-            .into_plan()?;
-        // Running on a fresh scheduler without pre-registering an ObjectId proves
-        // CachingFileFormat resolves the object dynamically via io.bind_object(object).
-        let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-        let _ = scheduler.register(spec);
-        let request = ScanRequest::new(None, Emit::project_all(&dtype));
-        let scan =
-            Scan::builder_with_scheduler(plan, request, scheduler, ScanOrder::Unordered)?.start();
-        let mut worker = scan.worker();
-        assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
+        binding.observe(strong, version(1))?;
+        binding.observe(strong, version(1))?;
+        assert!(binding.observe(strong, version(2)).is_err());
+        assert!(binding.observe(strong, None).is_err());
         Ok(())
     }
 }

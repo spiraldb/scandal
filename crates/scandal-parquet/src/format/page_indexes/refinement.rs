@@ -3,12 +3,11 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use super::ParquetRequestExt;
 use crate::page_index::PageMorsels;
 use bytes::Bytes;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::metadata::page_index::PageIndexProvider;
-use scandal::format::ExpansionRequest;
+use scandal::format::{ExpansionRequest, RefinementBatch};
 use scandal::io::ObjectId;
 use scandal::plan::{EvidenceCost, IoContext};
 use vortex_array::expr::BoundExpression;
@@ -24,16 +23,6 @@ pub(crate) struct PageRefinement {
     pub(crate) statistics: Arc<[usize]>,
     pub(crate) offsets: Arc<[usize]>,
     pub(crate) tail: Option<(Range<u64>, Bytes)>,
-}
-
-/// One iterative refinement batch selected for a single Parquet row group.
-pub(crate) struct RefinementBatch {
-    pub(crate) proofs: Vec<usize>,
-    pub(crate) fields: Vec<usize>,
-    pub(crate) later: Vec<usize>,
-    pub(crate) more_proofs: bool,
-    pub(crate) cold: bool,
-    pub(crate) projected: Vec<usize>,
 }
 
 impl PageRefinement {
@@ -73,11 +62,7 @@ impl PageRefinement {
         }
     }
 
-    /// Select the next refinement batch for `group_id`:
-    /// 1. All resident active proofs + cheapest cold active proof (preserving physical order on ties).
-    /// 2. Downstream proofs (dynamic/ordered) once no active proof remains (or if resident).
-    /// 3. Field offsets: deferred to `later` if any proof may still reject the group and at least
-    ///    one non-proof field offset is cold; otherwise included immediately.
+    /// Describe available proofs and coordinates for the surviving demand.
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn select_batch(
         &self,
@@ -97,109 +82,38 @@ impl PageRefinement {
             &request.index_columns(),
             |cols| schema.expand_leaf_columns(cols, metadata.file_metadata().schema_descr()),
         );
-        let projected = demand.offsets.clone();
-        let costs = std::iter::once_with(|| PageIndexLeaves::cost(group, &demand.offsets));
-        if !demand.needed(group_count, morsels, costs) {
-            return RefinementBatch {
-                proofs: Vec::new(),
-                fields: Vec::new(),
-                later: Vec::new(),
-                more_proofs: false,
-                cold: false,
-                projected,
-            };
-        }
-
         let index = provider.or_else(|| metadata.page_index().map(Arc::as_ref));
-        let mut active_proofs: Vec<(usize, EvidenceCost)> = Vec::new();
-        let mut downstream_proofs: Vec<(usize, EvidenceCost)> = Vec::new();
-        let mut field_offsets: Vec<(usize, EvidenceCost)> = Vec::new();
-
-        for &leaf in &demand.filters {
-            if completed.binary_search(&leaf).is_ok() {
-                continue;
-            }
-            let active = demand.active.binary_search(&leaf).is_ok();
-            let cost = if index.is_some_and(|p| {
-                p.column_index(group_id, leaf).is_some() && p.offset_index(group_id, leaf).is_some()
-            }) {
-                Some(EvidenceCost::InMemory)
-            } else if self.statistics.binary_search(&leaf).is_ok()
-                && let Some(stats) = ChunkIndexes::statistics_range(metadata, group_id, leaf)
-            {
-                let coords = group.column(leaf).offset_index_range();
-                Some(self.cost(std::iter::once(stats).chain(coords)))
-            } else {
-                None
-            };
-            if let Some(cost) = cost {
-                if active {
-                    active_proofs.push((leaf, cost));
+        demand.select(
+            group_count,
+            morsels,
+            |leaves| PageIndexLeaves::cost(group, leaves),
+            completed,
+            |leaf| {
+                if index.is_some_and(|p| {
+                    p.column_index(group_id, leaf).is_some()
+                        && p.offset_index(group_id, leaf).is_some()
+                }) {
+                    Some(EvidenceCost::InMemory)
+                } else if self.statistics.binary_search(&leaf).is_ok()
+                    && let Some(stats) = ChunkIndexes::statistics_range(metadata, group_id, leaf)
+                {
+                    let coords = group.column(leaf).offset_index_range();
+                    Some(self.cost(std::iter::once(stats).chain(coords)))
                 } else {
-                    downstream_proofs.push((leaf, cost));
+                    None
                 }
-            }
-        }
-
-        for &leaf in &demand.offsets {
-            if self.offsets.binary_search(&leaf).is_ok()
-                && !index.is_some_and(|p| p.offset_index(group_id, leaf).is_some())
-                && let Some(range) = group.column(leaf).offset_index_range()
-            {
-                field_offsets.push((leaf, self.cost(std::iter::once(range))));
-            }
-        }
-
-        let mut proofs = Vec::new();
-        let mut fields = Vec::new();
-        let mut later = Vec::new();
-        let mut more_proofs = false;
-        let mut cold = false;
-
-        let next = active_proofs
-            .iter()
-            .min_by_key(|(_, cost)| *cost)
-            .map(|(leaf, _)| *leaf);
-        for (leaf, cost) in active_proofs {
-            if matches!(cost, EvidenceCost::InMemory) || next == Some(leaf) {
-                cold |= cost != EvidenceCost::InMemory;
-                proofs.push(leaf);
-            } else {
-                more_proofs = true;
-            }
-        }
-        for (leaf, cost) in downstream_proofs {
-            if next.is_some() && cost != EvidenceCost::InMemory {
-                more_proofs = true;
-            } else {
-                cold |= cost != EvidenceCost::InMemory;
-                proofs.push(leaf);
-            }
-        }
-        proofs.sort_unstable();
-
-        let defer = next.is_some()
-            && (more_proofs
-                || field_offsets.iter().any(|(leaf, cost)| {
-                    proofs.binary_search(leaf).is_err() && !matches!(cost, EvidenceCost::InMemory)
-                }));
-        for (leaf, cost) in field_offsets {
-            if !defer || proofs.binary_search(&leaf).is_ok() {
-                cold |= cost != EvidenceCost::InMemory;
-                fields.push(leaf);
-            } else {
-                later.push(leaf);
-            }
-        }
-
-        RefinementBatch {
-            proofs,
-            fields,
-            later,
-            more_proofs,
-            cold,
-            projected,
-        }
+            },
+            |leaf| {
+                if self.offsets.binary_search(&leaf).is_ok()
+                    && !index.is_some_and(|p| p.offset_index(group_id, leaf).is_some())
+                    && let Some(range) = group.column(leaf).offset_index_range()
+                {
+                    Some(self.cost(std::iter::once(range)))
+                } else {
+                    None
+                }
+            },
+        )
     }
 
     /// Build the [`IndexRead`] for a single group's selected batch, stripping
@@ -212,14 +126,18 @@ impl PageRefinement {
         metadata: &Arc<ParquetMetaData>,
         provider: Option<&Arc<dyn PageIndexProvider>>,
         group_id: usize,
-        mut proofs: Vec<usize>,
-        fields: Vec<usize>,
+        proofs: &[usize],
+        fields: &[usize],
         optional: &[usize],
     ) -> VortexResult<Option<IndexRead>> {
         let index = provider
             .map(Arc::as_ref)
             .or_else(|| metadata.page_index().map(Arc::as_ref));
-        proofs.retain(|&leaf| !index.is_some_and(|p| p.column_index(group_id, leaf).is_some()));
+        let proofs: Vec<_> = proofs
+            .iter()
+            .copied()
+            .filter(|&leaf| !index.is_some_and(|p| p.column_index(group_id, leaf).is_some()))
+            .collect();
         if proofs.is_empty() && fields.is_empty() {
             return Ok(None);
         }
@@ -260,10 +178,11 @@ impl PageRefinement {
             .iter()
             .filter(|(id, _)| *id != group_id)
             .flat_map(|&(id, _)| self.ranges(metadata, id));
-        let ranges = offsets
-            .chain(siblings)
-            .filter_map(|range| self.missing(range));
-        io.announce_metadata(object, ranges);
+        io.announce_group_metadata(
+            object,
+            offsets.filter_map(|range| self.missing(range)),
+            siblings.filter_map(|range| self.missing(range)),
+        );
     }
 
     /// The opening suffix can already cover the entire refinement. In that

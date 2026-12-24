@@ -3,10 +3,12 @@
 
 //! Reading objects through a DuckDB client context's file system.
 
+use crate::scan_v3::is_remote_path;
+use crate::table_scan::{FooterBinding, FooterVersion, cacheable_local_version};
 use std::collections::VecDeque;
 use std::ptr;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
@@ -53,6 +55,7 @@ struct LocalSharedShard {
 }
 
 pub(crate) struct DuckDbFileSystem {
+    pub(crate) footers: OnceLock<Arc<FooterBinding>>,
     client_context: ClientContextPtr,
     expected: Option<(ObjectIdentity, ObjectRevision, u64)>,
     session: VortexSession,
@@ -93,6 +96,7 @@ impl DuckDbFileSystem {
         Self {
             client_context: ClientContextPtr(client_context),
             expected: None,
+            footers: OnceLock::new(),
             local_allocator: DuckDbAllocator::for_read(session.allocator()),
             session,
             local_shared: std::array::from_fn(|_| LocalSharedShard::default()),
@@ -361,6 +365,17 @@ impl ObjectReader for DuckDbFileSystem {
             && (opened.version()?.as_ref() != Some(revision) || opened.size()? != *size)
         {
             vortex_bail!("object changed since DuckDB bound its statistics");
+        }
+        if let Some(footers) = self.footers.get() {
+            let version = if is_remote_path(&identity.location) {
+                opened
+                    .version()?
+                    .map(|rev| opened.size().map(|len| FooterVersion::Remote(rev, len)))
+                    .transpose()?
+            } else {
+                opened.local_stats()?.and_then(cacheable_local_version)
+            };
+            footers.observe(object_id, version)?;
         }
         match SharedLocalFsFile::try_from_fs_file(opened) {
             Ok(shared) => {

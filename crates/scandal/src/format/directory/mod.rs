@@ -225,10 +225,11 @@ impl UnopenedFile {
         };
         // Make the route available even to custom openers that only know
         // how to look up an existing identity on the scheduler.
-        io.bind_object(object)?;
-        let file = format.open(object, io).await?.into_node();
+        let id = io.bind_object(object)?;
+        let file = format.open(object, io).await?;
+        io.opened(id, object, &file);
         self.schema
-            .resolve(&self.dtype, file, None)
+            .resolve(&self.dtype, file.into_node(), None)
             .map_err(|err| vortex_err!("{}: {err}", object.identity.location))
     }
 

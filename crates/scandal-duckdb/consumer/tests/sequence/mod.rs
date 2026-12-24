@@ -32,7 +32,7 @@ impl FileFormat for SequenceFormat {
                 .get(&target)
                 .ok_or_else(|| vortex_err!("missing seed"))?
                 .as_host()[0];
-            OpenedFile::reusable(Arc::new(Sequence::new(u64::from(seed) + self.0)))
+            OpenedFile::try_new(Arc::new(Sequence::new(u64::from(seed) + self.0)))
         })
     }
 }

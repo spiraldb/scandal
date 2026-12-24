@@ -67,7 +67,7 @@ impl FileFormat for FileFormatAdapter {
                 &self.expansion_ns,
                 &self.opened,
             );
-            OpenedFile::scoped(Arc::new(Opened(page)))
+            OpenedFile::try_new(Arc::new(Opened(page)))
         })
     }
 }

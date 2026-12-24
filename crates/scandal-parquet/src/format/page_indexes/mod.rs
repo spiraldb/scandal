@@ -1,10 +1,9 @@
 //! Which page indexes an opened Parquet file keeps, how opening reads them, and how a plan reads
 //! the rest it needs without keeping them.
 
-mod plan;
 mod refinement;
-pub(crate) use plan::{PageIndexPlan, ParquetRequestExt};
 pub(crate) use refinement::PageRefinement;
+use scandal::format::PageIndexPlan;
 
 use std::ops::Range;
 use std::sync::Arc;

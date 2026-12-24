@@ -1,7 +1,7 @@
 //! Parquet as a [`FileFormat`]: opens footers and plans page-index reads per scan.
 
 mod page_indexes;
-pub(crate) use page_indexes::{PageRefinement, ParquetRequestExt};
+pub(crate) use page_indexes::PageRefinement;
 mod plan;
 mod summary;
 #[cfg(test)]
@@ -136,7 +136,7 @@ impl FileFormat for ParquetFormat {
         async move {
             let file = ParquetFile::open(object, self.session.clone(), io).await?;
             self.validate_nested_ids(file.schema_map.arrow_schema())?;
-            OpenedFile::reusable(Arc::new(file))
+            OpenedFile::try_new(Arc::new(file))
         }
         .boxed()
     }

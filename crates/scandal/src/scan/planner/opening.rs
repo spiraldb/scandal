@@ -19,50 +19,17 @@ use super::resident::ResidentSelection;
 use crate::compile::CompiledConjunct;
 use crate::compile::evidence::{CompiledProof, ProofBatch, ProofColumn, ResidentProof, ZoneFacts};
 use crate::format::ExpansionRequest;
-use crate::io::ObjectId;
-use crate::kernel::ObjectLatencyProfile;
+use crate::io::ReadTarget;
 use crate::plan::{
-    BooleanOperator, EvidenceCost, FieldOrdinal, IoContext, RowSet, ValueBound, ZoneSource,
+    BooleanOperator, ColumnSelection, FieldOrdinal, IoContext, RowSet, ValueBound, ZoneSource,
 };
 use crate::scan::EvidencePolicy;
-use crate::scan::scheduling::EvidenceAction;
 
 #[cfg(test)]
 mod tests;
 
-/// Only ranges that still contain candidates can require more evidence.
-pub struct ZoneDemand<'a> {
-    pub(super) live: &'a RowSet,
-    pub(super) policy: EvidencePolicy,
-    pub(super) width: usize,
-    pub(super) session: &'a VortexSession,
-}
-
-impl<'a> ZoneDemand<'a> {
-    /// Surviving physical row positions that still need evidence.
-    #[must_use]
-    pub const fn live(&self) -> &'a RowSet {
-        self.live
-    }
-
-    /// Active optional-evidence admission policy for this resolution.
-    #[must_use]
-    pub const fn policy(&self) -> EvidencePolicy {
-        self.policy
-    }
-
-    /// Maximum concurrent child evidence fetches allowed for this input.
-    #[must_use]
-    pub const fn width(&self) -> usize {
-        self.width
-    }
-
-    /// Session used to decode statistics tables.
-    #[must_use]
-    pub const fn session(&self) -> &'a VortexSession {
-        self.session
-    }
-}
+mod parts;
+pub use parts::{ZoneDemand, ZonePart};
 
 /// File-relative physical facts. Unknown ranges stay unknown after alignment.
 pub trait ZoneInputs: Sync {
@@ -96,21 +63,24 @@ pub trait ZoneInputs: Sync {
         Self::supports(&descriptor, agg).then_some(descriptor)
     }
 
-    /// Backing object for latency-profile and payload-size ROI gating on cold parts.
-    fn cold_object(&self) -> Option<ObjectId> {
-        None
+    /// Physical statistics reads for parts intersecting the remaining rows.
+    /// Already decoded parts require no transfer.
+    fn evidence_reads(
+        &self,
+        _descriptor: &Self::Descriptor,
+        _live: &RowSet,
+        _out: &mut Vec<ReadTarget>,
+    ) {
     }
 
-    /// Estimated physical bytes required to acquire the cold parts of `descriptor`
-    /// (`None` when resident or unknown).
-    fn cold_evidence_bytes(&self, _descriptor: &Self::Descriptor) -> Option<usize> {
-        None
-    }
-
-    /// Estimated payload bytes (`cold_bytes`) that pruning can avoid reading.
-    /// Defaults to `io.scheduler().object_len(object)` when [`Self::cold_object`] is `Some`.
-    fn estimated_payload_bytes(&self, _io: &IoContext<'_>) -> Option<u64> {
-        None
+    /// Describe payload segments reachable through this projection and selection.
+    /// Stop when the visitor returns true. It has seen enough bytes to admit the probe.
+    fn visit_payload(
+        &self,
+        _columns: &ColumnSelection,
+        _live: &RowSet,
+        _visit: &mut dyn FnMut(ReadTarget) -> bool,
+    ) {
     }
 
     fn column(
@@ -153,6 +123,7 @@ pub struct OpeningEvidence<'a, S: ZoneInputs> {
     policy: EvidencePolicy,
     width: usize,
     inputs: Vec<Input<S::Descriptor>>,
+    columns: ColumnSelection,
 }
 
 struct Input<D> {
@@ -187,6 +158,7 @@ impl<'a, S: ZoneInputs> OpeningEvidence<'a, S> {
             policy: EvidencePolicy::default(),
             width: usize::MAX,
             inputs: Vec::new(),
+            columns: ColumnSelection::all(),
         }
     }
 
@@ -232,19 +204,13 @@ impl<'a, S: ZoneInputs> OpeningEvidence<'a, S> {
     }
 
     pub async fn prune(
-        mut self,
+        self,
         request: &ExpansionRequest,
         io: &mut IoContext<'_>,
     ) -> VortexResult<PrunedWindows> {
-        if !request.allows_open_pruning() {
-            return Ok(PrunedWindows::all(self.rows));
-        }
-        self.policy = request.evidence_policy;
-        self.width = io.admission_width(Some(request));
-        Ok(self
-            .run::<false, false>(request.open_conjuncts(), request.dynamic_slots(), io)
-            .await?
-            .0)
+        self.prune_checking_satisfaction(request, false, io)
+            .await
+            .map(|(pruned, _)| pruned)
     }
 
     /// Prunes windows and, when `check_satisfaction` is `true`, checks static
@@ -265,6 +231,7 @@ impl<'a, S: ZoneInputs> OpeningEvidence<'a, S> {
             return Ok((PrunedWindows::all(self.rows), None));
         }
         self.policy = request.evidence_policy;
+        self.columns = request.physical_columns();
         self.width = io.admission_width(Some(request));
         if check_satisfaction {
             self.run::<true, true>(request.open_conjuncts(), request.dynamic_slots(), io)
@@ -474,45 +441,26 @@ impl<'a, S: ZoneInputs> OpeningEvidence<'a, S> {
         any || !alternative
     }
 
-    fn cold_policy_for(&self, missing: &[usize], io: &IoContext<'_>) -> EvidencePolicy {
-        if self.policy != EvidencePolicy::Adaptive || missing.is_empty() {
+    fn cold_policy_for(
+        &self,
+        missing: &[usize],
+        live: &RowSet,
+        io: &IoContext<'_>,
+    ) -> EvidencePolicy {
+        if self.policy != EvidencePolicy::Adaptive {
             return self.policy;
         }
-        let Some(object) = self.source.cold_object() else {
-            return self.policy;
-        };
-        let mut has_cold = false;
-        let mut estimated_bytes = 0usize;
+        let mut targets = Vec::new();
         for &id in missing {
             if let Some(desc) = &self.inputs[id].descriptor
                 && !S::resident(desc)
             {
-                has_cold = true;
-                if let Some(bytes) = self.source.cold_evidence_bytes(desc) {
-                    estimated_bytes = estimated_bytes.saturating_add(bytes);
-                }
+                self.source.evidence_reads(desc, live, &mut targets);
             }
         }
-        if !has_cold {
-            return self.policy;
-        }
-        let cold_bytes = self
-            .source
-            .estimated_payload_bytes(io)
-            .or_else(|| io.scheduler().object_len(object))
-            .unwrap_or(0);
-        let profile = io
-            .scheduler()
-            .latency_profile(object)
-            .unwrap_or_else(ObjectLatencyProfile::in_memory);
-        let action = EvidenceAction::admit_cold_evidence(
-            self.policy,
-            Some(EvidenceCost::RequiresIo { estimated_bytes }),
-            cold_bytes,
-            profile,
-            io.scheduler().has_io_overlap(),
-        );
-        if action.should_probe() {
+        if self.policy.admits_reads(io.scheduler(), &targets, |visit| {
+            self.source.visit_payload(&self.columns, live, visit);
+        }) {
             self.policy
         } else {
             EvidencePolicy::SkipOptionalEvidence
@@ -552,7 +500,7 @@ impl<'a, S: ZoneInputs> OpeningEvidence<'a, S> {
                 missing.push(id);
             }
         }
-        let effective_policy = self.cold_policy_for(&missing, io);
+        let effective_policy = self.cold_policy_for(&missing, live, io);
         if effective_policy == EvidencePolicy::SkipOptionalEvidence {
             missing.retain(|&id| {
                 bindings[id]

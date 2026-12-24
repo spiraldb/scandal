@@ -326,3 +326,27 @@ fn residual_demand_releases_only_the_proven_filter_input() -> VortexResult<()> {
     );
     Ok(())
 }
+
+#[test]
+fn cache_reuse_stops_at_the_scheduler_object_namespace() {
+    let dtype = DType::Primitive(PType::U64, Nullability::NonNullable);
+    let request = ScanRequest::new(None, Emit::project_all(&dtype))
+        .for_expansion(crate::compile::EvidenceEvaluator::default_session());
+    let first = Arc::new(crate::io::IoScheduler::default());
+    let other = Arc::new(crate::io::IoScheduler::default());
+    let get = |scheduler: &Arc<crate::io::IoScheduler>, value: u32| {
+        let scope = scheduler.scope();
+        let mut session = scope.session();
+        let io = crate::plan::IoContext::new(&scope, &mut session);
+        request.clone().shared_cache(&io, |_| value)
+    };
+    let old = get(&first, 1);
+    assert!(Arc::ptr_eq(&old, &get(&first, 2)));
+    assert_eq!(*get(&other, 3), 3);
+    let retired = Arc::downgrade(&old);
+    drop(old);
+    drop(first);
+    let next = Arc::new(crate::io::IoScheduler::default());
+    assert_eq!(*get(&next, 4), 4);
+    assert!(retired.upgrade().is_none());
+}

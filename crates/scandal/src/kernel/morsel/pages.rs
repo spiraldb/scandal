@@ -2,8 +2,8 @@
 
 use std::ops::Range;
 
-use scandal::kernel::ZoneGallop;
-use scandal::kernel::morsel::DEFAULT_WORKERS;
+use crate::kernel::ZoneGallop;
+use crate::kernel::morsel::DEFAULT_WORKERS;
 
 #[cfg(test)]
 mod tests;
