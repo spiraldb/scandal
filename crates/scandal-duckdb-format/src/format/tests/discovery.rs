@@ -398,7 +398,64 @@ fn cached_data_cannot_bypass_the_catalog_checksum() -> VortexResult<()> {
     assert!(cached(&f, &cache).is_err());
     assert_eq!(cache.stats().hits, 1);
     assert_eq!(f.driver.object_gets(f.object), 2);
+    // The corrupt cached block must be evicted on decode failure.
+    assert!(cache.stats().pinned_bytes <= HEADER);
     cache.clear();
     balance(&pool, &ledger, 0);
+    Ok(())
+}
+
+#[test]
+fn host_budget_without_accountant_keeps_duckdb_file_reusable_and_detaches_bytes() -> VortexResult<()>
+{
+    let bytes = image()?;
+    let pool = SegmentBudget::new(16 << 20);
+    assert!(pool.allows_file_retention());
+    assert!(pool.reserves_host_io());
+    let f = source(bytes, true, Some(pool.clone()));
+    let root = f.open("t")?;
+    // Without a host accountant, `allows_file_retention()` is true: the opened
+    // file stays reusable and detaches retained bytes so the budget grant drops.
+    assert!(root.is_reusable_metadata());
+    assert_eq!(pool.total_bytes(), 0);
+    drop((root, f));
+    assert_eq!(pool.total_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn resolve_columns_verifies_and_advances_in_one_compute_turn_without_leaking_on_cancel()
+-> VortexResult<()> {
+    let bytes = image()?;
+    let f = source(bytes.clone(), true, None);
+    let db = DuckDbDatabase::from_bytes(f.object, &bytes)?;
+    let table = Arc::new(
+        db.catalog()
+            .table("t")
+            .ok_or_else(|| vortex_err!("missing t"))?
+            .clone(),
+    );
+    let base = Arc::new(MetadataBlockStore::with_header(db.catalog().header.clone()));
+
+    // Verify cancellation before acceptance never mutates `segment_cache` or `base`.
+    let scope = f.scheduler.scope();
+    let mut session = scope.session();
+    let mut io = IoContext::new(&scope, &mut session);
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut fut = Box::pin(table.resolve_columns(&base, f.object, 0, Arc::from([0]), &mut io));
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
+    // Complete I/O, then drop future before polling it to completion.
+    assert!(f.driver.drive_sync(&f.scheduler, 1)? >= 1);
+    drop(fut);
+    assert!(base.is_empty());
+    assert!(!table.has_cached_column_segments(0, 0));
+
+    // A normal completion resolves and publishes both blocks and column segments.
+    let scope2 = f.scheduler.scope();
+    let mut session2 = scope2.session();
+    let mut io2 = IoContext::new(&scope2, &mut session2);
+    f.block_on(table.resolve_columns(&base, f.object, 0, Arc::from([0]), &mut io2))?;
+    assert!(table.has_cached_column_segments(0, 0));
+    assert!(!base.is_empty());
     Ok(())
 }

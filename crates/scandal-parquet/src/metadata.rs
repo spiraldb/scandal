@@ -4,7 +4,7 @@
 //! After row group pruning, selective loads request each surviving chunk's
 //! index range. Only an explicit all-index open uses the covering range.
 
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::sync::{Arc, OnceLock};
 
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
@@ -16,6 +16,7 @@ use parquet::errors::ParquetError;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder};
 use parquet::schema::types::{SchemaDescriptor, Type as SchemaType};
 use rustc_hash::FxHashSet;
+use vortex_array::ExecutionCtx;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldName, FieldNames, MapDType, Nullability, StructFields};
 use vortex_arrow::ArrowSessionExt;
@@ -24,7 +25,7 @@ use vortex_session::VortexSession;
 
 use scandal::cache::PlanCacheIdentity;
 use scandal::compile::CompiledConjunct;
-use scandal::format::{ExpansionRequest, FooterLayout};
+use scandal::format::{ExpansionRequest, FetchDecode, FooterLayout, ResidentBytes};
 use scandal::io::{ByteRead, FetchPriority, ObjectId, ObjectIdentity, ReadTarget};
 use scandal::plan::{ColumnSelection, FieldMaskExt, FieldOrdinal, IoContext, LazyNode, Plan};
 
@@ -660,28 +661,9 @@ impl ParquetRangeSlicer {
         Ok(Bytes::from(assembled))
     }
 
-    /// Submits an async batch fetch for `ranges` and returns raw `(targets, handles)` without an
-    /// extra `io.compute` hop, so callers with their own decode job can slice inside that job.
-    pub(crate) async fn fetch_targets(
-        object_id: ObjectId,
-        ranges: &[Range<u64>],
-        priority: FetchPriority,
-        io: &mut IoContext<'_>,
-    ) -> VortexResult<(Vec<ReadTarget>, Vec<BufferHandle>)> {
-        let targets = Self::build_targets(object_id, ranges)?;
-        if targets.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        let handles = io
-            .submit_fetch(targets.iter().copied(), priority)
-            .wait()
-            .await?;
-        Ok((targets, handles))
-    }
-
-    /// Synchronously slices `(targets, handles)` returned by [`Self::fetch_targets`] back into
-    /// one `Bytes` per requested range in `ranges`.
-    pub(crate) fn slice_fetched_ranges(
+    /// Synchronously slices `(targets, handles)` back into one `Bytes` per requested range in
+    /// `ranges` (each range owns consecutive chunks from [`Self::build_targets`]).
+    pub(crate) fn slice_ranges(
         ranges: &[Range<u64>],
         targets: Vec<ReadTarget>,
         handles: Vec<BufferHandle>,
@@ -712,38 +694,98 @@ impl ParquetRangeSlicer {
         priority: FetchPriority,
         io: &mut IoContext<'_>,
     ) -> VortexResult<Vec<Bytes>> {
-        let (targets, mut handles) = Self::fetch_targets(object_id, ranges, priority, io).await?;
+        let targets = Self::build_targets(object_id, ranges)?;
         if targets.is_empty() {
             return Ok(vec![Bytes::new(); ranges.len()]);
         }
-        // One contiguous response is a cheap buffer view. Multi-range lookup
-        // and stitching split ranges can walk or copy the entire response.
-        if let [range] = ranges
-            && let [target] = targets.as_slice()
-            && let Some(handle) = handles.pop()
-        {
-            return Ok(vec![Self::slice_exact(range, &[(*target, handle)])?]);
-        }
-        let ranges = ranges.to_vec();
-        io.compute(move |_| Self::slice_fetched_ranges(&ranges, targets, handles))
-            .await
+        io.fetch_decode(RangeRead {
+            targets,
+            ranges: ranges.to_vec(),
+            priority,
+        })
+        .await
     }
 }
 
-enum MetadataStep {
-    Done(Arc<ParquetMetaData>),
-    Fetch(Box<ParquetMetaDataPushDecoder>, Vec<Range<u64>>),
+struct RangeRead {
+    targets: Vec<ReadTarget>,
+    ranges: Vec<Range<u64>>,
+    priority: FetchPriority,
 }
 
-impl MetadataStep {
-    fn advance(mut decoder: ParquetMetaDataPushDecoder) -> VortexResult<Self> {
+impl FetchDecode for RangeRead {
+    type Output = Vec<Bytes>;
+
+    fn targets(&self) -> &[ReadTarget] {
+        &self.targets
+    }
+
+    fn priority(&self) -> FetchPriority {
+        self.priority
+    }
+
+    fn decode(
+        self,
+        buffers: Vec<BufferHandle>,
+        _: &ResidentBytes<'_>,
+        _: &mut ExecutionCtx,
+    ) -> VortexResult<Self::Output> {
+        ParquetRangeSlicer::slice_ranges(&self.ranges, self.targets, buffers)
+    }
+}
+
+struct FooterRead {
+    object: ObjectId,
+    len: u64,
+    decoder: Box<ParquetMetaDataPushDecoder>,
+    ranges: Vec<Range<u64>>,
+    targets: Vec<ReadTarget>,
+}
+
+impl FooterRead {
+    fn advance(
+        object: ObjectId,
+        len: u64,
+        mut decoder: ParquetMetaDataPushDecoder,
+    ) -> VortexResult<ControlFlow<Arc<ParquetMetaData>, Self>> {
         match decoder.try_decode().map_err(pq_err)? {
-            DecodeResult::Data(metadata) => Ok(Self::Done(Arc::new(metadata))),
-            DecodeResult::NeedsData(ranges) => Ok(Self::Fetch(Box::new(decoder), ranges)),
+            DecodeResult::Data(metadata) => Ok(ControlFlow::Break(Arc::new(metadata))),
+            DecodeResult::NeedsData(ranges) => Ok(ControlFlow::Continue(Self {
+                object,
+                len,
+                decoder: Box::new(decoder),
+                targets: ParquetRangeSlicer::build_targets(object, &ranges)?,
+                ranges,
+            })),
             DecodeResult::Finished => {
                 vortex_bail!("ParquetMetaDataPushDecoder unexpectedly returned Finished")
             }
         }
+    }
+}
+
+impl FetchDecode for FooterRead {
+    type Output = ControlFlow<Arc<ParquetMetaData>, Self>;
+
+    fn targets(&self) -> &[ReadTarget] {
+        &self.targets
+    }
+
+    fn extent(&self) -> Option<(ObjectId, u64)> {
+        Some((self.object, self.len))
+    }
+
+    fn decode(
+        mut self,
+        buffers: Vec<BufferHandle>,
+        _: &ResidentBytes<'_>,
+        _: &mut ExecutionCtx,
+    ) -> VortexResult<Self::Output> {
+        let bytes = ParquetRangeSlicer::slice_ranges(&self.ranges, self.targets, buffers)?;
+        self.decoder
+            .push_ranges(self.ranges, bytes)
+            .map_err(pq_err)?;
+        Self::advance(self.object, self.len, *self.decoder)
     }
 }
 
@@ -926,14 +968,17 @@ impl ParquetMetadataLoader {
         }
 
         io.check_footer_extent(self.object_id, self.file_len)?;
-        let indexed = ChunkIndexes {
+        let indexes = ChunkIndexes {
             row_groups: surviving_row_groups.to_vec(),
             column_index_leaves: Arc::from(filter_leaves),
             offset_index_leaves: Arc::from(offset_leaves),
-            optional_offsets: None,
-        }
-        .read(self.object_id, &metadata, cached_tail, io)
-        .await?;
+        };
+        let tail = cached_tail.cloned();
+        let object = self.object_id;
+        let file_len = self.file_len;
+        let indexed = io
+            .resolve_decode(move |_| indexes.footer(object, Some(file_len), metadata, tail))
+            .await?;
         io.check_footer_extent(self.object_id, self.file_len)?;
         Ok(indexed)
     }
@@ -947,36 +992,15 @@ impl ParquetMetadataLoader {
     ) -> VortexResult<Arc<ParquetMetaData>> {
         let len = self.file_len;
         io.check_footer_extent(self.object_id, len)?;
-        let mut step = io
-            .compute(move |_| {
-                let mut decoder = start(len).map_err(pq_err)?;
-                if let Some((range, bytes)) = tail {
-                    decoder.push_range(range, bytes).map_err(pq_err)?;
-                }
-                MetadataStep::advance(decoder)
-            })
-            .await?;
-        loop {
-            match step {
-                MetadataStep::Done(metadata) => return Ok(metadata),
-                MetadataStep::Fetch(mut decoder, ranges) => {
-                    let bufs = ParquetRangeSlicer::fetch_ranges(
-                        self.object_id,
-                        &ranges,
-                        FetchPriority::Pioneer,
-                        io,
-                    )
-                    .await?;
-                    io.check_footer_extent(self.object_id, len)?;
-                    step = io
-                        .compute(move |_| {
-                            decoder.push_ranges(ranges, bufs).map_err(pq_err)?;
-                            MetadataStep::advance(*decoder)
-                        })
-                        .await?;
-                }
+        let object = self.object_id;
+        io.discover(move |_| {
+            let mut decoder = start(len).map_err(pq_err)?;
+            if let Some((range, bytes)) = tail {
+                decoder.push_range(range, bytes).map_err(pq_err)?;
             }
-        }
+            FooterRead::advance(object, len, decoder)
+        })
+        .await
     }
 
     /// Runs full two-phase metadata load:

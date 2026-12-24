@@ -84,19 +84,27 @@ impl MetadataCache {
     }
 
     /// Looks up a typed metadata slot for `key`.
+    /// Unversioned keys are never served so overwrites cannot return stale metadata.
     #[must_use]
     pub fn get<T: Send + Sync + 'static>(&self, key: &ObjectIdentity) -> Option<Arc<T>> {
+        if !key.revision.is_pinned() {
+            return None;
+        }
         let slot_key = Lookup(key, TypeId::of::<T>());
         let entry = self.slots.get_equivalent(&slot_key)?;
         entry.downcast::<T>().ok()
     }
 
     /// Inserts or replaces a typed metadata slot for `key`, returning the previous value if any.
+    /// Unversioned keys are rejected without inserting.
     pub fn insert<T: Send + Sync + 'static>(
         &self,
         key: ObjectIdentity,
         value: Arc<T>,
     ) -> Option<Arc<T>> {
+        if !key.revision.is_pinned() {
+            return None;
+        }
         let slot_key = (key, TypeId::of::<T>());
         let erased: Arc<dyn Any + Send + Sync> = value;
         let prev =
@@ -109,11 +117,15 @@ impl MetadataCache {
     ///
     /// Note: `init` runs outside the write lock so concurrent readers are never blocked while
     /// parsing metadata. If two threads race on the same key, the first winner is retained.
+    /// Unversioned keys bypass the cache and always invoke `init`.
     pub fn get_or_insert_with<T: Send + Sync + 'static>(
         &self,
         key: &ObjectIdentity,
         init: impl FnOnce() -> Arc<T>,
     ) -> Arc<T> {
+        if !key.revision.is_pinned() {
+            return init();
+        }
         if let Some(existing) = self.get::<T>(key) {
             return existing;
         }
@@ -127,11 +139,15 @@ impl MetadataCache {
     }
 
     /// Fallible variant of [`Self::get_or_insert_with`].
+    /// Unversioned keys bypass the cache and always invoke `init`.
     pub fn get_or_try_insert_with<T: Send + Sync + 'static, E>(
         &self,
         key: &ObjectIdentity,
         init: impl FnOnce() -> Result<Arc<T>, E>,
     ) -> Result<Arc<T>, E> {
+        if !key.revision.is_pinned() {
+            return init();
+        }
         if let Some(existing) = self.get::<T>(key) {
             return Ok(existing);
         }
@@ -146,6 +162,9 @@ impl MetadataCache {
 
     /// Removes and returns the typed metadata slot for `key`, if present.
     pub fn remove<T: Send + Sync + 'static>(&self, key: &ObjectIdentity) -> Option<Arc<T>> {
+        if !key.revision.is_pinned() {
+            return None;
+        }
         let slot_key = Lookup(key, TypeId::of::<T>());
         let prev = self.slots.remove_equivalent(&slot_key)?;
         prev.downcast::<T>().ok()
@@ -182,7 +201,7 @@ mod tests {
         let cache = MetadataCache::with_capacity_bytes(cap);
         assert!(cache.is_empty());
 
-        let k0 = ObjectIdentity::named("f0");
+        let k0 = ObjectIdentity::immutable("f0", "v1");
         assert!(cache.insert::<u64>(k0.clone(), Arc::new(10)).is_none());
         assert_eq!(
             cache.insert::<u64>(k0.clone(), Arc::new(20)),
@@ -201,7 +220,7 @@ mod tests {
 
         // Inserting many distinct entries must evict old entries and stay strictly bounded.
         for i in 0..32u64 {
-            let k = ObjectIdentity::named(format!("file_{i}"));
+            let k = ObjectIdentity::immutable(format!("file_{i}"), "v1");
             let got = cache.get_or_insert_with::<u64>(&k, || Arc::new(i));
             assert_eq!(*got, i);
             assert!(cache.len() <= 4, "len {} exceeded cap 4", cache.len());
@@ -211,5 +230,28 @@ mod tests {
         cache.clear();
         assert!(cache.is_empty());
         assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn metadata_cache_rejects_unversioned_identities() {
+        let cache = MetadataCache::new();
+        let unversioned = ObjectIdentity::named("mutable/path");
+        assert!(
+            cache
+                .insert::<u64>(unversioned.clone(), Arc::new(1))
+                .is_none()
+        );
+        assert!(cache.get::<u64>(&unversioned).is_none());
+        assert!(cache.is_empty());
+
+        let v1 = cache.get_or_insert_with::<u64>(&unversioned, || Arc::new(2));
+        let v2 = cache.get_or_insert_with::<u64>(&unversioned, || Arc::new(3));
+        assert_eq!(*v1, 2);
+        assert_eq!(*v2, 3);
+        let v3: Result<Arc<u64>, ()> =
+            cache.get_or_try_insert_with(&unversioned, || Ok(Arc::new(4)));
+        assert_eq!(*v3.unwrap(), 4);
+        assert!(cache.is_empty());
+        assert!(cache.remove::<u64>(&unversioned).is_none());
     }
 }

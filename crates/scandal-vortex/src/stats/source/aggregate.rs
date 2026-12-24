@@ -36,16 +36,15 @@ impl VortexZoneSource {
 
     pub(super) fn aggregate_columns(
         &self,
-        input: TableInput,
+        table: Option<&DecodedTable>,
         requests: &[AggRequest],
         live: &ZoneSelection,
     ) -> VortexResult<Vec<Vec<Option<Scalar>>>> {
-        let table = self.decode_table(input)?;
         // Encodings are registered on the file's session, which may differ from the host's.
         let mut ctx = self.session.create_execution_ctx();
         requests
             .iter()
-            .map(|req| self.aggregate_column(table.as_deref(), req, live, &mut ctx))
+            .map(|req| self.aggregate_column(table, req, live, &mut ctx))
             .collect()
     }
 

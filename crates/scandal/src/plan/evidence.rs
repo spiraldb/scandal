@@ -129,7 +129,8 @@ impl ConjunctSatisfaction {
 }
 
 /// Cost classification of a [`SecondaryIndex`] for the two-factor Tier-1 `eval_index` ROI gate.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+/// Prefer resident inputs, then smaller transfers, when any one proof may suffice.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EvidenceCost {
     /// Zero-I/O in-memory metadata (Parquet footer/ColumnIndex, preloaded Vortex stats).
     #[default]

@@ -151,15 +151,16 @@ impl DuckDbTableMeta {
             .insert((row_group_idx, col_idx), segments);
     }
 
-    /// Parses (or returns cached) `PersistentColumnData` for `(row_group_idx, col_idx)` from `store` ($O(1)$ per projected column!).
-    pub fn load_column_segments(
+    /// Parses `PersistentColumnData` for `(row_group_idx, col_idx)` from `store` without mutating
+    /// `self.segment_cache`. Returns `Ok(None)` when the entry is already cached.
+    pub(crate) fn parse_column_segments(
         &self,
         store: &MetadataBlockStore,
         row_group_idx: usize,
         col_idx: usize,
-    ) -> MetaResult<Arc<DuckDbColumnSegments>> {
-        if let Some(cached) = self.cached_column_segments(row_group_idx, col_idx) {
-            return Ok(cached);
+    ) -> MetaResult<Option<Arc<DuckDbColumnSegments>>> {
+        if self.has_cached_column_segments(row_group_idx, col_idx) {
+            return Ok(None);
         }
         let rg = self.row_groups.get(row_group_idx).ok_or_else(|| {
             MetaReadError::Corrupt(vortex_err!("RowGroup index {row_group_idx} out of bounds"))
@@ -174,7 +175,46 @@ impl DuckDbTableMeta {
         })?;
         let mut mr = MetaReader::new(store, ptr);
         let mut de = BinaryDeserializer::new(&mut mr);
-        let parsed = Arc::new(parse_persistent_column_data(&mut de, &col_def.duckdb_type)?);
+        Ok(Some(Arc::new(parse_persistent_column_data(
+            &mut de,
+            &col_def.duckdb_type,
+        )?)))
+    }
+
+    /// Publishes verified column segment descriptors after the owning future accepts them.
+    pub(crate) fn publish_column_segments(
+        &self,
+        row_group_idx: usize,
+        parsed: Vec<(usize, Arc<DuckDbColumnSegments>)>,
+    ) {
+        if parsed.is_empty() {
+            return;
+        }
+        let mut guard = self.segment_cache.write();
+        for (col_idx, segments) in parsed {
+            guard.entry((row_group_idx, col_idx)).or_insert(segments);
+        }
+    }
+
+    /// Parses (or returns cached) `PersistentColumnData` for `(row_group_idx, col_idx)` from `store` ($O(1)$ per projected column!).
+    pub fn load_column_segments(
+        &self,
+        store: &MetadataBlockStore,
+        row_group_idx: usize,
+        col_idx: usize,
+    ) -> MetaResult<Arc<DuckDbColumnSegments>> {
+        if let Some(cached) = self.cached_column_segments(row_group_idx, col_idx) {
+            return Ok(cached);
+        }
+        let Some(parsed) = self.parse_column_segments(store, row_group_idx, col_idx)? else {
+            return self
+                .cached_column_segments(row_group_idx, col_idx)
+                .ok_or_else(|| {
+                    MetaReadError::Corrupt(vortex_err!(
+                        "missing cached column segments for ({row_group_idx}, {col_idx})"
+                    ))
+                });
+        };
         let mut guard = self.segment_cache.write();
         let entry = guard
             .entry((row_group_idx, col_idx))

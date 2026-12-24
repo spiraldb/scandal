@@ -117,11 +117,16 @@ impl ParquetFile {
         let tail = tail.and_then(|tail| Self::before_footer(tail, file_len));
         let cols = cols.to_vec();
         // A reusable file must not pin a transfer charged to the opening
-        // execution. Keep the tail only when the host allows retention.
+        // execution. Keep the tail only when the host allows retention, and
+        // detach bytes if a host-reserving budget owns the opening grant.
         let retain = io
             .scheduler()
             .budget()
             .is_none_or(|b| b.allows_file_retention());
+        let detach = io
+            .scheduler()
+            .budget()
+            .is_some_and(|b| b.reserves_host_io() && b.allows_file_retention());
         // Resolve single-leaf columns directly from `ParquetMetaData` before constructing
         // `ParquetSchemaMap` so `ArrowReaderMetadata::try_new` runs ONCE instead of twice!
         let mut leaves: Vec<usize> = cols
@@ -137,14 +142,26 @@ impl ParquetFile {
                 row_groups,
                 column_index_leaves: Arc::clone(&leaves_arc),
                 offset_index_leaves: leaves_arc,
-                optional_offsets: None,
             };
-            indexes.read(object, &metadata, tail.as_ref(), io).await?
+            let suffix = tail.clone();
+            io.resolve_decode(move |_| indexes.footer(object, Some(file_len), metadata, suffix))
+                .await?
         } else {
             leaves.clear();
             metadata
         };
-        let footer_tail = if retain { tail } else { None };
+        let footer_tail = if retain {
+            tail.map(|(range, bytes)| {
+                let bytes = if detach {
+                    Bytes::copy_from_slice(&bytes)
+                } else {
+                    bytes
+                };
+                (range, bytes)
+            })
+        } else {
+            None
+        };
         let expected_leaves = leaves.clone();
         io.compute(move |_| {
             let file = Self::new(

@@ -353,3 +353,61 @@ fn previously_loaded_min_does_not_make_missing_max_available() -> VortexResult<(
     assert_eq!(maps.descriptions.load(Ordering::Relaxed), 2);
     Ok(())
 }
+
+#[test]
+fn ranking_never_triggers_cold_io() -> VortexResult<()> {
+    use crate::format::ZoneRankingHint;
+    use crate::operator::scan::ScanRequest;
+    use crate::plan::{Emit, RowSet};
+
+    let dtype = schema();
+    let live = RowSet::from_range(0..10);
+    let session = EvidenceEvaluator::default_session();
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+
+    let make_req = |column: FieldOrdinal, descending: bool| {
+        let mut req = ScanRequest::new(None, Emit::project_all(&dtype));
+        req.requirements.dynamic_zone_cols = vec![column];
+        req.hints.zone_order = Some(ZoneRankingHint {
+            column,
+            descending,
+            nulls_first: false,
+        });
+        req.for_expansion(session)
+    };
+
+    // 1. All-cold column 0: must return None with 0 cold reads even under default EvidencePolicy.
+    let cold_maps = Maps::default();
+    let scope = scheduler.scope();
+    let mut s = scope.session();
+    let mut io = IoContext::new(&scope, &mut s);
+    let cold = OpeningEvidence::new(10, &dtype, None, &cold_maps, session)
+        .ranking(&make_req(FieldOrdinal(0), false), &live, &mut io)
+        .now_or_never()
+        .expect("inline")?;
+    assert!(cold.is_none());
+    assert_eq!(cold_maps.reads.load(Ordering::Relaxed), 0);
+
+    // 2. Mixed column 0 (one resident part + two cold parts): resolves resident part only, 0 cold reads.
+    let mixed_maps = Maps {
+        mixed: true,
+        ..Default::default()
+    };
+    let mixed = OpeningEvidence::new(10, &dtype, None, &mixed_maps, session)
+        .ranking(&make_req(FieldOrdinal(0), false), &live, &mut io)
+        .now_or_never()
+        .expect("inline")?;
+    assert!(mixed.is_some());
+    assert_eq!(mixed_maps.reads.load(Ordering::Relaxed), 0);
+
+    // 3. Fully resident column 1 (ascending -> Min supported): resolves with 0 cold reads.
+    let hot_maps = Maps::default();
+    let hot = OpeningEvidence::new(10, &dtype, None, &hot_maps, session)
+        .ranking(&make_req(FieldOrdinal(1), false), &live, &mut io)
+        .now_or_never()
+        .expect("inline")?;
+    assert!(hot.is_some());
+    assert_eq!(hot_maps.reads.load(Ordering::Relaxed), 0);
+
+    Ok(())
+}

@@ -4,10 +4,12 @@
 use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
-use scandal::io::{ByteRead, FetchPriority, ObjectSpec, ReadTarget};
+use scandal::format::{FetchDecode, ResidentBytes};
+use scandal::io::{ByteRead, ObjectId, ObjectSpec, ReadTarget};
 use scandal::plan::{DeleteSource, IoContext, PreloadedDeletes, RowSet};
 use tokio::sync::OnceCell;
-use vortex_buffer::Alignment;
+use vortex_array::ExecutionCtx;
+use vortex_array::buffer::BufferHandle;
 use vortex_error::{VortexResult, vortex_err};
 
 #[cfg(doc)]
@@ -81,8 +83,16 @@ impl LazyPuffinDv {
                 if let Some(deleted) = self.cached.get() {
                     return VortexResult::Ok(Arc::clone(deleted));
                 }
+                let retain = io
+                    .scheduler()
+                    .budget()
+                    .is_none_or(|b| b.allows_file_retention());
                 let parsed = Arc::new(self.fetch(io).await?);
-                Ok(Arc::clone(self.cached.get_or_init(|| parsed)))
+                if retain {
+                    Ok(Arc::clone(self.cached.get_or_init(|| parsed)))
+                } else {
+                    Ok(parsed)
+                }
             })
             .await?;
         Ok(Arc::clone(loaded))
@@ -91,29 +101,47 @@ impl LazyPuffinDv {
     async fn fetch(&self, io: &mut IoContext<'_>) -> VortexResult<RowSet> {
         let location = &self.location;
         let object = io.bind_object(&location.object)?;
-        let target = ReadTarget {
-            object,
-            read: ByteRead::Range {
-                byte_offset: location.offset,
-                len_bytes: location.length,
-                alignment: Alignment::new(1),
-            },
+        let read = PuffinRead {
+            target: ReadTarget::new(object, ByteRead::range(location.offset, location.length)),
+            extent: io.scheduler().object_len(object),
+            rows: self.rows,
+            cardinality: self.cardinality,
         };
-        let mut handles = io
-            .submit_fetch([target], FetchPriority::Pioneer)
-            .wait()
-            .await?;
-        let handle = handles
+        io.fetch_decode(read).await
+    }
+}
+
+struct PuffinRead {
+    target: ReadTarget,
+    extent: Option<u64>,
+    rows: u64,
+    cardinality: Option<u64>,
+}
+
+impl FetchDecode for PuffinRead {
+    type Output = RowSet;
+
+    fn targets(&self) -> &[ReadTarget] {
+        std::slice::from_ref(&self.target)
+    }
+
+    fn extent(&self) -> Option<(ObjectId, u64)> {
+        Some((self.target.object, self.extent?))
+    }
+
+    fn decode(
+        self,
+        mut buffers: Vec<BufferHandle>,
+        _: &ResidentBytes<'_>,
+        _: &mut ExecutionCtx,
+    ) -> VortexResult<RowSet> {
+        let handle = buffers
             .pop()
             .ok_or_else(|| vortex_err!("Puffin deletion vector read returned no buffer"))?;
-        let (rows, cardinality) = (self.rows, self.cardinality);
-        io.compute(move |_| {
-            let blob = handle
-                .as_host_opt()
-                .ok_or_else(|| vortex_err!("Puffin deletion vector read into device memory"))?;
-            PuffinDv::parse_for_file(blob.as_slice(), rows, cardinality)
-        })
-        .await
+        let blob = handle
+            .as_host_opt()
+            .ok_or_else(|| vortex_err!("Puffin deletion vector read into device memory"))?;
+        PuffinDv::parse_for_file(blob.as_slice(), self.rows, self.cardinality)
     }
 }
 

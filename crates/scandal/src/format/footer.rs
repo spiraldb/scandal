@@ -4,7 +4,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use super::FileFormat;
-use crate::io::{ByteRead, FetchPriority, ObjectId, PhysicalReadResult, ReadTarget};
+use crate::io::{ByteRead, FetchPriority, IoScheduler, ObjectId, PhysicalReadResult, ReadTarget};
 use crate::plan::IoContext;
 
 /// How the metadata at the end of a file relates to its extent.
@@ -90,16 +90,7 @@ impl IoContext<'_> {
     /// Check that decoder offsets refer to the same end as the registered
     /// object. A range response can establish the length for the first time.
     pub fn check_footer_extent(&self, id: ObjectId, expected: u64) -> VortexResult<()> {
-        if self
-            .scheduler()
-            .object_len(id)
-            .is_some_and(|size| size != expected)
-        {
-            return Err(PhysicalReadResult::object_conflict(
-                "footer extent disagrees with bound object length",
-            ));
-        }
-        Ok(())
+        self.scheduler().check_footer_extent(id, expected)
     }
 
     /// Start a bound open, consuming a matching forwarded suffix once.
@@ -157,6 +148,17 @@ impl IoContext<'_> {
             );
         }
         Ok(bytes)
+    }
+}
+
+impl IoScheduler {
+    pub(crate) fn check_footer_extent(&self, id: ObjectId, expected: u64) -> VortexResult<()> {
+        if self.object_len(id).is_some_and(|size| size != expected) {
+            return Err(PhysicalReadResult::object_conflict(
+                "footer extent disagrees with bound object length",
+            ));
+        }
+        Ok(())
     }
 }
 

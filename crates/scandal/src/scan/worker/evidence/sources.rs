@@ -86,9 +86,6 @@ impl Sources {
                     Some((cost, IndexProbe::Direct(source.clone(), predicate.clone())))
                 })
             })
-            .min_by_key(|(cost, _)| match cost {
-                EvidenceCost::InMemory => None,
-                EvidenceCost::RequiresIo { estimated_bytes } => Some(*estimated_bytes),
-            })
+            .min_by_key(|(cost, _)| *cost)
     }
 }

@@ -15,7 +15,7 @@ use scandal::io::{ObjectId, ObjectSpec};
 use scandal::plan::{
     AsyncLeafNode, ConstantLeaf, FieldMaskExt, FieldSource, IoContext, LazyNode, Plan, RowSet,
 };
-use scandal_lance_file::{LanceFile, LanceFormat};
+use scandal_lance_file::{DEFAULT_LANCE_CACHE_BYTES, LanceFile, LanceFormat};
 use tokio::sync::OnceCell;
 use vortex_array::ArrayRef;
 use vortex_array::dtype::{DType, FieldMask, Nullability, StructFields};
@@ -34,7 +34,6 @@ struct File {
     ordinals: Vec<usize>,
     schema: Arc<Schema>,
     table_dtype: DType,
-    cache: Arc<LanceCache>,
     rows: u64,
 }
 
@@ -67,7 +66,6 @@ impl FragmentNode {
         fragment: &Fragment,
         schema: &Arc<Schema>,
         dtype: &DType,
-        cache: &Arc<LanceCache>,
         resolve: &impl Fn(&str, Option<u64>) -> VortexResult<ObjectSpec>,
     ) -> VortexResult<Arc<Plan>> {
         vortex_ensure!(
@@ -112,7 +110,6 @@ impl FragmentNode {
                 ordinals: Vec::new(),
                 schema: Arc::clone(schema),
                 table_dtype: dtype.clone(),
-                cache: Arc::clone(cache),
                 rows,
             });
         }
@@ -202,6 +199,15 @@ impl LazyNode for FragmentNode {
                     }
                 }
             }
+            let cache = if io
+                .scheduler()
+                .budget()
+                .is_none_or(|b| b.allows_file_retention())
+            {
+                LanceCache::with_capacity(DEFAULT_LANCE_CACHE_BYTES)
+            } else {
+                LanceCache::no_cache()
+            };
             let data = Arc::new(Plan::Struct {
                 row_count: self.fields.rows,
                 fields: Arc::new(BoundFields {
@@ -216,6 +222,7 @@ impl LazyNode for FragmentNode {
                         .map(|_| Arc::new(OnceCell::new()))
                         .collect(),
                     object_ids,
+                    cache,
                 }),
             });
             Ok(match &self.deletes {
@@ -243,6 +250,7 @@ struct BoundFields {
     openings: Vec<Arc<OnceCell<Arc<LanceFile>>>>,
     columns: Vec<Arc<OnceCell<Arc<dyn AsyncLeafNode>>>>,
     object_ids: Vec<ObjectId>,
+    cache: LanceCache,
 }
 
 impl FieldSource for BoundFields {
@@ -264,10 +272,13 @@ impl FieldSource for BoundFields {
                     .and_then(|fields| fields.field_by_index(index))
                     .ok_or_else(|| vortex_err!("invalid Lance field {index}"))?;
                 let plan = if let Some((owner, local)) = self.layout.locations[index] {
+                    let column_cache =
+                        Arc::new(self.cache.with_key_prefix(&format!("file{owner}_f{local}")));
                     Arc::new(Plan::AsyncLeaf(Arc::new(Column {
                         file: Arc::clone(&self.layout.files[owner]),
                         opening: Arc::clone(&self.openings[owner]),
                         bound: Arc::clone(&self.columns[index]),
+                        cache: column_cache,
                         local,
                         dtype,
                     })))
@@ -329,15 +340,12 @@ impl File {
             .zip(self.data.column_indices.iter().copied())
             .collect::<Vec<_>>();
         let file_dtype = self.file_dtype()?;
+        let retain = io
+            .scheduler()
+            .budget()
+            .is_none_or(|b| b.allows_file_retention());
         let file = LanceFormat
-            .open_fragment_file(
-                &self.object,
-                &fields,
-                &schema,
-                Some(file_dtype),
-                Some(&self.cache),
-                io,
-            )
+            .open_fragment_file(&self.object, &fields, &schema, Some(file_dtype), io)
             .await?;
         vortex_ensure!(
             file.version() == self.version,
@@ -347,7 +355,11 @@ impl File {
             file.row_domain() == RowDomain::Exact(self.rows),
             "Lance file and fragment extents disagree"
         );
-        Ok(Arc::clone(self.opened.get_or_init(|| file)))
+        if retain {
+            Ok(Arc::clone(self.opened.get_or_init(|| file)))
+        } else {
+            Ok(file)
+        }
     }
 }
 
@@ -358,6 +370,7 @@ struct Column {
     opening: Arc<OnceCell<Arc<LanceFile>>>,
     bound: Arc<OnceCell<Arc<dyn AsyncLeafNode>>>,
     file: Arc<File>,
+    cache: Arc<LanceCache>,
     local: usize,
     dtype: DType,
 }
@@ -371,7 +384,7 @@ impl Column {
                     Some(file) => file,
                     None => self.opening.get_or_try_init(|| self.file.open(io)).await?,
                 };
-                file.column(self.local, io)
+                file.column_with_cache(self.local, Arc::clone(&self.cache), io)
             })
             .await?;
         Ok(Arc::clone(bound))

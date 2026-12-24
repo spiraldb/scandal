@@ -10,7 +10,7 @@ use crate::ParquetSchemaMap;
 
 mod read;
 
-pub(crate) use read::ChunkIndexes;
+pub(crate) use read::{ChunkIndexes, IndexRead};
 
 /// The leaf columns whose page indexes one scan of a file's surviving row groups reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -41,6 +41,68 @@ pub struct PageIndexScan<'a> {
     pub morsels: PageMorsels,
 }
 
+/// Sorted physical leaves for the remaining predicates and projection.
+pub(crate) struct PageDemand {
+    /// Leaves referenced by predicates executable in this generation.
+    pub active: Vec<usize>,
+    /// Leaves used for proofs, including any already decoded.
+    pub filters: Vec<usize>,
+    /// All leaves participating in window sizing, including filter leaves.
+    pub offsets: Vec<usize>,
+    // A predicate may reference no physical leaves. Its presence still
+    // distinguishes this request from an unfiltered projection.
+    indexed: bool,
+}
+
+impl PageDemand {
+    /// A predicate needs locations alongside statistics. Only an optional
+    /// projection can omit locations when whole groups already suffice.
+    #[must_use]
+    pub fn from_columns(
+        projection: Option<&ColumnSelection>,
+        conjuncts: &[CompiledConjunct],
+        extra: &[FieldOrdinal],
+        mut leaves: impl FnMut(&ColumnSelection) -> Vec<usize>,
+    ) -> Self {
+        let mut filters = Vec::new();
+        for conjunct in conjuncts {
+            filters.extend(leaves(&conjunct.filter_cols));
+        }
+        filters.sort_unstable();
+        filters.dedup();
+        let active = filters.clone();
+        if !extra.is_empty() {
+            filters.extend(leaves(&ColumnSelection::from_indices(extra.to_vec())));
+        }
+        filters.sort_unstable();
+        filters.dedup();
+
+        let mut offsets = projection.map(leaves).unwrap_or_default();
+        offsets.extend_from_slice(&filters);
+        offsets.sort_unstable();
+        offsets.dedup();
+        Self {
+            active,
+            filters,
+            offsets,
+            indexed: !conjuncts.is_empty() || !extra.is_empty(),
+        }
+    }
+
+    /// Price the group's own chunks during refinement and the whole
+    /// directory at open. Both use the surviving group count for parallelism.
+    pub fn needed(
+        &self,
+        groups: usize,
+        morsels: PageMorsels,
+        costs: impl Iterator<Item = PageCost>,
+    ) -> bool {
+        groups != 0
+            && !self.offsets.is_empty()
+            && (self.indexed || morsels.needs_offsets(groups, costs))
+    }
+}
+
 impl PageIndexLeaves {
     /// The page indexes `scan` should read, or `None` when reading none costs nothing: no
     /// conjunct or extra column needs a `ColumnIndex`, and either offsets are not wanted or the
@@ -51,60 +113,36 @@ impl PageIndexLeaves {
         schema_map: &ParquetSchemaMap,
         scan: PageIndexScan<'_>,
     ) -> Option<Self> {
-        let (leaves, needed) = Self::for_groups(metadata, schema_map, scan, metadata.row_groups());
-        needed.then_some(leaves)
+        if scan.surviving_row_groups == 0 {
+            return None;
+        }
+        let schema = metadata.file_metadata().schema_descr();
+        let demand = PageDemand::from_columns(
+            scan.load_offset_index.then_some(scan.cols),
+            scan.conjuncts,
+            scan.extra_indexed_cols,
+            |columns| schema_map.expand_leaf_columns(columns, schema),
+        );
+        let costs = metadata
+            .row_groups()
+            .iter()
+            .map(|group| Self::cost(group, &demand.offsets));
+        demand
+            .needed(scan.surviving_row_groups, scan.morsels, costs)
+            .then_some(Self {
+                filter: demand.filters,
+                offset: demand.offsets,
+            })
     }
 
-    /// A deferred group prices optional cuts against its own chunks. The
-    /// full surviving group count still controls available parallelism.
-    pub(crate) fn for_groups(
-        metadata: &ParquetMetaData,
-        schema_map: &ParquetSchemaMap,
-        scan: PageIndexScan<'_>,
-        groups: &[RowGroupMetaData],
-    ) -> (Self, bool) {
-        let unfiltered = scan.conjuncts.is_empty() && scan.extra_indexed_cols.is_empty();
-        if scan.surviving_row_groups == 0 || (!scan.load_offset_index && unfiltered) {
-            return (Self::default(), false);
+    pub(crate) fn cost(group: &RowGroupMetaData, leaves: &[usize]) -> PageCost {
+        let mut cost = PageCost::new(u64::try_from(group.num_rows()).unwrap_or(0));
+        for column in leaves.iter().filter_map(|&c| group.columns().get(c)) {
+            cost.include(
+                u64::try_from(column.uncompressed_size()).unwrap_or(0),
+                u64::try_from(column.num_values()).unwrap_or(0),
+            );
         }
-        let parquet_schema = metadata.file_metadata().schema_descr();
-        let mut filter = Vec::new();
-        for conjunct in scan.conjuncts {
-            filter.extend(schema_map.expand_leaf_columns(&conjunct.filter_cols, parquet_schema));
-        }
-        if !scan.extra_indexed_cols.is_empty() {
-            let extra = ColumnSelection::from_indices(scan.extra_indexed_cols.to_vec());
-            filter.extend(schema_map.expand_leaf_columns(&extra, parquet_schema));
-        }
-        filter.sort_unstable();
-        filter.dedup();
-
-        let mut offset = if scan.load_offset_index {
-            schema_map.expand_leaf_columns(scan.cols, parquet_schema)
-        } else {
-            Vec::new()
-        };
-        offset.extend_from_slice(&filter);
-        offset.sort_unstable();
-        offset.dedup();
-        if filter.is_empty() && offset.is_empty() {
-            return (Self::default(), false);
-        }
-        if unfiltered {
-            let costs = groups.iter().map(|group| {
-                let mut cost = PageCost::new(u64::try_from(group.num_rows()).unwrap_or(0));
-                for column in offset.iter().filter_map(|&c| group.columns().get(c)) {
-                    cost.include(
-                        u64::try_from(column.uncompressed_size()).unwrap_or(0),
-                        u64::try_from(column.num_values()).unwrap_or(0),
-                    );
-                }
-                cost
-            });
-            if !scan.morsels.needs_offsets(scan.surviving_row_groups, costs) {
-                return (Self { filter, offset }, false);
-            }
-        }
-        (Self { filter, offset }, true)
+        cost
     }
 }

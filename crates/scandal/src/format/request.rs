@@ -5,7 +5,7 @@ mod file;
 mod host;
 mod pages;
 pub(crate) use expansion::{OpenSnapshot, SubtreeRequest};
-pub use pages::{PageIndexBatch, PageIndexPlan, PageIndexResidency};
+pub use pages::PageIndexPlan;
 mod predicates;
 mod reduction;
 use predicates::OpenPredicates;

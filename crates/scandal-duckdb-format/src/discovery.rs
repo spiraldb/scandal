@@ -1,253 +1,104 @@
 //! One catalog walk for resident images, cached probes and incremental scan opens.
+
 use std::sync::Arc;
 
 use bytes::Bytes;
 use scandal::budget::PinnedKind;
-use scandal::io::{ByteRead, ObjectId, ReadTarget};
+use scandal::format::{FetchDecode, ResidentBytes};
+use scandal::io::{ByteRead, FetchPriority, ObjectId, ReadTarget};
 use scandal::operator::probe::ProbeCache;
 use scandal::plan::IoContext;
 use scandal::plan::traits::{BlockLookahead, OpeningBlocks};
-use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::catalog::{DirectoryCursor, DuckDbCatalog};
-use crate::deser::{MetaBlockPointer, MetaReadError, MetadataBlockStore};
+use crate::deser::{MetaBlockPointer, MetaReadError, MetaResult, MetadataBlockStore};
 use crate::header::{BLOCK_START, DEFAULT_BLOCK_ALLOC_SIZE, DuckDbFileHeader};
 use crate::lazy::DuckDbOpenOptions;
-use crate::metadata::{Block, host_bytes, metered};
+use crate::metadata::{
+    Batch, BatchStep, Cursor, Step, allows_file_retention, commit_verified, detach_retained,
+    host_bytes,
+};
 use crate::plan::DuckDbDatabase;
 
-enum Phase {
-    Seed,
-    Registered,
-    Catalog,
-    Directories {
-        catalog: Box<DuckDbCatalog>,
-        cursor: DirectoryCursor,
-    },
-}
-
-struct Discovery {
-    header: DuckDbFileHeader,
-    store: MetadataBlockStore,
-    phase: Phase,
+#[derive(Default)]
+struct CatalogCursor {
     table: Option<String>,
+    catalog: Option<DuckDbCatalog>,
+    directory: DirectoryCursor,
+    seed_registry: bool,
+    seeded: bool,
 }
 
-enum RegistryInput {
-    Resident,
-    Verify(Block, ByteBuffer),
-}
-
-enum Registry {
-    Seed(Block),
-    Entries(Vec<Block>),
-}
-
-enum Step {
-    Need(Vec<Block>),
-    Ready(DuckDbCatalog),
-}
-
-impl Discovery {
-    fn new(header: DuckDbFileHeader, eager: bool, paid: bool, table: Option<String>) -> Self {
-        let store = if paid {
-            MetadataBlockStore::execution(header.clone())
-        } else {
-            MetadataBlockStore::with_header(header.clone())
-        };
-        let phase = if eager && header.active_db.has_meta_block() {
-            Phase::Seed
-        } else {
-            Phase::Catalog
-        };
+impl CatalogCursor {
+    fn new(eager: bool, table: Option<String>) -> Self {
         Self {
-            header,
-            store,
-            phase,
             table,
+            catalog: None,
+            directory: DirectoryCursor::default(),
+            seed_registry: eager,
+            seeded: false,
         }
     }
 
-    // The registry describes a parallel alternative to following each
-    // pointer. Only the registry can be optional, never catalog traversal.
-    fn advance(&mut self) -> VortexResult<Step> {
-        loop {
-            let ids = match &mut self.phase {
-                Phase::Seed => {
-                    self.phase = Phase::Registered;
-                    let db = &self.header.active_db;
-                    [db.free_list, db.meta_block]
-                        .into_iter()
-                        .map(|v| MetaBlockPointer::new(v, 0))
-                        .filter(MetaBlockPointer::is_valid)
-                        .map(|ptr| ptr.block_id())
-                        .collect()
+    fn parse(&mut self, store: &MetadataBlockStore) -> MetaResult<()> {
+        let catalog = match &mut self.catalog {
+            Some(catalog) => catalog,
+            None => {
+                let mut catalog = DuckDbCatalog::entries(store.file_header()?.clone(), store)?;
+                if let Some(table) = &self.table {
+                    catalog.select_table(table)?;
                 }
-                Phase::Registered => {
-                    match DuckDbCatalog::read_registered_metadata_blocks(&self.header, &self.store)
-                    {
-                        Ok(ids) => {
-                            self.phase = Phase::Catalog;
-                            ids
-                        }
-                        Err(MetaReadError::NeedBlock(id)) => vec![id],
-                        Err(MetaReadError::Corrupt(e)) => return Err(e),
-                    }
+                self.catalog.insert(catalog)
+            }
+        };
+        self.directory.populate(catalog, store)
+    }
+}
+
+impl Cursor for CatalogCursor {
+    type Output = DuckDbCatalog;
+
+    fn step(&mut self, store: &MetadataBlockStore) -> VortexResult<Step<DuckDbCatalog>> {
+        if self.seed_registry {
+            let header = store.file_header()?;
+            if !header.active_db.has_meta_block() {
+                self.seed_registry = false;
+            } else if !self.seeded {
+                self.seeded = true;
+                let db = &header.active_db;
+                let ids: Vec<i64> = [db.free_list, db.meta_block]
+                    .into_iter()
+                    .map(|v| MetaBlockPointer::new(v, 0))
+                    .filter(MetaBlockPointer::is_valid)
+                    .map(|ptr| ptr.block_id())
+                    .collect();
+                if !ids.is_empty() {
+                    return Ok(Step::Need(ids));
                 }
-                Phase::Catalog => match DuckDbCatalog::entries(self.header.clone(), &self.store) {
-                    Ok(mut catalog) => {
-                        if let Some(table) = &self.table {
-                            catalog.select_table(table)?;
+            } else {
+                match DuckDbCatalog::read_registered_metadata_blocks(header, store) {
+                    Ok(ids) => {
+                        self.seed_registry = false;
+                        if !ids.is_empty() {
+                            return Ok(Step::Need(ids));
                         }
-                        self.phase = Phase::Directories {
-                            catalog: Box::new(catalog),
-                            cursor: DirectoryCursor::default(),
-                        };
-                        continue;
                     }
-                    Err(MetaReadError::NeedBlock(id)) => vec![id],
+                    Err(MetaReadError::NeedBlock(id)) => return Ok(Step::Need(vec![id])),
                     Err(MetaReadError::Corrupt(e)) => return Err(e),
-                },
-                Phase::Directories { catalog, cursor } => {
-                    match cursor.populate(catalog, &self.store) {
-                        Ok(()) => {
-                            return Ok(Step::Ready(DuckDbCatalog {
-                                header: self.header.clone(),
-                                tables: std::mem::take(&mut catalog.tables),
-                            }));
-                        }
-                        Err(MetaReadError::NeedBlock(id)) => vec![id],
-                        Err(MetaReadError::Corrupt(e)) => return Err(e),
-                    }
-                }
-            };
-            let missing = Block::missing(&self.header, &self.store, ids)?;
-            if let Some(bytes) = self.store.image() {
-                for block in missing {
-                    block.load(&self.store, bytes)?;
-                }
-            } else if !missing.is_empty() {
-                return Ok(Step::Need(missing));
-            }
-        }
-    }
-
-    // Read a directory only alongside a real dependency. The normal catalog
-    // path never has to wait for the free list or any of its continuations.
-    fn registry(&self, input: RegistryInput) -> Option<Registry> {
-        if let RegistryInput::Verify(block, bytes) = input {
-            self.store
-                .insert(block.id, block.verify(bytes.into_bytes()).ok()?);
-        }
-        let (ids, seed) =
-            match DuckDbCatalog::read_registered_metadata_blocks(&self.header, &self.store) {
-                Ok(ids) => (ids, false),
-                Err(MetaReadError::NeedBlock(id)) => (vec![id], true),
-                Err(MetaReadError::Corrupt(_)) => return None,
-            };
-        if ids
-            .iter()
-            .any(|&id| u64::try_from(id).map_or(true, |v| v >= self.header.active_db.block_count))
-        {
-            return None;
-        }
-        let mut blocks = Block::missing(&self.header, &self.store, ids).ok()?;
-        if seed {
-            blocks.pop().map(Registry::Seed)
-        } else {
-            Some(Registry::Entries(blocks))
-        }
-    }
-
-    fn finish(
-        self,
-        object: ObjectId,
-        options: DuckDbOpenOptions,
-        catalog: DuckDbCatalog,
-    ) -> DuckDbDatabase {
-        DuckDbDatabase::from_raw_parts(object, Arc::new(catalog), Arc::new(self.store), options)
-    }
-
-    async fn drive(
-        mut self,
-        object: ObjectId,
-        options: DuckDbOpenOptions,
-        io: &mut IoContext<'_>,
-        mut source: Source<'_>,
-    ) -> VortexResult<DuckDbDatabase> {
-        let mut probe = (options.lazy_row_groups
-            && self.table.is_some()
-            && io.prefer_parallel_discovery(object))
-        .then_some(RegistryInput::Resident);
-
-        loop {
-            let (next, step, offer) = io
-                .compute(move |_| {
-                    let step = self.advance()?;
-                    let offer = match step {
-                        Step::Need(_) => probe.and_then(|input| self.registry(input)),
-                        Step::Ready(_) => None,
-                    };
-                    Ok((self, step, offer))
-                })
-                .await?;
-            self = next;
-            let blocks = match step {
-                Step::Ready(catalog) => {
-                    return Ok(self.finish(object, options, catalog).bind_registry(io));
-                }
-                Step::Need(blocks) => blocks,
-            };
-            probe = None;
-            let width = self.header.active_db.block_alloc_size;
-            let loaded = self.store.len();
-            match &mut source {
-                Source::Cache(cache) => {
-                    let targets = blocks.iter().map(|b| b.target(object)).collect::<Vec<_>>();
-                    let bytes = cache
-                        .read_pinned(io, &targets, PinnedKind::ZoneMap, |index, handle| {
-                            blocks[index].verify(host_bytes(handle)?)
-                        })
-                        .await?;
-                    for (block, payload) in blocks.into_iter().zip(bytes) {
-                        self.store.insert(block.id, payload);
-                    }
-                }
-                Source::Storage(lookahead) => {
-                    let seed = match offer {
-                        Some(Registry::Entries(entries)) => {
-                            lookahead.offer_directory(
-                                io,
-                                loaded,
-                                width,
-                                entries.iter().map(|b| b.offset),
-                            );
-                            None
-                        }
-                        Some(Registry::Seed(block)) if blocks.iter().any(|b| b.id == block.id) => {
-                            probe = Some(RegistryInput::Resident);
-                            None
-                        }
-                        Some(Registry::Seed(block)) => {
-                            lookahead.offer_directory(
-                                io,
-                                loaded,
-                                width,
-                                std::iter::once(block.offset),
-                            );
-                            Some(block)
-                        }
-                        None => None,
-                    };
-                    Block::fetch(blocks, object, &self.store, io).await?;
-                    if let Some(block) = seed
-                        && let Some(bytes) = lookahead.resident(block.target(object))
-                    {
-                        probe = Some(RegistryInput::Verify(block, bytes));
-                    }
                 }
             }
+        }
+        match self.parse(store) {
+            Ok(()) => {
+                let catalog = self
+                    .catalog
+                    .take()
+                    .ok_or_else(|| vortex_err!("missing parsed DuckDB catalog"))?;
+                Ok(Step::Ready(catalog))
+            }
+            Err(MetaReadError::NeedBlock(id)) => Ok(Step::Need(vec![id])),
+            Err(MetaReadError::Corrupt(e)) => Err(e),
         }
     }
 }
@@ -257,6 +108,96 @@ enum Source<'a> {
     Storage(BlockLookahead<'a>),
 }
 
+fn new_store(header: DuckDbFileHeader, allows_retention: bool) -> MetadataBlockStore {
+    if allows_retention {
+        MetadataBlockStore::with_header(header)
+    } else {
+        MetadataBlockStore::execution(header)
+    }
+}
+
+async fn drive_discovery(
+    object: ObjectId,
+    header: DuckDbFileHeader,
+    options: DuckDbOpenOptions,
+    table: Option<String>,
+    io: &mut IoContext<'_>,
+    mut source: Source<'_>,
+) -> VortexResult<DuckDbDatabase> {
+    let allows_retention = allows_file_retention(io);
+    let detach = detach_retained(io);
+    let store = new_store(header, allows_retention);
+    let probe = matches!(source, Source::Storage(_))
+        && options.lazy_row_groups
+        && table.is_some()
+        && io.prefer_parallel_discovery(object);
+    let extent = io.scheduler().object_len(object);
+    let cursor = CatalogCursor::new(!options.lazy_row_groups, table);
+    let mut step = io
+        .compute(move |_| Batch::start(object, extent, store, cursor, probe))
+        .await?;
+    loop {
+        match step {
+            BatchStep::Done {
+                verified,
+                store,
+                output: catalog,
+            } => {
+                commit_verified(&store, verified, detach);
+                return Ok(DuckDbDatabase::from_raw_parts(
+                    object,
+                    Arc::new(catalog),
+                    Arc::new(store),
+                    options,
+                )
+                .bind_registry(io));
+            }
+            BatchStep::More { verified, next } => {
+                commit_verified(next.store(), verified, detach);
+                step = match &mut source {
+                    Source::Storage(lookahead) => {
+                        if let Some((loaded, width, offsets)) = next.lookahead() {
+                            lookahead.offer_directory(
+                                io,
+                                loaded,
+                                u64::from(width),
+                                offsets.iter().copied(),
+                            );
+                        }
+                        io.fetch_decode(next).await?
+                    }
+                    Source::Cache(cache) => {
+                        let extent = next.extent();
+                        if let Some((id, len)) = extent {
+                            io.check_footer_extent(id, len)?;
+                        }
+                        let targets = next.targets().to_vec();
+                        let priority = next.priority();
+                        let retain = next.retain();
+                        let scheduler = Arc::clone(io.scheduler());
+                        let next_step = cache
+                            .decode_pinned(
+                                io,
+                                &targets,
+                                PinnedKind::Footer,
+                                priority,
+                                retain,
+                                move |buffers, ctx| {
+                                    next.decode(buffers, &ResidentBytes::new(&scheduler), ctx)
+                                },
+                            )
+                            .await?;
+                        if let Some((id, len)) = extent {
+                            io.check_footer_extent(id, len)?;
+                        }
+                        next_step
+                    }
+                };
+            }
+        }
+    }
+}
+
 pub(crate) fn from_image(
     object: ObjectId,
     bytes: &Bytes,
@@ -264,17 +205,23 @@ pub(crate) fn from_image(
     table: Option<String>,
 ) -> VortexResult<DuckDbDatabase> {
     // Fetching an image cannot turn unrelated blocks into dependencies.
-    let mut open = Discovery::new(
-        DuckDbFileHeader::parse_prefix(bytes)?,
-        !options.lazy_row_groups,
-        false,
-        table,
-    );
-    open.store.retain_image(bytes.clone());
-    let Step::Ready(catalog) = open.advance()? else {
+    let mut store = MetadataBlockStore::with_header(DuckDbFileHeader::parse_prefix(bytes)?);
+    store.retain_image(bytes.clone());
+    let cursor = CatalogCursor::new(!options.lazy_row_groups, table);
+    let BatchStep::Done {
+        store,
+        output: catalog,
+        ..
+    } = Batch::start(object, None, store, cursor, false)?
+    else {
         return Err(vortex_err!("incomplete DuckDB image"));
     };
-    Ok(open.finish(object, options, catalog))
+    Ok(DuckDbDatabase::from_raw_parts(
+        object,
+        Arc::new(catalog),
+        Arc::new(store),
+        options,
+    ))
 }
 
 impl DuckDbDatabase {
@@ -286,17 +233,22 @@ impl DuckDbDatabase {
         io: &mut IoContext<'_>,
     ) -> VortexResult<Self> {
         let target = header_target(object);
-        let mut headers = cache
-            .read_pinned(io, &[target], PinnedKind::Footer, |_, handle| {
-                DuckDbFileHeader::parse_prefix(&host_bytes(handle)?)
-            })
+        let header = cache
+            .decode_pinned(
+                io,
+                &[target],
+                PinnedKind::Footer,
+                FetchPriority::Pioneer,
+                false,
+                |mut buffers, _| {
+                    let handle = buffers
+                        .pop()
+                        .ok_or_else(|| vortex_err!("missing DuckDB header"))?;
+                    DuckDbFileHeader::parse_prefix(&host_bytes(&handle)?)
+                },
+            )
             .await?;
-        let header = headers
-            .pop()
-            .ok_or_else(|| vortex_err!("missing DuckDB header"))?;
-        Discovery::new(header, !options.lazy_row_groups, metered(io), None)
-            .drive(object, options, io, Source::Cache(cache))
-            .await
+        drive_discovery(object, header, options, None, io, Source::Cache(cache)).await
     }
 }
 
@@ -352,9 +304,15 @@ impl DuckDbDatabase {
                 .compute(move |_| DuckDbFileHeader::parse_prefix(&bytes))
                 .await?;
             lookahead.bind_width(header.active_db.block_alloc_size);
-            Discovery::new(header, !options.lazy_row_groups, metered(io), table)
-                .drive(object, options, io, Source::Storage(lookahead))
-                .await
+            drive_discovery(
+                object,
+                header,
+                options,
+                table,
+                io,
+                Source::Storage(lookahead),
+            )
+            .await
         }
     }
 }

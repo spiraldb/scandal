@@ -222,10 +222,17 @@ fn check_column_dispatch(case: ScanCase) -> VortexResult<()> {
     let mut worker = scan.worker();
     let cached = || std::array::from_fn::<_, 3, _>(|idx| table.has_cached_column_segments(0, idx));
     let mut parsed = [false; 3];
+    let mut completed_compute = false;
     let mut rows = 0;
     for _ in 0..256 {
         let step = worker.step()?;
-        assert_eq!(cached(), parsed, "descriptor parsed by driver");
+        let now = cached();
+        if !completed_compute {
+            assert_eq!(now, parsed, "descriptor parsed by driver");
+        } else {
+            parsed = now;
+            completed_compute = false;
+        }
         match step {
             ScanWorkerProgress::Compute(work) => {
                 let result = dispatch(work)?;
@@ -240,6 +247,7 @@ fn check_column_dispatch(case: ScanCase) -> VortexResult<()> {
                 }
                 parsed = after;
                 worker.complete(result)?;
+                completed_compute = true;
             }
             ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {
                 let _ = f.driver.drive_sync(&f.scheduler, 32)?;
@@ -270,4 +278,58 @@ fn check_column_dispatch(case: ScanCase) -> VortexResult<()> {
         }
     }
     vortex_bail!("row group did not complete")
+}
+
+#[test]
+fn cancelling_after_verification_never_publishes_the_pending_fill() -> VortexResult<()> {
+    let bytes = image()?;
+    let f = source(bytes.clone(), true, None);
+    let db = DuckDbDatabase::from_bytes(f.object, &bytes)?;
+    let mut table = db
+        .catalog()
+        .table("t")
+        .ok_or_else(|| vortex_err!("missing t"))?
+        .clone();
+    table.row_groups.truncate(1);
+    table.total_rows = table.row_groups[0].tuple_count;
+    let table = Arc::new(table);
+    let base = Arc::new(MetadataBlockStore::with_header(db.catalog().header.clone()));
+    let plan = DuckDbPlanBuilder::new(f.object, Arc::clone(&table), Arc::clone(&base))
+        .with_lazy_row_groups(true)
+        .build()?;
+    let request = build_request(plan.dtype(), None)?;
+    let scan = Scan::builder_with_scheduler(
+        plan,
+        request,
+        Arc::clone(&f.scheduler),
+        ScanOrder::RowOrdered,
+    )?
+    .with_session(DuckDbSession::new())
+    .start();
+    let mut worker = scan.worker();
+    for _ in 0..64 {
+        match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                let result = dispatch(work)?;
+                if f.driver.object_gets(f.object) != 0 {
+                    // The worker has finished verifying and parsing the metadata
+                    // block in one compute turn, but its continuation never accepts
+                    // that result. Neither `base` nor `segment_cache` may change.
+                    assert_eq!(f.driver.object_bytes(f.object), DEFAULT_BLOCK_ALLOC_SIZE);
+                    drop(worker);
+                    drop(scan);
+                    drop(result);
+                    assert!(base.is_empty());
+                    assert!(!table.has_cached_column_segments(0, 0));
+                    return Ok(());
+                }
+                worker.complete(result)?;
+            }
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {
+                let _ = f.driver.drive_sync(&f.scheduler, 1)?;
+            }
+            other => vortex_bail!("expected a deferred block read, got {other:?}"),
+        }
+    }
+    vortex_bail!("metadata verification did not run")
 }

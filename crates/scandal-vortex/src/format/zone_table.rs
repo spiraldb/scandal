@@ -20,15 +20,18 @@ use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 #[cfg(any(feature = "probe", feature = "merge"))]
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
+#[cfg(test)]
+use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::{
-    BoolArray, ConstantArray, PrimitiveArray, StructArray, VarBinViewArray,
-};
+use vortex_array::arrays::{BoolArray, ConstantArray, PrimitiveArray, StructArray};
 use vortex_array::builtins::ArrayBuiltins;
-use vortex_array::dtype::{DType, NativePType, Nullability, PType};
+#[cfg(test)]
+use vortex_array::dtype::NativePType;
+use vortex_array::dtype::{DType, Nullability, PType};
 #[cfg(any(feature = "probe", feature = "merge"))]
 use vortex_array::expr::BoundExpression;
 use vortex_array::match_each_float_ptype;
+#[cfg(test)]
 use vortex_array::match_each_native_ptype;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator};
@@ -375,6 +378,7 @@ impl VortexZoneTable {
 
     /// Columnar ranking-bound array for `upper` (`false` = `Min`, `true` = `Max`), cached in
     /// `self.proofs` without materializing per-zone `ZoneStats`.
+    #[cfg(test)]
     pub(crate) fn ranking_bound_column(
         &self,
         upper: bool,
@@ -396,6 +400,7 @@ impl VortexZoneTable {
     /// Returns `true` when at least half of `zones` have a known bound strictly worse than the
     /// leading (best) bound across `zones`, evaluated directly on the columnar bound array with
     /// zero per-zone heap `Scalar` allocations for primitive and UTF-8/Binary columns.
+    #[cfg(test)]
     pub(crate) fn has_distinct_ranking_bounds(
         &self,
         upper: bool,
@@ -491,6 +496,7 @@ impl VortexZoneTable {
         Ok(prunable.saturating_mul(2) >= total)
     }
 
+    #[cfg(test)]
     fn has_distinct_ranking_bounds_scalar(
         &self,
         upper: bool,
@@ -789,6 +795,7 @@ impl VortexZoneTable {
     }
 }
 
+#[cfg(test)]
 fn count_prunable_bytes(
     vbv: &VarBinViewArray,
     valid: &BitBuffer,

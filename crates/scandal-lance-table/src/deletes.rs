@@ -4,10 +4,9 @@
 use std::io::Cursor;
 use std::sync::{Arc, OnceLock};
 
-use crate::read_prefix;
+use crate::MessageRead;
 use arrow_array::{Array, UInt32Array};
 use arrow_ipc::reader::FileReader;
-use bytes::Buf;
 use futures::future::BoxFuture;
 use lance_table::format::{DeletionFile, DeletionFileType};
 use lance_table::io::deletion::relative_deletion_file_path;
@@ -126,6 +125,10 @@ impl Deletes {
                 if let Some(offsets) = self.cached.get() {
                     return VortexResult::Ok(Arc::clone(offsets));
                 }
+                let retain = io
+                    .scheduler()
+                    .budget()
+                    .is_none_or(|b| b.allows_file_retention());
                 let id = io.bind_object(&self.object)?;
                 let key = &self.object.identity;
                 let offsets = if let Some(offsets) = io.metadata_cache().get::<Offsets>(key) {
@@ -147,23 +150,23 @@ impl Deletes {
                         .scheduler()
                         .object_len(id)
                         .ok_or_else(|| vortex_err!("unknown deletion length"))?;
-                    let prefix = read_prefix(io, id, 0, len, tail.len()).await?;
                     let kind = self.kind.clone();
                     let rows = io
-                        .compute(move |_| {
-                            if let Some(prefix) = prefix {
-                                let mut bytes = prefix.as_ref().chain(tail.as_ref());
-                                Self::decode(kind, &bytes.copy_to_bytes(bytes.remaining()))
-                            } else {
-                                Self::decode(kind, &tail)
-                            }
+                        .resolve_decode(move |_| {
+                            MessageRead::new(id, len, tail.into_bytes(), 0..len, move |bytes| {
+                                Self::decode(kind, &bytes)
+                            })
                         })
                         .await?;
                     io.metadata_cache()
                         .get_or_insert_with(key, || Arc::new(Offsets(rows)))
                 };
                 self.validate(&offsets.0)?;
-                Ok(Arc::clone(self.cached.get_or_init(|| offsets)))
+                if retain {
+                    Ok(Arc::clone(self.cached.get_or_init(|| offsets)))
+                } else {
+                    Ok(offsets)
+                }
             })
             .await?;
         Ok(Arc::clone(loaded))
@@ -189,7 +192,9 @@ impl DeleteSource for Deletes {
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         Box::pin(async move {
             let offsets = self.load(io).await?;
-            Ok(offsets.0.intersect(surviving))
+            let surviving = surviving.clone();
+            io.compute(move |_| Ok(offsets.0.intersect(&surviving)))
+                .await
         })
     }
 }
