@@ -68,56 +68,21 @@ pub(super) fn resolve_key_window<K: MergeKey>(
     } else {
         carried.merged(new_buffers)
     };
-    while lists.has_unresolved() {
-        let before = buffers.len();
-        let mut resolved_any = false;
-        if lists.has_unresolved_lists() {
-            for (source, window) in windows.iter().enumerate() {
-                if let Some(window) = window {
-                    resolved_any |= MergePlanIo::resolve_plan_lists(
-                        &window.plan,
-                        &window.rows,
-                        &projection.key_mask,
-                        source,
-                        &mut lists,
-                        &buffers,
-                        ctx,
-                    )?;
-                }
-            }
-        }
-        lists.clear_unresolved();
-        let mut next_reqs = Vec::new();
-        for (source, window) in windows.iter().enumerate() {
-            if let Some(window) = window {
-                MergePlanIo::collect_plan_reads_with_lists(
-                    &window.plan,
-                    &window.rows,
-                    &projection.key_mask,
-                    window.plan.dtype().is_nullable(),
-                    source,
-                    &mut lists,
-                    &buffers,
-                    &mut next_reqs,
-                )?;
-            }
-        }
-        let missing = buffers
-            .prepare_reads_in_place(next_reqs)
-            .required()
-            .to_vec();
-        if !missing.is_empty() {
-            return Ok(KeyResolution::MoreReads {
-                overlap,
-                windows,
-                lists,
-                carried: buffers,
-                requests: missing,
-            });
-        }
-        if !resolved_any && buffers.len() == before && lists.has_unresolved() {
-            vortex_error::vortex_bail!("merge key list resolution made no progress");
-        }
+    let missing = lists.advance(
+        MergePlanIo::key_sources(&windows),
+        &projection.key_mask,
+        true,
+        &mut buffers,
+        ctx,
+    )?;
+    if let Some(requests) = missing {
+        return Ok(KeyResolution::MoreReads {
+            overlap,
+            windows,
+            lists,
+            carried: buffers,
+            requests,
+        });
     }
     let mut stats = KeyStats::default();
     for (source, window) in std::mem::take(&mut windows).into_iter().enumerate() {
@@ -143,7 +108,12 @@ pub(super) fn resolve_key_window<K: MergeKey>(
         let prefixes = overlap.take_prefix(policy, order, ctx)?;
         let selection = MergeSelection::select(prefixes, policy, order, &mut stats, ctx)?;
         let mut payload_lists = MergeListCache::default();
-        let reads = selection.reads(projection, &mut payload_lists, &ReadBuffers::empty())?;
+        let reads = payload_lists.collect(
+            selection.payload_sources(),
+            &projection.payload_mask,
+            false,
+            &ReadBuffers::empty(),
+        )?;
         Some((selection, payload_lists, reads))
     };
     Ok(KeyResolution::Done {

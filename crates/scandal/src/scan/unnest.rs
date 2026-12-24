@@ -296,7 +296,7 @@ pub(crate) fn retain_parent_buffers_for_next_page(
         return;
     }
     let mut parent_reqs = Vec::new();
-    let mut scan_reads = super::compute::ScanReads::new(&buffers, &mut parent_reqs);
+    let mut scan_reads = super::compute::InputReads::new(&buffers, &mut parent_reqs);
     if execution
         .collect_reads_with_masks(
             program,

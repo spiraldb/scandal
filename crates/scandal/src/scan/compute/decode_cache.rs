@@ -21,7 +21,9 @@ use super::fields::ProjectedFields;
 #[cfg(any(feature = "probe", feature = "merge"))]
 use super::lists::resolve_lists;
 use super::lists::{ListMetadata, ResolvedList};
-use super::{AsyncLeafCacheKey, PendingAsyncLeaf, PlanPath, PlanStep, step_list_element_masks};
+use super::{
+    AsyncLeafCacheKey, PendingAsyncLeaf, PlanPath, PlanStep, ReadCandidate, step_list_element_masks,
+};
 
 /// Consumers select which physical dependencies to retain during one traversal.
 pub(crate) trait DecodeInputCollector {
@@ -35,38 +37,59 @@ pub(crate) trait DecodeInputCollector {
     }
 }
 
-/// Match the requests a filter will issue when offering its inputs for
-/// prefetch. A hint must never change the alignment or lifetime of a fetch.
-pub(in crate::scan) struct ScanReads<'a> {
+/// One pass over the physical dependencies needed for decoding. Scan and merge
+/// share the same synchronous reads. Only projection retains async work.
+pub(crate) struct InputReads<'a> {
     buffers: &'a ReadBuffers,
     reads: &'a mut Vec<IoRequest>,
-    pub(in crate::scan) lists: bool,
-    pub(in crate::scan) revisit: bool,
+    pub(crate) lists: bool,
+    pub(crate) revisit: bool,
+    pub(crate) include_root_validity: bool,
+    pub(super) pending_async: bool,
+    pub(in crate::scan) candidates: Option<&'a mut Vec<ReadCandidate>>,
+    pub(super) async_leaves: Option<&'a mut Vec<PendingAsyncLeaf>>,
 }
 
-impl<'a> ScanReads<'a> {
-    pub(in crate::scan) fn new(buffers: &'a ReadBuffers, reads: &'a mut Vec<IoRequest>) -> Self {
+impl<'a> InputReads<'a> {
+    pub(crate) fn new(buffers: &'a ReadBuffers, reads: &'a mut Vec<IoRequest>) -> Self {
         Self {
             buffers,
             reads,
             lists: false,
             revisit: false,
+            include_root_validity: true,
+            pending_async: false,
+            async_leaves: None,
+            candidates: None,
         }
     }
 }
 
-impl DecodeInputCollector for ScanReads<'_> {
+impl DecodeInputCollector for InputReads<'_> {
     fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, _: &PlanPath) -> VortexResult<()> {
-        if leaf.collect_fetches_with_buffers(rows, self.buffers, self.reads)?
-            == ReadDiscovery::Revisit
+        let discovery = leaf.collect_fetches_with_buffers(rows, self.buffers, self.reads)?;
+        self.revisit |= discovery != ReadDiscovery::Complete;
+        if let ReadDiscovery::Conditional(target) = discovery
+            && let Some(candidates) = &mut self.candidates
         {
-            self.revisit = true;
+            candidates.push(ReadCandidate::Conditional(target));
         }
         Ok(())
     }
 
+    fn async_leaf(&mut self, node: impl FnOnce() -> PendingAsyncLeaf) {
+        self.pending_async = true;
+        if let Some(leaves) = &mut self.async_leaves {
+            leaves.push(node());
+        }
+    }
+
     fn unresolved_list(&mut self) {
         self.lists = true;
+    }
+
+    fn include_root_validity(&self) -> bool {
+        self.include_root_validity
     }
 }
 

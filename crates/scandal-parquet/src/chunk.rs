@@ -16,7 +16,7 @@ mod probe;
 pub use dictionary::{ParquetDictCodesLeaf, ParquetDictValuesLeaf};
 pub use fields::ParquetRowGroupFieldSource;
 
-use crate::metadata::ParquetSchemaMap;
+use crate::metadata::{ParquetRangeSlicer, ParquetSchemaMap};
 use crate::pages::decompress::SharedBoundaryPageCache;
 use crate::pages::vortex_page::ParquetPageDict;
 use crate::pages::{DecodedDictValues, PageRangePlanner};
@@ -124,10 +124,12 @@ pub(crate) fn slice_range_pairs_from_read_buffers(
             r.start <= r.end,
             "Invalid inverted Parquet byte range {r:?}"
         );
-        let bytes = bufs.slice_range(object_id, r.clone()).ok_or_else(|| {
-            vortex_err!("Missing ReadBuffer covering Parquet range {r:?} for {object_id:?}")
-        })?;
-        out.push((r.clone(), bytes));
+        for chunk in ParquetRangeSlicer::chunks(r) {
+            let bytes = bufs.slice_range(object_id, chunk.clone()).ok_or_else(|| {
+                vortex_err!("Missing ReadBuffer covering Parquet range {chunk:?} for {object_id:?}")
+            })?;
+            out.push((chunk, bytes));
+        }
     }
     Ok(out)
 }

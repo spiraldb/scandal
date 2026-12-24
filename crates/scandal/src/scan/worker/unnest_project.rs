@@ -18,7 +18,7 @@ impl ScanWorker {
             vortex_bail!("Internal error: unnest phase on non-Unnest ScanProgram");
         };
         let mut reqs = Vec::new();
-        let mut scan_reads = crate::scan::compute::ScanReads::new(buffers, &mut reqs);
+        let mut scan_reads = crate::scan::compute::InputReads::new(buffers, &mut reqs);
         execution.collect_reads_with_masks(
             self.planner.request.program(),
             &target.elements,
@@ -29,7 +29,6 @@ impl ScanWorker {
         )?;
         let revisit = scan_reads.revisit;
         let lists = scan_reads.lists;
-        let before = buffers.len();
         let (carried, missing) = buffers.prepare_reads(reqs);
         if !missing.is_empty() {
             return self.submit_io(
@@ -45,17 +44,14 @@ impl ScanWorker {
             );
         }
         if revisit && !lists {
-            if carried.len() > before {
-                return self.finish_unnest_elem_filter_io(
-                    execution,
-                    target,
-                    offsets_plan,
-                    rem_offsets,
-                    elem_rows,
-                    &carried,
-                );
-            }
-            vortex_bail!("Unnest element filter leaf requested a revisit without missing inputs");
+            return self.finish_unnest_elem_filter_io(
+                execution,
+                target,
+                offsets_plan,
+                rem_offsets,
+                elem_rows,
+                &carried,
+            );
         }
 
         if ReadGoal::Collect.needs_stage(&target.elements, &cu.masks.elem_filter_masks) {
@@ -166,7 +162,7 @@ impl ScanWorker {
 
         if check_missing_reads {
             let mut reqs = Vec::new();
-            let mut scan_reads = crate::scan::compute::ScanReads::new(buffers, &mut reqs);
+            let mut scan_reads = crate::scan::compute::InputReads::new(buffers, &mut reqs);
             super::unnest::collect_unnest_project_reads(
                 &execution,
                 self.planner.request.program(),
@@ -179,7 +175,6 @@ impl ScanWorker {
             let revisit = scan_reads.revisit;
             let lists = scan_reads.lists;
             if !reqs.is_empty() || revisit {
-                let before = buffers.len();
                 let (carried, missing) = buffers.prepare_reads(reqs);
                 if !missing.is_empty() {
                     return self.submit_io(
@@ -193,18 +188,13 @@ impl ScanWorker {
                         carried,
                     );
                 }
-                if revisit && !lists {
-                    if carried.len() > before {
-                        return self.finish_unnest_project_io(
-                            execution, target, final_plan, &carried, true,
-                        );
-                    }
-                    vortex_bail!(
-                        "Unnest projection leaf requested a revisit without missing inputs"
-                    );
-                }
-                return self
-                    .finish_unnest_project_io(execution, target, final_plan, &carried, false);
+                return self.finish_unnest_project_io(
+                    execution,
+                    target,
+                    final_plan,
+                    &carried,
+                    revisit && !lists,
+                );
             }
         }
 

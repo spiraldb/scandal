@@ -60,7 +60,7 @@ impl ScanWorker {
             && observed > 500_000
             && self.registration.options.late_mat_gate.mode
                 != crate::kernel::LateMaterializationMode::AlwaysLate;
-        // A terminal filter without a payload has no optional reads.
+        // A terminal filter without a payload has no sibling offers.
         let no_payload = cursor.remaining().len() == 1
             && matches!(resume, FilterContinuation::Fields { .. })
             && FieldDemand::payload(self.planner.request.program(), &execution.morsel).is_empty();
@@ -259,7 +259,7 @@ impl ScanWorker {
             staged,
             filters: extra_filter_raw,
             payload: extra_payload_raw,
-            lists: list_cands,
+            candidates,
             codes,
         } = offers;
         let first_obj_id = reads.required()[0].target.object;
@@ -276,45 +276,7 @@ impl ScanWorker {
         }
         let payload_end = reads.requests().len();
 
-        // Gate each list on its additional element bytes at the expected selectivity.
-        let mut used_list_headroom = 0_u64;
-        for cand in list_cands {
-            let start = reads.requests().len();
-            reads.extend_missing(cand.reqs, buffers);
-            let added = &reads.requests()[start..];
-            let elem_bytes = ReadDependencies::bytes(added);
-            if elem_bytes == 0 {
-                reads.truncate(start);
-                continue;
-            }
-            let cand_obj = added[0].target.object;
-            let cand_profile = self
-                .registration
-                .scheduler
-                .latency_profile(cand_obj)
-                .unwrap_or_else(ObjectLatencyProfile::in_memory);
-            let expected_live = ((u128::from(cand.live_rows_len)
-                .saturating_mul(u128::from(row_sel_ppm)))
-                / 1_000_000) as u64;
-            let expected_live = expected_live.max(1).min(cand.list_row_count.max(1));
-            let rem_headroom = headroom_bytes.saturating_sub(used_list_headroom);
-            if gate
-                .evaluate_list_elements_prefetch(
-                    cand_profile,
-                    elem_bytes,
-                    expected_live,
-                    cand.list_row_count,
-                    cand.single_segment_elements,
-                    rem_headroom,
-                    pipelined_morsels,
-                )
-                .should_fuse()
-            {
-                used_list_headroom = used_list_headroom.saturating_add(elem_bytes);
-            } else {
-                reads.truncate(start);
-            }
-        }
+        self.append_candidates(candidates, buffers, reads, row_sel_ppm);
 
         if reads.optional().is_empty() {
             if staged {

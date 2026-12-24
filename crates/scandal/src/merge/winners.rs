@@ -16,7 +16,7 @@ use super::projection::MergeProjection;
 use super::slice_merger::SliceMergeOutcome;
 use super::state::PayloadCombineMode;
 use crate::kernel::{DuplicateKeyPolicy, SortOrder};
-use crate::plan::{IoRequest, Plan, ReadBuffers, RowSet};
+use crate::plan::{Plan, ReadBuffers, RowSet};
 
 #[derive(Debug)]
 pub(super) struct MergeSelection {
@@ -139,57 +139,13 @@ impl MergeSelection {
         })
     }
 
-    pub fn reads(
-        &self,
-        projection: &MergeProjection,
-        lists: &mut MergeListCache,
-        buffers: &ReadBuffers,
-    ) -> VortexResult<Vec<IoRequest>> {
-        let mut requests = Vec::new();
-        if !projection.payload_mask.is_empty() {
-            for (source_idx, source) in self.sources.iter().enumerate() {
-                if let Some(source) = source {
-                    MergePlanIo::collect_plan_reads_with_lists(
-                        &source.plan,
-                        &source.rows,
-                        &projection.payload_mask,
-                        false,
-                        source_idx,
-                        lists,
-                        buffers,
-                        &mut requests,
-                    )?;
-                }
-            }
-        }
-        Ok(requests)
-    }
-
-    pub fn resolve_lists(
-        &self,
-        projection: &MergeProjection,
-        lists: &mut MergeListCache,
-        buffers: &ReadBuffers,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<bool> {
-        if projection.payload_mask.is_empty() {
-            return Ok(false);
-        }
-        let mut resolved_any = false;
-        for (source_idx, source) in self.sources.iter().enumerate() {
-            if let Some(source) = source {
-                resolved_any |= MergePlanIo::resolve_plan_lists(
-                    &source.plan,
-                    &source.rows,
-                    &projection.payload_mask,
-                    source_idx,
-                    lists,
-                    buffers,
-                    ctx,
-                )?;
-            }
-        }
-        Ok(resolved_any)
+    pub(super) fn payload_sources(&self) -> impl Iterator<Item = (usize, &Plan, &RowSet)> + Clone {
+        self.sources
+            .iter()
+            .enumerate()
+            .filter_map(|(index, source)| {
+                source.as_ref().map(|s| (index, s.plan.as_ref(), &s.rows))
+            })
     }
 
     pub fn assemble(

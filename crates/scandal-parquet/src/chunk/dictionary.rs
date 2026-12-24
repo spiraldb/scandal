@@ -1,6 +1,6 @@
 //! Separate data-page and dictionary-page leaves for fully encoded chunks.
 use crate::metadata::ParquetRangeSlicer;
-use crate::pages::decompress::SharedBoundaryPageCache;
+use crate::pages::decompress::{SharedBoundaryPageCache, SparseChunkReader};
 use crate::pages::{PageRangePlanner, ParquetPageDecoder};
 use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::file::page_index::offset_index::PageLocation;
@@ -13,7 +13,7 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 use vortex_array::ArrayRef;
 use vortex_array::dtype::{DType, Nullability, PType};
-use vortex_error::{VortexResult, vortex_err};
+use vortex_error::VortexResult;
 
 use super::{parquet_column_split_advice, slice_range_pairs_from_read_buffers};
 
@@ -103,13 +103,20 @@ impl LeafNode for ParquetDictValuesLeaf {
         if let Some(cached) = self.cached_values.get() {
             return Ok(cached.clone());
         }
-        let (_, dict_bytes) = slice_range_pairs_from_read_buffers(
-            self.object_id,
-            std::slice::from_ref(&self.dict_range),
-            bufs,
-        )?
-        .pop()
-        .ok_or_else(|| vortex_err!("Empty dictionary slice"))?;
+        let dict_bytes = match bufs.slice_range(self.object_id, self.dict_range.clone()) {
+            Some(bytes) => bytes,
+            None => {
+                let slices = slice_range_pairs_from_read_buffers(
+                    self.object_id,
+                    std::slice::from_ref(&self.dict_range),
+                    bufs,
+                )?;
+                SparseChunkReader::from_slices(self.dict_range.end, &slices)?.slice_range(
+                    self.dict_range.start,
+                    usize::try_from(self.dict_range.end - self.dict_range.start)?,
+                )?
+            }
+        };
         let decoded = ParquetPageDecoder::decode_dictionary_slice(
             &self.col_meta,
             &self.col_descr,

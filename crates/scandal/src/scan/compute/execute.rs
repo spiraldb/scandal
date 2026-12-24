@@ -123,7 +123,7 @@ impl ReadyCompute {
                 scope,
             } => {
                 let mut reads = Vec::new();
-                let mut scan_reads = super::ScanReads::new(&turn.buffers, &mut reads);
+                let mut scan_reads = super::InputReads::new(&turn.buffers, &mut reads);
                 turn.execution.collect_dictionary_codes(
                     &turn.snapshot.bindings.program,
                     &dictionary.codes_plan,

@@ -515,36 +515,13 @@ impl<K: MergeKey> Merge<K> {
                         } else {
                             carried.merged(new_buffers)
                         };
-                        let mut need_more = None;
-                        while lists.has_unresolved() {
-                            let before = buffers.len();
-                            let resolved_any = if lists.has_unresolved_lists() {
-                                selection.resolve_lists(
-                                    &self.projection,
-                                    &mut lists,
-                                    &buffers,
-                                    ctx,
-                                )?
-                            } else {
-                                false
-                            };
-                            lists.clear_unresolved();
-                            let next_reqs =
-                                selection.reads(&self.projection, &mut lists, &buffers)?;
-                            let missing = buffers
-                                .prepare_reads_in_place(next_reqs)
-                                .required()
-                                .to_vec();
-                            if !missing.is_empty() {
-                                need_more = Some(missing);
-                                break;
-                            }
-                            if !resolved_any && buffers.len() == before && lists.has_unresolved() {
-                                vortex_error::vortex_bail!(
-                                    "merge payload list resolution made no progress"
-                                );
-                            }
-                        }
+                        let need_more = lists.advance(
+                            selection.payload_sources(),
+                            &self.projection.payload_mask,
+                            false,
+                            &mut buffers,
+                            ctx,
+                        )?;
                         if let Some(requests) = need_more {
                             self.stats.payload_io_requests += requests.len();
                             self.wave = MergeWave::Payloads(self.payloads.submit(

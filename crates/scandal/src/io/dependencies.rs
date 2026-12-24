@@ -65,7 +65,7 @@ impl ReadDependencies {
         &self.requests[..self.required_len]
     }
 
-    #[cfg(feature = "probe")]
+    #[cfg(any(feature = "merge", feature = "probe"))]
     pub(crate) fn into_required(mut self) -> Vec<IoRequest> {
         self.requests.truncate(self.required_len);
         self.requests
@@ -131,7 +131,11 @@ impl ReadDependencies {
         }
     }
 
-    pub(crate) fn extend_missing(&mut self, requests: Vec<IoRequest>, bufs: &ReadBuffers) {
+    pub(crate) fn extend_missing(
+        &mut self,
+        requests: impl IntoIterator<Item = IoRequest>,
+        bufs: &ReadBuffers,
+    ) {
         for req in requests {
             if !bufs.satisfies_request(&req) && self.insert(req, self.requests.len(), false) {
                 self.requests.push(req);

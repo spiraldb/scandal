@@ -141,7 +141,7 @@ impl MorselComputeContext {
                 .residuals(&execution.satisfaction_by_slot)
                 .outstanding(c_idx, &execution.morsel.live_rows);
             let mut reads = Vec::new();
-            let mut scan_reads = super::super::ScanReads::new(&buffers, &mut reads);
+            let mut scan_reads = super::super::InputReads::new(&buffers, &mut reads);
             let codes_ready = execution
                 .collect_dictionary_codes(
                     &program,
@@ -413,7 +413,7 @@ fn run_sync_filter_loop(
                     && dict.ancestor_validities.is_empty() =>
             {
                 let mut reads = Vec::new();
-                let mut scan_reads = super::super::ScanReads::new(buffers, &mut reads);
+                let mut scan_reads = super::super::InputReads::new(buffers, &mut reads);
                 let codes_ready = execution
                     .collect_dictionary_codes(
                         program,
@@ -515,7 +515,7 @@ fn try_chain_morsel_decode(
     let decode_ready = if packed_ready {
         true
     } else {
-        let mut scan_reads = super::super::ScanReads::new(buffers, &mut decode_reqs);
+        let mut scan_reads = super::super::InputReads::new(buffers, &mut decode_reqs);
         execution
             .collect_reads_masked(
                 program,

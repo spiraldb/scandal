@@ -5,10 +5,9 @@ use vortex_error::VortexResult;
 
 use super::decode::{DecodeBindings, decode_selection};
 use super::fields::ProjectedFields;
-use super::{DecodeCache, DecodeInputCollector};
+use super::{DecodeCache, DecodeInputCollector, InputReads};
 use crate::compile::ScanProgram;
-use crate::io::IoRequest;
-use crate::plan::{FieldMask, LeafNode, ListMapping, ListSelection, Plan, ReadBuffers, RowSet};
+use crate::plan::{FieldMask, ListMapping, ListSelection, Plan, ReadBuffers, RowSet};
 
 mod resolve;
 pub(crate) use resolve::ResolvedList;
@@ -242,27 +241,6 @@ pub(super) fn resolve_lists(
     }
 }
 
-struct MetadataInputs<'a> {
-    buffers: &'a ReadBuffers,
-    requests: Vec<IoRequest>,
-    pending: bool,
-    revisit: bool,
-}
-
-impl DecodeInputCollector for MetadataInputs<'_> {
-    fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, _: &PlanPath) -> VortexResult<()> {
-        if leaf.collect_fetches_with_buffers(rows, self.buffers, &mut self.requests)?
-            == crate::plan::ReadDiscovery::Revisit
-        {
-            self.revisit = true;
-        }
-        Ok(())
-    }
-    fn async_leaf(&mut self, _: impl FnOnce() -> super::PendingAsyncLeaf) {
-        self.pending = true;
-    }
-}
-
 type Column<'a> = (PlanStep, &'a Plan, &'a RowSet);
 
 /// Give discovery, readiness and decode the same metadata columns, positions
@@ -327,18 +305,11 @@ impl<'a> ListMetadata<'a> {
         if self.indices.offsets().2.is_empty() {
             return Ok(false);
         }
-        let mut inputs = MetadataInputs {
-            buffers,
-            requests: Vec::new(),
-            pending: false,
-            revisit: false,
-        };
+        let mut requests = Vec::new();
+        let mut inputs = InputReads::new(buffers, &mut requests);
         self.collect(decode_cache, program, path, &mut inputs)?;
-        Ok(!inputs.pending
+        Ok(!inputs.pending_async
             && !inputs.revisit
-            && inputs
-                .requests
-                .iter()
-                .all(|r| buffers.get_request(r).is_some()))
+            && requests.iter().all(|r| buffers.get_request(r).is_some()))
     }
 }

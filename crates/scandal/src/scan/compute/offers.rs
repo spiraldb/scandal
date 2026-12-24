@@ -2,8 +2,8 @@
 //! can offer. Only the worker admits these against live capacity.
 use super::{
     BoundFilterInputs, CachedDictFilter, ComputeSnapshot, DictionaryInput, FilterCursor,
-    MorselExecution, ProjectResume, ReadGoal, ResultCacheCandidate, ScanReads,
-    SpeculativeListCandidate, masks_for_plan,
+    InputReads, MorselExecution, ProjectResume, ReadCandidate, ReadGoal, ResultCacheCandidate,
+    masks_for_plan,
 };
 use crate::io::{IoRequest, ReadDependencies};
 use crate::plan::{Plan, ReadBuffers, RowSet};
@@ -76,7 +76,7 @@ pub(in crate::scan) struct Offers {
     pub(in crate::scan) filters: Vec<IoRequest>,
     pub(in crate::scan) codes: Vec<IoRequest>,
     pub(in crate::scan) payload: Vec<IoRequest>,
-    pub(in crate::scan) lists: Vec<SpeculativeListCandidate>,
+    pub(in crate::scan) candidates: Vec<ReadCandidate>,
 }
 
 impl FilterContinuation {
@@ -136,7 +136,7 @@ impl Admission {
                     &scope,
                     &masks,
                     true,
-                    &mut ScanReads::new(buffers, out),
+                    &mut InputReads::new(buffers, out),
                 )
             });
         }
@@ -153,26 +153,34 @@ impl Admission {
                     codes_plan,
                     ancestor_validities,
                     &scope,
-                    &mut ScanReads::new(buffers, out),
+                    &mut InputReads::new(buffers, out),
                 )
             });
         }
 
         let mut extra_payload_raw = Vec::new();
-        let mut list_cands = Vec::new();
+        let mut candidates = Vec::new();
         if (!staged || hint_payload) && !decode_cols.is_empty() {
-            ReadDependencies::collect_optional(&mut extra_payload_raw, |out| {
-                execution.collect_reads_with_masks(
+            let mut payload = InputReads::new(buffers, &mut extra_payload_raw);
+            if !staged && speculate_lists {
+                payload.candidates = Some(&mut candidates);
+            }
+            if execution
+                .collect_reads_with_masks(
                     program,
                     plan,
                     active_rows,
                     &decode_masks,
                     true,
-                    &mut ScanReads::new(buffers, out),
+                    &mut payload,
                 )
-            });
+                .is_err()
+            {
+                extra_payload_raw.clear();
+                candidates.clear();
+            }
             if !staged && speculate_lists {
-                ReadDependencies::collect_optional(&mut list_cands, |out| {
+                ReadDependencies::collect_optional(&mut candidates, |out| {
                     execution.collect_speculative_list_candidates(
                         program,
                         &execution.morsel.plan,
@@ -188,7 +196,7 @@ impl Admission {
             staged,
             filters: extra_filter_raw,
             payload: extra_payload_raw,
-            lists: list_cands,
+            candidates,
             codes,
         }
     }

@@ -11,12 +11,16 @@ use crate::io::{
     ByteRead, DeviceId, FetchPriority, IoIntent, IoRequest, MemoryPlacement, ObjectId, ReadHint,
     ReadTarget,
 };
+use crate::io::{IoLimits, IoScheduler, ObjectSpec};
+use crate::kernel::{LateMatCostGate, ObjectLatencyProfile};
 #[cfg(feature = "merge")]
 use crate::merge::plan_io::MergePlanIo;
+use crate::operator::scan::{Scan, ScanOrder, ScanRequest};
 #[cfg(feature = "merge")]
 use crate::plan::ColumnSelection;
+use crate::plan::{ConstantLeaf, Emit};
 use crate::plan::{DecodeContext, FieldMask, LeafNode, Plan, ReadBuffers, RowSet};
-use crate::scan::compute::MorselExecution;
+use crate::scan::compute::{MorselExecution, ReadCandidate};
 
 fn request(i: u64, width: u64) -> IoRequest {
     let slot = i % width;
@@ -88,6 +92,55 @@ fn ordered_dependencies_match_linear_merge_across_declined_waves() {
             }
         }
     }
+}
+
+#[test]
+fn conditional_prefixes_share_one_byte_cap_and_one_round_trip() -> VortexResult<()> {
+    // Each 64-byte prefix fits individually. Together they exceed either
+    // the configured cap or the 100 bytes transferable during one RTT.
+    for (cap, profile) in [
+        (100, ObjectLatencyProfile::object_store()),
+        (1024, ObjectLatencyProfile::new(1_000_000, 100_000)),
+    ] {
+        let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let object = io.register(
+            ObjectSpec::object_storage("prefixes", Some(512)).with_latency_profile(profile),
+        );
+        let plan = ConstantLeaf::new(1_i64.into(), 1).into_plan();
+        let request = ScanRequest::new(None, Emit::project_all(plan.dtype()));
+        let gate = LateMatCostGate::new()
+            .with_max_wave_amortization_ways(1)
+            .with_max_fused_payload_bytes(cap);
+        let scan = Scan::builder_with_scheduler(plan, request, io, ScanOrder::Unordered)?
+            .with_late_mat_gate(gate)
+            .start();
+        let target = |start, len| ReadTarget::new(object, ByteRead::range(start, len));
+        let fetch = |range| IoRequest::new(range, IoIntent::Fetch(FetchPriority::Normal));
+        let demand = fetch(target(256, 128));
+        let mut reads = ReadDependencies::new(vec![demand]);
+        let candidates = [
+            target(0, 64),
+            target(0, 64),
+            target(64, 64),
+            target(128, 32),
+        ];
+        scan.worker().append_candidates(
+            candidates
+                .into_iter()
+                .map(ReadCandidate::Conditional)
+                .collect(),
+            &ReadBuffers::empty(),
+            &mut reads,
+            1_000_000,
+        );
+        assert_eq!(reads.required(), [demand]);
+        // Neither duplicates nor declined candidates consume the remaining 36 bytes.
+        assert_eq!(
+            reads.optional(),
+            [fetch(target(0, 64)), fetch(target(128, 32))]
+        );
+    }
+    Ok(())
 }
 
 #[test]

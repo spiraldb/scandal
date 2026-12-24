@@ -5,7 +5,9 @@ use crate::pages::{DecodedDictValues, PageRangePlanner};
 use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::file::page_index::offset_index::PageLocation;
 use parquet::schema::types::ColumnDescPtr;
-use scandal::io::{FetchPriority, IoIntent, IoRequest, ObjectId, ReadBatchBuilder};
+use scandal::io::{
+    ByteRead, FetchPriority, IoIntent, IoRequest, ObjectId, ReadBatchBuilder, ReadTarget,
+};
 use scandal::kernel::SortOrder;
 use scandal::plan::{
     DecodeContext, KeySlice, LeafNode, ReadBuffers, ReadDiscovery, RowSet, SeekGranularity,
@@ -125,8 +127,7 @@ impl ParquetColumnChunk {
         let mut ranges = self.planned_ranges(rows)?;
         // A sparse row selection can still need every page. Describe that
         // input exactly as the full-column prefetch so pending demand joins
-        // the same transfer. Preserve independent keys for partial hits and
-        // for random probes, which use reads() directly.
+        // the same transfer. Preserve independent keys for partial hits.
         if let [prefix, data] = ranges.as_slice()
             && prefix.end == data.start
             && data.end - prefix.start <= crate::metadata::MAX_SINGLE_READ_BYTES
@@ -150,8 +151,15 @@ impl ParquetColumnChunk {
     ) -> Option<(&'a Range<u64>, &'a [Range<u64>])> {
         let (prefix, data) = ranges.split_first()?;
         let first = self.page_locations.as_deref()?.first()?;
-        (prefix.end == first.offset.cast_unsigned() && data.first()?.start > prefix.end)
-            .then_some((prefix, data))
+        // Header inspection requires a contiguous buffer. A split run can
+        // cross a page boundary, so declare the prefix in the same wave and
+        // leave stitching individual pages to SparseChunkReader.
+        (prefix.end == first.offset.cast_unsigned()
+            && data.first()?.start > prefix.end
+            && ranges
+                .iter()
+                .all(|r| r.end - r.start <= crate::metadata::MAX_SINGLE_READ_BYTES))
+        .then_some((prefix, data))
     }
 
     fn append_reads(&self, ranges: &[Range<u64>], out: &mut Vec<IoRequest>) -> VortexResult<()> {
@@ -250,7 +258,11 @@ impl LeafNode for ParquetColumnChunk {
             for range in data {
                 let Some(bytes) = buffers.slice_range(self.object_id, range.clone()) else {
                     self.append_reads(data, out)?;
-                    return Ok(ReadDiscovery::Revisit);
+                    let len = prefix.end - prefix.start;
+                    return Ok(ReadDiscovery::Conditional(ReadTarget::new(
+                        self.object_id,
+                        ByteRead::range(prefix.start, u32::try_from(len)?),
+                    )));
                 };
                 let start =
                     locations.partition_point(|loc| loc.offset.cast_unsigned() < range.start);

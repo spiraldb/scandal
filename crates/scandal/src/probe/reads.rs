@@ -122,9 +122,30 @@ impl Reads {
             .any(|r| self.buffers.get_request(r).is_none())
     }
 
-    pub(super) fn push_requests(&mut self, reqs: Vec<IoRequest>, dictionary: bool) {
+    /// Append directly to the ordinary batch. Only staged leaves transfer
+    /// their own requests to the next discovery pass.
+    pub(super) fn collect_or_defer<'a>(
+        &mut self,
+        leaf: &dyn LeafNode,
+        rows: &crate::plan::RowSet,
+        dictionary: bool,
+        deferred: impl FnOnce() -> &'a mut Self,
+    ) -> VortexResult<ReadDiscovery> {
         let start = self.requests.len();
-        self.requests.extend(reqs);
+        let discovery =
+            leaf.collect_fetches_with_buffers(rows, &self.buffers, &mut self.requests)?;
+        if discovery != ReadDiscovery::Complete {
+            let dest = deferred();
+            let offset = dest.requests.len();
+            dest.requests.extend(self.requests.drain(start..));
+            dest.pin(offset, dictionary);
+        } else {
+            self.pin(start, dictionary);
+        }
+        Ok(discovery)
+    }
+
+    fn pin(&mut self, start: usize, dictionary: bool) {
         if dictionary {
             self.pinned
                 .extend(self.requests[start..].iter().map(|r| r.target));
@@ -140,10 +161,7 @@ impl Reads {
         let start = self.requests.len();
         let discovery =
             leaf.collect_fetches_with_buffers(rows, &self.buffers, &mut self.requests)?;
-        if dictionary {
-            self.pinned
-                .extend(self.requests[start..].iter().map(|r| r.target));
-        }
+        self.pin(start, dictionary);
         Ok(discovery)
     }
 

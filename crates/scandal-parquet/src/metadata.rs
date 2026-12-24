@@ -31,7 +31,8 @@ use super::page_index::{ChunkIndexes, PageIndexLeaves, PageIndexScan};
 use super::stats::ParquetStatsExtractor;
 
 /// Maximum chunk size for a single `ByteRead::Range` (`u32` length).
-pub(crate) const MAX_SINGLE_READ_BYTES: u64 = 1 << 30;
+const TRANSFER_SIZE: usize = 1 << 30;
+pub(crate) const MAX_SINGLE_READ_BYTES: u64 = TRANSFER_SIZE as u64;
 
 /// Converts a `ParquetError` into a `VortexError`.
 #[inline]
@@ -536,6 +537,14 @@ impl ParquetSchemaMap {
 pub struct ParquetRangeSlicer;
 
 impl ParquetRangeSlicer {
+    /// Keep discovery and sparse decoding on identical transfer boundaries.
+    pub(crate) fn chunks(range: &Range<u64>) -> impl Iterator<Item = Range<u64>> {
+        let end = range.end;
+        (range.start..end)
+            .step_by(TRANSFER_SIZE)
+            .map(move |start| start..start.saturating_add(MAX_SINGLE_READ_BYTES).min(end))
+    }
+
     /// Converts logical byte `ranges` into `ReadTarget`s for `object_id`.
     pub fn build_targets(
         object_id: ObjectId,
@@ -546,25 +555,11 @@ impl ParquetRangeSlicer {
             if range.end < range.start {
                 vortex_bail!("Invalid inverted Parquet byte range: {range:?}");
             }
-            let len = range.end - range.start;
-            if len == 0 {
-                continue;
-            }
-            if len > MAX_SINGLE_READ_BYTES {
-                let mut pos = range.start;
-                while pos < range.end {
-                    let chunk = (range.end - pos).min(MAX_SINGLE_READ_BYTES);
-                    let chunk_u32 = u32::try_from(chunk)
-                        .map_err(|e| vortex_err!("Parquet chunk len overflow: {e}"))?;
-                    out.push(ReadTarget::new(object_id, ByteRead::range(pos, chunk_u32)));
-                    pos += chunk;
-                }
-            } else {
-                let len_u32 = u32::try_from(len)
-                    .map_err(|e| vortex_err!("Parquet range len overflow: {e}"))?;
+            for chunk in Self::chunks(range) {
+                let len = u32::try_from(chunk.end - chunk.start)?;
                 out.push(ReadTarget::new(
                     object_id,
-                    ByteRead::range(range.start, len_u32),
+                    ByteRead::range(chunk.start, len),
                 ));
             }
         }

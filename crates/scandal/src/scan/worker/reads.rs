@@ -1,4 +1,4 @@
-//! Prepare morsel read batches, speculative list reads and coalescing hints.
+//! Prepare morsel read batches, optional dependencies and coalescing hints.
 
 #[cfg(test)]
 mod tests;
@@ -6,14 +6,16 @@ mod tests;
 use super::*;
 pub(super) use crate::io::ReadDependencies;
 use crate::io::scheduler::ReadAheadLease;
-use crate::scan::compute::SpeculativeListCandidate;
+use crate::kernel::LateMaterializationMode;
+use crate::scan::compute::ReadCandidate;
 
 impl ScanWorker {
-    pub(super) fn maybe_append_speculative_list_reads(
+    pub(super) fn append_candidates(
         &self,
-        candidates: Vec<SpeculativeListCandidate>,
+        candidates: Vec<ReadCandidate>,
         buffers: &ReadBuffers,
         reads: &mut ReadDependencies,
+        selectivity_ppm: u64,
     ) {
         if candidates.is_empty() {
             return;
@@ -23,37 +25,69 @@ impl ScanWorker {
             return;
         }
         let pipelined_morsels = self.estimate_pipelined_wave_morsels();
-        let mut used_headroom = 0_u64;
-        for cand in candidates {
+        let gate = self.registration.options.late_mat_gate;
+        let budget = match gate.mode {
+            LateMaterializationMode::AlwaysLate => return,
+            LateMaterializationMode::Adaptive => headroom_bytes.min(gate.max_fused_payload_bytes),
+            LateMaterializationMode::AlwaysFuseSingleRtt => headroom_bytes,
+        };
+        let mut admitted = ReadDependencies::bytes(reads.optional());
+        for candidate in candidates {
             let start = reads.requests().len();
-            reads.extend_missing(cand.reqs, buffers);
-            let added = &reads.requests()[start..];
-            let Some(first) = added.first() else {
-                continue;
+            let list = match candidate {
+                ReadCandidate::Conditional(target) => {
+                    reads.extend_missing(
+                        [IoRequest::new(
+                            target,
+                            IoIntent::Fetch(FetchPriority::Normal),
+                        )],
+                        buffers,
+                    );
+                    None
+                }
+                ReadCandidate::List {
+                    reqs,
+                    live_rows_len,
+                    list_row_count,
+                    single_segment_elements,
+                } => {
+                    reads.extend_missing(reqs, buffers);
+                    let live = (u128::from(live_rows_len) * u128::from(selectivity_ppm) / 1_000_000)
+                        as u64;
+                    Some((
+                        live.max(1).min(list_row_count.max(1)),
+                        list_row_count,
+                        single_segment_elements,
+                    ))
+                }
             };
-            let elem_bytes = ReadDependencies::bytes(added);
-            let obj_id = first.target.object;
+            let added = &reads.requests()[start..];
+            let Some(first) = added.first() else { continue };
+            let bytes = ReadDependencies::bytes(added);
+            let wave_bytes = admitted.saturating_add(bytes);
             let profile = self
                 .registration
                 .scheduler
-                .latency_profile(obj_id)
-                .unwrap_or_else(crate::kernel::ObjectLatencyProfile::in_memory);
-            let rem_headroom = headroom_bytes.saturating_sub(used_headroom);
-            let decision = self
-                .registration
-                .options
-                .late_mat_gate
-                .evaluate_list_elements_prefetch(
+                .latency_profile(first.target.object)
+                .unwrap_or_else(ObjectLatencyProfile::in_memory);
+            let decision = match list {
+                Some((live, rows, single)) => gate.evaluate_list_elements_prefetch(
                     profile,
-                    elem_bytes,
-                    cand.live_rows_len,
-                    cand.list_row_count,
-                    cand.single_segment_elements,
-                    rem_headroom,
+                    bytes,
+                    live,
+                    rows,
+                    single,
+                    budget.saturating_sub(admitted),
                     pipelined_morsels,
-                );
+                ),
+                // All conditional inputs compete for one saved round trip.
+                // With no measured probability, charge the full optional wave.
+                None => {
+                    gate.evaluate_pipelined(profile, wave_bytes, 1, 0, budget, pipelined_morsels)
+                }
+            };
             if decision.should_fuse() {
-                used_headroom = used_headroom.saturating_add(elem_bytes);
+                admitted = wave_bytes;
             } else {
                 reads.truncate(start);
             }
@@ -73,11 +107,24 @@ impl ScanWorker {
     pub(super) fn submit_with_hints(
         &mut self,
         mut execution: MorselExecution,
-        resume_point: MorselContinuation,
+        mut resume_point: MorselContinuation,
         mut reads: ReadDependencies,
         carried_bufs: ReadBuffers,
         hints: Vec<IoRequest>,
     ) -> VortexResult<()> {
+        // Filter inputs can have their own follow-up even on a terminal
+        // predicate. Price it against any payload already admitted for this wave.
+        if let MorselContinuation::Filter(FilterContinuation::Fields { binding, .. }) =
+            &mut resume_point
+            && !binding.candidates.is_empty()
+        {
+            self.append_candidates(
+                std::mem::take(&mut binding.candidates),
+                &carried_bufs,
+                &mut reads,
+                1_000_000,
+            );
+        }
         // A sibling can require a stronger alignment for an existing demand.
         // Resolve this before freezing the fetch batch. New siblings remain hints.
         let prefetch = reads.optional().len();

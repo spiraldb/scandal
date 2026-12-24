@@ -307,7 +307,7 @@ impl LeafNode for Offsets {
     fn reads(
         &self,
         _: &RowSet,
-        _: &crate::plan::ReadBuffers,
+        buffers: &ReadBuffers,
         out: &mut Vec<IoRequest>,
     ) -> VortexResult<crate::plan::ReadDiscovery> {
         // A passive announcement cannot replace the mapping fetch during deduplication.
@@ -325,6 +325,14 @@ impl LeafNode for Offsets {
                 intent,
             ));
         }
+        // The header locates a second offsets read before elements are known.
+        if buffers.get(&self.0).is_none() {
+            return Ok(crate::plan::ReadDiscovery::Revisit);
+        }
+        out.push(IoRequest::new(
+            ReadTarget::new(self.0.object, ByteRead::range(3, 1)),
+            IoIntent::Fetch(FetchPriority::Normal),
+        ));
         Ok(crate::plan::ReadDiscovery::Complete)
     }
     fn decode(
@@ -334,6 +342,10 @@ impl LeafNode for Offsets {
         _: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         assert!(bufs.get(&self.0).is_some());
+        assert!(
+            bufs.get(&ReadTarget::new(self.0.object, ByteRead::range(3, 1)))
+                .is_some()
+        );
         Ok(PrimitiveArray::from_iter([4_u64, 6]).into_array())
     }
 }
@@ -375,7 +387,7 @@ fn elements_before_sibling(async_leaf: bool) -> VortexResult<()> {
         ObjectIdentity::named("metadata"),
         1,
         None,
-        Some(3),
+        Some(4),
     ));
     let slow = io.register(ObjectSpec::new(
         ObjectIdentity::named("slow"),
@@ -440,6 +452,10 @@ fn elements_before_sibling(async_leaf: bool) -> VortexResult<()> {
         )),
     );
     assert!(wait.has_advanced());
+    let RandomProbeProgress::Blocked(offsets) = probe.step_inline()? else {
+        panic!("expected offsets after header")
+    };
+    complete(&io, &offsets, 3);
     let RandomProbeProgress::Blocked(elements) = probe.step_inline()? else {
         panic!("expected elements")
     };

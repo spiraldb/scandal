@@ -42,8 +42,7 @@ mod reduction;
 pub(super) use reduction::{AggregateResult, Contribution, Reduction};
 mod rows;
 mod staging;
-pub(in crate::scan) use decode_cache::ScanReads;
-pub(crate) use decode_cache::{DecodeCache, DecodeInputCollector};
+pub(crate) use decode_cache::{DecodeCache, DecodeInputCollector, InputReads};
 pub(in crate::scan) use staging::ReadGoal;
 #[cfg(test)]
 mod tests;
@@ -87,7 +86,7 @@ pub(crate) use self::filter::{
     eval_dict_values_mask, should_use_full_span,
 };
 pub(crate) use self::lists::{resolve_ready_lists, resolve_ready_lists_at_plan_path};
-pub(super) use self::morsel_execution::SpeculativeListCandidate;
+pub(super) use self::morsel_execution::ReadCandidate;
 pub(crate) use self::morsel_execution::{MorselExecution, ResultCacheCandidate};
 pub(crate) use self::project::{
     apply_bound_with_row_idx, eval_expr_with_dict_pushdown, execute_projected_array,

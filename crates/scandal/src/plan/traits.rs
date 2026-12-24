@@ -46,7 +46,7 @@ pub use vortex_array::scalar_fn::{
     Arity, ChildName, EmptyOptions as ScalarEmptyOptions, ExecutionArgs, ScalarFnExecutionResult,
     ScalarFnId, ScalarFnVTable, ScalarFnVTableExt,
 };
-use vortex_error::VortexResult;
+use vortex_error::{VortexResult, vortex_bail};
 pub use vortex_expr::{
     ArrayExprExt, Expression, Lambda, ScalarFnExprExt, and, and_collect, bound, cast, checked_add,
     col, compare, compare_with_mode, eq, get_item, gt, gt_eq, is_not_null, lit, lt, lt_eq, mask,
@@ -120,6 +120,9 @@ pub enum ReadDiscovery {
     Complete,
     /// Inspect the requested buffers on the next input discovery pass.
     Revisit,
+    /// Revisit after the declared fetches. The additional target may then
+    /// be needed. Only the operator may decide to prefetch it.
+    Conditional(crate::io::ReadTarget),
 }
 
 pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
@@ -163,9 +166,9 @@ pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
     /// Scan, Merge and Probe ignore hints here, even when a hint names the same
     /// target and placement as a fetch.
     ///
-    /// Return [`ReadDiscovery::Revisit`] only when a missing fetch must complete
-    /// before further dependencies can be determined (for example inspecting a
-    /// Parquet data page header to skip an unreferenced dictionary page).
+    /// Revisit only when a missing fetch must complete to discover more inputs.
+    /// If a possible follow-up range is already known, report it separately
+    /// via [`ReadDiscovery::Conditional`] so it never gates the current wave.
     fn reads(
         &self,
         rows: &RowSet,
@@ -217,6 +220,15 @@ impl dyn LeafNode {
         let discovery = self.reads(rows, buffers, out)?;
         out.extract_if(start.., |req| !req.intent.delivers_completion())
             .for_each(drop);
+        // Check this leaf alone. Neither sibling reads nor hints can advance it.
+        // An enclosing host range may still supply a missing exact entry later.
+        if discovery != ReadDiscovery::Complete
+            && out[start..]
+                .iter()
+                .all(|req| buffers.get_request(req).is_some())
+        {
+            vortex_bail!("Leaf requested a revisit without missing inputs");
+        }
         Ok(discovery)
     }
 }

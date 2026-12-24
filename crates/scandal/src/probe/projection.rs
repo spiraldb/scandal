@@ -113,7 +113,7 @@ impl<F: FnMut(&dyn LeafNode, &RowSet, &PlanPath) -> VortexResult<crate::plan::Re
     DecodeInputCollector for Inputs<F>
 {
     fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, path: &PlanPath) -> VortexResult<()> {
-        if (self.leaf)(leaf, rows, path)? == crate::plan::ReadDiscovery::Revisit {
+        if (self.leaf)(leaf, rows, path)? != crate::plan::ReadDiscovery::Complete {
             self.dependencies.revisit_paths.insert(path.clone());
         }
         Ok(())
@@ -219,19 +219,10 @@ impl ProjectionBatch {
                         .reads
                         .collect(leaf, rows, path.in_dictionary())
                 } else {
-                    let mut reqs = Vec::new();
-                    let discovery =
-                        leaf.collect_fetches_with_buffers(rows, &self.reads.buffers, &mut reqs)?;
-                    if discovery == crate::plan::ReadDiscovery::Revisit {
-                        self.staged
-                            .get_or_insert_with(Box::default)
-                            .stage
-                            .reads
-                            .push_requests(reqs, path.in_dictionary());
-                    } else {
-                        self.reads.push_requests(reqs, path.in_dictionary());
-                    }
-                    Ok(discovery)
+                    self.reads
+                        .collect_or_defer(leaf, rows, path.in_dictionary(), || {
+                            &mut self.staged.get_or_insert_with(Box::default).stage.reads
+                        })
                 }
             },
         )?;
@@ -337,18 +328,14 @@ impl ListResolution {
             debug_assert_eq!(decode.pending_metadata, 0);
             let had_lists = decode.lists;
             let revisit_paths = mem::take(&mut decode.revisit_paths);
-            let had_revisit = !revisit_paths.is_empty();
-            if had_lists
-                && !decode.decode_cache.resolve_lists(
+            let resolved = had_lists
+                && decode.decode_cache.resolve_lists(
                     &sel.plan,
                     &sel.rows,
                     &sel.masks,
                     &self.stage.reads.buffers,
                     ctx,
-                )?
-            {
-                vortex_bail!("probe list metadata unavailable after all inputs completed");
-            }
+                )?;
             let req_start = self.stage.reads.request_count();
             let deps = decode.decode_cache.probe_inputs(
                 &sel.plan,
@@ -362,12 +349,14 @@ impl ListResolution {
                     }
                 },
             )?;
-            if had_revisit
-                && !had_lists
-                && !deps.revisit_paths.is_empty()
+            // A mapping leaf may require multiple waves before the list
+            // can resolve. Recollect its newly discovered reads first.
+            if deps.lists
+                && !resolved
+                && deps.async_leaves.is_empty()
                 && !self.stage.reads.has_unsatisfied_requests_since(req_start)
             {
-                vortex_bail!("Probe leaf requested a revisit without missing inputs");
+                vortex_bail!("probe list metadata unavailable after all inputs completed");
             }
             self.stage.plan(index, sel, deps);
         }

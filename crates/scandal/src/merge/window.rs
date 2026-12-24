@@ -106,22 +106,13 @@ impl<K: MergeKey> WindowPlanner<K> {
         };
 
         let windows = overlap.refill(&self.runs, page_rows)?;
-        let mut requests = Vec::new();
         let mut lists = MergeListCache::default();
-        for (source, window) in windows.iter().enumerate() {
-            if let Some(window) = window {
-                MergePlanIo::collect_plan_reads_with_lists(
-                    &window.plan,
-                    &window.rows,
-                    &projection.key_mask,
-                    window.plan.dtype().is_nullable(),
-                    source,
-                    &mut lists,
-                    &crate::plan::ReadBuffers::empty(),
-                    &mut requests,
-                )?;
-            }
-        }
+        let requests = lists.collect(
+            MergePlanIo::key_sources(&windows),
+            &projection.key_mask,
+            true,
+            &crate::plan::ReadBuffers::empty(),
+        )?;
         let reuse = overlap.needs_refill();
         let offers = Offers::for_pages(&windows, &requests, projection, scheduler, policy);
         Ok(Window::Keys {

@@ -19,12 +19,16 @@ use super::preview::preview_elements;
 use super::{DecodeCache, DecodeInputCollector, PendingAsyncLeaf, PlanPath, PlanStep};
 use super::{dtype_contains_list, masks_for_plan, step_list_element_masks};
 
-/// Speculative Wave-1 element prefetch candidate for one unresolved [`Plan::List`] node.
-pub(crate) struct SpeculativeListCandidate {
-    pub(crate) live_rows_len: u64,
-    pub(crate) list_row_count: u64,
-    pub(crate) single_segment_elements: bool,
-    pub(crate) reqs: Vec<IoRequest>,
+/// Potential follow-up reads. The issuer prices only the additional bytes.
+#[derive(Debug)]
+pub(crate) enum ReadCandidate {
+    Conditional(crate::io::ReadTarget),
+    List {
+        live_rows_len: u64,
+        list_row_count: u64,
+        single_segment_elements: bool,
+        reqs: Vec<IoRequest>,
+    },
 }
 
 /// Metadata retained on a [`MorselExecution`] after a Tier-2 (`ScanResult` / `AggregatePartial`)
@@ -203,7 +207,7 @@ impl MorselExecution {
         plan: &Plan,
         rows: &RowSet,
         cols: &ColumnSelection,
-        out: &mut Vec<SpeculativeListCandidate>,
+        out: &mut Vec<ReadCandidate>,
     ) -> VortexResult<()> {
         let masks = masks_for_plan(plan, cols);
         if masks.is_empty() || rows.is_empty() || !dtype_contains_list(plan.dtype()) {
@@ -229,7 +233,7 @@ impl MorselExecution {
         masks: &[FieldMask],
         plan_path: &PlanPath,
         is_root: bool,
-        out: &mut Vec<SpeculativeListCandidate>,
+        out: &mut Vec<ReadCandidate>,
     ) -> VortexResult<()> {
         if masks.is_empty() || rows.is_empty() || !dtype_contains_list(plan.dtype()) {
             return Ok(());
@@ -307,7 +311,7 @@ impl MorselExecution {
                     && let Some((single_segment_elements, elem_reqs)) =
                         preview_elements(elements, &RowSet::from_range(0..count), &elem_masks)
                 {
-                    out.push(SpeculativeListCandidate {
+                    out.push(ReadCandidate::List {
                         live_rows_len: rows.len(),
                         list_row_count: *row_count,
                         single_segment_elements,

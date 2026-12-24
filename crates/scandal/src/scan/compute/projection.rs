@@ -6,20 +6,20 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use super::decode::DecodeBindings;
 use super::lists::resolve_lists;
-use super::morsel_execution::SpeculativeListCandidate;
+use super::morsel_execution::ReadCandidate;
 use super::project::decode_morsel;
 use super::{
-    ComputeOutcome, ComputeSnapshot, DecodeInputCollector, MorselExecution, PendingAsyncLeaf,
-    PlanPath, masks_for_plan,
+    ComputeOutcome, ComputeSnapshot, InputReads, MorselExecution, PendingAsyncLeaf, PlanPath,
+    masks_for_plan,
 };
 use crate::io::{IoRequest, ReadDependencies};
-use crate::plan::{ColumnSelection, FieldPath, LeafNode, ReadBuffers, ReadDiscovery, RowSet};
+use crate::plan::{ColumnSelection, FieldPath, ReadBuffers, RowSet};
 use crate::scan::planner::fields::ProjectInput;
 
 pub(in crate::scan) struct ProjectDependencies {
     pub resume: ProjectResume,
     pub reads: ReadDependencies,
-    pub candidates: Vec<SpeculativeListCandidate>,
+    pub candidates: Vec<ReadCandidate>,
 }
 
 #[derive(Debug)]
@@ -31,40 +31,15 @@ pub(in crate::scan) struct ProjectResume {
 
 #[derive(Default)]
 struct Inputs {
+    candidates: Vec<ReadCandidate>,
     requests: Vec<IoRequest>,
     async_leaves: Vec<PendingAsyncLeaf>,
     lists: bool,
     revisit: bool,
 }
 
-struct Collector<'a> {
-    buffers: &'a ReadBuffers,
-    inputs: Inputs,
-}
-
-impl DecodeInputCollector for Collector<'_> {
-    fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, _: &PlanPath) -> VortexResult<()> {
-        if leaf.reads(rows, self.buffers, &mut self.inputs.requests)? == ReadDiscovery::Revisit {
-            self.inputs.revisit = true;
-        }
-        Ok(())
-    }
-
-    fn async_leaf(&mut self, node: impl FnOnce() -> PendingAsyncLeaf) {
-        self.inputs.async_leaves.push(node());
-    }
-
-    fn unresolved_list(&mut self) {
-        self.inputs.lists = true;
-    }
-}
-
 impl Inputs {
-    fn finish(
-        self,
-        input: ProjectInput,
-        candidates: Vec<SpeculativeListCandidate>,
-    ) -> ProjectDependencies {
+    fn finish(self, input: ProjectInput) -> ProjectDependencies {
         ProjectDependencies {
             resume: ProjectResume {
                 input,
@@ -72,7 +47,7 @@ impl Inputs {
                 revisit: self.lists || self.revisit,
             },
             reads: ReadDependencies::new(self.requests),
-            candidates,
+            candidates: self.candidates,
         }
     }
 }
@@ -87,7 +62,7 @@ impl MorselExecution {
         buffers: &mut ReadBuffers,
     ) -> VortexResult<ProjectDependencies> {
         let inputs = self.projection_inputs(snapshot, input.columns(), buffers)?;
-        Ok(inputs.finish(input, Vec::new()))
+        Ok(inputs.finish(input))
     }
 
     /// One traversal discovers both kinds of physical dependency in the
@@ -98,10 +73,10 @@ impl MorselExecution {
         columns: &ColumnSelection,
         buffers: &mut ReadBuffers,
     ) -> VortexResult<Inputs> {
-        let mut collector = Collector {
-            buffers,
-            inputs: Inputs::default(),
-        };
+        let mut inputs = Inputs::default();
+        let mut collector = InputReads::new(buffers, &mut inputs.requests);
+        collector.async_leaves = Some(&mut inputs.async_leaves);
+        collector.candidates = Some(&mut inputs.candidates);
         let plan = &self.morsel.plan;
         let mut collect = |rows: &RowSet, columns: &ColumnSelection| {
             self.decode_cache.collect_inputs(
@@ -125,10 +100,11 @@ impl MorselExecution {
         } else {
             collect(&self.morsel.live_rows, columns)?;
         }
-        let mut inputs = collector.inputs;
+        inputs.revisit = collector.revisit;
+        inputs.lists = collector.lists;
         inputs
             .requests
-            .retain(|req| req.intent.delivers_completion() && !buffers.ensure_subrange_entry(req));
+            .retain(|req| !buffers.ensure_subrange_entry(req));
         Ok(inputs)
     }
 
@@ -143,14 +119,10 @@ impl MorselExecution {
         let program = &snapshot.bindings.program;
         let columns = input.columns();
         loop {
-            let before = buffers.len();
-            let inputs = self.projection_inputs(snapshot, columns, &mut buffers)?;
+            let mut inputs = self.projection_inputs(snapshot, columns, &mut buffers)?;
             if inputs.revisit && inputs.requests.is_empty() {
-                // An enclosing resident read may have supplied a new exact slice.
-                if buffers.len() > before {
-                    continue;
-                }
-                vortex_bail!("Projection leaf requested a revisit without missing inputs");
+                // All missing inputs became exact slices of enclosing reads.
+                continue;
             }
             let resident = inputs.requests.is_empty() && inputs.async_leaves.is_empty();
             // A sibling's missing bytes do not block a resident mapping.
@@ -186,26 +158,21 @@ impl MorselExecution {
                 return self.decode_output(snapshot, &buffers, ctx);
             }
 
-            let mut candidates = Vec::new();
-            if speculate_lists
-                && inputs.lists
-                && !inputs.requests.is_empty()
-                && self
-                    .collect_speculative_list_candidates(
+            if speculate_lists && inputs.lists && !inputs.requests.is_empty() {
+                ReadDependencies::collect_optional(&mut inputs.candidates, |out| {
+                    self.collect_speculative_list_candidates(
                         program,
                         &self.morsel.plan,
                         &self.morsel.live_rows,
                         columns,
-                        &mut candidates,
+                        out,
                     )
-                    .is_err()
-            {
-                candidates.clear();
+                });
             }
             return Ok(ComputeOutcome::ProjectPending {
                 execution: self,
                 buffers,
-                dependencies: inputs.finish(input, candidates),
+                dependencies: inputs.finish(input),
             });
         }
     }

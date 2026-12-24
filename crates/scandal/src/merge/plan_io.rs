@@ -15,11 +15,11 @@ use vortex_buffer::BitBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
+use crate::plan::ordered::OrderedWindow;
 use crate::plan::{
-    ColumnSelection, FieldOrdinal, IoRequest, LeafNode, Plan, PreloadedDeletes, ReadBuffers,
-    ReadDiscovery, RowSet,
+    ColumnSelection, FieldOrdinal, IoRequest, Plan, PreloadedDeletes, ReadBuffers, RowSet,
 };
-use crate::scan::compute::{DecodeCache, DecodeInputCollector, PlanPath};
+use crate::scan::compute::{DecodeCache, InputReads, PlanPath};
 
 /// `Plan` inspection, `IoRequest` collection, and column decoding for `Merge`.
 pub(crate) struct MergePlanIo;
@@ -41,9 +41,62 @@ impl MergeListCache {
         self.unresolved || self.revisit
     }
 
-    #[inline]
-    pub(super) const fn has_unresolved_lists(&self) -> bool {
-        self.unresolved
+    pub(super) fn collect<'a>(
+        &mut self,
+        sources: impl Iterator<Item = (usize, &'a Plan, &'a RowSet)>,
+        columns: &ColumnSelection,
+        include_validity: bool,
+        buffers: &ReadBuffers,
+    ) -> VortexResult<Vec<IoRequest>> {
+        let mut requests = Vec::new();
+        if include_validity || !columns.is_empty() {
+            for (source, plan, rows) in sources {
+                MergePlanIo::collect_plan_reads_with_lists(
+                    plan,
+                    rows,
+                    columns,
+                    include_validity && plan.dtype().is_nullable(),
+                    source,
+                    self,
+                    buffers,
+                    &mut requests,
+                )?;
+            }
+        }
+        Ok(requests)
+    }
+
+    /// Keys and winning payloads obey the same dependency ordering. Resolve
+    /// resident list mappings, then let their children discover the next wave.
+    pub(super) fn advance<'a>(
+        &mut self,
+        sources: impl Iterator<Item = (usize, &'a Plan, &'a RowSet)> + Clone,
+        columns: &ColumnSelection,
+        include_validity: bool,
+        buffers: &mut ReadBuffers,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Vec<IoRequest>>> {
+        while self.has_unresolved() {
+            let before = buffers.len();
+            let mut resolved = false;
+            if self.unresolved {
+                for (source, plan, rows) in sources.clone() {
+                    resolved |= MergePlanIo::resolve_plan_lists(
+                        plan, rows, columns, source, self, buffers, ctx,
+                    )?;
+                }
+            }
+            self.clear_unresolved();
+            let requests = self.collect(sources.clone(), columns, include_validity, buffers)?;
+            let missing = buffers.prepare_reads_in_place(requests).into_required();
+            if !missing.is_empty() {
+                return Ok(Some(missing));
+            }
+            if !resolved && buffers.len() == before && self.unresolved && !self.revisit {
+                vortex_bail!("merge list resolution made no progress");
+            }
+        }
+        Ok(None)
     }
 
     #[inline]
@@ -58,33 +111,6 @@ impl MergeListCache {
                 .resize_with(source_idx + 1, DecodeCache::default);
         }
         &mut self.caches[source_idx]
-    }
-}
-
-struct MergeReadCollector<'a> {
-    buffers: &'a ReadBuffers,
-    out: &'a mut Vec<IoRequest>,
-    unresolved: &'a mut bool,
-    revisit: &'a mut bool,
-    include_struct_validity: bool,
-}
-
-impl DecodeInputCollector for MergeReadCollector<'_> {
-    fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, _: &PlanPath) -> VortexResult<()> {
-        if leaf.collect_fetches_with_buffers(rows, self.buffers, self.out)?
-            == ReadDiscovery::Revisit
-        {
-            *self.revisit = true;
-        }
-        Ok(())
-    }
-
-    fn unresolved_list(&mut self) {
-        *self.unresolved = true;
-    }
-
-    fn include_root_validity(&self) -> bool {
-        self.include_struct_validity
     }
 }
 
@@ -118,6 +144,14 @@ fn visit_struct_chunks(
 }
 
 impl MergePlanIo {
+    pub(super) fn key_sources(
+        windows: &[Option<OrderedWindow>],
+    ) -> impl Iterator<Item = (usize, &Plan, &RowSet)> + Clone {
+        windows.iter().enumerate().filter_map(|(index, window)| {
+            window.as_ref().map(|w| (index, w.plan.as_ref(), &w.rows))
+        })
+    }
+
     fn physical_count(plan: &Plan) -> VortexResult<u64> {
         plan.row_domain()
             .exact_rows()
@@ -209,15 +243,8 @@ impl MergePlanIo {
             return Ok(());
         }
         let masks = cols.to_field_masks(plan.dtype());
-        let mut unresolved = lists.unresolved;
-        let mut revisit = lists.revisit;
-        let mut collector = MergeReadCollector {
-            buffers,
-            out,
-            unresolved: &mut unresolved,
-            revisit: &mut revisit,
-            include_struct_validity,
-        };
+        let mut collector = InputReads::new(buffers, out);
+        collector.include_root_validity = include_struct_validity;
         lists.cache_mut(source_idx).collect_inputs(
             None,
             plan,
@@ -227,8 +254,8 @@ impl MergePlanIo {
             None,
             &mut collector,
         )?;
-        lists.unresolved = unresolved;
-        lists.revisit = revisit;
+        lists.unresolved |= collector.lists;
+        lists.revisit |= collector.revisit;
         Ok(())
     }
 

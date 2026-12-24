@@ -8,8 +8,8 @@ use crate::plan::{
     RowSet,
 };
 use crate::scan::compute::{
-    CachedDictFilter, ComputeSnapshot, DecodeInputCollector, DictValuesKey, MorselExecution,
-    PlanPath, ReadGoal, ScanReads, peel_dict_plan, should_use_full_span,
+    CachedDictFilter, ComputeSnapshot, DecodeInputCollector, DictValuesKey, InputReads,
+    MorselExecution, PlanPath, ReadCandidate, ReadGoal, peel_dict_plan, should_use_full_span,
 };
 use crate::scan::planner::fields::FieldDemand;
 use std::sync::Arc;
@@ -62,6 +62,7 @@ pub(in crate::scan) struct BoundFilterInputs {
     pub(in crate::scan) root: FilterRoot,
     pub(in crate::scan) fields: Vec<BoundFilterField>,
     pub(in crate::scan) filter_req_bytes: u64,
+    pub(in crate::scan) candidates: Vec<ReadCandidate>,
     pub(in crate::scan) lists: bool,
     pub(in crate::scan) revisit: bool,
 }
@@ -179,7 +180,7 @@ impl ExactFilterPlan {
             }
             let mut requests = Vec::new();
             let rows = dict.values_plan.dictionary_value_rows()?;
-            let mut scan_reads = ScanReads::new(buffers, &mut requests);
+            let mut scan_reads = InputReads::new(buffers, &mut requests);
             execution.collect_reads(program, &dict.values_plan, &rows, &mut scan_reads)?;
             let revisit = scan_reads.revisit;
             return Ok(Self::Dictionary(
@@ -207,7 +208,9 @@ impl ExactFilterPlan {
         let full_rows = use_full_span.then(|| RowSet::from_range(0..morsel_rows));
         let mut fields = Vec::with_capacity(filter_fields.len());
         let mut reads = Vec::new();
-        let mut reqs = ScanReads::new(buffers, &mut reads);
+        let mut candidates = Vec::new();
+        let mut reqs = InputReads::new(buffers, &mut reads);
+        reqs.candidates = Some(&mut candidates);
         for (id, plan, masks) in filter_fields {
             let payload = masks.iter().any(FieldMask::matches_all)
                 && decode_cols.contains_field(id, execution.morsel.plan.dtype());
@@ -309,6 +312,7 @@ impl ExactFilterPlan {
                 },
                 fields,
                 filter_req_bytes,
+                candidates,
                 lists,
                 revisit,
             },
