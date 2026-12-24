@@ -21,6 +21,7 @@ use vortex_error::{VortexResult, vortex_err};
 
 use super::ParquetPlanBuilder;
 use crate::chunk::{ParquetRowGroupFieldSource, ParquetRowGroupShared, SharedRowGroupDictCache};
+use crate::format::ParquetRequestExt;
 use crate::pages::PageRangePlanner;
 use crate::{
     ParquetBloomStore, ParquetRangeSlicer, ParquetSchemaMap, ParquetStatsExtractor,

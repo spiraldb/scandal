@@ -20,7 +20,7 @@ use parquet::arrow::ArrowWriter;
 use scandal::format::FileFormat;
 use scandal::io::ObjectSpec;
 use scandal::plan::{ConstantLeaf, Plan};
-use scandal::plan::{IoContext, LazyNode};
+use scandal::plan::IoContext;
 use scandal_duckdb::{ConnectionRef, Database, ExtractedValue};
 use scandal_duckdb_adapter::PlanBinding;
 use tempfile::tempdir;
@@ -114,7 +114,7 @@ impl FileFormat for ReplaceAfterBindRead {
         &'a self,
         object: &'a ObjectSpec,
         io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
+    ) -> BoxFuture<'a, VortexResult<scandal::format::OpenedFile>> {
         let open = self.reader.open(object, io);
         Box::pin(async move {
             let metadata = open.await?;
@@ -1887,7 +1887,7 @@ impl FileFormat for CountingFormat {
         &'a self,
         spec: &'a ObjectSpec,
         cx: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
+    ) -> BoxFuture<'a, VortexResult<scandal::format::OpenedFile>> {
         self.opens.fetch_add(1, Ordering::Relaxed);
         self.inner.open(spec, cx)
     }

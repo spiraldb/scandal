@@ -1,6 +1,6 @@
 //! Observe conservation through public host steps, output and wakeups.
 use super::*;
-use crate::plan::ProjectionReads;
+use crate::plan::ReadDiscovery;
 use crate::scan::{ComputeWork, ScanBuilder, ScanWorker};
 
 const ORDERS: [ScanOrder; 2] = [ScanOrder::Unordered, ScanOrder::RowOrdered];
@@ -182,7 +182,14 @@ impl LeafNode for RejectDecode {
     fn dtype(&self) -> &DType {
         &self.0
     }
-    fn reads(&self, _: &RowSet, _: &mut Vec<IoRequest>) {}
+    fn reads(
+        &self,
+        _: &RowSet,
+        _: &crate::plan::ReadBuffers,
+        _: &mut Vec<IoRequest>,
+    ) -> VortexResult<crate::plan::ReadDiscovery> {
+        Ok(crate::plan::ReadDiscovery::Complete)
+    }
     fn decode(
         &self,
         _: &RowSet,
@@ -412,8 +419,14 @@ impl LeafNode for PlannedPage {
         &self.dtype
     }
 
-    fn reads(&self, _: &RowSet, _: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        _: &RowSet,
+        _: &crate::plan::ReadBuffers,
+        _: &mut Vec<IoRequest>,
+    ) -> VortexResult<crate::plan::ReadDiscovery> {
         self.visits.fetch_add(1, Ordering::Relaxed);
+        Ok(crate::plan::ReadDiscovery::Complete)
     }
 
     fn decode(
@@ -524,28 +537,24 @@ impl LeafNode for StagedLeaf {
         &DTYPE
     }
 
-    fn reads(&self, _: &RowSet, out: &mut Vec<IoRequest>) {
-        out.extend(
-            [self.header, self.payload]
-                .map(|target| IoRequest::new(target, IoIntent::Fetch(FetchPriority::Normal))),
-        );
-    }
-
-    fn projection_reads(
+    fn reads(
         &self,
-        rows: &RowSet,
+        _: &RowSet,
         buffers: &ReadBuffers,
         out: &mut Vec<IoRequest>,
-    ) -> ProjectionReads {
+    ) -> VortexResult<ReadDiscovery> {
         if self.stall || buffers.get(&self.header).is_none() {
             out.push(IoRequest::new(
                 self.header,
                 IoIntent::Fetch(FetchPriority::Normal),
             ));
-            return ProjectionReads::Revisit;
+            return Ok(ReadDiscovery::Revisit);
         }
-        self.reads(rows, out);
-        ProjectionReads::Complete
+        out.extend(
+            [self.header, self.payload]
+                .map(|target| IoRequest::new(target, IoIntent::Fetch(FetchPriority::Normal))),
+        );
+        Ok(ReadDiscovery::Complete)
     }
 
     fn decode(

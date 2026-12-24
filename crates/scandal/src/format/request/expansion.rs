@@ -4,37 +4,14 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
-use crate::plan::{ColumnSelection, FieldMaskExt, IoContext};
+use crate::plan::ColumnSelection;
 use vortex_array::dtype::DType;
-use vortex_error::VortexResult;
 
 use super::{ExpansionRequest, OpenPredicates};
 use crate::compile::program::ResidualConjuncts;
 use crate::format::SubtreeDemand;
 
 impl ExpansionRequest {
-    /// Resolve top-level physical descriptors after applying subtree proofs.
-    /// Ordered traversal also needs its key when the output omits it.
-    pub async fn descriptor_columns(
-        &self,
-        dtype: &DType,
-        io: &IoContext<'_>,
-    ) -> VortexResult<Arc<[usize]>> {
-        let snapshot = self.clone();
-        let dtype = dtype.clone();
-        io.compute(move |_| {
-            let demand = snapshot.demand_for(&dtype);
-            let mut fields = demand.field_masks().resolve_struct_indices(&dtype);
-            if let Some(order) = snapshot.requirements().ordered
-                && !fields.contains(&order.column.0)
-            {
-                fields.push(order.column.0);
-            }
-            Ok(fields.into())
-        })
-        .await
-    }
-
     /// Capture the current generation once, before deriving any subtree demand.
     pub(crate) fn snapshot_predicates(&mut self) {
         self.open = OpenPredicates::snapshot(&self.request.program, self.session());

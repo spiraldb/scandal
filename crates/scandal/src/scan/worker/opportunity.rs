@@ -89,13 +89,15 @@ impl InputPreview {
         match data {
             Plan::Leaf(leaf) => {
                 let masks = masks_for_plan(data, columns);
-                MorselExecution::collect_leaf_reads_masked(
+                if MorselExecution::collect_leaf_reads_masked(
                     leaf.as_ref(),
                     live,
                     &masks,
                     &mut requests,
-                );
-                if requests.is_empty() {
+                )
+                .is_err()
+                    || requests.is_empty()
+                {
                     return Self::default();
                 }
             }
@@ -118,8 +120,9 @@ impl InputPreview {
                                 live,
                                 &[FieldMask::All],
                                 &mut reads,
-                            );
-                            Some(ReadPreview::Exact(reads))
+                            )
+                            .ok()
+                            .map(|()| ReadPreview::Exact(reads))
                         } else {
                             fields.preview_reads(field, *row_count, live)
                         }
@@ -150,22 +153,24 @@ impl InputPreview {
                 let masks = masks_for_plan(data, columns);
                 // Price a resident dictionary pair, but leave ordering to the
                 // dictionary path. An entirely cached pair saves no I/O.
-                if let (Plan::Leaf(codes), Plan::Leaf(values)) = (codes.as_ref(), values.as_ref()) {
-                    MorselExecution::collect_leaf_reads_masked(
+                if let (Plan::Leaf(codes), Plan::Leaf(values)) = (codes.as_ref(), values.as_ref())
+                    && (MorselExecution::collect_leaf_reads_masked(
                         codes.as_ref(),
                         live,
                         &masks,
                         &mut requests,
-                    );
-                    MorselExecution::collect_leaf_reads_masked(
-                        values.as_ref(),
-                        &RowSet::from_range(0..values.row_count()),
-                        &masks,
-                        &mut requests,
-                    );
-                    if requests.is_empty() {
-                        return Self::default();
-                    }
+                    )
+                    .is_err()
+                        || MorselExecution::collect_leaf_reads_masked(
+                            values.as_ref(),
+                            &RowSet::from_range(0..values.row_count()),
+                            &masks,
+                            &mut requests,
+                        )
+                        .is_err()
+                        || requests.is_empty())
+                {
+                    return Self::default();
                 }
             }
             _ => {}

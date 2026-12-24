@@ -147,10 +147,16 @@ impl LeafNode for TrackingLeaf {
         self.arr.dtype()
     }
 
-    fn reads(&self, rows: &RowSet, _out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        rows: &RowSet,
+        _: &crate::plan::ReadBuffers,
+        _out: &mut Vec<IoRequest>,
+    ) -> VortexResult<crate::plan::ReadDiscovery> {
         if !rows.is_empty() {
             self.reads.fetch_add(1, Ordering::Relaxed);
         }
+        Ok(crate::plan::ReadDiscovery::Complete)
     }
 
     fn decode(
@@ -296,7 +302,14 @@ impl LeafNode for RawArrayLeaf {
         self.arr.dtype()
     }
 
-    fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
+    fn reads(
+        &self,
+        _rows: &RowSet,
+        _: &crate::plan::ReadBuffers,
+        _out: &mut Vec<IoRequest>,
+    ) -> VortexResult<crate::plan::ReadDiscovery> {
+        Ok(crate::plan::ReadDiscovery::Complete)
+    }
 
     fn decode(
         &self,

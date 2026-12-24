@@ -1185,7 +1185,11 @@ fn narrow_int_bool_flba_i64_decimal_and_dict_codes_disjoint_range() -> VortexRes
                     false,
                 );
                 let mut reqs = Vec::new();
-                leaf.reads(&RowSet::from_range(0..n as u64), &mut reqs);
+                leaf.reads(
+                    &RowSet::from_range(0..n as u64),
+                    &scandal::plan::ReadBuffers::empty(),
+                    &mut reqs,
+                )?;
                 assert_eq!(reqs.len(), 1);
                 let r = reqs[0]
                     .target

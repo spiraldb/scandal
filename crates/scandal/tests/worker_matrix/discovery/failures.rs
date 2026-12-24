@@ -5,10 +5,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use futures::future::BoxFuture;
 use scandal::format::SubtreeDemand;
-use scandal::format::{Directory, FileFormat};
+use scandal::format::{Directory, FileFormat, OpenedFile};
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, PhysicalReadResult, ReadTarget};
 use scandal::operator::scan::ScanWorkerProgress;
-use scandal::plan::{IoContext, LazyNode, PartitionSource, Plan};
+use scandal::plan::{IoContext, PartitionSource, Plan};
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
@@ -37,7 +37,7 @@ impl FileFormat for BrokenFooter {
         &'a self,
         _: &'a ObjectSpec,
         _: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
+    ) -> BoxFuture<'a, VortexResult<OpenedFile>> {
         Box::pin(async move {
             self.0.fetch_add(1, Ordering::Relaxed);
             Err(vortex_err!("unreadable footer"))

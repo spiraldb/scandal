@@ -6,7 +6,7 @@ use futures::future::BoxFuture;
 use roaring::RoaringTreemap;
 use scandal::compile::EvidenceEvaluator;
 use scandal::compile::ZoneStats;
-use scandal::format::FileFormat;
+use scandal::format::{FileFormat, OpenedFile};
 use scandal::io::{IoLimits, IoScheduler, ObjectSpec, PhysicalReadResult};
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::{
@@ -39,7 +39,7 @@ impl FileFormat for UnopenedFormat {
         &'a self,
         _object: &'a ObjectSpec,
         _io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
+    ) -> BoxFuture<'a, VortexResult<OpenedFile>> {
         Box::pin(async { vortex_bail!("data file must not be opened for manifest aggregates") })
     }
 }
@@ -233,7 +233,7 @@ impl FileFormat for CountingFormat {
         &'a self,
         _object: &'a ObjectSpec,
         _io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
+    ) -> BoxFuture<'a, VortexResult<OpenedFile>> {
         self.opens.fetch_add(1, Ordering::Relaxed);
         let Some(col_dt) = self
             .dtype
@@ -249,7 +249,7 @@ impl FileFormat for CountingFormat {
         .into_plan();
         let dtype = self.dtype.clone();
         let rows = self.rows;
-        Box::pin(async move { Ok(Arc::new(StaticNode { plan, dtype, rows }) as Arc<dyn LazyNode>) })
+        Box::pin(async move { OpenedFile::scoped(Arc::new(StaticNode { plan, dtype, rows })) })
     }
 }
 

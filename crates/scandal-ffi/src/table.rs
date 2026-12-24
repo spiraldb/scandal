@@ -129,7 +129,8 @@ fn open_impl(rt: &ScandalRuntime, path: &str, format: &dyn FileFormat) -> FfiRes
             scheduler,
             io_driver.as_ref(),
             format.open(&spec, &mut node_io),
-        )?;
+        )?
+        .into_node();
         Arc::new(Plan::Lazy(node))
     };
 

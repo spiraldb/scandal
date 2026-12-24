@@ -39,7 +39,7 @@ mod unnest_offsets;
 mod unnest_project;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::fmt;
 use std::ops::Range;

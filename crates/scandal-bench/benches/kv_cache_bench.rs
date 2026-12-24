@@ -210,7 +210,7 @@ fn open_file_plan(
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     let node = loop {
         match fut.as_mut().poll(&mut cx) {
-            std::task::Poll::Ready(res) => break res?,
+            std::task::Poll::Ready(res) => break res?.into_node(),
             std::task::Poll::Pending => {
                 driver.drive_sync(&sched, 64)?;
             }

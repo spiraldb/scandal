@@ -36,12 +36,20 @@ impl LeafNode for CountedPage {
         &ID
     }
 
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        rows: &RowSet,
+        _: &scandal::plan::ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<scandal::plan::ReadDiscovery> {
         let start = out.len();
-        self.0.reads(rows, out);
+        self.0
+            .reads(rows, &scandal::plan::ReadBuffers::empty(), out)
+            .expect("leaf reads");
         for req in &mut out[start..] {
             *req = req.with_scope_retain(self.2);
         }
+        Ok(scandal::plan::ReadDiscovery::Complete)
     }
 
     fn decode(

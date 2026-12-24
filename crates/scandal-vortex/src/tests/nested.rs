@@ -957,7 +957,13 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
             );
         };
         let mut partial_reqs = Vec::new();
-        elem_leaf.reads(&RowSet::from_range(0..2_048), &mut partial_reqs);
+        elem_leaf
+            .reads(
+                &RowSet::from_range(0..2_048),
+                &scandal::plan::ReadBuffers::empty(),
+                &mut partial_reqs,
+            )
+            .expect("leaf reads");
         assert_eq!(partial_reqs.len(), 1);
         assert!(
             partial_reqs[0].scope_retain(),
@@ -965,7 +971,13 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
         );
 
         let mut full_reqs = Vec::new();
-        elem_leaf.reads(&RowSet::from_range(0..8_192), &mut full_reqs);
+        elem_leaf
+            .reads(
+                &RowSet::from_range(0..8_192),
+                &scandal::plan::ReadBuffers::empty(),
+                &mut full_reqs,
+            )
+            .expect("leaf reads");
         assert_eq!(full_reqs.len(), 1);
         assert!(
             !full_reqs[0].scope_retain(),
@@ -1049,7 +1061,8 @@ fn collect_plan_targets(
     match plan {
         Plan::Leaf(leaf) => {
             let all = RowSet::from_range(0..leaf.row_count());
-            leaf.reads(&all, reqs);
+            leaf.reads(&all, &scandal::plan::ReadBuffers::empty(), reqs)
+                .expect("leaf reads");
         }
         Plan::Struct { fields, .. } => {
             let sf_opt = fields.dtype().as_struct_fields_opt();

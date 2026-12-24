@@ -173,7 +173,7 @@ impl IcebergDataFile {
         if let Some(inner) = self.inner.get() {
             return Ok(Arc::clone(inner));
         }
-        let opened = self.format.open(&self.object, io).await?;
+        let opened = self.format.open(&self.object, io).await?.into_node();
         if let Some(rows) = opened.row_domain().exact_rows()
             && rows != self.bounds.row_count
         {

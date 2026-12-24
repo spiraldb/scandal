@@ -1,20 +1,18 @@
-//! Lazy table & per-RowGroup `Plan::Lazy` nodes (`DuckDbOpenOptions`, `DuckDbLazyRowGroup`, `DuckDbLazyTable`).
+//! Lazy per-RowGroup `Plan::Lazy` node (`DuckDbOpenOptions`, `DuckDbLazyRowGroup`).
 
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use scandal::format::ExpansionRequest;
 use vortex_array::dtype::DType;
-use vortex_array::scalar::Scalar;
-use vortex_error::{VortexResult, vortex_ensure};
+use vortex_error::VortexResult;
 
 use scandal::io::ObjectId;
 use scandal::plan::{ExpansionScope, IoContext, LazyNode, Plan};
 
 use crate::catalog::DuckDbTableMeta;
 use crate::deser::MetadataBlockStore;
-use crate::plan::build_row_group_fields;
-use crate::plan::{DuckDbDatabase, DuckDbPlanBuilder};
+use crate::plan::{build_row_group_fields, descriptor_columns};
 
 /// Options controlling how [`crate::plan::DuckDbDatabase::open_with_options`] and [`crate::plan::DuckDbPlanBuilder`]
 /// fetch metadata blocks and lower `RowGroup`s on NVMe vs high-TTFB cloud object storage (`S3` / `GCS`).
@@ -167,9 +165,7 @@ impl LazyNode for DuckDbLazyRowGroup {
             });
         }
         Box::pin(async move {
-            let columns = request
-                .descriptor_columns(&self.table.struct_dtype, io)
-                .await?;
+            let columns = descriptor_columns(request, &self.table.struct_dtype, io).await?;
             self.table
                 .resolve_columns(
                     &self.meta_store,
@@ -186,129 +182,6 @@ impl LazyNode for DuckDbLazyRowGroup {
                 &self.meta_store,
                 self.row_group_idx,
             ))
-        })
-    }
-}
-
-/// Unopened sans-IO `LazyNode` for an entire `.duckdb` table (`0` S3 GETs at plan construction time;
-/// opens metadata lazily via `IoScheduler` on first `Scan` expansion).
-pub struct DuckDbLazyTable {
-    object_id: ObjectId,
-    table_name: String,
-    dtype: DType,
-    row_count: u64,
-    has_no_deletes: bool,
-    options: DuckDbOpenOptions,
-}
-
-impl std::fmt::Debug for DuckDbLazyTable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DuckDbLazyTable")
-            .field("object_id", &self.object_id)
-            .field("table_name", &self.table_name)
-            .field("row_count", &self.row_count)
-            .field("options", &self.options)
-            .finish_non_exhaustive()
-    }
-}
-
-impl DuckDbLazyTable {
-    /// Creates an unopened `DuckDbLazyTable` for `table_name` with known logical `dtype` and `row_count`.
-    #[must_use]
-    pub fn new(
-        object_id: ObjectId,
-        table_name: impl Into<String>,
-        dtype: DType,
-        row_count: u64,
-        options: DuckDbOpenOptions,
-    ) -> Self {
-        Self {
-            object_id,
-            table_name: table_name.into(),
-            dtype,
-            row_count,
-            has_no_deletes: false,
-            options,
-        }
-    }
-
-    /// Marks this table as provably free of `DELETE` vectors so unfiltered `COUNT(*)` summarizes in `0` S3 GETs.
-    #[must_use]
-    pub const fn with_guaranteed_no_deletes(mut self, no_deletes: bool) -> Self {
-        self.has_no_deletes = no_deletes;
-        self
-    }
-
-    /// Wraps this node directly into `Arc<Plan>` (`Plan::Lazy`).
-    #[must_use]
-    pub fn into_plan(self) -> Arc<Plan> {
-        Arc::new(Plan::Lazy(Arc::new(self)))
-    }
-}
-
-impl LazyNode for DuckDbLazyTable {
-    fn row_domain(&self) -> scandal::RowDomain {
-        scandal::RowDomain::Exact(self.row_count)
-    }
-
-    fn dtype(&self) -> &DType {
-        &self.dtype
-    }
-
-    fn metadata_query(
-        &self,
-        req: &scandal::plan::MetadataRequest,
-        max_summaries: Option<usize>,
-    ) -> Option<Scalar> {
-        if max_summaries == Some(0) {
-            return None;
-        }
-        let scandal::plan::MetadataRequest::Exact(agg) = req else {
-            return None;
-        };
-        if self.has_no_deletes && agg.is_row_count() {
-            return agg.try_satisfy_from_zone_stats(None, self.row_count, None);
-        }
-        None
-    }
-
-    fn expand<'a>(
-        &'a self,
-        request: &'a ExpansionRequest,
-        io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        if request.deletes().is_some() {
-            return Box::pin(async {
-                vortex_error::vortex_bail!(
-                    "DuckDB lazy plans cannot apply an external file delete mask"
-                )
-            });
-        }
-        Box::pin(async move {
-            let db = DuckDbDatabase::open_catalog(
-                self.object_id,
-                self.options,
-                Some(self.table_name.clone()),
-                io,
-            )
-            .await?;
-            let object = self.object_id;
-            let lazy = self.options.lazy_row_groups;
-            let dtype = self.dtype.clone();
-            let builder = io
-                .compute(move |_| {
-                    let (table, store) = db.into_table()?;
-                    vortex_ensure!(
-                        table.struct_dtype == dtype,
-                        "DuckDbLazyTable dtype mismatch for {:?}: expected {}, found {}",
-                        table.table_name,
-                        dtype,
-                        table.struct_dtype
-                    );
-                    Ok(DuckDbPlanBuilder::new(object, table, store).with_lazy_row_groups(lazy))
-                })
-                .await?;
-            builder.expand(request, io).await
         })
     }
 }

@@ -88,7 +88,12 @@ mod tests {
             &self.dtype
         }
 
-        fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+        fn reads(
+            &self,
+            rows: &RowSet,
+            _: &crate::plan::ReadBuffers,
+            out: &mut Vec<IoRequest>,
+        ) -> VortexResult<crate::plan::ReadDiscovery> {
             if !rows.is_empty()
                 && let Some(target) = self.target
             {
@@ -97,6 +102,7 @@ mod tests {
                     IoIntent::Fetch(FetchPriority::Normal),
                 ));
             }
+            Ok(crate::plan::ReadDiscovery::Complete)
         }
 
         fn decode(

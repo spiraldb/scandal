@@ -93,7 +93,9 @@ impl ReadyCompute {
                     eval_rows,
                 )?;
                 match exact {
-                    ExactFilterPlan::Fields(binding, requests) if can_chain && !binding.lists => {
+                    ExactFilterPlan::Fields(binding, requests)
+                        if can_chain && !binding.lists && !binding.revisit =>
+                    {
                         let missing = turn.buffers.prepare_reads_in_place(requests);
                         if missing.is_empty() {
                             turn.filter_step(cursor, binding, None, exec_ctx)?
@@ -121,13 +123,15 @@ impl ReadyCompute {
                 scope,
             } => {
                 let mut reads = Vec::new();
+                let mut scan_reads = super::ScanReads::new(&turn.buffers, &mut reads);
                 turn.execution.collect_dictionary_codes(
                     &turn.snapshot.bindings.program,
                     &dictionary.codes_plan,
                     &dictionary.ancestor_validities,
                     &scope,
-                    &mut reads,
+                    &mut scan_reads,
                 )?;
+                let revisit = scan_reads.revisit;
                 ComputeOutcome::BoundFilter {
                     execution: turn.execution,
                     cursor,
@@ -137,6 +141,7 @@ impl ReadyCompute {
                         cached,
                         scope,
                         reads,
+                        revisit,
                     }),
                 }
             }

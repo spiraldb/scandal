@@ -17,7 +17,7 @@ use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::serialized_reader::SerializedPageReader;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
-use scandal::cache::BoundaryPageCache;
+use super::BoundaryPageCache;
 use scandal::plan::RowSet;
 
 use super::buffer_pool::PageBufferPool;

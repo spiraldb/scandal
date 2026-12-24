@@ -242,15 +242,21 @@ pub(super) fn resolve_lists(
     }
 }
 
-#[derive(Default)]
-struct MetadataInputs {
+struct MetadataInputs<'a> {
+    buffers: &'a ReadBuffers,
     requests: Vec<IoRequest>,
     pending: bool,
+    revisit: bool,
 }
 
-impl DecodeInputCollector for MetadataInputs {
-    fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, _: &PlanPath) {
-        leaf.collect_fetches(rows, &mut self.requests);
+impl DecodeInputCollector for MetadataInputs<'_> {
+    fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, _: &PlanPath) -> VortexResult<()> {
+        if leaf.collect_fetches_with_buffers(rows, self.buffers, &mut self.requests)?
+            == crate::plan::ReadDiscovery::Revisit
+        {
+            self.revisit = true;
+        }
+        Ok(())
     }
     fn async_leaf(&mut self, _: impl FnOnce() -> super::PendingAsyncLeaf) {
         self.pending = true;
@@ -321,9 +327,15 @@ impl<'a> ListMetadata<'a> {
         if self.indices.offsets().2.is_empty() {
             return Ok(false);
         }
-        let mut inputs = MetadataInputs::default();
+        let mut inputs = MetadataInputs {
+            buffers,
+            requests: Vec::new(),
+            pending: false,
+            revisit: false,
+        };
         self.collect(decode_cache, program, path, &mut inputs)?;
         Ok(!inputs.pending
+            && !inputs.revisit
             && inputs
                 .requests
                 .iter()

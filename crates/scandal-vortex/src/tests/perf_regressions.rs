@@ -111,7 +111,8 @@ fn vortex_flat_leaf_has_fixed_inputs_and_skips_copy_when_unmetered_and_tight() -
         // Tightly-sized host buffer must NOT be memcpy-detached when unmetered.
         let mut reqs = Vec::new();
         let rows = RowSet::from_range(0..1024);
-        leaf.reads(&rows, &mut reqs);
+        leaf.reads(&rows, &scandal::plan::ReadBuffers::empty(), &mut reqs)
+            .expect("leaf reads");
         assert_eq!(reqs.len(), 1);
         let target = reqs[0].target;
         let seg_slice = slice_in_memory_read(&file_bytes, file_bytes.len() as u64, &target.read)
@@ -156,7 +157,13 @@ fn vortex_flat_leaf_has_fixed_inputs_and_skips_copy_when_unmetered_and_tight() -
         // the transient hit, emits 0 IoRequests, and survives subsequent cache eviction.
         let leaf2 = leaf.slice_window(0..512).expect("slice_window");
         let mut reqs2 = Vec::new();
-        leaf2.reads(&RowSet::from_range(0..512), &mut reqs2);
+        leaf2
+            .reads(
+                &RowSet::from_range(0..512),
+                &scandal::plan::ReadBuffers::empty(),
+                &mut reqs2,
+            )
+            .expect("leaf reads");
         assert!(reqs2.is_empty(), "transient cache hit should suppress I/O");
         // Charge a second segment for the full transient budget between reads and decode.
         cache.decode_segment(

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use divan::Bencher;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use scandal::format::{Directory, ExpansionRequest, FileFormat};
+use scandal::format::{Directory, ExpansionRequest, FileFormat, OpenedFile};
 use scandal::io::{IoLimits, IoScheduler, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::{IoContext, LazyNode, Plan};
@@ -68,9 +68,9 @@ impl FileFormat for StubFormat {
         &'a self,
         _object: &'a ObjectSpec,
         _io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
+    ) -> BoxFuture<'a, VortexResult<OpenedFile>> {
         let file: Arc<dyn LazyNode> = Arc::new(StubFile(self.0.clone()));
-        async move { Ok(file) }.boxed()
+        async move { OpenedFile::reusable(file) }.boxed()
     }
 }
 

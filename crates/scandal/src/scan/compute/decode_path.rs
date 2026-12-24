@@ -41,6 +41,7 @@ impl PlanPath {
             .all(|step| matches!(step, PlanStep::Root | PlanStep::Child(_)))
     }
 
+    #[cfg(feature = "probe")]
     pub(crate) fn in_list(&self) -> bool {
         self.0.iter().any(|step| {
             matches!(
@@ -53,6 +54,7 @@ impl PlanPath {
         })
     }
 
+    #[cfg(feature = "probe")]
     pub(crate) fn in_list_metadata(&self) -> bool {
         self.0.iter().any(|step| {
             matches!(
@@ -62,6 +64,7 @@ impl PlanPath {
         })
     }
 
+    #[cfg(feature = "probe")]
     pub(crate) fn in_dictionary(&self) -> bool {
         self.0.contains(&PlanStep::DictValues)
     }

@@ -10,12 +10,16 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use futures::{StreamExt as _, TryStreamExt as _, stream};
+use futures::future::BoxFuture;
+use futures::{FutureExt as _, StreamExt as _, TryStreamExt as _, stream};
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::ExpansionRequest;
-use crate::plan::{DeleteSource, IoContext, LazyNode, PartitionSequence, Plan, RowSet, RowSpan};
+use crate::plan::{
+    DeleteSource, IoContext, LazyNode, PartitionSequence, Plan, PreloadedDeletes, RowSet, RowSpan,
+    RowVisibility,
+};
 
 /// The plan of one piece of a node's rows, as [`LazyNode::expand_parts`] planned it.
 #[derive(Clone, Debug)]
@@ -82,29 +86,6 @@ impl PartitionSequence {
         (0..self.partition_count()).map(|index| self.discover_with_span(index, None))
     }
 
-    async fn open_files(
-        &self,
-        request: &ExpansionRequest,
-        io: &IoContext<'_>,
-        concurrency: usize,
-    ) -> VortexResult<Vec<Arc<Plan>>> {
-        stream::iter(self.files())
-            .map(|file| async move {
-                let (child, _) = file?;
-                let Plan::Lazy(node) = child.execution_data().as_ref() else {
-                    return Ok(child);
-                };
-                let scope = io.child_scope();
-                let mut session = scope.session();
-                let mut child_io = IoContext::new(&scope, &mut session);
-                request.expand_checked(node.as_ref(), &mut child_io).await
-            })
-            .buffered(concurrency.max(1))
-            .try_filter(|plan| futures::future::ready(!plan.is_proven_empty()))
-            .try_collect()
-            .await
-    }
-
     /// Resolve requested descriptors once in physical order. A requested
     /// address cannot silently disappear when its partition fails to open.
     pub fn locate_rows(&self, rows: &[u64]) -> VortexResult<Vec<PlanPart>> {
@@ -154,6 +135,40 @@ fn validate_addresses(parts: &[PlanPart], extent: u64, dense: bool) -> VortexRes
     Ok(())
 }
 
+/// Whether `plan` has a lazy head directly or beneath visibility/evidence wrappers.
+fn has_lazy_head(mut plan: &Plan) -> bool {
+    loop {
+        match plan {
+            Plan::Lazy(_) => return true,
+            Plan::Visibility { data, .. }
+            | Plan::Zoned { data, .. }
+            | Plan::Indexed { data, .. } => plan = data,
+            _ => return false,
+        }
+    }
+}
+
+enum ExpandedItem {
+    Placed(Vec<PlanPart>),
+    Unplaced(Arc<Plan>),
+}
+
+impl ExpandedItem {
+    fn into_placed(self) -> Vec<PlanPart> {
+        match self {
+            Self::Placed(parts) => parts,
+            Self::Unplaced(_) => unreachable!("placed expansion returned unplaced item"),
+        }
+    }
+
+    fn into_unplaced(self) -> Arc<Plan> {
+        match self {
+            Self::Unplaced(plan) => plan,
+            Self::Placed(_) => unreachable!("unplaced expansion returned placed item"),
+        }
+    }
+}
+
 impl Plan {
     /// Only a file expansion can translate request deletes to chunk ordinals.
     /// Check the original root before unwrapping or skipping empty plans.
@@ -198,23 +213,15 @@ impl Plan {
             vortex_bail!("row addresses require exact physical extent before expansion");
         }
         match self.execution_data().as_ref() {
-            Self::Lazy(node) => {
-                let parts = expand_node(node.as_ref(), extent, request, io).await?;
-                if request.requires_positions()
-                    && let Some(rows) = extent
-                {
-                    validate_addresses(&parts, rows, true)?;
-                }
-                Ok(parts)
-            }
             Self::Empty { .. } => Ok(Vec::new()),
             Self::Concat(sequence) if sequence.expand_by_ordinal() => {
-                expand_children(sequence.files(), request, io, concurrency).await
+                expand_children_placed(sequence.files(), request, io, concurrency).await
             }
-            _ => match extent {
-                Some(rows) => Ok(vec![PlanPart::whole(Arc::clone(self), rows)]),
-                None => vortex_bail!("cannot place an unresolved physical extent"),
-            },
+            _ => Ok(
+                expand_plan_node(Arc::clone(self), extent, true, request, io)
+                    .await?
+                    .into_placed(),
+            ),
         }
     }
 
@@ -261,7 +268,7 @@ impl Plan {
                 let placed = parts
                     .into_iter()
                     .map(|part| Ok((part.plan, Some(RowSpan::new(part.parent_row_range)))));
-                return expand_children(placed, request, io, concurrency).await;
+                return expand_children_placed(placed, request, io, concurrency).await;
             }
             return self
                 .expand_in_domain(Some(extent), request, io, concurrency)
@@ -285,10 +292,14 @@ impl Plan {
         }
         match self.execution_data().as_ref() {
             Self::Concat(sequence) if sequence.expand_by_ordinal() => {
-                sequence.open_files(request, io, concurrency).await
+                expand_children_unplaced(sequence.files(), request, io, concurrency).await
             }
             Self::Empty { .. } => Ok(Vec::new()),
-            _ => Ok(vec![self.expand_files(request, io, concurrency).await?]),
+            _ => Ok(vec![
+                expand_plan_node(Arc::clone(self), None, false, request, io)
+                    .await?
+                    .into_unplaced(),
+            ]),
         }
     }
 
@@ -312,20 +323,203 @@ impl Plan {
             );
         }
         match self.execution_data().as_ref() {
-            Self::Lazy(node) => request.expand_checked(node.as_ref(), io).await,
             Self::Concat(sequence) if sequence.expand_by_ordinal() => {
-                let plans = sequence.open_files(request, io, concurrency).await?;
+                let plans =
+                    expand_children_unplaced(sequence.files(), request, io, concurrency).await?;
                 PlanPart::concatenate(plans, sequence.dtype())
             }
-            _ => Ok(Arc::clone(self)),
+            _ => Ok(expand_plan_node(Arc::clone(self), None, false, request, io)
+                .await?
+                .into_unplaced()),
         }
     }
+}
+
+/// Core checked expansion for one plan item (lazy, wrapped lazy, or already-expanded).
+fn expand_plan_node<'a>(
+    plan: Arc<Plan>,
+    extent: Option<u64>,
+    placed: bool,
+    request: &'a ExpansionRequest,
+    io: &'a mut IoContext<'_>,
+) -> BoxFuture<'a, VortexResult<ExpandedItem>> {
+    async move {
+        let target = plan.execution_data();
+        match target.as_ref() {
+            Plan::Empty { .. } => Ok(if placed {
+                ExpandedItem::Placed(Vec::new())
+            } else {
+                ExpandedItem::Unplaced(plan)
+            }),
+            Plan::Lazy(node) => {
+                if placed {
+                    let parts = expand_node(node.as_ref(), extent, request, io).await?;
+                    if request.requires_positions()
+                        && let Some(rows) = extent
+                    {
+                        validate_addresses(&parts, rows, true)?;
+                    }
+                    Ok(ExpandedItem::Placed(parts))
+                } else {
+                    let expanded = request.expand_checked(node.as_ref(), io).await?;
+                    Ok(ExpandedItem::Unplaced(expanded))
+                }
+            }
+            Plan::Visibility { data, visibility } if has_lazy_head(data) => {
+                // Visibility masks address `data`'s original physical positions; disable
+                // open-time compaction beneath the wrapper and re-attach visibility after.
+                let child_req = request.for_window(data.dtype());
+                let inner_extent = extent.or_else(|| data.row_domain().exact_rows());
+                let (expanded_data, resolved_extent) = if placed {
+                    let parts =
+                        expand_plan_node(Arc::clone(data), inner_extent, true, &child_req, io)
+                            .await?
+                            .into_placed();
+                    let end = parts.last().map_or(0, |p| p.parent_row_range.end);
+                    let combined = PlanPart::into_plan(parts, data.dtype())?;
+                    (combined, inner_extent.or(Some(end)))
+                } else {
+                    let expanded =
+                        expand_plan_node(Arc::clone(data), inner_extent, false, &child_req, io)
+                            .await?
+                            .into_unplaced();
+                    let resolved = inner_extent.or_else(|| expanded.row_domain().exact_rows());
+                    (expanded, resolved)
+                };
+                let visibility = match visibility {
+                    RowVisibility::Deferred(deletes)
+                        if request.requirements().preload_deletes
+                            && matches!(deletes.preloaded(), PreloadedDeletes::Lazy) =>
+                    {
+                        if let Some(rows) = resolved_extent {
+                            RowVisibility::Deferred(deletes.preload(rows, io).await?)
+                        } else {
+                            RowVisibility::Deferred(Arc::clone(deletes))
+                        }
+                    }
+                    other => other.clone(),
+                };
+                let wrapped = Arc::new(Plan::Visibility {
+                    data: expanded_data,
+                    visibility,
+                });
+                if placed {
+                    let rows = resolved_extent
+                        .ok_or_else(|| vortex_err!("cannot place an unresolved physical extent"))?;
+                    Ok(ExpandedItem::Placed(vec![PlanPart::whole(wrapped, rows)]))
+                } else {
+                    Ok(ExpandedItem::Unplaced(wrapped))
+                }
+            }
+            Plan::Zoned { data, zones } if has_lazy_head(data) => {
+                let bound = zones.partition(data).cloned();
+                let preserve_binding = !request.allows_open_pruning() && bound.is_some();
+                let orig_rows = if preserve_binding {
+                    extent.or_else(|| data.row_domain().exact_rows())
+                } else {
+                    None
+                };
+                let result =
+                    expand_plan_node(Arc::clone(data), extent, placed, request, io).await?;
+                match result {
+                    ExpandedItem::Unplaced(expanded) => {
+                        let out = if let (Some(source), Some(rows)) = (bound, orig_rows)
+                            && expanded.row_domain().exact_rows() == Some(rows)
+                        {
+                            Arc::new(Plan::zoned(expanded, source))
+                        } else {
+                            expanded
+                        };
+                        Ok(ExpandedItem::Unplaced(out))
+                    }
+                    ExpandedItem::Placed(mut parts) => {
+                        if let (Some(source), Some(rows)) = (bound, orig_rows)
+                            && let [part] = parts.as_mut_slice()
+                            && part.parent_row_range == (0..rows)
+                            && part.plan.row_domain().exact_rows() == Some(rows)
+                        {
+                            part.plan = Arc::new(Plan::zoned(Arc::clone(&part.plan), source));
+                        }
+                        Ok(ExpandedItem::Placed(parts))
+                    }
+                }
+            }
+            Plan::Indexed { data, index } if has_lazy_head(data) => {
+                let bound = index.source(data).cloned();
+                let preserve_binding = !request.allows_open_pruning() && bound.is_some();
+                let orig_rows = if preserve_binding {
+                    extent.or_else(|| data.row_domain().exact_rows())
+                } else {
+                    None
+                };
+                let result =
+                    expand_plan_node(Arc::clone(data), extent, placed, request, io).await?;
+                match result {
+                    ExpandedItem::Unplaced(expanded) => {
+                        let out = if let (Some(source), Some(rows)) = (bound, orig_rows)
+                            && expanded.row_domain().exact_rows() == Some(rows)
+                        {
+                            Arc::new(Plan::indexed(expanded, source))
+                        } else {
+                            expanded
+                        };
+                        Ok(ExpandedItem::Unplaced(out))
+                    }
+                    ExpandedItem::Placed(mut parts) => {
+                        if let (Some(source), Some(rows)) = (bound, orig_rows)
+                            && let [part] = parts.as_mut_slice()
+                            && part.parent_row_range == (0..rows)
+                            && part.plan.row_domain().exact_rows() == Some(rows)
+                        {
+                            part.plan = Arc::new(Plan::indexed(Arc::clone(&part.plan), source));
+                        }
+                        Ok(ExpandedItem::Placed(parts))
+                    }
+                }
+            }
+            _ => {
+                if placed {
+                    let rows = extent
+                        .ok_or_else(|| vortex_err!("cannot place an unresolved physical extent"))?;
+                    Ok(ExpandedItem::Placed(vec![PlanPart::whole(plan, rows)]))
+                } else {
+                    Ok(ExpandedItem::Unplaced(plan))
+                }
+            }
+        }
+    }
+    .boxed()
+}
+
+async fn expand_children_unplaced(
+    children: impl Iterator<Item = VortexResult<(Arc<Plan>, Option<RowSpan>)>>,
+    request: &ExpansionRequest,
+    io: &IoContext<'_>,
+    concurrency: usize,
+) -> VortexResult<Vec<Arc<Plan>>> {
+    stream::iter(children)
+        .map(|file| async move {
+            let (child, _) = file?;
+            if !has_lazy_head(&child) {
+                return Ok(child);
+            }
+            let scope = io.child_scope();
+            let mut session = scope.session();
+            let mut child_io = IoContext::new(&scope, &mut session);
+            Ok(expand_plan_node(child, None, false, request, &mut child_io)
+                .await?
+                .into_unplaced())
+        })
+        .buffered(concurrency.max(1))
+        .try_filter(|plan| futures::future::ready(!plan.is_proven_empty()))
+        .try_collect()
+        .await
 }
 
 /// Sparse locators supply absolute starts. Otherwise each child's parts must
 /// cover its entire physical domain in order, including wholly pruned pieces.
 /// Only the ordered drain can assign the next offset after a deferred open.
-async fn expand_children(
+async fn expand_children_placed(
     children: impl Iterator<Item = VortexResult<(Arc<Plan>, Option<RowSpan>)>>,
     request: &ExpansionRequest,
     io: &IoContext<'_>,
@@ -338,22 +532,21 @@ async fn expand_children(
             let extent = span
                 .map(RowSpan::row_count)
                 .or_else(|| plan.row_domain().exact_rows());
-            let parts = match plan.execution_data().as_ref() {
-                Plan::Lazy(node) => {
-                    let scope = io.child_scope();
-                    let mut session = scope.session();
-                    expand_node(
-                        node.as_ref(),
-                        extent,
-                        request,
-                        &mut IoContext::new(&scope, &mut session),
-                    )
-                    .await?
-                }
-                _ => {
-                    let rows = extent.ok_or_else(|| vortex_err!("unknown physical extent"))?;
-                    vec![PlanPart::whole(plan, rows)]
-                }
+            let parts = if has_lazy_head(&plan) {
+                let scope = io.child_scope();
+                let mut session = scope.session();
+                expand_plan_node(
+                    plan,
+                    extent,
+                    true,
+                    request,
+                    &mut IoContext::new(&scope, &mut session),
+                )
+                .await?
+                .into_placed()
+            } else {
+                let rows = extent.ok_or_else(|| vortex_err!("unknown physical extent"))?;
+                vec![PlanPart::whole(plan, rows)]
             };
             if request.requires_positions() {
                 let rows = extent.ok_or_else(|| vortex_err!("unknown physical extent"))?;

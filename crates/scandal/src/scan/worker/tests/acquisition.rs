@@ -30,13 +30,14 @@ impl LeafNode for Pages {
         self.values.dtype()
     }
 
-    // Give probes a distinct range so a scan using probe inputs is observable.
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
-        self.page_reads(rows, 1024, out);
-    }
-
-    fn scan_reads(&self, rows: &RowSet, _: &ReadBuffers, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        rows: &RowSet,
+        _: &ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<crate::plan::ReadDiscovery> {
         self.page_reads(rows, 0, out);
+        Ok(crate::plan::ReadDiscovery::Complete)
     }
 
     fn decode(

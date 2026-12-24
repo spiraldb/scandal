@@ -74,6 +74,7 @@ impl Stage {
     ) {
         let decode = selection.decode.get_or_insert_with(Box::default);
         decode.lists = deps.lists;
+        decode.revisit_paths = deps.revisit_paths;
         debug_assert_eq!(decode.pending_metadata, 0);
         for leaf in deps.async_leaves {
             let ((path, _, _), _) = &leaf;
@@ -89,7 +90,7 @@ impl Stage {
         }
         // A partitioned offset column can deliver a completion per page.
         // Rewalk this selection once per coordinate level, not once per page.
-        if decode.lists && decode.pending_metadata == 0 {
+        if (decode.lists || !decode.revisit_paths.is_empty()) && decode.pending_metadata == 0 {
             self.dirty.insert(index);
         }
     }
@@ -141,7 +142,9 @@ impl Deferred {
             if key.0.in_list_metadata() {
                 debug_assert!(decode.pending_metadata > 0);
                 decode.pending_metadata -= 1;
-                if decode.pending_metadata == 0 && decode.lists {
+                if decode.pending_metadata == 0
+                    && (decode.lists || !decode.revisit_paths.is_empty())
+                {
                     self.stage.dirty.insert(index);
                 }
             }

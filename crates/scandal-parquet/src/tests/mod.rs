@@ -57,8 +57,8 @@ use scandal::plan::{
 use crate::metadata::pq_err;
 use crate::pages::decompress::PageRangePlanner;
 use crate::{
-    ParquetBloomStore, ParquetIoPump, ParquetLazyFileNode, ParquetMetadataLoader,
-    ParquetPlanBuilder, ParquetSchemaMap, ParquetSession, ParquetStatsExtractor, ParquetZoneSource,
+    ParquetBloomStore, ParquetFile, ParquetIoPump, ParquetMetadataLoader, ParquetPlanBuilder,
+    ParquetSchemaMap, ParquetSession, ParquetStatsExtractor, ParquetZoneSource,
     is_all_dictionary_encoded,
 };
 use scandal::operator::scan::ScanRequest;
@@ -701,7 +701,11 @@ fn check_r18_scan(file_bytes: &Bytes, indexed: bool, random_access: bool) -> Vor
     };
     assert_eq!(codes_leaf.seekable_granularity(), granularity);
     let mut dict_reqs = Vec::new();
-    val_leaf.reads(&RowSet::from_range(0..1), &mut dict_reqs);
+    val_leaf.reads(
+        &RowSet::from_range(0..1),
+        &scandal::plan::ReadBuffers::empty(),
+        &mut dict_reqs,
+    )?;
     assert_eq!(dict_reqs.len(), 1);
     let data_off = u64::try_from(meta.row_group(0).column(0).data_page_offset()).unwrap_or(0);
     if let ByteRead::Range {
@@ -1221,7 +1225,7 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
         vortex_bail!("Expected flat key leaf");
     };
     let mut demand = Vec::new();
-    leaf.reads(&rows, &mut demand);
+    leaf.reads(&rows, &scandal::plan::ReadBuffers::empty(), &mut demand)?;
     assert_eq!(reads, demand);
     assert_eq!(reads.len(), 1);
     assert_eq!(reads[0].target.object, reg_id);
@@ -1425,23 +1429,33 @@ fn parquet_cache_identity_distinct_across_row_groups_windows_and_versions() -> V
         );
     }
 
-    // 3. `ParquetLazyFileNode::cache_identity()` returns `None` without identity and `Some` with identity.
-    let loader = ParquetMetadataLoader::new(scandal::io::ObjectId(1), file_len);
-    let root_dt = plan_v1_a.dtype().clone();
-    let lazy_unident =
-        ParquetLazyFileNode::new(loader.clone(), 200, root_dt.clone(), ParquetSession::new());
-    assert!(scandal::plan::LazyNode::cache_identity(&lazy_unident).is_none());
+    // 3. `ParquetFile::cache_identity()` returns `None` without a pinned revision and `Some` with one.
+    let unpinned_spec = ObjectSpec::nvme("s3://bucket/part-0.parquet", Some(file_len));
+    let file_unpinned = ParquetFile::from_metadata(
+        unpinned_spec,
+        Arc::clone(&meta),
+        file_len,
+        ParquetSession::new(),
+    )?;
+    assert!(scandal::plan::LazyNode::cache_identity(&file_unpinned).is_none());
 
-    let lazy_v1 =
-        ParquetLazyFileNode::new(loader.clone(), 200, root_dt.clone(), ParquetSession::new())
-            .with_object_identity(id_v1);
-    let lazy_v2 = ParquetLazyFileNode::new(loader, 200, root_dt, ParquetSession::new())
-        .with_object_identity(id_v2);
-    let lazy_fp1 = scandal::plan::LazyNode::cache_identity(&lazy_v1)
-        .ok_or_else(|| vortex_err!("expected lazy_v1 cache_identity"))?
+    let file_v1 = ParquetFile::from_metadata(
+        ObjectSpec::new(id_v1, 16, None, Some(file_len)),
+        Arc::clone(&meta),
+        file_len,
+        ParquetSession::new(),
+    )?;
+    let file_v2 = ParquetFile::from_metadata(
+        ObjectSpec::new(id_v2, 16, None, Some(file_len)),
+        meta,
+        file_len,
+        ParquetSession::new(),
+    )?;
+    let lazy_fp1 = scandal::plan::LazyNode::cache_identity(&file_v1)
+        .ok_or_else(|| vortex_err!("expected file_v1 cache_identity"))?
         .fingerprint_bytes();
-    let lazy_fp2 = scandal::plan::LazyNode::cache_identity(&lazy_v2)
-        .ok_or_else(|| vortex_err!("expected lazy_v2 cache_identity"))?
+    let lazy_fp2 = scandal::plan::LazyNode::cache_identity(&file_v2)
+        .ok_or_else(|| vortex_err!("expected file_v2 cache_identity"))?
         .fingerprint_bytes();
     assert_ne!(lazy_fp1, lazy_fp2);
 
@@ -1592,7 +1606,7 @@ fn duckdb_style_parquet_without_encoding_stats_emits_dict_array() -> VortexResul
             vortex_bail!("Expected Plan::Leaf for col {field_idx}");
         };
         let mut reqs = Vec::new();
-        leaf.reads(rows, &mut reqs);
+        leaf.reads(rows, &scandal::plan::ReadBuffers::empty(), &mut reqs)?;
         let entries = reqs
             .into_iter()
             .map(|r| {

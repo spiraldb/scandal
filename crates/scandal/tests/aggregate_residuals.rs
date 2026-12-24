@@ -64,10 +64,16 @@ impl LeafNode for Column {
         self.values.dtype()
     }
 
-    fn reads(&self, rows: &RowSet, _: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        rows: &RowSet,
+        _: &scandal::plan::ReadBuffers,
+        _: &mut Vec<IoRequest>,
+    ) -> VortexResult<scandal::plan::ReadDiscovery> {
         self.reads
             .lock()
             .extend(rows.to_runs_vec().into_iter().flatten());
+        Ok(scandal::plan::ReadDiscovery::Complete)
     }
 
     fn decode(

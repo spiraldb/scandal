@@ -201,9 +201,14 @@ mod kv_cache_e2e_suite {
             self.cache_id.clone()
         }
 
-        fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+        fn reads(
+            &self,
+            rows: &RowSet,
+            _: &scandal::plan::ReadBuffers,
+            out: &mut Vec<IoRequest>,
+        ) -> VortexResult<scandal::plan::ReadDiscovery> {
             if rows.is_empty() {
-                return;
+                return Ok(scandal::plan::ReadDiscovery::Complete);
             }
             let len =
                 u32::try_from(self.byte_range.end - self.byte_range.start).unwrap_or(u32::MAX);
@@ -214,6 +219,7 @@ mod kv_cache_e2e_suite {
                 ),
                 IoIntent::Fetch(FetchPriority::Normal),
             ));
+            Ok(scandal::plan::ReadDiscovery::Complete)
         }
 
         fn decode(

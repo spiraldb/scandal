@@ -281,7 +281,12 @@ mod runtime_suite {
             &self.dtype
         }
 
-        fn reads(&self, _rows: &RowSet, out: &mut Vec<IoRequest>) {
+        fn reads(
+            &self,
+            _rows: &RowSet,
+            _: &scandal::plan::ReadBuffers,
+            out: &mut Vec<IoRequest>,
+        ) -> VortexResult<scandal::plan::ReadDiscovery> {
             let len = u32::try_from(self.rows * 8).unwrap_or(u32::MAX);
             out.push(IoRequest::new(
                 ReadTarget::new(
@@ -290,6 +295,7 @@ mod runtime_suite {
                 ),
                 IoIntent::Fetch(FetchPriority::Normal),
             ));
+            Ok(scandal::plan::ReadDiscovery::Complete)
         }
 
         fn decode(
@@ -1143,8 +1149,16 @@ mod runtime_suite {
         fn dtype(&self) -> &DType {
             self.0.dtype()
         }
-        fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
-            self.0.reads(rows, out);
+        fn reads(
+            &self,
+            rows: &RowSet,
+            _: &scandal::plan::ReadBuffers,
+            out: &mut Vec<IoRequest>,
+        ) -> VortexResult<scandal::plan::ReadDiscovery> {
+            self.0
+                .reads(rows, &scandal::plan::ReadBuffers::empty(), out)
+                .expect("leaf reads");
+            Ok(scandal::plan::ReadDiscovery::Complete)
         }
         fn decode(
             &self,
@@ -1153,7 +1167,8 @@ mod runtime_suite {
             _: &mut DecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             let mut requests = Vec::new();
-            self.reads(rows, &mut requests);
+            self.reads(rows, &scandal::plan::ReadBuffers::empty(), &mut requests)
+                .expect("leaf reads");
             let handle = bufs.get(&requests[0].target).unwrap();
             let buf = Buffer::<i64>::from_byte_buffer(handle.as_host().clone());
             assert_eq!(rows.len(), self.row_count());
@@ -2183,7 +2198,14 @@ mod runtime_suite {
                 &self.dtype
             }
 
-            fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
+            fn reads(
+                &self,
+                _rows: &RowSet,
+                _: &scandal::plan::ReadBuffers,
+                _out: &mut Vec<IoRequest>,
+            ) -> VortexResult<scandal::plan::ReadDiscovery> {
+                Ok(scandal::plan::ReadDiscovery::Complete)
+            }
 
             fn decode(
                 &self,

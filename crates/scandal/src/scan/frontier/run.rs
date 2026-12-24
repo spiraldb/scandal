@@ -13,7 +13,7 @@ use super::run_source::{RunSource, ZoneRankingSource};
 use super::{Morsel, RowPlacement, SatisfactionBySlot, SubtreeContext, subtree};
 use crate::format::SubtreeDemand;
 use crate::kernel::Cursor;
-use crate::kernel::morsel::ChunkSplits;
+use crate::kernel::morsel::{projection_parallelism, projection_windows};
 use crate::plan::{
     LazyNode, PartitionSequence, Plan, RowSet, RowSpan, SeekGranularity, ZoneBounds,
 };
@@ -154,7 +154,7 @@ impl PartitionRun {
         workers: usize,
     ) -> VortexResult<Option<Self>> {
         let context = &morsel.subtree_context;
-        let parallelism = ChunkSplits::projection_parallelism(morsel.live_rows.len(), workers);
+        let parallelism = projection_parallelism(morsel.live_rows.len(), workers);
         if parallelism < 2 {
             return Ok(None);
         }
@@ -164,8 +164,7 @@ impl PartitionRun {
         ) else {
             return Ok(None);
         };
-        let bounds =
-            ZoneBounds::Ragged(ChunkSplits::projection_windows(rows, live, parallelism).into());
+        let bounds = ZoneBounds::Ragged(projection_windows(rows, live, parallelism).into());
         Ok(Some(Self::owner_spans(morsel, bounds)?.share_resources()))
     }
 

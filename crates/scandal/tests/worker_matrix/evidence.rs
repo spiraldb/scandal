@@ -74,11 +74,21 @@ impl LeafNode for Page {
         &ID
     }
 
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
-        self.data.reads(rows, out);
+    fn reads(
+        &self,
+        rows: &RowSet,
+        _: &scandal::plan::ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<scandal::plan::ReadDiscovery> {
+        self.data
+            .reads(rows, &scandal::plan::ReadBuffers::empty(), out)
+            .expect("leaf reads");
         if let Some(extra) = &self.extra {
-            extra.reads(rows, out);
+            extra
+                .reads(rows, &scandal::plan::ReadBuffers::empty(), out)
+                .expect("leaf reads");
         }
+        Ok(scandal::plan::ReadDiscovery::Complete)
     }
 
     fn decode(

@@ -48,7 +48,11 @@ fn flat_leaf(
         vortex_bail!("expected a flat leaf")
     };
     let mut reads = Vec::new();
-    leaf.reads(&RowSet::from_range(0..leaf.row_count()), &mut reads);
+    leaf.reads(
+        &RowSet::from_range(0..leaf.row_count()),
+        &scandal::plan::ReadBuffers::empty(),
+        &mut reads,
+    )?;
     assert_eq!(reads.len(), 1);
     let buffers = ReadBuffers::from_entries(vec![(
         reads[0].target,

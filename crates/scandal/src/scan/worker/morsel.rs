@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::kernel::ObjectLatencyProfile;
-use crate::kernel::morsel::{AdaptiveWindow, ChunkSplits};
+use crate::kernel::morsel::{AdaptiveWindow, projection_parallelism};
 use crate::plan::{Emit, PartitionSequence};
 use crate::scan::Morsel;
 use crate::scan::compute::ResultCacheCandidate;
@@ -48,7 +48,7 @@ impl ScanWorker {
             return Ok(());
         }
         let mut execution = MorselExecution::new(morsel, satisfaction_by_slot);
-        if ChunkSplits::projection_parallelism(
+        if projection_parallelism(
             execution.incoming_rows,
             self.registration.options.expected_workers,
         ) > 1

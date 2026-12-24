@@ -162,7 +162,14 @@ impl crate::plan::LeafNode for AdvisedTestLeaf {
         }
     }
 
-    fn reads(&self, _rows: &RowSet, _out: &mut Vec<crate::io::IoRequest>) {}
+    fn reads(
+        &self,
+        _rows: &RowSet,
+        _buffers: &crate::plan::ReadBuffers,
+        _out: &mut Vec<crate::io::IoRequest>,
+    ) -> VortexResult<crate::plan::ReadDiscovery> {
+        Ok(crate::plan::ReadDiscovery::Complete)
+    }
 
     fn decode(
         &self,

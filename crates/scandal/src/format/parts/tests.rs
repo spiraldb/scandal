@@ -533,3 +533,182 @@ fn inspecting_an_expansion_before_publication_counts_its_pruning_once() -> Vorte
     assert_eq!(counts.static_zones(), 1);
     Ok(())
 }
+
+#[derive(Debug)]
+struct DeferredTestDeletes {
+    deleted: crate::plan::RowSet,
+    fetches: Arc<AtomicUsize>,
+}
+
+impl crate::plan::DeleteSource for DeferredTestDeletes {
+    fn preloaded(&self) -> crate::plan::PreloadedDeletes<'_> {
+        crate::plan::PreloadedDeletes::Lazy
+    }
+
+    fn fetch_deleted<'a>(
+        &'a self,
+        surviving: &'a crate::plan::RowSet,
+        _io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<crate::plan::RowSet>> {
+        self.fetches.fetch_add(1, Ordering::Relaxed);
+        let out = self.deleted.intersect(surviving);
+        async move { Ok(out) }.boxed()
+    }
+}
+
+#[derive(Debug)]
+struct RecordingLazy {
+    rows: u64,
+    pruned_rows: u64,
+    saw_allows_pruning: Arc<Mutex<Vec<bool>>>,
+}
+
+impl LazyNode for RecordingLazy {
+    fn row_domain(&self) -> crate::RowDomain {
+        crate::RowDomain::Exact(self.rows)
+    }
+
+    fn dtype(&self) -> &DType {
+        const { &DType::Primitive(PType::I64, Nullability::NonNullable) }
+    }
+
+    fn expand<'a>(
+        &'a self,
+        request: &'a ExpansionRequest,
+        _io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        let allows = request.allows_open_pruning();
+        self.saw_allows_pruning.lock().push(allows);
+        let planned = if allows { self.pruned_rows } else { self.rows };
+        let plan = if planned == 0 {
+            Arc::new(Plan::Empty { dtype: int() })
+        } else {
+            crate::plan::ConstantLeaf::new(vortex_array::scalar::Scalar::from(1_i64), planned)
+                .into_plan()
+        };
+        async move { Ok(plan) }.boxed()
+    }
+}
+
+#[derive(Debug)]
+struct StubZones {
+    rows: u64,
+}
+
+impl crate::plan::ZoneSource for StubZones {
+    fn zone_bounds(&self) -> crate::plan::ZoneBounds {
+        crate::plan::ZoneBounds::Fixed {
+            rows_per_zone: self.rows,
+            row_count: self.rows,
+        }
+    }
+}
+
+#[test]
+fn expand_files_and_parts_expand_wrapped_visibility_and_zoned_lazy_children() -> VortexResult<()> {
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let scope = scheduler.scope();
+    let mut session = scope.session();
+    let mut io = IoContext::new(&scope, &mut session);
+
+    // 1. Plan::Visibility(Plan::Lazy) with deferred deletes expands the inner LazyNode,
+    //    suppresses open-time pruning beneath the visibility mask, and preloads deletes when requested.
+    let saw_pruning = Arc::new(Mutex::new(Vec::new()));
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let inner = lazy(RecordingLazy {
+        rows: 10,
+        pruned_rows: 4,
+        saw_allows_pruning: Arc::clone(&saw_pruning),
+    });
+    let vis_child = Arc::new(Plan::deleted(
+        inner,
+        Arc::new(DeferredTestDeletes {
+            deleted: crate::plan::RowSet::from_indices(vec![1, 5])?,
+            fetches: Arc::clone(&fetches),
+        }),
+    ));
+    let root = Plan::from_partitions(int(), vec![vis_child]);
+    let preload_req = ScanRequest::new(None, crate::plan::Emit::project_all(&int()))
+        .with_requirements(crate::format::ScanRequirements {
+            preload_deletes: true,
+            ..Default::default()
+        })
+        .for_expansion(crate::compile::EvidenceEvaluator::default_session());
+
+    let expanded = root
+        .expand_files(&preload_req, &mut io, 2)
+        .now_or_never()
+        .expect("resident")?;
+    let Plan::Visibility { data, visibility } = expanded.as_ref() else {
+        panic!("expected preserved Plan::Visibility wrapper, got {expanded:?}");
+    };
+    assert!(
+        matches!(data.as_ref(), Plan::Leaf(_)),
+        "inner Plan::Lazy must be expanded, got {data:?}"
+    );
+    assert_eq!(data.row_domain(), crate::RowDomain::Exact(10));
+    assert_eq!(*saw_pruning.lock(), vec![false]);
+    assert_eq!(fetches.load(Ordering::Relaxed), 1);
+    assert!(
+        matches!(
+            visibility,
+            crate::plan::RowVisibility::Deferred(src)
+                if matches!(src.preloaded(), crate::plan::PreloadedDeletes::Excluded(_))
+        ),
+        "deferred deletes must be preloaded when preload_deletes is set"
+    );
+
+    let parts = root
+        .expand_parts(&preload_req, &mut io, 2)
+        .now_or_never()
+        .expect("resident")?;
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].parent_row_range, 0..10);
+    assert!(matches!(
+        parts[0].plan.as_ref(),
+        Plan::Visibility { data, .. } if matches!(data.as_ref(), Plan::Leaf(_))
+    ));
+
+    // 2. Bound Plan::Zoned(Plan::Lazy) keeps its ZoneBinding when positions are preserved,
+    //    and drops the stale ZoneBinding when open pruning compacts rows.
+    let zoned_root = Plan::from_partitions(
+        int(),
+        vec![Arc::new(Plan::zoned(
+            lazy(RecordingLazy {
+                rows: 10,
+                pruned_rows: 4,
+                saw_allows_pruning: Arc::new(Mutex::new(Vec::new())),
+            }),
+            Arc::new(StubZones { rows: 10 }),
+        ))],
+    );
+    let pos_req = ScanRequest::new(None, crate::plan::Emit::project_all(&int()))
+        .with_requirements(crate::format::ScanRequirements {
+            row_address: true,
+            ..Default::default()
+        })
+        .for_expansion(crate::compile::EvidenceEvaluator::default_session());
+    let preserved = zoned_root
+        .expand_files(&pos_req, &mut io, 2)
+        .now_or_never()
+        .expect("resident")?;
+    assert!(
+        matches!(
+            preserved.as_ref(),
+            Plan::Zoned { data, .. } if matches!(data.as_ref(), Plan::Leaf(_))
+        ),
+        "bound Plan::Zoned(Plan::Lazy) must expand inner leaf and preserve zones under row_address, got {preserved:?}"
+    );
+
+    let pruning_req = ScanRequest::new(None, crate::plan::Emit::project_all(&int()))
+        .for_expansion(crate::compile::EvidenceEvaluator::default_session());
+    let compacted = zoned_root
+        .expand_files(&pruning_req, &mut io, 2)
+        .now_or_never()
+        .expect("resident")?;
+    assert!(
+        matches!(compacted.as_ref(), Plan::Leaf(leaf) if leaf.row_count() == 4),
+        "open-pruned Plan::Zoned(Plan::Lazy) must drop stale ZoneBinding, got {compacted:?}"
+    );
+    Ok(())
+}

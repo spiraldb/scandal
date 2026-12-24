@@ -11,13 +11,13 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use scandal::format::ExpansionRequest;
 use scandal::io::ObjectId;
-use scandal::plan::{DeleteSource, IoContext, Plan, PreloadedDeletes, RowSet};
+use scandal::plan::{DeleteSource, FieldMaskExt, IoContext, Plan, PreloadedDeletes, RowSet};
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use crate::catalog::{DuckDbCatalog, DuckDbTableMeta};
 use crate::deser::MetadataBlockStore;
-use crate::lazy::{DuckDbLazyRowGroup, DuckDbLazyTable, DuckDbOpenOptions};
+use crate::lazy::{DuckDbLazyRowGroup, DuckDbOpenOptions};
 use crate::stats::DuckDbRowGroupEvidence;
 
 /// Zero-I/O `DeleteSource` backed by pre-parsed DuckDB `RowVersionManager` delete vectors.
@@ -189,18 +189,6 @@ impl DuckDbPlanBuilder {
         self
     }
 
-    /// Constructs an unopened `Plan::Lazy(DuckDbLazyTable)` (`0` S3 GETs until `Scan` expands it).
-    #[must_use]
-    pub fn lazy_table(
-        object_id: ObjectId,
-        table_name: impl Into<String>,
-        dtype: DType,
-        row_count: u64,
-        options: DuckDbOpenOptions,
-    ) -> Arc<Plan> {
-        DuckDbLazyTable::new(object_id, table_name, dtype, row_count, options).into_plan()
-    }
-
     /// Returns the table metadata.
     #[inline]
     #[must_use]
@@ -219,7 +207,7 @@ impl DuckDbPlanBuilder {
             let table = &self.table;
             let store = &self.meta_store;
             let object = self.object_id;
-            let columns = request.descriptor_columns(&table.struct_dtype, io).await?;
+            let columns = descriptor_columns(request, &table.struct_dtype, io).await?;
             self.lazy_row_groups = false;
             let groups =
                 (0..table.row_groups.len()).filter(|&i| table.row_groups[i].tuple_count > 0);
@@ -289,6 +277,26 @@ impl DuckDbPlanBuilder {
             zoned_plan
         }
     }
+}
+
+pub(crate) async fn descriptor_columns(
+    request: &ExpansionRequest,
+    dtype: &DType,
+    io: &IoContext<'_>,
+) -> VortexResult<Arc<[usize]>> {
+    let snapshot = request.clone();
+    let dtype = dtype.clone();
+    io.compute(move |_| {
+        let demand = snapshot.demand_for(&dtype);
+        let mut fields = demand.field_masks().resolve_struct_indices(&dtype);
+        if let Some(order) = snapshot.requirements().ordered
+            && !fields.contains(&order.column.0)
+        {
+            fields.push(order.column.0);
+        }
+        Ok(fields.into())
+    })
+    .await
 }
 
 pub(crate) fn build_row_group_fields(

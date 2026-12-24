@@ -25,10 +25,11 @@ use scandal::plan::{BoundFieldExt, FieldOrdinal, IoContext, ZoneSource};
 
 use crate::registry::{DecodedZoneStatsCache, VortexSharedState};
 
+use super::parts::{ZonePart, resolve_zone_parts};
 use super::read::{TableInput, TableRead};
 use super::source::VortexFileZoneSource;
 
-use scandal::format::{OpeningEvidence, PrunedWindows, ZoneDemand, ZoneInputs, ZonePart};
+use scandal::format::{OpeningEvidence, PrunedWindows, ZoneDemand, ZoneInputs};
 
 /// Resolve physical statistics in their native chunk and zone coordinates.
 pub(crate) struct FileZoneMaps<'a> {
@@ -150,19 +151,19 @@ impl ZoneInputs for FileZoneMaps<'_> {
     ) -> VortexResult<Option<ProofColumn>> {
         let root = self.footer.layout();
         let dtype = input.dtype();
-        demand
-            .resolve(
-                root.row_count(),
-                input,
-                parts,
-                io,
-                |part, scope| async move {
-                    let mut session = scope.session();
-                    let mut io = IoContext::new(&scope, &mut session);
-                    self.decode_table(part, dtype, &mut io).await
-                },
-            )
-            .await
+        resolve_zone_parts(
+            demand,
+            root.row_count(),
+            input,
+            parts,
+            io,
+            |part, scope| async move {
+                let mut session = scope.session();
+                let mut io = IoContext::new(&scope, &mut session);
+                self.decode_table(part, dtype, &mut io).await
+            },
+        )
+        .await
     }
 }
 

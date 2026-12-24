@@ -194,6 +194,7 @@ impl<'a> DecodeBindings<'a> {
         crate::plan::projection::project_array(array, &output, true, ctx)
     }
 
+    #[cfg(any(feature = "probe", feature = "merge"))]
     pub(super) fn positional() -> Self {
         Self {
             canonical_slots: None,

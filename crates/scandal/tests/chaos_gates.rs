@@ -65,7 +65,14 @@ fn s2_ultra_wide_10k_columns_projects_ok() {
         fn dtype(&self) -> &DType {
             &self.dtype
         }
-        fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
+        fn reads(
+            &self,
+            _rows: &RowSet,
+            _: &scandal::plan::ReadBuffers,
+            _out: &mut Vec<IoRequest>,
+        ) -> VortexResult<scandal::plan::ReadDiscovery> {
+            Ok(scandal::plan::ReadDiscovery::Complete)
+        }
         fn decode(
             &self,
             rows: &RowSet,
@@ -199,7 +206,14 @@ fn s5_filtered_fixed_size_list_1536_skips_unmatched_vectors() {
         fn dtype(&self) -> &DType {
             &self.dtype
         }
-        fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
+        fn reads(
+            &self,
+            _rows: &RowSet,
+            _: &scandal::plan::ReadBuffers,
+            _out: &mut Vec<IoRequest>,
+        ) -> VortexResult<scandal::plan::ReadDiscovery> {
+            Ok(scandal::plan::ReadDiscovery::Complete)
+        }
         fn decode(
             &self,
             rows: &RowSet,
@@ -228,7 +242,14 @@ fn s5_filtered_fixed_size_list_1536_skips_unmatched_vectors() {
         fn dtype(&self) -> &DType {
             &self.dtype
         }
-        fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
+        fn reads(
+            &self,
+            _rows: &RowSet,
+            _: &scandal::plan::ReadBuffers,
+            _out: &mut Vec<IoRequest>,
+        ) -> VortexResult<scandal::plan::ReadDiscovery> {
+            Ok(scandal::plan::ReadDiscovery::Complete)
+        }
         fn decode(
             &self,
             rows: &RowSet,

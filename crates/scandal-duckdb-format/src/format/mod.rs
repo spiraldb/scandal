@@ -13,7 +13,8 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use scandal::format::{ExpansionRequest, FileFormat};
+use scandal::cache::PlanCacheIdentity;
+use scandal::format::{ExpansionRequest, FileFormat, OpenedFile};
 use scandal::io::ObjectSpec;
 use scandal::plan::LazyNode;
 use scandal::plan::{IoContext, MetadataRequest};
@@ -59,10 +60,14 @@ impl FileFormat for DuckDbFormat {
         &'a self,
         object: &'a ObjectSpec,
         io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
+    ) -> BoxFuture<'a, VortexResult<OpenedFile>> {
         async move {
             let metadata = DuckDbFile::open(object, &self.table, io).await?;
-            Ok(Arc::new(metadata) as Arc<dyn LazyNode>)
+            if metadata.is_reusable_metadata() {
+                OpenedFile::reusable(Arc::new(metadata))
+            } else {
+                OpenedFile::scoped(Arc::new(metadata))
+            }
         }
         .boxed()
     }
@@ -187,5 +192,25 @@ impl LazyNode for DuckDbFile {
             .with_lazy_row_groups(true);
             builder.expand(request, io).await
         })
+    }
+
+    fn cache_identity(&self) -> Option<PlanCacheIdentity> {
+        if !self.object.identity.revision.is_pinned() {
+            return None;
+        }
+        let mut extra =
+            Vec::with_capacity(12 + self.table.schema_name.len() + self.table.table_name.len());
+        extra.extend_from_slice(b"duckdb.table:");
+        extra.extend_from_slice(self.table.schema_name.as_bytes());
+        extra.push(0);
+        extra.extend_from_slice(self.table.table_name.as_bytes());
+        Some(
+            PlanCacheIdentity::new(
+                "duckdb",
+                self.object.identity.clone(),
+                0..self.physical_rows,
+            )
+            .with_extra(extra),
+        )
     }
 }

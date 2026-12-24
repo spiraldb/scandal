@@ -9,7 +9,7 @@ use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
 use vortex_error::VortexResult;
 
 use super::int;
-use crate::format::{Directory, ExpansionRequest, FileFormat, ScanRequirements};
+use crate::format::{Directory, ExpansionRequest, FileFormat, OpenedFile, ScanRequirements};
 use crate::io::{IoLimits, IoScheduler, ObjectSpec};
 use crate::operator::scan::ScanRequest;
 use crate::plan::{FieldOrdinal, IoContext, LazyNode, Plan, RowSet, col, eq, lit};
@@ -31,8 +31,8 @@ impl FileFormat for Format {
         &'a self,
         _: &'a ObjectSpec,
         _: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
-        Box::pin(async move { Ok(self.0.clone() as Arc<dyn LazyNode>) })
+    ) -> BoxFuture<'a, VortexResult<OpenedFile>> {
+        Box::pin(async move { OpenedFile::reusable(self.0.clone()) })
     }
 }
 

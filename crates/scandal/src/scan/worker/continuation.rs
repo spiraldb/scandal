@@ -67,15 +67,29 @@ impl ScanWorker {
             MorselContinuation::Filter(FilterContinuation::Fields { cursor, binding }) => {
                 self.queue_bound_filter(execution, cursor, buffers, *binding)
             }
-            MorselContinuation::Filter(FilterContinuation::DictValues { cursor, dictionary }) => {
-                self.queue_dict_values_compute(execution, cursor, dictionary, buffers)
+            MorselContinuation::Filter(FilterContinuation::DictValues {
+                cursor,
+                dictionary,
+                revisit,
+            }) => {
+                if revisit {
+                    self.advance_filter_step(execution, cursor, &buffers)
+                } else {
+                    self.queue_dict_values_compute(execution, cursor, dictionary, buffers)
+                }
             }
             MorselContinuation::Filter(FilterContinuation::DictCodes {
                 cursor,
                 dictionary,
                 cached,
                 kv_store_meta,
+                revisit,
             }) => {
+                if revisit {
+                    return self.apply_cached_dict_values_step(
+                        execution, cursor, dictionary, cached, &buffers,
+                    );
+                }
                 let estimated_bytes = buffers.total_bytes();
                 let work = ReadyCompute::new(
                     self.compute_snapshot(),
@@ -94,9 +108,25 @@ impl ScanWorker {
             MorselContinuation::DistinctDictValues {
                 values_plan,
                 key_dtype,
-            } => self.finish_distinct_dict_values_io(execution, values_plan, key_dtype, &buffers),
-            MorselContinuation::UnnestOffsets { target } => {
-                self.finish_unnest_offsets_io(execution, target, buffers)
+                revisit,
+            } => {
+                if revisit {
+                    self.start_distinct_dict_values_phase(
+                        execution,
+                        values_plan,
+                        key_dtype,
+                        &buffers,
+                    )
+                } else {
+                    self.finish_distinct_dict_values_io(execution, values_plan, key_dtype, &buffers)
+                }
+            }
+            MorselContinuation::UnnestOffsets { target, revisit } => {
+                if revisit {
+                    self.start_unnest_offsets_phase(execution, target, &buffers)
+                } else {
+                    self.finish_unnest_offsets_io(execution, target, buffers)
+                }
             }
             MorselContinuation::UnnestElemFilter {
                 target,
@@ -111,9 +141,11 @@ impl ScanWorker {
                 elem_rows,
                 &buffers,
             ),
-            MorselContinuation::UnnestProject { target, final_plan } => {
-                self.finish_unnest_project_io(execution, target, final_plan, &buffers, false)
-            }
+            MorselContinuation::UnnestProject {
+                target,
+                final_plan,
+                revisit,
+            } => self.finish_unnest_project_io(execution, target, final_plan, &buffers, revisit),
             MorselContinuation::Project(resume) => self.resume_project(execution, resume, buffers),
         }
     }

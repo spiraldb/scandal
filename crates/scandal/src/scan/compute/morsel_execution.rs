@@ -123,21 +123,23 @@ impl MorselExecution {
         program: &ScanProgram,
         plan: &Plan,
         rows: &RowSet,
-        out: &mut Vec<IoRequest>,
+        out: &mut impl DecodeInputCollector,
     ) -> VortexResult<()> {
         self.collect_reads_with_masks(program, plan, rows, &[FieldMask::All], false, out)
     }
 
-    /// The same mask gate applies before a morsel exists and during execution.
+    /// Advisory Wave-1 prefetch hint helper used before a morsel exists; ignores
+    /// `ReadDiscovery::Revisit` because hints never gate decode readiness.
     pub(crate) fn collect_leaf_reads_masked(
         leaf: &dyn LeafNode,
         rows: &RowSet,
         masks: &[FieldMask],
         out: &mut Vec<IoRequest>,
-    ) {
+    ) -> VortexResult<()> {
         if !rows.is_empty() && !masks.is_empty() {
-            leaf.collect_fetches(rows, out);
+            let _ = leaf.collect_fetches(rows, out)?;
         }
+        Ok(())
     }
 
     pub(crate) fn collect_reads_masked(
@@ -146,7 +148,7 @@ impl MorselExecution {
         plan: &Plan,
         rows: &RowSet,
         cols: &ColumnSelection,
-        out: &mut Vec<IoRequest>,
+        out: &mut impl DecodeInputCollector,
     ) -> VortexResult<()> {
         let masks = masks_for_plan(plan, cols);
         self.collect_reads_with_masks(program, plan, rows, &masks, true, out)

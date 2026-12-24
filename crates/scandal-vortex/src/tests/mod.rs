@@ -1,3 +1,4 @@
+mod column_zones;
 mod custom_vortex_layout;
 mod late_mat_s3_e2e;
 #[cfg(feature = "merge")]

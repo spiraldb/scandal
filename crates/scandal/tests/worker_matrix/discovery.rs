@@ -9,6 +9,7 @@ use std::sync::{Arc, OnceLock};
 use futures::future::BoxFuture;
 use scandal::format::{
     Directory, DirectorySnapshot, ExpansionRequest, FileCatalog, FileFormat, FileSchemaPolicy,
+    OpenedFile,
 };
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, PhysicalReadResult, ReadTarget};
 use scandal::operator::scan::ScanRequest;
@@ -70,7 +71,7 @@ impl FileFormat for FooterFormat {
         &'a self,
         object: &'a ObjectSpec,
         io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
+    ) -> BoxFuture<'a, VortexResult<OpenedFile>> {
         Box::pin(async move {
             let target = ReadTarget::new(io.bind_object(object)?, footer_read(object));
             let buffers = io.fetch([target]).await?;
@@ -90,7 +91,7 @@ impl FileFormat for FooterFormat {
                 },
                 lowered: Arc::clone(&self.0),
             });
-            Ok(file)
+            OpenedFile::scoped(file)
         })
     }
 }

@@ -18,8 +18,8 @@ use super::discovery::{image, source};
 use super::fixture::{Fixture, build_request, col};
 use crate::header::{BLOCK_START, DEFAULT_BLOCK_ALLOC_SIZE};
 use crate::{
-    DuckDbDatabase, DuckDbFileHeader, DuckDbLazyTable, DuckDbOpenOptions, DuckDbPlanBuilder,
-    DuckDbRowGroupEvidence, DuckDbSession, MetaBlockPointer, MetadataBlockStore,
+    DuckDbDatabase, DuckDbFileHeader, DuckDbFormat, DuckDbPlanBuilder, DuckDbRowGroupEvidence,
+    DuckDbSession, MetaBlockPointer, MetadataBlockStore,
 };
 
 fn dispatch(work: ComputeWork) -> VortexResult<ComputeResult> {
@@ -107,19 +107,19 @@ fn corrupt_catalog_waits_for_the_checksum_result() -> VortexResult<()> {
     bytes[usize::try_from(offset).map_err(|e| vortex_err!("{e}"))? + 11] ^= 1;
     let f = source(bytes.into(), false, None);
     let request = build_request(&dtype, None)?;
-    let plan = DuckDbLazyTable::new(
-        f.object,
-        "t",
-        dtype,
-        300_000,
-        DuckDbOpenOptions::lazy_row_groups(),
-    )
-    .into_plan();
+    let spec = f
+        .scheduler
+        .object_spec(f.object)
+        .ok_or_else(|| vortex_err!("missing object spec"))?;
+    let plan = scandal::format::Directory::new(dtype)
+        .with_unopened_rows(300_000)
+        .unopened(spec, Arc::new(DuckDbFormat::table("t")))
+        .into_plan()?;
     let scan = Scan::builder_with_scheduler(
         plan,
         request,
         Arc::clone(&f.scheduler),
-        ScanOrder::RowOrdered,
+        ScanOrder::Unordered,
     )?
     .with_session(DuckDbSession::new())
     .start();
@@ -215,7 +215,7 @@ fn check_column_dispatch(case: ScanCase) -> VortexResult<()> {
         plan,
         request,
         Arc::clone(&f.scheduler),
-        ScanOrder::RowOrdered,
+        ScanOrder::Unordered,
     )?
     .with_session(DuckDbSession::new())
     .start();
@@ -302,7 +302,7 @@ fn cancelling_after_verification_never_publishes_the_pending_fill() -> VortexRes
         plan,
         request,
         Arc::clone(&f.scheduler),
-        ScanOrder::RowOrdered,
+        ScanOrder::Unordered,
     )?
     .with_session(DuckDbSession::new())
     .start();

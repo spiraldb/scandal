@@ -294,8 +294,38 @@ impl FieldSource for VortexFieldSource {
         let object = self.cx.object_identity().cloned()?;
         let full_rows = self.layout.row_count();
         let row_range = self.cx.row_window().unwrap_or(0..full_rows);
-        Some(PlanCacheIdentity::new("vortex", object, row_range))
+        Some(
+            PlanCacheIdentity::new("vortex", object, row_range)
+                .with_extra(struct_cache_extra(&self.layout)),
+        )
     }
+}
+
+fn struct_cache_extra(layout: &LayoutRef) -> Vec<u8> {
+    let mut extra = Vec::with_capacity(64);
+    extra.extend_from_slice(b"vortex.struct:");
+    extra.extend_from_slice(layout.encoding_id().as_ref().as_bytes());
+    extra.push(0);
+    extra.extend_from_slice(&(layout.nchildren() as u64).to_le_bytes());
+    if let DType::Struct(sf, _) = layout.dtype() {
+        extra.extend_from_slice(&(sf.nfields() as u64).to_le_bytes());
+        for name in sf.names().iter().take(16) {
+            let bytes = name.as_ref().as_bytes();
+            extra.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            extra.extend_from_slice(bytes);
+        }
+    }
+    let mut segs = 0usize;
+    for node in layout.depth_first_traversal().flatten() {
+        for sid in node.segment_ids() {
+            extra.extend_from_slice(&(*sid).to_le_bytes());
+            segs += 1;
+            if segs >= 8 {
+                return extra;
+            }
+        }
+    }
+    extra
 }
 
 impl VortexLowerCx {
@@ -341,8 +371,7 @@ impl VortexLowerCx {
             .clone()
             .with_target_morsel_rows(None)
             .with_partitioned_struct()
-            .with_demand(demand)
-            .with_object_identity(None))
+            .with_demand(demand))
     }
 }
 

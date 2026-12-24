@@ -345,6 +345,7 @@ async fn open_warm_node(
             poll
         })
         .await?
+        .into_node()
     };
     pump.shutdown();
     Ok(node)

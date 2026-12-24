@@ -60,7 +60,7 @@ mod aggregate_order;
 mod boundaries;
 mod cancellation;
 mod coalescing;
-mod deferred;
+pub(crate) mod deferred;
 mod dictionary_cache;
 mod dictionary_projection;
 mod dynamic_bailout;
@@ -127,7 +127,12 @@ impl LeafNode for CountingLeaf {
         SeekGranularity::Row
     }
 
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        rows: &RowSet,
+        _: &crate::plan::ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<crate::plan::ReadDiscovery> {
         if !rows.is_empty()
             && let Some(obj) = self.object
         {
@@ -136,6 +141,7 @@ impl LeafNode for CountingLeaf {
                 IoIntent::Fetch(FetchPriority::Normal),
             ));
         }
+        Ok(crate::plan::ReadDiscovery::Complete)
     }
 
     fn decode(

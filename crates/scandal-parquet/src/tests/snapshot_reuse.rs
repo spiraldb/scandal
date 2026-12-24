@@ -24,7 +24,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::run_sans_io;
 use crate::metadata::pq_err;
-use crate::{ParquetFile, ParquetLazyFileNode, ParquetMetadataLoader, ParquetSession};
+use crate::{ParquetFile, ParquetMetadataLoader, ParquetSession};
 
 fn write_file() -> VortexResult<Bytes> {
     let keys = Int64Array::from_iter_values(0..128);
@@ -106,12 +106,40 @@ fn short_tail_waits_for_decode_before_requesting_the_footer() -> VortexResult<()
         [("k", int.clone()), ("v", int)].into_iter().collect(),
         Nullability::NonNullable,
     );
-    let node = ParquetLazyFileNode::new_exact(
-        ParquetMetadataLoader::new(object, len).with_tail_prefetch(8),
-        128,
-        dtype.clone(),
-        ParquetSession::new(),
-    );
+    #[derive(Debug)]
+    struct ShortTailLazy {
+        object: ObjectId,
+        len: u64,
+        dtype: DType,
+    }
+    impl LazyNode for ShortTailLazy {
+        fn row_domain(&self) -> scandal::RowDomain {
+            scandal::RowDomain::Exact(128)
+        }
+        fn dtype(&self) -> &DType {
+            &self.dtype
+        }
+        fn expand<'a>(
+            &'a self,
+            _: &'a scandal::format::ExpansionRequest,
+            io: &'a mut IoContext<'_>,
+        ) -> futures::future::BoxFuture<'a, VortexResult<Arc<Plan>>> {
+            Box::pin(async move {
+                let _ = ParquetMetadataLoader::new(self.object, self.len)
+                    .with_tail_prefetch(8)
+                    .load_footer_with_tail(io)
+                    .await?;
+                Ok(Arc::new(Plan::Empty {
+                    dtype: self.dtype.clone(),
+                }))
+            })
+        }
+    }
+    let node = ShortTailLazy {
+        object,
+        len,
+        dtype: dtype.clone(),
+    };
     let scan = Scan::open_with_scheduler(
         Arc::new(Plan::Lazy(Arc::new(node))),
         ScanRequest::project_columns(
@@ -187,7 +215,7 @@ fn opened_snapshot_rebinds_objects_and_isolates_requests() -> VortexResult<()> {
     };
     let dtype = file.dtype().clone();
     let snapshot = Directory::new(dtype.clone())
-        .opened(Arc::new(file))
+        .opened(Arc::new(file.clone()))
         .into_snapshot()?;
     let query = |lo: i64, hi: i64, field, order| -> VortexResult<_> {
         let key = || bound::col("k", dtype.clone());
@@ -219,16 +247,6 @@ fn opened_snapshot_rebinds_objects_and_isolates_requests() -> VortexResult<()> {
 
     // Direct trees have no DirectorySnapshot::prepare call to set positional requirements.
     // Rejecting the first three groups must still advance the ordered buffer.
-    let direct = ParquetLazyFileNode::new_exact(
-        ParquetMetadataLoader::new(
-            id_a,
-            spec.object_len_bytes
-                .ok_or_else(|| vortex_err!("missing file size"))?,
-        ),
-        128,
-        dtype.clone(),
-        ParquetSession::new(),
-    );
     let filter = bound::gt_eq(bound::col("k", dtype.clone()), bound::lit(99_i64));
     let request = ScanRequest::project_columns(
         &dtype,
@@ -236,7 +254,7 @@ fn opened_snapshot_rebinds_objects_and_isolates_requests() -> VortexResult<()> {
         ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
     )?;
     let scan = Scan::open_with_scheduler(
-        Arc::new(Plan::Lazy(Arc::new(direct))),
+        Arc::new(Plan::Lazy(Arc::new(file))),
         request,
         Arc::clone(&a),
         ScanOrder::RowOrdered,

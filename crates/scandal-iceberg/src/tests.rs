@@ -116,7 +116,14 @@ fn iceberg_snapshot_deleted_scan_omits_deleted_rows() -> VortexResult<()> {
         fn dtype(&self) -> &DType {
             &self.dtype
         }
-        fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
+        fn reads(
+            &self,
+            _rows: &RowSet,
+            _: &scandal::plan::ReadBuffers,
+            _out: &mut Vec<IoRequest>,
+        ) -> VortexResult<scandal::plan::ReadDiscovery> {
+            Ok(scandal::plan::ReadDiscovery::Complete)
+        }
         fn decode(
             &self,
             rows: &RowSet,
@@ -438,7 +445,14 @@ fn iceberg_delete_cache_digest_tracks_identity_versions_and_fails_closed() -> Vo
         fn dtype(&self) -> &DType {
             &self.dtype
         }
-        fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
+        fn reads(
+            &self,
+            _rows: &RowSet,
+            _: &scandal::plan::ReadBuffers,
+            _out: &mut Vec<IoRequest>,
+        ) -> VortexResult<scandal::plan::ReadDiscovery> {
+            Ok(scandal::plan::ReadDiscovery::Complete)
+        }
         fn decode(
             &self,
             _rows: &RowSet,

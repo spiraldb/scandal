@@ -66,7 +66,7 @@ impl ResidentSelection {
     }
 
     /// Publish native proofs ahead of another independent dependency in a single
-    /// combined [`RegionProof`] layer (preventing $K$ sequential worker rounds on
+    /// combined `RegionProof` layer (preventing $K$ sequential worker rounds on
     /// multi-conjunct groups). Only the worker knows which rows are live and can
     /// account for exclusions.
     pub fn before_expansion(

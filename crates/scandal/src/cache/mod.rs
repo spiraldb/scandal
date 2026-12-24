@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Scan-scoped decoded segment cache, sans-IO pluggable key-value cache (`KvCache`), admission policies (`CachePolicy`), canonical
+//! Sans-IO pluggable key-value cache (`KvCache`), admission policies (`CachePolicy`), canonical
 //! plan/request fingerprinting, version-tagged binary codecs, and non-blocking out-of-band writer.
 
-mod boundary;
 pub mod codec;
-mod decoded;
 pub mod fingerprint;
 pub mod handle;
 pub mod policy;
@@ -25,14 +23,9 @@ use vortex_error::VortexResult;
 
 use crate::budget::{CacheTier, PinnedKind, S3FifoCache, S3FifoStats};
 
-pub use boundary::BoundaryPageCache;
 pub use codec::{
     decode_aggregate_partials, decode_array, decode_row_set, encode_aggregate_partials,
     encode_array, encode_row_set,
-};
-pub use decoded::{
-    DEFAULT_PINNED_DECODED_BUDGET_BYTES, DEFAULT_TRANSIENT_DECODED_BUDGET_BYTES,
-    DecodedSegmentCache, SegmentCacheTier,
 };
 pub use fingerprint::{BlockKeyHasher, CanonicalFingerprint, PlanCacheIdentity};
 pub use handle::ScanKvCache;

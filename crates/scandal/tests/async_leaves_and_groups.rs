@@ -117,7 +117,14 @@ impl LeafNode for CountingLeaf {
         &self.dtype
     }
 
-    fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
+    fn reads(
+        &self,
+        _rows: &RowSet,
+        _: &scandal::plan::ReadBuffers,
+        _out: &mut Vec<IoRequest>,
+    ) -> VortexResult<scandal::plan::ReadDiscovery> {
+        Ok(scandal::plan::ReadDiscovery::Complete)
+    }
 
     fn decode(
         &self,

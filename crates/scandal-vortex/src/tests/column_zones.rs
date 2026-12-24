@@ -12,6 +12,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
+use crate::{VortexLazyTableFile, VortexLowerCx, VortexSharedState, builtin_lowerer_registry};
 use bytes::Bytes;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectId, ObjectSpec};
@@ -19,9 +20,6 @@ use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, CompareOperator, Emit, FieldOrdinal, IoContext, LazyNode,
     NumericalAggregateOpts, Plan, RowRestriction, RowSet, and, col, dynamic, gt_eq, lit, lt,
-};
-use scandal_vortex::{
-    VortexLazyTableFile, VortexLowerCx, VortexSharedState, builtin_lowerer_registry,
 };
 use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
 use vortex_array::aggregate_fn::session::AggregateFnSession;

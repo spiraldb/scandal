@@ -224,3 +224,97 @@ fn summarize_matches_brute_force() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn duckdb_file_cache_identity_and_corrupt_leaf_reads_error() -> VortexResult<()> {
+    use scandal::format::FileFormat as _;
+    use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
+    use scandal::plan::{IoContext, LeafNode, ReadBuffers, RowSet};
+
+    // 1. DuckDbFile::cache_identity() is None when unpinned and distinct across tables and revisions.
+    let dir = tempfile::tempdir().map_err(|e| vortex_error::vortex_err!("tempdir: {e}"))?;
+    let path = dir.path().join("cache_id.duckdb");
+    fixture::run_duckdb(
+        &path,
+        "SET threads TO 1; CREATE TABLE t1 AS SELECT i FROM range(64) t(i); \
+         CREATE TABLE t2 AS SELECT i FROM range(64) t(i); CHECKPOINT;",
+    )?;
+    let bytes = bytes::Bytes::from(
+        std::fs::read(&path).map_err(|e| vortex_error::vortex_err!("read: {e}"))?,
+    );
+    let len = Some(bytes.len() as u64);
+
+    let open_with =
+        |identity: ObjectIdentity, table: &str| -> VortexResult<Arc<dyn scandal::plan::LazyNode>> {
+            let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
+            let spec = ObjectSpec::new(identity, 16, None, len);
+            let obj = scheduler.register(spec.clone());
+            let driver = scandal::host::MemoryObjectDriver::new();
+            driver.insert(obj, bytes.clone());
+            let f = fixture::Fixture {
+                scheduler,
+                driver,
+                object: obj,
+                delay: Default::default(),
+                waves: Default::default(),
+            };
+            let fmt = crate::DuckDbFormat::table(table);
+            let scope = f.scheduler.scope();
+            let mut session = scope.session();
+            let mut io = IoContext::new(&scope, &mut session);
+            Ok(f.block_on(fmt.open(&spec, &mut io))?.into_node())
+        };
+
+    let unpinned = open_with(ObjectIdentity::named("cache_id.duckdb"), "t1")?;
+    assert!(unpinned.cache_identity().is_none());
+
+    let t1_v1 = open_with(ObjectIdentity::immutable("cache_id.duckdb", "v1"), "t1")?;
+    let t2_v1 = open_with(ObjectIdentity::immutable("cache_id.duckdb", "v1"), "t2")?;
+    let t1_v2 = open_with(ObjectIdentity::immutable("cache_id.duckdb", "v2"), "t1")?;
+    let fp_t1_v1 = t1_v1
+        .cache_identity()
+        .ok_or_else(|| vortex_error::vortex_err!("missing t1_v1 cache_identity"))?
+        .fingerprint_bytes();
+    let fp_t2_v1 = t2_v1
+        .cache_identity()
+        .ok_or_else(|| vortex_error::vortex_err!("missing t2_v1 cache_identity"))?
+        .fingerprint_bytes();
+    let fp_t1_v2 = t1_v2
+        .cache_identity()
+        .ok_or_else(|| vortex_error::vortex_err!("missing t1_v2 cache_identity"))?
+        .fingerprint_bytes();
+    assert_ne!(
+        fp_t1_v1, fp_t2_v1,
+        "distinct tables in the same .duckdb file must have distinct cache identities"
+    );
+    assert_ne!(
+        fp_t1_v1, fp_t1_v2,
+        "distinct file revisions must have distinct cache identities"
+    );
+
+    // 2. DuckDbColumnLeaf::reads propagates block-offset overflow errors instead of swallowing them.
+    let db = crate::DuckDbDatabase::from_bytes(scandal::io::ObjectId(0), &bytes)?;
+    let table = db
+        .catalog()
+        .table("t1")
+        .ok_or_else(|| vortex_error::vortex_err!("missing t1"))?;
+    let mut segs = (*table
+        .load_column_segments(db.metadata_store(), 0, 0)
+        .map_err(|e| vortex_error::vortex_err!("{e:?}"))?)
+    .clone();
+    segs.data[0].block.block_id = i64::MAX;
+    let leaf = crate::DuckDbColumnLeaf::new(
+        scandal::io::ObjectId(0),
+        db.catalog().header.clone(),
+        table.columns[0].clone(),
+        table.row_groups[0].tuple_count,
+        Arc::new(segs),
+    );
+    let mut out = Vec::new();
+    let Err(err) = leaf.reads(&RowSet::from_range(0..4), &ReadBuffers::empty(), &mut out) else {
+        vortex_error::vortex_bail!("overflowing DuckDB block_id must return Err from reads()");
+    };
+    assert!(err.to_string().contains("overflow"));
+    assert!(out.is_empty());
+    Ok(())
+}

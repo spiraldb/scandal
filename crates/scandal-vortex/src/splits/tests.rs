@@ -1,46 +1,8 @@
-use std::iter;
+use scandal::kernel::morsel::DEFAULT_WORKERS;
 
 use super::{
-    ChunkSplits, DEFAULT_CHUNK_ROWS, DEFAULT_MAX_MORSEL_ROWS, DEFAULT_MIN_MORSEL_ROWS,
-    DEFAULT_WORKERS, Expansion, PageColumn, PageCost, PageMorsels, PageTarget,
+    ChunkSplits, DEFAULT_CHUNK_ROWS, DEFAULT_MAX_MORSEL_ROWS, DEFAULT_MIN_MORSEL_ROWS, Expansion,
 };
-
-#[test]
-fn offset_discovery_agrees_with_worker_and_anchor_selection() {
-    let cheap = [0, 32_768];
-    let costly = [0, 16_384, 49_152];
-    for workers in [16, 32] {
-        let policy = PageMorsels {
-            workers,
-            ..PageMorsels::default()
-        };
-        let mut cost = PageCost::new(65_536);
-        cost.include(30, 65_536);
-        let fetch = policy.needs_offsets(16, iter::repeat_n(cost, 16));
-        let columns = [(10, &cheap[..]), (20, &costly[..])]
-            .into_iter()
-            .map(|(decoded, starts)| PageColumn {
-                decoded,
-                encoded: 0,
-                values: 65_536,
-                starts: Some(starts),
-            });
-        let windows = policy.windows(
-            iter::once(0..65_536).collect(),
-            65_536,
-            16,
-            16 * 65_536,
-            columns,
-            |p| *p,
-        );
-        assert_eq!(fetch, windows.len() > 1);
-        if workers == 16 {
-            assert_eq!(windows.len(), 1);
-        } else {
-            assert_eq!(windows, [0..16_384, 16_384..49_152, 49_152..65_536]);
-        }
-    }
-}
 
 #[test]
 fn nested_windows_preserve_shared_cuts_and_pruned_gaps() -> Result<(), ()> {
@@ -61,67 +23,6 @@ fn nested_windows_preserve_shared_cuts_and_pruned_gaps() -> Result<(), ()> {
         assert!(refined.into_iter().flatten().eq(runs.into_iter().flatten()));
     }
     Ok(())
-}
-
-#[test]
-fn optional_offsets_follow_expansion_and_explicit_sizing() {
-    let mut policy = PageMorsels::default();
-    let mut cost = PageCost::new(32_768);
-    cost.include(64, 32_768);
-    assert!(!policy.needs_offsets(32, iter::once(cost)));
-    policy.target = PageTarget::Values(1024);
-    assert!(policy.needs_offsets(32, iter::once(cost)));
-    cost.include(96, 32_768 * 8);
-    policy.target = PageTarget::Whole;
-    assert!(!policy.needs_offsets(32, iter::once(cost)));
-    policy.target = PageTarget::Adaptive;
-    assert!(policy.needs_offsets(32, iter::once(cost)));
-    // The nested field has no cuts. Its expansion still limits parent rows
-    // when another demanded field supplies an anchor.
-    let columns = [
-        PageColumn {
-            decoded: 64,
-            encoded: 32,
-            values: 32_768,
-            starts: Some(&[0u64, 4096, 8192][..]),
-        },
-        PageColumn {
-            decoded: 96,
-            encoded: 48,
-            values: 32_768 * 8,
-            starts: None,
-        },
-    ];
-    let windows = policy.windows(
-        iter::once(0..32_768).collect(),
-        32_768,
-        32,
-        32 * 32_768,
-        columns.into_iter(),
-        |p| *p,
-    );
-    assert_eq!(windows, [0..4096, 4096..8192, 8192..32_768]);
-}
-
-#[test]
-fn projection_cuts_cover_the_owner_and_share_a_clustered_selection() {
-    for rows in [10_000_000, u64::MAX] {
-        for start in [1, rows - 524_307] {
-            let live = start..start + 524_307;
-            for workers in [2, 3, 8, 64] {
-                let parallelism = ChunkSplits::projection_parallelism(524_307, workers);
-                let windows = ChunkSplits::projection_windows(rows, live.clone(), parallelism);
-                assert_eq!(windows.len(), workers.min(8));
-                let mut cursor = 0;
-                for span in windows {
-                    assert_eq!(span.start, cursor);
-                    assert!(span.start.max(live.start) < span.end.min(live.end));
-                    cursor = span.end;
-                }
-                assert_eq!(cursor, rows);
-            }
-        }
-    }
 }
 
 #[test]

@@ -14,7 +14,7 @@ mod tests;
 
 pub use retention::SegmentCacheTier;
 
-use crate::io::ObjectId;
+use scandal::io::ObjectId;
 
 const DECODED_CACHE_SHARDS: usize = 64;
 

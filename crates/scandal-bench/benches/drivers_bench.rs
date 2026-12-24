@@ -65,9 +65,7 @@ use scandal_bench::{DatasetGen, DatasetKind, ThrottledMetrics, ThrottledObjectSt
 use scandal_iceberg::{PosDeleteSource, PuffinDv};
 use scandal_parquet::{ParquetFile, ParquetSession, ParquetStatsExtractor};
 use scandal_tokio::ObjectStoreDriver;
-use scandal_vortex::{
-    VortexFileNode, VortexKeySpans, VortexLazyTableFile, VortexMergeExt, VortexRun,
-};
+use scandal_vortex::{VortexFileNode, VortexFormat, VortexKeySpans, VortexMergeExt, VortexRun};
 use vortex::VortexSessionDefault;
 use vortex_array::VortexSessionExecute;
 use vortex_array::buffer::BufferHandle;
@@ -2283,11 +2281,43 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
             by_id_path.push((vx_id, vx_obj, vx_sz));
             by_id_path.push((dv_id, dv_obj, dv_sz));
 
-            let lazy_vx = Arc::new(Plan::Lazy(Arc::new(
-                VortexLazyTableFile::new(vx_id, dt.clone(), vx_session.clone())
-                    .with_known_row_count(600_000)
-                    .with_known_file_size(Some(vx_sz)),
-            )));
+            #[derive(Debug)]
+            struct ExactVortexFile {
+                spec: ObjectSpec,
+                format: Arc<VortexFormat>,
+                dtype: DType,
+                rows: u64,
+            }
+            impl LazyNode for ExactVortexFile {
+                fn accepts_root_deletes(&self) -> bool {
+                    true
+                }
+                fn row_domain(&self) -> scandal::RowDomain {
+                    scandal::RowDomain::Exact(self.rows)
+                }
+                fn dtype(&self) -> &DType {
+                    &self.dtype
+                }
+                fn expand<'a>(
+                    &'a self,
+                    request: &'a scandal::format::ExpansionRequest,
+                    io: &'a mut IoContext<'_>,
+                ) -> futures::future::BoxFuture<'a, vortex_error::VortexResult<Arc<Plan>>>
+                {
+                    Box::pin(async move {
+                        use scandal::format::FileFormat as _;
+                        let opened = self.format.open(&self.spec, io).await?.into_node();
+                        opened.expand(request, io).await
+                    })
+                }
+            }
+            let vx_spec = scheduler.object_spec(vx_id).ok_or("vx_id spec")?;
+            let lazy_vx = Arc::new(Plan::Lazy(Arc::new(ExactVortexFile {
+                spec: vx_spec,
+                format: Arc::new(VortexFormat::new(vx_session.clone())),
+                dtype: dt.clone(),
+                rows: 600_000,
+            })));
             children.push(Arc::new(Plan::deleted(
                 lazy_vx,
                 Arc::new(LazyObjectPuffinDvSource {
@@ -2776,13 +2806,13 @@ fn collect_announce_reads(
     match plan {
         Plan::Leaf(leaf) => {
             let rows = RowSet::from_range(0..leaf.row_count());
-            leaf.reads(&rows, out);
+            leaf.reads(&rows, &scandal::plan::ReadBuffers::empty(), out)?;
         }
         Plan::Struct { row_count, fields } => {
             let rows = RowSet::from_range(0..*row_count);
             let masks = cols.to_field_masks(fields.dtype());
             for (_, child) in fields.field_plans(&masks)? {
-                collect_leaf_reads(&child, &rows, out);
+                collect_leaf_reads(&child, &rows, out)?;
             }
         }
         Plan::Zoned { data, .. } | Plan::Indexed { data, .. } | Plan::Visibility { data, .. } => {
@@ -2795,25 +2825,32 @@ fn collect_announce_reads(
         }
         Plan::Dict { codes, values, .. } => {
             let c_rows = RowSet::from_range(0..codes.row_domain().estimated_rows());
-            collect_leaf_reads(codes, &c_rows, out);
+            collect_leaf_reads(codes, &c_rows, out)?;
             let v_rows = RowSet::from_range(0..values.row_domain().estimated_rows());
-            collect_leaf_reads(values, &v_rows, out);
+            collect_leaf_reads(values, &v_rows, out)?;
         }
         _ => {}
     }
     Ok(())
 }
 
-fn collect_leaf_reads(plan: &Plan, rows: &RowSet, out: &mut Vec<IoRequest>) {
+fn collect_leaf_reads(
+    plan: &Plan,
+    rows: &RowSet,
+    out: &mut Vec<IoRequest>,
+) -> vortex::error::VortexResult<()> {
     match plan {
-        Plan::Leaf(leaf) => leaf.reads(rows, out),
+        Plan::Leaf(leaf) => {
+            let _ = leaf.reads(rows, &scandal::plan::ReadBuffers::empty(), out)?;
+        }
         Plan::Dict { codes, values, .. } => {
-            collect_leaf_reads(codes, rows, out);
+            collect_leaf_reads(codes, rows, out)?;
             let v_rows = RowSet::from_range(0..values.row_domain().estimated_rows());
-            collect_leaf_reads(values, &v_rows, out);
+            collect_leaf_reads(values, &v_rows, out)?;
         }
         _ => {}
     }
+    Ok(())
 }
 
 #[cfg(unix)]

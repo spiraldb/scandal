@@ -3,13 +3,14 @@
 
 use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use scandal::compile::CompiledConjunct;
-use scandal::kernel::morsel::{PageCost, PageMorsels};
 use scandal::plan::{ColumnSelection, FieldOrdinal};
 
 use crate::ParquetSchemaMap;
 
+mod morsels;
 mod read;
 
+pub(crate) use morsels::{PageColumn, PageCost, PageMorsels, PageTarget};
 pub(crate) use read::{ChunkIndexes, IndexRead};
 
 /// The leaf columns whose page indexes one scan of a file's surviving row groups reads.

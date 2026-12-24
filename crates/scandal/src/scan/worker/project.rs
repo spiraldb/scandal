@@ -295,7 +295,7 @@ impl ScanWorker {
         Ok(())
     }
 
-    fn start_distinct_dict_values_phase(
+    pub(super) fn start_distinct_dict_values_phase(
         &mut self,
         execution: MorselExecution,
         values_plan: Arc<Plan>,
@@ -304,12 +304,15 @@ impl ScanWorker {
     ) -> VortexResult<()> {
         let val_rows = values_plan.dictionary_value_rows()?;
         let mut reqs = Vec::new();
+        let mut scan_reads = crate::scan::compute::ScanReads::new(buffers, &mut reqs);
         execution.collect_reads(
             self.planner.request.program(),
             &values_plan,
             &val_rows,
-            &mut reqs,
+            &mut scan_reads,
         )?;
+        let revisit = scan_reads.revisit;
+        let before = buffers.len();
         let (carried, missing) = buffers.prepare_reads(reqs);
         if !missing.is_empty() {
             return self.submit_io(
@@ -317,9 +320,23 @@ impl ScanWorker {
                 MorselContinuation::DistinctDictValues {
                     values_plan,
                     key_dtype,
+                    revisit,
                 },
                 missing,
                 carried,
+            );
+        }
+        if revisit {
+            if carried.len() > before {
+                return self.start_distinct_dict_values_phase(
+                    execution,
+                    values_plan,
+                    key_dtype,
+                    &carried,
+                );
+            }
+            vortex_error::vortex_bail!(
+                "Distinct dictionary values leaf requested a revisit without missing inputs"
             );
         }
         self.finish_distinct_dict_values_io(execution, values_plan, key_dtype, &carried)
@@ -350,6 +367,7 @@ impl ScanWorker {
                 MorselContinuation::DistinctDictValues {
                     values_plan,
                     key_dtype,
+                    revisit: false,
                 },
             );
         }

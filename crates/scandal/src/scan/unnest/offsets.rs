@@ -11,7 +11,6 @@ use vortex_buffer::BitBuffer;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use crate::compile::{CompiledConjunct, ScanProgram};
-use crate::io::IoRequest;
 use crate::plan::{ListMapping, Plan, ReadBuffers, RowSet, UnnestSpec};
 use crate::scan::compute::{ComputeSnapshot, MorselExecution, ReadGoal, decode_plan_with_masks};
 
@@ -165,7 +164,7 @@ pub(crate) fn collect_unnest_offsets_reads(
     program: &ScanProgram,
     target: &UnnestListTarget,
     parent_rows: &RowSet,
-    out: &mut Vec<IoRequest>,
+    out: &mut impl crate::scan::compute::DecodeInputCollector,
 ) -> VortexResult<()> {
     let selection = target.mapping.select(parent_rows, target.list_row_count)?;
     if selection.parents.is_empty() {

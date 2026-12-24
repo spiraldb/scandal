@@ -1,23 +1,23 @@
 //! Which page indexes an opened Parquet file keeps, how opening reads them, and how a plan reads
 //! the rest it needs without keeping them.
 
+mod plan;
 mod refinement;
+pub(crate) use plan::{PageIndexPlan, ParquetRequestExt};
 pub(crate) use refinement::PageRefinement;
 
 use std::ops::Range;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use parquet::arrow::arrow_reader::ArrowReaderOptions;
-use parquet::file::metadata::ParquetMetaData;
-use scandal::format::{ExpansionRequest, PageIndexPlan};
+use scandal::format::ExpansionRequest;
 use scandal::io::ObjectSpec;
-use scandal::kernel::morsel::PageMorsels;
 use scandal::plan::{FieldOrdinal, IoContext};
-use vortex_error::{VortexResult, vortex_err};
+use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use super::ParquetFile;
+use crate::page_index::PageMorsels;
 use crate::{
     ChunkIndexes, PageIndexLeaves, PageIndexScan, ParquetMetadataLoader, ParquetSchemaMap,
 };
@@ -40,54 +40,6 @@ impl ParquetFile {
     fn single_leaf(&self, col: FieldOrdinal) -> Option<usize> {
         let range = self.schema_map.leaf_range(col)?;
         (range.end == range.start + 1).then_some(range.start)
-    }
-
-    /// Open an already bound file for one expansion. Only this path can
-    /// omit unused types because its schema is specific to the request.
-    pub(crate) async fn open_for_scan(
-        loader: &ParquetMetadataLoader,
-        preloaded: Option<&Arc<ParquetMetaData>>,
-        request: &ExpansionRequest,
-        session: VortexSession,
-        io: &mut IoContext<'_>,
-    ) -> VortexResult<Self> {
-        let object = io
-            .scheduler()
-            .registration(loader.object_id())
-            .ok_or_else(|| vortex_err!("unregistered Parquet object {:?}", loader.object_id()))?;
-        let (metadata, tail) = match preloaded {
-            Some(footer) => (Arc::clone(footer), None),
-            None => loader.load_footer_with_tail(io).await?,
-        };
-        let file_len = loader.file_len();
-        let request = request.clone();
-        io.compute(move |_| {
-            // Field-table and schema-projected consumers resolve a physical schema
-            // before selecting columns. Null placeholders would change that schema
-            // when the table reorders fields or inserts missing columns.
-            let schema = if request.requires_exact_schema() || request.requires_field_sources() {
-                ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &session)?
-            } else {
-                ParquetSchemaMap::for_scan(
-                    &metadata,
-                    &request.physical_columns(),
-                    request.open_conjuncts(),
-                    &request.schema_hint_columns(),
-                    &session,
-                )?
-            };
-            Ok(Self::from_schema(
-                object,
-                schema,
-                file_len,
-                session,
-                PageIndexes::Leaves {
-                    resident: Vec::new(),
-                    tail: tail.and_then(|tail| Self::before_footer(tail, file_len)),
-                },
-            ))
-        })
-        .await
     }
 
     /// Reads the footer of the file `object`, registering it on `io`'s scheduler: one read when

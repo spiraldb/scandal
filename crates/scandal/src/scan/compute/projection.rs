@@ -13,7 +13,7 @@ use super::{
     PlanPath, masks_for_plan,
 };
 use crate::io::{IoRequest, ReadDependencies};
-use crate::plan::{ColumnSelection, FieldPath, LeafNode, ProjectionReads, ReadBuffers, RowSet};
+use crate::plan::{ColumnSelection, FieldPath, LeafNode, ReadBuffers, ReadDiscovery, RowSet};
 use crate::scan::planner::fields::ProjectInput;
 
 pub(in crate::scan) struct ProjectDependencies {
@@ -43,14 +43,11 @@ struct Collector<'a> {
 }
 
 impl DecodeInputCollector for Collector<'_> {
-    fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, path: &PlanPath) {
-        // ListMetadata::ready checks the complete mapping inputs.
-        let requests = &mut self.inputs.requests;
-        if leaf.has_fixed_inputs() || path.in_list_metadata() {
-            leaf.reads(rows, requests);
-        } else if leaf.projection_reads(rows, self.buffers, requests) == ProjectionReads::Revisit {
+    fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, _: &PlanPath) -> VortexResult<()> {
+        if leaf.reads(rows, self.buffers, &mut self.inputs.requests)? == ReadDiscovery::Revisit {
             self.inputs.revisit = true;
         }
+        Ok(())
     }
 
     fn async_leaf(&mut self, node: impl FnOnce() -> PendingAsyncLeaf) {

@@ -120,7 +120,7 @@ impl Fixture {
             .scheduler
             .object_spec(self.object)
             .ok_or_else(|| vortex_err!("the object is not registered"))?;
-        with_io!(self, io, self.block_on(format.open(&spec, &mut io)))
+        with_io!(self, io, self.block_on(format.open(&spec, &mut io))).map(|f| f.into_node())
     }
 
     pub(super) fn plan(

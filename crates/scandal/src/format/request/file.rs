@@ -222,9 +222,7 @@ impl ExpansionRequest {
 #[cfg(test)]
 mod tests {
     use crate::compile::{EvidenceEvaluator, ScanProgram};
-    use crate::format::{
-        OrderedScanRequirement, PageIndexPlan, ScanHints, ScanRequirements, ZoneRankingHint,
-    };
+    use crate::format::{OrderedScanRequirement, ScanHints, ScanRequirements, ZoneRankingHint};
     use crate::operator::scan::ScanRequest;
     use crate::plan::{
         ColumnSelection, CompareOperator, FieldMapping, FieldOrdinal, FileDefault, PredicateId,
@@ -264,7 +262,6 @@ mod tests {
         let remapped = narrow.physical_request(&table, &file, &projection)?;
         assert!(remapped.requires_exact_schema());
         assert!(!remapped.requires_field_sources());
-        assert_eq!(remapped.page_index_plan(), PageIndexPlan::OnDemand);
         assert!(remapped.accepts_expansion(&file, &file));
         assert!(!remapped.accepts_expansion(
             &file,
@@ -473,7 +470,6 @@ mod tests {
                 let child = make_ordered(col, desc)?;
                 assert!(child.requirements().ordered.is_none());
                 assert!(child.requires_field_sources());
-                assert_eq!(child.page_index_plan(), PageIndexPlan::AtOpen);
             }
         }
 
@@ -486,7 +482,6 @@ mod tests {
         let asc_rowid = make_ordered(5, false)?;
         assert!(asc_rowid.requirements().ordered.is_none());
         assert!(asc_rowid.requires_field_sources());
-        assert_eq!(asc_rowid.page_index_plan(), PageIndexPlan::AtOpen);
         assert!(make_ordered(5, true).is_err());
 
         // Nullable physical struct interleaves struct-level NULLs: only NULL Constant stays Constant.
@@ -562,7 +557,6 @@ mod tests {
         assert!(hinted.hints().zone_order.is_none());
         assert!(hinted.requires_exact_schema());
         assert!(!hinted.requires_field_sources());
-        assert_eq!(hinted.page_index_plan(), PageIndexPlan::OnDemand);
         Ok(())
     }
 }

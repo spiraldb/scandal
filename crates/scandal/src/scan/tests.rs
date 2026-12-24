@@ -49,7 +49,12 @@ impl LeafNode for IoLeaf {
         &self.dtype
     }
 
-    fn reads(&self, _rows: &RowSet, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        _rows: &RowSet,
+        _: &crate::plan::ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<crate::plan::ReadDiscovery> {
         out.push(IoRequest::new(
             ReadTarget {
                 object: self.object,
@@ -61,6 +66,7 @@ impl LeafNode for IoLeaf {
             },
             IoIntent::Fetch(FetchPriority::Normal),
         ));
+        Ok(crate::plan::ReadDiscovery::Complete)
     }
 
     fn decode(

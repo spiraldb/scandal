@@ -517,14 +517,20 @@ impl<K: MergeKey> Merge<K> {
                         };
                         let mut need_more = None;
                         while lists.has_unresolved() {
-                            let resolved_any = selection.resolve_lists(
-                                &self.projection,
-                                &mut lists,
-                                &buffers,
-                                ctx,
-                            )?;
+                            let before = buffers.len();
+                            let resolved_any = if lists.has_unresolved_lists() {
+                                selection.resolve_lists(
+                                    &self.projection,
+                                    &mut lists,
+                                    &buffers,
+                                    ctx,
+                                )?
+                            } else {
+                                false
+                            };
                             lists.clear_unresolved();
-                            let next_reqs = selection.reads(&self.projection, &mut lists)?;
+                            let next_reqs =
+                                selection.reads(&self.projection, &mut lists, &buffers)?;
                             let missing = buffers
                                 .prepare_reads_in_place(next_reqs)
                                 .required()
@@ -533,7 +539,7 @@ impl<K: MergeKey> Merge<K> {
                                 need_more = Some(missing);
                                 break;
                             }
-                            if !resolved_any && lists.has_unresolved() {
+                            if !resolved_any && buffers.len() == before && lists.has_unresolved() {
                                 vortex_error::vortex_bail!(
                                     "merge payload list resolution made no progress"
                                 );

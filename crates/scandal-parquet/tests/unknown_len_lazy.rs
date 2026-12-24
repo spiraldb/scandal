@@ -12,11 +12,11 @@ use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::ParquetMetaDataReader;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
-use scandal::format::{ExpansionRequest, ScanRequirements};
+use scandal::format::{Directory, ExpansionRequest, ScanRequirements};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
-use scandal::plan::{FieldMask, FieldPath, IoContext, LazyNode, Plan, col, eq, gt_eq, lit};
-use scandal_parquet::{ParquetIoPump, ParquetLazyFileNode, ParquetMetadataLoader, ParquetSession};
+use scandal::plan::{FieldMask, IoContext, LazyNode, Plan, col, eq, gt_eq, lit};
+use scandal_parquet::{ParquetFile, ParquetFormat, ParquetIoPump, ParquetSession};
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
@@ -64,7 +64,7 @@ fn table_dtype(id: PType) -> DType {
 
 /// Expands `node` against an in-memory object, returning the plan and the reads it issued.
 fn expand(
-    node: &ParquetLazyFileNode,
+    node: &dyn LazyNode,
     scheduler: &Arc<IoScheduler>,
     file: &Bytes,
 ) -> VortexResult<(Arc<Plan>, usize)> {
@@ -78,7 +78,7 @@ fn expand(
 }
 
 fn expand_with_demand(
-    node: &ParquetLazyFileNode,
+    node: &dyn LazyNode,
     request: ExpansionRequest,
     scheduler: &Arc<IoScheduler>,
     file: &Bytes,
@@ -98,15 +98,21 @@ fn expand_with_demand(
     vortex_bail!("expansion did not finish")
 }
 
-fn scheduler_with(len: Option<u64>) -> (Arc<IoScheduler>, scandal::io::ObjectId) {
+fn scheduler_with(len: Option<u64>) -> (Arc<IoScheduler>, ObjectSpec, scandal::io::ObjectId) {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
-    let id = scheduler.register(ObjectSpec::new(
-        ObjectIdentity::named("ids.parquet"),
-        16,
-        None,
-        len,
-    ));
-    (scheduler, id)
+    let spec = ObjectSpec::new(ObjectIdentity::named("ids.parquet"), 16, None, len);
+    let id = scheduler.register(spec.clone());
+    (scheduler, spec, id)
+}
+
+fn unopened_file(spec: ObjectSpec, dtype: DType) -> VortexResult<Arc<dyn LazyNode>> {
+    let plan = Directory::new(dtype)
+        .unopened(spec, Arc::new(ParquetFormat::new(ParquetSession::new())))
+        .into_plan()?;
+    match plan.as_ref() {
+        Plan::Lazy(node) => Ok(Arc::clone(node)),
+        other => vortex_bail!("expected Plan::Lazy, got {other:?}"),
+    }
 }
 
 #[test]
@@ -115,23 +121,18 @@ fn unknown_length_resolves_in_the_footer_read() -> VortexResult<()> {
     let len = file.len() as u64;
     let dtype = table_dtype(PType::I64);
 
-    let (known_sched, known_id) = scheduler_with(Some(len));
-    let known = ParquetLazyFileNode::new(
-        ParquetMetadataLoader::new(known_id, len),
-        ROWS as u64,
-        dtype.clone(),
-        ParquetSession::new(),
-    );
-    let (known_plan, known_reads) = expand(&known, &known_sched, &file)?;
+    let (known_sched, known_spec, _) = scheduler_with(Some(len));
+    let known = unopened_file(known_spec, dtype.clone())?;
+    let (known_plan, known_reads) = expand(known.as_ref(), &known_sched, &file)?;
 
-    let (sched, id) = scheduler_with(None);
-    let unknown = ParquetLazyFileNode::with_unknown_len(id, dtype, ParquetSession::new());
+    let (sched, spec, id) = scheduler_with(None);
+    let unknown = unopened_file(spec, dtype)?;
     assert_eq!(
         unknown.row_domain().estimated_rows(),
         0,
         "row count is unknown before expansion"
     );
-    let (plan, reads) = expand(&unknown, &sched, &file)?;
+    let (plan, reads) = expand(unknown.as_ref(), &sched, &file)?;
 
     assert_eq!(sched.object_len(id), Some(len));
     assert_eq!(plan.row_domain().estimated_rows(), ROWS as u64);
@@ -146,48 +147,13 @@ fn unknown_length_resolves_in_the_footer_read() -> VortexResult<()> {
 #[test]
 fn unknown_length_file_with_another_schema_is_rejected() -> VortexResult<()> {
     let file = parquet_file()?;
-    let (sched, id) = scheduler_with(None);
-    let node =
-        ParquetLazyFileNode::with_unknown_len(id, table_dtype(PType::I32), ParquetSession::new());
-    let err = expand(&node, &sched, &file).map(|_| ());
+    let (sched, spec, _) = scheduler_with(None);
+    let node = unopened_file(spec, table_dtype(PType::I32))?;
+    let err = expand(node.as_ref(), &sched, &file).map(|_| ());
     assert!(
-        err.as_ref()
-            .is_err_and(|e| e.to_string().contains("does not match the table schema")),
-        "{err:?}"
-    );
-    Ok(())
-}
-
-#[test]
-fn unknown_length_file_projecting_some_columns_fits_the_table() -> VortexResult<()> {
-    // The physical id is I64. Its type can differ when only v is requested.
-    let file = parquet_file()?;
-    let (sched, id) = scheduler_with(None);
-    let node =
-        ParquetLazyFileNode::with_unknown_len(id, table_dtype(PType::I32), ParquetSession::new());
-    let query = ScanRequest::project_masks(
-        node.dtype(),
-        None,
-        &[FieldMask::Exact(FieldPath::from_name("v"))],
-    )?
-    .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
-    let (plan, _) = expand_with_demand(&node, query, &sched, &file)?;
-    assert_eq!(plan.row_domain().estimated_rows(), ROWS as u64);
-
-    // The projection doesn't hide a type mismatch in a column the scan decodes.
-    let (sched, id) = scheduler_with(None);
-    let node =
-        ParquetLazyFileNode::with_unknown_len(id, table_dtype(PType::I32), ParquetSession::new());
-    let query = ScanRequest::project_masks(
-        node.dtype(),
-        None,
-        &[FieldMask::Exact(FieldPath::from_name("id"))],
-    )?
-    .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
-    let err = expand_with_demand(&node, query, &sched, &file).map(|_| ());
-    assert!(
-        err.as_ref()
-            .is_err_and(|e| e.to_string().contains("does not match the table schema")),
+        err.as_ref().is_err_and(|e| e
+            .to_string()
+            .contains("does not match the directory's type")),
         "{err:?}"
     );
     Ok(())
@@ -196,23 +162,23 @@ fn unknown_length_file_projecting_some_columns_fits_the_table() -> VortexResult<
 #[test]
 fn lazy_file_prunes_only_when_the_request_can_compact_rows() -> VortexResult<()> {
     let file = parquet_file()?;
-    let (sched, id) = scheduler_with(None);
+    let (sched, spec, _) = scheduler_with(None);
     let dtype = table_dtype(PType::I64);
     let filter = gt_eq(col("id"), lit(ROWS / 2)).bind(&dtype)?;
     let query = ScanRequest::new(Some(filter), scandal::plan::Emit::project_all(&dtype));
-    let node = ParquetLazyFileNode::with_unknown_len(id, dtype, ParquetSession::new());
+    let node = unopened_file(spec, dtype)?;
 
     // The first row group cannot match. Dropping it would shift the second
     // group's file ordinals under an enclosing delete mask.
     let (pruned, _) = expand_with_demand(
-        &node,
+        node.as_ref(),
         query.for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
         &sched,
         &file,
     )?;
     assert_eq!(pruned.row_domain().estimated_rows(), ROWS as u64 / 2);
     let (aligned, _) = expand_with_demand(
-        &node,
+        node.as_ref(),
         query
             .with_requirements(ScanRequirements {
                 row_address: true,
@@ -243,19 +209,12 @@ fn preloaded_footer_defers_bloom_and_page_reads() -> VortexResult<()> {
     assert!(key.bloom_filter_offset().is_some());
     assert!(key.column_index_range().is_some());
     let len = file.len() as u64;
-    let (sched, id) = scheduler_with(Some(len));
+    let (sched, spec, _) = scheduler_with(Some(len));
     let dtype = table_dtype(PType::I64);
     let filter = eq(col("id"), lit(42_i64)).bind(&dtype)?;
     let query = ScanRequest::new(Some(filter), scandal::plan::Emit::project_all(&dtype))
         .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
-    let node = ParquetLazyFileNode::with_preloaded_footer(
-        id,
-        len,
-        Arc::new(footer),
-        ROWS as u64,
-        dtype,
-        ParquetSession::new(),
-    );
+    let node = ParquetFile::from_metadata(spec, Arc::new(footer), len, ParquetSession::new())?;
     let (plan, reads) = expand_with_demand(&node, query, &sched, &file)?;
     // The footer eliminates group 1. Group 0 still has a legal Bloom probe,
     // so neither its page indexes nor its Bloom filter are needed at open.

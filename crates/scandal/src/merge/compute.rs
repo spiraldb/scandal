@@ -69,18 +69,21 @@ pub(super) fn resolve_key_window<K: MergeKey>(
         carried.merged(new_buffers)
     };
     while lists.has_unresolved() {
+        let before = buffers.len();
         let mut resolved_any = false;
-        for (source, window) in windows.iter().enumerate() {
-            if let Some(window) = window {
-                resolved_any |= MergePlanIo::resolve_plan_lists(
-                    &window.plan,
-                    &window.rows,
-                    &projection.key_mask,
-                    source,
-                    &mut lists,
-                    &buffers,
-                    ctx,
-                )?;
+        if lists.has_unresolved_lists() {
+            for (source, window) in windows.iter().enumerate() {
+                if let Some(window) = window {
+                    resolved_any |= MergePlanIo::resolve_plan_lists(
+                        &window.plan,
+                        &window.rows,
+                        &projection.key_mask,
+                        source,
+                        &mut lists,
+                        &buffers,
+                        ctx,
+                    )?;
+                }
             }
         }
         lists.clear_unresolved();
@@ -94,6 +97,7 @@ pub(super) fn resolve_key_window<K: MergeKey>(
                     window.plan.dtype().is_nullable(),
                     source,
                     &mut lists,
+                    &buffers,
                     &mut next_reqs,
                 )?;
             }
@@ -111,7 +115,7 @@ pub(super) fn resolve_key_window<K: MergeKey>(
                 requests: missing,
             });
         }
-        if !resolved_any && lists.has_unresolved() {
+        if !resolved_any && buffers.len() == before && lists.has_unresolved() {
             vortex_error::vortex_bail!("merge key list resolution made no progress");
         }
     }
@@ -139,7 +143,7 @@ pub(super) fn resolve_key_window<K: MergeKey>(
         let prefixes = overlap.take_prefix(policy, order, ctx)?;
         let selection = MergeSelection::select(prefixes, policy, order, &mut stats, ctx)?;
         let mut payload_lists = MergeListCache::default();
-        let reads = selection.reads(projection, &mut payload_lists)?;
+        let reads = selection.reads(projection, &mut payload_lists, &ReadBuffers::empty())?;
         Some((selection, payload_lists, reads))
     };
     Ok(KeyResolution::Done {

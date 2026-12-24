@@ -2,7 +2,7 @@
 
 use futures::future::BoxFuture;
 use scandal::RowDomain;
-use scandal::format::{ExpansionRequest, FileFormat};
+use scandal::format::{ExpansionRequest, FileFormat, OpenedFile};
 use scandal::io::{ByteRead, ObjectSpec, ReadTarget};
 use scandal::plan::{FieldMask, FieldMaskExt, FieldSource, IoContext, LazyNode, Plan, RowIdLeaf};
 use std::sync::Arc;
@@ -24,7 +24,7 @@ impl FileFormat for SequenceFormat {
         &'a self,
         object: &'a ObjectSpec,
         io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
+    ) -> BoxFuture<'a, VortexResult<OpenedFile>> {
         Box::pin(async move {
             let target = ReadTarget::new(io.bind_object(object)?, ByteRead::range(0, 1));
             let buffers = io.fetch([target]).await?;
@@ -32,7 +32,7 @@ impl FileFormat for SequenceFormat {
                 .get(&target)
                 .ok_or_else(|| vortex_err!("missing seed"))?
                 .as_host()[0];
-            Ok(Arc::new(Sequence::new(u64::from(seed) + self.0)) as Arc<dyn LazyNode>)
+            OpenedFile::reusable(Arc::new(Sequence::new(u64::from(seed) + self.0)))
         })
     }
 }

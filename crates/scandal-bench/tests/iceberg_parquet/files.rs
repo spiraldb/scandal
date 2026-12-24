@@ -164,9 +164,9 @@ impl FileFormat for TransientFormat {
         &'a self,
         _: &'a ObjectSpec,
         io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
+    ) -> BoxFuture<'a, VortexResult<scandal::format::OpenedFile>> {
         let node = TransientNode(self.0.clone(), Arc::clone(io.scheduler()));
-        Box::pin(async move { Ok(Arc::new(node) as Arc<dyn LazyNode>) })
+        Box::pin(async move { scandal::format::OpenedFile::scoped(Arc::new(node)) })
     }
 }
 

@@ -87,21 +87,30 @@ impl ScanWorker {
         buffers: &ReadBuffers,
     ) -> VortexResult<()> {
         let mut reqs = Vec::new();
+        let mut scan_reads = crate::scan::compute::ScanReads::new(buffers, &mut reqs);
         super::unnest::collect_unnest_offsets_reads(
             &execution,
             self.planner.request.program(),
             &target,
             &execution.morsel.live_rows,
-            &mut reqs,
+            &mut scan_reads,
         )?;
+        let revisit = scan_reads.revisit;
+        let before = buffers.len();
         let (carried, missing) = buffers.prepare_reads(reqs);
         if !missing.is_empty() {
             return self.submit_io(
                 execution,
-                MorselContinuation::UnnestOffsets { target },
+                MorselContinuation::UnnestOffsets { target, revisit },
                 missing,
                 carried,
             );
+        }
+        if revisit {
+            if carried.len() > before {
+                return self.start_unnest_offsets_phase(execution, target, &carried);
+            }
+            vortex_bail!("Unnest offsets leaf requested a revisit without missing inputs");
         }
         self.finish_unnest_offsets_io(execution, target, carried)
     }

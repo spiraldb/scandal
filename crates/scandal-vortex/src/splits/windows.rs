@@ -26,15 +26,6 @@ impl ChunkSplits {
         Ok(Self::intersect(&windows, &chunks))
     }
 
-    /// Fixed-size slices relative to each run, for layouts without a chunk map.
-    #[must_use]
-    pub fn fixed(windows: Vec<Range<u64>>, rows: u64, target: Option<u64>) -> Vec<Range<u64>> {
-        if rows <= SELECTIVE_ROWS {
-            return windows;
-        }
-        Self::uniform(windows, target.unwrap_or(0), false)
-    }
-
     fn uniform(windows: Vec<Range<u64>>, target: u64, aligned: bool) -> Vec<Range<u64>> {
         if target == 0 {
             return windows;

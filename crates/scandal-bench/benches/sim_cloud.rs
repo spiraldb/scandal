@@ -93,15 +93,21 @@ impl LeafNode for CloudColumnLeaf {
         &self.dtype
     }
 
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        rows: &RowSet,
+        _: &scandal::plan::ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<scandal::plan::ReadDiscovery> {
         if rows.is_empty() {
-            return;
+            return Ok(scandal::plan::ReadDiscovery::Complete);
         }
         let byte_len = u32::try_from(self.rows * 4).unwrap_or(u32::MAX);
         out.push(IoRequest::new(
             ReadTarget::new(self.object, ByteRead::range(self.offset, byte_len)),
             IoIntent::Fetch(FetchPriority::Normal),
         ));
+        Ok(scandal::plan::ReadDiscovery::Complete)
     }
 
     fn decode(
@@ -1066,7 +1072,7 @@ async fn run_scandal_parquet_once(
         let mut node_io = IoContext::new(&open_scope, &mut open_sess);
         let format = ParquetFormat::new(session.clone());
         let open_fut = async {
-            let node = format.open(&obj_spec, &mut node_io).await?;
+            let node = format.open(&obj_spec, &mut node_io).await?.into_node();
             expand_request(
                 node.as_ref(),
                 session,
@@ -1392,13 +1398,13 @@ fn collect_announce_reads(
     match plan {
         Plan::Leaf(leaf) => {
             let rows = RowSet::from_range(0..leaf.row_count());
-            leaf.reads(&rows, out);
+            leaf.reads(&rows, &scandal::plan::ReadBuffers::empty(), out)?;
         }
         Plan::Struct { row_count, fields } => {
             let rows = RowSet::from_range(0..*row_count);
             let masks = cols.to_field_masks(fields.dtype());
             for (_, child) in fields.field_plans(&masks)? {
-                collect_leaf_reads(&child, &rows, out);
+                collect_leaf_reads(&child, &rows, out)?;
             }
         }
         Plan::Zoned { data, .. } | Plan::Indexed { data, .. } | Plan::Visibility { data, .. } => {
@@ -1411,23 +1417,26 @@ fn collect_announce_reads(
         }
         Plan::Dict { codes, values, .. } => {
             let c_rows = RowSet::from_range(0..codes.row_domain().estimated_rows());
-            collect_leaf_reads(codes, &c_rows, out);
+            collect_leaf_reads(codes, &c_rows, out)?;
             let v_rows = RowSet::from_range(0..values.row_domain().estimated_rows());
-            collect_leaf_reads(values, &v_rows, out);
+            collect_leaf_reads(values, &v_rows, out)?;
         }
         _ => {}
     }
     Ok(())
 }
 
-fn collect_leaf_reads(plan: &Plan, rows: &RowSet, out: &mut Vec<IoRequest>) {
+fn collect_leaf_reads(plan: &Plan, rows: &RowSet, out: &mut Vec<IoRequest>) -> VortexResult<()> {
     match plan {
-        Plan::Leaf(leaf) => leaf.reads(rows, out),
+        Plan::Leaf(leaf) => {
+            let _ = leaf.reads(rows, &scandal::plan::ReadBuffers::empty(), out)?;
+        }
         Plan::Dict { codes, values, .. } => {
-            collect_leaf_reads(codes, rows, out);
+            collect_leaf_reads(codes, rows, out)?;
             let v_rows = RowSet::from_range(0..values.row_domain().estimated_rows());
-            collect_leaf_reads(values, &v_rows, out);
+            collect_leaf_reads(values, &v_rows, out)?;
         }
         _ => {}
     }
+    Ok(())
 }

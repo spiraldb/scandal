@@ -27,13 +27,19 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
             SeekGranularity::Row
         }
 
-        fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+        fn reads(
+            &self,
+            rows: &RowSet,
+            _: &crate::plan::ReadBuffers,
+            out: &mut Vec<IoRequest>,
+        ) -> VortexResult<crate::plan::ReadDiscovery> {
             if !rows.is_empty() {
                 out.push(IoRequest::new(
                     ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len)),
                     IoIntent::Fetch(FetchPriority::Normal),
                 ));
             }
+            Ok(crate::plan::ReadDiscovery::Complete)
         }
 
         fn decode(
@@ -234,11 +240,17 @@ fn wave1_resolved_followup_reads_flush_promptly_despite_ready_unlock_io() -> Vor
         fn dtype(&self) -> &DType {
             self.arr.dtype()
         }
-        fn reads(&self, _rows: &RowSet, out: &mut Vec<IoRequest>) {
+        fn reads(
+            &self,
+            _rows: &RowSet,
+            _: &crate::plan::ReadBuffers,
+            out: &mut Vec<IoRequest>,
+        ) -> VortexResult<crate::plan::ReadDiscovery> {
             out.push(IoRequest::new(
                 self.target,
                 IoIntent::Fetch(FetchPriority::Normal),
             ));
+            Ok(crate::plan::ReadDiscovery::Complete)
         }
         fn decode(
             &self,

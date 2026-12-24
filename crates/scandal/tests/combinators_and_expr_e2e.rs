@@ -138,9 +138,17 @@ impl LeafNode for CountingLeaf {
         self.inner.dtype()
     }
 
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        rows: &RowSet,
+        _: &scandal::plan::ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<scandal::plan::ReadDiscovery> {
         self.reads_count.fetch_add(1, Ordering::Relaxed);
-        self.inner.reads(rows, out);
+        self.inner
+            .reads(rows, &scandal::plan::ReadBuffers::empty(), out)
+            .expect("leaf reads");
+        Ok(scandal::plan::ReadDiscovery::Complete)
     }
 
     fn decode(
@@ -190,9 +198,14 @@ impl LeafNode for MemArrayLeaf {
         self.arr.dtype()
     }
 
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        rows: &RowSet,
+        _: &scandal::plan::ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<scandal::plan::ReadDiscovery> {
         if rows.is_empty() {
-            return;
+            return Ok(scandal::plan::ReadDiscovery::Complete);
         }
         if let Some((obj_id, ref range, ref counter)) = self.obj {
             counter.fetch_add(1, Ordering::Relaxed);
@@ -207,6 +220,7 @@ impl LeafNode for MemArrayLeaf {
                 IoIntent::Fetch(FetchPriority::Normal),
             ));
         }
+        Ok(scandal::plan::ReadDiscovery::Complete)
     }
 
     fn decode(

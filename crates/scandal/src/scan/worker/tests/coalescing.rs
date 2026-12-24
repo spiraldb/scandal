@@ -29,13 +29,19 @@ fn budget_driven_lookahead_coalesces_column_major_chunks_and_leaks_zero_bytes() 
             SeekGranularity::Row
         }
 
-        fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+        fn reads(
+            &self,
+            rows: &RowSet,
+            _: &crate::plan::ReadBuffers,
+            out: &mut Vec<IoRequest>,
+        ) -> VortexResult<crate::plan::ReadDiscovery> {
             if !rows.is_empty() {
                 out.push(IoRequest::new(
                     ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len)),
                     IoIntent::Fetch(FetchPriority::Normal),
                 ));
             }
+            Ok(crate::plan::ReadDiscovery::Complete)
         }
 
         fn decode(
@@ -303,13 +309,19 @@ fn inline_drive_coalesces_cross_morsel_unlock_io_reads_into_one_physical_read() 
             self.arr.dtype()
         }
 
-        fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+        fn reads(
+            &self,
+            rows: &RowSet,
+            _: &crate::plan::ReadBuffers,
+            out: &mut Vec<IoRequest>,
+        ) -> VortexResult<crate::plan::ReadDiscovery> {
             if !rows.is_empty() {
                 out.push(IoRequest::new(
                     ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len)),
                     IoIntent::Fetch(FetchPriority::Normal),
                 ));
             }
+            Ok(crate::plan::ReadDiscovery::Complete)
         }
 
         fn decode(

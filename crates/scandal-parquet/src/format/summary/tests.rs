@@ -32,7 +32,7 @@ use vortex_expr::{cast, col};
 use vortex_functions::expr::list_length;
 
 use crate::metadata::pq_err;
-use crate::{ParquetLazyFileNode, ParquetPlanBuilder, ParquetSchemaMap, ParquetSession};
+use crate::{ParquetPlanBuilder, ParquetSchemaMap, ParquetSession};
 
 use super::ParquetFile;
 use crate::format::PageIndexes;
@@ -437,18 +437,10 @@ fn list_length_sum_counts_null_elements_but_not_empty_or_absent_parents() -> Vor
         );
         if let Some(answer) = answer {
             let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-            let object = scheduler.register(file.object.clone());
-            let lazy = ParquetLazyFileNode::with_preloaded_footer(
-                object,
-                file.file_len,
-                Arc::clone(&file.metadata),
-                file.row_count,
-                file.dtype().clone(),
-                file.session.clone(),
-            );
+            let _ = scheduler.register(file.object.clone());
             let request = ScanRequest::new(None, scandal::plan::Emit::scalar_aggregate(vec![agg]));
             let scan = Scan::builder_with_scheduler(
-                Arc::new(Plan::Lazy(Arc::new(lazy))),
+                Arc::new(Plan::Lazy(Arc::new(file))),
                 request,
                 Arc::clone(&scheduler),
                 ScanOrder::Unordered,

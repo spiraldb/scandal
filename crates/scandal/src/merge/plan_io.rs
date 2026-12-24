@@ -16,7 +16,8 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
 use crate::plan::{
-    ColumnSelection, FieldOrdinal, IoRequest, LeafNode, Plan, PreloadedDeletes, ReadBuffers, RowSet,
+    ColumnSelection, FieldOrdinal, IoRequest, LeafNode, Plan, PreloadedDeletes, ReadBuffers,
+    ReadDiscovery, RowSet,
 };
 use crate::scan::compute::{DecodeCache, DecodeInputCollector, PlanPath};
 
@@ -31,17 +32,24 @@ type RunZones<K> = Vec<(Range<u64>, Option<ZoneKeySpan<K>>)>;
 pub(super) struct MergeListCache {
     caches: Vec<DecodeCache>,
     unresolved: bool,
+    revisit: bool,
 }
 
 impl MergeListCache {
     #[inline]
     pub(super) const fn has_unresolved(&self) -> bool {
+        self.unresolved || self.revisit
+    }
+
+    #[inline]
+    pub(super) const fn has_unresolved_lists(&self) -> bool {
         self.unresolved
     }
 
     #[inline]
     pub(super) fn clear_unresolved(&mut self) {
         self.unresolved = false;
+        self.revisit = false;
     }
 
     fn cache_mut(&mut self, source_idx: usize) -> &mut DecodeCache {
@@ -54,14 +62,21 @@ impl MergeListCache {
 }
 
 struct MergeReadCollector<'a> {
+    buffers: &'a ReadBuffers,
     out: &'a mut Vec<IoRequest>,
     unresolved: &'a mut bool,
+    revisit: &'a mut bool,
     include_struct_validity: bool,
 }
 
 impl DecodeInputCollector for MergeReadCollector<'_> {
-    fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, _: &PlanPath) {
-        leaf.collect_fetches(rows, self.out);
+    fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, _: &PlanPath) -> VortexResult<()> {
+        if leaf.collect_fetches_with_buffers(rows, self.buffers, self.out)?
+            == ReadDiscovery::Revisit
+        {
+            *self.revisit = true;
+        }
+        Ok(())
     }
 
     fn unresolved_list(&mut self) {
@@ -174,10 +189,12 @@ impl MergePlanIo {
             include_struct_validity,
             0,
             &mut lists,
+            &ReadBuffers::empty(),
             out,
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn collect_plan_reads_with_lists(
         plan: &Plan,
         rows: &RowSet,
@@ -185,6 +202,7 @@ impl MergePlanIo {
         include_struct_validity: bool,
         source_idx: usize,
         lists: &mut MergeListCache,
+        buffers: &ReadBuffers,
         out: &mut Vec<IoRequest>,
     ) -> VortexResult<()> {
         if rows.is_empty() {
@@ -192,9 +210,12 @@ impl MergePlanIo {
         }
         let masks = cols.to_field_masks(plan.dtype());
         let mut unresolved = lists.unresolved;
+        let mut revisit = lists.revisit;
         let mut collector = MergeReadCollector {
+            buffers,
             out,
             unresolved: &mut unresolved,
+            revisit: &mut revisit,
             include_struct_validity,
         };
         lists.cache_mut(source_idx).collect_inputs(
@@ -207,6 +228,7 @@ impl MergePlanIo {
             &mut collector,
         )?;
         lists.unresolved = unresolved;
+        lists.revisit = revisit;
         Ok(())
     }
 

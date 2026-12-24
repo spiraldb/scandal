@@ -6,7 +6,7 @@
 //! underflow), `Dict` / `RunEnd` / `BitPacked` direct encoded probing, and `FSST` sparse scalar
 //! decode vs dense L1 `VarBinView` decode (since `FSST` symbol codes are NOT order-preserving).
 
-#[cfg(any(feature = "probe", test))]
+#[cfg(feature = "probe")]
 pub(crate) mod dynamic_key;
 mod fsst;
 mod key;

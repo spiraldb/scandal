@@ -28,8 +28,14 @@ fn late_materialization_skips_projection_io_on_filtered_morsels() {
             &self.dtype
         }
 
-        fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {
+        fn reads(
+            &self,
+            _rows: &RowSet,
+            _: &crate::plan::ReadBuffers,
+            _out: &mut Vec<IoRequest>,
+        ) -> VortexResult<crate::plan::ReadDiscovery> {
             self.reads_called.fetch_add(1, Ordering::Relaxed);
+            Ok(crate::plan::ReadDiscovery::Complete)
         }
 
         fn decode(

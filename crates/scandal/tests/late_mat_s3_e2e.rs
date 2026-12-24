@@ -132,9 +132,14 @@ impl LeafNode for SyntheticSegmentLeaf {
         self.arr.dtype()
     }
 
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        rows: &RowSet,
+        _: &scandal::plan::ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<scandal::plan::ReadDiscovery> {
         if rows.is_empty() {
-            return;
+            return Ok(scandal::plan::ReadDiscovery::Complete);
         }
         self.reads_requested.fetch_add(1, Ordering::Relaxed);
         let byte_len = u32::try_from(self.byte_range.end.saturating_sub(self.byte_range.start))
@@ -146,6 +151,7 @@ impl LeafNode for SyntheticSegmentLeaf {
             ),
             IoIntent::Fetch(FetchPriority::Normal),
         ));
+        Ok(scandal::plan::ReadDiscovery::Complete)
     }
 
     fn decode(

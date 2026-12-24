@@ -6,8 +6,8 @@ use vortex_error::{VortexResult, vortex_bail};
 use vortex_layout::layouts::dict::Dict;
 use vortex_layout::{LayoutId, LayoutRef};
 
+use crate::cache::SegmentCacheTier;
 use scandal::PinnedArcKey;
-use scandal::cache::SegmentCacheTier;
 use scandal::plan::Plan;
 
 use crate::registry::{DictCacheKey, VortexLayoutLowerer, VortexLowerCx};

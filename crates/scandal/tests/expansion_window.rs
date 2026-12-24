@@ -15,7 +15,7 @@ use futures::future::BoxFuture;
 use scandal::RowDomain;
 use scandal::compile::ZoneStats;
 use scandal::compile::evidence::ZoneFacts;
-use scandal::format::ExpansionRequest;
+use scandal::format::{Directory, ExpansionRequest, FileFormat, OpenedFile, SubtreeDemand};
 use scandal::io::{
     ByteRead, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectSpec,
     PhysicalReadResult, ReadBatchStep, ReadTarget,
@@ -23,7 +23,8 @@ use scandal::io::{
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanRequest, ScanWorkerProgress};
 use scandal::plan::{
     BoundExpression, CompareOperator, DecodeContext, Emit, IoContext, LazyNode, LeafNode,
-    MetadataSource, Plan, ReadBuffers, RowSet, ZoneBounds, ZoneSource, dynamic, root,
+    PartitionRowIndex, PartitionSource, Plan, ReadBuffers, RowSet, ZoneBounds, ZoneSource, dynamic,
+    root,
 };
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
@@ -39,49 +40,75 @@ static ID: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
 
 #[derive(Debug)]
 struct File {
+    spec: ObjectSpec,
     footer: ReadTarget,
     expansion_ns: Arc<AtomicU64>,
     opened: Arc<[AtomicU64; 2]>,
 }
 
-impl LazyNode for File {
-    fn metadata_source(&self) -> Option<&dyn MetadataSource> {
-        Some(self)
+#[derive(Debug)]
+struct FileFormatAdapter {
+    footer: ReadTarget,
+    expansion_ns: Arc<AtomicU64>,
+    opened: Arc<[AtomicU64; 2]>,
+}
+
+impl FileFormat for FileFormatAdapter {
+    fn open<'a>(
+        &'a self,
+        _: &'a ObjectSpec,
+        io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<OpenedFile>> {
+        Box::pin(async move {
+            let buffers = io.fetch([self.footer]).await?;
+            let page = open_page(
+                self.footer,
+                buffers.get(&self.footer).expect("footer"),
+                &self.expansion_ns,
+                &self.opened,
+            );
+            OpenedFile::scoped(Arc::new(Opened(page)))
+        })
+    }
+}
+
+#[derive(Debug)]
+struct IndexedFiles {
+    children: Vec<Arc<Plan>>,
+}
+
+impl PartitionSource for IndexedFiles {
+    fn partition_count(&self) -> usize {
+        self.children.len()
     }
 
     fn dtype(&self) -> &DType {
         &ID
     }
 
-    fn row_domain(&self) -> RowDomain {
-        RowDomain::Exact(1)
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
+        Some(self)
     }
 
-    fn expand<'a>(
-        &'a self,
-        _: &'a ExpansionRequest,
-        io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        Box::pin(async move {
-            let buffers = io.fetch([self.footer]).await?;
-            Ok(self.open(buffers.get(&self.footer).expect("footer")))
-        })
+    fn partition_descriptor(&self, ordinal: usize) -> Option<Arc<dyn LazyNode>> {
+        match self.children.get(ordinal)?.as_ref() {
+            Plan::Lazy(node) => Some(Arc::clone(node)),
+            _ => None,
+        }
+    }
+
+    fn partition_plan(&self, idx: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
+        Ok(Arc::clone(&self.children[idx]))
     }
 }
 
-// The footer is independent of the current predicate. Publish its result
-// separately so the worker can overlap discovery while waiting for feedback.
-impl MetadataSource for File {
-    fn load<'a>(
-        &'a self,
-        io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
-        Box::pin(async move {
-            let buffers = io.fetch([self.footer]).await?;
-            let page = self.open(buffers.get(&self.footer).expect("footer"));
-            let loaded: Arc<dyn LazyNode> = Arc::new(Opened(page));
-            Ok(loaded)
-        })
+impl PartitionRowIndex for IndexedFiles {
+    fn row_count(&self) -> u64 {
+        self.children.len() as u64
+    }
+
+    fn partition_row_range(&self, idx: usize) -> std::ops::Range<u64> {
+        (idx as u64)..(idx as u64 + 1)
     }
 }
 
@@ -106,18 +133,41 @@ impl LazyNode for Opened {
     }
 }
 
+fn open_page(
+    footer: ReadTarget,
+    buf: &BufferHandle,
+    expansion_ns: &AtomicU64,
+    opened: &[AtomicU64; 2],
+) -> Arc<Plan> {
+    let start = Instant::now();
+    let offset = u64::from(buf.as_host().as_slice()[0]) * 2 + 1;
+    let page = ReadTarget::new(footer.object, ByteRead::range(offset, 1));
+    let plan = Arc::new(Plan::Leaf(Arc::new(Page(page))));
+    expansion_ns.fetch_add(
+        u64::try_from(start.elapsed().as_nanos()).expect("duration"),
+        Ordering::Relaxed,
+    );
+    opened[usize::from(offset / 2 >= KEEP)].fetch_add(1, Ordering::Relaxed);
+    plan
+}
+
 impl File {
     fn open(&self, footer: &BufferHandle) -> Arc<Plan> {
-        let start = Instant::now();
-        let offset = u64::from(footer.as_host().as_slice()[0]) * 2 + 1;
-        let page = ReadTarget::new(self.footer.object, ByteRead::range(offset, 1));
-        let plan = Arc::new(Plan::Leaf(Arc::new(Page(page))));
-        self.expansion_ns.fetch_add(
-            u64::try_from(start.elapsed().as_nanos()).expect("duration"),
-            Ordering::Relaxed,
-        );
-        self.opened[usize::from(offset / 2 >= KEEP)].fetch_add(1, Ordering::Relaxed);
-        plan
+        open_page(self.footer, footer, &self.expansion_ns, &self.opened)
+    }
+
+    fn into_unopened_plan(self) -> VortexResult<Arc<Plan>> {
+        Directory::new(ID.clone())
+            .with_unopened_rows(1)
+            .unopened(
+                self.spec,
+                Arc::new(FileFormatAdapter {
+                    footer: self.footer,
+                    expansion_ns: self.expansion_ns,
+                    opened: self.opened,
+                }),
+            )
+            .into_plan()
     }
 }
 
@@ -133,13 +183,19 @@ impl LeafNode for Page {
         1
     }
 
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        rows: &RowSet,
+        _: &scandal::plan::ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<scandal::plan::ReadDiscovery> {
         if !rows.is_empty() {
             out.push(IoRequest::new(
                 self.0,
                 IoIntent::Fetch(FetchPriority::Normal),
             ));
         }
+        Ok(scandal::plan::ReadDiscovery::Complete)
     }
 
     fn decode(
@@ -182,8 +238,10 @@ fn run(window: usize, arrival: usize, sample: usize) -> VortexResult<()> {
     let opened = Arc::new(<[AtomicU64; 2]>::default());
     let mut files = Vec::new();
     for id in 0..FILES as u64 {
-        let object = io.register(ObjectSpec::nvme(format!("mem://file/{id}"), Some(256)));
+        let spec = ObjectSpec::nvme(format!("mem://file/{id}"), Some(256));
+        let object = io.register(spec.clone());
         let file = File {
+            spec,
             footer: ReadTarget::new(object, ByteRead::range(2 * id, 1)),
             opened: Arc::clone(&opened),
             expansion_ns: Arc::clone(&expansion_ns),
@@ -248,8 +306,7 @@ fn run(window: usize, arrival: usize, sample: usize) -> VortexResult<()> {
         }
     } else {
         for file in files {
-            let data = Arc::new(Plan::Lazy(Arc::new(file)));
-            children.push(data);
+            children.push(file.into_unopened_plan()?);
         }
     }
     let ready = Arc::new(AtomicBool::new(arrival == 0));
@@ -266,11 +323,13 @@ fn run(window: usize, arrival: usize, sample: usize) -> VortexResult<()> {
         root(),
     );
     let request = ScanRequest::new(Some(filter.bind(&ID)?), Emit::project_all(&ID));
+    let root_data = if window == 0 {
+        Plan::from_partitions(ID.clone(), children)
+    } else {
+        Plan::from_partition_source(Arc::new(IndexedFiles { children }))
+    };
     let scan = Scan::builder_with_scheduler(
-        Arc::new(Plan::zoned(
-            Plan::from_partitions(ID.clone(), children),
-            manifest,
-        )),
+        Arc::new(Plan::zoned(root_data, manifest)),
         request,
         Arc::clone(&io),
         ScanOrder::Unordered,

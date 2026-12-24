@@ -9,7 +9,6 @@ use std::sync::{Arc, OnceLock};
 
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use bytes::Bytes;
-use futures::future::BoxFuture;
 use parquet::DecodeResult;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::errors::ParquetError;
@@ -23,13 +22,11 @@ use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
-use scandal::cache::PlanCacheIdentity;
 use scandal::compile::CompiledConjunct;
-use scandal::format::{ExpansionRequest, FetchDecode, FooterLayout, ResidentBytes};
-use scandal::io::{ByteRead, FetchPriority, ObjectId, ObjectIdentity, ReadTarget};
-use scandal::plan::{ColumnSelection, FieldMaskExt, FieldOrdinal, IoContext, LazyNode, Plan};
+use scandal::format::{FetchDecode, FooterLayout, ResidentBytes};
+use scandal::io::{ByteRead, FetchPriority, ObjectId, ReadTarget};
+use scandal::plan::{ColumnSelection, FieldMaskExt, FieldOrdinal, IoContext};
 
-use super::ParquetFile;
 use super::page_index::{ChunkIndexes, PageIndexLeaves, PageIndexScan};
 use super::stats::ParquetStatsExtractor;
 
@@ -1117,187 +1114,5 @@ impl ParquetMetadataLoader {
             .await?;
 
         Ok((enriched, schema_map, surviving_rgs))
-    }
-}
-
-/// A scheduler-bound file that opens its footer at expansion and delegates planning
-/// to the same path as an already opened [`ParquetFile`].
-#[derive(Debug)]
-pub struct ParquetLazyFileNode {
-    object_id: ObjectId,
-    /// `None` until the object's length is known; resolved on expansion.
-    loader: Option<ParquetMetadataLoader>,
-    preloaded_footer: Option<Arc<ParquetMetaData>>,
-    object_identity: Option<ObjectIdentity>,
-    row_count: u64,
-    exact_rows: bool,
-    dtype: DType,
-    session: VortexSession,
-}
-
-impl ParquetLazyFileNode {
-    /// Like [`Self::new`], with an exact physical row count from the caller's metadata.
-    #[must_use]
-    pub fn new_exact(
-        loader: ParquetMetadataLoader,
-        row_count: u64,
-        dtype: DType,
-        session: VortexSession,
-    ) -> Self {
-        let mut node = Self::new(loader, row_count, dtype, session);
-        node.exact_rows = true;
-        node
-    }
-
-    /// Creates a lazy file with a row estimate. Use [`Self::new_exact`] for splitting.
-    #[must_use]
-    pub fn new(
-        loader: ParquetMetadataLoader,
-        row_count: u64,
-        dtype: DType,
-        session: VortexSession,
-    ) -> Self {
-        Self {
-            object_id: loader.object_id,
-            loader: Some(loader),
-            preloaded_footer: None,
-            object_identity: None,
-            row_count,
-            exact_rows: false,
-            dtype,
-            session,
-        }
-    }
-
-    /// Creates a `ParquetLazyFileNode` with an already-parsed footer, skipping the footer I/O
-    /// and Thrift parse during expansion. Page indexes remain optional.
-    #[must_use]
-    pub fn with_preloaded_footer(
-        object_id: ObjectId,
-        file_len: u64,
-        metadata: Arc<ParquetMetaData>,
-        row_count: u64,
-        dtype: DType,
-        session: VortexSession,
-    ) -> Self {
-        Self {
-            object_id,
-            loader: Some(ParquetMetadataLoader::new(object_id, file_len)),
-            exact_rows: u64::try_from(metadata.file_metadata().num_rows()) == Ok(row_count),
-            preloaded_footer: Some(metadata),
-            object_identity: None,
-            row_count,
-            dtype,
-            session,
-        }
-    }
-
-    /// A lazy file whose length and row count are not known yet, as for a file in a listing. The
-    /// length is resolved on expansion with the footer's first read; until then the node reports
-    /// zero rows. `dtype` must be the file's schema.
-    #[must_use]
-    pub fn with_unknown_len(object_id: ObjectId, dtype: DType, session: VortexSession) -> Self {
-        Self {
-            object_id,
-            loader: None,
-            preloaded_footer: None,
-            object_identity: None,
-            row_count: 0,
-            exact_rows: false,
-            dtype,
-            session,
-        }
-    }
-
-    /// Attaches a physical storage [`ObjectIdentity`] for KV caching across lazy file opens.
-    #[must_use]
-    pub fn with_object_identity(mut self, identity: ObjectIdentity) -> Self {
-        self.object_identity = Some(identity);
-        self
-    }
-
-    /// Attaches an optional physical storage [`ObjectIdentity`] for KV caching.
-    #[must_use]
-    pub fn with_object_identity_opt(mut self, identity: Option<ObjectIdentity>) -> Self {
-        self.object_identity = identity;
-        self
-    }
-}
-
-impl LazyNode for ParquetLazyFileNode {
-    fn accepts_root_deletes(&self) -> bool {
-        true
-    }
-
-    fn row_domain(&self) -> scandal::RowDomain {
-        if self.exact_rows {
-            scandal::RowDomain::Exact(self.row_count)
-        } else {
-            scandal::RowDomain::Estimated(self.row_count)
-        }
-    }
-
-    fn dtype(&self) -> &DType {
-        &self.dtype
-    }
-
-    fn cache_identity(&self) -> Option<PlanCacheIdentity> {
-        let object = self.object_identity.clone()?;
-        // `ParquetLazyFileNode` may be constructed before footer open with a placeholder
-        // `row_count` (e.g. `1`), so tag the whole-file lazy boundary explicitly (`0..0` +
-        // `"lazy_whole_file"`) so it never collides with row-group window `0..1` and remains
-        // stable across lazy opens.
-        Some(
-            PlanCacheIdentity::new("parquet", object, 0..0).with_extra(b"lazy_whole_file".to_vec()),
-        )
-    }
-
-    fn expand<'a>(
-        &'a self,
-        request: &'a ExpansionRequest,
-        io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        Box::pin(async move {
-            let scope = io.child_scope();
-            let mut session = scope.session();
-            let mut io = IoContext::new(&scope, &mut session);
-            let resolved;
-            let loader = match &self.loader {
-                Some(loader) => loader,
-                None => {
-                    resolved = ParquetMetadataLoader::resolve(self.object_id, &mut io).await?;
-                    &resolved
-                }
-            };
-            let file = ParquetFile::open_for_scan(
-                loader,
-                self.preloaded_footer.as_ref(),
-                request,
-                self.session.clone(),
-                &mut io,
-            )
-            .await?;
-            // A listed file's schema was taken from another file: hold it to that schema.
-            if self.loader.is_none() {
-                vortex_ensure!(
-                    request.accepts_expansion(&self.dtype, file.dtype()),
-                    "Parquet file schema {} does not match the table schema {}",
-                    file.dtype(),
-                    self.dtype
-                );
-            }
-            if request.can_answer_from_metadata(&file) {
-                return Ok(Arc::new(Plan::Lazy(Arc::new(file))));
-            }
-            let plan = file
-                .plan_bound(
-                    self.object_id,
-                    request,
-                    &mut io,
-                    self.object_identity.clone(),
-                )
-                .await?;
-            Ok(plan.into_plan(request))
-        })
     }
 }

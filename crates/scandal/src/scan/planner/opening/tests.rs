@@ -15,12 +15,97 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_expr::bound::{and, get_item, lit, lt};
 
-use super::{OpeningEvidence, PrunedWindows, ZoneDemand, ZoneInputs, ZonePart};
-use crate::compile::evidence::{ProofColumn, ZoneTable};
+use super::{OpeningEvidence, PrunedWindows, ZoneDemand, ZoneInputs};
+use crate::compile::evidence::{ProofColumn, ZoneFacts, ZoneTable};
 use crate::compile::{EvidenceEvaluator, ScanProgram, ZoneStats};
 use crate::io::{IoLimits, IoScheduler};
 use crate::plan::{BoundFieldExt, ColumnSelection, FieldOrdinal, IoContext};
 use crate::scan::EvidencePolicy;
+
+struct TestPart {
+    rows: std::ops::Range<u64>,
+    resident: bool,
+}
+
+async fn resolve_test_parts<F, Fut>(
+    demand: &ZoneDemand<'_>,
+    rows: u64,
+    input: &BoundExpression,
+    parts: &[TestPart],
+    io: &mut IoContext<'_>,
+    load: F,
+) -> VortexResult<Option<ProofColumn>>
+where
+    F: Fn(bool) -> Fut,
+    Fut: Future<Output = VortexResult<Option<Arc<dyn ZoneTable>>>>,
+{
+    use vortex_array::VortexSessionExecute;
+
+    let mut pending: Vec<usize> = (0..parts.len())
+        .filter(|&i| {
+            (parts[i].resident || demand.policy() != EvidencePolicy::SkipOptionalEvidence)
+                && demand.live().overlaps_range(parts[i].rows.clone())
+        })
+        .collect();
+    if pending.is_empty() {
+        return Ok(None);
+    }
+    pending.sort_by_key(|&i| !parts[i].resident);
+    let width = demand.width().min(pending.len());
+    let session = demand.session();
+    let mut decoded: Vec<_> = IoContext::try_collect_children(pending, width, |i| {
+        let part = &parts[i];
+        let task = load(part.resident);
+        let io = &*io;
+        let session = session.clone();
+        async move {
+            let stats = if let Some(table) = task.await? {
+                Some(
+                    io.compute(move |_| table.stats(&mut session.create_execution_ctx()))
+                        .await?,
+                )
+            } else {
+                None
+            };
+            Ok::<_, vortex_error::VortexError>((part.rows.clone(), stats))
+        }
+    })
+    .await?;
+    let input = input.clone();
+    io.compute(move |_| {
+        decoded.sort_by_key(|(span, _)| span.start);
+        let mut cursor = 0;
+        let mut bounds = Vec::new();
+        let mut stats = Vec::new();
+        for (span, table) in decoded {
+            let Some(table) = table else { continue };
+            if span.start > cursor {
+                bounds.push(cursor..span.start);
+                stats.push(None);
+            }
+            cursor = span.start;
+            for zone in table.iter() {
+                let end = cursor.saturating_add(4).min(span.end);
+                bounds.push(cursor..end);
+                stats.push(zone.clone());
+                cursor = end;
+            }
+        }
+        if stats.is_empty() {
+            return Ok(None);
+        }
+        if cursor < rows {
+            bounds.push(cursor..rows);
+            stats.push(None);
+        }
+        Ok(Some(ProofColumn::Facts(Arc::new(ZoneFacts::column(
+            ZoneBounds::Ragged(bounds.into()),
+            input,
+            stats,
+        )?))))
+    })
+    .await
+}
 
 #[derive(Default)]
 struct Maps {
@@ -69,26 +154,23 @@ impl ZoneInputs for Maps {
             .filter(|span| !self.gap || span.start != 3)
             .map(|rows| {
                 let hot = resident || (self.has_resident_parts(id) && rows.start == 3);
-                ZonePart {
+                TestPart {
                     rows,
-                    zone_rows: 4,
                     resident: hot,
-                    table: hot,
                 }
             })
             .collect();
-        demand
-            .resolve(10, input, &parts, io, |&hot, _| async move {
-                if !hot {
-                    self.reads.fetch_add(1, Ordering::Relaxed);
-                }
-                if self.fail {
-                    return Err(vortex_err!("broken table"));
-                }
-                let table = Table::new(vec![(7, (!resident).then_some(9))]);
-                Ok(Some(Arc::new(table) as Arc<dyn ZoneTable>))
-            })
-            .await
+        resolve_test_parts(demand, 10, input, &parts, io, |hot| async move {
+            if !hot {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+            }
+            if self.fail {
+                return Err(vortex_err!("broken table"));
+            }
+            let table = Table::new(vec![(7, (!resident).then_some(9))]);
+            Ok(Some(Arc::new(table) as Arc<dyn ZoneTable>))
+        })
+        .await
     }
 }
 

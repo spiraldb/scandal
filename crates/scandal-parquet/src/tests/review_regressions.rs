@@ -342,7 +342,7 @@ fn shredded_pack_mixed_offset_index_fragmented_bitmap() -> VortexResult<()> {
 
     // Serve ONLY the exact ranges planned by `pack.reads`.
     let mut reqs = Vec::new();
-    pack.reads(&rows, &mut reqs);
+    pack.reads(&rows, &scandal::plan::ReadBuffers::empty(), &mut reqs)?;
     let entries = reqs
         .into_iter()
         .map(|r| {
@@ -1038,7 +1038,7 @@ fn shredded_pack_windowed_cached_dict_and_unfetched_prefix_pages() -> VortexResu
     let decode_exact =
         |leaf: &dyn LeafNode, rows: &RowSet| -> VortexResult<vortex_array::ArrayRef> {
             let mut reqs = Vec::new();
-            leaf.reads(rows, &mut reqs);
+            leaf.reads(rows, &scandal::plan::ReadBuffers::empty(), &mut reqs)?;
             let entries = reqs
                 .into_iter()
                 .map(|r| {

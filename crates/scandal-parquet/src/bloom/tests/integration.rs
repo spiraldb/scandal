@@ -26,7 +26,7 @@ use scandal::plan::{
 use crate::format::ParquetFile;
 use crate::metadata::pq_err;
 use crate::tests::run_sans_io;
-use crate::{ParquetBloomStore, ParquetLazyFileNode, ParquetSession, ParquetZoneSource};
+use crate::{ParquetBloomStore, ParquetFormat, ParquetSession, ParquetZoneSource};
 
 const ROWS_PER_GROUP: usize = 4;
 const GROUPS: usize = 3;
@@ -342,11 +342,15 @@ fn selective_lazy_open_preserves_reordered_physical_schema() -> VortexResult<()>
         ),
         Nullability::NonNullable,
     );
-    let node: Arc<dyn LazyNode> = Arc::new(ParquetLazyFileNode::with_unknown_len(
-        file.scheduler.register(file.spec.clone()),
-        file.dtype(),
-        ParquetSession::new(),
-    ));
+    let plan = scandal::format::Directory::new(file.dtype())
+        .unopened(
+            file.spec.clone(),
+            Arc::new(ParquetFormat::new(ParquetSession::new())),
+        )
+        .into_plan()?;
+    let Plan::Lazy(node) = plan.as_ref() else {
+        vortex_error::vortex_bail!("expected Plan::Lazy");
+    };
     let request = ScanRequest::project_columns(
         &table,
         None,
@@ -360,7 +364,7 @@ fn selective_lazy_open_preserves_reordered_physical_schema() -> VortexResult<()>
     let (plan, _, _) = run_sans_io(
         &file.scheduler,
         &file.bytes,
-        request.expand_table_file(&table, &node, &mut io),
+        request.expand_table_file(&table, node, &mut io),
     )?;
     assert_eq!(plan.dtype(), &table);
     assert_eq!(plan.row_domain().estimated_rows(), 12);

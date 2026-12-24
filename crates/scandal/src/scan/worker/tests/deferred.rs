@@ -4,8 +4,8 @@ use crate::plan::PartitionSequence;
 use crate::scan::frontier::PartitionRun;
 use crate::scan::{InlineExecutor, ScanWorkerProgress};
 
-mod metadata;
-mod traversal;
+pub(crate) mod metadata;
+pub(crate) mod traversal;
 
 /// A directory knows the number of partitions but no physical offsets.
 #[derive(Debug)]

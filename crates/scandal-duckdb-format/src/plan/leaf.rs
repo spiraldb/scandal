@@ -7,7 +7,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::io::{ByteRead, FetchPriority, IoIntent, IoRequest, ObjectId, ReadTarget};
 use scandal::plan::{
     DecodeContext, FieldMask, FieldMaskExt, FieldOrdinal, FieldSource, KeySlice, LeafNode, Plan,
-    ReadBuffers, RowSet, SeekGranularity, SortOrder,
+    ReadBuffers, ReadDiscovery, RowSet, SeekGranularity, SortOrder,
 };
 use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
@@ -205,16 +205,21 @@ impl LeafNode for DuckDbColumnLeaf {
         SeekGranularity::Row
     }
 
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+    fn reads(
+        &self,
+        rows: &RowSet,
+        _buffers: &ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<ReadDiscovery> {
         let blocks = self.collect_required_blocks(rows);
         for block_id in blocks {
-            if let Ok((_, target)) = self.block_target(block_id) {
-                out.push(IoRequest::new(
-                    target,
-                    IoIntent::Fetch(FetchPriority::Normal),
-                ));
-            }
+            let (_, target) = self.block_target(block_id)?;
+            out.push(IoRequest::new(
+                target,
+                IoIntent::Fetch(FetchPriority::Normal),
+            ));
         }
+        Ok(ReadDiscovery::Complete)
     }
 
     fn decode(

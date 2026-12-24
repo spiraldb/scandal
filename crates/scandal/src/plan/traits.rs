@@ -113,12 +113,12 @@ pub struct KeySlice<'a> {
     pub len: usize,
 }
 
-/// Whether projection input discovery must run again before decode.
+/// Whether leaf input discovery must run again before decode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProjectionReads {
+pub enum ReadDiscovery {
     /// The declared fetches and resident buffers suffice for decode.
     Complete,
-    /// Inspect the requested buffers on the next projection pass.
+    /// Inspect the requested buffers on the next input discovery pass.
     Revisit,
 }
 
@@ -158,32 +158,20 @@ pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
     fn has_fixed_inputs(&self) -> bool {
         false
     }
-    /// Append the physical inputs needed to decode `rows`. Describe each
-    /// required buffer with a fetch. Scan, Merge and Probe ignore hints here,
-    /// even when a hint names the same target and placement as a fetch.
-    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>);
-
-    /// Append all fetches for a predicate or speculative scan read.
-    /// [`Self::decode`] must work after one round of fetches. A leaf can match
-    /// earlier reads when no part is buffered. Fixed inputs and list metadata
-    /// always use [`Self::reads`].
-    fn scan_reads(&self, rows: &RowSet, _buffers: &ReadBuffers, out: &mut Vec<IoRequest>) {
-        self.reads(rows, out);
-    }
-
-    /// Discover row-dependent projection inputs on the compute executor.
-    /// Return [`ProjectionReads::Revisit`] only when a missing fetch must
-    /// complete before further dependencies can be determined. Hints are
-    /// ignored. Other consumers still require a complete [`Self::reads`] list.
-    fn projection_reads(
+    /// Append the physical inputs needed to decode `rows`, consulting any
+    /// already-resident `buffers`. Describe each required buffer with a fetch.
+    /// Scan, Merge and Probe ignore hints here, even when a hint names the same
+    /// target and placement as a fetch.
+    ///
+    /// Return [`ReadDiscovery::Revisit`] only when a missing fetch must complete
+    /// before further dependencies can be determined (for example inspecting a
+    /// Parquet data page header to skip an unreferenced dictionary page).
+    fn reads(
         &self,
         rows: &RowSet,
         buffers: &ReadBuffers,
         out: &mut Vec<IoRequest>,
-    ) -> ProjectionReads {
-        self.scan_reads(rows, buffers, out);
-        ProjectionReads::Complete
-    }
+    ) -> VortexResult<ReadDiscovery>;
 
     fn decode(
         &self,
@@ -210,18 +198,33 @@ impl dyn LeafNode {
     /// Filter only this leaf's additions before pricing, cache lookup or
     /// deduplication. A hint must never strengthen a fetch's alignment or
     /// retention requirements. The planner can still speculate on fetches.
-    pub(crate) fn collect_fetches(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+    pub(crate) fn collect_fetches(
+        &self,
+        rows: &RowSet,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<ReadDiscovery> {
+        self.collect_fetches_with_buffers(rows, &ReadBuffers::empty(), out)
+    }
+
+    /// Filter only this leaf's additions using resident `buffers`.
+    pub(crate) fn collect_fetches_with_buffers(
+        &self,
+        rows: &RowSet,
+        buffers: &ReadBuffers,
+        out: &mut Vec<IoRequest>,
+    ) -> VortexResult<ReadDiscovery> {
         let start = out.len();
-        self.reads(rows, out);
+        let discovery = self.reads(rows, buffers, out)?;
         out.extract_if(start.., |req| !req.intent.delivers_completion())
             .for_each(drop);
+        Ok(discovery)
     }
 }
 
 /// Request-independent metadata discovery. Loading must preserve the node's
 /// schema, physical row identity and expansion scope. The returned node may
 /// refine an estimate but must not offer another metadata load.
-pub trait MetadataSource: Send + Sync + fmt::Debug {
+pub(crate) trait MetadataSource: Send + Sync + fmt::Debug {
     fn load<'a>(
         &'a self,
         io: &'a mut IoContext<'_>,
@@ -262,16 +265,10 @@ pub struct ColumnOrdering {
 /// A node answers plan-time questions from metadata already in memory (row count, type,
 /// whole-node aggregates through [`Self::metadata_query`]). [`Self::expand`] plans the node for
 /// one request's [`ExpansionRequest`], reading what metadata it needs.
-pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
+pub trait LazyNode: Send + Sync + fmt::Debug + std::any::Any + 'static {
     /// Stable capacity boundary for the ordinary expansion path.
     fn expansion_scope(&self) -> ExpansionScope {
         ExpansionScope::Independent
-    }
-
-    /// Optional discovery before request-specific expansion. Loading may suspend.
-    /// Callers can skip this shortcut, so [`Self::expand`] must also work directly.
-    fn metadata_source(&self) -> Option<&dyn MetadataSource> {
-        None
     }
 
     /// Whether this node can translate externally supplied root-relative deletes.
@@ -387,6 +384,28 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
 }
 
 impl dyn LazyNode {
+    /// Optional crate-internal discovery before request-specific expansion.
+    pub(crate) fn metadata_source(&self) -> Option<&dyn MetadataSource> {
+        let any: &dyn std::any::Any = self;
+        if let Some(unopened) = any.downcast_ref::<crate::format::UnopenedFile>() {
+            return Some(unopened);
+        }
+        #[cfg(test)]
+        {
+            if let Some(source) =
+                any.downcast_ref::<crate::scan::worker::tests::deferred::metadata::Source>()
+            {
+                return source.as_metadata_source();
+            }
+            if let Some(desc) =
+                any.downcast_ref::<crate::scan::worker::tests::deferred::traversal::Descriptor>()
+            {
+                return Some(desc);
+            }
+        }
+        None
+    }
+
     /// Answers an aggregate over the node's live rows from resident metadata.
     #[must_use]
     pub fn exact_summary(&self, req: &AggRequest) -> Option<Scalar> {
