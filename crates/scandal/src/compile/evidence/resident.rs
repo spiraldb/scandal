@@ -46,14 +46,16 @@ pub enum ProofColumn {
 }
 
 impl ProofColumn {
-    fn bounds(&self) -> &ZoneBounds {
+    #[must_use]
+    pub fn bounds(&self) -> &ZoneBounds {
         match self {
             Self::Facts(facts) => facts.bounds(),
             Self::Table { bounds, .. } => bounds,
         }
     }
 
-    fn describes(&self, key: &BoundExpression) -> bool {
+    #[must_use]
+    pub(crate) fn describes(&self, key: &BoundExpression) -> bool {
         match self {
             Self::Facts(facts) => facts.describes(key),
             Self::Table {
@@ -61,6 +63,36 @@ impl ProofColumn {
                 bounds,
                 table,
             } => input == key && bounds.len() == table.zones(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn matches_bounds(&self, bounds: &ZoneBounds) -> bool {
+        match self {
+            Self::Facts(facts) => facts.matches_bounds(bounds),
+            Self::Table {
+                bounds: own, table, ..
+            } => {
+                table.zones() == bounds.len()
+                    && match (own, bounds) {
+                        (ZoneBounds::Ragged(lhs), ZoneBounds::Ragged(rhs)) => {
+                            Arc::ptr_eq(lhs, rhs) || lhs == rhs
+                        }
+                        (lhs, rhs) => lhs == rhs,
+                    }
+            }
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn for_field(&self, input: &BoundExpression) -> Self {
+        match self {
+            Self::Facts(facts) => Self::Facts(Arc::new(facts.for_field(input))),
+            Self::Table { bounds, table, .. } => Self::Table {
+                input: input.clone(),
+                bounds: bounds.clone(),
+                table: Arc::clone(table),
+            },
         }
     }
 
@@ -79,7 +111,7 @@ impl ProofColumn {
         }
     }
 
-    fn bind(
+    pub(crate) fn bind(
         &self,
         request: ZoneStatRequest<'_>,
         ctx: &mut ExecutionCtx,
@@ -109,22 +141,6 @@ impl ResidentProof {
 }
 
 impl CompiledProof {
-    /// Bind a resident snapshot per distinct statistics input. Missing inputs
-    /// stay unknown. A caller can independently subtract each falsification
-    /// from its candidate rows without aligning unrelated conjuncts.
-    pub fn evaluate_resident(
-        &self,
-        rows: u64,
-        mut resolve: impl FnMut(&BoundExpression) -> VortexResult<Option<Arc<ZoneFacts>>>,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<ResidentProof>> {
-        self.evaluate_columns(
-            rows,
-            |input| Ok(resolve(input)?.map(ProofColumn::Facts)),
-            ctx,
-        )
-    }
-
     pub(crate) fn evaluate_columns(
         &self,
         rows: u64,

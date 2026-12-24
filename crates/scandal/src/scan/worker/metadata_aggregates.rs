@@ -28,7 +28,7 @@ impl ScanWorker {
         }
         // Only the legacy asynchronous fallback needs a cost check. A
         // resident job is intrinsically incapable of requesting storage.
-        if source.zone_stat_cost() != Some(EvidenceCost::InMemory) {
+        if source.zone_stat_cost_all() != Some(EvidenceCost::InMemory) {
             return Ok(None);
         }
         let mut io = IoContext::new(&self.registration.io_scope, &mut self.io_session);

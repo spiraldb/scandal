@@ -3,21 +3,17 @@
 mod lazy;
 mod zones;
 
-use std::ops::Range;
 use std::sync::Arc;
 
-use futures::future::BoxFuture;
 use rustc_hash::FxHashSet;
 use vortex_array::dtype::{DType, Field, FieldPath};
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use crate::compile::{CompiledConjunct, DictPushdownEligibility, ScanMasks};
 use crate::format::SubtreeDemand;
 use crate::plan::{
-    BoundExpression, BoundFieldExt, ColumnOrdering, EvidenceCost, FieldOrdinal, IndexEvidence,
-    IoContext, LazyNode, MetadataRequest, PartitionRowIndex, PartitionSequence, PartitionSource,
-    Plan, PreparedIndex, SecondaryIndex,
+    BoundExpression, BoundFieldExt, BoundIndex, ColumnOrdering, FieldOrdinal, LazyNode,
+    MetadataRequest, PartitionRowIndex, PartitionSequence, PartitionSource, Plan, SecondaryIndex,
 };
 
 use super::{
@@ -352,86 +348,6 @@ impl SchemaProjection {
         Some(FieldPath::from(parts))
     }
 
-    /// Rebind a table-bound [`CompiledConjunct`] into physical coordinates for
-    /// secondary-index preparation when all referenced columns are unchanged.
-    pub(crate) fn rebind_conjunct(&self, conjunct: &CompiledConjunct) -> Option<CompiledConjunct> {
-        let eval = self.rebind_expr_to_physical(&conjunct.eval)?;
-        let masks = ScanMasks::referenced_field_masks(&eval);
-        let filter_cols = ScanMasks::masks_to_column_selection(&masks, Some(&self.physical));
-        let single_col_expr = conjunct
-            .single_col_expr
-            .as_ref()
-            .and_then(|(col, expr)| Some((self.unchanged_column(*col)?, expr.clone())));
-        let single_path_expr = conjunct
-            .single_path_expr
-            .as_ref()
-            .and_then(|(path, expr)| Some((self.translate_unchanged_path(path)?, expr.clone())));
-        let dict_pushdown = match conjunct.dict_pushdown {
-            DictPushdownEligibility::Eligible(col) => {
-                DictPushdownEligibility::Eligible(self.unchanged_column(col)?)
-            }
-            ineligible => ineligible,
-        };
-        let dict_pushdown_non_nullable = match conjunct.dict_pushdown_non_nullable {
-            DictPushdownEligibility::Eligible(col) => {
-                DictPushdownEligibility::Eligible(self.unchanged_column(col)?)
-            }
-            ineligible => ineligible,
-        };
-        let dict_pushdown_path = match &conjunct.dict_pushdown_path {
-            DictPushdownEligibility::Eligible(path) => {
-                DictPushdownEligibility::Eligible(self.translate_unchanged_path(path)?)
-            }
-            DictPushdownEligibility::Ineligible(reason) => {
-                DictPushdownEligibility::Ineligible(*reason)
-            }
-        };
-        let dict_pushdown_path_non_nullable = match &conjunct.dict_pushdown_path_non_nullable {
-            DictPushdownEligibility::Eligible(path) => {
-                DictPushdownEligibility::Eligible(self.translate_unchanged_path(path)?)
-            }
-            DictPushdownEligibility::Ineligible(reason) => {
-                DictPushdownEligibility::Ineligible(*reason)
-            }
-        };
-        let (single_col_falsify, single_col_satisfy) = if single_col_expr.is_some() {
-            (
-                conjunct.single_col_falsify.clone(),
-                conjunct.single_col_satisfy.clone(),
-            )
-        } else {
-            (None, None)
-        };
-        let (single_path_falsify, single_path_satisfy) = if single_path_expr.is_some() {
-            (
-                conjunct.single_path_falsify.clone(),
-                conjunct.single_path_satisfy.clone(),
-            )
-        } else {
-            (None, None)
-        };
-        Some(CompiledConjunct {
-            eval,
-            falsify_proof: None,
-            satisfy_proof: None,
-            filter_cols,
-            dict_pushdown,
-            dict_pushdown_non_nullable,
-            dict_pushdown_path,
-            dict_pushdown_path_non_nullable,
-            single_col_expr,
-            single_col_falsify,
-            single_col_satisfy,
-            single_path_expr,
-            single_path_falsify,
-            single_path_satisfy,
-            single_path_null_can_satisfy: conjunct.single_path_null_can_satisfy,
-            advisory: conjunct.advisory,
-            is_infallible: conjunct.is_infallible,
-            sub_struct_expr: None,
-        })
-    }
-
     pub(crate) fn constant_column_for_expr(
         &self,
         input: &BoundExpression,
@@ -680,29 +596,9 @@ impl SecondaryIndex for ProjectedIndex {
         self.source.supports_projected_index()
     }
 
-    fn index_cost(&self, predicate: &BoundExpression) -> Option<EvidenceCost> {
+    fn bind_index(&self, predicate: &BoundExpression) -> Option<Box<dyn BoundIndex>> {
         let physical = self.projection.rebind_expr_to_physical(predicate)?;
-        self.source.index_cost(&physical)
-    }
-
-    fn eval_index<'a>(
-        &'a self,
-        predicate: &'a BoundExpression,
-        rows: Range<u64>,
-        io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
-        let Some(physical) = self.projection.rebind_expr_to_physical(predicate) else {
-            return Box::pin(async { Ok(IndexEvidence::Unknown) });
-        };
-        Box::pin(async move { self.source.eval_index(&physical, rows, io).await })
-    }
-
-    fn prepare_index(
-        &self,
-        conjunct: &CompiledConjunct,
-    ) -> Option<(EvidenceCost, Box<dyn PreparedIndex>)> {
-        let rebound = self.projection.rebind_conjunct(conjunct)?;
-        self.source.prepare_index(&rebound)
+        self.source.bind_index(&physical)
     }
 }
 

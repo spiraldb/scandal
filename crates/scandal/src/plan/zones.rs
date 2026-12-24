@@ -143,22 +143,14 @@ impl FieldProofs<'_> {
                     return Ok(hit.clone());
                 }
                 let facts = if let Some(source) = fields.field_zones(input, *row_count)
-                    && source.zone_stat_cost() == Some(EvidenceCost::InMemory)
+                    && source.zone_stat_cost_all() == Some(EvidenceCost::InMemory)
                 {
                     let root = BoundExpression::new_root(input.dtype().clone());
                     let bounds = source.zone_bounds();
-                    if let Some(table) = source.resident_zone_table(&root)? {
-                        Some(ProofColumn::Table {
-                            input: input.clone(),
-                            bounds,
-                            table,
-                        })
-                    } else {
-                        source
-                            .resident_zone_facts(Some(&root))?
-                            .filter(|facts| facts.describes(&root) && facts.matches_bounds(&bounds))
-                            .map(|facts| ProofColumn::Facts(Arc::new(facts.for_field(input))))
-                    }
+                    source
+                        .resident_proof_column(Some(&root))?
+                        .filter(|col| col.describes(&root) && col.matches_bounds(&bounds))
+                        .map(|col| col.for_field(input))
                 } else {
                     None
                 };

@@ -111,6 +111,12 @@ impl ExpansionRequest {
         self.index_probes.as_ref()
     }
 
+    /// Optional-evidence admission policy for this expansion.
+    #[must_use]
+    pub const fn evidence_policy(&self) -> crate::scan::EvidencePolicy {
+        self.evidence_policy
+    }
+
     /// Requirements in this subtree's physical coordinates.
     #[must_use]
     pub fn requirements(&self) -> &ScanRequirements {

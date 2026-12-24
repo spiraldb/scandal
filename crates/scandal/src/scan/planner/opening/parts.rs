@@ -22,10 +22,10 @@ pub struct ZonePart<T> {
 
 /// Only ranges that still contain candidates can require more evidence.
 pub struct ZoneDemand<'a> {
-    pub(super) session: &'a VortexSession,
     pub(super) live: &'a RowSet,
     pub(super) policy: EvidencePolicy,
     pub(super) width: usize,
+    pub(super) session: &'a VortexSession,
 }
 
 impl ZoneDemand<'_> {
@@ -79,13 +79,14 @@ impl ZoneDemand<'_> {
         // binding regardless of the order in which requests complete.
         pending.sort_by_key(|&i| !parts[i].resident);
         let width = self.width.min(pending.len());
+        let session = self.session;
         let mut decoded: Vec<_> = IoContext::try_collect_children(pending, width, |i| {
             let part = &parts[i];
             let task = load(&part.table, io.child_scope());
             let io = &*io;
+            let session = session.clone();
             async move {
                 let stats = if let Some(table) = task.await? {
-                    let session = self.session.clone();
                     Some(
                         io.compute(move |_| table.stats(&mut session.create_execution_ctx()))
                             .await?,

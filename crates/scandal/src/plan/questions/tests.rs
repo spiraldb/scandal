@@ -7,7 +7,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use crate::compile::ZoneStats;
-use crate::compile::evidence::ZoneFacts;
+use crate::compile::evidence::{ProofColumn, ZoneFacts};
 use crate::plan::{
     AggRequest, BoundExpression, ConstantLeaf, MetadataRequest, NumericalAggregateOpts, Plan,
     RowSet, ValueBound, ZoneBounds, ZoneSource,
@@ -27,11 +27,11 @@ impl ZoneSource for Resident {
         }
     }
 
-    fn resident_zone_facts(
+    fn resident_proof_column(
         &self,
         _: Option<&BoundExpression>,
-    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
-        Ok(Some(Arc::clone(&self.0)))
+    ) -> VortexResult<Option<ProofColumn>> {
+        Ok(Some(ProofColumn::Facts(Arc::clone(&self.0))))
     }
 }
 

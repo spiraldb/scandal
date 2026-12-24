@@ -16,10 +16,10 @@ use vortex_file::FileStatistics;
 use vortex_layout::layouts::file_stats::AggregateStats;
 
 use scandal::compile::ZoneStats;
-use scandal::compile::evidence::ZoneFacts;
+use scandal::compile::evidence::{ProofColumn, ZoneFacts};
 use scandal::plan::{
-    AggRequest, BoundFieldExt, EvidenceCost, Field, IntegerSum, IoContext, MetadataRequest,
-    ResidentAggregates, ZoneBounds, ZoneSelection, ZoneSource, ZoneStatRequest,
+    AggRequest, BoundFieldExt, ColumnSelection, EvidenceCost, Field, IntegerSum, IoContext,
+    MetadataRequest, ResidentAggregates, ZoneBounds, ZoneSelection, ZoneSource, ZoneStatRequest,
 };
 
 use crate::stats::extract::zone_stats_from_aggregate_stats;
@@ -220,7 +220,8 @@ impl ZoneSource for VortexFileZoneSource {
         req: &MetadataRequest,
         zones: &[usize],
     ) -> Option<Vec<Option<Scalar>>> {
-        self.resident_zone_facts(req.input())
+        (self as &dyn ZoneSource)
+            .resident_zone_facts(req.input())
             .ok()??
             .zone_ranking_hints(req, &self.zone_bounds(), zones)
     }
@@ -232,7 +233,7 @@ impl ZoneSource for VortexFileZoneSource {
         }
     }
 
-    fn zone_stat_cost(&self) -> Option<EvidenceCost> {
+    fn zone_stat_cost(&self, _columns: &ColumnSelection) -> Option<EvidenceCost> {
         Some(EvidenceCost::InMemory)
     }
 
@@ -240,12 +241,14 @@ impl ZoneSource for VortexFileZoneSource {
         Some(Arc::new(self.clone()))
     }
 
-    fn resident_zone_facts(
+    fn resident_proof_column(
         &self,
         input: Option<&BoundExpression>,
-    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+    ) -> VortexResult<Option<ProofColumn>> {
         let Some(input) = input else {
-            return Ok(Some(Arc::new(ZoneFacts::rows(self.zone_bounds()))));
+            return Ok(Some(ProofColumn::Facts(Arc::new(ZoneFacts::rows(
+                self.zone_bounds(),
+            )))));
         };
         let Some(path) = input.pure_field_path() else {
             return Ok(None);
@@ -263,11 +266,11 @@ impl ZoneSource for VortexFileZoneSource {
             return Ok(None);
         }
         let zones = vec![Self::physical_column_stats(stats, dtype)];
-        Ok(Some(Arc::new(ZoneFacts::column(
+        Ok(Some(ProofColumn::Facts(Arc::new(ZoneFacts::column(
             self.zone_bounds(),
             input.clone(),
             zones,
-        )?)))
+        )?))))
     }
 
     fn bind_zone_stats<'a>(

@@ -552,10 +552,10 @@ fn resident_snapshot_prelower_and_nullable_zero_null_ordering() -> VortexResult<
             .expect("warm zoned column k");
         assert!(
             warm_zone.resident_snapshot().is_none(),
-            "undecoded preloaded zone stats must not claim a decoded resident_snapshot"
+            "undecoded preloaded zone stats must not expose driver-thread resident_snapshot"
         );
         let root_k = root().bind(col_k.dtype())?;
-        assert!(warm_zone.resident_zone_table(&root_k)?.is_some());
+        assert!(warm_zone.resident_proof_column(Some(&root_k))?.is_some());
         assert!(
             warm_zone.resident_snapshot().is_some(),
             "decoded zone stats must expose resident_snapshot"

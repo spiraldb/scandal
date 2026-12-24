@@ -119,7 +119,7 @@ fn duckdb_row_group_evidence_reports_io_cost_for_deferred_metadata_blocks() {
     let ev = DuckDbRowGroupEvidence::new(Arc::clone(&table), Arc::clone(&store), 0)
         .with_object_id(ObjectId(1));
     assert_eq!(
-        ev.zone_stat_cost(),
+        ev.zone_stat_cost(&ColumnSelection::all()),
         Some(EvidenceCost::RequiresIo {
             estimated_bytes: usize::try_from(DEFAULT_BLOCK_ALLOC_SIZE).unwrap_or(0),
         })
@@ -131,18 +131,21 @@ fn duckdb_row_group_evidence_reports_io_cost_for_deferred_metadata_blocks() {
     block[4088..4096].copy_from_slice(&8u64.to_le_bytes());
     store.insert(7, Bytes::from(block));
     assert_eq!(
-        ev.zone_stat_cost_for(&ColumnSelection::from_indices(vec![FieldOrdinal(0)])),
+        ev.zone_stat_cost(&ColumnSelection::from_indices(vec![FieldOrdinal(0)])),
         Some(EvidenceCost::InMemory)
     );
     assert!(matches!(
-        ev.zone_stat_cost(),
+        ev.zone_stat_cost(&ColumnSelection::all()),
         Some(EvidenceCost::RequiresIo { .. })
     ));
 
     // Once the continuation is resident, the nonterminal first link
     // no longer implies I/O. Pricing needs no descriptor parsing.
     store.insert(8, Bytes::from(vec![0xff; 4088]));
-    assert_eq!(ev.zone_stat_cost(), Some(EvidenceCost::InMemory));
+    assert_eq!(
+        ev.zone_stat_cost(&ColumnSelection::all()),
+        Some(EvidenceCost::InMemory)
+    );
 }
 
 #[test]
@@ -353,5 +356,246 @@ fn duckdb_file_summarizes_nan_count_and_visibility() -> VortexResult<()> {
         Some(0)
     );
     assert!(deleted_lazy.exact_summary(&dirty_req).is_none());
+    Ok(())
+}
+
+#[test]
+fn duckdb_evidence_resident_proof_column_snapshot_and_single_hop_batched_bind() -> VortexResult<()>
+{
+    use futures::FutureExt;
+    use scandal::io::{IoLimits, IoScheduler};
+    use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
+    use scandal::plan::{
+        Emit, IoContext, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, ZoneStatRequest, col,
+        gt,
+    };
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
+
+    let col_dt = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let struct_dt = DType::struct_(
+        [("a", col_dt.clone()), ("b", col_dt.clone())],
+        Nullability::NonNullable,
+    );
+    let table = Arc::new(DuckDbTableMeta::from_parts(
+        "main".to_string(),
+        "t".to_string(),
+        10,
+        10,
+        MetaBlockPointer::default(),
+        vec![
+            DuckDbColumnDef {
+                name: "a".to_string(),
+                duckdb_type: DuckDbType::BigInt,
+                nullable: false,
+                vortex_dtype: col_dt.clone(),
+            },
+            DuckDbColumnDef {
+                name: "b".to_string(),
+                duckdb_type: DuckDbType::BigInt,
+                nullable: false,
+                vortex_dtype: col_dt,
+            },
+        ],
+        struct_dt.clone(),
+        vec![DuckDbRowGroupMeta {
+            row_start: 0,
+            tuple_count: 10,
+            column_pointers: vec![MetaBlockPointer::new(1, 0), MetaBlockPointer::new(2, 0)],
+            delete_pointers: Vec::new(),
+            deleted_rows: None,
+        }],
+    ));
+    let seg_for = |min: i64, max: i64| DuckDbSegmentDesc {
+        row_start: 0,
+        tuple_count: 10,
+        block: DataBlockPointer {
+            block_id: 0,
+            offset: 0,
+        },
+        compression: DuckDbCompression::Uncompressed,
+        stats: DuckDbStats {
+            has_null: false,
+            has_no_null: true,
+            distinct_count: 10,
+            min_val: Some(DuckDbStatValue::I64(min)),
+            max_val: Some(DuckDbStatValue::I64(max)),
+            min_is_exact: true,
+            max_is_exact: true,
+            max_string_length: None,
+        },
+        overflow_blocks: Vec::new(),
+        byte_size: None,
+    };
+    table.insert_cached_column_segments(
+        0,
+        0,
+        Arc::new(DuckDbColumnSegments {
+            data: vec![seg_for(1, 5)],
+            validity: Vec::new(),
+        }),
+    );
+    table.insert_cached_column_segments(
+        0,
+        1,
+        Arc::new(DuckDbColumnSegments {
+            data: vec![seg_for(10, 20)],
+            validity: Vec::new(),
+        }),
+    );
+    let store = Arc::new(MetadataBlockStore::new(4088));
+    let ev = Arc::new(DuckDbRowGroupEvidence::new(
+        Arc::clone(&table),
+        Arc::clone(&store),
+        0,
+    ));
+
+    let a_expr = col("a").bind(&struct_dt)?;
+    let b_expr = col("b").bind(&struct_dt)?;
+
+    // 1. Driver-safe `resident_snapshot` serves only already-cached entries from `col_cache`
+    //    without parsing descriptors, while `ev.resident_proof_column` loads & caches `a`.
+    let snap = ev
+        .resident_snapshot()
+        .ok_or_else(|| vortex_err!("missing resident snapshot"))?;
+    assert!(snap.resident_proof_column(Some(&a_expr))?.is_none());
+    assert!(snap.resident_proof_column(Some(&b_expr))?.is_none());
+
+    let col_a = ev
+        .resident_proof_column(Some(&a_expr))?
+        .ok_or_else(|| vortex_err!("missing resident proof column for a"))?;
+    assert_eq!(col_a.bounds().len(), 1);
+    assert!(snap.resident_proof_column(Some(&a_expr))?.is_some());
+    assert!(snap.resident_proof_column(Some(&b_expr))?.is_none());
+
+    // 2. Fresh evidence instance: batched `bind_zone_stats` binds all 4 slots across both columns.
+    let ev_batch = Arc::new(DuckDbRowGroupEvidence::new(
+        Arc::clone(&table),
+        Arc::clone(&store),
+        0,
+    ));
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let scope = scheduler.scope();
+    let mut session = scope.session();
+    let mut io = IoContext::new(&scope, &mut session);
+    let min_fn = Min.bind(NumericalAggregateOpts::default());
+    let max_fn = Max.bind(NumericalAggregateOpts::default());
+    let stat_dt = DType::Primitive(PType::I64, Nullability::Nullable);
+    let bound = ev_batch
+        .bind_zone_stats(
+            &[
+                ZoneStatRequest {
+                    input: &a_expr,
+                    agg: &min_fn,
+                    stat_dtype: &stat_dt,
+                },
+                ZoneStatRequest {
+                    input: &a_expr,
+                    agg: &max_fn,
+                    stat_dtype: &stat_dt,
+                },
+                ZoneStatRequest {
+                    input: &b_expr,
+                    agg: &min_fn,
+                    stat_dtype: &stat_dt,
+                },
+                ZoneStatRequest {
+                    input: &b_expr,
+                    agg: &max_fn,
+                    stat_dtype: &stat_dt,
+                },
+            ],
+            &mut io,
+        )
+        .now_or_never()
+        .ok_or_else(|| vortex_err!("batched bind_zone_stats did not finish"))??;
+    let mut ctx = crate::DuckDbSession::new().create_execution_ctx();
+    let values: Vec<Option<i64>> = bound
+        .into_iter()
+        .map(|arr| {
+            let arr = arr.ok_or_else(|| vortex_err!("expected bound stat array"))?;
+            Ok(arr.execute_scalar(0, &mut ctx)?.as_primitive().as_::<i64>())
+        })
+        .collect::<VortexResult<Vec<_>>>()?;
+    assert_eq!(values, vec![Some(1), Some(5), Some(10), Some(20)]);
+
+    // 3. Through `ScanWorker` with an uncached two-column predicate `a > b`, `bind_zone_stats`
+    //    resolves both columns in a single compute hop and prunes the row group without decoding.
+    #[derive(Debug)]
+    struct NeverDecode {
+        dtype: DType,
+        reads_called: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl LeafNode for NeverDecode {
+        fn dtype(&self) -> &DType {
+            &self.dtype
+        }
+        fn row_count(&self) -> u64 {
+            10
+        }
+        fn reads(&self, _: &RowSet, _: &mut Vec<scandal::plan::IoRequest>) {
+            self.reads_called
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        fn decode(
+            &self,
+            _: &RowSet,
+            _: &ReadBuffers,
+            _: &mut scandal::plan::DecodeContext<'_>,
+        ) -> VortexResult<vortex_array::ArrayRef> {
+            Err(vortex_err!(
+                "should prune via single-hop batched bind_zone_stats"
+            ))
+        }
+    }
+    let run_pruned_scan = |filter: scandal::plan::BoundExpression| -> VortexResult<usize> {
+        let reads_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ev_scan = Arc::new(DuckDbRowGroupEvidence::new(
+            Arc::clone(&table),
+            Arc::clone(&store),
+            0,
+        ));
+        let plan = Arc::new(Plan::zoned(
+            Arc::new(Plan::Leaf(Arc::new(NeverDecode {
+                dtype: struct_dt.clone(),
+                reads_called: Arc::clone(&reads_called),
+            }))),
+            ev_scan,
+        ));
+        let scan = Scan::builder(
+            plan,
+            ScanRequest::new(Some(filter), Emit::project_all(&struct_dt)),
+            ScanOrder::RowOrdered,
+        )?
+        .start();
+        let mut worker = scan.worker();
+        let mut compute_hops = 0usize;
+        for _ in 0..16 {
+            match worker.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    compute_hops += 1;
+                    let res = std::thread::spawn(move || work.execute())
+                        .join()
+                        .map_err(|_| vortex_err!("compute thread panicked"))?;
+                    worker.complete(res)?;
+                }
+                ScanWorkerProgress::Yield => {}
+                ScanWorkerProgress::Done => break,
+                other => return Err(vortex_err!("unexpected progress: {other:?}")),
+            }
+        }
+        assert!(
+            !reads_called.load(std::sync::atomic::Ordering::Relaxed),
+            "should prune via single-hop batched bind_zone_stats"
+        );
+        assert_eq!(worker.stats().static_zones_pruned, 1);
+        Ok(compute_hops)
+    };
+    let one_col_hops = run_pruned_scan(gt(col("a"), scandal::plan::lit(10_i64)).bind(&struct_dt)?)?;
+    let two_col_hops = run_pruned_scan(gt(col("a"), col("b")).bind(&struct_dt)?)?;
+    assert_eq!(
+        two_col_hops, one_col_hops,
+        "batched bind_zone_stats must not add per-slot/per-column compute hops"
+    );
     Ok(())
 }

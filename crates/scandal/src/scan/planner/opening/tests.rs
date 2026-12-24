@@ -411,3 +411,111 @@ fn ranking_never_triggers_cold_io() -> VortexResult<()> {
 
     Ok(())
 }
+
+#[test]
+fn cold_opening_evidence_uses_shared_roi_gate_on_high_latency_objects() -> VortexResult<()> {
+    use crate::io::{ObjectId, ObjectSpec};
+
+    struct RemoteMaps {
+        object: ObjectId,
+        cold_bytes: u64,
+        evidence_bytes: usize,
+        inner: Maps,
+    }
+
+    impl ZoneInputs for RemoteMaps {
+        type Descriptor = FieldOrdinal;
+
+        fn describe(&self, input: &BoundExpression) -> VortexResult<Option<FieldOrdinal>> {
+            self.inner.describe(input)
+        }
+
+        fn resident(id: &FieldOrdinal) -> bool {
+            Maps::resident(id)
+        }
+
+        fn has_resident_parts(&self, id: &FieldOrdinal) -> bool {
+            self.inner.has_resident_parts(id)
+        }
+
+        fn supports(id: &FieldOrdinal, agg: &AggregateFnRef) -> bool {
+            Maps::supports(id, agg)
+        }
+
+        fn cold_object(&self) -> Option<ObjectId> {
+            Some(self.object)
+        }
+
+        fn cold_evidence_bytes(&self, _desc: &FieldOrdinal) -> Option<usize> {
+            Some(self.evidence_bytes)
+        }
+
+        fn estimated_payload_bytes(&self, _io: &IoContext<'_>) -> Option<u64> {
+            Some(self.cold_bytes)
+        }
+
+        async fn column(
+            &self,
+            input: &BoundExpression,
+            id: &FieldOrdinal,
+            demand: &ZoneDemand<'_>,
+            io: &mut IoContext<'_>,
+        ) -> VortexResult<Option<ProofColumn>> {
+            self.inner.column(input, id, demand, io).await
+        }
+    }
+
+    let dtype = schema();
+    let session = EvidenceEvaluator::default_session();
+    let filter = lt(field("a"), lit(5_i32));
+    let conjunct = ScanProgram::compile_single_conjunct(
+        filter,
+        ColumnSelection::all(),
+        None,
+        &mut EvidenceEvaluator::pruning_execution_ctx(),
+    );
+
+    let run = |cold_bytes: u64, policy: EvidencePolicy| -> VortexResult<(PrunedWindows, usize)> {
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let object = scheduler.register(ObjectSpec::object_storage(
+            "s3://tiny.vortex",
+            Some(cold_bytes),
+        ));
+        let maps = RemoteMaps {
+            object,
+            cold_bytes,
+            evidence_bytes: 64,
+            inner: Maps {
+                mixed: true,
+                ..Default::default()
+            },
+        };
+        let scope = scheduler.scope();
+        let mut io_sess = scope.session();
+        let mut io = IoContext::new(&scope, &mut io_sess);
+        let mut evidence = OpeningEvidence::new(10, &dtype, None, &maps, session);
+        evidence.policy = policy;
+        let (pruned, _) = evidence
+            .evaluate::<false>(std::slice::from_ref(&conjunct), &mut io)
+            .now_or_never()
+            .expect("inline")?;
+        Ok((pruned, maps.inner.reads.load(Ordering::Relaxed)))
+    };
+
+    // Tiny S3 payload under Adaptive skips cold parts (0 cold reads) while still applying the
+    // resident middle part (3..7 pruned -> 0..3 and 7..10 survive).
+    let (tiny_adaptive, reads) = run(4096, EvidencePolicy::Adaptive)?;
+    assert_eq!(reads, 0);
+    assert_eq!(tiny_adaptive.windows, vec![0..3, 7..10]);
+
+    // WaitForEvidence overrides the S3 RTT gate and reads both cold parts -> all 10 rows pruned.
+    let (tiny_wait, reads) = run(4096, EvidencePolicy::WaitForEvidence)?;
+    assert_eq!(reads, 2);
+    assert_eq!(tiny_wait.rows, 0);
+
+    // Large S3 payload (>= BDP/5) passes the ROI gate under Adaptive -> reads both cold parts.
+    let (large_adaptive, reads) = run(4 * 1024 * 1024, EvidencePolicy::Adaptive)?;
+    assert_eq!(reads, 2);
+    assert_eq!(large_adaptive.rows, 0);
+    Ok(())
+}

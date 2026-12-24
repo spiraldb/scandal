@@ -34,18 +34,43 @@ struct TwoIndexes {
     positive_byte: ReadTarget,
     // The second index can be resident or require an independent read.
     other_byte: Option<ReadTarget>,
-    positive_calls: AtomicUsize,
-    other_calls: AtomicUsize,
+    positive_calls: Arc<AtomicUsize>,
+    other_calls: Arc<AtomicUsize>,
+}
+
+#[derive(Debug)]
+struct BoundTwoIndex {
+    positive: bool,
+    target: Option<ReadTarget>,
+    other_byte_is_none: bool,
+    positive_calls: Arc<AtomicUsize>,
+    other_calls: Arc<AtomicUsize>,
 }
 
 impl SecondaryIndex for TwoIndexes {
-    fn index_cost(&self, predicate: &BoundExpression) -> Option<EvidenceCost> {
-        let target = if predicate == &self.positive {
+    fn bind_index(
+        &self,
+        predicate: &BoundExpression,
+    ) -> Option<Box<dyn scandal::plan::BoundIndex>> {
+        let positive = predicate == &self.positive;
+        let target = if positive {
             Some(self.positive_byte)
         } else {
             self.other_byte
         };
-        Some(match target {
+        Some(Box::new(BoundTwoIndex {
+            positive,
+            target,
+            other_byte_is_none: self.other_byte.is_none(),
+            positive_calls: Arc::clone(&self.positive_calls),
+            other_calls: Arc::clone(&self.other_calls),
+        }))
+    }
+}
+
+impl scandal::plan::BoundIndex for BoundTwoIndex {
+    fn cost(&self) -> Option<EvidenceCost> {
+        Some(match self.target {
             Some(target) => EvidenceCost::RequiresIo {
                 estimated_bytes: target.read.len(),
             },
@@ -53,25 +78,22 @@ impl SecondaryIndex for TwoIndexes {
         })
     }
 
-    fn eval_index<'a>(
+    fn eval<'a>(
         &'a self,
-        predicate: &'a BoundExpression,
         rows: Range<u64>,
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
-        let positive = predicate == &self.positive;
-        let target = if positive {
+        if self.positive {
             assert_eq!(
                 self.other_calls.load(Ordering::Relaxed),
-                usize::from(self.other_byte.is_none()),
+                usize::from(self.other_byte_is_none),
                 "resident candidates must be available before remote I/O"
             );
             self.positive_calls.fetch_add(1, Ordering::Relaxed);
-            Some(self.positive_byte)
         } else {
             self.other_calls.fetch_add(1, Ordering::Relaxed);
-            self.other_byte
-        };
+        }
+        let target = self.target;
         Box::pin(async move {
             if let Some(target) = target {
                 let buffers = io.fetch([target]).await?;
@@ -107,8 +129,8 @@ fn trial(
         positive: positive.bind(&ID)?,
         positive_byte: index,
         other_byte: (!resident_first).then(|| target("s3://fixture/other", 1)),
-        positive_calls: AtomicUsize::new(0),
-        other_calls: AtomicUsize::new(0),
+        positive_calls: Arc::new(AtomicUsize::new(0)),
+        other_calls: Arc::new(AtomicUsize::new(0)),
     });
     let filter = if resident_first {
         and(other, positive)
@@ -264,8 +286,8 @@ fn pair_with_field_index(cheap_first: bool, field_index: bool) -> VortexResult<P
         positive: cheap.bind(&dtype)?,
         positive_byte: index,
         other_byte: Some(other),
-        positive_calls: AtomicUsize::new(0),
-        other_calls: AtomicUsize::new(0),
+        positive_calls: Arc::new(AtomicUsize::new(0)),
+        other_calls: Arc::new(AtomicUsize::new(0)),
     });
     let filter = if cheap_first {
         and(cheap, expensive)

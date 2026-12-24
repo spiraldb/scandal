@@ -10,6 +10,7 @@ use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail};
 
+use super::ProofColumn;
 use crate::compile::ZoneStats;
 use crate::plan::{
     AggRequest, DynamicExprUpdates, IoContext, MetadataRequest, ResidentAggregates, ValueBound,
@@ -40,14 +41,16 @@ impl ZoneSource for ZoneFacts {
         Some(Arc::new(self.clone()))
     }
 
-    fn resident_zone_facts(
+    fn resident_proof_column(
         &self,
         input: Option<&BoundExpression>,
-    ) -> VortexResult<Option<Arc<Self>>> {
+    ) -> VortexResult<Option<ProofColumn>> {
         Ok(match input {
-            Some(expr) if self.describes(expr) => Some(Arc::new(self.clone())),
+            Some(expr) if self.describes(expr) => Some(ProofColumn::Facts(Arc::new(self.clone()))),
             Some(_) => None,
-            None => Some(Arc::new(Self::rows(self.bounds.clone()))),
+            None => Some(ProofColumn::Facts(Arc::new(Self::rows(
+                self.bounds.clone(),
+            )))),
         })
     }
 
@@ -73,22 +76,25 @@ impl ZoneFacts {
             .iter()
             .map(|r| (r.input.clone(), r.agg.clone(), r.stat_dtype.clone()))
             .collect();
-        Box::pin(io.compute(move |_| {
+        Box::pin(io.compute(move |ctx| {
             let bounds = source.zone_bounds();
             requests
                 .iter()
                 .map(|(input, agg, stat_dtype)| {
-                    let Some(facts) = source.resident_zone_facts(Some(input))? else {
+                    let Some(column) = source.resident_proof_column(Some(input))? else {
                         return Ok(None);
                     };
-                    if !facts.matches_bounds(&bounds) {
+                    if !column.matches_bounds(&bounds) {
                         return Ok(None);
                     }
-                    facts.bind(ZoneStatRequest {
-                        input,
-                        agg,
-                        stat_dtype,
-                    })
+                    column.bind(
+                        ZoneStatRequest {
+                            input,
+                            agg,
+                            stat_dtype,
+                        },
+                        ctx,
+                    )
                 })
                 .collect()
         }))
@@ -104,14 +110,15 @@ impl ZoneFacts {
     ) -> ResidentAggregates {
         let requests = requests.to_vec();
         let live = live.clone();
-        Box::new(move |_| {
+        Box::new(move |ctx| {
             let bounds = source.zone_bounds();
             requests
                 .iter()
                 .map(|request| {
-                    let facts = source.resident_zone_facts(request.input())?;
-                    Ok(match facts {
-                        Some(facts) if facts.matches_bounds(&bounds) => {
+                    let column = source.resident_proof_column(request.input())?;
+                    Ok(match column {
+                        Some(column) if column.matches_bounds(&bounds) => {
+                            let facts = column.facts(ctx)?;
                             facts.partials(request, &live)
                         }
                         _ => vec![None; live.selected_count()],

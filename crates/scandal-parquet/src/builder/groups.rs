@@ -8,11 +8,12 @@ use std::sync::atomic::AtomicU64;
 
 use futures::future::BoxFuture;
 use parquet::file::metadata::ParquetMetaData;
-use scandal::format::{ExpandedFile, ExpansionRequest, ResidentBytes, SubtreeDemand};
+use scandal::format::{ExpandedFile, ExpansionRequest, FetchDecode, ResidentBytes, SubtreeDemand};
 use scandal::io::{FetchPriority, IoIntent, IoRequest};
+use scandal::operator::scan::EvidenceAction;
 use scandal::plan::{
-    ExpansionScope, FieldOrdinal, IoContext, LazyNode, MetadataRequest, PartitionRowIndex,
-    PartitionSource, Plan, ReadPreview, RowRestriction, RowSet,
+    EvidenceCost, ExpansionScope, FieldOrdinal, IoContext, LazyNode, MetadataRequest,
+    PartitionRowIndex, PartitionSource, Plan, ReadPreview, RowRestriction, RowSet,
 };
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -417,6 +418,20 @@ struct PendingPages {
 }
 
 impl PendingPages {
+    fn row_group_cold_bytes(metadata: &ParquetMetaData, id: usize, projected: &[usize]) -> u64 {
+        let group = metadata.row_group(id);
+        let projected_bytes: u64 = projected
+            .iter()
+            .filter_map(|&leaf| group.columns().get(leaf))
+            .map(|c| u64::try_from(c.compressed_size()).unwrap_or(0))
+            .fold(0_u64, u64::saturating_add);
+        if projected_bytes > 0 {
+            projected_bytes
+        } else {
+            u64::try_from(group.compressed_size()).unwrap_or(0)
+        }
+    }
+
     /// Lower this group into windows, running pre-window page pruning whenever
     /// page indexes are already available so 0-match groups collapse to
     /// `Plan::Empty` instead of being split into unpruned morsels.
@@ -578,6 +593,15 @@ impl LazyNode for PendingPages {
                     } else {
                         &batch.later
                     };
+                    let has_proofs = !batch.proofs.is_empty();
+                    let mandatory_offsets = (!batch.fields.is_empty() || !batch.later.is_empty())
+                        .then(|| {
+                            let mut leaves = batch.fields.clone();
+                            leaves.extend_from_slice(&batch.later);
+                            leaves.sort_unstable();
+                            leaves.dedup();
+                            leaves
+                        });
                     let read = pages.group_read(
                         layout.builder.object_id,
                         layout.builder.file_len,
@@ -654,6 +678,97 @@ impl LazyNode for PendingPages {
                         return zones
                             .before_refinement(Arc::new(Plan::Lazy(Arc::new(next))), &snapshot, ctx)
                             .map(Prepared::Done);
+                    }
+                    let needs_offsets = mandatory_offsets.is_some() && {
+                        let cost = crate::PageIndexLeaves::cost(
+                            layout.metadata.row_group(id),
+                            &batch.projected,
+                        );
+                        layout
+                            .builder
+                            .morsels
+                            .needs_offsets(layout.positions.len(), std::iter::once(cost))
+                    };
+                    // Fine order-key pruning and pure mandatory offset reads always proceed.
+                    // Otherwise apply the shared cold-evidence ROI gate; if skipped while
+                    // mandatory offsets (`batch.fields` / `batch.later`) are required, bypass
+                    // cold `ColumnIndex` proofs and fetch only the mandatory `OffsetIndex`es.
+                    let skip_roi_gate =
+                        snapshot.fine_order_key().is_some() || (needs_offsets && !has_proofs);
+                    if !skip_roi_gate {
+                        let estimated_bytes: usize = read
+                            .targets()
+                            .iter()
+                            .map(|t| t.read.len())
+                            .fold(0usize, usize::saturating_add);
+                        let cold_bytes =
+                            Self::row_group_cold_bytes(&layout.metadata, id, &batch.projected);
+                        let action = EvidenceAction::admit_cold_evidence_for_object(
+                            snapshot.evidence_policy(),
+                            Some(EvidenceCost::RequiresIo { estimated_bytes }),
+                            cold_bytes,
+                            layout.builder.object_id,
+                            &scheduler,
+                        );
+                        if !action.should_probe() {
+                            if needs_offsets && let Some(offset_leaves) = mandatory_offsets {
+                                let offsets_read = pages.group_read(
+                                    layout.builder.object_id,
+                                    layout.builder.file_len,
+                                    &layout.metadata,
+                                    base_pi.as_ref(),
+                                    id,
+                                    Vec::new(),
+                                    offset_leaves,
+                                    &[][..],
+                                )?;
+                                match offsets_read {
+                                    None => {
+                                        return Self::lower_with_pruning(
+                                            &layout,
+                                            id,
+                                            row_count,
+                                            base_pi,
+                                            Some(&batch.projected),
+                                            &snapshot,
+                                        )
+                                        .map(Prepared::Done);
+                                    }
+                                    Some(offsets_read) if offsets_read.is_local() => {
+                                        let provider = offsets_read
+                                            .indexes(Vec::new(), &ResidentBytes::new(&scheduler))?;
+                                        return Self::lower_with_pruning(
+                                            &layout,
+                                            id,
+                                            row_count,
+                                            provider,
+                                            Some(&batch.projected),
+                                            &snapshot,
+                                        )
+                                        .map(Prepared::Done);
+                                    }
+                                    Some(offsets_read) => {
+                                        return Ok(Prepared::Fetch {
+                                            read: Box::new(offsets_read),
+                                            later: Vec::new(),
+                                            more_proofs: false,
+                                            cold: true,
+                                            completed,
+                                            projected: batch.projected,
+                                        });
+                                    }
+                                }
+                            }
+                            return Self::lower_with_pruning(
+                                &layout,
+                                id,
+                                row_count,
+                                base_pi,
+                                Some(&batch.projected),
+                                &snapshot,
+                            )
+                            .map(Prepared::Done);
+                        }
                     }
                     Ok(Prepared::Fetch {
                         read: Box::new(read),

@@ -1,12 +1,13 @@
 //! Price the same path predicate that will run, including its dynamic snapshot.
 
 use super::observe::{EvidenceEvent, EvidenceObserver};
-use super::{EvidenceAction, EvidencePlan, EvidenceSkip, IndexProbe};
+use super::{EvidenceAction, EvidencePlan, EvidenceSkip};
 
-use crate::plan::EvidenceCost;
+use crate::plan::{BoundIndex, EvidenceCost};
 use crate::scan::EvidencePolicy;
 use crate::scan::planner::EvidenceBinding;
 use crate::scan::scheduling::EvidenceCostInputs;
+use std::sync::Arc;
 
 pub(in crate::scan) struct BindingTrace<'a> {
     pub evidence_observer: &'a EvidenceObserver,
@@ -19,10 +20,6 @@ pub(in crate::scan) struct BindingTrace<'a> {
 /// An unissued predicate can be resolved by optional facts or by its
 /// normal input. Bind the latter only when the worker needs it, as a
 /// sibling's answer may have discharged it by then.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "transient decision consumed inline, keep probes allocation-free"
-)]
 pub(in crate::scan) enum Acquisition {
     Probe(EvidencePlan),
     Evaluate,
@@ -47,7 +44,7 @@ impl EvidenceBinding {
     pub(in crate::scan) fn plan_acquisition(
         mut self,
         zones: Option<EvidenceCost>,
-        lookup: Option<(EvidenceCost, IndexProbe)>,
+        lookup: Option<(EvidenceCost, Arc<dyn BoundIndex>)>,
         trace: Option<BindingTrace<'_>>,
         cost_inputs: EvidenceCostInputs,
     ) -> Acquisition {
@@ -113,20 +110,32 @@ impl EvidenceBinding {
 
 #[cfg(test)]
 mod tests {
+    use futures::future::BoxFuture;
+    use std::ops::Range;
     use std::sync::Arc;
     use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
     use vortex_error::VortexResult;
 
     #[derive(Debug)]
-    struct Lookup;
-    impl crate::plan::SecondaryIndex for Lookup {}
+    struct Lookup(EvidenceCost);
+    impl crate::plan::BoundIndex for Lookup {
+        fn cost(&self) -> Option<EvidenceCost> {
+            Some(self.0)
+        }
+        fn eval<'a>(
+            &'a self,
+            _: Range<u64>,
+            _: &'a mut crate::plan::IoContext<'_>,
+        ) -> BoxFuture<'a, VortexResult<crate::plan::IndexEvidence>> {
+            Box::pin(async { Ok(crate::plan::IndexEvidence::Unknown) })
+        }
+    }
 
     use super::Acquisition;
     use crate::compile::ScanProgram;
-    use crate::plan::{EvidenceCost, col, lit, lt};
+    use crate::plan::{BoundIndex, EvidenceCost, col, lit, lt};
     use crate::scan::planner::EvidenceScope;
     use crate::scan::scheduling::EvidenceCostInputs;
-    use crate::scan::scheduling::IndexProbe;
 
     #[test]
     fn declining_a_remote_probe_preserves_inline_zones_only() -> VortexResult<()> {
@@ -149,15 +158,13 @@ mod tests {
             .bind(0, conjunct, None, &[])
             .unwrap();
             assert_eq!(&binding.predicate, predicate);
-            let lookup = IndexProbe::Direct(Arc::new(Lookup), binding.predicate.clone());
+            let cost = EvidenceCost::RequiresIo {
+                estimated_bytes: 16,
+            };
+            let lookup: Arc<dyn BoundIndex> = Arc::new(Lookup(cost));
             binding.plan_acquisition(
                 Some(zones),
-                Some((
-                    EvidenceCost::RequiresIo {
-                        estimated_bytes: 16,
-                    },
-                    lookup,
-                )),
+                Some((cost, lookup)),
                 None,
                 EvidenceCostInputs::test(4096, remote),
             )
@@ -194,9 +201,7 @@ mod tests {
                 panic!("index skipped")
             };
             assert_eq!(approved.deferred_bytes(), Some(bytes));
-            assert!(
-                matches!(approved.index, Some(IndexProbe::Direct(_, ref expr)) if expr == predicate)
-            );
+            assert!(approved.index.is_some());
         }
         Ok(())
     }

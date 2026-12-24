@@ -134,7 +134,7 @@ fn budget_driven_lookahead_coalesces_column_major_chunks_and_leaks_zero_bytes() 
 
 #[test]
 fn prefilter_evidence_wave_coalesces_multi_column_zone_stats_into_one_rtt() -> VortexResult<()> {
-    #[derive(Debug)]
+    #[derive(Debug, Clone)]
     struct IoBackedColIndex {
         object: ObjectId,
         offset: u64,
@@ -143,15 +143,20 @@ fn prefilter_evidence_wave_coalesces_multi_column_zone_stats_into_one_rtt() -> V
     }
 
     impl SecondaryIndex for IoBackedColIndex {
-        fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
+        fn bind_index(&self, _: &BoundExpression) -> Option<Box<dyn crate::plan::BoundIndex>> {
+            Some(Box::new(self.clone()))
+        }
+    }
+
+    impl crate::plan::BoundIndex for IoBackedColIndex {
+        fn cost(&self) -> Option<EvidenceCost> {
             Some(EvidenceCost::RequiresIo {
                 estimated_bytes: self.byte_len as usize,
             })
         }
 
-        fn eval_index<'a>(
+        fn eval<'a>(
             &'a self,
-            _predicate: &'a BoundExpression,
             _row_span: Range<u64>,
             io: &'a mut IoContext<'_>,
         ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {

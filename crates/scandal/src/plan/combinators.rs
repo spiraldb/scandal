@@ -269,12 +269,14 @@ impl ZoneSource for ConstantEvidenceSource {
         }))
     }
 
-    fn resident_zone_facts(
+    fn resident_proof_column(
         &self,
         input: Option<&BoundExpression>,
-    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+    ) -> VortexResult<Option<crate::compile::evidence::ProofColumn>> {
         let Some(input) = input else {
-            return Ok(Some(Arc::new(ZoneFacts::rows(self.zone_bounds()))));
+            return Ok(Some(crate::compile::evidence::ProofColumn::Facts(
+                Arc::new(ZoneFacts::rows(self.zone_bounds())),
+            )));
         };
         let Some((value, stats)) = self.lookup_input(input) else {
             return Ok(None);
@@ -282,8 +284,13 @@ impl ZoneSource for ConstantEvidenceSource {
         if self.row_count == 0 || !value.dtype().eq_ignore_nullability(input.dtype()) {
             return Ok(None);
         }
-        ZoneFacts::column(self.zone_bounds(), input.clone(), vec![Some(stats.clone())])
-            .map(|facts| Some(Arc::new(facts)))
+        ZoneFacts::column(self.zone_bounds(), input.clone(), vec![Some(stats.clone())]).map(
+            |facts| {
+                Some(crate::compile::evidence::ProofColumn::Facts(Arc::new(
+                    facts,
+                )))
+            },
+        )
     }
 
     fn zone_ranking_hints(
@@ -715,6 +722,18 @@ impl FieldSource for RemapFieldSource {
 
     fn dtype(&self) -> &DType {
         &self.table_dtype
+    }
+
+    fn may_have_field_index(&self, field: FieldOrdinal) -> bool {
+        match self.mappings.get(field.0) {
+            Some(FieldMapping::Physical(id)) => self.physical_fields.may_have_field_index(*id),
+            Some(
+                FieldMapping::Constant(_)
+                | FieldMapping::FileDefault { .. }
+                | FieldMapping::RowId { .. },
+            )
+            | None => false,
+        }
     }
 
     fn field_zones(&self, input: &BoundExpression, rows: u64) -> Option<Arc<dyn ZoneSource>> {

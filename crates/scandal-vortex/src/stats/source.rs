@@ -21,11 +21,11 @@ use vortex_layout::layouts::zoned::Zoned;
 use vortex_session::VortexSession;
 
 use scandal::compile::ZoneStats;
-use scandal::compile::evidence::{ZoneFacts, ZoneTable};
+use scandal::compile::evidence::{ProofColumn, ZoneFacts, ZoneTable};
 use scandal::io::ObjectId;
 use scandal::plan::{
-    AggRequest, EvidenceCost, IoContext, MetadataRequest, ResidentAggregates, ZoneBounds,
-    ZoneSelection, ZoneSource, ZoneStatRequest,
+    AggRequest, ColumnSelection, EvidenceCost, IoContext, MetadataRequest, ResidentAggregates,
+    ZoneBounds, ZoneSelection, ZoneSource, ZoneStatRequest,
 };
 
 use crate::registry::{VortexLowerCx, VortexSharedState};
@@ -299,7 +299,7 @@ impl ZoneSource for VortexZoneSource {
         }))
     }
 
-    fn zone_stat_cost(&self) -> Option<EvidenceCost> {
+    fn zone_stat_cost(&self, _columns: &ColumnSelection) -> Option<EvidenceCost> {
         self.cost()
     }
 
@@ -308,41 +308,32 @@ impl ZoneSource for VortexZoneSource {
         Some(Arc::new(self.clone()))
     }
 
-    fn resident_zone_table(
+    fn resident_proof_column(
         &self,
-        input: &BoundExpression,
-    ) -> VortexResult<Option<Arc<dyn ZoneTable>>> {
+        input: Option<&BoundExpression>,
+    ) -> VortexResult<Option<ProofColumn>> {
+        let Some(input) = input else {
+            return Ok(Some(ProofColumn::Facts(Arc::new(ZoneFacts::rows(
+                self.zone_bounds(),
+            )))));
+        };
         if !self.describes(input) {
             return Ok(None);
         }
         let Some(resident) = self.resident_table() else {
             return Ok(None);
         };
-        Ok(self.decode_table(resident)?.map(|table| {
-            Arc::new(table::WindowTable {
-                table,
-                window: self.window.clone(),
-                session: self.session.clone(),
-            }) as Arc<dyn ZoneTable>
-        }))
-    }
-
-    fn resident_zone_facts(
-        &self,
-        input: Option<&BoundExpression>,
-    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
-        let Some(input) = input else {
-            return Ok(Some(Arc::new(ZoneFacts::rows(self.zone_bounds()))));
-        };
-        if !self.describes(input) {
-            return Ok(None);
-        }
-        let Some(table) = self.resident_table() else {
-            return Ok(None);
-        };
-        self.decode_table(table)?
-            .map(|table| self.facts(&table, input.clone()).map(Arc::new))
-            .transpose()
+        Ok(self
+            .decode_table(resident)?
+            .map(|table| ProofColumn::Table {
+                input: input.clone(),
+                bounds: self.zone_bounds(),
+                table: Arc::new(table::WindowTable {
+                    table,
+                    window: self.window.clone(),
+                    session: self.session.clone(),
+                }) as Arc<dyn ZoneTable>,
+            }))
     }
 
     fn bind_zone_stats<'a>(

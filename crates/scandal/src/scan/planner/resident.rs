@@ -13,7 +13,7 @@ use vortex_mask::Mask;
 use super::ProofStrength;
 use super::progress::PruningEvidence;
 use crate::compile::CompiledConjunct;
-use crate::compile::evidence::{CompiledProof, ResidentProof, ZoneFacts};
+use crate::compile::evidence::{CompiledProof, ProofColumn, ResidentProof};
 use crate::format::ExpansionRequest;
 use crate::plan::{RowSet, ZoneBounds, ZoneSource};
 
@@ -39,7 +39,7 @@ impl ResidentSelection {
     pub fn evaluate(
         rows: u64,
         conjuncts: &[CompiledConjunct],
-        resolve: impl FnMut(&BoundExpression) -> VortexResult<Option<Arc<ZoneFacts>>>,
+        resolve: impl FnMut(&BoundExpression) -> VortexResult<Option<ProofColumn>>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Self> {
         Self::select(rows, conjuncts, &[], resolve, ctx)
@@ -50,7 +50,7 @@ impl ResidentSelection {
     pub fn for_request(
         rows: u64,
         request: &ExpansionRequest,
-        resolve: impl FnMut(&BoundExpression) -> VortexResult<Option<Arc<ZoneFacts>>>,
+        resolve: impl FnMut(&BoundExpression) -> VortexResult<Option<ProofColumn>>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Self> {
         if !request.allows_open_pruning() {
@@ -65,30 +65,48 @@ impl ResidentSelection {
         )
     }
 
-    /// Publish native proofs ahead of another independent dependency. Only
-    /// the worker knows which rows are live and can account for exclusions.
+    /// Publish native proofs ahead of another independent dependency in a single
+    /// combined [`RegionProof`] layer (preventing $K$ sequential worker rounds on
+    /// multi-conjunct groups). Only the worker knows which rows are live and can
+    /// account for exclusions.
     pub fn before_expansion(
-        mut data: Arc<crate::Plan>,
+        data: Arc<crate::Plan>,
         rows: u64,
         request: &ExpansionRequest,
-        mut resolve: impl FnMut(&BoundExpression) -> VortexResult<Option<Arc<ZoneFacts>>>,
+        mut resolve: impl FnMut(&BoundExpression) -> VortexResult<Option<ProofColumn>>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Arc<crate::Plan>> {
-        // The outermost source is visited first. Keep static credit ahead of snapshots.
-        for (_, proof) in Self::proofs(request.open_conjuncts(), request.dynamic_slots()).rev() {
-            if let Some(result) = proof.evaluate_resident(rows, &mut resolve, ctx)?
+        let mut evaluated = Vec::new();
+        for (_, proof) in Self::proofs(request.open_conjuncts(), request.dynamic_slots()) {
+            if let Some(result) = proof.evaluate_columns(rows, &mut resolve, ctx)?
                 && result.mask.true_count() != 0
             {
-                data = Arc::new(crate::Plan::zoned(
-                    data,
-                    Arc::new(RegionProof {
-                        expression: proof.raw_proof.clone(),
-                        result,
-                    }),
-                ));
+                evaluated.push((proof.raw_proof.clone(), result));
             }
         }
-        Ok(data)
+        if evaluated.is_empty() {
+            return Ok(data);
+        }
+        let Some(bounds) = ZoneBounds::refinement(evaluated.iter().map(|(_, r)| &r.bounds)) else {
+            return Ok(data);
+        };
+        let mut proofs: Vec<(BoundExpression, Mask)> = Vec::with_capacity(evaluated.len());
+        for (expr, result) in evaluated {
+            let mask = if result.bounds == bounds {
+                result.mask
+            } else {
+                project_mask_to_refinement(&result.bounds, &result.mask, &bounds)
+            };
+            if let Some((_, existing)) = proofs.iter_mut().find(|(e, _)| e == &expr) {
+                *existing = &*existing | &mask;
+            } else {
+                proofs.push((expr, mask));
+            }
+        }
+        Ok(Arc::new(crate::Plan::zoned(
+            data,
+            Arc::new(RegionProof { bounds, proofs }),
+        )))
     }
 
     /// Bind static satisfaction once across a physical directory. Only a
@@ -99,7 +117,7 @@ impl ResidentSelection {
         rows: u64,
         partitions: impl Iterator<Item = (usize, Range<u64>)>,
         request: &ExpansionRequest,
-        mut resolve: impl FnMut(&BoundExpression) -> VortexResult<Option<Arc<ZoneFacts>>>,
+        mut resolve: impl FnMut(&BoundExpression) -> VortexResult<Option<ProofColumn>>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Vec<(usize, Arc<dyn ZoneSource>)>> {
         if !request.allows_open_pruning() {
@@ -118,7 +136,7 @@ impl ResidentSelection {
         }
         for conjunct in request.static_conjuncts() {
             if let Some(proof) = &conjunct.satisfy_proof
-                && let Some(result) = proof.evaluate_resident(rows, &mut resolve, ctx)?
+                && let Some(result) = proof.evaluate_columns(rows, &mut resolve, ctx)?
             {
                 let covered = result.rows();
                 if !covered.is_empty() {
@@ -156,7 +174,7 @@ impl ResidentSelection {
         rows: u64,
         conjuncts: &[CompiledConjunct],
         dynamic: &[usize],
-        mut resolve: impl FnMut(&BoundExpression) -> VortexResult<Option<Arc<ZoneFacts>>>,
+        mut resolve: impl FnMut(&BoundExpression) -> VortexResult<Option<ProofColumn>>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Self> {
         let mut selection = Self::all(rows);
@@ -164,7 +182,7 @@ impl ResidentSelection {
             if selection.candidates.is_empty() {
                 break;
             }
-            if let Some(result) = proof.evaluate_resident(rows, &mut resolve, ctx)? {
+            if let Some(result) = proof.evaluate_columns(rows, &mut resolve, ctx)? {
                 selection.apply(result, snapshot);
             }
         }
@@ -238,17 +256,40 @@ impl ZoneSource for PartitionProofs {
     }
 }
 
+fn project_mask_to_refinement(
+    parent_bounds: &ZoneBounds,
+    parent_mask: &Mask,
+    refined: &ZoneBounds,
+) -> Mask {
+    let mut parent = 0;
+    Mask::from_iter((0..refined.len()).map(|idx| {
+        let Some(child) = refined.zone_row_range(idx) else {
+            return false;
+        };
+        while let Some(span) = parent_bounds.zone_row_range(parent) {
+            if span.end <= child.start {
+                parent += 1;
+            } else {
+                return child.start >= span.start
+                    && child.end <= span.end
+                    && parent_mask.value(parent);
+            }
+        }
+        false
+    }))
+}
+
 #[derive(Debug)]
 struct RegionProof {
+    bounds: ZoneBounds,
     // Opening and execution can independently bind the same dynamic snapshot.
     // Compare the bound functions and inputs, including the snapshot identity.
-    expression: BoundExpression,
-    result: ResidentProof,
+    proofs: Vec<(BoundExpression, Mask)>,
 }
 
 impl ZoneSource for RegionProof {
     fn zone_bounds(&self) -> ZoneBounds {
-        self.result.bounds.clone()
+        self.bounds.clone()
     }
 
     fn known_zone_bounds(&self) -> Option<ZoneBounds> {
@@ -256,14 +297,15 @@ impl ZoneSource for RegionProof {
     }
 
     fn try_cached_proof(&self, proof: &BoundExpression, bounds: &ZoneBounds) -> Option<Mask> {
-        if *bounds != self.result.bounds {
+        if *bounds != self.bounds {
             return None;
         }
-        Some(if &self.expression == proof {
-            self.result.mask.clone()
-        } else {
-            Mask::new_false(bounds.len())
-        })
+        Some(
+            self.proofs
+                .iter()
+                .find(|(expr, _)| expr == proof)
+                .map_or_else(|| Mask::new_false(bounds.len()), |(_, mask)| mask.clone()),
+        )
     }
 }
 
@@ -277,7 +319,7 @@ mod tests {
     use vortex_expr::root;
 
     use super::RegionProof;
-    use crate::compile::evidence::{CompiledProof, IntegerMembership, ResidentProof};
+    use crate::compile::evidence::{CompiledProof, IntegerMembership};
     use crate::compile::{EvidenceEvaluator, ZoneStats};
     use crate::plan::{ZoneBounds, ZoneSource};
 
@@ -331,11 +373,8 @@ mod tests {
                 &mut ctx,
             )?;
             let source = RegionProof {
-                expression: proof,
-                result: ResidentProof {
-                    bounds: bounds.clone(),
-                    mask,
-                },
+                bounds: bounds.clone(),
+                proofs: vec![(proof, mask)],
             };
             let cached = source
                 .try_cached_proof(&compile(snapshot)?, &bounds)
@@ -346,6 +385,102 @@ mod tests {
                 .expect("matching bounds");
             assert_eq!(changed.true_count(), 0);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn before_expansion_combines_multi_conjunct_proofs_into_single_layer() -> VortexResult<()> {
+        use vortex_array::dtype::{FieldNames, StructFields};
+        use vortex_expr::{and, col, gt, lt};
+
+        use super::ResidentSelection;
+        use crate::compile::evidence::{ProofColumn, ZoneFacts};
+        use crate::operator::scan::ScanRequest;
+        use crate::plan::{Emit, Plan};
+
+        let i64_nn = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let dtype = DType::Struct(
+            StructFields::new(FieldNames::from(["a", "b"]), vec![i64_nn.clone(), i64_nn]),
+            Nullability::NonNullable,
+        );
+        let col_a = col("a").bind(&dtype)?;
+        let col_b = col("b").bind(&dtype)?;
+        let filter = and(
+            lt(col("a"), vortex_expr::lit(5_i64)),
+            gt(col("b"), vortex_expr::lit(50_i64)),
+        )
+        .bind(&dtype)?;
+        let request = ScanRequest::new(Some(filter), Emit::project_all(&dtype))
+            .for_expansion(EvidenceEvaluator::default_session());
+
+        // Different ragged partitions for column `a` ([0..4, 4..10]) and column `b` ([0..6, 6..10]).
+        let bounds_a = ZoneBounds::Ragged(Arc::from([0..4, 4..10]));
+        let bounds_b = ZoneBounds::Ragged(Arc::from([0..6, 6..10]));
+        let make_stat = |lo: i64, hi: i64| {
+            Some(ZoneStats {
+                min: Some(Scalar::from(lo)),
+                max: Some(Scalar::from(hi)),
+                null_count: Some(0),
+                nan_count: Some(0),
+                is_exact: true,
+            })
+        };
+        let facts_a = Arc::new(ZoneFacts::column(
+            bounds_a,
+            col_a.clone(),
+            vec![make_stat(10, 20), make_stat(0, 10)],
+        )?);
+        let facts_b = Arc::new(ZoneFacts::column(
+            bounds_b,
+            col_b.clone(),
+            vec![make_stat(0, 100), make_stat(0, 10)],
+        )?);
+
+        let leaf = Arc::new(Plan::Empty {
+            dtype: dtype.clone(),
+        });
+        let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+        let wrapped = ResidentSelection::before_expansion(
+            Arc::clone(&leaf),
+            10,
+            &request,
+            |input| {
+                if input == &col_a {
+                    Ok(Some(ProofColumn::Facts(Arc::clone(&facts_a))))
+                } else if input == &col_b {
+                    Ok(Some(ProofColumn::Facts(Arc::clone(&facts_b))))
+                } else {
+                    Ok(None)
+                }
+            },
+            &mut ctx,
+        )?;
+
+        // Must emit ONE single `Plan::Zoned(RegionProof)` layer directly wrapping `leaf`,
+        // NEVER K stacked `Plan::Zoned` layers.
+        let Plan::Zoned { data, zones } = wrapped.as_ref() else {
+            panic!("expected single Plan::Zoned wrapper");
+        };
+        assert!(
+            Arc::ptr_eq(data, &leaf),
+            "before_expansion must not stack multiple Plan::Zoned layers"
+        );
+        let source = zones.partition(data).expect("bound RegionProof");
+        // Common refinement of [0..4, 4..10] and [0..6, 6..10] is [0..4, 4..6, 6..10].
+        let refined = source.zone_bounds();
+        assert_eq!(refined, ZoneBounds::Ragged(Arc::from([0..4, 4..6, 6..10])));
+        let p0 = request.open_conjuncts()[0].falsify_proof.as_ref().unwrap();
+        let p1 = request.open_conjuncts()[1].falsify_proof.as_ref().unwrap();
+        let m0 = source.try_cached_proof(&p0.raw_proof, &refined).unwrap();
+        let m1 = source.try_cached_proof(&p1.raw_proof, &refined).unwrap();
+        assert_eq!(
+            [m0.value(0), m0.value(1), m0.value(2)],
+            [true, false, false]
+        );
+        assert_eq!(
+            [m1.value(0), m1.value(1), m1.value(2)],
+            [false, false, true]
+        );
         Ok(())
     }
 }

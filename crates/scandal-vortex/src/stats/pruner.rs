@@ -109,6 +109,38 @@ impl ZoneInputs for FileZoneMaps<'_> {
         (!parts.is_empty()).then_some(parts)
     }
 
+    fn cold_object(&self) -> Option<ObjectId> {
+        Some(self.object_id)
+    }
+
+    fn cold_evidence_bytes(&self, parts: &Self::Descriptor) -> Option<usize> {
+        let segment_map = self.footer.segment_map();
+        let mut total = 0usize;
+        for part in parts {
+            if part.resident {
+                continue;
+            }
+            if let Some(flat) = part.table.layout.as_opt::<Flat>()
+                && let Some(spec) = segment_map.get(*flat.segment_id() as usize)
+            {
+                total = total.saturating_add(usize::try_from(spec.length).unwrap_or(usize::MAX));
+            }
+        }
+        (total > 0).then_some(total)
+    }
+
+    fn estimated_payload_bytes(&self, io: &IoContext<'_>) -> Option<u64> {
+        io.scheduler().object_len(self.object_id).or_else(|| {
+            let sum: u64 = self
+                .footer
+                .segment_map()
+                .iter()
+                .map(|spec| u64::from(spec.length))
+                .sum();
+            (sum > 0).then_some(sum)
+        })
+    }
+
     async fn column(
         &self,
         input: &BoundExpression,

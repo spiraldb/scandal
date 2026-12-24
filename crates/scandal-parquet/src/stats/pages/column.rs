@@ -24,7 +24,7 @@ use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
 use scandal::compile::ZoneStats;
-use scandal::compile::evidence::{LazyProofColumns, ProofStat, ZoneFacts, ZoneTable};
+use scandal::compile::evidence::{LazyProofColumns, ProofColumn, ProofStat, ZoneFacts, ZoneTable};
 use scandal::plan::{FieldOrdinal, MetadataRequest, ZoneBounds, ZoneSource};
 
 use super::{ParquetStatsExtractor, ParquetZoneSource};
@@ -501,20 +501,28 @@ impl ParquetZoneSource {
             .clone()?
     }
 
-    pub(crate) fn page_facts(
-        &self,
-        input: &BoundExpression,
-    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+    pub(crate) fn page_column(&self, input: &BoundExpression) -> VortexResult<Option<ProofColumn>> {
         let Some((leaf, field)) = self.resolve_stat_leaf(input)? else {
             return Ok(None);
         };
         let Some(table) = self.column_page_table(leaf, &field, input.dtype()) else {
             return Ok(None);
         };
-        let Some(stats) = table.full_stats_opt()? else {
-            return Ok(None);
+        let bounds = if self.window.start == 0 && self.window.end == self.rg_rows {
+            table.bounds.clone()
+        } else {
+            table.bounds.window(&self.window)
         };
-        table.project_facts(stats, &self.window, input).map(Some)
+        let page_slice = table.bounds.overlapping(self.window.clone());
+        Ok(Some(ProofColumn::Table {
+            input: input.clone(),
+            bounds,
+            table: Arc::new(WindowedParquetPageTable {
+                table,
+                window: self.window.clone(),
+                page_slice,
+            }),
+        }))
     }
 
     pub(super) fn cached_footer(&self, leaf: usize) -> Option<ZoneStats> {
@@ -712,39 +720,34 @@ impl ZoneSource for ParquetColumnZoneSource {
         self.bounds.get_or_init(|| self.compute_bounds()).clone()
     }
 
-    fn resident_zone_table(
-        &self,
-        input: &BoundExpression,
-    ) -> VortexResult<Option<Arc<dyn ZoneTable>>> {
-        if !input.is_root() || input.dtype() != &self.dtype {
-            return Ok(None);
-        }
-        let Some(table) = self
-            .parent
-            .column_page_table(self.leaf, &self.field, &self.dtype)
-        else {
-            return Ok(None);
-        };
-        let full = ZoneBounds::Ragged(Arc::clone(&table.ranges));
-        let page_slice = full.overlapping(self.parent.window.clone());
-        Ok(Some(Arc::new(WindowedParquetPageTable {
-            table,
-            window: self.parent.window.clone(),
-            page_slice,
-        })))
-    }
-
-    fn resident_zone_facts(
+    fn resident_proof_column(
         &self,
         input: Option<&BoundExpression>,
-    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+    ) -> VortexResult<Option<ProofColumn>> {
         let Some(input) = input else {
-            return Ok(Some(Arc::new(ZoneFacts::rows(self.zone_bounds()))));
+            return Ok(Some(ProofColumn::Facts(Arc::new(ZoneFacts::rows(
+                self.zone_bounds(),
+            )))));
         };
         if !input.is_root() || input.dtype() != &self.dtype {
             return Ok(None);
         }
-        Ok(self.facts(false)?.cloned())
+        if let Some(table) = self
+            .parent
+            .column_page_table(self.leaf, &self.field, &self.dtype)
+        {
+            let page_slice = table.bounds.overlapping(self.parent.window.clone());
+            return Ok(Some(ProofColumn::Table {
+                input: input.clone(),
+                bounds: self.zone_bounds(),
+                table: Arc::new(WindowedParquetPageTable {
+                    table,
+                    window: self.parent.window.clone(),
+                    page_slice,
+                }),
+            }));
+        }
+        Ok(self.facts(false)?.cloned().map(ProofColumn::Facts))
     }
 
     fn requires_fine_zones(&self) -> bool {

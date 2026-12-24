@@ -531,7 +531,7 @@ fn external_scalar_fn_in_filter_and_project_with_compound_expr_and_dynamic_sourc
 //           and Two-Factor `EvidenceCost::RequiresIo` ROI Gate!
 // ============================================================================
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct MockSecondaryIndex {
     cost: EvidenceCost,
     response: IndexEvidence,
@@ -539,13 +539,18 @@ struct MockSecondaryIndex {
 }
 
 impl SecondaryIndex for MockSecondaryIndex {
-    fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
+    fn bind_index(&self, _: &BoundExpression) -> Option<Box<dyn scandal::plan::BoundIndex>> {
+        Some(Box::new(self.clone()))
+    }
+}
+
+impl scandal::plan::BoundIndex for MockSecondaryIndex {
+    fn cost(&self) -> Option<EvidenceCost> {
         Some(self.cost)
     }
 
-    fn eval_index(
+    fn eval(
         &self,
-        _predicate: &BoundExpression,
         _row_span: Range<u64>,
         _io: &mut IoContext<'_>,
     ) -> BoxFuture<'_, VortexResult<IndexEvidence>> {

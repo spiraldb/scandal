@@ -160,14 +160,14 @@ impl BloomFile {
         predicate: &BoundExpression,
         rows: std::ops::Range<u64>,
     ) -> VortexResult<IndexEvidence> {
+        let Some(bound) = evidence.bind_index(predicate) else {
+            return Ok(IndexEvidence::Unknown);
+        };
         let scope = self.scheduler.scope();
         let mut session = scope.session();
         let mut io = IoContext::new(&scope, &mut session);
-        let (evidence, _, _) = run_sans_io(
-            &self.scheduler,
-            &self.bytes,
-            evidence.eval_index(predicate, rows, &mut io),
-        )?;
+        let (evidence, _, _) =
+            run_sans_io(&self.scheduler, &self.bytes, bound.eval(rows, &mut io))?;
         Ok(evidence)
     }
 }
@@ -229,7 +229,12 @@ fn planned_zones_probe_their_own_row_group_bloom_filter() -> VortexResult<()> {
     let mut pruned = 0;
     for (rows, evidence) in &zones {
         let n = rows.end - rows.start;
-        assert!(evidence.index_cost(&in_rg1).is_some());
+        assert!(
+            evidence
+                .bind_index(&in_rg1)
+                .and_then(|b| b.cost())
+                .is_some()
+        );
         let answer = file.probe(evidence, &in_rg1, 0..n)?;
         if (4..8).contains(&rows.start) {
             assert_eq!(answer, IndexEvidence::Unknown);
@@ -252,7 +257,7 @@ fn planned_zones_probe_their_own_row_group_bloom_filter() -> VortexResult<()> {
     // A predicate with no membership clause is neither priced nor probed.
     let range = bound::gt(bound::col("k", file.dtype()), bound::lit(5_i64));
     let (rows, evidence) = &zones[0];
-    assert!(evidence.index_cost(&range).is_none());
+    assert!(evidence.bind_index(&range).is_none());
     assert!(matches!(
         file.probe(evidence, &range, rows.clone())?,
         IndexEvidence::Unknown
@@ -295,7 +300,7 @@ fn reordered_table_probes_only_the_matching_file_field() -> VortexResult<()> {
 
     // Every row matches v = 42. Using its table ordinal would probe k and drop them all.
     let present = bound::eq(bound::col("v", table.clone()), bound::lit(42_i64));
-    assert!(evidence.index_cost(&present).is_none());
+    assert!(evidence.bind_index(&present).is_none());
     assert!(matches!(
         file.probe(evidence, &present, rows.clone())?,
         IndexEvidence::Unknown
@@ -309,7 +314,7 @@ fn reordered_table_probes_only_the_matching_file_field() -> VortexResult<()> {
         Nullability::NonNullable,
     );
     let incompatible = bound::eq(bound::col("k", other), bound::lit(42_f64));
-    assert!(evidence.index_cost(&incompatible).is_none());
+    assert!(evidence.bind_index(&incompatible).is_none());
     assert_eq!(
         file.probe(evidence, &incompatible, rows.clone())?,
         IndexEvidence::Unknown
@@ -317,7 +322,12 @@ fn reordered_table_probes_only_the_matching_file_field() -> VortexResult<()> {
     assert_eq!(counters.snapshot().probes, 0);
 
     let absent = bound::eq(bound::col("k", table), bound::lit(42_i64));
-    assert!(evidence.index_cost(&absent).is_some());
+    assert!(
+        evidence
+            .bind_index(&absent)
+            .and_then(|b| b.cost())
+            .is_some()
+    );
     assert!(is_refuted(&file.probe(evidence, &absent, rows.clone())?));
     Ok(())
 }
@@ -384,30 +394,29 @@ fn file_projection_retains_only_unchanged_named_indexes() -> VortexResult<()> {
         let k = bound::col("k", table.clone());
         for name in ["v", "missing"] {
             let predicate = bound::eq(bound::col(name, table.clone()), bound::lit(42_i64));
-            assert!(evidence.index_cost(&predicate).is_none());
+            assert!(evidence.bind_index(&predicate).is_none());
             assert_eq!(
                 file.probe(evidence, &predicate, rows.clone())?,
                 IndexEvidence::Unknown
             );
         }
         let absent = bound::eq(k, bound::lit(42_i64));
-        assert!(evidence.index_cost(&absent).is_some());
+        let bound = evidence
+            .bind_index(&absent)
+            .ok_or_else(|| vortex_err!("ProjectedIndex must retain BoundParquetBloom"))?;
+        assert!(bound.cost().is_some());
         let result = file.probe(evidence, &absent, rows.clone())?;
         assert!(is_refuted(&result));
 
-        // ProjectedIndex::prepare_index forwards to ParquetZoneSource::prepare_index.
-        let prep_req = ScanRequest::new(Some(absent), scandal::plan::Emit::project_all(&table))
-            .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
-        let (_, prepared) = evidence
-            .prepare_index(&prep_req.open_conjuncts()[0])
-            .ok_or_else(|| vortex_err!("ProjectedIndex must retain PreparedParquetBloom"))?;
+        // Live cost transitions to InMemory after the first probe populates the cache!
+        assert_eq!(bound.cost(), Some(EvidenceCost::InMemory));
         let scope = file.scheduler.scope();
         let mut session = scope.session();
         let mut io = IoContext::new(&scope, &mut session);
         let (prep_result, _, _) = run_sans_io(
             &file.scheduler,
             &file.bytes,
-            prepared.eval(rows.clone(), &mut io),
+            bound.eval(rows.clone(), &mut io),
         )?;
         assert!(is_refuted(&prep_result));
     }
@@ -484,18 +493,20 @@ fn sibling_windows_share_a_filter_but_do_not_hide_read_errors() -> VortexResult<
     );
     let zone = group.window(0..3);
     let probe = |bytes: &Bytes, key| {
+        let bound = zone
+            .bind_index(&file.k_eq(key))
+            .ok_or_else(|| vortex_err!("expected bound bloom"))?;
         let scope = scheduler.scope();
         let mut session = scope.session();
         let mut io = IoContext::new(&scope, &mut session);
-        run_sans_io(
-            &scheduler,
-            bytes,
-            zone.eval_index(&file.k_eq(key), 0..3, &mut io),
-        )
+        run_sans_io(&scheduler, bytes, bound.eval(0..3, &mut io))
     };
 
+    let bound_k1 = zone
+        .bind_index(&file.k_eq(1))
+        .ok_or_else(|| vortex_err!("bound k=1"))?;
     assert!(matches!(
-        zone.index_cost(&file.k_eq(1)),
+        bound_k1.cost(),
         Some(EvidenceCost::RequiresIo { estimated_bytes }) if estimated_bytes > 0
     ));
     // A failed backend read must be retryable. The advertised object length is unchanged.
@@ -503,10 +514,8 @@ fn sibling_windows_share_a_filter_but_do_not_hide_read_errors() -> VortexResult<
     let (answer, reads, _) = probe(&file.bytes, 102)?;
     assert_eq!(answer, IndexEvidence::Unknown);
     assert_eq!(reads, 1);
-    assert!(matches!(
-        zone.index_cost(&file.k_eq(1)),
-        Some(EvidenceCost::InMemory)
-    ));
+    // Live cost on the ALREADY-BOUND handle immediately sees InMemory!
+    assert_eq!(bound_k1.cost(), Some(EvidenceCost::InMemory));
     let (answer, reads, _) = probe(&file.bytes, 1)?;
     assert!(is_refuted(&answer));
     assert_eq!(reads, 0);
@@ -514,20 +523,18 @@ fn sibling_windows_share_a_filter_but_do_not_hide_read_errors() -> VortexResult<
     // After group-level admission the page view cannot offer or replay the same proof.
     let predicate = file.k_eq(1);
     let sibling = group.window(1..4);
-    assert_eq!(sibling.index_cost(&predicate), Some(EvidenceCost::InMemory));
+    assert_eq!(
+        sibling.bind_index(&predicate).and_then(|b| b.cost()),
+        Some(EvidenceCost::InMemory)
+    );
     let pages = sibling.after_group(Arc::from([predicate.clone()]));
-    assert!(pages.index_cost(&file.k_eq(2)).is_some());
-    assert!(pages.index_cost(&predicate).is_none());
-    let scope = scheduler.scope();
-    let mut session = scope.session();
-    let mut io = IoContext::new(&scope, &mut session);
-    let (answer, reads, _) = run_sans_io(
-        &scheduler,
-        &file.bytes,
-        pages.eval_index(&predicate, 0..3, &mut io),
-    )?;
-    assert_eq!(answer, IndexEvidence::Unknown);
-    assert_eq!(reads, 0);
+    assert!(
+        pages
+            .bind_index(&file.k_eq(2))
+            .and_then(|b| b.cost())
+            .is_some()
+    );
+    assert!(pages.bind_index(&predicate).is_none());
     Ok(())
 }
 
@@ -551,18 +558,18 @@ fn malformed_filter_is_unknown_and_not_fetched_again() -> VortexResult<()> {
     );
     let corrupted = Bytes::from(vec![0; file.bytes.len()]);
     let predicate = file.k_eq(1);
+    let bound = zone
+        .bind_index(&predicate)
+        .ok_or_else(|| vortex_err!("bound bloom"))?;
     let scope = scheduler.scope();
     let mut session = scope.session();
     let mut io = IoContext::new(&scope, &mut session);
     for expected_reads in [1, 0] {
-        let (answer, reads, _) = run_sans_io(
-            &scheduler,
-            &corrupted,
-            zone.eval_index(&predicate, 0..4, &mut io),
-        )?;
+        let (answer, reads, _) = run_sans_io(&scheduler, &corrupted, bound.eval(0..4, &mut io))?;
         assert_eq!(answer, IndexEvidence::Unknown);
         assert_eq!(reads, expected_reads);
-        assert!(zone.index_cost(&predicate).is_none());
+        assert!(bound.cost().is_none());
+        assert!(zone.bind_index(&predicate).is_none());
     }
     Ok(())
 }

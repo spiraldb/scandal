@@ -73,7 +73,7 @@ fn run(
     assert_eq!(trace.touches(bloom..bloom + 1), acquire);
     assert_eq!(
         trace.touches(index),
-        !resident && needs_data && policy != EvidencePolicy::SkipOptionalEvidence
+        !resident && needs_data && policy == EvidencePolicy::WaitForEvidence
     );
     assert_eq!(trace.touches(start..start + size), needs_data || race);
     let (payload, len) = metadata.row_group(0).column(1).byte_range();
@@ -127,21 +127,20 @@ fn paired_bloom_acquisition_measures_physical_dispatch() -> VortexResult<()> {
             if expected.is_empty() {
                 assert_eq!(wait.reads.len(), 1);
                 assert!(wait.bytes() < read.bytes());
+            } else if resident {
+                assert_eq!(wait.reads.len(), adaptive.reads.len());
+                assert!(wait.bytes() > read.bytes());
             } else {
-                assert_eq!(
-                    wait.reads.len(),
-                    adaptive.reads.len() + usize::from(!resident)
-                );
-                if resident {
-                    assert!(wait.bytes() > read.bytes());
-                } else {
-                    // Cold bypass reads whole chunks. Page offsets make matching payload cheaper.
-                    assert!(wait.bytes() < read.bytes());
-                }
+                // Cold bypass and S3 tiny-group Adaptive skip both cold Bloom and cold page indexes;
+                // WaitForEvidence fetches both, making matching payload cheaper.
+                assert!(wait.reads.len() > adaptive.reads.len());
+                assert!(wait.bytes() < read.bytes());
             }
             if !resident {
-                // Bypass also avoids page indexes. Adaptive reads them for the unresolved key.
-                assert!(adaptive.reads.len() > read.reads.len());
+                // High-TTFB S3 Adaptive skips tiny-payload cold page indexes consistently with
+                // cold Bloom probes, matching SkipOptionalEvidence without an extra RTT.
+                assert_eq!(adaptive.reads, read.reads);
+                assert_eq!(adaptive.bytes(), read.bytes());
             } else if delayed && expected.is_empty() {
                 assert!(adaptive.bytes() > read.bytes());
             } else {

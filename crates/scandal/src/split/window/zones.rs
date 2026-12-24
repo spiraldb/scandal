@@ -9,7 +9,7 @@ use rustc_hash::FxHashMap;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
-use crate::compile::evidence::ZoneFacts;
+use crate::compile::evidence::{ProofColumn, ZoneFacts};
 use crate::plan::{BoundExpression, EvidenceCost, MetadataRequest, Plan, ZoneBounds, ZoneSource};
 
 type FactsByInputCache = RwLock<FxHashMap<BoundExpression, Arc<ZoneFacts>>>;
@@ -46,7 +46,7 @@ impl WindowedZones {
         rows: u64,
         window: &Range<u64>,
     ) -> Option<Arc<dyn ZoneSource>> {
-        if window.end > rows || source.zone_stat_cost() != Some(EvidenceCost::InMemory) {
+        if window.end > rows || source.zone_stat_cost_all() != Some(EvidenceCost::InMemory) {
             return None;
         }
         Some(Arc::new(Self {
@@ -113,14 +113,14 @@ impl ZoneSource for WindowedZones {
         Some(Arc::new(self.clone()))
     }
 
-    fn resident_zone_facts(
+    fn resident_proof_column(
         &self,
         input: Option<&BoundExpression>,
-    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+    ) -> VortexResult<Option<ProofColumn>> {
         match input {
             None => {
                 if let Some(cached) = self.facts_none.get() {
-                    return Ok(Some(Arc::clone(cached)));
+                    return Ok(Some(ProofColumn::Facts(Arc::clone(cached))));
                 }
                 let Some(facts) = self.source.resident_zone_facts(None)? else {
                     return Ok(None);
@@ -130,13 +130,15 @@ impl ZoneSource for WindowedZones {
                 }
                 let windowed = Arc::new(facts.window(&self.window));
                 let _ = self.facts_none.set(Arc::clone(&windowed));
-                Ok(Some(self.facts_none.get().map_or(windowed, Arc::clone)))
+                Ok(Some(ProofColumn::Facts(
+                    self.facts_none.get().map_or(windowed, Arc::clone),
+                )))
             }
             Some(expr) => {
                 if let Some(map) = self.facts_by_input.get()
                     && let Some(cached) = map.read().get(expr)
                 {
-                    return Ok(Some(Arc::clone(cached)));
+                    return Ok(Some(ProofColumn::Facts(Arc::clone(cached))));
                 }
                 let Some(facts) = self.source.resident_zone_facts(Some(expr))? else {
                     return Ok(None);
@@ -150,7 +152,7 @@ impl ZoneSource for WindowedZones {
                 let entry = guard
                     .entry(expr.clone())
                     .or_insert_with(|| Arc::clone(&windowed));
-                Ok(Some(Arc::clone(entry)))
+                Ok(Some(ProofColumn::Facts(Arc::clone(entry))))
             }
         }
     }
@@ -176,16 +178,18 @@ mod tests {
             }
         }
 
-        fn resident_zone_facts(
+        fn resident_proof_column(
             &self,
             _: Option<&BoundExpression>,
-        ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+        ) -> VortexResult<Option<ProofColumn>> {
             assert_ne!(
                 self.0,
                 thread::current().id(),
                 "acquired parent facts on driver"
             );
-            Ok(Some(Arc::new(ZoneFacts::rows(self.zone_bounds()))))
+            Ok(Some(ProofColumn::Facts(Arc::new(ZoneFacts::rows(
+                self.zone_bounds(),
+            )))))
         }
     }
 
@@ -226,12 +230,14 @@ mod tests {
                 }
             }
 
-            fn resident_zone_facts(
+            fn resident_proof_column(
                 &self,
                 _: Option<&BoundExpression>,
-            ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+            ) -> VortexResult<Option<ProofColumn>> {
                 self.0.fetch_add(1, Ordering::Relaxed);
-                Ok(Some(Arc::new(ZoneFacts::rows(self.zone_bounds()))))
+                Ok(Some(ProofColumn::Facts(Arc::new(ZoneFacts::rows(
+                    self.zone_bounds(),
+                )))))
             }
         }
 

@@ -8,11 +8,10 @@ use crate::registry::DecodedTable;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::arrays::StructArray;
-use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
 
 use scandal::compile::ZoneStats;
-use scandal::compile::evidence::{ZoneFacts, ZoneTable};
+use scandal::compile::evidence::ZoneTable;
 use scandal::plan::EvidenceCost;
 use vortex_array::ArrayRef;
 use vortex_array::{ExecutionCtx, dtype::DType};
@@ -161,25 +160,6 @@ impl VortexZoneSource {
                 }
                 Ok(self.decoded())
             }
-        }
-    }
-
-    pub(super) fn facts(
-        &self,
-        table: &DecodedTable,
-        input: BoundExpression,
-    ) -> VortexResult<ZoneFacts> {
-        let stats = table.stats(&mut self.session.create_execution_ctx())?;
-        if self.window.local == self.window.physical
-            && self.window.rows == (0..self.window.full_rows)
-        {
-            ZoneFacts::shared_column(self.window.local.clone(), input, stats)
-        } else {
-            ZoneFacts::column(
-                self.window.local.clone(),
-                input,
-                self.window.projected_stats(&stats),
-            )
         }
     }
 }

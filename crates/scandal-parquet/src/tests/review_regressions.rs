@@ -527,9 +527,12 @@ fn column_page_table_float_signed_zero_nan_clipped_null_count_and_required_col()
     let f_root = BoundExpression::new_root(f_dtype);
     let f_source = ParquetColumnZoneSource::new(Arc::new(full_rg_zone.clone()), FieldOrdinal(0))
         .ok_or_else(|| vortex_err!("expected ParquetColumnZoneSource for f64_col"))?;
-    let f_table = f_source
-        .resident_zone_table(&f_root)?
-        .ok_or_else(|| vortex_err!("expected resident ZoneTable for f64_col"))?;
+    let scandal::compile::evidence::ProofColumn::Table { table: f_table, .. } = f_source
+        .resident_proof_column(Some(&f_root))?
+        .ok_or_else(|| vortex_err!("expected resident ProofColumn for f64_col"))?
+    else {
+        vortex_error::vortex_bail!("expected ProofColumn::Table for f64_col");
+    };
     assert_eq!(f_table.zones(), 3);
 
     let f_mins = f_table
@@ -620,9 +623,14 @@ fn column_page_table_float_signed_zero_nan_clipped_null_count_and_required_col()
     .with_page_index(Some(corrupt_pi));
     let corrupt_src = ParquetColumnZoneSource::new(Arc::new(corrupt_zone), FieldOrdinal(0))
         .ok_or_else(|| vortex_err!("expected corrupt ParquetColumnZoneSource"))?;
-    let corrupt_tbl = corrupt_src
-        .resident_zone_table(&f_root)?
-        .ok_or_else(|| vortex_err!("expected corrupt ZoneTable"))?;
+    let scandal::compile::evidence::ProofColumn::Table {
+        table: corrupt_tbl, ..
+    } = corrupt_src
+        .resident_proof_column(Some(&f_root))?
+        .ok_or_else(|| vortex_err!("expected corrupt ProofColumn"))?
+    else {
+        vortex_error::vortex_bail!("expected ProofColumn::Table");
+    };
     let c_mins = corrupt_tbl
         .proof_column(&min_fn, &mut ctx)?
         .ok_or_else(|| vortex_err!("expected corrupt Min"))?;
@@ -656,9 +664,12 @@ fn column_page_table_float_signed_zero_nan_clipped_null_count_and_required_col()
     let n_src_a =
         ParquetColumnZoneSource::new(Arc::new(full_rg_zone.window(16..80)), FieldOrdinal(1))
             .ok_or_else(|| vortex_err!("expected ParquetColumnZoneSource for nullable_i32"))?;
-    let n_tbl_a = n_src_a
-        .resident_zone_table(&n_root)?
-        .ok_or_else(|| vortex_err!("expected ZoneTable for clipped nullable_i32"))?;
+    let scandal::compile::evidence::ProofColumn::Table { table: n_tbl_a, .. } = n_src_a
+        .resident_proof_column(Some(&n_root))?
+        .ok_or_else(|| vortex_err!("expected ProofColumn for clipped nullable_i32"))?
+    else {
+        vortex_error::vortex_bail!("expected ProofColumn::Table");
+    };
     let nc_a = n_tbl_a
         .proof_column(&null_fn, &mut ctx)?
         .ok_or_else(|| vortex_err!("expected NullCount column"))?;
@@ -688,9 +699,12 @@ fn column_page_table_float_signed_zero_nan_clipped_null_count_and_required_col()
     let n_src_b =
         ParquetColumnZoneSource::new(Arc::new(full_rg_zone.window(40..60)), FieldOrdinal(1))
             .ok_or_else(|| vortex_err!("expected ParquetColumnZoneSource for partial clip"))?;
-    let n_tbl_b = n_src_b
-        .resident_zone_table(&n_root)?
-        .ok_or_else(|| vortex_err!("expected ZoneTable for partial clipped page"))?;
+    let scandal::compile::evidence::ProofColumn::Table { table: n_tbl_b, .. } = n_src_b
+        .resident_proof_column(Some(&n_root))?
+        .ok_or_else(|| vortex_err!("expected ProofColumn for partial clipped page"))?
+    else {
+        vortex_error::vortex_bail!("expected ProofColumn::Table");
+    };
     let nc_b = n_tbl_b
         .proof_column(&null_fn, &mut ctx)?
         .ok_or_else(|| vortex_err!("expected NullCount column"))?;
@@ -709,9 +723,15 @@ fn column_page_table_float_signed_zero_nan_clipped_null_count_and_required_col()
     let r_root = BoundExpression::new_root(r_dtype);
     let r_src_full = ParquetColumnZoneSource::new(Arc::new(full_rg_zone.clone()), FieldOrdinal(2))
         .ok_or_else(|| vortex_err!("expected ParquetColumnZoneSource for req_i32"))?;
-    let r_nc_full = r_src_full
-        .resident_zone_table(&r_root)?
-        .ok_or_else(|| vortex_err!("expected ZoneTable for req_i32"))?
+    let scandal::compile::evidence::ProofColumn::Table {
+        table: r_tbl_full, ..
+    } = r_src_full
+        .resident_proof_column(Some(&r_root))?
+        .ok_or_else(|| vortex_err!("expected ProofColumn for req_i32"))?
+    else {
+        vortex_error::vortex_bail!("expected ProofColumn::Table");
+    };
+    let r_nc_full = r_tbl_full
         .proof_column(&null_fn, &mut ctx)?
         .ok_or_else(|| vortex_err!("expected Constant NullCount for req_i32"))?;
     assert!(r_nc_full.as_opt::<Constant>().is_some());
@@ -728,9 +748,15 @@ fn column_page_table_float_signed_zero_nan_clipped_null_count_and_required_col()
     let r_src_clip =
         ParquetColumnZoneSource::new(Arc::new(full_rg_zone.window(16..80)), FieldOrdinal(2))
             .ok_or_else(|| vortex_err!("expected clipped ParquetColumnZoneSource for req_i32"))?;
-    let r_nc_clip = r_src_clip
-        .resident_zone_table(&r_root)?
-        .ok_or_else(|| vortex_err!("expected clipped ZoneTable for req_i32"))?
+    let scandal::compile::evidence::ProofColumn::Table {
+        table: r_tbl_clip, ..
+    } = r_src_clip
+        .resident_proof_column(Some(&r_root))?
+        .ok_or_else(|| vortex_err!("expected clipped ProofColumn for req_i32"))?
+    else {
+        vortex_error::vortex_bail!("expected ProofColumn::Table");
+    };
+    let r_nc_clip = r_tbl_clip
         .proof_column(&null_fn, &mut ctx)?
         .ok_or_else(|| vortex_err!("expected clipped Constant NullCount for req_i32"))?;
     assert!(r_nc_clip.as_opt::<Constant>().is_some());

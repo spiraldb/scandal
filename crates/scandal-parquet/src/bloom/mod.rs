@@ -11,7 +11,6 @@ use parquet::DecodeResult;
 use parquet::basic::Type as PhysicalType;
 use parquet::bloom_filter::{BITSET_MAX_LENGTH, Sbbf, SbbfPushDecoder};
 use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
-use parquet::schema::types::ColumnDescPtr;
 use rustc_hash::FxHashMap;
 use vortex_array::ExecutionCtx;
 use vortex_array::buffer::BufferHandle;
@@ -35,17 +34,11 @@ const UNKNOWN_FILTER_BYTES: usize = BITSET_MAX_LENGTH + 1024;
 
 type SbbfCacheMap = FxHashMap<(usize, usize), Option<Arc<Sbbf>>>;
 
-struct BloomProbe {
-    leaf: usize,
-    descriptor: ColumnDescPtr,
-    bytes: usize,
-    clause: MembershipClause,
-}
-
-/// Pre-encoded bloom probe bound once per conjunct via [`scandal::plan::SecondaryIndex::prepare_index`].
+/// Pre-encoded bloom probe bound once per conjunct via [`scandal::plan::SecondaryIndex::bind_index`].
 #[derive(Debug)]
-pub(crate) struct PreparedBloomProbe {
+pub(crate) struct BoundBloomProbe {
     pub(crate) leaf: usize,
+    pub(crate) bytes: usize,
     pub(crate) encoded_literals: Vec<Vec<u8>>,
 }
 
@@ -170,29 +163,24 @@ impl ParquetBloomStore {
             .is_some_and(|(t, _)| t.start <= range.start && range.end <= t.end)
     }
 
-    fn probe_cost(
+    fn leaf_cost(
         &self,
         cache: &SbbfCacheMap,
         group: usize,
-        probe: &BloomProbe,
-    ) -> Option<EvidenceCost> {
-        match cache.get(&(group, probe.leaf)) {
+        leaf: usize,
+        bytes: usize,
+    ) -> Option<usize> {
+        match cache.get(&(group, leaf)) {
             Some(None) => None,
-            Some(Some(_)) => Some(EvidenceCost::InMemory),
+            Some(Some(_)) => Some(0),
             None => {
                 let in_tail = self
                     .metadata
-                    .column_chunk(group, probe.leaf)
+                    .column_chunk(group, leaf)
                     .ok()
                     .and_then(Self::known_filter_range)
                     .is_some_and(|r| self.in_tail(&r));
-                if in_tail {
-                    Some(EvidenceCost::InMemory)
-                } else {
-                    Some(EvidenceCost::RequiresIo {
-                        estimated_bytes: probe.bytes,
-                    })
-                }
+                Some(if in_tail { 0 } else { bytes })
             }
         }
     }
@@ -216,40 +204,16 @@ impl ParquetBloomStore {
         .then_some(leaf)
     }
 
-    /// Costing and probing must resolve the same non-repeated leaf in file order.
-    fn probes(
-        metadata: &ParquetMetaData,
-        group: usize,
-        schema: &ParquetSchemaMap,
-        predicate: &BoundExpression,
-    ) -> impl Iterator<Item = BloomProbe> {
-        MembershipClause::extract_all(predicate)
-            .into_iter()
-            .filter_map(move |clause| {
-                let leaf = Self::membership_leaf(schema, &clause)?;
-                let chunk = metadata.column_chunk(group, leaf).ok()?;
-                let bytes = Self::filter_bytes(chunk)?;
-                let descriptor = chunk.column_descr_ptr();
-                Some(BloomProbe {
-                    leaf,
-                    descriptor,
-                    bytes,
-                    clause,
-                })
-            })
-    }
-
-    /// Pre-encodes membership clauses once for [`scandal::plan::SecondaryIndex::prepare_index`],
-    /// returning `(EvidenceCost, Vec<PreparedBloomProbe>)` when at least one bloom applies.
-    pub(crate) fn prepare_probes(
+    /// Pre-encodes membership clauses once for [`scandal::plan::SecondaryIndex::bind_index`],
+    /// returning `Some(probes)` when at least one bloom applies.
+    pub(crate) fn bind_probes(
         &self,
         group: usize,
         schema: &ParquetSchemaMap,
         predicate: &BoundExpression,
-    ) -> Option<(EvidenceCost, Vec<PreparedBloomProbe>)> {
+    ) -> Option<Vec<BoundBloomProbe>> {
         let cache = self.cache.read();
-        let mut prepared = Vec::new();
-        let mut estimated_bytes: Option<usize> = None;
+        let mut bound = Vec::new();
         for clause in MembershipClause::extract_all(predicate) {
             let Some(field) = clause.resolve_column(schema.vortex_dtype()) else {
                 continue;
@@ -263,53 +227,34 @@ impl ParquetBloomStore {
             let Some(bytes) = Self::filter_bytes(chunk) else {
                 continue;
             };
+            if matches!(cache.get(&(group, leaf)), Some(None)) {
+                continue;
+            }
             let descriptor = chunk.column_descr_ptr();
             let Some(encoded_literals) =
                 Self::encode_literals_bytes(&descriptor, &clause.literals, clause.float_order)
             else {
                 continue;
             };
-            let probe_cost = match cache.get(&(group, leaf)) {
-                Some(None) => continue,
-                Some(Some(_)) => 0,
-                None => {
-                    if Self::known_filter_range(chunk).is_some_and(|r| self.in_tail(&r)) {
-                        0
-                    } else {
-                        bytes
-                    }
-                }
-            };
-            estimated_bytes = Some(estimated_bytes.unwrap_or(0).saturating_add(probe_cost));
-            prepared.push(PreparedBloomProbe {
+            bound.push(BoundBloomProbe {
                 leaf,
+                bytes,
                 encoded_literals,
             });
         }
-        let total = estimated_bytes?;
-        let cost = if total == 0 {
-            EvidenceCost::InMemory
-        } else {
-            EvidenceCost::RequiresIo {
-                estimated_bytes: total,
-            }
-        };
-        Some((cost, prepared))
+        (!bound.is_empty()).then_some(bound)
     }
 
-    pub(crate) fn index_cost(
+    /// Queries the live cost of `probes` against the current decoded Bloom cache and footer tail.
+    pub(crate) fn probes_cost(
         &self,
         group: usize,
-        schema: &ParquetSchemaMap,
-        predicate: &BoundExpression,
+        probes: &[BoundBloomProbe],
     ) -> Option<EvidenceCost> {
         let cache = self.cache.read();
-        let estimated_bytes = Self::probes(&self.metadata, group, schema, predicate)
-            .filter_map(|probe| self.probe_cost(&cache, group, &probe))
-            .map(|cost| match cost {
-                EvidenceCost::InMemory => 0,
-                EvidenceCost::RequiresIo { estimated_bytes } => estimated_bytes,
-            })
+        let estimated_bytes = probes
+            .iter()
+            .filter_map(|probe| self.leaf_cost(&cache, group, probe.leaf, probe.bytes))
             .reduce(usize::saturating_add)?;
         Some(if estimated_bytes == 0 {
             EvidenceCost::InMemory
@@ -349,115 +294,85 @@ impl ParquetBloomStore {
         }
     }
 
-    /// Evaluates pre-prepared bloom probes: checks cached `Sbbf`s synchronously with ZERO
-    /// `io.compute` hops, falling back to `get_or_load` only on cache misses!
+    /// Evaluates pre-bound bloom probes, offloading all `all_encoded_absent` hashing/probing
+    /// (and zone-count telemetry) to `io.compute(...)` so large `IN (...)` probes never execute
+    /// synchronously on the async driver task.
     pub(crate) async fn refutes_prepared(
         &self,
         group: usize,
-        probes: &[PreparedBloomProbe],
+        probes: &Arc<[BoundBloomProbe]>,
         io: &mut IoContext<'_>,
-        rejected_zones: impl Fn(usize) -> usize,
+        rejected_zones: impl Fn(usize) -> usize + Clone + Send + 'static,
     ) -> VortexResult<bool> {
         if probes.is_empty() {
             return Ok(false);
         }
-        // Fast path: check any already-cached filters synchronously before touching I/O!
-        let mut uncached_indices = Vec::new();
+        let mut cached = Vec::new();
+        let mut uncached = Vec::new();
         {
             let cache = self.cache.read();
             for (idx, probe) in probes.iter().enumerate() {
                 match cache.get(&(group, probe.leaf)) {
-                    Some(Some(sbbf)) => {
-                        let absent = Self::all_encoded_absent(sbbf, &probe.encoded_literals);
-                        if let Some(counters) = &self.counters {
-                            counters.record_probe();
-                            if absent {
-                                counters.record_pruned(
-                                    u64::try_from(rejected_zones(probe.leaf)).unwrap_or(u64::MAX),
-                                );
-                            }
-                        }
-                        if absent {
-                            return Ok(true);
-                        }
-                    }
+                    Some(Some(sbbf)) => cached.push((idx, Arc::clone(sbbf))),
                     Some(None) => {}
-                    None => uncached_indices.push(idx),
+                    None => {
+                        let cost = self
+                            .leaf_cost(&cache, group, probe.leaf, probe.bytes)
+                            .unwrap_or(probe.bytes);
+                        uncached.push((idx, cost));
+                    }
                 }
             }
         }
-        if uncached_indices.is_empty() {
-            return Ok(false);
-        }
-        let uncached_leaves: Vec<usize> = uncached_indices
-            .iter()
-            .map(|&idx| probes[idx].leaf)
-            .collect();
-        self.announce_sibling_blooms(group, &uncached_leaves, io);
-
-        for idx in uncached_indices {
-            let probe = &probes[idx];
-            let Some(sbbf) = self.get_or_load(group, probe.leaf, io).await? else {
-                continue;
-            };
-            let absent = Self::all_encoded_absent(&sbbf, &probe.encoded_literals);
+        if !cached.is_empty() {
+            let probes_ref = Arc::clone(probes);
+            let count = self.counters.is_some().then(|| rejected_zones.clone());
+            let (absent, probed, pruned_zones) = io
+                .compute(move |_| {
+                    let mut probed = 0_u64;
+                    for (idx, sbbf) in cached {
+                        let probe = &probes_ref[idx];
+                        probed += 1;
+                        if Self::all_encoded_absent(&sbbf, &probe.encoded_literals) {
+                            let zones = count
+                                .as_ref()
+                                .map(|f| u64::try_from(f(probe.leaf)).unwrap_or(u64::MAX));
+                            return Ok((true, probed, zones));
+                        }
+                    }
+                    Ok((false, probed, None))
+                })
+                .await?;
             if let Some(counters) = &self.counters {
-                counters.record_probe();
-                if absent {
-                    counters.record_pruned(
-                        u64::try_from(rejected_zones(probe.leaf)).unwrap_or(u64::MAX),
-                    );
+                counters.record_probes(probed);
+                if let Some(zones) = pruned_zones {
+                    counters.record_pruned(zones);
                 }
             }
             if absent {
                 return Ok(true);
             }
         }
-        Ok(false)
-    }
-
-    /// A negative probe covers every window of this physical row group.
-    /// Count the refuting leaf's zones in the same job. A second suspension
-    /// for telemetry would give a racing payload an extra chance to win.
-    pub(crate) async fn refutes(
-        &self,
-        group: usize,
-        schema: &ParquetSchemaMap,
-        predicate: &BoundExpression,
-        io: &mut IoContext<'_>,
-        rejected_zones: impl Fn(usize) -> usize + Clone + Send + 'static,
-    ) -> VortexResult<bool> {
-        let metadata = Arc::clone(&self.metadata);
-        let schema = schema.clone();
-        let predicate = predicate.clone();
-        let mut probes = io
-            .compute(move |_| {
-                Ok(Self::probes(&metadata, group, &schema, &predicate).collect::<Vec<_>>())
-            })
-            .await?;
-        {
-            let cache = self.cache.read();
-            probes.retain(|probe| self.probe_cost(&cache, group, probe).is_some());
-            probes.sort_by_key(|probe| self.probe_cost(&cache, group, probe));
+        if uncached.is_empty() {
+            return Ok(false);
         }
-        let leaves: Vec<usize> = probes.iter().map(|p| p.leaf).collect();
-        self.announce_sibling_blooms(group, &leaves, io);
+        uncached.sort_by_key(|&(_, cost)| cost);
+        let uncached_leaves: Vec<usize> =
+            uncached.iter().map(|&(idx, _)| probes[idx].leaf).collect();
+        self.announce_sibling_blooms(group, &uncached_leaves, io);
 
-        for probe in probes {
-            let Some(sbbf) = self.get_or_load(group, probe.leaf, io).await? else {
+        for (idx, _) in uncached {
+            let leaf = probes[idx].leaf;
+            let Some(sbbf) = self.get_or_load(group, leaf, io).await? else {
                 continue;
             };
-            let count = self.counters.as_ref().map(|_| rejected_zones.clone());
+            let probes_ref = Arc::clone(probes);
+            let count = self.counters.is_some().then(|| rejected_zones.clone());
             let (absent, zones) = io
                 .compute(move |_| {
-                    let absent = Self::all_literals_absent(
-                        &sbbf,
-                        &probe.descriptor,
-                        &probe.clause.literals,
-                        probe.clause.float_order,
-                    );
+                    let absent = Self::all_encoded_absent(&sbbf, &probes_ref[idx].encoded_literals);
                     let zones = if absent {
-                        count.map(|count| count(probe.leaf))
+                        count.map(|f| u64::try_from(f(leaf)).unwrap_or(u64::MAX))
                     } else {
                         None
                     };
@@ -467,7 +382,7 @@ impl ParquetBloomStore {
             if let Some(counters) = &self.counters {
                 counters.record_probe();
                 if let Some(zones) = zones {
-                    counters.record_pruned(u64::try_from(zones).unwrap_or(u64::MAX));
+                    counters.record_pruned(zones);
                 }
             }
             if absent {

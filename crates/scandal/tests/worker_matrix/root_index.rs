@@ -115,15 +115,19 @@ impl RootIndex for ExcludePrefix {
         (rows.start == 0).then(|| Arc::new(Absent) as _)
     }
 }
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Absent;
 impl SecondaryIndex for Absent {
-    fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
+    fn bind_index(&self, _: &BoundExpression) -> Option<Box<dyn scandal::plan::BoundIndex>> {
+        Some(Box::new(self.clone()))
+    }
+}
+impl scandal::plan::BoundIndex for Absent {
+    fn cost(&self) -> Option<EvidenceCost> {
         Some(EvidenceCost::InMemory)
     }
-    fn eval_index<'a>(
+    fn eval<'a>(
         &'a self,
-        _: &'a BoundExpression,
         _: Range<u64>,
         _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {

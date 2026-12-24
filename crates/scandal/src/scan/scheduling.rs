@@ -11,10 +11,8 @@ use super::planner::{EvidenceBinding, ProofStrength};
 use crate::compile::evidence::CompiledProof;
 use crate::io::IoRequest;
 use crate::kernel::ObjectLatencyProfile;
-use crate::plan::EvidenceCost;
-use crate::plan::{IoContext, PreparedIndex, SecondaryIndex, ZoneSource};
+use crate::plan::{BoundIndex, ColumnSelection, EvidenceCost, IoContext, ZoneSource};
 use std::sync::Arc;
-use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
 
 #[derive(Clone, Copy, Debug)]
@@ -53,24 +51,64 @@ pub enum EvidenceSkip {
 }
 
 impl EvidenceAction {
-    pub(super) fn should_probe(self) -> bool {
+    #[must_use]
+    pub fn should_probe(self) -> bool {
         !matches!(self, Self::Skip(_))
     }
-}
 
-#[derive(Clone, Debug)]
-pub(super) enum IndexProbe {
-    Prepared(Arc<dyn PreparedIndex>),
-    Direct(Arc<dyn SecondaryIndex>, BoundExpression),
+    /// Shared ROI admission gate for optional cold evidence (opening zone maps,
+    /// deferred Parquet page indexes, etc.), matching [`EvidenceBinding::plan_acquisition`].
+    #[must_use]
+    pub fn admit_cold_evidence(
+        policy: EvidencePolicy,
+        cost: Option<EvidenceCost>,
+        cold_bytes: u64,
+        profile: ObjectLatencyProfile,
+        independent_work: bool,
+    ) -> Self {
+        Self::choose(cost, || EvidenceCostInputs {
+            policy,
+            cold_bytes,
+            profile,
+            independent_work,
+            overlap: None,
+            probe_headroom_bytes: None,
+            complete_input: false,
+        })
+    }
+
+    /// Shared ROI admission gate for optional cold evidence backed by `object`
+    /// on `scheduler`, querying its latency profile and I/O overlap consistently
+    /// with [`EvidenceBinding::plan_acquisition`].
+    #[must_use]
+    pub fn admit_cold_evidence_for_object(
+        policy: EvidencePolicy,
+        cost: Option<EvidenceCost>,
+        cold_bytes: u64,
+        object: crate::io::ObjectId,
+        scheduler: &crate::io::IoScheduler,
+    ) -> Self {
+        let profile = scheduler
+            .latency_profile(object)
+            .unwrap_or_else(ObjectLatencyProfile::in_memory);
+        Self::admit_cold_evidence(
+            policy,
+            cost,
+            cold_bytes,
+            profile,
+            scheduler.has_io_overlap(),
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct EvidencePlan {
     pub(super) decision_id: u64,
+    pub(super) columns: ColumnSelection,
     pub(super) falsify: Option<Arc<CompiledProof>>,
     pub(super) satisfy: Option<Arc<CompiledProof>>,
     pub(super) strength: ProofStrength,
-    pub(super) index: Option<IndexProbe>,
+    pub(super) index: Option<Arc<dyn BoundIndex>>,
     index_bytes: Option<usize>,
     /// A single cold zone table serves every selected proof on this source.
     zone_bytes: Option<usize>,
@@ -82,11 +120,12 @@ impl EvidenceBinding {
     pub(super) fn evaluate(
         self,
         action: EvidenceAction,
-        probe: Option<IndexProbe>,
+        probe: Option<Arc<dyn BoundIndex>>,
     ) -> EvidencePlan {
         let index = probe.filter(|_| action.should_probe());
         EvidencePlan {
             decision_id: 0,
+            columns: self.columns,
             falsify: self.falsify,
             satisfy: self.satisfy,
             strength: self.strength,
@@ -159,19 +198,19 @@ impl EvidencePlan {
             return Ok(true);
         }
         // The preceding operation may have populated a shared zone table
-        // or index. Prepared handles own their original price.
+        // or index. Always query zone stats column-scoped and bound index
+        // cost live so cached filters immediately see `EvidenceCost::InMemory`.
         // Adaptive chooses at most one cold operation. Resident proofs can
         // still yield while an unrelated index remains cold.
         let zones = self.zone_bytes.is_some();
         let cost = if zones {
             let source = source.cloned();
-            io.compute(move |_| Ok(source.as_deref().and_then(ZoneSource::zone_stat_cost)))
+            let columns = self.columns.clone();
+            io.compute(move |_| Ok(source.as_deref().and_then(|s| s.zone_stat_cost(&columns))))
                 .await?
-        } else if let Some(IndexProbe::Direct(source, predicate)) = &self.index {
-            let source = Arc::clone(source);
-            let predicate = predicate.clone();
-            io.compute(move |_| Ok(source.index_cost(&predicate)))
-                .await?
+        } else if let Some(bound) = &self.index {
+            let bound = Arc::clone(bound);
+            io.compute(move |_| Ok(bound.cost())).await?
         } else {
             Some(EvidenceCost::RequiresIo { estimated_bytes })
         };
@@ -351,5 +390,162 @@ mod tests {
             EvidenceAction::choose(Some(EvidenceCost::InMemory), || unreachable!()),
             EvidenceAction::Probe
         );
+    }
+
+    #[test]
+    fn reprice_uses_column_scoped_zone_stat_cost() -> VortexResult<()> {
+        use futures::FutureExt as _;
+        use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
+
+        use crate::compile::ScanProgram;
+        use crate::io::{IoLimits, IoScheduler};
+        use crate::plan::{FieldOrdinal, ZoneBounds, col, lit, lt};
+        use crate::scan::planner::EvidenceScope;
+
+        #[derive(Debug)]
+        struct PerColZones(DType);
+
+        impl ZoneSource for PerColZones {
+            fn zone_bounds(&self) -> ZoneBounds {
+                ZoneBounds::Fixed {
+                    rows_per_zone: 16,
+                    row_count: 16,
+                }
+            }
+
+            fn zone_stat_cost(&self, columns: &ColumnSelection) -> Option<EvidenceCost> {
+                if columns.is_all() {
+                    // Whole-table cost exceeds cold_bytes / 5 and would falsely skip!
+                    Some(EvidenceCost::RequiresIo {
+                        estimated_bytes: 1_000_000,
+                    })
+                } else if columns.contains_field(FieldOrdinal(1), &self.0) {
+                    Some(EvidenceCost::RequiresIo {
+                        estimated_bytes: 32,
+                    })
+                } else {
+                    Some(EvidenceCost::InMemory)
+                }
+            }
+        }
+
+        let dt = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let dtype = DType::Struct(
+            StructFields::new(FieldNames::from(["a", "b"]), vec![dt.clone(), dt]),
+            Nullability::NonNullable,
+        );
+        let program =
+            ScanProgram::project_all(&dtype, Some(lt(col("b"), lit(7_i64)).bind(&dtype)?));
+        let binding = EvidenceScope::Root
+            .bind(0, &program.conjuncts[0], None, &[])
+            .unwrap();
+        let source: Arc<dyn ZoneSource> = Arc::new(PerColZones(dtype));
+        let Acquisition::Probe(mut plan) = binding.plan_acquisition(
+            source.zone_stat_cost(&program.conjuncts[0].filter_cols),
+            None,
+            None,
+            EvidenceCostInputs::test(4096, false),
+        ) else {
+            panic!("expected deferred zone plan");
+        };
+        assert_eq!(plan.deferred_bytes(), Some(32));
+
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let scope = scheduler.scope();
+        let mut session = scope.session();
+        let mut io = IoContext::new(&scope, &mut session);
+        let kept = plan
+            .reprice(&mut io, Some(&source), || None, None)
+            .now_or_never()
+            .expect("inline reprice")?;
+        assert!(
+            kept,
+            "column-scoped reprice must NOT falsely skip on all-columns cost"
+        );
+        assert!(plan.falsify.is_some());
+        assert_eq!(plan.deferred_bytes(), Some(32));
+        Ok(())
+    }
+
+    #[test]
+    fn reprice_queries_bound_index_cost_live() -> VortexResult<()> {
+        use std::ops::Range;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use futures::FutureExt as _;
+        use futures::future::BoxFuture;
+        use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
+
+        use crate::compile::ScanProgram;
+        use crate::io::{IoLimits, IoScheduler};
+        use crate::plan::{IndexEvidence, col, eq, lit};
+        use crate::scan::planner::EvidenceScope;
+
+        #[derive(Debug)]
+        struct LiveBound(Arc<AtomicBool>);
+
+        impl BoundIndex for LiveBound {
+            fn cost(&self) -> Option<EvidenceCost> {
+                if self.0.load(Ordering::Acquire) {
+                    Some(EvidenceCost::InMemory)
+                } else {
+                    Some(EvidenceCost::RequiresIo {
+                        estimated_bytes: 64,
+                    })
+                }
+            }
+
+            fn eval<'a>(
+                &'a self,
+                _: Range<u64>,
+                _: &'a mut IoContext<'_>,
+            ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
+                Box::pin(async { Ok(IndexEvidence::Unknown) })
+            }
+        }
+
+        let dtype = DType::Struct(
+            StructFields::new(
+                FieldNames::from(["k"]),
+                vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+            ),
+            Nullability::NonNullable,
+        );
+        let program =
+            ScanProgram::project_all(&dtype, Some(eq(col("k"), lit(42_i64)).bind(&dtype)?));
+        let binding = EvidenceScope::Root
+            .bind(0, &program.conjuncts[0], None, &[])
+            .unwrap();
+        let cached = Arc::new(AtomicBool::new(false));
+        let bound: Arc<dyn BoundIndex> = Arc::new(LiveBound(Arc::clone(&cached)));
+        let Acquisition::Probe(mut plan) = binding.plan_acquisition(
+            None,
+            Some((bound.cost().unwrap(), bound)),
+            None,
+            EvidenceCostInputs::test(4096, false),
+        ) else {
+            panic!("expected deferred index plan");
+        };
+        assert_eq!(plan.deferred_bytes(), Some(64));
+
+        // Simulate an earlier conjunct populating the shared Bloom cache.
+        cached.store(true, Ordering::Release);
+
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let scope = scheduler.scope();
+        let mut session = scope.session();
+        let mut io = IoContext::new(&scope, &mut session);
+        let kept = plan
+            .reprice(&mut io, None, || None, None)
+            .now_or_never()
+            .expect("inline reprice")?;
+        assert!(kept);
+        assert!(plan.index.is_some());
+        assert_eq!(
+            plan.deferred_bytes(),
+            None,
+            "reprice must observe live transition RequiresIo -> InMemory"
+        );
+        Ok(())
     }
 }

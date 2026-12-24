@@ -170,20 +170,25 @@ impl FieldSource for VecFieldSource {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct CountingColIoIndex {
     cost: EvidenceCost,
     eval_calls: Arc<AtomicUsize>,
 }
 
 impl SecondaryIndex for CountingColIoIndex {
-    fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
+    fn bind_index(&self, _: &BoundExpression) -> Option<Box<dyn crate::plan::BoundIndex>> {
+        Some(Box::new(self.clone()))
+    }
+}
+
+impl crate::plan::BoundIndex for CountingColIoIndex {
+    fn cost(&self) -> Option<EvidenceCost> {
         Some(self.cost)
     }
 
-    fn eval_index(
+    fn eval(
         &self,
-        _predicate: &BoundExpression,
         _row_span: Range<u64>,
         _io: &mut IoContext<'_>,
     ) -> BoxFuture<'_, VortexResult<IndexEvidence>> {

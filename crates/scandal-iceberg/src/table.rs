@@ -290,18 +290,22 @@ impl LazyNode for IcebergTable {
         request: &scandal::plan::MetadataRequest,
         max_summaries: Option<usize>,
     ) -> Option<Scalar> {
+        if max_summaries == Some(0) {
+            return None;
+        }
+        // Even a LIMIT 1 scan checks for an empty root. Answering `COUNT(*)`
+        // from precomputed `self.live_rows` is strictly O(1) (1 summary), while
+        // other queries still avoid reducing all manifest entries under a budget.
+        if let scandal::plan::MetadataRequest::Exact(req) = request
+            && req.is_row_count()
+        {
+            return req.try_satisfy_from_zone_stats(None, self.live_rows?, None);
+        }
         if max_summaries.is_some() {
             return None;
         }
         match request {
-            scandal::plan::MetadataRequest::Exact(req) => {
-                // Even a LIMIT 1 scan checks for an empty root. Never reduce all
-                // manifest entries to decide whether to start discovering files.
-                if req.is_row_count() {
-                    return req.try_satisfy_from_zone_stats(None, self.live_rows?, None);
-                }
-                self.files.exact_summary(req)
-            }
+            scandal::plan::MetadataRequest::Exact(req) => self.files.exact_summary(req),
             scandal::plan::MetadataRequest::Bound(req) => self.files.value_bound(req),
         }
     }

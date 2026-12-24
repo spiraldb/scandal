@@ -340,6 +340,10 @@ impl FieldSource for DuckDbFieldSource {
         self.leaf_cache.read().get(&field.0).cloned()
     }
 
+    fn may_have_field_index(&self, _field: FieldOrdinal) -> bool {
+        false
+    }
+
     fn object_ids(&self) -> Option<Vec<ObjectId>> {
         Some(vec![self.object_id])
     }

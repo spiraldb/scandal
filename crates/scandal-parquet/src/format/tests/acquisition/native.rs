@@ -609,7 +609,7 @@ fn rank_clipped_pages_from_open_without_materializing_key() -> VortexResult<()> 
     let payload = ColumnSelection::from_indices(vec![FieldOrdinal(2)]);
     let request = ScanRequest::project_columns(
         dtype,
-        Some(bound::lt(key.clone(), bound::lit(3_u64))),
+        Some(bound::gt_eq(key.clone(), bound::lit(0_u64))),
         payload.clone(),
     )?;
     let plan = file

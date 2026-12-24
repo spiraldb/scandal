@@ -107,15 +107,15 @@ impl ZoneSource for Zones {
         self.bounds.clone()
     }
 
-    fn resident_zone_facts(
+    fn resident_proof_column(
         &self,
         input: Option<&BoundExpression>,
-    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+    ) -> VortexResult<Option<scandal::compile::evidence::ProofColumn>> {
         Ok(self
             .facts
             .iter()
             .find(|(e, _)| Some(e) == input)
-            .map(|(_, f)| Arc::clone(f)))
+            .map(|(_, f)| scandal::compile::evidence::ProofColumn::Facts(Arc::clone(f))))
     }
 }
 

@@ -8,8 +8,8 @@ use rustc_hash::FxHashMap;
 use scandal::compile::MembershipClause;
 use scandal::format::{IndexProbeCounters, IndexProbeSnapshot};
 use scandal::plan::{
-    BoundExpression, EvidenceCost, FieldOrdinal, IndexEvidence, IoContext, Plan, RootIndex, RowSet,
-    SecondaryIndex,
+    BoundExpression, BoundIndex, EvidenceCost, FieldOrdinal, IndexEvidence, IoContext, Plan,
+    RootIndex, RowSet, SecondaryIndex,
 };
 use std::ops::Range;
 use std::sync::{Arc, Weak};
@@ -331,8 +331,16 @@ struct ZoneBloomEvidenceSource {
     rows: Range<u64>,
 }
 
+#[derive(Debug)]
+struct BoundZoneBloom {
+    sidecar: Arc<BoundSidecar>,
+    rows: Range<u64>,
+    clauses: Arc<[(FieldOrdinal, MembershipClause)]>,
+    cost: EvidenceCost,
+}
+
 impl SecondaryIndex for ZoneBloomEvidenceSource {
-    fn index_cost(&self, predicate: &BoundExpression) -> Option<EvidenceCost> {
+    fn bind_index(&self, predicate: &BoundExpression) -> Option<Box<dyn BoundIndex>> {
         let clauses = self.sidecar.clauses(predicate);
         let mut filter_bytes = None::<u64>;
         for (range, zones) in self.sidecar.index.zone_ranges(self.rows.clone()) {
@@ -344,21 +352,32 @@ impl SecondaryIndex for ZoneBloomEvidenceSource {
             }
         }
         let filter_bytes = filter_bytes?;
-        Some(if self.sidecar.index.simulated_io_cost {
+        let cost = if self.sidecar.index.simulated_io_cost {
             EvidenceCost::RequiresIo {
                 estimated_bytes: usize::try_from(filter_bytes).unwrap_or(usize::MAX),
             }
         } else {
             EvidenceCost::InMemory
-        })
+        };
+        Some(Box::new(BoundZoneBloom {
+            sidecar: Arc::clone(&self.sidecar),
+            rows: self.rows.clone(),
+            clauses: Arc::from(clauses),
+            cost,
+        }))
+    }
+}
+
+impl BoundIndex for BoundZoneBloom {
+    fn cost(&self) -> Option<EvidenceCost> {
+        Some(self.cost)
     }
 
-    fn eval_index(
-        &self,
-        conjunct: &BoundExpression,
+    fn eval<'a>(
+        &'a self,
         row_range: Range<u64>,
-        io: &mut IoContext<'_>,
-    ) -> BoxFuture<'_, VortexResult<IndexEvidence>> {
+        io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         let start = self.rows.start;
         let request = start.saturating_add(row_range.start)
             ..start.saturating_add(row_range.end).min(self.rows.end);
@@ -366,8 +385,8 @@ impl SecondaryIndex for ZoneBloomEvidenceSource {
             return Box::pin(async { Ok(IndexEvidence::Unknown) });
         }
         let sidecar = Arc::clone(&self.sidecar);
-        let predicate = conjunct.clone();
-        let probe = io.compute(move |_| Ok(sidecar.probe(&predicate, start, request)));
+        let clauses = Arc::clone(&self.clauses);
+        let probe = io.compute(move |_| Ok(sidecar.probe_clauses(&clauses, start, request)));
         Box::pin(async move {
             let (evidence, counts) = probe.await?;
             self.sidecar.counters.record_probes(counts.probes);
@@ -379,13 +398,12 @@ impl SecondaryIndex for ZoneBloomEvidenceSource {
 
 impl BoundSidecar {
     /// Preserve gaps between covered zones and return child-local rows.
-    fn probe(
+    fn probe_clauses(
         &self,
-        predicate: &BoundExpression,
+        clauses: &[(FieldOrdinal, MembershipClause)],
         start: u64,
         request: Range<u64>,
     ) -> (IndexEvidence, IndexProbeSnapshot) {
-        let clauses = self.clauses(predicate);
         let mut counts = IndexProbeSnapshot::default();
         let mut surviving = Vec::new();
         let mut next = request.start;
@@ -396,7 +414,7 @@ impl BoundSidecar {
             {
                 counts.probes += 1;
             }
-            if zone.falsified_by(&clauses) {
+            if zone.falsified_by(clauses) {
                 surviving.push(next - start..zone.rows.start - start);
                 next = zone.rows.end;
                 counts.zones_pruned += 1;

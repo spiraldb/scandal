@@ -489,7 +489,9 @@ impl LazyNode for VortexLazyTableFile {
                     }
                     return None;
                 }
-                let facts = source.resident_zone_facts(Some(&bound.input)).ok()??;
+                let facts = (&source as &dyn ZoneSource)
+                    .resident_zone_facts(Some(&bound.input))
+                    .ok()??;
                 facts.value_bounds(bound, &ZoneSelection::all(1)).pop()?
             }
         }

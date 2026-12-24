@@ -1,4 +1,4 @@
-use crate::compile::evidence::{ZoneFacts, ZoneTable};
+use crate::compile::evidence::{ProofColumn, ZoneFacts};
 use crate::kernel::RowSet;
 use crate::plan::{
     AggRequest, ColumnSelection, FieldOrdinal, IoContext, MetadataRequest, RowSpan, ZoneBounds,
@@ -166,16 +166,21 @@ impl IndexEvidence {
     }
 }
 
-/// Stateful, pre-prepared secondary-index probe bound to a single [`crate::compile::CompiledConjunct`].
+/// Predicate-bound, live-priced secondary-index probe.
 ///
-/// Created once per `(SecondaryIndex, CompiledConjunct)` via [`SecondaryIndex::prepare_index`],
-/// allowing bloom filters, roaring bitmaps, or inverted indexes to hash membership keys
-/// once instead of re-parsing the expression and re-hashing on every row group or morsel.
-pub trait PreparedIndex: Send + Sync + fmt::Debug + 'static {
-    /// Evaluates the prepared index over `row_range`.
+/// Created once per `(SecondaryIndex, BoundExpression)` via [`SecondaryIndex::bind_index`],
+/// allowing bloom filters, roaring bitmaps, or inverted indexes to parse the expression and
+/// hash/encode membership keys once while always pricing [`Self::cost`] live against current
+/// cache state (never cached stale across reprices).
+pub trait BoundIndex: Send + Sync + fmt::Debug + 'static {
+    /// Current cost to evaluate this bound probe (`None` if no longer usable).
+    /// Queried live at planning and on every reprice.
+    fn cost(&self) -> Option<EvidenceCost>;
+
+    /// Evaluates the bound probe over child-local `rows`.
     fn eval<'a>(
         &'a self,
-        row_range: Range<u64>,
+        rows: Range<u64>,
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>>;
 }
@@ -207,7 +212,7 @@ pub type ResidentAggregates =
 
 /// Statistics over a partition of the child’s physical row domain.
 pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
-    /// Return a cheap owned view when [Self::resident_zone_facts] supplies
+    /// Return a cheap owned view when [Self::resident_proof_column] supplies
     /// all statistics and aggregate partials. The default batch methods then
     /// acquire facts, validate boundaries and evaluate on the CPU executor.
     /// Share the same metadata and caches across views. Sources needing I/O
@@ -253,25 +258,19 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
         None
     }
 
-    /// Resident statistics for this exact layout snapshot, physical row mapping
-    /// and input (None requests physical row counts). Never cache request masks,
-    /// dynamic expressions or proofs here. A window or new zone partition must
-    /// project its own facts, even if the number of zones did not change.
-    /// Formats with asynchronous acquisition can still override the batch APIs.
-    fn resident_zone_facts(
+    /// Resident statistics for this exact layout snapshot, physical row mapping,
+    /// and `input` (`None` requests physical row counts). May return columnar
+    /// [`ProofColumn::Table`] (avoiding scalar materialization on proofs) or
+    /// [`ProofColumn::Facts`]. Never cache request masks, dynamic expressions,
+    /// or proofs here, and never acquire missing evidence.
+    ///
+    /// A window or new zone partition must project its own facts, even if the
+    /// number of zones did not change. Formats with asynchronous acquisition
+    /// can still override the batch APIs.
+    fn resident_proof_column(
         &self,
         _input: Option<&BoundExpression>,
-    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
-        Ok(None)
-    }
-
-    /// Optional columnar alternative to resident facts for proofs. The table
-    /// must cover this exact input and partition, including any clipped edges.
-    /// Never acquire missing evidence here.
-    fn resident_zone_table(
-        &self,
-        _input: &BoundExpression,
-    ) -> VortexResult<Option<Arc<dyn ZoneTable>>> {
+    ) -> VortexResult<Option<ProofColumn>> {
         Ok(None)
     }
 
@@ -301,7 +300,7 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
     /// A length mismatch invalidates the batch because the remaining columns cannot be identified.
     ///
     /// An owned resident snapshot binds the entire batch in one job. Otherwise
-    /// the default binds each request from [`Self::resident_zone_facts`].
+    /// the default binds each request from [`Self::resident_proof_column`].
     fn bind_zone_stats<'a>(
         &'a self,
         requests: &'a [ZoneStatRequest<'a>],
@@ -314,7 +313,7 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
             let mut bounds = None;
             let mut out = Vec::with_capacity(requests.len());
             for req in requests {
-                let Some(facts) = self.resident_zone_facts(Some(req.input))? else {
+                let Some(column) = self.resident_proof_column(Some(req.input))? else {
                     out.push(None);
                     continue;
                 };
@@ -325,22 +324,32 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
                     let stat_dtype = req.stat_dtype.clone();
                     let bounds = bounds.clone();
                     out.push(
-                        io.compute(move |_| {
-                            if !facts.matches_bounds(&bounds) {
+                        io.compute(move |ctx| {
+                            if !column.matches_bounds(&bounds) {
                                 return Ok(None);
                             }
-                            facts.bind(ZoneStatRequest {
-                                input: &input,
-                                agg: &agg,
-                                stat_dtype: &stat_dtype,
-                            })
+                            column.bind(
+                                ZoneStatRequest {
+                                    input: &input,
+                                    agg: &agg,
+                                    stat_dtype: &stat_dtype,
+                                },
+                                ctx,
+                            )
                         })
                         .await?,
                     );
-                } else if !facts.matches_bounds(bounds) {
+                } else if !column.matches_bounds(bounds) {
                     out.push(None);
                 } else {
-                    out.push(facts.bind(*req)?);
+                    match &column {
+                        ProofColumn::Facts(facts) => out.push(facts.bind(*req)?),
+                        ProofColumn::Table { .. } => {
+                            let mut ctx =
+                                crate::compile::EvidenceEvaluator::pruning_execution_ctx();
+                            out.push(column.bind(*req, &mut ctx)?);
+                        }
+                    }
                 }
             }
             Ok(out)
@@ -362,7 +371,7 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
     /// [`ZoneSelection::selected_count`] entries per column (`None` for unavailable states).
     ///
     /// An owned resident snapshot evaluates the entire batch in one job. Otherwise
-    /// the default evaluates each request from [`Self::resident_zone_facts`].
+    /// the default evaluates each request from [`Self::resident_proof_column`].
     fn eval_aggregates<'a>(
         &'a self,
         reqs: &'a [AggRequest],
@@ -375,14 +384,15 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
         Box::pin(async move {
             let mut out = Vec::with_capacity(reqs.len());
             for req in reqs {
-                let facts = self.resident_zone_facts(req.input())?;
-                let bounds = facts.as_ref().map(|_| self.zone_bounds());
+                let column = self.resident_proof_column(req.input())?;
+                let bounds = column.as_ref().map(|_| self.zone_bounds());
                 let req = req.clone();
                 let live = live_zones.clone();
                 out.push(
-                    io.compute(move |_| {
-                        Ok(match (facts, bounds) {
-                            (Some(facts), Some(bounds)) if facts.matches_bounds(&bounds) => {
+                    io.compute(move |ctx| {
+                        Ok(match (column, bounds) {
+                            (Some(column), Some(bounds)) if column.matches_bounds(&bounds) => {
+                                let facts = column.facts(ctx)?;
                                 facts.partials(&req, &live)
                             }
                             _ => vec![None; live.selected_count()],
@@ -395,20 +405,39 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
         })
     }
 
-    /// Charge a predicate only for its own physical dependencies. Sources
-    /// with one indivisible table share the same cost for every binding.
+    /// Cost to acquire statistics for `columns`. Resident stats require no I/O.
+    /// Charge a predicate only for its own physical dependencies; sources with
+    /// one indivisible table share the same cost for every binding.
     /// A resident result must include all possible continuations.
-    fn zone_stat_cost_for(&self, _columns: &ColumnSelection) -> Option<EvidenceCost> {
-        self.zone_stat_cost()
-    }
-
-    /// Cost to acquire statistics for this source. Resident stats require no I/O.
-    fn zone_stat_cost(&self) -> Option<EvidenceCost> {
+    fn zone_stat_cost(&self, _columns: &ColumnSelection) -> Option<EvidenceCost> {
         Some(EvidenceCost::InMemory)
     }
 }
 
 impl dyn ZoneSource {
+    /// Convenience helper querying [`ZoneSource::zone_stat_cost`] across all columns.
+    #[must_use]
+    pub fn zone_stat_cost_all(&self) -> Option<EvidenceCost> {
+        self.zone_stat_cost(&ColumnSelection::all())
+    }
+
+    /// Convenience wrapper materializing [`ZoneSource::resident_proof_column`] as [`ZoneFacts`].
+    /// Zero-cost when the column is already [`ProofColumn::Facts`].
+    pub fn resident_zone_facts(
+        &self,
+        input: Option<&BoundExpression>,
+    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+        let Some(column) = self.resident_proof_column(input)? else {
+            return Ok(None);
+        };
+        match column {
+            ProofColumn::Facts(facts) => Ok(Some(facts)),
+            table @ ProofColumn::Table { .. } => {
+                let mut ctx = crate::compile::EvidenceEvaluator::pruning_execution_ctx();
+                table.facts(&mut ctx).map(Some)
+            }
+        }
+    }
     /// Convenience wrapper over [`ZoneSource::bind_zone_stats`] for a single stat request.
     pub fn bind_zone_stat<'a>(
         &'a self,
@@ -459,42 +488,22 @@ pub trait SecondaryIndex: Send + Sync + fmt::Debug + 'static {
         false
     }
 
-    /// Opt in to index lookups after file schema projection. Both cost and
+    /// Opt in to index lookups after file schema projection. Binding and
     /// evaluation must resolve columns by name and type, never by request
     /// ordinal. The projection translates unchanged referenced fields into
-    /// physical coordinates and forwards cost, evaluation, and `prepare_index`,
-    /// without forwarding cached proofs.
+    /// physical coordinates and forwards `bind_index`, without forwarding
+    /// cached proofs.
     fn supports_projected_index(&self) -> bool {
         false
     }
 
-    /// Advertise a lookup only for predicates supported by this index. Statistics-only
-    /// sources leave this absent so they never compete with a real acquisition.
-    fn index_cost(&self, _predicate: &BoundExpression) -> Option<EvidenceCost> {
-        None
-    }
-
-    /// Optional secondary-index lookup (`Bloom`, `Roaring` bitmap, `Tantivy` inverted index, etc.)
-    /// scheduled alongside the filter data using the current backend profile.
-    fn eval_index<'a>(
-        &'a self,
-        _conjunct: &'a BoundExpression,
-        _row_range: Range<u64>,
-        _io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
-        Box::pin(async { Ok(IndexEvidence::Unknown) })
-    }
-
-    /// Prepares a reusable [`PreparedIndex`] for `conjunct`, returning
-    /// `Some((cost, prepared))` when an index applies.
-    /// The cursor caches one result per source and conjunct. Concurrent misses
-    /// may prepare independently, so callbacks must tolerate redundant calls.
+    /// Bind this index to `predicate`, returning a reusable, live-priced [`BoundIndex`]
+    /// when this index can evaluate `predicate`, or `None` if unsupported.
     ///
-    /// Returning `None` (the default) falls back to [`Self::index_cost`] + [`Self::eval_index`].
-    fn prepare_index(
-        &self,
-        _conjunct: &crate::compile::CompiledConjunct,
-    ) -> Option<(EvidenceCost, Box<dyn PreparedIndex>)> {
+    /// Returning `None` (the default) ensures statistics-only sources never compete
+    /// with a real acquisition. Concurrent misses may bind independently, so callbacks
+    /// must tolerate redundant calls.
+    fn bind_index(&self, _predicate: &BoundExpression) -> Option<Box<dyn BoundIndex>> {
         None
     }
 }

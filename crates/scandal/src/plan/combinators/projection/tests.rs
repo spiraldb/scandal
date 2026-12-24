@@ -381,24 +381,26 @@ fn projected_index_rebinds_renamed_reordered_and_supports_prepare_and_double_pro
     use futures::future::BoxFuture;
     use vortex_error::vortex_err;
 
-    use crate::compile::{CompiledConjunct, ScanProgram};
     use crate::io::{IoLimits, IoScheduler};
     use crate::plan::{
-        BoundExpression, EvidenceCost, IndexEvidence, IoContext, PreparedIndex, SchemaEvolution,
+        BoundExpression, BoundIndex, EvidenceCost, IndexEvidence, IoContext, SchemaEvolution,
         SecondaryIndex, TargetField,
     };
 
     #[derive(Debug)]
     struct PhysicalIndex {
-        physical: DType,
         expected_eval: BoundExpression,
         hits: RowSet,
     }
 
     #[derive(Debug)]
-    struct FixedPrepared(RowSet);
+    struct FixedBound(RowSet);
 
-    impl PreparedIndex for FixedPrepared {
+    impl BoundIndex for FixedBound {
+        fn cost(&self) -> Option<EvidenceCost> {
+            Some(EvidenceCost::InMemory)
+        }
+
         fn eval<'a>(
             &'a self,
             _rows: Range<u64>,
@@ -418,40 +420,9 @@ fn projected_index_rebinds_renamed_reordered_and_supports_prepare_and_double_pro
             true
         }
 
-        fn index_cost(&self, predicate: &BoundExpression) -> Option<EvidenceCost> {
+        fn bind_index(&self, predicate: &BoundExpression) -> Option<Box<dyn BoundIndex>> {
             assert_eq!(predicate, &self.expected_eval);
-            Some(EvidenceCost::InMemory)
-        }
-
-        fn eval_index<'a>(
-            &'a self,
-            predicate: &'a BoundExpression,
-            _rows: Range<u64>,
-            _io: &'a mut IoContext<'_>,
-        ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
-            assert_eq!(predicate, &self.expected_eval);
-            let hits = self.hits.clone();
-            Box::pin(async move { Ok(IndexEvidence::Candidates(hits)) })
-        }
-
-        fn prepare_index(
-            &self,
-            conjunct: &CompiledConjunct,
-        ) -> Option<(EvidenceCost, Box<dyn PreparedIndex>)> {
-            assert_eq!(conjunct.eval, self.expected_eval);
-            assert_eq!(
-                conjunct.single_col_expr.as_ref().map(|(c, _)| *c),
-                Some(FieldOrdinal(1))
-            );
-            assert!(
-                conjunct
-                    .filter_cols
-                    .contains_field(FieldOrdinal(1), &self.physical)
-            );
-            Some((
-                EvidenceCost::InMemory,
-                Box::new(FixedPrepared(self.hits.clone())),
-            ))
+            Some(Box::new(FixedBound(self.hits.clone())))
         }
     }
 
@@ -476,7 +447,6 @@ fn projected_index_rebinds_renamed_reordered_and_supports_prepare_and_double_pro
             dtype: physical.clone(),
         }),
         Arc::new(PhysicalIndex {
-            physical: physical.clone(),
             expected_eval: expected_phys_eval,
             hits: hits.clone(),
         }),
@@ -499,33 +469,23 @@ fn projected_index_rebinds_renamed_reordered_and_supports_prepare_and_double_pro
     assert!(!idx1.has_membership_index(FieldOrdinal(2)));
 
     let table1_pred = eq(col("new_id"), lit(77_i64)).bind(&table1)?;
-    assert_eq!(idx1.index_cost(&table1_pred), Some(EvidenceCost::InMemory));
+    let bound1 = idx1
+        .bind_index(&table1_pred)
+        .expect("bind_index must succeed for renamed unchanged column");
+    assert_eq!(bound1.cost(), Some(EvidenceCost::InMemory));
 
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
     let mut io = IoContext::new(&scope, &mut session);
-    let ev = idx1
-        .eval_index(&table1_pred, 0..5, &mut io)
-        .now_or_never()
-        .unwrap()?;
+    let ev = bound1.eval(0..5, &mut io).now_or_never().unwrap()?;
     assert_eq!(ev, IndexEvidence::Candidates(hits.clone()));
-
-    let prog1 = ScanProgram::project_all(&table1, Some(table1_pred));
-    let (cost, prepared) = idx1
-        .prepare_index(&prog1.conjuncts()[0])
-        .expect("prepare_index must succeed for renamed unchanged column");
-    assert_eq!(cost, EvidenceCost::InMemory);
-    let prep_ev = prepared.eval(0..5, &mut io).now_or_never().unwrap()?;
-    assert_eq!(prep_ev, IndexEvidence::Candidates(hits.clone()));
 
     // Widened and constant predicates are cleanly declined.
     let widened_pred = eq(col("widen_src"), lit(77_i64)).bind(&table1)?;
     let const_pred = eq(col("added"), lit(9_i64)).bind(&table1)?;
-    assert!(idx1.index_cost(&widened_pred).is_none());
-    assert!(idx1.index_cost(&const_pred).is_none());
-    let widened_prog = ScanProgram::project_all(&table1, Some(widened_pred));
-    assert!(idx1.prepare_index(&widened_prog.conjuncts()[0]).is_none());
+    assert!(idx1.bind_index(&widened_pred).is_none());
+    assert!(idx1.bind_index(&const_pred).is_none());
 
     // Double projection retains ProjectedIndex and double-rebinds renamed column!
     let evo2 = SchemaEvolution::from_fields(
@@ -548,13 +508,12 @@ fn projected_index_rebinds_renamed_reordered_and_supports_prepare_and_double_pro
     };
     let idx2 = idx2.source(d2).unwrap();
     let table2_pred = eq(col("final_id"), lit(77_i64)).bind(&table2)?;
-    let prog2 = ScanProgram::project_all(&table2, Some(table2_pred.clone()));
-    assert_eq!(idx2.index_cost(&table2_pred), Some(EvidenceCost::InMemory));
-    let (_, prepared2) = idx2
-        .prepare_index(&prog2.conjuncts()[0])
-        .expect("double-projected prepare_index must succeed");
+    let bound2 = idx2
+        .bind_index(&table2_pred)
+        .expect("double-projected bind_index must succeed");
+    assert_eq!(bound2.cost(), Some(EvidenceCost::InMemory));
     assert_eq!(
-        prepared2.eval(0..5, &mut io).now_or_never().unwrap()?,
+        bound2.eval(0..5, &mut io).now_or_never().unwrap()?,
         IndexEvidence::Candidates(hits)
     );
     Ok(())
@@ -567,7 +526,7 @@ fn projected_zone_source_preserves_zones_for_unchanged_and_constant_columns() ->
     use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
     use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
 
-    use crate::compile::evidence::{ZoneFacts, ZoneTable};
+    use crate::compile::evidence::{ProofColumn, ZoneFacts, ZoneTable};
     use crate::compile::{EvidenceEvaluator, ZoneStats};
     use crate::io::{IoLimits, IoScheduler};
     use crate::plan::{
@@ -616,28 +575,21 @@ fn projected_zone_source_preserves_zones_for_unchanged_and_constant_columns() ->
                     .ok()?;
             Some(Arc::new(facts.window(&rows)))
         }
-        fn resident_zone_facts(
+        fn resident_proof_column(
             &self,
             input: Option<&BoundExpression>,
-        ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+        ) -> VortexResult<Option<ProofColumn>> {
             let Some(input) = input else {
-                return Ok(Some(Arc::new(ZoneFacts::rows(self.bounds.clone()))));
+                return Ok(Some(ProofColumn::Facts(Arc::new(ZoneFacts::rows(
+                    self.bounds.clone(),
+                )))));
             };
             if input.physical_field(&self.dtype) == Some(FieldOrdinal(0)) {
-                return Ok(Some(Arc::new(ZoneFacts::shared_column(
-                    self.bounds.clone(),
-                    input.clone(),
-                    Arc::clone(&self.col0_stats),
-                )?)));
-            }
-            Ok(None)
-        }
-        fn resident_zone_table(
-            &self,
-            input: &BoundExpression,
-        ) -> VortexResult<Option<Arc<dyn ZoneTable>>> {
-            if input.physical_field(&self.dtype) == Some(FieldOrdinal(0)) {
-                return Ok(Some(Arc::new(DummyTable(Arc::clone(&self.col0_stats)))));
+                return Ok(Some(ProofColumn::Table {
+                    input: input.clone(),
+                    bounds: self.bounds.clone(),
+                    table: Arc::new(DummyTable(Arc::clone(&self.col0_stats))),
+                }));
             }
             Ok(None)
         }
@@ -652,7 +604,7 @@ fn projected_zone_source_preserves_zones_for_unchanged_and_constant_columns() ->
                     .ok()?;
             facts.zone_ranking_hints(req, &self.bounds, zones)
         }
-        fn zone_stat_cost_for(&self, columns: &ColumnSelection) -> Option<EvidenceCost> {
+        fn zone_stat_cost(&self, columns: &ColumnSelection) -> Option<EvidenceCost> {
             if columns.contains_field(FieldOrdinal(0), &self.dtype) {
                 Some(EvidenceCost::RequiresIo {
                     estimated_bytes: 128,
@@ -717,7 +669,7 @@ fn projected_zone_source_preserves_zones_for_unchanged_and_constant_columns() ->
         .partition(data)
         .expect("ZoneBinding must match projected data");
 
-    // 1. resident_zone_facts + resident_zone_table
+    // 1. resident_proof_column + resident_zone_facts helper
     let new_a = col("new_a").bind(&table)?;
     let tag = col("tag").bind(&table)?;
     let widen = col("widen").bind(&table)?;
@@ -735,8 +687,11 @@ fn projected_zone_source_preserves_zones_for_unchanged_and_constant_columns() ->
             .describes(&tag)
     );
     assert!(source.resident_zone_facts(Some(&widen))?.is_none());
-    assert!(source.resident_zone_table(&new_a)?.is_some());
-    assert!(source.resident_zone_table(&widen)?.is_none());
+    assert!(matches!(
+        source.resident_proof_column(Some(&new_a))?,
+        Some(ProofColumn::Table { .. })
+    ));
+    assert!(source.resident_proof_column(Some(&widen))?.is_none());
 
     // 2. zone_ranking_hints for renamed unchanged column and constant column
     let bound_new_a =
@@ -760,19 +715,19 @@ fn projected_zone_source_preserves_zones_for_unchanged_and_constant_columns() ->
         MetadataRequest::Bound(ValueBound::top_field(&table, FieldOrdinal(0), false)?);
     assert!(source.zone_ranking_hints(&bound_widen, &[0, 1]).is_none());
 
-    // 3. zone_stat_cost_for
+    // 3. zone_stat_cost
     assert_eq!(
-        source.zone_stat_cost_for(&ColumnSelection::from_indices(vec![FieldOrdinal(1)])),
+        source.zone_stat_cost(&ColumnSelection::from_indices(vec![FieldOrdinal(1)])),
         Some(EvidenceCost::InMemory)
     );
     assert_eq!(
-        source.zone_stat_cost_for(&ColumnSelection::from_indices(vec![FieldOrdinal(2)])),
+        source.zone_stat_cost(&ColumnSelection::from_indices(vec![FieldOrdinal(2)])),
         Some(EvidenceCost::RequiresIo {
             estimated_bytes: 128,
         })
     );
     assert_eq!(
-        source.zone_stat_cost_for(&ColumnSelection::from_indices(vec![FieldOrdinal(0)])),
+        source.zone_stat_cost(&ColumnSelection::from_indices(vec![FieldOrdinal(0)])),
         None
     );
 
@@ -879,12 +834,7 @@ fn projected_zone_source_preserves_zones_for_unchanged_and_constant_columns() ->
         fn zone_bounds(&self) -> ZoneBounds {
             panic!("resident_zone_facts must not call zone_bounds on non-resident source")
         }
-        fn zone_stat_cost(&self) -> Option<EvidenceCost> {
-            Some(EvidenceCost::RequiresIo {
-                estimated_bytes: 64,
-            })
-        }
-        fn zone_stat_cost_for(&self, columns: &ColumnSelection) -> Option<EvidenceCost> {
+        fn zone_stat_cost(&self, columns: &ColumnSelection) -> Option<EvidenceCost> {
             // Only return cost if a nested FieldMask `old_s.x` was preserved intact.
             if let Some(masks) = columns.field_masks()
                 && masks == [FieldMask::Exact(FieldPath::from_name("old_s").push("x"))]
@@ -936,7 +886,7 @@ fn projected_zone_source_preserves_zones_for_unchanged_and_constant_columns() ->
     assert!(cold_source.resident_zone_facts(Some(&cold_tag))?.is_none());
     // Mixed [no_stats (cost=None), tag (constant)] retains Some(InMemory).
     assert_eq!(
-        cold_source.zone_stat_cost_for(&ColumnSelection::from_indices(vec![
+        cold_source.zone_stat_cost(&ColumnSelection::from_indices(vec![
             FieldOrdinal(1),
             FieldOrdinal(2),
         ])),
@@ -944,7 +894,7 @@ fn projected_zone_source_preserves_zones_for_unchanged_and_constant_columns() ->
     );
     // Nested FieldMask `new_s.x` translates to `old_s.x` without flattening to whole struct.
     assert_eq!(
-        cold_source.zone_stat_cost_for(&ColumnSelection::from_masks(vec![FieldMask::Exact(
+        cold_source.zone_stat_cost(&ColumnSelection::from_masks(vec![FieldMask::Exact(
             FieldPath::from_name("new_s").push("x")
         )])),
         Some(EvidenceCost::RequiresIo {
