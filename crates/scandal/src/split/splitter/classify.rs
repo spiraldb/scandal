@@ -9,7 +9,7 @@ use crate::format::ExpansionRequest;
 use crate::io::IoScheduler;
 use crate::kernel::RowSet;
 use crate::plan::{NodeTask, PartitionSequence, Plan, PreloadedDeletes};
-use crate::split::prune::{ZonePruner, lookup_rows};
+use crate::split::prune::{lookup_rows, prune_zones};
 
 use super::frontier::{Frontier, FrontierSlot};
 use super::segment::PlanSegment;
@@ -185,19 +185,23 @@ impl Frontier {
                             next.push(FrontierSlot::Unresolved(seg));
                             continue;
                         };
-                        if has_filters
-                            && let Some(driver) = ZonePruner::start(
+                        if let Some(bounds) = has_filters
+                            .then(|| evidence.zone_bounds())
+                            .filter(|bounds| !bounds.is_empty() && bounds.covers_plan(data))
+                        {
+                            stats.zones_evaluated += bounds.len();
+                            let task = prune_zones(
                                 Arc::clone(evidence),
-                                data,
+                                bounds,
+                                Arc::clone(data),
+                                seg.live_rows(),
                                 Arc::clone(request),
                                 scheduler,
-                            )
-                        {
-                            stats.zones_evaluated += driver.num_zones();
+                            );
                             next.push(FrontierSlot::PruningZones {
                                 seg,
                                 data: Arc::clone(data),
-                                driver: Box::new(driver),
+                                task,
                             });
                         } else if request.program().is_scalar_aggregate()
                             && seg.estimated_live_rows <= ideal_split_rows

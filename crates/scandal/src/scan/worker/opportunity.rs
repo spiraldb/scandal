@@ -5,9 +5,10 @@
 mod tests;
 
 use super::*;
+use crate::io::IoScheduler;
 use crate::plan::{BoundFieldExt, FieldMaskExt, ReadPreview};
-use crate::scan::EvidencePolicy;
 use crate::scan::scheduling::EvidenceCostInputs;
+use crate::scan::{EvidenceAction, EvidencePolicy};
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 
 /// Root predicates select physical columns. A bound field path already
@@ -205,14 +206,40 @@ impl InputPreview {
     }
 }
 
-impl ScanWorker {
-    pub(super) fn price_preview(
-        &self,
-        preview: InputPreview,
-        subtree_context: &SubtreeContext,
+impl EvidenceAction {
+    /// A splitter can avoid payload reads but cannot race them against a proof.
+    pub(crate) fn for_split(
+        policy: EvidencePolicy,
+        cost: Option<EvidenceCost>,
+        data: &Plan,
+        conjunct: &CompiledConjunct,
+        live: impl FnOnce() -> RowSet,
+        scheduler: &IoScheduler,
+    ) -> Self {
+        Self::choose(cost, || {
+            let preview = if policy == EvidencePolicy::Adaptive {
+                InputPreview::collect(
+                    data,
+                    &live(),
+                    FilterInput::Root(&conjunct.eval, &conjunct.filter_cols),
+                )
+            } else {
+                InputPreview::default()
+            };
+            preview.price(policy, scheduler, false)
+        })
+    }
+}
+
+impl InputPreview {
+    fn price(
+        self,
+        policy: EvidencePolicy,
+        scheduler: &IoScheduler,
+        allow_race: bool,
     ) -> EvidenceCostInputs {
         let mut cost_inputs = EvidenceCostInputs {
-            policy: self.registration.options.evidence_policy,
+            policy,
             cold_bytes: 0,
             profile: ObjectLatencyProfile::in_memory(),
             independent_work: false,
@@ -220,25 +247,19 @@ impl ScanWorker {
             probe_headroom_bytes: None,
             complete_input: false,
         };
-        if self.registration.options.evidence_policy != EvidencePolicy::Adaptive {
+        if policy != EvidencePolicy::Adaptive {
             return cost_inputs;
         }
-        cost_inputs.cold_bytes = preview.estimated_bytes;
-        let mut profile = preview
-            .object
-            .and_then(|id| self.registration.scheduler.latency_profile(id));
-        let can_overlap = preview.can_overlap && subtree_context.resources.speculative.is_none();
-        for request in &preview.requests {
-            if self.registration.scheduler.read_commitment_hint(*request) {
+        cost_inputs.cold_bytes = self.estimated_bytes;
+        let mut profile = self.object.and_then(|id| scheduler.latency_profile(id));
+        let can_overlap = self.can_overlap && allow_race;
+        for request in &self.requests {
+            if scheduler.read_commitment_hint(*request) {
                 continue;
             }
             let bytes = request.target.read.len();
             cost_inputs.cold_bytes = cost_inputs.cold_bytes.saturating_add(bytes as u64);
-            let Some(backend) = self
-                .registration
-                .scheduler
-                .latency_profile(request.target.object)
-            else {
+            let Some(backend) = scheduler.latency_profile(request.target.object) else {
                 continue;
             };
             profile.get_or_insert(backend);
@@ -257,11 +278,29 @@ impl ScanWorker {
         // Count all distinct fetches, including already committed or
         // device-bound ones. An arbitrary first page cannot settle a filter.
         cost_inputs.complete_input =
-            cost_inputs.overlap.is_some() && preview.requests.len() == 1 && !preview.nullable;
-        if preview.field && !cost_inputs.complete_input {
+            cost_inputs.overlap.is_some() && self.requests.len() == 1 && !self.nullable;
+        if self.field && !cost_inputs.complete_input {
             cost_inputs.overlap = None;
         }
         cost_inputs.profile = profile.unwrap_or_else(ObjectLatencyProfile::in_memory);
+        if cost_inputs.profile.is_high_latency() {
+            cost_inputs.independent_work = scheduler.has_io_overlap();
+        }
+        cost_inputs
+    }
+}
+
+impl ScanWorker {
+    pub(super) fn price_preview(
+        &self,
+        preview: InputPreview,
+        subtree_context: &SubtreeContext,
+    ) -> EvidenceCostInputs {
+        let mut cost_inputs = preview.price(
+            self.registration.options.evidence_policy,
+            &self.registration.scheduler,
+            subtree_context.resources.speculative.is_none(),
+        );
         if cost_inputs.overlap.is_some() {
             cost_inputs.price_race(
                 &self.registration.scheduler,
@@ -269,8 +308,7 @@ impl ScanWorker {
             );
         }
         if cost_inputs.profile.is_high_latency() {
-            cost_inputs.independent_work = self.registration.scheduler.has_io_overlap()
-                || self.registration.deque.summary().ready_count > 0;
+            cost_inputs.independent_work |= self.registration.deque.summary().ready_count > 0;
         }
         cost_inputs
     }

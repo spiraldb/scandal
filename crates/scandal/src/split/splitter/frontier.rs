@@ -1,6 +1,7 @@
 //! Seed the physical root, poll one wave of metadata tasks and retain their
 //! physical order regardless of completion order.
 
+use std::ops::Range;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
@@ -10,7 +11,6 @@ use crate::format::ExpansionRequest;
 use crate::io::IoScheduler;
 use crate::kernel::RowSet;
 use crate::plan::{NodeTask, Plan, RowRestriction};
-use crate::split::prune::ZonePruner;
 
 use super::segment::PlanSegment;
 use super::{ExpansionDepth, SplitterStats};
@@ -29,7 +29,7 @@ pub(super) enum FrontierSlot {
     PruningZones {
         seg: PlanSegment,
         data: Arc<Plan>,
-        driver: Box<ZonePruner>,
+        task: NodeTask<Option<Vec<Range<u64>>>>,
     },
     FetchingDeletes {
         seg: PlanSegment,
@@ -112,8 +112,8 @@ impl Frontier {
                     FrontierSlot::PruningZones {
                         seg,
                         data,
-                        mut driver,
-                    } => match driver.poll(cx, scheduler) {
+                        mut task,
+                    } => match task.poll(cx) {
                         Poll::Ready(Ok(runs_opt)) => {
                             PlanSegment::finish_zoned_segment(
                                 seg,
@@ -126,7 +126,7 @@ impl Frontier {
                         Poll::Ready(Err(e)) => return Err(e),
                         Poll::Pending => {
                             any_pending = true;
-                            next_candidates.push(FrontierSlot::PruningZones { seg, data, driver });
+                            next_candidates.push(FrontierSlot::PruningZones { seg, data, task });
                         }
                     },
                     FrontierSlot::FetchingDeletes { seg, mut task } => match task.poll(cx) {

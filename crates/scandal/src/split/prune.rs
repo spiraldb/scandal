@@ -2,160 +2,62 @@
 
 use std::ops::Range;
 use std::sync::Arc;
-use std::task::{Context, Poll};
-
 use vortex_array::ExecutionCtx;
-use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
-use crate::compile::EvidenceEvaluator;
+use crate::compile::evidence::ProofBatch;
 use crate::format::ExpansionRequest;
 use crate::io::IoScheduler;
+use crate::kernel::zone_set::ZoneSet;
 use crate::plan::{
     EvidenceCost, IndexEvidence, NodeTask, Plan, RowSet, SecondaryIndex, ZoneBounds, ZoneSource,
 };
+use crate::scan::EvidenceAction;
 
-#[derive(Debug)]
-struct ZoneProof {
-    c_idx: usize,
-    task: NodeTask<Mask>,
-}
-
-/// Sans-IO state machine evaluating `ExpansionRequest::open_conjuncts` against an `ZoneSource`.
-#[derive(Debug)]
-pub(crate) struct ZonePruner {
+/// Share the binding cache across conjuncts on a single physical partition.
+/// Only whole zones can be removed here. Existing row restrictions narrow the
+/// preview but must not split a segment into one task per sparse row.
+pub(super) fn prune_zones(
     evidence: Arc<dyn ZoneSource>,
     bounds: ZoneBounds,
+    data: Arc<Plan>,
+    active: RowSet,
     request: Arc<ExpansionRequest>,
-    live: Vec<bool>,
-    phase: Option<ZoneProof>,
-}
-
-impl ZonePruner {
-    pub(crate) fn start(
-        evidence: Arc<dyn ZoneSource>,
-        data: &Plan,
-        request: Arc<ExpansionRequest>,
-        scheduler: &Arc<IoScheduler>,
-    ) -> Option<Self> {
-        let bounds = evidence.zone_bounds();
-        if bounds.is_empty() || !bounds.covers_plan(data) {
-            return None;
-        }
-        let nzones = bounds.len();
-        let mut driver = Self {
-            evidence,
-            bounds,
-            request,
-            live: vec![true; nzones],
-            phase: None,
-        };
-        driver.advance_conjunct(0, scheduler);
-        Some(driver)
-    }
-
-    pub(crate) fn num_zones(&self) -> usize {
-        self.bounds.len()
-    }
-
-    /// Polls active `ZoneSource` futures; returns `Poll::Ready(Ok(Some(surviving_runs)))` when
-    /// partial zones survive, `Poll::Ready(Ok(None))` when all zones survive unpruned, or
-    /// `Poll::Ready(Ok(Some(vec![])))` when 100% of zones are pruned.
-    pub(crate) fn poll(
-        &mut self,
-        cx: &mut Context<'_>,
-        scheduler: &Arc<IoScheduler>,
-    ) -> Poll<VortexResult<Option<Vec<Range<u64>>>>> {
-        let nzones = self.bounds.len();
-
-        loop {
-            let Some(mut phase) = self.phase.take() else {
-                return Poll::Ready(Ok(self.finalize_runs()));
-            };
-
-            match phase.task.poll(cx) {
-                Poll::Ready(Ok(mask)) => {
-                    if mask.len() == nzones {
-                        for (z, live) in self.live.iter_mut().enumerate() {
-                            if mask.value(z) {
-                                *live = false;
-                            }
-                        }
-                        if self.live.iter().all(|&b| !b) {
-                            return Poll::Ready(Ok(Some(Vec::new())));
-                        }
-                    }
-                    self.advance_conjunct(phase.c_idx + 1, scheduler);
-                }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => {
-                    self.phase = Some(phase);
-                    return Poll::Pending;
-                }
-            }
-        }
-    }
-
-    fn advance_conjunct(&mut self, mut c_idx: usize, scheduler: &Arc<IoScheduler>) {
-        while c_idx < self.request.open_conjuncts().len() {
-            let conjunct = &self.request.open_conjuncts()[c_idx];
-            if self
-                .evidence
-                .zone_stat_cost(&conjunct.filter_cols)
-                .is_some()
-                && let Some(proof) = &conjunct.falsify_proof
-            {
-                let ev = Arc::clone(&self.evidence);
-                let arg = (
-                    proof.clone(),
-                    self.bounds.clone(),
-                    self.request.session().clone(),
+    scheduler: &Arc<IoScheduler>,
+) -> NodeTask<Option<Vec<Range<u64>>>> {
+    NodeTask::new(evidence, bounds, scheduler, move |source, bounds, io| {
+        Box::pin(async move {
+            let conjuncts = request.open_conjuncts();
+            let mut batch = ProofBatch::new(source, bounds, conjuncts.len() > 1);
+            let mut ctx = ExecutionCtx::new(request.session().clone());
+            let mut rejected = Mask::new_false(bounds.len());
+            for conjunct in conjuncts {
+                let Some(proof) = &conjunct.falsify_proof else {
+                    continue;
+                };
+                let action = EvidenceAction::for_split(
+                    request.evidence_policy(),
+                    source.zone_stat_cost(&conjunct.filter_cols),
+                    &data,
+                    conjunct,
+                    || active.difference(&ZoneSet::from_mask(rejected.clone()).rows(bounds)),
+                    io.scheduler(),
                 );
-                let task =
-                    NodeTask::new(ev, arg, scheduler, |src, (pf, bnds, session), node_io| {
-                        Box::pin(async move {
-                            let mut exec_ctx = ExecutionCtx::new(session.clone());
-                            EvidenceEvaluator::eval_compiled_proof(
-                                pf,
-                                src,
-                                bnds,
-                                node_io,
-                                &mut exec_ctx,
-                            )
-                            .await
-                        })
-                    });
-                self.phase = Some(ZoneProof { c_idx, task });
-                return;
-            }
-            c_idx += 1;
-        }
-        self.phase = None;
-    }
-
-    fn finalize_runs(&mut self) -> Option<Vec<Range<u64>>> {
-        if self.live.iter().all(|&b| b) {
-            return None;
-        }
-        let mut runs: Vec<Range<u64>> = Vec::new();
-        for (z, &is_live) in self.live.iter().enumerate() {
-            if !is_live {
-                continue;
-            }
-            if let Some(r) = self.bounds.zone_row_range(z)
-                && r.start < r.end
-            {
-                if let Some(last) = runs.last_mut()
-                    && last.end == r.start
-                {
-                    last.end = r.end;
-                } else {
-                    runs.push(r);
+                if !action.should_probe() {
+                    continue;
+                }
+                let mask = batch.eval(proof, io, &mut ctx).await?;
+                if mask.len() == bounds.len() {
+                    rejected = &rejected | &mask;
+                    if rejected.all_true() {
+                        return Ok(Some(Vec::new()));
+                    }
                 }
             }
-        }
-        Some(runs)
-    }
+            Ok((!rejected.all_false())
+                .then(|| ZoneSet::from_mask(!&rejected).rows(bounds).to_runs_vec()))
+        })
+    })
 }
 
 /// Only resident lookups can reduce a split. The resulting restriction
@@ -179,29 +81,21 @@ pub(super) fn lookup_rows(
                         continue;
                     }
                     let answer = bound.eval(0..rows, io).await?;
-                    match answer.within_child(rows) {
+                    let (hits, exact) = match answer.within_child(rows) {
                         IndexEvidence::Unknown => continue,
-                        IndexEvidence::Candidates(hits) => {
-                            let hits = match candidates.take() {
-                                Some(previous) => previous.intersect(&hits),
-                                None => hits,
-                            };
-                            if hits.is_empty() {
-                                return Ok(Some(hits));
-                            }
-                            candidates = Some(hits);
-                        }
-                        IndexEvidence::Exact(hits) => {
-                            let hits = match candidates.take() {
-                                Some(previous) => previous.intersect(&hits),
-                                None => hits,
-                            };
-                            if hits.is_empty() {
-                                return Ok(Some(hits));
-                            }
-                            candidates = Some(hits);
-                            break;
-                        }
+                        IndexEvidence::Candidates(hits) => (hits, false),
+                        IndexEvidence::Exact(hits) => (hits, true),
+                    };
+                    let hits = match candidates.take() {
+                        Some(previous) => previous.intersect(&hits),
+                        None => hits,
+                    };
+                    if hits.is_empty() {
+                        return Ok(Some(hits));
+                    }
+                    candidates = Some(hits);
+                    if exact {
+                        break;
                     }
                 }
             }
@@ -218,16 +112,87 @@ mod tests {
 
     use futures::future::BoxFuture;
     use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
-    use vortex_error::VortexResult;
+    use vortex_error::{VortexResult, vortex_err};
 
-    use super::lookup_rows;
+    use super::{lookup_rows, prune_zones};
     use crate::compile::EvidenceEvaluator;
-    use crate::io::{IoLimits, IoScheduler};
-    use crate::operator::scan::ScanRequest;
+    use crate::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, ReadTarget};
+    use crate::operator::scan::{EvidencePolicy, ScanRequest};
     use crate::plan::{
-        BoundExpression, BoundIndex, Emit, EvidenceCost, IndexEvidence, IoContext, RowSet,
-        SecondaryIndex, col, eq, lit,
+        BoundExpression, BoundIndex, ColumnSelection, ConstantLeaf, Emit, EvidenceCost,
+        IndexEvidence, IoContext, RowSet, SecondaryIndex, ZoneBounds, ZoneSource, ZoneStatRequest,
+        col, eq, lit,
     };
+    use vortex_array::ArrayRef;
+
+    #[derive(Debug)]
+    struct ColdZones(ReadTarget);
+
+    impl ZoneSource for ColdZones {
+        fn zone_bounds(&self) -> ZoneBounds {
+            ZoneBounds::Fixed {
+                rows_per_zone: 5,
+                row_count: 10,
+            }
+        }
+
+        fn zone_stat_cost(&self, _: &ColumnSelection) -> Option<EvidenceCost> {
+            Some(EvidenceCost::RequiresIo {
+                estimated_bytes: 1024,
+            })
+        }
+
+        fn bind_zone_stats<'a>(
+            &'a self,
+            requests: &'a [ZoneStatRequest<'a>],
+            io: &'a mut IoContext<'_>,
+        ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
+            Box::pin(async move {
+                io.fetch([self.0]).await?;
+                Ok(vec![None; requests.len()])
+            })
+        }
+    }
+
+    #[test]
+    fn split_defers_cold_zones_when_filter_needs_no_payload() -> VortexResult<()> {
+        let dtype = DType::Struct(
+            StructFields::new(
+                FieldNames::from(["k"]),
+                vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+            ),
+            Nullability::NonNullable,
+        );
+        let filter = eq(col("k"), lit(7_i64)).bind(&dtype)?;
+        let request = ScanRequest::new(Some(filter), Emit::project_all(&dtype))
+            .for_expansion(EvidenceEvaluator::default_session());
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let object = scheduler.register(ObjectSpec::nvme("zones", Some(1024)));
+        let zones = Arc::new(ColdZones(ReadTarget::new(object, ByteRead::range(0, 1024))));
+        let mut cx = Context::from_waker(Waker::noop());
+        for policy in [EvidencePolicy::Adaptive, EvidencePolicy::WaitForEvidence] {
+            let mut task = prune_zones(
+                zones.clone(),
+                zones.zone_bounds(),
+                ConstantLeaf::null(dtype.clone(), 10).into_plan(),
+                RowSet::from_range(0..10),
+                Arc::new(request.clone().with_evidence_policy(policy)),
+                &scheduler,
+            );
+            let result = task.poll(&mut cx);
+            let mut reads = Vec::new();
+            if policy == EvidencePolicy::Adaptive {
+                assert!(matches!(result, Poll::Ready(Ok(None))));
+                assert_eq!(scheduler.take_reads(1, &mut reads), 0);
+            } else {
+                assert!(result.is_pending());
+                assert_eq!(scheduler.take_reads(1, &mut reads), 1);
+                scheduler.complete(reads[0].id, Err(Arc::new(vortex_err!("failed zone read"))));
+                assert!(matches!(task.poll(&mut cx), Poll::Ready(Err(_))));
+            }
+        }
+        Ok(())
+    }
 
     #[derive(Debug, Clone)]
     struct FixedIndex(IndexEvidence);
