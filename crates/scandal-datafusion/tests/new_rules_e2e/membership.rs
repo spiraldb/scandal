@@ -111,7 +111,7 @@ async fn incompatible_field_order_cannot_exclude_a_match() -> Result<(), Box<dyn
         )
     };
     assert!(index(&facts.schema()).is_err());
-    let wrong = index(&swapped.schema())?.with_io_roi_gate(false);
+    let wrong = index(&swapped.schema())?;
     let provider = provider.with_vortex_bloom_index(Arc::new(wrong));
     let ctx = make_scandal_ctx(1);
     ctx.register_table("facts", Arc::new(provider))?;
@@ -152,7 +152,7 @@ async fn physical_reordering_preserves_both_projection_and_membership() -> Resul
                 4096,
                 0.001,
             )?;
-            provider = provider.with_vortex_bloom_index(Arc::new(index.with_io_roi_gate(false)));
+            provider = provider.with_vortex_bloom_index(Arc::new(index));
         }
         let ctx = make_scandal_ctx(1);
         ctx.register_table("facts", Arc::new(provider))?;
@@ -223,8 +223,7 @@ async fn equal_length_reordered_roots_cannot_share_a_filter() -> Result<(), Box<
         &[3],
         4096,
         0.001,
-    )?
-    .with_io_roi_gate(false);
+    )?;
     let other = ScandalTableProvider::try_from_local_path(
         ScandalFormat::Vortex,
         &reordered,

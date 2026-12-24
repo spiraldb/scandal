@@ -283,7 +283,7 @@ impl Fixture {
             0.001,
         )
         .map_err(|e| vortex_err!("{e}"))?;
-        Ok(Arc::new(index.with_io_roi_gate(false)))
+        Ok(Arc::new(index))
     }
 
     async fn oracle(&self, sql: &str, dim: Option<&RecordBatch>) -> VortexResult<Vec<String>> {

@@ -7,7 +7,9 @@ use arrow_array::{Int64Array, RecordBatch};
 #[cfg(target_pointer_width = "64")]
 use arrow_schema::Schema;
 use scandal::format::{IndexProbeCounters, IndexProbeSnapshot};
-use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
+use scandal::operator::scan::{
+    EvidencePolicy, Scan, ScanOptions, ScanOrder, ScanRequest, ScanWorkerProgress,
+};
 use scandal::plan::{ConstantLeaf, Emit, FieldOrdinal, Plan, RootIndex, eq, get_item, lit, root};
 use vortex::VortexSessionDefault;
 use vortex_arrow::ArrowSessionExt;
@@ -87,17 +89,14 @@ fn clipped_bloom_probe_is_published_only_on_resume() -> Result<(), Box<dyn Error
         .arrow()
         .from_arrow_schema(&batch.schema())?;
     let snapshot = ConstantLeaf::null(dtype.clone(), 10).into_plan();
-    let index = Arc::new(
-        VortexZoneBloomIndex::try_from_file_batches(
-            &snapshot,
-            &batch.schema(),
-            &[vec![batch.clone()], vec![batch]],
-            &[0],
-            2,
-            0.001,
-        )?
-        .with_io_roi_gate(false),
-    );
+    let index = Arc::new(VortexZoneBloomIndex::try_from_file_batches(
+        &snapshot,
+        &batch.schema(),
+        &[vec![batch.clone()], vec![batch]],
+        &[0],
+        2,
+        0.001,
+    )?);
     let filter = eq(get_item("a", root()), lit(19_i64)).bind(&dtype)?;
     for cancel in [true, false] {
         let counts = Arc::new(IndexProbeCounters::default());
@@ -111,11 +110,13 @@ fn clipped_bloom_probe_is_published_only_on_resume() -> Result<(), Box<dyn Error
             ConstantLeaf::null(dtype.clone(), 5).into_plan(),
             index,
         ));
-        let scan = Scan::open(
+        let scan = Scan::builder(
             plan,
             ScanRequest::new(Some(filter.clone()), Emit::project_all(&dtype)),
             ScanOrder::RowOrdered,
-        )?;
+        )?
+        .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::SkipOptionalEvidence))
+        .start();
         let mut worker = scan.worker();
         let ScanWorkerProgress::Compute(work) = worker.step()? else {
             return Err("resident Bloom probe must be dispatched".into());

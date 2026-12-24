@@ -30,7 +30,6 @@ pub struct ZoneBloomIndex {
     zone_rows: u64,
     ranges: Vec<RangeBloomFilters>,
     fields: FxHashMap<FieldOrdinal, FieldRef>,
-    simulated_io_cost: bool,
 }
 
 /// Backwards-compatible alias for [`ZoneBloomIndex`].
@@ -41,7 +40,6 @@ pub type VortexZoneBloomIndex = ZoneBloomIndex;
 struct RangeBloomFilters {
     rows: Range<u64>,
     columns: FxHashMap<FieldOrdinal, Vec<Option<Arc<Sbbf>>>>,
-    bytes_per_zone: FxHashMap<FieldOrdinal, u64>,
 }
 
 fn compatible_key_type(left: &DataType, right: &DataType) -> bool {
@@ -122,7 +120,6 @@ impl ZoneBloomIndex {
             let total_rows = usize::try_from(end - start).map_err(|_| overflow())?;
             let num_zones = total_rows.div_ceil(z_rows_usize);
             let mut columns: FxHashMap<FieldOrdinal, Vec<Option<Arc<Sbbf>>>> = FxHashMap::default();
-            let mut bytes_per_zone: FxHashMap<FieldOrdinal, u64> = FxHashMap::default();
 
             if num_zones > 0 {
                 let merged_opt = if batches.len() == 1 {
@@ -140,7 +137,6 @@ impl ZoneBloomIndex {
                     for &col_idx in indexed_cols {
                         let col_arr = full_batch.column(col_idx);
                         let mut zone_filters = Vec::with_capacity(num_zones);
-                        let mut max_filter_bytes = 0_u64;
                         for z in 0..num_zones {
                             let start = z.saturating_mul(z_rows_usize);
                             if start >= full_batch.num_rows() {
@@ -153,11 +149,6 @@ impl ZoneBloomIndex {
                             let mut sbbf = Sbbf::new_with_ndv_fpp(ndv, clamped_fpp)
                                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
                             if populate_sbbf_from_arrow(slice.as_ref(), &mut sbbf) {
-                                // Simulate reading the filter bitset without serializing it.
-                                let byte_len = u64::try_from(sbbf.num_blocks())
-                                    .unwrap_or(u64::MAX)
-                                    .saturating_mul(32);
-                                max_filter_bytes = max_filter_bytes.max(byte_len);
                                 zone_filters.push(Some(Arc::new(sbbf)));
                             } else {
                                 zone_filters.push(None);
@@ -165,7 +156,6 @@ impl ZoneBloomIndex {
                         }
                         if zone_filters.iter().any(Option::is_some) {
                             columns.insert(FieldOrdinal(col_idx), zone_filters);
-                            bytes_per_zone.insert(FieldOrdinal(col_idx), max_filter_bytes);
                         }
                     }
                 }
@@ -174,7 +164,6 @@ impl ZoneBloomIndex {
             ranges.push(RangeBloomFilters {
                 rows: start..end,
                 columns,
-                bytes_per_zone,
             });
             start = end;
         }
@@ -193,16 +182,7 @@ impl ZoneBloomIndex {
             zone_rows: z_rows,
             fields,
             ranges,
-            simulated_io_cost: true,
         })
-    }
-
-    /// Reports simulated bitset I/O as [`EvidenceCost::RequiresIo`] by default, or
-    /// [`EvidenceCost::InMemory`] (`false`).
-    #[must_use]
-    pub const fn with_io_roi_gate(mut self, enabled: bool) -> Self {
-        self.simulated_io_cost = enabled;
-        self
     }
 
     /// Whether some range overlapping the table's rows `rows` keeps filters.
@@ -222,7 +202,7 @@ impl ZoneBloomIndex {
             .filter(|range| !range.rows.is_empty())
     }
 
-    /// Cost and execution must count clipped edge zones the same way.
+    /// Include the first and last intersecting zones even when clipped.
     fn zone_ranges(
         &self,
         rows: Range<u64>,
@@ -336,41 +316,35 @@ struct BoundZoneBloom {
     sidecar: Arc<BoundSidecar>,
     rows: Range<u64>,
     clauses: Arc<[(FieldOrdinal, MembershipClause)]>,
-    cost: EvidenceCost,
 }
 
 impl SecondaryIndex for ZoneBloomEvidenceSource {
     fn bind_index(&self, predicate: &BoundExpression) -> Option<Box<dyn BoundIndex>> {
         let clauses = self.sidecar.clauses(predicate);
-        let mut filter_bytes = None::<u64>;
-        for (range, zones) in self.sidecar.index.zone_ranges(self.rows.clone()) {
-            for (column, _) in &clauses {
-                if let Some(&unit) = range.bytes_per_zone.get(column) {
-                    let bytes = unit.saturating_mul(zones.end - zones.start);
-                    filter_bytes = Some(filter_bytes.unwrap_or(0).saturating_add(bytes));
-                }
-            }
+        if clauses.is_empty()
+            || !self
+                .sidecar
+                .index
+                .overlapping(self.rows.clone())
+                .any(|range| {
+                    clauses
+                        .iter()
+                        .any(|(column, _)| range.columns.contains_key(column))
+                })
+        {
+            return None;
         }
-        let filter_bytes = filter_bytes?;
-        let cost = if self.sidecar.index.simulated_io_cost {
-            EvidenceCost::RequiresIo {
-                estimated_bytes: usize::try_from(filter_bytes).unwrap_or(usize::MAX),
-            }
-        } else {
-            EvidenceCost::InMemory
-        };
         Some(Box::new(BoundZoneBloom {
             sidecar: Arc::clone(&self.sidecar),
             rows: self.rows.clone(),
             clauses: Arc::from(clauses),
-            cost,
         }))
     }
 }
 
 impl BoundIndex for BoundZoneBloom {
     fn cost(&self) -> Option<EvidenceCost> {
-        Some(self.cost)
+        Some(EvidenceCost::InMemory)
     }
 
     fn eval<'a>(
