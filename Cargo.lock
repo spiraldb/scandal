@@ -6666,7 +6666,6 @@ dependencies = [
 name = "scandal-next-core"
 version = "0.1.0"
 dependencies = [
- "arc-swap",
  "loom",
 ]
 

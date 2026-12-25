@@ -12,6 +12,7 @@ pub struct EventCount {
     workers: AtomicU64,
     host: AtomicU64,
     selected: AtomicU64,
+    host_wake: AtomicU64,
     credit: AtomicU64,
 }
 
@@ -34,7 +35,17 @@ impl EventCount {
         if let Some(id) = self.notify() { self.selected.fetch_or(1 << id, AcqRel); }
     }
 
-    pub(crate) fn end(&self) { self.selected.fetch_or(self.notify_all().0, AcqRel); }
+    pub(crate) fn signal_host(&self) {
+        if self.notify_host() { self.host_wake.store(1, SeqCst); }
+    }
+
+    pub(crate) fn end(&self) {
+        let (workers, host) = self.notify_all();
+        if workers != 0 { self.selected.fetch_or(workers, AcqRel); }
+        if host { self.host_wake.store(1, SeqCst); }
+    }
+
+    pub fn take_host_wake(&self) -> bool { self.host_wake.swap(0, AcqRel) != 0 }
 
     /// The host retains a permit for each worker in this mask.
     pub fn take_wakes(&self) -> u64 { self.selected.swap(0, AcqRel) }
