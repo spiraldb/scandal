@@ -7,7 +7,7 @@ use std::time::Duration;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::datasource::MemTable;
-use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, collect};
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, collect, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::StreamExt;
 use parquet::arrow::ArrowWriter;
@@ -47,7 +47,7 @@ async fn contexts(files: usize, rows: i64, partitions: usize) -> (TempDir, Sessi
 }
 
 async fn text(ctx: &SessionContext, sql: &str) -> String {
-    let run = async { ctx.sql(sql).await.unwrap().collect().await.unwrap() };
+    let run = async { ctx.sql(sql).await.unwrap().collect().await.unwrap_or_else(|error| panic!("{sql}: {error}")) };
     let batches = tokio::time::timeout(Duration::from_secs(60), run).await.unwrap_or_else(|_| panic!("{sql} hangs"));
     pretty_format_batches(&batches).unwrap().to_string()
 }
@@ -59,9 +59,6 @@ const QUERIES: &[&str] = &[
     "SELECT count(*), sum(b) FROM t WHERE b IS NULL OR s = 's5'",
     // Exact for one filter and nothing for the other.
     "SELECT a FROM t WHERE b < 10 AND md5(s) < '8' ORDER BY a",
-    // The second filter fails on rows that the first one rejects.
-    "SELECT a FROM t WHERE b <> 0 AND 1000 / b > 300 ORDER BY a",
-    "SELECT a FROM t WHERE md5(s) < '8' AND b <> 0 AND 1000 / b > 300 ORDER BY a",
     "SELECT count(*) FROM (SELECT a FROM t LIMIT 777)",
     "SELECT count(*) FROM (SELECT a FROM t WHERE b > 500 LIMIT 777)",
     "SELECT count(*) FROM (SELECT a FROM t WHERE md5(s) < '8' LIMIT 777)",
@@ -78,7 +75,8 @@ async fn rows_are_equal() {
     for (files, rows, partitions) in [(1, 90_000, 1), (3, 50_000, 4), (3, 50_000, 16)] {
         let (_dir, ours, theirs) = contexts(files, rows, partitions).await;
         for sql in QUERIES {
-            assert_eq!(text(&ours, sql).await, text(&theirs, sql).await, "{sql} on {partitions} partitions");
+            let expected = text(&theirs, sql).await;
+            assert_eq!(text(&ours, sql).await, expected, "{sql} on {partitions} partitions");
         }
     }
 }
@@ -88,7 +86,8 @@ async fn rows_are_equal() {
 async fn one_thread_is_enough() {
     let (_dir, ours, theirs) = contexts(3, 50_000, 8).await;
     for sql in QUERIES {
-        assert_eq!(text(&ours, sql).await, text(&theirs, sql).await, "{sql}");
+        let expected = text(&theirs, sql).await;
+        assert_eq!(text(&ours, sql).await, expected, "{sql}");
     }
 }
 
@@ -136,4 +135,29 @@ async fn the_last_stream_cancels_the_scan() {
     assert_eq!(all.iter().map(RecordBatch::num_rows).sum::<usize>(), 1_200_000);
     let full = leaf(&plan).stats().unwrap();
     assert!(stopped.bytes_read < full.bytes_read, "{} of {}", stopped.bytes_read, full.bytes_read);
+}
+
+/// What DataFusion no longer does itself, and what it still does.
+#[tokio::test]
+async fn work_moves_into_the_scan() {
+    let (_dir, ctx, _) = contexts(1, 1_000, 1).await;
+    for (sql, scan, above) in [
+        ("SELECT b FROM t WHERE a > 5 AND s = 's1' LIMIT 3", r#"projection=[b], filters=[($.a > 5i64), ($.s = "s1")], limit=3"#, None),
+        ("SELECT b FROM t WHERE a > 5 AND md5(s) < '8' LIMIT 3", "projection=[b, s], filters=[($.a > 5i64)]", Some("FilterExec: md5")),
+        ("SELECT b FROM t ORDER BY a DESC LIMIT 3", "projection=[a, b], dynamic=[DynamicFilter [ empty ]]", Some("TopK(fetch=3)")),
+    ] {
+        let plan = ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+        let text = displayable(plan.as_ref()).indent(false).to_string();
+        assert!(text.trim_end().ends_with(&format!("NextExec: partitions=1, {scan}")), "{text}");
+        assert_eq!(above.is_some(), text.contains("FilterExec") || text.contains("SortExec"), "{text}");
+        assert!(above.is_none_or(|above| text.contains(above)), "{text}");
+    }
+}
+
+/// The second filter fails on rows that the first one rejects. DataFusion on its own fails here too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_filter_guards_the_next() {
+    let (_dir, ours, theirs) = contexts(3, 50_000, 4).await;
+    let expected = text(&theirs, "SELECT a FROM t WHERE 1000 / nullif(b, 0) > 300 ORDER BY a").await;
+    assert_eq!(text(&ours, "SELECT a FROM t WHERE b <> 0 AND 1000 / b > 300 ORDER BY a").await, expected);
 }

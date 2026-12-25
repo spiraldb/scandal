@@ -8,6 +8,7 @@ use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::{DataFusionError, Result};
+use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use scandal_datafusion::expr::is_infallible;
@@ -49,6 +50,8 @@ impl NextTable {
     pub fn files(&self) -> &Files { &self.0.files }
 
     fn translate(&self, filter: &Expr) -> TranslatedFilter {
+        // The optimizer asks with the name of the table on every column.
+        let filter = &unnormalize_col(filter.clone());
         let translated = translate_logical_expr(filter, &self.0.schema, &self.0.session);
         // The type that is scanned may differ from what the schema converts back to.
         match &translated {
