@@ -71,7 +71,7 @@ fn new(disk: &Disk, filter: Option<&Expression>, projection: &[usize], link: Lin
     let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let now = Arc::clone(&clock);
     let config = Config {
-        workers: 1, memory: 1 << 30, lookahead: Lookahead::Adaptive, link: Some(link),
+        workers: 1, memory: 1 << 30, lookahead: Lookahead::Adaptive, link,
         clock: Arc::new(move || now.load(std::sync::atomic::Ordering::SeqCst)),
     };
     let scan = Scan::open(plan, query, config)?;
