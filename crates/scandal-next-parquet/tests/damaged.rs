@@ -95,7 +95,9 @@ fn finish(mut data: Vec<u8>, metadata: ParquetMetaData, pages: &[PageLocation], 
 /// Whether the rows are those that were written.
 fn check(file: &Bytes, filter: Option<Expression>) -> VortexResult<bool> {
     let session = scandal::session::new_scan_session();
-    let (got, _) = scan(&mut Rng(1), open, file, filter.as_ref(), &[0, 1], &session)?;
+    let (got, stats) = scan(&mut Rng(1), open, file, filter.as_ref(), &[0, 1], &session)?;
+    // Whatever the footer says, the scan holds no more than the two columns.
+    assert!(stats.peak_bytes < 8 * ROWS * 8, "{} bytes", stats.peak_bytes);
     let want = expected(&batch(), filter.as_ref(), &[0, 1], &session);
     let got = concat(got, &want, &session);
     Ok(got.len() == want.len() && same_rows(&got, &want))
@@ -140,4 +142,14 @@ fn a_page_in_an_encoding_that_the_footer_does_not_list() {
             assert!(error.contains("BYTE_STREAM_SPLIT"), "{error}");
         }
     }
+}
+
+#[test]
+fn a_footer_that_overstates_the_size_of_its_chunks() {
+    let (file, metadata) = write(Encoding::PLAIN, false);
+    let file = finish(file, metadata, &[], |column| {
+        column.into_builder().set_total_uncompressed_size(i64::MAX).build().unwrap()
+    });
+    assert!(check(&file, None).unwrap());
+    assert!(check(&file, Some(eq(col("b"), lit(120_000_i64)))).unwrap());
 }

@@ -187,12 +187,14 @@ impl Chunk {
     }
 
     /// `raw` starts at the first page after `dictionary`, or with the dictionary page if there is one that
-    /// the footer does not mention.
-    fn open_whole(&self, raw: &Bytes, mut dictionary: Option<Arc<Dictionary>>) -> VortexResult<Values> {
+    /// the footer does not mention. The weight comes from the pages, as nothing checks the footer's sizes.
+    fn open_whole(&self, raw: &Bytes, mut dictionary: Option<Arc<Dictionary>>) -> VortexResult<(Values, usize)> {
         if self.layout.is_none() {
-            return self.decode_whole(raw).map(Values::Decoded);
+            let array = self.decode_whole(raw)?;
+            let weight = array.nbytes() as usize;
+            return Ok((Values::Decoded(array), weight));
         }
-        let (mut pages, mut at, mut start) = (vec![], 0, 0);
+        let (mut pages, mut at, mut start, mut weight) = (vec![], 0, 0, 0);
         while start < self.rows {
             let head = FastPageDecompressor::page_head(&raw[at..])
                 .filter(|head| head.len <= raw.len() - at)
@@ -202,13 +204,18 @@ impl Chunk {
                 Some(rows) => {
                     pages.push(self.data_page(start, rows, head.encoding, page)?);
                     start += u64::from(rows);
+                    weight += head.uncompressed_len;
                 }
-                None => dictionary = Some(Arc::new(Dictionary::try_new(&page, self.data_start + at as u64, self.meta())?)),
+                None => {
+                    let found = Dictionary::try_new(&page, self.data_start + at as u64, self.meta())?;
+                    weight += found.weight();
+                    dictionary = Some(Arc::new(found));
+                }
             }
             at += head.len;
         }
         vortex_ensure!(start == self.rows, "Parquet pages hold {start} rows, not {}", self.rows);
-        Ok(Values::Pages(pages, dictionary))
+        Ok((Values::Pages(pages, dictionary), weight.max(raw.len())))
     }
 
     /// Encodings that the page decoder does not know.
@@ -282,9 +289,8 @@ impl Codec for Chunk {
         let raw = inputs.bytes(0).clone().into_bytes();
         let Some(pages) = &self.pages else {
             let dictionary = self.dictionary.as_ref().map(|_| inputs.value::<Dictionary>(1));
-            let apart = dictionary.as_ref().map_or(0, |dictionary| dictionary.weight());
-            let weight = (self.meta().uncompressed_size().max(0) as usize).saturating_sub(apart).max(raw.len());
-            return Ok(Step::Ready(Arc::new(self.open_whole(&raw, dictionary)?), weight));
+            let (values, weight) = self.open_whole(&raw, dictionary)?;
+            return Ok(Step::Ready(Arc::new(values), weight));
         };
         let head = FastPageDecompressor::page_head(&raw)
             .ok_or_else(|| vortex_err!("malformed Parquet page in column {}", self.column.path()))?;
