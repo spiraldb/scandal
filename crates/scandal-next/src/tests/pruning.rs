@@ -168,6 +168,28 @@ fn zones_past_the_end_of_a_node_say_nothing_about_the_next() {
     same(run(&scan), expect(200, &[0, 2], |_| true));
 }
 
+/// Both kinds say that they are of another type than the column.
+#[test]
+fn evidence_that_fails_to_evaluate_decides_nothing() {
+    let short = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let one = Zone { min: Some(0_i32.into()), max: Some(0_i32.into()), null_count: Some(0), max_exact: true, ..Default::default() };
+    let table = Cell::ready(ZoneTable::from_zones(short, vec![100].into(), &[one], &mut ExecutionCtx::new(session())).unwrap());
+    let values = Cell::ready(PrimitiveArray::from_iter([0_i32]).into_array());
+    let wrong = [own(table), vec![Evidence::Values(Arc::new(move |path| path.is_empty().then(|| values.clone())))]];
+    for (evidence, live) in wrong.into_iter().zip([true, false]) {
+        let mut column = leaf(&plain(), 0, 0, 100);
+        column.evidence = evidence;
+        let bound = Arc::new(AtomicI64::new(90));
+        let below = Arc::clone(&bound);
+        let filter = if live { dynamic(CompareOperator::Lt, move || Some(below.load(SeqCst).into()), int(), true, col("a")) } else { lt(col("a"), 50) };
+        let scan = open(structure(vec![column]), Setup { filter: Some(filter), projection: vec![0], ..Default::default() });
+        while !matches!(scan.step(&mut ExecutionCtx::new(session())).unwrap(), Progress::Idle) {}
+        // The same table is asked again.
+        bound.store(50, SeqCst);
+        same(run(&scan), expect(100, &[0], |row| row < 50));
+    }
+}
+
 /// A chunk whose page headers only its own bytes reveal. The only way to get pages is a refinement
 /// that takes the chunk as an input, and that needs the chunk before the filter has run.
 #[test]

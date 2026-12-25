@@ -38,7 +38,7 @@ impl Recheck {
         }
         let tables: Vec<_> = self.tables.iter().map(|(field, table)| (*field, &**table)).collect();
         for &id in &self.conditions {
-            let proof = shared.conditions.get(id).prove(&tables, ctx)?;
+            let proof = shared.conditions.get(id).prove(&tables, ctx).unwrap_or_default();
             rows = rows.union(&root_rows(&proof.proven_false, self.rows.start, &self.rows)?);
         }
         let mut memo = self.memo.lock();
@@ -221,7 +221,8 @@ impl Visit {
     }
 
     fn apply(&self, offer: &Offer, shared: &Shared, ask: &Ask, seen: &mut Seen, ctx: &mut ExecutionCtx) -> VortexResult<()> {
-        // Evidence is optional, so what failed to load decides nothing.
+        // Evidence is optional, so what fails to load or to evaluate decides nothing. The ledger counts it
+        // as futile.
         if offer.kind == Kind::Values {
             let Source { field, slot } = &offer.sources[0];
             let Ok(values) = slot.typed::<ArrayRef>() else { return Ok(()) };
@@ -233,7 +234,7 @@ impl Visit {
                 matches!(&finding.proven, Some((fact, rows)) if *fact == Fact::NotNull(*field) && rows.len() == self.plan.rows)
             });
             for &id in &offer.conditions {
-                let proof = shared.conditions.get(id).prove_values(&values, not_null, self.plan.rows, ctx)?;
+                let proof = shared.conditions.get(id).prove_values(&values, not_null, self.plan.rows, ctx).unwrap_or_default();
                 self.found(id, &proof, offer.kind, shared, ask, seen)?;
             }
             return Ok(());
@@ -242,7 +243,7 @@ impl Visit {
         let bound: Vec<_> = tables.iter().map(|(field, table)| (*field, &**table)).collect();
         for &id in &offer.conditions {
             let condition = shared.conditions.get(id);
-            self.found(id, &condition.prove(&bound, ctx)?, offer.kind, shared, ask, seen)?;
+            self.found(id, &condition.prove(&bound, ctx).unwrap_or_default(), offer.kind, shared, ask, seen)?;
             if let Some(field) = condition.minds_nulls_of() && let Some((_, table)) = tables.iter().find(|(other, _)| *other == field) {
                 let rows = root_rows(&table.without_nulls(), self.base, &self.rows())?;
                 seen.findings.push(Finding { rows: self.rows(), excluded: RowSet::default(), proven: Some((Fact::NotNull(field), rows)) });
