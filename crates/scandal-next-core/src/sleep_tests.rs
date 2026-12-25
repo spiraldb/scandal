@@ -9,22 +9,26 @@ fn loom_publishing_between_listen_and_last_look() {
     let schedules = Arc::new(AtomicUsize::new(0));
     let runs = schedules.clone();
     loom::model(move || {
-        let ring = Arc::new(Stage::default());
+        let ring = Arc::new(Stage::new(2));
         let count = Arc::new(EventCount::default());
         let reader = ring.clone();
-        let epoch = count.clone();
+        let events = count.clone();
         let worker = thread::spawn(move || {
-            let key = epoch.listen();
-            (reader.pop(), key)
+            let key = events.register(0);
+            let seen = reader.pop(0);
+            if seen.is_none() {
+                while key.waiting() { thread::park(); }
+            }
+            seen
         });
-        ring.push(1);
-        count.notify();
-        let (seen, key) = worker.join().unwrap();
+        ring.push(1, vec![1]);
+        if count.has_workers() { count.signal(); }
+        if count.take_wakes() != 0 { worker.thread().unpark(); }
+        let seen = worker.join().unwrap();
         if seen.is_none() {
-            assert_ne!(count.listen(), key);
-            assert_eq!(ring.pop(), Some(1));
+            assert_eq!(ring.pop(1), Some(vec![1]));
         } else {
-            assert_eq!(ring.pop(), None);
+            assert_eq!(ring.pop(1), None);
         }
         runs.fetch_add(1, Relaxed);
     });

@@ -127,6 +127,8 @@ pub struct Plan {
 }
 pub(crate) enum Kind {
     Batch(Cell),
+    Piece(Cell, u64, Vec<u64>),
+    Lazy(Box<dyn FnOnce() -> Plan + Send + Sync>),
     Cut(Box<Plan>, Box<Plan>),
     After(Cell, Box<Plan>),
 }
@@ -136,6 +138,41 @@ impl Plan {
         Self { end, held: vec![], offers: vec![], kind: Kind::Batch(cell) }
     }
 
+    /// One decode domain with legal absolute cuts and its estimated work.
+    pub fn piece(end: u64, cell: Cell, ns: u64, cuts: Vec<u64>) -> Self {
+        assert!(cuts.windows(2).all(|p| p[0] < p[1]) && cuts.last().is_none_or(|&c| c < end));
+        Self { end, held: vec![], offers: vec![], kind: Kind::Piece(cell, ns, cuts) }
+    }
+
+    /// Describe a child only when the frontier reaches it.
+    pub fn lazy(end: u64, child: impl FnOnce() -> Plan + Send + Sync + 'static) -> Self {
+        Self { end, held: vec![], offers: vec![], kind: Kind::Lazy(Box::new(child)) }
+    }
+
+    pub(crate) fn expand(mut self, start: u64, divide: bool) -> Self {
+        match self.kind {
+            Kind::Lazy(make) => {
+                let mut child = make();
+                assert_eq!(child.end, self.end);
+                child.held.extend(self.held);
+                child.offers.extend(self.offers);
+                child.expand(start, divide)
+            }
+            Kind::Piece(cell, ns, mut cuts) => {
+                assert!(cuts.first().is_none_or(|&at| at > start));
+                self.kind = if divide && ns > 1_000_000 && !cuts.is_empty() {
+                    let right = cuts.split_off(cuts.len()/2 + 1);
+                    let at = cuts.pop().unwrap();
+                    let left_ns = (ns as u128 * (at-start) as u128 / (self.end-start) as u128) as u64;
+                    Kind::Cut(Box::new(Self::piece(at, cell.clone(), left_ns, cuts)),
+                        Box::new(Self::piece(self.end, cell, ns-left_ns, right)))
+                } else { Kind::Batch(cell) };
+                self
+            }
+            _ => self,
+        }
+    }
+
     pub fn pair(left: Self, right: Self) -> Self {
         assert!(left.end < right.first_end());
         Self { end: right.end, held: vec![], offers: vec![], kind: Kind::Cut(Box::new(left), Box::new(right)) }
@@ -143,7 +180,7 @@ impl Plan {
 
     fn first_end(&self) -> u64 {
         match &self.kind {
-            Kind::Batch(_) => self.end,
+            Kind::Batch(_) | Kind::Lazy(_) | Kind::Piece(..) => self.end,
             Kind::Cut(p, _) | Kind::After(_, p) => p.first_end(),
         }
     }

@@ -37,17 +37,20 @@ fn only_the_last_private_input_readies_the_job() {
 }
 
 #[test]
-fn publication_reaches_all_readers_even_if_one_disappears() {
-    for active in [1,2] {
+fn publication_selects_one_worker_and_end_reaches_every_sleeper() {
+    for active in [0,1] {
         let mut w = World::new(batch(1,1));
         w.drain();
-        let keys = [1,2].map(|i| {
-            let Turned::Idle(key) = w.scan.turn(&mut Worker(i),0,&mut w.disk) else { panic!() };
-            key
+        let scan = w.scan.clone();
+        let mut keys = [0,1].map(|i| {
+            let Turned::Idle(key) = scan.turn(&mut Worker::new(i),0,&mut w.disk) else { panic!() };
+            Some(key)
         });
         w.land(1,None);
-        assert!(keys.iter().all(|k| w.scan.changed(*k)));
+        assert_eq!(keys.iter().flatten().filter(|k| !k.waiting()).count(), 1);
+        drop(keys[active].take());
         while w.turn(active,false) {}
+        assert!(keys.iter().flatten().all(|k| !k.waiting()));
         assert!(w.done);
         assert_eq!(w.rows, [(0,1)]);
     }
@@ -132,14 +135,21 @@ fn concurrent_asks_and_landings_publish_once_and_in_order() {
             ready(end)
         }));
         let plan = (1..=16).map(leaf).reduce(Plan::pair).unwrap().holding(shared);
-        let scan = Scan::new(plan);
+        let scan = Scan::configured(plan,budget(4096,128),None,true,Config { workers: 4, ..Config::default() });
+        let rows = Mutex::new(vec![]);
         std::thread::scope(|scope| {
             let joins: Vec<_> = (0..4).map(|i| {
                 let scan = &scan;
+                let rows = &rows;
                 scope.spawn(move || {
                     let mut disk = Disk::default();
+                    let mut worker = Worker::new(i);
                     for _ in 0..10000 {
-                        let state = scan.turn(&mut Worker(i),0,&mut disk);
+                        let state = scan.turn(&mut worker,0,&mut disk);
+                        if i == 0 || state == Turned::Done {
+                            let mut delivered = rows.lock().unwrap();
+                            while let Some(b) = scan.next() { delivered.push(b.unwrap().at); }
+                        }
                         while let Some(read) = disk.air.pop_back() {
                             scan.land(read,Ok(Arc::from([0u8;8])),0);
                         }
@@ -156,7 +166,7 @@ fn concurrent_asks_and_landings_publish_once_and_in_order() {
             reads.sort();
             assert_eq!(reads,[span(1),span(2),span(3)]);
         });
-        let rows: Vec<_> = std::iter::from_fn(|| scan.next()).map(|b| b.unwrap().at).collect();
+        let rows = rows.into_inner().unwrap();
         assert_eq!(rows,(0..16).collect::<Vec<_>>());
     }
 }

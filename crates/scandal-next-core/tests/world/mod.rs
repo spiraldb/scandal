@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 use std::collections::VecDeque;
 pub use std::sync::{Arc, Mutex};
-pub use scandal_next_core::{Bank, Budget, Cell, Device, Input, Plan, Read, Scan, Selection, Span, Step, Turned, Worker};
+pub use scandal_next_core::{Bank, Budget, Cell, Config, Device, Input, Plan, Read, Scan, Selection, Span, Step, Turned, Worker};
 pub use Input::*;
 
 pub fn span(i: u32) -> Span { Span::new(i, 0, 8) }
@@ -26,6 +26,7 @@ impl Device for Disk {
 }
 
 pub struct World {
+    workers: Vec<Worker>,
     pub scan: Arc<Scan>,
     pub disk: Disk,
     pub bank: Budget,
@@ -39,14 +40,20 @@ impl World {
     pub fn new(plan: Plan) -> Self { Self::limited(plan, budget(4096, 128), None) }
 
     pub fn limited(plan: Plan, bank: Budget, limit: Option<u64>) -> Self {
-        Self { scan: Arc::new(Scan::limited(plan, bank.clone(), limit)), bank,
+        Self::configured(plan, bank, limit, 2)
+    }
+
+    pub fn configured(plan: Plan, bank: Budget, limit: Option<u64>, workers: usize) -> Self {
+        let config = Config { workers, ..Config::default() };
+        Self { workers: (0..workers).map(Worker::new).collect(),
+            scan: Arc::new(Scan::configured(plan, bank.clone(), limit, true, config)), bank,
             disk: Disk::default(), rows: vec![], values: vec![], error: None, done: false }
     }
 
     pub fn turn(&mut self, worker: usize, debt: bool) -> bool {
-        let mut w = Worker(worker);
-        let state = if debt { self.scan.turn_on_debt(&mut w, 0, &mut self.disk) }
-            else { self.scan.turn(&mut w, 0, &mut self.disk) };
+        let w = &mut self.workers[worker];
+        let state = if debt { self.scan.turn_on_debt(w, 0, &mut self.disk) }
+            else { self.scan.turn(w, 0, &mut self.disk) };
         while let Some(batch) = self.scan.next() {
             match batch {
                 Ok(b) => {
