@@ -8,7 +8,7 @@ use arrow_schema::{DataType, Field, FieldRef, Schema};
 use arrow_select::filter::filter_record_batch;
 use bytes::Bytes;
 use parquet::arrow::array_reader::RowGroups;
-use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
+use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder, RowSelection};
 use parquet::arrow::{ArrowWriter, FieldLevels, ProjectionMask, parquet_to_arrow_field_levels};
 use parquet::basic::Encoding;
 use parquet::column::page::PageIterator;
@@ -216,9 +216,8 @@ fn generated_files() {
 }
 
 impl File {
-    fn list_batch(&self) -> RecordBatch {
-        let (mut layers, values) = self.decode(0, &[Node::List(false),Node::Leaf(false)],
-            &RowSet::from_range(0..self.num_rows() as u64));
+    fn list_batch(&self, keep: &RowSet) -> RecordBatch {
+        let (mut layers, values) = self.decode(0, &[Node::List(false),Node::Leaf(false)], keep);
         let offsets = layers.remove(0).offsets.into_iter().map(|v| i32::try_from(v).unwrap()).collect();
         let item = Arc::new(Field::new("item",DataType::Int32,false));
         let list = ListArray::new(item,OffsetBuffer::new(offsets),Arc::new(Int32Array::from(values)),None);
@@ -248,22 +247,34 @@ fn million() {
         let a = ListArray::new(item,OffsetBuffer::from_lengths(lengths),ints,None);
         let field = Arc::new(Field::new("root",a.data_type().clone(),false));
         let file = File::write(field,Arc::new(a),WriterVersion::PARQUET_2_0,8192);
-        let got = file.list_batch();
-        let shipped = file.shipped();
-        assert_eq!(got.column(0),shipped.column(0));
-        let entries = file.metadata.row_group(0).column(0).num_values();
-        eprintln!("mean {mean}: {n} rows, {entries} entries, {} bytes",file.bytes.len());
-        if std::env::var_os("LEVEL_CPU").is_none() { continue; }
-        let mut times = [Vec::new(),Vec::new()];
-        for i in 0..5 {
-            for j in [i%2,1-i%2] {
-                let start = cpu();
-                for _ in 0..3 {
-                    std::hint::black_box(if j == 0 { file.list_batch() } else { file.shipped() });
+        let full = file.shipped();
+        for rate in [1,500,1000] {
+            let mask = BooleanArray::from_iter((0..n).map(|_| Some(rng.below(1000) < rate)));
+            let keep = RowSet::from_indices((0..n).filter(|&i| mask.value(i)).map(|i| i as u64).collect()).unwrap();
+            let selection = (rate == 1).then(|| RowSelection::from_consecutive_ranges(
+                keep.to_runs_vec().into_iter().map(|r| r.start as usize..r.end as usize), n));
+            let decode = |j| match j {
+                0 => file.list_batch(&keep),
+                _ if rate == 500 => filter_record_batch(&file.shipped(), &mask).unwrap(),
+                _ => ParquetRecordBatchReader::try_new_with_row_groups(
+                    &file.levels, &file, n, selection.clone()).unwrap().next().unwrap().unwrap(),
+            };
+            let want = filter_record_batch(&full, &mask).unwrap();
+            for j in 0..2 { assert_eq!(decode(j).column(0),want.column(0)); }
+            let entries = file.metadata.row_group(0).column(0).num_values();
+            eprintln!("mean {mean}, {rate}/1000: {}/{n} rows, {entries} entries, {} bytes",keep.len(),file.bytes.len());
+            if std::env::var_os("LEVEL_CPU").is_none() { continue; }
+            let samples = if rate == 1 { 20 } else { 5 };
+            let mut times = [Vec::new(),Vec::new()];
+            for i in 0..5 {
+                for j in [i%2,1-i%2] {
+                    let start = cpu();
+                    for _ in 0..samples { std::hint::black_box(decode(j)); }
+                    times[j].push((cpu()-start)/samples);
                 }
-                times[j].push((cpu()-start)/3);
             }
+            for v in &mut times { v.sort_unstable(); }
+            eprintln!("new, shipped ns {} {}",times[0][2],times[1][2]);
         }
-        eprintln!("new, shipped ns {times:?}");
     }
 }

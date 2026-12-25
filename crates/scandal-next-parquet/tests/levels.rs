@@ -164,3 +164,30 @@ fn every_v1_cut_preserves_selected_ancestors() {
         }
     }
 }
+
+#[test]
+fn packed_word_cuts_and_rejected_continuations() {
+    let path = Path::new(&[List(false),Leaf(false)]).unwrap();
+    // A list crosses the word boundary. A rejected empty parent cannot resume.
+    let packed = |empty: u8| {
+        let mut buf = vec![10,0,0,0, 19];
+        buf.extend([0;8]);
+        buf.push(1);
+        buf.extend([10,0,0,0, 19]);
+        buf.extend([255;7]);
+        buf.extend([255 ^ empty, 255]);
+        Page::DataPage {
+            buf: buf.into(), num_values: 69, encoding: Encoding::PLAIN,
+            def_level_encoding: Encoding::RLE, rep_level_encoding: Encoding::RLE, statistics: None,
+        }
+    };
+    let page = packed(0);
+    for rows in [vec![0,63,66],vec![63,64,65],vec![64],vec![]] {
+        let keep = RowSet::from_indices(rows.clone()).unwrap();
+        let piece = path.decode(&page, Carry::default(), &keep).unwrap();
+        let expected = (0..69).filter(|&i| rows.contains(&(i - u64::from(i >= 64))));
+        assert!(piece.values.into_iter().flatten().map(|v| v as u64).eq(expected));
+        assert_eq!(piece.carry.next_row(),68);
+    }
+    assert!(path.decode(&packed(128), Carry::default(), &RowSet::default()).is_err());
+}

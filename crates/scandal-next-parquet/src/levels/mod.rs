@@ -15,6 +15,9 @@ use runs::Runs;
 
 type Result<T> = std::result::Result<T, &'static str>;
 
+/// Mask below the first set bit, or the whole word if there is none.
+fn before(bits: u64) -> u64 { !bits & bits.wrapping_sub(1) }
+
 /// Logical nodes, outermost first. True means optional. A map has a
 /// required entry struct below it. Omit Parquet's repeated wrapper groups.
 #[derive(Clone, Copy, Debug)]
@@ -33,7 +36,7 @@ struct Step {
 /// Compiled once per leaf. Repetition r resumes at the child of list r.
 pub struct Path {
     steps: Vec<Step>,
-    resume: Vec<usize>,
+    lists: Vec<u16>,
     max_def: u16,
 }
 
@@ -84,7 +87,7 @@ impl Path {
     pub fn new(nodes: &[Node]) -> Result<Self> {
         if !matches!(nodes.last(), Some(Node::Leaf(_))) { return Err("missing leaf"); }
         let mut steps = Vec::with_capacity(nodes.len());
-        let mut resume = vec![0];
+        let mut lists = Vec::new();
         let mut def = 0;
         for (i, &node) in nodes.iter().enumerate() {
             if matches!(node, Node::Leaf(_)) && i+1 != nodes.len() { return Err("interior leaf"); }
@@ -95,18 +98,18 @@ impl Path {
             let repeated = matches!(node, Node::List(_) | Node::Map(_));
             steps.push(Step { defined: def as u16, repeated });
             if repeated {
-                resume.push(i+1);
+                lists.push(def as u16);
                 def += 1;
             }
             if def > i16::MAX as usize { return Err("level exceeds Parquet limit"); }
         }
-        Ok(Self { steps, resume, max_def: def as u16 })
+        Ok(Self { steps, lists, max_def: def as u16 })
     }
 
     pub fn decode<'a>(&self, page: &'a Page, mut carry: Carry, keep: &RowSet) -> Result<Piece<'a>> {
-        let max_rep = (self.resume.len()-1) as u16;
+        let max_rep = self.lists.len() as u16;
         let counts = Counts::page(page, max_rep != 0)?;
-        let count = counts.entries as usize;
+        let mut left = counts.entries as usize;
         let mut data = page.buffer().as_ref();
         let mut reps = stream(page, &mut data, max_rep, true)?;
         let mut defs = stream(page, &mut data, self.max_def, false)?;
@@ -115,76 +118,115 @@ impl Path {
         }).collect();
         let mut values: Vec<Range<usize>> = Vec::new();
         let start = carry.next;
-        let dense = keep.bounds().filter(|rows| rows.end - rows.start == keep.len());
         let mut physical = 0;
-        let mut left = count;
-        let (mut r, mut nr) = (0,0);
-        let (mut d, mut nd) = (0,0);
+        let dense = keep.bounds().filter(|b| b.end-b.start == keep.len()).unwrap_or(0..0);
+        let mut next = keep.first_at_or_after(start).unwrap_or(u64::MAX);
+        let bitmap = keep.is_bitmap();
+        let mut hit = start != 0 && keep.contains(start-1);
+        if counts.rows.is_some() && left != 0 { carry.previous = 0; }
         while left != 0 {
-            if nr == 0 { (r,nr) = reps.next()?; }
-            if nd == 0 { (d,nd) = defs.next()?; }
-            let mut n = nr.min(nd);
-            let first = self.resume[r as usize];
-            let selected = if r == 0 {
-                // Jump over whole runs of rejected parents, even for a
-                // billion null or empty lists encoded as one pair of runs.
-                let row = carry.next;
-                let hit = if let Some(rows) = &dense {
-                    if row < rows.start {
-                        n = n.min((rows.start - row) as usize);
-                        false
-                    } else if row < rows.end {
-                        n = n.min((rows.end - row) as usize);
-                        true
-                    } else {
-                        false
-                    }
-                } else if n == 1 {
-                    keep.contains(row)
+            reps.fill()?;
+            defs.fill()?;
+            let mut n = reps.len.min(defs.len);
+            let row = carry.next;
+            let continuation = reps.ge(1);
+            // Only joint repeats can exceed a word. Split at a selection
+            // boundary when the repeat represents new parents.
+            let repeat = n > 64;
+            if continuation == 0 && repeat {
+                let stop = if row < next { next } else if dense.contains(&row) { dense.end } else { row.saturating_add(1) };
+                n = n.min((stop-row) as usize).max(1);
+            }
+            let (lanes, copies) = if repeat { (1,n) } else { (n,1) };
+            let mask = u64::MAX >> (64-lanes);
+            let roots = mask & !continuation;
+            carry.next = row.checked_add(roots.count_ones() as u64 * copies as u64).ok_or("row overflow")?;
+            // Bits preceding the first new parent belong to the previous one.
+            let mut selected = if hit { mask & before(roots) } else { 0 };
+            if roots != 0 && carry.next > next {
+                if row >= dense.start && carry.next <= dense.end {
+                    selected |= mask & !before(roots);
+                    next = if carry.next == dense.end { u64::MAX } else { carry.next };
                 } else {
-                    match keep.first_at_or_after(row) {
-                        Some(next) if next == row => { n = 1; true }
-                        Some(next) => { n = n.min((next-row) as usize); false }
-                        None => false,
-                    }
-                };
-                carry.next = row.checked_add(n as u64).ok_or("row overflow")?;
-                hit
-            } else {
-                let threshold = self.steps[first-1].defined;
-                if carry.previous <= threshold || d <= threshold || (left == count && counts.rows.is_some()) {
-                    return Err("repetition without open list");
-                }
-                keep.contains(carry.next-1)
-            };
-            if selected {
-                if first != 0 {
-                    let offsets = &mut layers[first-1].offsets;
-                    *offsets.last_mut().unwrap() += n as u64;
-                }
-                for (s, layer) in self.steps[first..].iter().zip(&mut layers[first..]) {
-                    layer.valid.extend(std::iter::repeat_n(d >= s.defined, n));
-                    if s.repeated {
-                        let last = *layer.offsets.last().unwrap();
-                        if d <= s.defined {
-                            layer.offsets.extend(std::iter::repeat_n(last,n));
-                            break;
+                    let mut bits = roots;
+                    let mut at = row;
+                    while bits != 0 && next < carry.next {
+                        let prior = before(bits);
+                        bits &= bits-1;
+                        let take = if bitmap { keep.contains(at) } else { at == next };
+                        if take {
+                            selected |= mask & before(bits) & !prior;
+                            if !bitmap { next = keep.first_at_or_after(at+1).unwrap_or(u64::MAX); }
                         }
-                        layer.offsets.extend(last+1..=last+n as u64);
+                        at += 1;
                     }
-                }
-                if d == self.max_def {
-                    if let Some(last) = values.last_mut() && last.end == physical {
-                        last.end += n;
-                    } else {
-                        values.push(physical..physical+n);
-                    }
+                    if bitmap { next = keep.first_at_or_after(carry.next).unwrap_or(u64::MAX); }
                 }
             }
-            if d == self.max_def { physical += n; }
-            carry.previous = d;
-            nr -= n;
-            nd -= n;
+            hit = selected >> (lanes-1) != 0;
+            // Rejected repetitions still need both neighbouring definitions.
+            for (i,&threshold) in self.lists.iter().enumerate() {
+                let open = defs.ge(threshold+1);
+                let prior = (open << 1) | u64::from(carry.previous > threshold);
+                if reps.ge(i as u16+1) & mask & !(open & prior) != 0 {
+                    return Err("repetition without open list");
+                }
+            }
+            // A list's child starts become the next layer's slots. Prefix
+            // counts give bounds even when this word starts inside a list.
+            let mut starts = roots & selected;
+            let mut depth = 0;
+            for (s,layer) in self.steps.iter().zip(&mut layers) {
+                if selected == 0 { break; }
+                let valid = defs.ge(s.defined);
+                let size = starts.count_ones() as usize * copies;
+                if starts & !valid == 0 || repeat {
+                    layer.valid.resize(layer.valid.len()+size, starts & valid != 0);
+                } else {
+                    let mut bits = starts;
+                    while bits != 0 {
+                        layer.valid.push(valid & (bits & bits.wrapping_neg()) != 0);
+                        bits &= bits-1;
+                    }
+                }
+                if s.repeated {
+                    depth += 1;
+                    let open = defs.ge(s.defined+1);
+                    let child = selected & !reps.ge(depth+1) & open;
+                    let last = *layer.offsets.last().unwrap();
+                    if repeat && starts != 0 {
+                        layer.offsets.extend((1..=n as u64).map(|i| last+i*child));
+                    } else {
+                        while starts != 0 {
+                            let prefix = before(starts);
+                            *layer.offsets.last_mut().unwrap() = last + (child & prefix).count_ones() as u64;
+                            layer.offsets.push(last);
+                            starts &= starts-1;
+                        }
+                        *layer.offsets.last_mut().unwrap() = last + child.count_ones() as u64 * copies as u64;
+                    }
+                    starts = child;
+                }
+            }
+            let present = defs.ge(self.max_def) & mask;
+            // Only rejected physical values interrupt a range. Null markers
+            // do not advance the rank.
+            let mut chosen = present & selected;
+            while chosen != 0 {
+                let prefix = before(chosen);
+                let gap = present & !selected & !prefix;
+                let end = before(gap);
+                let a = physical + (present & prefix).count_ones() as usize * copies;
+                let b = physical + (present & end).count_ones() as usize * copies;
+                if let Some(last) = values.last_mut() && last.end == a {
+                    last.end = b;
+                } else { values.push(a..b); }
+                chosen &= !end;
+            }
+            physical += present.count_ones() as usize * copies;
+            carry.previous = defs.level(lanes-1);
+            reps.advance(n);
+            defs.advance(n);
             left -= n;
         }
         reps.finish()?;
