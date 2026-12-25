@@ -76,7 +76,8 @@ impl Batch {
         }).copied().collect();
         fields.retain(|field| next.is_none_or(|id| !shared.conditions.get(id).fields().contains(field)));
         let slots = self.slots(&fields, &self.known.candidates);
-        let bytes = slots.iter().map(|slot| slot.weight()).sum();
+        let mut counted = vec![];
+        let bytes = slots.iter().map(|slot| slot.weight() + slot.value_bytes(&mut counted)).sum();
         self.waiting = shared.conditions.iter().map(Condition::id).filter(|id| !self.is_settled(shared, *id)).collect();
         self.waiting_bytes = self.projected_bytes(shared);
         if shared.has_spare(wave.bytes()) && speculate(shared.ledger.useful(&self.waiting), shared.round_trip_bytes(), bytes) {

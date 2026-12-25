@@ -87,6 +87,16 @@ pub struct Table {
 const FLOATS: [f64; 7] = [f64::NEG_INFINITY, -1.0, -0.0, 0.0, 1.0, f64::INFINITY, f64::NAN];
 const STRINGS: [&str; 8] = ["", "a", "ab", "abc", "abd", "b", "ba", "bab"];
 
+/// One that a column may hold.
+pub fn any_value(rng: &mut Rng, field: usize) -> V {
+    match field {
+        ID | A => V::I(rng.below(11) as i64),
+        B => V::I(rng.below(100) as i64),
+        F => V::F(rng.pick(&FLOATS).to_bits()),
+        _ => V::S(rng.pick(&STRINGS).into()),
+    }
+}
+
 pub fn id(row: usize) -> i64 {
     row as i64 * 3 + 7
 }

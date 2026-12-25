@@ -3,6 +3,7 @@
 
 use std::any::Any;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -56,6 +57,8 @@ struct Found {
     deleted: RowSet,
     /// First row, and the tables of every field that has one.
     zones: Vec<(u64, Vec<(usize, Arc<ZoneTable>)>)>,
+    /// Rows, field and what is said to hold their values.
+    values: Vec<(Range<usize>, usize, Arc<ArrayRef>)>,
     complete: bool,
 }
 
@@ -108,6 +111,23 @@ fn check_proofs(
             let Some(row) = (row as u64).checked_sub(*base) else { continue };
             assert!(!(hit && proof.proven_false.contains(row)), "row {row} proven false: {}", condition.expr());
             assert!(hit || !proof.proven_true.contains(row), "row {row} proven true: {}", condition.expr());
+        }
+    }
+    for (span, field, array) in &found.values {
+        let held = &found.columns[*field][span.clone()];
+        let entries = values(array, ctx);
+        assert!(held.iter().flatten().all(|value| entries.contains(&Some(value.clone()))), "a value of field {field} is not in its set");
+        if condition.decided_by() != Some(FieldOrdinal(*field)) {
+            continue;
+        }
+        let not_null = held.iter().all(Option::is_some);
+        for not_null in [false, not_null] {
+            let proof = condition.prove_values(array, not_null, span.len() as u64, ctx)?;
+            for (&row, hit) in rows.iter().zip(mask.iter()).filter(|(row, _)| span.contains(row)) {
+                let at = (row - span.start) as u64;
+                assert!(!(hit && proof.proven_false.contains(at)), "row {row} proven false by values: {}", condition.expr());
+                assert!(hit || !proof.proven_true.contains(at), "row {row} proven true by values: {}", condition.expr());
+            }
         }
     }
     Ok(())
@@ -180,11 +200,27 @@ impl State {
             }
         }
         for evidence in &plan.evidence {
-            let Evidence::Zones(zones) = evidence else { panic!("the toy has no index") };
+            // Fields as the node sees them.
+            let paths = field.map_or_else(|| (0..6).map(|f| (f, vec![FieldOrdinal(f)])).collect(), |f| vec![(f, vec![])]);
+            let zones = match evidence {
+                Evidence::Zones(zones) => zones,
+                Evidence::Values(values) => {
+                    for (f, path) in paths {
+                        let Some(cell) = values(&path) else { continue };
+                        assert_eq!(cell.erase().id(), values(&path).unwrap().erase().id(), "stable cells");
+                        match self.typed(&cell)? {
+                            Some(array) => out.values.push((base as usize..(base + plan.rows) as usize, f, array)),
+                            None => out.complete = false,
+                        }
+                    }
+                    continue;
+                }
+                _ => panic!("unknown evidence"),
+            };
             let mut tables = vec![];
-            for f in 0..6 {
-                let Some(cell) = zones(FieldOrdinal(f)) else { continue };
-                assert_eq!(cell.erase().id(), zones(FieldOrdinal(f)).unwrap().erase().id(), "stable cells");
+            for (f, path) in paths {
+                let Some(cell) = zones(&path) else { continue };
+                assert_eq!(cell.erase().id(), zones(&path).unwrap().erase().id(), "stable cells");
                 match self.typed(&cell)? {
                     Some(table) => {
                         assert_eq!(table.row_ends().last().copied().unwrap_or(0), plan.rows);
@@ -275,7 +311,7 @@ impl Engine for Naive {
             state.idle += 1;
             return Ok(Progress::Idle);
         }
-        let mut found = Found { columns: vec![vec![]; 6], deleted: RowSet::from_ranges([]), zones: vec![], complete: true };
+        let mut found = Found { columns: vec![vec![]; 6], deleted: RowSet::from_ranges([]), zones: vec![], values: vec![], complete: true };
         state.walk(&self.plan, 0, None, self.refine, &mut found, ctx)?;
         if !found.complete {
             return Ok(Progress::Continue);

@@ -15,7 +15,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 use vortex_mask::Mask;
 
-use crate::condition::{Condition, Proof, ZoneTable};
+use crate::condition::ZoneTable;
 
 /// Bytes of one object. The host maps object ids to files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -133,6 +133,11 @@ impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
 }
 
 /// Immutable and reusable across scans.
+///
+/// Among needs that can be wanted together, which are the inputs of a leaf and of the cells it uses, no
+/// byte of an object appears twice. Bytes with two users are a cell. A leaf and its `refine` are
+/// alternatives and may name the same bytes.
+#[non_exhaustive]
 pub struct Plan {
     pub rows: u64,
     pub dtype: DType,
@@ -194,18 +199,36 @@ pub struct Piece {
     pub mask: Mask,
 }
 
-pub enum Evidence {
-    /// The argument is the field's ordinal in the root struct. None if there are no statistics.
-    Zones(Arc<dyn Fn(FieldOrdinal) -> Option<Cell<ZoneTable>> + Send + Sync>),
-    Index(Arc<dyn Index>),
-}
+/// Ordinals from the type of the node that holds the evidence. Empty for the node itself.
+pub type FieldPath = [FieldOrdinal];
 
-pub trait Index: Send + Sync {
-    /// None if the index says nothing about this condition.
-    fn probe(&self, condition: &Condition) -> Option<Cell<Proof>>;
+/// Data about the values of a field in a node's rows. What it says about a condition is not the
+/// format's business. None if there is nothing for the field.
+#[non_exhaustive]
+pub enum Evidence {
+    Zones(Arc<dyn Fn(&FieldPath) -> Option<Cell<ZoneTable>> + Send + Sync>),
+    /// Every non-null value of the field in these rows is among these, such as a dictionary that all
+    /// pages use. Entries that occur in no row are allowed.
+    Values(Arc<dyn Fn(&FieldPath) -> Option<Cell<ArrayRef>> + Send + Sync>),
 }
 
 impl Plan {
+    fn new(rows: u64, dtype: DType, shape: Option<Shape>) -> Self {
+        Self { rows, dtype, shape, evidence: vec![], refine: None, deletes: None }
+    }
+    pub fn leaf(rows: u64, dtype: DType, leaf: Leaf) -> Self { Self::new(rows, dtype, Some(Shape::Leaf(leaf))) }
+    /// Children in row order. `row_ends` are exclusive.
+    pub fn concat(dtype: DType, row_ends: Arc<[u64]>, children: Children) -> Self {
+        Self::new(row_ends.last().copied().unwrap_or(0), dtype, Some(Shape::Concat { row_ends, children }))
+    }
+    pub fn structure(rows: u64, dtype: DType, fields: Children) -> Self { Self::new(rows, dtype, Some(Shape::Struct { fields })) }
+    /// Nothing is known but the type and the number of rows until `refine` has been read.
+    pub fn unopened(rows: u64, dtype: DType, refine: Cell<Arc<Plan>>) -> Self { Self::new(rows, dtype, None).with_refine(refine) }
+
+    pub fn with_evidence(mut self, evidence: Evidence) -> Self { self.evidence.push(evidence); self }
+    pub fn with_refine(mut self, refine: Cell<Arc<Plan>>) -> Self { self.refine = Some(refine); self }
+    pub fn with_deletes(mut self, deletes: Cell<RowSet>) -> Self { self.deletes = Some(deletes); self }
+
     /// The child of a `Concat` that holds a row, and where it starts.
     pub(crate) fn child(&self, row: u64) -> VortexResult<(Arc<Plan>, u64)> {
         let Some(Shape::Concat { row_ends, children }) = &self.shape else { vortex_bail!("internal: only a concat has children by row") };

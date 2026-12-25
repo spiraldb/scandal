@@ -51,10 +51,6 @@ impl Codec for Packed {
 fn int() -> DType { DType::Primitive(PType::I64, Nullability::NonNullable) }
 fn root() -> DType { DType::Struct(StructFields::new(NAMES.into(), vec![int(); COLUMNS]), Nullability::NonNullable) }
 
-fn node(rows: u64, dtype: DType, shape: Shape) -> Arc<Plan> {
-    Arc::new(Plan { rows, dtype, shape: Some(shape), evidence: vec![], refine: None, deletes: None })
-}
-
 fn ends(rows: u64, size: u64) -> Arc<[u64]> { (1..=rows / size).map(|i| i * size).collect() }
 
 /// Row groups of pages, built when visited.
@@ -67,13 +63,13 @@ fn plan(group: u64, page: u64) -> Arc<Plan> {
             let pages = Children::new(move |p| {
                 let row = g as u64 * group + p as u64 * page;
                 let span = Span { object: field as u32, offset: row * 4, len: page as u32 * 4 };
-                Ok(node(page, int(), Shape::Leaf(Leaf { part: p as u32, inputs: smallvec![Need::Bytes(span)], likely: smallvec![], codec: Arc::clone(&codec) })))
+                Ok(Arc::new(Plan::leaf(page, int(), Leaf { part: p as u32, inputs: smallvec![Need::Bytes(span)], likely: smallvec![], codec: Arc::clone(&codec) })))
             });
-            Ok(node(group, int(), Shape::Concat { row_ends: ends(group, page), children: pages }))
+            Ok(Arc::new(Plan::concat(int(), ends(group, page), pages)))
         });
-        Ok(node(group, root(), Shape::Struct { fields }))
+        Ok(Arc::new(Plan::structure(group, root(), fields)))
     });
-    node(ROWS, root(), Shape::Concat { row_ends: ends(ROWS, group), children: groups })
+    Arc::new(Plan::concat(root(), ends(ROWS, group), groups))
 }
 
 /// First row and rows of every batch.

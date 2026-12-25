@@ -4,13 +4,13 @@ use std::sync::{Arc, OnceLock};
 
 use scandal::plan::FieldOrdinal;
 use scandal_next::condition::ZoneTable;
-use scandal_next::plan::{Cell, Children, Evidence, Plan, Shape};
+use scandal_next::plan::{Cell, Children, Evidence, FieldPath, Plan};
+use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexExpect, VortexResult, vortex_ensure, vortex_err};
 
 use crate::chunk::Chunk;
 use crate::footer::Footer;
-use crate::membership::Membership;
 use crate::pages;
 use crate::stats;
 
@@ -32,8 +32,13 @@ struct Group {
 #[derive(Clone)]
 struct Field {
     plan: Arc<Plan>,
-    chunk: Arc<Chunk>,
     page_zones: Option<Cell<ZoneTable>>,
+    values: Option<Cell<ArrayRef>>,
+}
+
+/// Columns are flat, so only fields of the root have evidence.
+fn root_field(path: &FieldPath) -> Option<FieldOrdinal> {
+    if let [field] = path { Some(*field) } else { None }
 }
 
 impl File {
@@ -51,17 +56,9 @@ impl File {
         let zones = (0..footer.schema.num_roots()).map(|_| OnceLock::new()).collect();
         let file = Arc::new(File { footer, groups, row_ends: row_ends.into(), zones });
         let children = Arc::clone(&file);
-        Ok(Arc::new(Plan {
-            rows,
-            dtype,
-            shape: Some(Shape::Concat {
-                row_ends: Arc::clone(&file.row_ends),
-                children: Children::new(move |group| Ok(children.group(group))),
-            }),
-            evidence: vec![Evidence::Zones(Arc::new(move |field| file.zones(field)))],
-            refine: None,
-            deletes: None,
-        }))
+        let children = Children::new(move |group| Ok(children.group(group)));
+        let plan = Plan::concat(dtype, Arc::clone(&file.row_ends), children);
+        Ok(Arc::new(plan.with_evidence(Evidence::Zones(Arc::new(move |path| file.zones(root_field(path)?))))))
     }
 
     /// Statistics of every row group. They are in the footer, so there is nothing to load.
@@ -72,21 +69,13 @@ impl File {
 
     fn group(self: &Arc<Self>, group: usize) -> Arc<Plan> {
         let rows = self.row_ends[group] - group.checked_sub(1).map_or(0, |before| self.row_ends[before]);
-        let (fields, zones, chunks) = (Arc::clone(self), Arc::clone(self), Arc::clone(self));
-        Arc::new(Plan {
-            rows,
-            dtype: self.footer.schema.vortex_dtype().clone(),
-            shape: Some(Shape::Struct {
-                fields: Children::new(move |field| Ok(fields.field(group, field)?.plan)),
-            }),
-            // An unsupported column fails when it is read, not when it is asked for evidence.
-            evidence: vec![
-                Evidence::Zones(Arc::new(move |field| zones.field(group, field.0).ok()?.page_zones)),
-                Evidence::Index(Arc::new(Membership(move |field: FieldOrdinal| Some(chunks.field(group, field.0).ok()?.chunk)))),
-            ],
-            refine: None,
-            deletes: None,
-        })
+        let (fields, zones, values) = (Arc::clone(self), Arc::clone(self), Arc::clone(self));
+        let fields = Children::new(move |field| Ok(fields.field(group, field)?.plan));
+        // An unsupported column fails when it is read, not when it is asked for evidence.
+        let plan = Plan::structure(rows, self.footer.schema.vortex_dtype().clone(), fields)
+            .with_evidence(Evidence::Zones(Arc::new(move |path| zones.field(group, root_field(path)?.0).ok()?.page_zones)))
+            .with_evidence(Evidence::Values(Arc::new(move |path| values.field(group, root_field(path)?.0).ok()?.values)));
+        Arc::new(plan)
     }
 
     fn field(&self, group: usize, field: usize) -> VortexResult<Field> {
@@ -111,8 +100,8 @@ impl Field {
         let chunk = Arc::new(Chunk::try_new(footer, group, leaves.start, dtype)?);
         let index = pages::index(&chunk)?;
         let page_zones = index.as_ref().map(|index| stats::pages(&chunk, FieldOrdinal(field), index)).transpose()?.flatten();
-        let refine = index.filter(|_| chunk.has_page_decoder()).map(|index| pages::refine(&chunk, FieldOrdinal(field), &index));
-        let plan = Arc::new(Plan { refine, ..chunk.whole()? });
-        Ok(Self { plan, chunk, page_zones })
+        let mut plan = chunk.whole()?;
+        plan.refine = index.filter(|_| chunk.has_page_decoder()).map(|index| pages::refine(&chunk, &index));
+        Ok(Self { plan: Arc::new(plan), page_zones, values: chunk.values() })
     }
 }

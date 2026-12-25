@@ -9,7 +9,7 @@ use parquet::basic::{Encoding, Type as PhysicalType};
 use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::schema::types::ColumnDescPtr;
 use scandal::plan::RowSet;
-use scandal_next::plan::{Cell, Codec, Inputs, Leaf, Need, Opened, Piece, Plan, Shape, Step};
+use scandal_next::plan::{Cell, Codec, Inputs, Leaf, Need, Opened, Piece, Plan, Step};
 use scandal_parquet::chunk::{data_page_encodings, is_all_dictionary_encoded, uses_dictionary};
 use scandal_parquet::pages::array_reader::try_decode_flat_column_via_array_reader;
 use scandal_parquet::pages::decompress::FastPageDecompressor;
@@ -39,6 +39,8 @@ pub(crate) struct Chunk {
     pub dtype: DType,
     /// Dictionary page included.
     pub bytes: Range<u64>,
+    /// Where the pages after `dictionary` start.
+    data_start: u64,
     column: ColumnDescPtr,
     /// None if only parquet-rs can decode it, and then only as a whole.
     layout: Option<PageLayout>,
@@ -81,12 +83,14 @@ impl Chunk {
             column.path(),
             column.physical_type()
         );
+        let bytes = PageRangePlanner::validate_chunk_bounds(meta, footer.len)?;
         let mut chunk = Self {
             footer: Arc::clone(footer),
             group,
             leaf,
             rows: u64::try_from(group_meta.num_rows())?,
-            bytes: PageRangePlanner::validate_chunk_bounds(meta, footer.len)?,
+            data_start: bytes.start,
+            bytes,
             layout: PageLayout::classify(column.physical_type(), column.type_length(), &dtype)
                 .filter(|layout| has_known_encodings(meta, *layout)),
             dictionary: None,
@@ -107,9 +111,15 @@ impl Chunk {
         self.footer.metadata.row_group(self.group).column(self.leaf)
     }
 
-    /// The dictionary, if every value is known to be in it.
-    pub fn complete_dictionary(&self) -> Option<&Cell<Dictionary>> {
-        self.dictionary.as_ref().filter(|_| self.all_dictionary)
+    /// The entries of the dictionary, if every value is known to be among them.
+    pub fn values(self: &Arc<Self>) -> Option<Cell<ArrayRef>> {
+        let dictionary = self.dictionary.as_ref().filter(|_| self.all_dictionary)?;
+        let chunk = Arc::clone(self);
+        Some(Cell::new(vec![Need::Value(dictionary.erase())], move |inputs| {
+            let values = inputs.value::<Dictionary>(0).array(chunk.meta(), &chunk.dtype)?;
+            let weight = values.nbytes() as usize;
+            Ok(Step::Ready(values, weight))
+        }))
     }
 
     /// Whether pages can be decoded one by one.
@@ -130,7 +140,7 @@ impl Chunk {
                 let weight = dictionary.weight();
                 Ok(Step::Ready(dictionary, weight))
             });
-            Self { dictionary: Some(cell), ..self.clone() }
+            Self { dictionary: Some(cell), data_start: first, ..self.clone() }
         }))
     }
 
@@ -152,10 +162,12 @@ impl Chunk {
         }))
     }
 
-    /// The chunk as a single leaf.
+    /// The chunk as a single leaf. A dictionary that the footer locates is a value of its own, because
+    /// evidence and pages use it too.
     pub fn whole(self: &Arc<Self>) -> VortexResult<Plan> {
-        let bytes = smallvec![Need::Bytes(self.footer.span(&self.bytes)?)];
-        Ok(self.plan(WHOLE, self.rows, bytes, smallvec![]))
+        let mut inputs = smallvec![Need::Bytes(self.footer.span(&(self.data_start..self.bytes.end))?)];
+        inputs.extend(self.dictionary.as_ref().map(|dictionary| Need::Value(dictionary.erase())));
+        Ok(self.plan(WHOLE, self.rows, inputs, smallvec![]))
     }
 
     pub fn page(self: &Arc<Self>, page: u32, rows: u64, bytes: &Range<u64>) -> VortexResult<Plan> {
@@ -170,32 +182,27 @@ impl Chunk {
 
     fn plan(self: &Arc<Self>, part: u32, rows: u64, inputs: SmallVec<[Need; 2]>, likely: SmallVec<[Need; 1]>) -> Plan {
         let codec = Arc::clone(self) as Arc<dyn Codec>;
-        Plan {
-            rows,
-            dtype: self.dtype.clone(),
-            shape: Some(Shape::Leaf(Leaf { part, inputs, likely, codec })),
-            evidence: vec![],
-            refine: None,
-            deletes: None,
-        }
+        Plan::leaf(rows, self.dtype.clone(), Leaf { part, inputs, likely, codec })
     }
 
-    fn open_whole(&self, raw: &Bytes) -> VortexResult<Values> {
+    /// `raw` starts at the first page after `dictionary`, or with the dictionary page if there is one that
+    /// the footer does not mention.
+    fn open_whole(&self, raw: &Bytes, mut dictionary: Option<Arc<Dictionary>>) -> VortexResult<Values> {
         if self.layout.is_none() {
             return self.decode_whole(raw).map(Values::Decoded);
         }
-        let (mut pages, mut dictionary, mut at, mut start) = (vec![], None, 0, 0);
+        let (mut pages, mut at, mut start) = (vec![], 0, 0);
         while start < self.rows {
             let head = FastPageDecompressor::page_head(&raw[at..])
                 .filter(|head| head.len <= raw.len() - at)
-                .ok_or_else(|| vortex_err!("malformed Parquet page at {}", self.bytes.start + at as u64))?;
+                .ok_or_else(|| vortex_err!("malformed Parquet page at {}", self.data_start + at as u64))?;
             let page = raw.slice(at..at + head.len);
             match head.values {
                 Some(rows) => {
                     pages.push(Page { start, rows: rows as usize, encoding: head.encoding, raw: page, data: OnceLock::new() });
                     start += u64::from(rows);
                 }
-                None => dictionary = Some(Arc::new(Dictionary::try_new(&page, self.bytes.start + at as u64, self.meta())?)),
+                None => dictionary = Some(Arc::new(Dictionary::try_new(&page, self.data_start + at as u64, self.meta())?)),
             }
             at += head.len;
         }
@@ -261,8 +268,10 @@ impl Codec for Chunk {
     fn open(&self, part: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
         let raw = inputs.bytes(0).clone().into_bytes();
         if part == WHOLE {
-            let weight = (self.meta().uncompressed_size().max(0) as usize).max(raw.len());
-            return Ok(Step::Ready(Arc::new(self.open_whole(&raw)?), weight));
+            let dictionary = self.dictionary.as_ref().map(|_| inputs.value::<Dictionary>(1));
+            let apart = dictionary.as_ref().map_or(0, |dictionary| dictionary.weight());
+            let weight = (self.meta().uncompressed_size().max(0) as usize).saturating_sub(apart).max(raw.len());
+            return Ok(Step::Ready(Arc::new(self.open_whole(&raw, dictionary)?), weight));
         }
         let head = FastPageDecompressor::page_head(&raw)
             .ok_or_else(|| vortex_err!("malformed Parquet page in column {}", self.column.path()))?;

@@ -7,13 +7,13 @@ use parking_lot::Mutex;
 use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
 use smallvec::SmallVec;
-use vortex_array::ExecutionCtx;
+use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
 
 use crate::condition::{ConditionId, Proof, ZoneTable};
-use crate::known::{Finding, root_rows};
+use crate::known::{Fact, Finding, root_rows};
 use crate::ledger::Kind;
-use crate::plan::{AnyCell, Evidence, Leaf, Need, Plan, Shape};
+use crate::plan::{AnyCell, Evidence, FieldPath, Need, Plan, Shape};
 use crate::reads::Class;
 use crate::resolve::Slot;
 use crate::scan::Shared;
@@ -98,9 +98,9 @@ enum Stage { Fresh, Loading(Vec<Offer>), Open }
 /// Evidence for some conditions. All of an offer is here before it is applied.
 struct Offer { kind: Kind, conditions: Vec<ConditionId>, sources: Vec<Source> }
 
-/// A zone table of a field, or an index, which has none.
+/// Zones or values of a field.
 #[derive(Clone)]
-struct Source { field: Option<FieldOrdinal>, slot: Arc<Slot> }
+struct Source { field: FieldOrdinal, slot: Arc<Slot> }
 
 /// Why the node is visited.
 pub struct Ask<'a> {
@@ -111,7 +111,20 @@ pub struct Ask<'a> {
     pub rows: u64,
     /// The first live task, which nothing hides a round trip for.
     pub head: bool,
-    pub column: bool,
+    /// The field that the node is a column of.
+    pub column: Option<FieldOrdinal>,
+    /// Whether a field is known to hold no null in the candidates below the node.
+    pub not_null: &'a dyn Fn(FieldOrdinal) -> bool,
+}
+
+impl Ask<'_> {
+    /// Where the node keeps a field. None if it is not there.
+    fn path<'a>(&self, field: &'a FieldOrdinal) -> Option<&'a FieldPath> {
+        match self.column {
+            None => Some(std::slice::from_ref(field)),
+            Some(column) => (column == *field).then_some(&[]),
+        }
+    }
 }
 
 /// What a visit found out.
@@ -173,17 +186,20 @@ impl Visit {
         let Some(row_bytes) = shared.ledger.bytes_per_row(shared.demanded.iter().map(|field| field.0)) else { return true };
         let served = || conditions.iter().filter(|id| source.informs(shared, **id));
         let keep: f64 = served().map(|id| 1.0 - shared.ledger.expected(*id, kind)).product();
-        let guarded: Vec<_> = served().flat_map(|id| shared.conditions.get(*id).fields()).filter_map(|field| self.leaf(*field, ask.row)).collect();
+        let mut guarded = vec![];
+        served().flat_map(|id| shared.conditions.get(*id).fields()).for_each(|field| { self.needs(*field, ask.row, &mut guarded); });
         let round_trip = if ask.head { shared.round_trip_bytes() } else { 0 };
         (1.0 - keep) * row_bytes * ask.rows as f64 > (source.slot.cell_bytes(&guarded) + round_trip) as f64
     }
 
-    /// The leaf that holds a root row, as far as the plan can tell without reading.
-    fn leaf(&self, field: FieldOrdinal, row: u64) -> Option<Leaf> {
+    /// What reading a root row of a field, or refining what holds it, may take, as far as the plan can
+    /// tell without reading.
+    fn needs(&self, field: FieldOrdinal, row: u64, needs: &mut Vec<Need>) -> Option<()> {
         let (mut plan, mut row) = (Arc::clone(&self.plan), row.checked_sub(self.base)?);
         loop {
+            needs.extend(plan.refine.as_ref().map(|cell| Need::Value(cell.erase())));
             let child = match plan.shape.as_ref()? {
-                Shape::Leaf(leaf) => return Some(leaf.clone()),
+                Shape::Leaf(leaf) => { needs.extend(leaf.inputs.iter().chain(&leaf.likely).cloned()); return None }
                 Shape::Struct { fields } => fields.get(field.0).ok()?,
                 Shape::Concat { .. } => { let (child, start) = plan.child(row).ok()?; row -= start; child }
             };
@@ -191,29 +207,46 @@ impl Visit {
         }
     }
 
+    /// The one place where a proof about rows of the node becomes knowledge about root rows.
+    fn found(&self, condition: ConditionId, proof: &Proof, kind: Kind, shared: &Shared, ask: &Ask, seen: &mut Seen) -> VortexResult<()> {
+        let root = |set: &RowSet| root_rows(set, self.base, &self.rows());
+        let excluded = root(&proof.proven_false)?;
+        // A dynamic condition may tighten again.
+        let proven = if shared.conditions.get(condition).is_dynamic() { RowSet::default() } else { root(&proof.proven_true)? };
+        shared.ledger.consulted(condition, kind, ask.rows, excluded.len(), proven.len());
+        if !excluded.is_empty() || !proven.is_empty() {
+            seen.findings.push(Finding { rows: self.rows(), excluded, proven: Some((Fact::Holds(condition), proven)) });
+        }
+        Ok(())
+    }
+
     fn apply(&self, offer: &Offer, shared: &Shared, ask: &Ask, seen: &mut Seen, ctx: &mut ExecutionCtx) -> VortexResult<()> {
-        let mut found = |condition: ConditionId, proof: &Proof| -> VortexResult<()> {
-            let root = |set: &RowSet| root_rows(set, self.base, &self.rows());
-            let excluded = root(&proof.proven_false)?;
-            // A dynamic condition may tighten again.
-            let proven = if shared.conditions.get(condition).is_dynamic() { RowSet::default() } else { root(&proof.proven_true)? };
-            shared.ledger.consulted(condition, offer.kind, ask.rows, excluded.len(), proven.len());
-            if !excluded.is_empty() || !proven.is_empty() {
-                seen.findings.push(Finding { rows: self.rows(), excluded, proven: Some((condition, proven)) });
+        // Evidence is optional, so what failed to load decides nothing.
+        if offer.kind == Kind::Values {
+            let Source { field, slot } = &offer.sources[0];
+            let Ok(values) = slot.typed::<ArrayRef>() else { return Ok(()) };
+            // It costs as much as filtering the rows.
+            if values.len() as u64 > ask.rows {
+                return Ok(());
             }
-            Ok(())
-        };
-        if offer.kind == Kind::Index {
-            // Evidence is optional, so one that failed to load decides nothing.
-            if let Ok(proof) = offer.sources[0].slot.typed::<Proof>() {
-                found(offer.conditions[0], &proof)?;
+            let not_null = (ask.not_null)(*field) || seen.findings.iter().any(|finding| {
+                matches!(&finding.proven, Some((fact, rows)) if *fact == Fact::NotNull(*field) && rows.len() == self.plan.rows)
+            });
+            for &id in &offer.conditions {
+                let proof = shared.conditions.get(id).prove_values(&values, not_null, self.plan.rows, ctx)?;
+                self.found(id, &proof, offer.kind, shared, ask, seen)?;
             }
             return Ok(());
         }
-        let tables: Vec<_> = offer.sources.iter().filter_map(|source| Some((source.field?, source.slot.typed::<ZoneTable>().ok()?))).collect();
+        let tables: Vec<_> = offer.sources.iter().filter_map(|source| Some((source.field, source.slot.typed::<ZoneTable>().ok()?))).collect();
         let bound: Vec<_> = tables.iter().map(|(field, table)| (*field, &**table)).collect();
         for &id in &offer.conditions {
-            found(id, &shared.conditions.get(id).prove(&bound, ctx)?)?;
+            let condition = shared.conditions.get(id);
+            self.found(id, &condition.prove(&bound, ctx)?, offer.kind, shared, ask, seen)?;
+            if let Some(field) = condition.minds_nulls_of() && let Some((_, table)) = tables.iter().find(|(other, _)| *other == field) {
+                let rows = root_rows(&table.without_nulls(), self.base, &self.rows())?;
+                seen.findings.push(Finding { rows: self.rows(), excluded: RowSet::default(), proven: Some((Fact::NotNull(field), rows)) });
+            }
         }
         let conditions: Vec<_> = ask.conditions.iter().copied().filter(|id| {
             let condition = shared.conditions.get(*id);
@@ -228,7 +261,7 @@ impl Visit {
 
 impl Source {
     fn informs(&self, shared: &Shared, id: ConditionId) -> bool {
-        self.field.is_none_or(|field| shared.conditions.get(id).fields().contains(&field))
+        shared.conditions.get(id).fields().contains(&self.field)
     }
 }
 
@@ -236,51 +269,78 @@ fn offers(evidence: &Evidence, shared: &Shared, ask: &Ask) -> Vec<Offer> {
     let source = |field, cell: Arc<dyn AnyCell>| Source { field, slot: shared.reads.cell(cell) };
     match evidence {
         Evidence::Zones(table) => {
-            let kind = if ask.column { Kind::ColumnZones } else { Kind::TreeZones };
+            let kind = if ask.column.is_some() { Kind::ColumnZones } else { Kind::TreeZones };
             // Conditions share tables, so one condition that wants a table serves the others.
             let conditions: Vec<_> = ask.conditions.iter().copied().filter(|id| shared.ledger.consult(shared.conditions.get(*id), kind)).collect();
             let mut fields: SmallVec<[_; 4]> = conditions.iter().flat_map(|id| shared.conditions.get(*id).fields()).copied().collect();
             fields.sort_unstable();
             fields.dedup();
-            let sources = fields.into_iter().filter_map(|field| Some(source(Some(field), table(field)?.erase()))).collect();
+            let sources = fields.into_iter().filter_map(|field| Some(source(field, table(ask.path(&field)?)?.erase()))).collect();
             vec![Offer { kind, conditions, sources }]
         }
-        Evidence::Index(index) => ask.conditions.iter().filter_map(|&id| {
-            let condition = shared.conditions.get(id);
-            let cell = shared.ledger.consult(condition, Kind::Index).then(|| index.probe(condition))??;
-            Some(Offer { kind: Kind::Index, conditions: vec![id], sources: vec![source(None, cell.erase())] })
-        }).collect(),
+        Evidence::Values(values) => {
+            let mut offers: Vec<Offer> = vec![];
+            for &id in ask.conditions {
+                let condition = shared.conditions.get(id);
+                let Some(field) = condition.decided_by() else { continue };
+                let Some(path) = ask.path(&field) else { continue };
+                if !shared.ledger.consult(condition, Kind::Values) {
+                    continue;
+                }
+                match offers.iter_mut().find(|offer| offer.sources[0].field == field) {
+                    Some(offer) => offer.conditions.push(id),
+                    None => offers.extend(values(path).map(|cell| {
+                        Offer { kind: Kind::Values, conditions: vec![id], sources: vec![source(field, cell.erase())] }
+                    })),
+                }
+            }
+            offers
+        }
     }
 }
 
 impl Slot {
-    /// Bytes still to be read for a cell, as far as its declared inputs tell, beyond what the leaves
-    /// need anyway.
-    fn cell_bytes(&self, leaves: &[Leaf]) -> usize {
+    /// Bytes still to be read for a cell, as far as its declared inputs tell, beyond `others`.
+    fn cell_bytes(&self, others: &[Need]) -> usize {
         match &self.source {
-            crate::resolve::Source::Cell(cell) if !self.is_done() => cell_bytes(&**cell, leaves),
+            crate::resolve::Source::Cell(cell) if !self.is_done() => cell_bytes(&**cell, others),
             _ => 0,
         }
+    }
+
+    /// Bytes to read for the values that a leaf takes, beyond the cells in `counted`. They are work
+    /// like its own bytes, though its weight leaves them out because leaves share them.
+    pub fn value_bytes(&self, counted: &mut Vec<usize>) -> usize {
+        let crate::resolve::Source::Leaf(leaf) = &self.source else { return 0 };
+        leaf.inputs.iter().filter_map(|need| {
+            let Need::Value(cell) = need else { return None };
+            let new = !counted.contains(&cell.id());
+            new.then(|| { counted.push(cell.id()); cell_bytes(&**cell, &[]) })
+        }).sum()
     }
 }
 
 impl Need {
-    /// Bytes still to be read, as far as the declared inputs of cells tell, beyond what the leaves need
-    /// anyway.
-    pub fn bytes(&self, leaves: &[Leaf]) -> usize {
-        let is_same = |other: &Need| match (self, other) {
-            (Need::Bytes(a), Need::Bytes(b)) => a == b,
-            (Need::Value(a), Need::Value(b)) => a.id() == b.id(),
-            _ => false,
-        };
+    /// Bytes still to be read, as far as the declared inputs of cells tell, beyond `others`.
+    pub fn bytes(&self, others: &[Need]) -> usize {
         match self {
-            _ if leaves.iter().flat_map(|leaf| &leaf.inputs).any(is_same) => 0,
+            _ if self.is_among(others) => 0,
             Need::Bytes(span) => span.len as usize,
-            Need::Value(cell) => cell_bytes(&**cell, leaves),
+            Need::Value(cell) => cell_bytes(&**cell, others),
         }
+    }
+
+    /// Directly or through a cell.
+    fn is_among(&self, others: &[Need]) -> bool {
+        others.iter().any(|other| match (self, other) {
+            (Need::Bytes(a), Need::Bytes(b)) => a == b,
+            (Need::Value(a), Need::Value(b)) if a.id() == b.id() => true,
+            (_, Need::Value(cell)) => self.is_among(cell.inputs()) || self.is_among(cell.likely()),
+            _ => false,
+        })
     }
 }
 
-pub fn cell_bytes(cell: &dyn AnyCell, leaves: &[Leaf]) -> usize {
-    if cell.resident().is_some() { 0 } else { cell.inputs().iter().map(|need| need.bytes(leaves)).sum() }
+pub fn cell_bytes(cell: &dyn AnyCell, others: &[Need]) -> usize {
+    if cell.resident().is_some() { 0 } else { cell.inputs().iter().map(|need| need.bytes(others)).sum() }
 }

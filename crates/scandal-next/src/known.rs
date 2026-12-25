@@ -3,17 +3,22 @@
 use std::ops::Range;
 
 use scandal::kernel::RowSet;
+use scandal::plan::FieldOrdinal;
 use smallvec::SmallVec;
 use vortex_error::VortexResult;
 
 use crate::condition::ConditionId;
 
+/// What may be known of rows besides that some are ruled out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Fact { Holds(ConditionId), NotNull(FieldOrdinal) }
+
 #[derive(Clone, Default)]
 pub struct Known {
     /// Only shrinks.
     pub candidates: RowSet,
-    /// Rows where a condition is known true. Only grows.
-    proven: SmallVec<[(ConditionId, RowSet); 2]>,
+    /// Rows where a fact is known. Only grows.
+    proven: SmallVec<[(Fact, RowSet); 2]>,
 }
 
 /// What one source decided about the rows of a node, in root rows.
@@ -22,7 +27,7 @@ pub struct Finding {
     pub rows: Range<u64>,
     /// Not candidates any more.
     pub excluded: RowSet,
-    pub proven: Option<(ConditionId, RowSet)>,
+    pub proven: Option<(Fact, RowSet)>,
 }
 
 /// The part within `span` of rows counted from `base`, as root rows. Everything a node says about its
@@ -41,14 +46,14 @@ impl Known {
         let rows = RowSet::from_range(rows);
         Self {
             candidates: self.candidates.intersect(&rows),
-            proven: self.proven.iter().map(|(id, set)| (*id, set.intersect(&rows))).filter(|(_, set)| !set.is_empty()).collect(),
+            proven: self.proven.iter().map(|(fact, set)| (*fact, set.intersect(&rows))).filter(|(_, set)| !set.is_empty()).collect(),
         }
     }
 
     pub fn apply(&mut self, finding: &Finding) {
         self.exclude(&finding.excluded);
-        if let Some((id, rows)) = &finding.proven {
-            self.prove(*id, rows);
+        if let Some((fact, rows)) = &finding.proven {
+            self.prove(*fact, rows);
         }
     }
 
@@ -70,19 +75,22 @@ impl Known {
         }
     }
 
-    fn prove(&mut self, id: ConditionId, rows: &RowSet) {
+    fn prove(&mut self, fact: Fact, rows: &RowSet) {
         if rows.is_empty() {
             return;
         }
-        match self.proven.iter_mut().find(|(other, _)| *other == id) {
+        match self.proven.iter_mut().find(|(other, _)| *other == fact) {
             Some((_, set)) => *set = set.union(rows),
-            None => self.proven.push((id, rows.clone())),
+            None => self.proven.push((fact, rows.clone())),
         }
     }
 
     /// Candidates for which the condition is still open.
-    pub fn open(&self, id: ConditionId) -> RowSet {
-        match self.proven.iter().find(|(other, _)| *other == id) {
+    pub fn open(&self, id: ConditionId) -> RowSet { self.lacking(Fact::Holds(id)) }
+
+    /// Candidates for which the fact is not known.
+    pub fn lacking(&self, fact: Fact) -> RowSet {
+        match self.proven.iter().find(|(other, _)| *other == fact) {
             Some((_, set)) => self.candidates.difference(set),
             None => self.candidates.clone(),
         }
@@ -90,8 +98,8 @@ impl Known {
 
     fn extend(&mut self, other: &Self) {
         self.candidates = self.candidates.union(&other.candidates);
-        for (id, rows) in &other.proven {
-            self.prove(*id, rows);
+        for (fact, rows) in &other.proven {
+            self.prove(*fact, rows);
         }
     }
 }

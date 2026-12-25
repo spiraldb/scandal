@@ -57,6 +57,8 @@ fn build(seed: u64, shape: Shape, mut cell: impl FnMut(&mut Rng, usize, usize) -
         columns: shape.pads.map(|pad| ColumnOptions {
             paging: Paging::Pages,
             dict: Dict::None,
+            values: Offered::Nowhere,
+            superset: false,
             page_rows: shape.page_rows,
             even: true,
             group_zones: Place::Resident,

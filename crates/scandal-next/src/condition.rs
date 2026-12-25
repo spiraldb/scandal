@@ -18,7 +18,7 @@ use smallvec::SmallVec;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::{BoolArray, PrimitiveArray};
+use vortex_array::arrays::{BoolArray, ConstantArray, PrimitiveArray, StructArray};
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, Field, FieldMask};
@@ -62,7 +62,7 @@ struct Proofs {
 }
 
 /// Rows not in either set are undecided.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Proof {
     pub proven_false: RowSet,
     /// Of a dynamic condition, only until it tightens.
@@ -224,6 +224,45 @@ impl Condition {
         proof.proven_false = run(&proofs.falsify)?;
         proof.proven_true = run(&proofs.satisfy)?;
         Ok(proof)
+    }
+
+    /// The field whose value alone decides this condition. None if it reads others or may fail on some
+    /// value, since a set of values may hold some that occur in no row.
+    pub fn decided_by(&self) -> Option<FieldOrdinal> {
+        match self.fields[..] {
+            [field] if !self.fallible => Some(field),
+            _ => None,
+        }
+    }
+
+    /// The field that decides this condition, if [`Self::prove_values`] can use that it has no nulls.
+    pub(crate) fn minds_nulls_of(&self) -> Option<FieldOrdinal> {
+        let field = self.decided_by().filter(|_| !self.is_dynamic() && !self.root_dtype.is_nullable())?;
+        self.root_dtype.as_struct_fields().field_by_index(field.0)?.is_nullable().then_some(field)
+    }
+
+    /// Decides `rows` rows as a whole from a set that holds every value of [`Self::decided_by`] in them,
+    /// apart from null. The set may hold more. `not_null` tells that the field itself has no null there,
+    /// whatever its type says.
+    pub fn prove_values(&self, values: &ArrayRef, not_null: bool, rows: u64, ctx: &mut ExecutionCtx) -> VortexResult<Proof> {
+        let Some(field) = self.decided_by() else { return Ok(Proof::default()) };
+        let schema = self.root_dtype.as_struct_fields();
+        let dtype = schema.field_by_index(field.0).ok_or_else(|| vortex_err!("no field {}", field.0))?;
+        vortex_ensure!(dtype.eq_ignore_nullability(values.dtype()), "values of {} for a field of {dtype}", values.dtype());
+        let mut passing = |values: ArrayRef| -> VortexResult<(bool, bool)> {
+            let input = StructArray::from_fields(&[(schema.names()[field.0].as_ref(), values)])?.into_array();
+            let mask = self.filter(&input, ctx)?;
+            Ok((mask.true_count() == 0, mask.true_count() == mask.len()))
+        };
+        let (mut none, mut all) = passing(values.clone())?;
+        // Where a struct is null so are its fields, and their statistics do not say so.
+        let nullable = self.root_dtype.is_nullable() || dtype.is_nullable() && !not_null;
+        if nullable && (none || all) {
+            let null = passing(ConstantArray::new(Scalar::null(dtype.as_nullable()), 1).into_array())?;
+            (none, all) = (none && null.0, all && null.1);
+        }
+        let rows = |proven: bool| if proven { RowSet::from_range(0..rows) } else { RowSet::default() };
+        Ok(Proof { proven_false: rows(none), proven_true: rows(all && !none) })
     }
 
     /// Exact evaluation, with null counted as not true. `rows` is a struct array holding at least
@@ -443,6 +482,12 @@ impl ZoneTable {
         &self.row_ends
     }
 
+    /// Rows of zones that are known to hold no null.
+    pub(crate) fn without_nulls(&self) -> RowSet {
+        let Some(counts) = &self.null_count else { return RowSet::default() };
+        self.rows(&Mask::from_iter(counts.iter().map(|count| *count == Some(0))))
+    }
+
     fn rows(&self, zones: &Mask) -> RowSet {
         let start = |zone: usize| zone.checked_sub(1).map_or(0, |prev| self.row_ends[prev]);
         match zones.slices() {
@@ -526,7 +571,7 @@ mod tests {
     use std::cmp::Ordering;
     use std::sync::atomic::{AtomicI32, Ordering as Atomic};
 
-    use vortex_array::arrays::{StructArray, VarBinViewArray};
+    use vortex_array::arrays::VarBinViewArray;
     use vortex_array::dtype::{FieldNames, Nullability, PType, StructFields};
     use vortex_array::scalar_fn::builtin::operators::FloatOrder;
     use vortex_array::validity::Validity;
@@ -956,6 +1001,51 @@ mod tests {
         let proof =
             condition.prove(&[(FieldOrdinal(0), &a), (FieldOrdinal(1), &moved)], &mut ctx)?;
         assert!(proof.proven_true.is_empty() && proof.proven_false.is_empty());
+        Ok(())
+    }
+
+    /// Every rule about sets of values, one case each. The oracle checks that they are sound.
+    #[test]
+    fn values_decide_only_what_holds_for_all_rows() -> VortexResult<()> {
+        let session = scandal::session::new_scan_session();
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let op = |op, value: i32| compare_with_mode(op, CompareMode::TOTAL_ORDER, col("a"), lit(value));
+        let ratio = binary(NumericOperator::Div, lit(12_i32), col("a"));
+        let (no, yes, open) = ((true, false), (false, true), (false, false));
+        let nullable_root = root_dtype(Nullability::Nullable);
+        let cases = [
+            // An entry that passes may occur, whether it does or not.
+            (op(CompareOperator::Eq, 3), vec![1, 2], false, no),
+            (op(CompareOperator::Eq, 3), vec![1, 3], false, open),
+            // Null does not pass, so all rows do only if there is none.
+            (op(CompareOperator::Gt, 0), vec![1, 3], false, open),
+            (op(CompareOperator::Gt, 0), vec![1, 3], true, yes),
+            // Null passes, so no row does only if there is none.
+            (is_null(col("a")), vec![1, 3], false, open),
+            (is_null(col("a")), vec![1, 3], true, no),
+            (is_null(col("a")), vec![], false, yes),
+            (or(is_null(col("a")), op(CompareOperator::Gt, 0)), vec![1, 3], false, yes),
+            // It would fail on an entry that a guard keeps out.
+            (compare_with_mode(CompareOperator::Gt, CompareMode::TOTAL_ORDER, ratio, lit(2)), vec![0], true, open),
+            (compare_with_mode(CompareOperator::Lt, CompareMode::TOTAL_ORDER, col("a"), col("b")), vec![0], true, open),
+        ];
+        for (expr, values, not_null, want) in cases {
+            for (dtype, not_null) in [(root_dtype(Nullability::NonNullable), not_null), (nullable_root.clone(), false)] {
+                let filter = expr.bind(&dtype)?;
+                let conditions = Conditions::compile(&dtype, Some(&filter), &session)?;
+                let values = PrimitiveArray::from_option_iter(values.iter().copied().map(Some)).into_array();
+                let prove = |not_null, ctx: &mut _| conditions.get(ConditionId(0)).prove_values(&values, not_null, 10, ctx);
+                let proof = prove(not_null, &mut ctx)?;
+                let got = (proof.proven_false.len() == 10, proof.proven_true.len() == 10);
+                if !dtype.is_nullable() {
+                    assert_eq!(got, want, "{expr}");
+                } else {
+                    // Statistics of the field do not speak for rows whose struct is null.
+                    let claimed = prove(true, &mut ctx)?;
+                    assert_eq!((claimed.proven_false, claimed.proven_true), (proof.proven_false, proof.proven_true), "{expr}");
+                }
+            }
+        }
         Ok(())
     }
 

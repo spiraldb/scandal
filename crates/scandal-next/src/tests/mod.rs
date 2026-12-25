@@ -74,25 +74,21 @@ fn plain() -> Arc<dyn Codec> { Arc::new(Plain::default()) }
 
 fn span(field: usize, start: u64, rows: u64) -> Span { Span { object: field as u32, offset: start * 8, len: (rows * 8) as u32 } }
 
-fn node(rows: u64, dtype: DType, shape: Option<Shape>) -> Plan {
-    Plan { rows, dtype, shape, evidence: vec![], refine: None, deletes: None }
-}
-
 fn leaf(codec: &Arc<dyn Codec>, field: usize, start: u64, rows: u64) -> Plan {
-    let shape = Leaf { part: 0, inputs: smallvec![Need::Bytes(span(field, start, rows))], likely: smallvec![], codec: Arc::clone(codec) };
-    node(rows, int(), Some(Shape::Leaf(shape)))
+    let leaf = Leaf { part: 0, inputs: smallvec![Need::Bytes(span(field, start, rows))], likely: smallvec![], codec: Arc::clone(codec) };
+    Plan::leaf(rows, int(), leaf)
 }
 
 fn structure(fields: Vec<Plan>) -> Plan {
     let (rows, dtype) = (fields[0].rows, root(fields.len()));
-    node(rows, dtype, Some(Shape::Struct { fields: Children::resident(fields.into_iter().map(Arc::new).collect()) }))
+    Plan::structure(rows, dtype, Children::resident(fields.into_iter().map(Arc::new).collect()))
 }
 
 fn concat(plans: Vec<Plan>) -> Plan {
     let mut end = 0;
     let row_ends: Vec<u64> = plans.iter().map(|plan| { end += plan.rows; end }).collect();
     let dtype = plans[0].dtype.clone();
-    node(end, dtype, Some(Shape::Concat { row_ends: row_ends.into(), children: Children::resident(plans.into_iter().map(Arc::new).collect()) }))
+    Plan::concat(dtype, row_ends.into(), Children::resident(plans.into_iter().map(Arc::new).collect()))
 }
 
 fn zones(field: usize, start: u64, rows: u64, page: u64) -> ZoneTable {
@@ -110,8 +106,15 @@ fn zone(min: i64, max: i64) -> Zone {
     Zone { min: Some(min.into()), max: Some(max.into()), null_count: Some(0), max_exact: true, ..Default::default() }
 }
 
+/// Of a struct, by field.
 fn evidence(tables: Vec<(usize, Cell<ZoneTable>)>) -> Vec<Evidence> {
-    vec![Evidence::Zones(Arc::new(move |field| tables.iter().find(|(other, _)| *other == field.0).map(|(_, table)| table.clone())))]
+    let find = move |field: FieldOrdinal| tables.iter().find(|(other, _)| *other == field.0).map(|(_, table)| table.clone());
+    vec![Evidence::Zones(Arc::new(move |path| if let [field] = path { find(*field) } else { None }))]
+}
+
+/// Of a column.
+fn own(table: Cell<ZoneTable>) -> Vec<Evidence> {
+    vec![Evidence::Zones(Arc::new(move |path| path.is_empty().then(|| table.clone())))]
 }
 
 /// Pages that end at `first` and then every `page` rows.
@@ -122,13 +125,13 @@ fn staggered(codec: &Arc<dyn Codec>, field: usize, start: u64, rows: u64, first:
         let from = if i == 0 { 0 } else { cuts[i - 1] };
         Ok(Arc::new(leaf(&codec, field, start + from, cuts[i] - from)))
     });
-    node(rows, int(), Some(Shape::Concat { row_ends: ends, children }))
+    Plan::concat(int(), ends, children)
 }
 
 fn pages(codec: &Arc<dyn Codec>, field: usize, start: u64, rows: u64, page: u64, zoned: bool) -> Plan {
     let mut plan = staggered(codec, field, start, rows, page, page);
     if zoned {
-        plan.evidence = evidence(vec![(field, Cell::ready(zones(field, start, rows, page)))]);
+        plan.evidence = own(Cell::ready(zones(field, start, rows, page)));
     }
     plan
 }
@@ -265,14 +268,14 @@ fn refines_unopened_files_and_coarse_leaves() {
                 let mut chunk = leaf(&codec, field, start, 1000);
                 let index = Span { object: METADATA + 1, offset: start * 8 + field as u64 * 100, len: 8 };
                 let table = Cell::new(vec![Need::Bytes(index)], move |_| Ok(Step::Ready(zones(field, start, 1000, 50), 8)));
-                chunk.evidence = evidence(vec![(field, table)]);
+                chunk.evidence = own(table);
                 let codec = Arc::clone(&codec);
                 chunk.refine = Some(Cell::new(vec![Need::Bytes(index)], move |_| Ok(Step::Ready(Arc::new(pages(&codec, field, start, 1000, 50, false)), 8))));
                 Arc::new(chunk)
             }).collect();
-            Ok(Step::Ready(Arc::new(node(1000, root(3), Some(Shape::Struct { fields: Children::resident(fields) }))), 4))
+            Ok(Step::Ready(Arc::new(Plan::structure(1000, root(3), Children::resident(fields))), 4))
         });
-        Plan { refine: Some(refine), ..node(1000, root(3), None) }
+        Plan::unopened(1000, root(3), refine)
     };
     let filter = and(gte(col("a"), 1200), lt(col("a"), 1260));
     let plan = concat((0..4).map(|i| file(i * 1000)).collect());
@@ -346,8 +349,8 @@ fn a_million_children_cost_what_is_visited() {
         count.fetch_add(1, Relaxed);
         Ok(Arc::new(flat(i as u64 * 10, 10, [10; 3], false)))
     });
-    let mut plan = node(10_000_000, root(3), Some(Shape::Concat { row_ends: (1..=1_000_000).map(|i| i * 10).collect(), children }));
     let ends: Arc<[u64]> = (1..=1_000_000).map(|i| i * 10).collect();
+    let mut plan = Plan::concat(root(3), Arc::clone(&ends), children);
     let columns = crate::condition::ZoneColumns {
         min: Some(PrimitiveArray::from_iter((0..1_000_000_i64).map(|i| i * 10)).into_array()),
         max: Some(PrimitiveArray::from_iter((0..1_000_000_i64).map(|i| i * 10 + 9)).into_array()),

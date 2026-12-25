@@ -37,7 +37,7 @@ fn groups_under_one_table_cost_the_same_each() {
         let stats: Vec<_> = (0..n).map(|i| if i % 2 == 0 { zone(5, 5) } else { zone(-5, -5) }).collect();
         let table = ZoneTable::from_zones(int(), Arc::clone(&ends), &stats, &mut ExecutionCtx::new(session())).unwrap();
         let children = Children::new(move |i| Ok(Arc::new(structure(vec![leaf(&codec, 0, i as u64 * 10, 10)]))));
-        let mut plan = node(n * 10, root(1), Some(Shape::Concat { row_ends: ends, children }));
+        let mut plan = Plan::concat(root(1), ends, children);
         plan.evidence = evidence(vec![(0, Cell::ready(table))]);
         assert_eq!(count(&open(plan, Setup { filter: Some(gte(col("a"), 0)), projection: vec![], ..Default::default() })).0, n * 5);
     };
@@ -117,10 +117,44 @@ fn memory_limit_counts_shared_values() {
             Ok(Step::Ready(Dictionary(Arc::clone(&live)), weight))
         });
         let inputs = smallvec![Need::Bytes(span(0, g * 100, 100)), Need::Value(dictionary.erase())];
-        structure(vec![node(100, int(), Some(Shape::Leaf(Leaf { part: 0, inputs, likely: smallvec![], codec: Arc::clone(&codec) })))])
+        structure(vec![Plan::leaf(100, int(), Leaf { part: 0, inputs, likely: smallvec![], codec: Arc::clone(&codec) })])
     };
     let scan = open(concat((0..300).map(group).collect()), Setup { projection: vec![0], memory: 4 * weight, workers: 4, ..Default::default() });
     same(run(&scan), expect(300 * 100, &[0], |_| true));
     let peak = peak.load(SeqCst);
     assert!(peak <= 8, "{peak} dictionaries at once, and 4 fit: {:?}", scan.stats());
+}
+
+/// A leaf that takes most of its bytes as a value looks as large as one that reads them itself, so the
+/// scan reads as far ahead.
+#[test]
+fn values_that_leaves_take_count_as_their_bytes() {
+    let ahead = |as_value: bool| {
+        let codec = plain();
+        let group = |g: u64| {
+            let bytes = Need::Bytes(Span { object: METADATA, offset: g << 20, len: 1 << 20 });
+            let dictionary = || Need::Value(Cell::new(vec![bytes.clone()], |_| Ok(Step::Ready((), 1 << 20))).erase());
+            let inputs = smallvec![Need::Bytes(span(0, g * 100, 100)), if as_value { dictionary() } else { bytes.clone() }];
+            structure(vec![Plan::leaf(100, int(), Leaf { part: 0, inputs, likely: smallvec![], codec: Arc::clone(&codec) })])
+        };
+        let scan = open(concat((0..100).map(group).collect()), Setup { projection: vec![0], workers: 8, frozen: true, ..Default::default() });
+        let (mut most, mut rows, mut ctx) = (0, 0, ExecutionCtx::new(session()));
+        loop {
+            match scan.step(&mut ctx).unwrap() {
+                Progress::Batch(batch) => rows += batch.array.len(),
+                Progress::Done => break,
+                Progress::Continue => {}
+                Progress::Idle => {
+                    let reads = scan.take_reads(usize::MAX);
+                    most = most.max(reads.iter().map(|read| read.span.len as usize).sum());
+                    reads.into_iter().for_each(|read| scan.complete(read.id, Ok(answer(read))));
+                }
+            }
+        }
+        assert_eq!(rows, 100 * 100);
+        most
+    };
+    let (value, bytes) = (ahead(true), ahead(false));
+    assert!(bytes > 4 << 20, "{bytes} bytes ahead for 8 workers");
+    assert!(value * 10 >= bytes * 9, "{value} bytes ahead, and {bytes} if the leaves read them");
 }

@@ -45,8 +45,11 @@ impl Wave {
     pub fn push(&mut self, slots: Vec<Arc<Slot>>, urgency: Urgency, waiter: Option<&Arc<Waiter>>) {
         self.0.extend(slots.into_iter().map(|slot| (slot, urgency, waiter.cloned())));
     }
-    /// Bytes that are not here yet.
-    pub fn bytes(&self) -> usize { self.0.iter().filter(|(slot, ..)| !slot.is_done()).map(|(slot, ..)| slot.weight()).sum() }
+    /// Bytes that are not here yet, those of the values that leaves take included.
+    pub fn bytes(&self) -> usize {
+        let mut counted = vec![];
+        self.0.iter().filter(|(slot, ..)| !slot.is_done()).map(|(slot, ..)| slot.weight() + slot.value_bytes(&mut counted)).sum()
+    }
 }
 
 pub enum Drive { Ready, Wait(Arc<Waiter>) }

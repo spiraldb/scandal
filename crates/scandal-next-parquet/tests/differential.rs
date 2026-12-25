@@ -311,6 +311,7 @@ fn matches_parquet_rs() {
             selected += usize::from(want.len() > 0 && want.len() < rows);
             skipped += usize::from(stats.bytes_read == 0 && filter.is_some());
             refined += usize::from(stats.leaves_opened as usize > batch.num_columns() * groups);
+            assert_eq!(stats.bytes_overlapping, 0, "{context}");
             fallback += usize::from(label.contains("DELTA") || label.contains("STREAM_SPLIT"));
         }
     }

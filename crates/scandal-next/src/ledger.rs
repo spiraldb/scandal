@@ -8,7 +8,7 @@ use crate::condition::{Condition, ConditionId, Generation};
 use crate::policy::{FUTILE, MAX_SKIP, PRIOR_REJECTION};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Kind { TreeZones, ColumnZones, Index }
+pub enum Kind { TreeZones, ColumnZones, Values }
 
 #[derive(Default)]
 pub struct Ledger(Mutex<Inner>);
@@ -126,7 +126,7 @@ impl Ledger {
         let inner = self.0.lock();
         let (needed, batches) = inner.waited.get(conditions).copied().unwrap_or_default();
         let kept = |id: &ConditionId| {
-            let seen = [Kind::TreeZones, Kind::ColumnZones, Kind::Index].map(|kind| inner.evidence.get(&(*id, kind)));
+            let seen = [Kind::TreeZones, Kind::ColumnZones, Kind::Values].map(|kind| inner.evidence.get(&(*id, kind)));
             seen.into_iter().flatten().map(|e| 1.0 - e.excluded as f64 / e.tested.max(1) as f64).product::<f64>()
         };
         (needed + 0.5 * conditions.iter().map(kept).product::<f64>()) / (batches + 1.0)

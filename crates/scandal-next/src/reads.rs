@@ -232,8 +232,12 @@ impl Reads {
         let mut out = vec![];
         while out.len() < max && !inner.closed && let Some(&(_, seed)) = inner.queue.first() {
             let (span, members) = inner.group(seed);
+            let mut covered = 0;
             for id in &members {
                 let entry = inner.entries.get_mut(id).unwrap();
+                let end = entry.span.offset + u64::from(entry.span.len);
+                inner.stats.bytes_overlapping += end.min(covered).saturating_sub(entry.span.offset);
+                covered = covered.max(end);
                 entry.bytes = Bytes::Flying;
                 inner.queue.remove(&(entry.urgency, *id));
                 inner.places.remove(&(entry.span.object, entry.span.offset, *id));

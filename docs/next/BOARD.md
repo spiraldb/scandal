@@ -425,3 +425,123 @@ Small regions on many threads cost about 15% more. At one thread it is about 3%,
 #### Not run
 
 `perf`, cold cache, object storage, ordered output or limits on real files, Loom. The bytes and reads are from one run; lookahead follows the clock, so reads vary by a few.
+
+### T9
+
+T8 decisions 4 and 5 and the addressing part of 6 are in. Rows are equal on 21 of 21 cases. No dictionary is read twice any more. Excess other than bridged gaps is left on 4 cases, and none of it is a dictionary. `one` got slower, for a reason that was not found.
+
+#### What changed
+
+- **Bytes stated once.** The whole-chunk leaf takes `[Bytes(first data page .. end), Value(dictionary)]`. Evidence that a leaf or its `refine` also needs, directly or through a cell, is charged its round trip only.
+- **`Evidence::Values`.** `Condition::prove_values` holds the null, fallibility, dynamic and nullable-ancestor rules. `Evidence::Index`, its trait and `membership.rs` are gone, and `Proof` has left the format API.
+- **Null counts from above.** A zone table that counts no nulls now lets a dictionary below it prove a condition true (`Fact::NotNull`).
+- **Addressing.** Evidence takes a `FieldPath`. Plans are built with constructors, and `Plan` and `Evidence` are `#[non_exhaustive]`.
+
+**In files T10 owns:**
+
+- `reads.rs`, `take()`: four lines that count `bytes_overlapping`.
+- `resolve.rs`, `Wave::bytes`: adds the unread bytes of the values that leaves take, each cell once.
+
+#### Where the spec was incomplete
+
+- **Leaf size.** Decision 4 takes the dictionary out of the leaf's weight, but the scan also used that weight to decide how far to read ahead. A URL dictionary then filled the whole target, and the groups ran one after another: at 8 workers hits_like went from 26 to 77 ms and hits_phrase.p from 39 to 71. Reads, bytes and instructions showed nothing. Leaves now count the values they take when compared with a goal (`Slot::value_bytes`, `LeafRef.input_bytes`). `values_that_leaves_take_count_as_their_bytes` fails without that. The T10 rewrite must keep it.
+- **`bytes_overlapping` proves little.** It is 0 in all 21 cases, the oracle and the differential test. But it only compares needs queued for the same read. The case it was meant for, a dictionary that has arrived before its chunk is registered, never shows. That was checked by comparing traces with the old engine.
+
+#### Deviations
+
+- The same dictionary is offered on the row group only, no longer on the refined pages too. So a file whose footer does not locate the dictionary has no `Values`.
+- Dynamic conditions are not evaluated against `Values` again when they tighten. Zones are.
+- `Plan::unopened` takes exact row counts until decision 7.
+- `Inner.spans` stays, because it is in `reads.rs`.
+
+#### Correctness
+
+| Check | Result |
+|---|---|
+| Unit tests, release | 35 pass, `a_chunk_that_describes_itself` fails as expected |
+| Oracle, simulator, 20,000 cases from seed 9,000,000 | pass |
+| Oracle, real threads, 20,000 cases from seed 9,100,000 | pass |
+| Parquet differential, 4,000 files | pass; 6,048 selective queries, 433 refined to pages |
+| 21 cases against the old engine and parquet-rs, 1 and 8 workers | equal |
+
+Wrong rules put in on purpose, and the oracle cases that fail (seeds from 7,000,000):
+
+| Wrong rule | Failing cases |
+|---|---|
+| Nulls ignored | 682 of 20,000 |
+| Missing null count taken as zero | 7 of 4,000 |
+| Fallible conditions evaluated on values | 207 of 4,000 |
+| True if any entry passes | 736 of 4,000 |
+| False if any entry fails | 927 of 4,000 |
+| True kept for dynamic conditions | 31 of 4,000 |
+| Nullable root ignored | 0 of 20,000 |
+
+The toy format has no nullable root, so the oracle cannot see the last one. The unit test `values_decide_only_what_holds_for_all_rows` does.
+
+#### 21 cases
+
+Order: old engine / ccd34af6 / now. Bytes and gap are for one worker and one run. Milliseconds are medians of 12 with glibc trimming off, then by default (D13). The machine was shared, so differences below about 10% mean little.
+
+| Case | Reads | Excess before / after | Gap | Other | Instructions, M | ms, 1 worker | ms, 8 workers | default, 1 | default, 8 |
+|---|---|---|---|---|---|---|---|---|---|
+| one | 148 / 100 / 108 | +5,461 / +0 | 0 | +0 | 1013.4 / 909.8 / 915.9 | 143.4 / 134.1 / 150.5 | 25.0 / 25.0 / 25.5 | 146.1 / 133.8 / 172.4 | 25.6 / 23.4 / 34.0 |
+| q6 | 344 / 218 / 224 | +8,123 / +0 | 0 | +0 | 1122.6 / 1065.5 / 1052.8 | 174.0 / 171.1 / 179.3 | 31.0 / 30.5 / 30.8 | 177.9 / 171.4 / 207.4 | 33.0 / 28.5 / 38.8 |
+| q1 | 491 / 100 / 108 | +5,461 / +0 | 0 | +0 | 2085.7 / 1632.0 / 1612.2 | 283.6 / 310.6 / 327.9 | 47.3 / 51.7 / 52.6 | 471.5 / 463.3 / 445.2 | 80.2 / 81.3 / 71.7 |
+| li_full | 148 / 148 / 148 | +0 / +0 | 0 | +0 | 1177.1 / 1180.6 / 1184.0 | 161.1 / 179.3 / 210.5 | 27.7 / 31.2 / 32.0 | 165.8 / 291.3 / 285.8 | 32.9 / 49.0 / 47.4 |
+| li_point | 6 / 6 / 6 | +0 / +0 | 0 | +0 | 36.3 / 29.0 / 28.9 | 5.7 / 5.7 / 5.2 | 6.2 / 6.3 / 6.3 | 6.5 / 6.3 / 6.4 | 6.9 / 6.7 / 6.7 |
+| cb_range | 8 / 9 / 9 | +34,008 / +34,008 | 34,008 | +0 | 35.1 / 27.4 / 27.4 | 5.5 / 5.0 / 5.0 | 5.0 / 4.3 / 4.2 | 5.8 / 5.2 / 5.2 | 5.6 / 4.8 / 4.8 |
+| cb_user | 331 / 327 / 327 | +64,066 / +64,066 | 32,944 | +31,122 | 790.9 / 761.5 / 761.6 | 104.7 / 94.8 / 96.0 | 18.6 / 18.5 / 18.2 | 104.6 / 94.3 / 95.0 | 18.7 / 17.9 / 17.7 |
+| cb_like | 151 / 21 / 21 | -1,251,960 / -1,251,960 | 0 | -1,251,960 | 5041.3 / 5151.3 / 5167.0 | 566.0 / 561.0 / 553.7 | 88.1 / 82.8 / 78.4 | 576.6 / 559.2 / 554.7 | 87.8 / 83.5 / 78.3 |
+| cb_full | 252 / 31 / 31 | -5,392 / -5,392 | 0 | -5,392 | 2763.1 / 2777.4 / 2777.7 | 292.1 / 287.6 / 287.9 | 44.9 / 42.1 / 42.2 | 297.0 / 287.1 / 289.3 | 48.7 / 45.1 / 43.9 |
+| hits_counter | 22 / 20 / 20 | +41,997 / +41,997 | 41,997 | +0 | 363.2 / 331.4 / 331.5 | 68.6 / 63.3 / 74.0 | 25.8 / 23.5 / 23.9 | 74.6 / 71.3 / 77.2 | 28.5 / 25.7 / 24.7 |
+| hits_counter.p | 96 / 57 / 50 | +342,256 / +343,744 | 343,744 | +0 | 702.3 / 663.6 / 663.6 | 100.5 / 110.1 / 105.1 | 21.2 / 25.5 / 28.9 | 102.0 / 111.1 / 110.4 | 22.9 / 26.2 / 25.6 |
+| hits_user | 6 / 6 / 6 | +0 / +0 | 0 | +0 | 30.3 / 23.4 / 23.4 | 5.5 / 4.8 / 4.7 | 4.5 / 4.3 / 4.2 | 5.9 / 5.1 / 5.1 | 4.5 / 4.5 / 4.3 |
+| hits_user.p | 24 / 24 / 24 | +0 / +0 | 0 | +0 | 33.6 / 26.0 / 25.2 | 8.4 / 9.9 / 8.5 | 4.8 / 5.5 / 4.0 | 8.6 / 10.2 / 9.2 | 5.4 / 5.4 / 4.3 |
+| hits_like | 18 / 17 / 17 | +14,466 / +14,466 | 14,466 | +0 | 440.9 / 422.2 / 426.2 | 88.6 / 85.7 / 91.9 | 22.5 / 25.5 / 27.9 | 89.9 / 85.2 / 90.8 | 24.6 / 26.0 / 26.2 |
+| hits_like.p | 196 / 78 / 71 | +345,543 / +130,140 | 83,661 | +46,479 | 3419.0 / 3426.2 / 3427.3 | 520.5 / 515.8 / 526.1 | 76.7 / 79.1 / 86.2 | 518.6 / 524.5 / 521.4 | 77.5 / 80.7 / 85.4 |
+| hits_phrase | 19 / 19 / 19 | +0 / +0 | 0 | +0 | 79.1 / 53.8 / 54.0 | 13.6 / 10.6 / 10.8 | 5.0 / 4.4 / 4.0 | 14.3 / 11.6 / 12.2 | 6.0 / 4.9 / 4.8 |
+| hits_phrase.p | 91 / 68 / 75 | +173,308 / +81,920 | 0 | +81,920 | 1087.9 / 1031.6 / 1039.5 | 158.8 / 146.9 / 155.6 | 30.9 / 34.7 / 38.2 | 160.0 / 152.2 / 157.9 | 30.4 / 38.4 / 43.3 |
+| hits_adv | 19 / 19 / 19 | +0 / +0 | 0 | +0 | 36.1 / 28.7 / 28.7 | 7.6 / 6.5 / 6.3 | 3.2 / 3.0 / 3.2 | 7.7 / 6.8 / 6.8 | 3.4 / 3.2 / 3.3 |
+| hits_adv.p | 164 / 78 / 75 | +382,172 / +390,608 | 287,704 | +102,904 | 108.3 / 66.7 / 67.1 | 19.8 / 15.5 / 16.1 | 5.3 / 6.0 / 6.4 | 20.3 / 15.9 / 16.3 | 6.5 / 6.6 / 6.7 |
+| hits_full | 37 / 36 / 36 | +32,165 / +32,165 | 32,165 | +0 | 395.5 / 385.7 / 390.9 | 72.0 / 80.0 / 89.4 | 24.2 / 24.8 / 22.1 | 75.5 / 80.0 / 89.5 | 25.2 / 25.0 / 25.6 |
+| hits_full.p | 295 / 104 / 102 | -21,789,867 / -21,789,867 | 0 | -21,789,867 | 2956.5 / 2947.9 / 2983.0 | 443.8 / 484.3 / 485.1 | 67.5 / 76.7 / 74.0 | 437.2 / 478.0 / 481.6 | 71.3 / 71.6 / 74.0 |
+
+**Excess that is not a gap:**
+
+- cb_user, 31,122: the four early speculative reads that T7 describes, unchanged.
+- hits_like.p 46,479, hits_phrase.p 81,920, hits_adv.p 102,904: pages of an output column in chunks that were read whole. Refining is weighed before the filter has run, so it appears to save nothing. T7 took all of this for dictionaries. It is stage 3 policy and was left alone.
+
+#### What got worse
+
+- **`one`.** 1 worker: 134 to 150 ms with trimming off, 134 to 172 by default. 8 workers: unchanged with trimming off, 23 to 34 by default. q6 shows the same by default (171 to 207, 29 to 39). It came with decision 4. Two explanations were tested and neither holds:
+  - Dictionaries kept in memory. With `Config.memory` at 8 MiB instead of 1 GiB, memory and page faults fall and the time does not.
+  - `PageBufferPool::take_best_fit` in `scandal-parquet` grows a recycled buffer with `reserve`, which copies its stale contents. It now does so 98 times on `one`, against 3, and explains most of the extra instructions on `one` and hits_full. Allocating afresh does not change the time.
+- **Peak memory.** Dictionaries are cells now and stay until the limit needs the room. Peak resident, 1 worker, 9 scans in one process, before / after in MB: one 33 / 120, q1 59 / 94, li_full 93 / 122, hits_full 54 / 90, hits_like 65 / 90, cb_full 36 / 49. A scan could let go of a dictionary once it has passed the last row that uses it.
+- **Instructions** rose by up to 1.4% (hits_full).
+- **8 workers, trimming off:** hits_counter.p +13%, hits_phrase.p +10%, hits_like +10%, hits_like.p +9%. All four were already slower than the old engine. This is close to the noise.
+- **1 worker, trimming off:** li_full +17% and +16% in two sessions and about equal in a third, hits_full +12%, 4% and -8%, hits_counter +17% in the one session it ran. Not explained.
+
+#### Pages per chunk, for decisions 2 and 3
+
+`inspect --pages FILE...` walks the page headers of every chunk.
+
+| File | Columns | Data pages per chunk: min / median / max | Rows per page: p10 / median / p90 | Offset index |
+|---|---|---|---|---|
+| hits_0 | 105 | 1 / 1 / 1 | 16,960 / 122,880 / 122,880 | no |
+| hits_1, 25, 50, 75, 99 | 105 | 1 / 1 / 1 | 16,196 / 122,880 / 122,880 | no |
+| clickbench_10m, 4 columns | 4 | 50 / 50 / 50 | 20,480 / 20,480 / 20,480 | yes |
+| clickbench_10m, SearchPhrase | 1 | 49 / 49 / 49 | 20,480 / 20,480 / 20,480 | yes |
+| lineitem, all but l_comment | 15 | 6 / 6 / 6 | 20,480 / 20,480 / 20,480 | yes |
+| lineitem, l_comment | 1 | 6 / 7 / 7 | 6,144 / 20,480 / 20,480 | yes |
+
+Every column of a hits file has the same numbers. The short pages are those of the last row group.
+
+**`Codec::split` would not matter for these files.** The files without an offset index have one page per chunk, so there is nothing to split. The files with many pages have an offset index, and `refine` already gives their pages. By the test in T8 it should wait. A file with many pages and no offset index would change that, and none of these is one. DuckDB overflow blocks are a separate reason and were not looked at.
+
+#### Net lines
+
+Core `src` +206, of which about 45 are a unit test in `condition.rs`. Parquet `src` -73. Tests +101. `examples/inspect.rs` +60. In all +294.
+
+#### Not run
+
+Lookahead study, resident scaling, debug-build tests, cold cache, object storage, Loom. Only 6 of the 100 hits files were walked. The old code was not run with `bytes_overlapping`.

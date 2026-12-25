@@ -13,7 +13,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 use crate::batch::Batch;
 use crate::condition::{Condition, ConditionId};
 use crate::evidence::{Ask, Deletes, Later, Seen, Visit, Wants, cell_bytes};
-use crate::known::{Ahead, Finding, Known, next_row};
+use crate::known::{Ahead, Fact, Finding, Known, next_row};
 use crate::ledger::Kind;
 use crate::plan::{Children, Plan, Shape};
 use crate::policy::{BATCH_BYTES, REGION_BATCHES, SPLIT_ROWS};
@@ -71,7 +71,7 @@ impl Explore {
             // The remainder comes here once for every child, so it must not look at all of its rows.
             let open = visit.is_open() || {
                 let conditions = shared.open_conditions(known);
-                let ask = Ask { conditions: &conditions, row, rows: known.candidates.len(), head, column: false };
+                let ask = Ask { conditions: &conditions, row, rows: known.candidates.len(), head, column: None, not_null: &|field| known.lacking(Fact::NotNull(field)).is_empty() };
                 visit.look(shared, &ask, &mut seen, ctx)?
             };
             if !seen.findings.is_empty() {
@@ -215,12 +215,19 @@ struct Column {
     path: Vec<(Visit, Option<Refine>)>,
     /// Leaves found and not yet wholly behind the last batch. They keep shared leaves alive.
     leaves: VecDeque<LeafRef>,
+    /// The cells that the last leaf to take new ones takes. Their bytes are part of its own.
+    counted: Vec<usize>,
 }
 
 enum Refine { Wanted(Arc<Slot>), Declined }
 
 #[derive(Clone)]
-pub struct LeafRef { pub rows: Range<u64>, pub input_bytes: usize, pub slot: Arc<Slot> }
+pub struct LeafRef {
+    pub rows: Range<u64>,
+    /// With the values it takes, unless an earlier leaf of the column counts them.
+    pub input_bytes: usize,
+    pub slot: Arc<Slot>,
+}
 
 /// Leaves of one column for one batch.
 pub struct ColumnLeaves { pub field: usize, pub leaves: Vec<LeafRef> }
@@ -255,7 +262,7 @@ impl Cursor {
         let columns = demanded.iter().map(|field| {
             let plan = fields.get(field.0)?;
             vortex_ensure!(plan.rows == span.end - span.start, "field {} has {} rows, not {}", field.0, plan.rows, span.end - span.start);
-            Ok(Column { field: field.0, path: vec![(Visit::new(plan, span.start), None)], leaves: VecDeque::new() })
+            Ok(Column { field: field.0, path: vec![(Visit::new(plan, span.start), None)], leaves: VecDeque::new(), counted: vec![] })
         });
         Ok(Self { columns: columns.collect::<VortexResult<_>>()?, conditions, ahead: Ahead::new(known.clone(), rows) })
     }
@@ -296,8 +303,7 @@ impl Cursor {
                     if column.leaves.back().is_some_and(|leaf| leaf.rows.end > row) {
                         continue;
                     }
-                    let ask = Ask { conditions: &self.conditions, row, rows: 0, head, column: true };
-                    match column.descend(row, &mut self.ahead, ask, decide, later, &mut wants, shared, ctx)? {
+                    match column.descend(row, &mut self.ahead, &self.conditions, head, decide, later, &mut wants, shared, ctx)? {
                         Descent::Found => {}
                         Descent::Undecided => undecided = true,
                         Descent::Blocked => blocked = true,
@@ -394,7 +400,7 @@ impl Cursor {
 }
 
 impl LeafRef {
-    fn new_bytes(&self) -> usize { if self.slot.is_reserved() { 0 } else { self.slot.weight() } }
+    fn new_bytes(&self) -> usize { if self.slot.is_reserved() { 0 } else { self.input_bytes } }
 }
 
 impl Column {
@@ -407,7 +413,8 @@ impl Column {
         &mut self,
         row: u64,
         ahead: &mut Ahead,
-        ask: Ask,
+        conditions: &[ConditionId],
+        head: bool,
         decide: bool,
         later: &mut Later,
         wants: &mut Wants,
@@ -421,7 +428,10 @@ impl Column {
             let (visit, refine) = self.path.last_mut().unwrap();
             let rows = visit.end() - row;
             let mut seen = Seen::default();
-            let open = visit.look(shared, &Ask { row, rows, ..ask }, &mut seen, ctx)?;
+            let span = visit.rows();
+            let not_null = |field| ahead.clip(span.clone()).lacking(Fact::NotNull(field)).is_empty();
+            let ask = Ask { conditions, row, rows, head, column: Some(FieldOrdinal(self.field)), not_null: &not_null };
+            let open = visit.look(shared, &ask, &mut seen, ctx)?;
             seen.findings.iter().for_each(|finding| ahead.apply(finding));
             later.append(&mut seen.later);
             if ahead.next_row(row) != Some(row) {
@@ -435,12 +445,12 @@ impl Column {
                     let span = row.max(visit.base)..visit.end();
                     let mut kept = shared.expect_rows(ahead.clip(span).candidates.len()) as f64;
                     if !wants.is_empty() {
-                        kept *= ask.conditions.iter().map(|id| 1.0 - shared.ledger.expected(*id, Kind::ColumnZones)).product::<f64>();
+                        kept *= conditions.iter().map(|id| 1.0 - shared.ledger.expected(*id, Kind::ColumnZones)).product::<f64>();
                     }
                     let bytes = Slot::leaf(&shared.reads, coarse.unwrap()).weight();
                     let saved = bytes as f64 * (1.0 - kept / visit.plan.rows as f64);
                     let mut cost = cell_bytes(&*cell.erase(), &[]);
-                    if cost > 0 && ask.head {
+                    if cost > 0 && head {
                         cost += shared.round_trip_bytes();
                     }
                     saved > cost as f64 || cost == 0 && bytes > BATCH_BYTES
@@ -473,8 +483,13 @@ impl Column {
             match &visit.plan.shape {
                 Some(Shape::Leaf(leaf)) => {
                     let slot = Slot::leaf(&shared.reads, leaf);
-                    shared.ledger.leaf(self.field, slot.weight(), visit.plan.rows);
-                    self.leaves.push_back(LeafRef { rows: visit.rows(), input_bytes: slot.weight(), slot });
+                    let before = self.counted.len();
+                    let input_bytes = slot.weight() + slot.value_bytes(&mut self.counted);
+                    if self.counted.len() > before {
+                        self.counted.drain(..before);
+                    }
+                    shared.ledger.leaf(self.field, input_bytes, visit.plan.rows);
+                    self.leaves.push_back(LeafRef { rows: visit.rows(), input_bytes, slot });
                     return Ok(Descent::Found);
                 }
                 Some(Shape::Concat { .. }) => {

@@ -105,6 +105,8 @@ pub struct Stats {
     pub bytes_wasted: u64,
     /// The part of these between spans that one read covers.
     pub bytes_bridged: u64,
+    /// Bytes that two needs of one read name in different spans. A format should name each byte once.
+    pub bytes_overlapping: u64,
     pub needs_withdrawn: u64,
     pub leaves_opened: u64,
     /// Leaves opened a second time in one scan.

@@ -4,13 +4,11 @@ use std::sync::Arc;
 
 use parquet::file::page_index::index_reader::decode_offset_index;
 use parquet::file::page_index::offset_index::OffsetIndexMetaData;
-use scandal::plan::FieldOrdinal;
-use scandal_next::plan::{Cell, Children, Evidence, Need, Plan, Shape, Step};
+use scandal_next::plan::{Cell, Children, Need, Plan, Step};
 use scandal_parquet::pages::PageRangePlanner;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use crate::chunk::Chunk;
-use crate::membership::Membership;
 
 /// Where the pages of a chunk are, checked against the chunk.
 pub(crate) struct PageIndex {
@@ -37,7 +35,7 @@ pub(crate) fn index(chunk: &Arc<Chunk>) -> VortexResult<Option<Cell<PageIndex>>>
 }
 
 /// The chunk again, as one leaf per page.
-pub(crate) fn refine(chunk: &Arc<Chunk>, field: FieldOrdinal, index: &Cell<PageIndex>) -> Cell<Arc<Plan>> {
+pub(crate) fn refine(chunk: &Arc<Chunk>, index: &Cell<PageIndex>) -> Cell<Arc<Plan>> {
     let chunk = Arc::clone(chunk);
     Cell::new(vec![Need::Value(index.erase())], move |inputs| {
         let index = inputs.value::<PageIndex>(0);
@@ -48,28 +46,17 @@ pub(crate) fn refine(chunk: &Arc<Chunk>, field: FieldOrdinal, index: &Cell<PageI
             None => Arc::clone(&chunk),
         };
         let weight = index.row_ends.len() * size_of::<(u64, u64, u64)>();
-        Ok(Step::Ready(Arc::new(paged(chunk, field, index)), weight))
+        Ok(Step::Ready(Arc::new(paged(chunk, index)), weight))
     })
 }
 
-fn paged(chunk: Arc<Chunk>, field: FieldOrdinal, index: Arc<PageIndex>) -> Plan {
-    let owner = Arc::clone(&chunk);
-    // The pages need the dictionary anyway, so asking it first costs no bytes here.
-    let membership = Membership(move |other| (other == field).then(|| Arc::clone(&owner)));
-    Plan {
-        rows: chunk.rows,
-        dtype: chunk.dtype.clone(),
-        shape: Some(Shape::Concat {
-            row_ends: Arc::clone(&index.row_ends),
-            children: Children::new(move |page| {
-                let start = page.checked_sub(1).map_or(0, |before| index.row_ends[before]);
-                let at = &index.offsets.page_locations()[page];
-                let bytes = at.offset as u64..at.offset as u64 + at.compressed_page_size as u64;
-                chunk.page(page as u32, index.row_ends[page] - start, &bytes).map(Arc::new)
-            }),
-        }),
-        evidence: vec![Evidence::Index(Arc::new(membership))],
-        refine: None,
-        deletes: None,
-    }
+fn paged(chunk: Arc<Chunk>, index: Arc<PageIndex>) -> Plan {
+    let (dtype, row_ends) = (chunk.dtype.clone(), Arc::clone(&index.row_ends));
+    let pages = Children::new(move |page| {
+        let start = page.checked_sub(1).map_or(0, |before| index.row_ends[before]);
+        let at = &index.offsets.page_locations()[page];
+        let bytes = at.offset as u64..at.offset as u64 + at.compressed_page_size as u64;
+        chunk.page(page as u32, index.row_ends[page] - start, &bytes).map(Arc::new)
+    });
+    Plan::concat(dtype, row_ends, pages)
 }

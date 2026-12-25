@@ -17,6 +17,8 @@ pub enum Step<T> { Ready(T, weight), More(Vec<Need>) }
 pub enum Need { Bytes(Span), Value(cell) }
 ```
 
+A format builds plans with `Plan::leaf`, `concat`, `structure` and `unopened`, and adds `with_evidence`, `with_refine` and `with_deletes`. `Plan` and `Evidence` are `#[non_exhaustive]`, so a field or a kind of evidence can be added without breaking a format.
+
 - **One calling convention.** Every format function declares its needs, runs when they are resident, and may answer `More`. It then runs again with all inputs so far.
 - **A leaf is the smallest unit worth reading on its own.** Pages are children of a `Concat`, built on demand and never all at once.
 - **`open` and `decode` are separate.** Opening (decompression) happens once per leaf. The scan holds the result, with its weight, for every batch that needs it. Decoding covers a run of leaves that share a codec in one call.
@@ -25,6 +27,8 @@ pub enum Need { Bytes(Span), Value(cell) }
 - **A cell is only a memo.** Loading, waiting and failure belong to the scan, keyed by the cell's address. Failures are never stored. The plan holds the value weakly and the scans that use it keep it alive. A scan keeps values it may need again for as long as they fit in `Config.memory`, and lets go of the least recently used first. Nothing is kept between scans yet.
 - **`likely`** names what will probably be asked for next, such as a dictionary page. It never obliges the engine, which reads it early only when that is cheaper than a possible extra round trip.
 - Exclusively owned data pages are not cells.
+- **Bytes are stated once.** A leaf that needs a shared value lists the cell and leaves the cell's bytes out of its own spans. Adjacent spans are read as one. `Stats.bytes_overlapping` counts bytes that two needs of one read name in different spans. It cannot see a second read of bytes that have already arrived.
+- **A leaf is as large as its bytes and those of the values it takes.** Its weight holds only its own, because leaves share values. Wherever leaves are compared with a byte goal or with what is pending, the unread values count too, each once.
 - **A leaf has one value per row of its node.** A field shorter than its parent is an error, not a panic.
 
 Nested lists and struct validity are added in M4. Parquet nested columns lower to a leaf in parent rows, because rows in the element domain of a page are not known until its levels are read.
@@ -36,11 +40,11 @@ For each region of rows a scan holds:
 ```rust
 pub struct Knowledge {
     candidates: RowSet,                   // only shrinks
-    proven: SmallVec<[(ConditionId, RowSet)]>, // rows where a condition is known true; only grows
+    proven: SmallVec<[(Fact, RowSet)]>,   // rows where a fact is known; only grows
 }
 ```
 
-A condition is a filter conjunct, a dynamic filter, a TopK bound or stored-delete visibility. A row is output when it is a candidate and every required condition holds.
+A fact is that a condition holds, or that a field is not null. A condition is a filter conjunct, a dynamic filter, a TopK bound or stored-delete visibility. A row is output when it is a candidate and every required condition holds.
 
 Dynamic filters and TopK bounds are **advisory**: the host checks them again. They can only remove candidates, are applied at whatever tightness is current, and never delay output.
 
@@ -51,7 +55,7 @@ Rules that make any order of work give the same answer:
 3. A candidates-only source (Bloom filter, truncated bounds) can prove false, never true.
 4. SQL null counts as not true. A zone is proven true only if its inputs have no nulls.
 5. A proof about a field inside a nullable struct drops its proven-true rows, and keeps its proven-false rows only if the condition rejects nulls. `s.a IS NULL` is true where `s` is null whatever the statistics of `a` say.
-6. A condition that can fail on some values runs only on rows where every earlier written condition is proven true or has been evaluated true. It is never applied to dictionary values.
+6. A condition that can fail on some values runs only on rows where every earlier written condition is proven true or has been evaluated true. It is never applied to a set of values.
 7. Deletes must be resolved for every surviving row before output. They may sit on any node, a field included. Resident deletes narrow the candidates before any column is read.
 8. A list's elements are a separate domain. Proofs cross it only by an explicit lift.
 9. Every exclusion, whatever its source, is moved to root rows and clipped to its node in one place.
@@ -60,12 +64,24 @@ Evidence sources in a plan:
 
 ```rust
 pub enum Evidence {
-    Zones(Fn(FieldOrdinal) -> Option<Cell<ZoneTable>>),
-    Index(Arc<dyn Index>),               // probe(&Condition) -> Option<Cell<Proof>>
+    Zones(Fn(&FieldPath) -> Option<Cell<ZoneTable>>),
+    Values(Fn(&FieldPath) -> Option<Cell<ArrayRef>>),
 }
 ```
 
+Evidence is data about values. Formats never see a condition, and the core owns what a condition makes of the data. A path starts at the dtype of the node that holds the evidence: `[f]` for a field of a struct, empty for a column itself. Queries name only root fields until M4.
+
 `ZoneTable` is columnar: bounds plus min, max, null count and exactness arrays. One pass over it decides all children of a node.
+
+`Values` says that every value of the field in the node's rows, apart from null, is in the array. The array may hold more, such as a dictionary with entries that no row uses. `Condition::prove_values` applies it to conditions that read exactly this field and cannot fail:
+
+- It filters the array. If the field may be null there, or a struct above it may be, it also evaluates the condition on one null.
+- Nothing passes: false for all rows of the node. Everything passes: true for all of them, unless the condition is dynamic.
+- A field has no null if its type says so, or if a zone table on the way down counted none. A missing count tells nothing.
+- Entries that do not occur can hide a proof, never make one wrong.
+- An array with more entries than there are candidate rows is not evaluated, because filtering the rows costs no more.
+
+It is evaluated when the node is visited, not again when a dynamic condition tightens. Values that fail to load decide nothing.
 
 ## 3. The loop
 
@@ -152,7 +168,7 @@ The policy is staged and explicit. Costs are compared only within a stage.
 | Stage | Decision | Rule |
 |---|---|---|
 | 1 | Resident evidence | Apply, unless the ledger shows it is not worth its CPU |
-| 2 | Evidence that needs a read | Admit if expected bytes saved exceed the bytes it adds, and the round trip is hidden by runway or repaid. Bytes that the guarded leaves need anyway add nothing. All admitted reads go in one wave |
+| 2 | Evidence that needs a read | Admit if expected bytes saved exceed the bytes it adds, and the round trip is hidden by runway or repaid. Bytes that the guarded leaves need anyway, directly or through a cell, add nothing, so a dictionary costs its round trip. All admitted reads go in one wave |
 | 3 | Refine a coarse leaf | Same test as stage 2, using the fraction of the leaf still wanted |
 | 4 | Deletes | Register as soon as a region reaches `Filter`; required before output |
 | 5 | Exact filters | Order by work per rejected row |
@@ -172,7 +188,7 @@ A host writes: a loop calling `step`, a pump calling `take_reads` and `complete`
 
 ## 6. Hard cases
 
-**Parquet page index and dictionary.** The footer gives each column chunk as a leaf over its whole byte range, with row-group evidence on the parent `Concat`. `refine` needs the offset index and yields a `Concat` of page leaves. Page evidence is its own cell, needing the column index bytes and the offset index cell, so both are visible from the footer and travel in one wave when both are wanted. On object storage a small chunk is read whole. A page lists the dictionary cell in `likely`, or in `inputs` when the footer's encoding statistics are conclusive, so it travels with the first page.
+**Parquet page index and dictionary.** The footer gives each column chunk as a leaf over its whole byte range, with row-group evidence on the parent `Concat`. `refine` needs the offset index and yields a `Concat` of page leaves. Page evidence is its own cell, needing the column index bytes and the offset index cell, so both are visible from the footer and travel in one wave when both are wanted. On object storage a small chunk is read whole. The whole-chunk leaf takes the dictionary as a value and the bytes after it, which are adjacent and travel in one read. If the footer does not locate the dictionary, the leaf's span covers it and there is no cell. A chunk whose pages are all dictionary-coded offers the dictionary as `Values` on the row group. A page lists the dictionary cell in `likely`, or in `inputs` when the footer's encoding statistics are conclusive, so it travels with the first page.
 
 **Zoned Vortex layout.** The layout tree maps directly: struct, chunked and flat become the matching shapes with on-demand children. A zoned layout becomes evidence on its child, whose `Cell<ZoneTable>` reads the stats table. Shared dictionary values are a cell the codec needs. Plugin layouts lower to these shapes or to a leaf with their own codec.
 

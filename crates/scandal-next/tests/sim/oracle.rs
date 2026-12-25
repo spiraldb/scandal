@@ -81,6 +81,8 @@ pub fn random_options(rng: &mut Rng, rows: usize) -> Options {
     let mut column = |field: usize| ColumnOptions {
         paging: rng.pick(&[Paging::Pages, Paging::Pages, Paging::Refine, Paging::Refine, Paging::Whole]),
         dict: if field == ID { Dict::None } else { rng.pick(&[Dict::None, Dict::Hidden, Dict::Likely, Dict::Declared]) },
+        values: rng.pick(&[Offered::Nowhere, Offered::Group, Offered::Group, Offered::Column]),
+        superset: rng.one_in(3),
         page_rows: rng.pick(&[1, 7, 30, 100]).max(rows / 200),
         even: rng.one_in(2),
         group_zones: if uniform { zones.0 } else { rng.pick(&places) },
@@ -322,6 +324,7 @@ fn check(case: &Case, table: &Table, toy: &Toy, probe: &Probe, out: &Outcome, bo
     let stats = &out.engine;
     let arrived = (out.reads - out.reads_failed, out.bytes - out.bytes_failed);
     assert_eq!((stats.reads, stats.bytes_read), arrived, "read counters");
+    assert_eq!(stats.bytes_overlapping, 0, "the toy names every byte once");
     let allowed = case.memory.saturating_add(2 * toy.largest_group as usize + (1 << 20));
     assert!(stats.peak_bytes <= allowed, "peak {} over memory {} (+ a group of {})", stats.peak_bytes, case.memory, toy.largest_group);
     if case.memory == 1 << 30 {

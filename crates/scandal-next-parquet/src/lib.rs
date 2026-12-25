@@ -7,7 +7,6 @@ mod chunk;
 mod dictionary;
 mod file;
 mod footer;
-mod membership;
 mod pages;
 mod stats;
 

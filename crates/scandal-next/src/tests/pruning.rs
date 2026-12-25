@@ -35,9 +35,8 @@ fn resident_evidence_applies_when_other_evidence_is_not_worth_reading() {
 #[test]
 fn a_column_that_only_a_proven_condition_reads_is_not_opened() {
     let inner = plain();
-    let mut unopened = node(1000, int(), None);
     let mut plan = structure(vec![leaf(&inner, 0, 0, 1000), leaf(&inner, 1, 0, 1000)]);
-    unopened.refine = Some(Cell::new(vec![metadata(0, 4096)], move |_| Ok(Step::Ready(Arc::new(leaf(&inner, 0, 0, 1000)), 8))));
+    let unopened = Plan::unopened(1000, int(), Cell::new(vec![metadata(0, 4096)], move |_| Ok(Step::Ready(Arc::new(leaf(&inner, 0, 0, 1000)), 8))));
     let fields = vec![Arc::new(unopened), Arc::new(leaf(&plain(), 1, 0, 1000))];
     plan.shape = Some(Shape::Struct { fields: Children::resident(fields) });
     plan.evidence = evidence(vec![(0, Cell::ready(zones(0, 0, 1000, 1000)))]);
@@ -46,19 +45,10 @@ fn a_column_that_only_a_proven_condition_reads_is_not_opened() {
     assert!(reads.iter().all(|span| span.object == 1), "{reads:?}");
 }
 
-/// An index over a dictionary that the leaves need too. It costs more than it can save, unless it is
-/// charged only for what it adds.
+/// A dictionary that the leaves need too costs more than it can save, unless it is charged only for
+/// what it adds.
 #[test]
 fn evidence_made_of_what_leaves_read_is_free() {
-    struct Found(Cell<()>, bool);
-    impl Index for Found {
-        fn probe(&self, _: &crate::condition::Condition) -> Option<Cell<crate::condition::Proof>> {
-            let excluded = if self.1 { RowSet::from_range(0..1000) } else { RowSet::default() };
-            Some(Cell::new(vec![Need::Value(self.0.erase())], move |_| {
-                Ok(Step::Ready(crate::condition::Proof { proven_false: excluded.clone(), proven_true: RowSet::default() }, 8))
-            }))
-        }
-    }
     let codec = plain();
     let read = |shared: bool| {
         let group = |g: u64| {
@@ -67,9 +57,9 @@ fn evidence_made_of_what_leaves_read_is_free() {
             if shared {
                 inputs.push(Need::Value(dictionary.erase()));
             }
-            let mut column = node(1000, int(), Some(Shape::Leaf(Leaf { part: 0, inputs, likely: smallvec![], codec: Arc::clone(&codec) })));
-            column.evidence = vec![Evidence::Index(Arc::new(Found(dictionary, g > 0)))];
-            structure(vec![column])
+            let column = Plan::leaf(1000, int(), Leaf { part: 0, inputs, likely: smallvec![], codec: Arc::clone(&codec) });
+            let values = Cell::new(vec![Need::Value(dictionary.erase())], move |_| Ok(Step::Ready(PrimitiveArray::from_iter([g as i64 * 1000]).into_array(), 8)));
+            structure(vec![column.with_evidence(Evidence::Values(Arc::new(move |path| path.is_empty().then(|| values.clone()))))])
         };
         let filter = Some(lt(col("a"), 1000));
         let scan = open(concat((0..20).map(group).collect()), Setup { filter, projection: vec![0], frozen: true, ..Default::default() });
@@ -79,6 +69,29 @@ fn evidence_made_of_what_leaves_read_is_free() {
     };
     assert_eq!(read(true), 1);
     assert_eq!(read(false), 20);
+}
+
+/// A table over all groups says which have no null. Only there can a dictionary prove a condition true,
+/// and then the column is not read.
+#[test]
+fn null_counts_above_help_values_below() {
+    let dtype = DType::Struct(StructFields::new(FieldNames::from(["a", "b"]), vec![int().as_nullable(), int()]), Nullability::NonNullable);
+    let codec = plain();
+    let group = |g: u64| {
+        let mut plan = structure(vec![leaf(&codec, 0, g * 100, 100), leaf(&codec, 1, g * 100, 100)]);
+        plan.dtype = dtype.clone();
+        let values = Cell::ready(PrimitiveArray::from_option_iter((g * 100..g * 100 + 100).map(|v| Some(v as i64))).into_array());
+        plan.with_evidence(Evidence::Values(Arc::new(move |path| (path == [FieldOrdinal(0)]).then(|| values.clone()))))
+    };
+    let counts = |nulls| Zone { null_count: nulls, ..Default::default() };
+    let table = ZoneTable::from_zones(int(), vec![100, 200, 300].into(), &[counts(Some(0)), counts(None), counts(Some(1))], &mut ExecutionCtx::new(session())).unwrap();
+    let mut plan = concat((0..3).map(group).collect());
+    plan.evidence = evidence(vec![(0, Cell::ready(table))]);
+    let (rows, reads) = traced(&open(plan, Setup { filter: Some(gte(col("a"), 0)), projection: vec![1], ..Default::default() }));
+    same(rows, expect(300, &[1], |_| true));
+    let mut read: Vec<_> = reads.iter().filter(|span| span.object == 0).map(|span| (span.offset, span.len)).collect();
+    read.sort_unstable();
+    assert_eq!(read, [(800, 800), (1600, 800)], "only the groups that may hold nulls");
 }
 
 /// Before anything is measured, only the host's estimate tells whether waiting for the filter is
@@ -127,7 +140,7 @@ fn zones_past_the_end_of_a_node_say_nothing_about_the_next() {
     // Rows 0..100 hold 0..=-99, and rows past the end of the chunk say 500.
     let long = ZoneTable::from_zones(int(), vec![100, 200].into(), &[zone(-99, 0), zone(500, 500)], &mut ExecutionCtx::new(session())).unwrap();
     let mut first = leaf(&codec, 2, 0, 100);
-    first.evidence = evidence(vec![(2, Cell::ready(long))]);
+    first.evidence = own(Cell::ready(long));
     // One leaf of `a` covers both chunks, so one batch does too.
     let plan = structure(vec![leaf(&codec, 0, 0, 200), leaf(&codec, 1, 0, 200), concat(vec![first, leaf(&codec, 2, 100, 100)])]);
     let bound = Arc::new(AtomicI64::new(1000));
@@ -157,13 +170,11 @@ fn a_chunk_that_describes_itself() {
             Ok(Step::Ready(values, 8000))
         });
         let again = bytes.clone();
-        let mut plan = node(1000, int(), None);
-        plan.refine = Some(Cell::new(vec![Need::Value(bytes.erase())], move |_| {
+        Plan::unopened(1000, int(), Cell::new(vec![Need::Value(bytes.erase())], move |_| {
             let codec: Arc<dyn Codec> = Arc::new(Slice);
             let page = |part| Leaf { part, inputs: smallvec![Need::Value(again.erase())], likely: smallvec![], codec: Arc::clone(&codec) };
-            Ok(Step::Ready(Arc::new(concat((0..10).map(|part| node(100, int(), Some(Shape::Leaf(page(part))))).collect())), 8))
-        }));
-        plan
+            Ok(Step::Ready(Arc::new(concat((0..10).map(|part| Plan::leaf(100, int(), page(part))).collect())), 8))
+        }))
     };
     let codec = plain();
     let group = |start| structure(vec![leaf(&codec, 0, start, 1000), leaf(&codec, 1, start, 1000), chunk(start)]);

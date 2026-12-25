@@ -41,6 +41,16 @@ pub enum Dict {
     Declared,
 }
 
+/// Where a dictionary is offered as evidence of the values in its chunk.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Offered {
+    Nowhere,
+    /// By the row group, under the path of the field.
+    Group,
+    /// By the chunk itself.
+    Column,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Place {
     Absent,
@@ -52,6 +62,9 @@ pub enum Place {
 pub struct ColumnOptions {
     pub paging: Paging,
     pub dict: Dict,
+    pub values: Offered,
+    /// The dictionary has entries that occur in no row, and the evidence says null too.
+    pub superset: bool,
     pub page_rows: usize,
     /// Page ends at multiples of `page_rows` instead of random cuts.
     pub even: bool,
@@ -375,14 +388,7 @@ impl Toy {
                     s.parsed(span, bytes);
                     Ok(Step::Ready(parse_footer(&s, file, bytes.as_slice())?, bytes.len()))
                 });
-                Arc::new(Plan {
-                    rows: rows as u64,
-                    dtype: root_dtype(),
-                    shape: None,
-                    evidence: vec![],
-                    refine: Some(cell),
-                    deletes: None,
-                })
+                Arc::new(Plan::unopened(rows as u64, root_dtype(), cell))
             });
         }
         if self.options.bare_root && files.len() == 1 {
@@ -390,14 +396,7 @@ impl Toy {
         }
         let mut end = 0;
         let row_ends = files.iter().map(|f| { end += f.rows; end }).collect::<Vec<_>>();
-        Ok(Arc::new(Plan {
-            rows: end,
-            dtype: root_dtype(),
-            shape: Some(Shape::Concat { row_ends: row_ends.into(), children: Children::resident(files) }),
-            evidence: vec![],
-            refine: None,
-            deletes: None,
-        }))
+        Ok(Arc::new(Plan::concat(root_dtype(), row_ends.into(), Children::resident(files))))
     }
 }
 
@@ -412,6 +411,9 @@ fn chunk(
 ) {
     let dict = (o.dict != Dict::None).then(|| {
         let mut dict: Vec<_> = values.iter().flatten().cloned().collect();
+        if o.superset {
+            dict.extend((0..1 + rng.below(3)).map(|_| any_value(rng, field)));
+        }
         dict.sort();
         dict.dedup();
         dict
@@ -445,6 +447,7 @@ fn chunk(
     footer.span((chunk, object.len - chunk));
     footer.span(dict_span.unwrap_or_default());
     footer.u(match o.dict { Dict::None => 0, Dict::Hidden => 1, Dict::Likely => 2, Dict::Declared => 3 });
+    footer.u(match o.values { Offered::Nowhere => 0, Offered::Group => 1, Offered::Column => 2 }).u(o.superset.into());
     // The offset index: page row ends, then page byte ends relative to the chunk.
     let mut index = Out::default();
     index.u(pages.len() as u64);
@@ -553,7 +556,21 @@ fn evidence(cells: Vec<Option<Cell<ZoneTable>>>) -> Vec<Evidence> {
         return vec![];
     }
     let cells: ZoneCells = Arc::new(cells);
-    vec![Evidence::Zones(Arc::new(move |field: FieldOrdinal| cells[field.0].clone()))]
+    vec![Evidence::Zones(Arc::new(move |path: &FieldPath| cells[root_field(path)].clone()))]
+}
+
+fn root_field(path: &FieldPath) -> usize {
+    let [FieldOrdinal(field)] = path else { panic!("{path:?} from the root") };
+    *field
+}
+
+/// The dictionary of a chunk as an array.
+fn dict_values(dict: &Cell<Vec<V>>, field: u32, null: bool) -> Cell<ArrayRef> {
+    Cell::new(vec![Need::Value(dict.erase())], move |inputs| {
+        let entries = inputs.value::<Vec<V>>(0);
+        let entries = entries.iter().cloned().map(Some).chain(null.then_some(None));
+        Ok(Step::Ready(array(field as usize, entries), 64))
+    })
 }
 
 struct Group {
@@ -571,6 +588,8 @@ struct Chunk {
     bytes: Span,
     dict: Option<Cell<Vec<V>>>,
     dict_mode: u64,
+    /// The dictionary as evidence, and whether the chunk offers it rather than the row group.
+    values: Option<(Cell<ArrayRef>, bool)>,
     /// Known from the footer.
     pages: Option<Arc<PageIndex>>,
     refine: Option<Cell<Arc<Plan>>>,
@@ -597,6 +616,7 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
             let bytes = s.span(file, r.span());
             let dict = r.span();
             let dict_mode = r.u();
+            let (offered, superset) = (r.u(), r.u() == 1);
             let dict = (dict_mode > 0).then(|| {
                 let (s, span) = (Arc::clone(s), s.span(file, dict));
                 Cell::new(vec![Need::Bytes(span)], move |inputs| {
@@ -607,6 +627,7 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
                     Ok(Step::Ready((0..n).map(|_| r.value().unwrap()).collect::<Vec<V>>(), span.len as usize))
                 })
             });
+            let values = dict.as_ref().filter(|_| offered > 0).map(|dict| (dict_values(dict, field, superset), offered == 2));
             let (mut pages, mut index_cell) = (None, None);
             match placed(&mut r, file) {
                 Placed::Absent => {}
@@ -628,6 +649,7 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
                 bytes,
                 dict,
                 dict_mode,
+                values,
                 pages,
                 refine: None,
                 codec: None,
@@ -684,30 +706,25 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
             })
             .collect(),
     );
-    Ok(Arc::new(Plan {
-        rows,
-        dtype: root_dtype(),
-        shape: Some(Shape::Concat {
-            row_ends,
-            children: Children::new(move |g| {
-                let group = &groups[g];
-                let all = Arc::clone(&groups);
-                Ok(Arc::new(Plan {
-                    rows: group.rows,
-                    dtype: root_dtype(),
-                    shape: Some(Shape::Struct {
-                        fields: Children::new(move |field| Ok(Arc::new(all[g].chunks[field].plan()))),
-                    }),
-                    evidence: evidence(group.zones.clone()),
-                    refine: None,
-                    deletes: group.deletes.clone(),
-                }))
-            }),
-        }),
-        evidence: evidence(zones),
-        refine: None,
-        deletes: file_deletes,
-    }))
+    let children = Children::new(move |g| {
+        let group = &groups[g];
+        let (all, chunks) = (Arc::clone(&groups), Arc::clone(&groups));
+        let mut plan = Plan::structure(group.rows, root_dtype(), Children::new(move |field| Ok(Arc::new(all[g].chunks[field].plan()))));
+        let values = move |path: &FieldPath| {
+            let (cell, _) = chunks[g].chunks[root_field(path)].values.as_ref().filter(|(_, own)| !own)?;
+            Some(cell.clone())
+        };
+        plan.evidence = evidence(group.zones.clone());
+        // Either may help the other, so the order must not matter.
+        plan.evidence.insert(g % 2 * plan.evidence.len(), Evidence::Values(Arc::new(values)));
+        plan.deletes = group.deletes.clone();
+        Ok(Arc::new(plan))
+    });
+    let mut plan = Plan::concat(root_dtype(), row_ends, children);
+    plan.evidence = evidence(zones);
+    plan.deletes = file_deletes;
+    vortex_ensure!(plan.rows == rows, "row groups do not cover the file");
+    Ok(Arc::new(plan))
 }
 
 fn page_zones(
@@ -758,50 +775,38 @@ impl Chunk {
                 _ => {}
             }
         }
-        Plan {
-            rows,
-            dtype: field_dtype(self.field as usize),
-            shape: Some(Shape::Leaf(Leaf {
-                part: self.group << 16 | page,
-                inputs,
-                likely,
-                codec: self.codec.clone().unwrap(),
-            })),
-            evidence: vec![],
-            refine: None,
-            deletes: None,
-        }
+        let leaf = Leaf { part: self.group << 16 | page, inputs, likely, codec: self.codec.clone().unwrap() };
+        Plan::leaf(rows, field_dtype(self.field as usize), leaf)
     }
 
     fn plan(&self) -> Plan {
-        match &self.pages {
+        let mut plan = match &self.pages {
             Some(pages) => self.paged(Arc::clone(pages)),
-            None => Plan { refine: self.refine.clone(), ..self.leaf(WHOLE, self.rows, self.bytes) },
+            None => self.leaf(WHOLE, self.rows, self.bytes),
+        };
+        plan.refine = self.refine.clone();
+        if let Some((cell, true)) = self.values.clone() {
+            plan = plan.with_evidence(Evidence::Values(Arc::new(move |path| {
+                assert!(path.is_empty(), "{path:?} from a column");
+                Some(cell.clone())
+            })));
         }
+        plan
     }
 
     fn paged(&self, pages: Arc<PageIndex>) -> Plan {
-        let chunk = self.clone();
-        Plan {
-            rows: self.rows,
-            dtype: field_dtype(self.field as usize),
-            shape: Some(Shape::Concat {
-                row_ends: Arc::clone(&pages.row_ends),
-                children: Children::new(move |page| {
-                    let at = |ends: &[u64]| if page == 0 { 0 } else { ends[page - 1] };
-                    let from = at(&pages.byte_ends);
-                    let bytes = Span {
-                        object: chunk.bytes.object,
-                        offset: chunk.bytes.offset + from,
-                        len: (pages.byte_ends[page] - from) as u32,
-                    };
-                    Ok(Arc::new(chunk.leaf(page as u32, pages.row_ends[page] - at(&pages.row_ends), bytes)))
-                }),
-            }),
-            evidence: vec![],
-            refine: None,
-            deletes: None,
-        }
+        let (chunk, row_ends) = (self.clone(), Arc::clone(&pages.row_ends));
+        let children = Children::new(move |page| {
+            let at = |ends: &[u64]| if page == 0 { 0 } else { ends[page - 1] };
+            let from = at(&pages.byte_ends);
+            let bytes = Span {
+                object: chunk.bytes.object,
+                offset: chunk.bytes.offset + from,
+                len: (pages.byte_ends[page] - from) as u32,
+            };
+            Ok(Arc::new(chunk.leaf(page as u32, pages.row_ends[page] - at(&pages.row_ends), bytes)))
+        });
+        Plan::concat(field_dtype(self.field as usize), row_ends, children)
     }
 }
 
