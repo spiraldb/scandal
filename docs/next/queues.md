@@ -1,207 +1,200 @@
-# Queues, adaptive workers and keyed work: an architect's answer
+# Queues, keyed work and declared formats: an architect's answer
 
-**Build it, with four changes to the direction.** The owner's requirements all hold. What I replace:
+**Build it as below.** One mechanism carries every read and every piece of decode work, a format writes only a
+description, and exploring, I/O and decoding are stages with a queue each. "Est." means not measured yet.
 
-1. **No one table.** The table is the tree of scopes that the format names: a few slots under a small lock each, so
-   a lookup writes one line that only that scope's batches share. Byte ranges are in a map that only readers write.
-2. **An item parks only at a slot that others share, and only while it holds no claim.** Its own bytes travel as one
-   job that its last read to land sends on; parking at each of 100 columns in turn is 100 wakes of 100 lookups.
-3. **No local queues, no stealing.** A stage has one ring of packets (1 ms of work, moved whole). What a worker has
-   in its hands is its locality, and it follows its own packet downstream when nobody else needs to.
-4. **No urgency, promotion or withdrawal.** A stock is what one refill time consumes, which bounds unneeded work,
-   so nothing is found in a queue and moved. Constants left: margin 1.5, band 2, horizon 8 packets, packet 1 ms.
+| The owner's requirement (`owner.md`) | Where the design does it | What it costs |
+| --- | --- | --- |
+| Everything fetched or decoded has a key | One `Slot` for each read and each piece of work. Bytes and values have no other path | 3 to 9 slots a batch, 0.1 µs each (est.): 0.5% of a batch, 9% of a ten-row file |
+| Formats work out keys and scopes, the engine drops by scope | A plan node is a scope. A cell or leaf names itself within its node. A scope goes when the output has passed its rows | A value may go early and be made again: time, never rows |
+| Formats are fully declarative | `Plan` is data and five pure functions. No loop, ask, split, park, bound, stock or worker is visible | Two hidden lazy values become declared cells. One choice has no description yet (below) |
+| Explore just enough to feed I/O, I/O just enough to feed work | Each stage supplies the next queue up to what its drain takes in its lead time | The rule is a placeholder |
+| Workers choose by queue lengths and drain speeds | One formula for every stage, from counters that each worker writes once a packet | A choice is a packet stale, a wrong one costs a packet |
+| Roles are steady, and I/O is one of them | Workers in proportion to each stage's cost times the throughput. Only the boundary worker changes | The referee decides. Handing over a ten-row file costs 38% (est.), so tiny work must stay with its worker |
+| One lattice of evidence prunes rows, with costs | Evidence is data on a node. Judging it is keyed work, so its cost and yield are measured where it is asked | The lattice and its weights are not designed here: `evidence.rs` of scandal-next stays |
+| Explicit states, no futures in the core | A slot is wanted, made or failed. A work is in one queue, one worker's turn or one slot's waiters | none |
+| Mistakes are impossible to write | One token for each work, the engine runs the recipe, declared data is compared on every hit | One comparison for each first ask |
+| Surprising results mean a wrong model | The single owner cost more for wider batches because one table served all. Here only its users touch a slot | To be shown by the floor |
+| Common formats and queries first | The steady path is a batch of landed runs: its lines are counted under Contention | Retry, refusal and failure take locks and allocate |
 
-## Concepts (12; the single owner had about 30)
-Region (open rows; exists), Item (a region and the format's machine for it), Scope (rows that share made values),
-Work (what a made value is), Claim (the duty to finish a slot), ReadJob (an item's bytes on their way), Air (spans
-being read or still held), Packet, Stage (ring, two counters, refill time), Worker, EventCount (sleep), Bank (exists).
+## Concepts (12)
+Plan, Cell, Leaf and Codec (the description; exist), Region (open rows; exists), Scope, Key, Slot (a piece of work,
+its value, its waiters), Token (the right to run it), Stage, Worker, EventCount, Bank (exists). Gone: format
+machines and steps, claims, read jobs, urgency, local queues.
 
 ## Types
 ```rust
-pub struct Key { kind: TypeId, ordinal: u64 }                    // unique among the slots of one scope
-pub trait Work: Eq + Send + Sync + 'static {                     // everything a made value may depend on
-    fn needs(&self, asks: &mut Asks);                            // spans of bytes, slots of this scope or outer ones
-    fn make(&self, have: &Have) -> Result<Value, Error>;         // sees only `self` and `have`
-}
-pub struct Scope { rows: Range<u64>, outer: Option<Arc<Scope>>, slots: Mutex<Vec<Slot>> }
-struct Slot { key: Key, work: Box<dyn AnyWork>, attempt: u32, state: State }
-enum State { Absent, Making(Vec<Item>), Made(Value), Failed(Error), Inner(Arc<Scope>) }
-pub enum Asked { Have(Value), Failed(Error, u32), Make(Claim), Wait }
-#[must_use] pub struct Claim { scope: Arc<Scope>, key: Key, attempt: u32 }   // not Clone; Drop: Absent, parked go on
-impl Scope {
-    pub fn inner<K: 'static>(self: &Arc<Self>, ordinal: u64, rows: Range<u64>) -> Arc<Scope>;  // rows inside self.rows
-    fn ask<W: Work>(self: &Arc<Self>, ordinal: u64, work: W, at: &Range<u64>) -> Result<Asked, Error>;
-    fn park(self: &Arc<Self>, key: Key, item: Item) -> Option<Item>;   // back at once if it is no longer Making
-    fn made(claim: Claim, result: Result<Value, Error>) -> Vec<Item>;  // the parked, for the ready stage
-}
-pub struct Item { region: Region, run: Box<dyn Run>, have: Have, claims: Vec<Claim>, judged: u64, cost_ns: u32 }
-pub trait Run: Send { fn step(&mut self, region: &mut Region, cx: &mut Cx) -> Step; }
-pub enum Step { Lacks, Split(Vec<Item>), Rows(Batch), Nothing }  // Lacks: `cx` holds the spans and the waits
-pub struct ReadJob { item: Item, spans: Vec<Span>, got: Vec<OnceLock<Bytes>> }   // its reads hold it; the last sends it on
-pub struct Stage<T> { ring: Ring<Packet<T>>, pushed_ns: PerWorker<u64>, popped_ns: PerWorker<u64>, refill: Ewma }
-pub struct Scan {
-    frontier: Stage<Region>, reads: Stage<ReadJob>, ready: Stage<Item>, landed: Ring<(Flight, Result<Bytes, Error>)>,
-    air: Mutex<BTreeMap<(Object, u64), Held>>,  // disjoint spans by revision and start: Air(Flight) | Kept(Weak<Buf>)
-    output: Mutex<Output>,           // finished ranges by first row, the watermark, scopes by their last row
-    files: Vec<Arc<Scope>>, bank: Bank, sleep: EventCount, bounds: AtomicU64, end: OnceLock<Result<(), Error>>,
-}
-pub struct Worker { stage: StageId, taking: Packet<Any>, giving: [Packet<Any>; 3], meter: Meter }
-pub struct Packet<T> { items: Vec<T>, work_ns: u64 }     pub enum Turn { Did, Idle(SleepKey), Done }
-// Scan::turn(&self, &mut Worker, now_ns, &mut dyn Device) -> Turn never blocks; a host also calls landed() and next().
+// A format writes a description: today's `Plan` (crates/scandal-next/src/plan.rs) with keys. A node is a scope.
+pub struct Plan { rows: u64, dtype: DType, shape: Shape, evidence: Vec<Evidence>, held: Vec<AnyCell> }
+pub enum Shape { Concat(RowEnds, Children), Struct { fields: Children, validity, deletes }, Leaf(Leaf),
+                 Unopened(Cell<Arc<Plan>>) }                             // legal cuts: row ends of children and leaves
+pub struct Cell<T> { ordinal: u32, with: P, inputs: I, parse: fn(&P, Bound<I>) -> Step<T> }   // P: Eq. I: spans and cells
+pub struct Leaf { codec: Arc<dyn Codec>, part: u32, inputs: I }
+pub trait Codec: Eq { fn open(&self, part: u32, inputs: Bound<I>) -> Step<Opened>;
+                      fn decode(&self, run: Run<Opened>) -> ArrayRef; }  // run: opened value, rows and mask of each leaf
+pub enum Step<T> { Ready(T, Weight), More(I) }                           // more inputs, named from the bytes it saw
+pub enum Evidence { Zones(Cell<ZoneTable>), Values(Cell<ArrayRef>) }
+struct Key { kind: Kind, ordinal: u64, rows: Range<u64>, under: Option<SlotId> }  // the engine's from here on
+enum Kind { Read, Parse, Open, Decode, Judge, Filter, Explore, Batch }
+struct Scope { rows: Range<u64>, slots: Mutex<Slots>, inner: Mutex<Vec<Arc<Scope>>> }  // holds no reference upwards
+struct Slot { key: Key, said: Said, attempt: u32, made: OnceLock<Result<Value, Error>>, wait: Mutex<Wait> }
+// `Said`: what the description declared for the key (function, `with`, inputs). A file's scope also holds its reads.
+struct Wait { recipe: Option<Recipe>, inputs: Vec<Arc<Slot>>, parked: Vec<Token> }    // all three emptied when made
+enum Recipe { Read(Span), Parse(AnyCell), Open(Leaves), Decode(Leaves, Range<u64>), Judge(AnyCell, Range<u64>),
+              Filter(Region), Explore(Region), Batch(Region) }
+#[must_use] struct Token(Arc<Slot>);  // one for each slot, not Clone: its holder runs the work. Drop completes `Gone`
+impl Scope { fn ask(&self, key: Key, said: Said, recipe: impl FnOnce() -> Recipe) -> (Arc<Slot>, Option<Token>); }
+impl Slot  { fn park(&self, token: Token) -> Option<Token>;                      // back at once if this is made
+             fn complete(&self, result: Result<Value, Error>) -> Vec<Token>; }   // a second time changes nothing
+pub struct Stage { ring: Ring<Packet>, pushed: PerWorker<u64>, popped: PerWorker<u64>, busy_ns: PerWorker<u64> }
+pub struct Scan { plan: Arc<Plan>, root: Arc<Scope>, explore: Stage, io: Stage, cpu: Stage, refused: Mutex<Vec<Token>>,
+    landed: Ring<(Flight, Result<Bytes, Error>)>, output: Mutex<Output>, bank: Bank, sleep: EventCount,
+    bounds: AtomicU64, end: OnceLock<Result<(), Error>> }
+pub struct Worker { id: usize, role: Role, meter: Meter }   // holds no work between turns
+// Scan::turn(&self, &mut Worker, now_ns, &mut dyn Device) -> Did | Idle(SleepKey) | Done never blocks.
 ```
 
 ## The worker's loop
 ```text
-turn(w, now):
-  if end is set: drop what w holds; return Done
-  if w.taking is empty or slack(out(w.stage)) >= 2:
-      if w.giving[next(w.stage)] is not empty and slack(out(next)) < 1: follow it (stage = next, taking = it)
-      else: flush w.giving to the rings; sleep.notify() if anybody sleeps
-            w.stage = the stage with input whose slack(out) is least and below 2, ties to the output's side
-            if none: key = sleep.prepare()
-                     if a ring has a packet for a stage below 2, or landed is not empty: sleep.cancel(); retry
-                     return Idle(key)
-            w.taking = ring(w.stage).pop()
-  match w.stage:
-    Explore: region = w.taking.pop() or frontier.claim(one morsel)
-             format.explore(region, bounds, one packet of work) -> items to w.giving[Ready], the rest back
-    Read:    for (flight, bytes) in landed: give each of its jobs its bytes; a job whose last read this was goes on
-             lock air once: sort the spans of w.taking by place; join each to the entries that cover it
-             merge what no entry covers where spans touch or lie within the gap
-             for each merged span: bank.draw(len), on debt if its rows hold the watermark, else keep it and stop
-                 device.submit(span, Flight{jobs}); air.insert(span)
-    Work:    item = w.taking.pop(); if item.judged < bounds: item.region.recheck(); item.judged = bounds
-             match item.run.step(region, cx):      # cx.ask -> Have | Failed | Make(claim, its needs join cx) | Wait
-               Lacks if cx has spans -> ReadJob{item, spans} to w.giving[Reads]   # its own and its claims' bytes
-               Lacks                 -> drop item.claims; scope.park(first wait, item) or run it again
-               Split(items) -> back into w.taking;  Rows(batch) | Nothing -> output.finish(item.region, batch)
-             every cx.made(claim, value) gave its parked items to w.giving[Ready]
-  w.meter.add(w.stage, work done, now); return Did
-```
-A steady `Work` step touches the item (three lines that another worker wrote), its bytes, the output once for each
-batch and a ring once for each packet. It allocates the batch and nothing else; items, spans and packets are reused.
+turn(w, now):                                     # Done once end is set
+  stage = choose(w)                               # the rule of choice
+  if none: key = sleep.prepare()                  # registered before the last look
+           if end is set, a ring has a packet, something landed or the bank gave back: sleep.cancel(); retry
+           return Idle(key)
+  packet = ring(stage).pop()                      # a guard: what the turn leaves of it goes back to its ring
+  for token in packet, until a packet of time is used:
+    Explore: region = token's rows; if it was judged under older bounds: region.recheck()
+             descend one node of the plan: children at legal cuts, evidence before data, filter before output
+             each piece wanted now: (slot, new) = scope.ask(key, said, recipe); new tokens go to out[Io] or out[Cpu]
+             then run(token)
+    Io:      each landing: tokens = read.complete(bytes) -> out[Cpu]
+             each Read by place: join the file's reads that cover its span; what none covers is a new flight
+             bank.draw(len), on debt if the read's rows hold the watermark; refused -> `refused`, and go on
+             device.submit(span, flight)          # the flight holds the read's token until it lands
+    Cpu:     run(token)
+  flush out[] to the rings; sleep.notify() if anybody sleeps; write the counters; return Did
 
-## The rule of choice
-For each queue q of {reads, ready, output}, in ns of its consuming stage's work:
-- stock S = pushed − popped, summed over the workers' own counters; for `ready`, plus the reads in the air.
-- drain D = work that its consumers did for each ns of wall time over their last 8 packets, at least one worker's.
-- refill R = time from deciding to supply q until the packet is in it, over 8 samples; for readers submit to landed,
-  never less than the age of the oldest read in the air. `next()` measures the output's drain.
-- **slack(q) = S / (1.5 · D · R + one packet).** A worker keeps its stage while slack(out) < 2 and it has input,
-  then takes the stage with input and the least slack below 2, or sleeps if there is none. Counters are written on
-  the worker's own line once for a packet, so a choice is at most a packet stale and a wrong one costs a packet.
-- Start: no rates, so every target is one packet; targets grow as rates appear, like slow start. A step asks for
-  all it can name at once, so the first output costs the depth of the dependencies, not their number: a Parquet
-  footer with its tail, then page index and dictionary together, then data: 90 ms at 30 ms a round trip (60 with
-  no filter; 120 asked one by one). Later chains overlap: the stock of `reads` is 1.5 · D · R of work, so explorers
-  ask the evidence of what the next R will consume. End: the frontier has no input and its workers move on.
-- Stalled device: R grows with the age of the oldest read; readers submit until the bank refuses; the rest sleep.
-- Resident file: R is microseconds, the target one packet, and a worker follows its own packet through read and work.
-- Selective filter: `explore` asks evidence before data; survivors take longer to find, R of `reads` rises, more explore.
-- Tightening top k: `bounds` rises, each item judges itself when it next runs; the waste is at most the stocks.
+run(token):                                       # the only way a work moves
+  for input in its inputs, last first: if input is not made: if input.park(token) parked it: return
+  if an input failed: finish(token, that error)
+  else the engine calls the recipe on the inputs' values:              # a format's pure function is inside
+         More(inputs) -> ask them, add them, run(token) again;  Ready(value) -> finish(token, value)
+finish(token, result): slot.complete(result) -> out[Cpu]; a Batch, or a failure that rows need, to output.finish
+  a Judge or Filter that leaves no row closes the region in the output, and its scope goes with it
+```
+A steady step reads its inputs' `made` (lines nobody writes any more), writes its own slot and its scope's lock,
+and a ring once a packet. It allocates the item's scope with its slots in one piece, and the batch.
+
+## The rule of choice (placeholder)
+Three stages supply three queues and the host drains the fourth. **Stock** is what is in a queue and what is on
+its way into it, each work counted once: reads known and not issued; reads in the air or landed and not run;
+output the host can take and work in hand. **Drain** is the least capacity downstream, from busy time for a
+packet: the workers over all that a packet costs them, the host over its time for one, the device once it
+refuses. **Lead** is the time a supplier's packet takes to arrive. **Workers wanted by a stage = its cost of a
+packet × (drain + (drain × (lead + packet time) − stock) / (lead + packet time))**, and only the worker on the
+boundary of two stages changes role. Counters are each worker's own, written once a packet.
+The referee (`/mnt/nvme/sn/referee`) judges this with three roles, stale counters, blocking and warm reads and
+changing load. A first model (`examples/choice`: two roles, free reads, current counters) came within 2% of the
+best fixed roles in 73 of 76 scans, weak evidence (`reviews/codex-choice.md`). Expected, not established: start,
+supply twice the drain until a lead is known; end, workers move downstream; stalled device, nothing more is
+issued; resident, one packet of cover; selective filter, more explorers; top k, the waste is at most the stocks.
 
 ## Does parking at one key remove the lost wake?
-For items yes, on two conditions that the types carry. `park` is a critical section of the slot that parks only if
-the slot is still `Making`, and the section that ends `Making` takes the parked with it. An item is a moved value: it
-is in that list or not, and nothing counts it. First condition: every `Making` slot has a mover. A `Claim` is made
-only by the ask that turns `Absent` into `Making`, cannot be cloned, and its `Drop` frees the slot and releases the
-parked, so a dropped, failed or pruned maker strands nobody. Second: no cycle of waits. An item with claims never
-parks: it reads and makes, or drops the claims it cannot finish and then parks. So the parked hold nothing.
-Not covered, with the same rule each: a thread with nothing to do (one `EventCount`, notified by a pushed packet, a
-landing, memory given back, output taken and the end; the one thing to model in Loom), a job that the bank refused
-(it stays in its packet, so only a thread sleeps) and the host waiting for output. Two defects become lateness of
-at most one read. An item asleep at Z learns that K failed when Z is made: one refill later (30 ms on an object
-store, or when the device gives up on Z), and the scan ends as it would have. An explorer that either of two
-proofs would free parks at the first that is `Making` and goes on at most one refill of it late; no row changes.
+Yes for work, by three facts the types carry. (1) `park` and `complete` are one critical section of the slot: a
+token is parked only if the slot is not made, and making it takes the parked. (2) Every unmade slot has exactly
+one token, which is in a ring, in a turn, on a flight or parked at one unmade input. It cannot be cloned, a
+turn's guard returns what it did not run, and its `Drop` completes the slot as `Gone`, so the parked ask again.
+(3) Inputs form no cycle: a cell is built from its input cells. So an unmade slot leads through unmade inputs to
+a token that a worker or the device will move. Parking at the last unmade input costs about log n wakes for n
+inputs, and asking again is a load each. Nothing waits for a bundle: a dictionary is made when its own bytes
+land. A proof or a failure acts on rows when it arrives, so nobody is woken to see it. Two waits have their own
+rule: a thread with nothing to do (one `EventCount`, the one thing to model in Loom) and work the bank refused.
 
-## Keys, scopes and grain
+## What a format writes
 ```rust
-// Parquet: a scope for the row group and for the chunk. Pages belong to the item that decodes them.
-let group = file.inner::<RowGroup>(g, meta.rows(g));
-let chunk = group.inner::<Chunk>(c, meta.rows(g));
-let dict  = cx.ask(&chunk, 0, Dictionary { page: span(meta.dictionary(g, c)), physical, codec })?;
-let index = cx.ask(&chunk, 0, PageIndex { offsets: span(oi), columns: span(ci) })?;   // both inputs are in the work
-cx.read(span(pages.first().start..pages.last().end));                                 // own bytes: no slot
-// Vortex: the zone table belongs to the zoned layout, not to its first segment.
-let zoned = outer.inner::<Zoned>(layout.ordinal, layout.rows.clone());
-let zones = cx.ask(&zoned, 0, ZoneTable { segments: layout.stats(), zone_len, rows: layout.rows.clone() })?;
-// Lance: a page that many batches cut is a scope, and its mini-block chunks are its slots.
-let page  = column.inner::<Page>(p, page_rows);
-let block = cx.ask(&page, chunk_no, MiniBlock { span: page.chunk(chunk_no), encoding })?;
+// Parquet. Row groups are children of the file, chunks are fields of a group, pages are leaves of a chunk.
+let file   = Plan::unopened(rows_at_most, dtype, Cell::read(0, Tail { object }, tail, Footer::plan));  // More if short
+let page   = Cell::read(0, DictPage { codec }, span(meta.dictionary), Dictionary::decompress);
+let dict   = Cell::read(1, Values { physical, dtype }, page.clone(), Dictionary::values);    // the lookup form is cell 2
+let index  = Cell::read(3, Column { leaf }, (span(offsets), span(columns)), PageIndex::parse);
+let chunk  = Plan::concat(dtype, page_ends, Children::new(|p| Plan::leaf(rows(p), pages.leaf(p, (span(page(p)), lookup)))))
+    .holding(&page).with_evidence(Evidence::zones(index.zones())).with_evidence(Evidence::values(dict));
+let zones = Cell::read(0, Zoned { zone_len, stats }, segment(layout.zones), ZoneTable::parse);
+let zoned = Plan::concat(dtype, ends, Children::new(child)).holding(&zones).with_evidence(Evidence::zones(zones)); // Vortex
+// Lance. A page is a node whose leaves, the mini-block chunks, are known from its metadata buffer.
+let page = Plan::unopened(rows, dtype, Cell::read(0, Mini { encoding }, span(meta_buffer), MiniBlocks::plan));
 ```
-- **A wrong key.** A key's kind is the type of its work, so kinds never meet. `ask` carries the work, and every hit
-  compares it with the slot's (tens of ns): two works under one key end the scan with both printed. `make` sees
-  only the work and its declared inputs, so equal works make equal values (`reviews/codex-keys.md` 1 to 4).
-- **Caught by the harness.** The audit of `rounds/audit.md` runs each reader three ways and compares rows: with
-  slots, with every ask making afresh, with values dropped at random. Only this shows a `make` that reads past its work.
-- **A scope that ends too early** costs time, never rows: an ask after the end makes again. A format cannot end a
-  scope, and `ask` refuses an item whose region lies outside the scope's rows, which catches one declared too small.
-- **Scope and `Region`.** Both are ranges of rows. `output.finish` consumes a `Region`, the only way rows close;
-  the watermark is the lowest open row, and since split conserves rows it cannot pass one. The output drops the
-  scopes whose last row it has passed: no counts, no holders. Under pressure the oldest `Made` values go first.
-- **Grain.** A slot is for work that a second item can ask for: footers, indexes, zone tables, dictionaries. A
-  1K-row page decodes in 1.5 µs and has one asker; a lookup costs 0.1 µs when another worker touched the scope
-  last, and a slot an allocation. Unless one page in fifteen were shared, redoing is cheaper, so a million pages
-  make no entries. A page run or a filtered decode gets a key when a second asker is expected: batches that cut one
-  page, a column in both filter and output, a second scan to which the host gives the file's scope. The format
-  decides, by asking a scope where it would call `cx.read`. Its metadata holds the facts (a page longer than a
-  batch) and a wrong choice costs a slot or a second decode, so no measured rule. **A slot goes away** with its
-  scope, earlier under pressure, or when its next attempt is asked.
-- **Bytes.** A read is keyed by object revision and range in `air`: disjoint spans that are in the air or whose
-  bytes somebody still holds. A reader joins a job to the entries that cover its span and reads only the rest (a
-  span in pieces is copied together once). An entry holds its bytes weakly, so it dies with the items and values
-  that use them, at the scope's end or the watermark; a reader removes the dead it meets, and all of them when the
-  map has doubled. Only the read stage locks `air`, once for a packet: a search, an insert and a removal for each
-  merged read, 0.3 µs (estimate). A read's unit is one span for each column of an item (16 pages); across scans, a
-  cache under `Device` with the same key.
+- **Callbacks, and what each may see.** `Children` (what its node captured when parsed; returns a plan),
+  `Cell::parse` (`with` and its bound inputs), `Codec::open` (the same), `Codec::decode` (opened values, rows,
+  masks), `Evidence` by field path (returns a cell). None sees the query, bounds, stocks, workers or time.
+- **Hidden work becomes declared.** `chunk.rs:64`: a chunk without page index is `unopened`; its refinement walks
+  the page headers into page leaves over the bytes it holds, and decompressing a page is that leaf's `open`.
+  `dictionary.rs:24-25`: the page, its values and its lookup form are three cells, and a leaf names the one it needs.
+- **Not expressible yet.** A leaf that can give codes with a dictionary or plain values offers two alternatives,
+  and the choice is the engine's. Today's `Plan` has no alternative but `refine`. It needs a shape, not a callback.
+- **A wrong key.** A scope is a node found by its path, so nobody names it. On every hit the slot's `Said` must
+  equal the asker's, or the scan ends with both printed. `parse` is a plain function of `with` and its bound
+  inputs, so equal `Said` makes equal values. `rounds/audit.md` compares rows with slots, without, and dropped.
+- **Under a selection.** The engine's key for a decode is the leaves, the rows and `under`: the slot that made
+  the mask. The mask is that slot's value and the decode's input, so one key cannot meet two masks. Another mask
+  over the same rows is another key. What is shared across masks is the opened run, which has none.
+- **Unit.** The engine cuts a column into runs of leaves of about a batch, at legal cuts, the same for every
+  asker. A run inside one region lives in that region's scope, by index: one read, one decode. A piece that
+  crosses a cut lives in the node above, where both sides find it. A million 1K pages are 60,000 runs, held only
+  while in the stocks. A first ask is a lock and a slot in the scope's allocation, 0.1 µs (est.); later, a load.
+- **Bytes.** A read's key is object revision and range, in the file's scope, written by the I/O stage alone. A
+  span that reads in the air or held cover is joined, and only the rest is read. Its slot holds bytes weakly.
+- **Scope and `Region`.** `output.finish` consumes a region, the only way rows close. The watermark is the
+  smallest undelivered row, and the output drops the scopes it has passed. An ask outside a scope's rows is
+  refused. Under pressure a made slot is replaced by its next attempt; so is a failed one that is asked again.
 
 ## Contention
-Shared lines written for each batch in steady state, with a separate reader. "All": every worker writes it (ring
-ends, cursor, output lock). "Two": handed from one worker to the next (item, spans). "Scope": one scope's batches.
+Lines written for a batch in steady state with separate I/O workers. "All": ring ends and the output's lock, once
+a packet. "Handed": slots, the region's scope, the file's reads, written by one worker and then the next. "Scope":
+a lock that one node's batches share. Prices by `lines` at 32 threads: 160, 80, 215 ns. At 64 only "all" rises.
 ```text
-shape  private µs |  all  two  scope | µs for a batch | % of private | single owner at 32, measured
-Large     133     |  2.0   11    0   |      1.2       |     0.9      | 10 to 18 µs held
-Small     185     |  2.0   33    0   |      2.7       |     1.5      | 10 to 17
-Dict      133     |  2.0   11   12   |      2.1       |     1.6      | 18 to 33
-More      135     |  3.2   25    0   |      2.4       |     1.8      | not measured
-Files     5.5     | 0.03    0    0   |      0.01      |     0.2      | resident: a worker keeps its 64 files
-Files     5.5     |  0.1    5    0   |      0.4       |     6.5      | with a reader, and the bytes cost 18 lines more
+shape   private µs | slots  all  handed  scope | µs (est.)  % of private | single owner at 32, measured
+Large      133     |   6    1.0    23      0   |    2.6         2.0      | 10 to 18 µs held
+Small      185     |   3    1.0    11      0   |    1.3         0.7      | 10 to 17
+Dict       133     |   7    1.0    23      4   |    3.6         2.7      | 18 to 33
+More       135     |   9    1.6    40      0   |    4.4         3.2      | not measured
+Files      5.5     |   5   0.03     0      0   |    0.5          9       | a worker keeps its files and reads them itself
+Files      5.5     |   5    0.1    20      0   |    2.1         38       | handed to I/O workers
 ```
-Prices are estimates, not measured: 200 ns for an "all" line, 70 for "two", 80 for "scope". The floor measures them.
-At 64 workers only the "all" lines are written more often: 130,000 times a second on Large, 3% of one line's time.
 
 ## Ordered output, limits, memory, failure, the end
-- **Order.** `finish` puts a range into a map by first row under the output's lock; `next` hands out the entry that
-  starts at the watermark. Unordered scans hand out at once and keep only the ranges, for the watermark.
-- **Limit and end.** The scan ends when the limit is delivered; what is in flight is at most the stocks. `end` is
-  set once, the `EventCount` wakes all, and dropping the scan drops rings, scopes and the parked.
-- **Memory.** The bank is drawn at submit and when an item is taken; the charge lives in the allocation. What the
-  rows at the watermark need is drawn on debt, also through a claim that they wait for.
-- **Failure.** A failed slot keeps its error and attempt; asking for the next attempt retries, read alone. The first
-  failure an item cannot do without ends the scan; under an ordered limit it waits at its rows for its turn.
+- **Order.** `finish` puts a packet's ranges into a map by first row. `next` hands out the range at the watermark
+  and removes empty ones at once. Unordered scans hand out any range and keep the map for the watermark.
+- **Limit and end.** The scan ends when the limit is delivered; exploring stops when the rows before it cover the
+  limit. `end` is set once, the `EventCount` wakes all, and dropping the scan drops rings, scopes and tokens.
+- **Memory.** The bank is drawn when a read is issued and when a value is made; the charge lives in the value.
+  A work whose rows hold the watermark draws on debt, so the head's whole chain is admitted whoever asked first.
+- **Failure.** Retrying is asking again: a new attempt replaces the slot. A failure that rows need is finished at
+  those rows, so it is delivered in its turn and never if a limit ends the scan before it.
 
-## The defect families
-- **A.** 1 to 5: nothing is published outside the slot's section and no event is counted. 6 to 11: one
-  `EventCount`. 12 can still be written by a host whose woken thread does not run; 13 remains as one empty wake.
-- **C.** 36 to 40, 46, 47: no urgency or optional state is stored, and advice has no `ask`. 33, 41, 43, 44: late,
-  not lost. 37: a failed attempt is replaced. 48: a retry is read alone. 42 and 45 are format logic and remain.
-- **D.** 49, 50, 69, 70: no urgency. 51 to 53: no shared check of bounds. 59 to 62: nothing is registered that
-  could stay behind. 64 to 68: the second asker finds `Making` or `Made`. 54, 55: time, bounded by the stocks.
-- **K.** 239 to 243, 248 to 250: no watchers, counts or inboxes. 244 to 247: no urgency or epoch of eligibility.
-  251 is the one to watch: only "a claim holder never parks" and debt through claims exclude it.
-- **L.** 252, 253: one lock at a time, and a slot's section calls nothing. 254 to 257: the waiter is the item.
-  258: attempts. 259: one charge for one allocation. 260: holding is `Arc`. 261, 262: each item judges itself.
+## The defect families and the rulings
+- **A.** 1 to 5: nothing is published outside a slot's section and no event is counted. 6 to 11: one
+  `EventCount`. 12 can still be written by a host whose woken thread does not run. 13 remains as one empty wake.
+- **C.** 36 to 40, 46, 47: no urgency or optional state is stored. 33, 41, 43, 44: proofs and failures act on rows
+  on arrival. 37, 48: an attempt is a new slot, read alone. 42 and 45 are the engine's descent and remain.
+- **D.** 49, 50, 69, 70: no urgency. 51 to 53: bounds are rechecked by each work. 59 to 62: nothing is registered
+  that could stay behind. 64 to 68: a second asker finds the slot. 54, 55: time, bounded by the stocks.
+- **K.** 239 to 243, 248 to 250: no watchers, counts or inboxes. 244 to 247: no epoch of eligibility. 251: debt
+  goes by the rows of the work, and refused work stands aside.
+- **L.** 252, 253: one lock at a time, and a slot's section calls nothing. 254 to 257: the waiter is a token.
+  258: attempts. 259: one charge for one value. 260: holding is `Arc`. 261, 262: each work is judged when it runs.
+- **Rulings.** 1: a worker holds no work between turns. 2: `refused`, and debt by rows. 3: a work waits for its
+  own inputs only. 4: register, then look. 5: the engine calls the recipe, and no API takes a value. 6: a split is
+  `Region::split`, and both halves ask the same keys. 7: smallest undelivered row. 8: no reference to a parent.
 
 ## What stays, and who sees what
 Of `scandal-next-core`: the bank's memory, debt and charges; the scripts, every-order driver and random scans, run
-against `Scan::turn`; and the owner as oracle, which must agree on rows and failures. Its indexes, wake rule and
-slots go. A format author writes `explore`, `Run::step` and `Work`s and names scopes: no lock, wake, count or
-urgency. A host makes the scan with a bank and a device, calls `turn`, parks on `Idle`, feeds `landed`, pulls `next`.
+against `Scan::turn`; and the owner as oracle, which must agree on rows and failures. A format author writes a
+`Plan`. A host makes the scan with a bank and a device, calls `turn`, parks on `Idle`, feeds `landed`, pulls `next`.
 
 ## The experiment that could refute it, and the order
-In `examples/lock`: rings of packets, scopes with slots, read jobs and the output map behind the same shapes, raw
-control and `quiet.sh` sessions, roles fixed by hand (1 explorer, 2 readers, the rest work); 400 lines, no policy.
-**Refuted if at 32 workers with a device thread it keeps under 95% on Large, Small, Dict or More, or under 90% on
-resident Files.** Then: (1) that floor; (2) the rule of choice in the same harness, within 2% of the best fixed
-roles on each shape, with a stalled device and a filter that passes 1%; (3) `Scope`, `Claim`, `Item`, `ReadJob` and
-`turn` as the sans-IO core under the scripts and the oracle; (4) output, watermark, bank; (5) Parquet; (6) hosts.
+`examples/floor`: scopes, slots and tokens for every read and piece of work, rings of packets, the file's reads
+and the output map, behind the shapes and raw control of `examples/lock` in `quiet.sh` sessions, roles fixed by
+hand. **Refuted if at 32 workers with a device thread it keeps under 95% on Large, Small, Dict or More, or under
+90% on resident Files.** Then: (1) that floor; (2) the referee's rule in it; (3) `Scope`, `Slot`, `Token` and
+`turn` as the sans-IO core under the scripts and the oracle; (4) the descent over `Plan`; (5) Parquet; (6) hosts.
