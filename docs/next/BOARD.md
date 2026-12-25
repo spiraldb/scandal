@@ -937,3 +937,9 @@ Every measurement or review that contradicts what the design predicts gets an an
 | 19 of 3,000 cases read bytes twice although gaps are off | nothing is read twice | open |
 | TPC-H Q18 reads 51 MB where others read 35 to 38 | the same columns | open, column statistics suspected |
 | Smaller batches cost 14 to 28% more CPU on unpaged strings | the same rows, the same decode | cutting repeats per page work, see `rounds/pqonce.md` |
+
+## D54: queues, adaptive workers and keyed work are requirements
+
+The project's owner designed the engine around queues whose lengths and drain speeds tell each worker what to push, around workers that keep a role, and around idempotency keys for byte ranges and decode work. D25's last sentence, D37 and D30 replaced these with constants, a fixed order and work without identity, and D49's core went further that way. That was the orchestrator's error. D54 takes precedence over all four. The brief is [queues-brief.md](queues-brief.md).
+
+The core of D51 stops at its own stop rule: at 32 workers it keeps 31 to 35% on the dictionary shape where 85% was required, and `h` is 1.1 to 6.5 us where 0.3 was allowed. Its tests, scenarios and world stay as the check of whatever replaces it.
