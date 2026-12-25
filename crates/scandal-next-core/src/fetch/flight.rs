@@ -14,7 +14,7 @@ pub(super) struct Returns {
     pub bank: Budget,
     pub scan: ScanId,
     sleep: Arc<EventCount>,
-    dropped: Mutex<Vec<Read>>,
+    dropped: Mutex<Vec<(usize, Read)>>,
 }
 
 impl Returns {
@@ -23,17 +23,18 @@ impl Returns {
         Self { bank, scan, sleep, dropped: Mutex::new(vec![]) }
     }
 
-    pub fn take(&self) -> Vec<Read> {
+    pub fn take(&self) -> Vec<(usize, Read)> {
         std::mem::take(&mut *self.dropped.lock().counted().unwrap())
     }
 
-    pub fn flight(self: &Arc<Self>, read: Read) -> Flight {
-        Flight { read: Some(read), returns: self.clone() }
+    pub fn flight(self: &Arc<Self>, object: usize, read: Read) -> Flight {
+        Flight { object, read: Some(read), returns: self.clone() }
     }
 }
 
 /// Read-only access to the seam token, consumed by Reads::land or reported on drop.
 pub struct Flight {
+    object: usize,
     read: Option<Read>,
     returns: Arc<Returns>,
 }
@@ -44,9 +45,9 @@ impl Deref for Flight {
 }
 
 impl Flight {
-    pub(super) fn finish(mut self, owner: &Arc<Returns>) -> Read {
+    pub(super) fn finish(mut self, owner: &Arc<Returns>) -> (usize, Read) {
         assert!(Arc::ptr_eq(owner, &self.returns), "flight belongs to another scan");
-        self.read.take().unwrap()
+        (self.object, self.read.take().unwrap())
     }
 }
 
@@ -58,7 +59,7 @@ impl Drop for Flight {
                 bank.account(self.returns.scan).landed(&mut vec![]);
                 bank.give(read.span.len() as usize, &mut vec![]);
             }
-            self.returns.dropped.lock().counted().unwrap().push(read);
+            self.returns.dropped.lock().counted().unwrap().push((self.object, read));
             self.returns.sleep.signal();
         }
     }

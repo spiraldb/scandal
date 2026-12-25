@@ -1,4 +1,5 @@
 use super::*;
+use scandal_next_core::Estimate;
 use super::super::{policy, selection::File};
 
 impl Trial {
@@ -8,23 +9,25 @@ impl Trial {
             Remake(true) => release(seed),
             Rate(bytes_first) => {
                 let (latency, bandwidth) = policy::link(seed);
-                let mut link = Link::new(latency * 1000, bandwidth * 1_000_000);
+                let link = Link::new(Estimate { latency_ns: latency * 1000, bytes_per_s: bandwidth * 1_000_000 });
+                let mut now = 0;
                 let mut log = Log::default();
                 for (bytes, micros) in policy::samples(bytes_first) {
-                    link.observe(bytes, micros * 1000);
-                    log.prices.push(link.bytes_per_second);
+                    link.land(bytes, now, now + micros * 1000);
+                    now += micros * 1000;
+                    log.prices.push(link.estimate().bytes_per_s);
                 }
                 log.end = Some(Ok(()));
                 log
             }
             RoundTrip => {
                 let (latency, bandwidth) = policy::link(seed);
-                let link = Link::new(latency * 1000, bandwidth * 1_000_000);
+                let prior = Estimate { latency_ns: latency * 1000, bytes_per_s: bandwidth * 1_000_000 };
                 let mut log = Log::default();
                 for drain in [bandwidth / 4, bandwidth * 4] {
                     let plan = Plan::batch(1, Cell::new([], |_| ready(1)));
                     let bank = Arc::new(Mutex::new(Bank::new(0,0)));
-                    let scan = Scan::configured(plan, bank, None, true, Config { link, ..Config::default() });
+                    let scan = Scan::configured(plan, bank, None, true, Config { link: Arc::new(Link::new(prior)), ..Config::default() });
                     let mut worker = Worker::new(0);
                     let mut now = 0;
                     while scan.turn(&mut worker, now, &mut Disk::default()) == Turned::Did {

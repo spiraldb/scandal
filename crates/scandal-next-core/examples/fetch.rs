@@ -94,7 +94,7 @@ fn run(w: usize, n: usize, objects: usize) {
     let make = |p: usize| std::array::from_fn::<_, 16, _>(|j| {
         let i = 16*p+j;
         let at = (i/objects) as u64 * 16;
-        (Span::new(&sources[i%objects], at..at+8), i as u64, User(i as u64))
+        (Span::new(&sources[i%objects], at..at+8), User(i as u64))
     });
     thread::scope(|scope| {
         let mut handles = vec![];
@@ -119,7 +119,7 @@ fn run(w: usize, n: usize, objects: usize) {
                 };
                 let start = on_core();
                 for packet in incoming {
-                    let flights = t.issue(packet, None, 1);
+                    let flights = t.issue(packet, |_| false, 1);
                     assert_eq!(flights.len(), 16);
                     for f in flights {
                         let object = usize::from_le_bytes(f.span.source.object().try_into().unwrap());
@@ -130,10 +130,25 @@ fn run(w: usize, n: usize, objects: usize) {
                 }
                 core += on_core()-start;
             }
-            let start = on_core();
-            drop(t);
-            core += on_core()-start;
         });
+        #[cfg(feature = "counts")]
+        {
+            let mut prices = None;
+            let publication = measure(|| prices = Some(t.snapshot(2)));
+            let prices = prices.unwrap();
+            let query = measure(|| {
+                for source in &sources {
+                    let span = Span::new(source, 4..12);
+                    assert_eq!(prices.cost(&[span]), 4);
+                }
+            });
+            println!("snapshot requests={n} alloc={} locks={} quotes={} alloc={} locks={}",
+                     publication[0], publication[1], objects, query[0], query[1]);
+            assert_eq!(query, [0;3]);
+        }
+        let teardown = measure(|| drop(t));
+        core += teardown[2];
+        for (total, extra) in sum.iter_mut().zip(teardown) { *total += extra; }
         for h in handles {
             for (s, x) in sum.iter_mut().zip(h.join().unwrap()) { *s += x; }
         }

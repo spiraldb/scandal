@@ -11,7 +11,7 @@ pub mod fields;
 mod handle;
 mod region;
 mod ledger;
-pub mod link;
+pub use scandal_next_core::link;
 pub mod selection;
 pub mod plan;
 mod policy;

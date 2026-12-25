@@ -7,15 +7,16 @@ pub(super) fn link(seed: u64) -> (u64, u64) {
     (1 + r.pick(50_000) as u64, 100 + r.pick(3_900) as u64) // µs, bytes/µs
 }
 
-// Trial inputs, not production tuning. Test immediately below and exactly
-// on each boundary, with neither individual sample large enough by itself.
-const BYTES: u64 = 2 << 20;
+// Trial inputs, not production tuning. Test below and exactly
+// on each boundary, with no individual sample large enough by itself.
+const BYTES: u64 = 1 << 20;
 const MICROS: u64 = 1_000;
 
-pub(super) fn samples(bytes_first: bool) -> [(u64, u64); 3] {
-    let (bytes, time) = if bytes_first { (BYTES, 512) } else { (64_000, MICROS) };
-    let unit = bytes / time;
-    [(unit, 1), (bytes - 2 * unit, time - 2), (unit, 1)]
+pub(super) fn samples(bytes_first: bool) -> [(u64, u64); 4] {
+    // Four durations exactly representable by the packed window.
+    let (unit, times) = if bytes_first { (4096, [128, 64, 32, 32]) }
+                        else { (64, [512, 256, 192, 40]) };
+    times.map(|us| (unit * us, us))
 }
 
 pub(super) fn run(t: Trial, seed: u64, broken: bool) -> Log {
@@ -53,7 +54,7 @@ pub(super) fn check(t: Trial, seed: u64, log: &Log) -> Check {
         Trial::Rate(bytes_first) => {
             let prior = bandwidth * 1_000_000;
             let measured = if bytes_first { 4_096_000_000 } else { 64_000_000 };
-            if log.prices != [prior, prior, measured] {
+            if log.prices != [prior, prior, prior, measured] {
                 return Err("rate changed at wrong threshold");
             }
         }

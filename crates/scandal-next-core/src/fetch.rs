@@ -2,6 +2,8 @@
 //! out before calling scopes. No lookup or lock on a decoder's path.
 mod flight;
 mod issue;
+mod prices;
+pub use prices::Prices;
 #[cfg(test)]
 mod tests;
 
@@ -9,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::{Budget, Counted, Link, ScanId, Teller};
+use crate::{Budget, Counted, Estimate, Link, ScanId, Teller};
 use crate::seam::{Buffer, Failure, Kinds, Read, Source};
 pub use flight::Flight;
 use flight::Returns;
@@ -21,7 +23,6 @@ pub trait Waiter: Clone + Send {
 
 struct Request<W> {
     waiter: W,
-    row: u64,
     bytes: Range<u64>,
     missing: usize,
 }
@@ -57,28 +58,24 @@ pub struct Reads<K: Kinds, W: Waiter> {
     requests: Vec<Option<Request<W>>>,
     holes: Vec<Hole>,
     ready: VecDeque<Answer<K,W>>,
-    link: Link,
-    elapsed: u128,
-    samples: u64,
+    link: Arc<Link>,
+    ticket: u64,
     gaps: u64,
     resident: usize,
 }
 
 impl<K: Kinds, W: Waiter> Reads<K,W> {
-    pub fn new(bank: Budget, scan: ScanId, link: Link) -> Self {
+    pub fn new(bank: Budget, scan: ScanId, link: impl Into<Arc<Link>>) -> Self {
         Self {
             returns: Arc::new(Returns::new(bank, scan)),
             numbers: HashMap::new(), objects: vec![], free: vec![],
             requests: vec![], holes: vec![], ready: VecDeque::new(),
-            link, elapsed: 0, samples: 0, gaps: 0, resident: 0,
+            link: link.into(), ticket: 0, gaps: 0, resident: 0,
         }
     }
 
-    pub fn link(&self) -> Link { self.link }
-    pub fn mean_ns(&self) -> u64 {
-        if self.samples == 0 { self.link.latency_ns }
-        else { (self.elapsed / self.samples as u128) as u64 }
-    }
+    pub fn link(&self) -> Estimate { self.link.estimate() }
+    pub fn mean_ns(&self) -> u64 { self.link.mean_ns(1) }
     pub fn gap_bytes(&self) -> u64 { self.gaps }
     pub fn refused(&self) -> bool { !self.holes.is_empty() }
 
@@ -88,36 +85,41 @@ impl<K: Kinds, W: Waiter> Reads<K,W> {
     }
 
     pub fn land(&mut self, flight: Flight, bytes: Result<K::Bytes,K::Error>, now_ns: u64) {
-        let read = flight.finish(&self.returns);
-        let ns = now_ns.saturating_sub(read.issued_ns);
-        self.elapsed += ns as u128;
-        self.samples += 1;
+        let (object, read) = flight.finish(&self.returns);
         let result = match bytes {
             Ok(b) if b.len() as u64 == read.span.len() => {
-                self.link.observe(read.span.len(), ns);
+                self.link.land(read.span.len(), read.issued_ns, now_ns);
                 Ok(b)
             }
             Ok(_) => Err(Failure::Short(read.span.clone())),
             Err(e) => Err(Failure::Format(e)),
         };
-        self.settle(read, result);
+        self.settle(object, read, result);
     }
 
     fn drain_drops(&mut self) {
-        for read in self.returns.take() {
+        for (object, read) in self.returns.take() {
             let error = Failure::Dropped(read.span.clone());
-            self.settle(read, Err(error));
+            self.settle(object, read, Err(error));
         }
     }
 
-    fn settle(&mut self, read: Read, result: Result<K::Bytes,Failure<K>>) {
+    fn settle(&mut self, object: usize, read: Read, result: Result<K::Bytes,Failure<K>>) {
         let size = read.span.len() as usize;
-        if !matches!(result, Err(Failure::Dropped(_))) {
+        {
             let mut bank = self.returns.bank.lock().counted().unwrap();
-            bank.account(self.returns.scan).landed(&mut vec![]);
-            if result.is_err() { bank.give(size, &mut vec![]); }
+            let ended = bank.ended(self.returns.scan);
+            // A silent drop already returned both slot and memory.
+            if !matches!(result, Err(Failure::Dropped(_))) {
+                bank.account(self.returns.scan).landed(&mut vec![]);
+                if ended || result.is_err() { bank.give(size, &mut vec![]); }
+            }
+            if ended {
+                drop(bank);
+                self.objects[object].map.remove(&read.span.bytes.start);
+                return;
+            }
         }
-        let object = read.ticket as usize;
         let map = &mut self.objects[object].map;
         let at = read.span.bytes.start;
         match result {
@@ -128,6 +130,7 @@ impl<K: Kinds, W: Waiter> Reads<K,W> {
                         self.ready.push_back((q.waiter, Err(e.clone())));
                     }
                 }
+                self.trim_pending();
             }
             Ok(data) => {
                 self.resident += size;
@@ -174,6 +177,16 @@ impl<K: Kinds, W: Waiter> Reads<K,W> {
         self.ready.push_back((q.waiter.clone(), Ok(bytes)));
     }
 
+    // One place to retire demand, whether the last edge died with its
+    // scope or another piece of the same request failed.
+    fn trim_pending(&mut self) {
+        if self.holes.is_empty() { return; }
+        self.holes.retain(|h| self.requests[h.id].as_ref().is_some_and(|q| q.waiter.live()));
+        if self.holes.is_empty() {
+            self.returns.bank.lock().counted().unwrap().account(self.returns.scan).withdraw(&mut vec![]);
+        }
+    }
+
     /// Reclaim idle backings before borrowing. Also useful when other work
     /// needs credit. Flights stay indexed even if every user has left.
     pub fn evict(&mut self) -> usize {
@@ -186,7 +199,7 @@ impl<K: Kinds, W: Waiter> Reads<K,W> {
             }
         }
         self.ready.retain(|(w,_)| w.live());
-        self.holes.retain(|h| self.requests[h.id].is_some());
+        self.trim_pending();
         let mut freed = 0;
         for object in &mut self.objects {
             object.map.retain(|&start, e| {
@@ -201,7 +214,8 @@ impl<K: Kinds, W: Waiter> Reads<K,W> {
         }
         self.resident -= freed;
         if freed != 0 {
-            self.returns.bank.lock().counted().unwrap().give(freed, &mut vec![]);
+            let mut bank = self.returns.bank.lock().counted().unwrap();
+            bank.give(freed, &mut vec![]);
         }
         freed
     }
@@ -209,6 +223,8 @@ impl<K: Kinds, W: Waiter> Reads<K,W> {
 
 impl<K: Kinds, W: Waiter> Drop for Reads<K,W> {
     fn drop(&mut self) {
-        self.returns.bank.lock().counted().unwrap().give(self.resident, &mut vec![]);
+        let mut bank = self.returns.bank.lock().counted().unwrap();
+        bank.account(self.returns.scan).withdraw(&mut vec![]);
+        bank.give(self.resident, &mut vec![]);
     }
 }
