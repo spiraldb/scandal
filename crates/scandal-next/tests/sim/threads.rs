@@ -16,7 +16,7 @@ use crate::table::Rng;
 
 /// Rings that nobody has answered yet.
 #[derive(Default)]
-struct Bell { merge: bool, rings: Mutex<usize>, heard: Condvar }
+struct Bell { merge: bool, rings: Mutex<usize>, woken: AtomicU64, heard: Condvar }
 
 impl Bell {
     fn ring(&self) {
@@ -32,6 +32,7 @@ impl Bell {
             if self.heard.wait_for(&mut rings, Duration::from_secs(10)).timed_out() {
                 return false;
             }
+            self.woken.fetch_add(1, SeqCst);
         }
         *rings -= 1;
         true
@@ -44,6 +45,7 @@ struct Host<'a> {
     out: Mutex<Outcome>,
     cancelled: AtomicBool,
     steps: AtomicU64,
+    empty: AtomicU64,
 }
 
 impl Host<'_> {
@@ -121,7 +123,7 @@ pub fn run(engine: &dyn Engine, setup: Setup, ctx: &mut ExecutionCtx) -> Outcome
         Arc::new(move |wake| if wake == Wake::Reads && readers > 0 { reading.ring() } else { stepping.ring() })
     });
     let left = AtomicUsize::new(workers);
-    let host = Host { engine, setup: Mutex::new(setup), out: Mutex::default(), cancelled: AtomicBool::new(false), steps: AtomicU64::new(0) };
+    let host = Host { engine, setup: Mutex::new(setup), out: Mutex::default(), cancelled: AtomicBool::new(false), steps: AtomicU64::new(0), empty: AtomicU64::new(0) };
     std::thread::scope(|scope| {
         for _ in 0..readers {
             let mut rng = Rng::new(rng.next());
@@ -140,6 +142,7 @@ pub fn run(engine: &dyn Engine, setup: Setup, ctx: &mut ExecutionCtx) -> Outcome
             scope.spawn(move || {
                 while let Some(progress) = host.step(&mut ctx) {
                     let read = readers == 0 && host.read(most, &mut rng);
+                    host.empty.fetch_add(u64::from(matches!(progress, Progress::Idle)), SeqCst);
                     match progress {
                         Progress::Batch(batch) => host.out.lock().batches.push(batch),
                         Progress::Idle if !read && !stepping.wait() => host.fault("hang: a worker is idle and nothing wakes it".into()),
@@ -156,6 +159,8 @@ pub fn run(engine: &dyn Engine, setup: Setup, ctx: &mut ExecutionCtx) -> Outcome
     });
     let mut out = host.out.into_inner();
     out.steps = host.steps.into_inner();
+    out.empty = host.empty.into_inner();
+    out.woken = stepping.woken.load(SeqCst);
     out.cancelled = host.cancelled.into_inner();
     out.batches.sort_by_key(|batch| batch.sequence);
     out.engine = engine.stats();

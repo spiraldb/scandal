@@ -461,7 +461,7 @@ fn run_cases(host: Host, default: u64) {
         }
     }));
     let mut failures: BTreeMap<String, Vec<(u64, String)>> = BTreeMap::new();
-    let mut totals = [0_u64; 7];
+    let mut totals = [0_u64; 9];
     let (mut waste_differs, mut reread, mut reparsed) = (vec![], vec![], vec![]);
     // Cases are independent, so running several at once does not change any of them.
     let next = AtomicU64::new(start);
@@ -485,7 +485,7 @@ fn run_cases(host: Host, default: u64) {
             Ok(report) => {
                 let out = report.outcome;
                 let empty = report.expected == 0;
-                let add = [1, out.error.is_some().into(), out.cancelled.into(), empty.into(), out.reads_failed.min(1), out.reads, out.steps];
+                let add = [1, out.error.is_some().into(), out.cancelled.into(), empty.into(), out.reads_failed.min(1), out.reads, out.steps, out.empty, out.woken];
                 totals.iter_mut().zip(add).for_each(|(t, x)| *t += x);
                 // The probe counts bytes once however often they are used, so what is parsed again looks wasted.
                 // It cannot tell lent bytes from those that were read.
@@ -509,8 +509,8 @@ fn run_cases(host: Host, default: u64) {
         let key = format!("{at} {}", text.chars().take_while(|c| !c.is_ascii_digit()).take(120).collect::<String>());
         failures.entry(key).or_default().push((seed, error));
     }
-    let [ok, errors, cancelled, empty, failed, reads, steps] = totals;
-    println!("{ok} of {count} cases passed: {errors} with an error, {failed} with a failed read, {cancelled} cancelled, {empty} with no eligible row; {reads} reads, {steps} steps");
+    let [ok, errors, cancelled, empty, failed, reads, steps, idle, woken] = totals;
+    println!("{ok} of {count} cases passed: {errors} with an error, {failed} with a failed read, {cancelled} cancelled, {empty} with no eligible row; {reads} reads, {steps} steps, {idle} of them empty, {woken} wakes");
     println!("waste counters differ in {} cases, first {:?}", waste_differs.len(), waste_differs.iter().take(5).collect::<Vec<_>>());
     println!("bytes read twice in {} cases, first {:?}", reread.len(), reread.iter().take(5).collect::<Vec<_>>());
     println!("metadata parsed twice in {} cases, first {:?}", reparsed.len(), reparsed.iter().take(5).collect::<Vec<_>>());

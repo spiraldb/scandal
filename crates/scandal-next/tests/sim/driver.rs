@@ -142,6 +142,9 @@ pub struct Outcome {
     /// Parked until another worker did something.
     pub stalled_other: u64,
     pub steps: u64,
+    /// Steps that found nothing to do, and times a sleeping thread was woken. Of the threaded host only.
+    pub empty: u64,
+    pub woken: u64,
     pub reads: u64,
     pub bytes: u64,
     /// Bytes read that never reached a codec or parser that finished.

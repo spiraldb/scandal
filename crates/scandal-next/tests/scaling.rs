@@ -178,6 +178,83 @@ fn scan(plan: &Arc<Plan>, data: &Arc<Vec<ByteBuffer>>, threads: usize, host: Hos
     (cost, cuts)
 }
 
+/// What the notifications of one scan come to: calls into the host, times a thread left its sleep, steps,
+/// and steps that found nothing to do.
+#[derive(Clone, Copy, Debug, Default)]
+struct Wakes { notified: u64, woken: u64, steps: u64, empty: u64 }
+
+/// Reads take a while, on threads of their own, so workers sleep.
+fn wakes(plan: &Arc<Plan>, data: &Arc<Vec<ByteBuffer>>, threads: usize) -> Wakes {
+    let session = scandal::session::new_scan_session();
+    let start = Instant::now();
+    let clock = Arc::new(move || start.elapsed().as_nanos() as u64);
+    let config = Config { workers: threads, memory: 1 << 30, lookahead: Lookahead::Adaptive, clock, link: LinkEstimate::LOCAL_DISK };
+    let query = Query {
+        conditions: Arc::new(Conditions::compile(&root(), None, &session).unwrap()),
+        projection: (0..COLUMNS).map(FieldOrdinal).collect(),
+        ordered: false,
+        limit: None,
+    };
+    let scan = Scan::open(Arc::clone(plan), query, config).unwrap();
+    let [notified, woken, steps, empty] = std::array::from_fn(|_| Arc::new(AtomicU64::new(0)));
+    let signal = Arc::new((Mutex::new(0_usize), Condvar::new()));
+    let (notify, count) = (Arc::clone(&signal), Arc::clone(&notified));
+    scan.set_wake(Arc::new(move |_| {
+        count.fetch_add(1, Relaxed);
+        *notify.0.lock() += 1;
+        notify.1.notify_one();
+    }));
+    let (send, queue) = std::sync::mpsc::channel::<Read>();
+    let queue = Mutex::new(queue);
+    std::thread::scope(|scope| {
+        for _ in 0..16 {
+            scope.spawn(|| loop {
+                let Ok(read) = queue.lock().recv() else { break };
+                std::thread::sleep(std::time::Duration::from_micros(100));
+                let from = read.span.offset as usize;
+                scan.complete(read.id, Ok(data[read.span.object as usize].slice(from..from + read.span.len as usize)));
+            });
+        }
+        for _ in 0..threads {
+            let (send, mut ctx) = (send.clone(), ExecutionCtx::new(session.clone()));
+            let (scan, signal, woken, steps, empty) = (&scan, &signal, &woken, &steps, &empty);
+            scope.spawn(move || loop {
+                let progress = scan.step(&mut ctx).unwrap();
+                steps.fetch_add(1, Relaxed);
+                scan.take_reads(16).into_iter().for_each(|read| send.send(read).unwrap());
+                match progress {
+                    Progress::Done => break,
+                    Progress::Idle => {
+                        empty.fetch_add(1, Relaxed);
+                        let mut now = signal.0.lock();
+                        while *now == 0 {
+                            signal.1.wait(&mut now);
+                            woken.fetch_add(1, Relaxed);
+                        }
+                        *now -= 1;
+                    }
+                    _ => {}
+                }
+            });
+        }
+        drop(send);
+    });
+    let [notified, woken, steps, empty] = [notified, woken, steps, empty].map(|count| count.load(Relaxed));
+    Wakes { notified, woken, steps, empty }
+}
+
+#[test]
+#[ignore = "prints a table"]
+fn what_notifications_cost() {
+    let data: Arc<Vec<_>> = Arc::new((0..COLUMNS).map(|_| ByteBuffer::zeroed(ROWS as usize * 4)).collect());
+    for (name, group, page) in [("128K, 16K", 128 << 10, 16 << 10), ("8K, 8K", 8 << 10, 8 << 10)] {
+        for threads in [1, 8, 32] {
+            let runs: Vec<_> = (0..3).map(|_| wakes(&plan(group, page), &data, threads)).collect();
+            println!("{name:<10} {threads:>2} workers {runs:?}");
+        }
+    }
+}
+
 /// Opens and decodes the pages of the same batches and builds the same output.
 fn direct(data: &[ByteBuffer], page: u64, threads: usize, cuts: &Cuts) -> Cost {
     let next = AtomicUsize::new(0);
