@@ -6,6 +6,7 @@ mod host;
 #[cfg(all(loom, feature = "loom"))]
 mod models;
 mod pruning;
+mod slots;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering::*};

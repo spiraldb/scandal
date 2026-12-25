@@ -116,7 +116,7 @@ pub struct Reads {
     /// Only slots may be locked while this is, and the cells, by a slot whose last user goes meanwhile.
     inner: Mutex<Inner>,
     pub cells: Mutex<Cells>,
-    /// Asked for and not opened yet: registered, in flight or arrived.
+    /// Asked for and not opened yet: registered, in flight, or arrived for somebody who wants them.
     pending: AtomicUsize,
     /// The part of `pending` that some batch or refinement cannot do without.
     required: AtomicUsize,

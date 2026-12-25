@@ -97,7 +97,9 @@ pub enum Until {
 impl State {
     /// Follows a change of the inputs or the urgency.
     fn recount(&mut self, tally: &mut Tally) {
-        let bytes = |deps: &Deps| deps.iter().map(Dep::bytes).sum::<usize>();
+        // What is here is no work for anyone until somebody wants it.
+        let counts = |dep: &&Dep| self.urgency.is_some() || dep.is_missing();
+        let bytes = |deps: &Deps| deps.iter().filter(counts).map(Dep::bytes).sum::<usize>();
         let inputs = bytes(&self.inputs);
         let required = if self.urgency.is_some_and(|urgency| urgency.class == Class::Required) { inputs } else { 0 };
         let pending = inputs + bytes(&self.likely);
@@ -214,6 +216,7 @@ impl Slot {
         };
         *here = Some(bytes);
         if i >= inputs {
+            state.recount(tally);
             return;
         }
         state.missing -= 1;
@@ -226,7 +229,7 @@ impl Slot {
             // Kept for whoever asks next, even if nobody gets to parse it, so it is no batch's runway.
             state.urgency = None;
             state.recount(tally);
-            self.weigh(state.pending, tally);
+            self.weigh(state.inputs.iter().chain(&state.likely).map(Dep::bytes).sum(), tally);
             self.reads.keep(self);
         }
     }
