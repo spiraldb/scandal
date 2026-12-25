@@ -192,31 +192,3 @@ impl View {
 
 #[cfg(all(test, not(loom)))]
 mod tests;
-
-/// Host estimates and accumulated transfer samples, independent of CPU drain.
-#[derive(Clone, Copy, Default)]
-pub struct Link {
-    pub latency_ns: u64,
-    pub bytes_per_second: u64,
-    bytes: u64,
-    ns: u64,
-}
-
-impl Link {
-    pub fn new(latency_ns: u64, bytes_per_second: u64) -> Self {
-        Self { latency_ns, bytes_per_second, ..Self::default() }
-    }
-
-    pub fn trip_bytes(&self) -> u64 {
-        (self.latency_ns as u128 * self.bytes_per_second as u128 / 1_000_000_000) as u64
-    }
-
-    pub fn observe(&mut self, bytes: u64, ns: u64) {
-        if ns == 0 { return; }
-        self.bytes = self.bytes.saturating_add(bytes);
-        self.ns = self.ns.saturating_add(ns);
-        if self.bytes >= 2 << 20 || self.ns >= 1_000_000 {
-            self.bytes_per_second = (self.bytes as u128 * 1_000_000_000 / self.ns as u128) as u64;
-        }
-    }
-}

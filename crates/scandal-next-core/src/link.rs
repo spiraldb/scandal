@@ -10,19 +10,24 @@ use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 const WINDOW: usize = 8;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Estimate {
     pub latency_ns: u64,
     pub bytes_per_s: u64,
 }
 
 impl Estimate {
+    pub(crate) fn gap_limit(self) -> u64 {
+        self.round_trip_bytes().min(65536)
+    }
+
     pub fn round_trip_bytes(self) -> u64 {
         let bytes = u128::from(self.latency_ns) * u128::from(self.bytes_per_s) / 1_000_000_000;
         bytes.min(u128::from(u64::MAX)) as u64
     }
 }
 
+#[derive(Default)]
 pub struct Link {
     prior: Estimate,
     next: AtomicUsize,
@@ -52,6 +57,22 @@ impl Link {
         let sample = (landed_ns / 1000 << 32) | (pack(landed_ns - issued_ns) << 16) | pack(bytes);
         let slot = self.next.fetch_add(1, Relaxed) % WINDOW;
         self.samples[slot].store(sample, Relaxed);
+    }
+
+    /// Queue cover includes transfer and queueing, unlike base latency.
+    /// Use the same rolling observations, even before a rate can be fitted.
+    pub fn mean_ns(&self, wave: usize) -> u64 {
+        if self.next.load(Relaxed) < wave { return self.prior.latency_ns; }
+        let mut sum = 0.;
+        let mut count = 0;
+        for slot in &self.samples {
+            let sample = slot.load(Relaxed);
+            if sample != 0 {
+                sum += unpack(sample >> 16);
+                count += 1;
+            }
+        }
+        if count == 0 { self.prior.latency_ns } else { (sum / count as f64) as u64 }
     }
 
     /// Call once per scheduling decision. Assume the last window spans less

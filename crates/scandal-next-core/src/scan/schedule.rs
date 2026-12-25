@@ -2,40 +2,34 @@
 //! their ready tokens and new requests before handing them to the rings.
 use crate::Counted;
 use std::mem;
+use std::sync::Arc;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::{Device, Request, Scan, Token};
-use crate::stage::{Link, Marks, Role, View};
-use crate::SleepKey;
+use crate::stage::{Marks, Role, View};
+use crate::{Link, SleepKey};
 
 pub struct Config {
     pub workers: usize,
     pub move_ns: u64,
     pub batch_ns: u64,
-    pub link: Link,
+    pub link: Arc<Link>,
 }
 
 impl Default for Config {
-    fn default() -> Self { Self { workers: 1, move_ns: 0, batch_ns: 1_000_000, link: Link::default() } }
+    fn default() -> Self { Self { workers: 1, move_ns: 0, batch_ns: 1_000_000, link: Arc::default() } }
 }
 
 pub(crate) struct Policy {
     pub config: Config,
     pub flying: AtomicU64,
-    pub arrivals: AtomicU64,
-    pub elapsed: AtomicU64,
     pub failures: AtomicU64,
 }
 
 impl Policy {
     pub fn new(config: Config) -> Self {
-        Self { config, flying: 0.into(), arrivals: 0.into(), elapsed: 0.into(), failures: 0.into() }
-    }
-
-    fn flight(&self) -> u64 {
-        let n = self.arrivals.load(Relaxed);
-        if n < self.config.workers as u64 { self.config.link.latency_ns } else { self.elapsed.load(Relaxed)/n }
+        Self { config, flying: 0.into(), failures: 0.into() }
     }
 }
 
@@ -83,7 +77,7 @@ impl Worker {
 }
 
 impl Scan {
-    pub fn trip_bytes(&self) -> u64 { self.policy.config.link.trip_bytes() }
+    pub fn trip_bytes(&self) -> u64 { self.policy.config.link.estimate().round_trip_bytes() }
 
     pub fn take_wakes(&self) -> u64 { self.sleep.take_wakes() }
 
@@ -100,7 +94,7 @@ impl Scan {
         let cpu = if exact { self.cpu.len() as u64 } else { sample.stock() };
         let landed = if exact { self.landed.len() as u64 } else { self.landed.sample().stock() };
         let reads = if exact { self.io.len() as u64 } else { self.io.sample().stock() };
-        let issue = Marks::new(self.policy.flying.load(Relaxed) + landed + cpu, w, gap, self.policy.flight(), c.move_ns);
+        let issue = Marks::new(self.policy.flying.load(Relaxed) + landed + cpu, w, gap, c.link.mean_ns(w), c.move_ns);
         let window = issue.high_ns.div_ceil(gap).max(if self.items() > 1 { 16*w as u64 } else { w as u64 });
         let out = self.output.lock().counted().unwrap();
         let head = out.live.keys().next()?;
