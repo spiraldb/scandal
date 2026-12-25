@@ -48,7 +48,13 @@ fn check(region: &Region, rows: &[Row], ctx: &mut ExecutionCtx) {
     }
     assert!(unread.is_empty());
     assert_eq!(region.open(ConditionId(0)), selected(rows, |r| r.live && !r.holds));
-    assert_eq!(region.rows.clip(region.span().clone()).lacking(&validity()), selected(rows, |r| r.live && !r.valid));
+    let facts = region.rows.clip(region.span().clone());
+    let all = selected(rows, |_| true);
+    assert_eq!(facts.missing(all.clone(), &validity()), selected(rows, |r| !r.valid));
+    assert_eq!(facts.missing(all, &Fact::Holds(ConditionId(0))), selected(rows, |r| !r.holds));
+    if let Some(row) = rows.iter().find(|r| r.live) {
+        assert!(region.columns.iter().map(|c| c.field).eq(0..row.values.len()));
+    }
     for c in &region.columns {
         let expected: Vec<_> = rows.iter().filter(|r| r.live).map(|r| r.values[c.field]).collect();
         if let Some(decoded) = &c.decoded {
@@ -142,8 +148,8 @@ fn cuts_conserve_packed_rows() {
             part.decide(Some(ConditionId(0)), &selected(&rows, |_| true), &mask).unwrap();
             part.resolve().unwrap();
             for r in &mut rows {
-                r.live &= !r.deleted && (r.holds || r.at % 3 == 1);
-                r.holds = true;
+                r.holds |= r.live && r.at % 3 == 1;
+                r.live &= !r.deleted && r.holds;
             }
             part.park(|_, _| true, &mut ctx).unwrap();
             check(&part, &rows, &mut ctx);
@@ -194,4 +200,25 @@ fn shared_tail_and_local_evidence_agree_after_cuts() {
             start = at;
         }
     }
+}
+
+#[test]
+fn joining_a_cut_leaf_visits_its_values_once() {
+    let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
+    let mut right = Region::new(41..46).batch(46);
+    let rows: Vec<_> = (41..46).map(|at| Row {
+        at, live: at != 43, deleted: false, holds: false, valid: false, values: vec![at * 11],
+    }).collect();
+    let values: Vec<_> = rows.iter().map(|r| r.values[0]).collect();
+    let slot = reads.cell(&Cell::ready(values).erase());
+    let mut column = Column::new(0, ());
+    column.leaves.push_back(LeafRef { rows: 41..46, input_bytes: 0, away: 0, slot });
+    right.columns.push(column);
+    right.restrict(&selected(&rows, |r| r.live));
+    let mut left = right.batch(43);
+    check(&left, &rows[..2], &mut ctx);
+    check(&right, &rows[2..], &mut ctx);
+    left.append(right);
+    check(&left, &rows, &mut ctx);
 }
