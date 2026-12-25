@@ -174,9 +174,10 @@ fn directory(files: usize, ordered: bool, limit: Option<u64>, filter: Option<i64
     Run { rows, footers: footers.load(Relaxed), reads: scan.stats().reads, time: start.elapsed().as_secs_f64(), peak: LIVE.get().1 }
 }
 
+/// `FILES` is the number of files, and 100,000 take minutes without optimization.
 #[test]
 fn a_file_costs_the_same_among_many() {
-    let few = 10_000;
+    let few = std::env::var("FILES").map_or(20_000, |files| files.parse().expect("FILES")) / 10;
     let cases = [
         ("unordered", false, None, None, false),
         ("ordered", true, None, None, false),
