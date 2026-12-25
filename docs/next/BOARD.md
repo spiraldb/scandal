@@ -959,3 +959,12 @@ Instead (`reviews/codex-lattice.md`): for each referenced path, runs of rows hol
 Evidence is worth asking for where it could still change an undecided row, at one price: latency x bandwidth, bytes and decode time. No outcome is stored for each node of an expression until a measurement asks for it.
 
 The proof is one property test: random expressions, honest incomplete facts, cuts, orders and tightenings against brute force over small tables. It comes before the code, and must fail on today's.
+
+## D57: `Plan::Dict`, evidence from any node, and one rule for when output starts
+
+From the owner (`owner.md`).
+
+1. **`Dict { codes, values }` is a shape of `Plan`.** Codes are a plan over the node's rows, values a plan over their own rows, shared by every `Dict` that names the same one. The engine knows what a dictionary is: it judges a condition on the values once, filters codes with the result, and gives codes with values or plain values as the query needs. This replaces forms of a leaf, `Evidence::Values` and dictionary code in the readers. A chunk that mixes dictionary and plain pages is a `Concat` of both.
+2. **Any node may contribute evidence**, none or several pieces, each with the rows it covers and what it costs to get. What a shape implies needs no declaration by the format: the values of a `Dict`, a constant, validity, deletes, row counts.
+3. **A projection segment (a column over the rows of one leaf) is eligible once every one of its rows is decided**: rejected, or passed by all conjuncts. It then reads and decodes only if a row passed. Nothing is read for output before that. What this costs on slow storage with a filter that keeps nearly everything is measured and taken to the owner; it is not worked around.
+4. **Evaluating a conjunct exactly is evidence too**, the kind that always decides. So one list orders zone maps, dictionaries, indexes and conjuncts by return on cost, and what does not pay is never asked, since the exact evaluation remains.
