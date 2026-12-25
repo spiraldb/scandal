@@ -72,7 +72,7 @@ impl File {
         let (fields, zones, values) = (Arc::clone(self), Arc::clone(self), Arc::clone(self));
         let fields = Children::new(move |field| Ok(fields.field(group, field)?.plan));
         // An unsupported column fails when it is read, not when it is asked for evidence.
-        let plan = Plan::structure(rows, self.footer.schema.vortex_dtype().clone(), fields)
+        let plan = Plan::structure(rows, self.footer.schema.vortex_dtype().clone(), fields, None)
             .with_evidence(Evidence::Zones(Arc::new(move |path| zones.field(group, root_field(path)?.0).ok()?.page_zones)))
             .with_evidence(Evidence::Values(Arc::new(move |path| values.field(group, root_field(path)?.0).ok()?.values)));
         Arc::new(plan)

@@ -423,6 +423,7 @@ impl Cursor {
                 row = next;
                 if best.is_none() {
                     start = row;
+                    self.advance(start);
                 }
                 continue;
             }
@@ -493,14 +494,18 @@ impl Cursor {
         }
         shared.ledger.leaves(self.columns.iter_mut().map(|column| (column.field, std::mem::take(&mut column.found))));
         shared.reads.reserve(columns.iter().flat_map(|column| &column.leaves).map(|leaf| &leaf.slot));
+        self.advance(end);
+        let size = Size { rows: known.candidates.len(), bytes, away };
+        Ok(Cut::Batch(known, start..end, columns, size))
+    }
+
+    fn advance(&mut self, end: u64) {
         for column in &mut self.columns {
             while column.leaves.front().is_some_and(|leaf| leaf.rows.end <= end) {
                 column.leaves.pop_front();
             }
         }
         self.ahead.advance(end);
-        let size = Size { rows: known.candidates.len(), bytes, away };
-        Ok(Cut::Batch(known, start..end, columns, size))
     }
 }
 

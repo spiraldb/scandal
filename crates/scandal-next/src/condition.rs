@@ -30,10 +30,11 @@ use vortex_array::stats::Stat;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, match_each_float_ptype};
 use vortex_buffer::BufferAllocatorRef;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
+use vortex_functions::is_null::IsNull;
 use vortex_mask::{AllOr, Mask};
 use vortex_session::VortexSession;
 
-use crate::fields::{Path, nest, resolve};
+use crate::fields::{Path, dictionary_input, resolve};
 
 /// Position of a condition in its [`Conditions`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -152,6 +153,12 @@ impl Condition {
         &self.fields
     }
 
+    /// Direct null tests observe the struct and its ancestors, never its children.
+    pub(crate) fn validity_only(&self) -> bool {
+        self.expr.is::<IsNull>() && self.expr.child(0).dtype().is_struct()
+            && self.field_of(self.expr.child(0)).is_some()
+    }
+
     pub fn is_dynamic(&self) -> bool {
         self.updates.is_some()
     }
@@ -217,7 +224,10 @@ impl Condition {
             Ok(first.rows(&mask))
         };
         proof.proven_false = run(&proofs.falsify)?;
-        proof.proven_true = run(&proofs.satisfy)?;
+        // Even an all-NaN zone can contain rows hidden by a null struct.
+        if tables.iter().all(|(_, _, count_nulls)| *count_nulls) {
+            proof.proven_true = run(&proofs.satisfy)?;
+        }
         Ok(proof)
     }
 
@@ -242,20 +252,24 @@ impl Condition {
     /// whatever its type says.
     pub fn prove_values(&self, values: &ArrayRef, not_null: bool, rows: u64, ctx: &mut ExecutionCtx) -> VortexResult<Proof> {
         let Some(field) = self.decided_by() else { return Ok(Proof::default()) };
-        let (dtype, below_nullable) = resolve(&self.root_dtype, field)?;
+        let (dtype, _) = resolve(&self.root_dtype, field)?;
         vortex_ensure!(dtype.eq_ignore_nullability(values.dtype()), "values of {} for a field of {dtype}", values.dtype());
-        let mut passing = |values: ArrayRef| -> VortexResult<(bool, bool)> {
-            let len = values.len();
-            let input = nest(&self.root_dtype, &[(&**field, values)], len)?;
+        let (mut none, mut all) = (true, true);
+        let mut test = |values, null_at| -> VortexResult<bool> {
+            let input = dictionary_input(&self.root_dtype, field, values, null_at)?;
             let mask = self.filter(&input, ctx)?;
-            Ok((mask.true_count() == 0, mask.true_count() == mask.len()))
+            none &= mask.true_count() == 0;
+            all &= mask.true_count() == mask.len();
+            Ok(none || all)
         };
-        let (mut none, mut all) = passing(values.clone())?;
-        // Where a struct is null so are its fields, and their statistics do not say so.
-        let nullable = below_nullable || dtype.is_nullable() && !not_null;
-        if nullable && (none || all) {
-            let null = passing(ConstantArray::new(Scalar::null(dtype.as_nullable()), 1).into_array())?;
-            (none, all) = (none && null.0, all && null.1);
+        if test(values.clone(), None)? {
+            for depth in 0..=field.len() {
+                if depth == field.len() && not_null { break }
+                if resolve(&self.root_dtype, &field[..depth])?.0.is_nullable() {
+                    let null = ConstantArray::new(Scalar::null(dtype.as_nullable()), 1).into_array();
+                    if !test(null, Some(depth))? { break }
+                }
+            }
         }
         let rows = |proven: bool| if proven { RowSet::from_range(0..rows) } else { RowSet::default() };
         Ok(Proof { proven_false: rows(none), proven_true: rows(all && !none) })

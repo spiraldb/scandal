@@ -14,7 +14,7 @@ use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator, 
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_expr::{Expression, and, binary, col, compare_with_mode, get_item, lit, not, or};
-use vortex_functions::expr::is_null;
+use vortex_functions::expr::{is_nan, is_null, select};
 
 pub struct Rng(u64);
 
@@ -68,20 +68,21 @@ pub const B: usize = 2;
 pub const F: usize = 3;
 pub const S: usize = 4;
 pub const P: usize = 5;
-/// `n.x`, `n.y` and `n.t.z`, where `n` and `t` are nullable structs, and `m.w`, where `m` is never null.
+/// `n.x`, `n.y`, `n.t.z` and `n.t.u`, where `n` and `t` are nullable structs, and `m.w`, where `m` is never null.
 /// `n.x` itself is not nullable, so it is null only where `n` is.
 pub const X: usize = 6;
 pub const Y: usize = 7;
 pub const Z: usize = 8;
 pub const W: usize = 9;
+pub const U: usize = 10;
 /// Structs. The column of the same number says where they are not null.
-pub const N: usize = 10;
-pub const T: usize = 11;
-pub const M: usize = 12;
+pub const N: usize = 11;
+pub const T: usize = 12;
+pub const M: usize = 13;
 /// Fields without fields of their own come first.
-pub const LEAVES: usize = 10;
-pub const COLUMNS: usize = 12;
-pub const FIELDS: usize = 13;
+pub const LEAVES: usize = 11;
+pub const COLUMNS: usize = 13;
+pub const FIELDS: usize = 14;
 
 const ROOT: [usize; 8] = [ID, A, B, F, S, P, N, M];
 
@@ -90,14 +91,14 @@ pub fn parts(of: Option<usize>) -> &'static [usize] {
     match of {
         None => &ROOT,
         Some(N) => &[X, Y, T],
-        Some(T) => &[Z],
+        Some(T) => &[Z, U],
         Some(M) => &[W],
         Some(_) => &[],
     }
 }
 
 pub fn name(field: usize) -> &'static str {
-    ["id", "a", "b", "f", "s", "p", "x", "y", "z", "w", "n", "t", "m"][field]
+    ["id", "a", "b", "f", "s", "p", "x", "y", "z", "w", "u", "n", "t", "m"][field]
 }
 
 /// The struct that a field is in.
@@ -128,7 +129,7 @@ pub fn field_dtype(field: usize) -> DType {
     match field {
         X => DType::Primitive(PType::I64, Nullability::NonNullable),
         ID | A | B | Z => DType::Primitive(PType::I64, n),
-        F | W => DType::Primitive(PType::F64, n),
+        F | W | U => DType::Primitive(PType::F64, n),
         N | T => struct_dtype(Some(field), n),
         M => struct_dtype(Some(field), Nullability::NonNullable),
         _ => DType::Utf8(n),
@@ -140,6 +141,24 @@ pub fn column_dtype(column: usize) -> DType {
 }
 
 pub fn root_dtype() -> DType { struct_dtype(None, Nullability::NonNullable) }
+
+/// The same names and types with a different order at a random struct boundary.
+pub fn reordered(rng: &mut Rng) -> DType {
+    let parent = rng.pick(&[None, Some(N), Some(T)]);
+    let build = |of, nested: Option<(usize, DType)>| {
+        let mut fields = parts(of).to_vec();
+        if of == parent { fields.reverse() }
+        let names = fields.iter().map(|&f| name(f)).collect();
+        let types = fields.iter().map(|&f| match &nested {
+            Some((child, dtype)) if f == *child => dtype.clone(),
+            _ => field_dtype(f),
+        }).collect();
+        DType::Struct(StructFields::new(names, types), Nullability::from(of.is_some()))
+    };
+    let t = build(Some(T), None);
+    let n = build(Some(N), Some((T, t)));
+    build(None, Some((N, n)))
+}
 
 pub struct Table {
     pub rows: usize,
@@ -155,7 +174,7 @@ pub fn any_value(rng: &mut Rng, field: usize) -> V {
         ID | A | X => V::I(rng.below(11) as i64),
         N | T => V::I(rng.below(2) as i64),
         B | Z => V::I(rng.below(100) as i64),
-        F | W => V::F(rng.pick(&FLOATS).to_bits()),
+        F | W | U => V::F(rng.pick(&FLOATS).to_bits()),
         _ => V::S(rng.pick(&STRINGS).into()),
     }
 }
@@ -194,6 +213,7 @@ impl Table {
                 V::I((base + rng.below(width)) as i64),
                 V::S(STRINGS[(base + rng.below(width)) % 8].into()),
                 V::I((base * 10 + rng.below(width * 8)) as i64),
+                V::F(FLOATS[(base + rng.below(width)) % 7].to_bits()),
                 V::F(FLOATS[(base + rng.below(width)) % 7].to_bits()),
                 n,
                 t,
@@ -254,7 +274,7 @@ pub fn array(field: usize, values: impl Iterator<Item = Option<V>>) -> ArrayRef 
         N | T => BoolArray::from_iter(values.map(|v| int(&v.unwrap()) == 1)).into_array(),
         X => PrimitiveArray::from_iter(values.map(|v| int(&v.expect("never null as stored")))).into_array(),
         ID | A | B | Z => PrimitiveArray::from_option_iter(values.map(|v| v.map(|v| int(&v)))).into_array(),
-        F | W => PrimitiveArray::from_option_iter(values.map(|v| v.map(|v| float(&v)))).into_array(),
+        F | W | U => PrimitiveArray::from_option_iter(values.map(|v| v.map(|v| float(&v)))).into_array(),
         _ => VarBinViewArray::from_iter_nullable_str(values.map(|v| match v {
             Some(V::S(s)) => Some(s),
             None => None,
@@ -322,6 +342,8 @@ pub enum Pred {
     /// Of two integers.
     Pair(usize, CompareOperator, usize),
     IsNull(usize),
+    IsNan(usize),
+    SelectedNull(usize, Vec<usize>),
     Not(Box<Pred>),
     Or(Box<Pred>, Box<Pred>),
     And(Box<Pred>, Box<Pred>),
@@ -378,10 +400,18 @@ impl Pred {
             }
         }
         let op = rng.pick(&OPS);
-        match rng.below(8) {
+        match rng.below(11) {
+            8 | 9 => Self::IsNan(rng.pick(&[F, W, U, U])),
+            10 => {
+                let parent = rng.pick(&[N, T, M]);
+                let mut fields = parts(Some(parent)).to_vec();
+                fields.rotate_left(rng.below(parts(Some(parent)).len()));
+                fields.truncate(1 + rng.below(fields.len()));
+                Self::SelectedNull(parent, fields)
+            }
             0 => Self::IsNull(1 + rng.below(FIELDS - 1)),
             1 => rng.pick(&[Self::Pair(A, op, B), Self::Pair(X, op, Z), Self::Pair(A, op, X)]),
-            2 | 3 => Self::Cmp(rng.pick(&[F, W]), op, V::F(rng.pick(&FLOATS).to_bits())),
+            2 | 3 => Self::Cmp(rng.pick(&[F, W, U]), op, V::F(rng.pick(&FLOATS).to_bits())),
             4 => Self::Cmp(rng.pick(&[S, Y]), op, V::S(rng.pick(&STRINGS).into())),
             5 => Self::Cmp(rng.pick(&[B, Z]), op, V::I(rng.below(100) as i64)),
             _ => Self::Cmp(rng.pick(&[A, X]), op, V::I(rng.below(11) as i64)),
@@ -393,7 +423,8 @@ impl Pred {
         match self {
             Self::Cmp(f, op, v) => Some(holds(*op, order(&at(*f)?, v, floats))),
             Self::Pair(x, op, y) => Some(holds(*op, order(&at(*x)?, &at(*y)?, floats))),
-            Self::IsNull(f) => Some(at(*f).is_none()),
+            Self::IsNull(f) | Self::SelectedNull(f, _) => Some(at(*f).is_none()),
+            Self::IsNan(f) => Some(float(&at(*f)?).is_nan()),
             Self::Not(x) => x.eval(table, row, floats).map(|v| !v),
             Self::Or(x, y) => match (x.eval(table, row, floats), y.eval(table, row, floats)) {
                 (Some(true), _) | (_, Some(true)) => Some(true),
@@ -424,6 +455,8 @@ impl Pred {
             }
             Self::Pair(x, op, y) => compare_with_mode(*op, mode, field_expr(*x), field_expr(*y)),
             Self::IsNull(f) => is_null(field_expr(*f)),
+            Self::IsNan(f) => is_nan(field_expr(*f)),
+            Self::SelectedNull(f, fields) => is_null(select(fields.iter().map(|i| name(*i)).collect::<Vec<_>>(), field_expr(*f))),
             Self::Not(x) => not(x.expr(floats)),
             Self::Or(x, y) => or(x.expr(floats), y.expr(floats)),
             Self::And(x, y) => and(x.expr(floats), y.expr(floats)),

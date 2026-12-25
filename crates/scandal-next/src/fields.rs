@@ -10,7 +10,7 @@ use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, FieldName, FieldNames, Nullability};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
-use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::plan::{Codec, FieldPath, Inputs, Leaf, Opened, Piece, Plan, Step};
 
@@ -75,8 +75,17 @@ impl Field {
             }
         }
         let above = takes.len();
-        let value = Value::new(&dtype, path, columns, &mut takes);
+        let value = Value::new(&dtype, path, columns, &mut takes, &|_| true);
         Ok(Self { path: path.clone(), columns: takes, above, value })
+    }
+
+    /// A filter sees the root with just the requested paths and their enclosing structs.
+    pub(crate) fn input(root: &DType, paths: &[Path], validity_only: bool, columns: &mut Vec<Column>) -> Self {
+        let path = Path::from(&[][..]);
+        let mut takes = SmallVec::new();
+        let include = |child: &Path| paths.iter().any(|p| p.starts_with(child) || !validity_only && child.starts_with(p));
+        let value = Value::new(root, &path, columns, &mut takes, &include);
+        Self { path, columns: takes, above: 0, value }
     }
 
     /// Of the field alone, without the structs around it.
@@ -96,7 +105,7 @@ impl Field {
 }
 
 impl Value {
-    fn new(dtype: &DType, path: &Path, columns: &mut Vec<Column>, takes: &mut SmallVec<[usize; 2]>) -> Self {
+    fn new(dtype: &DType, path: &Path, columns: &mut Vec<Column>, takes: &mut SmallVec<[usize; 2]>, include: &dyn Fn(&Path) -> bool) -> Self {
         let mut take = |is_validity| {
             let at = position(columns, Column { path: path.clone(), is_validity });
             takes.push(at);
@@ -104,12 +113,17 @@ impl Value {
         };
         let Some(schema) = dtype.as_struct_fields_opt() else { return Self::Column(take(false)) };
         let validity = dtype.is_nullable().then(|| take(true));
-        let fields = schema.fields().enumerate().map(|(i, dtype)| {
-            let mut path = path.clone();
-            path.0.push(FieldOrdinal(i));
-            Self::new(&dtype, &path, columns, takes)
-        }).collect();
-        Self::Struct { names: schema.names().clone(), fields, validity }
+        let mut names = vec![];
+        let mut fields = vec![];
+        for (i, dtype) in schema.fields().enumerate() {
+            let mut child = path.clone();
+            child.0.push(FieldOrdinal(i));
+            if include(&child) {
+                names.push(schema.names()[i].clone());
+                fields.push(Self::new(&dtype, &child, columns, takes, include));
+            }
+        }
+        Self::Struct { names: names.into(), fields, validity }
     }
 
     fn build(&self, len: usize, get: &dyn Fn(usize) -> VortexResult<ArrayRef>) -> VortexResult<ArrayRef> {
@@ -123,24 +137,24 @@ impl Value {
     }
 }
 
-/// A struct with only these fields, each at its path. The paths are sorted and none holds another. The
-/// structs around a field are never null here, because the field itself is null where one of them is.
-pub fn nest(root: &DType, fields: &[(&FieldPath, ArrayRef)], len: usize) -> VortexResult<ArrayRef> {
-    let schema = root.as_struct_fields_opt().ok_or_else(|| vortex_err!("only structs have fields"))?;
-    let (mut names, mut arrays) = (vec![], vec![]);
-    for same in fields.chunk_by(|a, b| a.0[0] == b.0[0]) {
-        let ordinal = same[0].0[0].0;
-        let dtype = schema.field_by_index(ordinal).ok_or_else(|| vortex_err!("no field {ordinal}"))?;
-        names.push(schema.names()[ordinal].clone());
-        arrays.push(match same {
-            [([_], array)] => array.clone(),
-            _ => {
-                vortex_ensure!(same.iter().all(|(path, _)| path.len() > 1), "internal: a field and a part of it");
-                nest(&dtype, &same.iter().map(|(path, array)| (&path[1..], array.clone())).collect::<Vec<_>>(), len)?
-            }
-        });
+/// Wrap dictionary values in their enclosing structs. Each nullable ancestor
+/// can independently be the first null on the path.
+pub(crate) fn dictionary_input(root: &DType, path: &Path, values: ArrayRef, null_at: Option<usize>) -> VortexResult<ArrayRef> {
+    let mut value = Value::Column(path.len());
+    for depth in (0..path.len()).rev() {
+        let dtype = resolve(root, &path[..depth])?.0;
+        let name = dtype.as_struct_fields().names()[path[depth].0].clone();
+        value = Value::Struct {
+            names: [name].into(),
+            fields: vec![value],
+            validity: dtype.is_nullable().then_some(depth),
+        };
     }
-    Ok(StructArray::try_new(names.into_iter().collect(), arrays, len, Validity::NonNullable)?.into_array())
+    value.build(values.len(), &|depth| Ok(if depth == path.len() {
+        values.clone()
+    } else {
+        ConstantArray::new(null_at != Some(depth), values.len()).into_array()
+    }))
 }
 
 /// Stands for the validity of a struct that has none in its plan.

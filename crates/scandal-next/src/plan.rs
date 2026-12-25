@@ -224,11 +224,9 @@ impl Plan {
     pub fn concat(dtype: DType, row_ends: Arc<[u64]>, children: Children) -> Self {
         Self::new(row_ends.last().copied().unwrap_or(0), dtype, Some(Shape::Concat { row_ends, children }))
     }
-    pub fn structure(rows: u64, dtype: DType, fields: Children) -> Self { Self::new(rows, dtype, Some(Shape::Struct { fields, validity: None })) }
-    /// Of a struct: booleans that are never null.
-    pub fn with_validity(mut self, plan: Arc<Plan>) -> Self {
-        if let Some(Shape::Struct { validity, .. }) = &mut self.shape { *validity = Some(plan) }
-        self
+    /// Optional validity is a column of non-null booleans over the same rows.
+    pub fn structure(rows: u64, dtype: DType, fields: Children, validity: Option<Arc<Plan>>) -> Self {
+        Self::new(rows, dtype, Some(Shape::Struct { fields, validity }))
     }
     /// Nothing is known but the type and the number of rows until `refine` has been read.
     pub fn unopened(rows: u64, dtype: DType, refine: Cell<Arc<Plan>>) -> Self { Self::new(rows, dtype, None).with_refine(refine) }

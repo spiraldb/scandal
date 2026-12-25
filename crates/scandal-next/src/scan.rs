@@ -128,8 +128,8 @@ pub(crate) struct Shared {
     required: Vec<bool>,
     pub has_dynamic: bool,
     pub projection: Vec<Field>,
-    /// The fields of each condition, and the columns of these.
-    fields: Vec<(Vec<Field>, Vec<usize>)>,
+    /// One partial root struct per condition.
+    inputs: Vec<Field>,
     pub columns: Vec<Column>,
     /// Columns of projected fields.
     pub projected: Vec<usize>,
@@ -234,21 +234,18 @@ impl Scan {
         let DType::Struct(_, nullability) = &plan.dtype else { vortex_bail!("a scan needs a struct root") };
         vortex_ensure!(!bool::from(*nullability), "a nullable root struct is not supported yet");
         let conditions = query.conditions;
+        vortex_ensure!(conditions.iter().all(|c| c.root_dtype() == &plan.dtype), "filter is bound to a different root dtype");
         let guards = conditions.iter().filter(|c| !c.is_dynamic()).map(|c| c.must_follow().end).max().unwrap_or(0);
         let required: Vec<_> = conditions.iter().map(|c| !c.is_dynamic() || c.id().0 < guards).collect();
         let mut columns = vec![];
-        let mut resolve = |paths: &[Path]| -> VortexResult<(Vec<Field>, Vec<usize>)> {
-            vortex_ensure!(paths.iter().all(|path| !path.is_empty()), "the root itself is not a field");
-            let fields = paths.iter().map(|path| Field::new(&plan.dtype, path, &mut columns)).collect::<VortexResult<Vec<_>>>()?;
-            let mut takes: Vec<_> = fields.iter().flat_map(|field| &field.columns).copied().collect();
-            takes.sort_unstable();
-            takes.dedup();
-            Ok((fields, takes))
-        };
-        let (projection, projected) = resolve(&query.projection)?;
-        let fields = conditions.iter().map(|c| resolve(c.fields())).collect::<VortexResult<Vec<_>>>()?;
+        vortex_ensure!(query.projection.iter().all(|path| !path.is_empty()), "the root itself is not a field");
+        let projection = query.projection.iter().map(|path| Field::new(&plan.dtype, path, &mut columns)).collect::<VortexResult<Vec<_>>>()?;
+        let mut projected: Vec<_> = projection.iter().flat_map(|field| &field.columns).copied().collect();
+        projected.sort_unstable();
+        projected.dedup();
+        let inputs: Vec<_> = conditions.iter().map(|c| Field::input(&plan.dtype, c.fields(), c.validity_only(), &mut columns)).collect();
         let mut demanded = projected.clone();
-        demanded.extend(fields.iter().zip(&required).filter(|(_, required)| **required).flat_map(|((_, takes), _)| takes));
+        demanded.extend(inputs.iter().zip(&required).filter(|(_, required)| **required).flat_map(|(input, _)| &input.columns));
         demanded.sort_unstable();
         demanded.dedup();
         let output_names = projection.iter().map(|field| field.name(&plan.dtype)).collect::<VortexResult<_>>()?;
@@ -277,7 +274,7 @@ impl Scan {
             required,
             output_names,
             projection,
-            fields,
+            inputs,
             columns,
             projected,
             demanded,
@@ -439,9 +436,9 @@ impl Grant {
 
 impl Shared {
     pub fn must_run(&self, id: ConditionId) -> bool { self.required[id.0 as usize] }
-    pub fn fields(&self, id: ConditionId) -> &[Field] { &self.fields[id.0 as usize].0 }
+    pub fn input(&self, id: ConditionId) -> &Field { &self.inputs[id.0 as usize] }
     /// Columns of the fields of a condition.
-    pub fn takes(&self, id: ConditionId) -> &[usize] { &self.fields[id.0 as usize].1 }
+    pub fn takes(&self, id: ConditionId) -> &[usize] { &self.input(id).columns }
     pub fn epoch(&self) -> u64 { if self.has_dynamic { self.conditions.iter().map(|c| c.generation()).sum() } else { 0 } }
     pub fn visited(&self) { self.nodes.fetch_add(1, Relaxed); }
     pub fn batch_rows(&self) -> u64 { self.expect_rows(self.batch_rows.load(Relaxed)) }

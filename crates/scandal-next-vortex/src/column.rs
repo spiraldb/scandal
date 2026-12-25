@@ -84,8 +84,7 @@ impl Column {
             // Whoever was first wins, so that everybody sees the same cells.
             Ok(Arc::clone(at.get_or_init(|| Arc::new(plan))))
         });
-        let plan = Plan::structure(layout.row_count(), dtype, fields);
-        Ok(match validity { Some(validity) => plan.with_validity(Arc::new(validity)), None => plan })
+        Ok(Plan::structure(layout.row_count(), dtype, fields, validity.map(Arc::new)))
     }
 
     fn chunks(&self, layout: &LayoutRef) -> Plan {

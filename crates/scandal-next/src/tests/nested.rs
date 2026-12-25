@@ -1,5 +1,7 @@
 //! Which leaves a nested field needs. Values and nulls are the oracle's business.
 
+use vortex_functions::expr::{is_nan, is_null, select};
+use vortex_array::arrays::BoolArray;
 use vortex_expr::get_item;
 
 use super::pruning::traced;
@@ -14,10 +16,10 @@ fn plan(rows: u64) -> Plan {
     let inner = (1..4).map(|field| Arc::new(pages(&codec, field, 0, rows, 100, field == 1))).collect();
     let DType::Struct(fields, _) = root(3) else { unreachable!() };
     let dtype = DType::Struct(fields, Nullability::Nullable);
-    let inner = Plan::structure(rows, dtype.clone(), Children::resident(inner));
+    let inner = Plan::structure(rows, dtype.clone(), Children::resident(inner), None);
     let names: FieldNames = ["a", "s"].into_iter().collect();
     let root = DType::Struct(StructFields::new(names, vec![int(), dtype]), Nullability::NonNullable);
-    Plan::structure(rows, root, Children::resident(vec![Arc::new(pages(&codec, 0, 0, rows, 100, false)), Arc::new(inner)]))
+    Plan::structure(rows, root, Children::resident(vec![Arc::new(pages(&codec, 0, 0, rows, 100, false)), Arc::new(inner)]), None)
 }
 
 fn objects(reads: &[Span]) -> Vec<u32> {
@@ -54,4 +56,107 @@ fn evidence_below_a_nullable_struct_rules_rows_out() {
     // The other way round they prove nothing, because their null counts leave out the struct's own.
     let (rows, reads) = traced(&open_paths(plan(1000), filter(CompareOperator::Gte), vec![path(&[1, 2])]));
     assert_eq!((rows.len(), objects(&reads)), (1000, vec![1, 3]));
+}
+
+fn outer(dtype: DType) -> DType {
+    DType::Struct(StructFields::new(["s"].into_iter().collect(), vec![dtype]), Nullability::NonNullable)
+}
+
+fn nested(child: Plan) -> Plan {
+    let root = outer(child.dtype.clone());
+    Plan::structure(child.rows, root, Children::resident(vec![Arc::new(child)]), None)
+}
+
+fn nullable(dtype: DType) -> DType {
+    DType::Struct(StructFields::new(["x"].into_iter().collect(), vec![dtype]), Nullability::Nullable)
+}
+
+#[test]
+fn all_nan_below_nullable() {
+    let float = DType::Primitive(PType::F64, Nullability::NonNullable);
+    let root = outer(nullable(float.clone()));
+    let expr = is_nan(get_item("x", col("s"))).bind(&root).unwrap();
+    let conditions = Conditions::compile(&root, Some(&expr), &session()).unwrap();
+    let mut ctx = ExecutionCtx::new(session());
+    let zone = Zone { nan_count: Some(2), ..Default::default() };
+    let table = ZoneTable::from_zones(float, vec![2].into(), &[zone], &mut ctx).unwrap();
+    let proof = conditions.iter().next().unwrap().prove(&[(&path(&[0, 0]), &table)], &mut ctx).unwrap();
+    assert_eq!(proof.proven_true.len(), 0);
+}
+
+struct Alternating;
+impl Codec for Alternating {
+    fn open(&self, _: u32, _: &Inputs) -> VortexResult<Step<Opened>> { Ok(Step::Ready(Arc::new(()), 0)) }
+    fn decode(&self, _: &[Piece], _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        Ok(BoolArray::from_iter([false, true]).into_array())
+    }
+}
+
+fn validity(codec: Arc<dyn Codec>, rows: u64) -> Plan {
+    Plan::leaf(rows, DType::Bool(Nullability::NonNullable), Leaf { part: 0, inputs: smallvec![], likely: smallvec![], codec })
+}
+
+fn pair() -> Plan {
+    Plan::structure(2, nullable(int()), Children::resident(vec![Arc::new(leaf(&plain(), 0, 0, 2))]), Some(Arc::new(validity(Arc::new(Alternating), 2))))
+}
+
+fn matching(child: Plan, filter: Expression, fail: bool) -> usize {
+    let scan = open(nested(child), Setup { filter: Some(filter), projection: vec![], ..Default::default() });
+    drain(&scan, |_| fail).unwrap().len()
+}
+
+#[test]
+fn selected_struct_nulls() {
+    let child = pair();
+    assert_eq!(matching(child, is_null(select(["x"], col("s"))), false), 1);
+}
+
+#[test]
+fn selected_struct_dictionary() {
+    let root = outer(nullable(int()));
+    let expr = is_null(select(["x"], col("s"))).bind(&root).unwrap();
+    let conditions = Conditions::compile(&root, Some(&expr), &session()).unwrap();
+    let values = PrimitiveArray::from_iter([1_i64]).into_array();
+    let proof = conditions.iter().next().unwrap().prove_values(&values, true, 2, &mut ExecutionCtx::new(session())).unwrap();
+    assert_eq!(proof.proven_false.len(), 0);
+}
+
+#[test]
+fn reject_reordered() {
+    let dtype = root(2);
+    let expr = lt(col("a"), 0).bind(&dtype).unwrap();
+    let conditions = Arc::new(Conditions::compile(&dtype, Some(&expr), &session()).unwrap());
+    let mut plan = structure(vec![leaf(&plain(), 0, 0, 2), leaf(&plain(), 1, 0, 2)]);
+    plan.dtype = DType::Struct(StructFields::new(["b", "a"].into_iter().collect(), vec![int(), int()]), Nullability::NonNullable);
+    let query = Query { conditions, projection: vec![], ordered: true, limit: None };
+    let config = Config { workers: 1, memory: 1, lookahead: Lookahead::Adaptive, clock: Arc::new(|| 0), link: None };
+    assert!(Scan::open(Arc::new(plan), query, config).is_err());
+}
+
+#[test]
+fn concat_validity() {
+    let child = concat(vec![pair()]);
+    assert_eq!(matching(child, is_null(col("s")), false), 1);
+}
+
+#[test]
+fn null_test_skips_bad_payload() {
+    let child = pair();
+    assert_eq!(matching(child, is_null(col("s")), true), 1);
+}
+
+#[test]
+fn pruned_pages_are_released() {
+    let codec: Arc<dyn Codec> = Arc::new(Alternating);
+    let pages = Plan::concat(DType::Bool(Nullability::NonNullable), (1..=100).collect(), Children::new(move |_| {
+        assert!(Arc::strong_count(&codec) < 5, "retained validity pages");
+        Ok(Arc::new(validity(codec.clone(), 1)))
+    }));
+    let data = concat((0..100).map(|row| {
+        let mut page = leaf(&plain(), 0, row, 1);
+        page.evidence = own(Cell::ready(zones(0, row, 1, 1)));
+        page
+    }).collect());
+    let child = Plan::structure(100, nullable(int()), Children::resident(vec![Arc::new(data)]), Some(Arc::new(pages)));
+    assert_eq!(matching(child, lt(get_item("x", col("s")), 0), true), 0);
 }

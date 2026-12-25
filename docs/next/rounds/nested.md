@@ -56,3 +56,37 @@ On 50,000 rows of three random `Int64` fields, `s.b` alone reads 400,232 bytes a
 ## Lines
 
 Core source without tests: about 430 added and 220 removed, of which `fields.rs` is 160 and `explore.rs` 31 added and 17 removed. Vortex reader: 35 added and 26 removed.
+
+## nestedfix
+
+Review 3 stays with D27. A projected non-nullable empty struct has no physical columns. The cursor can cut with no leaves and the struct builder gets the explicit row count. That also means it skips child shape and row-count validation, including a short child. Nullable ancestors still contribute validity.
+
+Before changing the core, the nested unit filter passed the two existing tests and failed all eight new probes.
+
+| Review | Failure observed |
+|---|---|
+| 1 | Two rows proven true by the all-NaN zone, expected zero proven. |
+| 2 | Selecting x from s then testing for null returned 0 instead of 1. A dictionary containing 1 proved both rows false instead of neither. |
+| 3 | A temporary test projected a one-row empty struct in a two-row root. The batch synthesized two rows. Removed the probe and left this path alone. |
+| 4 | Open accepted conditions bound against a,b on a b,a plan. |
+| 5 | The bitmap applied to a concat was ignored. The null test returned 0 instead of 1. |
+| 6 | The direct null test failed with "bad read" on the payload despite resident validity. |
+| 7 | At least five references to the validity codec accumulated during aligned per-page exclusion, tripping the live-reference bound. |
+
+The nine nested tests now pass. The constructor takes optional validity directly, including on each struct inside a concat. The filter builds a pruned root with the projection builder, retaining the validity of each struct. A direct struct null test stops at the struct. Dictionary proofs try each possible first null separately. Open checks the bound root type. Zone satisfaction skips tables below nullable ancestors and pruning advances the leaf queues even before the first batch.
+
+The toy now includes n.t.u, a float below both nullable structs. Predicates include NaN tests, comparisons and null tests over varying selections within boolean expressions. The oracle also tries binding the same filter with the root, n or t reordered and requires rejection before running the ordinary case. The 400-predicate comparison with Vortex passed. All 10,000 simulated cases starting at 100,000 passed with 798,326 reads, including 258 cases with injected read failures and 744 cancellations. Waste counters agreed where comparable. The probe still saw repeated bytes in 5,350 cases and metadata parsed twice in 3,280.
+
+All 10,000 threaded cases starting at 200,000 passed with 722,580 reads, 219 cases with injected read failures and 754 cancellations. The probe reported repeated metadata parsing in 3,334 cases.
+
+Each reversion used the same 2,000 simulator cases starting at 100,000, all passing with fixes in place.
+
+| Reverted finding | Failures | Example seed |
+|---|---|---|
+| 1, allow zone satisfaction | 17 | 100053 |
+| 2, restore nest for exact and dictionary evaluation, keeping direct null tests validity-only | 106 | 100063 |
+| 4, allow a different bound schema | 475 | 100003 |
+
+The full scandal-next library suite passed 44 tests. The known a_chunk_that_describes_itself failure remains, with 160,000 output bytes read before the filter ran instead of zero. The old engine's generated_cases suite was excluded by the round rules. No formatting, clippy or commits.
+
+All four scandal-next-vortex differential tests passed with SCANDAL_CASE_COUNT=300 for both randomized tests. The nested run had 303 selective queries, 69 that opened no data and 845 returning a nested field. Reading s.b took 400,232 bytes and s took 1,201,292. The Vortex build used cargo +ohm -Zohm-defaults=no with both trust settings unset because unsetting them alone still hit the custom-labels sharing error. The Parquet and scaling constructor call sites were updated but their suites were not run.

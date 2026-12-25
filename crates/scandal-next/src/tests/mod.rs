@@ -85,7 +85,7 @@ fn leaf(codec: &Arc<dyn Codec>, field: usize, start: u64, rows: u64) -> Plan {
 
 fn structure(fields: Vec<Plan>) -> Plan {
     let (rows, dtype) = (fields[0].rows, root(fields.len()));
-    Plan::structure(rows, dtype, Children::resident(fields.into_iter().map(Arc::new).collect()))
+    Plan::structure(rows, dtype, Children::resident(fields.into_iter().map(Arc::new).collect()), None)
 }
 
 fn concat(plans: Vec<Plan>) -> Plan {
@@ -283,7 +283,7 @@ fn refines_unopened_files_and_coarse_leaves() {
                 chunk.refine = Some(Cell::new(vec![Need::Bytes(index)], move |_| Ok(Step::Ready(Arc::new(pages(&codec, field, start, 1000, 50, false)), 8))));
                 Arc::new(chunk)
             }).collect();
-            Ok(Step::Ready(Arc::new(Plan::structure(1000, root(3), Children::resident(fields))), 4))
+            Ok(Step::Ready(Arc::new(Plan::structure(1000, root(3), Children::resident(fields), None)), 4))
         });
         Plan::unopened(1000, root(3), refine)
     };

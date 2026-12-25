@@ -14,7 +14,6 @@ use vortex_mask::Mask;
 use crate::condition::{Condition, ConditionId};
 use crate::evidence::Later;
 use crate::explore::{ColumnLeaves, LeafRef};
-use crate::fields::nest;
 use crate::known::Known;
 use crate::plan::{Codec, Opened, Piece};
 use crate::policy::speculate;
@@ -238,8 +237,7 @@ impl Batch {
         let rows = if condition.is_dynamic() { before.clone() } else { self.known.open(condition.id()) };
         let len = rows.len() as usize;
         let columns = self.columns(shared.takes(condition.id()), &rows, ctx)?;
-        let fields = shared.fields(condition.id()).iter().map(|field| Ok((&*field.path, field.build(len, &|column| pick(&columns, column))?)));
-        let input = nest(condition.root_dtype(), &fields.collect::<VortexResult<Vec<_>>>()?, len)?;
+        let input = shared.input(condition.id()).build(len, &|column| pick(&columns, column))?;
         let mask = condition.filter(&input, ctx)?;
         let rejected = (mask.len() - mask.true_count()) as u64;
         if rejected > 0 {

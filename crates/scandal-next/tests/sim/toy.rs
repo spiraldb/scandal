@@ -731,10 +731,8 @@ fn node(groups: &Arc<Vec<Group>>, g: usize, field: Option<usize>) -> Plan {
     let all = Arc::clone(groups);
     let children = Children::new(move |i| Ok(Arc::new(node(&all, g, Some(parts(field)[i])))));
     let dtype = field.map_or_else(root_dtype, field_dtype);
-    let mut plan = Plan::structure(group.rows, dtype.clone(), children);
-    if let Some(validity) = field.and_then(|field| group.chunks.get(field)).filter(|chunk| !chunk.unused) {
-        plan = plan.with_validity(Arc::new(validity.plan()));
-    }
+    let validity = field.and_then(|field| group.chunks.get(field)).filter(|chunk| !chunk.unused);
+    let mut plan = Plan::structure(group.rows, dtype.clone(), children, validity.map(|chunk| Arc::new(chunk.plan())));
     // Groups differ in which struct on the way to a field has its evidence.
     let above = field.map_or(vec![], path);
     let here = move |below: &FieldPath| {

@@ -67,7 +67,7 @@ fn plan(group: u64, page: u64) -> Arc<Plan> {
             });
             Ok(Arc::new(Plan::concat(int(), ends(group, page), pages)))
         });
-        Ok(Arc::new(Plan::structure(group, root(), fields)))
+        Ok(Arc::new(Plan::structure(group, root(), fields, None)))
     });
     Arc::new(Plan::concat(root(), ends(ROWS, group), groups))
 }

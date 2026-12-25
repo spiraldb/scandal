@@ -260,7 +260,8 @@ fn run_case(seed: u64, host: Host) -> Report {
     if let Some(d) = &case.dynamic {
         parts.insert(d.at, dynamic_expr(d.field, d.less, &bound));
     }
-    let filter = parts.into_iter().reduce(and).map(|f| f.bind(&root_dtype()).unwrap());
+    let expr = parts.into_iter().reduce(and);
+    let filter = expr.as_ref().map(|f| f.clone().bind(&root_dtype()).unwrap());
     let conditions = Arc::new(Conditions::compile(&root_dtype(), filter.as_ref(), &session).unwrap());
 
     let probe = Arc::new(Probe::default());
@@ -278,20 +279,31 @@ fn run_case(seed: u64, host: Host) -> Report {
 
     let engine: Box<dyn Engine> = if host != Host::Naive {
         let (now, start) = (Arc::clone(&clock), Instant::now());
-        let query = Query {
+        let query = |conditions| Query {
             conditions,
             projection: case.projection.iter().map(|&f| (&path(f)[..]).into()).collect(),
             ordered: case.ordered,
             limit: case.limit,
         };
-        let config = Config {
+        let config = || Config {
+            clock: {
+                let now = Arc::clone(&now);
+                Arc::new(move || if host == Host::Threads { start.elapsed().as_nanos() as u64 } else { now.now() })
+            },
             workers: case.workers,
             memory: case.memory,
             lookahead: case.lookahead,
-            clock: Arc::new(move || if host == Host::Threads { start.elapsed().as_nanos() as u64 } else { now.now() }),
             link: None,
         };
-        let scan = Scan::open(plan, query, config).unwrap();
+        if let Some(expr) = expr.filter(|_| rng.one_in(4)) {
+            let other = reordered(&mut rng);
+            let bound = expr.bind(&other).unwrap();
+            let wrong = Conditions::compile(&other, Some(&bound), &session).unwrap();
+            if !wrong.is_empty() {
+                assert!(Scan::open(plan.clone(), query(Arc::new(wrong)), config()).is_err(), "accepted reordered schema");
+            }
+        }
+        let scan = Scan::open(plan, query(conditions), config()).unwrap();
         if case.lent > 0 {
             let (toy, lent) = (Arc::clone(&toy), case.lent);
             scan.set_resident(Arc::new(move |span| {
