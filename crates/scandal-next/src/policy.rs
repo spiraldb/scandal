@@ -2,7 +2,8 @@
 
 use crate::scan::Lookahead;
 
-/// Widest gap one read may bridge, and only while the gaps stay below the useful bytes.
+/// Widest gap one read may bridge, and only while the gaps stay below the useful bytes. Bridging saves
+/// a read, so it may not cost more than a round trip is worth either.
 pub const MAX_GAP: u64 = 64 << 10;
 /// Coalescing stops here. A single need may be larger.
 pub const MAX_READ: u64 = 8 << 20;
@@ -21,9 +22,9 @@ pub const STEP_REGIONS: usize = 64;
 pub const SPLIT_ROWS: u64 = 64 << 10;
 /// Cells looked at in one attempt to make room.
 pub const EVICT_LOOKS: usize = 16;
-/// What a round trip is worth in bytes before anything is known of the link. Between a local disk,
-/// where waiting is cheap, and an object store.
-pub const UNKNOWN_ROUND_TRIP: usize = 1 << 20;
+/// Bytes read that a worker is expected to open and decode in a nanosecond, before any have been.
+/// Compressed Parquet columns take 0.1 to 0.4.
+pub const CONSUMPTION: f64 = 0.3;
 /// Expected share of the bytes that a format calls likely which turn out to be needed.
 pub const LIKELY: f64 = 0.5;
 /// Runs looked at to find the one that holds a span. Only runs that overlap make it look twice.
@@ -45,34 +46,26 @@ pub fn speculate(useful: f64, round_trip: usize, bytes: usize) -> bool {
     useful * round_trip as f64 >= (1.0 - useful) * bytes as f64
 }
 
-/// What has been measured so far. Rates are bytes per nanosecond.
-#[derive(Clone, Copy, Default)]
+/// What has been measured so far, or the host's estimate. Rates are bytes per nanosecond.
+#[derive(Clone, Copy)]
 pub struct Link {
     /// Of all workers, while busy.
-    pub consumption: Option<f64>,
+    pub consumption: f64,
     /// Most delivered in the lifetime of any read.
-    pub bandwidth: Option<f64>,
+    pub bandwidth: f64,
     /// Of a read that has the link to itself, without its transfer.
-    pub latency: Option<u64>,
+    pub latency: u64,
 }
 
 impl Link {
-    fn rate(&self) -> Option<f64> {
-        let bandwidth = self.bandwidth?;
-        Some(self.consumption.map_or(bandwidth, |consumption| consumption.min(bandwidth)))
-    }
+    fn rate(&self) -> f64 { self.consumption.min(self.bandwidth) }
 
     /// Bytes the scan could have received and consumed in one round trip.
-    pub fn round_trip(&self) -> Option<f64> {
-        match self.latency? {
-            0 => Some(0.0),
-            latency => Some(self.rate()? * latency as f64),
-        }
-    }
+    pub fn round_trip(&self) -> f64 { if self.latency == 0 { 0.0 } else { self.rate() * self.latency as f64 } }
 }
 
-/// The byte target. Until the link is known it is one region per worker. Then it is a few round trips
-/// of what the link delivers, so it grows for as long as reading further ahead brings more.
+/// The byte target: one region per worker, and a few round trips of what the link delivers, so it grows
+/// for as long as reading further ahead brings more.
 pub struct Window {
     lookahead: Lookahead,
     workers: usize,
@@ -93,19 +86,12 @@ impl Window {
 
     pub fn target(&self, link: &Link) -> usize {
         let each = self.first.max(MIN_BATCH_BYTES).saturating_mul(self.workers);
-        let target = match (self.lookahead, link.round_trip()) {
-            (Lookahead::Fixed(bytes), _) => return bytes,
-            (_, Some(round_trip)) => {
-                let on_the_way = (round_trip * GAIN) as usize;
-                match (link.rate(), link.consumption) {
-                    // Workers that the link cannot feed need no region of their own.
-                    (Some(rate), Some(consumption)) => on_the_way + (each as f64 * rate / consumption) as usize,
-                    _ => on_the_way.max(each),
-                }
-            }
-            _ => each,
-        };
-        target.min(self.memory)
+        if let Lookahead::Fixed(bytes) = self.lookahead {
+            return bytes;
+        }
+        // Workers that the link cannot feed need no region of their own.
+        let target = link.round_trip() * GAIN + each as f64 * link.rate() / link.consumption;
+        (target as usize).min(self.memory)
     }
 
     pub fn batch_bytes(&self, link: &Link) -> usize {

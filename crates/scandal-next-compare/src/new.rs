@@ -6,7 +6,7 @@ use std::time::Instant;
 use scandal::plan::FieldOrdinal;
 use scandal_next::condition::Conditions;
 use scandal_next::plan::{AnyCell, Cell, Input, Inputs, Need, Plan, Span, Step};
-use scandal_next::scan::{Config, Lookahead, Query, ReadId, Scan, Stats, Wake};
+use scandal_next::scan::{Config, LinkEstimate, Lookahead, Query, ReadId, Scan, Stats, Wake};
 use vortex_array::ExecutionCtx;
 use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{SharedVortexResult, VortexResult};
@@ -71,7 +71,7 @@ pub fn open(case: &Case, disk: &Disk, session: &VortexSession, pool: &Pool) -> V
         memory: 1 << 30,
         lookahead: Lookahead::Adaptive,
         clock: Arc::new(move || start.elapsed().as_nanos() as u64),
-        link: None,
+        link: LinkEstimate::LOCAL_DISK,
     };
     let scan = Scan::open(Arc::clone(&plan), query, config)?;
     let workers = Arc::<Bell>::default();

@@ -25,6 +25,7 @@ A format builds plans with `Plan::leaf`, `concat`, `structure` and `unopened`, a
 - **`refine` gives a deferred description a coarse alternative.** A Parquet column chunk is readable from the footer alone, and `refine` turns it into pages. The engine may read it as it is, refine first, or start both. A node with no shape can only be refined.
 - **Evidence sits on the parent and covers its children**, so a rejected child is never built. Fields of a struct share its rows, so evidence on columns with different page cuts composes by intersecting row sets.
 - **A cell is only a memo.** Loading, waiting and failure belong to the scan, keyed by the cell's address. Failures are never stored. The plan holds the value weakly and the scans that use it keep it alive. A scan keeps values it may need again for as long as they fit in `Config.memory`, and lets go of the least recently used first. Nothing is kept between scans yet.
+- **A value whose cell nothing else holds is let go early.** Nobody can ask for it again, because the address is its identity. So a format should build children on demand and share their cells only while a plan holds them. A row group's dictionaries then leave memory soon after its last batch. A format that keeps its cells keeps their values up to the memory limit.
 - **`likely`** names what will probably be asked for next, such as a dictionary page. It never obliges the engine, which reads it early only when that is cheaper than a possible extra round trip.
 - Exclusively owned data pages are not cells.
 - **Bytes are stated once.** A leaf that needs a shared value lists the cell and leaves the cell's bytes out of its own spans. Adjacent spans are read as one. `Stats.bytes_overlapping` counts bytes that two needs of one read name in different spans. It cannot see a second read of bytes that have already arrived.
@@ -153,7 +154,7 @@ The registry holds only bytes that still have to travel, as runs of neighbours. 
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="--cfg loom" cargo test --release -p scandal-next --features loom --lib loom_ -- --nocapture
 ```
 
-Each prints how many interleavings it explored and fails if that is one.
+Each prints how many interleavings it explored and fails if that is one. CI runs them, and checks in the log that they ran.
 
 `Position` is the starting row where rows are exact, with an ordinal prefix where they are not. The scan keeps an ordered set of live positions. Ordered output delivers a batch when it is the smallest live position, so pruned regions need no tombstones.
 
@@ -170,13 +171,13 @@ Runway is the bytes that some batch cannot do without and that are registered, i
 target = gain x min(CPU consumption rate, delivered bandwidth) x base latency
 ```
 
-It is one number, clamped by memory. Base latency is the mean over reads issued with the least on the way, without their transfer time, so our own queueing does not inflate it. Delivered bandwidth is the most that any read has seen in its lifetime. The host may supply an estimate of both, which measurements replace. Without one the scan starts at one region per worker, at least 256 KB each, and the target grows as measured bandwidth rises. Reading further ahead than this only lengthens the queue and adds waste. Speculative reads use spare capacity: they are issued only when required reads leave the pipe short of the target.
+It is one number, clamped by memory. Base latency is the mean over reads issued with the least on the way, without their transfer time, so our own queueing does not inflate it. Delivered bandwidth is the most that any read has seen in its lifetime. `Config.link` is the host's estimate of both, which measurements replace. It is required, because no rule can know a slow link before the first read returns. `LinkEstimate::LOCAL_DISK` and `LinkEstimate::OBJECT_STORE` are presets for a host that has not measured its own. Consumption starts at 0.3 bytes per nanosecond and worker, until something has been consumed. The target is at least one region per worker, of at least 256 KB each. Reading further ahead than this only lengthens the queue and adds waste. Speculative reads use spare capacity: they are issued only when required reads leave the pipe short of the target.
 
 The earliest live task may always proceed, so ordered output cannot deadlock. The budget is therefore soft by one task. It covers pending and opened bytes and the values of cells. Cells nobody is using give way when the next task needs the room.
 
 ### Issuing reads
 
-Registering is not issuing. `take_reads` chooses at the last moment, in this order: required reads by position, optional evidence that was admitted, speculative reads. It coalesces with registered neighbours within the gap limit. Withdrawing an unissued read is free. A read belongs to the needs waiting on it and has the highest priority among them; its failure reaches only a consumer that requires it. When a dynamic condition tightens, unissued work is rechecked against resident evidence before it is issued.
+Registering is not issuing. `take_reads` chooses at the last moment, in this order: required reads by position, optional evidence that was admitted, speculative reads. It coalesces with registered neighbours. A gap between them is read along if it is no larger than 64 KB and than what a round trip is worth, and if gaps stay within half of the read. Withdrawing an unissued read is free. A read belongs to the needs waiting on it and has the highest priority among them; its failure reaches only a consumer that requires it. When a dynamic condition tightens, unissued work is rechecked against resident evidence before it is issued.
 
 ### Frontier order
 
@@ -195,7 +196,7 @@ The policy is staged and explicit. Costs are compared only within a stage.
 | 5 | Exact filters | Order by work per rejected row |
 | 6 | Output columns | Register with the filter reads as speculative when the share expected to be needed x the bytes one round trip is worth is at least the share expected not to be x the bytes at risk; otherwise wait. The same rule covers what a format calls likely |
 
-A round trip is worth the latency times the lower of bandwidth and consumption, from the host's estimate at first and then as measured, so a fast local link rarely speculates and a slow one does. With neither it is worth 1 MiB. Before a filter has run, the share expected to be needed is one half, reduced by the share of rows that evidence has already excluded.
+A round trip is worth the latency times the lower of bandwidth and consumption, from the host's estimate at first and then as measured. So a fast local link rarely speculates and reads small gaps only, and a slow one does both. Before a filter has run, the share expected to be needed is one half, reduced by the share of rows that evidence has already excluded.
 
 The **ledger** records, per evidence source kind, field and condition: rows tested, rows rejected, CPU time and bytes. It starts from a conservative prior, retries a source it has given up on at a decaying rate, and resets a dynamic condition when it tightens. A shared table is charged once and credited for every condition it serves.
 
@@ -209,7 +210,7 @@ A host writes: a loop calling `step`, a pump calling `take_reads` and `complete`
 
 ## 6. Hard cases
 
-**Parquet page index and dictionary.** The footer gives each column chunk as a leaf over its whole byte range, with row-group evidence on the parent `Concat`. `refine` needs the offset index and yields a `Concat` of page leaves. Page evidence is its own cell, needing the column index bytes and the offset index cell, so both are visible from the footer and travel in one wave when both are wanted. On object storage a small chunk is read whole. The whole-chunk leaf takes the dictionary as a value and the bytes after it, which are adjacent and travel in one read. If the footer does not locate the dictionary, the leaf's span covers it and there is no cell. A chunk whose pages are all dictionary-coded offers the dictionary as `Values` on the row group. A page lists the dictionary cell in `likely`, or in `inputs` when the footer's encoding statistics are conclusive, so it travels with the first page.
+**Parquet page index and dictionary.** The footer gives each column chunk as a leaf over its whole byte range, with row-group evidence on the parent `Concat`. `refine` needs the offset index and yields a `Concat` of page leaves. Page evidence is its own cell, needing the column index bytes and the offset index cell, so both are visible from the footer and travel in one wave when both are wanted. On object storage a small chunk is read whole. The whole-chunk leaf takes the dictionary as a value and the bytes after it, which are adjacent and travel in one read. If the footer does not locate the dictionary, the leaf's span covers it and there is no cell. A chunk whose pages are all dictionary-coded offers the dictionary as `Values` on the row group. Dictionary codes are returned as such only for strings. Values of fixed width are expanded page by page, while the codes are in cache. A page lists the dictionary cell in `likely`, or in `inputs` when the footer's encoding statistics are conclusive, so it travels with the first page.
 
 **Zoned Vortex layout.** The layout tree maps directly: struct, chunked and flat become the matching shapes with on-demand children. A zoned layout becomes evidence on its child, whose `Cell<ZoneTable>` reads the stats table. Shared dictionary values are a cell the codec needs. Plugin layouts lower to these shapes or to a leaf with their own codec.
 

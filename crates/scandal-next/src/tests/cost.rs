@@ -102,27 +102,39 @@ fn memory_limit_holds_for_compressed_pages() {
     assert!(scan.stats().peak_bytes <= memory + task, "{:?}", scan.stats());
 }
 
-/// Every group has a dictionary that nobody needs once its batches are done.
+/// Every group has a dictionary that nobody needs once its batches are done. The limit makes the scan
+/// let go of it, and without one the end of the plan that names it.
 #[test]
-fn memory_limit_counts_shared_values() {
+fn shared_values_are_let_go() {
+    let weight = 1 << 20;
+    let (peak, stats) = dictionaries(4 * weight, weight, true);
+    assert!(peak <= 8, "{peak} dictionaries at once, and 4 fit: {stats}");
+    let (peak, stats) = dictionaries(1 << 40, weight, false);
+    assert!(peak <= 40, "{peak} dictionaries at once, and nobody holds the groups: {stats}");
+}
+
+/// The most alive at once in a scan of 300 groups.
+fn dictionaries(memory: usize, weight: usize, resident: bool) -> (usize, String) {
     struct Dictionary(Arc<AtomicUsize>);
     impl Drop for Dictionary { fn drop(&mut self) { self.0.fetch_sub(1, SeqCst); } }
     let (live, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let codec = plain();
-    let weight = 1 << 20;
-    let group = |g: u64| {
-        let (live, peak) = (Arc::clone(&live), Arc::clone(&peak));
-        let dictionary = Cell::new(vec![Need::Bytes(Span { object: METADATA, offset: g << 10, len: 512 })], move |_| {
+    let most = Arc::clone(&peak);
+    let group = move |g: u64| {
+        let (live, peak) = (Arc::clone(&live), Arc::clone(&most));
+        let dictionary = Cell::new(vec![Need::Bytes(Span { object: METADATA, offset: g << 18, len: 1 << 18 })], move |_| {
             peak.fetch_max(live.fetch_add(1, SeqCst) + 1, SeqCst);
             Ok(Step::Ready(Dictionary(Arc::clone(&live)), weight))
         });
         let inputs = smallvec![Need::Bytes(span(0, g * 100, 100)), Need::Value(dictionary.erase())];
         structure(vec![Plan::leaf(100, int(), Leaf { part: 0, inputs, likely: smallvec![], codec: Arc::clone(&codec) })])
     };
-    let scan = open(concat((0..300).map(group).collect()), Setup { projection: vec![0], memory: 4 * weight, workers: 4, ..Default::default() });
+    let plan = if resident { concat((0..300).map(group).collect()) } else {
+        Plan::concat(root(1), (1..=300).map(|g| g * 100).collect(), Children::new(move |g| Ok(Arc::new(group(g as u64)))))
+    };
+    let scan = open(plan, Setup { projection: vec![0], memory, workers: 4, lookahead: Lookahead::Fixed(1), ..Default::default() });
     same(run(&scan), expect(300 * 100, &[0], |_| true));
-    let peak = peak.load(SeqCst);
-    assert!(peak <= 8, "{peak} dictionaries at once, and 4 fit: {:?}", scan.stats());
+    (peak.load(SeqCst), format!("{:?}", scan.stats()))
 }
 
 /// A leaf that takes most of its bytes as a value looks as large as one that reads them itself, so the

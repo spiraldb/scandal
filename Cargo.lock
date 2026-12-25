@@ -6663,6 +6663,7 @@ dependencies = [
  "arrow-schema 60.2.0",
  "arrow-select 60.2.0",
  "bytes",
+ "parking_lot 0.12.5",
  "parquet",
  "scandal",
  "scandal-next",

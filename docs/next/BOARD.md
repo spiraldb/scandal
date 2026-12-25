@@ -42,6 +42,12 @@ Working notes for `ngates/scandal-next`. Newest entries at the bottom of each se
 - D9. The host may supply a starting estimate of the link, since it knows whether a store is local or remote. Measurements replace it.
 - D10. M2 stays open. It is measured again on the same 21 cases after T7. Bytes added by bridging a gap between reads are reported separately from all other excess: the first are a trade for fewer reads, the second must be zero or explained by a dictionary read twice until T8 is applied.
 - D12. T8 accepted. Steps 1 to 4 run now because they touch the format API or a gate. `split` follows, then DuckDB and Vortex readers (M3), which test the claim that formats need no hidden state.
+- D16. D2 is reversed. All three readers built keyed tables of cells to keep addresses stable, so a cell gets a `Key` and metadata values live in a weighed `Store` that the host may own. See [reviews/design.md](reviews/design.md) sections 1 and 3.
+- D17. `Step::More` may carry a state and name likely needs, unless DuckDB metadata can be opened in linear work without it (design.md section 2).
+- D18. The core picks, by measured cost per condition and batch, whether a condition sees surviving rows or the whole encoded batch (design.md section 4).
+- D19. `Codec::split`, `Leaf.likely`, `Cell::with_likely` and the path without a link estimate go. A concept stays only if a measurement paid for it.
+- D20. After this round every branch merges, then the behaviour-neutral moves of [reviews/simplicity.md](reviews/simplicity.md) come before any new feature.
+- D21. Builds use the `ohm` toolchain (`cargo +ohm`).
 - D14. The host always supplies a link estimate. Without one the object store misses are structural (T4). M1 is judged with the estimate: 18 of 20 cells on held-out seeds, so it is not met in full. Work goes on because the misses are small and known.
 - D15. `Codec::split` waits. No Parquet file at hand has many pages and no offset index (T9). DuckDB overflow strings may bring it back (T12).
 - D13. Wall times are compared with glibc trimming off (`MALLOC_MMAP_THRESHOLD_=1000000000 MALLOC_TRIM_THRESHOLD_=100000000000`), with the default reported beside it. li_full shows why: by default both engines vary by 70% between sessions, and with trimming off they are equal at 1 worker and 9% apart at 8.
@@ -801,3 +807,52 @@ SCANDAL_SEED=1000 SCANDAL_CASE_COUNT=4000 cargo test --release -p scandal-next-v
 #### Not run
 
 `perf` (`perf_event_paranoid` is 4); callgrind takes the AVX2 paths, not AVX-512. Debug builds, cold cache, object storage, a link estimate (D14), ordered output or limits on the real files, dynamic conditions, peak memory, large dictionaries. No test covers a nullable root, a root that is no struct, legacy statistics layouts, or a corrupt file. The random test drives a scan from one thread.
+### T11
+
+Base 81dcf95e. Reads and bytes are for one worker and 4 reads at once unless stated.
+
+#### Causes and fixes
+
+1. **`cb_user`.** Of 724,394 extra bytes, 685,136 were gaps read along with their neighbours, and 39,258 other waste. Speculation was the small part. Two UserID pages 62,597 bytes apart are now registered at the same moment, and passed the fixed gap rule (64 KB, gaps at most half) by a hair. A gap may now cost no more than a round trip is worth (extra bytes down to 301,424). The rest came from the first wave, where unmeasured consumption made a round trip look worth 300 KB. Consumption now starts at 0.3 bytes per ns and worker. Result: 6,849,759 bytes, equal to the old engine, in 327 to 329 reads against 331.
+2. **`li_full`.** The reader returned codes with a `DictArray` for every chunk that is all dictionary, so whoever used the column expanded a whole batch of codes that had left the cache. In callgrind with a 1 MiB L2, 9.09M last-level misses against 8.00M at equal instructions. Fixed-width columns now expand page by page, as in the old reader.
+3. **Shared values.** The address of a cell is its identity, so a value whose cell only the scan still holds can never be asked for again. `trim` lets go of those, looking at two kept cells for each one made. The Parquet reader kept the cells of all row groups for the life of the file, and now shares them only while a plan holds them. No new state in the core. Dropping values without this test (no kept list at all) failed 349 of 4,000 oracle cases and read up to 1.06 MB more.
+4. **D14.** `Config.link` is a `LinkEstimate`, with `LOCAL_DISK` (100 us, 3 GB/s) and `OBJECT_STORE` (30 ms, 1 GB/s). The rules for a missing estimate are gone. These figures are chosen, not measured.
+5. **Loom.** The job in `ci.yml` runs the five models, and `check-loom-log.sh` takes the modules to look for. Run locally with the `ci` profile: 580, 40, 26, 7 and 4 interleavings. The workflow itself has not run.
+6. **Nullable root.** The toy can make its root nullable, for the naive host only, because `Scan::open` refuses such a root. Of 20,000 cases: 0 fail with the right rule, 177 with the values rule that ignores the root (0 before), 712 when null counts are trusted under it.
+
+#### Peak memory, MB, 9 scans in one process
+
+| Case | 1 worker: old / before / now | 8 workers: old / before / now |
+|---|---|---|
+| one | 33 / 117 / 32 | 74 / 135 / 95 |
+| q6 | 34 / 163 / 38 | 89 / - / 107 |
+| q1 | 47 / 129 / 50 | 133 / - / 144 |
+| li_full | 51 / 174 / 54 | 108 / 221 / 136 |
+| hits_full | 60 / 89 / 65 | 149 / - / 130 |
+| hits_full.p | 74 / 183 / 76 | 211 / 347 / 293 |
+| hits_like.p | 106 / 130 / 87 | 194 / - / 272 |
+
+"Before" is with items 1 and 2 and without 3. One run each.
+
+#### Reads and bytes against the old engine
+
+Same bytes or fewer in all but two of the 21 cases at one worker: hits_phrase.p +81,920 as before, hits_adv.p about +106,000 (101 reads against 164). hits_counter.p falls from +307,961 bridged bytes to 0.
+
+#### Wall time
+
+Taken after item 2 alone, on a machine that others used, so weak evidence. New against old, with trimming off, 1 / 8 workers: li_full +15% / +12% before and +2% / -3% after; hits_full 0 / -4%; hits_full.p +2% / +2%; hits_counter.p -3% / +8%, the last unexplained. With the default allocator li_full stayed at +10% / +24%.
+
+#### Correctness
+
+Crate tests (only `a_chunk_that_describes_itself` fails), oracle 20,000 simulated and 50,000 threaded, naive host 20,000, Parquet differential 4,000 files. The 21 cases give the rows of the old engine and of parquet-rs at 1 and 8 workers.
+
+#### Worse
+
+- Reads rise where gaps are no longer bridged: hits_adv.p 79 to 101, hits_counter 20 to 22, hits_full 36 to 37, hits_counter.p 65 to 67.
+- `cb_user` at 8 workers reads 6.96 to 7.88 MB (8.07 to 8.69 before, 6.85 old). Each batch of a wave weighs its speculation against a whole round trip, though they share one.
+- Peak memory at 8 workers is still above the old engine in most cases.
+- A format that keeps its cells for good gains nothing from item 3.
+
+#### Not run
+
+Wall time of the final build, `tests/scaling.rs` and the lookahead studies: the machine became too busy. So the effect of the consumption prior and the gap rule on lookahead with a slow link is unmeasured. The presets have not been checked against a real object store.

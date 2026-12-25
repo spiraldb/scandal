@@ -15,6 +15,7 @@ use vortex_error::{VortexResult, vortex_bail};
 use crate::plan::{Codec, Inputs, Leaf, Need, Opened, Piece, Plan, Shape, Span, Step};
 use crate::reads::{Class, Reads, Urgency, Waiter, Waiters};
 use crate::resolve::{Slot, Sweep, Until};
+use crate::scan::LinkEstimate;
 
 const LEN: u32 = 16;
 
@@ -31,7 +32,7 @@ impl Codec for Counting {
 struct World { reads: Arc<Reads>, codec: Arc<Counting>, ran: [AtomicUsize; 2] }
 
 impl World {
-    fn new() -> Arc<Self> { Arc::new(Self { reads: Reads::new(None), codec: Arc::new(Counting(AtomicUsize::new(0))), ran: Default::default() }) }
+    fn new() -> Arc<Self> { Arc::new(Self { reads: Reads::new(LinkEstimate::LOCAL_DISK), codec: Arc::new(Counting(AtomicUsize::new(0))), ran: Default::default() }) }
 
     fn slot(&self, part: u32) -> Arc<Slot> {
         let inputs = smallvec![Need::Bytes(Span { object: 0, offset: u64::from(part * LEN), len: LEN })];
@@ -69,7 +70,7 @@ impl World {
     }
 
     fn pump(&self) {
-        for read in self.reads.take(8, 0) {
+        for read in self.reads.take(8, 0, 0) {
             let waiters: Waiters = self.reads.complete(read.id, Ok(ByteBuffer::zeroed(read.span.len as usize)), 1).unwrap();
             self.fire(waiters);
             self.reads.settled();
@@ -192,7 +193,7 @@ fn loom_an_idle_check_sees_a_read_that_is_on_its_way() {
         drop(gone);
         let idle = Arc::clone(&world);
         let idle = thread::spawn(move || assert!(idle.reads.any_outstanding()));
-        assert_eq!(world.reads.take(8, 0).len(), 1);
+        assert_eq!(world.reads.take(8, 0, 0).len(), 1);
         idle.join().unwrap();
         assert_eq!(world.reads.pending(), LEN as usize);
     });

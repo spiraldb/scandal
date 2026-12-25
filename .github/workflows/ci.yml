@@ -137,6 +137,12 @@ jobs:
           cargo test --profile ci --locked -p scandal --no-default-features --features loom --lib loom \
             -- --format=pretty --color never 2>&1 | tee "$RUNNER_TEMP/loom.log"
           scripts/check-loom-log.sh "$RUNNER_TEMP/loom.log"
+      - name: Loom models of scandal-next
+        shell: bash
+        run: |
+          cargo test --profile ci --locked -p scandal-next --features loom --lib loom_ \
+            -- --format=pretty --color never 2>&1 | tee "$RUNNER_TEMP/loom-next.log"
+          scripts/check-loom-log.sh "$RUNNER_TEMP/loom-next.log" tests::models
       - name: Compiler cache stats
         if: always() && runner.environment == 'self-hosted'
         run: sccache --show-stats

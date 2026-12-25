@@ -74,9 +74,11 @@ pub fn field_dtype(field: usize) -> DType {
     }
 }
 
-pub fn root_dtype() -> DType {
+pub fn root_dtype() -> DType { nullable_root_dtype(false) }
+
+pub fn nullable_root_dtype(nullable: bool) -> DType {
     let fields = StructFields::new(FieldNames::from(NAMES), (0..6).map(field_dtype).collect());
-    DType::Struct(fields, Nullability::NonNullable)
+    DType::Struct(fields, nullable.into())
 }
 
 pub struct Table {
@@ -127,6 +129,12 @@ impl Table {
             }
         }
         Self { rows, columns }
+    }
+
+    /// What a query sees: the fields of a null row are null, whatever is stored in them.
+    pub fn under(&self, null_roots: &[bool]) -> Self {
+        let seen = |column: &Column| column.iter().zip(null_roots).map(|(v, null)| v.clone().filter(|_| !null)).collect();
+        Self { rows: self.rows, columns: self.columns.iter().map(seen).collect() }
     }
 
     pub fn array(&self) -> ArrayRef {

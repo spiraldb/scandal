@@ -160,14 +160,14 @@ struct Setup {
     workers: usize,
     memory: usize,
     lookahead: Lookahead,
-    link: Option<LinkEstimate>,
+    link: LinkEstimate,
     /// Reads take no time.
     frozen: bool,
 }
 
 impl Default for Setup {
     fn default() -> Self {
-        Self { filter: None, projection: vec![0, 1, 2], ordered: true, limit: None, workers: 1, memory: 1 << 30, lookahead: Lookahead::Adaptive, link: None, frozen: false }
+        Self { filter: None, projection: vec![0, 1, 2], ordered: true, limit: None, workers: 1, memory: 1 << 30, lookahead: Lookahead::Adaptive, link: LinkEstimate::LOCAL_DISK, frozen: false }
     }
 }
 

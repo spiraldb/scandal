@@ -70,6 +70,7 @@ fn build(seed: u64, shape: Shape, mut cell: impl FnMut(&mut Rng, usize, usize) -
         delete_one_in: 1,
         sloppy: false,
         bare_root: false,
+        null_roots: false,
     };
     let toy = Toy::write(&table, options, &mut rng);
     (table, toy)
@@ -127,15 +128,18 @@ fn workloads(seed: u64) -> Vec<Workload> {
 #[derive(Clone, Copy)]
 struct Setting {
     lookahead: Lookahead,
-    /// How far the host's estimate of latency and of bandwidth is off, or none.
+    /// How far the host's estimate of latency and of bandwidth is off. None is a host that only knows
+    /// whether the store is local.
     off: Option<(f64, f64)>,
 }
 
 impl Setting {
-    fn estimate(&self, profile: Profile) -> Option<LinkEstimate> {
-        let (latency, bandwidth) = self.off?;
+    fn estimate(&self, profile: Profile) -> LinkEstimate {
+        let Some((latency, bandwidth)) = self.off else {
+            return if profile.latency_ns < 1_000_000 { LinkEstimate::LOCAL_DISK } else { LinkEstimate::OBJECT_STORE };
+        };
         let bytes_per_s = profile.bytes_per_s.unwrap_or(100_000_000_000);
-        Some(LinkEstimate { latency_ns: (profile.latency_ns as f64 * latency) as u64, bytes_per_s: (bytes_per_s as f64 * bandwidth) as u64 })
+        LinkEstimate { latency_ns: (profile.latency_ns as f64 * latency) as u64, bytes_per_s: (bytes_per_s as f64 * bandwidth) as u64 }
     }
 }
 
@@ -291,7 +295,7 @@ fn changing_link_study() {
         Profile { name: "nvme x10", bytes_per_s: Some(300_000_000), change: Some((40_000_000, 3_000_000_000)), ..nvme },
         Profile { name: "object x10", bytes_per_s: Some(100_000_000), change: Some((300_000_000, 1_000_000_000)), ..object },
     ];
-    compare(&links, &[("none", None), ("correct", Some((1.0, 1.0)))]);
+    compare(&links, &[("preset", None), ("correct", Some((1.0, 1.0)))]);
 }
 
 /// The best fixed window is one window for all seeds of a cell, the one with the least total time.
@@ -300,7 +304,7 @@ fn changing_link_study() {
 #[ignore = "prints a table"]
 fn lookahead_study() {
     let estimates = [
-        ("none", None),
+        ("preset", None),
         ("correct", Some((1.0, 1.0))),
         ("latency x10", Some((10.0, 1.0))),
         ("latency /10", Some((0.1, 1.0))),
@@ -312,7 +316,7 @@ fn lookahead_study() {
 
 fn compare(links: &[Profile], estimates: &[(&str, Option<(f64, f64)>)]) {
     let adaptive: Vec<_> = estimates.iter().map(|&(_, off)| Setting { lookahead: Lookahead::Adaptive, off }).collect();
-    let fixed: Vec<_> = (0..7).map(|i| Setting { lookahead: Lookahead::Fixed(64 << 10 << (2 * i)), off: None }).collect();
+    let fixed: Vec<_> = (0..7).map(|i| Setting { lookahead: Lookahead::Fixed(64 << 10 << (2 * i)), off: Some((1.0, 1.0)) }).collect();
     let settings: Vec<_> = adaptive.iter().chain(&fixed).copied().collect();
     let (names, cells) = sweep(&settings, links);
     print!("{:<18} {:<10} {:>7} {:>9}", "workload", "device", "window", "best ms");

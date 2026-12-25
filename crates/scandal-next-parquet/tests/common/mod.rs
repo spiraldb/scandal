@@ -178,7 +178,7 @@ pub fn scan(
         limit: None,
     };
     let lookahead = rng.pick(&[Lookahead::Adaptive, Lookahead::Fixed(0), Lookahead::Fixed(1 << 20)]);
-    let config = Config { workers: 2, memory: 1 << 24, lookahead, clock: Arc::new(|| 0), link: None };
+    let config = Config { workers: 2, memory: 1 << 24, lookahead, clock: Arc::new(|| 0), link: scandal_next::scan::LinkEstimate::LOCAL_DISK };
     let scan = Scan::open(plan, query, config)?;
     let mut ctx = session.create_execution_ctx();
     let (mut batches, mut flying) = (vec![], vec![]);

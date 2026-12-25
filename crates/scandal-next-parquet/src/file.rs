@@ -1,7 +1,8 @@
 //! Row groups and fields.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
+use parking_lot::Mutex;
 use scandal::plan::FieldOrdinal;
 use scandal_next::condition::ZoneTable;
 use scandal_next::plan::{Cell, Children, Evidence, FieldPath, Plan};
@@ -14,7 +15,6 @@ use crate::footer::Footer;
 use crate::pages;
 use crate::stats;
 
-/// Cells must be the same on every visit, so what holds them is built once and kept.
 pub(crate) struct File {
     footer: Arc<Footer>,
     /// Row groups that have rows.
@@ -25,7 +25,15 @@ pub(crate) struct File {
 
 struct Group {
     ordinal: usize,
-    fields: OnceLock<Box<[OnceLock<Field>]>>,
+    /// Everybody must see the same cells, so they are shared for as long as a plan holds them.
+    chunks: Mutex<Weak<Chunks>>,
+}
+
+/// The column chunks of a row group that have been asked for.
+struct Chunks {
+    footer: Arc<Footer>,
+    ordinal: usize,
+    fields: Box<[OnceLock<Field>]>,
 }
 
 /// One column chunk.
@@ -49,7 +57,7 @@ impl File {
             if n > 0 {
                 rows += n;
                 row_ends.push(rows);
-                groups.push(Group { ordinal, fields: OnceLock::new() });
+                groups.push(Group { ordinal, chunks: Mutex::default() });
             }
         }
         let dtype = footer.schema.vortex_dtype().clone();
@@ -67,26 +75,37 @@ impl File {
         self.zones.get(field.0)?.get_or_init(build).clone()
     }
 
-    fn group(self: &Arc<Self>, group: usize) -> Arc<Plan> {
+    fn group(&self, group: usize) -> Arc<Plan> {
         let rows = self.row_ends[group] - group.checked_sub(1).map_or(0, |before| self.row_ends[before]);
-        let (fields, zones, values) = (Arc::clone(self), Arc::clone(self), Arc::clone(self));
-        let fields = Children::new(move |field| Ok(fields.field(group, field)?.plan));
+        let fields = self.chunks(group);
+        let (zones, values) = (Arc::clone(&fields), Arc::clone(&fields));
         // An unsupported column fails when it is read, not when it is asked for evidence.
-        let plan = Plan::structure(rows, self.footer.schema.vortex_dtype().clone(), fields)
-            .with_evidence(Evidence::Zones(Arc::new(move |path| zones.field(group, root_field(path)?.0).ok()?.page_zones)))
-            .with_evidence(Evidence::Values(Arc::new(move |path| values.field(group, root_field(path)?.0).ok()?.values)));
+        let plan = Plan::structure(rows, self.footer.schema.vortex_dtype().clone(), Children::new(move |field| Ok(fields.field(field)?.plan)))
+            .with_evidence(Evidence::Zones(Arc::new(move |path| zones.field(root_field(path)?.0).ok()?.page_zones)))
+            .with_evidence(Evidence::Values(Arc::new(move |path| values.field(root_field(path)?.0).ok()?.values)));
         Arc::new(plan)
     }
 
-    fn field(&self, group: usize, field: usize) -> VortexResult<Field> {
-        let group = &self.groups[group];
-        let fields = group.fields.get_or_init(|| self.zones.iter().map(|_| OnceLock::new()).collect());
-        if let Some(field) = fields[field].get() {
+    fn chunks(&self, group: usize) -> Arc<Chunks> {
+        let Group { ordinal, chunks } = &self.groups[group];
+        let mut chunks = chunks.lock();
+        chunks.upgrade().unwrap_or_else(|| {
+            let fields = self.zones.iter().map(|_| OnceLock::new()).collect();
+            let new = Arc::new(Chunks { footer: Arc::clone(&self.footer), ordinal: *ordinal, fields });
+            *chunks = Arc::downgrade(&new);
+            new
+        })
+    }
+}
+
+impl Chunks {
+    fn field(&self, field: usize) -> VortexResult<Field> {
+        if let Some(field) = self.fields[field].get() {
             return Ok(field.clone());
         }
-        let built = Field::try_new(&self.footer, group.ordinal, field)?;
+        let built = Field::try_new(&self.footer, self.ordinal, field)?;
         // Whoever was first wins, so that everybody sees the same cells.
-        Ok(fields[field].get_or_init(|| built).clone())
+        Ok(self.fields[field].get_or_init(|| built).clone())
     }
 }
 
