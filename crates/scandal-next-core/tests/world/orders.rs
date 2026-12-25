@@ -33,6 +33,9 @@ pub fn every_order(make: impl Fn() -> World, at_end: impl Fn(&World)) -> Orders 
         }
         let mut hasher = DefaultHasher::new();
         world.key().hash(&mut hasher);
+        // Equal owner states may have different read histories or worker observations.
+        (&world.issued, &world.successful, &world.seen).hash(&mut hasher);
+        (&world.at_issue, &world.run_versions).hash(&mut hasher);
         if !visited.insert(hasher.finish()) {
             continue;
         }

@@ -7,6 +7,8 @@
 #![allow(dead_code, unused_imports, clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::cast_possible_truncation)]
 
 mod orders;
+mod pair;
+pub use pair::Pair;
 mod script;
 
 use std::cell::Cell;
@@ -97,8 +99,18 @@ pub struct World {
     /// The first failure that some job could not do without when it happened.
     pub needed: Option<u32>,
     pub trace: Vec<Event>,
+    pub issued: Vec<Span>,
+    pub at_issue: Vec<u64>,
+    pub run_versions: Vec<u64>,
+    pub successful: Vec<Span>,
+    pub first_end: Option<Ended>,
     till: Rc<Cell<usize>>,
     alive: usize,
+    // Two scans use disjoint ranges of Who and pay into the same bank.
+    base: u64,
+    external: usize,
+    peer_flights: usize,
+    foreign: Vec<Who>,
 }
 
 impl World {
@@ -123,8 +135,17 @@ impl World {
             seen: Vec::new(),
             needed: None,
             trace: Vec::new(),
+            issued: Vec::new(),
+            at_issue: Vec::new(),
+            run_versions: Vec::new(),
+            successful: Vec::new(),
+            first_end: None,
             till: Rc::new(Cell::new(0)),
             alive: 0,
+            base: 0,
+            external: 0,
+            peer_flights: 0,
+            foreign: vec![],
         };
         world.check();
         world
@@ -232,7 +253,15 @@ impl World {
                 Saw::Nothing
             }
         };
+        if self.first_end.is_some() {
+            let local = self.base..self.base + self.workers.len() as u64;
+            assert!(!fx.wake.iter().any(|who| local.contains(&who.0)), "local wake after end");
+        }
         self.after(fx);
+        if let Some(end) = self.owner.ended().map(number) {
+            self.first_end.get_or_insert(end);
+        }
+        assert_eq!(self.first_end, self.owner.ended().map(number), "terminal result changed");
         self.check();
         saw
     }
@@ -241,6 +270,7 @@ impl World {
         assert!(matches!(self.workers[worker].0, Doing::Free | Doing::Asleep(Some(_))), "worker {worker} cannot step");
         self.workers[worker].1 = self.bounds;
         let caller = Caller { who: Who(worker as u64), reads: self.reads, advice: self.bounds, debt };
+        let caller = Caller { who: Who(self.base + worker as u64), ..caller };
         let (owner, bank, scan) = (&mut self.owner, &mut self.bank, self.scan);
         let next = locked(|| owner.step(&mut bank.account(scan), caller, fx));
         let (doing, saw) = match next {
@@ -249,6 +279,20 @@ impl World {
                 (Doing::Holding(tasks), saw)
             }
             Next::Reads(issues) => {
+                assert!(!issues.is_empty() && issues.len() <= self.reads);
+                assert!(self.first_end.is_none());
+                for (i, issue) in issues.iter().enumerate() {
+                    let s = issue.span;
+                    assert!(!s.is_empty());
+                    assert_eq!(issue.drawn as u64, s.len());
+                    let pending = self.air.iter().chain(&issues[..i]).map(|r| r.span);
+                    for old in pending.chain(self.successful.iter().copied()) {
+                        assert!(old.object != s.object || old.end <= s.start || old.start >= s.end,
+                            "second read {s:?} overlaps {old:?}\n{}", self.story());
+                    }
+                    self.issued.push(s);
+                    self.at_issue.push(self.bounds);
+                }
                 for issue in &issues {
                     assert!(self.owner.wanted(issue.flight), "{issue:?} was issued and no filed job wants it");
                 }
@@ -257,6 +301,8 @@ impl World {
                 (Doing::Free, saw)
             }
             Next::Output(output) => {
+                assert!(self.first_end.is_none());
+                assert_eq!(output.sequence, self.delivered.len() as u64);
                 let What::Rows(tag) = output.value.what else { panic!("{:?} was handed out as rows", output.value) };
                 let delivered = Delivered { tag, at: output.at, rows: output.rows, sequence: output.sequence };
                 self.delivered.push(delivered);
@@ -302,6 +348,7 @@ impl World {
         let Task { id, mut job, have, room } = task;
         let had: Vec<Had> = have.iter().map(|had| had.as_ref().map(|it| it.as_ref().map(|v| v.what).map_err(|e| e.0))).collect();
         self.seen.push((job.tag, had.clone()));
+        self.run_versions.push(bounds);
         drop(have);
         let paid = (room > 0).then(|| self.mint(room));
         let name = if let Role::Make(name) = job.role { Some(name) } else { None };
@@ -341,6 +388,9 @@ impl World {
         let issue = self.air.remove(at);
         let touches = |bad: &Span| bad.object == issue.span.object && bad.start < issue.span.end && issue.span.start < bad.end;
         let code = self.bad.iter().find(|(bad, _)| touches(bad)).map(|(_, code)| *code);
+        if code.is_none() {
+            self.successful.push(issue.span);
+        }
         self.alive += issue.drawn;
         let paid = Rc::new(Charge { bytes: issue.drawn, till: Rc::clone(&self.till) });
         let needing = self.owner.needing(issue.flight);
@@ -382,6 +432,11 @@ impl World {
         self.alive -= back;
         self.bank.give(back, &mut wake);
         for Who(worker) in wake {
+            if !(self.base..self.base + self.workers.len() as u64).contains(&worker) {
+                self.foreign.push(Who(worker));
+                continue;
+            }
+            let worker = worker - self.base;
             if let Some((doing @ Doing::Asleep(_), _)) = self.workers.get_mut(worker as usize) {
                 *doing = Doing::Free;
             }
@@ -402,6 +457,8 @@ impl World {
         }).sum();
         let air: usize = self.air.iter().map(|issue| issue.drawn).sum();
         let owed = self.alive + air + held + self.owner.room();
+        let owed = owed + self.external;
+        assert_eq!(self.bank.taken(), self.air.len() + self.peer_flights, "lost or invented slot\n{}", self.story());
         assert_eq!(self.bank.drawn(), owed, "the bank has drawn what nobody holds\n{}", self.story());
         assert_eq!(self.owner.ended().is_some(), self.bank.ended(self.scan), "owner and bank disagree about the end");
         for (index, (doing, bounds)) in self.workers.iter().enumerate() {
@@ -409,6 +466,7 @@ impl World {
             assert!(self.owner.ended().is_none(), "worker {index} sleeps through the end\n{}", self.story());
             let (mut owner, mut bank, mut fx) = (self.owner.clone(), self.bank.clone(), Effects::new());
             let caller = Caller { who: Who(index as u64), reads: self.reads, advice: *bounds, debt: false };
+            let caller = Caller { who: Who(self.base + index as u64), ..caller };
             let next = locked(|| owner.step(&mut bank.account(self.scan), caller, &mut fx));
             let nothing = matches!(next, Next::Idle | Next::NeedMemory(_));
             assert!(nothing, "worker {index} sleeps and a step would give it {next:?}\n{}", self.story());
@@ -435,5 +493,29 @@ fn number(end: &Result<(), Stop<Fail>>) -> Ended {
         Err(Stop::Failed(Fail(code))) => Err(Stop::Failed(*code)),
         Err(Stop::Cancelled) => Err(Stop::Cancelled),
         Err(Stop::Fault(fault)) => Err(Stop::Fault(*fault)),
+    }
+}
+
+impl World {
+    /// Unlike a simple failed arrival this error isn't owed until the isolated retry fails.
+    pub fn mixed_failure(&mut self, code: u32) {
+        assert_eq!(self.air.len(), 1);
+        self.trace.push(Event::Arrive(0));
+        let issue = self.air.remove(0);
+        let mut fx = Effects::new();
+        locked(|| self.owner.arrive(&mut self.bank.account(self.scan), issue.flight, Err(Fail(code)), &mut fx));
+        self.bank.give(issue.drawn, &mut fx.wake);
+        self.after(fx);
+        self.check();
+        assert!(self.owner.ended().is_none(), "a mixed error escaped");
+    }
+}
+
+impl World {
+    pub fn raise_memory(&mut self, bytes: usize) {
+        let mut fx = Effects::new();
+        self.bank.set_memory(bytes, &mut fx.wake);
+        self.after(fx);
+        self.check();
     }
 }
