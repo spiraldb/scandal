@@ -10,7 +10,7 @@ use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 
-use super::{Known, Region};
+use super::{Region, Rows};
 use crate::plan::{ErasedCodec, Opened, Piece};
 use crate::resolve::{Request, Slot};
 
@@ -70,8 +70,8 @@ impl Region {
         for d in self.columns.iter().filter_map(|c| c.decoded.as_ref()) { assert_eq!(d.array.len() as u64, self.live().len()); }
     }
 
-    pub fn park(&mut self, keep: impl Fn(usize, &Known) -> bool, ctx: &mut ExecutionCtx) -> VortexResult<()> {
-        self.columns.retain(|c| keep(c.field, &self.rows.known));
+    pub fn park(&mut self, keep: impl Fn(usize, &Rows) -> bool, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+        self.columns.retain(|c| keep(c.field, &self.rows));
         self.prune();
         let live = self.live();
         for d in self.columns.iter_mut().filter_map(|c| c.decoded.as_mut()) {

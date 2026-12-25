@@ -79,8 +79,8 @@ fn all_nan_below_nullable() {
     let mut ctx = ExecutionCtx::new(session());
     let zone = Zone { nan_count: Some(2), ..Default::default() };
     let table = ZoneTable::from_zones(float, vec![2].into(), &[zone], &mut ctx).unwrap();
-    let proof = conditions.iter().next().unwrap().prove(&[(&path(&[0, 0]), &table)], &mut ctx).unwrap();
-    assert_eq!(proof.proven_true.len(), 0);
+    let proof = conditions.iter().next().unwrap().prove(0..2, &[(&path(&[0, 0]), &table)], &mut ctx).unwrap();
+    assert!((0..2).all(|row| proof.permits(row, false)));
 }
 
 struct Alternating;
@@ -116,8 +116,8 @@ fn selected_struct_dictionary() {
     let expr = is_null(select(["x"], col("s"))).bind(&root).unwrap();
     let conditions = Conditions::compile(&root, Some(&expr), &[], &session()).unwrap();
     let values = PrimitiveArray::from_iter([1_i64]).into_array();
-    let proof = conditions.iter().next().unwrap().prove_values(&values, true, 2, &mut ExecutionCtx::new(session())).unwrap();
-    assert_eq!(proof.proven_false.len(), 0);
+    let proof = conditions.iter().next().unwrap().prove_values(0..2, &values, &mut ExecutionCtx::new(session())).unwrap();
+    assert!((0..2).all(|row| proof.permits(row, true)));
 }
 
 #[test]

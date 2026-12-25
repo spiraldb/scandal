@@ -11,7 +11,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 
 use crate::batch::Batch;
 use crate::condition::ConditionId;
-use crate::evidence::{Ask, Place, Seen, Visit, Wants};
+use crate::evidence::{Ask, Place, Visit, Wants};
 use crate::fields::{Path, all_valid};
 use crate::ledger::Kind;
 use crate::plan::{Plan, Shape};
@@ -148,15 +148,14 @@ impl Explore {
         while let Node::Tree { visit, refine } = &mut self.node {
             let Some(row) = self.region.rows().next_row(self.region.span().start) else { return Ok(true) };
             self.region.skip_to(row);
-            let mut seen = Seen::default();
+            let mut local = Wants::default();
             // The remainder comes here once for every child, so it must not look at all of its rows.
-            let open = visit.is_open() || {
+            if !visit.is_open() {
                 let known = self.region.rows().clip(self.region.span().clone());
                 let conditions = shared.open_conditions(&known);
-                let ask = Ask { conditions: &conditions, rows: known.len(), head, column: None, lacking: &|fact| known.lacking(&fact) };
-                visit.look(shared, &ask, &mut seen, ctx)?
-            };
-            self.region.walks().0.learn(&mut seen);
+                let ask = Ask { conditions: &conditions, rows: known.len(), head, column: None };
+                visit.look(shared, &ask, self.region.walks().0, &mut local, ctx)?;
+            }
             let Some(row) = self.region.rows().next_row(row) else { return Ok(true) };
             self.region.skip_to(row);
             if visit.plan.shape.is_none() {
@@ -165,11 +164,11 @@ impl Explore {
                 if slot.is_done() {
                     slot.value()?;
                 } else {
-                    seen.wants.slots.push((Arc::clone(slot), Class::Required));
+                    local.slots.push((Arc::clone(slot), Class::Required));
                 }
             }
-            if !seen.wants.slots.is_empty() {
-                match drive(&seen.wants, row, shared)? {
+            if !local.slots.is_empty() {
+                match drive(&local, row, shared)? {
                     Drive::Ready => continue,
                     Drive::Wait(waiter) => {
                         out.waiting = Some((self, waiter));
@@ -177,7 +176,7 @@ impl Explore {
                     }
                 }
             }
-            debug_assert!(open);
+            debug_assert!(visit.is_open());
             if let Some(slot) = refine.take() {
                 let finer = visit.refined(&slot, true)?;
                 if shared.is_limited() && finer.plan.shape.is_some() {
@@ -277,7 +276,7 @@ impl Explore {
         let epoch = shared.epoch();
         if epoch != self.epoch {
             self.epoch = epoch;
-            self.region.recheck(|r| r.excluded(shared, epoch, ctx))?;
+            self.region.recheck(shared, ctx);
         }
         Ok(())
     }
@@ -622,15 +621,14 @@ impl Column<Walk> {
         loop {
             let (visit, refine) = self.walk.path.last_mut().unwrap();
             let rows = visit.end() - row;
-            let mut seen = Seen::default();
+            let mut local = Wants::default();
             let end = visit.end();
-            let lacking = |fact| ahead.clip(row..end).lacking(&fact);
             // Conditions read the struct, not the booleans that say where it is null.
             let ask_conditions = conditions;
             let conditions = if visit.depth > column.path.len() { &[] } else { conditions };
-            let ask = Ask { conditions, rows, head, column: Some(&column.path), lacking: &lacking };
-            let open = visit.look(shared, &ask, &mut seen, ctx)?;
-            if ahead.learn(&mut seen) { return Ok(Descent::Revisit) }
+            let ask = Ask { conditions, rows, head, column: Some(&column.path) };
+            if !visit.is_open() && visit.look(shared, &ask, ahead, &mut local, ctx)? { return Ok(Descent::Revisit) }
+            let open = visit.is_open();
             if (!open || visit.plan.refine.is_some()) && !shared.projected.contains(&self.field) {
                 let known = ahead.clip(row..end);
                 if !ask_conditions.iter().any(|id| shared.first_reads(*id, self.field) && !known.open(*id).is_empty()) {
@@ -665,7 +663,7 @@ impl Column<Walk> {
             if let Some(Refine::Wanted(slot)) = refine {
                 if !slot.is_done() {
                     let class = if coarse.is_some() { Class::Evidence } else { Class::Required };
-                    seen.wants.slots.push((Arc::clone(slot), class));
+                    local.slots.push((Arc::clone(slot), class));
                 } else if open || coarse.is_none() && slot.value().is_err() {
                     match visit.refined(slot, false) {
                         Ok(finer) => {
@@ -678,9 +676,9 @@ impl Column<Walk> {
                     }
                 }
             }
-            if !seen.wants.slots.is_empty() || !open {
-                wants.evidence |= seen.wants.evidence;
-                wants.slots.append(&mut seen.wants.slots);
+            if !local.slots.is_empty() || !open {
+                wants.evidence |= local.evidence;
+                wants.slots.append(&mut local.slots);
                 return Ok(Descent::Blocked);
             }
             if visit.plan.dtype.is_struct() && let Some(child) = others.clone().find_map(|other| other.visited(visit, row, &column.path, shared)) {

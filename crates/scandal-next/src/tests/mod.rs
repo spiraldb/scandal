@@ -5,6 +5,7 @@ mod ending;
 mod faults;
 mod host;
 mod incremental;
+mod implications;
 mod nested;
 #[cfg(all(loom, feature = "loom"))]
 mod models;

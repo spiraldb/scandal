@@ -114,6 +114,7 @@ fn matches_what_was_written() {
         }
         let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
         let file = write(&mut rng, &batch, &session).unwrap();
+        common::audit(open, &file, &batch, &session, seed);
         layouts(&file, &session, &mut seen);
         for _ in 0..4 {
             let filter = (rng.below(8) > 0).then(|| predicate(&mut rng, &batch, &session, 2));
@@ -142,6 +143,7 @@ fn a_list_in_a_flat_layout_is_like_any_other_array() {
     let list = ListArray::from_iter_primitive::<arrow_array::types::Int32Type, _, _>([Some(vec![Some(1)]), None, Some(vec![])]);
     let batch = RecordBatch::try_from_iter([("list", Arc::new(list) as ArrayRef)]).unwrap();
     let file = write(&mut Rng(1), &batch, &session).unwrap();
+    common::audit(open, &file, &batch, &session, 1);
     let (rows, _) = scan(&mut Rng(0), open, &file, None, &[0], &session).unwrap();
     let want = expected(&batch, None, &[0], &session);
     let got = concat(rows, &want, &session);
@@ -154,7 +156,12 @@ fn ordered_limit_crosses_file_boundaries() {
     let mut rng = Rng(1);
     let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..12));
     let batch = RecordBatch::try_from_iter([("x", values)]).unwrap();
-    let files = [(0, 2), (2, 3), (5, 7)].map(|(start, len)| write(&mut rng, &batch.slice(start, len), &session).unwrap());
+    let files = [(0, 2), (2, 3), (5, 7)].map(|(start, len)| {
+        let part = batch.slice(start, len);
+        let file = write(&mut rng, &part, &session).unwrap();
+        common::audit(open, &file, &part, &session, 1);
+        file
+    });
     let filter = gt(col("x"), lit(2_i32));
     let want = expected(&batch, Some(&filter), &[0], &session).slice(0, 4);
     let (got, _) = common::scan_directory(&mut rng, open, &files, Some(&filter), &[0], Some(4), &session).unwrap();
@@ -213,6 +220,9 @@ fn nested_structs_match_the_existing_reader() {
         let (rows, mut nodes) = (rng.pick(&[1, 300, 3000, 6000]), vec![]);
         let batch = RecordBatch::from(nested(&mut rng, &types, rows, 3, None, &mut nodes));
         let file = write(&mut rng, &batch, &session).unwrap();
+        let audited = scandal_next::audit::file(open(0, file.len() as u64, &session), &file, &session)
+            .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        assert_eq!(audited.len(), batch.num_rows(), "seed {seed}");
         layouts(&file, &session, &mut seen);
         let leaves: Vec<_> = nodes.iter().filter(|node| !node.values.data_type().is_nested()).collect();
         for _ in 0..4 {
@@ -262,6 +272,7 @@ fn a_nested_field_reads_only_its_own_bytes() {
     let last = noise();
     let batch = RecordBatch::try_from_iter([("s", Arc::new(inner) as ArrayRef), ("last", last)]).unwrap();
     let file = write(&mut Rng(1), &batch, &session).unwrap();
+    common::audit(open, &file, &batch, &session, 1);
     let bytes = |path: &[usize]| {
         let path: Vec<_> = path.iter().map(|step| FieldOrdinal(*step)).collect();
         scan_paths(&mut Rng(0), open, &file, None, vec![Path::from(&path[..])], &session).unwrap().1.bytes_read
@@ -293,6 +304,7 @@ fn a_zone_map_of_codes_says_nothing_about_the_values() {
     });
     let mut seen = BTreeMap::new();
     layouts(&file, &session, &mut seen);
+    assert_eq!(scandal_next::audit::file(open(0, file.len() as u64, &session), &file, &session).unwrap().len(), batch.num_rows());
     assert!(seen.contains_key("vortex.dict") && seen.contains_key("vortex.zoned"), "{seen:?}");
     for filter in [eq(col("a"), lit(1000_u16)), lt(col("a"), lit(10_u16)), gt(col("a"), lit(3_u16))] {
         let want = expected(&batch, Some(&filter), &[0], &session);

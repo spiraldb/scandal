@@ -1,0 +1,242 @@
+//! Eager interpreter for reader tests. No query, pruning or execution shell.
+
+use std::sync::Arc;
+
+use rustc_hash::{FxHashMap, FxHashSet};
+use scandal::kernel::RowSet;
+use vortex_array::arrays::{ChunkedArray, StructArray};
+use vortex_array::dtype::{DType, Nullability};
+use vortex_array::validity::Validity;
+use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute};
+use vortex_buffer::ByteBuffer;
+use vortex_error::{VortexResult, vortex_ensure, vortex_err};
+use vortex_mask::Mask;
+use vortex_session::VortexSession;
+
+use crate::plan::{AnyCell, Cell, Input, Inputs, Need, Piece, Plan, Retained, Shape, Step, Value};
+
+mod evidence;
+#[cfg(test)]
+mod tests;
+
+/// Check a plan over revision-bound objects. Returns all visible rows for
+/// comparison with an independent reader, in physical order without gaps.
+pub fn audit(plan: &Plan, objects: &[(u32, &[u8])], session: &VortexSession) -> VortexResult<ArrayRef> {
+    Audit::new(objects, session).table(plan)
+}
+
+/// Include the opening recipe for a single file at object zero.
+pub fn file(open: Cell<Arc<Plan>>, bytes: &[u8], session: &VortexSession) -> VortexResult<ArrayRef> {
+    let objects = [(0, bytes)];
+    let mut audit = Audit::new(&objects, session);
+    let plan = audit.get(&open)?;
+    audit.table(&plan)
+}
+
+struct Audit<'a> {
+    objects: &'a [(u32, &'a [u8])],
+    ctx: ExecutionCtx,
+    // Retain the allocation as long as its address is a key.
+    cells: FxHashMap<*const (), (Arc<dyn AnyCell>, Value, Vec<Need>)>,
+    opening: FxHashSet<*const ()>,
+    ancestors: FxHashSet<*const Plan>,
+}
+
+struct Rows {
+    array: ArrayRef,
+    addresses: Vec<u64>,
+    deleted: RowSet,
+}
+
+impl Rows {
+    fn dense(array: ArrayRef) -> Self {
+        Self { addresses: (0..array.len() as u64).collect(), array, deleted: RowSet::default() }
+    }
+
+    fn compare(&self, other: &Self, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+        vortex_ensure!(self.addresses == other.addresses, "refinement changed row addresses");
+        vortex_ensure!(self.deleted.to_runs_vec() == other.deleted.to_runs_vec(), "refinement changed deletes");
+        let (mut left, mut right) = (self.array.repeated_probe(), other.array.repeated_probe());
+        for (i, row) in self.addresses.iter().enumerate() {
+            let (a, b) = (left.execute_scalar(i, ctx)?, right.execute_scalar(i, ctx)?);
+            vortex_ensure!(a == b, "refinement changed row {row} from {a:?} to {b:?}");
+        }
+        Ok(())
+    }
+}
+
+impl<'a> Audit<'a> {
+    fn new(objects: &'a [(u32, &'a [u8])], session: &VortexSession) -> Self {
+        Self {
+            objects, ctx: session.create_execution_ctx(), cells: FxHashMap::default(),
+            opening: FxHashSet::default(), ancestors: FxHashSet::default(),
+        }
+    }
+
+    fn table(&mut self, plan: &Plan) -> VortexResult<ArrayRef> {
+        let rows = self.walk(plan, true)?;
+        if rows.deleted.is_empty() { return Ok(rows.array) }
+        rows.array.filter(Mask::from_iter(rows.addresses.iter().map(|&r| !rows.deleted.contains(r))))
+    }
+
+    fn bytes(&self, object: u32, offset: u64, len: usize) -> VortexResult<&[u8]> {
+        self.objects.iter().find(|(id, _)| *id == object)
+            .and_then(|(_, data)| data.get(usize::try_from(offset).ok()?..)?.get(..len))
+            .ok_or_else(|| vortex_err!("outside object {object} at {offset} for {len} bytes"))
+    }
+
+    fn get<T: Send + Sync + 'static>(&mut self, cell: &Cell<T>) -> VortexResult<Arc<T>> {
+        Ok(self.cell(&cell.erase())?.downcast().expect("typed cell"))
+    }
+
+    fn cell(&mut self, cell: &Arc<dyn AnyCell>) -> VortexResult<Value> {
+        let id = Arc::as_ptr(cell).cast();
+        if let Some((_, value, _)) = self.cells.get(&id) { return Ok(value.clone()) }
+        vortex_ensure!(self.opening.insert(id), "cyclic cell");
+        let (value, needs) = match cell.ready() {
+            Some(value) => (value, vec![]),
+            None => self.run(cell.inputs(), cell.likely(), |args| cell.parse(args))?,
+        };
+        if let Some(tail) = value.downcast_ref::<Retained>() {
+            vortex_ensure!(self.bytes(tail.object, tail.offset, tail.bytes.len())? == &tail.bytes[..],
+                "retained bytes differ from object {} at {}", tail.object, tail.offset);
+        }
+        self.opening.remove(&id);
+        self.cells.insert(id, (cell.clone(), value.clone(), needs));
+        Ok(value)
+    }
+
+    fn input(&mut self, need: &Need) -> VortexResult<Input> {
+        Ok(match need {
+            Need::Value(cell) => Input::Value(self.cell(cell)?),
+            Need::Bytes(s) => Input::Bytes(ByteBuffer::from(self.bytes(s.object, s.offset, s.len as usize)?.to_vec())),
+        })
+    }
+
+    // A diamond through a shared cell names its bytes once. Distinct
+    // recipes used together must not claim any of the same bytes. Check
+    // each invocation independently so alternatives may overlap freely.
+    fn disjoint(&self, needs: &[Need]) -> VortexResult<()> {
+        let mut spans = vec![];
+        let mut seen = FxHashSet::default();
+        let mut pending = vec![needs];
+        while let Some(inputs) = pending.pop() {
+            for input in inputs {
+                match input {
+                    Need::Bytes(span) if span.len > 0 => spans.push(*span),
+                    Need::Value(cell) => {
+                        let id = Arc::as_ptr(cell).cast();
+                        if seen.insert(id) { pending.push(&self.cells[&id].2); }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        spans.sort_unstable();
+        for pair in spans.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            vortex_ensure!(a.object != b.object || b.offset - a.offset >= u64::from(a.len),
+                "overlapping inputs {a:?} and {b:?}");
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, needs: &[Need], likely: &[Need],
+           parse: impl Fn(&Inputs) -> VortexResult<Step<Value>>) -> VortexResult<(Value, Vec<Need>)> {
+        let mut needs = needs.to_vec();
+        let mut args = Vec::new();
+        loop {
+            for need in &needs[args.len()..] { args.push(self.input(need)?); }
+            self.disjoint(&needs)?;
+            match parse(&Inputs(&args))? {
+                Step::Ready(value, _) => {
+                    for hint in likely { self.input(hint)?; }
+                    return Ok((value, needs))
+                }
+                Step::More(more) => {
+                    vortex_ensure!(!more.is_empty(), "empty continuation");
+                    needs.extend(more);
+                }
+            }
+        }
+    }
+
+    fn walk(&mut self, plan: &Plan, table: bool) -> VortexResult<Rows> {
+        vortex_ensure!(self.ancestors.insert(plan), "cyclic plan");
+        for held in &plan.held { self.cell(held)?; }
+        let fine = if let Some(cell) = &plan.refine {
+            let child = self.get(cell)?;
+            vortex_ensure!(child.dtype == plan.dtype, "refinement changed type");
+            vortex_ensure!(child.rows == plan.rows || table && plan.shape.is_none() && child.rows < plan.rows,
+                "refinement changed extent from {} to {}", plan.rows, child.rows);
+            Some(self.walk(&child, table)?)
+        } else { None };
+        let rows = if let Some(shape) = &plan.shape {
+            let coarse = self.decode(plan, shape, table)?;
+            if let Some(fine) = fine { coarse.compare(&fine, &mut self.ctx)?; }
+            coarse
+        } else {
+            fine.ok_or_else(|| vortex_err!("unopened plan without refinement"))?
+        };
+        vortex_ensure!(rows.array.dtype() == &plan.dtype, "decoded {} for {}", rows.array.dtype(), plan.dtype);
+        if !plan.evidence.is_empty() {
+            self.evidence(plan, &rows, &rows.array, &mut vec![])?;
+        }
+        self.ancestors.remove(&(plan as *const Plan));
+        Ok(rows)
+    }
+
+    fn decode(&mut self, plan: &Plan, shape: &Shape, table: bool) -> VortexResult<Rows> {
+        match shape {
+            Shape::Leaf(leaf) => {
+                let (opened, _) = self.run(leaf.inputs(), &leaf.likely, |args| leaf.open(args))?;
+                let piece = Piece { opened, rows: 0..plan.rows, mask: Mask::new_true(plan.rows.try_into()?) };
+                let array = leaf.codec().decode_erased(&[piece], &mut self.ctx)?;
+                vortex_ensure!(array.len() as u64 == plan.rows, "decoded {} rows for {}", array.len(), plan.rows);
+                Ok(Rows::dense(array.execute::<Canonical>(&mut self.ctx)?.into_array()))
+            }
+            Shape::Concat { row_ends, children } => {
+                let (mut arrays, mut addresses, mut deleted) = (vec![], vec![], RowSet::default());
+                let mut start = 0;
+                for (i, &end) in row_ends.iter().enumerate() {
+                    let child = children.get(i)?;
+                    vortex_ensure!(child.dtype == plan.dtype && end.checked_sub(start) == Some(child.rows),
+                        "concat child {i} disagrees with parent");
+                    let part = self.walk(&child, table).map_err(|e| e.with_context(format!("child {i}")))?;
+                    arrays.push(part.array);
+                    addresses.extend(part.addresses.into_iter().map(|r| start + r));
+                    deleted = deleted.union(&part.deleted.shifted_forward(start)?);
+                    start = end;
+                }
+                vortex_ensure!(start == plan.rows, "concat extent mismatch");
+                let array = ChunkedArray::try_new(arrays, plan.dtype.clone())?.into_array();
+                Ok(Rows { array, addresses, deleted })
+            }
+            Shape::Struct { validity, deletes, .. } => {
+                let DType::Struct(schema, nullable) = &plan.dtype else { return Err(vortex_err!("expected struct")) };
+                let mut columns = vec![];
+                for i in 0..schema.names().len() {
+                    let field = plan.field(i)?;
+                    columns.push(self.walk(&field, false).map_err(|e| e.with_context(format!("field {i}")))?.array);
+                }
+                let validity = match validity {
+                    Some(bits) => {
+                        vortex_ensure!(bits.rows == plan.rows && bits.dtype == DType::Bool(Nullability::NonNullable),
+                            "invalid struct validity");
+                        Validity::Array(self.walk(bits, false)?.array)
+                    }
+                    None if *nullable == Nullability::Nullable => Validity::AllValid,
+                    None => Validity::NonNullable,
+                };
+                let array = StructArray::try_new(schema.names().clone(), columns, plan.rows.try_into()?, validity)?;
+                let mut rows = Rows::dense(array.into_array());
+                if let Some(cell) = deletes {
+                    vortex_ensure!(table, "deletes below a field");
+                    rows.deleted = (*self.get(cell)?).clone();
+                    vortex_ensure!(rows.deleted.bounds().is_none_or(|b| b.end <= plan.rows), "delete outside group");
+                }
+                Ok(rows)
+            }
+        }
+    }
+}

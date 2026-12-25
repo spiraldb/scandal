@@ -1096,13 +1096,9 @@ impl Shared {
             Work::Parked(Task::Batch(batch), waiter) => batch.unread().map(|rows| (Arc::clone(waiter), rows)),
             _ => None,
         }).collect();
-        // A failure here would surface again when a task runs the same check.
-        let gone: Vec<_> = parked.into_iter().filter_map(|(waiter, (mut rows, rechecks))| {
-            let is_gone = rechecks.iter().any(|recheck| {
-                rows = recheck.excluded(self, epoch, ctx).map_or_else(|_| rows.clone(), |excluded| rows.difference(&excluded));
-                rows.is_empty()
-            });
-            is_gone.then_some(waiter)
+        let gone: Vec<_> = parked.into_iter().filter_map(|(waiter, mut rows)| {
+            rows.recheck(|r| r.proof(self, ctx));
+            rows.next_row(0).is_none().then_some(waiter)
         }).collect();
         if !gone.is_empty() {
             let mut state = self.lock();

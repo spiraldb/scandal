@@ -1,5 +1,7 @@
 //! Scan engine where formats describe and the scan decides. See docs/next/DESIGN.md.
 
+#[cfg(feature = "audit")]
+pub mod audit;
 mod batch;
 pub mod condition;
 mod evidence;

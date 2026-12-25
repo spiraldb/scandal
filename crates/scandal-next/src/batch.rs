@@ -10,11 +10,10 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::condition::{Condition, ConditionId};
-use crate::evidence::Recheck;
 use crate::ledger::Form;
 use crate::policy::speculate;
 use crate::reads::{Class, Urgency, Waiter};
-use crate::region::Region;
+use crate::region::{Region, Rows};
 use crate::resolve::{Drive, Slot, Until, Wave};
 use crate::scan::{Clock, Shared};
 
@@ -54,7 +53,7 @@ impl Batch {
     }
 
     /// Candidates, and what may exclude some of them before anything else has been read.
-    pub fn unread(&self) -> Option<(RowSet, Vec<Arc<Recheck>>)> { self.region.rechecks().then(|| self.region.unread()) }
+    pub fn unread(&self) -> Option<Rows> { self.region.rechecks().then(|| self.region.unread()) }
 
     pub fn candidates(&self) -> u64 { self.region.live().len() }
 
@@ -83,7 +82,7 @@ impl Batch {
         loop {
             let epoch = shared.epoch();
             if epoch != self.epoch {
-                self.region.recheck(|r| r.excluded(shared, epoch, ctx))?;
+                self.region.recheck(shared, ctx);
                 self.epoch = epoch;
             }
             if self.region.live().is_empty() { self.settled(shared); return Ok(Outcome::Rows(None)) }
@@ -183,7 +182,7 @@ impl Batch {
             Some(id) => self.slots(shared.takes(id), &self.region.open(id)),
             None => self.slots(&shared.projected, &self.region.live()),
         };
-        slots.extend(self.region.deletes().iter().map(|deletes| &*deletes.slot));
+        slots.extend(self.region.deletes().map(|deletes| &*deletes.slot));
         slots
     }
 

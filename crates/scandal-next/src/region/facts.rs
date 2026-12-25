@@ -17,17 +17,8 @@ pub enum Fact { Holds(ConditionId), NotNull(Path) }
 pub struct Known {
     /// Only shrinks.
     pub(super) candidates: RowSet,
-    /// Rows where a fact is known. Only grows.
-    proven: SmallVec<[(Fact, RowSet); 2]>,
-}
-
-/// What one source decided about the rows of a node, in root rows.
-pub struct Finding {
-    /// Rows the source covers.
-    pub rows: Range<u64>,
-    /// Not candidates any more.
-    pub excluded: RowSet,
-    pub proven: Option<(Fact, RowSet)>,
+    /// Subsets of candidates. Removing a row drops its proofs too.
+    pub(super) proven: SmallVec<[(Fact, RowSet); 2]>,
 }
 
 /// The part within `span` of rows counted from `base`, as root rows. Everything a node says about its
@@ -39,7 +30,7 @@ pub fn root_rows(rows: &RowSet, base: u64, span: &Range<u64>) -> VortexResult<Ro
 }
 
 impl Known {
-    pub(super) fn all(rows: Range<u64>) -> Self {
+    pub(crate) fn all(rows: Range<u64>) -> Self {
         Self { candidates: RowSet::from_range(rows), proven: SmallVec::new() }
     }
 
@@ -49,11 +40,6 @@ impl Known {
             candidates: self.candidates.intersect(&rows),
             proven: self.proven.iter().map(|(fact, set)| (fact.clone(), set.intersect(&rows))).filter(|(_, set)| !set.is_empty()).collect(),
         }
-    }
-
-    pub(super) fn apply(&mut self, finding: &Finding) {
-        self.exclude(&finding.excluded);
-        if let Some((fact, rows)) = &finding.proven { self.prove(fact, rows) }
     }
 
     pub fn len(&self) -> u64 { self.candidates.len() }
@@ -72,16 +58,25 @@ impl Known {
 
     /// `rows` may cover far more than the candidates.
     pub(super) fn exclude(&mut self, rows: &RowSet) {
-        if let Some(bounds) = self.candidates.bounds() {
-            self.candidates = self.candidates.difference(&rows.intersect(&RowSet::from_range(bounds)));
+        if !rows.is_empty() && let Some(bounds) = self.candidates.bounds() {
+            self.keep(self.candidates.difference(&rows.intersect(&RowSet::from_range(bounds))));
         }
     }
 
-    pub(super) fn prove(&mut self, fact: &Fact, rows: &RowSet) {
+    pub(super) fn keep(&mut self, live: RowSet) {
+        self.proven.retain_mut(|(_, set)| {
+            *set = set.intersect(&live);
+            !set.is_empty()
+        });
+        self.candidates = live;
+    }
+
+    pub(crate) fn prove(&mut self, fact: &Fact, rows: &RowSet) {
+        let rows = self.candidates.intersect(rows);
         if rows.is_empty() { return }
         match self.proven.iter_mut().find(|(other, _)| other == fact) {
-            Some((_, set)) => *set = set.union(rows),
-            None => self.proven.push((fact.clone(), rows.clone())),
+            Some((_, set)) => *set = set.union(&rows),
+            None => self.proven.push((fact.clone(), rows)),
         }
     }
 
