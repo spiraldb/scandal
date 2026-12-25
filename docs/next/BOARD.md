@@ -25,6 +25,9 @@ Working notes for `ngates/scandal-next`. Newest entries at the bottom of each se
 | T8 | Design for the type gaps and for resident leaves outside the global registry | Fable, high | done, accepted: [T8.md](T8.md) |
 | T9 | T8 steps 1 to 3: bytes stated once, `Evidence::Values`, field paths and constructors | Opus, medium | done |
 | T10 | T8 step 4: sharded-registry experiment, then the slot rewrite if it holds | Opus, high | done; scales when the host lends resident bytes |
+| T11 | Fix the `cb_user` regression, trace `li_full` and `hits_full`, let go of finished dictionaries | Opus, medium | running |
+| T12 | DuckDB reader on the new types (M3) | Opus, medium | running |
+| T13 | Vortex reader on the new types (M3) | Opus, medium | running |
 
 ## Decisions
 
@@ -39,10 +42,22 @@ Working notes for `ngates/scandal-next`. Newest entries at the bottom of each se
 - D9. The host may supply a starting estimate of the link, since it knows whether a store is local or remote. Measurements replace it.
 - D10. M2 stays open. It is measured again on the same 21 cases after T7. Bytes added by bridging a gap between reads are reported separately from all other excess: the first are a trade for fewer reads, the second must be zero or explained by a dictionary read twice until T8 is applied.
 - D12. T8 accepted. Steps 1 to 4 run now because they touch the format API or a gate. `split` follows, then DuckDB and Vortex readers (M3), which test the claim that formats need no hidden state.
+- D14. The host always supplies a link estimate. Without one the object store misses are structural (T4). M1 is judged with the estimate: 18 of 20 cells on held-out seeds, so it is not met in full. Work goes on because the misses are small and known.
+- D15. `Codec::split` waits. No Parquet file at hand has many pages and no offset index (T9). DuckDB overflow strings may bring it back (T12).
 - D13. Wall times are compared with glibc trimming off (`MALLOC_MMAP_THRESHOLD_=1000000000 MALLOC_TRIM_THRESHOLD_=100000000000`), with the default reported beside it. li_full shows why: by default both engines vary by 70% between sessions, and with trimming off they are equal at 1 worker and 9% apart at 8.
 - D11. The scan fails, never hangs or drops rows, when a plan is malformed or a codec panics.
 
 ## Findings
+
+### Orchestrator checks on the merge of T9 and T10
+
+At a71ee5ec: 20,000 simulated and 20,000 threaded oracle cases pass, as do all crate tests but `a_chunk_that_describes_itself`. 21 cases, new against old, medians with glibc trimming off:
+
+- 8 workers: faster or within 4% on 17. Slower: li_full 13%, hits_counter.p 8%, hits_full.p 7%, q1 4%. 1 worker: slower only on li_full 14%, hits_full.p 6%, hits_counter.p 5%, q6 4%.
+- Reads equal or lower on all but cb_range (10 against 8).
+- **Regression:** cb_user reads 724,394 bytes more than the old engine in every run with 1 worker, against 64,066 before the merge.
+- The slowdown of `one` that T9 saw is gone.
+- Script: `target/bench21.py`.
 
 ### Orchestrator checks on the merge of T4 and T6
 
