@@ -10,9 +10,8 @@ use crate::deser::{
     BinaryDeserializer, DataBlockPointer, MESSAGE_TERMINATOR_FIELD_ID, MetaBlockPointer,
     MetaReadError, MetaReader, MetaResult, MetadataBlockStore,
 };
+use crate::header::STANDARD_VECTOR_SIZE;
 use crate::types::{DuckDbCompression, DuckDbStats, DuckDbType};
-
-const STANDARD_VECTOR_SIZE: usize = 2048;
 
 pub(super) fn parse_row_group_pointer(
     de: &mut BinaryDeserializer<'_, '_>,
@@ -90,7 +89,7 @@ fn parse_row_version_deletes(
     for _ in 0..chunk_count {
         let vector_idx = mr.read_u64_raw_le()?;
         let info_type = mr.read_u8_raw()?;
-        // The `start` that follows is a row of the table before DuckDB 1.5 and a row of the group since.
+        // The vector index locates the delete within this group. Consume but ignore `start`.
         let base = vector_idx.saturating_mul(STANDARD_VECTOR_SIZE as u64);
         match info_type {
             0 => {
@@ -294,10 +293,8 @@ mod tests {
 
     use super::*;
 
-    /// Before 1.5, `start` is a row of the table (`RowVersionManager::SetStart` in the DuckDB source).
-    /// Later versions write a row of the group, or 0.
     #[test]
-    fn deletes_are_rows_of_the_group_whoever_wrote_them() {
+    fn delete_positions_are_independent_of_stored_start() {
         const GROUP: u64 = 122_880;
         let deleted = |group_start: u64| {
             let mut raw = u64::MAX.to_le_bytes().to_vec(); // No further block.
