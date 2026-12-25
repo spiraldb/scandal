@@ -21,7 +21,7 @@ pub(crate) struct Table {
     pub blocks: Arc<Blocks>,
     /// The metadata blocks that were read to get here, and what holds them.
     store: MetadataBlockStore,
-    _opened: (Arc<Entry>, Vec<Arc<Part>>),
+    _opened: (Arc<Arc<Entry>>, Vec<Arc<Part>>),
 }
 
 /// What is known of a table before its directory has been read.
@@ -62,7 +62,7 @@ pub fn open(object: u32, table: &str, session: &VortexSession) -> Cell<Arc<Plan>
         }
         let weight = meta.row_groups.len() * size_of::<DuckDbRowGroupMeta>();
         let (blocks, store) = (Arc::clone(&entry.blocks), entry.store.clone());
-        let table = Table { meta, session: session.clone(), blocks, store, _opened: (Arc::clone(entry), parts) };
+        let table = Table { meta, session: session.clone(), blocks, store, _opened: (catalog, parts) };
         Ok(Step::Ready(file::plan(Arc::new(table))?, weight))
     })
 }
