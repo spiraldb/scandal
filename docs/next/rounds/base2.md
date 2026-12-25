@@ -21,10 +21,8 @@ withdraw a declared index. Recheck advice only for newly informed conditions.
 Count workers woken, actual resumes and idle resumes separately. Port the six
 arrival tests to the worker harness and report every failing oracle seed.
 
-Link passed check with tests, core tests and both 2,000-case oracles after
-repeating runs interrupted by freezes. D23 remains ignored.
-
-Evidence passed the same checks, including all six arrival tests. On seeds
+Each merge passed check with tests, core tests and both 2,000-case oracles.
+All six evidence arrival tests passed. D23 remains ignored. On seeds
 0–1999 the simulator issued 198,681 reads versus 198,882 before. Cases with
 rereads rose from 766 to 791 and with reparses from 186 to 221.
 
@@ -32,3 +30,30 @@ Handles keeps the host's panic, drop and notification assertions. Arrow
 steps a worker with the simulated clock and settles owned tokens. DuckDB
 keeps Scan::load. DataFusion joins typed footer cells. The host footer
 test, arrival tests, toy and five format readers use typed requests.
+
+The delete-cost threshold failed in parallel and passed in the serial
+library rerun. Ohm offline, six jobs, CI test profile, defaults and trust
+off after custom-labels refused sharing. No release builds or wall timings.
+Both 10,000-case oracles passed with core opt-level 2. Unoptimized runs
+timed out on 4524 and during freezes. All passed on unoptimized retries.
+All 30 reader tests and 14 DataFusion tests passed. All 12 Loom models
+passed with target-scoped cfg and the log check, including first arrival.
+
+## Held-out physical work
+
+STUDY_ADAPTIVE=1, seeds 1001–1024, lookup, wide filter, refinement,
+lookahead and changing link. Git snapshots with read counts added where
+absent. Totals below exclude the fixed control. Last column counts pairs
+differing from integration in reads or bytes out of 2,520 adaptive runs.
+
+| Source | Reads | Bytes | Different |
+|---|---:|---:|---:|
+| Host 57784af5 | 1,929,215 | 390,513,003,522 | 1,004 |
+| Link a628d2f4 | 2,127,060 | 385,165,119,622 | 432 |
+| Evidence d3f27894 | 1,707,487 | 392,133,867,552 | 2,256 |
+| Handles bf01a4cb | 1,707,487 | 392,133,867,552 | 2,256 |
+| Host + link c1c24d8c and integrated | 2,126,596 | 385,284,351,622 | 0 |
+
+Only small files differ from link, exactly 920 extra bytes per footer
+with the wider toy schema. All 3,960 pairs including the 64 KiB control
+match c1c24d8c. These studies use resident zones.
