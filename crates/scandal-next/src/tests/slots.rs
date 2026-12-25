@@ -524,3 +524,31 @@ fn last_object_can_be_read() {
     ask(&reads, &slot, Class::Required, 0);
     assert_eq!(reads.take(1, 0, 0, true)[0].span, span);
 }
+
+/// A queued prefix can go away while the declared tail is still held.
+/// Renewing needs the original logical range, and only its prefix goes on the link.
+#[test]
+fn withdrawn_prefix_still_joins_its_retained_tail() {
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
+    let holds = Holds::default();
+    let tail = Cell::ready(Retained { object: METADATA, offset: 60, bytes: ByteBuffer::from(vec![7; 40]) });
+    holds.hold(&reads.cell(&tail.erase()));
+    let cell = Cell::read(region(0), |bytes| {
+        assert_eq!(bytes.len(), 100);
+        assert_eq!(&bytes[60..], &[7; 40]);
+        Ok(Step::Ready((), 8))
+    });
+    let slot = reads.cell(&cell.erase());
+    holds.hold(&slot);
+    ask(&reads, &slot, Class::Evidence, 0);
+    assert_eq!((reads.reserved(), reads.pending()), (60, 60));
+    drop(slot);
+    assert!(reads.take(1, 0, 0, true).is_empty());
+    assert_eq!(reads.reserved(), 0);
+    let slot = reads.cell(&cell.erase());
+    ask(&reads, &slot, Class::Required, 0);
+    pump(&reads, 1);
+    assert_eq!((reads.reserved(), reads.stats().bytes_read), (100, 60));
+    parse(&reads, &slot);
+    assert_eq!(reads.reserved(), 8);
+}

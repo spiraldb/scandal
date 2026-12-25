@@ -25,6 +25,7 @@ struct Counting(AtomicUsize);
 impl Codec for Counting {
     type Inputs = Span;
     type Opened = usize;
+    fn dtype(&self) -> DType { DType::Primitive(PType::I32, Nullability::NonNullable) }
     fn open(&self, _: u32, bytes: &ByteBuffer) -> VortexResult<Opening<Self>> {
         self.0.fetch_add(1, SeqCst);
         Ok(Step::Ready(bytes.len(), 64))

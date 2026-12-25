@@ -3,14 +3,14 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::Ordering::*;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 
-use crate::plan::Span;
+use crate::plan::{Retained, Span};
 use crate::policy::{Estimator, Link, MAX_READ, RAISE_LOOKS, WARMUP_BYTES};
 use crate::resolve::Slot;
 use crate::scan::{LinkEstimate, Stats};
@@ -157,6 +157,7 @@ pub type Lend = Arc<dyn Fn(Span) -> Option<ByteBuffer> + Send + Sync>;
 pub struct Reads {
     /// Bytes that the host has in memory never come here.
     pub lend: Option<Lend>,
+    pub retained: OnceLock<Mutex<FxHashMap<u32, Vec<(usize, Retained)>>>>,
     /// Only slots may be locked while this is, and the cells, by a slot whose last user goes meanwhile.
     inner: Mutex<Inner>,
     pub cells: Mutex<Cells>,

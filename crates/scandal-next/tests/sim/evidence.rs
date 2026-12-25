@@ -45,6 +45,7 @@ struct Constant;
 impl Codec for Constant {
     type Inputs = Cell<ArrayRef>;
     type Opened = Arc<ArrayRef>;
+    fn dtype(&self) -> DType { field_dtype(A) }
     fn open(&self, _: u32, values: Arc<ArrayRef>) -> VortexResult<Opening<Self>> {
         Ok(Step::Ready(values, 0))
     }

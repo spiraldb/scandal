@@ -9,6 +9,7 @@ use lance_encoding::data::{DataBlock, DataBlockBuilder};
 use lance_encoding::decoder::PageInfo;
 use lance_encoding::format::metadata::MiniBlockLayout;
 use scandal_next::plan::{Bound, Cell, Children, Codec, Evidence, Opening, Plan, Run, Span, Step};
+use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
@@ -101,6 +102,7 @@ struct Block { bytes: LanceBuffer, index: Arc<Index>, first: usize, end: usize, 
 impl Codec for Chunks {
     type Inputs = (Span, (Option<Cell<Index>>, Option<Cell<ArrayRef>>));
     type Opened = Block;
+    fn dtype(&self) -> DType { self.pages.dtype.clone() }
 
     fn open(&self, part: u32, (data, (index, values)): Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
         let part = part as usize;

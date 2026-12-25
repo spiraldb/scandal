@@ -127,6 +127,7 @@ struct Numbers;
 impl Codec for Numbers {
     type Inputs = Span;
     type Opened = ByteBuffer;
+    fn dtype(&self) -> DType { DType::Primitive(PType::I64, Nullability::NonNullable) }
     fn open(&self, _: u32, bytes: &ByteBuffer) -> VortexResult<Opening<Self>> { Ok(Step::Ready(bytes.clone(), 80)) }
     fn decode(&self, run: Pieces<'_, Self::Opened>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let values = run.iter().flat_map(|piece| {

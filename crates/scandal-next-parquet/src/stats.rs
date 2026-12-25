@@ -23,7 +23,7 @@ use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::chunk::Chunk;
-use crate::footer::{Footer, taken};
+use crate::footer::Footer;
 use crate::pages::PageIndex;
 
 type Arrow<T> = Result<T, parquet::errors::ParquetError>;
@@ -142,7 +142,7 @@ pub(crate) fn pages(
     let Some(range) = chunk.meta().column_index_range() else { return Ok(None) };
     let owner = Arc::clone(chunk);
     let cell = Cell::read((index.clone(), chunk.footer.need(&range)?), move |(index, input)| {
-        let bytes = taken(input);
+        let bytes = input.clone().into_bytes();
         let physical = owner.meta().column_type();
         let zones = decode_column_index(&bytes, physical).map_err(|e| vortex_err!("{e}"))?;
         Ok(Step::Ready(page_table(&owner, field, zones, &index)?, bytes.len()))

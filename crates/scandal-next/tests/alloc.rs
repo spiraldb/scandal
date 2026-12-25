@@ -23,6 +23,7 @@ struct Pages;
 impl Codec for Pages {
     type Inputs = (Span, Cell<usize>);
     type Opened = (ByteBuffer, Arc<usize>);
+    fn dtype(&self) -> DType { DType::Primitive(PType::I64, Nullability::NonNullable) }
     fn open(&self, _: u32, (bytes, dict): Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
         Ok(Step::Ready((bytes.clone(), dict), 8))
     }

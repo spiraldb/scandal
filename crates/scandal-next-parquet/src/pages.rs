@@ -10,7 +10,6 @@ use scandal_parquet::pages::PageRangePlanner;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use crate::chunk::Chunk;
-use crate::footer::taken;
 
 /// Where the pages of a chunk are, checked against the chunk.
 pub(crate) struct PageIndex {
@@ -29,7 +28,7 @@ pub(crate) fn index(chunk: &Arc<Chunk>) -> VortexResult<Option<Cell<PageIndex>>>
     let Some(range) = chunk.meta().offset_index_range() else { return Ok(None) };
     let owner = Arc::clone(chunk);
     Ok(Some(Cell::read(chunk.footer.need(&range)?, move |input| {
-        let bytes = taken(input);
+        let bytes = input.clone().into_bytes();
         let offsets = decode_offset_index(&bytes).map_err(|e| vortex_err!("{e}"))?;
         let pages = offsets.page_locations();
         vortex_ensure!(

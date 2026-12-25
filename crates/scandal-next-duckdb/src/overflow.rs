@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use scandal_duckdb_format::codec::string::OverflowStart;
-use scandal_next::plan::{Bound, Cell, Children, Codec, Many, Need, Opening, Plan, Run as Pieces, Step};
+use scandal_next::plan::{Bound, Cell, Children, Codec, Need, Opening, Plan, Run as Pieces, Step};
+use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
@@ -82,8 +83,9 @@ impl LongStrings {
 }
 
 impl Codec for LongStrings {
-    type Inputs = Many<Cell<ByteBuffer>>;
+    type Inputs = Vec<Cell<ByteBuffer>>;
     type Opened = Segment;
+    fn dtype(&self) -> DType { self.column.dtype().clone() }
 
     fn open(&self, part: u32, inputs: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
         let run = &self.runs[part as usize];
@@ -101,7 +103,7 @@ impl Codec for LongStrings {
             }
         }
         if let Some(id) = next {
-            return Ok(Step::More(self.need(id)?));
+            return Ok(Step::More(vec![self.need(id)?]));
         }
         blocks.extend(&self.blocks);
         let start = self.column.segments.data[self.part].row_start + run.start;

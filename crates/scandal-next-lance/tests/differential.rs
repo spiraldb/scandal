@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 use arrow_array::*;
 use arrow_schema::{DataType, Field, Schema};
+use scandal_next::plan::{Cell, Input, Inputs, Need, Plan, Shape, Step};
+use vortex_buffer::ByteBuffer;
 use lance_file::version::ConcreteFileVersion;
 use scandal_next_lance::open;
 use vortex_expr::{col, gt, lit};
@@ -143,4 +145,73 @@ fn nested_fields_fail_only_when_read() {
             assert!(error.contains("nested fields are not supported"), "{error}");
         }
     }
+}
+
+#[test]
+fn held_tail_serves_pages() {
+    let session = session();
+    for rows in [4, 9] {
+        let (batch, file) = zipped(rows);
+        let want = expected(&batch, None, &[0], &session);
+        let (got, stats) = scan(&mut Rng(0), open, &file, None, &[0], &session).unwrap();
+        assert!(same_rows(&concat(got, &want, &session), &want));
+        let prefix = file.len().saturating_sub(65536) as u64;
+        assert_eq!((stats.reads, stats.bytes_read), (u64::from(prefix > 0), prefix));
+        let (_, stats) = common::scan_directory(&mut Rng(0), open, std::slice::from_ref(&file), None, &[0], None, &session).unwrap();
+        assert_eq!(stats.bytes_read, file.len() as u64);
+    }
+}
+
+fn zipped(rows: usize) -> (RecordBatch, bytes::Bytes) {
+    let data = StringArray::from_iter_values((0..rows).map(|i| char::from(b'A' + i as u8).to_string().repeat(9996)));
+    let batch = RecordBatch::try_from_iter_with_nullable([("text", Arc::new(data) as ArrayRef, false)]).unwrap();
+    let settings = HashMap::from([
+        ("lance-encoding:structural-encoding".into(), "fullzip".into()),
+        ("lance-encoding:compression".into(), "none".into()),
+    ]);
+    let file = write(&batch, &Options { version: ConcreteFileVersion::V2_1, rows, page: 1 << 20, settings: vec![settings] });
+    (batch, file)
+}
+
+#[test]
+fn damaged_full_zip_run() {
+    let (_, file) = zipped(4);
+    // Force refinement independently of scan policy. Replace just the index at its input.
+    let resolve = |cell: &Cell<Arc<Plan>>| {
+        let cell = cell.erase();
+        let mut inputs = vec![];
+        let mut needs = cell.inputs().to_vec();
+        loop {
+            for need in needs {
+                let Need::Bytes(span) = need else { unreachable!() };
+                let start = span.offset as usize;
+                inputs.push(Input::Bytes(ByteBuffer::from(file.slice(start..start + span.len as usize))));
+            }
+            match cell.parse(&Inputs(&inputs)).unwrap() {
+                Step::Ready(plan, _) => break plan.downcast_ref::<Arc<Plan>>().unwrap().clone(),
+                Step::More(more) => needs = more,
+            }
+        }
+    };
+    let root = resolve(&open(0, file.len() as u64, &session()));
+    let Some(Shape::Struct { fields, .. }) = &root.shape else { unreachable!() };
+    let column = resolve(fields.get(0).unwrap().refine.as_ref().unwrap());
+    let Some(Shape::Concat { children, .. }) = &column.shape else { unreachable!() };
+    let page = children.get(0).unwrap();
+    let refine = page.refine.as_ref().unwrap().erase();
+    let [Need::Bytes(index)] = refine.inputs() else { unreachable!() };
+    let width = index.len as usize / 5;
+    let offsets = [0u64, 10000, 14000, 20000, 40000];
+    let bad: Vec<_> = offsets.iter().flat_map(|v| v.to_le_bytes().into_iter().take(width)).collect();
+    let Step::Ready(plan, _) = refine.parse(&Inputs(&[Input::Bytes(ByteBuffer::from(bad))])).unwrap() else { unreachable!() };
+    let plan = plan.downcast_ref::<Arc<Plan>>().unwrap();
+    let Some(Shape::Concat { children, row_ends }) = &plan.shape else { unreachable!() };
+    assert_eq!(&**row_ends, &[3, 4]);
+    let last = children.get(1).unwrap();
+    let Some(Shape::Leaf(leaf)) = &last.shape else { unreachable!() };
+    let [Need::Bytes(span)] = leaf.inputs() else { unreachable!() };
+    let start = span.offset as usize;
+    let data = file.slice(start..start + span.len as usize);
+    assert_eq!((data.len(), data[4], data[10004]), (20000, b'C', b'D'));
+    assert!(leaf.open(&Inputs(&[Input::Bytes(ByteBuffer::from(data))])).is_err(), "accepted C and D as row 3");
 }
