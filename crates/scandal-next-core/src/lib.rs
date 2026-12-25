@@ -1,0 +1,28 @@
+//! The core of `scandal-next`: one owner of everything in a scan that changes and that two workers can see.
+//!
+//! There are four things. An [`Owner`] holds the jobs of a scan, what they want, the bytes that still
+//! have to travel and the order of output. A [`Bank`] holds what owners compete for. Work is a job
+//! that a worker takes in a packet, runs with no way to reach the owner, and reports. A job that
+//! cannot go on comes back with its wants.
+//!
+//! Nothing here locks, waits, reads a clock or calls back, and nothing knows what a job, a value or
+//! an error is. A shell puts one lock around each owner and one around the bank, calls a transition,
+//! unlocks, and then does what the [`Effects`] say. Formats, rows, evidence and memory accounting
+//! inside allocations live elsewhere.
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+mod bank;
+mod ids;
+mod owner;
+mod state;
+mod work;
+
+pub use bank::{Account, Bank, Teller};
+pub use ids::{FlightId, JobId, Name, ScanId, Span, Who};
+pub use owner::{Counts, Owner};
+pub use work::{
+    Caller, Config, Effects, Fault, Filing, Issue, Key, Kind, New, Next, Output, Place, Report, Role, Stop, Task, Want,
+};

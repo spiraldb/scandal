@@ -6,6 +6,7 @@ members = [
     "crates/scandal-lance-bench",
     "crates/scandal",
     "crates/scandal-next",
+    "crates/scandal-next-core",
     "crates/scandal-next-arrow",
     "crates/scandal-next-compare",
     "crates/scandal-next-duckdb",
