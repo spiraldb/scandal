@@ -41,6 +41,10 @@ impl Columns<'_> {
         Ok(compare(col(column), lit(scalar)))
     }
     fn date(&self, column: &str, compare: Compare, days: i32) -> VortexResult<Expression> {
+        // Some files hold dates as integers.
+        if matches!(self.dtype.as_struct_fields().field(column), Some(DType::Primitive(..))) {
+            return self.i32(column, compare, days);
+        }
         self.is(column, compare, Arc::new(Date32Array::from(vec![days])))
     }
     fn cents(&self, column: &str, compare: Compare, cents: i64) -> VortexResult<Expression> {
@@ -93,6 +97,13 @@ pub fn cases() -> Vec<Case> {
         ),
         case("li_full", &["l_orderkey", "l_extendedprice", "l_shipmode"], None),
         case("li_point", &["l_partkey", "l_comment"], Some(|c| Ok(vec![c.i64("l_orderkey", eq, 3_000_001)?]))),
+        case("li_like", &["l_orderkey", "l_comment"], Some(|_| Ok(vec![like(col("l_comment"), lit("%special packages%"))]))),
+        // One of 200 columns in 2000 row groups.
+        case("wide", &["c7"], None),
+        // Bodies of 10 to 30 KB: one row, a thousandth of the rows in random places, and all.
+        case("long_one", &["body"], Some(|c| Ok(vec![c.i64("id", eq, 23_457)?]))),
+        case("long_kind", &["id", "body"], Some(|c| Ok(vec![c.i32("kind", eq, 7)?]))),
+        case("long_full", &["id", "body"], None),
         // The synthetic ClickBench table: EventTime, WatchID, UserID, URL, SearchPhrase.
         case(
             "cb_range",

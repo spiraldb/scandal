@@ -1,6 +1,6 @@
 //! Runs one scan on the current engine, the new one, or parquet-rs, and says what it cost.
 //!
-//! `compare FILE CASE [--engine old|new|both|arrow] [--workers N] [--io N] [--reps N] [--check] [--trace]`
+//! `compare FILE CASE [--table NAME] [--engine old|new|both|arrow] [--workers N] [--io N] [--reps N] [--check] [--trace]`
 
 mod host;
 mod new;
@@ -31,6 +31,7 @@ use crate::queries::Case;
 
 struct Args {
     file: String,
+    table: Option<String>,
     engine: String,
     pool: Pool,
     check: bool,
@@ -115,7 +116,7 @@ fn arrow(case: &Case, args: &Args, session: &VortexSession, rows: &Fingerprint) 
 fn once(case: &Case, args: &Args, engine: &str, session: &VortexSession) -> VortexResult<f64> {
     let file = File::open(&args.file)?;
     let len = file.metadata()?.len();
-    let disk = Disk { file, len, trace: args.trace, reads: 0.into(), bytes: 0.into() };
+    let disk = Disk { file, len, table: args.table.clone(), trace: args.trace, reads: 0.into(), bytes: 0.into() };
     let rows = Fingerprint::default();
     let batches = <[AtomicU64; 2]>::default();
     let start = Instant::now();
@@ -143,8 +144,9 @@ fn main() -> VortexResult<()> {
     let mut words = std::env::args().skip(1);
     let mut next = || words.next().ok_or_else(|| vortex_err!("missing argument"));
     let (file, name) = (next()?, next()?);
+    let table = file.ends_with(".duckdb").then(|| "lineitem".into());
     let mut args =
-        Args { file, engine: "both".into(), pool: Pool { workers: 1, io: 0 }, check: false, trace: false };
+        Args { file, table, engine: "both".into(), pool: Pool { workers: 1, io: 0 }, check: false, trace: false };
     let mut reps = 1;
     while let Some(word) = words.next() {
         let mut number = || words.next().and_then(|n| n.parse().ok()).ok_or_else(|| vortex_err!("{word} needs a number"));
@@ -153,6 +155,7 @@ fn main() -> VortexResult<()> {
             "--io" => args.pool.io = number()?,
             "--reps" => reps = number()?,
             "--check" => args.check = true,
+            "--table" => args.table = words.next(),
             "--trace" => args.trace = true,
             "--engine" => args.engine = words.next().ok_or_else(|| vortex_err!("--engine needs a name"))?,
             _ => return Err(vortex_err!("unknown argument {word}")),

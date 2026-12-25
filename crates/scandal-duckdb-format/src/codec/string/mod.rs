@@ -1,6 +1,7 @@
 //! Pure-Rust FSST symbol table importer/decompressor and DuckDB string/blob decoders
 //! (`Constant`, `Uncompressed` + overflow block chains, `Dictionary`, `DictFsst`, `Fsst`).
 
+use std::ops::Range;
 use std::sync::OnceLock;
 
 use vortex_array::arrays::{ChunkedArray, DictArray, PrimitiveArray};
@@ -24,7 +25,7 @@ mod fsst;
 
 use self::dict_fsst::{
     DictFsstHeader, ParsedDictFsstDict, apply_validity_to_zero_code, new_vbv_builder,
-    read_overflow_string, unpack_selected_u32_codes,
+    overflow_missing_block, read_overflow_string, unpack_selected_u32_codes,
 };
 pub use self::fsst::{FsstImport, FsstSymbolTable};
 
@@ -56,6 +57,13 @@ impl SegmentDictCache {
         }
     }
 
+    /// Dictionary values that are already decoded, one slot per data segment.
+    #[must_use]
+    pub fn from_values(values: Vec<Option<ArrayRef>>) -> Self {
+        let slots = values.into_iter().map(|v| v.map_or_else(OnceLock::new, OnceLock::from)).collect();
+        Self { slots }
+    }
+
     /// Returns the cached dictionary values array for `seg_idx`, or initializes and caches it.
     pub fn get_or_try_init(
         &self,
@@ -82,6 +90,139 @@ fn get_or_decode_dict_values(
     match dict_cache {
         Some(cache) => cache.get_or_try_init(seg_idx, init),
         None => init(),
+    }
+}
+
+/// An `Uncompressed` string segment: end offsets, then bytes that grow down from `dict_end`.
+struct UncompressedStrings<'a> {
+    bytes: &'a [u8],
+    offsets_end: usize,
+    dict_end: usize,
+}
+
+impl<'a> UncompressedStrings<'a> {
+    fn parse(bytes: &'a [u8], seg_count: usize) -> VortexResult<Self> {
+        vortex_ensure!(bytes.len() >= 8, "Truncated Uncompressed string header");
+        let dict_end = read_u32_le_infallible(bytes, 4) as usize;
+        let offsets_end = 8usize
+            .checked_add(seg_count * 4)
+            .ok_or_else(|| vortex_err!("Uncompressed string offset table overflow"))?;
+        vortex_ensure!(
+            offsets_end <= dict_end && dict_end <= bytes.len(),
+            "Uncompressed string layout out of bounds (offsets_end={offsets_end}, dict_end={dict_end}, len={})",
+            bytes.len()
+        );
+        Ok(Self { bytes, offsets_end, dict_end })
+    }
+
+    /// The bytes of row `idx`, and whether they say where the string is instead of holding it.
+    #[inline]
+    fn entry(&self, idx: usize) -> VortexResult<(&'a [u8], bool)> {
+        let offset = |idx: usize| {
+            i32::from_ne_bytes(read_u32_le_infallible(self.bytes, 8 + idx * 4).to_ne_bytes())
+        };
+        let raw_cur = offset(idx);
+        let raw_prev = if idx > 0 { offset(idx - 1) } else { 0 };
+        vortex_ensure!(
+            raw_cur != i32::MIN && raw_prev != i32::MIN,
+            "Corrupt INT32_MIN string offset"
+        );
+        let (cur, prev) = (raw_cur.unsigned_abs() as usize, raw_prev.unsigned_abs() as usize);
+        vortex_ensure!(
+            cur >= prev && self.dict_end >= self.offsets_end + cur,
+            "Corrupt Uncompressed string offset at row {idx}"
+        );
+        let start = self.dict_end - cur;
+        Ok((&self.bytes[start..start + cur - prev], raw_cur < 0 && cur > prev))
+    }
+}
+
+/// Where a long string starts, outside its segment.
+#[derive(Clone, Copy, Debug)]
+pub struct OverflowStart {
+    /// Row of the segment.
+    pub row: u64,
+    pub block: i64,
+    pub offset: i32,
+}
+
+impl OverflowStart {
+    fn parse(marker: &[u8], row: u64) -> VortexResult<Self> {
+        vortex_ensure!(
+            marker.len() == 12,
+            "Corrupt overflow string marker length {} (expected 12)",
+            marker.len()
+        );
+        Ok(Self {
+            row,
+            block: i64::from_ne_bytes(read_u64_le_infallible(marker, 0).to_ne_bytes()),
+            offset: i32::from_ne_bytes(read_u32_le_infallible(marker, 8).to_ne_bytes()),
+        })
+    }
+
+    /// Every long string of a segment, in row order. Needs only the segment's own block.
+    pub fn of_segment(
+        seg: &DuckDbSegmentDesc,
+        blocks: &BlockPayloadMap,
+    ) -> VortexResult<Vec<Self>> {
+        let count = usize::try_from(seg.tuple_count)
+            .map_err(|_| vortex_err!("String segment tuple_count overflow"))?;
+        let strings = UncompressedStrings::parse(blocks.segment_slice(seg)?, count)?;
+        let mut starts = Vec::new();
+        for row in 0..count {
+            if let (marker, true) = strings.entry(row)? {
+                starts.push(Self::parse(marker, row as u64)?);
+            }
+        }
+        Ok(starts)
+    }
+
+    /// The first block of this string that is not among `blocks`.
+    pub fn missing_block(&self, blocks: &BlockPayloadMap) -> VortexResult<Option<i64>> {
+        overflow_missing_block(blocks, self.block, self.offset)
+    }
+}
+
+/// Layout of a `Dictionary` segment.
+struct DictionaryHeader {
+    dict: Range<usize>,
+    index: Range<usize>,
+    /// Entries, the null entry included.
+    count: usize,
+    width: u8,
+}
+
+impl DictionaryHeader {
+    fn parse(seg_bytes: &[u8]) -> VortexResult<Self> {
+        vortex_ensure!(seg_bytes.len() >= 20, "Truncated Dictionary segment header");
+
+        let dict_size = read_u32_le_infallible(seg_bytes, 0) as usize;
+        let dict_end = read_u32_le_infallible(seg_bytes, 4) as usize;
+        let index_buf_off = read_u32_le_infallible(seg_bytes, 8) as usize;
+        let index_buf_cnt = read_u32_le_infallible(seg_bytes, 12) as usize;
+        let bp_width_u32 = read_u32_le_infallible(seg_bytes, 16);
+        vortex_ensure!(
+            index_buf_cnt >= 1 && bp_width_u32 <= 32,
+            "Invalid Dictionary header counts"
+        );
+        #[expect(clippy::cast_possible_truncation)]
+        let bp_width = bp_width_u32 as u8;
+        let index_buf_end = index_buf_off
+            .checked_add(index_buf_cnt * 4)
+            .ok_or_else(|| vortex_err!("Dictionary index_buffer_end overflow"))?;
+        vortex_ensure!(
+            index_buf_off >= 20
+                && dict_size <= dict_end
+                && dict_end <= seg_bytes.len()
+                && dict_end - dict_size >= index_buf_end,
+            "Dictionary segment layout out of bounds"
+        );
+        Ok(Self {
+            dict: dict_end - dict_size..dict_end,
+            index: index_buf_off..index_buf_end,
+            count: index_buf_cnt,
+            width: bp_width,
+        })
     }
 }
 
@@ -200,6 +341,35 @@ impl StringDecoder {
         Ok(builder.finish())
     }
 
+    /// The decoded dictionary of a `Dictionary` or `DictFsst` segment, `None` if it has none.
+    pub fn segment_values(
+        col: &DuckDbColumnDef,
+        seg: &DuckDbSegmentDesc,
+        blocks: &BlockPayloadMap,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if !matches!(col.duckdb_type, DuckDbType::Varchar | DuckDbType::Blob) {
+            return Ok(None);
+        }
+        match seg.compression {
+            DuckDbCompression::Dictionary => {
+                let seg_bytes = blocks.segment_slice(seg)?;
+                let header = DictionaryHeader::parse(seg_bytes)?;
+                Self::decode_dictionary_values(col, seg_bytes, &header).map(Some)
+            }
+            DuckDbCompression::DictFsst => {
+                let seg_count = usize::try_from(seg.tuple_count)
+                    .map_err(|_| vortex_err!("DictFsst tuple_count overflow"))?;
+                let header = DictFsstHeader::parse(blocks.segment_slice(seg)?, seg_count)?;
+                if header.mode == 2 {
+                    return Ok(None);
+                }
+                let dict = header.parse_dictionary()?;
+                Self::decode_dict_fsst_values(col, &header, &dict).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
     #[expect(clippy::too_many_arguments)]
     fn decode_dictionary_as_dict_array(
         col: &DuckDbColumnDef,
@@ -214,48 +384,23 @@ impl StringDecoder {
         let seg_bytes = blocks.segment_slice(seg)?;
         let seg_count = usize::try_from(seg.tuple_count)
             .map_err(|_| vortex_err!("Dictionary tuple_count overflow"))?;
-        vortex_ensure!(seg_bytes.len() >= 20, "Truncated Dictionary segment header");
-
-        let dict_size = read_u32_le_infallible(seg_bytes, 0) as usize;
-        let dict_end = read_u32_le_infallible(seg_bytes, 4) as usize;
-        let index_buf_off = read_u32_le_infallible(seg_bytes, 8) as usize;
-        let index_buf_cnt = read_u32_le_infallible(seg_bytes, 12) as usize;
-        let bp_width_u32 = read_u32_le_infallible(seg_bytes, 16);
-        vortex_ensure!(
-            index_buf_cnt >= 1 && bp_width_u32 <= 32,
-            "Invalid Dictionary header counts"
-        );
-        #[expect(clippy::cast_possible_truncation)]
-        let bp_width = bp_width_u32 as u8;
-        let index_buf_end = index_buf_off
-            .checked_add(index_buf_cnt * 4)
-            .ok_or_else(|| vortex_err!("Dictionary index_buffer_end overflow"))?;
-        vortex_ensure!(
-            index_buf_off >= 20
-                && dict_size <= dict_end
-                && dict_end <= seg_bytes.len()
-                && dict_end - dict_size >= index_buf_end,
-            "Dictionary segment layout out of bounds"
-        );
-
+        let header = DictionaryHeader::parse(seg_bytes)?;
         let values_arr = get_or_decode_dict_values(dict_cache, seg_idx, || {
-            let dict_start = dict_end - dict_size;
-            let dict_bytes = &seg_bytes[dict_start..dict_end];
-            let index_slice = &seg_bytes[index_buf_off..index_buf_end];
-            Self::decode_dictionary_values(col, dict_bytes, dict_size, index_slice, index_buf_cnt)
+            Self::decode_dictionary_values(col, seg_bytes, &header)
         })?;
 
         let mut codes = unpack_selected_u32_codes(
-            &seg_bytes[20..index_buf_off],
+            &seg_bytes[20..header.index.start],
             seg_count,
-            bp_width,
+            header.width,
             local_rows,
             sel_len,
         )?;
         for &c in &codes {
             vortex_ensure!(
-                (c as usize) < index_buf_cnt,
-                "Dictionary selection index {c} >= {index_buf_cnt}"
+                (c as usize) < header.count,
+                "Dictionary selection index {c} >= {}",
+                header.count
             );
         }
         if col.nullable {
@@ -268,11 +413,12 @@ impl StringDecoder {
 
     fn decode_dictionary_values(
         col: &DuckDbColumnDef,
-        dict_bytes: &[u8],
-        dict_size: usize,
-        index_slice: &[u8],
-        index_buf_cnt: usize,
+        seg_bytes: &[u8],
+        header: &DictionaryHeader,
     ) -> VortexResult<ArrayRef> {
+        let dict_bytes = &seg_bytes[header.dict.clone()];
+        let index_slice = &seg_bytes[header.index.clone()];
+        let (dict_size, index_buf_cnt) = (dict_bytes.len(), header.count);
         let check_utf8 = col.vortex_dtype.is_utf8();
         let val_dtype = if col.nullable {
             col.vortex_dtype.as_nullable()
@@ -475,19 +621,7 @@ impl StringDecoder {
         check_utf8: bool,
         builder: &mut VarBinViewBuilder,
     ) -> VortexResult<()> {
-        let seg_bytes = blocks.segment_slice(seg)?;
-        vortex_ensure!(seg_bytes.len() >= 8, "Truncated Uncompressed string header");
-        let _dict_size = read_u32_le_infallible(seg_bytes, 0) as usize;
-        let dict_end = read_u32_le_infallible(seg_bytes, 4) as usize;
-        let offsets_end = 8usize
-            .checked_add(seg_count * 4)
-            .ok_or_else(|| vortex_err!("Uncompressed string offset table overflow"))?;
-        vortex_ensure!(
-            offsets_end <= dict_end && dict_end <= seg_bytes.len(),
-            "Uncompressed string layout out of bounds (offsets_end={offsets_end}, dict_end={dict_end}, len={})",
-            seg_bytes.len()
-        );
-        let offsets_bytes = &seg_bytes[8..offsets_end];
+        let strings = UncompressedStrings::parse(blocks.segment_slice(seg)?, seg_count)?;
         let mut overflow_scratch = Vec::new();
         let mut v_cursor = 0usize;
 
@@ -500,42 +634,10 @@ impl StringDecoder {
                     builder.append_null();
                     continue;
                 }
-                let raw_cur = i32::from_ne_bytes(
-                    read_u32_le_infallible(offsets_bytes, idx * 4).to_ne_bytes(),
-                );
-                vortex_ensure!(raw_cur != i32::MIN, "Corrupt INT32_MIN string offset");
-                let cur = raw_cur.unsigned_abs() as usize;
-                let prev = if idx > 0 {
-                    let raw_prev = i32::from_ne_bytes(
-                        read_u32_le_infallible(offsets_bytes, (idx - 1) * 4).to_ne_bytes(),
-                    );
-                    vortex_ensure!(raw_prev != i32::MIN, "Corrupt INT32_MIN prev string offset");
-                    raw_prev.unsigned_abs() as usize
-                } else {
-                    0
-                };
-                vortex_ensure!(
-                    cur >= prev && dict_end >= offsets_end + cur,
-                    "Corrupt Uncompressed string offset at row {idx}"
-                );
-                let len = cur - prev;
-                let entry_bytes = if len == 0 {
-                    &[][..]
-                } else {
-                    &seg_bytes[dict_end - cur..dict_end - cur + len]
-                };
-
-                if raw_cur < 0 && len > 0 {
-                    vortex_ensure!(
-                        entry_bytes.len() == 12,
-                        "Corrupt overflow string marker length {} (expected 12)",
-                        entry_bytes.len()
-                    );
-                    let ov_block =
-                        i64::from_ne_bytes(read_u64_le_infallible(entry_bytes, 0).to_ne_bytes());
-                    let ov_off =
-                        i32::from_ne_bytes(read_u32_le_infallible(entry_bytes, 8).to_ne_bytes());
-                    read_overflow_string(blocks, ov_block, ov_off, &mut overflow_scratch)?;
+                let (entry_bytes, is_marker) = strings.entry(idx)?;
+                if is_marker {
+                    let start = OverflowStart::parse(entry_bytes, idx as u64)?;
+                    read_overflow_string(blocks, start.block, start.offset, &mut overflow_scratch)?;
                     if check_utf8 && std::str::from_utf8(&overflow_scratch).is_err() {
                         vortex_bail!("Invalid UTF-8 in overflow string");
                     }

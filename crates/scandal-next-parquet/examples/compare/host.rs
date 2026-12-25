@@ -77,6 +77,8 @@ impl Bell {
 pub struct Disk {
     pub file: File,
     pub len: u64,
+    /// Of a DuckDB file. A Parquet file has none.
+    pub table: Option<String>,
     pub trace: bool,
     pub reads: AtomicU64,
     pub bytes: AtomicU64,

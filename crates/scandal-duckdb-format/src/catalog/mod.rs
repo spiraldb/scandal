@@ -153,7 +153,7 @@ impl DuckDbTableMeta {
 
     /// Parses `PersistentColumnData` for `(row_group_idx, col_idx)` from `store` without mutating
     /// `self.segment_cache`. Returns `Ok(None)` when the entry is already cached.
-    pub(crate) fn parse_column_segments(
+    pub fn parse_column_segments(
         &self,
         store: &MetadataBlockStore,
         row_group_idx: usize,
@@ -223,6 +223,14 @@ impl DuckDbTableMeta {
     }
 }
 
+/// What the free list says about the blocks in use.
+#[derive(Clone, Debug, Default)]
+pub struct BlockRegistry {
+    pub metadata: Vec<i64>,
+    /// Data blocks with more than one segment.
+    pub shared: Vec<i64>,
+}
+
 /// Parsed catalog of all persistent tables in a `.duckdb` database file.
 #[derive(Clone, Debug)]
 pub struct DuckDbCatalog {
@@ -237,7 +245,8 @@ impl DuckDbCatalog {
         self.tables.get(self.table_index(name)?)
     }
 
-    pub(crate) fn select_table(&mut self, name: &str) -> VortexResult<()> {
+    /// Drops every table but `name`.
+    pub fn select_table(&mut self, name: &str) -> VortexResult<()> {
         let index = self.table_index(name).ok_or_else(|| {
             vortex_err!(
                 "DuckDB table {name:?} not found in catalog (available: {:?})",
@@ -277,9 +286,18 @@ impl DuckDbCatalog {
         header: &DuckDbFileHeader,
         store: &MetadataBlockStore,
     ) -> MetaResult<Vec<i64>> {
+        Ok(Self::read_block_registry(header, store)?.metadata)
+    }
+
+    /// Reads which blocks hold metadata and which are used more than once.
+    pub fn read_block_registry(
+        header: &DuckDbFileHeader,
+        store: &MetadataBlockStore,
+    ) -> MetaResult<BlockRegistry> {
+        let mut registry = BlockRegistry::default();
         let free_ptr = MetaBlockPointer::new(header.active_db.free_list, 0);
         if !free_ptr.is_valid() {
-            return Ok(Vec::new());
+            return Ok(registry);
         }
         let mut mr = MetaReader::new(store, free_ptr);
         let free_count = mr.read_u64_raw_le()?;
@@ -290,24 +308,22 @@ impl DuckDbCatalog {
         mr.skip_bytes(free_bytes)?;
 
         let multi_use_count = mr.read_u64_raw_le()?;
-        let multi_bytes = usize::try_from(multi_use_count)
-            .ok()
-            .and_then(|c| c.checked_mul(12))
-            .ok_or_else(|| MetaReadError::Corrupt(vortex_err!("multi_use_count overflow")))?;
-        mr.skip_bytes(multi_bytes)?;
+        for _ in 0..multi_use_count {
+            registry.shared.push(mr.read_i64_raw_le()?);
+            let _uses = mr.read_u32_raw_le()?;
+        }
 
         let meta_block_count = usize::try_from(mr.read_u64_raw_le()?)
             .map_err(|e| MetaReadError::Corrupt(vortex_err!("meta_block_count overflow: {e}")))?;
         // A partial registry can advertise more entries than the first block holds.
-        let mut ids = Vec::new();
         for _ in 0..meta_block_count {
             let block_id = mr.read_i64_raw_le()?;
             let _free_bitmask = mr.read_u64_raw_le()?;
             if block_id >= 0 {
-                ids.push(block_id);
+                registry.metadata.push(block_id);
             }
         }
-        Ok(ids)
+        Ok(registry)
     }
 
     /// Parses the entire checkpointed catalog + `RowGroup` directory + delete bitmaps from `store`.
@@ -317,7 +333,8 @@ impl DuckDbCatalog {
         Ok(catalog)
     }
 
-    pub(crate) fn entries(
+    /// The entries of all tables, without their `RowGroup` directories.
+    pub fn entries(
         header: DuckDbFileHeader,
         store: &MetadataBlockStore,
     ) -> MetaResult<Self> {
@@ -353,6 +370,6 @@ mod directory;
 mod entry;
 mod storage;
 
-pub(crate) use self::directory::DirectoryCursor;
+pub use self::directory::DirectoryCursor;
 use self::entry::parse_catalog_entry;
 use self::storage::parse_persistent_column_data;

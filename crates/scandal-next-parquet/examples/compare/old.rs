@@ -1,4 +1,4 @@
-//! The current engine with `scandal-parquet`, configured as the DataFusion integration does.
+//! The current engine with its reader, configured as the DataFusion integration does.
 
 use std::future::Future;
 use std::pin::pin;
@@ -10,6 +10,7 @@ use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, P
 use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorker, ScanWorkerProgress};
 use scandal::plan::{ColumnSelection, FieldOrdinal, IoContext, Plan};
 use scandal::sync::WaitRegistration;
+use scandal_duckdb_format::DuckDbFormat;
 use scandal_parquet::ParquetFormat;
 use vortex_array::ExecutionCtx;
 use vortex_array::buffer::BufferHandle;
@@ -58,7 +59,10 @@ pub fn open(case: &Case, disk: &Disk, session: &VortexSession, workers: usize) -
     let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
     let spec = ObjectSpec::new(ObjectIdentity::named("file"), 128, None, Some(disk.len));
     scheduler.register(spec.clone());
-    let format = ParquetFormat::new(session.clone());
+    let format: Box<dyn FileFormat> = match &disk.table {
+        Some(table) => Box::new(DuckDbFormat::table(table.as_str())),
+        None => Box::new(ParquetFormat::new(session.clone())),
+    };
     let node = {
         let scope = scheduler.scope();
         let mut io_session = scope.session();

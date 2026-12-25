@@ -4,7 +4,7 @@ use scandal::kernel::RowSet;
 use vortex_array::builders::VarBinViewBuilder;
 use vortex_array::dtype::DType;
 use vortex_buffer::BufferAllocatorRef;
-use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
+use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use super::super::BlockPayloadMap;
 use super::super::bitpack::{DuckDbFastPFor, read_u32_le_infallible, read_u64_le_infallible};
@@ -188,6 +188,39 @@ pub(super) fn read_overflow_string(
         }
     }
     Ok(())
+}
+
+/// Follows the chain of a long string to the first block that is not among `blocks`.
+pub(super) fn overflow_missing_block(
+    blocks: &BlockPayloadMap,
+    first_block: i64,
+    first_offset: i32,
+) -> VortexResult<Option<i64>> {
+    let mut block = first_block;
+    let mut pos = usize::try_from(first_offset)
+        .map_err(|_| vortex_err!("Invalid overflow string offset {first_offset}"))?;
+    let mut remaining = None;
+    for _ in 0..=65_536 {
+        if !blocks.contains(block) {
+            return Ok(Some(block));
+        }
+        let payload = blocks.block_payload(block)?;
+        let space = payload.len().saturating_sub(8);
+        let left = if let Some(left) = remaining {
+            left
+        } else {
+            vortex_ensure!(pos + 4 <= space, "Overflow string header outside block");
+            pos += 4;
+            read_u32_le_infallible(payload, pos - 4) as usize
+        };
+        if left <= space - pos {
+            return Ok(None);
+        }
+        remaining = Some(left - (space - pos));
+        pos = 0;
+        block = i64::from_ne_bytes(read_u64_le_infallible(payload, space).to_ne_bytes());
+    }
+    vortex_bail!("Overflow string block chain cycle")
 }
 
 #[inline]

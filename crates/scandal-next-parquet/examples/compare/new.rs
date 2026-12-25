@@ -45,7 +45,10 @@ fn resolve(cell: &dyn AnyCell, disk: &Disk) -> VortexResult<Arc<dyn std::any::An
 }
 
 pub fn open(case: &Case, disk: &Disk, session: &VortexSession, pool: &Pool) -> VortexResult<New> {
-    let cell: Cell<Arc<Plan>> = scandal_next_parquet::open(0, disk.len, session);
+    let cell: Cell<Arc<Plan>> = match &disk.table {
+        Some(table) => scandal_next_duckdb::open(0, table, session),
+        None => scandal_next_parquet::open(0, disk.len, session),
+    };
     let plan = resolve(cell.erase().as_ref(), disk)?.downcast::<Arc<Plan>>().expect("a plan");
     let filter = case.filter(&plan.dtype, session)?;
     let conditions = Conditions::compile(&plan.dtype, filter.as_ref(), session)?;
