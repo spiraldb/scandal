@@ -26,3 +26,23 @@ State that belongs together is spread over about four mutexes and thirty atomics
 ## How it is judged
 
 By the table of all past defects: impossible to write, caught by one check in one place, or still possible. And by size: it must delete more than it adds.
+
+## What the lock costs (`rounds/onelock.md`)
+
+A toy core with one mutex, tiny batches (16K rows, 100 µs of work) and one reader, against the same work behind an atomic counter with everything ready. Throughput kept at 16 and 32 workers:
+
+| Shape | One item per crossing | Four items, resident reads answered in the crossing | Parts of the scan with an owner each |
+|---|---|---|---|
+| 1K pages in 128K groups | 68 / 40% | 97 / 88% | 98 / 91% |
+| 120K row pages | 87 / 76% | 99 / 98% | 97 / 102% |
+| Shared dictionaries | 55 / 31% | 92 / 59% | 97 / 89% |
+| Inputs found on the way | 54 / 25% | 91 / 57% | 95 / 86% |
+| 10,000 files of ten rows | 2 / 2% | 7 / 5% | 37 / 32% |
+
+How to read it. The control is an ideal nobody reaches: at 32 workers it stands for some 58 GB/s of decoded data. The present engine, with its finer locks, was slower than the toy core in every cell and gained little from workers (5.5 to 13.6 thousand batches a second from 1 to 16 workers and 11.9 at 32, where the toy core went from 7.2 to 82 and 88). It decodes real arrays and the toy doesn't, so only the slope says something: fine locks did not buy scaling.
+
+What follows for a design:
+1. One item per crossing is out. A worker takes and returns a packet, sized by expected work (rows, bytes), never by count of files or pages. Small files are explored many at a time.
+2. A read that can be answered at once is answered in the crossing that asks.
+3. The owner must be able to be one of several, each for a contiguous part of the scan, with nothing shared but the budget and the device. Whether that is needed at first is open; that it stays possible isn't.
+4. Hold times grow from 0.2 to 1.7 µs under contention, as the state moves between cores. Keep it small and dense.
