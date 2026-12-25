@@ -162,6 +162,9 @@ impl Condition {
         self.updates.is_some()
     }
 
+    /// A monotone bound may acquire a value later.
+    pub(crate) fn can_use_evidence(&self) -> bool { self.monotone }
+
     /// Whether a row that it rejects now stays rejected. See [`Conditions::compile`].
     pub fn is_lasting(&self) -> bool {
         !self.is_dynamic() || self.monotone && has_values(&self.expr)

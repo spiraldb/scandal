@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 
+use vortex_functions::expr::is_null;
 use super::*;
 
 /// Every read of a scan that drains without failures, and its rows.
@@ -306,4 +307,33 @@ fn nested_deletes_are_an_error_even_if_they_clear_the_column() {
     let nested = deleting(structure(vec![leaf(&plain(), 0, 0, 10)]), Cell::ready(RowSet::from_range(0..10)));
     let scan = open(structure(vec![nested]), Setup { projection: vec![0], ..Default::default() });
     assert!(drain(&scan, |_| false).unwrap_err().to_string().contains("deletes"));
+}
+
+#[test]
+fn failed_zones_cannot_rule_out_nulls_for_a_dictionary() {
+    let codec: Arc<dyn Codec> = Arc::new(Plain { null_zero: true, ..Default::default() });
+    let mut a = leaf(&codec, 0, 0, 2);
+    a.dtype = int().as_nullable();
+    let mut plan = structure(vec![a, leaf(&plain(), 1, 0, 2)]);
+    plan.dtype = DType::Struct(StructFields::new(FieldNames::from(["a", "b"]), vec![int().as_nullable(), int()]), Nullability::NonNullable);
+    let wrong = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let zone = Zone { null_count: Some(0), ..Default::default() };
+    let table = ZoneTable::from_zones(wrong, vec![2].into(), &[zone], &mut ExecutionCtx::new(session())).unwrap();
+    plan.evidence = evidence(vec![(0, Cell::ready(table))]);
+    let values = Cell::ready(PrimitiveArray::from_option_iter([Some(1_i64)]).into_array());
+    plan.evidence.push(Evidence::Values(Arc::new(move |path| (path == [FieldOrdinal(0)]).then(|| values.clone()))));
+    let scan = open(plan, Setup { filter: Some(is_null(col("a"))), projection: vec![1], ..Default::default() });
+    same(run(&scan), expect(2, &[1], |row| row == 0));
+}
+
+#[test]
+fn negated_dynamic_bound_skips_evidence_reads() {
+    let mut plan = flat(0, 100, [100; 3], false);
+    let table = Cell::new(vec![metadata(0, 100)], |_| Ok(Step::Ready(zones(0, 0, 100, 100), 8)));
+    plan.evidence = evidence(vec![(0, table)]);
+    let bound = dynamic(CompareOperator::Lt, || Some(50_i64.into()), int(), false, col("a"));
+    let scan = open(plan, Setup { filter: Some(not(bound)), projection: vec![1], ..Default::default() });
+    let (rows, reads) = traced(&scan);
+    same(rows, expect(100, &[1], |_| true));
+    assert!(reads.iter().all(|span| span.object == 1), "{reads:?}");
 }

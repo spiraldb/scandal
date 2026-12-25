@@ -101,7 +101,7 @@ pub struct Cells {
 pub struct Tally {
     pub pending: isize,
     pub required: isize,
-    pub opened: isize,
+    pub footprint: isize,
     pub reserved: isize,
     pub gone: isize,
     pub wasted: usize,
@@ -120,7 +120,8 @@ pub struct Reads {
     pending: AtomicUsize,
     /// The part of `pending` that some batch or refinement cannot do without.
     required: AtomicUsize,
-    opened: AtomicUsize,
+    /// Registered inputs until released, plus the values that replace them.
+    footprint: AtomicUsize,
     peak: AtomicUsize,
     /// What counts against the memory limit: pending and opened bytes of leaves in live batches,
     /// from when the batch is cut, and resolved cells.
@@ -153,13 +154,13 @@ impl Reads {
     pub fn reserved(&self) -> usize { sum(&self.reserved) }
 
     pub fn count(&self, tally: Tally) {
-        let Tally { pending, required, opened, reserved, gone, wasted } = tally;
-        let sums = [(&self.pending, pending), (&self.required, required), (&self.opened, opened), (&self.reserved, reserved), (&self.gone, gone), (&self.wasted, wasted as isize)];
+        let Tally { pending, required, footprint, reserved, gone, wasted } = tally;
+        let sums = [(&self.pending, pending), (&self.required, required), (&self.footprint, footprint), (&self.reserved, reserved), (&self.gone, gone), (&self.wasted, wasted as isize)];
         for (sum, change) in sums.into_iter().filter(|(_, change)| *change != 0) {
             sum.fetch_add(change as usize, Relaxed);
         }
-        if pending > 0 || opened > 0 {
-            self.peak.fetch_max(self.pending() + sum(&self.opened), Relaxed);
+        if footprint > 0 {
+            self.peak.fetch_max(sum(&self.footprint), Relaxed);
         }
     }
 

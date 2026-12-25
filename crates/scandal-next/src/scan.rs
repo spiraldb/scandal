@@ -1,6 +1,7 @@
 //! The loop. The scan owns all state. A worker is any thread that calls [`Scan::step`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, OnceLock};
 
@@ -182,9 +183,6 @@ struct State {
     claimed: usize,
     /// Tasks exploring now, and the most there have been.
     exploring: (usize, usize),
-    /// Wakes that no step has answered. At most that many workers are on their way, or fewer, because
-    /// one that nobody woke may answer.
-    woken: usize,
     /// Sums over `tasks`.
     granted: Grant,
     finished: usize,
@@ -262,7 +260,6 @@ impl Scan {
             ready: BTreeSet::new(),
             claimed: 0,
             exploring: (0, 0),
-            woken: 0,
             granted: Grant::default(),
             finished: 0,
             delivered: 0,
@@ -509,10 +506,10 @@ impl Shared {
             return self.reads.settled();
         }
         let mut state = self.state.lock();
-        state.unpark(&ready);
+        let count = state.unpark(&ready);
         // Under the lock, because an idle check must see either the tasks or the completion.
         self.reads.settled();
-        self.unlock(state, vec![]);
+        self.unlock_up_to(state, vec![], count);
     }
 
     fn step(&self, ctx: &mut ExecutionCtx) -> VortexResult<Progress> {
@@ -539,8 +536,6 @@ impl Shared {
     fn claim(&self) -> Claim {
         let mut state = self.state.lock();
         let claim = self.choose(&mut state);
-        // One that finds nothing answers for all, so that a wake that a host lost holds nothing up.
-        state.woken = if matches!(claim, Claim::Idle) { 0 } else { state.woken.saturating_sub(1) };
         // These change what others can do.
         if matches!(claim, Claim::Deliver(_) | Claim::Failed(_) | Claim::Done | Claim::Explore { .. }) {
             let dropped = self.trim(&mut state);
@@ -550,14 +545,14 @@ impl Shared {
     }
 
     /// Ends a task and takes the next one under the same lock, unless the host has reads to do first.
-    fn follow(&self, mut state: MutexGuard<'_, State>) -> Claim {
+    fn follow(&self, mut state: MutexGuard<'_, State>, limit: usize) -> Claim {
         let dropped = self.trim(&mut state);
         let is_free = dropped.is_empty() && !state.closed && !self.reads.has_queued();
         let claim = match state.tasks.first_key_value() {
             Some((&first, entry)) if is_free && !matches!(entry.work, Work::Finished(_)) => self.work(&mut state, first),
             _ => None,
         };
-        self.unlock(state, dropped);
+        self.unlock_up_to(state, dropped, limit);
         claim.unwrap_or(Claim::Continue)
     }
 
@@ -699,6 +694,9 @@ impl Shared {
             drop(state);
             return Claim::Continue;
         };
+        // A split already announced its remainder when this exploration was claimed.
+        let before = state.ready.len();
+        let rest = explored.rest.len();
         state.window.cut(batches.len(), bytes);
         let end = batches.last().map_or(at, |(batch, ..)| batch.rows.end);
         for (batch, waiter, certain) in batches {
@@ -710,13 +708,14 @@ impl Shared {
         if let Some((task, waiter)) = explored.waiting {
             state.park(task.rows.start, Task::Explore(task), 0, grant, waiter);
         }
+        let added = rest + (state.ready.len() - before);
         // What it has just readied is close, and its slots are still in cache.
         let own = state.ready.range(at..).next().copied().filter(|_| !self.ordered && !self.is_limited() && !self.reads.has_queued());
         if let Some(own) = own.filter(|own| *own < end) && let Some(Task::Batch(task)) = state.start(own, Grant::default()) {
-            self.unlock(state, vec![]);
+            self.unlock_up_to(state, vec![], added.saturating_sub(1));
             return Claim::Batch { at: own, task };
         }
-        self.follow(state)
+        self.follow(state, added)
     }
 
     fn advanced(&self, at: u64, result: VortexResult<batch::Outcome>) -> Claim {
@@ -734,7 +733,7 @@ impl Shared {
                     return Claim::Continue;
                 }
                 state.park(at, Task::Batch(batch), certain, Grant::default(), waiter);
-                self.follow(state)
+                self.follow(state, usize::MAX)
             }
         }
     }
@@ -761,7 +760,7 @@ impl Shared {
                 None
             }
         };
-        let Some(claim) = claim else { return self.follow(state) };
+        let Some(claim) = claim else { return self.follow(state, usize::MAX) };
         let dropped = self.trim(&mut state);
         self.unlock(state, dropped);
         claim
@@ -796,9 +795,13 @@ impl Shared {
         extra.into_iter().filter_map(|at| state.remove(at)).collect()
     }
 
-    /// Lets go of dropped work outside the lock, and wakes as many idle workers as there is work for
-    /// beyond what those on their way will do.
-    fn unlock(&self, mut state: MutexGuard<'_, State>, dropped: Dropped) {
+    fn unlock(&self, state: MutexGuard<'_, State>, dropped: Dropped) {
+        self.unlock_up_to(state, dropped, usize::MAX);
+    }
+
+    /// Completions announce only what they readied. Delivery renews a wake even when
+    /// the host merged earlier notifications.
+    fn unlock_up_to(&self, state: MutexGuard<'_, State>, dropped: Dropped, limit: usize) {
         let closed = state.closed;
         let idle = self.idle.load(SeqCst);
         let woken = match state.tasks.first_key_value() {
@@ -807,21 +810,25 @@ impl Shared {
             Some((&first, entry)) if !closed && dropped.is_empty() => {
                 let finished = usize::from(matches!(entry.work, Work::Finished(_)));
                 let explore = self.admits(&state, first).map_or(0, |_| state.frontier.len());
-                idle.min((state.ready.len() + finished + explore).saturating_sub(state.woken))
+                idle.min(limit).min(state.ready.len() + finished + explore)
             }
             _ => idle,
         };
         if woken > 0 {
             self.idle.fetch_sub(woken, SeqCst);
-            state.woken += woken;
         }
         drop(state);
         drop(dropped);
         if closed {
             self.reads.close();
         }
-        if woken > 0 {
-            (0..woken).for_each(|_| self.ring(Wake::Step));
+        for _ in 0..woken {
+            if closed && std::thread::panicking() {
+                // Preserve the original panic even if the host fails on every wake.
+                let _ = catch_unwind(AssertUnwindSafe(|| self.ring(Wake::Step)));
+            } else {
+                self.ring(Wake::Step);
+            }
         }
     }
 
@@ -847,8 +854,8 @@ impl Shared {
             return;
         }
         let mut state = self.state.lock();
-        state.unpark(&ready);
-        self.unlock(state, vec![]);
+        let count = state.unpark(&ready);
+        self.unlock_up_to(state, vec![], count);
     }
 
     /// Withdraws unissued work that a tighter dynamic condition excludes. The tables are evaluated
@@ -888,7 +895,8 @@ impl Shared {
 }
 
 impl State {
-    fn unpark(&mut self, waiters: &[Arc<Waiter>]) {
+    fn unpark(&mut self, waiters: &[Arc<Waiter>]) -> usize {
+        let before = self.ready.len();
         for waiter in waiters {
             let Some(entry) = self.tasks.get_mut(&waiter.at) else { continue };
             if !matches!(&entry.work, Work::Parked(_, other) if Arc::ptr_eq(other, waiter)) {
@@ -898,6 +906,7 @@ impl State {
             entry.work = Work::Waiting(task);
             self.ready.insert(waiter.at);
         }
+        self.ready.len() - before
     }
 
     fn start(&mut self, at: u64, grant: Grant) -> Option<Task> {
