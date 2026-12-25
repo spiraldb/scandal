@@ -2,12 +2,12 @@
 
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::{DataFusionError, Result};
+use datafusion::common::{ColumnStatistics, DataFusionError, Result};
 use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
@@ -30,6 +30,7 @@ pub(crate) struct Inner {
     pub plan: Arc<Plan>,
     pub schema: SchemaRef,
     pub session: VortexSession,
+    pub columns: Option<Vec<OnceLock<ColumnStatistics>>>,
 }
 
 impl fmt::Debug for NextTable {
@@ -44,7 +45,8 @@ impl NextTable {
         let opening = tokio::task::spawn_blocking(move || Files::open(&paths, &session).map(|opened| (opened, session)));
         let ((files, plan), session) = opening.await.map_err(|error| DataFusionError::External(Box::new(error)))?.map_err(to_df)?;
         let schema = Arc::new(session.arrow().to_arrow_schema(&plan.dtype).map_err(to_df)?);
-        Ok(Self(Arc::new(Inner { files: Arc::new(files), plan, schema, session })))
+        let columns = Self::dense(&plan).then(|| vec![OnceLock::new(); schema.fields().len()]);
+        Ok(Self(Arc::new(Inner { files: Arc::new(files), plan, schema, session, columns })))
     }
 
     pub fn files(&self) -> &Files { &self.0.files }

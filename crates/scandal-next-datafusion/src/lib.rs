@@ -7,6 +7,7 @@
 mod exec;
 mod files;
 mod host;
+mod stats;
 mod table;
 
 pub use exec::NextExec;
