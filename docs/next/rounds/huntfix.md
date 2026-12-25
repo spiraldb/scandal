@@ -12,9 +12,7 @@ Reproduced through the old API. For equality with `zebra`, the proof excluded ro
 
 [Parquet Statistics](https://github.com/apache/parquet-format/blob/master/src/main/thrift/parquet.thrift#L277-L294) defines lower and upper bounds in column order. A false or absent exactness flag does not say that the value occurs. The pinned parquet-rs 60.2.0 writer uses `truncate_max_value` for both column indexes and statistics. It increments a prefix or retains the full maximum on overflow. `copy_and_truncate_min_max` clears exactness when it truncates. [Parquet Java](https://github.com/apache/parquet-java/blob/master/parquet-column/src/main/java/org/apache/parquet/internal/column/columnindex/BinaryTruncator.java#L96-L108) uses the same fallback. A raw prefix below a matching row violates the format contract.
 
-DuckDB's `merge_row_group_zone_stats` increments truncated prefixes or omits the upper bound. Vortex bounded maxima carry an unknown bit. Legacy Vortex statistics may carry a truncated maximum without that guarantee. Lance supplies no zone maxima.
-
-Both legacy Vortex tests failed before the reader change. The zone table exposed `z` as a non-null upper bound and the footer retained an inexact `Max`. The reader drops unsafe legacy maxima while preserving explicit `BoundedMax` bounds.
+DuckDB's `merge_row_group_zone_stats` increments truncated prefixes or omits the upper bound. Vortex bounded maxima carry an unknown bit. Vortex guarantees that an inexact maximum is at least the actual one (`vortex-array/src/stats/precision.rs`), and every writer since the first truncating one rounds up or omits it. Lance supplies no zone maxima. So the Vortex reader passes its maxima on as they are, legacy ones included.
 
 ## 3. Child schemas
 
