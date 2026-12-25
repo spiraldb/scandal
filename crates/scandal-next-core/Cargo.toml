@@ -1,0 +1,16 @@
+[package]
+name = "scandal-next-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Keyed, declarative work and sans-I/O scan stages."
+
+[features]
+loom = ["dep:loom"]
+
+[dependencies]
+loom = { workspace = true, optional = true }
+
+[lints]
+workspace = true
