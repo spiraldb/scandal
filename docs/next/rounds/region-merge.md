@@ -51,3 +51,46 @@ late output refinement and bounded lookahead with empty projections.
 All 17 core Loom models passed with the target-specific cfg and the CI log check.
 The separate DuckDB extension workspace passed 362 tests (excluding a nested
 subprocess rerun from the count). Two S3 tests and one host study were ignored.
+
+## Paired scan study
+
+One quiet.sh session, one worker pinned to CPU 8 on node 1 with local memory and D13 trimming off.
+Stock 1.100.0 release, LTO off, 16 codegen units. Each case ran once per version,
+alternating which went first. Both use the same compare host and `--engine new --workers 1 --io 0 --check`.
+Condition time sums thread CPU in zone proof, dictionary and exact filter calls, excluding nested calls.
+Probes were confined to copies under target. Every row count and hash matched.
+Arrows run from 67acab56 to the merge. A single pair cannot establish a speed change.
+
+| Case | Rows | Reads | Bytes | Condition CPU (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| one | 1,665,073 | 108 | 41,410,551 | 28.012 → 24.001 |
+| q6 | 114,160 | 224 | 48,581,835 | 30.212 → 27.441 |
+| q1 | 5,916,591 | 108 | 52,756,993 | 26.698 → 26.104 |
+| li_full | 6,001,215 | 148 | 43,981,998 | 0.000 |
+| li_point | 1 | 6 | 1,066,758 | 0.432 → 0.474 |
+| cb_range | 10,000 | 10 | 677,590 | 0.729 → 0.674 |
+| cb_user | 100 | 318 | 6,777,176 | 11.125 → 11.715 |
+| cb_like | 2,500,000 | 21 | 16,895,481 | 181.290 → 176.682 |
+| cb_full | 10,000,000 | 30 | 22,345,331 | 0.000 |
+| hits_counter | 406,063 | 22 | 19,109,849 | 2.355 → 2.306 |
+| hits_counter.p | 722,688 | 71 | 22,300,610 | 6.013 → 6.638 |
+| hits_user | 3 | 6 | 1,859,429 | 2.832 → 2.862 |
+| hits_user.p | 3 | 42 → 24 | 5,813,227 → 5,670,205 | 5.361 → 6.362 |
+| hits_like | 95 | 18 | 19,976,111 | 16.458 → 16.533 |
+| hits_like.p | 429 | 74 | 92,579,979 | 137.634 → 114.725 |
+| hits_phrase | 69,354 | 19 | 2,407,308 | 1.022 → 1.074 |
+| hits_phrase.p | 952,934 | 74 | 30,840,148 | 13.676 → 13.307 |
+| hits_adv | 14,174 | 19 | 1,140,558 | 3.720 → 3.397 |
+| hits_adv.p | 23,022 | 99 | 1,965,808 | 10.581 → 10.768 |
+| hits_full | 1,000,000 | 37 → 36 | 27,601,853 → 27,634,018 | 0.000 |
+| hits_full.p | 4,000,000 | 100 → 102 | 122,590,944 → 122,573,517 | 0.000 |
+| Total | 33,395,905 | 1,554 → 1,537 | 582,679,537 → 582,551,253 | 478.151 → 445.065 |
+
+Zone CPU was 13.413 → 13.067 ms.
+Dictionary CPU was 6.213 → 8.186 ms.
+Exact filter CPU was 458.525 → 423.812 ms.
+Dictionary calls went from 81 to 94.
+
+The paged user lookup saved 18 reads and 143,022 bytes while spending 1.001 ms more on conditions.
+The two full hits scans shifted by one and two reads in opposite directions. Neither evaluated a
+condition. The largest CPU difference was in the paged LIKE filter, down 22.909 ms in this pair.
