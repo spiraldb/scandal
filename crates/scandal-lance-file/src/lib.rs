@@ -36,7 +36,7 @@ use tokio::sync::OnceCell;
 use vortex_array::{ArrayRef, Canonical, IntoArray, dtype::DType, scalar::Scalar};
 use vortex_error::{VortexError, VortexResult, vortex_ensure, vortex_err};
 
-pub use bridge::schema_dtype;
+pub use bridge::{arrow_schema, schema_dtype};
 use metadata::Directory;
 
 fn external(error: impl std::fmt::Display) -> VortexError {

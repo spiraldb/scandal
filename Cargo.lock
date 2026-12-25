@@ -6654,6 +6654,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "scandal-next-lance"
+version = "0.1.0"
+dependencies = [
+ "arrow 58.4.2",
+ "arrow 60.2.0",
+ "arrow-array 60.2.0",
+ "arrow-cast 60.2.0",
+ "arrow-ipc 60.2.0",
+ "arrow-row 60.2.0",
+ "arrow-schema 60.2.0",
+ "arrow-select 60.2.0",
+ "bytes",
+ "futures",
+ "lance-core",
+ "lance-encoding",
+ "lance-file",
+ "lance-io",
+ "prost",
+ "scandal",
+ "scandal-lance-file",
+ "scandal-next",
+ "scandal-tokio",
+ "smallvec",
+ "tokio",
+ "vortex-array",
+ "vortex-arrow",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-mask",
+ "vortex-session",
+]
+
+[[package]]
 name = "scandal-next-parquet"
 version = "0.1.0"
 dependencies = [

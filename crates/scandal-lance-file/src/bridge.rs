@@ -48,8 +48,8 @@ impl ColumnBridge {
     }
 }
 
-/// Convert the logical schema using the same field import as decoded values.
-pub fn schema_dtype(schema: &lance_core::datatypes::Schema) -> VortexResult<DType> {
+/// The logical schema in this workspace's Arrow release.
+pub fn arrow_schema(schema: &lance_core::datatypes::Schema) -> VortexResult<Schema> {
     schema.validate().map_err(external)?;
     let schema = arrow58::datatypes::Schema::from(schema);
     let fields = schema
@@ -57,9 +57,14 @@ pub fn schema_dtype(schema: &lance_core::datatypes::Schema) -> VortexResult<DTyp
         .iter()
         .map(|field| Field::try_from(&field_schema(field)?).map_err(external))
         .collect::<VortexResult<Vec<_>>>()?;
+    Ok(Schema::new(fields))
+}
+
+/// Convert the logical schema using the same field import as decoded values.
+pub fn schema_dtype(schema: &lance_core::datatypes::Schema) -> VortexResult<DType> {
     VortexSession::empty()
         .arrow()
-        .from_arrow_schema(&Schema::new(fields))
+        .from_arrow_schema(&arrow_schema(schema)?)
 }
 
 pub(crate) fn import(
