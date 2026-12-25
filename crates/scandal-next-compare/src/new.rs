@@ -1,4 +1,4 @@
-//! `scandal-next` with this crate's reader.
+//! `scandal-next` with its own readers.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -12,10 +12,16 @@ use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{SharedVortexResult, VortexResult};
 use vortex_session::VortexSession;
 
-use crate::host::{Bell, Disk, Job, Pool, Progress, ReadAt};
+use crate::host::{Bell, Disk, Format, Job, Pool, Progress, ReadAt};
 use crate::queries::Case;
 
-pub struct New { scan: Scan, workers: Arc<Bell>, readers: Arc<Bell> }
+pub struct New { scan: Scan, align: Alignment, workers: Arc<Bell>, readers: Arc<Bell> }
+
+/// Vortex copies buffers that are not aligned, and a read of the new engine does not say what
+/// it needs.
+fn alignment(disk: &Disk) -> Alignment {
+    if matches!(disk.format, Format::Vortex) { Alignment::new(64) } else { Alignment::none() }
+}
 
 /// The core resolves cells only inside a scan, and a scan needs the schema first.
 fn resolve(cell: &dyn AnyCell, disk: &Disk) -> VortexResult<Arc<dyn std::any::Any + Send + Sync>> {
@@ -25,7 +31,7 @@ fn resolve(cell: &dyn AnyCell, disk: &Disk) -> VortexResult<Arc<dyn std::any::An
     let mut inputs = vec![];
     let load = |need: &Need| -> VortexResult<Input> {
         Ok(match need {
-            Need::Bytes(Span { offset, len, .. }) => Input::Bytes(disk.read(*offset, *len as usize, Alignment::none())?),
+            Need::Bytes(Span { offset, len, .. }) => Input::Bytes(disk.read(*offset, *len as usize, alignment(disk))?),
             Need::Value(cell) => Input::Value(resolve(cell.as_ref(), disk)?),
         })
     };
@@ -45,7 +51,11 @@ fn resolve(cell: &dyn AnyCell, disk: &Disk) -> VortexResult<Arc<dyn std::any::An
 }
 
 pub fn open(case: &Case, disk: &Disk, session: &VortexSession, pool: &Pool) -> VortexResult<New> {
-    let cell: Cell<Arc<Plan>> = scandal_next_parquet::open(0, disk.len, session);
+    let cell: Cell<Arc<Plan>> = match &disk.format {
+        Format::Parquet => scandal_next_parquet::open(0, disk.len, session),
+        Format::Vortex => scandal_next_vortex::open(0, disk.len, session),
+        Format::DuckDb { table } => scandal_next_duckdb::open(0, table, session),
+    };
     let plan = resolve(cell.erase().as_ref(), disk)?.downcast::<Arc<Plan>>().expect("a plan");
     let filter = case.filter(&plan.dtype, session)?;
     let conditions = Conditions::compile(&plan.dtype, filter.as_ref(), session)?;
@@ -69,7 +79,7 @@ pub fn open(case: &Case, disk: &Disk, session: &VortexSession, pool: &Pool) -> V
     let readers = if pool.io > 0 { Arc::default() } else { Arc::clone(&workers) };
     let bells = (Arc::clone(&workers), Arc::clone(&readers));
     scan.set_wake(Arc::new(move |wake| if wake == Wake::Step { bells.0.ring_one() } else { bells.1.ring_one() }));
-    Ok(New { scan, workers, readers })
+    Ok(New { scan, align: alignment(disk), workers, readers })
 }
 
 impl New {
@@ -101,7 +111,7 @@ impl Job for New {
             id: read.id.0,
             offset: read.span.offset,
             len: read.span.len as usize,
-            align: Alignment::none(),
+            align: self.align,
         };
         self.scan.take_reads(max).into_iter().map(at).collect()
     }

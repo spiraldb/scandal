@@ -73,10 +73,20 @@ impl Bell {
     }
 }
 
+/// Which readers to use.
+#[derive(Clone, Debug)]
+pub enum Format {
+    Parquet,
+    Vortex,
+    /// One table of a database file.
+    DuckDb { table: String },
+}
+
 /// Everything read from the file, the footer included.
 pub struct Disk {
     pub file: File,
     pub len: u64,
+    pub format: Format,
     pub trace: bool,
     pub reads: AtomicU64,
     pub bytes: AtomicU64,

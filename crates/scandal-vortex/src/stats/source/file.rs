@@ -61,7 +61,7 @@ impl VortexFileZoneSource {
         Self::path_stats(self.file_stats.as_deref()?, &self.dtype, path)
     }
 
-    pub(crate) fn path_stats<'a>(
+    pub fn path_stats<'a>(
         file_stats: &'a FileStatistics,
         root: &DType,
         path: &FieldPath,
@@ -83,7 +83,7 @@ impl VortexFileZoneSource {
 
     /// The same sanitized physical column is used for pruning, ranking and
     /// exact aggregate fallback. A non-nullable column needs no stored count.
-    pub(crate) fn physical_column_stats(
+    pub fn physical_column_stats(
         stats: &AggregateStats,
         dtype: &DType,
     ) -> Option<ZoneStats> {

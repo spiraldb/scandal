@@ -1,0 +1,39 @@
+[package]
+name = "scandal-next-compare"
+description = "Compares scandal-next with the current engine on real files"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "compare"
+path = "src/main.rs"
+
+[dependencies]
+arrow-array = { workspace = true }
+arrow-cast = { workspace = true }
+arrow-row = { workspace = true }
+arrow-schema = { workspace = true }
+parking_lot = { workspace = true }
+parquet = { workspace = true }
+scandal = { workspace = true }
+scandal-duckdb-format = { workspace = true }
+scandal-next = { path = "../scandal-next" }
+scandal-next-duckdb = { path = "../scandal-next-duckdb" }
+scandal-next-parquet = { path = "../scandal-next-parquet" }
+scandal-next-vortex = { path = "../scandal-next-vortex" }
+scandal-parquet = { workspace = true }
+scandal-vortex = { workspace = true }
+vortex-array = { workspace = true }
+vortex-arrow = { workspace = true }
+vortex-buffer = { workspace = true }
+vortex-error = { workspace = true }
+vortex-expr = { workspace = true }
+vortex-file = { workspace = true }
+vortex-functions = { workspace = true }
+vortex-session = { workspace = true }
+
+[lints]
+workspace = true

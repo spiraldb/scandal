@@ -39,6 +39,12 @@ impl BlockPayloadMap {
         self.blocks.insert(block_id, payload);
     }
 
+    /// Adds the blocks of `other`, sharing their bytes.
+    pub fn extend(&mut self, other: &Self) {
+        let blocks = other.blocks.iter();
+        self.blocks.extend(blocks.map(|(&id, block)| (id, block.clone())));
+    }
+
     /// Returns `true` iff `block_id` is already present.
     #[inline]
     #[must_use]
@@ -124,7 +130,7 @@ impl DuckDbColumnDecoder {
 
     /// Decodes row-group-local `rows` for `col`, reusing decoded `Dictionary`/`DictFsst` value
     /// arrays from `dict_cache` when provided.
-    pub(crate) fn decode_column_with_dict_cache(
+    pub fn decode_column_with_dict_cache(
         col: &DuckDbColumnDef,
         segments: &DuckDbColumnSegments,
         blocks: &BlockPayloadMap,

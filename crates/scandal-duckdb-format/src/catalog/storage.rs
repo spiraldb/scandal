@@ -16,7 +16,6 @@ const STANDARD_VECTOR_SIZE: usize = 2048;
 
 pub(super) fn parse_row_group_pointer(
     de: &mut BinaryDeserializer<'_, '_>,
-    store: &MetadataBlockStore,
 ) -> MetaResult<DuckDbRowGroupMeta> {
     let mut row_start = 0u64;
     let mut tuple_count = 0u64;
@@ -59,22 +58,29 @@ pub(super) fn parse_row_group_pointer(
     }
     de.end_object()?;
 
-    let deleted_rows = if let Some(&root_del) = delete_pointers.first()
-        && root_del.is_valid()
-    {
-        let del = parse_row_version_deletes(store, root_del, tuple_count)?;
-        (!del.is_empty()).then_some(del)
-    } else {
-        None
-    };
-
     Ok(DuckDbRowGroupMeta {
         row_start,
         tuple_count,
         column_pointers,
         delete_pointers,
-        deleted_rows,
+        deleted_rows: None,
     })
+}
+
+impl DuckDbRowGroupMeta {
+    /// Where the committed deletes start, if the `RowGroup` has any.
+    #[must_use]
+    pub fn delete_root(&self) -> Option<MetaBlockPointer> {
+        self.delete_pointers.first().copied().filter(MetaBlockPointer::is_valid)
+    }
+
+    /// Committed deletes, as rows of this `RowGroup`.
+    pub fn read_deletes(&self, store: &MetadataBlockStore) -> MetaResult<RowSet> {
+        self.delete_root().map_or_else(
+            || Ok(RowSet::empty()),
+            |root| parse_row_version_deletes(store, root, self.tuple_count),
+        )
+    }
 }
 
 fn parse_row_version_deletes(

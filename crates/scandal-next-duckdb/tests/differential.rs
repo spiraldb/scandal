@@ -1,0 +1,357 @@
+//! Random tables and queries against DuckDB, which writes the files and exports what it reads from
+//! them. Needs the DuckDB CLI: `$DUCKDB_BIN`, or `duckdb` on the path.
+
+use std::any::Any;
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+
+use arrow_array::cast::AsArray;
+use arrow_array::{Array, ArrayRef, StructArray};
+use arrow_schema::{DataType, Field};
+use bytes::Bytes;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use scandal::compile::apply_bound_rebound;
+use scandal::plan::FieldOrdinal;
+use scandal_next::condition::Conditions;
+use scandal_next::plan::{AnyCell, Input, Inputs, Need, Plan, Shape, Span, Step};
+use scandal_next::scan::{Config, Lookahead, Progress, Query, Scan, Stats};
+use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::arrays::{BoolArray, StructArray as VortexStruct};
+use vortex_array::{IntoArray, VortexSessionExecute};
+use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
+use vortex_buffer::ByteBuffer;
+use vortex_error::VortexResult;
+use vortex_expr::{Expression, and, col, eq, gt, gt_eq, is_not_null, lit, lt, lt_eq, not, not_eq, or};
+use vortex_session::VortexSession;
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+    fn pick<T: Clone>(&mut self, of: &[T]) -> T {
+        of[self.below(of.len())].clone()
+    }
+}
+
+fn duckdb(path: &Path, sql: &str) {
+    let bin = std::env::var("DUCKDB_BIN").unwrap_or_else(|_| "duckdb".into());
+    let out = Command::new(&bin).arg("-bail").args(["-c", sql]).current_dir(path).output();
+    let out = out.unwrap_or_else(|e| panic!("cannot run {bin}: {e}"));
+    assert!(out.status.success(), "{sql}\n{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// An SQL type and a value for row `i`.
+fn column(rng: &mut Rng) -> (&'static str, String) {
+    let (a, b, c) = (rng.below(1 << 20), rng.below(1 << 20), rng.below(1 << 20));
+    let distinct = rng.pick(&[1, 5, 300, 100_000]);
+    let noise = format!("CAST(hash(i + {a}) % {distinct} AS BIGINT)");
+    let v = rng.pick(&[noise.clone(), format!("(i // 10 + {noise} % 3)"), format!("(i // 700 + {a})")]);
+    let odd = |then: &str| format!("CASE hash(i + {b}) % 40 WHEN 1 THEN 'nan'::DOUBLE WHEN 2 THEN -0.0::DOUBLE WHEN 3 THEN '-inf'::DOUBLE ELSE {then} END");
+    let (dtype, value) = match rng.below(20) {
+        0 => ("BOOLEAN", format!("{v} % 3 = 0")),
+        1 => ("TINYINT", format!("{v} % 100 - 50")),
+        2 => ("SMALLINT", format!("{v} % 30000 - 90")),
+        3 => ("INTEGER", format!("{v} - 7")),
+        4 => ("BIGINT", format!("{v} * 1000003")),
+        5 => ("UTINYINT", format!("{v} % 250")),
+        6 => ("USMALLINT", format!("{v} % 60000")),
+        7 => ("UINTEGER", v),
+        8 => ("UBIGINT", v),
+        9 => ("REAL", odd(&format!("{v} * 0.25"))),
+        10 => ("DOUBLE", odd(&format!("{v} * 0.01"))),
+        11 => ("DOUBLE", format!("{v} / 7.0::DOUBLE")),
+        12 => ("DECIMAL(4,2)", format!("({v} % 9000 - 40) * 0.01")),
+        13 => ("DECIMAL(9,2)", format!("({v} - 40) * 0.01")),
+        14 => ("DECIMAL(18,4)", format!("({v} - 40) * 0.0001")),
+        15 => ("DECIMAL(30,6)", format!("({v} - 40) * 0.000001")),
+        16 => ("DATE", format!("DATE '1992-01-01' + CAST({v} % 90000 AS INTEGER)")),
+        17 => ("TIMESTAMP", format!("make_timestamp({v} * 1000001)")),
+        18 => ("BLOB", format!("encode('b' || {v})")),
+        // Some are too long for a statistic, a few for a block.
+        _ => {
+            let long = rng.pick(&[0, 0, 3, 50]);
+            let long = format!("CASE WHEN hash(i + {b}) % 100 < {long} THEN repeat(chr(CAST(97 + {v} % 7 AS INTEGER)), CAST(4000 + hash(i) % {} AS INTEGER)) ELSE '' END", rng.pick(&[200, 40_000]));
+            let short = rng.pick(&[format!("printf('%06d', {v})"), format!("CASE WHEN {v} % 7 = 0 THEN repeat('é', 30) ELSE '' END || {v}")]);
+            ("VARCHAR", if rng.below(3) == 0 { format!("{long} || {short}") } else { short })
+        }
+    };
+    let nulls = rng.pick(&[0, 0, 1, 50, 97, 100]);
+    let value = match rng.below(4) {
+        // Whole vectors and row groups of nulls.
+        0 => format!("CASE WHEN (i // 3000) % 3 = 1 THEN NULL ELSE {value} END"),
+        _ if nulls > 0 => format!("CASE WHEN hash(i + {c}) % 100 < {nulls} THEN NULL ELSE {value} END"),
+        _ => value,
+    };
+    (dtype, value)
+}
+
+/// A database with table `t`, and what DuckDB reads from it. Its Parquet dictionaries do not tell the
+/// zeros apart.
+fn write(rng: &mut Rng, dir: &Path) -> (Bytes, Bytes, String) {
+    let rows = rng.pick(&[1, 3000, 9000, 20_000]);
+    let columns: Vec<_> = (0..1 + rng.below(4)).map(|_| column(rng)).collect();
+    let types: Vec<_> = columns.iter().enumerate().map(|(c, (dtype, _))| format!("c{c} {dtype}")).collect();
+    let values: Vec<_> = columns.iter().map(|(dtype, value)| format!("CAST({value} AS {dtype})")).collect();
+    let version = rng.pick(&["v1.0.0", "v1.2.0", "v1.5.0"]);
+    let (block, group) = (rng.pick(&[16_384, 16_384, 262_144]), rng.pick(&[2048, 6144, 122_880]));
+    let force = rng.pick(&["auto", "auto", "auto", "uncompressed", "rle", "bitpacking", "dictionary", "fsst", "alp", "alprd", "roaring", "dict_fsst"]);
+    let delete = match rng.below(4) {
+        0 => format!("DELETE FROM f.t WHERE hash(rowid + 5) % 100 < {};", rng.pick(&[1, 40])),
+        1 => format!("DELETE FROM f.t WHERE rowid BETWEEN {} AND {};", rng.below(rows), rng.below(rows)),
+        _ => String::new(),
+    };
+    let sql = format!(
+        "SET threads = 1; SET force_compression = '{force}';
+         ATTACH 'f.duckdb' AS f (STORAGE_VERSION '{version}', BLOCK_SIZE {block}, ROW_GROUP_SIZE {group});
+         CREATE TABLE f.other AS SELECT i, i || 'x' AS s FROM range(5000) t(i);
+         CREATE TABLE f.t ({}); INSERT INTO f.t SELECT {} FROM range({rows}) t(i);
+         CHECKPOINT f; {delete} CHECKPOINT f;
+         COPY (SELECT * FROM f.t) TO 'f.parquet' (DICTIONARY_SIZE_LIMIT 1); DETACH f;",
+        types.join(", "),
+        values.join(", ")
+    );
+    for file in ["f.duckdb", "f.parquet"] {
+        drop(std::fs::remove_file(dir.join(file)));
+    }
+    duckdb(dir, &sql);
+    let read = |file| Bytes::from(std::fs::read(dir.join(file)).unwrap());
+    (read("f.duckdb"), read("f.parquet"), sql)
+}
+
+fn predicate(rng: &mut Rng, table: &vortex_array::ArrayRef, session: &VortexSession, depth: usize) -> Expression {
+    if depth > 0 && rng.below(3) > 0 {
+        let sides = (predicate(rng, table, session, depth - 1), predicate(rng, table, session, depth - 1));
+        return if rng.below(3) == 0 { or(sides.0, sides.1) } else { and(sides.0, sides.1) };
+    }
+    let mut ctx = session.create_execution_ctx();
+    let columns = table.clone().execute::<VortexStruct>(&mut ctx).unwrap();
+    let name = rng.pick(columns.dtype().as_struct_fields().names().as_ref());
+    match rng.below(12) {
+        0 => return not(is_not_null(col(name))),
+        1 => return is_not_null(col(name)),
+        _ => {}
+    }
+    let column = columns.project(&[name.clone()]).unwrap().into_array();
+    let mut value = || {
+        let row = column.execute_scalar(rng.below(column.len()), &mut ctx).unwrap();
+        row.as_struct().field_by_idx(0).filter(|value| !value.is_null())
+    };
+    let Some(value) = (0..20).find_map(|_| value()) else { return is_not_null(col(name)) };
+    let compare = rng.pick(&[eq as fn(_, _) -> _, not_eq, lt, lt_eq, gt, gt_eq]);
+    compare(col(name), lit(value))
+}
+
+fn slice(file: &Bytes, span: Span) -> ByteBuffer {
+    ByteBuffer::from(file.slice(span.offset as usize..span.offset as usize + span.len as usize))
+}
+
+/// Adds up the bytes it reads in `read`.
+fn resolve(cell: &dyn AnyCell, file: &Bytes, read: &mut u64) -> VortexResult<Arc<dyn Any + Send + Sync>> {
+    let (mut inputs, mut needs) = (vec![], cell.inputs().to_vec());
+    loop {
+        for need in &needs {
+            inputs.push(match need {
+                Need::Bytes(span) => {
+                    *read += u64::from(span.len);
+                    Input::Bytes(slice(file, *span))
+                }
+                Need::Value(cell) => Input::Value(resolve(cell.as_ref(), file, read)?),
+            });
+        }
+        match cell.parse(&Inputs(&inputs))? {
+            Step::Ready(value, _) => return Ok(value),
+            Step::More(more) => needs = more,
+        }
+    }
+}
+
+fn open(file: &Bytes, table: &str, session: &VortexSession) -> VortexResult<Arc<Plan>> {
+    let cell = scandal_next_duckdb::open(0, table, session);
+    let plan = resolve(cell.erase().as_ref(), file, &mut 0)?;
+    Ok(Arc::clone(plan.downcast_ref::<Arc<Plan>>().unwrap()))
+}
+
+struct Scanned {
+    batches: Vec<vortex_array::ArrayRef>,
+    stats: Stats,
+    /// Bytes that were read again.
+    twice: u64,
+}
+
+fn scan(rng: &mut Rng, file: &Bytes, filter: Option<&Expression>, projection: &[usize], session: &VortexSession) -> VortexResult<Scanned> {
+    let plan = open(file, "t", session)?;
+    let filter = filter.map(|filter| filter.bind(&plan.dtype)).transpose()?;
+    let query = Query {
+        conditions: Arc::new(Conditions::compile(&plan.dtype, filter.as_ref(), session)?),
+        projection: projection.iter().map(|&field| FieldOrdinal(field)).collect(),
+        ordered: true,
+        limit: None,
+    };
+    let lookahead = rng.pick(&[Lookahead::Adaptive, Lookahead::Fixed(0), Lookahead::Fixed(1 << 20)]);
+    let config = Config { workers: 2, memory: 1 << 26, lookahead, clock: Arc::new(|| 0), link: scandal_next::scan::LinkEstimate::LOCAL_DISK };
+    let scan = Scan::open(plan, query, config)?;
+    let mut ctx = session.create_execution_ctx();
+    let (mut batches, mut flying) = (vec![], vec![]);
+    let (mut seen, mut read_bytes) = (BTreeSet::new(), 0);
+    loop {
+        let mut idle = false;
+        match scan.step(&mut ctx)? {
+            Progress::Batch(batch) => batches.push(batch.array),
+            Progress::Continue => {}
+            Progress::Idle => idle = true,
+            Progress::Done => {
+                let twice = read_bytes - seen.len() as u64 * 4096;
+                return Ok(Scanned { batches, stats: scan.stats(), twice });
+            }
+        }
+        flying.extend(scan.take_reads(8));
+        if idle {
+            assert!(!flying.is_empty(), "idle with nothing in flight");
+        }
+        while !flying.is_empty() && (idle || rng.below(3) == 0) {
+            let read = flying.swap_remove(rng.below(flying.len()));
+            // Everything in the file is aligned to this.
+            seen.extend((read.span.offset..read.span.offset + u64::from(read.span.len)).step_by(4096));
+            read_bytes += u64::from(read.span.len);
+            scan.complete(read.id, Ok(slice(file, read.span)));
+            idle = false;
+        }
+    }
+}
+
+fn arrow(array: vortex_array::ArrayRef, session: &VortexSession) -> ArrayRef {
+    let schema = session.arrow().to_arrow_schema(array.dtype()).unwrap();
+    let target = Field::new("", DataType::Struct(schema.fields().clone()), false);
+    array.execute_arrow(Some(&target), &mut session.create_execution_ctx()).unwrap()
+}
+
+fn oracle(file: Bytes, session: &VortexSession) -> Option<vortex_array::ArrayRef> {
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+    let rows = builder.metadata().file_metadata().num_rows() as usize;
+    let schema = Arc::clone(builder.schema());
+    let batches: Vec<_> = builder.with_batch_size(rows.max(1)).build().unwrap().map(Result::unwrap).collect();
+    let whole = arrow_select::concat::concat_batches(&schema, &batches).unwrap();
+    let target = Field::new("", DataType::Struct(schema.fields().clone()), false);
+    (rows > 0).then(|| session.arrow().from_arrow_array(Arc::new(StructArray::from(whole)), &target).unwrap())
+}
+
+#[test]
+fn matches_duckdb() {
+    let env = |name: &str, or: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
+    let session = scandal::session::new_scan_session();
+    let (first, count) = (env("SCANDAL_SEED", 0), env("SCANDAL_CASE_COUNT", 60));
+    let dir = tempfile::tempdir().unwrap();
+    let (mut selected, mut skipped, mut zstd, mut twice, mut read) = (0, 0, 0, 0, 0);
+    for seed in first..first + count {
+        let mut rng = Rng(seed);
+        let (file, exported, sql) = write(&mut rng, dir.path());
+        let Some(whole) = oracle(exported, &session) else { continue };
+        let names = whole.dtype().as_struct_fields().names().clone();
+        for _ in 0..8 {
+            let filter = (rng.below(8) > 0).then(|| predicate(&mut rng, &whole, &session, 2));
+            let mut projection: Vec<_> = (0..names.len()).filter(|_| rng.below(3) > 0).collect();
+            if projection.is_empty() {
+                projection.push(0);
+            }
+            let context = format!("seed {seed}, filter {filter:?}, projection {projection:?}\n{sql}");
+
+            let mut ctx = session.create_execution_ctx();
+            let picked: Vec<_> = projection.iter().map(|&c| names[c].clone()).collect();
+            let mut want = whole.clone().execute::<VortexStruct>(&mut ctx).unwrap().project(&picked).unwrap().into_array();
+            if let Some(filter) = &filter {
+                let keep = apply_bound_rebound(whole.clone(), &filter.bind(whole.dtype()).unwrap()).unwrap();
+                let keep = keep.execute::<BoolArray>(&mut ctx).unwrap().to_mask_fill_null_false(&mut ctx).unwrap();
+                want = want.filter(keep).unwrap();
+            }
+            let want = arrow(want, &session);
+
+            let got = match scan(&mut rng, &file, filter.as_ref(), &projection, &session) {
+                Ok(got) => got,
+                // DuckDB picks it for some long strings. The decoders do not know it.
+                Err(error) if error.to_string().contains("compression Zstd") => {
+                    zstd += 1;
+                    continue;
+                }
+                Err(error) => panic!("{error}\n{context}"),
+            };
+            let stats = got.stats;
+            let batches: Vec<_> = got.batches.into_iter().map(|batch| arrow(batch, &session)).collect();
+            let batches: Vec<_> = batches.iter().map(|batch| batch.as_ref()).collect();
+            let rows = if batches.is_empty() { want.slice(0, 0) } else { arrow_select::concat::concat(&batches).unwrap() };
+            assert_eq!(rows.len(), want.len(), "{context}");
+            if let Some(row) = first_difference(&rows, &want) {
+                panic!("row {row}: {:?}, not {:?}\n{context}", rows.slice(row, 1), want.slice(row, 1));
+            }
+            assert_eq!(stats.bytes_overlapping, 0, "{context}");
+            selected += usize::from(!want.is_empty() && want.len() < whole.len());
+            skipped += usize::from(stats.bytes_read == 0);
+            twice += got.twice;
+            read += stats.bytes_read;
+        }
+    }
+    println!("{count} files: {selected} selective queries, {skipped} without a read, {zstd} refused as Zstandard, {read} bytes, {twice} of them again");
+}
+
+#[test]
+fn metadata_is_read_only_for_what_is_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let columns: Vec<_> = (0..300).map(|c| format!("i * {c} AS c{c}")).collect();
+    let sql = format!(
+        "ATTACH 'f.duckdb' AS f (BLOCK_SIZE 16384, ROW_GROUP_SIZE 2048);
+         CREATE TABLE f.t AS SELECT {} FROM range(20480) t(i);
+         DELETE FROM f.t WHERE c1 % 2 = 0; CHECKPOINT f;",
+        columns.join(", ")
+    );
+    duckdb(dir.path(), &sql);
+    let file = Bytes::from(std::fs::read(dir.path().join("f.duckdb")).unwrap());
+    let session = scandal::session::new_scan_session();
+    let mut opening = 0;
+    let plan = resolve(scandal_next_duckdb::open(0, "t", &session).erase().as_ref(), &file, &mut opening).unwrap();
+    let plan = plan.downcast_ref::<Arc<Plan>>().unwrap();
+    let Some(Shape::Concat { children, row_ends }) = &plan.shape else { panic!("{plan:?}") };
+    let (mut one, mut all) = (0, 0);
+    for group in 0..row_ends.len() {
+        let group = children.get(group).unwrap();
+        let Some(Shape::Struct { fields }) = &group.shape else { panic!("{group:?}") };
+        for column in 0..300 {
+            let mut read = 0;
+            resolve(fields.get(column).unwrap().refine.clone().unwrap().erase().as_ref(), &file, &mut read).unwrap();
+            all += read;
+            one += if column == 7 { read } else { 0 };
+        }
+    }
+    let blocks = |bytes: u64| bytes / 16_384;
+    println!("{} groups, blocks: {} to open, {} for one column, {} for all", row_ends.len(), blocks(opening), blocks(one), blocks(all));
+    assert!(blocks(one) <= 2 * row_ends.len() as u64, "one column needs the metadata of others");
+    let kept = scan(&mut Rng(0), &file, None, &[7], &session).unwrap().batches.iter().map(|batch| batch.len()).sum::<usize>();
+    assert_eq!(kept, 10_240);
+}
+
+#[test]
+fn a_nested_column_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    duckdb(dir.path(), "ATTACH 'f.duckdb' AS f; CREATE TABLE f.t AS SELECT 1 AS a, [1, 2] AS b;");
+    let file = Bytes::from(std::fs::read(dir.path().join("f.duckdb")).unwrap());
+    let error = open(&file, "t", &scandal::session::new_scan_session()).unwrap_err().to_string();
+    assert!(error.contains("Unsupported DuckDB"), "{error}");
+}
+
+/// Unlike for `==`, NaN equals itself and the zeros differ.
+fn first_difference(a: &ArrayRef, b: &ArrayRef) -> Option<usize> {
+    let rows = |array: &ArrayRef| {
+        let columns = array.as_struct().columns().to_vec();
+        let fields = columns.iter().map(|c| arrow_row::SortField::new(c.data_type().clone())).collect();
+        arrow_row::RowConverter::new(fields).unwrap().convert_columns(&columns).unwrap()
+    };
+    rows(a).iter().zip(rows(b).iter()).position(|(a, b)| a != b)
+}
