@@ -949,3 +949,36 @@ Formats may give the keys of decode work, and name the scope that a value belong
 ## D55: formats describe, the engine decides, also with queues and keys
 
 A format supplies structure, legal cuts, dependencies, evidence and pure decoding. It writes no loop and no step, asks for nothing, and sees no bound, queue or worker. Keys and scopes are data in that description. Every byte range and every piece of decode work has a key, without exception; how long a value is kept is the engine's choice. I/O is a stage and a role under the same rule as the others. `owner.md` lists what no design may drop. The first draft of `queues.md` gave formats `explore` and `Run::step`, which decide timing: that part is withdrawn. Decode work hidden in lazily filled values of a reader (`scandal-next-parquet/src/chunk.rs`, `dictionary.rs`) becomes declared work with a key. A callback that decides anything needs a decision here first.
+
+## D56: facts are kept and combined, judgements are derived
+
+Three reviews in a row found evidence that is lost or that stalls, by arrival order, grouping or nesting (`reviews/codex-imply.md`, `codex-types.md`, `codex-types2.md`). The cause is one model: each offer of evidence is judged by itself, with vetoes, premises and suspended proofs to join them again.
+
+Instead (`reviews/codex-lattice.md`): for each referenced path, runs of rows hold what values are still possible: the highest lower bound, the lowest upper bound, the dictionaries, and which of ordinary, NaN and null remain. A new fact only intersects. A filter is judged from the facts of the rows it changed, as the set of outcomes still possible out of true, false and null: a row goes when true is impossible and has passed when only true is left. Intersection is commutative and idempotent, so order and grouping cannot matter. Columns that no predicate names hold nothing. A tightened bound judges again from the kept facts.
+
+Evidence is worth asking for where it could still change an undecided row, at one price: latency x bandwidth, bytes and decode time. No outcome is stored for each node of an expression until a measurement asks for it.
+
+The proof is one property test: random expressions, honest incomplete facts, cuts, orders and tightenings against brute force over small tables. It comes before the code, and must fail on today's.
+
+## D57: `Plan::Dict`, evidence from any node, and one rule for when output starts
+
+From the owner (`owner.md`).
+
+1. **`Dict { codes, values }` is a shape of `Plan`.** Codes are a plan over the node's rows, values a plan over their own rows, shared by every `Dict` that names the same one. The engine knows what a dictionary is: it judges a condition on the values once, filters codes with the result, and gives codes with values or plain values as the query needs. This replaces forms of a leaf, `Evidence::Values` and dictionary code in the readers. A chunk that mixes dictionary and plain pages is a `Concat` of both.
+2. **Any node may contribute evidence**, none or several pieces, each with the rows it covers and what it costs to get. What a shape implies needs no declaration by the format: the values of a `Dict`, a constant, validity, deletes, row counts.
+3. **A projection segment (a column over the rows of one leaf) is eligible once every one of its rows is decided**: rejected, or passed by all conjuncts. It then reads and decodes only if a row passed. Nothing is read for output before that. What this costs on slow storage with a filter that keeps nearly everything is measured and taken to the owner; it is not worked around.
+4. **Evaluating a conjunct exactly is evidence too**, the kind that always decides. So one list orders zone maps, dictionaries, indexes and conjuncts by return on cost, and what does not pay is never asked, since the exact evaluation remains.
+
+## D58: expressions are split along the plan
+
+From the owner (`owner.md`). `List` joins `Dict`, `Struct` and `Concat` as a shape of `Plan`: offsets over the node's rows, elements over a domain of their own. An expression, in a filter or in the output, is taken apart by the shapes below it and each part runs where its input lives: once over the values of a dictionary, on offsets alone for a length, on elements for a predicate that is reduced by row, on one field of the elements. Each part is keyed work in the scope of the node it runs on, so it is made once however many rows, batches or expressions use it, and evidence flows the same way back up. Formats declare the shapes and know nothing of expressions. Today a query's output is a list of field paths, a filter is evaluated on whole columns, and a list is one leaf over parent rows. The design is in work (`reviews/codex-push.md`).
+
+## D59: evidence is worth the exact work it saves
+
+From `reviews/codex-roi.md`, and it completes D57. Output starts only for decided rows, and the exact conjuncts decide every row. So whatever evidence is asked or skipped, the same output is read, and optional evidence can only save exact evaluation: the filter columns that need not be read, decoded and compared. An index that rules out 100 MB of output is worth no more than the filter column it replaces.
+
+- Return = (cost of the cheapest exact continuation without the offer - expected cost with it) / cost of the offer, in time. Below 1 it is not asked. Exact conjuncts are ordered by the same expected total.
+- One step of looking ahead: the best other offer that this one could make unnecessary. A cheap map that settles one time in five beats the index it might replace.
+- Facts that decide only together (min of a and max of b, a bound and a null count) are one offer with one price and one observed result.
+- A key is paid once and its value is summed over all the regions of its scope that can still use it. A demand is credited once, when its last user goes, and only by the bytes that really leave a joined read.
+- Learned for each kind, column, conjunct and generation from what was paid and released, with a prior of one observation and a small share of trials.
