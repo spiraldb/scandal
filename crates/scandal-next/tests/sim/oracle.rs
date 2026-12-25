@@ -283,10 +283,18 @@ fn run_case(seed: u64, host: Host) -> Report {
     run_window(seed, host, None)
 }
 
-fn run_window(seed: u64, host: Host, window: Option<usize>) -> Report {
+fn run_window(seed: u64, host: Host, window: Option<Lookahead>) -> Report {
     let (mut case, table, toy) = Case::random(seed, host);
-    if let Some(bytes) = window {
-        case.lookahead = Lookahead::Fixed(bytes);
+    // Pin the study environment independently of random draws for the toy schema.
+    if let Some(lookahead) = window {
+        case.lookahead = lookahead;
+        case.memory = 1 << 30;
+        case.workers = 8;
+        case.link = LinkEstimate::LOCAL_DISK;
+        case.profile = PROFILES[3];
+        case.jitter = true;
+        case.fail = false;
+        case.cancel_at_step = None;
     }
     let toy = Arc::new(toy);
     let session = scandal::session::new_scan_session();
@@ -595,7 +603,7 @@ fn oracle() {
 
 #[test]
 fn slow_link_replaces_disk_preset() {
-    let out = run_case(1_054_099, Host::Simulator).outcome;
+    let out = run_window(1_054_099, Host::Simulator, Some(Lookahead::Adaptive)).outcome;
     let stats = &out.engine;
     println!("{stats:?} peak target {} elapsed {}", out.max_target, out.elapsed);
     assert!((45_000_000..=55_000_000).contains(&stats.link_bytes_per_s));
@@ -608,7 +616,7 @@ fn slow_link_replaces_disk_preset() {
 fn slow_link_windows() {
     for i in 0..7 {
         let bytes = 64 << 10 << (2 * i);
-        let out = run_window(1_054_099, Host::Simulator, Some(bytes)).outcome;
+        let out = run_window(1_054_099, Host::Simulator, Some(Lookahead::Fixed(bytes))).outcome;
         println!("{bytes} {} {} {} {}", out.elapsed, out.engine.peak_bytes, out.reads, out.bytes);
     }
 }

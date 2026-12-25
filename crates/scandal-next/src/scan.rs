@@ -868,7 +868,12 @@ impl Shared {
         if let Some((task, waiter)) = explored.waiting {
             // A blocked child must not keep a worker's entire memory share while
             // siblings can make progress. Its actual reads remain charged.
-            let grant = if self.reads.lend.is_some() && self.independent() { Grant::default() } else { grant };
+            let mut grant = if self.reads.lend.is_some() && self.independent() { Grant::default() } else { grant };
+            // Until a file opens we cannot estimate its matches. Under a limit charge
+            // at least one region, so shrinking grants cannot open a long tail.
+            if self.is_limited() && task.unopened() {
+                grant.goal = grant.goal.max(MIN_BATCH_BYTES * REGION_BATCHES).min(grant.allowed);
+            }
             state.park(task.rows.start, Task::Explore(task), 0, grant, waiter);
         }
         let dropped = self.trim(&mut state);
