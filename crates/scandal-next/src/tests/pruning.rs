@@ -1,14 +1,12 @@
 //! What evidence, deletes and proofs save, and that they never take a row too many.
 
-use std::cell::RefCell;
-
 use vortex_functions::expr::is_null;
 use super::*;
 
 /// Every read of a scan that drains without failures, and its rows.
-fn traced(scan: &Scan) -> (Vec<Vec<i64>>, Vec<Span>) {
+fn traced(scan: &Rig) -> (Vec<Vec<i64>>, Vec<Span>) {
     let reads = RefCell::new(vec![]);
-    let rows = drain(scan, |read| { reads.borrow_mut().push(read.span); false }).unwrap();
+    let rows = drain(scan, |read| { reads.borrow_mut().push(read.span()); false }).unwrap();
     (rows, reads.into_inner())
 }
 
@@ -104,8 +102,8 @@ fn output_waits_for_the_filter_on_a_fast_link() {
         let plan = structure(vec![leaf(&codec, 0, 0, 100_000), leaf(&codec, 1, 0, 100_000)]);
         let link = LinkEstimate { latency_ns, bytes_per_s: 1_000_000_000 };
         let scan = open(plan, Setup { filter: Some(lt(col("a"), 0)), projection: vec![1], link, ..Default::default() });
-        while !matches!(scan.step(&mut ExecutionCtx::new(session())).unwrap(), Progress::Idle) {}
-        scan.take_reads(8).len()
+        scan.until_idle();
+        scan.reads(8).len()
     };
     assert_eq!(first_wave(100_000), 1, "a round trip is worth 30 KB, and the column has 800 KB");
     assert_eq!(first_wave(30_000_000), 2);
@@ -120,8 +118,8 @@ fn a_gap_is_read_only_where_a_round_trip_costs_more() {
         plan.evidence = evidence(vec![(0, Cell::ready(table))]);
         let link = LinkEstimate { latency_ns, bytes_per_s: 1_000_000_000 };
         let scan = open(plan, Setup { filter: Some(gte(col("a"), 1)), projection: vec![0], link, ..Default::default() });
-        while !matches!(scan.step(&mut ExecutionCtx::new(session())).unwrap(), Progress::Idle) {}
-        scan.take_reads(8).iter().map(|read| read.span.len).collect::<Vec<_>>()
+        scan.until_idle();
+        scan.reads(8).iter().map(|read| read.span().len).collect::<Vec<_>>()
     };
     assert_eq!(reads(10_000), [16_000, 16_000], "a round trip is worth 3 KB");
     assert_eq!(reads(30_000_000), [64_000]);
@@ -149,8 +147,8 @@ fn zones_past_the_end_of_a_node_say_nothing_about_the_next() {
     let bound = Arc::new(AtomicI64::new(1000));
     let live = Arc::clone(&bound);
     let filter = dynamic(CompareOperator::Lt, move || Some(live.load(SeqCst).into()), int(), true, col("c"));
-    let scan = open(plan, Setup { filter: Some(filter), projection: vec![0, 2], ..Default::default() });
-    while !matches!(scan.step(&mut ExecutionCtx::new(session())).unwrap(), Progress::Idle) {}
+    let scan = open(plan, Setup { advice: vec![filter], projection: vec![0, 2], ..Default::default() });
+    scan.until_idle();
     bound.store(100, SeqCst);
     same(run(&scan), expect(200, &[0, 2], |_| true));
 }
@@ -168,9 +166,13 @@ fn evidence_that_fails_to_evaluate_decides_nothing() {
         column.evidence = evidence;
         let bound = Arc::new(AtomicI64::new(90));
         let below = Arc::clone(&bound);
-        let filter = if live { dynamic(CompareOperator::Lt, move || Some(below.load(SeqCst).into()), int(), true, col("a")) } else { lt(col("a"), 50) };
-        let scan = open(structure(vec![column]), Setup { filter: Some(filter), projection: vec![0], ..Default::default() });
-        while !matches!(scan.step(&mut ExecutionCtx::new(session())).unwrap(), Progress::Idle) {}
+        let setup = if live {
+            Setup { advice: vec![dynamic(CompareOperator::Lt, move || Some(below.load(SeqCst).into()), int(), true, col("a"))], ..Default::default() }
+        } else {
+            Setup { filter: Some(lt(col("a"), 50)), ..Default::default() }
+        };
+        let scan = open(structure(vec![column]), Setup { projection: vec![0], ..setup });
+        scan.until_idle();
         // The same table is asked again.
         bound.store(50, SeqCst);
         same(run(&scan), expect(100, &[0], |row| row < 50));
@@ -179,20 +181,15 @@ fn evidence_that_fails_to_evaluate_decides_nothing() {
 
 /// A tighter bound lets more rows through a negation, and a bound without a value may say anything.
 #[test]
-fn dynamic_conditions_decide_nothing_that_a_later_value_may_take_back() {
+fn advice_decides_nothing_that_a_later_value_may_take_back() {
     let bound = |value: Option<i64>| dynamic(CompareOperator::Lt, move || value.map(Into::into), int(), false, col("a"));
-    let filters = [
-        (not(bound(Some(500))), 1000),
-        (not(or(bound(Some(500)), lt(col("b"), 0))), 1000),
-        (bound(None), 1000),
-        (or(bound(None), lt(col("a"), 10)), 1000),
-        (or(bound(Some(500)), lt(col("a"), 10)), 500),
-    ];
-    for (filter, rows) in filters {
+    for loosens in [not(bound(Some(500))), not(or(bound(Some(500)), lt(col("b"), 0)))] {
+        assert!(Advice::new(loosens.bind(&root(3)).unwrap()).is_err(), "{loosens}");
+    }
+    for (advice, rows) in [(bound(None), 1000), (or(bound(None), lt(col("a"), 10)), 1000), (or(bound(Some(500)), lt(col("a"), 10)), 500)] {
         for zoned in [false, true] {
-            let text = filter.to_string();
-            let scan = open(flat(0, 1000, [100; 3], zoned), Setup { filter: Some(filter.clone()), projection: vec![0], ..Default::default() });
-            assert_eq!(run(&scan).len(), rows, "{text}, zones: {zoned}");
+            let scan = open(flat(0, 1000, [100; 3], zoned), Setup { advice: vec![advice.clone()], projection: vec![0], ..Default::default() });
+            assert_eq!(run(&scan).len(), rows, "{advice}, zones: {zoned}");
         }
     }
 }
@@ -236,8 +233,8 @@ fn split_respects_resident_deletes() {
     for ordered in [true, false] {
         let column = concat(vec![leaf(&plain(), 0, 0, 32768), leaf(&plain(), 0, 32768, 131072)]);
         let plan = deleting(structure(vec![column]), Cell::ready(RowSet::from_range(65536..65537)));
-        let scan = open(plan, Setup { projection: vec![0], workers: 2, ordered, lookahead: Lookahead::Fixed(1), ..Default::default() });
-        let mut rows = host::threads(&scan, 2, 0, 64);
+        let setup = Setup { projection: vec![0], ordered, lookahead: Lookahead::Fixed(1), ..Default::default() };
+        let mut rows = host::threads(plan, setup, 2, 0, 64);
         if !ordered { rows.sort_unstable(); }
         same(rows, expect(163840, &[0], |row| row != 65536));
     }
@@ -296,8 +293,8 @@ impl Codec for NeedsDictionary {
 fn projection_wait_after_filter_compacts() {
     let codec: Arc<dyn Codec> = Arc::new(NeedsDictionary);
     let plan = structure(vec![leaf(&plain(), 0, 0, 1000), leaf(&codec, 1, 0, 1000)]);
-    let scan = open(plan, Setup { projection: vec![1, 0], filter: Some(lt(col("a"), 1)), ..Default::default() });
-    scan.set_resident(Arc::new(|span| (span.object == 1).then(|| ByteBuffer::from(vec![0; span.len as usize]))));
+    let resident: Lend = Arc::new(|span| (span.object == 1).then(|| ByteBuffer::from(vec![0; span.len as usize])));
+    let scan = open(plan, Setup { projection: vec![1, 0], filter: Some(lt(col("a"), 1)), resident: Some(resident), ..Default::default() });
     same(run(&scan), vec![vec![0, 0]]);
     assert_eq!(scan.stats().bytes_read, 8008, "filter and late dictionary");
 }
@@ -327,13 +324,14 @@ fn failed_zones_cannot_rule_out_nulls_for_a_dictionary() {
 }
 
 #[test]
-fn negated_dynamic_bound_skips_evidence_reads() {
-    let mut plan = flat(0, 100, [100; 3], false);
-    let table = Cell::new(vec![metadata(0, 100)], |_| Ok(Step::Ready(zones(0, 0, 100, 100), 8)));
-    plan.evidence = evidence(vec![(0, table)]);
-    let bound = dynamic(CompareOperator::Lt, || Some(50_i64.into()), int(), false, col("a"));
-    let scan = open(plan, Setup { filter: Some(not(bound)), projection: vec![1], ..Default::default() });
-    let (rows, reads) = traced(&scan);
-    same(rows, expect(100, &[1], |_| true));
-    assert!(reads.iter().all(|span| span.object == 1), "{reads:?}");
+fn evidence_is_not_read_for_advice_before_it_has_a_bound() {
+    for (value, metadata_reads) in [(None, 0), (Some(-1), 1)] {
+        let mut plan = flat(0, 100_000, [100_000; 3], false);
+        let table = Cell::new(vec![metadata(0, 100)], |_| Ok(Step::Ready(zones(0, 0, 100_000, 100_000), 8)));
+        plan.evidence = evidence(vec![(0, table)]);
+        let bound = dynamic(CompareOperator::Lt, move || value.map(|value: i64| value.into()), int(), true, col("a"));
+        let (rows, reads) = traced(&open(plan, Setup { advice: vec![bound], projection: vec![1], ..Default::default() }));
+        assert_eq!(rows.len(), if value.is_some() { 0 } else { 100_000 });
+        assert_eq!(reads.iter().filter(|span| span.object == METADATA).count(), metadata_reads, "{reads:?}");
+    }
 }

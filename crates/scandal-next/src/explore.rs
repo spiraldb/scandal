@@ -369,7 +369,7 @@ impl Cursor {
         let reads = |condition: &&Condition, field: &FieldOrdinal| condition.fields().contains(field);
         // A column that only a proven condition reads is not needed.
         let needed = |field: &FieldOrdinal| shared.projection.contains(field)
-            || filters.iter().any(|condition| shared.must_run(condition.id()) && reads(condition, field));
+            || filters.iter().any(|condition| !condition.is_advice() && reads(condition, field));
         let mut demanded: Vec<_> = shared.demanded.iter().copied().filter(needed).collect();
         // Filtered columns first, because their evidence decides what is wanted of the others.
         demanded.sort_by_key(|field| !filters.iter().any(|condition| reads(condition, field)));

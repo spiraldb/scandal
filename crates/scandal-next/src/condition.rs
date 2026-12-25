@@ -26,6 +26,7 @@ use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
+use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::{BooleanOperator, CompareMode, CompareOperator};
 use vortex_array::stats::Stat;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, match_each_float_ptype};
@@ -40,10 +41,31 @@ use vortex_session::VortexSession;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ConditionId(pub u32);
 
-/// Advances when a dynamic condition changes. Static conditions stay at zero.
+/// Advances when advice changes. Conditions of a filter stay at zero.
 pub type Generation = u64;
 
-/// The conjuncts of one filter, in written order.
+/// A condition that whoever takes the output checks again, such as the bound of a top k or a join. The
+/// scan may use it to leave out rows, and waits for nothing on its account.
+///
+/// Rows that it rejects are gone for good, so its dynamic parts may only tighten: each later predicate
+/// must imply the one before. A bound without a value, or one that could fail on some value, decides
+/// nothing for as long as it is so.
+#[derive(Clone)]
+pub struct Advice(BoundExpression);
+
+impl Advice {
+    /// Refuses what may fail on some value, since rows that the host would never have looked at would then
+    /// end the scan, and a dynamic part below anything but AND and OR, because it could loosen.
+    pub fn new(expr: BoundExpression) -> VortexResult<Self> {
+        vortex_ensure!(expr.dtype().is_boolean(), "advice must be boolean");
+        vortex_ensure!(is_monotone(&expr), "advice that may let more rows through later: {expr}");
+        vortex_ensure!(!may_fail(&expr), "advice that may fail: {expr}");
+        Ok(Self(expr))
+    }
+}
+
+/// The conjuncts of a filter in written order, and after them those of the advice.
+#[derive(Default)]
 pub struct Conditions(Vec<Condition>);
 
 pub struct Condition {
@@ -52,9 +74,8 @@ pub struct Condition {
     root_dtype: DType,
     fields: SmallVec<[FieldOrdinal; 2]>,
     fallible: bool,
+    is_advice: bool,
     updates: Option<DynamicExprUpdates>,
-    /// Tightens when its dynamic parts do.
-    monotone: bool,
     session: VortexSession,
     /// Proofs for the latest generation seen.
     proofs: Mutex<Arc<Proofs>>,
@@ -62,6 +83,10 @@ pub struct Condition {
 
 struct Proofs {
     generation: Generation,
+    /// As it was in this generation.
+    expr: BoundExpression,
+    /// Whether advice has a value for each of its bounds, says something with them and cannot fail.
+    is_usable: bool,
     falsify: Option<CompiledProof>,
     satisfy: Option<CompiledProof>,
 }
@@ -75,34 +100,26 @@ pub struct Proof {
 }
 
 impl Conditions {
-    /// The rows that a dynamic condition rejects are gone for good, so it may only tighten: each later
-    /// predicate must imply the one before. A host must not replace one by anything looser, and a
-    /// comparison whose value is known must keep one. A dynamic comparison without a value, or a dynamic
-    /// expression below anything but AND and OR, such as NOT, cannot keep to that. Such a condition
-    /// decides nothing, whatever the default of the comparison is, except that it is evaluated on rows
-    /// if one that can fail is written after it.
+    /// Every part must be bound to `root_dtype`, which is that of the plan they are used on.
     pub fn compile(
         root_dtype: &DType,
         filter: Option<&BoundExpression>,
+        advice: &[Advice],
         session: &VortexSession,
     ) -> VortexResult<Self> {
         vortex_ensure!(root_dtype.is_struct(), "conditions need a struct root");
         if let Some(filter) = filter {
             vortex_ensure!(filter.dtype().is_boolean(), "filter must be boolean");
-            vortex_ensure!(
-                filter.is_root_bound_to(root_dtype),
-                "filter is bound to a different root dtype"
-            );
         }
-        let (exprs, _) = ScanProgram::split_conjuncts(filter, None);
-        exprs
-            .into_iter()
-            .enumerate()
-            .map(|(id, expr)| {
-                Condition::compile(ConditionId(u32::try_from(id)?), root_dtype, expr, session)
-            })
-            .collect::<VortexResult<_>>()
-            .map(Self)
+        let mut conditions = vec![];
+        for (whole, is_advice) in filter.map(|filter| (filter, false)).into_iter().chain(advice.iter().map(|advice| (&advice.0, true))) {
+            vortex_ensure!(whole.is_root_bound_to(root_dtype), "condition is bound to a different root dtype");
+            for expr in ScanProgram::split_conjuncts(Some(whole), None).0 {
+                let id = ConditionId(u32::try_from(conditions.len())?);
+                conditions.push(Condition::compile(id, root_dtype, expr, is_advice, session)?);
+            }
+        }
+        Ok(Self(conditions))
     }
 
     pub fn iter(&self) -> std::slice::Iter<'_, Condition> {
@@ -127,18 +144,20 @@ impl Condition {
         id: ConditionId,
         root_dtype: &DType,
         expr: BoundExpression,
+        is_advice: bool,
         session: &VortexSession,
     ) -> VortexResult<Self> {
         let expr = prepare_membership(expr);
         let updates = DynamicExprUpdates::new(&expr);
+        vortex_ensure!(is_advice || updates.is_none(), "a filter must not change, and may be given as advice instead: {expr}");
         let generation = updates.as_ref().map_or(0, DynamicExprUpdates::version);
         Ok(Self {
             id,
             fields: top_level_fields(root_dtype, &expr)?,
-            fallible: !DictPushdownCompiler::is_infallible_expr(&expr),
-            proofs: Mutex::new(Arc::new(Proofs::compile(&expr, generation, session))),
+            fallible: !is_advice && may_fail(&expr),
+            proofs: Mutex::new(Arc::new(Proofs::compile(&expr, is_advice, generation, session))),
+            is_advice,
             updates,
-            monotone: is_monotone(&expr),
             expr,
             root_dtype: root_dtype.clone(),
             session: session.clone(),
@@ -158,17 +177,11 @@ impl Condition {
         &self.fields
     }
 
-    pub fn is_dynamic(&self) -> bool {
-        self.updates.is_some()
-    }
+    /// Whether the host checks it again. See [`Advice`].
+    pub fn is_advice(&self) -> bool { self.is_advice }
 
-    /// A monotone bound may acquire a value later.
-    pub(crate) fn can_use_evidence(&self) -> bool { self.monotone }
-
-    /// Whether a row that it rejects now stays rejected. See [`Conditions::compile`].
-    pub fn is_lasting(&self) -> bool {
-        !self.is_dynamic() || self.monotone && has_values(&self.expr)
-    }
+    /// Whether it says anything now, and so whether a row that it rejects stays rejected.
+    pub fn is_usable(&self) -> bool { !self.is_advice || self.proofs().is_usable }
 
     pub fn generation(&self) -> Generation {
         self.updates.as_ref().map_or(0, DynamicExprUpdates::version)
@@ -191,11 +204,10 @@ impl Condition {
         zones: &[(FieldOrdinal, &ZoneTable)],
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Proof> {
-        // Before the values are read.
-        if !self.is_lasting() {
+        let proofs = self.proofs();
+        if !proofs.is_usable {
             return Ok(Proof::default());
         }
-        let proofs = self.proofs();
         let mut proof = Proof {
             proven_false: RowSet::from_ranges([]),
             proven_true: RowSet::from_ranges([]),
@@ -264,7 +276,7 @@ impl Condition {
 
     /// The field that decides this condition, if [`Self::prove_values`] can use that it has no nulls.
     pub(crate) fn minds_nulls_of(&self) -> Option<FieldOrdinal> {
-        let field = self.decided_by().filter(|_| !self.is_dynamic() && !self.root_dtype.is_nullable())?;
+        let field = self.decided_by().filter(|_| !self.is_advice && !self.root_dtype.is_nullable())?;
         self.root_dtype.as_struct_fields().field_by_index(field.0)?.is_nullable().then_some(field)
     }
 
@@ -272,7 +284,7 @@ impl Condition {
     /// apart from null. The set may hold more. `not_null` tells that the field itself has no null there,
     /// whatever its type says.
     pub fn prove_values(&self, values: &ArrayRef, not_null: bool, rows: u64, ctx: &mut ExecutionCtx) -> VortexResult<Proof> {
-        let Some(field) = self.decided_by().filter(|_| self.is_lasting()) else { return Ok(Proof::default()) };
+        let Some(field) = self.decided_by().filter(|_| self.is_usable()) else { return Ok(Proof::default()) };
         let schema = self.root_dtype.as_struct_fields();
         let dtype = schema.field_by_index(field.0).ok_or_else(|| vortex_err!("no field {}", field.0))?;
         vortex_ensure!(dtype.eq_ignore_nullability(values.dtype()), "values of {} for a field of {dtype}", values.dtype());
@@ -298,7 +310,11 @@ impl Condition {
         if rows.is_empty() {
             return Ok(Mask::new_false(0));
         }
-        apply_bound_rebound(rows.clone(), &self.expr)?
+        let proofs = self.proofs();
+        if !proofs.is_usable {
+            return Ok(Mask::new_true(rows.len()));
+        }
+        apply_bound_rebound(rows.clone(), &proofs.expr)?
             .execute::<BoolArray>(ctx)?
             .to_mask_fill_null_false(ctx)
     }
@@ -309,14 +325,16 @@ impl Condition {
         let generation = self.generation();
         let mut proofs = self.proofs.lock();
         if proofs.generation < generation {
-            *proofs = Arc::new(Proofs::compile(&self.expr, generation, &self.session));
+            *proofs = Arc::new(Proofs::compile(&self.expr, self.is_advice, generation, &self.session));
         }
         Arc::clone(&proofs)
     }
 }
 
 impl Proofs {
-    fn compile(expr: &BoundExpression, generation: Generation, session: &VortexSession) -> Self {
+    fn compile(expr: &BoundExpression, is_advice: bool, generation: Generation, session: &VortexSession) -> Self {
+        // Before the values are read.
+        let has_values = has_values(expr);
         let expr = ScanProgram::snapshot_dynamic_expr(expr);
         let compile = |proof: Option<BoundExpression>| {
             proof.and_then(|proof| CompiledProof::compile(proof).ok())
@@ -329,10 +347,26 @@ impl Proofs {
             satisfy: compile(EvidenceEvaluator::compile_satisfy_with_session(
                 &expr, session,
             )),
+            is_usable: !is_advice || has_values && !may_fail(&expr) && !is_true(&expr),
+            expr,
         }
     }
 }
 
+/// Apart from what a dynamic predicate may turn into, which is looked at whenever it changes.
+fn may_fail(expr: &BoundExpression) -> bool {
+    match expr.as_opt::<Boolean>() {
+        Some(BooleanOperator::And | BooleanOperator::Or) => expr.children().iter().any(may_fail),
+        _ if expr.is::<DynamicExpression>() => expr.children().iter().any(may_fail),
+        _ => !DictPushdownCompiler::is_infallible_expr(expr),
+    }
+}
+
+fn is_true(expr: &BoundExpression) -> bool {
+    expr.as_opt::<Literal>().and_then(|value| value.as_bool_opt()?.value()).unwrap_or(false)
+}
+
+/// Whether it can only tighten when its dynamic parts do.
 fn is_monotone(expr: &BoundExpression) -> bool {
     let is_static = |expr: &BoundExpression| DynamicExprUpdates::new(expr).is_none();
     match expr.as_opt::<Boolean>() {
@@ -874,7 +908,7 @@ mod tests {
                 .reduce(and)
                 .unwrap()
                 .bind(&dtype)?;
-            let conditions = Conditions::compile(&dtype, Some(&filter), &session)?;
+            let conditions = Conditions::compile(&dtype, Some(&filter), &[], &session)?;
 
             let shared = (!rng.one_in(4)).then(|| cuts(&mut rng, rows));
             let mut zones = vec![];
@@ -989,7 +1023,7 @@ mod tests {
             ),
         )
         .bind(&dtype)?;
-        let conditions = Conditions::compile(&dtype, Some(&filter), &session)?;
+        let conditions = Conditions::compile(&dtype, Some(&filter), &[], &session)?;
         let order: Vec<_> = conditions.iter().map(Condition::must_follow).collect();
         assert_eq!(order, [0..0, 0..1, 0..0]);
 
@@ -1020,7 +1054,7 @@ mod tests {
             col("b"),
         )
         .bind(&dtype)?;
-        let conditions = Conditions::compile(&dtype, Some(&filter), &session)?;
+        let conditions = Conditions::compile(&dtype, Some(&filter), &[], &session)?;
         let condition = conditions.get(ConditionId(0));
         assert_eq!(condition.fields(), [FieldOrdinal(0), FieldOrdinal(1)]);
         let mut table = |ends: [u64; 3], values: [(i32, i32); 3]| {
@@ -1073,7 +1107,7 @@ mod tests {
         for (expr, values, not_null, want) in cases {
             for (dtype, not_null) in [(root_dtype(Nullability::NonNullable), not_null), (nullable_root.clone(), false)] {
                 let filter = expr.bind(&dtype)?;
-                let conditions = Conditions::compile(&dtype, Some(&filter), &session)?;
+                let conditions = Conditions::compile(&dtype, Some(&filter), &[], &session)?;
                 let values = PrimitiveArray::from_option_iter(values.iter().copied().map(Some)).into_array();
                 let prove = |not_null, ctx: &mut _| conditions.get(ConditionId(0)).prove_values(&values, not_null, 10, ctx);
                 let proof = prove(not_null, &mut ctx)?;
@@ -1106,9 +1140,10 @@ mod tests {
             col("a"),
         )
         .bind(&dtype)?;
-        let conditions = Conditions::compile(&dtype, Some(&filter), &session)?;
+        assert!(Conditions::compile(&dtype, Some(&filter), &[], &session).is_err(), "a filter that changes");
+        let conditions = Conditions::compile(&dtype, None, &[Advice::new(filter)?], &session)?;
         let condition = conditions.get(ConditionId(0));
-        assert!(condition.is_dynamic());
+        assert!(condition.is_advice());
         let columns = ZoneColumns {
             min: Some(PrimitiveArray::from_iter([0_i32, 10, 20]).into_array()),
             max: Some(PrimitiveArray::from_iter([9_i32, 19, 29]).into_array()),

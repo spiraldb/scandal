@@ -1,73 +1,68 @@
-//! The contract with hosts: real threads that look again only when they are woken.
+//! The contract with hosts: real threads that look again only when they are notified.
 
 use std::collections::BTreeMap;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
 
 use super::*;
-use crate::sync::Mutex as BellMutex;
 
-/// One ring lets one thread through.
+/// All that wait hear every ring, and rings that nobody has listened for in between are one.
 #[derive(Default)]
-struct Bell { rings: Mutex<usize>, heard: Condvar }
+struct Bell { rings: Mutex<u64>, heard: Condvar }
 
 impl Bell {
     fn ring(&self) {
         *self.rings.lock() += 1;
-        self.heard.notify_one();
+        self.heard.notify_all();
     }
-    fn wait(&self) {
+    fn wait(&self, seen: u64) {
         let mut rings = self.rings.lock();
-        while *rings == 0 {
-            assert!(!self.heard.wait_for(&mut rings, Duration::from_secs(20)).timed_out(), "nobody woke this thread");
+        while *rings == seen {
+            assert!(!self.heard.wait_for(&mut rings, Duration::from_secs(20)).timed_out(), "nobody notified this thread");
         }
-        *rings -= 1;
     }
 }
 
-/// Takes at most `max` reads at a time, on `readers` threads or else on the workers.
-pub(super) fn threads(scan: &Scan, workers: usize, readers: usize, max: usize) -> Vec<Vec<i64>> {
-    let (stepping, reading) = (Arc::new(Bell::default()), Arc::new(Bell::default()));
-    let bells = (Arc::clone(&stepping), Arc::clone(&reading));
-    scan.set_wake(Arc::new(move |wake| if wake == Wake::Reads && readers > 0 { bells.1.ring() } else { bells.0.ring() }));
-    let (out, left) = (Mutex::new(BTreeMap::new()), AtomicUsize::new(workers));
-    let read = || {
-        let reads = scan.take_reads(max);
-        let any = !reads.is_empty();
-        reads.into_iter().for_each(|read| scan.complete(read.id, Ok(answer(read))));
-        any
-    };
+/// Every worker holds up to `max` reads before it does them, or hands them to `readers` threads. One
+/// more worker is never used.
+pub(super) fn threads(plan: Plan, setup: Setup, workers: usize, readers: usize, max: usize) -> Vec<Vec<i64>> {
+    let bell = Arc::new(Bell::default());
+    let ring = Arc::clone(&bell);
+    let rig = open(plan, Setup { workers: workers + 1, notify: Arc::new(move || ring.ring()), ..setup });
+    let mut handles = rig.workers.take();
+    let unused = handles.pop();
+    let (send, receive) = mpsc::channel::<Read>();
+    let (receive, out) = (Mutex::new(receive), Mutex::new(BTreeMap::new()));
     std::thread::scope(|scope| {
         for _ in 0..readers {
-            scope.spawn(|| while left.load(SeqCst) > 0 {
-                if !read() {
-                    reading.wait();
-                }
-            });
+            scope.spawn(|| while let Ok(read) = { let next = receive.lock().recv(); next } { serve(read, now()) });
         }
-        for _ in 0..workers {
-            scope.spawn(|| {
-                let mut ctx = ExecutionCtx::new(session());
+        for mut worker in handles {
+            let (send, bell, out) = (send.clone(), &bell, &out);
+            scope.spawn(move || {
+                let mut held = vec![];
                 loop {
-                    let progress = scan.step(&mut ctx).unwrap();
-                    let read = readers == 0 && read();
-                    match progress {
-                        Progress::Batch(batch) => assert!(out.lock().insert(batch.sequence, (batch.start, values(&batch))).is_none()),
-                        Progress::Idle if !read => stepping.wait(),
-                        Progress::Done => break,
-                        _ => {}
+                    let seen = *bell.rings.lock();
+                    match worker.step(now, held.len() < max).unwrap() {
+                        Progress::Output(batch) => assert!(out.lock().insert(batch.sequence, (batch.start, values(&batch))).is_none()),
+                        Progress::Read(read) if readers > 0 => send.send(read).unwrap(),
+                        Progress::Read(read) => held.push(read),
+                        Progress::Continue => held.drain(..).for_each(|read| serve(read, now())),
+                        Progress::Idle if held.is_empty() => bell.wait(seen),
+                        Progress::Idle => held.drain(..).for_each(|read| serve(read, now())),
+                        Progress::Done => return,
                     }
                 }
-                if left.fetch_sub(1, SeqCst) == 1 {
-                    (0..readers).for_each(|_| reading.ring());
-                }
             });
         }
+        drop(send);
     });
+    drop(unused);
     let out = out.into_inner();
     assert!(out.keys().copied().eq(0..out.len() as u64), "gaps in {:?}", out.keys());
-    assert_eq!(scan.stats().leaves_reopened, 0);
+    assert_eq!(rig.stats().leaves_reopened, 0);
     out.into_values().flat_map(|(_, rows)| rows).collect()
 }
 
@@ -78,8 +73,7 @@ fn threads_agree_whoever_reads() {
         let memory = if small { 20_000 } else { 1 << 30 };
         let filter = Some(and(lt(col("b"), 5), gte(col("a"), 777)));
         let plan = concat((0..40).map(|i| flat(i * 2000, 2000, [1000, 300, 70], round % 3 == 0)).collect());
-        let scan = open(plan, Setup { filter, ordered, workers: 4, memory, ..Default::default() });
-        let mut rows = threads(&scan, 4, readers, 1 + round % 3);
+        let mut rows = threads(plan, Setup { filter, ordered, memory, ..Default::default() }, 4, readers, 1 + round % 3);
         if !ordered {
             rows.sort_unstable();
         }
@@ -87,30 +81,37 @@ fn threads_agree_whoever_reads() {
     }
 }
 
-/// A host that has room for one read at a time must hear that there are more.
+/// Workers join while the scan runs, and leave when they like.
 #[test]
-fn reads_left_behind_are_announced() {
-    let scan = open(flat(0, 1000, [100; 3], false), Setup { lookahead: Lookahead::Fixed(1 << 30), ..Default::default() });
-    let wakes = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
-    let count = Arc::clone(&wakes);
-    scan.set_wake(Arc::new(move |wake| { count[usize::from(wake == Wake::Reads)].fetch_add(1, SeqCst); }));
-    let mut ctx = ExecutionCtx::new(session());
-    while !matches!(scan.step(&mut ctx).unwrap(), Progress::Idle) {}
-    let announced = || wakes[1].swap(0, SeqCst) > 0;
-    assert!(announced(), "queued by a step");
-    assert!(scan.take_reads(0).is_empty() && !announced(), "a thread without room learns nothing new");
-    // Neighbours are read together, so there is one for each column.
-    let mut more = true;
-    for taken in 0.. {
-        let read = scan.take_reads(1);
-        assert_eq!(!read.is_empty(), more, "after {taken} reads");
-        if !more {
-            assert_eq!(taken, 3);
-            break;
+fn workers_come_and_go() {
+    let rig = open(flat(0, 100_000, [1000, 300, 70], false), Setup::default());
+    let mut rows = vec![];
+    loop {
+        let mut worker = rig.worker();
+        match worker.step(now, true).unwrap() {
+            Progress::Output(batch) => rows.extend(values(&batch)),
+            Progress::Read(read) => { drop(worker); serve(read, now()) }
+            Progress::Idle => panic!("all reads are done"),
+            Progress::Continue => {}
+            Progress::Done => break,
         }
-        more = announced();
     }
-    assert_eq!(wakes[0].load(SeqCst), 0, "taking reads wakes no worker that could not step");
+    same(rows, expect(100_000, &[0, 1, 2], |_| true));
+}
+
+/// A host that has no room sees none, and may come back for them whenever it likes.
+#[test]
+fn reads_go_to_whoever_can_issue_them() {
+    let scan = open(flat(0, 1000, [100; 3], false), Setup { workers: 2, ..Default::default() });
+    scan.until_idle();
+    let mut workers = scan.workers.borrow_mut();
+    assert!(matches!(workers[0].step(now, false), Ok(Progress::Idle)));
+    // Neighbours are read together, so there is one for each column.
+    let reads: Vec<_> = (0..3).map(|_| match workers[1].step(now, true) { Ok(Progress::Read(read)) => read, _ => panic!("three are queued") }).collect();
+    assert!(matches!(workers[1].step(now, true), Ok(Progress::Idle)));
+    drop(workers);
+    reads.into_iter().for_each(|read| scan.serve(read));
+    same(run(&scan), expect(1000, &[0, 1, 2], |_| true));
 }
 
 /// Batches of one group share the leaf of `a`, so workers wait for each other to open it.
@@ -119,9 +120,8 @@ fn workers_wait_for_a_leaf_that_another_opens() {
     let codec: Arc<dyn Codec> = Arc::new(Plain { spin: 200, ..Default::default() });
     let group = |g: u64| structure(vec![leaf(&codec, 0, g * 64, 64), pages(&codec, 1, g * 64, 64, 8, false)]);
     for _ in 0..30 {
-        let setup = Setup { filter: Some(gte(col("a"), 0)), projection: vec![0, 1], workers: 16, lookahead: Lookahead::Fixed(1 << 20), ..Default::default() };
-        let scan = open(concat((0..200).map(group).collect()), setup);
-        same(threads(&scan, 16, 0, 8), expect(200 * 64, &[0, 1], |_| true));
+        let setup = Setup { filter: Some(gte(col("a"), 0)), projection: vec![0, 1], lookahead: Lookahead::Fixed(1 << 20), ..Default::default() };
+        same(threads(concat((0..200).map(group).collect()), setup, 16, 0, 8), expect(200 * 64, &[0, 1], |_| true));
     }
 }
 
@@ -135,91 +135,104 @@ fn a_leaf_may_open_while_a_worker_looks() {
         let codec = plain();
         let mut fields = vec![pages(&slow, 0, 0, rows, 64, false)];
         fields.extend((1..wide).map(|field| leaf(&codec, field, 0, rows)));
-        let setup = Setup { projection: (0..wide).collect(), workers: 8, lookahead: Lookahead::Fixed(1 << 20), ..Default::default() };
-        let scan = open(structure(fields), setup);
-        assert_eq!(threads(&scan, 8, 0, 8).len() as u64, rows);
+        let setup = Setup { projection: (0..wide).collect(), lookahead: Lookahead::Fixed(1 << 20), ..Default::default() };
+        assert_eq!(threads(structure(fields), setup, 8, 0, 8).len() as u64, rows);
     }
 }
 
-/// Four reads ready one task each before any of the workers has answered.
+/// It may be called while another call has not returned, and the scan can be used meanwhile.
 #[test]
-fn a_task_wakes_one_worker() {
-    let codec = plain();
-    let plan = concat((0..4).map(|i| structure(vec![leaf(&codec, 0, i * 1_000_000, 100_000)])).collect());
-    let scan = open(plan, Setup { projection: vec![0], workers: 8, lookahead: Lookahead::Fixed(1 << 30), ..Default::default() });
-    let wakes = Arc::new(AtomicUsize::new(0));
-    let count = Arc::clone(&wakes);
-    scan.set_wake(Arc::new(move |wake| { count.fetch_add(usize::from(wake == Wake::Step), SeqCst); }));
-    let mut ctx = ExecutionCtx::new(session());
-    while !matches!(scan.step(&mut ctx).unwrap(), Progress::Idle) {}
-    (0..7).for_each(|_| assert!(matches!(scan.step(&mut ctx), Ok(Progress::Idle))));
-    let reads = scan.take_reads(8);
-    assert_eq!((reads.len(), wakes.swap(0, SeqCst)), (4, 0));
-    reads.into_iter().for_each(|read| scan.complete(read.id, Ok(answer(read))));
-    assert_eq!(wakes.load(SeqCst), 4);
-}
-
-/// Another thread may ring, or use the scan, while one is still in the callback.
-#[test]
-fn wakes_do_not_wait_for_each_other() {
-    let scan = Arc::new(open(flat(0, 1000, [1000; 3], false), Setup::default()));
-    let (weak, free) = (Arc::downgrade(&scan), Arc::new(AtomicUsize::new(0)));
-    let count = Arc::clone(&free);
-    scan.set_wake(Arc::new(move |_| {
-        let (scan, (send, heard)) = (weak.upgrade().unwrap(), std::sync::mpsc::channel());
-        std::thread::spawn(move || { scan.set_wake(Arc::new(|_| {})); let _ = send.send(()); });
+fn notifications_hold_no_lock() {
+    let slot: Arc<Mutex<Option<mpsc::Sender<mpsc::Sender<()>>>>> = Arc::default();
+    let (ask, answered) = (Arc::clone(&slot), Arc::new(AtomicUsize::new(0)));
+    let count = Arc::clone(&answered);
+    let notify = Arc::new(move || if let Some(ask) = ask.lock().take() {
+        let (send, heard) = mpsc::channel();
+        ask.send(send).unwrap();
         count.fetch_add(usize::from(heard.recv_timeout(Duration::from_secs(5)).is_ok()), SeqCst);
-    }));
-    let mut ctx = ExecutionCtx::new(session());
-    while !matches!(scan.step(&mut ctx).unwrap(), Progress::Idle) {}
-    assert_eq!(free.load(SeqCst), 1);
+    });
+    let scan = open(flat(0, 1000, [1000; 3], false), Setup { workers: 2, notify, ..Default::default() });
+    let mut other = scan.workers.borrow_mut().pop().unwrap();
+    let (send, asked) = mpsc::channel::<mpsc::Sender<()>>();
+    *slot.lock() = Some(send);
+    std::thread::scope(|scope| {
+        scope.spawn(move || { let reply = asked.recv().unwrap(); other.step(now, false).unwrap(); reply.send(()).unwrap() });
+        scan.until_idle();
+    });
+    assert_eq!(answered.load(SeqCst), 1);
 }
 
-/// A single read serves two batches. A host may keep only one pending notification.
-pub(super) fn merging_host() -> (Arc<Scan>, Arc<BellMutex<bool>>, Read) {
-    let plan = concat((0..2).map(|i| structure(vec![leaf(&plain(), 0, i * 8, 8)])).collect());
-    let scan = Arc::new(open(plan, Setup { projection: vec![0], workers: 3, ..Default::default() }));
-    let pending = Arc::new(BellMutex::default());
-    let bell = Arc::clone(&pending);
-    scan.set_wake(Arc::new(move |wake| if wake == Wake::Step { *bell.lock() = true }));
-    let mut ctx = ExecutionCtx::new(session());
-    for _ in 0..3 {
-        while !matches!(scan.step(&mut ctx).unwrap(), Progress::Idle) {}
+fn fails(scan: &Rig, text: &str) {
+    for worker in [0, 1, 0, 1] {
+        let error = scan.step_as(worker).err().unwrap_or_else(|| panic!("worker {worker} was not told of {text}"));
+        assert!(error.to_string().contains(text), "{error}");
     }
-    let mut reads = scan.take_reads(8);
-    assert_eq!(reads.len(), 1);
-    (scan, pending, reads.pop().unwrap())
 }
 
+/// Nobody can take a scan that failed for one that is complete.
 #[test]
-fn delivery_renews_merged_wakes() {
-    let (scan, pending, read) = merging_host();
-    scan.complete(read.id, Ok(answer(read)));
-    let mut ctx = ExecutionCtx::new(session());
-    for _ in 0..2 {
-        assert!(std::mem::take(&mut *pending.lock()), "missing wake for batch");
-        assert!(matches!(scan.step(&mut ctx), Ok(Progress::Batch(_))));
-    }
+fn every_worker_gets_the_first_failure_for_ever() {
+    let heard = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&heard);
+    let scan = open(flat(0, 1000, [100; 3], false), Setup { workers: 2, notify: Arc::new(move || { count.fetch_add(1, SeqCst); }), ..Default::default() });
+    scan.until_idle();
+    let mut reads = scan.reads(8);
+    heard.store(0, SeqCst);
+    reads.pop().unwrap().complete(scan.now(), Err(vortex_err!("bad disk")));
+    reads.into_iter().for_each(|read| scan.serve(read));
+    assert!(heard.load(SeqCst) > 0);
+    while scan.step().is_ok() {}
+    scan.cancel(vortex_err!("too late"));
+    fails(&scan, "bad disk");
+    assert!(scan.reads(8).is_empty());
+
+    let scan = open(flat(0, 1000, [100; 3], false), Setup { workers: 2, ..Default::default() });
+    scan.until_idle();
+    drop(scan.reads(8));
+    while scan.step().is_ok() {}
+    fails(&scan, "was dropped");
 }
 
+/// It may fail to convert the last batch when the scan is done with it.
 #[test]
-fn splitting_the_frontier_announces_the_remainder_once() {
-    let groups = concat((0..4).map(|i| structure(vec![leaf(&plain(), 0, i * 32768, 32768)])).collect());
-    let input = Need::Bytes(Span { object: METADATA, offset: 0, len: 8 });
-    let groups = Arc::new(groups);
-    let plan = Plan::unopened(groups.rows, root(1), Cell::new(vec![input], move |_| Ok(Step::Ready(Arc::clone(&groups), 8))));
-    let scan = open(plan, Setup { projection: vec![0], workers: 8, lookahead: Lookahead::Fixed(1 << 20), ..Default::default() });
-    let wakes = Arc::new(AtomicUsize::new(0));
-    let count = Arc::clone(&wakes);
-    scan.set_wake(Arc::new(move |wake| if wake == Wake::Step { count.fetch_add(1, SeqCst); }));
-    let mut ctx = ExecutionCtx::new(session());
-    for _ in 0..8 {
-        while !matches!(scan.step(&mut ctx).unwrap(), Progress::Idle) {}
+fn a_failure_of_the_host_ends_the_scan_for_all() {
+    for finished in [false, true] {
+        let scan = open(flat(0, 1000, [100; 3], false), Setup { workers: 2, ..Default::default() });
+        if finished {
+            run(&scan);
+        }
+        scan.cancel(vortex_err!("cannot export"));
+        fails(&scan, "cannot export");
     }
-    for read in scan.take_reads(1) { scan.complete(read.id, Ok(answer(read))) }
-    // The metadata, the first remainder, then the remainder left by splitting it.
-    for _ in 0..3 {
-        assert_eq!(wakes.swap(0, SeqCst), 1);
-        assert!(matches!(scan.step(&mut ctx), Ok(Progress::Continue)));
+    let Rig { scan, workers, .. } = open(flat(0, 1000, [100; 3], false), Setup::default());
+    drop(scan);
+    assert!(workers.borrow_mut()[0].step(now, true).is_err());
+}
+
+/// A footer that says where the rest of it is.
+#[test]
+fn a_cell_is_loaded_by_the_same_loop() {
+    let footer = |last: bool| Cell::new(vec![Need::Bytes(Span { object: METADATA, offset: 0, len: 8 })], move |inputs| match inputs.len() {
+        1 => Ok(Step::More(vec![Need::Bytes(Span { object: METADATA, offset: 8, len: 100 })])),
+        _ if last => Ok(Step::Ready(inputs.bytes(0).len() + inputs.bytes(1).len(), 8)),
+        _ => Err(vortex_err!("no magic")),
+    });
+    for good in [true, false] {
+        let part = footer(good);
+        let need = part.erase();
+        let whole = Cell::new(vec![Need::Value(need)], |inputs| Ok(Step::Ready(*inputs.value::<usize>(0) + 1, 8)));
+        let scan = Scan::load(&whole, Config::new(session()));
+        let rig = Rig { workers: RefCell::new(vec![scan.worker(), scan.worker()]), scan, frozen: false };
+        let result = drain(&rig, |_| false);
+        assert_eq!(whole.get().as_deref(), good.then_some(&109));
+        if good {
+            assert!(result.unwrap().is_empty());
+            assert_eq!(rig.stats().reads, 2);
+            drop(rig);
+            assert!(whole.get().is_none(), "only the scan keeps it");
+        } else {
+            assert!(result.is_err());
+            fails(&rig, "no magic");
+        }
     }
 }

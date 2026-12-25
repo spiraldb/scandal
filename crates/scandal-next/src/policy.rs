@@ -70,7 +70,6 @@ impl Link {
 /// for as long as reading further ahead brings more.
 pub struct Window {
     lookahead: Lookahead,
-    workers: usize,
     memory: usize,
     /// Bytes of a typical batch, and of the first one. Later ones follow the target, so they cannot
     /// define it.
@@ -79,15 +78,15 @@ pub struct Window {
 }
 
 impl Window {
-    pub fn new(lookahead: Lookahead, workers: usize, memory: usize) -> Self {
-        Self { lookahead, workers: workers.max(1), memory, region: None, first: MIN_BATCH_BYTES }
+    pub fn new(lookahead: Lookahead, memory: usize) -> Self {
+        Self { lookahead, memory, region: None, first: MIN_BATCH_BYTES }
     }
 
     /// What an exploring task is expected to yield.
     pub fn region(&self) -> usize { self.region.unwrap_or(MIN_BATCH_BYTES).max(1) }
 
-    pub fn target(&self, link: &Link) -> usize {
-        let each = self.first.max(MIN_BATCH_BYTES).saturating_mul(self.workers);
+    pub fn target(&self, link: &Link, workers: usize) -> usize {
+        let each = self.first.max(MIN_BATCH_BYTES).saturating_mul(workers);
         if let Lookahead::Fixed(bytes) = self.lookahead {
             return bytes;
         }
@@ -96,10 +95,10 @@ impl Window {
         (target as usize).min(self.memory)
     }
 
-    pub fn batch_bytes(&self, link: &Link) -> usize {
+    pub fn batch_bytes(&self, link: &Link, workers: usize) -> usize {
         match (self.lookahead, self.region) {
             (Lookahead::Adaptive, None) => MIN_BATCH_BYTES,
-            _ => (self.target(link) / self.workers).clamp(MIN_BATCH_BYTES, BATCH_BYTES),
+            _ => (self.target(link, workers) / workers).clamp(MIN_BATCH_BYTES, BATCH_BYTES),
         }
     }
 

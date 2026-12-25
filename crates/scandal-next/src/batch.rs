@@ -22,7 +22,7 @@ use crate::plan::{Codec, Opened, Piece};
 use crate::policy::speculate;
 use crate::reads::{Class, Urgency, Waiter};
 use crate::resolve::{Drive, Slot, Until, Wave};
-use crate::scan::Shared;
+use crate::scan::{Clock, Shared};
 
 pub struct Batch {
     pub rows: Range<u64>,
@@ -71,7 +71,7 @@ impl Batch {
 
     /// Rows that will be output whatever is still read, unless it fails.
     pub fn certain(&self, shared: &Shared) -> u64 {
-        let certain = self.later.deletes.is_empty() && !shared.has_dynamic && self.next_condition(shared).is_none();
+        let certain = self.later.deletes.is_empty() && self.next_condition(shared).is_none();
         if certain { self.known.candidates.len() } else { 0 }
     }
 
@@ -109,7 +109,7 @@ impl Batch {
         }
     }
 
-    pub fn run(mut self, shared: &Shared, ctx: &mut ExecutionCtx) -> VortexResult<Outcome> {
+    pub fn run(mut self, shared: &Shared, now_ns: Clock, ctx: &mut ExecutionCtx) -> VortexResult<Outcome> {
         loop {
             self.recheck(shared, ctx)?;
             if self.known.candidates.is_empty() {
@@ -137,22 +137,21 @@ impl Batch {
             if let Drive::Wait(waiter) = opened {
                 return self.wait(waiter, ctx);
             }
-            self.evaluate(condition, shared, ctx)?;
+            self.evaluate(condition, shared, now_ns, ctx)?;
             self.evaluated.push(id);
         }
         self.settled(shared);
-        // Dynamic conditions are only a chance to decode less, so they use what is already here.
-        for condition in shared.conditions.iter().filter(|condition| !shared.must_run(condition.id()) && condition.is_lasting()) {
+        // Advice is only a chance to decode less, so it uses what is already here.
+        for condition in shared.conditions.iter().filter(|condition| condition.is_advice() && condition.is_usable()) {
             let here = condition.fields().iter().all(|field| self.columns.iter().any(|column| column.field == field.0))
                 && self.slots(condition.fields(), &self.known.candidates).iter().all(|slot| slot.is_here())
-                && !self.evaluated.contains(&condition.id())
-                && condition.must_follow().all(|id| shared.must_run(ConditionId(id)) || !shared.conditions.get(ConditionId(id)).is_dynamic());
+                && !self.evaluated.contains(&condition.id());
             if here && shared.ledger.pays(condition) {
                 let opened = self.drive(&self.slots(condition.fields(), &self.known.candidates), Until::Done, shared)?;
                 if let Drive::Wait(waiter) = opened {
                     return self.wait(waiter, ctx);
                 }
-                self.evaluate(condition, shared, ctx)?;
+                self.evaluate(condition, shared, now_ns, ctx)?;
                 self.evaluated.push(condition.id());
                 if self.known.candidates.is_empty() {
                     return Ok(Outcome::Rows(None));
@@ -211,7 +210,7 @@ impl Batch {
     }
 
     fn is_settled(&self, shared: &Shared, id: ConditionId) -> bool {
-        !shared.must_run(id) || self.evaluated.contains(&id) || self.known.open(id).is_empty()
+        shared.conditions.get(id).is_advice() || self.evaluated.contains(&id) || self.known.open(id).is_empty()
     }
 
     /// The cheapest condition per rejected row among those that may run now.
@@ -241,11 +240,11 @@ impl Batch {
             .collect()
     }
 
-    fn evaluate(&mut self, condition: &Condition, shared: &Shared, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+    fn evaluate(&mut self, condition: &Condition, shared: &Shared, now_ns: Clock, ctx: &mut ExecutionCtx) -> VortexResult<()> {
         let generation = condition.generation();
-        let started = (shared.clock)();
+        let started = now_ns();
         let before = self.known.candidates.clone();
-        let open = if condition.is_dynamic() { before.clone() } else { self.known.open(condition.id()) };
+        let open = if condition.is_advice() { before.clone() } else { self.known.open(condition.id()) };
         let (form, rows) = if condition.can_fail() {
             (Form::Survivors, open.clone())
         } else {
@@ -268,7 +267,7 @@ impl Batch {
             self.known.candidates = if open.len() == before.len() { kept } else { before.difference(&open.difference(&kept)) };
             self.narrowed(&before, shared);
         }
-        shared.ledger.filtered((condition.id(), generation), form, rows.len(), open.len(), rejected, (shared.clock)().saturating_sub(started));
+        shared.ledger.filtered((condition.id(), generation), form, rows.len(), open.len(), rejected, now_ns().saturating_sub(started));
         Ok(())
     }
 
@@ -296,7 +295,7 @@ impl Batch {
         }
         let used = |field: usize, batch: &Self| shared.projection.iter().any(|other| other.0 == field)
             || shared.conditions.iter().any(|condition| condition.fields().contains(&FieldOrdinal(field))
-                && (condition.is_dynamic() || !batch.is_settled(shared, condition.id())));
+                && (condition.is_advice() || !batch.is_settled(shared, condition.id())));
         let mut decoded = std::mem::take(&mut self.decoded);
         decoded.retain(|decoded| used(decoded.field, self));
         self.decoded = decoded;

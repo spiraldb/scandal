@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::Ordering::*;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Weak};
 
 use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
@@ -13,8 +13,8 @@ use vortex_error::{VortexResult, vortex_err};
 use crate::plan::Span;
 use crate::policy::{Link, MAX_READ, RAISE_LOOKS};
 use crate::resolve::Slot;
-use crate::scan::{LinkEstimate, Read, ReadId, Stats};
-use crate::sync::{AtomicBool, AtomicU64, AtomicUsize, Mutex};
+use crate::scan::{LinkEstimate, Stats};
+use crate::sync::{AtomicU64, AtomicUsize, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Class { Required, Evidence, Speculative }
@@ -49,12 +49,13 @@ impl Member {
 /// Spans of one object without a gap between them, registered and withdrawn as one.
 struct Run { span: Span, urgency: Urgency, members: SmallVec<[Member; 1]> }
 
-struct Flight {
-    span: Span,
+/// A read that the host has.
+pub struct Flight {
+    pub span: Span,
     members: Vec<Member>,
     /// Alive for as long as their bytes are on the way. Those take up the link whether anybody still
     /// wants them or not, and whoever asks for a shared value next should not have to read it again.
-    slots: Vec<Arc<Slot>>,
+    _slots: Vec<Arc<Slot>>,
     issued: u64,
     delivered: u64,
     /// Bytes on the way when it was issued, itself included.
@@ -69,7 +70,6 @@ struct Inner {
     queue: BTreeSet<(Urgency, u64)>,
     /// The queued runs again, by place.
     places: BTreeSet<(u32, u64, u64)>,
-    flights: FxHashMap<ReadId, Flight>,
     /// Bytes delivered by all completed reads.
     delivered: u64,
     /// Bytes on the way.
@@ -112,7 +112,7 @@ pub type Lend = Arc<dyn Fn(Span) -> Option<ByteBuffer> + Send + Sync>;
 #[derive(Default)]
 pub struct Reads {
     /// Bytes that the host has in memory never come here.
-    pub lend: OnceLock<Lend>,
+    pub lend: Option<Lend>,
     /// Only slots may be locked while this is, and the cells, by a slot whose last user goes meanwhile.
     inner: Mutex<Inner>,
     pub cells: Mutex<Cells>,
@@ -136,14 +136,12 @@ pub struct Reads {
     /// Queued runs, and reads whose waiters are not awake yet.
     queued: AtomicUsize,
     flights: AtomicUsize,
-    /// There are queued reads that the host has not been told about.
-    news: AtomicBool,
 }
 
 impl Reads {
-    pub fn new(estimate: LinkEstimate) -> Arc<Self> {
+    pub fn new(estimate: LinkEstimate, lend: Option<Lend>) -> Arc<Self> {
         let inner = Inner { expected: estimate.latency_ns, bandwidth: estimate.bytes_per_s as f64 / 1e9, ..Default::default() };
-        let reads = Self::default();
+        let reads = Self { lend, ..Default::default() };
         reads.publish(&inner);
         *reads.inner.lock() = inner;
         Arc::new(reads)
@@ -165,12 +163,13 @@ impl Reads {
     }
 
     /// Queues what slots wait for, all at once so that neighbours are issued together, and moves up
-    /// what has become more urgent.
-    pub fn register(&self, members: Vec<(Member, Urgency)>, raised: Vec<(Span, Urgency)>) {
+    /// what has become more urgent. Returns whether anything was queued.
+    pub fn register(&self, members: Vec<(Member, Urgency)>, raised: Vec<(Span, Urgency)>) -> bool {
         if members.is_empty() && raised.is_empty() {
-            return;
+            return false;
         }
         let runs = join(members);
+        let any = !runs.is_empty();
         let mut inner = self.inner.lock();
         for mut run in runs {
             // A raise since they were asked for did not find them here.
@@ -180,6 +179,7 @@ impl Reads {
         for (span, urgency) in raised {
             inner.raise(span, urgency);
         }
+        any
     }
 
     fn queue(&self, inner: &mut Inner, run: Run) {
@@ -189,7 +189,6 @@ impl Reads {
         inner.places.insert((run.span.object, run.span.offset, id));
         inner.runs.insert(id, run);
         self.queued.fetch_add(1, SeqCst);
-        self.news.store(true, Relaxed);
     }
 
     fn unqueue(&self, inner: &mut Inner, id: u64) -> Run {
@@ -200,15 +199,14 @@ impl Reads {
         run
     }
 
-    /// The most urgent reads, each with its registered neighbours across gaps of up to `gap`.
-    pub fn take(&self, max: usize, gap: u64, now: u64) -> Vec<Read> {
-        let mut out = vec![];
-        if max == 0 || !self.has_queued() {
-            return out;
+    /// The most urgent read, with its registered neighbours across gaps of up to `gap`.
+    pub fn take(&self, gap: u64, now: u64) -> Option<Flight> {
+        if !self.has_queued() {
+            return None;
         }
         let mut inner = self.inner.lock();
         let inner = &mut *inner;
-        while out.len() < max && !inner.closed && let Some(&(_, seed)) = inner.queue.first() {
+        while !inner.closed && let Some(&(_, seed)) = inner.queue.first() {
             let (span, runs) = inner.group(seed, gap);
             if sum(&self.gone) > 0 && let Some(&id) = runs.iter().find(|id| inner.runs[id].members.iter().any(Member::is_gone)) {
                 self.withdraw(inner, id);
@@ -226,14 +224,10 @@ impl Reads {
                 inner.stats.bytes_overlapping += end.min(covered).saturating_sub(span.offset);
                 covered = covered.max(end);
             }
-            inner.next += 1;
-            let id = ReadId(inner.next);
             inner.flying += u64::from(span.len);
-            inner.flights.insert(id, Flight { span, members, slots, issued: now, delivered: inner.delivered, queue: inner.flying });
-            out.push(Read { id, span });
+            return Some(Flight { span, members, _slots: slots, issued: now, delivered: inner.delivered, queue: inner.flying });
         }
-        self.news.store(!inner.closed && !inner.queue.is_empty(), Relaxed);
-        out
+        None
     }
 
     /// Queues again what is still wanted of a run.
@@ -249,11 +243,9 @@ impl Reads {
         self.queued.fetch_sub(1, SeqCst);
     }
 
-    /// Hands the bytes to the slots. The caller fires the waiters and then calls [`Self::settled`],
-    /// unless there was no such read.
-    pub fn complete(&self, id: ReadId, result: VortexResult<ByteBuffer>, now: u64) -> Option<Waiters> {
+    /// Hands the bytes to the slots. The caller fires the waiters and then calls [`Self::settled`].
+    pub fn complete(&self, mut flight: Flight, result: VortexResult<ByteBuffer>, now: u64) -> Waiters {
         let mut inner = self.inner.lock();
-        let mut flight = inner.flights.remove(&id)?;
         inner.flying -= u64::from(flight.span.len);
         let result = result.and_then(|bytes| {
             if bytes.len() == flight.span.len as usize { Ok(bytes) } else {
@@ -300,11 +292,8 @@ impl Reads {
             }
         }
         self.count(tally);
-        Some(waiters)
+        waiters
     }
-
-    /// Whether the host has to be told of queued reads. It is, once for each true.
-    pub fn take_news(&self) -> bool { self.news.load(Relaxed) && self.news.swap(false, Relaxed) }
 
     pub fn settled(&self) { self.flights.fetch_sub(1, SeqCst); }
 
@@ -324,15 +313,12 @@ impl Reads {
 
     /// Issues nothing more, and lets go of slots, which point back here.
     pub fn close(&self) {
-        let mut inner = self.inner.lock();
-        inner.closed = true;
-        let mut slots: Vec<_> = inner.flights.values_mut().flat_map(|flight| std::mem::take(&mut flight.slots)).collect();
-        drop(inner);
-        let mut shared = self.cells.lock();
-        shared.closed = true;
-        slots.extend(shared.kept.drain(..));
-        drop(shared);
-        drop(slots);
+        self.inner.lock().closed = true;
+        let mut cells = self.cells.lock();
+        cells.closed = true;
+        let kept = std::mem::take(&mut cells.kept);
+        drop(cells);
+        drop(kept);
     }
 
     pub fn stats(&self) -> Stats {

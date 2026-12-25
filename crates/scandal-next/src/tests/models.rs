@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 
 use loom::model::Builder;
+use loom::sync::{Condvar, Mutex};
 use loom::thread;
+use scandal::plan::FieldOrdinal;
 use smallvec::smallvec;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::{ArrayRef, ExecutionCtx};
@@ -15,7 +17,7 @@ use vortex_error::{VortexResult, vortex_bail};
 use crate::plan::{Codec, Inputs, Leaf, Need, Opened, Piece, Plan, Shape, Span, Step};
 use crate::reads::{Class, Reads, Urgency, Waiter, Waiters};
 use crate::resolve::{Slot, Sweep, Until};
-use crate::scan::LinkEstimate;
+use crate::scan::{Config, LinkEstimate, Progress, Query, Read, Scan, Wanted, Worker};
 
 const LEN: u32 = 16;
 
@@ -32,14 +34,14 @@ impl Codec for Counting {
 struct World { reads: Arc<Reads>, codec: Arc<Counting>, ran: [AtomicUsize; 2] }
 
 impl World {
-    fn new() -> Arc<Self> { Arc::new(Self { reads: Reads::new(LinkEstimate::LOCAL_DISK), codec: Arc::new(Counting(AtomicUsize::new(0))), ran: Default::default() }) }
+    fn new() -> Arc<Self> { Arc::new(Self { reads: Reads::new(LinkEstimate::LOCAL_DISK, None), codec: Arc::new(Counting(AtomicUsize::new(0))), ran: Default::default() }) }
 
     fn slot(&self, part: u32) -> Arc<Slot> {
         let inputs = smallvec![Need::Bytes(Span { object: 0, offset: u64::from(part * LEN), len: LEN })];
         let codec: Arc<dyn Codec> = Arc::clone(&self.codec) as _;
         let shape = Some(Shape::Leaf(Leaf { part, inputs, likely: smallvec![], codec }));
         let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-        Slot::leaf(&self.reads, &Arc::new(Plan { rows: 4, dtype, shape, evidence: vec![], refine: None, deletes: None })).0
+        Slot::leaf(&self.reads, &Arc::new(Plan { rows: 4, dtype, shape, evidence: vec![], refine: None })).0
     }
 
     /// Asks for a slot without waiting for it.
@@ -77,8 +79,9 @@ impl World {
     }
 
     fn pump(&self) {
-        for read in self.reads.take(8, 0, 0) {
-            let waiters: Waiters = self.reads.complete(read.id, Ok(ByteBuffer::zeroed(read.span.len as usize)), 1).unwrap();
+        while let Some(flight) = self.reads.take(0, 0) {
+            let bytes = ByteBuffer::zeroed(flight.span.len as usize);
+            let waiters: Waiters = self.reads.complete(flight, Ok(bytes), 1);
             self.fire(waiters);
             self.reads.settled();
         }
@@ -196,7 +199,7 @@ fn loom_the_most_urgent_use_wins() {
         let explorer = thread::spawn(move || other.ask(&slot, Class::Speculative, 5));
         world.ask(&shared, Class::Required, 1);
         explorer.join().unwrap();
-        assert_eq!(world.reads.take(1, 0, 0)[0].span.offset, 0);
+        assert_eq!(world.reads.take(0, 0).unwrap().span.offset, 0);
     });
 }
 
@@ -215,31 +218,87 @@ fn loom_an_idle_check_sees_a_read_that_is_on_its_way() {
         drop(gone);
         let idle = Arc::clone(&world);
         let idle = thread::spawn(move || assert!(idle.reads.any_outstanding()));
-        assert_eq!(world.reads.take(8, 0, 0).len(), 1);
+        let flight = world.reads.take(0, 0);
+        assert!(flight.is_some());
         idle.join().unwrap();
         assert_eq!(world.reads.pending(), LEN as usize);
     });
 }
 
-/// The worker may consume the first notification before or after the second ring.
-/// It stops after one batch until another notification is pending.
-#[test]
-fn loom_delivery_renews_merged_wakes() {
-    model(|| {
-        let (scan, pending, read) = super::host::merging_host();
-        let io = Arc::clone(&scan);
-        let complete = thread::spawn(move || io.complete(read.id, Ok(super::answer(read))));
-        let mut ctx = ExecutionCtx::new(super::session());
-        let mut deliver = || assert!(matches!(scan.step(&mut ctx), Ok(super::Progress::Batch(_))));
-        let early = std::mem::take(&mut *pending.lock());
-        if early {
-            deliver();
-            complete.join().unwrap();
-        } else {
-            complete.join().unwrap();
-            assert!(std::mem::take(&mut *pending.lock()));
-            deliver();
+/// A host that keeps one mark for each worker, however often it is notified, and wakes all of them.
+#[derive(Default)]
+struct Marks { heard: Mutex<[bool; 2]>, changed: Condvar }
+
+impl Marks {
+    /// Until the worker is done or fails. It gets ready, steps, and waits only if nothing came since.
+    fn drive(&self, id: usize, worker: &mut Worker) -> VortexResult<usize> {
+        let mut rows = 0;
+        loop {
+            self.heard.lock().unwrap()[id] = false;
+            match worker.step(|| 0, false)? {
+                Progress::Output(batch) => rows += batch.array.len(),
+                Progress::Done => return Ok(rows),
+                Progress::Idle => {
+                    let mut heard = self.heard.lock().unwrap();
+                    while !heard[id] {
+                        heard = self.changed.wait(heard).unwrap();
+                    }
+                }
+                _ => {}
+            }
         }
-        assert!(*pending.lock());
+    }
+}
+
+/// Two batches that one read serves, with two workers that wait for it.
+fn waiting() -> (Scan, Arc<Marks>, [Worker; 2], Read) {
+    let marks = Arc::new(Marks::default());
+    let mark = Arc::clone(&marks);
+    let notify = Arc::new(move || { *mark.heard.lock().unwrap() = [true; 2]; mark.changed.notify_all(); });
+    let plan = super::concat((0..2).map(|i| super::structure(vec![super::leaf(&super::plain(), 0, i * 8, 8)])).collect());
+    let query = Query { filter: None, projection: vec![FieldOrdinal(0)], ordered: false, wanted: Wanted::All };
+    let scan = Scan::open(Arc::new(plan), query, Config { notify, ..Config::new(super::session()) }).unwrap();
+    let mut workers = [scan.worker(), scan.worker()];
+    while !matches!(workers[1].step(|| 0, false).unwrap(), Progress::Idle) {}
+    let Progress::Read(read) = workers[1].step(|| 0, true).unwrap() else { panic!("a read is queued") };
+    (scan, marks, workers, read)
+}
+
+/// One read readies both batches, which may be one notification for a host. The second worker waits as
+/// well, and never comes back.
+#[test]
+fn loom_no_notification_is_lost_with_a_worker_that_never_returns() {
+    model(|| {
+        let (scan, marks, [mut worker, _never], read) = waiting();
+        let io = thread::spawn(move || super::serve(read, 1));
+        assert_eq!(marks.drive(0, &mut worker).unwrap(), 16);
+        io.join().unwrap();
+        drop(scan);
+    });
+}
+
+/// Both workers wait, and both must hear of the end.
+#[test]
+fn loom_all_workers_end() {
+    model(|| {
+        let (scan, marks, [mut one, mut other], read) = waiting();
+        let theirs = Arc::clone(&marks);
+        let second = thread::spawn(move || theirs.drive(1, &mut other).unwrap());
+        super::serve(read, 1);
+        assert_eq!(marks.drive(0, &mut one).unwrap() + second.join().unwrap(), 16);
+        drop(scan);
+    });
+}
+
+/// The read is lost while one worker waits for it and another leaves.
+#[test]
+fn loom_a_dropped_read_fails_the_scan() {
+    model(|| {
+        let (scan, marks, [mut worker, other], read) = waiting();
+        let io = thread::spawn(move || { drop(other); drop(read) });
+        assert!(marks.drive(0, &mut worker).is_err());
+        io.join().unwrap();
+        assert!(worker.step(|| 0, true).is_err());
+        drop(scan);
     });
 }

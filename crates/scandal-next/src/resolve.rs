@@ -148,7 +148,7 @@ impl Slot {
     pub fn leaf(reads: &Arc<Reads>, node: &Arc<Plan>) -> (Arc<Self>, usize) {
         let source = Source::Leaf(Arc::clone(node));
         let bytes = source.leaf().map_or(0, leaf_bytes);
-        let lent = reads.lend.get().zip(source.leaf()).and_then(|(lend, leaf)| {
+        let lent = reads.lend.as_ref().zip(source.leaf()).and_then(|(lend, leaf)| {
             leaf.inputs.iter().map(|need| match need {
                 Need::Bytes(span) => lend(*span).map(Dep::Lent),
                 Need::Value(cell) => Some(Dep::Slot(reads.cell(Arc::clone(cell)))),
@@ -382,10 +382,11 @@ impl<'a> Sweep<'a> {
         Self { reads, round_trip, waiter, subscribed: false, asked: vec![], raised: vec![], run: vec![], tally: Tally::default(), used: 0, made: 0 }
     }
 
-    /// Counts first, because what is registered may be gone again at once.
-    pub fn finish(&mut self) {
+    /// Counts first, because what is registered may be gone again at once. Returns whether anything was
+    /// queued.
+    pub fn finish(&mut self) -> bool {
         self.reads.count(std::mem::take(&mut self.tally));
-        self.reads.register(std::mem::take(&mut self.asked), std::mem::take(&mut self.raised));
+        self.reads.register(std::mem::take(&mut self.asked), std::mem::take(&mut self.raised))
     }
 
     fn dep(&mut self, slot: &Arc<Slot>, need: &Need, urgency: Option<Urgency>) -> Dep {
@@ -393,7 +394,7 @@ impl<'a> Sweep<'a> {
             Need::Value(cell) => Dep::Slot(self.reads.cell(Arc::clone(cell))),
             Need::Bytes(span) if span.len == 0 => Dep::Bytes { span: *span, here: Some(Ok(ByteBuffer::empty())) },
             Need::Bytes(span) => {
-                if let Some(bytes) = self.reads.lend.get().and_then(|lend| lend(*span)) {
+                if let Some(bytes) = self.reads.lend.as_ref().and_then(|lend| lend(*span)) {
                     return Dep::Lent(bytes);
                 }
                 let urgency = urgency.unwrap_or(Urgency { class: Class::Speculative, at: u64::MAX });
@@ -540,15 +541,15 @@ impl Reads {
         slot
     }
 
-    /// Asks for what the batches of a region need. Waiters are subscribed to what their slots wait
-    /// for.
-    pub fn ask(self: &Arc<Self>, wave: Wave, round_trip: usize) {
+    /// Asks for what the batches of a region need, and returns whether any of it has to be read. Waiters
+    /// are subscribed to what their slots wait for.
+    pub fn ask(self: &Arc<Self>, wave: Wave, round_trip: usize) -> bool {
         let mut sweep = Sweep::new(self, round_trip, None);
         for (slot, urgency, waiter) in wave.0 {
             sweep.waiter = waiter;
             sweep.visit(&slot, urgency, Until::Asked, None);
         }
-        sweep.finish();
+        sweep.finish()
     }
 
     /// For the slots of a new batch.
@@ -641,7 +642,8 @@ impl Shared {
             self.consumed.fetch_add(std::mem::take(&mut sweep.used) as u64, Relaxed);
             self.produced.fetch_add(std::mem::take(&mut sweep.made) as u64, Relaxed);
         }
-        sweep.finish();
-        self.announce();
+        if sweep.finish() {
+            self.notify();
+        }
     }
 }

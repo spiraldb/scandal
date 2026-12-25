@@ -11,8 +11,9 @@ fn ask(reads: &Arc<Reads>, slot: &Arc<Slot>, class: Class, at: u64) {
 }
 
 fn pump(reads: &Arc<Reads>, max: usize) {
-    for read in reads.take(max, 0, 0) {
-        reads.complete(read.id, Ok(answer(read)), 1).unwrap();
+    for flight in (0..max).map_while(|_| reads.take(0, 0)) {
+        let bytes = answer(flight.span);
+        reads.complete(flight, Ok(bytes), 1);
         reads.settled();
     }
 }
@@ -32,7 +33,7 @@ fn metadata(offset: u64) -> Need { Need::Bytes(Span { object: METADATA, offset, 
 #[test]
 fn bytes_that_nobody_parses_are_not_pending() {
     for likely in [vec![], vec![metadata(500)]] {
-        let reads = Reads::new(LinkEstimate::LOCAL_DISK);
+        let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
         let bytes = 100 * (1 + likely.len());
         let cell = Cell::with_likely(vec![metadata(0)], likely, |_| Ok(Step::Ready((), 8)));
         let slot = reads.cell(cell.erase());
@@ -50,7 +51,7 @@ fn bytes_that_nobody_parses_are_not_pending() {
 
 #[test]
 fn likely_bytes_that_are_needed_become_as_urgent_as_their_cell() {
-    let reads = Reads::new(LinkEstimate::LOCAL_DISK);
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
     let cell = Cell::with_likely(vec![metadata(0)], vec![metadata(500)], |inputs: &Inputs| {
         Ok(if inputs.0.len() == 1 { Step::More(vec![metadata(500)]) } else { Step::Ready((), 8) })
     });
@@ -60,12 +61,12 @@ fn likely_bytes_that_are_needed_become_as_urgent_as_their_cell() {
     let other = reads.cell(Cell::<()>::new(vec![metadata(900)], |_| unreachable!()).erase());
     ask(&reads, &other, Class::Required, 9);
     parse(&reads, &slot);
-    assert_eq!(reads.take(1, 0, 0)[0].span.offset, 500);
+    assert_eq!(reads.take(0, 0).unwrap().span.offset, 500);
 }
 
 #[test]
 fn peak_counts_unparsed_cells_without_adding_runway() {
-    let reads = Reads::new(LinkEstimate::LOCAL_DISK);
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
     let cells: Vec<_> = (0..10).map(|i| Cell::new(vec![metadata(i * 100)], |_| Ok(Step::Ready((), 8)))).collect();
     for cell in &cells {
         let slot = reads.cell(cell.erase());

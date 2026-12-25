@@ -1,10 +1,12 @@
 //! The locks and atomics of the registry and its slots, which are Loom's in a model.
 
 #[cfg(not(all(loom, feature = "loom")))]
-pub use parking_lot::Mutex;
+pub use parking_lot::{Mutex, MutexGuard};
 #[cfg(not(all(loom, feature = "loom")))]
 pub use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
+#[cfg(all(loom, feature = "loom"))]
+pub use loom::sync::MutexGuard;
 #[cfg(all(loom, feature = "loom"))]
 pub use loom::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
