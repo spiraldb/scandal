@@ -122,7 +122,7 @@ impl Trial {
                 let gate = Cell::new([], move |_| {
                     let scan = other.get().unwrap().upgrade().unwrap();
                     let mut disk = Disk::default();
-                    while scan.turn(&mut Worker(1), 0, &mut disk) == Turned::Did {}
+                    while scan.turn(&mut Worker::new(1), 0, &mut disk) == Turned::Did {}
                     log.lock().unwrap().refused = scan.refused() > 0 && disk.issued.is_empty();
                     ready(0)
                 });
@@ -138,7 +138,7 @@ impl Trial {
                     w.trace.lock().unwrap().refused = w.scan.refused() > 0;
                     budget.lock().unwrap().set_memory(8, &mut vec![]);
                 } else {
-                    assert_eq!(w.scan.turn_on_debt(&mut Worker(1), 0, &mut w.disk), Turned::Did);
+                    assert_eq!(w.scan.turn_on_debt(&mut Worker::new(1), 0, &mut w.disk), Turned::Did);
                 }
                 w
             }
@@ -155,9 +155,9 @@ impl Trial {
                     sample();
                     if running {
                         let scan = other.get().unwrap().upgrade().unwrap();
-                        while scan.turn(&mut Worker(1), 0, &mut Disk::default()) == Turned::Did {}
+                        while scan.turn(&mut Worker::new(1), 0, &mut Disk::default()) == Turned::Did {}
                         sample();
-                        assert_eq!(scan.turn(&mut Worker(1), 0, &mut Disk::default()), Turned::Done);
+                        assert_eq!(scan.turn(&mut Worker::new(1), 0, &mut Disk::default()), Turned::Done);
                     }
                     assert_eq!(args.values[0].unwrap().downcast_ref::<u64>(), Some(&n));
                     ready(1)
