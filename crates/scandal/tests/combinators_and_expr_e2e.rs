@@ -1350,6 +1350,25 @@ fn starts_with_ends_with_dict_pushdown_utf8_bounds_and_custom_predicate_late_mat
     assert!(eval_single_utf8_proof(&f_max_u, z_ascii));
     assert!(!eval_single_utf8_proof(&f_max_u, z_max_u));
 
+    for (prefix, outside) in [
+        ("\u{10FFFF}", None),
+        ("a\u{10FFFF}", Some("b")),
+        ("\u{D7FF}", Some("\u{E000}")),
+    ] {
+        let pred = like(root(), lit(format!("{prefix}%"))).bind(&utf8_dt)?;
+        let proof = EvidenceEvaluator::compile_satisfy(&pred).expect("prefix satisfaction");
+        assert!(eval_single_utf8_proof(
+            &proof,
+            mk_utf8_zone(prefix, &format!("{prefix}z"), 0, true)
+        ));
+        if let Some(upper) = outside {
+            assert!(!eval_single_utf8_proof(
+                &proof,
+                mk_utf8_zone(prefix, upper, 0, true)
+            ));
+        }
+    }
+
     // 2. E2E `Plan::Dict` pushdown + multi-column `price * (1 - discount) > 1000` late-materialization!
     let scheduler = Arc::new(IoScheduler::new(
         IoLimits {

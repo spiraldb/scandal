@@ -45,6 +45,7 @@ use vortex_functions::like::Like;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
+use crate::expr::next_utf8_prefix;
 use crate::plan::{DynamicExprUpdates, IoContext, ZoneBounds, ZoneSource};
 
 pub(crate) static PRUNE_SESSION: LazyLock<VortexSession> =
@@ -230,15 +231,14 @@ impl StatsRewriteRule for LikePrefixSatisfyRule {
                     return Ok(None);
                 };
                 let lo_ok = bound_gt_eq(s_min, bound_lit(prefix.as_str()));
-                match prefix.increment() {
-                    Ok(succ) => stat_max(source, session).map(|s_max| {
+                match next_utf8_prefix(&prefix) {
+                    Some(succ) => stat_max(source, session).map(|s_max| {
                         bound_and(
                             non_null,
                             bound_and(lo_ok, bound_lt(s_max, bound_lit(succ.as_str()))),
                         )
                     }),
-                    // Only the last character was tried. A larger string can differ earlier.
-                    Err(_) => None,
+                    None => Some(bound_and(non_null, lo_ok)),
                 }
             }
             Some(PureLikePattern::LeadingPrefixOnly(_)) | None => None,
