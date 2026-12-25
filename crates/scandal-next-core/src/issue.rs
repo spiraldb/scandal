@@ -1,67 +1,67 @@
 //! Choosing: which reads a caller may perform now, and which jobs it takes.
 
 use alloc::vec::Vec;
+use core::ops::Bound::{Excluded, Unbounded};
 
-use crate::bank::Teller;
-use crate::ids::{FlightId, Id, JobId, RunId, Span};
-use crate::state::{At, Flight, RunState, Source, State};
-use crate::work::{Caller, Issue, Task};
+use crate::bank::{Lack, Teller};
+use crate::ids::{Id, JobId, RunId, Span};
+use crate::state::State;
+use crate::table::{At, RunState, Source};
+use crate::work::{Caller, Effects, Issue, Task};
 
 /// The smallest id, for the lower end of a range of places.
 const FIRST: RunId = RunId(Id { index: 0, generation: 0 });
 
+fn bytes(span: Span) -> usize {
+    usize::try_from(span.len()).unwrap_or(usize::MAX)
+}
+
 impl<J, V: Clone, E: Clone> State<J, V, E> {
-    /// Issues reads for the caller, most urgent first, as long as the bank pays and has slots.
+    /// Issues reads for the caller, most urgent first, as long as the bank has slots and pays.
     /// A run whose job would have to be judged again under the caller's bounds is not issued; the job
-    /// goes to `again`. A refusal of memory stops there, so that later positions do not pass earlier
-    /// ones, and leaves the missing bytes in `short`.
-    pub(crate) fn issue(
-        &mut self,
-        bank: &mut impl Teller,
-        caller: Caller,
-        again: &mut Vec<JobId>,
-        short: &mut Option<usize>,
-        wake: &mut Vec<crate::ids::Who>,
-    ) -> Vec<Issue> {
+    /// goes to `again`. A read joins its neighbours only if the bank has the memory for them too. A
+    /// refusal stops there, so that later positions do not pass earlier ones, and leaves the missing
+    /// bytes in `short` if memory was refused. Only a caller on debt goes on past a refusal of
+    /// memory, as far as the runs of the first position reach.
+    pub(crate) fn issue(&mut self, bank: &mut impl Teller, caller: Caller, again: &mut Vec<JobId>, short: &mut Option<usize>) -> Vec<Issue> {
         let mut issues = Vec::new();
+        let head = self.head().and_then(|head| self.job(head)).map(|entry| (0, entry.rows.start));
         let mut after = None;
         while issues.len() < caller.reads {
             let next = match after {
-                None => self.dispatch.first().copied(),
-                Some(last) => self.dispatch.range((core::ops::Bound::Excluded(last), core::ops::Bound::Unbounded)).next().copied(),
+                None => self.table.dispatch().first().copied(),
+                Some(last) => self.table.dispatch().range((Excluded(last), Unbounded)).next().copied(),
             };
             let Some((urgency, seed)) = next else { break };
-            let Some(run) = self.run(seed) else { break };
-            if let Some(stale) = self.stale(run.job, caller.advice, 0) {
+            after = Some((urgency, seed));
+            let Some(run) = self.run(seed) else { continue };
+            if let Some(stale) = self.table.stale(run.job, caller.advice, 0) {
                 if !again.contains(&stale) {
                     again.push(stale);
                 }
-                after = Some((urgency, seed));
                 continue;
             }
-            let debt = caller.debt && urgency.0 == 0 && self.heads(run.job, 0);
-            let (span, runs) = if debt || run.alone { (run.span, alloc::vec![seed]) } else { self.join(seed, run.span, caller.advice) };
-            let bytes = usize::try_from(span.len()).unwrap_or(usize::MAX);
-            if !bank.draw(bytes, debt, caller.who) {
-                *short = Some(bytes);
-                break;
-            }
-            if !bank.slot(caller.who) {
-                bank.give(bytes, wake);
-                break;
-            }
-            let joined = runs.len() > 1;
-            let flight = FlightId(self.flights.insert(Flight { runs: runs.clone(), joined }));
-            for id in runs {
-                let Some(run) = self.runs.get_mut(id.0) else { continue };
-                run.state = RunState::Flying(flight);
-                if let Some(key) = run.key.take() {
-                    self.dispatch.remove(&(key, id));
-                    self.places.remove(&(run.span.object, run.span.start, id));
+            let own = run.span;
+            let debt = caller.debt && urgency.0 == 0 && self.table.heads(run.job, 0);
+            let (span, runs) = if debt || run.alone { (own, alloc::vec![seed]) } else { self.join(seed, own, caller.advice) };
+            let drawn = match bank.fly(bytes(own), bytes(span) - bytes(own), debt, caller.who) {
+                Ok(drawn) => drawn,
+                Err(lack) => {
+                    if lack == Lack::Memory {
+                        *short = Some(bytes(own));
+                    }
+                    if lack == Lack::Memory && caller.debt && Some(urgency) == head {
+                        continue;
+                    }
+                    break;
                 }
+            };
+            let (span, runs) = if drawn == bytes(span) { (span, runs) } else { (own, alloc::vec![seed]) };
+            let flight = self.table.add_flight(runs.len() > 1);
+            for id in runs {
+                self.table.change_run(id, |run| run.state = RunState::Flying(flight));
             }
-            issues.push(Issue { flight, span, drawn: bytes });
-            after = None;
+            issues.push(Issue { flight, span, drawn });
         }
         issues
     }
@@ -71,10 +71,12 @@ impl<J, V: Clone, E: Clone> State<J, V, E> {
     fn join(&self, seed: RunId, mut span: Span, advice: u64) -> (Span, Vec<RunId>) {
         let gap = self.config.gap;
         let mut runs = alloc::vec![seed];
-        let joins = |state: &Self, id: RunId| state.run(id).filter(|run| !run.alone && state.stale(run.job, advice, 0).is_none()).map(|run| run.span);
+        let joins = |state: &Self, id: RunId| {
+            state.run(id).filter(|run| !run.alone && state.table.stale(run.job, advice, 0).is_none()).map(|run| run.span)
+        };
         loop {
             let before = runs.len();
-            for &(object, start, id) in self.places.range((span.object, span.start, FIRST)..) {
+            for &(object, start, id) in self.table.places().range((span.object, span.start, FIRST)..) {
                 if object != span.object || start > span.end.saturating_add(gap) {
                     break;
                 }
@@ -83,7 +85,7 @@ impl<J, V: Clone, E: Clone> State<J, V, E> {
                     runs.push(id);
                 }
             }
-            for &(object, _, id) in self.places.range(..(span.object, span.start, FIRST)).rev() {
+            for &(object, _, id) in self.table.places().range(..(span.object, span.start, FIRST)).rev() {
                 let Some(other) = joins(self, id).filter(|_| object == span.object) else { break };
                 if other.end.saturating_add(gap) < span.start {
                     break;
@@ -98,45 +100,56 @@ impl<J, V: Clone, E: Clone> State<J, V, E> {
         }
     }
 
-    /// Takes the jobs to judge again, or else a packet of ready jobs: makers first, then batches by
+    /// Takes the jobs to judge again, and a packet of ready jobs: makers first, then batches by
     /// position, then explorers as far as they may be started, until the packet holds its time of
-    /// work, and one job only under a limit. The room of a ready job is drawn as it is taken.
+    /// work, and one job only under a limit. The room of a ready job is drawn as it is taken, and a
+    /// refusal ends the packet. A caller on debt takes the first position and the makers that it
+    /// cannot do without before anything that could be refused.
     pub(crate) fn take(
         &mut self,
         bank: &mut impl Teller,
         caller: Caller,
         again: Vec<JobId>,
         short: &mut Option<usize>,
+        fx: &mut Effects<J, V, E>,
     ) -> Vec<Task<J, V, E>> {
         let mut tasks = Vec::new();
         for id in again {
-            tasks.extend(self.hand(id, 0));
+            tasks.extend(self.hand(id, 0, fx));
         }
-        let mut cost = 0;
-        while tasks.is_empty() || (cost < self.config.packet && self.remaining.is_none()) {
-            let Some((_, id)) = self.work.first().copied().or_else(|| self.startable()) else { break };
+        let (one, mut cost) = (self.remaining.is_some(), 0);
+        let owed = if caller.debt { self.owed() } else { Vec::new() };
+        let mut owed = owed.into_iter();
+        while tasks.is_empty() || (cost < self.config.packet && !one) {
+            let debt = owed.next();
+            let Some(id) = debt.or_else(|| self.next()) else { break };
             let Some(entry) = self.job(id) else { break };
             let (room, price) = (entry.room, entry.cost.max(1));
-            if room > 0 && !bank.draw(room, caller.debt && self.heads(id, 0), caller.who) {
+            if room > 0 && !bank.draw(room, debt.is_some(), caller.who) {
                 *short = Some(room);
                 break;
             }
-            tasks.extend(self.hand(id, room));
+            tasks.extend(self.hand(id, room, fx));
             cost += price;
         }
         tasks
     }
 
+    /// The ready jobs that debt is for: the makers that the first position cannot do without, and
+    /// the first position itself.
+    fn owed(&self) -> Vec<JobId> {
+        let makers = self.table.work().iter().take_while(|(position, _)| position.0 == 0).map(|&(_, id)| id);
+        let makers = makers.filter(|id| self.table.heads(*id, 0));
+        makers.chain(self.head().filter(|head| self.table.ready(*head))).collect()
+    }
+
     /// Moves a job that is here to its caller, with a copy of what its wants have.
-    fn hand(&mut self, id: JobId, room: usize) -> Option<Task<J, V, E>> {
-        let entry = self.jobs.get_mut(id.0)?;
+    fn hand(&mut self, id: JobId, room: usize, fx: &mut Effects<J, V, E>) -> Option<Task<J, V, E>> {
+        let entry = self.job(id)?;
         if !matches!(entry.at, At::Here(_)) {
             return None;
         }
-        let At::Here(job) = core::mem::replace(&mut entry.at, At::Out) else { return None };
-        self.out += 1;
-        let entry = self.job(id)?;
-        let have = entry.wants.iter().map(|bound| match bound.source {
+        let have = entry.wants().iter().map(|bound| match bound.source {
             Source::Run(run) => match &self.run(run)?.state {
                 RunState::Here(result) => Some(result.clone()),
                 _ => None,
@@ -148,7 +161,7 @@ impl<J, V: Clone, E: Clone> State<J, V, E> {
             Source::Nothing => None,
         });
         let have = have.collect();
-        self.touch(id);
+        let At::Here(job) = self.table.change(id, None, fx, |entry| core::mem::replace(&mut entry.at, At::Out))? else { return None };
         Some(Task { id, job, have, room })
     }
 }

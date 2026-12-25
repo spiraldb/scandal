@@ -4,8 +4,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::bank::Teller;
-use crate::ids::{FlightId, JobId, Name, RunId};
-use crate::state::{At, RunState, State};
+use crate::ids::{FlightId, JobId, Name};
+use crate::state::State;
+use crate::table::{At, RunState, spill};
 use crate::work::{Caller, Config, Effects, Fault, New, Next, Place, Report, Role, Stop};
 
 /// The one owner of a contiguous part of a scan.
@@ -13,9 +14,8 @@ use crate::work::{Caller, Config, Effects, Fault, New, Next, Place, Report, Role
 /// It holds the jobs with what they want, the bytes that still have to travel, the reads in the air
 /// and the order of output. It is plain data: no lock, no clock, no callback, and it looks at no job,
 /// value or error. It changes only in the four transitions below. Each of them leaves every index
-/// equal to what [`Owner::audit`] computes afresh, wakes the sleepers for whom something changed, and
-/// puts what it lets go of into the [`Effects`]. A shell calls `report` and `step` of one worker in
-/// one lock section.
+/// equal to what [`Owner::audit`] computes afresh and puts what it lets go of into the [`Effects`].
+/// A shell calls `report` and `step` of one worker in one lock section.
 ///
 /// The rules, all of them answers computed from the jobs and their wants:
 ///
@@ -40,6 +40,11 @@ use crate::work::{Caller, Config, Effects, Fault, New, Next, Place, Report, Role
 ///   transition. When a read fails that had joined several runs, those that some job cannot do
 ///   without are issued again, each alone, and the others have failed. Other wants see the error in
 ///   its place.
+/// - **Wake.** A transition wakes the sleepers when it leaves something else standing first on offer
+///   than it found: other rows that are due, another first read in the queue, another first ready
+///   job. What stands behind the first is reached only past it, and a caller that the bank refused
+///   the first is woken by the bank when memory or a slot comes back. So a step that takes nothing
+///   wakes nobody. Debt is not announced: a host that allows it steps the caller again itself.
 /// - **End.** Without a limit, or with a limit and no order, a job with rows that fails ends the scan
 ///   at once. Under an ordered limit its failure waits for its turn. The first end stands. After the
 ///   end the owner keeps only its flights, each until it lands.
@@ -57,26 +62,29 @@ impl<J, V: Clone, E: Clone> Owner<J, V, E> {
     /// Chooses for one caller, in this order: rows that are due; reads, if the caller takes any; jobs
     /// to judge again whose reads the caller's bounds held back; a packet of ready jobs, makers first,
     /// then nearest the output, explorers as [`Config::ahead`] allows. The room of each job in a
-    /// packet is drawn as it is taken, and a refusal ends the packet there. Otherwise the caller is
-    /// put on the list of sleepers and gets `Idle`, or `NeedMemory` if memory was all that was missing.
+    /// packet is drawn as it is taken, and a refusal ends the packet there. A caller on debt is given
+    /// the reads and the ready jobs of the first position, and of the makers it cannot do without,
+    /// before anything that the bank could refuse. Otherwise the caller is put on the list of
+    /// sleepers and gets `Idle`, or `NeedMemory` if memory was all that was missing.
     pub fn step(&mut self, bank: &mut impl Teller, caller: Caller, fx: &mut Effects<J, V, E>) -> Next<J, V, E> {
         let state = &mut self.state;
+        let before = state.mark();
         state.open(bank, fx);
         if state.end.is_none() {
             if let Some(next) = state.deliver(bank, caller.who, fx) {
-                state.close(bank, fx);
+                state.close(bank, before, fx);
                 return next;
             }
             let (mut again, mut short) = (Vec::new(), None);
             if caller.reads > 0 {
-                let issues = state.issue(bank, caller, &mut again, &mut short, &mut fx.wake);
+                let issues = state.issue(bank, caller, &mut again, &mut short);
                 if !issues.is_empty() {
-                    state.close(bank, fx);
+                    state.close(bank, before, fx);
                     return Next::Reads(issues);
                 }
             }
-            let tasks = state.take(bank, caller, again, &mut short);
-            state.close(bank, fx);
+            let tasks = state.take(bank, caller, again, &mut short, fx);
+            state.close(bank, before, fx);
             if !tasks.is_empty() {
                 return Next::Packet(tasks);
             }
@@ -104,13 +112,14 @@ impl<J, V: Clone, E: Clone> Owner<J, V, E> {
         fx: &mut Effects<J, V, E>,
     ) {
         let state = &mut self.state;
+        let before = state.mark();
         state.open(bank, fx);
         for (id, report) in reports.drain(..) {
             if let Err(fault) = state.take_back(bank, id, report, advice, fx) {
                 state.stop(bank, Err(Stop::Fault(fault)), fx);
             }
         }
-        state.close(bank, fx);
+        state.close(bank, before, fx);
     }
 
     /// A read has come back, also after the end: its slot is free. Its value settles every run of the
@@ -119,9 +128,10 @@ impl<J, V: Clone, E: Clone> Owner<J, V, E> {
     /// owner does not know is let go.
     pub fn arrive(&mut self, bank: &mut impl Teller, flight: FlightId, result: Result<V, E>, fx: &mut Effects<J, V, E>) {
         let state = &mut self.state;
+        let before = state.mark();
         state.open(bank, fx);
         state.land(bank, flight, result, fx);
-        state.close(bank, fx);
+        state.close(bank, before, fx);
     }
 
     /// Ends the scan: by the host, by a panic, or because another part ended. Everything but the
@@ -129,7 +139,7 @@ impl<J, V: Clone, E: Clone> Owner<J, V, E> {
     pub fn end(&mut self, bank: &mut impl Teller, stop: Stop<E>, fx: &mut Effects<J, V, E>) {
         let state = &mut self.state;
         state.stop(bank, Err(stop), fx);
-        state.close(bank, fx);
+        state.close(bank, None, fx);
     }
 
     /// Computes every index and sum again from the jobs, their wants and the runs, and compares.
@@ -144,31 +154,32 @@ impl<J, V: Clone, E: Clone> Owner<J, V, E> {
 
     /// Where a job is, if it exists.
     pub fn place(&self, job: JobId) -> Option<Place> {
-        self.state.place(job)
+        self.state.table.where_is(job)
     }
 
     /// The job that makes the value of this name, if the owner knows one.
     pub fn maker(&self, name: Name) -> Option<JobId> {
-        self.state.makers.get(&name).copied()
+        self.state.table.makers().get(&name).copied()
     }
 
     /// Whether a live want names a run of this flight, computed afresh. True for every flight in the
     /// transition that issues it.
     pub fn wanted(&self, flight: FlightId) -> bool {
-        let Some(flight) = self.state.flights.get(flight.0) else { return false };
-        let live = |run: &RunId| self.state.run(*run).is_some_and(|run| self.state.standing(run.job, 0).is_some());
-        flight.runs.iter().any(live)
+        let table = &self.state.table;
+        let Some(flight) = table.flight(flight) else { return false };
+        flight.runs.iter().any(|run| table.run(*run).is_some_and(|run| table.standing(run.job, 0).is_some()))
     }
 
     /// The jobs that cannot do without this flight: those with a `Must` want on one of its runs, and
     /// those that must have a value whose maker is such a job, and so on. Computed afresh. They fail
     /// with the flight only if it was not [`Owner::joined`].
     pub fn needing(&self, flight: FlightId) -> Vec<JobId> {
+        let table = &self.state.table;
         let mut needing = Vec::new();
-        let Some(flight) = self.state.flights.get(flight.0) else { return needing };
-        for run in flight.runs.iter().filter(|run| self.state.run_needed(**run)) {
-            if let Some(run) = self.state.run(*run) {
-                self.state.dependents(run.job, 0, &mut needing);
+        let Some(flight) = table.flight(flight) else { return needing };
+        for run in flight.runs.iter().filter(|run| table.run_needed(**run)) {
+            if let Some(run) = table.run(*run) {
+                table.dependents(run.job, 0, &mut needing);
             }
         }
         needing
@@ -176,11 +187,12 @@ impl<J, V: Clone, E: Clone> Owner<J, V, E> {
 
     /// The same for a shared value: the jobs that fail if its maker reports a failure now.
     pub fn needing_value(&self, name: Name) -> Vec<JobId> {
+        let table = &self.state.table;
         let mut needing = Vec::new();
-        let Some(maker) = self.maker(name).and_then(|maker| self.state.job(maker)) else { return needing };
-        for &(user, place) in &maker.users {
-            if self.state.needs(user, place, 0) {
-                self.state.dependents(user, 0, &mut needing);
+        let Some(maker) = self.maker(name).and_then(|maker| table.job(maker)) else { return needing };
+        for &(user, place) in maker.users() {
+            if table.needs(user, place, 0) {
+                table.dependents(user, 0, &mut needing);
             }
         }
         needing
@@ -189,14 +201,14 @@ impl<J, V: Clone, E: Clone> Owner<J, V, E> {
     /// Whether the read was issued for more than one run. Its failure is then final only for runs
     /// that every job can do without.
     pub fn joined(&self, flight: FlightId) -> bool {
-        self.state.flights.get(flight.0).is_some_and(|flight| flight.joined)
+        self.state.table.flight(flight).is_some_and(|flight| flight.joined)
     }
 
     /// Numbers of things, for tests and counters.
     pub fn counts(&self) -> Counts {
         let mut counts = Counts { sleepers: self.state.sleepers.len(), ..Counts::default() };
-        for (id, _) in self.state.jobs.iter() {
-            match self.state.place(JobId(id)) {
+        for (id, _) in self.state.table.jobs() {
+            match self.state.table.where_is(id) {
                 Some(Place::Filed) => counts.filed += 1,
                 Some(Place::Ready) => counts.ready += 1,
                 Some(Place::Out) => counts.out += 1,
@@ -205,7 +217,7 @@ impl<J, V: Clone, E: Clone> Owner<J, V, E> {
                 None => {}
             }
         }
-        for (_, run) in self.state.runs.iter() {
+        for (_, run) in self.state.table.runs() {
             match run.state {
                 RunState::Queued => counts.queued += 1,
                 RunState::Flying(_) => counts.flying += 1,
@@ -268,7 +280,7 @@ impl<J, V: Clone, E: Clone> State<J, V, E> {
                 let cut = news.iter().filter(|new| !matches!(new.role, Role::Make(_)));
                 let edge = cut.map(|new| new.filing.rows.end).max().unwrap_or(rows.start);
                 let fault = if (rows.start..rows.end).contains(&edge) {
-                    self.stand(id, edge);
+                    self.table.change(id, None, fx, |entry| entry.rows.start = edge);
                     self.file(bank, Some(rows.start..edge), None, news, advice, fx)
                 } else {
                     fx.jobs.extend(news.into_iter().map(|new| new.filing.job));
@@ -305,23 +317,9 @@ impl<J, V: Clone, E: Clone> State<J, V, E> {
         }
     }
 
-    /// Moves a job with rows to a later first position inside its range.
-    fn stand(&mut self, id: JobId, start: u64) {
-        let Some(entry) = self.jobs.get_mut(id.0) else { return };
-        let old = core::mem::replace(&mut entry.rows.start, start);
-        self.order.remove(&old);
-        self.order.insert(start, id);
-    }
-
     /// A read has landed.
     fn land(&mut self, bank: &mut impl Teller, id: FlightId, result: Result<V, E>, fx: &mut Effects<J, V, E>) {
-        let Some(flight) = self.flights.remove(id.0) else {
-            match result {
-                Ok(value) => fx.values.push(value),
-                Err(error) => fx.errors.push(error),
-            }
-            return;
-        };
+        let Some(flight) = self.table.land(id) else { return spill(result, fx) };
         bank.landed(&mut fx.wake);
         match result {
             Ok(value) => {
@@ -333,32 +331,13 @@ impl<J, V: Clone, E: Clone> State<J, V, E> {
             Err(error) => {
                 for run in flight.runs {
                     // Of a read that had joined several runs, those that somebody must have are read again alone.
-                    if flight.joined && self.run_needed(run) {
-                        if let Some(run) = self.runs.get_mut(run.0) {
-                            (run.state, run.alone) = (RunState::Queued, true);
-                        }
-                        self.queue(run);
+                    if flight.joined && self.table.run_needed(run) {
+                        self.table.change_run(run, |run| (run.state, run.alone) = (RunState::Queued, true));
                     } else {
                         self.settle(bank, run, Err(error.clone()), fx);
                     }
                 }
                 fx.errors.push(error);
-            }
-        }
-    }
-
-    /// The jobs that fail if `id` fails: itself, and if it is a maker those that must have its value.
-    fn dependents(&self, id: JobId, depth: u32, into: &mut Vec<JobId>) {
-        let Some(entry) = self.job(id) else { return };
-        if into.contains(&id) || depth > 16 {
-            return;
-        }
-        into.push(id);
-        if let Role::Make(_) = entry.role {
-            for &(user, place) in &entry.users {
-                if self.needs(user, place, depth + 1) {
-                    self.dependents(user, depth + 1, into);
-                }
             }
         }
     }

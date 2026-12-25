@@ -169,9 +169,11 @@ pub enum Next<J, V, E> {
     /// Reads to perform, each to arrive once.
     Reads(Vec<Issue>),
     Output(Output<V>),
-    /// Nothing for this caller. It is on the list of sleepers and will be woken.
+    /// Nothing for this caller, and nobody was woken by its asking. It is on the list of sleepers
+    /// and is woken when something else stands first on offer, or when the bank has what it refused.
     Idle,
-    /// Nothing but memory is missing: so many bytes. The caller is on the bank's list of sleepers.
+    /// The same, and memory was refused: so many bytes. The bank wakes the caller when memory comes
+    /// back. A host that allows debt steps it again with [`Caller::debt`] instead of waiting.
     NeedMemory(usize),
     /// The scan has ended, and how. Every caller is told the same.
     Done(Result<(), Stop<E>>),

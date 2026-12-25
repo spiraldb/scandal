@@ -285,7 +285,11 @@ impl World {
         assert!(matches!(self.workers[worker].0, Doing::Free | Doing::Asleep(Some(_))), "worker {worker} cannot step");
         let caller = Caller { who: Who(self.base + worker as u64), reads: self.reads, advice: self.workers[worker].1, debt };
         let (owner, bank, scan) = (&mut self.owner, &mut self.bank, self.scan);
+        let woken = fx.wake.len();
         let next = locked(|| owner.step(&mut bank.account(scan), caller, fx));
+        if let Next::Idle | Next::NeedMemory(_) = next {
+            assert_eq!(fx.wake.len(), woken, "a step that took nothing woke {:?}\n{}", &fx.wake[woken..], self.story());
+        }
         let (doing, saw) = match next {
             Next::Packet(tasks) => {
                 self.ids.extend(tasks.iter().map(|task| (task.job.tag, task.id)));
