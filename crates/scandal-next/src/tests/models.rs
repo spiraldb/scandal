@@ -264,41 +264,44 @@ fn waiting() -> (Scan, Arc<Marks>, [Worker; 2], Read) {
     (scan, marks, workers, read)
 }
 
+/// Opening and stepping a scan takes more stack than Loom gives a thread.
+fn large<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> thread::JoinHandle<T> { thread::Builder::new().stack_size(1 << 17).spawn(run).unwrap() }
+
 /// One read readies both batches, which may be one notification for a host. The second worker waits as
 /// well, and never comes back.
 #[test]
 fn loom_no_notification_is_lost_with_a_worker_that_never_returns() {
-    model(|| {
+    model(|| large(|| {
         let (scan, marks, [mut worker, _never], read) = waiting();
-        let io = thread::spawn(move || super::serve(read, 1));
+        let io = large(move || super::serve(read, 1));
         assert_eq!(marks.drive(0, &mut worker).unwrap(), 16);
         io.join().unwrap();
         drop(scan);
-    });
+    }).join().unwrap());
 }
 
 /// Both workers wait, and both must hear of the end.
 #[test]
 fn loom_all_workers_end() {
-    model(|| {
+    model(|| large(|| {
         let (scan, marks, [mut one, mut other], read) = waiting();
         let theirs = Arc::clone(&marks);
-        let second = thread::spawn(move || theirs.drive(1, &mut other).unwrap());
+        let second = large(move || theirs.drive(1, &mut other).unwrap());
         super::serve(read, 1);
         assert_eq!(marks.drive(0, &mut one).unwrap() + second.join().unwrap(), 16);
         drop(scan);
-    });
+    }).join().unwrap());
 }
 
 /// The read is lost while one worker waits for it and another leaves.
 #[test]
 fn loom_a_dropped_read_fails_the_scan() {
-    model(|| {
+    model(|| large(|| {
         let (scan, marks, [mut worker, other], read) = waiting();
-        let io = thread::spawn(move || { drop(other); drop(read) });
+        let io = large(move || { drop(other); drop(read) });
         assert!(marks.drive(0, &mut worker).is_err());
         io.join().unwrap();
         assert!(worker.step(|| 0, true).is_err());
         drop(scan);
-    });
+    }).join().unwrap());
 }

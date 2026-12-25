@@ -5,12 +5,12 @@ use std::fmt::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, LazyLock, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use scandal::plan::FieldOrdinal;
-use scandal_next::condition::Conditions;
-use scandal_next::scan::{Config, LinkEstimate, Lookahead, Query, Scan};
+use scandal_next::condition::{Advice, Conditions};
+use scandal_next::scan::{Config, LinkEstimate, Lookahead, Query, Scan, Wanted};
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::ExecutionCtx;
 use vortex_array::scalar_fn::builtin::operators::{CompareOperator, FloatOrder};
@@ -25,12 +25,10 @@ use crate::toy::*;
 
 const UNSET: i64 = i64::MIN;
 
-/// `field op bound`, where the bound tightens and is absent at first.
+/// The advice `field op bound`, where the bound tightens and is absent at first.
 #[derive(Clone, Debug)]
 struct Dynamic {
     field: usize,
-    /// Position among the static conjuncts.
-    at: usize,
     less: bool,
     /// Step number and new bound.
     steps: Vec<(u64, i64)>,
@@ -160,9 +158,9 @@ impl Case {
                     (step, bound)
                 })
                 .collect();
-            Dynamic { field: rng.pick(&[A, B, B]), at: rng.below(filter.len() + 1), less, steps }
+            Dynamic { field: rng.pick(&[A, B, B]), less, steps }
         });
-        let limit = rng.one_in(3).then(|| if rng.one_in(10) { 0 } else { log_uniform(&mut rng, 11) });
+        let limit = (dynamic.is_none() && rng.one_in(3)).then(|| if rng.one_in(10) { 0 } else { log_uniform(&mut rng, 11) });
         let mut projection: Vec<_> = (0..6).filter(|_| rng.one_in(2)).collect();
         for i in (1..projection.len()).rev() {
             projection.swap(i, rng.below(i + 1));
@@ -261,15 +259,14 @@ fn run_case(seed: u64, host: Host) -> Report {
     let session = scandal::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let bound = Arc::new(AtomicI64::new(UNSET));
-    let mut parts: Vec<_> = case.filter.iter().map(|p| p.expr(case.floats)).collect();
-    if let Some(d) = &case.dynamic {
-        parts.insert(d.at, dynamic_expr(d.field, d.less, &bound));
-    }
-    let filter = parts.into_iter().reduce(and).map(|f| f.bind(&toy.dtype()).unwrap());
-    let conditions = Arc::new(Conditions::compile(&toy.dtype(), filter.as_ref(), &session).unwrap());
+    let filter = case.filter.iter().map(|p| p.expr(case.floats)).reduce(and).map(|f| f.bind(&toy.dtype()).unwrap());
+    let advice: Vec<_> = case.dynamic.iter().map(|d| Advice::new(dynamic_expr(d.field, d.less, &bound).bind(&toy.dtype()).unwrap()).unwrap()).collect();
 
     let probe = Arc::new(Probe::default());
-    let clock = Clock::new(Arc::clone(&probe));
+    let clock = Clock::new(Arc::clone(&probe), host == Host::Threads);
+    let bell = Bell::new(&clock);
+    let ring = Arc::clone(&bell);
+    let notify = Arc::new(move || ring.ring());
     let costs = Costs { open_ps_per_byte: 500, decode_ps_per_value: 2000 };
     let plan = toy.plan(&probe, costs, &session).unwrap();
     // Fail a byte at a place that scans tend to visit.
@@ -282,30 +279,27 @@ fn run_case(seed: u64, host: Host) -> Report {
     });
 
     let engine: Box<dyn Engine> = if host != Host::Naive {
-        let (now, start) = (Arc::clone(&clock), Instant::now());
         let query = Query {
-            conditions,
+            filter,
             projection: case.projection.iter().map(|&f| FieldOrdinal(f)).collect(),
             ordered: case.ordered,
-            limit: case.limit,
+            wanted: case.limit.map_or(Wanted::Candidates(advice), Wanted::First),
         };
+        let (device, lent) = (Arc::clone(&toy), case.lent);
         let config = Config {
-            workers: case.workers,
+            session: session.clone(),
             memory: case.memory,
             lookahead: case.lookahead,
-            clock: Arc::new(move || if host == Host::Threads { start.elapsed().as_nanos() as u64 } else { now.now() }),
             link: case.link,
+            resident: (lent > 0).then_some(Arc::new(move |span| {
+                (Rng::new(u64::from(span.object) << 40 ^ span.offset).next() % 4 < lent).then(|| device.device(span))
+            })),
+            notify,
         };
-        let scan = Scan::open(plan, query, config).unwrap();
-        if case.lent > 0 {
-            let (toy, lent) = (Arc::clone(&toy), case.lent);
-            scan.set_resident(Arc::new(move |span| {
-                (Rng::new(u64::from(span.object) << 40 ^ span.offset).next() % 4 < lent).then(|| toy.device(span))
-            }));
-        }
-        Box::new(scan)
+        Box::new(Scan::open(plan, query, config).unwrap())
     } else {
-        Box::new(Naive::new(plan, conditions, case.projection.clone(), case.limit, toy.null_roots.clone(), seed % 2 == 0))
+        let conditions = Conditions::compile(&toy.dtype(), filter.as_ref(), &advice, &session).unwrap();
+        Box::new(Naive::new(plan, conditions, case.projection.clone(), case.limit, toy.null_roots.clone(), seed % 2 == 0, (notify, session.clone())))
     };
     let mut tighten = case.dynamic.iter().flat_map(|d| d.steps.clone()).peekable();
     let live = Arc::clone(&bound);
@@ -313,6 +307,7 @@ fn run_case(seed: u64, host: Host) -> Report {
         toy: &toy,
         probe: Arc::clone(&probe),
         clock,
+        bell,
         workers: case.workers,
         profile: case.profile,
         step_ns: 1000,
@@ -328,7 +323,7 @@ fn run_case(seed: u64, host: Host) -> Report {
         }),
         on_batch: Box::new(|_| {}),
     };
-    let outcome = if host == Host::Threads { threads::run(&*engine, setup, &mut ctx) } else { run(&*engine, setup, &mut ctx) };
+    let outcome = if host == Host::Threads { threads::run(&*engine, setup) } else { run(&*engine, setup) };
     let bound = bound.load(SeqCst);
     let expected = check(&case, host, &table, &toy, &probe, &outcome, bound, &mut ctx);
     Report { outcome, expected, lent: case.lent > 0 }

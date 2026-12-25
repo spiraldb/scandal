@@ -17,7 +17,8 @@ pub struct Mutex<T>(loom::sync::Mutex<T>);
 
 #[cfg(all(loom, feature = "loom"))]
 impl<T> Mutex<T> {
-    pub fn lock(&self) -> loom::sync::MutexGuard<'_, T> { self.0.lock().unwrap() }
+    pub fn new(value: T) -> Self { Self(loom::sync::Mutex::new(value)) }
+    pub fn lock(&self) -> MutexGuard<'_, T> { self.0.lock().unwrap() }
     pub fn get_mut(&mut self) -> &mut T { self.0.get_mut().unwrap() }
 }
 

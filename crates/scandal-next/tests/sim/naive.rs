@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use scandal::plan::{FieldOrdinal, RowSet};
 use scandal_next::condition::{Conditions, ZoneTable};
 use scandal_next::plan::*;
-use scandal_next::scan::{Batch, Progress, Read, ReadId, Stats, Wake};
+use scandal_next::scan::{Batch, Stats};
 use vortex_array::arrays::StructArray;
 use vortex_array::dtype::FieldNames;
 use vortex_array::validity::Validity;
@@ -19,17 +19,24 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_mask::Mask;
 
-use crate::driver::Engine;
+use vortex_session::VortexSession;
+
+use crate::driver::{Act, Engine, Issued, Stepper};
 use crate::table::*;
 
-pub struct Naive {
+type Notify = Arc<dyn Fn() + Send + Sync>;
+
+pub struct Naive(Arc<Inner>);
+
+struct Inner {
     plan: Arc<Plan>,
-    conditions: Arc<Conditions>,
+    conditions: Conditions,
     projection: Vec<usize>,
     limit: Option<u64>,
     null_roots: Vec<bool>,
     /// Prefer finer descriptions where there is a choice.
     refine: bool,
+    host: (Notify, VortexSession),
     state: Mutex<State>,
 }
 
@@ -37,21 +44,14 @@ pub struct Naive {
 struct State {
     bytes: HashMap<Span, VortexResult<ByteBuffer>>,
     wanted: Vec<Span>,
-    in_flight: HashMap<ReadId, Span>,
-    next: u64,
+    in_flight: Vec<Span>,
     values: HashMap<usize, Arc<dyn Any + Send + Sync>>,
     /// Files and row groups, which would come back with other cells once nobody holds them.
     plans: Vec<Arc<Plan>>,
     /// Codecs are kept so that their addresses stay unique.
     opened: HashMap<(usize, u32), (Opened, Arc<dyn Codec>)>,
-    wake: Option<Arc<dyn Fn(Wake) + Send + Sync>>,
-    idle: usize,
-    done: bool,
+    end: Option<VortexResult<()>>,
     stats: Stats,
-}
-
-impl State {
-    fn wake_all(&mut self) { (0..std::mem::take(&mut self.idle)).for_each(|_| self.wake.as_ref().unwrap()(Wake::Step)) }
 }
 
 /// Whole-plan contents, in root rows.
@@ -66,9 +66,12 @@ struct Found {
 }
 
 impl Naive {
-    pub fn new(plan: Arc<Plan>, conditions: Arc<Conditions>, projection: Vec<usize>, limit: Option<u64>, null_roots: Vec<bool>, refine: bool) -> Self {
-        Self { plan, conditions, projection, limit, null_roots, refine, state: Default::default() }
+    pub fn new(plan: Arc<Plan>, conditions: Conditions, projection: Vec<usize>, limit: Option<u64>, null_roots: Vec<bool>, refine: bool, host: (Notify, VortexSession)) -> Self {
+        Self(Arc::new(Inner { plan, conditions, projection, limit, null_roots, refine, host, state: Default::default() }))
     }
+}
+
+impl Inner {
 
     fn finish(&self, mut found: Found, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let rows = self.plan.rows as usize;
@@ -83,7 +86,7 @@ impl Naive {
             )?
             .into_array();
             let mask = condition.filter(&input, ctx)?;
-            if !condition.is_dynamic() {
+            if !condition.is_advice() {
                 check_proofs(condition, &found, &keep, &mask, ctx)?;
             }
             keep = keep.into_iter().zip(mask.iter()).filter(|x| x.1).map(|x| x.0).collect();
@@ -144,7 +147,7 @@ impl State {
                 Some(Ok(bytes)) => Some(Input::Bytes(bytes.clone())),
                 Some(Err(e)) => return Err(vortex_err!("{e}")),
                 None => {
-                    if !self.wanted.contains(span) && !self.in_flight.values().any(|s| s == span) {
+                    if !self.wanted.contains(span) && !self.in_flight.contains(span) {
                         self.wanted.push(*span);
                     }
                     None
@@ -308,64 +311,53 @@ impl State {
 }
 
 impl Engine for Naive {
-    fn step(&self, ctx: &mut ExecutionCtx) -> VortexResult<Progress> {
+    fn worker(&self) -> Box<dyn Stepper> { Box::new(Arc::clone(&self.0)) }
+    fn cancel(&self) {
+        self.0.state.lock().end = Some(Err(vortex_err!("cancelled")));
+        self.0.host.0();
+    }
+    fn stats(&self) -> Stats { self.0.state.lock().stats.clone() }
+}
+
+impl Stepper for Arc<Inner> {
+    fn step(&mut self, _: &dyn Fn() -> u64, can_issue: bool) -> VortexResult<Act> {
         let mut state = self.state.lock();
-        if state.done {
-            return Ok(Progress::Done);
+        if let Some(end) = &state.end {
+            return end.clone().map(|()| Act::Done);
+        }
+        if can_issue && !state.wanted.is_empty() {
+            let span = state.wanted.remove(0);
+            state.in_flight.push(span);
+            let naive = Arc::clone(self);
+            return Ok(Act::Read(Issued { span, settle: Box::new(move |_, result| naive.complete(span, result)) }));
         }
         if !state.in_flight.is_empty() || !state.wanted.is_empty() {
-            state.idle += 1;
-            return Ok(Progress::Idle);
+            return Ok(Act::Idle);
         }
         let mut found = Found { columns: vec![vec![]; 6], deleted: RowSet::from_ranges([]), zones: vec![], values: vec![], complete: true };
-        state.walk(&self.plan, 0, None, self.refine, &mut found, ctx)?;
-        if !found.complete {
-            return Ok(Progress::Continue);
-        }
-        let array = self.finish(found, ctx)?;
-        state.done = true;
-        state.wake_all();
-        Ok(Progress::Batch(Batch { array, start: 0, sequence: 0 }))
+        let mut ctx = ExecutionCtx::new(self.host.1.clone());
+        let result = state.walk(&self.plan, 0, None, self.refine, &mut found, &mut ctx).and_then(|()| found.complete.then(|| self.finish(found, &mut ctx)).transpose());
+        let act = match result {
+            Ok(None) => Act::Continue,
+            Ok(Some(array)) => { state.end = Some(Ok(())); Act::Output(Batch { array, start: 0, sequence: 0 }) }
+            Err(error) => { state.end = Some(Err(error)); Act::Continue }
+        };
+        drop(state);
+        self.host.0();
+        Ok(act)
     }
+}
 
-    fn take_reads(&self, max: usize) -> Vec<Read> {
+impl Inner {
+    fn complete(&self, span: Span, result: VortexResult<ByteBuffer>) {
         let mut state = self.state.lock();
-        let n = max.min(state.wanted.len());
-        let spans: Vec<_> = state.wanted.drain(..n).collect();
-        spans
-            .into_iter()
-            .map(|span| {
-                let id = ReadId(state.next);
-                state.next += 1;
-                state.in_flight.insert(id, span);
-                Read { id, span }
-            })
-            .collect()
-    }
-
-    fn complete(&self, id: ReadId, result: VortexResult<ByteBuffer>) {
-        let mut state = self.state.lock();
-        let span = state.in_flight.remove(&id).expect("a read in flight");
+        state.in_flight.retain(|other| *other != span);
         if result.is_ok() {
             state.stats.reads += 1;
             state.stats.bytes_read += u64::from(span.len);
         }
         state.bytes.insert(span, result);
-        state.wake_all();
-    }
-
-    fn set_wake(&self, wake: Arc<dyn Fn(Wake) + Send + Sync>) {
-        self.state.lock().wake = Some(wake);
-    }
-
-    fn cancel(&self) {
-        let mut state = self.state.lock();
-        state.done = true;
-        state.wanted.clear();
-        state.wake_all();
-    }
-
-    fn stats(&self) -> Stats {
-        self.state.lock().stats.clone()
+        drop(state);
+        self.host.0();
     }
 }
