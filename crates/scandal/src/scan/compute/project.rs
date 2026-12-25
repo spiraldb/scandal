@@ -19,7 +19,7 @@ use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_expr::ArrayExprExt;
-use vortex_expr::traversal::{NodeExt, Transformed};
+use vortex_expr::traversal::{NodeExt, Transformed, TraversalOrder};
 use vortex_functions::list_transform::ListTransform;
 use vortex_functions::select::{FieldSelection, Select};
 
@@ -475,7 +475,11 @@ fn try_resolve_dict_target(
             let rewrapped = leaf_expr
                 .transform_down(|n| {
                     if n.is_root() {
-                        return Ok(Transformed::yes(sub_expr.clone()));
+                        // The inserted path has its own root.
+                        return Ok(Transformed {
+                            order: TraversalOrder::Skip,
+                            ..Transformed::yes(sub_expr.clone())
+                        });
                     }
                     Ok(Transformed::no(n))
                 })

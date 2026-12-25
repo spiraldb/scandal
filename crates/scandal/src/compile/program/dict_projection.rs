@@ -55,7 +55,11 @@ impl CompiledDictTarget {
             .clone()
             .transform_down(|n| {
                 if n.is_root() {
-                    return Ok(Transformed::yes(sub_expr.clone()));
+                    // The inserted path has its own root.
+                    return Ok(Transformed {
+                        order: TraversalOrder::Skip,
+                        ..Transformed::yes(sub_expr.clone())
+                    });
                 }
                 Ok(Transformed::no(n))
             })

@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -21,11 +22,65 @@ use vortex_session::VortexSession;
 use crate::compile::EvidenceEvaluator;
 use crate::operator::scan::ScanRequest;
 use crate::plan::{
-    ColumnSelection, CompareOperator, FieldMask, FieldOrdinal, FieldPath, FloatOrder,
-    ScalarCompareMode, SlotId, and, bound, col, compare_with_mode, gt_eq, lit, lt_eq, or,
+    ColumnSelection, CompareOperator, DynamicExpressionSource, FieldMask, FieldOrdinal, FieldPath,
+    FloatOrder, ScalarCompareMode, SlotId, and, bound, col, compare_with_mode, dynamic_expression,
+    get_item, gt_eq, lit, lt_eq, not, or,
 };
 
-use super::ScanProgram;
+use super::{DictProjectionNode, ScanProgram};
+
+#[derive(Debug)]
+struct BothInputs;
+
+impl fmt::Display for BothInputs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("both inputs")
+    }
+}
+
+impl DynamicExpressionSource for BothInputs {
+    fn generation(&self) -> u64 {
+        1
+    }
+
+    fn current(&self, scope: &DType) -> VortexResult<BoundExpression> {
+        and(col("0"), col("1")).bind(scope)
+    }
+}
+
+#[test]
+fn snapshot_preserves_numbered_fields_inside_inputs() -> VortexResult<()> {
+    let dtype = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["0", "1"]),
+            vec![DType::Bool(Nullability::NonNullable); 2],
+        ),
+        Nullability::NonNullable,
+    );
+    for first in [col("1"), not(col("1"))] {
+        let expr = dynamic_expression(Arc::new(BothInputs), [first.clone(), col("0")])
+            .bind(&dtype)?;
+        assert_eq!(
+            ScanProgram::snapshot_dynamic_expr(&expr),
+            and(first, col("0")).bind(&dtype)?
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn dictionary_projection_rewraps_the_remaining_path_once() -> VortexResult<()> {
+    let nn = Nullability::NonNullable;
+    let dict = DType::struct_([("zip", DType::Primitive(PType::I64, nn))], nn);
+    let table = DType::struct_([("address", dict.clone())], nn);
+    let expr = get_item("zip", col("address")).bind(&table)?;
+    let target = DictProjectionNode::compile(&expr).target.unwrap();
+    assert_eq!(
+        target.rewrap_intermediate(1, &dict),
+        Some(col("zip").bind(&dict)?)
+    );
+    Ok(())
+}
 
 fn eval_tri_bool(arr: &ArrayRef, expr: &BoundExpression) -> VortexResult<Vec<Option<bool>>> {
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
