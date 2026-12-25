@@ -995,3 +995,9 @@ The owner's rule with two marks, both in time a queue still covers. A worker kee
 
 Not settled in the simulation, and to be judged on the real core instead of by another rule: a queue of reads that empties while every worker decodes (cheap decoding, few reads in flight), and slots shared by two scans when one of them turns cold.
 
+
+## D62: one result over a dictionary is shared when the rows still to come reach its entries
+
+Measured in `rounds/share.md` over 432 cases. Sharing always, or never, is up to hundreds of times too slow somewhere. Sharing once the selected rows still to come through the dictionary are at least as many as its entries is on average 4 to 5% from the best choice in each case. So an expression over the values of a `Plan::Dict` is an ordinary offer (D59) whose price is the entries and whose value is the rows it saves, and there are two ways only: per batch, or the whole table. A table of only the used entries is not built.
+
+A large table is built in ranges of entries, each with its own key, so all workers can build it. One worker building a million entries while fifteen wait made sharing slower than not sharing, although it used 1.6 to 15 times less CPU. The effect of splitting is not measured yet.
