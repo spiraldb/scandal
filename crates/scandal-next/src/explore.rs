@@ -6,13 +6,13 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
-use scandal::plan::FieldOrdinal;
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 
 use crate::batch::Batch;
 use crate::condition::{Condition, ConditionId};
 use crate::evidence::{Ask, Deletes, Later, Seen, Visit, Wants, cell_bytes};
+use crate::fields::{Path, all_valid};
 use crate::known::{Ahead, Fact, Finding, Known, next_row};
 use crate::ledger::Kind;
 use crate::plan::{Children, Plan, Shape};
@@ -66,7 +66,7 @@ impl Explore {
     pub fn new(plan: Arc<Plan>) -> Self {
         let rows = 0..plan.rows;
         Self {
-            node: Node::Tree { visit: Visit::new(plan, 0), known: Arc::new(Known::all(rows.clone())), refine: None },
+            node: Node::Tree { visit: Visit::new(plan, 0, 0), known: Arc::new(Known::all(rows.clone())), refine: None },
             rows,
             need: 0,
             later: Later::default(),
@@ -141,7 +141,7 @@ impl Explore {
             // The remainder comes here once for every child, so it must not look at all of its rows.
             let open = visit.is_open() || {
                 let conditions = shared.open_conditions(known);
-                let ask = Ask { conditions: &conditions, row, rows: known.candidates.len(), head, column: None, not_null: &|field| known.lacking(Fact::NotNull(field)).is_empty() };
+                let ask = Ask { conditions: &conditions, row, rows: known.candidates.len(), head, column: None, not_null: &|field| known.lacking(&Fact::NotNull(field.clone())).is_empty() };
                 visit.look(shared, &ask, &mut seen, ctx)?
             };
             if !seen.findings.is_empty() {
@@ -169,12 +169,12 @@ impl Explore {
             }
             debug_assert!(open);
             if let Some(slot) = refine.take() {
-                *visit = Visit::new(finer(&visit.plan, &slot)?, visit.base);
+                *visit = Visit::new(finer(&visit.plan, &slot)?, visit.base, 0);
                 continue;
             }
             match visit.plan.shape.as_ref().unwrap() {
                 Shape::Leaf(_) => vortex_bail!("the root of a plan must be a struct"),
-                Shape::Struct { fields } => {
+                Shape::Struct { fields, .. } => {
                     let cursor = Cursor::new(fields, visit.rows(), known, self.rows.clone(), shared)?;
                     self.node = Node::Struct(cursor);
                 }
@@ -193,7 +193,7 @@ impl Explore {
                     }
                     let known = Arc::new(known.clip(rows.clone()));
                     self.rows = rows;
-                    self.node = Node::Tree { visit: Visit::new(child, base), known, refine: None };
+                    self.node = Node::Tree { visit: Visit::new(child, base, 0), known, refine: None };
                 }
             }
         }
@@ -301,6 +301,7 @@ fn finer(plan: &Plan, slot: &Slot) -> VortexResult<Arc<Plan>> {
 struct Cursor { ahead: Ahead, conditions: Vec<ConditionId>, columns: Vec<Column> }
 
 struct Column {
+    /// Its position in `Shared::columns`.
     field: usize,
     /// Nodes on the way down to the current leaf.
     path: Vec<(Visit, Option<Refine>)>,
@@ -347,17 +348,17 @@ impl Cursor {
     fn new(fields: &Children, span: Range<u64>, known: &Known, rows: Range<u64>, shared: &Shared) -> VortexResult<Self> {
         let conditions = shared.open_conditions(known);
         let filters: Vec<_> = conditions.iter().map(|id| shared.conditions.get(*id)).collect();
-        let reads = |condition: &&Condition, field: &FieldOrdinal| condition.fields().contains(field);
+        let reads = |condition: &&Condition, field: &usize| shared.takes(condition.id()).contains(field);
         // A column that only a proven condition reads is not needed.
-        let needed = |field: &FieldOrdinal| shared.projection.contains(field)
+        let needed = |field: &usize| shared.projected.contains(field)
             || filters.iter().any(|condition| shared.must_run(condition.id()) && reads(condition, field));
         let mut demanded: Vec<_> = shared.demanded.iter().copied().filter(needed).collect();
         // Filtered columns first, because their evidence decides what is wanted of the others.
         demanded.sort_by_key(|field| !filters.iter().any(|condition| reads(condition, field)));
-        let columns = demanded.iter().map(|field| {
-            let plan = fields.get(field.0)?;
-            vortex_ensure!(plan.rows == span.end - span.start, "field {} has {} rows, not {}", field.0, plan.rows, span.end - span.start);
-            Ok(Column { field: field.0, path: vec![(Visit::new(plan, span.start), None)], leaves: VecDeque::new(), counted: vec![], found: (0, 0) })
+        let columns = demanded.into_iter().map(|field| {
+            let plan = fields.get(shared.columns[field].path[0].0)?;
+            vortex_ensure!(plan.rows == span.end - span.start, "column {field} has {} rows, not {}", plan.rows, span.end - span.start);
+            Ok(Column { field, path: vec![(Visit::new(plan, span.start, 1), None)], leaves: VecDeque::new(), counted: vec![], found: (0, 0) })
         });
         Ok(Self { columns: columns.collect::<VortexResult<_>>()?, conditions, ahead: Ahead::new(known.clone(), rows) })
     }
@@ -528,13 +529,16 @@ impl Column {
         while self.path.len() > 1 && self.path.last().is_some_and(|(visit, _)| visit.end() <= row) {
             self.path.pop();
         }
+        let column = &shared.columns[self.field];
         loop {
             let (visit, refine) = self.path.last_mut().unwrap();
             let rows = visit.end() - row;
             let mut seen = Seen::default();
             let span = visit.rows();
-            let not_null = |field| ahead.clip(span.clone()).lacking(Fact::NotNull(field)).is_empty();
-            let ask = Ask { conditions, row, rows, head, column: Some(FieldOrdinal(self.field)), not_null: &not_null };
+            let not_null = |field: &Path| ahead.clip(span.clone()).lacking(&Fact::NotNull(field.clone())).is_empty();
+            // Conditions read the struct, not the booleans that say where it is null.
+            let conditions = if visit.depth > column.path.len() { &[] } else { conditions };
+            let ask = Ask { conditions, row, rows, head, column: Some(&column.path), not_null: &not_null };
             let open = visit.look(shared, &ask, &mut seen, ctx)?;
             seen.findings.iter().for_each(|finding| ahead.apply(finding));
             later.append(&mut seen.later);
@@ -571,7 +575,7 @@ impl Column {
                 } else if open {
                     match finer(&visit.plan, slot) {
                         Ok(plan) => {
-                            (*visit, *refine) = (Visit::new(plan, visit.base), None);
+                            (*visit, *refine) = (Visit::new(plan, visit.base, visit.depth), None);
                             continue;
                         }
                         // The leaf can be read as it is.
@@ -586,6 +590,7 @@ impl Column {
             }
             match &visit.plan.shape {
                 Some(Shape::Leaf(_)) => {
+                    vortex_ensure!(visit.depth == column.depth(), "a leaf in place of the fields of a struct, at {:?}", column.path);
                     let (slot, away) = Slot::leaf(&shared.reads, &visit.plan);
                     let before = self.counted.len();
                     let values = slot.value_bytes(&mut self.counted);
@@ -601,10 +606,19 @@ impl Column {
                 }
                 Some(Shape::Concat { .. }) => {
                     let (child, start) = visit.plan.child(row - visit.base)?;
-                    let child = Visit::new(child, visit.base + start);
+                    let child = Visit::new(child, visit.base + start, visit.depth);
                     self.path.push((child, None));
                 }
-                Some(Shape::Struct { .. }) => vortex_bail!("nested columns are not supported yet"),
+                Some(Shape::Struct { fields, validity }) => {
+                    let child = match (column.path.get(visit.depth), validity) {
+                        (Some(field), _) => fields.get(field.0)?,
+                        (None, Some(validity)) => Arc::clone(validity),
+                        (None, None) => all_valid(visit.plan.rows),
+                    };
+                    vortex_ensure!(child.rows == visit.plan.rows, "a part of {:?} has {} rows, not {}", column.path, child.rows, visit.plan.rows);
+                    let child = Visit::new(child, visit.base, visit.depth + 1);
+                    self.path.push((child, None));
+                }
                 None => vortex_bail!("a plan with neither shape nor refinement"),
             }
         }

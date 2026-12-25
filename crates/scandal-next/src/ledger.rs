@@ -19,7 +19,7 @@ struct Inner {
     evidence: FxHashMap<(ConditionId, Kind), Consulted>,
     /// By set of open conditions: sum of the needed shares, and batches.
     waited: FxHashMap<SmallVec<[ConditionId; 4]>, (f64, f64)>,
-    /// Bytes and rows of leaves by field.
+    /// Bytes and rows of leaves by column.
     leaves: FxHashMap<usize, (u64, u64)>,
 }
 
@@ -82,11 +82,11 @@ impl Ledger {
         entry.nanos += nanos;
     }
 
-    /// Work per rejected row, counting a byte to read as a nanosecond.
-    pub fn rank(&self, condition: &Condition) -> f64 {
+    /// Work per rejected row, counting a byte to read of the columns it takes as a nanosecond.
+    pub fn rank(&self, condition: &Condition, takes: &[usize]) -> f64 {
         let inner = self.0.lock();
-        let bytes: f64 = condition.fields().iter()
-            .filter_map(|field| inner.leaves.get(&field.0))
+        let bytes: f64 = takes.iter()
+            .filter_map(|column| inner.leaves.get(column))
             .map(|&(bytes, rows)| bytes as f64 / rows.max(1) as f64)
             .sum();
         let (rows, rejected, nanos) = inner.filters.get(&condition.id()).map_or((0, 0, 0), |f| (f.rows, f.rejected, f.nanos));
@@ -132,7 +132,7 @@ impl Ledger {
         (needed + 0.5 * conditions.iter().map(kept).product::<f64>()) / (batches + 1.0)
     }
 
-    /// Bytes and rows of leaves that were found, by field.
+    /// Bytes and rows of leaves that were found, by column.
     pub fn leaves(&self, found: impl Iterator<Item = (usize, (usize, u64))>) {
         let mut inner = self.0.lock();
         for (field, (bytes, rows)) in found {

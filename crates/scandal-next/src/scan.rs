@@ -7,7 +7,6 @@ use std::sync::{Arc, OnceLock};
 use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::FxHashSet;
 use scandal::kernel::RowSet;
-use scandal::plan::FieldOrdinal;
 use vortex_array::dtype::{DType, FieldNames};
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
@@ -18,6 +17,7 @@ use crate::batch;
 use crate::condition::{ConditionId, Conditions};
 use crate::evidence::Recheck;
 use crate::explore::Explore;
+use crate::fields::{Column, Field, Path};
 use crate::known::Known;
 use crate::ledger::Ledger;
 use crate::plan::{Leaf, Need, Plan, Span};
@@ -27,8 +27,9 @@ use crate::resolve::Wave;
 
 pub struct Query {
     pub conditions: Arc<Conditions>,
-    /// Output columns, as ordinals of the root struct.
-    pub projection: Vec<FieldOrdinal>,
+    /// Output columns. A nested field is named after its last step, and is null wherever a struct
+    /// around it is.
+    pub projection: Vec<Path>,
     pub ordered: bool,
     pub limit: Option<u64>,
 }
@@ -126,10 +127,14 @@ pub(crate) struct Shared {
     /// Conditions that rows must pass. A dynamic condition is one only if it may guard another.
     required: Vec<bool>,
     pub has_dynamic: bool,
-    pub projection: Vec<FieldOrdinal>,
-    /// Projected fields and those of required conditions, ascending.
-    pub demanded: Vec<FieldOrdinal>,
-    pub names: FieldNames,
+    pub projection: Vec<Field>,
+    /// The fields of each condition, and the columns of these.
+    fields: Vec<(Vec<Field>, Vec<usize>)>,
+    pub columns: Vec<Column>,
+    /// Columns of projected fields.
+    pub projected: Vec<usize>,
+    /// The same with those of required conditions, ascending.
+    pub demanded: Vec<usize>,
     pub output_names: FieldNames,
     pub clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     workers: usize,
@@ -226,17 +231,27 @@ type Dropped = Vec<Entry>;
 
 impl Scan {
     pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Self> {
-        let DType::Struct(schema, nullability) = &plan.dtype else { vortex_bail!("a scan needs a struct root") };
+        let DType::Struct(_, nullability) = &plan.dtype else { vortex_bail!("a scan needs a struct root") };
         vortex_ensure!(!bool::from(*nullability), "a nullable root struct is not supported yet");
         let conditions = query.conditions;
         let guards = conditions.iter().filter(|c| !c.is_dynamic()).map(|c| c.must_follow().end).max().unwrap_or(0);
         let required: Vec<_> = conditions.iter().map(|c| !c.is_dynamic() || c.id().0 < guards).collect();
-        let mut demanded = query.projection.clone();
-        demanded.extend(conditions.iter().zip(&required).filter(|(_, required)| **required).flat_map(|(c, _)| c.fields()));
+        let mut columns = vec![];
+        let mut resolve = |paths: &[Path]| -> VortexResult<(Vec<Field>, Vec<usize>)> {
+            vortex_ensure!(paths.iter().all(|path| !path.is_empty()), "the root itself is not a field");
+            let fields = paths.iter().map(|path| Field::new(&plan.dtype, path, &mut columns)).collect::<VortexResult<Vec<_>>>()?;
+            let mut takes: Vec<_> = fields.iter().flat_map(|field| &field.columns).copied().collect();
+            takes.sort_unstable();
+            takes.dedup();
+            Ok((fields, takes))
+        };
+        let (projection, projected) = resolve(&query.projection)?;
+        let fields = conditions.iter().map(|c| resolve(c.fields())).collect::<VortexResult<Vec<_>>>()?;
+        let mut demanded = projected.clone();
+        demanded.extend(fields.iter().zip(&required).filter(|(_, required)| **required).flat_map(|((_, takes), _)| takes));
         demanded.sort_unstable();
         demanded.dedup();
-        vortex_ensure!(demanded.last().is_none_or(|field| field.0 < schema.nfields()), "projection of an unknown field");
-        let names = schema.names().clone();
+        let output_names = projection.iter().map(|field| field.name(&plan.dtype)).collect::<VortexResult<_>>()?;
         let remaining = query.limit.unwrap_or(u64::MAX);
         let rows = plan.rows;
         let mut state = State {
@@ -260,10 +275,12 @@ impl Scan {
             has_dynamic: conditions.iter().any(|c| c.is_dynamic()),
             conditions,
             required,
-            output_names: query.projection.iter().map(|field| names[field.0].clone()).collect(),
-            projection: query.projection,
+            output_names,
+            projection,
+            fields,
+            columns,
+            projected,
             demanded,
-            names,
             clock: config.clock,
             workers: config.workers.max(1),
             memory: config.memory,
@@ -422,6 +439,9 @@ impl Grant {
 
 impl Shared {
     pub fn must_run(&self, id: ConditionId) -> bool { self.required[id.0 as usize] }
+    pub fn fields(&self, id: ConditionId) -> &[Field] { &self.fields[id.0 as usize].0 }
+    /// Columns of the fields of a condition.
+    pub fn takes(&self, id: ConditionId) -> &[usize] { &self.fields[id.0 as usize].1 }
     pub fn epoch(&self) -> u64 { if self.has_dynamic { self.conditions.iter().map(|c| c.generation()).sum() } else { 0 } }
     pub fn visited(&self) { self.nodes.fetch_add(1, Relaxed); }
     pub fn batch_rows(&self) -> u64 { self.expect_rows(self.batch_rows.load(Relaxed)) }

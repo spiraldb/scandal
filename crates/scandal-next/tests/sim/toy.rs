@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use parking_lot::Mutex;
-use scandal::plan::{FieldOrdinal, RowSet};
+use scandal::plan::RowSet;
 use scandal_next::condition::{Zone, ZoneTable};
 use scandal_next::plan::*;
 use smallvec::{SmallVec, smallvec};
@@ -81,7 +81,7 @@ pub struct Options {
     pub open: Vec<bool>,
     pub group_rows: usize,
     pub even_groups: bool,
-    pub columns: [ColumnOptions; 6],
+    pub columns: [ColumnOptions; COLUMNS],
     pub deletes: Place,
     pub deletes_on_groups: bool,
     /// One row in this many is deleted.
@@ -185,6 +185,7 @@ impl Out {
             None => self.u(0),
             Some(V::I(v)) => self.u(1).u(*v as u64),
             Some(V::F(v)) => self.u(2).u(*v),
+            Some(V::T(_)) => unreachable!("columns hold no structs"),
             Some(V::S(s)) => {
                 self.u(3).u(s.len() as u64);
                 self.0.extend(s.as_bytes());
@@ -243,6 +244,7 @@ fn scalar(v: V) -> Scalar {
         V::I(v) => v.into(),
         V::F(v) => f64::from_bits(v).into(),
         V::S(v) => v.as_str().into(),
+        V::T(_) => unreachable!("columns hold no structs"),
     }
 }
 
@@ -445,6 +447,8 @@ fn chunk(
         pages.push(object.push(out.0, o.pad));
     }
     footer.span((chunk, object.len - chunk));
+    // The plan of a struct that is never null may leave its validity out.
+    footer.u((field >= LEAVES && values.iter().all(|v| *v == Some(V::I(1))) && rng.one_in(2)).into());
     footer.span(dict_span.unwrap_or_default());
     footer.u(match o.dict { Dict::None => 0, Dict::Hidden => 1, Dict::Likely => 2, Dict::Declared => 3 });
     footer.u(match o.values { Offered::Nowhere => 0, Offered::Group => 1, Offered::Column => 2 }).u(o.superset.into());
@@ -556,12 +560,7 @@ fn evidence(cells: Vec<Option<Cell<ZoneTable>>>) -> Vec<Evidence> {
         return vec![];
     }
     let cells: ZoneCells = Arc::new(cells);
-    vec![Evidence::Zones(Arc::new(move |path: &FieldPath| cells[root_field(path)].clone()))]
-}
-
-fn root_field(path: &FieldPath) -> usize {
-    let [FieldOrdinal(field)] = path else { panic!("{path:?} from the root") };
-    *field
+    vec![Evidence::Zones(Arc::new(move |path: &FieldPath| cells[leaf_at(path)?].clone()))]
 }
 
 /// The dictionary of a chunk as an array.
@@ -585,6 +584,8 @@ struct Chunk {
     group: u32,
     field: u32,
     rows: u64,
+    /// All of it is true.
+    unused: bool,
     bytes: Span,
     dict: Option<Cell<Vec<V>>>,
     dict_mode: u64,
@@ -612,8 +613,9 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
     for (g, &end) in row_ends.iter().enumerate() {
         let rows = end - if g == 0 { 0 } else { row_ends[g - 1] };
         let (mut chunks, mut zones) = (vec![], vec![]);
-        for field in 0..6_u32 {
+        for field in 0..COLUMNS as u32 {
             let bytes = s.span(file, r.span());
+            let unused = r.u() == 1;
             let dict = r.span();
             let dict_mode = r.u();
             let (offered, superset) = (r.u(), r.u() == 1);
@@ -646,6 +648,7 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
                 group: g as u32,
                 field,
                 rows,
+                unused,
                 bytes,
                 dict,
                 dict_mode,
@@ -658,14 +661,14 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
         }
         groups.push((rows, chunks, zones));
     }
-    let codecs: Vec<_> = (0..6)
+    let codecs: Vec<_> = (0..COLUMNS)
         .map(|field| {
             let dicts = groups.iter().map(|(_, chunks, _)| chunks[field].0.dict.clone()).collect();
             Arc::new(ToyCodec { shared: Arc::clone(s), file, field: field as u32, dicts })
         })
         .collect();
     let mut zones = vec![];
-    for field in 0..6 {
+    for field in 0..COLUMNS {
         zones.push(match placed(&mut r, file) {
             Placed::Absent => None,
             Placed::Resident(bytes) => Some(Cell::ready(zone_table(s, field, Arc::clone(&row_ends), &bytes)?)),
@@ -708,15 +711,7 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
     );
     let children = Children::new(move |g| {
         let group = &groups[g];
-        let (all, chunks) = (Arc::clone(&groups), Arc::clone(&groups));
-        let mut plan = Plan::structure(group.rows, root_dtype(), Children::new(move |field| Ok(Arc::new(all[g].chunks[field].plan()))));
-        let values = move |path: &FieldPath| {
-            let (cell, _) = chunks[g].chunks[root_field(path)].values.as_ref().filter(|(_, own)| !own)?;
-            Some(cell.clone())
-        };
-        plan.evidence = evidence(group.zones.clone());
-        // Either may help the other, so the order must not matter.
-        plan.evidence.insert(g % 2 * plan.evidence.len(), Evidence::Values(Arc::new(values)));
+        let mut plan = node(&groups, g, None);
         plan.deletes = group.deletes.clone();
         Ok(Arc::new(plan))
     });
@@ -725,6 +720,37 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
     plan.deletes = file_deletes;
     vortex_ensure!(plan.rows == rows, "row groups do not cover the file");
     Ok(Arc::new(plan))
+}
+
+/// A field of a row group, or all of it.
+fn node(groups: &Arc<Vec<Group>>, g: usize, field: Option<usize>) -> Plan {
+    let group = &groups[g];
+    if let Some(field) = field.filter(|field| *field < LEAVES) {
+        return group.chunks[field].plan();
+    }
+    let all = Arc::clone(groups);
+    let children = Children::new(move |i| Ok(Arc::new(node(&all, g, Some(parts(field)[i])))));
+    let dtype = field.map_or_else(root_dtype, field_dtype);
+    let mut plan = Plan::structure(group.rows, dtype.clone(), children);
+    if let Some(validity) = field.and_then(|field| group.chunks.get(field)).filter(|chunk| !chunk.unused) {
+        plan = plan.with_validity(Arc::new(validity.plan()));
+    }
+    // Groups differ in which struct on the way to a field has its evidence.
+    let above = field.map_or(vec![], path);
+    let here = move |below: &FieldPath| {
+        let whole = [&above, below].concat();
+        leaf_at(&whole).filter(|_| (g % 3).min(whole.len() - 1) == above.len())
+    };
+    let (all, at) = (Arc::clone(groups), here.clone());
+    let zones = Evidence::Zones(Arc::new(move |path| all[g].zones[at(path)?].clone()));
+    let all = Arc::clone(groups);
+    let values = Evidence::Values(Arc::new(move |path| {
+        let (cell, _) = all[g].chunks[here(path)?].values.as_ref().filter(|(_, own)| !own)?;
+        Some(cell.clone())
+    }));
+    // Either may help the other, so the order must not matter.
+    plan.evidence = if g % 2 == 0 { vec![values, zones] } else { vec![zones, values] };
+    if field.is_some() && g % 5 == 1 { Plan::unopened(group.rows, dtype, Cell::ready(Arc::new(plan))) } else { plan }
 }
 
 fn page_zones(
@@ -776,7 +802,7 @@ impl Chunk {
             }
         }
         let leaf = Leaf { part: self.group << 16 | page, inputs, likely, codec: self.codec.clone().unwrap() };
-        Plan::leaf(rows, field_dtype(self.field as usize), leaf)
+        Plan::leaf(rows, column_dtype(self.field as usize), leaf)
     }
 
     fn plan(&self) -> Plan {
@@ -806,7 +832,7 @@ impl Chunk {
             };
             Ok(Arc::new(chunk.leaf(page as u32, pages.row_ends[page] - at(&pages.row_ends), bytes)))
         });
-        Plan::concat(field_dtype(self.field as usize), row_ends, children)
+        Plan::concat(column_dtype(self.field as usize), row_ends, children)
     }
 }
 

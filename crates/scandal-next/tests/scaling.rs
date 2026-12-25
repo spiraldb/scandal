@@ -130,7 +130,7 @@ fn scan(plan: &Arc<Plan>, data: &Arc<Vec<ByteBuffer>>, threads: usize, host: Hos
     };
     let query = Query {
         conditions: Arc::new(Conditions::compile(&root(), None, &session).unwrap()),
-        projection: (0..COLUMNS).map(FieldOrdinal).collect(),
+        projection: (0..COLUMNS).map(|field| FieldOrdinal(field).into()).collect(),
         ordered: host == Host::Ordered,
         limit: None,
     };

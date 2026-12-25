@@ -154,8 +154,10 @@ pub struct Plan {
 pub enum Shape {
     /// Children partition the rows in order.
     Concat { row_ends: Arc<[u64]>, children: Children },
-    /// One child per field, all over this node's rows.
-    Struct { fields: Children },
+    /// One child per field, all over this node's rows, and so is `validity`: true where the struct is
+    /// not null. Without it no row is null, whatever the type says. What a child holds where the struct
+    /// is null means nothing. A field that is a struct has this shape too, and is never one leaf.
+    Struct { fields: Children, validity: Option<Arc<Plan>> },
     Leaf(Leaf),
 }
 
@@ -203,7 +205,8 @@ pub struct Piece {
 pub type FieldPath = [FieldOrdinal];
 
 /// Data about the values of a field in a node's rows. What it says about a condition is not the
-/// format's business. None if there is nothing for the field.
+/// format's business. None if there is nothing for the field. Below a nullable struct they may count
+/// the values that a child holds where the struct is null.
 #[non_exhaustive]
 pub enum Evidence {
     Zones(Arc<dyn Fn(&FieldPath) -> Option<Cell<ZoneTable>> + Send + Sync>),
@@ -221,7 +224,12 @@ impl Plan {
     pub fn concat(dtype: DType, row_ends: Arc<[u64]>, children: Children) -> Self {
         Self::new(row_ends.last().copied().unwrap_or(0), dtype, Some(Shape::Concat { row_ends, children }))
     }
-    pub fn structure(rows: u64, dtype: DType, fields: Children) -> Self { Self::new(rows, dtype, Some(Shape::Struct { fields })) }
+    pub fn structure(rows: u64, dtype: DType, fields: Children) -> Self { Self::new(rows, dtype, Some(Shape::Struct { fields, validity: None })) }
+    /// Of a struct: booleans that are never null.
+    pub fn with_validity(mut self, plan: Arc<Plan>) -> Self {
+        if let Some(Shape::Struct { validity, .. }) = &mut self.shape { *validity = Some(plan) }
+        self
+    }
     /// Nothing is known but the type and the number of rows until `refine` has been read.
     pub fn unopened(rows: u64, dtype: DType, refine: Cell<Arc<Plan>>) -> Self { Self::new(rows, dtype, None).with_refine(refine) }
 

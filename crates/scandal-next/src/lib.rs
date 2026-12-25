@@ -4,6 +4,7 @@ mod batch;
 pub mod condition;
 mod evidence;
 mod explore;
+pub mod fields;
 mod known;
 mod ledger;
 pub mod plan;

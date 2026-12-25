@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use super::*;
 
 /// Every read of a scan that drains without failures, and its rows.
-fn traced(scan: &Scan) -> (Vec<Vec<i64>>, Vec<Span>) {
+pub fn traced(scan: &Scan) -> (Vec<Vec<i64>>, Vec<Span>) {
     let reads = RefCell::new(vec![]);
     let rows = drain(scan, |read| { reads.borrow_mut().push(read.span); false }).unwrap();
     (rows, reads.into_inner())
@@ -38,7 +38,7 @@ fn a_column_that_only_a_proven_condition_reads_is_not_opened() {
     let mut plan = structure(vec![leaf(&inner, 0, 0, 1000), leaf(&inner, 1, 0, 1000)]);
     let unopened = Plan::unopened(1000, int(), Cell::new(vec![metadata(0, 4096)], move |_| Ok(Step::Ready(Arc::new(leaf(&inner, 0, 0, 1000)), 8))));
     let fields = vec![Arc::new(unopened), Arc::new(leaf(&plain(), 1, 0, 1000))];
-    plan.shape = Some(Shape::Struct { fields: Children::resident(fields) });
+    plan.shape = Some(Shape::Struct { fields: Children::resident(fields), validity: None });
     plan.evidence = evidence(vec![(0, Cell::ready(zones(0, 0, 1000, 1000)))]);
     let (rows, reads) = traced(&open(plan, Setup { filter: Some(gte(col("a"), 0)), projection: vec![1], ..Default::default() }));
     same(rows, expect(1000, &[1], |_| true));

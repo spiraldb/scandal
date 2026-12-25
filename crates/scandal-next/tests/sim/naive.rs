@@ -7,8 +7,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use scandal::plan::{FieldOrdinal, RowSet};
+use scandal::plan::RowSet;
 use scandal_next::condition::{Conditions, ZoneTable};
+use scandal_next::fields::Path;
 use scandal_next::plan::*;
 use scandal_next::scan::{Batch, Progress, Read, ReadId, Stats, Wake};
 use vortex_array::arrays::StructArray;
@@ -51,9 +52,14 @@ impl State {
     fn wake_all(&mut self) { (0..std::mem::take(&mut self.idle)).for_each(|_| self.wake.as_ref().unwrap()(Wake::Step)) }
 }
 
+/// What a node describes. The root is no field.
+#[derive(Clone, Copy)]
+enum Of { Field(Option<usize>), Validity(usize) }
+
 /// Whole-plan contents, in root rows.
 struct Found {
-    columns: Vec<Column>,
+    /// As stored.
+    table: Table,
     deleted: RowSet,
     /// First row, and the tables of every field that has one.
     zones: Vec<(u64, Vec<(usize, Arc<ZoneTable>)>)>,
@@ -69,16 +75,11 @@ impl Naive {
 
     fn finish(&self, mut found: Found, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let rows = self.plan.rows as usize;
-        assert!(found.columns.iter().all(|c| c.len() == rows), "rows of every column");
+        found.table.rows = rows;
+        assert!(found.table.columns.iter().all(|c| c.len() == rows), "rows of every column");
         let mut keep: Vec<_> = (0..rows).filter(|&r| !found.deleted.contains(r as u64)).collect();
         for condition in self.conditions.iter() {
-            let input = StructArray::try_new(
-                FieldNames::from(NAMES),
-                (0..6).map(|f| array(f, keep.iter().map(|&r| found.columns[f][r].clone()))).collect::<Vec<_>>(),
-                keep.len(),
-                Validity::NonNullable,
-            )?
-            .into_array();
+            let input = found.table.stored(None, &keep);
             let mask = condition.filter(&input, ctx)?;
             if !condition.is_dynamic() {
                 check_proofs(condition, &found, &keep, &mask, ctx)?;
@@ -86,13 +87,8 @@ impl Naive {
             keep = keep.into_iter().zip(mask.iter()).filter(|x| x.1).map(|x| x.0).collect();
         }
         keep.truncate(self.limit.map_or(usize::MAX, |l| l as usize));
-        let columns = self.projection.iter().map(|&f| {
-            let column = std::mem::take(&mut found.columns[f]);
-            let out = array(f, keep.iter().map(|&r| column[r].clone()));
-            found.columns[f] = column;
-            out
-        });
-        let names: FieldNames = self.projection.iter().map(|&f| NAMES[f]).collect();
+        let columns = self.projection.iter().map(|&f| found.table.seen(f, &keep));
+        let names: FieldNames = self.projection.iter().map(|&f| name(f)).collect();
         Ok(StructArray::try_new(names, columns.collect::<Vec<_>>(), keep.len(), Validity::NonNullable)?.into_array())
     }
 }
@@ -105,7 +101,8 @@ fn check_proofs(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<()> {
     for (base, tables) in &found.zones {
-        let tables: Vec<_> = tables.iter().map(|(f, t)| (FieldOrdinal(*f), &**t)).collect();
+        let paths: Vec<Path> = tables.iter().map(|(f, _)| (&path(*f)[..]).into()).collect();
+        let tables: Vec<_> = paths.iter().zip(tables).map(|(path, (_, t))| (path, &**t)).collect();
         let proof = condition.prove(&tables, ctx)?;
         for (&row, hit) in rows.iter().zip(mask.iter()) {
             let Some(row) = (row as u64).checked_sub(*base) else { continue };
@@ -114,10 +111,10 @@ fn check_proofs(
         }
     }
     for (span, field, array) in &found.values {
-        let held = &found.columns[*field][span.clone()];
+        let held = &found.table.columns[*field][span.clone()];
         let entries = values(array, ctx);
         assert!(held.iter().flatten().all(|value| entries.contains(&Some(value.clone()))), "a value of field {field} is not in its set");
-        if condition.decided_by() != Some(FieldOrdinal(*field)) {
+        if condition.decided_by().is_none_or(|decides| decides[..] != path(*field)) {
             continue;
         }
         let not_null = held.iter().all(Option::is_some);
@@ -188,8 +185,16 @@ impl State {
         Ok(self.cell(&*cell.erase())?.map(|v| v.downcast().expect("cell type")))
     }
 
-    fn walk(&mut self, plan: &Plan, base: u64, field: Option<usize>, fine: bool, out: &mut Found, ctx: &mut ExecutionCtx) -> VortexResult<()> {
-        assert_eq!(plan.dtype, field.map_or_else(root_dtype, field_dtype));
+    fn walk(&mut self, plan: &Plan, base: u64, of: Of, fine: bool, out: &mut Found, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+        // Fields as the node sees them.
+        let (dtype, above) = match of {
+            Of::Field(None) => (root_dtype(), vec![]),
+            Of::Field(Some(field)) => (field_dtype(field), path(field)),
+            Of::Validity(field) => (column_dtype(field), vec![]),
+        };
+        assert_eq!(plan.dtype, dtype);
+        let seen = |field: usize| Some((field, path(field).strip_prefix(&above[..])?.to_vec()));
+        let paths: Vec<_> = (0..LEAVES).filter(|_| matches!(of, Of::Field(_))).filter_map(seen).collect();
         if let Some(cell) = &plan.deletes {
             match self.typed(cell)? {
                 Some(rows) => {
@@ -200,8 +205,7 @@ impl State {
             }
         }
         for evidence in &plan.evidence {
-            // Fields as the node sees them.
-            let paths = field.map_or_else(|| (0..6).map(|f| (f, vec![FieldOrdinal(f)])).collect(), |f| vec![(f, vec![])]);
+            let paths = paths.clone();
             let zones = match evidence {
                 Evidence::Zones(zones) => zones,
                 Evidence::Values(values) => {
@@ -237,7 +241,7 @@ impl State {
             match self.typed(refine)? {
                 Some(finer) => {
                     assert_eq!(finer.rows, plan.rows);
-                    return self.walk(&finer, base, field, fine, out, ctx);
+                    return self.walk(&finer, base, of, fine, out, ctx);
                 }
                 None => {
                     out.complete = false;
@@ -246,11 +250,17 @@ impl State {
             }
         }
         match plan.shape.as_ref().expect("a shape or a refinement") {
-            Shape::Struct { fields } => {
-                for f in 0..6 {
-                    let child = fields.get(f)?;
+            Shape::Struct { fields, validity } => {
+                let Of::Field(field) = of else { panic!("the validity of a struct is no struct") };
+                match (field.filter(|field| *field < COLUMNS), validity) {
+                    (Some(field), Some(validity)) => self.walk(validity, base, Of::Validity(field), fine, out, ctx)?,
+                    (Some(field), None) => out.table.columns[field].extend((0..plan.rows).map(|_| Some(V::I(1)))),
+                    (None, validity) => assert!(validity.is_none()),
+                }
+                for (i, &f) in parts(field).iter().enumerate() {
+                    let child = fields.get(i)?;
                     assert_eq!(child.rows, plan.rows);
-                    self.walk(&child, base, Some(f), fine, out, ctx)?;
+                    self.walk(&child, base, Of::Field(Some(f)), fine, out, ctx)?;
                 }
             }
             Shape::Concat { row_ends, children } => {
@@ -262,19 +272,19 @@ impl State {
                     if let (Some(Shape::Leaf(leaf)), None) = (&child.shape, &child.refine) {
                         leaves.push((leaf.clone(), child.rows));
                     } else {
-                        self.walk(&child, base + start, field, fine, out, ctx)?;
+                        self.walk(&child, base + start, of, fine, out, ctx)?;
                     }
                     start = end;
                 }
-                self.leaves(&leaves, field, out, ctx)?;
+                self.leaves(&leaves, of, out, ctx)?;
             }
-            Shape::Leaf(leaf) => self.leaves(&[(leaf.clone(), plan.rows)], field, out, ctx)?,
+            Shape::Leaf(leaf) => self.leaves(&[(leaf.clone(), plan.rows)], of, out, ctx)?,
         }
         Ok(())
     }
 
     /// One decode call for the whole run, with leaves split so that a run repeats one.
-    fn leaves(&mut self, leaves: &[(Leaf, u64)], field: Option<usize>, out: &mut Found, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+    fn leaves(&mut self, leaves: &[(Leaf, u64)], of: Of, out: &mut Found, ctx: &mut ExecutionCtx) -> VortexResult<()> {
         let Some((first, _)) = leaves.first() else { return Ok(()) };
         let mut run = vec![];
         for (leaf, rows) in leaves {
@@ -296,7 +306,11 @@ impl State {
             }
         }
         let decoded = if out.complete { values(&first.codec.decode(&run, ctx)?, ctx) } else { vec![] };
-        out.columns[field.expect("leaves are fields")].extend(decoded);
+        let column = match of {
+            Of::Field(field) => field.filter(|field| *field < LEAVES).expect("leaves are fields"),
+            Of::Validity(field) => field,
+        };
+        out.table.columns[column].extend(decoded);
         Ok(())
     }
 }
@@ -311,8 +325,8 @@ impl Engine for Naive {
             state.idle += 1;
             return Ok(Progress::Idle);
         }
-        let mut found = Found { columns: vec![vec![]; 6], deleted: RowSet::from_ranges([]), zones: vec![], values: vec![], complete: true };
-        state.walk(&self.plan, 0, None, self.refine, &mut found, ctx)?;
+        let mut found = Found { table: Table { rows: 0, columns: vec![vec![]; COLUMNS] }, deleted: RowSet::from_ranges([]), zones: vec![], values: vec![], complete: true };
+        state.walk(&self.plan, 0, Of::Field(None), self.refine, &mut found, ctx)?;
         if !found.complete {
             return Ok(Progress::Continue);
         }
