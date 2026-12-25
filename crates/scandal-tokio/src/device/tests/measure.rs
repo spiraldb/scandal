@@ -23,8 +23,8 @@ fn local(file: &File, askers: usize, bare: bool) -> (u64,u64,u64) {
     for i in (0..N).step_by(TURN) {
         let reads = core().issue((i..i+TURN).map(|j| {
             let at = offset(j);
-            (Span::new(&source,at..at+SIZE as u64),0,Test)
-        }),None,0);
+            (Span::new(&source,at..at+SIZE as u64),Test)
+        }), |_| false, 0);
         assert_eq!(reads.len(), TURN);
         lanes[i/TURN % askers].push(reads);
     }
