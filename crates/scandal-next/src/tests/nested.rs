@@ -85,15 +85,15 @@ fn all_nan_below_nullable() {
 }
 
 struct Alternating;
-impl Codec for Alternating {
-    fn open(&self, _: u32, _: &Inputs) -> VortexResult<Step<Opened>> { Ok(Step::Ready(Arc::new(()), 0)) }
-    fn decode(&self, _: &[Piece], _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+impl ErasedCodec for Alternating {
+    fn open_erased(&self, _: u32, _: u32, _: &Inputs) -> VortexResult<Step<Opened>> { Ok(Step::Ready(Arc::new(()), 0)) }
+    fn decode_erased(&self, _: &[Piece], _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         Ok(BoolArray::from_iter([false, true]).into_array())
     }
 }
 
-fn validity(codec: Arc<dyn Codec>, rows: u64) -> Plan {
-    Plan::leaf(rows, DType::Bool(Nullability::NonNullable), Leaf { part: 0, inputs: smallvec![], likely: smallvec![], codec })
+fn validity(codec: Arc<dyn ErasedCodec>, rows: u64) -> Plan {
+    Plan::leaf(rows, DType::Bool(Nullability::NonNullable), Leaf { layout: 0, part: 0, inputs: smallvec![], likely: smallvec![], codec })
 }
 
 fn pair() -> Plan {
@@ -147,7 +147,7 @@ fn null_test_skips_bad_payload() {
 
 #[test]
 fn pruned_pages_are_released() {
-    let codec: Arc<dyn Codec> = Arc::new(Alternating);
+    let codec: Arc<dyn ErasedCodec> = Arc::new(Alternating);
     let pages = Plan::concat(DType::Bool(Nullability::NonNullable), (1..=100).collect(), Children::new(move |_| {
         assert!(Arc::strong_count(&codec) < 5, "retained validity pages");
         Ok(Arc::new(validity(codec.clone(), 1)))

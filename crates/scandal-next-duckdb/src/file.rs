@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use scandal_duckdb_format::{DuckDbColumnSegments, DuckDbSegmentDesc};
-use scandal_next::plan::{Cell, Children, Evidence, Need, Plan, Step};
+use scandal_duckdb_format::DuckDbSegmentDesc;
+use scandal_next::plan::{Cell, Children, Evidence, Plan, Step};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use crate::column::Column;
@@ -46,16 +46,13 @@ fn column(table: &Arc<Table>, ordinal: usize, column: usize) -> VortexResult<Pla
         let weight = (segments.data.len() + segments.validity.len()) * size_of::<DuckDbSegmentDesc>();
         Ok((segments, weight))
     })?;
-    let of = vec![Need::Value(segments.erase())];
     let owner = Arc::clone(table);
-    let zones = Cell::new(of.clone(), move |inputs| {
-        let segments = inputs.value::<Arc<DuckDbColumnSegments>>(0);
+    let zones = Cell::read(segments.clone(), move |segments| {
         let zones = stats::zones(&owner, column, &segments)?;
         Ok(Step::Ready(zones, segments.data.len() * 64))
     });
     let owner = Arc::clone(table);
-    let refine = Cell::new(of, move |inputs| {
-        let segments = inputs.value::<Arc<DuckDbColumnSegments>>(0);
+    let refine = Cell::read(segments.clone(), move |segments| {
         let covered: u64 = segments.data.iter().map(|segment| segment.tuple_count).sum();
         vortex_ensure!(covered == rows, "DuckDB segments hold {covered} rows, not {rows}");
         let weight = segments.data.len() * size_of::<Plan>();

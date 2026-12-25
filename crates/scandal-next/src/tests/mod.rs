@@ -57,15 +57,15 @@ struct Plain {
     panic_at: Option<i64>,
 }
 
-impl Codec for Plain {
-    fn open(&self, _: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
+impl ErasedCodec for Plain {
+    fn open_erased(&self, _: u32, _: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
         (0..self.spin).for_each(|_| std::hint::spin_loop());
         let values: Vec<i64> = inputs.bytes(0).chunks_exact(8).map(|v| i64::from_le_bytes(v.try_into().unwrap())).collect();
         assert!(!self.panic_at.is_some_and(|at| values.contains(&at)), "codec panic");
         let weight = values.len() * 8 * self.inflate.max(1);
         Ok(Step::Ready(Arc::new(values), weight))
     }
-    fn decode(&self, run: &[Piece], _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    fn decode_erased(&self, run: &[Piece], _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let mut out = vec![];
         for piece in run {
             let values = piece.opened.downcast_ref::<Vec<i64>>().unwrap();
@@ -77,12 +77,12 @@ impl Codec for Plain {
     }
 }
 
-fn plain() -> Arc<dyn Codec> { Arc::new(Plain::default()) }
+fn plain() -> Arc<dyn ErasedCodec> { Arc::new(Plain::default()) }
 
 fn span(field: usize, start: u64, rows: u64) -> Span { Span { object: field as u32, offset: start * 8, len: (rows * 8) as u32 } }
 
-fn leaf(codec: &Arc<dyn Codec>, field: usize, start: u64, rows: u64) -> Plan {
-    let leaf = Leaf { part: 0, inputs: smallvec![Need::Bytes(span(field, start, rows))], likely: smallvec![], codec: Arc::clone(codec) };
+fn leaf(codec: &Arc<dyn ErasedCodec>, field: usize, start: u64, rows: u64) -> Plan {
+    let leaf = Leaf { layout: 0, part: 0, inputs: smallvec![Need::Bytes(span(field, start, rows))], likely: smallvec![], codec: Arc::clone(codec) };
     Plan::leaf(rows, int(), leaf)
 }
 
@@ -129,7 +129,7 @@ fn evidence(tables: Vec<(usize, Cell<ZoneTable>)>) -> Vec<Evidence> {
 fn own(table: Cell<ZoneTable>) -> Vec<Evidence> { vec![Evidence::zones(table)] }
 
 /// Pages that end at `first` and then every `page` rows.
-fn staggered(codec: &Arc<dyn Codec>, field: usize, start: u64, rows: u64, first: u64, page: u64) -> Plan {
+fn staggered(codec: &Arc<dyn ErasedCodec>, field: usize, start: u64, rows: u64, first: u64, page: u64) -> Plan {
     let ends: Arc<[u64]> = (0..).map(|i| first + i * page).take_while(|&end| end < rows).chain([rows]).collect();
     let (codec, cuts) = (Arc::clone(codec), Arc::clone(&ends));
     let children = Children::new(move |i| {
@@ -139,7 +139,7 @@ fn staggered(codec: &Arc<dyn Codec>, field: usize, start: u64, rows: u64, first:
     Plan::concat(int(), ends, children)
 }
 
-fn pages(codec: &Arc<dyn Codec>, field: usize, start: u64, rows: u64, page: u64, zoned: bool) -> Plan {
+fn pages(codec: &Arc<dyn ErasedCodec>, field: usize, start: u64, rows: u64, page: u64, zoned: bool) -> Plan {
     let mut plan = staggered(codec, field, start, rows, page, page);
     if zoned {
         plan.evidence = own(Cell::ready(zones(field, start, rows, page)));
@@ -406,4 +406,25 @@ fn a_tightening_bound_excludes_later_pages() {
     }
     assert!((1500..70_000).contains(&rows), "{rows}");
     assert!(scan.stats().bytes_read < 2_000_000, "{:?}", scan.stats());
+}
+
+#[test]
+fn whole_array_reuses_opening_and_filters_in_slice_coordinates() {
+    let descriptor = span(0, 0, 1);
+    let leaf = Leaf::array((Some(Cell::ready(10i64)), vec![None, Some(descriptor), None]), |(base, data)| {
+        let offset = *base.unwrap();
+        let values = data.flat_map(|buffer| match buffer {
+            Some(bytes) => vec![offset, i64::from(bytes[0]), offset + 2, offset + 3],
+            None => vec![-1],
+        });
+        Ok(PrimitiveArray::from_iter(values.collect::<Vec<_>>()).into_array())
+    });
+    assert_eq!(leaf.inputs().len(), 2);
+    let inputs = [Input::Value(Arc::new(10i64)), Input::Bytes(ByteBuffer::from(vec![11u8]))];
+    let Step::Ready(opened, _) = leaf.open(&Inputs(&inputs)).unwrap() else { unreachable!() };
+    let mut ctx = ExecutionCtx::new(session());
+    let first = Piece { opened: opened.clone(), rows: 1..5, mask: vortex_mask::Mask::from_indices(4, [0, 2]) };
+    let second = Piece { opened, rows: 4..6, mask: vortex_mask::Mask::new_true(2) };
+    let selected = leaf.codec.decode_erased(&[first, second], &mut ctx).unwrap();
+    assert_eq!(selected.execute::<PrimitiveArray>(&mut ctx).unwrap().as_slice::<i64>(), &[10, 12, 13, -1]);
 }

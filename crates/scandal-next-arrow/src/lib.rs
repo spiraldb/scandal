@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use arrow_ipc::{Block, Endianness, Message, root_as_footer, root_as_message};
 use arrow_schema::DataType;
-use scandal_next::plan::{Cell, Children, Need, Plan, Span, Step};
+use scandal_next::plan::{Cell, Children, Plan, Span, Step};
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
@@ -22,28 +22,27 @@ use layout::Layout;
 pub fn open(object: u32, size: u64, session: VortexSession) -> VortexResult<Cell<Arc<Plan>>> {
     vortex_ensure!(size >= 16, "short IPC file");
     let trailer = Span { object, offset: size - 10, len: 10 };
-    Ok(Cell::new(vec![Need::Bytes(trailer)], move |inputs| {
-        let end = inputs.bytes(0);
+    Ok(Cell::read((trailer, Vec::<Span>::new()), move |(end, mut inputs)| {
         vortex_ensure!(end.get(4..) == Some(b"ARROW1"), "bad IPC trailer");
         let (size_bytes, _) = end.split_first_chunk::<4>().ok_or_else(|| vortex_err!("short trailer"))?;
         let len = u32::from_le_bytes(*size_bytes);
         vortex_ensure!(len > 0 && u64::from(len) <= size - 16, "bad IPC footer length");
         let offset = trailer.offset - u64::from(len);
-        if inputs.len() == 1 {
-            return Ok(Step::More(vec![Need::Bytes(Span { object, offset, len })]));
-        }
-        let footer = root_as_footer(inputs.bytes(1)).map_err(|e| vortex_err!("{e}"))?;
+        let Some(bytes) = inputs.next() else {
+            return Ok(Step::More(vec![Span { object, offset, len }]));
+        };
+        let footer = root_as_footer(bytes).map_err(|e| vortex_err!("{e}"))?;
         let dictionaries = footer.dictionaries().into_iter().flatten();
         let records = footer.recordBatches().into_iter().flatten();
         let blocks: Vec<_> = dictionaries.chain(records).collect();
-        if inputs.len() == 2 && !blocks.is_empty() {
+        if inputs.len() == 0 && !blocks.is_empty() {
             let mut needs = Vec::with_capacity(blocks.len());
             for block in blocks {
                 let start = block.offset();
                 let meta = block.metaDataLength();
                 vortex_ensure!(start >= 6 && meta > 4 && block.bodyLength() >= 0
                     && start as u128 + meta as u128 + block.bodyLength() as u128 <= offset as u128, "bad IPC block");
-                needs.push(Need::Bytes(Span { object, offset: start as u64, len: meta as u32 }));
+                needs.push(Span { object, offset: start as u64, len: meta as u32 });
             }
             return Ok(Step::More(needs));
         }
@@ -58,8 +57,8 @@ pub fn open(object: u32, size: u64, session: VortexSession) -> VortexResult<Cell
         let mut ends = Vec::new();
         let mut rows = 0u64;
         let mut weight = len as usize;
-        for (i, block) in blocks.into_iter().enumerate() {
-            let header = message(block, inputs.bytes(i + 2))?;
+        for (i, (block, bytes)) in blocks.into_iter().zip(inputs).enumerate() {
+            let header = message(block, bytes)?;
             weight += block.metaDataLength() as usize;
             if i < footer.dictionaries().map_or(0, |d| d.len()) {
                 let dict = header.header_as_dictionary_batch().ok_or_else(|| vortex_err!("expected dictionary"))?;

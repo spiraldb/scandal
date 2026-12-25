@@ -19,7 +19,7 @@ fn a_field_of_another_length_than_its_struct_is_an_error() {
 /// The panic unwinds one worker. Another that waits for the same leaf is woken and gets an error.
 #[test]
 fn a_panicking_codec_ends_the_scan() {
-    let codec: Arc<dyn Codec> = Arc::new(Plain { panic_at: Some(10), ..Default::default() });
+    let codec: Arc<dyn ErasedCodec> = Arc::new(Plain { panic_at: Some(10), ..Default::default() });
     let scan = open(structure(vec![leaf(&codec, 0, 0, 100)]), Setup { projection: vec![0], workers: 2, ..Default::default() });
     let wakes = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&wakes);

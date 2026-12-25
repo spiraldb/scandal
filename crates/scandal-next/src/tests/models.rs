@@ -12,7 +12,7 @@ use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use crate::plan::{Cell, Codec, Inputs, Leaf, Need, Opened, Piece, Plan, Shape, Span, Step};
+use crate::plan::{Cell, ErasedCodec, Inputs, Leaf, Need, Opened, Piece, Plan, Shape, Span, Step};
 use crate::reads::{Class, Reads, Urgency, Waiter};
 use crate::resolve::{Slot, Sweep, Until};
 use crate::scan::{LinkEstimate, ReadId};
@@ -21,12 +21,12 @@ const LEN: u32 = 16;
 
 struct Counting(AtomicUsize);
 
-impl Codec for Counting {
-    fn open(&self, _: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
+impl ErasedCodec for Counting {
+    fn open_erased(&self, _: u32, _: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
         self.0.fetch_add(1, SeqCst);
         Ok(Step::Ready(Arc::new(inputs.bytes(0).len()), 64))
     }
-    fn decode(&self, _: &[Piece], _: &mut ExecutionCtx) -> VortexResult<ArrayRef> { vortex_bail!("not decoded") }
+    fn decode_erased(&self, _: &[Piece], _: &mut ExecutionCtx) -> VortexResult<ArrayRef> { vortex_bail!("not decoded") }
 }
 
 struct World { reads: Arc<Reads>, codec: Arc<Counting>, ran: [AtomicUsize; 2] }
@@ -36,8 +36,8 @@ impl World {
 
     fn slot(&self, part: u32) -> Arc<Slot> {
         let inputs = smallvec![Need::Bytes(Span { object: 0, offset: u64::from(part * LEN), len: LEN })];
-        let codec: Arc<dyn Codec> = Arc::clone(&self.codec) as _;
-        let shape = Some(Shape::Leaf(Leaf { part, inputs, likely: smallvec![], codec }));
+        let codec: Arc<dyn ErasedCodec> = Arc::clone(&self.codec) as _;
+        let shape = Some(Shape::Leaf(Leaf { layout: 0, part, inputs, likely: smallvec![], codec }));
         let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
         Slot::leaf(&self.reads, &Arc::new(Plan { rows: 4, dtype, shape, evidence: vec![], refine: None, held: vec![] }), None).0
     }

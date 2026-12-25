@@ -6,7 +6,7 @@ use arrow_array::ArrayRef;
 use arrow_ipc::{Block, BodyCompressionMethod, RecordBatch};
 use arrow_schema::{DataType, Field, Fields};
 use scandal_next::condition::{ZoneColumns, ZoneTable};
-use scandal_next::plan::{Cell, Children, Evidence, Need, Plan, Span};
+use scandal_next::plan::{Cell, Children, Evidence, Plan, Span};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_array::dtype::{DType, Nullability};
@@ -51,7 +51,7 @@ impl<'a> Layout<'a> {
         Ok(node.null_count() as u64)
     }
 
-    fn buffer(&mut self) -> VortexResult<Option<Need>> {
+    fn buffer(&mut self) -> VortexResult<Option<Span>> {
         let buffers = self.batch.buffers().ok_or_else(|| vortex_err!("missing IPC buffers"))?;
         vortex_ensure!(self.buffer < buffers.len(), "missing IPC buffer");
         let b = buffers.get(self.buffer);
@@ -59,7 +59,7 @@ impl<'a> Layout<'a> {
         vortex_ensure!(b.offset() >= 0 && b.length() >= 0 && b.offset() <= self.block.bodyLength() - b.length(), "IPC buffer outside block");
         let len = u32::try_from(b.length()).map_err(|_| vortex_err!("IPC buffer exceeds span limit"))?;
         let offset = self.block.offset() as u64 + self.block.metaDataLength() as u64 + b.offset() as u64;
-        Ok((len > 0).then_some(Need::Bytes(Span { object: self.object, offset, len })))
+        Ok((len > 0).then_some(Span { object: self.object, offset, len }))
     }
 
     fn column(&self, physical: DataType, nullable: bool) -> Column {

@@ -75,9 +75,9 @@ fn main() -> VortexResult<()> {
     let column = known.dtype.as_struct_fields().find(&args[2]).unwrap();
     let (inner, opened) = (scandal_next_duckdb::open(0, &args[1], &session), Arc::new(AtomicBool::new(false)));
     let seen = Arc::clone(&opened);
-    let cell = Cell::new(vec![Need::Value(inner.erase())], move |inputs| {
+    let cell = Cell::read(inner, move |plan| {
         seen.store(true, Relaxed);
-        Ok(Step::Ready(inputs.value::<Arc<Plan>>(0).as_ref().clone(), 0))
+        Ok(Step::Ready(plan.as_ref().clone(), 0))
     });
     let plan = Arc::new(Plan::unopened(known.rows, known.dtype.clone(), cell));
     let query = Query {
