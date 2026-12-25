@@ -49,7 +49,7 @@ The second was not seen until the toy had a field that is not nullable inside a 
 
 ## Vortex reader
 
-A struct layout becomes a struct at any level, and slot 0 is its validity. The root now takes the same path. VXRESULT
+A struct layout becomes a struct at any level, and slot 0 is its validity. The root now takes the same path. 300 random files with structs up to three levels deep, four queries each, agree with the reader of Vortex itself: 303 selective queries, 69 that opened no data, 845 that return a nested field. By default the test runs 60 files, because it is slow in a debug build.
 
 On 50,000 rows of three random `Int64` fields, `s.b` alone reads 400,232 bytes and `s` reads 1,201,292.
 
