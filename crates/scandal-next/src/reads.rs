@@ -11,7 +11,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::plan::Span;
-use crate::policy::{Link, MAX_GAP, MAX_READ, RAISE_LOOKS};
+use crate::policy::{Link, MAX_READ, RAISE_LOOKS};
 use crate::resolve::Slot;
 use crate::scan::{LinkEstimate, Read, ReadId, Stats};
 use crate::sync::{AtomicBool, AtomicU64, AtomicUsize, Mutex};
@@ -74,12 +74,13 @@ struct Inner {
     /// Bytes on the way.
     flying: u64,
     /// Most delivered in the lifetime of any read.
-    bandwidth: Option<f64>,
+    bandwidth: f64,
     /// The bandwidth is not the host's estimate any more.
     measured: bool,
     /// Mean time and queue of the reads issued with the least on the way.
     alone: Option<(f64, f64)>,
-    estimate: Option<LinkEstimate>,
+    /// The host's estimate of the latency.
+    expected: u64,
     closed: bool,
     stats: Stats,
 }
@@ -92,9 +93,6 @@ pub struct Cells {
     pub kept: VecDeque<Arc<Slot>>,
     pub closed: bool,
 }
-
-/// Not a bandwidth or a latency.
-const UNKNOWN: u64 = u64::MAX;
 
 /// Changes to the sums below. Collected, because every core that adds to a sum has to fetch it from
 /// the one before.
@@ -141,9 +139,8 @@ pub struct Reads {
 }
 
 impl Reads {
-    pub fn new(estimate: Option<LinkEstimate>) -> Arc<Self> {
-        let bandwidth = estimate.map(|link| link.bytes_per_s as f64 / 1e9);
-        let inner = Inner { estimate, bandwidth, ..Default::default() };
+    pub fn new(estimate: LinkEstimate) -> Arc<Self> {
+        let inner = Inner { expected: estimate.latency_ns, bandwidth: estimate.bytes_per_s as f64 / 1e9, ..Default::default() };
         let reads = Self::default();
         reads.publish(&inner);
         *reads.inner.lock() = inner;
@@ -197,8 +194,8 @@ impl Reads {
         run
     }
 
-    /// The most urgent reads, each with its registered neighbours.
-    pub fn take(&self, max: usize, now: u64) -> Vec<Read> {
+    /// The most urgent reads, each with its registered neighbours across gaps of up to `gap`.
+    pub fn take(&self, max: usize, gap: u64, now: u64) -> Vec<Read> {
         let mut out = vec![];
         if max == 0 || !self.has_queued() {
             return out;
@@ -206,7 +203,7 @@ impl Reads {
         let mut inner = self.inner.lock();
         let inner = &mut *inner;
         while out.len() < max && !inner.closed && let Some(&(_, seed)) = inner.queue.first() {
-            let (span, runs) = inner.group(seed);
+            let (span, runs) = inner.group(seed, gap);
             if sum(&self.gone) > 0 && let Some(&id) = runs.iter().find(|id| inner.runs[id].members.iter().any(Member::is_gone)) {
                 self.withdraw(inner, id);
                 continue;
@@ -310,15 +307,13 @@ impl Reads {
     /// Whether a read is waiting to be issued or will still wake someone.
     pub fn any_outstanding(&self) -> bool { self.has_queued() || self.flights.load(SeqCst) > 0 }
 
-    /// Without the consumption.
-    pub fn link(&self) -> Link {
-        let known = |bits: &AtomicU64| Some(bits.load(Relaxed)).filter(|bits| *bits != UNKNOWN);
-        Link { consumption: None, bandwidth: known(&self.bandwidth).map(f64::from_bits), latency: known(&self.latency) }
+    pub fn link(&self, consumption: f64) -> Link {
+        Link { consumption, bandwidth: f64::from_bits(self.bandwidth.load(Relaxed)), latency: self.latency.load(Relaxed) }
     }
 
     fn publish(&self, inner: &Inner) {
-        self.bandwidth.store(inner.bandwidth.map_or(UNKNOWN, f64::to_bits), Relaxed);
-        self.latency.store(inner.latency().unwrap_or(UNKNOWN), Relaxed);
+        self.bandwidth.store(inner.bandwidth.to_bits(), Relaxed);
+        self.latency.store(inner.latency(), Relaxed);
     }
 
     /// Issues nothing more, and lets go of slots, which point back here.
@@ -382,12 +377,10 @@ impl Inner {
     }
 
     /// Without the time that the bytes ahead of a read and its own took.
-    fn latency(&self) -> Option<u64> {
-        let (Some((time, queue)), Some(bandwidth)) = (self.alone, self.bandwidth) else {
-            return self.estimate.map(|link| link.latency_ns);
-        };
-        // The bandwidth starts out much too low, and then would explain all of it.
-        Some((time - queue / bandwidth).max(time / 2.0) as u64)
+    fn latency(&self) -> u64 {
+        let Some((time, queue)) = self.alone else { return self.expected };
+        // The bandwidth may start out much too low, and then would explain all of it.
+        (time - queue / self.bandwidth).max(time / 2.0) as u64
     }
 
     fn saw_latency(&mut self, time: u64, queue: u64) {
@@ -401,17 +394,14 @@ impl Inner {
 
     /// `queue` is what was on the way when the read was issued.
     fn saw_rate(&mut self, rate: f64, queue: u64) {
-        let slower = self.bandwidth.is_some_and(|most| {
-            // With less on the way the scan was the limit, not the link.
-            let full = queue as f64 >= most * self.latency().unwrap_or(0) as f64;
-            rate < most && (self.measured || !full)
-        });
-        if !slower {
-            (self.bandwidth, self.measured) = (Some(rate), true);
+        // With less on the way the scan was the limit, not the link.
+        let full = queue as f64 >= self.bandwidth * self.latency() as f64;
+        if rate >= self.bandwidth || !self.measured && full {
+            (self.bandwidth, self.measured) = (rate, true);
         }
     }
 
-    fn group(&self, seed: u64) -> (Span, Vec<u64>) {
+    fn group(&self, seed: u64, most: u64) -> (Span, Vec<u64>) {
         let Span { object, offset, len } = self.runs[&seed].span;
         let (mut start, mut end) = (offset, offset + u64::from(len));
         // Bytes nobody asked for. Overlap and bridging both count on the outer edges only.
@@ -423,7 +413,7 @@ impl Inner {
             let gap = if right { from.saturating_sub(end) } else { start.saturating_sub(to) };
             let (new_start, new_end) = (start.min(from), end.max(to));
             let size = new_end - new_start;
-            if gap > MAX_GAP || size > MAX_READ || gap > 0 && (gaps + gap) * 2 > size {
+            if gap > most || size > MAX_READ || gap > 0 && (gaps + gap) * 2 > size {
                 return false;
             }
             (start, end, gaps) = (new_start, new_end, gaps + gap);

@@ -16,7 +16,7 @@ use scandal::compile::apply_bound_rebound;
 use scandal::plan::FieldOrdinal;
 use scandal_next::condition::Conditions;
 use scandal_next::plan::{AnyCell, Input, Inputs, Need, Plan, Span, Step};
-use scandal_next::scan::{Config, Lookahead, Progress, Query, Scan, Stats};
+use scandal_next::scan::{Config, LinkEstimate, Lookahead, Progress, Query, Scan, Stats};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, StructArray as VortexStruct};
 use vortex_array::{IntoArray, VortexSessionExecute};
@@ -229,7 +229,7 @@ fn scan(rng: &mut Rng, file: &Bytes, filter: Option<&Expression>, projection: &[
         limit: None,
     };
     let lookahead = rng.pick(&[Lookahead::Adaptive, Lookahead::Fixed(0), Lookahead::Fixed(1 << 20)]);
-    let config = Config { workers: 2, memory: 1 << 24, lookahead, clock: Arc::new(|| 0), link: None };
+    let config = Config { workers: 2, memory: 1 << 24, lookahead, clock: Arc::new(|| 0), link: LinkEstimate::LOCAL_DISK };
     let scan = Scan::open(plan, query, config)?;
     let mut ctx = session.create_execution_ctx();
     let (mut batches, mut flying) = (vec![], vec![]);

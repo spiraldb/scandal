@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use scandal::plan::FieldOrdinal;
 use scandal_next::condition::Conditions;
-use scandal_next::scan::{Config, Lookahead, Query, Scan};
+use scandal_next::scan::{Config, LinkEstimate, Lookahead, Query, Scan};
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::ExecutionCtx;
 use vortex_array::scalar_fn::builtin::operators::{CompareOperator, FloatOrder};
@@ -49,6 +49,8 @@ struct Case {
     workers: usize,
     memory: usize,
     lookahead: Lookahead,
+    /// Right or wrong, it must not change the answer.
+    link: LinkEstimate,
     profile: Profile,
     jitter: bool,
     fail: bool,
@@ -102,6 +104,7 @@ pub fn random_options(rng: &mut Rng, rows: usize) -> Options {
         delete_one_in: if rng.one_in(10) { 1 } else { rng.pick(&[3, 50]) },
         sloppy: rng.one_in(2),
         bare_root: rng.one_in(2),
+        null_roots: false,
     }
 }
 
@@ -111,7 +114,8 @@ fn log_uniform(rng: &mut Rng, max_bits: usize) -> u64 {
 }
 
 impl Case {
-    fn random(seed: u64) -> (Self, Table, Toy) {
+    /// Also what a query sees of the toy.
+    fn random(seed: u64, host: Host) -> (Self, Table, Toy) {
         let mut rng = Rng::new(seed);
         let rows = if rng.one_in(20) { rng.below(2) } else { rng.pick(&[50, 300, 300, 1000, 1000, 2000]) };
         let table = Table::random(&mut rng, rows);
@@ -167,6 +171,10 @@ impl Case {
         if (dynamic.is_some() || limit.is_some()) && !projection.contains(&ID) {
             projection.push(ID);
         }
+        // The scan does not take a nullable root yet, so only the proofs are checked with one. Nothing
+        // tells its rows apart, so there is no choice among them.
+        options.null_roots = host == Host::Naive && dynamic.is_none() && limit.is_none() && seed % 3 == 0;
+        projection.retain(|&f| f != ID || !options.null_roots);
         let case = Self {
             seed,
             floats,
@@ -178,15 +186,17 @@ impl Case {
             workers: 1 + rng.below(8),
             memory: rng.pick(&[1, 1 << 12, 1 << 16, 1 << 20, 1 << 30]),
             lookahead: if rng.one_in(3) { Lookahead::Fixed(1 << rng.below(28)) } else { Lookahead::Adaptive },
+            link: Rng::new(seed ^ 0x117C).pick(&[LinkEstimate::LOCAL_DISK, LinkEstimate::OBJECT_STORE, LinkEstimate { latency_ns: 0, bytes_per_s: 0 }]),
             profile: rng.pick(&PROFILES),
             jitter: rng.one_in(2),
             fail: rng.one_in(8),
             cancel_at_step: rng.one_in(10).then(|| log_uniform(&mut rng, 8)),
-            lent: Rng::new(seed ^ 0x1E27).pick(&[0, 0, 0, 1, 3, 4]),
+            lent: if host == Host::Naive { 0 } else { Rng::new(seed ^ 0x1E27).pick(&[0, 0, 0, 1, 3, 4]) },
             options,
         };
         let toy = Toy::write(&table, case.options.clone(), &mut rng);
-        (case, table, toy)
+        let seen = table.under(&toy.null_roots);
+        (case, seen, toy)
     }
 
     fn summary(&self) -> String {
@@ -246,10 +256,7 @@ pub struct Report {
 }
 
 fn run_case(seed: u64, host: Host) -> Report {
-    let (mut case, table, toy) = Case::random(seed);
-    if host == Host::Naive {
-        case.lent = 0;
-    }
+    let (case, table, toy) = Case::random(seed, host);
     let toy = Arc::new(toy);
     let session = scandal::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
@@ -258,8 +265,8 @@ fn run_case(seed: u64, host: Host) -> Report {
     if let Some(d) = &case.dynamic {
         parts.insert(d.at, dynamic_expr(d.field, d.less, &bound));
     }
-    let filter = parts.into_iter().reduce(and).map(|f| f.bind(&root_dtype()).unwrap());
-    let conditions = Arc::new(Conditions::compile(&root_dtype(), filter.as_ref(), &session).unwrap());
+    let filter = parts.into_iter().reduce(and).map(|f| f.bind(&toy.dtype()).unwrap());
+    let conditions = Arc::new(Conditions::compile(&toy.dtype(), filter.as_ref(), &session).unwrap());
 
     let probe = Arc::new(Probe::default());
     let clock = Clock::new(Arc::clone(&probe));
@@ -287,7 +294,7 @@ fn run_case(seed: u64, host: Host) -> Report {
             memory: case.memory,
             lookahead: case.lookahead,
             clock: Arc::new(move || if host == Host::Threads { start.elapsed().as_nanos() as u64 } else { now.now() }),
-            link: None,
+            link: case.link,
         };
         let scan = Scan::open(plan, query, config).unwrap();
         if case.lent > 0 {
@@ -298,7 +305,7 @@ fn run_case(seed: u64, host: Host) -> Report {
         }
         Box::new(scan)
     } else {
-        Box::new(Naive::new(plan, conditions, case.projection.clone(), case.limit, seed % 2 == 0))
+        Box::new(Naive::new(plan, conditions, case.projection.clone(), case.limit, toy.null_roots.clone(), seed % 2 == 0))
     };
     let mut tighten = case.dynamic.iter().flat_map(|d| d.steps.clone()).peekable();
     let live = Arc::clone(&bound);
@@ -514,10 +521,10 @@ fn run_cases(host: Host, default: u64) {
     for (key, cases) in &failures {
         let seeds: Vec<_> = cases.iter().map(|c| c.0).take(12).collect();
         let (seed, error) = &cases[0];
-        writeln!(text, "{} x {key}\n    seeds {seeds:?}\n    {}\n    {error}", cases.len(), Case::random(*seed).0.summary()).unwrap();
+        writeln!(text, "{} x {key}\n    seeds {seeds:?}\n    {}\n    {error}", cases.len(), Case::random(*seed, host).0.summary()).unwrap();
     }
     if count == 1 {
-        writeln!(text, "{:#?}", Case::random(start).0).unwrap();
+        writeln!(text, "{:#?}", Case::random(start, host).0).unwrap();
     }
     panic!("{} of {count} cases failed\n{text}", count - ok);
 }

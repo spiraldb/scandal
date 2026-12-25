@@ -126,7 +126,7 @@ fn scan(plan: &Arc<Plan>, data: &Arc<Vec<ByteBuffer>>, threads: usize, host: Hos
         memory: 1 << 30,
         lookahead: Lookahead::Adaptive,
         clock: Arc::new(move || start.elapsed().as_nanos() as u64),
-        link: None,
+        link: LinkEstimate::LOCAL_DISK,
     };
     let query = Query {
         conditions: Arc::new(Conditions::compile(&root(), None, &session).unwrap()),

@@ -21,7 +21,7 @@ use crate::explore::Explore;
 use crate::known::Known;
 use crate::ledger::Ledger;
 use crate::plan::{Leaf, Need, Plan, Span};
-use crate::policy::{BATCH_BYTES, BATCH_ROWS, LIMIT_MARGIN, Link, MIN_BATCH_BYTES, UNKNOWN_ROUND_TRIP, Window};
+use crate::policy::{BATCH_BYTES, BATCH_ROWS, CONSUMPTION, LIMIT_MARGIN, Link, MAX_GAP, MIN_BATCH_BYTES, Window};
 use crate::reads::{Lend, Reads, Waiter, Waiters};
 use crate::resolve::Wave;
 
@@ -42,11 +42,19 @@ pub struct Config {
     /// Nanoseconds. Supplied by the host, which may be a simulator.
     pub clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     /// What the host expects of the link, for the first round trips. Measurements replace it.
-    pub link: Option<LinkEstimate>,
+    pub link: LinkEstimate,
 }
 
+/// What a single small read takes, and what all reads together get.
 #[derive(Clone, Copy, Debug)]
 pub struct LinkEstimate { pub latency_ns: u64, pub bytes_per_s: u64 }
+
+impl LinkEstimate {
+    /// An NVMe disk in the same machine.
+    pub const LOCAL_DISK: Self = Self { latency_ns: 100_000, bytes_per_s: 3_000_000_000 };
+    /// An object store in the same region.
+    pub const OBJECT_STORE: Self = Self { latency_ns: 30_000_000, bytes_per_s: 1_000_000_000 };
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum Lookahead {
@@ -305,7 +313,8 @@ impl Scan {
     /// wait for that. A thread that has no room should not call it, and has to when it has room again.
     pub fn take_reads(&self, max: usize) -> Vec<Read> {
         self.0.check_unissued();
-        let reads = self.0.reads.take(max, (self.0.clock)());
+        let gap = MAX_GAP.min(self.0.round_trip_bytes() as u64);
+        let reads = self.0.reads.take(max, gap, (self.0.clock)());
         self.0.announce();
         reads
     }
@@ -452,14 +461,12 @@ impl Shared {
 
     pub fn link(&self) -> Link {
         let (bytes, busy) = (self.consumed.load(Relaxed), self.busy.load(Relaxed));
-        let consumption = (bytes > 0 && busy > 0).then(|| bytes as f64 / busy as f64 * self.workers as f64);
-        Link { consumption, ..self.reads.link() }
+        let each = if bytes > 0 && busy > 0 { bytes as f64 / busy as f64 } else { CONSUMPTION };
+        self.reads.link(each * self.workers as f64)
     }
 
     /// What a round trip is worth.
-    pub fn round_trip_bytes(&self) -> usize {
-        self.link().round_trip().map_or(UNKNOWN_ROUND_TRIP, |bytes| bytes as usize)
-    }
+    pub fn round_trip_bytes(&self) -> usize { self.link().round_trip() as usize }
 
     /// Whether the link has capacity that required work does not use.
     pub fn has_spare(&self, more: usize) -> bool { self.reads.pending() + more < self.target.load(Relaxed) }
@@ -575,7 +582,7 @@ impl Shared {
         let short = runway < target && !self.expects_enough(state);
         // Values kept for later make way for what is read next.
         let next = target.saturating_sub(runway).max(need);
-        self.reads.trim(self.memory.saturating_sub(state.finished.saturating_add(next)));
+        self.reads.trim(self.memory.saturating_sub(state.finished.saturating_add(next)), 0);
         let used = self.reads.reserved() + state.granted.allowed + state.finished;
         let fits = used.saturating_add(need) <= self.memory;
         self.target.store(target, Relaxed);

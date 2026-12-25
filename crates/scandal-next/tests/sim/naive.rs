@@ -27,6 +27,7 @@ pub struct Naive {
     conditions: Arc<Conditions>,
     projection: Vec<usize>,
     limit: Option<u64>,
+    null_roots: Vec<bool>,
     /// Prefer finer descriptions where there is a choice.
     refine: bool,
     state: Mutex<State>,
@@ -39,6 +40,8 @@ struct State {
     in_flight: HashMap<ReadId, Span>,
     next: u64,
     values: HashMap<usize, Arc<dyn Any + Send + Sync>>,
+    /// Files and row groups, which would come back with other cells once nobody holds them.
+    plans: Vec<Arc<Plan>>,
     /// Codecs are kept so that their addresses stay unique.
     opened: HashMap<(usize, u32), (Opened, Arc<dyn Codec>)>,
     wake: Option<Arc<dyn Fn(Wake) + Send + Sync>>,
@@ -63,8 +66,8 @@ struct Found {
 }
 
 impl Naive {
-    pub fn new(plan: Arc<Plan>, conditions: Arc<Conditions>, projection: Vec<usize>, limit: Option<u64>, refine: bool) -> Self {
-        Self { plan, conditions, projection, limit, refine, state: Default::default() }
+    pub fn new(plan: Arc<Plan>, conditions: Arc<Conditions>, projection: Vec<usize>, limit: Option<u64>, null_roots: Vec<bool>, refine: bool) -> Self {
+        Self { plan, conditions, projection, limit, null_roots, refine, state: Default::default() }
     }
 
     fn finish(&self, mut found: Found, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
@@ -76,7 +79,7 @@ impl Naive {
                 FieldNames::from(NAMES),
                 (0..6).map(|f| array(f, keep.iter().map(|&r| found.columns[f][r].clone()))).collect::<Vec<_>>(),
                 keep.len(),
-                Validity::NonNullable,
+                if self.plan.dtype.is_nullable() { keep.iter().map(|&r| !self.null_roots[r]).collect() } else { Validity::NonNullable },
             )?
             .into_array();
             let mask = condition.filter(&input, ctx)?;
@@ -88,7 +91,7 @@ impl Naive {
         keep.truncate(self.limit.map_or(usize::MAX, |l| l as usize));
         let columns = self.projection.iter().map(|&f| {
             let column = std::mem::take(&mut found.columns[f]);
-            let out = array(f, keep.iter().map(|&r| column[r].clone()));
+            let out = array(f, keep.iter().map(|&r| column[r].clone().filter(|_| !self.null_roots[r])));
             found.columns[f] = column;
             out
         });
@@ -189,7 +192,7 @@ impl State {
     }
 
     fn walk(&mut self, plan: &Plan, base: u64, field: Option<usize>, fine: bool, out: &mut Found, ctx: &mut ExecutionCtx) -> VortexResult<()> {
-        assert_eq!(plan.dtype, field.map_or_else(root_dtype, field_dtype));
+        assert_eq!(plan.dtype, field.map_or_else(|| nullable_root_dtype(plan.dtype.is_nullable()), field_dtype));
         if let Some(cell) = &plan.deletes {
             match self.typed(cell)? {
                 Some(rows) => {
@@ -259,6 +262,9 @@ impl State {
                 for (i, &end) in row_ends.iter().enumerate() {
                     let child = children.get(i)?;
                     assert_eq!(child.rows, end - start);
+                    if field.is_none() {
+                        self.plans.push(Arc::clone(&child));
+                    }
                     if let (Some(Shape::Leaf(leaf)), None) = (&child.shape, &child.refine) {
                         leaves.push((leaf.clone(), child.rows));
                     } else {

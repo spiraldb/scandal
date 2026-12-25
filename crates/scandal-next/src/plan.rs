@@ -159,7 +159,9 @@ pub enum Shape {
     Leaf(Leaf),
 }
 
-/// Costs nothing until visited. Must return equivalent plans with the same cells on every call.
+/// Costs nothing until visited. Must return equivalent plans with the same cells for as long as one
+/// from an earlier call is held. A scan lets go of the value of a cell that nothing holds any more, so
+/// a format that builds children on demand, and keeps no cells of its own, takes the least memory.
 #[derive(Clone)]
 pub struct Children(Arc<dyn Fn(usize) -> VortexResult<Arc<Plan>> + Send + Sync>);
 

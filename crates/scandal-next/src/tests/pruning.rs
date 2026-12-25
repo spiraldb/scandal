@@ -101,13 +101,29 @@ fn output_waits_for_the_filter_on_a_fast_link() {
     let first_wave = |latency_ns| {
         let codec = plain();
         let plan = structure(vec![leaf(&codec, 0, 0, 100_000), leaf(&codec, 1, 0, 100_000)]);
-        let link = Some(LinkEstimate { latency_ns, bytes_per_s: 1_000_000_000 });
+        let link = LinkEstimate { latency_ns, bytes_per_s: 1_000_000_000 };
         let scan = open(plan, Setup { filter: Some(lt(col("a"), 0)), projection: vec![1], link, ..Default::default() });
         while !matches!(scan.step(&mut ExecutionCtx::new(session())).unwrap(), Progress::Idle) {}
         scan.take_reads(8).len()
     };
-    assert_eq!(first_wave(100_000), 1, "a round trip is worth 100 KB, and the column has 800 KB");
+    assert_eq!(first_wave(100_000), 1, "a round trip is worth 30 KB, and the column has 800 KB");
     assert_eq!(first_wave(30_000_000), 2);
+}
+
+/// Zones leave the first and the last page. The one between has as many bytes as they do together.
+#[test]
+fn a_gap_is_read_only_where_a_round_trip_costs_more() {
+    let reads = |latency_ns| {
+        let mut plan = structure(vec![staggered(&plain(), 1, 0, 8000, 2000, 4000)]);
+        let table = ZoneTable::from_zones(int(), vec![2000, 6000, 8000].into(), &[zone(1, 1), zone(0, 0), zone(1, 1)], &mut ExecutionCtx::new(session())).unwrap();
+        plan.evidence = evidence(vec![(0, Cell::ready(table))]);
+        let link = LinkEstimate { latency_ns, bytes_per_s: 1_000_000_000 };
+        let scan = open(plan, Setup { filter: Some(gte(col("a"), 1)), projection: vec![0], link, ..Default::default() });
+        while !matches!(scan.step(&mut ExecutionCtx::new(session())).unwrap(), Progress::Idle) {}
+        scan.take_reads(8).iter().map(|read| read.span.len).collect::<Vec<_>>()
+    };
+    assert_eq!(reads(10_000), [16_000, 16_000], "a round trip is worth 3 KB");
+    assert_eq!(reads(30_000_000), [64_000]);
 }
 
 #[test]

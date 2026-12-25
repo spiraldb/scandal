@@ -556,23 +556,24 @@ impl Reads {
         }
     }
 
-    /// Lets go of the cells that have been out of use the longest, until what is reserved fits.
-    pub fn trim(&self, limit: usize) {
+    /// Lets go of the cells that have been out of use the longest, until what is reserved fits. Looks
+    /// at some for every one that was `made`, to let go of those that no plan names any more.
+    pub fn trim(&self, limit: usize, made: usize) {
         let mut excess = self.reserved().saturating_sub(limit);
-        if excess == 0 {
+        let looks = (2 * made).max(if excess > 0 { EVICT_LOOKS } else { 0 });
+        if looks == 0 {
             return;
         }
         // Outlives the lock.
         let mut gone = vec![];
         let mut cells = self.cells.lock();
-        for _ in 0..cells.kept.len().min(EVICT_LOOKS) {
-            if excess == 0 {
-                break;
-            }
+        for _ in 0..cells.kept.len().min(looks) {
             let Some(slot) = cells.kept.pop_front() else { break };
             // What somebody else holds would stay in memory.
             let held = Arc::strong_count(&slot) > 1 || matches!(slot.outcome.get(), Some(Ok(value)) if Arc::strong_count(value) > 1);
-            if held || slot.touched.swap(false, Relaxed) {
+            // Its identity is its allocation, so nobody can ask for it again.
+            let unknown = matches!(&slot.source, Source::Cell(cell) if Arc::strong_count(cell) == 1);
+            if held || !unknown && (excess == 0 || slot.touched.swap(false, Relaxed)) {
                 cells.kept.push_back(slot);
             } else {
                 excess = excess.saturating_sub(slot.weight());
@@ -600,7 +601,7 @@ impl Shared {
             if ready {
                 return Ok(Drive::Ready);
             }
-            let mut leaves = 0;
+            let (mut leaves, runs) = (0, sweep.run.len());
             let Some(waiters) = sweep.open(|leaf| { leaves += 1; self.note_opened(leaf) }) else {
                 match sweep.waiter {
                     Some(waiter) if sweep.subscribed => return Ok(Drive::Wait(waiter)),
@@ -612,7 +613,7 @@ impl Shared {
             };
             self.leaves_opened.fetch_add(leaves, Relaxed);
             self.finish_sweep(&mut sweep);
-            self.reads.trim(self.memory);
+            self.reads.trim(self.memory, runs - leaves as usize);
             self.fire(waiters);
         }
     }
