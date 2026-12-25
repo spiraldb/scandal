@@ -62,7 +62,7 @@ pub fn build(seed: u64, shape: Shape, mut cell: impl FnMut(&mut Rng, usize, usiz
         columns: std::array::from_fn(|f| ColumnOptions {
             paging: if shape.refine && f != A { Paging::Refine } else { Paging::Pages },
             dict: Dict::None,
-            values: Offered::Nowhere,
+            null_entry: false,
             superset: false,
             page_rows: shape.page_rows,
             even: true,

@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use scandal::plan::FieldOrdinal;
 use scandal_next::plan::{Cell, Evidence, Plan, Span, Step};
 use vortex_array::VortexSessionExecute;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
@@ -36,19 +37,26 @@ impl File {
         let file = Arc::new(self);
         let plan = Column::structure(&file, &root)?;
         // One zone for the whole file, from the footer.
-        let evidence = Evidence::Zones(Arc::new(move |path| if let [field] = path { stats::file(&file, *field).ok()?.map(Cell::ready) } else { None }));
+        if file.footer.statistics().is_none() { return Ok(plan) }
+        let footer = Cell::ready(file);
+        let zones: Vec<_> = (0..root.dtype().as_struct_fields().names().len()).map(|i| {
+            Cell::zones(footer.clone(), move |file| {
+                stats::file(file, FieldOrdinal(i))?.ok_or_else(|| vortex_err!("missing column statistics"))
+            })
+        }).collect();
+        let evidence = Evidence::Zones(Arc::new(move |path| {
+            let [field] = path else { return None };
+            zones.get(field.0).cloned()
+        }));
         Ok(plan.with_evidence(evidence))
     }
 }
 
-/// How much of the end to read at once.
-const TAIL: u64 = 64 << 10;
 
 /// The plan of one file of `len` bytes.
 pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
     let session = session.clone();
-    let start = len - TAIL.min(len);
-    Cell::read((Span { object, offset: start, len: (len - start) as u32 }, None::<Span>), move |(tail, prefix)| {
+    Cell::read((Span::trailer(object, len), None::<Span>), move |(tail, prefix)| {
         let mut reader = Footer::deserializer(tail.clone(), session.clone()).with_size(len);
         if let Some(bytes) = prefix {
             reader.prefix_data(bytes.clone());

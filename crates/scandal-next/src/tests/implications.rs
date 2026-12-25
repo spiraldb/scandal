@@ -17,9 +17,9 @@ fn parent_zero_finishes_inner_dictionary() {
     let s = DType::Struct(StructFields::new(["x"].into_iter().collect(), vec![int()]), Nullability::Nullable);
     let zero = table(s.clone(), Zone { null_count: Some(0), ..Default::default() });
     let dict = Cell::ready(PrimitiveArray::from_iter([7_i64]).into_array());
-    let inner = Plan::structure(1, s.clone(), Children::resident(vec![Arc::new(leaf(&plain(), 0, 7, 1))]), Some(crate::fields::all_valid(1))).unwrap()
-        .with_evidence(Evidence::zones(zero))
-        .with_evidence(Evidence::Values(Arc::new(move |p| (p == [FieldOrdinal(0)]).then(|| dict.clone()))));
+    let x = indexed(0, 7, 1, 1, dict, int());
+    let inner = Plan::structure(1, s.clone(), Children::resident(vec![Arc::new(x)]), Some(crate::fields::all_valid(1))).unwrap()
+        .with_evidence(Evidence::zones(zero));
     let dtype = DType::Struct(StructFields::new(["s"].into_iter().collect(), vec![s]), Nullability::NonNullable);
     let plan = Plan::structure(1, dtype, Children::resident(vec![Arc::new(inner)]), None).unwrap();
     let filter = compare(CompareOperator::Gt, get_item("x", col("s")), lit(0_i64));
@@ -84,18 +84,18 @@ fn unknown_coverage_cannot_earn_exact_credit() {
     let table = ZoneTable::from_zones(dtype.clone(), [751].into(), &[count], &mut ExecutionCtx::new(session())).unwrap();
     let a = nullable_leaf(1, 751).with_evidence(Evidence::zones(Cell::ready(table)));
     let group = structure(vec![a]);
-    let dict = Cell::ready(PrimitiveArray::from_iter(1..=751_i64).into_array());
-    let plan = concat(vec![group]).with_evidence(Evidence::Values(Arc::new(move |p| (p == [FieldOrdinal(0)]).then(|| dict.clone()))));
-    let scan = open(plan, Setup { filter: Some(lt(col("a"), 800)), projection: vec![], ..Default::default() });
+    let lower = Zone { min: Some(1_i64.into()), ..Default::default() };
+    let bounds = ZoneTable::from_zones(int().as_nullable(), [751].into(), &[lower], &mut ExecutionCtx::new(session())).unwrap();
+    let plan = concat(vec![group]).with_evidence(evidence(vec![(0, Cell::ready(bounds))]));
+    let scan = open(plan, Setup { filter: Some(gte(col("a"), 1)), projection: vec![], ..Default::default() });
     assert_eq!(run(&scan).len(), 751);
-    assert_eq!(scan.expected(ConditionId(0), crate::ledger::Kind::Values), 0.25);
+    assert_eq!(scan.expected(ConditionId(0), crate::ledger::Kind::TreeZones), 0.25);
 }
 
 #[test]
 fn known_valid_dictionary_needs_no_null_trial() {
-    let group = structure(vec![nullable_leaf(7, 1)]);
-    let dict = Cell::ready(PrimitiveArray::from_iter([7_i64]).into_array());
-    let group = group.with_evidence(Evidence::Values(Arc::new(move |p| (p == [FieldOrdinal(0)]).then(|| dict.clone()))));
+    let dict = Cell::ready(PrimitiveArray::from_option_iter([Some(7_i64)]).into_array());
+    let group = structure(vec![indexed(0, 7, 1, 1, dict, int().as_nullable())]);
     let mut plan = concat(vec![group]);
     let count = Zone { null_count: Some(0), ..Default::default() };
     plan = plan.with_evidence(evidence(vec![(0, table(int().as_nullable(), count))]));
@@ -108,11 +108,15 @@ fn known_valid_dictionary_needs_no_null_trial() {
 fn nested_parent(under_concat: bool) -> Rig {
     let s = DType::Struct(StructFields::new(["x"].into_iter().collect(), vec![int()]), Nullability::Nullable);
     let zero = table(s.clone(), Zone { null_count: Some(0), ..Default::default() });
-    let mut inner = Plan::structure(1, s.clone(), Children::resident(vec![Arc::new(leaf(&plain(), 0, 7, 1))]), Some(crate::fields::all_valid(1))).unwrap()
+    let x = if under_concat {
+        indexed(0, 7, 1, 1, Cell::ready(PrimitiveArray::from_iter([7_i64]).into_array()), int())
+    } else {
+        leaf(&plain(), 0, 7, 1)
+    };
+    let mut inner = Plan::structure(1, s.clone(), Children::resident(vec![Arc::new(x)]), Some(crate::fields::all_valid(1))).unwrap()
         .with_evidence(Evidence::zones(zero));
     if under_concat {
-        let dict = Cell::ready(PrimitiveArray::from_iter([7_i64]).into_array());
-        inner = concat(vec![inner.with_evidence(Evidence::Values(Arc::new(move |p| (p == [FieldOrdinal(0)]).then(|| dict.clone()))))]);
+        inner = concat(vec![inner]);
     } else {
         inner = inner.with_evidence(Evidence::zones(Cell::read(span(METADATA as usize, 0, 1), |_| unreachable!())));
     }
@@ -163,7 +167,7 @@ fn review_dictionary_superset() {
         let dict = if resident { Cell::ready(values) } else {
             Cell::read(span(METADATA as usize, 0, 1), move |_| Ok(Step::Ready(values.clone(), 16)))
         };
-        let a = leaf(&plain(), 0, 7, 1).with_evidence(Evidence::values(dict));
+        let a = indexed(0, 7, 1, 2, dict, int());
         let scan = open(structure(vec![a]), Setup { filter: Some(gte(col("a"), 1)), projection: vec![], ..Default::default() });
         let (rows, reads) = pruning::traced(&scan);
         assert!(rows.len() == 1 && reads.iter().all(|r| r.object == METADATA), "{resident} {reads:?}");
@@ -172,8 +176,7 @@ fn review_dictionary_superset() {
 
 #[test]
 fn review_bounds_precede_dictionary() {
-    let a = leaf(&plain(), 0, 7, 1)
-        .with_evidence(Evidence::values(Cell::ready(PrimitiveArray::from_iter([7_i64]).into_array())))
+    let a = indexed(0, 7, 1, 1, Cell::ready(PrimitiveArray::from_iter([7_i64]).into_array()), int())
         .with_evidence(Evidence::zones(table(int(), zone(7, 7))));
     let scan = open(structure(vec![a]), Setup { filter: Some(gte(col("a"), 1)), projection: vec![], ..Default::default() });
     crate::condition::TRIALS.set(0);
@@ -184,8 +187,9 @@ fn review_bounds_precede_dictionary() {
 #[test]
 fn review_shared_dictionary_once() {
     let dict = Cell::ready(PrimitiveArray::from_iter([7_i64, 8]).into_array());
-    let a = leaf(&plain(), 0, 7, 2).with_evidence(Evidence::values(dict.clone()));
-    let plan = structure(vec![a]).with_evidence(Evidence::Values(Arc::new(move |_| Some(dict.clone()))));
+    let values = ColumnPlan::deferred_array(int(), dict);
+    let page = |key| ColumnPlan::dict(ColumnPlan::resident(PrimitiveArray::from_iter([key]).into_array()), values.clone()).unwrap();
+    let plan = structure(vec![concat(vec![page(0u8), page(1u8)])]).holding_column(&values).unwrap();
     let scan = open(plan, Setup { filter: Some(lt(col("a"), 8)), projection: vec![], ..Default::default() });
     crate::condition::TRIALS.set(0);
     assert_eq!(run(&scan).len(), 1);

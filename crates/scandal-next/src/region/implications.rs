@@ -15,7 +15,7 @@ use super::rows::TOUCHES;
 use super::{Fact, Region, Rows};
 use crate::condition::{ConditionId, Conditions, InclusiveUpper, NULL_TRIALS, TRIALS, ZONE_TRIALS, Zone, ZoneTable};
 use crate::ledger::{Kind, Ledger};
-use crate::plan::{Cell, Children, Evidence, Plan, Span, Step};
+use crate::plan::{Cell, Children, ColumnPlan, Evidence, Plan, Span, Step};
 use crate::scan::{Config, Progress, Query, Scan, Wanted};
 
 const ORDERS: [[u32; 3]; 6] = [[1,2,3], [1,3,2], [2,1,3], [2,3,1], [3,1,2], [3,2,1]];
@@ -164,8 +164,13 @@ fn stalled(extra: bool, order: [u32; 3], dictionary: bool, direct: bool) {
         Ok(Step::Ready(PrimitiveArray::from_iter(values).into_array(), 8))
     });
     let bounds = Zone { min: Some(7_i64.into()), ..Default::default() };
-    let source = if dictionary { Evidence::values(dict) } else { table(1, [bounds, Zone::default()]) };
-    let mut a = column(4).with_evidence(source)
+    let mut a = if dictionary {
+        let codes = Plan::unopened(2, DType::Primitive(PType::U8, Nullability::Nullable), Cell::read(bytes(4), |_| unreachable!()));
+        let values = ColumnPlan::deferred_array(int.as_nonnullable(), dict);
+        ColumnPlan::dict(Arc::new(codes), values).unwrap()
+    } else {
+        column(4).with_evidence(table(1, [bounds, Zone::default()]))
+    }
         .with_evidence(table(2, [Zone { null_count: Some(0), ..Default::default() }, Zone::default()]));
     if extra {
         a = a.with_evidence(Evidence::zones(Cell::read(bytes(6), |_| unreachable!())));
@@ -240,13 +245,15 @@ fn rejected_stretches_drop_every_rule() -> VortexResult<()> {
                     let bounds = bounds.clone();
                     let children = move |i| {
                         let span = Span { object: field as u32, offset: i as u64 * 16, len: 16 };
-                        let leaf = Plan::unopened(2, ty.clone(), Cell::read(span, |_| unreachable!()));
-                        let source = if field + 1 == columns {
-                            Evidence::values(Cell::ready(PrimitiveArray::from_iter([-1_i64]).into_array()))
+                        let leaf = if field + 1 == columns {
+                            let codes = Plan::unopened(2, DType::Primitive(PType::U8, nullable.into()), Cell::read(span, |_| unreachable!()));
+                            let values = ColumnPlan::resident(PrimitiveArray::from_iter([-1_i64]).into_array());
+                            ColumnPlan::dict(Arc::new(codes), values)?
                         } else {
-                            Evidence::zones(Cell::ready(bounds.clone()))
+                            Plan::unopened(2, ty.clone(), Cell::read(span, |_| unreachable!()))
+                                .with_evidence(Evidence::zones(Cell::ready(bounds.clone())))
                         };
-                        Ok(Arc::new(leaf.with_evidence(source)))
+                        Ok(Arc::new(leaf))
                     };
                     Arc::new(Plan::lazy(int.clone(), Arc::clone(&ends), children).unwrap())
                 }).collect();

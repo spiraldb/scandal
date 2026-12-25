@@ -25,6 +25,7 @@ pub struct File {
     projection: Option<Projection>,
     /// Row groups that have rows.
     groups: Vec<usize>,
+    zones: Vec<Option<Cell<ZoneTable>>>,
     row_ends: Arc<[u64]>,
 }
 
@@ -79,7 +80,16 @@ impl File {
             Some(p) => arrow_schema_to_vortex_dtype(&p.schema, &footer.session)?,
             None => footer.schema.vortex_dtype().clone(),
         };
-        Ok(Arc::new(File { footer, groups, row_ends: row_ends.into(), dtype, projection }))
+        let row_ends: Arc<[u64]> = row_ends.into();
+        let metadata = Cell::ready(footer.clone());
+        let zones = footer.schema.arrow_schema().fields().iter().enumerate().map(|(i, field)| {
+            if field.data_type().is_nested() { return None }
+            let ends = row_ends.clone();
+            Some(Cell::zones(metadata.clone(), move |footer| {
+                stats::groups(footer, FieldOrdinal(i), ends.clone())?.ok_or_else(|| vortex_err!("missing column statistics"))
+            }))
+        }).collect();
+        Ok(Arc::new(File { footer, groups, row_ends, dtype, projection, zones }))
     }
 
     pub fn dtype(&self) -> &DType { &self.dtype }
@@ -96,7 +106,7 @@ impl File {
     /// Statistics of every row group. They are in the footer, so there is nothing to load.
     pub fn zones(&self, field: FieldOrdinal) -> Option<Cell<ZoneTable>> {
         let field = match &self.projection { Some(p) => FieldOrdinal(*p.roots.get(field.0)?), None => field };
-        stats::groups(&self.footer, field, Arc::clone(&self.row_ends)).ok().flatten().map(Cell::ready)
+        self.zones.get(field.0)?.clone()
     }
 
     fn group(self: &Arc<Self>, group: usize) -> VortexResult<Arc<Plan>> {
@@ -135,14 +145,13 @@ fn column_chunk(footer: &Arc<Footer>, group: usize, field: usize, leaf: usize, d
         // Too large for one read.
         (Err(_), Some(refine)) => Plan::unopened(chunk.rows, chunk.output.clone(), refine),
         (whole, None) => whole?,
-    });
+    })?;
     if let Some(index) = &index {
         plan = plan.holding(index);
     }
     if chunk.dtype == chunk.output {
         let page_zones = index.as_ref().map(|index| stats::pages(&chunk, FieldOrdinal(field), index)).transpose()?.flatten();
         if let Some(zones) = page_zones { plan = plan.with_evidence(Evidence::zones(zones)); }
-        if let Some(values) = chunk.values() { plan = plan.with_evidence(Evidence::values(values)); }
     }
     Ok(plan)
 }

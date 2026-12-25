@@ -62,7 +62,7 @@ impl World {
                 self.ran[at as usize].fetch_add(1, SeqCst);
                 return;
             }
-            if !sweep.open(|_| {}) {
+            if !sweep.open(None, |_| {}) {
                 if waiter.park() {
                     assert!(if until == Until::Done { slot.is_done() } else { slot.is_here() }, "readied for nothing");
                     self.ran[at as usize].fetch_add(1, SeqCst);

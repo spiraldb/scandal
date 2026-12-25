@@ -86,8 +86,8 @@ pub fn random_options(rng: &mut Rng, rows: usize) -> Options {
     let place = |field: usize, place| if field < LEAVES { place } else { Place::Absent };
     let mut column = |field: usize| ColumnOptions {
         paging: rng.pick(&[Paging::Pages, Paging::Pages, Paging::Refine, Paging::Refine, Paging::Whole]),
-        dict: if field == ID { Dict::None } else { rng.pick(&[Dict::None, Dict::Hidden, Dict::Likely, Dict::Declared]) },
-        values: if field < LEAVES { rng.pick(&[Offered::Nowhere, Offered::Group, Offered::Group, Offered::Column]) } else { Offered::Nowhere },
+        dict: if field == ID { Dict::None } else { rng.pick(&[Dict::None, Dict::Shared, Dict::Mixed, Dict::Nested]) },
+        null_entry: field < LEAVES && rng.one_in(4),
         superset: rng.one_in(3),
         page_rows: rng.pick(&[1, 7, 30, 100]).max(rows / 200),
         even: rng.one_in(2),

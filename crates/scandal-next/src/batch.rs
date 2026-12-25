@@ -76,7 +76,7 @@ impl Batch {
         // Only other required predicates can justify an early read (D57).
         let slots = self.slots(|i| !shared.takes(next).contains(&i)
             && self.waiting.iter().any(|id| shared.takes(*id).contains(&i)), &self.region.live());
-        let mut counted = vec![];
+        let mut counted = Default::default();
         let bytes = slots.iter().map(|slot| slot.weight() + slot.value_bytes(&mut counted)).sum();
         let fits = shared.reads.reserved() + wave.bytes() + bytes <= shared.memory;
         if fits && shared.has_spare(wave.bytes()) && speculate(shared.ledger.useful(&self.waiting), shared.round_trip_bytes(), bytes) {
@@ -107,8 +107,8 @@ impl Batch {
                 return Ok(Outcome::Starved(self, more));
             }
             allowed -= more;
-            let reduce = next.is_none() && !shared.query.measures.is_empty() && self.region.visible();
-            if let Drive::Wait(waiter) = self.drive(&wave, if reduce { Until::Done } else { Until::Here }, shared)? {
+            let decode = self.region.visible() && (next.is_some() || !shared.query.measures.is_empty());
+            if let Drive::Wait(waiter) = self.drive(&wave, if decode { Until::Done } else { Until::Here }, shared)? {
                 return self.wait(waiter, shared, ctx);
             }
             if !self.region.visible() {
@@ -116,11 +116,9 @@ impl Batch {
                 self.region.resolve()?;
                 continue;
             }
+            if self.region.expand(next, &open, shared)? { continue }
             let Some(id) = next else { break open };
             let condition = shared.query.conditions.get(id);
-            if let Drive::Wait(waiter) = self.drive(&wave, Until::Done, shared)? {
-                return self.wait(waiter, shared, ctx);
-            }
             self.evaluate(condition, &open, shared, now_ns, ctx)?;
         };
         self.settled(shared);
@@ -131,7 +129,8 @@ impl Batch {
             let here = takes.iter().all(|field| self.region.columns().iter().any(|column| column.field == *field))
                 && slots.iter().all(|slot| slot.is_here())
                 && !self.advice.contains(&condition.id());
-            if here && shared.ledger.pays(condition) {
+            if here && !self.region.columns().iter().any(|c| takes.contains(&c.field) && c.leaves.iter().any(|l| l.packed.is_some()))
+                && shared.ledger.pays(condition) {
                 if let Drive::Wait(waiter) = self.drive(&slots, Until::Done, shared)? {
                     return self.wait(waiter, shared, ctx);
                 }
@@ -213,7 +212,7 @@ impl Batch {
             .filter(|column| include(column.field))
             .flat_map(|column| &column.leaves)
             .filter(|leaf| rows.overlaps_range(leaf.rows.clone()))
-            .map(|leaf| &*leaf.slot)
+            .flat_map(|leaf| std::iter::once(&*leaf.slot).chain(leaf.dictionaries.iter().map(|slot| &**slot)))
             .collect()
     }
 
@@ -227,9 +226,9 @@ impl Batch {
             _ => (Form::Survivors, open),
         };
         let all = open.len() == self.candidates() || self.region.live().difference(rows).is_empty();
-        let input = condition.input.build(rows.len() as usize, |column| self.region.value(column, rows, all, ctx))?;
+        let mask = self.region.filter(condition, rows, all, ctx)?;
         let required = (!condition.is_advice()).then_some(condition.id());
-        let rejected = self.region.decide(required, open, rows, &condition.filter(&input, ctx)?)?;
+        let rejected = self.region.decide(required, open, rows, &mask)?;
         shared.ledger.filtered((condition.id(), generation), form, rows.len(), open.len(), rejected, now_ns().saturating_sub(started));
         Ok(())
     }

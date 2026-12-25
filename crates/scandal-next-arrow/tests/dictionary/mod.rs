@@ -29,7 +29,15 @@ fn dictionary_cost(groups: &[RecordBatch]) -> (usize, usize) {
     let plan = root.downcast_ref::<Arc<scandal_next::plan::Plan>>().unwrap();
     let group = plan.get(groups.len()-1).unwrap();
     let field = group.field(0).unwrap();
-    let Shape::Leaf(leaf, _) = field.shape() else { unreachable!() };
+    let Shape::Dict { codes, values } = field.shape() else { panic!("IPC dictionary lost its shape") };
+    let first = plan.get(0).unwrap().field(0).unwrap();
+    let Shape::Dict { values: other, .. } = first.shape() else { panic!() };
+    assert!(Arc::ptr_eq(other, values));
+    assert!(codes.dtype().is_unsigned_int());
+    let Input::Value(entries) = resolve(&file, values.refinement().unwrap().erase().as_ref(), 0, &mut max) else { panic!() };
+    let entries = entries.downcast_ref::<Arc<scandal_next::plan::ColumnPlan>>().unwrap();
+    assert!(entries.rows() > 0);
+    let Shape::Leaf(leaf) = codes.shape() else { unreachable!() };
     let inputs: Vec<_> = leaf.inputs().iter().map(|n| input(&file, n, 1, &mut max)).collect();
     let Step::Ready(_, weight) = leaf.open(&Inputs(&inputs)).unwrap() else { unreachable!() };
     (max, weight)

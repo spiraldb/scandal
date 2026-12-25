@@ -1,7 +1,7 @@
 //! Which leaves a nested field needs. Values and nulls are the oracle's business.
 
 use vortex_functions::expr::{is_nan, is_null, select};
-use vortex_array::arrays::{BoolArray, Dict, DictArray, VarBinArray};
+use vortex_array::arrays::{BoolArray, Dict, VarBinArray};
 use vortex_functions::expr::byte_length;
 use vortex_expr::get_item;
 use vortex_array::arrays::ListArray;
@@ -295,7 +295,8 @@ fn overlapping_projections_and_predicates_agree_at_every_null_depth() -> VortexR
         });
         if dictionary {
             let values = PrimitiveArray::from_iter((1..16_i64).step_by(2)).into_array();
-            leaf = leaf.with_evidence(Evidence::values(Cell::ready(values)));
+            let codes = PrimitiveArray::from_option_iter((0..16u32).map(|i| (i % 2 == 1).then_some(i / 2))).into_array();
+            leaf = ColumnPlan::dict(ColumnPlan::resident(codes), ColumnPlan::resident(values))?;
         }
         let field = get_item("x", get_item("x", col("s")));
         let filter = or(is_null(field.clone()), lt(field, 10));
@@ -374,12 +375,22 @@ fn review_prefix_storage() {
 }
 
 #[test]
-fn project_byte_length_preserves_dictionary() -> VortexResult<()> {
-    let child = Plan::array(128, DType::Utf8(Nullability::NonNullable), Vec::<Span>::new(), |_| {
-        let codes = PrimitiveArray::from_iter((0..128).map(|i| (i % 2) as u8));
-        let values = VarBinArray::from_strs(vec!["a", "abc"]);
-        Ok(DictArray::try_new(codes.into_array(), values.into_array())?.into_array())
+fn dictionary_validity_is_not_the_struct_it_describes() {
+    let values = ColumnPlan::resident(BoolArray::from_iter([true, false]).into_array());
+    let codes = ColumnPlan::resident(PrimitiveArray::from_iter([0u8, 1, 0]).into_array());
+    let bits = ColumnPlan::dict(codes, values).unwrap();
+    let child = Plan::structure(3, nullable(int()), Children::resident(vec![Arc::new(leaf(&plain(), 0, 0, 3))]), Some(Arc::new(bits))).unwrap();
+    let scan = open(structure(vec![child, leaf(&plain(), 0, 0, 3)]), Setup {
+        projection: vec![1], filter: Some(is_null(col("a"))), ..Default::default()
     });
+    same(run(&scan), vec![vec![1]]);
+}
+
+#[test]
+fn project_byte_length_preserves_dictionary() -> VortexResult<()> {
+    let codes = ColumnPlan::resident(PrimitiveArray::from_iter((0..128).map(|i| (i % 2) as u8)).into_array());
+    let values = ColumnPlan::resident(VarBinArray::from_strs(vec!["a", "abc"]).into_array());
+    let child = ColumnPlan::dict(codes, values)?;
     let table = nested(child);
     let expr = byte_length(col("s")).bind(table.dtype())?;
     let query = Query { filter: None, emit: scandal::plan::Emit::Project(expr), ordered: true, wanted: Wanted::All };

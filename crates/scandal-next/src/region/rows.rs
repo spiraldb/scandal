@@ -7,10 +7,11 @@ use std::sync::Arc;
 
 use scandal::kernel::RowSet;
 use smallvec::SmallVec;
+use vortex_array::ExecutionCtx;
 use vortex_error::VortexResult;
 
 use super::{Fact, Known};
-use crate::condition::{Conclusion, ConditionId, Generation};
+use crate::condition::{Conclusion, Condition, ConditionId, Generation, Verdict};
 use crate::evidence::{Deletes, Recheck};
 use crate::ledger::{Kind, Ledger};
 
@@ -95,6 +96,14 @@ impl Stretch {
 }
 
 impl Rows {
+    /// Apply a dictionary mask to this visit's coverage. Later counts can
+    /// discharge a nullable prefix without evaluating the entries again.
+    pub fn values(&mut self, rows: Range<u64>, condition: &Condition, test: &Verdict, ctx: &mut ExecutionCtx, ledger: &Ledger) -> bool {
+        let valid = |fact: &Fact| !self.lacks(rows.clone(), fact);
+        let Ok(proof) = condition.values_for(rows.clone(), test, ctx, valid) else { return false };
+        self.learn(&proof, Kind::Values, true, None, ledger)
+    }
+
     pub(super) fn new(span: Range<u64>) -> Self {
         let mut parts = VecDeque::new();
         if !span.is_empty() {

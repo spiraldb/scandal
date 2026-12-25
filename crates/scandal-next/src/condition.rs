@@ -100,6 +100,28 @@ struct Proofs {
     nulls: SmallVec<[OnceLock<Option<bool>>; 1]>,
 }
 
+/// One evaluation against the entries, in dictionary order. The snapshot
+/// also owns the first-null trials shared with bounds and nullable codes.
+#[derive(Clone)]
+pub(crate) struct Verdict {
+    proofs: Arc<Proofs>,
+    hits: Mask,
+    // Summarize non-null entries once, even when many pages share this mask.
+    none: bool,
+    all: bool,
+}
+
+impl Verdict {
+    pub(crate) fn apply(&self, condition: &Condition, codes: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Mask> {
+        let hits = scandal::kernel::eval_codes_mask(codes, &self.hits, ctx)?;
+        if codes.dtype().is_nullable() {
+            let valid = codes.validity()?.execute_mask(codes.len(), ctx)?;
+            if !valid.all_true() && condition.null_passes(&self.proofs, 0, ctx)? { return Ok(hits | &!valid) }
+        }
+        Ok(hits)
+    }
+}
+
 /// One input position per statistic, in CompiledProof evaluation order.
 struct BoundProof {
     proof: CompiledProof,
@@ -253,24 +275,27 @@ impl Condition {
     fn finish(&self, mut out: Conclusion, proofs: &Proofs, ctx: &mut ExecutionCtx,
               mut valid: impl FnMut(&Fact) -> bool) -> VortexResult<Conclusion> {
         if out.reject.is_empty() && out.accept.is_empty() { return Ok(out) }
-        for (prefix, trial) in self.nullable.iter().zip(&proofs.nulls) {
+        for (i, prefix) in self.nullable.iter().enumerate() {
             let fact = Fact::NotNull(prefix.path.clone());
             if valid(&fact) || out.valid.iter().any(|(f, set)| *f == fact && set.len() == out.rows.end - out.rows.start) {
                 continue;
             }
-            let passes = trial.get_or_init(|| {
-                #[cfg(test)]
-                NULL_TRIALS.set(NULL_TRIALS.get() + 1);
-                let field = &self.fields[0];
-                let null = ConstantArray::new(Scalar::null(field.dtype.as_nullable()), 1).into_array();
-                let input = self.input.trial(field, &null, Some(prefix.path.len())).ok()?;
-                #[cfg(test)]
-                crate::tests::work::ENTRIES.set(crate::tests::work::ENTRIES.get() + 1);
-                Some(proofs.filter(&input, ctx).ok()?.value(0))
-            }).ok_or_else(|| vortex_err!("could not evaluate the null case"))?;
-            out.nulls.push((fact, passes));
+            out.nulls.push((fact, self.null_passes(proofs, i, ctx)?));
         }
         Ok(out)
+    }
+
+    fn null_passes(&self, proofs: &Proofs, i: usize, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+        proofs.nulls[i].get_or_init(|| {
+            #[cfg(test)]
+            NULL_TRIALS.set(NULL_TRIALS.get() + 1);
+            let field = &self.fields[0];
+            let null = ConstantArray::new(Scalar::null(field.dtype.as_nullable()), 1).into_array();
+            let input = self.input.trial(field, &null, Some(self.nullable[i].path.len())).ok()?;
+            #[cfg(test)]
+            crate::tests::work::ENTRIES.set(crate::tests::work::ENTRIES.get() + 1);
+            Some(proofs.filter(&input, ctx).ok()?.value(0))
+        }).ok_or_else(|| vortex_err!("could not evaluate the null case"))
     }
 
     /// Bind compatible tables together. Single-field bounds describe the
@@ -346,30 +371,34 @@ impl Condition {
     }
 
     pub fn prove_values(&self, rows: Range<u64>, values: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Conclusion> {
-        self.values_for(rows, values, ctx, |_| false)
+        let Some(test) = self.test_values(values, ctx)? else { return self.conclusion(rows, &self.proofs()) };
+        self.values_for(rows, &test, ctx, |_| false)
     }
 
-    pub(crate) fn values_for(&self, rows: Range<u64>, values: &ArrayRef, ctx: &mut ExecutionCtx,
-                            valid_on: impl FnMut(&Fact) -> bool) -> VortexResult<Conclusion> {
+    pub(crate) fn test_values(&self, values: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<Verdict>> {
         let proofs = self.proofs();
-        let mut out = self.conclusion(rows.clone(), &proofs)?;
-        let [field] = &self.fields[..] else { return Ok(out) };
-        if self.fallible || !proofs.is_usable { return Ok(out) }
-        let dtype = &field.dtype;
-        vortex_ensure!(dtype.eq_ignore_nullability(values.dtype()), "values of {} for a field of {dtype}", values.dtype());
+        if self.decided_by().is_none() || !proofs.is_usable { return Ok(None) }
+        let field = &self.fields[0];
+        vortex_ensure!(field.dtype.eq_ignore_nullability(values.dtype()), "values of {} for a field of {}", values.dtype(), field.dtype);
         #[cfg(test)]
         TRIALS.set(TRIALS.get() + 1);
         let valid = values.validity()?.execute_mask(values.len(), ctx)?;
-        let entries = if valid.all_true() { values.clone() } else { values.filter(valid)? };
-        if entries.is_empty() && proofs.nulls.is_empty() { return Ok(out) }
-        let input = self.input.trial(field, &entries, None)?;
+        let input = self.input.trial(field, values, None)?;
         #[cfg(test)]
         crate::tests::work::ENTRIES.set(crate::tests::work::ENTRIES.get() + input.len());
-        let mask = proofs.filter(&input, ctx)?;
+        let hits = proofs.filter(&input, ctx)?;
+        let passed = (&hits & &valid).true_count();
+        Ok(Some(Verdict { proofs, hits, none: passed == 0, all: passed == valid.true_count() }))
+    }
+
+    pub(crate) fn values_for(&self, rows: Range<u64>, test: &Verdict, ctx: &mut ExecutionCtx,
+                            valid_on: impl FnMut(&Fact) -> bool) -> VortexResult<Conclusion> {
+        let mut out = self.conclusion(rows.clone(), &test.proofs)?;
+        if test.none && test.all && test.proofs.nulls.is_empty() { return Ok(out) }
         let covered = RowSet::from_range(rows);
-        if mask.true_count() == 0 { out.reject = covered.clone() }
-        if !self.is_advice && mask.true_count() == mask.len() { out.accept = covered }
-        self.finish(out, &proofs, ctx, valid_on)
+        if test.none { out.reject = covered.clone() }
+        if !self.is_advice && test.all { out.accept = covered }
+        self.finish(out, &test.proofs, ctx, valid_on)
     }
 
     /// Exact evaluation, with null counted as not true. `rows` is a struct array holding at least
@@ -512,6 +541,14 @@ pub struct Zone {
 }
 
 impl ZoneTable {
+    /// Retained column and range storage, excluding shared row ends.
+    pub fn weight(&self) -> usize {
+        self.min.iter().chain(&self.max).map(|a| a.nbytes() as usize).sum::<usize>()
+            + self.row_ends.len() * size_of::<Range<u64>>()
+            + self.null_count.iter().chain(&self.nan_count).map(|v| size_of_val(&**v)).sum::<usize>()
+            + self.exact.as_ref().map_or(0, |v| size_of_val(&**v))
+    }
+
     #[cfg(feature = "audit")]
     pub(crate) fn claim(&self, i: usize, ctx: &mut ExecutionCtx) -> VortexResult<Zone> {
         let mut bound = |a: &Option<ArrayRef>| -> VortexResult<Option<Scalar>> {
