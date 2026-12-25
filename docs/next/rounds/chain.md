@@ -8,16 +8,27 @@ Opening is linear in the length of the metadata chain, with no change to `crates
 
 | | Before | After |
 |---|---|---|
-| Instructions to open, M (callgrind) | BASE | 555 |
-| Instructions of the scan after it, M | BASESCAN | 656 |
+| Instructions to open, M (callgrind) | 7,280 | 549 |
+| Instructions of the scan after it, M | 540 | 542 |
 | Dependent round trips to open, 20 ms link | 31 | 6 |
 | Dependent round trips to open, link without latency | 31 | 31 |
 | Reads to open | 32 | 7 |
 | Bytes to open | 8,138,752 | 8,138,752 |
 | Bytes of open and scan | 164,114,432 | 164,114,432 |
+| One of three such tables in a file, 300 row groups: instructions to open, M | 187 | 91 |
+| The same: round trips to open | 10 | 7 |
+| The same: bytes to open | 2,633,728 | 2,633,728 |
 | `lineitem` SF1, one column: round trips, reads and bytes to open | 2, 2, 274,432 | the same |
 
 The engine resolves the opening cell inside a scan, and every read of a round trip is answered at once (`examples/opening.rs`). Without latency the engine rightly takes no risk, so it reads one block at a time.
+
+Counted with `MALLOC_MMAP_THRESHOLD_=131072`. With the default, the example's own zeroed read buffers come from recycled memory more often after the change, which adds 104 M to its scan.
+
+## Tests
+
+- Differential test, all rows equal: 60 files (debug) and 300 files from seed 1000 (release, 5 refused as Zstandard), 8 queries each.
+- All tests of `scandal-duckdb-format` pass. The other two tests of the crate pass.
+- Not run: the old engine on the new file, a real store, corrupt chains, a free list or a catalog of several blocks on purpose, wall times.
 
 ## How
 
