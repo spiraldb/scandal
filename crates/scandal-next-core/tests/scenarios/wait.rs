@@ -50,22 +50,19 @@ fn publication_reaches_all_readers_even_if_one_disappears() {
         w.ask(0, 1);
         assert_eq!(w.step(1), Saw::Idle);
         assert_eq!(w.step(2), Saw::Idle);
-        w.work(0);
+        assert!(matches!(w.work(0), Saw::Reads(_)));
         assert!(matches!(w.workers[1].0, Doing::Free));
         assert!(matches!(w.workers[2].0, Doing::Free));
         w
     };
     for active in [1, 2] {
         let mut w = make();
-        for _ in 0..2 {
-            assert!(matches!(w.step(active), Saw::Reads(_)));
-        }
+        assert!(matches!(w.step(active), Saw::Reads(_)));
         assert_eq!(w.step(active), Saw::Idle);
         w.apply(Event::Arrive(1));
         w.apply(Event::Arrive(0));
         w.ask(active, 1);
-        w.work(active);
-        assert!(matches!(w.step(active), Saw::Output(_)));
+        assert!(matches!(w.work(active), Saw::Output(_)));
         w.run().expect(&[(1, 1)], Ok(()));
     }
 }
@@ -129,8 +126,7 @@ fn an_old_failure_cannot_wake_a_new_wait() {
         w.launch(2);
         w.arrive(span(1));
         w.ask(0, 1);
-        w.work(0);
-        w.read(0, span(3));
+        assert_eq!(w.work(0), Saw::Reads(vec![span(3)]));
         w.fail(span(2), 256);
         w
     };
@@ -188,4 +184,27 @@ fn cancellation_races_a_failed_arrival() {
         let stop = if first == Some(&Event::Cancel) { Stop::Cancelled } else { Stop::Failed(29) };
         w.expect(&[], Err(stop));
     });
+}
+
+// A second worker can take the next batch once the packet reaches its budget.
+#[test]
+fn a_full_packet_leaves_the_next_batch_ready() {
+    let config = Config { packet: 10, ..Config::default() };
+    let jobs = vec![Job::batch(1, 0..1).cost(4), Job::batch(2, 1..2).cost(6), Job::batch(3, 2..3)];
+    let mut w = World::new(config, 8, 1, 2, jobs);
+    assert_eq!(w.step(0), Saw::Packet(vec![1, 2]));
+    w.ask(1, 3);
+    assert_eq!(w.work(1), Saw::Idle);
+    w.run().expect(&[(1, 1), (2, 1), (3, 1)], Ok(()));
+}
+
+#[test]
+fn a_cut_batch_cannot_be_addressed_by_its_old_explorers_id() {
+    let root = Job::explore(1, 0..1).then(Act::Explored(vec![Job::batch(2, 0..1)]));
+    let mut w = scan(vec![root]);
+    w.ask(0, 1);
+    let old = w.id(1).unwrap();
+    assert_eq!(w.work(0), Saw::Packet(vec![2]));
+    assert_eq!(w.owner.place(old), None);
+    w.run().expect(&[(2, 1)], Ok(()));
 }

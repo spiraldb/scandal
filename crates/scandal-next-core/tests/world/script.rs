@@ -122,6 +122,8 @@ pub struct Job {
     /// The wants it is filed with first.
     pub wants: Vec<Want>,
     pub cost: u64,
+    /// Bytes of memory that each of its runs asks for.
+    pub room: usize,
     pub rechecks: bool,
     pub acts: VecDeque<Act>,
 }
@@ -134,7 +136,7 @@ impl Drop for Job {
 
 impl Job {
     fn new(tag: u32, role: Role, rows: Range<u64>) -> Self {
-        Job { tag, role, rows, wants: Vec::new(), cost: 1_000, rechecks: false, acts: VecDeque::new() }
+        Job { tag, role, rows, wants: Vec::new(), cost: 1_000, room: 0, rechecks: false, acts: VecDeque::new() }
     }
 
     /// A batch over these positions.
@@ -170,6 +172,12 @@ impl Job {
         self
     }
 
+    /// Bytes of memory that each of its runs asks for.
+    pub fn room(mut self, bytes: usize) -> Self {
+        self.room = bytes;
+        self
+    }
+
     /// Expected nanoseconds of a run.
     pub fn cost(mut self, cost: u64) -> Self {
         self.cost = cost;
@@ -184,7 +192,7 @@ impl Job {
 
     /// The job as the owner takes it back.
     pub fn into_filing(self) -> Filing<Job> {
-        Filing { rows: self.rows.clone(), wants: self.wants.clone(), cost: self.cost, rechecks: self.rechecks, job: self }
+        Filing { rows: self.rows.clone(), wants: self.wants.clone(), room: self.room, cost: self.cost, rechecks: self.rechecks, job: self }
     }
 }
 
@@ -196,9 +204,4 @@ pub fn bytes(object: u32, start: u64, end: u64) -> Key {
 /// The shared value `name`.
 pub fn value(name: u64) -> Key {
     Key::Value(Name(name))
-}
-
-/// So many bytes of memory.
-pub fn room(bytes: usize) -> Key {
-    Key::Room(bytes)
 }

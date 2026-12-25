@@ -40,8 +40,7 @@ fn promoted_prefix_passes_a_queued_offer() {
         w.read(0, span(1));
         w.arrive(span(1));
         w.ask(0, 1);
-        w.work(0);
-        w.read(1, span(3));
+        assert_eq!(w.work(0), Saw::Reads(vec![span(3)]));
         w
     };
     all(make, |w| {
@@ -118,21 +117,21 @@ fn urgency_comes_from_current_consumers() {
     for retire in [false, true] {
         all(|| {
             let k = Job::make(4, 7).wants([need(4)]);
-            let mut a = Job::batch(1, 0..1).wants([Want::news(value(7))]);
-            if retire {
-                a = a.rechecks().then(Act::Nothing);
-            }
+            let a = Job::batch(1, 0..1).wants([Want::news(value(7)), Want::news(value(8))]);
             let b = Job::batch(2, 1..2).wants([need(2), Want::spec(value(7))]);
-            let mut w = scan(vec![a, b, k]);
-            w.reads = 1;
+            let a = if retire { a.then(Act::Nothing) } else { a };
+            let mut w = scan(vec![a, b, k, Job::make(5, 8)]);
             if retire {
-                w.tighten();
+                // Resident evidence retires the head before any read can leave.
                 w.reads = 0;
-                w.ask(0, 1);
-                w.work(0);
+                w.ask(0, 5);
+                assert_eq!(w.work(0), Saw::Packet(vec![1]));
                 w.reads = 1;
+                assert_eq!(w.work(0), Saw::Reads(vec![span(2)]));
+            } else {
+                w.reads = 1;
+                w.read(1, span(4));
             }
-            w.read(1, span(if retire { 2 } else { 4 }));
             w
         }, |w| {
             let rows = [(1, 1), (2, 1)];
@@ -157,12 +156,13 @@ fn tightening_cannot_starve_a_survivor() {
             w.tighten();
             w.ask(0, 1);
             assert_eq!(w.step(1), Saw::Idle);
-            w.work(0);
-            w.read(0, span(i));
+            assert_eq!(w.work(0), Saw::Reads(vec![span(i)]));
             w.arrive(span(i));
             if i < turns {
                 w.ask(0, 1);
-                w.work(0);
+                w.bank.set_memory(0, &mut vec![]);
+                assert!(matches!(w.work(0), Saw::NeedMemory(_)));
+                w.raise_memory(1024);
             }
         }
         w.run().expect(&[(1, 1)], Ok(()));
@@ -187,9 +187,8 @@ fn a_late_make_report_inherits_the_new_urgency() {
         w.arrive(span(1));
         w.ask(0, 1);
         w.work(0);
-        w.work(1);
         w.reads = 1;
-        w.read(1, span(3));
+        assert_eq!(w.work(1), Saw::Reads(vec![span(3)]));
         w
     }, |w| w.expect(&[(1, 1)], Ok(())));
 }
@@ -222,8 +221,51 @@ fn a_replaced_group_issues_only_its_last_member() {
         w.read(0, span(1));
         w.arrive(span(1));
         w.ask(0, 1);
-        w.work(0);
-        w.read(1, last);
+        assert_eq!(w.work(0), Saw::Reads(vec![last]));
         w.run().expect(&[(1, 1)], Ok(()));
     }
+}
+
+// A maker may still be discovering inputs when its last user withdraws.
+#[test]
+fn a_maker_returning_for_more_after_withdrawal_is_unused() {
+    let user = Job::batch(1, 1..2).wants([Want::spec(value(7))]).then(more([need(1)]));
+    let maker = Job::make(2, 7).then(more([need(2)]));
+    let mut w = scan(vec![user, maker]);
+    w.ask(0, 2);
+    w.ask(1, 1);
+    assert_eq!(w.work(1), Saw::Reads(vec![span(1)]));
+    assert_eq!(w.work(0), Saw::Idle);
+    w.run().expect(&[(1, 1)], Ok(()));
+    assert_eq!(w.issued, [span(1)]);
+}
+
+#[test]
+fn ready_makers_precede_even_the_batch_at_zero() {
+    let batch = Job::batch(1, 0..1).wants([Want::spec(value(7))]);
+    let mut w = scan(vec![batch, Job::make(2, 7)]);
+    w.ask(0, 2);
+    w.run().expect(&[(1, 1)], Ok(()));
+}
+
+#[test]
+fn a_makers_own_stale_wants_need_judgment() {
+    let user = Job::batch(1, 0..1).wants([Want::must(value(7))]);
+    let maker = Job::make(2, 7).rechecks().wants([need(2)]).then(Act::Made(7));
+    let mut w = scan(vec![user, maker]);
+    w.tighten();
+    w.ask(0, 2);
+    w.run().expect(&[(1, 1)], Ok(()));
+    assert!(w.issued.is_empty());
+}
+
+// The head wants the later bytes. The earlier neighbour is exactly one gap away.
+#[test]
+fn a_join_reaches_backwards_to_the_gap_boundary() {
+    let head = Job::batch(1, 0..1).wants([Want::must(bytes(1, 12, 20))]);
+    let tail = Job::batch(2, 1..2).wants([need(1)]);
+    let config = Config { gap: 4, ..Config::default() };
+    let mut w = World::new(config, 20, 1, 1, vec![head, tail]);
+    w.read(0, Span::new(1, 0, 20));
+    w.run().expect(&[(1, 1), (2, 1)], Ok(()));
 }

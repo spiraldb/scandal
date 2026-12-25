@@ -26,8 +26,6 @@ pub enum Key {
     Bytes(Span),
     /// A shared value. It settles when the `Make` job of that name reports it.
     Value(Name),
-    /// So many bytes of memory to work in. It settles when the bank pays them.
-    Room(usize),
 }
 
 /// One thing that a job lacks.
@@ -68,9 +66,18 @@ pub struct Filing<J> {
     pub job: J,
     /// Its positions in the output order. Unused for a `Make`.
     pub rows: Range<u64>,
-    /// Everything it lacks, the whole list. A place in this list is a place in [`Task::have`].
+    /// Everything it lacks, the whole list. A place in this list is a place in [`Task::have`], also
+    /// when two wants name the same thing: each keeps its kind and gets its place filled.
     /// With no `Must` and no `News` among them the job is ready at once.
+    ///
+    /// Bytes that the last filing of this job named, or bytes inside them, are not read again while
+    /// they are queued (the same span), in the air or here. Bytes that failed are read again by any
+    /// want that names them again, so a job drops a want whose failure it has seen. Private runs of
+    /// different jobs may overlap and are then read twice, unless one read joins them.
     pub wants: Vec<Want>,
+    /// Bytes of memory that its next run needs to work in, one sum. They are drawn when a worker
+    /// takes the job because it is ready, and leave with the task.
+    pub room: usize,
     /// Expected nanoseconds of its next run, for sizing packets.
     pub cost: u64,
     /// Whether its wants were chosen under the host's bounds, so that tighter bounds may change them.
@@ -88,8 +95,10 @@ pub struct New<J> {
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Report<J, V, E> {
     /// It goes on later. The filing replaces its range (inside the old one) and all of its wants.
-    /// The new jobs lie inside the old range too: batches cut on the way, remainders, and a `Make`
-    /// for every value that a want of this report names. A `Make` whose name the owner knows is dropped.
+    /// The new jobs lie inside the old range too: batches cut on the way, remainders, and a fresh
+    /// `Make` for every value that a want of this report names. The owner lets the fresh one go if it
+    /// knows a maker of that name that is in work, made or kept, and takes it in place of one that
+    /// failed: a value that failed is made again from the new recipe, which reads its inputs again.
     Lacks(Filing<J>, Vec<New<J>>),
     /// An explorer is done, and these jobs cover what is left of its rows.
     Explored(Vec<New<J>>),
@@ -97,7 +106,9 @@ pub enum Report<J, V, E> {
     Rows(Option<(V, u64)>),
     /// A `Make` is done.
     Made(V),
-    /// The job failed. An explorer says what it had cut before; the error stands after those jobs.
+    /// The job failed. An explorer says what it had cut before. Under an ordered limit those jobs are
+    /// filed and the error stands on the rows after them, of which they must leave at least one.
+    /// Otherwise the scan ends at once and what was cut is let go.
     Failed(Vec<New<J>>, E),
 }
 
@@ -109,7 +120,9 @@ pub struct Task<J, V, E> {
     /// One place per want of the last filing: `None` while it has not settled. Bytes come as the value
     /// of the whole read that covered them, which the caller cuts.
     pub have: Vec<Option<Result<V, E>>>,
-    /// Bytes of memory paid for its `Room` wants. They leave the owner with the task.
+    /// Bytes of memory drawn for it, as its filing asked. They leave the owner with the task: the
+    /// caller puts them into what the job allocates. Nothing for a job that is only handed out to be
+    /// judged again under newer bounds.
     pub room: usize,
 }
 
@@ -140,9 +153,11 @@ pub struct Caller {
     pub who: Who,
     /// How many reads the caller will take now. Zero for a caller that does no I/O.
     pub reads: usize,
-    /// The version of the host's bounds that the caller has compiled. It only rises.
+    /// The version of the host's bounds that the caller has compiled. It only rises. The caller
+    /// passes the same number to the `report` and the `step` of one lock section.
     pub advice: u64,
-    /// Whether the first position and what it needs may draw memory that the bank does not have.
+    /// Whether the first position and everything it cannot do without (its reads, the makers it must
+    /// have and theirs, the room of each) may draw memory that the bank does not have.
     pub debt: bool,
 }
 
@@ -178,7 +193,8 @@ pub enum Stop<E> {
 pub enum Fault {
     /// Jobs remain, none can run, nothing is in the air or can be issued, and no memory is missing.
     Stuck,
-    /// A report put rows outside the job that made it, or two jobs on the same rows.
+    /// A report put rows outside the job that made it, or two jobs on the same rows, or left no rows
+    /// for the error of an explorer to stand on.
     Rows,
     /// A want names a value for which no `Make` exists and the report brings none.
     Unnamed,
@@ -213,9 +229,13 @@ impl<J, V, E> Default for Effects<J, V, E> {
 pub struct Config {
     /// Whether rows are handed out in order of position.
     pub ordered: bool,
-    /// How many rows the scan may hand out, if it has a limit.
+    /// How many rows the scan may hand out, if it has a limit. Without order any rows count and a
+    /// failure ends the scan at once. With order a failure waits for its turn, and goes if the rows
+    /// before it fill the limit.
     pub limit: Option<u64>,
-    /// How many batches may exist before explorers stop being started.
+    /// How many jobs with rows may have been started before explorers stop being started: batches,
+    /// explorers that wait or are out, and rows that wait for their turn all count. The explorer at
+    /// the first position is started whatever the count.
     pub ahead: usize,
     /// Expected nanoseconds of work in one packet.
     pub packet: u64,

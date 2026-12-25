@@ -24,8 +24,7 @@ fn a41_failure_reaches_a_consumer_even_while_it_runs() {
         w.launch(3);
         w.arrive(span(1));
         w.ask(0, 3);
-        w.work(0);
-        w.read(0, span(2));
+        assert_eq!(w.work(0), Saw::Reads(vec![span(2)]));
         if place != Place::Filed {
             w.arrive(span(8));
         }
@@ -66,25 +65,22 @@ fn b52_only_current_wants_can_leave() {
         w.expect(if old { &[(1, 1)] } else { &[] }, Ok(()));
     });
 
-    for stage in 0..3 {
+    for before_report in [true, false] {
         let mut w = make();
         w.ask(0, 1);
-        if stage == 0 {
+        // Hold issue until a caller with new bounds gets to choose.
+        w.bank.set_memory(0, &mut vec![]);
+        if before_report {
             w.apply(Event::Tighten);
             assert_eq!(w.step(1), Saw::Idle);
-            w.work(0);
-        } else {
-            w.work(0);
-            if stage == 2 {
-                w.bank.set_memory(0, &mut vec![]);
-                assert!(matches!(w.step(0), Saw::NeedMemory(_)));
-            }
+        }
+        assert!(matches!(w.work(0), Saw::NeedMemory(_)));
+        if !before_report {
             w.apply(Event::Tighten);
         }
+        w.raise_memory(1024);
         w.ask(1, 1);
-        if matches!(w.workers[0].0, Doing::Free) {
-            assert_eq!(w.step(0), Saw::Idle);
-        }
+        assert_eq!(w.step(0), Saw::Idle);
         w.work(1);
         w.run().expect(&[], Ok(()));
         assert!(w.issued.is_empty());
@@ -120,14 +116,14 @@ fn c81_one_charge_for_the_gap_and_all_slices() {
     w.ask(0, 3);
     let Doing::Holding(tasks) = &w.workers[0].0 else { unreachable!() };
     let slice = tasks[0].have[0].as_ref().unwrap().as_ref().unwrap().clone();
-    w.work(0);
+    let mut next = w.work(0);
     assert!(!w.bank.clone().account(w.scan).draw(1, false, Who(22)));
     while w.owner.ended().is_none() && w.delivered.len() < 2 {
-        match w.step(0) {
+        next = match next {
             Saw::Packet(_) => w.work(0),
-            Saw::Output(_) => {}
+            Saw::Output(_) => w.step(0),
             other => panic!("{other:?}"),
-        }
+        };
     }
     assert_eq!(w.bank.drawn(), 64);
     drop(slice);
@@ -208,11 +204,12 @@ fn e152_late_facts_replace_the_whole_wait() {
     for i in 1..=3 {
         w.arrive(span(i));
         w.ask(0, 1);
-        w.work(0);
+        let next = w.work(0);
+        if i == 3 {
+            assert_eq!(next, Saw::Packet(vec![2]));
+        }
     }
-    w.ask(0, 2);
-    w.work(0);
-    assert!(matches!(w.step(0), Saw::Output(_)));
+    assert!(matches!(w.work(0), Saw::Output(_)));
     assert_eq!(w.step(0), Saw::Done(Ok(())));
     assert_eq!(w.air[0].span, span(4));
     w.run().expect(&[(2, 2)], Ok(()));

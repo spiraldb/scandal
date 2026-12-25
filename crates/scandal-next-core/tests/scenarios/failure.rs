@@ -14,7 +14,7 @@ fn first_required_arrival_wins_before_another_issue() {
     };
     all(make, |w| {
         let first = w.trace.iter().find_map(|e| match e {
-            Event::Arrive(i) => Some(10 * (1 + *i as u32)),
+            Event::Arrive(i) if *i < 2 => Some(10 * (1 + *i as u32)),
             _ => None,
         }).unwrap();
         w.expect(&[], Err(Stop::Failed(first)));
@@ -118,9 +118,8 @@ fn retry_of_more_keeps_the_other_inputs() {
         w.read(0, span(1));
         w.arrive(span(1));
         w.ask(0, 3);
-        w.work(0);
-        w.ask(0, 2);
-        w.work(0);
+        assert_eq!(w.work(0), Saw::Packet(vec![2]));
+        assert!(matches!(w.work(0), Saw::Reads(_)));
         w.launch(2);
         w
     };
@@ -199,7 +198,11 @@ fn retry_without_the_bad_neighbour() {
                 .wants([need(1), Want::spec(bytes(1, 8, 16))]);
             let mut w = scan(vec![batch]);
             w.read(0, Span::new(1, 0, 16));
-            w.mixed_failure(48);
+            assert!(w.owner.joined(w.air[0].flight));
+            w.fail(span(1), 48);
+            w.apply(Event::Arrive(0));
+            w.bad.clear();
+            assert!(w.owner.ended().is_none());
             if fails_again {
                 w.fail(span(1), 49);
             }
@@ -279,11 +282,9 @@ fn a_failed_retry_cannot_park_behind_a_second_input() {
                 rows: None, wants: vec![Want::must(value(7)), need(2)], news: vec![recipe()],
             });
         let mut w = scan(vec![user, recipe()]);
-        for tag in [2, 1] {
-            w.ask(0, tag);
-            w.work(0);
-        }
-        w.read(0, span(2));
+        w.ask(0, 2);
+        assert_eq!(w.work(0), Saw::Packet(vec![1]));
+        assert_eq!(w.work(0), Saw::Reads(vec![span(2)]));
         w.ask(1, 2);
         w.work(1);
         assert_eq!(w.step(0), Saw::Done(Err(Stop::Failed(34))));
@@ -317,4 +318,22 @@ fn optional_evidence_cannot_fail_projection_or_hide_a_bad_footer() {
             }
         });
     }
+}
+
+// A second observer of a failed value is still here when the first retries.
+#[test]
+fn retry_with_another_news_consumer_preserves_readiness() {
+    let old = Job::make(3, 7).wants([need(1)]);
+    let fresh = Job::make(4, 7).wants([need(1)]);
+    let first = Job::batch(1, 0..1).wants([Want::news(value(7))])
+        .then(Act::Lacks { wants: vec![Want::must(value(7))], news: vec![fresh], rows: None });
+    let second = Job::batch(2, 1..2).wants([Want::news(value(7))]);
+    let mut w = scan(vec![first, second, old]);
+    w.read(0, span(1));
+    w.fail(span(1), 37);
+    w.arrive(span(1));
+    w.bad.clear();
+    w.ask(0, 1);
+    assert_eq!(w.work(0), Saw::Reads(vec![span(1)]));
+    w.run().expect(&[(1, 1), (2, 1)], Ok(()));
 }

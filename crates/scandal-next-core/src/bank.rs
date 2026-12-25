@@ -8,7 +8,8 @@ use alloc::vec::Vec;
 use crate::ids::{ScanId, Who};
 
 /// How an owner reaches the bank on behalf of its scan. Every call decides and takes in one go:
-/// nothing can be read here and acted on later. An ended scan is refused everything.
+/// nothing can be read here and acted on later. An ended scan is refused memory, slots and delivery;
+/// the slots it holds stay taken until their reads land.
 pub trait Teller {
     /// Takes `bytes` of memory if the bank has them, or in any case on `debt`. When it refuses,
     /// `or_wait` is woken once memory comes back.
@@ -21,7 +22,7 @@ pub trait Teller {
     /// scan waits for a slot, a scan gets no more than its even share.
     fn slot(&mut self, or_wait: Who) -> bool;
 
-    /// Frees the slot of a read that has arrived, failed or been dropped.
+    /// Frees the slot of a read that has arrived, failed or been dropped, also after the scan's end.
     fn landed(&mut self, wake: &mut Vec<Who>);
 
     /// The number of the next delivery of this scan, if this part of it may deliver now.
@@ -57,12 +58,13 @@ pub struct Bank {
 impl Bank {
     /// A bank with so many bytes of memory and so many reads at a time.
     pub fn new(memory: usize, slots: usize) -> Self {
-        todo!("{memory} {slots}")
+        Bank { memory, drawn: 0, slots, taken: 0, fronts: Vec::new(), short: Vec::new(), queued: Vec::new() }
     }
 
     /// Adds a scan.
     pub fn open(&mut self) -> ScanId {
-        todo!()
+        self.fronts.push(Front { head: 0, delivered: 0, slots: 0, ended: false });
+        ScanId(u32::try_from(self.fronts.len() - 1).unwrap_or(u32::MAX))
     }
 
     /// The bank as `scan` reaches it.
@@ -72,12 +74,18 @@ impl Bank {
 
     /// Returns memory whose last holder has let go. Callers that wait for memory go to `wake`.
     pub fn give(&mut self, bytes: usize, wake: &mut Vec<Who>) {
-        todo!("{bytes} {wake:?}")
+        self.drawn = self.drawn.saturating_sub(bytes);
+        if bytes > 0 {
+            wake.append(&mut self.short);
+        }
     }
 
     /// Changes the budget. Memory already drawn stays drawn.
     pub fn set_memory(&mut self, bytes: usize, wake: &mut Vec<Who>) {
-        todo!("{bytes} {wake:?}")
+        if bytes > self.memory {
+            wake.append(&mut self.short);
+        }
+        self.memory = bytes;
     }
 
     /// Bytes drawn and not given back. More than the budget while somebody runs on debt.
@@ -95,9 +103,19 @@ impl Bank {
         self.fronts.get(scan.0 as usize).is_none_or(|front| front.ended)
     }
 
-    /// Checks the sums: slots taken are the slots of the fronts, and nobody waits who could be served.
+    /// Checks the sums: the slots taken are the slots of the scans, and no scan holds more than there are.
     pub fn audit(&self) -> Result<(), &'static str> {
-        todo!()
+        if self.taken != self.fronts.iter().map(|front| front.slots).sum::<usize>() {
+            return Err("the slots taken are not the slots of the scans");
+        }
+        if self.taken > self.slots {
+            return Err("more slots are taken than the device has");
+        }
+        Ok(())
+    }
+
+    fn front(&mut self, scan: ScanId) -> Option<&mut Front> {
+        self.fronts.get_mut(scan.0 as usize).filter(|front| !front.ended)
     }
 }
 
@@ -110,7 +128,17 @@ pub struct Account<'a> {
 
 impl Teller for Account<'_> {
     fn draw(&mut self, bytes: usize, debt: bool, or_wait: Who) -> bool {
-        todo!("{bytes} {debt} {or_wait:?} {:?}", self.scan)
+        if self.bank.front(self.scan).is_none() {
+            return false;
+        }
+        if !debt && self.bank.drawn.saturating_add(bytes) > self.bank.memory {
+            if !self.bank.short.contains(&or_wait) {
+                self.bank.short.push(or_wait);
+            }
+            return false;
+        }
+        self.bank.drawn = self.bank.drawn.saturating_add(bytes);
+        true
     }
 
     fn give(&mut self, bytes: usize, wake: &mut Vec<Who>) {
@@ -118,18 +146,46 @@ impl Teller for Account<'_> {
     }
 
     fn slot(&mut self, or_wait: Who) -> bool {
-        todo!("{or_wait:?}")
+        let scan = self.scan;
+        let open = self.bank.fronts.iter().filter(|front| !front.ended).count().max(1);
+        let share = (self.bank.slots / open).max(1);
+        let others = self.bank.queued.iter().any(|(other, _)| *other != scan);
+        let full = self.bank.taken >= self.bank.slots;
+        let Some(front) = self.bank.front(scan) else { return false };
+        if full || (others && front.slots >= share) {
+            if !self.bank.queued.contains(&(scan, or_wait)) {
+                self.bank.queued.push((scan, or_wait));
+            }
+            return false;
+        }
+        front.slots += 1;
+        self.bank.taken += 1;
+        true
     }
 
     fn landed(&mut self, wake: &mut Vec<Who>) {
-        todo!("{wake:?}")
+        let Some(front) = self.bank.fronts.get_mut(self.scan.0 as usize) else { return };
+        if front.slots > 0 {
+            front.slots -= 1;
+            self.bank.taken -= 1;
+            wake.extend(self.bank.queued.drain(..).map(|(_, who)| who));
+        }
     }
 
-    fn deliver(&mut self, part: u32, or_wait: Who) -> Option<u64> {
-        todo!("{part} {or_wait:?}")
+    fn deliver(&mut self, part: u32, _or_wait: Who) -> Option<u64> {
+        let front = self.bank.front(self.scan)?;
+        if front.head != part {
+            return None;
+        }
+        front.delivered += 1;
+        Some(front.delivered - 1)
     }
 
     fn end(&mut self, wake: &mut Vec<Who>) -> bool {
-        todo!("{wake:?}")
+        let scan = self.scan;
+        let Some(front) = self.bank.front(scan) else { return false };
+        front.ended = true;
+        wake.extend(self.bank.queued.drain(..).map(|(_, who)| who));
+        true
     }
 }

@@ -46,10 +46,10 @@ fn narrowed_more_cannot_spend_the_same_credit_twice() {
 fn finished_rows_remain_charged_until_delivery() {
     all(|| {
         let a = Job::batch(1, 0..1).wants([need(1)]);
-        let b = Job::batch(2, 1..2).wants([Want::must(room(12))]);
+        let b = Job::batch(2, 1..2).room(12);
         let mut w = World::new(Config::default(), 20, 2, 2, vec![a, b]);
-        w.ask(0, 2);
         w.read(1, span(1));
+        w.ask(0, 2);
         w.work(0);
         assert_eq!(w.owner.counts().finished, 1);
         assert_eq!(w.bank.drawn(), 20);
@@ -62,13 +62,15 @@ fn finished_rows_remain_charged_until_delivery() {
 fn the_head_can_fund_a_shared_openers_more() {
     for grant in [false, true] {
         all(|| {
-            let k = Job::make(3, 7).wants([need(1)]).then(more([need(1), Want::must(room(8))]));
+            let k = Job::make(3, 7).wants([need(1)]).then(more([need(1)]));
             let a = Job::batch(1, 0..1).wants([Want::must(value(7))]);
             let b = Job::batch(2, 1..2).wants([Want::must(value(7))]);
             let mut w = World::new(Config::default(), 8, 1, 2, vec![a, b, k]);
             w.read(0, span(1));
             w.arrive(span(1));
             w.ask(1, 3);
+            let Doing::Holding(tasks) = &mut w.workers[1].0 else { unreachable!() };
+            tasks[0].job.room = 8; // The header tells the opener how much to request next.
             w.work(1);
             assert!(matches!(w.step(0), Saw::NeedMemory(_)));
             let packet = if grant {
@@ -100,6 +102,7 @@ fn a_peer_cannot_take_the_same_slot_or_memory() {
                 assert!(matches!(refused, Saw::NeedMemory(_)));
             }
             if cancel {
+                pair.scans[0].cancels = 1;
                 pair.apply(0, Event::Cancel);
                 assert_eq!((pair.bank().taken(), pair.bank().drawn()), (1, 8));
             }
@@ -175,16 +178,42 @@ fn a_gap_cannot_be_bridged_on_credit_for_just_the_ends() {
 fn a_retired_maker_releases_its_grant_outside_the_transition() {
     all(|| {
         let a = Job::batch(1, 0..1).wants([Want::must(value(1))]);
-        let maker = Job::make(3, 1).wants([Want::must(room(8))]);
+        let maker = Job::make(3, 1).room(8);
         let b = Job::batch(2, 1..2).wants([need(2)]);
         let config = Config { keep: 0, packet: 1, ..Config::default() };
         let mut w = World::new(config, 8, 1, 2, vec![a, b, maker]);
+        w.reads = 0;
         w.ask(0, 3);
-        w.work(0);
+        w.reads = 1;
+        assert_eq!(w.work(0), Saw::Packet(vec![1]));
         assert_eq!(w.bank.drawn(), 8);
-        w.ask(0, 1);
-        w.work(0);
+        assert!(matches!(w.work(0), Saw::Output(_)));
         assert_eq!(w.bank.drawn(), 0);
         w
     }, |w| w.expect(&[(1, 1), (2, 1)], Ok(())));
+}
+
+// A ready maker for later rows cannot block the only job allowed to borrow.
+#[test]
+fn head_debt_reaches_past_a_later_makers_refusal() {
+    let head = Job::batch(1, 1..2).room(8);
+    let later = Job::batch(2, 2..3).wants([Want::must(value(7))]);
+    let maker = Job::make(3, 7).room(8);
+    let mut w = World::new(Config::default(), 0, 1, 1, vec![head, later, maker]);
+    assert_eq!(w.step(0), Saw::NeedMemory(8));
+    assert_eq!(w.apply(Event::Head(0)), Saw::Packet(vec![1]));
+}
+
+// A finished batch still occupies the last place in the lookahead window.
+#[test]
+fn finished_rows_count_against_ahead() {
+    let config = Config { ahead: 2, packet: 1, ..Config::default() };
+    let head = Job::batch(1, 0..1).wants([need(1)]);
+    let mut w = World::new(config, 8, 1, 1, vec![head, Job::batch(2, 1..2), Job::explore(3, 2..3)]);
+    w.read(0, span(1));
+    w.ask(0, 2);
+    assert_eq!(w.work(0), Saw::Idle);
+    w.arrive(span(1));
+    w.run().expect(&[(1, 1), (2, 1)], Ok(()));
+    assert!(w.id(3).is_some());
 }

@@ -44,7 +44,7 @@ impl Piece {
             Source::Dictionary => job.wants([Want::must(value(1))]),
             Source::More => job.wants([need(self.id)])
                 .then(more([need(self.id), need(100 + self.id)])),
-            Source::Room => job.wants([Want::must(room(self.id as usize % 5 + 1))]),
+            Source::Room => job.room(self.id as usize % 5 + 1),
             Source::BadDecode => return job.then(Act::Fail(vec![], self.id)),
             Source::BadEvidence => job.wants([news(self.id)]),
             // A segment that rejects every row. New bounds prove that without a read.
@@ -141,18 +141,18 @@ impl Plan {
     // With no limit, time decides between errors. Observe the input event before applying
     // it, independently of the owner's idea of which users need it. Both sources are Must.
     fn failure(&self, w: &World, event: Event) -> Option<u32> {
-        let (id, read) = match event {
-            Event::Arrive(i) => (w.air[i].span.object, true),
+        let failed = |id, read| self.pieces.iter().find_map(|p| {
+            let bad = matches!((read, p.source), (true, Source::BadRead) | (false, Source::BadDecode));
+            (p.id == id && bad).then_some(id)
+        });
+        match event {
+            Event::Arrive(i) => failed(w.air[i].span.object, true),
             Event::Work(i) => {
                 let Doing::Holding(tasks) = &w.workers[i].0 else { unreachable!() };
-                (tasks[0].job.tag, false)
+                tasks.iter().find_map(|task| failed(task.job.tag, false))
             }
-            _ => return None,
-        };
-        self.pieces.iter().find_map(|p| {
-            let failed = matches!((read, p.source), (true, Source::BadRead) | (false, Source::BadDecode));
-            (p.id == id && failed).then_some(id)
-        })
+            _ => None,
+        }
     }
 
     fn compare(&self, w: &World, first: Option<u32>) {
@@ -200,19 +200,14 @@ impl Case {
         let mut first = [None; 2];
         for _ in 0..512 {
             let mut choices = vec![];
-            let mut debt = vec![];
+            // A refused step may wake another worker. Give debt a turn even then.
             for (i, w) in pair.scans.iter().enumerate() {
-                for e in w.events() {
-                    if matches!(e, Event::Head(_)) {
-                        debt.push((i, e));
-                    } else {
-                        choices.push((i, e));
+                for event in w.events() {
+                    choices.push((i, event));
+                    if let Event::Step(worker) = event {
+                        choices.push((i, Event::Head(worker)));
                     }
                 }
-            }
-            // Exhaust ordinary progress before authorizing the head to exceed the budget.
-            if choices.is_empty() {
-                choices = debt;
             }
             if choices.is_empty() {
                 for (i, plan) in self.plans.iter().enumerate() {
@@ -266,13 +261,19 @@ fn generated_pairs() {
     let seed = env::var("SCENARIO_SEED").ok().map(|s| s.parse::<u64>().unwrap());
     let count = env::var("SCENARIO_CASES").map(|s| s.parse::<u64>().unwrap())
         .unwrap_or(if seed.is_some() { 1 } else { 512 });
+    let mut failures = 0;
     for i in 0..count {
         let seed = seed.unwrap_or(0).wrapping_add(i);
         eprintln!("SCENARIO_SEED={seed}");
         let mut case = Case::generate(seed);
         if let Some(message) = case.failure() {
-            case.shrink(&message);
-            panic!("SCENARIO_SEED={seed} {message}\nshrunk {case:#?}");
+            failures += 1;
+            eprintln!("FAILED_SEED={seed} {message}");
+            if failures == 1 {
+                case.shrink(&message);
+                eprintln!("shrunk {case:#?}");
+            }
         }
     }
+    assert_eq!(failures, 0);
 }
