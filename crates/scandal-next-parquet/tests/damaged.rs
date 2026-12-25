@@ -153,3 +153,25 @@ fn a_footer_that_overstates_the_size_of_its_chunks() {
     assert!(check(&file, None).unwrap());
     assert!(check(&file, Some(eq(col("b"), lit(120_000_i64)))).unwrap());
 }
+
+/// Untouched pages of the hole take no memory.
+#[test]
+fn a_chunk_over_4_gib() {
+    const HOLE: usize = 1 << 32;
+    let (file, metadata) = write(Encoding::PLAIN, true);
+    let mut pages = locations(&file, metadata.row_group(0).column(0));
+    let mut data = vec![0; HOLE + (8 << 20)];
+    data[..file.len()].copy_from_slice(&file);
+    data[HOLE..HOLE + file.len()].copy_from_slice(&file);
+    data.truncate(HOLE + file.len());
+    pages[5].offset += HOLE as i64;
+    let file = finish(data, metadata, &pages, |column| {
+        if column.column_path().string() != "a" {
+            return column;
+        }
+        let size = column.compressed_size() + HOLE as i64;
+        column.into_builder().set_total_compressed_size(size).set_total_uncompressed_size(size).build().unwrap()
+    });
+    assert!(check(&file, None).unwrap());
+    assert!(check(&file, Some(eq(col("b"), lit(290_000_i64)))).unwrap());
+}
