@@ -198,7 +198,11 @@ impl Scan {
             let Reverse((_, start, packet)) = pending.pop().unwrap();
             left -= 1;
             sum += start.elapsed().as_nanos() as u64;
-            self.flight.store(sum / (self.c.packets - self.c.resident() - left) as u64, Relaxed);
+            // Keep the host latency for one worker wave. These reads carry no bytes.
+            let landed = self.c.packets - self.c.resident() - left;
+            if landed >= self.c.workers {
+                self.flight.store(sum / landed as u64, Relaxed);
+            }
             log.mark(Arrive);
             self.q[2].push(self.c.workers, packet);
             {
@@ -221,7 +225,7 @@ pub fn run(c: Case) -> (Instant, Vec<Vec<Log>>) {
             q[if i < c.resident() { 3 } else { 0 }].push(c.workers, vec![i]);
         }
         (Scan {
-            c, index, id: bank.open(), q, tx, flight: AtomicU64::new(0),
+            c, index, id: bank.open(), q, tx, flight: AtomicU64::new(c.estimate_us.saturating_mul(1000)),
             open: (c.resident() == 0).into(), blocked: false.into(), done: false.into(), sleep: Default::default(),
             threads: (0..=c.workers).map(|_| OnceLock::new()).collect(),
         }, rx)

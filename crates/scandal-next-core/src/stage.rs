@@ -116,8 +116,9 @@ pub struct Marks {
 }
 
 impl Marks {
-    /// Stock in packets. For issue include flights, and pass the measured
-    /// mean flight time. Else pass zero. One move costs 0.2% of extra cover.
+    /// Stock in packets. For issue include flights and use the host's
+    /// latency until a wave has landed, then the mean flight. Else pass zero.
+    /// One move costs 0.2% of extra cover.
     pub fn new(stock: u64, workers: usize, gap_ns: u64, flight_ns: u64, move_ns: u64) -> Self {
         let low_ns = gap_ns.saturating_mul(workers as u64).saturating_add(flight_ns);
         Self {

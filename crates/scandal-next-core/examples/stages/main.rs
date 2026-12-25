@@ -1,5 +1,6 @@
 //! Real threads, counted private work, a timer thread per device and a shared Bank.
 //! Run with [rounds] [workers|all] [local store slow low burst pair] to narrow the sweep.
+//! STAGES_LATENCY_US overrides the host estimate without changing the device.
 //! STAGES_SWEEP runs every fixed assignment, otherwise the optimum by counted work.
 mod measure;
 mod pipeline;
@@ -41,6 +42,7 @@ struct Case {
     cost: [u64; 4],
     host: u64,
     latency: u64,
+    estimate_us: u64,
     mode: Mode,
     // Worker range per role. Overlap only when there are fewer than four workers.
     split: [(usize, usize); 4],
@@ -109,7 +111,8 @@ fn main() {
             ("burst", 100, 64, 40, 1, 2048), ("pair", 100, 64, 40, 1, 512),
         ] {
             if args.len() > 3 && !args[3..].iter().any(|s| s == name) { continue }
-            let mut case = Case { name, workers, slots, packets, latency, host,
+            let estimate_us = env::var("STAGES_LATENCY_US").map_or(latency, |s| s.parse().unwrap());
+            let mut case = Case { estimate_us, name, workers, slots, packets, latency, host,
                 cost: [6, 3, 3, cpu], mode: Mode::Fixed, split: [(0, workers); 4] };
             let splits = case.splits();
             let mut modes = vec![(Mode::Adaptive, splits[0]), (Mode::Flight, splits[0]), (Mode::Look, splits[0])];
