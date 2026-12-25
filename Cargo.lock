@@ -6611,8 +6611,10 @@ dependencies = [
  "arrow-cast 60.2.0",
  "arrow-data 60.2.0",
  "arrow-ipc 60.2.0",
+ "arrow-row 60.2.0",
  "arrow-schema 60.2.0",
  "arrow-select 60.2.0",
+ "bytes",
  "lz4_flex 0.14.2",
  "rand 0.9.5",
  "scandal",
@@ -6705,6 +6707,7 @@ name = "scandal-next-duckdb"
 version = "0.1.0"
 dependencies = [
  "arrow-array 60.2.0",
+ "arrow-cast 60.2.0",
  "arrow-row 60.2.0",
  "arrow-schema 60.2.0",
  "arrow-select 60.2.0",

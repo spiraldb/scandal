@@ -45,6 +45,7 @@ pub fn open(object: u32, size: u64, session: VortexSession) -> VortexResult<Cell
         let fields = Position::default().fields(schema.fields())?;
         let blocks: Vec<_> = footer.dictionaries().into_iter().flatten().copied().collect();
         let spans = blocks.iter().map(span).collect::<VortexResult<Vec<_>>>()?;
+        // Holding order numbers the declarations shared by record batches.
         let mut dicts = Dictionaries::new();
         let mut values = HashMap::<i64, Field>::new();
         for field in schema.flattened_fields() {

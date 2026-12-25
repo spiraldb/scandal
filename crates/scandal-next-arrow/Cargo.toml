@@ -21,6 +21,8 @@ vortex-error.workspace = true
 vortex-session.workspace = true
 
 [dev-dependencies]
+arrow-row.workspace = true
+bytes.workspace = true
 scandal-next = { path = "../scandal-next", features = ["audit"] }
 arrow-cast.workspace = true
 rand = "0.9"

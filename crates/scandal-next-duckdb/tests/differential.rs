@@ -294,6 +294,7 @@ fn matches_duckdb() {
             assert_eq!(stats.bytes_overlapping, 0, "{context}");
             selected += usize::from(!want.is_empty() && want.len() < whole.len());
             skipped += usize::from(stats.bytes_read == 0);
+            assert!(got.twice <= stats.bytes_bridged, "unexpected reread {context}");
             twice += got.twice;
             read += stats.bytes_read;
         }
