@@ -4,6 +4,9 @@
 //!
 //! `compare FILE CASE [--table NAME] [--engine old|new|both|arrow] [--workers N] [--io N] [--reps N] [--check] [--trace]`
 
+//! Add `--store MB_PER_SECOND [--requests N] [--seed N]` for local object-store simulation.
+
+mod store;
 mod host;
 mod new;
 mod old;
@@ -38,6 +41,9 @@ struct Args {
     pool: Pool,
     check: bool,
     trace: bool,
+    rate: Option<usize>,
+    requests: usize,
+    seed: usize,
 }
 
 /// A row multiset in any order: rows, then two sums of row hashes.
@@ -127,7 +133,13 @@ fn once(case: &Case, args: &Args, engine: &str, session: &VortexSession) -> Vort
             }
         }
     }
-    let disk = Disk { file, len, format: args.format.clone(), trace: args.trace, reads: 0.into(), bytes: 0.into() };
+    let remote = args.rate.map(|rate| {
+        store::Remote::new(&args.file, rate, args.requests, args.seed as u64, args.trace)
+    }).transpose()?;
+    if args.trace && remote.is_some() {
+        eprintln!("scan {engine} {}", args.seed);
+    }
+    let disk = Disk { remote, file, len, format: args.format.clone(), trace: args.trace, reads: 0.into(), bytes: 0.into() };
     let rows = Fingerprint::default();
     let batches = <[AtomicU64; 2]>::default();
     let start = Instant::now();
@@ -140,14 +152,20 @@ fn once(case: &Case, args: &Args, engine: &str, session: &VortexSession) -> Vort
         }
         _ => arrow(case, args, session, &rows)?,
     }
+    if let Some(remote) = &disk.remote { remote.drain() }
     let ms = start.elapsed().as_secs_f64() * 1e3;
     let [n, a, b] = rows.0.map(AtomicU64::into_inner);
     let [batches, largest] = batches.map(AtomicU64::into_inner);
-    let (reads, bytes) = (disk.reads.into_inner(), disk.bytes.into_inner());
+    let (reads, bytes, store_stats) = if let Some(remote) = &disk.remote {
+        let (reads, bytes, peak) = remote.store.counts();
+        (reads, bytes, format!(" peak={peak} seed={}", args.seed))
+    } else {
+        (disk.reads.into_inner(), disk.bytes.into_inner(), String::new())
+    };
     if args.trace {
         eprintln!("{extra}");
     }
-    println!("{:12} {engine:5} rows={n} reads={reads} bytes={bytes} ms={ms:.2} hash={a:016x}{b:016x} batches={batches} largest={largest}", case.name);
+    println!("{:12} {engine:5} rows={n} reads={reads} bytes={bytes} ms={ms:.2} hash={a:016x}{b:016x} batches={batches} largest={largest}{store_stats}", case.name);
     Ok(ms)
 }
 
@@ -161,11 +179,14 @@ fn main() -> VortexResult<()> {
         _ => Format::Parquet,
     };
     let mut args =
-        Args { file, format, engine: "both".into(), pool: Pool { workers: 1, io: 0 }, check: false, trace: false };
+        Args { file, format, engine: "both".into(), pool: Pool { workers: 1, io: 0 }, check: false, trace: false, rate: None, requests: 128, seed: 0 };
     let mut reps = 1;
     while let Some(word) = words.next() {
         let mut number = || words.next().and_then(|n| n.parse().ok()).ok_or_else(|| vortex_err!("{word} needs a number"));
         match word.as_str() {
+            "--store" => args.rate = Some(number()?),
+            "--requests" => args.requests = number()?,
+            "--seed" => args.seed = number()?,
             "--workers" => args.pool.workers = number()?,
             "--io" => args.pool.io = number()?,
             "--reps" => reps = number()?,
@@ -177,6 +198,12 @@ fn main() -> VortexResult<()> {
             "--trace" => args.trace = true,
             "--engine" => args.engine = words.next().ok_or_else(|| vortex_err!("--engine needs a name"))?,
             _ => return Err(vortex_err!("unknown argument {word}")),
+        }
+    }
+    if let Some(rate) = args.rate {
+        if !(1000..=3000).contains(&rate) || args.requests == 0 || args.pool.io != 0 || args.pool.workers == 0
+            || !matches!(args.engine.as_str(), "old" | "new" | "both" | "new,old" | "old,new") {
+            return Err(vortex_err!("--store needs 1000..3000 MB/s, positive requests and workers, old/new and no --io"));
         }
     }
     let session = scandal::session::new_scan_session();
@@ -191,6 +218,7 @@ fn main() -> VortexResult<()> {
             for i in 0..engines.len() {
                 once(case, &args, engines[(i + rep) % engines.len()], &session)?;
             }
+            args.seed = args.seed.wrapping_add(1);
         }
     }
     Ok(())

@@ -3,11 +3,12 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use object_store::ObjectStoreExt;
 use scandal::plan::FieldOrdinal;
 use scandal_next::plan::{Cell, Plan, Span};
-use scandal_next::scan::{Config, Query, Read, Scan, Stats, Wanted, Worker};
+use scandal_next::scan::{Config, LinkEstimate, Query, Read, Scan, Stats, Wanted, Worker};
 use vortex_array::{ExecutionCtx, VortexSessionExecute};
-use vortex_buffer::Alignment;
+use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
@@ -32,7 +33,10 @@ pub fn open(case: &Case, disk: &Disk, session: &VortexSession) -> VortexResult<N
     let job = |open: &dyn Fn(Config) -> VortexResult<Scan>| -> VortexResult<New> {
         let bell = Arc::<Bell>::default();
         let rung = Arc::clone(&bell);
-        let config = Config { memory: 1 << 30, notify: Arc::new(move || rung.ring()), ..Config::new(session.clone()) };
+        let mut config = Config { memory: 1 << 30, notify: Arc::new(move || rung.ring()), ..Config::new(session.clone()) };
+        if let Some(remote) = &disk.remote {
+            config.link = LinkEstimate { bytes_per_s: remote.store.rate, ..LinkEstimate::OBJECT_STORE };
+        }
         Ok(New { scan: open(config)?, align: alignment(disk), bell, start })
     };
     let loading = job(&|config| Ok(Scan::load(&root, config)))?;
@@ -82,6 +86,18 @@ impl Job for New {
     }
     fn serve(&self, read: Read, disk: &Disk) {
         let Span { offset, len, .. } = read.span();
+        if let Some(remote) = &disk.remote {
+            let store = remote.store.clone();
+            let start = self.start;
+            let align = self.align;
+            remote.spawn(async move {
+                let bytes = store.get_range(&store.path, offset..offset + len as u64).await
+                    .map(|data| ByteBuffer::from(data).aligned(align))
+                    .map_err(|e| vortex_err!("{e}"));
+                read.complete(start.elapsed().as_nanos() as u64, bytes);
+            });
+            return;
+        }
         let bytes = disk.read(offset, len as usize, self.align);
         read.complete(self.now(), bytes.map_err(Into::into));
     }
