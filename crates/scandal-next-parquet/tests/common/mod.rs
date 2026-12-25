@@ -145,7 +145,7 @@ fn slice(file: &Bytes, span: Span) -> ByteBuffer {
     ByteBuffer::from(file.slice(span.offset as usize..span.offset as usize + span.len as usize))
 }
 
-fn resolve(cell: &dyn AnyCell, file: &Bytes) -> VortexResult<Arc<dyn Any + Send + Sync>> {
+pub(super) fn resolve(cell: &dyn AnyCell, file: &Bytes) -> VortexResult<Arc<dyn Any + Send + Sync>> {
     let (mut inputs, mut needs) = (vec![], cell.inputs().to_vec());
     loop {
         for need in &needs {
@@ -185,7 +185,7 @@ pub fn scan_paths(
 ) -> VortexResult<(Vec<vortex_array::ArrayRef>, Stats)> {
     let plan = resolve(open(0, file.len() as u64, session).erase().as_ref(), file)?;
     let plan = Arc::clone(plan.downcast_ref::<Arc<Plan>>().unwrap());
-    let (batches, stats) = run(rng, plan, std::slice::from_ref(file), filter, projection, None, session)?;
+    let (batches, stats) = run(|_| {}, rng, plan, std::slice::from_ref(file), filter, projection, None, session)?;
     Ok((batches.into_iter().map(|batch| batch.array).collect(), stats))
 }
 
@@ -204,11 +204,12 @@ pub fn scan_directory(
     let dtype = first.downcast_ref::<Arc<Plan>>().unwrap().dtype.clone();
     let cells = files.iter().enumerate().map(|(object, file)| open(object as u32, file.len() as u64, session)).collect();
     let projection = projection.iter().map(|&field| FieldOrdinal(field).into()).collect();
-    run(rng, Arc::new(Directory::plan(dtype, cells)), files, filter, projection, limit, session)
+    run(|_| {}, rng, Arc::new(Directory::plan(dtype, cells)), files, filter, projection, limit, session)
 }
 
 /// In order. Reads are answered in any.
-fn run(
+pub(super) fn run(
+    mut observe: impl FnMut(Span),
     rng: &mut Rng,
     plan: Arc<Plan>,
     files: &[Bytes],
@@ -243,6 +244,7 @@ fn run(
         }
         while !flying.is_empty() && (idle || rng.below(3) == 0) {
             let read = flying.swap_remove(rng.below(flying.len()));
+            observe(read.span);
             scan.complete(read.id, Ok(slice(&files[read.span.object as usize], read.span)));
             idle = false;
         }
