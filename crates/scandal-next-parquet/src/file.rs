@@ -86,11 +86,11 @@ impl File {
     pub fn metadata(&self) -> &ParquetMetaData { &self.footer.metadata }
     pub fn row_ends(&self) -> &Arc<[u64]> { &self.row_ends }
 
-    pub(crate) fn plan(self: Arc<Self>) -> VortexResult<Arc<Plan>> {
+    pub(crate) fn plan(self: Arc<Self>) -> VortexResult<Plan> {
         let groups = self.clone();
         let children = Children::new(move |group| Ok(groups.group(group)));
         let plan = Plan::concat(self.dtype.clone(), self.row_ends.clone(), children);
-        Ok(Arc::new(plan.with_evidence(Evidence::Zones(Arc::new(move |path| self.zones(root_field(path)?))))))
+        Ok(plan.with_evidence(Evidence::Zones(Arc::new(move |path| self.zones(root_field(path)?)))))
     }
 
     /// Statistics of every row group. They are in the footer, so there is nothing to load.

@@ -81,7 +81,7 @@ impl ParquetStatsExtractor {
                     };
                     let physical = groups.iter().map(|&id| metadata.row_group(id));
                     let Some(stats) = Self::extract_leaf_row_group_stats(
-                        metadata, idx, &field, session, physical,
+                        metadata, schema_map.signed_decimal_bytes, idx, &field, session, physical,
                     )?
                     else {
                         return Ok(None);

@@ -187,3 +187,40 @@ fn a_flat_filter_can_project_a_nested_column() {
     let want = expected(&batch, Some(&filter), &[1], &session);
     assert_eq!(concat(rows, &want, &session).as_ref(), want.as_ref());
 }
+
+#[test]
+fn held_tail_crossing_chunk() {
+    let session = scandal::session::new_scan_session();
+    let values = Arc::new(Int64Array::from_iter_values(0..10000)) as ArrayRef;
+    let batch = RecordBatch::try_from_iter([("x", values)]).unwrap();
+    let props = WriterProperties::builder().set_dictionary_enabled(false).build();
+    let mut out = vec![];
+    let mut writer = ArrowWriter::try_new(&mut out, batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let file = Bytes::from(out);
+    let want = expected(&batch, None, &[0], &session);
+    let (got, stats) = scan(&mut Rng(0), open, &file, None, &[0], &session).unwrap();
+    assert!(same_rows(&concat(got, &want, &session), &want));
+    // The chunk starts after PAR1 and crosses the start of the footer read.
+    assert_eq!((stats.reads, stats.bytes_read), (1, (file.len() - TAIL - 4) as u64));
+}
+
+/// pyarrow 3 compared the bytes of decimals as signed, so the bounds in its files are wrong.
+#[test]
+fn decimals_of_old_writers_match_parquet_rs() {
+    let session = scandal::session::new_scan_session();
+    for name in ["plain", "dict"] {
+        let path = format!("{}/../scandal-parquet/tests/data/pyarrow3_decimal9_{name}.parquet", env!("CARGO_MANIFEST_DIR"));
+        let file = Bytes::from(std::fs::read(path).unwrap());
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file.clone()).unwrap().with_batch_size(100).build().unwrap();
+        let batch = plain(&arrow_select::concat::concat_batches(&reader.schema(), &reader.map(Result::unwrap).collect::<Vec<_>>()).unwrap());
+        for seed in 0..100 {
+            let mut rng = Rng(seed);
+            let filter = predicate(&mut rng, &batch, &session, 1);
+            let want = expected(&batch, Some(&filter), &[0, 1], &session);
+            let (got, _) = scan(&mut rng, open, &file, Some(&filter), &[0, 1], &session).unwrap();
+            assert!(same_rows(&concat(got, &want, &session), &want), "{name}, seed {seed}, {filter:?}");
+        }
+    }
+}

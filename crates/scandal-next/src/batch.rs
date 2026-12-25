@@ -11,7 +11,7 @@ use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 
 use crate::condition::{Condition, ConditionId};
-use crate::evidence::Later;
+use crate::evidence::{Later, Recheck};
 use crate::explore::{ColumnLeaves, LeafRef};
 use crate::known::Known;
 use crate::ledger::Form;
@@ -77,12 +77,8 @@ impl Batch {
         if certain { self.known.candidates.len() } else { 0 }
     }
 
-    /// Whether every candidate is excluded. Cheap enough for the scan lock.
-    pub fn is_excluded_by(&self, excluded: &RowSet) -> bool {
-        self.known.candidates.bounds().is_none_or(|rows| {
-            excluded.intersect(&RowSet::from_range(rows.clone())).len() == rows.end - rows.start
-        })
-    }
+    /// Candidates, and what may exclude some of them before anything else has been read.
+    pub fn unread(&self) -> (RowSet, Vec<Arc<Recheck>>) { (self.known.candidates.clone(), self.later.rechecks.clone()) }
 
     pub fn candidates(&self) -> u64 { self.known.candidates.len() }
 
@@ -249,7 +245,7 @@ impl Batch {
             }).collect(),
             None => self.slots(&shared.projected, &self.known.candidates),
         };
-        slots.extend(self.later.deletes.iter().map(|deletes| &deletes.slot));
+        slots.extend(self.later.deletes.iter().map(|deletes| &*deletes.slot));
         slots
     }
 
@@ -258,7 +254,7 @@ impl Batch {
             .filter(|column| fields.contains(&column.field) && !self.decoded.iter().any(|decoded| decoded.field == column.field))
             .flat_map(|column| &column.leaves)
             .filter(|leaf| rows.overlaps_range(leaf.rows.clone()))
-            .map(|leaf| &leaf.slot)
+            .map(|leaf| &*leaf.slot)
             .collect()
     }
 

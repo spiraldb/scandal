@@ -10,7 +10,7 @@ use scandal_duckdb_format::codec::string::{SegmentDictCache, StringDecoder};
 use scandal_duckdb_format::{
     BlockPayloadMap, DuckDbColumnDecoder, DuckDbColumnDef, DuckDbColumnSegments, DuckDbCompression, DuckDbSegmentDesc,
 };
-use scandal_next::plan::{Bound, Buffer, Cell, Children, Codec, Many, Opening, Plan, Run, Step};
+use scandal_next::plan::{Bound, Buffer, Cell, Children, Codec, Opening, Plan, Run, Step};
 use smallvec::{SmallVec, smallvec};
 use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, ExecutionCtx};
@@ -20,7 +20,7 @@ use vortex_error::VortexResult;
 use crate::overflow;
 use crate::table::Table;
 
-pub(crate) type Blocks = Many<Buffer<Cell<ByteBuffer>>>;
+pub(crate) type Blocks = Vec<Buffer<Cell<ByteBuffer>>>;
 
 pub(crate) struct Column {
     pub table: Arc<Table>,
@@ -154,6 +154,7 @@ impl Column {
 impl Codec for Column {
     type Inputs = Blocks;
     type Opened = Segment;
+    fn dtype(&self) -> DType { Column::dtype(self).clone() }
 
     fn open(&self, part: u32, inputs: Bound<'_, Blocks>) -> VortexResult<Opening<Self>> {
         let part = part as usize;

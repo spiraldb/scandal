@@ -237,3 +237,17 @@ fn random_snapshots() {
     }
     eprintln!("300 snapshots: opened {opened}/{files}, deletes {read}/{deletes}, together {together}, {bytes} bytes");
 }
+
+#[test]
+fn promoted_column_in_footer_read() -> VortexResult<()> {
+    let rows = [(-7, None, 13, 1), (42, None, 13, 1)];
+    for delta in [false, true] {
+        let mut table = Table { delta, ..Table::default() };
+        table.data(&rows, rows.len(), true, false, false);
+        assert!(table.objects[0].len() <= 64 << 10);
+        let out = scan(&table, None, true)?;
+        assert_eq!(out.rows, rows);
+        assert_eq!(out.reads[0].len(), 1);
+    }
+    Ok(())
+}

@@ -34,6 +34,7 @@ struct Packed;
 impl Codec for Packed {
     type Inputs = Span;
     type Opened = Vec<i64>;
+    fn dtype(&self) -> DType { int() }
     fn open(&self, _: u32, bytes: &ByteBuffer) -> VortexResult<Opening<Self>> {
         let values: Vec<i64> = bytes.chunks_exact(4).map(|v| 1_000_000 + i64::from(u32::from_le_bytes(v.try_into().unwrap()))).collect();
         let weight = values.len() * 8;

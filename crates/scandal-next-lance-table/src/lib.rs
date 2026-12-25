@@ -14,7 +14,7 @@ use prost::Message;
 use scandal::plan::FieldOrdinal;
 use scandal_lance_file::schema_dtype;
 use scandal_next::fields::Path;
-use scandal_next::plan::{Cell, Children, Directory, Evidence, Leaf, Plan, Span, Step};
+use scandal_next::plan::{Cell, Children, Directory, Evidence, Plan, Span, Step};
 use scandal_next_lance::open_columns;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ConstantArray;
@@ -138,10 +138,10 @@ fn fragment(
             vortex_ensure!(ty.is_nullable(), "missing required Lance field {id}");
             let null = Scalar::null(ty.clone());
             let values = Cell::ready(ConstantArray::new(null.clone(), 1).into_array());
-            let leaf = Leaf::array(Vec::<Span>::new(), move |_| {
+            let plan = Plan::array(rows, ty, Vec::<Span>::new(), move |_| {
                 Ok(ConstantArray::new(null.clone(), rows as usize).into_array())
             });
-            Plan::leaf(rows, ty, leaf).with_evidence(Evidence::values(values))
+            plan.with_evidence(Evidence::values(values))
         };
         Ok(Arc::new(plan))
     });

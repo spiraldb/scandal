@@ -6,6 +6,7 @@ use std::sync::Arc;
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::functions::unicode::substr::SubstrFunc;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{
     BinaryExpr as PhysicalBinaryExpr, CastExpr, Column as PhysicalColumn,
@@ -225,11 +226,7 @@ fn extract_substr_prefix_call<'a>(
     expr: &Arc<dyn PhysicalExpr>,
     table_schema: &'a Schema,
 ) -> Option<(FieldOrdinal, &'a Field, usize)> {
-    let func = expr_any(expr).downcast_ref::<ScalarFunctionExpr>()?;
-    let name = func.name();
-    if !name.eq_ignore_ascii_case("substr") && !name.eq_ignore_ascii_case("substring") {
-        return None;
-    }
+    let func = ScalarFunctionExpr::try_downcast_func::<SubstrFunc>(expr.as_ref())?;
     let [arg_col, arg_start, arg_len] = func.args() else {
         return None;
     };

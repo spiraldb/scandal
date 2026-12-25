@@ -77,7 +77,9 @@ fn null_counts_above_help_values_below() {
     let dtype = DType::Struct(StructFields::new(FieldNames::from(["a", "b"]), vec![int().as_nullable(), int()]), Nullability::NonNullable);
     let codec = plain();
     let group = |g: u64| {
-        let mut plan = structure(vec![leaf(&codec, 0, g * 100, 100), leaf(&codec, 1, g * 100, 100)]);
+        let mut a = leaf(&codec, 0, g * 100, 100);
+        a.dtype = int().as_nullable();
+        let mut plan = structure(vec![a, leaf(&codec, 1, g * 100, 100)]);
         plan.dtype = dtype.clone();
         let values = Cell::ready(PrimitiveArray::from_option_iter((g * 100..g * 100 + 100).map(|v| Some(v as i64))).into_array());
         plan.with_evidence(Evidence::Values(Arc::new(move |path| (path == [FieldOrdinal(0)]).then(|| values.clone()))))
@@ -157,7 +159,7 @@ fn zones_past_the_end_of_a_node_say_nothing_about_the_next() {
 #[test]
 fn evidence_that_fails_to_evaluate_decides_nothing() {
     let short = DType::Primitive(PType::I32, Nullability::NonNullable);
-    let one = Zone { min: Some(0_i32.into()), max: Some(0_i32.into()), null_count: Some(0), max_exact: true, ..Default::default() };
+    let one = Zone { min: Some(0_i32.into()), upper: Some(InclusiveUpper(0_i32.into())), null_count: Some(0), ..Default::default() };
     let table = Cell::ready(ZoneTable::from_zones(short, vec![100].into(), &[one], &mut ExecutionCtx::new(session())).unwrap());
     let values = Cell::ready(PrimitiveArray::from_iter([0_i32]).into_array());
     let wrong = [own(table), vec![Evidence::values(values)]];
@@ -203,6 +205,7 @@ fn a_chunk_that_describes_itself() {
     impl Codec for Slice {
         type Inputs = Cell<Vec<i64>>;
         type Opened = Vec<i64>;
+        fn dtype(&self) -> DType { int() }
         fn open(&self, part: u32, values: Arc<Vec<i64>>) -> VortexResult<Opening<Self>> {
             let from = part as usize * 100;
             Ok(Step::Ready(values[from..from + 100].to_vec(), 800))
@@ -305,7 +308,9 @@ fn projection_wait_after_filter_compacts() {
 #[test]
 fn nested_deletes_are_an_error_even_if_they_clear_the_column() {
     let nested = deleting(structure(vec![leaf(&plain(), 0, 0, 10)]), Cell::ready(RowSet::from_range(0..10)));
-    let scan = open(structure(vec![nested]), Setup { projection: vec![0], ..Default::default() });
+    let dtype = DType::Struct(StructFields::new(FieldNames::from(["a"]), vec![nested.dtype.clone()]), Nullability::NonNullable);
+    let plan = Plan::structure(10, dtype, Children::resident(vec![Arc::new(nested)]), None, None);
+    let scan = open(plan, Setup { projection: vec![0], ..Default::default() });
     assert!(drain(&scan, |_| false).unwrap_err().to_string().contains("deletes"));
 }
 
@@ -395,9 +400,8 @@ fn ledger_counts_sparse_column_candidates() {
 
 #[test]
 fn failed_zones_cannot_rule_out_nulls_for_a_dictionary() {
-    let codec: Arc<dyn ErasedCodec> = Arc::new(Plain { null_zero: true, ..Default::default() });
-    let mut a = leaf(&codec, 0, 0, 2);
-    a.dtype = int().as_nullable();
+    let codec = Arc::new(Plain { null_zero: true, ..Default::default() });
+    let a = Plan::leaf(2, int().as_nullable(), codec.leaf(0, span(0, 0, 2)));
     let mut plan = structure(vec![a, leaf(&plain(), 1, 0, 2)]);
     plan.dtype = DType::Struct(StructFields::new(FieldNames::from(["a", "b"]), vec![int().as_nullable(), int()]), Nullability::NonNullable);
     let wrong = DType::Primitive(PType::I32, Nullability::NonNullable);
@@ -480,4 +484,36 @@ fn a_parked_group_leaves_its_resident_siblings_runnable() {
         .map(|row| (0..3).map(|field| value(field, row)).collect::<Vec<_>>()).collect();
     expected.sort_unstable();
     assert_eq!(rows, expected);
+}
+
+/// Groups of one batch, each with a table of its own, and candidates with gaps between them.
+#[test]
+fn a_batch_is_withdrawn_when_tables_exclude_it_together() {
+    let bound = Arc::new(AtomicI64::new(1 << 20));
+    let live = Arc::clone(&bound);
+    let advice = dynamic(CompareOperator::Lt, move || Some(live.load(SeqCst).into()), int(), true, col("a"));
+    // The first half of each group is excluded from the start.
+    let group = |g: u64| {
+        let starts = [(1 << 20) + g * 50, g * 50];
+        let table = starts.map(|start| zone(start as i64, start as i64 + 49));
+        let table = ZoneTable::from_zones(int(), vec![50, 100].into(), &table, &mut ExecutionCtx::new(session())).unwrap();
+        let mut column = Plan::concat(int(), vec![50, 100].into(), Children::resident(starts.map(|start| Arc::new(leaf(&plain(), 0, start, 50))).into()));
+        column.evidence = own(Cell::ready(table));
+        structure(vec![column])
+    };
+    let scan = open(concat((0..4000).map(group).collect()), Setup { advice: vec![advice], projection: vec![0], lookahead: Lookahead::Fixed(1), ..Default::default() });
+    // The first leaves show what groups weigh, and then several go into a batch.
+    let mut batches = 0;
+    while batches < 2 {
+        match scan.step().unwrap() {
+            Progress::Output(_) => batches += 1,
+            Progress::Idle => scan.reads(1).into_iter().for_each(|read| scan.serve(read)),
+            _ => {}
+        }
+    }
+    scan.until_idle();
+    assert!(scan.stats().queued_bytes > 3 * 400, "one batch of several groups");
+    bound.store(0, SeqCst);
+    assert_eq!(scan.reads(8).len(), 0);
+    assert_eq!(drain(&scan, |_| false).unwrap().len(), 0);
 }

@@ -5,6 +5,7 @@ use apache_avro::{Schema as AvroSchema, Writer, types::Value as AvroValue};
 use arrow_array::{ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{Field, Schema};
 use parquet::arrow::ArrowWriter;
+use parquet::basic::Encoding;
 use parquet::file::properties::WriterProperties;
 use roaring::RoaringTreemap;
 use scandal_iceberg::PuffinDv;
@@ -57,7 +58,7 @@ fn avro(schema: &str, rows: Vec<Value>) -> Vec<u8> {
     writer.into_inner().unwrap()
 }
 
-fn parquet(columns: Vec<(&str, Option<i32>, ArrayRef)>, group: usize) -> Vec<u8> {
+fn parquet(columns: Vec<(&str, Option<i32>, ArrayRef)>, group: usize, delta: bool) -> Vec<u8> {
     let mut fields = vec![];
     let mut arrays = vec![];
     for (name, id, array) in columns {
@@ -69,7 +70,11 @@ fn parquet(columns: Vec<(&str, Option<i32>, ArrayRef)>, group: usize) -> Vec<u8>
         arrays.push(array);
     }
     let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap();
-    let props = WriterProperties::builder().set_max_row_group_row_count(Some(group)).build();
+    let mut props = WriterProperties::builder().set_max_row_group_row_count(Some(group));
+    if delta {
+        props = props.set_dictionary_enabled(false).set_encoding(Encoding::DELTA_BINARY_PACKED);
+    }
+    let props = props.build();
     let mut writer = ArrowWriter::try_new(vec![], batch.schema(), Some(props)).unwrap();
     writer.write(&batch).unwrap();
     writer.into_inner().unwrap()
@@ -79,6 +84,7 @@ pub type Row = (i64, Option<i32>, i32, i32);
 
 #[derive(Default)]
 pub struct Table {
+    pub delta: bool,
     pub objects: Vec<Vec<u8>>,
     pub data: Vec<Value>,
     pub deletes: Vec<Value>,
@@ -99,7 +105,7 @@ impl Table {
             columns.insert(0, ("before", Some(2), Arc::new(y)));
             columns.push(("z", Some(3), Arc::new(z)));
         }
-        let bytes = parquet(columns, group);
+        let bytes = parquet(columns, group, self.delta);
         let min = rows.iter().map(|r| r.0).min().unwrap();
         let bound = if narrow { (min as i32).to_le_bytes().to_vec() } else { min.to_le_bytes().to_vec() };
         self.data.push(json!({"status":1,"data_file":{
@@ -128,7 +134,7 @@ impl Table {
         let names = StringArray::from_iter_values(rows.iter().map(|r| r.0.to_string()));
         let pos = Int64Array::from_iter_values(rows.iter().map(|r| r.1 as i64));
         let bytes = parquet(vec![("file_path", Some(2147483546), Arc::new(names)),
-            ("pos", Some(2147483545), Arc::new(pos))], 7);
+            ("pos", Some(2147483545), Arc::new(pos))], 7, false);
         let id = self.objects.len();
         self.deletes.push(json!({"status":1,"data_file":{
             "content":1,"file_format":"PARQUET","file_path":id.to_string(),

@@ -164,6 +164,7 @@ pub fn arrow_schema_to_vortex_dtype(
 /// contiguous physical leaf column ranges `[leaf_start..leaf_end)` in `SchemaDescriptor`.
 #[derive(Clone, Debug)]
 pub struct ParquetSchemaMap {
+    pub(crate) signed_decimal_bytes: bool,
     file_offsets: OnceLock<Option<Vec<u64>>>,
     arrow_meta: ArrowReaderMetadata,
     arrow_schema: SchemaRef,
@@ -173,6 +174,21 @@ pub struct ParquetSchemaMap {
 }
 
 impl ParquetSchemaMap {
+    // PARQUET-1655. Older Arrow releases can identify themselves by the
+    // independent parquet-cpp version (e.g. 1.5.1-SNAPSHOT for PyArrow 3).
+    pub(crate) fn writer_compares_signed_bytes(metadata: &ParquetMetaData) -> bool {
+        let Some(version) = metadata.file_metadata().created_by().and_then(|writer| {
+            writer.strip_prefix("parquet-cpp version ")
+                .or_else(|| writer.strip_prefix("parquet-cpp-arrow version "))
+        }) else {
+            return false;
+        };
+        let mut parts = version.split(['.', '-', '+', ' ']).map(str::parse::<u32>);
+        matches!(parts.next(), Some(Ok(0..=3)))
+            && matches!(parts.next(), Some(Ok(_)))
+            && matches!(parts.next(), Some(Ok(_)))
+    }
+
     /// Prefix sums include pruned groups and are built only for position-dependent fields.
     pub(crate) fn file_row_offset(&self, group: usize) -> Option<u64> {
         self.file_offsets
@@ -259,6 +275,7 @@ impl ParquetSchemaMap {
         }
 
         Ok(Self {
+            signed_decimal_bytes: Self::writer_compares_signed_bytes(metadata),
             file_offsets: OnceLock::new(),
             arrow_meta,
             arrow_schema,

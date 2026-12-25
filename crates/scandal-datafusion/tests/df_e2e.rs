@@ -1270,6 +1270,48 @@ async fn sparse_hash_join_bloom_pushdown_filters_probe_rows() -> VortexResult<()
     Ok(())
 }
 
+#[tokio::test]
+async fn numeric_column_hash_join_matches_disabled_pushdown()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Compact input slots follow schema order, so slot 0 reads "1" and slot 1 reads "0".
+    let probe = RecordBatch::try_from_iter([
+        ("1", Arc::new(Int64Array::from(vec![10, 10, 20, 20, 1, 2])) as _),
+        ("0", Arc::new(Int64Array::from(vec![1, 2, 1, 2, 10, 20])) as _),
+    ])?;
+    let tmp = TempDir::new()?;
+    let path = tmp.path().join("probe.parquet");
+    std::fs::write(&path, write_parquet_bytes(&probe, 2)?)?;
+    let sql = r#"SELECT p."1", p."0" FROM (VALUES (10, 1), (20, 2)) AS b(x, y)
+                 JOIN probe p ON b.x = p."1" AND b.y = p."0" ORDER BY 1"#;
+
+    let mut results = Vec::new();
+    for enabled in [false, true] {
+        let mut config = SessionConfig::new().with_target_partitions(1);
+        config
+            .options_mut()
+            .optimizer
+            .enable_join_dynamic_filter_pushdown = enabled;
+        let ctx = SessionContext::new_with_config(config);
+        let provider = ScandalTableProvider::try_from_local_path(
+            ScandalFormat::Parquet,
+            &path,
+            ScandalTableConfig::new(),
+        )
+        .await?;
+        ctx.register_table("probe", Arc::new(provider))?;
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        assert!(plan.exists(|node| Ok(node.is::<HashJoinExec>()))?);
+        let scans = collect_scandal_execs(&plan);
+        assert_eq!(scans.len(), 1);
+        assert_eq!(!scans[0].dynamic_filters().is_empty(), enabled);
+        let batches = collect(plan, ctx.task_ctx()).await?;
+        results.push(format_batches_canonical(&batches)?);
+    }
+    assert_eq!(results[0], ["10|1", "20|2"]);
+    assert_eq!(results[1], results[0]);
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn multi_column_int_utf8_hash_join_preserves_exact_rows() -> VortexResult<()> {
     let tmp = TempDir::new().map_err(|e| vortex_err!("{e}"))?;
@@ -4874,6 +4916,77 @@ async fn all_null_primary_zones_must_preserve_secondary_order()
             })
             .collect();
         assert_eq!(values, [1, 1]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn shadowed_substr_uses_registered_udf() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let path = tmp.path().join("strings.parquet");
+    let batch = RecordBatch::try_from_iter([(
+        "s",
+        Arc::new(StringArray::from(vec!["ab", "abc"])) as arrow_array::ArrayRef,
+    )])?;
+    std::fs::write(&path, write_parquet_bytes(&batch, 2)?)?;
+    let native = SessionContext::new();
+    register_native_parquet(&native, "t", &path).await?;
+    let scandal = SessionContext::new();
+    let provider = ScandalTableProvider::try_from_local_path(
+        ScandalFormat::Parquet,
+        &path,
+        ScandalTableConfig::new(),
+    )
+    .await?;
+    scandal.register_table("t", Arc::new(provider))?;
+
+    for name in ["substr", "substring"] {
+        // Return the entire string regardless of the requested length.
+        let udf = datafusion::logical_expr::create_udf(
+            name,
+            vec![DataType::Utf8View, DataType::Int64, DataType::Int64],
+            DataType::Utf8View,
+            datafusion::logical_expr::Volatility::Immutable,
+            Arc::new(|args| Ok(args[0].clone())),
+        );
+        native.register_udf(udf.clone());
+        scandal.register_udf(udf);
+        // Unquoted SUBSTR is special SQL syntax that bypasses the UDF registry.
+        let sql = format!("SELECT s FROM t WHERE \"{name}\"(s, 1, 2) = 'ab' ORDER BY s");
+        let expected = format_batches_canonical(&native.sql(&sql).await?.collect().await?)?;
+        assert_eq!(expected, ["ab"], "{sql}");
+        let actual = format_batches_canonical(&scandal.sql(&sql).await?.collect().await?)?;
+        assert_eq!(actual, expected, "{sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pyarrow3_decimal_bounds() -> Result<(), Box<dyn std::error::Error>> {
+    for encoding in ["plain", "dict"] {
+        let ctx = SessionContext::new();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../scandal-parquet/tests/data/pyarrow3_decimal9_{encoding}.parquet"));
+        let provider = ScandalTableProvider::try_from_local_path(
+            ScandalFormat::Parquet,
+            &path,
+            ScandalTableConfig::new(),
+        )
+        .await?;
+        ctx.register_table("t", Arc::new(provider))?;
+        for (predicate, ids) in [
+            ("= 0.01", "0"),
+            ("= -0.01", "4"),
+            ("< 1.00", "0,4,5,6,7"),
+            (">= 1.28", "1,2,3,10,11"),
+            ("= 1.28", "1,10"),
+        ] {
+            let sql = format!("SELECT id FROM t WHERE d {predicate} ORDER BY id");
+            let batches = ctx.sql(&sql).await?.collect().await?;
+            assert_eq!(format_batches_canonical(&batches)?.join(","), ids, "{sql}");
+        }
+        let batches = ctx.sql("SELECT MIN(d), MAX(d) FROM t").await?.collect().await?;
+        assert_eq!(format_batches_canonical(&batches)?, ["-2.00|3.00"]);
     }
     Ok(())
 }

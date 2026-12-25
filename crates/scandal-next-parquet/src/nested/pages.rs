@@ -9,7 +9,6 @@ use scandal_parquet::pages::PageRangePlanner;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use super::{Pack, Window};
-use crate::footer::taken;
 
 impl Pack {
     pub(super) fn refine(self: &Arc<Self>, coarse: VortexResult<Plan>) -> VortexResult<Plan> {
@@ -24,7 +23,7 @@ impl Pack {
             let mut indexes = Vec::with_capacity(inputs.len());
             let mut weight = 0;
             for (input, chunk) in inputs.zip(&pack.chunks) {
-                let index = decode_offset_index(&taken(input)).map_err(|e| vortex_err!("{e}"))?;
+                let index = decode_offset_index(&input.clone().into_bytes()).map_err(|e| vortex_err!("{e}"))?;
                 let pages = index.page_locations();
                 vortex_ensure!(PageRangePlanner::offset_index_is_sound(pages, chunk, pack.rows),
                     "nested Parquet offset index contradicts its chunk");
@@ -52,12 +51,9 @@ impl Pack {
         for (pages, chunk) in indexes.iter().zip(&self.chunks) {
             let prefix = chunk.start..pages[0].offset as u64;
             if !prefix.is_empty() {
-                let dictionary = match self.footer.need(&prefix)? {
-                    Buffer::Shared(cell) => cell,
-                    Buffer::Read(span) => Cell::read(span, |bytes| {
-                        Ok(Step::Ready(bytes.clone().into_bytes(), bytes.len()))
-                    }),
-                };
+                let dictionary = Cell::read(self.footer.need(&prefix)?, |bytes| {
+                    Ok(Step::Ready(bytes.clone().into_bytes(), bytes.len()))
+                });
                 dictionaries.push((prefix, dictionary));
             }
         }
@@ -78,7 +74,7 @@ impl Pack {
                 for page in pages[first..].iter().take_while(|p| (p.first_row_index as u64) < rows.end) {
                     let from = page.offset as u64;
                     let range = from..from + page.compressed_page_size as u64;
-                    inputs.push(pack.footer.need(&range)?);
+                    inputs.push(Buffer::Read(pack.footer.need(&range)?));
                     ranges.push(range);
                 }
             }

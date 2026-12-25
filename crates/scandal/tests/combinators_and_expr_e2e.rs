@@ -1252,6 +1252,47 @@ fn col_cmp_cross_column_zone_pruning_and_late_materialization_skips_payload_io()
 // ============================================================================
 
 #[test]
+fn like_prefix_ending_in_max_scalar_filters_mixed_zone() -> VortexResult<()> {
+    let prefix = "a\u{10FFFF}";
+    let dtype = DType::Utf8(Nullability::NonNullable);
+    let values = VarBinViewArray::from_iter_str([prefix, "b"]);
+    let fields = VecFieldSource::new(
+        &["s"],
+        vec![plan_leaf(MemArrayLeaf::inline(values.into_array()))],
+        vec![dtype],
+    );
+    let pred = like(col("s"), lit("a\u{10FFFF}%")).bind(fields.dtype())?;
+    let stats = ZoneStats {
+        min: Some(Scalar::from(prefix)),
+        max: Some(Scalar::from("b")),
+        null_count: Some(0),
+        nan_count: Some(0),
+        is_exact: true,
+    };
+    let zones = MultiZoneStatsSource {
+        bounds: ZoneBounds::Fixed {
+            rows_per_zone: 2,
+            row_count: 2,
+        },
+        per_zone: vec![vec![(FieldOrdinal(0), stats)]],
+    };
+    let plan = plan_zoned(plan_struct(fields, 2), Arc::new(zones));
+    let request = ScanRequest::new(
+        Some(pred),
+        Emit::scalar_aggregate(vec![AggRequest::row_count()]),
+    );
+    let scan = Scan::open(plan, request, ScanOrder::Unordered)?;
+    let mut worker = scan.worker();
+    for _ in 0..64 {
+        if matches!(worker.step_inline()?, ScanWorkerProgress::Done) {
+            assert_eq!(worker.finish_aggregates()?, vec![Scalar::from(1_u64)]);
+            return Ok(());
+        }
+    }
+    panic!("inline scan did not finish");
+}
+
+#[test]
 fn starts_with_ends_with_dict_pushdown_utf8_bounds_and_custom_predicate_late_mat()
 -> VortexResult<()> {
     // 1. UTF-8 prefix-range `falsify` & `satisfy` edge cases (including `\u{10FFFF}`!)
@@ -1322,6 +1363,25 @@ fn starts_with_ends_with_dict_pushdown_utf8_bounds_and_custom_predicate_late_mat
     let z_max_u = mk_utf8_zone("\u{10FFFF}", "\u{10FFFF}z", 0, true);
     assert!(eval_single_utf8_proof(&f_max_u, z_ascii));
     assert!(!eval_single_utf8_proof(&f_max_u, z_max_u));
+
+    for (prefix, outside) in [
+        ("\u{10FFFF}", None),
+        ("a\u{10FFFF}", Some("b")),
+        ("\u{D7FF}", Some("\u{E000}")),
+    ] {
+        let pred = like(root(), lit(format!("{prefix}%"))).bind(&utf8_dt)?;
+        let proof = EvidenceEvaluator::compile_satisfy(&pred).expect("prefix satisfaction");
+        assert!(eval_single_utf8_proof(
+            &proof,
+            mk_utf8_zone(prefix, &format!("{prefix}z"), 0, true)
+        ));
+        if let Some(upper) = outside {
+            assert!(!eval_single_utf8_proof(
+                &proof,
+                mk_utf8_zone(prefix, upper, 0, true)
+            ));
+        }
+    }
 
     // 2. E2E `Plan::Dict` pushdown + multi-column `price * (1 - discount) > 1000` late-materialization!
     let scheduler = Arc::new(IoScheduler::new(

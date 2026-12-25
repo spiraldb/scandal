@@ -48,3 +48,12 @@ TMPDIR on NVMe after /tmp filled. All 210 enabled scandal-next* tests passed,
 including 17 DataFusion tests and seven DuckDB reader tests rerun with
 DUCKDB_BIN=/tmp/duckdb-cli/duckdb. Both oracles and generated_cases passed
 2,000 seeds each. Ohm CI profile, six jobs. Ignored tests including D23 stayed ignored.
+
+Merge with scandal-next
+The old decimal test failed with E0599 on resident_zone_table. It now requires the resident proof table.
+Bypassing the signed-byte guard for page proofs returned non-null minima for both old writers. Guard restored.
+The promoted Iceberg test first rejected an i32 codec for an i64 leaf. The codec now declares the table type.
+Delta decoding then returned i32 for i64. Whole chunks and pages now share the promotion step.
+Without holding_bytes, Iceberg read twice and Lance six times. Both tests now count one data-file read.
+Parquet holds the bytes after binding, Lance on the file or each manifest column plan. Neither keeps a tail store.
+Only certified extrema answer exact queries. Measures disable gap reads and preserve optional read selection.

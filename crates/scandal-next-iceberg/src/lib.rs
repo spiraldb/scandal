@@ -7,7 +7,7 @@ use std::sync::Arc;
 use scandal::plan::FieldOrdinal;
 pub use scandal_iceberg::metadata;
 use metadata::{DecodedManifest, ResolvedSnapshot, SelectedSnapshot};
-use scandal_next::condition::{Zone, ZoneTable};
+use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
 use scandal_next::plan::{Cell, Directory, Evidence, Plan, Span};
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_ensure};
@@ -54,18 +54,16 @@ pub fn plan(
             let zone = if let Some(value) = evolution.missing_default(field.id) {
                 Zone {
                     min: Some(value.clone()),
-                    max: Some(value.clone()),
+                    upper: Some(InclusiveUpper(value.clone())),
                     null_count: Some(if value.is_null() { Directory::STRIDE } else { 0 }),
-                    max_exact: true,
                     ..Zone::default()
                 }
             } else if let Some(s) = stats.remove(&FieldOrdinal(i)) {
                 Zone {
                     min: s.min,
-                    max: s.max,
+                    upper: s.max.map(InclusiveUpper),
                     null_count: s.null_count.map(|n| if n == data.row_count { Directory::STRIDE } else { n }),
                     nan_count: s.nan_count,
-                    max_exact: s.is_exact,
                 }
             } else {
                 continue;

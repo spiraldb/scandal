@@ -3,40 +3,64 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::Ordering::*;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 
-use crate::plan::Span;
+use crate::plan::{Retained, Span};
 use crate::policy::{Estimator, Link, MAX_READ, RAISE_LOOKS, WARMUP_BYTES};
 use crate::resolve::Slot;
 use crate::scan::{LinkEstimate, Stats};
-use crate::sync::{AtomicBool, AtomicU64, AtomicUsize, Mutex, Operation, lock};
+use crate::sync::{AtomicU64, AtomicUsize, Mutex, Operation, lock};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Class { Required, Evidence, Speculative }
 
 /// Issue order: by class, then by position.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Urgency { pub class: Class, pub at: u64 }
 
-/// A task waits for parking and either all events (data) or the first one (evidence).
-pub struct Waiter { pub at: u64, count: AtomicUsize, first: Option<AtomicBool>, reads: Weak<Reads> }
+/// Wake once after parking and all events (data), the first event (evidence),
+/// or a required failure. The latter two share the early readiness bit.
+pub struct Waiter {
+    pub at: u64,
+    /// Events that have not happened, and the bits below.
+    left: AtomicUsize,
+    first: bool,
+    reads: Weak<Reads>,
+}
+
+const RUNNING: usize = 1 << (usize::BITS - 1);
+const READY: usize = RUNNING >> 1;
 
 impl Waiter {
-    pub fn new(at: u64, reads: &Arc<Reads>) -> Arc<Self> { Arc::new(Self { at, count: AtomicUsize::new(1), first: None, reads: Arc::downgrade(reads) }) }
+    pub fn new(at: u64, reads: &Arc<Reads>) -> Arc<Self> { Arc::new(Self { at, first: false, left: AtomicUsize::new(RUNNING), reads: Arc::downgrade(reads) }) }
     pub fn first(at: u64, reads: &Arc<Reads>) -> Arc<Self> {
-        Arc::new(Self { at, count: AtomicUsize::new(2), first: Some(AtomicBool::new(false)), reads: Arc::downgrade(reads) })
+        Arc::new(Self { at, first: true, left: AtomicUsize::new(RUNNING | 1), reads: Arc::downgrade(reads) })
     }
     pub fn subscribe(self: &Arc<Self>) -> Event {
-        if self.first.is_none() { self.count.fetch_add(1, Relaxed); }
+        if !self.first { self.left.fetch_add(1, Relaxed); }
         Event(Arc::clone(self))
     }
-    /// True if the wait ended before parking.
-    pub fn park(&self) -> bool { self.count.fetch_sub(1, AcqRel) == 1 }
+    /// Parks it. True if it is ready already.
+    pub fn park(&self) -> bool {
+        let before = self.left.fetch_and(!RUNNING, AcqRel);
+        before == RUNNING || before & READY != 0
+    }
+    pub fn ready(self: &Arc<Self>) {
+        let before = self.left.fetch_or(READY, AcqRel);
+        if before != 0 && before & (RUNNING | READY) == 0 {
+            self.wake();
+        }
+    }
+    fn wake(self: &Arc<Self>) {
+        if let Some(reads) = self.reads.upgrade() {
+            reads.woken.lock().iter_mut().for_each(|woken| woken.push(Arc::clone(self)));
+        }
+    }
 }
 
 /// Something that a task waits for. It has happened when this is dropped: delivered, failed, or given up
@@ -44,17 +68,19 @@ impl Waiter {
 pub struct Event(Arc<Waiter>);
 
 impl Event {
+    pub fn fail(self) { self.0.ready() }
     /// Another source already woke this explorer. Do not accumulate one guard per earlier wake.
     pub fn stale(&self) -> bool {
-        self.0.first.as_ref().is_some_and(|fired| fired.load(Acquire))
+        self.0.first && self.0.left.load(Acquire) & READY != 0
     }
 }
 
 impl Drop for Event {
     fn drop(&mut self) {
-        if self.0.first.as_ref().is_some_and(|fired| fired.swap(true, AcqRel)) { return }
-        if self.0.count.fetch_sub(1, AcqRel) == 1 && let Some(reads) = self.0.reads.upgrade() {
-            reads.woken.lock().iter_mut().for_each(|woken| woken.push(Arc::clone(&self.0)));
+        if self.0.first {
+            self.0.ready();
+        } else if self.0.left.fetch_sub(1, AcqRel) == 1 {
+            self.0.wake();
         }
     }
 }
@@ -63,7 +89,6 @@ impl Drop for Event {
 pub struct Member { pub span: Span, pub slot: Weak<Slot> }
 
 impl Member {
-    fn is_gone(&self) -> bool { self.slot.upgrade().is_none_or(|slot| slot.is_done()) }
     fn urgency(&self) -> Option<Urgency> { self.slot.upgrade()?.urgency(self.span) }
 }
 
@@ -78,7 +103,7 @@ pub struct Flight {
     members: Vec<Member>,
     /// Alive for as long as their bytes are on the way. Those take up the link whether anybody still
     /// wants them or not, and whoever asks for a shared value next should not have to read it again.
-    slots: Vec<Arc<Slot>>,
+    _slots: Vec<Arc<Slot>>,
     issued: u64,
 }
 
@@ -101,8 +126,6 @@ struct Inner {
 #[derive(Default)]
 pub struct Cells {
     pub slots: FxHashMap<usize, Weak<Slot>>,
-    /// Declarations retain completed values only. Pending requests can still disappear.
-    pub declared: FxHashMap<usize, (usize, Option<Arc<Slot>>)>,
     /// Resolved cells, and bytes read for some, that nobody needs to be using.
     pub kept: VecDeque<Arc<Slot>>,
     pub closed: bool,
@@ -120,12 +143,21 @@ pub struct Tally {
     pub wasted: usize,
 }
 
+/// What a scan that has ended still had, to be dropped outside its lock. Slots point back to the registry,
+/// so they have to let go of each other.
+pub struct Closed { left: Vec<Arc<Slot>>, _kept: VecDeque<Arc<Slot>>, _runs: FxHashMap<u64, Run> }
+
+impl Drop for Closed {
+    fn drop(&mut self) { self.left.iter().for_each(|slot| slot.abandon()); }
+}
+
 pub type Lend = Arc<dyn Fn(Span) -> Option<ByteBuffer> + Send + Sync>;
 
 #[derive(Default)]
 pub struct Reads {
     /// Bytes that the host has in memory never come here.
     pub lend: Option<Lend>,
+    pub retained: OnceLock<Mutex<FxHashMap<u32, Vec<(usize, Retained)>>>>,
     /// Only slots may be locked while this is, and the cells, by a slot whose last user goes meanwhile.
     inner: Mutex<Inner>,
     pub cells: Mutex<Cells>,
@@ -189,6 +221,9 @@ impl Reads {
         let runs = join(members);
         let any = !runs.is_empty();
         let mut inner = lock(&self.inner, Operation::Register);
+        if inner.closed {
+            return false;
+        }
         for mut run in runs {
             // A raise since they were asked for did not find them here.
             run.urgency = run.members.iter().filter_map(Member::urgency).fold(run.urgency, Urgency::min);
@@ -220,31 +255,48 @@ impl Reads {
     }
 
     /// The most urgent read, and up to `max` in all that the same task waits for. Each has its registered
-    /// neighbours with it, across gaps of up to `gap`.
-    pub fn take(&self, max: usize, gap: u64, now: u64) -> Vec<Flight> {
+    /// neighbours with it, across gaps of up to `gap`. Without `optional` only what is required.
+    pub fn take(&self, max: usize, gap: u64, now: u64, optional: bool) -> Vec<Flight> {
         let mut flights: Vec<Flight> = vec![];
         if !self.has_queued() {
             return flights;
         }
+        // Outlives the lock.
+        let mut unused = vec![];
         let mut guard = lock(&self.inner, Operation::Issue);
         let inner = &mut *guard;
-        while flights.len() < max && !inner.closed && let Some(&(Urgency { at, .. }, seed)) = inner.queue.first() {
-            if flights.first().is_some_and(|first| first.at != at) {
+        while flights.len() < max && !inner.closed && let Some(&(Urgency { at, class }, seed)) = inner.queue.first() {
+            if !optional && class != Class::Required || flights.first().is_some_and(|first| first.at != at) {
                 break;
             }
-            let (span, runs) = inner.group(seed, gap);
-            if sum(&self.gone) > 0 && let Some(&id) = runs.iter().find(|id| inner.runs[id].members.iter().any(Member::is_gone)) {
+            let (span, runs) = inner.group(seed, gap, optional);
+            // An earlier raise may have promoted only one member of a joined run.
+            // Let the informed explorer run before issuing a mixed request.
+            if !optional && runs.iter().any(|id| inner.runs[id].members.iter().any(|member| {
+                member.urgency().is_none_or(|u| u.class != Class::Required)
+            })) {
+                break;
+            }
+            // First of all, because a batch that goes away now takes back what its bytes count for.
+            let mut slots = vec![];
+            let stale = runs.iter().copied().find(|id| !inner.runs[id].members.iter().all(|member| {
+                let slot = member.slot.upgrade();
+                let is_wanted = slot.as_ref().is_some_and(|slot| slot.wanted());
+                slots.extend(slot);
+                is_wanted
+            }));
+            if let Some(id) = stale {
+                unused.append(&mut slots);
                 self.withdraw(inner, id);
                 continue;
             }
             // Before the runs leave the queue, or it would look as if nothing were on its way.
             self.flights.fetch_add(1, SeqCst);
             let members: Vec<_> = runs.into_iter().flat_map(|id| self.unqueue(inner, id).members).collect();
-            flights.push(Flight { at, span, members, slots: vec![], issued: now });
-        }
-        drop(guard);
-        for flight in &mut flights {
-            flight.slots = flight.members.iter().filter_map(|member| member.slot.upgrade()).collect();
+            for (member, slot) in members.iter().zip(&slots) {
+                slot.issued(member.span);
+            }
+            flights.push(Flight { at, span, members, _slots: slots, issued: now });
         }
         flights
     }
@@ -255,7 +307,7 @@ impl Reads {
         self.queued.fetch_add(1, SeqCst);
         let run = self.unqueue(inner, id);
         let all = run.members.len();
-        let left: Vec<_> = run.members.into_iter().filter(|member| !member.is_gone()).map(|member| (member, run.urgency)).collect();
+        let left: Vec<_> = run.members.into_iter().filter(|member| member.slot.upgrade().is_some_and(|slot| !slot.withdraw(member.span))).map(|member| (member, run.urgency)).collect();
         self.gone.fetch_sub(all - left.len(), Relaxed);
         inner.stats.needs_withdrawn += (all - left.len()) as u64;
         join(left).into_iter().for_each(|run| self.queue(inner, run));
@@ -337,17 +389,21 @@ impl Reads {
         self.latency.store(latency, Relaxed);
     }
 
-    /// Issues nothing more, wakes nobody, and lets go of slots, which point back here.
-    pub fn close(&self) {
+    /// Nothing is queued any more, and nobody is woken.
+    pub fn close(&self) -> Closed {
         *self.woken.lock() = None;
-        lock(&self.inner, Operation::Other).closed = true;
+        let mut inner = lock(&self.inner, Operation::Other);
+        inner.closed = true;
+        inner.waiting = 0;
+        inner.queue.clear();
+        inner.places.clear();
+        let runs = std::mem::take(&mut inner.runs);
+        self.queued.fetch_sub(runs.len(), SeqCst);
+        drop(inner);
         let mut cells = self.cells.lock();
         cells.closed = true;
-        let kept = std::mem::take(&mut cells.kept);
-        let left: Vec<_> = cells.slots.values().filter_map(Weak::upgrade).collect();
-        drop(cells);
-        left.iter().for_each(|slot| slot.abandon());
-        drop(kept);
+        let left = cells.slots.values().filter_map(Weak::upgrade).collect();
+        Closed { left, _kept: std::mem::take(&mut cells.kept), _runs: runs }
     }
 
     pub fn stats(&self) -> Stats {
@@ -372,7 +428,7 @@ fn join(mut members: Vec<(Member, Urgency)>) -> Vec<Run> {
         if let Some(run) = runs.last_mut() {
             let end = run.span.offset + u64::from(run.span.len);
             let whole = end.max(offset + u64::from(len)) - run.span.offset;
-            if run.span.object == object && offset <= end && whole <= MAX_READ {
+            if run.urgency.class == urgency.class && run.span.object == object && offset <= end && whole <= MAX_READ {
                 run.span.len = whole as u32;
                 run.urgency = run.urgency.min(urgency);
                 run.members.push(member);
@@ -399,13 +455,14 @@ impl Inner {
         }
     }
 
-    fn group(&self, seed: u64, most: u64) -> (Span, Vec<u64>) {
+    fn group(&self, seed: u64, most: u64, optional: bool) -> (Span, Vec<u64>) {
         let Span { object, offset, len } = self.runs[&seed].span;
         let (mut start, mut end) = (offset, offset + u64::from(len));
         // Bytes nobody asked for. Overlap and bridging both count on the outer edges only.
         let mut gaps = 0;
         let mut members = vec![seed];
         let mut join = |id: u64, right: bool| {
+            if !optional && self.runs[&id].urgency.class != Class::Required { return false }
             let span = self.runs[&id].span;
             let (from, to) = (span.offset, span.offset + u64::from(span.len));
             let gap = if right { from.saturating_sub(end) } else { start.saturating_sub(to) };
@@ -418,7 +475,7 @@ impl Inner {
             members.push(id);
             true
         };
-        let after = (object, offset, seed + 1)..(object + 1, 0, 0);
+        let after = (object, offset, seed + 1)..=(object, u64::MAX, u64::MAX);
         let _ = self.places.range(after).try_for_each(|&(_, _, id)| join(id, true).then_some(()));
         let before = (object, 0, 0)..(object, offset, seed);
         let _ = self.places.range(before).rev().try_for_each(|&(_, _, id)| join(id, false).then_some(()));

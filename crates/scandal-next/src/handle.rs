@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Weak};
 
-use vortex_error::vortex_err;
+use vortex_error::VortexError;
 
 use crate::scan::Shared;
 
@@ -37,5 +37,5 @@ impl WeakHandle {
 }
 
 impl Drop for Unwinding<'_> {
-    fn drop(&mut self) { self.0.end(Err(vortex_err!("a call into the scan panicked"))) }
+    fn drop(&mut self) { self.0.end(Err(VortexError::external("a call into the scan panicked"))) }
 }

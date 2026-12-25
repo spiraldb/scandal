@@ -275,3 +275,18 @@ async fn nullability_changes_without_rewriting_data() -> Result<()> {
     assert!(scan(&root, &invalid, &[empty], None).is_err());
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manifest_columns_share_one_tail_read() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("small.lance");
+    let keys: Vec<i64> = (0..100).collect();
+    let manifest = write(&root, &keys, keys.len(), 2).await?;
+    let path = format!("data/{}", manifest.fragments[0].files[0].path);
+    assert!(root.join(&path).metadata()?.len() <= 64 << 10);
+    let fields = &manifest.schema.fields;
+    let result = scan(&root, &manifest, &[fields[0].id, fields[1].id], None)?;
+    assert_eq!(result.count, 50);
+    assert_eq!(result.reads[&path], 1);
+    Ok(())
+}

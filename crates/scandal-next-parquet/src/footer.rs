@@ -3,11 +3,10 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use bytes::Bytes;
 use parquet::DecodeResult;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder};
-use scandal_next::plan::{Bound, Buffer, Cell, Plan, Span, Step};
+use scandal_next::plan::{Cell, Plan, Span, Step};
 use scandal_parquet::ParquetSchemaMap;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
@@ -21,34 +20,13 @@ pub(crate) struct Footer {
     pub metadata: Arc<ParquetMetaData>,
     pub schema: ParquetSchemaMap,
     pub session: VortexSession,
-    /// The end of the file, which usually holds the page indexes too.
-    tail: (u64, Bytes),
 }
 
 impl Footer {
-    /// The bytes of `range`, for [`taken`]. What came with the footer is not read again.
-    pub fn need(&self, range: &Range<u64>) -> VortexResult<Buffer<Cell<Bytes>>> {
-        if let Some(bytes) = self.resident(range) {
-            return Ok(Buffer::Shared(Cell::ready(bytes)));
-        }
+    pub fn need(&self, range: &Range<u64>) -> VortexResult<Span> {
         let len = u32::try_from(range.end - range.start)
             .map_err(|_| vortex_err!("Parquet byte range {range:?} is over 4 GiB"))?;
-        Ok(Buffer::Read(Span { object: self.object, offset: range.start, len }))
-    }
-
-    fn resident(&self, range: &Range<u64>) -> Option<Bytes> {
-        let (start, bytes) = &self.tail;
-        let from = usize::try_from(range.start.checked_sub(*start)?).ok()?;
-        let to = usize::try_from(range.end.checked_sub(*start)?).ok()?;
-        (from <= to && to <= bytes.len()).then(|| bytes.slice(from..to))
-    }
-}
-
-/// The bytes of an input that was asked for with [`Footer::need`].
-pub(crate) fn taken(input: Bound<'_, Buffer<Cell<Bytes>>>) -> Bytes {
-    match input {
-        Buffer::Read(bytes) => bytes.clone().into_bytes(),
-        Buffer::Shared(bytes) => Bytes::clone(&bytes),
+        Ok(Span { object: self.object, offset: range.start, len })
     }
 }
 
@@ -81,14 +59,14 @@ pub fn open_projected(object: u32, len: u64, session: &VortexSession, leaves: Ve
 /// Bind the physical file to a table while the footer and field IDs are available.
 pub fn open_with(
     object: u32, len: u64, session: &VortexSession,
-    bind: impl Fn(Arc<File>) -> VortexResult<Arc<Plan>> + Send + Sync + 'static,
+    bind: impl Fn(Arc<File>) -> VortexResult<Plan> + Send + Sync + 'static,
 ) -> Cell<Arc<Plan>> {
     open_file(object, len, session, None, bind)
 }
 
 fn open_file(
     object: u32, len: u64, session: &VortexSession, leaves: Option<Vec<usize>>,
-    bind: impl Fn(Arc<File>) -> VortexResult<Arc<Plan>> + Send + Sync + 'static,
+    bind: impl Fn(Arc<File>) -> VortexResult<Plan> + Send + Sync + 'static,
 ) -> Cell<Arc<Plan>> {
     let session = session.clone();
     let tail = len - tail_len(len)..len;
@@ -118,7 +96,8 @@ fn open_file(
         };
         let weight = metadata.memory_size() + last.len();
         let schema = ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &session)?;
-        let footer = Footer { object, len, metadata, schema, session: session.clone(), tail: (tail.start, last) };
-        Ok(Step::Ready(bind(File::new(Arc::new(footer), leaves.as_deref())?)?, weight))
+        let footer = Footer { object, len, metadata, schema, session: session.clone() };
+        let plan = bind(File::new(Arc::new(footer), leaves.as_deref())?)?;
+        Ok(Step::Ready(Arc::new(plan.holding_bytes(object, tail.start, last.into())), weight))
     })
 }

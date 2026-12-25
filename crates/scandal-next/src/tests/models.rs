@@ -15,7 +15,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::plan::{Cell, Codec, Need, Opening, Plan, Run, Shape, Span, Step};
 use crate::reads::{Class, Flight, Reads, Urgency, Waiter};
-use crate::resolve::{Slot, Sweep, Until};
+use crate::resolve::{Request, Slot, Sweep, Until, Wave};
 use crate::scan::{Config, LinkEstimate, Progress, Query, Read, Scan, Wanted, Worker};
 
 const LEN: u32 = 16;
@@ -25,6 +25,7 @@ struct Counting(AtomicUsize);
 impl Codec for Counting {
     type Inputs = Span;
     type Opened = usize;
+    fn dtype(&self) -> DType { DType::Primitive(PType::I32, Nullability::NonNullable) }
     fn open(&self, _: u32, bytes: &ByteBuffer) -> VortexResult<Opening<Self>> {
         self.0.fetch_add(1, SeqCst);
         Ok(Step::Ready(bytes.len(), 64))
@@ -37,11 +38,11 @@ struct World { reads: Arc<Reads>, codec: Arc<Counting>, ran: [AtomicUsize; 2] }
 impl World {
     fn new() -> Arc<Self> { Arc::new(Self { reads: Reads::new(LinkEstimate::LOCAL_DISK, None), codec: Arc::new(Counting(AtomicUsize::new(0))), ran: Default::default() }) }
 
-    fn slot(&self, part: u32) -> Arc<Slot> {
+    fn slot(&self, part: u32) -> Request {
         let span = Span { object: 0, offset: u64::from(part * LEN), len: LEN };
         let shape = Some(Shape::Leaf(self.codec.leaf(part, span)));
         let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-        Slot::leaf(&self.reads, &Arc::new(Plan { rows: 4, dtype, shape, evidence: vec![], refine: None, held: vec![] }), None).0
+        Slot::leaf(&self.reads, &Arc::new(Plan { rows: 4, dtype, shape, evidence: vec![], refine: None, held: vec![] }), None, usize::MAX).0
     }
 
     /// Asks for a slot without waiting for it.
@@ -79,7 +80,7 @@ impl World {
     }
 
     fn pump(&self) {
-        while let Some(flight) = self.reads.take(1, 0, 0).pop() {
+        while let Some(flight) = self.reads.take(1, 0, 0, true).pop() {
             let bytes = ByteBuffer::zeroed(flight.span.len as usize);
             self.complete(flight, Ok(bytes));
         }
@@ -121,7 +122,7 @@ fn loom_two_batches_and_a_completion() {
     model(|| {
         let world = World::new();
         let slot = world.slot(0);
-        let (other, shared) = (Arc::clone(&world), Arc::clone(&slot));
+        let (other, shared) = (Arc::clone(&world), slot.clone());
         let second = thread::spawn(move || other.batch(1, &shared, Until::Here));
         let pump = Arc::clone(&world);
         let pump = thread::spawn(move || pump.pump());
@@ -143,7 +144,7 @@ fn loom_a_cancelled_batch_leaves_the_other_its_bytes() {
         let world = World::new();
         let slot = world.slot(0);
         world.batch(0, &slot, Until::Here);
-        let (other, shared) = (Arc::clone(&world), Arc::clone(&slot));
+        let (other, shared) = (Arc::clone(&world), slot.clone());
         let cancelled = thread::spawn(move || {
             let sweep = &mut Sweep::new(&other.reads, 0, Some(Waiter::new(1, &other.reads)));
             sweep.visit(&shared, Urgency { class: Class::Required, at: 1 }, Until::Here, None);
@@ -171,7 +172,7 @@ fn loom_a_failure_wakes_whoever_waits_for_the_rest_too() {
         let cell = Cell::new(vec![bytes(0), Need::Value(private.erase())], |_| Ok(Step::Ready((), 8)));
         let slot = world.reads.cell(&cell.erase());
         world.ask(&slot, Class::Evidence, 0);
-        let first = world.reads.take(1, 0, 0).pop().expect("a read");
+        let first = world.reads.take(1, 0, 0, true).pop().expect("a read");
         let device = Arc::clone(&world);
         let device = thread::spawn(move || device.complete(first, Err(vortex_err!("injected"))));
         world.batch(0, &slot, Until::Done);
@@ -210,7 +211,7 @@ fn loom_a_leaf_is_opened_once() {
         world.batch(0, &slot, Until::Here);
         world.pump();
         world.ran[0].store(0, SeqCst);
-        let (other, shared) = (Arc::clone(&world), Arc::clone(&slot));
+        let (other, shared) = (Arc::clone(&world), slot.clone());
         let second = thread::spawn(move || other.batch(1, &shared, Until::Done));
         world.batch(0, &slot, Until::Done);
         second.join().unwrap();
@@ -231,7 +232,7 @@ fn loom_the_most_urgent_use_wins() {
         let explorer = thread::spawn(move || other.ask(&slot, Class::Speculative, 5));
         world.ask(&shared, Class::Required, 1);
         explorer.join().unwrap();
-        assert_eq!(world.reads.take(1, 0, 0)[0].span.offset, 0);
+        assert_eq!(world.reads.take(1, 0, 0, true)[0].span.offset, 0);
     });
 }
 
@@ -250,10 +251,31 @@ fn loom_an_idle_check_sees_a_read_that_is_on_its_way() {
         drop(gone);
         let idle = Arc::clone(&world);
         let idle = thread::spawn(move || assert!(idle.reads.any_outstanding()));
-        let flight = world.reads.take(1, 0, 0);
+        let flight = world.reads.take(1, 0, 0, true);
         assert_eq!(flight.len(), 1);
         idle.join().unwrap();
         assert_eq!(world.reads.pending(), LEN as usize);
+    });
+}
+
+/// A batch may go away while its read is being issued. The bytes that the host then reads still count.
+#[test]
+fn loom_a_flight_keeps_its_charge() {
+    model(|| {
+        let world = World::new();
+        let slot = world.slot(0);
+        world.ask(&slot, Class::Required, 0);
+        let other = Arc::clone(&world);
+        let batch = thread::spawn(move || {
+            // Loom does not see the use of an `Arc`, so this comes before or after the read is chosen.
+            other.reads.stats();
+            drop(slot);
+        });
+        let flights = world.reads.take(1, 0, 0, true);
+        batch.join().unwrap();
+        assert_eq!(world.reads.reserved(), flights.len() * LEN as usize);
+        flights.into_iter().for_each(|flight| world.complete(flight, Ok(ByteBuffer::zeroed(LEN as usize))));
+        world.assert_empty();
     });
 }
 
@@ -333,7 +355,7 @@ fn loom_reads_that_complete_together_wake_the_worker() {
         let (one, other) = (reads.pop().unwrap(), reads.pop().unwrap());
         let io = [one, other].map(|read| large(move || super::serve(read, 1)));
         assert_eq!(marks.drive(0, &mut worker).unwrap(), 8);
-        io.map(|io| io.join().unwrap());
+        for worker in io { worker.join().unwrap() }
         drop(scan);
     }).join().unwrap());
 }
@@ -364,6 +386,36 @@ fn loom_a_dropped_read_fails_the_scan() {
     }).join().unwrap());
 }
 
+/// One batch needs both, and only one of them ever comes back. The worker may be about to park it.
+#[test]
+fn loom_a_failure_is_told_before_the_other_read_completes() {
+    model(|| large(|| {
+        let (scan, marks, [mut worker, _never], mut reads) = {
+            let columns = [0, 1].map(|field| super::leaf(&super::plain(), field, 0, 8));
+            waiting_for(super::structure(columns.into()), 2)
+        };
+        let (lost, late) = (reads.pop().unwrap(), reads.pop().unwrap());
+        let io = large(move || drop(lost));
+        assert!(marks.drive(0, &mut worker).is_err());
+        io.join().unwrap();
+        drop((late, scan));
+    }).join().unwrap());
+}
+
+/// A task that is being parked while something fails is readied by one of the two.
+#[test]
+fn loom_a_failure_readies_a_task_once() {
+    model(|| {
+        let world = World::new();
+        let waiter = Waiter::new(0, &world.reads);
+        let events = [waiter.subscribe(), waiter.subscribe()];
+        let io = events.map(|event| thread::spawn(move || event.fail()));
+        let ran = usize::from(waiter.park());
+        for worker in io { worker.join().unwrap() }
+        assert_eq!(ran + world.reads.take_woken().len(), 1);
+    });
+}
+
 /// Two deliveries can straddle parking. Exactly one path makes the explorer ready.
 #[test]
 fn loom_first_evidence_wakes_once() {
@@ -378,5 +430,62 @@ fn loom_first_evidence_wakes_once() {
         assert_eq!(usize::from(ready) + reads.take_woken().len(), 1);
         drop(other);
         assert!(reads.take_woken().is_empty());
+    });
+}
+
+/// A new user can race withdrawal while the first input is already on the way.
+/// Either the sibling stays queued or the new user registers it again.
+#[test]
+fn loom_renewed_demand_keeps_one_sibling() {
+    model(|| {
+        let world = World::new();
+        let bytes = |offset| Need::Bytes(Span { object: 0, offset, len: LEN });
+        let cell = Cell::new(vec![bytes(0), bytes(1000)], |_| Ok(Step::Ready((), 8)));
+        let first = world.reads.cell(&cell.erase());
+        world.ask(&first, Class::Evidence, 0);
+        let issued = world.reads.take(1, 0, 0, true).remove(0);
+        drop(first);
+        let device = Arc::clone(&world);
+        let pump = thread::spawn(move || device.pump());
+        let next = world.reads.cell(&cell.erase());
+        world.ask(&next, Class::Required, 0);
+        pump.join().unwrap();
+        world.complete(issued, Ok(ByteBuffer::zeroed(LEN as usize)));
+        world.pump();
+        world.batch(0, &next, Until::Done);
+        assert!(next.value().is_ok());
+        assert_eq!(world.reads.stats().reads, 2);
+        drop(next);
+        world.reads.close();
+        world.assert_empty();
+    });
+}
+
+/// Delivery may race a wave in which two waiters reach the same byte cell twice.
+#[test]
+fn loom_shared_cell_wakes_both_waiters() {
+    model(|| {
+        let world = World::new();
+        let bytes = Need::Bytes(Span { object: 0, offset: 0, len: LEN });
+        let input = Cell::new(vec![bytes], |_| Ok(Step::Ready((), 0)));
+        let shared = Need::Value(input.erase());
+        let parent = Cell::new(vec![shared.clone(), shared], |_| Ok(Step::Ready((), 0)));
+        let slot = world.reads.cell(&parent.erase());
+        world.ask(&slot, Class::Speculative, 0);
+        let pump = Arc::clone(&world);
+        let pump = thread::spawn(move || pump.pump());
+        let mut wave = Wave::default();
+        let waiters = [0, 1].map(|at| Waiter::new(at, &world.reads));
+        for waiter in &waiters {
+            wave.push(&[&slot], Urgency { class: Class::Required, at: 0 }, Some(waiter));
+        }
+        world.reads.ask(wave, 0);
+        for waiter in waiters {
+            if waiter.park() { world.ran[waiter.at as usize].fetch_add(1, SeqCst); }
+        }
+        pump.join().unwrap();
+        world.ready_woken();
+        assert_eq!(world.ran(), [1, 1]);
+        assert_eq!(world.reads.stats().reads, 1);
     });
 }

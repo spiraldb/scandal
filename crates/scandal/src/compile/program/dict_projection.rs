@@ -2,17 +2,15 @@
 
 use vortex_array::dtype::{DType, PType};
 use vortex_array::expr::BoundExpression;
-use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::cast::{Cast, cast_is_infallible_for_values};
-use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::builtin::literal::Literal;
-use vortex_expr::traversal::{NodeExt, Transformed, TraversalOrder, pre_order_visit_down};
+use vortex_expr::traversal::{TraversalOrder, pre_order_visit_down};
 use vortex_functions::byte_length::ByteLength;
 use vortex_functions::is_negative_cost;
 
 use super::ScanProgram;
 use crate::compile::dict_pushdown::DictPushdownCompiler;
-use crate::plan::{Field, FieldPath};
+use crate::plan::FieldPath;
 
 /// Precompiled single-path target for pushing a projection subtree through a `DictArray`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,23 +42,11 @@ impl CompiledDictTarget {
         idx_in_path: usize,
         dict_dtype: &DType,
     ) -> Option<BoundExpression> {
-        let mut sub_expr = BoundExpression::new_root(dict_dtype.clone());
-        for rem in &self.field_path.parts()[idx_in_path..] {
-            let Field::Name(fname) = rem else {
-                return None;
-            };
-            sub_expr = BoundExpression::try_new(GetItem.bind(fname.clone()), [sub_expr]).ok()?;
-        }
-        self.leaf_expr
-            .clone()
-            .transform_down(|n| {
-                if n.is_root() {
-                    return Ok(Transformed::yes(sub_expr.clone()));
-                }
-                Ok(Transformed::no(n))
-            })
-            .ok()
-            .map(Transformed::into_inner)
+        DictPushdownCompiler::rewrap_intermediate(
+            self.leaf_expr.clone(),
+            &self.field_path.parts()[idx_in_path..],
+            dict_dtype,
+        )
     }
 }
 

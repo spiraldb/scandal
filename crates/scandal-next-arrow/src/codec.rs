@@ -1,4 +1,3 @@
-//! One leaf per scalar column per record batch. The struct bitmap is a boolean leaf.
 use std::io::Read;
 use std::sync::Arc;
 
@@ -6,68 +5,70 @@ use arrow_array::{ArrayRef as ArrowArray, NullArray, make_array};
 use arrow_buffer::Buffer;
 use arrow_data::ArrayData;
 use arrow_ipc::CompressionType;
-use arrow_schema::DataType;
-use arrow_select::take::{TakeOptions, take};
+use arrow_schema::{DataType, FieldRef};
 use lz4_flex::frame::FrameDecoder;
-use scandal_next::plan::{Cell, Leaf, Span, Sparse, Step};
+use scandal_next::plan::{Bound, Cell, Codec, Handles, Plan, Opening, Run, Span, Step};
+use vortex_array::dtype::DType;
+use vortex_array::arrays::{ChunkedArray, DictArray};
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
 pub(crate) struct Column {
-    pub physical: DataType,
+    pub ty: DataType,
     pub rows: usize,
-    pub nullable: bool,
-    pub has_nulls: bool,
     pub compression: Option<CompressionType>,
-    // None denotes a zero-length buffer, which has no corresponding input.
+    pub validity: Option<Span>,
     pub buffers: Vec<Option<Span>>,
-    pub dictionary: Option<Cell<ArrowArray>>,
-    pub session: VortexSession,
 }
 
 impl Column {
-    pub fn leaf(mut self) -> Leaf {
-        let inputs = (self.dictionary.take(), std::mem::take(&mut self.buffers));
-        Leaf::array(inputs, move |(values, buffers)| {
-            self.session.arrow().from_arrow_array(self.array(buffers, values)?, self.nullable)
-        })
+    pub fn spans(&self) -> impl Iterator<Item = Span> + '_ {
+        self.validity.into_iter().chain(self.buffers.iter().flatten().copied())
     }
 
-    pub fn dictionary(mut self, previous: Option<Cell<ArrowArray>>) -> Cell<ArrowArray> {
-        let buffers = std::mem::take(&mut self.buffers);
-        Cell::read((previous, buffers), move |(base, buffers)| {
-            let mut array = self.array(buffers, None)?;
-            if let Some(base) = base {
-                array = arrow_select::concat::concat(&[base.as_ref().as_ref(), array.as_ref()])
-                    .map_err(|e| vortex_err!("{e}"))?;
-            }
-            let weight = array.get_buffer_memory_size();
-            Ok(Step::Ready(array, weight))
-        })
+    pub fn array(&self, bytes: &mut Handles<'_, Span>) -> VortexResult<ArrowArray> {
+        if self.ty == DataType::Null { return Ok(Arc::new(NullArray::new(self.rows))) }
+        let mut read = |_| unpack(bytes.next().expect("declared span"), self.compression);
+        let validity = self.validity.map(&mut read).transpose()?;
+        let buffers = self.buffers.iter().map(|b| b.map(&mut read).transpose().map(Option::unwrap_or_default))
+            .collect::<VortexResult<_>>()?;
+        let data = ArrayData::builder(self.ty.clone()).len(self.rows).null_bit_buffer(validity)
+            .buffers(buffers).align_buffers(true).build()?;
+        Ok(make_array(data))
     }
 
-    fn array(&self, bytes: Sparse<'_>, values: Option<Arc<ArrowArray>>) -> VortexResult<ArrowArray> {
-        if self.physical == DataType::Null {
-            return Ok(Arc::new(NullArray::new(self.rows)));
-        }
-        let mut buffers = bytes.map(|input| match input {
-            Some(data) => unpack(data, self.compression),
-            None => Ok(Buffer::default()),
-        }).collect::<VortexResult<Vec<_>>>()?;
-        let validity = self.has_nulls.then(|| buffers.remove(0));
-        let data = ArrayData::builder(self.physical.clone())
-            .len(self.rows)
-            .null_bit_buffer(validity)
-            .buffers(buffers)
-            .align_buffers(true)
-            .build().map_err(|e| vortex_err!("{e}"))?;
-        let array = make_array(data);
-        if let Some(values) = values {
-            return take(values.as_ref().as_ref(), array.as_ref(), Some(TakeOptions { check_bounds: true }))
-                .map_err(|e| vortex_err!("{e}"));
-        }
-        Ok(array)
+    pub fn plan(self, dtype: DType, field: FieldRef, session: VortexSession) -> Plan {
+        let spans = self.spans().collect::<Vec<_>>();
+        Plan::array(self.rows as u64, dtype, spans, move |mut bytes| session.arrow().from_arrow_array(self.array(&mut bytes)?, &field))
+    }
+}
+
+pub(crate) struct Keys { pub session: VortexSession, pub dtype: DType }
+
+impl Codec for Keys {
+    type Inputs = (Cell<ArrayRef>, (Cell<Column>, Vec<Span>));
+    type Opened = ArrayRef;
+
+    fn dtype(&self) -> DType { self.dtype.clone() }
+
+    fn open(&self, _: u32, (values, (column, mut bytes)): Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
+        let keys = self.session.arrow().from_arrow_array(column.array(&mut bytes)?, column.validity.is_some())?;
+        let weight = keys.nbytes() as usize;
+        Ok(Step::Ready(DictArray::try_new(keys, values.as_ref().clone())?.into_array(), weight))
+    }
+
+    fn decode(&self, run: Run<'_, ArrayRef>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let mut pieces = run.iter().map(|p| {
+            let slice = p.opened.slice(p.rows.start as usize..p.rows.end as usize)?;
+            if p.mask.all_true() { Ok(slice) } else { slice.filter(p.mask) }
+        });
+        let first = pieces.next().expect("nonempty run")?;
+        if pieces.len() == 0 { return Ok(first) }
+        let dtype = first.dtype().clone();
+        let chunks = std::iter::once(Ok(first)).chain(pieces).collect::<VortexResult<Vec<_>>>()?;
+        Ok(ChunkedArray::try_new(chunks, dtype)?.into_array())
     }
 }
 

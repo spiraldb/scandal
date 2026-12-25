@@ -117,6 +117,28 @@ fn reads_go_to_whoever_can_issue_them() {
     same(run(&scan), expect(1000, &[0, 1, 2], |_| true));
 }
 
+/// What has just arrived may make a read unnecessary that is not needed for sure.
+#[test]
+fn evidence_is_applied_before_optional_reads_are_issued() {
+    for lends in [false, true] {
+        let group = |g: u64| {
+            let table = Cell::new(vec![Need::Bytes(Span { object: METADATA, offset: g << 30, len: 8 })], move |_| Ok(Step::Ready(zones(0, g * 100, 100, 100), 8)));
+            let mut plan = structure(vec![leaf(&plain(), 0, g * 100, 100)]);
+            plan.evidence = evidence(vec![(0, table)]);
+            plan
+        };
+        let resident: Lend = Arc::new(|_| None);
+        let setup = Setup { filter: Some(lt(col("a"), 0)), projection: vec![0], ordered: false, workers: 2, resident: lends.then_some(resident), ..Default::default() };
+        let scan = open(concat(vec![group(0), group(1)]), setup);
+        scan.until_idle();
+        let mut worker = scan.workers.borrow_mut().pop().unwrap();
+        let mut take = || match worker.step(now, 1).unwrap() { Progress::Reads(mut reads) => reads.pop(), _ => None };
+        scan.serve(take().expect("two tables are queued"));
+        assert!(take().is_none(), "the first has not been applied");
+        assert!(take().is_some());
+    }
+}
+
 /// Batches of one group share the leaf of `a`, so workers wait for each other to open it.
 #[test]
 fn workers_wait_for_a_leaf_that_another_opens() {

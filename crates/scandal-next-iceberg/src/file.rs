@@ -4,7 +4,7 @@ use std::sync::Arc;
 use scandal::kernel::RowSet;
 use scandal::plan::{FieldMapping, SchemaEvolution};
 use scandal_iceberg::metadata::NameMapping;
-use scandal_next::plan::{Cell, Children, Evidence, Leaf, Plan, Span, Step};
+use scandal_next::plan::{Cell, Children, Evidence, Plan, Span, Step};
 use scandal_next_parquet::File;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::dtype::{DType, Nullability, StructFields};
@@ -16,7 +16,7 @@ pub fn bind(
     table: &SchemaEvolution,
     mapping: Option<&NameMapping>,
     deletes: Option<Cell<RowSet>>,
-) -> VortexResult<Arc<Plan>> {
+) -> VortexResult<Plan> {
     let schema = file.metadata().file_metadata().schema_descr().root_schema();
     let embedded = schema.get_fields().iter().map(|field| {
         let info = field.get_basic_info();
@@ -56,10 +56,10 @@ pub fn bind(
                     FieldMapping::Constant(value) => {
                         vortex_ensure!(!dtype.is_nested(), "nested Iceberg constants unsupported");
                         let value = value.clone();
-                        let leaf = Leaf::array(Vec::<Span>::new(), move |_| {
+                        let plan = Plan::array(rows, dtype.clone(), Vec::<Span>::new(), move |_| {
                             Ok(ConstantArray::new(value.clone(), rows as usize).into_array())
                         });
-                        Ok(Arc::new(Plan::leaf(rows, dtype.clone(), leaf)))
+                        Ok(Arc::new(plan))
                     }
                     _ => vortex_bail!("unsupported Iceberg field mapping"),
                 }
@@ -71,11 +71,11 @@ pub fn bind(
         plan = plan.holding(&set);
     }
     // Reuse physical row-group statistics only in unchanged value domains.
-    Ok(Arc::new(plan.with_evidence(Evidence::Zones(Arc::new(move |path| {
+    Ok(plan.with_evidence(Evidence::Zones(Arc::new(move |path| {
         let [index] = path else { return None };
         let (FieldMapping::Physical(source), target) = columns.get(index.0)? else { return None };
         let dtype = file.dtype().as_struct_fields_opt()?.field_by_index(source.0)?;
         if &dtype != target { return None }
         file.zones(*source)
-    })))))
+    }))))
 }

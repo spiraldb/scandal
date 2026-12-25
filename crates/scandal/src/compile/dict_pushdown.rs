@@ -2,6 +2,7 @@
 
 use vortex_array::dtype::{DType, Field, FieldName, FieldPath};
 use vortex_array::expr::BoundExpression;
+use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::cast::{Cast, cast_is_infallible_for_values};
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
@@ -139,6 +140,34 @@ impl DictPushdownCompiler {
             }
             _ => Some((FieldPath::root(), expr.clone())),
         }
+    }
+
+    /// Bind a leaf expression to the path below a dictionary-encoded struct.
+    pub(crate) fn rewrap_intermediate(
+        leaf_expr: BoundExpression,
+        remaining: &[Field],
+        dict_dtype: &DType,
+    ) -> Option<BoundExpression> {
+        let mut sub_expr = BoundExpression::new_root(dict_dtype.clone());
+        for rem in remaining {
+            let Field::Name(fname) = rem else {
+                return None;
+            };
+            sub_expr = BoundExpression::try_new(GetItem.bind(fname.clone()), [sub_expr]).ok()?;
+        }
+        leaf_expr
+            .transform_down(|n| {
+                if n.is_root() {
+                    // The inserted path has its own root.
+                    return Ok(Transformed {
+                        order: TraversalOrder::Skip,
+                        ..Transformed::yes(sub_expr.clone())
+                    });
+                }
+                Ok(Transformed::no(n))
+            })
+            .ok()
+            .map(Transformed::into_inner)
     }
 
     /// Extracts `Some(vec![f_1, ..., f_k])` iff `node` is a pure `GetItem` chain rooted at

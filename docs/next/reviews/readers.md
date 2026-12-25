@@ -1,56 +1,148 @@
-# Review of the new readers (reading only; nothing was built or run)
+# Correctness review of the format readers
 
-Paths: `next-parquet` = crates/scandal-next-parquet/src, `next-vortex` = crates/scandal-next-vortex/src in /mnt/nvme/scandal-next-review.
-`next-duckdb` = crates/scandal-next-duckdb/src, `duckdb-format` = crates/scandal-duckdb-format/src in /mnt/nvme/scandal-next-parquet.
+I only read code: no edits, builds, tests or commits. I also downloaded public source files from Arrow, DuckDB, parquet-java and Iceberg into the session scratchpad. "Verified" means read in the reader and in the writer or specification. "Inferred" is marked.
 
-## Correctness
+The reader paths are in `/mnt/nvme/scandal-next/crates` unless noted. There is no `scandal-next-directory` crate in that checkout or in the worktrees. I read `Directory` in `scandal-next/src/plan.rs` instead.
 
-### High: wrong rows silently
-1. **Page leaves never compare the page's row count with the offset index.** next-parquet/pages.rs:55-59, chunk.rs:267-290 (`open` page branch), select at 360.
-   Input: an offset index that passes `offset_index_is_sound` but has a shifted `first_row_index`, e.g. pages of 100+100 rows listed as starting at 0 and 90. Rows 90..100 of page 0 vanish and page 1 is shifted by 10 against the other columns. The core's length check (scandal-next/src/batch.rs:310) only fires if a selected row lies past the real end of a page, so most filters return wrong rows. Whether the bug shows also depends on whether the core refined or read the whole chunk.
-   The current reader fails here: pages/skipped.rs:138, vortex_page/dict_array.rs:165, and a test with a shifted index at scandal-parquet/src/pages/tests.rs:512.
-   Fix: `open` must know the leaf's rows (give the paged codec the `PageIndex`, or pass the leaf's rows to `Codec::open`) and require equality.
+## Findings
 
-2. **DuckDB deletes in every row group but the first may be ignored for files of older writers.** duckdb-format/catalog/storage.rs:112-120 and 127-134, called from next-duckdb/file.rs:42-46. Shared with the current reader.
-   The record's `start` is used as a row in the group when it is not 0. From memory of the DuckDB 0.10 to 1.3 sources, `RowVersionManager(start)` holds the table-absolute start of the row group and writes `start + vector_idx * 2048`. Then `base >= tuple_count`, the range clips to nothing, and deleted rows come back. Storage version 64 is accepted (header.rs:27), so such files open. NOT CONFIRMED: only DuckDB 1.5.2 files and 2.0 headers are on this machine, and in 2.0 the constructor has no start. The tests set STORAGE_VERSION 'v1.0.0' but use the new writer, so they cannot see it.
-   Fix, right in either case: `base = vector_idx * 2048`, ignore `start`. Add a fixture from a 1.0 to 1.3 binary with deletes in group 1.
+### 1. High, wrong rows: old Arrow C++ decimal statistics are trusted
+- **Where:** `scandal-next-parquet/src/stats.rs:62-66,125-131`, through `scandal-parquet/src/stats/mod.rs:54-87`. Any `TYPE_DEFINED_ORDER` counts as sound, and nothing reads `created_by`.
+- **Writer:** Arrow C++ 0.15.1, 2.0.0 and 3.0.0 (pyarrow too). They compare every byte of a FIXED_LEN_BYTE_ARRAY decimal as signed, yet write `min_value`/`max_value` with a type-defined order (PARQUET-1655). 4.0.0 fixed this.
+- **Example:** a `decimal(9,2)` group with 0.01, 1.28 and 2.56 stores min 1.28 and max 2.56. `d = 0.01` then drops the group.
+- **Test misses it:** it only uses the current parquet-rs writer.
+- **Fix:** ignore these bounds when `created_by` starts with `parquet-cpp version`. The fixed writers say `parquet-cpp-arrow`. Keep the null counts.
+- **Shipping engine:** same defect, same function.
+- **Status:** verified on both sides, not reproduced.
 
-### Medium
-3. **The encoding in the page header is not checked.** next-parquet/chunk.rs:299-340. Only the footer's list is (`has_known_encodings`), and `append_page` decodes all that is not dictionary as PLAIN.
-   Input: a BYTE_STREAM_SPLIT page in a chunk whose footer lists only PLAIN. The payload has PLAIN's length, so values are garbage without an error. DELTA pages mostly fail the length check. The current reader looks at each page and falls back (vortex_page/stream.rs:153, 167).
-   Fix: check `head.encoding` against the layout where `Page` is made (chunk.rs:202 and 286); error, or use `decode_whole`.
-4. **A column chunk over 4 GiB cannot be read even with an offset index.** next-parquet/file.rs:103 calls `chunk.whole()?`, whose span is u32 (chunk.rs:168, footer.rs:37). Legal file, clear error.
-   The current reader splits large ranges (`ParquetRangeSlicer`, chunk/leaf.rs:167).
-   Fix: if the span does not fit and there is an index, `Plan::unopened` with the refinement. Without an index, several byte needs.
-5. **DuckDB files with a WAL.** next-duckdb/table.rs:30 takes one object and cannot know. Input: committed rows or deletes not yet checkpointed. They are missing silently. No WAL check found in the current crates either.
-   Fix: the host refuses or warns when `<file>.wal` is non-empty; say so on `open`.
-6. **Dictionary weight leaves out most of it.** next-parquet/dictionary.rs:20-46: `values` and `lookup` are filled later through OnceLock, while `weight()` is the page buffer. Input: a large string dictionary used both ways; memory is about 2 to 3 times what the core counts.
-   Fix: weigh an upper bound for both, or make them cells.
-7. **Weight comes unchecked from the footer.** next-parquet/chunk.rs:273. Input: `total_uncompressed_size = i64::MAX`. The core adds it as `isize` (scandal-next/src/resolve.rs:191, 259), so two such chunks overflow the sum; one makes the memory limit look full. Also `PageBufferPool::acquire` takes up to 2 GiB from one page header (scandal-parquet/src/pages/decompress.rs, `decode_parsed_page`; current reader too).
-   Fix: sum the page headers in `open_whole`, and reject a page larger than the chunk's stated uncompressed size.
+### 2. High, valid files fail: a view, index, macro, DEFAULT or CHECK makes every DuckDB table unreadable
+- **Where:** `scandal-duckdb-format/src/catalog/entry.rs:103-105` (entry types other than 1, 2, 6 and 8), `:203-209` (DEFAULT or generated columns) and `:422-426` (other constraints). `catalog/mod.rs` stops at the first error.
+- **File:** `CREATE TABLE t(...); CREATE VIEW v AS SELECT ...; CHECKPOINT`. Reading `t` fails. So does a `DEFAULT 0` in an unrelated table.
+- **Already stated:** `BOARD.md` covers unknown types only, not these.
+- **Test misses it:** it only creates plain tables.
+- **Fix:** views, indexes and expressions need a skipping parser. As a first step, keep the tables parsed before the unknown entry and fail only if the requested one is missing.
+- **Shipping engine:** same parser.
+- **Status:** verified.
 
-### Low
-8. Vortex zone maps below a dictionary: next-vortex/column.rs:48-51. `Zoned` under `Dict` codes attaches statistics of the codes as statistics of the values. If the column is u8 or u16 like its codes, rows are pruned wrongly; otherwise the scan fails in `Condition::prove`. The default Vortex writer never makes this layout; custom strategies can. Fix: skip the evidence when `self.dictionary.is_some()`.
-9. DuckDB list lengths: storage.rs `data.reserve(seg_cnt)`, `column_pointers.reserve(n)` take a count from the file. A crafted file with valid checksums aborts the process instead of returning an error. Fix: do not reserve, or cap it by bytes left.
-10. DuckDB zones do not check that segments cover the row group (next-duckdb/file.rs:93-97), while refine does (102). A short table with everything pruned is never noticed. Fix: the same check in both.
-11. An INDEX_PAGE or unknown page type in a Parquet chunk is an error (chunk.rs:196). The current reader falls back to parquet-rs.
-12. next-parquet/file.rs:50: `rows += n` can overflow with corrupt counts (panic in debug).
+### 3. Medium, valid tables fail: a deletion vector whose data file is gone stops the Iceberg scan
+- **Where:** `/mnt/nvme/sn/iceberg/crates/scandal-iceberg/src/metadata/resolve.rs:349-350`.
+- **Writer:** Iceberg Java 1.8.1 and 1.9.2. Their `MergingSnapshotProducer` only drops delete files older than the minimum sequence number. `removeDanglingDeletesFor` first appears in 1.10.0. Removing a whole data file by overwrite or DELETE can therefore leave its vector listed. The specification makes writers remove it, but real tables have it.
+- **Test misses it:** the generated tables always keep the data file.
+- **Fix:** ignore vectors that have no live target, as is already done for position files.
+- **Shipping engine:** same resolver.
+- **Status:** the reader and the missing cleanup are verified. That an overwrite leaves the vector is inferred.
 
-### Checked and fine
-Unsound offset index or unreadable column index (the core keeps the coarse leaf, evidence is optional); equal `first_row_index`; null pages; empty row groups; zero-row pages in a whole chunk; no infinite loops found (page head is never empty, DuckDB chains have a hop limit); dictionary fallback in mixed chunks; dictionary located or not by the footer; codes out of range; v1 RLE and BIT_PACKED levels; v2 uncompressed; CRC checked when present; deprecated and unordered statistics unused; INT96, unsigned, decimals in INT32/INT64/FIXED; UTF-8 truncated bounds; DuckDB checksums on every block; `Empty` validity delegating to DICT_FSST; encrypted Parquet and DuckDB files fail with an error; file offsets over 4 GiB are u64.
+### 4. Medium, valid tables fail: v1 manifests in upgraded Iceberg tables
+- **Where:** `metadata/manifest.rs:49` in the same crate. `data_file.content` is mandatory. Also `resolve.rs:246-255`: an EXISTING entry without a sequence number is an error.
+- **File:** a table created as v1 and upgraded to v2 and then v3, with its first manifests never rewritten. The specification says both values default to 0.
+- **Test misses it:** its Avro schemas always have the field.
+- **Fix:** `#[serde(default)]` on `content`, and sequence number 0 when the manifest has no such columns. `content` in the manifest list (`:16`) needs the same for old snapshots.
+- **Shipping engine:** same parser.
+- **Status:** verified by reading the parser and the specification.
 
-Not covered by the Parquet differential test: INT96, page indexes that lie, damaged bytes, footers without encoding statistics. The Vortex and DuckDB tests were not checked for damage cases beyond a skim.
+### 5. Medium, valid tables fail: identity partitions on decimal, uuid or fixed columns
+- **Where:** `lowering/partition.rs:145-181` in the same crate. `partition_scalar` has no case for these types and returns an error. The new reader applies partitions to all files while planning (`scandal-next-iceberg/src/lib.rs:50`), so the whole table fails, even if the column is stored in every file.
+- **File:** a table with `PARTITIONED BY (price)` where `price` is `decimal(9,2)`.
+- **Test misses it:** the partition column is always an int.
+- **Fix:** decode decimal (big-endian two's complement), uuid and fixed. Alternatively, skip the constant and fail only if a file lacks the column.
+- **Shipping engine:** same function, called per file.
+- **Status:** verified.
 
-## Declarative?
-Mostly yes: no I/O, futures, conditions or thresholds on pending work. Exceptions:
-- **Tail size is a read policy inside the format.** next-parquet/footer.rs:45-55 (64 KiB, 512 KiB, 4 MiB by file size), next-vortex/file.rs:84 (64 KiB). The host cannot override it or pass a footer it has. Fix: a parameter or a suffix need whose size the core picks.
-- **Hidden decode caches:** Dictionary (6 above) and `Page.data` (chunk.rs:66, 235). `part_data` (354-357) drops a page if one batch covers it, which assumes how the core cuts batches. If the core decodes such a page twice, it is decompressed twice, unseen by the ledger. Fix: decompress in `open`, or give the core pages as separate leaves once headers are known.
-- **Plan memos are not in any weight:** next-parquet/file.rs:23,28, next-duckdb/file.rs:26, next-vortex/file.rs:28-29. Row-group zone tables and one plan per group and column live as long as the file's plan. Matters for wide files held across scans.
-- **DuckDB metadata is a chain of dependent reads.** next-duckdb/table.rs:62-65, 151-154 ask for one missing block at a time and parse again from the start. The free list, read first, already names all metadata blocks (67), but the format uses that only for sharing. The current reader reads them in a wave (duckdb-format/discovery.rs:80). Fix: name the registered blocks as `likely`, or return them together in `More`.
-- next-duckdb/column.rs:142 ignores the scan's allocator.
+### 6. Medium, valid tables fail: a Lance column made nullable later
+- **Where:** `/mnt/nvme/sn/lancetable/crates/scandal-next-lance-table/src/lib.rs:134-135`. The plan has the manifest's type but is refined to the file's. `scandal-next/src/evidence.rs:150` requires them to be equal, nullability included.
+- **Writer:** `alter_columns` with `set_nullable(true)`. Lance 14.0.3 only changes the manifest (`schema_evolution.rs:910`, `Operation::Project`), so old files keep the required field. Reading that column fails with "refinement changed the type". `set_nullable(false)` fails the same way.
+- **Test misses it:** it drops, renames and adds columns, but never changes nullability.
+- **Fix:** give `open_columns` the table's type and decode pages with it. Require that levels hold no null if the table says required.
+- **Shipping engine:** not affected, it decodes with the manifest's fields.
+- **Status:** verified.
 
-## Gaps against the current readers
-- All: nested columns (struct, list, map), aggregates from metadata, sorted-key probes, reuse of metadata a host already has.
-- Parquet: decimals in BYTE_ARRAY and Float16 (both are routed to `ShreddedPack` today, for which I found no test, and fail in `supports_flat_column` here), Bloom filters, page-by-page reads for DELTA, BYTE_STREAM_SPLIT and boolean RLE (here the whole chunk, chunk.rs:191, although an offset index exists).
-- Vortex: list, list view, indexed, plugin layouts, statistics of legacy `vortex.stats` (the current reader drops those too).
-- DuckDB: metadata reads in a wave.
+### 7. Medium, valid files fail: one unsupported column refuses a whole Lance file
+- **Where:** `scandal-next-lance/src/file.rs:138`, and the same call in the new table reader's `Table::new`. `schema_dtype` converts the entire schema.
+- **File:** any Lance file with a `FixedSizeBinary(16)` id (UUID) or an interval column next to ordinary ones. This Vortex revision returns "Arrow data type not supported" (`vortex-arrow/src/dtype.rs:178`).
+- **Inconsistent with nested fields:** those deliberately fail only when read.
+- **Test misses it:** it filters out `FixedSizeBinary` with the comment "Vortex has no array for the type".
+- **Fix:** map `FixedSizeBinary` to `Binary`, as the Parquet reader does, or put a placeholder type on fields that fail when read.
+- **Shipping engine:** same function, in both the file and the table crate.
+- **Status:** verified.
+
+### 8. Low to medium, valid column refused: Arrow `date64` from pyarrow
+- **Where:** `scandal-next-parquet/src/chunk.rs:80-85`.
+- **Writer:** Arrow C++ stores `date64` as INT32 DATE and records the Arrow type in `ARROW:schema`. parquet-rs restores `Date64`, whose storage is i64, and `supports_flat_column` refuses i64 over INT32.
+- **Test misses it:** the type list has only `Date32`, and parquet-rs itself writes `Date64` as INT64.
+- **Fix:** widen from days to milliseconds in the codec, or drop this hint in the schema map.
+- **Shipping engine:** routes such columns to its `ShreddedPack` fallback instead of refusing. That the fallback decodes them correctly is inferred.
+- **Status:** refusal verified.
+
+### 9. Low, valid old files fail: compressed sizes from parquet-mr 1.2.8 and earlier
+- **Where:** `scandal-parquet/src/pages/decompress.rs:36-89`, used by `chunk.rs:86`.
+- **Writer:** those versions leave the dictionary page header out of `total_compressed_size` (PARQUET-816, IMPALA-694). Arrow C++ pads the range for them. Here the last page is cut, which gives "malformed Parquet page".
+- **Test misses it:** it has only the current writer.
+- **Fix:** for `parquet-mr` before 1.2.9, extend the range by up to 100 bytes within the file.
+- **Shipping engine:** same function.
+- **Status:** the missing padding is verified. The writer bug is taken from Arrow's source comment.
+
+### 10. Low: `dictionary_page_offset = 0` is taken as an offset
+- **Where:** `decompress.rs:59-70` and `chunk.rs:102-106`. The chunk then starts at byte 0, and the bytes from the file magic on are parsed as a dictionary.
+- **Reference:** Arrow C++ uses the offset only if it is greater than 0.
+- **Writer:** inferred from that guard. I found no named writer, and parquet-java 1.8 to 1.12 does not appear to do this.
+- **Fix:** treat offsets below 4 as absent.
+- **Shipping engine:** same function.
+- **Status:** reader behaviour verified.
+
+### 11. Low, unnecessary reads: Parquet null counts and struct statistics go unused
+- **All-null chunks and pages:** they are read and decoded even though `null_count` or `null_pages` shows there is nothing in them. This matters for wide, sparse schemas (`scandal-next-parquet/src/file.rs:58-85`).
+- **Fields in structs:** in the nested worktree, `root_field` gives no zones for paths below the root. `s.a > 5` therefore reads every group, although the footer has bounds for the leaf. A code comment says so, but `pqnested.md` does not.
+- **Test misses it:** it compares rows, not reads.
+- **Fix:** use a null constant leaf when the count equals the rows. Return zones for leaves that are only below structs. The core already handles nullable ancestors.
+- **Shipping engine:** not checked.
+- **Status:** verified.
+
+## Checked and found sound
+
+**Parquet, flat**
+- Levels: V1 RLE and BIT_PACKED, V2 uncompressed pages and null counts, empty pages.
+- Dictionaries: codes are bounds-checked, plain fallback in the middle of a chunk works, and "all dictionary" detection is conservative.
+- Statistics:
+  - Deprecated or unordered ones are ignored for strings, unsigned and INT96.
+  - NaN on either side drops both bounds.
+  - Missing null counts stay unknown.
+- A page index missing for one column affects only that column. Unsound offset indexes fall back to the whole chunk.
+- Empty row groups are skipped. Float16 and odd FLBA types are refused, not misread.
+
+**Parquet, nested**
+- Row counts are checked per window, page cuts are intersected, and struct validity comes from the same decoded batch.
+- I read only the start of `shredded_pack/page_io.rs`.
+
+**Vortex**
+- No new defect.
+- Codes below a dictionary give no zones, zone table lengths are checked, and a missing NaN count stays unknown.
+
+**DuckDB**
+- I compared the null flags of 1.2.2, 1.3.2, 1.4.0 and 1.5.2. Only DICT_FSST delegates its nulls, and the EMPTY validity segment still records both flags, so null evidence holds.
+- Also sound:
+  - delete vectors and constant vectors;
+  - validity segments with other cuts;
+  - truncated string bounds, NaN, and roaring;
+  - overflow strings.
+- Zstd strings are refused, as documented.
+- Not settled: HUGEINT is typed as `Decimal(38,0)` although values can need 39 digits.
+
+**Lance files** (against `lance-encoding` 14.0.3)
+- Chunk words of both widths, the row count of the last chunk, level counts and the position of the dictionary buffer.
+- Raw and compressed levels in constant pages, inline and stored constants, one-byte booleans.
+- Full-zip nulls without a length, and the row index.
+- Constant pages with nulls claim only their value.
+
+**Lance tables**
+- Arrow and Roaring deletes are bounded by the fragment and checked against the count, which may be absent.
+- Dropped fields, multi-file fragments and missing nullable columns are handled. Feature flags are checked.
+
+**Iceberg**
+- Embedded IDs win over partition values, then name mapping, then `initial-default`. The default is used only when the column is absent.
+- `write-default` is not used, and equality deletes are refused.
+- Position deletes follow sequence number, spec and partition.
+- Bounds are never treated as exact, and 4-byte bounds are widened correctly. Spatial bounds are ignored.
+- Deleted rows do not make counts unsound.
+
+**Directory**
+- Addresses, the file limit and the stride for null counts are consistent. Every file must have exactly the table's type.

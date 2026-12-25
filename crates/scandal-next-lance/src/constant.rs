@@ -9,6 +9,7 @@ use lance_encoding::data::{AllNullDataBlock, BlockInfo, DataBlock, FixedWidthDat
 use lance_encoding::decoder::PageInfo;
 use lance_encoding::format::metadata::ConstantLayout;
 use scandal_next::plan::{Bound, Cell, Codec, Evidence, Opening, Plan, Run, Span, Step};
+use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_mask::Mask;
@@ -51,6 +52,7 @@ struct Block { value: Option<Arc<ArrayRef>>, levels: Option<Vec<u16>> }
 impl Codec for Constant {
     type Inputs = (Option<Span>, Option<Cell<ArrayRef>>);
     type Opened = Block;
+    fn dtype(&self) -> DType { self.pages.dtype.clone() }
 
     fn open(&self, _: u32, (data, value): Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
         let levels = data.map(|data| match &self.encoding {

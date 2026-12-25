@@ -141,7 +141,7 @@ impl Table {
                 // Deliberately unattained pruning bounds for both aggregate columns.
                 zones.push(if i == 0 { zone(min.unwrap(), max.unwrap()) } else {
                     Zone {
-                        min: Some(i64::MIN.into()), max: Some(i64::MAX.into()),
+                        min: Some(i64::MIN.into()), upper: Some(InclusiveUpper(i64::MAX.into())),
                         null_count: (bits & 1 != 0).then_some(nulls), ..Default::default()
                     }
                 });

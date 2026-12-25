@@ -1,13 +1,15 @@
 use vortex_array::arrays::list::ListArraySlotsExt;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{
-    FixedSizeList, FixedSizeListArray, List, ListArray, PrimitiveArray, Struct, StructArray,
+    Dict, DictArray, FixedSizeList, FixedSizeListArray, List, ListArray, PrimitiveArray, Struct,
+    StructArray, VarBinViewArray,
 };
 use vortex_array::dtype::{FieldNames, Nullability};
 use vortex_array::validity::Validity;
 use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
+use vortex_functions::expr::byte_length;
 use vortex_mask::Mask;
 
 use crate::compile::EvidenceEvaluator;
@@ -120,5 +122,32 @@ fn execute_projected_array_preserves_list_and_fixed_size_list_encodings() -> Vor
         executed_fsl.validity()?.execute_mask(2, &mut ctx)?,
         Mask::from_iter([true, false])
     );
+    Ok(())
+}
+
+#[test]
+fn runtime_dictionary_projection_rewraps_the_remaining_path_once() -> VortexResult<()> {
+    let values = StructArray::try_new(
+        FieldNames::from(["zip"]),
+        vec![VarBinViewArray::from_iter_str(["abc", "x"]).into_array()],
+        2,
+        Validity::NonNullable,
+    )?;
+    let codes = PrimitiveArray::from_iter([1_u8, 0, 1]).into_array();
+    let addresses = DictArray::try_new(codes, values.into_array())?.into_array();
+    let table = StructArray::try_new(
+        FieldNames::from(["address"]),
+        vec![addresses],
+        3,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let expr = byte_length(get_item("zip", col("address"))).bind(table.dtype())?;
+    let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
+    let result = super::project::try_eval_dict_pushdown_canonical(&table, &expr, &mut ctx)?
+        .expect("nested dictionary pushdown");
+    assert!(result.is::<Dict>());
+    let lengths = result.execute::<PrimitiveArray>(&mut ctx)?;
+    assert_eq!(lengths.as_slice::<u64>(), &[1, 3, 1]);
     Ok(())
 }

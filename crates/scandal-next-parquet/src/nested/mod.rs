@@ -17,7 +17,7 @@ use parquet::column::page::PageIterator;
 use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use parquet::file::page_index::offset_index::PageLocation;
-use scandal_next::plan::{Buffer, Cell, Children, Leaf, Plan, Step};
+use scandal_next::plan::{Buffer, Cell, Children, Plan, Step};
 use scandal_parquet::pages::{PageRangePlanner, SparseChunkReader};
 use scandal_parquet::shredded_pack::{count_arrow_leaves, import_arrow_to_vortex, nested_pages};
 use vortex_array::arrays::BoolArray;
@@ -25,7 +25,7 @@ use vortex_array::dtype::{DType, Nullability};
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
-use crate::footer::{Footer, taken};
+use crate::footer::Footer;
 
 /// Each physical projection decodes one root, with a single child at every
 /// struct on the path to the requested field.
@@ -74,11 +74,11 @@ impl Nested<'_> {
             }
             let validity = if nullability.is_nullable() {
                 let cell = source.clone().ok_or_else(|| vortex_err!("no definition levels for {}", field.name()))?;
-                let leaf = Leaf::array(cell, move |batch| {
+                let validity = Plan::array(self.rows, DType::Bool(Nullability::NonNullable), cell, move |batch| {
                     let array = descend(&batch, depth);
                     Ok(BoolArray::from_iter((0..array.len()).map(|i| array.is_valid(i))).into_array())
                 });
-                Some(Arc::new(Plan::leaf(self.rows, DType::Bool(Nullability::NonNullable), leaf)))
+                Some(Arc::new(validity))
             } else { None };
             let mut plan = Plan::structure(self.rows, dtype, Children::resident(plans), validity, None);
             if !share && let Some(cell) = &source { plan = plan.holding(cell); }
@@ -100,14 +100,14 @@ impl Nested<'_> {
         let inputs = pack.chunks.iter().map(|range| self.footer.need(range)).collect::<VortexResult<Vec<_>>>();
         if share {
             let cell = Cell::read(inputs?, move |inputs| {
-                let batch = whole.decode(whole.pack.chunks.iter().cloned().zip(inputs.map(taken)))?;
+                let batch = whole.decode(whole.pack.chunks.iter().cloned().zip(inputs.map(|bytes| bytes.clone().into_bytes())))?;
                 let weight = batch.get_array_memory_size();
                 Ok(Step::Ready(batch, weight))
             });
-            let leaf = Leaf::array(cell.clone(), move |batch| pack.import(&batch));
-            return Ok((Plan::leaf(self.rows, dtype, leaf), Some(cell)));
+            let plan = Plan::array(self.rows, dtype, cell.clone(), move |batch| pack.import(&batch));
+            return Ok((plan, Some(cell)));
         }
-        let coarse = inputs.map(|inputs| whole.plan(inputs, pack.chunks.clone()));
+        let coarse = inputs.map(|inputs| whole.plan(inputs.into_iter().map(Buffer::Read).collect(), pack.chunks.clone()));
         Ok((pack.refine(coarse)?, None))
     }
 }
@@ -141,11 +141,14 @@ impl Window {
     fn plan(self, inputs: Vec<Buffer<Cell<Bytes>>>, ranges: Vec<Range<u64>>) -> Plan {
         let rows = self.rows.end - self.rows.start;
         let dtype = self.pack.dtype.clone();
-        let leaf = Leaf::array(inputs, move |inputs| {
-            let batch = self.decode(ranges.iter().cloned().zip(inputs.map(taken)))?;
+        Plan::array(rows, dtype, inputs, move |inputs| {
+            let bytes = inputs.map(|input| match input {
+                Buffer::Read(bytes) => bytes.clone().into_bytes(),
+                Buffer::Shared(bytes) => Bytes::clone(&bytes),
+            });
+            let batch = self.decode(ranges.iter().cloned().zip(bytes))?;
             self.pack.import(&batch)
-        });
-        Plan::leaf(rows, dtype, leaf)
+        })
     }
 
     fn decode(&self, slices: impl Iterator<Item = (Range<u64>, Bytes)>) -> VortexResult<RecordBatch> {

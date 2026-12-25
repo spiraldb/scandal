@@ -1,3 +1,5 @@
+mod dictionary;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::io::Cursor;
 use std::sync::Arc;
@@ -10,7 +12,7 @@ use arrow_array::{
 use arrow_buffer::NullBuffer;
 use arrow_cast::cast;
 use arrow_ipc::reader::FileReader;
-use arrow_ipc::writer::{FileWriter, IpcWriteOptions};
+use arrow_ipc::writer::{DictionaryHandling, FileWriter, IpcWriteOptions};
 use arrow_ipc::{CompressionType, root_as_footer, root_as_message};
 use arrow_schema::{DataType, Field, Schema};
 use arrow_select::concat::concat_batches;
@@ -23,15 +25,18 @@ use scandal_next::fields::Path;
 use scandal_next::plan::{Directory, Span};
 use scandal_next::scan::{Config, LinkEstimate, Lookahead, Progress, Query, Scan, Stats, Wanted};
 use scandal_next_arrow::open;
+use vortex_array::dtype::DType;
 use vortex_array::VortexSessionExecute;
-use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
+use vortex_arrow::{ArrowImport, ArrowImportVTable, ArrowSession, ArrowSessionExt, ExecuteArrowExt};
+use vortex_error::VortexResult;
+use vortex_session::registry::{CachedId, Id};
 use vortex_buffer::ByteBuffer;
 use vortex_expr::{Expression, col, eq, get_item, gt, is_not_null, lit, not};
 use vortex_session::VortexSession;
 
 fn write(batches: &[RecordBatch], compression: Option<CompressionType>) -> Vec<u8> {
     let mut file = Vec::new();
-    let options = IpcWriteOptions::default().try_with_compression(compression).unwrap();
+    let options = IpcWriteOptions::default().with_dictionary_handling(DictionaryHandling::Delta).try_with_compression(compression).unwrap();
     let mut writer = FileWriter::try_new_with_options(&mut file, &batches[0].schema(), options).unwrap();
     for batch in batches {
         writer.write(batch).unwrap();
@@ -52,6 +57,7 @@ fn drive(file: &[u8], schema: &Schema, projection: Vec<Path>, filter: Option<Exp
 {
     let now = AtomicU64::new(0);
     let session = VortexSession::empty();
+    session.arrow().register_importer(Arc::new(Absolute));
     let dtype = session.arrow().from_arrow_schema(schema).unwrap();
     let filter = filter.map(|expr| expr.bind(&dtype).unwrap());
     let query = Query { filter, projection, ordered: true, wanted: Wanted::All };
@@ -131,23 +137,53 @@ fn path(index: usize) -> Path { Path::from(FieldOrdinal(index)) }
 
 #[test]
 fn differential() {
-    for seed in 0..500 {
+    for seed in 0..2000 {
+        if seed % 250 == 0 { eprintln!("seed {seed}"); }
         let mut rng = StdRng::seed_from_u64(seed);
-        let groups: Vec<_> = (0..rng.random_range(1..=4)).map(|_| {
+        let count = if seed % 50 == 0 { rng.random_range(32..=64) } else { rng.random_range(1..=4) };
+        let long = "z".repeat(rng.random_range(2048..=8192));
+        let groups: Vec<_> = (0..count).map(|index| {
             let n = rng.random_range(1..=128);
-            table(&mut rng, n)
+            let group = table(&mut rng, n);
+            let mut fields = group.schema().fields().to_vec();
+            let mut columns = group.columns().to_vec();
+            let values = StringViewArray::from_iter((0..=index).map(|i| match i {
+                0 => Some(long.clone()),
+                1 => None,
+                _ => Some(format!("dictionary value {i}")),
+            }));
+            let keys = Int8Array::from_iter((0..n).map(|_| rng.random_bool(0.9).then(|| rng.random_range(0..=index as i8))));
+            let views = DictionaryArray::<Int8Type>::new(keys, Arc::new(values));
+            fields.push(Arc::new(Field::new("views", views.data_type().clone(), true)));
+            columns.push(Arc::new(views));
+            fields.push(Arc::new(extension(Field::new("absolute", DataType::Int32, true))));
+            columns.push(columns[0].clone());
+            RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
         }).collect();
         let codec = [None, Some(CompressionType::LZ4_FRAME), Some(CompressionType::ZSTD)][seed as usize % 3];
         let file = write(&groups, codec);
         let reader = FileReader::try_new(Cursor::new(&file), None).unwrap();
         let schema = reader.schema();
-        let oracle = concat_batches(&schema, reader.collect::<Result<Vec<_>, _>>().unwrap().iter()).unwrap();
+        // Normalize each batch before concatenation so the oracle never has to
+        // unify different dictionaries or dispatch a Vortex importer.
+        let decoded: Vec<_> = reader.map(|item| {
+            let batch = item.unwrap();
+            let mut columns = batch.columns().to_vec();
+            columns[9] = cast(&columns[9], &DataType::Utf8).unwrap();
+            let ints = columns[10].as_any().downcast_ref::<Int32Array>().unwrap();
+            let absolute: Int32Array = ints.unary(i32::wrapping_abs);
+            columns[10] = Arc::new(absolute);
+            let mut fields = schema.fields().to_vec();
+            fields[9] = Arc::new(Field::new("views", DataType::Utf8, true));
+            RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+        }).collect();
+        let oracle = concat_batches(&decoded[0].schema(), &decoded).unwrap();
         let i = oracle.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
         let b = oracle.column(3).as_any().downcast_ref::<BooleanArray>().unwrap();
         let d = cast(oracle.column(4), &DataType::Utf8).unwrap();
         let nested = oracle.column(5);
         let cutoff = rng.random_range(-31..=31);
-        let kind = rng.random_range(0..7);
+        let kind = rng.random_range(0..9);
         let expr = match kind {
             0 => Some(gt(col("i"), lit(cutoff))),
             1 => Some(eq(col("b"), lit(true))),
@@ -155,6 +191,8 @@ fn differential() {
             3 => Some(is_not_null(col("d"))),
             4 => Some(gt(get_item("x", col("nested")), lit(cutoff))),
             5 => Some(eq(col("s"), lit("短"))),
+            6 => Some(gt(col("absolute"), lit(cutoff))),
+            7 => Some(is_not_null(col("views"))),
             _ => None,
         };
         let s = oracle.column(1).as_any().downcast_ref::<StringArray>().unwrap();
@@ -165,6 +203,8 @@ fn differential() {
             3 => d.is_valid(r),
             4 => nested.is_valid(r) && i.is_valid(r) && i.value(r) > cutoff,
             5 => s.is_valid(r) && s.value(r) == "短",
+            6 => i.is_valid(r) && i.value(r).abs() > cutoff,
+            7 => oracle.column(9).is_valid(r),
             _ => true,
         })));
         let expected = filter_record_batch(&oracle, &keep).unwrap();
@@ -179,7 +219,7 @@ fn differential() {
             for (j, &k) in indices.iter().enumerate() {
                 let actual = result.column(j);
                 let expected = expected.column(k).slice(start, result.num_rows());
-                if matches!(k, 1 | 2 | 4) {
+                if matches!(k, 1 | 2 | 4 | 9) {
                     assert!(matches!(actual.data_type(), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View));
                 } else {
                     assert_eq!(expected.data_type(), actual.data_type(), "seed {seed} column {k}");
@@ -282,4 +322,55 @@ fn two_columns_exclude_unused_buffer_from_needs() {
     eprintln!("exact {} disk {} bridged {}", exact.bytes_read, disk.bytes_read, disk.bytes_bridged);
     // With latency the engine can bridge gaps. The format still names the same bytes.
     assert_eq!(disk.bytes_read - disk.bytes_bridged, exact.bytes_read);
+}
+
+#[derive(Debug)]
+struct Absolute;
+impl ArrowImportVTable for Absolute {
+    fn arrow_ext_id(&self) -> Id {
+        static NAME: CachedId = CachedId::new("test.absolute");
+        *NAME
+    }
+    fn from_arrow_field(&self, field: &Field, session: &ArrowSession) -> VortexResult<Option<DType>> {
+        session.from_arrow_datatype(field.data_type(), field.is_nullable().into()).map(Some)
+    }
+    fn from_arrow_array(&self, array: ArrayRef, field: &Field, _: &DType, session: &ArrowSession) -> VortexResult<ArrowImport> {
+        let ints = array.as_any().downcast_ref::<Int32Array>().unwrap();
+        let absolute: Int32Array = ints.unary(i32::wrapping_abs);
+        session.from_arrow_array(Arc::new(absolute), field.is_nullable()).map(ArrowImport::Imported)
+    }
+}
+
+fn extension(field: Field) -> Field {
+    field.with_metadata(arrow_schema::Metadata::from_iter([("ARROW:extension:name".to_owned(), "test.absolute".to_owned())]))
+}
+
+#[test]
+fn extension_filter() {
+    let schema = Arc::new(Schema::new(vec![extension(Field::new("x", DataType::Int32, false))]));
+    let group = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![-1]))]).unwrap();
+    let (out, _, _) = scan(&write(&[group], None), &schema, vec![path(0)], Some(eq(col("x"), lit(1i32))));
+    assert_eq!(out.len(), 1);
+}
+
+#[test]
+fn large_dictionary_selection() {
+    let keys = Int8Array::from(vec![0; 2048]);
+    let value = "x".repeat(1 << 20);
+    let dict = DictionaryArray::<Int8Type>::new(keys, Arc::new(StringArray::from(vec![value.as_str()])));
+    let group = batch(vec![("d", Arc::new(dict)), ("i", Arc::new(Int32Array::from_iter_values(0..2048)))]);
+    let (out, _, _) = scan(&write(std::slice::from_ref(&group), None), &group.schema(), vec![path(0)], Some(eq(col("i"), lit(1i32))));
+    assert_eq!(out[0].num_rows(), 1);
+    let actual = cast(out[0].column(0), &DataType::Utf8).unwrap();
+    assert_eq!(actual.as_ref(), &StringArray::from(vec![value.as_str()]));
+}
+
+#[test]
+fn plain_projection() {
+    let group = table(&mut StdRng::seed_from_u64(99), 1000);
+    let file = write(std::slice::from_ref(&group), None);
+    let (_, spans, stats) = scan(&file, &group.schema(), vec![path(7)], None);
+    eprintln!("{} reads {} bytes of {} {spans:?}", stats.reads, stats.bytes_read, file.len());
+    assert_eq!(stats.reads, 4);
+    assert_eq!(spans.iter().map(|s| s.len).collect::<Vec<_>>(), [10, 688, 640, 8000]);
 }

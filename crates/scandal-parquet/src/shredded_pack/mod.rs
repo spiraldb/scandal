@@ -16,7 +16,7 @@ pub use page_io::nested_pages;
 pub use schema::{count_arrow_leaves, import_arrow_to_vortex};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::ops::Range;
 use std::sync::Arc;

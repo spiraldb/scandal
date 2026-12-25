@@ -144,7 +144,25 @@ fn null_test_skips_bad_payload() {
 
 #[test]
 fn pruned_pages_are_released() {
-    let codec: Arc<dyn ErasedCodec> = Arc::new(Alternating);
+    check_pruned_pages(0);
+}
+
+#[test]
+fn pruned_pages_after_a_survivor_are_released() {
+    check_pruned_pages(1);
+}
+
+struct Valid;
+
+impl ErasedCodec for Valid {
+    fn open_erased(&self, _: u32, _: u32, _: &Inputs) -> VortexResult<Step<Opened>> { Ok(Step::Ready(Arc::new(()), 0)) }
+    fn decode_erased(&self, run: &[Piece], _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        Ok(BoolArray::from_iter(run.iter().flat_map(|piece| piece.mask.iter().filter(|keep| *keep))).into_array())
+    }
+}
+
+fn check_pruned_pages(keep: i64) {
+    let codec: Arc<dyn ErasedCodec> = Arc::new(Valid);
     let pages = Plan::concat(DType::Bool(Nullability::NonNullable), (1..=100).collect(), Children::new(move |_| {
         assert!(Arc::strong_count(&codec) < 5, "retained validity pages");
         Ok(Arc::new(validity(codec.clone(), 1)))
@@ -155,7 +173,7 @@ fn pruned_pages_are_released() {
         page
     }).collect());
     let child = Plan::structure(100, nullable(int()), Children::resident(vec![Arc::new(data)]), Some(Arc::new(pages)), None);
-    assert_eq!(matching(child, lt(get_item("x", col("s")), 0), true), 0);
+    assert_eq!(matching(child, lt(get_item("x", col("s")), keep), keep == 0), keep as usize);
 }
 
 /// The columns of a struct share its chunks, and with them what the chunks are made from.
