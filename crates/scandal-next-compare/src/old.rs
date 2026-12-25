@@ -65,6 +65,7 @@ pub fn open(case: &Case, disk: &Disk, session: &VortexSession, workers: usize) -
     let format: Box<dyn FileFormat> = match &disk.format {
         Format::Parquet => Box::new(ParquetFormat::new(session.clone())),
         Format::Vortex => Box::new(VortexFormat::new(session.clone())),
+        Format::Lance => Box::new(scandal_lance_file::LanceFormat),
         Format::DuckDb { table } => Box::new(DuckDbFormat::table(table.as_str())),
     };
     let node = {

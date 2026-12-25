@@ -3,8 +3,10 @@
 use std::fs::File;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::{self, Sender};
+use std::time::Instant;
 
 use parking_lot::{Condvar, Mutex};
+use rustix::time::{ClockId, clock_gettime};
 use scandal::host::LocalFileDriver;
 use vortex_array::ExecutionCtx;
 use vortex_array::ArrayRef;
@@ -73,6 +75,7 @@ impl Bell {
 pub enum Format {
     Parquet,
     Vortex,
+    Lance,
     /// One table of a database file.
     DuckDb { table: String },
 }
@@ -116,25 +119,61 @@ pub fn run<J: Job>(
     let queued = AtomicUsize::new(0);
     let (send, receive) = mpsc::channel::<J::Read>();
     let receive = Mutex::new(receive);
+    let epoch = disk.trace.then(Instant::now);
+    // Lance decoders can spawn from any scan worker.
+    let runtime = tokio::runtime::Handle::try_current().ok();
     let work = |send: Sender<J::Read>| -> VortexResult<()> {
+        let _entered = runtime.as_ref().map(|handle| handle.enter());
+        let thread_ns = || {
+            let t = clock_gettime(ClockId::ThreadCPUTime);
+            t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+        };
+        let (mut steps, mut idle, mut step_ns, mut sink_ns) = (0, 0, 0, 0);
+        let (mut batches, mut first_us, mut last_us, mut wait_us) = (0, 0, 0, 0);
         let (mut worker, mut ctx) = (job.worker(), ctx());
         loop {
             let seen = job.bell(&worker).epoch();
+            let start = disk.trace.then(thread_ns);
             let mut progress = job.step(&mut worker, &mut ctx, pool.io.saturating_sub(queued.load(SeqCst)))?;
             // A worker that has to read by itself does what it can first.
             if pool.io == 0 && matches!(progress, Progress::Idle) {
                 progress = job.step(&mut worker, &mut ctx, 8)?;
             }
+            if let Some(start) = start {
+                steps += 1;
+                step_ns += thread_ns() - start;
+            }
             match progress {
-                Progress::Batch(array) => sink(array, &mut ctx)?,
+                Progress::Batch(array) => {
+                    if let Some(epoch) = epoch {
+                        last_us = epoch.elapsed().as_micros();
+                        if batches == 0 { first_us = last_us; }
+                        batches += 1;
+                    }
+                    let start = disk.trace.then(thread_ns);
+                    sink(array, &mut ctx)?;
+                    if let Some(start) = start {
+                        sink_ns += thread_ns() - start;
+                    }
+                }
                 Progress::Continue => {}
                 Progress::Reads(reads) if pool.io == 0 => reads.into_iter().for_each(|read| job.serve(read, disk)),
                 Progress::Reads(reads) => for read in reads {
                     queued.fetch_add(1, SeqCst);
                     send.send(read).expect("readers outlive workers");
                 }
-                Progress::Idle => job.bell(&worker).wait(seen),
-                Progress::Done => return Ok(()),
+                Progress::Idle => {
+                    idle += 1;
+                    let wait = disk.trace.then(Instant::now);
+                    job.bell(&worker).wait(seen);
+                    if let Some(wait) = wait { wait_us += wait.elapsed().as_micros(); }
+                }
+                Progress::Done => {
+                    if disk.trace {
+                        eprintln!("worker steps={steps} idle={idle} step_ns={step_ns} sink_ns={sink_ns} batches={batches} first_us={first_us} last_us={last_us} wait_us={wait_us}");
+                    }
+                    return Ok(());
+                }
             }
         }
     };
