@@ -1,7 +1,6 @@
 //! A reader with no policy: it resolves the whole plan, one round trip at a time, then filters.
 //! It checks the toy format, the simulator and the oracle without the real scan.
 
-use std::any::Any;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -40,11 +39,12 @@ struct State {
     wanted: Vec<Span>,
     in_flight: HashMap<ReadId, Span>,
     next: u64,
-    values: HashMap<usize, Arc<dyn Any + Send + Sync>>,
-    /// Files and row groups, which would come back with other cells once nobody holds them.
-    plans: Vec<Arc<Plan>>,
-    /// Codecs are kept so that their addresses stay unique.
-    opened: HashMap<(usize, u32), (Opened, Arc<dyn Codec>)>,
+    /// By address, which the cell keeps unique.
+    values: HashMap<usize, (Arc<dyn AnyCell>, Value)>,
+    /// By the address of the parent, because a second call may return other cells.
+    children: HashMap<(usize, usize), Arc<Plan>>,
+    /// By their bytes, because plans may be built anew.
+    opened: HashMap<Span, Opened>,
     wake: Option<Arc<dyn Fn(Wake) + Send + Sync>>,
     idle: usize,
     done: bool,
@@ -153,7 +153,7 @@ impl State {
                     None
                 }
             },
-            Need::Value(cell) => self.cell(&**cell)?.map(Input::Value),
+            Need::Value(cell) => self.cell(cell)?.map(Input::Value),
         })
     }
 
@@ -179,19 +179,29 @@ impl State {
         }
     }
 
-    fn cell(&mut self, cell: &dyn AnyCell) -> VortexResult<Option<Arc<dyn Any + Send + Sync>>> {
-        if let Some(value) = cell.resident() {
-            return Ok(Some(value));
+    fn cell(&mut self, cell: &Arc<dyn AnyCell>) -> VortexResult<Option<Value>> {
+        let at = Arc::as_ptr(cell).cast::<()>() as usize;
+        let known = cell.ready().or_else(|| self.values.get(&at).map(|(_, value)| Arc::clone(value)));
+        if known.is_some() {
+            return Ok(known);
         }
         let value = self.run(cell.inputs(), |inputs| cell.parse(inputs))?;
         if let Some(value) = &value {
-            self.values.insert(cell.id(), Arc::clone(value));
+            self.values.insert(at, (Arc::clone(cell), Arc::clone(value)));
         }
         Ok(value)
     }
 
     fn typed<T: Send + Sync + 'static>(&mut self, cell: &Cell<T>) -> VortexResult<Option<Arc<T>>> {
-        Ok(self.cell(&*cell.erase())?.map(|v| v.downcast().expect("cell type")))
+        Ok(self.cell(&cell.erase())?.map(|v| v.downcast().expect("cell type")))
+    }
+
+    fn child(&mut self, plan: &Plan, children: &Children, i: usize) -> VortexResult<Arc<Plan>> {
+        let key = (std::ptr::from_ref(plan) as usize, i);
+        if !self.children.contains_key(&key) {
+            self.children.insert(key, children.get(i)?);
+        }
+        Ok(Arc::clone(&self.children[&key]))
     }
 
     fn walk(&mut self, plan: &Plan, base: u64, of: Of, fine: bool, out: &mut Found, ctx: &mut ExecutionCtx) -> VortexResult<()> {
@@ -221,7 +231,7 @@ impl State {
                 Evidence::Values(values) => {
                     for (f, path) in paths {
                         let Some(cell) = values(&path) else { continue };
-                        assert_eq!(cell.erase().id(), values(&path).unwrap().erase().id(), "stable cells");
+                        assert!(Arc::ptr_eq(&cell.erase(), &values(&path).unwrap().erase()), "stable cells");
                         match self.typed(&cell)? {
                             Some(array) => out.values.push((base..base + plan.rows, f, array)),
                             None => out.complete = false,
@@ -234,7 +244,7 @@ impl State {
             let mut tables = vec![];
             for (f, path) in paths {
                 let Some(cell) = zones(&path) else { continue };
-                assert_eq!(cell.erase().id(), zones(&path).unwrap().erase().id(), "stable cells");
+                assert!(Arc::ptr_eq(&cell.erase(), &zones(&path).unwrap().erase()), "stable cells");
                 match self.typed(&cell)? {
                     Some(table) => {
                         assert_eq!(table.row_ends().last().copied().unwrap_or(0), plan.rows);
@@ -272,7 +282,7 @@ impl State {
                     (None, validity) => assert!(validity.is_none()),
                 }
                 for (i, &f) in parts(field).iter().enumerate() {
-                    let child = fields.get(i)?;
+                    let child = self.child(plan, fields, i)?;
                     assert_eq!(child.rows, plan.rows);
                     self.walk(&child, base, Of::Field(Some(f)), fine, out, ctx)?;
                 }
@@ -281,11 +291,8 @@ impl State {
                 let mut start = 0;
                 let mut leaves = vec![];
                 for (i, &end) in row_ends.iter().enumerate() {
-                    let child = children.get(i)?;
+                    let child = self.child(plan, children, i)?;
                     assert_eq!(child.rows, end - start);
-                    if let Of::Field(None) = of {
-                        self.plans.push(Arc::clone(&child));
-                    }
                     if let (Some(Shape::Leaf(leaf)), None) = (&child.shape, &child.refine) {
                         leaves.push((leaf.clone(), child.rows));
                     } else {
@@ -306,7 +313,7 @@ impl State {
         let mut run = vec![];
         for (leaf, rows) in leaves {
             assert!(Arc::ptr_eq(&leaf.codec, &first.codec));
-            let key = (Arc::as_ptr(&leaf.codec).cast::<()>() as usize, leaf.part);
+            let Need::Bytes(key) = leaf.inputs[0] else { panic!("a leaf without bytes") };
             if !self.opened.contains_key(&key) {
                 let opened = self.run(&leaf.inputs, |inputs| leaf.codec.open(leaf.part, inputs))?;
                 let Some(opened) = opened else {
@@ -314,12 +321,12 @@ impl State {
                     continue;
                 };
                 self.stats.leaves_opened += 1;
-                self.opened.insert(key, (opened, Arc::clone(&leaf.codec)));
+                self.opened.insert(key, opened);
             }
             let mid = rows / 2;
             for rows in [0..mid, mid..*rows] {
                 let mask = Mask::new_true((rows.end - rows.start) as usize);
-                run.push(Piece { opened: Arc::clone(&self.opened[&key].0), rows, mask });
+                run.push(Piece { opened: Arc::clone(&self.opened[&key]), rows, mask });
             }
         }
         let decoded = if out.complete { values(&first.codec.decode(&run, ctx)?, ctx) } else { vec![] };

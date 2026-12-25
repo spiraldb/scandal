@@ -126,9 +126,7 @@ fn evidence(tables: Vec<(usize, Cell<ZoneTable>)>) -> Vec<Evidence> {
 }
 
 /// Of a column.
-fn own(table: Cell<ZoneTable>) -> Vec<Evidence> {
-    vec![Evidence::Zones(Arc::new(move |path| path.is_empty().then(|| table.clone())))]
-}
+fn own(table: Cell<ZoneTable>) -> Vec<Evidence> { vec![Evidence::zones(table)] }
 
 /// Pages that end at `first` and then every `page` rows.
 fn staggered(codec: &Arc<dyn Codec>, field: usize, start: u64, rows: u64, first: u64, page: u64) -> Plan {

@@ -85,7 +85,7 @@ impl Files {
 
     /// The core resolves cells only inside a scan, and a table needs its schema before one.
     fn resolve(&self, cell: &dyn AnyCell) -> VortexResult<Arc<dyn Any + Send + Sync>> {
-        if let Some(value) = cell.resident() {
+        if let Some(value) = cell.ready() {
             return Ok(value);
         }
         let load = |need: &Need| Ok::<_, vortex_error::VortexError>(match need {

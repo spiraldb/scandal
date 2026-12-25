@@ -107,6 +107,7 @@ pub fn random_options(rng: &mut Rng, rows: usize) -> Options {
         sloppy: rng.one_in(2),
         bare_root: rng.one_in(2),
         null_roots: false,
+        twins: rng.one_in(2),
     }
 }
 
@@ -183,7 +184,7 @@ impl Case {
                     (step, bound)
                 })
                 .collect();
-            Dynamic { field: rng.pick(&[A, B, B, X, Z]), at: rng.below(filter.len() + 1), less, steps }
+            Dynamic { field: rng.pick(&[A, B, B, X, Z, QZ]), at: rng.below(filter.len() + 1), less, steps }
         });
         let limit = rng.one_in(3).then(|| if rng.one_in(10) { 0 } else { log_uniform(&mut rng, 11) });
         let mut projection: Vec<_> = (0..FIELDS).filter(|_| rng.one_in(3)).collect();
@@ -277,6 +278,7 @@ pub struct Report {
     outcome: Outcome,
     expected: usize,
     lent: bool,
+    twins: bool,
 }
 
 fn run_case(seed: u64, host: Host) -> Report {
@@ -367,7 +369,7 @@ fn run_case(seed: u64, host: Host) -> Report {
     let outcome = if host == Host::Threads { threads::run(&*engine, setup, &mut ctx) } else { run(&*engine, setup, &mut ctx) };
     let bound = bound.load(SeqCst);
     let expected = check(&case, host, &table, &toy, &probe, &outcome, bound, &mut ctx);
-    Report { outcome, expected, lent: case.lent > 0 }
+    Report { outcome, expected, lent: case.lent > 0, twins: case.options.twins }
 }
 
 fn check(case: &Case, host: Host, table: &Table, toy: &Toy, probe: &Probe, out: &Outcome, bound: i64, ctx: &mut ExecutionCtx) -> usize {
@@ -376,14 +378,16 @@ fn check(case: &Case, host: Host, table: &Table, toy: &Toy, probe: &Probe, out: 
     }
     let eligible = case.eligible(table, toy);
     let all: Vec<_> = (0..table.rows).filter(|&r| eligible[r]).collect();
-    if let Some(((file, field, part), n)) = probe.opens.lock().iter().find(|(_, n)| **n > 1) {
+    // The leaves of one node that stands for two fields are those of two columns.
+    let places = 1 + u32::from(toy.options.twins);
+    if let Some(((file, field, part), n)) = probe.opens.lock().iter().find(|(_, n)| **n > places) {
         panic!("leaf opened {n} times: file {file} field {field} group {} page {}", part >> 16, part & 0xFFFF);
     }
     assert_eq!(out.reads_after_cancel, 0, "reads issued after cancel");
     let stats = &out.engine;
     let arrived = (out.reads - out.reads_failed, out.bytes - out.bytes_failed);
     assert_eq!((stats.reads, stats.bytes_read), arrived, "read counters");
-    assert_eq!(stats.bytes_overlapping, 0, "the toy names every byte once");
+    assert!(toy.options.twins || stats.bytes_overlapping == 0, "the toy names every byte once");
     // The head task must progress even with one byte of memory. Its file-wide prerequisites
     // (unopened footer, external group zones and deletes) can scale with the number of groups.
     // Allow these once, and once more for the file before, whose metadata makes way only when the
@@ -538,8 +542,8 @@ fn run_cases(host: Host, default: u64) {
                 let add = [1, out.error.is_some().into(), out.cancelled.into(), empty.into(), out.reads_failed.min(1), out.reads, out.steps];
                 totals.iter_mut().zip(add).for_each(|(t, x)| *t += x);
                 // The probe counts bytes once however often they are used, so what is parsed again looks wasted.
-                // It cannot tell lent bytes from those that were read.
-                let same = out.reparsed == 0 && !report.lent && host == Host::Simulator;
+                // The same goes for what twins read for each. It cannot tell lent bytes from those that were read.
+                let same = out.reparsed == 0 && !report.lent && !report.twins && host == Host::Simulator;
                 if same && out.error.is_none() && out.wasted != out.engine.bytes_wasted {
                     waste_differs.push((seed, out.wasted, out.engine.bytes_wasted));
                 }

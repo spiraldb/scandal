@@ -25,7 +25,7 @@ use crate::plan::{Leaf, Need, Plan, Span};
 use crate::policy::{
     BATCH_BYTES, BATCH_ROWS, CONSUMPTION, LIMIT_MARGIN, Link, MAX_GAP, MIN_BATCH_BYTES, REGION_BATCHES, Window,
 };
-use crate::reads::{Lend, Reads, Waiter, Waiters};
+use crate::reads::{Lend, Reads, Waiter};
 use crate::resolve::Wave;
 
 pub struct Query {
@@ -415,7 +415,7 @@ impl State {
     fn park(&mut self, at: u64, task: Task, certain: u64, grant: Grant, waiter: Arc<Waiter>) {
         self.granted.add(grant);
         let candidates = match &task { Task::Batch(batch) => batch.candidates(), Task::Explore(_) => 0 };
-        let work = if waiter.fire() {
+        let work = if waiter.park() {
             self.ready.insert(at);
             Work::Waiting(task)
         } else {
@@ -526,23 +526,26 @@ impl Shared {
         }
     }
 
-    /// For everything that runs code of a format or the host. If that panics the scan ends.
+    /// For everything that runs code of a format or the host. If that panics the scan ends. What it
+    /// dropped may have been the last that somebody waited for.
     fn guarded<T>(&self, run: impl FnOnce() -> T) -> T {
         let unwinding = Unwinding(self);
         let result = run();
+        self.ready_woken();
         std::mem::forget(unwinding);
         result
     }
 
     fn complete(&self, id: ReadId, result: VortexResult<ByteBuffer>) {
-        let Some(waiters) = self.reads.complete(id, result, (self.clock)()) else { return };
-        let ready: Vec<_> = waiters.into_iter().filter(|waiter| waiter.fire()).collect();
+        if !self.reads.complete(id, result, (self.clock)()) {
+            return;
+        }
         // Without a task to ready, only idle workers might care for what the read says of the link.
-        if ready.is_empty() && self.idle.load(SeqCst) == 0 {
+        if !self.reads.has_woken() && self.idle.load(SeqCst) == 0 {
             return self.reads.settled();
         }
         let mut state = self.state.lock();
-        let count = state.unpark(&ready);
+        let count = state.unpark(&self.reads.take_woken());
         // Under the lock, because an idle check must see either the tasks or the completion.
         self.reads.settled();
         self.unlock_up_to(state, vec![], count);
@@ -740,7 +743,7 @@ impl Shared {
         let mut wave = Wave::default();
         let bytes = explored.bytes();
         let batches: Vec<_> = explored.batches.into_iter().map(|mut batch| {
-            let waiter = Waiter::new(batch.rows.start);
+            let waiter = Waiter::new(batch.rows.start, &self.reads);
             batch.register(self, &waiter, &mut wave);
             let certain = batch.certain(self);
             (batch, waiter, certain)
@@ -918,14 +921,14 @@ impl Shared {
         }
     }
 
-    /// Readies the tasks whose last event this was.
-    pub fn fire(&self, waiters: Waiters) {
-        let ready: Vec<_> = waiters.into_iter().filter(|waiter| waiter.fire()).collect();
-        if ready.is_empty() {
+    /// Readies the tasks whose last event has happened.
+    pub fn ready_woken(&self) {
+        if !self.reads.has_woken() {
             return;
         }
         let mut state = self.state.lock();
-        let count = state.unpark(&ready);
+        // Under the lock, because an idle check must see either the tasks or that they are woken.
+        let count = state.unpark(&self.reads.take_woken());
         self.unlock_up_to(state, vec![], count);
     }
 

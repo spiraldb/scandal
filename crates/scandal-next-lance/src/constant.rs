@@ -115,7 +115,7 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &ConstantLayout) -> V
     let codec = Arc::new(Constant { pages: pages.clone(), rows: page.num_rows, value: value.clone(), nulls });
     let plan = Plan::leaf(page.num_rows, pages.dtype.clone(), Leaf { part: 0, inputs, likely: smallvec![], codec });
     Ok(match value {
-        Some(value) => plan.with_evidence(Evidence::Values(Arc::new(move |path| path.is_empty().then(|| value.clone())))),
+        Some(value) => plan.with_evidence(Evidence::values(value)),
         None => plan,
     })
 }

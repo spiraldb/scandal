@@ -636,6 +636,10 @@ impl StringDecoder {
                 }
                 let (entry_bytes, is_marker) = strings.entry(idx)?;
                 if is_marker {
+                    vortex_ensure!(
+                        !seg.overflow_blocks.is_empty(),
+                        "Overflow string at row {idx} of a segment that lists no overflow blocks"
+                    );
                     let start = OverflowStart::parse(entry_bytes, idx as u64)?;
                     read_overflow_string(blocks, start.block, start.offset, &mut overflow_scratch)?;
                     if check_utf8 && std::str::from_utf8(&overflow_scratch).is_err() {

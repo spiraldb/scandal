@@ -46,12 +46,13 @@ pub(crate) fn refine(chunk: &Arc<Chunk>, index: &Cell<PageIndex>) -> Cell<Arc<Pl
     let chunk = Arc::clone(chunk);
     Cell::new(vec![Need::Value(index.erase())], move |inputs| {
         let index = inputs.value::<PageIndex>(0);
+        let weight = index.row_ends.len() * size_of::<(u64, u64, u64)>();
         // Some writers do not mention the dictionary in the footer. It fills the gap at the front.
         let first = index.offsets.page_locations()[0].offset as u64;
         let mut chunk = chunk.dictionary_before(first).transpose()?.unwrap_or_else(|| Chunk::clone(&chunk));
         chunk.pages = Some(Arc::clone(&index));
-        let weight = index.row_ends.len() * size_of::<(u64, u64, u64)>();
-        Ok(Step::Ready(Arc::new(paged(Arc::new(chunk), index)), weight))
+        let chunk = Arc::new(chunk);
+        Ok(Step::Ready(Arc::new(chunk.holding(paged(Arc::clone(&chunk), index))), weight))
     })
 }
 
