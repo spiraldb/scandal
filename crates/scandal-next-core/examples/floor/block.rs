@@ -134,7 +134,9 @@ fn absorb(inner: &mut Inner<[Entry]>, at: u16, value: Value, tag: u64) {
 impl Keyed {
     pub fn new(plan: Plan, each: bool, search: bool, n: u64) -> Self {
         // A file that is one region keeps its reads in its block, which is then the table.
-        let tables = if plan.shape.files() && !each { 0 } else { plan.shape.objects(n) };
+        // `FLOOR_NOTABLE` leaves the tables out, to show what they cost: then no read can be found
+        // by its extent from another scope.
+        let tables = if plan.shape.files() && !each || std::env::var_os("FLOOR_NOTABLE").is_some() { 0 } else { plan.shape.objects(n) };
         let files = (0..tables).map(|_| Mutex::new(Reads::default())).collect();
         let places = [&plan.order, &plan.cell_order].map(|order| {
             let mut places = vec![0; order.len()];
@@ -341,6 +343,9 @@ impl Keyed {
 
     /// The first ask of a read: its extent goes into the table of its object.
     fn enter(&self, span: Span, last: u64, at: u16, cx: &mut Cx<Self>) {
+        if self.files.is_empty() {
+            return;
+        }
         cx.stats.locks += 1;
         let mut reads = self.files[span.object as usize].lock().unwrap();
         let water = self.water.load(Relaxed);
