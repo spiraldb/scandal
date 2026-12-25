@@ -10,9 +10,8 @@ use crate::deser::{
     BinaryDeserializer, DataBlockPointer, MESSAGE_TERMINATOR_FIELD_ID, MetaBlockPointer,
     MetaReadError, MetaReader, MetaResult, MetadataBlockStore,
 };
+use crate::header::STANDARD_VECTOR_SIZE;
 use crate::types::{DuckDbCompression, DuckDbStats, DuckDbType};
-
-const STANDARD_VECTOR_SIZE: usize = 2048;
 
 pub(super) fn parse_row_group_pointer(
     de: &mut BinaryDeserializer<'_, '_>,
