@@ -230,7 +230,7 @@ fn dividing_a_struct_costs_the_same_per_leaf() {
     };
     for (rows, columns) in [(1 << 19, 4), (1 << 20, 4), (1 << 21, 4), (1 << 19, 16), (1 << 19, 32)] {
         let (built, leaves) = visits(rows, columns);
-        assert!(built < 2.0 * leaves + columns as f64, "{built} built for {leaves} leaves");
+        assert_eq!(built, leaves);
     }
 }
 

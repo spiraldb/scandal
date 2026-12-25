@@ -215,7 +215,7 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &MiniBlockLayout) -> 
     });
     let plan = Plan::leaf(rows, dtype, whole).with_refine(refine);
     Ok(match dictionary {
-        Some(values) => plan.holding(&values).with_evidence(Evidence::Values(Arc::new(move |path| path.is_empty().then(|| values.clone())))),
+        Some(values) => plan.holding(&values).with_evidence(Evidence::values(values)),
         None => plan,
     })
 }

@@ -12,13 +12,13 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 use crate::batch::Batch;
 use crate::condition::{Condition, ConditionId};
 use crate::evidence::{Ask, Deletes, Later, Seen, Visit, Wants};
-use crate::fields::all_valid;
+use crate::fields::{Path, all_valid};
 use crate::known::{Ahead, Finding, Known, next_row};
 use crate::ledger::Kind;
-use crate::plan::{Children, Plan, Shape};
+use crate::plan::{Plan, Shape};
 use crate::policy::{BATCH_BYTES, REGION_BATCHES, SPLIT_ROWS, STEP_REGIONS};
 use crate::reads::{Class, Waiter};
-use crate::resolve::{Drive, Holds, Slot, Until, leaf_bytes};
+use crate::resolve::{Drive, Slot, Until, leaf_bytes};
 use crate::scan::{Grant, Shared};
 
 pub struct Explore {
@@ -182,8 +182,8 @@ impl Explore {
             }
             match visit.plan.shape.as_ref().unwrap() {
                 Shape::Leaf(_) => vortex_bail!("the root of a plan must be a struct"),
-                Shape::Struct { fields, .. } => {
-                    let cursor = Cursor::new(fields, &visit.holds, visit.rows(), known, self.rows.clone(), shared)?;
+                Shape::Struct { .. } => {
+                    let cursor = Cursor::new(visit, known, self.rows.clone(), shared)?;
                     self.node = Node::Struct(cursor);
                 }
                 Shape::Concat { .. } => {
@@ -377,7 +377,7 @@ enum Descent {
 }
 
 impl Cursor {
-    fn new(fields: &Children, holds: &Option<Arc<Holds>>, span: Range<u64>, known: &Arc<Known>, rows: Range<u64>, shared: &Shared) -> VortexResult<Self> {
+    fn new(visit: &mut Visit, known: &Arc<Known>, rows: Range<u64>, shared: &Shared) -> VortexResult<Self> {
         let conditions = shared.open_conditions(known);
         let filters: Vec<_> = conditions.iter().map(|id| shared.conditions.get(*id)).collect();
         let reads = |condition: &&Condition, field: &usize| shared.takes(condition.id()).contains(field);
@@ -388,9 +388,8 @@ impl Cursor {
         // Filtered columns first, because their evidence decides what is wanted of the others.
         demanded.sort_by_key(|field| !filters.iter().any(|condition| reads(condition, field)));
         let columns = demanded.into_iter().map(|field| {
-            let plan = fields.get(shared.columns[field].path[0].0)?;
-            vortex_ensure!(plan.rows == span.end - span.start, "column {field} has {} rows, not {}", plan.rows, span.end - span.start);
-            Ok(Column { field, path: vec![(Visit::new(plan, span.start, 1, holds), None)], leaves: VecDeque::new(), last: None, counted: vec![], found: (0, 0) })
+            let visit = visit.field(shared.columns[field].path[0].0, shared)?.remainder();
+            Ok(Column { field, path: vec![(visit, None)], leaves: VecDeque::new(), last: None, counted: vec![], found: (0, 0) })
         });
         Ok(Self { columns: columns.collect::<VortexResult<_>>()?, conditions, ahead: Ahead::new(Arc::clone(known), rows) })
     }
@@ -445,11 +444,13 @@ impl Cursor {
             let mut wants = vec![];
             let (mut blocked, mut excluded, mut undecided) = (false, false, false);
             for decide in [false, true] {
-                for column in &mut self.columns {
+                for i in 0..self.columns.len() {
+                    let (before, others) = self.columns.split_at_mut(i);
+                    let Some((column, after)) = others.split_first_mut() else { break };
                     if column.leaves.back().is_some_and(|leaf| leaf.rows.end > row) {
                         continue;
                     }
-                    match column.descend(row, &mut self.ahead, &self.conditions, head, decide, later, &mut wants, shared, ctx)? {
+                    match column.descend(row, before.iter().chain(&*after), &mut self.ahead, &self.conditions, head, decide, later, &mut wants, shared, ctx)? {
                         Descent::Found => {}
                         Descent::Undecided => undecided = true,
                         Descent::Blocked => blocked = true,
@@ -634,11 +635,7 @@ impl Column {
         Self { field: self.field, path, leaves, last, counted: self.counted.clone(), found: (0, 0) }
     }
 
-    /// The leaf at a node, which is new unless the next cursor starts with it.
     fn leaf(&mut self, visit: &Visit, shared: &Shared) -> LeafRef {
-        if let Some(leaf) = self.last.as_ref().filter(|leaf| leaf.rows == visit.rows()) {
-            return leaf.clone();
-        }
         let (slot, away) = Slot::leaf(&shared.reads, &visit.plan, visit.holds.clone());
         let before = self.counted.len();
         let values = slot.value_bytes(&mut self.counted);
@@ -656,10 +653,20 @@ impl Column {
         &self.leaves[self.leaves.partition_point(|leaf| leaf.rows.end <= row)]
     }
 
+    /// The child on the way to a row that another column has gone to from the same struct, or from a
+    /// concat of its chunks.
+    fn visited(&self, parent: &Visit, row: u64, path: &Path, shared: &Shared) -> Option<Visit> {
+        let mut steps = self.path.iter().zip(self.path.iter().skip(1)).map(|((from, _), (to, _))| (from, to));
+        let (_, child) = steps.find(|(from, _)| Arc::ptr_eq(&from.plan, &parent.plan) && from.base == parent.base)?;
+        let is_there = child.rows().contains(&row) && (child.depth == parent.depth || shared.columns[self.field].path.get(parent.depth) == path.get(parent.depth));
+        is_there.then(|| Visit::new(Arc::clone(&child.plan), child.base, child.depth, &child.holds))
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn descend(
+    fn descend<'a>(
         &mut self,
         row: u64,
+        others: impl Iterator<Item = &'a Self> + Clone,
         ahead: &mut Ahead,
         conditions: &[ConditionId],
         head: bool,
@@ -669,6 +676,11 @@ impl Column {
         shared: &Shared,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Descent> {
+        // The next cursor starts with it.
+        if let Some(leaf) = self.last.take_if(|leaf| leaf.rows.contains(&row)) {
+            self.leaves.push_back(leaf);
+            return Ok(Descent::Found);
+        }
         while self.path.len() > 1 && self.path.last().is_some_and(|(visit, _)| visit.end() <= row) {
             self.path.pop();
         }
@@ -730,6 +742,10 @@ impl Column {
             if !seen.wants.is_empty() || !open {
                 wants.append(&mut seen.wants);
                 return Ok(Descent::Blocked);
+            }
+            if visit.plan.dtype.is_struct() && let Some(child) = others.clone().find_map(|other| other.visited(visit, row, &column.path, shared)) {
+                self.path.push((child, None));
+                continue;
             }
             match &visit.plan.shape {
                 Some(Shape::Leaf(_)) => {

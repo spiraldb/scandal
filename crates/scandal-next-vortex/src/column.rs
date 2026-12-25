@@ -43,13 +43,13 @@ impl Column {
         if layout.is::<Zoned>() {
             let plan = self.plan(&child(layout, 0)?)?;
             let Some(zones) = stats::zones(&self.file, layout)? else { return Ok(plan) };
-            return Ok(plan.with_evidence(Evidence::Zones(Arc::new(move |path| path.is_empty().then(|| zones.clone())))));
+            return Ok(plan.with_evidence(Evidence::zones(zones)));
         }
         if layout.is::<Dict>() {
             let values = array(&self.file, &child(layout, 0)?, |values, _| Ok(values))?;
             let column = Self { dictionary: Some(values.clone()), ..self.clone() };
             let plan = column.codes(&child(layout, 1)?)?.holding(&values);
-            return Ok(plan.with_evidence(Evidence::Values(Arc::new(move |path| path.is_empty().then(|| values.clone())))));
+            return Ok(plan.with_evidence(Evidence::values(values)));
         }
         if layout.is::<Struct>() {
             return Self::structure(&self.file, layout);

@@ -60,7 +60,7 @@ fn evidence_made_of_what_leaves_read_is_free() {
             }
             let column = Plan::leaf(1000, int(), Leaf { part: 0, inputs, likely: smallvec![], codec: Arc::clone(&codec) });
             let values = Cell::new(vec![Need::Value(dictionary.erase())], move |_| Ok(Step::Ready(PrimitiveArray::from_iter([g as i64 * 1000]).into_array(), 8)));
-            structure(vec![column.with_evidence(Evidence::Values(Arc::new(move |path| path.is_empty().then(|| values.clone()))))])
+            structure(vec![column.with_evidence(Evidence::values(values))])
         };
         let filter = Some(lt(col("a"), 1000));
         let scan = open(concat((0..20).map(group).collect()), Setup { filter, projection: vec![0], frozen: true, ..Default::default() });
@@ -162,7 +162,7 @@ fn evidence_that_fails_to_evaluate_decides_nothing() {
     let one = Zone { min: Some(0_i32.into()), max: Some(0_i32.into()), null_count: Some(0), max_exact: true, ..Default::default() };
     let table = Cell::ready(ZoneTable::from_zones(short, vec![100].into(), &[one], &mut ExecutionCtx::new(session())).unwrap());
     let values = Cell::ready(PrimitiveArray::from_iter([0_i32]).into_array());
-    let wrong = [own(table), vec![Evidence::Values(Arc::new(move |path| path.is_empty().then(|| values.clone())))]];
+    let wrong = [own(table), vec![Evidence::values(values)]];
     for (evidence, live) in wrong.into_iter().zip([true, false]) {
         let mut column = leaf(&plain(), 0, 0, 100);
         column.evidence = evidence;
@@ -421,4 +421,25 @@ fn negated_dynamic_bound_skips_evidence_reads() {
     let (rows, reads) = traced(&scan);
     same(rows, expect(100, &[1], |_| true));
     assert!(reads.iter().all(|span| span.object == 1), "{reads:?}");
+}
+
+/// What the evidence of a field was made from is declared by the field, which is read next.
+#[test]
+fn what_evidence_was_made_from_stays_for_the_field() {
+    let rows = 1000;
+    let made = |field: usize| {
+        let index = Cell::new(vec![Need::Bytes(Span { object: METADATA + field as u32, offset: 0, len: 100 })], |_| Ok(Step::Ready((), 4096)));
+        let of = vec![Need::Value(index.erase())];
+        let table = Cell::new(of.clone(), move |_| Ok(Step::Ready(zones(field, 0, rows, 100), 8)));
+        let refine = Cell::new(of, move |_| Ok(Step::Ready(Arc::new(pages(&plain(), field, 0, rows, 100, false)), 8)));
+        (table, Plan::unopened(rows, int(), refine).holding(&index))
+    };
+    let (tables, fields): (Vec<_>, Vec<_>) = (0..3).map(made).unzip();
+    let mut plan = structure(fields);
+    plan.evidence = evidence(tables.into_iter().enumerate().collect());
+    let filter = and(lt(col("a"), 500), and(lt(col("b"), 5), lt(col("c"), 0)));
+    let scan = open(plan, Setup { filter: Some(filter), memory: 1, ..Default::default() });
+    same(run(&scan), expect(rows, &[0, 1, 2], |row| row < 500 && row > 0 && row % 10 < 5));
+    let stats = scan.stats();
+    assert_eq!(stats.bytes_read - stats.bytes_overlapping, 3 * (100 + 500 * 8), "{stats:?}");
 }

@@ -155,8 +155,8 @@ pub enum Shape {
     Leaf(Leaf),
 }
 
-/// Costs nothing until visited. May build a fresh plan on every call, as long as it says the same. What
-/// two of the calls are to share belongs to the parent.
+/// Costs nothing until visited. Builds a plan on every call. The engine calls once for whatever uses a
+/// child together, its evidence and its rows, on both sides of a cut.
 #[derive(Clone)]
 pub struct Children(Arc<dyn Fn(usize) -> VortexResult<Arc<Plan>> + Send + Sync>);
 
@@ -210,6 +210,14 @@ pub enum Evidence {
     Values(Arc<dyn Fn(&FieldPath) -> Option<Cell<ArrayRef>> + Send + Sync>),
 }
 
+impl Evidence {
+    /// A table of the node itself.
+    pub fn zones(table: Cell<ZoneTable>) -> Self { Self::Zones(Arc::new(move |path| path.is_empty().then(|| table.clone()))) }
+    /// All values of the node itself.
+    pub fn values(values: Cell<ArrayRef>) -> Self { Self::Values(Arc::new(move |path| path.is_empty().then(|| values.clone()))) }
+    pub(crate) fn is_zones(&self) -> bool { matches!(self, Self::Zones(_)) }
+}
+
 impl Plan {
     fn new(rows: u64, dtype: DType, shape: Option<Shape>) -> Self {
         Self { rows, dtype, shape, evidence: vec![], refine: None, held: vec![] }
@@ -232,6 +240,11 @@ impl Plan {
     pub fn with_refine(mut self, refine: Cell<Arc<Plan>>) -> Self { self.refine = Some(refine); self }
     /// Declares a cell that what is below this node shares.
     pub fn holding<T: Send + Sync + 'static>(mut self, cell: &Cell<T>) -> Self { self.held.push(cell.erase()); self }
+
+    /// The nth zones, or values.
+    pub(crate) fn evidence_of(&self, is_zones: bool, nth: usize) -> Option<&Evidence> {
+        self.evidence.iter().filter(|evidence| evidence.is_zones() == is_zones).nth(nth)
+    }
 
     /// The child of a `Concat` that holds a row, and where it starts.
     pub(crate) fn child(&self, row: u64) -> VortexResult<(Arc<Plan>, u64)> {
