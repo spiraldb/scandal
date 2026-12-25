@@ -14,6 +14,7 @@ Every design and review is checked against this page first. A design may say wha
 | A projection segment starts when the lattice covers it | "once a projection segment is fully covered in the lattice it is eligible to start work" |
 | A dictionary column is a plan node | "Dictionary column should just be a Plan::Dict node [...] That's so common it's reasonable to special case in the plan." |
 | Expressions are split along the plan and pushed into codes, values, offsets, elements | "Plan::dict and plan::list should be used to efficiently split up and push down expressions into codes, values, elements etc." |
+| Hosts hand over output expressions, aggregates and unnest | "On output expressions yes! Of course engines should pass that in. See the Emit api from before. Same with aggregates. Same with unnest pushdown." |
 | Explicit states, no futures in the core | "The state machines become too implicit and hide the different frontiers?" |
 | Mistakes are impossible to write | "the API design and architecture itself prevents bugs" |
 | Surprising results mean a wrong model | "probably indicative of underlying problems" |
