@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
 use parking_lot::Mutex;
+use scandal::kernel::RowSet;
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_bail};
 
@@ -70,9 +71,11 @@ impl Explore {
 
     pub fn rows(&self) -> &Range<u64> { self.region.span() }
 
-    pub fn new(plan: Arc<Plan>) -> Self {
+    pub fn new(plan: Arc<Plan>, selection: Option<&RowSet>) -> Self {
+        let mut region = Region::new(0..plan.rows());
+        if let Some(rows) = selection { region.walks().0.keep(rows) }
         Self {
-            region: Region::new(0..plan.rows()),
+            region,
             node: Node::Tree { visit: Visit::new(plan, 0, 0, &None), refine: None },
             need: 0, epoch: 0,
         }
@@ -717,7 +720,10 @@ impl Column<Walk> {
             if refine.is_none() && let Some(cell) = visit.plan.refinement() {
                 // Evidence inside a leaf is only of use once the leaf is refined, so both are
                 // read in one wave.
-                let wanted = required || !open || visit.plan.coarse_bytes().is_none_or(|bytes| {
+                let selected = shared.query.rows.as_ref().is_some_and(|rows| {
+                    rows.intersect(&RowSet::from_range(visit.rows())).len() < visit.plan.rows()
+                });
+                let wanted = required || selected || !open || visit.plan.coarse_bytes().is_none_or(|bytes| {
                     let span = row.max(visit.base)..visit.end();
                     let mut kept = shared.expect_rows(ahead.count(span)) as f64;
                     if !wants.slots.is_empty() {

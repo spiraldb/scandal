@@ -30,6 +30,7 @@ fn scan(table: &Table, filter: Option<Expression>, project: bool) -> VortexResul
     let target = Field::new("", DataType::Struct(schema.fields().clone()), false);
     let filter = filter.map(|expr| expr.bind(plan.dtype())).transpose()?;
     let query = Query {
+        rows: None,
         filter,
         emit: scandal_next::fields::Path::project(plan.dtype(), (0..if project { 4 } else { 0 }).map(|i| FieldOrdinal(i).into()).collect())?,
         ordered: true, wanted: Wanted::All,

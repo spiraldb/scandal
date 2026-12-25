@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use datafusion::execution::SessionStateBuilder;
+use scandal_datafusion::rules::topk_probe::TopKRule;
 use scandal_datafusion::rules::{ScandalUnnestRule, ScalarInputs};
 
 mod exec;
@@ -28,6 +29,7 @@ fn to_df(error: vortex_error::VortexError) -> datafusion::common::DataFusionErro
 /// Install chain rewrites over Next scans. Direct projections use the
 /// standard DataFusion execution-plan hook even without these rules.
 pub fn register_rules(builder: SessionStateBuilder) -> SessionStateBuilder {
+    let builder = builder.with_physical_optimizer_rule(Arc::new(TopKRule::<NextExec>::new()));
     builder.with_physical_optimizer_rule(Arc::new(ScandalUnnestRule::<NextExec>::default()))
         .with_physical_optimizer_rule(Arc::new(ScalarInputs(|p| p.is::<NextExec>())))
 }

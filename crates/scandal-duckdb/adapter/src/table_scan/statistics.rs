@@ -4,6 +4,7 @@
 use scandal::operator::scan::ColumnFacts;
 use scandal::plan::{FieldOrdinal, LazyNode};
 use scandal_next::plan::{Evidence, Plan, Shape};
+use scandal_next::scan::{Config, Progress, Scan};
 use vortex::array::VortexSessionExecute;
 use vortex::dtype::DType;
 
@@ -66,7 +67,12 @@ impl TableBindState {
                 for evidence in file.plan.evidence() {
                     let Evidence::Zones(get) = evidence else { continue };
                     let Some(cell) = get(&[field]) else { continue };
-                    let Some(table) = cell.resident() else { continue };
+                    // As in DataFusion, convert resident footer data without
+                    // issuing I/O. A zone table may itself be a derived cell.
+                    let scan = Scan::load(&cell, Config::new(self.bind.session.clone()));
+                    let mut worker = scan.worker();
+                    while let Ok(Progress::Continue) = worker.step(|| 0, 0) {}
+                    let Some(table) = scan.value(&cell) else { continue };
                     if table.covers(file.plan.rows()) {
                         let mut ctx = self.bind.session.create_execution_ctx();
                         return (table.row_ends().len(), table.column_facts(&dtype, &mut ctx));
@@ -111,7 +117,7 @@ impl TableBindState {
             let rows = self
                 .bind
                 .first_cardinality
-                .extrapolate(self.file_count())
+                .extrapolate(self.cardinality_inputs())
                 .rows();
             if rows > 0 && hi >= lo {
                 // `hi - lo + 1` is a pigeonhole upper bound on NDV. Only report

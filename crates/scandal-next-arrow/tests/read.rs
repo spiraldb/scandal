@@ -69,7 +69,7 @@ fn drive(file: &[u8], schema: &Schema, projection: Vec<Path>, filter: Option<Exp
     session.arrow().register_importer(Arc::new(Absolute));
     let dtype = session.arrow().from_arrow_schema(schema).unwrap();
     let filter = filter.map(|expr| expr.bind(&dtype).unwrap());
-    let query = Query { filter, emit: scandal_next::fields::Path::project(&dtype, projection).unwrap(), ordered: true, wanted: Wanted::All };
+    let query = Query { rows: None, filter, emit: scandal_next::fields::Path::project(&dtype, projection).unwrap(), ordered: true, wanted: Wanted::All };
     let config = Config {
         memory: 1 << 24, lookahead: Lookahead::Adaptive,
         link: LinkEstimate { latency_ns: tick, ..LinkEstimate::LOCAL_DISK },

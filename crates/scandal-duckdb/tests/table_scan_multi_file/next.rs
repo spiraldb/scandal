@@ -250,3 +250,23 @@ fn next_computed_and_unnested_slots_match_native() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn row_fetch_joins_positions_across_snapshots() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET threads=4")?;
+    write_files(&conn, dir.path())?;
+    // The same offsets win in all three files, in reverse file order.
+    let query = format!("SELECT * FROM {{t}} WHERE cat >= 0 ORDER BY id % {ROWS_PER_FILE}, id DESC LIMIT 10");
+    for format in ["parquet", "vortex", "duckdb"] {
+        let arg = if format == "duckdb" { ", 't'" } else { "" };
+        let source = format!("next_{format}('{}/part-*.{format}'{arg})", dir.path().display());
+        assert_same(&conn, &source, &query)?;
+        let plan = rows(&conn, &format!("EXPLAIN {}", query.replace("{t}", &source)))?;
+        assert!(format!("{plan:?}").contains("Join Type: SEMI"), "{plan:?}");
+    }
+    Ok(())
+}

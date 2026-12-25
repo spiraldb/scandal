@@ -214,6 +214,7 @@ fn simulate(w: &Workload, profile: Profile, lookahead: Lookahead, link: LinkEsti
     let plan = w.toy.plan(&probe, Costs { open_ps_per_byte: 500, decode_ps_per_value: 2000 }, &session).unwrap();
     let engine = {
         let query = Query {
+            rows: None,
             filter,
             emit: scandal_next::fields::Path::project(plan.dtype(), w.projection.iter().map(|&f| FieldOrdinal(f).into()).collect()).unwrap(),
             ordered: w.ordered,

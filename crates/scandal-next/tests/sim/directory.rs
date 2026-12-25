@@ -57,6 +57,7 @@ fn scan((table, toy): &(Table, Arc<Toy>), filter: Option<Pred>, ordered: bool, l
     let ring = Arc::clone(&bell);
     let plan = toy.plan(&probe, Costs { open_ps_per_byte: 500, decode_ps_per_value: 2000 }, &session).unwrap();
     let query = Query {
+        rows: None,
         filter: bound,
         emit: scandal_next::fields::Path::project(plan.dtype(), vec![FieldOrdinal(ID).into()]).unwrap(),
         ordered,
