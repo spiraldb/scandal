@@ -1,0 +1,38 @@
+[package]
+name = "scandal-next-datafusion"
+description = "DataFusion host for the scandal-next scan engine"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arrow-schema = { workspace = true }
+async-trait = { workspace = true }
+datafusion = { workspace = true }
+futures = { workspace = true }
+parking_lot = { workspace = true }
+scandal = { workspace = true }
+# Only its conversion of expressions.
+scandal-datafusion = { workspace = true }
+scandal-next = { path = "../scandal-next" }
+scandal-next-parquet = { path = "../scandal-next-parquet" }
+scandal-next-vortex = { path = "../scandal-next-vortex" }
+# Only its conversion of batches.
+scandal-tokio = { workspace = true, features = ["arrow"] }
+tokio = { workspace = true, features = ["rt", "sync"] }
+vortex-array = { workspace = true }
+vortex-arrow = { workspace = true }
+vortex-buffer = { workspace = true }
+vortex-error = { workspace = true }
+vortex-session = { workspace = true }
+
+[dev-dependencies]
+arrow-array = { workspace = true }
+datafusion = { workspace = true, features = ["parquet", "sql", "string_expressions"] }
+parquet = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

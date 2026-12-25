@@ -322,7 +322,7 @@ fn metadata_is_read_only_for_what_is_asked() {
     let (mut one, mut all) = (0, 0);
     for group in 0..row_ends.len() {
         let group = children.get(group).unwrap();
-        let Some(Shape::Struct { fields }) = &group.shape else { panic!("{group:?}") };
+        let Some(Shape::Struct { fields, .. }) = &group.shape else { panic!("{group:?}") };
         for column in 0..300 {
             let mut read = 0;
             resolve(fields.get(column).unwrap().refine.clone().unwrap().erase().as_ref(), &file, &mut read).unwrap();

@@ -152,15 +152,13 @@ pub struct Plan {
     pub evidence: Vec<Evidence>,
     /// The same rows described more finely. The engine may use `shape` as it is, or do both.
     pub refine: Option<Cell<Arc<Plan>>>,
-    /// Stored deletes in this node's rows.
-    pub deletes: Option<Cell<RowSet>>,
 }
 
 pub enum Shape {
     /// Children partition the rows in order.
     Concat { row_ends: Arc<[u64]>, children: Children },
     /// One child per field, all over this node's rows.
-    Struct { fields: Children },
+    Struct { fields: Children, deletes: Option<Cell<RowSet>> },
     Leaf(Leaf),
 }
 
@@ -221,21 +219,26 @@ pub enum Evidence {
 
 impl Plan {
     fn new(rows: u64, dtype: DType, shape: Option<Shape>) -> Self {
-        Self { rows, dtype, shape, evidence: vec![], refine: None, deletes: None }
+        Self { rows, dtype, shape, evidence: vec![], refine: None }
     }
     pub fn leaf(rows: u64, dtype: DType, leaf: Leaf) -> Self { Self::new(rows, dtype, Some(Shape::Leaf(leaf))) }
     /// Children in row order. `row_ends` are exclusive.
     pub fn concat(dtype: DType, row_ends: Arc<[u64]>, children: Children) -> Self {
         Self::new(row_ends.last().copied().unwrap_or(0), dtype, Some(Shape::Concat { row_ends, children }))
     }
-    pub fn structure(rows: u64, dtype: DType, fields: Children) -> Self { Self::new(rows, dtype, Some(Shape::Struct { fields })) }
+    pub fn structure(rows: u64, dtype: DType, fields: Children) -> Self {
+        Self::structure_with_deletes(rows, dtype, fields, None)
+    }
+    /// Deletes are local to this row group and apply even when no fields are requested.
+    pub fn structure_with_deletes(rows: u64, dtype: DType, fields: Children, deletes: Option<Cell<RowSet>>) -> Self {
+        Self::new(rows, dtype, Some(Shape::Struct { fields, deletes }))
+    }
     /// Nothing is known but the type until `refine` has been read. It has at most `rows_at_most` rows
     /// if this is above the struct level, and exactly as many below.
     pub fn unopened(rows_at_most: u64, dtype: DType, refine: Cell<Arc<Plan>>) -> Self { Self::new(rows_at_most, dtype, None).with_refine(refine) }
 
     pub fn with_evidence(mut self, evidence: Evidence) -> Self { self.evidence.push(evidence); self }
     pub fn with_refine(mut self, refine: Cell<Arc<Plan>>) -> Self { self.refine = Some(refine); self }
-    pub fn with_deletes(mut self, deletes: Cell<RowSet>) -> Self { self.deletes = Some(deletes); self }
 
     /// The child of a `Concat` that holds a row, and where it starts.
     pub(crate) fn child(&self, row: u64) -> VortexResult<(Arc<Plan>, u64)> {

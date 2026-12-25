@@ -1,0 +1,95 @@
+//! The table: what it can take over from DataFusion.
+
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use arrow_schema::SchemaRef;
+use async_trait::async_trait;
+use datafusion::catalog::{Session, TableProvider};
+use datafusion::common::{DataFusionError, Result};
+use datafusion::logical_expr::expr_rewriter::unnormalize_col;
+use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
+use datafusion::physical_plan::ExecutionPlan;
+use scandal_datafusion::expr::is_infallible;
+use scandal_datafusion::{PushedPredicate, TranslatedFilter, default_scandal_session, translate_logical_expr};
+use scandal_next::plan::Plan;
+use vortex_arrow::ArrowSessionExt;
+use vortex_session::VortexSession;
+
+use crate::exec::NextExec;
+use crate::files::Files;
+use crate::to_df;
+
+/// A table over local Parquet or Vortex files of one type.
+#[derive(Clone)]
+pub struct NextTable(pub(crate) Arc<Inner>);
+
+pub(crate) struct Inner {
+    pub files: Arc<Files>,
+    pub plan: Arc<Plan>,
+    pub schema: SchemaRef,
+    pub session: VortexSession,
+}
+
+impl fmt::Debug for NextTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "NextTable({:?})", self.0.plan) }
+}
+
+impl NextTable {
+    /// Reads the footer of every file, on the blocking pool.
+    pub async fn open(paths: impl IntoIterator<Item = impl Into<PathBuf>>) -> Result<Self> {
+        let paths: Vec<PathBuf> = paths.into_iter().map(Into::into).collect();
+        let session = default_scandal_session();
+        let opening = tokio::task::spawn_blocking(move || Files::open(&paths, &session).map(|opened| (opened, session)));
+        let ((files, plan), session) = opening.await.map_err(|error| DataFusionError::External(Box::new(error)))?.map_err(to_df)?;
+        let schema = Arc::new(session.arrow().to_arrow_schema(&plan.dtype).map_err(to_df)?);
+        Ok(Self(Arc::new(Inner { files: Arc::new(files), plan, schema, session })))
+    }
+
+    pub fn files(&self) -> &Files { &self.0.files }
+
+    fn translate(&self, filter: &Expr) -> TranslatedFilter {
+        // The optimizer asks with the name of the table on every column.
+        let filter = &unnormalize_col(filter.clone());
+        let translated = translate_logical_expr(filter, &self.0.schema, &self.0.session);
+        // The type that is scanned may differ from what the schema converts back to.
+        match &translated {
+            TranslatedFilter::Exact(p) | TranslatedFilter::Inexact(p) if p.bind(&self.0.plan.dtype).is_err() => TranslatedFilter::Unsupported,
+            _ => translated,
+        }
+    }
+}
+
+#[async_trait]
+impl TableProvider for NextTable {
+    fn schema(&self) -> SchemaRef { Arc::clone(&self.0.schema) }
+    fn table_type(&self) -> TableType { TableType::Base }
+
+    /// Exact filters are evaluated here on every row. DataFusion evaluates the others again.
+    fn supports_filters_pushdown(&self, filters: &[&Expr]) -> Result<Vec<TableProviderFilterPushDown>> {
+        // A filter that can fail may rely on those before it, so all of them have to be here in full.
+        let mut guarded = true;
+        Ok(filters.iter().map(|filter| {
+            let translated = self.translate(filter);
+            let safe = guarded || matches!(&translated, TranslatedFilter::Exact(p) | TranslatedFilter::Inexact(p) if is_infallible(p.expr()));
+            let support = match translated {
+                TranslatedFilter::Exact(_) if safe => TableProviderFilterPushDown::Exact,
+                TranslatedFilter::Inexact(_) if safe => TableProviderFilterPushDown::Inexact,
+                _ => TableProviderFilterPushDown::Unsupported,
+            };
+            guarded &= support == TableProviderFilterPushDown::Exact;
+            support
+        }).collect())
+    }
+
+    async fn scan(&self, state: &dyn Session, projection: Option<&[usize]>, filters: &[Expr], limit: Option<usize>) -> Result<Arc<dyn ExecutionPlan>> {
+        let translated: Vec<_> = filters.iter().map(|filter| self.translate(filter)).collect();
+        // Rows that DataFusion still has to reject must not count.
+        let limit = limit.filter(|_| translated.iter().all(TranslatedFilter::is_exact));
+        let filters: Vec<PushedPredicate> = translated.into_iter().filter_map(TranslatedFilter::into_predicate).collect();
+        let projection = projection.map_or_else(|| (0..self.0.schema.fields().len()).collect(), <[usize]>::to_vec);
+        let partitions = NextExec::useful_partitions(self.0.plan.rows, state.config().target_partitions());
+        Ok(Arc::new(NextExec::try_new(self.clone(), projection, filters, limit, partitions)?))
+    }
+}

@@ -38,7 +38,7 @@ fn a_column_that_only_a_proven_condition_reads_is_not_opened() {
     let mut plan = structure(vec![leaf(&inner, 0, 0, 1000), leaf(&inner, 1, 0, 1000)]);
     let unopened = Plan::unopened(1000, int(), Cell::new(vec![metadata(0, 4096)], move |_| Ok(Step::Ready(Arc::new(leaf(&inner, 0, 0, 1000)), 8))));
     let fields = vec![Arc::new(unopened), Arc::new(leaf(&plain(), 1, 0, 1000))];
-    plan.shape = Some(Shape::Struct { fields: Children::resident(fields) });
+    plan.shape = Some(Shape::Struct { fields: Children::resident(fields), deletes: None });
     plan.evidence = evidence(vec![(0, Cell::ready(zones(0, 0, 1000, 1000)))]);
     let (rows, reads) = traced(&open(plan, Setup { filter: Some(gte(col("a"), 0)), projection: vec![1], ..Default::default() }));
     same(rows, expect(1000, &[1], |_| true));
@@ -128,25 +128,11 @@ fn a_gap_is_read_only_where_a_round_trip_costs_more() {
 
 #[test]
 fn resident_deletes_avoid_reads() {
-    let mut plan = structure(vec![pages(&plain(), 0, 0, 1000, 100, false)]);
-    plan.deletes = Some(Cell::ready(RowSet::from_range(0..900)));
+    let plan = structure(vec![pages(&plain(), 0, 0, 1000, 100, false)]);
+    let plan = deleting(plan, Cell::ready(RowSet::from_range(0..900)));
     let scan = open(plan, Setup { projection: vec![0], ..Default::default() });
     same(run(&scan), expect(1000, &[0], |row| row >= 900));
     assert_eq!(scan.stats().bytes_read, 800);
-}
-
-/// Resident ones apply when the column is explored, and others when a batch runs.
-#[test]
-fn deletes_of_a_column_apply() {
-    let read = Cell::new(vec![metadata(0, 8)], |_| Ok(Step::Ready(RowSet::from_range(0..50), 8)));
-    for deletes in [Cell::ready(RowSet::from_range(0..50)), read] {
-        let codec = plain();
-        let mut field = leaf(&codec, 0, 100, 100);
-        field.deletes = Some(deletes);
-        let column = concat(vec![leaf(&codec, 0, 0, 100), field]);
-        let scan = open(structure(vec![column]), Setup { projection: vec![0], ..Default::default() });
-        same(run(&scan), expect(200, &[0], |row| !(100..150).contains(&row)));
-    }
 }
 
 /// The last zone ends past its chunk. Both the first check and later ones must clip it.
@@ -243,4 +229,82 @@ fn a_chunk_that_describes_itself() {
     assert!(rows.is_empty());
     let read: u32 = reads.iter().filter(|span| span.object == 2).map(|span| span.len).sum();
     assert_eq!(read, 0, "bytes of an output column read before its filter ran");
+}
+
+#[test]
+fn split_respects_resident_deletes() {
+    for ordered in [true, false] {
+        let column = concat(vec![leaf(&plain(), 0, 0, 32768), leaf(&plain(), 0, 32768, 131072)]);
+        let plan = deleting(structure(vec![column]), Cell::ready(RowSet::from_range(65536..65537)));
+        let scan = open(plan, Setup { projection: vec![0], workers: 2, ordered, lookahead: Lookahead::Fixed(1), ..Default::default() });
+        let mut rows = host::threads(&scan, 2, 0, 64);
+        if !ordered { rows.sort_unstable(); }
+        same(rows, expect(163840, &[0], |row| row != 65536));
+    }
+}
+
+#[test]
+fn split_leaves_pruned_children_unbuilt() {
+    // With and without a live child beyond the gap. Even a discarded error would build child 2.
+    for end in [98304, 131072] {
+        let children = Children::new(|i| {
+            assert_ne!(i, 2, "built a pruned child");
+            Ok(Arc::new(leaf(&plain(), 0, i as u64 * 32768, 32768)))
+        });
+        let column = Plan::concat(int(), (1..=4).map(|i| i * 32768).collect(), children);
+        let plan = deleting(structure(vec![column]), Cell::ready(RowSet::from_range(65536..end)));
+        let scan = open(plan, Setup { projection: vec![0], workers: 2, lookahead: Lookahead::Fixed(1), ..Default::default() });
+        same(run(&scan), expect(131072, &[0], |row| !(65536..end).contains(&row)));
+    }
+}
+
+#[test]
+fn chunk_deletes_without_field_reads() {
+    for filter in [None, Some(gte(col("a"), 0))] {
+        let mut plan = concat((0..2).map(|i| {
+            let group = structure(vec![leaf(&plain(), 0, i * 100, 100)]);
+            let deletes = if i == 0 {
+                Cell::ready(RowSet::from_range(0..10))
+            } else {
+                Cell::new(vec![metadata(0, 8)], |_| Ok(Step::Ready(RowSet::from_range(0..10), 8)))
+            };
+            deleting(group, deletes)
+        }).collect());
+        plan.evidence = evidence(vec![(0, Cell::ready(zones(0, 0, 200, 100)))]);
+        let scan = open(plan, Setup { projection: vec![], filter, ..Default::default() });
+        assert_eq!(run(&scan).len(), 180);
+        assert_eq!(scan.stats().bytes_read, 8, "only the deferred deletes");
+    }
+}
+
+struct NeedsDictionary;
+
+impl Codec for NeedsDictionary {
+    fn open(&self, part: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
+        if inputs.len() == 1 {
+            return Ok(Step::More(vec![metadata(0, 8)]));
+        }
+        Plain::default().open(part, inputs)
+    }
+
+    fn decode(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        Plain::default().decode(run, ctx)
+    }
+}
+
+#[test]
+fn projection_wait_after_filter_compacts() {
+    let codec: Arc<dyn Codec> = Arc::new(NeedsDictionary);
+    let plan = structure(vec![leaf(&plain(), 0, 0, 1000), leaf(&codec, 1, 0, 1000)]);
+    let scan = open(plan, Setup { projection: vec![1, 0], filter: Some(lt(col("a"), 1)), ..Default::default() });
+    scan.set_resident(Arc::new(|span| (span.object == 1).then(|| ByteBuffer::from(vec![0; span.len as usize]))));
+    same(run(&scan), vec![vec![0, 0]]);
+    assert_eq!(scan.stats().bytes_read, 8008, "filter and late dictionary");
+}
+
+#[test]
+fn nested_deletes_are_an_error_even_if_they_clear_the_column() {
+    let nested = deleting(structure(vec![leaf(&plain(), 0, 0, 10)]), Cell::ready(RowSet::from_range(0..10)));
+    let scan = open(structure(vec![nested]), Setup { projection: vec![0], ..Default::default() });
+    assert!(drain(&scan, |_| false).unwrap_err().to_string().contains("deletes"));
 }

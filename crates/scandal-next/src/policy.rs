@@ -16,8 +16,6 @@ pub const MIN_BATCH_BYTES: usize = 256 << 10;
 /// Batches one exploring step may cut, and small regions that it may join into one.
 pub const REGION_BATCHES: usize = 8;
 pub const STEP_REGIONS: usize = 64;
-/// Attempts to move a cut through a struct to where no column has to be opened for it.
-pub const DIVIDE_LOOKS: usize = 8;
 /// A leaf is divided between batches if each gets at least this many candidates, or [`BATCH_BYTES`].
 /// Its bytes are read and opened once. Smaller parts cost more, because decoding has to skip what
 /// comes before them.

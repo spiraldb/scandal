@@ -26,7 +26,7 @@ impl Bell {
 }
 
 /// Takes at most `max` reads at a time, on `readers` threads or else on the workers.
-fn threads(scan: &Scan, workers: usize, readers: usize, max: usize) -> Vec<Vec<i64>> {
+pub(super) fn threads(scan: &Scan, workers: usize, readers: usize, max: usize) -> Vec<Vec<i64>> {
     let (stepping, reading) = (Arc::new(Bell::default()), Arc::new(Bell::default()));
     let bells = (Arc::clone(&stepping), Arc::clone(&reading));
     scan.set_wake(Arc::new(move |wake| if wake == Wake::Reads && readers > 0 { bells.1.ring() } else { bells.0.ring() }));

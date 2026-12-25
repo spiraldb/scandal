@@ -45,6 +45,10 @@ Working notes for `ngates/scandal-next`. Newest entries at the bottom of each se
 - D27. Deletes belong to rows, not to a column. A plan can't express a delete on a leaf or a field, because a query that doesn't read that field would miss it.
 - D28. A split has exactly one boundary, shared by the rows of both tasks and by what is known about them.
 - D29. The host is given a read as an owned token that completes once, on the scan that issued it, and that settles as failed if dropped. Conditions are bound to the scan's schema when it opens. See [reviews/codex-host-api.md](reviews/codex-host-api.md).
+- D30. Formats write no keys. Bytes are identified by object revision and range, and a derived value by its cell, which the plan node that declares it owns. Hand-written keys gave one identity to different values in three readers, which is wrong rows without an error.
+- D31. The engine visits a child once and shares the visit, its refinement and its leaf slots when a task splits. `Children` stays stateless: a weak memo of children would still read a dictionary twice, once as evidence and once to decode.
+- D32. A value is charged for as long as any part of the engine keeps its bytes alive, once for each backing allocation. No fixed share of memory is set aside for shared values.
+- D33. Finished evidence is applied at once and does not wait for the other evidence of its node.
 - D16. D2 is reversed. All three readers built keyed tables of cells to keep addresses stable, so a cell gets a `Key` and metadata values live in a weighed `Store` that the host may own. See [reviews/design.md](reviews/design.md) sections 1 and 3.
 - D17. `Step::More` may carry a state and name likely needs, unless DuckDB metadata can be opened in linear work without it (design.md section 2).
 - D18. The core picks, by measured cost per condition and batch, whether a condition sees surviving rows or the whole encoded batch (design.md section 4).

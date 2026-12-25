@@ -725,6 +725,8 @@ impl Shared {
             Ok(batch::Outcome::Rows(Some(array))) => self.finish(at, Ok(Some(array))),
             Err(error) => self.finish(at, Err(error)),
             Ok(batch::Outcome::Wait(batch, waiter)) => {
+                #[cfg(test)]
+                batch.assert_compact();
                 let certain = batch.certain(self);
                 let mut state = self.state.lock();
                 if state.unclaim(at).is_none() {

@@ -56,8 +56,7 @@ impl File {
         let group = &self.groups[at];
         let (fields, zones) = (Arc::clone(self), Arc::clone(self));
         let fields = Children::new(move |field| Ok(fields.field(at, field)?.plan));
-        let mut plan = Plan::structure(group.rows, self.table.meta.struct_dtype.clone(), fields);
-        plan.deletes = group.deletes.clone();
+        let plan = Plan::structure_with_deletes(group.rows, self.table.meta.struct_dtype.clone(), fields, group.deletes.clone());
         // Columns are flat, so only fields of the root have evidence. A corrupt column fails when it is read.
         let zones = move |path: &FieldPath| if let [field] = path { Some(zones.field(at, field.0).ok()?.zones) } else { None };
         Arc::new(plan.with_evidence(Evidence::Zones(Arc::new(zones))))

@@ -9,15 +9,15 @@ Crate: `crates/scandal-next`. It may call `scandal::kernel` and `scandal::compil
 The types are in [plan.rs](../../crates/scandal-next/src/plan.rs). In outline:
 
 ```rust
-pub struct Plan { rows, dtype, shape: Option<Shape>, evidence: Vec<Evidence>, refine: Option<Cell<Arc<Plan>>>, deletes }
-pub enum Shape { Concat { row_ends, children }, Struct { fields }, Leaf(Leaf) }
+pub struct Plan { rows, dtype, shape: Option<Shape>, evidence: Vec<Evidence>, refine: Option<Cell<Arc<Plan>>> }
+pub enum Shape { Concat { row_ends, children }, Struct { fields, deletes: Option<Cell<RowSet>> }, Leaf(Leaf) }
 pub struct Leaf { part, inputs, likely, codec }
 pub trait Codec { fn open(part, inputs) -> Step<Opened>; fn decode(run: &[Piece]) -> ArrayRef; }
 pub enum Step<T> { Ready(T, weight), More(Vec<Need>) }
 pub enum Need { Bytes(Span), Value(cell) }
 ```
 
-A format builds plans with `Plan::leaf`, `concat`, `structure` and `unopened`, and adds `with_evidence`, `with_refine` and `with_deletes`. `Plan` and `Evidence` are `#[non_exhaustive]`, so a field or a kind of evidence can be added without breaking a format.
+A format builds plans with `Plan::leaf`, `concat`, `structure` and `unopened`, and adds `with_evidence` and `with_refine`. A row group with stored deletes uses `Plan::structure_with_deletes`. `Plan` and `Evidence` are `#[non_exhaustive]`, so a field or a kind of evidence can be added without breaking a format.
 
 - **One calling convention.** Every format function declares its needs, runs when they are resident, and may answer `More`. It then runs again with all inputs so far.
 - **A leaf is the smallest unit worth reading on its own.** Pages are children of a `Concat`, built on demand and never all at once.
@@ -60,7 +60,7 @@ Rules that make any order of work give the same answer:
 4. SQL null counts as not true. A zone is proven true only if its inputs have no nulls.
 5. A proof about a field inside a nullable struct drops its proven-true rows, and keeps its proven-false rows only if the condition rejects nulls. `s.a IS NULL` is true where `s` is null whatever the statistics of `a` say.
 6. A condition that can fail on some values runs only on rows where every earlier written condition is proven true or has been evaluated true. It is never applied to a set of values.
-7. Deletes must be resolved for every surviving row before output. They may sit on any node, a field included. Resident deletes narrow the candidates before any column is read.
+7. Deletes must be resolved for every surviving row before output. Only a row-group struct carries deletes, in its own row coordinates. Formats translate file-wide sets to each group's rows and lift visibility stored with a column to the group. Encountering deletes below a struct field is an error. A scan applies resident deletes before choosing columns, even for an empty projection or a filter already proven by the parent.
 8. A list's elements are a separate domain. Proofs cross it only by an explicit lift.
 9. Every exclusion, whatever its source, is moved to root rows and clipped to its node in one place.
 
@@ -129,10 +129,12 @@ enum Stage { Explore, Filter, Project }
 ```
 
 - **Explore** applies evidence and resident deletes, then peels one region off the front of the node and leaves one remainder task. It never expands all children. When it is claimed, a task over opened children keeps the first ones that fill a batch and leaves the others to the next worker, so workers explore side by side. Under a limit they do not, because that would read too much. A region becomes a set of `Filter` tasks when its demanded columns are readable. Those batches are cut together, so shared leaves are known in advance.
+- When workers divide a struct, both tasks and their knowledge split at the same physical row. A gap in candidates does not move that boundary. If the cut cannot safely share a leaf, exploration continues on the whole remainder.
 - Small regions are joined into one batch until it is full, by rows, by bytes to read, and by what opening it is expected to weigh against half of a worker's share of the memory. Nothing is joined before the first leaves have shown how much opening adds.
 - **Filter** decodes the inputs of one condition for the surviving rows, narrows, and repeats with the best remaining condition.
 - **Project** decodes the output columns for the survivors.
 - Filter and project first wait until all of their bytes are here, and then open and decode one column at a time, while what was opened is still in cache.
+- Before a batch waits, it compacts retained decoded columns to the surviving rows.
 - Each stage works out its needs, registers those not resident, and runs again when they arrive.
 - Only columns that are projected, or that an unproven condition needs, are opened.
 - Batches are bounded by candidate rows and by their share of the leaves' bytes. They are cut on leaf boundaries where columns agree. Where they do not, an opened leaf is held until the last batch that needs it finishes.
@@ -201,7 +203,7 @@ The policy is staged and explicit. Costs are compared only within a stage.
 
 A round trip is worth the latency times the lower of bandwidth and consumption, from the host's estimate at first and then as measured. So a fast local link rarely speculates and reads small gaps only, and a slow one does both. Before a filter has run, the share expected to be needed is one half, reduced by the share of rows that evidence has already excluded.
 
-The **ledger** records, per evidence source kind, field and condition: rows tested, rows rejected, CPU time and bytes. It starts from a conservative prior, retries a source it has given up on at a decaying rate, and resets a dynamic condition when it tightens. A shared table is charged once and credited for every condition it serves.
+The **ledger** records, per evidence source kind, field and condition: rows tested, rows rejected, CPU time and bytes. It starts from a conservative prior, retries a source it has given up on at a decaying rate, and resets a dynamic condition when it tightens. Feedback from an earlier generation cannot consume the new generation’s retries. Zero-duration samples count for selectivity only. Sparse filters start with surviving rows until there are usable cost measurements. A shared table is charged once and credited for every condition it serves.
 
 ## 5. What a format writes
 

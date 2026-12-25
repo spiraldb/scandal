@@ -98,7 +98,7 @@ pub fn random_options(rng: &mut Rng, rows: usize) -> Options {
         open: file_rows.iter().map(|_| all_open || rng.one_in(3)).collect(),
         file_rows,
         layout: Layout::Exact,
-        group_rows: rng.pick(&[20, 100, 500]),
+        group_rows: rng.pick(&[20, 100, 500, rows.max(1)]).max(rows / 8),
         even_groups: rng.one_in(2),
         deletes: rng.pick(&[Place::Absent, Place::Absent, Place::Resident, Place::Read]),
         deletes_on_groups: rng.one_in(2),
@@ -118,7 +118,7 @@ impl Case {
     /// Also what a query sees of the toy.
     fn random(seed: u64, host: Host) -> (Self, Table, Toy) {
         let mut rng = Rng::new(seed);
-        let rows = if rng.one_in(20) { rng.below(2) } else { rng.pick(&[50, 300, 300, 1000, 1000, 2000]) };
+        let rows = if Rng::new(seed ^ 0x51ae).one_in(256) { 1 << rng.pick(&[13, 15, 17]) } else if rng.one_in(20) { rng.below(2) } else { rng.pick(&[50, 300, 300, 1000, 1000, 2000]) };
         let table = Table::random(&mut rng, rows);
         let mut options = random_options(&mut rng, rows);
         if rng.one_in(4) {
