@@ -441,6 +441,7 @@ pub struct ZoneTable {
     dtype: DType,
     row_ends: Arc<[u64]>,
     bounds: ZoneBounds,
+    exact_bounds: bool,
     min: Option<ArrayRef>,
     max: Option<ArrayRef>,
     null_count: Option<Arc<[Option<u64>]>>,
@@ -538,6 +539,7 @@ impl ZoneTable {
             dtype,
             row_ends,
             bounds: ZoneBounds::Ragged(ranges),
+            exact_bounds: false,
             min,
             max,
             null_count: null_count.map(|counts| read_counts(counts, ctx)).transpose()?,
@@ -578,6 +580,30 @@ impl ZoneTable {
 
     pub fn row_ends(&self) -> &Arc<[u64]> {
         &self.row_ends
+    }
+
+    /// The format certifies that both bounds, wherever present, are attained.
+    /// This is stronger than the upper-bound guarantee needed for pruning.
+    pub fn with_exact_bounds(mut self, exact: bool) -> Self {
+        self.exact_bounds = exact;
+        self
+    }
+
+    /// One count per zone, with missing entries for unknown counts.
+    pub fn null_counts(&self) -> Option<&[Option<u64>]> {
+        self.null_count.as_deref()
+    }
+
+    /// Bounds certified by the format, with missing entries for unknown values.
+    /// Float bounds require proof of no NaNs. Zero has a normalized sign.
+    pub fn exact_bounds(&self) -> Option<(&ArrayRef, &ArrayRef)> {
+        if !self.exact_bounds {
+            return None;
+        }
+        if self.dtype.is_float() && !self.nan_count.as_ref()?.iter().all(|n| *n == Some(0)) {
+            return None;
+        }
+        Some((self.min.as_ref()?, self.max.as_ref()?))
     }
 
     /// Rows of zones that are known to hold no null.
