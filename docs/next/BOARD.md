@@ -814,11 +814,24 @@ Base 81dcf95e. Reads and bytes are for one worker and 4 reads at once unless sta
 #### Causes and fixes
 
 1. **`cb_user`.** Of 724,394 extra bytes, 685,136 were gaps read along with their neighbours, and 39,258 other waste. Speculation was the small part. Two UserID pages 62,597 bytes apart are now registered at the same moment, and passed the fixed gap rule (64 KB, gaps at most half) by a hair. A gap may now cost no more than a round trip is worth (extra bytes down to 301,424). The rest came from the first wave, where unmeasured consumption made a round trip look worth 300 KB. Consumption now starts at 0.3 bytes per ns and worker. Result: 6,849,759 bytes, equal to the old engine, in 327 to 329 reads against 331.
-2. **`li_full`.** The reader returned codes with a `DictArray` for every chunk that is all dictionary, so whoever used the column expanded a whole batch of codes that had left the cache. In callgrind with a 1 MiB L2, 9.09M last-level misses against 8.00M at equal instructions. Fixed-width columns now expand page by page, as in the old reader.
+2. **`li_full`. Improved in wall time, cause not proven.** The reader returned codes with a `DictArray` for every chunk that is all dictionary, and whoever used the column expanded them later. Fixed-width columns now expand page by page, as in the old reader. The gap to the old engine closed in the one timing taken (below). The explanation tried first, that the codes had left the cache, does not hold: see the counts below. This change needs a timing on a quiet machine. `target/tools/compare.t11` has it, and `compare.t11dict` is the same code without it.
 3. **Shared values.** The address of a cell is its identity, so a value whose cell only the scan still holds can never be asked for again. `trim` lets go of those, looking at two kept cells for each one made. The Parquet reader kept the cells of all row groups for the life of the file, and now shares them only while a plan holds them. No new state in the core. Dropping values without this test (no kept list at all) failed 349 of 4,000 oracle cases and read up to 1.06 MB more.
 4. **D14.** `Config.link` is a `LinkEstimate`, with `LOCAL_DISK` (100 us, 3 GB/s) and `OBJECT_STORE` (30 ms, 1 GB/s). The rules for a missing estimate are gone. These figures are chosen, not measured.
 5. **Loom.** The job in `ci.yml` runs the five models, and `check-loom-log.sh` takes the modules to look for. Run locally with the `ci` profile: 580, 40, 26, 7 and 4 interleavings. The workflow itself has not run.
 6. **Nullable root.** The toy can make its root nullable, for the naive host only, because `Scan::open` refuses such a root. Of 20,000 cases: 0 fail with the right rule, 177 with the values rule that ignores the root (0 before), 712 when null counts are trusted under it.
+
+#### Callgrind, one worker, whole process, simulated 1 MiB last-level cache
+
+Millions of instructions / last-level misses.
+
+| Case | Old | New at 81dcf95e | Now without item 2 | Now |
+|---|---|---|---|---|
+| li_full | 1,185 / 8.04 | 1,191 / 9.13 | 1,188 / 9.10 | 1,216 / 9.07 |
+| q6 | 1,147 / 5.66 | 1,064 / 5.40 | 1,077 / 5.62 | 1,176 / 7.07 |
+| q1 | 2,093 / 14.93 | - | 1,581 / 15.86 | 2,013 / 13.27 |
+| one | 1,021 / 5.38 | - | 918 / 5.13 | 904 / 4.90 |
+
+Item 2 leaves li_full's misses as they were and costs instructions: 2% on li_full, 9% on q6, 27% on q1. If a quiet machine does not confirm the wall time, it should go.
 
 #### Peak memory, MB, 9 scans in one process
 
@@ -836,7 +849,7 @@ Base 81dcf95e. Reads and bytes are for one worker and 4 reads at once unless sta
 
 #### Reads and bytes against the old engine
 
-Same bytes or fewer in all but two of the 21 cases at one worker: hits_phrase.p +81,920 as before, hits_adv.p about +106,000 (101 reads against 164). hits_counter.p falls from +307,961 bridged bytes to 0.
+Same bytes or fewer in all but two of the 21 cases at one worker (hits_like.p is within the old engine's own spread): hits_phrase.p +81,920 as before, hits_adv.p about +106,000 (101 reads against 164). hits_counter.p falls from +307,961 bridged bytes to 0.
 
 #### Wall time
 
@@ -848,6 +861,7 @@ Crate tests (only `a_chunk_that_describes_itself` fails), oracle 20,000 simulate
 
 #### Worse
 
+- Item 2 costs instructions on q6, q1 and li_full, as counted above.
 - Reads rise where gaps are no longer bridged: hits_adv.p 79 to 101, hits_counter 20 to 22, hits_full 36 to 37, hits_counter.p 65 to 67.
 - `cb_user` at 8 workers reads 6.96 to 7.88 MB (8.07 to 8.69 before, 6.85 old). Each batch of a wave weighs its speculation against a whole round trip, though they share one.
 - Peak memory at 8 workers is still above the old engine in most cases.

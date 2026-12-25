@@ -309,8 +309,7 @@ impl Codec for Chunk {
             }
         }
         // Conditions on text are cheaper on the dictionary than on rows, unless there are fewer rows.
-        // Values of fixed width are as cheap to compare, and expanding them page by page finds the
-        // codes still in cache.
+        // Values of fixed width are expanded page by page.
         if let Some(dictionary) = dictionary.filter(|d| matches!(self.dtype, DType::Utf8(_) | DType::Binary(_)) && (1..=selected).contains(&d.len))
             && parts.iter().all(|part| uses_dictionary(part.page.encoding))
         {
