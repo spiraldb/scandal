@@ -69,7 +69,8 @@ impl Naive {
         Self { plan, conditions, projection, limit, refine, state: Default::default() }
     }
 
-    fn finish(&self, mut found: Found, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    /// The rows, and where the first of them is.
+    fn finish(&self, mut found: Found, ctx: &mut ExecutionCtx) -> VortexResult<(ArrayRef, u64)> {
         let rows = found.addresses.len();
         assert!(found.columns.iter().all(|c| c.len() == rows), "rows of every column");
         let mut keep: Vec<_> = (0..rows).filter(|&r| !found.deleted.contains(found.addresses[r])).collect();
@@ -95,7 +96,8 @@ impl Naive {
             out
         });
         let names: FieldNames = self.projection.iter().map(|&f| NAMES[f]).collect();
-        Ok(StructArray::try_new(names, columns.collect::<Vec<_>>(), keep.len(), Validity::NonNullable)?.into_array())
+        let array = StructArray::try_new(names, columns.collect::<Vec<_>>(), keep.len(), Validity::NonNullable)?.into_array();
+        Ok((array, keep.first().map_or(0, |&row| found.addresses[row])))
     }
 }
 
@@ -322,10 +324,10 @@ impl Engine for Naive {
         if !found.complete {
             return Ok(Progress::Continue);
         }
-        let array = self.finish(found, ctx)?;
+        let (array, start) = self.finish(found, ctx)?;
         state.done = true;
         state.wake_all();
-        Ok(Progress::Batch(Batch { array, start: 0, sequence: 0 }))
+        Ok(Progress::Batch(Batch { array, start, sequence: 0 }))
     }
 
     fn take_reads(&self, max: usize) -> Vec<Read> {

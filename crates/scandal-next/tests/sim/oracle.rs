@@ -380,7 +380,9 @@ fn check(case: &Case, host: Host, table: &Table, toy: &Toy, probe: &Probe, out: 
         let (n, columns) = batch_columns(&batch.array, &case.projection, ctx);
         assert!(!case.ordered || batch.start >= last_start, "batch starts go back");
         last_start = batch.start;
-        starts.push((got.len(), toy.row(batch.start)));
+        if n > 0 {
+            starts.push((got.len(), toy.row(batch.start)));
+        }
         got.extend((0..n).map(|i| columns.iter().map(|c| c[i].clone()).collect()));
     }
     let want = |row: usize| -> Vec<_> { case.projection.iter().map(|&f| table.columns[f][row].clone()).collect() };

@@ -393,6 +393,12 @@ impl Toy {
         Self { options, objects, footers, deleted, catalog, largest_group }
     }
 
+    /// Whether a read covers the footer of its file.
+    pub fn is_footer(&self, span: Span) -> bool {
+        let (offset, len) = self.footers[span.object as usize];
+        span.offset <= offset && offset + len <= span.offset + u64::from(span.len)
+    }
+
     /// The first address past each file.
     fn row_ends(&self) -> Arc<[u64]> {
         if let Layout::Directory { .. } = self.options.layout {
