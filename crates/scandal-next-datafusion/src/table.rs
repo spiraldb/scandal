@@ -25,7 +25,7 @@ use crate::to_df;
 
 /// A table over local Parquet or Vortex files of one type.
 #[derive(Clone)]
-pub struct NextTable(pub(crate) Arc<Inner>);
+pub struct NextTable(pub(crate) Arc<Inner>, bool);
 
 pub(crate) struct Inner {
     pub files: Arc<Files>,
@@ -53,8 +53,13 @@ impl NextTable {
         let plan = Arc::clone(&*plan);
         let schema = Arc::new(session.arrow().to_arrow_schema(plan.dtype()).map_err(to_df)?);
         let columns = Self::dense(&plan).then(|| vec![OnceLock::new(); schema.fields().len()]);
-        Ok(Self(Arc::new(Inner { files, plan, schema, session, columns })))
+        Ok(Self(Arc::new(Inner { files, plan, schema, session, columns }), true))
     }
+
+    /// Allow DataFusion to hand scalar output expressions to the scan.
+    pub fn with_projection_pushdown(mut self, enabled: bool) -> Self { self.1 = enabled; self }
+
+    pub(crate) fn projection_pushdown(&self) -> bool { self.1 }
 
     pub fn files(&self) -> &Files { &self.0.files }
 

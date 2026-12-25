@@ -4,6 +4,11 @@
 //! scan. The stream of each partition steps that scan on the thread that polls it, and reads run on
 //! Tokio's blocking pool.
 
+use std::sync::Arc;
+
+use datafusion::execution::SessionStateBuilder;
+use scandal_datafusion::rules::{ScandalUnnestRule, ScalarInputs};
+
 mod exec;
 mod files;
 mod host;
@@ -18,4 +23,11 @@ pub use table::NextTable;
 
 fn to_df(error: vortex_error::VortexError) -> datafusion::common::DataFusionError {
     datafusion::common::DataFusionError::External(Box::new(error))
+}
+
+/// Install chain rewrites over Next scans. Direct projections use the
+/// standard DataFusion execution-plan hook even without these rules.
+pub fn register_rules(builder: SessionStateBuilder) -> SessionStateBuilder {
+    builder.with_physical_optimizer_rule(Arc::new(ScandalUnnestRule::<NextExec>::default()))
+        .with_physical_optimizer_rule(Arc::new(ScalarInputs(|p| p.is::<NextExec>())))
 }

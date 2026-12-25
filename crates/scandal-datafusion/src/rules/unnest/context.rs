@@ -15,7 +15,7 @@ use vortex_expr::{Expression, get_item, root, transform::replace};
 
 use super::expr::{classify_virtual_expr_refs, substitute_columns};
 use crate::convert::ExpressionConverter;
-use crate::exec::ScandalExec;
+use super::UnnestInput;
 use crate::expr::{PushedPredicate, is_infallible, remap_physical_expr_to_table};
 
 pub(super) struct PreUnnestContext {
@@ -41,14 +41,14 @@ fn collect_table_field_ordinals(
 }
 
 pub(super) fn extract_pre_unnest_context(
-    scandal: &ScandalExec,
+    scandal: &UnnestInput<'_>,
     converter: &ExpressionConverter,
     inner_proj: Option<&ProjectionExec>,
     inner_filter: Option<&FilterExec>,
 ) -> DFResult<Option<PreUnnestContext>> {
-    let table_schema = scandal.table_schema().as_ref();
-    let mut cur_to_table: Vec<PhysicalExprRef> = Vec::with_capacity(scandal.projection().len());
-    for &tbl_idx in scandal.projection() {
+    let table_schema = scandal.schema;
+    let mut cur_to_table: Vec<PhysicalExprRef> = Vec::with_capacity(scandal.projection.len());
+    for &tbl_idx in scandal.projection {
         let Some(field) = table_schema.fields().get(tbl_idx) else {
             return Ok(None);
         };
@@ -69,11 +69,11 @@ pub(super) fn extract_pre_unnest_context(
         cur_to_table = next;
     }
 
-    let mut parent_predicates = scandal.pushed_predicates().to_vec();
+    let mut parent_predicates = scandal.predicates.to_vec();
     let mut dynamic_parent_filters = Vec::new();
-    for dyn_expr in scandal.dynamic_filters() {
+    for dyn_expr in scandal.dynamic {
         let Some(remapped) =
-            remap_physical_expr_to_table(dyn_expr, scandal.projection(), table_schema)
+            remap_physical_expr_to_table(dyn_expr, scandal.projection, table_schema)
         else {
             return Ok(None);
         };

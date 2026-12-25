@@ -7,6 +7,9 @@ use std::time::Duration;
 use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::common::ScalarValue;
+use datafusion::execution::SessionStateBuilder;
+use arrow_array::ListArray;
+use arrow_array::types::Int64Type;
 use datafusion::common::stats::Precision;
 use datafusion::datasource::MemTable;
 use datafusion::physical_plan::execution_plan::reset_plan_states;
@@ -235,5 +238,38 @@ async fn uncertain_bounds_cannot_answer_aggregates() {
         assert_ne!(s.min_value.is_exact(), Some(true));
         assert_ne!(f.max_value.is_exact(), Some(true));
         assert_eq!(s.null_count, if n == 1 { Precision::Exact(1) } else { Precision::Absent });
+    }
+}
+
+#[tokio::test]
+async fn mixed_projection_and_filtered_unnest() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("lists.parquet");
+    let lists = ListArray::from_iter_primitive::<Int64Type, _, _>([
+        Some(vec![Some(1), Some(2), None]), Some(vec![]), None, Some(vec![Some(2), Some(5), Some(6)]),
+    ]);
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as ArrayRef),
+        ("s", Arc::new(StringArray::from(vec![Some("é"), None, Some("x"), Some("abc")]))),
+        ("xs", Arc::new(lists)),
+    ]).unwrap();
+    let mut writer = ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let state = scandal_next_datafusion::register_rules(SessionStateBuilder::new().with_default_features());
+    let ctx = SessionContext::new_with_state(state.build());
+    ctx.register_table("t", Arc::new(NextTable::open([path]).await.unwrap())).unwrap();
+    let oracle = SessionContext::new();
+    oracle.register_batch("t", batch).unwrap();
+    for (sql, marker) in [
+        ("SELECT id + 1 AS s, md5(s) AS h FROM t ORDER BY 1", "emit=project"),
+        ("SELECT sum(octet_length(s)) FROM t", "byte_length"),
+        ("SELECT id, x FROM (SELECT id, unnest(xs) AS x FROM t) WHERE x > 1 AND x > id ORDER BY id, x", "element_filter=Some"),
+        ("SELECT id, unnest(xs) FROM t ORDER BY 1, 2", "emit=unnest"),
+    ] {
+        let plan = ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+        let plan = displayable(plan.as_ref()).indent(false).to_string();
+        assert!(plan.contains(marker), "{sql}\n{plan}");
+        assert_eq!(text(&ctx, sql).await, text(&oracle, sql).await, "{sql}");
     }
 }

@@ -147,6 +147,7 @@ pub struct NativeIoStats {
     pub next_advice: AtomicU64,
     pub next_migrations: AtomicU64,
     pub next_rows: AtomicU64,
+    pub next_bytes: AtomicU64,
     /// Reads performed.
     pub reads: AtomicU64,
     /// Local reads executed synchronously inline on the calling DuckDB worker thread.

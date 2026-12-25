@@ -29,6 +29,7 @@ pub(crate) mod partitions;
 pub(crate) mod prefix;
 pub mod probe;
 pub mod project;
+pub mod unnest;
 #[cfg(any(feature = "probe", feature = "merge"))]
 pub mod row_key;
 pub mod row_set;

@@ -84,9 +84,9 @@ fn cpu_us() -> i64 {
     unsafe { clock() }
 }
 
-fn counters() -> [u64; 7] {
+fn counters() -> [u64; 8] {
     [&IO.file_reads, &IO.file_bytes, &IO.parked, &IO.next_advice,
-     &IO.next_migrations, &IO.next_rows, &IO.blocked_on_reads]
+     &IO.next_migrations, &IO.next_rows, &IO.next_bytes, &IO.blocked_on_reads]
         .map(|counter| counter.load(Ordering::Relaxed))
 }
 
@@ -115,12 +115,12 @@ fn run(conn: &ConnectionRef, sql: &str, id: &str, engine: &str, rep: usize,
     for (v, base) in delta.iter_mut().zip(before) {
         *v -= base;
     }
-    let [requests, requested, parks, advice, moves, output, blocked] = delta;
+    let [requests, requested, parks, advice, moves, output, handed, blocked] = delta;
     let answer = Answer::collect(result, id, engine)?;
     if let Some(expected) = reference {
         expected.verify(&answer, id, engine)?;
     }
-    println!("{id},{engine},{rep},{us},{cpu},{},{},{requests},{requested},{parks},{advice},{moves},{output},{blocked},{}",
+    println!("{id},{engine},{rep},{us},{cpu},{},{},{requests},{requested},{parks},{advice},{moves},{output},{handed},{blocked},{}",
         reads - calls - 1, chars - bytes - overhead, answer.rows);
     Ok(answer)
 }
@@ -136,13 +136,17 @@ fn main() -> VortexResult<()> {
     let format = if tpch { "parquet" } else { suite.as_str() };
     let mut connections = Vec::new();
     let control = std::env::var("DISABLE_OPTIMIZERS").ok();
-    for engine in ["read", "scandal", "next"] {
-        let engine = if engine == "next" && control.is_some() { "control" } else { engine };
-        let function = if engine == "control" { "scandal" } else { engine };
+    let emit = std::env::var_os("COMPARE_EMIT").is_some();
+    for engine in if emit { ["read", "off", "next"] } else { ["read", "scandal", "next"] } {
+        let engine = if !emit && engine == "next" && control.is_some() { "control" } else { engine };
+        let function = match engine { "control" => "scandal", "off" => "next", _ => engine };
         let db = Database::open_in_memory()?;
         scandal_duckdb::initialize(&db)?;
         let conn = db.connect()?;
         conn.query(&format!("SET threads={threads}"))?;
+        if engine == "off" {
+            conn.query("SET disabled_optimizers='type_pushdown,scalar_fn_pushdown'")?;
+        }
         if engine == "control" {
             conn.query(&format!("SET disabled_optimizers='{}'", control.as_deref().unwrap()))?;
         }
@@ -176,7 +180,7 @@ fn main() -> VortexResult<()> {
         load_clickbench_queries(&root.join("clickbench_queries.sql"))?
     };
     assert_eq!(queries.len(), if tpch { 22 } else { 43 });
-    println!("suite,threads,q,engine,rep,us,cpu_us,reads,bytes,requests,requested,parks,advice,moves,output,blocked,rows");
+    println!("suite,threads,q,engine,rep,us,cpu_us,reads,bytes,requests,requested,parks,advice,moves,output,handed,blocked,rows");
     let mut failed = false;
     for (q, sql) in queries {
         if !filter.is_empty() && !filter.contains(&q.to_string()) {
@@ -196,7 +200,8 @@ fn main() -> VortexResult<()> {
                 let (engine, _, conn) = &connections[(i + rep) % connections.len()];
                 if rep == 0 && std::env::var_os("SCANDAL_BENCH_PHASES").is_some() {
                     eprintln!("{id} {engine} {sql}");
-                    let plan = conn.query(&format!("EXPLAIN ANALYZE {sql}"))?;
+                    let explain = if emit { "EXPLAIN" } else { "EXPLAIN ANALYZE" };
+                    let plan = conn.query(&format!("{explain} {sql}"))?;
                     for cell in Answer::collect(plan, &id, engine)?.cells {
                         if let Cell::Varchar(text) = cell {
                             eprintln!("{}", text.as_str());
