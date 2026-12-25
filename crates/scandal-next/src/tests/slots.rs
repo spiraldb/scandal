@@ -3,7 +3,7 @@
 use std::sync::atomic::AtomicBool;
 
 use super::*;
-use crate::reads::{Class, Flight, Reads, Urgency};
+use crate::reads::{Class, Flight, Reads, Urgency, Waiter};
 use crate::resolve::{Holds, Slot, Sweep, Until};
 
 fn ask(reads: &Arc<Reads>, slot: &Arc<Slot>, class: Class, at: u64) {
@@ -301,4 +301,39 @@ fn a_task_that_went_away_does_not_hide_the_next_one() {
     ask(&reads, &wanted, Class::Required, 1);
     drop(gone);
     assert_eq!(reads.take(1, 0, 0).len(), 1);
+}
+
+/// Its bytes were lent when the leaf was found, so it has had its inputs ever since.
+#[test]
+fn an_optional_read_that_failed_before_the_first_use_is_repeated() {
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK, Some(Arc::new(|span: Span| (span.offset == 5000).then(|| ByteBuffer::zeroed(span.len as usize)))));
+    let cell = block(0);
+    let inputs = smallvec![metadata(5000), Need::Value(cell.erase())];
+    let leaf = Leaf { part: 0, inputs, likely: smallvec![], codec: Arc::new(Plain::default()) };
+    let (leaf, away) = Slot::leaf(&reads, &Arc::new(Plan::leaf(4, int(), leaf)), None);
+    assert_eq!(away, 0);
+    ask(&reads, &reads.cell(&cell.erase()), Class::Evidence, 0);
+    let read = reads.take(1, 0, 0).remove(0);
+    complete(&reads, read, Err(vortex_err!("injected")));
+    finish(&reads, &leaf, || false);
+    assert!(leaf.value().is_ok());
+}
+
+/// Tasks that went away before the scan closed, or after.
+#[test]
+fn nobody_is_woken_once_the_scan_is_closed() {
+    for before in [true, false] {
+        let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
+        let slot = reads.cell(&block(0).erase());
+        let waiter = Waiter::new(0, &reads);
+        let sweep = &mut Sweep::new(&reads, 0, Some(Arc::clone(&waiter)));
+        sweep.visit(&slot, Urgency { class: Class::Required, at: 0 }, Until::Done, None);
+        sweep.finish();
+        assert!(!waiter.park());
+        let slot = if before { drop(slot); None } else { Some(slot) };
+        assert_eq!(reads.has_woken(), before);
+        reads.close();
+        drop(slot);
+        assert!(!reads.has_woken(), "{before}");
+    }
 }

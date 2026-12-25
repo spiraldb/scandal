@@ -236,6 +236,28 @@ fn dividing_a_struct_costs_the_same_per_leaf() {
     }
 }
 
+/// The first batch meets the goal, and what follows it is one page that waits for a read. Nothing is known
+/// of that page, so nobody looks at it again to cut through it.
+#[test]
+fn a_page_that_is_not_open_is_built_once() {
+    let ends = [1 << 15, 1 << 21];
+    let built = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&built);
+    let children = Children::new(move |i| {
+        counted.fetch_add(1, SeqCst);
+        if i == 0 {
+            return Ok(Arc::new(leaf(&plain(), 0, 0, ends[0])));
+        }
+        let bytes = Need::Bytes(Span { object: METADATA, offset: 0, len: 8 });
+        let refine = Cell::new(vec![bytes], move |_| Ok(Step::Ready(Arc::new(leaf(&plain(), 0, ends[0], ends[1] - ends[0])), 8)));
+        Ok(Arc::new(Plan::unopened(ends[1] - ends[0], int(), refine)))
+    });
+    let plan = structure(vec![Plan::concat(int(), ends.into(), children)]);
+    let scan = open(plan, Setup { projection: vec![0], workers: 8, lookahead: Lookahead::Fixed(1), ..Default::default() });
+    assert_eq!(count(&scan).0, ends[1]);
+    assert_eq!(built.load(SeqCst), 2);
+}
+
 /// Rows that come out while the host lowers a bound on one column, which no statistic decides.
 fn passing(column: &str, bound: i64, tight: i64, after: usize) -> usize {
     let live = Arc::new(AtomicI64::new(bound));

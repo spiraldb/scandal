@@ -25,7 +25,7 @@ use vortex_error::{VortexExpect, VortexResult, vortex_bail, vortex_ensure, vorte
 use vortex_mask::Mask;
 
 use crate::dictionary::{Codes, Dictionary};
-use crate::footer::Footer;
+use crate::footer::{Footer, taken};
 use crate::pages::PageIndex;
 
 #[derive(Clone)]
@@ -139,10 +139,9 @@ impl Chunk {
             return None;
         }
         let owner = self.clone();
-        Some(self.footer.span(&(self.bytes.start..first)).map(|span| {
-            let cell = Cell::new(vec![Need::Bytes(span)], move |inputs| {
-                let raw = inputs.bytes(0).clone().into_bytes();
-                let dictionary = Dictionary::try_new(&raw, owner.bytes.start, owner.meta())?;
+        Some(self.footer.need(&(self.bytes.start..first)).map(|need| {
+            let cell = Cell::new(vec![need], move |inputs| {
+                let dictionary = Dictionary::try_new(&taken(inputs, 0), owner.bytes.start, owner.meta())?;
                 let weight = dictionary.weight();
                 Ok(Step::Ready(dictionary, weight))
             });
@@ -150,34 +149,31 @@ impl Chunk {
         }))
     }
 
-    /// A value parsed from footer-adjacent bytes, which need no read if they came with the footer.
-    /// `others` are the first inputs.
+    /// A value parsed from the bytes of a range. `others` are the first inputs.
     pub fn metadata_cell<T: Send + Sync + 'static>(
         &self,
         range: Range<u64>,
         others: Vec<Need>,
         parse: impl Fn(&[u8], &Inputs) -> VortexResult<T> + Send + Sync + 'static,
     ) -> VortexResult<Cell<T>> {
-        let (at, mut inputs, resident) = (others.len(), others, self.footer.resident(&range));
-        if resident.is_none() {
-            inputs.push(Need::Bytes(self.footer.span(&range)?));
-        }
+        let (at, mut inputs) = (others.len(), others);
+        inputs.push(self.footer.need(&range)?);
         Ok(Cell::new(inputs, move |inputs| {
-            let bytes = resident.as_deref().unwrap_or_else(|| inputs.bytes(at).as_slice());
-            Ok(Step::Ready(parse(bytes, inputs)?, bytes.len()))
+            let bytes = taken(inputs, at);
+            Ok(Step::Ready(parse(&bytes, inputs)?, bytes.len()))
         }))
     }
 
     /// The chunk as a single leaf. A dictionary that the footer locates is a value of its own, because
     /// evidence and pages use it too.
     pub fn whole(self: &Arc<Self>) -> VortexResult<Plan> {
-        let mut inputs = smallvec![Need::Bytes(self.footer.span(&(self.data_start..self.bytes.end))?)];
+        let mut inputs = smallvec![self.footer.need(&(self.data_start..self.bytes.end))?];
         inputs.extend(self.dictionary.as_ref().map(|dictionary| Need::Value(dictionary.erase())));
         Ok(self.plan(0, self.rows, inputs, smallvec![]))
     }
 
     pub fn page(self: &Arc<Self>, page: u32, rows: u64, bytes: &Range<u64>) -> VortexResult<Plan> {
-        let mut inputs: SmallVec<[Need; 2]> = smallvec![Need::Bytes(self.footer.span(bytes)?)];
+        let mut inputs: SmallVec<[Need; 2]> = smallvec![self.footer.need(bytes)?];
         let mut likely: SmallVec<[Need; 1]> = smallvec![];
         if let Some(dictionary) = &self.dictionary {
             let need = Need::Value(dictionary.erase());
@@ -291,7 +287,7 @@ fn has_known_encodings(meta: &ColumnChunkMetaData, layout: PageLayout) -> bool {
 
 impl Codec for Chunk {
     fn open(&self, part: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
-        let raw = inputs.bytes(0).clone().into_bytes();
+        let raw = taken(inputs, 0);
         let Some(pages) = &self.pages else {
             let dictionary = self.dictionary.as_ref().map(|_| inputs.value::<Dictionary>(1));
             let (values, weight) = self.open_whole(&raw, dictionary)?;

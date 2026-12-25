@@ -7,7 +7,7 @@ use bytes::Bytes;
 use parquet::DecodeResult;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder};
-use scandal_next::plan::{Cell, Need, Plan, Span, Step};
+use scandal_next::plan::{Cell, Input, Inputs, Need, Plan, Span, Step};
 use scandal_parquet::ParquetSchemaMap;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
@@ -26,18 +26,29 @@ pub(crate) struct Footer {
 }
 
 impl Footer {
-    /// The bytes of `range` if the footer read brought them.
-    pub fn resident(&self, range: &Range<u64>) -> Option<Bytes> {
+    /// The bytes of `range`, for [`taken`]. What came with the footer is not read again.
+    pub fn need(&self, range: &Range<u64>) -> VortexResult<Need> {
+        if let Some(bytes) = self.resident(range) {
+            return Ok(Need::Value(Cell::ready(bytes).erase()));
+        }
+        let len = u32::try_from(range.end - range.start)
+            .map_err(|_| vortex_err!("Parquet byte range {range:?} is over 4 GiB"))?;
+        Ok(Need::Bytes(Span { object: self.object, offset: range.start, len }))
+    }
+
+    fn resident(&self, range: &Range<u64>) -> Option<Bytes> {
         let (start, bytes) = &self.tail;
         let from = usize::try_from(range.start.checked_sub(*start)?).ok()?;
         let to = usize::try_from(range.end.checked_sub(*start)?).ok()?;
         (from <= to && to <= bytes.len()).then(|| bytes.slice(from..to))
     }
+}
 
-    pub fn span(&self, range: &Range<u64>) -> VortexResult<Span> {
-        let len = u32::try_from(range.end - range.start)
-            .map_err(|_| vortex_err!("Parquet byte range {range:?} is over 4 GiB"))?;
-        Ok(Span { object: self.object, offset: range.start, len })
+/// The bytes of an input that was asked for with [`Footer::need`].
+pub(crate) fn taken(inputs: &Inputs, i: usize) -> Bytes {
+    match &inputs.0[i] {
+        Input::Bytes(bytes) => bytes.clone().into_bytes(),
+        Input::Value(_) => Bytes::clone(&inputs.value(i)),
     }
 }
 
