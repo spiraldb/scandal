@@ -79,7 +79,7 @@ impl World {
     }
 
     fn pump(&self) {
-        while let Some(flight) = self.reads.take(1, 0, 0).pop() {
+        while let Some(flight) = self.reads.take(1, 0, 0, true).pop() {
             let bytes = ByteBuffer::zeroed(flight.span.len as usize);
             self.complete(flight, Ok(bytes));
         }
@@ -171,7 +171,7 @@ fn loom_a_failure_wakes_whoever_waits_for_the_rest_too() {
         let cell = Cell::new(vec![bytes(0), Need::Value(private.erase())], |_| Ok(Step::Ready((), 8)));
         let slot = world.reads.cell(&cell.erase());
         world.ask(&slot, Class::Evidence, 0);
-        let first = world.reads.take(1, 0, 0).pop().expect("a read");
+        let first = world.reads.take(1, 0, 0, true).pop().expect("a read");
         let device = Arc::clone(&world);
         let device = thread::spawn(move || device.complete(first, Err(vortex_err!("injected"))));
         world.batch(0, &slot, Until::Done);
@@ -231,7 +231,7 @@ fn loom_the_most_urgent_use_wins() {
         let explorer = thread::spawn(move || other.ask(&slot, Class::Speculative, 5));
         world.ask(&shared, Class::Required, 1);
         explorer.join().unwrap();
-        assert_eq!(world.reads.take(1, 0, 0)[0].span.offset, 0);
+        assert_eq!(world.reads.take(1, 0, 0, true)[0].span.offset, 0);
     });
 }
 
@@ -250,7 +250,7 @@ fn loom_an_idle_check_sees_a_read_that_is_on_its_way() {
         drop(gone);
         let idle = Arc::clone(&world);
         let idle = thread::spawn(move || assert!(idle.reads.any_outstanding()));
-        let flight = world.reads.take(1, 0, 0);
+        let flight = world.reads.take(1, 0, 0, true);
         assert_eq!(flight.len(), 1);
         idle.join().unwrap();
         assert_eq!(world.reads.pending(), LEN as usize);
@@ -270,7 +270,7 @@ fn loom_a_flight_keeps_its_charge() {
             other.reads.stats();
             drop(slot);
         });
-        let flights = world.reads.take(1, 0, 0);
+        let flights = world.reads.take(1, 0, 0, true);
         batch.join().unwrap();
         assert_eq!(world.reads.reserved(), flights.len() * LEN as usize);
         flights.into_iter().for_each(|flight| world.complete(flight, Ok(ByteBuffer::zeroed(LEN as usize))));

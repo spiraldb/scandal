@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::Arc;
 
 use rustc_hash::FxHashSet;
@@ -101,7 +101,7 @@ pub enum Lookahead {
 
 pub enum Progress {
     Output(Batch),
-    /// To be done now, by anyone. One task waits for all of them, so it is best if they end together.
+    /// To be done now, by anyone. The first task that needs them needs all of them, but others may too.
     Reads(Vec<Read>),
     /// Did something. Call again.
     Continue,
@@ -236,6 +236,8 @@ pub(crate) struct Shared {
     opened: Mutex<FxHashSet<(Option<Span>, u32)>>,
     /// The epoch that unissued work was last checked at.
     checked: AtomicU64,
+    /// Whether some task was informed when the scan lock was last let go of.
+    is_informed: AtomicBool,
     /// The cell to load, if there is no output. Holds its value.
     loaded: Option<Arc<Slot>>,
     state: Mutex<State>,
@@ -247,6 +249,8 @@ struct State {
     /// Explore tasks nobody has started.
     frontier: BTreeSet<u64>,
     ready: BTreeSet<u64>,
+    /// Explore tasks that something has arrived for. Each comes before optional reads once.
+    informed: BTreeSet<u64>,
     /// Batches whose next stage needs memory.
     starved: BTreeSet<u64>,
     claimed: usize,
@@ -404,7 +408,7 @@ impl Worker {
 #[cfg(test)]
 impl Worker {
     /// A read, or else nothing at all.
-    pub(crate) fn issue(&mut self, now_ns: impl Fn() -> u64, max: usize) -> Vec<Read> { self.scan.enter(|shared| shared.issue(&now_ns, max, &mut self.ctx)) }
+    pub(crate) fn issue(&mut self, now_ns: impl Fn() -> u64, max: usize) -> Vec<Read> { self.scan.enter(|shared| shared.issue(&now_ns, max, true, &mut self.ctx)) }
 }
 
 impl Drop for Worker {
@@ -431,7 +435,7 @@ impl State {
         self.granted.add(grant);
         let candidates = match &task { Task::Batch(batch) => batch.candidates(), Task::Explore(_) | Task::Load => 0 };
         let work = if waiter.park() {
-            self.enqueue(at, matches!(task, Task::Explore(_)) && grant.goal == 0);
+            self.enqueue(at, matches!(task, Task::Explore(_)) && grant.allowed == 0);
             Work::Waiting(task)
         } else {
             Work::Parked(task, waiter)
@@ -444,6 +448,7 @@ impl State {
         self.frontier.remove(&at);
         self.ready.remove(&at);
         self.starved.remove(&at);
+        self.informed.remove(&at);
         self.granted.sub(entry.grant);
         self.finished -= entry.finished;
         Some(entry)
@@ -462,6 +467,7 @@ impl State {
         }
         self.frontier.clear();
         self.ready.clear();
+        self.informed.clear();
         self.starved.clear();
         (self.granted, self.finished) = (Grant::default(), 0);
         std::mem::take(&mut self.tasks).into_values().collect()
@@ -484,6 +490,7 @@ impl Shared {
             tasks: BTreeMap::new(),
             frontier: BTreeSet::new(),
             ready: BTreeSet::new(),
+            informed: BTreeSet::new(),
             starved: BTreeSet::new(),
             claimed: 0,
             exploring: (0, 0),
@@ -522,6 +529,7 @@ impl Shared {
             leaves_reopened: AtomicU64::new(0),
             opened: Mutex::default(),
             checked: AtomicU64::new(0),
+            is_informed: AtomicBool::new(false),
             loaded: None,
             state: Mutex::new(state),
         }
@@ -632,26 +640,32 @@ impl Shared {
         self.unlock(state, vec![]);
     }
 
-    /// The next reads, up to `max`, if there are some queued.
-    fn issue(self: &Arc<Self>, now_ns: Clock, max: usize, ctx: &mut ExecutionCtx) -> Vec<Read> {
+    /// The next reads, up to `max`, if there are some queued. With `optional`, also those that no batch or
+    /// refinement needs for sure.
+    fn issue(self: &Arc<Self>, now_ns: Clock, max: usize, optional: bool, ctx: &mut ExecutionCtx) -> Vec<Read> {
         if max == 0 || !self.reads.has_queued() {
             return vec![];
         }
         self.check_unissued(ctx);
         let gap = MAX_GAP.min(self.round_trip_bytes() as u64);
-        self.reads.take(max, gap, now_ns()).into_iter()
+        self.reads.take(max, gap, now_ns(), optional).into_iter()
             .map(|flight| Read { span: flight.span, flight: Some(flight), scan: WeakHandle::new(self) }).collect()
     }
 
     fn step(self: &Arc<Self>, now_ns: Clock, max_reads: usize, ctx: &mut ExecutionCtx, next: &mut Option<u64>) -> VortexResult<Progress> {
-        let reads = self.issue(now_ns, max_reads, ctx);
-        if let Some(read) = reads.first() {
+        // What has just arrived may make them unnecessary.
+        let holds = max_reads > 0 && self.is_informed.load(Acquire) && self.reads.has_queued();
+        let issued = |reads: Vec<Read>, next: &mut Option<u64>| {
             // If this thread does them now, their bytes are in its cache.
-            *next = read.flight.as_ref().map(|flight| flight.at);
-            return Ok(Progress::Reads(reads));
+            *next = reads.first()?.flight.as_ref().map(|flight| flight.at);
+            Some(Progress::Reads(reads))
+        };
+        if let Some(progress) = issued(self.issue(now_ns, max_reads, !holds, ctx), next) {
+            return Ok(progress);
         }
         let started = now_ns();
-        let progress = match self.claim(*next)? {
+        let progress = match self.claim(*next, holds)? {
+            Claim::Nothing(Progress::Idle) if holds => return Ok(issued(self.issue(now_ns, max_reads, true, ctx), next).unwrap_or(Progress::Idle)),
             Claim::Nothing(progress) => return Ok(progress),
             Claim::Explore { at, task, grant, head } => {
                 let result = task.run(self, grant, head, ctx);
@@ -673,7 +687,7 @@ impl Shared {
         Ok(progress)
     }
 
-    fn claim(&self, next: Option<u64>) -> VortexResult<Claim> {
+    fn claim(&self, next: Option<u64>, informed: bool) -> VortexResult<Claim> {
         // Outlives the lock.
         let mut evicted = vec![];
         let mut state = self.lock();
@@ -693,7 +707,7 @@ impl Shared {
                 Err(error) => { self.end_in(state, Err(error)); Progress::Continue }
             }));
         }
-        if let Some(claim) = self.work(&mut state, first, next, &mut evicted) {
+        if let Some(claim) = self.work(&mut state, first, next, informed, &mut evicted) {
             // There may be room for others to explore.
             if matches!(claim, Claim::Explore { .. }) {
                 self.unlock(state, vec![]);
@@ -711,11 +725,20 @@ impl Shared {
     }
 
     /// A task that can run now. Of batches in no particular order the one at `next` comes before others.
-    fn work(&self, state: &mut State, first: u64, next: Option<u64>, evicted: &mut Vec<Arc<Slot>>) -> Option<Claim> {
+    /// With `informed`, a task that something has arrived for comes first, if it has a grant or gets one.
+    fn work(&self, state: &mut State, first: u64, next: Option<u64>, informed: bool, evicted: &mut Vec<Arc<Slot>>) -> Option<Claim> {
         // Later stages first, because they are what makes room.
         if let Some((at, allowed)) = self.feeds(state, first, Some(evicted)) {
             let Some(Task::Batch(task)) = state.start(at, Grant { goal: 0, allowed }) else { unreachable!("starved") };
             return Some(Claim::Batch { at, task, allowed });
+        }
+        if informed && let Some(at) = state.informed.pop_first() {
+            self.is_informed.store(!state.informed.is_empty(), Release);
+            if state.ready.contains(&at) {
+                let grant = state.tasks[&at].grant;
+                let Some(Task::Explore(task)) = state.start(at, grant) else { unreachable!("informed") };
+                return Some(Claim::Explore { at, task, grant, head: at == first });
+            }
         }
         if let Some((at, grant)) = self.admits(state, first, Some(evicted)) {
             let Some(Task::Explore(mut task)) = state.start(at, grant) else { unreachable!("frontier") };
@@ -770,7 +793,7 @@ impl Shared {
         #[cfg(feature = "counters")]
         if is_claim && state.frontier.is_empty() { crate::counters::decision(0) }
         let at = *state.frontier.first()?;
-        let Entry { work: Work::Waiting(Task::Explore(task)), grant: before, .. } = &state.tasks[&at] else { unreachable!("frontier") };
+        let Work::Waiting(Task::Explore(task)) = &state.tasks[&at].work else { unreachable!("frontier") };
         let (link, workers) = (self.link(), self.workers());
         let need = task.need.max(state.window.region());
         let target = state.window.target(&link, workers);
@@ -785,8 +808,7 @@ impl Shared {
         let short = runway < target && !self.expects_enough(state);
         // Values kept for later make way for one region if memory is full. Reading further ahead than
         // that takes only what is free.
-        // What it waited for is here and counts by itself.
-        let used = self.used(state, need, evicted) + state.granted.allowed - before.allowed;
+        let used = self.used(state, need, evicted) + state.granted.allowed;
         let fits = state.starved.is_empty() && used.saturating_add(need) <= self.memory;
         self.target.store(target, Relaxed);
         self.batch_bytes.store(state.window.batch_bytes(&link, workers), Relaxed);
@@ -883,10 +905,10 @@ impl Shared {
         for task in explored.rest {
             state.insert(task.rows.start, Task::Explore(task), 0);
         }
-        if let Some((task, waiter, awaited)) = explored.waiting {
+        if let Some((task, waiter)) = explored.waiting {
             // A blocked child must not keep a worker's entire memory share while siblings can make
-            // progress, but what is on its way for it will need room.
-            let grant = if self.reads.lend.is_some() && self.independent() { Grant { goal: 0, allowed: awaited } } else { grant };
+            // progress. What is on its way for it counts by itself.
+            let grant = if self.reads.lend.is_some() && self.independent() { Grant::default() } else { grant };
             state.park(task.rows.start, Task::Explore(task), 0, grant, waiter);
         }
         let dropped = self.trim(&mut state);
@@ -1024,6 +1046,7 @@ impl Shared {
 
     /// Lets others know if there is something for them to do.
     fn unlock(&self, state: Guard<'_, State>, dropped: Dropped) {
+        self.is_informed.store(!state.informed.is_empty(), Release);
         // What is dropped makes room.
         let is_news = state.end.is_none() && (!dropped.is_empty() || !state.ready.is_empty() || state.tasks.first_key_value()
             .is_none_or(|(&first, entry)| matches!(entry.work, Work::Finished(_))
@@ -1092,7 +1115,10 @@ impl State {
                 continue;
             }
             let Work::Parked(task, _) = std::mem::replace(&mut entry.work, Work::Claimed) else { unreachable!("matched") };
-            let needs_grant = matches!(task, Task::Explore(_)) && entry.grant.goal == 0;
+            if matches!(task, Task::Explore(_)) {
+                self.informed.insert(waiter.at);
+            }
+            let needs_grant = matches!(task, Task::Explore(_)) && entry.grant.allowed == 0;
             entry.work = Work::Waiting(task);
             self.enqueue(waiter.at, needs_grant);
         }
@@ -1102,6 +1128,7 @@ impl State {
         self.frontier.remove(&at);
         self.ready.remove(&at);
         self.starved.remove(&at);
+        self.informed.remove(&at);
         let entry = self.tasks.get_mut(&at)?;
         self.granted.sub(entry.grant);
         self.granted.add(grant);

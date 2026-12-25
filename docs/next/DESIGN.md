@@ -124,7 +124,7 @@ enum Wanted { All, First(u64), Candidates(Vec<Advice>) }
 **A host** steps, performs the reads it is given, and waits when it is told `Idle`:
 
 1. Start listening for the notification.
-2. `step`. `max_reads` says how many reads this caller can start now. `step` does at most one batch of work, or returns reads. All of them are for one task, so a thread that performs them at once has the bytes that it goes on with.
+2. `step`. `max_reads` says how many reads this caller can start now. `step` does at most one batch of work, or returns reads. The most urgent task that needs them needs all of them, so a thread that performs them at once has bytes that it can go on with. Before reads that are not needed for sure, an exploring task runs that something has just arrived for, because it may make them unnecessary.
 3. On `Idle`, wait, unless a notification has come since 1. A worker that was idle while it could not start a read also steps when it can again.
 
 **Notification.** `Config::notify` has no argument and must reach every worker that listens. It is called without locks, whenever something can have changed for a worker that saw `Idle`. A host may merge several into one. A waiter that never comes back costs the others nothing, because nobody relies on it. Dropping a `Read` that may be the first failure notifies, so a host takes its reads out from under a lock that its notification needs before it drops them.
@@ -198,7 +198,7 @@ target = gain x min(CPU consumption rate, delivered bandwidth) x base latency
 
 It is one number, clamped by memory. Base latency is the mean over reads issued with the least on the way, without their transfer time, so our own queueing does not inflate it. Delivered bandwidth is the most that any read has seen in its lifetime. `Config.link` is the host's estimate of both, which measurements replace. It is required, because no rule can know a slow link before the first read returns. `LinkEstimate::LOCAL_DISK` and `LinkEstimate::OBJECT_STORE` are presets for a host that has not measured its own. Consumption starts at 0.3 bytes per nanosecond and worker, until something has been consumed. The target is at least one region per worker, of at least 256 KB each. Reading further ahead than this only lengthens the queue and adds waste. Speculative reads use spare capacity: they are issued only when required reads leave the pipe short of the target.
 
-The earliest live task may always proceed, so ordered output cannot deadlock. The budget is therefore soft by one task. It covers pending and opened bytes and the values of cells. Cells nobody is using give way when the next task needs the room. They are destroyed after the scan lock, because that may take long or wait for the host. An exploring task that waits gives back its share, except for the metadata on its way for it.
+The earliest live task may always proceed, so ordered output cannot deadlock. The budget is therefore soft by one task. It covers pending and opened bytes and the values of cells. Cells nobody is using give way when the next task needs the room. They are destroyed after the scan lock, because that may take long or wait for the host. The bytes of a cell count from when they are asked for. If the host lends bytes, an exploring task that waits gives back its share.
 
 ### Issuing reads
 

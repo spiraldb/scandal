@@ -18,7 +18,7 @@ fn complete(reads: &Arc<Reads>, flight: Flight, bytes: VortexResult<ByteBuffer>)
 }
 
 fn pump(reads: &Arc<Reads>, max: usize) {
-    for flight in (0..max).map_while(|_| reads.take(1, 0, 0).pop()) {
+    for flight in (0..max).map_while(|_| reads.take(1, 0, 0, true).pop()) {
         let bytes = answer(flight.span);
         complete(reads, flight, Ok(bytes));
     }
@@ -44,7 +44,7 @@ fn bytes_that_nobody_parses_are_not_pending() {
         let cell = Cell::with_likely(vec![metadata(0)], likely, |_| Ok(Step::Ready((), 8)));
         let slot = reads.cell(&cell.erase());
         ask(&reads, &slot, Class::Speculative, 0);
-        assert_eq!((reads.pending(), reads.reserved()), (bytes, 0));
+        assert_eq!((reads.pending(), reads.reserved()), (bytes, bytes));
         (0..2).for_each(|_| pump(&reads, 1));
         assert_eq!((reads.pending(), reads.reserved()), (0, bytes));
         // Someone wants it after all.
@@ -67,7 +67,7 @@ fn likely_bytes_that_are_needed_become_as_urgent_as_their_cell() {
     let other = reads.cell(&Cell::<()>::new(vec![metadata(900)], |_| unreachable!()).erase());
     ask(&reads, &other, Class::Required, 9);
     parse(&reads, &slot);
-    assert_eq!(reads.take(1, 0, 0)[0].span.offset, 500);
+    assert_eq!(reads.take(1, 0, 0, true)[0].span.offset, 500);
 }
 
 /// Reads, opens and settles until the slot is done or nothing moves.
@@ -78,7 +78,7 @@ fn finish(reads: &Arc<Reads>, slot: &Arc<Slot>, mut fail: impl FnMut() -> bool) 
         sweep.finish();
         let _ = sweep.open(|_| {});
         sweep.finish();
-        for read in reads.take(usize::MAX, 0, 0) {
+        for read in reads.take(usize::MAX, 0, 0, true) {
             let bytes = if fail() { Err(vortex_err!("injected")) } else { Ok(answer(read.span)) };
             complete(reads, read, bytes);
         }
@@ -144,7 +144,7 @@ fn a_failed_value_is_read_again_for_whoever_asks_next() {
 /// was for, after all.
 #[test]
 fn an_optional_read_that_failed_is_repeated_for_what_is_required() {
-    let fail = |reads: &Arc<Reads>| for read in reads.take(1, 0, 0) {
+    let fail = |reads: &Arc<Reads>| for read in reads.take(1, 0, 0, true) {
         complete(reads, read, Err(vortex_err!("injected")));
     };
     let pair = Cell::new(vec![metadata(0), metadata(5000)], |inputs| Ok(Step::Ready(inputs.bytes(0).clone(), 100)));
@@ -167,7 +167,7 @@ fn an_optional_read_that_failed_is_repeated_for_what_is_required() {
         ask(&reads, &leaf, Class::Speculative, 0);
         fail(&reads);
         ask(&reads, &leaf, Class::Required, 0);
-        assert_eq!(reads.take(1, 0, 0).len(), 1);
+        assert_eq!(reads.take(1, 0, 0, true).len(), 1);
     }
     let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
     let slot = reads.cell(&bytes.erase());
@@ -250,7 +250,7 @@ fn a_required_read_that_failed_is_not_repeated() {
     let cell = Cell::new(vec![metadata(5000), Need::Value(block(0).erase())], |_| Ok(Step::Ready((), 8)));
     let slot = reads.cell(&cell.erase());
     ask(&reads, &slot, Class::Required, 0);
-    let first = reads.take(1, 0, 0).remove(0);
+    let first = reads.take(1, 0, 0, true).remove(0);
     assert_eq!(first.span.offset, 0);
     complete(&reads, first, Err(vortex_err!("injected")));
     pump(&reads, 1);
@@ -277,7 +277,7 @@ fn an_optional_read_that_failed_may_be_lent_later() {
         if likely {
             pump(&reads, 1);
         }
-        let read = reads.take(1, 0, 0).remove(0);
+        let read = reads.take(1, 0, 0, true).remove(0);
         complete(&reads, read, Err(vortex_err!("injected")));
         is_here.store(lent, SeqCst);
         finish(&reads, &leaf, || false);
@@ -300,7 +300,7 @@ fn a_task_that_went_away_does_not_hide_the_next_one() {
     ask(&reads, &gone, Class::Required, 0);
     ask(&reads, &wanted, Class::Required, 1);
     drop(gone);
-    assert_eq!(reads.take(1, 0, 0).len(), 1);
+    assert_eq!(reads.take(1, 0, 0, true).len(), 1);
 }
 
 /// Its bytes were lent when the leaf was found, so it has had its inputs ever since.
@@ -313,7 +313,7 @@ fn an_optional_read_that_failed_before_the_first_use_is_repeated() {
     let (leaf, away) = Slot::leaf(&reads, &Arc::new(Plan::leaf(4, int(), leaf)), None);
     assert_eq!(away, 0);
     ask(&reads, &reads.cell(&cell.erase()), Class::Evidence, 0);
-    let read = reads.take(1, 0, 0).remove(0);
+    let read = reads.take(1, 0, 0, true).remove(0);
     complete(&reads, read, Err(vortex_err!("injected")));
     finish(&reads, &leaf, || false);
     assert!(leaf.value().is_ok());
@@ -336,4 +336,24 @@ fn nobody_is_woken_once_the_scan_is_closed() {
         drop(slot);
         assert!(!reads.has_woken(), "{before}");
     }
+}
+
+/// From when its bytes are asked for, whoever else needs it too, and whichever part of them comes first.
+#[test]
+fn metadata_on_its_way_is_charged_once() {
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
+    let index = block(1000);
+    let tables = [5000, 9000].map(|offset| reads.cell(&Cell::new(vec![metadata(offset), Need::Value(index.erase())], |_| Ok(Step::Ready((), 8))).erase()));
+    tables.iter().zip([0, 1]).for_each(|(table, at)| ask(&reads, table, Class::Evidence, at));
+    assert_eq!(reads.reserved(), 300);
+    let mut flights = reads.take(8, 0, 0, true);
+    let own = flights.iter().position(|flight| flight.span.offset == 5000).unwrap();
+    complete(&reads, flights.remove(own), Ok(ByteBuffer::zeroed(100)));
+    assert_eq!(reads.reserved(), 300, "the index is still missing");
+    flights.into_iter().for_each(|flight| complete(&reads, flight, Err(vortex_err!("injected"))));
+    assert_eq!(reads.reserved(), 200, "both tables, and not the index that failed");
+    drop(tables);
+    drop(reads.take(8, 0, 0, true));
+    (0..2).for_each(|_| drop(reads.trim(0, 0)));
+    assert_eq!((reads.reserved(), reads.pending()), (0, 0));
 }

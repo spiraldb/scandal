@@ -260,8 +260,8 @@ impl Reads {
     }
 
     /// The most urgent read, and up to `max` in all that the same task waits for. Each has its registered
-    /// neighbours with it, across gaps of up to `gap`.
-    pub fn take(&self, max: usize, gap: u64, now: u64) -> Vec<Flight> {
+    /// neighbours with it, across gaps of up to `gap`. Without `optional` only what is required.
+    pub fn take(&self, max: usize, gap: u64, now: u64, optional: bool) -> Vec<Flight> {
         let mut flights: Vec<Flight> = vec![];
         if !self.has_queued() {
             return flights;
@@ -270,8 +270,8 @@ impl Reads {
         let mut unused = vec![];
         let mut guard = lock(&self.inner, Operation::Issue);
         let inner = &mut *guard;
-        while flights.len() < max && !inner.closed && let Some(&(Urgency { at, .. }, seed)) = inner.queue.first() {
-            if flights.first().is_some_and(|first| first.at != at) {
+        while flights.len() < max && !inner.closed && let Some(&(Urgency { at, class }, seed)) = inner.queue.first() {
+            if !optional && class != Class::Required || flights.first().is_some_and(|first| first.at != at) {
                 break;
             }
             let (span, runs) = inner.group(seed, gap);

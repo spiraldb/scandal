@@ -27,7 +27,7 @@ pub struct Slot {
     outcome: OnceLock<VortexResult<Value>>,
     state: Mutex<State>,
     /// Bytes of a leaf's inputs, and then of the value. Counted against the memory limit once
-    /// `reserved`: a leaf from when it is asked for, and a cell from when it has bytes or a value.
+    /// `reserved`, from when it is asked for.
     weight: AtomicUsize,
     reserved: AtomicBool,
     /// Some batch will need it if its rows survive.
@@ -253,23 +253,20 @@ impl Slot {
     }
     pub fn is_claimed(&self) -> bool { self.claimed.load(Relaxed) }
     pub fn claim(&self) { self.claimed.store(true, Relaxed) }
-    /// Bytes on their way for a cell and for what it needs. They are reserved only when they are here.
-    pub fn awaited(self: &Arc<Self>, above: Option<&Above>) -> usize {
-        if self.is_done() || self.reserved.load(Relaxed) || above.is_some_and(|above| above.holds(self)) {
-            return 0;
-        }
-        let state = self.state.lock();
-        let slots: SmallVec<[Arc<Self>; 1]> = state.inputs.iter().filter_map(|dep| match dep { Dep::Slot(slot) => Some(Arc::clone(slot)), _ => None }).collect();
-        let pending = state.pending;
-        drop(state);
-        pending + slots.iter().map(|slot| slot.awaited(Some(&Above { slot: self, above }))).sum::<usize>()
-    }
     /// What asking for it would add to what is reserved.
     pub fn unreserved(&self) -> usize { if self.reserved.load(Relaxed) { 0 } else { self.weight() } }
 
     fn reserve(&self, tally: &mut Tally) {
         if !self.reserved.swap(true, Relaxed) {
             tally.reserved += self.weight() as isize;
+        }
+    }
+
+    /// Follows a change of what a cell is to be made from, which counts whether it is here or on its way.
+    /// A leaf counts for its declared bytes until it is open.
+    fn charge(&self, state: &State, tally: &mut Tally) {
+        if matches!(self.source, Source::Cell(_)) {
+            self.weigh(state.inputs.iter().chain(&state.likely).map(Dep::bytes).sum(), tally);
         }
     }
 
@@ -296,6 +293,7 @@ impl Slot {
             // What was only likely may have failed. It is read again if it is needed.
             if bytes.is_ok() { *here = Some(bytes) } else { tally.live -= state.likely.swap_remove(i - inputs).bytes() as isize }
             state.recount(tally);
+            self.charge(state, tally);
             return;
         }
         if let (Source::Cell(_), Err(error)) = (&self.source, &bytes) {
@@ -305,6 +303,7 @@ impl Slot {
             *here = Some(bytes);
             state.release(true);
             let gone = state.clear(false, tally);
+            self.charge(state, tally);
             drop(guard);
             drop(gone);
             self.reads.forget(self);
@@ -320,7 +319,6 @@ impl Slot {
             // Kept for whoever asks next, even if nobody gets to parse it, so it is no batch's runway.
             state.urgency = None;
             state.recount(tally);
-            self.weigh(state.inputs.iter().chain(&state.likely).map(Dep::bytes).sum(), tally);
             self.reads.keep(self);
         }
     }
@@ -348,6 +346,7 @@ impl Slot {
                     state.inputs.push(dep);
                 }
                 state.recount(&mut sweep.tally);
+                self.charge(&state, &mut sweep.tally);
                 state.waiters.clear();
                 return;
             }
@@ -371,7 +370,10 @@ impl Slot {
             sweep.made += weight;
         }
         if matches!(self.source, Source::Cell(_)) {
-            if weight.is_some() { self.reads.keep(self) } else { self.reads.forget(self) }
+            if weight.is_some() { self.reads.keep(self) } else {
+                self.weigh(0, &mut sweep.tally);
+                self.reads.forget(self);
+            }
         }
     }
 
@@ -391,7 +393,10 @@ impl Slot {
     /// other would otherwise stay for ever.
     pub fn abandon(&self) {
         let mut tally = Tally::default();
-        let gone = self.state.lock().abandon(&mut tally);
+        let mut state = self.state.lock();
+        let gone = state.abandon(&mut tally);
+        if !self.is_done() { self.charge(&state, &mut tally) }
+        drop(state);
         drop(gone);
         self.reads.count(tally);
     }
@@ -568,6 +573,7 @@ impl<'a> Sweep<'a> {
             }
         }
         state.recount(&mut self.tally);
+        slot.charge(state, &mut self.tally);
         if let Some(error) = state.failure() {
             if until == Until::Asked {
                 self.waiter.iter().for_each(Waiter::fail);
