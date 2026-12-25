@@ -200,7 +200,7 @@ impl Chunk {
             let page = raw.slice(at..at + head.len);
             match head.values {
                 Some(rows) => {
-                    pages.push(Page { start, rows: rows as usize, encoding: head.encoding, raw: page, data: OnceLock::new() });
+                    pages.push(self.data_page(start, rows, head.encoding, page)?);
                     start += u64::from(rows);
                 }
                 None => dictionary = Some(Arc::new(Dictionary::try_new(&page, self.data_start + at as u64, self.meta())?)),
@@ -233,6 +233,13 @@ impl Chunk {
         .ok_or_else(|| vortex_err!("Parquet column {} cannot be decoded", self.column.path()))
     }
 
+    /// The footer may not list the encoding of every page.
+    fn data_page(&self, start: u64, rows: u32, encoding: Encoding, raw: Bytes) -> VortexResult<Page> {
+        let known = self.layout.is_some_and(|layout| is_known_encoding(layout, encoding));
+        vortex_ensure!(known, "Parquet column {} has a page in {encoding}, which its footer does not list", self.column.path());
+        Ok(Page { start, rows: rows as usize, encoding, raw, data: OnceLock::new() })
+    }
+
     fn page_data<'a>(&self, page: &'a Page) -> VortexResult<&'a PageData> {
         if let Some(data) = page.data.get() {
             return Ok(data);
@@ -250,12 +257,17 @@ impl Chunk {
     }
 }
 
-/// If the footer does not list the encodings of data pages, RLE may mean levels or booleans.
-fn has_known_encodings(meta: &ColumnChunkMetaData, layout: PageLayout) -> bool {
-    let known = |encoding| match layout {
+/// Whether the page decoder knows it.
+fn is_known_encoding(layout: PageLayout, encoding: Encoding) -> bool {
+    match layout {
         PageLayout::Bool => encoding == Encoding::PLAIN,
         _ => is_supported_encoding(encoding),
-    };
+    }
+}
+
+/// If the footer does not list the encodings of data pages, RLE may mean levels or booleans.
+fn has_known_encodings(meta: &ColumnChunkMetaData, layout: PageLayout) -> bool {
+    let known = |encoding| is_known_encoding(layout, encoding);
     let mut pages = data_page_encodings(meta).peekable();
     if pages.peek().is_some() {
         return pages.all(known);
@@ -286,7 +298,7 @@ impl Codec for Chunk {
         let Some(rows) = head.values else { vortex_bail!("a Parquet dictionary page among data pages") };
         let listed = pages.rows(part as usize);
         vortex_ensure!(u64::from(rows) == listed.end - listed.start, "a Parquet page of {rows} rows is {listed:?} in the offset index");
-        let page = Page { start: 0, rows: rows as usize, encoding: head.encoding, raw, data: OnceLock::new() };
+        let page = self.data_page(0, rows, head.encoding, raw)?;
         let weight = self.page_data(&page)?.values.len();
         let dictionary = coded.then(|| inputs.value::<Dictionary>(1));
         Ok(Step::Ready(Arc::new(Values::Pages(vec![page], dictionary)), weight))

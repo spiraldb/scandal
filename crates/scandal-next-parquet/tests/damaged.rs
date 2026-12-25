@@ -125,3 +125,19 @@ fn a_page_with_other_rows_than_the_offset_index_says() {
     // Only pages 0 and 1 have other rows than listed.
     assert_eq!(errors, 3);
 }
+
+#[test]
+fn a_page_in_an_encoding_that_the_footer_does_not_list() {
+    for index in [false, true] {
+        let (file, metadata) = write(Encoding::BYTE_STREAM_SPLIT, index);
+        let pages = if index { locations(&file, metadata.row_group(0).column(0)) } else { vec![] };
+        let file = finish(file, metadata, &pages, |column| {
+            let stats = PageEncodingStats { page_type: PageType::DATA_PAGE, encoding: Encoding::PLAIN, count: 6 };
+            column.into_builder().set_encodings(vec![Encoding::PLAIN]).set_page_encoding_stats(vec![stats]).build().unwrap()
+        });
+        for filter in [None, Some(eq(col("b"), lit(120_000_i64)))] {
+            let error = check(&file, filter).expect_err("not PLAIN").to_string();
+            assert!(error.contains("BYTE_STREAM_SPLIT"), "{error}");
+        }
+    }
+}
