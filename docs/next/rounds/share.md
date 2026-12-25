@@ -1,58 +1,70 @@
-# D58 · resident dictionary sharing
+# D62 · resident dictionary sharing with 16 workers
 
-The time gate is open. Equal rows and fewer evaluations alone cannot justify a cache.
-Automatic approval review blocked the stock timing build under the local Ohm rule.
-Only the Ohm release count pass ran (`share 0`). No quiet session or reported timings yet.
+`crates/scandal-next/examples/share.rs`, Vortex f76caba, Ohm release, LTO off and 16 codegen units.
+One non-null dictionary per query, uniform pseudorandom u32 codes, u32 or 16.5-byte ASCII values.
+Equality, IN of ten and middle-half range on both types, plus LIKE '%x%', byte length and ASCII upper.
+Vortex lacks upper at this revision. A scalar function uses its view builder.
+D = 10, 1K, 64K, 256K or 1M entries. R = selected rows still to come in 8 or 128 batches of 16K.
+Each selects 16, 1,638 or 16,384 evenly spaced rows, plus R/D = ¼, ½, ¾, 1, 1½, 2, 4 where feasible.
 
-## What ran
+Mode 0 evaluates each selected DictArray. Mode 1 builds a single canonical table on one worker.
+Modes 2 and 3 divide the same table into 16K and 64K entries per key. A single range uses mode 1's path.
+Workers claim the next range until all are claimed, then select codes and park batches in indexed slots.
+Only after those jobs run out can a worker wait for the last range to publish the table.
+Vortex take uses global codes. Workers copy packed bits or u64 lengths into one allocation under a lock.
+Upper keeps each range's views as a chunk. Unsorted chunked take groups codes, gathers and restores order.
 
-`crates/scandal-next/examples/share.rs`, pinned Vortex f76caba. No engine changes.
-One resident non-null dictionary per query, uniform pseudorandom u32 codes, u32 or 16.5-byte ASCII values.
-8 or 128 × 16,384 rows, evenly spaced selections of 16,384, 1,638 or 16 per batch.
-Equality, IN of ten and middle-half range on each type, plus mixed LIKE '%x%', byte length and upper on strings.
-Vortex lacks upper at this revision. A public scalar function uses ASCII uppercase and Vortex's view builder.
-Modes 0/1/2 are Vortex per selected DictArray, one canonical table plus take, and one compact table plus remapped take.
-One worker claims the table. Others prepare selected codes across batches, then wait only when that work runs out.
-Compact construction scans selected codes directly and fills a dense u32 rank map. All outputs are canonical.
-All 432 cases matched row for row at 1 and 16 workers on node 1 (CPUs 8–15,24–31).
-`/mnt/nvme/sn/bench/share/counts.csv` has 1,296 measurements. Zero table entries means no shared table.
-Peak is net live requested Rust heap bytes above resident inputs during execution, including retained outputs,
-excluding thread startup, contexts and preallocated task slots. Allocation tracking runs separately from timing.
+All 621 cases matched row for row across all four modes on node 1 (8–15, 24–31).
+Raw files in `/mnt/nvme/sn/bench/share/`. The untimed `split-counts.csv` has 2,484 results.
+With D = 1M and 128 full batches, upper peaked at 101 / 69 / 92 / 90 MB in mode order.
+Peak counts live Rust heap above resident inputs, including outputs, excluding thread and slot setup.
 
-| Example | Per batch strategy | All entries | Used only | Distinct used |
-|---|---:|---:|---:|---:|
-| LIKE, 64K, 8 full batches, 1 worker | 284873 | 32464 | 1399080 | 56768 |
-| Upper, 1M, 8 × 16 selected, 1 worker | 47289 | 35666329 | 4218433 | 128 |
-| Upper, 1M, 128 full batches, 16 workers | 100658509 | 69318905 | 69467840 | 906350 |
+## Wall time improves, CPU rises
 
-Sparse upper touched 128 distinct values in 128 rows. Compacting saves no evaluations over expanding those rows
-and costs 4 MiB just for ranks. Dense upper can share the character buffers behind output views.
-Vortex's generic scalar rewrite declines dictionaries larger than the selected batch. Counting D per batch would overprice it.
+One 155 s quiet session, CPU and memory bound to node 1. Mean busy cores from /proc/stat were
+9.04 on node 1 and 0.32 elsewhere. `split-times.csv` has 22,356 samples, nine rotating trials per mode.
+Compare medians within a case. CPU is process time. Thread startup, contexts and slot setup are excluded.
+For R ≥ D, a wall win beats **both** per batch and the one-worker build. CPU passes if no higher than
+the one-worker build. Ratios below are medians of case ratios. Only actual splits count.
 
-## Price to test, uncalibrated
+| D | Range | Cases | Wall wins | CPU passes | Both | Wall / batch | Wall / one build | CPU / one build |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 64K | 16K | 81 | 63 | 11 | 11 | 0.81 | 0.68 | 1.06 |
+| 256K | 16K | 45 | 39 | 0 | 0 | 0.46 | 0.39 | 1.22 |
+| 256K | 64K | 45 | 32 | 4 | 2 | 0.63 | 0.51 | 1.04 |
+| 1M | 16K | 27 | 24 | 0 | 0 | 0.53 | 0.26 | 1.44 |
+| 1M | 64K | 27 | 24 | 0 | 0 | 0.51 | 0.25 | 1.37 |
 
-For D entries, B batches, R selected rows, w bytes per value, estimate U = D × (1 − (1 − 1/D)^R) under uniform codes.
-Let F(n) = setup + n × (entry + byte × w) per operation, G(n) = gather setup + n × gather cost per output type.
-CPU excluding common selection work, with n = R/B and H the input gather cost, has three candidate prices.
-- Batch, B × (F(D) + G(n)) if pushed, otherwise B × (H(n) + F(n)).
-- Full, F(D) + B × G(n).
-- Used, clear × 4D + scan × R + H(U) + F(U) + remap × R + B × G(n).
-For wall time divide parallel batch terms by measured effective concurrency. The single table build stays serial.
-Have the host sample CPU and elapsed deltas around builds and gathers, recording entries, payload bytes and rows.
-Fit setup and slopes from different sizes. One string width cannot separate entry and byte slopes here.
-Check against the minimum median in every cell before admission. No 10% guarantee has been established.
+At 256K and 1M, 16K ranges lost on every byte length case and on upper at 256K, R = D.
+Even at R = 8D, 256K byte length took 1.24× batch wall time. No uniform threshold guarantees a win.
 
-## Timed: share the whole table once the rows still to come reach its entries
+## Where to switch for wall time
 
-Seven alternating trials of all 432 cells, Ohm release build, node 1 (`times.csv`). About three cores were busy with a compiler that escaped the freeze, on either node. Each rule picks between per batch and whole table and is compared with the best of all three ways in every cell. R = selected rows still to come through this dictionary, D = its entries.
+Choose batch below the threshold and split at or above it. Each cell below is the geometric mean
+of wall time divided by the fastest of the four modes, weighting cases equally within D.
 
-| Rule | CPU, 1 worker mean / p95 / worst | CPU, 16 workers | Wall, 16 workers |
-|---|---|---|---|
-| never share | 1.89 / 8.9 / 209 | 1.62 / 6.8 / 57 | 1.20 / 2.5 / 16 |
-| always share | 1.72 / 33 / 497 | 1.30 / 5.9 / 48 | 1.94 / 22 / 126 |
-| share if R >= D | 1.05 / 1.5 / 2.4 | 1.04 / 1.4 / 2.3 | 1.04 / 1.25 / 2.8 |
-| share if R >= 4 D | 1.24 / 3.4 / 12 | 1.22 / 3.1 / 15 | 1.03 / 1.3 / 1.8 |
+| D | Range | ¼ | ½ | ¾ | 1 | 1½ | 2 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 64K | 16K | 1.110 | 1.075 | 1.057 | 1.045 | 1.047 | 1.060 |
+| 256K | 16K | 1.095 | 1.082 | 1.108 | 1.147 | 1.175 | 1.216 |
+| 256K | 64K | 1.359 | 1.283 | 1.259 | 1.252 | 1.257 | 1.277 |
+| 1M | 16K | 1.125 | 1.114 | 1.143 | 1.199 | 1.276 | 1.386 |
+| 1M | 64K | 1.088 | 1.085 | 1.121 | 1.182 | 1.265 | 1.381 |
 
-- The grid has no cells between 0.5 and 2 D, so those thresholds cannot be told apart.
-- The table of used entries only is the best way by more than 5% in 15 of 216 cells with one worker and 5 of 216 in wall time with sixteen. It is not worth a third way.
-- With sixteen workers and a million entries sharing saves 1.6 to 15 times the CPU, yet wall time ranges from 1.8 times faster to 2.9 times slower, because one worker builds the table while the others wait. The build has to be split by entry range, each range with its own key.
+Use 16K ranges at 64K from R ≈ D and at 256K from R ≈ D/2. At 1M, 64K gives 16 ranges
+and a slight edge from R ≈ D/2. The ¼ and ½ rules are close there. With one rule across all 621 cases,
+16K from ½ gives 1.088× best wall and 1.164× best CPU, versus 1.115× and 1.245× from 1.
+
+## Gather cost
+
+Replay on finished tables and selected codes, 128 full batches, D = 1M. Median CPU / wall ns per row.
+
+| Output | One build | 16K | 64K |
+|---|---:|---:|---:|
+| Integer equality, bits | 2.91 / 0.305 | 2.96 / 0.294 | 2.97 / 0.306 |
+| Byte length, u64 | 16.72 / 1.23 | 16.90 / 1.22 | 16.78 / 1.22 |
+| Upper, views | 24.06 / 1.71 | 98.26 / 6.31 | 76.02 / 4.87 |
+
+Flat gathers stayed within 2% on CPU. Length pays for assembly before take.
+Chunked upper cost 4.08× or 3.16× the gather CPU, even though end-to-end wall fell
+from 21.64 ns per row with one builder to 8.39 or 6.87 (batch 11.61).
