@@ -2,6 +2,9 @@
 
 use std::sync::Arc;
 
+use arrow_schema::SchemaRef;
+use parquet::arrow::{ProjectionMask, parquet_to_arrow_schema_by_columns};
+use scandal_parquet::metadata::arrow_schema_to_vortex_dtype;
 use scandal::plan::FieldOrdinal;
 use scandal_next::condition::ZoneTable;
 use scandal_next::plan::{Cell, Children, Evidence, FieldPath, Plan};
@@ -10,23 +13,56 @@ use vortex_error::{VortexExpect, VortexResult, vortex_ensure, vortex_err};
 
 use crate::chunk::Chunk;
 use crate::footer::Footer;
+use crate::nested;
 use crate::pages;
 use crate::stats;
 
 pub(crate) struct File {
     footer: Arc<Footer>,
+    dtype: DType,
+    projection: Option<Projection>,
     /// Row groups that have rows.
     groups: Vec<usize>,
     row_ends: Arc<[u64]>,
 }
 
-/// Columns are flat, so only fields of the root have evidence.
+/// The file's physical ordinals survive pruning, even through a list of structs.
+struct Projection {
+    schema: SchemaRef,
+    roots: Vec<usize>,
+    leaves: Vec<Vec<usize>>,
+}
+
+impl Projection {
+    fn new(footer: &Footer, selected: &[usize]) -> VortexResult<Self> {
+        let meta = footer.metadata.file_metadata();
+        let desc = meta.schema_descr();
+        vortex_ensure!(selected.iter().all(|&i| i < desc.num_columns()), "invalid Parquet leaf ordinal");
+        let mask = ProjectionMask::leaves(desc, selected.iter().copied());
+        let mut roots = Vec::new();
+        let mut leaves = Vec::new();
+        for root in 0..footer.schema.arrow_schema().fields().len() {
+            let range = footer.schema.leaf_range(FieldOrdinal(root)).vortex_expect("root field");
+            let included: Vec<_> = range.filter(|&i| mask.leaf_included(i)).collect();
+            if !included.is_empty() {
+                roots.push(root);
+                leaves.push(included);
+            }
+        }
+        let schema = parquet_to_arrow_schema_by_columns(desc, mask, meta.key_value_metadata())
+            .map_err(|e| vortex_err!("{e}"))?;
+        vortex_ensure!(schema.fields().len() == roots.len(), "invalid nested projection");
+        Ok(Self { schema: Arc::new(schema), roots, leaves })
+    }
+}
+
+/// Only flat fields of the root have evidence.
 fn root_field(path: &FieldPath) -> Option<FieldOrdinal> {
     if let [field] = path { Some(*field) } else { None }
 }
 
 impl File {
-    pub fn plan(footer: Arc<Footer>) -> VortexResult<Arc<Plan>> {
+    pub fn plan(footer: Arc<Footer>, selected: Option<&[usize]>) -> VortexResult<Arc<Plan>> {
         let (mut groups, mut row_ends, mut rows) = (vec![], vec![], 0);
         for (ordinal, group) in footer.metadata.row_groups().iter().enumerate() {
             let n = u64::try_from(group.num_rows()).map_err(|_| vortex_err!("negative Parquet row count"))?;
@@ -36,8 +72,12 @@ impl File {
                 groups.push(ordinal);
             }
         }
-        let dtype = footer.schema.vortex_dtype().clone();
-        let file = Arc::new(File { footer, groups, row_ends: row_ends.into() });
+        let projection = selected.map(|s| Projection::new(&footer, s)).transpose()?;
+        let dtype = match &projection {
+            Some(p) => arrow_schema_to_vortex_dtype(&p.schema, &footer.session)?,
+            None => footer.schema.vortex_dtype().clone(),
+        };
+        let file = Arc::new(File { footer, groups, row_ends: row_ends.into(), dtype: dtype.clone(), projection });
         let children = Arc::clone(&file);
         let children = Children::new(move |group| Ok(children.group(group)));
         let plan = Plan::concat(dtype, Arc::clone(&file.row_ends), children);
@@ -46,25 +86,36 @@ impl File {
 
     /// Statistics of every row group. They are in the footer, so there is nothing to load.
     fn zones(&self, field: FieldOrdinal) -> Option<Cell<ZoneTable>> {
+        let field = self.projection.as_ref().map_or(field, |p| FieldOrdinal(p.roots[field.0]));
         stats::groups(&self.footer, field, Arc::clone(&self.row_ends)).ok().flatten().map(Cell::ready)
     }
 
-    fn group(&self, group: usize) -> Arc<Plan> {
+    fn group(self: &Arc<Self>, group: usize) -> Arc<Plan> {
         let rows = self.row_ends[group] - group.checked_sub(1).map_or(0, |before| self.row_ends[before]);
-        let (footer, ordinal) = (Arc::clone(&self.footer), self.groups[group]);
-        let fields = Children::new(move |field| column_chunk(&footer, ordinal, field).map(Arc::new));
-        Arc::new(Plan::structure(rows, self.footer.schema.vortex_dtype().clone(), fields, None, None))
+        let file = self.clone();
+        let fields = Children::new(move |field| file.column(file.groups[group], field).map(Arc::new));
+        Arc::new(Plan::structure(rows, self.dtype.clone(), fields, None, None))
+    }
+
+    fn column(&self, group: usize, field: usize) -> VortexResult<Plan> {
+        let dtype = self.dtype.as_struct_fields().field_by_index(field).vortex_expect("root field");
+        let original = self.projection.as_ref().map_or(field, |p| p.roots[field]);
+        let leaves = self.footer.schema.leaf_range(FieldOrdinal(original)).vortex_expect("root field");
+        let arrow = &self.footer.schema.arrow_schema().fields()[original];
+        if arrow.data_type().is_nested() {
+            return match &self.projection {
+                Some(p) => nested::plan(&self.footer, group, p.schema.fields()[field].clone(), dtype, &p.leaves[field]),
+                None => nested::plan(&self.footer, group, arrow.clone(), dtype, &leaves.collect::<Vec<_>>()),
+            };
+        }
+        vortex_ensure!(leaves.len() == 1, "invalid flat Parquet field {}", arrow.name());
+        column_chunk(&self.footer, group, original, leaves.start, dtype)
     }
 }
 
 /// What evidence and leaves share is declared by the plan of the chunk.
-fn column_chunk(footer: &Arc<Footer>, group: usize, field: usize) -> VortexResult<Plan> {
-    let DType::Struct(fields, _) = footer.schema.vortex_dtype() else { unreachable!("a file is a struct") };
-    let name = fields.names().get(field).vortex_expect("a field of the root");
-    let dtype = fields.field_by_index(field).vortex_expect("a field of the root");
-    let leaves = footer.schema.leaf_range(FieldOrdinal(field)).unwrap_or(0..0);
-    vortex_ensure!(leaves.len() == 1 && !dtype.is_nested(), "Parquet column {name} is nested, which is not supported");
-    let chunk = Arc::new(Chunk::try_new(footer, group, leaves.start, dtype)?);
+fn column_chunk(footer: &Arc<Footer>, group: usize, field: usize, leaf: usize, dtype: DType) -> VortexResult<Plan> {
+    let chunk = Arc::new(Chunk::try_new(footer, group, leaf, dtype)?);
     let index = pages::index(&chunk)?;
     let page_zones = index.as_ref().map(|index| stats::pages(&chunk, FieldOrdinal(field), index)).transpose()?.flatten();
     let refine = index.as_ref().filter(|_| chunk.has_page_decoder()).map(|index| pages::refine(&chunk, index));
