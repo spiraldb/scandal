@@ -58,4 +58,7 @@ The choice follows the clock, so instructions differ from run to run, and one ru
 
 ## Verification
 
-VERIFY
+- Rows are equal by hash to those of the old code for all seven cases, with 1 and 8 workers.
+- Crate tests: only `a_chunk_that_describes_itself` fails, as before.
+- Oracle: see the end of this file for what had finished.
+
