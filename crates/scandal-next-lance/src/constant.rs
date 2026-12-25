@@ -8,7 +8,7 @@ use lance_encoding::compression::{BlockDecompressor, DecompressionStrategy, Defa
 use lance_encoding::data::{AllNullDataBlock, BlockInfo, DataBlock, FixedWidthDataBlock, VariableWidthBlock};
 use lance_encoding::decoder::PageInfo;
 use lance_encoding::format::metadata::ConstantLayout;
-use scandal_next::plan::{Bound, Cell, Codec, Evidence, Opening, Plan, Run, Span, Step};
+use scandal_next::plan::{Bound, Cell, Codec, Evidence, Opening, ColumnPlan as Plan, Run, Span, Step};
 use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::{VortexResult, vortex_ensure};
@@ -108,7 +108,7 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &ConstantLayout) -> V
     let strategy = DefaultDecompressionStrategy::default();
     let encoding = levels.and(layout.def_compression.as_ref()).map(|encoding| strategy.create_block_decompressor(encoding)).transpose().map_err(external)?;
     let codec = Arc::new(Constant { pages: pages.clone(), rows: page.num_rows, encoding });
-    let plan = Plan::leaf(page.num_rows, pages.dtype.clone(), codec.leaf(0, (levels, value.clone())));
+    let plan = Plan::leaf(page.num_rows, codec.leaf(0, (levels, value.clone())));
     Ok(match value {
         Some(value) => plan.with_evidence(Evidence::values(value)),
         None => plan,

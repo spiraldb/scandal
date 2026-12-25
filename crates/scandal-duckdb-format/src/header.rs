@@ -23,6 +23,8 @@ pub const INVALID_INDEX: u64 = u64::MAX;
 /// Sentinel `block_id_t` (`i64`) marking an in-memory / constant / absent block (`-1`).
 pub const INVALID_BLOCK_ID: i64 = -1;
 
+pub(crate) const STANDARD_VECTOR_SIZE: usize = 2048;
+
 const MAGIC_BYTES: &[u8; 4] = b"DUCK";
 const VERSION_NUMBER_LOWER: u64 = 64;
 const VERSION_NUMBER_UPPER: u64 = 69;
@@ -123,8 +125,12 @@ impl DatabaseHeader {
         );
         let mut vector_size = read_u64_le(p, 40)?;
         if vector_size == 0 {
-            vector_size = 2048;
+            vector_size = STANDARD_VECTOR_SIZE as u64;
         }
+        vortex_ensure!(
+            vector_size == STANDARD_VECTOR_SIZE as u64,
+            "Unsupported DuckDB vector size {vector_size} (expected {STANDARD_VECTOR_SIZE})"
+        );
         let serialization_version = read_u64_le(p, 48)?;
 
         Ok(Self {
@@ -289,4 +295,20 @@ pub(crate) fn read_u64_le(buf: &[u8], offset: usize) -> VortexResult<u64> {
 fn parse_cstr_field(bytes: &[u8]) -> String {
     let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     String::from_utf8_lossy(&bytes[..len]).into_owned()
+}
+
+#[test]
+fn database_header_vector_size() {
+    for size in [0_u64, 2048, 1024] {
+        let mut page = [0; FILE_HEADER_SIZE];
+        page[48..56].copy_from_slice(&size.to_le_bytes());
+        let checksum = DuckDbChecksum::compute(&page[8..]);
+        page[..8].copy_from_slice(&checksum.to_le_bytes());
+        let header = DatabaseHeader::parse(&page, 4096);
+        if size == 1024 {
+            assert!(header.is_err(), "{header:?}");
+        } else {
+            assert_eq!(header.unwrap().vector_size, 2048);
+        }
+    }
 }

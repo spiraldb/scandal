@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use arrow_array::*;
 use arrow_schema::{DataType, Field, Schema};
-use scandal_next::plan::{Cell, Input, Inputs, Need, Plan, Shape, Step};
+use scandal_next::plan::{AnyCell, Input, Inputs, Need, Plan, Shape, Step};
 use vortex_buffer::ByteBuffer;
 use lance_file::version::ConcreteFileVersion;
 use scandal_next_lance::open;
@@ -78,6 +78,7 @@ fn matches_what_was_written() {
             settings: (0..batch.num_columns()).map(|_| settings(&mut rng)).collect(),
         };
         let file = write(&batch, &options);
+        common::audit(open, &file, &batch, &session, seed);
         layouts(&file, &mut seen);
         for _ in 0..4 {
             let filter = (rng.below(8) > 0).then(|| predicate(&mut rng, &batch, &session, 2));
@@ -113,6 +114,7 @@ fn vectors() {
         let batch = RecordBatch::try_from_iter_with_nullable([("id", ids, false), ("vector", vectors, true)]).unwrap();
         for version in [ConcreteFileVersion::V2_1, ConcreteFileVersion::V2_2] {
             let file = write(&batch, &Options { version, rows: 1000, page: 8 << 20, settings: vec![] });
+            common::audit(open, &file, &batch, &session, 0);
             for filter in [None, Some(gt(col("id"), lit(2_500_i64))), Some(vortex_expr::eq(col("id"), lit(1234_i64)))] {
                 let want = expected(&batch, filter.as_ref(), &[1], &session);
                 let (got, _) = scan(&mut rng, open, &file, filter.as_ref(), &[1], &session).unwrap();
@@ -152,6 +154,7 @@ fn held_tail_serves_pages() {
     let session = session();
     for rows in [4, 9] {
         let (batch, file) = zipped(rows);
+        common::audit(open, &file, &batch, &session, 0);
         let want = expected(&batch, None, &[0], &session);
         let (got, stats) = scan(&mut Rng(0), open, &file, None, &[0], &session).unwrap();
         assert!(same_rows(&concat(got, &want, &session), &want));
@@ -177,8 +180,7 @@ fn zipped(rows: usize) -> (RecordBatch, bytes::Bytes) {
 fn damaged_full_zip_run() {
     let (_, file) = zipped(4);
     // Force refinement independently of scan policy. Replace just the index at its input.
-    let resolve = |cell: &Cell<Arc<Plan>>| {
-        let cell = cell.erase();
+    let resolve = |cell: std::sync::Arc<dyn AnyCell>| {
         let mut inputs = vec![];
         let mut needs = cell.inputs().to_vec();
         loop {
@@ -188,27 +190,25 @@ fn damaged_full_zip_run() {
                 inputs.push(Input::Bytes(ByteBuffer::from(file.slice(start..start + span.len as usize))));
             }
             match cell.parse(&Inputs(&inputs)).unwrap() {
-                Step::Ready(plan, _) => break plan.downcast_ref::<Arc<Plan>>().unwrap().clone(),
+                Step::Ready(plan, _) => break plan,
                 Step::More(more) => needs = more,
             }
         }
     };
-    let root = resolve(&open(0, file.len() as u64, &session()));
-    let Some(Shape::Struct { fields, .. }) = &root.shape else { unreachable!() };
-    let column = resolve(fields.get(0).unwrap().refine.as_ref().unwrap());
-    let Some(Shape::Concat { children, .. }) = &column.shape else { unreachable!() };
-    let page = children.get(0).unwrap();
-    let refine = page.refine.as_ref().unwrap().erase();
+    let root = resolve(open(0, file.len() as u64, &session()).erase()).downcast::<Arc<Plan>>().unwrap();
+    let column = resolve(root.field(0).unwrap().refinement().unwrap().erase()).downcast::<Arc<Plan<false>>>().unwrap();
+    let page = column.get(0).unwrap();
+    let refine = page.refinement().unwrap().erase();
     let [Need::Bytes(index)] = refine.inputs() else { unreachable!() };
     let width = index.len as usize / 5;
     let offsets = [0u64, 10000, 14000, 20000, 40000];
     let bad: Vec<_> = offsets.iter().flat_map(|v| v.to_le_bytes().into_iter().take(width)).collect();
     let Step::Ready(plan, _) = refine.parse(&Inputs(&[Input::Bytes(ByteBuffer::from(bad))])).unwrap() else { unreachable!() };
-    let plan = plan.downcast_ref::<Arc<Plan>>().unwrap();
-    let Some(Shape::Concat { children, row_ends }) = &plan.shape else { unreachable!() };
+    let plan = plan.downcast_ref::<Arc<Plan<false>>>().unwrap();
+    let Shape::Concat { row_ends, .. } = plan.shape() else { unreachable!() };
     assert_eq!(&**row_ends, &[3, 4]);
-    let last = children.get(1).unwrap();
-    let Some(Shape::Leaf(leaf)) = &last.shape else { unreachable!() };
+    let last = plan.get(1).unwrap();
+    let Shape::Leaf(leaf, _) = last.shape() else { unreachable!() };
     let [Need::Bytes(span)] = leaf.inputs() else { unreachable!() };
     let start = span.offset as usize;
     let data = file.slice(start..start + span.len as usize);

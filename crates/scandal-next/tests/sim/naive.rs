@@ -47,7 +47,7 @@ struct State {
     /// By address, which the cell keeps unique.
     values: HashMap<usize, (Arc<dyn AnyCell>, Value)>,
     /// By the address of the parent, because a second call may return other cells.
-    children: HashMap<(usize, usize), Arc<Plan>>,
+    children: HashMap<(usize, usize), Value>,
     /// By their bytes, because plans may be built anew.
     opened: HashMap<Span, Opened>,
     end: Option<VortexResult<()>>,
@@ -111,11 +111,10 @@ fn check_proofs(
     for (base, tables) in &found.zones {
         let paths: Vec<Path> = tables.iter().map(|(f, _)| (&path(*f)[..]).into()).collect();
         let tables: Vec<_> = paths.iter().zip(tables).map(|(path, (_, t))| (path, &**t)).collect();
-        let proof = condition.prove(&tables, ctx)?;
+        let proof = condition.prove(0..tables.iter().filter_map(|(_, t)| t.row_ends().last().copied()).max().unwrap_or(0), &tables, ctx)?;
         for (&row, hit) in rows.iter().zip(mask.iter()) {
             let Some(row) = found.addresses[row].checked_sub(*base) else { continue };
-            assert!(!(hit && proof.proven_false.contains(row)), "row {row} proven false: {}", condition.expr());
-            assert!(hit || !proof.proven_true.contains(row), "row {row} proven true: {}", condition.expr());
+            assert!(proof.permits(row, hit), "row {row} decided incorrectly: {}", condition.expr());
         }
     }
     for (span, field, array) in &found.values {
@@ -127,14 +126,12 @@ fn check_proofs(
         if condition.decided_by().is_none_or(|decides| decides[..] != path(*field)) {
             continue;
         }
-        let not_null = held.iter().all(Option::is_some);
-        for not_null in [false, not_null] {
-            let proof = condition.prove_values(array, not_null, span.end - span.start, ctx)?;
-            for (&row, hit) in rows.iter().zip(mask.iter()).filter(|(row, _)| rows_held.contains(row)) {
-                let at = found.addresses[row] - span.start;
-                assert!(!(hit && proof.proven_false.contains(at)), "row {row} proven false by values: {}", condition.expr());
-                assert!(hit || !proof.proven_true.contains(at), "row {row} proven true by values: {}", condition.expr());
+        let proof = condition.prove_values(span.clone(), array, ctx)?;
+        for (&row, hit) in rows.iter().zip(mask.iter()).filter(|(row, _)| rows_held.contains(row)) {
+            if found.table.value(*field, row).is_some() {
+                assert!(proof.permits_value(found.addresses[row], hit), "wrong implication on value at {row}: {}", condition.expr());
             }
+            assert!(proof.permits(found.addresses[row], hit), "row {row} decided incorrectly by values: {}", condition.expr());
         }
     }
     Ok(())
@@ -197,35 +194,34 @@ impl State {
         Ok(self.cell(&cell.erase())?.map(|v| v.downcast().expect("cell type")))
     }
 
-    fn child(&mut self, plan: &Plan, children: &Children, i: usize) -> VortexResult<Arc<Plan>> {
-        let key = (std::ptr::from_ref(plan) as usize, i);
+    fn child<const R: bool>(&mut self, key: (usize, usize), get: impl FnOnce() -> VortexResult<Arc<Plan<R>>>) -> VortexResult<Arc<Plan<R>>> {
         if !self.children.contains_key(&key) {
-            self.children.insert(key, children.get(i)?);
+            self.children.insert(key, get()?);
         }
-        Ok(Arc::clone(&self.children[&key]))
+        Ok(self.children[&key].clone().downcast().unwrap())
     }
 
-    fn walk(&mut self, plan: &Plan, base: u64, of: Of, fine: bool, out: &mut Found, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+    fn walk<const R: bool>(&mut self, plan: &Plan<R>, base: u64, of: Of, fine: bool, out: &mut Found, ctx: &mut ExecutionCtx) -> VortexResult<()> {
         // Fields as the node sees them.
         let (dtype, above) = match of {
-            Of::Field(None) => (nullable_root_dtype(plan.dtype.is_nullable()), vec![]),
+            Of::Field(None) => (root_dtype(), vec![]),
             Of::Field(Some(field)) => (field_dtype(field), path(field)),
             Of::Validity(field) => (column_dtype(field), vec![]),
         };
-        assert_eq!(plan.dtype, dtype);
+        assert_eq!(plan.dtype(), &dtype);
         let seen = |field: usize| Some((field, path(field).strip_prefix(&above[..])?.to_vec()));
         let paths: Vec<_> = (0..LEAVES).filter(|_| matches!(of, Of::Field(_))).filter_map(seen).collect();
-        if let Some(Shape::Struct { deletes: Some(cell), .. }) = &plan.shape {
+        if let Shape::Struct { deletes: Some(cell), .. } = plan.shape() {
             assert!(matches!(of, Of::Field(None)), "deletes below a struct field");
             match self.typed(cell)? {
                 Some(rows) => {
-                    assert!(rows.bounds().is_none_or(|b| b.end <= plan.rows));
+                    assert!(rows.bounds().is_none_or(|b| b.end <= plan.rows()));
                     out.deleted = out.deleted.union(&rows.shifted_forward(base)?);
                 }
                 None => out.complete = false,
             }
         }
-        for evidence in &plan.evidence {
+        for evidence in plan.evidence() {
             let paths = paths.clone();
             let zones = match evidence {
                 Evidence::Zones(zones) => zones,
@@ -234,7 +230,7 @@ impl State {
                         let Some(cell) = values(&path) else { continue };
                         assert!(Arc::ptr_eq(&cell.erase(), &values(&path).unwrap().erase()), "stable cells");
                         match self.typed(&cell)? {
-                            Some(array) => out.values.push((base..base + plan.rows, f, array)),
+                            Some(array) => out.values.push((base..base + plan.rows(), f, array)),
                             None => out.complete = false,
                         }
                     }
@@ -248,7 +244,7 @@ impl State {
                 assert!(Arc::ptr_eq(&cell.erase(), &zones(&path).unwrap().erase()), "stable cells");
                 match self.typed(&cell)? {
                     Some(table) => {
-                        assert_eq!(table.row_ends().last().copied().unwrap_or(0), plan.rows);
+                        assert_eq!(table.row_ends().last().copied().unwrap_or(0), plan.rows());
                         tables.push((f, table));
                     }
                     None => out.complete = false,
@@ -256,13 +252,13 @@ impl State {
             }
             out.zones.push((base, tables));
         }
-        if let Some(refine) = &plan.refine
-            && (fine || plan.shape.is_none())
+        if let Some(refine) = plan.refinement()
+            && (fine || matches!(plan.shape(), Shape::Unopened(_)))
         {
             match self.typed(refine)? {
                 Some(finer) => {
                     // Only a file above the struct level may turn out to have fewer.
-                    assert!(finer.rows == plan.rows || plan.shape.is_none() && matches!(of, Of::Field(None)) && finer.rows < plan.rows);
+                    assert!(finer.rows() == plan.rows() || matches!(plan.shape(), Shape::Unopened(_)) && matches!(of, Of::Field(None)) && finer.rows() < plan.rows());
                     return self.walk(&finer, base, of, fine, out, ctx);
                 }
                 None => {
@@ -271,31 +267,32 @@ impl State {
                 }
             }
         }
-        match plan.shape.as_ref().expect("a shape or a refinement") {
-            Shape::Struct { fields, validity, .. } => {
+        match plan.shape() {
+            Shape::Unopened(_) => unreachable!("refined above"),
+            Shape::Struct { validity, .. } => {
                 let Of::Field(field) = of else { panic!("the validity of a struct is no struct") };
                 if field.is_none() {
-                    out.addresses.extend(base..base + plan.rows);
+                    out.addresses.extend(base..base + plan.rows());
                 }
                 match (field.filter(|field| *field < COLUMNS), validity) {
                     (Some(field), Some(validity)) => self.walk(validity, base, Of::Validity(field), fine, out, ctx)?,
-                    (Some(field), None) => out.table.columns[field].extend((0..plan.rows).map(|_| Some(V::I(1)))),
+                    (Some(field), None) => out.table.columns[field].extend((0..plan.rows()).map(|_| Some(V::I(1)))),
                     (None, validity) => assert!(validity.is_none()),
                 }
                 for (i, &f) in parts(field).iter().enumerate() {
-                    let child = self.child(plan, fields, i)?;
-                    assert_eq!(child.rows, plan.rows);
+                    let child = self.child((std::ptr::from_ref(plan) as usize, i), || plan.field(i))?;
+                    assert_eq!(child.rows(), plan.rows());
                     self.walk(&child, base, Of::Field(Some(f)), fine, out, ctx)?;
                 }
             }
-            Shape::Concat { row_ends, children } => {
+            Shape::Concat { row_ends, .. } => {
                 let mut start = 0;
                 let mut leaves = vec![];
                 for (i, &end) in row_ends.iter().enumerate() {
-                    let child = self.child(plan, children, i)?;
-                    assert_eq!(child.rows, end - start);
-                    if let (Some(Shape::Leaf(leaf)), None) = (&child.shape, &child.refine) {
-                        leaves.push((leaf.clone(), child.rows));
+                    let child = self.child((std::ptr::from_ref(plan) as usize, i), || plan.get(i))?;
+                    assert_eq!(child.rows(), end - start);
+                    if let Shape::Leaf(leaf, None) = child.shape() {
+                        leaves.push((leaf.clone(), child.rows()));
                     } else {
                         self.walk(&child, base + start, of, fine, out, ctx)?;
                     }
@@ -303,7 +300,7 @@ impl State {
                 }
                 self.leaves(&leaves, of, out, ctx)?;
             }
-            Shape::Leaf(leaf) => self.leaves(&[(leaf.clone(), plan.rows)], of, out, ctx)?,
+            Shape::Leaf(leaf, _) => self.leaves(&[(leaf.clone(), plan.rows())], of, out, ctx)?,
         }
         Ok(())
     }
@@ -314,20 +311,27 @@ impl State {
         let mut run = vec![];
         for (leaf, rows) in leaves {
             assert!(Arc::ptr_eq(leaf.codec(), first.codec()));
-            let Need::Bytes(key) = leaf.inputs()[0] else { panic!("a leaf without bytes") };
-            if !self.opened.contains_key(&key) {
-                let opened = self.run(leaf.inputs(), |inputs| leaf.open(inputs))?;
-                let Some(opened) = opened else {
+            // The toy format keys stored leaves by span. All-valid bitmaps are computed.
+            let key = match leaf.inputs().first() {
+                Some(Need::Bytes(span)) => Some(*span),
+                None => None,
+                _ => panic!("unexpected toy input"),
+            };
+            let opened = if let Some(opened) = key.and_then(|k| self.opened.get(&k)) {
+                opened.clone()
+            } else {
+                let Some(opened) = self.run(leaf.inputs(), |inputs| leaf.open(inputs))? else {
                     out.complete = false;
                     continue;
                 };
                 self.stats.leaves_opened += 1;
-                self.opened.insert(key, opened);
-            }
+                if let Some(key) = key { self.opened.insert(key, opened.clone()); }
+                opened
+            };
             let mid = rows / 2;
             for rows in [0..mid, mid..*rows] {
                 let mask = Mask::new_true((rows.end - rows.start) as usize);
-                run.push(Piece { opened: Arc::clone(&self.opened[&key]), rows, mask });
+                run.push(Piece { opened: opened.clone(), rows, mask });
             }
         }
         let decoded = if out.complete { values(&first.codec().decode_erased(&run, ctx)?, ctx) } else { vec![] };

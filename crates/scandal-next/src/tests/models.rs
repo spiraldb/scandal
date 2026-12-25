@@ -13,7 +13,7 @@ use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use crate::plan::{Cell, Codec, Need, Opening, Plan, Run, Shape, Span, Step};
+use crate::plan::{Cell, Codec, Need, Opening, Plan, Run, Span, Step};
 use crate::reads::{Class, Flight, Reads, Urgency, Waiter};
 use crate::resolve::{Request, Slot, Sweep, Until, Wave};
 use crate::scan::{Config, LinkEstimate, Progress, Query, Read, Scan, Wanted, Worker};
@@ -40,9 +40,8 @@ impl World {
 
     fn slot(&self, part: u32) -> Request {
         let span = Span { object: 0, offset: u64::from(part * LEN), len: LEN };
-        let shape = Some(Shape::Leaf(self.codec.leaf(part, span)));
-        let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-        Slot::leaf(&self.reads, &Arc::new(Plan { rows: 4, dtype, shape, evidence: vec![], refine: None, held: vec![] }), None, usize::MAX).0
+        let plan = Plan::leaf(4, self.codec.leaf(part, span));
+        Slot::leaf(&self.reads, &Arc::new(plan), None, usize::MAX).0
     }
 
     /// Asks for a slot without waiting for it.
@@ -316,7 +315,7 @@ fn waiting_for(plan: Plan, columns: usize) -> (Scan, Arc<Marks>, [Worker; 2], Ve
     let marks = Arc::new(Marks::default());
     let mark = Arc::clone(&marks);
     let notify = Arc::new(move || { *mark.heard.lock().unwrap() = [true; 2]; mark.changed.notify_all(); });
-    let query = Query { filter: None, projection: (0..columns).map(|field| FieldOrdinal(field).into()).collect(), ordered: false, wanted: Wanted::All };
+    let query = Query { filter: None, emit: crate::fields::Path::project(plan.dtype(), (0..columns).map(|field| FieldOrdinal(field).into()).collect()).unwrap(), ordered: false, wanted: Wanted::All };
     let scan = Scan::open(Arc::new(plan), query, Config { notify, ..Config::new(super::session()) }).unwrap();
     let mut workers = [scan.worker(), scan.worker()];
     while !matches!(workers[1].step(|| 0, 0).unwrap(), Progress::Idle) {}

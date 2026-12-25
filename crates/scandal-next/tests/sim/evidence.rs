@@ -74,7 +74,7 @@ pub fn check(seed: u64, session: &VortexSession) {
     let rows = rows as u64;
     let unopened = |object| Plan::unopened(rows, field_dtype(A), Cell::read(bytes(object), |_| unreachable!()));
     let a_plan = if project {
-        Plan::leaf(rows, field_dtype(A), Arc::new(Constant).leaf(0, dictionary.clone()))
+        Plan::leaf(rows, Arc::new(Constant).leaf(0, dictionary.clone()))
     } else { unopened(REFINE_A) };
     let a_plan = a_plan.holding(&dictionary).with_evidence(Evidence::zones(a))
         .with_evidence(Evidence::values(dictionary));
@@ -83,14 +83,14 @@ pub fn check(seed: u64, session: &VortexSession) {
     let wrap = |plan| {
         let plan = Arc::new(plan);
         if !below { return plan }
-        Arc::new(Plan::concat(field_dtype(A), vec![rows].into(), Children::resident(vec![plan])))
+        Arc::new(Plan::concat(field_dtype(A), vec![plan]).unwrap())
     };
     let dtype = DType::Struct(StructFields::new(FieldNames::from(["a", "b"]), vec![field_dtype(A); 2]), Nullability::NonNullable);
     let passes = |field| compare_with_mode(CompareOperator::Gte, CompareMode::TOTAL_ORDER, col(field), lit(0_i64));
     let filter = and(passes("a"), passes("b")).bind(&dtype).unwrap();
-    let plan = Plan::structure(rows, dtype, Children::resident(vec![wrap(a_plan), wrap(b_plan)]), None, None);
+    let plan = Plan::structure(rows, dtype, Children::resident(vec![wrap(a_plan), wrap(b_plan)]), None).unwrap();
     let projection = project.then(|| FieldOrdinal(0).into()).into_iter().collect();
-    let query = Query { filter: Some(filter), projection, ordered: true, wanted: Wanted::All };
+    let query = Query { filter: Some(filter), emit: scandal_next::fields::Path::project(plan.dtype(), projection).unwrap(), ordered: true, wanted: Wanted::All };
     let config = Config::new(session.clone());
     let scan = Scan::open(Arc::new(plan), query, config).unwrap();
 

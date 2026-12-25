@@ -6,18 +6,19 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::Arc;
 
 use rustc_hash::FxHashSet;
-use vortex_array::dtype::{DType, FieldNames};
+use scandal::plan::Emit;
 use vortex_array::expr::BoundExpression;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_ensure, vortex_err};
+use vortex_error::{VortexError, VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
+use crate::aggregate::Measure;
 use crate::batch;
-use crate::condition::{Advice, ConditionId, Conditions};
+use crate::condition::{Advice, ConditionId};
 use crate::explore::{Explore, Explored};
-use crate::fields::{Column, Field, Path};
-use crate::known::Known;
+use crate::query::BoundQuery;
+use crate::region::{Fact, Rows};
 use crate::handle::{Handle, WeakHandle};
 use crate::ledger::Ledger;
 #[cfg(test)]
@@ -34,9 +35,8 @@ use crate::sync::{Guard, Mutex, Operation, lock, try_lock};
 pub struct Query {
     /// Rows for which it is false or null are left out.
     pub filter: Option<BoundExpression>,
-    /// Output columns. A nested field is named after its last step, and is null wherever a struct
-    /// around it is.
-    pub projection: Vec<Path>,
+    /// The expression evaluated on surviving rows. Currently accepts [`Emit::Project`].
+    pub emit: Emit,
     pub ordered: bool,
     pub wanted: Wanted,
 }
@@ -206,16 +206,7 @@ pub(crate) type Clock<'a> = &'a dyn Fn() -> u64;
 pub(crate) struct Shared {
     pub reads: Arc<Reads>,
     pub ledger: Ledger,
-    pub conditions: Conditions,
-    pub projection: Vec<Field>,
-    /// One partial root struct per condition.
-    inputs: Vec<Field>,
-    pub columns: Vec<Column>,
-    /// Columns of projected fields.
-    pub projected: Vec<usize>,
-    /// The same with those of the filter, ascending.
-    pub demanded: Vec<usize>,
-    pub output_names: FieldNames,
+    pub query: BoundQuery,
     session: VortexSession,
     notify: Arc<dyn Fn() + Send + Sync>,
     workers: AtomicUsize,
@@ -319,37 +310,17 @@ impl Scan {
     pub(crate) fn expected(&self, id: ConditionId, kind: Kind) -> f64 { self.0.enter(|shared| shared.ledger.expected(id, kind)) }
 
     pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Self> {
-        let DType::Struct(_, nullability) = &plan.dtype else { vortex_bail!("a scan needs a struct root") };
-        vortex_ensure!(!bool::from(*nullability), "a nullable root struct is not supported yet");
-        let (limit, advice) = match query.wanted {
-            Wanted::All => (u64::MAX, vec![]),
-            Wanted::First(rows) => (rows, vec![]),
-            Wanted::Candidates(advice) => (u64::MAX, advice),
-        };
-        let conditions = Conditions::compile(&plan.dtype, query.filter.as_ref(), &advice, &config.session)?;
-        let mut columns = vec![];
-        vortex_ensure!(query.projection.iter().all(|path| !path.is_empty()), "the root itself is not a field");
-        let projection = query.projection.iter().map(|path| Field::new(&plan.dtype, path, &mut columns)).collect::<VortexResult<Vec<_>>>()?;
-        let mut projected: Vec<_> = projection.iter().flat_map(|field| &field.columns).copied().collect();
-        projected.sort_unstable();
-        projected.dedup();
-        let inputs: Vec<_> = conditions.iter().map(|c| Field::input(&plan.dtype, c.fields(), c.validity_only(), &mut columns)).collect();
-        let mut demanded = projected.clone();
-        demanded.extend(conditions.iter().zip(&inputs).filter(|(condition, _)| !condition.is_advice()).flat_map(|(_, input)| &input.columns));
-        demanded.sort_unstable();
-        demanded.dedup();
-        let output_names = projection.iter().map(|field| field.name(&plan.dtype)).collect::<VortexResult<_>>()?;
+        Self::open_with_measures(plan, query, config, vec![])
+    }
+
+    pub(crate) fn open_with_measures(plan: Arc<Plan>, query: Query, config: Config, measures: Vec<Measure>) -> VortexResult<Self> {
+        let ordered = query.ordered;
+        let (query, limit) = BoundQuery::bind(plan.dtype(), query, measures, &config.session)?;
         let reads = Reads::new(config.link, config.resident.clone());
-        let task = (limit > 0 && plan.rows > 0).then(|| Task::Explore(Explore::new(plan)));
+        let task = (limit > 0 && plan.rows() > 0).then(|| Task::Explore(Explore::new(plan)));
         let scan = Shared {
-            conditions,
-            projection,
-            inputs,
-            columns,
-            projected,
-            demanded,
-            output_names,
-            ordered: query.ordered,
+            query,
+            ordered,
             remaining: AtomicU64::new(limit),
             batch_rows: AtomicU64::new(limit.min(BATCH_ROWS)),
             ..Shared::new(reads, task, config)
@@ -509,13 +480,7 @@ impl Shared {
         Self {
             reads,
             ledger: Ledger::default(),
-            conditions: Conditions::default(),
-            projection: vec![],
-            inputs: vec![],
-            columns: vec![],
-            projected: vec![],
-            demanded: vec![],
-            output_names: FieldNames::default(),
+            query: BoundQuery::default(),
             session: config.session,
             notify: config.notify,
             workers: AtomicUsize::new(0),
@@ -542,15 +507,14 @@ impl Shared {
     fn workers(&self) -> usize { self.workers.load(Relaxed).max(1) }
     /// Whether the filter reads the column for a condition.
     pub fn first_reads(&self, id: ConditionId, field: usize) -> bool {
-        !self.conditions.get(id).is_advice() && self.takes(id).contains(&field)
+        !self.query.conditions.get(id).is_advice() && self.takes(id).contains(&field)
     }
-    pub fn input(&self, id: ConditionId) -> &Field { &self.inputs[id.0 as usize] }
     /// Columns of the fields of a condition.
-    pub fn takes(&self, id: ConditionId) -> &[usize] { &self.input(id).columns }
-    pub fn epoch(&self) -> u64 { self.conditions.iter().map(|condition| condition.generation()).sum() }
+    pub fn takes(&self, id: ConditionId) -> &[usize] { &self.query.conditions.get(id).input.columns }
+    pub fn epoch(&self) -> u64 { self.query.conditions.iter().map(|condition| condition.generation()).sum() }
     pub fn visited(&self) { self.nodes.fetch_add(1, Relaxed); }
     pub fn batch_rows(&self) -> u64 { self.expect_rows(self.batch_rows.load(Relaxed)) }
-    fn is_tightening(&self) -> bool { self.conditions.iter().any(|condition| condition.is_advice()) }
+    fn is_tightening(&self) -> bool { self.query.conditions.iter().any(|condition| condition.is_advice()) }
     pub fn is_limited(&self) -> bool { self.remaining.load(Relaxed) < u64::MAX }
 
     /// Keep the original exploration horizon whenever output can constrain later work.
@@ -558,8 +522,8 @@ impl Shared {
         !self.ordered && !self.is_limited() && !self.is_tightening()
     }
 
-    pub fn open_conditions(&self, known: &Known) -> Vec<ConditionId> {
-        self.conditions.iter().filter(|c| c.is_advice() || !known.open(c.id()).is_empty()).map(|c| c.id()).collect()
+    pub fn open_conditions(&self, known: &Rows) -> Vec<ConditionId> {
+        self.query.conditions.iter().filter(|c| c.is_advice() || known.lacks(0..u64::MAX, &Fact::Holds(c.id()))).map(|c| c.id()).collect()
     }
 
     /// Whether a batch from several regions may be this large. Opened, all of it should fit in half of
@@ -578,13 +542,13 @@ impl Shared {
     /// Rows that yield so many bytes, but no more than one task explores.
     pub fn region_rows(&self, bytes: usize) -> u64 {
         let most = BATCH_ROWS * REGION_BATCHES as u64;
-        let row_bytes = self.ledger.bytes_per_row(self.demanded.iter().copied()).unwrap_or(0.0);
+        let row_bytes = self.ledger.bytes_per_row(0..self.query.demanded).unwrap_or(0.0);
         ((bytes as f64 / row_bytes) as u64).clamp(1, most)
     }
 
     /// How many of `rows` candidates can be of use.
     pub fn expect_rows(&self, rows: u64) -> u64 {
-        if self.conditions.is_empty() { rows.min(self.remaining.load(Relaxed)) } else { rows }
+        if self.query.conditions.is_empty() { rows.min(self.remaining.load(Relaxed)) } else { rows }
     }
 
     pub fn enough(&self, batches: &[batch::Batch]) -> bool {
@@ -653,7 +617,8 @@ impl Shared {
             return vec![];
         }
         self.check_unissued(ctx);
-        let gap = MAX_GAP.min(self.round_trip_bytes() as u64);
+        // A gap can be an entire zone already answered from metadata.
+        let gap = if self.query.measures.is_empty() { MAX_GAP.min(self.round_trip_bytes() as u64) } else { 0 };
         self.reads.take(max, gap, now_ns(), optional).into_iter()
             .map(|flight| Read { span: flight.span, flight: Some(flight), scan: WeakHandle::new(self) }).collect()
     }
@@ -677,14 +642,14 @@ impl Shared {
                 let result = task.run(self, grant, head, ctx);
                 match self.explored(at, result) {
                     Some((at, task)) => {
-                        *next = Some(task.rows.end);
+                        *next = Some(task.rows().end);
                         self.advanced(at, task.run(self, 0, now_ns, ctx))
                     }
                     None => Progress::Continue,
                 }
             }
             Claim::Batch { at, task, allowed } => {
-                *next = Some(task.rows.end);
+                *next = Some(task.rows().end);
                 self.advanced(at, task.run(self, allowed, now_ns, ctx))
             }
             Claim::Load => self.load(),
@@ -747,7 +712,7 @@ impl Shared {
             let Some(Task::Explore(mut task)) = state.start(at, grant) else { unreachable!("frontier") };
             // Others can explore at the same time. Under a limit that would read too much.
             if !self.is_limited() && let Some(rest) = task.split(BATCH_ROWS) {
-                state.insert(rest.rows.start, Task::Explore(rest), 0);
+                state.insert(rest.rows().start, Task::Explore(rest), 0);
             }
             return Some(Claim::Explore { at, task, grant, head: at == first });
         }
@@ -838,12 +803,12 @@ impl Shared {
         if !self.is_limited() {
             return false;
         }
-        let passing = self.ledger.passing(self.conditions.iter().map(|condition| condition.id()));
+        let passing = self.ledger.passing(self.query.conditions.iter().map(|condition| condition.id()));
         let goal = self.remaining.load(Relaxed) as f64 * LIMIT_MARGIN;
         // Without conditions the first file probably meets the limit, and later ones resemble it.
         // With conditions nothing is expected of a file before it is open: waiting to see costs
         // more round trips than the bytes it saves are worth.
-        let unopened = if self.conditions.is_empty() { self.ledger.rows_per_file().unwrap_or(goal) } else { 0.0 };
+        let unopened = if self.query.conditions.is_empty() { self.ledger.rows_per_file().unwrap_or(goal) } else { 0.0 };
         let expected: f64 = state.tasks.values().map(|entry| match &entry.work {
             Work::Parked(Task::Explore(task), _) | Work::Waiting(Task::Explore(task)) if task.unopened() => unopened,
             _ => (entry.certain as f64).max(entry.candidates as f64 * passing),
@@ -886,7 +851,7 @@ impl Shared {
         let mut wave = Wave::default();
         let (bytes, away) = explored.bytes();
         let batches: Vec<_> = explored.batches.into_iter().map(|mut batch| {
-            let waiter = Waiter::new(batch.rows.start, &self.reads);
+            let waiter = Waiter::new(batch.rows().start, &self.reads);
             batch.register(self, &waiter, &mut wave);
             let certain = batch.certain(self);
             (batch, waiter, certain)
@@ -901,12 +866,12 @@ impl Shared {
             state.resident = away == 0;
         }
         state.window.cut(batches.len(), bytes);
-        let end = batches.last().map_or(at, |(batch, ..)| batch.rows.end);
+        let end = batches.last().map_or(at, |(batch, ..)| batch.rows().end);
         for (batch, waiter, certain) in batches {
-            state.park(batch.rows.start, Task::Batch(batch), certain, Grant::default(), waiter);
+            state.park(batch.rows().start, Task::Batch(batch), certain, Grant::default(), waiter);
         }
         for task in explored.rest {
-            state.insert(task.rows.start, Task::Explore(task), 0);
+            state.insert(task.rows().start, Task::Explore(task), 0);
         }
         if let Some((task, waiter)) = explored.waiting {
             // A blocked child must not keep a worker's entire memory share while
@@ -917,7 +882,7 @@ impl Shared {
             if self.is_limited() && task.unopened() {
                 grant.goal = grant.goal.max(MIN_BATCH_BYTES * REGION_BATCHES).min(grant.allowed);
             }
-            state.park(task.rows.start, Task::Explore(task), 0, grant, waiter);
+            state.park(task.rows().start, Task::Explore(task), 0, grant, waiter);
         }
         let dropped = self.trim(&mut state);
         // What it has just readied is close, and its slots are still in cache.
@@ -1093,16 +1058,12 @@ impl Shared {
             return;
         }
         let parked: Vec<_> = self.lock().tasks.values().filter_map(|entry| match &entry.work {
-            Work::Parked(Task::Batch(batch), waiter) if !batch.later.rechecks.is_empty() => Some((Arc::clone(waiter), batch.unread())),
+            Work::Parked(Task::Batch(batch), waiter) => batch.unread().map(|rows| (Arc::clone(waiter), rows)),
             _ => None,
         }).collect();
-        // A failure here would surface again when a task runs the same check.
-        let gone: Vec<_> = parked.into_iter().filter_map(|(waiter, (mut rows, rechecks))| {
-            let is_gone = rechecks.iter().any(|recheck| {
-                rows = recheck.excluded(self, epoch, ctx).map_or_else(|_| rows.clone(), |excluded| rows.difference(&excluded));
-                rows.is_empty()
-            });
-            is_gone.then_some(waiter)
+        let gone: Vec<_> = parked.into_iter().filter_map(|(waiter, mut rows)| {
+            rows.recheck(|r| r.proof(self, ctx));
+            rows.next_row(0).is_none().then_some(waiter)
         }).collect();
         if !gone.is_empty() {
             let mut state = self.lock();

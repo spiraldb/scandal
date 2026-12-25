@@ -9,7 +9,7 @@ use std::sync::Arc;
 use arrow_ipc::{Block, Endianness, convert::MessageBuffer, reader::read_footer_length, root_as_footer};
 use arrow_schema::{DataType, Field};
 use arrow_select::concat::concat;
-use scandal_next::plan::{Cell, Children, Plan, Span, Step};
+use scandal_next::plan::{Cell, Plan, Span, Step};
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
@@ -91,8 +91,8 @@ pub fn open(object: u32, size: u64, session: VortexSession) -> VortexResult<Cell
             dicts.insert(id, (values, keys));
         }
         let dicts = Arc::new(dicts);
-        let (mut groups, mut ends) = (Vec::new(), Vec::new());
-        let (mut rows, mut weight) = (0u64, len as usize);
+        let mut groups = Vec::new();
+        let mut weight = len as usize;
         for (block, bytes) in records.zip(inputs) {
             let message = message(block, bytes)?;
             let batch = message.as_ref().header_as_record_batch().ok_or_else(|| vortex_err!("expected record batch"))?;
@@ -101,11 +101,9 @@ pub fn open(object: u32, size: u64, session: VortexSession) -> VortexResult<Cell
             weight += bytes.len();
             let offsets = Position::offsets(batch)?;
             let batch = Arc::new(Batch { message, offsets, block: *block, object, session: session.clone(), dicts: dicts.clone() });
-            groups.push(Arc::new(Plan::structure(n, dtype.clone(), batch.fields(fields.clone()), None, None)));
-            rows = rows.checked_add(n).ok_or_else(|| vortex_err!("IPC row count overflow"))?;
-            ends.push(rows);
+            groups.push(Arc::new(Plan::group(n, dtype.clone(), batch.fields(fields.clone()), None)?));
         }
-        let mut plan = Plan::concat(dtype, ends.into(), Children::resident(groups)).holding(&headers);
+        let mut plan = Plan::concat(dtype, groups)?.holding(&headers);
         for (dict, _) in dicts.values() { plan = plan.holding(dict) }
         Ok(Step::Ready(Arc::new(plan), weight))
     }))

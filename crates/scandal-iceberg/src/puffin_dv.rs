@@ -19,7 +19,7 @@ impl PuffinDv {
         Self::parse_for_file(blob, u64::MAX, None)
     }
 
-    pub(crate) fn parse_for_file(
+    pub fn parse_for_file(
         blob: &[u8],
         rows: u64,
         cardinality: Option<u64>,

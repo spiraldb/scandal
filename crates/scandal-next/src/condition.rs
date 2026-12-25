@@ -4,27 +4,28 @@
 //! of each comparison in the bound filter, so the host chooses it when it builds the filter.
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 use scandal::compile::evidence::{CompiledProof, CompiledStatSlot};
 use scandal::compile::membership::prepare_membership;
 use scandal::compile::{
-    DictPushdownCompiler, EvidenceEvaluator, ScanMasks, ScanProgram, ZoneStats, apply_bound_rebound,
+    DictPushdownCompiler, EvidenceEvaluator, ScanMasks, ScanProgram,
 };
 use scandal::plan::{RowSet, ZoneBounds};
 use scandal::{DynamicExprUpdates, FieldOrdinal};
 use smallvec::SmallVec;
+use vortex_array::aggregate_fn::fns::{all_nan::AllNan, all_non_nan::AllNonNan, all_non_null::AllNonNull, all_null::AllNull};
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, ConstantArray, PrimitiveArray};
 use vortex_array::builders::builder_with_capacity_in;
-use vortex_array::dtype::{DType, Field, FieldMask, FieldName};
+use vortex_array::dtype::{DType, Field, FieldMask};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
-use vortex_array::scalar_fn::builtin::get_item::GetItem;
+use vortex_expr::ArrayExprExt;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_array::stats::Stat;
@@ -33,11 +34,13 @@ use vortex_buffer::BufferAllocatorRef;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_functions::dynamic::DynamicComparison;
 use vortex_functions::dynamic_expression::DynamicExpression;
-use vortex_functions::is_null::IsNull;
 use vortex_mask::{AllOr, Mask};
 use vortex_session::VortexSession;
 
-use crate::fields::{Path, dictionary_input, resolve};
+use crate::aggregate::ExactI64;
+use crate::fields::{Field as Binding, Fields, Input, Path};
+
+use crate::region::{Fact, Known, root_rows};
 
 /// Position of a condition in its [`Conditions`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -73,8 +76,9 @@ pub struct Conditions(Vec<Condition>);
 pub struct Condition {
     id: ConditionId,
     expr: BoundExpression,
-    root_dtype: DType,
-    fields: SmallVec<[Path; 2]>,
+    fields: SmallVec<[Arc<Binding>; 2]>,
+    nullable: SmallVec<[Arc<Binding>; 1]>,
+    pub(crate) input: Input,
     fallible: bool,
     is_advice: bool,
     updates: Option<DynamicExprUpdates>,
@@ -89,16 +93,64 @@ struct Proofs {
     expr: BoundExpression,
     /// Whether advice has a value for each of its bounds, says something with them and cannot fail.
     is_usable: bool,
-    falsify: Option<CompiledProof>,
-    satisfy: Option<CompiledProof>,
+    falsify: Option<BoundProof>,
+    satisfy: Option<BoundProof>,
+    /// A first null has the same outcome for every table and dictionary
+    /// evaluated against this snapshot.
+    nulls: SmallVec<[OnceLock<Option<bool>>; 1]>,
 }
 
-/// Rows not in either set are undecided.
-#[derive(Clone, Debug, Default)]
-pub struct Proof {
-    pub proven_false: RowSet,
-    /// Of a dynamic condition, only until it tightens.
-    pub proven_true: RowSet,
+/// One input position per statistic, in CompiledProof evaluation order.
+struct BoundProof {
+    proof: CompiledProof,
+    inputs: Vec<Option<usize>>,
+}
+
+/// A conclusion in root coordinates. The two sets describe rows with a
+/// value. Each possible first null can veto one of those conclusions.
+#[derive(Clone)]
+pub struct Conclusion {
+    pub(crate) rows: Range<u64>,
+    pub(crate) key: (ConditionId, Generation),
+    reject: RowSet,
+    accept: RowSet,
+    nulls: SmallVec<[(Fact, bool); 1]>,
+    pub(crate) valid: SmallVec<[(Fact, RowSet); 1]>,
+}
+
+impl Conclusion {
+    /// Restrict by address before touching a sparse operand. Only outcomes
+    /// still vetoed by a possible null have to survive this evaluation.
+    pub(crate) fn decide(&self, known: &Known, open: &RowSet,
+                         mut defer: impl FnMut(bool, RowSet, SmallVec<[Fact; 1]>)) -> (RowSet, RowSet) {
+        #[cfg(test)]
+        crate::tests::work::PROOFS.set(crate::tests::work::PROOFS.get() + 1);
+        let Some(bounds) = open.bounds() else { return Default::default() };
+        let span = RowSet::from_range(bounds);
+        let mut decide = |set: &RowSet, holds| {
+            let rows = set.intersect(&span).intersect(open);
+            if rows.is_empty() { return rows }
+            let needs: SmallVec<[_; 1]> = self.nulls.iter().filter(|(_, pass)| *pass != holds).map(|(f, _)| f.clone()).collect();
+            let ready = known.supported(rows.clone(), &needs);
+            if ready.len() < rows.len() { defer(holds, rows.difference(&ready), needs) }
+            ready
+        };
+        let (no, yes) = (decide(&self.reject, false), decide(&self.accept, true));
+        // Contradictory claims decide nothing.
+        let conflict = no.intersect(&yes);
+        (no.difference(&conflict), yes.difference(&conflict))
+    }
+
+    /// Audit a row whose entire path is valid.
+    pub fn permits_value(&self, row: u64, hit: bool) -> bool {
+        !(if hit { &self.reject } else { &self.accept }).contains(row)
+    }
+
+    /// Audit a covered row against its exact filter result.
+    pub fn permits(&self, row: u64, hit: bool) -> bool {
+        self.permits_value(row, hit) || self.nulls.iter().any(|(fact, passes)| *passes == hit
+            && self.valid.iter().all(|(valid, rows)| fact != valid || !rows.contains(row)))
+    }
 }
 
 impl Conditions {
@@ -109,81 +161,66 @@ impl Conditions {
         advice: &[Advice],
         session: &VortexSession,
     ) -> VortexResult<Self> {
+        Self::bind(&mut Fields::new(root_dtype), filter, advice, session).map(|(conditions, _)| conditions)
+    }
+
+    pub(crate) fn bind(schema: &mut Fields, filter: Option<&BoundExpression>, advice: &[Advice], session: &VortexSession) -> VortexResult<(Self, usize)> {
+        let mut demanded = schema.columns.len();
+        let root_dtype = schema.root.dtype.clone();
         vortex_ensure!(root_dtype.is_struct(), "conditions need a struct root");
         if let Some(filter) = filter {
             vortex_ensure!(filter.dtype().is_boolean(), "filter must be boolean");
         }
         let mut conditions = vec![];
         for (whole, is_advice) in filter.map(|filter| (filter, false)).into_iter().chain(advice.iter().map(|advice| (&advice.0, true))) {
-            vortex_ensure!(whole.is_root_bound_to(root_dtype), "condition is bound to a different root dtype");
+            vortex_ensure!(whole.is_root_bound_to(&root_dtype), "condition is bound to a different root dtype");
             for expr in ScanProgram::split_conjuncts(Some(whole), None).0 {
                 let id = ConditionId(u32::try_from(conditions.len())?);
-                conditions.push(Condition::compile(id, root_dtype, expr, is_advice, session)?);
+                conditions.push(Condition::compile(id, schema, expr, is_advice, session)?);
             }
+            if !is_advice { demanded = schema.columns.len(); }
         }
-        Ok(Self(conditions))
+        Ok((Self(conditions), demanded))
     }
 
-    pub fn iter(&self) -> std::slice::Iter<'_, Condition> {
-        self.0.iter()
-    }
+    pub fn iter(&self) -> std::slice::Iter<'_, Condition> { self.0.iter() }
 
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
+    pub fn len(&self) -> usize { self.0.len() }
 
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
+    pub fn is_empty(&self) -> bool { self.0.is_empty() }
 
-    pub fn get(&self, id: ConditionId) -> &Condition {
-        &self.0[id.0 as usize]
-    }
+    pub fn get(&self, id: ConditionId) -> &Condition { &self.0[id.0 as usize] }
 }
 
 impl Condition {
-    fn compile(
-        id: ConditionId,
-        root_dtype: &DType,
-        expr: BoundExpression,
-        is_advice: bool,
-        session: &VortexSession,
-    ) -> VortexResult<Self> {
+    fn compile(id: ConditionId, schema: &mut Fields, expr: BoundExpression,
+               is_advice: bool, session: &VortexSession) -> VortexResult<Self> {
         let expr = prepare_membership(expr);
         let updates = DynamicExprUpdates::new(&expr);
         vortex_ensure!(is_advice || updates.is_none(), "a filter must not change, and may be given as advice instead: {expr}");
         let generation = updates.as_ref().map_or(0, DynamicExprUpdates::version);
-        Ok(Self {
-            id,
-            fields: fields_read(root_dtype, &expr)?,
-            fallible: !is_advice && may_fail(&expr),
-            proofs: Mutex::new(Arc::new(Proofs::compile(&expr, is_advice, generation, session))),
-            is_advice,
-            updates,
-            expr,
-            root_dtype: root_dtype.clone(),
-            session: session.clone(),
-        })
+        let fields = fields_read(schema, ScanMasks::referenced_field_masks(&expr))?;
+        let input = schema.input(&fields, &expr)?;
+        let fallible = !is_advice && may_fail(&expr);
+        let mut nullable = SmallVec::new();
+        if let [field] = &fields[..] && !fallible {
+            for depth in field.nulls() { nullable.push(schema.get(&field.path[..depth])?) }
+        }
+        let proofs = Proofs::compile(&expr, is_advice, generation, session, &fields, nullable.len());
+        Ok(Self { id, expr, input, fields, nullable, fallible, is_advice, updates,
+            proofs: Mutex::new(Arc::new(proofs)), session: session.clone() })
     }
 
-    pub fn id(&self) -> ConditionId {
-        self.id
-    }
+    pub fn id(&self) -> ConditionId { self.id }
 
-    pub fn expr(&self) -> &BoundExpression {
-        &self.expr
-    }
+    pub fn expr(&self) -> &BoundExpression { &self.expr }
 
     /// Fields read, in ascending order. None is part of another.
-    pub fn fields(&self) -> &[Path] {
-        &self.fields
+    pub fn fields(&self) -> impl ExactSizeIterator<Item = &Path> {
+        self.fields.iter().map(|f| &f.path)
     }
 
-    /// Direct null tests observe the struct and its ancestors, never its children.
-    pub(crate) fn validity_only(&self) -> bool {
-        self.expr.is::<IsNull>() && self.expr.child(0).dtype().is_struct()
-            && self.field_of(self.expr.child(0)).is_some()
-    }
+    pub(crate) fn bindings(&self) -> &[Arc<Binding>] { &self.fields }
 
     /// Whether the host checks it again. See [`Advice`].
     pub fn is_advice(&self) -> bool { self.is_advice }
@@ -191,9 +228,7 @@ impl Condition {
     /// Whether it says anything now, and so whether a row that it rejects stays rejected.
     pub fn is_usable(&self) -> bool { !self.is_advice || self.proofs().is_usable }
 
-    pub fn generation(&self) -> Generation {
-        self.updates.as_ref().map_or(0, DynamicExprUpdates::version)
-    }
+    pub fn generation(&self) -> Generation { self.updates.as_ref().map_or(0, DynamicExprUpdates::version) }
 
     /// Whether some values make it fail, so that it must not see rows that are ruled out.
     pub fn can_fail(&self) -> bool { self.fallible }
@@ -201,137 +236,148 @@ impl Condition {
     /// Conditions that must have removed their rows before [`Self::filter`] runs. A condition that
     /// can fail on some values waits for every condition written before it, since any of them may
     /// be its guard. Proofs never evaluate row values and may run at any time.
-    pub fn must_follow(&self) -> Range<u32> {
-        0..if self.fallible { self.id.0 } else { 0 }
+    pub fn must_follow(&self) -> Range<u32> { 0..if self.fallible { self.id.0 } else { 0 } }
+
+    /// Nullable prefixes are separate premises. A child's counts say
+    /// nothing about the validity of the struct containing it.
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.fields().chain(self.nullable.iter().map(|f| &f.path).filter(|p| Some(*p) != self.decided_by()))
     }
 
-    /// Decides rows from zone statistics. Tables for fields this condition does not read are
-    /// ignored, and a field with no table is unknown. Tables with different cuts prove nothing.
-    pub fn prove(
-        &self,
-        zones: &[(&Path, &ZoneTable)],
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Proof> {
-        let proofs = self.proofs();
-        if !proofs.is_usable {
-            return Ok(Proof::default());
-        }
-        let mut proof = Proof {
-            proven_false: RowSet::from_ranges([]),
-            proven_true: RowSet::from_ranges([]),
-        };
-        // Statistics of a field do not count the nulls that a null struct around it adds.
-        let mut tables = SmallVec::<[(&Path, &ZoneTable, bool); 2]>::new();
-        for (field, table) in zones {
-            if !self.fields.contains(field) {
+    fn conclusion(&self, rows: Range<u64>, proofs: &Proofs) -> VortexResult<Conclusion> {
+        vortex_ensure!(rows.start <= rows.end, "reversed coverage");
+        Ok(Conclusion { rows, key: (self.id, proofs.generation), reject: RowSet::default(),
+            accept: RowSet::default(), nulls: SmallVec::new(), valid: SmallVec::new() })
+    }
+
+    fn finish(&self, mut out: Conclusion, proofs: &Proofs, ctx: &mut ExecutionCtx,
+              mut valid: impl FnMut(&Fact) -> bool) -> VortexResult<Conclusion> {
+        if out.reject.is_empty() && out.accept.is_empty() { return Ok(out) }
+        for (prefix, trial) in self.nullable.iter().zip(&proofs.nulls) {
+            let fact = Fact::NotNull(prefix.path.clone());
+            if valid(&fact) || out.valid.iter().any(|(f, set)| *f == fact && set.len() == out.rows.end - out.rows.start) {
                 continue;
             }
-            let (dtype, below_nullable) = resolve(&self.root_dtype, field)?;
-            vortex_ensure!(
-                dtype.eq_ignore_nullability(&table.dtype),
-                "zone table of {} for a field of {dtype}",
-                table.dtype
-            );
-            tables.push((*field, *table, !below_nullable));
+            let passes = trial.get_or_init(|| {
+                #[cfg(test)]
+                NULL_TRIALS.set(NULL_TRIALS.get() + 1);
+                let field = &self.fields[0];
+                let null = ConstantArray::new(Scalar::null(field.dtype.as_nullable()), 1).into_array();
+                let input = self.input.trial(field, &null, Some(prefix.path.len())).ok()?;
+                #[cfg(test)]
+                crate::tests::work::ENTRIES.set(crate::tests::work::ENTRIES.get() + 1);
+                Some(proofs.filter(&input, ctx).ok()?.value(0))
+            }).ok_or_else(|| vortex_err!("could not evaluate the null case"))?;
+            out.nulls.push((fact, passes));
         }
-        let Some((_, first, _)) = tables.first() else {
-            return Ok(proof);
-        };
-        if tables.iter().any(|(_, t, _)| t.bounds != first.bounds) {
-            return Ok(proof);
+        Ok(out)
+    }
+
+    /// Bind compatible tables together. Single-field bounds describe the
+    /// non-null case. Counts decide which cases can occur in each zone.
+    pub fn prove(&self, rows: Range<u64>, zones: &[(&Path, &ZoneTable)], ctx: &mut ExecutionCtx) -> VortexResult<Conclusion> {
+        #[cfg(test)]
+        ZONE_TRIALS.set(ZONE_TRIALS.get() + 1);
+        let proofs = self.proofs();
+        let mut out = self.conclusion(rows.clone(), &proofs)?;
+        if !proofs.is_usable { return Ok(out) }
+        let root = |set: &RowSet| root_rows(set, rows.start, &rows);
+        let conditional = !proofs.nulls.is_empty();
+        let mut tables = SmallVec::<[_; 2]>::new();
+        for &(path, table) in zones {
+            let direct = self.fields().position(|p| p == path);
+            let Some(field) = direct.map(|i| &self.fields[i]).or_else(|| self.nullable.iter().find(|f| f.path == *path)) else { continue };
+            vortex_ensure!(field.dtype.eq_ignore_nullability(&table.dtype), "zone table of {} for a field of {}", table.dtype, field.dtype);
+            if conditional && !table.valid.is_empty() {
+                out.valid.push((Fact::NotNull(path.clone()), root(&table.valid)?));
+            }
+            if let Some(i) = direct { tables.push((i, table, field.below_nullable())); }
         }
-        let mut run = |compiled: &Option<CompiledProof>| -> VortexResult<RowSet> {
-            let Some(compiled) = compiled else {
-                return Ok(RowSet::from_ranges([]));
-            };
-            let mask = compiled.evaluate_bound(
-                &first.bounds,
-                |slot, _| {
-                    let field = self.field_of(&slot.input);
-                    match tables.iter().find(|(other, ..)| field.as_ref() == Some(*other)) {
-                        Some((_, table, count_nulls)) => table.bind(slot, *count_nulls),
-                        None => Ok(None),
+        let Some(&(_, first, _)) = tables.first() else { return Ok(out) };
+        if tables.iter().any(|(_, t, _)| t.row_ends != first.row_ends) { return Ok(out) }
+        let mut run = |compiled: &Option<BoundProof>| -> VortexResult<RowSet> {
+            let Some(compiled) = compiled else { return Ok(RowSet::default()) };
+            #[cfg(test)]
+            crate::tests::work::ENTRIES.set(crate::tests::work::ENTRIES.get() + first.row_ends.len());
+            let mut inputs = compiled.inputs.iter();
+            let mask = compiled.proof.evaluate_bound(&first.bounds, |slot, ctx| {
+                let field = inputs.next().copied().flatten();
+                let mut columns: SmallVec<[ArrayRef; 2]> = SmallVec::new();
+                for &(other, table, below) in &tables {
+                    if field == Some(other) && let Some(column) = table.bind(slot, conditional, below) {
+                        columns.push(column);
                     }
-                },
-                ctx,
-            )?;
-            Ok(first.rows(&mask))
-        };
-        proof.proven_false = run(&proofs.falsify)?;
-        // Even an all-NaN zone can contain rows hidden by a null struct.
-        if tables.iter().all(|(_, _, count_nulls)| *count_nulls) {
-            proof.proven_true = run(&proofs.satisfy)?;
-        }
-        Ok(proof)
-    }
-
-    /// The field whose value alone decides this condition. None if it reads others or may fail on some
-    /// value, since a set of values may hold some that occur in no row.
-    pub fn decided_by(&self) -> Option<&Path> {
-        match &self.fields[..] {
-            [field] if !self.fallible => Some(field),
-            _ => None,
-        }
-    }
-
-    /// The field that decides this condition, if [`Self::prove_values`] can use that it has no nulls.
-    pub(crate) fn minds_nulls_of(&self) -> Option<&Path> {
-        let field = self.decided_by().filter(|_| !self.is_advice)?;
-        let (dtype, below_nullable) = resolve(&self.root_dtype, field).ok()?;
-        (dtype.is_nullable() && !below_nullable).then_some(field)
-    }
-
-    /// Decides `rows` rows as a whole from a set that holds every value of [`Self::decided_by`] in them,
-    /// apart from null. The set may hold more. `not_null` tells that the field itself has no null there,
-    /// whatever its type says.
-    pub fn prove_values(&self, values: &ArrayRef, not_null: bool, rows: u64, ctx: &mut ExecutionCtx) -> VortexResult<Proof> {
-        let Some(field) = self.decided_by().filter(|_| self.is_usable()) else { return Ok(Proof::default()) };
-        let (dtype, _) = resolve(&self.root_dtype, field)?;
-        vortex_ensure!(dtype.eq_ignore_nullability(values.dtype()), "values of {} for a field of {dtype}", values.dtype());
-        let (mut none, mut all) = (true, true);
-        let mut test = |values, null_at| -> VortexResult<bool> {
-            let input = dictionary_input(&self.root_dtype, field, values, null_at)?;
-            let mask = self.filter(&input, ctx)?;
-            none &= mask.true_count() == 0;
-            all &= mask.true_count() == mask.len();
-            Ok(none || all)
-        };
-        if test(values.clone(), None)? {
-            for depth in 0..=field.len() {
-                if depth == field.len() && not_null { break }
-                if resolve(&self.root_dtype, &field[..depth])?.0.is_nullable() {
-                    let null = ConstantArray::new(Scalar::null(dtype.as_nullable()), 1).into_array();
-                    if !test(null, Some(depth))? { break }
                 }
+                if columns.len() <= 1 { return Ok(columns.pop()) }
+                // Different tables may supply different zones, or tighter
+                // bounds for the same zone. Counts agree wherever present.
+                let mut out = builder_with_capacity_in(&slot.stat_dtype.as_nullable(), first.row_ends.len(), BufferAllocatorRef::static_ref());
+                for i in 0..first.row_ends.len() {
+                    let mut best = Scalar::null(slot.stat_dtype.as_nullable());
+                    for column in &columns {
+                        let value = column.execute_scalar(i, ctx)?.into_nullable();
+                        if !value.is_null() && (best.is_null() || if slot.agg.is::<Max>() { value < best } else { value > best }) {
+                            best = value;
+                        }
+                    }
+                    out.append_scalar(&best)?;
+                }
+                Ok(Some(out.finish()))
+            }, ctx)?;
+            root(&first.rows(&mask))
+        };
+        out.reject = run(&proofs.falsify)?;
+        if !self.is_advice && (conditional || tables.iter().all(|(_, _, below)| !below)) {
+            out.accept = run(&proofs.satisfy)?;
+        }
+        if conditional {
+            for (_, table, _) in tables {
+                let all = root(&table.all_null)?;
+                out.reject = out.reject.union(&all);
+                if !self.is_advice { out.accept = out.accept.union(&all) }
             }
         }
-        let rows = |proven: bool| if proven { RowSet::from_range(0..rows) } else { RowSet::default() };
-        Ok(Proof { proven_false: rows(none), proven_true: rows(all && !none) })
+        self.finish(out, &proofs, ctx, |_| false)
     }
 
-    /// The field that an expression is, rather than something computed from one.
-    fn field_of(&self, expr: &BoundExpression) -> Option<Path> {
-        let (mut names, mut expr) = (SmallVec::<[_; 2]>::new(), expr);
-        while !expr.is_root() {
-            names.push(expr.as_opt::<GetItem>()?);
-            expr = expr.child(0);
-        }
-        path_of(&self.root_dtype, names.into_iter().rev())
+    /// A superset can decide a condition only if no extra entry can make it fail with an error.
+    pub fn decided_by(&self) -> Option<&Path> {
+        match &self.fields[..] { [field] if !self.fallible => Some(&field.path), _ => None }
+    }
+
+    pub fn prove_values(&self, rows: Range<u64>, values: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Conclusion> {
+        self.values_for(rows, values, ctx, |_| false)
+    }
+
+    pub(crate) fn values_for(&self, rows: Range<u64>, values: &ArrayRef, ctx: &mut ExecutionCtx,
+                            valid_on: impl FnMut(&Fact) -> bool) -> VortexResult<Conclusion> {
+        let proofs = self.proofs();
+        let mut out = self.conclusion(rows.clone(), &proofs)?;
+        let [field] = &self.fields[..] else { return Ok(out) };
+        if self.fallible || !proofs.is_usable { return Ok(out) }
+        let dtype = &field.dtype;
+        vortex_ensure!(dtype.eq_ignore_nullability(values.dtype()), "values of {} for a field of {dtype}", values.dtype());
+        #[cfg(test)]
+        TRIALS.set(TRIALS.get() + 1);
+        let valid = values.validity()?.execute_mask(values.len(), ctx)?;
+        let entries = if valid.all_true() { values.clone() } else { values.filter(valid)? };
+        if entries.is_empty() && proofs.nulls.is_empty() { return Ok(out) }
+        let input = self.input.trial(field, &entries, None)?;
+        #[cfg(test)]
+        crate::tests::work::ENTRIES.set(crate::tests::work::ENTRIES.get() + input.len());
+        let mask = proofs.filter(&input, ctx)?;
+        let covered = RowSet::from_range(rows);
+        if mask.true_count() == 0 { out.reject = covered.clone() }
+        if !self.is_advice && mask.true_count() == mask.len() { out.accept = covered }
+        self.finish(out, &proofs, ctx, valid_on)
     }
 
     /// Exact evaluation, with null counted as not true. `rows` is a struct array holding at least
     /// [`Self::fields`] by name. See [`Self::must_follow`].
     pub fn filter(&self, rows: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Mask> {
-        if rows.is_empty() {
-            return Ok(Mask::new_false(0));
-        }
-        let proofs = self.proofs();
-        if !proofs.is_usable {
-            return Ok(Mask::new_true(rows.len()));
-        }
-        apply_bound_rebound(rows.clone(), &proofs.expr)?
-            .execute::<BoolArray>(ctx)?
-            .to_mask_fill_null_false(ctx)
+        #[cfg(test)]
+        crate::tests::work::ENTRIES.set(crate::tests::work::ENTRIES.get() + rows.len());
+        self.proofs().filter(rows, ctx)
     }
 
     fn proofs(&self) -> Arc<Proofs> {
@@ -340,28 +386,33 @@ impl Condition {
         let generation = self.generation();
         let mut proofs = self.proofs.lock();
         if proofs.generation < generation {
-            *proofs = Arc::new(Proofs::compile(&self.expr, self.is_advice, generation, &self.session));
+            *proofs = Arc::new(Proofs::compile(&self.expr, self.is_advice, generation, &self.session, &self.fields, self.nullable.len()));
         }
         Arc::clone(&proofs)
     }
 }
 
 impl Proofs {
-    fn compile(expr: &BoundExpression, is_advice: bool, generation: Generation, session: &VortexSession) -> Self {
+    fn filter(&self, rows: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Mask> {
+        if rows.is_empty() { return Ok(Mask::new_false(0)) }
+        if !self.is_usable { return Ok(Mask::new_true(rows.len())) }
+        rows.clone().apply_bound(&self.expr)?.execute::<BoolArray>(ctx)?.to_mask_fill_null_false(ctx)
+    }
+
+    fn compile(expr: &BoundExpression, is_advice: bool, generation: Generation, session: &VortexSession, fields: &[Arc<Binding>], nullable: usize) -> Self {
         // Before the values are read.
         let has_values = has_values(expr);
         let expr = ScanProgram::snapshot_dynamic_expr(expr);
         let compile = |proof: Option<BoundExpression>| {
-            proof.and_then(|proof| CompiledProof::compile(proof).ok())
+            let proof = CompiledProof::compile(proof?).ok()?;
+            let inputs = proof.stat_slots.iter().map(|slot| fields.iter().position(|f| f.matches(&slot.input))).collect();
+            Some(BoundProof { proof, inputs })
         };
         Self {
             generation,
-            falsify: compile(EvidenceEvaluator::compile_falsify_with_session(
-                &expr, session,
-            )),
-            satisfy: compile(EvidenceEvaluator::compile_satisfy_with_session(
-                &expr, session,
-            )),
+            nulls: (0..nullable).map(|_| OnceLock::new()).collect(),
+            falsify: compile(EvidenceEvaluator::compile_falsify_with_session(&expr, session)),
+            satisfy: (!is_advice).then(|| compile(EvidenceEvaluator::compile_satisfy_with_session(&expr, session))).flatten(),
             is_usable: !is_advice || has_values && !may_fail(&expr) && !is_true(&expr),
             expr,
         }
@@ -396,40 +447,23 @@ fn has_values(expr: &BoundExpression) -> bool {
     expr.as_opt::<DynamicComparison>().is_none_or(|dynamic| dynamic.scalar().is_some()) && expr.children().iter().all(has_values)
 }
 
-/// Follows names through structs, as far as there are any.
-fn path_of<'a>(root: &DType, names: impl Iterator<Item = &'a FieldName>) -> Option<Path> {
-    let (mut dtype, mut path) = (root.clone(), SmallVec::<[FieldOrdinal; 2]>::new());
-    for name in names {
-        let Some(schema) = dtype.as_struct_fields_opt() else { break };
-        let field = schema.find(name)?;
-        path.push(FieldOrdinal(field));
-        dtype = schema.field_by_index(field)?;
-    }
-    Some(Path::from(&path[..]))
-}
-
-fn fields_read(root: &DType, expr: &BoundExpression) -> VortexResult<SmallVec<[Path; 2]>> {
-    let mut fields: SmallVec<[Path; 2]> = SmallVec::new();
-    for mask in ScanMasks::referenced_field_masks(expr) {
-        let path = match &mask {
-            FieldMask::Exact(path) | FieldMask::Prefix(path) => {
-                // What is below a list is part of the list.
-                let names = path.parts().iter().map_while(|part| match part {
-                    Field::Name(name) => Some(name),
-                    _ => None,
-                });
-                path_of(root, names).ok_or_else(|| vortex_err!("no field {path}"))?
-            }
-            FieldMask::All => Path::from(&[][..]),
+pub(crate) fn fields_read(schema: &mut Fields, masks: Vec<FieldMask>) -> VortexResult<SmallVec<[Arc<Binding>; 2]>> {
+    let mut fields = SmallVec::<[Arc<Binding>; 2]>::new();
+    for mask in masks {
+        let field = match &mask {
+            FieldMask::Exact(path) | FieldMask::Prefix(path) => schema.named(path.parts().iter().map_while(|part| match part {
+                Field::Name(name) => Some(name),
+                _ => None,
+            }))?,
+            FieldMask::All => schema.root.clone(),
         };
-        if path.is_empty() {
-            return Ok((0..root.as_struct_fields().nfields()).map(|field| FieldOrdinal(field).into()).collect());
+        if field.path.is_empty() {
+            return (0..schema.root.dtype.as_struct_fields().nfields()).map(|i| schema.get(&[FieldOrdinal(i)])).collect();
         }
-        fields.push(path);
+        fields.push(field);
     }
-    fields.sort_unstable();
-    // A field comes right before its parts.
-    fields.dedup_by(|part, field| part.starts_with(field));
+    fields.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    fields.dedup_by(|part, field| part.path.starts_with(&field.path));
     Ok(fields)
 }
 
@@ -440,6 +474,10 @@ pub struct ZoneTable {
     dtype: DType,
     row_ends: Arc<[u64]>,
     bounds: ZoneBounds,
+    exact_bounds: bool,
+    exact: Option<Arc<[ExactI64]>>,
+    valid: RowSet,
+    all_null: RowSet,
     min: Option<ArrayRef>,
     max: Option<ArrayRef>,
     null_count: Option<Arc<[Option<u64>]>>,
@@ -474,6 +512,22 @@ pub struct Zone {
 }
 
 impl ZoneTable {
+    #[cfg(feature = "audit")]
+    pub(crate) fn claim(&self, i: usize, ctx: &mut ExecutionCtx) -> VortexResult<Zone> {
+        let mut bound = |a: &Option<ArrayRef>| -> VortexResult<Option<Scalar>> {
+            Ok(a.as_ref().map(|a| a.execute_scalar(i, ctx)).transpose()?.filter(|s| !s.is_null()))
+        };
+        Ok(Zone {
+            min: bound(&self.min)?,
+            upper: bound(&self.max)?.map(InclusiveUpper),
+            null_count: self.null_count.as_ref().and_then(|c| c[i]),
+            nan_count: self.nan_count.as_ref().and_then(|c| c[i]),
+        })
+    }
+
+    #[cfg(feature = "audit")]
+    pub(crate) fn dtype(&self) -> &DType { &self.dtype }
+
     /// `row_ends` are exclusive and ascending. The first zone starts at row zero.
     pub fn try_new(
         dtype: DType,
@@ -483,12 +537,7 @@ impl ZoneTable {
     ) -> VortexResult<Self> {
         let zones = row_ends.len();
         vortex_ensure!(row_ends.is_sorted(), "zone row ends must ascend");
-        let ZoneColumns {
-            min,
-            upper,
-            null_count,
-            nan_count,
-        } = columns;
+        let ZoneColumns { min, upper, null_count, nan_count } = columns;
         let max = upper.map(|InclusiveUpper(value)| value);
         for column in [&min, &max, &null_count, &nan_count].into_iter().flatten() {
             vortex_ensure!(column.len() == zones, "one statistic per zone");
@@ -502,20 +551,32 @@ impl ZoneTable {
         }
         let min = min.map(|min| clean_bound(min, true, ctx)).transpose()?;
         let max = max.map(|max| clean_bound(max, false, ctx)).transpose()?;
+        let null_count = null_count.map(|c| read_counts(c, ctx)).transpose()?;
+        let nan_count = nan_count.map(|c| read_counts(c, ctx)).transpose()?;
+        let mut ranges = Vec::with_capacity(zones);
+        let (mut valid, mut all_null) = (vec![], vec![]);
         let mut start = 0;
-        let ranges: Arc<[Range<u64>]> = row_ends
-            .iter()
-            .map(|&end| std::mem::replace(&mut start, end)..end)
-            .collect();
+        for (i, &end) in row_ends.iter().enumerate() {
+            ranges.push(start..end);
+            let nulls = null_count.as_ref().and_then(|c| c[i]);
+            #[cfg(test)]
+            crate::tests::work::COUNTS.set(crate::tests::work::COUNTS.get() + 1);
+            let nan = nan_count.as_ref().and_then(|c| c[i]).unwrap_or(0);
+            let total = nulls.unwrap_or(0).checked_add(nan);
+            vortex_ensure!(total.is_some_and(|n| n <= end - start), "invalid counts in zone {i}");
+            if nulls == Some(0) { valid.push(start..end) }
+            if nulls == Some(end - start) { all_null.push(start..end) }
+            start = end;
+        }
         Ok(Self {
-            dtype,
-            row_ends,
-            bounds: ZoneBounds::Ragged(ranges),
-            min,
-            max,
-            null_count: null_count.map(|counts| read_counts(counts, ctx)).transpose()?,
-            nan_count: nan_count.map(|counts| read_counts(counts, ctx)).transpose()?,
+            dtype, row_ends, bounds: ZoneBounds::Ragged(ranges.into()), min, max, null_count, nan_count,
+            exact_bounds: false, exact: None,
+            valid: RowSet::from_ranges(valid), all_null: RowSet::from_ranges(all_null),
         })
+    }
+
+    fn zone_len(&self, i: usize) -> u64 {
+        self.row_ends[i] - i.checked_sub(1).map_or(0, |prev| self.row_ends[prev])
     }
 
     pub fn from_zones(
@@ -548,14 +609,52 @@ impl ZoneTable {
         Self::try_new(dtype, row_ends, columns, ctx)
     }
 
+    /// Exact SQL results for these same zones, independent of the pruning bounds.
+    pub fn with_exact_i64(mut self, exact: Vec<ExactI64>) -> VortexResult<Self> {
+        vortex_ensure!(matches!(self.dtype, DType::Primitive(vortex_array::dtype::PType::I64, _)), "expected i64 zones");
+        vortex_ensure!(exact.len() == self.row_ends.len(), "one set of answers per zone");
+        self.exact = Some(exact.into());
+        Ok(self)
+    }
+
+    pub(crate) fn i64_stats(&self, zone: usize) -> Option<(Option<u64>, ExactI64)> {
+        if !matches!(self.dtype, DType::Primitive(vortex_array::dtype::PType::I64, _)) {
+            return None;
+        }
+        let nulls = self.null_count.as_ref().and_then(|counts| counts[zone]);
+        let exact = self.exact.as_ref().map(|answers| answers[zone]).unwrap_or_default();
+        Some((nulls, exact))
+    }
+
+    /// A table is usable only over the complete local row range it describes.
+    pub fn covers(&self, rows: u64) -> bool { self.row_ends.last().copied().unwrap_or(0) == rows }
+
     pub fn row_ends(&self) -> &Arc<[u64]> {
         &self.row_ends
     }
 
-    /// Rows of zones that are known to hold no null.
-    pub(crate) fn without_nulls(&self) -> RowSet {
-        let Some(counts) = &self.null_count else { return RowSet::default() };
-        self.rows(&Mask::from_iter(counts.iter().map(|count| *count == Some(0))))
+    /// The format certifies that both bounds, wherever present, are attained.
+    /// This is stronger than the upper-bound guarantee needed for pruning.
+    pub fn with_exact_bounds(mut self, exact: bool) -> Self {
+        self.exact_bounds = exact;
+        self
+    }
+
+    /// One count per zone, with missing entries for unknown counts.
+    pub fn null_counts(&self) -> Option<&[Option<u64>]> {
+        self.null_count.as_deref()
+    }
+
+    /// Bounds certified by the format, with missing entries for unknown values.
+    /// Float bounds require proof of no NaNs. Zero has a normalized sign.
+    pub fn exact_bounds(&self) -> Option<(&ArrayRef, &ArrayRef)> {
+        if !self.exact_bounds {
+            return None;
+        }
+        if self.dtype.is_float() && !self.nan_count.as_ref()?.iter().all(|n| *n == Some(0)) {
+            return None;
+        }
+        Some((self.min.as_ref()?, self.max.as_ref()?))
     }
 
     fn rows(&self, zones: &Mask) -> RowSet {
@@ -569,58 +668,42 @@ impl ZoneTable {
         }
     }
 
-    fn bind(&self, slot: &CompiledStatSlot, count_nulls: bool) -> VortexResult<Option<ArrayRef>> {
-        let is_min = slot.agg.is::<Min>();
-        if is_min || slot.agg.is::<Max>() {
-            // These bounds leave NaN out, so they cannot answer an aggregate that includes it.
-            if self.dtype.is_float() && Stat::from_aggregate_fn(&slot.agg).is_none() {
-                return Ok(None);
-            }
-            return Ok(if is_min { &self.min } else { &self.max }.clone());
+    fn bind(&self, slot: &CompiledStatSlot, conditional: bool, below: bool) -> Option<ArrayRef> {
+        let agg = &slot.agg;
+        let stat = Stat::from_aggregate_fn(agg);
+        if agg.is::<Min>() || agg.is::<Max>() {
+            if self.dtype.is_float() && stat.is_none() { return None }
+            return if agg.is::<Min>() { self.min.clone() } else { self.max.clone() };
         }
-        // The rules for counts live in `ZoneStats`, which does not need the bounds for them.
-        let at = |counts: &Option<Arc<[Option<u64>]>>, zone: usize| counts.as_ref()?[zone];
-        let zones: Vec<_> = (0..self.row_ends.len())
-            .map(|zone| {
-                Some(ZoneStats {
-                    min: None,
-                    max: None,
-                    null_count: at(&self.null_count, zone).filter(|_| count_nulls),
-                    nan_count: at(&self.nan_count, zone),
-                    is_exact: false,
-                })
-            })
-            .collect();
-        ZoneStats::bind_stat_array(&zones, &self.bounds, &self.dtype, &slot.agg, &slot.stat_dtype)
+        let nan = stat == Some(Stat::NaNCount) || agg.is::<AllNan>() || agg.is::<AllNonNan>();
+        let count = matches!(stat, Some(Stat::NaNCount | Stat::NullCount));
+        let none = agg.is::<AllNonNull>() || agg.is::<AllNonNan>();
+        if !count && !none && !agg.is::<AllNull>() && !agg.is::<AllNan>() { return None }
+        if nan && !self.dtype.is_float() || !nan && conditional {
+            let zero = if count { Scalar::from(0_u64) } else { Scalar::from(none) };
+            return Some(ConstantArray::new(zero.into_nullable(), self.row_ends.len()).into_array());
+        }
+        let counts = if nan { self.nan_count.as_ref()? } else if below { return None } else { self.null_count.as_ref()? };
+        if count { return Some(PrimitiveArray::from_option_iter(counts.iter().copied()).into_array()) }
+        Some(BoolArray::from_iter(counts.iter().enumerate().map(|(i, n)| n.map(|n|
+            if none { n == 0 } else { n > 0 && n == self.zone_len(i) }))).into_array())
     }
 }
 
 fn read_counts(counts: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Arc<[Option<u64>]>> {
+    vortex_ensure!(matches!(counts.dtype(), DType::Primitive(vortex_array::dtype::PType::U64, _)), "counts must be u64");
     let counts = counts.execute::<PrimitiveArray>(ctx)?;
     let valid = counts.validity()?.execute_mask(counts.len(), ctx)?;
-    Ok(counts
-        .as_slice::<u64>()
-        .iter()
-        .zip(valid.iter())
-        .map(|(&count, valid)| valid.then_some(count))
-        .collect())
+    Ok(counts.as_slice::<u64>().iter().zip(valid.iter()).map(|(&n, valid)| valid.then_some(n)).collect())
 }
 
 /// Drops NaN and widens signed zeros.
-fn clean_bound(
-    bound: ArrayRef,
-    is_min: bool,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
+fn clean_bound(bound: ArrayRef, is_min: bool, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
     Ok(if bound.dtype().is_float() {
         let values = bound.execute::<PrimitiveArray>(ctx)?;
         let valid = values.validity()?.execute_mask(values.len(), ctx)?;
         match_each_float_ptype!(values.ptype(), |T| {
-            let zero = if is_min {
-                -T::default()
-            } else {
-                T::default()
-            };
+            let zero = if is_min { -T::default() } else { T::default() };
             let source = values.as_slice::<T>();
             let clean = |value: T| if value == zero { zero } else { value };
             PrimitiveArray::from_option_iter(
@@ -634,6 +717,13 @@ fn clean_bound(
     } else {
         bound.execute::<Canonical>(ctx)?.into_array()
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TRIALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static ZONE_TRIALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static NULL_TRIALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -651,6 +741,23 @@ mod tests {
     use vortex_array::scalar::NumericOperator;
 
     use super::*;
+
+    struct Answer { proven_true: RowSet, proven_false: RowSet }
+
+    impl Conclusion {
+        fn answer(&self, mut known: Known) -> Answer {
+            for (fact, rows) in &self.valid { known.prove(fact, rows); }
+            let (proven_false, proven_true) = self.decide(&known, &known.open(self.key.0), |_, _, _| {});
+            Answer { proven_false, proven_true }
+        }
+    }
+
+    impl Condition {
+        fn zones(&self, tables: &[(&Path, &ZoneTable)], ctx: &mut ExecutionCtx) -> VortexResult<Answer> {
+            let n = tables.iter().filter_map(|(_, t)| t.row_ends.last().copied()).max().unwrap_or_default();
+            Ok(self.prove(0..n, tables, ctx)?.answer(Known::all(0..n)))
+        }
+    }
 
     const NAMES: [&str; 4] = ["a", "b", "f", "s"];
     const OPS: [CompareOperator; 6] = [
@@ -877,7 +984,7 @@ mod tests {
         };
         let table = ZoneTable::from_zones(DType::Utf8(Nullability::Nullable), [2].into(), &[zone], &mut ctx)?;
         let field = Path::from(FieldOrdinal(3));
-        let proof = conditions.iter().next().unwrap().prove(&[(&field, &table)], &mut ctx)?;
+        let proof = conditions.iter().next().unwrap().zones(&[(&field, &table)], &mut ctx)?;
         assert!(!proof.proven_true.contains(1));
         Ok(())
     }
@@ -897,7 +1004,7 @@ mod tests {
         ];
         let table = ZoneTable::from_zones(DType::Utf8(Nullability::Nullable), [2, 3].into(), &zones, &mut ctx)?;
         let field = Path::from(FieldOrdinal(3));
-        let proof = conditions.iter().next().unwrap().prove(&[(&field, &table)], &mut ctx)?;
+        let proof = conditions.iter().next().unwrap().zones(&[(&field, &table)], &mut ctx)?;
         assert_eq!(proof.proven_false.to_runs_vec(), [2..3]);
         Ok(())
     }
@@ -964,9 +1071,10 @@ mod tests {
 
             let mut all = Mask::new_true(rows);
             for condition in conditions.iter() {
-                let input = table.array(nullable_root, condition.fields());
+                let fields: Vec<_> = condition.fields().cloned().collect();
+                let input = table.array(nullable_root, &fields);
                 let exact = condition.filter(&input, &mut ctx)?;
-                let proof = condition.prove(&zones, &mut ctx)?;
+                let proof = condition.zones(&zones, &mut ctx)?;
                 for row in 0..rows {
                     let hit = exact.value(row);
                     let context = || {
@@ -994,7 +1102,7 @@ mod tests {
                     counts = [0; 4];
                 }
                 let add = |to: &mut [u64; 4]| (0..4).for_each(|i| to[i] += counts[i]);
-                match condition.fields() {
+                match &fields[..] {
                     [field] => {
                         add(&mut single);
                         if field[0].0 == 2 {
@@ -1004,7 +1112,7 @@ mod tests {
                     _ => add(&mut joint),
                 }
                 if shared.is_none() && condition.fields().len() > 1 {
-                    let tables = zones.iter().filter(|z| condition.fields().contains(z.0));
+                    let tables = zones.iter().filter(|z| fields.contains(z.0));
                     let mut ends = tables.map(|z| z.1.row_ends());
                     let first = ends.next();
                     if ends.any(|e| Some(e) != first) {
@@ -1076,7 +1184,7 @@ mod tests {
         let conditions = Conditions::compile(&dtype, Some(&filter), &[], &session)?;
         let condition = conditions.get(ConditionId(0));
         let [first, second] = [0, 1].map(|f| Path::from(FieldOrdinal(f)));
-        assert_eq!(condition.fields(), [first.clone(), second.clone()]);
+        assert_eq!(condition.fields().cloned().collect::<Vec<_>>(), [first.clone(), second.clone()]);
         let mut table = |ends: [u64; 3], values: [(i32, i32); 3]| {
             let zones = values.map(|(min, max)| Zone {
                 min: Some(min.into()),
@@ -1090,11 +1198,11 @@ mod tests {
         let a = table([10, 20, 30], [(0, 9), (10, 19), (20, 29)])?;
         let b = table([10, 20, 30], [(10, 12), (15, 16), (5, 20)])?;
         let moved = table([10, 21, 30], [(10, 12), (15, 16), (5, 20)])?;
-        let proof = condition.prove(&[(&first, &a), (&second, &b)], &mut ctx)?;
+        let proof = condition.zones(&[(&first, &a), (&second, &b)], &mut ctx)?;
         assert_eq!(proof.proven_true.to_runs_vec(), [0..10]);
         assert_eq!(proof.proven_false.to_runs_vec(), [20..30]);
         let proof =
-            condition.prove(&[(&first, &a), (&second, &moved)], &mut ctx)?;
+            condition.zones(&[(&first, &a), (&second, &moved)], &mut ctx)?;
         assert!(proof.proven_true.is_empty() && proof.proven_false.is_empty());
         Ok(())
     }
@@ -1129,14 +1237,21 @@ mod tests {
                 let filter = expr.bind(&dtype)?;
                 let conditions = Conditions::compile(&dtype, Some(&filter), &[], &session)?;
                 let values = PrimitiveArray::from_option_iter(values.iter().copied().map(Some)).into_array();
-                let prove = |not_null, ctx: &mut _| conditions.get(ConditionId(0)).prove_values(&values, not_null, 10, ctx);
-                let proof = prove(not_null, &mut ctx)?;
+                let summary = conditions.get(ConditionId(0)).prove_values(0..10, &values, &mut ctx)?;
+                let prove = |valid| {
+                    let mut known = Known::all(0..10);
+                    if valid {
+                        known.prove(&Fact::NotNull(FieldOrdinal(0).into()), &RowSet::from_range(0..10));
+                    }
+                    summary.answer(known)
+                };
+                let proof = prove(not_null);
                 let got = (proof.proven_false.len() == 10, proof.proven_true.len() == 10);
                 if !dtype.is_nullable() {
                     assert_eq!(got, want, "{expr}");
                 } else {
                     // Statistics of the field do not speak for rows whose struct is null.
-                    let claimed = prove(true, &mut ctx)?;
+                    let claimed = prove(true);
                     assert_eq!((claimed.proven_false, claimed.proven_true), (proof.proven_false, proof.proven_true), "{expr}");
                 }
             }
@@ -1171,12 +1286,12 @@ mod tests {
             nan_count: None,
         };
         let zones = ZoneTable::try_new(field, [10, 20, 30].into(), columns, &mut ctx)?;
-        let before = condition.prove(&[(&FieldOrdinal(0).into(), &zones)], &mut ctx)?;
-        assert_eq!(before.proven_true.to_runs_vec(), [0..30]);
+        let before = condition.zones(&[(&FieldOrdinal(0).into(), &zones)], &mut ctx)?;
+        assert!(before.proven_true.is_empty());
         assert!(before.proven_false.is_empty());
         bound.store(15, Atomic::SeqCst);
-        let after = condition.prove(&[(&FieldOrdinal(0).into(), &zones)], &mut ctx)?;
-        assert_eq!(after.proven_true.to_runs_vec(), [0..10]);
+        let after = condition.zones(&[(&FieldOrdinal(0).into(), &zones)], &mut ctx)?;
+        assert!(after.proven_true.is_empty());
         assert_eq!(after.proven_false.to_runs_vec(), [20..30]);
         Ok(())
     }

@@ -26,6 +26,7 @@ impl DatabaseExt for DatabaseRef {
         );
         for (name, format) in TABLE_SCAN_FUNCTIONS {
             self.register_table_scan(name, format.registration())?;
+            self.register_table_scan(&format!("next_{}", format.extension()), format.next())?;
         }
         Ok(())
     }

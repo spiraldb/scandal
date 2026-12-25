@@ -250,6 +250,30 @@ fn duckdb_scandal_parquet_vortex_and_duckdb_parity_on_tpch_lineitem() -> VortexR
 }
 
 #[test]
+fn count_after_delete_with_empty_projection() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let path = dir.path().join("deleted.duckdb");
+    let db = Database::open(&path)?;
+    let conn = db.connect()?;
+    scandal_duckdb::initialize(&db)?;
+    // Keep the deleted tuple in the physical row domain across checkpoints.
+    conn.query("SET max_vacuum_tasks=0")?;
+    conn.query("CREATE TABLE t AS SELECT i FROM range(250000) r(i)")?;
+    conn.query("CHECKPOINT")?;
+    conn.query("DELETE FROM t WHERE i IN (42, 129031)")?;
+    conn.query("CHECKPOINT")?;
+    assert_eq!(query_i64(&conn, "SELECT MAX(rowid) FROM t")?, 249_999);
+    let live = query_i64(&conn, "SELECT COUNT(*) FROM t")?;
+    let source = format!("scandal_duckdb('{}', 't')", path.display());
+    let count = format!("SELECT COUNT(*) FROM {source}");
+    assert_eq!(query_i64(&conn, &count)?, live);
+    // OFFSET keeps the aggregate above the zero-column scan.
+    let sql = format!("SELECT COUNT(*) FROM (SELECT 1 FROM {source} OFFSET 1)");
+    assert_eq!(query_i64(&conn, &sql)?, live - 1);
+    Ok(())
+}
+
+#[test]
 fn duckdb_scandal_duckdb_multi_row_group_codecs_filters_and_live_deletes_parity() -> VortexResult<()>
 {
     let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;

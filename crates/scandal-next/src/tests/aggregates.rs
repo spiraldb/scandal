@@ -1,0 +1,315 @@
+//! Same physical plan and static predicate, with and without aggregate facts.
+
+use super::*;
+use crate::aggregate::{ExactI64, Measure::*};
+
+type Answer = [Option<i128>; 6];
+
+fn run(plan: Plan, filter: Option<Expression>, data: &[Vec<i64>]) -> (Answer, Stats, Vec<Span>) {
+    let filter = filter.map(|expr| expr.bind(plan.dtype()).unwrap());
+    let config = Config { memory: 1 << 26, ..Config::new(session()) };
+    let measures = vec![Rows, Count(1), Min(1), Max(1), Sum(1), Sum(2)];
+    let scan = Scan::aggregate(Arc::new(plan), filter, measures, config).unwrap();
+    let mut worker = scan.worker();
+    let mut ctx = ExecutionCtx::new(session());
+    let mut answer: Answer = [Some(0), Some(0), None, None, None, None];
+    let mut spans = vec![];
+    for _ in 0..10_000 {
+        match worker.step(|| 0, 1).unwrap() {
+            Progress::Output(batch) => {
+                assert_eq!(batch.array.len(), 1);
+                let partial = batch.array.execute::<StructArray>(&mut ctx).unwrap();
+                for (i, field) in partial.iter_unmasked_fields().enumerate() {
+                    let scalar = field.execute_scalar(0, &mut ctx).unwrap();
+                    if scalar.is_null() { continue }
+                    let value = match i {
+                        0 | 1 => i128::from(scalar.as_primitive().as_::<u64>().unwrap()),
+                        2 | 3 => i128::from(scalar.as_primitive().as_::<i64>().unwrap()),
+                        _ => scalar.as_decimal().decimal_value().unwrap().cast::<i128>().unwrap(),
+                    };
+                    answer[i] = Some(match (i, answer[i]) {
+                        (_, None) => value,
+                        (2, Some(old)) => old.min(value),
+                        (3, Some(old)) => old.max(value),
+                        (_, Some(old)) => old + value,
+                    });
+                }
+            }
+            Progress::Done => return (answer, scan.stats(), spans),
+            Progress::Continue => {}
+            Progress::Idle => panic!("aggregate stalled"),
+            Progress::Reads(reads) => for read in reads {
+                let span = read.span();
+                spans.push(span);
+                let bytes = if span.object >= METADATA {
+                    ByteBuffer::from(vec![0; span.len as usize])
+                } else {
+                    let from = span.offset as usize / 8;
+                    let rows = &data[span.object as usize][from..from + span.len as usize / 8];
+                    ByteBuffer::from(rows.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+                };
+                read.complete(0, Ok(bytes));
+            },
+        }
+    }
+    panic!("aggregate stalled")
+}
+
+fn facts(values: &[i64]) -> ZoneTable {
+    let rows = values.len() as u64;
+    let min = *values.iter().min().unwrap();
+    let max = *values.iter().max().unwrap();
+    let sum = values.iter().map(|&n| i128::from(n)).sum();
+    ZoneTable::from_zones(int(), [rows].into(), &[zone(min, max)], &mut ExecutionCtx::new(session())).unwrap()
+        .with_exact_i64(vec![ExactI64 { min: Some(min), max: Some(max), sum: Some(sum) }]).unwrap()
+}
+
+#[test]
+fn whole_zone_mixed_or_fully_answered() {
+    let data = vec![vec![1; 4], vec![i64::MAX, 1, -1, i64::MAX], vec![3; 4]];
+    for n in 0..=2 {
+        let mut plan = structure((0..3).map(|field| leaf(&plain(), field, 0, 4)).collect());
+        plan = plan.with_evidence(evidence((0..=n).map(|i| (i, Cell::ready(facts(&data[i])))).collect()));
+        let (answer, stats, spans) = run(plan, Some(gte(col("a"), 1)), &data);
+        let max = i128::from(i64::MAX);
+        assert_eq!(answer, [Some(4), Some(4), Some(-1), Some(max), Some(max * 2), Some(12)]);
+        assert_eq!((stats.reads, stats.bytes_read), (2 - n as u64, 32 * (2 - n as u64)), "{spans:?}");
+    }
+}
+
+fn late<T: Clone + Send + Sync + 'static>(object: u32, value: T) -> Cell<T> {
+    let span = Span { object: METADATA + object, offset: 0, len: 64 };
+    Cell::read(span, move |_| Ok(Step::Ready(value.clone(), 64)))
+}
+
+#[test]
+fn late_filter_table_also_answers_measures_but_an_unrequested_cell_stays_cold() {
+    let data = vec![vec![1; 32]; 3];
+    let mut plan = structure((0..3).map(|field| leaf(&plain(), field, 0, 32)).collect());
+    plan = plan.with_evidence(evidence(vec![(1, late(1, facts(&data[1]))), (2, late(2, facts(&data[2])))]));
+    let (answer, _, spans) = run(plan, Some(gte(col("b"), 1)), &data);
+    assert_eq!(answer, [Some(32), Some(32), Some(1), Some(1), Some(32), Some(32)]);
+    assert_eq!(spans.iter().map(|s| s.object).collect::<Vec<_>>(), [METADATA + 1, 2]);
+}
+
+#[test]
+fn one_contribution_across_a_cut() {
+    let n = 150_000;
+    let data = vec![vec![1; n]; 3];
+    let mut plan = structure((0..3).map(|field| leaf(&plain(), field, 0, n as u64)).collect());
+    plan = plan.with_evidence(evidence(vec![(1, Cell::ready(facts(&data[1])))]));
+    let (answer, stats, _) = run(plan, None, &data);
+    let count = Some(n as i128);
+    assert_eq!(answer, [count, count, Some(1), Some(1), count, count]);
+    assert_eq!((stats.reads, stats.bytes_read, stats.leaves_opened), (1, n as u64 * 8, 1));
+}
+
+/// Zero encodes NULL in b and c, as in Plain. A mask bit offers a single
+/// measure on b (count, min, max, sum) or the sum on c. No bit ever changes a.
+struct Table {
+    data: Vec<Vec<i64>>,
+    width: usize,
+    masks: Vec<u8>,
+    deleted: Vec<u64>,
+}
+
+impl Table {
+    fn plan(&self, with: bool, delayed: u8) -> Plan {
+        let rows = self.data[0].len() as u64;
+        let ends: Arc<[u64]> = (1..=self.masks.len()).map(|i| (i * self.width) as u64).collect();
+        let types = vec![int(), int().as_nullable(), int().as_nullable()];
+        let names = root(3).as_struct_fields().names().clone();
+        let dtype = DType::Struct(StructFields::new(names, types.clone()), Nullability::NonNullable);
+        let mut columns = vec![];
+        let mut tables = vec![];
+        let mut ctx = ExecutionCtx::new(session());
+        for (i, ty) in types.into_iter().enumerate() {
+            let codec = Arc::new(Plain { null_zero: i > 0, ..Default::default() });
+            let pages = (0..self.masks.len()).map(|j| {
+                let bytes = span(i, (j * self.width) as u64, self.width as u64);
+                Arc::new(Plan::leaf(self.width as u64, codec.leaf(0, bytes)))
+            }).collect();
+            columns.push(Arc::new(Plan::concat(ty.clone(), pages).unwrap()));
+            if i != 0 && !with { continue }
+            let mut zones = vec![];
+            let mut exact = vec![];
+            for (values, &bits) in self.data[i].chunks(self.width).zip(&self.masks) {
+                let live = values.iter().copied().filter(|v| i == 0 || *v != 0);
+                let (min, max) = (live.clone().min(), live.clone().max());
+                let nulls = (values.len() - live.clone().count()) as u64;
+                // Deliberately unattained pruning bounds for both aggregate columns.
+                zones.push(if i == 0 { zone(min.unwrap(), max.unwrap()) } else {
+                    Zone {
+                        min: Some(i64::MIN.into()), upper: Some(InclusiveUpper(i64::MAX.into())),
+                        null_count: (bits & 1 != 0).then_some(nulls), ..Default::default()
+                    }
+                });
+                exact.push(ExactI64 {
+                    min: min.filter(|_| bits & 2 != 0),
+                    max: max.filter(|_| bits & 4 != 0),
+                    sum: min.filter(|_| bits & (if i == 1 { 8 } else { 16 }) != 0)
+                        .map(|_| live.map(i128::from).sum()),
+                });
+            }
+            let table = ZoneTable::from_zones(ty, Arc::clone(&ends), &zones, &mut ctx).unwrap();
+            let table = if i == 0 { table } else { table.with_exact_i64(exact).unwrap() };
+            let table = if delayed & (1 << i) != 0 { late(i as u32, table) } else { Cell::ready(table) };
+            tables.push((i, table));
+        }
+        let deletes = (!self.deleted.is_empty()).then(|| {
+            let rows = RowSet::from_indices(self.deleted.clone()).unwrap();
+            if delayed & 8 != 0 { late(3, rows) } else { Cell::ready(rows) }
+        });
+        let mut plan = Plan::group(rows, dtype, Children::resident(columns), deletes).unwrap();
+        plan = plan.with_evidence(evidence(tables));
+        plan
+    }
+
+    fn naive(&self, lower: i64, upper: i64) -> Answer {
+        let rows = self.data[0].iter().enumerate()
+            .filter(|(i, a)| (lower..upper).contains(*a) && !self.deleted.contains(&(*i as u64)))
+            .map(|(i, _)| i);
+        let values = |j: usize| rows.clone().map(move |i| self.data[j][i]).filter(|&v| v != 0).map(i128::from);
+        [
+            Some(rows.clone().count() as i128), Some(values(1).count() as i128),
+            values(1).min(), values(1).max(),
+            values(1).reduce(|a, b| a + b), values(2).reduce(|a, b| a + b),
+        ]
+    }
+}
+
+#[test]
+fn separate_residuals_share_a_decode() {
+    let table = Table {
+        data: vec![vec![1; 32], (1..=32).map(|x| if x % 8 == 0 { 0 } else { x }).collect(), vec![-1; 32]],
+        width: 8, masks: vec![31, 23, 14, 31], deleted: vec![],
+    };
+    for with in [false, true] {
+        let (actual, stats, spans) = run(table.plan(with, 0), Some(gte(col("a"), 1)), &table.data);
+        assert_eq!(actual, table.naive(1, 2));
+        eprintln!("with={with} reads={} bytes={} opened={}", stats.reads, stats.bytes_read, stats.leaves_opened);
+        if with {
+            // Only SUM(b) in the second zone and COUNT(b), SUM(c) in the third.
+            assert_eq!(stats.leaves_opened, 3);
+            assert_eq!(stats.bytes_read, 192, "{spans:?}");
+        } else {
+            assert_eq!(stats.bytes_read, 512);
+        }
+    }
+}
+
+#[test]
+fn randomized_against_rows() {
+    let mut totals = [[0u64; 3]; 2];
+    for seed in 1..=500u64 {
+        let mut state = seed;
+        let mut pick = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let width = 1 + pick(20) as usize;
+        let mut table = Table { data: vec![vec![]; 3], width, masks: vec![], deleted: vec![] };
+        let rate = [0, 1, 500, 999, 1000][pick(5) as usize];
+        for _ in 0..1 + pick(9) {
+            let center = pick(10) as i64;
+            table.masks.push(pick(32) as u8);
+            let all_null = pick(5) == 0;
+            for _ in 0..width {
+                if pick(1000) < rate { table.deleted.push(table.data[0].len() as u64) }
+                table.data[0].push(center + pick(3) as i64);
+                for j in 1..3 {
+                    table.data[j].push(if all_null { 0 } else {
+                        match pick(10) {
+                            0 => i64::MAX,
+                            1 => i64::MIN,
+                            2 | 3 => 0,
+                            _ => pick(21) as i64 - 10,
+                        }
+                    });
+                }
+            }
+        }
+        let lower = pick(9) as i64;
+        let upper = lower + pick(14) as i64;
+        let delayed = pick(16) as u8;
+        let expected = table.naive(lower, upper);
+        for with in [false, true] {
+            let filter = and(gte(col("a"), lower), lt(col("a"), upper));
+            let (actual, stats, _) = run(table.plan(with, delayed), Some(filter), &table.data);
+            assert_eq!(actual, expected, "seed {seed} with={with} delayed={delayed}");
+            let total = &mut totals[usize::from(with)];
+            total[0] += stats.reads;
+            total[1] += stats.bytes_read;
+            total[2] += stats.leaves_opened;
+        }
+    }
+    eprintln!("500 cases [reads, bytes, opens] without / with {totals:?}");
+    assert!(totals[1][1] < totals[0][1]);
+}
+
+#[test]
+fn fully_answered_middle_zone_is_never_read() {
+    let table = Table {
+        data: vec![vec![1; 24], (1..=24).collect(), vec![3; 24]],
+        width: 8, masks: vec![0, 31, 0], deleted: vec![],
+    };
+    let (baseline, stats, _) = run(table.plan(false, 0), Some(gte(col("a"), 1)), &table.data);
+    assert_eq!(baseline, table.naive(1, 2));
+    assert_eq!((stats.reads, stats.bytes_read), (2, 384));
+    let (actual, stats, spans) = run(table.plan(true, 0), Some(gte(col("a"), 1)), &table.data);
+    assert_eq!(actual, table.naive(1, 2));
+    assert_eq!((stats.reads, stats.bytes_read, stats.bytes_bridged), (4, 256, 0), "{spans:?}");
+}
+
+#[test]
+fn deletes_disqualify_the_touched_zone_and_all_null_needs_no_decode() {
+    let table = Table {
+        data: vec![vec![1; 12], vec![0, 0, 0, 0, 3, -5, 0, 2, -3, 4, 1, 0], vec![0; 12]],
+        width: 4, masks: vec![1, 31, 31], deleted: vec![5],
+    };
+    let (actual, stats, spans) = run(table.plan(true, 0), None, &table.data);
+    assert_eq!(actual, table.naive(1, 2));
+    assert_eq!((stats.reads, stats.bytes_read), (2, 64), "{spans:?}");
+}
+
+#[test]
+fn repeated_evidence_and_joined_groups_count_once_in_root_coordinates() {
+    let data = vec![vec![1; 8], (1..=8).collect(), vec![2; 8]];
+    let group = |i: usize| {
+        let mut plan = structure((0..3).map(|field| leaf(&plain(), field, i as u64 * 4, 4)).collect());
+        let values = &data[1][4 * i..4 * i + 4];
+        // The missing measure alternates. Both groups still read b.
+        let mut exact = ExactI64 { sum: Some(values.iter().copied().map(i128::from).sum()), ..Default::default() };
+        if i == 1 {
+            exact = ExactI64 { min: Some(5), max: Some(8), sum: None };
+        }
+        let table = facts(values).with_exact_i64(vec![exact]).unwrap();
+        for _ in 0..2 {
+            plan = plan.with_evidence(evidence(vec![(1, Cell::ready(table.clone()))]));
+        }
+        plan
+    };
+    let (actual, stats, _) = run(concat(vec![group(0), group(1)]), None, &data);
+    assert_eq!(actual, [Some(8), Some(8), Some(1), Some(8), Some(36), Some(16)]);
+    assert_eq!(stats.leaves_opened, 4);
+}
+
+#[test]
+fn two_predicates_and_measures_share_one_table_lookup() {
+    let data = vec![vec![1; 32]; 3];
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let table = late(1, facts(&data[1]));
+    let plan = structure((0..3).map(|i| leaf(&plain(), i, 0, 32)).collect())
+        .with_evidence(Evidence::Zones(Arc::new(move |path| {
+            if path != [FieldOrdinal(1)] { return None }
+            seen.fetch_add(1, SeqCst);
+            Some(table.clone())
+        })));
+    let (answer, _, spans) = run(plan, Some(and(gte(col("b"), 1), lt(col("b"), 2))), &data);
+    assert_eq!(calls.load(SeqCst), 1);
+    assert_eq!(answer, [Some(32), Some(32), Some(1), Some(1), Some(32), Some(32)]);
+    assert_eq!(spans.iter().map(|s| s.object).collect::<Vec<_>>(), [METADATA + 1, 2]);
+}

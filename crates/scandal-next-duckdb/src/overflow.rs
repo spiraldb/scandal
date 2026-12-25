@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use scandal_duckdb_format::codec::string::OverflowStart;
-use scandal_next::plan::{Bound, Cell, Children, Codec, Need, Opening, Plan, Run as Pieces, Step};
+use scandal_next::plan::{Bound, Cell, Codec, Need, Opening, ColumnPlan as Plan, Run as Pieces, Step};
 use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
@@ -50,7 +50,7 @@ pub(crate) fn refine(column: &Arc<Column>, part: usize, inputs: Blocks) -> Cell<
         let dtype = column.dtype().clone();
         let codec = Arc::new(LongStrings { column: Arc::clone(&column), part, blocks, cells, runs });
         let leaves: VortexResult<Vec<_>> = (0..row_ends.len()).map(|at| codec.leaf(at, &row_ends)).collect();
-        Ok(Step::Ready(Arc::new(Plan::concat(dtype, row_ends, Children::resident(leaves?))), weight))
+        Ok(Step::Ready(Arc::new(Plan::concat(dtype, leaves?)?), weight))
     })
 }
 
@@ -78,7 +78,7 @@ impl LongStrings {
         let run = &self.runs[at];
         let first = run.strings.first().map(|string| self.need(string.block)).transpose()?;
         let leaf = Codec::leaf(self, at as u32, first.into_iter().collect());
-        Ok(Arc::new(Plan::leaf(row_ends[at] - run.start, self.column.dtype().clone(), leaf)))
+        Ok(Arc::new(Plan::leaf(row_ends[at] - run.start, leaf)))
     }
 }
 

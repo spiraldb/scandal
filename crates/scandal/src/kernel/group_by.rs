@@ -26,7 +26,7 @@ use fast::FastAggKind;
 use groups::{Slots, singleton_groups};
 use multikey::try_integer_groups;
 
-use crate::kernel::cardinality::AtomicGroupByCardinalityPolicy;
+pub use crate::kernel::cardinality::AtomicGroupByCardinalityPolicy;
 #[cfg(test)]
 use crate::kernel::cardinality::GroupByCardinalityPolicy;
 use crate::morsel::CanonicalSlots;
@@ -159,6 +159,13 @@ pub fn build_zone_group_batch(
 pub(super) struct GroupByExecOpts<'a> {
     pub(super) slots: Option<&'a CanonicalSlots>,
     pub(super) reorderable_floats: bool,
+}
+
+impl AtomicGroupByCardinalityPolicy {
+    /// Group one batch into partial states and retain feedback across batches.
+    pub fn group(&self, batch: &ArrayRef, keys: &[BoundExpression], measures: &[AggRequest], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        eval_group_by_chunk_with_scan_state(batch, keys, measures, self, None, false, ctx)
+    }
 }
 
 enum PolicyHandle<'a> {
@@ -305,7 +312,7 @@ fn eval_group_by_with_constant_keys(
         for (_, scalar) in const_keys {
             cols.push(ConstantArray::new(scalar, 1).into_array());
         }
-        let mut state = super::agg::AccumulatorSet::try_new(aggs)?;
+        let mut state = crate::scan::AccumulatorSet::try_new(aggs)?;
         state.accumulate_batch(batch, ctx)?;
         for partial in state.export_partials()? {
             let result = partial.ok_or_else(|| vortex_err!("missing grouped aggregate state"))?;
@@ -470,7 +477,7 @@ fn eval_constant_key_group_by(
     let mut cols = Vec::with_capacity(1 + aggs.len());
     cols.push(ConstantArray::new(const_key.scalar().clone(), 1).into_array());
 
-    let mut state = super::agg::AccumulatorSet::try_new(aggs)?;
+    let mut state = crate::scan::AccumulatorSet::try_new(aggs)?;
     state.accumulate_batch(batch, ctx)?;
     for partial in state.export_partials()? {
         let result = partial.ok_or_else(|| vortex_err!("missing grouped aggregate state"))?;

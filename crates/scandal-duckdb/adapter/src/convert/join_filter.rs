@@ -178,6 +178,12 @@ impl ScalarFnVTable for JoinFilter {
         self.return_dtype(options, args).is_ok()
     }
 
+    // Every integer key is legal. An unavailable DuckDB lookup discards
+    // partial writes and keeps all candidates, including nulls.
+    fn is_infallible(&self, _: &Options) -> bool {
+        true
+    }
+
     fn execute(
         &self,
         options: &Options,

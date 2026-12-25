@@ -1,22 +1,46 @@
 //! Fields of nested structs, and the columns that are read for them.
 
 use std::ops::Deref;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
-use scandal::plan::FieldOrdinal;
+use rustc_hash::FxHashMap;
+use scandal::plan::{Emit, FieldOrdinal};
 use smallvec::SmallVec;
 use vortex_array::arrays::{ConstantArray, StructArray};
-use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, FieldName, FieldNames, Nullability};
+use vortex_array::expr::BoundExpression;
+use vortex_array::scalar_fn::builtin::get_item::GetItem;
+use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
 use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
-use vortex_error::{VortexResult, vortex_bail, vortex_err};
+use vortex_array::{ArrayRef, IntoArray};
+use vortex_error::{VortexResult, vortex_err};
+use vortex_expr::{get_item, pack, root};
+use vortex_functions::is_null::IsNull;
 
-use crate::plan::{ErasedCodec, FieldPath, Inputs, Leaf, Opened, Piece, Plan, Step};
+use crate::plan::{ColumnPlan, FieldPath, Span};
 
 /// An owned [`FieldPath`] from the root of a scan. Only structs have fields.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Path(SmallVec<[FieldOrdinal; 2]>);
+
+impl Path {
+    /// Project ordinal paths in caller order, naming each result after its final field.
+    pub fn project(dtype: &DType, paths: Vec<Self>) -> VortexResult<Emit> {
+        let mut fields = Fields::new(dtype);
+        let mut entries = Vec::with_capacity(paths.len());
+        for path in paths {
+            let mut expr = root();
+            let mut name = None;
+            for depth in 1..=path.len() {
+                let field = fields.get(&path[..depth])?;
+                expr = get_item(field.name.clone(), expr);
+                name = Some(field.name.clone());
+            }
+            entries.push((name.ok_or_else(|| vortex_err!("the root itself is not a field"))?, expr));
+        }
+        Ok(Emit::Project(pack(entries, Nullability::NonNullable).bind(dtype)?))
+    }
+}
 
 impl Deref for Path {
     type Target = FieldPath;
@@ -29,146 +53,152 @@ impl From<&FieldPath> for Path {
     fn from(path: &FieldPath) -> Self { Self(path.into()) }
 }
 
-/// The type of a field, and whether it is null wherever some struct around it is.
-pub fn resolve(root: &DType, path: &FieldPath) -> VortexResult<(DType, bool)> {
-    let (mut dtype, mut nullable) = (root.clone(), false);
-    for field in path {
-        nullable |= dtype.is_nullable();
-        dtype = dtype.as_struct_fields_opt().and_then(|fields| fields.field_by_index(field.0)).ok_or_else(|| vortex_err!("no field {path:?}"))?;
+/// One logical field, shared by all uses of its path. Only the root has no parent.
+pub(crate) struct Field {
+    pub(crate) path: Path,
+    pub(crate) dtype: DType,
+    pub(crate) name: FieldName,
+    parent: Option<Arc<Field>>,
+}
+
+impl Field {
+    pub(crate) fn nulls(&self) -> impl Iterator<Item = usize> {
+        std::iter::successors(Some(self), |field| field.parent.as_deref())
+            .filter(|field| field.dtype.is_nullable()).map(|field| field.path.len())
     }
-    Ok((dtype, nullable))
+
+    pub(crate) fn below_nullable(&self) -> bool { self.nulls().any(|depth| depth < self.path.len()) }
+
+    /// Match a compiler statistic to an already bound input, including after an advice update.
+    pub(crate) fn matches(&self, expr: &BoundExpression) -> bool {
+        match &self.parent {
+            None => expr.is_root(),
+            Some(parent) => expr.as_opt::<GetItem>() == Some(&self.name) && parent.matches(expr.child(0)),
+        }
+    }
 }
 
-/// What is read on its own: a field that is no struct, or where a struct is not null.
-#[derive(PartialEq, Eq)]
-pub struct Column { pub path: Path, pub is_validity: bool }
-
-impl Column {
-    /// Steps from the root down to its leaves. The validity of a struct is one below it.
-    pub fn depth(&self) -> usize { self.path.len() + usize::from(self.is_validity) }
+/// Only used during binding. Each requested path and its prefixes have one definition.
+pub(crate) struct Fields {
+    pub(crate) root: Arc<Field>,
+    paths: FxHashMap<Path, Arc<Field>>,
+    pub(crate) columns: Vec<Arc<Field>>,
 }
 
-/// A field that somebody wants, made from columns.
-pub struct Field {
-    pub path: Path,
-    /// All that it takes, by position. It is null where one of the first `above` is false.
-    pub columns: SmallVec<[usize; 2]>,
-    above: usize,
+impl Fields {
+    pub(crate) fn new(root: &DType) -> Self {
+        let root = Arc::new(Field { path: Path::from(&[][..]), dtype: root.clone(), name: "".into(), parent: None });
+        Self { root, paths: FxHashMap::default(), columns: vec![] }
+    }
+
+    pub(crate) fn get(&mut self, path: &FieldPath) -> VortexResult<Arc<Field>> {
+        let Some((last, prefix)) = path.split_last() else { return Ok(self.root.clone()) };
+        if let Some(field) = self.paths.get(path) { return Ok(field.clone()) }
+        let parent = self.get(prefix)?;
+        let schema = parent.dtype.as_struct_fields_opt().ok_or_else(|| vortex_err!("no field {path:?}"))?;
+        let dtype = schema.field_by_index(last.0).ok_or_else(|| vortex_err!("no field {path:?}"))?;
+        let name = schema.names()[last.0].clone();
+        let field = Arc::new(Field { path: path.into(), name, dtype, parent: Some(parent) });
+        self.paths.insert(field.path.clone(), field.clone());
+        Ok(field)
+    }
+
+    pub(crate) fn named<'a>(&mut self, names: impl Iterator<Item = &'a FieldName>) -> VortexResult<Arc<Field>> {
+        let mut field = self.root.clone();
+        for name in names {
+            // A list is read whole, including anything below it.
+            let Some(schema) = field.dtype.as_struct_fields_opt() else { break };
+            let index = schema.find(name).ok_or_else(|| vortex_err!("no field {name} in {}", field.dtype))?;
+            let mut path = field.path.clone();
+            path.0.push(FieldOrdinal(index));
+            field = self.get(&path)?;
+        }
+        Ok(field)
+    }
+
+    /// A physical column holds either the value or a struct's validity.
+    pub(crate) fn column(&mut self, field: &Arc<Field>) -> usize {
+        self.columns.iter().position(|other| Arc::ptr_eq(other, field)).unwrap_or_else(|| {
+            self.columns.push(field.clone());
+            self.columns.len() - 1
+        })
+    }
+
+    /// A bound expression sees a partial root with the enclosing structs intact.
+    pub(crate) fn input(&mut self, fields: &[Arc<Field>], expr: &BoundExpression) -> VortexResult<Input> {
+        let validity_only = (expr.is::<IsNull>() || expr.is::<IsNotNull>()) && expr.child(0).dtype().is_struct()
+            && fields.iter().any(|field| field.matches(expr.child(0)));
+        let mut columns = SmallVec::new();
+        let include = |path: &Path| fields.iter().any(|f| f.path.starts_with(path) || !validity_only && path.starts_with(&f.path));
+        let value = self.value(&self.root.clone(), &mut columns, &include)?;
+        Ok(Input { columns, value })
+    }
+
+    fn value(&mut self, field: &Arc<Field>, columns: &mut SmallVec<[usize; 2]>, include: &dyn Fn(&Path) -> bool) -> VortexResult<Value> {
+        let mut take = || {
+            let at = self.column(field);
+            columns.push(at);
+            at
+        };
+        let Some(schema) = field.dtype.as_struct_fields_opt() else { return Ok(Value::Column(take())) };
+        let validity = field.dtype.is_nullable().then(&mut take);
+        // A selected empty struct still demands its structural edge.
+        if field.parent.is_some() && schema.nfields() == 0 && validity.is_none() { take(); }
+        let mut names = vec![];
+        let mut fields = vec![];
+        let mut path = field.path.clone();
+        for index in 0..schema.nfields() {
+            path.0.push(FieldOrdinal(index));
+            if include(&path) {
+                let child = self.get(&path)?;
+                names.push(child.name.clone());
+                fields.push(self.value(&child, columns, include)?);
+            }
+            path.0.pop();
+        }
+        Ok(Value::Struct { names: names.into(), fields, validity })
+    }
+}
+
+impl std::borrow::Borrow<FieldPath> for Path {
+    fn borrow(&self) -> &FieldPath { self }
+}
+
+pub(crate) struct Input {
+    pub(crate) columns: SmallVec<[usize; 2]>,
     value: Value,
 }
 
 enum Value { Column(usize), Struct { names: FieldNames, fields: Vec<Value>, validity: Option<usize> } }
 
-/// The position of a column, which is added if it is new.
-fn position(columns: &mut Vec<Column>, column: Column) -> usize {
-    columns.iter().position(|other| *other == column).unwrap_or_else(|| { columns.push(column); columns.len() - 1 })
-}
-
-impl Field {
-    pub fn new(root: &DType, path: &Path, columns: &mut Vec<Column>) -> VortexResult<Self> {
-        let (dtype, _) = resolve(root, path)?;
-        let mut takes = SmallVec::new();
-        for depth in 1..path.len() {
-            let ancestor = Path::from(&path[..depth]);
-            if resolve(root, &ancestor)?.0.is_nullable() {
-                takes.push(position(columns, Column { path: ancestor, is_validity: true }));
-            }
-        }
-        let above = takes.len();
-        let value = Value::new(&dtype, path, columns, &mut takes, &|_| true);
-        Ok(Self { path: path.clone(), columns: takes, above, value })
+impl Input {
+    pub(crate) fn build(&self, len: usize, mut get: impl FnMut(usize) -> VortexResult<ArrayRef>) -> VortexResult<ArrayRef> {
+        self.value.build(len, &mut |_, column| get(column), 0, None)
     }
 
-    /// A filter sees the root with just the requested paths and their enclosing structs.
-    pub(crate) fn input(root: &DType, paths: &[Path], validity_only: bool, columns: &mut Vec<Column>) -> Self {
-        let path = Path::from(&[][..]);
-        let mut takes = SmallVec::new();
-        let include = |child: &Path| paths.iter().any(|p| p.starts_with(child) || !validity_only && child.starts_with(p));
-        let value = Value::new(root, &path, columns, &mut takes, &include);
-        Self { path, columns: takes, above: 0, value }
-    }
-
-    /// Of the field alone, without the structs around it.
-    pub fn name(&self, root: &DType) -> VortexResult<FieldName> {
-        let Some((last, around)) = self.path.split_last() else { vortex_bail!("the root has no name") };
-        Ok(resolve(root, around)?.0.as_struct_fields().names()[last.0].clone())
-    }
-
-    /// `get` returns columns of `len` rows.
-    pub fn build(&self, len: usize, get: &dyn Fn(usize) -> VortexResult<ArrayRef>) -> VortexResult<ArrayRef> {
-        let mut array = self.value.build(len, get)?;
-        for column in &self.columns[..self.above] {
-            array = array.mask(get(*column)?)?;
-        }
-        Ok(array)
+    /// Substitute the one field's dictionary at its depth. Only ancestor validity remains.
+    pub(crate) fn trial(&self, field: &Field, values: &ArrayRef, null_at: Option<usize>) -> VortexResult<ArrayRef> {
+        let mut get = |depth, _| Ok(ConstantArray::new(null_at != Some(depth), values.len()).into_array());
+        self.value.build(values.len(), &mut get, 0, Some((field.path.len(), values)))
     }
 }
 
 impl Value {
-    fn new(dtype: &DType, path: &Path, columns: &mut Vec<Column>, takes: &mut SmallVec<[usize; 2]>, include: &dyn Fn(&Path) -> bool) -> Self {
-        let mut take = |is_validity| {
-            let at = position(columns, Column { path: path.clone(), is_validity });
-            takes.push(at);
-            at
-        };
-        let Some(schema) = dtype.as_struct_fields_opt() else { return Self::Column(take(false)) };
-        let validity = dtype.is_nullable().then(|| take(true));
-        let mut names = vec![];
-        let mut fields = vec![];
-        for (i, dtype) in schema.fields().enumerate() {
-            let mut child = path.clone();
-            child.0.push(FieldOrdinal(i));
-            if include(&child) {
-                names.push(schema.names()[i].clone());
-                fields.push(Self::new(&dtype, &child, columns, takes, include));
-            }
-        }
-        Self::Struct { names: names.into(), fields, validity }
-    }
-
-    fn build(&self, len: usize, get: &dyn Fn(usize) -> VortexResult<ArrayRef>) -> VortexResult<ArrayRef> {
+    fn build(&self, len: usize, get: &mut dyn FnMut(usize, usize) -> VortexResult<ArrayRef>, depth: usize, trial: Option<(usize, &ArrayRef)>) -> VortexResult<ArrayRef> {
+        if let Some((at, values)) = trial && depth == at { return Ok(values.clone()) }
         let Self::Struct { names, fields, validity } = self else {
-            let Self::Column(column) = self else { unreachable!("the other variant") };
-            return get(*column);
+            let Self::Column(column) = self else { unreachable!() };
+            return get(depth, *column);
         };
-        let fields = fields.iter().map(|field| field.build(len, get)).collect::<VortexResult<Vec<_>>>()?;
-        let validity = validity.map_or(Ok(Validity::NonNullable), |column| get(column).map(Validity::Array))?;
+        let fields = fields.iter().map(|field| field.build(len, get, depth + 1, trial)).collect::<VortexResult<Vec<_>>>()?;
+        let validity = validity.map_or(Ok(Validity::NonNullable), |column| get(depth, column).map(Validity::Array))?;
         Ok(StructArray::try_new(names.clone(), fields, len, validity)?.into_array())
     }
 }
 
-/// Wrap dictionary values in their enclosing structs. Each nullable ancestor
-/// can independently be the first null on the path.
-pub(crate) fn dictionary_input(root: &DType, path: &Path, values: ArrayRef, null_at: Option<usize>) -> VortexResult<ArrayRef> {
-    let mut value = Value::Column(path.len());
-    for depth in (0..path.len()).rev() {
-        let dtype = resolve(root, &path[..depth])?.0;
-        let name = dtype.as_struct_fields().names()[path[depth].0].clone();
-        value = Value::Struct {
-            names: [name].into(),
-            fields: vec![value],
-            validity: dtype.is_nullable().then_some(depth),
-        };
-    }
-    value.build(values.len(), &|depth| Ok(if depth == path.len() {
-        values.clone()
-    } else {
-        ConstantArray::new(null_at != Some(depth), values.len()).into_array()
+/// Explicit validity for a nullable struct with no stored nulls.
+pub fn all_valid(rows: u64) -> Arc<ColumnPlan> {
+    Arc::new(ColumnPlan::array(rows, DType::Bool(Nullability::NonNullable), Vec::<Span>::new(), move |_| {
+        Ok(ConstantArray::new(true, usize::try_from(rows)?).into_array())
     }))
-}
-
-/// Stands for the validity of a struct that has none in its plan.
-struct AllValid;
-
-impl ErasedCodec for AllValid {
-    fn open_erased(&self, _: u32, _: u32, _: &Inputs) -> VortexResult<Step<Opened>> { Ok(Step::Ready(Arc::new(()), 0)) }
-    fn decode_erased(&self, run: &[Piece], _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        Ok(ConstantArray::new(true, run.iter().map(|piece| piece.mask.true_count()).sum()).into_array())
-    }
-}
-
-pub fn all_valid(rows: u64) -> Arc<Plan> {
-    static CODEC: LazyLock<Arc<dyn ErasedCodec>> = LazyLock::new(|| Arc::new(AllValid));
-    let leaf = Leaf { layout: 0, part: 0, inputs: SmallVec::new(), likely: SmallVec::new(), codec: Arc::clone(&CODEC) };
-    Arc::new(Plan::leaf(rows, DType::Bool(Nullability::NonNullable), leaf))
 }

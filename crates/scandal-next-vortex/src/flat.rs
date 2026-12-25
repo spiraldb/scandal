@@ -54,9 +54,8 @@ pub(crate) fn array<T: Send + Sync + 'static>(
             1 => arrays.swap_remove(0),
             _ => ChunkedArray::try_new(arrays, dtype.clone())?.into_array(),
         };
-        // Whoever uses it may use it often, and what is kept should not hold on to a larger read.
+        // Keep dictionary encodings so predicates can search compressed values.
         let mut ctx = file.ctx();
-        let array = array.execute::<Canonical>(&mut ctx)?.into_array();
         let weight = array.nbytes() as usize;
         Ok(Step::Ready(make(array, &mut ctx)?, weight))
     }))

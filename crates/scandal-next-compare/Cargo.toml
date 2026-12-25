@@ -12,6 +12,13 @@ name = "compare"
 path = "src/main.rs"
 
 [dependencies]
+rustix = { version = "1", features = ["time"] }
+async-trait = { workspace = true }
+object_store = { workspace = true, features = ["fs"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+bytes = { workspace = true }
+scandal-tokio = { workspace = true }
+futures = { workspace = true }
 arrow-array = { workspace = true }
 arrow-cast = { workspace = true }
 arrow-row = { workspace = true }
@@ -24,6 +31,8 @@ scandal-next = { path = "../scandal-next" }
 scandal-next-duckdb = { path = "../scandal-next-duckdb" }
 scandal-next-parquet = { path = "../scandal-next-parquet" }
 scandal-next-vortex = { path = "../scandal-next-vortex" }
+scandal-next-lance = { path = "../scandal-next-lance" }
+scandal-lance-file = { workspace = true }
 scandal-parquet = { workspace = true }
 scandal-vortex = { workspace = true }
 vortex-array = { workspace = true }
@@ -37,3 +46,6 @@ vortex-session = { workspace = true }
 
 [lints]
 workspace = true
+
+[features]
+heap = []

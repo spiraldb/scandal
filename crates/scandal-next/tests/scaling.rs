@@ -59,20 +59,20 @@ fn ends(rows: u64, size: u64) -> Arc<[u64]> { (1..=rows / size).map(|i| i * size
 /// Row groups of pages, built when visited.
 fn plan(group: u64, page: u64) -> Arc<Plan> {
     let codec = Arc::new(Packed);
-    let groups = Children::new(move |g| {
+    let groups = move |g| {
         let codec = Arc::clone(&codec);
         let fields = Children::new(move |field| {
             let codec = Arc::clone(&codec);
-            let pages = Children::new(move |p| {
+            let pages = move |p| {
                 let row = g as u64 * group + p as u64 * page;
                 let span = Span { object: field as u32, offset: row * 4, len: page as u32 * 4 };
-                Ok(Arc::new(Plan::leaf(page, int(), codec.leaf(p as u32, span))))
-            });
-            Ok(Arc::new(Plan::concat(int(), ends(group, page), pages)))
+                Ok(Arc::new(Plan::leaf(page, codec.leaf(p as u32, span))))
+            };
+            Ok(Arc::new(Plan::lazy(int(), ends(group, page), pages).unwrap()))
         });
-        Ok(Arc::new(Plan::structure(group, root(), fields, None, None)))
-    });
-    Arc::new(Plan::concat(root(), ends(ROWS, group), groups))
+        Ok(Arc::new(Plan::structure(group, root(), fields, None).unwrap()))
+    };
+    Arc::new(Plan::lazy(root(), ends(ROWS, group), groups).unwrap())
 }
 
 /// How the scan gets its bytes: with reads that complete at once, the same in order, or without.
@@ -164,7 +164,7 @@ fn open(plan: &Arc<Plan>, ordered: bool, bell: &Arc<Bell>, resident: Option<Arc<
     let bell = Arc::clone(bell);
     let resident = resident.map(|data| Arc::new(move |span| Some(bytes(&data, span))) as _);
     let config = Config { resident, notify: Arc::new(move || bell.ring()), ..Config::new(scandal::session::new_scan_session()) };
-    let query = Query { filter: None, projection: (0..COLUMNS).map(|field| FieldOrdinal(field).into()).collect(), ordered, wanted: Wanted::All };
+    let query = Query { filter: None, emit: scandal_next::fields::Path::project(plan.dtype(), (0..COLUMNS).map(|field| FieldOrdinal(field).into()).collect()).unwrap(), ordered, wanted: Wanted::All };
     Scan::open(Arc::clone(plan), query, config).unwrap()
 }
 
@@ -366,8 +366,9 @@ fn lent_prefix_leaves_work_for_another_explorer() {
         lookahead: Lookahead::Fixed(1),
         ..Config::new(scandal::session::new_scan_session())
     };
-    let query = Query { filter: None, projection: vec![FieldOrdinal(0).into()], ordered: false, wanted: Wanted::All };
-    let scan = Scan::open(plan(1024, 1024), query, config).unwrap();
+    let plan = plan(1024, 1024);
+    let query = Query { filter: None, emit: scandal_next::fields::Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(), ordered: false, wanted: Wanted::All };
+    let scan = Scan::open(plan, query, config).unwrap();
     let (mut first, mut second) = (scan.worker(), scan.worker());
     assert!(matches!(first.step(|| 0, 1).unwrap(), Progress::Output(_)));
     std::thread::scope(|scope| {

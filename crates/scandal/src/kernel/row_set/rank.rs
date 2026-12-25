@@ -71,6 +71,7 @@ impl RowSet {
         let mut prefix = 0usize;
         for pos in mask.to_bit_buffer().set_indices() {
             while run_idx < runs.len() {
+                walked!(1);
                 let r_len = usize::try_from(runs[run_idx].end - runs[run_idx].start).unwrap_or(0);
                 if pos < prefix + r_len {
                     narrowed.push(runs[run_idx].start + u64::try_from(pos - prefix).unwrap_or(0));
@@ -101,6 +102,7 @@ impl RowSet {
             RowSetRepr::Empty => None,
             RowSetRepr::Range(rows) => Some(rows.start + rank),
             RowSetRepr::Runs(runs) => runs.iter().find_map(|run| {
+                walked!(1);
                 let len = run.end - run.start;
                 if rank < len {
                     Some(run.start + rank)

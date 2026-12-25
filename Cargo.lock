@@ -6633,16 +6633,25 @@ dependencies = [
  "arrow-cast 60.2.0",
  "arrow-row 60.2.0",
  "arrow-schema 60.2.0",
+ "async-trait",
+ "bytes",
+ "futures",
+ "object_store 0.14.2",
  "parking_lot 0.12.5",
  "parquet",
+ "rustix",
  "scandal",
  "scandal-duckdb-format",
+ "scandal-lance-file",
  "scandal-next",
  "scandal-next-duckdb",
+ "scandal-next-lance",
  "scandal-next-parquet",
  "scandal-next-vortex",
  "scandal-parquet",
+ "scandal-tokio",
  "scandal-vortex",
+ "tokio",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
@@ -6668,6 +6677,7 @@ dependencies = [
  "futures",
  "parking_lot 0.12.5",
  "parquet",
+ "rustix",
  "scandal",
  "scandal-datafusion",
  "scandal-next",
@@ -6679,7 +6689,9 @@ dependencies = [
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
+ "vortex-datafusion",
  "vortex-error",
+ "vortex-io",
  "vortex-session",
 ]
 
@@ -6708,6 +6720,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "scandal-next-iceberg"
+version = "0.1.0"
+dependencies = [
+ "apache-avro",
+ "arrow-array 60.2.0",
+ "arrow-schema 60.2.0",
+ "parquet",
+ "roaring",
+ "scandal",
+ "scandal-iceberg",
+ "scandal-next",
+ "scandal-next-parquet",
+ "serde_json",
+ "vortex-array",
+ "vortex-arrow",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-session",
+]
+
+[[package]]
 name = "scandal-next-lance"
 version = "0.1.0"
 dependencies = [
@@ -6725,6 +6759,7 @@ dependencies = [
  "lance-encoding",
  "lance-file",
  "lance-io",
+ "parquet",
  "prost",
  "scandal",
  "scandal-lance-file",
@@ -6739,6 +6774,43 @@ dependencies = [
  "vortex-expr",
  "vortex-mask",
  "vortex-session",
+]
+
+[[package]]
+name = "scandal-next-lance-table"
+version = "0.1.0"
+dependencies = [
+ "arrow 58.4.2",
+ "arrow-array 60.2.0",
+ "arrow-ipc 60.2.0",
+ "arrow-schema 60.2.0",
+ "bytes",
+ "lance",
+ "lance-file",
+ "lance-table",
+ "prost",
+ "roaring",
+ "scandal",
+ "scandal-lance-file",
+ "scandal-next",
+ "scandal-next-lance",
+ "tempfile",
+ "tokio",
+ "vortex-array",
+ "vortex-arrow",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-session",
+]
+
+[[package]]
+name = "scandal-next-list"
+version = "0.1.0"
+dependencies = [
+ "divan",
+ "scandal",
+ "vortex-mask",
 ]
 
 [[package]]

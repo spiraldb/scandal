@@ -1,0 +1,292 @@
+//! A local host that opens objects only on an issued read.
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+use std::sync::Arc;
+
+use arrow_array::{Int64Array, StructArray};
+use arrow_schema::{DataType, Field};
+use arrow58::array::{ArrayRef, Int64Array as Input, RecordBatchIterator};
+use arrow58::record_batch::RecordBatch;
+use lance::Dataset;
+use lance::dataset::{ColumnAlteration, NewColumnTransform, WriteParams};
+use lance_file::version::LanceFileVersion;
+use lance_table::format::{DeletionFileType, Manifest};
+use lance_table::io::commit::ManifestNamingScheme;
+use lance_table::io::deletion::relative_deletion_file_path;
+use scandal::session::new_scan_session;
+use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, Wanted};
+use scandal_next_lance_table::Table;
+use vortex_array::VortexSessionExecute;
+use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
+use vortex_buffer::ByteBuffer;
+use vortex_error::vortex_err;
+use vortex_expr::{gt, lit};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Default)]
+struct Output {
+    columns: Vec<Vec<Option<i64>>>,
+    count: usize,
+    reads: HashMap<String, usize>,
+    bytes: u64,
+}
+
+fn scan(root: &Path, manifest: &Manifest, project: &[i32], filter: Option<(i32, i64)>) -> Result<Output> {
+    let mut paths = vec![];
+    let mut listing = HashMap::new();
+    for dir in ["data", "_deletions"] {
+        for file in root.join(dir).read_dir()? {
+            let file = file?;
+            let path = file.path().strip_prefix(root)?.to_str().unwrap().to_owned();
+            listing.insert(path.clone(), (paths.len() as u32, file.metadata()?.len()));
+            paths.push(path);
+        }
+    }
+    let session = new_scan_session();
+    let table = Table::new(manifest, move |path| {
+        listing.get(path).copied().ok_or_else(|| vortex_err!("unknown {path}"))
+    }, &session)?;
+    let predicate = filter.map(|(id, bound)| {
+        gt(table.column(id)?, lit(bound)).bind(table.plan.dtype())
+    }).transpose()?;
+    let query = Query {
+        filter: predicate,
+        emit: scandal_next::fields::Path::project(table.plan.dtype(), table.projection(project)?)?,
+        ordered: true,
+        wanted: Wanted::All,
+    };
+    let config = Config {
+        memory: 1 << 20, link: LinkEstimate::OBJECT_STORE, ..Config::new(session.clone())
+    };
+    let scan = Scan::open(table.plan, query, config)?;
+    let mut worker = scan.worker();
+    let mut ctx = session.create_execution_ctx();
+    let mut output = Output { columns: vec![vec![]; project.len()], ..Default::default() };
+    let mut opened = HashMap::new();
+    loop {
+        match worker.step(|| 0, 1024)? {
+            Progress::Output(batch) => {
+                output.count += batch.array.len();
+                if project.is_empty() { continue }
+                let schema = session.arrow().to_arrow_schema(batch.array.dtype())?;
+                let target = Field::new("", DataType::Struct(schema.fields().clone()), false);
+                let array = batch.array.execute_arrow(Some(&target), &mut ctx)?;
+                let rows = array.as_any().downcast_ref::<StructArray>().unwrap();
+                for (out, column) in output.columns.iter_mut().zip(rows.columns()) {
+                    out.extend(column.as_any().downcast_ref::<Int64Array>().unwrap().iter());
+                }
+            }
+            Progress::Continue => {}
+            Progress::Done => {
+                assert_eq!(output.bytes, scan.stats().bytes_read);
+                assert_eq!(opened.len(), output.reads.len());
+                return Ok(output);
+            }
+            Progress::Idle => panic!("no outstanding reads"),
+            Progress::Reads(reads) => {
+                for read in reads.into_iter().rev() {
+                    let span = read.span();
+                    let path = &paths[span.object as usize];
+                    let file = opened.entry(span.object).or_insert_with(|| File::open(root.join(path)).unwrap());
+                    let mut bytes = vec![0; span.len as usize];
+                    file.read_exact_at(&mut bytes, span.offset)?;
+                    *output.reads.entry(path.clone()).or_default() += 1;
+                    output.bytes += u64::from(span.len);
+                    read.complete(0, Ok(ByteBuffer::copy_from(&bytes)));
+                }
+            }
+        }
+    }
+}
+
+async fn write(root: &Path, keys: &[i64], size: usize, modulus: i64) -> Result<Manifest> {
+    let array = |values: Vec<i64>| Arc::new(Input::from(values)) as ArrayRef;
+    let batch = RecordBatch::try_from_iter_with_nullable([
+        ("drop_me", array(vec![42; keys.len()]), false),
+        ("id", array(keys.to_vec()), true),
+        ("other", array(keys.iter().map(|x| x + 7).collect()), true),
+    ])?;
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        root.to_str().unwrap(),
+        Some(WriteParams {
+            max_rows_per_file: size, max_rows_per_group: size,
+            enable_v2_manifest_paths: modulus == 2,
+            data_storage_version: Some(LanceFileVersion::V2_1),
+            ..Default::default()
+        }),
+    ).await?;
+    dataset.drop_columns(&["drop_me"]).await?;
+    dataset.alter_columns(&[ColumnAlteration::new("id".into()).rename("key_id".into())]).await?;
+    dataset.add_columns(NewColumnTransform::SqlExpressions(vec![
+        ("derived".into(), "key_id * 3".into())
+    ]), None, None).await?;
+    dataset.delete(&format!("key_id % {modulus} = 0")).await?;
+    let version = dataset.version_id();
+    for entry in root.join("_versions").read_dir()? {
+        let path = entry?.path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if ManifestNamingScheme::detect_scheme(name).and_then(|s| s.parse_version(name)) == Some(version) {
+            let bytes = fs::read(path)?;
+            assert!(Table::manifest(&bytes, version + 1).is_err());
+            return Ok(Table::manifest(&bytes, version)?);
+        }
+    }
+    Err("missing manifest".into())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn random_tables() -> Result<()> {
+    let mut state = 17_u64;
+    let mut random = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (state >> 32) as usize
+    };
+    let mut totals = [0_u64; 5];
+    let cases = std::env::var("SCANDAL_CASE_COUNT").map_or(12, |s| s.parse().unwrap());
+    for case in 0..cases {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("events.lance");
+        let size = 12000 + random() % 2000;
+        let parts = 1 + random() % 3;
+        let modulus = if case % 2 == 0 { 101 } else { 2 };
+        let keys: Vec<_> = (0..size * parts).map(|_| (random() % 50000) as i64).collect();
+        let mut manifest = write(&root, &keys, size, modulus).await?;
+        assert_eq!(manifest.fragments.len(), parts);
+        let kind = if modulus == 2 { DeletionFileType::Bitmap } else { DeletionFileType::Array };
+        for f in manifest.fragments.iter() {
+            assert_eq!(f.files.len(), 2);
+            assert_eq!(f.deletion_file.as_ref().unwrap().file_type, kind);
+        }
+        let [key, other, derived] = std::array::from_fn(|i| manifest.schema.fields[i].id);
+        let bound = (random() % 50000) as i64;
+        for (project, filter) in [
+            (vec![], None),
+            (vec![other, key], Some((key, bound))),
+            (vec![derived], None),
+            (vec![derived, key], Some((key, bound))),
+            (vec![other], Some((derived, 3 * bound))),
+        ] {
+            let result = scan(&root, &manifest, &project, filter)?;
+            let live: Vec<_> = keys.iter().copied()
+                .filter(|x| x % modulus != 0 && (filter.is_none() || *x > bound)).collect();
+            assert_eq!(result.count, live.len());
+            for (&id, column) in project.iter().zip(&result.columns) {
+                let expected = live.iter().map(|&x| Some(if id == key { x } else if id == other { x + 7 } else { x * 3 }));
+                assert!(column.iter().copied().eq(expected), "case {case} field {id}");
+            }
+            for f in manifest.fragments.iter() {
+                let path = relative_deletion_file_path(f.id, f.deletion_file.as_ref().unwrap());
+                assert_eq!(result.reads.get(&path), Some(&1));
+                for file in &f.files {
+                    let wanted = file.fields.iter().any(|&id| project.contains(&id) || filter.is_some_and(|(k, _)| k == id));
+                    let path = format!("data/{}", file.path);
+                    assert_eq!(result.reads.contains_key(&path), wanted);
+                    totals[0] += 1;
+                    totals[1] += u64::from(wanted);
+                }
+                totals[2] += 1;
+            }
+            totals[3] += result.reads.values().sum::<usize>() as u64;
+            totals[4] += result.bytes;
+        }
+
+        // Model a fragment predating the nullable column, keeping the actual files on disk.
+        Arc::make_mut(&mut manifest.fragments)[0].files.pop();
+        let result = scan(&root, &manifest, &[derived], None)?;
+        let expected = keys.iter().enumerate().filter(|(_, x)| **x % modulus != 0)
+            .map(|(i, x)| (i >= size).then_some(x * 3));
+        assert!(result.columns[0].iter().copied().eq(expected));
+        let result = scan(&root, &manifest, &[key], Some((derived, 0)))?;
+        let first = &manifest.fragments[0];
+        assert!(!result.reads.contains_key(&relative_deletion_file_path(first.id, first.deletion_file.as_ref().unwrap())));
+        assert!(!result.reads.contains_key(&format!("data/{}", first.files[0].path)));
+        let expected = keys[size..].iter().copied().filter(|x| x % modulus != 0).map(Some);
+        assert!(result.columns[0].iter().copied().eq(expected));
+    }
+    eprintln!("{cases} tables [listed data, opened data, deletes, reads, bytes] {totals:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_footer_and_delete_across_batches() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("large.lance");
+    let keys: Vec<i64> = (0..100_000).collect();
+    let manifest = write(&root, &keys, keys.len(), 2).await?;
+    let f = &manifest.fragments[0];
+    let deletion = relative_deletion_file_path(f.id, f.deletion_file.as_ref().unwrap());
+    let [key, other, added] = std::array::from_fn(|i| manifest.schema.fields[i].id);
+    let result = scan(&root, &manifest, &[key, other], None)?;
+    assert_eq!(result.reads[&deletion], 1);
+    assert_eq!(result.reads.len(), 2);
+    assert!(result.columns[0].iter().copied().eq((1..100_000).step_by(2).map(Some)));
+    assert!(result.columns[1].iter().copied().eq((1..100_000).step_by(2).map(|x| Some(x + 7))));
+    eprintln!("two fields, one file: {} reads, {} bytes", result.reads.values().sum::<usize>(), result.bytes);
+    let empty = scan(&root, &manifest, &[added], Some((key, 100_000)))?;
+    assert_eq!(empty.count, 0);
+    eprintln!("row rejection: {} files, {} deletes, {} reads, {} bytes", empty.reads.len(),
+        empty.reads.get(&deletion).copied().unwrap_or(0), empty.reads.values().sum::<usize>(), empty.bytes);
+    // An inconsistent deletion count is visible only when the cell is needed.
+    let mut missing = manifest;
+    let first = &mut Arc::make_mut(&mut missing.fragments)[0];
+    first.deletion_file.as_mut().unwrap().num_deleted_rows = Some(1);
+    first.files.pop();
+    assert!(scan(&root, &missing, &[], None).is_err());
+    let skipped = scan(&root, &missing, &[key], Some((added, 0)))?;
+    assert_eq!(skipped.count, 0);
+    assert!(skipped.reads.is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nullability_changes_without_rewriting_data() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("evolved.lance");
+    let values = || Arc::new(Input::from(vec![3, 5, 8])) as ArrayRef;
+    let batch = RecordBatch::try_from_iter_with_nullable([
+        ("required", values(), false),
+        ("optional", values(), true),
+        ("empty", Arc::new(Input::from(vec![None; 3])) as ArrayRef, true),
+    ])?;
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        root.to_str().unwrap(),
+        Some(WriteParams { data_storage_version: Some(LanceFileVersion::V2_1), ..Default::default() }),
+    ).await?;
+    dataset.alter_columns(&[
+        ColumnAlteration::new("required".into()).set_nullable(true),
+        ColumnAlteration::new("optional".into()).set_nullable(false),
+    ]).await?;
+    fs::create_dir_all(root.join("_deletions"))?;
+    let manifest = dataset.manifest();
+    let [required, optional, empty] = std::array::from_fn(|i| manifest.schema.fields[i].id);
+    let result = scan(&root, manifest, &[required, optional], None)?;
+    assert_eq!(result.columns, vec![vec![Some(3), Some(5), Some(8)]; 2]);
+
+    // A corrupt manifest must not turn an all-null page into required values.
+    let mut invalid = manifest.clone();
+    invalid.schema.fields[2].nullable = false;
+    assert!(scan(&root, &invalid, &[empty], None).is_err());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manifest_columns_share_one_tail_read() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("small.lance");
+    let keys: Vec<i64> = (0..100).collect();
+    let manifest = write(&root, &keys, keys.len(), 2).await?;
+    let path = format!("data/{}", manifest.fragments[0].files[0].path);
+    assert!(root.join(&path).metadata()?.len() <= 64 << 10);
+    let fields = &manifest.schema.fields;
+    let result = scan(&root, &manifest, &[fields[0].id, fields[1].id], None)?;
+    assert_eq!(result.count, 50);
+    assert_eq!(result.reads[&path], 1);
+    Ok(())
+}

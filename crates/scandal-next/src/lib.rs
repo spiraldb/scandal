@@ -1,15 +1,19 @@
 //! Scan engine where formats describe and the scan decides. See docs/next/DESIGN.md.
 
+#[cfg(feature = "audit")]
+pub mod audit;
+pub mod aggregate;
 mod batch;
 pub mod condition;
 mod evidence;
 mod explore;
 pub mod fields;
 mod handle;
-mod known;
+mod region;
 mod ledger;
 pub mod plan;
 mod policy;
+mod query;
 mod reads;
 mod resolve;
 pub mod scan;

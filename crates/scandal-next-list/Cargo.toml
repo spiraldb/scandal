@@ -1,0 +1,20 @@
+[package]
+name = "scandal-next-list"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+scandal.workspace = true
+vortex-mask.workspace = true
+
+[dev-dependencies]
+divan.workspace = true
+
+[[bench]]
+name = "lists"
+harness = false
+
+[lints]
+workspace = true
