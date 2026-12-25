@@ -31,6 +31,7 @@ struct Workload {
     projection: Vec<usize>,
     ordered: bool,
     limit: Option<u64>,
+    memory: usize,
 }
 
 struct Shape {
@@ -39,6 +40,8 @@ struct Shape {
     pages: usize,
     page_rows: usize,
     open: bool,
+    /// Columns that nothing filters on are one leaf a group, with an index to refine it by.
+    refine: bool,
     /// Bytes per page of each column.
     pads: [u64; 6],
 }
@@ -54,8 +57,8 @@ fn build(seed: u64, shape: Shape, mut cell: impl FnMut(&mut Rng, usize, usize) -
         open: vec![shape.open; shape.files],
         group_rows,
         even_groups: true,
-        columns: shape.pads.map(|pad| ColumnOptions {
-            paging: Paging::Pages,
+        columns: std::array::from_fn(|field| ColumnOptions {
+            paging: if shape.refine && field != A { Paging::Refine } else { Paging::Pages },
             dict: Dict::None,
             values: Offered::Nowhere,
             superset: false,
@@ -63,7 +66,7 @@ fn build(seed: u64, shape: Shape, mut cell: impl FnMut(&mut Rng, usize, usize) -
             even: true,
             group_zones: Place::Resident,
             page_zones: Place::Resident,
-            pad,
+            pad: shape.pads[field],
         }),
         deletes: Place::Absent,
         deletes_on_groups: false,
@@ -87,20 +90,53 @@ fn cell(rng: &mut Rng, field: usize, row: usize) -> V {
     }
 }
 
+fn base(name: &'static str, (table, toy): (Table, Toy)) -> Workload {
+    Workload { name, table, toy, filter: None, top: None, projection: (0..6).collect(), ordered: false, limit: None, memory: 1 << 30 }
+}
+
+/// One batch in a hundred survives the filter, zones exclude none, and the memory holds 62 batches with all their output.
+fn wide_filter(seed: u64) -> Vec<Workload> {
+    let pads = std::array::from_fn(|field| if field == A { 128 * KB } else { 800 * KB });
+    let rare = |rng: &mut Rng, field, row| if field == A { V::I(rng.below(5000) as i64) } else { cell(rng, field, row) };
+    vec![Workload {
+        filter: Some(Pred::Cmp(A, CompareOperator::Eq, V::I(2500))),
+        projection: vec![ID, B, F, S, P],
+        memory: 256 << 20,
+        ..base("wide filter", build(seed, Shape { files: 8, groups: 8, pages: 16, page_rows: 50, open: true, refine: false, pads }, rare))
+    }]
+}
+
+/// Zones leave one page of 512, which has the row or, being looked for between two rows, does not.
+fn lookup(seed: u64) -> Vec<Workload> {
+    [("lookup, found", 0), ("lookup, absent", 1)].map(|(name, off)| {
+        let clustered = |rng: &mut Rng, field, row| if field == A { V::I(2 * row as i64) } else { cell(rng, field, row) };
+        let mut pads = [64 * KB; 6];
+        pads[P] = 512 * KB;
+        Workload {
+            filter: Some(Pred::Cmp(A, CompareOperator::Eq, V::I(2 * (10_000 + 25 + 50 * (seed as i64 % 100)) + off))),
+            projection: vec![ID, P],
+            ..base(name, build(seed, Shape { files: 8, groups: 4, pages: 16, page_rows: 50, open: true, refine: false, pads }, clustered))
+        }
+    }).into()
+}
+
+/// Output columns that can be read whole or by the page. About one page in twenty has a match. Zones
+/// exclude two pages in three from the first, and none from the second.
+fn refined(seed: u64) -> Vec<Workload> {
+    [("parquet-like", 64 * KB, 16, 7), ("lance-like", 1024 * KB, 8, 500)].map(|(name, page, pages, value)| {
+        let pads = std::array::from_fn(|field| if field == A { 64 * KB } else { page });
+        Workload {
+            filter: Some(Pred::Cmp(A, CompareOperator::Eq, V::I(value))),
+            projection: vec![ID, P],
+            ..base(name, build(seed, Shape { files: 8, groups: 4, pages, page_rows: 50, open: true, refine: true, pads }, cell))
+        }
+    }).into()
+}
+
 fn workloads(seed: u64) -> Vec<Workload> {
     let even = [64 * KB; 6];
     let wide = [64 * KB, 64 * KB, 64 * KB, 64 * KB, 64 * KB, 512 * KB];
-    let shape = |pads| Shape { files: 8, groups: 4, pages: 16, page_rows: 50, open: true, pads };
-    let base = |name, (table, toy)| Workload {
-        name,
-        table,
-        toy,
-        filter: None,
-        top: None,
-        projection: (0..6).collect(),
-        ordered: false,
-        limit: None,
-    };
+    let shape = |pads| Shape { files: 8, groups: 4, pages: 16, page_rows: 50, open: true, refine: false, pads };
     vec![
         base("full scan", build(seed, shape(wide), cell)),
         Workload {
@@ -121,7 +157,7 @@ fn workloads(seed: u64) -> Vec<Workload> {
             projection: vec![ID, P],
             ..base("tightening top k", build(seed, shape(wide), cell))
         },
-        base("many small files", build(seed, Shape { files: 300, groups: 1, pages: 2, page_rows: 50, open: false, pads: even }, cell)),
+        base("many small files", build(seed, Shape { files: 300, groups: 1, pages: 2, page_rows: 50, open: false, refine: false, pads: even }, cell)),
     ]
 }
 
@@ -146,6 +182,8 @@ impl Setting {
 struct Row {
     elapsed: u64,
     wasted: u64,
+    bytes: u64,
+    stocks: Stocks,
 }
 
 fn measure(w: &Workload, profile: Profile, setting: Setting, seed: u64) -> Result<Row, String> {
@@ -172,7 +210,7 @@ fn measure(w: &Workload, profile: Profile, setting: Setting, seed: u64) -> Resul
         let now = Arc::clone(&clock);
         let config = Config {
             workers: WORKERS,
-            memory: 1 << 30,
+            memory: w.memory,
             lookahead: setting.lookahead,
             clock: Arc::new(move || now.now()),
             link: setting.estimate(profile),
@@ -222,7 +260,14 @@ fn measure(w: &Workload, profile: Profile, setting: Setting, seed: u64) -> Resul
     if w.top.is_none() && *rows.lock() != want {
         return Err(format!("{} rows, not {want}", rows.lock()));
     }
-    Ok(Row { elapsed: out.elapsed, wasted: out.wasted })
+    if let Some(k) = w.top {
+        let mut all: Vec<_> = w.table.columns[B].iter().map(|v| int(v.as_ref().unwrap())).collect();
+        all.sort_unstable();
+        if best != all[..k] {
+            return Err(format!("the top {k} are wrong: {best:?}"));
+        }
+    }
+    Ok(Row { elapsed: out.elapsed, wasted: out.wasted, bytes: out.bytes, stocks: out.stocks })
 }
 
 const TUNING: std::ops::RangeInclusive<u64> = 1..=12;
@@ -244,7 +289,7 @@ fn label(lookahead: Lookahead) -> String {
 }
 
 /// Results by workload, profile, setting and seed.
-fn sweep(settings: &[Setting], profiles: &[Profile]) -> (Vec<&'static str>, Vec<Vec<Vec<Vec<Row>>>>) {
+fn sweep(workloads: fn(u64) -> Vec<Workload>, settings: &[Setting], profiles: &[Profile]) -> (Vec<&'static str>, Vec<Vec<Vec<Vec<Row>>>>) {
     let seeds: Vec<u64> = match std::env::var("STUDY_SET").as_deref() {
         Ok("held-out") => HELD_OUT.collect(),
         Ok(other) if other != "tuning" => panic!("STUDY_SET is tuning or held-out, not {other}"),
@@ -295,7 +340,7 @@ fn changing_link_study() {
         Profile { name: "nvme x10", bytes_per_s: Some(300_000_000), change: Some((40_000_000, 3_000_000_000)), ..nvme },
         Profile { name: "object x10", bytes_per_s: Some(100_000_000), change: Some((300_000_000, 1_000_000_000)), ..object },
     ];
-    compare(&links, &[("preset", None), ("correct", Some((1.0, 1.0)))]);
+    compare(workloads, &links, &[("preset", None), ("correct", Some((1.0, 1.0)))]);
 }
 
 /// The best fixed window is one window for all seeds of a cell, the one with the least total time.
@@ -311,17 +356,48 @@ fn lookahead_study() {
         ("bytes/s x10", Some((1.0, 10.0))),
         ("bytes/s /10", Some((1.0, 0.1))),
     ];
-    compare(&PROFILES, &estimates);
+    compare(workloads, &PROFILES, &estimates);
 }
 
-fn compare(links: &[Profile], estimates: &[(&str, Option<(f64, f64)>)]) {
+#[test]
+#[ignore = "prints a table"]
+fn wide_filter_study() { compare(wide_filter, &PROFILES[1..], &[("correct", Some((1.0, 1.0)))]) }
+
+#[test]
+#[ignore = "prints a table"]
+fn lookup_study() { compare(lookup, &PROFILES[1..], &[("correct", Some((1.0, 1.0)))]) }
+
+#[test]
+#[ignore = "prints a table"]
+fn refined_study() { compare(refined, &PROFILES[1..], &[("correct", Some((1.0, 1.0)))]) }
+
+fn compare(workloads: fn(u64) -> Vec<Workload>, links: &[Profile], estimates: &[(&str, Option<(f64, f64)>)]) {
+    let short = std::env::var_os("STUDY_ADAPTIVE").is_some();
+    let estimates = if short { &estimates[..estimates.len().min(2)] } else { estimates };
     let adaptive: Vec<_> = estimates.iter().map(|&(_, off)| Setting { lookahead: Lookahead::Adaptive, off }).collect();
-    let fixed: Vec<_> = (0..7).map(|i| Setting { lookahead: Lookahead::Fixed(64 << 10 << (2 * i)), off: Some((1.0, 1.0)) }).collect();
+    // Windows of another build may serve for this one, seed by seed.
+    let windows = if short { 1 } else { 7 };
+    let fixed: Vec<_> = (0..windows).map(|i| Setting { lookahead: Lookahead::Fixed(64 << 10 << (2 * i)), off: Some((1.0, 1.0)) }).collect();
     let settings: Vec<_> = adaptive.iter().chain(&fixed).copied().collect();
-    let (names, cells) = sweep(&settings, links);
+    let (names, cells) = sweep(workloads, &settings, links);
     print!("{:<18} {:<10} {:>7} {:>9}", "workload", "device", "window", "best ms");
     estimates.iter().for_each(|(name, _)| print!(" | {name:>11}    "));
     println!(" | waste MB, best's, then each");
+    // To compare builds seed by seed.
+    if let Ok(path) = std::env::var("STUDY_RAW") {
+        let mut raw = String::new();
+        for (name, profiles) in names.iter().zip(&cells) {
+            for (profile, rows) in links.iter().zip(profiles) {
+                for (i, rows) in rows.iter().enumerate() {
+                    let setting = estimates.get(i).map_or_else(|| label(settings[i].lookahead), |(name, _)| (*name).to_string());
+                    for (seed, Row { elapsed, wasted, bytes, stocks: s }) in rows.iter().enumerate() {
+                        raw += &format!("{name},{},{setting},{seed},{elapsed},{wasted},{bytes},{},{},{},{},{},{},{}\n", profile.name, s.idle, s.idle_unread, s.idle_queued, s.idle_unread_queued, s.most_queued, s.most_unread, s.most_ready);
+                    }
+                }
+            }
+        }
+        std::fs::write(path, raw).unwrap();
+    }
     let mut passes = vec![(0, 0); estimates.len()];
     for (name, profiles) in names.iter().zip(&cells) {
         for (profile, rows) in links.iter().zip(profiles) {

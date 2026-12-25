@@ -216,16 +216,11 @@ impl Ledger {
         entry.1 += 1.0;
     }
 
-    /// Expected share of bytes behind these conditions that will be needed. The prior is half, and
-    /// less for conditions that evidence has shown to be selective.
+    /// Expected share of bytes behind these conditions that will be needed. The prior is half: it is
+    /// about the rows that evidence has left, so what evidence excluded says nothing of them.
     pub fn useful(&self, conditions: &[ConditionId]) -> f64 {
-        let inner = self.0.lock();
-        let (needed, batches) = inner.waited.get(conditions).copied().unwrap_or_default();
-        let kept = |id: &ConditionId| {
-            let seen = [Kind::TreeZones, Kind::ColumnZones, Kind::Values].map(|kind| inner.evidence.get(&(*id, kind)));
-            seen.into_iter().flatten().map(|e| 1.0 - e.excluded as f64 / e.tested.max(1) as f64).product::<f64>()
-        };
-        (needed + 0.5 * conditions.iter().map(kept).product::<f64>()) / (batches + 1.0)
+        let (needed, batches) = self.0.lock().waited.get(conditions).copied().unwrap_or_default();
+        (needed + 0.5) / (batches + 1.0)
     }
 
     /// Bytes and rows of leaves that were found, by field.
