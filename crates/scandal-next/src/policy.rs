@@ -16,6 +16,8 @@ pub const MIN_BATCH_BYTES: usize = 256 << 10;
 /// Batches one exploring step may cut, and small regions that it may join into one.
 pub const REGION_BATCHES: usize = 8;
 pub const STEP_REGIONS: usize = 64;
+/// Attempts to move a cut through a struct to where no column has to be opened for it.
+pub const DIVIDE_LOOKS: usize = 8;
 /// A leaf is divided between batches if each gets at least this many candidates, or [`BATCH_BYTES`].
 /// Its bytes are read and opened once. Smaller parts cost more, because decoding has to skip what
 /// comes before them.
@@ -34,6 +36,8 @@ pub const PRIOR_REJECTION: f64 = 0.25;
 /// Useless consultations in a row before a source is skipped, and the longest skip.
 pub const FUTILE: u32 = 4;
 pub const MAX_SKIP: u32 = 1024;
+/// Share of the time a condition takes that may go into measuring how it would do otherwise.
+pub const TRIAL_SHARE: f64 = 1.0 / 32.0;
 /// Under a limit, explore until the rows expected to survive exceed what is missing by this.
 pub const LIMIT_MARGIN: f64 = 1.25;
 /// Round trips of data to keep on the way.

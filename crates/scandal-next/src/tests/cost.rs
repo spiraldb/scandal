@@ -170,3 +170,95 @@ fn values_that_leaves_take_count_as_their_bytes() {
     assert!(bytes > 4 << 20, "{bytes} bytes ahead for 8 workers");
     assert!(value * 10 >= bytes * 9, "{value} bytes ahead, and {bytes} if the leaves read them");
 }
+
+/// Columns whose leaves rarely end together, and one with a single leaf. `built` counts the leaves made.
+fn ragged(rows: u64, columns: usize, built: &Arc<AtomicUsize>, spin: std::time::Duration) -> Plan {
+    let codec = plain();
+    let fields = (0..columns).map(|field| {
+        let page = if field == columns - 1 { rows } else { [4096, 3000, 1024][field % 3] };
+        let ends: Arc<[u64]> = (1..=rows.div_ceil(page)).map(|i| (i * page).min(rows)).collect();
+        let (codec, cuts, built) = (Arc::clone(&codec), Arc::clone(&ends), Arc::clone(built));
+        let children = Children::new(move |i| {
+            built.fetch_add(1, SeqCst);
+            std::thread::sleep(spin);
+            let from = if i == 0 { 0 } else { cuts[i - 1] };
+            Ok(Arc::new(leaf(&codec, field, from, cuts[i] - from)))
+        });
+        Plan::concat(int(), ends, children)
+    });
+    structure(fields.collect())
+}
+
+/// Most tasks that explored at once, the rows and the scan's counters.
+fn on_threads(plan: Plan, columns: usize, workers: usize) -> (u64, Stats) {
+    let scan = open(plan, Setup { projection: (0..columns).collect(), ordered: false, workers, ..Default::default() });
+    let rows = std::sync::atomic::AtomicU64::new(0);
+    std::thread::scope(|scope| (0..workers).for_each(|_| {
+        scope.spawn(|| {
+            let mut ctx = ExecutionCtx::new(session());
+            loop {
+                let progress = scan.step(&mut ctx).unwrap();
+                scan.take_reads(4).into_iter().for_each(|read| scan.complete(read.id, Ok(answer(read))));
+                match progress {
+                    Progress::Batch(batch) => { rows.fetch_add(batch.array.len() as u64, SeqCst); }
+                    Progress::Done => break,
+                    _ => std::thread::yield_now(),
+                }
+            }
+        });
+    }));
+    (rows.into_inner(), scan.stats())
+}
+
+#[test]
+fn workers_explore_one_struct_side_by_side() {
+    let rows = 1 << 20;
+    let (all, stats) = on_threads(ragged(rows, 4, &Arc::default(), std::time::Duration::from_micros(300)), 4, 8);
+    assert_eq!((all, stats.leaves_reopened, stats.bytes_read - stats.bytes_wasted), (rows, 0, rows * 8 * 4), "{stats:?}");
+    assert!(stats.explorers >= 3, "{stats:?}");
+}
+
+/// Dividing a struct looks at what the cuts go through, and not at the leaves or columns before it again.
+#[test]
+fn dividing_a_struct_costs_the_same_per_leaf() {
+    let visits = |rows: u64, columns: usize| {
+        let built = Arc::new(AtomicUsize::new(0));
+        let (all, stats) = on_threads(ragged(rows, columns, &built, std::time::Duration::ZERO), columns, 8);
+        assert_eq!((all, stats.leaves_reopened), (rows, 0), "{stats:?}");
+        println!("{rows} rows, {columns} columns: {} nodes, {} built, {} leaves", stats.nodes_explored, built.load(SeqCst), stats.leaves_opened);
+        (built.load(SeqCst) as f64, stats.leaves_opened as f64)
+    };
+    for (rows, columns) in [(1 << 19, 4), (1 << 20, 4), (1 << 21, 4), (1 << 19, 16), (1 << 19, 32)] {
+        let (built, leaves) = visits(rows, columns);
+        assert!(built < 2.0 * leaves + columns as f64, "{built} built for {leaves} leaves");
+    }
+}
+
+/// Rows that come out while the host lowers a bound on one column, which no statistic decides.
+fn passing(column: &str, bound: i64, tight: i64, after: usize) -> usize {
+    let live = Arc::new(AtomicI64::new(bound));
+    let read = Arc::clone(&live);
+    let filter = dynamic(CompareOperator::Lt, move || Some(read.load(SeqCst).into()), int(), true, col(column));
+    let scan = open(flat(0, 200_000, [1000; 3], false), Setup { filter: Some(filter), ..Default::default() });
+    let (mut ctx, mut rows) = (ExecutionCtx::new(session()), 0);
+    loop {
+        match scan.step(&mut ctx).unwrap() {
+            Progress::Batch(batch) => rows += batch.array.len(),
+            Progress::Done => return rows,
+            _ => {}
+        }
+        if rows >= after {
+            live.store(tight, SeqCst);
+        }
+        scan.take_reads(4).into_iter().for_each(|read| scan.complete(read.id, Ok(answer(read))));
+    }
+}
+
+/// A row filter of no use is tried less and less often, and at once if its bound has tightened.
+#[test]
+fn a_dynamic_row_filter_gets_another_chance() {
+    let rows = passing("b", 100, 3, 20_000);
+    assert!(rows < 110_000, "{rows} rows, and 3 in 10 pass once the bound is tight");
+    let rows = passing("a", 60_000, 60_000, 0);
+    assert!((60_000..160_000).contains(&rows), "{rows} rows, and the first 60000 pass");
+}

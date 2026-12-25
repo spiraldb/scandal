@@ -1,6 +1,7 @@
 //! What is known about a range of rows.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
@@ -132,13 +133,14 @@ pub fn next_row(rows: &RowSet, from: u64, end: u64) -> Option<u64> {
 pub struct Ahead {
     near: Known,
     edge: u64,
-    far: Known,
+    /// Shared with the other parts of the struct. It may hold rows that are not ahead.
+    far: Arc<Known>,
     start: u64,
     end: u64,
 }
 
 impl Ahead {
-    pub fn new(known: Known, rows: Range<u64>) -> Self {
+    pub fn new(known: Arc<Known>, rows: Range<u64>) -> Self {
         Self { near: Known::default(), edge: rows.start, far: known, start: rows.start, end: rows.end }
     }
 
@@ -151,10 +153,15 @@ impl Ahead {
 
     pub fn apply(&mut self, finding: &Finding) {
         if finding.rows.start <= self.start && finding.rows.end >= self.end {
-            self.far.apply(finding);
+            if Arc::get_mut(&mut self.far).is_none() {
+                // Each part pays for its own rows only.
+                self.far = Arc::new(self.far.clip(self.edge..self.end));
+            }
+            Arc::make_mut(&mut self.far).apply(finding);
         } else if finding.rows.end > self.edge {
-            self.near.extend(&self.far.clip(self.edge..finding.rows.end));
-            self.edge = finding.rows.end;
+            let edge = finding.rows.end.min(self.end);
+            self.near.extend(&self.far.clip(self.edge..edge));
+            self.edge = edge;
         }
         self.near.apply(finding);
     }
@@ -165,6 +172,17 @@ impl Ahead {
             known.extend(&self.far.clip(rows.start.max(self.edge)..rows.end));
         }
         known
+    }
+
+    /// Leaves the rows from `at` on to another. Takes no longer if there are more of them.
+    pub fn split(&mut self, at: u64) -> Self {
+        let near = if at < self.edge { self.near.clip(at..self.edge) } else { Known::default() };
+        let rest = Self { near, edge: self.edge.max(at), far: Arc::clone(&self.far), start: at, end: self.end };
+        self.end = at;
+        if at < self.edge {
+            (self.near, self.edge) = (self.near.clip(self.start..at), at);
+        }
+        rest
     }
 
     pub fn advance(&mut self, to: u64) {

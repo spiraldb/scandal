@@ -21,7 +21,9 @@ use crate::explore::Explore;
 use crate::known::Known;
 use crate::ledger::Ledger;
 use crate::plan::{Leaf, Need, Plan, Span};
-use crate::policy::{BATCH_BYTES, BATCH_ROWS, CONSUMPTION, LIMIT_MARGIN, Link, MAX_GAP, MIN_BATCH_BYTES, Window};
+use crate::policy::{
+    BATCH_BYTES, BATCH_ROWS, CONSUMPTION, LIMIT_MARGIN, Link, MAX_GAP, MIN_BATCH_BYTES, REGION_BATCHES, Window,
+};
 use crate::reads::{Lend, Reads, Waiter, Waiters};
 use crate::resolve::Wave;
 
@@ -120,6 +122,8 @@ pub struct Stats {
     /// Leaves opened a second time in one scan.
     pub leaves_reopened: u64,
     pub nodes_explored: u64,
+    /// Most tasks that explored at the same time.
+    pub explorers: usize,
     pub peak_bytes: usize,
     pub lookahead_target: usize,
 }
@@ -176,6 +180,8 @@ struct State {
     frontier: BTreeSet<u64>,
     ready: BTreeSet<u64>,
     claimed: usize,
+    /// Tasks exploring now, and the most there have been.
+    exploring: (usize, usize),
     /// Sums over `tasks`.
     granted: Grant,
     finished: usize,
@@ -252,6 +258,7 @@ impl Scan {
             frontier: BTreeSet::new(),
             ready: BTreeSet::new(),
             claimed: 0,
+            exploring: (0, 0),
             granted: Grant::default(),
             finished: 0,
             delivered: 0,
@@ -349,11 +356,13 @@ impl Scan {
     }
 
     pub fn stats(&self) -> Stats {
+        let (explorers, lookahead_target) = { let state = self.0.state.lock(); (state.exploring.1, state.window.target(&self.0.link())) };
         Stats {
+            explorers,
             leaves_opened: self.0.leaves_opened.load(Relaxed),
             leaves_reopened: self.0.leaves_reopened.load(Relaxed),
             nodes_explored: self.0.nodes.load(Relaxed),
-            lookahead_target: self.0.state.lock().window.target(&self.0.link()),
+            lookahead_target,
             ..self.0.reads.stats()
         }
     }
@@ -447,6 +456,17 @@ impl Shared {
         let room = self.memory as f64 / (2 * self.workers) as f64;
         let most = if produced == 0 { 0.0 } else { room * consumed as f64 / produced as f64 };
         rows <= self.batch_rows() && bytes <= BATCH_BYTES.min(most as usize) && away <= self.batch_bytes.load(Relaxed)
+    }
+
+    /// How many parts of a struct to leave for others when a task has explored enough of it. Under a
+    /// limit exploring at the same time would read too much.
+    pub fn divides(&self) -> usize { if self.workers == 1 || self.is_limited() { 0 } else { self.workers } }
+
+    /// Rows that yield so many bytes, but no more than one task explores.
+    pub fn region_rows(&self, bytes: usize) -> u64 {
+        let most = BATCH_ROWS * REGION_BATCHES as u64;
+        let row_bytes = self.ledger.bytes_per_row(self.demanded.iter().map(|field| field.0)).unwrap_or(0.0);
+        ((bytes as f64 / row_bytes) as u64).clamp(1, most)
     }
 
     /// How many of `rows` candidates can be of use.
@@ -641,7 +661,10 @@ impl Shared {
     fn explored(&self, at: u64, result: VortexResult<crate::explore::Explored>) -> Claim {
         let explored = match result {
             Ok(explored) => explored,
-            Err(error) => return self.finish(at, Err(error)),
+            Err(error) => {
+                self.state.lock().exploring.0 -= 1;
+                return self.finish(at, Err(error));
+            }
         };
         let mut wave = Wave::default();
         let bytes = explored.bytes();
@@ -654,6 +677,7 @@ impl Shared {
         self.reads.ask(wave, self.round_trip_bytes());
         self.announce();
         let mut state = self.state.lock();
+        state.exploring.0 -= 1;
         let Some(grant) = state.unclaim(at) else {
             drop(state);
             return Claim::Continue;
@@ -856,7 +880,13 @@ impl State {
         entry.grant = grant;
         self.claimed += 1;
         match std::mem::replace(&mut entry.work, Work::Claimed) {
-            Work::Waiting(task) => Some(task),
+            Work::Waiting(task) => {
+                if matches!(task, Task::Explore(_)) {
+                    let now = self.exploring.0 + 1;
+                    self.exploring = (now, self.exploring.1.max(now));
+                }
+                Some(task)
+            }
             _ => None,
         }
     }

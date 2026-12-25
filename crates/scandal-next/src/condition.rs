@@ -154,6 +154,9 @@ impl Condition {
         self.updates.as_ref().map_or(0, DynamicExprUpdates::version)
     }
 
+    /// Whether some values make it fail, so that it must not see rows that are ruled out.
+    pub fn can_fail(&self) -> bool { self.fallible }
+
     /// Conditions that must have removed their rows before [`Self::filter`] runs. A condition that
     /// can fail on some values waits for every condition written before it, since any of them may
     /// be its guard. Proofs never evaluate row values and may run at any time.

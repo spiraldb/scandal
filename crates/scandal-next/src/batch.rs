@@ -17,6 +17,7 @@ use crate::condition::{Condition, ConditionId};
 use crate::evidence::Later;
 use crate::explore::{ColumnLeaves, LeafRef};
 use crate::known::Known;
+use crate::ledger::Form;
 use crate::plan::{Codec, Opened, Piece};
 use crate::policy::speculate;
 use crate::reads::{Class, Urgency, Waiter};
@@ -29,8 +30,7 @@ pub struct Batch {
     /// Required conditions that have been evaluated.
     evaluated: Vec<ConditionId>,
     columns: Vec<ColumnLeaves>,
-    /// Decoded columns, one value per candidate.
-    decoded: Vec<(usize, ArrayRef)>,
+    decoded: Vec<Decoded>,
     /// Deletes that have not been subtracted yet, and rechecks.
     pub later: Later,
     epoch: u64,
@@ -38,6 +38,9 @@ pub struct Batch {
     waiting: Vec<ConditionId>,
     waiting_bytes: usize,
 }
+
+/// A column with a value for each of `rows`, which hold all candidates.
+struct Decoded { field: usize, rows: RowSet, array: ArrayRef }
 
 pub enum Outcome { Wait(Batch, Arc<Waiter>), Rows(Option<ArrayRef>) }
 
@@ -112,6 +115,8 @@ impl Batch {
             // All of it is here before anything is opened.
             let here = self.drive(&self.wave(shared, next), Until::Here, shared)?;
             if let Drive::Wait(waiter) = here {
+                // Decoded columns count against no limit, so they are small while the batch waits.
+                self.compact(ctx)?;
                 return Ok(Outcome::Wait(self, waiter));
             }
             if !self.later.deletes.is_empty() {
@@ -120,7 +125,7 @@ impl Batch {
                 for deletes in std::mem::take(&mut self.later.deletes) {
                     self.known.exclude(&deletes.within(&self.rows)?);
                 }
-                self.narrowed(&before, shared, ctx)?;
+                self.narrowed(&before, shared);
                 continue;
             }
             let Some(id) = next else { break };
@@ -139,7 +144,7 @@ impl Batch {
                 && self.slots(condition.fields(), &self.known.candidates).iter().all(|slot| slot.is_here())
                 && !self.evaluated.contains(&condition.id())
                 && condition.must_follow().all(|id| shared.must_run(ConditionId(id)) || !shared.conditions.get(ConditionId(id)).is_dynamic());
-            if here && shared.ledger.pays(condition.id()) {
+            if here && shared.ledger.pays(condition) {
                 let opened = self.drive(&self.slots(condition.fields(), &self.known.candidates), Until::Done, shared)?;
                 if let Drive::Wait(waiter) = opened {
                     return Ok(Outcome::Wait(self, waiter));
@@ -198,7 +203,8 @@ impl Batch {
         for recheck in &self.later.rechecks {
             self.known.exclude(&recheck.excluded(shared, epoch, ctx)?);
         }
-        self.narrowed(&before, shared, ctx)
+        self.narrowed(&before, shared);
+        Ok(())
     }
 
     fn is_settled(&self, shared: &Shared, id: ConditionId) -> bool {
@@ -225,7 +231,7 @@ impl Batch {
 
     fn slots(&self, fields: &[FieldOrdinal], rows: &RowSet) -> Vec<&Arc<Slot>> {
         self.columns.iter()
-            .filter(|column| fields.iter().any(|field| field.0 == column.field) && !self.decoded.iter().any(|(field, _)| *field == column.field))
+            .filter(|column| fields.iter().any(|field| field.0 == column.field) && !self.decoded.iter().any(|decoded| decoded.field == column.field))
             .flat_map(|column| &column.leaves)
             .filter(|leaf| rows.overlaps_range(leaf.rows.clone()))
             .map(|leaf| &leaf.slot)
@@ -235,66 +241,99 @@ impl Batch {
     fn evaluate(&mut self, condition: &Condition, shared: &Shared, ctx: &mut ExecutionCtx) -> VortexResult<()> {
         let started = (shared.clock)();
         let before = self.known.candidates.clone();
-        let rows = if condition.is_dynamic() { before.clone() } else { self.known.open(condition.id()) };
+        let open = if condition.is_dynamic() { before.clone() } else { self.known.open(condition.id()) };
+        let (form, rows) = if condition.can_fail() {
+            (Form::Survivors, open.clone())
+        } else {
+            let whole = self.whole(condition.fields(), &open);
+            match shared.ledger.form(condition.id(), open.len(), whole.len()) {
+                Form::Whole => (Form::Whole, whole),
+                Form::Survivors => (Form::Survivors, open.clone()),
+            }
+        };
         let mut arrays = vec![];
         for field in condition.fields() {
             arrays.push(self.column(*field, &rows, ctx)?);
         }
         let names: FieldNames = condition.fields().iter().map(|field| shared.names[field.0].clone()).collect();
         let input = StructArray::try_new(names, arrays, rows.len() as usize, Validity::NonNullable)?.into_array();
-        let mask = condition.filter(&input, ctx)?;
-        let rejected = (mask.len() - mask.true_count()) as u64;
+        let passing = rows.try_intersect_by_rank(&condition.filter(&input, ctx)?)?;
+        let kept = if rows.len() == open.len() { passing } else { open.intersect(&passing) };
+        let rejected = open.len() - kept.len();
         if rejected > 0 {
-            let kept = rows.try_intersect_by_rank(&mask)?;
-            self.known.candidates = if rows.len() == before.len() { kept } else { before.difference(&rows.difference(&kept)) };
-            self.narrowed(&before, shared, ctx)?;
+            self.known.candidates = if open.len() == before.len() { kept } else { before.difference(&open.difference(&kept)) };
+            self.narrowed(&before, shared);
         }
-        shared.ledger.filtered(condition.id(), rows.len(), rejected, (shared.clock)().saturating_sub(started));
+        shared.ledger.filtered(condition.id(), form, rows.len(), open.len(), rejected, (shared.clock)().saturating_sub(started));
         Ok(())
     }
 
-    /// Follows a change of the candidates: decoded columns shrink and unneeded leaves are let go.
-    fn narrowed(&mut self, before: &RowSet, shared: &Shared, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+    /// The rows that all of these columns have been decoded for, or are in leaves that hold `open` ones.
+    fn whole(&self, fields: &[FieldOrdinal], open: &RowSet) -> RowSet {
+        let of = |field: &FieldOrdinal| match self.decoded.iter().find(|decoded| decoded.field == field.0) {
+            Some(decoded) => decoded.rows.clone(),
+            None => RowSet::from_ranges(self.columns.iter().filter(|column| column.field == field.0).flat_map(|column| &column.leaves)
+                .filter(|leaf| open.overlaps_range(leaf.rows.clone()))
+                .map(|leaf| leaf.rows.start.max(self.rows.start)..leaf.rows.end.min(self.rows.end))),
+        };
+        fields.iter().map(of).reduce(|a, b| a.intersect(&b)).unwrap_or_else(|| open.clone())
+    }
+
+    /// Follows a change of the candidates: unneeded columns and leaves are let go.
+    fn narrowed(&mut self, before: &RowSet, shared: &Shared) {
         let rows = self.known.candidates.clone();
         if rows.len() == before.len() {
-            return Ok(());
+            return;
+        }
+        if rows.is_empty() {
+            self.decoded.clear();
+            self.columns.clear();
+            return;
         }
         let used = |field: usize, batch: &Self| shared.projection.iter().any(|other| other.0 == field)
             || shared.conditions.iter().any(|condition| condition.fields().contains(&FieldOrdinal(field))
                 && (condition.is_dynamic() || !batch.is_settled(shared, condition.id())));
-        if rows.is_empty() {
-            self.decoded.clear();
-            self.columns.clear();
-            return Ok(());
-        }
         let mut decoded = std::mem::take(&mut self.decoded);
-        decoded.retain(|(field, _)| used(*field, self));
-        if !decoded.is_empty() {
-            let mask = before.subset_positional_mask(&rows);
-            for (_, array) in &mut decoded {
-                *array = array.filter(mask.clone())?.execute::<Canonical>(ctx)?.into_array();
-            }
-        }
+        decoded.retain(|decoded| used(decoded.field, self));
         self.decoded = decoded;
         for column in &mut self.columns {
             column.leaves.retain(|leaf| rows.overlaps_range(leaf.rows.clone()));
         }
-        Ok(())
     }
 
-    /// One column for `rows`, which are candidates. Kept if they are all of the candidates.
+    /// Drops decoded values of rows that are no candidates any more.
+    fn compact(&mut self, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+        self.decoded.iter_mut().try_for_each(|decoded| decoded.keep(&self.known.candidates, ctx))
+    }
+
+    /// One column for `rows`. Kept if they hold all of the candidates.
     fn column(&mut self, field: FieldOrdinal, rows: &RowSet, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        let all = rows.len() == self.known.candidates.len();
-        if let Some((_, array)) = self.decoded.iter().find(|(other, _)| *other == field.0) {
-            return if all { Ok(array.clone()) } else { array.filter(self.known.candidates.subset_positional_mask(rows)) };
+        let candidates = &self.known.candidates;
+        let all = rows.len() >= candidates.len() && candidates.difference(rows).is_empty();
+        if let Some(decoded) = self.decoded.iter_mut().find(|decoded| decoded.field == field.0) {
+            if all {
+                decoded.keep(rows, ctx)?;
+                return Ok(decoded.array.clone());
+            }
+            return decoded.array.filter(decoded.rows.subset_positional_mask(rows));
         }
         let column = self.columns.iter_mut().find(|column| column.field == field.0).ok_or_else(|| vortex_err!("internal: field {} was not demanded", field.0))?;
         let array = decode(&column.leaves, &self.rows, rows, ctx)?;
         if all {
-            self.decoded.push((field.0, array.clone()));
+            self.decoded.push(Decoded { field: field.0, rows: rows.clone(), array: array.clone() });
             Slot::release(column.leaves.drain(..).map(|leaf| leaf.slot));
         }
         Ok(array)
+    }
+}
+
+impl Decoded {
+    fn keep(&mut self, rows: &RowSet, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+        if rows.len() < self.rows.len() {
+            self.array = self.array.filter(self.rows.subset_positional_mask(rows))?.execute::<Canonical>(ctx)?.into_array();
+            self.rows = rows.clone();
+        }
+        Ok(())
     }
 }
 
