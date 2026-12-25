@@ -43,6 +43,7 @@ pub struct Member { pub span: Span, pub slot: Weak<Slot> }
 
 impl Member {
     fn is_gone(&self) -> bool { self.slot.upgrade().is_none_or(|slot| slot.is_done()) }
+    fn urgency(&self) -> Option<Urgency> { self.slot.upgrade()?.urgency(self.span) }
 }
 
 /// Spans of one object without a gap between them, registered and withdrawn as one.
@@ -112,10 +113,10 @@ pub type Lend = Arc<dyn Fn(Span) -> Option<ByteBuffer> + Send + Sync>;
 pub struct Reads {
     /// Bytes that the host has in memory never come here.
     pub lend: OnceLock<Lend>,
-    /// Only the cells may be locked while this is, by a slot whose last user goes meanwhile.
+    /// Only slots may be locked while this is, and the cells, by a slot whose last user goes meanwhile.
     inner: Mutex<Inner>,
     pub cells: Mutex<Cells>,
-    /// Asked for and not opened yet: registered, in flight or arrived.
+    /// Asked for and not opened yet: registered, in flight, or arrived for somebody who wants them.
     pending: AtomicUsize,
     /// The part of `pending` that some batch or refinement cannot do without.
     required: AtomicUsize,
@@ -170,7 +171,11 @@ impl Reads {
         }
         let runs = join(members);
         let mut inner = self.inner.lock();
-        runs.into_iter().for_each(|run| self.queue(&mut inner, run));
+        for mut run in runs {
+            // A raise since they were asked for did not find them here.
+            run.urgency = run.members.iter().filter_map(Member::urgency).fold(run.urgency, Urgency::min);
+            self.queue(&mut inner, run);
+        }
         for (span, urgency) in raised {
             inner.raise(span, urgency);
         }

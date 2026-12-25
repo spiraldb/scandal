@@ -168,6 +168,48 @@ fn zones_past_the_end_of_a_node_say_nothing_about_the_next() {
     same(run(&scan), expect(200, &[0, 2], |_| true));
 }
 
+/// Both kinds say that they are of another type than the column.
+#[test]
+fn evidence_that_fails_to_evaluate_decides_nothing() {
+    let short = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let one = Zone { min: Some(0_i32.into()), max: Some(0_i32.into()), null_count: Some(0), max_exact: true, ..Default::default() };
+    let table = Cell::ready(ZoneTable::from_zones(short, vec![100].into(), &[one], &mut ExecutionCtx::new(session())).unwrap());
+    let values = Cell::ready(PrimitiveArray::from_iter([0_i32]).into_array());
+    let wrong = [own(table), vec![Evidence::Values(Arc::new(move |path| path.is_empty().then(|| values.clone())))]];
+    for (evidence, live) in wrong.into_iter().zip([true, false]) {
+        let mut column = leaf(&plain(), 0, 0, 100);
+        column.evidence = evidence;
+        let bound = Arc::new(AtomicI64::new(90));
+        let below = Arc::clone(&bound);
+        let filter = if live { dynamic(CompareOperator::Lt, move || Some(below.load(SeqCst).into()), int(), true, col("a")) } else { lt(col("a"), 50) };
+        let scan = open(structure(vec![column]), Setup { filter: Some(filter), projection: vec![0], ..Default::default() });
+        while !matches!(scan.step(&mut ExecutionCtx::new(session())).unwrap(), Progress::Idle) {}
+        // The same table is asked again.
+        bound.store(50, SeqCst);
+        same(run(&scan), expect(100, &[0], |row| row < 50));
+    }
+}
+
+/// A tighter bound lets more rows through a negation, and a bound without a value may say anything.
+#[test]
+fn dynamic_conditions_decide_nothing_that_a_later_value_may_take_back() {
+    let bound = |value: Option<i64>| dynamic(CompareOperator::Lt, move || value.map(Into::into), int(), false, col("a"));
+    let filters = [
+        (not(bound(Some(500))), 1000),
+        (not(or(bound(Some(500)), lt(col("b"), 0))), 1000),
+        (bound(None), 1000),
+        (or(bound(None), lt(col("a"), 10)), 1000),
+        (or(bound(Some(500)), lt(col("a"), 10)), 500),
+    ];
+    for (filter, rows) in filters {
+        for zoned in [false, true] {
+            let text = filter.to_string();
+            let scan = open(flat(0, 1000, [100; 3], zoned), Setup { filter: Some(filter.clone()), projection: vec![0], ..Default::default() });
+            assert_eq!(run(&scan).len(), rows, "{text}, zones: {zoned}");
+        }
+    }
+}
+
 /// A chunk whose page headers only its own bytes reveal. The only way to get pages is a refinement
 /// that takes the chunk as an input, and that needs the chunk before the filter has run.
 #[test]

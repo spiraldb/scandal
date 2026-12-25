@@ -97,7 +97,9 @@ pub enum Until {
 impl State {
     /// Follows a change of the inputs or the urgency.
     fn recount(&mut self, tally: &mut Tally) {
-        let bytes = |deps: &Deps| deps.iter().map(Dep::bytes).sum::<usize>();
+        // What is here is no work for anyone until somebody wants it.
+        let counts = |dep: &&Dep| self.urgency.is_some() || dep.is_missing();
+        let bytes = |deps: &Deps| deps.iter().filter(counts).map(Dep::bytes).sum::<usize>();
         let inputs = bytes(&self.inputs);
         let required = if self.urgency.is_some_and(|urgency| urgency.class == Class::Required) { inputs } else { 0 };
         let pending = inputs + bytes(&self.likely);
@@ -165,6 +167,13 @@ impl Slot {
         match state.phase { Phase::Idle => !state.inputs.is_empty(), Phase::Wanted => state.missing == 0, Phase::Running | Phase::Done => true }
     }
 
+    /// Of bytes that it cannot do without and that have not arrived.
+    pub fn urgency(&self, span: Span) -> Option<Urgency> {
+        let state = self.state.lock();
+        let needs = |dep: &Dep| dep.is_missing() && matches!(dep, Dep::Bytes { span: other, .. } if *other == span);
+        state.urgency.filter(|_| state.inputs.iter().any(needs))
+    }
+
     pub fn value(&self) -> VortexResult<&Value> {
         match self.outcome.get() {
             Some(Ok(value)) => Ok(value),
@@ -207,6 +216,7 @@ impl Slot {
         };
         *here = Some(bytes);
         if i >= inputs {
+            state.recount(tally);
             return;
         }
         state.missing -= 1;
@@ -219,7 +229,7 @@ impl Slot {
             // Kept for whoever asks next, even if nobody gets to parse it, so it is no batch's runway.
             state.urgency = None;
             state.recount(tally);
-            self.weigh(state.pending, tally);
+            self.weigh(state.inputs.iter().chain(&state.likely).map(Dep::bytes).sum(), tally);
             self.reads.keep(self);
         }
     }
@@ -235,7 +245,13 @@ impl Slot {
                 for need in &needs {
                     let known = state.likely.iter().position(|dep| matches!((dep, need), (Dep::Bytes { span, .. }, Need::Bytes(other)) if span == other));
                     let dep = match known {
-                        Some(i) => state.likely.swap_remove(i),
+                        Some(i) => {
+                            let dep = state.likely.swap_remove(i);
+                            if let (Dep::Bytes { span, here: None }, Some(urgency)) = (&dep, state.urgency) {
+                                sweep.raised.push((*span, urgency));
+                            }
+                            dep
+                        }
                         None => sweep.dep(self, need, state.urgency),
                     };
                     state.missing += usize::from(dep.is_missing());

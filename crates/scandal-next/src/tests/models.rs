@@ -42,6 +42,13 @@ impl World {
         Slot::leaf(&self.reads, &Arc::new(Plan { rows: 4, dtype, shape, evidence: vec![], refine: None, deletes: None })).0
     }
 
+    /// Asks for a slot without waiting for it.
+    fn ask(&self, slot: &Arc<Slot>, class: Class, at: u64) {
+        let sweep = &mut Sweep::new(&self.reads, 0, None);
+        sweep.visit(slot, Urgency { class, at }, Until::Asked, None);
+        sweep.finish();
+    }
+
     /// What a task does until it is ready or parked. The host fires its waiter when it has been parked.
     fn batch(&self, at: u64, slot: &Arc<Slot>, until: Until) {
         loop {
@@ -175,6 +182,21 @@ fn loom_a_leaf_is_opened_once() {
         assert_eq!((world.ran(), world.codec.0.load(SeqCst)), ([1, 1], 1));
         drop(slot);
         world.assert_empty();
+    });
+}
+
+/// A required use may come between a speculative use and the registration of its bytes.
+#[test]
+fn loom_the_most_urgent_use_wins() {
+    model(|| {
+        let world = World::new();
+        let (shared, later) = (world.slot(0), world.slot(2));
+        world.ask(&later, Class::Required, 9);
+        let (other, slot) = (Arc::clone(&world), Arc::clone(&shared));
+        let explorer = thread::spawn(move || other.ask(&slot, Class::Speculative, 5));
+        world.ask(&shared, Class::Required, 1);
+        explorer.join().unwrap();
+        assert_eq!(world.reads.take(1, 0, 0)[0].span.offset, 0);
     });
 }
 

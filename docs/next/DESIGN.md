@@ -82,7 +82,7 @@ Evidence is data about values. Formats never see a condition, and the core owns 
 - Entries that do not occur can hide a proof, never make one wrong.
 - An array with more entries than there are candidate rows is not evaluated, because filtering the rows costs no more.
 
-It is evaluated when the node is visited, not again when a dynamic condition tightens. Values that fail to load decide nothing.
+It is evaluated when the node is visited, not again when a dynamic condition tightens. Evidence that fails to load or to evaluate decides nothing.
 
 ## 3. The loop
 
@@ -105,7 +105,7 @@ impl Scan {
 }
 ```
 
-Advisory conditions are updated through the host's own dynamic expression; the scan notices a new generation.
+Advisory conditions are updated through the host's own dynamic expression; the scan notices a new generation. They may only tighten: each later predicate implies the one before. One without a value yet, or below anything but AND and OR, decides nothing.
 
 `Idle` means that only a completed read or another worker can make progress. The host supplies a clock and a wake, which says why it was called:
 

@@ -1,5 +1,6 @@
 //! Broken plans and codecs end a scan with an error. They do not hang it.
 
+use std::sync::atomic::AtomicBool;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::*;
@@ -36,4 +37,32 @@ fn a_panicking_codec_ends_the_scan() {
     assert_eq!(wakes.load(SeqCst), 2);
     assert!(scan.step(&mut ctx).is_err());
     assert!(matches!(scan.step(&mut ctx), Ok(Progress::Done)));
+}
+
+/// An I/O thread may be a detached task that nobody watches, so the workers must hear of it.
+#[test]
+fn a_panic_on_an_io_thread_ends_the_scan() {
+    for in_wake in [false, true] {
+        let armed = Arc::new(AtomicBool::new(false));
+        let (value, ring) = (Arc::clone(&armed), Arc::clone(&armed));
+        let bound = dynamic(CompareOperator::Lt, move || { assert!(in_wake || !value.swap(false, SeqCst), "bound"); Some(1000_i64.into()) }, int(), true, col("a"));
+        let scan = open(structure(vec![leaf(&plain(), 0, 0, 100)]), Setup { filter: Some(bound), projection: vec![0], workers: 3, ..Default::default() });
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&wakes);
+        scan.set_wake(Arc::new(move |wake| if wake == Wake::Step {
+            count.fetch_add(1, SeqCst);
+            assert!(!in_wake || !ring.swap(false, SeqCst), "wake");
+        }));
+        let mut ctx = ExecutionCtx::new(session());
+        while !matches!(scan.step(&mut ctx).unwrap(), Progress::Idle) {}
+        // Two more workers.
+        (0..2).for_each(|_| assert!(matches!(scan.step(&mut ctx), Ok(Progress::Idle))));
+        let reads = if in_wake { scan.take_reads(8) } else { vec![] };
+        armed.store(true, SeqCst);
+        let io = || if in_wake { reads.into_iter().for_each(|read| scan.complete(read.id, Ok(answer(read)))) } else { drop(scan.take_reads(8)) };
+        assert!(catch_unwind(AssertUnwindSafe(io)).is_err());
+        assert_eq!(wakes.load(SeqCst), 3, "everyone who was idle");
+        assert!(scan.step(&mut ctx).is_err());
+        assert!(matches!(scan.step(&mut ctx), Ok(Progress::Done)));
+    }
 }

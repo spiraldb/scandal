@@ -24,12 +24,15 @@ use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, Field, FieldMask};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
-use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator};
+use vortex_array::scalar_fn::builtin::operators::{BooleanOperator, CompareMode, CompareOperator};
 use vortex_array::stats::Stat;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, match_each_float_ptype};
 use vortex_buffer::BufferAllocatorRef;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
+use vortex_functions::dynamic::DynamicComparison;
+use vortex_functions::dynamic_expression::DynamicExpression;
 use vortex_mask::{AllOr, Mask};
 use vortex_session::VortexSession;
 
@@ -50,6 +53,8 @@ pub struct Condition {
     fields: SmallVec<[FieldOrdinal; 2]>,
     fallible: bool,
     updates: Option<DynamicExprUpdates>,
+    /// Tightens when its dynamic parts do.
+    monotone: bool,
     session: VortexSession,
     /// Proofs for the latest generation seen.
     proofs: Mutex<Arc<Proofs>>,
@@ -70,6 +75,12 @@ pub struct Proof {
 }
 
 impl Conditions {
+    /// The rows that a dynamic condition rejects are gone for good, so it may only tighten: each later
+    /// predicate must imply the one before. A host must not replace one by anything looser, and a
+    /// comparison whose value is known must keep one. A dynamic comparison without a value, or a dynamic
+    /// expression below anything but AND and OR, such as NOT, cannot keep to that. Such a condition
+    /// decides nothing, whatever the default of the comparison is, except that it is evaluated on rows
+    /// if one that can fail is written after it.
     pub fn compile(
         root_dtype: &DType,
         filter: Option<&BoundExpression>,
@@ -127,6 +138,7 @@ impl Condition {
             fallible: !DictPushdownCompiler::is_infallible_expr(&expr),
             proofs: Mutex::new(Arc::new(Proofs::compile(&expr, generation, session))),
             updates,
+            monotone: is_monotone(&expr),
             expr,
             root_dtype: root_dtype.clone(),
             session: session.clone(),
@@ -150,6 +162,11 @@ impl Condition {
         self.updates.is_some()
     }
 
+    /// Whether a row that it rejects now stays rejected. See [`Conditions::compile`].
+    pub fn is_lasting(&self) -> bool {
+        !self.is_dynamic() || self.monotone && has_values(&self.expr)
+    }
+
     pub fn generation(&self) -> Generation {
         self.updates.as_ref().map_or(0, DynamicExprUpdates::version)
     }
@@ -171,6 +188,10 @@ impl Condition {
         zones: &[(FieldOrdinal, &ZoneTable)],
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Proof> {
+        // Before the values are read.
+        if !self.is_lasting() {
+            return Ok(Proof::default());
+        }
         let proofs = self.proofs();
         let mut proof = Proof {
             proven_false: RowSet::from_ranges([]),
@@ -248,7 +269,7 @@ impl Condition {
     /// apart from null. The set may hold more. `not_null` tells that the field itself has no null there,
     /// whatever its type says.
     pub fn prove_values(&self, values: &ArrayRef, not_null: bool, rows: u64, ctx: &mut ExecutionCtx) -> VortexResult<Proof> {
-        let Some(field) = self.decided_by() else { return Ok(Proof::default()) };
+        let Some(field) = self.decided_by().filter(|_| self.is_lasting()) else { return Ok(Proof::default()) };
         let schema = self.root_dtype.as_struct_fields();
         let dtype = schema.field_by_index(field.0).ok_or_else(|| vortex_err!("no field {}", field.0))?;
         vortex_ensure!(dtype.eq_ignore_nullability(values.dtype()), "values of {} for a field of {dtype}", values.dtype());
@@ -307,6 +328,20 @@ impl Proofs {
             )),
         }
     }
+}
+
+fn is_monotone(expr: &BoundExpression) -> bool {
+    let is_static = |expr: &BoundExpression| DynamicExprUpdates::new(expr).is_none();
+    match expr.as_opt::<Boolean>() {
+        Some(BooleanOperator::And | BooleanOperator::Or) => expr.children().iter().all(is_monotone),
+        _ if expr.is::<DynamicComparison>() || expr.is::<DynamicExpression>() => expr.children().iter().all(is_static),
+        _ => is_static(expr),
+    }
+}
+
+/// Whether every dynamic comparison has something to compare with.
+fn has_values(expr: &BoundExpression) -> bool {
+    expr.as_opt::<DynamicComparison>().is_none_or(|dynamic| dynamic.scalar().is_some()) && expr.children().iter().all(has_values)
 }
 
 fn top_level_fields(
