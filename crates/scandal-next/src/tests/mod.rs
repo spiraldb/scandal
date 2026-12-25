@@ -4,6 +4,7 @@ mod aggregates;
 mod cost;
 mod ending;
 mod faults;
+mod grouping;
 mod host;
 mod incremental;
 mod implications;
