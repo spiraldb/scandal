@@ -135,7 +135,7 @@ pub struct Stats {
     pub ready: usize,
 }
 
-pub struct Scan(Shared);
+pub struct Scan(pub(crate) Shared);
 
 /// What every part of the scan can see. Only `state` is behind the scan lock.
 pub(crate) struct Shared {
@@ -146,6 +146,7 @@ pub(crate) struct Shared {
     required: Vec<bool>,
     pub has_dynamic: bool,
     pub projection: Vec<Field>,
+    pub measures: Vec<crate::aggregate::Measure>,
     /// One partial root struct per condition.
     inputs: Vec<Field>,
     pub columns: Vec<Column>,
@@ -302,6 +303,7 @@ impl Scan {
             required,
             output_names,
             projection,
+            measures: vec![],
             inputs,
             columns,
             projected,
@@ -347,7 +349,8 @@ impl Scan {
         let shared = &self.0;
         shared.guarded(|| {
             shared.check_unissued();
-            let gap = MAX_GAP.min(shared.round_trip_bytes() as u64);
+            // A gap can be an entire zone already answered from metadata.
+            let gap = if shared.measures.is_empty() { MAX_GAP.min(shared.round_trip_bytes() as u64) } else { 0 };
             let reads = shared.reads.take(max, gap, (shared.clock)());
             shared.announce();
             reads

@@ -37,6 +37,7 @@ use vortex_functions::is_null::IsNull;
 use vortex_mask::{AllOr, Mask};
 use vortex_session::VortexSession;
 
+use crate::aggregate::ExactI64;
 use crate::fields::{Path, dictionary_input, resolve};
 
 /// Position of a condition in its [`Conditions`].
@@ -415,6 +416,7 @@ pub struct ZoneTable {
     max: Option<ArrayRef>,
     null_count: Option<Arc<[Option<u64>]>>,
     nan_count: Option<Arc<[Option<u64>]>>,
+    exact: Option<Arc<[ExactI64]>>,
 }
 
 /// One array entry per zone. A null entry or a missing array is unknown. Counts are `u64`.
@@ -508,6 +510,7 @@ impl ZoneTable {
             dtype,
             row_ends,
             bounds: ZoneBounds::Ragged(ranges),
+            exact: None,
             min,
             max,
             null_count: null_count.map(|counts| read_counts(counts, ctx)).transpose()?,
@@ -544,6 +547,23 @@ impl ZoneTable {
             max_exact: Mask::from_iter(zones.iter().map(|z| z.max_exact)),
         };
         Self::try_new(dtype, row_ends, columns, ctx)
+    }
+
+    /// Exact SQL results for these same zones, independent of the pruning bounds.
+    pub fn with_exact_i64(mut self, exact: Vec<ExactI64>) -> VortexResult<Self> {
+        vortex_ensure!(matches!(self.dtype, DType::Primitive(vortex_array::dtype::PType::I64, _)), "expected i64 zones");
+        vortex_ensure!(exact.len() == self.row_ends.len(), "one set of answers per zone");
+        self.exact = Some(exact.into());
+        Ok(self)
+    }
+
+    pub(crate) fn i64_stats(&self, zone: usize) -> Option<(Option<u64>, ExactI64)> {
+        if !matches!(self.dtype, DType::Primitive(vortex_array::dtype::PType::I64, _)) {
+            return None;
+        }
+        let nulls = self.null_count.as_ref().and_then(|counts| counts[zone]);
+        let exact = self.exact.as_ref().map(|answers| answers[zone]).unwrap_or_default();
+        Some((nulls, exact))
     }
 
     pub fn row_ends(&self) -> &Arc<[u64]> {
