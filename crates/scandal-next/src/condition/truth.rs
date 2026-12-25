@@ -3,18 +3,14 @@ use std::cmp::Ordering;
 
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar_fn::builtin::boolean::Boolean;
-use vortex_array::scalar_fn::builtin::compare::Compare;
-use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
-use vortex_array::scalar_fn::builtin::literal::Literal;
-use vortex_array::scalar_fn::builtin::not::Not;
+use vortex_array::scalar_fn::builtin::{boolean::Boolean, compare::Compare, is_not_null::IsNotNull, literal::Literal, not::Not};
 use vortex_array::scalar_fn::builtin::operators::{BooleanOperator, CompareOperator as Op, FloatOrder};
 use vortex_functions::between::Between;
 use vortex_functions::is_null::IsNull;
 use vortex_functions::list_contains::{InList, ListContains, PreparedSet};
 
 use super::domain::{Domain, NAN, NULL, VALUE};
-use super::Binding;
+use super::Condition;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Truth(u8);
@@ -30,12 +26,9 @@ impl Truth {
     pub fn boolean(pass: bool) -> Self { if pass { Self::YES } else { Self::NO } }
     pub fn union(self, rhs: Self) -> Self { Self(self.0 | rhs.0) }
     pub fn decision(self) -> Option<bool> {
-        match self {
-            Self::YES => Some(true),
-            Self::EMPTY => None,
-            _ if self.0 & 1 == 0 => Some(false),
-            _ => None,
-        }
+        // At WHERE, only true passes. An empty domain proves nothing.
+        if self == Self::YES { return Some(true) }
+        (self != Self::EMPTY && self.0 & Self::YES.0 == 0).then_some(false)
     }
     fn not(self) -> Self { Self((self.0 & 1) << 1 | (self.0 & 2) >> 1 | (self.0 & 4)) }
     fn and(self, other: Self) -> Self {
@@ -47,117 +40,57 @@ impl Truth {
     fn or(self, other: Self) -> Self { self.not().and(other.not()).not() }
 }
 
-pub(super) enum Term { Column(usize), Literal(Domain) }
-
-impl Term {
-    fn get<'a>(&'a self, fields: &'a [Domain]) -> &'a Domain {
-        match self { Self::Column(i) => &fields[*i], Self::Literal(d) => d }
-    }
-}
-
-pub(super) enum Test {
-    Compare(Op, FloatOrder, Box<[Term; 2]>),
-    Null(usize, bool),
-    In { field: usize, mode: FloatOrder, sql: bool, values: Vec<Domain> },
-    Pair(bool, Box<[Self; 2]>),
-    Not(Box<Self>),
-    Constant(Truth),
-}
-
-impl Test {
-    pub fn compile(expr: &BoundExpression, fields: &[std::sync::Arc<Binding>]) -> Self {
-        let column = |e: &BoundExpression| fields.iter().position(|f| f.matches(e));
-        let term = |e: &BoundExpression| column(e).map(Term::Column)
-            .or_else(|| Some(Term::Literal(Domain::point(e.as_opt::<Literal>()?.clone()))));
-        let child = |i| Self::compile(expr.child(i), fields);
-        if let Some(op @ (BooleanOperator::And | BooleanOperator::Or)) = expr.as_opt::<Boolean>() {
-            Self::Pair(*op == BooleanOperator::And, Box::new([child(0), child(1)]))
+impl Condition {
+    pub(super) fn truth(&self, expr: &BoundExpression, inputs: &[Domain], watch: Option<usize>) -> (Truth, bool) {
+        let column = |e: &BoundExpression| self.fields.iter().position(|f| f.matches(e));
+        let child = |i| self.truth(expr.child(i), inputs, watch);
+        let term = |e: &BoundExpression| column(e).map(|i| inputs[i].clone())
+            .or_else(|| Some(Domain::point(e.as_opt::<Literal>()?.clone())));
+        let mut depends = true;
+        let result = if let Some(op @ (BooleanOperator::And | BooleanOperator::Or)) = expr.as_opt::<Boolean>() {
+            let (a, x) = child(0);
+            let (b, y) = child(1);
+            depends = x || y;
+            if *op == BooleanOperator::And { a.and(b) } else { a.or(b) }
         } else if expr.is::<Not>() {
-            Self::Not(Box::new(child(0)))
+            let (t, x) = child(0);
+            depends = x;
+            t.not()
         } else if (expr.is::<IsNull>() || expr.is::<IsNotNull>()) && let Some(i) = column(expr.child(0)) {
-            Self::Null(i, expr.is::<IsNull>())
+            depends = watch == Some(i);
+            match inputs[i].kinds {
+                NULL => Truth::boolean(expr.is::<IsNull>()),
+                k if k & NULL == 0 => Truth::boolean(expr.is::<IsNotNull>()),
+                _ => Truth::BOTH,
+            }
         } else if let Some(b) = expr.as_opt::<Between>() && !expr.child(0).dtype().is_float()
             && let Some(i) = column(expr.child(0))
             && let (Some(lo), Some(hi)) = (term(expr.child(1)), term(expr.child(2))) {
-            let cmp = |op, v| Self::Compare(op, FloatOrder::TotalOrder, Box::new([Term::Column(i), v]));
-            Self::Pair(true, Box::new([cmp(if b.lower_strict.is_strict() { Op::Gt } else { Op::Gte }, lo),
-                cmp(if b.upper_strict.is_strict() { Op::Lt } else { Op::Lte }, hi)]))
+            let cmp = |op, v| compare(&inputs[i], op, FloatOrder::TotalOrder, v);
+            cmp(if b.lower_strict.is_strict() { Op::Gt } else { Op::Gte }, &lo)
+                .and(cmp(if b.upper_strict.is_strict() { Op::Lt } else { Op::Lte }, &hi))
         } else if let Some(cmp) = expr.as_opt::<Compare>()
             && let (Some(a), Some(b)) = (term(expr.child(0)), term(expr.child(1))) {
-            Self::Compare(cmp.operator(), cmp.compare_mode().float_order(), Box::new([a, b]))
+            depends = watch.is_some_and(|i| expr.children().iter().any(|e| self.fields[i].matches(e)));
+            compare(&a, cmp.operator(), cmp.compare_mode().float_order(), &b)
         } else if let Some((mode, j)) = expr.as_opt::<InList>().map(|m| (m, 1))
             .or_else(|| expr.as_opt::<ListContains>().map(|m| (m, 0)))
             && let Some(i) = column(expr.child(1 - j))
             && let Some(list) = expr.child(j).as_opt::<Literal>().or_else(|| expr.child(j).as_opt::<PreparedSet>().map(|s| s.list()))
             && let Some(entries) = list.as_list_opt().and_then(|l| l.elements()) {
-            Self::In { field: i, mode: mode.float_order(), sql: expr.is::<InList>(),
-                values: entries.into_iter().map(Domain::point).collect() }
+            depends = watch == Some(i);
+            let needle = &inputs[i];
+            let sql = expr.is::<InList>();
+            let mut t = if needle.kinds & NULL != 0 && (sql || !entries.is_empty()) { Truth::NULL } else { Truth::EMPTY };
+            if needle.kinds & !NULL != 0 || t == Truth::EMPTY {
+                let eq = |v| compare(needle, Op::Eq, mode.float_order(), &Domain::point(v));
+                t = t.union(entries.into_iter().filter(|v| sql || !v.is_null()).fold(Truth::NO, |t,v| t.or(eq(v))));
+            }
+            t
         } else if let Some(value) = expr.as_opt::<Literal>().and_then(|s| s.as_bool_opt()) {
-            Self::Constant(value.value().map_or(Truth::NULL, Truth::boolean))
-        } else { Self::Constant(Truth::ANY) }
-    }
-
-    pub fn eval(&self, inputs: &[Domain]) -> Truth {
-        match self {
-            Self::Constant(t) => *t,
-            Self::Not(child) => child.eval(inputs).not(),
-            Self::Null(i, test) => {
-                let mut result = Truth::EMPTY;
-                if inputs[*i].kinds & NULL != 0 { result = Truth::boolean(*test) }
-                if inputs[*i].kinds & !NULL != 0 { result = result.union(Truth::boolean(!test)) }
-                result
-            }
-            Self::Pair(and, pair) => {
-                let a = pair[0].eval(inputs);
-                let b = pair[1].eval(inputs);
-                if *and { a.and(b) } else { a.or(b) }
-            }
-            Self::Compare(op, mode, pair) => compare(pair[0].get(inputs), *op, *mode, pair[1].get(inputs)),
-            Self::In { field, mode, sql, values } => {
-                let needle = &inputs[*field];
-                if values.is_empty() && !sql { return Truth::NO }
-                let mut result = if needle.kinds & NULL != 0 { Truth::NULL } else { Truth::EMPTY };
-                if needle.kinds & !NULL != 0 {
-                    let nonnull = values.iter().filter(|v| *sql || v.kinds != NULL)
-                        .fold(Truth::NO, |t, value| t.or(compare(needle, Op::Eq, *mode, value)));
-                    result = result.union(nonnull);
-                }
-                result
-            }
-        }
-    }
-
-    /// Which fields can still affect the value of a subtree? A
-    /// constant SQL outcome stays constant under every further meet.
-    /// An opaque expression may still be decided on its dictionary.
-    pub fn depends(&self, inputs: &[Domain], field: usize) -> bool {
-        if matches!(self.eval(inputs), Truth::YES | Truth::NO | Truth::NULL) { return false }
-        match self {
-            Self::Pair(_, pair) => pair.iter().any(|p| p.depends(inputs, field)),
-            Self::Not(child) => child.depends(inputs, field),
-            Self::Compare(_, _, pair) => pair.iter().any(|t| matches!(t, Term::Column(i) if *i == field)),
-            Self::Null(i, _) | Self::In { field: i, .. } => *i == field,
-            Self::Constant(t) => *t == Truth::ANY,
-        }
-    }
-
-    pub fn without_evidence(&self) -> bool {
-        self.compound() || matches!(self, Self::Null(..) | Self::Constant(_))
-    }
-
-    /// Split repeated integer inputs at the constants in the expression.
-    pub fn literals(&self, out: &mut Vec<i128>) {
-        match self {
-            Self::Not(child) => child.literals(out),
-            Self::Pair(_, pair) => pair.iter().for_each(|p| p.literals(out)),
-            Self::In { values, .. } => values.iter().for_each(|d| d.endpoints(out)),
-            Self::Compare(_, _, pair) => for t in pair.iter() { if let Term::Literal(d) = t { d.endpoints(out) } },
-            _ => {}
-        }
-    }
-
-    pub fn compound(&self) -> bool {
-        match self { Self::Pair(..) | Self::In { .. } => true, Self::Not(p) => p.compound(), _ => false }
+            value.value().map_or(Truth::NULL, Truth::boolean)
+        } else { Truth::ANY };
+        (result, depends && !matches!(result, Truth::YES | Truth::NO | Truth::NULL))
     }
 }
 
@@ -167,15 +100,9 @@ fn compare(a: &Domain, op: Op, mode: FloatOrder, b: &Domain) -> Truth {
     if (a.kinds | b.kinds) & NAN != 0 {
         let nan = match mode {
             FloatOrder::Ieee754 => Truth::boolean(op == Op::NotEq),
-            FloatOrder::Canonical => {
-                let mut nan = Truth::EMPTY;
-                for (left, right) in [(NAN, NAN), (VALUE, NAN), (NAN, VALUE)] {
-                    if a.kinds & left != 0 && b.kinds & right != 0 {
-                        nan = nan.union(Truth::boolean(matches_order(op, left.cmp(&right))));
-                    }
-                }
-                nan
-            }
+            FloatOrder::Canonical => [(NAN, NAN), (VALUE, NAN), (NAN, VALUE)].into_iter()
+                .filter(|(l, r)| a.kinds & l != 0 && b.kinds & r != 0)
+                .map(|(l, r)| Truth::boolean(op.to_predicate()(l, r))).fold(Truth::EMPTY, Truth::union),
             _ => Truth::BOTH,
         };
         result = result.union(nan);
@@ -191,16 +118,8 @@ fn compare(a: &Domain, op: Op, mode: FloatOrder, b: &Domain) -> Truth {
     let high = order(&a.hi, &b.lo);
     for o in [Ordering::Less, Ordering::Equal, Ordering::Greater] {
         if low.is_none_or(|l| l <= o) && high.is_none_or(|h| o <= h) {
-            result = result.union(Truth::boolean(matches_order(op, o)));
+            result = result.union(Truth::boolean(op.to_predicate()(o as i8, 0)));
         }
     }
     result
-}
-
-fn matches_order(op: Op, ord: Ordering) -> bool {
-    match op {
-        Op::Eq => ord.is_eq(), Op::NotEq => ord.is_ne(),
-        Op::Lt => ord.is_lt(), Op::Lte => ord.is_le(),
-        Op::Gt => ord.is_gt(), Op::Gte => ord.is_ge(),
-    }
 }

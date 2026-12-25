@@ -10,7 +10,7 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 
 use crate::condition::{Condition, ConditionId};
-use crate::ledger::{Action, Form, Offer};
+use crate::ledger::{Action, Offer};
 use crate::evidence::Demand;
 use crate::explore::Walk;
 use crate::reads::{Class, Urgency, Waiter};
@@ -82,7 +82,7 @@ impl Batch {
         let mut rows = loop {
             let epoch = shared.epoch();
             if epoch != self.epoch {
-                self.region.recheck(shared, ctx);
+                self.region.rows.tighten(&shared.query.conditions, ctx);
                 self.epoch = epoch;
             }
             if self.region.rows().next_row(0).is_none() { return Ok(Outcome::Rows(None)) }
@@ -106,7 +106,7 @@ impl Batch {
             }
             if !self.region.visible() {
                 // Before any condition, because a deleted row must not make one fail.
-                self.region.resolve()?;
+                self.region.rows.resolve()?;
                 continue;
             }
             let Some(id) = next else { break open };
@@ -155,12 +155,9 @@ impl Batch {
         shared.drive(slots.iter().map(|slot| (*slot, Class::Required)), self.rows().start, until)
     }
 
-    fn is_settled(&self, shared: &Shared, id: ConditionId) -> bool {
-        shared.query.conditions.get(id).is_advice() || !self.region.rows().lacks(self.rows().clone(), &id)
-    }
-
     fn next_condition(&self, shared: &Shared) -> Option<ConditionId> {
-        let open: Vec<_> = shared.query.conditions.iter().filter(|c| !self.is_settled(shared, c.id())).collect();
+        let open: Vec<_> = shared.query.conditions.iter().filter(|c| !c.is_advice()
+            && self.region.rows.lacks(self.rows().clone(), &c.id())).collect();
         if open.len() < 2 { return open.first().map(|c| c.id()) }
         let link = shared.link();
         let offers: Vec<_> = open.iter().map(|c| {
@@ -174,10 +171,8 @@ impl Batch {
             let rows = self.region.rows().undecided(self.rows().clone(), c.id());
             shared.ledger.exact(c, rows, demand.bytes(link), link, shared.has_spare(0))
         }).collect();
-        match Offer::choose(&offers) {
-            Some(Action::Exact(id)) => Some(id),
-            _ => unreachable!("first written conjunct is legal"),
-        }
+        let Some(Action::Exact(id)) = Offer::choose(&offers) else { unreachable!("first conjunct is legal") };
+        Some(id)
     }
 
     /// What must be here before the next stage.
@@ -204,18 +199,14 @@ impl Batch {
 
     fn evaluate(&mut self, condition: &Condition, open: &RowSet, shared: &Shared, now_ns: Clock, ctx: &mut ExecutionCtx) -> VortexResult<()> {
         let generation = condition.generation();
+        let all = open.len() == self.candidates();
         let started = now_ns();
-        let takes = shared.takes(condition.id());
-        let whole = (!condition.can_fail()).then(|| self.region.whole(takes, open));
-        let (form, rows) = match &whole {
-            Some(all) if matches!(shared.ledger.form(condition.id(), open.len(), all.len()), Form::Whole) => (Form::Whole, all),
-            _ => (Form::Survivors, open),
-        };
-        let all = open.len() == self.candidates() || self.region.live().difference(rows).is_empty();
-        let input = condition.input.build(rows.len() as usize, |column| self.region.value(column, rows, all, ctx))?;
+        let input = condition.input.build(open.len() as usize, |column| self.region.value(column, open, all, ctx))?;
+        let mask = condition.filter(&input, ctx)?;
+        let elapsed = now_ns().saturating_sub(started);
         let required = (!condition.is_advice()).then_some(condition.id());
-        let rejected = self.region.decide(required, open, rows, &condition.filter(&input, ctx)?)?;
-        shared.ledger.filtered((condition.id(), generation), form, rows.len(), open.len(), rejected, now_ns().saturating_sub(started));
+        let rejected = self.region.decide(required, open, &mask)?;
+        shared.ledger.filtered((condition.id(), generation), open.len(), rejected, elapsed);
         Ok(())
     }
 

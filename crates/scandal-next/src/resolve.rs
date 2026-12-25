@@ -305,7 +305,7 @@ impl Slot {
         let slot = Self::new(reads, source, bytes);
         let away = if lent.is_some() { 0 } else if reads.retained.get().is_some() {
             slot.source.needs().0.iter().filter_map(|need| match need {
-                Need::Bytes(_) => Some(reads.bytes(need, &mut vec![], &[])),
+                Need::Bytes(_) => Some(reads.bytes(need, &mut vec![])),
                 Need::Value(_) => None,
             }).sum()
         } else { bytes };
@@ -762,7 +762,7 @@ impl<'a> Sweep<'a> {
                 }
                 let early = Urgency { class: Class::Speculative, ..urgency };
                 let (round_trip, reads) = (self.round_trip, self.reads);
-                let worth = |need: &&Need| LIKELY * round_trip as f64 >= (1. - LIKELY) * reads.bytes(need, &mut vec![], &[]) as f64;
+                let worth = |need: &&Need| LIKELY * round_trip as f64 >= (1. - LIKELY) * reads.bytes(need, &mut vec![]) as f64;
                 state.likely = next.iter().filter(worth).map(|need| self.dep(slot, need, Some(early), &[])).collect();
                 likely.extend(state.likely.iter().filter_map(|dep| match dep { Dep::Slot(slot) => Some(Arc::clone(slot)), _ => None }));
             }
@@ -930,39 +930,19 @@ impl Reads {
         span.len - self.suffix(span).map_or(0, |s| s.len() as u32)
     }
 
-    fn bytes(&self, need: &Need, counted: &mut Vec<usize>, covered: &[Span]) -> usize {
+    fn bytes(&self, need: &Need, counted: &mut Vec<usize>) -> usize {
         match need {
-            Need::Bytes(span) if covered.contains(span) => 0,
             Need::Bytes(span) => self.unread_len(*span) as usize,
-            Need::Value(cell) => self.unread(cell, counted, covered),
+            Need::Value(cell) => self.unread(cell, counted),
         }
     }
 
-    pub fn unread(&self, cell: &Arc<dyn AnyCell>, counted: &mut Vec<usize>, covered: &[Span]) -> usize {
+    pub fn unread(&self, cell: &Arc<dyn AnyCell>, counted: &mut Vec<usize>) -> usize {
         let id = address(cell);
         if counted.contains(&id) { return 0 }
         counted.push(id);
         if self.value(cell).is_some() { return 0 }
-        cell.inputs().iter().map(|need| self.bytes(need, counted, covered)).sum()
-    }
-
-    /// Mark what the other work already needs, including likely inputs, once.
-    pub fn cell_bytes(&self, cell: &Arc<dyn AnyCell>, others: &[Need]) -> usize {
-        let mut counted = vec![];
-        let mut covered = vec![];
-        let mut stack: Vec<_> = others.iter().collect();
-        while let Some(need) = stack.pop() {
-            match need {
-                Need::Bytes(span) => covered.push(*span),
-                Need::Value(other) if !counted.contains(&address(other)) => {
-                    counted.push(address(other));
-                    stack.extend(other.inputs());
-                    stack.extend(other.likely());
-                }
-                Need::Value(_) => {}
-            }
-        }
-        self.unread(cell, &mut counted, &covered)
+        cell.inputs().iter().map(|need| self.bytes(need, counted)).sum()
     }
 
     /// Asks for what the batches of a region need, and returns whether any of it has to be read. Waiters

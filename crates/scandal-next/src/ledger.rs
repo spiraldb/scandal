@@ -11,15 +11,6 @@ use crate::policy::{Link, TRIAL_SHARE};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind { TreeZones, ColumnZones, Values, Joint, Refinement }
 
-/// Which rows a condition is evaluated on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Form {
-    /// The candidates, so their columns are filtered first.
-    Survivors,
-    /// All rows that the columns were read for, in whatever encoding they have.
-    Whole,
-}
-
 #[derive(Default)]
 pub struct Ledger(Mutex<Inner>);
 
@@ -28,8 +19,6 @@ struct Inner {
     /// Rows of the files that a limited scan opened, and their number.
     opened: (u64, u64),
     filters: FxHashMap<ConditionId, Filter>,
-    /// Of all conditions, for one that has not been evaluated on whole columns.
-    whole: Cost,
     evidence: FxHashMap<(ConditionId, Path, Kind), Experience>,
     /// Bytes and rows of leaves by column.
     leaves: FxHashMap<usize, (u64, u64)>,
@@ -41,26 +30,10 @@ struct Inner {
 struct Filter {
     rows: u64,
     rejected: u64,
-    nanos: u64,
-    /// By [`Form`].
-    forms: [Cost; 2],
-    /// Expected excess of evaluating in the form that looked worse, to measure it again.
-    tried: f64,
+    empty: u64,
+    batches: u64,
+    rate: Option<f64>,
     generation: Generation,
-}
-
-/// Nanoseconds a row in the last two runs. Whatever disturbs a run makes it longer, and the first
-/// one is always cold, so the lower counts, and nothing does before the second.
-#[derive(Clone, Copy, Default)]
-struct Cost(Option<f64>, Option<f64>, u64);
-
-impl Cost {
-    fn add(&mut self, rows: u64, nanos: u64) {
-        if rows > 0 && nanos > 0 {
-            *self = Self(Some(nanos as f64 / rows as f64), self.0, self.2.saturating_add(rows));
-        }
-    }
-    fn per_row(&self) -> Option<f64> { (self.2 >= 16384).then_some(self.0?.min(self.1?)) }
 }
 
 /// An estimate is conditional on the predicate generation. Keep how
@@ -83,6 +56,7 @@ impl Experience {
     }
 
     fn estimate(&self) -> (f64, f64) {
+        if self.observations >= 2 && self.saved == 0. { return (0., 0.) }
         let n = f64::from(self.observations);
         ((self.saved * n + 0.25) / (n + 1.), (self.settled * n + 0.25) / (n + 1.))
     }
@@ -95,75 +69,61 @@ pub enum Action { Exact(ConditionId), Evidence(usize), Refine(ConditionId) }
 pub struct Offer {
     pub action: Action,
     pub cost: f64,
+    /// Transfer owed by an exact action or releasable by an optional one.
     pub read: f64,
-    /// Cap an optional purchase by the exact work that would
-    /// disappear if its entire scope were settled.
-    pub credit: f64,
     pub saved: f64,
     pub settled: f64,
     pub target: ConditionId,
     // Read and decode work already paid when an earlier conjunct
     // took this column. Evaluation is specific to the expression.
-    columns: SmallVec<[(usize, f64); 2]>,
+    columns: SmallVec<[usize; 2]>,
     pub after: u32,
 }
 
 impl Offer {
-    fn exact(&self) -> bool { matches!(self.action, Action::Exact(_)) }
+    pub fn exact(&self) -> bool { matches!(self.action, Action::Exact(_)) }
 
-    fn legal(&self, offers: &[Self], done: Option<ConditionId>) -> bool {
-        !offers.iter().any(|p| p.exact() && p.target.0 < self.after && Some(p.target) != done)
-    }
-
-    fn marginal(&self, paid: &[&Self]) -> f64 {
-        let reusable: f64 = self.columns.iter().filter(|(field, _)|
-            paid.iter().any(|o| o.columns.iter().any(|(f, _)| f == field))).map(|(_, price)| price).sum();
-        (self.cost - reusable).max(0.)
-    }
-
-    // Compare all six orders for three conjuncts. For longer filters,
-    // look ahead one purchase and charge the remaining work once.
-    fn total(&self, offers: &[Self], discount: Option<(&Self, f64)>) -> f64 {
+    // Price the first two legal steps, then the remaining obligations.
+    // Each purchase may replace several comparisons on one input.
+    fn exact_plan(offers: &[Self], purchases: &[Action]) -> Option<(Action, f64)> {
         let cost = |o: &Self, paid: &[&Self]| {
-            let cost = o.marginal(paid);
-            let Some((purchase, saved)) = discount else { return cost };
-            // Multiple conjuncts can use the same purchase. Charge the
-            // inputs once, but allow each to save its own evaluation.
-            if purchase.target == o.target {
-                cost - cost.min(purchase.credit) * saved
-            } else if let Some(p) = offers.iter().find(|p| p.action == purchase.action && p.target == o.target) {
-                cost - cost.min(p.credit) * p.saved
-            } else { cost }
+            let shared = o.columns.iter().filter(|f| paid.iter().any(|p| p.columns.contains(f))).count();
+            let mut read = o.read * (1. - shared as f64 / o.columns.len().max(1) as f64);
+            let mut cpu = o.cost - o.read;
+            // Exact filters save CPU per rejected row, but save a read only
+            // on an empty batch. Finer leaves measure bytes avoided directly.
+            let optional = purchases.iter().filter_map(|a| offers.iter().find(|p| p.target == o.target && p.action == *a));
+            for p in paid.iter().copied().chain(optional) {
+                cpu *= 1. - p.saved;
+                let released = if p.exact() { read } else { read.min(p.read) };
+                read -= released * if matches!(p.action, Action::Refine(_)) { p.saved } else { p.settled };
+            }
+            cpu + read
         };
-        let remaining = || offers.iter().filter(|o| o.exact() && o.target != self.target);
-        let mut rest = f64::INFINITY;
-        for second in remaining().filter(|o| o.legal(offers, Some(self.target))) {
-            let last = remaining().filter(|o| o.target != second.target)
-                .map(|o| cost(o, &[self, second])).sum::<f64>();
-            rest = rest.min(cost(second, &[self]) + (1. - second.saved) * last);
-        }
-        cost(self, &[]) + if rest.is_finite() { (1. - self.saved) * rest } else { 0. }
-    }
-
-    fn exact_plan(offers: &[Self], discount: Option<(&Self, f64)>) -> Option<(Action, f64)> {
-        offers.iter().filter(|o| o.exact() && o.legal(offers, None))
-            .map(|o| (o.action, o.total(offers, discount)))
-            .min_by(|a, b| a.1.total_cmp(&b.1))
+        let remaining = |done| offers.iter().filter(move |o| o.exact() && Some(o.target) != done);
+        let legal = |o: &Self, done| remaining(done).all(|p| p.target.0 >= o.after);
+        remaining(None).filter(|o| legal(o, None)).map(|first| {
+            let rest = || remaining(Some(first.target));
+            let next = rest().filter(|o| legal(o, Some(first.target))).map(|second| {
+                cost(second, &[first]) + rest().filter(|o| o.target != second.target)
+                    .map(|o| cost(o, &[first, second])).sum::<f64>()
+            }).reduce(f64::min).unwrap_or(0.);
+            (first, cost(first, &[]) + next)
+        }).min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.read.total_cmp(&b.0.read))).map(|(o, total)| (o.action, total))
     }
 
     pub fn choose(offers: &[Self]) -> Option<Action> {
-        let mut best = Self::exact_plan(offers, None)?;
+        let mut best = Self::exact_plan(offers, &[])?;
         let exact = best.1;
         for o in offers.iter().filter(|o| !o.exact()) {
-            let left = |fraction| Self::exact_plan(offers, Some((o, fraction))).unwrap().1;
-            let mut rest = left(o.saved);
+            let left = |actions: &[Action]| Self::exact_plan(offers, actions).unwrap().1;
+            let mut rest = left(&[o.action]);
             if o.cost + rest >= exact { continue }
             // A competing purchase on the same obligation disappears
             // only if we settle the entire scope. Its credit cannot
             // exceed what the first purchase left.
             for other in offers.iter().filter(|p| !p.exact() && p.action != o.action && p.target == o.target) {
-                let both = o.saved + (1. - o.saved) * other.saved;
-                rest = rest.min((1. - o.settled) * other.cost + left(both));
+                rest = rest.min((1. - o.settled) * other.cost + left(&[o.action, other.action]));
             }
             if o.cost + rest < best.1 { best = (o.action, o.cost + rest) }
         }
@@ -175,15 +135,13 @@ impl Ledger {
     pub fn exact(&self, c: &Condition, rows: u64, bytes: usize, link: Link, exposed: bool) -> Offer {
         let inner = self.0.lock();
         let sample = inner.filters.get(&c.id()).filter(|f| f.generation == c.generation());
-        let (rate, removed) = sample.map_or((None, 0.5), |f| {
-            let rate = f.forms.iter().filter_map(Cost::per_row).reduce(f64::min);
-            (rate, (f.rejected as f64 + 0.5) / (f.rows as f64 + 1.))
-        });
+        let rate = sample.and_then(|f| f.rate);
+        let saved = sample.map_or(0.5, |f| (f.rejected as f64 + 0.5) / (f.rows as f64 + 1.));
+        let settled = sample.map_or(0., |f| f.empty as f64 / f.batches as f64);
         let cpu = rate.unwrap_or(3. * c.fields().len().max(1) as f64) * rows as f64;
         let read = link.time(bytes, if rate.is_some() { 0. } else { bytes as f64 * 0.5 }, exposed);
-        let share = read / c.input.columns.len().max(1) as f64;
-        let columns = c.input.columns.iter().map(|&field| (field, share)).collect();
-        Offer { action: Action::Exact(c.id()), cost: read + cpu, read, credit: 0., saved: removed, settled: 0.,
+        let columns = c.input.columns.clone();
+        Offer { action: Action::Exact(c.id()), cost: read + cpu, read, saved, settled,
             target: c.id(), columns, after: c.must_follow().end }
     }
 
@@ -192,15 +150,10 @@ impl Ledger {
         let entry = inner.evidence.entry((c.id(), path.clone(), kind)).or_default();
         if entry.generation < c.generation() { *entry = Experience { generation: c.generation(), ..Default::default() } }
         entry.attempts = entry.attempts.wrapping_add(1);
-        let (saved, settled) = if entry.attempts % (1. / TRIAL_SHARE) as u32 == 0 {
-            Experience::default().estimate()
-        } else if entry.observations >= 2 && entry.saved == 0. {
-            // Two complete scopes with no savings retire the prior.
-            // The next observed gap or trial can restart purchases.
-            (0., 0.)
-        } else { entry.estimate() };
+        let trial = entry.attempts % (1. / TRIAL_SHARE) as u32 == 0;
+        let (saved, settled) = if trial { Experience::default() } else { *entry }.estimate();
         let action = if kind == Kind::Refinement { Action::Refine(c.id()) } else { Action::Evidence(action) };
-        Offer { action, cost, read: 0., credit: f64::INFINITY, saved, settled, target: c.id(), columns: SmallVec::new(), after: 0 }
+        Offer { action, cost, read: f64::INFINITY, saved, settled, target: c.id(), columns: SmallVec::new(), after: 0 }
     }
 
     pub fn observed(&self, key: (ConditionId, Generation), path: &Path, kind: Kind, tested: u64, decided: u64) {
@@ -218,41 +171,20 @@ impl Ledger {
             .map_or(0.25, |(_, e)| e.estimate().0)
     }
 
-    /// What evaluating the condition is expected to take least for, on `candidates` or on all `rows`.
-    /// Both are measured, so the form that looks worse is tried again when that is expected to cost a
-    /// small part of the time the condition has taken.
-    pub fn form(&self, condition: ConditionId, candidates: u64, rows: u64) -> Form {
-        if candidates == rows {
-            return Form::Whole;
-        }
+    pub fn filtered(&self, (condition, generation): (ConditionId, Generation), rows: u64, rejected: u64, nanos: u64) {
         let mut inner = self.0.lock();
-        let others = inner.whole.per_row();
-        let Some(entry) = inner.filters.get_mut(&condition) else { return Form::Survivors };
-        let [survivors, whole] = entry.forms.map(|cost| cost.per_row());
-        let Some(survivors) = survivors else { return Form::Survivors };
-        // A row in place takes no longer than one that is taken out first, if nothing else is known.
-        let whole = whole.or(others).unwrap_or(survivors) * rows as f64;
-        let survivors = survivors * candidates as f64;
-        let excess = (whole - survivors).abs();
-        let again = entry.tried + excess <= entry.nanos as f64 * TRIAL_SHARE;
-        entry.tried += if again { excess } else { 0.0 };
-        if (whole < survivors) != again { Form::Whole } else { Form::Survivors }
-    }
-
-    /// `rows` were tested, and `evaluated` is how many it took in this form.
-    pub fn filtered(&self, (condition, generation): (ConditionId, Generation), form: Form, evaluated: u64, rows: u64, rejected: u64, nanos: u64) {
-        let mut inner = self.0.lock();
-        let Inner { filters, whole, .. } = &mut *inner;
-        let entry = filters.entry(condition).or_default();
+        let entry = inner.filters.entry(condition).or_default();
         if generation < entry.generation { return }
         if generation > entry.generation { *entry = Filter { generation, ..Default::default() } }
-        if form == Form::Whole {
-            whole.add(evaluated, nanos);
-        }
         entry.rows += rows;
         entry.rejected += rejected;
-        entry.nanos += nanos;
-        entry.forms[form as usize].add(evaluated, nanos);
+        entry.batches += 1;
+        entry.empty += u64::from(rows == rejected);
+        if rows > 0 && nanos > 0 {
+            // Fixed overhead and interruptions inflate the unit cost on small selections.
+            let rate = nanos as f64 / rows as f64;
+            entry.rate = Some(entry.rate.unwrap_or(rate).min(rate));
+        }
     }
 
     pub fn opened(&self, rows: u64) {
@@ -311,9 +243,24 @@ mod tests {
     fn sparse_with_frozen_clock() {
         let ledger = Ledger::default();
         for _ in 0..4 {
-            let form = ledger.form(ConditionId(0), 1, 100000);
-            assert_eq!(form, Form::Survivors);
-            ledger.filtered((ConditionId(0), 0), form, 1, 1, 1, 0);
+            ledger.filtered((ConditionId(0), 0), 1, 1, 0);
+        }
+        let inner = ledger.0.lock();
+        let f = &inner.filters[&ConditionId(0)];
+        assert_eq!((f.rows, f.empty, f.rate), (4, 4, None));
+    }
+
+    #[test]
+    fn only_empty_batches_save_a_later_transfer() {
+        // Both tests reject half their rows. The slower test can pay for
+        // going first only if whole batches (and thus reads) disappear.
+        let exact = |id, cpu, read, settled| Offer {
+            action: Action::Exact(ConditionId(id)), cost: cpu + read, read,
+            saved: 0.5, settled, target: ConditionId(id), columns: SmallVec::new(), after: 0,
+        };
+        for (settled, first, total) in [(0., 0, 120.), (0.5, 1, 75.)] {
+            let offers = [exact(0, 10., 100., 0.), exact(1, 20., 0., settled)];
+            assert_eq!(Offer::exact_plan(&offers, &[]), Some((Action::Exact(ConditionId(first)), total)));
         }
     }
 
@@ -329,16 +276,20 @@ mod tests {
             for reverse in [false, true] {
                 let ledger = Ledger::default();
                 for settles in [reverse, !reverse] {
+                    // Replay the same scopes in both orders. The index always
+                    // settles its scope, so an index first costs 10 every time.
+                    let mut map_first = 0;
                     for i in 0..100 {
                         let saved = if settles { 100 * u64::from(i % 5 == 0) } else { 20 };
+                        map_first += 1 + 10 * u64::from(saved < 100);
                         ledger.observed((c.id(), 0), path, Kind::ColumnZones, 100, saved);
                         ledger.observed((c.id(), 0), path, index, 100, 100);
                     }
-                    let exact = Offer { action: Action::Exact(c.id()), cost: 100., read: 0., credit: 0., saved: 1.,
+                    let exact = Offer { action: Action::Exact(c.id()), cost: 100., read: 0., saved: 1.,
                         settled: 1., target: c.id(), columns: SmallVec::new(), after: 0 };
                     let map = ledger.optional(0, c, path, Kind::ColumnZones, 1.);
                     let lookup = ledger.optional(1, c, path, index, 10.);
-                    let choice = if settles { map.action } else { lookup.action };
+                    let choice = if map_first < 100 * 10 { map.action } else { lookup.action };
                     assert_eq!(Offer::choose(&[exact, map, lookup]), Some(choice));
                 }
             }
@@ -349,14 +300,18 @@ mod tests {
     fn shared_map_pays_once_and_cannot_save_a_bridged_read() {
         // Two comparisons cost 10 each. The 90 of transfer remains in
         // the joined range even if both comparisons disappear.
-        let exact = |id| Offer { action: Action::Exact(id), cost: 100., read: 90., credit: 0.,
-            saved: 0., settled: 0., target: id, columns: [(0, 90.)].into_iter().collect(), after: 0 };
-        let map = |id| Offer { action: Action::Evidence(0), cost: 15., read: 0., credit: 10.,
+        let exact = |id| Offer { action: Action::Exact(id), cost: 100., read: 90.,
+            saved: 0., settled: 0., target: id, columns: SmallVec::from_slice(&[0]), after: 0 };
+        let map = |id| Offer { action: Action::Evidence(0), cost: 15., read: 0.,
             saved: 1., settled: 1., target: id, columns: SmallVec::new(), after: 0 };
         let (a, b) = (ConditionId(0), ConditionId(1));
         let mut offers = vec![exact(a), exact(b), map(a)];
+        let with_map = |offers: &[Offer]| 15. + Offer::exact_plan(offers, &[Action::Evidence(0)]).unwrap().1;
+        assert_eq!(Offer::exact_plan(&offers, &[]).unwrap().1, 110.);
+        assert_eq!(with_map(&offers), 115.);
         assert!(matches!(Offer::choose(&offers), Some(Action::Exact(_))));
         offers.push(map(b));
+        assert_eq!(with_map(&offers), 105.);
         assert_eq!(Offer::choose(&offers), Some(Action::Evidence(0)));
     }
 
@@ -365,8 +320,8 @@ mod tests {
         let ledger = Ledger::default();
         let id = ConditionId(0);
         let path = Path::from(scandal::FieldOrdinal(0));
-        ledger.filtered((id, 1), Form::Whole, 100, 100, 100, 100);
-        ledger.filtered((id, 0), Form::Whole, 100, 100, 0, 100);
+        ledger.filtered((id, 1), 100, 100, 100);
+        ledger.filtered((id, 0), 100, 0, 100);
         ledger.observed((id, 1), &path, Kind::Values, 100, 100);
         ledger.observed((id, 0), &path, Kind::Values, 100, 0);
         assert_eq!(ledger.0.lock().filters[&id].rows, 100);

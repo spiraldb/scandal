@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use vortex_array::dtype::{DType, FieldNames};
 use vortex_error::{VortexResult, vortex_ensure};
-use vortex_session::VortexSession;
 
 use crate::aggregate::Measure;
 use crate::condition::Conditions;
@@ -24,7 +23,7 @@ pub(crate) struct BoundQuery {
 }
 
 impl BoundQuery {
-    pub(crate) fn bind(root: &DType, query: Query, mut measures: Vec<Measure>, session: &VortexSession) -> VortexResult<(Self, u64)> {
+    pub(crate) fn bind(root: &DType, query: Query, mut measures: Vec<Measure>) -> VortexResult<(Self, u64)> {
         vortex_ensure!(root.is_struct() && !root.is_nullable(), "a scan needs a non-nullable struct root");
         let (limit, advice) = match query.wanted {
             Wanted::All => (u64::MAX, vec![]),
@@ -45,7 +44,7 @@ impl BoundQuery {
             names.push(format!("m{index}").into());
         }
         let projected = fields.columns.len();
-        let (conditions, demanded) = Conditions::bind(&mut fields, query.filter.as_ref(), &advice, session)?;
+        let (conditions, demanded) = Conditions::bind(&mut fields, query.filter.as_ref(), &advice)?;
         Ok((Self { conditions, projection, measures, columns: fields.columns, projected, demanded, output_names: names.into() }, limit))
     }
 }

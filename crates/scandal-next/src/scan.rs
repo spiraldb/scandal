@@ -316,7 +316,7 @@ impl Scan {
 
     pub(crate) fn open_with_measures(plan: Arc<Plan>, query: Query, config: Config, measures: Vec<Measure>) -> VortexResult<Self> {
         let ordered = query.ordered;
-        let (query, limit) = BoundQuery::bind(plan.dtype(), query, measures, &config.session)?;
+        let (query, limit) = BoundQuery::bind(plan.dtype(), query, measures)?;
         let reads = Reads::new(config.link, config.resident.clone());
         let task = (limit > 0 && plan.rows() > 0).then(|| Task::Explore(Explore::new(plan)));
         let scan = Shared {

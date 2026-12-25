@@ -4,7 +4,7 @@ use scandal::kernel::CoalesceConfig;
 
 use super::{Ask, Source, Trial, Visit};
 use crate::ledger::{Action, Kind, Offer};
-use crate::plan::{Need, Shape};
+use crate::plan::{Need, Plan, Shape};
 use crate::policy::{Link, MAX_GAP, MAX_READ};
 use crate::region::{LeafRef, Rows};
 use crate::resolve;
@@ -31,6 +31,17 @@ impl Demand {
         }
     }
 
+    /// Charge mandatory structure or the coarse leaf, and expose the
+    /// optional alternative in the same pass over the field.
+    fn plan<const R: bool>(&mut self, plan: &Plan<R>, shared: &Shared) -> Option<usize> {
+        if let Shape::Leaf(leaf, finer) = plan.shape() {
+            for need in leaf.inputs.iter().chain(&leaf.likely) { self.add(need, shared) }
+            return finer.as_ref().map(|c| shared.reads.unread(&c.erase(), &mut vec![]))
+        }
+        if let Some(cell) = plan.refinement() { self.add(&Need::Value(cell.erase()), shared) }
+        None
+    }
+
     pub(crate) fn include(&mut self, leaf: &LeafRef, shared: &Shared) {
         if leaf.slot.is_here() || leaf.slot.weight() > 0 && leaf.slot.unreserved() == 0 { return }
         if let Some(source) = leaf.slot.source.leaf() {
@@ -45,129 +56,89 @@ impl Demand {
 }
 
 impl<const R: bool> Visit<R> {
-    /// Price the exact continuations on the same live rows as the
-    /// optional work. A wave can contain several profitable purchases.
     pub(super) fn offers(&self, sources: &mut Vec<Source>, shared: &Shared, ask: &Ask, live: &Rows) -> Vec<Trial> {
         sources.retain(|s| s.relevant(&self.rows(), live, shared));
         if sources.is_empty() { return vec![] }
-        let mut take: Vec<_> = sources.iter().map(|s| s.slot.is_done()
-            || matches!(&s.slot.source, resolve::Source::Cell(cell) if shared.reads.cell_bytes(cell, &[]) == 0)
-        ).collect();
-        let mut trials = vec![];
-        let mut offers = vec![];
-        let mut bundles: Vec<(Vec<usize>, Vec<Trial>)> = vec![];
         let link = shared.link();
         let exposed = ask.head && shared.has_spare(0) && !matches!(self.plan.shape(), Shape::Unopened(_));
         let mut all = Demand::default();
         let mut scopes = vec![];
+        let mut offers = vec![];
         for &id in ask.conditions {
             let c = shared.query.conditions.get(id);
-            let rows = live.undecided(self.rows(), id).min(ask.rows);
+            let rows = live.undecided(self.rows(), id);
             if rows == 0 || !c.is_usable() { continue }
             let mut demand = Demand::default();
-            for need in c.fields().flat_map(|field| self.needs(ask, field)) { demand.add(&need, shared) }
+            let has_source = sources.iter().any(|s| s.conditions.contains(&id));
+            for path in c.fields().filter(|p| p.len() >= self.depth && ask.column.is_none_or(|c| c.starts_with(p))) {
+                let child = path.get(self.depth).and_then(|i| self.visited(i.0));
+                let finer = demand.plan(&self.plan, shared).or_else(|| demand.plan(&child?.plan, shared));
+                if let Some(n) = finer && has_source {
+                    offers.push(shared.ledger.optional(0, c, path, Kind::Refinement, link.time(n, n as f64 / 8., exposed)));
+                }
+            }
             let bytes = demand.bytes(link);
             all.spans.extend_from_slice(&demand.spans);
             scopes.push((id, rows, demand, bytes));
         }
         let total = all.bytes(link);
-        for &(id, rows, ref demand, known_bytes) in &scopes {
+        let mut purchases: Vec<(Vec<usize>, Vec<Trial>)> = vec![];
+        let mut take: Vec<_> = sources.iter().map(|s| s.slot.is_done() || shared.reads.unread(s.cell(), &mut vec![]) == 0).collect();
+        for &(id, rows, ref demand, bytes) in &scopes {
             let c = shared.query.conditions.get(id);
-            let bytes = if known_bytes > 0 { known_bytes } else {
-                let per_row = shared.ledger.bytes_per_row(shared.takes(id).iter().copied()).unwrap_or(8. * c.fields().len() as f64);
-                (per_row * rows as f64) as usize
-            };
-            let exact = shared.ledger.exact(c, rows, bytes, link, exposed);
-            let exact_cost = exact.cost;
-            let evaluation = exact_cost - exact.read;
-            let segment = if known_bytes == 0 { 0. } else { exact.read / exact.cost.max(1.) };
-            offers.push(exact);
-            let group: Vec<_> = (0..sources.len()).filter(|&i| sources[i].conditions.contains(&id)).collect();
-            if group.is_empty() { continue }
-            // Missing counts and bounds, including those of different
-            // fields, can be necessary together. Price their union once.
-            let mut price = |indices: Vec<usize>| {
-                let first = &sources[indices[0]];
+            let width = shared.ledger.bytes_per_row(shared.takes(id).iter().copied());
+            let estimate = width.unwrap_or(8. * c.fields().len() as f64) * rows as f64;
+            let exact = shared.ledger.exact(c, rows, if bytes > 0 { bytes } else { estimate as usize }, link, exposed);
+            let evaluation = exact.cost - exact.read;
+            let group = || (0..sources.len()).filter(|&i| sources[i].conditions.contains(&id));
+            // Independent non-null dictionaries can replace an index. Otherwise
+            // counts, bounds and values may only decide in combination.
+            let separate = c.decided_by().is_some() && c.fields[0].nulls().next().is_none()
+                && group().all(|i| !take[i] && !demand.cells.contains(&resolve::address(sources[i].cell())));
+            let (maps, values): (Vec<_>, _) = group().partition(|&i| !separate || sources[i].kind != Kind::Values);
+            for indices in [maps, values] {
+                let Some(&i) = indices.first() else { continue };
+                let first = &sources[i];
                 let kind = if indices.len() > 1 { Kind::Joint } else { first.kind };
                 let mut purchase = Demand::default();
-                let mut values = false;
-                for &i in &indices {
-                    let s = &sources[i];
-                    if !s.slot.is_done() && let resolve::Source::Cell(cell) = &s.slot.source {
-                        purchase.add(&Need::Value(cell.clone()), shared);
-                        values |= s.kind == Kind::Values;
-                    }
-                }
-                // A dictionary needed by the exact leaf costs no extra
-                // transfer. Separating it from the codes can still expose
-                // a wait and we must evaluate the entries. Estimate their
-                // count from observed compressed bytes per row.
+                for &j in &indices { purchase.add(&Need::Value(sources[j].cell().clone()), shared) }
                 let raw = purchase.bytes(link);
+                let values = indices.iter().any(|&j| sources[j].kind == Kind::Values);
                 let mut wave = all.clone();
                 wave.spans.extend(purchase.spans);
                 let added = wave.bytes(link).saturating_sub(total);
-                let mut cpu = raw as f64 / 16.;
-                if values && raw > 0 && let Some(width) = shared.ledger.bytes_per_row(shared.takes(id).iter().copied()) {
-                    cpu += evaluation * (raw as f64 / (width * rows as f64).max(1.)).min(1.);
+                let mut cost = link.time(added, raw as f64 / 16., exposed);
+                if values && raw > 0 {
+                    if width.is_some() { cost += evaluation * (raw as f64 / estimate.max(1.)).min(1.) }
+                    if exposed && added == 0 { cost += link.latency as f64 }
                 }
-                let wait = if raw > 0 && exposed && (added > 0 || values) { link.latency as f64 } else { 0. };
-                let cost = link.time(added, cpu, false) + wait;
-                let bundle = bundles.iter().position(|(set, _)| *set == indices).unwrap_or(bundles.len());
-                let mut offer = shared.ledger.optional(bundle, c, &first.field, kind, cost);
-                if known_bytes > 0 && scopes.len() > 1 {
+                let key = purchases.iter().position(|(set, _)| *set == indices).unwrap_or(purchases.len());
+                let mut offer = shared.ledger.optional(key, c, &first.field, kind, cost);
+                if bytes > 0 {
+                    // Credit only the ranges lost from the joined read when
+                    // the purchase resolves every remaining user of them.
                     let mut rest = Demand::default();
-                    for (other, _, work, _) in &scopes {
-                        if !indices.iter().all(|&i| sources[i].conditions.contains(other)) {
-                            rest.spans.extend_from_slice(&work.spans);
-                        }
-                    }
-                    let released = total.saturating_sub(rest.bytes(link)).min(known_bytes);
-                    offer.credit = evaluation + (exact_cost - evaluation) * released as f64 / known_bytes as f64;
+                    let remains = scopes.iter().filter(|(other, ..)| indices.iter().any(|&j| !sources[j].conditions.contains(other)));
+                    rest.spans.extend(remains.flat_map(|(_, _, work, _)| work.spans.iter().copied()));
+                    let released = total.saturating_sub(rest.bytes(link)).min(bytes);
+                    offer.read = exact.read * released as f64 / bytes as f64;
                 }
                 offers.push(offer);
-                if bundle == bundles.len() { bundles.push((indices, vec![])) }
-                bundles[bundle].1.push(Trial { condition: id, generation: c.generation(),
-                    path: first.field.clone(), kind, tested: rows, decided: 0, segment });
-            };
-            // A non-null column's values and its zone index can
-            // substitute for one another. Price either as a first step.
-            if c.paths().count() == 1 && group.iter().all(|&i| !take[i])
-                && group.iter().all(|&i| matches!(&sources[i].slot.source, resolve::Source::Cell(cell) if !demand.cells.contains(&resolve::address(cell))))
-                && group.iter().any(|&i| sources[i].kind == Kind::Values)
-                && group.iter().any(|&i| sources[i].kind != Kind::Values)
-                && c.dtype(&sources[group[0]].field).is_some_and(|t| !t.is_nullable()) {
-                for values in [false, true] {
-                    price(group.iter().copied().filter(|&i| (sources[i].kind == Kind::Values) == values).collect());
-                }
-            } else { price(group) }
-            // Refinement is an alternative purchase even if this map
-            // was declared one level above the coarse column. The
-            // descent will take it only if a live row still needs it.
-            for path in c.fields() {
-                let index = |cell| {
-                    let price = shared.reads.cell_bytes(&cell, &[]);
-                    shared.ledger.optional(0, c, path, Kind::Refinement,
-                        link.time(price, price as f64 / 8., exposed))
-                };
-                if let Shape::Leaf(_, Some(cell)) = self.plan.shape() {
-                    offers.push(index(cell.erase()));
-                } else if let Some(child) = path.get(self.depth).and_then(|i| self.visited(i.0))
-                    && let Shape::Leaf(_, Some(cell)) = child.plan.shape() {
-                    offers.push(index(cell.erase()));
-                }
+                if key == purchases.len() { purchases.push((indices, vec![])) }
+                purchases[key].1.push(Trial::new(c, &first.field, kind, rows));
             }
+            offers.push(exact);
         }
+        let mut trials = vec![];
         while let Some(action) = Offer::choose(&offers) {
             match action {
                 Action::Exact(_) => break,
-                Action::Refine(id) => offers.retain(|o| matches!(o.action, Action::Exact(_)) || o.target != id),
+                Action::Refine(id) => offers.retain(|o| o.exact() || o.target != id),
                 Action::Evidence(i) => {
-                    let (indices, used) = &bundles[i];
-                    for &source in indices { take[source] = true }
-                    for trial in used {
-                        if !trials.iter().any(|t: &Trial| t.condition == trial.condition) { trials.push(trial.clone()); }
-                    }
-                    offers.retain(|o| matches!(o.action, Action::Exact(_)) || !used.iter().any(|t| t.condition == o.target));
+                    let (indices, used) = &mut purchases[i];
+                    for &j in indices.iter() { take[j] = true }
+                    offers.retain(|o| o.exact() || !used.iter().any(|t| t.condition == o.target));
+                    trials.append(used);
                 }
             }
         }

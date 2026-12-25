@@ -63,12 +63,9 @@ impl Stretch {
 
 impl Rows {
     pub(super) fn new(span: Range<u64>) -> Self {
-        let mut parts = VecDeque::new();
-        if !span.is_empty() {
-            parts.push_back(Stretch { span: span.clone(), known: Known::all(span.clone()), deletes: None,
-                facts: Facts::default(), answers: vec![] });
-        }
-        Self { span, parts }
+        let parts = (!span.is_empty()).then(|| Stretch { span: span.clone(), known: Known::all(span.clone()),
+            deletes: None, facts: Facts::default(), answers: vec![] });
+        Self { span, parts: parts.into_iter().collect() }
     }
 
     fn first(&self, row: u64) -> usize { self.parts.partition_point(|s| s.span.end <= row) }
@@ -182,9 +179,7 @@ impl Rows {
             let stop = span.end.min(s.span.end);
             while at < stop {
                 let mut end = stop;
-                if s.facts.relevant(c, path, at, &mut end) {
-                    if s.known.undecided(at..end, &c.id()) != 0 { return true }
-                }
+                if s.facts.relevant(c, path, at, &mut end) && s.known.undecided(at..end, &c.id()) != 0 { return true }
                 at = end;
             }
             false
@@ -210,11 +205,7 @@ impl Rows {
     }
 
     pub fn initialize(&mut self, conditions: &Conditions, ctx: &mut ExecutionCtx) {
-        if conditions.is_empty() { return }
-        self.parts.retain_mut(|s| {
-            for c in conditions.iter().filter(|c| c.unconditional()) { s.scope(); s.judge(c, ctx); }
-            !s.known.candidates.is_empty()
-        });
+        self.recheck(conditions, Condition::unconditional, ctx)
     }
 
     pub fn delete(&mut self, d: Deletes) -> VortexResult<()> {
@@ -227,7 +218,7 @@ impl Rows {
         Ok(())
     }
 
-    pub(super) fn resolve(&mut self) -> VortexResult<()> {
+    pub(crate) fn resolve(&mut self) -> VortexResult<()> {
         let mut error = Ok(());
         #[cfg(test)]
         let mut gap = false;
@@ -257,9 +248,14 @@ impl Rows {
     }
 
     pub fn tighten(&mut self, conditions: &Conditions, ctx: &mut ExecutionCtx) {
+        self.recheck(conditions, Condition::is_advice, ctx)
+    }
+
+    fn recheck(&mut self, conditions: &Conditions, include: fn(&Condition) -> bool, ctx: &mut ExecutionCtx) {
+        if conditions.is_empty() { return }
         self.parts.retain_mut(|s| {
             s.scope();
-            for c in conditions.iter().filter(|c| c.is_advice()) { s.judge(c, ctx); }
+            for c in conditions.iter().filter(|c| include(c)) { s.judge(c, ctx); }
             !s.known.candidates.is_empty()
         });
     }
@@ -288,10 +284,8 @@ impl Rows {
             if !include(s) { return RowSet::empty() }
             let span = RowSet::from_range(s.span.clone());
             let live = s.known.candidates.intersect(&span);
-            match id.and_then(|id| s.known.get(&id)) {
-                Some(set) => live.difference(&set.intersect(&span)),
-                None => live,
-            }
+            let Some(pass) = id.and_then(|id| s.known.get(&id)) else { return live };
+            live.difference(&pass.intersect(&span))
         });
         if sets.len() <= 1 { return sets.next().unwrap_or_default() }
         let mut runs = Vec::new();

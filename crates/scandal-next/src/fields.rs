@@ -41,11 +41,13 @@ pub(crate) struct Field {
 }
 
 impl Field {
-    pub(crate) fn nulls(&self) -> impl Iterator<Item = usize> {
-        std::iter::successors(Some(self), |field| field.parent.as_deref())
-            .filter(|field| field.dtype.is_nullable()).map(|field| field.path.len())
+    pub(crate) fn nullable_parents(&self) -> impl Iterator<Item = &Arc<Field>> {
+        std::iter::successors(self.parent.as_ref(), |f| f.parent.as_ref()).filter(|f| f.dtype.is_nullable())
     }
 
+    pub(crate) fn nulls(&self) -> impl Iterator<Item = usize> {
+        std::iter::once(self).filter(|f| f.dtype.is_nullable()).chain(self.nullable_parents().map(Arc::as_ref)).map(|f| f.path.len())
+    }
 
     /// Match a compiler statistic to an already bound input, including after an advice update.
     pub(crate) fn matches(&self, expr: &BoundExpression) -> bool {
@@ -103,12 +105,7 @@ impl Fields {
     }
 
     pub(crate) fn project(&mut self, field: &Arc<Field>) -> VortexResult<Input> {
-        let mut columns = SmallVec::new();
-        let mut parent = field.parent.as_ref();
-        while let Some(field) = parent {
-            if field.dtype.is_nullable() { columns.push(self.column(field)); }
-            parent = field.parent.as_ref();
-        }
+        let mut columns: SmallVec<_> = field.nullable_parents().map(|f| self.column(f)).collect();
         columns.reverse();
         let above = columns.len();
         let value = self.value(field, &mut columns, &|_| true)?;

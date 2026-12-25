@@ -20,7 +20,7 @@ fn gap_and_visibility() {
     let mut left = group.batch(13);
     assert_eq!((left.span(), group.span()), (&(10..13), &(13..20)));
     left.append(group.batch(20));
-    left.resolve().unwrap();
+    left.rows.resolve().unwrap();
     assert_eq!(left.live(), RowSet::from_ranges([10..12, 16..17]));
     assert_eq!(root_rows(&RowSet::from_range(7..100), 10, &(10..20)).unwrap(), RowSet::from_range(17..20));
 }
@@ -81,7 +81,7 @@ fn rejected_rows_own_no_facts() {
     let mut part = Region::new(7..11).batch(11);
     let live = part.live();
     part.rows.parts[0].known.prove(&validity(), &live);
-    part.decide(Some(ConditionId(0)), &part.selected(Some(ConditionId(0))), &live, &Mask::from_iter([true, false, false, true])).unwrap();
+    part.decide(Some(ConditionId(0)), &part.selected(Some(ConditionId(0))), &Mask::from_iter([true, false, false, true])).unwrap();
     let gone = live.difference(&part.live());
     assert_eq!(part.rows.missing(gone.clone(), &validity()), gone);
 }
@@ -173,9 +173,10 @@ fn cuts_conserve_packed_rows() {
             parts.push((part, rows));
         }
         for (mut part, mut rows) in parts.into_iter().rev() {
-            let mask = Mask::from_iter(rows.iter().map(|r| r.at % 3 == 1));
-            part.decide(Some(ConditionId(0)), &part.selected(Some(ConditionId(0))), &selected(&rows, |_| true), &mask).unwrap();
-            part.resolve().unwrap();
+            let open = part.selected(Some(ConditionId(0)));
+            let mask = Mask::from_iter(rows.iter().filter(|r| r.live && !r.holds).map(|r| r.at % 3 == 1));
+            part.decide(Some(ConditionId(0)), &open, &mask).unwrap();
+            part.rows.resolve().unwrap();
             for r in &mut rows {
                 r.holds |= r.live && r.at % 3 == 1;
                 r.live &= !r.deleted && r.holds;
@@ -306,3 +307,5 @@ fn sparse_leaf_and_delayed_deletes_scale() {
         }
     }
 }
+
+mod lattice;

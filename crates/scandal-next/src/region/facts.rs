@@ -90,16 +90,15 @@ impl Known {
     }
 
     pub(super) fn record(&mut self, fact: ConditionId, rows: RowSet) -> bool {
-        match self.index(&fact) {
-            Some(i) => {
-                self.proven[i].2 = Index::default();
-                let set = &mut self.proven[i].1;
-                let before = set.len();
-                *set = if rows.len() == self.candidates.len() { rows } else { set.union(&rows) };
-                set.len() > before
-            }
-            None => { self.proven.push((fact, rows, Index::default())); true }
+        if let Some(i) = self.index(&fact) {
+            let (_, set, ranks) = &mut self.proven[i];
+            let before = set.len();
+            *set = if rows.len() == self.candidates.len() { rows } else { set.union(&rows) };
+            *ranks = Index::default();
+            return set.len() > before
         }
+        self.proven.push((fact, rows, Index::default()));
+        true
     }
 
     pub(super) fn get(&self, fact: &ConditionId) -> Option<&RowSet> { Some(&self.proven[self.index(fact)?].1) }

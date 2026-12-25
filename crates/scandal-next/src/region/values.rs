@@ -80,15 +80,6 @@ impl Region {
         Ok(())
     }
 
-    pub fn whole(&self, fields: &[usize], open: &RowSet) -> RowSet {
-        let of = |c: &Column| match &c.decoded {
-            Some(decoded) => decoded.rows.intersect(&RowSet::from_range(self.span().clone())),
-            None => RowSet::from_ranges(c.leaves.iter().filter(|l| open.overlaps_range(l.rows.clone()))
-                .map(|l| l.rows.start.max(self.span().start)..l.rows.end.min(self.span().end))),
-        };
-        self.columns.iter().filter(|c| fields.contains(&c.field)).map(of).reduce(|a, b| a.intersect(&b)).unwrap_or_else(|| open.clone())
-    }
-
     pub fn value(&mut self, field: usize, rows: &RowSet, all: bool, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let c = self.columns.iter_mut().find(|c| c.field == field).ok_or_else(|| vortex_err!("column {field} was not demanded"))?;
         if let Some(d) = &mut c.decoded {

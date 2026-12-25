@@ -16,7 +16,7 @@ use vortex_expr::{Expression, ScalarFnExprExt, and, col, compare_with_mode, get_
 use vortex_functions::expr::{dynamic, is_null};
 use vortex_functions::list_contains::InList;
 
-use super::Rows;
+use crate::region::Rows;
 use crate::condition::{Advice, ConditionId, Conditions, InclusiveUpper, Runs, Zone, ZoneTable};
 use crate::fields::Path;
 
@@ -65,6 +65,27 @@ impl Predicate {
         }
     }
 
+    // Each comparison may see a different value of an interval. Enumerate
+    // its SQL results independently, including both sides of a path comparison.
+    fn possible(&self, rows: &[[Value; 2]]) -> Vec<Option<bool>> {
+        let mut outcomes = match self {
+            Self::Not(p) => p.possible(rows).into_iter().map(|r| r.map(|b| !b)).collect(),
+            Self::Pair(and, p) => {
+                let mut out = vec![];
+                for a in p[0].possible(rows) {
+                    for b in p[1].possible(rows) {
+                        out.push(if [a,b].contains(&Some(!and)) { Some(!and) } else { a.and(b) });
+                    }
+                }
+                out
+            }
+            _ => rows.iter().map(|r| self.eval(*r)).collect(),
+        };
+        outcomes.sort_unstable();
+        outcomes.dedup();
+        outcomes
+    }
+
     fn eval(&self, v: [Option<i32>; 2]) -> Option<bool> {
         Some(match self {
             Self::Null(f) => v[*f].is_none(),
@@ -99,7 +120,7 @@ impl Event {
             1 => Path::from(&[FieldOrdinal(1), FieldOrdinal(0)][..]),
             _ => FieldOrdinal(1).into(),
         };
-        // Constants, possible bounds and two witnesses beyond either extreme.
+        // Constants and possible bounds lie strictly inside this range.
         let mut allowed = std::array::from_fn(|_| std::iter::once(None).chain((-4..=4).map(Some)).collect::<Vec<_>>());
         let mut dict = None;
         let mut table = None;
@@ -177,6 +198,46 @@ impl Case {
         decision
     }
 
+    // Completeness under interval semantics. Only a dictionary for a
+    // single-field condition enumerates the same integer at every occurrence.
+    fn interval(&self, seen: usize, i: usize) -> Option<bool> {
+        if i == 2 && (self.bound.is_some() || seen & 16 != 0) { return Some(false) }
+        let single = self.conditions.get(ConditionId(0)).fields().len() == 1;
+        let mut domain: [Vec<Value>; 3] = std::array::from_fn(|_| std::iter::once(None).chain((-4..=4).map(Some)).collect());
+        for (j,e) in self.events.iter().enumerate() {
+            if seen & (1 << j) == 0 { continue }
+            if e.dict.is_some() {
+                if single && self.conditions.get(ConditionId(0)).decided_by() == Some(&e.path) {
+                    return self.oracle(seen, i)
+                }
+                continue
+            }
+            domain[e.field].retain(|v| e.allowed[i].contains(v));
+        }
+        let mut rows = vec![];
+        for &a in &domain[0] {
+            for &x in &domain[1] {
+                for &s in &domain[2] { rows.push([a,s.and(x)]) }
+            }
+        }
+        let mut out = vec![];
+        for valid in [true,false] {
+            let part: Vec<_> = rows.iter().copied().filter(|r| {
+                if !single { return valid }
+                let col = self.conditions.get(ConditionId(0)).fields().next().unwrap()[0].0;
+                r[col].is_some() == valid
+            }).collect();
+            if part.is_empty() { continue }
+            if self.bound.is_some() && part.iter().any(|r| r[0].is_some_and(|x| x < if seen & 16 != 0 { 0 } else { 2 })) {
+                return None
+            }
+            out.extend(self.expr.possible(&part));
+        }
+        if !out.contains(&Some(true)) { Some(false) }
+        else if self.bound.is_none() && out.iter().all(|r| *r == Some(true)) { Some(true) }
+        else { None }
+    }
+
     fn visit(&mut self, seen: usize, rows: Rows, ctx: &mut ExecutionCtx) -> VortexResult<()> {
         for j in 0..5 {
             let next = seen | (1 << j);
@@ -207,8 +268,16 @@ impl Case {
             if let Some(previous) = self.decisions[next] {
                 assert_eq!(got, previous, "order seed {} {:?} prefix {next}", self.seed, self.expr);
             } else {
-                let expected = std::array::from_fn(|i| self.oracle(next, i));
-                assert_eq!(got, expected, "seed {} {:?} prefix {next}", self.seed, self.expr);
+                for (i, answer) in got.iter().enumerate() {
+                    let exact = self.oracle(next, i);
+                    let required = self.interval(next, i);
+                    if required.is_some() {
+                        assert_eq!(*answer, required, "incomplete at seed {} {:?} prefix {next} row {i}", self.seed, self.expr);
+                    }
+                    if answer.is_some() {
+                        assert_eq!(*answer, exact, "seed {} {:?} prefix {next} row {i}", self.seed, self.expr);
+                    }
+                }
                 self.decisions[next] = Some(got);
             }
             self.visit(next, branch, ctx)?;

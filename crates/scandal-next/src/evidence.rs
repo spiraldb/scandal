@@ -11,10 +11,10 @@ use smallvec::SmallVec;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::{VortexResult, vortex_ensure};
 
-use crate::condition::{ConditionId, Runs, ZoneTable};
+use crate::condition::{Condition, ConditionId, Runs, ZoneTable};
 use crate::fields::{Field, Path};
 use crate::ledger::Kind;
-use crate::plan::{AnyCell, Cell, Evidence, Need, Plan, Shape};
+use crate::plan::{AnyCell, Evidence, Need, Plan, Shape};
 use crate::reads::Class;
 use crate::region::{Rows, root_rows};
 use crate::resolve::{self, Holds, Request, Slot};
@@ -64,20 +64,32 @@ struct Source { kind: Kind, field: Path, slot: Request, conditions: SmallVec<[Co
 
 /// One observation per purchase, including complementary sources that
 /// finish on different calls. Stretches do not own learning state.
-#[derive(Clone)]
-struct Trial {
+pub(crate) struct Trial {
     condition: ConditionId,
     generation: u64,
     path: Path,
     kind: Kind,
     tested: u64,
-    decided: u64,
-    // Fraction of the exact price which disappears only with
-    // the last user of this physical segment.
-    segment: f64,
+    pub decided: u64,
+}
+
+impl Trial {
+    pub fn new(c: &Condition, path: &Path, kind: Kind, tested: u64) -> Self {
+        Self { condition: c.id(), generation: c.generation(), path: path.clone(), kind, tested,
+            decided: if kind == Kind::Refinement { tested } else { 0 } }
+    }
+
+    pub fn report(self, shared: &Shared) {
+        shared.ledger.observed((self.condition, self.generation), &self.path, self.kind, self.tested, self.decided);
+    }
 }
 
 impl Source {
+    fn cell(&self) -> &Arc<dyn AnyCell> {
+        let resolve::Source::Cell(cell) = &self.slot.source else { unreachable!("evidence is a cell") };
+        cell
+    }
+
     fn relevant(&self, rows: &Range<u64>, live: &Rows, shared: &Shared) -> bool {
         self.conditions.iter().any(|id| live.relevant(rows.clone(), shared.query.conditions.get(*id), &self.field))
     }
@@ -99,8 +111,6 @@ impl Source {
 /// Why the node is visited.
 pub struct Ask<'a> {
     pub conditions: &'a [ConditionId],
-    /// Estimated candidate count for admission.
-    pub rows: u64,
     /// The first live task, which nothing hides a round trip for.
     pub head: bool,
     /// The column that the node is visited for, once below the root struct. Of the evidence on the way
@@ -145,17 +155,12 @@ impl<const R: bool> Visit<R> {
     /// what the field declares is there for both.
     pub fn field(&mut self, binding: &Field, shared: &Shared) -> VortexResult<&Visit<false>> {
         let field = binding.path[0].0;
-        let at = match self.fields.iter().position(|(other, _)| *other == field) {
-            Some(at) => at,
-            None => {
-                let plan = self.plan.field(field)?;
-                let visit = Visit { stage: Stage::Open, ..Visit::new(plan, self.base, self.depth + 1, &self.holds) };
-                visit.enter(shared);
-                self.fields.push((field, visit));
-                self.fields.len() - 1
-            }
-        };
-        Ok(&self.fields[at].1)
+        if let Some(at) = self.fields.iter().position(|(i, _)| *i == field) { return Ok(&self.fields[at].1) }
+        let mut visit = Visit::new(self.plan.field(field)?, self.base, self.depth + 1, &self.holds);
+        visit.stage = Stage::Open;
+        visit.enter(shared);
+        self.fields.push((field, visit));
+        Ok(&self.fields.last().unwrap().1)
     }
     /// The slot of a cell that the node declares or names.
     pub fn slot(&self, cell: &Arc<dyn AnyCell>, shared: &Shared) -> Request {
@@ -183,7 +188,7 @@ impl<const R: bool> Visit<R> {
             let mut answers = vec![];
             let group = R && matches!(self.plan.shape(), Shape::Struct { .. });
             if group {
-                for field in ask.conditions.iter().flat_map(|id| shared.query.conditions.get(*id).bindings()) {
+                for field in ask.conditions.iter().flat_map(|id| &shared.query.conditions.get(*id).fields) {
                     // One that is not supported fails when it is read.
                     let _ = self.field(field, shared);
                 }
@@ -208,13 +213,7 @@ impl<const R: bool> Visit<R> {
         }
         pending.retain(|s| s.relevant(&rows, live, shared));
         for trial in trials.extract_if(.., |t| !pending.iter().any(|s| s.conditions.contains(&t.condition))) {
-            if exact {
-                let mut saved = trial.decided.min(trial.tested);
-                if saved < trial.tested {
-                    saved = (saved as f64 * (1. - trial.segment)) as u64;
-                }
-                shared.ledger.observed((trial.condition, trial.generation), &trial.path, trial.kind, trial.tested, saved);
-            }
+            if exact { trial.report(shared) }
         }
         wants.slots.extend(pending.iter().map(|s| (Arc::clone(&s.slot), Class::Evidence)));
         wants.evidence = !pending.is_empty();
@@ -229,19 +228,6 @@ impl<const R: bool> Visit<R> {
         Ok(changed)
     }
 
-    /// What reading a field may take in any case, as far as the node, or the field of a struct, says.
-    fn needs(&self, ask: &Ask, field: &Path) -> impl Iterator<Item = Need> {
-        let here = field.len() >= self.depth && ask.column.is_none_or(|c| c.starts_with(field));
-        let child = field.get(self.depth).and_then(|i| self.visited(i.0));
-        here.then_some(self).into_iter().flat_map(Visit::inputs).chain(child.into_iter().flat_map(Visit::inputs))
-    }
-
-    fn inputs(&self) -> impl Iterator<Item = Need> {
-        let leaf = if let Shape::Leaf(leaf, _) = self.plan.shape() { Some(leaf) } else { None };
-        let shared = self.plan.refinement().filter(|_| leaf.is_none()).into_iter().map(Cell::erase).map(Need::Value);
-        shared.chain(leaf.into_iter().flat_map(|leaf| leaf.inputs.iter().chain(&leaf.likely).cloned()))
-    }
-
     fn visited(&self, field: usize) -> Option<&Visit<false>> { self.fields.iter().find(|(other, _)| *other == field).map(|(_, visit)| visit) }
 
     fn sources(&self, shared: &Shared, ask: &Ask, sources: &mut Vec<Source>, answers: &mut Vec<(usize, Arc<dyn AnyCell>)>) {
@@ -251,9 +237,10 @@ impl<const R: bool> Visit<R> {
         for &id in ask.conditions {
             let c = query.conditions.get(id);
             if ask.column.is_some_and(|p| !c.fields().any(|f| f == p)) { continue }
-            for field in c.paths().filter(|p| p.len() >= self.depth && ask.column.is_none_or(|c| c.starts_with(p))) {
-                if let Some((_, ids)) = paths.iter_mut().find(|(p, _)| *p == field) { ids.push(id) }
-                else { paths.push((field, SmallVec::from_slice(&[id]))) }
+            for field in c.premises().map(|f| &f.path).filter(|p| p.len() >= self.depth && ask.column.is_none_or(|c| c.starts_with(p))) {
+                if let Some((_, ids)) = paths.iter_mut().find(|(p, _)| *p == field) {
+                    if ids.last() != Some(&id) { ids.push(id) }
+                } else { paths.push((field, SmallVec::from_slice(&[id]))) }
             }
         }
         let measures = R && !query.measures.is_empty() && matches!(self.plan.shape(), Shape::Struct { .. });
@@ -278,15 +265,15 @@ impl<const R: bool> Visit<R> {
         for evidence in self.plan.evidence() {
             let (kind, cell) = match evidence {
                 Evidence::Zones(z) => (if R { Kind::TreeZones } else { Kind::ColumnZones }, z(path).map(|t| t.erase())),
-                Evidence::Values(v) if ids.iter().any(|id| !condition(*id).can_fail() && condition(*id).fields().any(|p| p == field)) =>
+                Evidence::Values(v) if ids.iter().any(|id| condition(*id).decided_by() == Some(field)) =>
                     (Kind::Values, v(path).map(|t| t.erase())),
                 _ => continue,
             };
             let Some(cell) = cell else { continue };
             if kind != Kind::Values && let Some(i) = column { answers.push((i, cell.clone())) }
-            if sources.iter().any(|s| s.field == *field && matches!(&s.slot.source, resolve::Source::Cell(other) if Arc::ptr_eq(other, &cell))) { continue }
+            if sources.iter().any(|s| s.field == *field && Arc::ptr_eq(s.cell(), &cell)) { continue }
             let conditions: SmallVec<_> = ids.iter().copied().filter(|id|
-                kind != Kind::Values || !condition(*id).can_fail() && condition(*id).fields().any(|p| p == field)).collect();
+                kind != Kind::Values || condition(*id).decided_by() == Some(field)).collect();
             if !conditions.is_empty() {
                 sources.push(Source { kind, field: field.clone(), slot: self.slot(&cell, shared), conditions });
             }
@@ -301,7 +288,7 @@ impl Slot {
         let Some(leaf) = self.source.leaf() else { return 0 };
         leaf.inputs.iter().filter_map(|need| {
             let Need::Value(cell) = need else { return None };
-            Some(self.reads.unread(cell, counted, &[]))
+            Some(self.reads.unread(cell, counted))
         }).sum()
     }
 }

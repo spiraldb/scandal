@@ -9,7 +9,7 @@ mod tests;
 
 pub(crate) use domain::{Facts, Runs};
 use domain::{Domain, NULL};
-use truth::{Test, Truth};
+use truth::Truth;
 
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
@@ -25,11 +25,8 @@ use vortex_array::arrays::{BoolArray, ConstantArray};
 use vortex_array::dtype::{DType, Field, FieldMask};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar_fn::builtin::boolean::Boolean;
-use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
+use vortex_array::scalar_fn::builtin::{boolean::Boolean, compare::Compare, is_not_null::IsNotNull, literal::Literal, operators::BooleanOperator};
 use vortex_expr::ArrayExprExt;
-use vortex_array::scalar_fn::builtin::literal::Literal;
-use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_functions::dynamic::DynamicComparison;
@@ -74,8 +71,7 @@ pub struct Conditions(Vec<Condition>);
 pub struct Condition {
     id: ConditionId,
     expr: BoundExpression,
-    fields: SmallVec<[Arc<Binding>; 2]>,
-    nullable: SmallVec<[Arc<Binding>; 1]>,
+    pub(crate) fields: SmallVec<[Arc<Binding>; 2]>,
     pub(crate) input: Input,
     fallible: bool,
     is_advice: bool,
@@ -90,7 +86,6 @@ struct Proofs {
     expr: BoundExpression,
     /// Whether advice has a value for each of its bounds, says something with them and cannot fail.
     is_usable: bool,
-    test: Test,
     nulls: SmallVec<[OnceLock<Option<bool>>; 1]>,
 }
 
@@ -114,28 +109,20 @@ impl Conclusion {
 
 impl Conditions {
     /// Every part must be bound to `root_dtype`, which is that of the plan they are used on.
-    pub fn compile(
-        root_dtype: &DType,
-        filter: Option<&BoundExpression>,
-        advice: &[Advice],
-        session: &VortexSession,
-    ) -> VortexResult<Self> {
-        Self::bind(&mut Fields::new(root_dtype), filter, advice, session).map(|(conditions, _)| conditions)
+    pub fn compile(root: &DType, filter: Option<&BoundExpression>, advice: &[Advice], _session: &VortexSession) -> VortexResult<Self> {
+        Self::bind(&mut Fields::new(root), filter, advice).map(|(conditions, _)| conditions)
     }
 
-    pub(crate) fn bind(schema: &mut Fields, filter: Option<&BoundExpression>, advice: &[Advice], session: &VortexSession) -> VortexResult<(Self, usize)> {
+    pub(crate) fn bind(schema: &mut Fields, filter: Option<&BoundExpression>, advice: &[Advice]) -> VortexResult<(Self, usize)> {
         let mut demanded = schema.columns.len();
-        let root_dtype = schema.root.dtype.clone();
-        vortex_ensure!(root_dtype.is_struct(), "conditions need a struct root");
-        if let Some(filter) = filter {
-            vortex_ensure!(filter.dtype().is_boolean(), "filter must be boolean");
-        }
+        vortex_ensure!(schema.root.dtype.is_struct(), "conditions need a struct root");
+        vortex_ensure!(filter.is_none_or(|f| f.dtype().is_boolean()), "filter must be boolean");
         let mut conditions = vec![];
         for (whole, is_advice) in filter.map(|filter| (filter, false)).into_iter().chain(advice.iter().map(|advice| (&advice.0, true))) {
-            vortex_ensure!(whole.is_root_bound_to(&root_dtype), "condition is bound to a different root dtype");
+            vortex_ensure!(whole.is_root_bound_to(&schema.root.dtype), "condition is bound to a different root dtype");
             for expr in ScanProgram::split_conjuncts(Some(whole), None).0 {
                 let id = ConditionId(u32::try_from(conditions.len())?);
-                conditions.push(Condition::compile(id, schema, expr, is_advice, session)?);
+                conditions.push(Condition::compile(id, schema, expr, is_advice)?);
             }
             if !is_advice { demanded = schema.columns.len(); }
         }
@@ -152,8 +139,7 @@ impl Conditions {
 }
 
 impl Condition {
-    fn compile(id: ConditionId, schema: &mut Fields, expr: BoundExpression,
-               is_advice: bool, _session: &VortexSession) -> VortexResult<Self> {
+    fn compile(id: ConditionId, schema: &mut Fields, expr: BoundExpression, is_advice: bool) -> VortexResult<Self> {
         let expr = prepare_membership(expr);
         let updates = DynamicExprUpdates::new(&expr);
         vortex_ensure!(is_advice || updates.is_none(), "a filter must not change, and may be given as advice instead: {expr}");
@@ -163,15 +149,8 @@ impl Condition {
             && fields.iter().any(|field| field.matches(expr.child(0)));
         let input = schema.input(&fields, validity_only)?;
         let fallible = !is_advice && may_fail(&expr);
-        let mut nullable = SmallVec::<[Arc<Binding>; 1]>::new();
-        for field in &fields {
-            for depth in field.nulls().filter(|&d| d < field.path.len()) {
-                let prefix = schema.get(&field.path[..depth])?;
-                if !nullable.iter().any(|p| p.path == prefix.path) { nullable.push(prefix) }
-            }
-        }
         let proofs = Proofs::compile(&expr, is_advice, generation, &fields);
-        Ok(Self { id, expr, input, fields, nullable, fallible, is_advice, updates,
+        Ok(Self { id, expr, input, fields, fallible, is_advice, updates,
             proofs: Mutex::new(Arc::new(proofs)) })
     }
 
@@ -180,13 +159,9 @@ impl Condition {
     pub fn expr(&self) -> &BoundExpression { &self.expr }
 
     /// Fields read, in ascending order. None is part of another.
-    pub fn fields(&self) -> impl ExactSizeIterator<Item = &Path> {
-        self.fields.iter().map(|f| &f.path)
-    }
+    pub fn fields(&self) -> impl ExactSizeIterator<Item = &Path> { self.fields.iter().map(|f| &f.path) }
 
-    pub(crate) fn bindings(&self) -> &[Arc<Binding>] { &self.fields }
-
-    pub(crate) fn unconditional(&self) -> bool { self.proofs().test.without_evidence() || self.fields.is_empty() }
+    pub(crate) fn unconditional(&self) -> bool { self.fields.is_empty() || !self.proofs().expr.is::<Compare>() }
 
     /// Whether the host checks it again. See [`Advice`].
     pub fn is_advice(&self) -> bool { self.is_advice }
@@ -206,12 +181,12 @@ impl Condition {
 
     /// Nullable prefixes are separate premises. A child's counts say
     /// nothing about the validity of the struct containing it.
-    pub(crate) fn paths(&self) -> impl Iterator<Item = &Path> {
-        self.fields().chain(self.nullable.iter().map(|f| &f.path))
+    pub(crate) fn premises(&self) -> impl Iterator<Item = &Arc<Binding>> {
+        self.fields.iter().flat_map(|f| std::iter::once(f).chain(f.nullable_parents()))
     }
 
     pub(crate) fn dtype(&self, path: &Path) -> Option<&DType> {
-        self.fields.iter().chain(&self.nullable).find(|f| f.path == *path).map(|f| &f.dtype)
+        self.premises().find(|f| f.path == *path).map(|f| &f.dtype)
     }
 
     pub fn decided_by(&self) -> Option<&Path> {
@@ -247,10 +222,10 @@ impl Condition {
         let mut at = rows.start;
         while at < rows.end {
             let mut end = rows.end;
-            let inputs = facts.inputs(self, at, &mut end, valid);
+            let mut inputs = facts.inputs(self, at, &mut end, valid);
             #[cfg(test)]
             crate::tests::work::examine(inputs.len(), 1);
-            match self.outcomes(&p, &inputs, ctx)?.decision() {
+            match self.outcomes(&p, &mut inputs, ctx)?.decision() {
                 Some(true) if !self.is_advice => yes.push(at..end),
                 Some(false) => no.push(at..end),
                 _ => {}
@@ -260,8 +235,8 @@ impl Condition {
         Ok(Conclusion { reject: RowSet::from_ranges(no), accept: RowSet::from_ranges(yes), values: None })
     }
 
-    fn outcomes(&self, p: &Proofs, inputs: &[Domain], ctx: &mut ExecutionCtx) -> VortexResult<Truth> {
-        if let [d] = inputs && d.has_dictionary() && d.kinds & !NULL != 0
+    fn outcomes(&self, p: &Proofs, inputs: &mut [Domain], ctx: &mut ExecutionCtx) -> VortexResult<Truth> {
+        if let [d] = inputs && d.kinds & !NULL != 0
             && let Some(mut result) = d.dictionary(self, p, ctx)? {
             if result != Truth::BOTH && d.kinds & NULL != 0 {
                 for (depth, trial) in self.fields[0].nulls().zip(&p.nulls) {
@@ -278,38 +253,15 @@ impl Condition {
             }
             return Ok(result)
         }
-        let result = p.test.eval(inputs);
-        if result.decision().is_some() || inputs.len() > 2 ||
-            !p.test.compound() && !inputs.iter().any(Domain::has_dictionary) { return Ok(result) }
-        // Preserve correlations inside one conjunct without persisting
-        // expression-node masks. More than two fields keep the safe interval answer.
-        let mut cuts = vec![0];
-        p.test.literals(&mut cuts);
-        for d in inputs { d.endpoints(&mut cuts) }
-        cuts.sort_unstable();
-        cuts.dedup();
-        let mut choices = vec![];
-        for (d, field) in inputs.iter().zip(&self.fields) {
-            let values = d.witnesses(&field.dtype, &cuts, ctx)?;
-            if d.has_dictionary() { for value in &values { value.endpoints(&mut cuts) } }
-            choices.push(values);
+        // For a single nullable input, all mentions see the same validity.
+        // In particular, x IS NULL OR x >= n passes under a lower bound of n.
+        if let [d] = inputs && d.kinds & NULL != 0 && d.kinds != NULL {
+            d.kinds &= !NULL;
+            let valid = self.truth(&p.expr, std::slice::from_ref(d), None).0;
+            d.kinds = NULL;
+            return Ok(valid.union(self.truth(&p.expr, inputs, None).0))
         }
-        if inputs.len() == 2 && inputs[1].has_dictionary() && !inputs[0].has_dictionary() {
-            choices[0] = inputs[0].witnesses(&self.fields[0].dtype, &cuts, ctx)?;
-        }
-        let mut answer = Truth::EMPTY;
-        match &choices[..] {
-            [a] => for x in a {
-                answer = answer.union(p.test.eval(std::slice::from_ref(x)));
-                if answer.decision().is_none() { break }
-            },
-            [a, b] => for x in a { for y in b {
-                answer = answer.union(p.test.eval(&[x.clone(), y.clone()]));
-                if answer.decision().is_none() { return Ok(answer) }
-            }},
-            _ => return Ok(result),
-        }
-        Ok(answer)
+        Ok(self.truth(&p.expr, inputs, None).0)
     }
 
     /// Exact evaluation, with null counted as not true. `rows` is a struct array holding at least
@@ -344,7 +296,6 @@ impl Proofs {
         let expr = ScanProgram::snapshot_dynamic_expr(expr);
         Self {
             generation,
-            test: Test::compile(&expr, fields),
             nulls: fields.first().into_iter().flat_map(|f| f.nulls()).map(|_| OnceLock::new()).collect(),
             is_usable: !is_advice || has_values && !may_fail(&expr) && !is_true(&expr),
             expr,

@@ -511,7 +511,7 @@ fn shared_dependencies_cost_one_read_and_one_subscription() {
     sweep.visit(&slot, Urgency { class: Class::Required, at: 0 }, Until::Done, None);
     sweep.finish();
     drop(sweep);
-    assert_eq!((reads.cell_bytes(&cell, &[]), Arc::strong_count(&waiter) - 1), (100, 1));
+    assert_eq!((reads.unread(&cell, &mut vec![]), Arc::strong_count(&waiter) - 1), (100, 1));
     pump(&reads, 1);
     assert!(waiter.park());
 }
