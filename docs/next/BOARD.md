@@ -42,6 +42,9 @@ Working notes for `ngates/scandal-next`. Newest entries at the bottom of each se
 - D9. The host may supply a starting estimate of the link, since it knows whether a store is local or remote. Measurements replace it.
 - D10. M2 stays open. It is measured again on the same 21 cases after T7. Bytes added by bridging a gap between reads are reported separately from all other excess: the first are a trade for fewer reads, the second must be zero or explained by a dictionary read twice until T8 is applied.
 - D12. T8 accepted. Steps 1 to 4 run now because they touch the format API or a gate. `split` follows, then DuckDB and Vortex readers (M3), which test the claim that formats need no hidden state.
+- D27. Deletes belong to rows, not to a column. A plan can't express a delete on a leaf or a field, because a query that doesn't read that field would miss it.
+- D28. A split has exactly one boundary, shared by the rows of both tasks and by what is known about them.
+- D29. The host is given a read as an owned token that completes once, on the scan that issued it, and that settles as failed if dropped. Conditions are bound to the scan's schema when it opens. See [reviews/codex-host-api.md](reviews/codex-host-api.md).
 - D16. D2 is reversed. All three readers built keyed tables of cells to keep addresses stable, so a cell gets a `Key` and metadata values live in a weighed `Store` that the host may own. See [reviews/design.md](reviews/design.md) sections 1 and 3.
 - D17. `Step::More` may carry a state and name likely needs, unless DuckDB metadata can be opened in linear work without it (design.md section 2).
 - D18. The core picks, by measured cost per condition and batch, whether a condition sees surviving rows or the whole encoded batch (design.md section 4).
