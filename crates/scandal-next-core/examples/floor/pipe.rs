@@ -303,15 +303,14 @@ impl<'a, E: Engine> Pipe<'a, E> {
     /// Hands on what the worker has made: all of it when `last`, else whole packets.
     fn settle(&self, role: Role, cx: &mut Cx<E>, last: bool) {
         loop {
-            if !cx.fly.is_empty() {
-                if self.local {
-                    while let Some(read) = cx.fly.pop() {
-                        self.engine.land(read, cx);
-                    }
-                } else {
-                    self.flying.lock().unwrap().extend(cx.fly.drain(..));
-                    self.device.get().expect("a device thread").unpark();
+            if self.local {
+                while let Some(read) = cx.fly.pop() {
+                    self.engine.land(read, cx);
                 }
+            } else if !cx.fly.is_empty() && (last || cx.fly.len() >= 16) {
+                // One submission for the reads of a packet, as a host submits a batch to its device.
+                self.flying.lock().unwrap().extend(cx.fly.drain(..));
+                self.device.get().expect("a device thread").unpark();
             }
             if role != Role::Keep {
                 break;

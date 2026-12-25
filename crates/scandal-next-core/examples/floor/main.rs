@@ -96,7 +96,9 @@ struct Roles {
 
 /// Wall time, time on cores of the workers and the device, counts, and the sum of the batches' values.
 fn scan<E: Engine>(engine: &E, plan: &Plan, n: u64, workers: usize, roles: Roles, local: bool, packet: usize) -> (u64, u64, Stats, u64) {
-    let ahead = 512.max(workers * packet * 2) as u64;
+    // The window: two packets for each worker, or `FLOOR_AHEAD` packets for each.
+    let each = env::var("FLOOR_AHEAD").ok().and_then(|packets| packets.parse().ok()).unwrap_or(2);
+    let ahead = 512.max(workers * packet * each) as u64;
     let pipe = Pipe::new(engine, n, ahead, packet, local);
     let gate = Barrier::new(workers + 1);
     let (pipe, gate) = (&pipe, &gate);
