@@ -1,0 +1,174 @@
+//! Runs one scan on the current engine, the new one, or parquet-rs, and says what it cost.
+//!
+//! `compare FILE CASE [--engine old|new|both|arrow] [--workers N] [--io N] [--reps N] [--check] [--trace]`
+
+mod host;
+mod new;
+mod old;
+mod queries;
+
+use std::fs::File;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::time::Instant;
+
+use arrow_array::RecordBatch;
+use arrow_array::cast::AsArray;
+use arrow_row::{RowConverter, SortField};
+use arrow_schema::{DataType, Field};
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use scandal::compile::apply_bound_rebound;
+use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::arrays::{BoolArray, StructArray};
+use vortex_array::{ArrayRef, IntoArray, ExecutionCtx, RecursiveCanonical, VortexSessionExecute};
+use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
+use vortex_error::{VortexResult, vortex_err};
+use vortex_session::VortexSession;
+
+use crate::host::{Bell, Disk, Job, Pool, run};
+use crate::queries::Case;
+
+struct Args {
+    file: String,
+    engine: String,
+    pool: Pool,
+    check: bool,
+    trace: bool,
+}
+
+/// A row multiset in any order: rows, then two sums of row hashes.
+#[derive(Default, Debug)]
+struct Fingerprint([AtomicU64; 3]);
+
+impl Fingerprint {
+    fn add(&self, array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+        let err = |e| vortex_err!("{e}");
+        let schema = ctx.session().arrow().to_arrow_schema(array.dtype())?;
+        let target = Field::new("", DataType::Struct(schema.fields().clone()), false);
+        let arrow = array.execute_arrow(Some(&target), ctx)?;
+        let batch = RecordBatch::from(arrow.as_struct().clone());
+        let fields = batch.columns().iter().map(|c| SortField::new(c.data_type().clone())).collect();
+        let rows = RowConverter::new(fields).and_then(|c| c.convert_columns(batch.columns())).map_err(err)?;
+        for row in &rows {
+            for salt in 0..2_u64 {
+                let mut hash = DefaultHasher::new();
+                salt.hash(&mut hash);
+                row.as_ref().hash(&mut hash);
+                self.0[salt as usize + 1].fetch_add(hash.finish(), SeqCst);
+            }
+        }
+        self.0[0].fetch_add(batch.num_rows() as u64, SeqCst);
+        Ok(())
+    }
+}
+
+/// The unit that is timed and counted: from an open file handle to canonical columns.
+#[inline(never)]
+fn measured<J: Job>(
+    args: &Args,
+    disk: &Disk,
+    session: &VortexSession,
+    open: impl FnOnce(&Arc<Bell>) -> VortexResult<J>,
+    rows: &Fingerprint,
+    batches: &[AtomicU64; 2],
+) -> VortexResult<J> {
+    let bell = Arc::new(Bell::default());
+    let job = open(&bell)?;
+    run(&job, disk, &args.pool, &bell, || session.create_execution_ctx(), |array, ctx| {
+        // Both engines may hand out encoded columns, so neither is done until they are canonical.
+        let len = array.len() as u64;
+        batches[0].fetch_add(1, SeqCst);
+        batches[1].fetch_max(len, SeqCst);
+        let array = array.execute::<RecursiveCanonical>(ctx)?;
+        if args.check {
+            return rows.add(array.0.into_array(), ctx);
+        }
+        rows.0[0].fetch_add(len, SeqCst);
+        std::hint::black_box(array);
+        Ok(())
+    })?;
+    Ok(job)
+}
+
+fn arrow(case: &Case, args: &Args, session: &VortexSession, rows: &Fingerprint) -> VortexResult<()> {
+    let err = |e| vortex_err!("{e}");
+    let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(&args.file)?).map_err(err)?;
+    let schema = Arc::clone(builder.schema());
+    let mut ctx = session.create_execution_ctx();
+    for batch in builder.build().map_err(err)? {
+        let batch = batch.map_err(|e| vortex_err!("{e}"))?;
+        let field = Field::new("", DataType::Struct(schema.fields().clone()), false);
+        let array = session.arrow().from_arrow_array(Arc::new(arrow_array::StructArray::from(batch)), &field)?;
+        let columns = case.columns(array.dtype())?;
+        let names: Vec<_> = columns.iter().map(|&c| array.dtype().as_struct_fields().names()[c].clone()).collect();
+        let mut out = array.clone().execute::<StructArray>(&mut ctx)?.project(&names)?.into_array();
+        if let Some(filter) = case.filter(array.dtype(), session)? {
+            let keep = apply_bound_rebound(array, &filter)?.execute::<BoolArray>(&mut ctx)?;
+            out = out.filter(keep.to_mask_fill_null_false(&mut ctx)?)?;
+        }
+        rows.add(out, &mut ctx)?;
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn once(case: &Case, args: &Args, engine: &str, session: &VortexSession) -> VortexResult<f64> {
+    let file = File::open(&args.file)?;
+    let len = file.metadata()?.len();
+    let disk = Disk { file, len, trace: args.trace, reads: 0.into(), bytes: 0.into() };
+    let rows = Fingerprint::default();
+    let batches = <[AtomicU64; 2]>::default();
+    let start = Instant::now();
+    let workers = args.pool.workers;
+    let mut extra = String::new();
+    match engine {
+        "old" => drop(measured(args, &disk, session, |bell| old::open(case, &disk, session, workers, bell), &rows, &batches)?),
+        "new" => {
+            let job = measured(args, &disk, session, |bell| new::open(case, &disk, session, workers, bell), &rows, &batches)?;
+            extra = format!(" {:?}", job.stats());
+        }
+        _ => arrow(case, args, session, &rows)?,
+    }
+    let ms = start.elapsed().as_secs_f64() * 1e3;
+    let [n, a, b] = rows.0.map(AtomicU64::into_inner);
+    let [batches, largest] = batches.map(AtomicU64::into_inner);
+    let (reads, bytes) = (disk.reads.into_inner(), disk.bytes.into_inner());
+    if args.trace {
+        eprintln!("{extra}");
+    }
+    println!("{:12} {engine:5} rows={n} reads={reads} bytes={bytes} ms={ms:.2} hash={a:016x}{b:016x} batches={batches} largest={largest}", case.name);
+    Ok(ms)
+}
+
+fn main() -> VortexResult<()> {
+    let mut words = std::env::args().skip(1);
+    let mut next = || words.next().ok_or_else(|| vortex_err!("missing argument"));
+    let (file, name) = (next()?, next()?);
+    let mut args =
+        Args { file, engine: "both".into(), pool: Pool { workers: 1, io: 0 }, check: false, trace: false };
+    let mut reps = 1;
+    while let Some(word) = words.next() {
+        let mut number = || words.next().and_then(|n| n.parse().ok()).ok_or_else(|| vortex_err!("{word} needs a number"));
+        match word.as_str() {
+            "--workers" => args.pool.workers = number()?,
+            "--io" => args.pool.io = number()?,
+            "--reps" => reps = number()?,
+            "--check" => args.check = true,
+            "--trace" => args.trace = true,
+            "--engine" => args.engine = words.next().ok_or_else(|| vortex_err!("--engine needs a name"))?,
+            _ => return Err(vortex_err!("unknown argument {word}")),
+        }
+    }
+    let session = scandal::session::new_scan_session();
+    let engines = if args.engine == "both" { vec!["old", "new"] } else { args.engine.split(',').collect() };
+    for case in queries::cases().iter().filter(|case| name.split(',').any(|n| n == case.name)) {
+        for rep in 0..reps {
+            // Alternate, so that neither engine always runs on the other's warm allocator.
+            for i in 0..engines.len() {
+                once(case, &args, engines[(i + rep) % engines.len()], &session)?;
+            }
+        }
+    }
+    Ok(())
+}

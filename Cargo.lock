@@ -6601,6 +6601,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "scandal-next-parquet"
+version = "0.1.0"
+dependencies = [
+ "arrow-array 60.2.0",
+ "arrow-cast 60.2.0",
+ "arrow-row 60.2.0",
+ "arrow-schema 60.2.0",
+ "arrow-select 60.2.0",
+ "bytes",
+ "parking_lot 0.12.5",
+ "parquet",
+ "scandal",
+ "scandal-next",
+ "scandal-parquet",
+ "smallvec",
+ "vortex-array",
+ "vortex-arrow",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-functions",
+ "vortex-mask",
+ "vortex-session",
+ "vortex-temporal",
+]
+
+[[package]]
 name = "scandal-parquet"
 version = "0.1.0"
 dependencies = [

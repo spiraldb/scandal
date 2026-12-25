@@ -372,7 +372,7 @@ impl ParquetDictDecoder {
         Self::decode_values(buf, len, descr, &dtype.as_nonnullable())
     }
 
-    pub(super) fn dictionary_payload(dict_page: &Page) -> VortexResult<(&Bytes, usize)> {
+    pub fn dictionary_payload(dict_page: &Page) -> VortexResult<(&Bytes, usize)> {
         let Page::DictionaryPage {
             buf,
             num_values,

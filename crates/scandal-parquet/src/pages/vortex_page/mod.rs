@@ -5,9 +5,9 @@
 //! `execute`, `Filter`, and `Slice` parent kernels perform single-pass fused decoding directly into
 //! canonical Vortex buffers.
 
-mod decode;
+pub mod decode;
 mod dict;
-mod dict_array;
+pub mod dict_array;
 mod plain;
 pub(crate) mod stream;
 #[cfg(test)]

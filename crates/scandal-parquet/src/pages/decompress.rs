@@ -1031,10 +1031,19 @@ impl ParsedPageHeader {
     }
 }
 
+/// What a page header says before the page is decompressed.
+pub struct PageHead {
+    /// Header included.
+    pub len: usize,
+    /// None for a dictionary page.
+    pub values: Option<u32>,
+    pub encoding: Encoding,
+}
+
 /// Zero-page-fault Parquet page decompressor writing directly into [`PageBufferPool`] (`Bytes::from_owner`)
 /// via [`ThreadCodecPool`], bypassing `SerializedPageReader`'s per-page `Vec::with_capacity` Darwin
 /// `mach_vm_map` / `vm_map_lock` churn and per-morsel `ZSTD_DCtx` allocation!
-pub(crate) struct FastPageDecompressor;
+pub struct FastPageDecompressor;
 
 /// Sequential Parquet page reader for **flat** (`is_flat == true`) columns backed by
 /// [`FastPageDecompressor`] (`ThreadCodecPool` + [`PageBufferPool`]), reusing one `ZSTD_DCtx`
@@ -1406,7 +1415,7 @@ impl FastPageDecompressor {
     /// Attempts fast Compact-Thrift header decode + pooled decompression of a single `OffsetIndex`
     /// page slice. Checks the CRC of the compressed payload before decoding.
     /// Unsupported headers return `Ok(None)` for the parquet-rs fallback.
-    pub(crate) fn try_decode_page(
+    pub fn try_decode_page(
         raw: &Bytes,
         offset: u64,
         col_meta: &ColumnChunkMetaData,
@@ -1605,9 +1614,20 @@ impl FastPageDecompressor {
         }
     }
 
+    /// Reads the header of the page at the start of `bytes`.
+    pub fn page_head(bytes: &[u8]) -> Option<PageHead> {
+        let header = Self::parse_header(bytes)?;
+        let values = match header.sub {
+            ParsedSubHeader::DataV1 { num_values, .. }
+            | ParsedSubHeader::DataV2 { num_values, .. } => Some(num_values),
+            ParsedSubHeader::Dict { .. } => None,
+        };
+        Some(PageHead { len: header.page_len()?, values, encoding: header.encoding() })
+    }
+
     /// Parses only the Thrift header of a single compressed page slice and returns its data-page
     /// encoding without decompressing the payload.
-    pub(crate) fn parse_data_page_encoding(bytes: &[u8]) -> Option<Encoding> {
+    pub fn parse_data_page_encoding(bytes: &[u8]) -> Option<Encoding> {
         let hdr = Self::parse_header(bytes)?;
         match hdr.sub {
             ParsedSubHeader::DataV1 { encoding, .. } | ParsedSubHeader::DataV2 { encoding, .. }
