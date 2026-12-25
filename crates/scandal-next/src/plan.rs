@@ -97,8 +97,13 @@ impl<T: Send + Sync + 'static> Cell<T> {
     pub fn erase(&self) -> Arc<dyn AnyCell> { self.0.clone() }
 }
 
-/// The engine's view of a cell.
-pub trait AnyCell: Send + Sync {
+mod sealed {
+    pub trait Sealed {}
+    impl<T> Sealed for super::CellInner<T> {}
+}
+
+/// The engine's view of a cell. There are no others than [`Cell`].
+pub trait AnyCell: sealed::Sealed + Send + Sync {
     fn inputs(&self) -> &[Need];
     fn likely(&self) -> &[Need];
     fn ready(&self) -> Option<Value>;

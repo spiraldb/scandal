@@ -143,7 +143,7 @@ impl Explore {
             // The remainder comes here once for every child, so it must not look at all of its rows.
             let open = visit.is_open() || {
                 let conditions = shared.open_conditions(known);
-                let ask = Ask { conditions: &conditions, row, rows: known.candidates.len(), head, column: None, lacking: &|fact| known.lacking(&fact) };
+                let ask = Ask { conditions: &conditions, rows: known.candidates.len(), head, column: None, lacking: &|fact| known.lacking(&fact) };
                 visit.look(shared, &ask, &mut seen, ctx)?
             };
             if !seen.findings.is_empty() {
@@ -693,7 +693,7 @@ impl Column {
             let lacking = |fact| ahead.clip(row..end).lacking(&fact);
             // Conditions read the struct, not the booleans that say where it is null.
             let conditions = if visit.depth > column.path.len() { &[] } else { conditions };
-            let ask = Ask { conditions, row, rows, head, column: Some(&column.path), lacking: &lacking };
+            let ask = Ask { conditions, rows, head, column: Some(&column.path), lacking: &lacking };
             let open = visit.look(shared, &ask, &mut seen, ctx)?;
             seen.findings.iter().for_each(|finding| ahead.apply(finding));
             later.append(&mut seen.later);

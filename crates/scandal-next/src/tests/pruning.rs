@@ -443,3 +443,11 @@ fn what_evidence_was_made_from_stays_for_the_field() {
     let stats = scan.stats();
     assert_eq!(stats.bytes_read - stats.bytes_overlapping, 3 * (100 + 500 * 8), "{stats:?}");
 }
+
+/// Each column only knows its own statistics.
+#[test]
+fn tables_of_two_columns_decide_a_condition_together() {
+    let filter = compare(CompareOperator::Lt, col("a"), col("c"));
+    let (rows, reads) = traced(&open(flat(100, 1000, [100; 3], true), Setup { filter: Some(filter), ..Default::default() }));
+    assert_eq!((rows.len(), reads.len()), (0, 0));
+}

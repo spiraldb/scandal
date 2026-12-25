@@ -110,8 +110,6 @@ struct Source { field: Path, slot: Arc<Slot> }
 /// Why the node is visited.
 pub struct Ask<'a> {
     pub conditions: &'a [ConditionId],
-    /// The root row it is visited for.
-    pub row: u64,
     /// Candidates still lacking a fact, in root rows.
     pub lacking: &'a dyn Fn(Fact) -> RowSet,
     /// Estimated candidate count for admission.
@@ -190,11 +188,9 @@ impl Visit {
                 if deletes.slot.is_done() { seen.findings.push(deletes.finding()?) } else { seen.later.deletes.push(deletes) }
             }
             if ask.column.is_none() && matches!(self.plan.shape, Some(Shape::Struct { .. })) {
-                for id in ask.eligible(shared) {
-                    for path in shared.conditions.get(id).fields() {
-                        // A field that is not supported fails when it is read.
-                        let _ = self.field(path[0].0, shared);
-                    }
+                for field in ask.eligible(shared).flat_map(|id| shared.conditions.get(id).fields()).filter_map(|path| path.first()) {
+                    // One that is not supported fails when it is read.
+                    let _ = self.field(field.0, shared);
                 }
             }
             let mut loading = vec![];

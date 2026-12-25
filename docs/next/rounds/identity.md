@@ -1,7 +1,6 @@
 # identity: cells are their allocation, declared by the plan node
 
-Part 1. Part 2 (one visit per child, one field for evidence and descent, joining reads by span) waits for
-the integration.
+Part 1 is identity and lifetimes. Part 2, on top of `sn-integrate` at 9a293eac, visits each child once.
 
 A cell is found by the address of its allocation, in one weak table per scan. The table never decides how
 long anything lives. That is `Holds`: the values that a node declares with `Plan::holding` or names itself,
@@ -36,7 +35,8 @@ The tests for 1 to 5 fail on `sn-keys`.
 | finding | outcome | test |
 |---|---|---|
 | 1, statistics of dictionary codes | a Vortex column has one function for layouts of values and one for layouts of codes, and only the first knows evidence | `a_dictionary_with_statistics_of_its_codes` |
-| 2, a table of another type proves "no nulls" | `Visit::describes` compares the type of all evidence with the node's field before anything is derived from it | `a_table_of_another_type_proves_nothing_about_nulls` |
+| 2, a table of another type proves "no nulls" | nothing is taken from a table that could not be evaluated, its null counts included (the fix of `sn-integrate`, which replaced mine) | `failed_zones_cannot_rule_out_nulls_for_a_dictionary` |
+| 5, inputs of evidence die before the field is visited | the field is visited first, and its evidence hangs below that visit (part 2) | `what_evidence_was_made_from_stays_for_the_field` |
 | 4, resident blocks in a chain of long strings | the chain is followed through listed blocks only | `a_string_in_a_block_that_is_not_its_own_is_an_error` |
 | 7, a failed read that nobody has parsed | the cell fails when its first read does, and what becomes required asks again for inputs that failed as an option | `an_optional_read_that_failed_is_repeated_for_what_is_required` |
 
@@ -45,7 +45,41 @@ The tests for 1 to 5 fail on `sn-keys`.
   its bytes are codes, so nothing in the core can tell. That would take a shape for dictionaries, whose
   codes are a node of their own with their own type. The separate function makes the mistake impossible in
   Vortex. The other readers take no statistics of codes.
-- **5** (inputs of evidence are let go before the field that declares them is visited) is left to part 2.
+
+## Part 2: one visit
+
+- **A field.** `Visit::field` visits a field of the root struct for the first who needs it, evidence or columns.
+  The cursor of each column starts from that visit. Statistics of a column hang on the plan of the column. The
+  struct collects those of all fields into one offer, so a condition on two columns still sees both tables
+  (`tables_of_two_columns_decide_a_condition_together`). This now works in Vortex too.
+- **A chunk of a nested struct.** A column takes the child that another column has reached from the same parent.
+- **A cut.** Both sides take the slot of the leaf that is cut before either is published, as before. The side
+  before the cut now takes that slot without going down to it again. No other leaf slot is shared, so nothing
+  here stands in the way of leaves private to their batch.
+- **Gone.** The tables of built fields in Parquet and DuckDB, `Group`, `Chunks` and both `Field` types, and the
+  walk down to a row that estimated what evidence costs. The estimate now uses what the node and the field
+  declare. `AnyCell` is sealed.
+
+`a_chunk_of_a_struct_is_built_once` and `dividing_a_struct_costs_the_same_per_leaf` count: 20 chunks built for
+three columns, and with 8 workers as many leaves built as opened (816 to 8,279).
+
+A split that is given up after it has looked at a plain leaf builds that leaf again later. Such a leaf declares
+nothing, so nothing is read or parsed twice.
+
+**Reads are not joined by span, because nothing would use it.** A counter in the registry (not committed)
+compared every registered span with the reads in flight and with all that had arrived. The scan of a comparison
+case starts after its footer:
+
+| | spans | inside a read in flight | inside a read that had arrived |
+|---|---|---|---|
+| `long`, `wide`, `one`, `q1`, `hits_full` | 4,477 | 0 | 0 |
+| readers' tests, small random files | 199,000 | 28 (0.45 MB) | 19,144 (7.1 MB) |
+
+- Users of one cell already join its read, and a read in flight keeps its cells.
+- Of the 19,144, 17,350 are Parquet. All but 13 are bytes that nobody had asked for by themselves: they lie in the first
+  read of a file's end, or in a gap that was read along. Vortex and Lance keep the end of the file and serve
+  segments from it. Parquet doesn't, and the same would fit there: page indexes sit right before the footer.
+  That is a change of one reader, not a cache of bytes in the core.
 
 ## Where memory goes
 
@@ -95,6 +129,11 @@ Leaf inputs and opened leaves were 0. Read memory that nobody is charged for, wi
 is no overrun, because nothing is evicted. Charging the backing allocation (finding 6, D38) would show it, and
 evicting by read instead of by slice would fix it.
 
+Part 2 changes none of this. MB at the peak of three runs, part 1 against part 2, limit 1 GiB: `long` 301 to 303
+and 301 to 302, `wide` 157 and 157, `one` 14 to 15 and 11 to 15, `q1` 27 to 34 and 27 to 30, `hits_full` 58 to 62 and
+56 to 66. At 64 MiB: `long` 111 to 124 and 110 to 123, `wide` 70 to 71 and 70 to 71. Bytes read are equal, but for the
+gaps read along, which vary by up to 0.05 MB between runs.
+
 In `hits_full`, 39 of 56 MB are decoded columns, which are not charged once their leaves are released.
 
 ## Instructions
@@ -103,7 +142,14 @@ Callgrind over the scan, millions, base 9601e2b2 against here before the fixes o
 3,045.1 and 3,044.3, `q1` 2,255.2 and 2,253.5, `one` 1,128.3 and 1,126.9, `wide` 1,072.8 and 1,073.7, `long`
 2,250.3 and 2,279.5. Row hashes of all five agree.
 
+Part 2, millions, after the merge and with one visit: `hits_full` 3,043.5 and 3,044.2, `q1` 2,251.2 and 2,256.5, `one`
+1,127.4 and 1,127.7, `wide` 1,076.9 and 1,065.0, `long` 2,280.2 and 2,279.6.
+
 ## Size
+
+Part 2: `scandal-next` 74 lines more, Parquet 33 less and DuckDB 35 less, so 6 more. The growth is in
+`evidence.rs` (40): evidence of several fields taken together, which the readers did with their tables of
+fields. Taking a child that another column has reached costs about 12 in `explore.rs`. Part 1:
 
 `src` without tests against 9601e2b2: `scandal-next` 105 lines more, the readers 27 less, so 78 more in all.
 
@@ -119,6 +165,17 @@ Callgrind over the scan, millions, base 9601e2b2 against here before the fixes o
 - Unit tests: 61 pass, `a_chunk_that_describes_itself` fails (D23).
 - Loom, six models: 778, 40, 26, 12, 7 and 4 interleavings.
 - The readers' tests, release, `SCANDAL_CASE_COUNT=200`: all pass.
+
+## Checked in part 2
+
+- Oracle, release: 10,000 simulated and 10,000 threaded cases pass, and the naive reader agrees on 10,000. Among the
+  simulated ones bytes are read twice in 3,741 cases and metadata is parsed twice in 831. The merged tree without
+  part 2 has 3,819 and 1,120.
+- Unit tests: 81 pass. `a_chunk_that_describes_itself` is ignored in `sn-integrate` and untouched here (D23).
+- `a_chunk_of_a_struct_is_built_once` (60 instead of 20), `tables_of_two_columns_decide_a_condition_together` and
+  `what_evidence_was_made_from_stays_for_the_field` fail without part 2.
+- Loom, seven models. The readers' tests, release, `SCANDAL_CASE_COUNT=200`: all pass. DataFusion's six, in debug, pass too.
+- Row hashes of all five cases equal the base.
 
 ## Limits
 
