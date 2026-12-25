@@ -46,6 +46,7 @@ fn root(fields: usize) -> DType {
 
 #[derive(Default)]
 struct Plain {
+    null_zero: bool,
     /// Multiplies the reported weight, if it is not zero.
     inflate: usize,
     /// Makes opening take longer.
@@ -69,6 +70,7 @@ impl Codec for Plain {
             let rows = piece.rows.start as usize..piece.rows.end as usize;
             out.extend(values[rows].iter().zip(piece.mask.iter()).filter(|(_, keep)| *keep).map(|(v, _)| *v));
         }
+        if self.null_zero { return Ok(PrimitiveArray::from_option_iter(out.into_iter().map(|v| (v != 0).then_some(v))).into_array()) }
         Ok(PrimitiveArray::from_iter(out).into_array())
     }
 }

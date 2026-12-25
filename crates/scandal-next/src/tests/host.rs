@@ -6,6 +6,7 @@ use std::time::Duration;
 use parking_lot::{Condvar, Mutex};
 
 use super::*;
+use crate::sync::Mutex as BellMutex;
 
 /// One ring lets one thread through.
 #[derive(Default)]
@@ -172,4 +173,53 @@ fn wakes_do_not_wait_for_each_other() {
     let mut ctx = ExecutionCtx::new(session());
     while !matches!(scan.step(&mut ctx).unwrap(), Progress::Idle) {}
     assert_eq!(free.load(SeqCst), 1);
+}
+
+/// A single read serves two batches. A host may keep only one pending notification.
+pub(super) fn merging_host() -> (Arc<Scan>, Arc<BellMutex<bool>>, Read) {
+    let plan = concat((0..2).map(|i| structure(vec![leaf(&plain(), 0, i * 8, 8)])).collect());
+    let scan = Arc::new(open(plan, Setup { projection: vec![0], workers: 3, ..Default::default() }));
+    let pending = Arc::new(BellMutex::default());
+    let bell = Arc::clone(&pending);
+    scan.set_wake(Arc::new(move |wake| if wake == Wake::Step { *bell.lock() = true }));
+    let mut ctx = ExecutionCtx::new(session());
+    for _ in 0..3 {
+        while !matches!(scan.step(&mut ctx).unwrap(), Progress::Idle) {}
+    }
+    let mut reads = scan.take_reads(8);
+    assert_eq!(reads.len(), 1);
+    (scan, pending, reads.pop().unwrap())
+}
+
+#[test]
+fn delivery_renews_merged_wakes() {
+    let (scan, pending, read) = merging_host();
+    scan.complete(read.id, Ok(answer(read)));
+    let mut ctx = ExecutionCtx::new(session());
+    for _ in 0..2 {
+        assert!(std::mem::take(&mut *pending.lock()), "missing wake for batch");
+        assert!(matches!(scan.step(&mut ctx), Ok(Progress::Batch(_))));
+    }
+}
+
+#[test]
+fn splitting_the_frontier_announces_the_remainder_once() {
+    let groups = concat((0..4).map(|i| structure(vec![leaf(&plain(), 0, i * 32768, 32768)])).collect());
+    let input = Need::Bytes(Span { object: METADATA, offset: 0, len: 8 });
+    let groups = Arc::new(groups);
+    let plan = Plan::unopened(groups.rows, root(1), Cell::new(vec![input], move |_| Ok(Step::Ready(Arc::clone(&groups), 8))));
+    let scan = open(plan, Setup { projection: vec![0], workers: 8, lookahead: Lookahead::Fixed(1 << 20), ..Default::default() });
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&wakes);
+    scan.set_wake(Arc::new(move |wake| if wake == Wake::Step { count.fetch_add(1, SeqCst); }));
+    let mut ctx = ExecutionCtx::new(session());
+    for _ in 0..8 {
+        while !matches!(scan.step(&mut ctx).unwrap(), Progress::Idle) {}
+    }
+    for read in scan.take_reads(1) { scan.complete(read.id, Ok(answer(read))) }
+    // The metadata, the first remainder, then the remainder left by splitting it.
+    for _ in 0..3 {
+        assert_eq!(wakes.swap(0, SeqCst), 1);
+        assert!(matches!(scan.step(&mut ctx), Ok(Progress::Continue)));
+    }
 }
