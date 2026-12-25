@@ -174,7 +174,13 @@ pub struct Scan(Arc<Shared>);
 /// The right of one thread at a time to work on a scan. Workers come and go while it runs. Memory and
 /// lookahead are divided by how many there are, so one that is kept without use costs the others their
 /// larger share, and nothing else.
-pub struct Worker { shared: Arc<Shared>, ctx: ExecutionCtx }
+pub struct Worker {
+    shared: Arc<Shared>,
+    ctx: ExecutionCtx,
+    /// Where the last batch it took ends. What follows often reads the same leaves, which are still in
+    /// this thread's cache. Others may take it all the same.
+    next: Option<u64>,
+}
 
 /// Nanoseconds, from any origin.
 pub(crate) type Clock<'a> = &'a dyn Fn() -> u64;
@@ -320,7 +326,7 @@ impl Scan {
     /// One for each thread, or each partition, that is to work on it.
     pub fn worker(&self) -> Worker {
         self.0.workers.fetch_add(1, Relaxed);
-        Worker { shared: Arc::clone(&self.0), ctx: ExecutionCtx::new(self.0.session.clone()) }
+        Worker { shared: Arc::clone(&self.0), ctx: ExecutionCtx::new(self.0.session.clone()), next: None }
     }
 
     /// Ends the scan for all workers, which get this error from now on, unless it has failed before. For
@@ -358,8 +364,8 @@ impl Worker {
     /// The clock is read before and after work, to learn how fast this machine gets through bytes and
     /// how long each condition takes.
     pub fn step(&mut self, now_ns: impl Fn() -> u64, can_issue: bool) -> VortexResult<Progress> {
-        let Self { shared, ctx } = self;
-        shared.guarded(|| shared.step(&now_ns, can_issue, ctx))
+        let Self { shared, ctx, next } = self;
+        shared.guarded(|| shared.step(&now_ns, can_issue, ctx, next))
     }
 }
 
@@ -487,6 +493,7 @@ impl Shared {
     pub fn epoch(&self) -> u64 { self.conditions.iter().map(|condition| condition.generation()).sum() }
     pub fn visited(&self) { self.nodes.fetch_add(1, Relaxed); }
     pub fn batch_rows(&self) -> u64 { self.expect_rows(self.batch_rows.load(Relaxed)) }
+    fn is_tightening(&self) -> bool { self.conditions.iter().any(|condition| condition.is_advice()) }
     pub fn is_limited(&self) -> bool { self.remaining.load(Relaxed) < u64::MAX }
 
     pub fn open_conditions(&self, known: &Known) -> Vec<ConditionId> {
@@ -573,28 +580,34 @@ impl Shared {
         Some(Read { span: flight.span, flight: Some(flight), shared: Arc::downgrade(self) })
     }
 
-    fn step(self: &Arc<Self>, now_ns: Clock, can_issue: bool, ctx: &mut ExecutionCtx) -> VortexResult<Progress> {
+    fn step(self: &Arc<Self>, now_ns: Clock, can_issue: bool, ctx: &mut ExecutionCtx, next: &mut Option<u64>) -> VortexResult<Progress> {
         if can_issue && let Some(read) = self.issue(now_ns, ctx) {
             return Ok(Progress::Read(read));
         }
         let started = now_ns();
-        let progress = match self.claim()? {
+        let progress = match self.claim(*next)? {
             Claim::Nothing(progress) => return Ok(progress),
             Claim::Explore { at, task, grant, head } => {
                 let result = task.run(self, grant, head, ctx);
                 match self.explored(at, result) {
-                    Some((at, task)) => self.advanced(at, task.run(self, now_ns, ctx)),
+                    Some((at, task)) => {
+                        *next = Some(task.rows.end);
+                        self.advanced(at, task.run(self, now_ns, ctx))
+                    }
                     None => Progress::Continue,
                 }
             }
-            Claim::Batch { at, task } => self.advanced(at, task.run(self, now_ns, ctx)),
+            Claim::Batch { at, task } => {
+                *next = Some(task.rows.end);
+                self.advanced(at, task.run(self, now_ns, ctx))
+            }
             Claim::Load => self.load(),
         };
         self.busy.fetch_add(now_ns().saturating_sub(started), Relaxed);
         Ok(progress)
     }
 
-    fn claim(&self) -> VortexResult<Claim> {
+    fn claim(&self, next: Option<u64>) -> VortexResult<Claim> {
         let mut state = self.state.lock();
         match &state.end {
             Some(Ok(())) => return Ok(Claim::Nothing(Progress::Done)),
@@ -612,7 +625,7 @@ impl Shared {
                 Err(error) => { self.end(state, Err(error)); Progress::Continue }
             }));
         }
-        if let Some(claim) = self.work(&mut state, first) {
+        if let Some(claim) = self.work(&mut state, first, next) {
             // There may be room for others to explore.
             if matches!(claim, Claim::Explore { .. }) {
                 self.unlock(state, vec![]);
@@ -627,8 +640,8 @@ impl Shared {
         Ok(Claim::Nothing(Progress::Idle))
     }
 
-    /// A task that can run now.
-    fn work(&self, state: &mut State, first: u64) -> Option<Claim> {
+    /// A task that can run now. Of batches in no particular order the one at `next` comes before others.
+    fn work(&self, state: &mut State, first: u64, next: Option<u64>) -> Option<Claim> {
         if let Some((at, grant)) = self.admits(state, first) {
             let Some(Task::Explore(mut task)) = state.start(at, grant) else { unreachable!("frontier") };
             // Others can explore at the same time. Under a limit that would read too much.
@@ -637,7 +650,11 @@ impl Shared {
             }
             return Some(Claim::Explore { at, task, grant, head: at == first });
         }
-        let at = *state.ready.first()?;
+        let mut at = *state.ready.first()?;
+        let is_batch = |at: &u64| matches!(state.tasks.get(at), Some(Entry { work: Work::Waiting(Task::Batch(_)), .. }));
+        if !self.ordered && !self.is_limited() && !self.is_tightening() && is_batch(&at) {
+            at = next.filter(is_batch).unwrap_or(at);
+        }
         let grant = state.tasks[&at].grant;
         Some(match state.start(at, grant) {
             Some(Task::Explore(task)) => Claim::Explore { at, task, grant, head: at == first },
