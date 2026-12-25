@@ -262,3 +262,15 @@ fn a_dynamic_row_filter_gets_another_chance() {
     let rows = passing("a", 60_000, 60_000, 0);
     assert!((60_000..160_000).contains(&rows), "{rows} rows, and the first 60000 pass");
 }
+
+#[test]
+fn refined_plan_counts_while_exploring_its_children() {
+    let footer = Cell::new(vec![Need::Bytes(Span { object: METADATA, offset: 0, len: 100 })], |_| {
+        let groups = [(0, 1), (1, 100), (101, 1)].map(|(start, rows)| structure(vec![leaf(&plain(), 0, start, rows)]));
+        Ok(Step::Ready(Arc::new(concat(groups.into())), 100))
+    });
+    let scan = open(Plan::unopened(102, root(1), footer), Setup { projection: vec![0], memory: 1, ..Default::default() });
+    assert_eq!(count(&scan).0, 102);
+    // The last child still needs the plan when the middle page arrives.
+    assert_eq!(scan.stats().peak_bytes, 100 + 800);
+}

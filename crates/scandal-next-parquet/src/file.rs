@@ -67,11 +67,16 @@ fn column_chunk(footer: &Arc<Footer>, group: usize, field: usize) -> VortexResul
     let chunk = Arc::new(Chunk::try_new(footer, group, leaves.start, dtype)?);
     let index = pages::index(&chunk)?;
     let page_zones = index.as_ref().map(|index| stats::pages(&chunk, FieldOrdinal(field), index)).transpose()?.flatten();
-    let mut plan = chunk.holding(chunk.whole()?);
+    let refine = index.as_ref().filter(|_| chunk.has_page_decoder()).map(|index| pages::refine(&chunk, index));
+    let mut plan = chunk.holding(match (chunk.whole(), refine) {
+        (Ok(plan), Some(refine)) => plan.with_refine(refine),
+        // Too large for one read.
+        (Err(_), Some(refine)) => Plan::unopened(chunk.rows, chunk.dtype.clone(), refine),
+        (whole, None) => whole?,
+    });
     if let Some(index) = &index {
         plan = plan.holding(index);
     }
-    plan.refine = index.filter(|_| chunk.has_page_decoder()).map(|index| pages::refine(&chunk, &index));
     plan.evidence = page_zones.map(Evidence::zones).into_iter().chain(chunk.values().map(Evidence::values)).collect();
     Ok(plan)
 }

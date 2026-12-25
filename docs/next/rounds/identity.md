@@ -34,7 +34,7 @@ The tests for 1 to 5 fail on `sn-keys`.
 
 | finding | outcome | test |
 |---|---|---|
-| 1, statistics of dictionary codes | a Vortex column has one function for layouts of values and one for layouts of codes, and only the first knows evidence | `a_dictionary_with_statistics_of_its_codes` |
+| 1, statistics of dictionary codes | a Vortex column has one function for layouts of values and one for layouts of codes, and only the first knows evidence | `a_zone_map_of_codes_says_nothing_about_the_values` |
 | 2, a table of another type proves "no nulls" | nothing is taken from a table that could not be evaluated, its null counts included (the fix of `sn-integrate`, which replaced mine) | `failed_zones_cannot_rule_out_nulls_for_a_dictionary` |
 | 5, inputs of evidence die before the field is visited | the field is visited first, and its evidence hangs below that visit (part 2) | `what_evidence_was_made_from_stays_for_the_field` |
 | 4, resident blocks in a chain of long strings | the chain is followed through listed blocks only | `a_string_in_a_block_that_is_not_its_own_is_an_error` |

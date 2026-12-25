@@ -33,8 +33,10 @@ impl Dictionary {
         Ok(Self { page, len, values: OnceLock::new(), lookup: OnceLock::new() })
     }
 
+    /// With both decoded forms, which come later. Each borrows the page, or holds at most 16 bytes per
+    /// entry: a view, or the widest decimal.
     pub fn weight(&self) -> usize {
-        self.page.buffer().len()
+        self.page.buffer().len() + 2 * 16 * self.len
     }
 
     fn values(&self, meta: &ColumnChunkMetaData, dtype: &DType) -> VortexResult<&DecodedDictValues> {
@@ -96,5 +98,39 @@ impl<'a> Codes<'a> {
         let values = self.dictionary.values(meta, dtype)?.resolve_values_for_codes(&self.codes)?;
         let codes = PrimitiveArray::new(self.codes.freeze(), finalize_validity(self.validity, dtype)?);
         Ok(DictArray::try_new(codes.into_array(), values)?.into_array())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::{ArrayRef, RecordBatch, StringArray};
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::metadata::ParquetMetaDataReader;
+    use vortex_array::dtype::Nullability;
+
+    use super::*;
+
+    #[test]
+    fn the_weight_covers_both_decoded_forms() {
+        let text: StringArray = (0..2000).map(|row| Some(format!("entry {row}"))).collect();
+        let batch = RecordBatch::try_from_iter([("a", Arc::new(text) as ArrayRef)]).unwrap();
+        let mut file = vec![];
+        let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let file = Bytes::from(file);
+        let metadata = ParquetMetaDataReader::new().parse_and_finish(&file).unwrap();
+        let meta = metadata.row_group(0).column(0);
+        let first = meta.dictionary_page_offset().unwrap() as u64;
+        let raw = file.slice(first as usize..meta.data_page_offset() as usize);
+        let dictionary = Dictionary::try_new(&raw, first, meta).unwrap();
+        let dtype = DType::Utf8(Nullability::NonNullable);
+        dictionary.array(meta, &dtype).unwrap();
+        dictionary.lookup(meta, &dtype).unwrap();
+        // The page, and a view of 16 bytes per entry in each form.
+        assert_eq!(dictionary.len, 2000);
+        assert!(dictionary.weight() >= dictionary.page.buffer().len() + 2 * 16 * 2000);
     }
 }

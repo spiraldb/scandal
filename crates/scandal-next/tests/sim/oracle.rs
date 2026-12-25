@@ -92,14 +92,14 @@ pub fn random_options(rng: &mut Rng, rows: usize) -> Options {
         even: rng.one_in(2),
         group_zones: place(field, if uniform { zones.0 } else { rng.pick(&places) }),
         page_zones: place(field, if uniform { zones.1 } else { rng.pick(&places) }),
-        pad: rng.pick(&[0, 0, 500, 100_000]),
+        pad: rng.pick(&[0, 0, 500, 100_000, 300_000]),
     };
     Options {
         columns: std::array::from_fn(&mut column),
         open: file_rows.iter().map(|_| all_open || rng.one_in(3)).collect(),
         file_rows,
         layout: Layout::Exact,
-        group_rows: rng.pick(&[20, 100, 500, rows.max(1)]).max(rows / 8),
+        group_rows: rng.pick(&[20, 100, 500, rows.max(1)]),
         even_groups: rng.one_in(2),
         deletes: rng.pick(&[Place::Absent, Place::Absent, Place::Resident, Place::Read]),
         deletes_on_groups: rng.one_in(2),
@@ -140,6 +140,10 @@ impl Case {
             let mut start = 0;
             options.file_rows = ends.into_iter().map(|end| end - std::mem::replace(&mut start, end)).collect();
             options.open = options.file_rows.iter().map(|_| files.one_in(4)).collect();
+        }
+        if host == Host::Naive {
+            // It walks the whole plan after every round trip.
+            options.group_rows = options.group_rows.max(rows / 1000);
         }
         // Mostly conditions that leave some rows.
         let floats = rng.pick(&FLOAT_ORDERS);
@@ -380,8 +384,16 @@ fn check(case: &Case, host: Host, table: &Table, toy: &Toy, probe: &Probe, out: 
     let arrived = (out.reads - out.reads_failed, out.bytes - out.bytes_failed);
     assert_eq!((stats.reads, stats.bytes_read), arrived, "read counters");
     assert_eq!(stats.bytes_overlapping, 0, "the toy names every byte once");
-    let allowed = case.memory.saturating_add(2 * toy.largest_group as usize + (1 << 20));
-    assert!(stats.peak_bytes <= allowed, "peak {} over memory {} (+ a group of {})", stats.peak_bytes, case.memory, toy.largest_group);
+    // The head task must progress even with one byte of memory. Its file-wide prerequisites
+    // (unopened footer, external group zones and deletes) can scale with the number of groups.
+    // Allow these once, and once more for the file before, whose metadata makes way only when the
+    // next has arrived. Then allow one group of inputs and one of opened values. The toy charges
+    // pages at their encoded lengths, and file metadata is outside each group's byte range.
+    let files = toy.options.file_rows.len().min(2) as u64;
+    let extra = files * toy.largest_file_metadata + 2 * toy.largest_group;
+    let allowed = case.memory.saturating_add(extra as usize);
+    assert!(stats.peak_bytes <= allowed, "peak {} over memory {} (+ {files} times file metadata {}, twice group {})",
+        stats.peak_bytes, case.memory, toy.largest_file_metadata, toy.largest_group);
     assert!(case.lent < 4 || out.reads == 0, "read what the host has in memory");
     // A scan that ends early drops all of it, while other threads may still be in a step.
     let ends_early = out.cancelled || out.error.is_some() || case.limit.is_some();

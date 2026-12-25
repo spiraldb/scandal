@@ -98,11 +98,14 @@ fn an_ordered_limit_reads_footers_as_far_as_its_window() {
                     let seen = scan(&files, filter.clone(), true, Some(10), workers, lookahead, profile);
                     assert_eq!(seen.rows, 10);
                     println!("{name:<10} {:<9} {workers:>7} {:>12} {:>8} {:>8} {:>10} {:>10}", profile.name, format!("{lookahead:?}"), seen.footers, seen.reads, seen.bytes, seen.elapsed / 1000);
-                    // Each task that explores takes its share of what is left of the target, so on a slow link the
-                    // number of files opened side by side grows with the logarithm of a round trip in bytes.
-                    let ahead = if profile.latency_ns < 1_000_000 { 2 * workers } else { 5 * workers };
-                    let most = if matches!(lookahead, Lookahead::Fixed(_)) { enough } else { enough + ahead };
-                    assert!(seen.footers <= most, "{} footers of {FILES}", seen.footers);
+                    // One file suffices without a filter. With one, each task that explores takes its share of
+                    // what is left of the target, so the number of files opened side by side grows with the
+                    // logarithm of a round trip in bytes.
+                    let ahead = match filter {
+                        Some(_) if matches!(lookahead, Lookahead::Adaptive) => if profile.latency_ns < 1_000_000 { 2 * workers } else { 5 * workers },
+                        _ => 0,
+                    };
+                    assert!(seen.footers <= enough + ahead, "{} footers of {FILES}", seen.footers);
                 }
             }
         }

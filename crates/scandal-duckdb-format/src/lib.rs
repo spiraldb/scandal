@@ -20,6 +20,7 @@ pub mod plan;
 pub mod probe;
 pub mod stats;
 pub mod types;
+mod wal;
 
 use scandal::compile::EvidenceEvaluator;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
@@ -47,6 +48,7 @@ pub use plan::{
 pub use probe::{DuckDbRandomProbeExt, DuckDbSortedProber};
 pub use stats::DuckDbRowGroupEvidence;
 pub use types::{DuckDbCompression, DuckDbStatValue, DuckDbStats, DuckDbType};
+pub use wal::{ensure_checkpointed, wal_paths};
 
 /// Factory for a sans-IO `VortexSession` pre-registered with Vortex expression, function, temporal,
 /// and `EvidenceEvaluator` rewrite rules.

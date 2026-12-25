@@ -136,6 +136,15 @@ impl Visit {
     pub fn new(plan: Arc<Plan>, base: u64, depth: usize, above: &Option<Arc<Holds>>) -> Self {
         Self { holds: Holds::below(above, &plan), plan, base, depth, stage: Stage::Fresh, fields: vec![] }
     }
+    /// The refinement of the node. One without a shape may turn out to have fewer rows, unless it
+    /// shares them with other columns. It stays charged, because the visit holds the slot.
+    pub fn refined(&self, slot: &Arc<Slot>, may_shrink: bool) -> VortexResult<Self> {
+        let plan = Arc::clone(&*slot.typed::<Arc<Plan>>()?);
+        let fits = plan.rows == self.plan.rows || may_shrink && self.plan.shape.is_none() && plan.rows < self.plan.rows;
+        vortex_ensure!(fits, "refinement changed {} rows to {}", self.plan.rows, plan.rows);
+        vortex_ensure!(plan.dtype == self.plan.dtype, "refinement changed the type from {} to {}", self.plan.dtype, plan.dtype);
+        Ok(Self::new(plan, self.base, self.depth, &self.holds))
+    }
     /// The same node, with its evidence already applied.
     pub fn remainder(&self) -> Self {
         let fields = self.fields.iter().map(|(field, visit)| (*field, visit.remainder())).collect();

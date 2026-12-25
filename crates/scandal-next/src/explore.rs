@@ -65,6 +65,10 @@ pub struct Explored {
 }
 
 impl Explore {
+    pub fn unopened(&self) -> bool {
+        matches!(self.node, Node::Tree { refine: Some(_), .. })
+    }
+
     pub fn new(plan: Arc<Plan>) -> Self {
         let rows = 0..plan.rows;
         Self {
@@ -171,13 +175,16 @@ impl Explore {
             }
             debug_assert!(open);
             if let Some(slot) = refine.take() {
-                let plan = finer(&visit.plan, &slot, true)?;
-                if plan.rows < visit.plan.rows {
-                    // The other addresses hold no rows.
-                    self.rows.end = self.rows.end.min(visit.base + plan.rows);
-                    *known = Arc::new(known.clip(visit.base..visit.base + plan.rows));
+                let finer = visit.refined(&slot, true)?;
+                if shared.is_limited() && finer.plan.shape.is_some() {
+                    shared.ledger.opened(finer.plan.rows);
                 }
-                *visit = Visit::new(plan, visit.base, 0, &visit.holds);
+                if finer.plan.rows < visit.plan.rows {
+                    // The other addresses hold no rows.
+                    self.rows.end = self.rows.end.min(finer.end());
+                    *known = Arc::new(known.clip(finer.rows()));
+                }
+                *visit = finer;
                 continue;
             }
             match visit.plan.shape.as_ref().unwrap() {
@@ -314,16 +321,6 @@ impl Explored {
 
 fn drive(wants: &Wants, at: u64, shared: &Shared) -> VortexResult<Drive> {
     shared.drive(wants.iter().map(|(slot, class)| (slot, *class)), at, Until::Done)
-}
-
-/// The refinement of a node. One without a shape may turn out to have fewer rows, unless it shares them
-/// with other columns.
-fn finer(plan: &Plan, slot: &Slot, may_shrink: bool) -> VortexResult<Arc<Plan>> {
-    let finer = slot.typed::<Arc<Plan>>()?;
-    let fits = finer.rows == plan.rows || may_shrink && plan.shape.is_none() && finer.rows < plan.rows;
-    vortex_ensure!(fits, "refinement changed {} rows to {}", plan.rows, finer.rows);
-    vortex_ensure!(finer.dtype == plan.dtype, "refinement changed the type from {} to {}", plan.dtype, finer.dtype);
-    Ok(Arc::clone(&finer))
 }
 
 /// Walks the demanded columns of one struct side by side.
@@ -728,9 +725,9 @@ impl Column {
                     let class = if coarse.is_some() { Class::Evidence } else { Class::Required };
                     seen.wants.push((Arc::clone(slot), class));
                 } else if open {
-                    match finer(&visit.plan, slot, false) {
-                        Ok(plan) => {
-                            (*visit, *refine) = (Visit::new(plan, visit.base, visit.depth, &visit.holds), None);
+                    match visit.refined(slot, false) {
+                        Ok(finer) => {
+                            (*visit, *refine) = (finer, None);
                             continue;
                         }
                         // The leaf can be read as it is.
