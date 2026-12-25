@@ -188,12 +188,15 @@ impl SingleColumnRowGroup<'_> {
             };
 
             let (encoded, page_valid) = DefLevelSplitter::split_flat_page(&page, max_def_level)?;
-            append_dict_codes_from_page(
+            let (slice_offset, slice_len, mask) = plan.as_slice_and_mask(n);
+            append_dict_codes(
                 &encoded,
                 n,
                 &page_valid,
                 dict_ref.len(),
-                &plan,
+                slice_offset,
+                slice_len,
+                mask,
                 expected_count,
                 &mut codes,
                 &mut scratch,
@@ -252,24 +255,26 @@ impl SingleColumnRowGroup<'_> {
     }
 }
 
+/// Appends the codes of selected rows of one dictionary-encoded page. Null rows get code zero.
 #[expect(clippy::too_many_arguments)]
-fn append_dict_codes_from_page(
+pub fn append_dict_codes(
     encoded: &[u8],
     page_rows: usize,
     page_valid: &PageValidity,
     dict_len: usize,
-    plan: &PageSelectionPlan,
+    slice_offset: usize,
+    slice_len: usize,
+    mask: Option<&Mask>,
     expected_count: usize,
     codes: &mut BufferMut<u32>,
     scratch: &mut BufferMut<u32>,
     validity: &mut Option<BitBufferMut>,
 ) -> VortexResult<()> {
-    let selected = plan.selected_count(page_rows);
+    let selected = mask.map_or(slice_len, Mask::true_count);
     if selected == 0 {
         return Ok(());
     }
     let prior = codes.len();
-    let (slice_offset, slice_len, mask) = plan.as_slice_and_mask(page_rows);
 
     match page_valid {
         PageValidity::NonNullable(_) | PageValidity::AllValid(_) => {

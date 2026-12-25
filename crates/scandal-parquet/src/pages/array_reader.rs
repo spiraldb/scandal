@@ -826,7 +826,7 @@ pub(crate) fn fixed_size_binary_to_varbin(
 /// preservation + `PageAccumulator` / zero-copy `PLAIN`) with fallback to
 /// `parquet::arrow::array_reader` over [`SingleColumnRowGroup`].
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn try_decode_flat_column_via_array_reader(
+pub fn try_decode_flat_column_via_array_reader(
     allocator: &BufferAllocatorRef,
     col_meta: &Arc<ColumnChunkMetaData>,
     descr: &ColumnDescPtr,

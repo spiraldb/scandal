@@ -28,7 +28,7 @@ use super::{ParquetPageData, ParquetPageDict, ParquetPageDictInner};
 use crate::pages::{PageValidity, PlainDecoder};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PageLayout {
+pub enum PageLayout {
     NarrowInt32(PType),
     NarrowInt64(DecimalType),
     Fixed4,
@@ -39,7 +39,7 @@ pub(super) enum PageLayout {
 }
 
 impl PageLayout {
-    pub(super) fn classify(phys: PhysicalType, type_length: i32, dtype: &DType) -> Option<Self> {
+    pub fn classify(phys: PhysicalType, type_length: i32, dtype: &DType) -> Option<Self> {
         if let DType::Extension(ext) = dtype {
             return Self::classify(phys, type_length, ext.storage_dtype());
         }
@@ -90,7 +90,7 @@ impl PageLayout {
 
 #[inline]
 #[allow(deprecated)]
-pub(super) const fn is_supported_encoding(encoding: Encoding) -> bool {
+pub const fn is_supported_encoding(encoding: Encoding) -> bool {
     matches!(
         encoding,
         Encoding::PLAIN | Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
@@ -120,7 +120,7 @@ pub(super) fn empty_canonical(dtype: &DType) -> ArrayRef {
 /// Converts accumulated validity bits into a Vortex [`Validity`] strictly matching `dtype`'s
 /// nullability invariant (rejecting actual nulls in a `NonNullable` column and compacting
 /// all-valid bitmaps).
-pub(super) fn finalize_validity(
+pub fn finalize_validity(
     validity: Option<BitBufferMut>,
     dtype: &DType,
 ) -> VortexResult<Validity> {
@@ -150,7 +150,7 @@ pub(super) fn finalize_validity(
 /// Zero-copy fast path for a single contiguous aligned `PLAIN` fixed-width or `BOOLEAN` page
 /// (including `max_def_level == 1` single-present-run pages after `buf.slice(8..)`).
 #[expect(clippy::too_many_arguments)]
-pub(super) fn try_decode_single_plain_zero_copy(
+pub fn try_decode_single_plain_zero_copy(
     layout: PageLayout,
     payload: &Bytes,
     page_rows: usize,
@@ -208,7 +208,7 @@ pub(super) fn try_decode_single_plain_zero_copy(
 
 /// Single-pass multi-page accumulator eliminating `ChunkedArray::execute::<Canonical>()`
 /// double-copies, duplicate dictionary backing handles, and multi-page `PageBuffer` pinning.
-pub(super) struct PageAccumulator {
+pub struct PageAccumulator {
     layout: PageLayout,
     inner: AccumulatorInner,
     validity: Option<BitBufferMut>,
@@ -233,7 +233,7 @@ enum AccumulatorInner {
 }
 
 impl PageAccumulator {
-    pub(super) fn new(
+    pub fn new(
         layout: PageLayout,
         expected_count: usize,
         allocator: &BufferAllocatorRef,
@@ -301,7 +301,7 @@ impl PageAccumulator {
     /// accumulator's pre-sized output buffer.
     #[allow(deprecated)]
     #[expect(clippy::too_many_arguments)]
-    pub(super) fn append_page(
+    pub fn append_page(
         &mut self,
         payload: &Bytes,
         encoding: Encoding,
@@ -1266,7 +1266,7 @@ impl PageAccumulator {
         }
     }
 
-    pub(super) fn finish(
+    pub fn finish(
         self,
         dtype: &DType,
         explicit_validity: Option<Validity>,

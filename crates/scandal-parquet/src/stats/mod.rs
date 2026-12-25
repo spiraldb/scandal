@@ -101,7 +101,7 @@ impl ParquetStatsExtractor {
         )
     }
 
-    pub(crate) fn import_stat_bounds_array(
+    pub fn import_stat_bounds_array(
         arr: ArrowArrayRef,
         arrow_field: &Field,
         session: &VortexSession,
@@ -193,14 +193,14 @@ impl ParquetStatsExtractor {
         Some((leaves.start, arrow_field))
     }
 
-    pub(crate) fn is_float_column(col_descr: &ColumnDescriptor) -> bool {
+    pub fn is_float_column(col_descr: &ColumnDescriptor) -> bool {
         matches!(
             col_descr.physical_type(),
             PhysicalType::FLOAT | PhysicalType::DOUBLE
         ) || col_descr.logical_type_ref() == Some(&LogicalType::Float16)
     }
 
-    pub(crate) fn is_page_type_untruncated(col_descr: &ColumnDescriptor) -> bool {
+    pub fn is_page_type_untruncated(col_descr: &ColumnDescriptor) -> bool {
         matches!(
             col_descr.physical_type(),
             PhysicalType::BOOLEAN

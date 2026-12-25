@@ -108,3 +108,112 @@ Simplifications
 - `Batch` needs a gapless sequence number: `start` ascends, but a host with several threads cannot tell whether an earlier batch is still in another thread's hands. Not added, because `tests/sim/driver.rs` builds `Batch` by its fields and T2 may not edit it.
 - Deviations: two pools instead of one runway sum, since what tasks are still exploring for reaches the link a round trip later; speculative bytes do not count against exploring; under a limit exploring also stops when expected survivors exceed what is missing by a quarter; the target no longer shrinks when bytes are discarded; bandwidth is a lifetime maximum, not a windowed one.
 - Limits: no worker position hint. Conditions over two fields are proven only by evidence that covers both. The memory limit uses compressed sizes until a leaf is opened, and excludes cells. `take_reads` evaluates zone tables when a bound tightens. `leaves_reopened` counts in debug builds only.
+
+### T6
+
+Built `crates/scandal-next-parquet` (1,020 lines in `src`), a random differential test against parquet-rs, and `examples/compare`, which runs one query on either engine over real files. `crates/scandal-next/src` is unchanged.
+
+**Gate as written: not met.** Rows are identical. Instructions are lower or within 1.4%. Reads are lower or equal except on four point lookups and narrow ranges. Bytes are worse on 15 of 21 cases, by up to 29%, all explained below. With several workers the core sometimes fails a correct scan, and it is up to twice as slow in wall time on chunks of 1M rows. Both have a tested change of one or two lines, in a scratch copy only.
+
+#### Results
+
+Old / new. Suffix `.p` is `hits_paged.parquet`, which has a page index; `hits_*` without it is `hits_0.parquet`, which has none. `li`, `q1`, `q6` and `one` read lineitem, `cb` reads `clickbench_10m`. Reads and bytes: one worker that also does the reads, footer included; repeats differ by a few reads at most because lookahead follows the clock. Instructions: callgrind, millions. Milliseconds: median [quartiles] of 15, warm cache, with 4 reader threads for 1 worker and 8 for 8.
+
+| Case | Reads | Bytes | | Instructions | | ms, 1 worker | ms, 8 workers |
+|---|---|---|---|---|---|---|---|
+| one | 148 / 100 | 41,410,551 / 41,416,012 | +0.01% | 1013.5 / 910.3 | -10.2% | 145.9 [144.3-147.2] / 141.0 [137.5-145.2] | 25.0 [23.6-25.7] / 23.9 [22.2-24.6] |
+| q6 | 344 / 218 | 48,581,835 / 48,589,956 | +0.02% | 1122.7 / 1066.9 | -5.0% | 177.8 [176.2-179.2] / 176.8 [173.4-178.7] | 32.2 [31.5-33.3] / 29.8 [28.6-31.4] |
+| q1 | 491 / 100 | 52,756,993 / 52,762,454 | +0.01% | 2085.7 / 1652.4 | -20.8% | 462.5 [448.7-516.0] / 449.0 [442.3-474.1] | 73.2 [70.3-74.8] / 74.4 [72.2-76.6] |
+| li_full | 148 / 148 | 43,981,998 / 43,981,998 | +0.00% | 1177.2 / 1179.3 | +0.2% | 258.6 [245.6-265.7] / 294.1 [275.7-301.7] | 38.9 [36.5-41.4] / 45.2 [43.1-46.3] |
+| li_point | 6 / 7 | 1,066,758 / 1,361,703 | +27.65% | 36.3 / 29.2 | -19.7% | 5.6 [5.4-5.9] / 5.3 [5.1-5.4] | 5.8 [5.6-6.1] / 5.8 [5.6-6.0] |
+| cb_range | 8 / 9 | 677,590 / 685,965 | +1.24% | 35.2 / 27.4 | -22.1% | 5.3 [5.2-5.6] / 4.8 [4.6-5.0] | 4.5 [4.3-5.1] / 4.3 [4.2-4.5] |
+| cb_user | 331 / 298 | 6,849,759 / 7,172,503 | +4.71% | 791.0 / 760.7 | -3.8% | 104.7 [102.9-106.6] / 96.5 [94.3-97.7] | 17.9 [17.4-18.5] / 16.7 [16.2-17.5] |
+| cb_like | 151 / 20 | 18,549,428 / 17,297,468 | -6.75% | 5042.7 / 5037.2 | -0.1% | 573.9 [566.6-584.8] / 602.7 [595.0-618.1] | 89.4 [87.1-91.9] / 133.2 [129.4-141.1] |
+| cb_full | 252 / 27 | 22,354,519 / 22,349,127 | -0.02% | 2763.1 / 2741.8 | -0.8% | 289.2 [282.7-297.7] / 338.9 [326.5-347.0] | 44.4 [43.3-46.4] / 92.0 [86.0-94.0] |
+| hits_counter | 22 / 20 | 19,109,849 / 19,151,846 | +0.22% | 363.2 / 331.4 | -8.8% | 72.1 [70.8-73.6] / 68.2 [66.9-68.6] | 25.4 [24.5-27.2] / 23.1 [22.7-24.2] |
+| hits_counter.p | 96 / 61 | 22,299,994 / 22,901,757 | +2.70% | 702.4 / 667.2 | -5.0% | 106.0 [98.9-108.1] / 110.3 [102.8-110.9] | 20.7 [20.2-21.1] / 22.9 [22.4-24.8] |
+| hits_user | 6 / 7 | 1,859,429 / 2,404,520 | +29.31% | 30.3 / 23.5 | -22.4% | 5.3 [5.1-5.4] / 4.9 [4.8-5.1] | 4.6 [4.4-4.8] / 4.3 [4.2-4.4] |
+| hits_user.p | 24 / 38 | 5,670,205 / 6,280,567 | +10.76% | 33.5 / 34.0 | +1.4% | 7.5 [7.2-8.1] / 10.1 [9.7-10.6] | 4.3 [4.3-4.6] / 9.7 [8.8-10.2] |
+| hits_like | 18 / 17 | 19,976,111 / 19,990,577 | +0.07% | 440.9 / 421.9 | -4.3% | 87.6 [86.0-94.3] / 87.9 [86.3-93.9] | 22.1 [21.2-23.0] / 21.9 [20.7-22.5] |
+| hits_like.p | 196 / 75 | 92,677,686 / 93,014,346 | +0.36% | 3419.0 / 3424.3 | +0.2% | 497.8 [488.6-533.5] / 534.5 [485.7-542.6] | 76.1 [75.0-79.4] / 78.6 [78.1-81.4] |
+| hits_phrase | 19 / 19 | 2,407,308 / 2,407,308 | +0.00% | 79.1 / 54.0 | -31.7% | 14.3 [14.0-14.6] / 11.8 [11.4-12.2] | 4.7 [4.5-5.2] / 3.9 [3.8-4.1] |
+| hits_phrase.p | 91 / 68 | 30,856,698 / 31,030,006 | +0.56% | 1088.0 / 1031.5 | -5.2% | 160.4 [158.8-163.4] / 153.6 [151.1-154.9] | 29.7 [28.4-30.5] / 31.7 [31.0-33.8] |
+| hits_adv | 19 / 19 | 1,140,558 / 1,140,558 | +0.00% | 36.1 / 28.6 | -20.7% | 7.8 [7.5-8.2] / 6.7 [6.6-6.9] | 3.2 [3.1-3.4] / 3.0 [2.8-3.2] |
+| hits_adv.p | 164 / 75 | 1,861,074 / 2,251,955 | +21.00% | 108.3 / 66.4 | -38.7% | 20.0 [19.9-20.5] / 15.8 [15.5-16.0] | 6.1 [5.7-6.3] / 6.5 [6.4-6.9] |
+| hits_full | 37 / 36 | 27,601,853 / 27,634,018 | +0.12% | 395.5 / 385.6 | -2.5% | 82.6 [74.0-84.8] / 84.6 [74.1-86.8] | 20.6 [20.1-22.1] / 20.7 [20.1-22.2] |
+| hits_full.p | 295 / 102 | 144,507,570 / 122,717,703 | -15.08% | 2956.5 / 2948.3 | -0.3% | 430.8 [422.7-433.4] / 451.6 [440.4-461.1] | 63.8 [63.1-65.2] / 70.6 [70.2-75.0] |
+
+Wall times come from a scratch build with the race fix below, since the unfixed core aborts. Load average was about 3 on 32 cores.
+
+`clickbench_10m.parquet` is synthetic. It has no CounterID or EventDate and no URL containing `google`, so those queries run on real ClickBench partitions.
+
+#### Same work on both sides
+
+- One binary, allocator, session, host loop, reader pool and `LocalFileDriver::read_at`. Reads and bytes are counted at the pread.
+- The same bound filter and the same projected columns in file order. Every batch of either engine is executed to `RecursiveCanonical` inside the measured region, so output encodings do not matter.
+- The old engine is configured as the DataFusion integration does: `IoLimits::nvme`, `expected_workers`, predicate timing, unordered.
+- Rows: an order-independent hash of every row, equal for old, new and parquet-rs on all 21 cases with one worker, and for old and the race-fixed new engine with 8. The differential test compares ordered rows exactly: 4,000 files and 16,000 queries (6,298 selective, 404 refined to pages, 1,516 on other encodings).
+
+#### Where the new engine is worse
+
+Checked by comparing the read traces range by range (`target/logs/overlap.log`).
+
+| Case | Excess | Cause | Where |
+|---|---|---|---|
+| hits_user, li_point | 545,091 and 294,945 bytes, one read each | Output column read before the filter finished. Before anything is measured `useful` is one half and a round trip is worth 4 MiB, so the first speculation is always taken | Core, policy stage 6 |
+| cb_user, cb_range, hits_counter, hits_like, hits_full | 8 to 323 KB | Equal to `bytes_wasted`: gaps bridged under `MAX_GAP`, and speculation. Reads mostly fall | Core, coalescing |
+| hits_counter.p, hits_adv.p | 602 and 382 KB | Bridged gaps for 36% and 54% fewer reads; on hits_counter.p also 70 KB read twice | Core, coalescing |
+| hits_user.p | 14 reads, 610 KB, 1.4% instructions | The old engine reads a dictionary, finds the key absent and stops. Without that proof the new one was at 43 reads and +10% instructions. `membership.rs` supplies it, but the core declines it for many row groups | Design and core, see below |
+| hits_like.p, hits_phrase.p, one, q1, q6 | 5 to 337 KB | A dictionary read as evidence is read again inside the whole-chunk leaf. Without `membership.rs`, q1, q6 and `one` read exactly the old bytes | Design |
+| cb_full, cb_like (wall time) | 107% and 49% at 8 workers | 10 batches of up to 1M rows instead of 70 to 140. Instructions are equal | Core, `explore.rs` |
+| li_full (wall time) | 14 to 16% | Same reads, bytes, batches and instructions. 30K page faults a run against 7K, and twice the peak memory. Not traced further | Probably core, lookahead memory |
+| hits_user.p (wall time) | 123% at 8 workers, 5 ms | 1,382 voluntary switches a run against 300, and more dependent reads | Core, wakeups |
+
+#### Core problems
+
+1. **A race fails correct scans.** `Shared::run` in `resolve.rs` sets `slot.outcome` before it takes the reads lock. `drive` first sees the slot running elsewhere, then on its second pass sees it done, subscribes to nothing and returns "a cell needs its own value". `hits_adv` on the paged file with 8 workers failed after 1, 14 and 2 runs. Setting the outcome under the lock gave 4,500 runs without a failure.
+2. **Batches ignore rows when a leaf is large.** A refine that costs nothing is declined unless the chunk exceeds `BATCH_BYTES` compressed, and a batch is never cut inside a leaf. Also refining chunks of more than 131,072 rows brought cb_full at 8 workers from +99% to +2% and cb_like from +44% to -2%. It also raised reads from 24 to 621 and from 19 to 741, against 437 and 301 for the old engine, so neighbouring pages then need coalescing. A chunk without a page index still cannot be split.
+3. **Peak memory.** cb_full at 8 workers: 454 MB resident against 67 MB, from the same large batches.
+4. **Evidence is charged in full** even when the same cell is an input of the leaves it guards, so dictionary evidence is declined when it would cost only a round trip.
+
+#### Where the types do not fit
+
+- **`Evidence::Index` cannot express "all values are in this set" without copying core rules.** `probe` returns a cell whose parser has no `ExecutionCtx` and no owned `Condition`, and `Condition` does not say whether it can fail. `membership.rs` therefore evaluates the expression itself, with its own null and fallibility handling. An `Evidence::Values(field -> Cell<ArrayRef>)` evaluated by the core would remove that.
+- A whole-chunk leaf contains the dictionary's bytes, and nothing says that the two overlap.
+- A scan needs the dtype and compiled conditions before it opens, so the host must resolve the footer cell. The core has no resolver outside a scan; the harness has its own.
+- `decode` is not told whether it decodes for a filter or for output. The reader returns a `DictArray` when the dictionary is no longer than the selection. Expanding instead cost 27% more instructions on q1.
+- A cell can say "no value" only by failing.
+- As T3 found, nothing tells a pump that reads were registered.
+
+#### Lines of code
+
+1,020 lines, against about 8,950 non-test lines in the parts of `scandal-parquet` that do the same job: builder, lazy format, refinement, leaves, page streams, caches, statistics. That part also covers nested columns, sorted probes and shredded data, so the ratio flatters the new reader. Page decoding is shared and not counted. The core is 3,612 lines.
+
+#### Changes to `scandal-parquet`
+
+Wider visibility in `chunk.rs`, `pages/array_reader.rs`, `pages/dict.rs`, `pages/vortex_page/{mod,decode}.rs` and `stats/mod.rs`. New `FastPageDecompressor::page_head`. `append_dict_codes` in `dict_array.rs` takes a slice and a mask instead of a plan. Its tests and those of `scandal-next` pass.
+
+#### Commands
+
+```sh
+export CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=/mnt/nvme/scandal-next-parquet/target
+SCANDAL_SEED=5000 SCANDAL_CASE_COUNT=4000 cargo test -p scandal-next-parquet --test differential -- --nocapture
+CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release -p scandal-next-parquet --examples
+H=/mnt/nvme/clickbench_partitioned/parquet
+target/release/examples/rewrite target/data/hits_paged.parquet 8192 index WatchID,EventTime,EventDate,CounterID,RegionID,UserID,URL,IsRefresh,SearchPhrase,AdvEngineID $H/hits_0.parquet $H/hits_1.parquet $H/hits_42.parquet $H/hits_57.parquet
+C=target/release/examples/compare
+$C FILE CASE --engine old,new,arrow --check       # rows
+$C FILE CASE --engine new --trace                 # reads and bytes
+$C FILE CASE --workers 8 --io 8 --reps 15         # wall time, engines alternate
+valgrind --tool=callgrind --collect-atstart=no --toggle-collect='compare::once' $C FILE CASE --engine new
+$C target/data/hits_paged.parquet hits_adv --engine new --workers 8 --io 8 --reps 1500   # the race
+```
+
+Files and cases are in `target/tools/list`, logs in `target/logs`, the scratch copy with the two trial changes in `target/race/src` (`BY_ROWS=1` enables the second).
+
+#### Not run
+
+- `perf stat`: `perf_event_paranoid` is 4. Callgrind counts user instructions of one run and takes the AVX2 paths, not AVX-512.
+- Bloom filters: not implemented, and no file at hand has any. Object storage, cold cache, ordered output, limits and dynamic conditions on real files.
+- The random test drives the scan from one thread, so it cannot find races.
+- Nested columns, deletes and aggregates are out of scope. Reading a nested column fails with an error that names it, which is tested.
