@@ -323,10 +323,7 @@ pub(crate) fn table_scan_init_global(
             },
         }
     };
-    // DuckDB executes `SELECT COUNT(*) FROM t` as a zero-column projection rather
-    // than a pushed aggregate. When every file is resident with an exact row count
-    // and no filter or row restriction applies, emit empty chunks directly from the
-    // cached metadata without touching data pages or spinning up worker threads.
+    // A zero-column scan needs the live count, including any committed deletes.
     let empty_projection_rows = if global.aggregates.is_empty()
         && global.filter.filter.is_none()
         && global.filter.row_range.is_none()
@@ -335,7 +332,7 @@ pub(crate) fn table_scan_init_global(
             .as_struct_fields_opt()
             .is_some_and(|s| s.nfields() == 0)
         && let Root::Snapshot(root) = &plan.root
-        && let Some(exact_rows) = root.row_domain().exact_rows()
+        && let Some(exact_rows) = Cardinality::of(root).exact_rows()
     {
         let rows = output_limit.map_or(exact_rows, |limit| exact_rows.min(limit));
         Some(AtomicU64::new(rows))
