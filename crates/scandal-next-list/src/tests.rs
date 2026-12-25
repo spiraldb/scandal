@@ -1,5 +1,8 @@
 use super::*;
 
+mod differential;
+mod composition;
+
 #[test]
 fn empty_slice_at_nonzero_base() -> Result<(), Error> {
     let result = Mapping::Offsets(&[8i32, 8, 8]).resolve(&RowSet::from_range(0..2), None, 10)?;
