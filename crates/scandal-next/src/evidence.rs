@@ -89,6 +89,8 @@ impl Later {
 
 pub struct Visit {
     pub plan: Arc<Plan>,
+    /// Keep the refinement charged as long as we can still visit its children.
+    source: Option<Arc<Slot>>,
     pub base: u64,
     /// Steps from the root down to it: one for each field, and one for the validity of a struct.
     pub depth: usize,
@@ -131,9 +133,20 @@ impl Ask<'_> {
 pub struct Seen { pub findings: Vec<Finding>, pub later: Later, pub wants: Wants }
 
 impl Visit {
-    pub fn new(plan: Arc<Plan>, base: u64, depth: usize) -> Self { Self { plan, base, depth, stage: Stage::Fresh } }
+    pub fn new(plan: Arc<Plan>, base: u64, depth: usize) -> Self { Self { plan, source: None, base, depth, stage: Stage::Fresh } }
+    /// The refinement of the node. One without a shape may turn out to have fewer rows, unless it
+    /// shares them with other columns.
+    pub fn refined(&self, slot: &Arc<Slot>, may_shrink: bool) -> VortexResult<Self> {
+        let plan = Arc::clone(&*slot.typed::<Arc<Plan>>()?);
+        let fits = plan.rows == self.plan.rows || may_shrink && self.plan.shape.is_none() && plan.rows < self.plan.rows;
+        vortex_ensure!(fits, "refinement changed {} rows to {}", self.plan.rows, plan.rows);
+        vortex_ensure!(plan.dtype == self.plan.dtype, "refinement changed the type from {} to {}", self.plan.dtype, plan.dtype);
+        Ok(Self { source: Some(Arc::clone(slot)), ..Self::new(plan, self.base, self.depth) })
+    }
     /// The same node, with its evidence already applied.
-    pub fn remainder(&self) -> Self { Self { plan: Arc::clone(&self.plan), base: self.base, depth: self.depth, stage: Stage::Open } }
+    pub fn remainder(&self) -> Self {
+        Self { source: self.source.clone(), stage: Stage::Open, ..Self::new(Arc::clone(&self.plan), self.base, self.depth) }
+    }
     /// Where the node keeps a field. None if it is not there or another column asks for it.
     fn path<'a>(&self, ask: &Ask, field: &'a Path) -> Option<&'a FieldPath> {
         ask.column.is_none_or(|column| column == field).then(|| field.get(self.depth..))?

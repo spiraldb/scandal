@@ -185,6 +185,7 @@ pub struct Toy {
     catalog: Vec<Vec<u8>>,
     /// Largest row group in bytes, for judging the memory limit.
     pub largest_group: u64,
+    pub largest_file_metadata: u64,
 }
 
 // ---- words
@@ -351,7 +352,7 @@ impl Toy {
             .collect();
         let null_roots = options.null_roots.then(|| (0..table.rows).map(|_| rng.one_in(6)).collect());
         let (mut objects, mut footers) = (vec![], vec![]);
-        let (mut start, mut largest_group) = (0, 0);
+        let (mut start, mut largest_group, mut largest_file_metadata) = (0, 0, 0);
         for (file, &rows) in options.file_rows.iter().enumerate() {
             let mut object = Object::default();
             let mut footer = Out::default();
@@ -378,6 +379,7 @@ impl Toy {
                 }
                 largest_group = largest_group.max(object.len - before);
             }
+            let metadata = object.len;
             for (field, o) in options.columns.iter().enumerate() {
                 let mut body = Out::default();
                 for range in &bounds {
@@ -388,6 +390,8 @@ impl Toy {
             }
             let file_deletes = if options.deletes_on_groups { Place::Absent } else { options.deletes };
             place(&mut footer, &mut object, file_deletes, runs(&deleted[start..start + rows]));
+            let end = if options.open[file] { object.len } else { object.len + footer.0.len() as u64 };
+            largest_file_metadata = largest_file_metadata.max(end - metadata);
             footers.push(object.push(footer.0, 0));
             objects.push(object);
             start += rows;
@@ -403,7 +407,7 @@ impl Toy {
             body.0
         });
         let catalog = catalog.collect();
-        Self { options, objects, footers, deleted, null_roots, catalog, largest_group }
+        Self { options, objects, footers, deleted, null_roots, catalog, largest_group, largest_file_metadata }
     }
 
     /// Whether a read covers the footer of its file.
