@@ -219,7 +219,7 @@ MALLOC_MMAP_THRESHOLD_=1000000000 MALLOC_TRIM_THRESHOLD_=100000000000 cargo test
 - After the last change: crate tests pass (14 and 5), the oracle passes on 10,000 seeds in the debug build and 20,000 others in release, `four_threads_agree` passes 30 more times. No Loom model covers the wake.
 ### T6
 
-Built `crates/scandal-next-parquet` (1,020 lines in `src`), a random differential test against parquet-rs, and `examples/compare`, which runs one query on either engine over real files. `crates/scandal-next/src` is unchanged.
+Built `crates/scandal-next-parquet` (1,020 lines in `src`), a random differential test against parquet-rs, and `crates/scandal-next-compare`, which runs one query on either engine over real files. `crates/scandal-next/src` is unchanged.
 
 **Gate as written: not met.** Rows are identical. Instructions are lower or within 1.4%. Reads are lower or equal except on four point lookups and narrow ranges. Bytes are worse on 15 of 21 cases, by up to 29%, all explained below. With several workers the core sometimes fails a correct scan, and it is up to twice as slow in wall time on chunks of 1M rows. Both have a tested change of one or two lines, in a scratch copy only.
 
@@ -306,10 +306,10 @@ Wider visibility in `chunk.rs`, `pages/array_reader.rs`, `pages/dict.rs`, `pages
 ```sh
 export CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=/mnt/nvme/scandal-next-parquet/target
 SCANDAL_SEED=5000 SCANDAL_CASE_COUNT=4000 cargo test -p scandal-next-parquet --test differential -- --nocapture
-CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release -p scandal-next-parquet --examples
+CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release -p scandal-next-parquet -p scandal-next-compare --examples --bins
 H=/mnt/nvme/clickbench_partitioned/parquet
 target/release/examples/rewrite target/data/hits_paged.parquet 8192 index WatchID,EventTime,EventDate,CounterID,RegionID,UserID,URL,IsRefresh,SearchPhrase,AdvEngineID $H/hits_0.parquet $H/hits_1.parquet $H/hits_42.parquet $H/hits_57.parquet
-C=target/release/examples/compare
+C=target/release/compare
 $C FILE CASE --engine old,new,arrow --check       # rows
 $C FILE CASE --engine new --trace                 # reads and bytes
 $C FILE CASE --workers 8 --io 8 --reps 15         # wall time, engines alternate
@@ -716,7 +716,7 @@ With 16 KiB blocks, 17% of the bytes in the differential test were read twice. T
 
 - New reader: 582 lines, tests 357. The comparable parts of `scandal-duckdb-format` (discovery, metadata, lazy, plan, stats, format, without tests) are 2,343. Not the same scope: the old ones include resource accounting and host-facing API. Both use the same parsers and decoders.
 - `scandal-duckdb-format`: 275 lines added. Wider visibility, deletes of a row group parsed on request, the list of shared blocks from the free list, and string decoding divided so that overflow starts and dictionaries are available on their own.
-- `scandal-next-parquet/examples/compare`: `--table`, the DuckDB readers and the cases above.
+- `scandal-next-compare`: `--table`, the DuckDB readers and the cases above.
 
 #### Not run
 
@@ -784,13 +784,13 @@ Old / new. `lineitem_sf1` for the first six, `lineitem_sf1_orderkey` for the poi
 #### Changes elsewhere
 
 - `scandal-vortex`: `VortexZoneTable` with `new` and `proof_column`, and `path_stats` and `physical_column_stats` of `VortexFileZoneSource`, are public.
-- `scandal-next-parquet`: `examples/compare` picks the readers by file name, and has the Vortex cases. The random columns, predicates and scan loop of the differential test are in `tests/common`, which both readers use.
+- `scandal-next-compare` picks the readers by file name, and has the Vortex cases. The random columns, predicates and scan loop of the differential test are in `scandal-next-parquet/tests/common`, which both readers use.
 
 #### Commands
 
 ```sh
-C=target/release/examples/compare; D=/home/ngates/git/scandal/target/bench-data
-cargo build --release -p scandal-next-parquet --example compare
+C=target/release/compare; D=/home/ngates/git/scandal/target/bench-data
+cargo build --release -p scandal-next-compare
 $C $D/lineitem_sf1.vortex q6 --check
 $C $D/lineitem_sf1.vortex q6 --workers 8 --io 8 --reps 25
 SCANDAL_SEED=1000 SCANDAL_CASE_COUNT=4000 cargo test --release -p scandal-next-vortex --test differential -- --nocapture

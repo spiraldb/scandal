@@ -25,16 +25,8 @@ vortex-session = { workspace = true }
 
 [dev-dependencies]
 arrow-row = { workspace = true }
-parking_lot = { workspace = true }
-scandal-duckdb-format = { workspace = true }
-scandal-next-duckdb = { path = "../scandal-next-duckdb" }
-scandal-next-vortex = { path = "../scandal-next-vortex" }
-scandal-vortex = { workspace = true }
 vortex-arrow = { workspace = true }
 vortex-expr = { workspace = true }
-vortex-file = { workspace = true }
-vortex-functions = { workspace = true }
-vortex-temporal = { workspace = true }
 
 [lints]
 workspace = true

@@ -6602,6 +6602,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "scandal-next-compare"
+version = "0.1.0"
+dependencies = [
+ "arrow-array 60.2.0",
+ "arrow-cast 60.2.0",
+ "arrow-row 60.2.0",
+ "arrow-schema 60.2.0",
+ "parking_lot 0.12.5",
+ "parquet",
+ "scandal",
+ "scandal-duckdb-format",
+ "scandal-next",
+ "scandal-next-duckdb",
+ "scandal-next-parquet",
+ "scandal-next-vortex",
+ "scandal-parquet",
+ "scandal-vortex",
+ "vortex-array",
+ "vortex-arrow",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-file",
+ "vortex-functions",
+ "vortex-session",
+]
+
+[[package]]
 name = "scandal-next-duckdb"
 version = "0.1.0"
 dependencies = [
@@ -6635,26 +6663,18 @@ dependencies = [
  "arrow-schema 60.2.0",
  "arrow-select 60.2.0",
  "bytes",
- "parking_lot 0.12.5",
  "parquet",
  "scandal",
- "scandal-duckdb-format",
  "scandal-next",
- "scandal-next-duckdb",
- "scandal-next-vortex",
  "scandal-parquet",
- "scandal-vortex",
  "smallvec",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
  "vortex-error",
  "vortex-expr",
- "vortex-file",
- "vortex-functions",
  "vortex-mask",
  "vortex-session",
- "vortex-temporal",
 ]
 
 [[package]]
