@@ -87,7 +87,7 @@ fn finish(reads: &Arc<Reads>, slot: &Arc<Slot>, mut fail: impl FnMut() -> bool) 
 }
 
 /// A leaf that takes one value, asked for up front or only when it is opened.
-fn taking(cell: &Cell<ByteBuffer>, likely: bool) -> Arc<Plan> {
+fn taking(cell: &Cell<ByteBuffer>, likely: bool) -> Arc<ColumnPlan> {
     /// Keeps the value it was given.
     struct Keep(Need);
     impl ErasedCodec for Keep {

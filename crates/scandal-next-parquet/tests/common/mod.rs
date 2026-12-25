@@ -199,7 +199,7 @@ fn load(rng: &mut Rng, open: Open, file: &Bytes, session: &VortexSession) -> Vor
     resolve(&root, file, rng, session)
 }
 
-pub fn resolve(root: &Cell<Arc<Plan>>, file: &Bytes, rng: &mut Rng, session: &VortexSession) -> VortexResult<Arc<Plan>> {
+pub fn resolve<const R: bool>(root: &Cell<Arc<Plan<R>>>, file: &Bytes, rng: &mut Rng, session: &VortexSession) -> VortexResult<Arc<Plan<R>>> {
     let loading = Scan::load(root, Config::new(session.clone()));
     drive(|_| {}, rng, &loading, std::slice::from_ref(file))?;
     Ok(Arc::clone(&*loading.value(root).expect("a loaded plan")))

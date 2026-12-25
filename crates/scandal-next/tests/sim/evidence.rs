@@ -83,12 +83,12 @@ pub fn check(seed: u64, session: &VortexSession) {
     let wrap = |plan| {
         let plan = Arc::new(plan);
         if !below { return plan }
-        Arc::new(Plan::concat(field_dtype(A), vec![rows].into(), Children::resident(vec![plan])).unwrap())
+        Arc::new(Plan::concat(field_dtype(A), vec![plan]).unwrap())
     };
     let dtype = DType::Struct(StructFields::new(FieldNames::from(["a", "b"]), vec![field_dtype(A); 2]), Nullability::NonNullable);
     let passes = |field| compare_with_mode(CompareOperator::Gte, CompareMode::TOTAL_ORDER, col(field), lit(0_i64));
     let filter = and(passes("a"), passes("b")).bind(&dtype).unwrap();
-    let plan = Plan::structure(rows, dtype, Children::resident(vec![wrap(a_plan), wrap(b_plan)]), None, None);
+    let plan = Plan::structure(rows, dtype, Children::resident(vec![wrap(a_plan), wrap(b_plan)]), None).unwrap();
     let projection = project.then(|| FieldOrdinal(0).into()).into_iter().collect();
     let query = Query { filter: Some(filter), projection, ordered: true, wanted: Wanted::All };
     let config = Config::new(session.clone());

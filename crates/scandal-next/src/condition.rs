@@ -33,6 +33,7 @@ use vortex_buffer::BufferAllocatorRef;
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_functions::dynamic::DynamicComparison;
 use vortex_functions::dynamic_expression::DynamicExpression;
+use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
 use vortex_functions::is_null::IsNull;
 use vortex_mask::{AllOr, Mask};
 use vortex_session::VortexSession;
@@ -116,10 +117,11 @@ impl Conditions {
         advice: &[Advice],
         session: &VortexSession,
     ) -> VortexResult<Self> {
-        Self::bind(&mut Fields::new(root_dtype), filter, advice, session)
+        Self::bind(&mut Fields::new(root_dtype), filter, advice, session).map(|(conditions, _)| conditions)
     }
 
-    pub(crate) fn bind(schema: &mut Fields, filter: Option<&BoundExpression>, advice: &[Advice], session: &VortexSession) -> VortexResult<Self> {
+    pub(crate) fn bind(schema: &mut Fields, filter: Option<&BoundExpression>, advice: &[Advice], session: &VortexSession) -> VortexResult<(Self, usize)> {
+        let mut demanded = schema.columns.len();
         let root_dtype = schema.root.dtype.clone();
         vortex_ensure!(root_dtype.is_struct(), "conditions need a struct root");
         if let Some(filter) = filter {
@@ -132,8 +134,9 @@ impl Conditions {
                 let id = ConditionId(u32::try_from(conditions.len())?);
                 conditions.push(Condition::compile(id, schema, expr, is_advice, session)?);
             }
+            if !is_advice { demanded = schema.columns.len(); }
         }
-        Ok(Self(conditions))
+        Ok((Self(conditions), demanded))
     }
 
     pub fn iter(&self) -> std::slice::Iter<'_, Condition> {
@@ -166,7 +169,7 @@ impl Condition {
         vortex_ensure!(is_advice || updates.is_none(), "a filter must not change, and may be given as advice instead: {expr}");
         let generation = updates.as_ref().map_or(0, DynamicExprUpdates::version);
         let fields = fields_read(schema, &expr)?;
-        let validity_only = expr.is::<IsNull>() && expr.child(0).dtype().is_struct()
+        let validity_only = (expr.is::<IsNull>() || expr.is::<IsNotNull>()) && expr.child(0).dtype().is_struct()
             && fields.iter().any(|field| field.matches(expr.child(0)));
         let input = schema.input(&fields, validity_only)?;
         Ok(Self {

@@ -145,6 +145,6 @@ fn fragment(
         };
         Ok(Arc::new(plan))
     });
-    let plan = Plan::structure(rows, dtype.clone(), fields, None, deletes);
+    let plan = Plan::group(rows, dtype.clone(), fields, deletes)?;
     Ok(held.iter().fold(plan, |plan, footer| plan.holding(footer)))
 }

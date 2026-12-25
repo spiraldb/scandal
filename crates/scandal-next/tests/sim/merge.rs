@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 
 use scandal::kernel::{DuplicateKeyPolicy, LoserTree};
 use scandal::session::new_scan_session;
-use scandal_next::plan::{Children, Plan, Shape as Node};
+use scandal_next::plan::{Plan, Shape as Node};
 use vortex_array::dtype::{DType, Nullability, StructFields};
 use vortex_session::VortexSession;
 
@@ -56,13 +56,13 @@ impl Run {
         let Node::Concat { row_ends, .. } = plan.shape() else { unreachable!() };
         let groups = Arc::clone(&plan);
         let schema = dtype.clone();
-        let children = Children::new(move |i| {
+        let children = move |i| {
             let group = groups.get(i)?;
             let Node::Struct { fields, deletes, .. } = group.shape() else { unreachable!() };
-            let projected = Plan::structure(group.rows(), schema.clone(), fields.clone(), None, deletes.clone());
+            let projected = Plan::group(group.rows(), schema.clone(), fields.clone(), deletes.clone()).unwrap();
             Ok(Arc::new(group.evidence().iter().cloned().fold(projected, Plan::with_evidence)))
-        });
-        let root = Plan::concat(dtype, row_ends.clone(), children).unwrap();
+        };
+        let root = Plan::lazy(dtype, row_ends.clone(), children).unwrap();
         let root = plan.evidence().iter().cloned().fold(root, Plan::with_evidence);
         let bounds = rows.chunks(GROUP).map(|g| (g[0].0, g.last().unwrap().0)).collect();
         Self { toy, probe, plan: Arc::new(root), bounds, rows }
@@ -221,8 +221,8 @@ impl Host {
                     // Only rebase group ends. The scan still visits children on demand.
                     let ends = row_ends[start..group[i]].iter().map(|n| n - base).collect();
                     let groups = run.plan.clone();
-                    let subset = Children::new(move |g| groups.get(start + g));
-                    Arc::new(Plan::concat(run.plan.dtype().clone(), ends, subset).unwrap())
+                    let subset = move |g| groups.get(start + g);
+                    Arc::new(Plan::lazy(run.plan.dtype().clone(), ends, subset).unwrap())
                 };
                 inputs.push(self.open(&run.toy, selected, k, None));
             }

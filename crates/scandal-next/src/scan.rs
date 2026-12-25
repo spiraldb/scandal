@@ -543,7 +543,7 @@ impl Shared {
     /// Rows that yield so many bytes, but no more than one task explores.
     pub fn region_rows(&self, bytes: usize) -> u64 {
         let most = BATCH_ROWS * REGION_BATCHES as u64;
-        let row_bytes = self.ledger.bytes_per_row(self.query.demanded.iter().copied()).unwrap_or(0.0);
+        let row_bytes = self.ledger.bytes_per_row(0..self.query.demanded).unwrap_or(0.0);
         ((bytes as f64 / row_bytes) as u64).clamp(1, most)
     }
 

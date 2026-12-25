@@ -47,7 +47,7 @@ struct State {
     /// By address, which the cell keeps unique.
     values: HashMap<usize, (Arc<dyn AnyCell>, Value)>,
     /// By the address of the parent, because a second call may return other cells.
-    children: HashMap<(usize, usize), Arc<Plan>>,
+    children: HashMap<(usize, usize), Value>,
     /// By their bytes, because plans may be built anew.
     opened: HashMap<Span, Opened>,
     end: Option<VortexResult<()>>,
@@ -197,18 +197,17 @@ impl State {
         Ok(self.cell(&cell.erase())?.map(|v| v.downcast().expect("cell type")))
     }
 
-    fn child(&mut self, plan: &Plan, i: usize) -> VortexResult<Arc<Plan>> {
-        let key = (std::ptr::from_ref(plan) as usize, i);
+    fn child<const R: bool>(&mut self, key: (usize, usize), get: impl FnOnce() -> VortexResult<Arc<Plan<R>>>) -> VortexResult<Arc<Plan<R>>> {
         if !self.children.contains_key(&key) {
-            self.children.insert(key, plan.get(i)?);
+            self.children.insert(key, get()?);
         }
-        Ok(Arc::clone(&self.children[&key]))
+        Ok(self.children[&key].clone().downcast().unwrap())
     }
 
-    fn walk(&mut self, plan: &Plan, base: u64, of: Of, fine: bool, out: &mut Found, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+    fn walk<const R: bool>(&mut self, plan: &Plan<R>, base: u64, of: Of, fine: bool, out: &mut Found, ctx: &mut ExecutionCtx) -> VortexResult<()> {
         // Fields as the node sees them.
         let (dtype, above) = match of {
-            Of::Field(None) => (nullable_root_dtype(plan.dtype().is_nullable()), vec![]),
+            Of::Field(None) => (root_dtype(), vec![]),
             Of::Field(Some(field)) => (field_dtype(field), path(field)),
             Of::Validity(field) => (column_dtype(field), vec![]),
         };
@@ -284,7 +283,7 @@ impl State {
                     (None, validity) => assert!(validity.is_none()),
                 }
                 for (i, &f) in parts(field).iter().enumerate() {
-                    let child = self.child(plan, i)?;
+                    let child = self.child((std::ptr::from_ref(plan) as usize, i), || plan.field(i))?;
                     assert_eq!(child.rows(), plan.rows());
                     self.walk(&child, base, Of::Field(Some(f)), fine, out, ctx)?;
                 }
@@ -293,7 +292,7 @@ impl State {
                 let mut start = 0;
                 let mut leaves = vec![];
                 for (i, &end) in row_ends.iter().enumerate() {
-                    let child = self.child(plan, i)?;
+                    let child = self.child((std::ptr::from_ref(plan) as usize, i), || plan.get(i))?;
                     assert_eq!(child.rows(), end - start);
                     if let Shape::Leaf(leaf, None) = child.shape() {
                         leaves.push((leaf.clone(), child.rows()));
@@ -315,20 +314,27 @@ impl State {
         let mut run = vec![];
         for (leaf, rows) in leaves {
             assert!(Arc::ptr_eq(leaf.codec(), first.codec()));
-            let Need::Bytes(key) = leaf.inputs()[0] else { panic!("a leaf without bytes") };
-            if !self.opened.contains_key(&key) {
-                let opened = self.run(leaf.inputs(), |inputs| leaf.open(inputs))?;
-                let Some(opened) = opened else {
+            // The toy format keys stored leaves by span. All-valid bitmaps are computed.
+            let key = match leaf.inputs().first() {
+                Some(Need::Bytes(span)) => Some(*span),
+                None => None,
+                _ => panic!("unexpected toy input"),
+            };
+            let opened = if let Some(opened) = key.and_then(|k| self.opened.get(&k)) {
+                opened.clone()
+            } else {
+                let Some(opened) = self.run(leaf.inputs(), |inputs| leaf.open(inputs))? else {
                     out.complete = false;
                     continue;
                 };
                 self.stats.leaves_opened += 1;
-                self.opened.insert(key, opened);
-            }
+                if let Some(key) = key { self.opened.insert(key, opened.clone()); }
+                opened
+            };
             let mid = rows / 2;
             for rows in [0..mid, mid..*rows] {
                 let mask = Mask::new_true((rows.end - rows.start) as usize);
-                run.push(Piece { opened: Arc::clone(&self.opened[&key]), rows, mask });
+                run.push(Piece { opened: opened.clone(), rows, mask });
             }
         }
         let decoded = if out.complete { values(&first.codec().decode_erased(&run, ctx)?, ctx) } else { vec![] };

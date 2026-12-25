@@ -13,7 +13,7 @@ use lance_encoding::decoder::PageInfo;
 use lance_encoding::format::metadata::FullZipLayout;
 use lance_encoding::format::metadata::full_zip_layout::Details;
 use lance_encoding::repdef::ControlWordParser;
-use scandal_next::plan::{Bound, Cell, Children, Codec, Opening, Plan, Run, Span, Step};
+use scandal_next::plan::{Bound, Cell, Codec, Opening, ColumnPlan as Plan, Run, Span, Step};
 use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
@@ -148,11 +148,11 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &FullZipLayout) -> Vo
         // Where a row is follows from its number, so there is no need for an index.
         let each = RUN_BYTES.div_ceil(stride);
         let row_ends = (1..=rows.div_ceil(each)).map(|run| (run * each).min(rows)).collect();
-        return Plan::concat(dtype, row_ends, Children::new(move |i| {
+        return Plan::lazy(dtype, row_ends, move |i| {
             let start = i as u64 * each;
             let end = (start + each).min(rows);
             Ok(Arc::new(leaf(end - start, part(data, start * stride..end * stride)?, 0)))
-        }));
+        });
     }
     let whole = leaf(rows, data, 0);
     if page.buffer_offsets_and_sizes.len() < 2 {
@@ -174,10 +174,10 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &FullZipLayout) -> Vo
         let ends = (1..).zip(offsets);
         let runs = runs(ends);
         let (leaf, row_ends, weight) = (leaf.clone(), runs.iter().map(|run| run.0).collect(), runs.len() * 24);
-        let children = Children::new(move |i| {
+        let children = move |i: usize| {
             let (start, end) = (i.checked_sub(1).map_or((0, 0), |prev| runs[prev]), runs[i]);
             Ok(Arc::new(leaf(end.0 - start.0, part(data, start.1..end.1)?, u32::try_from(end.0 - start.0)?)))
-        });
-        Ok(Step::Ready(Arc::new(Plan::concat(dtype.clone(), row_ends, children)?), weight))
+        };
+        Ok(Step::Ready(Arc::new(Plan::lazy(dtype.clone(), row_ends, children)?), weight))
     }))
 }

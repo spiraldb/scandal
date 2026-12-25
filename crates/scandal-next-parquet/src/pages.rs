@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use parquet::file::page_index::index_reader::decode_offset_index;
 use parquet::file::page_index::offset_index::OffsetIndexMetaData;
-use scandal_next::plan::{Cell, Children, Plan, Step};
+use scandal_next::plan::{Cell, ColumnPlan as Plan, Step};
 use scandal_parquet::pages::PageRangePlanner;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
@@ -57,11 +57,11 @@ pub(crate) fn refine(chunk: &Arc<Chunk>, index: &Cell<PageIndex>) -> Cell<Arc<Pl
 
 fn paged(chunk: Arc<Chunk>, index: Arc<PageIndex>) -> VortexResult<Plan> {
     let (dtype, row_ends) = (chunk.output.clone(), Arc::clone(&index.row_ends));
-    let pages = Children::new(move |page| {
+    let pages = move |page| {
         let rows = index.rows(page);
         let at = &index.offsets.page_locations()[page];
         let bytes = at.offset as u64..at.offset as u64 + at.compressed_page_size as u64;
         chunk.page(page as u32, rows.end - rows.start, &bytes).map(Arc::new)
-    });
-    Plan::concat(dtype, row_ends, pages)
+    };
+    Plan::lazy(dtype, row_ends, pages)
 }

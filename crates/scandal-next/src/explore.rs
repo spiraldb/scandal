@@ -367,9 +367,9 @@ struct Column {
     /// Its position in `Shared::columns`.
     field: usize,
     /// Nodes on the way down to the current leaf.
-    path: Vec<(Visit, Option<Refine>)>,
+    path: Vec<(Visit<false>, Option<Refine>)>,
     /// Children that the search for a cut has built ahead of the walk, and their parents.
-    early: Vec<(Place, Visit)>,
+    early: Vec<(Place, Visit<false>)>,
     /// Leaves found and not yet wholly behind the last batch. They keep shared leaves alive.
     leaves: VecDeque<LeafRef>,
     /// The leaf that goes on past the end of the cursor, if whoever explores there uses it too.
@@ -420,10 +420,10 @@ impl Cursor {
         let filters: Vec<_> = conditions.iter().map(|id| shared.query.conditions.get(*id)).collect();
         let reads = |condition: &&Condition, field: &usize| shared.takes(condition.id()).contains(field);
         // A column that only a proven condition reads is not needed.
-        let needed = |field: &usize| shared.query.projected.contains(field)
+        let needed = |field: &usize| *field < shared.query.projected
             && (shared.query.measures.is_empty() || !shared.residual(known, *field).is_empty())
             || filters.iter().any(|condition| !condition.is_advice() && reads(condition, field));
-        let mut demanded: Vec<_> = shared.query.demanded.iter().copied().filter(needed).collect();
+        let mut demanded: Vec<_> = (0..shared.query.demanded).filter(needed).collect();
         // Filtered columns first, because their evidence decides what is wanted of the others.
         demanded.sort_by_key(|field| !filters.iter().any(|condition| reads(condition, field)));
         let columns = demanded.into_iter().map(|field| {
@@ -640,7 +640,7 @@ impl Column {
     }
 
     /// The nodes on the way to a row that need no second look.
-    fn open_at(&self, row: u64) -> impl Iterator<Item = &(Visit, Option<Refine>)> {
+    fn open_at(&self, row: u64) -> impl Iterator<Item = &(Visit<false>, Option<Refine>)> {
         self.path.iter().take_while(move |(visit, refine)| {
             visit.is_open() && visit.rows().contains(&row) && !matches!(refine, Some(Refine::Wanted(_)))
         })
@@ -710,7 +710,7 @@ impl Column {
         Self { field: self.field, path, early, leaves, last, counted: self.counted.clone(), found: (0, 0) }
     }
 
-    fn leaf(&mut self, visit: &Visit, shared: &Shared) -> LeafRef {
+    fn leaf(&mut self, visit: &Visit<false>, shared: &Shared) -> LeafRef {
         let (slot, away) = Slot::leaf(&shared.reads, &visit.plan, visit.holds.clone(), shared.memory);
         let before = self.counted.len();
         let values = slot.value_bytes(&mut self.counted);
@@ -730,7 +730,7 @@ impl Column {
 
     /// The child on the way to a row that another column has gone or looked to from the same struct, or from a
     /// concat of its chunks.
-    fn visited(&self, parent: &Visit, row: u64, path: &Path, shared: &Shared) -> Option<Visit> {
+    fn visited(&self, parent: &Visit<false>, row: u64, path: &Path, shared: &Shared) -> Option<Visit<false>> {
         let place = parent.place();
         let steps = self.path.iter().zip(self.path.iter().skip(1)).map(|((from, _), (to, _))| (from.place(), to));
         let mut steps = steps.chain(self.early.iter().map(|(from, to)| (*from, to)));
@@ -778,7 +778,7 @@ impl Column {
             if !seen.findings.is_empty() {
                 return Ok(Descent::Revisit);
             }
-            if (!open || visit.plan.refinement().is_some()) && !shared.query.projected.contains(&self.field) {
+            if (!open || visit.plan.refinement().is_some()) && self.field >= shared.query.projected {
                 let known = ahead.clip(row..end);
                 if !ask_conditions.iter().any(|id| shared.first_reads(*id, self.field) && !known.open(*id).is_empty()) {
                     *visit = visit.remainder();
@@ -850,10 +850,10 @@ impl Column {
                     };
                     self.path.push((child, None));
                 }
-                Shape::Struct { .. } => {
+                Shape::Struct { validity, .. } => {
                     let child = match column.path.get(visit.depth) {
-                        Some(_) => visit.plan.field(column.at(visit.depth + 1))?,
-                        None => visit.plan.validity()?,
+                        Some(index) => visit.plan.field(index.0)?,
+                        None => validity.clone().unwrap_or_else(|| crate::fields::all_valid(visit.plan.rows())),
                     };
                     let child = Visit::new(child, visit.base, visit.depth + 1, &visit.holds);
                     self.path.push((child, None));

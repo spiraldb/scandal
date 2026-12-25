@@ -148,7 +148,7 @@ fn refined(plan: &Plan, file: &Bytes, rng: &mut Rng, session: &VortexSession) ->
         let group = plan.get(i).unwrap();
         let mut columns = vec![];
         for j in 0..group.dtype().as_struct_fields().nfields() {
-            let field = group.get(j).unwrap();
+            let field = group.field(j).unwrap();
             if j != 0 && let Some(index) = field.refinement() {
                 columns.push(resolve(index, file, rng, session).unwrap());
                 changed = true;
@@ -156,7 +156,7 @@ fn refined(plan: &Plan, file: &Bytes, rng: &mut Rng, session: &VortexSession) ->
                 columns.push(field);
             }
         }
-        groups.push(Arc::new(Plan::structure(group.rows(), group.dtype().clone(), Children::resident(columns), None, None)));
+        groups.push(Arc::new(Plan::structure(group.rows(), group.dtype().clone(), Children::resident(columns), None).unwrap()));
     }
-    changed.then(|| Arc::new(Plan::concat(plan.dtype().clone(), row_ends.clone(), Children::resident(groups)).unwrap()))
+    changed.then(|| Arc::new(Plan::concat(plan.dtype().clone(), groups).unwrap()))
 }

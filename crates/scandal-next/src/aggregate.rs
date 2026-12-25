@@ -99,7 +99,7 @@ impl Visit {
         if whole.is_empty() {
             return;
         }
-        for &column in &shared.query.projected {
+        for column in 0..shared.query.projected {
             let path = &shared.query.columns[column].path;
             for evidence in self.plan.evidence() {
                 let Evidence::Zones(get) = evidence else { continue };
@@ -154,7 +154,7 @@ impl Shared {
             values[i] = Some(values[i].map_or(value, |old| self.query.measures[i].merge(old, value)));
         };
         for &(_, slot, value) in &known.partials { add(slot, value) }
-        for &column in &self.query.projected {
+        for column in 0..self.query.projected {
             let rows = self.residual(known, column);
             if rows.is_empty() { continue }
             let array = decode(column, &rows, ctx)?.execute::<PrimitiveArray>(ctx)?;

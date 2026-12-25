@@ -8,7 +8,7 @@ use lance_encoding::compression::{BlockDecompressor, DecompressionStrategy, Defa
 use lance_encoding::data::{AllNullDataBlock, BlockInfo, DataBlock, FixedWidthDataBlock, VariableWidthBlock};
 use lance_encoding::decoder::PageInfo;
 use lance_encoding::format::metadata::ConstantLayout;
-use scandal_next::plan::{Bound, Cell, Codec, Evidence, Opening, Plan, Run, Span, Step};
+use scandal_next::plan::{Bound, Cell, Codec, Evidence, Opening, ColumnPlan as Plan, Run, Span, Step};
 use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::{VortexResult, vortex_ensure};

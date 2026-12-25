@@ -100,18 +100,18 @@ impl Later {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Place { node: usize, base: u64, depth: usize }
 
-pub struct Visit {
-    pub plan: Arc<Plan>,
+pub struct Visit<const R: bool = true> {
+    pub plan: Arc<Plan<R>>,
     pub base: u64,
     pub holds: Option<Arc<Holds>>,
     /// Steps from the root down to it: one for each field, and one for the validity of a struct.
     pub depth: usize,
     // Only steps preserving the whole range and field can return to this plan.
     // Weak references reserve allocation identities without keeping payloads alive.
-    ancestors: Vec<Weak<Plan>>,
+    ancestors: Vec<Weak<Plan<R>>>,
     stage: Stage,
     /// Of a struct that holds whole rows, the fields visited so far, whose evidence is asked for with its own.
-    fields: Vec<(usize, Visit)>,
+    fields: Vec<(usize, Visit<false>)>,
 }
 
 enum Stage { Fresh, Loading(Vec<Offer>), Open }
@@ -154,22 +154,22 @@ impl Seen {
     }
 }
 
-impl Visit {
+impl<const R: bool> Visit<R> {
     /// `above` is what the nodes above hold.
-    pub fn new(plan: Arc<Plan>, base: u64, depth: usize, above: &Option<Arc<Holds>>) -> Self {
+    pub fn new(plan: Arc<Plan<R>>, base: u64, depth: usize, above: &Option<Arc<Holds>>) -> Self {
         Self { holds: Holds::below(above, &plan), plan, base, depth, ancestors: vec![], stage: Stage::Fresh, fields: vec![] }
     }
     /// The refinement of the node. One without a shape may turn out to have fewer rows, unless it
     /// shares them with other columns. It stays charged, because the visit holds the slot.
     pub fn refined(&self, slot: &Arc<Slot>) -> VortexResult<Self> {
-        let plan = Arc::clone(&*slot.typed::<Arc<Plan>>()?);
-        self.descend(self.plan.refined(plan, self.depth)?, self.base)
+        let plan = Arc::clone(&*slot.typed::<Arc<Plan<R>>>()?);
+        self.descend(self.plan.refined(plan)?, self.base)
     }
     pub fn child(&self, row: u64) -> VortexResult<Self> {
-        let (child, start) = self.plan.child(row - self.base, self.depth)?;
+        let (child, start) = self.plan.child(row - self.base)?;
         self.descend(child, self.base + start)
     }
-    fn descend(&self, plan: Arc<Plan>, base: u64) -> VortexResult<Self> {
+    fn descend(&self, plan: Arc<Plan<R>>, base: u64) -> VortexResult<Self> {
         let mut next = Self::new(plan, base, self.depth, &self.holds);
         if next.plan.rows() == self.plan.rows() && !matches!(next.plan.shape(), Shape::Struct { .. } | Shape::Leaf(..)) {
             next.ancestors.clone_from(&self.ancestors);
@@ -189,13 +189,13 @@ impl Visit {
     }
     /// A field of a struct that holds whole rows. Its evidence and its columns share the visit, so that
     /// what the field declares is there for both.
-    pub fn field(&mut self, binding: &Field, shared: &Shared) -> VortexResult<&Self> {
+    pub fn field(&mut self, binding: &Field, shared: &Shared) -> VortexResult<&Visit<false>> {
         let field = binding.path[0].0;
         let at = match self.fields.iter().position(|(other, _)| *other == field) {
             Some(at) => at,
             None => {
-                let plan = self.plan.field(binding.at(1))?;
-                let visit = Self { stage: Stage::Open, ..Self::new(plan, self.base, self.depth + 1, &self.holds) };
+                let plan = self.plan.field(field)?;
+                let visit = Visit { stage: Stage::Open, ..Visit::new(plan, self.base, self.depth + 1, &self.holds) };
                 visit.enter(shared);
                 self.fields.push((field, visit));
                 self.fields.len() - 1
@@ -283,7 +283,7 @@ impl Visit {
         if !conditions.iter().any(|id| source.informs(shared, *id) && shared.query.conditions.get(*id).is_usable()) {
             return false;
         }
-        let Some(row_bytes) = shared.ledger.bytes_per_row(shared.query.demanded.iter().copied()) else { return true };
+        let Some(row_bytes) = shared.ledger.bytes_per_row(0..shared.query.demanded) else { return true };
         let served = || conditions.iter().filter(|id| source.informs(shared, **id));
         let keep: f64 = served().map(|id| 1.0 - shared.ledger.expected(*id, kind)).product();
         let guarded: Vec<_> = served().flat_map(|id| shared.query.conditions.get(*id).fields()).flat_map(|field| self.needs(ask, field)).collect();
@@ -293,15 +293,17 @@ impl Visit {
 
     /// What reading a field may take in any case, as far as the node, or the field of a struct, says.
     fn needs(&self, ask: &Ask, field: &Path) -> impl Iterator<Item = Need> {
-        let nodes = self.path(ask, field).map(|path| [Some(self), path.first().and_then(|field| self.visited(field.0))]);
-        nodes.into_iter().flatten().flatten().flat_map(|visit| {
-            let leaf = if let Shape::Leaf(leaf, _) = visit.plan.shape() { Some(leaf) } else { None };
-            let shared = visit.plan.refinement().into_iter().map(Cell::erase).chain(visit.plan.held().iter().cloned()).map(Need::Value);
-            shared.chain(leaf.into_iter().flat_map(|leaf| leaf.inputs.iter().chain(&leaf.likely).cloned()))
-        })
+        let child = self.path(ask, field).and_then(|path| self.visited(path.first()?.0));
+        self.path(ask, field).into_iter().flat_map(|_| self.inputs()).chain(child.into_iter().flat_map(Visit::inputs))
     }
 
-    fn visited(&self, field: usize) -> Option<&Self> { self.fields.iter().find(|(other, _)| *other == field).map(|(_, visit)| visit) }
+    fn inputs(&self) -> impl Iterator<Item = Need> {
+        let leaf = if let Shape::Leaf(leaf, _) = self.plan.shape() { Some(leaf) } else { None };
+        let shared = self.plan.refinement().into_iter().map(Cell::erase).chain(self.plan.held().iter().cloned()).map(Need::Value);
+        shared.chain(leaf.into_iter().flat_map(|leaf| leaf.inputs.iter().chain(&leaf.likely).cloned()))
+    }
+
+    fn visited(&self, field: usize) -> Option<&Visit<false>> { self.fields.iter().find(|(other, _)| *other == field).map(|(_, visit)| visit) }
 
     /// The one place where a proof about rows of the node becomes knowledge about root rows.
     fn found(&self, (condition, generation): (ConditionId, Generation), proof: &Proof, kind: Kind, previous: &[Source], shared: &Shared, ask: &Ask, seen: &mut Seen) -> VortexResult<()> {
@@ -397,9 +399,9 @@ impl Visit {
 }
 
 /// Finds what has evidence on a field.
-type Find<'a> = &'a dyn Fn(&Path) -> Option<(&'a Visit, &'a Evidence)>;
+type Find<'a, const R: bool> = &'a dyn Fn(&Path) -> Option<(&'a Visit<R>, &'a Evidence)>;
 
-fn offers_of(is_zones: bool, kind: Kind, find: Find, shared: &Shared, ask: &Ask) -> Vec<Offer> {
+fn offers_of<const R: bool>(is_zones: bool, kind: Kind, find: Find<R>, shared: &Shared, ask: &Ask) -> Vec<Offer> {
     let source = |field: &Path| {
         let (visit, evidence) = find(field)?;
         let path = field.get(visit.depth..)?;

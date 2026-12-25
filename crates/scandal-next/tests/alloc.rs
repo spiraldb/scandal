@@ -41,7 +41,7 @@ fn shared_pages() {
         let before = CALLS.load(Relaxed);
         let span = Span { object: 0, offset: u64::from(part) * 8, len: 8 };
         let leaf = codec.leaf(part, (span, dictionary.clone()));
-        let page = std::hint::black_box(Arc::new(Plan::leaf(1, leaf)));
+        let page = std::hint::black_box(Arc::new(ColumnPlan::leaf(1, leaf)));
         let mid = CALLS.load(Relaxed);
         let Shape::Leaf(leaf, _) = page.shape() else { unreachable!() };
         std::hint::black_box(leaf.open(&Inputs(&inputs)).unwrap());

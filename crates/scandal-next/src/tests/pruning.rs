@@ -36,7 +36,7 @@ fn a_column_that_only_a_proven_condition_reads_is_not_opened() {
     let inner = plain();
     let unopened = Plan::unopened(1000, int(), Cell::new(vec![metadata(0, 4096)], move |_| Ok(Step::Ready(Arc::new(leaf(&inner, 0, 0, 1000)), 8))));
     let fields = vec![Arc::new(unopened), Arc::new(leaf(&plain(), 1, 0, 1000))];
-    let mut plan = Plan::structure(1000, root(2), Children::resident(fields), None, None);
+    let mut plan = Plan::structure(1000, root(2), Children::resident(fields), None).unwrap();
     plan = plan.with_evidence(evidence(vec![(0, Cell::ready(zones(0, 0, 1000, 1000)))]));
     let (rows, reads) = traced(&open(plan, Setup { filter: Some(gte(col("a"), 0)), projection: vec![1], ..Default::default() }));
     same(rows, expect(1000, &[1], |_| true));
@@ -248,11 +248,11 @@ fn split_respects_resident_deletes() {
 fn split_leaves_pruned_children_unbuilt() {
     // With and without a live child beyond the gap. Even a discarded error would build child 2.
     for end in [98304, 131072] {
-        let children = Children::new(|i| {
+        let children = |i| {
             assert_ne!(i, 2, "built a pruned child");
             Ok(Arc::new(leaf(&plain(), 0, i as u64 * 32768, 32768)))
-        });
-        let column = Plan::concat(int(), (1..=4).map(|i| i * 32768).collect(), children).unwrap();
+        };
+        let column = Plan::lazy(int(), (1..=4).map(|i| i * 32768).collect(), children).unwrap();
         let plan = deleting(structure(vec![column]), Cell::ready(RowSet::from_range(65536..end)));
         let scan = open(plan, Setup { projection: vec![0], workers: 2, lookahead: Lookahead::Fixed(1), ..Default::default() });
         same(run(&scan), expect(131072, &[0], |row| !(65536..end).contains(&row)));
@@ -304,15 +304,6 @@ fn projection_wait_after_filter_compacts() {
     assert_eq!(scan.stats().bytes_read, 8008, "filter and late dictionary");
 }
 
-#[test]
-fn nested_deletes_are_an_error_even_if_they_clear_the_column() {
-    let nested = deleting(structure(vec![leaf(&plain(), 0, 0, 10)]), Cell::ready(RowSet::from_range(0..10)));
-    let dtype = DType::Struct(StructFields::new(FieldNames::from(["a"]), vec![nested.dtype().clone()]), Nullability::NonNullable);
-    let plan = Plan::structure(10, dtype, Children::resident(vec![Arc::new(nested)]), None, None);
-    let scan = open(plan, Setup { projection: vec![0], ..Default::default() });
-    assert!(drain(&scan, |_| false).unwrap_err().to_string().contains("deletes"));
-}
-
 /// Bytes say nothing about whose they are. In the first plan a zoned column holds a zoned child, and the
 /// tables of both are made of the same minima and maxima but end at other rows. In the second the pages
 /// of two columns do.
@@ -325,7 +316,7 @@ fn tables_made_of_the_same_bytes_are_apart() {
         fn open_erased(&self, part: u32, _: u32, _: &Inputs) -> VortexResult<Step<Opened>> { Ok(Step::Ready(Arc::new(self.0[part as usize].clone()), 8)) }
         fn decode_erased(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> { Plain::default().decode_erased(run, ctx) }
     }
-    let column = |parts: &[&[i64]]| -> Vec<Plan> {
+    let column = |parts: &[&[i64]]| -> Vec<ColumnPlan> {
         let codec: Arc<dyn ErasedCodec> = Arc::new(Known(parts.iter().map(|part| part.to_vec()).collect()));
         let leaf = |part: usize| Leaf { layout: 0, part: part as u32, inputs: smallvec![], likely: smallvec![], codec: Arc::clone(&codec) };
         (0..parts.len()).map(|part| Plan::leaf(parts[part].len() as u64, leaf(part))).collect()
@@ -340,7 +331,7 @@ fn tables_made_of_the_same_bytes_are_apart() {
 
     let mut child = column(&[&[0, 0, 7]]).remove(0);
     child = child.with_evidence(Evidence::zones(table(&[1, 2, 3], &[0, 0, 7])));
-    let [first, last]: [Plan; 2] = column(&[&[0, 0], &[7]]).try_into().unwrap();
+    let [first, last]: [ColumnPlan; 2] = column(&[&[0, 0], &[7]]).try_into().unwrap();
     let mut outer = concat(vec![first, child, last]);
     outer = outer.with_evidence(Evidence::zones(table(&[2, 4, 6], &[0, 0, 7])));
     let seven = |name| compare(CompareOperator::Eq, col(name), lit(7_i64));
@@ -496,7 +487,7 @@ fn a_batch_is_withdrawn_when_tables_exclude_it_together() {
         let starts = [(1 << 20) + g * 50, g * 50];
         let table = starts.map(|start| zone(start as i64, start as i64 + 49));
         let table = ZoneTable::from_zones(int(), vec![50, 100].into(), &table, &mut ExecutionCtx::new(session())).unwrap();
-        let mut column = Plan::concat(int(), vec![50, 100].into(), Children::resident(starts.map(|start| Arc::new(leaf(&plain(), 0, start, 50))).into())).unwrap();
+        let mut column = Plan::concat(int(), starts.map(|start| Arc::new(leaf(&plain(), 0, start, 50))).into()).unwrap();
         column = column.with_evidence(Evidence::zones(Cell::ready(table)));
         structure(vec![column])
     };

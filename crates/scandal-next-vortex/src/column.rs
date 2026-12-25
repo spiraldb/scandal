@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use scandal_next::plan::{Cell, Children, Codec, Evidence, Plan};
+use scandal_next::plan::{Cell, Children, Codec, Evidence, ColumnPlan as Plan};
 use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
@@ -76,7 +76,7 @@ impl Column {
     }
 
     /// Of a struct layout. A field that is not supported fails when it is read.
-    pub fn structure(file: &Arc<File>, layout: &LayoutRef) -> VortexResult<Plan> {
+    pub fn structure<const R: bool>(file: &Arc<File>, layout: &LayoutRef) -> VortexResult<scandal_next::plan::Plan<R>> {
         let part = |file: &Arc<File>, layout: LayoutRef| Self::new(file, &layout).plan(&layout);
         let validity = layout.slot(0)?.map(|validity| part(file, validity)).transpose()?;
         let dtype = layout.dtype().clone();
@@ -86,7 +86,8 @@ impl Column {
             let plan = child(&columns, StructLayout::field_slot(field)).and_then(|layout| part(&file, layout));
             plan.map(Arc::new).map_err(|e| e.with_context(format!("Vortex column {}", names[field])))
         });
-        Ok(Plan::structure(layout.row_count(), dtype, fields, validity.map(Arc::new), None))
+        let validity = validity.map(Arc::new).or_else(|| dtype.is_nullable().then(|| scandal_next::fields::all_valid(layout.row_count())));
+        scandal_next::plan::Plan::structure(layout.row_count(), dtype, fields, validity)
     }
 
     fn chunks(&self, layout: &LayoutRef, below: fn(&Self, &LayoutRef) -> VortexResult<Plan>) -> VortexResult<Plan> {
@@ -94,14 +95,14 @@ impl Column {
         let typed = layout.as_::<Chunked>();
         let row_ends: Vec<_> = (0..typed.nchildren()).map(|i| { rows += typed.child_row_count(i); rows }).collect();
         let (column, codec, chunks) = (self.clone(), self.codec(layout, true), Arc::clone(layout));
-        let children = Children::new(move |i| {
+        let children = move |i| {
             let chunk = child(&chunks, i)?;
             if chunk.is::<Flat>() {
                 return column.leaf(&codec, i, &chunk).map(Arc::new);
             }
             below(&column, &chunk).map(Arc::new)
-        });
-        Plan::concat(self.dtype.clone(), row_ends.into(), children)
+        };
+        Plan::lazy(self.dtype.clone(), row_ends.into(), children)
     }
 
     /// Of a flat layout, or of all flat chunks of a layout.

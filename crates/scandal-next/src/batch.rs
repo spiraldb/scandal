@@ -88,18 +88,12 @@ impl Batch {
         let next = self.next_condition(shared);
         let required = Urgency { class: Class::Required, at };
         wave.push(&self.wave(shared, next), required, Some(waiter));
-        if next.is_none() || !shared.query.measures.is_empty() {
-            return;
-        }
-        let mut fields: Vec<_> = shared.query.demanded.iter().filter(|field| {
-            shared.query.projected.contains(field) || shared.query.conditions.iter().any(|condition| {
-                shared.takes(condition.id()).contains(field) && !self.is_settled(shared, condition.id())
-            })
-        }).copied().collect();
-        fields.retain(|field| next.is_none_or(|id| !shared.takes(id).contains(field)));
+        let Some(next) = next else { return };
+        if !shared.query.measures.is_empty() { return }
         self.waiting = shared.query.conditions.iter().map(Condition::id).filter(|id| !self.is_settled(shared, *id)).collect();
         self.waiting_bytes = self.projected_bytes(shared);
-        let slots = self.slots(&fields, &self.known.candidates);
+        let slots = self.slots(|i| !shared.takes(next).contains(&i) && (i < shared.query.projected
+            || self.waiting.iter().any(|id| shared.takes(*id).contains(&i))), &self.known.candidates);
         let mut counted = vec![];
         let bytes = slots.iter().map(|slot| slot.weight() + slot.value_bytes(&mut counted)).sum();
         let fits = shared.reads.reserved() + wave.bytes() + bytes <= shared.memory;
@@ -140,7 +134,7 @@ impl Batch {
             }
             let Some(id) = next else { break };
             let condition = shared.query.conditions.get(id);
-            let opened = self.drive(&self.slots(shared.takes(condition.id()), &self.known.open(id)), Until::Done, shared)?;
+            let opened = self.drive(&self.slots(|i| shared.takes(condition.id()).contains(&i), &self.known.open(id)), Until::Done, shared)?;
             if let Drive::Wait(waiter) = opened {
                 return self.wait(waiter, ctx);
             }
@@ -152,10 +146,10 @@ impl Batch {
         for condition in shared.query.conditions.iter().filter(|condition| condition.is_advice() && condition.is_usable()) {
             let takes = shared.takes(condition.id());
             let here = takes.iter().all(|field| self.columns.iter().any(|column| column.field == *field))
-                && self.slots(takes, &self.known.candidates).iter().all(|slot| slot.is_here())
+                && self.slots(|i| takes.contains(&i), &self.known.candidates).iter().all(|slot| slot.is_here())
                 && !self.evaluated.contains(&condition.id());
             if here && shared.ledger.pays(condition) {
-                let opened = self.drive(&self.slots(takes, &self.known.candidates), Until::Done, shared)?;
+                let opened = self.drive(&self.slots(|i| takes.contains(&i), &self.known.candidates), Until::Done, shared)?;
                 if let Drive::Wait(waiter) = opened {
                     return self.wait(waiter, ctx);
                 }
@@ -177,7 +171,7 @@ impl Batch {
         let mut arrays = Vec::with_capacity(shared.query.projection.len());
         for field in &shared.query.projection {
             // One column at a time, so that what was opened is decoded while it is in cache.
-            let opened = self.drive(&self.slots(&field.columns, &rows), Until::Done, shared)?;
+            let opened = self.drive(&self.slots(|i| field.columns.contains(&i), &rows), Until::Done, shared)?;
             if let Drive::Wait(waiter) = opened {
                 return self.wait(waiter, ctx);
             }
@@ -195,7 +189,7 @@ impl Batch {
     /// Bytes of projected leaves that hold a candidate.
     fn projected_bytes(&self, shared: &Shared) -> usize {
         self.columns.iter()
-            .filter(|column| shared.query.projected.contains(&column.field) && !self.waiting.iter().any(|id| shared.takes(*id).contains(&column.field)))
+            .filter(|column| column.field < shared.query.projected && !self.waiting.iter().any(|id| shared.takes(*id).contains(&column.field)))
             .flat_map(|column| &column.leaves)
             .filter(|leaf| self.known.candidates.overlaps_range(leaf.rows.clone()))
             .map(|leaf| leaf.input_bytes)
@@ -239,19 +233,19 @@ impl Batch {
     /// What must be here before the next stage.
     fn wave(&self, shared: &Shared, next: Option<ConditionId>) -> Vec<&Arc<Slot>> {
         let mut slots = match next {
-            Some(id) => self.slots(shared.takes(id), &self.known.open(id)),
-            None if !shared.query.measures.is_empty() => shared.query.projected.iter().flat_map(|&field| {
-                self.slots(&[field], &shared.residual(&self.known, field))
+            Some(id) => self.slots(|i| shared.takes(id).contains(&i), &self.known.open(id)),
+            None if !shared.query.measures.is_empty() => (0..shared.query.projected).flat_map(|field| {
+                self.slots(|i| i == field, &shared.residual(&self.known, field))
             }).collect(),
-            None => self.slots(&shared.query.projected, &self.known.candidates),
+            None => self.slots(|i| i < shared.query.projected, &self.known.candidates),
         };
         slots.extend(self.later.deletes.iter().map(|deletes| &*deletes.slot));
         slots
     }
 
-    fn slots(&self, fields: &[usize], rows: &RowSet) -> Vec<&Arc<Slot>> {
+    fn slots(&self, include: impl Fn(usize) -> bool, rows: &RowSet) -> Vec<&Arc<Slot>> {
         self.columns.iter()
-            .filter(|column| fields.contains(&column.field) && !self.decoded.iter().any(|decoded| decoded.field == column.field))
+            .filter(|column| include(column.field) && !self.decoded.iter().any(|decoded| decoded.field == column.field))
             .flat_map(|column| &column.leaves)
             .filter(|leaf| rows.overlaps_range(leaf.rows.clone()))
             .map(|leaf| &*leaf.slot)
@@ -308,7 +302,7 @@ impl Batch {
             self.columns.clear();
             return;
         }
-        let used = |field: usize, batch: &Self| shared.query.projected.contains(&field)
+        let used = |field: usize, batch: &Self| field < shared.query.projected
             || shared.query.conditions.iter().any(|condition| shared.takes(condition.id()).contains(&field)
                 && (condition.is_advice() || !batch.is_settled(shared, condition.id())));
         let mut decoded = std::mem::take(&mut self.decoded);

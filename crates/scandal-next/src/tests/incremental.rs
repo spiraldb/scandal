@@ -93,7 +93,7 @@ fn two_tables_decide_together_before_the_third_arrives() {
 fn late_null_count_strengthens_resident_values() {
     let dtype = DType::Struct(StructFields::new(FieldNames::from(["a", "b", "c"]),
         vec![int().as_nullable(), int(), int()]), Nullability::NonNullable);
-    let mut plan = Plan::structure(100, dtype, Children::new(|i| Ok(Arc::new(pages(&plain(), i, 0, 100, 50, false)))), None, None);
+    let mut plan = Plan::structure(100, dtype, Children::new(|i| Ok(Arc::new(pages(&plain(), i, 0, 100, 50, false)))), None).unwrap();
     let values = Cell::ready(PrimitiveArray::from_option_iter((0..100_i64).map(Some)).into_array());
     let counts = Cell::read(span(METADATA as usize, 0, 1), |_| {
         let zone = Zone { null_count: Some(0), ..Default::default() };
@@ -178,7 +178,7 @@ fn later_column_releases_earlier_wait() {
 fn exclusion_strengthens_values() {
     let dtype = DType::Struct(StructFields::new(FieldNames::from(["a", "b", "c"]),
         vec![int(), int().as_nullable(), int()]), Nullability::NonNullable);
-    let mut plan = Plan::structure(100, dtype, Children::new(|i| Ok(Arc::new(pages(&plain(), i, 0, 100, 50, false)))), None, None);
+    let mut plan = Plan::structure(100, dtype, Children::new(|i| Ok(Arc::new(pages(&plain(), i, 0, 100, 50, false)))), None).unwrap();
     let values = Cell::ready(PrimitiveArray::from_option_iter((0..10_i64).map(Some)).into_array());
     let counts = ZoneTable::from_zones(int(), vec![50, 100].into(),
         &[Zone { null_count: Some(0), ..Default::default() }, Zone::default()], &mut ExecutionCtx::new(session())).unwrap();

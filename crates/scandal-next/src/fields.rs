@@ -1,7 +1,7 @@
 //! Fields of nested structs, and the columns that are read for them.
 
 use std::ops::Deref;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use scandal::plan::FieldOrdinal;
@@ -12,10 +12,10 @@ use vortex_array::arrays::{ConstantArray, StructArray};
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, FieldName, FieldNames, Nullability};
 use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexResult, vortex_err};
 
-use crate::plan::{ErasedCodec, FieldPath, Inputs, Leaf, Opened, Piece, Plan, Step};
+use crate::plan::{ColumnPlan, FieldPath, Span};
 
 /// An owned [`FieldPath`] from the root of a scan. Only structs have fields.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -41,12 +41,6 @@ pub(crate) struct Field {
 }
 
 impl Field {
-    pub(crate) fn at(&self, depth: usize) -> &Self {
-        let mut field = self;
-        while field.path.len() > depth { field = field.parent.as_deref().unwrap(); }
-        field
-    }
-
     pub(crate) fn nulls(&self) -> impl Iterator<Item = usize> {
         std::iter::successors(Some(self), |field| field.parent.as_deref())
             .filter(|field| field.dtype.is_nullable()).map(|field| field.path.len())
@@ -195,19 +189,9 @@ impl Value {
     }
 }
 
-/// Stands for the validity of a struct that has none in its plan.
-struct AllValid;
-
-impl ErasedCodec for AllValid {
-    fn output_type(&self) -> DType { DType::Bool(Nullability::NonNullable) }
-    fn open_erased(&self, _: u32, _: u32, _: &Inputs) -> VortexResult<Step<Opened>> { Ok(Step::Ready(Arc::new(()), 0)) }
-    fn decode_erased(&self, run: &[Piece], _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        Ok(ConstantArray::new(true, run.iter().map(|piece| piece.mask.true_count()).sum()).into_array())
-    }
-}
-
-pub(crate) fn all_valid(rows: u64) -> Arc<Plan> {
-    static CODEC: LazyLock<Arc<dyn ErasedCodec>> = LazyLock::new(|| Arc::new(AllValid));
-    let leaf = Leaf { layout: 0, part: 0, inputs: SmallVec::new(), likely: SmallVec::new(), codec: Arc::clone(&CODEC) };
-    Arc::new(Plan::leaf(rows, leaf))
+/// Explicit validity for a nullable struct with no stored nulls.
+pub fn all_valid(rows: u64) -> Arc<ColumnPlan> {
+    Arc::new(ColumnPlan::array(rows, DType::Bool(Nullability::NonNullable), Vec::<Span>::new(), move |_| {
+        Ok(ConstantArray::new(true, usize::try_from(rows)?).into_array())
+    }))
 }

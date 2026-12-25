@@ -10,7 +10,7 @@ use scandal_duckdb_format::codec::string::{SegmentDictCache, StringDecoder};
 use scandal_duckdb_format::{
     BlockPayloadMap, DuckDbColumnDecoder, DuckDbColumnDef, DuckDbColumnSegments, DuckDbCompression, DuckDbSegmentDesc,
 };
-use scandal_next::plan::{Bound, Buffer, Cell, Children, Codec, Opening, Plan, Run, Step};
+use scandal_next::plan::{Bound, Buffer, Cell, Codec, Opening, ColumnPlan as Plan, Run, Step};
 use smallvec::{SmallVec, smallvec};
 use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, ExecutionCtx};
@@ -89,12 +89,11 @@ impl Column {
         for (&id, _) in users.iter().filter(|&(_, &users)| users > 1) {
             shared.insert(id, table.blocks.shared_block(id)?);
         }
-        let (mut row_ends, mut leaves) = (vec![], vec![]);
+        let mut leaves = vec![];
         for part in parts() {
             let need = |id| shared.get(&id).map_or_else(|| table.blocks.block(id), |cell: &Cell<_>| Ok(Buffer::Shared(cell.clone())));
             let inputs: Blocks = column.blocks(part).into_iter().map(need).collect::<VortexResult<_>>()?;
             let segment = &column.segments.data[part];
-            row_ends.push(segment.row_start + segment.tuple_count);
             leaves.push(Arc::new(if segment.overflow_blocks.is_empty() {
                 let leaf = column.leaf(part as u32, inputs);
                 Plan::leaf(segment.tuple_count, leaf)
@@ -105,7 +104,7 @@ impl Column {
         if leaves.len() == 1 {
             return Ok(leaves.remove(0));
         }
-        let plan = Plan::concat(column.dtype().clone(), row_ends.into(), Children::resident(leaves))?;
+        let plan = Plan::concat(column.dtype().clone(), leaves)?;
         Ok(Arc::new(shared.values().fold(plan, Plan::holding)))
     }
 

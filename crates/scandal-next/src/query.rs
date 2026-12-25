@@ -17,9 +17,9 @@ pub(crate) struct BoundQuery {
     pub(crate) projection: Vec<Input>,
     pub(crate) measures: Vec<Measure>,
     pub(crate) columns: Vec<Arc<Field>>,
-    pub(crate) projected: Vec<usize>,
+    pub(crate) projected: usize,
     /// Projected columns plus required filter dependencies. Advice can use only what is available.
-    pub(crate) demanded: Vec<usize>,
+    pub(crate) demanded: usize,
     pub(crate) output_names: FieldNames,
 }
 
@@ -44,12 +44,8 @@ impl BoundQuery {
             measure.bind(&mut fields)?;
             names.push(format!("m{index}").into());
         }
-        let projected: Vec<_> = (0..fields.columns.len()).collect();
-        let conditions = Conditions::bind(&mut fields, query.filter.as_ref(), &advice, session)?;
-        let mut demanded = projected.clone();
-        demanded.extend(conditions.iter().filter(|c| !c.is_advice()).flat_map(|c| &c.input.columns));
-        demanded.sort_unstable();
-        demanded.dedup();
+        let projected = fields.columns.len();
+        let (conditions, demanded) = Conditions::bind(&mut fields, query.filter.as_ref(), &advice, session)?;
         Ok((Self { conditions, projection, measures, columns: fields.columns, projected, demanded, output_names: names.into() }, limit))
     }
 }

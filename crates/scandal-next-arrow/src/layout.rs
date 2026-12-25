@@ -5,7 +5,7 @@ use std::sync::Arc;
 use arrow_ipc::{Block, BodyCompressionMethod, RecordBatch, convert::MessageBuffer};
 use arrow_schema::{DataType, Field, FieldRef, Fields};
 use scandal_next::condition::{ZoneColumns, ZoneTable};
-use scandal_next::plan::{Cell, Children, Codec, Evidence, Plan, Span};
+use scandal_next::plan::{Cell, Children, Codec, Evidence, ColumnPlan as Plan, Span};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex_array::dtype::{DType, Nullability};
@@ -117,7 +117,8 @@ impl Batch {
                         let field = Arc::new(Field::new("", DataType::Boolean, false));
                         Arc::new(column.plan(DType::Bool(Nullability::NonNullable), field, self.session.clone()))
                     });
-                    Plan::structure(rows, dtype.clone(), self.clone().fields(layout.children.clone()), validity, None)
+                    let validity = validity.or_else(|| dtype.is_nullable().then(|| scandal_next::fields::all_valid(rows)));
+                    Plan::structure(rows, dtype.clone(), self.clone().fields(layout.children.clone()), validity)?
                 }
                 DataType::Dictionary(key, _) => {
                     let (values, keys) = field.dict_id().and_then(|id| self.dicts.get(&id)).ok_or_else(|| vortex_err!("missing dictionary"))?;

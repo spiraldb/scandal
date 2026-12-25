@@ -21,7 +21,7 @@ use crate::sync::{AtomicBool, AtomicUsize, Mutex, OnceLock};
 
 /// A leaf is held by its node, so that the codec's reference count is left alone, and holds what the
 /// nodes above declare.
-pub enum Source { Cell(Arc<dyn AnyCell>), Leaf { node: Arc<Plan>, _holds: Option<Arc<Holds>> } }
+pub enum Source { Cell(Arc<dyn AnyCell>), Leaf { node: Arc<Plan<false>>, _holds: Option<Arc<Holds>> } }
 
 pub struct Slot {
     pub source: Source,
@@ -130,7 +130,7 @@ pub struct Holds { slots: Mutex<SmallVec<[Arc<Slot>; 2]>>, _above: Option<Arc<Ho
 
 impl Holds {
     /// Of a node, which has its own only if it says anything about cells.
-    pub fn below(above: &Option<Arc<Self>>, plan: &Plan) -> Option<Arc<Self>> {
+    pub fn below<const R: bool>(above: &Option<Arc<Self>>, plan: &Plan<R>) -> Option<Arc<Self>> {
         let deletes = matches!(plan.shape(), Shape::Struct { deletes: Some(_), .. });
         if plan.held().is_empty() && plan.evidence().is_empty() && plan.refinement().is_none() && !deletes {
             return above.clone();
@@ -295,7 +295,7 @@ impl Slot {
     }
 
     /// `node` has the shape of a leaf. Also returns how many bytes have to be read for it.
-    pub fn leaf(reads: &Arc<Reads>, node: &Arc<Plan>, holds: Option<Arc<Holds>>, memory: usize) -> (Request, usize) {
+    pub fn leaf(reads: &Arc<Reads>, node: &Arc<Plan<false>>, holds: Option<Arc<Holds>>, memory: usize) -> (Request, usize) {
         let source = Source::Leaf { node: Arc::clone(node), _holds: holds };
         let bytes = source.leaf().map_or(0, leaf_bytes);
         // Exploration can run ahead of a stalled filter. If the leaf would not

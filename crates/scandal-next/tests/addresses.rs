@@ -162,7 +162,7 @@ fn directory(files: usize, ordered: bool, limit: Option<u64>, filter: Option<i64
             footers.fetch_add(1, Relaxed);
             let leaf = codec.leaf(0, Span { object, offset: 0, len: 80 });
             let leaf = Arc::new(Plan::leaf(10, leaf));
-            Ok(Step::Ready(Arc::new(Plan::structure(10, root.clone(), Children::resident(vec![leaf]), None, None)), 1000))
+            Ok(Step::Ready(Arc::new(Plan::structure(10, root.clone(), Children::resident(vec![leaf]), None).unwrap()), 1000))
         })
     });
     if catalog {

@@ -14,7 +14,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use scandal::compile::apply_bound_rebound;
 use scandal::plan::FieldOrdinal;
 use scandal_duckdb_format::DuckDbChecksum;
-use scandal_next::plan::{Cell, Children, Plan, Shape, Span};
+use scandal_next::plan::{Cell, Plan, Shape, Span};
 use scandal_next::scan::{Config, Lookahead, Progress, Query, Scan, Stats, Wanted};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, StructArray as VortexStruct};
@@ -192,7 +192,7 @@ fn drive(rng: &mut Rng, scan: &Scan, file: &Bytes) -> VortexResult<Scanned> {
 }
 
 /// The value of a cell, and the bytes read for it.
-fn load(cell: &Cell<Arc<Plan>>, file: &Bytes, session: &VortexSession) -> VortexResult<(Arc<Plan>, u64)> {
+fn load<const R: bool>(cell: &Cell<Arc<Plan<R>>>, file: &Bytes, session: &VortexSession) -> VortexResult<(Arc<Plan<R>>, u64)> {
     let loading = Scan::load(cell, Config::new(session.clone()));
     let bytes = drive(&mut Rng(0), &loading, file)?.stats.bytes_read;
     Ok((Arc::clone(&*loading.value(cell).expect("a loaded plan")), bytes))
@@ -306,7 +306,7 @@ fn metadata_is_read_only_for_what_is_asked() {
     for group in 0..row_ends.len() {
         let group = plan.get(group).unwrap();
         for column in 0..300 {
-            let (_, read) = load(group.get(column).unwrap().refinement().unwrap(), &file, &session).unwrap();
+            let (_, read) = load(group.field(column).unwrap().refinement().unwrap(), &file, &session).unwrap();
             all += read;
             one += if column == 7 { read } else { 0 };
         }
@@ -365,7 +365,7 @@ fn two_tables_of_one_file_are_apart() {
     let session = scandal::session::new_scan_session();
     let dtype = load(&scandal_next_duckdb::open(0, names[0], &session), &file, &session).unwrap().0.dtype().clone();
     let tables = names.map(|name| Arc::new(Plan::unopened(1, dtype.clone(), scandal_next_duckdb::open(0, name, &session))));
-    let plan = Plan::concat(dtype, [1, 2].into(), Children::resident(tables.to_vec())).unwrap();
+    let plan = Plan::concat(dtype, tables.to_vec()).unwrap();
     let plan = tables.iter().fold(plan, |plan, table| plan.holding(table.refinement().unwrap()));
     let scanned = drain(&mut Rng(0), Arc::new(plan), &file, None, &[0], &session).unwrap();
     let values: Vec<i32> = scanned.batches.into_iter().flat_map(|batch| {

@@ -133,14 +133,14 @@ pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
     footer(object, len, session, move |file, start, tail| {
         let (rows, dtype) = (file.rows, file.dtype.clone());
         let fields = Children::new(move |field| file.field(field, None).map(Arc::new));
-        Ok(Arc::new(Plan::structure(rows, dtype, fields, None, None).holding_bytes(object, start, tail)))
+        Ok(Arc::new(Plan::group(rows, dtype, fields, None)?.holding_bytes(object, start, tail)))
     })
 }
 
 /// Table manifests address columns by physical index, even after a rename or drop.
 pub fn open_columns(
     object: u32, len: u64, rows: u64, session: &VortexSession,
-) -> Cell<impl Fn(usize, &DType) -> VortexResult<Arc<Plan>> + Send + Sync + use<>> {
+) -> Cell<impl Fn(usize, &DType) -> VortexResult<Arc<Plan<false>>> + Send + Sync + use<>> {
     footer(object, len, session, move |file, start, tail| {
         vortex_ensure!(rows == file.rows, "Lance fragment and file row counts differ");
         let mut fields = vec![None; file.metadata.len()];
@@ -159,7 +159,7 @@ pub fn open_columns(
 }
 
 impl File {
-    fn field(self: &Arc<Self>, field: usize, target: Option<&DType>) -> VortexResult<Plan> {
+    fn field(self: &Arc<Self>, field: usize, target: Option<&DType>) -> VortexResult<Plan<false>> {
         let name = &self.schema.fields.get(field).ok_or_else(|| vortex_err!("no field {field}"))?.name;
         let Some(column) = self.columns[field] else { vortex_bail!("Lance column {name}: nested fields are not supported") };
         let at_file = self.metadata.get(column).ok_or_else(|| vortex_err!("Lance column {name}: no metadata"))?.clone();

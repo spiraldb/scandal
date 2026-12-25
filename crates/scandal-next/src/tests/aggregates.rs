@@ -129,7 +129,7 @@ impl Table {
                 let bytes = span(i, (j * self.width) as u64, self.width as u64);
                 Arc::new(Plan::leaf(self.width as u64, codec.leaf(0, bytes)))
             }).collect();
-            columns.push(Arc::new(Plan::concat(ty.clone(), Arc::clone(&ends), Children::resident(pages)).unwrap()));
+            columns.push(Arc::new(Plan::concat(ty.clone(), pages).unwrap()));
             if i != 0 && !with { continue }
             let mut zones = vec![];
             let mut exact = vec![];
@@ -160,7 +160,7 @@ impl Table {
             let rows = RowSet::from_indices(self.deleted.clone()).unwrap();
             if delayed & 8 != 0 { late(3, rows) } else { Cell::ready(rows) }
         });
-        let mut plan = Plan::structure(rows, dtype, Children::resident(columns), None, deletes);
+        let mut plan = Plan::group(rows, dtype, Children::resident(columns), deletes).unwrap();
         plan = plan.with_evidence(evidence(tables));
         plan
     }

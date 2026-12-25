@@ -275,7 +275,7 @@ fn a_loaded_footer_serves_the_scans_that_follow() {
     let plan = Arc::clone(&*rig.value(&footer).unwrap());
     drop(rig);
     let table = || Plan::unopened(plan.rows(), plan.dtype().clone(), Cell::ready(Arc::clone(&plan)));
-    for plan in [concat(vec![table()]), table(), Plan::concat(plan.dtype().clone(), [plan.rows()].into(), Children::resident(vec![Arc::clone(&plan)])).unwrap()] {
+    for plan in [concat(vec![table()]), table(), Plan::concat(plan.dtype().clone(), vec![Arc::clone(&plan)]).unwrap()] {
         let (rows, reads) = traced(&open(plan, Setup { filter: Some(lt(col("a"), 500)), ..Default::default() }));
         same(rows, expect(1000, &[0, 1, 2], |row| row < 500));
         assert!(!reads.is_empty() && reads.iter().all(|span| span.object != METADATA), "{reads:?}");
