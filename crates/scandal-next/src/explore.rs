@@ -6,6 +6,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
+use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
@@ -57,6 +58,7 @@ pub struct Explored {
     pub batches: Vec<Batch>,
     all: Size,
     last: Size,
+    found: Vec<(usize, (usize, u64))>,
     /// Not claimed by anyone.
     pub rest: Vec<Explore>,
     pub waiting: Option<(Explore, Arc<Waiter>)>,
@@ -110,23 +112,54 @@ impl Explore {
             if !used_up || full {
                 break;
             }
-            let Some(next) = out.rest.pop() else { break };
-            let Some(again) = next.again(next.rows.clone()) else {
-                out.rest.push(next);
-                break;
-            };
+            // Keep the opened parent in place until its child succeeds. A failed child
+            // can be retried at the same position after delivering earlier batches.
             let (rows, rests) = (out.all.rows, out.rest.len());
-            used_up = match next.region(shared, grant, head && out.batches.is_empty(), ctx, &mut out) {
-                // It comes up again after these batches, unless they are all that a limit needs.
+            let Some(parent) = out.rest.last_mut() else { break };
+            let child = match parent.narrow(shared, ctx).and_then(|_| parent.child()) {
+                Err(_) if rows > 0 => break,
+                result => result?,
+            };
+            let Some(child) = child else {
+                out.rest.pop();
+                continue;
+            };
+            let end = child.rows.end;
+            used_up = match child.region(shared, grant, head && out.batches.is_empty(), ctx, &mut out) {
                 Err(_) if rows > 0 && out.all.rows == rows => {
                     out.rest.truncate(rests);
-                    out.rest.push(again);
                     break;
                 }
-                used_up => used_up?,
+                result => result?,
             };
+            // A parked child owns only its own rows. Publish the following siblings
+            // separately, even if this child did not make a batch.
+            let parent = &mut out.rest[rests - 1];
+            if !parent.advance(end) {
+                out.rest.remove(rests - 1);
+            }
         }
+        out.flush(shared);
         Ok(out)
+    }
+
+    /// Next surviving child of an opened concat.
+    fn child(&self) -> VortexResult<Option<Self>> {
+        let Node::Tree { visit, known, .. } = &self.node else { unreachable!("opened concat") };
+        let Some(row) = next_row(&known.candidates, self.rows.start, self.rows.end) else { return Ok(None) };
+        let (child, start) = visit.plan.child(row - visit.base)?;
+        let base = visit.base + start;
+        let rows = row..(base + child.rows).min(self.rows.end);
+        let known = Arc::new(known.clip(rows.clone()));
+        let node = Node::Tree { visit: Visit::new(child, base), known, refine: None };
+        Ok(Some(Self { rows, need: 0, node, later: self.later.clone(), epoch: self.epoch }))
+    }
+
+    fn advance(&mut self, end: u64) -> bool {
+        let Node::Tree { known, .. } = &self.node else { unreachable!("opened concat") };
+        let Some(next) = next_row(&known.candidates, end, self.rows.end) else { return false };
+        self.rows.start = next;
+        true
     }
 
     /// Cuts batches until the goal is met, within the bytes allowed. The first live task may exceed
@@ -179,21 +212,11 @@ impl Explore {
                     self.node = Node::Struct(cursor);
                 }
                 Shape::Concat { .. } => {
-                    let (child, start) = visit.plan.child(row - visit.base)?;
-                    let base = visit.base + start;
-                    let rows = row..(base + child.rows).min(self.rows.end);
-                    if let Some(next) = next_row(&known.candidates, rows.end, self.rows.end) {
-                        out.rest.push(Explore {
-                            rows: next..self.rows.end,
-                            need: 0,
-                            node: Node::Tree { visit: visit.remainder(), known: Arc::clone(known), refine: None },
-                            later: self.later.clone(),
-                            epoch: self.epoch,
-                        });
+                    let Some(child) = self.child()? else { return Ok(true) };
+                    if self.advance(child.rows.end) {
+                        out.rest.push(self);
                     }
-                    let known = Arc::new(known.clip(rows.clone()));
-                    self.rows = rows;
-                    self.node = Node::Tree { visit: Visit::new(child, base), known, refine: None };
+                    self = child;
                 }
             }
         }
@@ -213,12 +236,30 @@ impl Explore {
             };
             match cut {
                 Cut::End => return Ok(true),
-                Cut::Batch(known, rows, columns, size) => {
+                Cut::Batch(known, rows, size) => {
                     self.need = 0;
                     self.rows.start = rows.end;
                     let later = self.later.clip(&rows);
                     self.later.advance(rows.end);
-                    out.push(Batch::new(rows, known, columns, later, self.epoch), size, joins, shared);
+                    let mut both = out.last;
+                    both.add(size);
+                    let join = joins && shared.joins(both.rows, both.bytes, both.away);
+                    let before = out.batches.len();
+                    let fields = cursor.columns.iter().map(|column| column.field);
+                    if !out.found.iter().map(|entry| entry.0).eq(fields.clone()) {
+                        out.flush(shared);
+                        out.found.extend(fields.clone().map(|field| (field, (0, 0))));
+                    }
+                    let (columns, candidates) = Batch::build(&mut out.batches, join, rows, known, later, self.epoch, fields);
+                    for ((column, dest), (_, sum)) in cursor.columns.iter_mut().zip(columns).zip(&mut out.found) {
+                        column.take(self.rows.start, candidates, &mut dest.leaves);
+                        let found = std::mem::take(&mut column.found);
+                        sum.0 += found.0;
+                        sum.1 += found.1;
+                    }
+                    out.last = if before == out.batches.len() { both } else { size };
+                    out.all.add(size);
+                    if !shared.conditions.is_empty() { out.flush(shared) }
                     joins = false;
                     if shared.enough(&out.batches) {
                         break;
@@ -242,6 +283,7 @@ impl Explore {
         let Some(next) = cursor.ahead.next_row(self.rows.start) else { return Ok(true) };
         self.rows.start = next;
         // Parts for others to explore meanwhile. Not under the scan lock, because it looks at the plan.
+        out.flush(shared);
         for _ in 0..shared.divides() {
             let Some(rest) = self.divide(shared.region_rows(grant.goal), shared) else { break };
             out.rest.push(std::mem::replace(&mut self, rest));
@@ -287,19 +329,10 @@ impl Explore {
 }
 
 impl Explored {
-    pub fn bytes(&self) -> usize { self.all.bytes }
+    pub fn bytes(&self) -> (usize, usize) { (self.all.bytes, self.all.away) }
 
-    fn push(&mut self, batch: Batch, size: Size, joins: bool, shared: &Shared) {
-        self.all.add(size);
-        let mut both = self.last;
-        both.add(size);
-        let fits = joins && shared.joins(both.rows, both.bytes, both.away);
-        let left = match self.batches.last_mut() {
-            Some(last) if fits => last.append(batch),
-            _ => Some(batch),
-        };
-        self.last = if left.is_some() { size } else { both };
-        self.batches.extend(left);
+    fn flush(&mut self, shared: &Shared) {
+        if !self.found.is_empty() { shared.ledger.leaves(self.found.drain(..)) }
     }
 }
 
@@ -347,7 +380,7 @@ pub struct LeafRef {
 pub struct ColumnLeaves { pub field: usize, pub leaves: Vec<LeafRef> }
 
 enum Cut {
-    Batch(Known, Range<u64>, Vec<ColumnLeaves>, Size),
+    Batch(Known, Range<u64>, Size),
     TooBig(usize),
     Blocked(Wants),
     End,
@@ -515,26 +548,20 @@ impl Cursor {
             // Evidence found further on emptied it.
             return self.cut(end..rows.end, left, later, shared, head, ctx);
         }
-        let columns: Vec<_> = self.columns.iter().map(|column| ColumnLeaves {
-            field: column.field,
-            leaves: column.leaves.iter().filter(|leaf| leaf.rows.start < end && known.candidates.overlaps_range(leaf.rows.clone())).cloned().collect(),
-        }).collect();
-        let new = || columns.iter().flat_map(|column| &column.leaves).filter(|leaf| !leaf.slot.is_reserved());
-        let bytes = new().map(LeafRef::new_bytes).sum();
-        let away = new().map(|leaf| leaf.away).sum();
+        let selected = || self.columns.iter().flat_map(|column| &column.leaves)
+            .filter(|leaf| leaf.rows.start < end && known.candidates.overlaps_range(leaf.rows.clone()));
+        let (mut bytes, mut away) = (0, 0);
+        for leaf in selected().filter(|leaf| !leaf.slot.is_reserved()) {
+            bytes += leaf.input_bytes;
+            away += leaf.away;
+        }
         if bytes > left {
             return Ok(Cut::TooBig(bytes));
         }
-        shared.ledger.leaves(self.columns.iter_mut().map(|column| (column.field, std::mem::take(&mut column.found))));
-        shared.reads.reserve(columns.iter().flat_map(|column| &column.leaves).map(|leaf| &leaf.slot));
-        for column in &mut self.columns {
-            while column.leaves.front().is_some_and(|leaf| leaf.rows.end <= end) {
-                column.leaves.pop_front();
-            }
-        }
+        shared.reads.reserve(selected().map(|leaf| &leaf.slot));
         self.ahead.advance(end);
         let size = Size { rows: known.candidates.len(), bytes, away };
-        Ok(Cut::Batch(known, start..end, columns, size))
+        Ok(Cut::Batch(known, start..end, size))
     }
 }
 
@@ -552,6 +579,19 @@ enum Cross {
 }
 
 impl Column {
+    /// Only a crossing leaf needs another reference in the remainder.
+    fn take(&mut self, end: u64, candidates: &RowSet, dest: &mut Vec<LeafRef>) {
+        while let Some(leaf) = self.leaves.front().filter(|leaf| leaf.rows.start < end) {
+            let keep = candidates.overlaps_range(leaf.rows.clone());
+            if leaf.rows.end > end {
+                if keep { dest.push(leaf.clone()) }
+                break;
+            }
+            let leaf = self.leaves.pop_front().unwrap();
+            if keep { dest.push(leaf) }
+        }
+    }
+
     /// The nodes on the way to a row that need no second look.
     fn open_at(&self, row: u64) -> impl Iterator<Item = &(Visit, Option<Refine>)> {
         self.path.iter().take_while(move |(visit, refine)| {

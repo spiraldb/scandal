@@ -217,6 +217,10 @@ fn measure(w: &Workload, profile: Profile, setting: Setting, seed: u64) -> Resul
     if w.top.is_none() && *rows.lock() != want {
         return Err(format!("{} rows, not {want}", rows.lock()));
     }
+    if std::env::var_os("STUDY_PHYSICAL").is_some() {
+        let stats = engine.stats();
+        println!("\nphysical {seed} {} {} {} {:?} {} {} {}", w.name, profile.name, label(setting.lookahead), setting.off, stats.reads, stats.bytes_read, out.elapsed);
+    }
     Ok(Row { elapsed: out.elapsed, wasted: out.wasted })
 }
 

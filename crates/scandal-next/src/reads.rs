@@ -14,7 +14,7 @@ use crate::plan::Span;
 use crate::policy::{Link, MAX_READ, RAISE_LOOKS};
 use crate::resolve::Slot;
 use crate::scan::{LinkEstimate, Stats};
-use crate::sync::{AtomicU64, AtomicUsize, Mutex};
+use crate::sync::{AtomicU64, AtomicUsize, Mutex, Operation, lock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Class { Required, Evidence, Speculative }
@@ -143,7 +143,7 @@ impl Reads {
         let inner = Inner { expected: estimate.latency_ns, bandwidth: estimate.bytes_per_s as f64 / 1e9, ..Default::default() };
         let reads = Self { lend, ..Default::default() };
         reads.publish(&inner);
-        *reads.inner.lock() = inner;
+        *lock(&reads.inner, Operation::Other) = inner;
         Arc::new(reads)
     }
 
@@ -170,7 +170,7 @@ impl Reads {
         }
         let runs = join(members);
         let any = !runs.is_empty();
-        let mut inner = self.inner.lock();
+        let mut inner = lock(&self.inner, Operation::Register);
         for mut run in runs {
             // A raise since they were asked for did not find them here.
             run.urgency = run.members.iter().filter_map(Member::urgency).fold(run.urgency, Urgency::min);
@@ -204,7 +204,7 @@ impl Reads {
         if !self.has_queued() {
             return None;
         }
-        let mut inner = self.inner.lock();
+        let mut inner = lock(&self.inner, Operation::Issue);
         let inner = &mut *inner;
         while !inner.closed && let Some(&(_, seed)) = inner.queue.first() {
             let (span, runs) = inner.group(seed, gap);
@@ -245,7 +245,7 @@ impl Reads {
 
     /// Hands the bytes to the slots. The caller fires the waiters and then calls [`Self::settled`].
     pub fn complete(&self, mut flight: Flight, result: VortexResult<ByteBuffer>, now: u64) -> Waiters {
-        let mut inner = self.inner.lock();
+        let mut inner = lock(&self.inner, Operation::Complete);
         inner.flying -= u64::from(flight.span.len);
         let result = result.and_then(|bytes| {
             if bytes.len() == flight.span.len as usize { Ok(bytes) } else {
@@ -313,7 +313,7 @@ impl Reads {
 
     /// Issues nothing more, and lets go of slots, which point back here.
     pub fn close(&self) {
-        self.inner.lock().closed = true;
+        lock(&self.inner, Operation::Other).closed = true;
         let mut cells = self.cells.lock();
         cells.closed = true;
         let kept = std::mem::take(&mut cells.kept);
@@ -322,7 +322,7 @@ impl Reads {
     }
 
     pub fn stats(&self) -> Stats {
-        let mut stats = self.inner.lock().stats.clone();
+        let mut stats = lock(&self.inner, Operation::Other).stats.clone();
         stats.bytes_wasted += self.wasted.load(Relaxed) as u64;
         Stats { peak_bytes: self.peak.load(Relaxed), ..stats }
     }

@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
-use smallvec::SmallVec;
 use vortex_array::arrays::{ChunkedArray, StructArray};
 use vortex_array::dtype::FieldNames;
 use vortex_array::validity::Validity;
@@ -50,23 +49,23 @@ impl Batch {
         for decoded in &self.decoded { assert_eq!(decoded.array.len() as u64, self.known.candidates.len()); }
     }
 
-    pub fn new(rows: Range<u64>, known: Known, columns: Vec<ColumnLeaves>, later: Later, epoch: u64) -> Self {
-        Self { rows, known, evaluated: vec![], columns, decoded: vec![], later, epoch, waiting: vec![], waiting_bytes: 0 }
-    }
-
-    /// Takes in the next batch, unless they need different columns.
-    pub fn append(&mut self, mut other: Self) -> Option<Self> {
-        let fields = |batch: &Self| batch.columns.iter().map(|column| column.field).collect::<SmallVec<[usize; 8]>>();
-        if self.epoch != other.epoch || fields(self) != fields(&other) {
-            return Some(other);
+    /// Extend a compatible batch in place. The cursor fills its columns directly.
+    pub fn build(
+        batches: &mut Vec<Self>, join: bool, rows: Range<u64>, known: Known,
+        mut later: Later, epoch: u64, fields: impl Iterator<Item = usize> + Clone,
+    ) -> (&mut [ColumnLeaves], &RowSet) {
+        if join && let Some(last) = batches.last_mut()
+            && last.epoch == epoch && last.columns.iter().map(|column| column.field).eq(fields.clone())
+        {
+            last.rows.end = rows.end;
+            last.known.extend(&known);
+            last.later.append(&mut later);
+        } else {
+            let columns = fields.map(|field| ColumnLeaves { field, leaves: vec![] }).collect();
+            batches.push(Self { rows, known, evaluated: vec![], columns, decoded: vec![], later, epoch, waiting: vec![], waiting_bytes: 0 });
         }
-        self.rows.end = other.rows.end;
-        self.known.extend(&other.known);
-        self.later.append(&mut other.later);
-        for (column, mut other) in self.columns.iter_mut().zip(other.columns) {
-            column.leaves.append(&mut other.leaves);
-        }
-        None
+        let last = batches.last_mut().unwrap();
+        (&mut last.columns, &last.known.candidates)
     }
 
     /// Rows that will be output whatever is still read, unless it fails.

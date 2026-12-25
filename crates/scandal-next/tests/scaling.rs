@@ -5,6 +5,8 @@
 //! Without the variables glibc returns large buffers to the system, and both sides mostly measure
 //! page faults.
 
+#[cfg(feature = "counters")]
+use scandal_next::counters::{self, Counters};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
@@ -175,20 +177,36 @@ fn scan(plan: &Arc<Plan>, data: &Arc<Vec<ByteBuffer>>, threads: usize, host: Hos
     let bell = Arc::new(Bell::default());
     let scan = open(plan, host == Host::Ordered, &bell, (host == Host::Lends).then(|| Arc::clone(data)));
     let workers = Mutex::new((0..threads).map(|_| scan.worker()).collect::<Vec<_>>());
+    #[cfg(feature = "counters")]
+    let total = Mutex::new(Counters::default());
     let cuts = Mutex::new(vec![]);
     let cost = timed(threads, |_| {
         let mut worker = workers.lock().pop().unwrap();
+        #[cfg(feature = "counters")]
+        counters::start(|| {
+            static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            START.get_or_init(Instant::now).elapsed().as_nanos() as u64
+        });
         let mut mine = vec![];
         bell.drive(&mut worker, now, |progress| match progress {
             Progress::Read(read) => { let bytes = bytes(data, read.span()); read.complete(now(), Ok(bytes)) }
             Progress::Output(batch) => mine.push((batch.start, batch.array.len() as u64)),
             _ => {}
         });
+        #[cfg(feature = "counters")]
+        total.lock().merge(counters::take());
         cuts.lock().append(&mut mine);
     });
     let mut cuts = cuts.into_inner();
     cuts.sort_unstable();
     assert_eq!(cuts.iter().map(|cut| cut.1).sum::<u64>(), ROWS);
+    #[cfg(feature = "counters")]
+    {
+        let Counters { locks, decisions, idle } = total.into_inner();
+        let stats = scan.stats();
+        println!("{host:?} {threads} {} {} {} {} {} {} {decisions:?} {idle:?} {locks:?}",
+            cost.cpu_ns, cost.wall_ns, cuts.len(), stats.explorers, stats.reads, stats.bytes_read);
+    }
     (cost, cuts)
 }
 
@@ -303,4 +321,55 @@ fn resident_scaling() {
         }
     }
     println!("load {}", load());
+}
+
+#[cfg(feature = "counters")]
+#[test]
+#[ignore = "prints per-scan lock and admission totals"]
+fn group_counters() {
+    let data = Arc::new((0..COLUMNS).map(|_| ByteBuffer::zeroed(ROWS as usize * 4)).collect());
+    println!("host threads cpu_ns wall_ns batches peak_explorers reads bytes decisions idle locks (see Counters)");
+    for (group, page) in [(128, 1), (8, 8), (1, 1)] {
+        println!("group {group}K page {page}K");
+        let plan = plan(group << 10, page << 10);
+        for threads in [1, 2, 8, 16] {
+            for host in [Host::Lends, Host::Reads] {
+                for _ in 0..3 {
+                    scan(&plan, &data, threads, host);
+                }
+            }
+        }
+    }
+}
+
+/// After the first resident group, hold the next explorer inside the host. Another worker
+/// should be able to take the following prefix even with a one-byte link window.
+#[test]
+fn lent_prefix_leaves_work_for_another_explorer() {
+    let (entered, waiting) = std::sync::mpsc::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    let paused = Mutex::new(paused);
+    let resident = Arc::new(move |span: Span| {
+        if span.object == 0 && span.offset == 4096 {
+            entered.send(()).unwrap();
+            paused.lock().recv().unwrap();
+        }
+        Some(ByteBuffer::zeroed(span.len as usize))
+    });
+    let config = Config {
+        resident: Some(resident),
+        lookahead: Lookahead::Fixed(1),
+        ..Config::new(scandal::session::new_scan_session())
+    };
+    let query = Query { filter: None, projection: vec![FieldOrdinal(0)], ordered: false, wanted: Wanted::All };
+    let scan = Scan::open(plan(1024, 1024), query, config).unwrap();
+    let (mut first, mut second) = (scan.worker(), scan.worker());
+    assert!(matches!(first.step(|| 0, true).unwrap(), Progress::Output(_)));
+    std::thread::scope(|scope| {
+        scope.spawn(move || first.step(|| 0, true).unwrap());
+        waiting.recv().unwrap();
+        let progress = second.step(|| 0, true);
+        resume.send(()).unwrap();
+        assert!(matches!(progress.unwrap(), Progress::Output(batch) if batch.start == 33 * 1024));
+    });
 }
