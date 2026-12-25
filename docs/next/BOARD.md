@@ -912,3 +912,7 @@ Both designs, made apart, keep the published wants with the owner while the work
 4. **Two occurrences of one plan node are two identities** unless the format shares the value by allocation.
 
 Stop rules: `h` above 0.3 µs, or packets of 1 to 2 ms keeping less than 85% at 32 workers on the dictionary shape, makes parts the first thing built. A scenario whose fix is a new flag instead of a derived answer sends the design back.
+
+## Parked: HUGEINT in the shipped engine
+
+`ngates/duckdb-hugeint` gives HUGEINT its own extension type and answers all 19 parity cases. It is parked: aggregates and group keys over HUGEINT lose their pushdown, because the engine's rules stop at `Decimal128`, and the adapter gains a dependency on the format crate (`reviews/codex-hugeint.md`). To take it up again, start from the engine's aggregate and grouping types, not from the reader. Apart from it: grouped `AVG(BIGINT)` divides after rounding the sum to a double, so three rows `9007199254740993, 0, 0` average to half a unit less than DuckDB says.
