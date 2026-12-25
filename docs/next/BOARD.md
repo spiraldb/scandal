@@ -949,3 +949,13 @@ Formats may give the keys of decode work, and name the scope that a value belong
 ## D55: formats describe, the engine decides, also with queues and keys
 
 A format supplies structure, legal cuts, dependencies, evidence and pure decoding. It writes no loop and no step, asks for nothing, and sees no bound, queue or worker. Keys and scopes are data in that description. Every byte range and every piece of decode work has a key, without exception; how long a value is kept is the engine's choice. I/O is a stage and a role under the same rule as the others. `owner.md` lists what no design may drop. The first draft of `queues.md` gave formats `explore` and `Run::step`, which decide timing: that part is withdrawn. Decode work hidden in lazily filled values of a reader (`scandal-next-parquet/src/chunk.rs`, `dictionary.rs`) becomes declared work with a key. A callback that decides anything needs a decision here first.
+
+## D56: facts are kept and combined, judgements are derived
+
+Three reviews in a row found evidence that is lost or that stalls, by arrival order, grouping or nesting (`reviews/codex-imply.md`, `codex-types.md`, `codex-types2.md`). The cause is one model: each offer of evidence is judged by itself, with vetoes, premises and suspended proofs to join them again.
+
+Instead (`reviews/codex-lattice.md`): for each referenced path, runs of rows hold what values are still possible: the highest lower bound, the lowest upper bound, the dictionaries, and which of ordinary, NaN and null remain. A new fact only intersects. A filter is judged from the facts of the rows it changed, as the set of outcomes still possible out of true, false and null: a row goes when true is impossible and has passed when only true is left. Intersection is commutative and idempotent, so order and grouping cannot matter. Columns that no predicate names hold nothing. A tightened bound judges again from the kept facts.
+
+Evidence is worth asking for where it could still change an undecided row, at one price: latency x bandwidth, bytes and decode time. No outcome is stored for each node of an expression until a measurement asks for it.
+
+The proof is one property test: random expressions, honest incomplete facts, cuts, orders and tightenings against brute force over small tables. It comes before the code, and must fail on today's.
