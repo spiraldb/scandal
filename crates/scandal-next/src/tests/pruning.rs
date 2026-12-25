@@ -382,8 +382,8 @@ fn ledger_weights_exact_counts_in_full() {
     let id = crate::condition::ConditionId(0);
     let kind = crate::ledger::Kind::TreeZones;
     let m = 1 << 20;
-    ledger.consulted((id, 0), kind, Some(4*m), 0, 0);
-    ledger.consulted((id, 0), kind, Some(m), m, 0);
+    ledger.consulted((id, 0), kind, Some(4*m), 0);
+    ledger.consulted((id, 0), kind, Some(m), m);
     assert_eq!(ledger.expected(id, kind), (m + 250) as f64 / (5*m + 1000) as f64);
 }
 

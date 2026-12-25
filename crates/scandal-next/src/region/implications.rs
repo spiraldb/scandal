@@ -12,7 +12,7 @@ use vortex_expr::{and, col, compare_with_mode, get_item, lit};
 use vortex_functions::expr::is_null;
 
 use super::rows::TOUCHES;
-use super::{Fact, Region, Rows, Trial};
+use super::{Fact, Region, Rows};
 use crate::condition::{ConditionId, Conditions, InclusiveUpper, NULL_TRIALS, TRIALS, ZONE_TRIALS, Zone, ZoneTable};
 use crate::ledger::{Kind, Ledger};
 use crate::plan::{Cell, Children, Evidence, Plan, Span, Step};
@@ -70,7 +70,7 @@ fn implication_model() -> VortexResult<()> {
                                             let valid = RowSet::from_ranges([a, b].into_iter().zip(7..9)
                                                 .filter(|(code, _)| *code < 5 - depth).map(|(_, row)| row..row + 1));
                                             let fact = Fact::NotNull(path[..depth].into());
-                                            region.rows.change(7..9, |s| s.known.prove(&fact, &valid));
+                                            region.rows.change(7..9, |s| { s.count_arrived(&fact, &valid, &ledger); });
                                         }
                                         Some((Kind::ColumnZones, counts_proof.clone()))
                                     }
@@ -80,15 +80,14 @@ fn implication_model() -> VortexResult<()> {
                                     }
                                 };
                                 if let Some((kind, proof)) = arrival {
-                                    let trial = Trial { proof: Arc::new(proof), kind, exact: true };
-                                    region.rows.learn(7..9, &[(trial, false)], &[], &ledger);
+                                    region.rows.learn(&proof, kind, true, None, &ledger);
                                 }
-                                let known = region.rows.clip(6..10);
-                                let open = known.open(condition.id());
+                                let known = &region.rows;
+                                let open = known.selected(Some(condition.id()));
                                 assert!(open.contains(6) && open.contains(9), "escaped coverage");
                                 for (i, code) in [a, b].into_iter().enumerate() {
                                     let row = 7 + i as u64;
-                                    let live = known.candidates.contains(row);
+                                    let live = known.selected(None).contains(row);
                                     if got[3] && i == 1 { assert!(!live); continue }
                                     assert!(live || !pass[code], "excluded a match, {expr} {a} {b} {order:?}");
                                     assert!(!live || open.contains(row) || pass[code], "proved a miss, {expr} {a} {b} {order:?}");
@@ -302,8 +301,7 @@ fn last_open_row_leaves_its_sibling_without_a_rule() -> VortexResult<()> {
         let table = ZoneTable::from_zones(ty, [1, 2].into(), &zones, &mut ctx)?;
         let condition = conditions.get(ConditionId(i as u32));
         let proof = condition.prove(0..2, &[(&condition.fields()[0], &table)], &mut ctx)?;
-        let trial = Trial { proof: Arc::new(proof), kind: Kind::ColumnZones, exact: true };
-        region.rows.learn(0..2, &[(trial, false)], &[], &ledger);
+        region.rows.learn(&proof, Kind::ColumnZones, true, None, &ledger);
         assert_eq!(region.rows.parts[0].pending.len(), 1 - i);
         if i == 0 {
             // A cut must give the rule to the open row and the facts
@@ -322,5 +320,25 @@ fn last_open_row_leaves_its_sibling_without_a_rule() -> VortexResult<()> {
         }
     }
     assert_eq!(region.rows.selected(None), RowSet::from_range(0..1));
+    Ok(())
+}
+
+#[test]
+fn review_one_trial_one_observation() -> VortexResult<()> {
+    let session = scandal::session::new_scan_session();
+    let int = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let dtype = DType::Struct(StructFields::new(["a"].into_iter().collect(), vec![int]), Nullability::NonNullable);
+    let filter = compare_with_mode(CompareOperator::Gt, CompareMode::TOTAL_ORDER, col("a"), lit(0_i64)).bind(&dtype)?;
+    let conditions = Conditions::compile(&dtype, Some(&filter), &[], &session)?;
+    let condition = conditions.get(ConditionId(0));
+    let dict = PrimitiveArray::from_iter([-1_i64, 7]).into_array();
+    let proof = condition.prove_values(0..14, &dict, &mut ExecutionCtx::new(session))?;
+    for width in [14, 1] {
+        let ledger = Ledger::default();
+        let mut rows = Rows::new(0..14);
+        for i in (0..14).step_by(width) { rows.change(i..i+width as u64, |_| {}); }
+        rows.learn(&proof, Kind::Values, true, None, &ledger);
+        assert!(ledger.consult(condition, Kind::Values), "width {width} exhausted backoff");
+    }
     Ok(())
 }

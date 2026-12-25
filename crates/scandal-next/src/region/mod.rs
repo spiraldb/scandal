@@ -22,7 +22,7 @@ use crate::explore::Walk;
 use crate::scan::Shared;
 
 pub use facts::{Fact, Known, root_rows};
-pub use rows::{Rows, Trial};
+pub use rows::Rows;
 pub use values::{Column, LeafRef};
 
 /// W is an unfinished column walk during exploration and () in a batch.
@@ -109,38 +109,34 @@ impl Region {
         }
     }
 
-    pub fn live(&self) -> RowSet { self.rows.selected(None) }
-    pub fn open(&self, id: ConditionId) -> RowSet { self.rows.open(id) }
+    pub fn selected(&self, id: Option<ConditionId>) -> RowSet { self.rows.selected(id) }
+    pub fn live(&self) -> RowSet { self.selected(None) }
     pub fn visible(&self) -> bool { self.deletes().next().is_none() }
 
-    pub fn rechecks(&self) -> bool { self.rows.parts.iter().any(|s| !s.checks.is_empty()) }
-
-    pub fn unread(&self) -> Rows { self.rows.clone() }
-
-    fn prune(&mut self) {
-        let live = self.live();
-        for c in &mut self.columns { c.leaves.retain(|leaf| live.overlaps_range(leaf.rows.clone())) }
+    pub fn unread(&self) -> Option<Rows> {
+        self.rows.parts.iter().any(|s| !s.checks.is_empty()).then(|| self.rows.clone())
     }
 
+    fn prune(&mut self) {
+        for c in &mut self.columns { c.leaves.retain(|leaf| self.rows.overlaps(&leaf.rows)) }
+    }
+
+    #[cfg(test)]
     fn restrict(&mut self, keep: &RowSet) {
         self.rows.keep(keep);
         self.prune();
     }
 
-    pub fn decide(&mut self, id: Option<ConditionId>, tested: &RowSet, mask: &Mask) -> VortexResult<u64> {
-        let open = id.map_or_else(|| self.live(), |id| self.open(id));
-        vortex_ensure!(&open == tested || open.difference(tested).is_empty(), "filter missed open rows");
-        let passing = tested.try_intersect_by_rank(mask)?;
-        let kept = if tested.len() == open.len() { passing } else { open.intersect(&passing) };
-        let rejected = open.len() - kept.len();
-        if rejected > 0 {
-            let live = self.live();
-            if open.len() == live.len() { self.restrict(&kept) }
-            else { self.restrict(&live.difference(&open.difference(&kept))) }
-        }
-        if let Some(id) = id {
-            for s in &mut self.rows.parts { s.known.prove(&Fact::Holds(id), &kept) }
-        }
-        Ok(rejected)
+    pub fn decide(&mut self, id: Option<ConditionId>, open: &RowSet, tested: &RowSet, mask: &Mask) -> VortexResult<u64> {
+        vortex_ensure!(open == tested || open.difference(tested).is_empty(), "filter missed open rows");
+        let failed = open.difference(&tested.try_intersect_by_rank(mask)?);
+        self.rows.parts.retain_mut(|s| {
+            s.known.exclude(&failed);
+            if s.known.candidates.is_empty() { return false }
+            if let Some(id) = id { s.known.record(Fact::Holds(id), s.known.candidates.clone()); }
+            true
+        });
+        if !failed.is_empty() { self.prune() }
+        Ok(failed.len())
     }
 }

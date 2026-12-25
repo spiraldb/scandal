@@ -17,7 +17,7 @@ use crate::batch;
 use crate::condition::{Advice, ConditionId, Conditions};
 use crate::explore::{Explore, Explored};
 use crate::fields::{Column, Field, Path};
-use crate::region::Known;
+use crate::region::{Fact, Rows};
 use crate::handle::{Handle, WeakHandle};
 use crate::ledger::Ledger;
 #[cfg(test)]
@@ -558,8 +558,8 @@ impl Shared {
         !self.ordered && !self.is_limited() && !self.is_tightening()
     }
 
-    pub fn open_conditions(&self, known: &Known) -> Vec<ConditionId> {
-        self.conditions.iter().filter(|c| c.is_advice() || !known.open(c.id()).is_empty()).map(|c| c.id()).collect()
+    pub fn open_conditions(&self, known: &Rows) -> Vec<ConditionId> {
+        self.conditions.iter().filter(|c| c.is_advice() || known.lacks(0..u64::MAX, &Fact::Holds(c.id()))).map(|c| c.id()).collect()
     }
 
     /// Whether a batch from several regions may be this large. Opened, all of it should fit in half of

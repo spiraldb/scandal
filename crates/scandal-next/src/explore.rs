@@ -17,7 +17,7 @@ use crate::ledger::Kind;
 use crate::plan::{Plan, Shape};
 use crate::policy::{BATCH_BYTES, REGION_BATCHES, SPLIT_ROWS, STEP_REGIONS};
 use crate::reads::{Class, Waiter};
-use crate::region::{Column, LeafRef, Region, Rows};
+use crate::region::{Column, Fact, LeafRef, Region, Rows};
 use crate::resolve::{Drive, Request, Slot, Until, leaf_bytes};
 use crate::scan::{Grant, Shared};
 
@@ -151,9 +151,9 @@ impl Explore {
             let mut local = Wants::default();
             // The remainder comes here once for every child, so it must not look at all of its rows.
             if !visit.is_open() {
-                let known = self.region.rows().clip(self.region.span().clone());
-                let conditions = shared.open_conditions(&known);
-                let ask = Ask { conditions: &conditions, rows: known.len(), head, column: None };
+                let known = self.region.rows();
+                let conditions = shared.open_conditions(known);
+                let ask = Ask { conditions: &conditions, rows: known.count(self.region.span().clone()), head, column: None };
                 visit.look(shared, &ask, self.region.walks().0, &mut local, ctx)?;
             }
             let Some(row) = self.region.rows().next_row(row) else { return Ok(true) };
@@ -331,7 +331,7 @@ enum Descent {
 
 impl Region<Walk> {
     fn enter(&mut self, visit: &mut Visit, shared: &Shared) -> VortexResult<Vec<ConditionId>> {
-        let conditions = shared.open_conditions(&self.rows().clip(self.span().clone()));
+        let conditions = shared.open_conditions(self.rows());
         let needed = |field: &usize| shared.projected.contains(field) || conditions.iter().any(|id| shared.first_reads(*id, *field));
         let mut demanded: Vec<_> = shared.demanded.iter().copied().filter(needed).collect();
         demanded.sort_by_key(|field| !conditions.iter().any(|id| shared.takes(*id).contains(field)));
@@ -428,7 +428,7 @@ impl Region<Walk> {
             let any_first = self.columns().iter().any(first);
             let agreed = leaves().all(|leaf| leaf.rows.end == end);
             let from = counted.unwrap_or(start);
-            taken += self.rows().clip(from..end).len();
+            taken += self.rows().count(from..end);
             for (column, leaf) in present().zip(leaves()) {
                 if (!any_first || first(column)) && counted.is_none_or(|counted| leaf.rows.start >= counted) {
                     added += leaf.new_bytes();
@@ -450,7 +450,7 @@ impl Region<Walk> {
             let pieces = (taken / SPLIT_ROWS).max(covered as u64 / BATCH_BYTES as u64).min(taken);
             if best.is_none() && pieces > 1 {
                 // The next cuts divide the rest alike. What the leaves need is read and opened once.
-                best = Some((self.rows().clip(start..end).split_at(taken.div_ceil(pieces), start..end), false));
+                best = Some((self.rows().split_at(taken.div_ceil(pieces), start..end), false));
                 break;
             }
             if agreed || !best.is_some_and(|(_, agreed)| agreed) {
@@ -464,14 +464,14 @@ impl Region<Walk> {
             }
         }
         let Some((end, _)) = best else { unreachable!("the loop ends with a cut") };
-        let known = self.rows().clip(start..end);
-        if known.len() == 0 {
+        let count = self.rows().count(start..end);
+        if count == 0 {
             // Evidence found further on emptied it.
             self.skip_to(end);
             return self.cut(conditions, left, shared, head, ctx);
         }
-        let is_used = |leaf: &&LeafRef| leaf.rows.start < end && known.overlaps(&leaf.rows);
-        let open: Vec<_> = conditions.iter().filter(|id| !known.open(**id).is_empty()).collect();
+        let is_used = |leaf: &&LeafRef| self.rows().next_row(start.max(leaf.rows.start)).is_some_and(|r| r < end.min(leaf.rows.end));
+        let open: Vec<_> = conditions.iter().filter(|id| self.rows().lacks(start..end, &Fact::Holds(**id))).collect();
         let (mut bytes, mut away, mut first) = (0, 0, None);
         for column in self.columns() {
             let new = || column.leaves.iter().filter(is_used).filter(|leaf| !leaf.slot.is_claimed());
@@ -487,7 +487,7 @@ impl Region<Walk> {
             return Ok(Cut::TooBig(first));
         }
         self.columns().iter().flat_map(|column| &column.leaves).filter(is_used).for_each(|leaf| leaf.slot.claim());
-        let size = Size { rows: known.len(), bytes, away, first };
+        let size = Size { rows: count, bytes, away, first };
         self.skip_to(start);
         Ok(Cut::Batch(self.batch(end), size))
     }
@@ -630,8 +630,7 @@ impl Column<Walk> {
             if !visit.is_open() && visit.look(shared, &ask, ahead, &mut local, ctx)? { return Ok(Descent::Revisit) }
             let open = visit.is_open();
             if (!open || visit.plan.refine.is_some()) && !shared.projected.contains(&self.field) {
-                let known = ahead.clip(row..end);
-                if !ask_conditions.iter().any(|id| shared.first_reads(*id, self.field) && !known.open(*id).is_empty()) {
+                if !ask_conditions.iter().any(|id| shared.first_reads(*id, self.field) && ahead.lacks(row..end, &Fact::Holds(*id))) {
                     *visit = visit.remainder();
                     *refine = None;
                     return Ok(Descent::Skip(end));
@@ -643,7 +642,7 @@ impl Column<Walk> {
                 // read in one wave.
                 let wanted = coarse.is_none() || !open || {
                     let span = row.max(visit.base)..visit.end();
-                    let mut kept = shared.expect_rows(ahead.clip(span).len()) as f64;
+                    let mut kept = shared.expect_rows(ahead.count(span)) as f64;
                     if !wants.slots.is_empty() {
                         kept *= conditions.iter().map(|id| 1.0 - shared.ledger.expected(*id, Kind::ColumnZones)).product::<f64>();
                     }

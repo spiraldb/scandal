@@ -34,28 +34,6 @@ impl Known {
         Self { candidates: RowSet::from_range(rows), proven: SmallVec::new() }
     }
 
-    pub(super) fn clip(&self, rows: Range<u64>) -> Self {
-        let rows = RowSet::from_range(rows);
-        Self {
-            candidates: self.candidates.intersect(&rows),
-            proven: self.proven.iter().map(|(fact, set)| (fact.clone(), set.intersect(&rows))).filter(|(_, set)| !set.is_empty()).collect(),
-        }
-    }
-
-    pub fn len(&self) -> u64 { self.candidates.len() }
-    pub fn overlaps(&self, rows: &Range<u64>) -> bool { self.candidates.overlaps_range(rows.clone()) }
-
-    /// The row that leaves `count` of the candidates in `rows` before it.
-    pub fn split_at(&self, count: u64, rows: Range<u64>) -> u64 {
-        let (mut lo, mut hi, mut left) = (rows.start, rows.end, count);
-        while hi - lo > 1 {
-            let mid = lo + (hi - lo) / 2;
-            let before = self.candidates.intersect(&RowSet::from_range(lo..mid)).len();
-            if before < left { (lo, left) = (mid, left - before) } else { hi = mid }
-        }
-        hi
-    }
-
     /// `rows` may cover far more than the candidates.
     pub(super) fn exclude(&mut self, rows: &RowSet) {
         if !rows.is_empty() && let Some(bounds) = self.candidates.bounds() {
@@ -64,6 +42,8 @@ impl Known {
     }
 
     pub(super) fn keep(&mut self, live: RowSet) {
+        #[cfg(test)]
+        crate::tests::work::FACTS.set(crate::tests::work::FACTS.get() + self.proven.len());
         self.proven.retain_mut(|(_, set)| {
             *set = set.intersect(&live);
             !set.is_empty()
@@ -71,49 +51,48 @@ impl Known {
         self.candidates = live;
     }
 
-    pub(crate) fn prove(&mut self, fact: &Fact, rows: &RowSet) {
-        let rows = self.candidates.intersect(rows);
-        if rows.is_empty() { return }
-        match self.proven.iter_mut().find(|(other, _)| other == fact) {
-            Some((_, set)) => *set = set.union(&rows),
-            None => self.proven.push((fact.clone(), rows)),
+    pub(crate) fn supported(&self, mut rows: RowSet, needs: &[Fact]) -> RowSet {
+        for fact in needs {
+            let Some(valid) = self.get(fact) else { return RowSet::empty() };
+            rows = rows.intersect(valid);
         }
+        rows
     }
 
-    /// Candidates for which the condition is still open.
-    pub fn open(&self, id: ConditionId) -> RowSet { self.lacking(&Fact::Holds(id)) }
-
-    /// Candidates for which the fact is not known.
-    pub fn lacking(&self, fact: &Fact) -> RowSet { self.missing(self.candidates.clone(), fact) }
-
-    pub(super) fn missing(&self, live: RowSet, fact: &Fact) -> RowSet {
-        match self.proven.iter().find(|(other, _)| other == fact) {
-            Some((_, set)) if set == &live => RowSet::empty(),
-            Some((_, set)) => live.difference(set),
-            None => live,
-        }
+    pub(crate) fn prove(&mut self, fact: &Fact, rows: &RowSet) -> bool {
+        let Some(bounds) = self.candidates.bounds() else { return false };
+        let rows = self.candidates.intersect(&rows.intersect(&RowSet::from_range(bounds)));
+        if rows.is_empty() { return false }
+        self.record(fact.clone(), rows)
     }
 
-    pub(super) fn extend(&mut self, other: &Self) {
-        self.candidates = self.candidates.union(&other.candidates);
-        for (fact, rows) in &other.proven { self.prove(fact, rows) }
-    }
-}
-
-/// First member at or after `from`, in logarithmic time.
-pub fn next_row(rows: &RowSet, from: u64, end: u64) -> Option<u64> {
-    let (mut lo, mut width) = (from, 1);
-    while lo < end {
-        let mut hi = lo.saturating_add(width).min(end);
-        if rows.overlaps_range(lo..hi) {
-            while hi - lo > 1 {
-                let mid = lo + (hi - lo) / 2;
-                if rows.overlaps_range(lo..mid) { hi = mid } else { lo = mid }
+    pub(super) fn record(&mut self, fact: Fact, rows: RowSet) -> bool {
+        match self.index(&fact) {
+            Some(i) => {
+                let set = &mut self.proven[i].1;
+                let before = set.len();
+                *set = if rows.len() == self.candidates.len() { rows } else { set.union(&rows) };
+                set.len() > before
             }
-            return Some(lo);
+            None => { self.proven.push((fact, rows)); true }
         }
-        lo = hi;
-        width = width.saturating_mul(2);
     }
-    None
+
+    pub(super) fn get(&self, fact: &Fact) -> Option<&RowSet> { Some(&self.proven[self.index(fact)?].1) }
+
+    fn index(&self, fact: &Fact) -> Option<usize> {
+        self.proven.iter().position(|(other, _)| {
+            #[cfg(test)]
+            crate::tests::work::FACTS.set(crate::tests::work::FACTS.get() + 1);
+            other == fact
+        })
+    }
+
+    pub(crate) fn open(&self, id: ConditionId) -> RowSet {
+        match self.get(&Fact::Holds(id)) {
+            Some(set) if set.len() == self.candidates.len() => RowSet::empty(),
+            Some(set) => self.candidates.difference(set),
+            None => self.candidates.clone(),
+        }
+    }
 }

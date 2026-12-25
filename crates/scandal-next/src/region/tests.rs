@@ -21,7 +21,7 @@ fn gap_and_visibility() {
     assert_eq!((left.span(), group.span()), (&(10..13), &(13..20)));
     left.append(group.batch(20));
     left.resolve().unwrap();
-    assert_eq!(left.unread().selected(None), RowSet::from_ranges([10..12, 16..17]));
+    assert_eq!(left.live(), RowSet::from_ranges([10..12, 16..17]));
     assert_eq!(root_rows(&RowSet::from_range(7..100), 10, &(10..20)).unwrap(), RowSet::from_range(17..20));
 }
 
@@ -41,14 +41,14 @@ fn selected(rows: &[Row], take: impl Fn(&Row) -> bool) -> RowSet {
 
 fn check(region: &Region, rows: &[Row], ctx: &mut ExecutionCtx) {
     let live = selected(rows, |r| r.live);
-    let mut unread = region.unread().selected(None);
+    let mut unread = region.live();
     assert_eq!(unread, live);
     for subset in [true, false] {
         unread = unread.difference(&selected(rows, |r| r.live && r.valid == subset));
     }
     assert!(unread.is_empty());
-    assert_eq!(region.open(ConditionId(0)), selected(rows, |r| r.live && !r.holds));
-    let facts = region.rows.clip(region.span().clone());
+    assert_eq!(region.selected(Some(ConditionId(0))), selected(rows, |r| r.live && !r.holds));
+    let facts = &region.rows;
     let all = selected(rows, |_| true);
     assert_eq!(facts.missing(all.clone(), &validity()), selected(rows, |r| !r.live || !r.valid));
     assert_eq!(facts.missing(all, &Fact::Holds(ConditionId(0))), selected(rows, |r| !r.live || !r.holds));
@@ -81,9 +81,9 @@ fn rejected_rows_own_no_facts() {
     let mut part = Region::new(7..11).batch(11);
     let live = part.live();
     part.rows.parts[0].known.prove(&validity(), &live);
-    part.decide(Some(ConditionId(0)), &live, &Mask::from_iter([true, false, false, true])).unwrap();
+    part.decide(Some(ConditionId(0)), &part.selected(Some(ConditionId(0))), &live, &Mask::from_iter([true, false, false, true])).unwrap();
     let gone = live.difference(&part.live());
-    assert_eq!(part.rows.clip(7..11).missing(gone.clone(), &validity()), gone);
+    assert_eq!(part.rows.missing(gone.clone(), &validity()), gone);
 }
 
 #[test]
@@ -99,7 +99,7 @@ fn a_finished_group_does_not_keep_the_whole_table() {
     let mut group = file.child(159_980..159_990).batch(159_990);
     assert_eq!(group.rows.parts[0].known.proven[0].1.len(), 10);
     assert_eq!(group.live(), RowSet::from_range(159_980..159_990));
-    assert!(group.open(ConditionId(0)).is_empty());
+    assert!(group.selected(Some(ConditionId(0))).is_empty());
     let left = group.batch(159_985);
     assert_eq!(left.live(), RowSet::from_range(159_980..159_985));
     assert_eq!(group.live(), RowSet::from_range(159_985..159_990));
@@ -174,7 +174,7 @@ fn cuts_conserve_packed_rows() {
         }
         for (mut part, mut rows) in parts.into_iter().rev() {
             let mask = Mask::from_iter(rows.iter().map(|r| r.at % 3 == 1));
-            part.decide(Some(ConditionId(0)), &selected(&rows, |_| true), &mask).unwrap();
+            part.decide(Some(ConditionId(0)), &part.selected(Some(ConditionId(0))), &selected(&rows, |_| true), &mask).unwrap();
             part.resolve().unwrap();
             for r in &mut rows {
                 r.holds |= r.live && r.at % 3 == 1;
@@ -218,10 +218,10 @@ fn shared_tail_and_local_evidence_agree_after_cuts() {
             for (part, span) in [(&left, start..at), (&region, at..u64::MAX)] {
                 assert_eq!(part.span(), &span);
                 let inside = |r: &Row| r.live && span.contains(&r.at);
-                let known = part.rows.clip(base..u64::MAX);
-                assert_eq!(known.candidates, selected(&rows, inside));
-                assert_eq!(known.open(ConditionId(0)), selected(&rows, |r| inside(r) && !r.holds));
-                assert_eq!(known.lacking(&validity()), selected(&rows, |r| inside(r) && !r.valid));
+                let known = &part.rows;
+                assert_eq!(known.selected(None), selected(&rows, inside));
+                assert_eq!(known.selected(Some(ConditionId(0))), selected(&rows, |r| inside(r) && !r.holds));
+                assert_eq!(known.missing(known.selected(None), &validity()), selected(&rows, |r| inside(r) && !r.valid));
                 assert_eq!(part.rows.next_row(base), rows.iter().find(|r| inside(r)).map(|r| r.at));
             }
             start = at;
@@ -248,4 +248,15 @@ fn joining_a_cut_leaf_visits_its_values_once() {
     check(&right, &rows[2..], &mut ctx);
     left.append(right);
     check(&left, &rows, &mut ctx);
+}
+
+impl Rows {
+    fn missing(&self, mut rows: RowSet, fact: &Fact) -> RowSet {
+        for s in &self.parts {
+            if let Some(set) = s.known.get(fact) {
+                rows = rows.difference(&set.intersect(&RowSet::from_range(s.span.clone())));
+            }
+        }
+        rows
+    }
 }

@@ -25,6 +25,7 @@ vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
 
 [dev-dependencies]
+scandal = { workspace = true, features = ["row-set-work"] }
 vortex-expr = { workspace = true }
 
 [lints.rust]

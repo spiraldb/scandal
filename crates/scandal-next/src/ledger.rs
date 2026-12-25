@@ -122,9 +122,8 @@ impl Ledger {
     }
 
     /// `tested` is None if that many addresses need not hold rows, and then all that counts is whether
-    /// it was of use.
-    pub fn consulted(&self, (condition, generation): (ConditionId, Generation), kind: Kind, tested: Option<u64>, excluded: u64, proven: u64) {
-        let decided = excluded + proven;
+    /// it was of use. Later discharges credit decisions with zero additional rows tested.
+    pub fn consulted(&self, (condition, generation): (ConditionId, Generation), kind: Kind, tested: Option<u64>, decided: u64) {
         let mut inner = self.0.lock();
         let entry = inner.evidence.entry((condition, kind)).or_default();
         if generation != entry.patience.generation { return }
@@ -291,7 +290,7 @@ mod tests {
         let ledger = Ledger::default();
         let key = (ConditionId(0), Kind::Values);
         ledger.0.lock().evidence.entry(key).or_default().patience.renew(1);
-        ledger.consulted((key.0, 0), key.1, Some(100), 0, 0);
+        ledger.consulted((key.0, 0), key.1, Some(100), 0);
         assert_eq!(ledger.0.lock().evidence[&key].tested, 0.0);
     }
 }

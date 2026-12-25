@@ -535,3 +535,5 @@ fn held_tail_from_a_buffer_cell() {
     assert_eq!(run(&scan), (0..6).map(|i| vec![i]).collect::<Vec<_>>());
     assert_eq!(scan.stats().bytes_read, 6 * 8);
 }
+
+pub(crate) mod work;

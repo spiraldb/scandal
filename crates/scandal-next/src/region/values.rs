@@ -67,7 +67,7 @@ impl LeafRef {
 impl Region {
     #[cfg(test)]
     pub fn assert_compact(&self) {
-        for d in self.columns.iter().filter_map(|c| c.decoded.as_ref()) { assert_eq!(d.array.len() as u64, self.live().len()); }
+        for d in self.columns.iter().filter_map(|c| c.decoded.as_ref()) { assert_eq!(d.array.len() as u64, self.rows.parts.iter().map(|s| s.known.candidates.len()).sum::<u64>()); }
     }
 
     pub fn park(&mut self, keep: impl Fn(usize, &Rows) -> bool, ctx: &mut ExecutionCtx) -> VortexResult<()> {
@@ -89,9 +89,7 @@ impl Region {
         self.columns.iter().filter(|c| fields.contains(&c.field)).map(of).reduce(|a, b| a.intersect(&b)).unwrap_or_else(|| open.clone())
     }
 
-    pub fn values(&mut self, fields: &[usize], rows: &RowSet, ctx: &mut ExecutionCtx) -> VortexResult<Vec<(usize, ArrayRef)>> {
-        let live = self.live();
-        let all = rows.len() >= live.len() && live.difference(rows).is_empty();
+    pub fn values(&mut self, fields: &[usize], rows: &RowSet, all: bool, ctx: &mut ExecutionCtx) -> VortexResult<Vec<(usize, ArrayRef)>> {
         fields.iter().map(|&field| {
             let c = self.columns.iter_mut().find(|c| c.field == field).ok_or_else(|| vortex_err!("column {field} was not demanded"))?;
             let array = match &mut c.decoded {
