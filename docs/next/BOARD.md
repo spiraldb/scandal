@@ -901,3 +901,14 @@ Crate tests (only `a_chunk_that_describes_itself` fails), oracle 20,000 simulate
 #### Not run
 
 Wall time of the final build, `tests/scaling.rs` and the lookahead studies: the machine became too busy. So the effect of the consumption prior and the gap rule on lookahead with a slow link is unmeasured. The presets have not been checked against a real object store.
+
+## D51: the core is `one-owner.md`, with four changes from `reviews/codex-owner.md`
+
+Both designs, made apart, keep the published wants with the owner while the work is out, derive readiness, issue and failure from that one graph, and rebuild every index in a check. That is settled. Taken from the Fable design: owner and bank, a job that comes back with its whole list of wants, packets sized by time, `Make` jobs, the waker inside `step`, parts possible and not built. Changed:
+
+1. **The core knows no payload.** `scandal-next-core` depends on nothing of ours or of Vortex and is `no_std` with `alloc`. `Owner` is generic over the job, value and error it moves and never looks at. Whatever would be dropped inside a transition goes to `Effects`. Its tests run on integers, in every order.
+2. **A charge lives in the backing allocation** (D50), minted by the shell when a read is issued, and gives itself back to the bank when the last holder drops it. The owner keeps no count of holders. Nothing is dropped while a lock is held.
+3. **The first step is the core alone**: the crate, its `audit`, the catalogue's scenarios replayed in every order with seeded mistakes that must be caught, and the lock measured with the real transitions at 1, 16, 32 and 64 workers. The port starts only when that holds.
+4. **Two occurrences of one plan node are two identities** unless the format shares the value by allocation.
+
+Stop rules: `h` above 0.3 µs, or packets of 1 to 2 ms keeping less than 85% at 32 workers on the dictionary shape, makes parts the first thing built. A scenario whose fix is a new flag instead of a derived answer sends the design back.
