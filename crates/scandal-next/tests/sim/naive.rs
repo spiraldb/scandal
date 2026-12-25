@@ -11,7 +11,7 @@ use scandal_next::condition::{Conditions, ZoneTable};
 use scandal_next::fields::Path;
 use scandal_next::plan::*;
 use scandal_next::scan::{Batch, Stats};
-use vortex_array::arrays::StructArray;
+use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::dtype::FieldNames;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
@@ -204,6 +204,33 @@ impl State {
         Ok(self.children[&key].clone().downcast().unwrap())
     }
 
+    fn open(&mut self, leaf: &Leaf) -> VortexResult<Option<Opened>> {
+        let span = leaf.inputs().first().and_then(|n| match n { Need::Bytes(s) => Some(*s), _ => None });
+        if let Some(opened) = span.and_then(|k| self.opened.get(&k)) { return Ok(Some(opened.clone())) }
+        let Some(opened) = self.run(leaf.inputs(), |i| leaf.open(i))? else { return Ok(None) };
+        self.stats.leaves_opened += 1;
+        if let Some(span) = span { self.opened.insert(span, opened.clone()); }
+        Ok(Some(opened))
+    }
+
+    // Decode independent domains directly and use ordinary take, without
+    // the engine's lowering, evidence or dictionary mask cache.
+    fn array(&mut self, plan: &ColumnPlan, ctx: &mut ExecutionCtx) -> VortexResult<Option<ArrayRef>> {
+        match plan.shape() {
+            Shape::Dict { codes, values } => {
+                let Some(c) = self.array(codes, ctx)? else { return Ok(None) };
+                let Some(v) = self.array(values, ctx)? else { return Ok(None) };
+                Ok(Some(v.take(c)?.execute::<vortex_array::Canonical>(ctx)?.into_array()))
+            }
+            Shape::Leaf(leaf, _) => {
+                let Some(opened) = self.open(leaf)? else { return Ok(None) };
+                let piece = Piece { opened, rows: 0..plan.rows(), mask: Mask::new_true(plan.rows() as usize) };
+                Ok(Some(leaf.codec().decode_erased(&[piece], ctx)?))
+            }
+            _ => panic!("unexpected toy dictionary child"),
+        }
+    }
+
     fn walk<const R: bool>(&mut self, plan: &Plan<R>, base: u64, of: Of, fine: bool, out: &mut Found, ctx: &mut ExecutionCtx) -> VortexResult<()> {
         // Fields as the node sees them.
         let (dtype, above) = match of {
@@ -228,17 +255,6 @@ impl State {
             let paths = paths.clone();
             let zones = match evidence {
                 Evidence::Zones(zones) => zones,
-                Evidence::Values(values) => {
-                    for (f, path) in paths {
-                        let Some(cell) = values(&path) else { continue };
-                        assert!(Arc::ptr_eq(&cell.erase(), &values(&path).unwrap().erase()), "stable cells");
-                        match self.typed(&cell)? {
-                            Some(array) => out.values.push((base..base + plan.rows(), f, array)),
-                            None => out.complete = false,
-                        }
-                    }
-                    continue;
-                }
                 _ => panic!("unknown evidence"),
             };
             let mut tables = vec![];
@@ -271,7 +287,21 @@ impl State {
             }
         }
         match plan.shape() {
-            Shape::Unopened(_) => unreachable!("refined above"),
+            Shape::Unopened(_) | Shape::Packed(_) => unreachable!("refined above"),
+            Shape::Dict { codes, values: entries } => {
+                let field = match of { Of::Field(Some(f)) | Of::Validity(f) => f, _ => unreachable!() };
+                let keys = self.array(codes, ctx)?;
+                let vals = self.array(entries, ctx)?;
+                let (Some(keys), Some(vals)) = (keys, vals) else { out.complete = false; return Ok(()) };
+                let dict = values(&vals, ctx);
+                assert_eq!(dict.len() as u64, entries.rows());
+                let keys = keys.execute::<PrimitiveArray>(ctx)?;
+                let valid = keys.validity()?.execute_mask(keys.len(), ctx)?;
+                out.table.columns[field].extend(keys.as_slice::<u32>().iter().zip(valid.iter()).map(|(&k, ok)| {
+                    if ok { dict[k as usize].clone() } else { None }
+                }));
+                if field < LEAVES { out.values.push((base..base + plan.rows(), field, Arc::new(vals))); }
+            }
             Shape::Struct { validity, .. } => {
                 let Of::Field(field) = of else { panic!("the validity of a struct is no struct") };
                 if field.is_none() {
@@ -297,6 +327,8 @@ impl State {
                     if let Shape::Leaf(leaf, None) = child.shape() {
                         leaves.push((leaf.clone(), child.rows()));
                     } else {
+                        self.leaves(&leaves, of, out, ctx)?;
+                        leaves.clear();
                         self.walk(&child, base + start, of, fine, out, ctx)?;
                     }
                     start = end;
@@ -314,22 +346,9 @@ impl State {
         let mut run = vec![];
         for (leaf, rows) in leaves {
             assert!(Arc::ptr_eq(leaf.codec(), first.codec()));
-            // The toy format keys stored leaves by span. All-valid bitmaps are computed.
-            let key = match leaf.inputs().first() {
-                Some(Need::Bytes(span)) => Some(*span),
-                None => None,
-                _ => panic!("unexpected toy input"),
-            };
-            let opened = if let Some(opened) = key.and_then(|k| self.opened.get(&k)) {
-                opened.clone()
-            } else {
-                let Some(opened) = self.run(leaf.inputs(), |inputs| leaf.open(inputs))? else {
-                    out.complete = false;
-                    continue;
-                };
-                self.stats.leaves_opened += 1;
-                if let Some(key) = key { self.opened.insert(key, opened.clone()); }
-                opened
+            let Some(opened) = self.open(leaf)? else {
+                out.complete = false;
+                continue;
             };
             let mid = rows / 2;
             for rows in [0..mid, mid..*rows] {

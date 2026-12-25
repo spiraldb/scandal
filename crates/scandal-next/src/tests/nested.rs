@@ -242,7 +242,8 @@ fn overlapping_projections_and_predicates_agree_at_every_null_depth() -> VortexR
         });
         if dictionary {
             let values = PrimitiveArray::from_iter((1..16_i64).step_by(2)).into_array();
-            leaf = leaf.with_evidence(Evidence::values(Cell::ready(values)));
+            let codes = PrimitiveArray::from_option_iter((0..16u32).map(|i| (i % 2 == 1).then_some(i / 2))).into_array();
+            leaf = ColumnPlan::dict(ColumnPlan::resident(codes), ColumnPlan::resident(values))?;
         }
         let field = get_item("x", get_item("x", col("s")));
         let filter = or(is_null(field.clone()), lt(field, 10));
@@ -318,4 +319,16 @@ fn review_prefix_storage() {
     let query = Query { filter: None, projection: (0..1000).map(|i| FieldOrdinal(i).into()).collect(), ordered: true, wanted: Wanted::All };
     let (bound, _) = crate::query::BoundQuery::bind(&root(1000), query, vec![], &session()).unwrap();
     assert_eq!(size_of_val(&bound.projected) + size_of_val(&bound.demanded), 2 * size_of::<usize>());
+}
+
+#[test]
+fn dictionary_validity_is_not_the_struct_it_describes() {
+    let values = ColumnPlan::resident(BoolArray::from_iter([true, false]).into_array());
+    let codes = ColumnPlan::resident(PrimitiveArray::from_iter([0u8, 1, 0]).into_array());
+    let bits = ColumnPlan::dict(codes, values).unwrap();
+    let child = Plan::structure(3, nullable(int()), Children::resident(vec![Arc::new(leaf(&plain(), 0, 0, 3))]), Some(Arc::new(bits))).unwrap();
+    let scan = open(structure(vec![child, leaf(&plain(), 0, 0, 3)]), Setup {
+        projection: vec![1], filter: Some(is_null(col("a"))), ..Default::default()
+    });
+    same(run(&scan), vec![vec![1]]);
 }

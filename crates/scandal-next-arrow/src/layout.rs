@@ -5,17 +5,18 @@ use std::sync::Arc;
 use arrow_ipc::{Block, BodyCompressionMethod, RecordBatch, convert::MessageBuffer};
 use arrow_schema::{DataType, Field, FieldRef, Fields};
 use scandal_next::condition::{ZoneColumns, ZoneTable};
-use scandal_next::plan::{Cell, Children, Codec, Evidence, ColumnPlan as Plan, Span};
+use scandal_next::plan::{Cell, Children, Evidence, ColumnPlan as Plan, Span};
 use vortex_array::arrays::PrimitiveArray;
-use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
+use vortex_array::{IntoArray, VortexSessionExecute};
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, Nullability};
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
-use crate::codec::{Column, Keys};
+use crate::codec::Column;
 
-pub(crate) type Dictionaries = HashMap<i64, (Cell<ArrayRef>, Arc<Keys>)>;
+pub(crate) type Dictionaries = HashMap<i64, Arc<Plan>>;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Position { node: usize, buffer: usize, view: usize }
@@ -121,12 +122,17 @@ impl Batch {
                     Plan::structure(rows, dtype.clone(), self.clone().fields(layout.children.clone()), validity)?
                 }
                 DataType::Dictionary(key, _) => {
-                    let (values, keys) = field.dict_id().and_then(|id| self.dicts.get(&id)).ok_or_else(|| vortex_err!("missing dictionary"))?;
+                    let values = field.dict_id().and_then(|id| self.dicts.get(&id)).ok_or_else(|| vortex_err!("missing dictionary"))?;
                     column.ty = *key.clone();
                     let spans = column.spans().collect::<Vec<_>>();
-                    let leaf = keys.leaf(0, (values.clone(), (Cell::ready(column), spans)));
-                    // Null dictionary entries can invalidate any non-null key.
-                    return Ok(Arc::new(Plan::dictionary(rows, leaf)));
+                    let session = self.session.clone();
+                    let key = session.arrow().from_arrow_field(&Field::new("", column.ty.clone(), field.is_nullable()))?;
+                    let DType::Primitive(ty, nulls) = key else { vortex_bail!("non-integer dictionary key") };
+                    let unsigned = DType::Primitive(ty.to_unsigned(), nulls);
+                    let codes = Plan::array(rows, unsigned.clone(), spans, move |mut bytes| {
+                        session.arrow().from_arrow_array(column.array(&mut bytes)?, nulls.is_nullable())?.cast(unsigned.clone())
+                    });
+                    return Ok(Arc::new(Plan::dict(Arc::new(codes), values.clone())?));
                 }
                 _ => column.plan(dtype.clone(), field.clone(), self.session.clone()),
             };

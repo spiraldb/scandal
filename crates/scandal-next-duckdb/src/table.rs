@@ -10,7 +10,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
-use crate::blocks::{Blocks, block, check, corrupt, follow};
+use crate::blocks::{Blocks, block, corrupt, follow};
 use crate::directory::{self, Part};
 use crate::file;
 
@@ -110,9 +110,6 @@ fn read<T>(
 }
 
 impl Table {
-    /// The payload of a block that nobody has checked yet.
-    pub fn check(&self, id: i64, raw: &ByteBuffer) -> VortexResult<ByteBuffer> { check(&self.store, id, raw) }
-
     /// A value parsed from the metadata stream at `start`, with the bytes it keeps.
     pub fn metadata<T: Send + Sync + 'static>(
         self: &Arc<Self>,

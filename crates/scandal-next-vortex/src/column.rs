@@ -2,8 +2,7 @@
 
 use std::sync::Arc;
 
-use scandal_next::plan::{Cell, Children, Codec, Evidence, ColumnPlan as Plan};
-use vortex_array::ArrayRef;
+use scandal_next::plan::{Children, Codec, Evidence, ColumnPlan as Plan};
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_layout::LayoutRef;
@@ -14,17 +13,14 @@ use vortex_layout::layouts::struct_::{Struct, StructLayout};
 use vortex_layout::layouts::zoned::{LegacyStats, Zoned};
 
 use crate::file::File;
-use crate::flat::{Blocks, array};
+use crate::flat::Blocks;
 use crate::stats;
 
 /// What holds for all layouts below a node.
 #[derive(Clone)]
 pub(crate) struct Column {
     file: Arc<File>,
-    /// Of the values, also below a dictionary.
     dtype: DType,
-    /// The layouts hold codes of these values.
-    dictionary: Option<Cell<ArrayRef>>,
 }
 
 /// The child that a layout always has.
@@ -34,7 +30,7 @@ pub(crate) fn child(layout: &LayoutRef, slot: usize) -> VortexResult<LayoutRef> 
 
 impl Column {
     pub fn new(file: &Arc<File>, layout: &LayoutRef) -> Self {
-        Self { file: Arc::clone(file), dtype: layout.dtype().clone(), dictionary: None }
+        Self { file: Arc::clone(file), dtype: layout.dtype().clone() }
     }
 
     /// Of a layout that holds the values.
@@ -45,32 +41,21 @@ impl Column {
             return Ok(plan.with_evidence(Evidence::zones(zones)));
         }
         if layout.is::<Dict>() {
-            let values = array(&self.file, &child(layout, 0)?, |values, _| Ok(values))?;
-            let column = Self { dictionary: Some(values.clone()), ..self.clone() };
-            let plan = column.codes(&child(layout, 1)?)?.holding(&values);
-            return Ok(plan.with_evidence(Evidence::values(values)));
+            let part = |slot| {
+                let node = child(layout, slot)?;
+                Self::new(&self.file, &node).plan(&node).map(Arc::new)
+            };
+            return Plan::dict(part(1)?, part(0)?);
         }
-        if layout.is::<Struct>() {
-            return Self::structure(&self.file, layout);
-        }
-        self.stored(layout, Self::plan)
-    }
-
-    /// Of a layout that holds codes. What it says about them says nothing about the values.
-    fn codes(&self, layout: &LayoutRef) -> VortexResult<Plan> {
-        if layout.is::<Zoned>() { self.codes(&child(layout, 0)?) } else { self.stored(layout, Self::codes) }
-    }
-
-    /// `below` is for layouts inside of this one, which hold the same.
-    fn stored(&self, layout: &LayoutRef, below: fn(&Self, &LayoutRef) -> VortexResult<Plan>) -> VortexResult<Plan> {
+        if layout.is::<Struct>() { return Self::structure(&self.file, layout) }
         if layout.is::<Flat>() {
             return self.leaf(&self.codec(layout, false), 0, layout);
         }
         if layout.is::<Chunked>() {
-            return self.chunks(layout, below);
+            return self.chunks(layout);
         }
         if layout.is::<LegacyStats>() {
-            return below(self, &child(layout, 0)?);
+            return self.plan(&child(layout, 0)?);
         }
         vortex_bail!("a {} layout is not supported here", layout.encoding_id())
     }
@@ -90,7 +75,7 @@ impl Column {
         scandal_next::plan::Plan::structure(layout.row_count(), dtype, fields, validity)
     }
 
-    fn chunks(&self, layout: &LayoutRef, below: fn(&Self, &LayoutRef) -> VortexResult<Plan>) -> VortexResult<Plan> {
+    fn chunks(&self, layout: &LayoutRef) -> VortexResult<Plan> {
         let mut rows = 0;
         let typed = layout.as_::<Chunked>();
         let row_ends: Vec<_> = (0..typed.nchildren()).map(|i| { rows += typed.child_row_count(i); rows }).collect();
@@ -100,7 +85,7 @@ impl Column {
             if chunk.is::<Flat>() {
                 return column.leaf(&codec, i, &chunk).map(Arc::new);
             }
-            below(&column, &chunk).map(Arc::new)
+            column.plan(&chunk).map(Arc::new)
         };
         Plan::lazy(self.dtype.clone(), row_ends.into(), children)
     }
@@ -115,10 +100,6 @@ impl Column {
             vortex_bail!("a struct in a flat layout is not supported");
         }
         let span = self.file.segment(layout.as_::<Flat>().segment_id())?;
-        let leaf = codec.leaf(u32::try_from(part)?, (span, self.dictionary.clone()));
-        Ok(match self.dictionary {
-            Some(_) => Plan::dictionary(layout.row_count(), leaf),
-            None => Plan::leaf(layout.row_count(), leaf),
-        })
+        Ok(Plan::leaf(layout.row_count(), codec.leaf(u32::try_from(part)?, span)))
     }
 }

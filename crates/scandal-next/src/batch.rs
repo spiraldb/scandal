@@ -4,7 +4,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use scandal::kernel::RowSet;
-use vortex_array::arrays::{ChunkedArray, StructArray};
+use vortex_array::arrays::dict::DictArraySlotsExt;
+use vortex_array::arrays::{ChunkedArray, Dict, DictArray, StructArray};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
@@ -15,10 +16,10 @@ use crate::evidence::{Later, Recheck};
 use crate::explore::{ColumnLeaves, LeafRef};
 use crate::known::Known;
 use crate::ledger::Form;
-use crate::plan::{ErasedCodec, Opened, Piece};
+use crate::plan::{Dictionary, ErasedCodec, Opened, Piece};
 use crate::policy::speculate;
 use crate::reads::{Class, Urgency, Waiter};
-use crate::resolve::{Drive, Slot, Until, Wave};
+use crate::resolve::{Drive, Request, Slot, Until, Wave};
 use crate::scan::{Clock, Shared};
 
 pub struct Batch {
@@ -92,8 +93,8 @@ impl Batch {
         if !shared.query.measures.is_empty() { return }
         self.waiting = shared.query.conditions.iter().map(Condition::id).filter(|id| !self.is_settled(shared, *id)).collect();
         self.waiting_bytes = self.projected_bytes(shared);
-        let slots = self.slots(|i| !shared.takes(next).contains(&i) && (i < shared.query.projected
-            || self.waiting.iter().any(|id| shared.takes(*id).contains(&i))), &self.known.candidates);
+        let slots = self.slots(|i| !shared.takes(next).contains(&i) &&
+            self.waiting.iter().any(|id| shared.takes(*id).contains(&i)), &self.known.candidates);
         let mut counted = vec![];
         let bytes = slots.iter().map(|slot| slot.weight() + slot.value_bytes(&mut counted)).sum();
         let fits = shared.reads.reserved() + wave.bytes() + bytes <= shared.memory;
@@ -123,6 +124,22 @@ impl Batch {
             if let Drive::Wait(waiter) = here {
                 return self.wait(waiter, ctx);
             }
+            let mut expanded = false;
+            for column in &mut self.columns {
+                if !column.leaves.iter().any(|l| l.packed.is_some() && l.slot.is_done()) { continue }
+                let mut pages = vec![];
+                for leaf in std::mem::take(&mut column.leaves) {
+                    if let Some(packed) = &leaf.packed && leaf.slot.is_done() {
+                        let children = packed.pages(&leaf, shared)?;
+                        pages.extend(children.iter().filter(|p| self.known.candidates.overlaps_range(p.rows.clone())).cloned());
+                        expanded = true;
+                    } else {
+                        pages.push(leaf);
+                    }
+                }
+                column.leaves = pages;
+            }
+            if expanded { continue }
             if !self.later.deletes.is_empty() {
                 // Before any condition, because a deleted row must not make one fail.
                 let before = self.known.candidates.clone();
@@ -148,7 +165,8 @@ impl Batch {
             let here = takes.iter().all(|field| self.columns.iter().any(|column| column.field == *field))
                 && self.slots(|i| takes.contains(&i), &self.known.candidates).iter().all(|slot| slot.is_here())
                 && !self.evaluated.contains(&condition.id());
-            if here && shared.ledger.pays(condition) {
+            if here && !self.columns.iter().any(|c| takes.contains(&c.field) && c.leaves.iter().any(|l| l.packed.is_some()))
+                && shared.ledger.pays(condition) {
                 let opened = self.drive(&self.slots(|i| takes.contains(&i), &self.known.candidates), Until::Done, shared)?;
                 if let Drive::Wait(waiter) = opened {
                     return self.wait(waiter, ctx);
@@ -248,7 +266,7 @@ impl Batch {
             .filter(|column| include(column.field) && !self.decoded.iter().any(|decoded| decoded.field == column.field))
             .flat_map(|column| &column.leaves)
             .filter(|leaf| rows.overlaps_range(leaf.rows.clone()))
-            .map(|leaf| &*leaf.slot)
+            .flat_map(|leaf| std::iter::once(&*leaf.slot).chain(leaf.dictionaries.iter().map(|slot| &**slot)))
             .collect()
     }
 
@@ -267,9 +285,16 @@ impl Batch {
                 Form::Survivors => (Form::Survivors, open.clone()),
             }
         };
-        let columns = self.columns(takes, &rows, ctx)?;
-        let input = condition.input.build(rows.len() as usize, &|column| pick(&columns, column))?;
-        let passing = rows.try_intersect_by_rank(&condition.filter(&input, ctx)?)?;
+        let mask = if let [field] = takes && condition.decided_by().is_some() && !condition.bindings()[0].dtype.is_struct()
+            && self.columns.iter().any(|c| c.field == *field && c.leaves.iter().any(|l| !l.dictionaries.is_empty()))
+        {
+            self.read_column(*field, &rows, Some(condition), ctx)?.1.unwrap()
+        } else {
+            let columns = self.columns(takes, &rows, ctx)?;
+            let input = condition.input.build(rows.len() as usize, &|column| pick(&columns, column))?;
+            condition.filter(&input, ctx)?
+        };
+        let passing = rows.try_intersect_by_rank(&mask)?;
         let kept = if rows.len() == open.len() { passing } else { open.intersect(&passing) };
         let rejected = open.len() - kept.len();
         if rejected > 0 {
@@ -334,20 +359,32 @@ impl Batch {
             }
             return decoded.array.filter(decoded.rows.subset_positional_mask(rows));
         }
+        self.read_column(field, rows, None, ctx).map(|pair| pair.0)
+    }
+
+    fn read_column(&mut self, field: usize, rows: &RowSet, filter: Option<&Condition>, ctx: &mut ExecutionCtx) -> VortexResult<(ArrayRef, Option<Mask>)> {
+        let candidates = &self.known.candidates;
+        let all = rows.len() >= candidates.len() && candidates.difference(rows).is_empty();
         let column = self.columns.iter_mut().find(|column| column.field == field).ok_or_else(|| vortex_err!("internal: column {field} was not demanded"))?;
-        let array = decode(&column.leaves, &self.rows, rows, ctx)?;
+        let (array, mask) = decode(&column.leaves, &self.rows, rows, filter, ctx)?;
         if all {
             self.decoded.push(Decoded { field: field, rows: rows.clone(), array: array.clone() });
             Slot::release(column.leaves.drain(..).map(|leaf| leaf.slot));
         }
-        Ok(array)
+        Ok((array, mask))
     }
 }
 
 impl Decoded {
     fn keep(&mut self, rows: &RowSet, ctx: &mut ExecutionCtx) -> VortexResult<()> {
         if rows.len() < self.rows.len() {
-            self.array = self.array.filter(self.rows.subset_positional_mask(rows))?.execute::<Canonical>(ctx)?.into_array();
+            let mask = self.rows.subset_positional_mask(rows);
+            self.array = if let Some(dict) = self.array.as_opt::<Dict>() {
+                let codes = dict.codes().filter(mask)?.execute::<Canonical>(ctx)?.into_array();
+                DictArray::try_new(codes, dict.values().clone())?.into_array()
+            } else {
+                self.array.filter(mask)?.execute::<Canonical>(ctx)?.into_array()
+            };
             self.rows = rows.clone();
         }
         Ok(())
@@ -360,38 +397,61 @@ fn pick(columns: &[(usize, ArrayRef)], column: usize) -> VortexResult<ArrayRef> 
 }
 
 /// Selected rows of consecutive leaves, one codec call for each run that shares a codec.
-fn decode(leaves: &[LeafRef], batch: &Range<u64>, rows: &RowSet, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+fn decode(leaves: &[LeafRef], batch: &Range<u64>, rows: &RowSet, filter: Option<&Condition>, ctx: &mut ExecutionCtx)
+    -> VortexResult<(ArrayRef, Option<Mask>)>
+{
     let mut arrays = vec![];
-    let mut run: Vec<Piece> = vec![];
-    let mut codec: Option<&Arc<dyn ErasedCodec>> = None;
-    let mut flush = |codec: Option<&Arc<dyn ErasedCodec>>, run: &mut Vec<Piece>| -> VortexResult<()> {
-        if let Some(codec) = codec && !run.is_empty() {
-            let len: usize = run.iter().map(|piece| piece.mask.true_count()).sum();
-            let array = codec.decode_erased(run, ctx)?;
-            vortex_ensure!(array.len() == len, "a codec returned {} rows for {len}", array.len());
-            arrays.push(array);
-            run.clear();
+    let mut masks = vec![];
+    let mut run = vec![];
+    let mut current: Option<(&Arc<dyn ErasedCodec>, &[Request])> = None;
+    let mut flush = |codec: &Arc<dyn ErasedCodec>, dictionaries: &[Request], run: &mut Vec<Piece>| -> VortexResult<()> {
+        let len: usize = run.iter().map(|piece| piece.mask.true_count()).sum();
+        let mut array = codec.decode_erased(run, ctx)?;
+        vortex_ensure!(array.len() == len, "a codec returned {} rows for {len}", array.len());
+        let mut residual = filter;
+        for (i, slot) in dictionaries.iter().enumerate() {
+            let dict = slot.typed::<Dictionary>()?;
+            let codes = dict.checked(array, ctx)?;
+            if i + 1 == dictionaries.len() && let Some(condition) = filter
+                && let Some(test) = dict.test(condition, len as u64, ctx)?
+            {
+                masks.push(test.apply(&codes, ctx)?);
+                residual = None;
+            }
+            array = dict.select(codes)?;
         }
+        if let Some(condition) = residual {
+            let input = condition.input.build(len, &|_| Ok(array.clone()))?;
+            masks.push(condition.filter(&input, ctx)?);
+        }
+        arrays.push(array);
+        run.clear();
         Ok(())
     };
     for leaf in leaves {
         let span = leaf.rows.start.max(batch.start)..leaf.rows.end.min(batch.end);
         let Some(mask) = rows.slice_to_mask(span.clone()).filter(|mask: &Mask| !mask.all_false()) else { continue };
         let Some(source) = leaf.slot.source.leaf() else { unreachable!("columns hold leaves") };
-        if codec.is_some_and(|codec| !Arc::ptr_eq(codec, &source.codec)) {
-            flush(codec, &mut run)?;
+        let dict = &leaf.dictionaries;
+        if let Some((codec, prev)) = current
+            && (!Arc::ptr_eq(codec, &source.codec) || !prev.iter().map(|s| Arc::as_ptr(s)).eq(dict.iter().map(|s| Arc::as_ptr(s))))
+        {
+            flush(codec, prev, &mut run)?;
         }
-        codec = Some(&source.codec);
+        current = Some((&source.codec, dict));
         let opened: Opened = Arc::clone(leaf.slot.value()?);
         run.push(Piece { opened, rows: span.start - leaf.rows.start..span.end - leaf.rows.start, mask });
     }
-    flush(codec, &mut run)?;
-    match arrays.len() {
-        0 => Err(vortex_err!("internal: no leaf holds the selected rows")),
-        1 => Ok(arrays.pop().unwrap()),
-        _ => {
-            let dtype = arrays[0].dtype().clone();
-            Ok(ChunkedArray::try_new(arrays, dtype)?.into_array())
-        }
-    }
+    let (codec, dict) = current.ok_or_else(|| vortex_err!("internal: no leaf holds the selected rows"))?;
+    flush(codec, dict, &mut run)?;
+    let mask = match masks.len() {
+        0 => None,
+        1 => masks.pop(),
+        _ => Some(Mask::concat(masks.iter())?),
+    };
+    let array = if arrays.len() == 1 { arrays.pop().unwrap() } else {
+        let dtype = arrays[0].dtype().clone();
+        ChunkedArray::try_new(arrays, dtype)?.into_array()
+    };
+    Ok((array, mask))
 }

@@ -6,14 +6,14 @@ use std::sync::{Arc, Weak};
 use parking_lot::Mutex;
 use scandal::kernel::RowSet;
 use smallvec::SmallVec;
-use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_ensure};
 
 use crate::condition::{ConditionId, Generation, Proof, ZoneTable};
 use crate::fields::{Field, Path};
 use crate::known::{Fact, Finding, root_rows};
 use crate::ledger::Kind;
-use crate::plan::{AnyCell, Cell, Evidence, FieldPath, Need, Plan, Shape};
+use crate::plan::{AnyCell, Cell, Dictionary, Evidence, FieldPath, Need, Plan, Shape};
 use crate::reads::Class;
 use crate::resolve::{self, Holds, Request, Slot};
 use crate::scan::Shared;
@@ -271,7 +271,9 @@ impl<const R: bool> Visit<R> {
             // a values proof stronger even when all our own tables are here.
             offers.retain(|offer| offer.kind == Kind::Values && !offer.ready.is_empty());
         }
-        if !offers.is_empty() && (seen.wants.evidence || ask.column.is_some() && self.plan.refinement().is_some()) {
+        let refining = self.plan.refinement().is_some()
+            || matches!(self.plan.shape(), Shape::Dict { codes, .. } if codes.refinement().is_some());
+        if !offers.is_empty() && (seen.wants.evidence || ask.column.is_some() && refining) {
             self.stage = Stage::Loading(offers);
         }
         Ok(!seen.wants.evidence)
@@ -337,15 +339,12 @@ impl<const R: bool> Visit<R> {
         // as futile.
         if offer.kind == Kind::Values {
             let slot = &offer.ready[0].slot;
-            let Ok(values) = slot.typed::<ArrayRef>() else { return Ok(()) };
-            // It costs as much as filtering the rows.
-            if values.len() as u64 > ask.rows {
-                return Ok(());
-            }
+            let Ok(values) = slot.typed::<Dictionary>() else { return Ok(()) };
             for &id in &offer.conditions {
                 let condition = shared.query.conditions.get(id);
                 let generation = condition.generation();
-                let proof = condition.prove_values(&values, not_null, self.plan.rows(), ctx).unwrap_or_default();
+                let Ok(Some(test)) = values.test(condition, ask.rows, ctx) else { continue };
+                let proof = test.proof(not_null, self.plan.rows());
                 self.found((id, generation), &proof, offer.kind, previous, shared, ask, seen)?;
             }
             return Ok(());
@@ -383,32 +382,51 @@ impl<const R: bool> Visit<R> {
         let kind = if ask.column.is_some() { Kind::ColumnZones } else { Kind::TreeZones };
         let mut offers = vec![];
         for evidence in self.plan.evidence() {
-            offers.extend(offers_of(evidence.is_zones(), kind, &|field| self.path(ask, field).map(|_| (self, evidence)), shared, ask));
+            offers.extend(offers_of(kind, &|field| self.path(ask, field).map(|_| (self, Some(evidence))), shared, ask));
         }
-        for is_zones in [true, false] {
-            for nth in (0..).take_while(|nth| self.fields.iter().any(|(_, visit)| visit.plan.evidence_of(is_zones, *nth).is_some())) {
-                let find = |field: &Path| {
-                    let visit = self.visited(field.first()?.0)?;
-                    Some((visit, visit.plan.evidence_of(is_zones, nth)?))
-                };
-                offers.extend(offers_of(is_zones, Kind::ColumnZones, &find, shared, ask));
-            }
+        for nth in 0..self.fields.iter().map(|(_, v)| v.plan.evidence().len()).max().unwrap_or(0) {
+            let find = |field: &Path| {
+                let visit = self.visited(field.first()?.0)?;
+                Some((visit, Some(visit.plan.evidence().get(nth)?)))
+            };
+            offers.extend(offers_of(Kind::ColumnZones, &find, shared, ask));
+        }
+        if matches!(self.plan.shape(), Shape::Dict { .. }) {
+            offers.extend(offers_of(Kind::Values, &|field| self.path(ask, field)?.is_empty().then_some((self, None)), shared, ask));
+        }
+        if !self.fields.is_empty() {
+            offers.extend(offers_of(Kind::Values, &|field| {
+                let visit = self.visited(field.first()?.0)?;
+                matches!(visit.plan.shape(), Shape::Dict { .. }).then_some((visit, None))
+            }, shared, ask));
         }
         offers
     }
 }
 
-/// Finds what has evidence on a field.
-type Find<'a, const R: bool> = &'a dyn Fn(&Path) -> Option<(&'a Visit<R>, &'a Evidence)>;
+type Find<'a, const R: bool> = &'a dyn Fn(&Path) -> Option<(&'a Visit<R>, Option<&'a Evidence>)>;
 
-fn offers_of<const R: bool>(is_zones: bool, kind: Kind, find: Find<R>, shared: &Shared, ask: &Ask) -> Vec<Offer> {
+fn offers_of<const R: bool>(kind: Kind, find: Find<R>, shared: &Shared, ask: &Ask) -> Vec<Offer> {
     let source = |field: &Path| {
         let (visit, evidence) = find(field)?;
         let path = field.get(visit.depth..)?;
-        let cell = match evidence { Evidence::Zones(table) => table(path)?.erase(), Evidence::Values(values) => values(path)?.erase() };
-        Some(Source { field: field.clone(), slot: visit.slot(&cell, shared) })
+        let cell = match evidence {
+            Some(Evidence::Zones(table)) => table(path)?.erase(),
+            None => {
+                let Shape::Dict { values, .. } = visit.plan.shape() else { return None };
+                values.entries().erase()
+            }
+        };
+        let slot = visit.slot(&cell, shared);
+        if evidence.is_none() && let Shape::Dict { codes, values } = visit.plan.shape()
+            && codes.coarse_bytes().is_some_and(|n| n <= shared.round_trip_bytes())
+            && codes.adjacent(values) && slot.cell_bytes(&[]) > 0
+        {
+            return None;
+        }
+        Some(Source { field: field.clone(), slot })
     };
-    if is_zones {
+    if kind != Kind::Values {
         // Conditions share tables, so one condition that wants a table serves the others.
         let fields_of = |id: ConditionId| shared.query.conditions.get(id).fields();
         let conditions: Vec<_> = ask.conditions.iter().copied().filter(|id| fields_of(*id).any(|field| find(field).is_some()) && shared.ledger.consult(shared.query.conditions.get(*id), kind)).collect();
@@ -454,6 +472,9 @@ impl Slot {
     /// Bytes to read for the values that a leaf takes, beyond the cells in `counted`. They are work
     /// like its own bytes, though its weight leaves them out because leaves share them.
     pub fn value_bytes(&self, counted: &mut Vec<usize>) -> usize {
+        if let resolve::Source::Cell(cell) = &self.source {
+            return self.reads.unread(cell, counted, &[]);
+        }
         let Some(leaf) = self.source.leaf() else { return 0 };
         leaf.inputs.iter().filter_map(|need| {
             let Need::Value(cell) = need else { return None };

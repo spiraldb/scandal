@@ -11,6 +11,7 @@ use std::sync::{Arc, Weak};
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 use vortex_buffer::ByteBuffer;
+use vortex_session::VortexSession;
 use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
 
 use crate::plan::{AnyCell, Input, Inputs, Leaf, Need, Plan, Retained, Shape, Span, Step, Value};
@@ -129,6 +130,8 @@ pub fn address(cell: &Arc<dyn AnyCell>) -> usize { Arc::as_ptr(cell).cast::<()>(
 pub struct Holds { slots: Mutex<SmallVec<[Arc<Slot>; 2]>>, _above: Option<Arc<Holds>> }
 
 impl Holds {
+    pub fn nested(above: Option<Arc<Self>>) -> Self { Self { _above: above, ..Self::default() } }
+
     /// Of a node, which has its own only if it says anything about cells.
     pub fn below<const R: bool>(above: &Option<Arc<Self>>, plan: &Plan<R>) -> Option<Arc<Self>> {
         let deletes = matches!(plan.shape(), Shape::Struct { deletes: Some(_), .. });
@@ -626,9 +629,9 @@ impl Source {
             Source::Leaf { .. } => self.leaf().map_or((&[], &[]), |leaf| (&leaf.inputs, &leaf.likely)),
         }
     }
-    fn run(&self, inputs: &Inputs) -> VortexResult<Step<Value>> {
+    fn run(&self, inputs: &Inputs, session: Option<&VortexSession>) -> VortexResult<Step<Value>> {
         match self {
-            Source::Cell(cell) => cell.parse(inputs),
+            Source::Cell(cell) => cell.parse_in(inputs, session),
             Source::Leaf { .. } => {
                 let leaf = self.leaf().ok_or_else(|| vortex_err!("internal: not a leaf"))?;
                 leaf.open(inputs)
@@ -834,13 +837,13 @@ impl<'a> Sweep<'a> {
     }
 
     /// Runs what was claimed, to be followed by [`Self::finish`]. False if nothing was.
-    pub fn open(&mut self, mut opened: impl FnMut(&Leaf)) -> bool {
+    pub fn open(&mut self, session: Option<&VortexSession>, mut opened: impl FnMut(&Leaf)) -> bool {
         if self.run.is_empty() {
             return false;
         }
         self.pending.clear();
         for Run { slot, inputs } in std::mem::take(&mut self.run) {
-            let step = inputs.and_then(|inputs| slot.source.run(&Inputs(&inputs)));
+            let step = inputs.and_then(|inputs| slot.source.run(&Inputs(&inputs), session));
             slot.settle(step, self);
             slot.source.leaf().filter(|_| slot.is_done()).into_iter().for_each(&mut opened);
         }
@@ -1048,7 +1051,7 @@ impl Shared {
                 return Ok(Drive::Ready);
             }
             let (mut leaves, runs) = (0, sweep.run.len());
-            if !sweep.open(|leaf| { leaves += 1; self.note_opened(leaf) }) {
+            if !sweep.open(Some(&self.session), |leaf| { leaves += 1; self.note_opened(leaf) }) {
                 // Another worker may have finished a source while we subscribed to the rest.
                 if first && slots.clone().any(|(slot, _)| slot.is_done()) {
                     return Ok(Drive::Ready);

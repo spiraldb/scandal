@@ -208,7 +208,7 @@ pub(crate) struct Shared {
     pub reads: Arc<Reads>,
     pub ledger: Ledger,
     pub query: BoundQuery,
-    session: VortexSession,
+    pub(crate) session: VortexSession,
     notify: Arc<dyn Fn() + Send + Sync>,
     workers: AtomicUsize,
     pub memory: usize,

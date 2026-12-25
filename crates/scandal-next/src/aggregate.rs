@@ -102,7 +102,7 @@ impl Visit {
         for column in 0..shared.query.projected {
             let path = &shared.query.columns[column].path;
             for evidence in self.plan.evidence() {
-                let Evidence::Zones(get) = evidence else { continue };
+                let Evidence::Zones(get) = evidence;
                 let Some(cell) = get(path) else { continue };
                 let slot = self.slot(&cell.erase(), shared);
                 if !slot.is_done() { continue }

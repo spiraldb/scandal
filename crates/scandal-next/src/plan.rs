@@ -5,28 +5,31 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::ops::{Range, RangeInclusive};
 use std::panic::Location;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
 use smallvec::SmallVec;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::dtype::{DType, Nullability};
-use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
+use vortex_session::VortexSession;
 
 use crate::condition::ZoneTable;
 
 mod inputs;
+mod dict;
+pub(crate) use dict::Dictionary;
 
 pub use inputs::{Buffer, Handles, Input, Inputs, Need, Request, Requests, Span, Sparse, Step};
 use inputs::erase;
 
 pub type Value = Arc<dyn Any + Send + Sync>;
 
-type Parse<T> = Box<dyn Fn(&Inputs) -> VortexResult<Step<T>> + Send + Sync>;
+type Parse<T> = Box<dyn Fn(&Inputs, Option<&VortexSession>) -> VortexResult<Step<T>> + Send + Sync>;
 
 /// Something that is made once for several users, such as a footer, an offset index or a dictionary. It
 /// holds no value and no state: these belong to the scan that is resolving it. Its identity is its
@@ -98,11 +101,17 @@ impl<T: Send + Sync + 'static> Cell<T> {
     pub fn read_likely<R: Requests, L: Request>(
         requests: R, likely: Vec<L>, parse: impl Fn(Bound<'_, R>) -> VortexResult<Step<T, R::More>> + Send + Sync + 'static,
     ) -> Self {
+        Self::bind(requests, likely, move |args, _| parse(args))
+    }
+
+    fn bind<R: Requests, L: Request>(
+        requests: R, likely: Vec<L>, parse: impl Fn(Bound<'_, R>, Option<&VortexSession>) -> VortexResult<Step<T, R::More>> + Send + Sync + 'static,
+    ) -> Self {
         let mut inputs = SmallVec::new();
         let (layout, shape) = requests.declare(&mut inputs);
         let likely = likely.into_iter().map(L::need).collect();
-        Self::with_likely(inputs.into_vec(), likely, move |inputs| {
-            erase::<_, R>(parse(R::bind(inputs.0, layout, &shape, sealed::Key))?, inputs.0.len(), layout)
+        Self::recipe(inputs.into_vec(), likely, move |inputs, session| {
+            erase::<_, R>(parse(R::bind(inputs.0, layout, &shape, sealed::Key), session)?, inputs.0.len(), layout)
         })
     }
 
@@ -111,7 +120,11 @@ impl<T: Send + Sync + 'static> Cell<T> {
         Self::with_likely(inputs, vec![], parse)
     }
     /// `likely` lists needs that `parse` will probably ask for. The engine may fetch them early.
+    #[cfg(test)]
     pub(crate) fn with_likely(inputs: Vec<Need>, likely: Vec<Need>, parse: impl Fn(&Inputs) -> VortexResult<Step<T>> + Send + Sync + 'static) -> Self {
+        Self::recipe(inputs, likely, move |inputs, _| parse(inputs))
+    }
+    fn recipe(inputs: Vec<Need>, likely: Vec<Need>, parse: impl Fn(&Inputs, Option<&VortexSession>) -> VortexResult<Step<T>> + Send + Sync + 'static) -> Self {
         Self(Arc::new(CellInner::Read { inputs, likely, parse: Box::new(parse) }))
     }
     /// Already known, for example from a footer.
@@ -136,17 +149,18 @@ pub trait AnyCell: sealed::Sealed + Send + Sync {
     fn inputs(&self) -> &[Need];
     fn likely(&self) -> &[Need];
     fn ready(&self) -> Option<Value>;
-    fn parse(&self, inputs: &Inputs) -> VortexResult<Step<Value>>;
+    fn parse(&self, inputs: &Inputs) -> VortexResult<Step<Value>> { self.parse_in(inputs, None) }
+    fn parse_in(&self, inputs: &Inputs, session: Option<&VortexSession>) -> VortexResult<Step<Value>>;
 }
 
 impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
     fn inputs(&self) -> &[Need] { match self { Self::Ready(_) => &[], Self::Read { inputs, .. } => inputs } }
     fn likely(&self) -> &[Need] { match self { Self::Ready(_) => &[], Self::Read { likely, .. } => likely } }
     fn ready(&self) -> Option<Value> { match self { Self::Ready(value) => Some(Arc::clone(value) as _), Self::Read { .. } => None } }
-    fn parse(&self, inputs: &Inputs) -> VortexResult<Step<Value>> {
+    fn parse_in(&self, inputs: &Inputs, session: Option<&VortexSession>) -> VortexResult<Step<Value>> {
         Ok(match self {
             Self::Ready(value) => Step::Ready(Arc::clone(value) as _, 0),
-            Self::Read { parse, .. } => match parse(inputs)? {
+            Self::Read { parse, .. } => match parse(inputs, session)? {
                 Step::More(needs) => Step::More(needs),
                 Step::Ready(value, weight) => Step::Ready(Arc::new(value) as _, weight),
             },
@@ -174,7 +188,8 @@ pub struct Plan<const ROWS: bool = true> {
     rows: u64,
     dtype: DType,
     shape: Shape<ROWS>,
-    codes: Option<Arc<Self>>,
+    whole: OnceLock<Cell<Dictionary>>,
+    finer: Option<Cell<Arc<Self>>>,
     evidence: Vec<Evidence>,
     held: Vec<Arc<dyn AnyCell>>,
     origin: &'static Location<'static>,
@@ -184,10 +199,12 @@ pub struct Plan<const ROWS: bool = true> {
 pub type ColumnPlan = Plan<false>;
 
 pub enum Shape<const ROWS: bool> {
+    Dict { codes: Arc<ColumnPlan>, values: Arc<ColumnPlan> },
     Concat { row_ends: Arc<[u64]>, children: Children<ROWS> },
     Struct { fields: Children, validity: Option<Arc<ColumnPlan>>, deletes: Option<Cell<RowSet>> },
     Leaf(Leaf, Option<Cell<Arc<Plan<ROWS>>>>),
     Unopened(Cell<Arc<Plan<ROWS>>>),
+    Packed(Cell<Arc<ColumnPlan>>),
 }
 
 /// A lazy child costs nothing until visited. The engine shares one visit across a cut.
@@ -331,19 +348,6 @@ impl Leaf {
     }
 }
 
-/// Expansion of a native dictionary needs exactly the same inputs.
-struct Expand(Arc<dyn ErasedCodec>);
-
-impl ErasedCodec for Expand {
-    fn output_type(&self) -> DType { self.0.output_type() }
-    fn open_erased(&self, part: u32, layout: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
-        self.0.open_erased(part, layout, inputs)
-    }
-    fn decode_erased(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        Ok(self.0.decode_erased(run, ctx)?.execute::<Canonical>(ctx)?.into_array())
-    }
-}
-
 struct Whole<F> { read: F, dtype: DType, rows: u64 }
 
 impl<F> ErasedCodec for Whole<F>
@@ -381,23 +385,17 @@ pub type FieldPath = [FieldOrdinal];
 #[derive(Clone)]
 pub enum Evidence {
     Zones(Arc<dyn Fn(&FieldPath) -> Option<Cell<ZoneTable>> + Send + Sync>),
-    /// Every non-null value of the field in these rows is among these, such as a dictionary that all
-    /// pages use. Entries that occur in no row are allowed.
-    Values(Arc<dyn Fn(&FieldPath) -> Option<Cell<ArrayRef>> + Send + Sync>),
 }
 
 impl Evidence {
     /// A table of the node itself.
     pub fn zones(table: Cell<ZoneTable>) -> Self { Self::Zones(Arc::new(move |path| path.is_empty().then(|| table.clone()))) }
-    /// All values of the node itself.
-    pub fn values(values: Cell<ArrayRef>) -> Self { Self::Values(Arc::new(move |path| path.is_empty().then(|| values.clone()))) }
-    pub(crate) fn is_zones(&self) -> bool { matches!(self, Self::Zones(_)) }
 }
 
 impl<const R: bool> Plan<R> {
     #[track_caller]
     fn new(rows: u64, dtype: DType, shape: Shape<R>) -> Self {
-        Self { rows, dtype, shape, codes: None, evidence: vec![], held: vec![], origin: Location::caller() }
+        Self { rows, dtype, shape, whole: OnceLock::new(), finer: None, evidence: vec![], held: vec![], origin: Location::caller() }
     }
 
     pub fn rows(&self) -> u64 { self.rows }
@@ -408,7 +406,7 @@ impl<const R: bool> Plan<R> {
     pub fn refinement(&self) -> Option<&Cell<Arc<Self>>> {
         match &self.shape {
             Shape::Unopened(cell) | Shape::Leaf(_, Some(cell)) => Some(cell),
-            _ => None,
+            _ => self.finer.as_ref(),
         }
     }
 
@@ -428,29 +426,6 @@ impl<const R: bool> Plan<R> {
     pub fn leaf(rows: u64, leaf: Leaf) -> Self {
         Self::new(rows, leaf.codec.output_type(), Shape::Leaf(leaf, None))
     }
-
-    /// The same rows as plain values or as codes with their dictionary.
-    /// The recipes may have different inputs and different opened types.
-    /// Evidence, refinement and scope belong to the enclosing node.
-    #[track_caller]
-    pub fn forms(rows: u64, plain: Leaf, codes: Leaf) -> VortexResult<Self> {
-        let mut plan = Self::leaf(rows, plain);
-        let codes = Self::leaf(rows, codes);
-        codes.check_type(plan.dtype(), "dictionary form")?;
-        plan.codes = Some(Arc::new(codes));
-        Ok(plan)
-    }
-
-    /// A native dictionary whose plain form is standard Vortex expansion.
-    #[track_caller]
-    pub fn dictionary(rows: u64, codes: Leaf) -> Self {
-        let plain = Leaf { codec: Arc::new(Expand(codes.codec.clone())), ..codes.clone() };
-        let mut plan = Self::leaf(rows, plain);
-        plan.codes = Some(Arc::new(Self::leaf(rows, codes)));
-        plan
-    }
-
-    pub fn codes(&self) -> Option<&Arc<Self>> { self.codes.as_ref() }
 
     /// Only lazy children need explicit exclusive ends.
     #[track_caller]
@@ -486,7 +461,11 @@ impl<const R: bool> Plan<R> {
 
     pub fn with_evidence(mut self, evidence: Evidence) -> Self { self.evidence.push(evidence); self }
     pub fn with_refine(mut self, refine: Cell<Arc<Self>>) -> VortexResult<Self> {
-        let Shape::Leaf(_, finer) = &mut self.shape else { vortex_bail!("only a leaf can have an optional refinement at {}", self.origin) };
+        let finer = match &mut self.shape {
+            Shape::Leaf(_, finer) => finer,
+            Shape::Packed(_) | Shape::Dict { .. } => &mut self.finer,
+            _ => vortex_bail!("no coarse alternative at {}", self.origin),
+        };
         *finer = Some(refine);
         Ok(self)
     }
@@ -497,11 +476,6 @@ impl<const R: bool> Plan<R> {
     /// can lend them to later requests while this node is held.
     pub fn holding_bytes(self, object: u32, offset: u64, bytes: ByteBuffer) -> Self {
         self.holding(&Cell::ready(Retained { object, offset, bytes }))
-    }
-
-    /// The nth zones, or values.
-    pub(crate) fn evidence_of(&self, is_zones: bool, nth: usize) -> Option<&Evidence> {
-        self.evidence.iter().filter(|evidence| evidence.is_zones() == is_zones).nth(nth)
     }
 
     pub fn field(&self, index: usize) -> VortexResult<Arc<ColumnPlan>> {
@@ -526,7 +500,7 @@ impl<const R: bool> Plan<R> {
     }
 
     pub(crate) fn refined(&self, plan: Arc<Self>) -> VortexResult<Arc<Self>> {
-        let min = if R && matches!(self.shape, Shape::Unopened(_)) { 0 } else { self.rows };
+        let min = if (R || self.rows == u64::MAX && self.whole.get().is_some()) && matches!(self.shape, Shape::Unopened(_)) { 0 } else { self.rows };
         plan.check(&self.dtype, min..=self.rows, "refinement")?;
         Ok(plan)
     }
@@ -550,6 +524,25 @@ impl<const R: bool> Plan<R> {
         let child = self.get(index)?;
         let start = row_ends[index] - child.rows;
         Ok((child, start))
+    }
+}
+
+impl ColumnPlan {
+    /// The bytes of a page or chunk describe their own subdivision. Resolve
+    /// them with the batch that needs the data, after selection.
+    pub fn packed(rows: u64, dtype: DType, contents: Cell<Arc<Self>>) -> Self {
+        Self::new(rows, dtype, Shape::Packed(contents))
+    }
+
+    pub(crate) fn coarse_bytes(&self) -> Option<usize> {
+        match self.shape() {
+            Shape::Packed(cell) => Some(cell.erase().inputs().iter().map(|n| match n {
+                Need::Bytes(s) => s.len as usize, Need::Value(_) => 0,
+            }).sum()),
+            Shape::Dict { codes, .. } => codes.coarse_bytes(),
+            Shape::Leaf(leaf, _) => Some(crate::resolve::leaf_bytes(leaf)),
+            _ => None,
+        }
     }
 }
 
@@ -606,6 +599,8 @@ impl Directory {
 impl<const R: bool> fmt::Debug for Plan<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let shape = match &self.shape {
+            Shape::Packed(_) => "Packed".to_string(),
+            Shape::Dict { .. } => "Dict".to_string(),
             Shape::Unopened(_) => "Unopened".to_string(),
             Shape::Concat { row_ends, .. } => format!("Concat({})", row_ends.len()),
             Shape::Struct { .. } => "Struct".to_string(),

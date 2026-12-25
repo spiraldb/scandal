@@ -243,7 +243,7 @@ fn footer_zones_are_scan_work() {
 }
 
 #[test]
-fn independent_index_inputs_and_dictionary_forms() {
+fn independent_indexes_and_shared_dictionary() {
     let session = scandal::session::new_scan_session();
     let column = StringArray::from_iter_values((0..1024).map(|i| if i % 2 == 0 { "a" } else { "b" }));
     let batch = RecordBatch::try_from_iter([("text", Arc::new(column) as ArrayRef)]).unwrap();
@@ -269,18 +269,45 @@ fn independent_index_inputs_and_dictionary_forms() {
     let [Need::Bytes(b)] = column.inputs() else { panic!() };
     assert_ne!(a, b);
     let pages = common::resolve(refine, &file, &mut rng, &session).unwrap();
-    let Evidence::Values(get) = &chunk.evidence()[1] else { panic!() };
-    let values = get(&[]).unwrap().erase();
-    for plan in [chunk, pages.get(0).unwrap(), pages.get(1).unwrap()] {
-        let Shape::Leaf(plain, _) = plan.shape() else { panic!() };
-        let Shape::Leaf(codes, _) = plan.codes().unwrap().shape() else { panic!() };
-        let [Need::Bytes(data), Need::Value(lookup)] = plain.inputs() else { panic!() };
-        let [Need::Bytes(same), Need::Value(entries)] = codes.inputs() else { panic!() };
-        assert_eq!(data, same);
-        assert!(Arc::ptr_eq(entries, &values));
-        assert!(!Arc::ptr_eq(lookup, entries));
-        let [Need::Value(left)] = lookup.inputs() else { panic!() };
-        let [Need::Value(right)] = entries.inputs() else { panic!() };
-        assert!(Arc::ptr_eq(left, right));
+    let mut shared = None;
+    for i in [0, 1] {
+        let page = pages.get(i).unwrap();
+        let page = match page.shape() {
+            Shape::Packed(cell) => common::resolve(cell, &file, &mut rng, &session).unwrap(),
+            _ => page,
+        };
+        let Shape::Dict { codes, values } = page.shape() else { panic!("{page:?}") };
+        assert!(codes.dtype().is_unsigned_int());
+        assert_eq!(codes.rows(), 128);
+        assert!(Arc::ptr_eq(shared.get_or_insert_with(|| values.clone()), values));
+        let actual = common::resolve(values.refinement().unwrap(), &file, &mut rng, &session).unwrap();
+        assert_eq!(actual.rows(), 2);
     }
+}
+
+#[test]
+fn coarse_mixed_headers_do_not_need_a_decompressed_dictionary() {
+    let session = scandal::session::new_scan_session();
+    let column = StringArray::from_iter_values((0..1024).map(|i| {
+        if i < 256 { "same".to_owned() } else { format!("distinct value {i}") }
+    }));
+    let batch = RecordBatch::try_from_iter([("text", Arc::new(column) as ArrayRef)]).unwrap();
+    let props = WriterProperties::builder().set_dictionary_page_size_limit(128)
+        .set_write_batch_size(64).set_data_page_row_count_limit(128).build();
+    let mut bytes = vec![];
+    let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let file = Bytes::from(bytes);
+    let root = open(0, file.len() as u64, &session);
+    let mut rng = Rng(2);
+    let plan = common::resolve(&root, &file, &mut rng, &session).unwrap();
+    let chunk = plan.get(0).unwrap().field(0).unwrap();
+    let Shape::Packed(parts) = chunk.shape() else { panic!("{chunk:?}") };
+    assert!(matches!(parts.erase().inputs(), [Need::Bytes(_)]));
+    assert!(parts.erase().likely().is_empty(), "the coarse span includes the dictionary bytes");
+    let pages = common::resolve(parts, &file, &mut rng, &session).unwrap();
+    let Shape::Concat { row_ends, .. } = pages.shape() else { panic!() };
+    assert!(matches!(pages.get(0).unwrap().shape(), Shape::Dict { .. }));
+    assert!(matches!(pages.get(row_ends.len() - 1).unwrap().shape(), Shape::Leaf(..)));
 }

@@ -145,14 +145,13 @@ fn column_chunk(footer: &Arc<Footer>, group: usize, field: usize, leaf: usize, d
         // Too large for one read.
         (Err(_), Some(refine)) => Plan::unopened(chunk.rows, chunk.output.clone(), refine),
         (whole, None) => whole?,
-    });
+    })?;
     if let Some(index) = &index {
         plan = plan.holding(index);
     }
     if chunk.dtype == chunk.output {
         let page_zones = index.as_ref().map(|index| stats::pages(&chunk, FieldOrdinal(field), index)).transpose()?.flatten();
         if let Some(zones) = page_zones { plan = plan.with_evidence(Evidence::zones(zones)); }
-        if let Some(values) = chunk.values() { plan = plan.with_evidence(Evidence::values(values)); }
     }
     Ok(plan)
 }

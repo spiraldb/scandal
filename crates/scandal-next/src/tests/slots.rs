@@ -28,7 +28,7 @@ fn parse(reads: &Arc<Reads>, slot: &Arc<Slot>) {
     let sweep = &mut Sweep::new(reads, 1 << 20, None);
     sweep.visit(slot, Urgency { class: Class::Required, at: 1 }, Until::Done, None);
     sweep.finish();
-    assert!(sweep.open(|_| {}));
+    assert!(sweep.open(None, |_| {}));
     sweep.finish();
 }
 
@@ -77,7 +77,7 @@ fn finish(reads: &Arc<Reads>, slot: &Arc<Slot>, mut fail: impl FnMut() -> bool) 
         let sweep = &mut Sweep::new(reads, 1 << 20, None);
         sweep.visit(slot, Urgency { class: Class::Required, at }, Until::Done, None);
         sweep.finish();
-        let _ = sweep.open(|_| {});
+        let _ = sweep.open(None, |_| {});
         sweep.finish();
         for read in reads.take(usize::MAX, 0, 0, true) {
             let bytes = if fail() { Err(vortex_err!("injected")) } else { Ok(answer(read.span)) };
@@ -446,7 +446,7 @@ fn a_parser_failure_wakes_a_consumer_after_delivery() {
         assert!(!reads.has_woken());
         let mut explorer = Sweep::new(&reads, 0, None);
         explorer.visit(&slot, Urgency { class: Class::Evidence, at: 1 }, Until::Done, None);
-        assert!(explorer.open(|_| {}));
+        assert!(explorer.open(None, |_| {}));
         explorer.finish();
         if more {
             let next = reads.take(1, 0, 0, true).pop().unwrap();

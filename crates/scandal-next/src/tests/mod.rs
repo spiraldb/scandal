@@ -4,7 +4,7 @@ mod aggregates;
 mod cost;
 mod ending;
 mod faults;
-mod forms;
+mod dict;
 mod host;
 mod incremental;
 mod nested;
@@ -96,6 +96,13 @@ fn span(field: usize, start: u64, rows: u64) -> Span { Span { object: field as u
 fn leaf(codec: &Arc<dyn ErasedCodec>, field: usize, start: u64, rows: u64) -> ColumnPlan {
     let leaf = Leaf { layout: 0, part: 0, inputs: smallvec![Need::Bytes(span(field, start, rows))], likely: smallvec![], codec: Arc::clone(codec) };
     Plan::leaf(rows, leaf)
+}
+
+fn indexed(field: usize, start: u64, rows: u64, entries: u64, values: Cell<ArrayRef>, dtype: DType) -> ColumnPlan {
+    let keys = Plan::array(rows, DType::Primitive(PType::U32, Nullability::NonNullable), span(field, start, rows), move |_| {
+        Ok(PrimitiveArray::from_iter((0..rows).map(|row| (row % entries) as u32)).into_array())
+    });
+    ColumnPlan::dict(Arc::new(keys), ColumnPlan::deferred_array(dtype, values)).unwrap()
 }
 
 fn structure<const R: bool>(fields: Vec<ColumnPlan>) -> Plan<R> {
