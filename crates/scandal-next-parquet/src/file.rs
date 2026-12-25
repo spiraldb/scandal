@@ -119,8 +119,13 @@ impl Field {
         let chunk = Arc::new(Chunk::try_new(footer, group, leaves.start, dtype)?);
         let index = pages::index(&chunk)?;
         let page_zones = index.as_ref().map(|index| stats::pages(&chunk, FieldOrdinal(field), index)).transpose()?.flatten();
-        let mut plan = chunk.whole()?;
-        plan.refine = index.filter(|_| chunk.has_page_decoder()).map(|index| pages::refine(&chunk, &index));
+        let refine = index.filter(|_| chunk.has_page_decoder()).map(|index| pages::refine(&chunk, &index));
+        let plan = match (chunk.whole(), refine) {
+            (Ok(plan), Some(refine)) => plan.with_refine(refine),
+            // Too large for one read.
+            (Err(_), Some(refine)) => Plan::unopened(chunk.rows, chunk.dtype.clone(), refine),
+            (whole, None) => whole?,
+        };
         Ok(Self { plan: Arc::new(plan), page_zones, values: chunk.values() })
     }
 }

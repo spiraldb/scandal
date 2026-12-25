@@ -118,6 +118,15 @@ fn arrow(case: &Case, args: &Args, session: &VortexSession, rows: &Fingerprint) 
 fn once(case: &Case, args: &Args, engine: &str, session: &VortexSession) -> VortexResult<f64> {
     let file = File::open(&args.file)?;
     let len = file.metadata()?.len();
+    if matches!(args.format, Format::DuckDb { .. }) {
+        for wal in scandal_next_duckdb::wal_paths(&args.file) {
+            match std::fs::metadata(&wal) {
+                Ok(found) => scandal_next_duckdb::ensure_checkpointed(&wal, found.len())?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
     let disk = Disk { file, len, format: args.format.clone(), trace: args.trace, reads: 0.into(), bytes: 0.into() };
     let rows = Fingerprint::default();
     let batches = <[AtomicU64; 2]>::default();
