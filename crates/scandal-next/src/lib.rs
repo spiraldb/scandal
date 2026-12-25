@@ -17,8 +17,10 @@ pub mod plan;
 mod policy;
 mod query;
 mod reads;
+pub mod recipes;
 mod resolve;
 pub mod scan;
+pub mod split;
 mod sync;
 #[cfg(test)]
 mod tests;

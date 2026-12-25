@@ -27,7 +27,12 @@ vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
 
 [dev-dependencies]
+divan = { workspace = true }
 scandal = { workspace = true, features = ["row-set-work"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
+
+[[bench]]
+name = "recipes"
+harness = false
