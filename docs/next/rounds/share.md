@@ -41,3 +41,18 @@ For wall time divide parallel batch terms by measured effective concurrency. The
 Have the host sample CPU and elapsed deltas around builds and gathers, recording entries, payload bytes and rows.
 Fit setup and slopes from different sizes. One string width cannot separate entry and byte slopes here.
 Check against the minimum median in every cell before admission. No 10% guarantee has been established.
+
+## Timed: share the whole table once the rows still to come reach its entries
+
+Seven alternating trials of all 432 cells, Ohm release build, node 1 (`times.csv`). About three cores were busy with a compiler that escaped the freeze, on either node. Each rule picks between per batch and whole table and is compared with the best of all three ways in every cell. R = selected rows still to come through this dictionary, D = its entries.
+
+| Rule | CPU, 1 worker mean / p95 / worst | CPU, 16 workers | Wall, 16 workers |
+|---|---|---|---|
+| never share | 1.89 / 8.9 / 209 | 1.62 / 6.8 / 57 | 1.20 / 2.5 / 16 |
+| always share | 1.72 / 33 / 497 | 1.30 / 5.9 / 48 | 1.94 / 22 / 126 |
+| share if R >= D | 1.05 / 1.5 / 2.4 | 1.04 / 1.4 / 2.3 | 1.04 / 1.25 / 2.8 |
+| share if R >= 4 D | 1.24 / 3.4 / 12 | 1.22 / 3.1 / 15 | 1.03 / 1.3 / 1.8 |
+
+- The grid has no cells between 0.5 and 2 D, so those thresholds cannot be told apart.
+- The table of used entries only is the best way by more than 5% in 15 of 216 cells with one worker and 5 of 216 in wall time with sixteen. It is not worth a third way.
+- With sixteen workers and a million entries sharing saves 1.6 to 15 times the CPU, yet wall time ranges from 1.8 times faster to 2.9 times slower, because one worker builds the table while the others wait. The build has to be split by entry range, each range with its own key.
