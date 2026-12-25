@@ -15,18 +15,16 @@ pub const MIN_BATCH_BYTES: usize = 256 << 10;
 pub const REGION_BATCHES: usize = 8;
 /// Resolved cells kept for the rest of the scan, beyond those in use.
 pub const CELL_BYTES: usize = 64 << 20;
+/// Opened leaves are published together up to this many bytes of input.
+pub const SETTLE_BYTES: usize = 256 << 10;
 /// Expected rejection of evidence not consulted yet.
 pub const PRIOR_REJECTION: f64 = 0.25;
 /// Useless consultations in a row before a source is skipped, and the longest skip.
 pub const FUTILE: u32 = 4;
 pub const MAX_SKIP: u32 = 1024;
-/// Until the link is full, lookahead multiplies by this once per round trip.
-pub const GROWTH: usize = 2;
-/// The link is taken to be full once a round trip raises the delivered bandwidth by less than this.
-pub const STILL_RISING: f64 = 1.25;
 /// Under a limit, explore until the rows expected to survive exceed what is missing by this.
 pub const LIMIT_MARGIN: f64 = 1.25;
-/// Round trips of data to keep on the way once the link is known.
+/// Round trips of data to keep on the way.
 pub const GAIN: f64 = 2.0;
 
 /// Whether to read now what is needed only if rows survive. `useful` is the share of such bytes that
@@ -43,7 +41,7 @@ pub struct Link {
     pub consumption: Option<f64>,
     /// Most delivered in the lifetime of any read.
     pub bandwidth: Option<f64>,
-    /// Mean over reads issued with little else on the way. Their own transfer is still included.
+    /// Of a read that has the link to itself, without its transfer.
     pub latency: Option<u64>,
 }
 
@@ -62,44 +60,39 @@ impl Link {
     }
 }
 
-/// The byte target. It starts at one region per worker, grows until the link is full, and then
-/// follows what the link delivers and the workers consume.
+/// The byte target. Until the link is known it is one region per worker. Then it is a few round trips
+/// of what the link delivers, so it grows for as long as reading further ahead brings more.
 pub struct Window {
     lookahead: Lookahead,
     workers: usize,
     memory: usize,
-    /// Bytes of a typical region, unknown until the first one is cut.
+    /// Bytes of a typical batch, and of the first one. Later ones follow the target, so they cannot
+    /// define it.
     region: Option<usize>,
-    /// Bytes of the first region. Later ones follow the target, so they cannot define it.
     first: usize,
-    /// The target until the link has been full.
-    startup: Option<usize>,
-    grown_at: u64,
-    /// Delivered bandwidth at that time.
-    bandwidth: f64,
 }
 
 impl Window {
     pub fn new(lookahead: Lookahead, workers: usize, memory: usize) -> Self {
-        Self { lookahead, workers: workers.max(1), memory, region: None, first: 1, startup: Some(0), grown_at: 0, bandwidth: 0.0 }
+        Self { lookahead, workers: workers.max(1), memory, region: None, first: MIN_BATCH_BYTES }
     }
 
     /// What an exploring task is expected to yield.
-    pub fn region(&self) -> usize { self.region.unwrap_or(1).max(1) }
+    pub fn region(&self) -> usize { self.region.unwrap_or(MIN_BATCH_BYTES).max(1) }
 
     pub fn target(&self, link: &Link) -> usize {
         let each = self.first.saturating_mul(self.workers);
-        let target = match (self.lookahead, self.startup, link.round_trip()) {
-            (Lookahead::Fixed(bytes), ..) => return bytes,
-            (_, None, Some(round_trip)) => {
-                // Workers that the link cannot feed need no region of their own.
-                let fed = match (link.rate(), link.consumption) {
-                    (Some(rate), Some(consumption)) => rate / consumption,
-                    _ => 1.0,
-                };
-                (round_trip * GAIN + each as f64 * fed) as usize
+        let target = match (self.lookahead, link.round_trip()) {
+            (Lookahead::Fixed(bytes), _) => return bytes,
+            (_, Some(round_trip)) => {
+                let on_the_way = (round_trip * GAIN) as usize;
+                match (link.rate(), link.consumption) {
+                    // Workers that the link cannot feed need no region of their own.
+                    (Some(rate), Some(consumption)) => on_the_way + (each as f64 * rate / consumption) as usize,
+                    _ => on_the_way.max(each),
+                }
             }
-            (_, startup, _) => each.max(startup.unwrap_or(0)),
+            _ => each,
         };
         target.min(self.memory)
     }
@@ -119,23 +112,5 @@ impl Window {
             }
             self.region = Some(self.region.map_or(bytes, |region| (region * 7 + bytes) / 8));
         }
-    }
-
-    /// The target keeps a worker from exploring. Once a read issued under this target is back,
-    /// the target grows, unless the last growth brought no more bandwidth. True if it grew.
-    pub fn held_back(&mut self, now: u64, last_issue_seen: Option<u64>, link: &Link) -> bool {
-        let (Lookahead::Adaptive, Some(_)) = (self.lookahead, self.startup) else { return false };
-        if last_issue_seen.is_none_or(|issued| issued < self.grown_at) {
-            return false;
-        }
-        let bandwidth = link.bandwidth.unwrap_or(0.0);
-        if link.latency == Some(0) || bandwidth < self.bandwidth * STILL_RISING {
-            self.startup = None;
-            return false;
-        }
-        let from = self.target(link);
-        self.startup = Some(from.saturating_mul(GROWTH));
-        (self.grown_at, self.bandwidth) = (now, bandwidth);
-        self.target(link) > from
     }
 }

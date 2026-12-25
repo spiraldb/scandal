@@ -1,18 +1,19 @@
-//! Adaptive lookahead against fixed windows, in virtual time.
+//! Adaptive lookahead against fixed windows, in virtual time, over many seeds.
+//!
+//! A seed picks both the data and the jitter. Policies are chosen on `TUNING` only. `HELD_OUT` is for
+//! judging them. `STUDY_SET=held-out` selects it.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering::SeqCst};
 
 use parking_lot::Mutex;
 use scandal::plan::FieldOrdinal;
 use scandal_next::condition::Conditions;
-use scandal_next::scan::{Config, Lookahead, Query, Scan};
+use scandal_next::scan::{Config, LinkEstimate, Lookahead, Query, Scan};
 use vortex_array::ExecutionCtx;
 use vortex_array::scalar_fn::builtin::operators::{CompareOperator, FloatOrder};
 
 use crate::driver::*;
-use crate::naive::Naive;
 use crate::oracle::below;
 use crate::table::*;
 use crate::toy::*;
@@ -30,8 +31,6 @@ struct Workload {
     projection: Vec<usize>,
     ordered: bool,
     limit: Option<u64>,
-    /// Dependent round trips that no schedule can avoid.
-    depth: u64,
 }
 
 struct Shape {
@@ -44,8 +43,8 @@ struct Shape {
     pads: [u64; 6],
 }
 
-fn build(shape: Shape, mut cell: impl FnMut(&mut Rng, usize, usize) -> V) -> (Table, Toy) {
-    let mut rng = Rng::new(42);
+fn build(seed: u64, shape: Shape, mut cell: impl FnMut(&mut Rng, usize, usize) -> V) -> (Table, Toy) {
+    let mut rng = Rng::new(seed);
     let group_rows = shape.pages * shape.page_rows;
     let rows = shape.files * shape.groups * group_rows;
     let columns = (0..6).map(|f| (0..rows).map(|r| Some(cell(&mut rng, f, r))).collect()).collect();
@@ -85,7 +84,7 @@ fn cell(rng: &mut Rng, field: usize, row: usize) -> V {
     }
 }
 
-fn workloads() -> Vec<Workload> {
+fn workloads(seed: u64) -> Vec<Workload> {
     let even = [64 * KB; 6];
     let wide = [64 * KB, 64 * KB, 64 * KB, 64 * KB, 64 * KB, 512 * KB];
     let shape = |pads| Shape { files: 8, groups: 4, pages: 16, page_rows: 50, open: true, pads };
@@ -98,50 +97,52 @@ fn workloads() -> Vec<Workload> {
         projection: (0..6).collect(),
         ordered: false,
         limit: None,
-        depth: 1,
     };
     vec![
-        base("full scan", build(shape(wide), cell)),
+        base("full scan", build(seed, shape(wide), cell)),
         Workload {
             // About one page in twenty has a match.
             filter: Some(Pred::Cmp(A, CompareOperator::Eq, V::I(7))),
             projection: vec![ID, P],
-            depth: 2,
-            ..base("selective filter", build(shape(wide), cell))
+            ..base("selective filter", build(seed, shape(wide), cell))
         },
         Workload {
             filter: Some(Pred::Cmp(A, CompareOperator::Lt, V::I(500))),
             projection: vec![ID, P],
             ordered: true,
             limit: Some(500),
-            depth: 1,
-            ..base("ordered limit", build(shape(wide), cell))
+            ..base("ordered limit", build(seed, shape(wide), cell))
         },
         Workload {
             top: Some(20),
             projection: vec![ID, P],
-            depth: 1,
-            ..base("tightening top k", build(shape(wide), cell))
+            ..base("tightening top k", build(seed, shape(wide), cell))
         },
-        Workload {
-            depth: 2,
-            ..base("many small files", build(Shape { files: 300, groups: 1, pages: 2, page_rows: 50, open: false, pads: even }, cell))
-        },
+        base("many small files", build(seed, Shape { files: 300, groups: 1, pages: 2, page_rows: 50, open: false, pads: even }, cell)),
     ]
+}
+
+#[derive(Clone, Copy)]
+struct Setting {
+    lookahead: Lookahead,
+    /// How far the host's estimate of latency and of bandwidth is off, or none.
+    off: Option<(f64, f64)>,
+}
+
+impl Setting {
+    fn estimate(&self, profile: Profile) -> Option<LinkEstimate> {
+        let (latency, bandwidth) = self.off?;
+        let bytes_per_s = profile.bytes_per_s.unwrap_or(100_000_000_000);
+        Some(LinkEstimate { latency_ns: (profile.latency_ns as f64 * latency) as u64, bytes_per_s: (bytes_per_s as f64 * bandwidth) as u64 })
+    }
 }
 
 struct Row {
     elapsed: u64,
-    cpu: u64,
-    used: u64,
     wasted: u64,
-    reads: u64,
-    stalled: u64,
-    peak: usize,
-    target: usize,
 }
 
-fn measure(w: &Workload, profile: Profile, lookahead: Option<Lookahead>, seed: u64) -> Result<Row, String> {
+fn measure(w: &Workload, profile: Profile, setting: Setting, seed: u64) -> Result<Row, String> {
     let session = scandal::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let bound = Arc::new(AtomicI64::new(i64::MAX));
@@ -155,7 +156,7 @@ fn measure(w: &Workload, profile: Profile, lookahead: Option<Lookahead>, seed: u
     let probe = Arc::new(Probe::default());
     let clock = Clock::new(Arc::clone(&probe));
     let plan = w.toy.plan(&probe, Costs { open_ps_per_byte: 500, decode_ps_per_value: 2000 }, &session).unwrap();
-    let engine: Box<dyn Engine> = if let Some(lookahead) = lookahead {
+    let engine = {
         let query = Query {
             conditions,
             projection: w.projection.iter().map(|&f| FieldOrdinal(f)).collect(),
@@ -166,13 +167,12 @@ fn measure(w: &Workload, profile: Profile, lookahead: Option<Lookahead>, seed: u
         let config = Config {
             workers: WORKERS,
             memory: 1 << 30,
-            lookahead,
+            lookahead: setting.lookahead,
             clock: Arc::new(move || now.now()),
             retainer: None,
+            link: setting.estimate(profile),
         };
-        Box::new(Scan::open(plan, query, config).map_err(|e| e.to_string())?)
-    } else {
-        Box::new(Naive::new(plan, conditions, w.projection.clone(), w.limit, true))
+        Scan::open(plan, query, config).map_err(|e| e.to_string())?
     };
     let rows = Mutex::new(0);
     let mut best: Vec<i64> = vec![];
@@ -203,7 +203,7 @@ fn measure(w: &Workload, profile: Profile, lookahead: Option<Lookahead>, seed: u
             }
         }),
     };
-    let out = run(&*engine, setup, &mut ctx);
+    let out = run(&engine, setup, &mut ctx);
     if let Some(e) = out.error.or(out.fault) {
         return Err(e);
     }
@@ -217,77 +217,128 @@ fn measure(w: &Workload, profile: Profile, lookahead: Option<Lookahead>, seed: u
     if w.top.is_none() && *rows.lock() != want {
         return Err(format!("{} rows, not {want}", rows.lock()));
     }
-    Ok(Row {
-        elapsed: out.elapsed,
-        cpu: out.cpu,
-        used: probe.used_bytes(),
-        wasted: out.wasted,
-        reads: out.reads,
-        stalled: out.stalled_io,
-        peak: out.engine.peak_bytes,
-        target: out.engine.lookahead_target,
-    })
+    Ok(Row { elapsed: out.elapsed, wasted: out.wasted })
 }
 
-/// The bound uses the least CPU and the fewest useful bytes of any run, so it is a bound for the
-/// work this engine does, not for the query.
+const TUNING: std::ops::RangeInclusive<u64> = 1..=12;
+const HELD_OUT: std::ops::RangeInclusive<u64> = 1001..=1024;
+/// The gate: at most this many times the elapsed time of the best fixed window.
+const GATE: f64 = 1.15;
+
+fn median(mut values: Vec<f64>) -> f64 {
+    values.sort_by(f64::total_cmp);
+    (values[(values.len() - 1) / 2] + values[values.len() / 2]) / 2.0
+}
+
+fn label(lookahead: Lookahead) -> String {
+    match lookahead {
+        Lookahead::Adaptive => "adaptive".to_string(),
+        Lookahead::Fixed(n) if n < 1 << 20 => format!("{} KB", n >> 10),
+        Lookahead::Fixed(n) => format!("{} MB", n >> 20),
+    }
+}
+
+/// Results by workload, profile, setting and seed.
+fn sweep(settings: &[Setting], profiles: &[Profile]) -> (Vec<&'static str>, Vec<Vec<Vec<Vec<Row>>>>) {
+    let seeds: Vec<u64> = match std::env::var("STUDY_SET").as_deref() {
+        Ok("held-out") => HELD_OUT.collect(),
+        Ok(other) if other != "tuning" => panic!("STUDY_SET is tuning or held-out, not {other}"),
+        _ => TUNING.collect(),
+    };
+    println!("seeds {seeds:?}");
+    let next = AtomicUsize::new(0);
+    let results: Vec<Mutex<Option<Vec<Vec<Vec<Row>>>>>> = seeds.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..seeds.len().min(12) {
+            scope.spawn(|| {
+                let mut at;
+                while let Some(&seed) = seeds.get({ at = next.fetch_add(1, SeqCst); at }) {
+                    let rows = workloads(seed).iter().map(|w| {
+                        profiles.iter().map(|profile| {
+                            settings.iter().map(|setting| {
+                                measure(w, *profile, *setting, seed).unwrap_or_else(|e| panic!("{} on {} with seed {seed}: {e}", w.name, profile.name))
+                            }).collect()
+                        }).collect()
+                    }).collect();
+                    *results[at].lock() = Some(rows);
+                }
+            });
+        }
+    });
+    let mut by_seed: Vec<_> = results.into_iter().map(|r| r.into_inner().unwrap().into_iter()).collect();
+    let names: Vec<_> = workloads(1).iter().map(|w| w.name).collect();
+    let cells = names.iter().map(|_| {
+        // By seed, profile and setting, turned into by profile, setting and seed.
+        let mut seeds: Vec<_> = by_seed.iter_mut().map(|rows| rows.next().unwrap().into_iter()).collect();
+        profiles.iter().map(|_| {
+            let mut seeds: Vec<_> = seeds.iter_mut().map(|rows| rows.next().unwrap().into_iter()).collect();
+            settings.iter().map(|_| seeds.iter_mut().map(|rows| rows.next().unwrap()).collect()).collect()
+        }).collect()
+    }).collect();
+    (names, cells)
+}
+
+/// The bandwidth changes about a third of the way through.
+#[test]
+#[ignore = "prints a table"]
+fn changing_link_study() {
+    let [_, nvme, object, _] = PROFILES;
+    let links = [
+        Profile { name: "nvme/10", change: Some((6_000_000, 300_000_000)), ..nvme },
+        Profile { name: "object/10", change: Some((80_000_000, 100_000_000)), ..object },
+        Profile { name: "object/50", change: Some((80_000_000, 20_000_000)), ..object },
+        Profile { name: "nvme x10", bytes_per_s: Some(300_000_000), change: Some((40_000_000, 3_000_000_000)), ..nvme },
+        Profile { name: "object x10", bytes_per_s: Some(100_000_000), change: Some((300_000_000, 1_000_000_000)), ..object },
+    ];
+    compare(&links, &[("none", None), ("correct", Some((1.0, 1.0)))]);
+}
+
+/// The best fixed window is one window for all seeds of a cell, the one with the least total time.
+/// Ratios to it are the median and the worst over the seeds.
 #[test]
 #[ignore = "prints a table"]
 fn lookahead_study() {
-    // The naive reader reads every column at once and is there only for scale.
-    let settings: Vec<_> = [Some(Lookahead::Adaptive)]
-        .into_iter()
-        .chain((0..7).map(|i| Some(Lookahead::Fixed(64 << 10 << (2 * i)))))
-        .chain([None])
-        .collect();
-    let label = |l: &Option<Lookahead>| match l {
-        None => "naive".to_string(),
-        Some(Lookahead::Adaptive) => "adaptive".to_string(),
-        Some(Lookahead::Fixed(n)) if *n < 1 << 20 => format!("{} KB", n >> 10),
-        Some(Lookahead::Fixed(n)) => format!("{} MB", n >> 20),
-    };
-    let ms = |ns: u64| ns as f64 / 1e6;
-    let mb = |b: u64| b as f64 / 1e6;
-    let mut verdicts = vec![];
-    for w in workloads() {
-        let total: u64 = w.toy.objects.iter().map(Object::len).sum();
-        for profile in PROFILES {
-            println!("\n{} on {} ({:.0} MB stored)", w.name, profile.name, mb(total));
-            println!("{:>9} {:>10} {:>10} {:>8} {:>9} {:>6} {:>10} {:>9} {:>9}", "window", "ms", "waste MB", "used MB", "cpu ms", "reads", "stall ms", "peak MB", "target MB");
-            let mut rows = vec![];
-            for l in &settings {
-                let run = || measure(&w, profile, *l, 1);
-                let result = catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| Err("panic".into()));
-                match result {
-                    Ok(r) => {
-                        println!(
-                            "{:>9} {:>10.2} {:>10.1} {:>8.1} {:>9.1} {:>6} {:>10.1} {:>9.1} {:>9.1}",
-                            label(l), ms(r.elapsed), mb(r.wasted), mb(r.used), ms(r.cpu), r.reads, ms(r.stalled),
-                            mb(r.peak as u64), mb(r.target as u64)
-                        );
-                        if let Some(l) = l {
-                            rows.push((*l, r));
-                        }
-                    }
-                    Err(e) => println!("{:>9} failed: {e}", label(l)),
-                }
+    let estimates = [
+        ("none", None),
+        ("correct", Some((1.0, 1.0))),
+        ("latency x10", Some((10.0, 1.0))),
+        ("latency /10", Some((0.1, 1.0))),
+        ("bytes/s x10", Some((1.0, 10.0))),
+        ("bytes/s /10", Some((1.0, 0.1))),
+    ];
+    compare(&PROFILES, &estimates);
+}
+
+fn compare(links: &[Profile], estimates: &[(&str, Option<(f64, f64)>)]) {
+    let adaptive: Vec<_> = estimates.iter().map(|&(_, off)| Setting { lookahead: Lookahead::Adaptive, off }).collect();
+    let fixed: Vec<_> = (0..7).map(|i| Setting { lookahead: Lookahead::Fixed(64 << 10 << (2 * i)), off: None }).collect();
+    let settings: Vec<_> = adaptive.iter().chain(&fixed).copied().collect();
+    let (names, cells) = sweep(&settings, links);
+    print!("{:<18} {:<10} {:>7} {:>9}", "workload", "device", "window", "best ms");
+    estimates.iter().for_each(|(name, _)| print!(" | {name:>11}    "));
+    println!(" | waste MB, best's, then each");
+    let mut passes = vec![(0, 0); estimates.len()];
+    for (name, profiles) in names.iter().zip(&cells) {
+        for (profile, rows) in links.iter().zip(profiles) {
+            let (adaptive, fixed) = rows.split_at(estimates.len());
+            let best = (0..fixed.len()).min_by_key(|&i| fixed[i].iter().map(|r| r.elapsed).sum::<u64>()).unwrap();
+            let mid = |rows: &[Row], value: fn(&Row) -> u64| median(rows.iter().map(|r| value(r) as f64 / 1e6).collect());
+            print!("{:<18} {:<10} {:>7} {:>9.2}", name, profile.name, label(settings[estimates.len() + best].lookahead), mid(&fixed[best], |r| r.elapsed));
+            for (rows, passes) in adaptive.iter().zip(&mut passes) {
+                let ratios: Vec<_> = rows.iter().zip(&fixed[best]).map(|(a, f)| a.elapsed as f64 / f.elapsed as f64).collect();
+                let worst = ratios.iter().copied().fold(0.0, f64::max);
+                let over = ratios.iter().filter(|r| **r > GATE).count();
+                let median = median(ratios);
+                print!(" | {median:>4.2} {worst:>4.2} {over:>2}   ");
+                passes.0 += usize::from(median <= GATE);
+                passes.1 += usize::from(worst <= GATE);
             }
-            let cpu = rows.iter().map(|r| r.1.cpu).min().unwrap_or(0) / WORKERS as u64;
-            let used = rows.iter().map(|r| r.1.used).min().unwrap_or(0);
-            let pipe = profile.bytes_per_s.map_or(0, |b| (u128::from(used) * 1_000_000_000 / u128::from(b)) as u64);
-            // Jitter can halve a round trip.
-            let bound = cpu.max(pipe).max(w.depth * profile.latency_ns / 2);
-            println!("{:>9} {:>10.2}   (cpu {:.2}, bytes {:.2}, round trips {:.2})", "bound", ms(bound), ms(cpu), ms(pipe), ms(w.depth * profile.latency_ns / 2));
-            let fixed = rows.iter().filter(|r| matches!(r.0, Lookahead::Fixed(_))).min_by_key(|r| r.1.elapsed);
-            if let (Some((Lookahead::Adaptive, a)), Some((best, f))) = (rows.first(), fixed) {
-                verdicts.push(format!(
-                    "{:<18} {:<9} {:>9} {:>10.2} {:>10.2} {:>7.2} {:>9.2} {:>9.1} {:>9.1}",
-                    w.name, profile.name, label(&Some(*best)), ms(a.elapsed), ms(f.elapsed),
-                    a.elapsed as f64 / f.elapsed as f64, a.elapsed as f64 / bound.max(1) as f64, mb(a.wasted), mb(f.wasted)
-                ));
-            }
+            print!(" | {:.1},", mid(&fixed[best], |r| r.wasted));
+            adaptive.iter().for_each(|rows| print!(" {:.1}", mid(rows, |r| r.wasted)));
+            println!();
         }
     }
-    println!("\n{:<18} {:<9} {:>9} {:>10} {:>10} {:>7} {:>9} {:>9} {:>9}", "workload", "device", "best", "adaptive", "best ms", "ratio", "to bound", "waste MB", "best's");
-    verdicts.iter().for_each(|v| println!("{v}"));
+    for ((name, _), (median, worst)) in estimates.iter().zip(passes) {
+        println!("{name}: {median} of {} cells within {GATE} by median, {worst} by worst seed", names.len() * links.len());
+    }
 }

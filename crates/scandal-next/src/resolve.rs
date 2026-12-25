@@ -5,11 +5,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
-use smallvec::SmallVec;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::plan::{AnyCell, Input, Inputs, Leaf, Need, Step};
-use crate::policy::CELL_BYTES;
+use crate::policy::{CELL_BYTES, SETTLE_BYTES};
 use crate::reads::{Bytes, Class, Held, Inner, Reads, Urgency, Waiter, Waiters};
 use crate::scan::Shared;
 
@@ -89,6 +88,15 @@ impl Slot {
     }
 }
 
+/// How many bytes there are or are on the way, if nothing else is missing.
+fn issued(inner: &Inner, inputs: &[Dep]) -> Option<usize> {
+    let bytes = inputs.iter().map(|dep| match dep {
+        Dep::Slot(slot) => slot.is_done().then_some(0),
+        Dep::Bytes(held) => inner.entries.get(&held.id).filter(|entry| matches!(entry.bytes, Bytes::Here(_) | Bytes::Flying)).map(|entry| entry.len()),
+    }).sum::<Option<usize>>()?;
+    (bytes > 0 && !inner.closed).then_some(bytes)
+}
+
 impl Drop for Slot {
     fn drop(&mut self) {
         match &self.source {
@@ -97,6 +105,21 @@ impl Drop for Slot {
                 // Another slot may have taken over the address.
                 if inner.cells.get(&cell.id()).is_some_and(|slot| slot.strong_count() == 0) {
                     inner.cells.remove(&cell.id());
+                    // Whoever asks next should not have to read again what was read for a value
+                    // that nobody got to parse. The weight tells that it was kept once already.
+                    let state = self.state.get_mut();
+                    if self.outcome.get().is_none() && self.weight.load(Relaxed) == 0 && let Some(bytes) = issued(&inner, &state.inputs) {
+                        let slot = Self::new(&self.reads, Source::Cell(Arc::clone(cell)), bytes);
+                        *slot.state.lock() = State { started: true, inputs: std::mem::take(&mut state.inputs), ..State::default() };
+                        for dep in &slot.state.lock().inputs {
+                            if let Dep::Bytes(held) = dep {
+                                self.reads.demote(&mut inner, held.id);
+                            }
+                        }
+                        inner.cells.insert(cell.id(), Arc::downgrade(&slot));
+                        inner.kept_bytes += bytes;
+                        inner.kept.push_back((slot, bytes));
+                    }
                 }
             }
             Source::Leaf(_) => {
@@ -252,90 +275,106 @@ impl Shared {
                     return Ok(Drive::Wait(waiter));
                 }
             }
-            for run in run.into_iter().flatten() {
-                self.run(run);
+            // Whoever waits for a shared value gets it at once. Leaves are settled together,
+            // because there may be many small ones.
+            let mut opened: Vec<(Arc<Slot>, VortexResult<Step<Value>>)> = vec![];
+            let mut bytes = 0;
+            for Run { slot, inputs } in run.into_iter().flatten() {
+                let step = inputs.and_then(|inputs| match &slot.source {
+                    Source::Cell(cell) => cell.parse(&Inputs(&inputs)),
+                    Source::Leaf(leaf) => leaf.codec.open(leaf.part, &Inputs(&inputs)),
+                });
+                if let (Source::Cell(cell), Ok(Step::Ready(value, weight)), Some(retainer)) = (&slot.source, &step, &self.retainer) {
+                    retainer.retain(cell.id(), Arc::clone(value), *weight);
+                }
+                bytes += slot.weight();
+                let shared = matches!(slot.source, Source::Cell(_));
+                opened.push((slot, step));
+                if shared || bytes >= SETTLE_BYTES {
+                    self.settle(std::mem::take(&mut opened));
+                    bytes = 0;
+                }
             }
+            self.settle(opened);
         }
     }
 
-    fn run(&self, Run { slot, inputs }: Run) {
-        let step = inputs.and_then(|inputs| match &slot.source {
-            Source::Cell(cell) => cell.parse(&Inputs(&inputs)),
-            Source::Leaf(leaf) => leaf.codec.open(leaf.part, &Inputs(&inputs)),
-        });
-        let step = match step {
-            Ok(Step::More(needs)) if needs.is_empty() => Err(vortex_err!("a parser asked for more and named nothing")),
-            step => step,
-        };
-        let mut dropped: SmallVec<[_; 2]> = SmallVec::new();
-        let mut opened = 0;
-        let waiters = match step {
-            Ok(Step::More(needs)) => {
-                let mut inner = self.reads.lock();
-                // The next visit raises these to the urgency of whoever is waiting.
-                let urgency = Urgency { class: Class::Speculative, at: u64::MAX };
-                let more: Vec<_> = needs.iter().map(|need| self.reads.dep(&mut inner, need, urgency)).collect();
-                let mut state = slot.state.lock();
-                state.inputs.extend(more);
-                state.running = false;
-                std::mem::take(&mut state.waiters)
+    /// Publishes the values, lets go of their inputs and wakes who waits for them.
+    fn settle(&self, steps: Vec<(Arc<Slot>, VortexResult<Step<Value>>)>) {
+        if steps.is_empty() {
+            return;
+        }
+        let mut waiters = Waiters::new();
+        // Outlive the lock.
+        let (mut entries, mut deps, mut evicted, mut leaves) = (vec![], vec![], vec![], vec![]);
+        let mut guard = self.reads.lock();
+        let inner = &mut *guard;
+        for (slot, step) in steps {
+            let mut state = slot.state.lock();
+            state.running = false;
+            waiters.append(&mut state.waiters);
+            let outcome = match step {
+                Ok(Step::More(needs)) if needs.is_empty() => Err(vortex_err!("a parser asked for more and named nothing")),
+                Ok(Step::More(needs)) => {
+                    // The next visit raises these to the urgency of whoever is waiting.
+                    let urgency = Urgency { class: Class::Speculative, at: u64::MAX };
+                    state.inputs.extend(needs.iter().map(|need| self.reads.dep(inner, need, urgency)));
+                    continue;
+                }
+                Ok(Step::Ready(value, weight)) => Ok((value, weight)),
+                Err(error) => Err(error),
+            };
+            let weight = outcome.as_ref().ok().map(|(_, weight)| *weight);
+            let _ = slot.outcome.set(outcome.map(|(value, _)| value));
+            for dep in &mut state.inputs {
+                if let Dep::Bytes(held) = dep && weight.is_some() {
+                    let entry = inner.entries.get_mut(&held.id).unwrap();
+                    self.consumed.fetch_add(if entry.used { 0 } else { entry.len() as u64 }, Relaxed);
+                    entry.used = true;
+                }
             }
-            step => {
-                let mut weight = 0;
-                let outcome = step.map(|step| match step {
-                    Step::Ready(value, bytes) => { weight = bytes; value }
-                    Step::More(_) => unreachable!("handled above"),
-                });
-                match (&slot.source, &outcome) {
-                    (Source::Cell(cell), Ok(value)) => if let Some(retainer) = &self.retainer {
-                        retainer.retain(cell.id(), Arc::clone(value), weight);
-                    },
-                    _ => {}
+            let State { inputs, likely, .. } = std::mem::take(&mut *state);
+            drop(state);
+            for mut dep in inputs.into_iter().chain(likely) {
+                match &mut dep {
+                    Dep::Bytes(held) => entries.push(held.release(inner)),
+                    Dep::Slot(_) => deps.push(dep),
                 }
-                let ok = outcome.is_ok();
-                opened = weight;
-                let _ = slot.outcome.set(outcome);
-                let mut inner = self.reads.lock();
-                let mut state = slot.state.lock();
-                state.running = false;
-                let mut bytes = 0;
-                for dep in &state.inputs {
-                    if let Dep::Bytes(held) = dep && ok {
-                        let entry = inner.entries.get_mut(&held.id).unwrap();
-                        bytes += if entry.used { 0 } else { entry.len() };
-                        entry.used = true;
-                    }
-                }
-                self.consumed.fetch_add(bytes as u64, Relaxed);
-                dropped.extend([std::mem::take(&mut state.inputs), std::mem::take(&mut state.likely)]);
-                let waiters = std::mem::take(&mut state.waiters);
-                drop(state);
-                let mut evicted = vec![];
-                if ok && matches!(slot.source, Source::Cell(_)) {
-                    inner.kept_bytes += weight;
-                    inner.kept.push_back((Arc::clone(&slot), weight));
-                    let mut chances = inner.kept.len();
-                    while inner.kept_bytes > CELL_BYTES && let Some((cell, weight)) = inner.kept.pop_front() {
-                        if chances > 0 && cell.touched.swap(false, Relaxed) {
-                            chances -= 1;
-                            inner.kept.push_back((cell, weight));
-                        } else {
-                            inner.kept_bytes -= weight;
-                            evicted.push(cell);
-                        }
-                    }
-                }
-                drop(inner);
-                drop(evicted);
-                waiters
             }
-        };
+            let Some(weight) = weight else { continue };
+            match &slot.source {
+                Source::Cell(_) => evicted.append(&mut inner.keep(slot, weight)),
+                Source::Leaf(_) => leaves.push((slot, weight)),
+            }
+        }
+        drop(guard);
         // Inputs go first, so that the peak does not count a leaf twice.
-        drop(dropped);
-        if let (Source::Leaf(leaf), Some(Ok(_))) = (&slot.source, slot.outcome.get()) {
-            slot.opened(opened);
+        drop((entries, deps, evicted));
+        for (slot, weight) in leaves {
+            slot.opened(weight);
+            let Source::Leaf(leaf) = &slot.source else { unreachable!("only leaves") };
             self.leaf_opened(leaf);
         }
         self.fire(waiters);
+    }
+}
+
+impl Inner {
+    /// Keeps a resolved cell. Returns those that had to go.
+    fn keep(&mut self, slot: Arc<Slot>, weight: usize) -> Vec<Arc<Slot>> {
+        let mut evicted = vec![];
+        self.kept_bytes += weight;
+        self.kept.push_back((slot, weight));
+        let mut chances = self.kept.len();
+        while self.kept_bytes > CELL_BYTES && let Some((cell, weight)) = self.kept.pop_front() {
+            if chances > 0 && cell.touched.swap(false, Relaxed) {
+                chances -= 1;
+                self.kept.push_back((cell, weight));
+            } else {
+                self.kept_bytes -= weight;
+                evicted.push(cell);
+            }
+        }
+        evicted
     }
 }

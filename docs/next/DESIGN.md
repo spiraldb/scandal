@@ -86,7 +86,7 @@ impl Scan {
 
 Advisory conditions are updated through the host's own dynamic expression; the scan notices a new generation.
 
-`Idle` means that only a completed read or another worker can make progress. The host supplies a clock and a wake.
+`Idle` means that only a completed read or another worker can make progress. The host supplies a clock and a wake, which is called once for each idle worker that should step again.
 
 ### Tasks
 
@@ -120,7 +120,7 @@ Runway is the bytes that are registered, in flight, or arrived but not decoded. 
 target = gain x min(CPU consumption rate, delivered bandwidth) x base latency
 ```
 
-It is one number, clamped by memory. Base latency is a recent minimum, so our own queueing cannot inflate it. Delivered bandwidth is a recent maximum. The scan starts at one region per worker and grows while delivered bandwidth keeps rising. Reading further ahead than this only lengthens the queue and adds waste. Speculative reads use spare capacity: they are issued only when required reads leave the pipe short of the target.
+It is one number, clamped by memory. Base latency is the mean over reads issued with the least on the way, without their transfer time, so our own queueing does not inflate it. Delivered bandwidth is the most that any read has seen in its lifetime. The host may supply an estimate of both, which measurements replace. Without one the scan starts at one region per worker, and the target grows as measured bandwidth rises. Reading further ahead than this only lengthens the queue and adds waste. Speculative reads use spare capacity: they are issued only when required reads leave the pipe short of the target.
 
 The earliest live task may always proceed, so ordered output cannot deadlock. The budget is therefore soft by one task.
 

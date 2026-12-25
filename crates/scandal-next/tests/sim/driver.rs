@@ -44,13 +44,15 @@ pub struct Profile {
     /// None is infinite.
     pub bytes_per_s: Option<u64>,
     pub concurrency: usize,
+    /// From this time on the bandwidth is another.
+    pub change: Option<(u64, u64)>,
 }
 
 pub const PROFILES: [Profile; 4] = [
-    Profile { name: "resident", latency_ns: 0, bytes_per_s: None, concurrency: 1024 },
-    Profile { name: "nvme", latency_ns: 100_000, bytes_per_s: Some(3_000_000_000), concurrency: 128 },
-    Profile { name: "object", latency_ns: 30_000_000, bytes_per_s: Some(1_000_000_000), concurrency: 64 },
-    Profile { name: "slow", latency_ns: 30_000_000, bytes_per_s: Some(50_000_000), concurrency: 64 },
+    Profile { name: "resident", latency_ns: 0, bytes_per_s: None, concurrency: 1024, change: None },
+    Profile { name: "nvme", latency_ns: 100_000, bytes_per_s: Some(3_000_000_000), concurrency: 128, change: None },
+    Profile { name: "object", latency_ns: 30_000_000, bytes_per_s: Some(1_000_000_000), concurrency: 64, change: None },
+    Profile { name: "slow", latency_ns: 30_000_000, bytes_per_s: Some(50_000_000), concurrency: 64, change: None },
 ];
 
 /// Requests wait out their latency in parallel and then share one pipe in arrival order.
@@ -77,7 +79,9 @@ impl Device {
     /// When the last byte arrives, given that the first is ready now.
     pub fn transfer(&mut self, now: u64, len: u64) -> u64 {
         let Some(rate) = self.profile.bytes_per_s else { return now };
-        self.pipe_free = self.pipe_free.max(now) + (u128::from(len) * 1_000_000_000).div_ceil(rate.into()) as u64;
+        let start = self.pipe_free.max(now);
+        let rate = self.profile.change.filter(|(at, _)| start >= *at).map_or(rate, |(_, rate)| rate);
+        self.pipe_free = start + (u128::from(len) * 1_000_000_000).div_ceil(rate.into()) as u64;
         self.pipe_free
     }
     pub fn finish(&mut self) {
@@ -187,12 +191,12 @@ pub fn run(engine: &dyn Engine, mut setup: Setup, ctx: &mut ExecutionCtx) -> Out
     let mut queue = Queue { heap: BinaryHeap::new(), events: HashMap::new(), next: 0, rng: Rng::new(setup.seed) };
     let mut device = Device::new(setup.profile);
     let clock = Arc::clone(&setup.clock);
-    let woken: Arc<Mutex<Option<u64>>> = Arc::default();
+    let woken: Arc<Mutex<Option<(u64, usize)>>> = Arc::default();
     engine.set_wake({
         let (woken, clock) = (Arc::clone(&woken), Arc::clone(&clock));
         Arc::new(move || {
             let mut woken = woken.lock();
-            *woken = Some(woken.map_or(clock.now(), |at| at.min(clock.now())));
+            *woken = Some(woken.map_or((clock.now(), 1), |(at, count)| (at.min(clock.now()), count + 1)));
         })
     });
     let mut parked: VecDeque<(usize, u64)> = VecDeque::new();
@@ -254,7 +258,7 @@ pub fn run(engine: &dyn Engine, mut setup: Setup, ctx: &mut ExecutionCtx) -> Out
                     Ok(Progress::Batch(batch)) => {
                         out.elapsed = out.elapsed.max(end);
                         // Ordered output means the order in which steps returned batches.
-                        out.batches.push(Batch { array: batch.array.clone(), start: batch.start });
+                        out.batches.push(Batch { array: batch.array.clone(), ..batch });
                         queue.push(end, Event::Deliver(batch));
                         queue.push(end, Event::Worker(worker));
                     }
@@ -302,8 +306,9 @@ pub fn run(engine: &dyn Engine, mut setup: Setup, ctx: &mut ExecutionCtx) -> Out
             }
             Event::Deliver(batch) => (setup.on_batch)(&batch),
         }
-        if let Some(at) = *woken.lock() {
-            for (worker, since) in parked.drain(..) {
+        if let Some((at, count)) = *woken.lock() {
+            let count = count.min(parked.len());
+            for (worker, since) in parked.drain(..count) {
                 let at = at.max(since);
                 *(if by_read { &mut out.stalled_io } else { &mut out.stalled_other }) += at - since;
                 queue.push(at, Event::Worker(worker));

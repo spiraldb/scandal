@@ -2,7 +2,7 @@
 //! own lock. The scan lock may be held when it is taken, never the other way round.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Weak};
 
 use parking_lot::{Mutex, MutexGuard};
@@ -14,7 +14,7 @@ use vortex_error::{VortexError, VortexResult, vortex_err};
 use crate::plan::Span;
 use crate::policy::{Link, MAX_GAP, MAX_READ};
 use crate::resolve::Slot;
-use crate::scan::{Read, ReadId, Stats};
+use crate::scan::{LinkEstimate, Read, ReadId, Stats};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Class { Required, Evidence, Speculative }
@@ -40,10 +40,20 @@ impl Waiter {
 pub type Waiters = SmallVec<[Arc<Waiter>; 2]>;
 
 /// A use of some bytes. Dropping the last one withdraws the read, if it was not issued.
-pub struct Held { pub id: u64, reads: Arc<Reads> }
+pub struct Held { pub id: u64, reads: Option<Arc<Reads>> }
+
+impl Held {
+    /// Drops it for a caller that has the registry locked. Drop the result after the lock.
+    pub fn release(&mut self, inner: &mut Inner) -> Option<Entry> { self.reads.take()?.release(inner, self.id) }
+}
 
 impl Drop for Held {
-    fn drop(&mut self) { self.reads.release(self.id) }
+    fn drop(&mut self) {
+        if let Some(reads) = self.reads.take() {
+            let entry = reads.release(&mut reads.lock(), self.id);
+            drop(entry);
+        }
+    }
 }
 
 pub enum Bytes { Queued, Flying, Here(ByteBuffer), Failed(VortexError) }
@@ -75,25 +85,26 @@ pub struct Inner {
     /// The queued entries again, by place.
     places: BTreeSet<(u32, u64, u64)>,
     flights: FxHashMap<ReadId, Flight>,
-    /// Completions whose waiters are not awake yet.
-    completing: usize,
     /// Bytes delivered by all completed reads.
     delivered: u64,
     /// Bytes on the way.
     flying: u64,
+    /// Most delivered in the lifetime of any read.
     bandwidth: Option<f64>,
-    /// Least latency of any read, and the running mean of those issued with less on the way than
-    /// the link delivers in that time.
-    least: Option<u64>,
-    mean: Option<f64>,
-    /// When the most recently issued of the completed reads was issued.
-    last_issue_seen: Option<u64>,
-    closed: bool,
+    /// The bandwidth is not the host's estimate any more.
+    measured: bool,
+    /// Mean time and queue of the reads issued with the least on the way.
+    alone: Option<(f64, f64)>,
+    estimate: Option<LinkEstimate>,
+    pub closed: bool,
     stats: Stats,
     pub cells: FxHashMap<usize, Weak<Slot>>,
     pub kept: std::collections::VecDeque<(Arc<Slot>, usize)>,
     pub kept_bytes: usize,
 }
+
+/// Not a bandwidth or a latency.
+const UNKNOWN: u64 = u64::MAX;
 
 #[derive(Default)]
 pub struct Reads {
@@ -106,9 +117,24 @@ pub struct Reads {
     peak: AtomicUsize,
     /// Pending and opened bytes of leaves in live batches, counted from when the batch is cut.
     pub reserved: AtomicUsize,
+    /// A copy of the bandwidth, as bits, and the latency, so that a claim does not need the
+    /// registry lock.
+    bandwidth: AtomicU64,
+    latency: AtomicU64,
+    /// Completions whose waiters are not awake yet.
+    completing: AtomicUsize,
 }
 
 impl Reads {
+    pub fn new(estimate: Option<LinkEstimate>) -> Arc<Self> {
+        let bandwidth = estimate.map(|link| link.bytes_per_s as f64 / 1e9);
+        let inner = Inner { estimate, bandwidth, ..Default::default() };
+        let reads = Self::default();
+        reads.publish(&inner);
+        *reads.lock() = inner;
+        Arc::new(reads)
+    }
+
     pub fn lock(&self) -> MutexGuard<'_, Inner> { self.inner.lock() }
     pub fn pending(&self) -> usize { self.pending.load(Relaxed) }
     /// Pending bytes that somebody requires or that decide what is required.
@@ -122,7 +148,7 @@ impl Reads {
         if let Some(&id) = inner.spans.get(&span) {
             inner.entries.get_mut(&id).unwrap().refs += 1;
             self.raise(inner, id, urgency);
-            return Held { id, reads: Arc::clone(self) };
+            return Held { id, reads: Some(Arc::clone(self)) };
         }
         inner.next += 1;
         let id = inner.next;
@@ -138,7 +164,7 @@ impl Reads {
             self.speculative.fetch_add(span.len as usize, Relaxed);
         }
         self.note_peak();
-        Held { id, reads: Arc::clone(self) }
+        Held { id, reads: Some(Arc::clone(self)) }
     }
 
     /// Reads are shared, so the most urgent use wins.
@@ -156,16 +182,22 @@ impl Reads {
         }
     }
 
-    fn release(&self, id: u64) {
-        let mut inner = self.inner.lock();
-        let Some(entry) = inner.entries.get_mut(&id) else { return };
+    /// Nobody waits for these bytes any more, but they are kept.
+    pub fn demote(&self, inner: &mut Inner, id: u64) {
+        let entry = inner.entries.get_mut(&id).unwrap();
+        if entry.urgency.class != Class::Speculative {
+            self.speculative.fetch_add(entry.len(), Relaxed);
+            entry.urgency = Urgency { class: Class::Speculative, at: u64::MAX };
+        }
+    }
+
+    fn release(&self, inner: &mut Inner, id: u64) -> Option<Entry> {
+        let entry = inner.entries.get_mut(&id)?;
         entry.refs -= 1;
         if entry.refs > 0 || matches!(entry.bytes, Bytes::Flying) {
-            return;
+            return None;
         }
-        let removed = self.remove(&mut inner, id);
-        drop(inner);
-        drop(removed);
+        self.remove(inner, id)
     }
 
     fn remove(&self, inner: &mut Inner, id: u64) -> Option<Entry> {
@@ -217,7 +249,7 @@ impl Reads {
         let mut dropped = vec![];
         let mut inner = self.inner.lock();
         let mut waiters = Waiters::new();
-        inner.completing += 1;
+        self.completing.fetch_add(1, Relaxed);
         let Some(flight) = inner.flights.remove(&id) else { return waiters };
         inner.flying -= u64::from(flight.span.len);
         let result = result.and_then(|bytes| {
@@ -230,13 +262,9 @@ impl Reads {
             inner.delivered += u64::from(flight.span.len);
             // While it was out the link was never idle, so this is at most what the link can do.
             let rate = (inner.delivered - flight.delivered) as f64 / latency as f64;
-            let most = inner.bandwidth.map_or(rate, |most| most.max(rate));
-            let least = inner.least.map_or(latency, |least| least.min(latency));
-            (inner.bandwidth, inner.least) = (Some(most), Some(least));
-            if flight.queue as f64 <= most * least as f64 {
-                inner.mean = Some(inner.mean.map_or(latency as f64, |mean| mean + (latency as f64 - mean) / 8.0));
-            }
-            inner.last_issue_seen = inner.last_issue_seen.max(Some(flight.issued));
+            inner.saw_rate(rate, flight.queue);
+            inner.saw_latency(latency, flight.queue);
+            self.publish(&inner);
             inner.stats.reads += 1;
             inner.stats.bytes_read += u64::from(flight.span.len);
         }
@@ -263,19 +291,23 @@ impl Reads {
         waiters
     }
 
-    pub fn settled(&self) { self.inner.lock().completing -= 1 }
+    pub fn settled(&self) { self.completing.fetch_sub(1, Relaxed); }
 
-    /// Reads waiting to be issued, and events that will wake someone.
-    pub fn outstanding(&self) -> (usize, usize) {
+    /// Whether a read is waiting to be issued or will still wake someone.
+    pub fn any_outstanding(&self) -> bool {
         let inner = self.inner.lock();
-        (inner.queue.len(), inner.flights.len() + inner.completing)
+        !inner.queue.is_empty() || !inner.flights.is_empty() || self.completing.load(Relaxed) > 0
     }
 
-    /// Without the consumption, and the newest issue time known to have completed.
-    pub fn link(&self) -> (Link, Option<u64>) {
-        let inner = self.inner.lock();
-        let latency = inner.mean.map(|mean| mean as u64).or(inner.least);
-        (Link { consumption: None, bandwidth: inner.bandwidth, latency }, inner.last_issue_seen)
+    /// Without the consumption.
+    pub fn link(&self) -> Link {
+        let known = |bits: &AtomicU64| Some(bits.load(Relaxed)).filter(|bits| *bits != UNKNOWN);
+        Link { consumption: None, bandwidth: known(&self.bandwidth).map(f64::from_bits), latency: known(&self.latency) }
+    }
+
+    fn publish(&self, inner: &Inner) {
+        self.bandwidth.store(inner.bandwidth.map_or(UNKNOWN, f64::to_bits), Relaxed);
+        self.latency.store(inner.latency().unwrap_or(UNKNOWN), Relaxed);
     }
 
     /// Issues nothing more, and lets go of cells, which point back here.
@@ -293,6 +325,36 @@ impl Reads {
 }
 
 impl Inner {
+    /// Without the time that the bytes ahead of a read and its own took.
+    fn latency(&self) -> Option<u64> {
+        let (Some((time, queue)), Some(bandwidth)) = (self.alone, self.bandwidth) else {
+            return self.estimate.map(|link| link.latency_ns);
+        };
+        // The bandwidth starts out much too low, and then would explain all of it.
+        Some((time - queue / bandwidth).max(time / 2.0) as u64)
+    }
+
+    fn saw_latency(&mut self, time: u64, queue: u64) {
+        let (time, queue) = (time as f64, queue as f64);
+        self.alone = match self.alone {
+            Some((_, least)) if queue > least * 2.0 => return,
+            Some((mean, least)) if queue * 2.0 > least => Some((mean + (time - mean) / 8.0, least + (queue - least) / 8.0)),
+            _ => Some((time, queue)),
+        };
+    }
+
+    /// `queue` is what was on the way when the read was issued.
+    fn saw_rate(&mut self, rate: f64, queue: u64) {
+        let slower = self.bandwidth.is_some_and(|most| {
+            // With less on the way the scan was the limit, not the link.
+            let full = queue as f64 >= most * self.latency().unwrap_or(0) as f64;
+            rate < most && (self.measured || !full)
+        });
+        if !slower {
+            (self.bandwidth, self.measured) = (Some(rate), true);
+        }
+    }
+
     fn group(&self, seed: u64) -> (Span, Vec<u64>) {
         let Span { object, offset, len } = self.entries[&seed].span;
         let (mut start, mut end) = (offset, offset + u64::from(len));

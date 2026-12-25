@@ -132,7 +132,7 @@ fn open(plan: Plan, setup: Setup) -> Scan {
     let query = Query { conditions, projection: setup.projection.into_iter().map(FieldOrdinal).collect(), ordered: setup.ordered, limit: setup.limit };
     let start = std::time::Instant::now();
     let clock = Arc::new(move || start.elapsed().as_nanos() as u64);
-    let config = Config { workers: setup.workers, memory: setup.memory, lookahead: Lookahead::Adaptive, clock, retainer: None };
+    let config = Config { workers: setup.workers, memory: setup.memory, lookahead: Lookahead::Adaptive, clock, retainer: None, link: None };
     Scan::open(Arc::new(plan), query, config).unwrap()
 }
 
@@ -360,11 +360,11 @@ fn four_threads_agree() {
         let filter = Some(and(lt(col("b"), 5), gte(col("a"), 777)));
         let plan = groups((0..40).map(|i| flat(i * 2000, 2000, page, round % 3 == 0)).collect());
         let scan = open(plan, Setup { filter, ordered, workers: 4, memory, ..Default::default() });
-        let signal = Arc::new((Mutex::new(0_u64), Condvar::new()));
+        let signal = Arc::new((Mutex::new(0_usize), Condvar::new()));
         let notify = Arc::clone(&signal);
         scan.set_wake(Arc::new(move || {
             *notify.0.lock() += 1;
-            notify.1.notify_all();
+            notify.1.notify_one();
         }));
         let out = Mutex::new(BTreeMap::new());
         std::thread::scope(|scope| {
@@ -373,7 +373,6 @@ fn four_threads_agree() {
                     let mut ctx = ExecutionCtx::new(session());
                     let mut last = 0;
                     loop {
-                        let seen = *signal.0.lock();
                         let progress = scan.step(&mut ctx).unwrap();
                         for read in scan.take_reads(3) {
                             scan.complete(read.id, Ok(answer(read)));
@@ -382,23 +381,30 @@ fn four_threads_agree() {
                             Progress::Batch(batch) => {
                                 assert!(!ordered || last <= batch.start);
                                 last = batch.start;
-                                assert!(out.lock().insert(batch.start, values(&batch)).is_none());
+                                assert!(out.lock().insert(batch.sequence, (batch.start, values(&batch))).is_none());
                             }
                             Progress::Done => break,
                             Progress::Continue => {}
                             Progress::Idle => {
                                 let mut now = signal.0.lock();
-                                while *now == seen {
+                                while *now == 0 {
                                     let late = signal.1.wait_for(&mut now, std::time::Duration::from_secs(20));
                                     assert!(!late.timed_out(), "lost wake");
                                 }
+                                *now -= 1;
                             }
                         }
                     }
                 });
             }
         });
-        let rows: Vec<_> = out.into_inner().into_values().flatten().collect();
+        let out = out.into_inner();
+        assert!(out.keys().copied().eq(0..out.len() as u64), "gaps in {:?}", out.keys());
+        let mut batches: Vec<_> = out.into_values().collect();
+        if !ordered {
+            batches.sort_by_key(|(start, _)| *start);
+        }
+        let rows = batches.into_iter().flat_map(|(_, rows)| rows).collect();
         same(rows, expect(80_000, &[0, 1, 2], |row| row % 10 < 5 && row >= 777));
         assert_eq!(scan.stats().leaves_reopened, 0);
     }

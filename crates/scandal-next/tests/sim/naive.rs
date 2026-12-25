@@ -41,8 +41,13 @@ struct State {
     /// Codecs are kept so that their addresses stay unique.
     opened: HashMap<(usize, u32), (Opened, Arc<dyn Codec>)>,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    idle: usize,
     done: bool,
     stats: Stats,
+}
+
+impl State {
+    fn wake_all(&mut self) { (0..std::mem::take(&mut self.idle)).for_each(|_| self.wake.as_ref().unwrap()()) }
 }
 
 /// Whole-plan contents, in root rows.
@@ -267,6 +272,7 @@ impl Engine for Naive {
             return Ok(Progress::Done);
         }
         if !state.in_flight.is_empty() || !state.wanted.is_empty() {
+            state.idle += 1;
             return Ok(Progress::Idle);
         }
         let mut found = Found { columns: vec![vec![]; 6], deleted: RowSet::from_ranges([]), zones: vec![], complete: true };
@@ -276,8 +282,8 @@ impl Engine for Naive {
         }
         let array = self.finish(found, ctx)?;
         state.done = true;
-        state.wake.as_ref().unwrap()();
-        Ok(Progress::Batch(Batch { array, start: 0 }))
+        state.wake_all();
+        Ok(Progress::Batch(Batch { array, start: 0, sequence: 0 }))
     }
 
     fn take_reads(&self, max: usize) -> Vec<Read> {
@@ -303,7 +309,7 @@ impl Engine for Naive {
             state.stats.bytes_read += u64::from(span.len);
         }
         state.bytes.insert(span, result);
-        state.wake.as_ref().unwrap()();
+        state.wake_all();
     }
 
     fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
@@ -314,7 +320,7 @@ impl Engine for Naive {
         let mut state = self.state.lock();
         state.done = true;
         state.wanted.clear();
-        state.wake.as_ref().unwrap()();
+        state.wake_all();
     }
 
     fn stats(&self) -> Stats {

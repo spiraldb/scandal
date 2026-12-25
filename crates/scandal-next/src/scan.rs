@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, OnceLock};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::FxHashSet;
 use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
@@ -40,7 +40,12 @@ pub struct Config {
     /// Nanoseconds. Supplied by the host, which may be a simulator.
     pub clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub retainer: Option<Arc<dyn Retainer>>,
+    /// What the host expects of the link, for the first round trips. Measurements replace it.
+    pub link: Option<LinkEstimate>,
 }
+
+#[derive(Clone, Copy, Debug)]
+pub struct LinkEstimate { pub latency_ns: u64, pub bytes_per_s: u64 }
 
 #[derive(Clone, Copy, Debug)]
 pub enum Lookahead {
@@ -63,6 +68,9 @@ pub struct Batch {
     pub array: ArrayRef,
     /// First row of the region the batch came from.
     pub start: u64,
+    /// Counts the batches of a scan from zero without gaps. It is the output order, for a host whose
+    /// threads get batches from `step` out of order.
+    pub sequence: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -144,9 +152,11 @@ struct State {
     /// Sums over `tasks`.
     granted: Grant,
     finished: usize,
+    /// Batches handed out.
+    delivered: u64,
     window: Window,
-    /// A worker went away and has not been woken.
-    idle: bool,
+    /// Workers that went away and have not been woken.
+    idle: usize,
     closed: bool,
 }
 
@@ -215,15 +225,16 @@ impl Scan {
             claimed: 0,
             granted: Grant::default(),
             finished: 0,
+            delivered: 0,
             window: Window::new(config.lookahead, config.workers, config.memory),
-            idle: false,
+            idle: 0,
             closed: remaining == 0 || rows == 0,
         };
         if !state.closed {
             state.insert(0, Task::Explore(Explore::new(plan)), 0);
         }
         Ok(Self(Shared {
-            reads: Arc::default(),
+            reads: Reads::new(config.link),
             ledger: Ledger::default(),
             has_dynamic: conditions.iter().any(|c| c.is_dynamic()),
             conditions,
@@ -258,7 +269,7 @@ impl Scan {
         let shared = &self.0;
         let _ = shared.session.get_or_init(|| ctx.session().clone());
         let started = (shared.clock)();
-        let claim = shared.claim(started);
+        let claim = shared.claim();
         let progress = match claim {
             Claim::Idle => return Ok(Progress::Idle),
             Claim::Done => return Ok(Progress::Done),
@@ -277,16 +288,10 @@ impl Scan {
         progress
     }
 
-    /// Up to `max` reads to start now. Asking for more than are returned tells the scan that the
-    /// host had room.
+    /// Up to `max` reads to start now.
     pub fn take_reads(&self, max: usize) -> Vec<Read> {
         self.0.check_unissued();
-        let reads = self.0.reads.take(max, (self.0.clock)());
-        if !reads.is_empty() && reads.len() < max {
-            // An idle worker may now look further ahead.
-            self.0.unlock(self.0.state.lock(), vec![]);
-        }
-        reads
+        self.0.reads.take(max, (self.0.clock)())
     }
 
     pub fn complete(&self, id: ReadId, result: VortexResult<ByteBuffer>) {
@@ -299,7 +304,7 @@ impl Scan {
         self.0.unlock(state, vec![]);
     }
 
-    /// Called whenever a worker that saw `Idle` should step again. Must not call back in.
+    /// Called once for each worker that saw `Idle` and should step again. Must not call back in.
     pub fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) { *self.0.wake.lock() = Some(wake) }
 
     pub fn cancel(&self) {
@@ -313,7 +318,7 @@ impl Scan {
             leaves_opened: self.0.leaves_opened.load(Relaxed),
             leaves_reopened: self.0.leaves_reopened.load(Relaxed),
             nodes_explored: self.0.nodes.load(Relaxed),
-            lookahead_target: self.0.state.lock().window.target(&self.0.link().0),
+            lookahead_target: self.0.state.lock().window.target(&self.0.link()),
             ..self.0.reads.stats()
         }
     }
@@ -397,16 +402,15 @@ impl Shared {
         self.is_limited() && batches.iter().map(|batch| batch.certain(self)).sum::<u64>() >= remaining
     }
 
-    pub fn link(&self) -> (Link, Option<u64>) {
+    pub fn link(&self) -> Link {
         let (bytes, busy) = (self.consumed.load(Relaxed), self.busy.load(Relaxed));
         let consumption = (bytes > 0 && busy > 0).then(|| bytes as f64 / busy as f64 * self.workers as f64);
-        let (link, last_issue_seen) = self.reads.link();
-        (Link { consumption, ..link }, last_issue_seen)
+        Link { consumption, ..self.reads.link() }
     }
 
     /// What a round trip is worth.
     pub fn round_trip_bytes(&self) -> usize {
-        self.link().0.round_trip().map_or(BATCH_BYTES, |bytes| bytes as usize)
+        self.link().round_trip().map_or(BATCH_BYTES, |bytes| bytes as usize)
     }
 
     /// Whether the link has capacity that required work does not use.
@@ -422,9 +426,9 @@ impl Shared {
         }
     }
 
-    fn claim(&self, now: u64) -> Claim {
+    fn claim(&self) -> Claim {
         let mut state = self.state.lock();
-        let claim = self.choose(&mut state, now);
+        let claim = self.choose(&mut state);
         // These change what others can do.
         if matches!(claim, Claim::Deliver(_) | Claim::Failed(_) | Claim::Done) {
             let dropped = self.trim(&mut state);
@@ -433,68 +437,62 @@ impl Shared {
         claim
     }
 
-    fn choose(&self, state: &mut State, now: u64) -> Claim {
-        loop {
-            if state.closed {
-                return Claim::Done;
-            }
-            let (link, last_issue_seen) = self.link();
-            let Some((&first, entry)) = state.tasks.first_key_value() else {
-                state.closed = true;
-                return Claim::Done;
-            };
-            if matches!(entry.work, Work::Finished(_)) {
-                return self.deliver_first(state, first);
-            }
-            let next = state.frontier.first().map(|&at| {
-                let Some(Entry { work: Work::Waiting(Task::Explore(task)), .. }) = state.tasks.get(&at) else { unreachable!("frontier") };
-                (at, task.need)
-            });
-            let mut held_back = false;
-            if let Some((at, need)) = next {
-                let head = at == first;
-                let need = need.max(state.window.region());
-                let used = self.reads.reserved.load(Relaxed) + state.granted.allowed + state.finished;
-                let fits = used.saturating_add(need) <= self.memory;
-                let target = state.window.target(&link);
-                // What tasks still explore for reaches the link a round trip after what is
-                // pending now, so each has the target to itself.
-                let runway = self.reads.wanted().max(state.granted.goal);
-                let short = runway < target && !self.expects_enough(state);
-                self.target.store(target, Relaxed);
-                self.batch_bytes.store(state.window.batch_bytes(&link), Relaxed);
-                let idle = state.ready.is_empty();
-                // Ready work is runway too, and without this a resident plan would be explored whole.
-                if head && (short || idle) || fits && short && state.ready.len() < 2 * self.workers {
-                    // Shares, so that the workers together stay within both limits.
-                    let share = |bytes: usize| bytes / self.workers;
-                    let allowed = share(self.memory.saturating_sub(used)).max(need);
-                    let goal = share(target.saturating_sub(runway)).max(need).min(allowed);
-                    let grant = Grant { goal, allowed };
-                    let Some(Task::Explore(task)) = state.start(at, grant) else { unreachable!("frontier") };
-                    return Claim::Explore { at, task, grant, head };
-                }
-                held_back = fits && runway >= target;
-            }
-            if let Some(&at) = state.ready.first() {
-                let grant = state.tasks[&at].grant;
-                return match state.start(at, grant) {
-                    Some(Task::Explore(task)) => Claim::Explore { at, task, grant, head: at == first },
-                    Some(Task::Batch(task)) => Claim::Batch { at, task },
-                    None => unreachable!("ready"),
-                };
-            }
-            let (queued, coming) = self.reads.outstanding();
-            if held_back && queued == 0 && state.window.held_back(now, last_issue_seen, &link) {
-                continue;
-            }
-            if state.claimed == 0 && queued + coming == 0 {
-                state.closed = true;
-                return Claim::Failed(vortex_err!("internal: {} live tasks wait for nothing", state.tasks.len()));
-            }
-            state.idle = true;
-            return Claim::Idle;
+    fn choose(&self, state: &mut State) -> Claim {
+        if state.closed {
+            return Claim::Done;
         }
+        let Some((&first, entry)) = state.tasks.first_key_value() else {
+            state.closed = true;
+            return Claim::Done;
+        };
+        if matches!(entry.work, Work::Finished(_)) {
+            return self.deliver_first(state, first);
+        }
+        if let Some((at, grant)) = self.admits(state, first) {
+            let Some(Task::Explore(task)) = state.start(at, grant) else { unreachable!("frontier") };
+            return Claim::Explore { at, task, grant, head: at == first };
+        }
+        if let Some(&at) = state.ready.first() {
+            let grant = state.tasks[&at].grant;
+            return match state.start(at, grant) {
+                Some(Task::Explore(task)) => Claim::Explore { at, task, grant, head: at == first },
+                Some(Task::Batch(task)) => Claim::Batch { at, task },
+                None => unreachable!("ready"),
+            };
+        }
+        if state.claimed == 0 && !self.reads.any_outstanding() {
+            state.closed = true;
+            return Claim::Failed(vortex_err!("internal: {} live tasks wait for nothing", state.tasks.len()));
+        }
+        state.idle += 1;
+        Claim::Idle
+    }
+
+    /// The next explore task, if there is a need for it now and room.
+    fn admits(&self, state: &State, first: u64) -> Option<(u64, Grant)> {
+        let at = *state.frontier.first()?;
+        let Work::Waiting(Task::Explore(task)) = &state.tasks[&at].work else { unreachable!("frontier") };
+        let link = self.link();
+        let need = task.need.max(state.window.region());
+        let used = self.reads.reserved.load(Relaxed) + state.granted.allowed + state.finished;
+        let fits = used.saturating_add(need) <= self.memory;
+        let target = state.window.target(&link);
+        // What tasks still explore for reaches the link a round trip after what is pending now, so
+        // each has the target to itself.
+        let runway = self.reads.wanted().max(state.granted.goal);
+        let short = runway < target && !self.expects_enough(state);
+        self.target.store(target, Relaxed);
+        self.batch_bytes.store(state.window.batch_bytes(&link), Relaxed);
+        // Ready work is runway too, and without this a resident plan would be explored whole.
+        let room = fits && short && state.ready.len() < 2 * self.workers;
+        if !(room || at == first && (short || state.ready.is_empty())) {
+            return None;
+        }
+        // Shares, so that the workers together stay within both limits.
+        let share = |bytes: usize| bytes / self.workers;
+        let allowed = share(self.memory.saturating_sub(used)).max(need);
+        let goal = share(target.saturating_sub(runway)).max(need).min(allowed);
+        Some((at, Grant { goal, allowed }))
     }
 
     /// Under a limit, whether the live batches will probably meet it.
@@ -531,7 +529,8 @@ impl Shared {
             self.remaining.store(remaining - array.len() as u64, Relaxed);
             state.closed |= remaining == array.len() as u64;
         }
-        Claim::Deliver(Batch { array, start: at })
+        state.delivered += 1;
+        Claim::Deliver(Batch { array, start: at, sequence: state.delivered - 1 })
     }
 
     fn explored(&self, at: u64, result: VortexResult<crate::explore::Explored>) -> VortexResult<Progress> {
@@ -645,24 +644,27 @@ impl Shared {
         extra.into_iter().filter_map(|at| state.remove(at)).collect()
     }
 
-    /// Lets go of dropped work outside the lock, and wakes idle workers.
-    fn unlock(&self, mut state: parking_lot::MutexGuard<'_, State>, dropped: Dropped) {
-        let wake = std::mem::take(&mut state.idle);
+    /// Lets go of dropped work outside the lock, and wakes as many idle workers as there is work for.
+    fn unlock(&self, mut state: MutexGuard<'_, State>, dropped: Dropped) {
         let closed = state.closed;
+        let woken = match state.tasks.first_key_value() {
+            _ if state.idle == 0 => 0,
+            // What is dropped makes room.
+            Some((&first, entry)) if !closed && dropped.is_empty() => {
+                let finished = usize::from(matches!(entry.work, Work::Finished(_)));
+                let explore = self.admits(&state, first).map_or(0, |_| state.frontier.len());
+                state.idle.min(state.ready.len() + finished + explore)
+            }
+            _ => state.idle,
+        };
+        state.idle -= woken;
         drop(state);
         drop(dropped);
         if closed {
             self.reads.close();
         }
-        if wake {
-            self.wake();
-        }
-    }
-
-    fn wake(&self) {
-        let wake = self.wake.lock().clone();
-        if let Some(wake) = wake {
-            wake();
+        if woken > 0 && let Some(wake) = self.wake.lock().clone() {
+            (0..woken).for_each(|_| wake());
         }
     }
 

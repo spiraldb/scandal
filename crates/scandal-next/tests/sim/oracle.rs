@@ -277,6 +277,7 @@ fn run_case(seed: u64, real: bool) -> Report {
             lookahead: case.lookahead,
             clock: Arc::new(move || now.now()),
             retainer: case.retain.then(|| Arc::new(Keep(Mutex::default())) as _),
+            link: None,
         };
         Box::new(Scan::open(plan, query, config).unwrap())
     } else {
@@ -332,7 +333,8 @@ fn check(case: &Case, table: &Table, toy: &Toy, probe: &Probe, out: &Outcome, bo
     // Everything delivered must be right, even before an error or cancellation.
     let mut got: Vec<Vec<Option<V>>> = vec![];
     let mut last_start = 0;
-    for batch in &out.batches {
+    for (at, batch) in out.batches.iter().enumerate() {
+        assert_eq!(batch.sequence, at as u64, "batch sequence");
         let (n, columns) = batch_columns(&batch.array, &case.projection, ctx);
         assert!(!case.ordered || batch.start >= last_start, "batch starts go back");
         last_start = batch.start;
