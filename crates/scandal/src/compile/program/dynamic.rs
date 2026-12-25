@@ -66,11 +66,10 @@ impl ScanProgram {
                         && let Ok(idx) = fname.as_ref().parse::<usize>()
                         && let Some(arg) = snapped_children.get(idx)
                     {
-                        // Its own columns may be named like inputs.
+                        // Numeric fields inside the input belong to the table.
                         return Ok(Transformed {
-                            value: arg.clone(),
                             order: TraversalOrder::Skip,
-                            changed: true,
+                            ..Transformed::yes(arg.clone())
                         });
                     }
                     Ok(Transformed::no(sub))

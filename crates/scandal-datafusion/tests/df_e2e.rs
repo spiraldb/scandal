@@ -1270,6 +1270,48 @@ async fn sparse_hash_join_bloom_pushdown_filters_probe_rows() -> VortexResult<()
     Ok(())
 }
 
+#[tokio::test]
+async fn numeric_column_hash_join_matches_disabled_pushdown()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Compact input slots follow schema order, so slot 0 reads "1" and slot 1 reads "0".
+    let probe = RecordBatch::try_from_iter([
+        ("1", Arc::new(Int64Array::from(vec![10, 10, 20, 20, 1, 2])) as _),
+        ("0", Arc::new(Int64Array::from(vec![1, 2, 1, 2, 10, 20])) as _),
+    ])?;
+    let tmp = TempDir::new()?;
+    let path = tmp.path().join("probe.parquet");
+    std::fs::write(&path, write_parquet_bytes(&probe, 2)?)?;
+    let sql = r#"SELECT p."1", p."0" FROM (VALUES (10, 1), (20, 2)) AS b(x, y)
+                 JOIN probe p ON b.x = p."1" AND b.y = p."0" ORDER BY 1"#;
+
+    let mut results = Vec::new();
+    for enabled in [false, true] {
+        let mut config = SessionConfig::new().with_target_partitions(1);
+        config
+            .options_mut()
+            .optimizer
+            .enable_join_dynamic_filter_pushdown = enabled;
+        let ctx = SessionContext::new_with_config(config);
+        let provider = ScandalTableProvider::try_from_local_path(
+            ScandalFormat::Parquet,
+            &path,
+            ScandalTableConfig::new(),
+        )
+        .await?;
+        ctx.register_table("probe", Arc::new(provider))?;
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        assert!(plan.exists(|node| Ok(node.is::<HashJoinExec>()))?);
+        let scans = collect_scandal_execs(&plan);
+        assert_eq!(scans.len(), 1);
+        assert_eq!(!scans[0].dynamic_filters().is_empty(), enabled);
+        let batches = collect(plan, ctx.task_ctx()).await?;
+        results.push(format_batches_canonical(&batches)?);
+    }
+    assert_eq!(results[0], ["10|1", "20|2"]);
+    assert_eq!(results[1], results[0]);
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn multi_column_int_utf8_hash_join_preserves_exact_rows() -> VortexResult<()> {
     let tmp = TempDir::new().map_err(|e| vortex_err!("{e}"))?;

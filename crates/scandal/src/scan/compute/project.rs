@@ -13,13 +13,10 @@ use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::matcher::Matcher;
-use vortex_array::scalar_fn::ScalarFnVTableExt;
-use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_expr::ArrayExprExt;
-use vortex_expr::traversal::{NodeExt, Transformed};
 use vortex_functions::list_transform::ListTransform;
 use vortex_functions::select::{FieldSelection, Select};
 
@@ -464,23 +461,11 @@ fn try_resolve_dict_target(
     let mut cur = decoded.clone();
     for (idx_in_path, part) in fp.parts().iter().enumerate() {
         if cur.is::<Dict>() {
-            let mut sub_expr = BoundExpression::new_root(cur.dtype().clone());
-            for rem in &fp.parts()[idx_in_path..] {
-                let Field::Name(fname) = rem else {
-                    return None;
-                };
-                sub_expr =
-                    BoundExpression::try_new(GetItem.bind(fname.clone()), [sub_expr]).ok()?;
-            }
-            let rewrapped = leaf_expr
-                .transform_down(|n| {
-                    if n.is_root() {
-                        return Ok(Transformed::yes(sub_expr.clone()));
-                    }
-                    Ok(Transformed::no(n))
-                })
-                .ok()?
-                .into_inner();
+            let rewrapped = DictPushdownCompiler::rewrap_intermediate(
+                leaf_expr,
+                &fp.parts()[idx_in_path..],
+                cur.dtype(),
+            )?;
             return Some((cur, rewrapped));
         }
         let Field::Name(fname) = part else {
