@@ -4064,6 +4064,7 @@ dependencies = [
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
+ "vortex-expr",
  "vortex-functions",
  "vortex-mask",
  "vortex-session",
@@ -4119,7 +4120,6 @@ dependencies = [
  "vortex-error",
  "vortex-file",
  "vortex-layout",
- "vortex-mask",
  "vortex-session",
 ]
 

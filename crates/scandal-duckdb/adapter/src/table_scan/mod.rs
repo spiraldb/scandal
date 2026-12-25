@@ -116,8 +116,8 @@ pub(crate) fn table_scan_bind(
     let (source, dtype, rows, is_remote) = match &registration.source {
         Source::Next { open, .. } => {
             let file = next::Bound::bind(open, input, client_context)?;
-            let dtype = file.plan.dtype.clone();
-            let rows = Cardinality::Estimate(file.plan.rows);
+            let dtype = file.plan.dtype().clone();
+            let rows = Cardinality::Estimate(file.plan.rows());
             (BoundSource::Next(file), dtype, rows, remote)
         }
         Source::Files { bind, .. } => {
