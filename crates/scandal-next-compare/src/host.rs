@@ -118,8 +118,8 @@ pub fn run<J: Job>(
     sink: impl Fn(ArrayRef, &mut ExecutionCtx) -> VortexResult<()> + Sync,
 ) -> VortexResult<()> {
     // Reads that no thread has begun. A few more than `pool.io` if workers ask at the same moment.
-    let parked = AtomicUsize::new(0);
     let queued = AtomicUsize::new(0);
+    let parked = AtomicUsize::new(0);
     let (send, receive) = mpsc::channel::<J::Read>();
     let receive = Mutex::new(receive);
     let epoch = disk.trace.then(Instant::now);
