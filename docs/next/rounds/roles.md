@@ -149,9 +149,9 @@ Preferring the batch after the last one, **alone**, against today. Median wall t
 | wide | -1% | -23% | -21% | -12% | -1% | 0% |
 
 - **Kept**: that hint. No case is slower at any count.
-- **Dropped: a ready head before exploring.** With two workers it made four of five cases 6 to 25% slower, and it was part of the first variant, which hid the gain.
+- **Dropped: a ready head before exploring.** Together with the hint, two workers became 6 to 25% slower than today in four of five cases, where the hint alone makes them 23 to 37% faster. By itself it helps two workers in two of three cases and nobody from four up.
 - **Dropped: preferring to explore after exploring.** It loses most of the gain and wakes more.
-- **Dropped: handing over between exploring and decoding.** 10 to 23% slower at 8 workers in every case but 32k (1%), and 14 to 19% slower at 32 in all but 32k.
+- **Dropped: handing over between exploring and decoding.** 13 to 23% slower at 8 workers and 12 to 19% slower at 32 in every case but 32k, which does not change much.
 
 ## What limits scaling now
 
