@@ -73,6 +73,8 @@ struct Inner {
     delivered: u64,
     /// Bytes on the way.
     flying: u64,
+    /// Bytes of queued runs.
+    waiting: u64,
     /// Most delivered in the lifetime of any read.
     bandwidth: f64,
     /// The bandwidth is not the host's estimate any more.
@@ -181,6 +183,7 @@ impl Reads {
         let id = inner.next;
         inner.queue.insert((run.urgency, id));
         inner.places.insert((run.span.object, run.span.offset, id));
+        inner.waiting += u64::from(run.span.len);
         inner.runs.insert(id, run);
         self.queued.fetch_add(1, SeqCst);
         self.news.store(true, Relaxed);
@@ -188,6 +191,7 @@ impl Reads {
 
     fn unqueue(&self, inner: &mut Inner, id: u64) -> Run {
         let run = inner.runs.remove(&id).unwrap();
+        inner.waiting -= u64::from(run.span.len);
         inner.queue.remove(&(run.urgency, id));
         inner.places.remove(&(run.span.object, run.span.offset, id));
         self.queued.fetch_sub(1, SeqCst);
@@ -330,9 +334,11 @@ impl Reads {
     }
 
     pub fn stats(&self) -> Stats {
-        let mut stats = self.inner.lock().stats.clone();
+        let inner = self.inner.lock();
+        let (mut stats, queued_bytes) = (inner.stats.clone(), inner.waiting as usize);
+        drop(inner);
         stats.bytes_wasted += self.wasted.load(Relaxed) as u64;
-        Stats { peak_bytes: self.peak.load(Relaxed), ..stats }
+        Stats { peak_bytes: self.peak.load(Relaxed), queued_bytes, unread_bytes: self.pending().saturating_sub(queued_bytes), ..stats }
     }
 }
 

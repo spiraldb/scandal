@@ -122,6 +122,11 @@ pub struct Stats {
     pub nodes_explored: u64,
     pub peak_bytes: usize,
     pub lookahead_target: usize,
+    /// Now: bytes registered and not issued, bytes on the way or arrived and not opened, and tasks that
+    /// could run.
+    pub queued_bytes: usize,
+    pub unread_bytes: usize,
+    pub ready: usize,
 }
 
 pub struct Scan(Shared);
@@ -349,11 +354,13 @@ impl Scan {
     }
 
     pub fn stats(&self) -> Stats {
+        let (lookahead_target, ready) = { let state = self.0.state.lock(); (state.window.target(&self.0.link()), state.ready.len()) };
         Stats {
+            ready,
             leaves_opened: self.0.leaves_opened.load(Relaxed),
             leaves_reopened: self.0.leaves_reopened.load(Relaxed),
             nodes_explored: self.0.nodes.load(Relaxed),
-            lookahead_target: self.0.state.lock().window.target(&self.0.link()),
+            lookahead_target,
             ..self.0.reads.stats()
         }
     }
