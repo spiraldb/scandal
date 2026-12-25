@@ -399,7 +399,7 @@ impl Stepper for Arc<Inner> {
             .and_then(|()| found.complete.then(|| self.finish(found, &mut ctx)).transpose());
         let act = match result {
             Ok(None) => Act::Continue,
-            Ok(Some((array, start))) => { state.end = Some(Ok(())); Act::Output(Batch { array, start, sequence: 0 }) }
+            Ok(Some((array, start))) => { state.end = Some(Ok(())); Act::Output(Batch { rows: RowSet::from_ranges([]), array, start, sequence: 0 }) }
             Err(error) => { state.end = Some(Err(error)); Act::Continue }
         };
         drop(state);
