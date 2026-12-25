@@ -8,8 +8,12 @@ use super::random::Rng;
 use Trial::*;
 use reference::Plant;
 
+mod attacks;
+mod policy;
 mod present;
 mod reference;
+mod selection;
+mod values;
 
 #[derive(Debug, Clone, Copy)]
 enum When { Before, During, After }
@@ -25,6 +29,14 @@ enum RetryOn { Memory, NewAsker, Head }
 
 #[derive(Debug, Clone, Copy)]
 enum Trial {
+    FailedCharge,
+    JoinTiming(usize),
+    Projection,
+    RoundTrip,
+    Rate(bool), // reach the byte or the time threshold first
+    Positions,
+    Expression(i32), // selected rows minus entries
+    Remake(bool), // whole scope released
     Collision,
     Repeat(bool), // second request delayed
     Overlap(When),
@@ -56,6 +68,12 @@ struct Log {
     issued_before_close: usize,
     ended_before_landing: bool,
     refused: bool,
+    projection: Vec<selection::Event>,
+    decoded: Vec<u64>,
+    batches: Vec<(Vec<u64>, Vec<u64>)>, // root positions and independently decoded values
+    prices: Vec<u64>,
+    evaluations: Vec<values::Call>,
+    rebuilt: Vec<(u64, usize)>, // pass, piece
     parts: Vec<(u64, u64)>,
 }
 
@@ -75,9 +93,29 @@ impl Trial {
         ]
     }
 
+    // Keep bridge replays stable until it can supply these observations.
+    fn pending(seed: u64) -> Vec<Self> {
+        vec![
+            FailedCharge, JoinTiming(2 + Rng(seed).pick(104)), Projection, RoundTrip,
+            Rate(true), Rate(false), Positions, Expression(-1), Expression(0),
+            Expression(1), Remake(false), Remake(true),
+        ]
+    }
+
+    fn all(seed: u64) -> Vec<Self> {
+        let mut trials = Self::catalogue(seed);
+        trials.extend(Self::pending(seed));
+        trials
+    }
+
+    fn generated(seed: u64) -> Self {
+        let cases = Self::all(seed);
+        cases[seed as usize % cases.len()]
+    }
+
     fn order(self, seed: u64) -> Vec<u32> {
         let n = match self {
-            Join(n) | Dictionary(n) => n,
+            Join(n) | JoinTiming(n) | Dictionary(n) => n,
             _ => unreachable!(),
         };
         let mut order: Vec<_> = (0..n as u32).collect();
@@ -102,6 +140,21 @@ impl Trial {
             }
         }
         match self {
+            Projection | Positions => return selection::check(self, seed, log),
+            RoundTrip | Rate(_) => return policy::check(self, seed, log),
+            Expression(_) | Remake(_) => return values::check(self, seed, log),
+            JoinTiming(n) => {
+                if log.made_at != [n] {
+                    return Err("join delivered before all inputs");
+                }
+            }
+            FailedCharge => {
+                if log.reads != [(2, 0..8)] || log.memory != [8, 0] {
+                    return Err("failed read leaked charge");
+                }
+                rows.clear();
+                end = Err(42);
+            }
             Collision => {
                 // Reject inconsistent descriptions, or keep both recipes distinct.
                 if matches!(log.end, Some(Err(_))) && log.rows.is_empty() && log.given.is_empty() {
@@ -213,8 +266,8 @@ impl Trial {
                 return Ok(());
             }
             Join(_) => {
-                if log.wakes > 1 {
-                    return Err("woke on partial join");
+                if log.wakes != 1 {
+                    return Err("expected one join wake");
                 }
             }
             Dictionary(_) => {
@@ -291,7 +344,7 @@ fn shuffle<T>(items: &mut [T], seed: u64) {
 #[test]
 fn reference_contracts() {
     for seed in 0..16 {
-        for t in Trial::catalogue(seed) {
+        for t in Trial::all(seed) {
             let good = t.reference(seed, Plant::Clean);
             assert_eq!(t.check(seed, &good), Ok(()), "{t:?} seed={seed} {good:?}");
             if seed == 0 {
@@ -309,6 +362,10 @@ fn independent_faults() {
         (Overlap(When::Before), Plant::AliasRevision, "wrong bytes or revision"),
         (Overlap(When::During), Plant::BadSlice, "wrong bytes or revision"),
         (Last(true), Plant::EarlyEnd, "premature end"),
+        (Positions, Plant::DecodeGap, "decoded page outside requested rows"),
+        (Positions, Plant::LocalRows, "wrong root position or value"),
+        (Expression(0), Plant::PrivateTable, "missing or repeated dictionary range"),
+        (Remake(false), Plant::BadRebuild, "changed after rebuild"),
     ] {
         let log = t.reference(0, fault);
         if t.check(0, &log) != Err(expected) {
@@ -318,14 +375,30 @@ fn independent_faults() {
     assert!(missed.is_empty(), "{missed:?}");
 }
 
-#[test]
-fn generated_contracts() {
+fn seeds() -> (u64, u64) {
     let seed = env::var("SCENARIO_SEED").ok().map(|s| s.parse::<u64>().unwrap());
     let count = env::var("SCENARIO_CASES").map(|s| s.parse::<u64>().unwrap())
         .unwrap_or(if seed.is_some() { 1 } else { 128 });
+    (seed.unwrap_or(0), count)
+}
+
+#[test]
+fn generated_reference() {
+    let (start, count) = seeds();
+    for i in 0..count {
+        let seed = start.wrapping_add(i);
+        let t = Trial::generated(seed);
+        let log = t.reference(seed, Plant::Clean);
+        assert_eq!(t.check(seed, &log), Ok(()), "{t:?} seed={seed} {log:?}");
+    }
+}
+
+#[test]
+fn generated_contracts() {
+    let (start, count) = seeds();
     let mut failures = BTreeMap::new();
     for i in 0..count {
-        let seed = seed.unwrap_or(0).wrapping_add(i);
+        let seed = start.wrapping_add(i);
         let cases = Trial::catalogue(seed);
         let t = cases[seed as usize % cases.len()];
         assert_eq!(t.check(seed, &t.reference(seed, Plant::Clean)), Ok(()), "{t:?} seed={seed}");
