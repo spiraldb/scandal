@@ -65,8 +65,11 @@ pub struct Val {
 
 pub type Fail = u32;
 
+/// Set by `LOCK_DRY`: private work takes no time, so that a scan costs what the core and shell cost.
+pub static DRY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn spin(ns: u64) {
-    if ns == 0 {
+    if ns == 0 || DRY.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     let start = Instant::now();

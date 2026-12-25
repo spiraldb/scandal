@@ -16,6 +16,8 @@ use crate::shape::{Charge, Fail, Item, Shape, TILL, Val};
 pub enum Mode {
     Local,
     Io,
+    /// Like `Io`, but the device lands one read every 300 µs, so that all workers sleep between two.
+    Herd,
 }
 
 pub struct Shared {
@@ -75,6 +77,12 @@ pub struct Stats {
     pub wakes: u64,
     pub parks: u64,
     pub device: bool,
+    /// Nanoseconds inside each transition, when traced.
+    pub in_report: u64,
+    pub in_step: u64,
+    pub in_arrive: u64,
+    pub in_arrive_step: u64,
+    pub in_output: u64,
 }
 
 impl Shared {
@@ -113,18 +121,32 @@ impl Shared {
                 stats.reports += reports.len() as u64;
                 owner.report(&mut teller, 0, &mut reports, &mut fx);
             }
+            let mut clock = start;
+            let mut lap = |into: &mut u64| {
+                if let Some(since) = clock.replace(Instant::now()) {
+                    *into += since.elapsed().as_nanos() as u64;
+                }
+            };
+            lap(&mut stats.in_report);
             let next = loop {
-                match owner.step(&mut teller, caller, &mut fx) {
+                let next = owner.step(&mut teller, caller, &mut fx);
+                lap(match &next {
+                    Next::Reads(_) => &mut stats.in_arrive_step,
+                    Next::Output(_) => &mut stats.in_output,
+                    _ => &mut stats.in_step,
+                });
+                match next {
                     Next::Reads(issues) => {
                         stats.reads += issues.len() as u64;
                         stats.bytes += issues.iter().map(|issue| issue.drawn as u64).sum::<u64>();
-                        if mode == Mode::Io {
+                        if mode != Mode::Local {
                             hand.extend(issues);
                             continue;
                         }
                         for issue in issues {
                             owner.arrive(&mut teller, issue.flight, Ok(value(&issue)), &mut fx);
                         }
+                        lap(&mut stats.in_arrive);
                     }
                     Next::Output(output) => {
                         assert_eq!(output.at, output.sequence, "rows came out of order");
@@ -170,13 +192,13 @@ impl Shared {
     }
 
     /// The device: lands the reads that workers issued, up to sixteen in one section.
-    pub fn device(&self, trace: bool) -> Stats {
+    pub fn device(&self, mode: Mode, trace: bool) -> Stats {
         let mut stats = Stats { device: true, ..Stats::default() };
         let mut fx = Effects::new();
         loop {
             let batch: Vec<Issue> = {
                 let mut reads = self.reads.lock().unwrap();
-                let most = reads.len().min(16);
+                let most = reads.len().min(if mode == Mode::Herd { 1 } else { 16 });
                 reads.drain(..most).collect()
             };
             if batch.is_empty() {
@@ -202,6 +224,9 @@ impl Shared {
                 stats.held.push((stop - start).as_nanos() as u64);
             }
             self.after(&mut fx, &mut stats);
+            if mode == Mode::Herd {
+                thread::sleep(std::time::Duration::from_micros(300));
+            }
         }
     }
 }

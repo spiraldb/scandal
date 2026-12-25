@@ -1,9 +1,10 @@
 //! The lock, measured with the real transitions: one scan, one owner behind a mutex.
 //!
 //! `lock <modes> <repeats> <shapes> <workers> <packets in µs> <traces>` prints one line per scan.
-//! Modes are `raw` (the same private work with an atomic cursor and nothing shared), `local` and
-//! `io`. See docs/next/rounds/core.md for how it is built and run.
+//! Modes are `raw` (the same private work with an atomic cursor and nothing shared), `local`, `io`
+//! and `herd`. See docs/next/rounds/core.md for how it is built and run.
 
+mod sample;
 mod shape;
 mod shell;
 
@@ -72,7 +73,7 @@ fn scan(shape: Shape, n: u64, workers: usize, mode: Mode, packet: u64, trace: bo
         let workers: Vec<_> = (0..workers).map(work).collect();
         let device = scope.spawn(move || {
             gate.wait();
-            shared.device(trace)
+            shared.device(mode, trace)
         });
         let threads = workers.iter().map(|worker| worker.thread().clone()).chain([device.thread().clone()]);
         shared.threads.set(threads.collect()).expect("set once");
@@ -100,6 +101,11 @@ fn scan(shape: Shape, n: u64, workers: usize, mode: Mode, packet: u64, trace: bo
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    shape::DRY.store(env::var_os("LOCK_DRY").is_some(), Relaxed);
+    let sample = env::var("LOCK_SAMPLE").ok();
+    if sample.is_some() {
+        sample::start();
+    }
     let modes: Vec<&str> = args[1].split(',').collect();
     let repeats: usize = args[2].parse().unwrap();
     let packets: Vec<u64> = args[5].split(',').map(|us| us.parse::<u64>().unwrap() * 1_000).collect();
@@ -108,13 +114,15 @@ fn main() {
     for mode in &modes {
         runs.extend(if *mode == "raw" { vec![(*mode, 0)] } else { packets.iter().map(|packet| (*mode, *packet)).collect() });
     }
-    println!("shape,w,mode,packet,rep,trace,n,ns,sections,held,p50,p99,wait,idle,dwait99,packets,tasks,reports,reads,bytes,wakes,parks");
+    println!("shape,w,mode,packet,rep,trace,n,ns,sections,held,p50,p99,wait,idle,dwait99,packets,tasks,reports,reads,bytes,wakes,parks,in_report,in_step,in_arrive,in_issue,in_output");
     for shape in [Shape::Large, Shape::Small, Shape::Dict, Shape::Files, Shape::More] {
         if !args[3].contains(&format!("{shape:?}")) {
             continue;
         }
         for workers in args[4].split(',').map(|w| w.parse::<usize>().unwrap()) {
-            let n = shape.batches() * (workers as u64 / 2).clamp(1, 12);
+            let scale = if shape == Shape::Files { 4 } else { 12 };
+            let n = shape.batches() * (workers as u64 / 2).clamp(1, scale);
+            let n = env::var("LOCK_N").ok().and_then(|n| n.parse().ok()).unwrap_or(n);
             for rep in 0..repeats + traces {
                 for at in 0..runs.len() {
                     let (name, packet) = runs[(at + rep) % runs.len()];
@@ -124,6 +132,7 @@ fn main() {
                         "raw" => raw(shape, n, workers),
                         "local" => scan(shape, n, workers, Mode::Local, packet, trace),
                         "io" => scan(shape, n, workers, Mode::Io, packet, trace),
+                        "herd" => scan(shape, n, workers, Mode::Herd, packet, trace),
                         other => panic!("unknown mode {other}"),
                     };
                     let sum = |field: fn(&Stats) -> u64| stats.iter().map(field).sum::<u64>();
@@ -134,7 +143,7 @@ fn main() {
                     let mut device: Vec<u64> = stats.iter().filter(|s| s.device).flat_map(|s| &s.wait).copied().collect();
                     device.sort_unstable();
                     println!(
-                        "{shape:?},{workers},{name},{},{rep},{trace},{n},{wall},{},{},{},{},{wait},{},{},{},{},{},{},{},{},{}",
+                        "{shape:?},{workers},{name},{},{rep},{trace},{n},{wall},{},{},{},{},{wait},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                         packet / 1_000,
                         sum(|s| s.sections),
                         held.iter().sum::<u64>(),
@@ -149,9 +158,17 @@ fn main() {
                         sum(|s| s.bytes),
                         sum(|s| s.wakes),
                         sum(|s| s.parks),
+                        sum(|s| s.in_report),
+                        sum(|s| s.in_step),
+                        sum(|s| s.in_arrive),
+                        sum(|s| s.in_arrive_step),
+                        sum(|s| s.in_output),
                     );
                 }
             }
         }
+    }
+    if let Some(path) = sample {
+        sample::dump(&path);
     }
 }
