@@ -9,6 +9,7 @@ mod wait;
 mod demand;
 mod memory;
 mod random;
+mod contracts;
 
 use world::*;
 
