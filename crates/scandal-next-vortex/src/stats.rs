@@ -25,7 +25,8 @@ pub(crate) fn file(file: &File, field: FieldOrdinal) -> VortexResult<Option<Zone
     let Some((stats, dtype)) = VortexFileZoneSource::path_stats(stats, root, &FieldPath::from_name(name.clone())) else { return Ok(None) };
     let Some(stats) = VortexFileZoneSource::physical_column_stats(stats, dtype) else { return Ok(None) };
     let zone = Zone { min: stats.min, upper: stats.max.map(InclusiveUpper), null_count: stats.null_count, nan_count: stats.nan_count };
-    ZoneTable::from_zones(dtype.clone(), [file.footer.row_count()].into(), &[zone], &mut file.ctx()).map(Some)
+    let table = ZoneTable::from_zones(dtype.clone(), [file.footer.row_count()].into(), &[zone], &mut file.ctx())?;
+    Ok(Some(table.with_exact_bounds(stats.is_exact)))
 }
 
 /// The first zone map of a zoned layout, which is the only one that files have. None if this

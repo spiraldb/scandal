@@ -92,7 +92,8 @@ pub fn pushdown_projection_aggregates(
     bind_data: &mut BindState,
     input: &AggregatePushdownInputRef,
 ) -> VortexResult<bool> {
-    if bind_data.unnest.is_some()
+    if bind_data.columns_only
+        || bind_data.unnest.is_some()
         || !bind_data.aggregates.is_empty()
         || bind_data.grouped_agg.is_some()
     {

@@ -24,6 +24,10 @@ duckdb_vx_fs_file duckdb_vx_fs_open(duckdb_client_context client_context,
                                     size_t path_len,
                                     duckdb_vx_error *error_out);
 
+bool duckdb_vx_interrupted(duckdb_client_context context);
+duckdb_state duckdb_vx_sidecar_size(duckdb_client_context context, const char *path, size_t len,
+                                     idx_t *size, duckdb_vx_error *error_out);
+
 // Optional validation of a previously parsed footer, using an already-open handle.
 // The returned bytes are owned by the handle until the next call or close.
 duckdb_state duckdb_vx_fs_version(duckdb_vx_fs_file file, const char **tag, size_t *len, duckdb_vx_error *error_out);

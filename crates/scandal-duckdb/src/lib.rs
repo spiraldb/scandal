@@ -3,7 +3,7 @@
 
 //! DuckDB extension powered by the ScanDAL scan engine.
 //!
-//! Two families of table functions share one DuckDB bridge (bindings, C++ glue, exporter,
+//! Three families of table functions share one DuckDB bridge (bindings, C++ glue, exporter,
 //! allocator, and `DuckDbVfs`):
 //!
 //! - `read_vortex` / `vortex_scan` (+ `COPY ... (FORMAT vortex)`): the native Vortex extension
@@ -12,6 +12,7 @@
 //!   of lazily opened files per scan, across Vortex, Parquet and `.duckdb` storage, read through
 //!   DuckDB's `FileSystem` with native filter, projection, and unnest pushdown. [`initialize`]
 //!   registers every function.
+//! - `next_parquet`, `next_vortex` and `next_duckdb` drive a single-file `scandal-next` scan.
 
 #![expect(clippy::missing_safety_doc)]
 

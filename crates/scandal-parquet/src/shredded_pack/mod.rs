@@ -12,6 +12,9 @@
 mod page_io;
 mod schema;
 
+pub use page_io::nested_pages;
+pub use schema::{count_arrow_leaves, import_arrow_to_vortex};
+
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -57,7 +60,7 @@ use super::metadata::{ParquetRangeSlicer, pq_err};
 use super::pages::decompress::{PageRangePlanner, SparseChunkReader};
 use page_io::{SparseRowGroup, cached_sound_locations, plan_multi_leaf_ranges};
 pub(crate) use schema::CompiledNestedField;
-use schema::{build_row_selection, empty_nested_array, import_arrow_to_vortex};
+use schema::{build_row_selection, empty_nested_array};
 
 /// Parquet nested/shredded column node (`List`, `FixedSizeList`, `Map`, `Struct`, `Variant`),
 /// operating strictly in `0..N_parent` (`R5`) via `ArrayReaderBuilder`.

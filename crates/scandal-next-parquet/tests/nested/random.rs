@@ -1,0 +1,163 @@
+use std::sync::Arc;
+
+use arrow_array::cast::AsArray;
+use arrow_array::types::Int32Type;
+use arrow_array::builder::{Int32Builder, ListBuilder, MapBuilder, StructBuilder};
+use arrow_array::{ArrayRef, BooleanArray, Int32Array, RecordBatch};
+use arrow_schema::{DataType, Field};
+use arrow_select::filter::filter_record_batch;
+use bytes::Bytes;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::{ArrowWriter, ProjectionMask};
+use parquet::basic::Compression;
+use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
+use scandal::plan::FieldOrdinal;
+use scandal_next::plan::{Children, Plan, Shape};
+use scandal_next::scan::Wanted;
+use vortex_session::VortexSession;
+use scandal_next_parquet::open_projected;
+use vortex_expr::{col, lit, lt};
+
+use crate::common::{Rng, concat, expected, resolve, run};
+use super::project;
+
+fn pair() -> StructBuilder {
+    StructBuilder::from_fields(vec![
+        Field::new("x", DataType::Int32, true),
+        Field::new("y", DataType::Int32, true),
+    ], 0)
+}
+
+fn append(pair: &mut StructBuilder, rng: &mut Rng, valid: bool) {
+    for i in 0..2 {
+        let value = (rng.below(4) != 0).then(|| rng.next() as i32);
+        pair.field_builder::<Int32Builder>(i).unwrap().append_option(value);
+    }
+    pair.append(valid);
+}
+
+// Physical leaves are id, s.x, s.y, pairs[].x, pairs[].y, deep[][], key, value.
+pub(super) fn table(rng: &mut Rng, rows: usize) -> RecordBatch {
+    let mut s = pair();
+    let mut pairs = ListBuilder::new(pair());
+    let mut deep = ListBuilder::new(ListBuilder::new(Int32Builder::new()));
+    let mut map = MapBuilder::new(None, Int32Builder::new(), Int32Builder::new());
+    let nulls = rng.pick(&[0, 1, 30, 99, 100]);
+    let width = rng.pick(&[1, 3, 7]);
+    for _ in 0..rows {
+        let valid = rng.below(100) >= nulls;
+        append(&mut s, rng, valid);
+        let len = if valid { rng.below(width) } else { 0 };
+        for key in 0..len {
+            let present = rng.below(3) != 0;
+            append(pairs.values(), rng, present);
+            if present {
+                for _ in 0..rng.below(4) {
+                    deep.values().values().append_option((rng.below(3) != 0).then(|| rng.next() as i32));
+                }
+            }
+            deep.values().append(present);
+            map.keys().append_value(key as i32);
+            map.values().append_option(present.then(|| rng.next() as i32));
+        }
+        pairs.append(valid);
+        deep.append(valid);
+        map.append(valid).unwrap();
+    }
+    let sorted = rng.below(2) == 0;
+    let ids = (0..rows).map(|i| if sorted { i as i32 } else { rng.below(rows) as i32 });
+    RecordBatch::try_from_iter([
+        ("id", Arc::new(Int32Array::from_iter_values(ids)) as ArrayRef),
+        ("s", Arc::new(s.finish())),
+        ("pairs", Arc::new(pairs.finish())),
+        ("deep", Arc::new(deep.finish())),
+        ("m", Arc::new(map.finish())),
+    ]).unwrap()
+}
+
+#[test]
+fn random_nested() {
+    let session = scandal::session::new_scan_session();
+    let mut indexed = 0;
+    for seed in 0..500 {
+        let mut rng = Rng(seed);
+        let rows = rng.pick(&[1, 47, 193]);
+        let batch = table(&mut rng, rows);
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(rng.below(2) == 0)
+            .set_compression(rng.pick(&[Compression::SNAPPY, Compression::UNCOMPRESSED]))
+            .set_writer_version(rng.pick(&[WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0]))
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .set_offset_index_disabled(rng.below(2) == 0)
+            .set_max_row_group_row_count(Some(rng.pick(&[31, 250])))
+            .set_data_page_row_count_limit(11)
+            .set_write_batch_size(5)
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let file = Bytes::from(writer.into_inner().unwrap());
+
+        let mut leaves = vec![0];
+        for base in [1, 3] {
+            let mask = rng.below(4);
+            for i in 0..2 {
+                if mask & (1 << i) != 0 { leaves.push(base + i); }
+            }
+        }
+        if rng.below(2) == 0 { leaves.push(5); }
+        if leaves.len() == 1 || rng.below(2) == 0 { leaves.extend([6, 7]); }
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file.clone()).unwrap();
+        let mask = ProjectionMask::leaves(builder.parquet_schema(), leaves.iter().copied());
+        let mut reader = builder.with_projection(mask).with_batch_size(rows).build().unwrap();
+        let reference = reader.next().unwrap().unwrap();
+        assert_eq!(reference.num_rows(), rows);
+        let cutoff = rng.below(rows + 1) as i32;
+        let ids = reference.column(0).as_primitive::<Int32Type>();
+        let keep = BooleanArray::from_iter(ids.iter().map(|id| id.map(|v| v < cutoff)));
+        let filtered = filter_record_batch(&reference, &keep).unwrap();
+        let columns: Vec<_> = (1..reference.num_columns()).collect();
+        let want = expected(&filtered, None, &columns, &session);
+        let predicate = lt(col("id"), lit(cutoff));
+        let (out, _, _) = project(&file, leaves.clone(), columns.clone(), &predicate, &session, &mut rng)
+            .unwrap_or_else(|e| panic!("seed {seed}, leaves {leaves:?}: {e}"));
+        let got = concat(out, &want, &session);
+        assert_eq!(got.as_ref(), want.as_ref(), "seed {seed}, leaves {leaves:?}");
+
+        // Tiny files are resident in the footer, so the policy normally keeps
+        // the coarse alternative. Also exercise the indexed one when offered.
+        let cell = open_projected(0, file.len() as u64, &session, leaves.clone());
+        let plan = resolve(&cell, &file, &mut rng, &session).unwrap();
+        if let Some(paged) = refined(&plan, &file, &mut rng, &session) {
+            indexed += 1;
+            let paths = columns.into_iter().map(|i| FieldOrdinal(i).into()).collect();
+            let (out, _) = run(|_| {}, &mut rng, paged, &[file], Some(&predicate), paths, Wanted::All, &session)
+                .unwrap_or_else(|e| panic!("refined seed {seed}, leaves {leaves:?}: {e}"));
+            let got = concat(out.into_iter().map(|b| b.array).collect(), &want, &session);
+            assert_eq!(got.as_ref(), want.as_ref(), "refined seed {seed}, leaves {leaves:?}");
+        }
+    }
+    eprintln!("{indexed} of 500 nested cases also checked with indexed packs");
+    assert!(indexed > 0);
+}
+
+fn refined(plan: &Plan, file: &Bytes, rng: &mut Rng, session: &VortexSession) -> Option<Arc<Plan>> {
+    let Some(Shape::Concat { row_ends, children }) = &plan.shape else { panic!("file") };
+    let mut groups = vec![];
+    let mut changed = false;
+    for i in 0..row_ends.len() {
+        let group = children.get(i).unwrap();
+        let Some(Shape::Struct { fields, .. }) = &group.shape else { panic!("group") };
+        let mut columns = vec![];
+        for j in 0..group.dtype.as_struct_fields().nfields() {
+            let field = fields.get(j).unwrap();
+            if j != 0 && let Some(index) = &field.refine {
+                columns.push(resolve(index, file, rng, session).unwrap());
+                changed = true;
+            } else {
+                columns.push(field);
+            }
+        }
+        groups.push(Arc::new(Plan::structure(group.rows, group.dtype.clone(), Children::resident(columns), None, None)));
+    }
+    changed.then(|| Arc::new(Plan::concat(plan.dtype.clone(), row_ends.clone(), Children::resident(groups))))
+}

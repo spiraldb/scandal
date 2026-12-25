@@ -8,6 +8,7 @@ use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
+use scandal::compile::evidence::ProofColumn;
 use scandal::io::ObjectId;
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::{
@@ -133,9 +134,11 @@ fn decimal_stats(writer: &str, variable: bool, broken: bool) -> Result<()> {
         Arc::new(ParquetBloomStore::new(ObjectId(0), metadata)),
     );
     let source = ParquetColumnZoneSource::new(Arc::new(group), field).ok_or("page source")?;
-    let table = source
-        .resident_zone_table(&bound::root(decimal))?
-        .ok_or("page table")?;
+    let Some(ProofColumn::Table { table, .. }) =
+        source.resident_proof_column(Some(&bound::root(decimal)))?
+    else {
+        return Err("missing page proof table".into());
+    };
     let min = table
         .proof_column(&Min.bind(NumericalAggregateOpts::default()), &mut ctx)?
         .ok_or("page min")?;

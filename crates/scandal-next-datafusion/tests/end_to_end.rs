@@ -4,15 +4,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::util::pretty::pretty_format_batches;
+use datafusion::common::ScalarValue;
+use datafusion::common::stats::Precision;
 use datafusion::datasource::MemTable;
 use datafusion::physical_plan::execution_plan::reset_plan_states;
+use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, collect, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::StreamExt;
 use parquet::arrow::ArrowWriter;
-use parquet::file::properties::WriterProperties;
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal_next_datafusion::{NextExec, NextTable};
 use tempfile::TempDir;
 
@@ -161,4 +164,76 @@ async fn a_filter_guards_the_next() {
     let (_dir, ours, theirs) = contexts(3, 50_000, 4).await;
     let expected = text(&theirs, "SELECT a FROM t WHERE 1000 / nullif(b, 0) > 300 ORDER BY a").await;
     assert_eq!(text(&ours, "SELECT a FROM t WHERE b <> 0 AND 1000 / b > 300 ORDER BY a").await, expected);
+}
+
+#[tokio::test]
+async fn footer_statistics_across_files() {
+    let dir = TempDir::new().unwrap();
+    let (paths, _) = write(&dir, 2, 20_001);
+    let table = NextTable::open(paths).await.unwrap();
+    let before = table.files().io();
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::new(table.clone())).unwrap();
+    let plan = ctx.sql("SELECT b, a FROM t").await.unwrap().create_physical_plan().await.unwrap();
+    let stats = StatisticsContext::new().compute(plan.as_ref(), &StatisticsArgs::new()).unwrap();
+    assert_eq!(stats.num_rows, Precision::Exact(40_002));
+    assert_eq!(stats.column_statistics[0].null_count, Precision::Exact(3637));
+    assert_eq!(stats.column_statistics[1].min_value, Precision::Exact(ScalarValue::Int64(Some(0))));
+    assert_eq!(stats.column_statistics[1].max_value, Precision::Exact(ScalarValue::Int64(Some(40_001))));
+    for sql in ["SELECT a FROM t WHERE a > 100", "SELECT a FROM t LIMIT 5"] {
+        let plan = ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+        let scan = leaf(&plan);
+        let stats = StatisticsContext::new().compute(scan, &StatisticsArgs::new()).unwrap();
+        assert_ne!(stats.column_statistics[0].min_value.is_exact(), Some(true), "{sql}");
+        let partition = StatisticsArgs::new().with_partition(Some(0));
+        let stats = StatisticsContext::new().compute(scan, &partition).unwrap();
+        assert_eq!(stats.num_rows, Precision::Absent);
+    }
+    assert_eq!(table.files().io(), before);
+}
+
+#[tokio::test]
+async fn duckdb_with_wal_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("test.duckdb");
+    // Even a readable file must be refused at format selection, before parsing.
+    let (paths, _) = write(&dir, 1, 100);
+    std::fs::rename(&paths[0], &path).unwrap();
+    std::fs::write(dir.path().join("test.duckdb.wal"), []).unwrap();
+    assert!(NextTable::open([path]).await.is_err());
+}
+
+#[tokio::test]
+async fn uncertain_bounds_cannot_answer_aggregates() {
+    let dir = TempDir::new().unwrap();
+    let strings = StringArray::from(vec![Some("abcdef"), None, Some("z")]);
+    let floats = Float64Array::from(vec![1., f64::NAN, 2.]);
+    let finite = Float64Array::from(vec![1., 2., 3.]);
+    let batch = RecordBatch::try_from_iter([
+        ("s", Arc::new(strings) as ArrayRef), ("f", Arc::new(floats)), ("finite", Arc::new(finite)),
+    ]).unwrap();
+    let paths = [EnabledStatistics::Chunk, EnabledStatistics::None].map(|mode| {
+        let path = dir.path().join(format!("{mode:?}.parquet"));
+        let props = WriterProperties::builder().set_statistics_enabled(mode).set_statistics_truncate_length(Some(2)).build();
+        let mut writer = ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        path
+    });
+    for n in 1..=2 {
+        let table = NextTable::open(&paths[..n]).await.unwrap();
+        let ctx = SessionContext::new();
+        ctx.register_table("t", Arc::new(table)).unwrap();
+        let plan = ctx.sql("SELECT * FROM t").await.unwrap().create_physical_plan().await.unwrap();
+        let stats = StatisticsContext::new().compute(plan.as_ref(), &StatisticsArgs::new()).unwrap();
+        let [s, f, finite] = stats.column_statistics.as_slice() else { panic!() };
+        if n == 1 {
+            assert_eq!(finite.max_value, Precision::Exact(ScalarValue::Float64(Some(3.))));
+        } else {
+            assert_eq!(finite.max_value, Precision::Absent);
+        }
+        assert_ne!(s.min_value.is_exact(), Some(true));
+        assert_ne!(f.max_value.is_exact(), Some(true));
+        assert_eq!(s.null_count, if n == 1 { Precision::Exact(1) } else { Precision::Absent });
+    }
 }

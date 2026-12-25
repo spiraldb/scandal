@@ -70,37 +70,36 @@ fn same_value(left: &Value, right: &Value) -> bool {
     }
 }
 
-impl DeletionVector {
-    /// Compare every transform result by partition field ID without rewriting
-    /// the original records. Only two entirely ID-less records can use names.
-    fn matches_partition(
-        &self,
-        ids: &BTreeMap<i32, String>,
-        data: &DataFile,
-        data_ids: &BTreeMap<i32, String>,
-    ) -> bool {
-        if self.partition_spec_id != data.partition_spec_id
-            || self.partition.len() != data.partition.len()
-        {
-            return false;
-        }
-        if ids.is_empty() && data_ids.is_empty() {
-            return self.partition.iter().all(|(name, value)| {
-                data.partition
-                    .get(name)
-                    .is_some_and(|other| same_value(value, other))
-            });
-        }
-        ids.len() == self.partition.len()
-            && data_ids.len() == data.partition.len()
-            && ids.iter().all(|(id, name)| {
-                let other = data_ids.get(id).and_then(|key| data.partition.get(key));
-                self.partition
-                    .get(name)
-                    .zip(other)
-                    .is_some_and(|(a, b)| same_value(a, b))
-            })
+/// Compare every transform result by partition field ID without rewriting
+/// the original records. Only two entirely ID-less records can use names.
+fn matches_partition(
+    spec: i32,
+    partition: &BTreeMap<String, Value>,
+    ids: &BTreeMap<i32, String>,
+    data: &DataFile,
+    data_ids: &BTreeMap<i32, String>,
+) -> bool {
+    if spec != data.partition_spec_id
+        || partition.len() != data.partition.len()
+    {
+        return false;
     }
+    if ids.is_empty() && data_ids.is_empty() {
+        return partition.iter().all(|(name, value)| {
+            data.partition
+                .get(name)
+                .is_some_and(|other| same_value(value, other))
+        });
+    }
+    ids.len() == partition.len()
+        && data_ids.len() == data.partition.len()
+        && ids.iter().all(|(id, name)| {
+            let other = data_ids.get(id).and_then(|key| data.partition.get(key));
+            partition
+                .get(name)
+                .zip(other)
+                .is_some_and(|(a, b)| same_value(a, b))
+        })
 }
 
 fn metrics<T, U: TryFrom<T>>(pairs: Option<Vec<Metric<T>>>) -> VortexResult<BTreeMap<i32, U>> {
@@ -169,13 +168,35 @@ impl File {
     }
 }
 
+/// A whole Parquet position-delete file and the data file ordinals it can affect.
+#[derive(Clone, Debug)]
+pub struct PositionDelete {
+    pub path: String,
+    pub file_size: u64,
+    pub row_count: u64,
+    pub targets: Vec<usize>,
+}
+
 impl ResolvedSnapshot {
     /// Restore manifest-list order independently of completion order. A missing delete
     /// manifest must never look like a snapshot without deletes.
     pub fn resolve(
+        snapshot: SelectedSnapshot,
+        decoded: Vec<DecodedManifest>,
+    ) -> VortexResult<Self> {
+        let (snapshot, positions) = Self::resolve_with_positions(snapshot, decoded)?;
+        if !positions.is_empty() {
+            vortex_bail!("unsupported Iceberg position delete file {}", positions[0].path);
+        }
+        Ok(snapshot)
+    }
+
+    /// Resolve retained Parquet position deletes as well as Puffin vectors.
+    pub fn resolve_with_positions(
         mut snapshot: SelectedSnapshot,
         mut decoded: Vec<DecodedManifest>,
-    ) -> VortexResult<Self> {
+    ) -> VortexResult<(Self, Vec<PositionDelete>)> {
+        let mut positions = BTreeMap::new();
         let expected = snapshot
             .expected
             .take()
@@ -241,6 +262,16 @@ impl ResolvedSnapshot {
                     .ok_or_else(|| {
                         vortex_err!("missing snapshot ID for existing file {}", f.file_path)
                     })?;
+                if f.content == 1 && f.file_format.eq_ignore_ascii_case("parquet") {
+                    let info = (sequence_number, descriptor.partition_spec_id, &manifest.partition_ids);
+                    if f.content_offset.is_some() || f.content_size_in_bytes.is_some()
+                        || f.referenced_data_file.as_deref() == Some("")
+                        || positions.insert(f.file_path.clone(), (f, info)).is_some()
+                    {
+                        vortex_bail!("invalid or duplicate Iceberg position delete");
+                    }
+                    continue;
+                }
                 if f.content == 1 {
                     let (target, dv) =
                         f.deletion_vector(sequence_number, descriptor.partition_spec_id)?;
@@ -307,7 +338,7 @@ impl ResolvedSnapshot {
                 if dv.sequence_number < file.sequence_number
                     || data_ids
                         .get(&file.path)
-                        .is_none_or(|data| !dv.matches_partition(ids, file, data))
+                        .is_none_or(|data| !matches_partition(dv.partition_spec_id, &dv.partition, ids, file, data))
                     || dv.row_count > file.row_count
                 {
                     vortex_bail!("invalid deletion vector for {}", file.path);
@@ -318,6 +349,27 @@ impl ResolvedSnapshot {
         if !deletes.is_empty() {
             vortex_bail!("orphan Iceberg deletion vector");
         }
-        Ok(Self { snapshot, files })
+        let mut resolved = Vec::with_capacity(positions.len());
+        for (path, (delete, (seq, spec, ids))) in positions {
+            let mut targets = Vec::new();
+            for (index, file) in files.iter().enumerate() {
+                if file.sequence_number <= seq
+                    && delete.referenced_data_file.as_ref().is_none_or(|p| p == &file.path)
+                    && matches_partition(spec, &delete.partition, ids, file, data_ids[&file.path])
+                {
+                    if file.dv.is_some() {
+                        vortex_bail!("position deletes and deletion vector for {}", file.path);
+                    }
+                    targets.push(index);
+                }
+            }
+            resolved.push(PositionDelete {
+                path,
+                file_size: delete.file_size_in_bytes as u64,
+                row_count: delete.record_count as u64,
+                targets,
+            });
+        }
+        Ok((Self { snapshot, files }, resolved))
     }
 }

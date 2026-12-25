@@ -1,5 +1,6 @@
 //! The loop over tiny in-memory plans whose reads are answered at once.
 
+mod aggregates;
 mod cost;
 mod ending;
 mod faults;

@@ -56,7 +56,7 @@ pub(crate) fn refine(chunk: &Arc<Chunk>, index: &Cell<PageIndex>) -> Cell<Arc<Pl
 }
 
 fn paged(chunk: Arc<Chunk>, index: Arc<PageIndex>) -> Plan {
-    let (dtype, row_ends) = (chunk.dtype.clone(), Arc::clone(&index.row_ends));
+    let (dtype, row_ends) = (chunk.output.clone(), Arc::clone(&index.row_ends));
     let pages = Children::new(move |page| {
         let rows = index.rows(page);
         let at = &index.offsets.page_locations()[page];

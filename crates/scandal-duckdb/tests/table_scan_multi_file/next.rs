@@ -1,0 +1,220 @@
+//! Run alone with --test-threads=1 for process-wide FileHandle counters.
+use std::ffi::c_void;
+use std::io::{Seek, SeekFrom};
+use std::thread;
+
+use parquet::file::reader::{FileReader, SerializedFileReader};
+use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS as IO;
+
+use super::*;
+use ExtractedValue::{BigInt, HugeInt, Integer, Null, Varchar};
+
+fn check_rows(expected: &[Vec<ExtractedValue>], actual: &[Vec<ExtractedValue>], sql: &str) {
+    assert_eq!(expected.len(), actual.len(), "{sql}");
+    for (want, got) in expected.iter().zip(actual) {
+        assert_eq!(want.len(), got.len(), "{sql}");
+        for pair in want.iter().zip(got) {
+            let equal = match pair {
+                (Null, Null) => true,
+                (Integer(x), Integer(y)) => x == y,
+                (BigInt(x), BigInt(y)) => x == y,
+                (HugeInt(x), HugeInt(y)) => x == y,
+                (Varchar(x), Varchar(y)) => x == y,
+                _ => false,
+            };
+            assert!(equal, "{sql}: {want:?} vs {got:?}");
+        }
+    }
+}
+
+fn counters() -> [u64; 7] {
+    [&IO.file_reads, &IO.file_bytes, &IO.blocked_on_reads, &IO.parked, &IO.next_advice,
+     &IO.next_migrations, &IO.next_rows]
+        .map(|counter| counter.load(Ordering::Relaxed))
+}
+
+fn compare(db: &Database, format: &str, args: &str, native: &str) -> VortexResult<()> {
+    let old = format!("scandal_{format}({args})");
+    let new = format!("next_{format}({args})");
+    for (case, sql) in [
+        ("project", "SELECT s, id FROM @ WHERE cat=3 AND id<200 ORDER BY id"),
+        ("nulls", "SELECT id, s FROM @ WHERE s IS NULL OR cat=4 ORDER BY id"),
+        ("empty", "SELECT id FROM @ WHERE id<0"),
+        ("count", "SELECT count(*) FROM @"),
+        ("limit", "SELECT cat FROM @ WHERE cat=2 LIMIT 37 OFFSET 13"),
+        ("top", "SELECT id, s FROM @ ORDER BY id LIMIT 11"),
+        ("join", "SELECT id, s FROM @ JOIN range(100,300) keys(i) ON id=i ORDER BY id"),
+        ("full", "SELECT sum(id), count(s), sum(cat) FROM @"),
+    ] {
+        // The old adapter keys its footer cache by connection. Give each
+        // query a fresh one so both sides pay bind I/O.
+        let conn = db.connect()?;
+        let expected = rows(&conn, &sql.replace('@', native))?;
+        for source in [&old, &new] {
+            let before = counters();
+            let actual = rows(&conn, &sql.replace('@', source))?;
+            let mut delta = counters();
+            for (count, start) in delta.iter_mut().zip(before) {
+                *count -= start;
+            }
+            eprintln!("{case} {source} {} {delta:?}", actual.len());
+            if source == &new && matches!(case, "top" | "join") && format == "parquet" {
+                assert!(delta[4] > 0, "missing {case} advice for {source}");
+            }
+            check_rows(&expected, &actual, &sql.replace('@', source));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn next_matches_duckdb() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET threads=1")?;
+    write_files(&conn, dir.path())?;
+    let base = dir.path().join("part-0");
+    let base = base.display();
+    conn.query(&format!("ATTACH '{base}.duckdb' AS original (READ_ONLY)"))?;
+    for threads in [1, 4] {
+        conn.query(&format!("SET threads={threads}"))?;
+        eprintln!("threads={threads} [reads, bytes, blocked, parked, advice, moves, engine rows]");
+        for format in ["parquet", "vortex"] {
+            let args = format!("'{base}.{format}'");
+            compare(&db, format, &args, &format!("read_{format}({args})"))?;
+        }
+        compare(&db, "duckdb", &format!("'{base}.duckdb', 't'"), "original.t")?;
+    }
+    let limit = format!("EXPLAIN SELECT s FROM next_parquet('{base}.parquet') WHERE cat=2 LIMIT 42");
+    assert!(format!("{:?}", rows(&conn, &limit)?).contains("Scan Limit"));
+    Ok(())
+}
+
+#[test]
+fn next_returns_blocked_for_http() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET threads=4")?;
+    if let Err(e) = conn.query("LOAD httpfs") {
+        eprintln!("httpfs unavailable: {e}");
+        return Ok(());
+    }
+    write_files(&conn, dir.path())?;
+    let server = FileServer::start(dir.path().to_owned())?;
+    let url = format!("'http://{}/part-0.parquet'", server.addr);
+    let before = counters();
+    let sql = "SELECT id, s FROM @ WHERE cat=4 ORDER BY id";
+    let result = rows(&conn, &sql.replace('@', &format!("next_parquet({url})")))?;
+    let after = counters();
+    assert!(after[2] > before[2]);
+    eprintln!("HTTP blocked {}, parked {}, moved {}",
+        after[2] - before[2], after[3] - before[3], after[5] - before[5]);
+    for name in ["scandal_parquet", "read_parquet"] {
+        let query = sql.replace('@', &format!("{name}({url})"));
+        check_rows(&rows(&conn, &query)?, &result, &query);
+    }
+    Ok(())
+}
+
+unsafe extern "C" {
+    fn duckdb_interrupt(connection: *mut c_void);
+}
+
+fn interrupt(conn: &ConnectionRef, sql: &str) {
+    let done = AtomicBool::new(false);
+    let start = IO.file_reads.load(Ordering::Relaxed);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            // Wait for physical work in both adapters. The native Parquet
+            // reader does not pass through this counter.
+            while !sql.contains("read_parquet") && IO.file_reads.load(Ordering::Relaxed) < start + 2 {
+                if done.load(Ordering::Acquire) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            while !done.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(1));
+                // SAFETY: DuckDB supports interrupt on a second thread. The
+                // borrowed connection lives until the scoped thread exits.
+                unsafe { duckdb_interrupt(conn.as_ptr().cast()) };
+            }
+        });
+        let result = conn.query(sql);
+        done.store(true, Ordering::Release);
+        let error = result.unwrap_err().to_string();
+        assert!(error.to_lowercase().contains("interrupt"), "{sql}: {error}");
+    });
+}
+
+#[test]
+fn next_interrupt_and_bad_middle_page() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET threads=1")?;
+    let file = dir.path().join("test.parquet");
+    conn.query(&format!(
+        "COPY (SELECT i AS id FROM range(500000) t(i)) TO '{}' (FORMAT parquet, ROW_GROUP_SIZE 20000)",
+        file.display()
+    ))?;
+    let sources = ["read_parquet", "scandal_parquet", "next_parquet"]
+        .map(|name| format!("{name}('{}')", file.display()));
+    for source in &sources {
+        interrupt(&conn, &format!("SELECT sum(hash(id+i)) FROM {source} CROSS JOIN range(1000) t(i)"));
+        assert_eq!(conn.query(&format!("SELECT id FROM {source} WHERE id=7"))?.row_count(), 1);
+    }
+
+    // Keep the footer and first groups readable. Destroy the page header halfway through.
+    let broken = dir.path().join("broken.parquet");
+    std::fs::copy(&file, &broken)?;
+    let offset = {
+        let reader = SerializedFileReader::new(File::open(&broken)?).map_err(|e| vortex_err!("{e}"))?;
+        reader.metadata().row_group(reader.num_row_groups()/2).column(0).data_page_offset()
+    };
+    let mut out = File::options().write(true).open(&broken)?;
+    out.seek(SeekFrom::Start(offset as u64))?;
+    out.write_all(&[0; 64])?;
+    drop(out);
+    for source in sources {
+        let bad = source.replace("test.parquet", "broken.parquet");
+        let before = counters();
+        let error = conn.query(&format!("SELECT id FROM {bad}")).unwrap_err();
+        if bad.starts_with("next_") {
+            assert!(counters()[6] > before[6], "failure before first output: {error}");
+        }
+        eprintln!("{bad}: {error}");
+        assert_eq!(conn.query(&format!("SELECT id FROM {source}"))?.row_count(), 500000);
+    }
+    Ok(())
+}
+
+#[test]
+fn next_rebinds_and_refuses_uncheckpointed_commits() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let file = dir.path().join("snapshot.duckdb");
+    for id in [1, 2] {
+        let replacement = dir.path().join(format!("{id}.duckdb"));
+        conn.query(&format!("ATTACH '{}' AS source_db", replacement.display()))?;
+        conn.query(&format!("CREATE TABLE source_db.t AS SELECT {id} AS id"))?;
+        conn.query("DETACH source_db")?;
+        std::fs::rename(replacement, &file)?;
+        if id == 1 {
+            conn.query(&format!("PREPARE snapshot AS SELECT id FROM next_duckdb('{}', 't')", file.display()))?;
+        }
+        check_rows(&[vec![Integer(id)]], &rows(&conn, "EXECUTE snapshot")?, "prepared snapshot");
+    }
+    // A log appearing after PREPARE invalidates the file-only answer.
+    std::fs::write(file.with_extension("duckdb.wal"), [1_u8])?;
+    let error = conn.query("EXECUTE snapshot").unwrap_err().to_string();
+    assert!(error.contains("CHECKPOINT"), "{error}");
+    Ok(())
+}

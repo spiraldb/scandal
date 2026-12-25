@@ -9,6 +9,8 @@ mod directory;
 mod driver;
 #[path = "sim/evidence.rs"]
 mod evidence;
+#[path = "sim/merge.rs"]
+mod merge;
 #[path = "sim/naive.rs"]
 mod naive;
 #[path = "sim/oracle.rs"]

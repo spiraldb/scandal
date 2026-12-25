@@ -18,6 +18,7 @@ use scandal_parquet::pages::vortex_page::decode::{
 };
 use scandal_parquet::pages::{DefLevelSplitter, PageRangePlanner, PageValidity, ParquetPageDecoder};
 use smallvec::{SmallVec, smallvec};
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_buffer::BufferAllocatorRef;
@@ -35,6 +36,7 @@ pub(crate) struct Chunk {
     pub leaf: usize,
     pub rows: u64,
     pub dtype: DType,
+    pub output: DType,
     /// Dictionary page included.
     pub bytes: Range<u64>,
     /// Where the pages after `dictionary` start.
@@ -69,7 +71,7 @@ struct PageData {
 }
 
 impl Chunk {
-    pub fn try_new(footer: &Arc<Footer>, group: usize, leaf: usize, dtype: DType) -> VortexResult<Self> {
+    pub fn try_new(footer: &Arc<Footer>, group: usize, leaf: usize, dtype: DType, target: Option<&DType>) -> VortexResult<Self> {
         let group_meta = footer.metadata.row_group(group);
         let meta = group_meta.column(leaf);
         let column = meta.column_descr_ptr();
@@ -93,6 +95,7 @@ impl Chunk {
             all_dictionary: is_all_dictionary_encoded(meta),
             pages: None,
             column,
+            output: target.unwrap_or(&dtype).clone(),
             dtype,
         };
         if chunk.layout.is_some() && meta.dictionary_page_offset().is_some() {
@@ -149,9 +152,9 @@ impl Chunk {
         let bytes = self.footer.need(&(self.data_start..self.bytes.end))?;
         if self.layout.is_none() {
             let chunk = Arc::clone(self);
-            return Ok(Plan::array(self.rows, self.dtype.clone(), bytes, move |raw| chunk.decode_whole(&raw.clone().into_bytes())));
+            return Ok(Plan::array(self.rows, self.output.clone(), bytes, move |raw| chunk.decode_whole(&raw.clone().into_bytes())));
         }
-        Ok(Plan::leaf(self.rows, self.dtype.clone(), self.leaf(0, (bytes, self.dictionary.clone()))))
+        Ok(Plan::leaf(self.rows, self.output.clone(), self.leaf(0, (bytes, self.dictionary.clone()))))
     }
 
     pub fn page(self: &Arc<Self>, page: u32, rows: u64, bytes: &Range<u64>) -> VortexResult<Plan> {
@@ -160,7 +163,7 @@ impl Chunk {
         if !self.all_dictionary && let Some(dict) = &self.dictionary {
             leaf = leaf.likely(dict.clone());
         }
-        Ok(Plan::leaf(rows, self.dtype.clone(), leaf))
+        Ok(Plan::leaf(rows, self.output.clone(), leaf))
     }
 
     /// `raw` starts at the first page after `dictionary`, or with the dictionary page if there is one that
@@ -192,7 +195,7 @@ impl Chunk {
 
     /// Encodings that the page decoder does not know.
     fn decode_whole(&self, raw: &Bytes) -> VortexResult<ArrayRef> {
-        try_decode_flat_column_via_array_reader(
+        let array = try_decode_flat_column_via_array_reader(
             BufferAllocatorRef::static_ref(),
             &Arc::new(self.meta().clone()),
             &self.column,
@@ -209,7 +212,12 @@ impl Chunk {
             None,
             None,
         )?
-        .ok_or_else(|| vortex_err!("Parquet column {} cannot be decoded", self.column.path()))
+        .ok_or_else(|| vortex_err!("Parquet column {} cannot be decoded", self.column.path()))?;
+        self.promote(array)
+    }
+
+    fn promote(&self, array: ArrayRef) -> VortexResult<ArrayRef> {
+        if self.output == self.dtype { Ok(array) } else { array.cast(self.output.clone()) }
     }
 
     /// The footer may not list the encoding of every page.
@@ -259,7 +267,7 @@ fn has_known_encodings(meta: &ColumnChunkMetaData, layout: PageLayout) -> bool {
 impl Codec for Chunk {
     type Inputs = (Span, Option<Cell<Dictionary>>);
     type Opened = Values;
-    fn dtype(&self) -> DType { self.dtype.clone() }
+    fn dtype(&self) -> DType { self.output.clone() }
 
     fn open(&self, part: u32, (input, dictionary): Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
         let raw = input.clone().into_bytes();
@@ -286,6 +294,12 @@ impl Codec for Chunk {
     }
 
     fn decode(&self, run: Run<'_, Values>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        self.promote(self.decode_physical(run, ctx)?)
+    }
+}
+
+impl Chunk {
+    fn decode_physical(&self, run: Run<'_, Values>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let selected = run.iter().map(|piece| piece.mask.true_count()).sum();
         if selected == 0 {
             return Ok(Canonical::empty(&self.dtype).into_array());

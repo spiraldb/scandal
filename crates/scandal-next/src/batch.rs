@@ -88,7 +88,7 @@ impl Batch {
         let next = self.next_condition(shared);
         let required = Urgency { class: Class::Required, at };
         wave.push(&self.wave(shared, next), required, Some(waiter));
-        if next.is_none() {
+        if next.is_none() || !shared.measures.is_empty() {
             return;
         }
         let mut fields: Vec<_> = shared.demanded.iter().filter(|field| {
@@ -123,8 +123,9 @@ impl Batch {
                 return Ok(Outcome::Starved(self, more));
             }
             allowed -= more;
-            // All of it is here before anything is opened.
-            let here = self.drive(&wave, Until::Here, shared)?;
+            // The aggregate wave already contains only residual leaves.
+            let reduce = next.is_none() && !shared.measures.is_empty() && self.later.deletes.is_empty();
+            let here = self.drive(&wave, if reduce { Until::Done } else { Until::Here }, shared)?;
             if let Drive::Wait(waiter) = here {
                 return self.wait(waiter, ctx);
             }
@@ -164,6 +165,12 @@ impl Batch {
                     return Ok(Outcome::Rows(None));
                 }
             }
+        }
+        if !shared.measures.is_empty() {
+            let known = self.known.clone();
+            let arrays = shared.reduce(&known, |field, rows, ctx| self.column(field, rows, ctx), ctx)?;
+            let array = StructArray::try_new(shared.output_names.clone(), arrays, 1, Validity::NonNullable)?;
+            return Ok(Outcome::Rows(Some(array.into_array())));
         }
         let len = self.known.candidates.len() as usize;
         let rows = self.known.candidates.clone();
@@ -233,6 +240,9 @@ impl Batch {
     fn wave(&self, shared: &Shared, next: Option<ConditionId>) -> Vec<&Arc<Slot>> {
         let mut slots = match next {
             Some(id) => self.slots(shared.takes(id), &self.known.open(id)),
+            None if !shared.measures.is_empty() => shared.projected.iter().flat_map(|&field| {
+                self.slots(&[field], &shared.residual(&self.known, field))
+            }).collect(),
             None => self.slots(&shared.projected, &self.known.candidates),
         };
         slots.extend(self.later.deletes.iter().map(|deletes| &*deletes.slot));

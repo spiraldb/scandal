@@ -104,6 +104,7 @@ pub(crate) fn array(block: DataBlock, field: &Field, len: usize, nulls: Option<N
             make_array(data(block, field.data_type(), len, nulls)?)
         }
     };
+    vortex_ensure!(field.is_nullable() || array.null_count() == 0, "null in a required Lance column");
     session.arrow().from_arrow_array(array, field)
 }
 

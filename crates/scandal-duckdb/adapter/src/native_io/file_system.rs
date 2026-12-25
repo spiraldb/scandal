@@ -154,6 +154,32 @@ impl DuckDbFileSystem {
         drop(removed);
     }
 
+    /// Size and footer reads must refer to the same open object.
+    pub(crate) fn open_file(&self, id: ObjectId, path: &str) -> VortexResult<u64> {
+        let file = FsFile::open(self.client_context.0, path)?;
+        let len = file.size()?;
+        match SharedLocalFsFile::try_from_fs_file(file) {
+            Ok(shared) => drop(self.insert_local_shared(id, shared)),
+            Err(file) => self.give_back_exclusive(id, file),
+        }
+        Ok(len)
+    }
+
+    pub(crate) fn sidecar_size(&self, path: &str) -> VortexResult<u64> {
+        let mut error = ptr::null_mut();
+        let mut size = 0;
+        // SAFETY: bind holds the context and the path throughout this call.
+        let state = unsafe {
+            cpp::duckdb_vx_sidecar_size(self.client_context.0, path.as_ptr().cast(), path.len(),
+                &raw mut size, &raw mut error)
+        };
+        unsafe { check_vx_error(error) }?;
+        if state != cpp::duckdb_state::DuckDBSuccess {
+            vortex_bail!("DuckDB could not check {path}");
+        }
+        Ok(size)
+    }
+
     fn take_idle_exclusive(&self, object_id: ObjectId) -> Option<FsFile> {
         let mut idle = self.idle.lock();
         let file = idle.by_id.get_mut(&object_id).and_then(Vec::pop)?;
@@ -387,7 +413,7 @@ impl ObjectReader for DuckDbFileSystem {
     }
 }
 
-struct ClientContextPtr(cpp::duckdb_client_context);
+pub(crate) struct ClientContextPtr(pub(crate) cpp::duckdb_client_context);
 
 // SAFETY: a DuckDB `ClientContext` is shared by the threads of its queries, and its file system
 // is safe to open files from on any of them.
@@ -594,6 +620,10 @@ impl FsFile {
     unsafe fn read_at(&self, dst: *mut u8, len: usize, offset: u64) -> VortexResult<()> {
         let mut error = ptr::null_mut();
         // SAFETY: the handle is live and the caller provides the destination.
+        if cfg!(any(test, feature = "_test-harness")) {
+            NATIVE_IO_STATS.file_reads.fetch_add(1, Ordering::Relaxed);
+            NATIVE_IO_STATS.file_bytes.fetch_add(len as u64, Ordering::Relaxed);
+        }
         let state = unsafe {
             cpp::duckdb_vx_fs_read(
                 self.0,

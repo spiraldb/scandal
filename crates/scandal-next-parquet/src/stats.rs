@@ -127,7 +127,11 @@ pub(crate) fn groups(footer: &Footer, field: FieldOrdinal, row_ends: Arc<[u64]>)
     let (nulls, nans, bounds) = read().map_err(|e| vortex_err!("{e}"))?;
     let deprecated =
         |zone: usize| groups[zone].column(column.leaf).statistics().is_none_or(|s| s.is_min_max_deprecated());
-    column.table(row_ends, bounds, deprecated, counts(nulls.iter()), Some(counts(nans.iter()))).map(Some)
+    let exact = groups.iter().all(|group| {
+        group.column(column.leaf).statistics().is_some_and(|s| s.min_is_exact() && s.max_is_exact())
+    });
+    let table = column.table(row_ends, bounds, deprecated, counts(nulls.iter()), Some(counts(nans.iter())))?;
+    Ok(Some(table.with_exact_bounds(exact)))
 }
 
 /// One zone per page. None if the chunk has no column index.

@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{Result, Statistics, internal_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -226,18 +225,12 @@ impl ExecutionPlan for NextExec {
     }
 
     fn statistics_from_inputs(&self, _: &[Arc<Statistics>], args: &StatisticsArgs) -> Result<Arc<Statistics>> {
-        let mut statistics = Statistics::new_unknown(&self.schema);
         // How rows fall to partitions is decided at run time.
-        if args.partition().is_none() {
-            let rows = usize::try_from(self.table.0.plan.rows).unwrap_or(usize::MAX);
-            let rows = self.limit.map_or(rows, |limit| limit.min(rows));
-            statistics.num_rows = match self.filters.len() {
-                0 if self.dynamic.is_empty() => Precision::Exact(rows),
-                0 => Precision::Inexact(rows),
-                // What DataFusion expects of a filter that it cannot analyze.
-                _ => Precision::Inexact(rows.div_ceil(5)),
-            };
-        }
+        let statistics = if args.partition().is_some() {
+            Statistics::new_unknown(&self.schema)
+        } else {
+            self.table.statistics(&self.projection, &self.schema, !self.filters.is_empty(), !self.dynamic.is_empty(), self.limit)
+        };
         Ok(Arc::new(statistics))
     }
 
