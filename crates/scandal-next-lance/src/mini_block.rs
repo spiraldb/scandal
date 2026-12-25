@@ -201,7 +201,7 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &MiniBlockLayout) -> 
         let runs = runs(index.0.iter().copied());
         let row_ends: Arc<[u64]> = runs.iter().map(|run| run.0).collect();
         let ends = row_ends.iter().map(|&row| index.0.partition_point(|end| end.0 < row) + 1).collect();
-        let weight = index.0.len() * 16 + runs.len() * 24;
+        let weight = runs.len() * 24;
         let codec: Arc<dyn Codec> = Arc::new(Chunks { pages: pages.clone(), decoder: Arc::clone(&decoder), coded, runs: Some((index, ends)) });
         let (dtype, shared) = (pages.dtype.clone(), shared.clone());
         let children = Children::new(move |i| {
@@ -215,7 +215,7 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &MiniBlockLayout) -> 
     });
     let plan = Plan::leaf(rows, dtype, whole).with_refine(refine);
     Ok(match dictionary {
-        Some(values) => plan.with_evidence(Evidence::Values(Arc::new(move |path| path.is_empty().then(|| values.clone())))),
+        Some(values) => plan.holding(&values).with_evidence(Evidence::Values(Arc::new(move |path| path.is_empty().then(|| values.clone())))),
         None => plan,
     })
 }

@@ -4,6 +4,7 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
@@ -11,18 +12,21 @@ use arrow_array::*;
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use scandal_next_vortex::open;
-use vortex_array::IntoArray;
+use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_array::arrays::ChunkedArray;
+use vortex_array::builders::dict::dict_encode;
 use vortex_arrow::ArrowSessionExt;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
-use vortex_expr::{col, gt, lit};
+use vortex_expr::{col, eq, gt, lit};
 use vortex_file::{Footer, DeserializeStep, WriteOptionsSessionExt, WriteStrategyBuilder, register_default_encodings};
 use vortex_io::runtime::single::block_on;
 use vortex_io::session::{RuntimeSession, RuntimeSessionExt};
 use vortex_layout::LayoutRef;
 use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
+use vortex_layout::layouts::dict::writer::{DictLayoutOptions, DictStrategy};
+use vortex_layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
 use vortex_layout::layouts::table::TableStrategy;
 use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex_session::VortexSession;
@@ -128,6 +132,32 @@ fn matches_what_was_written() {
         }
     }
     println!("{count} files: {selected} selective queries, {skipped} that opened no data, {away} that read after the footer; {seen:?}");
+}
+
+/// Statistics of codes say nothing about the values, though both are of the same type.
+#[test]
+fn a_dictionary_with_statistics_of_its_codes() {
+    let session = session();
+    let batch = RecordBatch::try_from_iter([("a", Arc::new(UInt8Array::from([7, 9].repeat(50))) as ArrayRef)]).unwrap();
+    let array = session.arrow().from_arrow_array(Arc::new(StructArray::from(batch.clone())), &Field::new("", DataType::Struct(batch.schema().fields().clone()), false)).unwrap();
+    let file = block_on(|handle| async {
+        let session = session.clone().with_handle(handle);
+        let flat = || ChunkedLayoutStrategy::new(FlatLayoutStrategy::default());
+        let options = ZonedLayoutOptions { block_size: NonZeroUsize::new(20).unwrap(), ..Default::default() };
+        let codes = ZonedStrategy::new(flat(), flat(), options);
+        let encode = |chunk: &vortex_array::ArrayRef, ctx: &mut ExecutionCtx| Ok(dict_encode(chunk, ctx)?.into_array());
+        let dictionary = DictStrategy::new(codes, flat(), flat(), DictLayoutOptions::default(), Arc::new(encode));
+        let options = session.write_options().disable_editions().with_file_statistics(vec![]).with_strategy(Arc::new(TableStrategy::new(Arc::new(flat()), Arc::new(dictionary))));
+        let mut out = ByteBufferMut::empty();
+        options.write(&mut out, array.to_array_stream()).await.unwrap();
+        Bytes::copy_from_slice(out.freeze().as_slice())
+    });
+    let mut seen = BTreeMap::new();
+    layouts(&file, &session, &mut seen);
+    assert_eq!((seen["vortex.dict"], seen["vortex.zoned"]), (1, 1));
+    let filter = eq(col("a"), lit(7_u8));
+    let (rows, _) = scan(&mut Rng(0), open, &file, Some(&filter), &[0], &session).unwrap();
+    assert_eq!(rows.iter().map(|batch| batch.len()).sum::<usize>(), 50);
 }
 
 #[test]

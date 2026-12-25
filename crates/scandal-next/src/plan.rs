@@ -3,9 +3,8 @@
 use std::any::Any;
 use std::fmt;
 use std::ops::Range;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
-use parking_lot::RwLock;
 use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
 use smallvec::SmallVec;
@@ -28,7 +27,7 @@ pub struct Span {
 /// The one way format code asks for more. The function runs again with every input so far, in the
 /// order they were asked for.
 pub enum Step<T> {
-    /// A value and the bytes it keeps resident.
+    /// A value and the bytes it keeps resident, without those of values that it was given.
     Ready(T, usize),
     More(Vec<Need>),
 }
@@ -42,7 +41,7 @@ pub enum Need {
 
 pub enum Input {
     Bytes(ByteBuffer),
-    Value(Arc<dyn Any + Send + Sync>),
+    Value(Value),
 }
 
 /// Inputs in the order they were asked for.
@@ -62,72 +61,61 @@ impl Inputs<'_> {
     }
 }
 
+pub type Value = Arc<dyn Any + Send + Sync>;
+
 type Parse<T> = Box<dyn Fn(&Inputs) -> VortexResult<Step<T>> + Send + Sync>;
 
-/// A shared value that takes reads to produce. It is only a memo: loading and failure belong to
-/// the scan that is resolving it. Clones share the memo and identity is the allocation, so a
-/// format must hand out the same cell every time it is asked for the same thing.
+/// Something that is made once for several users, such as a footer, an offset index or a dictionary. It
+/// holds no value and no state: these belong to the scan that is resolving it. Its identity is its
+/// allocation, which clones share, so a format makes it once, in the node that all of its users are below,
+/// and hands out clones.
+///
+/// The value stays for as long as the node that declares the cell with [`Plan::holding`], or names it as
+/// evidence, refinement or deletes, is explored or in use by a batch. Any other value stays while its
+/// immediate user does, and after that while there is memory to spare. Declared too low, it may be read
+/// again. Too high, it stays longer than it has to. The rows are the same.
 pub struct Cell<T>(Arc<CellInner<T>>);
 
-struct CellInner<T> {
-    inputs: Vec<Need>,
-    likely: Vec<Need>,
-    parse: Option<Parse<T>>,
-    /// Weak: a running scan keeps the value alive, within its memory limit.
-    memo: RwLock<Memo<T>>,
+enum CellInner<T> {
+    Ready(Arc<T>),
+    Read { inputs: Vec<Need>, likely: Vec<Need>, parse: Parse<T> },
 }
-
-enum Memo<T> { Weak(Weak<T>), Strong(Arc<T>) }
 
 impl<T> Clone for Cell<T> { fn clone(&self) -> Self { Self(Arc::clone(&self.0)) } }
 
 impl<T: Send + Sync + 'static> Cell<T> {
+    /// A value that keeps an input alive must hold the `Arc` that it was given, so that the scan can tell.
     pub fn new(inputs: Vec<Need>, parse: impl Fn(&Inputs) -> VortexResult<Step<T>> + Send + Sync + 'static) -> Self {
         Self::with_likely(inputs, vec![], parse)
     }
     /// `likely` lists needs that `parse` will probably ask for. The engine may fetch them early.
     pub fn with_likely(inputs: Vec<Need>, likely: Vec<Need>, parse: impl Fn(&Inputs) -> VortexResult<Step<T>> + Send + Sync + 'static) -> Self {
-        Self(Arc::new(CellInner { inputs, likely, parse: Some(Box::new(parse)), memo: RwLock::new(Memo::Weak(Weak::new())) }))
+        Self(Arc::new(CellInner::Read { inputs, likely, parse: Box::new(parse) }))
     }
     /// Already known, for example from a footer.
-    pub fn ready(value: T) -> Self {
-        Self(Arc::new(CellInner { inputs: vec![], likely: vec![], parse: None, memo: RwLock::new(Memo::Strong(Arc::new(value))) }))
-    }
-    pub fn get(&self) -> Option<Arc<T>> {
-        match &*self.0.memo.read() { Memo::Weak(w) => w.upgrade(), Memo::Strong(v) => Some(Arc::clone(v)) }
-    }
+    pub fn ready(value: T) -> Self { Self(Arc::new(CellInner::Ready(Arc::new(value)))) }
     pub fn erase(&self) -> Arc<dyn AnyCell> { self.0.clone() }
 }
 
 /// The engine's view of a cell.
 pub trait AnyCell: Send + Sync {
-    fn id(&self) -> usize;
     fn inputs(&self) -> &[Need];
     fn likely(&self) -> &[Need];
-    fn resident(&self) -> Option<Arc<dyn Any + Send + Sync>>;
-    /// On success the memo points at the returned value. Publishing twice is harmless.
-    fn parse(&self, inputs: &Inputs) -> VortexResult<Step<Arc<dyn Any + Send + Sync>>>;
+    fn ready(&self) -> Option<Value>;
+    fn parse(&self, inputs: &Inputs) -> VortexResult<Step<Value>>;
 }
 
 impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
-    fn id(&self) -> usize { std::ptr::from_ref(self).cast::<()>() as usize }
-    fn inputs(&self) -> &[Need] { &self.inputs }
-    fn likely(&self) -> &[Need] { &self.likely }
-    fn resident(&self) -> Option<Arc<dyn Any + Send + Sync>> {
-        match &*self.memo.read() {
-            Memo::Weak(w) => w.upgrade().map(|v| v as _),
-            Memo::Strong(v) => Some(Arc::clone(v) as _),
-        }
-    }
-    fn parse(&self, inputs: &Inputs) -> VortexResult<Step<Arc<dyn Any + Send + Sync>>> {
-        let Some(parse) = &self.parse else { unreachable!("a ready cell is always resident") };
-        Ok(match parse(inputs)? {
-            Step::More(needs) => Step::More(needs),
-            Step::Ready(value, weight) => {
-                let value = Arc::new(value);
-                *self.memo.write() = Memo::Weak(Arc::downgrade(&value));
-                Step::Ready(value as _, weight)
-            }
+    fn inputs(&self) -> &[Need] { match self { Self::Ready(_) => &[], Self::Read { inputs, .. } => inputs } }
+    fn likely(&self) -> &[Need] { match self { Self::Ready(_) => &[], Self::Read { likely, .. } => likely } }
+    fn ready(&self) -> Option<Value> { match self { Self::Ready(value) => Some(Arc::clone(value) as _), Self::Read { .. } => None } }
+    fn parse(&self, inputs: &Inputs) -> VortexResult<Step<Value>> {
+        Ok(match self {
+            Self::Ready(value) => Step::Ready(Arc::clone(value) as _, 0),
+            Self::Read { parse, .. } => match parse(inputs)? {
+                Step::More(needs) => Step::More(needs),
+                Step::Ready(value, weight) => Step::Ready(Arc::new(value) as _, weight),
+            },
         })
     }
 }
@@ -147,6 +135,8 @@ pub struct Plan {
     pub evidence: Vec<Evidence>,
     /// The same rows described more finely. The engine may use `shape` as it is, or do both.
     pub refine: Option<Cell<Arc<Plan>>>,
+    /// Shared by what is below.
+    pub held: Vec<Arc<dyn AnyCell>>,
 }
 
 pub enum Shape {
@@ -157,9 +147,8 @@ pub enum Shape {
     Leaf(Leaf),
 }
 
-/// Costs nothing until visited. Must return equivalent plans with the same cells for as long as one
-/// from an earlier call is held. A scan lets go of the value of a cell that nothing holds any more, so
-/// a format that builds children on demand, and keeps no cells of its own, takes the least memory.
+/// Costs nothing until visited. May build a fresh plan on every call, as long as it says the same. What
+/// two of the calls are to share belongs to the parent.
 #[derive(Clone)]
 pub struct Children(Arc<dyn Fn(usize) -> VortexResult<Arc<Plan>> + Send + Sync>);
 
@@ -180,7 +169,7 @@ pub struct Leaf {
     pub codec: Arc<dyn Codec>,
 }
 
-pub type Opened = Arc<dyn Any + Send + Sync>;
+pub type Opened = Value;
 
 /// Leaves that share a codec allocation are decoded together.
 pub trait Codec: Send + Sync {
@@ -214,7 +203,7 @@ pub enum Evidence {
 
 impl Plan {
     fn new(rows: u64, dtype: DType, shape: Option<Shape>) -> Self {
-        Self { rows, dtype, shape, evidence: vec![], refine: None }
+        Self { rows, dtype, shape, evidence: vec![], refine: None, held: vec![] }
     }
     pub fn leaf(rows: u64, dtype: DType, leaf: Leaf) -> Self { Self::new(rows, dtype, Some(Shape::Leaf(leaf))) }
     /// Children in row order. `row_ends` are exclusive.
@@ -233,6 +222,8 @@ impl Plan {
 
     pub fn with_evidence(mut self, evidence: Evidence) -> Self { self.evidence.push(evidence); self }
     pub fn with_refine(mut self, refine: Cell<Arc<Plan>>) -> Self { self.refine = Some(refine); self }
+    /// Declares a cell that what is below this node shares.
+    pub fn holding<T: Send + Sync + 'static>(mut self, cell: &Cell<T>) -> Self { self.held.push(cell.erase()); self }
 
     /// The child of a `Concat` that holds a row, and where it starts.
     pub(crate) fn child(&self, row: u64) -> VortexResult<(Arc<Plan>, u64)> {

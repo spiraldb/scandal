@@ -1,9 +1,7 @@
 //! From the end of a file to its plan.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-use scandal::plan::FieldOrdinal;
-use scandal_next::condition::ZoneTable;
 use scandal_next::plan::{Cell, Children, Evidence, Need, Plan, Span, Step};
 use vortex_array::VortexSessionExecute;
 use vortex_buffer::ByteBuffer;
@@ -24,9 +22,6 @@ pub(crate) struct File {
     pub session: VortexSession,
     /// The end of the file, which holds more than the footer.
     tail: (u64, ByteBuffer),
-    /// Cells must be the same on every visit, so what holds them is built once and kept.
-    fields: Box<[OnceLock<Arc<Plan>>]>,
-    zones: Box<[OnceLock<Option<Cell<ZoneTable>>>]>,
 }
 
 /// Where the bytes of a segment come from.
@@ -58,25 +53,16 @@ impl File {
         let (fields, zones) = (Arc::clone(&file), file);
         let fields = Children::new(move |field| fields.field(&columns, field));
         // One zone for the whole file, from the footer.
-        let evidence = Evidence::Zones(Arc::new(move |path| if let [field] = path { zones.zones(*field) } else { None }));
+        let evidence = Evidence::Zones(Arc::new(move |path| if let [field] = path { stats::file(&zones, *field).ok()?.map(Cell::ready) } else { None }));
         Ok(Arc::new(Plan::structure(root.row_count(), root.dtype().clone(), fields).with_evidence(evidence)))
     }
 
-    fn zones(&self, field: FieldOrdinal) -> Option<Cell<ZoneTable>> {
-        self.zones.get(field.0)?.get_or_init(|| stats::file(self, field).ok().flatten().map(Cell::ready)).clone()
-    }
-
     fn field(self: &Arc<Self>, columns: &StructLayout, field: usize) -> VortexResult<Arc<Plan>> {
-        let at = self.fields.get(field).ok_or_else(|| vortex_err!("no field {field}"))?;
-        if let Some(plan) = at.get() {
-            return Ok(Arc::clone(plan));
-        }
         let layout: LayoutRef = columns.slot(StructLayout::field_slot(field))?.ok_or_else(|| vortex_err!("no layout for field {field}"))?;
         let plan = Column::new(self, &layout).plan(&layout).map_err(|e| {
             e.with_context(format!("Vortex column {}", columns.struct_fields().names()[field]))
         })?;
-        // Whoever was first wins, so that everybody sees the same cells.
-        Ok(Arc::clone(at.get_or_init(|| Arc::new(plan))))
+        Ok(Arc::new(plan))
     }
 }
 
@@ -101,14 +87,11 @@ pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
         };
         let tail = reader.buffer().clone();
         let weight = tail.len() + footer.approx_byte_size().unwrap_or(tail.len());
-        let fields = footer.dtype().as_struct_fields_opt().map_or(0, |fields| fields.nfields());
         let file = File {
             object,
             footer,
             session: session.clone(),
             tail: (len - tail.len() as u64, tail),
-            fields: (0..fields).map(|_| OnceLock::new()).collect(),
-            zones: (0..fields).map(|_| OnceLock::new()).collect(),
         };
         Ok(Step::Ready(file.plan()?, weight))
     })

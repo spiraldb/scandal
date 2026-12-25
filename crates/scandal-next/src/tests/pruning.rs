@@ -176,6 +176,29 @@ fn evidence_that_fails_to_evaluate_decides_nothing() {
     }
 }
 
+/// Not even that there are no nulls, which a dictionary would build on.
+#[test]
+fn a_table_of_another_type_proves_nothing_about_nulls() {
+    /// A null and a seven.
+    struct Two;
+    impl Codec for Two {
+        fn open(&self, _: u32, _: &Inputs) -> VortexResult<Step<Opened>> { Ok(Step::Ready(Arc::new(()), 8)) }
+        fn decode(&self, run: &[Piece], _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+            PrimitiveArray::from_option_iter([None, Some(7_i64)]).into_array().filter(run[0].mask.clone())
+        }
+    }
+    let one = Zone { min: Some(7_i32.into()), max: Some(7_i32.into()), null_count: Some(0), max_exact: true, ..Default::default() };
+    let short = DType::Primitive(PType::I32, Nullability::Nullable);
+    let table = Cell::ready(ZoneTable::from_zones(short, vec![2].into(), &[one], &mut ExecutionCtx::new(session())).unwrap());
+    let values = Cell::ready(PrimitiveArray::from_iter([7_i64]).into_array());
+    let column = Plan::leaf(2, int().as_nullable(), Leaf { part: 0, inputs: smallvec![], likely: smallvec![], codec: Arc::new(Two) });
+    let mut plan = structure(vec![column, leaf(&plain(), 1, 0, 2)]);
+    plan.dtype = DType::Struct(StructFields::new(FieldNames::from(["a", "b"]), vec![int().as_nullable(), int()]), Nullability::NonNullable);
+    plan.evidence = evidence(vec![(0, table)]);
+    let plan = plan.with_evidence(Evidence::Values(Arc::new(move |path| (path == [FieldOrdinal(0)]).then(|| values.clone()))));
+    same(run(&open(plan, Setup { filter: Some(gte(col("a"), 0)), projection: vec![1], ..Default::default() })), vec![vec![1]]);
+}
+
 /// A tighter bound lets more rows through a negation, and a bound without a value may say anything.
 #[test]
 fn dynamic_conditions_decide_nothing_that_a_later_value_may_take_back() {
@@ -306,4 +329,45 @@ fn nested_deletes_are_an_error_even_if_they_clear_the_column() {
     let nested = deleting(structure(vec![leaf(&plain(), 0, 0, 10)]), Cell::ready(RowSet::from_range(0..10)));
     let scan = open(structure(vec![nested]), Setup { projection: vec![0], ..Default::default() });
     assert!(drain(&scan, |_| false).unwrap_err().to_string().contains("deletes"));
+}
+
+/// Bytes say nothing about whose they are. In the first plan a zoned column holds a zoned child, and the
+/// tables of both are made of the same minima and maxima but end at other rows. In the second the pages
+/// of two columns do.
+#[test]
+fn tables_made_of_the_same_bytes_are_apart() {
+    /// Leaves whose values are known. The part says which.
+    struct Known(Vec<Vec<i64>>);
+    impl Codec for Known {
+        fn open(&self, part: u32, _: &Inputs) -> VortexResult<Step<Opened>> { Ok(Step::Ready(Arc::new(self.0[part as usize].clone()), 8)) }
+        fn decode(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> { Plain::default().decode(run, ctx) }
+    }
+    let column = |parts: &[&[i64]]| -> Vec<Plan> {
+        let codec: Arc<dyn Codec> = Arc::new(Known(parts.iter().map(|part| part.to_vec()).collect()));
+        let leaf = |part: usize| Leaf { part: part as u32, inputs: smallvec![], likely: smallvec![], codec: Arc::clone(&codec) };
+        (0..parts.len()).map(|part| Plan::leaf(parts[part].len() as u64, int(), leaf(part))).collect()
+    };
+    let table = |ends: &[u64], values: &[i64]| -> Cell<ZoneTable> {
+        let (ends, values): (Arc<[u64]>, Vec<i64>) = (ends.into(), values.to_vec());
+        Cell::new(vec![metadata(0, 24)], move |_| {
+            let stats: Vec<_> = values.iter().map(|&value| zone(value, value)).collect();
+            Ok(Step::Ready(ZoneTable::from_zones(int(), Arc::clone(&ends), &stats, &mut ExecutionCtx::new(session())).unwrap(), 8))
+        })
+    };
+
+    let mut child = column(&[&[0, 0, 7]]).remove(0);
+    child.evidence = own(table(&[1, 2, 3], &[0, 0, 7]));
+    let [first, last]: [Plan; 2] = column(&[&[0, 0], &[7]]).try_into().unwrap();
+    let mut outer = concat(vec![first, child, last]);
+    outer.evidence = own(table(&[2, 4, 6], &[0, 0, 7]));
+    let seven = |name| compare(CompareOperator::Eq, col(name), lit(7_i64));
+    let scan = open(structure(vec![outer]), Setup { filter: Some(seven("a")), projection: vec![0], ..Default::default() });
+    same(run(&scan), vec![vec![7], vec![7]]);
+
+    let columns = [&[0, 0, 7], &[0, 7, 7]].map(|values| column(&[values]).remove(0));
+    let mut group = structure(columns.into());
+    group.evidence = evidence(vec![(0, table(&[2, 3], &[0, 7])), (1, table(&[1, 3], &[0, 7]))]);
+    let filter = and(compare(CompareOperator::Eq, col("a"), lit(0_i64)), seven("b"));
+    let scan = open(group, Setup { filter: Some(filter), projection: vec![0, 1], ..Default::default() });
+    same(run(&scan), vec![vec![0, 7]]);
 }

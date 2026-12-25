@@ -25,7 +25,7 @@ fn alignment(disk: &Disk) -> Alignment {
 
 /// The core resolves cells only inside a scan, and a scan needs the schema first.
 fn resolve(cell: &dyn AnyCell, disk: &Disk) -> VortexResult<Arc<dyn std::any::Any + Send + Sync>> {
-    if let Some(value) = cell.resident() {
+    if let Some(value) = cell.ready() {
         return Ok(value);
     }
     let mut inputs = vec![];

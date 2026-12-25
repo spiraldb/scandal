@@ -7,6 +7,7 @@ use parking_lot::Mutex;
 use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
 use smallvec::SmallVec;
+use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::{VortexResult, vortex_ensure};
 
@@ -15,7 +16,7 @@ use crate::known::{Fact, Finding, root_rows};
 use crate::ledger::Kind;
 use crate::plan::{AnyCell, Evidence, FieldPath, Need, Plan, Shape};
 use crate::reads::Class;
-use crate::resolve::Slot;
+use crate::resolve::{self, Holds, Slot, address};
 use crate::scan::Shared;
 
 pub type Wants = Vec<(Arc<Slot>, Class)>;
@@ -90,6 +91,7 @@ impl Later {
 pub struct Visit {
     pub plan: Arc<Plan>,
     pub base: u64,
+    pub holds: Option<Arc<Holds>>,
     stage: Stage,
 }
 
@@ -132,9 +134,16 @@ impl Ask<'_> {
 pub struct Seen { pub findings: Vec<Finding>, pub later: Later, pub wants: Wants }
 
 impl Visit {
-    pub fn new(plan: Arc<Plan>, base: u64) -> Self { Self { plan, base, stage: Stage::Fresh } }
+    /// `above` is what the nodes above hold.
+    pub fn new(plan: Arc<Plan>, base: u64, above: &Option<Arc<Holds>>) -> Self { Self { holds: Holds::below(above, &plan), plan, base, stage: Stage::Fresh } }
     /// The same node, with its evidence already applied.
-    pub fn remainder(&self) -> Self { Self { plan: Arc::clone(&self.plan), base: self.base, stage: Stage::Open } }
+    pub fn remainder(&self) -> Self { Self { plan: Arc::clone(&self.plan), base: self.base, holds: self.holds.clone(), stage: Stage::Open } }
+    /// The slot of a cell that the node declares or names.
+    pub fn slot(&self, cell: &Arc<dyn AnyCell>, shared: &Shared) -> Arc<Slot> {
+        let slot = shared.reads.cell(cell);
+        self.holds.iter().for_each(|holds| holds.hold(&slot));
+        slot
+    }
     pub fn is_open(&self) -> bool { matches!(self.stage, Stage::Open) }
     pub fn end(&self) -> u64 { self.base + self.plan.rows }
     pub fn rows(&self) -> Range<u64> { self.base..self.end() }
@@ -144,14 +153,15 @@ impl Visit {
     pub fn look(&mut self, shared: &Shared, ask: &Ask, seen: &mut Seen, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
         if matches!(self.stage, Stage::Fresh) {
             shared.visited();
+            self.plan.held.iter().for_each(|cell| { self.slot(cell, shared); });
             if let Some(Shape::Struct { deletes: Some(cell), .. }) = &self.plan.shape {
                 vortex_ensure!(ask.column.is_none(), "deletes below a struct field");
-                let deletes = Deletes { rows: self.rows(), slot: shared.reads.cell(cell.erase()) };
+                let deletes = Deletes { rows: self.rows(), slot: self.slot(&cell.erase(), shared) };
                 if deletes.slot.is_done() { seen.findings.push(deletes.finding()?) } else { seen.later.deletes.push(deletes) }
             }
             let mut loading = vec![];
             for evidence in &self.plan.evidence {
-                for Offer { kind, conditions, sources } in offers(evidence, shared, ask) {
+                for Offer { kind, conditions, sources } in self.offers(evidence, shared, ask) {
                     let (mut here, away): (Vec<_>, Vec<_>) = sources.into_iter().partition(|source| source.slot.is_done());
                     let wanted: Vec<_> = away.into_iter().filter(|source| self.admit(source, kind, &conditions, shared, ask)).collect();
                     let informs = |sources: &[Source], id: &ConditionId| sources.iter().any(|source| source.informs(shared, *id));
@@ -221,12 +231,18 @@ impl Visit {
         Ok(())
     }
 
+    /// Whether evidence of a type can be about a field of this node. If not, nothing that it says is used.
+    fn describes(&self, field: FieldOrdinal, dtype: &DType, ask: &Ask) -> bool {
+        let own = match ask.column { Some(_) => Some(self.plan.dtype.clone()), None => self.plan.dtype.as_struct_fields().field_by_index(field.0) };
+        own.is_some_and(|own| own.eq_ignore_nullability(dtype))
+    }
+
     fn apply(&self, offer: &Offer, shared: &Shared, ask: &Ask, seen: &mut Seen, ctx: &mut ExecutionCtx) -> VortexResult<()> {
         // Evidence is optional, so what fails to load or to evaluate decides nothing. The ledger counts it
         // as futile.
         if offer.kind == Kind::Values {
             let Source { field, slot } = &offer.sources[0];
-            let Ok(values) = slot.typed::<ArrayRef>() else { return Ok(()) };
+            let Some(values) = slot.typed::<ArrayRef>().ok().filter(|values| self.describes(*field, values.dtype(), ask)) else { return Ok(()) };
             // It costs as much as filtering the rows.
             if values.len() as u64 > ask.rows {
                 return Ok(());
@@ -242,7 +258,9 @@ impl Visit {
             }
             return Ok(());
         }
-        let tables: Vec<_> = offer.sources.iter().filter_map(|source| Some((source.field, source.slot.typed::<ZoneTable>().ok()?))).collect();
+        let tables: Vec<_> = offer.sources.iter().filter_map(|&Source { field, ref slot }| {
+            Some((field, slot.typed::<ZoneTable>().ok().filter(|table| self.describes(field, &table.dtype, ask))?))
+        }).collect();
         let bound: Vec<_> = tables.iter().map(|(field, table)| (*field, &**table)).collect();
         for &id in &offer.conditions {
             let condition = shared.conditions.get(id);
@@ -261,6 +279,40 @@ impl Visit {
         }
         Ok(())
     }
+
+    fn offers(&self, evidence: &Evidence, shared: &Shared, ask: &Ask) -> Vec<Offer> {
+        let source = |field, cell: Arc<dyn AnyCell>| Source { field, slot: self.slot(&cell, shared) };
+        match evidence {
+            Evidence::Zones(table) => {
+                let kind = if ask.column.is_some() { Kind::ColumnZones } else { Kind::TreeZones };
+                // Conditions share tables, so one condition that wants a table serves the others.
+                let conditions: Vec<_> = ask.conditions.iter().copied().filter(|id| shared.ledger.consult(shared.conditions.get(*id), kind)).collect();
+                let mut fields: SmallVec<[_; 4]> = conditions.iter().flat_map(|id| shared.conditions.get(*id).fields()).copied().collect();
+                fields.sort_unstable();
+                fields.dedup();
+                let sources = fields.into_iter().filter_map(|field| Some(source(field, table(ask.path(&field)?)?.erase()))).collect();
+                vec![Offer { kind, conditions, sources }]
+            }
+            Evidence::Values(values) => {
+                let mut offers: Vec<Offer> = vec![];
+                for &id in ask.conditions {
+                    let condition = shared.conditions.get(id);
+                    let Some(field) = condition.decided_by() else { continue };
+                    let Some(path) = ask.path(&field) else { continue };
+                    if !shared.ledger.consult(condition, Kind::Values) {
+                        continue;
+                    }
+                    match offers.iter_mut().find(|offer| offer.sources[0].field == field) {
+                        Some(offer) => offer.conditions.push(id),
+                        None => offers.extend(values(path).map(|cell| {
+                            Offer { kind: Kind::Values, conditions: vec![id], sources: vec![source(field, cell.erase())] }
+                        })),
+                    }
+                }
+                offers
+            }
+        }
+    }
 }
 
 impl Source {
@@ -269,45 +321,11 @@ impl Source {
     }
 }
 
-fn offers(evidence: &Evidence, shared: &Shared, ask: &Ask) -> Vec<Offer> {
-    let source = |field, cell: Arc<dyn AnyCell>| Source { field, slot: shared.reads.cell(cell) };
-    match evidence {
-        Evidence::Zones(table) => {
-            let kind = if ask.column.is_some() { Kind::ColumnZones } else { Kind::TreeZones };
-            // Conditions share tables, so one condition that wants a table serves the others.
-            let conditions: Vec<_> = ask.conditions.iter().copied().filter(|id| shared.ledger.consult(shared.conditions.get(*id), kind)).collect();
-            let mut fields: SmallVec<[_; 4]> = conditions.iter().flat_map(|id| shared.conditions.get(*id).fields()).copied().collect();
-            fields.sort_unstable();
-            fields.dedup();
-            let sources = fields.into_iter().filter_map(|field| Some(source(field, table(ask.path(&field)?)?.erase()))).collect();
-            vec![Offer { kind, conditions, sources }]
-        }
-        Evidence::Values(values) => {
-            let mut offers: Vec<Offer> = vec![];
-            for &id in ask.conditions {
-                let condition = shared.conditions.get(id);
-                let Some(field) = condition.decided_by() else { continue };
-                let Some(path) = ask.path(&field) else { continue };
-                if !shared.ledger.consult(condition, Kind::Values) {
-                    continue;
-                }
-                match offers.iter_mut().find(|offer| offer.sources[0].field == field) {
-                    Some(offer) => offer.conditions.push(id),
-                    None => offers.extend(values(path).map(|cell| {
-                        Offer { kind: Kind::Values, conditions: vec![id], sources: vec![source(field, cell.erase())] }
-                    })),
-                }
-            }
-            offers
-        }
-    }
-}
-
 impl Slot {
     /// Bytes still to be read for a cell, as far as its declared inputs tell, beyond `others`.
     fn cell_bytes(&self, others: &[Need]) -> usize {
         match &self.source {
-            crate::resolve::Source::Cell(cell) if !self.is_done() => cell_bytes(&**cell, others),
+            resolve::Source::Cell(cell) if !self.is_done() => self.reads.cell_bytes(cell, others),
             _ => 0,
         }
     }
@@ -318,33 +336,20 @@ impl Slot {
         let Some(leaf) = self.source.leaf() else { return 0 };
         leaf.inputs.iter().filter_map(|need| {
             let Need::Value(cell) = need else { return None };
-            let new = !counted.contains(&cell.id());
-            new.then(|| { counted.push(cell.id()); cell_bytes(&**cell, &[]) })
+            let new = !counted.contains(&address(cell));
+            new.then(|| { counted.push(address(cell)); self.reads.cell_bytes(cell, &[]) })
         }).sum()
     }
 }
 
 impl Need {
-    /// Bytes still to be read, as far as the declared inputs of cells tell, beyond `others`.
-    pub fn bytes(&self, others: &[Need]) -> usize {
-        match self {
-            _ if self.is_among(others) => 0,
-            Need::Bytes(span) => span.len as usize,
-            Need::Value(cell) => cell_bytes(&**cell, others),
-        }
-    }
-
     /// Directly or through a cell.
-    fn is_among(&self, others: &[Need]) -> bool {
+    pub fn is_among(&self, others: &[Need]) -> bool {
         others.iter().any(|other| match (self, other) {
             (Need::Bytes(a), Need::Bytes(b)) => a == b,
-            (Need::Value(a), Need::Value(b)) if a.id() == b.id() => true,
+            (Need::Value(a), Need::Value(b)) if Arc::ptr_eq(a, b) => true,
             (_, Need::Value(cell)) => self.is_among(cell.inputs()) || self.is_among(cell.likely()),
             _ => false,
         })
     }
-}
-
-pub fn cell_bytes(cell: &dyn AnyCell, others: &[Need]) -> usize {
-    if cell.resident().is_some() { 0 } else { cell.inputs().iter().map(|need| need.bytes(others)).sum() }
 }

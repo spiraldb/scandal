@@ -9,7 +9,7 @@ Crate: `crates/scandal-next`. It may call `scandal::kernel` and `scandal::compil
 The types are in [plan.rs](../../crates/scandal-next/src/plan.rs). In outline:
 
 ```rust
-pub struct Plan { rows, dtype, shape: Option<Shape>, evidence: Vec<Evidence>, refine: Option<Cell<Arc<Plan>>> }
+pub struct Plan { rows, dtype, shape: Option<Shape>, evidence: Vec<Evidence>, refine: Option<Cell<Arc<Plan>>>, held: Vec<cell> }
 pub enum Shape { Concat { row_ends, children }, Struct { fields, deletes: Option<Cell<RowSet>> }, Leaf(Leaf) }
 pub struct Leaf { part, inputs, likely, codec }
 pub trait Codec { fn open(part, inputs) -> Step<Opened>; fn decode(run: &[Piece]) -> ArrayRef; }
@@ -17,15 +17,19 @@ pub enum Step<T> { Ready(T, weight), More(Vec<Need>) }
 pub enum Need { Bytes(Span), Value(cell) }
 ```
 
-A format builds plans with `Plan::leaf`, `concat`, `structure` and `unopened`, and adds `with_evidence` and `with_refine`. A row group with stored deletes uses `Plan::structure_with_deletes`. `Plan` and `Evidence` are `#[non_exhaustive]`, so a field or a kind of evidence can be added without breaking a format.
+A format builds plans with `Plan::leaf`, `concat`, `structure` and `unopened`, and adds `with_evidence`, `with_refine` and `holding`. A row group with stored deletes uses `Plan::structure_with_deletes`. `Plan` and `Evidence` are `#[non_exhaustive]`, so a field or a kind of evidence can be added without breaking a format.
 
 - **One calling convention.** Every format function declares its needs, runs when they are resident, and may answer `More`. It then runs again with all inputs so far.
 - **A leaf is the smallest unit worth reading on its own.** Pages are children of a `Concat`, built on demand and never all at once.
 - **`open` and `decode` are separate.** Opening (decompression) happens once per leaf. The scan holds the result, with its weight, for every batch that needs it. Decoding covers a run of leaves that share a codec in one call.
 - **`refine` gives a deferred description a coarse alternative.** A Parquet column chunk is readable from the footer alone, and `refine` turns it into pages. The engine may read it as it is, refine first, or start both. A node with no shape can only be refined.
 - **Evidence sits on the parent and covers its children**, so a rejected child is never built. Fields of a struct share its rows, so evidence on columns with different page cuts composes by intersecting row sets.
-- **A cell is only a memo.** Loading, waiting and failure belong to the scan, keyed by the cell's address. Failures are never stored. The plan holds the value weakly and the scans that use it keep it alive. A scan keeps values it may need again for as long as they fit in `Config.memory`, and lets go of the least recently used first. Nothing is kept between scans yet.
-- **A value whose cell nothing else holds is let go early.** Nobody can ask for it again, because the address is its identity. So a format should build children on demand and share their cells only while a plan holds them. A row group's dictionaries then leave memory soon after its last batch. A format that keeps its cells keeps their values up to the memory limit.
+- **A cell is a recipe for one value, and its allocation is its identity.** Two cells are the same if `Arc::ptr_eq` says so. A format states bytes, never a name for what it makes of them: the same bytes can mean different things below different nodes. Two cells made for the same bytes are two values, parsed twice.
+- **The node whose children share a value declares its cell** with `Plan::holding`: a column chunk its dictionary, a file the metadata of all its row groups. The value lives as long as somebody works below that node. Children then only name the cell. A node also holds the cells of its own evidence, refinement and deletes. The declaration says how long a value is kept and never causes a read.
+- **Any other value** goes when its last user does, except that the scan keeps those it may be asked for again while there is room in `Config.memory`, and lets go of the least recently used first. Nothing is kept between scans.
+- **The scan loads, waits and handles failure.** A failure goes to those who asked. Whoever asks next tries again, so an optional read that failed does not spoil a needed one.
+- **A value may not need itself.** The scan fails such a value and lets go of it. A format that keeps answering `More`, or makes new cells without end, is not caught.
+- **A value counts as long as anything keeps its bytes.** A value made of another one without a copy must hold the `Arc` it was given. The scan sees that the input is still referred to and counts it until it is not, once. So a weight leaves out what the value was given.
 - **`likely`** names what will probably be asked for next, such as a dictionary page. It never obliges the engine, which reads it early only when that is cheaper than a possible extra round trip.
 - Exclusively owned data pages are not cells.
 - **Bytes are stated once.** A leaf that needs a shared value lists the cell and leaves the cell's bytes out of its own spans. Adjacent spans are read as one. `Stats.bytes_overlapping` counts bytes that two needs of one read name in different spans. It cannot see a second read of bytes that have already arrived.

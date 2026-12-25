@@ -378,7 +378,7 @@ fn top_level_fields(
 /// built, so binding a bound to a proof is a pointer copy.
 #[derive(Clone, Debug)]
 pub struct ZoneTable {
-    dtype: DType,
+    pub(crate) dtype: DType,
     row_ends: Arc<[u64]>,
     bounds: ZoneBounds,
     min: Option<ArrayRef>,

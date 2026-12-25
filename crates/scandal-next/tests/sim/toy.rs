@@ -4,7 +4,7 @@
 //! deletes, footer. Everything is little-endian `u64` words and length-prefixed strings.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use parking_lot::Mutex;
@@ -385,22 +385,17 @@ impl Toy {
 
     pub fn dtype(&self) -> DType { nullable_root_dtype(self.options.null_roots) }
 
-    /// A fresh plan with empty cells. Files are kept only while a plan or a cell of theirs is held.
+    /// Files whose footer is known are described anew, with other cells, on every call.
     pub fn plan(&self, probe: &Arc<Probe>, costs: Costs, session: &VortexSession) -> VortexResult<Arc<Plan>> {
         let shared = Arc::new(Shared { probe: Arc::clone(probe), costs, session: session.clone(), root: self.dtype() });
         let rows = self.options.file_rows.clone();
         let spans: Vec<_> = self.footers.iter().enumerate().map(|(file, footer)| shared.span(file as u32, *footer)).collect();
         let open: Vec<_> = spans.iter().zip(&self.options.open).map(|(span, open)| open.then(|| self.device(*span))).collect();
-        let held: Vec<Mutex<Weak<Plan>>> = rows.iter().map(|_| Mutex::default()).collect();
         let mut end = 0;
         let row_ends = rows.iter().map(|&rows| { end += rows as u64; end }).collect::<Vec<_>>();
         let dtype = shared.root.clone();
         let files = Children::new(move |file| {
-            let mut held = held[file].lock();
-            if let Some(plan) = held.upgrade() {
-                return Ok(plan);
-            }
-            let plan = if let Some(footer) = &open[file] {
+            Ok(if let Some(footer) = &open[file] {
                 parse_footer(&shared, file as u32, footer.as_slice())?
             } else {
                 let (s, span) = (Arc::clone(&shared), spans[file]);
@@ -410,9 +405,7 @@ impl Toy {
                     Ok(Step::Ready(parse_footer(&s, file as u32, bytes.as_slice())?, bytes.len()))
                 });
                 Arc::new(Plan::unopened(rows[file] as u64, shared.root.clone(), cell))
-            };
-            *held = Arc::downgrade(&plan);
-            Ok(plan)
+            })
         });
         if self.options.bare_root && row_ends.len() == 1 {
             return files.get(0);
@@ -713,8 +706,8 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
                 deletes: visibility.or_else(|| file_deletes.as_ref().map(|file| {
                     let start = row_ends[g] - rows;
                     let local = move |set: &RowSet| set.intersect(&RowSet::from_range(start..start + rows)).shifted_back(start);
-                    if let Some(set) = file.get() {
-                        Cell::ready(local(&set))
+                    if let Some(set) = file.erase().ready() {
+                        Cell::ready(local(set.downcast_ref().unwrap()))
                     } else {
                         Cell::new(vec![Need::Value(file.erase())], move |inputs| {
                             Ok(Step::Ready(local(&inputs.value::<RowSet>(0)), rows.div_ceil(8) as usize))
@@ -756,6 +749,9 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
     });
     let mut plan = Plan::concat(s.root.clone(), row_ends, children);
     plan.evidence = evidence(zones);
+    if let Some(deletes) = &file_deletes {
+        plan = plan.holding(deletes);
+    }
     vortex_ensure!(plan.rows == rows, "row groups do not cover the file");
     Ok(Arc::new(plan))
 }
@@ -818,6 +814,9 @@ impl Chunk {
             None => self.leaf(WHOLE, self.rows, self.bytes),
         };
         plan.refine = self.refine.clone();
+        if let Some(dict) = &self.dict {
+            plan = plan.holding(dict);
+        }
         if let Some((cell, true)) = self.values.clone() {
             plan = plan.with_evidence(Evidence::Values(Arc::new(move |path| {
                 assert!(path.is_empty(), "{path:?} from a column");

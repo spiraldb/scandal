@@ -6,7 +6,7 @@
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use scandal::plan::FieldOrdinal;
 use scandal_next::condition::Conditions;
@@ -27,7 +27,7 @@ fn read(file: &File, span: Span) -> ByteBuffer {
 }
 
 fn resolve(cell: &dyn AnyCell, file: &File) -> Arc<dyn std::any::Any + Send + Sync> {
-    if let Some(value) = cell.resident() {
+    if let Some(value) = cell.ready() {
         return value;
     }
     let (mut inputs, mut needs) = (vec![], cell.inputs().to_vec());
@@ -45,10 +45,10 @@ fn resolve(cell: &dyn AnyCell, file: &File) -> Arc<dyn std::any::Any + Send + Sy
 
 /// Steps until the plan is there, or to the end. The number of round trips.
 #[inline(never)]
-fn drive(scan: &Scan, file: &File, session: &VortexSession, until: Option<&Cell<Arc<Plan>>>) -> VortexResult<usize> {
+fn drive(scan: &Scan, file: &File, session: &VortexSession, until: Option<&AtomicBool>) -> VortexResult<usize> {
     let mut ctx = session.create_execution_ctx();
     let mut trips = 0;
-    while until.is_none_or(|cell| cell.get().is_none()) {
+    while until.is_none_or(|opened| !opened.load(Relaxed)) {
         match scan.step(&mut ctx)? {
             Progress::Done => break,
             Progress::Idle => {
@@ -73,8 +73,13 @@ fn main() -> VortexResult<()> {
     let known = resolve(scandal_next_duckdb::open(0, &args[1], &session).erase().as_ref(), &file);
     let known = known.downcast_ref::<Arc<Plan>>().unwrap();
     let column = known.dtype.as_struct_fields().find(&args[2]).unwrap();
-    let cell = scandal_next_duckdb::open(0, &args[1], &session);
-    let plan = Arc::new(Plan::unopened(known.rows, known.dtype.clone(), cell.clone()));
+    let (inner, opened) = (scandal_next_duckdb::open(0, &args[1], &session), Arc::new(AtomicBool::new(false)));
+    let seen = Arc::clone(&opened);
+    let cell = Cell::new(vec![Need::Value(inner.erase())], move |inputs| {
+        seen.store(true, Relaxed);
+        Ok(Step::Ready(inputs.value::<Arc<Plan>>(0).as_ref().clone(), 0))
+    });
+    let plan = Arc::new(Plan::unopened(known.rows, known.dtype.clone(), cell));
     let query = Query {
         conditions: Arc::new(Conditions::compile(&plan.dtype, None, &session)?),
         projection: vec![FieldOrdinal(column)],
@@ -84,7 +89,7 @@ fn main() -> VortexResult<()> {
     let link = LinkEstimate { latency_ns: LATENCY_NS, bytes_per_s: 1 << 30 };
     let config = Config { workers: 1, memory: 1 << 30, lookahead: Lookahead::Adaptive, clock: Arc::new(|| CLOCK.load(Relaxed)), link };
     let scan = Scan::open(plan, query, config)?;
-    for (name, until) in [("open", Some(&cell)), ("scan", None)] {
+    for (name, until) in [("open", Some(&*opened)), ("scan", None)] {
         let trips = drive(&scan, &file, &session, until)?;
         let stats = scan.stats();
         println!("{name}: {trips} round trips, {} reads, {} bytes, {} wasted so far", stats.reads, stats.bytes_read, stats.bytes_wasted);

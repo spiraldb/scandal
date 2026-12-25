@@ -330,7 +330,9 @@ impl Reads {
         let mut shared = self.cells.lock();
         shared.closed = true;
         slots.extend(shared.kept.drain(..));
+        let left: Vec<_> = shared.slots.values().filter_map(Weak::upgrade).collect();
         drop(shared);
+        left.iter().for_each(|slot| slot.abandon());
         drop(slots);
     }
 

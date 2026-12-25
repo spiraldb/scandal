@@ -39,7 +39,7 @@ impl World {
         let codec: Arc<dyn Codec> = Arc::clone(&self.codec) as _;
         let shape = Some(Shape::Leaf(Leaf { part, inputs, likely: smallvec![], codec }));
         let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-        Slot::leaf(&self.reads, &Arc::new(Plan { rows: 4, dtype, shape, evidence: vec![], refine: None, deletes: None })).0
+        Slot::leaf(&self.reads, &Arc::new(Plan { rows: 4, dtype, shape, evidence: vec![], refine: None, held: vec![] }), None).0
     }
 
     /// Asks for a slot without waiting for it.

@@ -2,7 +2,6 @@
 
 use std::sync::{Arc, OnceLock};
 
-use scandal::kernel::RowSet;
 use scandal_duckdb_format::{DuckDbColumnSegments, DuckDbSegmentDesc};
 use scandal_next::condition::ZoneTable;
 use scandal_next::plan::{Cell, Children, Evidence, FieldPath, Need, Plan, Step};
@@ -12,18 +11,12 @@ use crate::column::Column;
 use crate::stats;
 use crate::table::Table;
 
-/// Cells must be the same on every visit, so what holds them is built once and kept.
-pub(crate) struct File {
-    table: Arc<Table>,
-    /// Row groups that have rows.
-    groups: Vec<Group>,
-}
-
+/// A row group. Evidence and descent take their fields from here, so that they share their cells.
 struct Group {
+    table: Arc<Table>,
     ordinal: usize,
     rows: u64,
-    deletes: Option<Cell<RowSet>>,
-    fields: OnceLock<Box<[OnceLock<Field>]>>,
+    fields: Box<[OnceLock<Field>]>,
 }
 
 /// One column of a row group.
@@ -33,43 +26,43 @@ struct Field {
     zones: Cell<ZoneTable>,
 }
 
-impl File {
-    pub fn plan(table: Arc<Table>) -> VortexResult<Arc<Plan>> {
-        let (mut groups, mut row_ends, mut rows) = (vec![], vec![], 0);
-        for (ordinal, meta) in table.meta.row_groups.iter().enumerate().filter(|(_, group)| group.tuple_count > 0) {
-            rows += meta.tuple_count;
-            row_ends.push(rows);
-            let read = move |table: &Table, store: &_| {
-                let group = &table.meta.row_groups[ordinal];
-                Ok((group.read_deletes(store)?, group.tuple_count.div_ceil(8) as usize))
-            };
-            let deletes = meta.delete_root().map(|root| table.metadata(root, read)).transpose()?;
-            groups.push(Group { ordinal, rows: meta.tuple_count, deletes, fields: OnceLock::new() });
-        }
-        let dtype = table.meta.struct_dtype.clone();
-        let file = Arc::new(File { table, groups });
-        let groups = Children::new(move |group| Ok(file.group(group)));
-        Ok(Arc::new(Plan::concat(dtype, row_ends.into(), groups)))
+/// The rows of a table.
+pub(crate) fn plan(table: Arc<Table>) -> VortexResult<Arc<Plan>> {
+    let (mut groups, mut row_ends, mut rows) = (vec![], vec![], 0);
+    for (ordinal, group) in table.meta.row_groups.iter().enumerate().filter(|(_, group)| group.tuple_count > 0) {
+        rows += group.tuple_count;
+        row_ends.push(rows);
+        groups.push(ordinal);
     }
+    let dtype = table.meta.struct_dtype.clone();
+    let groups = Children::new(move |group| Group::plan(&table, groups[group]).map(Arc::new));
+    Ok(Arc::new(Plan::concat(dtype, row_ends.into(), groups)))
+}
 
-    fn group(self: &Arc<Self>, at: usize) -> Arc<Plan> {
-        let group = &self.groups[at];
-        let (fields, zones) = (Arc::clone(self), Arc::clone(self));
-        let fields = Children::new(move |field| Ok(fields.field(at, field)?.plan));
-        let plan = Plan::structure_with_deletes(group.rows, self.table.meta.struct_dtype.clone(), fields, group.deletes.clone());
+impl Group {
+    fn plan(table: &Arc<Table>, ordinal: usize) -> VortexResult<Plan> {
+        let meta = &table.meta.row_groups[ordinal];
+        let read = move |table: &Table, store: &_| {
+            let group = &table.meta.row_groups[ordinal];
+            Ok((group.read_deletes(store)?, group.tuple_count.div_ceil(8) as usize))
+        };
+        let deletes = meta.delete_root().map(|root| table.metadata(root, read)).transpose()?;
+        let fields = table.meta.columns.iter().map(|_| OnceLock::new()).collect();
+        let group = Arc::new(Self { table: Arc::clone(table), ordinal, rows: meta.tuple_count, fields });
+        let zones = Arc::clone(&group);
+        let fields = Children::new(move |field| Ok(group.field(field)?.plan));
         // Columns are flat, so only fields of the root have evidence. A corrupt column fails when it is read.
-        let zones = move |path: &FieldPath| if let [field] = path { Some(zones.field(at, field.0).ok()?.zones) } else { None };
-        Arc::new(plan.with_evidence(Evidence::Zones(Arc::new(zones))))
+        let zones = move |path: &FieldPath| if let [field] = path { Some(zones.field(field.0).ok()?.zones) } else { None };
+        let plan = Plan::structure_with_deletes(meta.tuple_count, table.meta.struct_dtype.clone(), fields, deletes);
+        Ok(plan.with_evidence(Evidence::Zones(Arc::new(zones))))
     }
 
-    fn field(&self, group: usize, field: usize) -> VortexResult<Field> {
-        let group = &self.groups[group];
-        let fields = group.fields.get_or_init(|| self.table.meta.columns.iter().map(|_| OnceLock::new()).collect());
-        let slot = fields.get(field).ok_or_else(|| vortex_err!("DuckDB table has no column {field}"))?;
+    fn field(&self, field: usize) -> VortexResult<Field> {
+        let slot = self.fields.get(field).ok_or_else(|| vortex_err!("DuckDB table has no column {field}"))?;
         if let Some(field) = slot.get() {
             return Ok(field.clone());
         }
-        let built = Field::try_new(&self.table, group, field)?;
+        let built = Field::try_new(&self.table, self, field)?;
         // Whoever was first wins, so that everybody sees the same cells.
         Ok(slot.get_or_init(|| built).clone())
     }
@@ -103,6 +96,6 @@ impl Field {
             Ok(Step::Ready(Column::plan(&owner, column, &segments)?, weight))
         });
         let dtype = table.meta.columns[column].vortex_dtype.clone();
-        Ok(Self { plan: Arc::new(Plan::unopened(rows, dtype, refine)), zones })
+        Ok(Self { plan: Arc::new(Plan::unopened(rows, dtype, refine).holding(&segments)), zones })
     }
 }

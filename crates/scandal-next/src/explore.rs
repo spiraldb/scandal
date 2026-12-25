@@ -12,13 +12,13 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 
 use crate::batch::Batch;
 use crate::condition::{Condition, ConditionId};
-use crate::evidence::{Ask, Deletes, Later, Seen, Visit, Wants, cell_bytes};
+use crate::evidence::{Ask, Deletes, Later, Seen, Visit, Wants};
 use crate::known::{Ahead, Fact, Finding, Known, next_row};
 use crate::ledger::Kind;
 use crate::plan::{Children, Plan, Shape};
 use crate::policy::{BATCH_BYTES, REGION_BATCHES, SPLIT_ROWS, STEP_REGIONS};
 use crate::reads::{Class, Waiter};
-use crate::resolve::{Drive, Slot, Until, leaf_bytes};
+use crate::resolve::{Drive, Holds, Slot, Until, leaf_bytes};
 use crate::scan::{Grant, Shared};
 
 pub struct Explore {
@@ -66,7 +66,7 @@ impl Explore {
     pub fn new(plan: Arc<Plan>) -> Self {
         let rows = 0..plan.rows;
         Self {
-            node: Node::Tree { visit: Visit::new(plan, 0), known: Arc::new(Known::all(rows.clone())), refine: None },
+            node: Node::Tree { visit: Visit::new(plan, 0, &None), known: Arc::new(Known::all(rows.clone())), refine: None },
             rows,
             need: 0,
             later: Later::default(),
@@ -153,7 +153,7 @@ impl Explore {
             self.rows.start = row;
             if visit.plan.shape.is_none() {
                 let Some(cell) = &visit.plan.refine else { vortex_bail!("a plan with neither shape nor refinement") };
-                let slot = refine.get_or_insert_with(|| shared.reads.cell(cell.erase()));
+                let slot = refine.get_or_insert_with(|| visit.slot(&cell.erase(), shared));
                 if !slot.is_done() {
                     seen.wants.push((Arc::clone(slot), Class::Required));
                 }
@@ -169,13 +169,13 @@ impl Explore {
             }
             debug_assert!(open);
             if let Some(slot) = refine.take() {
-                *visit = Visit::new(finer(&visit.plan, &slot)?, visit.base);
+                *visit = Visit::new(finer(&visit.plan, &slot)?, visit.base, &visit.holds);
                 continue;
             }
             match visit.plan.shape.as_ref().unwrap() {
                 Shape::Leaf(_) => vortex_bail!("the root of a plan must be a struct"),
                 Shape::Struct { fields, .. } => {
-                    let cursor = Cursor::new(fields, visit.rows(), known, self.rows.clone(), shared)?;
+                    let cursor = Cursor::new(fields, &visit.holds, visit.rows(), known, self.rows.clone(), shared)?;
                     self.node = Node::Struct(cursor);
                 }
                 Shape::Concat { .. } => {
@@ -193,7 +193,8 @@ impl Explore {
                     }
                     let known = Arc::new(known.clip(rows.clone()));
                     self.rows = rows;
-                    self.node = Node::Tree { visit: Visit::new(child, base), known, refine: None };
+                    let visit = Visit::new(child, base, &visit.holds);
+                    self.node = Node::Tree { visit, known, refine: None };
                 }
             }
         }
@@ -363,7 +364,7 @@ enum Descent {
 }
 
 impl Cursor {
-    fn new(fields: &Children, span: Range<u64>, known: &Arc<Known>, rows: Range<u64>, shared: &Shared) -> VortexResult<Self> {
+    fn new(fields: &Children, holds: &Option<Arc<Holds>>, span: Range<u64>, known: &Arc<Known>, rows: Range<u64>, shared: &Shared) -> VortexResult<Self> {
         let conditions = shared.open_conditions(known);
         let filters: Vec<_> = conditions.iter().map(|id| shared.conditions.get(*id)).collect();
         let reads = |condition: &&Condition, field: &FieldOrdinal| condition.fields().contains(field);
@@ -376,7 +377,7 @@ impl Cursor {
         let columns = demanded.iter().map(|field| {
             let plan = fields.get(field.0)?;
             vortex_ensure!(plan.rows == span.end - span.start, "field {} has {} rows, not {}", field.0, plan.rows, span.end - span.start);
-            Ok(Column { field: field.0, path: vec![(Visit::new(plan, span.start), None)], leaves: VecDeque::new(), last: None, counted: vec![], found: (0, 0) })
+            Ok(Column { field: field.0, path: vec![(Visit::new(plan, span.start, holds), None)], leaves: VecDeque::new(), last: None, counted: vec![], found: (0, 0) })
         });
         Ok(Self { columns: columns.collect::<VortexResult<_>>()?, conditions, ahead: Ahead::new(Arc::clone(known), rows) })
     }
@@ -588,8 +589,8 @@ impl Column {
             return Some(Cross::Nothing);
         }
         let (child, start) = visit.plan.child(at).ok()?;
-        let is_plain = matches!(child.shape, Some(Shape::Leaf(_))) && child.refine.is_none() && child.evidence.is_empty();
-        is_plain.then(|| Cross::Node(Visit::new(child, visit.base + start)))
+        let is_plain = matches!(child.shape, Some(Shape::Leaf(_))) && child.refine.is_none() && child.evidence.is_empty() && child.held.is_empty();
+        is_plain.then(|| Cross::Node(Visit::new(child, visit.base + start, &visit.holds)))
     }
 
     /// Leaves what follows the cut to another cursor. Both use the leaf that the cut goes through.
@@ -612,7 +613,7 @@ impl Column {
         if let Some(leaf) = self.last.as_ref().filter(|leaf| leaf.rows == visit.rows()) {
             return leaf.clone();
         }
-        let (slot, away) = Slot::leaf(&shared.reads, &visit.plan);
+        let (slot, away) = Slot::leaf(&shared.reads, &visit.plan, visit.holds.clone());
         let before = self.counted.len();
         let values = slot.value_bytes(&mut self.counted);
         if self.counted.len() > before {
@@ -670,7 +671,7 @@ impl Column {
                     }
                     let bytes = leaf_bytes(coarse.unwrap());
                     let saved = bytes as f64 * (1.0 - kept / visit.plan.rows as f64);
-                    let mut cost = cell_bytes(&*cell.erase(), &[]);
+                    let mut cost = shared.reads.cell_bytes(&cell.erase(), &[]);
                     if cost > 0 && head {
                         cost += shared.round_trip_bytes();
                     }
@@ -679,7 +680,7 @@ impl Column {
                 if !wanted && !decide {
                     return Ok(Descent::Undecided);
                 }
-                *refine = Some(if wanted { Refine::Wanted(shared.reads.cell(cell.erase())) } else { Refine::Declined });
+                *refine = Some(if wanted { Refine::Wanted(visit.slot(&cell.erase(), shared)) } else { Refine::Declined });
             }
             if let Some(Refine::Wanted(slot)) = refine {
                 if !slot.is_done() {
@@ -688,7 +689,7 @@ impl Column {
                 } else if open {
                     match finer(&visit.plan, slot) {
                         Ok(plan) => {
-                            (*visit, *refine) = (Visit::new(plan, visit.base), None);
+                            (*visit, *refine) = (Visit::new(plan, visit.base, &visit.holds), None);
                             continue;
                         }
                         // The leaf can be read as it is.
@@ -710,7 +711,7 @@ impl Column {
                 }
                 Some(Shape::Concat { .. }) => {
                     let (child, start) = visit.plan.child(row - visit.base)?;
-                    let child = Visit::new(child, visit.base + start);
+                    let child = Visit::new(child, visit.base + start, &visit.holds);
                     self.path.push((child, None));
                 }
                 Some(Shape::Struct { .. }) => vortex_bail!("nested columns are not supported yet"),

@@ -1,7 +1,7 @@
 //! From the end of a file to its plan.
 
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use arrow::datatypes::{Field, Schema as ArrowSchema};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -69,8 +69,6 @@ struct File {
     columns: Vec<Option<usize>>,
     /// The part of the metadata that came with the footer.
     held: Held,
-    /// Cells must be the same on every visit.
-    fields: Box<[OnceLock<Arc<Plan>>]>,
 }
 
 struct Trailer { version: ConcreteFileVersion, offsets: u64, globals: u64, columns: u32 }
@@ -141,7 +139,6 @@ fn parse(object: u32, len: u64, session: &VortexSession, inputs: &Inputs) -> Vor
         metadata,
         columns: columns.collect(),
         held,
-        fields: schema.fields.iter().map(|_| OnceLock::new()).collect(),
         schema,
     };
     let file = Arc::new(file);
@@ -160,11 +157,7 @@ pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
 
 impl File {
     fn field(self: &Arc<Self>, field: usize) -> VortexResult<Arc<Plan>> {
-        let at = self.fields.get(field).ok_or_else(|| vortex_err!("no field {field}"))?;
-        if let Some(plan) = at.get() {
-            return Ok(Arc::clone(plan));
-        }
-        let name = &self.schema.fields[field].name;
+        let name = &self.schema.fields.get(field).ok_or_else(|| vortex_err!("no field {field}"))?.name;
         let Some(column) = self.columns[field] else { vortex_bail!("Lance column {name}: nested fields are not supported") };
         let at_file = self.metadata.get(column).ok_or_else(|| vortex_err!("Lance column {name}: no metadata"))?.clone();
         let needs = match self.held.find(&at_file) {
@@ -187,9 +180,7 @@ impl File {
             let pages = Pages { object: file.object, rows: file.rows, field, dtype: typed.clone(), session: file.session.clone() };
             Ok(Step::Ready(Arc::new(pages.plan(&info)?), weight))
         });
-        let plan = Arc::new(Plan::unopened(self.rows, dtype, refine));
-        // Whoever was first wins, so that everybody sees the same cells.
-        Ok(Arc::clone(at.get_or_init(|| plan)))
+        Ok(Arc::new(Plan::unopened(self.rows, dtype, refine)))
     }
 
     /// Lance's parser of column metadata only takes whole files, so this wraps one message in a file

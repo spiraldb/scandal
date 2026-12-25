@@ -14,8 +14,9 @@ use bytes::Bytes;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use scandal::compile::apply_bound_rebound;
 use scandal::plan::FieldOrdinal;
+use scandal_duckdb_format::DuckDbChecksum;
 use scandal_next::condition::Conditions;
-use scandal_next::plan::{AnyCell, Input, Inputs, Need, Plan, Shape, Span, Step};
+use scandal_next::plan::{AnyCell, Children, Input, Inputs, Need, Plan, Shape, Span, Step};
 use scandal_next::scan::{Config, Lookahead, Progress, Query, Scan, Stats};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, StructArray as VortexStruct};
@@ -189,7 +190,10 @@ struct Scanned {
 }
 
 fn scan(rng: &mut Rng, file: &Bytes, filter: Option<&Expression>, projection: &[usize], session: &VortexSession) -> VortexResult<Scanned> {
-    let plan = open(file, "t", session)?;
+    drain(rng, open(file, "t", session)?, file, filter, projection, session)
+}
+
+fn drain(rng: &mut Rng, plan: Arc<Plan>, file: &Bytes, filter: Option<&Expression>, projection: &[usize], session: &VortexSession) -> VortexResult<Scanned> {
     let filter = filter.map(|filter| filter.bind(&plan.dtype)).transpose()?;
     let query = Query {
         conditions: Arc::new(Conditions::compile(&plan.dtype, filter.as_ref(), session)?),
@@ -344,6 +348,56 @@ fn a_nested_column_is_an_error() {
     let file = Bytes::from(std::fs::read(dir.path().join("f.duckdb")).unwrap());
     let error = open(&file, "t", &scandal::session::new_scan_session()).unwrap_err().to_string();
     assert!(error.contains("Unsupported DuckDB"), "{error}");
+}
+
+/// Their names have the same FxHash.
+#[test]
+fn two_tables_of_one_file_are_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let names = ["T¡e$aAAT¡e$aAA", "ùrめgvùrめgv"];
+    duckdb(dir.path(), &format!("ATTACH 'f.duckdb' AS f; CREATE TABLE f.\"{}\" AS SELECT 1 AS a; CREATE TABLE f.\"{}\" AS SELECT 2 AS a;", names[0], names[1]));
+    let file = Bytes::from(std::fs::read(dir.path().join("f.duckdb")).unwrap());
+    let session = scandal::session::new_scan_session();
+    let dtype = open(&file, names[0], &session).unwrap().dtype.clone();
+    let tables = names.map(|name| Arc::new(Plan::unopened(1, dtype.clone(), scandal_next_duckdb::open(0, name, &session))));
+    let plan = Plan::concat(dtype, [1, 2].into(), Children::resident(tables.to_vec()));
+    let plan = tables.iter().fold(plan, |plan, table| plan.holding(table.refine.as_ref().unwrap()));
+    let scanned = drain(&mut Rng(0), Arc::new(plan), &file, None, &[0], &session).unwrap();
+    let values: Vec<i32> = scanned.batches.into_iter().flat_map(|batch| {
+        arrow(batch, &session).as_struct().column(0).as_primitive::<arrow_array::types::Int32Type>().values().to_vec()
+    }).collect();
+    assert_eq!(values, [1, 2]);
+}
+
+/// A long string starts, or goes on, in a sound block that is not one of its segment's own: in one of
+/// another segment, or in the one with its marker, which is in memory already.
+#[test]
+fn a_string_in_a_block_that_is_not_its_own_is_an_error() {
+    const BLOCK: usize = 16_384;
+    let dir = tempfile::tempdir().unwrap();
+    duckdb(dir.path(), &format!(
+        "SET force_compression = 'uncompressed'; ATTACH 'f.duckdb' AS f (BLOCK_SIZE {BLOCK}, ROW_GROUP_SIZE 2048);
+         CREATE TABLE f.t AS SELECT repeat(chr(CAST(97 + i // 2048 AS INTEGER)), CASE WHEN i % 2048 = 0 THEN 20000 ELSE 1 END) AS a FROM range(4096) t(i);"
+    ));
+    let sound = std::fs::read(dir.path().join("f.duckdb")).unwrap();
+    let blocks = || (0..(sound.len() - 3 * 4096) / BLOCK).map(|id| (id as u64, 3 * 4096 + id * BLOCK));
+    let count = |block: usize, letter: u8| sound[block..block + BLOCK].iter().filter(|&&byte| byte == letter).count();
+    // The first follows its length. In the segment it is the last, and what follows is empty.
+    let first = |letter: u8| blocks().find(|&(_, at)| sound[at + 8..at + 12] == 20_000_u32.to_le_bytes() && sound[at + 12] == letter).unwrap();
+    let (own, start) = first(b'b');
+    let (id, segment) = blocks().find(|&(_, at)| (2000..3000).contains(&count(at, b'b'))).unwrap();
+    let marker = [own.to_le_bytes().as_slice(), &0_i32.to_le_bytes()].concat();
+    let marker = segment + sound[segment..segment + BLOCK].windows(12).rposition(|word| word == marker).unwrap();
+    let session = scandal::session::new_scan_session();
+    // The number of the next block ends each block.
+    for (block, at, to) in [(segment, marker, first(b'a').0), (start, start + BLOCK - 8, first(b'a').0), (start, start + BLOCK - 8, id)] {
+        let mut file = sound.clone();
+        file[at..at + 8].copy_from_slice(&to.to_le_bytes());
+        let sum = DuckDbChecksum::compute(&file[block + 8..block + BLOCK]);
+        file[block..block + 8].copy_from_slice(&sum.to_le_bytes());
+        let error = scan(&mut Rng(0), &file.into(), None, &[0], &session).map(|_| ()).unwrap_err().to_string();
+        assert!(error.contains(&format!("DuckDB block {to} is not one of its segment")), "{error}");
+    }
 }
 
 /// Unlike for `==`, NaN equals itself and the zeros differ.

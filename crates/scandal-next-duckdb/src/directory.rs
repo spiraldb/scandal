@@ -18,7 +18,7 @@ use crate::blocks::Blocks;
 /// What one block of the directory adds.
 pub(crate) struct Part {
     pub groups: Vec<DuckDbRowGroupMeta>,
-    pub block: (i64, ByteBuffer),
+    pub block: (i64, Arc<ByteBuffer>),
     pub next: Option<Cell<Part>>,
 }
 
@@ -30,7 +30,7 @@ struct Stop {
     table: Arc<DuckDbTableMeta>,
     cursor: DirectoryCursor,
     /// Blocks from the cursor on.
-    held: Vec<(i64, ByteBuffer)>,
+    held: Vec<(i64, Arc<ByteBuffer>)>,
     /// Blocks so far.
     read: usize,
 }
@@ -50,12 +50,12 @@ fn part(stop: Stop, id: i64, more: usize) -> VortexResult<Cell<Part>> {
     let input: Vec<Need> = vec![stop.blocks.need(id)?];
     Ok(Cell::with_likely(input, likely, move |inputs| {
         let mut stop = stop.clone();
-        let block = (id, inputs.value::<ByteBuffer>(0).as_ref().clone());
+        let block = (id, inputs.value::<ByteBuffer>(0));
         stop.held.push(block.clone());
         stop.read += 1;
         let store = stop.blocks.store();
         for (id, block) in &stop.held {
-            store.insert(*id, block.clone().into_bytes());
+            store.insert(*id, block.as_ref().clone().into_bytes());
         }
         let mut groups = vec![];
         let next = match stop.cursor.read_groups(stop.table.table_pointer, &stop.table.columns, &store, &mut groups) {

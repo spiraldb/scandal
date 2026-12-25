@@ -10,10 +10,11 @@ use scandal_duckdb_format::codec::string::{SegmentDictCache, StringDecoder};
 use scandal_duckdb_format::{
     BlockPayloadMap, DuckDbColumnDecoder, DuckDbColumnDef, DuckDbColumnSegments, DuckDbCompression, DuckDbSegmentDesc,
 };
-use scandal_next::plan::{Children, Codec, Inputs, Leaf, Need, Opened, Piece, Plan, Step};
+use scandal_next::plan::{Cell, Children, Codec, Input, Inputs, Leaf, Need, Opened, Piece, Plan, Step};
 use smallvec::{SmallVec, smallvec};
 use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexExpect, VortexResult};
 
 use crate::overflow;
@@ -30,9 +31,24 @@ pub(crate) struct Segment {
     pub part: usize,
     /// First row of the leaf in the row group.
     pub start: u64,
-    pub blocks: BlockPayloadMap,
+    pub blocks: Payloads,
     /// Entries of the dictionary, if there is one.
     pub values: Option<ArrayRef>,
+}
+
+/// The blocks that an opened leaf needs. Some of them are values that it was given.
+#[derive(Clone, Default)]
+pub(crate) struct Payloads { pub map: BlockPayloadMap, values: Vec<Arc<ByteBuffer>> }
+
+impl Payloads {
+    pub fn insert(&mut self, id: i64, block: Arc<ByteBuffer>) {
+        self.map.insert(id, block.as_ref().clone());
+        self.values.push(block);
+    }
+    pub fn extend(&mut self, other: &Self) {
+        self.map.extend(&other.map);
+        self.values.extend_from_slice(&other.values);
+    }
 }
 
 /// The segments with rows in common with `with`.
@@ -69,11 +85,11 @@ impl Column {
         }
         let mut shared = FxHashMap::default();
         for (&id, _) in users.iter().filter(|&(_, &users)| users > 1) {
-            shared.insert(id, Need::Value(table.blocks.shared_block(id)?.erase()));
+            shared.insert(id, table.blocks.shared_block(id)?);
         }
         let (mut row_ends, mut leaves) = (vec![], vec![]);
         for part in parts() {
-            let need = |id| shared.get(&id).map_or_else(|| table.blocks.block(id), |need| Ok(need.clone()));
+            let need = |id| shared.get(&id).map_or_else(|| table.blocks.block(id), |cell: &Cell<_>| Ok(Need::Value(cell.erase())));
             let inputs: SmallVec<[Need; 2]> = column.blocks(part).into_iter().map(need).collect::<VortexResult<_>>()?;
             let segment = &column.segments.data[part];
             row_ends.push(segment.row_start + segment.tuple_count);
@@ -88,7 +104,8 @@ impl Column {
         if leaves.len() == 1 {
             return Ok(leaves.remove(0));
         }
-        Ok(Arc::new(Plan::concat(column.dtype().clone(), row_ends.into(), Children::resident(leaves))))
+        let plan = Plan::concat(column.dtype().clone(), row_ends.into(), Children::resident(leaves));
+        Ok(Arc::new(shared.values().fold(plan, Plan::holding)))
     }
 
     fn def(&self) -> &DuckDbColumnDef {
@@ -116,15 +133,18 @@ impl Column {
         blocks
     }
 
-    /// The payloads of `blocks(part)`, and their size.
-    pub fn payloads(&self, part: usize, inputs: &Inputs) -> VortexResult<(BlockPayloadMap, usize)> {
-        let ids = self.blocks(part);
-        let mut blocks = BlockPayloadMap::with_capacity(ids.len());
-        let mut weight = 0;
-        for (i, &id) in ids.iter().enumerate() {
-            let block = self.table.payload(id, inputs, i)?;
-            weight += block.len();
-            blocks.insert(id, block);
+    /// The payloads of `blocks(part)`, and the size of those that are nobody else's.
+    pub fn payloads(&self, part: usize, inputs: &Inputs) -> VortexResult<(Payloads, usize)> {
+        let (mut blocks, mut weight) = (Payloads::default(), 0);
+        for (i, &id) in self.blocks(part).iter().enumerate() {
+            match &inputs.0[i] {
+                Input::Bytes(raw) => {
+                    let block = self.table.check(id, raw)?;
+                    weight += block.len();
+                    blocks.map.insert(id, block);
+                }
+                Input::Value(_) => blocks.insert(id, inputs.value(i)),
+            }
         }
         Ok((blocks, weight))
     }
@@ -134,7 +154,7 @@ impl Codec for Column {
     fn open(&self, part: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
         let part = part as usize;
         let (blocks, mut weight) = self.payloads(part, inputs)?;
-        let values = StringDecoder::segment_values(self.def(), &self.segments.data[part], &blocks)?;
+        let values = StringDecoder::segment_values(self.def(), &self.segments.data[part], &blocks.map)?;
         weight += values.as_ref().map_or(0, |values| values.nbytes() as usize);
         Ok(Step::Ready(Arc::new(Segment { part, start: self.segments.data[part].row_start, blocks, values }), weight))
     }
@@ -146,7 +166,7 @@ impl Codec for Column {
         for piece in run.iter().filter(|piece| !piece.mask.all_false()) {
             let segment = piece.opened.downcast_ref::<Segment>().vortex_expect("opened by this codec");
             rows = rows.union(&RowSet::from_mask(segment.start + piece.rows.start, piece.mask.clone())?);
-            blocks.extend(&segment.blocks);
+            blocks.extend(&segment.blocks.map);
             values[segment.part] = segment.values.clone();
         }
         let values = SegmentDictCache::from_values(values);

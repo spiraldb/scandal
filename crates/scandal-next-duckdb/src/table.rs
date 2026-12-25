@@ -4,23 +4,24 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use scandal_duckdb_format::deser::MetaReadError;
-use scandal_duckdb_format::{DuckDbCatalog, DuckDbFileHeader, DuckDbTableMeta, MetaBlockPointer, MetadataBlockStore};
-use scandal_next::plan::{Cell, Input, Inputs, Need, Plan, Span, Step};
+use scandal_duckdb_format::{DuckDbCatalog, DuckDbFileHeader, DuckDbRowGroupMeta, DuckDbTableMeta, MetaBlockPointer, MetadataBlockStore};
+use scandal_next::plan::{Cell, Inputs, Need, Plan, Span, Step};
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use crate::blocks::{Blocks, block, check, corrupt, follow};
 use crate::directory::{self, Part};
-use crate::file::File;
+use crate::file;
 
 /// What every part of a table's plan can use without a read.
 pub(crate) struct Table {
     pub meta: DuckDbTableMeta,
     pub session: VortexSession,
     pub blocks: Arc<Blocks>,
-    /// The metadata blocks that were read to get here.
+    /// The metadata blocks that were read to get here, and what holds them.
     store: MetadataBlockStore,
+    _opened: (Arc<Entry>, Vec<Arc<Part>>),
 }
 
 /// What is known of a table before its directory has been read.
@@ -28,8 +29,9 @@ struct Entry {
     blocks: Arc<Blocks>,
     /// Without its row groups.
     table: Arc<DuckDbTableMeta>,
-    /// The blocks of the catalog.
+    /// The blocks of the catalog, and what holds them.
     store: MetadataBlockStore,
+    _held: Vec<Arc<ByteBuffer>>,
     directory: Option<Cell<Part>>,
 }
 
@@ -52,14 +54,15 @@ pub fn open(object: u32, table: &str, session: &VortexSession) -> Cell<Arc<Plan>
             return Ok(Step::More(vec![Need::Value(next.erase())]));
         }
         let mut meta = entry.table.as_ref().clone();
-        for part in 2..inputs.len() {
-            let part = inputs.value::<Part>(part);
-            entry.store.insert(part.block.0, part.block.1.clone().into_bytes());
+        let parts: Vec<_> = (2..inputs.len()).map(|part| inputs.value::<Part>(part)).collect();
+        for part in &parts {
+            entry.store.insert(part.block.0, part.block.1.as_ref().clone().into_bytes());
             meta.row_groups.extend_from_slice(&part.groups);
         }
-        let weight = entry.store.len() * entry.store.width()? as usize;
-        let table = Table { meta, session: session.clone(), blocks: Arc::clone(&entry.blocks), store: entry.store.clone() };
-        Ok(Step::Ready(File::plan(Arc::new(table))?, weight))
+        let weight = meta.row_groups.len() * size_of::<DuckDbRowGroupMeta>();
+        let (blocks, store) = (Arc::clone(&entry.blocks), entry.store.clone());
+        let table = Table { meta, session: session.clone(), blocks, store, _opened: (entry, parts) };
+        Ok(Step::Ready(file::plan(Arc::new(table))?, weight))
     })
 }
 
@@ -82,8 +85,8 @@ fn entry(object: u32, header: DuckDbFileHeader, name: String) -> VortexResult<Ce
         catalog.select_table(&name)?;
         let table = Arc::new(catalog.tables.swap_remove(0));
         let directory = directory::first(Arc::clone(&blocks), Arc::clone(&table))?;
-        let weight = store.len() * store.width()? as usize;
-        Ok(Step::Ready(Entry { blocks, table, store, directory }, weight))
+        let held = (1..inputs.len()).map(|i| inputs.value::<ByteBuffer>(i)).collect();
+        Ok(Step::Ready(Entry { blocks, table, store, _held: held, directory }, size_of::<Entry>()))
     }))
 }
 
@@ -109,13 +112,8 @@ fn read<T>(
 }
 
 impl Table {
-    /// The payload of block `id`, which came as input `i`.
-    pub fn payload(&self, id: i64, inputs: &Inputs, i: usize) -> VortexResult<ByteBuffer> {
-        match &inputs.0[i] {
-            Input::Bytes(raw) => check(&self.store, id, raw),
-            Input::Value(_) => Ok(inputs.value::<ByteBuffer>(i).as_ref().clone()),
-        }
-    }
+    /// The payload of a block that nobody has checked yet.
+    pub fn check(&self, id: i64, raw: &ByteBuffer) -> VortexResult<ByteBuffer> { check(&self.store, id, raw) }
 
     /// A value parsed from the metadata stream at `start`, with the bytes it keeps.
     pub fn metadata<T: Send + Sync + 'static>(
