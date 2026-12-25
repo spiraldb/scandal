@@ -2,14 +2,15 @@
 //! without for three alternating pairs in one quiet session.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::hint::black_box;
 use std::ops::Range;
 use std::sync::{Arc, Barrier, atomic::{AtomicU64, Ordering::Relaxed}};
 use std::thread;
 
 use scandal_next_core::lock_count;
-use scandal_next_core::output::{Output, Packet, Rows};
-use scandal_next_core::seam::{Kinds, Selection, Value};
+use scandal_next_core::output::{Finish, Output, Packet, Rows, Token};
+use scandal_next_core::seam::{Batch, Kinds, Selection, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Test;
@@ -29,6 +30,12 @@ impl Selection for Run {
     fn meets(&self, r: &Range<u64>) -> bool { !self.clip(r).0.is_empty() }
     fn and(&self, other: &Self) -> Self { self.clip(&other.0) }
 }
+
+struct Job(Rows<Test,Job>, Value);
+impl Token<Test> for Job {
+    fn rows(&self) -> &Rows<Test,Job> { &self.0 }
+}
+type Made = Finish<Test,Job>;
 
 const DRY: bool = cfg!(feature = "counts");
 thread_local! { static ALLOC: Cell<u64> = const { Cell::new(0) }; }
@@ -76,49 +83,61 @@ struct Case {
 impl Case {
     fn width(&self, i: u64) -> u64 { if self.cut && i % 1000 == 999 { 1 } else { 40 } }
 
-    fn finish(&self, mut r: Rows<Test,Value>, v: Value, p: &mut Packet<Test,Value>, s: &mut Counts) {
-        let width = self.width(r.range().start/40);
-        loop {
+    // Run a packet of work. Only then close the regions in one call.
+    fn finish(&self, jobs: &mut VecDeque<Job>, p: &mut Packet<Test,Job>, s: &mut Counts, room: usize) {
+        let before = s.items;
+        for Job(r,_) in jobs.iter() {
             let rows = r.range();
-            let at = rows.start;
-            s.sum ^= work(at,self.steps);
-            s.items += 1;
-            if rows.end == at+width {
-                r.finish(Run(rows),Some(v),p);
-                break;
+            let width = self.width(rows.start/40);
+            for at in rows.step_by(width as usize) {
+                s.sum ^= work(at,self.steps);
+                s.items += 1;
             }
-            let (a,b) = r.split(at+width,p).unwrap();
-            a.finish(Run(at..at+width),Some(v.clone()),p);
-            r = b;
         }
+        let mut made: Vec<Made> = Vec::with_capacity((s.items-before) as usize);
+        for Job(mut r,v) in jobs.drain(..) {
+            let width = self.width(r.range().start/40);
+            while r.range().start+width < r.range().end {
+                let at = r.range().start;
+                let (a,b) = r.split(at+width,p).unwrap();
+                made.push((a,Ok(Some(Batch { rows: Run(at..at+width),value: v.clone() }))));
+                r = b;
+            }
+            let rows = Run(r.range());
+            made.push((r,Ok(Some(Batch { rows,value: v }))));
+        }
+        assert!(p.exchange(made,room));
+        s.packets += 1;
     }
 
     fn run(&self, control: bool, claim: bool) -> Counts {
-        let (o, root) = Output::<Test,Value>::open(0..40*self.n,true,None);
+        let (o, root) = Output::<Test,Job>::open(0..40*self.n,true,None,self.n*40,Arc::default());
         // Same frontier at the start of every worker comparison.
         let mut r = root.unwrap();
         let mut init = o.packet();
         for i in 1..self.n {
             let (a,b) = r.split(40*i,&mut init).unwrap();
-            init.offer(a,Value::new(i-1));
+            init.offer(Job(a,Value::new(i-1)));
             r = b;
         }
-        init.offer(r,Value::new(self.n-1));
+        init.offer(Job(r,Value::new(self.n-1)));
         drop(init);
         let gate = Barrier::new(self.workers);
         let next = AtomicU64::new(0);
         // Round-robin packet assignment leaves gaps under worker skew.
         let mut assigned: Vec<_> = (0..self.workers).map(|_| (o.packet(), vec![])).collect();
         if !claim && !control {
-            for i in 0..(self.n as usize).div_ceil(self.room) {
+            for i in 0.. {
+                if o.waiting() == 0 { break; }
                 let (p,rows) = &mut assigned[i%self.workers];
-                assert!(p.exchange(self.room,self.n*40));
+                assert!(p.exchange(vec![],self.room));
                 while let Some(r) = p.pop() { rows.push(r); }
             }
         }
-        let run = |(mut p,rows): (Packet<Test,Value>,Vec<_>)| {
+        let run = |(mut p,rows): (Packet<Test,Job>,Vec<Job>)| {
             let mut s = Counts::default();
 
+            let mut jobs = VecDeque::with_capacity(self.room);
             let alloc = ALLOC.get();
             let locks = lock_count();
             gate.wait();
@@ -137,28 +156,18 @@ impl Case {
             } else if !claim {
                 let mut rows = rows.into_iter();
                 while rows.len() > 0 {
-                    for (r,v) in rows.by_ref().take(self.room) {
-                        self.finish(r,v,&mut p,&mut s);
-                    }
-                    p.flush();
-                    s.packets += 1;
+                    jobs.extend(rows.by_ref().take(self.room));
+                    self.finish(&mut jobs,&mut p,&mut s,0);
                 }
             } else {
-                let window = self.n*40;
+                while !p.exchange(vec![],self.room) {
+                    s.busy += 1;
+                    thread::yield_now();
+                }
                 loop {
-                    if o.waiting() == 0 { p.flush(); break; }
-                    if !p.exchange(self.room,window) {
-                        s.busy += 1;
-                        thread::yield_now();
-                        continue;
-                    }
-                    let Some(mut task) = p.pop() else { break };
-                    s.packets += 1;
-                    loop {
-                        self.finish(task.0,task.1,&mut p,&mut s);
-                        let Some(next) = p.pop() else { break };
-                        task = next;
-                    }
+                    p.start(&mut jobs);
+                    if jobs.is_empty() { break; }
+                    self.finish(&mut jobs,&mut p,&mut s,self.room);
                 }
             }
             s.cpu = cpu()-start;
@@ -192,7 +201,8 @@ impl Case {
             assert!(o.ended() && o.ready() as u64 == sum.items);
             let mut pos = 0;
 
-            while let Some(item) = o.next() {
+            let std::task::Poll::Ready(run) = o.drain() else { panic!() };
+            for item in run {
                 let batch = item.unwrap();
                 assert_eq!(batch.rows.0, pos..pos+self.width(pos/40));
                 pos = batch.rows.0.end;
@@ -211,6 +221,7 @@ fn main() {
         10_000_000_000/(cpu()-start)
     };
     for workers in [1,16,32] {
+        if !DRY && workers != 32 { continue; }
         for (us,room,n) in [(140,1,5000),(140,7,5000),(6,166,96000)] {
             for cut in [false,true] {
                 let c = Case { workers, cut, room, n, steps: rate*us };

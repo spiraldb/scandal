@@ -1,45 +1,50 @@
 # Output
-No seam changes requested.
 
-`Output<K,T>` moves a frontier continuation T beside the sole Rows for its range.
-Offer children to the worker packet, pop locally, exchange to publish changes
-and claim again. False means busy and preserves the packet. Flush before
-waiting for the head or leaving a turn. Drop flushes. Dropped wanted rows
-fail with Lost at their position. Cancel cannot replace an earlier end.
-The window bounds starts in root addresses. The head always fits. A region
-can cross the edge until the frontier supplies a legal cut. Atomic samples
-are independent. ArcSwap publishes the selection to detached and newly cut
-rows. Tightening intersects open and held-back rows. Ready batches have committed.
+Before the fixes I reproduced every local finding.
+1. An explicit zero-row emit vanished. Advice changed mask 240 to 16 with count 4.
+   LIMIT 1 attached count 4 to one row.
+2. Claim rebuilt the owner (pointer mismatch).
+3. Root drop ended with wake mask 0 instead of 8.
+4. The next task popped with the finished head still invisible.
+5. Width 2 opened 12 positions. A second worker got none of two spare jobs.
+   After another worker emptied the queue, pop returned zero of two spare.
+6. Ready shared a line with head. Host took a section per item. A gap close
+   wrote five fields for one change. Three positions needed drop checks.
+7. The shared-debt model missed head 4 when the first asker was 8.
+8. Empty next followed by end still left a batch.
+Further failing tests caught a late cancel dropping its error under lock,
+host take bypassing publication, and three sections for two claims under advice.
 
-One lock per packet should have sufficed. Tree updates inside it still scaled
-with every region and a full window attracted millions of empty claims.
-Publish the first waiting row and hold a contiguous packet at one ring position.
-A packet can arrive before its cuts. The ring splits at its outside edges.
+Serial and Ask::Close preserve Some even at zero. Advice can withdraw a
+region, never edit a made pair. As in shipped Emit, aggregates bypass
+row limits. Unnest limits belong above expansion. A projection limit must
+supply the prefix operation, run on host take outside the section.
+Scope should expose &Rows on a region token (a newtype wrapping Token
+with R = Rows). Detaching and reattaching is unnecessary.
+The queue moves that token intact. Its weak owner avoids cycles.
+A single unopened suffix can wait past the edge. Reoffer deferred cuts.
+Claim leaves half for others. Start a whole packet or pop one and return excess
+when the queue empties. Exchange takes already made finishes by value.
+Only pure claims can return busy. No private packet can hold a finish.
+Shared::change publishes differences and selects sleepers, including on drop.
+Work or a head change wakes a worker, delivery the host, end all. Drain detaches all
+ready runs. Poll::Pending and Ready(None) distinguish empty from drained.
+Scope still needs live subscriber membership on refusal and a retry on
+late subscription. Output wakes on head movement. No integrated scan run.
 
-Standalone example output, Ohm release, LTO off, 16 codegen units. Counts
-first with private work off. Checked each range, value, count and work checksum.
-At 32 workers these are finish packets / locks / allocations, ordinary then cut.
+Ohm counts first, 32 workers. Plain / cut allocations, finish then exchange.
+    µs/items  packets   sections       allocations
+    140/7        717    717 / 749      735 / 754    767 / 792
+      6/166      585    585 / 617      602 / 762    634 / 789
+One section a packet plus initial claims. Shrinking input entries cost
+10,012 allocations for 5,000 singles. Keeping weak references until host
+take lets the packet move intact. Only held packets need storage off the ring.
 
-    140/1   5000/5000/5011  5000/5000/5051
-    140/7    715/715/723     715/715/763
-      6/166  579/579/587     579/579/842
-Combined exchange adds up to one initial claim per worker. Failed tries take no
-section. A busy benchmark worker yields and retries. A real worker can change role.
-
-The final ALL=1 quiet.sh session, three rotating rounds. Median private control /
-summed thread CPU in percent. Each cell is preclaimed finish / exchange, which
-also claims from a full frontier. Values already made, host drain after timing.
-Cut splits every thousandth region into 40, each with full private work.
-
-    µs/items     cut        1 worker       16 workers      32 workers
-    140/1         no     99.43/99.46     98.75/99.05     97.31/97.39
-    140/1        yes     99.59/99.48     98.84/98.11     97.82/96.23
-    140/7         no    99.66/100.19     99.53/99.46     99.51/99.53
-    140/7        yes    100.22/99.63     99.61/99.06     99.65/99.42
-      6/166       no     98.65/98.23     98.88/98.20     98.68/97.41
-      6/166      yes     98.40/98.06     98.69/98.06     98.47/97.51
-
-At 32 the 98% bar holds for packet finishes. Single returns and 6 µs
-exchange miss. Singles still contend. Exchange adds retries and frontier moves.
-16 Output tests including 20,000 serial comparisons and seven core Loom models
-including three for Output passed. No scan wiring or integrated trial run.
+Final quiet.sh ALL=1, Ohm release, no LTO, 16 codegen units. Three rotating
+rounds, median private / summed thread CPU (%), host drain after timing.
+    µs/items    finish plain / cut    exchange plain / cut
+    140/1           96.59 / 96.32          97.50 / 97.93
+    140/7           99.62 / 99.63          99.67 / 99.58
+      6/166         97.49 / 98.27          98.01 / 97.64
+98% misses for singles, plain 6 finish and cut 6 exchange. Core counts tests
+passed including 20,000 schedules, plus 13 Loom models (nine output).

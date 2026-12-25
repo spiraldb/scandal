@@ -13,18 +13,18 @@ struct Storage;
 impl Kinds for Storage {
     type Selection = Charged;
     type Bytes = Arc<[u8]>;
-    type Error = ();
+    type Error = Charged;
 }
 
 thread_local! {
-    static OWNER: RefCell<Weak<Shared<Storage,()>>> = const { RefCell::new(Weak::new()) };
+    static OWNER: RefCell<Weak<Shared<Storage,Stored>>> = const { RefCell::new(Weak::new()) };
     static HELD: Cell<bool> = const { Cell::new(false) };
 }
 
 impl Drop for Charged {
     fn drop(&mut self) {
         OWNER.with_borrow(|w| {
-            if let Some(s) = w.upgrade() && s.state.try_lock().is_err() { HELD.set(true); }
+            if let Some(s) = w.upgrade() && s.locked() { HELD.set(true); }
         });
     }
 }
@@ -38,18 +38,34 @@ impl Selection for Charged {
     fn and(&self, b: &Self) -> Self { Self(self.0.and(&b.0)) }
 }
 
+struct Stored(Rows<Storage,Stored>);
+impl Token<Storage> for Stored {
+    fn rows(&self) -> &Rows<Storage,Stored> { &self.0 }
+}
+
 #[test]
 fn narrowing_releases_old_storage_outside_output() {
     for limit in [None,Some(1)] {
-        let (o,r) = Output::<Storage>::open(0..8,true,limit);
+        let (o,r) = Output::<Storage,Stored>::open(0..8,true,limit.map(|rows| Limit { rows, prefix: |v,_| v.clone() }),8,Arc::default());
         OWNER.set(Arc::downgrade(&o.shared));
         let mut p = o.packet();
         let (a,b) = r.unwrap().split(4,&mut p).unwrap();
-        b.finish(Charged::all(4..8),Some(Value::new(1)),&mut p);
+        b.finish(Ok(Some(Batch { rows: Charged::all(4..8), value: Value::new(1) })),&mut p);
         p.flush();
         if limit.is_none() { o.tighten(Charged(Mask(0x33))); }
-        a.finish(Charged::all(0..4),Some(Value::new(2)),&mut p);
+        a.finish(Ok(Some(Batch { rows: Charged::all(0..4), value: Value::new(2) })),&mut p);
         p.flush();
+        let Ready(items) = o.drain() else { panic!() };
+        assert!(items.count() > 0);
         assert!(o.ended() && !HELD.get());
     }
+}
+
+#[test]
+fn late_cancel_releases_error_outside_output() {
+    let (o,r) = Output::<Storage,Stored>::open(0..8,true,None,8,Arc::default());
+    OWNER.set(Arc::downgrade(&o.shared));
+    drop(r);
+    o.cancel(Failure::Format(Charged(Mask(1))));
+    assert!(!HELD.get());
 }

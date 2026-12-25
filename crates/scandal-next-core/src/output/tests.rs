@@ -1,7 +1,8 @@
 use std::ops::Range;
 use std::sync::Arc;
 use crate::seam::{Failure, Kinds, Selection, Value};
-use super::{Output, Packet, Rows};
+use super::{Batch, Limit, Output, Packet, Rows, Token};
+use std::task::Poll::{Pending,Ready};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Test;
@@ -32,9 +33,19 @@ impl Selection for Mask {
     fn and(&self, other: &Self) -> Self { Self(self.0 & other.0) }
 }
 
-type Out = Output<Test, u64>;
-type Row = Rows<Test, u64>;
-type Work = Packet<Test, u64>;
+struct Job(Row, u64);
+impl Token<Test> for Job {
+    fn rows(&self) -> &Row { &self.0 }
+}
+
+fn open(rows: Range<u64>, ordered: bool, limit: Option<u64>) -> (Out,Option<Row>) {
+    let limit = limit.map(|rows| Limit { rows, prefix: |v,_| v.clone() });
+    Out::open(rows,ordered,limit,u64::MAX,Arc::default())
+}
+
+type Out = Output<Test, Job>;
+type Row = Rows<Test, Job>;
+type Work = Packet<Test, Job>;
 #[cfg(not(all(loom,feature="loom")))]
 #[path = "differential.rs"]
 mod differential;
@@ -43,7 +54,7 @@ mod differential;
 mod drops;
 
 fn parts(ordered: bool, limit: Option<u64>) -> (Out, [Row; 3]) {
-    let (out, root) = Out::open(0..12, ordered, limit);
+    let (out, root) = open(0..12, ordered, limit);
     let mut p = out.packet();
     let (a, rest) = root.unwrap().split(4, &mut p).unwrap();
     let (b, c) = rest.split(8, &mut p).unwrap();
@@ -51,13 +62,19 @@ fn parts(ordered: bool, limit: Option<u64>) -> (Out, [Row; 3]) {
     (out, [a,b,c])
 }
 
+#[cfg(not(all(loom,feature="loom")))]
+fn made(r: Row) -> super::Finish<Test,Job> {
+    let range = r.range();
+    (r,Ok(Some(Batch { rows: Mask::all(range.clone()), value: Value::new(range.start) })))
+}
+
 fn emit(row: Row, p: &mut Work) {
     let r = row.range();
-    row.finish(Mask::all(r.clone()), Some(Value::new(r.start)), p);
+    row.finish(Ok(Some(Batch { rows: Mask::all(r.clone()), value: Value::new(r.start) })), p);
 }
 
 fn take(out: &Out) -> (u64, u64) {
-    let b = out.next().unwrap().unwrap();
+    let Ready(Some(Ok(b))) = out.next() else { panic!("missing batch") };
     (*b.value.downcast_ref().unwrap(), b.rows.0)
 }
 
@@ -71,11 +88,11 @@ mod cases {
         for limit in [None, Some(6), Some(7)] {
             let (o, [a,b,c]) = parts(true, limit);
             let mut p = o.packet();
-            c.fail(Failure::Format(9), &mut p);
+            c.finish(Err(Failure::Format(9)), &mut p);
             emit(b, &mut p);
             p.flush();
-            assert!(o.next().is_none() && !o.ended());
-            a.finish(Mask(0b1010), Some(Value::new(0u64)), &mut p);
+            assert!(matches!(o.next(),Pending) && !o.ended());
+            a.finish(Ok(Some(Batch { rows: Mask(0b1010), value: Value::new(0u64) })), &mut p);
             p.flush();
             assert!(o.ended());
             assert_eq!(o.open_regions(), 0);
@@ -84,8 +101,8 @@ mod cases {
             o.cancel(Failure::Format(7));
             assert_eq!(take(&o), (0,10));
             assert_eq!(take(&o), (4,240));
-            if limit != Some(6) { assert!(matches!(o.next(), Some(Err(Failure::Format(9))))); }
-            assert!(o.next().is_none());
+            if limit != Some(6) { assert!(matches!(o.next(),Ready(Some(Err(Failure::Format(9)))))); }
+            assert!(matches!(o.next(),Ready(None)));
         }
     }
 
@@ -97,19 +114,19 @@ mod cases {
             emit(c, &mut p);
             p.flush();
             assert_eq!(take(&o), (8,0xf00));
-            if fail { b.fail(Failure::Format(1), &mut p); }
-            else { b.finish(Mask(0xe0), Some(Value::new(4u64)), &mut p); }
+            if fail { b.finish(Err(Failure::Format(1)), &mut p); }
+            else { b.finish(Ok(Some(Batch { rows: Mask(0xe0), value: Value::new(4u64) })), &mut p); }
             p.flush();
             assert!(o.ended() && !a.wanted());
             drop(a);
-            if fail { assert!(matches!(o.next(), Some(Err(Failure::Format(1))))); }
+            if fail { assert!(matches!(o.next(),Ready(Some(Err(Failure::Format(1)))))); }
             else { assert_eq!(take(&o), (4,32)); }
-            assert!(o.next().is_none());
+            assert!(matches!(o.next(),Ready(None)));
         }
     }
 
     #[test]
-    fn intersect_open_and_buffered_and_skip_withdrawn() {
+    fn preserve_made_values_and_skip_withdrawn() {
         let (o, [a,b,c]) = parts(true, None);
         let mut p = o.packet();
         emit(c, &mut p);
@@ -121,9 +138,9 @@ mod cases {
         o.tighten(Mask(0x6ff));
         emit(b, &mut p);
         p.flush();
-        assert_eq!(take(&o), (4,0x50));
-        assert_eq!(take(&o), (8,0x200));
-        assert!(o.ended() && o.next().is_none());
+        assert_eq!(take(&o), (4,0xf0));
+        assert_eq!(take(&o), (8,0xf00));
+        assert!(o.ended() && matches!(o.next(),Ready(None)));
     }
 
     #[test]
@@ -135,98 +152,87 @@ mod cases {
             assert!(o.ended() && !b.wanted() && !c.wanted());
             o.cancel(Failure::Format(3));
             match o.next() {
-                Some(Err(Failure::Format(2))) => assert!(cancel),
-                Some(Err(Failure::Lost(r))) => assert!(!cancel && r == (0..4)),
+                Ready(Some(Err(Failure::Format(2)))) => assert!(cancel),
+                Ready(Some(Err(Failure::Lost(r)))) => assert!(!cancel && r == (0..4)),
                 _ => panic!("wrong end"),
             }
-            assert!(o.next().is_none());
+            assert!(matches!(o.next(),Ready(None)));
         }
     }
 
     #[test]
     fn empty_and_invalid_closes_cannot_strand_the_head() {
         for (range,limit) in [(7..7,None), (1..5,Some(0))] {
-            let (o,root) = Out::open(range,true,limit);
-            assert!(root.is_none() && o.ended() && o.next().is_none());
+            let (o,root) = open(range,true,limit);
+            assert!(root.is_none() && o.ended() && matches!(o.next(),Ready(None)));
         }
         let (o,[a,b,c]) = parts(true,None);
         let mut p = o.packet();
-        a.finish(Mask(1),None,&mut p);
-        b.finish(Mask(0),Some(Value::new(1)),&mut p);
-        c.finish(Mask(1),Some(Value::new(2)),&mut p);
+        a.finish(Ok(None),&mut p);
+        b.finish(Ok(Some(Batch { rows: Mask(0), value: Value::new(1) })),&mut p);
+        c.finish(Ok(Some(Batch { rows: Mask(1), value: Value::new(2) })),&mut p);
         drop(p);
-        assert!(matches!(o.next(),Some(Err(Failure::Stuck(r,_))) if r == (8..12)));
-        let (o,r) = Out::open(2..5,true,None);
-        assert!(r.unwrap().split(2, &mut o.packet()).is_none());
-        assert!(matches!(o.next(),Some(Err(Failure::Stuck(..)))));
+        assert!(matches!(o.next(),Ready(Some(Ok(b))) if b.rows == Mask(0)));
+        assert!(matches!(o.next(),Ready(Some(Err(Failure::Stuck(r,_)))) if r == (8..12)));
+        let (o,r) = open(2..5,true,None);
+        let r = r.unwrap().split(2, &mut o.packet()).unwrap_err();
+        r.finish(Err(Failure::Stuck(2..5,"invalid cut")),&mut o.packet());
+        assert!(matches!(o.next(),Ready(Some(Err(Failure::Stuck(..))))));
     }
 
     #[test]
-    fn claim_by_row_keep_children_and_obey_window() {
+    fn claim_by_row_and_return_unused_on_drop() {
         let (o,[a,b,c]) = parts(true,None);
         let mut p = o.packet();
-        p.offer(c,8);
-        p.offer(a,0);
-        p.offer(b,4);
-        assert!(p.exchange(3,4));
-        let (first,_) = p.pop().unwrap();
-        assert!(p.pop().is_none());
-        let (x,y) = first.split(2,&mut p).unwrap();
-        p.offer(x,0);
-        p.offer(y,2);
-        let (x,_) = p.pop().unwrap();
-        let (y,_) = p.pop().unwrap();
-        assert_eq!((x.range(),y.range()), (0..2,2..4));
-        p.flush();
+        for r in [c,b,a] { p.offer(Job(r,1)); }
+        assert!(p.exchange(vec![],3));
+        let Job(a,_) = p.pop().unwrap();
+        assert_eq!(a.range(),0..4);
+        drop(p);
+        assert_eq!(o.waiting(),2);
         let mut q = o.packet();
-        assert!(q.exchange(2,8));
-        let (b,at) = q.pop().unwrap();
-        assert_eq!(at,4);
-        assert!(q.pop().is_none());
-        emit(b,&mut q);
-        q.flush();
-        assert!(o.next().is_none());
-        emit(x,&mut p);
-        emit(y,&mut p);
-        assert!(p.exchange(1,0));
-        let (c,at) = p.pop().unwrap();
-        assert_eq!(at,8);
-        emit(c,&mut p);
-        p.flush();
-        assert_eq!((0..4).map(|_| take(&o).0).collect::<Vec<_>>(), [0,2,4,8]);
+        for at in [4,8] {
+            assert!(q.exchange(vec![],1));
+            let Job(r,_) = q.pop().unwrap();
+            assert_eq!(r.range().start,at);
+            emit(r,&mut q);
+        }
+        assert!(matches!(o.next(),Pending));
+        emit(a,&mut q);
+        assert_eq!((0..3).map(|_| take(&o).0).collect::<Vec<_>>(), [0,4,8]);
     }
 
     #[test]
     fn a_lost_tail_has_the_same_position_as_a_failed_tail() {
         let (o,[a,b,c]) = parts(true,None);
         drop(c);
-        assert!(a.wanted() && b.wanted() && o.next().is_none());
+        assert!(a.wanted() && b.wanted() && matches!(o.next(),Pending));
         let mut p = o.packet();
         emit(a,&mut p);
         emit(b,&mut p);
         p.flush();
         assert_eq!([take(&o),take(&o)],[(0,15),(4,240)]);
-        assert!(matches!(o.next(),Some(Err(Failure::Lost(r))) if r == (8..12)));
+        assert!(matches!(o.next(),Ready(Some(Err(Failure::Lost(r)))) if r == (8..12)));
         assert!(o.ended());
     }
 
     #[test]
     fn returning_the_last_wanted_child_does_not_wait_for_a_cut() {
-        let (o,root) = Out::open(0..8,true,None);
+        let (o,root) = open(0..8,true,None);
         let mut p = o.packet();
         let (a,b) = root.unwrap().split(4,&mut p).unwrap();
         o.tighten(Mask(5));
         emit(a,&mut o.packet());
         assert!(o.ended() && !b.wanted());
-        assert_eq!(take(&o),(0,5));
+        assert_eq!(take(&o),(0,15));
         drop((p,b));
-        assert!(o.next().is_none());
+        assert!(matches!(o.next(),Ready(None)));
     }
 
     #[test]
     fn a_child_can_return_before_the_explorer_flushes() {
         for first in [false,true] {
-            let (o,root) = Out::open(0..8,true,None);
+            let (o,root) = open(0..8,true,None);
             let mut p = o.packet();
             let (a,b) = root.unwrap().split(4,&mut p).unwrap();
             let (r,s) = if first { (a,b) } else { (b,a) };
@@ -242,12 +248,12 @@ mod cases {
 
     #[test]
     fn closing_after_advice_does_not_revisit_unrelated_regions() {
-        let (o,root) = Out::open(0..64,true,None);
+        let (o,root) = open(0..64,true,None);
         let mut p = o.packet();
         let mut r = root.unwrap();
         for i in 1..64 {
             let (a,b) = r.split(i,&mut p).unwrap();
-            p.offer(a,i-1);
+            p.offer(Job(a,i-1));
             r = b;
         }
         p.flush();
@@ -264,30 +270,30 @@ mod cases {
     fn a_packet_behind_a_gap_changes_only_its_first_position() {
         let (o, [a,b,c]) = parts(true,None);
         let mut p = o.packet();
-        emit(b,&mut p);
-        emit(c,&mut p);
-        p.flush();
-        assert!(o.shared.state.lock().unwrap().live.rewritten_ranges() <= 1);
+        p.exchange(vec![made(b),made(c)],0);
+        assert!(o.shared.inspect(|l| l.positions().iter().filter(|p| p.is_empty()).count()) <= 1);
         o.tighten(Mask(0xf01));
         emit(a,&mut p);
         p.flush();
-        assert_eq!([take(&o),take(&o)],[(0,1),(8,0xf00)]);
-        assert!(o.ended() && o.next().is_none());
+        assert_eq!([take(&o),take(&o)],[(0,15),(8,0xf00)]);
+        assert!(o.ended() && matches!(o.next(),Ready(None)));
     }
 
     #[test]
     fn a_full_window_costs_no_claim_lock() {
-        let (o,[a,b,c]) = parts(true,None);
+        let (o,r) = Out::open(0..12,true,None,8,Arc::default());
         let mut p = o.packet();
-        p.offer(c,8);
+        let (a,r) = r.unwrap().split(4,&mut p).unwrap();
+        let (b,c) = r.split(8,&mut p).unwrap();
+        p.offer(Job(c,8));
         p.flush();
         let before = lock_count();
-        assert!(p.exchange(2,8));
+        assert!(p.exchange(vec![],2));
         assert!(p.pop().is_none());
         assert_eq!(lock_count(),before);
         emit(a,&mut p);
         emit(b,&mut p);
-        assert!(p.exchange(2,8));
+        assert!(p.exchange(vec![],2));
         assert_eq!(p.pop().unwrap().1,8);
     }
 
@@ -295,30 +301,31 @@ mod cases {
     fn stalled_publisher_never_blocks_sampling_or_a_claim() {
         let (o,[a,b,c]) = parts(true,None);
         let mut p = o.packet();
-        p.offer(b,4);
+        p.offer(Job(b,4));
         p.flush();
-        let guard = o.shared.state.try_lock().unwrap();
-        assert!(!p.exchange(2,12));
-        assert!(a.wanted() && c.wanted() && !o.ended());
-        assert_eq!((o.head(),o.open_regions(),o.ready(),o.waiting()),(Some(0),3,0,1));
-        drop(guard);
-        assert!(p.exchange(1,12));
+        o.shared.inspect(|_| {
+            assert!(!p.exchange(vec![],2));
+            assert!(a.wanted() && c.wanted() && !o.ended());
+            assert_eq!((o.head(),o.open_regions(),o.ready(),o.waiting()),(Some(0),3,0,1));
+        });
+        assert!(p.exchange(vec![],1));
         assert_eq!(p.pop().unwrap().1,4);
     }
 
     #[test]
     fn cuts_and_finishes_cost_one_section_for_a_packet() {
-        let (o,root) = Out::open(0..40,true,None);
+        let (o,root) = open(0..40,true,None);
         let mut p = o.packet();
         let mut r = root.unwrap();
         let before = lock_count();
+        let mut results = vec![];
         for i in 1..40 {
             let (a,b) = r.split(i,&mut p).unwrap();
-            emit(a,&mut p);
+            results.push(made(a));
             r = b;
         }
-        p.offer(r,39);
-        assert!(p.exchange(1,40));
+        p.offer(Job(r,39));
+        assert!(p.exchange(results,1));
         assert_eq!((o.head(),o.open_regions(),o.ready()),(Some(39),1,39));
         assert_eq!(lock_count()-before, u64::from(cfg!(feature="counts")));
         o.cancel(Failure::Format(2));
@@ -326,53 +333,9 @@ mod cases {
 }
 
 #[cfg(all(loom,feature="loom"))]
-mod models {
-    use super::*;
-    use loom::thread;
+#[path = "models.rs"]
+mod models;
 
-    #[test]
-    fn loom_delivery_has_no_gap_or_duplicate() {
-        loom::model(|| {
-            let (o,[a,b,c]) = parts(true,None);
-            let mut p = o.packet();
-            let mut q = o.packet();
-            let t = thread::spawn(move || { emit(b,&mut q); emit(c,&mut q); q.flush(); });
-            emit(a,&mut p);
-            p.flush();
-            let first = take(&o);
-            t.join().unwrap();
-            assert_eq!([first,take(&o),take(&o)],[(0,15),(4,240),(8,0xf00)]);
-            assert!(o.ended() && o.next().is_none());
-        });
-    }
-
-    #[test]
-    fn loom_end_against_last_close() {
-        loom::model(|| {
-            let (o,r) = Out::open(0..4,true,None);
-            let mut p = o.packet();
-            let t = thread::spawn(move || { emit(r.unwrap(),&mut p); p.flush(); });
-            o.cancel(Failure::Format(3));
-            t.join().unwrap();
-            assert!(o.ended());
-            assert!(matches!(o.next(),Some(Ok(_)|Err(Failure::Format(3)))));
-            assert!(o.next().is_none());
-        });
-    }
-
-    #[test]
-    fn loom_finish_against_tighten() {
-        loom::model(|| {
-            let (o,[a,b,c]) = parts(true,None);
-            let mut p = o.packet();
-            let t = thread::spawn(move || { emit(b,&mut p); p.flush(); });
-            o.tighten(Mask(0x51));
-            t.join().unwrap();
-            assert!(!c.wanted());
-            drop(c);
-            emit(a,&mut o.packet());
-            assert_eq!([take(&o),take(&o)],[(0,1),(4,0x50)]);
-            assert!(o.ended() && o.next().is_none());
-        });
-    }
-}
+#[cfg(not(all(loom,feature="loom")))]
+#[path = "review.rs"]
+mod review;

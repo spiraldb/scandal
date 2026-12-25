@@ -1,139 +1,232 @@
-//! A packet of consecutive closes moves intact from its worker through
-//! the watermark to delivery. Gaps need separate positions in the order.
+//! Only change mutates the scan. It samples state and selects sleepers
+//! under the mutex. Retired payloads drop after unlocking.
 use std::collections::VecDeque;
 use std::mem;
 use std::ops::Range;
-use std::sync::atomic::Ordering::Release;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::task::Poll;
+
+#[cfg(all(loom, feature = "loom"))]
+use loom::sync::{Mutex, atomic::{AtomicU64, AtomicUsize}};
+#[cfg(not(all(loom, feature = "loom")))]
+use std::sync::{Mutex, atomic::{AtomicU64, AtomicUsize}};
 
 use super::live::Live;
-use super::{Close, Item, Kinds, Selection, Shared};
+use super::{Close, EventCount, Failure, Item, Kinds, Limit, Selection, Token};
+use crate::Counted;
 
-pub(super) type Run<K> = VecDeque<Close<K>>;
-type Tasks<T> = VecDeque<(Range<u64>,T)>;
+pub(super) type Run<K,T> = VecDeque<Close<K,T>>;
+#[cfg(all(test, not(loom)))]
+std::thread_local! { pub(super) static WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
-// A selection or a batch can release a backing allocation on its last
-// reference. Keep both alive through the mutex guard.
-pub(super) struct Discard<K: Kinds> {
-    items: Run<K>,
-    pub selections: Vec<K::Selection>,
-}
-
-impl<K: Kinds> Discard<K> {
-    pub fn new() -> Self {
-        Self { items: VecDeque::new(), selections: vec![] }
-    }
-}
-
-// Failed try-locks must not invalidate the publisher's deque indices.
 #[repr(align(64))]
-pub(super) struct State<K: Kinds,T> {
-    pub live: Live<K>,
-    pub frontier: Tasks<T>,
-    ready: VecDeque<Run<K>>,
-    batches: usize,
-    ordered: bool,
-    left: Option<u64>,
+pub(super) struct Published {
+    pub head: AtomicU64,
+    pub open: AtomicUsize,
+    pub waiting: AtomicUsize,
+    revision: AtomicU64,
 }
 
-impl<K: Kinds,T> State<K,T> {
-    pub fn new(rows: Range<u64>, ordered: bool, left: Option<u64>, ended: bool) -> Self {
+#[repr(align(64))]
+pub(super) struct Ready(pub AtomicUsize);
+
+pub(super) struct Shared<K: Kinds,T> {
+    state: Mutex<State<K,T>>,
+    pub view: Published,
+    pub ready: Ready,
+    pub window: u64,
+    pub end: u64,
+    pub events: Arc<EventCount>,
+}
+
+impl<K: Kinds,T: Token<K>> Shared<K,T> {
+    pub fn new(rows: Range<u64>, ordered: bool, limit: Option<Limit>, window: u64, events: Arc<EventCount>) -> Self {
+        let ended = rows.is_empty() || limit.as_ref().is_some_and(|l| l.rows == 0);
+        let live = Live::new(rows.clone(),ended);
+        if ended { events.end(); }
         Self {
-            live: Live::new(rows, ended), ordered, left, frontier: VecDeque::new(),
-            ready: VecDeque::new(), batches: 0,
+            view: Published { head: AtomicU64::new(live.head()), open: AtomicUsize::new(live.len()),
+                waiting: AtomicUsize::new(0), revision: AtomicU64::new(0) },
+            ready: Ready(AtomicUsize::new(0)), window: window.max(1), end: rows.end, events,
+            state: Mutex::new(State { live, ordered, limit, prefix: None, bound: None,
+                frontier: VecDeque::new(), ready: VecDeque::new(), batches: 0 }),
         }
     }
 
-    pub fn pop(&mut self, shared: &Shared<K,T>) -> Option<Item<K>> {
-        let run = self.ready.front_mut()?;
-        let (_,item) = run.pop_front().unwrap();
-        if run.is_empty() { self.ready.pop_front(); }
-        self.batches -= usize::from(item.as_ref().unwrap().is_ok());
-        shared.view.ready.store(self.batches,Release);
-        item.map(|x| x.map_err(|e| *e))
+    pub fn revision(&self) -> u64 { self.view.revision.load(Acquire) }
+    pub fn ended(&self) -> bool { self.view.head.load(Acquire) == u64::MAX }
+    pub fn edge(&self) -> u64 { self.view.head.load(Acquire).saturating_add(self.window) }
+
+    pub fn wants(&self, r: &Range<u64>) -> bool {
+        !self.ended() && (self.revision() == 0 || self.state.lock().counted().unwrap().wants(r))
     }
 
-    pub fn publish(&self, shared: &Shared<K,T>) {
-        let view = &shared.view;
-        view.head.store(self.live.head(),Release);
-        view.open.store(self.live.len(),Release);
-        view.first.store(self.frontier.front().map_or(u64::MAX, |(r,_)| r.start),Release);
-        view.waiting.store(self.frontier.len(),Release);
-        view.ready.store(self.batches,Release);
-        if self.live.is_empty() { shared.interest.ended.store(true,Release); }
+    pub fn change(&self, attempt: bool, f: impl FnOnce(&mut State<K,T>, &mut Discard<K,T>)) -> bool {
+        let mut discard = Discard { dead: None, tasks: vec![], items: Run::new(), bound: None };
+        let mut s = if attempt {
+            let Ok(s) = self.state.try_lock().counted() else { return false };
+            s
+        } else { self.state.lock().counted().unwrap() };
+        f(&mut s,&mut discard);
+        let v = &self.view;
+        let head = s.live.head();
+        let waiting = s.waiting(self.window);
+        macro_rules! publish {
+            ($field:expr, $value:expr) => {{
+                let old = $field.load(Relaxed);
+                let new = $value;
+                if old != new {
+                    $field.store(new,Release);
+                    #[cfg(all(test, not(loom)))] WRITES.set(WRITES.get()+1);
+                }
+                old
+            }}
+        }
+        publish!(v.open, s.live.open_before(head.saturating_add(self.window)));
+        let more = publish!(v.waiting, waiting) < waiting;
+        if s.bound.is_some() && (self.revision() == 0 || (discard.bound.is_some() && discard.bound != s.bound)) {
+            publish!(v.revision, self.revision()+1);
+        }
+        let delivered = publish!(self.ready.0, s.batches) < s.batches;
+        let moved = publish!(v.head, head) != head;
+        if moved && s.live.is_empty() {
+            self.events.end();
+        } else {
+            if (more || moved) && self.events.has_workers() { self.events.signal(); }
+            if delivered { self.events.signal_host(); }
+        }
+        true
     }
 
-    pub fn clear(&mut self) -> (Live<K>, Tasks<T>) {
-        (mem::replace(&mut self.live, Live::new(0..0,true)), mem::take(&mut self.frontier))
+    pub fn take(&self, all: bool) -> Poll<impl Iterator<Item=Item<K>>> {
+        let mut result = None;
+        self.change(false, |s,_| {
+            if s.ready.is_empty() && !s.live.is_empty() { return; }
+            let mut one = None;
+            let runs = if all {
+                s.batches = 0;
+                mem::take(&mut s.ready)
+            } else {
+                if let Some(run) = s.ready.front_mut() {
+                    one = run.pop_front();
+                    if run.is_empty() { s.ready.pop_front(); }
+                    s.batches -= usize::from(matches!(one,Some((_,Some(Ok(_)),_))));
+                }
+                VecDeque::new()
+            };
+            let prefix = if s.ready.is_empty() { s.prefix.take() } else { None };
+            result = Some((one,runs,prefix));
+        });
+        let Some((one,runs,prefix)) = result else { return Poll::Pending };
+        let mut iter = one.into_iter().chain(runs.into_iter().flatten()).peekable();
+        Poll::Ready(std::iter::from_fn(move || {
+            let (_,item,_) = iter.next()?;
+            let mut item = item.unwrap().map_err(|e| *e);
+            if let Some(l) = &prefix && iter.peek().is_none() && let Ok(b) = &mut item {
+                b.value = (l.prefix)(&b.value,l.rows);
+                b.rows = b.rows.first(l.rows);
+            }
+            Some(item)
+        }))
     }
 
-    pub fn cancel(&mut self, error: super::Failure<K>) {
-        self.ready.push_back(VecDeque::from([(0..0,Some(Err(Box::new(error))))]));
+    #[cfg(all(test,not(loom)))]
+    pub fn locked(&self) -> bool { self.state.try_lock().is_err() }
+    #[cfg(all(test,not(loom)))]
+    pub fn inspect<R>(&self, f: impl FnOnce(&Live<K,T>) -> R) -> R { f(&self.state.lock().unwrap().live) }
+}
+
+pub(super) struct Discard<K: Kinds,T> {
+    dead: Option<(Live<K,T>,VecDeque<T>)>,
+    pub tasks: Vec<T>,
+    items: Run<K,T>,
+    bound: Option<K::Selection>,
+}
+
+#[repr(align(64))]
+pub(super) struct State<K: Kinds,T> {
+    pub live: Live<K,T>,
+    pub frontier: VecDeque<T>,
+    pub bound: Option<K::Selection>,
+    ready: VecDeque<Run<K,T>>,
+    batches: usize,
+    ordered: bool,
+    limit: Option<Limit>,
+    prefix: Option<Limit>,
+}
+
+impl<K: Kinds,T: Token<K>> State<K,T> {
+    pub fn waiting(&self, window: u64) -> usize {
+        let edge = self.live.head().saturating_add(window);
+        self.frontier.len() - usize::from(self.frontier.back().is_some_and(|t| t.rows().range.start >= edge))
     }
 
-    pub fn offer(&mut self, r: Range<u64>, t: T) {
-        let i = self.frontier.partition_point(|(a,_)| a.start < r.start);
-        self.frontier.insert(i,(r,t));
+    pub fn wants(&self, r: &Range<u64>) -> bool {
+        self.bound.as_ref().is_none_or(|b| b.meets(r))
     }
 
-    pub fn tighten(&mut self, bound: &K::Selection, discard: &mut Discard<K>) -> Vec<T> {
-        let mut tasks = vec![];
+    fn clear(&mut self, d: &mut Discard<K,T>) {
+        d.dead = Some((mem::replace(&mut self.live,Live::new(0..0,true)),mem::take(&mut self.frontier)));
+    }
+
+    pub fn cancel(&mut self, error: Failure<K>, d: &mut Discard<K,T>) {
+        self.ready.push_back(VecDeque::from([(0..0,Some(Err(Box::new(error))),Default::default())]));
+        self.clear(d);
+    }
+
+    pub fn offer(&mut self, t: T) {
+        let at = t.rows().range.start;
+        let i = self.frontier.partition_point(|a| a.rows().range.start < at);
+        self.frontier.insert(i,t);
+    }
+
+    pub fn tighten(&mut self, selection: &K::Selection, d: &mut Discard<K,T>) {
+        if self.live.is_empty() || self.limit.is_some() { return; }
+        d.bound = self.bound.replace(self.bound.as_ref().map_or_else(|| selection.clone(),|b| b.and(selection)));
+        let bound = self.bound.as_ref().unwrap();
         for _ in 0..self.frontier.len() {
-            let (r,t) = self.frontier.pop_front().unwrap();
-            if bound.meets(&r) { self.frontier.push_back((r,t)); }
-            else { tasks.push(t); }
+            let t = self.frontier.pop_front().unwrap();
+            if bound.meets(&t.rows().range) { self.frontier.push_back(t); }
+            else { d.tasks.push(t); }
         }
         self.live.tighten(bound, |run| {
             for _ in 0..run.len() {
-                let (r,mut item) = run.pop_front().unwrap();
-                let keep = match item.as_mut().unwrap() {
-                    Ok(batch) => {
-                        let narrowed = batch.rows.and(bound);
-                        discard.selections.push(mem::replace(&mut batch.rows, narrowed));
-                        batch.rows.count() > 0
-                    }
-                    Err(_) => bound.meets(&r),
-                };
-                if keep { run.push_back((r,item)); }
-                else { discard.items.push_back((r,item)); }
+                let entry = run.pop_front().unwrap();
+                if bound.meets(&entry.0) { run.push_back(entry); }
+                else { d.items.push_back(entry); }
             }
         });
-        tasks
+        self.advance(d);
     }
 
-    // A run contains either successes only, or a single failure.
-    fn deliver(&mut self, mut run: Run<K>, discard: &mut Discard<K>) -> bool {
+    fn deliver(&mut self, mut run: Run<K,T>, d: &mut Discard<K,T>) {
         if matches!(run[0].1, Some(Err(_))) {
             self.ready.push_back(run);
-            return false;
+            self.clear(d);
+            return;
         }
-        if let Some(left) = &mut self.left {
-            for (i,(_,item)) in run.iter_mut().enumerate() {
-                let batch = item.as_mut().unwrap().as_mut().unwrap();
-                if batch.rows.count() > *left {
-                    let narrowed = batch.rows.first(*left);
-                    discard.selections.push(mem::replace(&mut batch.rows, narrowed));
-                }
-                *left -= batch.rows.count();
-                if *left == 0 {
-                    discard.items.extend(run.drain(i+1..));
+        if let Some(limit) = &mut self.limit {
+            for (i,(_,item,_)) in run.iter().enumerate() {
+                let count = item.as_ref().unwrap().as_ref().unwrap().rows.count();
+                if count >= limit.rows {
+                    if count > limit.rows { self.prefix = self.limit.take(); }
+                    d.items.extend(run.drain(i+1..));
+                    self.clear(d);
                     break;
                 }
+                limit.rows -= count;
             }
         }
         self.batches += run.len();
         self.ready.push_back(run);
-        self.left != Some(0)
     }
 
-    pub fn close(&mut self, rows: &Range<u64>, run: Run<K>, bound: Option<&K::Selection>, discard: &mut Discard<K>) -> bool {
-        let Some(run) = self.live.close(rows, run, self.ordered, bound) else { return true };
-        self.deliver(run, discard)
+    pub fn close(&mut self, r: &Range<u64>, run: Run<K,T>, d: &mut Discard<K,T>) {
+        if let Some(run) = self.live.close(r,run,self.ordered,self.bound.as_ref()) { self.deliver(run,d); }
     }
 
-    pub fn advance(&mut self, discard: &mut Discard<K>) -> bool {
-        while let Some(run) = self.live.advance() {
-            if !self.deliver(run, discard) { return false; }
-        }
-        true
+    pub fn advance(&mut self, d: &mut Discard<K,T>) {
+        while let Some(run) = self.live.advance() { self.deliver(run,d); }
     }
 }
