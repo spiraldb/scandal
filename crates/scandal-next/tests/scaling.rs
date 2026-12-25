@@ -66,13 +66,13 @@ fn plan(group: u64, page: u64) -> Arc<Plan> {
             let pages = Children::new(move |p| {
                 let row = g as u64 * group + p as u64 * page;
                 let span = Span { object: field as u32, offset: row * 4, len: page as u32 * 4 };
-                Ok(Arc::new(Plan::leaf(page, int(), codec.leaf(p as u32, span))))
+                Ok(Arc::new(Plan::leaf(page, codec.leaf(p as u32, span))))
             });
-            Ok(Arc::new(Plan::concat(int(), ends(group, page), pages)))
+            Ok(Arc::new(Plan::concat(int(), ends(group, page), pages).unwrap()))
         });
         Ok(Arc::new(Plan::structure(group, root(), fields, None, None)))
     });
-    Arc::new(Plan::concat(root(), ends(ROWS, group), groups))
+    Arc::new(Plan::concat(root(), ends(ROWS, group), groups).unwrap())
 }
 
 /// How the scan gets its bytes: with reads that complete at once, the same in order, or without.

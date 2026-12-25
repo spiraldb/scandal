@@ -76,11 +76,11 @@ impl Files {
 
 fn join(paths: &[PathBuf], roots: impl Iterator<Item = Arc<Arc<Plan>>>) -> VortexResult<Plan> {
     let plans: Vec<_> = roots.map(|plan| Arc::clone(&*plan)).collect();
-    let Some(dtype) = plans.first().map(|plan| plan.dtype.clone()) else { vortex_bail!("a table needs a file") };
+    let Some(dtype) = plans.first().map(|plan| plan.dtype().clone()) else { vortex_bail!("a table needs a file") };
     for (plan, path) in plans.iter().zip(paths) {
-        vortex_ensure!(plan.dtype == dtype, "{} has type {}, and the first file has {dtype}", path.display(), plan.dtype);
+        vortex_ensure!(plan.dtype() == &dtype, "{} has type {}, and the first file has {dtype}", path.display(), plan.dtype());
     }
-    let plans: Vec<_> = plans.into_iter().filter(|plan| plan.rows > 0).collect();
-    let row_ends = plans.iter().scan(0, |end, plan| { *end += plan.rows; Some(*end) }).collect();
-    Ok(Plan::concat(dtype, row_ends, Children::resident(plans)))
+    let plans: Vec<_> = plans.into_iter().filter(|plan| plan.rows() > 0).collect();
+    let row_ends = plans.iter().scan(0, |end, plan| { *end += plan.rows(); Some(*end) }).collect();
+    Plan::concat(dtype, row_ends, Children::resident(plans))
 }

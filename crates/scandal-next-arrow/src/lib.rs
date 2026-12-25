@@ -105,7 +105,7 @@ pub fn open(object: u32, size: u64, session: VortexSession) -> VortexResult<Cell
             rows = rows.checked_add(n).ok_or_else(|| vortex_err!("IPC row count overflow"))?;
             ends.push(rows);
         }
-        let mut plan = Plan::concat(dtype, ends.into(), Children::resident(groups)).holding(&headers);
+        let mut plan = Plan::concat(dtype, ends.into(), Children::resident(groups))?.holding(&headers);
         for (dict, _) in dicts.values() { plan = plan.holding(dict) }
         Ok(Step::Ready(Arc::new(plan), weight))
     }))

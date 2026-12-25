@@ -154,7 +154,7 @@ impl Chunk {
             let chunk = Arc::clone(self);
             return Ok(Plan::array(self.rows, self.output.clone(), bytes, move |raw| chunk.decode_whole(&raw.clone().into_bytes())));
         }
-        Ok(Plan::leaf(self.rows, self.output.clone(), self.leaf(0, (bytes, self.dictionary.clone()))))
+        Ok(Plan::leaf(self.rows, self.leaf(0, (bytes, self.dictionary.clone()))))
     }
 
     pub fn page(self: &Arc<Self>, page: u32, rows: u64, bytes: &Range<u64>) -> VortexResult<Plan> {
@@ -163,7 +163,7 @@ impl Chunk {
         if !self.all_dictionary && let Some(dict) = &self.dictionary {
             leaf = leaf.likely(dict.clone());
         }
-        Ok(Plan::leaf(rows, self.output.clone(), leaf))
+        Ok(Plan::leaf(rows, leaf))
     }
 
     /// `raw` starts at the first page after `dictionary`, or with the dictionary page if there is one that

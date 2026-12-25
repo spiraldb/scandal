@@ -62,8 +62,8 @@ fn outer(dtype: DType) -> DType {
 }
 
 fn nested(child: Plan) -> Plan {
-    let root = outer(child.dtype.clone());
-    Plan::structure(child.rows, root, Children::resident(vec![Arc::new(child)]), None, None)
+    let root = outer(child.dtype().clone());
+    Plan::structure(child.rows(), root, Children::resident(vec![Arc::new(child)]), None, None)
 }
 
 fn nullable(dtype: DType) -> DType {
@@ -85,6 +85,7 @@ fn all_nan_below_nullable() {
 
 struct Alternating;
 impl ErasedCodec for Alternating {
+    fn output_type(&self) -> DType { DType::Bool(Nullability::NonNullable) }
     fn open_erased(&self, _: u32, _: u32, _: &Inputs) -> VortexResult<Step<Opened>> { Ok(Step::Ready(Arc::new(()), 0)) }
     fn decode_erased(&self, _: &[Piece], _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         Ok(BoolArray::from_iter([false, true]).into_array())
@@ -92,7 +93,7 @@ impl ErasedCodec for Alternating {
 }
 
 fn validity(codec: Arc<dyn ErasedCodec>, rows: u64) -> Plan {
-    Plan::leaf(rows, DType::Bool(Nullability::NonNullable), Leaf { layout: 0, part: 0, inputs: smallvec![], likely: smallvec![], codec })
+    Plan::leaf(rows, Leaf { layout: 0, part: 0, inputs: smallvec![], likely: smallvec![], codec })
 }
 
 fn pair() -> Plan {
@@ -124,8 +125,7 @@ fn selected_struct_dictionary() {
 fn reject_reordered() {
     let dtype = root(2);
     let expr = lt(col("a"), 0).bind(&dtype).unwrap();
-    let mut plan = structure(vec![leaf(&plain(), 0, 0, 2), leaf(&plain(), 1, 0, 2)]);
-    plan.dtype = DType::Struct(StructFields::new(["b", "a"].into_iter().collect(), vec![int(), int()]), Nullability::NonNullable);
+    let plan = Plan::structure(2, DType::Struct(StructFields::new(["b", "a"].into_iter().collect(), vec![int(), int()]), Nullability::NonNullable), Children::new(|_| unreachable!()), None, None);
     let query = Query { filter: Some(expr), projection: vec![], ordered: true, wanted: Wanted::All };
     assert!(Scan::open(Arc::new(plan), query, Config::new(session())).is_err());
 }
@@ -155,6 +155,7 @@ fn pruned_pages_after_a_survivor_are_released() {
 struct Valid;
 
 impl ErasedCodec for Valid {
+    fn output_type(&self) -> DType { DType::Bool(Nullability::NonNullable) }
     fn open_erased(&self, _: u32, _: u32, _: &Inputs) -> VortexResult<Step<Opened>> { Ok(Step::Ready(Arc::new(()), 0)) }
     fn decode_erased(&self, run: &[Piece], _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         Ok(BoolArray::from_iter(run.iter().flat_map(|piece| piece.mask.iter().filter(|keep| *keep))).into_array())
@@ -166,10 +167,10 @@ fn check_pruned_pages(keep: i64) {
     let pages = Plan::concat(DType::Bool(Nullability::NonNullable), (1..=100).collect(), Children::new(move |_| {
         assert!(Arc::strong_count(&codec) < 5, "retained validity pages");
         Ok(Arc::new(validity(codec.clone(), 1)))
-    }));
+    })).unwrap();
     let data = concat((0..100).map(|row| {
         let mut page = leaf(&plain(), 0, row, 1);
-        page.evidence = own(Cell::ready(zones(0, row, 1, 1)));
+        page = page.with_evidence(Evidence::zones(Cell::ready(zones(0, row, 1, 1))));
         page
     }).collect());
     let child = Plan::structure(100, nullable(int()), Children::resident(vec![Arc::new(data)]), Some(Arc::new(pages)), None);
@@ -191,7 +192,7 @@ fn a_chunk_of_a_struct_is_built_once() {
         });
         Ok(Arc::new(Plan::unopened(100, root(3), refine)))
     });
-    let plan = nested(Plan::concat(root(3), (1..=20).map(|end| end * 100).collect(), chunks));
+    let plan = nested(Plan::concat(root(3), (1..=20).map(|end| end * 100).collect(), chunks).unwrap());
     let filter = Some(lt(get_item("c", col("s")), -100));
     let scan = open_paths(plan, Setup { filter, ..Default::default() }, vec![path(&[0, 0]), path(&[0, 1])]);
     same(run(&scan), expect(2000, &[0, 1], |row| row > 100));
@@ -204,7 +205,7 @@ fn a_chunk_of_a_struct_is_built_once() {
 fn a_node_may_stand_for_two_fields() {
     let object = |names: &[&'static str], fields: Vec<Arc<Plan>>| {
         let names: FieldNames = names.iter().copied().collect();
-        let dtype = DType::Struct(StructFields::new(names, fields.iter().map(|field| field.dtype.clone()).collect()), Nullability::NonNullable);
+        let dtype = DType::Struct(StructFields::new(names, fields.iter().map(|field| field.dtype().clone()).collect()), Nullability::NonNullable);
         Arc::new(Plan::structure(100, dtype, Children::resident(fields), None, None))
     };
     let page = |field, zoned| Arc::new(pages(&plain(), field, 0, 100, 10, zoned));
@@ -219,4 +220,49 @@ fn a_node_may_stand_for_two_fields() {
     let filter = and(gte(get_item("z", get_item("x", col("a"))), 5), filter);
     let scan = open_paths(plan(), Setup { filter: Some(filter), ..Default::default() }, paths());
     same(run(&scan), expect(100, &[0, 2], |row| row > 50));
+}
+
+/// Each bit controls one level of validity. Rows 7 and 15 have no null ancestor or null value.
+#[test]
+fn overlapping_projections_and_predicates_agree_at_every_null_depth() -> VortexResult<()> {
+    let wrap = |child: Plan, bit: i64| {
+        let validity = Plan::array(16, DType::Bool(Nullability::NonNullable), Vec::<Span>::new(), move |_| {
+            Ok(BoolArray::from_iter((0..16).map(|row| row & bit != 0)).into_array())
+        });
+        Plan::structure(16, nullable(child.dtype().clone()), Children::resident(vec![Arc::new(child)]), Some(Arc::new(validity)), None)
+    };
+    let mut ctx = ExecutionCtx::new(session());
+    for dictionary in [false, true] {
+        let mut leaf = Plan::array(16, int().as_nullable(), Vec::<Span>::new(), |_| {
+            Ok(PrimitiveArray::from_option_iter((0..16_i64).map(|row| (row & 1 != 0).then_some(row))).into_array())
+        });
+        if dictionary {
+            let values = PrimitiveArray::from_iter((1..16_i64).step_by(2)).into_array();
+            leaf = leaf.with_evidence(Evidence::values(Cell::ready(values)));
+        }
+        let field = get_item("x", get_item("x", col("s")));
+        let filter = or(is_null(field.clone()), lt(field, 10));
+        let setup = Setup { filter: Some(filter.clone()), advice: vec![filter], ordered: true, ..Default::default() };
+        let scan = open_paths(nested(wrap(wrap(leaf, 2), 4)), setup, vec![path(&[0]), path(&[0, 0, 0])]);
+        let mut got = vec![];
+        loop {
+            match scan.step()? {
+                Progress::Continue => {}
+                Progress::Done => break,
+                Progress::Output(batch) => {
+                    let array = batch.array.execute::<StructArray>(&mut ctx)?;
+                    let mut columns = array.iter_unmasked_fields();
+                    let outer = columns.next().unwrap();
+                    let value = columns.next().unwrap();
+                    for row in 0..array.len() {
+                        got.push((outer.execute_scalar(row, &mut ctx)?.is_null(), value.execute_scalar(row, &mut ctx)?.is_null()));
+                    }
+                }
+                _ => panic!("in-memory plan stalled"),
+            }
+        }
+        let expected: Vec<_> = (0..15).map(|row| (row & 4 == 0, row & 7 != 7)).collect();
+        assert_eq!(got, expected);
+    }
+    Ok(())
 }

@@ -57,9 +57,9 @@ fn main() -> VortexResult<()> {
     let loading = Scan::load(&root, config());
     drive(&loading, &file, None)?;
     let known = loading.value(&root).expect("a loaded plan");
-    let column = known.dtype.as_struct_fields().find(&args[2]).unwrap();
+    let column = known.dtype().as_struct_fields().find(&args[2]).unwrap();
     let cell = scandal_next_duckdb::open(0, &args[1], &session);
-    let plan = Arc::new(Plan::unopened(known.rows, known.dtype.clone(), cell.clone()));
+    let plan = Arc::new(Plan::unopened(known.rows(), known.dtype().clone(), cell.clone()));
     let query = Query { filter: None, projection: vec![FieldOrdinal(column).into()], ordered: false, wanted: Wanted::All };
     let scan = Scan::open(plan, query, config())?;
     for (name, until) in [("open", Some(&cell)), ("scan", None)] {

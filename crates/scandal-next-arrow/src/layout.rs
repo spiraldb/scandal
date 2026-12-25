@@ -125,7 +125,7 @@ impl Batch {
                     let spans = column.spans().collect::<Vec<_>>();
                     let leaf = keys.leaf(0, (values.clone(), (Cell::ready(column), spans)));
                     // Null dictionary entries can invalidate any non-null key.
-                    return Ok(Arc::new(Plan::leaf(rows, dtype, leaf)));
+                    return Ok(Arc::new(Plan::leaf(rows, leaf)));
                 }
                 _ => column.plan(dtype.clone(), field.clone(), self.session.clone()),
             };

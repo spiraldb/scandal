@@ -11,6 +11,7 @@ mod known;
 mod ledger;
 pub mod plan;
 mod policy;
+mod query;
 mod reads;
 mod resolve;
 pub mod scan;

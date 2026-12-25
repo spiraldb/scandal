@@ -27,11 +27,9 @@ fn dictionary_cost(groups: &[RecordBatch]) -> (usize, usize) {
     let mut max = 0;
     let Input::Value(root) = resolve(&file, cell.erase().as_ref(), 0, &mut max) else { unreachable!() };
     let plan = root.downcast_ref::<Arc<scandal_next::plan::Plan>>().unwrap();
-    let Some(Shape::Concat { children, .. }) = &plan.shape else { unreachable!() };
-    let group = children.get(groups.len()-1).unwrap();
-    let Some(Shape::Struct { fields, .. }) = &group.shape else { unreachable!() };
-    let field = fields.get(0).unwrap();
-    let Some(Shape::Leaf(leaf)) = &field.shape else { unreachable!() };
+    let group = plan.get(groups.len()-1).unwrap();
+    let field = group.get(0).unwrap();
+    let Shape::Leaf(leaf, _) = field.shape() else { unreachable!() };
     let inputs: Vec<_> = leaf.inputs().iter().map(|n| input(&file, n, 1, &mut max)).collect();
     let Step::Ready(_, weight) = leaf.open(&Inputs(&inputs)).unwrap() else { unreachable!() };
     (max, weight)

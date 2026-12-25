@@ -47,21 +47,23 @@ impl Run {
         let costs = Costs { open_ps_per_byte: 0, decode_ps_per_value: 0 };
         let probe = Arc::new(Probe::default());
         let plan = toy.plan(&probe, costs, session).unwrap();
-        assert_eq!(plan.rows as usize, rows.len());
+        assert_eq!(plan.rows() as usize, rows.len());
         // The fixture exposes exactly two fields so a copy carries the full output schema.
         // Keep the toy file's resident zone tables, group boundaries and physical leaves.
-        let mut root = Arc::into_inner(plan).unwrap();
         let names = ["id", "a"].into_iter().collect();
         let fields = StructFields::new(names, vec![field_dtype(ID), field_dtype(A)]);
-        root.dtype = DType::Struct(fields, Nullability::NonNullable);
-        let dtype = root.dtype.clone();
-        let Some(Node::Concat { children, .. }) = &mut root.shape else { unreachable!() };
-        let groups = children.clone();
-        *children = Children::new(move |i| {
-            let mut group = Arc::into_inner(groups.get(i)?).unwrap();
-            group.dtype = dtype.clone();
-            Ok(Arc::new(group))
+        let dtype = DType::Struct(fields, Nullability::NonNullable);
+        let Node::Concat { row_ends, .. } = plan.shape() else { unreachable!() };
+        let groups = Arc::clone(&plan);
+        let schema = dtype.clone();
+        let children = Children::new(move |i| {
+            let group = groups.get(i)?;
+            let Node::Struct { fields, deletes, .. } = group.shape() else { unreachable!() };
+            let projected = Plan::structure(group.rows(), schema.clone(), fields.clone(), None, deletes.clone());
+            Ok(Arc::new(group.evidence().iter().cloned().fold(projected, Plan::with_evidence)))
         });
+        let root = Plan::concat(dtype, row_ends.clone(), children).unwrap();
+        let root = plan.evidence().iter().cloned().fold(root, Plan::with_evidence);
         let bounds = rows.chunks(GROUP).map(|g| (g[0].0, g.last().unwrap().0)).collect();
         Self { toy, probe, plan: Arc::new(root), bounds, rows }
     }
@@ -205,11 +207,11 @@ impl Host {
             let mut inputs = Vec::with_capacity(k);
             for (i, start) in first {
                 let run = &runs[i];
-                let Some(Node::Concat { row_ends, children }) = &run.plan.shape else { unreachable!() };
+                let Node::Concat { row_ends, .. } = run.plan.shape() else { unreachable!() };
                 let base = if start == 0 { 0 } else { row_ends[start - 1] };
                 let selected = if group[i] == start + 1 {
-                    let child = children.get(start).unwrap();
-                    if k == 1 && matches!(child.shape, Some(Node::Struct { deletes: None, .. })) {
+                    let child = run.plan.get(start).unwrap();
+                    if k == 1 && matches!(child.shape(), Node::Struct { deletes: None, .. }) {
                         let rows = base..row_ends[start];
                         emit(Output::Copy { source: i, plan: run.plan.clone(), rows });
                         continue;
@@ -218,9 +220,9 @@ impl Host {
                 } else {
                     // Only rebase group ends. The scan still visits children on demand.
                     let ends = row_ends[start..group[i]].iter().map(|n| n - base).collect();
-                    let groups = children.clone();
+                    let groups = run.plan.clone();
                     let subset = Children::new(move |g| groups.get(start + g));
-                    Arc::new(Plan::concat(run.plan.dtype.clone(), ends, subset))
+                    Arc::new(Plan::concat(run.plan.dtype().clone(), ends, subset).unwrap())
                 };
                 inputs.push(self.open(&run.toy, selected, k, None));
             }

@@ -12,7 +12,7 @@ use vortex_error::{VortexResult, vortex_ensure};
 
 use crate::condition::ZoneTable;
 use crate::evidence::Visit;
-use crate::fields::{Path, resolve};
+use crate::fields::Fields;
 use crate::known::{Fact, Known};
 use crate::plan::{Evidence, Plan};
 use crate::scan::{Config, Query, Scan, Shared, Wanted};
@@ -41,29 +41,29 @@ impl Scan {
     /// wide sums by addition and extrema by min/max, ignoring NULL. Start with
     /// zero counts and NULL for the others, including when no batches arrive.
     pub fn aggregate(
-        plan: Arc<Plan>, filter: Option<BoundExpression>, mut measures: Vec<Measure>, config: Config,
+        plan: Arc<Plan>, filter: Option<BoundExpression>, measures: Vec<Measure>, config: Config,
     ) -> VortexResult<Self> {
         vortex_ensure!(!measures.is_empty(), "expected at least one measure");
-        let mut projection = vec![];
-        for measure in &mut measures {
-            let Some(field) = measure.field() else { continue };
-            let path = Path::from(FieldOrdinal(field));
-            let dtype = resolve(&plan.dtype, &path)?.0;
-            vortex_ensure!(matches!(dtype, DType::Primitive(PType::I64, _)), "expected i64 aggregate input");
-            if matches!(measure, Measure::Count(_)) && !dtype.is_nullable() {
-                *measure = Measure::Rows;
-                continue;
-            }
-            if !projection.contains(&path) {
-                projection.push(path);
-            }
-        }
-        let query = Query { filter, projection, ordered: false, wanted: Wanted::All };
+        let query = Query { filter, projection: vec![], ordered: false, wanted: Wanted::All };
         Self::open_with_measures(plan, query, config, measures)
     }
 }
 
 impl Measure {
+    /// Replace the root ordinal with the physical column used by every later stage.
+    pub(crate) fn bind(&mut self, fields: &mut Fields) -> VortexResult<()> {
+        let count = matches!(self, Self::Count(_));
+        let (Self::Count(index) | Self::Min(index) | Self::Max(index) | Self::Sum(index)) = self else { return Ok(()) };
+        let field = fields.get(&[FieldOrdinal(*index)])?;
+        vortex_ensure!(matches!(field.dtype, DType::Primitive(PType::I64, _)), "expected i64 aggregate input");
+        if !field.dtype.is_nullable() && count {
+            *self = Self::Rows;
+        } else {
+            *index = fields.column(&field);
+        }
+        Ok(())
+    }
+
     fn field(self) -> Option<usize> {
         match self {
             Self::Rows => None,
@@ -93,23 +93,23 @@ impl Visit {
     /// filter. Never issue a read solely for a possible answer.
     pub(crate) fn answers(&self, known: &mut Known, shared: &Shared) {
         let mut whole = known.candidates.clone();
-        for condition in shared.conditions.iter() {
+        for condition in shared.query.conditions.iter() {
             whole = whole.difference(&known.open(condition.id()));
         }
         if whole.is_empty() {
             return;
         }
-        for &column in &shared.projected {
-            let path = &shared.columns[column].path;
-            for evidence in &self.plan.evidence {
+        for &column in &shared.query.projected {
+            let path = &shared.query.columns[column].path;
+            for evidence in self.plan.evidence() {
                 let Evidence::Zones(get) = evidence else { continue };
                 let Some(cell) = get(path) else { continue };
                 let slot = self.slot(&cell.erase(), shared);
                 if !slot.is_done() { continue }
                 let Ok(table) = slot.typed::<ZoneTable>() else { continue };
+                if !table.covers(self.plan.rows()) { continue }
                 let mut start = 0;
                 for (i, &end) in table.row_ends().iter().enumerate() {
-                    if end > self.plan.rows { break }
                     let from = std::mem::replace(&mut start, end);
                     let zone = self.base + from..self.base + end;
                     if zone.is_empty() || !RowSet::from_range(zone.clone()).difference(&whole).is_empty() { continue }
@@ -138,8 +138,7 @@ impl Visit {
 
 impl Shared {
     fn on_column(&self, column: usize) -> impl Iterator<Item = (usize, Measure)> {
-        let field = self.columns[column].path[0].0;
-        self.measures.iter().copied().enumerate().filter(move |(_, m)| m.field() == Some(field))
+        self.query.measures.iter().copied().enumerate().filter(move |(_, m)| m.field() == Some(column))
     }
 
     pub(crate) fn residual(&self, known: &Known, column: usize) -> RowSet {
@@ -150,12 +149,12 @@ impl Shared {
         &self, known: &Known, mut decode: impl FnMut(usize, &RowSet, &mut ExecutionCtx) -> VortexResult<ArrayRef>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Vec<ArrayRef>> {
-        let mut values = vec![None; self.measures.len()];
+        let mut values = vec![None; self.query.measures.len()];
         let mut add = |i: usize, value: i128| {
-            values[i] = Some(values[i].map_or(value, |old| self.measures[i].merge(old, value)));
+            values[i] = Some(values[i].map_or(value, |old| self.query.measures[i].merge(old, value)));
         };
         for &(_, slot, value) in &known.partials { add(slot, value) }
-        for &column in &self.projected {
+        for &column in &self.query.projected {
             let rows = self.residual(known, column);
             if rows.is_empty() { continue }
             let array = decode(column, &rows, ctx)?.execute::<PrimitiveArray>(ctx)?;
@@ -171,7 +170,7 @@ impl Shared {
                 }
             }
         }
-        Ok(self.measures.iter().zip(values).map(|(&m, value)| match m {
+        Ok(self.query.measures.iter().zip(values).map(|(&m, value)| match m {
             Measure::Rows => m.array(Some(known.candidates.len().into())),
             _ => m.array(value),
         }).collect())

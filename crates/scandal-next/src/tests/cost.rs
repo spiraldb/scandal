@@ -34,8 +34,8 @@ fn groups_under_one_table_cost_the_same_each() {
         let stats: Vec<_> = (0..n).map(|i| if i % 2 == 0 { zone(5, 5) } else { zone(-5, -5) }).collect();
         let table = ZoneTable::from_zones(int(), Arc::clone(&ends), &stats, &mut ExecutionCtx::new(session())).unwrap();
         let children = Children::new(move |i| Ok(Arc::new(structure(vec![leaf(&codec, 0, i as u64 * 10, 10)]))));
-        let mut plan = Plan::concat(root(1), ends, children);
-        plan.evidence = evidence(vec![(0, Cell::ready(table))]);
+        let mut plan = Plan::concat(root(1), ends, children).unwrap();
+        plan = plan.with_evidence(evidence(vec![(0, Cell::ready(table))]));
         assert_eq!(count(&open(plan, Setup { filter: Some(gte(col("a"), 0)), projection: vec![], ..Default::default() })).0, n * 5);
     };
     let exponent = growth(4_000, run);
@@ -123,10 +123,10 @@ fn dictionaries(memory: usize, weight: usize, resident: bool) -> (usize, String)
             Ok(Step::Ready(Dictionary(Arc::clone(&live)), weight))
         });
         let inputs = smallvec![Need::Bytes(span(0, g * 100, 100)), Need::Value(dictionary.erase())];
-        structure(vec![Plan::leaf(100, int(), Leaf { layout: 0, part: 0, inputs, likely: smallvec![], codec: Arc::clone(&codec) })])
+        structure(vec![Plan::leaf(100, Leaf { layout: 0, part: 0, inputs, likely: smallvec![], codec: Arc::clone(&codec) })])
     };
     let plan = if resident { concat((0..300).map(group).collect()) } else {
-        Plan::concat(root(1), (1..=300).map(|g| g * 100).collect(), Children::new(move |g| Ok(Arc::new(group(g as u64)))))
+        Plan::concat(root(1), (1..=300).map(|g| g * 100).collect(), Children::new(move |g| Ok(Arc::new(group(g as u64))))).unwrap()
     };
     let scan = open(plan, Setup { projection: vec![0], memory, workers: 4, lookahead: Lookahead::Fixed(1), ..Default::default() });
     same(run(&scan), expect(300 * 100, &[0], |_| true));
@@ -143,7 +143,7 @@ fn values_that_leaves_take_count_as_their_bytes() {
             let bytes = Need::Bytes(Span { object: METADATA, offset: g << 20, len: 1 << 20 });
             let dictionary = || Need::Value(Cell::new(vec![bytes.clone()], |_| Ok(Step::Ready((), 1 << 20))).erase());
             let inputs = smallvec![Need::Bytes(span(0, g * 100, 100)), if as_value { dictionary() } else { bytes.clone() }];
-            structure(vec![Plan::leaf(100, int(), Leaf { layout: 0, part: 0, inputs, likely: smallvec![], codec: Arc::clone(&codec) })])
+            structure(vec![Plan::leaf(100, Leaf { layout: 0, part: 0, inputs, likely: smallvec![], codec: Arc::clone(&codec) })])
         };
         let scan = open(concat((0..100).map(group).collect()), Setup { projection: vec![0], workers: 8, frozen: true, ..Default::default() });
         let (mut most, mut rows) = (0, 0);
@@ -181,11 +181,12 @@ fn ragged(rows: u64, columns: usize, built: &Arc<AtomicUsize>, spin: std::time::
             let from = if i == 0 { 0 } else { cuts[i - 1] };
             let mut page = leaf(&codec, field, from, cuts[i] - from);
             if zoned {
-                page.evidence = own(Cell::ready(zones(field, from, page.rows, page.rows)));
+                let rows = page.rows();
+                page = page.with_evidence(Evidence::zones(Cell::ready(zones(field, from, rows, rows))));
             }
             Ok(Arc::new(page))
         });
-        Plan::concat(int(), ends, children)
+        Plan::concat(int(), ends, children).unwrap()
     });
     structure(fields.collect())
 }
@@ -252,7 +253,7 @@ fn a_page_that_is_not_open_is_built_once() {
         let refine = Cell::new(vec![bytes], move |_| Ok(Step::Ready(Arc::new(leaf(&plain(), 0, ends[0], ends[1] - ends[0])), 8)));
         Ok(Arc::new(Plan::unopened(ends[1] - ends[0], int(), refine)))
     });
-    let plan = structure(vec![Plan::concat(int(), ends.into(), children)]);
+    let plan = structure(vec![Plan::concat(int(), ends.into(), children).unwrap()]);
     let scan = open(plan, Setup { projection: vec![0], workers: 8, lookahead: Lookahead::Fixed(1), ..Default::default() });
     assert_eq!(count(&scan).0, ends[1]);
     assert_eq!(built.load(SeqCst), 2);
@@ -306,7 +307,7 @@ fn metadata_on_its_way_counts_against_the_memory() {
     let group = |g: u64| {
         let table = Cell::new(vec![Need::Bytes(Span { object: METADATA, offset: g << 22, len })], move |_| Ok(Step::Ready(zones(0, g * 100, 100, 100), 8)));
         let mut plan = structure(vec![leaf(&plain(), 0, g * 100, 100)]);
-        plan.evidence = evidence(vec![(0, table)]);
+        plan = plan.with_evidence(evidence(vec![(0, table)]));
         plan
     };
     let resident: Lend = Arc::new(|span| (span.object != METADATA).then(|| answer(span)));
@@ -335,7 +336,7 @@ fn finished_empty_projections_bound_lookahead() {
             deleting(plan, Cell::new(vec![delete], |_| Ok(Step::Ready(RowSet::empty(), 0))))
         } else { plan }))
     });
-    let plan = Plan::concat(root(0), (1..=512).map(|i| i * rows).collect(), groups);
+    let plan = Plan::concat(root(0), (1..=512).map(|i| i * rows).collect(), groups).unwrap();
     let scan = open(plan, Setup { projection: vec![], ..Default::default() });
     let mut pending = vec![];
     for _ in 0..4096 {

@@ -3,20 +3,22 @@
 use std::any::Any;
 use std::fmt;
 use std::marker::PhantomData;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
+use std::panic::Location;
 use std::sync::Arc;
 
 use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
 use smallvec::SmallVec;
 use vortex_array::arrays::ChunkedArray;
-use vortex_array::dtype::DType;
+use vortex_array::dtype::{DType, Nullability};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 
 use crate::condition::ZoneTable;
+use crate::fields::Field;
 
 mod inputs;
 
@@ -156,19 +158,13 @@ pub(crate) struct Retained {
 /// Rows are addresses. They are dense in a node whose count is known. A node with no shape above the
 /// struct level may overstate its rows, and its refinement says how many there are. The addresses
 /// between that and what it stated hold none.
-#[non_exhaustive]
 pub struct Plan {
-    /// At most this many, if there is no shape.
-    pub rows: u64,
-    pub dtype: DType,
-    /// None when only `refine` can say more, such as an unopened file.
-    pub shape: Option<Shape>,
-    /// Covers this node's rows, and so its children before they exist.
-    pub evidence: Vec<Evidence>,
-    /// The same rows described more finely. The engine may use `shape` as it is, or do both.
-    pub refine: Option<Cell<Arc<Plan>>>,
-    /// Shared by what is below.
-    pub held: Vec<Arc<dyn AnyCell>>,
+    rows: u64,
+    dtype: DType,
+    shape: Shape,
+    evidence: Vec<Evidence>,
+    held: Vec<Arc<dyn AnyCell>>,
+    origin: &'static Location<'static>,
 }
 
 pub enum Shape {
@@ -179,7 +175,8 @@ pub enum Shape {
     /// is null means nothing. A field that is a struct has this shape too, and is never one leaf.
     /// `deletes` are rows that do not exist, which only the structs that hold whole rows can say.
     Struct { fields: Children, validity: Option<Arc<Plan>>, deletes: Option<Cell<RowSet>> },
-    Leaf(Leaf),
+    Leaf(Leaf, Option<Cell<Arc<Plan>>>),
+    Unopened(Cell<Arc<Plan>>),
 }
 
 /// Costs nothing until visited. Builds a plan on every call. The engine calls once for whatever uses a
@@ -189,15 +186,14 @@ pub struct Children(Arc<dyn Fn(usize) -> VortexResult<Arc<Plan>> + Send + Sync>)
 
 impl Children {
     pub fn new(get: impl Fn(usize) -> VortexResult<Arc<Plan>> + Send + Sync + 'static) -> Self { Self(Arc::new(get)) }
-    pub fn resident(children: Vec<Arc<Plan>>) -> Self { Self::new(move |i| Ok(Arc::clone(&children[i]))) }
-    pub fn get(&self, i: usize) -> VortexResult<Arc<Plan>> { (self.0)(i) }
+    pub fn resident(children: Vec<Arc<Plan>>) -> Self { Self::new(move |i| children.get(i).cloned().ok_or_else(|| vortex_err!("missing child {i}"))) }
 }
 
 /// The smallest unit worth reading on its own, such as a page.
 #[derive(Clone)]
 pub struct Leaf {
     /// Which piece of the codec's data this is.
-    pub part: u32,
+    pub(crate) part: u32,
     // One bit for each optional prefix, in the padding after part.
     pub(crate) layout: u32,
     pub(crate) inputs: SmallVec<[Need; 2]>,
@@ -212,7 +208,7 @@ pub type Opened = Value;
 /// Use [`Codec`] to implement a reader.
 #[doc(hidden)]
 pub trait ErasedCodec: Send + Sync {
-    fn output_type(&self) -> Option<DType> { None }
+    fn output_type(&self) -> DType;
     /// Work done once however many batches use the leaf, such as decompression. The engine holds
     /// the result until the last batch that needs it is done.
     fn open_erased(&self, part: u32, layout: u32, inputs: &Inputs) -> VortexResult<Step<Opened>>;
@@ -269,7 +265,7 @@ impl<'a, T: 'static> Run<'a, T> {
 }
 
 impl<C: Codec> ErasedCodec for C {
-    fn output_type(&self) -> Option<DType> { Some(self.dtype()) }
+    fn output_type(&self) -> DType { self.dtype() }
     fn open_erased(&self, part: u32, layout: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
         let bound = C::Inputs::bind(inputs.0, layout, &(), sealed::Key);
         Ok(match erase::<_, C::Inputs>(self.open(part, bound)?, inputs.0.len(), layout)? {
@@ -299,12 +295,15 @@ impl Leaf {
     }
 }
 
-struct Whole<F>(F);
+struct Whole<F> { read: F, dtype: DType, rows: u64 }
 
 impl<F> ErasedCodec for Whole<F>
 where F: Fn(&Inputs) -> VortexResult<ArrayRef> + Send + Sync + 'static {
+    fn output_type(&self) -> DType { self.dtype.clone() }
     fn open_erased(&self, _: u32, _: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
-        let array = (self.0)(inputs)?;
+        let array = (self.read)(inputs)?;
+        vortex_ensure!(array.len() as u64 == self.rows, "a whole array returned {} rows for {}", array.len(), self.rows);
+        vortex_ensure!(array.dtype() == &self.dtype, "a whole array returned {} for {}", array.dtype(), self.dtype);
         let weight = array.nbytes() as usize;
         Ok(Step::Ready(Arc::new(array), weight))
     }
@@ -330,6 +329,7 @@ pub type FieldPath = [FieldOrdinal];
 /// format's business. None if there is nothing for the field. Below a nullable struct they may count
 /// the values that a child holds where the struct is null.
 #[non_exhaustive]
+#[derive(Clone)]
 pub enum Evidence {
     Zones(Arc<dyn Fn(&FieldPath) -> Option<Cell<ZoneTable>> + Send + Sync>),
     /// Every non-null value of the field in these rows is among these, such as a dictionary that all
@@ -346,48 +346,64 @@ impl Evidence {
 }
 
 impl Plan {
-    fn new(rows: u64, dtype: DType, shape: Option<Shape>) -> Self {
-        Self { rows, dtype, shape, evidence: vec![], refine: None, held: vec![] }
+    #[track_caller]
+    fn new(rows: u64, dtype: DType, shape: Shape) -> Self {
+        Self { rows, dtype, shape, evidence: vec![], held: vec![], origin: Location::caller() }
     }
+
+    pub fn rows(&self) -> u64 { self.rows }
+    pub fn dtype(&self) -> &DType { &self.dtype }
+    pub fn shape(&self) -> &Shape { &self.shape }
+    pub fn evidence(&self) -> &[Evidence] { &self.evidence }
+    pub(crate) fn held(&self) -> &[Arc<dyn AnyCell>] { &self.held }
+    pub fn refinement(&self) -> Option<&Cell<Arc<Plan>>> {
+        match &self.shape {
+            Shape::Unopened(cell) | Shape::Leaf(_, Some(cell)) => Some(cell),
+            _ => None,
+        }
+    }
+
     /// Materialize the entire leaf once. Selection is relative to each slice.
+    #[track_caller]
     pub fn array<R: Requests + 'static>(
         rows: u64, dtype: DType, requests: R, read: impl Fn(Bound<'_, R>) -> VortexResult<ArrayRef> + Send + Sync + 'static,
     ) -> Self {
         let mut inputs = SmallVec::new();
         let (layout, shape) = requests.declare(&mut inputs);
-        let expected = dtype.clone();
-        let codec = Arc::new(Whole(move |inputs: &Inputs| {
-            let array = read(R::bind(inputs.0, layout, &shape, sealed::Key))?;
-            vortex_ensure!(array.len() as u64 == rows, "a whole array returned {} rows for {rows}", array.len());
-            vortex_ensure!(array.dtype() == &expected, "a whole array returned {} for {expected}", array.dtype());
-            Ok(array)
-        }));
-        Self::leaf(rows, dtype, Leaf { part: 0, inputs, layout, likely: SmallVec::new(), codec })
+        let read = move |inputs: &Inputs| read(R::bind(inputs.0, layout, &shape, sealed::Key));
+        let codec = Arc::new(Whole { read, dtype, rows });
+        Self::leaf(rows, Leaf { part: 0, inputs, layout, likely: SmallVec::new(), codec })
     }
 
-    pub fn leaf(rows: u64, dtype: DType, leaf: Leaf) -> Self {
-        if let Some(actual) = leaf.codec.output_type() && actual != dtype {
-            return Self::array(rows, dtype.clone(), Vec::<Span>::new(), move |_| {
-                vortex_bail!("a codec for {actual} was used for a leaf of type {dtype}")
-            });
-        }
-        Self::new(rows, dtype, Some(Shape::Leaf(leaf)))
+    #[track_caller]
+    pub fn leaf(rows: u64, leaf: Leaf) -> Self {
+        Self::new(rows, leaf.codec.output_type(), Shape::Leaf(leaf, None))
     }
-    /// Children in row order. `row_ends` are exclusive.
-    pub fn concat(dtype: DType, row_ends: Arc<[u64]>, children: Children) -> Self {
-        Self::new(row_ends.last().copied().unwrap_or(0), dtype, Some(Shape::Concat { row_ends, children }))
+
+    /// Children in row order. Row ends are exclusive. Empty children are allowed.
+    #[track_caller]
+    pub fn concat(dtype: DType, row_ends: Arc<[u64]>, children: Children) -> VortexResult<Self> {
+        vortex_ensure!(row_ends.is_sorted(), "descending concat ends at {}", Location::caller());
+        Ok(Self::new(row_ends.last().copied().unwrap_or(0), dtype, Shape::Concat { row_ends, children }))
     }
+
     /// `validity` is a column of non-null booleans over the same rows. `deletes` are local to these rows
     /// and apply even when no fields are requested.
+    #[track_caller]
     pub fn structure(rows: u64, dtype: DType, fields: Children, validity: Option<Arc<Plan>>, deletes: Option<Cell<RowSet>>) -> Self {
-        Self::new(rows, dtype, Some(Shape::Struct { fields, validity, deletes }))
+        Self::new(rows, dtype, Shape::Struct { fields, validity, deletes })
     }
     /// Nothing is known but the type until `refine` has been read. It has at most `rows_at_most` rows
     /// if this is above the struct level, and exactly as many below.
-    pub fn unopened(rows_at_most: u64, dtype: DType, refine: Cell<Arc<Plan>>) -> Self { Self::new(rows_at_most, dtype, None).with_refine(refine) }
+    #[track_caller]
+    pub fn unopened(rows_at_most: u64, dtype: DType, refine: Cell<Arc<Plan>>) -> Self { Self::new(rows_at_most, dtype, Shape::Unopened(refine)) }
 
     pub fn with_evidence(mut self, evidence: Evidence) -> Self { self.evidence.push(evidence); self }
-    pub fn with_refine(mut self, refine: Cell<Arc<Plan>>) -> Self { self.refine = Some(refine); self }
+    pub fn with_refine(mut self, refine: Cell<Arc<Plan>>) -> VortexResult<Self> {
+        let Shape::Leaf(_, finer) = &mut self.shape else { vortex_bail!("only a leaf can have an optional refinement at {}", self.origin) };
+        *finer = Some(refine);
+        Ok(self)
+    }
     /// Declares a cell that what is below this node shares.
     pub fn holding<T: Send + Sync + 'static>(mut self, cell: &Cell<T>) -> Self { self.held.push(cell.erase()); self }
 
@@ -402,25 +418,66 @@ impl Plan {
         self.evidence.iter().filter(|evidence| evidence.is_zones() == is_zones).nth(nth)
     }
 
-    pub(crate) fn field(&self, index: usize) -> VortexResult<Arc<Plan>> {
-        let Some(Shape::Struct { fields, .. }) = &self.shape else { vortex_bail!("only a struct has fields") };
-        let dtype = self.dtype.as_struct_fields_opt().and_then(|fields| fields.field_by_index(index))
-            .ok_or_else(|| vortex_err!("no field {index} in {}", self.dtype))?;
-        let child = fields.get(index)?;
-        vortex_ensure!(child.dtype == dtype, "field {index} has type {}, expected {dtype}", child.dtype);
-        vortex_ensure!(child.rows == self.rows, "column {index} has {} rows, not {}", child.rows, self.rows);
-        Ok(child)
+    /// Child by ordinal, for interpreters walking a struct or concat.
+    pub fn get(&self, index: usize) -> VortexResult<Arc<Plan>> {
+        self.indexed(index, 0)
     }
 
-    /// The child of a `Concat` that holds a row, and where it starts.
-    pub(crate) fn child(&self, row: u64) -> VortexResult<(Arc<Plan>, u64)> {
-        let Some(Shape::Concat { row_ends, children }) = &self.shape else { vortex_bail!("internal: only a concat has children by row") };
-        vortex_ensure!(row_ends.last().copied().unwrap_or(0) == self.rows, "children do not cover their parent");
+    fn indexed(&self, index: usize, depth: usize) -> VortexResult<Arc<Plan>> {
+        match &self.shape {
+            Shape::Struct { fields, .. } => {
+                let schema = self.dtype.as_struct_fields_opt().ok_or_else(|| vortex_err!("expected struct at {}", self.origin))?;
+                let dtype = schema.field_by_index(index).ok_or_else(|| vortex_err!("missing field {index} at {}", self.origin))?;
+                self.check((fields.0)(index), &dtype, self.rows..=self.rows, 1, format_args!("field {}", schema.names()[index]))
+            }
+            Shape::Concat { row_ends, children } => {
+                let end = *row_ends.get(index).ok_or_else(|| vortex_err!("missing child {index} at {}", self.origin))?;
+                let start = index.checked_sub(1).map_or(0, |i| row_ends[i]);
+                let rows = end - start;
+                self.check((children.0)(index), &self.dtype, rows..=rows, depth, format_args!("concat child {index} ({start}..{end})"))
+            }
+            _ => vortex_bail!("no child {index} at {}", self.origin),
+        }
+    }
+
+    /// The query has already bound the ordinal, name and type against the parent schema.
+    pub(crate) fn field(&self, field: &Field) -> VortexResult<Arc<Plan>> {
+        let Shape::Struct { fields, .. } = &self.shape else { vortex_bail!("expected struct at {}", self.origin) };
+        let index = field.path.last().unwrap().0;
+        self.check((fields.0)(index), &field.dtype, self.rows..=self.rows, 1, format_args!("field {}", field.name))
+    }
+
+    pub(crate) fn validity(&self) -> VortexResult<Arc<Plan>> {
+        let Shape::Struct { validity, .. } = &self.shape else { vortex_bail!("expected struct at {}", self.origin) };
+        let Some(child) = validity else { return Ok(crate::fields::all_valid(self.rows)) };
+        self.check(Ok(child.clone()), &DType::Bool(Nullability::NonNullable), self.rows..=self.rows, 1, "validity")
+    }
+
+    pub(crate) fn refined(&self, plan: Arc<Plan>, depth: usize) -> VortexResult<Arc<Plan>> {
+        let min = if depth == 0 && matches!(self.shape, Shape::Unopened(_)) { 0 } else { self.rows };
+        self.check(Ok(plan), &self.dtype, min..=self.rows, depth, "refinement")
+    }
+
+    fn check(&self, child: VortexResult<Arc<Plan>>, dtype: &DType, rows: RangeInclusive<u64>, depth: usize, edge: impl fmt::Display) -> VortexResult<Arc<Plan>> {
+        let node = child.map_err(|err| err.with_context(format!("{edge} at {}", self.origin)))?;
+        vortex_ensure!(rows.contains(&node.rows), "{edge} at {} has {} rows, expected {rows:?}", self.origin, node.rows);
+        vortex_ensure!(node.dtype == *dtype, "{edge} at {} has type {}, expected {dtype}", self.origin, node.dtype);
+        match &node.shape {
+            Shape::Struct { deletes, .. } => {
+                vortex_ensure!(dtype.is_struct(), "{edge} at {} has struct children for {dtype}", self.origin);
+                vortex_ensure!(depth == 0 || deletes.is_none(), "{edge} at {} has deletes below a struct field", self.origin);
+            }
+            Shape::Leaf(..) => vortex_ensure!(!dtype.is_struct(), "{edge} at {} has a leaf in place of a struct", self.origin),
+            _ => {}
+        }
+        Ok(node)
+    }
+
+    pub(crate) fn child(&self, row: u64, depth: usize) -> VortexResult<(Arc<Plan>, u64)> {
+        let Shape::Concat { row_ends, .. } = &self.shape else { vortex_bail!("expected concat at {}", self.origin) };
         let index = row_ends.partition_point(|&end| end <= row);
-        let start = index.checked_sub(1).map_or(0, |prev| row_ends[prev]);
-        let child = children.get(index)?;
-        vortex_ensure!(child.dtype == self.dtype, "child {index} has type {}, expected {}", child.dtype, self.dtype);
-        vortex_ensure!(child.rows == row_ends[index] - start, "child {index} has {} rows, not {}", child.rows, row_ends[index] - start);
+        let child = self.indexed(index, depth)?;
+        let start = row_ends[index] - child.rows;
         Ok((child, start))
     }
 }
@@ -448,7 +505,7 @@ impl Directory {
     pub fn lazy(dtype: DType, files: usize, footer: impl Fn(usize) -> Cell<Arc<Plan>> + Send + Sync + 'static) -> Plan {
         let (row_ends, child) = (Self::row_ends(files), dtype.clone());
         let children = Children::new(move |file| Ok(Arc::new(Plan::unopened(Self::STRIDE, child.clone(), footer(file)))));
-        Plan::concat(dtype, row_ends, children)
+        Plan::new(files as u64 * Self::STRIDE, dtype, Shape::Concat { row_ends, children })
     }
 
     pub fn row_ends(files: usize) -> Arc<[u64]> {
@@ -463,11 +520,11 @@ impl Directory {
 impl fmt::Debug for Plan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let shape = match &self.shape {
-            None => "Unopened".to_string(),
-            Some(Shape::Concat { row_ends, .. }) => format!("Concat({})", row_ends.len()),
-            Some(Shape::Struct { .. }) => "Struct".to_string(),
-            Some(Shape::Leaf(leaf)) => format!("Leaf({})", leaf.part),
+            Shape::Unopened(_) => "Unopened".to_string(),
+            Shape::Concat { row_ends, .. } => format!("Concat({})", row_ends.len()),
+            Shape::Struct { .. } => "Struct".to_string(),
+            Shape::Leaf(leaf, _) => format!("Leaf({})", leaf.part),
         };
-        write!(f, "{shape}[{} rows, {} evidence{}]", self.rows, self.evidence.len(), if self.refine.is_some() { ", refinable" } else { "" })
+        write!(f, "{shape}[{} rows, {} evidence{}]", self.rows, self.evidence.len(), if self.refinement().is_some() { ", refinable" } else { "" })
     }
 }

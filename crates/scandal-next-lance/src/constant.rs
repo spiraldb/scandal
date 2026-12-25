@@ -108,7 +108,7 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &ConstantLayout) -> V
     let strategy = DefaultDecompressionStrategy::default();
     let encoding = levels.and(layout.def_compression.as_ref()).map(|encoding| strategy.create_block_decompressor(encoding)).transpose().map_err(external)?;
     let codec = Arc::new(Constant { pages: pages.clone(), rows: page.num_rows, encoding });
-    let plan = Plan::leaf(page.num_rows, pages.dtype.clone(), codec.leaf(0, (levels, value.clone())));
+    let plan = Plan::leaf(page.num_rows, codec.leaf(0, (levels, value.clone())));
     Ok(match value {
         Some(value) => plan.with_evidence(Evidence::values(value)),
         None => plan,

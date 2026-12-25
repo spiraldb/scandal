@@ -97,7 +97,7 @@ impl Column {
             row_ends.push(segment.row_start + segment.tuple_count);
             leaves.push(Arc::new(if segment.overflow_blocks.is_empty() {
                 let leaf = column.leaf(part as u32, inputs);
-                Plan::leaf(segment.tuple_count, column.dtype().clone(), leaf)
+                Plan::leaf(segment.tuple_count, leaf)
             } else {
                 Plan::unopened(segment.tuple_count, column.dtype().clone(), overflow::refine(&column, part, inputs))
             }));
@@ -105,7 +105,7 @@ impl Column {
         if leaves.len() == 1 {
             return Ok(leaves.remove(0));
         }
-        let plan = Plan::concat(column.dtype().clone(), row_ends.into(), Children::resident(leaves));
+        let plan = Plan::concat(column.dtype().clone(), row_ends.into(), Children::resident(leaves))?;
         Ok(Arc::new(shared.values().fold(plan, Plan::holding)))
     }
 

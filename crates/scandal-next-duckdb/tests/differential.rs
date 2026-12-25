@@ -205,7 +205,7 @@ fn scan(rng: &mut Rng, file: &Bytes, filter: Option<&Expression>, projection: &[
 
 fn drain(rng: &mut Rng, plan: Arc<Plan>, file: &Bytes, filter: Option<&Expression>, projection: &[usize], session: &VortexSession) -> VortexResult<Scanned> {
     let query = Query {
-        filter: filter.map(|filter| filter.bind(&plan.dtype)).transpose()?,
+        filter: filter.map(|filter| filter.bind(plan.dtype())).transpose()?,
         projection: projection.iter().map(|&field| FieldOrdinal(field).into()).collect(),
         ordered: true,
         wanted: Wanted::All,
@@ -301,13 +301,12 @@ fn metadata_is_read_only_for_what_is_asked() {
     let file = Bytes::from(std::fs::read(dir.path().join("f.duckdb")).unwrap());
     let session = scandal::session::new_scan_session();
     let (plan, opening) = load(&scandal_next_duckdb::open(0, "t", &session), &file, &session).unwrap();
-    let Some(Shape::Concat { children, row_ends }) = &plan.shape else { panic!("{plan:?}") };
+    let Shape::Concat { row_ends, .. } = plan.shape() else { panic!("{plan:?}") };
     let (mut one, mut all) = (0, 0);
     for group in 0..row_ends.len() {
-        let group = children.get(group).unwrap();
-        let Some(Shape::Struct { fields, .. }) = &group.shape else { panic!("{group:?}") };
+        let group = plan.get(group).unwrap();
         for column in 0..300 {
-            let (_, read) = load(fields.get(column).unwrap().refine.as_ref().unwrap(), &file, &session).unwrap();
+            let (_, read) = load(group.get(column).unwrap().refinement().unwrap(), &file, &session).unwrap();
             all += read;
             one += if column == 7 { read } else { 0 };
         }
@@ -364,10 +363,10 @@ fn two_tables_of_one_file_are_apart() {
     duckdb(dir.path(), &format!("ATTACH 'f.duckdb' AS f; CREATE TABLE f.\"{}\" AS SELECT 1 AS a; CREATE TABLE f.\"{}\" AS SELECT 2 AS a;", names[0], names[1]));
     let file = Bytes::from(std::fs::read(dir.path().join("f.duckdb")).unwrap());
     let session = scandal::session::new_scan_session();
-    let dtype = load(&scandal_next_duckdb::open(0, names[0], &session), &file, &session).unwrap().0.dtype.clone();
+    let dtype = load(&scandal_next_duckdb::open(0, names[0], &session), &file, &session).unwrap().0.dtype().clone();
     let tables = names.map(|name| Arc::new(Plan::unopened(1, dtype.clone(), scandal_next_duckdb::open(0, name, &session))));
-    let plan = Plan::concat(dtype, [1, 2].into(), Children::resident(tables.to_vec()));
-    let plan = tables.iter().fold(plan, |plan, table| plan.holding(table.refine.as_ref().unwrap()));
+    let plan = Plan::concat(dtype, [1, 2].into(), Children::resident(tables.to_vec())).unwrap();
+    let plan = tables.iter().fold(plan, |plan, table| plan.holding(table.refinement().unwrap()));
     let scanned = drain(&mut Rng(0), Arc::new(plan), &file, None, &[0], &session).unwrap();
     let values: Vec<i32> = scanned.batches.into_iter().flat_map(|batch| {
         arrow(batch, &session).as_struct().column(0).as_primitive::<arrow_array::types::Int32Type>().values().to_vec()

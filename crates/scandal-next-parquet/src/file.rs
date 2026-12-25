@@ -89,7 +89,7 @@ impl File {
     pub(crate) fn plan(self: Arc<Self>) -> VortexResult<Plan> {
         let groups = self.clone();
         let children = Children::new(move |group| Ok(groups.group(group)));
-        let plan = Plan::concat(self.dtype.clone(), self.row_ends.clone(), children);
+        let plan = Plan::concat(self.dtype.clone(), self.row_ends.clone(), children)?;
         Ok(plan.with_evidence(Evidence::Zones(Arc::new(move |path| self.zones(root_field(path)?)))))
     }
 
@@ -131,7 +131,7 @@ fn column_chunk(footer: &Arc<Footer>, group: usize, field: usize, leaf: usize, d
     let index = pages::index(&chunk)?;
     let refine = index.as_ref().filter(|_| chunk.has_page_decoder()).map(|index| pages::refine(&chunk, index));
     let mut plan = chunk.holding(match (chunk.whole(), refine) {
-        (Ok(plan), Some(refine)) => plan.with_refine(refine),
+        (Ok(plan), Some(refine)) => plan.with_refine(refine)?,
         // Too large for one read.
         (Err(_), Some(refine)) => Plan::unopened(chunk.rows, chunk.output.clone(), refine),
         (whole, None) => whole?,
@@ -141,7 +141,8 @@ fn column_chunk(footer: &Arc<Footer>, group: usize, field: usize, leaf: usize, d
     }
     if chunk.dtype == chunk.output {
         let page_zones = index.as_ref().map(|index| stats::pages(&chunk, FieldOrdinal(field), index)).transpose()?.flatten();
-        plan.evidence = page_zones.map(Evidence::zones).into_iter().chain(chunk.values().map(Evidence::values)).collect();
+        if let Some(zones) = page_zones { plan = plan.with_evidence(Evidence::zones(zones)); }
+        if let Some(values) = chunk.values() { plan = plan.with_evidence(Evidence::values(values)); }
     }
     Ok(plan)
 }

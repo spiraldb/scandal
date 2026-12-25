@@ -154,15 +154,14 @@ fn directory(files: usize, ordered: bool, limit: Option<u64>, filter: Option<i64
     let count = Arc::clone(&built);
     let parsed = Arc::clone(&footers);
     let dtype = root.clone();
-    let column = int.clone();
     let mut plan = Directory::lazy(root.clone(), files, move |file| {
         count.fetch_add(1, Relaxed);
         let object = file as u32;
-        let (root, int, footers, codec) = (dtype.clone(), column.clone(), Arc::clone(&parsed), Arc::clone(&codec));
+        let (root, footers, codec) = (dtype.clone(), Arc::clone(&parsed), Arc::clone(&codec));
         Shared::read(Span { object, offset: 1 << 20, len: 1000 }, move |_| {
             footers.fetch_add(1, Relaxed);
             let leaf = codec.leaf(0, Span { object, offset: 0, len: 80 });
-            let leaf = Arc::new(Plan::leaf(10, int.clone(), leaf));
+            let leaf = Arc::new(Plan::leaf(10, leaf));
             Ok(Step::Ready(Arc::new(Plan::structure(10, root.clone(), Children::resident(vec![leaf]), None, None)), 1000))
         })
     });

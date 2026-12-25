@@ -19,7 +19,7 @@ fn resident_evidence_applies_when_other_evidence_is_not_worth_reading() {
         let start = g * 1000;
         let mut plan = structure(vec![leaf(&codec, 0, start, 1000), leaf(&codec, 1, start, 1000)]);
         let costly = Cell::new(vec![metadata(g << 24, 1 << 20)], move |_| Ok(Step::Ready(zones(1, start, 1000, 1000), 8)));
-        plan.evidence = evidence(vec![(0, Cell::ready(zones(0, start, 1000, 1000))), (1, costly)]);
+        plan = plan.with_evidence(evidence(vec![(0, Cell::ready(zones(0, start, 1000, 1000))), (1, costly)]));
         plan
     };
     let filter = and(lt(col("a"), 1000), lt(col("b"), 5));
@@ -34,11 +34,10 @@ fn resident_evidence_applies_when_other_evidence_is_not_worth_reading() {
 #[test]
 fn a_column_that_only_a_proven_condition_reads_is_not_opened() {
     let inner = plain();
-    let mut plan = structure(vec![leaf(&inner, 0, 0, 1000), leaf(&inner, 1, 0, 1000)]);
     let unopened = Plan::unopened(1000, int(), Cell::new(vec![metadata(0, 4096)], move |_| Ok(Step::Ready(Arc::new(leaf(&inner, 0, 0, 1000)), 8))));
     let fields = vec![Arc::new(unopened), Arc::new(leaf(&plain(), 1, 0, 1000))];
-    plan.shape = Some(Shape::Struct { fields: Children::resident(fields), validity: None, deletes: None });
-    plan.evidence = evidence(vec![(0, Cell::ready(zones(0, 0, 1000, 1000)))]);
+    let mut plan = Plan::structure(1000, root(2), Children::resident(fields), None, None);
+    plan = plan.with_evidence(evidence(vec![(0, Cell::ready(zones(0, 0, 1000, 1000)))]));
     let (rows, reads) = traced(&open(plan, Setup { filter: Some(gte(col("a"), 0)), projection: vec![1], ..Default::default() }));
     same(rows, expect(1000, &[1], |_| true));
     assert!(reads.iter().all(|span| span.object == 1), "{reads:?}");
@@ -56,7 +55,7 @@ fn evidence_made_of_what_leaves_read_is_free() {
             if shared {
                 inputs.push(Need::Value(dictionary.erase()));
             }
-            let column = Plan::leaf(1000, int(), Leaf { layout: 0, part: 0, inputs, likely: smallvec![], codec: Arc::clone(&codec) });
+            let column = Plan::leaf(1000, Leaf { layout: 0, part: 0, inputs, likely: smallvec![], codec: Arc::clone(&codec) });
             let values = Cell::new(vec![Need::Value(dictionary.erase())], move |_| Ok(Step::Ready(PrimitiveArray::from_iter([g as i64 * 1000]).into_array(), 8)));
             structure(vec![column.with_evidence(Evidence::values(values))])
         };
@@ -74,20 +73,19 @@ fn evidence_made_of_what_leaves_read_is_free() {
 /// and then the column is not read.
 #[test]
 fn null_counts_above_help_values_below() {
-    let dtype = DType::Struct(StructFields::new(FieldNames::from(["a", "b"]), vec![int().as_nullable(), int()]), Nullability::NonNullable);
     let codec = plain();
     let group = |g: u64| {
-        let mut a = leaf(&codec, 0, g * 100, 100);
-        a.dtype = int().as_nullable();
-        let mut plan = structure(vec![a, leaf(&codec, 1, g * 100, 100)]);
-        plan.dtype = dtype.clone();
+        let a = Plan::array(100, int().as_nullable(), span(0, g * 100, 100), |bytes| {
+            Ok(PrimitiveArray::from_option_iter(bytes.chunks_exact(8).map(|b| Some(i64::from_le_bytes(b.try_into().unwrap())))).into_array())
+        });
+        let plan = structure(vec![a, leaf(&codec, 1, g * 100, 100)]);
         let values = Cell::ready(PrimitiveArray::from_option_iter((g * 100..g * 100 + 100).map(|v| Some(v as i64))).into_array());
         plan.with_evidence(Evidence::Values(Arc::new(move |path| (path == [FieldOrdinal(0)]).then(|| values.clone()))))
     };
     let counts = |nulls| Zone { null_count: nulls, ..Default::default() };
     let table = ZoneTable::from_zones(int(), vec![100, 200, 300].into(), &[counts(Some(0)), counts(None), counts(Some(1))], &mut ExecutionCtx::new(session())).unwrap();
     let mut plan = concat((0..3).map(group).collect());
-    plan.evidence = evidence(vec![(0, Cell::ready(table))]);
+    plan = plan.with_evidence(evidence(vec![(0, Cell::ready(table))]));
     let (rows, reads) = traced(&open(plan, Setup { filter: Some(gte(col("a"), 0)), projection: vec![1], ..Default::default() }));
     same(rows, expect(300, &[1], |_| true));
     let mut read: Vec<_> = reads.iter().filter(|span| span.object == 0).map(|span| (span.offset, span.len)).collect();
@@ -117,7 +115,7 @@ fn a_gap_is_read_only_where_a_round_trip_costs_more() {
     let reads = |latency_ns| {
         let mut plan = structure(vec![staggered(&plain(), 1, 0, 8000, 2000, 4000)]);
         let table = ZoneTable::from_zones(int(), vec![2000, 6000, 8000].into(), &[zone(1, 1), zone(0, 0), zone(1, 1)], &mut ExecutionCtx::new(session())).unwrap();
-        plan.evidence = evidence(vec![(0, Cell::ready(table))]);
+        plan = plan.with_evidence(evidence(vec![(0, Cell::ready(table))]));
         let link = LinkEstimate { latency_ns, bytes_per_s: 1_000_000_000 };
         let scan = open(plan, Setup { filter: Some(gte(col("a"), 1)), projection: vec![0], link, ..Default::default() });
         scan.until_idle();
@@ -143,7 +141,7 @@ fn zones_past_the_end_of_a_node_say_nothing_about_the_next() {
     // Rows 0..100 hold 0..=-99, and rows past the end of the chunk say 500.
     let long = ZoneTable::from_zones(int(), vec![100, 200].into(), &[zone(-99, 0), zone(500, 500)], &mut ExecutionCtx::new(session())).unwrap();
     let mut first = leaf(&codec, 2, 0, 100);
-    first.evidence = own(Cell::ready(long));
+    first = first.with_evidence(Evidence::zones(Cell::ready(long)));
     // One leaf of `a` covers both chunks, so one batch does too.
     let plan = structure(vec![leaf(&codec, 0, 0, 200), leaf(&codec, 1, 0, 200), concat(vec![first, leaf(&codec, 2, 100, 100)])]);
     let bound = Arc::new(AtomicI64::new(1000));
@@ -162,10 +160,10 @@ fn evidence_that_fails_to_evaluate_decides_nothing() {
     let one = Zone { min: Some(0_i32.into()), upper: Some(InclusiveUpper(0_i32.into())), null_count: Some(0), ..Default::default() };
     let table = Cell::ready(ZoneTable::from_zones(short, vec![100].into(), &[one], &mut ExecutionCtx::new(session())).unwrap());
     let values = Cell::ready(PrimitiveArray::from_iter([0_i32]).into_array());
-    let wrong = [own(table), vec![Evidence::values(values)]];
+    let wrong = [Evidence::zones(table), Evidence::values(values)];
     for (evidence, live) in wrong.into_iter().zip([true, false]) {
         let mut column = leaf(&plain(), 0, 0, 100);
-        column.evidence = evidence;
+        column = column.with_evidence(evidence);
         let bound = Arc::new(AtomicI64::new(90));
         let below = Arc::clone(&bound);
         let setup = if live {
@@ -221,7 +219,7 @@ fn a_chunk_that_describes_itself() {
         Plan::unopened(1000, int(), Cell::read(bytes, move |_| {
             let codec = Arc::new(Slice);
             let page = |part| codec.leaf(part, again.clone());
-            Ok(Step::Ready(Arc::new(concat((0..10).map(|part| Plan::leaf(100, int(), page(part))).collect())), 8))
+            Ok(Step::Ready(Arc::new(concat((0..10).map(|part| Plan::leaf(100, page(part))).collect())), 8))
         }))
     };
     let codec = plain();
@@ -254,7 +252,7 @@ fn split_leaves_pruned_children_unbuilt() {
             assert_ne!(i, 2, "built a pruned child");
             Ok(Arc::new(leaf(&plain(), 0, i as u64 * 32768, 32768)))
         });
-        let column = Plan::concat(int(), (1..=4).map(|i| i * 32768).collect(), children);
+        let column = Plan::concat(int(), (1..=4).map(|i| i * 32768).collect(), children).unwrap();
         let plan = deleting(structure(vec![column]), Cell::ready(RowSet::from_range(65536..end)));
         let scan = open(plan, Setup { projection: vec![0], workers: 2, lookahead: Lookahead::Fixed(1), ..Default::default() });
         same(run(&scan), expect(131072, &[0], |row| !(65536..end).contains(&row)));
@@ -273,7 +271,7 @@ fn chunk_deletes_without_field_reads() {
             };
             deleting(group, deletes)
         }).collect());
-        plan.evidence = evidence(vec![(0, Cell::ready(zones(0, 0, 200, 100)))]);
+        plan = plan.with_evidence(evidence(vec![(0, Cell::ready(zones(0, 0, 200, 100)))]));
         let scan = open(plan, Setup { projection: vec![], filter, ..Default::default() });
         assert_eq!(run(&scan).len(), 180);
         assert_eq!(scan.stats().bytes_read, 8, "only the deferred deletes");
@@ -283,6 +281,7 @@ fn chunk_deletes_without_field_reads() {
 struct NeedsDictionary;
 
 impl ErasedCodec for NeedsDictionary {
+    fn output_type(&self) -> DType { int() }
     fn open_erased(&self, part: u32, _: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
         if inputs.0.len() == 1 {
             return Ok(Step::More(vec![metadata(0, 8)]));
@@ -308,7 +307,7 @@ fn projection_wait_after_filter_compacts() {
 #[test]
 fn nested_deletes_are_an_error_even_if_they_clear_the_column() {
     let nested = deleting(structure(vec![leaf(&plain(), 0, 0, 10)]), Cell::ready(RowSet::from_range(0..10)));
-    let dtype = DType::Struct(StructFields::new(FieldNames::from(["a"]), vec![nested.dtype.clone()]), Nullability::NonNullable);
+    let dtype = DType::Struct(StructFields::new(FieldNames::from(["a"]), vec![nested.dtype().clone()]), Nullability::NonNullable);
     let plan = Plan::structure(10, dtype, Children::resident(vec![Arc::new(nested)]), None, None);
     let scan = open(plan, Setup { projection: vec![0], ..Default::default() });
     assert!(drain(&scan, |_| false).unwrap_err().to_string().contains("deletes"));
@@ -322,13 +321,14 @@ fn tables_made_of_the_same_bytes_are_apart() {
     /// Leaves whose values are known. The part says which.
     struct Known(Vec<Vec<i64>>);
     impl ErasedCodec for Known {
+        fn output_type(&self) -> DType { int() }
         fn open_erased(&self, part: u32, _: u32, _: &Inputs) -> VortexResult<Step<Opened>> { Ok(Step::Ready(Arc::new(self.0[part as usize].clone()), 8)) }
         fn decode_erased(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> { Plain::default().decode_erased(run, ctx) }
     }
     let column = |parts: &[&[i64]]| -> Vec<Plan> {
         let codec: Arc<dyn ErasedCodec> = Arc::new(Known(parts.iter().map(|part| part.to_vec()).collect()));
         let leaf = |part: usize| Leaf { layout: 0, part: part as u32, inputs: smallvec![], likely: smallvec![], codec: Arc::clone(&codec) };
-        (0..parts.len()).map(|part| Plan::leaf(parts[part].len() as u64, int(), leaf(part))).collect()
+        (0..parts.len()).map(|part| Plan::leaf(parts[part].len() as u64, leaf(part))).collect()
     };
     let table = |ends: &[u64], values: &[i64]| -> Cell<ZoneTable> {
         let (ends, values): (Arc<[u64]>, Vec<i64>) = (ends.into(), values.to_vec());
@@ -339,17 +339,17 @@ fn tables_made_of_the_same_bytes_are_apart() {
     };
 
     let mut child = column(&[&[0, 0, 7]]).remove(0);
-    child.evidence = own(table(&[1, 2, 3], &[0, 0, 7]));
+    child = child.with_evidence(Evidence::zones(table(&[1, 2, 3], &[0, 0, 7])));
     let [first, last]: [Plan; 2] = column(&[&[0, 0], &[7]]).try_into().unwrap();
     let mut outer = concat(vec![first, child, last]);
-    outer.evidence = own(table(&[2, 4, 6], &[0, 0, 7]));
+    outer = outer.with_evidence(Evidence::zones(table(&[2, 4, 6], &[0, 0, 7])));
     let seven = |name| compare(CompareOperator::Eq, col(name), lit(7_i64));
     let scan = open(structure(vec![outer]), Setup { filter: Some(seven("a")), projection: vec![0], ..Default::default() });
     same(run(&scan), vec![vec![7], vec![7]]);
 
     let columns = [&[0, 0, 7], &[0, 7, 7]].map(|values| column(&[values]).remove(0));
     let mut group = structure(columns.into());
-    group.evidence = evidence(vec![(0, table(&[2, 3], &[0, 7])), (1, table(&[1, 3], &[0, 7]))]);
+    group = group.with_evidence(evidence(vec![(0, table(&[2, 3], &[0, 7])), (1, table(&[1, 3], &[0, 7]))]));
     let filter = and(compare(CompareOperator::Eq, col("a"), lit(0_i64)), seven("b"));
     let scan = open(group, Setup { filter: Some(filter), projection: vec![0, 1], ..Default::default() });
     same(run(&scan), vec![vec![0, 7]]);
@@ -358,7 +358,7 @@ fn tables_made_of_the_same_bytes_are_apart() {
 #[test]
 fn ledger_counts_only_candidates() {
     let mut child = structure(vec![leaf(&plain(), 0, 0, 100)]);
-    child.evidence = evidence(vec![(0, Cell::ready(zones(0, 0, 100, 50)))]);
+    child = child.with_evidence(evidence(vec![(0, Cell::ready(zones(0, 0, 100, 50)))]));
     let plan = concat(vec![deleting(child, Cell::ready(RowSet::from_range(10..90)))]);
     let scan = open(plan, Setup { filter: Some(lt(col("a"), 50)), projection: vec![0], ..Default::default() });
     assert_eq!(run(&scan).len(), 10);
@@ -370,7 +370,7 @@ fn ledger_counts_only_candidates() {
 fn ledger_ignores_directory_padding() {
     let mut plan = Directory::plan(root(1), vec![Cell::ready(Arc::new(structure(vec![leaf(&plain(), 0, 0, 10)])))]);
     let table = ZoneTable::from_zones(int(), Directory::row_ends(1), &[zone(0, 9)], &mut ExecutionCtx::new(session())).unwrap();
-    plan.evidence = evidence(vec![(0, Cell::ready(table))]);
+    plan = plan.with_evidence(evidence(vec![(0, Cell::ready(table))]));
     let scan = open(plan, Setup { filter: Some(lt(col("a"), 50)), projection: vec![0], ..Default::default() });
     assert_eq!(run(&scan).len(), 10);
     assert_eq!(scan.expected(crate::condition::ConditionId(0), crate::ledger::Kind::TreeZones), 0.25);
@@ -390,7 +390,7 @@ fn ledger_weights_exact_counts_in_full() {
 #[test]
 fn ledger_counts_sparse_column_candidates() {
     let mut column = leaf(&plain(), 0, 0, 100);
-    column.evidence = own(Cell::ready(zones(0, 0, 100, 50)));
+    column = column.with_evidence(Evidence::zones(Cell::ready(zones(0, 0, 100, 50))));
     let plan = deleting(structure(vec![column]), Cell::ready(RowSet::from_range(10..80)));
     let scan = open(plan, Setup { filter: Some(lt(col("a"), 50)), projection: vec![0], ..Default::default() });
     assert_eq!(run(&scan).len(), 10);
@@ -401,15 +401,14 @@ fn ledger_counts_sparse_column_candidates() {
 #[test]
 fn failed_zones_cannot_rule_out_nulls_for_a_dictionary() {
     let codec = Arc::new(Plain { null_zero: true, ..Default::default() });
-    let a = Plan::leaf(2, int().as_nullable(), codec.leaf(0, span(0, 0, 2)));
+    let a = Plan::leaf(2, codec.leaf(0, span(0, 0, 2)));
     let mut plan = structure(vec![a, leaf(&plain(), 1, 0, 2)]);
-    plan.dtype = DType::Struct(StructFields::new(FieldNames::from(["a", "b"]), vec![int().as_nullable(), int()]), Nullability::NonNullable);
     let wrong = DType::Primitive(PType::I32, Nullability::NonNullable);
     let zone = Zone { null_count: Some(0), ..Default::default() };
     let table = ZoneTable::from_zones(wrong, vec![2].into(), &[zone], &mut ExecutionCtx::new(session())).unwrap();
-    plan.evidence = evidence(vec![(0, Cell::ready(table))]);
+    plan = plan.with_evidence(evidence(vec![(0, Cell::ready(table))]));
     let values = Cell::ready(PrimitiveArray::from_option_iter([Some(1_i64)]).into_array());
-    plan.evidence.push(Evidence::Values(Arc::new(move |path| (path == [FieldOrdinal(0)]).then(|| values.clone()))));
+    plan = plan.with_evidence(Evidence::Values(Arc::new(move |path| (path == [FieldOrdinal(0)]).then(|| values.clone()))));
     let scan = open(plan, Setup { filter: Some(is_null(col("a"))), projection: vec![1], ..Default::default() });
     same(run(&scan), expect(2, &[1], |row| row == 0));
 }
@@ -419,7 +418,7 @@ fn evidence_is_not_read_for_advice_before_it_has_a_bound() {
     for (value, metadata_reads) in [(None, 0), (Some(-1), 1)] {
         let mut plan = flat(0, 100_000, [100_000; 3], false);
         let table = Cell::new(vec![metadata(0, 100)], |_| Ok(Step::Ready(zones(0, 0, 100_000, 100_000), 8)));
-        plan.evidence = evidence(vec![(0, table)]);
+        plan = plan.with_evidence(evidence(vec![(0, table)]));
         let bound = dynamic(CompareOperator::Lt, move || value.map(|value: i64| value.into()), int(), true, col("a"));
         let (rows, reads) = traced(&open(plan, Setup { advice: vec![bound], projection: vec![1], ..Default::default() }));
         assert_eq!(rows.len(), if value.is_some() { 0 } else { 100_000 });
@@ -440,7 +439,7 @@ fn what_evidence_was_made_from_stays_for_the_field() {
     };
     let (tables, fields): (Vec<_>, Vec<_>) = (0..3).map(made).unzip();
     let mut plan = structure(fields);
-    plan.evidence = evidence(tables.into_iter().enumerate().collect());
+    plan = plan.with_evidence(evidence(tables.into_iter().enumerate().collect()));
     let filter = and(lt(col("a"), 500), and(lt(col("b"), 5), lt(col("c"), 0)));
     let scan = open(plan, Setup { filter: Some(filter), memory: 1, ..Default::default() });
     same(run(&scan), expect(rows, &[0, 1, 2], |row| row < 500 && row > 0 && row % 10 < 5));
@@ -497,8 +496,8 @@ fn a_batch_is_withdrawn_when_tables_exclude_it_together() {
         let starts = [(1 << 20) + g * 50, g * 50];
         let table = starts.map(|start| zone(start as i64, start as i64 + 49));
         let table = ZoneTable::from_zones(int(), vec![50, 100].into(), &table, &mut ExecutionCtx::new(session())).unwrap();
-        let mut column = Plan::concat(int(), vec![50, 100].into(), Children::resident(starts.map(|start| Arc::new(leaf(&plain(), 0, start, 50))).into()));
-        column.evidence = own(Cell::ready(table));
+        let mut column = Plan::concat(int(), vec![50, 100].into(), Children::resident(starts.map(|start| Arc::new(leaf(&plain(), 0, start, 50))).into())).unwrap();
+        column = column.with_evidence(Evidence::zones(Cell::ready(table)));
         structure(vec![column])
     };
     let scan = open(concat((0..4000).map(group).collect()), Setup { advice: vec![advice], projection: vec![0], lookahead: Lookahead::Fixed(1), ..Default::default() });

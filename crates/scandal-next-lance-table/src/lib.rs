@@ -91,7 +91,7 @@ impl Table {
     /// A column expression for use in a scan condition.
     pub fn column(&self, id: i32) -> VortexResult<Expression> {
         let index = self.ordinal(id)?;
-        let name = self.plan.dtype.as_struct_fields_opt().and_then(|s| s.field_name(index).cloned())
+        let name = self.plan.dtype().as_struct_fields_opt().and_then(|s| s.field_name(index).cloned())
             .ok_or_else(|| vortex_err!("no name for Lance field {id}"))?;
         Ok(col(name))
     }

@@ -131,8 +131,8 @@ pub struct Holds { slots: Mutex<SmallVec<[Arc<Slot>; 2]>>, _above: Option<Arc<Ho
 impl Holds {
     /// Of a node, which has its own only if it says anything about cells.
     pub fn below(above: &Option<Arc<Self>>, plan: &Plan) -> Option<Arc<Self>> {
-        let deletes = matches!(&plan.shape, Some(Shape::Struct { deletes: Some(_), .. }));
-        if plan.held.is_empty() && plan.evidence.is_empty() && plan.refine.is_none() && !deletes {
+        let deletes = matches!(plan.shape(), Shape::Struct { deletes: Some(_), .. });
+        if plan.held().is_empty() && plan.evidence().is_empty() && plan.refinement().is_none() && !deletes {
             return above.clone();
         }
         Some(Arc::new(Self { slots: Mutex::default(), _above: above.clone() }))
@@ -617,7 +617,7 @@ impl Drop for Slot {
 
 impl Source {
     pub fn leaf(&self) -> Option<&Leaf> {
-        match self { Source::Leaf { node, .. } => match &node.shape { Some(Shape::Leaf(leaf)) => Some(leaf), _ => None }, Source::Cell(_) => None }
+        match self { Source::Leaf { node, .. } => match node.shape() { Shape::Leaf(leaf, _) => Some(leaf), _ => None }, Source::Cell(_) => None }
     }
     /// What it needs, and what it will probably need next.
     fn needs(&self) -> (&[Need], &[Need]) {

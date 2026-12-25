@@ -45,8 +45,8 @@ pub fn open(case: &Case, disk: &Disk, session: &VortexSession) -> VortexResult<N
     let plan = Arc::clone(&*loading.scan.value(&root).ok_or_else(|| vortex_err!("a table was loaded and is gone"))?);
     let query = || -> VortexResult<Query> {
         Ok(Query {
-            filter: case.filter(&plan.dtype, session)?,
-            projection: case.columns(&plan.dtype)?.into_iter().map(|field| FieldOrdinal(field).into()).collect(),
+            filter: case.filter(plan.dtype(), session)?,
+            projection: case.columns(plan.dtype())?.into_iter().map(|field| FieldOrdinal(field).into()).collect(),
             ordered: false,
             wanted: Wanted::All,
         })

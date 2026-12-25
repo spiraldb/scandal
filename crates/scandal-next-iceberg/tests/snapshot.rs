@@ -26,9 +26,9 @@ struct ResultSet {
 fn scan(table: &Table, filter: Option<Expression>, project: bool) -> VortexResult<ResultSet> {
     let session = new_scan_session();
     let plan = table.plan(&session)?;
-    let schema = session.arrow().to_arrow_schema(&plan.dtype)?;
+    let schema = session.arrow().to_arrow_schema(plan.dtype())?;
     let target = Field::new("", DataType::Struct(schema.fields().clone()), false);
-    let filter = filter.map(|expr| expr.bind(&plan.dtype)).transpose()?;
+    let filter = filter.map(|expr| expr.bind(plan.dtype())).transpose()?;
     let query = Query {
         filter,
         projection: (0..if project { 4 } else { 0 }).map(|i| FieldOrdinal(i).into()).collect(),

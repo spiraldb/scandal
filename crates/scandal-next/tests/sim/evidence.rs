@@ -74,7 +74,7 @@ pub fn check(seed: u64, session: &VortexSession) {
     let rows = rows as u64;
     let unopened = |object| Plan::unopened(rows, field_dtype(A), Cell::read(bytes(object), |_| unreachable!()));
     let a_plan = if project {
-        Plan::leaf(rows, field_dtype(A), Arc::new(Constant).leaf(0, dictionary.clone()))
+        Plan::leaf(rows, Arc::new(Constant).leaf(0, dictionary.clone()))
     } else { unopened(REFINE_A) };
     let a_plan = a_plan.holding(&dictionary).with_evidence(Evidence::zones(a))
         .with_evidence(Evidence::values(dictionary));
@@ -83,7 +83,7 @@ pub fn check(seed: u64, session: &VortexSession) {
     let wrap = |plan| {
         let plan = Arc::new(plan);
         if !below { return plan }
-        Arc::new(Plan::concat(field_dtype(A), vec![rows].into(), Children::resident(vec![plan])))
+        Arc::new(Plan::concat(field_dtype(A), vec![rows].into(), Children::resident(vec![plan])).unwrap())
     };
     let dtype = DType::Struct(StructFields::new(FieldNames::from(["a", "b"]), vec![field_dtype(A); 2]), Nullability::NonNullable);
     let passes = |field| compare_with_mode(CompareOperator::Gte, CompareMode::TOTAL_ORDER, col(field), lit(0_i64));

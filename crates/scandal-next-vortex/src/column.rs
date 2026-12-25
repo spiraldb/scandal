@@ -67,7 +67,7 @@ impl Column {
             return self.leaf(&self.codec(layout, false), 0, layout);
         }
         if layout.is::<Chunked>() {
-            return Ok(self.chunks(layout, below));
+            return self.chunks(layout, below);
         }
         if layout.is::<LegacyStats>() {
             return below(self, &child(layout, 0)?);
@@ -89,7 +89,7 @@ impl Column {
         Ok(Plan::structure(layout.row_count(), dtype, fields, validity.map(Arc::new), None))
     }
 
-    fn chunks(&self, layout: &LayoutRef, below: fn(&Self, &LayoutRef) -> VortexResult<Plan>) -> Plan {
+    fn chunks(&self, layout: &LayoutRef, below: fn(&Self, &LayoutRef) -> VortexResult<Plan>) -> VortexResult<Plan> {
         let mut rows = 0;
         let typed = layout.as_::<Chunked>();
         let row_ends: Vec<_> = (0..typed.nchildren()).map(|i| { rows += typed.child_row_count(i); rows }).collect();
@@ -115,6 +115,6 @@ impl Column {
         }
         let span = self.file.segment(layout.as_::<Flat>().segment_id())?;
         let leaf = codec.leaf(u32::try_from(part)?, (span, self.dictionary.clone()));
-        Ok(Plan::leaf(layout.row_count(), self.dtype.clone(), leaf))
+        Ok(Plan::leaf(layout.row_count(), leaf))
     }
 }

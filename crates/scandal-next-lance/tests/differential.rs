@@ -194,21 +194,19 @@ fn damaged_full_zip_run() {
         }
     };
     let root = resolve(&open(0, file.len() as u64, &session()));
-    let Some(Shape::Struct { fields, .. }) = &root.shape else { unreachable!() };
-    let column = resolve(fields.get(0).unwrap().refine.as_ref().unwrap());
-    let Some(Shape::Concat { children, .. }) = &column.shape else { unreachable!() };
-    let page = children.get(0).unwrap();
-    let refine = page.refine.as_ref().unwrap().erase();
+    let column = resolve(root.get(0).unwrap().refinement().unwrap());
+    let page = column.get(0).unwrap();
+    let refine = page.refinement().unwrap().erase();
     let [Need::Bytes(index)] = refine.inputs() else { unreachable!() };
     let width = index.len as usize / 5;
     let offsets = [0u64, 10000, 14000, 20000, 40000];
     let bad: Vec<_> = offsets.iter().flat_map(|v| v.to_le_bytes().into_iter().take(width)).collect();
     let Step::Ready(plan, _) = refine.parse(&Inputs(&[Input::Bytes(ByteBuffer::from(bad))])).unwrap() else { unreachable!() };
     let plan = plan.downcast_ref::<Arc<Plan>>().unwrap();
-    let Some(Shape::Concat { children, row_ends }) = &plan.shape else { unreachable!() };
+    let Shape::Concat { row_ends, .. } = plan.shape() else { unreachable!() };
     assert_eq!(&**row_ends, &[3, 4]);
-    let last = children.get(1).unwrap();
-    let Some(Shape::Leaf(leaf)) = &last.shape else { unreachable!() };
+    let last = plan.get(1).unwrap();
+    let Shape::Leaf(leaf, _) = last.shape() else { unreachable!() };
     let [Need::Bytes(span)] = leaf.inputs() else { unreachable!() };
     let start = span.offset as usize;
     let data = file.slice(start..start + span.len as usize);

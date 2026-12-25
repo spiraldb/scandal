@@ -108,7 +108,7 @@ impl NextExec {
         let mut advice = vec![];
         for filter in &self.dynamic {
             let bound = convert_dynamic_filter_to_vortex(filter, &self.projection, &table.schema, &self.schema, &table.session);
-            if let Some(bound) = PushedPredicate::bind_conjunction(bound.as_slice(), &table.plan.dtype)? {
+            if let Some(bound) = PushedPredicate::bind_conjunction(bound.as_slice(), table.plan.dtype())? {
                 // Whoever owns it does without the help if the scan cannot use it safely.
                 advice.extend(Advice::new(bound).ok());
             }
@@ -119,7 +119,7 @@ impl NextExec {
             None => Wanted::Candidates(advice),
         };
         let query = Query {
-            filter: PushedPredicate::bind_conjunction(&self.filters, &table.plan.dtype)?,
+            filter: PushedPredicate::bind_conjunction(&self.filters, table.plan.dtype())?,
             projection: self.projection.iter().map(|field| FieldOrdinal(*field).into()).collect(),
             ordered: false,
             wanted,
@@ -185,7 +185,7 @@ impl ExecutionPlan for NextExec {
     fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> { Ok(Arc::new(self.fresh())) }
 
     fn repartitioned(&self, target: usize, _: &ConfigOptions) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        let partitions = Self::useful_partitions(self.table.0.plan.rows, target);
+        let partitions = Self::useful_partitions(self.table.0.plan.rows(), target);
         if partitions == self.partitions() {
             return Ok(None);
         }

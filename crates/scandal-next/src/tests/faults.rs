@@ -9,8 +9,7 @@ use super::*;
 fn a_field_of_another_length_than_its_struct_is_an_error() {
     for rows in [60, 140] {
         let codec = plain();
-        let mut plan = structure(vec![leaf(&codec, 0, 0, 100), leaf(&codec, 1, 0, rows)]);
-        plan.rows = 100;
+        let plan = structure(vec![leaf(&codec, 0, 0, 100), leaf(&codec, 1, 0, rows)]);
         let error = drain(&open(plan, Setup { projection: vec![0, 1], ..Default::default() }), |_| false).unwrap_err();
         assert!(error.to_string().contains("100"), "{error}");
     }
@@ -79,7 +78,7 @@ fn a_failure_wakes_whoever_waits_for_the_rest_too() {
         let ends = Cell::new(vec![far(1 << 30)], |_| Ok(Step::Ready((), 8)));
         let table = Cell::new(vec![far(0), Need::Value(ends.erase())], |_| Ok(Step::Ready(zones(0, 0, 1000, 100), 8)));
         let mut plan = flat(0, 1000, [100; 3], false);
-        plan.evidence = evidence(vec![(0, table)]);
+        plan = plan.with_evidence(evidence(vec![(0, table)]));
         let scan = open(plan, Setup { filter: Some(gte(col("a"), 990)), workers, ..Default::default() });
         let (mut out, mut offsets) = (vec![], vec![]);
         loop {
@@ -104,9 +103,10 @@ fn a_failure_wakes_whoever_waits_for_the_rest_too() {
 
 #[test]
 fn a_child_cannot_reorder_fields_after_binding() {
-    let mut child = structure(vec![leaf(&plain(), 0, 9, 1), leaf(&plain(), 0, 1, 1)]);
-    child.dtype = DType::Struct(StructFields::new(["b", "a"].into_iter().collect(), vec![int(), int()]), Nullability::NonNullable);
-    let plan = Plan::concat(root(2), [1].into(), Children::resident(vec![Arc::new(child)]));
+    let dtype = DType::Struct(StructFields::new(["b", "a"].into_iter().collect(), vec![int(), int()]), Nullability::NonNullable);
+    let fields = vec![Arc::new(leaf(&plain(), 0, 9, 1)), Arc::new(leaf(&plain(), 0, 1, 1))];
+    let child = Plan::structure(1, dtype, Children::resident(fields), None, None);
+    let plan = Plan::concat(root(2), [1].into(), Children::resident(vec![Arc::new(child)])).unwrap();
     let filter = Some(compare(CompareOperator::Eq, col("a"), lit(9_i64)));
     let scan = open(plan, Setup { filter, projection: vec![0], ..Default::default() });
     drain(&scan, |_| false).unwrap_err();
@@ -114,9 +114,9 @@ fn a_child_cannot_reorder_fields_after_binding() {
 
 #[test]
 fn a_field_must_have_its_declared_type() {
-    let mut child = leaf(&plain(), 0, 0, 1);
-    child.dtype = int().as_nullable();
-    let scan = open(structure(vec![child]), Setup { projection: vec![0], ..Default::default() });
+    let child = Plan::leaf(1, Arc::new(Plain { null_zero: true, ..Default::default() }).leaf(0, span(0, 0, 1)));
+    let parent = Plan::structure(1, root(1), Children::resident(vec![Arc::new(child)]), None, None);
+    let scan = open(parent, Setup { projection: vec![0], ..Default::default() });
     drain(&scan, |_| false).unwrap_err();
 }
 
@@ -128,11 +128,60 @@ fn a_lazy_concat_cannot_return_an_ancestor() {
         Plan::concat(root(1), [1].into(), Children::new(move |_| {
             // Bound a broken traversal without depending on a timeout.
             if visits.fetch_add(1, Relaxed) > 8 { return Err(vortex_err!("test guard")); }
-            Ok(Arc::new(Plan::concat(root(1), [1].into(), Children::resident(vec![ancestor.upgrade().unwrap()]))))
-        }))
+            Ok(Arc::new(Plan::concat(root(1), [1].into(), Children::resident(vec![ancestor.upgrade().unwrap()])).unwrap()))
+        })).unwrap()
     });
-    let plan = Plan::concat(root(1), [1].into(), Children::resident(vec![cycle]));
+    let plan = Plan::concat(root(1), [1].into(), Children::resident(vec![cycle])).unwrap();
     let scan = open(plan, Setup { projection: vec![0], ..Default::default() });
     let error = drain(&scan, |_| false).unwrap_err();
     assert!(error.to_string().contains("cycle"), "{error}");
+}
+
+#[test]
+fn edge_missing_resident_field() {
+    let plan = Plan::structure(1, root(1), Children::resident(vec![]), None, None);
+    let scan = open(plan, Setup { projection: vec![0], ..Default::default() });
+    let error = drain(&scan, |_| false).unwrap_err();
+    assert!(error.to_string().contains("field a"), "{error}");
+}
+
+#[test]
+fn edge_empty_struct_still_has_rows() {
+    let empty = Plan::structure(1, root(0), Children::resident(vec![]), None, None);
+    let ty = DType::Struct(StructFields::new(["s"].into_iter().collect(), vec![root(0)]), Nullability::NonNullable);
+    let plan = Plan::structure(2, ty, Children::resident(vec![Arc::new(empty)]), None, None);
+    let scan = open(plan, Setup { projection: vec![0], ..Default::default() });
+    loop {
+        match scan.step() {
+            Ok(Progress::Continue) => {}
+            Err(error) => {
+                assert!(error.to_string().contains("field s"), "{error}");
+                break;
+            }
+            _ => panic!("accepted a short empty struct"),
+        }
+    }
+}
+
+#[test]
+fn edge_descending_ends() {
+    let error = Plan::concat(root(1), [2, 1].into(), Children::new(|_| unreachable!())).unwrap_err();
+    assert!(error.to_string().contains("concat"), "{error}");
+}
+
+#[test]
+fn edge_wrong_zone_extent() {
+    // This table is for a different row range. Its first zone must not prune this leaf.
+    let column = leaf(&plain(), 0, 0, 2).with_evidence(Evidence::zones(Cell::ready(zones(0, 100, 3, 1))));
+    let scan = open(structure(vec![column]), Setup { projection: vec![0], filter: Some(lt(col("a"), 2)), ..Default::default() });
+    same(run(&scan), expect(2, &[0], |_| true));
+}
+
+#[test]
+fn edge_struct_in_place_of_an_integer() {
+    let column = Plan::structure(1, int(), Children::resident(vec![]), None, None);
+    let parent = Plan::structure(1, root(1), Children::resident(vec![Arc::new(column)]), None, None);
+    let scan = open(parent, Setup { projection: vec![0], ..Default::default() });
+    let error = drain(&scan, |_| false).unwrap_err();
+    assert!(error.to_string().contains("field a"), "{error}");
 }

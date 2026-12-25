@@ -10,7 +10,7 @@ use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::{VortexResult, vortex_ensure};
 
 use crate::condition::{ConditionId, Generation, Proof, ZoneTable};
-use crate::fields::Path;
+use crate::fields::{Field, Path};
 use crate::known::{Fact, Finding, root_rows};
 use crate::ledger::Kind;
 use crate::plan::{AnyCell, Cell, Evidence, FieldPath, Need, Plan, Shape};
@@ -42,7 +42,7 @@ impl Recheck {
             return Ok(rows);
         }
         let tables: Vec<_> = self.tables.iter().filter_map(Source::table).collect();
-        let proof = shared.conditions.get(self.condition).prove(&tables, ctx).unwrap_or_default();
+        let proof = shared.query.conditions.get(self.condition).prove(&tables, ctx).unwrap_or_default();
         rows = rows.union(&root_rows(&proof.proven_false, self.rows.start, &self.rows)?);
         let mut memo = self.memo.lock();
         if memo.0 < epoch {
@@ -161,20 +161,17 @@ impl Visit {
     }
     /// The refinement of the node. One without a shape may turn out to have fewer rows, unless it
     /// shares them with other columns. It stays charged, because the visit holds the slot.
-    pub fn refined(&self, slot: &Arc<Slot>, may_shrink: bool) -> VortexResult<Self> {
+    pub fn refined(&self, slot: &Arc<Slot>) -> VortexResult<Self> {
         let plan = Arc::clone(&*slot.typed::<Arc<Plan>>()?);
-        let fits = plan.rows == self.plan.rows || may_shrink && self.plan.shape.is_none() && plan.rows < self.plan.rows;
-        vortex_ensure!(fits, "refinement changed {} rows to {}", self.plan.rows, plan.rows);
-        vortex_ensure!(plan.dtype == self.plan.dtype, "refinement changed the type from {} to {}", self.plan.dtype, plan.dtype);
-        self.descend(plan, self.base)
+        self.descend(self.plan.refined(plan, self.depth)?, self.base)
     }
     pub fn child(&self, row: u64) -> VortexResult<Self> {
-        let (child, start) = self.plan.child(row - self.base)?;
+        let (child, start) = self.plan.child(row - self.base, self.depth)?;
         self.descend(child, self.base + start)
     }
     fn descend(&self, plan: Arc<Plan>, base: u64) -> VortexResult<Self> {
         let mut next = Self::new(plan, base, self.depth, &self.holds);
-        if next.plan.rows == self.plan.rows && !matches!(next.plan.shape, Some(Shape::Struct { .. } | Shape::Leaf(_))) {
+        if next.plan.rows() == self.plan.rows() && !matches!(next.plan.shape(), Shape::Struct { .. } | Shape::Leaf(..)) {
             next.ancestors.clone_from(&self.ancestors);
             next.ancestors.push(Arc::downgrade(&self.plan));
             vortex_ensure!(!next.ancestors.iter().any(|p| p.as_ptr() == Arc::as_ptr(&next.plan)), "cycle in plan at row {base}");
@@ -186,21 +183,20 @@ impl Visit {
         let fields = self.fields.iter().map(|(field, visit)| (*field, visit.remainder())).collect();
         Self { plan: Arc::clone(&self.plan), base: self.base, depth: self.depth, holds: self.holds.clone(), ancestors: self.ancestors.clone(), stage: Stage::Open, fields }
     }
-    fn enter(&self, shared: &Shared) -> VortexResult<()> {
-        vortex_ensure!(self.depth == 0 || !matches!(self.plan.shape, Some(Shape::Struct { deletes: Some(_), .. })), "deletes below a struct field");
+    fn enter(&self, shared: &Shared) {
         shared.visited();
-        self.plan.held.iter().for_each(|cell| { self.slot(cell, shared); });
-        Ok(())
+        self.plan.held().iter().for_each(|cell| { self.slot(cell, shared); });
     }
     /// A field of a struct that holds whole rows. Its evidence and its columns share the visit, so that
     /// what the field declares is there for both.
-    pub fn field(&mut self, field: usize, shared: &Shared) -> VortexResult<&Self> {
+    pub fn field(&mut self, binding: &Field, shared: &Shared) -> VortexResult<&Self> {
+        let field = binding.path[0].0;
         let at = match self.fields.iter().position(|(other, _)| *other == field) {
             Some(at) => at,
             None => {
-                let plan = self.plan.field(field)?;
+                let plan = self.plan.field(binding.at(1))?;
                 let visit = Self { stage: Stage::Open, ..Self::new(plan, self.base, self.depth + 1, &self.holds) };
-                visit.enter(shared)?;
+                visit.enter(shared);
                 self.fields.push((field, visit));
                 self.fields.len() - 1
             }
@@ -219,22 +215,22 @@ impl Visit {
     }
     pub fn is_open(&self) -> bool { matches!(self.stage, Stage::Open) }
     pub fn place(&self) -> Place { Place { node: Arc::as_ptr(&self.plan) as usize, base: self.base, depth: self.depth } }
-    pub fn end(&self) -> u64 { self.base + self.plan.rows }
+    pub fn end(&self) -> u64 { self.base + self.plan.rows() }
     pub fn rows(&self) -> Range<u64> { self.base..self.end() }
 
     /// Applies what is resident at once. Evidence worth reading ends up in `wants`, and the next call
     /// applies it. Returns whether all of it has been applied.
     pub fn look(&mut self, shared: &Shared, ask: &Ask, seen: &mut Seen, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
         if matches!(self.stage, Stage::Fresh) {
-            self.enter(shared)?;
-            if let Some(Shape::Struct { deletes: Some(cell), .. }) = &self.plan.shape {
+            self.enter(shared);
+            if let Shape::Struct { deletes: Some(cell), .. } = self.plan.shape() {
                 let deletes = Deletes { rows: self.rows(), slot: self.slot(&cell.erase(), shared) };
                 if deletes.slot.is_done() { seen.findings.push(deletes.finding()?) } else { seen.later.deletes.push(deletes) }
             }
-            if ask.column.is_none() && matches!(self.plan.shape, Some(Shape::Struct { .. })) {
-                for field in ask.conditions.iter().flat_map(|id| shared.conditions.get(*id).fields()).filter_map(|path| path.first()) {
+            if ask.column.is_none() && matches!(self.plan.shape(), Shape::Struct { .. }) {
+                for field in ask.conditions.iter().flat_map(|id| shared.query.conditions.get(*id).bindings()) {
                     // One that is not supported fails when it is read.
-                    let _ = self.field(field.0, shared);
+                    let _ = self.field(field, shared);
                 }
             }
             let mut offers = self.offers(shared, ask);
@@ -250,7 +246,10 @@ impl Visit {
             let before = seen.findings.len();
             for offer in &mut offers {
                 let start = offer.ready.len();
-                offer.ready.extend(offer.pending.extract_if(.., |source| source.slot.is_done()));
+                let arrived = offer.pending.extract_if(.., |source| source.slot.is_done());
+                // A table with the wrong extent cannot inform this visit or a later advice update.
+                offer.ready.extend(arrived.filter(|source| offer.kind == Kind::Values
+                    || source.table().is_none_or(|(_, table)| table.covers(self.plan.rows()))));
                 let not_null = offer.kind == Kind::Values && offer.ready.first().is_some_and(|source|
                     seen.lacking(ask, Fact::NotNull(source.field.clone())).is_empty());
                 if start < offer.ready.len() || not_null {
@@ -272,7 +271,7 @@ impl Visit {
             // a values proof stronger even when all our own tables are here.
             offers.retain(|offer| offer.kind == Kind::Values && !offer.ready.is_empty());
         }
-        if !offers.is_empty() && (seen.wants.evidence || ask.column.is_some() && self.plan.refine.is_some()) {
+        if !offers.is_empty() && (seen.wants.evidence || ask.column.is_some() && self.plan.refinement().is_some()) {
             self.stage = Stage::Loading(offers);
         }
         Ok(!seen.wants.evidence)
@@ -281,13 +280,13 @@ impl Visit {
     /// Worth reading if the bytes it should save exceed those it adds, plus the round trip if nothing
     /// hides that. Never for advice alone that has no bound yet.
     fn admit(&self, source: &Source, kind: Kind, conditions: &[ConditionId], shared: &Shared, ask: &Ask) -> bool {
-        if !conditions.iter().any(|id| source.informs(shared, *id) && shared.conditions.get(*id).is_usable()) {
+        if !conditions.iter().any(|id| source.informs(shared, *id) && shared.query.conditions.get(*id).is_usable()) {
             return false;
         }
-        let Some(row_bytes) = shared.ledger.bytes_per_row(shared.demanded.iter().copied()) else { return true };
+        let Some(row_bytes) = shared.ledger.bytes_per_row(shared.query.demanded.iter().copied()) else { return true };
         let served = || conditions.iter().filter(|id| source.informs(shared, **id));
         let keep: f64 = served().map(|id| 1.0 - shared.ledger.expected(*id, kind)).product();
-        let guarded: Vec<_> = served().flat_map(|id| shared.conditions.get(*id).fields()).flat_map(|field| self.needs(ask, field)).collect();
+        let guarded: Vec<_> = served().flat_map(|id| shared.query.conditions.get(*id).fields()).flat_map(|field| self.needs(ask, field)).collect();
         let round_trip = if ask.head { shared.round_trip_bytes() } else { 0 };
         (1.0 - keep) * row_bytes * ask.rows as f64 > (source.slot.cell_bytes(&guarded) + round_trip) as f64
     }
@@ -296,8 +295,8 @@ impl Visit {
     fn needs(&self, ask: &Ask, field: &Path) -> impl Iterator<Item = Need> {
         let nodes = self.path(ask, field).map(|path| [Some(self), path.first().and_then(|field| self.visited(field.0))]);
         nodes.into_iter().flatten().flatten().flat_map(|visit| {
-            let leaf = if let Some(Shape::Leaf(leaf)) = &visit.plan.shape { Some(leaf) } else { None };
-            let shared = visit.plan.refine.iter().map(Cell::erase).chain(visit.plan.held.iter().cloned()).map(Need::Value);
+            let leaf = if let Shape::Leaf(leaf, _) = visit.plan.shape() { Some(leaf) } else { None };
+            let shared = visit.plan.refinement().into_iter().map(Cell::erase).chain(visit.plan.held().iter().cloned()).map(Need::Value);
             shared.chain(leaf.into_iter().flat_map(|leaf| leaf.inputs.iter().chain(&leaf.likely).cloned()))
         })
     }
@@ -309,12 +308,12 @@ impl Visit {
         let root = |set: &RowSet| root_rows(set, self.base, &self.rows());
         let excluded = root(&proof.proven_false)?;
         // Advice may tighten again.
-        let proven = if shared.conditions.get(condition).is_advice() { RowSet::default() } else { root(&proof.proven_true)? };
+        let proven = if shared.query.conditions.get(condition).is_advice() { RowSet::default() } else { root(&proof.proven_true)? };
         // Rows that something else has ruled out were not tested.
         let tested = seen.lacking(ask, Fact::Holds(condition));
         if !tested.is_empty() {
             // Above a struct, unopened nodes and concats may include empty addresses.
-            let is_exact = ask.column.is_some() || matches!(self.plan.shape, Some(Shape::Struct { .. }));
+            let is_exact = ask.column.is_some() || matches!(self.plan.shape(), Shape::Struct { .. });
             // A stronger answer from the same offer can decide more rows, but tested them already.
             let again = previous.iter().any(|source| source.informs(shared, condition));
             let rejected = tested.intersect(&excluded).len();
@@ -342,9 +341,9 @@ impl Visit {
                 return Ok(());
             }
             for &id in &offer.conditions {
-                let condition = shared.conditions.get(id);
+                let condition = shared.query.conditions.get(id);
                 let generation = condition.generation();
-                let proof = condition.prove_values(&values, not_null, self.plan.rows, ctx).unwrap_or_default();
+                let proof = condition.prove_values(&values, not_null, self.plan.rows(), ctx).unwrap_or_default();
                 self.found((id, generation), &proof, offer.kind, previous, shared, ask, seen)?;
             }
             return Ok(());
@@ -352,7 +351,7 @@ impl Visit {
         let bound: Vec<_> = offer.ready.iter().filter_map(Source::table).collect();
         let informed = |id: &ConditionId| arrived.iter().any(|source| source.informs(shared, *id));
         for id in offer.conditions.iter().copied().filter(informed) {
-            let condition = shared.conditions.get(id);
+            let condition = shared.query.conditions.get(id);
             let generation = condition.generation();
             // Nothing in a table that failed is to be believed, its null counts included.
             let (proof, failed) = condition.prove(&bound, ctx).map_or_else(|_| (Proof::default(), true), |proof| (proof, false));
@@ -365,7 +364,7 @@ impl Visit {
                 seen.findings.push(Finding { rows: self.rows(), excluded: RowSet::default(), proven: Some((Fact::NotNull(field.clone()), rows)) });
             }
         }
-        for id in ask.conditions.iter().copied().filter(informed).filter(|id| shared.conditions.get(*id).is_advice()) {
+        for id in ask.conditions.iter().copied().filter(informed).filter(|id| shared.query.conditions.get(*id).is_advice()) {
             // Keep only the charged sources of this condition with matching zone cuts.
             for source in arrived.iter().filter(|source| source.informs(shared, id)) {
                 let Some((_, table)) = source.table() else { continue };
@@ -381,7 +380,7 @@ impl Visit {
     fn offers(&self, shared: &Shared, ask: &Ask) -> Vec<Offer> {
         let kind = if ask.column.is_some() { Kind::ColumnZones } else { Kind::TreeZones };
         let mut offers = vec![];
-        for evidence in &self.plan.evidence {
+        for evidence in self.plan.evidence() {
             offers.extend(offers_of(evidence.is_zones(), kind, &|field| self.path(ask, field).map(|_| (self, evidence)), shared, ask));
         }
         for is_zones in [true, false] {
@@ -409,8 +408,8 @@ fn offers_of(is_zones: bool, kind: Kind, find: Find, shared: &Shared, ask: &Ask)
     };
     if is_zones {
         // Conditions share tables, so one condition that wants a table serves the others.
-        let fields_of = |id: ConditionId| shared.conditions.get(id).fields();
-        let conditions: Vec<_> = ask.conditions.iter().copied().filter(|id| fields_of(*id).iter().any(|field| find(field).is_some()) && shared.ledger.consult(shared.conditions.get(*id), kind)).collect();
+        let fields_of = |id: ConditionId| shared.query.conditions.get(id).fields();
+        let conditions: Vec<_> = ask.conditions.iter().copied().filter(|id| fields_of(*id).any(|field| find(field).is_some()) && shared.ledger.consult(shared.query.conditions.get(*id), kind)).collect();
         let mut fields: SmallVec<[_; 4]> = conditions.iter().flat_map(|id| fields_of(*id)).collect();
         fields.sort_unstable();
         fields.dedup();
@@ -418,7 +417,7 @@ fn offers_of(is_zones: bool, kind: Kind, find: Find, shared: &Shared, ask: &Ask)
     }
     let mut offers: Vec<Offer> = vec![];
     for &id in ask.conditions {
-        let condition = shared.conditions.get(id);
+        let condition = shared.query.conditions.get(id);
         let Some(field) = condition.decided_by() else { continue };
         if find(field).is_none() || !shared.ledger.consult(condition, Kind::Values) {
             continue;
@@ -437,7 +436,7 @@ impl Source {
     }
 
     fn informs(&self, shared: &Shared, id: ConditionId) -> bool {
-        shared.conditions.get(id).fields().contains(&self.field)
+        shared.query.conditions.get(id).fields().any(|p| *p == self.field)
     }
 }
 

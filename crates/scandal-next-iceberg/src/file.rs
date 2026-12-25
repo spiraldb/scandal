@@ -66,7 +66,7 @@ pub fn bind(
             });
             Ok(Arc::new(Plan::structure(rows, dtype.clone(), logical, None, local)))
         })
-    });
+    })?;
     if let Some(set) = deletes {
         plan = plan.holding(&set);
     }

@@ -197,10 +197,10 @@ impl State {
         Ok(self.cell(&cell.erase())?.map(|v| v.downcast().expect("cell type")))
     }
 
-    fn child(&mut self, plan: &Plan, children: &Children, i: usize) -> VortexResult<Arc<Plan>> {
+    fn child(&mut self, plan: &Plan, i: usize) -> VortexResult<Arc<Plan>> {
         let key = (std::ptr::from_ref(plan) as usize, i);
         if !self.children.contains_key(&key) {
-            self.children.insert(key, children.get(i)?);
+            self.children.insert(key, plan.get(i)?);
         }
         Ok(Arc::clone(&self.children[&key]))
     }
@@ -208,24 +208,24 @@ impl State {
     fn walk(&mut self, plan: &Plan, base: u64, of: Of, fine: bool, out: &mut Found, ctx: &mut ExecutionCtx) -> VortexResult<()> {
         // Fields as the node sees them.
         let (dtype, above) = match of {
-            Of::Field(None) => (nullable_root_dtype(plan.dtype.is_nullable()), vec![]),
+            Of::Field(None) => (nullable_root_dtype(plan.dtype().is_nullable()), vec![]),
             Of::Field(Some(field)) => (field_dtype(field), path(field)),
             Of::Validity(field) => (column_dtype(field), vec![]),
         };
-        assert_eq!(plan.dtype, dtype);
+        assert_eq!(plan.dtype(), &dtype);
         let seen = |field: usize| Some((field, path(field).strip_prefix(&above[..])?.to_vec()));
         let paths: Vec<_> = (0..LEAVES).filter(|_| matches!(of, Of::Field(_))).filter_map(seen).collect();
-        if let Some(Shape::Struct { deletes: Some(cell), .. }) = &plan.shape {
+        if let Shape::Struct { deletes: Some(cell), .. } = plan.shape() {
             assert!(matches!(of, Of::Field(None)), "deletes below a struct field");
             match self.typed(cell)? {
                 Some(rows) => {
-                    assert!(rows.bounds().is_none_or(|b| b.end <= plan.rows));
+                    assert!(rows.bounds().is_none_or(|b| b.end <= plan.rows()));
                     out.deleted = out.deleted.union(&rows.shifted_forward(base)?);
                 }
                 None => out.complete = false,
             }
         }
-        for evidence in &plan.evidence {
+        for evidence in plan.evidence() {
             let paths = paths.clone();
             let zones = match evidence {
                 Evidence::Zones(zones) => zones,
@@ -234,7 +234,7 @@ impl State {
                         let Some(cell) = values(&path) else { continue };
                         assert!(Arc::ptr_eq(&cell.erase(), &values(&path).unwrap().erase()), "stable cells");
                         match self.typed(&cell)? {
-                            Some(array) => out.values.push((base..base + plan.rows, f, array)),
+                            Some(array) => out.values.push((base..base + plan.rows(), f, array)),
                             None => out.complete = false,
                         }
                     }
@@ -248,7 +248,7 @@ impl State {
                 assert!(Arc::ptr_eq(&cell.erase(), &zones(&path).unwrap().erase()), "stable cells");
                 match self.typed(&cell)? {
                     Some(table) => {
-                        assert_eq!(table.row_ends().last().copied().unwrap_or(0), plan.rows);
+                        assert_eq!(table.row_ends().last().copied().unwrap_or(0), plan.rows());
                         tables.push((f, table));
                     }
                     None => out.complete = false,
@@ -256,13 +256,13 @@ impl State {
             }
             out.zones.push((base, tables));
         }
-        if let Some(refine) = &plan.refine
-            && (fine || plan.shape.is_none())
+        if let Some(refine) = plan.refinement()
+            && (fine || matches!(plan.shape(), Shape::Unopened(_)))
         {
             match self.typed(refine)? {
                 Some(finer) => {
                     // Only a file above the struct level may turn out to have fewer.
-                    assert!(finer.rows == plan.rows || plan.shape.is_none() && matches!(of, Of::Field(None)) && finer.rows < plan.rows);
+                    assert!(finer.rows() == plan.rows() || matches!(plan.shape(), Shape::Unopened(_)) && matches!(of, Of::Field(None)) && finer.rows() < plan.rows());
                     return self.walk(&finer, base, of, fine, out, ctx);
                 }
                 None => {
@@ -271,31 +271,32 @@ impl State {
                 }
             }
         }
-        match plan.shape.as_ref().expect("a shape or a refinement") {
-            Shape::Struct { fields, validity, .. } => {
+        match plan.shape() {
+            Shape::Unopened(_) => unreachable!("refined above"),
+            Shape::Struct { validity, .. } => {
                 let Of::Field(field) = of else { panic!("the validity of a struct is no struct") };
                 if field.is_none() {
-                    out.addresses.extend(base..base + plan.rows);
+                    out.addresses.extend(base..base + plan.rows());
                 }
                 match (field.filter(|field| *field < COLUMNS), validity) {
                     (Some(field), Some(validity)) => self.walk(validity, base, Of::Validity(field), fine, out, ctx)?,
-                    (Some(field), None) => out.table.columns[field].extend((0..plan.rows).map(|_| Some(V::I(1)))),
+                    (Some(field), None) => out.table.columns[field].extend((0..plan.rows()).map(|_| Some(V::I(1)))),
                     (None, validity) => assert!(validity.is_none()),
                 }
                 for (i, &f) in parts(field).iter().enumerate() {
-                    let child = self.child(plan, fields, i)?;
-                    assert_eq!(child.rows, plan.rows);
+                    let child = self.child(plan, i)?;
+                    assert_eq!(child.rows(), plan.rows());
                     self.walk(&child, base, Of::Field(Some(f)), fine, out, ctx)?;
                 }
             }
-            Shape::Concat { row_ends, children } => {
+            Shape::Concat { row_ends, .. } => {
                 let mut start = 0;
                 let mut leaves = vec![];
                 for (i, &end) in row_ends.iter().enumerate() {
-                    let child = self.child(plan, children, i)?;
-                    assert_eq!(child.rows, end - start);
-                    if let (Some(Shape::Leaf(leaf)), None) = (&child.shape, &child.refine) {
-                        leaves.push((leaf.clone(), child.rows));
+                    let child = self.child(plan, i)?;
+                    assert_eq!(child.rows(), end - start);
+                    if let Shape::Leaf(leaf, None) = child.shape() {
+                        leaves.push((leaf.clone(), child.rows()));
                     } else {
                         self.walk(&child, base + start, of, fine, out, ctx)?;
                     }
@@ -303,7 +304,7 @@ impl State {
                 }
                 self.leaves(&leaves, of, out, ctx)?;
             }
-            Shape::Leaf(leaf) => self.leaves(&[(leaf.clone(), plan.rows)], of, out, ctx)?,
+            Shape::Leaf(leaf, _) => self.leaves(&[(leaf.clone(), plan.rows())], of, out, ctx)?,
         }
         Ok(())
     }

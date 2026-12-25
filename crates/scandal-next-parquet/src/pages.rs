@@ -51,11 +51,11 @@ pub(crate) fn refine(chunk: &Arc<Chunk>, index: &Cell<PageIndex>) -> Cell<Arc<Pl
         let mut chunk = chunk.dictionary_before(first).transpose()?.unwrap_or_else(|| Chunk::clone(&chunk));
         chunk.pages = Some(Arc::clone(&index));
         let chunk = Arc::new(chunk);
-        Ok(Step::Ready(Arc::new(chunk.holding(paged(Arc::clone(&chunk), index))), weight))
+        Ok(Step::Ready(Arc::new(chunk.holding(paged(Arc::clone(&chunk), index)?)), weight))
     })
 }
 
-fn paged(chunk: Arc<Chunk>, index: Arc<PageIndex>) -> Plan {
+fn paged(chunk: Arc<Chunk>, index: Arc<PageIndex>) -> VortexResult<Plan> {
     let (dtype, row_ends) = (chunk.output.clone(), Arc::clone(&index.row_ends));
     let pages = Children::new(move |page| {
         let rows = index.rows(page);

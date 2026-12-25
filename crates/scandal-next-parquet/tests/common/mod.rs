@@ -216,7 +216,7 @@ pub fn scan_directory(
     limit: Option<u64>,
     session: &VortexSession,
 ) -> VortexResult<(Vec<Batch>, Stats)> {
-    let dtype = load(rng, open, &files[0], session)?.dtype.clone();
+    let dtype = load(rng, open, &files[0], session)?.dtype().clone();
     let cells = files.iter().enumerate().map(|(object, file)| open(object as u32, file.len() as u64, session)).collect();
     let projection = projection.iter().map(|&field| FieldOrdinal(field).into()).collect();
     run(|_| {}, rng, Arc::new(Directory::plan(dtype, cells)), files, filter, projection, limit.map_or(Wanted::All, Wanted::First), session)
@@ -233,7 +233,7 @@ pub fn run(
     wanted: Wanted,
     session: &VortexSession,
 ) -> VortexResult<(Vec<Batch>, Stats)> {
-    let query = Query { filter: filter.map(|filter| filter.bind(&plan.dtype)).transpose()?, projection, ordered: true, wanted };
+    let query = Query { filter: filter.map(|filter| filter.bind(plan.dtype())).transpose()?, projection, ordered: true, wanted };
     let lookahead = rng.pick(&[Lookahead::Adaptive, Lookahead::Fixed(0), Lookahead::Fixed(1 << 20)]);
     let scan = Scan::open(plan, query, Config { memory: 1 << 24, lookahead, ..Config::new(session.clone()) })?;
     let batches = drive(observe, rng, &scan, files)?;

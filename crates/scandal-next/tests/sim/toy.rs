@@ -476,7 +476,7 @@ impl Toy {
                 let zones = self.catalog.iter().enumerate().map(|(field, body)| {
                     Ok(Some(Cell::ready(zone_table(&shared, field, Arc::clone(&row_ends), body)?)))
                 });
-                plan.evidence = evidence(zones.collect::<VortexResult<_>>()?);
+                plan = evidence(zones.collect::<VortexResult<_>>()?).into_iter().fold(plan, Plan::with_evidence);
             }
             return Ok(Arc::new(plan));
         }
@@ -489,10 +489,10 @@ impl Toy {
                 Arc::new(Plan::unopened(rows, shared.root.clone(), footer(file)))
             })
         });
-        if self.options.bare_root && row_ends.len() == 1 {
-            return files.get(0);
-        }
-        Ok(Arc::new(Plan::concat(dtype, row_ends, files)))
+        let ends_len = row_ends.len();
+        let plan = Plan::concat(dtype, row_ends, files)?;
+        if self.options.bare_root && ends_len == 1 { return plan.get(0) }
+        Ok(Arc::new(plan))
     }
 }
 
@@ -837,12 +837,12 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
         let twin = twins.then(|| Arc::new(node(&groups, g, Some(T), &root, None)));
         Ok(Arc::new(node(&groups, g, None, &root, twin)))
     });
-    let mut plan = Plan::concat(s.root.clone(), row_ends, children);
-    plan.evidence = evidence(zones);
+    let mut plan = Plan::concat(s.root.clone(), row_ends, children).unwrap();
+    plan = evidence(zones).into_iter().fold(plan, Plan::with_evidence);
     if let Some(deletes) = &file_deletes {
         plan = plan.holding(deletes);
     }
-    vortex_ensure!(plan.rows == rows, "row groups do not cover the file");
+    vortex_ensure!(plan.rows() == rows, "row groups do not cover the file");
     Ok(Arc::new(plan))
 }
 
@@ -875,7 +875,7 @@ fn node(groups: &Arc<Vec<Group>>, g: usize, field: Option<usize>, root: &DType, 
         Some(cell.clone())
     }));
     // Either may help the other, so the order must not matter.
-    plan.evidence = if g % 2 == 0 { vec![values, zones] } else { vec![zones, values] };
+    plan = if g % 2 == 0 { plan.with_evidence(values).with_evidence(zones) } else { plan.with_evidence(zones).with_evidence(values) };
     if field.is_some() && g % 5 == 1 { Plan::unopened(group.rows, dtype, Cell::ready(Arc::new(plan))) } else { plan }
 }
 
@@ -923,7 +923,7 @@ impl Chunk {
         if self.dict_mode == 2 && let Some(dict) = &self.dict {
             leaf = leaf.likely(dict.clone());
         }
-        Plan::leaf(rows, column_dtype(self.field as usize), leaf)
+        Plan::leaf(rows, leaf)
     }
 
     fn plan(&self) -> Plan {
@@ -931,7 +931,7 @@ impl Chunk {
             Some(pages) => self.paged(Arc::clone(pages)),
             None => self.leaf(WHOLE, self.rows, self.bytes),
         };
-        plan.refine = self.refine.clone();
+        if let Some(cell) = &self.refine { plan = plan.with_refine(cell.clone()).unwrap(); }
         if let Some(dict) = &self.dict {
             plan = plan.holding(dict);
         }
@@ -956,7 +956,7 @@ impl Chunk {
             };
             Ok(Arc::new(chunk.leaf(page as u32, pages.row_ends[page] - at(&pages.row_ends), bytes)))
         });
-        Plan::concat(column_dtype(self.field as usize), row_ends, children)
+        Plan::concat(column_dtype(self.field as usize), row_ends, children).unwrap()
     }
 }
 

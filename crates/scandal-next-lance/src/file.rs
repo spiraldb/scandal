@@ -174,7 +174,7 @@ impl File {
             let weight = 4 * message.len();
             let info = file.column(field, column, message)?;
             let field = Field::new("", file.arrow.field(field).data_type().clone(), typed.is_nullable());
-            let pages = Pages { object: file.object, rows: file.rows, field, dtype: typed.clone(), session: file.session.clone() };
+            let pages = Pages { object: file.object, field, dtype: typed.clone(), session: file.session.clone() };
             Ok(Step::Ready(Arc::new(pages.plan(&info)?), weight))
         });
         Ok(Plan::unopened(self.rows, dtype, refine))

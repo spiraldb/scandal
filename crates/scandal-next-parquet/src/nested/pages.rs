@@ -34,7 +34,7 @@ impl Pack {
             Ok(Step::Ready(Arc::new(plan), weight))
         });
         Ok(match coarse {
-            Ok(plan) => plan.with_refine(refine),
+            Ok(plan) => plan.with_refine(refine)?,
             Err(_) => Plan::unopened(self.rows, self.dtype.clone(), refine),
         })
     }
@@ -81,7 +81,7 @@ impl Pack {
             let window = Window { pack: pack.clone(), rows, indexes: indexes.clone() };
             Ok(Arc::new(window.plan(inputs, ranges)))
         });
-        let mut plan = Plan::concat(self.dtype.clone(), row_ends, children);
+        let mut plan = Plan::concat(self.dtype.clone(), row_ends, children)?;
         for (_, cell) in dictionaries { plan = plan.holding(&cell); }
         Ok(plan)
     }
