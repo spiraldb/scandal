@@ -1,0 +1,50 @@
+//! A query on the serial runner of the seam, with the naive frontier, for the readers of any format.
+
+use std::sync::Arc;
+
+use bytes::Bytes;
+use scandal::plan::FieldOrdinal;
+use scandal_next::fields::Path;
+use scandal_next::plan::Directory;
+use scandal_next::scan::{Query, Wanted};
+use scandal_next::seam::core::serial::{Counts, Serial};
+use scandal_next::seam::core::{Source, Span};
+use scandal_next::seam::{Bytes as Buffer, Engine, Naive};
+use vortex_array::ArrayRef;
+use vortex_buffer::ByteBuffer;
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
+use vortex_expr::Expression;
+use vortex_session::VortexSession;
+
+use crate::common::{Open, Rng, resolve};
+
+/// The batches in the order of their rows, and what the run did. Reads land one at a time, in an
+/// order that `rng` gives, or each when it is issued.
+pub fn scan(
+    rng: &mut Rng, open: Open, file: &Bytes, filter: Option<&Expression>, projection: &[usize], session: &VortexSession,
+) -> VortexResult<(Vec<ArrayRef>, Counts)> {
+    let footer = open(0, file.len() as u64, session);
+    // The type of the table, as if from a catalog.
+    let dtype = resolve(&footer, file, rng, session)?.dtype().clone();
+    let query = Query {
+        filter: filter.map(|filter| filter.bind(&dtype)).transpose()?,
+        emit: Path::project(&dtype, projection.iter().map(|&field| FieldOrdinal(field).into()).collect())?,
+        ordered: true,
+        wanted: Wanted::All,
+    };
+    let plan = Arc::new(Directory::plan(dtype, vec![open(0, file.len() as u64, session)]));
+    let frontier = Naive::open(*b"table", plan, vec![Source::new(*b"file", *b"0")], query, session.clone())?;
+    let mut fetch = |span: &Span| Ok(Buffer(ByteBuffer::from(file.slice(span.bytes.start as usize..span.bytes.end as usize))));
+    let (at_once, mut order) = (rng.below(2) == 0, Rng(rng.next()));
+    let mut pick = |flying: usize| order.below(flying);
+    let serial = Serial::<Engine> { fetch: &mut fetch, pick: if at_once { None } else { Some(&mut pick) }, clock: &|| 0 };
+    let outcome = serial.run(&frontier).map_err(|broken| vortex_err!("{broken:?}"))?;
+    let mut batches = vec![];
+    for batch in outcome.batches {
+        match batch {
+            Ok(batch) => batches.push(batch.value.downcast_ref::<ArrayRef>().ok_or_else(|| vortex_err!("a batch holds no array"))?.clone()),
+            Err(failure) => vortex_bail!("{failure:?}"),
+        }
+    }
+    Ok((batches, outcome.counts))
+}

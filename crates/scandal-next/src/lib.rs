@@ -17,6 +17,7 @@ mod query;
 mod reads;
 mod resolve;
 pub mod scan;
+pub mod seam;
 mod sync;
 #[cfg(test)]
 mod tests;
