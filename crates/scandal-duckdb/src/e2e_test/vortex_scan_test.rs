@@ -3,8 +3,12 @@
 
 //! This module contains tests for the `vortex_scan` table function.
 
+use std::env;
+use std::process::Command;
 use std::slice;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::thread;
 
 use anyhow::Result;
 use geo_types::LineString;
@@ -13,6 +17,7 @@ use num_traits::AsPrimitive;
 use parking_lot::Mutex;
 use parking_lot::MutexGuard;
 use rstest::rstest;
+use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS;
 use tempfile::NamedTempFile;
 use vortex::array::IntoArray;
 use vortex::array::VortexSessionExecute;
@@ -661,12 +666,37 @@ fn test_scandal_vortex_matches_v1(#[case] query: &str) -> Result<()> {
     Ok(())
 }
 
+// DuckDB workers share process-wide counters. Run just the counter tests in
+// fresh processes so unrelated scans can continue in parallel.
+fn isolated_native_io_test(run: fn() -> Result<()>) -> Result<()> {
+    const CHILD: &str = "SCANDAL_NATIVE_IO_TEST";
+    let current = thread::current();
+    let name = current.name().expect("libtest test name");
+    if env::var(CHILD).as_deref() == Ok(name) {
+        return run();
+    }
+
+    let output = Command::new(env::current_exe()?)
+        .args(["--exact", name])
+        .env(CHILD, name)
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // An unmatched --exact filter also exits successfully.
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{name} ({})\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
 #[test]
 fn test_scandal_vortex_uses_duckdb_filesystem_and_async_tasks() -> Result<()> {
-    use std::sync::atomic::Ordering;
+    isolated_native_io_test(check_native_io)
+}
 
-    use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS;
-
+fn check_native_io() -> Result<()> {
     let rows = 200_000i64;
     let file = RUNTIME.block_on(write_vortex_file(
         [
@@ -683,42 +713,22 @@ fn test_scandal_vortex_uses_duckdb_filesystem_and_async_tasks() -> Result<()> {
     ));
     let path = file.path().to_string_lossy();
 
-    let reads_before = NATIVE_IO_STATS.reads.load(Ordering::Relaxed);
-    let inline_before = NATIVE_IO_STATS.inline_reads.load(Ordering::Relaxed);
-    let blocked_before = NATIVE_IO_STATS.blocked_on_reads.load(Ordering::Relaxed);
-
-    let counts = query_i64_column(
-        &path,
+    let conn = database_connection();
+    let counts = query_i64_on(
+        &conn,
         &format!("SELECT count(*) FROM scandal_vortex('{path}') WHERE b < 50"),
     )?;
     assert_eq!(counts, vec![10_000]);
-    assert!(
-        NATIVE_IO_STATS.reads.load(Ordering::Relaxed) > reads_before,
-        "scandal_vortex must read segments through DuckDB's FileSystem"
-    );
-    assert!(
-        NATIVE_IO_STATS.inline_reads.load(Ordering::Relaxed) > inline_before,
-        "local scandal_vortex must execute preads inline on the calling DuckDB worker thread"
-    );
-    assert_eq!(
-        NATIVE_IO_STATS.blocked_on_reads.load(Ordering::Relaxed),
-        blocked_before,
-        "local scandal_vortex must not bounce local reads onto DuckDB TASK_EXECUTOR"
-    );
-    assert_eq!(
-        NATIVE_IO_STATS.open_files.load(Ordering::Relaxed),
-        0,
-        "all pooled DuckDB file handles must close when the query ends"
-    );
+    assert_local_native_io();
     Ok(())
 }
 
 #[test]
 fn test_scandal_vortex_multi_file_native_io() -> Result<()> {
-    use std::sync::atomic::Ordering;
+    isolated_native_io_test(check_multi_file_native_io)
+}
 
-    use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS;
-
+fn check_multi_file_native_io() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let rows_per_file = 50_000i64;
     let file_count = 4i64;
@@ -772,10 +782,6 @@ fn test_scandal_vortex_multi_file_native_io() -> Result<()> {
         Ok(values[0])
     };
 
-    let reads_before = NATIVE_IO_STATS.reads.load(Ordering::Relaxed);
-    let inline_before = NATIVE_IO_STATS.inline_reads.load(Ordering::Relaxed);
-    let blocked_before = NATIVE_IO_STATS.blocked_on_reads.load(Ordering::Relaxed);
-
     // 1. Glob multi-file table scan + aggregation
     let total = run_single_i64(&format!(
         "SELECT count(*)::BIGINT FROM scandal_vortex('{glob_str}')"
@@ -797,26 +803,29 @@ fn test_scandal_vortex_multi_file_native_io() -> Result<()> {
     ))?;
     assert_eq!(empty_count, 0);
 
-    // 4. Verify DuckDB's native FileSystem served local reads inline without TASK_EXECUTOR bounce
-    assert!(
-        NATIVE_IO_STATS.reads.load(Ordering::Relaxed) > reads_before,
-        "scandal_vortex must read through DuckDB's FileSystem"
+    assert_local_native_io();
+    Ok(())
+}
+
+fn assert_local_native_io() {
+    assert_eq!(
+        NATIVE_IO_STATS.open_files.load(Ordering::Relaxed),
+        0,
+        "all pooled DuckDB file handles must close when the query ends"
     );
     assert!(
-        NATIVE_IO_STATS.inline_reads.load(Ordering::Relaxed) > inline_before,
+        NATIVE_IO_STATS.reads.load(Ordering::Relaxed) > 0,
+        "scandal_vortex must read segments through DuckDB's FileSystem"
+    );
+    assert!(
+        NATIVE_IO_STATS.inline_reads.load(Ordering::Relaxed) > 0,
         "local scandal_vortex must execute preads inline on the calling DuckDB worker thread"
     );
     assert_eq!(
         NATIVE_IO_STATS.blocked_on_reads.load(Ordering::Relaxed),
-        blocked_before,
+        0,
         "local scandal_vortex must not bounce local reads onto DuckDB TASK_EXECUTOR"
     );
-    assert_eq!(
-        NATIVE_IO_STATS.open_files.load(Ordering::Relaxed),
-        0,
-        "all pooled DuckDB file handles must close after scandal_vortex completes"
-    );
-    Ok(())
 }
 
 #[test]
