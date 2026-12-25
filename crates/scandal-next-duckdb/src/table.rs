@@ -3,27 +3,34 @@
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
-use scandal_duckdb_format::catalog::DirectoryCursor;
 use scandal_duckdb_format::deser::MetaReadError;
-use scandal_duckdb_format::{
-    DuckDbCatalog, DuckDbFileHeader, DuckDbTableMeta, MetaBlockPointer, MetadataBlockStore,
-};
+use scandal_duckdb_format::{DuckDbCatalog, DuckDbFileHeader, DuckDbTableMeta, MetaBlockPointer, MetadataBlockStore};
 use scandal_next::plan::{Cell, Input, Inputs, Need, Plan, Span, Step};
 use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexExpect, VortexResult, vortex_bail};
+use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
+use crate::blocks::{Blocks, block, check, corrupt, follow};
+use crate::directory::{self, Part};
 use crate::file::File;
 
 /// What every part of a table's plan can use without a read.
 pub(crate) struct Table {
     pub meta: DuckDbTableMeta,
     pub session: VortexSession,
-    object: u32,
+    pub blocks: Arc<Blocks>,
     /// The metadata blocks that were read to get here.
     store: MetadataBlockStore,
-    /// Blocks with more than one user. The checksum covers a block, so each is read and checked as a whole.
-    shared: FxHashMap<i64, Cell<ByteBuffer>>,
+}
+
+/// What is known of a table before its directory has been read.
+struct Entry {
+    blocks: Arc<Blocks>,
+    /// Without its row groups.
+    table: Arc<DuckDbTableMeta>,
+    /// The blocks of the catalog.
+    store: MetadataBlockStore,
+    directory: Option<Cell<Part>>,
 }
 
 /// The plan of one table, named `table` or `schema.table`.
@@ -31,47 +38,53 @@ pub fn open(object: u32, table: &str, session: &VortexSession) -> Cell<Arc<Plan>
     let (name, session) = (table.to_owned(), session.clone());
     let header = Span { object, offset: 0, len: DuckDbFileHeader::PREFIX_BYTES as u32 };
     Cell::new(vec![Need::Bytes(header)], move |inputs| {
-        let header = DuckDbFileHeader::parse_prefix(inputs.bytes(0))?;
-        let store = MetadataBlockStore::with_header(header.clone());
-        let roots = [header.active_db.meta_block, header.active_db.free_list];
-        let mut roots: Vec<_> = roots.map(|root| MetaBlockPointer::new(root, 0)).into_iter().filter(MetaBlockPointer::is_valid).collect();
-        roots.dedup_by_key(|root| root.block_id());
-        let need = |id| block(object, &store, id).map(|cell| Need::Value(cell.erase()));
-        if inputs.len() == 1 && !roots.is_empty() {
-            return Ok(Step::More(roots.iter().map(|root| need(root.block_id())).collect::<VortexResult<_>>()?));
+        if inputs.len() == 1 {
+            let header = DuckDbFileHeader::parse_prefix(inputs.bytes(0))?;
+            return Ok(Step::More(vec![Need::Value(entry(object, header, name.clone())?.erase())]));
         }
-        for (at, root) in roots.iter().enumerate() {
-            store.insert(root.block_id(), inputs.value::<ByteBuffer>(at + 1).as_ref().clone().into_bytes());
-        }
-        let mut arrived = 1 + roots.len();
-        let mut catalog = None;
-        let mut directory = DirectoryCursor::default();
-        directory.defer_deletes = true;
-        let read = read(&store, inputs, &mut arrived, |store| {
-            let catalog = match &mut catalog {
-                Some(catalog) => catalog,
-                None => {
-                    let mut entries = DuckDbCatalog::entries(header.clone(), store)?;
-                    entries.select_table(&name).map_err(MetaReadError::Corrupt)?;
-                    catalog.insert(entries)
-                }
-            };
-            directory.populate(catalog, store)?;
-            DuckDbCatalog::read_block_registry(&header, store)
-        })?;
-        let registry = match read {
-            Ok(registry) => registry,
-            Err(missing) => return Ok(Step::More(vec![need(missing)?])),
+        // Then come the parts of the directory, each of which has the next one.
+        let entry = inputs.value::<Entry>(1);
+        let next = match inputs.len() {
+            2 => entry.directory.clone(),
+            parts => inputs.value::<Part>(parts - 1).next.clone(),
         };
-        let mut shared = FxHashMap::default();
-        for id in registry.metadata.into_iter().chain(registry.shared).filter(|&id| !store.contains(id)) {
-            shared.insert(id, block(object, &store, id)?);
+        if let Some(next) = next {
+            return Ok(Step::More(vec![Need::Value(next.erase())]));
         }
-        let meta = catalog.vortex_expect("read with the directory").tables.swap_remove(0);
-        let weight = store.len() * store.width()? as usize;
-        let table = Table { meta, session: session.clone(), object, store, shared };
+        let mut meta = entry.table.as_ref().clone();
+        for part in 2..inputs.len() {
+            let part = inputs.value::<Part>(part);
+            entry.store.insert(part.block.0, part.block.1.clone().into_bytes());
+            meta.row_groups.extend_from_slice(&part.groups);
+        }
+        let weight = entry.store.len() * entry.store.width()? as usize;
+        let table = Table { meta, session: session.clone(), blocks: Arc::clone(&entry.blocks), store: entry.store.clone() };
         Ok(Step::Ready(File::plan(Arc::new(table))?, weight))
     })
+}
+
+/// The catalog has a stream of its own, so all of it is read before it is parsed.
+fn entry(object: u32, header: DuckDbFileHeader, name: String) -> VortexResult<Cell<Entry>> {
+    let mut known = FxHashMap::default();
+    let start = MetaBlockPointer::new(header.active_db.meta_block, 0);
+    for root in [start, MetaBlockPointer::new(header.active_db.free_list, 0)].iter().filter(|root| root.is_valid()) {
+        known.insert(root.block_id(), block(object, &header, root.block_id())?);
+    }
+    let first = known.get(&start.block_id()).map(|cell| Need::Value(cell.erase()));
+    let blocks = Blocks::read(object, header, known)?;
+    Ok(Cell::new([Need::Value(blocks.erase())].into_iter().chain(first).collect(), move |inputs| {
+        let blocks = inputs.value::<Blocks>(0);
+        let store = blocks.store();
+        if let Some(missing) = follow(&store, start, inputs, 1)? {
+            return Ok(Step::More(vec![blocks.need(missing)?]));
+        }
+        let mut catalog = DuckDbCatalog::entries(blocks.header.clone(), &store).map_err(corrupt)?;
+        catalog.select_table(&name)?;
+        let table = Arc::new(catalog.tables.swap_remove(0));
+        let directory = directory::first(Arc::clone(&blocks), Arc::clone(&table))?;
+        let weight = store.len() * store.width()? as usize;
+        Ok(Step::Ready(Entry { blocks, table, store, directory }, weight))
+    }))
 }
 
 /// Runs `read` until it misses a block that has not arrived, which is then the error. Blocks arrive in
@@ -95,39 +108,7 @@ fn read<T>(
     }
 }
 
-fn span(object: u32, store: &MetadataBlockStore, id: i64) -> VortexResult<Span> {
-    Ok(Span { object, offset: store.offset(id)?, len: store.width()? })
-}
-
-fn check(store: &MetadataBlockStore, id: i64, raw: &ByteBuffer) -> VortexResult<ByteBuffer> {
-    store.verify(id, raw.clone().into_bytes()).map(ByteBuffer::from)
-}
-
-/// A block without its checksum.
-fn block(object: u32, store: &MetadataBlockStore, id: i64) -> VortexResult<Cell<ByteBuffer>> {
-    let Some(header) = store.header().cloned() else { vortex_bail!("a DuckDB block without a header") };
-    Ok(Cell::new(vec![Need::Bytes(span(object, store, id)?)], move |inputs| {
-        let store = MetadataBlockStore::with_header(header.clone());
-        let block = check(&store, id, inputs.bytes(0))?;
-        let weight = block.len();
-        Ok(Step::Ready(block, weight))
-    }))
-}
-
 impl Table {
-    /// A block for another user. The same cell for everybody if the file says that there are several.
-    pub fn shared_block(&self, id: i64) -> VortexResult<Cell<ByteBuffer>> {
-        self.shared.get(&id).map_or_else(|| block(self.object, &self.store, id), |cell| Ok(cell.clone()))
-    }
-
-    /// A data block that only one leaf of this column uses.
-    pub fn block(&self, id: i64) -> VortexResult<Need> {
-        self.shared.get(&id).map_or_else(
-            || span(self.object, &self.store, id).map(Need::Bytes),
-            |cell| Ok(Need::Value(cell.erase())),
-        )
-    }
-
     /// The payload of block `id`, which came as input `i`.
     pub fn payload(&self, id: i64, inputs: &Inputs, i: usize) -> VortexResult<ByteBuffer> {
         match &inputs.0[i] {
@@ -143,7 +124,7 @@ impl Table {
         parse: impl Fn(&Table, &MetadataBlockStore) -> Result<(T, usize), MetaReadError> + Send + Sync + 'static,
     ) -> VortexResult<Cell<T>> {
         let table = Arc::clone(self);
-        let need = |table: &Table, id| table.shared_block(id).map(|cell| Need::Value(cell.erase()));
+        let need = |table: &Table, id| table.blocks.need(id);
         let id = start.block_id();
         let first = if self.store.contains(id) { vec![] } else { vec![need(self, id)?] };
         Ok(Cell::new(first, move |inputs| {

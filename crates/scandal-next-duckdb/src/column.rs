@@ -69,11 +69,11 @@ impl Column {
         }
         let mut shared = FxHashMap::default();
         for (&id, _) in users.iter().filter(|&(_, &users)| users > 1) {
-            shared.insert(id, Need::Value(table.shared_block(id)?.erase()));
+            shared.insert(id, Need::Value(table.blocks.shared_block(id)?.erase()));
         }
         let (mut row_ends, mut leaves) = (vec![], vec![]);
         for part in parts() {
-            let need = |id| shared.get(&id).map_or_else(|| table.block(id), |need| Ok(need.clone()));
+            let need = |id| shared.get(&id).map_or_else(|| table.blocks.block(id), |need| Ok(need.clone()));
             let inputs: SmallVec<[Need; 2]> = column.blocks(part).into_iter().map(need).collect::<VortexResult<_>>()?;
             let segment = &column.segments.data[part];
             row_ends.push(segment.row_start + segment.tuple_count);

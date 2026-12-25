@@ -34,8 +34,19 @@ pub struct MetaReader<'a> {
 /// Resume only at a completed field boundary on the same immutable store.
 #[derive(Clone, Copy)]
 pub(crate) struct Bookmark {
-    pointer: MetaBlockPointer,
+    pub pointer: MetaBlockPointer,
     hops: usize,
+}
+
+impl Bookmark {
+    /// Bytes of the stream up to here, including what the first sub-block holds for others.
+    pub fn position(&self, store: &MetadataBlockStore) -> usize {
+        self.hops * store.sub_block_size + self.pointer.offset as usize
+    }
+
+    pub fn position_in_block(&self, store: &MetadataBlockStore) -> usize {
+        self.pointer.sub_block_index() * store.sub_block_size + self.pointer.offset as usize
+    }
 }
 
 impl<'a> MetaReader<'a> {

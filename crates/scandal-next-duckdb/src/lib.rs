@@ -3,7 +3,9 @@
 //! The catalog and the row group directory become a tree of row groups and fields. The segments of a
 //! field are known once its own metadata has been read. Nothing here reads, schedules or caches.
 
+mod blocks;
 mod column;
+mod directory;
 mod file;
 mod overflow;
 mod stats;
