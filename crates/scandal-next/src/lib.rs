@@ -21,6 +21,7 @@ pub mod recipes;
 mod resolve;
 pub mod scan;
 pub mod split;
+pub mod seam;
 mod sync;
 #[cfg(test)]
 mod tests;

@@ -1,0 +1,302 @@
+//! The serial reference core, one step at a time: any [`Frontier`] on one thread. No roles, no
+//! bank, no limit.
+//!
+//! It keeps one entry for each [`Key`] while a scope that holds it has a region below it, and the
+//! bytes of a source once while a scope that asked for them does, and the name of a source while
+//! a scope that brings it does. It checks the rules on [`Ask`]:
+//! a broken rule ends the run with [`Broken`], and nothing is repaired.
+
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
+use std::sync::Arc;
+
+use super::extents::{Extents, Lost};
+use super::serial::{Broken, Counts, Held};
+use super::{Ask, Batch, Buffer, Failure, Frontier, Guard, Inputs, Key, Kinds, Made, Name, Read, Region, Scope, Selection, Source, Span, Step, Value};
+
+/// An asked slot: where it was laid out, the entries of its inputs, and its value once made.
+struct Entry<K: Kinds> {
+    scope: usize,
+    slot: u32,
+    key: Key<K>,
+    inputs: Vec<(usize, bool)>,
+    spans: Vec<Span>,
+    made: Option<Result<Value, Failure<K>>>,
+    weight: usize,
+    ns: u64,
+}
+
+/// An open region: its scopes by number, asked slots not yet reported, and whether a call is due.
+struct Open<T> {
+    rows: Range<u64>,
+    facts: T,
+    scopes: Vec<(u16, usize)>,
+    waits: Vec<(u16, u32, usize)>,
+    fresh: bool,
+}
+
+/// A scope, the entry of each slot that was asked, and how many regions hold it.
+struct Laid<K: Kinds> {
+    scope: Scope<K>,
+    asked: Vec<Option<usize>>,
+    holders: usize,
+}
+
+pub struct Stepped<K: Kinds, F: Frontier<K>, C: Fn() -> u64> {
+    frontier: F,
+    /// Nanoseconds, for [`Made::ns`] and [`Read::issued_ns`].
+    clock: C,
+    regions: BTreeMap<u64, Open<F::Facts>>,
+    scopes: Vec<Laid<K>>,
+    /// The held scopes that bring each source.
+    names: HashMap<Source, Vec<usize>>,
+    keys: HashMap<Key<K>, usize>,
+    entries: Vec<Entry<K>>,
+    todo: Vec<usize>,
+    extents: Extents<K>,
+    issued: Vec<Read>,
+    lost: Arc<Lost>,
+    counts: Counts,
+    held: Held,
+    out: BTreeMap<u64, Result<Batch<K>, Failure<K>>>,
+}
+
+fn broken<T>(rule: &'static str, rows: &Range<u64>) -> Result<T, Broken> { Err(Broken { rule, rows: rows.clone() }) }
+fn index(n: u64) -> usize { usize::try_from(n).unwrap_or(usize::MAX) }
+fn meet(a: &Range<u64>, b: &Range<u64>) -> bool { a.start < b.end && b.start < a.end }
+
+impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
+    pub fn start(frontier: F, clock: C) -> Self {
+        let (rows, facts) = frontier.open();
+        let (mut regions, mut counts) = (BTreeMap::new(), Counts::default());
+        if !rows.is_empty() {
+            counts.regions = 1;
+            regions.insert(rows.start, Open { rows, facts, scopes: vec![], waits: vec![], fresh: true });
+        }
+        Self {
+            frontier, clock, regions, counts, scopes: vec![], names: HashMap::new(), keys: HashMap::new(), entries: vec![], todo: vec![], extents: Extents::default(),
+            issued: vec![], lost: Arc::default(), held: Held::default(), out: BTreeMap::new(),
+        }
+    }
+
+    /// Takes every region as far as it goes without a landing and adds the reads that were
+    /// issued to `reads`. Whether a region was called.
+    pub fn turn(&mut self, reads: &mut Vec<Read>) -> Result<bool, Broken> {
+        for span in self.lost.take() { self.extents.settle(&span, Err(Failure::Dropped(span.clone()))); }
+        let mut progress = false;
+        for start in self.regions.keys().copied().collect::<Vec<_>>() {
+            if let Some(open) = self.regions.remove(&start) { progress |= self.step(open)?; }
+        }
+        reads.append(&mut self.issued);
+        Ok(progress)
+    }
+
+    pub fn land(&mut self, read: Read, bytes: Result<K::Bytes, K::Error>) {
+        let (span, _) = read.landed();
+        self.extents.settle(&span, match bytes {
+            Ok(bytes) if bytes.len() as u64 != span.len() => Err(Failure::Short(span.clone())),
+            Ok(bytes) => Ok(bytes),
+            Err(error) => Err(Failure::Format(error)),
+        });
+    }
+
+    /// The next closed region in the order of rows, once every region before it is closed.
+    pub fn next(&mut self) -> Option<Result<Batch<K>, Failure<K>>> {
+        let open = self.regions.keys().next().copied().unwrap_or(u64::MAX);
+        let first = self.out.keys().next().copied().filter(|start| *start < open)?;
+        self.out.remove(&first)
+    }
+
+    /// What the device needs to read a source, while a scope that brings it is held.
+    pub fn name(&self, source: Source) -> Option<Name<'_>> {
+        let scope = *self.names.get(&source)?.first()?;
+        self.scopes[scope].scope.layout().sources().find(|(other, _)| *other == source).map(|(_, name)| name)
+    }
+
+    pub fn done(&self) -> bool { self.regions.is_empty() && self.out.is_empty() }
+    pub fn held(&self) -> Held { Held { keys: self.keys.len(), bytes: self.extents.held, ..self.held.clone() } }
+    pub fn counts(&self) -> &Counts { &self.counts }
+
+    /// The rule that is broken if `turn` did nothing and no read is in flight.
+    pub fn stuck(&self) -> Option<Broken> {
+        let open = self.regions.values().next()?;
+        Some(Broken { rule: "a region is not closed and nothing is in flight", rows: open.rows.clone() })
+    }
+
+    /// One region: report what was made, ask the frontier, do what it says, until it must wait.
+    fn step(&mut self, mut open: Open<F::Facts>) -> Result<bool, Broken> {
+        let region = Region { rows: open.rows.clone() };
+        let mut progress = false;
+        loop {
+            self.work();
+            let (ready, waits): (Vec<_>, Vec<_>) = open.waits.iter().copied().partition(|w| self.entries[w.2].made.is_some());
+            if ready.is_empty() && !open.fresh { break; }
+            (open.waits, open.fresh, progress) = (waits, false, true);
+            let ask = {
+                let made: Vec<_> = ready.iter().filter_map(|&(scope, slot, e)| {
+                    let entry = &self.entries[e];
+                    Some(Made { scope, slot, value: entry.made.as_ref()?.as_ref(), ns: entry.ns })
+                }).collect();
+                self.frontier.next(&region, &mut open.facts, &made)
+            };
+            match ask {
+                Ask::Enter(scope) => {
+                    self.enter(&open, &scope)?;
+                    let slots = scope.layout().len();
+                    (open.fresh, self.counts.laid, self.held.scopes) = (true, self.counts.laid + slots as u64, self.held.scopes + 1);
+                    open.scopes.push((scope.layout().at(), self.scopes.len()));
+                    for (source, _) in scope.layout().sources() { self.names.entry(source).or_default().push(self.scopes.len()); }
+                    let asked = vec![None; slots];
+                    self.scopes.push(Laid { scope, asked, holders: 1 });
+                }
+                Ask::Slots(list) => list.into_iter().try_for_each(|(at, slot, under)| self.ask(&mut open, at, slot, under))?,
+                Ask::Cut(at) => {
+                    if at <= open.rows.start || at >= open.rows.end { return broken("a cut must lie inside the region", &open.rows); }
+                    let (left, right) = self.frontier.split(&region, open.facts, at);
+                    let mut heirs = vec![0; open.scopes.len()];
+                    for (rows, facts) in [(open.rows.start..at, left), (at..open.rows.end, right)] {
+                        let kept = |(i, (_, s)): &(usize, &(u16, usize))| meet(self.scopes[*s].scope.layout().rows(), &rows).then(|| heirs[*i] += 1).is_some();
+                        let scopes: Vec<_> = open.scopes.iter().enumerate().filter(kept).map(|(_, scope)| *scope).collect();
+                        let waits = open.waits.iter().filter(|w| scopes.iter().any(|(at, _)| *at == w.0)).copied().collect();
+                        self.regions.insert(rows.start, Open { rows, facts, scopes, waits, fresh: true });
+                    }
+                    open.scopes.iter().zip(heirs).for_each(|((_, s), heirs)| self.pass(*s, heirs));
+                    self.counts.regions += 1;
+                    return Ok(true);
+                }
+                Ask::Close(rows, emit) => {
+                    if rows.clip(&open.rows) != rows { return broken("closed with rows outside the region", &open.rows); }
+                    if let Some((at, slot)) = emit {
+                        let entry = open.scopes.iter().find(|(a, _)| *a == at)
+                            .and_then(|(_, s)| self.scopes[*s].asked.get(index(slot.into())).copied().flatten());
+                        let Some(made) = entry.and_then(|e| self.entries[e].made.clone()) else { return broken("closed with a slot that is not made", &open.rows) };
+                        self.out.insert(open.rows.start, made.map(|value| Batch { rows, value }));
+                    }
+                    open.scopes.iter().for_each(|(_, s)| self.pass(*s, 0));
+                    return Ok(true);
+                }
+                Ask::Wait if open.waits.is_empty() => return broken("Wait with nothing unmade", &open.rows),
+                Ask::Wait => {}
+            }
+        }
+        self.regions.insert(open.rows.start, open);
+        Ok(progress)
+    }
+
+    /// A region that held the scope is gone and `heirs` took its place. With the last one go the
+    /// scope's keys and values, and the bytes that no other scope asked for.
+    fn pass(&mut self, s: usize, heirs: usize) {
+        self.scopes[s].holders += heirs;
+        self.scopes[s].holders -= 1;
+        if self.scopes[s].holders > 0 { return; }
+        for e in std::mem::take(&mut self.scopes[s].asked).into_iter().flatten() {
+            self.keys.remove(&self.entries[e].key);
+            (self.held.values, self.entries[e].made) = (self.held.values - std::mem::take(&mut self.entries[e].weight), None);
+        }
+        self.todo.retain(|e| self.entries[*e].scope != s);
+        self.held.scopes -= 1;
+        self.extents.release(s);
+        self.names.retain(|_, scopes| { scopes.retain(|other| *other != s); !scopes.is_empty() });
+    }
+
+    fn enter(&self, open: &Open<F::Facts>, scope: &Scope<K>) -> Result<(), Broken> {
+        let layout = scope.layout();
+        let inside = open.rows.start <= layout.rows().start && layout.rows().end <= open.rows.end;
+        if !inside { return broken("a scope's rows must lie inside the region", &open.rows); }
+        if open.scopes.iter().any(|(at, _)| *at == layout.at()) { return broken("a scope's number names a scope the region still holds", &open.rows); }
+        for (i, slot) in (0..).map_while(|i| Some((i, layout.get(i)?))) {
+            let laid = |input: &super::Input| match input.scope == layout.at() {
+                true => input.slot < i,
+                false => open.scopes.iter().any(|(at, s)| *at == input.scope && self.scopes[*s].scope.layout().get(input.slot).is_some()),
+            };
+            if !slot.inputs.iter().all(laid) { return broken("an input names no slot laid out before its user", &open.rows); }
+            let named = |span: &Span| self.names.contains_key(&span.source) || layout.sources().any(|(source, _)| source == span.source);
+            if !slot.spans.iter().all(named) { return broken("a span names a source that no held scope brings", &open.rows); }
+        }
+        Ok(())
+    }
+
+    fn ask(&mut self, open: &mut Open<F::Facts>, at: u16, slot: u32, under: K::Selection) -> Result<(), Broken> {
+        let held = |at: u16| open.scopes.iter().find(|(a, _)| *a == at).map(|(_, s)| *s);
+        let Some(s) = held(at) else { return broken("an ask names a scope the region does not hold", &open.rows) };
+        let i = index(slot.into());
+        let Some(spec) = self.scopes[s].scope.layout().get(slot) else { return broken("an ask names no slot", &open.rows) };
+        if let Some(e) = self.scopes[s].asked[i] {
+            if self.entries[e].key.under != under { return broken("a slot was asked under two selections", &open.rows); }
+            self.counts.hits += 1;
+            if !open.waits.iter().any(|w| w.2 == e) { open.waits.push((at, slot, e)); }
+            return Ok(());
+        }
+        let key = Key { work: spec.work, rows: spec.rows.clone(), under };
+        if self.keys.contains_key(&key) { return broken("one key is laid out in two scopes", &open.rows); }
+        let mut inputs = vec![];
+        for input in spec.inputs {
+            let asked = held(input.scope).and_then(|s| self.scopes[s].asked.get(index(input.slot.into())).copied().flatten());
+            let Some(e) = asked else { return broken("an input of an asked slot is not asked", &open.rows) };
+            inputs.push((e, input.required));
+        }
+        let (e, spans) = (self.entries.len(), spec.spans.to_vec());
+        self.entries.push(Entry { scope: s, slot, key: key.clone(), inputs, spans: spans.clone(), made: None, weight: 0, ns: 0 });
+        (self.scopes[s].asked[i], self.counts.asked) = (Some(e), self.counts.asked + 1);
+        self.keys.insert(key, e);
+        self.todo.push(e);
+        open.waits.push((at, slot, e));
+        spans.iter().for_each(|span| self.request(span, s));
+        Ok(())
+    }
+
+    /// Run every asked slot whose inputs and bytes are there, until none is left.
+    fn work(&mut self) {
+        let mut changed = true;
+        while std::mem::take(&mut changed) {
+            for e in self.todo.clone() {
+                let Some(result) = self.attempt(e) else { continue };
+                changed = true;
+                match result {
+                    Ok(Step::More(spans)) => {
+                        spans.iter().for_each(|span| self.request(span, self.entries[e].scope));
+                        self.entries[e].spans.extend(spans);
+                    }
+                    Ok(Step::Ready(value, weight)) => {
+                        (self.entries[e].made, self.entries[e].weight, self.held.values) = (Some(Ok(value)), weight, self.held.values + weight);
+                    }
+                    Err(failure) => self.entries[e].made = Some(Err(failure)),
+                }
+            }
+            self.todo.retain(|e| self.entries[*e].made.is_none());
+        }
+    }
+
+    /// `None` while an input or a byte is missing.
+    fn attempt(&mut self, e: usize) -> Option<Result<Step, Failure<K>>> {
+        let entry = &self.entries[e];
+        let failed = |&(input, required): &(usize, bool)| self.entries[input].made.as_ref()?.as_ref().err().filter(|_| required);
+        if let Some(failure) = entry.inputs.iter().find_map(failed) { return Some(Err(failure.clone())); }
+        if entry.inputs.iter().any(|(input, _)| self.entries[*input].made.is_none()) { return None; }
+        let bytes = match entry.spans.iter().map(|span| self.extents.bytes(span)).collect::<Option<Result<Vec<_>, _>>>()? {
+            Ok(bytes) => bytes,
+            Err(failure) => return Some(Err(failure)),
+        };
+        let values: Vec<_> = entry.inputs.iter().map(|(input, _)| self.entries[*input].made.as_ref()?.as_ref().ok()).collect();
+        let start = (self.clock)();
+        let inputs = Inputs { rows: entry.key.rows.clone(), under: &entry.key.under, values: &values, bytes: &bytes };
+        let step = self.scopes[entry.scope].scope.run(entry.slot, inputs);
+        let ns = (self.clock)().saturating_sub(start);
+        let result = match step {
+            Ok(Step::More(spans)) if spans.is_empty() => Err(Failure::EmptyMore(entry.key.work)),
+            step => step.map_err(Failure::Format),
+        };
+        self.counts.recipes += 1;
+        self.entries[e].ns += ns;
+        Some(result)
+    }
+
+    /// Issue what no extent of the source covers yet, for a slot of scope `s`.
+    fn request(&mut self, span: &Span, s: usize) {
+        for gap in self.extents.request(span, s) {
+            (self.counts.reads, self.counts.bytes) = (self.counts.reads + 1, self.counts.bytes + gap.end - gap.start);
+            let guard: Arc<dyn Guard> = self.lost.clone();
+            self.issued.push(Read::guarded(Span::new(span.source, gap), (self.clock)(), self.counts.reads, guard));
+        }
+    }
+}
