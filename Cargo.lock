@@ -6602,6 +6602,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "scandal-next-duckdb"
+version = "0.1.0"
+dependencies = [
+ "arrow-array 60.2.0",
+ "arrow-row 60.2.0",
+ "arrow-schema 60.2.0",
+ "arrow-select 60.2.0",
+ "bytes",
+ "parquet",
+ "rustc-hash",
+ "scandal",
+ "scandal-duckdb-format",
+ "scandal-next",
+ "smallvec",
+ "tempfile",
+ "vortex-array",
+ "vortex-arrow",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-session",
+]
+
+[[package]]
 name = "scandal-next-parquet"
 version = "0.1.0"
 dependencies = [
@@ -6614,7 +6638,9 @@ dependencies = [
  "parking_lot 0.12.5",
  "parquet",
  "scandal",
+ "scandal-duckdb-format",
  "scandal-next",
+ "scandal-next-duckdb",
  "scandal-next-vortex",
  "scandal-parquet",
  "scandal-vortex",

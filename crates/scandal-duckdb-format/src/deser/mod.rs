@@ -147,12 +147,14 @@ impl MetadataBlockStore {
             .ok_or_else(|| vortex_err!("missing DuckDB header"))
     }
 
-    pub(crate) fn width(&self) -> VortexResult<u32> {
+    /// Bytes per block on disk.
+    pub fn width(&self) -> VortexResult<u32> {
         u32::try_from(self.file_header()?.active_db.block_alloc_size)
             .map_err(|_| vortex_err!("oversized DuckDB block"))
     }
 
-    pub(crate) fn offset(&self, id: i64) -> VortexResult<u64> {
+    /// Where block `id` starts in the file.
+    pub fn offset(&self, id: i64) -> VortexResult<u64> {
         self.file_header()?.active_db.block_file_offset(id)
     }
 
@@ -162,7 +164,8 @@ impl MetadataBlockStore {
         })
     }
 
-    pub(crate) fn verify(&self, id: i64, raw: Bytes) -> VortexResult<Bytes> {
+    /// The payload of block `id`, if its checksum matches.
+    pub fn verify(&self, id: i64, raw: Bytes) -> VortexResult<Bytes> {
         let len = self.width()? as usize;
         let offset = self.offset(id)?;
         vortex_ensure!(
@@ -221,7 +224,7 @@ impl MetadataBlockStore {
     /// Creates a private read-only overlay containing `extra` verified blocks
     /// above `self` so `FetchDecode::decode` can verify and advance in one
     /// compute turn without mutating the shared store prior to acceptance.
-    pub(crate) fn overlay(&self, extra: &[(i64, Bytes)]) -> Self {
+    pub fn overlay(&self, extra: &[(i64, Bytes)]) -> Self {
         let mut map = FxHashMap::with_capacity_and_hasher(extra.len(), Default::default());
         for (id, payload) in extra {
             map.insert(*id, payload.clone());

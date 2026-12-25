@@ -10,8 +10,11 @@ use crate::deser::{
 };
 use crate::types::{DuckDbStats, DuckDbType};
 
+/// Reads statistics and `RowGroup` pointers of the catalog's tables, resuming after a missing block.
 #[derive(Default)]
-pub(crate) struct DirectoryCursor {
+pub struct DirectoryCursor {
+    /// Leaves [`DuckDbRowGroupMeta::deleted_rows`](super::DuckDbRowGroupMeta) unread.
+    pub defer_deletes: bool,
     table: usize,
     position: DirectoryPosition,
 }
@@ -26,7 +29,7 @@ enum DirectoryPosition {
 }
 
 impl DirectoryCursor {
-    pub(crate) fn populate(
+    pub fn populate(
         &mut self,
         catalog: &mut DuckDbCatalog,
         store: &MetadataBlockStore,
@@ -68,9 +71,11 @@ impl DirectoryCursor {
         while table.row_groups.len() < count {
             self.position = DirectoryPosition::Groups(mr.bookmark()?, count);
             let mut de = BinaryDeserializer::new(&mut mr);
-            table
-                .row_groups
-                .push(parse_row_group_pointer(&mut de, store)?);
+            let mut group = parse_row_group_pointer(&mut de)?;
+            if !self.defer_deletes {
+                group.deleted_rows = Some(group.read_deletes(store)?).filter(|rows| !rows.is_empty());
+            }
+            table.row_groups.push(group);
         }
         Ok(())
     }

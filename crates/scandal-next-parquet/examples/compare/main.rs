@@ -1,7 +1,8 @@
 //! Runs one scan on the current engine, the new one, or parquet-rs, and says what it cost.
-//! The file is Vortex if its name says so, and Parquet otherwise.
+//! The file name says which format it is: `.vortex`, `.duckdb`, or else Parquet. `--table` is for DuckDB and is
+//! `lineitem` if left out.
 //!
-//! `compare FILE CASE [--engine old|new|both|arrow] [--workers N] [--io N] [--reps N] [--check] [--trace]`
+//! `compare FILE CASE [--table NAME] [--engine old|new|both|arrow] [--workers N] [--io N] [--reps N] [--check] [--trace]`
 
 mod host;
 mod new;
@@ -27,11 +28,12 @@ use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
-use crate::host::{Disk, Job, Pool, run};
+use crate::host::{Disk, Format, Job, Pool, run};
 use crate::queries::Case;
 
 struct Args {
     file: String,
+    format: Format,
     engine: String,
     pool: Pool,
     check: bool,
@@ -116,7 +118,7 @@ fn arrow(case: &Case, args: &Args, session: &VortexSession, rows: &Fingerprint) 
 fn once(case: &Case, args: &Args, engine: &str, session: &VortexSession) -> VortexResult<f64> {
     let file = File::open(&args.file)?;
     let len = file.metadata()?.len();
-    let disk = Disk { file, len, vortex: args.file.ends_with(".vortex"), trace: args.trace, reads: 0.into(), bytes: 0.into() };
+    let disk = Disk { file, len, format: args.format.clone(), trace: args.trace, reads: 0.into(), bytes: 0.into() };
     let rows = Fingerprint::default();
     let batches = <[AtomicU64; 2]>::default();
     let start = Instant::now();
@@ -144,8 +146,13 @@ fn main() -> VortexResult<()> {
     let mut words = std::env::args().skip(1);
     let mut next = || words.next().ok_or_else(|| vortex_err!("missing argument"));
     let (file, name) = (next()?, next()?);
+    let format = match file.rsplit('.').next() {
+        Some("vortex") => Format::Vortex,
+        Some("duckdb") => Format::DuckDb { table: "lineitem".into() },
+        _ => Format::Parquet,
+    };
     let mut args =
-        Args { file, engine: "both".into(), pool: Pool { workers: 1, io: 0 }, check: false, trace: false };
+        Args { file, format, engine: "both".into(), pool: Pool { workers: 1, io: 0 }, check: false, trace: false };
     let mut reps = 1;
     while let Some(word) = words.next() {
         let mut number = || words.next().and_then(|n| n.parse().ok()).ok_or_else(|| vortex_err!("{word} needs a number"));
@@ -154,6 +161,10 @@ fn main() -> VortexResult<()> {
             "--io" => args.pool.io = number()?,
             "--reps" => reps = number()?,
             "--check" => args.check = true,
+            "--table" => match &mut args.format {
+                Format::DuckDb { table } => *table = words.next().ok_or_else(|| vortex_err!("--table needs a name"))?,
+                _ => return Err(vortex_err!("--table is for DuckDB files")),
+            },
             "--trace" => args.trace = true,
             "--engine" => args.engine = words.next().ok_or_else(|| vortex_err!("--engine needs a name"))?,
             _ => return Err(vortex_err!("unknown argument {word}")),
@@ -161,6 +172,9 @@ fn main() -> VortexResult<()> {
     }
     let session = scandal::session::new_scan_session();
     vortex_file::register_default_encodings(&session);
+    if args.engine.split(',').any(|e| e == "arrow") && !matches!(args.format, Format::Parquet) {
+        return Err(vortex_err!("parquet-rs reads Parquet files only"));
+    }
     let engines = if args.engine == "both" { vec!["old", "new"] } else { args.engine.split(',').collect() };
     for case in queries::cases().iter().filter(|case| name.split(',').any(|n| n == case.name)) {
         for rep in 0..reps {

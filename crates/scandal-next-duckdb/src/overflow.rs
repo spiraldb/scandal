@@ -1,0 +1,112 @@
+//! Segments with long strings, which are in blocks of their own.
+//!
+//! The catalog lists the blocks of all long strings of a segment. Which row needs which is only in the
+//! segment itself, so the segment is read first and describes one leaf per block.
+
+use std::sync::Arc;
+
+use rustc_hash::FxHashMap;
+use scandal_duckdb_format::BlockPayloadMap;
+use scandal_duckdb_format::codec::string::OverflowStart;
+use scandal_next::plan::{Cell, Children, Codec, Inputs, Leaf, Need, Opened, Piece, Plan, Step};
+use smallvec::{SmallVec, smallvec};
+use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_buffer::ByteBuffer;
+use vortex_error::{VortexResult, vortex_err};
+
+use crate::column::{Column, Segment};
+
+/// The leaves of one segment.
+struct LongStrings {
+    column: Arc<Column>,
+    part: usize,
+    /// The segment itself and its validity.
+    blocks: BlockPayloadMap,
+    /// The blocks of long strings. Neighbouring leaves use the same ones.
+    cells: FxHashMap<i64, Cell<ByteBuffer>>,
+    runs: Vec<Run>,
+}
+
+/// Rows whose long strings start in the same block.
+struct Run {
+    /// First row in the segment.
+    start: u64,
+    strings: Vec<OverflowStart>,
+}
+
+/// `inputs` are the segment and its validity.
+pub(crate) fn refine(column: &Arc<Column>, part: usize, inputs: SmallVec<[Need; 2]>) -> Cell<Arc<Plan>> {
+    let column = Arc::clone(column);
+    Cell::new(inputs.into_vec(), move |inputs| {
+        let segment = &column.segments.data[part];
+        let (blocks, mut weight) = column.payloads(part, inputs)?;
+        let runs = runs(OverflowStart::of_segment(segment, &blocks)?);
+        let mut cells = FxHashMap::default();
+        for &id in &segment.overflow_blocks {
+            cells.insert(id, column.table.shared_block(id)?);
+        }
+        let ends = runs.iter().skip(1).map(|run| run.start).chain([segment.tuple_count]);
+        let row_ends: Arc<[u64]> = ends.collect();
+        weight += runs.len() * size_of::<Plan>() + segment.overflow_blocks.len() * size_of::<Need>();
+        let dtype = column.dtype().clone();
+        let codec = Arc::new(LongStrings { column: Arc::clone(&column), part, blocks, cells, runs });
+        let leaves: VortexResult<Vec<_>> = (0..row_ends.len()).map(|at| codec.leaf(at, &row_ends)).collect();
+        Ok(Step::Ready(Arc::new(Plan::concat(dtype, row_ends, Children::resident(leaves?))), weight))
+    })
+}
+
+/// The last string of a block goes on in the next one, so it is apart from the others.
+fn runs(strings: Vec<OverflowStart>) -> Vec<Run> {
+    let mut runs = vec![Run { start: 0, strings: vec![] }];
+    for (i, &string) in strings.iter().enumerate() {
+        let continues = strings.get(i + 1).is_none_or(|next| next.block != string.block);
+        let run = runs.last_mut().filter(|run| run.strings.is_empty() || run.strings[0].block == string.block && !continues);
+        match run {
+            Some(run) => run.strings.push(string),
+            None => runs.push(Run { start: string.row, strings: vec![string] }),
+        }
+    }
+    runs
+}
+
+impl LongStrings {
+    fn need(&self, id: i64) -> VortexResult<Need> {
+        let cell = self.cells.get(&id).ok_or_else(|| vortex_err!("DuckDB block {id} is not one of its segment"))?;
+        Ok(Need::Value(cell.erase()))
+    }
+
+    fn leaf(self: &Arc<Self>, at: usize, row_ends: &[u64]) -> VortexResult<Arc<Plan>> {
+        let run = &self.runs[at];
+        let first = run.strings.first().map(|string| self.need(string.block)).transpose()?;
+        let codec = Arc::clone(self) as Arc<dyn Codec>;
+        let leaf = Leaf { part: at as u32, inputs: first.into_iter().collect(), likely: smallvec![], codec };
+        Ok(Arc::new(Plan::leaf(row_ends[at] - run.start, self.column.dtype().clone(), leaf)))
+    }
+}
+
+impl Codec for LongStrings {
+    fn open(&self, part: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
+        let run = &self.runs[part as usize];
+        let mut blocks = self.blocks.clone();
+        let mut next = run.strings.first().map(|string| string.block);
+        // Blocks came in the order in which the strings need them.
+        for i in 0..inputs.len() {
+            if let Some(id) = next {
+                blocks.insert(id, inputs.value::<ByteBuffer>(i).as_ref().clone());
+            }
+            next = None;
+            for string in &run.strings {
+                next = next.or(string.missing_block(&blocks)?);
+            }
+        }
+        if let Some(id) = next {
+            return Ok(Step::More(vec![self.need(id)?]));
+        }
+        let start = self.column.segments.data[self.part].row_start + run.start;
+        Ok(Step::Ready(Arc::new(Segment { part: self.part, start, blocks, values: None }), size_of::<Segment>()))
+    }
+
+    fn decode(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        self.column.decode(run, ctx)
+    }
+}
