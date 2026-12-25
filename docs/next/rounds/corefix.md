@@ -29,5 +29,5 @@ One commit each. Every fixed finding has a test that failed before its fix.
 - `cargo test -p scandal-next --lib`: 43 pass. `a_chunk_that_describes_itself` fails, as before.
 - Loom, six models: 778, 40, 26, 12, 7 and 4 interleavings, all pass. Without the fix the new one fails.
 - Oracle, simulated: 10,000 of 10,000 cases pass.
-- Oracle, threaded: 20,000 cases still running when this was written.
+- Oracle, threaded: 20,000 of 20,000 cases pass.
 - Not run: the readers' tests and real files, and no cost was measured for the slot lock in `register`.
