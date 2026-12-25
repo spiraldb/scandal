@@ -11,6 +11,20 @@ pub(super) enum Plant {
     AliasRevision,
     BadSlice,
     EarlyEnd,
+    LostWake,
+    WrongKey,
+    DoubleClose,
+    Leak,
+    FatalAdvice,
+    IgnoreAsker,
+    StaleDeletes,
+    LostHandle,
+    LateError,
+    EarlyJoin,
+    DecodeGap,
+    LocalRows,
+    PrivateTable,
+    BadRebuild,
 }
 
 impl Trial {
@@ -27,9 +41,28 @@ impl Trial {
             *result
         };
         match self {
+            Projection | Positions => return super::selection::run(self, seed, plant),
+            RoundTrip | Rate(_) => return super::policy::run(self, seed, broken),
+            Expression(_) | Remake(_) => return super::values::run(self, seed, plant),
+            FailedCharge => {
+                // A single required read fails. No sibling, outstanding I/O or exported buffer.
+                log.reads.push((2, 0..8));
+                let mut charged = 8;
+                log.memory.push(charged);
+                if !broken && plant != Plant::Leak {
+                    charged -= 8;
+                }
+                log.memory.push(charged);
+                log.end = Some(Err(42));
+                return log;
+            }
             Collision => {
                 for recipe in [n, n + 1] {
-                    log.given.push(make(if broken { 0 } else { recipe }, recipe, 0));
+                    let published = if plant == Plant::WrongKey { 2 * n + 1 - recipe } else { recipe };
+                    make(published, recipe, 0);
+                }
+                for key in [n, n + 1] {
+                    log.given.push(cache[&if broken { n } else { key }]);
                 }
                 log.rows.push((0, 1));
             }
@@ -47,7 +80,7 @@ impl Trial {
                 let full = (1 << n) - 1;
                 let mut selected = full;
                 for step in 0..2 {
-                    if step == 1 {
+                    if step == 1 && !(plant == Plant::StaleDeletes && matches!(cause, super::Cause::Deletes)) {
                         selected &= mask(cause, n, cut);
                     }
                     log.given.push(make(if broken { 0 } else { selected }, selected, step));
@@ -66,7 +99,8 @@ impl Trial {
                     }
                 }
                 for at in [0, cut] {
-                    waiting.push(if broken { at } else { 0 });
+                    let lost = plant == Plant::LostHandle && matches!(when, When::After);
+                    waiting.push(if broken || lost { at } else { 0 });
                 }
                 for key in waiting {
                     make(key, n, 1);
@@ -89,7 +123,9 @@ impl Trial {
                         }
                         return log;
                     }
-                    ErrorAt::Optional | ErrorAt::BeyondLimit if broken => {
+                    ErrorAt::Optional | ErrorAt::BeyondLimit if broken
+                        || (plant == Plant::FatalAdvice && matches!(at, ErrorAt::Optional))
+                        || (plant == Plant::LateError && matches!(at, ErrorAt::BeyondLimit)) => {
                         log.end = Some(Err(42));
                         return log;
                     }
@@ -125,6 +161,7 @@ impl Trial {
                 }
                 match on {
                     RetryOn::Memory => available += 8,
+                    RetryOn::NewAsker if plant == Plant::IgnoreAsker => {}
                     RetryOn::NewAsker => askers.push(0),
                     RetryOn::Head => first = 1,
                 }
@@ -165,7 +202,7 @@ impl Trial {
                     log.reads.push((id, 0..8));
                     log.closed.push(u64::from(id - 2));
                 }
-                if early && broken {
+                if early && (broken || plant == Plant::DoubleClose) {
                     log.closed.push(0);
                 }
                 log.rows.push((1, 1));
@@ -215,7 +252,7 @@ impl Trial {
                     start = end;
                 }
             }
-            Join(_) | Dictionary(_) => {
+            Join(_) | JoinTiming(_) | Dictionary(_) => {
                 let order = self.order(seed);
                 let mut missing = order.len();
                 for (i, column) in order.into_iter().enumerate() {
@@ -224,11 +261,15 @@ impl Trial {
                     if matches!(self, Dictionary(_)) && ready {
                         log.made_at.push(i + 1);
                     }
-                    if broken || missing == 0 {
+                    if matches!(self, JoinTiming(_)) && missing == usize::from(broken || plant == Plant::EarlyJoin) {
+                        log.made_at.push(i + 1);
+                        log.rows.push((0, 1));
+                    }
+                    if broken || (missing == 0 && plant != Plant::LostWake) {
                         log.wakes += 1;
                     }
                 }
-                if missing == 0 {
+                if missing == 0 && !matches!(self, JoinTiming(_)) {
                     log.rows.push((0, 1));
                 }
             }
