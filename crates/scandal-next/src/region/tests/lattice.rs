@@ -17,7 +17,7 @@ use vortex_functions::expr::{dynamic, is_null};
 use vortex_functions::list_contains::InList;
 
 use crate::region::Rows;
-use crate::condition::{Advice, ConditionId, Conditions, InclusiveUpper, Runs, Zone, ZoneTable};
+use crate::condition::{Advice, ConditionId, Conditions, Dictionary, InclusiveUpper, Runs, Zone, ZoneTable};
 use crate::fields::Path;
 
 struct Rng(u64);
@@ -160,7 +160,7 @@ impl Event {
         let runs = if let Some(t) = &self.table {
             Runs::zones(self.path.clone(), 7, t, ctx)?
         } else {
-            Runs::values(self.path.clone(), 11, self.dict.as_ref().unwrap(), ctx)?
+            Runs::values(self.path.clone(), 11, Dictionary::from_array(self.dict.as_ref().unwrap()))
         };
         rows.learn(7..11, &runs, None, conditions, ctx);
         Ok(())

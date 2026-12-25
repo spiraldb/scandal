@@ -1224,8 +1224,10 @@ fn join_bounds_apply_only_to_the_whole_input() -> VortexResult<()> {
     Ok(())
 }
 
-#[test]
-fn prepared_statistics_follow_replaced_files() -> VortexResult<()> {
+#[rstest::rstest]
+fn prepared_statistics_follow_replaced_files(
+    #[values("scandal_parquet", "next_parquet")] scan: &str,
+) -> VortexResult<()> {
     let dir = tempdir()?;
     let db = Database::open_in_memory()?;
     let conn = db.connect()?;
@@ -1240,10 +1242,10 @@ fn prepared_statistics_follow_replaced_files() -> VortexResult<()> {
         conn.query(&format!("COPY ({input}) TO '{path}' (FORMAT parquet)"))?;
         if step == 0 {
             conn.query(&format!(
-                "PREPARE filtered AS SELECT k FROM scandal_parquet('{path}') WHERE k > 50000 OR k IS NULL ORDER BY k"
+                "PREPARE filtered AS SELECT k FROM {scan}('{path}') WHERE k > 50000 OR k IS NULL ORDER BY k"
             ))?;
             conn.query(&format!(
-                "PREPARE counts AS SELECT COUNT(k), MIN(k), MAX(k) FROM scandal_parquet('{path}')"
+                "PREPARE counts AS SELECT COUNT(k), MIN(k), MAX(k) FROM {scan}('{path}')"
             ))?;
         }
         for (name, sql) in [
@@ -1375,12 +1377,14 @@ fn common_subplans_distinguish_pushed_filters() -> VortexResult<()> {
     conn.query("SET debug_verify_serializer=true")?;
     // Reduced TPC-H Q22. DuckDB can share the two aggregates if the scan's serialized
     // identity omits the pushed comparison, returning 25.5 twice instead of 0 and 25.5.
-    assert_same(
-        &conn,
-        &format!("scandal_parquet('{path}')"),
-        "SELECT avg(balance) FROM {t} WHERE balance > 0.00
-         UNION ALL SELECT avg(balance) FROM {t} ORDER BY 1",
-    )?;
+    for function in ["scandal_parquet", "next_parquet"] {
+        assert_same(
+            &conn,
+            &format!("{function}('{path}')"),
+            "SELECT avg(balance) FROM {t} WHERE balance > 0.00
+             UNION ALL SELECT avg(balance) FROM {t} ORDER BY 1",
+        )?;
+    }
 
     // Equal cardinalities hide accidental reuse unless the branch and its values stay paired.
     let query = "SELECT 1 AS tag, balance FROM {t} WHERE balance BETWEEN -30.00 AND -21.00
@@ -2108,8 +2112,10 @@ fn multi_file_octet_length_pushes_byte_length() -> VortexResult<()> {
     Ok(())
 }
 
-#[test]
-fn distinct_count_stats_unlock_partial_aggregate_below_join() -> VortexResult<()> {
+#[rstest::rstest]
+fn distinct_count_stats_unlock_partial_aggregate_below_join(
+    #[values("scandal_parquet", "next_parquet")] scan: &str,
+) -> VortexResult<()> {
     let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
     let db = Database::open_in_memory()?;
     scandal_duckdb::initialize(&db)?;
@@ -2128,7 +2134,7 @@ fn distinct_count_stats_unlock_partial_aggregate_below_join() -> VortexResult<()
     let sql = format!(
         "SELECT c_count, COUNT(*) AS custdist FROM (\
             SELECT c_custkey, COUNT(o_orderkey) AS c_count \
-            FROM scandal_parquet('{}') LEFT OUTER JOIN scandal_parquet('{}') \
+            FROM {scan}('{}') LEFT OUTER JOIN {scan}('{}') \
             ON c_custkey = o_custkey \
             GROUP BY c_custkey\
          ) t GROUP BY c_count ORDER BY custdist DESC, c_count DESC",

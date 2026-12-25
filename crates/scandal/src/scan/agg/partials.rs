@@ -5,14 +5,11 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use vortex_array::arrays::{ConstantArray, StructArray};
 use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
-use vortex_array::scalar::Scalar;
-use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, IntoArray};
+use vortex_array::ArrayRef;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
-use super::{AccumulatorSet, AccumulatorSlot};
+use super::AccumulatorSet;
 use crate::format::ExpansionRequest;
 use crate::scan::compute::expr_contains_row_idx;
 use crate::scan::group_by::group_by_field_names;
@@ -95,17 +92,7 @@ impl PartialWindow {
     }
 
     pub(in crate::scan) fn flush(&self, state: &mut AccumulatorSet) -> VortexResult<ArrayRef> {
-        let mut columns = Vec::with_capacity(state.slots.len());
-        for slot in &mut state.slots {
-            let value = match slot {
-                AccumulatorSlot::CountStar(n) => Scalar::from(std::mem::take(n)),
-                AccumulatorSlot::Accumulator { acc, .. } => acc.flush()?,
-                AccumulatorSlot::Invalid(msg) => return Err(vortex_err!("{msg}")),
-            };
-            columns.push(ConstantArray::new(value, 1).into_array());
-        }
-        let row = StructArray::try_new(self.names.clone(), columns, 1, Validity::NonNullable)?
-            .into_array();
+        let row = state.flush_partials(self.names.clone())?;
         vortex_ensure!(
             row.dtype() == &self.dtype,
             "Unexpected partial state schema"

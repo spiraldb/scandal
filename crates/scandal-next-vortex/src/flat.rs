@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use scandal_next::plan::{Bound, Cell, Codec, Opening, Run, Span, Step};
-use vortex_array::arrays::{ChunkedArray, DictArray};
+use vortex_array::arrays::ChunkedArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::serde::SerializedArray;
@@ -33,12 +33,12 @@ fn flats(layout: &LayoutRef, out: &mut Vec<LayoutRef>) -> VortexResult<()> {
     } else if layout.is::<Chunked>() {
         (0..layout.nslots()).try_for_each(|chunk| flats(&child(layout, chunk)?, out))?;
     } else {
-        vortex_bail!("a {} layout for dictionary values or statistics is not supported", layout.encoding_id());
+        vortex_bail!("a {} layout for statistics is not supported", layout.encoding_id());
     }
     Ok(())
 }
 
-/// A shared value made from all rows of a layout, such as a dictionary or statistics.
+/// Statistics from all rows of a layout.
 pub(crate) fn array<T: Send + Sync + 'static>(
     file: &Arc<File>,
     layout: &LayoutRef,
@@ -54,9 +54,8 @@ pub(crate) fn array<T: Send + Sync + 'static>(
             1 => arrays.swap_remove(0),
             _ => ChunkedArray::try_new(arrays, dtype.clone())?.into_array(),
         };
-        // Whoever uses it may use it often, and what is kept should not hold on to a larger read.
+        // Keep dictionary encodings so predicates can search compressed values.
         let mut ctx = file.ctx();
-        let array = array.execute::<Canonical>(&mut ctx)?.into_array();
         let weight = array.nbytes() as usize;
         Ok(Step::Ready(make(array, &mut ctx)?, weight))
     }))
@@ -66,33 +65,26 @@ pub(crate) fn array<T: Send + Sync + 'static>(
 pub(crate) struct Blocks {
     pub file: Arc<File>,
     pub layout: LayoutRef,
-    /// Of the values, not of the codes.
     pub dtype: DType,
     pub chunked: bool,
 }
 
-/// An encoded array, and the values if it holds codes. The encodings give access to any row, so
-/// nothing is decompressed until a batch says which rows it wants.
-pub(crate) struct Block { array: ArrayRef, values: Option<Arc<ArrayRef>> }
-
 impl Codec for Blocks {
-    type Inputs = (Span, Option<Cell<ArrayRef>>);
-    type Opened = Block;
+    type Inputs = Span;
+    type Opened = ArrayRef;
     fn dtype(&self) -> DType { self.dtype.clone() }
 
-    fn open(&self, part: u32, (data, values): Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
+    fn open(&self, part: u32, data: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
         let block = if self.chunked { child(&self.layout, part as usize)? } else { Arc::clone(&self.layout) };
         let weight = data.len();
         let array = parse(&self.file, &block, data.clone())?;
-        Ok(Step::Ready(Block { array, values }, weight))
+        Ok(Step::Ready(array, weight))
     }
 
-    fn decode(&self, run: Run<'_, Block>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        let (mut arrays, mut values) = (vec![], None);
+    fn decode(&self, run: Run<'_, ArrayRef>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let mut arrays = vec![];
         for piece in run.iter() {
-            let block = piece.opened;
-            values = values.or(block.values.as_deref());
-            let mut array = block.array.clone();
+            let mut array = piece.opened.clone();
             if piece.rows != (0..array.len() as u64) {
                 array = array.slice(piece.rows.start as usize..piece.rows.end as usize)?;
             }
@@ -106,12 +98,6 @@ impl Codec for Blocks {
             [_] => arrays.swap_remove(0),
             [first, ..] => { let dtype = first.dtype().clone(); ChunkedArray::try_new(arrays, dtype)?.into_array() }
         };
-        let Some(values) = values else { return Ok(array) };
-        // Filters are cheaper on the dictionary than on rows, unless there are fewer rows.
-        if values.len() <= array.len() {
-            let codes = array.execute::<Canonical>(ctx)?.into_array();
-            return Ok(DictArray::try_new(codes, values.clone())?.into_array());
-        }
-        Ok(values.take(array)?.execute::<Canonical>(ctx)?.into_array())
+        Ok(array)
     }
 }

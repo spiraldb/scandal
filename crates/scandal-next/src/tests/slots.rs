@@ -28,7 +28,7 @@ fn parse(reads: &Arc<Reads>, slot: &Arc<Slot>) {
     let sweep = &mut Sweep::new(reads, 1 << 20, None);
     sweep.visit(slot, Urgency { class: Class::Required, at: 1 }, Until::Done, None);
     sweep.finish();
-    assert!(sweep.open(|_| {}));
+    assert!(sweep.open(None, |_| {}));
     sweep.finish();
 }
 
@@ -77,7 +77,7 @@ fn finish(reads: &Arc<Reads>, slot: &Arc<Slot>, mut fail: impl FnMut() -> bool) 
         let sweep = &mut Sweep::new(reads, 1 << 20, None);
         sweep.visit(slot, Urgency { class: Class::Required, at }, Until::Done, None);
         sweep.finish();
-        let _ = sweep.open(|_| {});
+        let _ = sweep.open(None, |_| {});
         sweep.finish();
         for read in reads.take(usize::MAX, 0, 0, true) {
             let bytes = if fail() { Err(vortex_err!("injected")) } else { Ok(answer(read.span)) };
@@ -446,7 +446,7 @@ fn a_parser_failure_wakes_a_consumer_after_delivery() {
         assert!(!reads.has_woken());
         let mut explorer = Sweep::new(&reads, 0, None);
         explorer.visit(&slot, Urgency { class: Class::Evidence, at: 1 }, Until::Done, None);
-        assert!(explorer.open(|_| {}));
+        assert!(explorer.open(None, |_| {}));
         explorer.finish();
         if more {
             let next = reads.take(1, 0, 0, true).pop().unwrap();
@@ -511,7 +511,7 @@ fn shared_dependencies_cost_one_read_and_one_subscription() {
     sweep.visit(&slot, Urgency { class: Class::Required, at: 0 }, Until::Done, None);
     sweep.finish();
     drop(sweep);
-    assert_eq!((reads.unread(&cell, &mut vec![]), Arc::strong_count(&waiter) - 1), (100, 1));
+    assert_eq!((reads.unread(&cell, &mut Default::default()), Arc::strong_count(&waiter) - 1), (100, 1));
     pump(&reads, 1);
     assert!(waiter.park());
 }
@@ -567,4 +567,17 @@ fn a_lent_projection_can_wait_for_admission() {
     ask(&reads, &next, Class::Required, 100);
     assert_eq!((reads.reserved(), reads.pending(), reads.stats().peak_bytes), (1600, 0, 1600));
     assert!(reads.take(1, 0, 0, true).is_empty());
+}
+
+#[test]
+fn dictionary_dependencies_count_shared_inputs_once() {
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
+    let children: Vec<_> = (0..1024).map(|i| Cell::read(span(0, i, 1), |_| Ok(Step::Ready((), 0)))).collect();
+    let twice = children.iter().chain(&children).cloned().collect::<Vec<_>>();
+    let root = Cell::read(twice, |_| Ok(Step::Ready((), 0)));
+    crate::resolve::PROBES.set(0);
+    let mut counted = Default::default();
+    assert_eq!(reads.unread(&children[0].erase(), &mut counted), 8);
+    assert_eq!(reads.unread(&root.erase(), &mut counted), 1023 * 8);
+    assert!(crate::resolve::PROBES.get() <= 4 * 1024);
 }

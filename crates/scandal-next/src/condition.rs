@@ -7,7 +7,7 @@ pub use zones::{InclusiveUpper, Zone, ZoneColumns, ZoneTable};
 #[cfg(test)]
 mod tests;
 
-pub(crate) use domain::{Facts, Runs};
+pub(crate) use domain::{Dictionary, Facts, Runs};
 use domain::{Domain, NULL};
 use truth::Truth;
 
@@ -25,13 +25,12 @@ use vortex_array::arrays::{BoolArray, ConstantArray};
 use vortex_array::dtype::{DType, Field, FieldMask};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar_fn::builtin::{boolean::Boolean, compare::Compare, is_not_null::IsNotNull, literal::Literal, operators::BooleanOperator};
+use vortex_array::scalar_fn::builtin::{boolean::Boolean, compare::Compare, literal::Literal, operators::BooleanOperator};
 use vortex_expr::ArrayExprExt;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_functions::dynamic::DynamicComparison;
 use vortex_functions::dynamic_expression::DynamicExpression;
-use vortex_functions::is_null::IsNull;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
@@ -144,10 +143,8 @@ impl Condition {
         let updates = DynamicExprUpdates::new(&expr);
         vortex_ensure!(is_advice || updates.is_none(), "a filter must not change, and may be given as advice instead: {expr}");
         let generation = updates.as_ref().map_or(0, DynamicExprUpdates::version);
-        let fields = fields_read(schema, &expr)?;
-        let validity_only = (expr.is::<IsNull>() || expr.is::<IsNotNull>()) && expr.child(0).dtype().is_struct()
-            && fields.iter().any(|field| field.matches(expr.child(0)));
-        let input = schema.input(&fields, validity_only)?;
+        let fields = fields_read(schema, ScanMasks::referenced_field_masks(&expr))?;
+        let input = schema.input(&fields, &expr)?;
         let fallible = !is_advice && may_fail(&expr);
         let proofs = Proofs::compile(&expr, is_advice, generation, &fields);
         Ok(Self { id, expr, input, fields, fallible, is_advice, updates,
@@ -207,7 +204,7 @@ impl Condition {
         let Some(path) = self.decided_by() else { return Ok(Conclusion::default()) };
         vortex_ensure!(self.fields[0].dtype.eq_ignore_nullability(values.dtype()), "wrong dictionary type");
         let mut facts = Facts::default();
-        facts.meet(rows.clone(), &Runs::values(path.clone(), rows.end, values, ctx)?, None);
+        facts.meet(rows.clone(), &Runs::values(path.clone(), rows.end, Dictionary::from_array(values)), None);
         let mut result = self.judge(&facts, rows.clone(), false, ctx)?;
         result.values = Some(Box::new(self.judge(&facts, rows, true, ctx)?));
         Ok(result)
@@ -235,19 +232,23 @@ impl Condition {
         Ok(Conclusion { reject: RowSet::from_ranges(no), accept: RowSet::from_ranges(yes), values: None })
     }
 
+    fn null_passes(&self, p: &Proofs, i: usize, ctx: &mut ExecutionCtx) -> Option<bool> {
+        *p.nulls.get(i)?.get_or_init(|| {
+            #[cfg(test)]
+            NULL_TRIALS.set(NULL_TRIALS.get() + 1);
+            let field = &self.fields[0];
+            let null = ConstantArray::new(Scalar::null(field.dtype.as_nullable()), 1).into_array();
+            let input = self.input.trial(field, &null, field.nulls().nth(i)).ok()?;
+            Some(p.filter(&input, ctx).ok()?.value(0))
+        })
+    }
+
     fn outcomes(&self, p: &Proofs, inputs: &mut [Domain], ctx: &mut ExecutionCtx) -> VortexResult<Truth> {
         if let [d] = inputs && d.kinds & !NULL != 0
             && let Some(mut result) = d.dictionary(self, p, ctx)? {
             if result != Truth::BOTH && d.kinds & NULL != 0 {
-                for (depth, trial) in self.fields[0].nulls().zip(&p.nulls) {
-                    let pass = trial.get_or_init(|| {
-                        #[cfg(test)]
-                        NULL_TRIALS.set(NULL_TRIALS.get() + 1);
-                        let field = &self.fields[0];
-                        let null = ConstantArray::new(Scalar::null(field.dtype.as_nullable()), 1).into_array();
-                        let input = self.input.trial(field, &null, Some(depth)).ok()?;
-                        Some(p.filter(&input, ctx).ok()?.value(0))
-                    });
+                for i in 0..p.nulls.len() {
+                    let pass = self.null_passes(p, i, ctx);
                     result = result.union(pass.map_or(Truth::BOTH, Truth::boolean));
                 }
             }
@@ -331,9 +332,9 @@ fn has_values(expr: &BoundExpression) -> bool {
     expr.as_opt::<DynamicComparison>().is_none_or(|dynamic| dynamic.scalar().is_some()) && expr.children().iter().all(has_values)
 }
 
-fn fields_read(schema: &mut Fields, expr: &BoundExpression) -> VortexResult<SmallVec<[Arc<Binding>; 2]>> {
+pub(crate) fn fields_read(schema: &mut Fields, masks: Vec<FieldMask>) -> VortexResult<SmallVec<[Arc<Binding>; 2]>> {
     let mut fields = SmallVec::<[Arc<Binding>; 2]>::new();
-    for mask in ScanMasks::referenced_field_masks(expr) {
+    for mask in masks {
         let field = match &mask {
             FieldMask::Exact(path) | FieldMask::Prefix(path) => schema.named(path.parts().iter().map_while(|part| match part {
                 Field::Name(name) => Some(name),

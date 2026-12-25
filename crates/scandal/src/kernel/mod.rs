@@ -14,6 +14,8 @@ pub mod dict_filter;
 pub(crate) mod float_extremum;
 pub(crate) mod float_sum;
 pub mod gallop;
+pub mod group_by;
+pub use crate::scan::agg::AccumulatorSet;
 pub(crate) mod integer;
 pub mod key_runs;
 pub(crate) mod key_span;
@@ -26,6 +28,8 @@ pub(crate) mod partitions;
 #[cfg(feature = "merge")]
 pub(crate) mod prefix;
 pub mod probe;
+pub mod project;
+pub mod unnest;
 #[cfg(any(feature = "probe", feature = "merge"))]
 pub mod row_key;
 pub mod row_set;

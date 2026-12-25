@@ -35,7 +35,7 @@ mod morsel_execution;
 mod partial;
 mod preview;
 mod project;
-pub(in crate::scan) use project::try_eval_dict_pushdown_canonical;
+pub(crate) use project::try_eval_dict_pushdown_canonical;
 mod projection;
 pub(super) use projection::{ProjectDependencies, ProjectResume};
 mod reduction;
@@ -88,10 +88,9 @@ pub(crate) use self::filter::{
 pub(crate) use self::lists::{resolve_ready_lists, resolve_ready_lists_at_plan_path};
 pub(super) use self::morsel_execution::ReadCandidate;
 pub(crate) use self::morsel_execution::{MorselExecution, ResultCacheCandidate};
-pub(crate) use self::project::{
-    apply_bound_with_row_idx, eval_expr_with_dict_pushdown, execute_projected_array,
-    expr_contains_row_idx,
-};
+#[cfg(test)]
+use self::project::execute_projected_array;
+pub(crate) use self::project::{eval_expr_with_dict_pushdown, expr_contains_row_idx};
 pub(crate) use self::rows::{
     dtype_contains_list, masks_for_plan, peel_dict_plan, resolve_path_in_plan,
     resolve_path_in_struct_ref, selection_contains_path, step_list_element_masks,

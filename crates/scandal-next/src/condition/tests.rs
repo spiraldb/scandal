@@ -501,7 +501,7 @@ fn values_decide_only_what_holds_for_all_rows() -> VortexResult<()> {
             let mut prove = |valid| {
                 let mut facts = Facts::default();
                 if let Some(path) = condition.decided_by() {
-                    facts.meet(0..10, &Runs::values(path.clone(), 10, &values, &mut ctx).unwrap(), None);
+                    facts.meet(0..10, &Runs::values(path.clone(), 10, Dictionary::from_array(&values)), None);
                     if valid {
                         let count = Zone { null_count: Some(0), ..Default::default() };
                         let table = ZoneTable::from_zones(values.dtype().clone(), [10].into(), &[count], &mut ctx).unwrap();

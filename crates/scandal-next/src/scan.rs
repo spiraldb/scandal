@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::Arc;
 
 use rustc_hash::FxHashSet;
+use scandal::plan::Emit;
 use vortex_array::expr::BoundExpression;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
@@ -16,7 +17,6 @@ use crate::aggregate::Measure;
 use crate::batch;
 use crate::condition::{Advice, ConditionId};
 use crate::explore::{Explore, Explored};
-use crate::fields::Path;
 use crate::query::BoundQuery;
 use crate::region::Rows;
 use crate::handle::{Handle, WeakHandle};
@@ -35,9 +35,8 @@ use crate::sync::{Guard, Mutex, Operation, lock, try_lock};
 pub struct Query {
     /// Rows for which it is false or null are left out.
     pub filter: Option<BoundExpression>,
-    /// Output columns. A nested field is named after its last step, and is null wherever a struct
-    /// around it is.
-    pub projection: Vec<Path>,
+    /// The expression evaluated on surviving rows. Accepts [`Emit::Project`] or [`Emit::Unnest`].
+    pub emit: Emit,
     pub ordered: bool,
     pub wanted: Wanted,
 }
@@ -208,7 +207,7 @@ pub(crate) struct Shared {
     pub reads: Arc<Reads>,
     pub ledger: Ledger,
     pub query: BoundQuery,
-    session: VortexSession,
+    pub(crate) session: VortexSession,
     notify: Arc<dyn Fn() + Send + Sync>,
     workers: AtomicUsize,
     pub memory: usize,
@@ -316,7 +315,7 @@ impl Scan {
 
     pub(crate) fn open_with_measures(plan: Arc<Plan>, query: Query, config: Config, measures: Vec<Measure>) -> VortexResult<Self> {
         let ordered = query.ordered;
-        let (query, limit) = BoundQuery::bind(plan.dtype(), query, measures)?;
+        let (query, limit) = BoundQuery::bind(plan.dtype(), query, measures, &config.session)?;
         let reads = Reads::new(config.link, config.resident.clone());
         let task = (limit > 0 && plan.rows() > 0).then(|| Task::Explore(Explore::new(plan)));
         let scan = Shared {
@@ -549,7 +548,7 @@ impl Shared {
 
     /// How many of `rows` candidates can be of use.
     pub fn expect_rows(&self, rows: u64) -> u64 {
-        if self.query.conditions.is_empty() { rows.min(self.remaining.load(Relaxed)) } else { rows }
+        if !self.query.expands() && self.query.conditions.is_empty() { rows.min(self.remaining.load(Relaxed)) } else { rows }
     }
 
     pub fn enough(&self, batches: &[batch::Batch]) -> bool {

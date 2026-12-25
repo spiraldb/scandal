@@ -7,6 +7,8 @@ use crate::scan::Lookahead;
 pub const MAX_GAP: u64 = 64 << 10;
 /// Coalescing stops here. A single need may be larger.
 pub const MAX_READ: u64 = 8 << 20;
+/// Group adjacent legal cuts into leaves before scheduling.
+pub const RUN_BYTES: u64 = 16 << 10;
 /// A batch ends at the last leaf boundary within these, or at the first one. The bytes are its share
 /// of the leaves it covers, and at least one leaf of each column fits.
 pub const BATCH_ROWS: u64 = 32 << 10;

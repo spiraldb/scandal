@@ -982,3 +982,28 @@ From `reviews/codex-roi.md`, and it completes D57. Output starts only for decide
 - Facts that decide only together (min of a and max of b, a bound and a null count) are one offer with one price and one observed result.
 - A key is paid once and its value is summed over all the regions of its scope that can still use it. A demand is credited once, when its last user goes, and only by the bytes that really leave a joined read.
 - Learned for each kind, column, conjunct and generation from what was paid and released, with a prior of one observation and a small share of trials.
+
+D58 is designed in `reviews/codex-push.md`: one recursive split for filters and output, over the shapes, each part keyed by its bound expression, node and selection. Vortex's partitioning and encoded kernels are used, not written again. Order: (1) dictionary filters and results shared across batches and conjuncts (with `Plan::Dict`), (2) output expressions from DataFusion and DuckDB, (3) `List` with stored offsets (Vortex, Arrow, DuckDB): length first, then elements and reductions, (4) Parquet and Lance lists, whose offsets come from levels in the element pages. Sharing one result over a dictionary must save time and not only evaluations: `rounds/share.md` decides, before (1) is extended.
+
+## D60: a query says what to emit with the shipped `Emit`
+
+From the owner (`owner.md`). `scandal::plan::Emit` (crates/scandal/src/plan/emit.rs) is the contract: `Project(expression)`, `Aggregate { keys, measures }` with partial states that hosts merge, and `Unnest(UnnestSpec)`. `Query::projection` as field paths, `Measure` and `ExactI64` of the new engine go. Both hosts use the rules they have for the shipped engine (scandal-datafusion/src/rules, the DuckDB adapter's converters) with either engine behind them. Expressions, keys, measures and unnest filters are split along the plan (D58) like a filter. Aggregates use what the plan knows before rows: exact statistics of whole visible zones, a dictionary's entries for DISTINCT and group keys, offsets for counts.
+
+## D61: workers keep a role between two marks
+
+The owner's rule with two marks, both in time a queue still covers. A worker keeps supplying until the queue it feeds reaches the high mark or its input is blocked, then takes the eligible queue furthest below its low mark, and sleeps if none is below. Low is one wave of workers (plus the mean flight for reads). High adds 500 times the measured price of a move. Judged in `rounds/referee.md` on `ngates/sn-referee`: with a slow host at 10 microseconds a move, moves fall from 0.906 to 0.034 a packet, and the average time is 1 to 4% behind the faster of two controls. It misses both of the strict targets (1% of the faster control, under 0.05 moves everywhere).
+
+Not settled in the simulation, and to be judged on the real core instead of by another rule: a queue of reads that empties while every worker decodes (cheap decoding, few reads in flight), and slots shared by two scans when one of them turns cold.
+
+
+## D62: one result over a dictionary is shared when the rows still to come reach its entries
+
+Measured in `rounds/share.md` over 432 cases. Sharing always, or never, is up to hundreds of times too slow somewhere. Sharing once the selected rows still to come through the dictionary are at least as many as its entries is on average 4 to 5% from the best choice in each case. So an expression over the values of a `Plan::Dict` is an ordinary offer (D59) whose price is the entries and whose value is the rows it saves, and there are two ways only: per batch, or the whole table. A table of only the used entries is not built.
+
+A table of more than 64K entries is built in ranges of 64K, each with its own key, so all workers can build it. With 16 workers that takes a quarter to half of the time of one builder and beats evaluating per batch in most cases (`rounds/share.md`), for 4 to 40% more CPU than one builder. Results of fixed width go into one allocation. Results of strings stay in one chunk per range, whose gather costs three to four times the CPU: string outputs over large dictionaries need a take that reads several chunks through global codes, or stay per batch. Cheap functions such as byte length never pay, which their measured price shows.
+
+## D63: how the engine moves to the keyed core
+
+The core is built from `docs/next/queues.md` on `ngates/sn-core`; [move.md](move.md) says how the running engine moves onto it. Facts, `Plan::Dict` and the trunk are merged first. Then `Lattice::next` is cut out on the present loop. The new loop then stands beside the old one behind `Scan::open`, chosen by the shape of the plan (Arrow, Vortex, Parquet, Lance), so that every step runs real queries. The old loop is deleted in one commit when Lance passes; until then nobody adds to it. The bound for the whole is today's 6,250 lines without tests.
+
+What the floor's last session says for the core: tables of reads that all workers share were most of what keys cost (resident Large 94.6 to 98.5% kept, 105 columns 90.9 to 96.3%), so only workers in the I/O role touch them. A window of 16 packets a worker instead of 2 brings wall time of tiny files from 90.5 to 98.3% of the control.

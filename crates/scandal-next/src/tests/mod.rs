@@ -4,6 +4,7 @@ mod aggregates;
 mod cost;
 mod ending;
 mod faults;
+mod dict;
 mod host;
 mod incremental;
 mod implications;
@@ -96,6 +97,13 @@ fn span(field: usize, start: u64, rows: u64) -> Span { Span { object: field as u
 fn leaf(codec: &Arc<dyn ErasedCodec>, field: usize, start: u64, rows: u64) -> ColumnPlan {
     let leaf = Leaf { layout: 0, part: 0, inputs: smallvec![Need::Bytes(span(field, start, rows))], likely: smallvec![], codec: Arc::clone(codec) };
     Plan::leaf(rows, leaf)
+}
+
+fn indexed(field: usize, start: u64, rows: u64, entries: u64, values: Cell<ArrayRef>, dtype: DType) -> ColumnPlan {
+    let keys = Plan::array(rows, DType::Primitive(PType::U32, Nullability::NonNullable), span(field, start, rows), move |_| {
+        Ok(PrimitiveArray::from_iter((0..rows).map(|row| (row % entries) as u32)).into_array())
+    });
+    ColumnPlan::dict(Arc::new(keys), ColumnPlan::deferred_array(dtype, values)).unwrap()
 }
 
 fn structure<const R: bool>(fields: Vec<ColumnPlan>) -> Plan<R> {
@@ -233,7 +241,7 @@ fn open_paths(plan: Plan, setup: Setup, projection: Vec<Path>) -> Rig {
         Some(rows) => { assert!(advice.is_empty()); Wanted::First(rows) }
         None => if advice.is_empty() { Wanted::All } else { Wanted::Candidates(advice) },
     };
-    let query = Query { filter: setup.filter.map(bind), projection, ordered: setup.ordered, wanted };
+    let query = Query { filter: setup.filter.map(bind), emit: crate::fields::Path::project(plan.dtype(), projection).unwrap(), ordered: setup.ordered, wanted };
     let config = Config { session: session(), memory: setup.memory, lookahead: setup.lookahead, link: setup.link, resident: setup.resident, notify: setup.notify };
     let scan = Scan::open(Arc::new(plan), query, config).unwrap();
     let workers = (0..setup.workers).map(|_| scan.worker()).collect();
@@ -457,7 +465,7 @@ fn whole_array_reuses_opening_and_filters_in_slice_coordinates() {
         });
         Ok(PrimitiveArray::from_iter(values.collect::<Vec<_>>()).into_array())
     });
-    let Shape::Leaf(leaf, _) = plan.shape() else { unreachable!() };
+    let Shape::Leaf(leaf) = plan.shape() else { unreachable!() };
     assert_eq!(leaf.inputs().len(), 2);
     let inputs = [Input::Value(Arc::new(10i64)), Input::Bytes(ByteBuffer::from(vec![11u8]))];
     let Step::Ready(opened, _) = leaf.open(&Inputs(&inputs)).unwrap() else { unreachable!() };
@@ -488,7 +496,7 @@ fn wrong_whole_length() {
 #[test]
 fn wrong_whole_type() {
     let plan = ColumnPlan::array(2, int(), Vec::<Span>::new(), |_| Ok(PrimitiveArray::from_iter([10i32, 20]).into_array()));
-    let Shape::Leaf(leaf, _) = plan.shape() else { unreachable!() };
+    let Shape::Leaf(leaf) = plan.shape() else { unreachable!() };
     assert!(leaf.open(&Inputs(&[])).is_err(), "opened i32 as i64");
 }
 

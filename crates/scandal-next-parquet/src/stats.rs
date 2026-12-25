@@ -141,24 +141,29 @@ pub(crate) fn pages(
     index: &Cell<PageIndex>,
 ) -> VortexResult<Option<Cell<ZoneTable>>> {
     let Some(range) = chunk.meta().column_index_range() else { return Ok(None) };
-    let owner = Arc::clone(chunk);
-    let cell = Cell::read((index.clone(), chunk.footer.need(&range)?), move |(index, input)| {
+    let physical = chunk.meta().column_type();
+    let column: Cell<ColumnIndexMetaData> = Cell::read(chunk.footer.need(&range)?, move |input| {
         let bytes = input.clone().into_bytes();
-        let physical = owner.meta().column_type();
         let zones = decode_column_index(&bytes, physical).map_err(|e| vortex_err!("{e}"))?;
-        Ok(Step::Ready(page_table(&owner, field, zones, &index)?, bytes.len()))
+        Ok(Step::Ready(zones, bytes.len()))
+    });
+    let owner = Arc::clone(chunk);
+    let cell = Cell::read((index.clone(), column), move |(index, zones)| {
+        let table = page_table(&owner, field, zones, index)?;
+        let weight = table.weight();
+        Ok(Step::Ready(table, weight))
     });
     Ok(Some(cell))
 }
 
-fn page_table(chunk: &Chunk, field: FieldOrdinal, zones: ColumnIndexMetaData, index: &PageIndex) -> VortexResult<ZoneTable> {
+fn page_table(chunk: &Chunk, field: FieldOrdinal, zones: Arc<ColumnIndexMetaData>, index: Arc<PageIndex>) -> VortexResult<ZoneTable> {
     let footer = &chunk.footer;
     let column = Column::try_new(footer, field)?.ok_or_else(|| vortex_err!("a nested column has no zones"))?;
     let n = index.row_ends.len();
     if zones.num_pages() as usize != n {
         return Err(vortex_err!("Parquet column index has {} pages, not {n}", zones.num_pages()));
     }
-    let one = OneChunk { zones, offsets: index.offsets.clone(), at: (chunk.group, chunk.leaf) };
+    let one = OneChunk { zones, offsets: index.clone(), at: (chunk.group, chunk.leaf) };
     let read = || -> Arrow<_> {
         let (of, group) = (&column.converter, [chunk.group]);
         let nulls = of.data_page_null_counts(&one, &group)?;
@@ -183,8 +188,8 @@ fn page_table(chunk: &Chunk, field: FieldOrdinal, zones: ColumnIndexMetaData, in
 /// The indexes of one chunk in the form that parquet-rs reads statistics from.
 #[derive(Debug)]
 struct OneChunk {
-    zones: ColumnIndexMetaData,
-    offsets: OffsetIndexMetaData,
+    zones: Arc<ColumnIndexMetaData>,
+    offsets: Arc<PageIndex>,
     at: (usize, usize),
 }
 
@@ -199,7 +204,7 @@ impl PageIndexProvider for OneChunk {
         (self.at == (group, leaf)).then_some(&self.zones)
     }
     fn offset_index(&self, group: usize, leaf: usize) -> Option<&OffsetIndexMetaData> {
-        (self.at == (group, leaf)).then_some(&self.offsets)
+        (self.at == (group, leaf)).then_some(&self.offsets.offsets)
     }
     fn as_any(&self) -> &dyn Any {
         self

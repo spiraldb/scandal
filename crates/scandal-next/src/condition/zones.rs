@@ -1,6 +1,7 @@
 //! Validated per-zone claims and optional exact aggregate answers.
 use std::sync::Arc;
 
+use scandal::operator::scan::ColumnFacts;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::{DType, PType};
@@ -53,6 +54,30 @@ pub struct Zone {
 }
 
 impl ZoneTable {
+    /// Retained column and range storage, excluding shared row ends.
+    pub fn weight(&self) -> usize {
+        self.min.iter().chain(&self.max).map(|a| a.nbytes() as usize).sum::<usize>()
+            + self.null_count.iter().chain(&self.nan_count).map(|v| size_of_val(&**v)).sum::<usize>()
+            + self.exact.as_ref().map_or(0, |v| size_of_val(&**v))
+    }
+
+    /// Summarize directional bounds for planning. Extrema need not occur in the data.
+    pub fn column_facts(&self, dtype: &DType, ctx: &mut ExecutionCtx) -> ColumnFacts {
+        if !self.dtype.eq_ignore_nullability(dtype) {
+            return ColumnFacts::default();
+        }
+        let nulls = self.null_counts().and_then(|counts| {
+            counts.iter().try_fold(0_u64, |sum, &n| sum.checked_add(n?))
+        });
+        let zones = self.lengths().enumerate().filter_map(|(i, n)| {
+            (self.null_counts().and_then(|counts| counts[i]) != Some(n)).then_some(i)
+        });
+        ColumnFacts::from_zones(dtype, nulls, zones.map(|i| Some((
+            self.min.as_ref()?.execute_scalar(i, ctx).ok()?,
+            self.max.as_ref()?.execute_scalar(i, ctx).ok()?,
+        ))))
+    }
+
     pub(crate) fn claim(&self, i: usize, ctx: &mut ExecutionCtx) -> VortexResult<Zone> {
         let mut bound = |a: &Option<ArrayRef>| -> VortexResult<Option<Scalar>> {
             Ok(a.as_ref().map(|a| a.execute_scalar(i, ctx)).transpose()?.filter(|s| !s.is_null()))

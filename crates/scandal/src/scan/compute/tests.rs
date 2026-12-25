@@ -13,10 +13,10 @@ use vortex_functions::expr::byte_length;
 use vortex_mask::Mask;
 
 use crate::compile::EvidenceEvaluator;
+use crate::kernel::project::contains_scalar_fn;
 use crate::plan::{Lambda, Plan, RowIdLeaf, RowSet, col, get_item, list_transform, pack, var};
 
 use super::execute_projected_array;
-use super::project::contains_scalar_fn;
 
 #[test]
 fn sparse_selection_rebases_bitmap_and_runs_after_skipped_partition() -> VortexResult<()> {

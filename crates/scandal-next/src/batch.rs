@@ -4,12 +4,15 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use scandal::kernel::RowSet;
+use scandal::kernel::project::execute_projected_array;
 use vortex_array::arrays::StructArray;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
+use vortex_expr::ArrayExprExt;
 
 use crate::condition::{Condition, ConditionId};
+use crate::query::Output;
 use crate::ledger::{Action, Offer};
 use crate::evidence::Demand;
 use crate::explore::Walk;
@@ -48,7 +51,7 @@ impl Batch {
 
     /// Rows that will be output whatever is still read, unless it fails.
     pub fn certain(&self, shared: &Shared) -> u64 {
-        let certain = self.region.rows().covered(self.rows().clone(), shared);
+        let certain = !shared.query.expands() && self.region.rows().covered(self.rows().clone(), shared);
         if certain { self.candidates() } else { 0 }
     }
 
@@ -70,7 +73,7 @@ impl Batch {
             for column in self.region.columns().iter().filter(|c| c.field < shared.query.projected) {
                 for leaf in &column.leaves {
                     if self.region.rows().overlaps(&leaf.rows) && self.region.rows().covered(leaf.rows.clone(), shared) {
-                        wave.push(&[&leaf.slot], required, None);
+                        for slot in leaf.slots() { wave.push(&[slot], required, None) }
                     }
                 }
             }
@@ -100,8 +103,8 @@ impl Batch {
                 return Ok(Outcome::Starved(self, more));
             }
             allowed -= more;
-            let reduce = next.is_none() && !shared.query.measures.is_empty() && self.region.visible();
-            if let Drive::Wait(waiter) = self.drive(&wave, if reduce { Until::Done } else { Until::Here }, shared)? {
+            let decode = self.region.visible() && (next.is_some() || !shared.query.measures.is_empty());
+            if let Drive::Wait(waiter) = self.drive(&wave, if decode { Until::Done } else { Until::Here }, shared)? {
                 return self.wait(waiter, shared, ctx);
             }
             if !self.region.visible() {
@@ -109,11 +112,9 @@ impl Batch {
                 self.region.rows.resolve()?;
                 continue;
             }
+            if self.region.expand(next, &open, shared)? { continue }
             let Some(id) = next else { break open };
             let condition = shared.query.conditions.get(id);
-            if let Drive::Wait(waiter) = self.drive(&wave, Until::Done, shared)? {
-                return self.wait(waiter, shared, ctx);
-            }
             self.evaluate(condition, &open, shared, now_ns, ctx)?;
         };
         // Advice is only a chance to decode less, so it uses what is already here.
@@ -123,7 +124,7 @@ impl Batch {
             let here = takes.iter().all(|field| self.region.columns().iter().any(|column| column.field == *field))
                 && slots.iter().all(|slot| slot.is_here())
                 && !self.advice.contains(&condition.id());
-            if here {
+            if here && !self.region.columns().iter().any(|c| takes.contains(&c.field) && c.leaves.iter().any(|l| l.packed.is_some())) {
                 if let Drive::Wait(waiter) = self.drive(&slots, Until::Done, shared)? {
                     return self.wait(waiter, shared, ctx);
                 }
@@ -138,17 +139,18 @@ impl Batch {
             let array = StructArray::try_new(shared.query.output_names.clone(), arrays, 1, Validity::NonNullable)?;
             return Ok(Outcome::Rows(Some(array.into_array())));
         }
-        let len = rows.len() as usize;
-        let mut arrays = Vec::with_capacity(shared.query.projection.len());
-        for field in &shared.query.projection {
-            // One column at a time, so that what was opened is decoded while it is in cache.
-            if let Drive::Wait(waiter) = self.drive(&self.slots(|i| field.columns.contains(&i), &rows), Until::Done, shared)? {
+        let (input, output) = shared.query.projection.as_ref().expect("a scan has output");
+        for &column in &input.columns {
+            if let Drive::Wait(waiter) = self.drive(&self.slots(|i| i == column, &rows), Until::Done, shared)? {
                 return self.wait(waiter, shared, ctx);
             }
-            arrays.push(field.build(len, |column| self.region.value(column, &rows, true, ctx))?);
         }
-        let array = StructArray::try_new(shared.query.output_names.clone(), arrays, len, Validity::NonNullable)?.into_array();
-        Ok(Outcome::Rows(Some(array)))
+        let root = input.build(rows.len() as usize, |column| self.region.value(column, &rows, true, ctx))?;
+        // Lists are read whole, so a bound element lambda keeps its input type.
+        Ok(Outcome::Rows(match output {
+            Output::Project(expr) => Some(execute_projected_array(root.apply_bound(expr)?, ctx)?),
+            Output::Unnest(program) => program.unnest_decoded(root, &rows, ctx)?,
+        }))
     }
 
     fn drive(&self, slots: &[&Arc<Slot>], until: Until, shared: &Shared) -> VortexResult<Drive> {
@@ -193,7 +195,7 @@ impl Batch {
             .filter(|column| include(column.field))
             .flat_map(|column| &column.leaves)
             .filter(|leaf| rows.overlaps_range(leaf.rows.clone()))
-            .map(|leaf| &*leaf.slot)
+            .flat_map(|leaf| leaf.slots())
             .collect()
     }
 
@@ -201,8 +203,7 @@ impl Batch {
         let generation = condition.generation();
         let all = open.len() == self.candidates();
         let started = now_ns();
-        let input = condition.input.build(open.len() as usize, |column| self.region.value(column, open, all, ctx))?;
-        let mask = condition.filter(&input, ctx)?;
+        let mask = self.region.filter(condition, open, all, ctx)?;
         let elapsed = now_ns().saturating_sub(started);
         let required = (!condition.is_advice()).then_some(condition.id());
         let rejected = self.region.decide(required, open, &mask)?;

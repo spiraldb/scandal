@@ -75,7 +75,9 @@ impl ScandalFormat {
                     scandal_next_duckdb::open(0, &input.args[0], input.session)
                 }
             })
-        }).with_session(SESSION.clone())
+        })
+        .with_session(SESSION.clone())
+        .with_file_replay()
     }
 
     pub(crate) fn registration(self) -> TableScan {

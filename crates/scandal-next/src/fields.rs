@@ -4,22 +4,43 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
-use scandal::plan::FieldOrdinal;
-use vortex_array::expr::BoundExpression;
-use vortex_array::scalar_fn::builtin::get_item::GetItem;
+use scandal::plan::{Emit, FieldOrdinal};
 use smallvec::SmallVec;
 use vortex_array::arrays::{ConstantArray, StructArray};
-use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, FieldName, FieldNames, Nullability};
+use vortex_array::expr::BoundExpression;
+use vortex_array::scalar_fn::builtin::get_item::GetItem;
+use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexResult, vortex_err};
+use vortex_expr::{get_item, pack, root};
+use vortex_functions::is_null::IsNull;
 
 use crate::plan::{ColumnPlan, FieldPath, Span};
 
 /// An owned [`FieldPath`] from the root of a scan. Only structs have fields.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Path(SmallVec<[FieldOrdinal; 2]>);
+
+impl Path {
+    /// Project ordinal paths in caller order, naming each result after its final field.
+    pub fn project(dtype: &DType, paths: Vec<Self>) -> VortexResult<Emit> {
+        let mut fields = Fields::new(dtype);
+        let mut entries = Vec::with_capacity(paths.len());
+        for path in paths {
+            let mut expr = root();
+            let mut name = None;
+            for depth in 1..=path.len() {
+                let field = fields.get(&path[..depth])?;
+                expr = get_item(field.name.clone(), expr);
+                name = Some(field.name.clone());
+            }
+            entries.push((name.ok_or_else(|| vortex_err!("the root itself is not a field"))?, expr));
+        }
+        Ok(Emit::Project(pack(entries, Nullability::NonNullable).bind(dtype)?))
+    }
+}
 
 impl Deref for Path {
     type Target = FieldPath;
@@ -104,20 +125,14 @@ impl Fields {
         })
     }
 
-    pub(crate) fn project(&mut self, field: &Arc<Field>) -> VortexResult<Input> {
-        let mut columns: SmallVec<_> = field.nullable_parents().map(|f| self.column(f)).collect();
-        columns.reverse();
-        let above = columns.len();
-        let value = self.value(field, &mut columns, &|_| true)?;
-        Ok(Input { columns, above, value })
-    }
-
-    /// A predicate sees a partial root with the enclosing structs intact.
-    pub(crate) fn input(&mut self, fields: &[Arc<Field>], validity_only: bool) -> VortexResult<Input> {
+    /// A bound expression sees a partial root with the enclosing structs intact.
+    pub(crate) fn input(&mut self, fields: &[Arc<Field>], expr: &BoundExpression) -> VortexResult<Input> {
+        let validity_only = (expr.is::<IsNull>() || expr.is::<IsNotNull>()) && expr.child(0).dtype().is_struct()
+            && fields.iter().any(|field| field.matches(expr.child(0)));
         let mut columns = SmallVec::new();
         let include = |path: &Path| fields.iter().any(|f| f.path.starts_with(path) || !validity_only && path.starts_with(&f.path));
         let value = self.value(&self.root.clone(), &mut columns, &include)?;
-        Ok(Input { columns, above: 0, value })
+        Ok(Input { columns, value })
     }
 
     fn value(&mut self, field: &Arc<Field>, columns: &mut SmallVec<[usize; 2]>, include: &dyn Fn(&Path) -> bool) -> VortexResult<Value> {
@@ -152,7 +167,6 @@ impl std::borrow::Borrow<FieldPath> for Path {
 
 pub(crate) struct Input {
     pub(crate) columns: SmallVec<[usize; 2]>,
-    above: usize,
     value: Value,
 }
 
@@ -160,9 +174,7 @@ enum Value { Column(usize), Struct { names: FieldNames, fields: Vec<Value>, vali
 
 impl Input {
     pub(crate) fn build(&self, len: usize, mut get: impl FnMut(usize) -> VortexResult<ArrayRef>) -> VortexResult<ArrayRef> {
-        let mut array = self.value.build(len, &mut |_, column| get(column), 0, None)?;
-        for column in &self.columns[..self.above] { array = array.mask(get(*column)?)?; }
-        Ok(array)
+        self.value.build(len, &mut |_, column| get(column), 0, None)
     }
 
     /// Substitute the one field's dictionary at its depth. Only ancestor validity remains.

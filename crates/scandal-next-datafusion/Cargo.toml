@@ -28,6 +28,9 @@ vortex-error = { workspace = true }
 vortex-session = { workspace = true }
 
 [dev-dependencies]
+rustix = { version = "1", features = ["time"] }
+vortex-datafusion = { workspace = true }
+vortex-io = { workspace = true }
 arrow-array = { workspace = true }
 datafusion = { workspace = true, features = ["parquet", "sql", "string_expressions"] }
 parquet = { workspace = true }

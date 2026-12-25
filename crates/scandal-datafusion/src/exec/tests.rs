@@ -736,6 +736,7 @@ async fn scandal_project_partial_filter_pushdown_keeps_pushable_sibling()
     )?;
     let scandal_proj = ScandalExec::try_from_projection(&projected)?
         .ok_or("expected ScanEmit::Project for computed projection")?;
+    let scandal_proj = scandal_proj.downcast_ref::<ScandalExec>().ok_or("expected a scan")?;
     assert!(scandal_proj.is_project());
     assert_eq!(
         scandal_proj.properties().scheduling_type,
@@ -863,10 +864,8 @@ async fn scandal_project_exec_supports_fetch_and_topk_zone_order()
         ],
         Arc::new(exec),
     )?;
-    let scandal_proj = Arc::new(
-        ScandalExec::try_from_projection(&projected)?
-            .ok_or("expected ScanEmit::Project for native wrapping add")?,
-    );
+    let scandal_proj = ScandalExec::try_from_projection(&projected)?
+        .ok_or("expected ScanEmit::Project for native wrapping add")?;
 
     // 1. `with_fetch` / `fetch` work in place on single-partition ScanEmit::Project.
     let limited = scandal_proj

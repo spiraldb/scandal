@@ -8,13 +8,13 @@ use std::sync::{Arc, Weak};
 
 use scandal::kernel::RowSet;
 use smallvec::SmallVec;
-use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_ensure};
 
 use crate::condition::{Condition, ConditionId, Runs, ZoneTable};
 use crate::fields::{Field, Path};
 use crate::ledger::Kind;
-use crate::plan::{AnyCell, Evidence, Need, Plan, Shape};
+use crate::plan::{AnyCell, Dictionary, Evidence, Need, Plan, Shape};
 use crate::reads::Class;
 use crate::region::{Rows, root_rows};
 use crate::resolve::{self, Holds, Request, Slot};
@@ -96,10 +96,10 @@ impl Source {
 
     fn fact(&self, rows: &Range<u64>, shared: &Shared, ctx: &mut ExecutionCtx) -> Option<Runs> {
         let dtype = shared.query.conditions.get(self.conditions[0]).dtype(&self.field)?;
-        if self.kind == Kind::Values {
-            let values = self.slot.typed::<ArrayRef>().ok()?;
-            if !values.dtype().eq_ignore_nullability(dtype) { return None }
-            Runs::values(self.field.clone(), rows.end, &values, ctx).ok()
+        if self.kind == Kind::Dictionary {
+            let values = self.slot.typed::<Dictionary>().ok()?;
+            if !values.array.dtype().eq_ignore_nullability(dtype) { return None }
+            Some(Runs::values(self.field.clone(), rows.end, values))
         } else {
             let table = self.slot.typed::<ZoneTable>().ok()?;
             if !table.covers(rows.end - rows.start) || !table.dtype().eq_ignore_nullability(dtype) { return None }
@@ -202,7 +202,7 @@ impl<const R: bool> Visit<R> {
         let exact = !R || matches!(self.plan.shape(), Shape::Struct { .. });
         let mut changed = false;
         for dictionary in [false, true] {
-            for source in pending.extract_if(.., |s| (s.kind == Kind::Values) == dictionary && s.slot.is_done()) {
+            for source in pending.extract_if(.., |s| (s.kind == Kind::Dictionary) == dictionary && s.slot.is_done()) {
                 if !source.relevant(&rows, live, shared) { continue }
                 let Some(runs) = source.fact(&rows, shared, ctx) else { continue };
                 for (id, tested, decided) in live.learn(rows.clone(), &runs, Some(&source.slot), &shared.query.conditions, ctx) {
@@ -232,7 +232,7 @@ impl<const R: bool> Visit<R> {
 
     fn sources(&self, shared: &Shared, ask: &Ask, sources: &mut Vec<Source>, answers: &mut Vec<(usize, Arc<dyn AnyCell>)>) {
         let query = &shared.query;
-        if self.plan.evidence().is_empty() && self.fields.is_empty() { return }
+        if self.plan.evidence().is_empty() && self.fields.is_empty() && !matches!(self.plan.shape(), Shape::Dict { .. }) { return }
         let mut paths = SmallVec::<[(&Path, SmallVec<[ConditionId; 2]>); 2]>::new();
         for &id in ask.conditions {
             let c = query.conditions.get(id);
@@ -262,29 +262,31 @@ impl<const R: bool> Visit<R> {
                column: Option<usize>, answers: &mut Vec<(usize, Arc<dyn AnyCell>)>) {
         let path = &field[self.depth..];
         let condition = |id| shared.query.conditions.get(id);
-        for evidence in self.plan.evidence() {
-            let (kind, cell) = match evidence {
-                Evidence::Zones(z) => (if R { Kind::TreeZones } else { Kind::ColumnZones }, z(path).map(|t| t.erase())),
-                Evidence::Values(v) if ids.iter().any(|id| condition(*id).decided_by() == Some(field)) =>
-                    (Kind::Values, v(path).map(|t| t.erase())),
-                _ => continue,
-            };
-            let Some(cell) = cell else { continue };
-            if kind != Kind::Values && let Some(i) = column { answers.push((i, cell.clone())) }
+        let kind = if R { Kind::TreeZones } else { Kind::ColumnZones };
+        for Evidence::Zones(get) in self.plan.evidence() {
+            let Some(cell) = get(path).map(|t| t.erase()) else { continue };
+            if let Some(i) = column { answers.push((i, cell.clone())) }
             if sources.iter().any(|s| s.field == *field && Arc::ptr_eq(s.cell(), &cell)) { continue }
-            let conditions: SmallVec<_> = ids.iter().copied().filter(|id|
-                kind != Kind::Values || condition(*id).decided_by() == Some(field)).collect();
-            if !conditions.is_empty() {
-                sources.push(Source { kind, field: field.clone(), slot: self.slot(&cell, shared), conditions });
+            if !ids.is_empty() {
+                sources.push(Source { kind, field: field.clone(), slot: self.slot(&cell, shared), conditions: SmallVec::from_slice(ids) });
             }
         }
+        let Shape::Dict { values, .. } = self.plan.shape() else { return };
+        if !path.is_empty() { return }
+        let conditions: SmallVec<_> = ids.iter().copied().filter(|id| condition(*id).decided_by() == Some(field)).collect();
+        if conditions.is_empty() { return }
+        let slot = self.slot(&values.entries().erase(), shared);
+        sources.push(Source { kind: Kind::Dictionary, field: field.clone(), slot, conditions });
     }
 }
 
 impl Slot {
     /// Bytes to read for the values that a leaf takes, beyond the cells in `counted`. They are work
     /// like its own bytes, though its weight leaves them out because leaves share them.
-    pub fn value_bytes(&self, counted: &mut Vec<usize>) -> usize {
+    pub fn value_bytes(&self, counted: &mut resolve::Counted) -> usize {
+        if let resolve::Source::Cell(cell) = &self.source {
+            return self.reads.unread(cell, counted);
+        }
         let Some(leaf) = self.source.leaf() else { return 0 };
         leaf.inputs.iter().filter_map(|need| {
             let Need::Value(cell) = need else { return None };

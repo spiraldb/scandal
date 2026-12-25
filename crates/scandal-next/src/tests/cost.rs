@@ -2,10 +2,21 @@
 
 use super::*;
 
-/// Doubles a size and returns the exponent by which the time grows, from the best of a few runs.
+/// Time this thread was on a core, which other programs change little, or the clock where Linux does not tell.
+fn busy(run: impl FnOnce()) -> f64 {
+    let on_core = || std::fs::read_to_string("/proc/thread-self/schedstat").ok()?.split(' ').next()?.parse::<f64>().ok();
+    let (clock, before) = (Instant::now(), on_core());
+    run();
+    before.zip(on_core()).map_or(clock.elapsed().as_secs_f64(), |(before, after)| (after - before) / 1e9)
+}
+
+/// Quadruples a size and returns the exponent by which the time grows, from the best of a few alternating runs.
 fn growth(size: u64, run: impl Fn(u64)) -> f64 {
-    let time = |n: u64| (0..3).map(|_| { let start = Instant::now(); run(n); start.elapsed().as_secs_f64() }).fold(f64::MAX, f64::min);
-    let (small, large) = (time(size), time(size * 4));
+    let (mut small, mut large) = (f64::MAX, f64::MAX);
+    for _ in 0..3 {
+        small = small.min(busy(|| run(size)));
+        large = large.min(busy(|| run(size * 4)));
+    }
     println!("{size}: {:.1} ms, {}: {:.1} ms", small * 1e3, size * 4, large * 1e3);
     (large / small).log2() / 2.0
 }

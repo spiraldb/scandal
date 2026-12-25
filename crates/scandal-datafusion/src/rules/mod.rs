@@ -24,6 +24,8 @@ pub mod nested_projection;
 pub mod probe;
 pub mod runtime_bloom;
 mod sorted_input;
+mod projection;
+pub use projection::ScalarInputs;
 pub mod topk_probe;
 pub mod topk_zone_order;
 pub mod unnest;
@@ -160,6 +162,7 @@ impl ScandalOptimizerRules {
         if self.enable_aggregate_pushdown {
             out.push(Arc::new(AggregatePushdownRule::new()));
         }
+        out.push(Arc::new(ScalarInputs(|plan| plan.is::<crate::ScandalExec>())));
         out
     }
 
@@ -320,6 +323,7 @@ const AFTER_FILTER: &[&str] = &[
     "scandal_runtime_bloom_filter_pushdown",
     "scandal_nested_field_projection",
     "scandal_aggregate_pushdown",
+    "scandal_scalar_inputs",
 ];
 
 pub(crate) fn install(rules: &mut Vec<Rule>, additions: Vec<Rule>) {

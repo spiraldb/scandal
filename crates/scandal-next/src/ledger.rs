@@ -9,7 +9,7 @@ use crate::fields::Path;
 use crate::policy::{Link, TRIAL_SHARE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Kind { TreeZones, ColumnZones, Values, Joint, Refinement }
+pub enum Kind { TreeZones, ColumnZones, Dictionary, Joint, Refinement }
 
 #[derive(Default)]
 pub struct Ledger(Mutex<Inner>);
@@ -272,7 +272,7 @@ mod tests {
         let conditions = Conditions::compile(&dtype, Some(&expr), &[], &scandal::session::new_scan_session()).unwrap();
         let c = conditions.get(ConditionId(0));
         let path = c.decided_by().unwrap();
-        for index in [Kind::Values, Kind::Refinement] {
+        for index in [Kind::Dictionary, Kind::Refinement] {
             for reverse in [false, true] {
                 let ledger = Ledger::default();
                 for settles in [reverse, !reverse] {
@@ -322,9 +322,9 @@ mod tests {
         let path = Path::from(scandal::FieldOrdinal(0));
         ledger.filtered((id, 1), 100, 100, 100);
         ledger.filtered((id, 0), 100, 0, 100);
-        ledger.observed((id, 1), &path, Kind::Values, 100, 100);
-        ledger.observed((id, 0), &path, Kind::Values, 100, 0);
+        ledger.observed((id, 1), &path, Kind::Dictionary, 100, 100);
+        ledger.observed((id, 0), &path, Kind::Dictionary, 100, 0);
         assert_eq!(ledger.0.lock().filters[&id].rows, 100);
-        assert_eq!(ledger.expected(id, Kind::Values), 0.625);
+        assert_eq!(ledger.expected(id, Kind::Dictionary), 0.625);
     }
 }

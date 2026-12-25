@@ -24,8 +24,6 @@ use vortex_session::VortexSession;
 use crate::external;
 use crate::page::Pages;
 
-/// How much of the end to read at once.
-const TAIL: u64 = 64 << 10;
 const TRAILER: u64 = 40;
 
 pub(crate) fn span(object: u32, range: Range<u64>) -> VortexResult<Span> {
@@ -124,8 +122,7 @@ fn footer<T: Send + Sync + 'static>(
     bind: impl Fn(Arc<File>, u64, ByteBuffer) -> VortexResult<T> + Send + Sync + 'static,
 ) -> Cell<T> {
     let session = session.clone();
-    let tail = Span { object, offset: len - TAIL.min(len), len: TAIL.min(len) as u32 };
-    Cell::read((tail, Vec::<Span>::new()), move |inputs| parse(object, len, &session, inputs, &bind))
+    Cell::read((Span::trailer(object, len), Vec::<Span>::new()), move |inputs| parse(object, len, &session, inputs, &bind))
 }
 
 /// The plan of one file of `len` bytes.

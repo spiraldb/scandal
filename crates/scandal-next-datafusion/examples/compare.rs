@@ -1,9 +1,9 @@
 //! Runs queries with DataFusion's own reader, `scandal-datafusion` and this crate, and compares the rows.
 //!
-//! `compare <file.sql> <name=path[,path]>... [--partitions n] [--only query] [--engines df,old,new] [--plan] [--reps n]`
+//! `compare <file.sql> <name=path[,path]>... [--partitions n] [--only query] [--engines df,old,new,off] [--plan] [--reps n]`
 //!
 //! Reads and bytes are those of the process, from `/proc/self/io`, footers included.
-//! One warm-up per engine, then interleaved rounds. Each column reports its median.
+//! Interleaved rounds after warm-up (skipped with off). Each column reports its median.
 //! Time includes opening and planning through collection, excluding comparison.
 
 use std::collections::BTreeMap;
@@ -15,10 +15,16 @@ use datafusion::arrow::array::{Array, RecordBatch};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use datafusion::common::{DataFusionError, Result};
-use datafusion::physical_plan::displayable;
+use datafusion::datasource::listing::{ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl};
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::execution::SessionStateBuilder;
+use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 use scandal_datafusion::{ScandalFormat, ScandalTableConfig, ScandalTableProvider};
-use scandal_next_datafusion::NextTable;
+use rustix::time::{ClockId, clock_gettime};
+use scandal_next_datafusion::{NextExec, NextTable};
+use vortex_datafusion::VortexFormat;
+use vortex_io::session::RuntimeSessionExt;
 
 struct Args { sql: String, tables: BTreeMap<String, Vec<PathBuf>>, partitions: usize, only: Option<String>, engines: Vec<String>, plan: bool, reps: usize }
 
@@ -69,36 +75,72 @@ fn rows(batches: &[RecordBatch]) -> Result<Vec<String>> {
     Ok(rows)
 }
 
-async fn run(engine: &str, sql: &str, args: &Args, show_plan: bool) -> Result<(Vec<String>, [u64; 3])> {
+fn cpu_ns() -> u64 {
+    let time = clock_gettime(ClockId::ProcessCPUTime);
+    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
+}
+
+fn output_bytes(plan: &dyn ExecutionPlan) -> u64 {
+    let own = plan.downcast_ref::<NextExec>().and_then(ExecutionPlan::metrics)
+        .and_then(|m| m.sum_by_name("encoded_bytes")).map_or(0, |v| v.as_usize() as u64);
+    own + plan.children().iter().map(|p| output_bytes(p.as_ref())).sum::<u64>()
+}
+
+fn counters(plan: &dyn ExecutionPlan) {
+    if let Some(stats) = plan.downcast_ref::<NextExec>().and_then(NextExec::stats) {
+        println!("{stats:?}");
+    }
+    for child in plan.children() {
+        counters(child.as_ref());
+    }
+}
+
+async fn run(engine: &str, sql: &str, args: &Args, show_plan: bool) -> Result<(Vec<String>, [u64; 5])> {
     let before = io();
+    let cpu = cpu_ns();
     let start = Instant::now();
-    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(args.partitions));
+    let config = SessionConfig::new().with_target_partitions(args.partitions);
+    let state = scandal_next_datafusion::register_rules(SessionStateBuilder::new().with_config(config).with_default_features());
+    let ctx = SessionContext::new_with_state(state.build());
     for (name, paths) in args.tables.iter().filter(|(name, _)| sql.contains(name.as_str())) {
+        let vortex = paths[0].extension().is_some_and(|e| e == "vortex");
         match engine {
+            "df" if vortex => {
+                let format = VortexFormat::new(scandal_datafusion::new_scandal_session().with_tokio());
+                let urls = paths.iter().map(|p| ListingTableUrl::parse(p.to_string_lossy())).collect::<Result<_>>()?;
+                let options = ListingOptions::new(Arc::new(format))
+                    .with_file_extension(".vortex");
+                let config = ListingTableConfig::new_with_multi_paths(urls)
+                    .with_listing_options(options)
+                    .infer_schema(&ctx.state()).await?;
+                ctx.register_table(name.as_str(), Arc::new(ListingTable::try_new(config)?))?;
+            }
             "df" => {
                 let paths: Vec<_> = paths.iter().map(|path| path.display().to_string()).collect();
                 let table = ctx.read_parquet(paths, ParquetReadOptions::default()).await?;
                 ctx.register_table(name.as_str(), table.into_view())?;
             }
             "old" => {
-                let format = if paths[0].extension().is_some_and(|e| e == "vortex") { ScandalFormat::Vortex } else { ScandalFormat::Parquet };
+                let format = if vortex { ScandalFormat::Vortex } else { ScandalFormat::Parquet };
                 let table = ScandalTableProvider::try_from_local_paths(format, paths.clone(), ScandalTableConfig::default()).await?;
                 ctx.register_table(name.as_str(), Arc::new(table))?;
             }
-            _ => drop(ctx.register_table(name.as_str(), Arc::new(NextTable::open(paths.clone()).await?))?),
+            _ => drop(ctx.register_table(name.as_str(), Arc::new(NextTable::open(paths.clone()).await?.with_projection_pushdown(engine != "off")))?),
         }
     }
     let plan = ctx.sql(sql).await?.create_physical_plan().await?;
     let batches = datafusion::physical_plan::collect(Arc::clone(&plan), ctx.task_ctx()).await?;
     let elapsed = start.elapsed();
+    let cpu = cpu_ns() - cpu;
     let after = io();
     if show_plan {
-        println!("{engine}\n{}", displayable(plan.as_ref()).indent(false));
+        println!("{engine}\n{}", DisplayableExecutionPlan::with_metrics(plan.as_ref()).indent(false));
+        counters(plan.as_ref());
     }
-    Ok((rows(&batches)?, [after.0 - before.0, after.1 - before.1, elapsed.as_nanos() as u64]))
+    Ok((rows(&batches)?, [after.0 - before.0, after.1 - before.1, elapsed.as_nanos() as u64, cpu, output_bytes(plan.as_ref())]))
 }
 
-fn median(samples: &mut [[u64; 3]], column: usize) -> u64 {
+fn median(samples: &mut [[u64; 5]], column: usize) -> u64 {
     samples.sort_unstable_by_key(|s| s[column]);
     let mid = samples.len() / 2;
     samples[mid][column].midpoint(samples[(samples.len() - 1) / 2][column])
@@ -108,7 +150,7 @@ fn median(samples: &mut [[u64; 3]], column: usize) -> u64 {
 async fn main() -> Result<()> {
     let args = args();
     let mut different = 0;
-    println!("query | rows | {} | equal", args.engines.iter().map(|e| format!("{e} reads, bytes, ms")).collect::<Vec<_>>().join(" | "));
+    println!("query | rows | {} | equal", args.engines.iter().map(|e| format!("{e} reads, bytes, ms, CPU s, output bytes")).collect::<Vec<_>>().join(" | "));
     for query in args.sql.split("-- ").skip(1) {
         let (name, sql) = query.split_once('\n').expect("a name and a query");
         if args.only.as_ref().is_some_and(|only| only != name) {
@@ -118,9 +160,10 @@ async fn main() -> Result<()> {
         let mut samples = vec![vec![]; args.engines.len()];
         let mut reference = None;
         let mut equal = true;
-        for round in 0..=args.reps {
+        let warmup = usize::from(!args.engines.iter().any(|e| e == "off"));
+        for round in 1-warmup..=args.reps {
             for (engine, samples) in args.engines.iter().zip(&mut samples) {
-                let (result, sample) = match run(engine, sql, &args, args.plan && round == 0).await {
+                let (result, sample) = match run(engine, sql, &args, args.plan && round == 1-warmup).await {
                     Ok(run) => run,
                     Err(error) => {
                         equal = false;
@@ -151,7 +194,8 @@ async fn main() -> Result<()> {
             let reads = median(&mut runs, 0);
             let bytes = median(&mut runs, 1);
             let ms = median(&mut runs, 2) as f64 / 1e6;
-            print!(" | {reads}, {bytes}, {ms:.3}");
+            let cpu = median(&mut runs, 3) as f64 / 1e9;
+            print!(" | {reads}, {bytes}, {ms:.3}, {cpu:.6}, {}", median(&mut runs, 4));
         }
         println!(" | {equal}");
     }

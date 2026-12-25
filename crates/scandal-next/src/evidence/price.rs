@@ -34,18 +34,25 @@ impl Demand {
     /// Charge mandatory structure or the coarse leaf, and expose the
     /// optional alternative in the same pass over the field.
     fn plan<const R: bool>(&mut self, plan: &Plan<R>, shared: &Shared) -> Option<usize> {
-        if let Shape::Leaf(leaf, finer) = plan.shape() {
-            for need in leaf.inputs.iter().chain(&leaf.likely) { self.add(need, shared) }
-            return finer.as_ref().map(|c| shared.reads.unread(&c.erase(), &mut vec![]))
+        match plan.shape() {
+            Shape::Leaf(leaf) => for need in leaf.inputs.iter().chain(&leaf.likely) { self.add(need, shared) },
+            Shape::Packed(cell) => self.add(&Need::Value(cell.erase()), shared),
+            Shape::Unopened(cell) => self.add(&Need::Value(cell.erase()), shared),
+            Shape::Dict { codes, values } => {
+                self.add(&Need::Value(values.entries().erase()), shared);
+                self.plan(codes, shared);
+            }
+            _ => {}
         }
-        if let Some(cell) = plan.refinement() { self.add(&Need::Value(cell.erase()), shared) }
-        None
+        plan.refinement().filter(|_| !matches!(plan.shape(), Shape::Unopened(_)))
+            .map(|c| shared.reads.unread(&c.erase(), &mut Default::default()))
     }
 
     pub(crate) fn include(&mut self, leaf: &LeafRef, shared: &Shared) {
-        if leaf.slot.is_here() || leaf.slot.weight() > 0 && leaf.slot.unreserved() == 0 { return }
-        if let Some(source) = leaf.slot.source.leaf() {
-            for need in &source.inputs { self.add(need, shared) }
+        for slot in leaf.slots() {
+            if slot.is_here() || slot.weight() > 0 && slot.unreserved() == 0 { continue }
+            if let resolve::Source::Cell(cell) = &slot.source { self.add(&Need::Value(cell.clone()), shared) }
+            else if let Some(source) = slot.source.leaf() { for need in &source.inputs { self.add(need, shared) } }
         }
     }
 
@@ -83,7 +90,7 @@ impl<const R: bool> Visit<R> {
         }
         let total = all.bytes(link);
         let mut purchases: Vec<(Vec<usize>, Vec<Trial>)> = vec![];
-        let mut take: Vec<_> = sources.iter().map(|s| s.slot.is_done() || shared.reads.unread(s.cell(), &mut vec![]) == 0).collect();
+        let mut take: Vec<_> = sources.iter().map(|s| s.slot.is_done() || shared.reads.unread(s.cell(), &mut Default::default()) == 0).collect();
         for &(id, rows, ref demand, bytes) in &scopes {
             let c = shared.query.conditions.get(id);
             let width = shared.ledger.bytes_per_row(shared.takes(id).iter().copied());
@@ -95,7 +102,7 @@ impl<const R: bool> Visit<R> {
             // counts, bounds and values may only decide in combination.
             let separate = c.decided_by().is_some() && c.fields[0].nulls().next().is_none()
                 && group().all(|i| !take[i] && !demand.cells.contains(&resolve::address(sources[i].cell())));
-            let (maps, values): (Vec<_>, _) = group().partition(|&i| !separate || sources[i].kind != Kind::Values);
+            let (maps, values): (Vec<_>, _) = group().partition(|&i| !separate || sources[i].kind != Kind::Dictionary);
             for indices in [maps, values] {
                 let Some(&i) = indices.first() else { continue };
                 let first = &sources[i];
@@ -103,7 +110,7 @@ impl<const R: bool> Visit<R> {
                 let mut purchase = Demand::default();
                 for &j in &indices { purchase.add(&Need::Value(sources[j].cell().clone()), shared) }
                 let raw = purchase.bytes(link);
-                let values = indices.iter().any(|&j| sources[j].kind == Kind::Values);
+                let values = indices.iter().any(|&j| sources[j].kind == Kind::Dictionary);
                 let mut wave = all.clone();
                 wave.spans.extend(purchase.spans);
                 let added = wave.bytes(link).saturating_sub(total);

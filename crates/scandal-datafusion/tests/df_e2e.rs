@@ -479,7 +479,7 @@ async fn sql_parity_vortex_and_parquet() -> VortexResult<()> {
             (
                 &single,
                 "SELECT id + 1, reverse(pname) FROM fact WHERE active",
-                Some(&[0, 3][..]),
+                None,
             ),
         ] {
             let plan = session

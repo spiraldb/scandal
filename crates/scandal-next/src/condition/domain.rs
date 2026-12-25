@@ -6,6 +6,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
+use vortex_array::arrays::ScalarFn;
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
@@ -27,10 +28,53 @@ pub(super) struct Domain {
     dictionaries: Vec<Arc<Dictionary>>,
 }
 
-struct Dictionary {
-    entries: ArrayRef,
-    // The exact filter over values is shared across cuts and later counts.
-    masks: Mutex<Vec<(ConditionId, Generation, Mask)>>,
+pub(crate) struct Dictionary {
+    pub array: Arc<ArrayRef>,
+    masks: Mutex<Vec<(ConditionId, Generation, Mask, Truth)>>,
+}
+
+impl Dictionary {
+    pub fn new(array: Arc<ArrayRef>) -> Self { Self { array, masks: Mutex::default() } }
+
+    pub fn from_array(array: &ArrayRef) -> Arc<Self> { Arc::new(Self::new(Arc::new(array.clone()))) }
+
+    // Preserve entry positions for code lookup. Null entries participate in
+    // that lookup, but only valid entries constrain the non-null domain.
+    fn mask(&self, c: &Condition, p: &Proofs, selected: Option<usize>, ctx: &mut ExecutionCtx) -> VortexResult<Option<(Mask, Truth)>> {
+        let mut masks = self.masks.lock();
+        if let Some((_, _, hits, truth)) = masks.iter().find(|(id, g, ..)| *id == c.id && *g == p.generation) {
+            return Ok(Some((hits.clone(), *truth)))
+        }
+        if selected.is_some_and(|n| n < self.array.len()) || self.array.is::<ScalarFn>() { return Ok(None) }
+        #[cfg(test)]
+        super::TRIALS.set(super::TRIALS.get() + 1);
+        let input = c.input.trial(&c.fields[0], &self.array, None)?;
+        #[cfg(test)]
+        crate::tests::work::ENTRIES.set(crate::tests::work::ENTRIES.get() + input.len());
+        let hits = p.filter(&input, ctx)?;
+        let valid = self.array.validity()?.execute_mask(self.array.len(), ctx)?;
+        let passed = (&hits & &valid).true_count();
+        let mut truth = Truth::EMPTY;
+        if passed > 0 { truth = Truth::YES }
+        if passed < valid.true_count() { truth = truth.union(Truth::NO) }
+        masks.retain(|(id, _, ..)| *id != c.id);
+        masks.push((c.id, p.generation, hits.clone(), truth));
+        Ok(Some((hits, truth)))
+    }
+
+    pub fn filter(&self, c: &Condition, codes: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<Mask>> {
+        let p = c.proofs();
+        let Some((hits, _)) = self.mask(c, &p, Some(codes.len()), ctx)? else { return Ok(None) };
+        let mut result = scandal::kernel::eval_codes_mask(codes, &hits, ctx)?;
+        if codes.dtype().is_nullable() {
+            let valid = codes.validity()?.execute_mask(codes.len(), ctx)?;
+            if !valid.all_true() {
+                let Some(pass) = c.null_passes(&p, 0, ctx) else { return Ok(None) };
+                if pass { result = result | &!valid }
+            }
+        }
+        Ok(Some(result))
+    }
 }
 
 impl Domain {
@@ -47,7 +91,7 @@ impl Domain {
         if other.lo > self.lo { self.lo.clone_from(&other.lo); changed = true }
         if other.hi.is_some() && (self.hi.is_none() || other.hi < self.hi) { self.hi.clone_from(&other.hi); changed = true }
         for d in &other.dictionaries {
-            if !self.dictionaries.iter().any(|e| ArrayRef::ptr_eq(&e.entries, &d.entries)) {
+            if !self.dictionaries.iter().any(|e| ArrayRef::ptr_eq(&e.array, &d.array)) {
                 self.dictionaries.push(d.clone());
                 changed = true;
             }
@@ -62,39 +106,23 @@ impl Domain {
 
     pub fn dictionary(&self, c: &Condition, p: &Proofs, ctx: &mut ExecutionCtx) -> VortexResult<Option<Truth>> {
         let Some((dict, others)) = self.dictionaries.split_first() else { return Ok(None) };
-        let mut masks = dict.masks.lock();
-        let mask = match masks.iter().find(|(id, g, _)| *id == c.id && *g == p.generation) {
-            Some((_, _, mask)) => mask.clone(),
-            None => {
-                #[cfg(test)]
-                super::TRIALS.set(super::TRIALS.get() + 1);
-                let input = c.input.trial(&c.fields[0], &dict.entries, None)?;
-                #[cfg(test)]
-                crate::tests::work::ENTRIES.set(crate::tests::work::ENTRIES.get() + input.len());
-                let mask = p.filter(&input, ctx)?;
-                masks.retain(|(id, _, _)| *id != c.id);
-                masks.push((c.id, p.generation, mask.clone()));
-                mask
-            }
-        };
-        drop(masks);
-        if mask.len() == 0 { return Ok(Some(Truth::EMPTY)) }
-        if mask.all_true() || mask.all_false() { return Ok(Some(Truth::boolean(mask.all_true()))) }
+        let Some((mask, truth)) = dict.mask(c, p, None, ctx)? else { return Ok(None) };
+        if truth != Truth::BOTH { return Ok(Some(truth)) }
         if others.is_empty() && self.lo.is_none() && self.hi.is_none()
-            && (!dict.entries.dtype().is_float() || self.kinds & NAN != 0) { return Ok(Some(Truth::BOTH)) }
+            && (!dict.array.dtype().is_float() || self.kinds & NAN != 0) { return Ok(Some(Truth::BOTH)) }
 
         let mut sets = Vec::with_capacity(others.len());
         for d in others {
-            let mut probe = d.entries.repeated_probe();
-            sets.push((0..d.entries.len()).map(|i| probe.execute_scalar(i, ctx)).collect::<VortexResult<FxHashSet<_>>>()?);
+            let mut probe = d.array.repeated_probe();
+            sets.push((0..d.array.len()).map(|i| probe.execute_scalar(i, ctx)).collect::<VortexResult<FxHashSet<_>>>()?);
         }
-        let mut entries = dict.entries.repeated_probe();
+        let mut entries = dict.array.repeated_probe();
         let mut result = Truth::EMPTY;
         for i in 0..mask.len() {
             let outcome = Truth::boolean(mask.value(i));
             if outcome == result { continue }
             let value = entries.execute_scalar(i, ctx)?;
-            if self.contains(&value) && sets.iter().all(|s| s.contains(&value)) {
+            if !value.is_null() && self.contains(&value) && sets.iter().all(|s| s.contains(&value)) {
                 result = result.union(outcome);
                 if result == Truth::BOTH { break }
             }
@@ -132,12 +160,10 @@ impl Runs {
 
     /// The sole entry for dictionary facts. The shape supplying values
     /// need not know which expressions, if any, will be run on them.
-    pub fn values(path: Path, end: u64, values: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
-        let valid = values.validity()?.execute_mask(values.len(), ctx)?;
-        let entries = if valid.all_true() { values.clone() } else { values.filter(valid)? };
+    pub fn values(path: Path, end: u64, values: Arc<Dictionary>) -> Self {
         let mut d = Domain::any();
-        d.dictionaries.push(Arc::new(Dictionary { entries, masks: Mutex::default() }));
-        Ok(Self { path, data: Arc::new([(end, d)]) })
+        d.dictionaries.push(values);
+        Self { path, data: Arc::new([(end, d)]) }
     }
 
     fn at(&self, row: u64, end: &mut u64) -> Option<&Domain> {

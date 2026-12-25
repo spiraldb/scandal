@@ -7,9 +7,9 @@ use scandal::kernel::RowSet;
 use vortex_array::{IntoArray, VortexSessionExecute};
 use vortex_session::VortexSession;
 
-use super::audit;
+use super::{Audit, audit};
 use crate::condition::{InclusiveUpper, Zone, ZoneTable};
-use crate::plan::{Cell, Children, Directory, Evidence, Plan, Span, Step};
+use crate::plan::{Cell, Children, ColumnPlan, Directory, Evidence, Plan, Span, Step};
 
 #[test]
 fn false_claims_need_no_lucky_predicate() {
@@ -20,17 +20,19 @@ fn false_claims_need_no_lucky_predicate() {
             &[Zone::default(), Zone::default(), last], &mut session.create_execution_ctx()).unwrap();
         Evidence::zones(Cell::ready(table))
     };
-    let codes = PrimitiveArray::from_iter([0i32, 1]).into_array();
     for (claim, reason) in [
         (zones(Zone { upper: Some(InclusiveUpper(8i32.into())), ..Zone::default() }), "above maximum"),
         (zones(Zone { null_count: Some(0), ..Zone::default() }), "decoded 1"),
-        (Evidence::values(Cell::ready(codes)), "misses"),
     ] {
         let values = data.clone();
         let plan = Plan::array(3, data.dtype().clone(), Vec::<Span>::new(), move |_| Ok(values.clone()));
         let error = audit(&plan.with_evidence(claim), &[], &session).unwrap_err();
         assert!(error.to_string().contains(reason), "{error}");
     }
+    let codes = ColumnPlan::resident(PrimitiveArray::from_iter([0u32, 3]).into_array());
+    let dict = ColumnPlan::dict(codes, ColumnPlan::resident(data)).unwrap();
+    let error = Audit::new(&[], &session).walk(&dict).err().unwrap();
+    assert!(error.to_string().contains("outside 3 entries"), "{error}");
 }
 
 #[test]
@@ -67,7 +69,7 @@ fn sparse_files_preserve_delete_coordinates_across_refinement() {
     let directory = Directory::plan(dtype.clone(), vec![file(group(0)), file(group(1))]);
     assert_eq!(audit(&directory, &[], &session).unwrap().len(), 2);
     let changed = group(0).with_refine(file(group(1))).unwrap_err();
-    assert!(changed.to_string().contains("only a leaf"), "{changed}");
+    assert!(changed.to_string().contains("no coarse alternative"), "{changed}");
     let values = PrimitiveArray::from_iter([1i32, 2]).into_array();
     let coarse = Plan::array(2, values.dtype().clone(), Vec::<Span>::new(), move |_| Ok(values.clone()));
     let values = PrimitiveArray::from_iter([1i32, 3]).into_array();

@@ -315,61 +315,65 @@ impl DataFile {
         schema: &SchemaEvolution,
         iceberg: Option<&Schema>,
     ) -> FxHashMap<FieldOrdinal, ZoneStats> {
-        schema
-            .fields()
-            .iter()
-            .enumerate()
-            .filter_map(|(i, field)| {
-                if field.dtype == DType::Null {
-                    return None;
-                }
-                let id = field.field_id?;
-                if self.identity_partitions.contains_key(&id) {
-                    return None;
-                }
-                let allow_binary = matches!(field.dtype, DType::Binary(_))
-                    && iceberg.is_some_and(|s| {
-                        s.fields
-                            .get(i)
-                            .filter(|f| f.id == id)
-                            .or_else(|| s.fields.iter().find(|f| f.id == id))
-                            .is_some_and(|f| {
-                                f.field_type == "binary" || fixed_length(&f.field_type).is_some()
-                            })
-                    });
-                let decode = |bytes: &Vec<u8>| decode_bound(&field.dtype, bytes, allow_binary);
-                let min = self.lower_bounds.get(&id).and_then(decode);
-                let max = self.upper_bounds.get(&id).and_then(decode);
-                let nulls = self
-                    .null_counts
-                    .get(&id)
-                    .copied()
-                    .filter(|n| *n <= self.row_count);
-                let nans = if field.dtype.is_float() {
-                    self.nan_counts
-                        .get(&id)
-                        .copied()
-                        .filter(|n| *n <= self.row_count)
-                } else {
-                    None
-                };
-                let (nulls, nans) = match (nulls, nans) {
-                    (Some(nc), Some(nn))
-                        if nc.checked_add(nn).is_none_or(|sum| sum > self.row_count) =>
-                    {
-                        (None, None)
-                    }
-                    pair => pair,
-                };
-                if min.is_none() && max.is_none() && nulls.is_none() && nans.is_none() {
-                    return None;
-                }
-                Some((
-                    FieldOrdinal(i),
-                    ZoneStats::from_raw_bounds(min, max, nulls, nans, false, &field.dtype),
-                ))
-            })
-            .collect()
+        (0..schema.fields().len()).filter_map(|i| {
+            let ordinal = FieldOrdinal(i);
+            self.column_bound(schema, iceberg, ordinal).map(|stats| (ordinal, stats))
+        }).collect()
+    }
+
+    /// Decode just the requested field, with the same checks as the full manifest.
+    pub fn column_bound(
+        &self,
+        schema: &SchemaEvolution,
+        iceberg: Option<&Schema>,
+        FieldOrdinal(i): FieldOrdinal,
+    ) -> Option<ZoneStats> {
+        let field = schema.fields().get(i)?;
+        if field.dtype == DType::Null {
+            return None;
+        }
+        let id = field.field_id?;
+        if self.identity_partitions.contains_key(&id) {
+            return None;
+        }
+        let allow_binary = matches!(field.dtype, DType::Binary(_))
+            && iceberg.is_some_and(|s| {
+                s.fields
+                    .get(i)
+                    .filter(|f| f.id == id)
+                    .or_else(|| s.fields.iter().find(|f| f.id == id))
+                    .is_some_and(|f| {
+                        f.field_type == "binary" || fixed_length(&f.field_type).is_some()
+                    })
+            });
+        let decode = |bytes: &Vec<u8>| decode_bound(&field.dtype, bytes, allow_binary);
+        let min = self.lower_bounds.get(&id).and_then(decode);
+        let max = self.upper_bounds.get(&id).and_then(decode);
+        let nulls = self
+            .null_counts
+            .get(&id)
+            .copied()
+            .filter(|n| *n <= self.row_count);
+        let nans = if field.dtype.is_float() {
+            self.nan_counts
+                .get(&id)
+                .copied()
+                .filter(|n| *n <= self.row_count)
+        } else {
+            None
+        };
+        let (nulls, nans) = match (nulls, nans) {
+            (Some(nc), Some(nn))
+                if nc.checked_add(nn).is_none_or(|sum| sum > self.row_count) =>
+            {
+                (None, None)
+            }
+            pair => pair,
+        };
+        if min.is_none() && max.is_none() && nulls.is_none() && nans.is_none() {
+            return None;
+        }
+        Some(ZoneStats::from_raw_bounds(min, max, nulls, nans, false, &field.dtype))
     }
 }
 

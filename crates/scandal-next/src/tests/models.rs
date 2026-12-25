@@ -62,7 +62,7 @@ impl World {
                 self.ran[at as usize].fetch_add(1, SeqCst);
                 return;
             }
-            if !sweep.open(|_| {}) {
+            if !sweep.open(None, |_| {}) {
                 if waiter.park() {
                     assert!(if until == Until::Done { slot.is_done() } else { slot.is_here() }, "readied for nothing");
                     self.ran[at as usize].fetch_add(1, SeqCst);
@@ -315,7 +315,7 @@ fn waiting_for(plan: Plan, columns: usize) -> (Scan, Arc<Marks>, [Worker; 2], Ve
     let marks = Arc::new(Marks::default());
     let mark = Arc::clone(&marks);
     let notify = Arc::new(move || { *mark.heard.lock().unwrap() = [true; 2]; mark.changed.notify_all(); });
-    let query = Query { filter: None, projection: (0..columns).map(|field| FieldOrdinal(field).into()).collect(), ordered: false, wanted: Wanted::All };
+    let query = Query { filter: None, emit: crate::fields::Path::project(plan.dtype(), (0..columns).map(|field| FieldOrdinal(field).into()).collect()).unwrap(), ordered: false, wanted: Wanted::All };
     let scan = Scan::open(Arc::new(plan), query, Config { notify, ..Config::new(super::session()) }).unwrap();
     let mut workers = [scan.worker(), scan.worker()];
     while !matches!(workers[1].step(|| 0, 0).unwrap(), Progress::Idle) {}

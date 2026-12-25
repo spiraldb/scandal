@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 
-use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::chunked::ChunkedArrayExt;
+use vortex_array::arrays::dict::DictArraySlotsExt;
+use vortex_array::arrays::{Chunked, ChunkedArray, Dict, DictArray, PrimitiveArray};
 use vortex_array::{ExecutionCtx, IntoArray};
 
 use super::*;
@@ -9,6 +11,34 @@ use crate::plan::Cell;
 use crate::reads::Reads;
 use crate::scan::LinkEstimate;
 use crate::tests::work::work;
+
+#[test]
+fn compacted_pages_share_values_across_cuts() {
+    let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+    let values = PrimitiveArray::from_iter([13i64, 27]).into_array();
+    let codes = PrimitiveArray::from_iter([1u8, 0, 1, 1, 0, 0]).into_array();
+    let page = DictArray::try_new(codes, values.clone()).unwrap().into_array();
+    let array = ChunkedArray::try_new(vec![page.clone(), page], values.dtype().clone()).unwrap().into_array();
+    let mut right = Region::new(0..12).batch(12);
+    let mut column = Column::new(0, ());
+    column.decoded = Some(Decoded { rows: right.live(), array });
+    right.columns.push(column);
+    let mut left = right.batch(9);
+    for (part, selection, expected) in [
+        (&mut left, vec![1, 3, 4, 6, 7], vec![13, 27, 13, 27, 13]),
+        (&mut right, vec![9, 11], vec![27, 13]),
+    ] {
+        let rows = RowSet::from_indices(selection).unwrap();
+        part.restrict(&rows);
+        part.park(|_, _| true, &mut ctx).unwrap();
+        let out = part.value(0, &rows, true, &mut ctx).unwrap();
+        let chunks = out.as_opt::<Chunked>().map_or_else(|| vec![out.clone()], |c| c.chunks());
+        for chunk in chunks {
+            assert_eq!(chunk.as_::<Dict>().values().addr(), values.addr());
+        }
+        assert_eq!(out.execute::<PrimitiveArray>(&mut ctx).unwrap().as_slice::<i64>(), expected);
+    }
+}
 
 #[test]
 fn gap_and_visibility() {
@@ -138,7 +168,7 @@ fn cuts_conserve_packed_rows() {
                     let end = (i + draw(9) as usize + 1).min(rows.len());
                     let values: Vec<_> = rows[i..end].iter().map(|r| r.values[field]).collect();
                     let slot = reads.cell(&Cell::ready(values).erase());
-                    leaves.push_back(LeafRef { rows: base + i as u64..base + end as u64, input_bytes: 0, away: 0, slot });
+                    leaves.push_back(LeafRef { rows: base + i as u64..base + end as u64, input_bytes: 0, away: 0, slot, dictionaries: vec![], packed: None });
                     i = end;
                 }
                 region.columns.push(Column { field, leaves, decoded: None, walk: () });
@@ -241,7 +271,7 @@ fn joining_a_cut_leaf_visits_its_values_once() {
     let values: Vec<_> = rows.iter().map(|r| r.values[0]).collect();
     let slot = reads.cell(&Cell::ready(values).erase());
     let mut column = Column::new(0, ());
-    column.leaves.push_back(LeafRef { rows: 41..46, input_bytes: 0, away: 0, slot });
+    column.leaves.push_back(LeafRef { rows: 41..46, input_bytes: 0, away: 0, slot, dictionaries: vec![], packed: None });
     right.columns.push(column);
     right.restrict(&selected(&rows, |r| r.live));
     let mut left = right.batch(43);
