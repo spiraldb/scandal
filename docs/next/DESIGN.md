@@ -104,6 +104,7 @@ All state belongs to the scan. A worker is a handle that one thread at a time ca
 impl Scan {                                     // Send + Sync
     pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Scan>;
     pub fn load<T>(cell: &Cell<T>, config: Config) -> Scan;    // Resolves one value. No output
+    pub fn value<T>(&self, cell: &Cell<T>) -> Option<Arc<T>>;  // What `load` resolved
     pub fn worker(&self) -> Worker;             // One for each thread or partition
     pub fn cancel(&self, error: VortexError);   // Also for what the host failed to do with a batch
     pub fn stats(&self) -> Stats;
@@ -129,6 +130,10 @@ enum Wanted { All, First(u64), Candidates(Vec<Advice>) }
 **Notification.** `Config::notify` has no argument and must reach every worker that listens. It is called without locks, whenever something can have changed for a worker that saw `Idle`. A host may merge several into one. A waiter that never comes back costs the others nothing, because nobody relies on it.
 
 **One end.** The first failure ends the scan, and every later call of every worker returns it: a read that a task needs, a panic in a parser or codec, `cancel`. A failure replaces an end without one, so a host that could not deliver the last batch is heard too. A `Read` that is dropped has failed. Dropping the `Scan` before the end is a failure for its workers. A worker that leaves ends nothing.
+
+**Loaded values belong to the host.** A cell holds no value, so another scan of the same cell reads it again. A host that has loaded a footer opens its next scans on that plan, or puts it as a ready cell where the plan of a table refines to it. Cells inside the plan, such as page indexes, are still resolved by each scan that needs them.
+
+**One way in.** Every call and every drop of a `Scan`, `Worker` or `Read` goes through `Handle::enter`. It ends the scan if the call panics, and readies the tasks that the call has woken.
 
 **Workers are counted.** Memory and lookahead are divided by the number of live handles. One that is kept and never used costs the others their larger share and nothing else.
 
