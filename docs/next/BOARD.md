@@ -988,3 +988,10 @@ D58 is designed in `reviews/codex-push.md`: one recursive split for filters and 
 ## D60: a query says what to emit with the shipped `Emit`
 
 From the owner (`owner.md`). `scandal::plan::Emit` (crates/scandal/src/plan/emit.rs) is the contract: `Project(expression)`, `Aggregate { keys, measures }` with partial states that hosts merge, and `Unnest(UnnestSpec)`. `Query::projection` as field paths, `Measure` and `ExactI64` of the new engine go. Both hosts use the rules they have for the shipped engine (scandal-datafusion/src/rules, the DuckDB adapter's converters) with either engine behind them. Expressions, keys, measures and unnest filters are split along the plan (D58) like a filter. Aggregates use what the plan knows before rows: exact statistics of whole visible zones, a dictionary's entries for DISTINCT and group keys, offsets for counts.
+
+## D61: workers keep a role between two marks
+
+The owner's rule with two marks, both in time a queue still covers. A worker keeps supplying until the queue it feeds reaches the high mark or its input is blocked, then takes the eligible queue furthest below its low mark, and sleeps if none is below. Low is one wave of workers (plus the mean flight for reads). High adds 500 times the measured price of a move. Judged in `rounds/referee.md` on `ngates/sn-referee`: with a slow host at 10 microseconds a move, moves fall from 0.906 to 0.034 a packet, and the average time is 1 to 4% behind the faster of two controls. It misses both of the strict targets (1% of the faster control, under 0.05 moves everywhere).
+
+Not settled in the simulation, and to be judged on the real core instead of by another rule: a queue of reads that empties while every worker decodes (cheap decoding, few reads in flight), and slots shared by two scans when one of them turns cold.
+
