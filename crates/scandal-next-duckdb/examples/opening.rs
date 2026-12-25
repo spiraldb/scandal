@@ -1,20 +1,24 @@
 //! What it takes to open a table and to scan one of its columns, with every read of a round trip
-//! answered at once.
+//! answered at once, after 20 ms.
 //!
 //! `opening FILE TABLE COLUMN`
 
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use scandal::plan::FieldOrdinal;
 use scandal_next::condition::Conditions;
 use scandal_next::plan::{AnyCell, Cell, Input, Inputs, Need, Plan, Span, Step};
-use scandal_next::scan::{Config, Lookahead, Progress, Query, Scan};
+use scandal_next::scan::{Config, Lookahead, Progress, LinkEstimate, Query, Scan};
 use vortex_array::VortexSessionExecute;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
+
+static CLOCK: AtomicU64 = AtomicU64::new(0);
+const LATENCY_NS: u64 = 20_000_000;
 
 fn read(file: &File, span: Span) -> ByteBuffer {
     let mut bytes = vec![0; span.len as usize];
@@ -49,7 +53,9 @@ fn drive(scan: &Scan, file: &File, session: &VortexSession, until: Option<&Cell<
             Progress::Done => break,
             Progress::Idle => {
                 trips += 1;
-                for read_ in scan.take_reads(usize::MAX) {
+                let reads = scan.take_reads(usize::MAX);
+                CLOCK.fetch_add(LATENCY_NS, Relaxed);
+                for read_ in reads {
                     scan.complete(read_.id, Ok(read(file, read_.span)));
                 }
             }
@@ -75,7 +81,8 @@ fn main() -> VortexResult<()> {
         ordered: false,
         limit: None,
     };
-    let config = Config { workers: 1, memory: 1 << 30, lookahead: Lookahead::Adaptive, clock: Arc::new(|| 0), link: None };
+    let link = LinkEstimate { latency_ns: LATENCY_NS, bytes_per_s: 1 << 30 };
+    let config = Config { workers: 1, memory: 1 << 30, lookahead: Lookahead::Adaptive, clock: Arc::new(|| CLOCK.load(Relaxed)), link: Some(link) };
     let scan = Scan::open(plan, query, config)?;
     for (name, until) in [("open", Some(&cell)), ("scan", None)] {
         let trips = drive(&scan, &file, &session, until)?;
