@@ -7,7 +7,7 @@ use bytes::Bytes;
 use lance_encoding::buffer::LanceBuffer;
 use lance_encoding::compression::BlockDecompressor;
 use lance_encoding::data::{DataBlock, FixedWidthDataBlock};
-use vortex_array::builtins::ArrayBuiltins;
+#[cfg(test)]
 use vortex_array::dtype::{DType, PType};
 use vortex_array::ArrayRef;
 use vortex_arrow::ArrowSessionExt;
@@ -109,7 +109,7 @@ pub(crate) fn array(block: DataBlock, field: &Field, len: usize, nulls: Option<N
     session.arrow().from_arrow_array(array, field)
 }
 
-/// Normalize the physical widths of page indices.
+/// Preserve the decoded width of page indices.
 pub(crate) fn coded(
     codes: DataBlock, len: usize, nulls: Option<NullBuffer>, keep: Mask, field: &Field, session: &VortexSession,
 ) -> VortexResult<ArrayRef> {
@@ -122,6 +122,20 @@ pub(crate) fn coded(
         bits => vortex_bail!("Lance dictionary indices of {bits} bits"),
     };
     let codes = array(codes, &Field::new("", dtype, field.is_nullable()), len, nulls, session)?;
-    let codes = if keep.all_true() { codes } else { codes.filter(keep)? };
-    codes.cast(DType::Primitive(PType::U64, field.is_nullable().into()))
+    if keep.all_true() { Ok(codes) } else { codes.filter(keep) }
+}
+
+#[test]
+fn dictionary_selection_keeps_index_width() {
+    let session = scandal::session::new_scan_session();
+    for (bits, ptype) in [(8, PType::U8), (16, PType::U16), (32, PType::U32), (64, PType::U64)] {
+        let block = DataBlock::FixedWidth(FixedWidthDataBlock {
+            data: LanceBuffer::from(vec![0u8; bits as usize / 4]), bits_per_value: bits,
+            num_values: 2, block_info: Default::default(),
+        });
+        let field = Field::new("s", DataType::Utf8, true);
+        let result = coded(block, 2, None, Mask::from_iter([true, false]), &field, &session).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result.dtype(), &DType::Primitive(ptype, true.into()));
+    }
 }

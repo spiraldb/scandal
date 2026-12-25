@@ -7,6 +7,7 @@ mod faults;
 mod dict;
 mod host;
 mod incremental;
+mod implications;
 mod nested;
 #[cfg(all(loom, feature = "loom"))]
 mod models;
@@ -236,7 +237,7 @@ fn open_paths(plan: Plan, setup: Setup, projection: Vec<Path>) -> Rig {
         Some(rows) => { assert!(advice.is_empty()); Wanted::First(rows) }
         None => if advice.is_empty() { Wanted::All } else { Wanted::Candidates(advice) },
     };
-    let query = Query { filter: setup.filter.map(bind), projection, ordered: setup.ordered, wanted };
+    let query = Query { filter: setup.filter.map(bind), emit: crate::fields::Path::project(plan.dtype(), projection).unwrap(), ordered: setup.ordered, wanted };
     let config = Config { session: session(), memory: setup.memory, lookahead: setup.lookahead, link: setup.link, resident: setup.resident, notify: setup.notify };
     let scan = Scan::open(Arc::new(plan), query, config).unwrap();
     let workers = (0..setup.workers).map(|_| scan.worker()).collect();
@@ -460,7 +461,7 @@ fn whole_array_reuses_opening_and_filters_in_slice_coordinates() {
         });
         Ok(PrimitiveArray::from_iter(values.collect::<Vec<_>>()).into_array())
     });
-    let Shape::Leaf(leaf, _) = plan.shape() else { unreachable!() };
+    let Shape::Leaf(leaf) = plan.shape() else { unreachable!() };
     assert_eq!(leaf.inputs().len(), 2);
     let inputs = [Input::Value(Arc::new(10i64)), Input::Bytes(ByteBuffer::from(vec![11u8]))];
     let Step::Ready(opened, _) = leaf.open(&Inputs(&inputs)).unwrap() else { unreachable!() };
@@ -491,7 +492,7 @@ fn wrong_whole_length() {
 #[test]
 fn wrong_whole_type() {
     let plan = ColumnPlan::array(2, int(), Vec::<Span>::new(), |_| Ok(PrimitiveArray::from_iter([10i32, 20]).into_array()));
-    let Shape::Leaf(leaf, _) = plan.shape() else { unreachable!() };
+    let Shape::Leaf(leaf) = plan.shape() else { unreachable!() };
     assert!(leaf.open(&Inputs(&[])).is_err(), "opened i32 as i64");
 }
 
@@ -543,6 +544,7 @@ fn held_tail_from_a_buffer_cell() {
     assert_eq!(scan.stats().bytes_read, 6 * 8);
 }
 
+pub(crate) mod work;
 // StructFields compares the full schema only when the backing allocations differ.
 thread_local! { static COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 

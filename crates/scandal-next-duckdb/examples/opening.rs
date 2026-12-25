@@ -60,7 +60,7 @@ fn main() -> VortexResult<()> {
     let column = known.dtype().as_struct_fields().find(&args[2]).unwrap();
     let cell = scandal_next_duckdb::open(0, &args[1], &session);
     let plan = Arc::new(Plan::unopened(known.rows(), known.dtype().clone(), cell.clone()));
-    let query = Query { filter: None, projection: vec![FieldOrdinal(column).into()], ordered: false, wanted: Wanted::All };
+    let query = Query { filter: None, emit: scandal_next::fields::Path::project(plan.dtype(), vec![FieldOrdinal(column).into()])?, ordered: false, wanted: Wanted::All };
     let scan = Scan::open(plan, query, config())?;
     for (name, until) in [("open", Some(&cell)), ("scan", None)] {
         let trips = drive(&scan, &file, until)?;

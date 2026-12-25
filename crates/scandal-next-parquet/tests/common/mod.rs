@@ -233,7 +233,7 @@ pub fn run(
     wanted: Wanted,
     session: &VortexSession,
 ) -> VortexResult<(Vec<Batch>, Stats)> {
-    let query = Query { filter: filter.map(|filter| filter.bind(plan.dtype())).transpose()?, projection, ordered: true, wanted };
+    let query = Query { filter: filter.map(|filter| filter.bind(plan.dtype())).transpose()?, emit: scandal_next::fields::Path::project(plan.dtype(), projection)?, ordered: true, wanted };
     let lookahead = rng.pick(&[Lookahead::Adaptive, Lookahead::Fixed(0), Lookahead::Fixed(1 << 20)]);
     let scan = Scan::open(plan, query, Config { memory: 1 << 24, lookahead, ..Config::new(session.clone()) })?;
     let batches = drive(observe, rng, &scan, files)?;
@@ -259,6 +259,16 @@ pub fn expected(batch: &RecordBatch, filter: Option<&Expression>, projection: &[
         want = want.filter(keep).unwrap();
     }
     arrow(want, session)
+}
+
+/// Check metadata and both decode paths before choosing a predicate.
+pub fn audit(open: Open, file: &Bytes, batch: &RecordBatch, session: &VortexSession, seed: u64) {
+    let rows = scandal_next::audit::file(open(0, file.len() as u64, session), file, session)
+        .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    assert_eq!(rows.len(), batch.num_rows(), "seed {seed}");
+    let all = (0..batch.num_columns()).collect::<Vec<_>>();
+    let want = expected(batch, None, &all, session);
+    assert!(same_rows(&arrow(rows, session), &want), "audit seed {seed}");
 }
 
 /// All batches as one, in the form of `want`.

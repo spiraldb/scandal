@@ -14,7 +14,7 @@ use scandal_next::scan::{Batch, Stats};
 use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::dtype::FieldNames;
 use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_integer_ptype};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_mask::Mask;
@@ -111,11 +111,10 @@ fn check_proofs(
     for (base, tables) in &found.zones {
         let paths: Vec<Path> = tables.iter().map(|(f, _)| (&path(*f)[..]).into()).collect();
         let tables: Vec<_> = paths.iter().zip(tables).map(|(path, (_, t))| (path, &**t)).collect();
-        let proof = condition.prove(&tables, ctx)?;
+        let proof = condition.prove(0..tables.iter().filter_map(|(_, t)| t.row_ends().last().copied()).max().unwrap_or(0), &tables, ctx)?;
         for (&row, hit) in rows.iter().zip(mask.iter()) {
             let Some(row) = found.addresses[row].checked_sub(*base) else { continue };
-            assert!(!(hit && proof.proven_false.contains(row)), "row {row} proven false: {}", condition.expr());
-            assert!(hit || !proof.proven_true.contains(row), "row {row} proven true: {}", condition.expr());
+            assert!(proof.permits(row, hit), "row {row} decided incorrectly: {}", condition.expr());
         }
     }
     for (span, field, array) in &found.values {
@@ -127,14 +126,12 @@ fn check_proofs(
         if condition.decided_by().is_none_or(|decides| decides[..] != path(*field)) {
             continue;
         }
-        let not_null = held.iter().all(Option::is_some);
-        for not_null in [false, not_null] {
-            let proof = condition.prove_values(array, not_null, span.end - span.start, ctx)?;
-            for (&row, hit) in rows.iter().zip(mask.iter()).filter(|(row, _)| rows_held.contains(row)) {
-                let at = found.addresses[row] - span.start;
-                assert!(!(hit && proof.proven_false.contains(at)), "row {row} proven false by values: {}", condition.expr());
-                assert!(hit || !proof.proven_true.contains(at), "row {row} proven true by values: {}", condition.expr());
+        let proof = condition.prove_values(span.clone(), array, ctx)?;
+        for (&row, hit) in rows.iter().zip(mask.iter()).filter(|(row, _)| rows_held.contains(row)) {
+            if found.table.value(*field, row).is_some() {
+                assert!(proof.permits_value(found.addresses[row], hit), "wrong implication on value at {row}: {}", condition.expr());
             }
+            assert!(proof.permits(found.addresses[row], hit), "row {row} decided incorrectly by values: {}", condition.expr());
         }
     }
     Ok(())
@@ -222,7 +219,7 @@ impl State {
                 let Some(v) = self.array(values, ctx)? else { return Ok(None) };
                 Ok(Some(v.take(c)?.execute::<vortex_array::Canonical>(ctx)?.into_array()))
             }
-            Shape::Leaf(leaf, _) => {
+            Shape::Leaf(leaf) => {
                 let Some(opened) = self.open(leaf)? else { return Ok(None) };
                 let piece = Piece { opened, rows: 0..plan.rows(), mask: Mask::new_true(plan.rows() as usize) };
                 Ok(Some(leaf.codec().decode_erased(&[piece], ctx)?))
@@ -297,9 +294,11 @@ impl State {
                 assert_eq!(dict.len() as u64, entries.rows());
                 let keys = keys.execute::<PrimitiveArray>(ctx)?;
                 let valid = keys.validity()?.execute_mask(keys.len(), ctx)?;
-                out.table.columns[field].extend(keys.as_slice::<u32>().iter().zip(valid.iter()).map(|(&k, ok)| {
-                    if ok { dict[k as usize].clone() } else { None }
-                }));
+                match_each_integer_ptype!(keys.ptype(), |I| {
+                    out.table.columns[field].extend(keys.as_slice::<I>().iter().zip(valid.iter()).map(|(&k, ok)| {
+                        if ok { dict[k as usize].clone() } else { None }
+                    }));
+                });
                 if field < LEAVES { out.values.push((base..base + plan.rows(), field, Arc::new(vals))); }
             }
             Shape::Struct { validity, .. } => {
@@ -324,7 +323,7 @@ impl State {
                 for (i, &end) in row_ends.iter().enumerate() {
                     let child = self.child((std::ptr::from_ref(plan) as usize, i), || plan.get(i))?;
                     assert_eq!(child.rows(), end - start);
-                    if let Shape::Leaf(leaf, None) = child.shape() {
+                    if let Shape::Leaf(leaf) = child.shape() && child.refinement().is_none() {
                         leaves.push((leaf.clone(), child.rows()));
                     } else {
                         self.leaves(&leaves, of, out, ctx)?;
@@ -335,7 +334,7 @@ impl State {
                 }
                 self.leaves(&leaves, of, out, ctx)?;
             }
-            Shape::Leaf(leaf, _) => self.leaves(&[(leaf.clone(), plan.rows())], of, out, ctx)?,
+            Shape::Leaf(leaf) => self.leaves(&[(leaf.clone(), plan.rows())], of, out, ctx)?,
         }
         Ok(())
     }

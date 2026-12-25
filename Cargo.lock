@@ -6673,6 +6673,7 @@ dependencies = [
  "futures",
  "parking_lot 0.12.5",
  "parquet",
+ "rustix",
  "scandal",
  "scandal-datafusion",
  "scandal-next",
@@ -6684,7 +6685,9 @@ dependencies = [
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
+ "vortex-datafusion",
  "vortex-error",
+ "vortex-io",
  "vortex-session",
 ]
 

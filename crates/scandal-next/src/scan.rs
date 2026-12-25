@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::Arc;
 
 use rustc_hash::FxHashSet;
+use scandal::plan::Emit;
 use vortex_array::expr::BoundExpression;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
@@ -16,9 +17,8 @@ use crate::aggregate::Measure;
 use crate::batch;
 use crate::condition::{Advice, ConditionId};
 use crate::explore::{Explore, Explored};
-use crate::fields::Path;
 use crate::query::BoundQuery;
-use crate::known::Known;
+use crate::region::{Fact, Rows};
 use crate::handle::{Handle, WeakHandle};
 use crate::ledger::Ledger;
 #[cfg(test)]
@@ -35,9 +35,8 @@ use crate::sync::{Guard, Mutex, Operation, lock, try_lock};
 pub struct Query {
     /// Rows for which it is false or null are left out.
     pub filter: Option<BoundExpression>,
-    /// Output columns. A nested field is named after its last step, and is null wherever a struct
-    /// around it is.
-    pub projection: Vec<Path>,
+    /// The expression evaluated on surviving rows. Currently accepts [`Emit::Project`].
+    pub emit: Emit,
     pub ordered: bool,
     pub wanted: Wanted,
 }
@@ -523,8 +522,8 @@ impl Shared {
         !self.ordered && !self.is_limited() && !self.is_tightening()
     }
 
-    pub fn open_conditions(&self, known: &Known) -> Vec<ConditionId> {
-        self.query.conditions.iter().filter(|c| c.is_advice() || !known.open(c.id()).is_empty()).map(|c| c.id()).collect()
+    pub fn open_conditions(&self, known: &Rows) -> Vec<ConditionId> {
+        self.query.conditions.iter().filter(|c| c.is_advice() || known.lacks(0..u64::MAX, &Fact::Holds(c.id()))).map(|c| c.id()).collect()
     }
 
     /// Whether a batch from several regions may be this large. Opened, all of it should fit in half of
@@ -643,14 +642,14 @@ impl Shared {
                 let result = task.run(self, grant, head, ctx);
                 match self.explored(at, result) {
                     Some((at, task)) => {
-                        *next = Some(task.rows.end);
+                        *next = Some(task.rows().end);
                         self.advanced(at, task.run(self, 0, now_ns, ctx))
                     }
                     None => Progress::Continue,
                 }
             }
             Claim::Batch { at, task, allowed } => {
-                *next = Some(task.rows.end);
+                *next = Some(task.rows().end);
                 self.advanced(at, task.run(self, allowed, now_ns, ctx))
             }
             Claim::Load => self.load(),
@@ -713,7 +712,7 @@ impl Shared {
             let Some(Task::Explore(mut task)) = state.start(at, grant) else { unreachable!("frontier") };
             // Others can explore at the same time. Under a limit that would read too much.
             if !self.is_limited() && let Some(rest) = task.split(BATCH_ROWS) {
-                state.insert(rest.rows.start, Task::Explore(rest), 0);
+                state.insert(rest.rows().start, Task::Explore(rest), 0);
             }
             return Some(Claim::Explore { at, task, grant, head: at == first });
         }
@@ -852,7 +851,7 @@ impl Shared {
         let mut wave = Wave::default();
         let (bytes, away) = explored.bytes();
         let batches: Vec<_> = explored.batches.into_iter().map(|mut batch| {
-            let waiter = Waiter::new(batch.rows.start, &self.reads);
+            let waiter = Waiter::new(batch.rows().start, &self.reads);
             batch.register(self, &waiter, &mut wave);
             let certain = batch.certain(self);
             (batch, waiter, certain)
@@ -867,12 +866,12 @@ impl Shared {
             state.resident = away == 0;
         }
         state.window.cut(batches.len(), bytes);
-        let end = batches.last().map_or(at, |(batch, ..)| batch.rows.end);
+        let end = batches.last().map_or(at, |(batch, ..)| batch.rows().end);
         for (batch, waiter, certain) in batches {
-            state.park(batch.rows.start, Task::Batch(batch), certain, Grant::default(), waiter);
+            state.park(batch.rows().start, Task::Batch(batch), certain, Grant::default(), waiter);
         }
         for task in explored.rest {
-            state.insert(task.rows.start, Task::Explore(task), 0);
+            state.insert(task.rows().start, Task::Explore(task), 0);
         }
         if let Some((task, waiter)) = explored.waiting {
             // A blocked child must not keep a worker's entire memory share while
@@ -883,7 +882,7 @@ impl Shared {
             if self.is_limited() && task.unopened() {
                 grant.goal = grant.goal.max(MIN_BATCH_BYTES * REGION_BATCHES).min(grant.allowed);
             }
-            state.park(task.rows.start, Task::Explore(task), 0, grant, waiter);
+            state.park(task.rows().start, Task::Explore(task), 0, grant, waiter);
         }
         let dropped = self.trim(&mut state);
         // What it has just readied is close, and its slots are still in cache.
@@ -1059,16 +1058,12 @@ impl Shared {
             return;
         }
         let parked: Vec<_> = self.lock().tasks.values().filter_map(|entry| match &entry.work {
-            Work::Parked(Task::Batch(batch), waiter) if !batch.later.rechecks.is_empty() => Some((Arc::clone(waiter), batch.unread())),
+            Work::Parked(Task::Batch(batch), waiter) => batch.unread().map(|rows| (Arc::clone(waiter), rows)),
             _ => None,
         }).collect();
-        // A failure here would surface again when a task runs the same check.
-        let gone: Vec<_> = parked.into_iter().filter_map(|(waiter, (mut rows, rechecks))| {
-            let is_gone = rechecks.iter().any(|recheck| {
-                rows = recheck.excluded(self, epoch, ctx).map_or_else(|_| rows.clone(), |excluded| rows.difference(&excluded));
-                rows.is_empty()
-            });
-            is_gone.then_some(waiter)
+        let gone: Vec<_> = parked.into_iter().filter_map(|(waiter, mut rows)| {
+            rows.recheck(|r| r.proof(self, ctx));
+            rows.next_row(0).is_none().then_some(waiter)
         }).collect();
         if !gone.is_empty() {
             let mut state = self.lock();

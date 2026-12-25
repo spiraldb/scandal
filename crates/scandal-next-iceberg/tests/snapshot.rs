@@ -31,7 +31,7 @@ fn scan(table: &Table, filter: Option<Expression>, project: bool) -> VortexResul
     let filter = filter.map(|expr| expr.bind(plan.dtype())).transpose()?;
     let query = Query {
         filter,
-        projection: (0..if project { 4 } else { 0 }).map(|i| FieldOrdinal(i).into()).collect(),
+        emit: scandal_next::fields::Path::project(plan.dtype(), (0..if project { 4 } else { 0 }).map(|i| FieldOrdinal(i).into()).collect())?,
         ordered: true, wanted: Wanted::All,
     };
     let config = Config {

@@ -1,0 +1,64 @@
+use scandal::FieldOrdinal;
+use vortex_array::ArrayRef;
+use vortex_array::arrays::StructArray;
+use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_error::{VortexResult, vortex_ensure};
+
+use super::{Audit, Rows};
+use crate::condition::ZoneTable;
+use crate::plan::{Evidence, Plan};
+
+impl Audit<'_> {
+    // Ask even about the empty path and intermediate structs. Statistics
+    // can include hidden physical payloads, so don't mask by parent validity.
+    pub(super) fn evidence<const R: bool>(&mut self, plan: &Plan<R>, rows: &Rows, array: &ArrayRef,
+                          path: &mut Vec<FieldOrdinal>) -> VortexResult<()> {
+        for Evidence::Zones(get) in plan.evidence() {
+            if let Some(cell) = get(path) {
+                let table = self.get(&cell)?;
+                self.zones(&table, array, rows, plan.rows())
+                    .map_err(|e| e.with_context(format!("zones {path:?}")))?;
+            }
+        }
+        if let Some(fields) = array.dtype().as_struct_fields_opt() {
+            let columns = array.clone().execute::<StructArray>(&mut self.ctx)?;
+            for i in 0..fields.names().len() {
+                path.push(FieldOrdinal(i));
+                self.evidence(plan, rows, columns.unmasked_field(i), path)?;
+                path.pop();
+            }
+        }
+        Ok(())
+    }
+
+    fn zones(&mut self, table: &ZoneTable, array: &ArrayRef, rows: &Rows, extent: u64) -> VortexResult<()> {
+        vortex_ensure!(table.dtype() == array.dtype(), "zone type {} for {}", table.dtype(), array.dtype());
+        vortex_ensure!(table.covers(extent), "zone extent mismatch");
+        let mut data = array.repeated_probe();
+        let mut i = 0;
+        for (zone, &end) in table.row_ends().iter().enumerate() {
+            let claim = table.claim(zone, &mut self.ctx)?;
+            let (mut nulls, mut nans) = (0, 0);
+            while i < rows.addresses.len() && rows.addresses[i] < end {
+                let row = rows.addresses[i];
+                let value = data.execute_scalar(i, &mut self.ctx)?;
+                i += 1;
+                if value.is_null() {
+                    nulls += 1;
+                } else if value.dtype().is_float() && value.as_primitive().is_nan() {
+                    nans += 1;
+                } else {
+                    vortex_ensure!(claim.min.as_ref().is_none_or(|lo| lo <= &value),
+                        "zone {zone} row {row} {value:?} below minimum {:?}", claim.min);
+                    vortex_ensure!(claim.upper.as_ref().is_none_or(|hi| value <= hi.0),
+                        "zone {zone} row {row} {value:?} above maximum {:?}", claim.upper);
+                }
+            }
+            vortex_ensure!(claim.null_count.is_none_or(|n| n == nulls),
+                "zone {zone} claims {:?} nulls, decoded {nulls}", claim.null_count);
+            vortex_ensure!(claim.nan_count.is_none_or(|n| n == nans),
+                "zone {zone} claims {:?} NaNs, decoded {nans}", claim.nan_count);
+        }
+        Ok(())
+    }
+}

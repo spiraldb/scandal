@@ -215,7 +215,7 @@ fn simulate(w: &Workload, profile: Profile, lookahead: Lookahead, link: LinkEsti
     let engine = {
         let query = Query {
             filter,
-            projection: w.projection.iter().map(|&f| FieldOrdinal(f).into()).collect(),
+            emit: scandal_next::fields::Path::project(plan.dtype(), w.projection.iter().map(|&f| FieldOrdinal(f).into()).collect()).unwrap(),
             ordered: w.ordered,
             wanted: w.limit.map_or(Wanted::Candidates(advice), Wanted::First),
         };

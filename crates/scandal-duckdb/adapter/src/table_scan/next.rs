@@ -74,7 +74,7 @@ impl Bound {
             }
             None => limit.map_or(Wanted::All, Wanted::First),
         };
-        let query = Query { projection, filter: filter.filter, ordered: limit.is_some(), wanted };
+        let query = Query { emit: scandal_next::fields::Path::project(self.plan.dtype(), projection)?, filter: filter.filter, ordered: limit.is_some(), wanted };
         let context = input.client_context();
         // SAFETY: DuckDB retires its async tasks before releasing this execution context.
         let reader = unsafe { self.snapshot.for_execution(context) };

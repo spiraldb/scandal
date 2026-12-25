@@ -654,18 +654,10 @@ impl PageAccumulator {
                 let buf_idx = u32::try_from(buffers.len())
                     .map_err(|_| vortex_err!("Too many VarBinView buffers"))?;
                 let any_non_inlined = match mask {
-                    None if slice_offset == 0 && slice_len == page_rows => {
-                        PlainDecoder::append_plain_views_fused(
-                            payload,
-                            &PageValidity::NonNullable(page_rows),
-                            buf_idx,
-                            utf8,
-                            views,
-                        )?
-                    }
-                    None => PlainDecoder::append_selected_views(
+                    None => PlainDecoder::append_plain_range(
                         payload,
-                        slice_offset..slice_offset + slice_len,
+                        slice_offset,
+                        slice_len,
                         buf_idx,
                         utf8,
                         views,

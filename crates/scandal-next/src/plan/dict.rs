@@ -3,15 +3,17 @@
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use vortex_array::arrays::{ChunkedArray, ConstantArray, DictArray, PrimitiveArray};
+use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
+use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::scalar_fn::builtin::cast::Cast;
+use vortex_array::arrays::{ScalarFn, ChunkedArray, ConstantArray, DictArray, PrimitiveArray};
 use vortex_array::scalar::Scalar;
-use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, match_each_unsigned_integer_ptype};
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_integer_ptype};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 use vortex_mask::Mask;
 
 use super::{Cell, ColumnPlan, DType, Need, Piece, Shape, Span, AnyCell, Step, VortexSession};
-use crate::condition::{Condition, ConditionId, Generation, Proof};
-use scandal::kernel::RowSet;
+use crate::condition::{Condition, ConditionId, Generation, Verdict};
 
 pub(crate) struct Dictionary {
     array: Arc<ArrayRef>,
@@ -19,14 +21,19 @@ pub(crate) struct Dictionary {
 }
 
 impl ColumnPlan {
-    /// Each valid unsigned code selects one entry. Null codes and null
+    /// Each valid integer code selects one entry. Null codes and null
     /// entries both yield null. Zero entries therefore permit only null codes.
     /// A dictionary can supply another's entries. Structs require a field
     /// walk and cannot be addressed by a scalar code.
     #[track_caller]
     pub fn dict(codes: Arc<Self>, values: Arc<Self>) -> VortexResult<Self> {
-        vortex_ensure!(codes.dtype().is_unsigned_int(), "dictionary codes must be unsigned");
+        vortex_ensure!(codes.dtype().is_int(), "dictionary codes must be integers");
         vortex_ensure!(!values.dtype().is_struct(), "dictionary of structs");
+        // Compose the gathers before opening either domain. Only inner
+        // codes selected by the outer codes are indices into the final table.
+        if let Shape::Dict { codes: inner, values: table } = values.shape() {
+            return Self::dict(Arc::new(Self::dict(codes, inner.clone())?), table.clone())
+        }
         let dtype = values.dtype().union_nullability(codes.dtype().nullability());
         let cell = values.materialize()?;
         Ok(Self::new(codes.rows(), dtype, Shape::Dict { codes, values }).holding(&cell))
@@ -61,7 +68,7 @@ impl ColumnPlan {
             match needs { [Need::Bytes(s)] => Some(*s), _ => None }
         }
         let keys = match self.shape() {
-            Shape::Leaf(leaf, _) => leaf.inputs(),
+            Shape::Leaf(leaf) => leaf.inputs(),
             Shape::Packed(cell) => cell.0.inputs(),
             _ => return false,
         };
@@ -79,7 +86,7 @@ impl ColumnPlan {
         if let Some(cell) = self.whole.get() { return Ok(cell.clone()) }
         let (rows, dtype) = (self.rows(), self.dtype().clone());
         let cell = match self.shape() {
-            Shape::Leaf(leaf, _) => {
+            Shape::Leaf(leaf) => {
                 let leaf = leaf.clone();
                 Cell::recipe(leaf.inputs.to_vec(), leaf.likely.to_vec(), move |inputs, session| {
                     let opened = match leaf.open(inputs)? {
@@ -90,22 +97,22 @@ impl ColumnPlan {
                     let mut ctx = Self::context(session);
                     let array = leaf.codec.decode_erased(&[piece], &mut ctx)?;
                     vortex_ensure!(array.len() as u64 == rows, "wrong dictionary length");
-                    Dictionary::finish(array, &mut ctx)
+                    Dictionary::finish(array)
                 })
             }
             Shape::Concat { row_ends, .. } => {
                 let cells = (0..row_ends.len()).map(|i| self.get(i)?.materialize()).collect::<VortexResult<Vec<_>>>()?;
-                Cell::bind(cells, Vec::<Span>::new(), move |parts, session| {
+                Cell::bind(cells, Vec::<Span>::new(), move |parts, _| {
                     let arrays = parts.map(|d| d.array.as_ref().clone()).collect::<Vec<_>>();
                     let array = ChunkedArray::try_new(arrays, dtype.clone())?.into_array();
-                    Dictionary::finish(array, &mut Self::context(session))
+                    Dictionary::finish(array)
                 })
             }
             Shape::Dict { codes, values } => {
                 Cell::bind((codes.materialize()?, values.materialize()?), Vec::<Span>::new(), |(codes, values), session| {
                     let mut ctx = Self::context(session);
                     let a = values.select(values.checked(codes.array.as_ref().clone(), &mut ctx)?)?;
-                    Dictionary::finish(a, &mut ctx)
+                    Dictionary::finish(a)
                 })
             }
             Shape::Unopened(cell) | Shape::Packed(cell) => {
@@ -127,43 +134,18 @@ impl<const R: bool> super::Plan<R> {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct Verdict {
-    hits: Mask,
-    null: Option<bool>,
-    // A null ancestor need not behave like a null field.
-    ancestors: (bool, bool),
-}
-
-impl Verdict {
-    pub fn proof(&self, not_null: bool, rows: u64) -> Proof {
-        let null = self.null.filter(|_| !not_null);
-        let none = self.hits.all_false() && null != Some(true) && self.ancestors.0;
-        let all = self.hits.all_true() && null != Some(false) && self.ancestors.1;
-        let range = |yes| if yes { RowSet::from_range(0..rows) } else { RowSet::default() };
-        Proof { proven_false: range(none), proven_true: range(all && !none) }
-    }
-
-    pub fn apply(&self, codes: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Mask> {
-        let mask = scandal::kernel::eval_codes_mask(codes, &self.hits, ctx)?;
-        if self.null == Some(true) {
-            let valid = codes.validity()?.execute_mask(codes.len(), ctx)?;
-            return Ok(mask | &!valid);
-        }
-        Ok(mask)
-    }
-}
-
 impl Dictionary {
     fn new(array: Arc<ArrayRef>) -> Self { Self { array, tests: Mutex::default() } }
 
-    fn finish<R>(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Step<Self, R>> {
-        let array = array.execute::<Canonical>(ctx)?.into_array();
+    fn finish<R>(array: ArrayRef) -> VortexResult<Step<Self, R>> {
+        // Keep the encoding supplied by the codec, including compressed Vortex values.
         let weight = array.nbytes() as usize;
         Ok(Step::Ready(Self::new(Arc::new(array)), weight))
     }
 
-    pub fn test(&self, condition: &Condition, rows: u64, ctx: &mut ExecutionCtx) -> VortexResult<Option<Verdict>> {
+    pub fn test(&self, condition: &Condition, selected: Option<usize>, ctx: &mut ExecutionCtx) -> VortexResult<Option<Verdict>> {
+        // A deferred expression may fail on entries no code reaches.
+        if self.array.is::<ScalarFn>() { return Ok(None) }
         let id = condition.id();
         let generation = condition.generation();
         let mut tests = self.tests.lock();
@@ -172,35 +154,23 @@ impl Dictionary {
         }
         // Reuse a previous proof even for a small selection. On a miss,
         // there is no gain from testing more entries than surviving rows.
-        if self.array.len() as u64 > rows { return Ok(None) }
-        let field = &condition.bindings()[0];
-        let hits = condition.filter(&condition.input.trial(field, &self.array, None)?, ctx)?;
-        let mut verdict = Verdict { hits, null: None, ancestors: (true, true) };
-        for depth in field.nulls() {
-            let null = ConstantArray::new(Scalar::null(field.dtype.as_nullable()), 1).into_array();
-            let pass = condition.filter(&condition.input.trial(field, &null, Some(depth))?, ctx)?.all_true();
-            if depth == field.path.len() {
-                verdict.null = Some(pass);
-            } else {
-                verdict.ancestors.0 &= !pass;
-                verdict.ancestors.1 &= pass;
-            }
-        }
+        if selected.is_some_and(|rows| rows < self.array.len()) { return Ok(None) }
+        let Some(verdict) = condition.test_values(&self.array, ctx)? else { return Ok(None) };
         tests.retain(|(i, _, _)| *i != id);
         tests.push((id, generation, verdict.clone()));
         Ok(Some(verdict))
     }
 
     pub fn checked(&self, codes: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        vortex_ensure!(codes.dtype().is_unsigned_int(), "expected unsigned dictionary indices");
+        vortex_ensure!(codes.dtype().is_int(), "expected integer dictionary indices");
         let codes = codes.execute::<PrimitiveArray>(ctx)?;
         let len = self.array.len();
-        let in_range = match_each_unsigned_integer_ptype!(codes.ptype(), |I| {
+        let in_range = match_each_integer_ptype!(codes.ptype(), |I| {
             let slice = codes.as_slice::<I>();
             // Reduce in the native code width. Only inspect validity if
             // an outlier could be the unused payload of a null code.
-            (I::MAX as u64) < len as u64
-                || slice.iter().copied().max().is_none_or(|i| (i as u64) < len as u64)
+            I::MIN == 0 && (I::MAX as u64) < len as u64
+                || slice.iter().map(|&i| i as u64).max().is_none_or(|i| i < len as u64)
                 || slice.iter().zip(codes.validity()?.execute_mask(codes.len(), ctx)?.iter())
                     .all(|(&i, ok)| !ok || (i as u64) < len as u64)
         });
@@ -211,6 +181,10 @@ impl Dictionary {
     pub fn select(&self, codes: ArrayRef) -> VortexResult<ArrayRef> {
         if self.array.is_empty() {
             return Ok(ConstantArray::new(Scalar::null(self.array.dtype().as_nullable()), codes.len()).into_array());
+        }
+        if let Some(expr) = self.array.as_opt::<ScalarFn>() && expr.scalar_fn().is::<Cast>() {
+            let dtype = self.array.dtype().union_nullability(codes.dtype().nullability());
+            return expr.child_at(0).take(codes)?.cast(dtype)
         }
         Ok(DictArray::try_new(codes, self.array.as_ref().clone())?.into_array())
     }

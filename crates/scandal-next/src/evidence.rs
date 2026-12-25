@@ -9,12 +9,12 @@ use smallvec::SmallVec;
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_ensure};
 
-use crate::condition::{ConditionId, Generation, Proof, ZoneTable};
+use crate::condition::{ConditionId, Conclusion, ZoneTable};
 use crate::fields::{Field, Path};
-use crate::known::{Fact, Finding, root_rows};
 use crate::ledger::Kind;
-use crate::plan::{AnyCell, Cell, Dictionary, Evidence, FieldPath, Need, Plan, Shape};
+use crate::plan::{AnyCell, Cell, Dictionary, Evidence, Need, Plan, Shape};
 use crate::reads::Class;
+use crate::region::{Fact, Rows, root_rows};
 use crate::resolve::{self, Holds, Request, Slot};
 use crate::scan::Shared;
 
@@ -27,28 +27,24 @@ pub struct Wants {
 
 /// Zone tables that advice can be checked against again.
 pub struct Recheck {
-    pub rows: Range<u64>,
-    condition: ConditionId,
-    tables: Vec<Source>,
-    /// Excluded root rows at an epoch.
-    memo: Mutex<(u64, RowSet)>,
+    group: Group,
+    memo: Mutex<Arc<Conclusion>>,
 }
 
 impl Recheck {
-    /// Rows excluded at `epoch` or later. Exclusions are permanent, so a stale answer is only loose.
-    pub fn excluded(&self, shared: &Shared, epoch: u64, ctx: &mut ExecutionCtx) -> VortexResult<RowSet> {
-        let (at, mut rows) = self.memo.lock().clone();
-        if at >= epoch {
-            return Ok(rows);
-        }
-        let tables: Vec<_> = self.tables.iter().filter_map(Source::table).collect();
-        let proof = shared.query.conditions.get(self.condition).prove(&tables, ctx).unwrap_or_default();
-        rows = rows.union(&root_rows(&proof.proven_false, self.rows.start, &self.rows)?);
+    pub fn replaces(&self, other: &Self) -> bool {
+        self.group.id == other.group.id && Arc::ptr_eq(&self.group.tables[0].1, &other.group.tables[0].1)
+    }
+
+    /// All pieces of a cut share the conclusion. They apply it to their own counts.
+    pub fn proof(&self, shared: &Shared, ctx: &mut ExecutionCtx) -> Option<Arc<Conclusion>> {
+        let condition = shared.query.conditions.get(self.group.id);
         let mut memo = self.memo.lock();
-        if memo.0 < epoch {
-            *memo = (epoch, rows.clone());
+        if memo.key.1 < condition.generation() {
+            let tables = self.group.tables();
+            *memo = Arc::new(condition.prove(memo.rows.clone(), &tables, ctx).ok()?);
         }
-        Ok(rows)
+        Some(Arc::clone(&memo))
     }
 }
 
@@ -61,37 +57,6 @@ impl Deletes {
     pub fn within(&self, span: &Range<u64>) -> VortexResult<RowSet> {
         let span = span.start.max(self.rows.start)..span.end.min(self.rows.end);
         root_rows(&*self.slot.typed::<RowSet>()?, self.rows.start, &span)
-    }
-    pub fn finding(&self) -> VortexResult<Finding> {
-        Ok(Finding { rows: self.rows.clone(), excluded: self.within(&self.rows)?, proven: None })
-    }
-}
-
-/// What may exclude more rows after they have been cut.
-#[derive(Clone, Default)]
-pub struct Later { pub deletes: Vec<Deletes>, pub rechecks: Vec<Arc<Recheck>> }
-
-impl Later {
-    pub fn append(&mut self, other: &mut Self) {
-        self.deletes.append(&mut other.deletes);
-        for next in other.rechecks.drain(..) {
-            // A joint proof replaces the earlier subset from the same tables.
-            self.rechecks.retain(|old| old.condition != next.condition || old.rows != next.rows
-                || !old.tables.iter().all(|a| next.tables.iter().any(|b| a.field == b.field && Arc::ptr_eq(&a.slot, &b.slot))));
-            self.rechecks.push(next);
-        }
-    }
-    pub fn clip(&self, rows: &Range<u64>) -> Self {
-        let overlaps = |other: &Range<u64>| other.start < rows.end && other.end > rows.start;
-        Self {
-            deletes: self.deletes.iter().filter(|deletes| overlaps(&deletes.rows)).cloned().collect(),
-            rechecks: self.rechecks.iter().filter(|recheck| overlaps(&recheck.rows)).cloned().collect(),
-        }
-    }
-    /// Drops what says nothing about rows from `start` on.
-    pub fn advance(&mut self, start: u64) {
-        self.deletes.retain(|deletes| deletes.rows.end > start);
-        self.rechecks.retain(|recheck| recheck.rows.end > start);
     }
 }
 
@@ -114,20 +79,23 @@ pub struct Visit<const R: bool = true> {
     fields: Vec<(usize, Visit<false>)>,
 }
 
-enum Stage { Fresh, Loading(Vec<Offer>), Open }
+enum Stage { Fresh, Loading(Vec<Source>, Vec<Group>, Vec<(usize, Arc<dyn AnyCell>)>), Open }
 
-/// Keep earlier answers for conditions that need more than one field.
-struct Offer { kind: Kind, conditions: Vec<ConditionId>, pending: Vec<Source>, ready: Vec<Source> }
+struct Source { kind: Kind, field: Path, slot: Request, conditions: SmallVec<[ConditionId; 2]> }
 
-/// Zones or values of a field.
+/// Tables with common cuts, retained together for later arrivals and tightening.
 #[derive(Clone)]
-struct Source { field: Path, slot: Request }
+struct Group { id: ConditionId, ends: Arc<[u64]>, tables: Vec<(Path, Request)>, fresh: Option<Kind> }
+
+impl Group {
+    fn tables(&self) -> SmallVec<[(&Path, &ZoneTable); 2]> {
+        self.tables.iter().filter_map(|(p, slot)| Some((p, slot.value().ok()?.downcast_ref()?))).collect()
+    }
+}
 
 /// Why the node is visited.
 pub struct Ask<'a> {
     pub conditions: &'a [ConditionId],
-    /// Candidates still lacking a fact, in root rows.
-    pub lacking: &'a dyn Fn(Fact) -> RowSet,
     /// Estimated candidate count for admission.
     pub rows: u64,
     /// The first live task, which nothing hides a round trip for.
@@ -135,23 +103,6 @@ pub struct Ask<'a> {
     /// The column that the node is visited for, once below the root struct. Of the evidence on the way
     /// to it, only that of its own field is asked for, so nothing is asked twice.
     pub column: Option<&'a Path>,
-}
-
-/// What a visit found out.
-#[derive(Default)]
-pub struct Seen { pub findings: Vec<Finding>, pub later: Later, pub wants: Wants }
-
-impl Seen {
-    fn lacking(&self, ask: &Ask, fact: Fact) -> RowSet {
-        let mut rows = (ask.lacking)(fact.clone());
-        for finding in &self.findings {
-            rows = rows.difference(&finding.excluded);
-            if let Some((known, proven)) = &finding.proven && *known == fact {
-                rows = rows.difference(proven);
-            }
-        }
-        rows
-    }
 }
 
 impl<const R: bool> Visit<R> {
@@ -209,254 +160,154 @@ impl<const R: bool> Visit<R> {
         self.holds.iter().for_each(|holds| holds.hold(&slot));
         slot
     }
-    /// Where the node keeps a field. None if it is not there or another column asks for it.
-    fn path<'a>(&self, ask: &Ask, field: &'a Path) -> Option<&'a FieldPath> {
-        ask.column.is_none_or(|column| column == field).then(|| field.get(self.depth..))?
-    }
     pub fn is_open(&self) -> bool { matches!(self.stage, Stage::Open) }
     pub fn place(&self) -> Place { Place { node: Arc::as_ptr(&self.plan) as usize, base: self.base, depth: self.depth } }
     pub fn end(&self) -> u64 { self.base + self.plan.rows() }
     pub fn rows(&self) -> Range<u64> { self.base..self.end() }
 
     /// Applies what is resident at once. Evidence worth reading ends up in `wants`, and the next call
-    /// applies it. Returns whether all of it has been applied.
-    pub fn look(&mut self, shared: &Shared, ask: &Ask, seen: &mut Seen, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+    /// applies it. Only open rows contribute to the waits. Returns whether any decision changed.
+    pub fn look(&mut self, shared: &Shared, ask: &Ask, live: &mut Rows, wants: &mut Wants, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
         if matches!(self.stage, Stage::Fresh) {
             self.enter(shared);
             if let Shape::Struct { deletes: Some(cell), .. } = self.plan.shape() {
-                let deletes = Deletes { rows: self.rows(), slot: self.slot(&cell.erase(), shared) };
-                if deletes.slot.is_done() { seen.findings.push(deletes.finding()?) } else { seen.later.deletes.push(deletes) }
+                live.delete(Deletes { rows: self.rows(), slot: self.slot(&cell.erase(), shared) })?;
             }
-            if ask.column.is_none() && matches!(self.plan.shape(), Shape::Struct { .. }) {
+            let mut sources = vec![];
+            let mut answers = vec![];
+            let group = R && matches!(self.plan.shape(), Shape::Struct { .. });
+            if group {
                 for field in ask.conditions.iter().flat_map(|id| shared.query.conditions.get(*id).bindings()) {
                     // One that is not supported fails when it is read.
                     let _ = self.field(field, shared);
                 }
             }
-            let mut offers = self.offers(shared, ask);
-            for offer in &mut offers {
-                offer.pending.retain(|source| source.slot.is_done() || self.admit(source, offer.kind, &offer.conditions, shared, ask));
-            }
-            self.stage = Stage::Loading(offers);
+            self.sources(shared, ask, &mut sources, &mut answers);
+            sources.retain(|s| s.slot.is_done() || self.admit(s, shared, ask));
+            self.stage = Stage::Loading(sources, vec![], answers);
         }
-        let Stage::Loading(mut offers) = std::mem::replace(&mut self.stage, Stage::Open) else { return Ok(true) };
-        // A source arrives once. A values proof may also become stronger once, when
-        // every remaining candidate is non-null, however that came to be known.
-        loop {
-            let before = seen.findings.len();
-            for offer in &mut offers {
-                let start = offer.ready.len();
-                let arrived = offer.pending.extract_if(.., |source| source.slot.is_done());
-                // A table with the wrong extent cannot inform this visit or a later advice update.
-                offer.ready.extend(arrived.filter(|source| offer.kind == Kind::Values
-                    || source.table().is_none_or(|(_, table)| table.covers(self.plan.rows()))));
-                let not_null = offer.kind == Kind::Values && offer.ready.first().is_some_and(|source|
-                    seen.lacking(ask, Fact::NotNull(source.field.clone())).is_empty());
-                if start < offer.ready.len() || not_null {
-                    self.apply(offer, start, not_null, shared, ask, seen, ctx)?;
-                    if not_null { offer.ready.clear() }
+        let rows = self.rows();
+        let Stage::Loading(pending, groups, answers) = &mut self.stage else { return Ok(false) };
+        let exact = !R || matches!(self.plan.shape(), Shape::Struct { .. });
+        let mut changed = false;
+        for source in pending.extract_if(.., |s| s.kind != Kind::Values && s.slot.is_done()) {
+            let Ok(table) = source.slot.typed::<ZoneTable>() else { continue };
+            if !table.covers(self.plan.rows()) { continue }
+            for id in source.conditions {
+                let group = match groups.iter_mut().find(|g| g.id == id && g.ends == *table.row_ends()) {
+                    Some(group) => group,
+                    None => { groups.push(Group { id, ends: table.row_ends().clone(), tables: vec![], fresh: None }); groups.last_mut().unwrap() }
+                };
+                group.tables.push((source.field.clone(), source.slot.clone()));
+                group.fresh = Some(source.kind);
+            }
+        }
+        for group in groups {
+            let Some(kind) = group.fresh.take() else { continue };
+            let condition = shared.query.conditions.get(group.id);
+            let Ok(proof) = condition.prove(rows.clone(), &group.tables(), ctx) else { continue };
+            let check = condition.is_advice().then(|| Arc::new(Recheck { group: group.clone(), memo: Mutex::new(Arc::new(proof.clone())) }));
+            changed |= live.learn(&proof, kind, exact, check.as_ref(), &shared.ledger);
+        }
+        for source in pending.extract_if(.., |s| s.kind == Kind::Values && s.slot.is_done()) {
+            let Ok(values) = source.slot.typed::<Dictionary>() else { continue };
+            for id in source.conditions {
+                if !live.lacks(rows.clone(), &Fact::Holds(id)) { continue }
+                let condition = shared.query.conditions.get(id);
+                if let Ok(Some(test)) = values.test(condition, None, ctx) {
+                    changed |= live.values(rows.clone(), condition, &test, ctx, &shared.ledger);
                 }
             }
-            if seen.findings.len() == before { break }
         }
-        for offer in &mut offers {
-            if offer.pending.is_empty() { continue }
-            offer.conditions.retain(|id| !seen.lacking(ask, Fact::Holds(*id)).is_empty());
-            offer.pending.retain(|source| offer.conditions.iter().any(|id| source.informs(shared, *id)));
-            seen.wants.slots.extend(offer.pending.iter().map(|source| (Arc::clone(&source.slot), Class::Evidence)));
+        pending.retain(|s| s.conditions.iter().any(|&id| live.lacks(rows.clone(), &Fact::Holds(id)) &&
+            (shared.query.conditions.get(id).fields().any(|p| *p == s.field) || live.lacks(rows.clone(), &Fact::NotNull(s.field.clone())))));
+        wants.slots.extend(pending.iter().map(|s| (Arc::clone(&s.slot), Class::Evidence)));
+        wants.evidence = !pending.is_empty();
+        if !wants.evidence {
+            for (column, cell) in answers.drain(..) {
+                if let Some(value) = shared.reads.value(&cell) && let Some(table) = value.downcast_ref::<ZoneTable>() && table.covers(self.plan.rows()) {
+                    shared.answers(live, self.base, column, table);
+                }
+            }
+            self.stage = Stage::Open;
         }
-        seen.wants.evidence = !seen.wants.slots.is_empty();
-        if !seen.wants.evidence {
-            // A column may still wait for its refinement. A sibling can make
-            // a values proof stronger even when all our own tables are here.
-            offers.retain(|offer| offer.kind == Kind::Values && !offer.ready.is_empty());
-        }
-        let refining = self.plan.refinement().is_some()
-            || matches!(self.plan.shape(), Shape::Dict { codes, .. } if codes.refinement().is_some());
-        if !offers.is_empty() && (seen.wants.evidence || ask.column.is_some() && refining) {
-            self.stage = Stage::Loading(offers);
-        }
-        Ok(!seen.wants.evidence)
+        Ok(changed)
     }
 
     /// Worth reading if the bytes it should save exceed those it adds, plus the round trip if nothing
     /// hides that. Never for advice alone that has no bound yet.
-    fn admit(&self, source: &Source, kind: Kind, conditions: &[ConditionId], shared: &Shared, ask: &Ask) -> bool {
-        if !conditions.iter().any(|id| source.informs(shared, *id) && shared.query.conditions.get(*id).is_usable()) {
-            return false;
-        }
+    fn admit(&self, source: &Source, shared: &Shared, ask: &Ask) -> bool {
+        if !source.conditions.iter().any(|id| shared.query.conditions.get(*id).is_usable()) { return false }
         let Some(row_bytes) = shared.ledger.bytes_per_row(0..shared.query.demanded) else { return true };
-        let served = || conditions.iter().filter(|id| source.informs(shared, **id));
-        let keep: f64 = served().map(|id| 1.0 - shared.ledger.expected(*id, kind)).product();
-        let guarded: Vec<_> = served().flat_map(|id| shared.query.conditions.get(*id).fields()).flat_map(|field| self.needs(ask, field)).collect();
+        let keep: f64 = source.conditions.iter().map(|id| 1.0 - shared.ledger.expected(*id, source.kind)).product();
+        let guarded: Vec<_> = source.conditions.iter().flat_map(|id| shared.query.conditions.get(*id).fields()).flat_map(|field| self.needs(ask, field)).collect();
         let round_trip = if ask.head { shared.round_trip_bytes() } else { 0 };
         (1.0 - keep) * row_bytes * ask.rows as f64 > (source.slot.cell_bytes(&guarded) + round_trip) as f64
     }
 
     /// What reading a field may take in any case, as far as the node, or the field of a struct, says.
     fn needs(&self, ask: &Ask, field: &Path) -> impl Iterator<Item = Need> {
-        let child = self.path(ask, field).and_then(|path| self.visited(path.first()?.0));
-        self.path(ask, field).into_iter().flat_map(|_| self.inputs()).chain(child.into_iter().flat_map(Visit::inputs))
+        let here = field.len() >= self.depth && ask.column.is_none_or(|c| c.starts_with(field));
+        let child = field.get(self.depth).and_then(|i| self.visited(i.0));
+        here.then_some(self).into_iter().flat_map(Visit::inputs).chain(child.into_iter().flat_map(Visit::inputs))
     }
 
     fn inputs(&self) -> impl Iterator<Item = Need> {
-        let leaf = if let Shape::Leaf(leaf, _) = self.plan.shape() { Some(leaf) } else { None };
+        let leaf = if let Shape::Leaf(leaf) = self.plan.shape() { Some(leaf) } else { None };
         let shared = self.plan.refinement().into_iter().map(Cell::erase).chain(self.plan.held().iter().cloned()).map(Need::Value);
         shared.chain(leaf.into_iter().flat_map(|leaf| leaf.inputs.iter().chain(&leaf.likely).cloned()))
     }
 
     fn visited(&self, field: usize) -> Option<&Visit<false>> { self.fields.iter().find(|(other, _)| *other == field).map(|(_, visit)| visit) }
 
-    /// The one place where a proof about rows of the node becomes knowledge about root rows.
-    fn found(&self, (condition, generation): (ConditionId, Generation), proof: &Proof, kind: Kind, previous: &[Source], shared: &Shared, ask: &Ask, seen: &mut Seen) -> VortexResult<()> {
-        let root = |set: &RowSet| root_rows(set, self.base, &self.rows());
-        let excluded = root(&proof.proven_false)?;
-        // Advice may tighten again.
-        let proven = if shared.query.conditions.get(condition).is_advice() { RowSet::default() } else { root(&proof.proven_true)? };
-        // Rows that something else has ruled out were not tested.
-        let tested = seen.lacking(ask, Fact::Holds(condition));
-        if !tested.is_empty() {
-            // Above a struct, unopened nodes and concats may include empty addresses.
-            let is_exact = ask.column.is_some() || matches!(self.plan.shape(), Shape::Struct { .. });
-            // A stronger answer from the same offer can decide more rows, but tested them already.
-            let again = previous.iter().any(|source| source.informs(shared, condition));
-            let rejected = tested.intersect(&excluded).len();
-            let satisfied = tested.intersect(&proven).len();
-            if !again || rejected + satisfied > 0 {
-                let rows = is_exact.then(|| if again { 0 } else { tested.len() });
-                shared.ledger.consulted((condition, generation), kind, rows, rejected, satisfied);
+    fn sources(&self, shared: &Shared, ask: &Ask, sources: &mut Vec<Source>, answers: &mut Vec<(usize, Arc<dyn AnyCell>)>) {
+        let query = &shared.query;
+        if self.plan.evidence().is_empty() && self.fields.is_empty() && !matches!(self.plan.shape(), Shape::Dict { .. }) { return }
+        let mut paths = SmallVec::<[(&Path, SmallVec<[ConditionId; 2]>); 2]>::new();
+        for &id in ask.conditions {
+            let c = query.conditions.get(id);
+            if ask.column.is_some_and(|p| !c.fields().any(|f| f == p)) { continue }
+            for field in c.paths().filter(|p| p.len() >= self.depth && ask.column.is_none_or(|c| c.starts_with(p))) {
+                if let Some((_, ids)) = paths.iter_mut().find(|(p, _)| *p == field) { ids.push(id) }
+                else { paths.push((field, SmallVec::from_slice(&[id]))) }
             }
         }
-        if !excluded.is_empty() || !proven.is_empty() {
-            seen.findings.push(Finding { rows: self.rows(), excluded, proven: Some((Fact::Holds(condition), proven)) });
-        }
-        Ok(())
-    }
-
-    fn apply(&self, offer: &Offer, start: usize, not_null: bool, shared: &Shared, ask: &Ask, seen: &mut Seen, ctx: &mut ExecutionCtx) -> VortexResult<()> {
-        let (previous, arrived) = offer.ready.split_at(start);
-        // Evidence is optional, so what fails to load or to evaluate decides nothing. The ledger counts it
-        // as futile.
-        if offer.kind == Kind::Values {
-            let slot = &offer.ready[0].slot;
-            let Ok(values) = slot.typed::<Dictionary>() else { return Ok(()) };
-            for &id in &offer.conditions {
-                let condition = shared.query.conditions.get(id);
-                let generation = condition.generation();
-                let Ok(Some(test)) = values.test(condition, ask.rows, ctx) else { continue };
-                let proof = test.proof(not_null, self.plan.rows());
-                self.found((id, generation), &proof, offer.kind, previous, shared, ask, seen)?;
-            }
-            return Ok(());
-        }
-        let bound: Vec<_> = offer.ready.iter().filter_map(Source::table).collect();
-        let informed = |id: &ConditionId| arrived.iter().any(|source| source.informs(shared, *id));
-        for id in offer.conditions.iter().copied().filter(informed) {
-            let condition = shared.query.conditions.get(id);
-            let generation = condition.generation();
-            // Nothing in a table that failed is to be believed, its null counts included.
-            let (proof, failed) = condition.prove(&bound, ctx).map_or_else(|_| (Proof::default(), true), |proof| (proof, false));
-            self.found((id, generation), &proof, offer.kind, previous, shared, ask, seen)?;
-            if failed {
-                continue;
-            }
-            if let Some(field) = condition.minds_nulls_of() && let Some((_, table)) = bound.iter().find(|(other, _)| *other == field) {
-                let rows = root_rows(&table.without_nulls(), self.base, &self.rows())?;
-                seen.findings.push(Finding { rows: self.rows(), excluded: RowSet::default(), proven: Some((Fact::NotNull(field.clone()), rows)) });
+        let measures = R && !query.measures.is_empty() && matches!(self.plan.shape(), Shape::Struct { .. });
+        if measures {
+            for field in &query.columns[..query.projected] {
+                if !paths.iter().any(|(p, _)| **p == field.path) { paths.push((&field.path, SmallVec::new())) }
             }
         }
-        for id in ask.conditions.iter().copied().filter(informed).filter(|id| shared.query.conditions.get(*id).is_advice()) {
-            // Keep only the charged sources of this condition with matching zone cuts.
-            for source in arrived.iter().filter(|source| source.informs(shared, id)) {
-                let Some((_, table)) = source.table() else { continue };
-                let tables = offer.ready.iter().filter(|other| other.informs(shared, id)
-                    && other.table().is_some_and(|(_, t)| t.row_ends() == table.row_ends())).cloned().collect();
-                seen.later.rechecks.push(Arc::new(Recheck { rows: self.rows(), condition: id, tables, memo: Mutex::default() }));
+        for (field, ids) in paths {
+            let column = measures.then(|| query.columns[..query.projected].iter().position(|f| f.path == *field)).flatten();
+            self.collect(shared, field, &ids, sources, column, answers);
+            if !ids.is_empty() && let Some(child) = field.get(self.depth).and_then(|i| self.visited(i.0)) {
+                child.collect(shared, field, &ids, sources, None, answers);
             }
         }
-        Ok(())
     }
 
-    /// The evidence of the node, and then that of its fields, of which a condition may take several.
-    fn offers(&self, shared: &Shared, ask: &Ask) -> Vec<Offer> {
-        let kind = if ask.column.is_some() { Kind::ColumnZones } else { Kind::TreeZones };
-        let mut offers = vec![];
-        for evidence in self.plan.evidence() {
-            offers.extend(offers_of(kind, &|field| self.path(ask, field).map(|_| (self, Some(evidence))), shared, ask));
-        }
-        for nth in 0..self.fields.iter().map(|(_, v)| v.plan.evidence().len()).max().unwrap_or(0) {
-            let find = |field: &Path| {
-                let visit = self.visited(field.first()?.0)?;
-                Some((visit, Some(visit.plan.evidence().get(nth)?)))
-            };
-            offers.extend(offers_of(Kind::ColumnZones, &find, shared, ask));
-        }
-        if matches!(self.plan.shape(), Shape::Dict { .. }) {
-            offers.extend(offers_of(Kind::Values, &|field| self.path(ask, field)?.is_empty().then_some((self, None)), shared, ask));
-        }
-        if !self.fields.is_empty() {
-            offers.extend(offers_of(Kind::Values, &|field| {
-                let visit = self.visited(field.first()?.0)?;
-                matches!(visit.plan.shape(), Shape::Dict { .. }).then_some((visit, None))
-            }, shared, ask));
-        }
-        offers
-    }
-}
-
-type Find<'a, const R: bool> = &'a dyn Fn(&Path) -> Option<(&'a Visit<R>, Option<&'a Evidence>)>;
-
-fn offers_of<const R: bool>(kind: Kind, find: Find<R>, shared: &Shared, ask: &Ask) -> Vec<Offer> {
-    let source = |field: &Path| {
-        let (visit, evidence) = find(field)?;
-        let path = field.get(visit.depth..)?;
-        let cell = match evidence {
-            Some(Evidence::Zones(table)) => table(path)?.erase(),
-            None => {
-                let Shape::Dict { values, .. } = visit.plan.shape() else { return None };
-                values.entries().erase()
+    fn collect(&self, shared: &Shared, field: &Path, ids: &[ConditionId], sources: &mut Vec<Source>,
+               column: Option<usize>, answers: &mut Vec<(usize, Arc<dyn AnyCell>)>) {
+        let path = &field[self.depth..];
+        let condition = |id| shared.query.conditions.get(id);
+        let kind = if R { Kind::TreeZones } else { Kind::ColumnZones };
+        for Evidence::Zones(get) in self.plan.evidence() {
+            let Some(cell) = get(path).map(|t| t.erase()) else { continue };
+            if let Some(i) = column { answers.push((i, cell.clone())) }
+            if sources.iter().any(|s| s.field == *field && matches!(&s.slot.source, resolve::Source::Cell(other) if Arc::ptr_eq(other, &cell))) { continue }
+            if ids.iter().any(|id| shared.ledger.consult(condition(*id), kind)) {
+                sources.push(Source { kind, field: field.clone(), slot: self.slot(&cell, shared), conditions: SmallVec::from_slice(ids) });
             }
-        };
-        let slot = visit.slot(&cell, shared);
-        if evidence.is_none() && let Shape::Dict { codes, values } = visit.plan.shape()
-            && codes.coarse_bytes().is_some_and(|n| n <= shared.round_trip_bytes())
-            && codes.adjacent(values) && slot.cell_bytes(&[]) > 0
-        {
-            return None;
         }
-        Some(Source { field: field.clone(), slot })
-    };
-    if kind != Kind::Values {
-        // Conditions share tables, so one condition that wants a table serves the others.
-        let fields_of = |id: ConditionId| shared.query.conditions.get(id).fields();
-        let conditions: Vec<_> = ask.conditions.iter().copied().filter(|id| fields_of(*id).any(|field| find(field).is_some()) && shared.ledger.consult(shared.query.conditions.get(*id), kind)).collect();
-        let mut fields: SmallVec<[_; 4]> = conditions.iter().flat_map(|id| fields_of(*id)).collect();
-        fields.sort_unstable();
-        fields.dedup();
-        return vec![Offer { kind, conditions, pending: fields.into_iter().filter_map(source).collect(), ready: vec![] }];
-    }
-    let mut offers: Vec<Offer> = vec![];
-    for &id in ask.conditions {
-        let condition = shared.query.conditions.get(id);
-        let Some(field) = condition.decided_by() else { continue };
-        if find(field).is_none() || !shared.ledger.consult(condition, Kind::Values) {
-            continue;
-        }
-        match offers.iter_mut().find(|offer| offer.pending[0].field == *field) {
-            Some(offer) => offer.conditions.push(id),
-            None => offers.extend(source(field).map(|source| Offer { kind: Kind::Values, conditions: vec![id], pending: vec![source], ready: vec![] })),
-        }
-    }
-    offers
-}
-
-impl Source {
-    fn table(&self) -> Option<(&Path, &ZoneTable)> {
-        Some((&self.field, self.slot.value().ok()?.downcast_ref()?))
-    }
-
-    fn informs(&self, shared: &Shared, id: ConditionId) -> bool {
-        shared.query.conditions.get(id).fields().any(|p| *p == self.field)
+        let Shape::Dict { codes, values } = self.plan.shape() else { return };
+        if !path.is_empty() { return }
+        let conditions: SmallVec<_> = ids.iter().copied().filter(|id| condition(*id).decided_by() == Some(field)).collect();
+        if !conditions.iter().any(|id| shared.ledger.consult(condition(*id), Kind::Values)) { return }
+        let slot = self.slot(&values.entries().erase(), shared);
+        if codes.coarse_bytes().is_some_and(|n| n <= shared.round_trip_bytes())
+            && codes.adjacent(values) && slot.cell_bytes(&[]) > 0 { return }
+        sources.push(Source { kind: Kind::Values, field: field.clone(), slot, conditions });
     }
 }
 
@@ -471,14 +322,14 @@ impl Slot {
 
     /// Bytes to read for the values that a leaf takes, beyond the cells in `counted`. They are work
     /// like its own bytes, though its weight leaves them out because leaves share them.
-    pub fn value_bytes(&self, counted: &mut Vec<usize>) -> usize {
+    pub fn value_bytes(&self, counted: &mut resolve::Counted) -> usize {
         if let resolve::Source::Cell(cell) = &self.source {
-            return self.reads.unread(cell, counted, &[]);
+            return self.reads.unread(cell, counted, &Default::default());
         }
         let Some(leaf) = self.source.leaf() else { return 0 };
         leaf.inputs.iter().filter_map(|need| {
             let Need::Value(cell) = need else { return None };
-            Some(self.reads.unread(cell, counted, &[]))
+            Some(self.reads.unread(cell, counted, &Default::default()))
         }).sum()
     }
 }

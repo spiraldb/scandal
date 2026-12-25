@@ -78,6 +78,7 @@ fn matches_what_was_written() {
             settings: (0..batch.num_columns()).map(|_| settings(&mut rng)).collect(),
         };
         let file = write(&batch, &options);
+        common::audit(open, &file, &batch, &session, seed);
         layouts(&file, &mut seen);
         for _ in 0..4 {
             let filter = (rng.below(8) > 0).then(|| predicate(&mut rng, &batch, &session, 2));
@@ -113,6 +114,7 @@ fn vectors() {
         let batch = RecordBatch::try_from_iter_with_nullable([("id", ids, false), ("vector", vectors, true)]).unwrap();
         for version in [ConcreteFileVersion::V2_1, ConcreteFileVersion::V2_2] {
             let file = write(&batch, &Options { version, rows: 1000, page: 8 << 20, settings: vec![] });
+            common::audit(open, &file, &batch, &session, 0);
             for filter in [None, Some(gt(col("id"), lit(2_500_i64))), Some(vortex_expr::eq(col("id"), lit(1234_i64)))] {
                 let want = expected(&batch, filter.as_ref(), &[1], &session);
                 let (got, _) = scan(&mut rng, open, &file, filter.as_ref(), &[1], &session).unwrap();
@@ -152,6 +154,7 @@ fn held_tail_serves_pages() {
     let session = session();
     for rows in [4, 9] {
         let (batch, file) = zipped(rows);
+        common::audit(open, &file, &batch, &session, 0);
         let want = expected(&batch, None, &[0], &session);
         let (got, stats) = scan(&mut Rng(0), open, &file, None, &[0], &session).unwrap();
         assert!(same_rows(&concat(got, &want, &session), &want));
@@ -205,7 +208,7 @@ fn damaged_full_zip_run() {
     let Shape::Concat { row_ends, .. } = plan.shape() else { unreachable!() };
     assert_eq!(&**row_ends, &[3, 4]);
     let last = plan.get(1).unwrap();
-    let Shape::Leaf(leaf, _) = last.shape() else { unreachable!() };
+    let Shape::Leaf(leaf) = last.shape() else { unreachable!() };
     let [Need::Bytes(span)] = leaf.inputs() else { unreachable!() };
     let start = span.offset as usize;
     let data = file.slice(start..start + span.len as usize);

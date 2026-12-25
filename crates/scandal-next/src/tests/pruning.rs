@@ -81,9 +81,8 @@ fn null_counts_above_help_values_below() {
     assert_eq!(read, [(800, 800), (1600, 800)], "only the groups that may hold nulls");
 }
 
-/// A projected column waits for decided rows regardless of link latency.
 #[test]
-fn output_waits_for_the_filter_on_every_link() {
+fn output_waits_for_the_filter_even_on_a_slow_link() {
     let first_wave = |latency_ns| {
         let codec = plain();
         let plan = structure(vec![leaf(&codec, 0, 0, 100_000), leaf(&codec, 1, 0, 100_000)]);
@@ -359,8 +358,8 @@ fn ledger_weights_exact_counts_in_full() {
     let id = crate::condition::ConditionId(0);
     let kind = crate::ledger::Kind::TreeZones;
     let m = 1 << 20;
-    ledger.consulted((id, 0), kind, Some(4*m), 0, 0);
-    ledger.consulted((id, 0), kind, Some(m), m, 0);
+    ledger.consulted((id, 0), kind, Some(4*m), 0);
+    ledger.consulted((id, 0), kind, Some(m), m);
     assert_eq!(ledger.expected(id, kind), (m + 250) as f64 / (5*m + 1000) as f64);
 }
 

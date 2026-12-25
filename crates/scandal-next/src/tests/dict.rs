@@ -1,4 +1,5 @@
 use super::*;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_functions::expr::is_null;
 
 fn array(a: ArrayRef) -> Arc<ColumnPlan> {
@@ -46,7 +47,8 @@ fn null_codes_and_null_entries() {
 #[test]
 fn invalid_codes_are_errors() {
     let integers = array(PrimitiveArray::from_iter([0i64]).into_array());
-    assert!(ColumnPlan::dict(integers.clone(), integers).is_err());
+    let floats = array(PrimitiveArray::from_iter([0f32]).into_array());
+    assert!(ColumnPlan::dict(floats, integers).is_err());
     let nested = Arc::new(structure(vec![leaf(&plain(), 0, 0, 1)]));
     assert!(ColumnPlan::dict(codes(&[0]), nested).is_err());
     for n in [0, 2] {
@@ -137,4 +139,112 @@ fn filtering_keeps_the_projected_dictionary() {
             _ => {}
         }
     }
+}
+
+#[test]
+fn one_packed_recipe_in_two_row_groups_keeps_both_extents() {
+    let loads = Arc::new(AtomicUsize::new(0));
+    let count = loads.clone();
+    let contents = Cell::read(Vec::<Span>::new(), move |_| {
+        count.fetch_add(1, SeqCst);
+        Ok(Step::Ready(codes(&[1, 0]), 8))
+    });
+    let group = |start| {
+        let keys = ColumnPlan::packed(2, DType::Primitive(PType::U32, Nullability::NonNullable), contents.clone());
+        let values = array(PrimitiveArray::from_iter([start, start + 1]).into_array());
+        structure(vec![ColumnPlan::dict(Arc::new(keys), values).unwrap()])
+    };
+    let plan = concat(vec![group(10i64), group(20)]);
+    let scan = open(plan, Setup { projection: vec![0], ..Default::default() });
+    same(run(&scan), vec![vec![11], vec![10], vec![21], vec![20]]);
+    assert_eq!(loads.load(SeqCst), 1);
+}
+
+#[test]
+fn signed_codes() {
+    let values = array(PrimitiveArray::from_iter([10i64, 20]).into_array());
+    for pair in [[1i8, 0], [-1, 0], [2, 0]] {
+        let keys = array(PrimitiveArray::from_iter(pair).into_array());
+        let dict = ColumnPlan::dict(keys, values.clone()).unwrap();
+        let invalid = pair[0] != 1;
+        let scan = open(structure(vec![dict, leaf(&plain(), 1, 0, 2)]), Setup {
+            projection: vec![0], ..Default::default()
+        });
+        let result = drain(&scan, |_| false);
+        if invalid { assert!(result.unwrap_err().to_string().contains("outside 2 entries")) }
+        else { same(result.unwrap(), vec![vec![20], vec![10]]) }
+    }
+}
+
+#[test]
+fn unused_inner_code_cannot_fail_projection() {
+    let values = array(PrimitiveArray::from_iter([7i64]).into_array());
+    let inner = Arc::new(ColumnPlan::dict(codes(&[0, 99]), values).unwrap());
+    for index in [0, 1] {
+        let a = ColumnPlan::dict(codes(&[index]), inner.clone()).unwrap();
+        let scan = open(structure(vec![a]), Setup { projection: vec![0], ..Default::default() });
+        if index == 0 { same(run(&scan), vec![vec![7]]) }
+        else { assert!(drain(&scan, |_| false).is_err()) }
+    }
+}
+
+#[test]
+fn speculative_packed_failure_is_unused() {
+    let b = ColumnPlan::packed(100, int(), Cell::read(span(1, 0, 100), |_| unreachable!()));
+    let scan = open(structure(vec![leaf(&plain(), 0, 0, 100), b]), Setup {
+        projection: vec![], filter: Some(and(lt(col("a"), 0), lt(col("b"), 7))), ..Default::default()
+    });
+    scan.until_idle();
+    let mut reads = scan.reads(8);
+    let i = reads.iter().position(|r| r.span().object == 1).expect("speculative read");
+    reads.swap_remove(i).complete(0, Err(vortex_err!("unneeded packed read")));
+    for read in reads { scan.serve(read) }
+    assert!(run(&scan).is_empty());
+}
+
+#[test]
+fn optional_refinement_of_dictionary_with_chunked_codes() {
+    let keys = ColumnPlan::concat(codes(&[]).dtype().clone(), vec![codes(&[0]), codes(&[1])]).unwrap();
+    let values = array(PrimitiveArray::from_iter([7i64, 8]).into_array());
+    let fine = Cell::read(Vec::<Span>::new(), |_| Err(vortex_err!("unavailable index")));
+    let a = ColumnPlan::dict(Arc::new(keys), values).unwrap().with_refine(fine).unwrap();
+    let scan = open(structure(vec![a]), Setup { projection: vec![0], ..Default::default() });
+    same(run(&scan), vec![vec![7], vec![8]]);
+}
+
+#[test]
+fn unused_lazy_cast_cannot_fail_projection() {
+    let values = PrimitiveArray::from_iter([7u64, u64::MAX]).into_array().cast(int()).unwrap();
+    let a = ColumnPlan::dict(codes(&[0]), array(values)).unwrap();
+    let scan = open(structure(vec![a]), Setup { projection: vec![0], ..Default::default() });
+    same(run(&scan), vec![vec![7]]);
+}
+
+#[test]
+fn packed_pages_follow_the_batch() {
+    const PAGE: u64 = 65_536;
+    let built = Arc::new(AtomicUsize::new(0));
+    let visits = built.clone();
+    let codec = plain();
+    let held = codec.clone();
+    let pages = ColumnPlan::lazy(int(), (1..=32).map(|i| i * PAGE).collect(), move |i| {
+        visits.fetch_add(1, SeqCst);
+        Ok(Arc::new(leaf(&held, 0, i as u64 * PAGE, PAGE)))
+    }).unwrap();
+    let a = ColumnPlan::packed(pages.rows(), int(), Cell::ready(Arc::new(pages)));
+    let scan = open(structure(vec![a]), Setup { projection: vec![0], ..Default::default() });
+    let mut rows = 0;
+    loop {
+        match scan.step().unwrap() {
+            Progress::Output(batch) => {
+                rows += batch.array.len() as u64;
+                assert!(built.load(SeqCst) < 32 || rows > 16 * PAGE);
+                assert!(Arc::strong_count(&codec) < 16, "old pages retained");
+            }
+            Progress::Done => break,
+            _ => for read in scan.reads(8) { scan.serve(read) },
+        }
+    }
+    assert_eq!(rows, 32 * PAGE);
+    assert_eq!(built.load(SeqCst), 32);
 }

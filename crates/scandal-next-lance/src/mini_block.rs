@@ -91,7 +91,7 @@ impl Decoder {
 
 /// Decodes a whole page as one leaf, or its runs of chunks once the index is known.
 struct Chunks {
-    codes: bool,
+    codes: Option<PType>,
     pages: Pages,
     decoder: Arc<Decoder>,
     /// The chunk at which each run ends. None for the whole page, whose index is an input.
@@ -104,7 +104,7 @@ impl Codec for Chunks {
     type Inputs = (Span, Option<Cell<Index>>);
     type Opened = Block;
     fn dtype(&self) -> DType {
-        if self.codes { DType::Primitive(PType::U64, self.pages.dtype.nullability()) } else { self.pages.dtype.clone() }
+        if let Some(ptype) = self.codes { DType::Primitive(ptype, self.pages.dtype.nullability()) } else { self.pages.dtype.clone() }
     }
 
     fn open(&self, part: u32, (data, index): Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
@@ -154,7 +154,7 @@ impl Codec for Chunks {
             return Ok(Canonical::empty(&self.dtype()).into_array());
         }
         let (keep, nulls) = (Mask::concat(keep.iter())?, validity.finish());
-        if self.codes {
+        if self.codes.is_some() {
             return coded(out.finish(), rows, nulls, keep, &self.pages.field, &self.pages.session);
         }
         let array = array(out.finish(), &self.pages.field, rows, nulls, &self.pages.session)?;
@@ -190,7 +190,16 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &MiniBlockLayout) -> 
         }))
     }).transpose()?;
 
-    let codes = dictionary.is_some();
+    let codes = if dictionary.is_some() {
+        // Eight values occupy as many bytes as there are bits in one index.
+        Some(match decoder.values.decoded_size_bytes(8) {
+            Some(8) => PType::U8,
+            Some(16) => PType::U16,
+            Some(32) => PType::U32,
+            Some(64) => PType::U64,
+            bits => vortex_bail!("unsupported Lance dictionary index width {bits:?}"),
+        })
+    } else { None };
     let codec = Arc::new(Chunks { codes, pages: pages.clone(), decoder: Arc::clone(&decoder), runs: None });
     let whole = codec.leaf(0, (data, Some(index.clone())));
     let dtype = codec.dtype();

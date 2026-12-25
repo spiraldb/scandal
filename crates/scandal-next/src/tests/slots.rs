@@ -568,3 +568,14 @@ fn a_lent_projection_can_wait_for_admission() {
     assert_eq!((reads.reserved(), reads.pending(), reads.stats().peak_bytes), (1600, 0, 1600));
     assert!(reads.take(1, 0, 0, true).is_empty());
 }
+
+#[test]
+fn dictionary_dependencies_count_shared_inputs_once() {
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
+    let children: Vec<_> = (0..1024).map(|i| Cell::read(span(0, i, 1), |_| Ok(Step::Ready((), 0)))).collect();
+    let twice = children.iter().chain(&children).cloned().collect::<Vec<_>>();
+    let root = Cell::read(twice, |_| Ok(Step::Ready((), 0)));
+    crate::resolve::PROBES.set(0);
+    assert_eq!(reads.cell_bytes(&root.erase(), &[Need::Value(children[0].erase())]), 1023 * 8);
+    assert!(crate::resolve::PROBES.get() <= 4 * 1024);
+}

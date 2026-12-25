@@ -202,7 +202,7 @@ pub enum Shape<const ROWS: bool> {
     Dict { codes: Arc<ColumnPlan>, values: Arc<ColumnPlan> },
     Concat { row_ends: Arc<[u64]>, children: Children<ROWS> },
     Struct { fields: Children, validity: Option<Arc<ColumnPlan>>, deletes: Option<Cell<RowSet>> },
-    Leaf(Leaf, Option<Cell<Arc<Plan<ROWS>>>>),
+    Leaf(Leaf),
     Unopened(Cell<Arc<Plan<ROWS>>>),
     Packed(Cell<Arc<ColumnPlan>>),
 }
@@ -405,7 +405,7 @@ impl<const R: bool> Plan<R> {
     pub(crate) fn held(&self) -> &[Arc<dyn AnyCell>] { &self.held }
     pub fn refinement(&self) -> Option<&Cell<Arc<Self>>> {
         match &self.shape {
-            Shape::Unopened(cell) | Shape::Leaf(_, Some(cell)) => Some(cell),
+            Shape::Unopened(cell) => Some(cell),
             _ => self.finer.as_ref(),
         }
     }
@@ -424,7 +424,7 @@ impl<const R: bool> Plan<R> {
 
     #[track_caller]
     pub fn leaf(rows: u64, leaf: Leaf) -> Self {
-        Self::new(rows, leaf.codec.output_type(), Shape::Leaf(leaf, None))
+        Self::new(rows, leaf.codec.output_type(), Shape::Leaf(leaf))
     }
 
     /// Only lazy children need explicit exclusive ends.
@@ -461,12 +461,8 @@ impl<const R: bool> Plan<R> {
 
     pub fn with_evidence(mut self, evidence: Evidence) -> Self { self.evidence.push(evidence); self }
     pub fn with_refine(mut self, refine: Cell<Arc<Self>>) -> VortexResult<Self> {
-        let finer = match &mut self.shape {
-            Shape::Leaf(_, finer) => finer,
-            Shape::Packed(_) | Shape::Dict { .. } => &mut self.finer,
-            _ => vortex_bail!("no coarse alternative at {}", self.origin),
-        };
-        *finer = Some(refine);
+        vortex_ensure!(matches!(self.shape, Shape::Leaf(_) | Shape::Packed(_) | Shape::Dict { .. }), "no coarse alternative at {}", self.origin);
+        self.finer = Some(refine);
         Ok(self)
     }
     /// Declares a cell that what is below this node shares.
@@ -540,7 +536,7 @@ impl ColumnPlan {
                 Need::Bytes(s) => s.len as usize, Need::Value(_) => 0,
             }).sum()),
             Shape::Dict { codes, .. } => codes.coarse_bytes(),
-            Shape::Leaf(leaf, _) => Some(crate::resolve::leaf_bytes(leaf)),
+            Shape::Leaf(leaf) => Some(crate::resolve::leaf_bytes(leaf)),
             _ => None,
         }
     }
@@ -604,7 +600,7 @@ impl<const R: bool> fmt::Debug for Plan<R> {
             Shape::Unopened(_) => "Unopened".to_string(),
             Shape::Concat { row_ends, .. } => format!("Concat({})", row_ends.len()),
             Shape::Struct { .. } => "Struct".to_string(),
-            Shape::Leaf(leaf, _) => format!("Leaf({})", leaf.part),
+            Shape::Leaf(leaf) => format!("Leaf({})", leaf.part),
         };
         write!(f, "{shape}[{} rows, {} evidence{}]", self.rows, self.evidence.len(), if self.refinement().is_some() { ", refinable" } else { "" })
     }

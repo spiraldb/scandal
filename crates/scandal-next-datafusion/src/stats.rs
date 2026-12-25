@@ -36,6 +36,7 @@ impl NextTable {
         } else {
             Precision::Exact(count)
         };
+        stats.calculate_total_byte_size(schema);
         let Some(columns) = &self.0.columns else { return stats };
         for (&index, out) in projection.iter().zip(&mut stats.column_statistics) {
             let column = columns[index].get_or_init(|| {

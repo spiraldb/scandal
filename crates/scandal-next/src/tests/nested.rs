@@ -1,7 +1,8 @@
 //! Which leaves a nested field needs. Values and nulls are the oracle's business.
 
 use vortex_functions::expr::{is_nan, is_null, select};
-use vortex_array::arrays::BoolArray;
+use vortex_array::arrays::{BoolArray, Dict, VarBinArray};
+use vortex_functions::expr::byte_length;
 use vortex_expr::get_item;
 
 use crate::condition::Conditions;
@@ -31,6 +32,33 @@ fn objects(reads: &[Span]) -> Vec<u32> {
 }
 
 #[test]
+fn project_empty_select_needs_only_row_count() -> VortexResult<()> {
+    let table = plan(100);
+    let emit = scandal::plan::Emit::project_fields(table.dtype(), FieldNames::default())?;
+    let query = Query { filter: None, emit, ordered: true, wanted: Wanted::All };
+    let scan = Scan::open(Arc::new(table), query, Config::new(session()))?;
+    let workers = RefCell::new(vec![scan.worker()]);
+    let (rows, reads) = traced(&Rig { scan, workers, frozen: true });
+    assert_eq!(rows, vec![Vec::<i64>::new(); 100]);
+    assert!(reads.is_empty(), "{reads:?}");
+    Ok(())
+}
+
+#[test]
+fn project_nested_arithmetic_reads_only_operands() -> VortexResult<()> {
+    let table = plan(100);
+    let sum = binary(NumericOperator::Add, col("a"), get_item("a", col("s")));
+    let expr = vortex_expr::pack([("sum", sum)], Nullability::NonNullable).bind(table.dtype())?;
+    let query = Query { filter: None, emit: scandal::plan::Emit::Project(expr), ordered: true, wanted: Wanted::All };
+    let scan = Scan::open(Arc::new(table), query, Config::new(session()))?;
+    let workers = RefCell::new(vec![scan.worker()]);
+    let (rows, reads) = traced(&Rig { scan, workers, frozen: true });
+    assert_eq!(objects(&reads), [0, 1]);
+    same(rows, (0..100).map(|i| vec![i + i % 10]).collect());
+    Ok(())
+}
+
+#[test]
 fn a_nested_field_reads_only_its_own_leaves() {
     let (rows, reads) = traced(&open_paths(plan(1000), Setup::default(), vec![path(&[1, 1])]));
     same(rows, expect(1000, &[2], |_| true));
@@ -42,8 +70,7 @@ fn a_nested_field_reads_only_its_own_leaves() {
     let bytes = |object| reads.iter().filter(|span| span.object == object).map(|span| span.len).sum::<u32>();
     assert_eq!(bytes(2), 8000);
     // A projection of the root needs a path with at least one step.
-    let query = Query { filter: None, projection: vec![path(&[])], ordered: true, wanted: Wanted::All };
-    assert!(Scan::open(Arc::new(plan(1)), query, Config::new(session())).is_err());
+    assert!(Path::project(plan(1).dtype(), vec![path(&[])]).is_err());
 }
 
 /// Zones say that `s.a < 0` is false for all rows, null or not.
@@ -79,8 +106,8 @@ fn all_nan_below_nullable() {
     let mut ctx = ExecutionCtx::new(session());
     let zone = Zone { nan_count: Some(2), ..Default::default() };
     let table = ZoneTable::from_zones(float, vec![2].into(), &[zone], &mut ctx).unwrap();
-    let proof = conditions.iter().next().unwrap().prove(&[(&path(&[0, 0]), &table)], &mut ctx).unwrap();
-    assert_eq!(proof.proven_true.len(), 0);
+    let proof = conditions.iter().next().unwrap().prove(0..2, &[(&path(&[0, 0]), &table)], &mut ctx).unwrap();
+    assert!((0..2).all(|row| proof.permits(row, false)));
 }
 
 struct Alternating;
@@ -106,6 +133,29 @@ fn matching(child: ColumnPlan, filter: Expression, fail: bool) -> usize {
 }
 
 #[test]
+fn project_struct_nulls_skips_unreadable_child() -> VortexResult<()> {
+    let table = nested(pair());
+    let expr = is_null(col("s")).bind(table.dtype())?;
+    let query = Query { filter: None, emit: scandal::plan::Emit::Project(expr), ordered: true, wanted: Wanted::All };
+    let scan = Scan::open(Arc::new(table), query, Config::new(session()))?;
+    let mut worker = scan.worker();
+    let mut ctx = ExecutionCtx::new(session());
+    let mut nulls = vec![];
+    loop {
+        match worker.step(|| 0, 1)? {
+            Progress::Output(batch) => for row in 0..batch.array.len() {
+                nulls.push(batch.array.execute_scalar(row, &mut ctx)?.as_bool().value());
+            },
+            Progress::Done => break,
+            Progress::Continue => {}
+            _ => panic!("only the resident validity is needed"),
+        }
+    }
+    assert_eq!(nulls, [Some(true), Some(false)]);
+    Ok(())
+}
+
+#[test]
 fn selected_struct_nulls() {
     let child = pair();
     assert_eq!(matching(child, is_null(select(["x"], col("s"))), false), 1);
@@ -117,8 +167,8 @@ fn selected_struct_dictionary() {
     let expr = is_null(select(["x"], col("s"))).bind(&root).unwrap();
     let conditions = Conditions::compile(&root, Some(&expr), &[], &session()).unwrap();
     let values = PrimitiveArray::from_iter([1_i64]).into_array();
-    let proof = conditions.iter().next().unwrap().prove_values(&values, true, 2, &mut ExecutionCtx::new(session())).unwrap();
-    assert_eq!(proof.proven_false.len(), 0);
+    let proof = conditions.iter().next().unwrap().prove_values(0..2, &values, &mut ExecutionCtx::new(session())).unwrap();
+    assert!((0..2).all(|row| proof.permits(row, true)));
 }
 
 #[test]
@@ -126,7 +176,7 @@ fn reject_reordered() {
     let dtype = root(2);
     let expr = lt(col("a"), 0).bind(&dtype).unwrap();
     let plan = Plan::structure(2, DType::Struct(StructFields::new(["b", "a"].into_iter().collect(), vec![int(), int()]), Nullability::NonNullable), Children::new(|_| unreachable!()), None).unwrap();
-    let query = Query { filter: Some(expr), projection: vec![], ordered: true, wanted: Wanted::All };
+    let query = Query { filter: Some(expr), emit: crate::fields::Path::project(plan.dtype(), vec![]).unwrap(), ordered: true, wanted: Wanted::All };
     assert!(Scan::open(Arc::new(plan), query, Config::new(session())).is_err());
 }
 
@@ -316,7 +366,7 @@ fn review_not_null_skips_bad_payload() {
 
 #[test]
 fn review_prefix_storage() {
-    let query = Query { filter: None, projection: (0..1000).map(|i| FieldOrdinal(i).into()).collect(), ordered: true, wanted: Wanted::All };
+    let query = Query { filter: None, emit: scandal::plan::Emit::project_all(&root(1000)), ordered: true, wanted: Wanted::All };
     let (bound, _) = crate::query::BoundQuery::bind(&root(1000), query, vec![], &session()).unwrap();
     assert_eq!(size_of_val(&bound.projected) + size_of_val(&bound.demanded), 2 * size_of::<usize>());
 }
@@ -331,4 +381,30 @@ fn dictionary_validity_is_not_the_struct_it_describes() {
         projection: vec![1], filter: Some(is_null(col("a"))), ..Default::default()
     });
     same(run(&scan), vec![vec![1]]);
+}
+
+#[test]
+fn project_byte_length_preserves_dictionary() -> VortexResult<()> {
+    let codes = ColumnPlan::resident(PrimitiveArray::from_iter((0..128).map(|i| (i % 2) as u8)).into_array());
+    let values = ColumnPlan::resident(VarBinArray::from_strs(vec!["a", "abc"]).into_array());
+    let child = ColumnPlan::dict(codes, values)?;
+    let table = nested(child);
+    let expr = byte_length(col("s")).bind(table.dtype())?;
+    let query = Query { filter: None, emit: scandal::plan::Emit::Project(expr), ordered: true, wanted: Wanted::All };
+    let scan = Scan::open(Arc::new(table), query, Config::new(session()))?;
+    let mut worker = scan.worker();
+    loop {
+        match worker.step(|| 0, 1)? {
+            Progress::Output(batch) => {
+                assert!(batch.array.is::<Dict>(), "{}", batch.array.encoding_id());
+                let mut ctx = ExecutionCtx::new(session());
+                for i in 0..128 {
+                    assert_eq!(batch.array.execute_scalar(i, &mut ctx)?.as_primitive().as_::<u64>(), Some(1 + 2 * (i as u64 % 2)));
+                }
+                return Ok(())
+            }
+            Progress::Done | Progress::Idle | Progress::Reads(_) => panic!("expected resident output"),
+            _ => {}
+        }
+    }
 }
