@@ -390,6 +390,13 @@ pub struct Read {
     pub(crate) ticket: u64,
 }
 
+impl Read {
+    /// The core's number for this flight.
+    pub fn ticket(&self) -> u64 {
+        self.ticket
+    }
+}
+
 /// The host's side of I/O. A core submits the reads of one turn in one call and never waits.
 pub trait Device {
     fn submit(&mut self, reads: Vec<Read>);
