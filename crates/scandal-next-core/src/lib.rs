@@ -12,6 +12,7 @@ mod reads;
 mod region;
 mod scan;
 pub mod seam;
+pub mod scope;
 mod token;
 
 pub use bank::{Account, Bank, Lack, Teller};

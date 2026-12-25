@@ -6669,6 +6669,7 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "loom",
+ "smallvec",
 ]
 
 [[package]]
