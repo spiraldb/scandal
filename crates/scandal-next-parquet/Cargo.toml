@@ -25,6 +25,7 @@ vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
 
 [dev-dependencies]
+arrow-buffer.workspace = true
 scandal-next = { path = "../scandal-next", features = ["audit"] }
 arrow-row = { workspace = true }
 vortex-arrow = { workspace = true }
