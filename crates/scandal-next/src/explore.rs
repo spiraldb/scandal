@@ -65,6 +65,10 @@ pub struct Explored {
 }
 
 impl Explore {
+    pub fn unopened(&self) -> bool {
+        matches!(self.node, Node::Tree { refine: Some(_), .. })
+    }
+
     pub fn new(plan: Arc<Plan>) -> Self {
         let rows = 0..plan.rows;
         Self {
@@ -172,6 +176,9 @@ impl Explore {
             debug_assert!(open);
             if let Some(slot) = refine.take() {
                 let finer = visit.refined(&slot, true)?;
+                if shared.is_limited() && finer.plan.shape.is_some() {
+                    shared.ledger.opened(finer.plan.rows);
+                }
                 if finer.plan.rows < visit.plan.rows {
                     // The other addresses hold no rows.
                     self.rows.end = self.rows.end.min(finer.end());
