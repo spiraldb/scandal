@@ -972,3 +972,13 @@ From the owner (`owner.md`).
 ## D58: expressions are split along the plan
 
 From the owner (`owner.md`). `List` joins `Dict`, `Struct` and `Concat` as a shape of `Plan`: offsets over the node's rows, elements over a domain of their own. An expression, in a filter or in the output, is taken apart by the shapes below it and each part runs where its input lives: once over the values of a dictionary, on offsets alone for a length, on elements for a predicate that is reduced by row, on one field of the elements. Each part is keyed work in the scope of the node it runs on, so it is made once however many rows, batches or expressions use it, and evidence flows the same way back up. Formats declare the shapes and know nothing of expressions. Today a query's output is a list of field paths, a filter is evaluated on whole columns, and a list is one leaf over parent rows. The design is in work (`reviews/codex-push.md`).
+
+## D59: evidence is worth the exact work it saves
+
+From `reviews/codex-roi.md`, and it completes D57. Output starts only for decided rows, and the exact conjuncts decide every row. So whatever evidence is asked or skipped, the same output is read, and optional evidence can only save exact evaluation: the filter columns that need not be read, decoded and compared. An index that rules out 100 MB of output is worth no more than the filter column it replaces.
+
+- Return = (cost of the cheapest exact continuation without the offer - expected cost with it) / cost of the offer, in time. Below 1 it is not asked. Exact conjuncts are ordered by the same expected total.
+- One step of looking ahead: the best other offer that this one could make unnecessary. A cheap map that settles one time in five beats the index it might replace.
+- Facts that decide only together (min of a and max of b, a bound and a null count) are one offer with one price and one observed result.
+- A key is paid once and its value is summed over all the regions of its scope that can still use it. A demand is credited once, when its last user goes, and only by the bytes that really leave a joined read.
+- Learned for each kind, column, conjunct and generation from what was paid and released, with a prior of one observation and a small share of trials.
