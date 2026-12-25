@@ -8,13 +8,12 @@ use std::sync::{Arc, LazyLock, mpsc};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use scandal::plan::FieldOrdinal;
 use scandal_next::condition::Conditions;
 use scandal_next::scan::{Config, LinkEstimate, Lookahead, Query, Scan};
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::ExecutionCtx;
 use vortex_array::scalar_fn::builtin::operators::{CompareOperator, FloatOrder};
-use vortex_expr::{Expression, and, col};
+use vortex_expr::{Expression, and};
 use vortex_functions::expr::dynamic;
 
 use crate::driver::*;
@@ -82,15 +81,17 @@ pub fn random_options(rng: &mut Rng, rows: usize) -> Options {
     let places = [Place::Absent, Place::Resident, Place::Read];
     let uniform = rng.one_in(3);
     let zones = (rng.pick(&places), rng.pick(&places));
+    // Statistics of the booleans say nothing about the struct.
+    let place = |field: usize, place| if field < LEAVES { place } else { Place::Absent };
     let mut column = |field: usize| ColumnOptions {
         paging: rng.pick(&[Paging::Pages, Paging::Pages, Paging::Refine, Paging::Refine, Paging::Whole]),
         dict: if field == ID { Dict::None } else { rng.pick(&[Dict::None, Dict::Hidden, Dict::Likely, Dict::Declared]) },
-        values: rng.pick(&[Offered::Nowhere, Offered::Group, Offered::Group, Offered::Column]),
+        values: if field < LEAVES { rng.pick(&[Offered::Nowhere, Offered::Group, Offered::Group, Offered::Column]) } else { Offered::Nowhere },
         superset: rng.one_in(3),
         page_rows: rng.pick(&[1, 7, 30, 100]).max(rows / 200),
         even: rng.one_in(2),
-        group_zones: if uniform { zones.0 } else { rng.pick(&places) },
-        page_zones: if uniform { zones.1 } else { rng.pick(&places) },
+        group_zones: place(field, if uniform { zones.0 } else { rng.pick(&places) }),
+        page_zones: place(field, if uniform { zones.1 } else { rng.pick(&places) }),
         pad: rng.pick(&[0, 0, 500, 100_000]),
     };
     Options {
@@ -119,7 +120,7 @@ impl Case {
     fn random(seed: u64, host: Host) -> (Self, Table, Toy) {
         let mut rng = Rng::new(seed);
         let rows = if Rng::new(seed ^ 0x51ae).one_in(256) { 1 << rng.pick(&[13, 15, 17]) } else if rng.one_in(20) { rng.below(2) } else { rng.pick(&[50, 300, 300, 1000, 1000, 2000]) };
-        let table = Table::random(&mut rng, rows);
+        let mut table = Table::random(&mut rng, rows);
         let mut options = random_options(&mut rng, rows);
         if rng.one_in(4) {
             options.columns.iter_mut().for_each(|c| c.dict = Dict::None);
@@ -156,15 +157,16 @@ impl Case {
             }
         }
         if rng.one_in(4) {
+            let by = rng.pick(&[A, X]);
             let guard = match rng.below(3) {
-                0 => Pred::Cmp(A, CompareOperator::NotEq, V::I(0)),
-                1 => Pred::Cmp(A, CompareOperator::Gt, V::I(rng.below(4) as i64)),
-                _ => Pred::Not(Box::new(Pred::Cmp(A, CompareOperator::Eq, V::I(0)))),
+                0 => Pred::Cmp(by, CompareOperator::NotEq, V::I(0)),
+                1 => Pred::Cmp(by, CompareOperator::Gt, V::I(rng.below(4) as i64)),
+                _ => Pred::Not(Box::new(Pred::Cmp(by, CompareOperator::Eq, V::I(0)))),
             };
             let at = rng.below(filter.len() + 1);
             filter.insert(at, guard);
             let after = at + 1 + rng.below(filter.len() - at);
-            filter.insert(after, Pred::Div(rng.pick(&OPS), rng.below(13) as i64));
+            filter.insert(after, Pred::Div(by, rng.pick(&OPS), rng.below(13) as i64));
         }
         let dynamic = rng.one_in(3).then(|| {
             let less = rng.one_in(2);
@@ -177,10 +179,10 @@ impl Case {
                     (step, bound)
                 })
                 .collect();
-            Dynamic { field: rng.pick(&[A, B, B]), at: rng.below(filter.len() + 1), less, steps }
+            Dynamic { field: rng.pick(&[A, B, B, X, Z]), at: rng.below(filter.len() + 1), less, steps }
         });
         let limit = rng.one_in(3).then(|| if rng.one_in(10) { 0 } else { log_uniform(&mut rng, 11) });
-        let mut projection: Vec<_> = (0..6).filter(|_| rng.one_in(2)).collect();
+        let mut projection: Vec<_> = (0..FIELDS).filter(|_| rng.one_in(3)).collect();
         for i in (1..projection.len()).rev() {
             projection.swap(i, rng.below(i + 1));
         }
@@ -212,8 +214,8 @@ impl Case {
             options,
         };
         let toy = Toy::write(&table, case.options.clone(), &mut rng);
-        let seen = table.under(&toy.null_roots);
-        (case, seen, toy)
+        table.null_roots = toy.null_roots.clone();
+        (case, table, toy)
     }
 
     fn summary(&self) -> String {
@@ -243,7 +245,7 @@ impl Case {
     /// Meets the bound that was in force at the end.
     fn final_bound(&self, table: &Table, row: usize, bound: i64) -> bool {
         let Some(d) = &self.dynamic else { return true };
-        let Some(v) = &table.columns[d.field][row] else { return bound == UNSET };
+        let Some(v) = &table.value(d.field, row) else { return bound == UNSET };
         bound == UNSET || if d.less { int(v) < bound } else { int(v) > bound }
     }
 }
@@ -258,7 +260,7 @@ fn dynamic_expr(field: usize, less: bool, bound: &Arc<AtomicI64>) -> Expression 
         },
         DType::Primitive(PType::I64, Nullability::NonNullable),
         true,
-        col(NAMES[field]),
+        field_expr(field),
     )
 }
 
@@ -283,7 +285,8 @@ fn run_case(seed: u64, host: Host) -> Report {
     if let Some(d) = &case.dynamic {
         parts.insert(d.at, dynamic_expr(d.field, d.less, &bound));
     }
-    let filter = parts.into_iter().reduce(and).map(|f| f.bind(&toy.dtype()).unwrap());
+    let expr = parts.into_iter().reduce(and);
+    let filter = expr.as_ref().map(|f| f.clone().bind(&toy.dtype()).unwrap());
     let conditions = Arc::new(Conditions::compile(&toy.dtype(), filter.as_ref(), &session).unwrap());
 
     let probe = Arc::new(Probe::default());
@@ -301,20 +304,31 @@ fn run_case(seed: u64, host: Host) -> Report {
 
     let engine: Box<dyn Engine> = if host != Host::Naive {
         let (now, start) = (Arc::clone(&clock), Instant::now());
-        let query = Query {
+        let query = |conditions| Query {
             conditions,
-            projection: case.projection.iter().map(|&f| FieldOrdinal(f)).collect(),
+            projection: case.projection.iter().map(|&f| (&path(f)[..]).into()).collect(),
             ordered: case.ordered,
             limit: case.limit,
         };
-        let config = Config {
+        let config = || Config {
+            clock: {
+                let now = Arc::clone(&now);
+                Arc::new(move || if host == Host::Threads { start.elapsed().as_nanos() as u64 } else { now.now() })
+            },
             workers: case.workers,
             memory: case.memory,
             lookahead: case.lookahead,
-            clock: Arc::new(move || if host == Host::Threads { start.elapsed().as_nanos() as u64 } else { now.now() }),
             link: case.link,
         };
-        let scan = Scan::open(plan, query, config).unwrap();
+        if let Some(expr) = expr.filter(|_| rng.one_in(4)) {
+            let other = reordered(&mut rng);
+            let bound = expr.bind(&other).unwrap();
+            let wrong = Conditions::compile(&other, Some(&bound), &session).unwrap();
+            if !wrong.is_empty() {
+                assert!(Scan::open(plan.clone(), query(Arc::new(wrong)), config()).is_err(), "accepted reordered schema");
+            }
+        }
+        let scan = Scan::open(plan, query(conditions), config()).unwrap();
         if case.lent > 0 {
             let (toy, lent) = (Arc::clone(&toy), case.lent);
             scan.set_resident(Arc::new(move |span| {
@@ -392,7 +406,7 @@ fn check(case: &Case, host: Host, table: &Table, toy: &Toy, probe: &Probe, out: 
         }
         got.extend((0..n).map(|i| columns.iter().map(|c| c[i].clone()).collect()));
     }
-    let want = |row: usize| -> Vec<_> { case.projection.iter().map(|&f| table.columns[f][row].clone()).collect() };
+    let want = |row: usize| -> Vec<_> { case.projection.iter().map(|&f| table.value(f, row)).collect() };
     let complete = out.error.is_none() && !out.cancelled;
     let limit = case.limit.map_or(usize::MAX, |l| l as usize);
     assert!(got.len() <= limit, "{} rows over the limit {limit}", got.len());

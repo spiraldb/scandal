@@ -81,7 +81,7 @@ fn main() -> VortexResult<()> {
             }
             let filter = filter.as_ref().map(|filter| filter.bind(&dtype)).transpose()?;
             let fields = dtype.as_struct_fields();
-            let projection = columns.iter().map(|name| fields.find(name).map(FieldOrdinal).ok_or_else(|| vortex_err!("no column {name}"))).collect::<VortexResult<_>>()?;
+            let projection = columns.iter().map(|name| fields.find(name).map(|field| FieldOrdinal(field).into()).ok_or_else(|| vortex_err!("no column {name}"))).collect::<VortexResult<_>>()?;
             let query = Query { conditions: Arc::new(Conditions::compile(&dtype, filter.as_ref(), &session)?), projection, ordered, limit };
             let start = Instant::now();
             let config = Config { workers, memory: 1 << 30, lookahead: Lookahead::Adaptive, clock: Arc::new(move || start.elapsed().as_nanos() as u64), link: LinkEstimate::LOCAL_DISK };

@@ -161,7 +161,7 @@ fn directory(files: usize, ordered: bool, limit: Option<u64>, filter: Option<i64
             footers.fetch_add(1, Relaxed);
             let leaf = Leaf { part: 0, inputs: smallvec![Need::Bytes(Span { object, offset: 0, len: 80 })], likely: smallvec![], codec: Arc::clone(&codec) };
             let leaf = Arc::new(Plan::leaf(10, int.clone(), leaf));
-            Ok(Step::Ready(Arc::new(Plan::structure(10, root.clone(), Children::resident(vec![leaf]))), 1000))
+            Ok(Step::Ready(Arc::new(Plan::structure(10, root.clone(), Children::resident(vec![leaf]), None, None)), 1000))
         })
     });
     if catalog {
@@ -174,7 +174,7 @@ fn directory(files: usize, ordered: bool, limit: Option<u64>, filter: Option<i64
     LIVE.set((resident, resident));
     let filter = filter.map(|value| compare_with_mode(CompareOperator::Eq, CompareMode::TOTAL_ORDER, col("a"), lit(value)).bind(&root).unwrap());
     let conditions = Arc::new(Conditions::compile(&root, filter.as_ref(), &session).unwrap());
-    let query = Query { conditions, projection: vec![FieldOrdinal(0)], ordered, limit };
+    let query = Query { conditions, projection: vec![FieldOrdinal(0).into()], ordered, limit };
     let (start, before) = (Instant::now(), running());
     let config = Config { workers: 8, memory: 1 << 20, lookahead: Lookahead::Adaptive, clock: Arc::new(move || start.elapsed().as_nanos() as u64), link: LinkEstimate::LOCAL_DISK };
     let scan = Scan::open(Arc::new(plan), query, config).unwrap();

@@ -6,7 +6,7 @@ use vortex_functions::expr::is_null;
 use super::*;
 
 /// Every read of a scan that drains without failures, and its rows.
-fn traced(scan: &Scan) -> (Vec<Vec<i64>>, Vec<Span>) {
+pub fn traced(scan: &Scan) -> (Vec<Vec<i64>>, Vec<Span>) {
     let reads = RefCell::new(vec![]);
     let rows = drain(scan, |read| { reads.borrow_mut().push(read.span); false }).unwrap();
     (rows, reads.into_inner())
@@ -39,7 +39,7 @@ fn a_column_that_only_a_proven_condition_reads_is_not_opened() {
     let mut plan = structure(vec![leaf(&inner, 0, 0, 1000), leaf(&inner, 1, 0, 1000)]);
     let unopened = Plan::unopened(1000, int(), Cell::new(vec![metadata(0, 4096)], move |_| Ok(Step::Ready(Arc::new(leaf(&inner, 0, 0, 1000)), 8))));
     let fields = vec![Arc::new(unopened), Arc::new(leaf(&plain(), 1, 0, 1000))];
-    plan.shape = Some(Shape::Struct { fields: Children::resident(fields), deletes: None });
+    plan.shape = Some(Shape::Struct { fields: Children::resident(fields), validity: None, deletes: None });
     plan.evidence = evidence(vec![(0, Cell::ready(zones(0, 0, 1000, 1000)))]);
     let (rows, reads) = traced(&open(plan, Setup { filter: Some(gte(col("a"), 0)), projection: vec![1], ..Default::default() }));
     same(rows, expect(1000, &[1], |_| true));
@@ -200,7 +200,7 @@ fn dynamic_conditions_decide_nothing_that_a_later_value_may_take_back() {
 /// A chunk whose page headers only its own bytes reveal. The only way to get pages is a refinement
 /// that takes the chunk as an input, and that needs the chunk before the filter has run.
 #[test]
-#[ignore = "D23: late refinement isn't built yet"]
+#[ignore = "the engine does not yet open output columns after the filter (D23)"]
 fn a_chunk_that_describes_itself() {
     struct Slice;
     impl Codec for Slice {

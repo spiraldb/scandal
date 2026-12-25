@@ -10,16 +10,20 @@ use arrow_array::cast::AsArray;
 use arrow_array::*;
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
+use scandal::plan::FieldOrdinal;
+use scandal_next::fields::Path;
 use scandal_next_vortex::open;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ChunkedArray;
+use vortex_array::dtype::Nullability;
 use vortex_arrow::ArrowSessionExt;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
-use vortex_expr::{col, gt, lit};
-use vortex_file::{Footer, DeserializeStep, WriteOptionsSessionExt, WriteStrategyBuilder, register_default_encodings};
-use vortex_io::runtime::single::block_on;
+use vortex_expr::{Expression, and, col, get_item, gt, is_not_null, lit, or, pack};
+use vortex_file::{Footer, DeserializeStep, OpenOptionsSessionExt, WriteOptionsSessionExt, WriteStrategyBuilder, register_default_encodings};
+use vortex_io::runtime::BlockingRuntime;
+use vortex_io::runtime::single::{SingleThreadRuntime, block_on};
 use vortex_io::session::{RuntimeSession, RuntimeSessionExt};
 use vortex_layout::LayoutRef;
 use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
@@ -27,7 +31,7 @@ use vortex_layout::layouts::table::TableStrategy;
 use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex_session::VortexSession;
 
-use crate::common::{Rng, column, concat, expected, predicate, same_rows, scan, types};
+use crate::common::{Rng, arrow, column, comparison, concat, expected, predicate, same_rows, scan, scan_paths, types};
 
 fn session() -> VortexSession {
     let session = scandal::session::new_scan_session().with::<RuntimeSession>();
@@ -131,21 +135,13 @@ fn matches_what_was_written() {
 }
 
 #[test]
-fn a_nested_struct_fails_only_when_read() {
+fn a_list_in_a_flat_layout_is_like_any_other_array() {
     let session = session();
     let list = ListArray::from_iter_primitive::<arrow_array::types::Int32Type, _, _>([Some(vec![Some(1)]), None, Some(vec![])]);
-    let flat: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
-    let inner = StructArray::from(vec![(Arc::new(Field::new("x", DataType::Int32, false)), Arc::clone(&flat))]);
-    let batch = RecordBatch::try_from_iter([("flat", flat), ("list", Arc::new(list) as ArrayRef), ("inner", Arc::new(inner) as ArrayRef)]).unwrap();
+    let batch = RecordBatch::try_from_iter([("list", Arc::new(list) as ArrayRef)]).unwrap();
     let file = write(&mut Rng(1), &batch, &session).unwrap();
-    let filter = gt(col("flat"), lit(1_i32));
-    let (rows, _) = scan(&mut Rng(0), open, &file, Some(&filter), &[0], &session).unwrap();
-    assert_eq!(rows.iter().map(|batch| batch.len()).sum::<usize>(), 2);
-    let error = scan(&mut Rng(0), open, &file, None, &[2], &session).unwrap_err().to_string();
-    assert!(error.contains("a nested struct layout is not supported"), "{error}");
-    // A list that is one flat layout is like any other array.
-    let (rows, _) = scan(&mut Rng(0), open, &file, None, &[1], &session).unwrap();
-    let want = expected(&batch, None, &[1], &session);
+    let (rows, _) = scan(&mut Rng(0), open, &file, None, &[0], &session).unwrap();
+    let want = expected(&batch, None, &[0], &session);
     let got = concat(rows, &want, &session);
     assert_eq!(got.as_struct().column(0).as_list::<i32>(), want.as_struct().column(0).as_list::<i32>());
 }
@@ -162,4 +158,113 @@ fn ordered_limit_crosses_file_boundaries() {
     let (got, _) = common::scan_directory(&mut rng, open, &files, Some(&filter), &[0], Some(4), &session).unwrap();
     let got = concat(got.into_iter().map(|batch| batch.array).collect(), &want, &session);
     assert!(same_rows(&got, &want));
+}
+
+/// A field somewhere in a table.
+struct Node { path: Vec<FieldOrdinal>, name: String, expr: Expression, values: ArrayRef }
+
+/// Random fields below `above`, and all that are in them.
+fn nested(rng: &mut Rng, types: &[DataType], rows: usize, depth: usize, above: Option<(&[FieldOrdinal], &Expression)>, out: &mut Vec<Node>) -> StructArray {
+    let (mut fields, mut columns) = (vec![], vec![]);
+    for i in 0..1 + rng.below(3) {
+        let path = [above.map_or(&[][..], |(path, _)| path), &[FieldOrdinal(i)]].concat();
+        // Names are unique, because an output may have fields of several structs.
+        let name = path.iter().map(|step| format!("c{}", step.0)).collect::<String>();
+        let expr = above.map_or_else(|| col(name.clone()), |(_, above)| get_item(name.clone(), above.clone()));
+        let nullable = rng.below(3) > 0;
+        let values: ArrayRef = if depth > 0 && rng.below(5) > 1 {
+            let inner = nested(rng, types, rows, depth - 1, Some((&path, &expr)), out);
+            let (parts, arrays, _) = inner.into_parts();
+            // What is below a null is not null itself.
+            let nulls = nullable.then(|| column(rng, &DataType::Int32, rows, true).logical_nulls()).flatten();
+            Arc::new(StructArray::new(parts, arrays, nulls))
+        } else {
+            let dtype = rng.pick(types);
+            column(rng, &dtype, rows, nullable)
+        };
+        fields.push(Field::new(&name, values.data_type().clone(), nullable));
+        out.push(Node { path, name, expr, values: Arc::clone(&values) });
+        columns.push(values);
+    }
+    StructArray::new(fields.into(), columns, None)
+}
+
+/// The same query in Vortex's own reader.
+fn existing(file: &Bytes, filter: Option<&Expression>, projection: &Expression, session: &VortexSession) -> VortexResult<Vec<vortex_array::ArrayRef>> {
+    let bytes = vortex_buffer::ByteBuffer::from(file.clone());
+    let runtime = SingleThreadRuntime::default();
+    let file = session.clone().with_handle(runtime.handle()).open_options().open_buffer(bytes)?;
+    let filter = filter.map(|filter| filter.bind(file.dtype())).transpose()?;
+    let scan = file.scan()?.with_some_filter(filter).with_projection(projection.bind(file.dtype())?);
+    scan.into_array_iter(&runtime)?.collect()
+}
+
+#[test]
+fn nested_structs_match_the_existing_reader() {
+    let env = |name: &str, or: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
+    let session = session();
+    let (first, count) = (env("SCANDAL_SEED", 0), env("SCANDAL_CASE_COUNT", 60));
+    let (mut selected, mut skipped, mut below, mut seen) = (0, 0, 0, BTreeMap::new());
+    let types: Vec<_> = types().into_iter().filter(|dtype| !matches!(dtype, DataType::FixedSizeBinary(_))).collect();
+    for seed in first..first + count {
+        let mut rng = Rng(seed ^ 0x5E57);
+        let (rows, mut nodes) = (rng.pick(&[1, 300, 3000, 6000]), vec![]);
+        let batch = RecordBatch::from(nested(&mut rng, &types, rows, 3, None, &mut nodes));
+        let file = write(&mut rng, &batch, &session).unwrap();
+        layouts(&file, &session, &mut seen);
+        let leaves: Vec<_> = nodes.iter().filter(|node| !node.values.data_type().is_nested()).collect();
+        for _ in 0..4 {
+            let filter = (0..rng.below(4)).map(|_| {
+                let part = |rng: &mut Rng| {
+                    let node = if rng.below(6) == 0 { &nodes[rng.below(nodes.len())] } else { rng.pick(&leaves) };
+                    if node.values.data_type().is_nested() {
+                        return is_not_null(node.expr.clone());
+                    }
+                    comparison(rng, node.expr.clone(), &node.values, &session)
+                };
+                let one = part(&mut rng);
+                if rng.below(3) == 0 { or(one, part(&mut rng)) } else { one }
+            }).reduce(and);
+            let mut wanted: Vec<_> = nodes.iter().filter(|_| rng.below(4) == 0).collect();
+            if wanted.is_empty() {
+                wanted.push(&nodes[rng.below(nodes.len())]);
+            }
+            let paths = wanted.iter().map(|node| Path::from(&node.path[..])).collect();
+            let output = pack(wanted.iter().map(|node| (node.name.clone(), node.expr.clone())), Nullability::NonNullable);
+            let context = format!("seed {seed}, filter {filter:?}, projection {output:?}\n{:?}", batch.schema());
+            let (got, stats) = scan_paths(&mut rng, open, &file, filter.as_ref(), paths, &session).unwrap_or_else(|e| panic!("{e}\n{context}"));
+            let want = existing(&file, filter.as_ref(), &output, &session).unwrap_or_else(|e| panic!("existing reader: {e}\n{context}"));
+            assert_eq!(stats.bytes_overlapping, 0, "{context}");
+            let len = |batches: &[vortex_array::ArrayRef]| batches.iter().map(|batch| batch.len()).sum::<usize>();
+            assert_eq!(len(&got), len(&want), "{context}");
+            if len(&want) > 0 {
+                got.iter().for_each(|batch| assert_eq!(batch.dtype(), want[0].dtype(), "{context}"));
+                let form = arrow(want[0].clone(), &session);
+                assert!(same_rows(&concat(got, &form, &session), &concat(want.clone(), &form, &session)), "{context}");
+            }
+            selected += usize::from(len(&want) > 0 && len(&want) < rows);
+            skipped += usize::from(stats.leaves_opened == 0 && filter.is_some());
+            below += usize::from(wanted.iter().any(|node| node.path.len() > 1));
+        }
+    }
+    println!("{count} files: {selected} selective queries, {skipped} that opened no data, {below} that return a nested field; {seen:?}");
+}
+
+#[test]
+fn a_nested_field_reads_only_its_own_bytes() {
+    let session = session();
+    let mut rng = Rng(3);
+    let mut noise = || Arc::new((0..50_000).map(|_| Some(rng.next() as i64)).collect::<Int64Array>()) as ArrayRef;
+    let fields = ["a", "b", "c"].map(|name| Arc::new(Field::new(name, DataType::Int64, false)));
+    let inner = StructArray::new(fields.to_vec().into(), vec![noise(), noise(), noise()], None);
+    let last = noise();
+    let batch = RecordBatch::try_from_iter([("s", Arc::new(inner) as ArrayRef), ("last", last)]).unwrap();
+    let file = write(&mut Rng(1), &batch, &session).unwrap();
+    let mut bytes = |path: &[usize]| {
+        let path: Vec<_> = path.iter().map(|step| FieldOrdinal(*step)).collect();
+        scan_paths(&mut Rng(0), open, &file, None, vec![Path::from(&path[..])], &session).unwrap().1.bytes_read
+    };
+    let (one, all) = (bytes(&[0, 1]), bytes(&[0]));
+    println!("s.b {one} bytes, s {all} bytes, file {}", file.len());
+    assert!((400_000..500_000).contains(&one) && all > 2 * one, "{one} of {all}");
 }

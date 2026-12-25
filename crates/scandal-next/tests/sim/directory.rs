@@ -50,7 +50,7 @@ fn scan((table, toy): &(Table, Toy), filter: Option<Pred>, ordered: bool, limit:
     let plan = toy.plan(&probe, Costs { open_ps_per_byte: 500, decode_ps_per_value: 2000 }, &session).unwrap();
     let query = Query {
         conditions: Arc::new(Conditions::compile(&root_dtype(), bound.as_ref(), &session).unwrap()),
-        projection: vec![FieldOrdinal(ID)],
+        projection: vec![FieldOrdinal(ID).into()],
         ordered,
         limit,
     };

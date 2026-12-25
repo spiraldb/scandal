@@ -61,7 +61,7 @@ pub fn open(case: &Case, disk: &Disk, session: &VortexSession, pool: &Pool) -> V
     let conditions = Conditions::compile(&plan.dtype, filter.as_ref(), session)?;
     let query = Query {
         conditions: Arc::new(conditions),
-        projection: case.columns(&plan.dtype)?.into_iter().map(FieldOrdinal).collect(),
+        projection: case.columns(&plan.dtype)?.into_iter().map(|field| FieldOrdinal(field).into()).collect(),
         ordered: false,
         limit: None,
     };

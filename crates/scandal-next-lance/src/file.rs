@@ -146,7 +146,7 @@ fn parse(object: u32, len: u64, session: &VortexSession, inputs: &Inputs) -> Vor
     };
     let file = Arc::new(file);
     let (rows, dtype) = (file.rows, file.dtype.clone());
-    Ok(Step::Ready(Arc::new(Plan::structure(rows, dtype, Children::new(move |field| file.field(field)))), weight))
+    Ok(Step::Ready(Arc::new(Plan::structure(rows, dtype, Children::new(move |field| file.field(field)), None, None)), weight))
 }
 
 pub(crate) fn bytes(inputs: &Inputs, i: usize) -> Bytes { inputs.bytes(i).clone().into_bytes() }

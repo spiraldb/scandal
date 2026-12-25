@@ -51,24 +51,24 @@ pub fn build(seed: u64, shape: Shape, mut cell: impl FnMut(&mut Rng, usize, usiz
     let mut rng = Rng::new(seed);
     let group_rows = shape.pages * shape.page_rows;
     let rows = shape.files * shape.groups * group_rows;
-    let columns = (0..6).map(|f| (0..rows).map(|r| Some(cell(&mut rng, f, r))).collect()).collect();
-    let table = Table { rows, columns };
+    let columns = (0..COLUMNS).map(|f| (0..rows).map(|r| Some(if f <= P { cell(&mut rng, f, r) } else { any_value(&mut rng, f) })).collect()).collect();
+    let table = Table { rows, columns, null_roots: None };
     let options = Options {
         file_rows: vec![shape.groups * group_rows; shape.files],
         layout: shape.layout,
         open: vec![shape.open; shape.files],
         group_rows,
         even_groups: true,
-        columns: std::array::from_fn(|field| ColumnOptions {
-            paging: if shape.refine && field != A { Paging::Refine } else { Paging::Pages },
+        columns: std::array::from_fn(|f| ColumnOptions {
+            paging: if shape.refine && f != A { Paging::Refine } else { Paging::Pages },
             dict: Dict::None,
             values: Offered::Nowhere,
             superset: false,
             page_rows: shape.page_rows,
             even: true,
-            group_zones: Place::Resident,
-            page_zones: Place::Resident,
-            pad: shape.pads[field],
+            group_zones: if f < LEAVES { Place::Resident } else { Place::Absent },
+            page_zones: if f < LEAVES { Place::Resident } else { Place::Absent },
+            pad: shape.pads.get(f).copied().unwrap_or(0),
         }),
         deletes: Place::Absent,
         deletes_on_groups: false,
@@ -205,7 +205,7 @@ fn measure(w: &Workload, profile: Profile, setting: Setting, seed: u64) -> Resul
     let engine = {
         let query = Query {
             conditions,
-            projection: w.projection.iter().map(|&f| FieldOrdinal(f)).collect(),
+            projection: w.projection.iter().map(|&f| FieldOrdinal(f).into()).collect(),
             ordered: w.ordered,
             limit: w.limit,
         };

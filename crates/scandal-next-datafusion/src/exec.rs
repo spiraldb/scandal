@@ -114,7 +114,7 @@ impl NextExec {
         let conditions = Conditions::compile(&table.plan.dtype, filter.as_ref(), &table.session)?;
         let query = |conditions| Query {
             conditions,
-            projection: self.projection.iter().copied().map(FieldOrdinal).collect(),
+            projection: self.projection.iter().map(|field| FieldOrdinal(*field).into()).collect(),
             ordered: false,
             limit: self.limit.map(|limit| limit as u64),
         };

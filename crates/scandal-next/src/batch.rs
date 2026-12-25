@@ -4,10 +4,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use scandal::kernel::RowSet;
-use scandal::plan::FieldOrdinal;
 use smallvec::SmallVec;
 use vortex_array::arrays::{ChunkedArray, StructArray};
-use vortex_array::dtype::FieldNames;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
@@ -99,11 +97,11 @@ impl Batch {
             return;
         }
         let mut fields: Vec<_> = shared.demanded.iter().filter(|field| {
-            shared.projection.contains(field) || shared.conditions.iter().any(|condition| {
-                condition.fields().contains(field) && !self.is_settled(shared, condition.id())
+            shared.projected.contains(field) || shared.conditions.iter().any(|condition| {
+                shared.takes(condition.id()).contains(field) && !self.is_settled(shared, condition.id())
             })
         }).copied().collect();
-        fields.retain(|field| next.is_none_or(|id| !shared.conditions.get(id).fields().contains(field)));
+        fields.retain(|field| next.is_none_or(|id| !shared.takes(id).contains(field)));
         self.waiting = shared.conditions.iter().map(Condition::id).filter(|id| !self.is_settled(shared, *id)).collect();
         self.waiting_bytes = self.projected_bytes(shared);
         let slots = self.slots(&fields, &self.known.candidates);
@@ -146,7 +144,7 @@ impl Batch {
             }
             let Some(id) = next else { break };
             let condition = shared.conditions.get(id);
-            let opened = self.drive(&self.slots(condition.fields(), &self.known.open(id)), Until::Done, shared)?;
+            let opened = self.drive(&self.slots(shared.takes(condition.id()), &self.known.open(id)), Until::Done, shared)?;
             if let Drive::Wait(waiter) = opened {
                 return self.wait(waiter, ctx);
             }
@@ -156,12 +154,13 @@ impl Batch {
         self.settled(shared);
         // Dynamic conditions are only a chance to decode less, so they use what is already here.
         for condition in shared.conditions.iter().filter(|condition| !shared.must_run(condition.id()) && condition.is_lasting()) {
-            let here = condition.fields().iter().all(|field| self.columns.iter().any(|column| column.field == field.0))
-                && self.slots(condition.fields(), &self.known.candidates).iter().all(|slot| slot.is_here())
+            let takes = shared.takes(condition.id());
+            let here = takes.iter().all(|field| self.columns.iter().any(|column| column.field == *field))
+                && self.slots(takes, &self.known.candidates).iter().all(|slot| slot.is_here())
                 && !self.evaluated.contains(&condition.id())
                 && condition.must_follow().all(|id| shared.must_run(ConditionId(id)) || !shared.conditions.get(ConditionId(id)).is_dynamic());
             if here && shared.ledger.pays(condition) {
-                let opened = self.drive(&self.slots(condition.fields(), &self.known.candidates), Until::Done, shared)?;
+                let opened = self.drive(&self.slots(takes, &self.known.candidates), Until::Done, shared)?;
                 if let Drive::Wait(waiter) = opened {
                     return self.wait(waiter, ctx);
                 }
@@ -177,11 +176,12 @@ impl Batch {
         let mut arrays = Vec::with_capacity(shared.projection.len());
         for field in &shared.projection {
             // One column at a time, so that what was opened is decoded while it is in cache.
-            let opened = self.drive(&self.slots(&[*field], &rows), Until::Done, shared)?;
+            let opened = self.drive(&self.slots(&field.columns, &rows), Until::Done, shared)?;
             if let Drive::Wait(waiter) = opened {
                 return self.wait(waiter, ctx);
             }
-            arrays.push(self.column(*field, &rows, ctx)?);
+            let columns = self.columns(&field.columns, &rows, ctx)?;
+            arrays.push(field.build(len, &|column| pick(&columns, column))?);
         }
         let array = StructArray::try_new(shared.output_names.clone(), arrays, len, Validity::NonNullable)?.into_array();
         Ok(Outcome::Rows(Some(array)))
@@ -194,7 +194,7 @@ impl Batch {
     /// Bytes of projected leaves that hold a candidate.
     fn projected_bytes(&self, shared: &Shared) -> usize {
         self.columns.iter()
-            .filter(|column| shared.projection.contains(&FieldOrdinal(column.field)) && !self.waiting.iter().any(|id| shared.conditions.get(*id).fields().contains(&FieldOrdinal(column.field))))
+            .filter(|column| shared.projected.contains(&column.field) && !self.waiting.iter().any(|id| shared.takes(*id).contains(&column.field)))
             .flat_map(|column| &column.leaves)
             .filter(|leaf| self.known.candidates.overlaps_range(leaf.rows.clone()))
             .map(|leaf| leaf.input_bytes)
@@ -232,22 +232,22 @@ impl Batch {
         let open: Vec<_> = shared.conditions.iter().filter(|condition| !self.is_settled(shared, condition.id())).collect();
         let first = open.first()?.id();
         let ready = open.iter().filter(|condition| !condition.must_follow().contains(&first.0));
-        ready.map(|condition| (shared.ledger.rank(condition), condition.id())).min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))).map(|(_, id)| id)
+        ready.map(|condition| (shared.ledger.rank(condition, shared.takes(condition.id())), condition.id())).min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))).map(|(_, id)| id)
     }
 
     /// What must be here before the next stage.
     fn wave(&self, shared: &Shared, next: Option<ConditionId>) -> Vec<&Arc<Slot>> {
         let mut slots = match next {
-            Some(id) => self.slots(shared.conditions.get(id).fields(), &self.known.open(id)),
-            None => self.slots(&shared.projection, &self.known.candidates),
+            Some(id) => self.slots(shared.takes(id), &self.known.open(id)),
+            None => self.slots(&shared.projected, &self.known.candidates),
         };
         slots.extend(self.later.deletes.iter().map(|deletes| &deletes.slot));
         slots
     }
 
-    fn slots(&self, fields: &[FieldOrdinal], rows: &RowSet) -> Vec<&Arc<Slot>> {
+    fn slots(&self, fields: &[usize], rows: &RowSet) -> Vec<&Arc<Slot>> {
         self.columns.iter()
-            .filter(|column| fields.iter().any(|field| field.0 == column.field) && !self.decoded.iter().any(|decoded| decoded.field == column.field))
+            .filter(|column| fields.contains(&column.field) && !self.decoded.iter().any(|decoded| decoded.field == column.field))
             .flat_map(|column| &column.leaves)
             .filter(|leaf| rows.overlaps_range(leaf.rows.clone()))
             .map(|leaf| &leaf.slot)
@@ -259,21 +259,18 @@ impl Batch {
         let started = (shared.clock)();
         let before = self.known.candidates.clone();
         let open = if condition.is_dynamic() { before.clone() } else { self.known.open(condition.id()) };
+        let takes = shared.takes(condition.id());
         let (form, rows) = if condition.can_fail() {
             (Form::Survivors, open.clone())
         } else {
-            let whole = self.whole(condition.fields(), &open);
+            let whole = self.whole(takes, &open);
             match shared.ledger.form(condition.id(), open.len(), whole.len()) {
                 Form::Whole => (Form::Whole, whole),
                 Form::Survivors => (Form::Survivors, open.clone()),
             }
         };
-        let mut arrays = vec![];
-        for field in condition.fields() {
-            arrays.push(self.column(*field, &rows, ctx)?);
-        }
-        let names: FieldNames = condition.fields().iter().map(|field| shared.names[field.0].clone()).collect();
-        let input = StructArray::try_new(names, arrays, rows.len() as usize, Validity::NonNullable)?.into_array();
+        let columns = self.columns(takes, &rows, ctx)?;
+        let input = shared.input(condition.id()).build(rows.len() as usize, &|column| pick(&columns, column))?;
         let passing = rows.try_intersect_by_rank(&condition.filter(&input, ctx)?)?;
         let kept = if rows.len() == open.len() { passing } else { open.intersect(&passing) };
         let rejected = open.len() - kept.len();
@@ -286,10 +283,10 @@ impl Batch {
     }
 
     /// The rows that all of these columns have been decoded for, or are in leaves that hold `open` ones.
-    fn whole(&self, fields: &[FieldOrdinal], open: &RowSet) -> RowSet {
-        let of = |field: &FieldOrdinal| match self.decoded.iter().find(|decoded| decoded.field == field.0) {
+    fn whole(&self, fields: &[usize], open: &RowSet) -> RowSet {
+        let of = |field: &usize| match self.decoded.iter().find(|decoded| decoded.field == *field) {
             Some(decoded) => decoded.rows.clone(),
-            None => RowSet::from_ranges(self.columns.iter().filter(|column| column.field == field.0).flat_map(|column| &column.leaves)
+            None => RowSet::from_ranges(self.columns.iter().filter(|column| column.field == *field).flat_map(|column| &column.leaves)
                 .filter(|leaf| open.overlaps_range(leaf.rows.clone()))
                 .map(|leaf| leaf.rows.start.max(self.rows.start)..leaf.rows.end.min(self.rows.end))),
         };
@@ -307,8 +304,8 @@ impl Batch {
             self.columns.clear();
             return;
         }
-        let used = |field: usize, batch: &Self| shared.projection.iter().any(|other| other.0 == field)
-            || shared.conditions.iter().any(|condition| condition.fields().contains(&FieldOrdinal(field))
+        let used = |field: usize, batch: &Self| shared.projected.contains(&field)
+            || shared.conditions.iter().any(|condition| shared.takes(condition.id()).contains(&field)
                 && (condition.is_dynamic() || !batch.is_settled(shared, condition.id())));
         let mut decoded = std::mem::take(&mut self.decoded);
         decoded.retain(|decoded| used(decoded.field, self));
@@ -324,21 +321,25 @@ impl Batch {
         Ok(Outcome::Wait(self, waiter))
     }
 
+    fn columns(&mut self, columns: &[usize], rows: &RowSet, ctx: &mut ExecutionCtx) -> VortexResult<Vec<(usize, ArrayRef)>> {
+        columns.iter().map(|column| Ok((*column, self.column(*column, rows, ctx)?))).collect()
+    }
+
     /// One column for `rows`. Kept if they hold all of the candidates.
-    fn column(&mut self, field: FieldOrdinal, rows: &RowSet, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    fn column(&mut self, field: usize, rows: &RowSet, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let candidates = &self.known.candidates;
         let all = rows.len() >= candidates.len() && candidates.difference(rows).is_empty();
-        if let Some(decoded) = self.decoded.iter_mut().find(|decoded| decoded.field == field.0) {
+        if let Some(decoded) = self.decoded.iter_mut().find(|decoded| decoded.field == field) {
             if all {
                 decoded.keep(rows, ctx)?;
                 return Ok(decoded.array.clone());
             }
             return decoded.array.filter(decoded.rows.subset_positional_mask(rows));
         }
-        let column = self.columns.iter_mut().find(|column| column.field == field.0).ok_or_else(|| vortex_err!("internal: field {} was not demanded", field.0))?;
+        let column = self.columns.iter_mut().find(|column| column.field == field).ok_or_else(|| vortex_err!("internal: column {field} was not demanded"))?;
         let array = decode(&column.leaves, &self.rows, rows, ctx)?;
         if all {
-            self.decoded.push(Decoded { field: field.0, rows: rows.clone(), array: array.clone() });
+            self.decoded.push(Decoded { field: field, rows: rows.clone(), array: array.clone() });
             Slot::release(column.leaves.drain(..).map(|leaf| leaf.slot));
         }
         Ok(array)
@@ -353,6 +354,11 @@ impl Decoded {
         }
         Ok(())
     }
+}
+
+fn pick(columns: &[(usize, ArrayRef)], column: usize) -> VortexResult<ArrayRef> {
+    let array = columns.iter().find(|(other, _)| *other == column).map(|(_, array)| array.clone());
+    array.ok_or_else(|| vortex_err!("internal: column {column} was not decoded"))
 }
 
 /// Selected rows of consecutive leaves, one codec call for each run that shares a codec.
