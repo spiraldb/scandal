@@ -112,6 +112,8 @@ impl<const R: bool> super::Plan<R> {
 }
 
 impl Dictionary {
+    pub(crate) fn new(array: Arc<ArrayRef>) -> Self { Self { array, tests: Mutex::default() } }
+
     fn finish<R>(array: ArrayRef) -> VortexResult<Step<Self, R>> {
         // Keep the encoding supplied by the codec, including compressed Vortex values.
         let weight = array.nbytes() as usize;
