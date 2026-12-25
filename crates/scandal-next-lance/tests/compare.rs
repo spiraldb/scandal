@@ -63,7 +63,7 @@ fn new(disk: &Disk, filter: Option<&Expression>, projection: &[usize], link: Lin
     let filter = filter.map(|filter| filter.bind(&plan.dtype)).transpose()?;
     let query = Query {
         conditions: Arc::new(Conditions::compile(&plan.dtype, filter.as_ref(), session)?),
-        projection: projection.iter().map(|&field| FieldOrdinal(field)).collect(),
+        projection: projection.iter().map(|&field| FieldOrdinal(field).into()).collect(),
         ordered: true,
         limit: None,
     };

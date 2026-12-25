@@ -80,7 +80,7 @@ impl File {
         let fields = self.chunks(group);
         let (zones, values) = (Arc::clone(&fields), Arc::clone(&fields));
         // An unsupported column fails when it is read, not when it is asked for evidence.
-        let plan = Plan::structure(rows, self.footer.schema.vortex_dtype().clone(), Children::new(move |field| Ok(fields.field(field)?.plan)))
+        let plan = Plan::structure(rows, self.footer.schema.vortex_dtype().clone(), Children::new(move |field| Ok(fields.field(field)?.plan)), None, None)
             .with_evidence(Evidence::Zones(Arc::new(move |path| zones.field(root_field(path)?.0).ok()?.page_zones)))
             .with_evidence(Evidence::Values(Arc::new(move |path| values.field(root_field(path)?.0).ok()?.values)));
         Arc::new(plan)
@@ -119,8 +119,13 @@ impl Field {
         let chunk = Arc::new(Chunk::try_new(footer, group, leaves.start, dtype)?);
         let index = pages::index(&chunk)?;
         let page_zones = index.as_ref().map(|index| stats::pages(&chunk, FieldOrdinal(field), index)).transpose()?.flatten();
-        let mut plan = chunk.whole()?;
-        plan.refine = index.filter(|_| chunk.has_page_decoder()).map(|index| pages::refine(&chunk, &index));
+        let refine = index.filter(|_| chunk.has_page_decoder()).map(|index| pages::refine(&chunk, &index));
+        let plan = match (chunk.whole(), refine) {
+            (Ok(plan), Some(refine)) => plan.with_refine(refine),
+            // Too large for one read.
+            (Err(_), Some(refine)) => Plan::unopened(chunk.rows, chunk.dtype.clone(), refine),
+            (whole, None) => whole?,
+        };
         Ok(Self { plan: Arc::new(plan), page_zones, values: chunk.values() })
     }
 }

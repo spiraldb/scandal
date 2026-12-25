@@ -10,8 +10,9 @@ use bytes::Bytes;
 use scandal::compile::apply_bound_rebound;
 use scandal::plan::FieldOrdinal;
 use scandal_next::condition::Conditions;
-use scandal_next::plan::{AnyCell, Cell, Input, Inputs, Need, Plan, Span, Step};
-use scandal_next::scan::{Config, Lookahead, Progress, Query, Scan, Stats};
+use scandal_next::fields::Path;
+use scandal_next::plan::{AnyCell, Cell, Directory, Input, Inputs, Need, Plan, Span, Step};
+use scandal_next::scan::{Batch, Config, Lookahead, Progress, Query, Scan, Stats};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, StructArray as VortexStruct};
 use vortex_array::{IntoArray, VortexSessionExecute};
@@ -118,23 +119,26 @@ pub fn predicate(rng: &mut Rng, batch: &RecordBatch, session: &VortexSession, de
         return if rng.below(3) == 0 { or(sides.0, sides.1) } else { and(sides.0, sides.1) };
     }
     let field = rng.below(batch.num_columns());
-    let name = batch.schema().field(field).name().clone();
+    comparison(rng, col(batch.schema().field(field).name().clone()), batch.column(field), session)
+}
+
+/// Of a field with these values.
+pub fn comparison(rng: &mut Rng, field: Expression, values: &ArrayRef, session: &VortexSession) -> Expression {
     match rng.below(12) {
-        0 => return not(is_not_null(col(name))),
-        1 => return is_not_null(col(name)),
+        0 => return not(is_not_null(field)),
+        1 => return is_not_null(field),
         _ => {}
     }
-    let schema = batch.schema();
-    let field_type = Field::new("", schema.field(field).data_type().clone(), true);
-    let array = session.arrow().from_arrow_array(Arc::clone(batch.column(field)), &field_type).unwrap();
+    let field_type = Field::new("", values.data_type().clone(), true);
+    let array = session.arrow().from_arrow_array(Arc::clone(values), &field_type).unwrap();
     let mut ctx = session.create_execution_ctx();
     let values: Vec<_> = (0..20)
         .map(|_| array.execute_scalar(rng.below(array.len()), &mut ctx).unwrap())
         .filter(|value| !value.is_null())
         .collect();
-    let Some(value) = values.first() else { return is_not_null(col(name)) };
+    let Some(value) = values.first() else { return is_not_null(field) };
     let compare = rng.pick(&[eq as fn(_, _) -> _, not_eq, lt, lt_eq, gt, gt_eq]);
-    compare(col(name), lit(value.clone()))
+    compare(field, lit(value.clone()))
 }
 
 fn slice(file: &Bytes, span: Span) -> ByteBuffer {
@@ -168,14 +172,57 @@ pub fn scan(
     projection: &[usize],
     session: &VortexSession,
 ) -> VortexResult<(Vec<vortex_array::ArrayRef>, Stats)> {
+    scan_paths(rng, open, file, filter, projection.iter().map(|&field| FieldOrdinal(field).into()).collect(), session)
+}
+
+pub fn scan_paths(
+    rng: &mut Rng,
+    open: Open,
+    file: &Bytes,
+    filter: Option<&Expression>,
+    projection: Vec<Path>,
+    session: &VortexSession,
+) -> VortexResult<(Vec<vortex_array::ArrayRef>, Stats)> {
     let plan = resolve(open(0, file.len() as u64, session).erase().as_ref(), file)?;
     let plan = Arc::clone(plan.downcast_ref::<Arc<Plan>>().unwrap());
+    let (batches, stats) = run(rng, plan, std::slice::from_ref(file), filter, projection, None, session)?;
+    Ok((batches.into_iter().map(|batch| batch.array).collect(), stats))
+}
+
+/// Files whose footers only the scan reads. The type comes from the first one, as if from a catalog.
+#[allow(dead_code)]
+pub fn scan_directory(
+    rng: &mut Rng,
+    open: Open,
+    files: &[Bytes],
+    filter: Option<&Expression>,
+    projection: &[usize],
+    limit: Option<u64>,
+    session: &VortexSession,
+) -> VortexResult<(Vec<Batch>, Stats)> {
+    let first = resolve(open(0, files[0].len() as u64, session).erase().as_ref(), &files[0])?;
+    let dtype = first.downcast_ref::<Arc<Plan>>().unwrap().dtype.clone();
+    let cells = files.iter().enumerate().map(|(object, file)| open(object as u32, file.len() as u64, session)).collect();
+    let projection = projection.iter().map(|&field| FieldOrdinal(field).into()).collect();
+    run(rng, Arc::new(Directory::plan(dtype, cells)), files, filter, projection, limit, session)
+}
+
+/// In order. Reads are answered in any.
+fn run(
+    rng: &mut Rng,
+    plan: Arc<Plan>,
+    files: &[Bytes],
+    filter: Option<&Expression>,
+    projection: Vec<Path>,
+    limit: Option<u64>,
+    session: &VortexSession,
+) -> VortexResult<(Vec<Batch>, Stats)> {
     let filter = filter.map(|filter| filter.bind(&plan.dtype)).transpose()?;
     let query = Query {
         conditions: Arc::new(Conditions::compile(&plan.dtype, filter.as_ref(), session)?),
-        projection: projection.iter().map(|&field| FieldOrdinal(field)).collect(),
+        projection,
         ordered: true,
-        limit: None,
+        limit,
     };
     let lookahead = rng.pick(&[Lookahead::Adaptive, Lookahead::Fixed(0), Lookahead::Fixed(1 << 20)]);
     let config = Config { workers: 2, memory: 1 << 24, lookahead, clock: Arc::new(|| 0), link: scandal_next::scan::LinkEstimate::LOCAL_DISK };
@@ -185,7 +232,7 @@ pub fn scan(
     loop {
         let mut idle = false;
         match scan.step(&mut ctx)? {
-            Progress::Batch(batch) => batches.push(batch.array),
+            Progress::Batch(batch) => batches.push(batch),
             Progress::Continue => {}
             Progress::Idle => idle = true,
             Progress::Done => return Ok((batches, scan.stats())),
@@ -196,13 +243,13 @@ pub fn scan(
         }
         while !flying.is_empty() && (idle || rng.below(3) == 0) {
             let read = flying.swap_remove(rng.below(flying.len()));
-            scan.complete(read.id, Ok(slice(file, read.span)));
+            scan.complete(read.id, Ok(slice(&files[read.span.object as usize], read.span)));
             idle = false;
         }
     }
 }
 
-fn arrow(array: vortex_array::ArrayRef, session: &VortexSession) -> ArrayRef {
+pub fn arrow(array: vortex_array::ArrayRef, session: &VortexSession) -> ArrayRef {
     let schema = session.arrow().to_arrow_schema(array.dtype()).unwrap();
     let target = Field::new("", DataType::Struct(schema.fields().clone()), false);
     array.execute_arrow(Some(&target), &mut session.create_execution_ctx()).unwrap()

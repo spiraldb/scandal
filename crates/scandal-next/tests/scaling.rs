@@ -67,7 +67,7 @@ fn plan(group: u64, page: u64) -> Arc<Plan> {
             });
             Ok(Arc::new(Plan::concat(int(), ends(group, page), pages)))
         });
-        Ok(Arc::new(Plan::structure(group, root(), fields)))
+        Ok(Arc::new(Plan::structure(group, root(), fields, None, None)))
     });
     Arc::new(Plan::concat(root(), ends(ROWS, group), groups))
 }
@@ -130,7 +130,7 @@ fn scan(plan: &Arc<Plan>, data: &Arc<Vec<ByteBuffer>>, threads: usize, host: Hos
     };
     let query = Query {
         conditions: Arc::new(Conditions::compile(&root(), None, &session).unwrap()),
-        projection: (0..COLUMNS).map(FieldOrdinal).collect(),
+        projection: (0..COLUMNS).map(|field| FieldOrdinal(field).into()).collect(),
         ordered: host == Host::Ordered,
         limit: None,
     };

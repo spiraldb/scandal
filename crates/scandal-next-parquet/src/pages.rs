@@ -1,5 +1,6 @@
 //! The offset index, and a chunk as one leaf per page.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use parquet::file::page_index::index_reader::decode_offset_index;
@@ -14,6 +15,12 @@ use crate::chunk::Chunk;
 pub(crate) struct PageIndex {
     pub offsets: OffsetIndexMetaData,
     pub row_ends: Arc<[u64]>,
+}
+
+impl PageIndex {
+    pub fn rows(&self, page: usize) -> Range<u64> {
+        page.checked_sub(1).map_or(0, |before| self.row_ends[before])..self.row_ends[page]
+    }
 }
 
 /// None if the chunk has no offset index.
@@ -41,22 +48,20 @@ pub(crate) fn refine(chunk: &Arc<Chunk>, index: &Cell<PageIndex>) -> Cell<Arc<Pl
         let index = inputs.value::<PageIndex>(0);
         // Some writers do not mention the dictionary in the footer. It fills the gap at the front.
         let first = index.offsets.page_locations()[0].offset as u64;
-        let chunk = match chunk.dictionary_before(first) {
-            Some(chunk) => Arc::new(chunk?),
-            None => Arc::clone(&chunk),
-        };
+        let mut chunk = chunk.dictionary_before(first).transpose()?.unwrap_or_else(|| Chunk::clone(&chunk));
+        chunk.pages = Some(Arc::clone(&index));
         let weight = index.row_ends.len() * size_of::<(u64, u64, u64)>();
-        Ok(Step::Ready(Arc::new(paged(chunk, index)), weight))
+        Ok(Step::Ready(Arc::new(paged(Arc::new(chunk), index)), weight))
     })
 }
 
 fn paged(chunk: Arc<Chunk>, index: Arc<PageIndex>) -> Plan {
     let (dtype, row_ends) = (chunk.dtype.clone(), Arc::clone(&index.row_ends));
     let pages = Children::new(move |page| {
-        let start = page.checked_sub(1).map_or(0, |before| index.row_ends[before]);
+        let rows = index.rows(page);
         let at = &index.offsets.page_locations()[page];
         let bytes = at.offset as u64..at.offset as u64 + at.compressed_page_size as u64;
-        chunk.page(page as u32, index.row_ends[page] - start, &bytes).map(Arc::new)
+        chunk.page(page as u32, rows.end - rows.start, &bytes).map(Arc::new)
     });
     Plan::concat(dtype, row_ends, pages)
 }

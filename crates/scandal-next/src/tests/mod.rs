@@ -3,6 +3,7 @@
 mod cost;
 mod faults;
 mod host;
+mod nested;
 #[cfg(all(loom, feature = "loom"))]
 mod models;
 mod pruning;
@@ -27,6 +28,7 @@ use vortex_functions::expr::dynamic;
 use vortex_session::VortexSession;
 
 use crate::condition::{Conditions, Zone, ZoneTable};
+use crate::fields::Path;
 use crate::plan::*;
 use crate::scan::*;
 
@@ -86,7 +88,7 @@ fn leaf(codec: &Arc<dyn Codec>, field: usize, start: u64, rows: u64) -> Plan {
 
 fn structure(fields: Vec<Plan>) -> Plan {
     let (rows, dtype) = (fields[0].rows, root(fields.len()));
-    Plan::structure(rows, dtype, Children::resident(fields.into_iter().map(Arc::new).collect()))
+    Plan::structure(rows, dtype, Children::resident(fields.into_iter().map(Arc::new).collect()), None, None)
 }
 
 fn deleting(mut plan: Plan, cell: Cell<RowSet>) -> Plan {
@@ -181,9 +183,15 @@ impl Default for Setup {
 }
 
 fn open(plan: Plan, setup: Setup) -> Scan {
+    let projection = setup.projection.iter().map(|field| FieldOrdinal(*field).into()).collect();
+    open_paths(plan, setup, projection)
+}
+
+/// With this projection in place of the one in `setup`.
+fn open_paths(plan: Plan, setup: Setup, projection: Vec<Path>) -> Scan {
     let filter = setup.filter.map(|filter| filter.bind(&plan.dtype).unwrap());
     let conditions = Arc::new(Conditions::compile(&plan.dtype, filter.as_ref(), &session()).unwrap());
-    let query = Query { conditions, projection: setup.projection.into_iter().map(FieldOrdinal).collect(), ordered: setup.ordered, limit: setup.limit };
+    let query = Query { conditions, projection, ordered: setup.ordered, limit: setup.limit };
     let start = std::time::Instant::now();
     let clock = Arc::new(move || if setup.frozen { 0 } else { start.elapsed().as_nanos() as u64 });
     Scan::open(Arc::new(plan), query, Config { workers: setup.workers, memory: setup.memory, lookahead: setup.lookahead, clock, link: setup.link }).unwrap()
@@ -284,7 +292,7 @@ fn refines_unopened_files_and_coarse_leaves() {
                 chunk.refine = Some(Cell::new(vec![Need::Bytes(index)], move |_| Ok(Step::Ready(Arc::new(pages(&codec, field, start, 1000, 50, false)), 8))));
                 Arc::new(chunk)
             }).collect();
-            Ok(Step::Ready(Arc::new(Plan::structure(1000, root(3), Children::resident(fields))), 4))
+            Ok(Step::Ready(Arc::new(Plan::structure(1000, root(3), Children::resident(fields), None, None)), 4))
         });
         Plan::unopened(1000, root(3), refine)
     };

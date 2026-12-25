@@ -11,7 +11,7 @@ use vortex_layout::LayoutRef;
 use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::layouts::dict::Dict;
 use vortex_layout::layouts::flat::Flat;
-use vortex_layout::layouts::struct_::Struct;
+use vortex_layout::layouts::struct_::{Struct, StructLayout};
 use vortex_layout::layouts::zoned::{LegacyStats, Zoned};
 
 use crate::file::{File, Segment};
@@ -47,6 +47,10 @@ impl Column {
         }
         if layout.is::<Zoned>() {
             let plan = self.plan(&child(layout, 0)?)?;
+            // Below a dictionary it is about the codes.
+            if self.dictionary.is_some() {
+                return Ok(plan);
+            }
             let Some(zones) = stats::zones(&self.file, layout)? else { return Ok(plan) };
             return Ok(plan.with_evidence(Evidence::Zones(Arc::new(move |path| path.is_empty().then(|| zones.clone())))));
         }
@@ -60,9 +64,31 @@ impl Column {
             return Ok(plan.with_evidence(Evidence::Values(Arc::new(move |path| path.is_empty().then(|| values.clone())))));
         }
         if layout.is::<Struct>() {
-            vortex_bail!("a nested struct layout is not supported");
+            return Self::structure(&self.file, layout);
         }
         vortex_bail!("a {} layout is not supported here", layout.encoding_id())
+    }
+
+    /// Of a struct layout. A field that is not supported fails when it is read.
+    pub fn structure(file: &Arc<File>, layout: &LayoutRef) -> VortexResult<Plan> {
+        let part = |file: &Arc<File>, layout: LayoutRef| Self::new(file, &layout).plan(&layout);
+        let validity = layout.slot(0)?.map(|validity| part(file, validity)).transpose()?;
+        let dtype = layout.dtype().clone();
+        let names = dtype.as_struct_fields().names().clone();
+        // Cells must be the same on every visit.
+        let kept: Box<[OnceLock<Arc<Plan>>]> = names.iter().map(|_| OnceLock::new()).collect();
+        let (file, columns) = (Arc::clone(file), Arc::clone(layout));
+        let fields = Children::new(move |field| {
+            let at = kept.get(field).ok_or_else(|| vortex_err!("no field {field}"))?;
+            if let Some(plan) = at.get() {
+                return Ok(Arc::clone(plan));
+            }
+            let plan = child(&columns, StructLayout::field_slot(field)).and_then(|layout| part(&file, layout));
+            let plan = plan.map_err(|e| e.with_context(format!("Vortex column {}", names[field])))?;
+            // Whoever was first wins, so that everybody sees the same cells.
+            Ok(Arc::clone(at.get_or_init(|| Arc::new(plan))))
+        });
+        Ok(Plan::structure(layout.row_count(), dtype, fields, validity.map(Arc::new), None))
     }
 
     fn chunks(&self, layout: &LayoutRef) -> Plan {
@@ -93,6 +119,9 @@ impl Column {
     }
 
     fn leaf(&self, codec: &Arc<dyn Codec>, part: usize, layout: &LayoutRef) -> VortexResult<Plan> {
+        if self.dtype.is_struct() {
+            vortex_bail!("a struct in a flat layout is not supported");
+        }
         let mut inputs = smallvec![];
         if let Segment::Away(bytes) = self.file.segment(layout.as_::<Flat>().segment_id())? {
             inputs.push(bytes);

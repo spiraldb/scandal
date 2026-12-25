@@ -39,7 +39,7 @@ impl World {
         let codec: Arc<dyn Codec> = Arc::clone(&self.codec) as _;
         let shape = Some(Shape::Leaf(Leaf { part, inputs, likely: smallvec![], codec }));
         let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-        Slot::leaf(&self.reads, &Arc::new(Plan { rows: 4, dtype, shape, evidence: vec![], refine: None, deletes: None })).0
+        Slot::leaf(&self.reads, &Arc::new(Plan { rows: 4, dtype, shape, evidence: vec![], refine: None })).0
     }
 
     /// Asks for a slot without waiting for it.
@@ -225,7 +225,8 @@ fn loom_an_idle_check_sees_a_read_that_is_on_its_way() {
 /// It stops after one batch until another notification is pending.
 #[test]
 fn loom_delivery_renews_merged_wakes() {
-    model(|| {
+    // A step of a whole scan needs more stack than Loom's main thread has.
+    model(|| thread::Builder::new().stack_size(1 << 20).spawn(|| {
         let (scan, pending, read) = super::host::merging_host();
         let io = Arc::clone(&scan);
         let complete = thread::spawn(move || io.complete(read.id, Ok(super::answer(read))));
@@ -241,5 +242,5 @@ fn loom_delivery_renews_merged_wakes() {
             deliver();
         }
         assert!(*pending.lock());
-    });
+    }).unwrap().join().unwrap());
 }

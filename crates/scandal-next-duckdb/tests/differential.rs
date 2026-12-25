@@ -193,7 +193,7 @@ fn scan(rng: &mut Rng, file: &Bytes, filter: Option<&Expression>, projection: &[
     let filter = filter.map(|filter| filter.bind(&plan.dtype)).transpose()?;
     let query = Query {
         conditions: Arc::new(Conditions::compile(&plan.dtype, filter.as_ref(), session)?),
-        projection: projection.iter().map(|&field| FieldOrdinal(field)).collect(),
+        projection: projection.iter().map(|&field| FieldOrdinal(field).into()).collect(),
         ordered: true,
         limit: None,
     };
@@ -335,6 +335,33 @@ fn metadata_is_read_only_for_what_is_asked() {
     assert!(blocks(one) <= 2 * row_ends.len() as u64, "one column needs the metadata of others");
     let kept = scan(&mut Rng(0), &file, None, &[7], &session).unwrap().batches.iter().map(|batch| batch.len()).sum::<usize>();
     assert_eq!(kept, 10_240);
+}
+
+#[test]
+fn commits_outside_the_file_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("f.duckdb");
+    let check = || {
+        scandal_next_duckdb::wal_paths(path.to_str().unwrap()).iter().try_for_each(|wal| {
+            scandal_next_duckdb::ensure_checkpointed(wal, std::fs::metadata(wal).map_or(0, |found| found.len()))
+        })
+    };
+    let session = scandal::session::new_scan_session();
+    let rows = || {
+        let file = Bytes::from(std::fs::read(&path).unwrap());
+        scan(&mut Rng(0), &file, None, &[0], &session).unwrap().batches.iter().map(|batch| batch.len()).sum::<usize>()
+    };
+    let sql = "ATTACH 'f.duckdb' AS f; CREATE TABLE f.t AS SELECT i FROM range(10) t(i); CHECKPOINT f;
+         PRAGMA disable_checkpoint_on_shutdown; INSERT INTO f.t VALUES (10);";
+    duckdb(dir.path(), sql);
+    // The file alone looks complete.
+    assert_eq!(rows(), 10);
+    let error = check().unwrap_err().to_string();
+    assert!(error.contains("f.duckdb.wal"), "{error}");
+    duckdb(dir.path(), "ATTACH 'f.duckdb' AS f; CHECKPOINT f;");
+    check().unwrap();
+    assert_eq!(rows(), 11);
+    assert_eq!(scandal_next_duckdb::wal_paths("s3://b/f?v=1")[0], "s3://b/f.wal?v=1");
 }
 
 #[test]

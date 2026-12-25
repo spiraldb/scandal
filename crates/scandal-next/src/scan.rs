@@ -8,7 +8,6 @@ use std::sync::{Arc, OnceLock};
 use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::FxHashSet;
 use scandal::kernel::RowSet;
-use scandal::plan::FieldOrdinal;
 use vortex_array::dtype::{DType, FieldNames};
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
@@ -19,6 +18,7 @@ use crate::batch;
 use crate::condition::{ConditionId, Conditions};
 use crate::evidence::Recheck;
 use crate::explore::Explore;
+use crate::fields::{Column, Field, Path};
 use crate::known::Known;
 use crate::ledger::Ledger;
 use crate::plan::{Leaf, Need, Plan, Span};
@@ -30,8 +30,9 @@ use crate::resolve::Wave;
 
 pub struct Query {
     pub conditions: Arc<Conditions>,
-    /// Output columns, as ordinals of the root struct.
-    pub projection: Vec<FieldOrdinal>,
+    /// Output columns. A nested field is named after its last step, and is null wherever a struct
+    /// around it is.
+    pub projection: Vec<Path>,
     pub ordered: bool,
     pub limit: Option<u64>,
 }
@@ -144,10 +145,14 @@ pub(crate) struct Shared {
     /// Conditions that rows must pass. A dynamic condition is one only if it may guard another.
     required: Vec<bool>,
     pub has_dynamic: bool,
-    pub projection: Vec<FieldOrdinal>,
-    /// Projected fields and those of required conditions, ascending.
-    pub demanded: Vec<FieldOrdinal>,
-    pub names: FieldNames,
+    pub projection: Vec<Field>,
+    /// One partial root struct per condition.
+    inputs: Vec<Field>,
+    pub columns: Vec<Column>,
+    /// Columns of projected fields.
+    pub projected: Vec<usize>,
+    /// The same with those of required conditions, ascending.
+    pub demanded: Vec<usize>,
     pub output_names: FieldNames,
     pub clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     workers: usize,
@@ -249,18 +254,27 @@ enum Claim {
 type Dropped = Vec<Entry>;
 
 impl Scan {
+    #[cfg(test)]
+    pub(crate) fn ledger(&self) -> &Ledger { &self.0.ledger }
     pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Self> {
-        let DType::Struct(schema, nullability) = &plan.dtype else { vortex_bail!("a scan needs a struct root") };
+        let DType::Struct(_, nullability) = &plan.dtype else { vortex_bail!("a scan needs a struct root") };
         vortex_ensure!(!bool::from(*nullability), "a nullable root struct is not supported yet");
         let conditions = query.conditions;
+        vortex_ensure!(conditions.iter().all(|c| c.root_dtype() == &plan.dtype), "filter is bound to a different root dtype");
         let guards = conditions.iter().filter(|c| !c.is_dynamic()).map(|c| c.must_follow().end).max().unwrap_or(0);
         let required: Vec<_> = conditions.iter().map(|c| !c.is_dynamic() || c.id().0 < guards).collect();
-        let mut demanded = query.projection.clone();
-        demanded.extend(conditions.iter().zip(&required).filter(|(_, required)| **required).flat_map(|(c, _)| c.fields()));
+        let mut columns = vec![];
+        vortex_ensure!(query.projection.iter().all(|path| !path.is_empty()), "the root itself is not a field");
+        let projection = query.projection.iter().map(|path| Field::new(&plan.dtype, path, &mut columns)).collect::<VortexResult<Vec<_>>>()?;
+        let mut projected: Vec<_> = projection.iter().flat_map(|field| &field.columns).copied().collect();
+        projected.sort_unstable();
+        projected.dedup();
+        let inputs: Vec<_> = conditions.iter().map(|c| Field::input(&plan.dtype, c.fields(), c.validity_only(), &mut columns)).collect();
+        let mut demanded = projected.clone();
+        demanded.extend(inputs.iter().zip(&required).filter(|(_, required)| **required).flat_map(|(input, _)| &input.columns));
         demanded.sort_unstable();
         demanded.dedup();
-        vortex_ensure!(demanded.last().is_none_or(|field| field.0 < schema.nfields()), "projection of an unknown field");
-        let names = schema.names().clone();
+        let output_names = projection.iter().map(|field| field.name(&plan.dtype)).collect::<VortexResult<_>>()?;
         let remaining = query.limit.unwrap_or(u64::MAX);
         let rows = plan.rows;
         let mut state = State {
@@ -286,10 +300,12 @@ impl Scan {
             has_dynamic: conditions.iter().any(|c| c.is_dynamic()),
             conditions,
             required,
-            output_names: query.projection.iter().map(|field| names[field.0].clone()).collect(),
-            projection: query.projection,
+            output_names,
+            projection,
+            inputs,
+            columns,
+            projected,
             demanded,
-            names,
             clock: config.clock,
             workers: config.workers.max(1),
             memory: config.memory,
@@ -442,11 +458,14 @@ impl Grant {
 }
 
 impl Shared {
-    /// Whether a condition that all rows must pass reads the field.
+    /// Whether a condition that all rows must pass reads the column.
     pub fn first_reads(&self, id: ConditionId, field: usize) -> bool {
-        self.must_run(id) && self.conditions.get(id).fields().contains(&FieldOrdinal(field))
+        self.must_run(id) && self.takes(id).contains(&field)
     }
     pub fn must_run(&self, id: ConditionId) -> bool { self.required[id.0 as usize] }
+    pub fn input(&self, id: ConditionId) -> &Field { &self.inputs[id.0 as usize] }
+    /// Columns of the fields of a condition.
+    pub fn takes(&self, id: ConditionId) -> &[usize] { &self.input(id).columns }
     pub fn epoch(&self) -> u64 { if self.has_dynamic { self.conditions.iter().map(|c| c.generation()).sum() } else { 0 } }
     pub fn visited(&self) { self.nodes.fetch_add(1, Relaxed); }
     pub fn batch_rows(&self) -> u64 { self.expect_rows(self.batch_rows.load(Relaxed)) }
@@ -472,7 +491,7 @@ impl Shared {
     /// Rows that yield so many bytes, but no more than one task explores.
     pub fn region_rows(&self, bytes: usize) -> u64 {
         let most = BATCH_ROWS * REGION_BATCHES as u64;
-        let row_bytes = self.ledger.bytes_per_row(self.demanded.iter().map(|field| field.0)).unwrap_or(0.0);
+        let row_bytes = self.ledger.bytes_per_row(self.demanded.iter().copied()).unwrap_or(0.0);
         ((bytes as f64 / row_bytes) as u64).clamp(1, most)
     }
 

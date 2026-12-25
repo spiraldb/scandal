@@ -34,39 +34,41 @@ struct Workload {
     memory: usize,
 }
 
-struct Shape {
-    files: usize,
-    groups: usize,
-    pages: usize,
-    page_rows: usize,
-    open: bool,
+pub struct Shape {
+    pub files: usize,
+    pub groups: usize,
+    pub pages: usize,
+    pub page_rows: usize,
+    pub open: bool,
+    pub layout: Layout,
     /// Columns that nothing filters on are one leaf a group, with an index to refine it by.
-    refine: bool,
+    pub refine: bool,
     /// Bytes per page of each column.
-    pads: [u64; 6],
+    pub pads: [u64; 6],
 }
 
-fn build(seed: u64, shape: Shape, mut cell: impl FnMut(&mut Rng, usize, usize) -> V) -> (Table, Toy) {
+pub fn build(seed: u64, shape: Shape, mut cell: impl FnMut(&mut Rng, usize, usize) -> V) -> (Table, Toy) {
     let mut rng = Rng::new(seed);
     let group_rows = shape.pages * shape.page_rows;
     let rows = shape.files * shape.groups * group_rows;
-    let columns = (0..6).map(|f| (0..rows).map(|r| Some(cell(&mut rng, f, r))).collect()).collect();
-    let table = Table { rows, columns };
+    let columns = (0..COLUMNS).map(|f| (0..rows).map(|r| Some(if f <= P { cell(&mut rng, f, r) } else { any_value(&mut rng, f) })).collect()).collect();
+    let table = Table { rows, columns, null_roots: None };
     let options = Options {
         file_rows: vec![shape.groups * group_rows; shape.files],
+        layout: shape.layout,
         open: vec![shape.open; shape.files],
         group_rows,
         even_groups: true,
-        columns: std::array::from_fn(|field| ColumnOptions {
-            paging: if shape.refine && field != A { Paging::Refine } else { Paging::Pages },
+        columns: std::array::from_fn(|f| ColumnOptions {
+            paging: if shape.refine && f != A { Paging::Refine } else { Paging::Pages },
             dict: Dict::None,
             values: Offered::Nowhere,
             superset: false,
             page_rows: shape.page_rows,
             even: true,
-            group_zones: Place::Resident,
-            page_zones: Place::Resident,
-            pad: shape.pads[field],
+            group_zones: if f < LEAVES { Place::Resident } else { Place::Absent },
+            page_zones: if f < LEAVES { Place::Resident } else { Place::Absent },
+            pad: shape.pads.get(f).copied().unwrap_or(0),
         }),
         deletes: Place::Absent,
         deletes_on_groups: false,
@@ -79,7 +81,7 @@ fn build(seed: u64, shape: Shape, mut cell: impl FnMut(&mut Rng, usize, usize) -
     (table, toy)
 }
 
-fn cell(rng: &mut Rng, field: usize, row: usize) -> V {
+pub fn cell(rng: &mut Rng, field: usize, row: usize) -> V {
     match field {
         ID => V::I(id(row)),
         A => V::I(rng.below(1000) as i64),
@@ -102,7 +104,7 @@ fn wide_filter(seed: u64) -> Vec<Workload> {
         filter: Some(Pred::Cmp(A, CompareOperator::Eq, V::I(2500))),
         projection: vec![ID, B, F, S, P],
         memory: 256 << 20,
-        ..base("wide filter", build(seed, Shape { files: 8, groups: 8, pages: 16, page_rows: 50, open: true, refine: false, pads }, rare))
+        ..base("wide filter", build(seed, Shape { files: 8, groups: 8, pages: 16, page_rows: 50, open: true, layout: Layout::Exact, refine: false, pads }, rare))
     }]
 }
 
@@ -115,7 +117,7 @@ fn lookup(seed: u64) -> Vec<Workload> {
         Workload {
             filter: Some(Pred::Cmp(A, CompareOperator::Eq, V::I(2 * (10_000 + 25 + 50 * (seed as i64 % 100)) + off))),
             projection: vec![ID, P],
-            ..base(name, build(seed, Shape { files: 8, groups: 4, pages: 16, page_rows: 50, open: true, refine: false, pads }, clustered))
+            ..base(name, build(seed, Shape { files: 8, groups: 4, pages: 16, page_rows: 50, open: true, layout: Layout::Exact, refine: false, pads }, clustered))
         }
     }).into()
 }
@@ -128,7 +130,7 @@ fn refined(seed: u64) -> Vec<Workload> {
         Workload {
             filter: Some(Pred::Cmp(A, CompareOperator::Eq, V::I(value))),
             projection: vec![ID, P],
-            ..base(name, build(seed, Shape { files: 8, groups: 4, pages, page_rows: 50, open: true, refine: true, pads }, cell))
+            ..base(name, build(seed, Shape { files: 8, groups: 4, pages, page_rows: 50, open: true, layout: Layout::Exact, refine: true, pads }, cell))
         }
     }).into()
 }
@@ -136,7 +138,7 @@ fn refined(seed: u64) -> Vec<Workload> {
 fn workloads(seed: u64) -> Vec<Workload> {
     let even = [64 * KB; 6];
     let wide = [64 * KB, 64 * KB, 64 * KB, 64 * KB, 64 * KB, 512 * KB];
-    let shape = |pads| Shape { files: 8, groups: 4, pages: 16, page_rows: 50, open: true, refine: false, pads };
+    let shape = |pads| Shape { files: 8, groups: 4, pages: 16, page_rows: 50, open: true, layout: Layout::Exact, refine: false, pads };
     vec![
         base("full scan", build(seed, shape(wide), cell)),
         Workload {
@@ -157,7 +159,7 @@ fn workloads(seed: u64) -> Vec<Workload> {
             projection: vec![ID, P],
             ..base("tightening top k", build(seed, shape(wide), cell))
         },
-        base("many small files", build(seed, Shape { files: 300, groups: 1, pages: 2, page_rows: 50, open: false, refine: false, pads: even }, cell)),
+        base("many small files", build(seed, Shape { files: 300, groups: 1, pages: 2, page_rows: 50, open: false, layout: Layout::Exact, refine: false, pads: even }, cell)),
     ]
 }
 
@@ -203,7 +205,7 @@ fn measure(w: &Workload, profile: Profile, setting: Setting, seed: u64) -> Resul
     let engine = {
         let query = Query {
             conditions,
-            projection: w.projection.iter().map(|&f| FieldOrdinal(f)).collect(),
+            projection: w.projection.iter().map(|&f| FieldOrdinal(f).into()).collect(),
             ordered: w.ordered,
             limit: w.limit,
         };
