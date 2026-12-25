@@ -1,67 +1,47 @@
 //! An expensive expression over fixed-width values, with constant-code
 //! batches so the result can be recorded as one run per batch.
-use std::ops::Range;
-
-use super::{Facts, Script, script::*};
-use scandal_next_core::seam::{Step, Value, Work, ExprId, Generation};
-use super::{Check, Log, Rng, Trial, shape, shuffle};
+use super::{*, script::*};
+use scandal_next_core::seam::{Step, Value, ExprId, Generation};
 
 const PACKET: usize = 1 << 16;
 
-#[derive(Debug, PartialEq)]
-pub(super) enum Call {
-    Entries(Range<usize>),
-    Batch(usize),
+#[derive(Debug, PartialEq, Clone, PartialOrd, Eq, Ord)]
+pub(super) enum Call { Entries(usize, usize), Batch(usize) }
+
+fn requests(seed: u64, delta: i32) -> (usize, [(usize, usize); 5]) {
+    let n = PACKET + 1 + Rng(seed).pick(PACKET);
+    let rows = n.checked_add_signed(delta as isize).unwrap();
+    let codes = [n - 1, 0, PACKET - 1, n - 1, PACKET];
+    (n, std::array::from_fn(|i| (codes[i], (i+1)*rows/5 - i*rows/5)))
 }
 
-struct Requests {
-    entries: usize,
-    batches: Vec<(usize, usize)>, // code, count
-    order: Vec<usize>,
-}
-
-impl Requests {
-    fn new(seed: u64, delta: i32) -> Self {
-        let mut rng = Rng(seed);
-        let entries = PACKET + 1 + rng.pick(PACKET);
-        let rows = entries.checked_add_signed(delta as isize).unwrap();
-        let codes = [entries - 1, 0, PACKET - 1, entries - 1, PACKET];
-        let mut order: Vec<_> = (0..codes.len()).collect();
-        shuffle(&mut order, seed);
-        let batches = codes.into_iter().enumerate().map(|(i, code)| {
-            (code, (i + 1) * rows / codes.len() - i * rows / codes.len())
-        }).collect();
-        Self { entries, batches, order }
-    }
-}
-
-fn expression(entry: usize) -> u64 {
-    3 * entry as u64 + 7
-}
+fn expression(entry: usize) -> u64 { 3 * entry as u64 + 7 }
 
 impl Script {
     pub(super) fn values(&self, f: &mut Facts) -> u64 {
         let node = root();
         if let Trial::Expression(delta) = self.trial {
-            let req = Requests::new(self.seed, delta);
-            let n = req.batches.iter().map(|b| b.1).sum::<usize>();
-            let shared = n >= req.entries;
+            let (entries, batches) = requests(self.seed, delta);
+            let n = batches.iter().map(|b| b.1).sum::<usize>();
+            let shared = n >= entries;
             let values = node.child(1);
-            let tables = (0..req.entries).step_by(PACKET).map(|start| {
-                let end = (start + PACKET).min(req.entries);
+            let tables = (0..entries).step_by(PACKET).map(|start| {
+                let end = (start + PACKET).min(entries);
                 let trace = self.trace.clone();
-                slot(Work::Eval(values.id().clone(), ExprId(0), Generation(0)), start as u64..end as u64,
+                slot(Work::Eval(values.id(), ExprId(0), Generation(0)), start as u64..end as u64,
                     &[], vec![], move |_| {
-                        trace.lock().unwrap().evaluations.push(Call::Entries(start..end));
+                        trace.lock().unwrap().evaluations.push(Call::Entries(start, end));
                         Ok(Step::Ready(Value::new((start..end).map(expression).collect::<Vec<_>>()), 0))
                     })
             }).collect();
             f.enter(0, &values, 0..n as u64, tables);
             let mut tail = Facts::new();
             let mut end = n as u64;
-            for &batch in req.order.iter().rev() {
+            let mut order = [0, 1, 2, 3, 4];
+            shuffle(&mut order, self.seed);
+            for batch in order.into_iter().rev() {
                 let mut part = Facts::new();
-                let (code, count) = req.batches[batch];
+                let (code, count) = batches[batch];
                 let rows = end-count as u64..end;
                 let inputs = if shared { vec![(0, (code/PACKET) as u32)] } else { vec![] };
                 let trace = self.trace.clone();
@@ -80,11 +60,7 @@ impl Script {
                 part.ask(at, 0..1);
                 part.finish((at, 0), rows.clone());
                 if end == n as u64 { tail = part; }
-                else {
-                    let mut split = Facts::new();
-                    split.cut(end, part, tail);
-                    tail = split;
-                }
+                else { tail = Facts::fork(end, part, tail); }
                 end = rows.start;
             }
             f.append(tail);
@@ -93,7 +69,7 @@ impl Script {
         let (n, cut) = shape(self.seed);
         let piece = |pass, key, input| {
             let log = self.trace.clone();
-            slot(Work::Cell(node.child(key as u32).declare()), 0..1, &[], vec![], move |_| {
+            slot(Work::Cell(node.child(key as u32).declare()), 0..1, &[], vec![(key as u32, 0..1)], move |_| {
                 log.lock().unwrap().rebuilt.push((pass, key));
                 Ok(Step::Ready(Value::new(expression(input)), 8))
             })
@@ -107,7 +83,12 @@ impl Script {
             if whole { slots.push(piece(rows.start, 1, cut as usize)); }
             let out = slots.len() as u32;
             slots.push(self.collect(rows.clone(), &[(i, 0), if whole { (i, 1) } else { (0, 0) }]));
+            if i == 2 {
+                slots[out as usize].spans.push((8, 0..1));
+                slots.push(slot(Work::Cell(node.declare()), 0..1, &[], vec![(9, 0..1)], |_| ready(1)));
+            }
             p.enter(i, &node.child(i as u32 + 1), rows.clone(), slots);
+            if i == 2 { p.gate(i, out+1); }
             if !whole { p.ask(0, 0..1); }
             p.ask(i, 0..out+1);
             p.finish((i, out), rows);
@@ -119,56 +100,31 @@ impl Script {
 }
 
 pub(super) fn check(t: Trial, seed: u64, log: &Log) -> Check {
-    if log.end != Some(Ok(())) {
-        return Err("scan stranded");
-    }
-    match t {
-        Trial::Expression(delta) => {
-            let requests = Requests::new(seed, delta);
-            let mut calls = log.evaluations.iter().collect::<Vec<_>>();
-            calls.sort_by_key(|call| match call {
-                Call::Entries(range) => range.start,
-                Call::Batch(batch) => *batch,
-            });
-            if delta < 0 {
-                if calls.len() != requests.batches.len()
-                    || calls.iter().enumerate().any(|(i, c)| **c != Call::Batch(i)) {
-                    return Err("expected one evaluation per batch");
-                }
-            } else if calls != [&Call::Entries(0..PACKET), &Call::Entries(PACKET..requests.entries)] {
-                return Err("missing or repeated dictionary range");
-            }
-            let mut seen = vec![false; requests.batches.len()];
-            if log.rows.len() != seen.len() || log.given.len() != seen.len() {
-                return Err("missing dictionary batch");
-            }
-            for (&(batch, count), &value) in log.rows.iter().zip(&log.given) {
-                let Some(&(code, rows)) = requests.batches.get(batch as usize) else {
-                    return Err("unknown dictionary batch");
-                };
-                if seen[batch as usize] || rows as u64 != count || value != expression(code) {
-                    return Err("wrong dictionary gather");
-                }
-                seen[batch as usize] = true;
-            }
+    require(log.end == Some(Ok(())), "scan stranded")?;
+    if let Expression(delta) = t {
+        let (entries, batches) = requests(seed, delta);
+        let mut calls = log.evaluations.clone();
+        calls.sort_unstable();
+        if delta < 0 {
+            require(calls.into_iter().eq((0..5).map(Call::Batch)), "expected one evaluation per batch")?;
+        } else {
+            require(calls == [Call::Entries(0, PACKET), Call::Entries(PACKET, entries)], "missing or repeated dictionary range")?;
         }
-        Trial::Remake(scope) => {
-            let (n, cut) = shape(seed);
-            let expected = [n, cut].map(|k| expression(k as usize));
-            let mut calls = log.rebuilt.clone();
-            calls.sort_unstable();
-            let mut expected_calls = vec![(0, 0), (0, 1), (1, 0)];
-            if scope {
-                expected_calls.push((1, 1));
-            }
-            if log.memory != [if scope { 0 } else { 8 }, 16] || calls != expected_calls {
-                return Err("wrong release or rebuild");
-            }
-            if log.given != expected.repeat(2) || log.rows != [(0, 1), (1, 1)] {
-                return Err("changed after rebuild");
-            }
-        }
-        _ => unreachable!(),
+        let mut actual: Vec<_> = log.rows.iter().copied().zip(log.given.iter().copied()).collect();
+        actual.sort_unstable();
+        let expected = batches.into_iter().enumerate().map(|(i, (code, n))| ((i as u64, n as u64), expression(code)));
+        return require(log.rows.len() == log.given.len() && expected.eq(actual), "wrong dictionary gather");
     }
-    Ok(())
+    let whole = t == Remake(true);
+    let (n, cut) = shape(seed);
+    let mut calls = log.rebuilt.clone();
+    calls.sort_unstable();
+    let mut expected = vec![(0, 0), (0, 1), (1, 0)];
+    if whole { expected.push((1, 1)); }
+    let reads = |v| log.reads.iter().filter(|r| r.0 == v).count();
+    // One byte per piece plus its eight-byte value. The second gate adds one resident byte.
+    require(reads(0) == 2 && reads(1) == 1 + usize::from(whole) && calls == expected &&
+        log.memory == [if whole { 0 } else { 9 }, 19], "wrong release or rebuild")?;
+    require(log.given == [n, cut].map(|k| expression(k as usize)).repeat(2) &&
+        log.rows == [(0, 1), (1, 1)], "changed after rebuild")
 }

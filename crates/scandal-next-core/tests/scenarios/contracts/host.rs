@@ -1,5 +1,6 @@
 //! Only the host sees the device, deliveries, credit and notifications.
 use super::*;
+use scandal_next_core::seam::Device;
 
 pub(super) type Trace = Arc<Mutex<Log>>;
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
@@ -15,6 +16,7 @@ pub(super) struct Rows(pub Vec<Range<u64>>);
 
 impl Rows {
     pub fn iter(&self) -> impl Iterator<Item = u64> + '_ { self.0.iter().cloned().flatten() }
+    pub fn mask(&self) -> u64 { self.iter().fold(0, |m, i| m | 1 << i) }
     pub fn bits(bits: u64) -> Self { Self::from_rows((0..64).filter(|i| bits & (1 << i) != 0)) }
     pub fn from_rows(rows: impl Iterator<Item = u64>) -> Self {
         let mut runs: Vec<Range<u64>> = vec![];
@@ -38,17 +40,15 @@ impl Selection for Rows {
 }
 
 pub(super) struct Config {
-    pub memory: usize,
-    pub flights: usize,
-    pub limit: Option<u64>,
-    pub link: (u64, u64),
+    pub workers: usize, pub memory: usize, pub flights: usize,
+    pub limit: Option<u64>, pub link: (u64, u64),
 }
 
-pub(super) trait Core<F: Frontier<Test>> {
-    type Read;
-    fn start(frontier: F, config: Config) -> Self;
-    fn turn(&mut self, reads: &mut Vec<(Span, Self::Read)>) -> bool;
-    fn land(&mut self, read: Self::Read, bytes: Result<Arc<[u8]>, u32>, elapsed_ns: u64);
+pub(super) trait Core {
+    fn start(frontier: Script, config: Config) -> Self;
+    /// One turn of this worker. Return false if idle. Submit with names still borrowed.
+    fn turn(&mut self, worker: usize, device: &mut impl Device) -> bool;
+    fn land(&mut self, read: Read, bytes: Result<Arc<[u8]>, u32>, elapsed_ns: u64);
     fn next(&mut self) -> Option<Result<Batch<Test>, Fault<Test>>>;
     fn done(&self) -> bool;
     fn memory(&self) -> usize;
@@ -57,59 +57,66 @@ pub(super) trait Core<F: Frontier<Test>> {
     fn prices(&self, drain: u64) -> (u64, u64);
 }
 
-pub(super) fn revision(s: &Span) -> u32 { u32::from_le_bytes(s.source.revision().try_into().unwrap()) }
+struct Disk<'a>(&'a mut Vec<(Read, u32)>, &'a Trace, Trial);
+impl Device for Disk<'_> {
+    fn submit<'n>(&mut self, reads: Vec<Read>, name: &'n dyn Fn(Source) -> Option<Name<'n>>) {
+        let mut log = self.1.lock().unwrap();
+        for read in reads {
+            let source = name(read.span.source).expect("unbound source");
+            assert_eq!((source.source(), source.object), (read.span.source, &b"file"[..]));
+            let v = u32::from_le_bytes(source.revision.try_into().unwrap());
+            if self.2 == Projection && v == 1 {
+                log.projection.extend(read.span.bytes.clone().map(selection::Event::Issue));
+            }
+            log.reads.push((v, read.span.bytes.clone()));
+            self.0.push((read, v));
+        }
+    }
+}
 
 impl Trial {
-    pub(super) fn run<C: Core<Script>>(self, seed: u64, inject: impl Fn(&mut C)) -> Log {
-        let first = self.scan(seed, &inject);
+    pub(super) fn run<C: Core>(self, seed: u64, workers: usize, fault: Plant) -> Log {
+        let first = self.scan::<C>(seed, workers, fault);
         if self != Twice { return first; }
-        let second = self.scan(seed, inject);
+        let second = self.scan::<C>(seed, workers, fault);
         assert_eq!(first.declarations, second.declarations, "reopening changed declaration identity");
         if self.check(seed, &first).is_err() { first } else { second }
     }
 
-    fn scan<C: Core<Script>>(self, seed: u64, inject: impl FnOnce(&mut C)) -> Log {
+    fn scan<C: Core>(self, seed: u64, workers: usize, fault: Plant) -> Log {
         let trace = Trace::default();
         let link = policy::link(seed);
-        let mut core = C::start(Script { trial: self, seed, trace: trace.clone() }, Config {
+        let mut core = C::start(Script { fault, trial: self, seed, trace: trace.clone() }, Config {
             memory: match self { Big | Retry(_) => 1, Pressure => 12, _ => usize::MAX },
             flights: if matches!(self, Close(false)) { 1 } else { 128 },
             limit: matches!(self, Failure(ErrorAt::BeyondLimit)).then_some(1),
-            link,
+            link, workers,
         });
-        inject(&mut core);
-        let mut air = vec![];
+        let mut turns: Vec<_> = (0..workers).collect();
+        let (mut idle, mut air) = (0, vec![]);
         let mut rng = Rng(seed);
-        let mut order = match self { Dictionary(_) | Join(_) | JoinTiming(_) => self.order(seed), _ => vec![] };
-        order.reverse();
+        let mut order = self.order(seed).into_iter();
         let mut step = 0;
-        for _ in 0..2048 {
-            let before = air.len();
-            let did = core.turn(&mut air);
+        for round in 0..2048 * workers {
+            if idle == 0 { shuffle(&mut turns, seed.wrapping_add(round as u64)); }
+            let did = core.turn(turns[idle], &mut Disk(&mut air, &trace, self));
             let mut log = trace.lock().unwrap();
-            for (s, _) in &air[before..] {
-                let v = revision(s);
-                if matches!(self, Projection) && v == 1 { log.projection.push(selection::Event::Issue(s.bytes.start)); }
-                log.reads.push((v, s.bytes.clone()));
-            }
-            let held = core.memory().checked_sub(air.iter().map(|(s, _)| s.len() as usize).sum::<usize>())
+            let held = core.memory().checked_sub(air.iter().map(|(r, _)| r.span.len() as usize).sum::<usize>())
                 .expect("outstanding device reads must stay charged");
-            match self {
-                Leave(_) | Pressure if log.memory.is_empty() && held == if matches!(self, Pressure) { 12 } else { 8 } =>
-                    log.memory.push(held),
-                Leave(_) | Pressure | Remake(_) if log.sample => {
-                    log.memory.push(held);
-                    log.sample = false;
-                }
-                _ => {}
-            }
+            if log.memory.is_empty() && matches!((self, held), (Pressure, 12) | (Leave(_), 8)) { log.memory.push(held); }
             while let Some(item) = core.next() {
                 if matches!(self, Big) { log.memory.push(held); }
                 match item {
                     Ok(batch) => match self {
                         Shrink(_) => {
-                            log.selected = Some(batch.rows.iter().fold(0, |m, i| m | 1 << i));
+                            log.selected = Some(batch.rows.mask());
                             log.rows.push((0, batch.rows.count()));
+                        }
+                        Last(empty) => {
+                            assert_eq!(batch.rows, Rows::all(0..u64::from(!empty)));
+                            assert_eq!(batch.value.downcast_ref::<u64>(), Some(&1));
+                            if !empty { log.rows.push((0, 1)); }
+                            log.given.push(1);
                         }
                         Positions => log.batches.push((batch.rows.iter().collect(), batch.value.downcast_ref::<Vec<u64>>().unwrap().clone())),
                         Projection => log.rows.extend(batch.rows.iter().map(|r| (r, 1))),
@@ -125,34 +132,37 @@ impl Trial {
                     Err(_) => log.end = Some(Err(99)),
                 }
             }
-            if did { continue; }
+            idle = if did { 0 } else { idle + 1 };
+            // Free landings can race turns. Timing and credit trials need a quiescent sample.
+            let race = matches!(self, Positions | Projection | Page(When::Before) | Overlap(When::Before));
+            if idle < workers && !(race && !air.is_empty() && rng.pick(2) == 0) { continue; }
+            idle = 0;
+            if matches!(self, Leave(_) | Pressure) && step == 0 { log.memory.push(held); }
+            if matches!(self, Remake(_)) && air.len() == 1 && air[0].1 >= 8 { log.memory.push(held); }
             if core.done() { log.end.get_or_insert(Ok(())); }
             if step == 0 {
                 log.issued_before_close = log.reads.len();
                 log.ended_before_landing = core.done();
-                log.refused = air.len() == 1 && revision(&air[0].0) == if matches!(self, Big) { 1 } else { 9 };
+                log.refused = air.len() == 1 && air[0].1 == if matches!(self, Big) { 1 } else { 9 };
                 if matches!(self, Retry(RetryOn::Memory)) { core.grant(9); step += 1; continue; }
             }
-            if matches!(self, Retry(RetryOn::Memory)) && step == 1 {
-                log.refused &= air.iter().any(|(s, _)| revision(s) == 1);
-            }
+            if self == Retry(RetryOn::Memory) && step == 1 { log.refused &= air.iter().any(|r| r.1 == 1); }
             if matches!(self, Unaided) && step < 2 { log.memory.push(held); }
             if matches!(self, FailedCharge) { log.memory.push(core.memory()); }
             if matches!(self, Rate(_)) && step > 0 { log.prices.push(core.prices(0).1); }
             if air.is_empty() || matches!(self, Last(_) | Failure(ErrorAt::Required)) && step > 0 { break; }
             let target = match self {
-                Failure(_) if step == 0 => Some(2),
-                Page(When::During) if step == 0 => Some(2),
+                Failure(_) | Page(When::During) if step == 0 => Some(2),
                 Overlap(When::During) if step == 0 => Some(9),
                 Unaided | Overlap(When::After) if step == 0 => Some(1),
-                Overlap(_) => None,
+                Remake(_) => air.iter().map(|r| r.1).min(),
                 Close(_) | Abandon | Last(_) => Some(step + 1),
                 Retry(RetryOn::Memory) if step == 1 => Some(1),
-                _ => order.pop(),
+                _ => order.next(),
             };
-            let i = target.and_then(|v| air.iter().position(|(s, _)| revision(s) == v)).unwrap_or_else(|| rng.pick(air.len()));
-            let (s, read) = air.remove(i);
-            let v = revision(&s);
+            let i = target.and_then(|v| air.iter().position(|r| r.1 == v)).unwrap_or_else(|| rng.pick(air.len()));
+            let (read, v) = air.remove(i);
+            let s = &read.span;
             let bytes = match self {
                 Failure(_) | FailedCharge if v == 2 => Err(42),
                 Rate(_) => Ok(vec![0; s.len() as usize].into()),
@@ -165,6 +175,8 @@ impl Trial {
             step += 1;
         }
         let mut log = std::mem::take(&mut *trace.lock().unwrap());
+        if matches!(self, Last(_)) { assert_eq!(log.given, [1], "seed={seed} lost closed batch"); }
+        log.parts.sort_unstable();
         log.wakes = core.wakes();
         if matches!(self, RoundTrip) { log.prices = [link.1 / 4, link.1 * 4].map(|d| core.prices(d).0).to_vec(); }
         if matches!(self, Leave(_) | Pressure) { log.memory.push(core.memory()); }

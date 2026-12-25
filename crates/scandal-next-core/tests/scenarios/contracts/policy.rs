@@ -1,8 +1,6 @@
 //! Prices observed in bytes per trip or bytes per second. Keep the worker drain
 //! independent of the link. All samples in one stream have the same exact rate.
-use super::{Ask, Facts, Rows, Script, Selection, script::*};
-use scandal_next_core::seam::Work;
-use super::{Check, Log, Rng, Trial};
+use super::{*, script::*};
 
 pub(super) fn link(seed: u64) -> (u64, u64) {
     let mut r = Rng(seed);
@@ -25,32 +23,12 @@ impl Script {
         if let Trial::Rate(b) = self.trial {
             let node = root();
             let slots = samples(b).into_iter().enumerate().map(|(i, (size, _))|
-                slot(Work::Cell(node.declare()), 0..1, &[], vec![span(i as u32, 0..size)], |_| ready(1))
+                slot(Work::Cell(node.declare()), 0..1, &[], vec![(i as u32, 0..size)], |_| ready(1))
             ).collect();
             f.enter(0, &node, 0..1, slots);
-            for i in 0..3 { f.ask(0, i..i+1); f.wait((0, i)); }
+            for i in 0..3 { f.gate(0, i); }
         }
         f.say(Ask::Close(Rows::all(0..0), None));
         1
     }
-}
-
-pub(super) fn check(t: Trial, seed: u64, log: &Log) -> Check {
-    let (latency, bandwidth) = link(seed);
-    match t {
-        Trial::RoundTrip if log.prices != [latency * bandwidth; 2] =>
-            return Err("wrong round trip price"),
-        Trial::Rate(bytes_first) => {
-            let prior = bandwidth * 1_000_000;
-            let measured = if bytes_first { 4_096_000_000 } else { 64_000_000 };
-            if log.prices != [prior, prior, measured] {
-                return Err("rate changed at wrong threshold");
-            }
-        }
-        _ => {}
-    }
-    if log.end != Some(Ok(())) || !log.rows.is_empty() {
-        return Err("wrong output or end");
-    }
-    Ok(())
 }

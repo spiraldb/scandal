@@ -1,5 +1,5 @@
 //! Run the same population against every fault. Only the intended witness counts.
-use super::{Cause, ErrorAt, Plant, RetryOn, Trial::{self, *}, When};
+use super::{Cause, ErrorAt, Plant, Reference, RetryOn, Trial::{self, *}, When};
 
 #[test]
 fn wrong_cores() {
@@ -15,7 +15,7 @@ fn wrong_cores() {
         let mut first = None;
         for seed in 0..20_000 {
             let t = Trial::generated(seed);
-            if let Err(reason) = t.check(seed, &t.reference(seed, fault))
+            if let Err(reason) = t.check(seed, &t.run::<Reference>(seed, t.workers(seed), fault))
                 && (t == witness || matches!((t, witness), (JoinTiming(_), JoinTiming(_)))) {
                 first.get_or_insert((seed, t, reason));
             }
