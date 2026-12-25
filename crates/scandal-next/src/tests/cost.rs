@@ -151,7 +151,7 @@ fn values_that_leaves_take_count_as_their_bytes() {
             match scan.step().unwrap() {
                 Progress::Output(batch) => rows += batch.array.len(),
                 Progress::Done => break,
-                Progress::Continue | Progress::Read(_) => {}
+                Progress::Continue | Progress::Reads(_) => {}
                 Progress::Idle => {
                     let reads = scan.reads(usize::MAX);
                     most = most.max(reads.iter().map(|read| read.span().len as usize).sum());
@@ -193,8 +193,8 @@ fn on_threads(plan: Plan, columns: usize, workers: usize) -> (u64, Stats) {
         let rows = &rows;
         scope.spawn(move || {
             loop {
-                match worker.step(now, true).unwrap() {
-                    Progress::Read(read) => serve(read, now()),
+                match worker.step(now, 4).unwrap() {
+                    Progress::Reads(reads) => reads.into_iter().for_each(|read| serve(read, now())),
                     Progress::Output(batch) => { rows.fetch_add(batch.array.len() as u64, SeqCst); }
                     Progress::Done => break,
                     _ => std::thread::yield_now(),

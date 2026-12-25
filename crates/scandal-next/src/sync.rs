@@ -19,6 +19,7 @@ pub struct Mutex<T>(loom::sync::Mutex<T>);
 impl<T> Mutex<T> {
     pub fn new(value: T) -> Self { Self(loom::sync::Mutex::new(value)) }
     pub fn lock(&self) -> MutexGuard<'_, T> { self.0.lock().unwrap() }
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> { self.0.try_lock().ok() }
     pub fn get_mut(&mut self) -> &mut T { self.0.get_mut().unwrap() }
 }
 

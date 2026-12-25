@@ -51,9 +51,9 @@ fn drive(scan: &Scan, disk: &Disk, link: LinkEstimate) -> VortexResult<Batches> 
     let clock = Count::new(0);
     let (mut worker, mut batches, mut flying) = (scan.worker(), vec![], vec![]);
     loop {
-        match worker.step(|| clock.get(), true)? {
+        match worker.step(|| clock.get(), usize::MAX)? {
             Progress::Output(batch) => batches.push(batch.array),
-            Progress::Read(read) => flying.push(read),
+            Progress::Reads(reads) => flying.extend(reads),
             Progress::Continue => {}
             Progress::Done => return Ok(batches),
             Progress::Idle => {

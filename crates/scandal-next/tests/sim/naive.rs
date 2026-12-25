@@ -320,16 +320,16 @@ impl Engine for Naive {
 }
 
 impl Stepper for Arc<Inner> {
-    fn step(&mut self, _: &dyn Fn() -> u64, can_issue: bool) -> VortexResult<Act> {
+    fn step(&mut self, _: &dyn Fn() -> u64, max_reads: usize) -> VortexResult<Act> {
         let mut state = self.state.lock();
         if let Some(end) = &state.end {
             return end.clone().map(|()| Act::Done);
         }
-        if can_issue && !state.wanted.is_empty() {
+        if max_reads > 0 && !state.wanted.is_empty() {
             let span = state.wanted.remove(0);
             state.in_flight.push(span);
             let naive = Arc::clone(self);
-            return Ok(Act::Read(Issued { span, settle: Box::new(move |_, result| naive.complete(span, result)) }));
+            return Ok(Act::Reads(vec![Issued { span, settle: Box::new(move |_, result| naive.complete(span, result)) }]));
         }
         if !state.in_flight.is_empty() || !state.wanted.is_empty() {
             return Ok(Act::Idle);

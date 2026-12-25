@@ -235,7 +235,7 @@ impl Marks {
         let mut rows = 0;
         loop {
             self.heard.lock().unwrap()[id] = false;
-            match worker.step(|| 0, false)? {
+            match worker.step(|| 0, 0)? {
                 Progress::Output(batch) => rows += batch.array.len(),
                 Progress::Done => return Ok(rows),
                 Progress::Idle => {
@@ -259,8 +259,9 @@ fn waiting() -> (Scan, Arc<Marks>, [Worker; 2], Read) {
     let query = Query { filter: None, projection: vec![FieldOrdinal(0)], ordered: false, wanted: Wanted::All };
     let scan = Scan::open(Arc::new(plan), query, Config { notify, ..Config::new(super::session()) }).unwrap();
     let mut workers = [scan.worker(), scan.worker()];
-    while !matches!(workers[1].step(|| 0, false).unwrap(), Progress::Idle) {}
-    let Progress::Read(read) = workers[1].step(|| 0, true).unwrap() else { panic!("a read is queued") };
+    while !matches!(workers[1].step(|| 0, 0).unwrap(), Progress::Idle) {}
+    let Progress::Reads(mut reads) = workers[1].step(|| 0, 1).unwrap() else { panic!("a read is queued") };
+    let read = reads.pop().unwrap();
     (scan, marks, workers, read)
 }
 
@@ -301,7 +302,7 @@ fn loom_a_dropped_read_fails_the_scan() {
         let io = large(move || { drop(other); drop(read) });
         assert!(marks.drive(0, &mut worker).is_err());
         io.join().unwrap();
-        assert!(worker.step(|| 0, true).is_err());
+        assert!(worker.step(|| 0, 1).is_err());
         drop(scan);
     }).join().unwrap());
 }

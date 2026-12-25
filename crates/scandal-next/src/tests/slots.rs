@@ -11,7 +11,7 @@ fn ask(reads: &Arc<Reads>, slot: &Arc<Slot>, class: Class, at: u64) {
 }
 
 fn pump(reads: &Arc<Reads>, max: usize) {
-    for flight in (0..max).map_while(|_| reads.take(0, 0)) {
+    for flight in (0..max).map_while(|_| reads.take(1, 0, 0).pop()) {
         let bytes = answer(flight.span);
         reads.complete(flight, Ok(bytes), 1);
         reads.settled();
@@ -61,7 +61,7 @@ fn likely_bytes_that_are_needed_become_as_urgent_as_their_cell() {
     let other = reads.cell(Cell::<()>::new(vec![metadata(900)], |_| unreachable!()).erase());
     ask(&reads, &other, Class::Required, 9);
     parse(&reads, &slot);
-    assert_eq!(reads.take(0, 0).unwrap().span.offset, 500);
+    assert_eq!(reads.take(1, 0, 0)[0].span.offset, 500);
 }
 
 #[test]

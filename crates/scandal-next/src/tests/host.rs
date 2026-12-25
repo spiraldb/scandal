@@ -45,10 +45,10 @@ pub(super) fn threads(plan: Plan, setup: Setup, workers: usize, readers: usize, 
                 let mut held = vec![];
                 loop {
                     let seen = *bell.rings.lock();
-                    match worker.step(now, held.len() < max).unwrap() {
+                    match worker.step(now, max.saturating_sub(held.len())).unwrap() {
                         Progress::Output(batch) => assert!(out.lock().insert(batch.sequence, (batch.start, values(&batch))).is_none()),
-                        Progress::Read(read) if readers > 0 => send.send(read).unwrap(),
-                        Progress::Read(read) => held.push(read),
+                        Progress::Reads(reads) if readers > 0 => reads.into_iter().for_each(|read| send.send(read).unwrap()),
+                        Progress::Reads(reads) => held.extend(reads),
                         Progress::Continue => held.drain(..).for_each(|read| serve(read, now())),
                         Progress::Idle if held.is_empty() => bell.wait(seen),
                         Progress::Idle => held.drain(..).for_each(|read| serve(read, now())),
@@ -88,9 +88,9 @@ fn workers_come_and_go() {
     let mut rows = vec![];
     loop {
         let mut worker = rig.worker();
-        match worker.step(now, true).unwrap() {
+        match worker.step(now, 1).unwrap() {
             Progress::Output(batch) => rows.extend(values(&batch)),
-            Progress::Read(read) => { drop(worker); serve(read, now()) }
+            Progress::Reads(reads) => { drop(worker); reads.into_iter().for_each(|read| serve(read, now())) }
             Progress::Idle => panic!("all reads are done"),
             Progress::Continue => {}
             Progress::Done => break,
@@ -105,12 +105,14 @@ fn reads_go_to_whoever_can_issue_them() {
     let scan = open(flat(0, 1000, [100; 3], false), Setup { workers: 2, ..Default::default() });
     scan.until_idle();
     let mut workers = scan.workers.borrow_mut();
-    assert!(matches!(workers[0].step(now, false), Ok(Progress::Idle)));
+    assert!(matches!(workers[0].step(now, 0), Ok(Progress::Idle)));
     // Neighbours are read together, so there is one for each column.
-    let reads: Vec<_> = (0..3).map(|_| match workers[1].step(now, true) { Ok(Progress::Read(read)) => read, _ => panic!("three are queued") }).collect();
-    assert!(matches!(workers[1].step(now, true), Ok(Progress::Idle)));
+    let mut take = |max| match workers[1].step(now, max) { Ok(Progress::Reads(reads)) => reads, _ => panic!("three are queued") };
+    let (two, one) = (take(2), take(8));
+    assert_eq!((two.len(), one.len()), (2, 1));
+    assert!(matches!(workers[1].step(now, 8), Ok(Progress::Idle)));
     drop(workers);
-    reads.into_iter().for_each(|read| scan.serve(read));
+    two.into_iter().chain(one).for_each(|read| scan.serve(read));
     same(run(&scan), expect(1000, &[0, 1, 2], |_| true));
 }
 
@@ -156,7 +158,7 @@ fn notifications_hold_no_lock() {
     let (send, asked) = mpsc::channel::<mpsc::Sender<()>>();
     *slot.lock() = Some(send);
     std::thread::scope(|scope| {
-        scope.spawn(move || { let reply = asked.recv().unwrap(); other.step(now, false).unwrap(); reply.send(()).unwrap() });
+        scope.spawn(move || { let reply = asked.recv().unwrap(); other.step(now, 0).unwrap(); reply.send(()).unwrap() });
         scan.until_idle();
     });
     assert_eq!(answered.load(SeqCst), 1);
@@ -206,7 +208,7 @@ fn a_failure_of_the_host_ends_the_scan_for_all() {
     }
     let Rig { scan, workers, .. } = open(flat(0, 1000, [100; 3], false), Setup::default());
     drop(scan);
-    assert!(workers.borrow_mut()[0].step(now, true).is_err());
+    assert!(workers.borrow_mut()[0].step(now, 1).is_err());
 }
 
 /// A footer that says where the rest of it is.

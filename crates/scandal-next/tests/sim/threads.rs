@@ -78,7 +78,7 @@ impl Host<'_> {
                 setup.cancel_at_step == Some(step + 1)
             };
             let (seen, after) = (bell.rings(), self.cancelled.load(SeqCst));
-            let progress = worker.step(&|| clock.now(), held.len() < most);
+            let progress = worker.step(&|| clock.now(), most.saturating_sub(held.len()));
             if cancel {
                 self.engine.cancel();
                 self.cancelled.store(true, SeqCst);
@@ -97,7 +97,7 @@ impl Host<'_> {
                     return self.lose(held);
                 }
                 Ok(Act::Output(batch)) => self.out.lock().batches.push(batch),
-                Ok(Act::Read(read)) => {
+                Ok(Act::Reads(reads)) => for read in reads {
                     self.issue(read.span, after);
                     match elsewhere {
                         Some(send) => drop(send.send(read)),

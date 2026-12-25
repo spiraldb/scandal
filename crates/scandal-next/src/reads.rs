@@ -51,11 +51,13 @@ struct Run { span: Span, urgency: Urgency, members: SmallVec<[Member; 1]> }
 
 /// A read that the host has.
 pub struct Flight {
+    /// The most urgent task that waits for it.
+    pub at: u64,
     pub span: Span,
     members: Vec<Member>,
     /// Alive for as long as their bytes are on the way. Those take up the link whether anybody still
     /// wants them or not, and whoever asks for a shared value next should not have to read it again.
-    _slots: Vec<Arc<Slot>>,
+    slots: Vec<Arc<Slot>>,
     issued: u64,
     delivered: u64,
     /// Bytes on the way when it was issued, itself included.
@@ -199,14 +201,20 @@ impl Reads {
         run
     }
 
-    /// The most urgent read, with its registered neighbours across gaps of up to `gap`.
-    pub fn take(&self, gap: u64, now: u64) -> Option<Flight> {
+    /// The most urgent read, and up to `max` in all that the same task waits for. Each has its registered
+    /// neighbours with it, across gaps of up to `gap`.
+    pub fn take(&self, max: usize, gap: u64, now: u64) -> Vec<Flight> {
+        let mut flights: Vec<Flight> = vec![];
         if !self.has_queued() {
-            return None;
+            return flights;
         }
-        let mut inner = self.inner.lock();
-        let inner = &mut *inner;
-        while !inner.closed && let Some(&(_, seed)) = inner.queue.first() {
+        let mut first = None;
+        let mut guard = self.inner.lock();
+        let inner = &mut *guard;
+        while flights.len() < max && !inner.closed && let Some(&(Urgency { at, .. }, seed)) = inner.queue.first() {
+            if *first.get_or_insert(at) != at {
+                break;
+            }
             let (span, runs) = inner.group(seed, gap);
             if sum(&self.gone) > 0 && let Some(&id) = runs.iter().find(|id| inner.runs[id].members.iter().any(Member::is_gone)) {
                 self.withdraw(inner, id);
@@ -215,19 +223,14 @@ impl Reads {
             // Before the runs leave the queue, or it would look as if nothing were on its way.
             self.flights.fetch_add(1, SeqCst);
             let members: Vec<_> = runs.into_iter().flat_map(|id| self.unqueue(inner, id).members).collect();
-            let slots = members.iter().filter_map(|member| member.slot.upgrade()).collect();
-            let mut covered = 0;
-            let mut spans: SmallVec<[Span; 8]> = members.iter().map(|member| member.span).collect();
-            spans.sort_unstable_by_key(|span| span.offset);
-            for span in spans {
-                let end = span.offset + u64::from(span.len);
-                inner.stats.bytes_overlapping += end.min(covered).saturating_sub(span.offset);
-                covered = covered.max(end);
-            }
             inner.flying += u64::from(span.len);
-            return Some(Flight { span, members, _slots: slots, issued: now, delivered: inner.delivered, queue: inner.flying });
+            flights.push(Flight { at, span, members, slots: vec![], issued: now, delivered: inner.delivered, queue: inner.flying });
         }
-        None
+        drop(guard);
+        for flight in &mut flights {
+            flight.slots = flight.members.iter().filter_map(|member| member.slot.upgrade()).collect();
+        }
+        flights
     }
 
     /// Queues again what is still wanted of a run.
@@ -245,13 +248,22 @@ impl Reads {
 
     /// Hands the bytes to the slots. The caller fires the waiters and then calls [`Self::settled`].
     pub fn complete(&self, mut flight: Flight, result: VortexResult<ByteBuffer>, now: u64) -> Waiters {
-        let mut inner = self.inner.lock();
-        inner.flying -= u64::from(flight.span.len);
         let result = result.and_then(|bytes| {
             if bytes.len() == flight.span.len as usize { Ok(bytes) } else {
                 Err(vortex_err!("read of {:?} returned {} bytes", flight.span, bytes.len()))
             }
         });
+        // Of the bytes, those that somebody asked for, and those that several did.
+        let (mut covered, mut useful, mut asked) = (flight.span.offset, 0, 0);
+        flight.members.sort_unstable_by_key(|member| member.span.offset);
+        for Member { span, .. } in &flight.members {
+            let end = span.offset + u64::from(span.len);
+            asked += u64::from(span.len);
+            useful += end.saturating_sub(covered.max(span.offset));
+            covered = covered.max(end);
+        }
+        let mut inner = self.inner.lock();
+        inner.flying -= u64::from(flight.span.len);
         if result.is_ok() {
             let latency = now.saturating_sub(flight.issued);
             inner.delivered += u64::from(flight.span.len);
@@ -262,17 +274,10 @@ impl Reads {
             self.publish(&inner);
             inner.stats.reads += 1;
             inner.stats.bytes_read += u64::from(flight.span.len);
-            let mut covered = flight.span.offset;
-            let mut useful = 0;
-            flight.members.sort_unstable_by_key(|member| member.span.offset);
-            for Member { span, .. } in &flight.members {
-                let end = span.offset + u64::from(span.len);
-                useful += end.saturating_sub(covered.max(span.offset));
-                covered = covered.max(end);
-            }
             let bridged = u64::from(flight.span.len) - useful;
             inner.stats.bytes_wasted += bridged;
             inner.stats.bytes_bridged += bridged;
+            inner.stats.bytes_overlapping += asked - useful;
         }
         drop(inner);
         let mut waiters = Waiters::new();
@@ -296,6 +301,12 @@ impl Reads {
     }
 
     pub fn settled(&self) { self.flights.fetch_sub(1, SeqCst); }
+
+    /// Settles a read if another one follows. It may also refuse then.
+    pub fn settled_early(&self) -> bool {
+        let flights = self.flights.load(SeqCst);
+        flights > 1 && self.flights.compare_exchange(flights, flights - 1, SeqCst, SeqCst).is_ok()
+    }
 
     pub fn has_queued(&self) -> bool { self.queued.load(SeqCst) > 0 }
 

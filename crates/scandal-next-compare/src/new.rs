@@ -70,11 +70,11 @@ impl Job for New {
     fn ring(&self) {
         self.bell.ring();
     }
-    fn step(&self, worker: &mut Worker, _: &mut ExecutionCtx, can_issue: bool) -> VortexResult<Progress<Read>> {
+    fn step(&self, worker: &mut Worker, _: &mut ExecutionCtx, max_reads: usize) -> VortexResult<Progress<Read>> {
         use scandal_next::scan::Progress as P;
-        Ok(match worker.step(|| self.now(), can_issue)? {
+        Ok(match worker.step(|| self.now(), max_reads)? {
             P::Output(batch) => Progress::Batch(batch.array),
-            P::Read(read) => Progress::Read(read),
+            P::Reads(reads) => Progress::Reads(reads),
             P::Continue => Progress::Continue,
             P::Idle => Progress::Idle,
             P::Done => Progress::Done,

@@ -115,11 +115,12 @@ impl Job for Old {
     fn ring(&self) {
         self.bells.lock().iter().for_each(|bell| bell.ring());
     }
-    fn step(&self, (worker, parked, bell): &mut Self::Worker, _: &mut ExecutionCtx, can_issue: bool) -> VortexResult<Progress<Self::Read>> {
+    fn step(&self, (worker, parked, bell): &mut Self::Worker, _: &mut ExecutionCtx, max_reads: usize) -> VortexResult<Progress<Self::Read>> {
         *parked = None;
-        let read = || if can_issue { self.read() } else { None };
-        if let Some(read) = read() {
-            return Ok(Progress::Read(read));
+        let take = || take(self.scan.scheduler(), self.len, max_reads);
+        let reads = take();
+        if !reads.is_empty() {
+            return Ok(Progress::Reads(reads));
         }
         Ok(match worker.step_inline()? {
             ScanWorkerProgress::Batch(array) => Progress::Batch(array),
@@ -127,9 +128,10 @@ impl Job for Old {
             ScanWorkerProgress::Blocked(waiter) => {
                 *parked = waiter.register_scoped(Arc::new(Ring(Arc::clone(bell))).into());
                 // This engine does not say when it has reads.
-                match read() {
-                    Some(read) => Progress::Read(read),
-                    None if parked.is_some() => Progress::Idle,
+                let reads = take();
+                match parked {
+                    _ if !reads.is_empty() => Progress::Reads(reads),
+                    Some(_) => Progress::Idle,
                     None => Progress::Continue,
                 }
             }

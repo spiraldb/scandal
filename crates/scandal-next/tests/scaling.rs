@@ -2,7 +2,7 @@
 //!
 //! `MALLOC_MMAP_THRESHOLD_=1000000000 MALLOC_TRIM_THRESHOLD_=100000000000 cargo test --release -p scandal-next --test scaling -- --nocapture --ignored`
 //!
-//! Without the variables glibc returns large buffers to the system, and both sides mostly measure
+//! `THREADS=2,8` and `ONLY='128K, 1K Reads;8K, 8K Lends'` select cases. Without the variables glibc returns large buffers to the system, and both sides mostly measure
 //! page faults.
 
 use std::sync::Arc;
@@ -141,7 +141,7 @@ impl Bell {
         let (mut steps, mut empty) = (0, 0);
         loop {
             let seen = *self.rings.lock();
-            let progress = worker.step(&now, true).unwrap();
+            let progress = worker.step(&now, 16).unwrap();
             steps += 1;
             if matches!(progress, Progress::Idle) {
                 empty += 1;
@@ -180,7 +180,7 @@ fn scan(plan: &Arc<Plan>, data: &Arc<Vec<ByteBuffer>>, threads: usize, host: Hos
         let mut worker = workers.lock().pop().unwrap();
         let mut mine = vec![];
         bell.drive(&mut worker, now, |progress| match progress {
-            Progress::Read(read) => { let bytes = bytes(data, read.span()); read.complete(now(), Ok(bytes)) }
+            Progress::Reads(reads) => for read in reads { let bytes = bytes(data, read.span()); read.complete(now(), Ok(bytes)) },
             Progress::Output(batch) => mine.push((batch.start, batch.array.len() as u64)),
             _ => {}
         });
@@ -217,7 +217,7 @@ fn wakes(plan: &Arc<Plan>, data: &Arc<Vec<ByteBuffer>>, threads: usize) -> Wakes
         }
         timed(threads, |_| {
             let (mut worker, send) = workers.lock().pop().unwrap();
-            let mine = bell.drive(&mut worker, now, |progress| if let Progress::Read(read) = progress { send.send(read).unwrap() });
+            let mine = bell.drive(&mut worker, now, |progress| if let Progress::Reads(reads) = progress { reads.into_iter().for_each(|read| send.send(read).unwrap()) });
             steps.fetch_add(mine.0, Relaxed);
             empty.fetch_add(mine.1, Relaxed);
         })
@@ -277,6 +277,9 @@ fn resident_scaling() {
         let plan = plan(group, page);
         for &threads in &threads {
             for host in [Host::Reads, Host::Ordered, Host::Lends] {
+                if std::env::var("ONLY").is_ok_and(|only| !only.split(';').any(|case| case == format!("{name} {host:?}"))) {
+                    continue;
+                }
                 let _ = scan(&plan, &data, threads, host);
                 let runs: Vec<_> = (0..REPEATS).map(|_| {
                     let (scan, cuts) = scan(&plan, &data, threads, host);

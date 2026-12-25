@@ -167,9 +167,9 @@ fn drive(rng: &mut Rng, scan: &Scan, file: &Bytes) -> VortexResult<Scanned> {
     let (mut seen, mut read_bytes) = (BTreeSet::new(), 0);
     loop {
         let mut idle = false;
-        match worker.step(|| 0, flying.len() < 8)? {
+        match worker.step(|| 0, 8 - flying.len())? {
             Progress::Output(batch) => batches.push(batch.array),
-            Progress::Read(read) => { flying.push(read); continue }
+            Progress::Reads(reads) => { flying.extend(reads); continue }
             Progress::Continue => {}
             Progress::Idle => idle = true,
             Progress::Done => {

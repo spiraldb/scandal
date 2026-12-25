@@ -90,33 +90,43 @@ It is evaluated when the node is visited, not again when a dynamic condition tig
 frontier --explore--> registered reads --issue--> in flight --arrive--> ready work --> output
 ```
 
-All state belongs to the scan. A worker is a thread that calls `step`; it owns nothing between calls, so there is no stealing, handoff or lease.
+All state belongs to the scan. A worker is a handle that one thread at a time calls `step` on. It holds no work between calls, only the row where its last batch ended, so there is no stealing, handoff or lease.
 
 ```rust
-pub struct Scan;                                              // Send + Sync, shared by workers
-impl Scan {
+impl Scan {                                     // Send + Sync
     pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Scan>;
-    pub fn step(&self, ctx: &mut ExecutionCtx) -> VortexResult<Progress>;  // Batch | Continue | Idle | Done
-    pub fn take_reads(&self, max: usize) -> Vec<Read>;
-    pub fn complete(&self, id: ReadId, result: VortexResult<ByteBuffer>);
-    pub fn set_wake(&self, wake: Arc<dyn Fn(Wake) + Send + Sync>);         // Step | Reads
-    pub fn set_resident(&self, lend: Arc<dyn Fn(Span) -> Option<ByteBuffer> + Send + Sync>);
-    pub fn cancel(&self);
+    pub fn load<T>(cell: &Cell<T>, config: Config) -> Scan;    // Resolves one value. No output
+    pub fn worker(&self) -> Worker;             // One for each thread or partition
+    pub fn cancel(&self, error: VortexError);   // Also for what the host failed to do with a batch
+    pub fn stats(&self) -> Stats;
 }
+impl Worker {                                   // Neither Clone nor shared
+    pub fn step(&mut self, now_ns: impl Fn() -> u64, max_reads: usize) -> VortexResult<Progress>;
+}
+enum Progress { Output(Batch), Reads(Vec<Read>), Continue, Idle, Done }
+impl Read {                                     // Neither Clone nor Copy
+    pub fn span(&self) -> Span;
+    pub fn complete(self, now_ns: u64, result: VortexResult<ByteBuffer>);
+}
+struct Query { filter: Option<BoundExpression>, projection: Vec<FieldOrdinal>, ordered: bool, wanted: Wanted }
+enum Wanted { All, First(u64), Candidates(Vec<Advice>) }
 ```
 
-Advisory conditions are updated through the host's own dynamic expression; the scan notices a new generation. They may only tighten: each later predicate implies the one before. One without a value yet, or below anything but AND and OR, decides nothing.
+**A host** steps, performs the reads it is given, and waits when it is told `Idle`:
 
-`Idle` means that only a completed read or another worker can make progress. The host supplies a clock and a wake, which says why it was called:
+1. Start listening for the notification.
+2. `step`. `max_reads` says how many reads this caller can start now. `step` does at most one batch of work, or returns reads. All of them are for one task, so a thread that performs them at once has the bytes that it goes on with.
+3. On `Idle`, wait, unless a notification has come since 1. A worker that was idle while it could not start a read also steps when it can again.
 
-- `Wake::Step`: one worker that saw `Idle` should step again. It is called once for each such worker.
-- `Wake::Reads`: reads are queued. It is called when reads are registered, and again when `take_reads` leaves some behind, so a thread that takes fewer than there are cannot strand the rest.
+**Notification.** `Config::notify` has no argument and must reach every worker that listens. It is called without locks, whenever something can have changed for a worker that saw `Idle`. A host may merge several into one. A waiter that never comes back costs the others nothing, because nobody relies on it.
 
-A thread that finds nothing to do may always sleep until the next wake. Threads that both step and read may treat the two alike. A host with dedicated I/O threads sends each reason to its own kind.
+**One end.** The first failure ends the scan, and every later call of every worker returns it: a read that a task needs, a panic in a parser or codec, `cancel`. A failure replaces an end without one, so a host that could not deliver the last batch is heard too. A `Read` that is dropped has failed. Dropping the `Scan` before the end is a failure for its workers. A worker that leaves ends nothing.
 
-A host that has some bytes in memory, such as a page cache or a mapped file, may lend them through `set_resident`. The function must neither block nor read. Lent bytes are never registered, are not runway and do not bound a batch. They still count against the memory limit. A host that instead answers `take_reads` from memory is correct too, but every read then takes the registry lock.
+**Workers are counted.** Memory and lookahead are divided by the number of live handles. One that is kept and never used costs the others their larger share and nothing else.
 
-If a codec or parser panics, the scan closes, the other workers are woken, and their next step returns an error.
+**Advice** is a predicate that the host checks again above the scan, such as the bound of a top k. It is a type of its own, and only `Wanted::Candidates` has room for it, so advice below a hard limit cannot be written. `Advice::new` refuses what is not boolean, may fail, or could pass a row later that it rejects now. It changes through the host's own dynamic expression, and may only tighten: each later predicate implies the one before. While it has no value, or one that may fail, it decides nothing and reads no evidence.
+
+A host that has some bytes in memory, such as a page cache or a mapped file, may lend them through `Config::resident`. The function must neither block nor read. Lent bytes are never registered, are not runway and do not bound a batch. They still count against the memory limit. A host that instead completes reads from memory is correct too, but every read then takes the registry lock.
 
 ### Tasks
 
@@ -138,7 +148,7 @@ enum Stage { Explore, Filter, Project }
 - A leaf much larger than a batch is divided between several, on candidate rows. It is still read and opened once. Parts below 64K rows do not pay, because decoding has to skip what comes before them.
 - **Cutting decode work does not cut reads.** All batches of a region register their reads together, so neighbouring pages coalesce whichever batch wants them. An exploring task past its byte goal still takes batches that add no bytes.
 
-**A claimed task stays with its `step` call through every stage that needs no I/O.** Resident needs are satisfied in place. A task takes the scan lock at most twice per I/O wave, never per leaf. The lock section that ends a task also claims the next one, unless there is output to return or a read to issue. A worker whose exploring made a batch ready runs that batch next when output is unordered. It still owns nothing between calls.
+**A claimed task stays with its `step` call through every stage that needs no I/O.** Resident needs are satisfied in place. A task takes the scan lock at most twice per I/O wave, never per leaf. The lock section that ends a task also claims the next one, unless there is output to return or a read to issue. A worker whose exploring made a batch ready runs that batch next when output is unordered. Without order, limit or advice, a worker that would take the earliest ready batch takes the one after its own last batch instead, if that is ready. It often reads the same leaves. It is a hint only: any worker may take that batch.
 
 ### Slots and the registry
 
@@ -146,7 +156,7 @@ A slot is a cell or a leaf on its way to a value. It is its own monitor with fou
 
 The registry holds only bytes that still have to travel, as runs of neighbours. The needs of a region are sorted and joined before the lock is taken. A run is as urgent as its most urgent member, and a later, more urgent use raises it.
 
-- **Cancellation.** A run points at its slots weakly. Dropping a slot withdraws its bytes without the registry lock, and `take_reads` trims runs that have lost members. A read in flight holds its slots, so its bytes stay runway until it completes: they occupy the link whether anybody still wants them or not.
+- **Cancellation.** A run points at its slots weakly. Dropping a slot withdraws its bytes without the registry lock, and issuing trims runs that have lost members. A read in flight holds its slots, so its bytes stay runway until it completes: they occupy the link whether anybody still wants them or not.
 - **Idle check.** Queued runs and flights are counted by atomics. A run that is trimmed or issued is counted throughout, or a worker could take a scan that still waits for a read to be stuck.
 - **Lock order.** Scan, registry, slot, table of cells. Usually at most one is held.
 
@@ -179,7 +189,7 @@ The earliest live task may always proceed, so ordered output cannot deadlock. Th
 
 ### Issuing reads
 
-Registering is not issuing. `take_reads` chooses at the last moment, in this order: required reads by position, optional evidence that was admitted, speculative reads. It coalesces with registered neighbours. A gap between them is read along if it is no larger than 64 KB and than what a round trip is worth, and if gaps stay within half of the read. Withdrawing an unissued read is free. A read belongs to the needs waiting on it and has the highest priority among them; its failure reaches only a consumer that requires it. When a dynamic condition tightens, unissued work is rechecked against resident evidence before it is issued.
+Registering is not issuing. `step` chooses at the last moment, in this order: required reads by position, optional evidence that was admitted, speculative reads. It coalesces with registered neighbours. A gap between them is read along if it is no larger than 64 KB and than what a round trip is worth, and if gaps stay within half of the read. Withdrawing an unissued read is free. A read belongs to the needs waiting on it and has the highest priority among them; its failure reaches only a consumer that requires it. When a dynamic condition tightens, unissued work is rechecked against resident evidence before it is issued.
 
 ### Frontier order
 
@@ -208,7 +218,7 @@ The **ledger** records, per evidence source kind, field and condition: rows test
 2. Parsers for metadata found on the way.
 3. A `Codec` per leaf kind.
 
-A host writes: a loop calling `step`, a pump calling `take_reads` and `complete`, and a wake that reaches both.
+A host writes: a loop calling `step`, a way to perform a read, and a notification that reaches all of its loops.
 
 ## 6. Hard cases
 
@@ -238,7 +248,7 @@ Each item needs a test in the new engine before the old one is removed.
 | A node with a million children costs O(visited) | M1 |
 | Credit follows buffers aliased by exported arrays | M2 |
 | Retained values do not pin larger read buffers | M2 |
-| Metadata reads coalesce; `take_reads` stays cheap with thousands of objects | M2 |
+| Metadata reads coalesce; issuing stays cheap with thousands of objects | M2 |
 | Coalesced reads isolate a failed member; object revision checks; suffix reads | M2 |
 | Unknown row counts and row addresses | M3 |
 | Output batch size caps | M4 |

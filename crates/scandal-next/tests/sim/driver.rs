@@ -27,11 +27,11 @@ pub trait Engine: Sync {
 }
 
 pub trait Stepper: Send {
-    fn step(&mut self, now: &dyn Fn() -> u64, can_issue: bool) -> VortexResult<Act>;
+    fn step(&mut self, now: &dyn Fn() -> u64, max_reads: usize) -> VortexResult<Act>;
 }
 
 /// [`Progress`], with a read that both kinds of engine can make.
-pub enum Act { Output(Batch), Read(Issued), Continue, Idle, Done }
+pub enum Act { Output(Batch), Reads(Vec<Issued>), Continue, Idle, Done }
 
 pub struct Issued { pub span: Span, pub settle: Settle }
 pub type Settle = Box<dyn FnOnce(u64, VortexResult<ByteBuffer>) + Send>;
@@ -43,10 +43,10 @@ impl Engine for Scan {
 }
 
 impl Stepper for Worker {
-    fn step(&mut self, now: &dyn Fn() -> u64, can_issue: bool) -> VortexResult<Act> {
-        Ok(match Worker::step(self, now, can_issue)? {
+    fn step(&mut self, now: &dyn Fn() -> u64, max_reads: usize) -> VortexResult<Act> {
+        Ok(match Worker::step(self, now, max_reads)? {
             Progress::Output(batch) => Act::Output(batch),
-            Progress::Read(read) => { assert!(can_issue); Act::Read(read.into()) }
+            Progress::Reads(reads) => { assert!((1..=max_reads).contains(&reads.len())); Act::Reads(reads.into_iter().map(Issued::from).collect()) }
             Progress::Continue => Act::Continue,
             Progress::Idle => Act::Idle,
             Progress::Done => Act::Done,
@@ -284,10 +284,10 @@ pub fn run(engine: &dyn Engine, mut setup: Setup) -> Outcome {
                     out.fault = Some(format!("no end after {} steps", out.steps));
                     continue;
                 }
-                let progress = workers[worker].step(&|| clock.now(), device.room() > 0);
+                let progress = workers[worker].step(&|| clock.now(), device.room());
                 out.steps += 1;
                 // Starting a read costs next to nothing.
-                let is_read = matches!(progress, Ok(Act::Read(_)));
+                let is_read = matches!(progress, Ok(Act::Reads(_)));
                 let mut cost = setup.probe.cpu_ns.load(Relaxed) + if is_read { 0 } else { setup.step_ns };
                 if setup.jitter {
                     cost += rng.next() % (cost + 1);
@@ -302,7 +302,7 @@ pub fn run(engine: &dyn Engine, mut setup: Setup) -> Outcome {
                     Err(error) => {
                         let error = error.to_string();
                         for worker in &mut workers {
-                            if worker.step(&|| clock.now(), true).err().is_none_or(|other| other.to_string() != error) {
+                            if worker.step(&|| clock.now(), 1).err().is_none_or(|other| other.to_string() != error) {
                                 out.fault = Some(format!("not every worker was told: {error}"));
                             }
                         }
@@ -317,14 +317,16 @@ pub fn run(engine: &dyn Engine, mut setup: Setup) -> Outcome {
                         out.elapsed = out.elapsed.max(end);
                     }
                     Ok(Act::Continue) => queue.push(end, Event::Worker(worker)),
-                    Ok(Act::Read(read)) => {
-                        assert!(read.span.len > 0, "an empty read");
-                        out.reads += 1;
-                        out.bytes += u64::from(read.span.len);
-                        out.reads_after_cancel += u64::from(out.cancelled);
-                        covered.push(read.span);
-                        let at = device.start(now, setup.jitter.then_some(&mut rng));
-                        queue.push(at, Event::FirstByte(read));
+                    Ok(Act::Reads(reads)) => {
+                        for read in reads {
+                            assert!(read.span.len > 0, "an empty read");
+                            out.reads += 1;
+                            out.bytes += u64::from(read.span.len);
+                            out.reads_after_cancel += u64::from(out.cancelled);
+                            covered.push(read.span);
+                            let at = device.start(now, setup.jitter.then_some(&mut rng));
+                            queue.push(at, Event::FirstByte(read));
+                        }
                         queue.push(end, Event::Worker(worker));
                     }
                     Ok(Act::Output(batch)) => {

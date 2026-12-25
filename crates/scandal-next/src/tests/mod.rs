@@ -197,9 +197,9 @@ impl std::ops::Deref for Rig {
 
 impl Rig {
     fn step(&self) -> VortexResult<Progress> { self.step_as(0) }
-    fn step_as(&self, worker: usize) -> VortexResult<Progress> { self.workers.borrow_mut()[worker].step(|| self.now(), false) }
+    fn step_as(&self, worker: usize) -> VortexResult<Progress> { self.workers.borrow_mut()[worker].step(|| self.now(), 0) }
     fn now(&self) -> u64 { if self.frozen { 0 } else { now() } }
-    fn reads(&self, max: usize) -> Vec<Read> { (0..max).map_while(|_| self.workers.borrow_mut()[0].issue(|| self.now())).collect() }
+    fn reads(&self, max: usize) -> Vec<Read> { (0..max).map_while(|_| self.workers.borrow_mut()[0].issue(|| self.now(), 1).pop()).collect() }
     fn serve(&self, read: Read) { serve(read, self.now()) }
     fn until_idle(&self) { while !matches!(self.step().unwrap(), Progress::Idle) {} }
 }
@@ -297,7 +297,7 @@ fn filters_and_projects_across_different_leaf_cuts() {
             match count.step().unwrap() {
                 Progress::Output(batch) => rows += batch.array.len(),
                 Progress::Done => break,
-                Progress::Idle | Progress::Read(_) => panic!("a count reads nothing"),
+                Progress::Idle | Progress::Reads(_) => panic!("a count reads nothing"),
                 Progress::Continue => {}
             }
         }

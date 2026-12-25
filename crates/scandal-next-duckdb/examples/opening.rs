@@ -29,9 +29,9 @@ fn drive(scan: &Scan, file: &File, until: Option<&Cell<Arc<Plan>>>) -> VortexRes
     let (mut worker, mut flying, mut trips) = (scan.worker(), vec![], 0);
     let now = || CLOCK.load(Relaxed);
     while until.is_none_or(|cell| cell.get().is_none()) {
-        match worker.step(now, true)? {
+        match worker.step(now, usize::MAX)? {
             Progress::Done => break,
-            Progress::Read(read) => flying.push(read),
+            Progress::Reads(reads) => flying.extend(reads),
             Progress::Idle => {
                 trips += 1;
                 CLOCK.fetch_add(LATENCY_NS, Relaxed);

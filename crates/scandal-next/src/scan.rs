@@ -99,11 +99,11 @@ pub enum Lookahead {
 
 pub enum Progress {
     Output(Batch),
-    /// To be done now, by anyone.
-    Read(Read),
+    /// To be done now, by anyone. One task waits for all of them, so it is best if they end together.
+    Reads(Vec<Read>),
     /// Did something. Call again.
     Continue,
-    /// Nothing to do until the next notification. If the worker could not issue a read, also call again
+    /// Nothing to do until the next notification. If the worker could not start a read, also call again
     /// once it can.
     Idle,
     /// There is no more output for any worker.
@@ -177,8 +177,8 @@ pub struct Scan(Arc<Shared>);
 pub struct Worker {
     shared: Arc<Shared>,
     ctx: ExecutionCtx,
-    /// Where the last batch it took ends. What follows often reads the same leaves, which are still in
-    /// this thread's cache. Others may take it all the same.
+    /// The batch to go on with, which others may take all the same: the one whose reads it got last, or
+    /// the one after its last, because that often uses the same leaves.
     next: Option<u64>,
 }
 
@@ -357,22 +357,22 @@ impl Drop for Scan {
 }
 
 impl Worker {
-    /// Does one piece of work, which is never more than one batch. A read is only returned if
-    /// `can_issue`, which says that this caller can start one now. After an error, and after `Done`,
+    /// Does one piece of work, which is never more than one batch. Reads are only returned up to
+    /// `max_reads`, which says how many this caller can start now. After an error, and after `Done`,
     /// every call of every worker returns the same.
     ///
     /// The clock is read before and after work, to learn how fast this machine gets through bytes and
     /// how long each condition takes.
-    pub fn step(&mut self, now_ns: impl Fn() -> u64, can_issue: bool) -> VortexResult<Progress> {
+    pub fn step(&mut self, now_ns: impl Fn() -> u64, max_reads: usize) -> VortexResult<Progress> {
         let Self { shared, ctx, next } = self;
-        shared.guarded(|| shared.step(&now_ns, can_issue, ctx, next))
+        shared.guarded(|| shared.step(&now_ns, max_reads, ctx, next))
     }
 }
 
 #[cfg(test)]
 impl Worker {
     /// A read, or else nothing at all.
-    pub(crate) fn issue(&mut self, now_ns: impl Fn() -> u64) -> Option<Read> { self.shared.guarded(|| self.shared.issue(&now_ns, &mut self.ctx)) }
+    pub(crate) fn issue(&mut self, now_ns: impl Fn() -> u64, max: usize) -> Vec<Read> { self.shared.guarded(|| self.shared.issue(&now_ns, max, &mut self.ctx)) }
 }
 
 impl Drop for Worker {
@@ -562,27 +562,36 @@ impl Shared {
     fn complete(&self, flight: Flight, now: u64, result: VortexResult<ByteBuffer>) {
         let waiters = self.reads.complete(flight, result, now);
         let ready: Vec<_> = waiters.into_iter().filter(|waiter| waiter.fire()).collect();
-        let mut state = self.state.lock();
+        // What the read says of the link may let others explore. If somebody else has the lock that can
+        // wait for the next read.
+        let mut state = match self.state.try_lock() {
+            Some(state) => state,
+            None if ready.is_empty() && self.reads.settled_early() => return,
+            None => self.state.lock(),
+        };
         // Under the lock, because an idle check must see either the tasks or the completion.
         state.unpark(&ready);
         self.reads.settled();
         self.unlock(state, vec![]);
     }
 
-    /// The next read, if there is one queued.
-    fn issue(self: &Arc<Self>, now_ns: Clock, ctx: &mut ExecutionCtx) -> Option<Read> {
-        if !self.reads.has_queued() {
-            return None;
+    /// The next reads, up to `max`, if there are some queued.
+    fn issue(self: &Arc<Self>, now_ns: Clock, max: usize, ctx: &mut ExecutionCtx) -> Vec<Read> {
+        if max == 0 || !self.reads.has_queued() {
+            return vec![];
         }
         self.check_unissued(ctx);
         let gap = MAX_GAP.min(self.round_trip_bytes() as u64);
-        let flight = self.reads.take(gap, now_ns())?;
-        Some(Read { span: flight.span, flight: Some(flight), shared: Arc::downgrade(self) })
+        self.reads.take(max, gap, now_ns()).into_iter()
+            .map(|flight| Read { span: flight.span, flight: Some(flight), shared: Arc::downgrade(self) }).collect()
     }
 
-    fn step(self: &Arc<Self>, now_ns: Clock, can_issue: bool, ctx: &mut ExecutionCtx, next: &mut Option<u64>) -> VortexResult<Progress> {
-        if can_issue && let Some(read) = self.issue(now_ns, ctx) {
-            return Ok(Progress::Read(read));
+    fn step(self: &Arc<Self>, now_ns: Clock, max_reads: usize, ctx: &mut ExecutionCtx, next: &mut Option<u64>) -> VortexResult<Progress> {
+        let reads = self.issue(now_ns, max_reads, ctx);
+        if let Some(read) = reads.first() {
+            // If this thread does them now, their bytes are in its cache.
+            *next = read.flight.as_ref().map(|flight| flight.at);
+            return Ok(Progress::Reads(reads));
         }
         let started = now_ns();
         let progress = match self.claim(*next)? {

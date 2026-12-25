@@ -13,7 +13,7 @@ use vortex_error::{SharedVortexResult, VortexResult};
 
 pub enum Progress<R> {
     Batch(ArrayRef),
-    Read(R),
+    Reads(Vec<R>),
     Continue,
     Idle,
     Done,
@@ -35,8 +35,8 @@ pub trait Job: Sync {
     fn bell<'a>(&'a self, worker: &'a Self::Worker) -> &'a Bell;
     /// Wakes every worker, because there is room for reads again.
     fn ring(&self);
-    /// Returns a read only if `can_issue`.
-    fn step(&self, worker: &mut Self::Worker, ctx: &mut ExecutionCtx, can_issue: bool) -> VortexResult<Progress<Self::Read>>;
+    /// Returns no more than `max_reads`.
+    fn step(&self, worker: &mut Self::Worker, ctx: &mut ExecutionCtx, max_reads: usize) -> VortexResult<Progress<Self::Read>>;
     fn serve(&self, read: Self::Read, disk: &Disk);
 }
 
@@ -120,16 +120,16 @@ pub fn run<J: Job>(
         let (mut worker, mut ctx) = (job.worker(), ctx());
         loop {
             let seen = job.bell(&worker).epoch();
-            let mut progress = job.step(&mut worker, &mut ctx, queued.load(SeqCst) < pool.io)?;
+            let mut progress = job.step(&mut worker, &mut ctx, pool.io.saturating_sub(queued.load(SeqCst)))?;
             // A worker that has to read by itself does what it can first.
             if pool.io == 0 && matches!(progress, Progress::Idle) {
-                progress = job.step(&mut worker, &mut ctx, true)?;
+                progress = job.step(&mut worker, &mut ctx, 8)?;
             }
             match progress {
                 Progress::Batch(array) => sink(array, &mut ctx)?,
                 Progress::Continue => {}
-                Progress::Read(read) if pool.io == 0 => job.serve(read, disk),
-                Progress::Read(read) => {
+                Progress::Reads(reads) if pool.io == 0 => reads.into_iter().for_each(|read| job.serve(read, disk)),
+                Progress::Reads(reads) => for read in reads {
                     queued.fetch_add(1, SeqCst);
                     send.send(read).expect("readers outlive workers");
                 }
