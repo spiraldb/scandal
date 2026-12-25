@@ -106,6 +106,20 @@ fn wide_filter(seed: u64) -> Vec<Workload> {
     }]
 }
 
+/// Zones leave one page of 512, which has the row or, being looked for between two rows, does not.
+fn lookup(seed: u64) -> Vec<Workload> {
+    [("lookup, found", 0), ("lookup, absent", 1)].map(|(name, off)| {
+        let clustered = |rng: &mut Rng, field, row| if field == A { V::I(2 * row as i64) } else { cell(rng, field, row) };
+        let mut pads = [64 * KB; 6];
+        pads[P] = 512 * KB;
+        Workload {
+            filter: Some(Pred::Cmp(A, CompareOperator::Eq, V::I(2 * (10_000 + 25 + 50 * (seed as i64 % 100)) + off))),
+            projection: vec![ID, P],
+            ..base(name, build(seed, Shape { files: 8, groups: 4, pages: 16, page_rows: 50, open: true, refine: false, pads }, clustered))
+        }
+    }).into()
+}
+
 /// Output columns that can be read whole or by the page. About one page in twenty has a match. Zones
 /// exclude two pages in three from the first, and none from the second.
 fn refined(seed: u64) -> Vec<Workload> {
@@ -351,12 +365,18 @@ fn wide_filter_study() { compare(wide_filter, &PROFILES[1..], &[("correct", Some
 
 #[test]
 #[ignore = "prints a table"]
+fn lookup_study() { compare(lookup, &PROFILES[1..], &[("correct", Some((1.0, 1.0)))]) }
+
+#[test]
+#[ignore = "prints a table"]
 fn refined_study() { compare(refined, &PROFILES[1..], &[("correct", Some((1.0, 1.0)))]) }
 
 fn compare(workloads: fn(u64) -> Vec<Workload>, links: &[Profile], estimates: &[(&str, Option<(f64, f64)>)]) {
+    let short = std::env::var_os("STUDY_ADAPTIVE").is_some();
+    let estimates = if short { &estimates[..estimates.len().min(2)] } else { estimates };
     let adaptive: Vec<_> = estimates.iter().map(|&(_, off)| Setting { lookahead: Lookahead::Adaptive, off }).collect();
     // Windows of another build may serve for this one, seed by seed.
-    let windows = if std::env::var_os("STUDY_ADAPTIVE").is_some() { 1 } else { 7 };
+    let windows = if short { 1 } else { 7 };
     let fixed: Vec<_> = (0..windows).map(|i| Setting { lookahead: Lookahead::Fixed(64 << 10 << (2 * i)), off: Some((1.0, 1.0)) }).collect();
     let settings: Vec<_> = adaptive.iter().chain(&fixed).copied().collect();
     let (names, cells) = sweep(workloads, &settings, links);
