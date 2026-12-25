@@ -8,6 +8,7 @@ members = [
     "crates/scandal-next",
     "crates/scandal-next-parquet",
     "crates/scandal-next-vortex",
+    "crates/scandal-next-lance",
     "crates/scandal-tokio",
     "crates/scandal-vortex",
     "crates/scandal-parquet",
