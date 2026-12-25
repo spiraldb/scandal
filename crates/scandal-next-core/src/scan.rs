@@ -1,11 +1,13 @@
 //! The host supplies workers and a device. The scan owns queues and ordered delivery.
 
+use crate::Counted;
 use std::collections::{BTreeMap, VecDeque};
 use std::mem;
-#[cfg(all(loom, feature = "loom"))]
-use loom::sync::{Mutex as RingMutex, atomic::{AtomicU64, Ordering::SeqCst}};
-#[cfg(not(all(loom, feature = "loom")))]
-use std::sync::{Mutex as RingMutex, atomic::{AtomicU64, Ordering::SeqCst}};
+use crate::event::EventCount;
+use crate::stage::Stage;
+pub(crate) mod schedule;
+pub use schedule::{Config, Turned, Worker};
+pub(crate) use schedule::Packet;
 use std::sync::{Arc, Mutex};
 
 use crate::block::{Block, Request};
@@ -13,6 +15,10 @@ use crate::region::{Error, Plan, Region, Selection, Value};
 use crate::reads::{Budget, Extent, Landing, Read, Reads};
 use crate::token::Token;
 use crate::{Bank, ScanId, Teller};
+
+#[cfg(all(test, loom, feature = "loom"))]
+#[path = "sleep_tests.rs"]
+mod tests;
 
 pub trait Device { fn submit(&mut self, reads: Vec<Read>); }
 
@@ -24,7 +30,10 @@ pub struct Batch {
 
 #[derive(Default)]
 struct Output {
+    // Last close releases the scan's ownership. Only issue borrows the table.
+    reads: Option<Arc<Mutex<Reads>>>,
     live: BTreeMap<u64, Arc<Block>>,
+    frontier: BTreeMap<u64, Token>,
     finished: BTreeMap<u64, Result<Batch, Error>>,
     ready: VecDeque<Result<Batch, Error>>,
     remaining: Option<u64>,
@@ -53,45 +62,18 @@ impl Output {
     }
 }
 
-pub(crate) struct Stage<T>(RingMutex<VecDeque<T>>);
-
-impl<T> Default for Stage<T> {
-    fn default() -> Self { Self(RingMutex::new(VecDeque::new())) }
-}
-
-impl<T> Stage<T> {
-    pub fn push(&self, item: T) { self.0.lock().unwrap().push_back(item); }
-    fn pop(&self) -> Option<T> { self.0.lock().unwrap().pop_front() }
-    pub(crate) fn take(&self) -> Vec<T> { mem::take(&mut *self.0.lock().unwrap()).into() }
-}
-
 pub struct Scan {
-    cpu: Stage<Token>,
-    pub(crate) blocked: Stage<Token>,
+    pub(crate) cpu: Arc<Stage<Token>>,
+    pub(crate) blocked: Mutex<Vec<Token>>,
     io: Stage<Request>,
     pub(crate) landed: Arc<Stage<Landing>>,
-    pub(crate) reads: Mutex<Reads>,
     pub(crate) refused: Mutex<Vec<Arc<Extent>>>,
     pub(crate) bank: Budget,
     pub(crate) id: ScanId,
-    pub(crate) epoch: Arc<EventCount>,
+    pub(crate) sleep: Arc<EventCount>,
+    pub(crate) policy: Arc<schedule::Policy>,
     output: Mutex<Output>,
 }
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SleepKey(u64);
-
-#[derive(Debug, Default)]
-pub(crate) struct EventCount(AtomicU64);
-
-impl EventCount {
-    fn listen(&self) -> SleepKey { SleepKey(self.0.load(SeqCst)) }
-    pub fn notify(&self) { self.0.fetch_add(1, SeqCst); }
-}
-
-#[derive(Debug, PartialEq)]
-pub enum Turned { Did, Idle(SleepKey), Done }
-pub struct Worker(pub usize);
 
 impl Scan {
     pub fn new(plan: Plan) -> Self {
@@ -105,98 +87,80 @@ impl Scan {
     }
 
     pub fn open(plan: Plan, bank: Budget, remaining: Option<u64>, ordered: bool) -> Self {
-        let (id, epoch) = {
-            let mut bank = bank.lock().unwrap();
-            (bank.open(), bank.epoch.clone())
+        Self::configured(plan, bank, remaining, ordered, Config::default())
+    }
+
+    pub fn configured(plan: Plan, bank: Budget, remaining: Option<u64>, ordered: bool, config: Config) -> Self {
+        let (id, sleep) = {
+            let mut bank = bank.lock().counted().unwrap();
+            let id = bank.open();
+            (id, bank.sleep(id))
         };
+        let n = config.workers;
+        assert!((1..=64).contains(&n));
         let scan = Self {
-            cpu: Stage::default(), blocked: Stage::default(), io: Stage::default(), landed: Arc::default(),
-            output: Mutex::new(Output { remaining, unordered: !ordered, ..Output::default() }),
-            reads: Mutex::default(), refused: Mutex::default(), bank, id, epoch,
+            cpu: Arc::new(Stage::new(n)), blocked: Mutex::default(), io: Stage::new(n),
+            landed: Arc::new(Stage::new(n+1)), policy: Arc::new(schedule::Policy::new(config)),
+            output: Mutex::new(Output { reads: Some(Arc::default()), remaining, unordered: !ordered, ..Output::default() }),
+            refused: Mutex::default(), bank, id, sleep,
         };
         if remaining == Some(0) || plan.end == 0 {
             scan.end();
         } else {
             let region = Region { rows: 0..plan.end, above: vec![] };
             let root = Token::new(region, plan);
-            scan.output.lock().unwrap().live.insert(0, root.block.clone());
-            root.start(&scan);
+            scan.output.lock().counted().unwrap().live.insert(0, root.block.clone());
+            scan.output.lock().counted().unwrap().frontier.insert(0, root);
         }
         scan
     }
 
-    pub(crate) fn replace<const N: usize>(&self, parent: &Block, children: [Token; N]) {
-        let mut out = self.output.lock().unwrap();
+    pub(crate) fn install(&self, token: &Token) -> bool {
+        let mut out = self.output.lock().counted().unwrap();
+        let Some(live) = out.live.get_mut(&token.block.rows.start) else { return false };
+        *live = token.block.clone();
+        true
+    }
+
+    pub(crate) fn replace<const N: usize>(&self, parent: &Block, children: [Token; N], local: &mut Vec<Token>, room: usize) {
+        let mut out = self.output.lock().counted().unwrap();
         let Some(old) = out.live.remove(&parent.rows.start) else { return };
-        for child in &children {
+        let first = local.len();
+        for child in children {
             let rows = &child.block.rows;
             if out.bound.as_ref().is_none_or(|b| b.intersects(rows)) {
                 out.live.insert(rows.start, child.block.clone());
+                if local.len() < room { local.push(child); }
+                else { out.frontier.insert(rows.start, child); }
             }
         }
+        local[first..].reverse();
         let end = out.advance();
-        if end { self.close(out); } else {
-            drop(out);
-            for token in children {
-                if self.wanted(&token.block) { token.start(self); }
-            }
-        }
+        if end { self.close(out); } else { drop(out); }
         drop(old);
     }
 
-    pub(crate) fn request(&self, reads: Vec<Request>) {
-        if !reads.is_empty() { self.io.0.lock().unwrap().extend(reads); }
-    }
-
-    pub(crate) fn push(&self, token: Token) {
-        self.cpu.push(token);
-        if self.head().is_none() { drop(self.cpu.take()); }
-    }
-
-    pub fn refused(&self) -> usize { self.refused.lock().unwrap().len() }
+    pub fn refused(&self) -> usize { self.refused.lock().counted().unwrap().len() }
 
     pub(crate) fn head(&self) -> Option<u64> {
-        self.output.lock().unwrap().live.keys().next().copied()
+        self.output.lock().counted().unwrap().live.keys().next().copied()
     }
 
     pub(crate) fn wanted(&self, block: &Block) -> bool {
-        self.output.lock().unwrap().wanted(block)
+        self.output.lock().counted().unwrap().wanted(block)
     }
 
-    pub fn turn(&self, worker: &mut Worker, _now_ns: u64, dev: &mut dyn Device) -> Turned {
-        self.drive(worker, dev, false)
+    pub fn turn(&self, worker: &mut Worker, now_ns: u64, dev: &mut dyn Device) -> Turned<'_> {
+        self.drive(worker, now_ns, dev, false)
     }
 
-    pub fn turn_on_debt(&self, worker: &mut Worker, _now_ns: u64, dev: &mut dyn Device) -> Turned {
-        self.drive(worker, dev, true)
-    }
-
-    pub fn changed(&self, key: SleepKey) -> bool { self.epoch.listen() != key }
-
-    fn drive(&self, worker: &mut Worker, dev: &mut dyn Device, debt: bool) -> Turned {
-        let key = self.epoch.listen();
-        if let Some(landing) = self.landed.pop() {
-            self.settle(landing);
-        } else if self.head().is_none() {
-            return Turned::Done;
-        } else if let Some(token) = self.cpu.pop() {
-            if self.wanted(&token.block) { token.run(self, debt); }
-        } else if !self.issue(self.io.take(), worker.0, dev, debt) {
-            let mut progress = false;
-            for token in self.blocked.take() {
-                if let Some(refused) = token.publish(self, debt) {
-                    self.blocked.push(refused);
-                } else { progress = true; }
-            }
-            if !progress { return Turned::Idle(key); }
-        }
-        self.epoch.notify();
-        Turned::Did
+    pub fn turn_on_debt(&self, worker: &mut Worker, now_ns: u64, dev: &mut dyn Device) -> Turned<'_> {
+        self.drive(worker, now_ns, dev, true)
     }
 
     pub(crate) fn finish(&self, region: Region, rows: &Selection, result: Result<Value, Error>) {
         let at = region.rows.start;
-        let mut out = self.output.lock().unwrap();
+        let mut out = self.output.lock().counted().unwrap();
         let Some(old) = out.live.remove(&at) else { return };
         let rows = rows.clip(&region.rows);
         let rows = out.bound.as_ref().map_or_else(|| rows.clone(), |bound| rows.intersect(bound));
@@ -213,52 +177,50 @@ impl Scan {
     }
 
     pub fn tighten(&self, allowed: Selection) {
-        let mut out = self.output.lock().unwrap();
+        let mut out = self.output.lock().counted().unwrap();
         if out.live.is_empty() { return; }
         let allowed = out.bound.take().map_or_else(|| allowed.clone(), |b| b.intersect(&allowed));
         let dead: Vec<_> = out.live.extract_if(.., |_, b| !allowed.intersects(&b.rows)).collect();
+        let abandoned: Vec<_> = out.frontier.extract_if(.., |_, t| !allowed.intersects(&t.block.rows)).collect();
         out.bound = Some(allowed);
         if out.advance() { self.close(out); } else { drop(out); }
         drop(dead);
-        self.epoch.notify();
+        drop(abandoned);
+        self.signal();
     }
 
     pub fn cancel(&self, code: Error) {
-        let mut out = self.output.lock().unwrap();
+        let mut out = self.output.lock().counted().unwrap();
         if out.live.is_empty() { return; }
         out.ready.push_back(Err(code));
         self.close(out);
     }
 
     fn close(&self, mut out: std::sync::MutexGuard<'_, Output>) {
-        let dead = (mem::take(&mut out.live), mem::take(&mut out.finished));
+        let dead = (mem::take(&mut out.live), mem::take(&mut out.finished), mem::take(&mut out.frontier), out.reads.take());
         drop(out);
         drop(dead);
         self.end();
     }
 
     fn end(&self) {
-        drop(self.cpu.take());
-        drop(self.io.take());
-        drop(self.blocked.take());
-        self.bank.lock().unwrap_or_else(|e| e.into_inner()).account(self.id).end(&mut vec![]);
-        drop(self.landed.take());
-        let dead = mem::take(&mut *self.reads.lock().unwrap());
-        drop(dead);
-        self.epoch.notify();
+        self.cpu.clear();
+        self.io.clear();
+        drop(mem::take(&mut *self.blocked.lock().counted().unwrap()));
+        self.bank.lock().counted().unwrap_or_else(|e| e.into_inner()).account(self.id).end(&mut vec![]);
+        self.landed.clear();
+        self.sleep.end();
     }
 
     pub fn next(&self) -> Option<Result<Batch, Error>> {
-        self.output.lock().unwrap().ready.pop_front()
+        let batch = self.output.lock().counted().unwrap().ready.pop_front();
+        if batch.is_some() { self.signal(); }
+        batch
     }
 }
 
 impl Drop for Scan {
     fn drop(&mut self) {
-        self.bank.lock().unwrap_or_else(|e| e.into_inner()).account(self.id).end(&mut vec![]);
+        self.bank.lock().counted().unwrap_or_else(|e| e.into_inner()).account(self.id).end(&mut vec![]);
     }
 }
-
-#[cfg(all(test, loom, feature = "loom"))]
-#[path = "sleep_tests.rs"]
-mod tests;

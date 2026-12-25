@@ -6587,6 +6587,7 @@ dependencies = [
 name = "scandal-next"
 version = "0.1.0"
 dependencies = [
+ "divan",
  "loom",
  "parking_lot 0.12.5",
  "rustc-hash",
@@ -6667,6 +6668,7 @@ dependencies = [
 name = "scandal-next-core"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "loom",
 ]
 

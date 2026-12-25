@@ -166,7 +166,6 @@ fn guards_and_selection_exclude_bad_entries() {
         let mut ids = Expressions::default();
         let bound = ratio.bind(&col.dtype).unwrap();
         let run = col.compile(&mut ids, &bound);
-        assert!(run.split.parts[1].fallible);
         let expected = col.direct(&rows, &bound, &mut ctx).unwrap();
         for (row, value) in rows.into_iter().zip(expected) { assert_eq!(run.at(row, &mut ctx).unwrap(), value); }
         let zero = eq(root(), lit(0i32));
@@ -178,4 +177,18 @@ fn guards_and_selection_exclude_bad_entries() {
             for row in 0..col.flat.len() { run.at(row, &mut ctx).unwrap(); }
         }
     }
+}
+
+#[test]
+fn review_guarded_null_cast() {
+    let dt = DType::Primitive(PType::I32, NonNullable);
+    let col = dict(Column::leaf(dt.clone(), vec![7i32.into()]), vec![None, Some(0)], Nullable);
+    let cast = vortex_expr::cast(root(), dt);
+    let mut ids = Expressions::default();
+    let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+    let guarded = case_when(is_null(root()), lit(42i32), cast.clone()).bind(&col.dtype).unwrap();
+    let run = col.compile(&mut ids, &guarded);
+    assert_eq!(run.at(0, &mut ctx).unwrap(), 42i32.into());
+    assert_eq!(run.at(1, &mut ctx).unwrap(), 7i32.into());
+    assert!(col.compile(&mut ids, &cast.bind(&col.dtype).unwrap()).at(0, &mut ctx).is_err());
 }

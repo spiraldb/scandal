@@ -86,11 +86,8 @@ pub struct Stage {
 pub struct Plan {
     pub shape: Shape,
     pub pieces: Vec<Piece>,
-    /// The pieces in the order of their keys.
-    pub order: Vec<u16>,
     /// The four dictionaries of a group of eight batches: a read and a parse each.
     pub cells: Vec<Piece>,
-    pub cell_order: Vec<u16>,
     pub stages: Vec<Stage>,
 }
 
@@ -182,14 +179,6 @@ impl Shape {
         }
     }
 
-    pub fn objects(self, n: u64) -> usize {
-        match self {
-            Shape::Files | Shape::Whole => n as usize,
-            Shape::Wide => 105,
-            _ => 8,
-        }
-    }
-
     pub fn span(self, pos: u64, bytes: Bytes) -> Span {
         let column = self.rows() * 4;
         match bytes {
@@ -260,22 +249,7 @@ impl Shape {
         }
         let cells = b.0;
         let stages = stages(&pieces);
-        let (order, cell_order) = (self.order(&pieces), self.order(&cells));
-        Plan { shape: self, pieces, order, cells, cell_order, stages }
-    }
-
-    fn order(self, pieces: &[Piece]) -> Vec<u16> {
-        let mut order: Vec<u16> = (0..pieces.len() as u16).collect();
-        order.sort_by_key(|&index| self.sort_key(&pieces[index as usize]));
-        order
-    }
-
-    /// What a key is ordered by, for any position: kind, ordinal, start of the bytes.
-    fn sort_key(self, piece: &Piece) -> (Kind, u64, u64) {
-        match piece.bytes {
-            Some(bytes) => (piece.kind, u64::from(self.span(1, bytes).object), self.span(1, bytes).start),
-            None => (piece.kind, piece.ordinal, 0),
-        }
+        Plan { shape: self, pieces, cells, stages }
     }
 }
 
@@ -313,11 +287,6 @@ impl Plan {
     /// Private nanoseconds of one batch.
     pub fn work(&self) -> u64 {
         self.pieces.iter().map(|piece| piece.cost + piece.inside.iter().map(|inside| inside.1).sum::<u64>()).sum()
-    }
-
-    /// The share of a batch's work that is done before its first read.
-    pub fn explore(&self) -> f64 {
-        self.stages[0].costs.iter().sum::<u64>() as f64 / self.work() as f64
     }
 
     /// The control: the same private work with nothing shared.

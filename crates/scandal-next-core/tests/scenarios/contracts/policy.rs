@@ -2,7 +2,7 @@
 //! independent of the link. All samples in one stream have the same exact rate.
 use super::{Check, Log, Rng, Trial};
 
-fn link(seed: u64) -> (u64, u64) {
+pub(super) fn link(seed: u64) -> (u64, u64) {
     let mut r = Rng(seed);
     (1 + r.pick(50_000) as u64, 100 + r.pick(3_900) as u64) // µs, bytes/µs
 }
@@ -12,7 +12,7 @@ fn link(seed: u64) -> (u64, u64) {
 const BYTES: u64 = 2 << 20;
 const MICROS: u64 = 1_000;
 
-fn samples(bytes_first: bool) -> [(u64, u64); 3] {
+pub(super) fn samples(bytes_first: bool) -> [(u64, u64); 3] {
     let (bytes, time) = if bytes_first { (BYTES, 512) } else { (64_000, MICROS) };
     let unit = bytes / time;
     [(unit, 1), (bytes - 2 * unit, time - 2), (unit, 1)]

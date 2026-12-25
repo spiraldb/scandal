@@ -29,10 +29,10 @@ static TPC: LazyLock<Vec<Query>> = LazyLock::new(|| queries(TPCH, false));
 
 
 impl Query {
-    fn split<const COUNT: bool>(&self) -> [usize; 4] {
+    fn split<const COUNT: bool>(&self) -> [usize; 3] {
         let mut ids = Expressions::default();
         let mut seen = HashSet::new();
-        let mut counts = [0; 4];
+        let mut counts = [0; 3];
         for (phase, exprs) in [&self.filters, &self.outputs].into_iter().enumerate() {
             for e in exprs {
                 let split = ids.split(Node::Struct, &self.schema, e, &|_| true).unwrap();
@@ -44,7 +44,7 @@ impl Query {
                     let dict = ids.split(node, &values, &p.expr, &|_| true).unwrap();
                     if COUNT {
                         for entry in dict.parts.iter().filter(|p| p.child == Child::Values) {
-                            let kind = if entry.expr.is_root() { 2 } else if entry.fallible { 3 } else { phase };
+                            let kind = if entry.expr.is_root() { 2 } else { phase };
                             counts[kind] += 1;
                         }
                     }
@@ -72,8 +72,8 @@ fn tpch(b: divan::Bencher, query: usize) {
 fn main() {
     for (suite, queries) in [("CB", &*CLICK), ("H", &*TPC)] {
         for (i, query) in queries.iter().enumerate() {
-            let [f, o, raw, selected] = query.split::<true>();
-            println!("{suite} {} {f}/{o}/{raw}/{selected}", i+1);
+            let [f, o, raw] = query.split::<true>();
+            println!("{suite} {} {f}/{o}/{raw}", i+1);
         }
     }
     divan::main();

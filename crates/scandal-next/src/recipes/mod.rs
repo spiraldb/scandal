@@ -24,6 +24,8 @@ use crate::selection::Rows;
 mod residual;
 pub use residual::Residual;
 #[cfg(test)]
+pub(crate) use residual::{Lookup, eval};
+#[cfg(test)]
 mod tests;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]

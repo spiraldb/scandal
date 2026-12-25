@@ -139,7 +139,7 @@ impl Plan {
         if self.pieces.iter().any(|p| matches!(p.source, Source::Dictionary)) {
             plan = plan.holding(dict);
         }
-        World::limited(plan, bank, self.limit)
+        World::configured(plan, bank, self.limit, self.workers)
     }
 
     fn compare(&self, w: &World, first: Option<u32>) {
