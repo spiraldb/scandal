@@ -49,21 +49,6 @@ pub enum Input {
 /// Inputs in the order they were asked for.
 pub struct Inputs<'a>(pub &'a [Input]);
 
-#[cfg(test)]
-impl Inputs<'_> {
-    pub fn len(&self) -> usize { self.0.len() }
-    pub fn is_empty(&self) -> bool { self.0.is_empty() }
-    pub fn bytes(&self, i: usize) -> &ByteBuffer {
-        match &self.0[i] { Input::Bytes(b) => b, Input::Value(_) => panic!("input {i} is a value") }
-    }
-    pub fn value<T: Send + Sync + 'static>(&self, i: usize) -> Arc<T> {
-        match &self.0[i] {
-            Input::Value(v) => Arc::clone(v).downcast().expect("cell type"),
-            Input::Bytes(_) => panic!("input {i} is bytes"),
-        }
-    }
-}
-
 /// One request. A span lends bytes, a cell supplies a shared value. Only the
 /// engine binds the two, so a handle cannot be applied to another leaf.
 pub trait Request: Sized + Send + Sync + 'static {

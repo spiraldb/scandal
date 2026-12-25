@@ -203,22 +203,24 @@ fn dynamic_conditions_decide_nothing_that_a_later_value_may_take_back() {
 #[ignore = "the engine does not yet open output columns after the filter (D23)"]
 fn a_chunk_that_describes_itself() {
     struct Slice;
-    impl ErasedCodec for Slice {
-        fn open_erased(&self, part: u32, _: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
+    impl Codec for Slice {
+        type Inputs = Cell<Vec<i64>>;
+        type Opened = Vec<i64>;
+        fn open(&self, part: u32, values: Arc<Vec<i64>>) -> VortexResult<Opening<Self>> {
             let from = part as usize * 100;
-            Ok(Step::Ready(Arc::new(inputs.value::<Vec<i64>>(0)[from..from + 100].to_vec()), 800))
+            Ok(Step::Ready(values[from..from + 100].to_vec(), 800))
         }
-        fn decode_erased(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> { Plain::default().decode_erased(run, ctx) }
+        fn decode(&self, run: Run<'_, Self::Opened>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> { Plain::default().decode(run, ctx) }
     }
     let chunk = |start: u64| {
-        let bytes = Cell::new(vec![Need::Bytes(span(2, start, 1000))], |inputs| {
-            let values: Vec<i64> = inputs.bytes(0).chunks_exact(8).map(|v| i64::from_le_bytes(v.try_into().unwrap())).collect();
+        let bytes = Cell::read(span(2, start, 1000), |bytes| {
+            let values: Vec<i64> = bytes.chunks_exact(8).map(|v| i64::from_le_bytes(v.try_into().unwrap())).collect();
             Ok(Step::Ready(values, 8000))
         });
         let again = bytes.clone();
-        Plan::unopened(1000, int(), Cell::new(vec![Need::Value(bytes.erase())], move |_| {
-            let codec: Arc<dyn ErasedCodec> = Arc::new(Slice);
-            let page = |part| Leaf { layout: 0, part, inputs: smallvec![Need::Value(again.erase())], likely: smallvec![], codec: Arc::clone(&codec) };
+        Plan::unopened(1000, int(), Cell::read(bytes, move |_| {
+            let codec = Arc::new(Slice);
+            let page = |part| codec.leaf(part, again.clone());
             Ok(Step::Ready(Arc::new(concat((0..10).map(|part| Plan::leaf(100, int(), page(part))).collect())), 8))
         }))
     };
@@ -282,7 +284,7 @@ struct NeedsDictionary;
 
 impl ErasedCodec for NeedsDictionary {
     fn open_erased(&self, part: u32, _: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
-        if inputs.len() == 1 {
+        if inputs.0.len() == 1 {
             return Ok(Step::More(vec![metadata(0, 8)]));
         }
         Plain::default().open_erased(part, 0, inputs)

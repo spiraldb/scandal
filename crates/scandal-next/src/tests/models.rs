@@ -6,13 +6,12 @@ use std::sync::atomic::{AtomicUsize, Ordering::*};
 
 use loom::model::Builder;
 use loom::thread;
-use smallvec::smallvec;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use crate::plan::{Cell, ErasedCodec, Inputs, Leaf, Need, Opened, Piece, Plan, Shape, Span, Step};
+use crate::plan::{Cell, Codec, Need, Opening, Plan, Run, Shape, Span, Step};
 use crate::reads::{Class, Reads, Urgency, Waiter};
 use crate::resolve::{Slot, Sweep, Until};
 use crate::scan::{LinkEstimate, ReadId};
@@ -21,12 +20,14 @@ const LEN: u32 = 16;
 
 struct Counting(AtomicUsize);
 
-impl ErasedCodec for Counting {
-    fn open_erased(&self, _: u32, _: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
+impl Codec for Counting {
+    type Inputs = Span;
+    type Opened = usize;
+    fn open(&self, _: u32, bytes: &ByteBuffer) -> VortexResult<Opening<Self>> {
         self.0.fetch_add(1, SeqCst);
-        Ok(Step::Ready(Arc::new(inputs.bytes(0).len()), 64))
+        Ok(Step::Ready(bytes.len(), 64))
     }
-    fn decode_erased(&self, _: &[Piece], _: &mut ExecutionCtx) -> VortexResult<ArrayRef> { vortex_bail!("not decoded") }
+    fn decode(&self, _: Run<'_, usize>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> { vortex_bail!("not decoded") }
 }
 
 struct World { reads: Arc<Reads>, codec: Arc<Counting>, ran: [AtomicUsize; 2] }
@@ -35,9 +36,8 @@ impl World {
     fn new() -> Arc<Self> { Arc::new(Self { reads: Reads::new(LinkEstimate::LOCAL_DISK), codec: Arc::new(Counting(AtomicUsize::new(0))), ran: Default::default() }) }
 
     fn slot(&self, part: u32) -> Arc<Slot> {
-        let inputs = smallvec![Need::Bytes(Span { object: 0, offset: u64::from(part * LEN), len: LEN })];
-        let codec: Arc<dyn ErasedCodec> = Arc::clone(&self.codec) as _;
-        let shape = Some(Shape::Leaf(Leaf { layout: 0, part, inputs, likely: smallvec![], codec }));
+        let span = Span { object: 0, offset: u64::from(part * LEN), len: LEN };
+        let shape = Some(Shape::Leaf(self.codec.leaf(part, span)));
         let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
         Slot::leaf(&self.reads, &Arc::new(Plan { rows: 4, dtype, shape, evidence: vec![], refine: None, held: vec![] }), None).0
     }

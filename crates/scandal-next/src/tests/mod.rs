@@ -57,18 +57,21 @@ struct Plain {
     panic_at: Option<i64>,
 }
 
-impl ErasedCodec for Plain {
-    fn open_erased(&self, _: u32, _: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
+impl Codec for Plain {
+    type Inputs = Span;
+    type Opened = Vec<i64>;
+
+    fn open(&self, _: u32, bytes: &ByteBuffer) -> VortexResult<Opening<Self>> {
         (0..self.spin).for_each(|_| std::hint::spin_loop());
-        let values: Vec<i64> = inputs.bytes(0).chunks_exact(8).map(|v| i64::from_le_bytes(v.try_into().unwrap())).collect();
+        let values: Vec<i64> = bytes.chunks_exact(8).map(|v| i64::from_le_bytes(v.try_into().unwrap())).collect();
         assert!(!self.panic_at.is_some_and(|at| values.contains(&at)), "codec panic");
         let weight = values.len() * 8 * self.inflate.max(1);
-        Ok(Step::Ready(Arc::new(values), weight))
+        Ok(Step::Ready(values, weight))
     }
-    fn decode_erased(&self, run: &[Piece], _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    fn decode(&self, run: Run<'_, Self::Opened>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let mut out = vec![];
-        for piece in run {
-            let values = piece.opened.downcast_ref::<Vec<i64>>().unwrap();
+        for piece in run.iter() {
+            let values = piece.opened;
             let rows = piece.rows.start as usize..piece.rows.end as usize;
             out.extend(values[rows].iter().zip(piece.mask.iter()).filter(|(_, keep)| *keep).map(|(v, _)| *v));
         }
@@ -278,8 +281,8 @@ fn filters_and_projects_across_different_leaf_cuts() {
 fn refines_unopened_files_and_coarse_leaves() {
     let file = |start: u64| {
         let footer = Span { object: METADATA, offset: start, len: 4 };
-        let refine = Cell::new(vec![Need::Bytes(footer)], move |inputs| {
-            assert_eq!(inputs.bytes(0).len(), 4);
+        let refine = Cell::read(footer, move |bytes| {
+            assert_eq!(bytes.len(), 4);
             let codec = plain();
             let fields = (0..3).map(|field| {
                 let mut chunk = leaf(&codec, field, start, 1000);
