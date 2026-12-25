@@ -223,6 +223,9 @@ impl Explore {
             match visit.plan.shape.as_ref().unwrap() {
                 Shape::Leaf(_) => vortex_bail!("the root of a plan must be a struct"),
                 Shape::Struct { .. } => {
+                    if !shared.measures.is_empty() && self.later.deletes.is_empty() {
+                        visit.answers(Arc::make_mut(known), shared);
+                    }
                     let cursor = Cursor::new(visit, known, self.rows.clone(), shared)?;
                     self.node = Node::Struct(cursor);
                 }
@@ -415,6 +418,7 @@ impl Cursor {
         let reads = |condition: &&Condition, field: &usize| shared.takes(condition.id()).contains(field);
         // A column that only a proven condition reads is not needed.
         let needed = |field: &usize| shared.projected.contains(field)
+            && (shared.measures.is_empty() || !shared.residual(known, *field).is_empty())
             || filters.iter().any(|condition| !condition.is_advice() && reads(condition, field));
         let mut demanded: Vec<_> = shared.demanded.iter().copied().filter(needed).collect();
         // Filtered columns first, because their evidence decides what is wanted of the others.

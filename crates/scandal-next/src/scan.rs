@@ -14,6 +14,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
+use crate::aggregate::Measure;
 use crate::batch;
 use crate::condition::{Advice, ConditionId, Conditions};
 use crate::evidence::Recheck;
@@ -203,6 +204,7 @@ pub(crate) struct Shared {
     pub ledger: Ledger,
     pub conditions: Conditions,
     pub projection: Vec<Field>,
+    pub measures: Vec<Measure>,
     /// One partial root struct per condition.
     inputs: Vec<Field>,
     pub columns: Vec<Column>,
@@ -310,6 +312,10 @@ impl Scan {
     pub(crate) fn expected(&self, id: ConditionId, kind: Kind) -> f64 { self.0.enter(|shared| shared.ledger.expected(id, kind)) }
 
     pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Self> {
+        Self::open_with_measures(plan, query, config, vec![])
+    }
+
+    pub(crate) fn open_with_measures(plan: Arc<Plan>, query: Query, config: Config, measures: Vec<Measure>) -> VortexResult<Self> {
         let DType::Struct(_, nullability) = &plan.dtype else { vortex_bail!("a scan needs a struct root") };
         vortex_ensure!(!bool::from(*nullability), "a nullable root struct is not supported yet");
         let (limit, advice) = match query.wanted {
@@ -329,7 +335,11 @@ impl Scan {
         demanded.extend(conditions.iter().zip(&inputs).filter(|(condition, _)| !condition.is_advice()).flat_map(|(_, input)| &input.columns));
         demanded.sort_unstable();
         demanded.dedup();
-        let output_names = projection.iter().map(|field| field.name(&plan.dtype)).collect::<VortexResult<_>>()?;
+        let output_names = if measures.is_empty() {
+            projection.iter().map(|field| field.name(&plan.dtype)).collect::<VortexResult<_>>()?
+        } else {
+            (0..measures.len()).map(|i| format!("m{i}")).collect()
+        };
         let reads = Reads::new(config.link, config.resident.clone());
         let task = (limit > 0 && plan.rows > 0).then(|| Task::Explore(Explore::new(plan)));
         let scan = Shared {
@@ -340,6 +350,7 @@ impl Scan {
             projected,
             demanded,
             output_names,
+            measures,
             ordered: query.ordered,
             remaining: AtomicU64::new(limit),
             batch_rows: AtomicU64::new(limit.min(BATCH_ROWS)),
@@ -503,6 +514,7 @@ impl Shared {
             projected: vec![],
             demanded: vec![],
             output_names: FieldNames::default(),
+            measures: vec![],
             session: config.session,
             notify: config.notify,
             workers: AtomicUsize::new(0),
@@ -638,7 +650,8 @@ impl Shared {
             return vec![];
         }
         self.check_unissued(ctx);
-        let gap = MAX_GAP.min(self.round_trip_bytes() as u64);
+        // A gap can be an entire zone already answered from metadata.
+        let gap = if self.measures.is_empty() { MAX_GAP.min(self.round_trip_bytes() as u64) } else { 0 };
         self.reads.take(max, gap, now_ns()).into_iter()
             .map(|flight| Read { span: flight.span, flight: Some(flight), scan: WeakHandle::new(self) }).collect()
     }

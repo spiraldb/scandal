@@ -12,7 +12,7 @@ use crate::fields::Path;
 
 /// What may be known of rows besides that some are ruled out.
 #[derive(Clone, PartialEq, Eq)]
-pub enum Fact { Holds(ConditionId), NotNull(Path) }
+pub enum Fact { Holds(ConditionId), NotNull(Path), Answered(usize) }
 
 #[derive(Clone, Default)]
 pub struct Known {
@@ -20,6 +20,9 @@ pub struct Known {
     pub candidates: RowSet,
     /// Rows where a fact is known. Only grows.
     proven: SmallVec<[(Fact, RowSet); 2]>,
+    /// (First root row of the zone, measure, non-null contribution).
+    /// Sorted by row before the first cut. `extend` appends disjoint ranges in order.
+    pub partials: Vec<(u64, usize, i128)>,
 }
 
 /// What one source decided about the rows of a node, in root rows.
@@ -40,13 +43,16 @@ pub fn root_rows(rows: &RowSet, base: u64, span: &Range<u64>) -> VortexResult<Ro
 
 impl Known {
     pub fn all(rows: Range<u64>) -> Self {
-        Self { candidates: RowSet::from_range(rows), proven: SmallVec::new() }
+        Self { candidates: RowSet::from_range(rows), ..Self::default() }
     }
 
     pub fn clip(&self, rows: Range<u64>) -> Self {
+        let first = self.partials.partition_point(|&(at, ..)| at < rows.start);
+        let end = self.partials.partition_point(|&(at, ..)| at < rows.end);
         let rows = RowSet::from_range(rows);
         Self {
             candidates: self.candidates.intersect(&rows),
+            partials: self.partials[first..end].to_vec(),
             proven: self.proven.iter().map(|(fact, set)| (fact.clone(), set.intersect(&rows))).filter(|(_, set)| !set.is_empty()).collect(),
         }
     }
@@ -86,6 +92,19 @@ impl Known {
         }
     }
 
+    /// Two tables can describe overlapping zones. A partial cannot be
+    /// trimmed, so the second offer must be disjoint from every accepted one.
+    pub fn answer(&mut self, slot: usize, zone: Range<u64>, value: Option<i128>) {
+        let fact = Fact::Answered(slot);
+        if self.proven.iter().any(|(other, rows)| *other == fact && rows.overlaps_range(zone.clone())) {
+            return;
+        }
+        if let Some(value) = value {
+            self.partials.push((zone.start, slot, value));
+        }
+        self.prove(&fact, &RowSet::from_range(zone));
+    }
+
     /// Candidates for which the condition is still open.
     pub fn open(&self, id: ConditionId) -> RowSet { self.lacking(&Fact::Holds(id)) }
 
@@ -99,6 +118,7 @@ impl Known {
 
     pub fn extend(&mut self, other: &Self) {
         self.candidates = self.candidates.union(&other.candidates);
+        self.partials.extend_from_slice(&other.partials);
         for (fact, rows) in &other.proven {
             self.prove(fact, rows);
         }

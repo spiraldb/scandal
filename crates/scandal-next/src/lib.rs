@@ -1,5 +1,6 @@
 //! Scan engine where formats describe and the scan decides. See docs/next/DESIGN.md.
 
+pub mod aggregate;
 mod batch;
 pub mod condition;
 mod evidence;
