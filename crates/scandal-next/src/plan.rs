@@ -164,7 +164,7 @@ pub enum Shape {
     Leaf(Leaf),
 }
 
-/// Costs nothing until visited. Must return equivalent plans with the same cells on every call.
+/// Costs nothing until visited. Must return equivalent plans and preserve the identity of shared cells.
 #[derive(Clone)]
 pub struct Children(Arc<dyn Fn(usize) -> VortexResult<Arc<Plan>> + Send + Sync>);
 
@@ -262,8 +262,13 @@ impl Directory {
     ///
     /// Panics with more than [`Self::MAX_FILES`].
     pub fn plan(dtype: DType, files: Vec<Cell<Arc<Plan>>>) -> Plan {
-        let (row_ends, child) = (Self::row_ends(files.len()), dtype.clone());
-        let children = Children::new(move |file| Ok(Arc::new(Plan::unopened(Self::STRIDE, child.clone(), files[file].clone()))));
+        Self::lazy(dtype, files.len(), move |file| files[file].clone())
+    }
+
+    /// Build each file's private footer cell when its child is visited.
+    pub fn lazy(dtype: DType, files: usize, footer: impl Fn(usize) -> Cell<Arc<Plan>> + Send + Sync + 'static) -> Plan {
+        let (row_ends, child) = (Self::row_ends(files), dtype.clone());
+        let children = Children::new(move |file| Ok(Arc::new(Plan::unopened(Self::STRIDE, child.clone(), footer(file)))));
         Plan::concat(dtype, row_ends, children)
     }
 

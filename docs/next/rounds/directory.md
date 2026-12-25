@@ -7,9 +7,9 @@ At 2^40 each operation allocates 1.00 to 1.39 times what it does at 2^23.
 
 ## What there is
 
-- `Directory` in `plan.rs`: `plan(dtype, files)` is a Concat with one unopened child per file, 2^40 addresses each. `row_ends` gives the ends for a table of file statistics, and `locate(address)` gives the file and the row in it.
+- `Directory` in `plan.rs`: `plan(dtype, files)` is a Concat with one unopened child per file, 2^40 addresses each. `Directory::lazy` builds footer cells through `Children` as files are visited. `row_ends` gives the ends for a table of file statistics, and `locate(address)` gives the file and the row in it.
 - An unopened node above the struct level may turn out to have fewer rows than it claimed. `region` then clips its rows to what the file has. Below a struct, counts must match exactly, because columns share them. The refined type must equal the declared one.
-- One look at evidence weighs at most 2^20 rows in the ledger. Without the cap, one file of 2^40 claimed rows outweighs everything measured before it.
+- The ledger counts decisions on surviving candidates still needing the condition. Structs and columns have exact counts. Above them an unopened node or a Concat may include unused addresses, so its evidence prunes without contributing row weights.
 
 ## Results
 
@@ -33,11 +33,22 @@ One case in four of the oracle has up to 40 files, with empty files, deletes and
 | none | 8 | `Fixed(0)` | 1 | 2 |
 | none | 8 | `Adaptive` | 8 | 9 to 11 |
 | 1 row in 1,000 | 1 or 8 | `Fixed(0)` | 71 (what the answer needs) | 125 |
-| 1 row in 1,000 | 1 or 8 | `Adaptive` | 72 to 79 | 125 to 139 |
+| 1 row in 1,000 | 1 or 8 | `Adaptive` | 72 to 79 | 125 to 155 |
 
 ### 100,000 files
 
-`FILES=100000`, release. CPU time from 10,000 to 100,000 files grows by files^1.00 to files^1.02, with or without order, limit and file statistics. At most 2.7 MB are live without statistics. With statistics that rule out every second file it is 21.9 MB, against 2.2 MB for 10,000 files, so linear at about 220 bytes a file. The test uses CPU time because wall time gave exponents up to 1.67 on a busy machine.
+The original 2.7 MB figure omitted the directory. With eager footer cells, construction took 22,400,368 bytes and an unfiltered full scan added 2,785,972 bytes for a **25,186,340-byte peak**. Ordered LIMIT 1 still peaked at 22,415,424 bytes.
+
+With lazy cells, `FILES=100000` in the release addresses test gave these allocation counts in bytes. The scan column includes query setup and measures the increase above live storage at the end of construction. Construction temporaries such as catalog zones can already be gone then, so the combined peak is measured directly.
+
+| Scan | Construction peak | Scan increase | Combined peak |
+|---|---:|---:|---:|
+| Ordered LIMIT 1 | 800,424 | 15,680 | 816,104 |
+| Full, either order | 800,424 | 473,572 | 1,273,996 |
+| Unmet LIMIT, either order | 800,424 | 483,813 | 1,284,237 |
+| File statistics, half matching | 31,202,264 | 22,430,660 | 31,202,264 |
+
+LIMIT 1 built three cells and issued four reads. Row ends still take eight bytes per file.
 
 ### ClickBench, 100 Parquet files
 

@@ -5,7 +5,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::condition::{Condition, ConditionId, Generation};
-use crate::policy::{CONSULTED_ROWS, FUTILE, MAX_SKIP, PRIOR_REJECTION};
+use crate::policy::{FUTILE, MAX_SKIP, PRIOR_REJECTION};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind { TreeZones, ColumnZones, Values }
@@ -58,10 +58,9 @@ impl Ledger {
         let decided = excluded + proven;
         let mut inner = self.0.lock();
         let entry = inner.evidence.entry((condition, kind)).or_default();
-        let weight = (CONSULTED_ROWS as f64 / tested.max(1) as f64).min(1.0);
-        entry.tested += tested as f64 * weight;
-        entry.decided += decided as f64 * weight;
-        entry.excluded += excluded as f64 * weight;
+        entry.tested += tested as f64;
+        entry.decided += decided as f64;
+        entry.excluded += excluded as f64;
         entry.futile = if decided > 0 { 0 } else { entry.futile + 1 };
         if entry.futile >= FUTILE {
             entry.skip = 1_u32.checked_shl(entry.futile - FUTILE).unwrap_or(MAX_SKIP).min(MAX_SKIP);

@@ -185,3 +185,48 @@ fn a_chunk_that_describes_itself() {
     let read: u32 = reads.iter().filter(|span| span.object == 2).map(|span| span.len).sum();
     assert_eq!(read, 0, "bytes of an output column read before its filter ran");
 }
+
+#[test]
+fn ledger_counts_only_candidates() {
+    let mut child = structure(vec![leaf(&plain(), 0, 0, 100)]);
+    child.evidence = evidence(vec![(0, Cell::ready(zones(0, 0, 100, 50)))]);
+    let plan = concat(vec![child]).with_deletes(Cell::ready(RowSet::from_range(10..90)));
+    let scan = open(plan, Setup { filter: Some(lt(col("a"), 50)), projection: vec![0], ..Default::default() });
+    assert_eq!(run(&scan).len(), 10);
+    let id = crate::condition::ConditionId(0);
+    assert_eq!(scan.ledger().expected(id, crate::ledger::Kind::TreeZones), 270.0 / 1020.0);
+    assert_eq!(scan.ledger().useful(&[id]), 0.25);
+}
+
+#[test]
+fn ledger_ignores_directory_padding() {
+    let mut plan = Directory::plan(root(1), vec![Cell::ready(Arc::new(structure(vec![leaf(&plain(), 0, 0, 10)])))]);
+    let table = ZoneTable::from_zones(int(), Directory::row_ends(1), &[zone(0, 9)], &mut ExecutionCtx::new(session())).unwrap();
+    plan.evidence = evidence(vec![(0, Cell::ready(table))]);
+    let scan = open(plan, Setup { filter: Some(lt(col("a"), 50)), projection: vec![0], ..Default::default() });
+    assert_eq!(run(&scan).len(), 10);
+    assert_eq!(scan.ledger().expected(crate::condition::ConditionId(0), crate::ledger::Kind::TreeZones), 0.25);
+}
+
+#[test]
+fn ledger_weights_exact_counts_in_full() {
+    let ledger = crate::ledger::Ledger::default();
+    let id = crate::condition::ConditionId(0);
+    let kind = crate::ledger::Kind::TreeZones;
+    let m = 1 << 20;
+    ledger.consulted(id, kind, 4*m, 0, 0);
+    ledger.consulted(id, kind, m, m, 0);
+    assert_eq!(ledger.expected(id, kind), (m + 250) as f64 / (5*m + 1000) as f64);
+}
+
+#[test]
+fn ledger_counts_sparse_column_candidates() {
+    let mut column = leaf(&plain(), 0, 0, 100);
+    column.evidence = own(Cell::ready(zones(0, 0, 100, 50)));
+    let plan = structure(vec![column]).with_deletes(Cell::ready(RowSet::from_range(10..80)));
+    let scan = open(plan, Setup { filter: Some(lt(col("a"), 50)), projection: vec![0], ..Default::default() });
+    assert_eq!(run(&scan).len(), 10);
+    let id = crate::condition::ConditionId(0);
+    assert_eq!(scan.ledger().expected(id, crate::ledger::Kind::ColumnZones), 280.0 / 1030.0);
+    assert!((scan.ledger().useful(&[id]) - 1.0 / 6.0).abs() < 1e-12);
+}

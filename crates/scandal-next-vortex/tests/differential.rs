@@ -149,3 +149,17 @@ fn a_nested_struct_fails_only_when_read() {
     let got = concat(rows, &want, &session);
     assert_eq!(got.as_struct().column(0).as_list::<i32>(), want.as_struct().column(0).as_list::<i32>());
 }
+
+#[test]
+fn ordered_limit_crosses_file_boundaries() {
+    let session = session();
+    let mut rng = Rng(1);
+    let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..12));
+    let batch = RecordBatch::try_from_iter([("x", values)]).unwrap();
+    let files = [(0, 2), (2, 3), (5, 7)].map(|(start, len)| write(&mut rng, &batch.slice(start, len), &session).unwrap());
+    let filter = gt(col("x"), lit(2_i32));
+    let want = expected(&batch, Some(&filter), &[0], &session).slice(0, 4);
+    let (got, _) = common::scan_directory(&mut rng, open, &files, Some(&filter), &[0], Some(4), &session).unwrap();
+    let got = concat(got.into_iter().map(|batch| batch.array).collect(), &want, &session);
+    assert!(same_rows(&got, &want));
+}

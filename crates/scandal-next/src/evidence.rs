@@ -107,14 +107,14 @@ pub struct Ask<'a> {
     pub conditions: &'a [ConditionId],
     /// The root row it is visited for.
     pub row: u64,
-    /// Candidate rows below the node.
+    /// Candidates still lacking a fact, in root rows.
+    pub lacking: &'a dyn Fn(Fact) -> RowSet,
+    /// Estimated candidate count for admission.
     pub rows: u64,
     /// The first live task, which nothing hides a round trip for.
     pub head: bool,
     /// The field that the node is a column of.
     pub column: Option<FieldOrdinal>,
-    /// Whether a field is known to hold no null in the candidates below the node.
-    pub not_null: &'a dyn Fn(FieldOrdinal) -> bool,
 }
 
 impl Ask<'_> {
@@ -213,7 +213,13 @@ impl Visit {
         let excluded = root(&proof.proven_false)?;
         // A dynamic condition may tighten again.
         let proven = if shared.conditions.get(condition).is_dynamic() { RowSet::default() } else { root(&proof.proven_true)? };
-        shared.ledger.consulted(condition, kind, ask.rows, excluded.len(), proven.len());
+        // Above a struct, unopened nodes and concats may include empty addresses.
+        if ask.column.is_some() || matches!(self.plan.shape, Some(Shape::Struct { .. })) {
+            let tested = (ask.lacking)(Fact::Holds(condition));
+            if !tested.is_empty() {
+                shared.ledger.consulted(condition, kind, tested.len(), tested.intersect(&excluded).len(), tested.intersect(&proven).len());
+            }
+        }
         if !excluded.is_empty() || !proven.is_empty() {
             seen.findings.push(Finding { rows: self.rows(), excluded, proven: Some((Fact::Holds(condition), proven)) });
         }
@@ -229,7 +235,7 @@ impl Visit {
             if values.len() as u64 > ask.rows {
                 return Ok(());
             }
-            let not_null = (ask.not_null)(*field) || seen.findings.iter().any(|finding| {
+            let not_null = (ask.lacking)(Fact::NotNull(*field)).is_empty() || seen.findings.iter().any(|finding| {
                 matches!(&finding.proven, Some((fact, rows)) if *fact == Fact::NotNull(*field) && rows.len() == self.plan.rows)
             });
             for &id in &offer.conditions {
