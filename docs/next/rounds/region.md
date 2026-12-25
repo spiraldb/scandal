@@ -30,3 +30,20 @@ Rejoining a cut leaf visited four values twice. Append now unifies the crossing 
 Core lines fell from 6,754 at b90160f5 to 6,745, counting comments and blanks under
 scandal-next/src and excluding test files and test-only items. Ohm rejected custom-labels
 sharing. Used -Zohm-defaults=no, trust off, five jobs, ci profile and core opt-level 2.
+
+- Core passed 170 tests including doctests. The 11 ignores cover D23, bounded admission
+  of empty outputs and reporting studies. Both simulator oracles passed seeds 0–4,999.
+- All 17 Loom models and the CI log check passed. All 2,000 generated cases passed
+  (6,250 executions). No release build or wall-time comparison.
+- All 40 reader tests passed across Arrow, DuckDB, Lance, Parquet and Vortex.
+
+## Physical work
+
+Base3's 21 cases used compare --engine new --workers 1 --io 0 --check.
+All row counts and fingerprints matched (33,395,905 rows). The paged fixture disappeared.
+Rebuilding it from the same partitions reproduced all six baseline results exactly.
+20 cases matched reads and bytes. The full run went from 1,573 reads and 582,660,367
+bytes to 1,576 and 582,659,711. Only hits_adv.p changed, from 111 reads to 114.
+Over 21 alternating pairs both binaries ranged from 111 to 118, with identical medians
+of 114 reads and 1,964,025 bytes. Pinned to one CPU, all five pairs matched Base3's
+111 reads and 1,964,681 bytes. Host timing still affects individual runs.
