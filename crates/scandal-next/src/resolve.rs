@@ -9,7 +9,7 @@ use std::sync::{Arc, Weak};
 
 use smallvec::SmallVec;
 use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexResult, vortex_bail, vortex_err};
+use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
 
 use crate::plan::{AnyCell, Input, Inputs, Leaf, Need, Plan, Shape, Span, Step, Value};
 use crate::policy::{EVICT_LOOKS, LIKELY, speculate};
@@ -137,6 +137,21 @@ impl State {
         tally.required += required as isize - std::mem::replace(&mut self.required, required) as isize;
     }
 
+    /// Tells the waiters. What cannot be done without stops the task at once.
+    fn release(&mut self, failed: bool) {
+        let failed = failed && self.insisted;
+        self.waiters.drain(..).for_each(|event| if failed { event.fail() });
+    }
+
+    /// Of an input that it cannot do without.
+    fn failure(&self) -> Option<VortexError> {
+        self.inputs.iter().filter(|_| self.insisted).find_map(|dep| match dep {
+            Dep::Bytes { here: Some(Err(error)), .. } => Some(error.clone()),
+            Dep::Slot(slot) => slot.failure(),
+            _ => None,
+        })
+    }
+
     fn abandon(&mut self, tally: &mut Tally) -> (Deps, Deps) {
         if self.phase != Phase::Wanted {
             return Default::default();
@@ -204,6 +219,7 @@ impl Slot {
 
     pub fn is_done(&self) -> bool { self.outcome.get().is_some() }
     fn is_failed(&self) -> bool { matches!(self.outcome.get(), Some(Err(_))) }
+    fn failure(&self) -> Option<VortexError> { self.outcome.get()?.as_ref().err().cloned() }
 
     /// Whether the bytes that it asked for have arrived.
     pub fn is_here(&self) -> bool {
@@ -272,18 +288,19 @@ impl Slot {
             let _ = self.outcome.set(Err(error.clone()));
             state.phase = Phase::Done;
             *here = Some(bytes);
-            state.waiters.clear();
+            state.release(true);
             let gone = state.clear(false, tally);
             drop(guard);
             drop(gone);
             self.reads.forget(self);
             return;
         }
+        let failed = bytes.is_err() && state.insisted;
         *here = Some(bytes);
-        if state.is_missing() {
+        if state.is_missing() && !failed {
             return;
         }
-        state.waiters.clear();
+        state.release(failed);
         if matches!(self.source, Source::Cell(_)) {
             // Kept for whoever asks next, even if nobody gets to parse it, so it is no batch's runway.
             state.urgency = None;
@@ -325,7 +342,7 @@ impl Slot {
         let weight = outcome.as_ref().ok().map(|(_, weight)| *weight);
         let _ = self.outcome.set(outcome.map(|(value, _)| value));
         state.phase = Phase::Done;
-        state.waiters.clear();
+        state.release(weight.is_none());
         sweep.used += if weight.is_some() { state.inputs.iter().map(Dep::used).sum::<usize>() } else { 0 };
         let gone = state.clear(weight.is_some(), &mut sweep.tally);
         // What the value still refers to stays in memory with it, and counted.
@@ -536,6 +553,15 @@ impl<'a> Sweep<'a> {
             }
         }
         state.recount(&mut self.tally);
+        if let Some(error) = state.failure() {
+            if until == Until::Asked {
+                self.waiter.iter().for_each(Waiter::fail);
+            } else {
+                state.phase = Phase::Running;
+                self.run.push(Run { slot: Arc::clone(slot), inputs: Err(error) });
+            }
+            return false;
+        }
         let mut ready = !state.is_missing();
         if !ready {
             self.subscribe(state);
@@ -735,7 +761,10 @@ impl Shared {
             let (mut leaves, runs) = (0, sweep.run.len());
             if !sweep.open(|leaf| { leaves += 1; self.note_opened(leaf) }) {
                 match sweep.waiter {
-                    Some(waiter) if sweep.subscribed => return Ok(Drive::Wait(waiter)),
+                    Some(waiter) if sweep.subscribed => {
+                        let failure = slots.clone().filter(|(_, class)| *class == Class::Required).find_map(|(slot, _)| slot.failure());
+                        return failure.map_or(Ok(Drive::Wait(waiter)), Err);
+                    }
                     Some(_) => vortex_bail!("a cell needs its own value"),
                     // Look again, and wait for whatever is still missing.
                     None => waiter = Some(Waiter::new(at, &self.reads)),

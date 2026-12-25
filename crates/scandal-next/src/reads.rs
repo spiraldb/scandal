@@ -14,7 +14,7 @@ use crate::plan::Span;
 use crate::policy::{Link, MAX_READ, RAISE_LOOKS};
 use crate::resolve::Slot;
 use crate::scan::{LinkEstimate, Stats};
-use crate::sync::{AtomicU64, AtomicUsize, Mutex, Operation, lock};
+use crate::sync::{AtomicBool, AtomicU64, AtomicUsize, Mutex, Operation, lock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Class { Required, Evidence, Speculative }
@@ -24,26 +24,45 @@ pub enum Class { Required, Evidence, Speculative }
 pub struct Urgency { pub class: Class, pub at: u64 }
 
 /// A parked task. It is ready when every event it subscribed to has happened and it has been parked.
-pub struct Waiter { pub at: u64, count: AtomicUsize, reads: Weak<Reads> }
+/// Or when something has failed that it cannot do without.
+pub struct Waiter { pub at: u64, count: AtomicUsize, failed: AtomicBool, reads: Weak<Reads> }
 
 impl Waiter {
-    pub fn new(at: u64, reads: &Arc<Reads>) -> Arc<Self> { Arc::new(Self { at, count: AtomicUsize::new(1), reads: Arc::downgrade(reads) }) }
+    pub fn new(at: u64, reads: &Arc<Reads>) -> Arc<Self> { Arc::new(Self { at, count: AtomicUsize::new(1), failed: AtomicBool::new(false), reads: Arc::downgrade(reads) }) }
     pub fn subscribe(self: &Arc<Self>) -> Event {
         self.count.fetch_add(1, Relaxed);
         Event(Arc::clone(self))
     }
     /// Parks it. True if everything has happened already.
-    pub fn park(&self) -> bool { self.count.fetch_sub(1, AcqRel) == 1 }
+    pub fn park(&self) -> bool { self.count.fetch_sub(1, AcqRel) == 1 || self.failed.load(Acquire) }
+
+    fn wake(self: &Arc<Self>) {
+        if let Some(reads) = self.reads.upgrade() {
+            reads.woken.lock().iter_mut().for_each(|woken| woken.push(Arc::clone(self)));
+        }
+    }
+
+    /// Readies it whatever else it waits for. Under the lock that parks tasks, `park` sees this, or whoever
+    /// takes the list finds the task parked.
+    pub fn fail(self: &Arc<Self>) {
+        if !self.failed.swap(true, AcqRel) {
+            self.wake();
+        }
+    }
 }
 
 /// Something that a task waits for. It has happened when this is dropped: delivered, failed, or given up
 /// because nobody needs it any more. So no way for a slot to end can forget who waits for it.
 pub struct Event(Arc<Waiter>);
 
+impl Event {
+    pub fn fail(self) { self.0.fail() }
+}
+
 impl Drop for Event {
     fn drop(&mut self) {
-        if self.0.count.fetch_sub(1, AcqRel) == 1 && let Some(reads) = self.0.reads.upgrade() {
-            reads.woken.lock().iter_mut().for_each(|woken| woken.push(Arc::clone(&self.0)));
+        if self.0.count.fetch_sub(1, AcqRel) == 1 {
+            self.0.wake();
         }
     }
 }
@@ -121,6 +140,14 @@ pub struct Tally {
     pub wasted: usize,
 }
 
+/// What a scan that has ended still had, to be dropped outside its lock. Slots point back to the registry,
+/// so they have to let go of each other.
+pub struct Closed { left: Vec<Arc<Slot>>, _kept: VecDeque<Arc<Slot>>, _runs: FxHashMap<u64, Run> }
+
+impl Drop for Closed {
+    fn drop(&mut self) { self.left.iter().for_each(|slot| slot.abandon()); }
+}
+
 pub type Lend = Arc<dyn Fn(Span) -> Option<ByteBuffer> + Send + Sync>;
 
 #[derive(Default)]
@@ -192,6 +219,9 @@ impl Reads {
         let runs = join(members);
         let any = !runs.is_empty();
         let mut inner = lock(&self.inner, Operation::Register);
+        if inner.closed {
+            return false;
+        }
         for mut run in runs {
             // A raise since they were asked for did not find them here.
             run.urgency = run.members.iter().filter_map(Member::urgency).fold(run.urgency, Urgency::min);
@@ -347,17 +377,21 @@ impl Reads {
         self.latency.store(inner.latency(), Relaxed);
     }
 
-    /// Issues nothing more, wakes nobody, and lets go of slots, which point back here.
-    pub fn close(&self) {
+    /// Nothing is queued any more, and nobody is woken.
+    pub fn close(&self) -> Closed {
         *self.woken.lock() = None;
-        lock(&self.inner, Operation::Other).closed = true;
+        let mut inner = lock(&self.inner, Operation::Other);
+        inner.closed = true;
+        inner.waiting = 0;
+        inner.queue.clear();
+        inner.places.clear();
+        let runs = std::mem::take(&mut inner.runs);
+        self.queued.fetch_sub(runs.len(), SeqCst);
+        drop(inner);
         let mut cells = self.cells.lock();
         cells.closed = true;
-        let kept = std::mem::take(&mut cells.kept);
-        let left: Vec<_> = cells.slots.values().filter_map(Weak::upgrade).collect();
-        drop(cells);
-        left.iter().for_each(|slot| slot.abandon());
-        drop(kept);
+        let left = cells.slots.values().filter_map(Weak::upgrade).collect();
+        Closed { left, _kept: std::mem::take(&mut cells.kept), _runs: runs }
     }
 
     pub fn stats(&self) -> Stats {

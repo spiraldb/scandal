@@ -934,7 +934,7 @@ impl Shared {
         self.batch_rows.store((self.batch_rows.load(Relaxed) * 2).min(BATCH_ROWS), Relaxed);
         match result {
             Ok(Some(array)) if first || !self.ordered => return self.deliver(state, at, array),
-            Err(error) if first || !self.ordered && !self.is_limited() => {
+            Err(error) if first || !self.is_limited() => {
                 self.end_in(state, Err(error));
                 return Progress::Continue;
             }
@@ -987,36 +987,39 @@ impl Shared {
 
     pub fn end(&self, end: VortexResult<()>) { self.end_in(self.lock(), end) }
 
+    /// The first end closes the registry in the same step, and is the last thing that anybody is told of.
     fn end_in(&self, mut state: Guard<'_, State>, end: VortexResult<()>) {
+        let is_first = state.end.is_none();
         let dropped = state.end(end);
-        self.unlock(state, dropped);
+        if is_first {
+            let closed = self.reads.close();
+            drop(state);
+            self.notify();
+            drop((dropped, closed));
+        }
     }
 
     /// Lets others know if there is something for them to do.
     fn unlock(&self, state: Guard<'_, State>, dropped: Dropped) {
-        let ended = state.end.is_some();
         // What is dropped makes room.
-        let is_news = ended || !dropped.is_empty() || !state.ready.is_empty() || state.tasks.first_key_value()
+        let is_news = state.end.is_none() && (!dropped.is_empty() || !state.ready.is_empty() || state.tasks.first_key_value()
             .is_none_or(|(&first, entry)| matches!(entry.work, Work::Finished(_))
-                || self.feeds(&state, first).is_some() || self.admits::<false>(&state, first).is_some());
+                || self.feeds(&state, first).is_some() || self.admits::<false>(&state, first).is_some()));
         drop(state);
         drop(dropped);
-        if ended {
-            self.reads.close();
-        }
-        if !is_news {
-            return;
-        }
-        if ended && std::thread::panicking() {
-            // The panic goes on even if the host fails on every call.
-            let _ = catch_unwind(AssertUnwindSafe(|| self.notify()));
-        } else {
+        if is_news {
             self.notify();
         }
     }
 
-    /// Outside all locks.
-    pub fn notify(&self) { (self.notify)() }
+    /// Outside all locks. A panic that is under way goes on, even if the host fails on every call.
+    pub fn notify(&self) {
+        if std::thread::panicking() {
+            let _ = catch_unwind(AssertUnwindSafe(|| (self.notify)()));
+        } else {
+            (self.notify)();
+        }
+    }
 
     /// Readies the tasks whose last event has happened.
     pub fn ready_woken(&self) {
