@@ -42,3 +42,9 @@ Physical Rust lines in src and tests from each reader branch to integration
 
 Production shrank by 21 lines overall. Parquet gained the table binding
 and promotion code. The Lance file reader gained manifest type checks.
+
+Group 4 check passed. DuckDB host and adapter passed 354 tests with
+TMPDIR on NVMe after /tmp filled. All 210 enabled scandal-next* tests passed,
+including 17 DataFusion tests and seven DuckDB reader tests rerun with
+DUCKDB_BIN=/tmp/duckdb-cli/duckdb. Both oracles and generated_cases passed
+2,000 seeds each. Ohm CI profile, six jobs. Ignored tests including D23 stayed ignored.
