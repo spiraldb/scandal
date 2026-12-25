@@ -183,7 +183,7 @@ struct State {
     delivered: u64,
     window: Window,
     closed: bool,
-    /// Of a step that did not return. The next one reports it.
+    /// Of a call that did not return. The next step reports it.
     failed: Option<VortexError>,
 }
 
@@ -299,9 +299,7 @@ impl Scan {
         let shared = &self.0;
         let _ = shared.session.get_or_init(|| ctx.session().clone());
         let started = (shared.clock)();
-        let unwinding = Unwinding(shared);
-        let progress = shared.step(ctx);
-        std::mem::forget(unwinding);
+        let progress = shared.guarded(|| shared.step(ctx));
         if !matches!(progress, Ok(Progress::Idle | Progress::Done)) {
             shared.busy.fetch_add((shared.clock)().saturating_sub(started), Relaxed);
         }
@@ -312,26 +310,17 @@ impl Scan {
     /// whenever reads are queued, and again if this leaves some behind, so a thread that got none may
     /// wait for that. A thread that has no room should not call it, and has to when it has room again.
     pub fn take_reads(&self, max: usize) -> Vec<Read> {
-        self.0.check_unissued();
-        let gap = MAX_GAP.min(self.0.round_trip_bytes() as u64);
-        let reads = self.0.reads.take(max, gap, (self.0.clock)());
-        self.0.announce();
-        reads
+        let shared = &self.0;
+        shared.guarded(|| {
+            shared.check_unissued();
+            let gap = MAX_GAP.min(shared.round_trip_bytes() as u64);
+            let reads = shared.reads.take(max, gap, (shared.clock)());
+            shared.announce();
+            reads
+        })
     }
 
-    pub fn complete(&self, id: ReadId, result: VortexResult<ByteBuffer>) {
-        let Some(waiters) = self.0.reads.complete(id, result, (self.0.clock)()) else { return };
-        let ready: Vec<_> = waiters.into_iter().filter(|waiter| waiter.fire()).collect();
-        // Without a task to ready, only idle workers might care for what the read says of the link.
-        if ready.is_empty() && self.0.idle.load(SeqCst) == 0 {
-            return self.0.reads.settled();
-        }
-        let mut state = self.0.state.lock();
-        state.unpark(&ready);
-        // Under the lock, because an idle check must see either the tasks or the completion.
-        self.0.reads.settled();
-        self.0.unlock(state, vec![]);
-    }
+    pub fn complete(&self, id: ReadId, result: VortexResult<ByteBuffer>) { self.0.guarded(|| self.0.complete(id, result)) }
 
     /// Called from within any other method, on its thread. It must not call back in. Threads that all
     /// step and read alike may treat both reasons the same. If some only read, each reason must reach
@@ -363,14 +352,14 @@ impl Drop for Scan {
     fn drop(&mut self) { self.0.reads.close() }
 }
 
-/// Dropped only if a parser or codec panics. The task and whatever it had begun to open are lost, so
-/// others could wait for them for ever.
+/// Dropped only if a parser, codec, bound or callback panics. The task and whatever it had begun to
+/// open, or the reads that were taken, are lost, so others could wait for them for ever.
 struct Unwinding<'a>(&'a Shared);
 
 impl Drop for Unwinding<'_> {
     fn drop(&mut self) {
         let mut state = self.0.state.lock();
-        state.failed = Some(vortex_err!("a scan step panicked"));
+        state.failed = Some(vortex_err!("a call into the scan panicked"));
         let dropped = state.close();
         self.0.unlock(state, dropped);
     }
@@ -478,6 +467,28 @@ impl Shared {
                 self.leaves_reopened.fetch_add(1, Relaxed);
             }
         }
+    }
+
+    /// For everything that runs code of a format or the host. If that panics the scan ends.
+    fn guarded<T>(&self, run: impl FnOnce() -> T) -> T {
+        let unwinding = Unwinding(self);
+        let result = run();
+        std::mem::forget(unwinding);
+        result
+    }
+
+    fn complete(&self, id: ReadId, result: VortexResult<ByteBuffer>) {
+        let Some(waiters) = self.reads.complete(id, result, (self.clock)()) else { return };
+        let ready: Vec<_> = waiters.into_iter().filter(|waiter| waiter.fire()).collect();
+        // Without a task to ready, only idle workers might care for what the read says of the link.
+        if ready.is_empty() && self.idle.load(SeqCst) == 0 {
+            return self.reads.settled();
+        }
+        let mut state = self.state.lock();
+        state.unpark(&ready);
+        // Under the lock, because an idle check must see either the tasks or the completion.
+        self.reads.settled();
+        self.unlock(state, vec![]);
     }
 
     fn step(&self, ctx: &mut ExecutionCtx) -> VortexResult<Progress> {
