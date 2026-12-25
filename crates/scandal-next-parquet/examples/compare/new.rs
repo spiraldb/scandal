@@ -6,16 +6,16 @@ use std::time::Instant;
 use scandal::plan::FieldOrdinal;
 use scandal_next::condition::Conditions;
 use scandal_next::plan::{AnyCell, Cell, Input, Inputs, Need, Plan, Span, Step};
-use scandal_next::scan::{Config, Lookahead, Query, ReadId, Scan, Stats};
+use scandal_next::scan::{Config, Lookahead, Query, ReadId, Scan, Stats, Wake};
 use vortex_array::ExecutionCtx;
 use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{SharedVortexResult, VortexResult};
 use vortex_session::VortexSession;
 
-use crate::host::{Bell, Disk, Job, Progress, ReadAt};
+use crate::host::{Bell, Disk, Job, Pool, Progress, ReadAt};
 use crate::queries::Case;
 
-pub struct New(Scan);
+pub struct New { scan: Scan, workers: Arc<Bell>, readers: Arc<Bell> }
 
 /// The core resolves cells only inside a scan, and a scan needs the schema first.
 fn resolve(cell: &dyn AnyCell, disk: &Disk) -> VortexResult<Arc<dyn std::any::Any + Send + Sync>> {
@@ -44,7 +44,7 @@ fn resolve(cell: &dyn AnyCell, disk: &Disk) -> VortexResult<Arc<dyn std::any::An
     }
 }
 
-pub fn open(case: &Case, disk: &Disk, session: &VortexSession, workers: usize, bell: &Arc<Bell>) -> VortexResult<New> {
+pub fn open(case: &Case, disk: &Disk, session: &VortexSession, pool: &Pool) -> VortexResult<New> {
     let cell: Cell<Arc<Plan>> = scandal_next_parquet::open(0, disk.len, session);
     let plan = resolve(cell.erase().as_ref(), disk)?.downcast::<Arc<Plan>>().expect("a plan");
     let filter = case.filter(&plan.dtype, session)?;
@@ -57,31 +57,39 @@ pub fn open(case: &Case, disk: &Disk, session: &VortexSession, workers: usize, b
     };
     let start = Instant::now();
     let config = Config {
-        workers,
+        workers: pool.workers,
         memory: 1 << 30,
         lookahead: Lookahead::Adaptive,
         clock: Arc::new(move || start.elapsed().as_nanos() as u64),
-        retainer: None,
         link: None,
     };
     let scan = Scan::open(Arc::clone(&plan), query, config)?;
-    let bell = Arc::clone(bell);
-    scan.set_wake(Arc::new(move || bell.ring()));
-    Ok(New(scan))
+    let workers = Arc::<Bell>::default();
+    // Without readers the workers read.
+    let readers = if pool.io > 0 { Arc::default() } else { Arc::clone(&workers) };
+    let bells = (Arc::clone(&workers), Arc::clone(&readers));
+    scan.set_wake(Arc::new(move |wake| if wake == Wake::Step { bells.0.ring_one() } else { bells.1.ring_one() }));
+    Ok(New { scan, workers, readers })
 }
 
 impl New {
     pub fn stats(&self) -> Stats {
-        self.0.stats()
+        self.scan.stats()
     }
 }
 
 impl Job for New {
     type Worker = ();
     fn worker(&self) {}
+    fn bell<'a>(&'a self, (): &'a ()) -> &'a Bell {
+        &self.workers
+    }
+    fn readers(&self) -> &Bell {
+        &self.readers
+    }
     fn step(&self, (): &mut (), ctx: &mut ExecutionCtx) -> VortexResult<Progress> {
         use scandal_next::scan::Progress as P;
-        Ok(match self.0.step(ctx)? {
+        Ok(match self.scan.step(ctx)? {
             P::Batch(batch) => Progress::Batch(batch.array),
             P::Continue => Progress::Continue,
             P::Idle => Progress::Idle,
@@ -95,9 +103,9 @@ impl Job for New {
             len: read.span.len as usize,
             align: Alignment::none(),
         };
-        self.0.take_reads(max).into_iter().map(at).collect()
+        self.scan.take_reads(max).into_iter().map(at).collect()
     }
     fn complete(&self, read: ReadAt, bytes: SharedVortexResult<ByteBuffer>) {
-        self.0.complete(ReadId(read.id), bytes.map_err(Into::into));
+        self.scan.complete(ReadId(read.id), bytes.map_err(Into::into));
     }
 }

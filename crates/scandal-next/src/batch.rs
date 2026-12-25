@@ -13,13 +13,13 @@ use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 
 use crate::condition::{Condition, ConditionId};
-use crate::evidence::Recheck;
+use crate::evidence::Later;
 use crate::explore::{ColumnLeaves, LeafRef};
 use crate::known::Known;
 use crate::plan::{Codec, Opened, Piece};
 use crate::policy::speculate;
 use crate::reads::{Class, Urgency, Waiter};
-use crate::resolve::{Drive, Slot, Source};
+use crate::resolve::{Drive, Slot, Source, Wave};
 use crate::scan::Shared;
 
 pub struct Batch {
@@ -30,9 +30,8 @@ pub struct Batch {
     columns: Vec<ColumnLeaves>,
     /// Decoded columns, one value per candidate.
     decoded: Vec<(usize, ArrayRef)>,
-    /// Not subtracted yet, with the root row they start at.
-    deletes: Vec<(u64, Arc<Slot>)>,
-    pub rechecks: Vec<Arc<Recheck>>,
+    /// Deletes that have not been subtracted yet, and rechecks.
+    pub later: Later,
     epoch: u64,
     /// Open conditions when the batch was cut, and the bytes that only their survivors need.
     waiting: Vec<ConditionId>,
@@ -42,20 +41,13 @@ pub struct Batch {
 pub enum Outcome { Wait(Batch, Arc<Waiter>), Rows(Option<ArrayRef>) }
 
 impl Batch {
-    pub fn new(
-        rows: Range<u64>,
-        known: Known,
-        columns: Vec<ColumnLeaves>,
-        deletes: Vec<(u64, Arc<Slot>)>,
-        rechecks: Vec<Arc<Recheck>>,
-        epoch: u64,
-    ) -> Self {
-        Self { rows, known, evaluated: vec![], columns, decoded: vec![], deletes, rechecks, epoch, waiting: vec![], waiting_bytes: 0 }
+    pub fn new(rows: Range<u64>, known: Known, columns: Vec<ColumnLeaves>, later: Later, epoch: u64) -> Self {
+        Self { rows, known, evaluated: vec![], columns, decoded: vec![], later, epoch, waiting: vec![], waiting_bytes: 0 }
     }
 
     /// Rows that will be output whatever is still read, unless it fails.
     pub fn certain(&self, shared: &Shared) -> u64 {
-        let certain = self.deletes.is_empty() && !shared.has_dynamic && self.next_condition(shared).is_none();
+        let certain = self.later.deletes.is_empty() && !shared.has_dynamic && self.next_condition(shared).is_none();
         if certain { self.known.candidates.len() } else { 0 }
     }
 
@@ -68,12 +60,12 @@ impl Batch {
 
     pub fn candidates(&self) -> u64 { self.known.candidates.len() }
 
-    /// Registers the first wave, and what is worth reading along with it.
-    pub fn register(&mut self, shared: &Shared, waiter: &Arc<Waiter>) {
+    /// What to register for the first wave, and what is worth reading along with it.
+    pub fn register(&mut self, shared: &Shared, waiter: &Arc<Waiter>, wave: &mut Wave) {
         let at = self.rows.start;
         let next = self.next_condition(shared);
         let required = Urgency { class: Class::Required, at };
-        shared.reads.register(&self.wave(shared, next), required, Some(waiter));
+        wave.push(self.wave(shared, next), required, Some(waiter));
         if next.is_none() {
             return;
         }
@@ -87,8 +79,8 @@ impl Batch {
         let bytes = slots.iter().map(|slot| slot.weight()).sum();
         self.waiting = shared.conditions.iter().map(Condition::id).filter(|id| !self.is_settled(shared, *id)).collect();
         self.waiting_bytes = self.projected_bytes(shared);
-        if shared.has_spare() && speculate(shared.ledger.useful(&self.waiting), shared.round_trip_bytes(), bytes) {
-            shared.reads.register(&slots, Urgency { class: Class::Speculative, at }, None);
+        if shared.has_spare(wave.bytes()) && speculate(shared.ledger.useful(&self.waiting), shared.round_trip_bytes(), bytes) {
+            wave.push(slots, Urgency { class: Class::Speculative, at }, None);
         }
     }
 
@@ -104,12 +96,11 @@ impl Batch {
             if let Drive::Wait(waiter) = shared.drive(&wave, self.rows.start)? {
                 return Ok(Outcome::Wait(self, waiter));
             }
-            if !self.deletes.is_empty() {
+            if !self.later.deletes.is_empty() {
                 // Before any condition, because a deleted row must not make one fail.
                 let before = self.known.candidates.clone();
-                for (base, slot) in std::mem::take(&mut self.deletes) {
-                    let deleted = slot.typed::<RowSet>()?.shifted_forward(base)?;
-                    self.known.candidates = self.known.candidates.difference(&deleted);
+                for deletes in std::mem::take(&mut self.later.deletes) {
+                    self.known.exclude(&deletes.within(&self.rows)?);
                 }
                 self.narrowed(&before, shared, ctx)?;
                 continue;
@@ -121,7 +112,7 @@ impl Batch {
         self.settled(shared);
         // Dynamic conditions are only a chance to decode less, so they use what is already here.
         for condition in shared.conditions.iter().filter(|condition| !shared.must_run(condition.id())) {
-            let here = condition.fields().iter().all(|field| shared.demanded.contains(field))
+            let here = condition.fields().iter().all(|field| self.columns.iter().any(|column| column.field == field.0))
                 && self.slots(condition.fields(), &self.known.candidates).iter().all(|slot| slot.is_done())
                 && condition.must_follow().all(|id| shared.must_run(ConditionId(id)) || !shared.conditions.get(ConditionId(id)).is_dynamic());
             if here && shared.ledger.pays(condition.id()) {
@@ -166,8 +157,8 @@ impl Batch {
         }
         self.epoch = epoch;
         let before = self.known.candidates.clone();
-        for recheck in &self.rechecks {
-            self.known.candidates = self.known.candidates.difference(&recheck.excluded(shared, epoch, ctx)?);
+        for recheck in &self.later.rechecks {
+            self.known.exclude(&recheck.excluded(shared, epoch, ctx)?);
         }
         self.narrowed(&before, shared, ctx)
     }
@@ -190,7 +181,7 @@ impl Batch {
             Some(id) => self.slots(shared.conditions.get(id).fields(), &self.known.open(id)),
             None => self.slots(&shared.projection, &self.known.candidates),
         };
-        slots.extend(self.deletes.iter().map(|(_, slot)| Arc::clone(slot)));
+        slots.extend(self.later.deletes.iter().map(|deletes| Arc::clone(&deletes.slot)));
         slots
     }
 

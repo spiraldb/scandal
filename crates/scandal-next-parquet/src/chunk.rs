@@ -1,5 +1,6 @@
 //! A column chunk: its leaves, its dictionary, and decoding.
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
@@ -53,16 +54,18 @@ enum Values {
     Decoded(ArrayRef),
 }
 
-/// A data page. In a chunk opened as a whole, only pages with selected rows are decompressed.
+/// A data page. In a chunk opened as a whole, only pages with selected rows are decompressed. The
+/// result is kept if another batch needs it too.
 struct Page {
     start: u64,
     rows: usize,
+    encoding: Encoding,
     raw: Bytes,
     data: OnceLock<PageData>,
 }
 
+#[derive(Clone)]
 struct PageData {
-    encoding: Encoding,
     values: Bytes,
     validity: PageValidity,
 }
@@ -189,7 +192,7 @@ impl Chunk {
             let page = raw.slice(at..at + head.len);
             match head.values {
                 Some(rows) => {
-                    pages.push(Page { start, rows: rows as usize, raw: page, data: OnceLock::new() });
+                    pages.push(Page { start, rows: rows as usize, encoding: head.encoding, raw: page, data: OnceLock::new() });
                     start += u64::from(rows);
                 }
                 None => dictionary = Some(Arc::new(Dictionary::try_new(&page, self.bytes.start + at as u64, self.meta())?)),
@@ -226,11 +229,16 @@ impl Chunk {
         if let Some(data) = page.data.get() {
             return Ok(data);
         }
+        let data = self.decompress(page)?;
+        Ok(page.data.get_or_init(|| data))
+    }
+
+    fn decompress(&self, page: &Page) -> VortexResult<PageData> {
         let decoded = FastPageDecompressor::try_decode_page(&page.raw, self.bytes.start, self.meta())?
             .ok_or_else(|| vortex_err!("malformed Parquet page in column {}", self.column.path()))?;
         let (values, validity) = DefLevelSplitter::split_flat_page(&decoded, self.column.max_def_level())?;
         vortex_ensure!(validity.logical_len() == page.rows, "a Parquet page of {} rows holds {}", page.rows, validity.logical_len());
-        Ok(page.data.get_or_init(|| PageData { encoding: decoded.encoding(), values, validity }))
+        Ok(PageData { values, validity })
     }
 }
 
@@ -266,7 +274,7 @@ impl Codec for Chunk {
             return Ok(Step::More(vec![Need::Value(dictionary.erase())]));
         }
         let Some(rows) = head.values else { vortex_bail!("a Parquet dictionary page among data pages") };
-        let page = Page { start: 0, rows: rows as usize, raw, data: OnceLock::new() };
+        let page = Page { start: 0, rows: rows as usize, encoding: head.encoding, raw, data: OnceLock::new() };
         let weight = self.page_data(&page)?.values.len();
         let dictionary = coded.then(|| inputs.value::<Dictionary>(1));
         Ok(Step::Ready(Arc::new(Values::Pages(vec![page], dictionary)), weight))
@@ -293,21 +301,22 @@ impl Codec for Chunk {
         }
         // Filters are cheaper on the dictionary than on rows, unless there are fewer rows.
         if let Some(dictionary) = dictionary.filter(|d| (1..=selected).contains(&d.len))
-            && parts.iter().all(|part| uses_dictionary(part.data.encoding))
+            && parts.iter().all(|part| uses_dictionary(part.page.encoding))
         {
             let mut codes = Codes::new(dictionary, selected, ctx.allocator());
-            for Part { data, from, len, mask, .. } in &parts {
+            for Part { page, from, len, mask } in &parts {
+                let data = self.part_data(page, *len)?;
                 codes.append(&data.values, &data.validity, *from, *len, mask.as_ref())?;
             }
             return codes.finish(self.meta(), &self.dtype);
         }
         let layout = self.layout.vortex_expect("pages are only made with a layout");
-        if let [Part { page_rows, data, from, len, mask }] = &parts[..]
-            && data.encoding == Encoding::PLAIN
+        if let [Part { page, from, len, mask }] = &parts[..]
+            && page.encoding == Encoding::PLAIN
         {
-            let PageData { values, validity, .. } = data;
+            let PageData { values, validity } = self.page_data(page)?;
             let array = try_decode_single_plain_zero_copy(
-                layout, values, *page_rows, validity, &self.dtype, *from, *len, mask.as_ref(),
+                layout, values, page.rows, validity, &self.dtype, *from, *len, mask.as_ref(),
             )?;
             if let Some(array) = array {
                 return Ok(array);
@@ -315,9 +324,9 @@ impl Codec for Chunk {
         }
         let lookup = dictionary.map(|dictionary| dictionary.lookup(self.meta(), &self.dtype)).transpose()?.flatten();
         let mut out = PageAccumulator::new(layout, selected, ctx.allocator());
-        for Part { page_rows, data, from, len, mask } in &parts {
-            let PageData { encoding, values, validity } = data;
-            out.append_page(values, *encoding, *page_rows, validity, lookup, *from, *len, mask.as_ref())?;
+        for Part { page, from, len, mask } in &parts {
+            let PageData { values, validity } = &*self.part_data(page, *len)?;
+            out.append_page(values, page.encoding, page.rows, validity, lookup, *from, *len, mask.as_ref())?;
         }
         out.finish(&self.dtype, None)
     }
@@ -325,8 +334,7 @@ impl Codec for Chunk {
 
 /// Some rows of a page.
 struct Part<'a> {
-    page_rows: usize,
-    data: &'a PageData,
+    page: &'a Page,
     from: usize,
     len: usize,
     /// Of `len` rows, or None if all are selected.
@@ -334,7 +342,12 @@ struct Part<'a> {
 }
 
 impl Chunk {
-    /// The pages that hold selected rows of `piece`, decompressed.
+    /// A page that one batch covers is let go of at once. Its memory serves the next one.
+    fn part_data<'a>(&self, page: &'a Page, len: usize) -> VortexResult<Cow<'a, PageData>> {
+        if len == page.rows && page.data.get().is_none() { self.decompress(page).map(Cow::Owned) } else { self.page_data(page).map(Cow::Borrowed) }
+    }
+
+    /// The pages that hold selected rows of `piece`.
     fn select<'a>(&self, pages: &'a [Page], piece: &Piece, parts: &mut SmallVec<[Part<'a>; 8]>) -> VortexResult<()> {
         let first = pages.partition_point(|page| page.start + page.rows as u64 <= piece.rows.start);
         for page in pages[first..].iter().take_while(|page| page.start < piece.rows.end) {
@@ -345,7 +358,7 @@ impl Chunk {
             if !mask.all_false() {
                 let mask = (!mask.all_true()).then_some(mask);
                 let from = (start - page.start) as usize;
-                parts.push(Part { page_rows: page.rows, data: self.page_data(page)?, from, len, mask });
+                parts.push(Part { page, from, len, mask });
             }
         }
         Ok(())

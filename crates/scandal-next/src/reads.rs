@@ -2,7 +2,7 @@
 //! own lock. The scan lock may be held when it is taken, never the other way round.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Weak};
 
 use parking_lot::{Mutex, MutexGuard};
@@ -99,8 +99,8 @@ pub struct Inner {
     pub closed: bool,
     stats: Stats,
     pub cells: FxHashMap<usize, Weak<Slot>>,
-    pub kept: std::collections::VecDeque<(Arc<Slot>, usize)>,
-    pub kept_bytes: usize,
+    /// Resolved cells, and bytes read for some, that nobody needs to be using.
+    pub kept: std::collections::VecDeque<Arc<Slot>>,
 }
 
 /// Not a bandwidth or a latency.
@@ -111,11 +111,12 @@ pub struct Reads {
     inner: Mutex<Inner>,
     /// Registered, in flight or arrived, and not opened yet.
     pending: AtomicUsize,
-    /// The part of `pending` that nobody requires yet.
-    speculative: AtomicUsize,
+    /// The part of `pending` that some batch or refinement cannot do without.
+    required: AtomicUsize,
     pub opened: AtomicUsize,
     peak: AtomicUsize,
-    /// Pending and opened bytes of leaves in live batches, counted from when the batch is cut.
+    /// What counts against the memory limit: pending and opened bytes of leaves in live batches,
+    /// from when the batch is cut, and resolved cells.
     pub reserved: AtomicUsize,
     /// A copy of the bandwidth, as bits, and the latency, so that a claim does not need the
     /// registry lock.
@@ -123,6 +124,8 @@ pub struct Reads {
     latency: AtomicU64,
     /// Completions whose waiters are not awake yet.
     completing: AtomicUsize,
+    /// There are queued reads that the host has not been told about.
+    news: AtomicBool,
 }
 
 impl Reads {
@@ -137,8 +140,7 @@ impl Reads {
 
     pub fn lock(&self) -> MutexGuard<'_, Inner> { self.inner.lock() }
     pub fn pending(&self) -> usize { self.pending.load(Relaxed) }
-    /// Pending bytes that somebody requires or that decide what is required.
-    pub fn wanted(&self) -> usize { self.pending().saturating_sub(self.speculative.load(Relaxed)) }
+    pub fn required(&self) -> usize { self.required.load(Relaxed) }
 
     pub fn note_peak(&self) {
         self.peak.fetch_max(self.pending() + self.opened.load(Relaxed), Relaxed);
@@ -156,12 +158,13 @@ impl Reads {
         if span.len > 0 {
             inner.queue.insert((urgency, id));
             inner.places.insert((span.object, span.offset, id));
+            self.news.store(true, Relaxed);
         }
         inner.spans.insert(span, id);
         inner.entries.insert(id, Entry { span, refs: 1, urgency, bytes, used: false, waiters: SmallVec::new() });
         self.pending.fetch_add(span.len as usize, Relaxed);
-        if urgency.class == Class::Speculative {
-            self.speculative.fetch_add(span.len as usize, Relaxed);
+        if urgency.class == Class::Required {
+            self.required.fetch_add(span.len as usize, Relaxed);
         }
         self.note_peak();
         Held { id, reads: Some(Arc::clone(self)) }
@@ -175,8 +178,8 @@ impl Reads {
                 inner.queue.remove(&(entry.urgency, id));
                 inner.queue.insert((urgency, id));
             }
-            if entry.urgency.class == Class::Speculative && urgency.class != Class::Speculative {
-                self.speculative.fetch_sub(entry.len(), Relaxed);
+            if entry.urgency.class != Class::Required && urgency.class == Class::Required {
+                self.required.fetch_add(entry.len(), Relaxed);
             }
             entry.urgency = urgency;
         }
@@ -185,10 +188,10 @@ impl Reads {
     /// Nobody waits for these bytes any more, but they are kept.
     pub fn demote(&self, inner: &mut Inner, id: u64) {
         let entry = inner.entries.get_mut(&id).unwrap();
-        if entry.urgency.class != Class::Speculative {
-            self.speculative.fetch_add(entry.len(), Relaxed);
-            entry.urgency = Urgency { class: Class::Speculative, at: u64::MAX };
+        if entry.urgency.class == Class::Required {
+            self.required.fetch_sub(entry.len(), Relaxed);
         }
+        entry.urgency = Urgency { class: Class::Speculative, at: u64::MAX };
     }
 
     fn release(&self, inner: &mut Inner, id: u64) -> Option<Entry> {
@@ -205,8 +208,8 @@ impl Reads {
         let len = entry.span.len as usize;
         inner.spans.remove(&entry.span);
         self.pending.fetch_sub(len, Relaxed);
-        if entry.urgency.class == Class::Speculative {
-            self.speculative.fetch_sub(len, Relaxed);
+        if entry.urgency.class == Class::Required {
+            self.required.fetch_sub(len, Relaxed);
         }
         match entry.bytes {
             Bytes::Queued => {
@@ -241,6 +244,7 @@ impl Reads {
             inner.flights.insert(id, Flight { span, members, issued: now, delivered: inner.delivered, queue: inner.flying });
             out.push(Read { id, span });
         }
+        self.news.store(max > 0 && !inner.closed && !inner.queue.is_empty(), Relaxed);
         out
     }
 
@@ -286,10 +290,15 @@ impl Reads {
             }
         }
         if result.is_ok() {
-            inner.stats.bytes_wasted += u64::from(flight.span.len) - useful;
+            let bridged = u64::from(flight.span.len) - useful;
+            inner.stats.bytes_wasted += bridged;
+            inner.stats.bytes_bridged += bridged;
         }
         waiters
     }
+
+    /// Whether the host has to be told of queued reads. It is, once for each true.
+    pub fn take_news(&self) -> bool { self.news.load(Relaxed) && self.news.swap(false, Relaxed) }
 
     pub fn settled(&self) { self.completing.fetch_sub(1, Relaxed); }
 

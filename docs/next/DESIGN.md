@@ -22,9 +22,10 @@ pub enum Need { Bytes(Span), Value(cell) }
 - **`open` and `decode` are separate.** Opening (decompression) happens once per leaf. The scan holds the result, with its weight, for every batch that needs it. Decoding covers a run of leaves that share a codec in one call.
 - **`refine` gives a deferred description a coarse alternative.** A Parquet column chunk is readable from the footer alone, and `refine` turns it into pages. The engine may read it as it is, refine first, or start both. A node with no shape can only be refined.
 - **Evidence sits on the parent and covers its children**, so a rejected child is never built. Fields of a struct share its rows, so evidence on columns with different page cuts composes by intersecting row sets.
-- **A cell is only a memo.** Loading, waiting and failure belong to the scan, keyed by the cell's address. Failures are never stored. The plan holds the value weakly; a host `Retainer` or a running scan keeps it alive. Values are detached from larger read buffers before they are retained.
-- **`likely`** names what will probably be asked for next, such as a dictionary page. It never obliges the engine.
+- **A cell is only a memo.** Loading, waiting and failure belong to the scan, keyed by the cell's address. Failures are never stored. The plan holds the value weakly and the scans that use it keep it alive. A scan keeps values it may need again for as long as they fit in `Config.memory`, and lets go of the least recently used first. Nothing is kept between scans yet.
+- **`likely`** names what will probably be asked for next, such as a dictionary page. It never obliges the engine, which reads it early only when that is cheaper than a possible extra round trip.
 - Exclusively owned data pages are not cells.
+- **A leaf has one value per row of its node.** A field shorter than its parent is an error, not a panic.
 
 Nested lists and struct validity are added in M4. Parquet nested columns lower to a leaf in parent rows, because rows in the element domain of a page are not known until its levels are read.
 
@@ -51,8 +52,9 @@ Rules that make any order of work give the same answer:
 4. SQL null counts as not true. A zone is proven true only if its inputs have no nulls.
 5. A proof about a field inside a nullable struct drops its proven-true rows, and keeps its proven-false rows only if the condition rejects nulls. `s.a IS NULL` is true where `s` is null whatever the statistics of `a` say.
 6. A condition that can fail on some values runs only on rows where every earlier written condition is proven true or has been evaluated true. It is never applied to dictionary values.
-7. Deletes must be resolved for every surviving row before output.
+7. Deletes must be resolved for every surviving row before output. They may sit on any node, a field included. Resident deletes narrow the candidates before any column is read.
 8. A list's elements are a separate domain. Proofs cross it only by an explicit lift.
+9. Every exclusion, whatever its source, is moved to root rows and clipped to its node in one place.
 
 Evidence sources in a plan:
 
@@ -80,13 +82,21 @@ impl Scan {
     pub fn step(&self, ctx: &mut ExecutionCtx) -> VortexResult<Progress>;  // Batch | Continue | Idle | Done
     pub fn take_reads(&self, max: usize) -> Vec<Read>;
     pub fn complete(&self, id: ReadId, result: VortexResult<ByteBuffer>);
+    pub fn set_wake(&self, wake: Arc<dyn Fn(Wake) + Send + Sync>);         // Step | Reads
     pub fn cancel(&self);
 }
 ```
 
 Advisory conditions are updated through the host's own dynamic expression; the scan notices a new generation.
 
-`Idle` means that only a completed read or another worker can make progress. The host supplies a clock and a wake, which is called once for each idle worker that should step again.
+`Idle` means that only a completed read or another worker can make progress. The host supplies a clock and a wake, which says why it was called:
+
+- `Wake::Step`: one worker that saw `Idle` should step again. It is called once for each such worker.
+- `Wake::Reads`: reads are queued. It is called when reads are registered, and again when `take_reads` leaves some behind, so a thread that takes fewer than there are cannot strand the rest.
+
+A thread that finds nothing to do may always sleep until the next wake. Threads that both step and read may treat the two alike. A host with dedicated I/O threads sends each reason to its own kind.
+
+If a codec or parser panics, the scan closes, the other workers are woken, and their next step returns an error.
 
 ### Tasks
 
@@ -95,11 +105,14 @@ struct Task { at: Position, plan: Arc<Plan>, rows: Range<u64>, known: Knowledge,
 enum Stage { Explore, Filter, Project }
 ```
 
-- **Explore** applies evidence, then peels one region off the front of the node and leaves one remainder task. It never expands all children. A region becomes a set of `Filter` tasks when its demanded columns are readable. Those batches are cut together, so shared leaves are known in advance.
+- **Explore** applies evidence and resident deletes, then peels one region off the front of the node and leaves one remainder task. It never expands all children. A region becomes a set of `Filter` tasks when its demanded columns are readable. Those batches are cut together, so shared leaves are known in advance.
 - **Filter** decodes the inputs of one condition for the surviving rows, narrows, and repeats with the best remaining condition.
 - **Project** decodes the output columns for the survivors.
 - Each stage works out its needs, registers those not resident, and runs again when they arrive.
-- Batches are cut on leaf boundaries where columns agree. Where they do not, an opened leaf is held until the last batch that needs it finishes.
+- Only columns that are projected, or that an unproven condition needs, are opened.
+- Batches are bounded by candidate rows and by their share of the leaves' bytes. They are cut on leaf boundaries where columns agree. Where they do not, an opened leaf is held until the last batch that needs it finishes.
+- A leaf much larger than a batch is divided between several, on candidate rows. It is still read and opened once. Parts below 64K rows do not pay, because decoding has to skip what comes before them.
+- **Cutting decode work does not cut reads.** All batches of a region register their reads together, so neighbouring pages coalesce whichever batch wants them. An exploring task past its byte goal still takes batches that add no bytes.
 
 **A claimed task stays with its `step` call through every stage that needs no I/O.** Resident needs are satisfied in place. A task takes the scan lock at most twice per I/O wave, never per leaf, and the read registry has its own lock.
 
@@ -114,7 +127,7 @@ A worker carries a hint of its last position, so that unordered work prefers nei
 3. **Memory is available and speculation pays:** explore further.
 4. Otherwise `Idle`. Idle with nothing registered or in flight is an error.
 
-Runway is the bytes that are registered, in flight, or arrived but not decoded. An exploring task counts its estimated yield from the moment it is claimed, so workers do not stampede.
+Runway is the bytes that some batch cannot do without and that are registered, in flight, or arrived but not decoded. Evidence and speculative reads are not runway, since they do not feed a worker. An exploring task counts its estimated yield from the moment it is claimed, so workers do not stampede.
 
 ```text
 target = gain x min(CPU consumption rate, delivered bandwidth) x base latency
@@ -122,7 +135,7 @@ target = gain x min(CPU consumption rate, delivered bandwidth) x base latency
 
 It is one number, clamped by memory. Base latency is the mean over reads issued with the least on the way, without their transfer time, so our own queueing does not inflate it. Delivered bandwidth is the most that any read has seen in its lifetime. The host may supply an estimate of both, which measurements replace. Without one the scan starts at one region per worker, and the target grows as measured bandwidth rises. Reading further ahead than this only lengthens the queue and adds waste. Speculative reads use spare capacity: they are issued only when required reads leave the pipe short of the target.
 
-The earliest live task may always proceed, so ordered output cannot deadlock. The budget is therefore soft by one task.
+The earliest live task may always proceed, so ordered output cannot deadlock. The budget is therefore soft by one task. It covers pending and opened bytes and the values of cells. Cells nobody is using give way when the next task needs the room.
 
 ### Issuing reads
 
@@ -139,11 +152,13 @@ The policy is staged and explicit. Costs are compared only within a stage.
 | Stage | Decision | Rule |
 |---|---|---|
 | 1 | Resident evidence | Apply, unless the ledger shows it is not worth its CPU |
-| 2 | Evidence that needs a read | Admit if expected bytes saved exceed its bytes, and the round trip is hidden by runway or repaid. All admitted reads go in one wave |
+| 2 | Evidence that needs a read | Admit if expected bytes saved exceed the bytes it adds, and the round trip is hidden by runway or repaid. Bytes that the guarded leaves need anyway add nothing. All admitted reads go in one wave |
 | 3 | Refine a coarse leaf | Same test as stage 2, using the fraction of the leaf still wanted |
 | 4 | Deletes | Register as soon as a region reaches `Filter`; required before output |
 | 5 | Exact filters | Order by work per rejected row |
-| 6 | Output columns | Register with the filter reads as speculative when expected survivors x round trip cost exceeds the bytes at risk; otherwise wait |
+| 6 | Output columns | Register with the filter reads as speculative when the share expected to be needed x the bytes one round trip is worth is at least the share expected not to be x the bytes at risk; otherwise wait. The same rule covers what a format calls likely |
+
+A round trip is worth the latency times the lower of bandwidth and consumption, from the host's estimate at first and then as measured, so a fast local link rarely speculates and a slow one does. With neither it is worth 1 MiB. Before a filter has run, the share expected to be needed is one half, reduced by the share of rows that evidence has already excluded.
 
 The **ledger** records, per evidence source kind, field and condition: rows tested, rows rejected, CPU time and bytes. It starts from a conservative prior, retries a source it has given up on at a decaying rate, and resets a dynamic condition when it tightens. A shared table is charged once and credited for every condition it serves.
 
@@ -153,7 +168,7 @@ The **ledger** records, per evidence source kind, field and condition: rows test
 2. Parsers for metadata found on the way.
 3. A `Codec` per leaf kind.
 
-A host writes: a loop calling `step`, a pump calling `take_reads` and `complete`, and a wake.
+A host writes: a loop calling `step`, a pump calling `take_reads` and `complete`, and a wake that reaches both.
 
 ## 6. Hard cases
 

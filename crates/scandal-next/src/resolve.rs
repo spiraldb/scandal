@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::plan::{AnyCell, Input, Inputs, Leaf, Need, Step};
-use crate::policy::{CELL_BYTES, SETTLE_BYTES};
+use crate::policy::{EVICT_LOOKS, LIKELY, SETTLE_BYTES, speculate};
 use crate::reads::{Bytes, Class, Held, Inner, Reads, Urgency, Waiter, Waiters};
 use crate::scan::Shared;
 
@@ -22,7 +22,8 @@ pub struct Slot {
     outcome: OnceLock<VortexResult<Value>>,
     /// Locked only while the registry is locked.
     state: Mutex<State>,
-    /// Bytes of a leaf's inputs, and then of its opened value. Counted once a batch wants it.
+    /// Bytes of a leaf's inputs, and then of the value. Counted against the memory limit once
+    /// `reserved`: a leaf from when a batch wants it, and a cell from when it has a value.
     weight: AtomicUsize,
     reserved: AtomicBool,
     touched: AtomicBool,
@@ -35,6 +36,18 @@ enum Dep { Bytes(Held), Slot(Arc<Slot>) }
 
 /// A slot whose inputs are all here, claimed by the caller.
 struct Run { slot: Arc<Slot>, inputs: VortexResult<Vec<Input>> }
+
+/// What to register for several batches, by the slot's use.
+#[derive(Default)]
+pub struct Wave(Vec<(Arc<Slot>, Urgency, Option<Arc<Waiter>>)>);
+
+impl Wave {
+    pub fn push(&mut self, slots: Vec<Arc<Slot>>, urgency: Urgency, waiter: Option<&Arc<Waiter>>) {
+        self.0.extend(slots.into_iter().map(|slot| (slot, urgency, waiter.cloned())));
+    }
+    /// Bytes that are not here yet.
+    pub fn bytes(&self) -> usize { self.0.iter().filter(|(slot, ..)| !slot.is_done()).map(|(slot, ..)| slot.weight()).sum() }
+}
 
 pub enum Drive { Ready, Wait(Arc<Waiter>) }
 
@@ -99,50 +112,35 @@ fn issued(inner: &Inner, inputs: &[Dep]) -> Option<usize> {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        match &self.source {
-            Source::Cell(cell) => {
-                let mut inner = self.reads.lock();
-                // Another slot may have taken over the address.
-                if inner.cells.get(&cell.id()).is_some_and(|slot| slot.strong_count() == 0) {
-                    inner.cells.remove(&cell.id());
-                    // Whoever asks next should not have to read again what was read for a value
-                    // that nobody got to parse. The weight tells that it was kept once already.
-                    let state = self.state.get_mut();
-                    if self.outcome.get().is_none() && self.weight.load(Relaxed) == 0 && let Some(bytes) = issued(&inner, &state.inputs) {
-                        let slot = Self::new(&self.reads, Source::Cell(Arc::clone(cell)), bytes);
-                        *slot.state.lock() = State { started: true, inputs: std::mem::take(&mut state.inputs), ..State::default() };
-                        for dep in &slot.state.lock().inputs {
-                            if let Dep::Bytes(held) = dep {
-                                self.reads.demote(&mut inner, held.id);
-                            }
+        if let Source::Cell(cell) = &self.source {
+            let mut inner = self.reads.lock();
+            // Another slot may have taken over the address.
+            if inner.cells.get(&cell.id()).is_some_and(|slot| slot.strong_count() == 0) {
+                inner.cells.remove(&cell.id());
+                // Whoever asks next should not have to read again what was read for a value
+                // that nobody got to parse. The weight tells that it was kept once already.
+                let state = self.state.get_mut();
+                if self.outcome.get().is_none() && self.weight.load(Relaxed) == 0 && let Some(bytes) = issued(&inner, &state.inputs) {
+                    let slot = Self::new(&self.reads, Source::Cell(Arc::clone(cell)), bytes);
+                    *slot.state.lock() = State { started: true, inputs: std::mem::take(&mut state.inputs), ..State::default() };
+                    for dep in &slot.state.lock().inputs {
+                        if let Dep::Bytes(held) = dep {
+                            self.reads.demote(&mut inner, held.id);
                         }
-                        inner.cells.insert(cell.id(), Arc::downgrade(&slot));
-                        inner.kept_bytes += bytes;
-                        inner.kept.push_back((slot, bytes));
                     }
-                }
-            }
-            Source::Leaf(_) => {
-                if self.is_reserved() {
-                    self.reads.reserved.fetch_sub(self.weight(), Relaxed);
-                }
-                if let Some(Ok(_)) = self.outcome.get() {
-                    self.reads.opened.fetch_sub(self.weight(), Relaxed);
+                    inner.cells.insert(cell.id(), Arc::downgrade(&slot));
+                    slot.reserve();
+                    inner.kept.push_back(slot);
                 }
             }
         }
+        if self.is_reserved() {
+            self.reads.reserved.fetch_sub(self.weight(), Relaxed);
+            if let Some(Ok(_)) = self.outcome.get() {
+                self.reads.opened.fetch_sub(self.weight(), Relaxed);
+            }
+        }
     }
-}
-
-/// Bytes still to be read for a cell, as far as its declared inputs tell.
-pub fn cell_bytes(cell: &dyn AnyCell) -> usize {
-    if cell.resident().is_some() {
-        return 0;
-    }
-    cell.inputs().iter().map(|need| match need {
-        Need::Bytes(span) => span.len as usize,
-        Need::Value(cell) => cell_bytes(&**cell),
-    }).sum()
 }
 
 impl Reads {
@@ -172,12 +170,14 @@ impl Reads {
         }
     }
 
-    /// Registers what the slot still needs. Subscribes `waiter` to it, or collects what can run.
+    /// Registers what the slot still needs, and what it will probably need next if that is worth
+    /// `round_trip` bytes. Subscribes `waiter` to it, or collects what can run.
     fn visit(
         self: &Arc<Self>,
         inner: &mut Inner,
         slot: &Arc<Slot>,
         urgency: Urgency,
+        round_trip: usize,
         waiter: Option<&Arc<Waiter>>,
         run: &mut Option<Vec<Run>>,
     ) -> bool {
@@ -195,10 +195,11 @@ impl Reads {
             };
             state.inputs = inputs.iter().map(|need| self.dep(inner, need, urgency)).collect();
             let urgency = Urgency { class: Class::Speculative, ..urgency };
-            state.likely = likely.iter().map(|need| self.dep(inner, need, urgency)).collect();
+            let worth = |need: &&Need| speculate(LIKELY, round_trip, need.bytes(&[]));
+            state.likely = likely.iter().filter(worth).map(|need| self.dep(inner, need, urgency)).collect();
             for dep in &state.likely {
                 if let Dep::Slot(slot) = dep {
-                    self.visit(inner, slot, urgency, None, &mut None);
+                    self.visit(inner, slot, urgency, round_trip, None, &mut None);
                 }
             }
         }
@@ -209,7 +210,7 @@ impl Reads {
         let mut ready = true;
         for dep in &state.inputs {
             match dep {
-                Dep::Slot(slot) => ready &= self.visit(inner, slot, urgency, waiter, run),
+                Dep::Slot(slot) => ready &= self.visit(inner, slot, urgency, round_trip, waiter, run),
                 Dep::Bytes(held) => {
                     self.raise(inner, held.id, urgency);
                     let entry = inner.entries.get_mut(&held.id).unwrap();
@@ -235,21 +236,47 @@ impl Reads {
         false
     }
 
-    /// Registers the needs of `slots`. With a waiter, subscribes it to the reads they wait for.
-    pub fn register(self: &Arc<Self>, slots: &[Arc<Slot>], urgency: Urgency, waiter: Option<&Arc<Waiter>>) {
-        if slots.iter().all(|slot| slot.is_done()) {
+    /// Registers needs, all at once so that neighbours are issued together. Waiters are subscribed to
+    /// the reads that their slots wait for.
+    pub fn register(self: &Arc<Self>, wave: &Wave, round_trip: usize) {
+        let away = || wave.0.iter().filter(|(slot, ..)| !slot.is_done());
+        if away().next().is_some() {
+            let mut inner = self.lock();
+            away().for_each(|(slot, urgency, waiter)| { self.visit(&mut inner, slot, *urgency, round_trip, waiter.as_ref(), &mut None); });
+        }
+    }
+
+    /// Lets go of the cells that have been out of use the longest, until what is reserved fits.
+    pub fn trim(&self, limit: usize) {
+        if self.reserved.load(Relaxed) <= limit {
             return;
         }
+        // Outlives the lock.
+        let mut gone = vec![];
         let mut inner = self.lock();
-        for slot in slots {
-            self.visit(&mut inner, slot, urgency, waiter, &mut None);
+        let mut excess = self.reserved.load(Relaxed).saturating_sub(limit);
+        for _ in 0..inner.kept.len().min(EVICT_LOOKS) {
+            if excess == 0 {
+                break;
+            }
+            let Some(slot) = inner.kept.pop_front() else { break };
+            // What somebody else holds would stay in memory.
+            let held = Arc::strong_count(&slot) > 1 || matches!(slot.outcome.get(), Some(Ok(value)) if Arc::strong_count(value) > 1);
+            if held || slot.touched.swap(false, Relaxed) {
+                inner.kept.push_back(slot);
+            } else {
+                excess = excess.saturating_sub(slot.weight());
+                gone.push(slot);
+            }
         }
+        drop(inner);
     }
 }
 
 impl Shared {
     /// Resolves the slots as far as possible without waiting. `Ready` slots may have failed.
     pub fn drive(&self, slots: &[(Arc<Slot>, Class)], at: u64) -> VortexResult<Drive> {
+        let round_trip = self.round_trip_bytes();
         loop {
             if slots.iter().all(|(slot, _)| slot.is_done()) {
                 return Ok(Drive::Ready);
@@ -259,7 +286,7 @@ impl Shared {
                 let mut inner = self.reads.lock();
                 let mut ready = true;
                 for (slot, class) in slots {
-                    ready &= self.reads.visit(&mut inner, slot, Urgency { class: *class, at }, None, &mut run);
+                    ready &= self.reads.visit(&mut inner, slot, Urgency { class: *class, at }, round_trip, None, &mut run);
                 }
                 if ready {
                     return Ok(Drive::Ready);
@@ -267,14 +294,17 @@ impl Shared {
                 if run.as_ref().is_some_and(Vec::is_empty) {
                     let waiter = Waiter::new(at);
                     for (slot, class) in slots {
-                        self.reads.visit(&mut inner, slot, Urgency { class: *class, at }, Some(&waiter), &mut None);
+                        self.reads.visit(&mut inner, slot, Urgency { class: *class, at }, round_trip, Some(&waiter), &mut None);
                     }
                     if !waiter.subscribed() {
                         vortex_bail!("a cell needs its own value");
                     }
+                    drop(inner);
+                    self.announce();
                     return Ok(Drive::Wait(waiter));
                 }
             }
+            self.announce();
             // Whoever waits for a shared value gets it at once. Leaves are settled together,
             // because there may be many small ones.
             let mut opened: Vec<(Arc<Slot>, VortexResult<Step<Value>>)> = vec![];
@@ -284,9 +314,6 @@ impl Shared {
                     Source::Cell(cell) => cell.parse(&Inputs(&inputs)),
                     Source::Leaf(leaf) => leaf.codec.open(leaf.part, &Inputs(&inputs)),
                 });
-                if let (Source::Cell(cell), Ok(Step::Ready(value, weight)), Some(retainer)) = (&slot.source, &step, &self.retainer) {
-                    retainer.retain(cell.id(), Arc::clone(value), *weight);
-                }
                 bytes += slot.weight();
                 let shared = matches!(slot.source, Source::Cell(_));
                 opened.push((slot, step));
@@ -306,7 +333,7 @@ impl Shared {
         }
         let mut waiters = Waiters::new();
         // Outlive the lock.
-        let (mut entries, mut deps, mut evicted, mut leaves) = (vec![], vec![], vec![], vec![]);
+        let (mut entries, mut deps, mut done) = (vec![], vec![], vec![]);
         let mut guard = self.reads.lock();
         let inner = &mut *guard;
         for (slot, step) in steps {
@@ -341,40 +368,23 @@ impl Shared {
                     Dep::Slot(_) => deps.push(dep),
                 }
             }
-            let Some(weight) = weight else { continue };
-            match &slot.source {
-                Source::Cell(_) => evicted.append(&mut inner.keep(slot, weight)),
-                Source::Leaf(_) => leaves.push((slot, weight)),
+            if let Some(weight) = weight {
+                if matches!(slot.source, Source::Cell(_)) {
+                    inner.kept.push_back(Arc::clone(&slot));
+                }
+                done.push((slot, weight));
             }
         }
         drop(guard);
         // Inputs go first, so that the peak does not count a leaf twice.
-        drop((entries, deps, evicted));
-        for (slot, weight) in leaves {
+        drop((entries, deps));
+        for (slot, weight) in done {
             slot.opened(weight);
-            let Source::Leaf(leaf) = &slot.source else { unreachable!("only leaves") };
-            self.leaf_opened(leaf);
-        }
-        self.fire(waiters);
-    }
-}
-
-impl Inner {
-    /// Keeps a resolved cell. Returns those that had to go.
-    fn keep(&mut self, slot: Arc<Slot>, weight: usize) -> Vec<Arc<Slot>> {
-        let mut evicted = vec![];
-        self.kept_bytes += weight;
-        self.kept.push_back((slot, weight));
-        let mut chances = self.kept.len();
-        while self.kept_bytes > CELL_BYTES && let Some((cell, weight)) = self.kept.pop_front() {
-            if chances > 0 && cell.touched.swap(false, Relaxed) {
-                chances -= 1;
-                self.kept.push_back((cell, weight));
-            } else {
-                self.kept_bytes -= weight;
-                evicted.push(cell);
+            if let Source::Leaf(leaf) = &slot.source {
+                self.leaf_opened(leaf);
             }
         }
-        evicted
+        self.reads.trim(self.memory);
+        self.fire(waiters);
     }
 }

@@ -41,7 +41,6 @@ struct Column<'a> {
 struct Bounds {
     min: ArrowArrayRef,
     max: ArrowArrayRef,
-    min_exact: Mask,
     max_exact: Mask,
 }
 
@@ -77,10 +76,9 @@ impl<'a> Column<'a> {
     ) -> VortexResult<ZoneTable> {
         let dtype = self.footer.schema.vortex_dtype().as_struct_fields();
         let dtype = dtype.field_by_index(self.ordinal.0).ok_or_else(|| vortex_err!("no such field"))?;
-        let none = || Mask::new_false(row_ends.len());
         let mut columns =
-            ZoneColumns { min: None, max: None, null_count: Some(null_count), nan_count, min_exact: none(), max_exact: none() };
-        if let Some(Bounds { min, max, min_exact, max_exact }) = bounds {
+            ZoneColumns { min: None, max: None, null_count: Some(null_count), nan_count, max_exact: Mask::new_false(row_ends.len()) };
+        if let Some(Bounds { min, max, max_exact }) = bounds {
             // NaN is no bound, and a zone that says NaN on one side is wrong about the other too.
             let (lo, hi) = (nans(&min)?, nans(&max)?);
             let nan = |zone| [&lo, &hi].into_iter().flatten().any(|nans| nans.value(zone));
@@ -93,7 +91,7 @@ impl<'a> Column<'a> {
             };
             let (min, max) = (import(min)?, import(max)?);
             if min.dtype().eq_ignore_nullability(&dtype) {
-                columns = ZoneColumns { min: Some(min), max: Some(max), min_exact, max_exact, ..columns };
+                columns = ZoneColumns { min: Some(min), max: Some(max), max_exact, ..columns };
             }
         }
         ZoneTable::try_new(dtype, row_ends, columns, &mut self.footer.session.create_execution_ctx())
@@ -130,7 +128,6 @@ pub(crate) fn groups(footer: &Footer, field: FieldOrdinal, row_ends: Arc<[u64]>)
         let bounds = Bounds {
             min: of.row_group_mins(all())?,
             max: of.row_group_maxes(all())?,
-            min_exact: exact(&of.row_group_is_min_value_exact(all())?),
             max_exact: exact(&of.row_group_is_max_value_exact(all())?),
         };
         Ok((nulls, nans, Some(bounds)))
@@ -177,7 +174,6 @@ fn page_table(chunk: &Chunk, field: FieldOrdinal, zones: ColumnIndexMetaData, in
         let bounds = Bounds {
             min: of.data_page_mins(&one, &group)?,
             max: of.data_page_maxes(&one, &group)?,
-            min_exact: Mask::new(n, whole),
             max_exact: Mask::new(n, whole),
         };
         Ok((nulls, nans, Some(bounds)))

@@ -1,7 +1,6 @@
 //! The same host for both engines: workers, and either a pool of `pread` threads or none.
 
 use std::fs::File;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
 use parking_lot::{Condvar, Mutex};
@@ -30,12 +29,16 @@ pub struct ReadAt {
 pub trait Job: Sync {
     type Worker;
     fn worker(&self) -> Self::Worker;
+    /// What this worker sleeps on when it is idle.
+    fn bell<'a>(&'a self, worker: &'a Self::Worker) -> &'a Bell;
+    /// What threads that only read sleep on.
+    fn readers(&self) -> &Bell;
     fn step(&self, worker: &mut Self::Worker, ctx: &mut ExecutionCtx) -> VortexResult<Progress>;
     fn take_reads(&self, max: usize) -> Vec<ReadAt>;
     fn complete(&self, read: ReadAt, bytes: SharedVortexResult<ByteBuffer>);
 }
 
-/// Threads park on this. Whoever changes anything notifies.
+/// Threads park on this.
 #[derive(Default)]
 pub struct Bell {
     epoch: AtomicU64,
@@ -51,6 +54,13 @@ impl Bell {
         self.epoch.fetch_add(1, SeqCst);
         if *self.waiting.lock() > 0 {
             self.rung.notify_all();
+        }
+    }
+    /// Wakes one thread at most, for something that one can deal with.
+    pub fn ring_one(&self) {
+        self.epoch.fetch_add(1, SeqCst);
+        if *self.waiting.lock() > 0 {
+            self.rung.notify_one();
         }
     }
     pub fn wait(&self, seen: u64) {
@@ -94,11 +104,10 @@ pub fn run<J: Job>(
     job: &J,
     disk: &Disk,
     pool: &Pool,
-    workers: &Arc<Bell>,
     ctx: impl Fn() -> ExecutionCtx + Sync,
     sink: impl Fn(ArrayRef, &mut ExecutionCtx) -> VortexResult<()> + Sync,
 ) -> VortexResult<()> {
-    let readers = Bell::default();
+    let readers = job.readers();
     let over = AtomicBool::new(false);
     let serve = |max: usize| {
         let reads = job.take_reads(max);
@@ -110,16 +119,13 @@ pub fn run<J: Job>(
     let work = || -> VortexResult<()> {
         let (mut worker, mut ctx) = (job.worker(), ctx());
         loop {
-            let seen = workers.epoch();
+            let seen = job.bell(&worker).epoch();
             let progress = job.step(&mut worker, &mut ctx)?;
-            if pool.io > 0 {
-                readers.ring();
-            }
             match progress {
                 Progress::Batch(array) => sink(array, &mut ctx)?,
                 Progress::Continue => {}
                 Progress::Idle if pool.io == 0 && serve(8) => {}
-                Progress::Idle => workers.wait(seen),
+                Progress::Idle => job.bell(&worker).wait(seen),
                 Progress::Done => return Ok(()),
             }
         }

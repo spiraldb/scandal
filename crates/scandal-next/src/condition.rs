@@ -21,7 +21,7 @@ use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, PrimitiveArray};
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::builtins::ArrayBuiltins;
-use vortex_array::dtype::{DType, Field, FieldMask, NativePType};
+use vortex_array::dtype::{DType, Field, FieldMask};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
@@ -65,9 +65,8 @@ struct Proofs {
 #[derive(Clone, Debug)]
 pub struct Proof {
     pub proven_false: RowSet,
+    /// Of a dynamic condition, only until it tightens.
     pub proven_true: RowSet,
-    /// `proven_true` holds only while the condition is at this generation.
-    pub generation: Generation,
 }
 
 impl Conditions {
@@ -173,7 +172,6 @@ impl Condition {
         let mut proof = Proof {
             proven_false: RowSet::from_ranges([]),
             proven_true: RowSet::from_ranges([]),
-            generation: proofs.generation,
         };
         let DType::Struct(schema, _) = &self.root_dtype else {
             unreachable!("checked in Conditions::compile");
@@ -310,8 +308,6 @@ pub struct ZoneTable {
     max: Option<ArrayRef>,
     null_count: Option<Arc<[Option<u64>]>>,
     nan_count: Option<Arc<[Option<u64>]>>,
-    min_exact: Mask,
-    max_exact: Mask,
 }
 
 /// One array entry per zone. A null entry or a missing array is unknown. Counts are `u64`.
@@ -322,8 +318,7 @@ pub struct ZoneColumns {
     pub null_count: Option<ArrayRef>,
     /// Without it no float comparison is proven true. Ignored for other types.
     pub nan_count: Option<ArrayRef>,
-    /// Whether the bound is a value in the zone rather than, for example, a truncated one.
-    pub min_exact: Mask,
+    /// Whether the maximum is a value in the zone rather than, for example, a truncated one.
     pub max_exact: Mask,
 }
 
@@ -334,7 +329,6 @@ pub struct Zone {
     pub max: Option<Scalar>,
     pub null_count: Option<u64>,
     pub nan_count: Option<u64>,
-    pub min_exact: bool,
     pub max_exact: bool,
 }
 
@@ -353,8 +347,7 @@ impl ZoneTable {
             max,
             null_count,
             nan_count,
-            mut min_exact,
-            mut max_exact,
+            max_exact,
         } = columns;
         for column in [&min, &max, &null_count, &nan_count].into_iter().flatten() {
             vortex_ensure!(column.len() == zones, "one statistic per zone");
@@ -367,16 +360,11 @@ impl ZoneTable {
             );
         }
         vortex_ensure!(
-            min_exact.len() == zones && max_exact.len() == zones,
+            max_exact.len() == zones,
             "one exactness flag per zone"
         );
-        let mut clean = |bound: Option<ArrayRef>, exact: &mut Mask, is_min| {
-            bound
-                .map(|bound| clean_bound(bound, exact, is_min, ctx))
-                .transpose()
-        };
-        let min = clean(min, &mut min_exact, true)?;
-        let mut max = clean(max, &mut max_exact, false)?;
+        let min = min.map(|min| clean_bound(min, true, ctx)).transpose()?;
+        let mut max = max.map(|max| clean_bound(max, false, ctx)).transpose()?;
         if matches!(dtype, DType::Utf8(_) | DType::Binary(_))
             && !max_exact.all_true()
             && let Some(hi) = &max
@@ -417,8 +405,6 @@ impl ZoneTable {
             max,
             null_count: null_count.map(|counts| read_counts(counts, ctx)).transpose()?,
             nan_count: nan_count.map(|counts| read_counts(counts, ctx)).transpose()?,
-            min_exact,
-            max_exact,
         })
     }
 
@@ -448,7 +434,6 @@ impl ZoneTable {
             max: Some(bounds(|z| &z.max)?),
             null_count: Some(counts(|z| z.null_count)),
             nan_count: Some(counts(|z| z.nan_count)),
-            min_exact: Mask::from_iter(zones.iter().map(|z| z.min_exact)),
             max_exact: Mask::from_iter(zones.iter().map(|z| z.max_exact)),
         };
         Self::try_new(dtype, row_ends, columns, ctx)
@@ -456,28 +441,6 @@ impl ZoneTable {
 
     pub fn row_ends(&self) -> &Arc<[u64]> {
         &self.row_ends
-    }
-
-    pub fn dtype(&self) -> &DType {
-        &self.dtype
-    }
-
-    /// Lower bounds, null where unknown. A float zero is widened to `-0.0`.
-    pub fn min(&self) -> Option<&ArrayRef> {
-        self.min.as_ref()
-    }
-
-    /// Upper bounds, null where unknown. A float zero is widened to `0.0`.
-    pub fn max(&self) -> Option<&ArrayRef> {
-        self.max.as_ref()
-    }
-
-    pub fn min_exact(&self) -> &Mask {
-        &self.min_exact
-    }
-
-    pub fn max_exact(&self) -> &Mask {
-        &self.max_exact
     }
 
     fn rows(&self, zones: &Mask) -> RowSet {
@@ -528,17 +491,15 @@ fn read_counts(counts: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Arc<[Op
         .collect())
 }
 
-/// Drops NaN, widens signed zeros and clears exactness where either happened.
+/// Drops NaN and widens signed zeros.
 fn clean_bound(
     bound: ArrayRef,
-    exact: &mut Mask,
     is_min: bool,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let zones = bound.len();
-    let bound = if bound.dtype().is_float() {
+    Ok(if bound.dtype().is_float() {
         let values = bound.execute::<PrimitiveArray>(ctx)?;
-        let valid = values.validity()?.execute_mask(zones, ctx)?;
+        let valid = values.validity()?.execute_mask(values.len(), ctx)?;
         match_each_float_ptype!(values.ptype(), |T| {
             let zero = if is_min {
                 -T::default()
@@ -547,12 +508,6 @@ fn clean_bound(
             };
             let source = values.as_slice::<T>();
             let clean = |value: T| if value == zero { zero } else { value };
-            *exact = Mask::from_iter(
-                exact
-                    .iter()
-                    .zip(source)
-                    .map(|(exact, &value)| exact && clean(value).is_eq(value)),
-            );
             PrimitiveArray::from_option_iter(
                 source
                     .iter()
@@ -563,9 +518,7 @@ fn clean_bound(
         })
     } else {
         bound.execute::<Canonical>(ctx)?.into_array()
-    };
-    *exact = &*exact & &bound.validity()?.execute_mask(zones, ctx)?;
-    Ok(bound)
+    })
 }
 
 #[cfg(test)]
@@ -696,7 +649,6 @@ mod tests {
                     min: values.iter().flatten().min().map(|&v| v.into()),
                     max: values.iter().flatten().max().map(|&v| v.into()),
                     null_count: Some(values.iter().filter(|v| v.is_none()).count() as u64),
-                    min_exact: true,
                     max_exact: true,
                     ..Default::default()
                 }
@@ -724,7 +676,6 @@ mod tests {
                         max: bound(ends(Ordering::Greater), rng),
                         null_count: Some(values.iter().filter(|v| v.is_none()).count() as u64),
                         nan_count: (!rng.one_in(4)).then_some(nans as u64),
-                        min_exact: true,
                         max_exact: true,
                     }
                 }
@@ -735,7 +686,6 @@ mod tests {
                     let cut = |s: &String| s.chars().take(1).collect::<String>();
                     let mut zone = Zone {
                         null_count: Some(values.iter().filter(|v| v.is_none()).count() as u64),
-                        min_exact: true,
                         max_exact: true,
                         ..Default::default()
                     };
@@ -746,12 +696,12 @@ mod tests {
                             0 => {
                                 lo = cut(&min);
                                 hi = cut(&max) + "z";
-                                (zone.min_exact, zone.max_exact) = (false, false);
+                                zone.max_exact = false;
                             }
                             // Truncated and not rounded up, detectable because both are equal.
                             1 if cut(&min) == cut(&max) => {
                                 (lo, hi) = (cut(&min), cut(&max));
-                                (zone.min_exact, zone.max_exact) = (false, false);
+                                zone.max_exact = false;
                             }
                             _ => {}
                         }
@@ -1033,7 +983,6 @@ mod tests {
             max: Some(PrimitiveArray::from_iter([9_i32, 19, 29]).into_array()),
             null_count: Some(PrimitiveArray::from_iter([0_u64, 0, 0]).into_array()),
             nan_count: None,
-            min_exact: Mask::new_true(3),
             max_exact: Mask::new_true(3),
         };
         let zones = ZoneTable::try_new(field, [10, 20, 30].into(), columns, &mut ctx)?;
@@ -1042,7 +991,6 @@ mod tests {
         assert!(before.proven_false.is_empty());
         bound.store(15, Atomic::SeqCst);
         let after = condition.prove(&[(FieldOrdinal(0), &zones)], &mut ctx)?;
-        assert!(after.generation > before.generation);
         assert_eq!(after.proven_true.to_runs_vec(), [0..10]);
         assert_eq!(after.proven_false.to_runs_vec(), [20..30]);
         Ok(())

@@ -169,7 +169,6 @@ fn measure(w: &Workload, profile: Profile, setting: Setting, seed: u64) -> Resul
             memory: 1 << 30,
             lookahead: setting.lookahead,
             clock: Arc::new(move || now.now()),
-            retainer: None,
             link: setting.estimate(profile),
         };
         Scan::open(plan, query, config).map_err(|e| e.to_string())?

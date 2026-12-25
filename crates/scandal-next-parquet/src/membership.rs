@@ -44,7 +44,6 @@ impl<F: Fn(FieldOrdinal) -> Option<Arc<Chunk>> + Send + Sync> Index for Membersh
             let proof = Proof {
                 proven_false: rows(masks.iter().all(Mask::all_false)),
                 proven_true: rows(masks.iter().all(Mask::all_true)),
-                generation: 0,
             };
             Ok(Step::Ready(proof, size_of::<Proof>()))
         }))

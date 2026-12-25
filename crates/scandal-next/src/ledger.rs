@@ -31,6 +31,7 @@ struct Consulted {
     tested: u64,
     /// Rows decided either way. A true proof also saves reading the column.
     decided: u64,
+    excluded: u64,
     futile: u32,
     skip: u32,
     generation: Generation,
@@ -53,11 +54,13 @@ impl Ledger {
         true
     }
 
-    pub fn consulted(&self, condition: ConditionId, kind: Kind, tested: u64, decided: u64) {
+    pub fn consulted(&self, condition: ConditionId, kind: Kind, tested: u64, excluded: u64, proven: u64) {
+        let decided = excluded + proven;
         let mut inner = self.0.lock();
         let entry = inner.evidence.entry((condition, kind)).or_default();
         entry.tested += tested;
         entry.decided += decided;
+        entry.excluded += excluded;
         entry.futile = if decided > 0 { 0 } else { entry.futile + 1 };
         if entry.futile >= FUTILE {
             entry.skip = 1_u32.checked_shl(entry.futile - FUTILE).unwrap_or(MAX_SKIP).min(MAX_SKIP);
@@ -117,10 +120,16 @@ impl Ledger {
         entry.1 += 1.0;
     }
 
-    /// Expected share of bytes behind these conditions that will be needed. The prior is half.
+    /// Expected share of bytes behind these conditions that will be needed. The prior is half, and
+    /// less for conditions that evidence has shown to be selective.
     pub fn useful(&self, conditions: &[ConditionId]) -> f64 {
-        let (needed, batches) = self.0.lock().waited.get(conditions).copied().unwrap_or_default();
-        (needed + 0.5) / (batches + 1.0)
+        let inner = self.0.lock();
+        let (needed, batches) = inner.waited.get(conditions).copied().unwrap_or_default();
+        let kept = |id: &ConditionId| {
+            let seen = [Kind::TreeZones, Kind::ColumnZones, Kind::Index].map(|kind| inner.evidence.get(&(*id, kind)));
+            seen.into_iter().flatten().map(|e| 1.0 - e.excluded as f64 / e.tested.max(1) as f64).product::<f64>()
+        };
+        (needed + 0.5 * conditions.iter().map(kept).product::<f64>()) / (batches + 1.0)
     }
 
     pub fn leaf(&self, field: usize, bytes: usize, rows: u64) {

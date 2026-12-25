@@ -26,7 +26,7 @@ use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
-use crate::host::{Bell, Disk, Job, Pool, run};
+use crate::host::{Disk, Job, Pool, run};
 use crate::queries::Case;
 
 struct Args {
@@ -69,13 +69,12 @@ fn measured<J: Job>(
     args: &Args,
     disk: &Disk,
     session: &VortexSession,
-    open: impl FnOnce(&Arc<Bell>) -> VortexResult<J>,
+    open: impl FnOnce() -> VortexResult<J>,
     rows: &Fingerprint,
     batches: &[AtomicU64; 2],
 ) -> VortexResult<J> {
-    let bell = Arc::new(Bell::default());
-    let job = open(&bell)?;
-    run(&job, disk, &args.pool, &bell, || session.create_execution_ctx(), |array, ctx| {
+    let job = open()?;
+    run(&job, disk, &args.pool, || session.create_execution_ctx(), |array, ctx| {
         // Both engines may hand out encoded columns, so neither is done until they are canonical.
         let len = array.len() as u64;
         batches[0].fetch_add(1, SeqCst);
@@ -120,12 +119,11 @@ fn once(case: &Case, args: &Args, engine: &str, session: &VortexSession) -> Vort
     let rows = Fingerprint::default();
     let batches = <[AtomicU64; 2]>::default();
     let start = Instant::now();
-    let workers = args.pool.workers;
     let mut extra = String::new();
     match engine {
-        "old" => drop(measured(args, &disk, session, |bell| old::open(case, &disk, session, workers, bell), &rows, &batches)?),
+        "old" => drop(measured(args, &disk, session, || old::open(case, &disk, session, args.pool.workers), &rows, &batches)?),
         "new" => {
-            let job = measured(args, &disk, session, |bell| new::open(case, &disk, session, workers, bell), &rows, &batches)?;
+            let job = measured(args, &disk, session, || new::open(case, &disk, session, &args.pool), &rows, &batches)?;
             extra = format!(" {:?}", job.stats());
         }
         _ => arrow(case, args, session, &rows)?,

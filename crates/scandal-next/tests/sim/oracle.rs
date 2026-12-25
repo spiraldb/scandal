@@ -5,12 +5,11 @@ use std::fmt::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, LazyLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use scandal::plan::FieldOrdinal;
 use scandal_next::condition::Conditions;
-use scandal_next::plan::Retainer;
 use scandal_next::scan::{Config, Lookahead, Query, Scan};
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::ExecutionCtx;
@@ -21,6 +20,7 @@ use vortex_functions::expr::dynamic;
 use crate::driver::*;
 use crate::naive::Naive;
 use crate::table::*;
+use crate::threads;
 use crate::toy::*;
 
 const UNSET: i64 = i64::MIN;
@@ -51,16 +51,17 @@ struct Case {
     lookahead: Lookahead,
     profile: Profile,
     jitter: bool,
-    retain: bool,
     fail: bool,
     cancel_at_step: Option<u64>,
 }
 
-struct Keep(Mutex<Vec<Arc<dyn std::any::Any + Send + Sync>>>);
-impl Retainer for Keep {
-    fn retain(&self, _: usize, value: Arc<dyn std::any::Any + Send + Sync>, _: usize) {
-        self.0.lock().push(value);
-    }
+/// What runs a case.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Host {
+    /// The simulator, and [`Naive`] in place of the scan.
+    Naive,
+    Simulator,
+    Threads,
 }
 
 pub fn random_options(rng: &mut Rng, rows: usize) -> Options {
@@ -175,7 +176,6 @@ impl Case {
             lookahead: if rng.one_in(3) { Lookahead::Fixed(1 << rng.below(28)) } else { Lookahead::Adaptive },
             profile: rng.pick(&PROFILES),
             jitter: rng.one_in(2),
-            retain: rng.one_in(4),
             fail: rng.one_in(8),
             cancel_at_step: rng.one_in(10).then(|| log_uniform(&mut rng, 8)),
             options,
@@ -238,7 +238,7 @@ pub struct Report {
     expected: usize,
 }
 
-fn run_case(seed: u64, real: bool) -> Report {
+fn run_case(seed: u64, host: Host) -> Report {
     let (case, table, toy) = Case::random(seed);
     let session = scandal::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
@@ -263,8 +263,8 @@ fn run_case(seed: u64, real: bool) -> Report {
         (object as u32, at)
     });
 
-    let engine: Box<dyn Engine> = if real {
-        let now = Arc::clone(&clock);
+    let engine: Box<dyn Engine> = if host != Host::Naive {
+        let (now, start) = (Arc::clone(&clock), Instant::now());
         let query = Query {
             conditions,
             projection: case.projection.iter().map(|&f| FieldOrdinal(f)).collect(),
@@ -275,8 +275,7 @@ fn run_case(seed: u64, real: bool) -> Report {
             workers: case.workers,
             memory: case.memory,
             lookahead: case.lookahead,
-            clock: Arc::new(move || now.now()),
-            retainer: case.retain.then(|| Arc::new(Keep(Mutex::default())) as _),
+            clock: Arc::new(move || if host == Host::Threads { start.elapsed().as_nanos() as u64 } else { now.now() }),
             link: None,
         };
         Box::new(Scan::open(plan, query, config).unwrap())
@@ -304,7 +303,7 @@ fn run_case(seed: u64, real: bool) -> Report {
         }),
         on_batch: Box::new(|_| {}),
     };
-    let outcome = run(&*engine, setup, &mut ctx);
+    let outcome = if host == Host::Threads { threads::run(&*engine, setup, &mut ctx) } else { run(&*engine, setup, &mut ctx) };
     let bound = bound.load(SeqCst);
     let expected = check(&case, &table, &toy, &probe, &outcome, bound, &mut ctx);
     Report { outcome, expected }
@@ -325,6 +324,9 @@ fn check(case: &Case, table: &Table, toy: &Toy, probe: &Probe, out: &Outcome, bo
     assert_eq!((stats.reads, stats.bytes_read), arrived, "read counters");
     let allowed = case.memory.saturating_add(2 * toy.largest_group as usize + (1 << 20));
     assert!(stats.peak_bytes <= allowed, "peak {} over memory {} (+ a group of {})", stats.peak_bytes, case.memory, toy.largest_group);
+    if case.memory == 1 << 30 {
+        assert_eq!(out.reparsed, 0, "metadata was dropped although there was room");
+    }
     if let Some(error) = &out.error {
         assert!(out.reads_failed > 0, "unexpected error: {error}");
         assert!(error.contains("injected"), "the wrong error: {error}");
@@ -401,13 +403,13 @@ fn env(name: &str, default: u64) -> u64 {
 }
 
 /// On its own thread, so that a step that never returns is reported too.
-fn one_case(seed: u64, real: bool) -> Result<Report, String> {
+fn one_case(seed: u64, host: Host) -> Result<Report, String> {
     let (tx, rx) = mpsc::channel();
-    let name = format!("case-{seed}-{real}");
+    let name = format!("case-{seed}-{host:?}");
     std::thread::Builder::new()
         .name(name.clone())
         .spawn(move || {
-            let _ = tx.send(catch_unwind(AssertUnwindSafe(|| run_case(seed, real))).map_err(|_| ()));
+            let _ = tx.send(catch_unwind(AssertUnwindSafe(|| run_case(seed, host))).map_err(|_| ()));
         })
         .unwrap();
     match rx.recv_timeout(Duration::from_secs(60)) {
@@ -417,7 +419,7 @@ fn one_case(seed: u64, real: bool) -> Result<Report, String> {
     }
 }
 
-fn run_cases(real: bool, default: u64) {
+fn run_cases(host: Host, default: u64) {
     let (start, count) = (env("SIM_SEED", 0), env("SIM_CASES", default));
     let quiet = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -443,7 +445,7 @@ fn run_cases(real: bool, default: u64) {
                     if seed >= start + count {
                         break;
                     }
-                    let result = one_case(seed, real);
+                    let result = one_case(seed, host);
                     results.lock().insert(seed, result);
                 }
             });
@@ -456,7 +458,9 @@ fn run_cases(real: bool, default: u64) {
                 let empty = report.expected == 0;
                 let add = [1, out.error.is_some().into(), out.cancelled.into(), empty.into(), out.reads_failed.min(1), out.reads, out.steps];
                 totals.iter_mut().zip(add).for_each(|(t, x)| *t += x);
-                if real && out.error.is_none() && out.wasted != out.engine.bytes_wasted {
+                // The probe counts bytes once however often they are used, so what is parsed again looks wasted.
+                let same = out.reparsed == 0 && host == Host::Simulator;
+                if same && out.error.is_none() && out.wasted != out.engine.bytes_wasted {
                     waste_differs.push((seed, out.wasted, out.engine.bytes_wasted));
                 }
                 if out.reparsed > 0 {
@@ -498,18 +502,24 @@ fn run_cases(real: bool, default: u64) {
 /// The toy, the simulator and this oracle, without the real scan.
 #[test]
 fn naive_reader_matches() {
-    run_cases(false, 300);
+    run_cases(Host::Naive, 300);
 }
 
 #[test]
 fn oracle() {
-    run_cases(true, 300);
+    run_cases(Host::Simulator, 300);
+}
+
+/// Finds races and lost wakes, and a failing seed may need several runs.
+#[test]
+fn oracle_on_threads() {
+    run_cases(Host::Threads, 300);
 }
 
 #[test]
 fn same_seed_same_run() {
     let run = |seed| {
-        let out = run_case(seed, false).outcome;
+        let out = run_case(seed, Host::Naive).outcome;
         (out.elapsed, out.cpu, out.steps, out.reads, out.bytes, out.wasted, out.stalled_io)
     };
     for seed in 0..40 {

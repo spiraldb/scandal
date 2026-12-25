@@ -4,6 +4,7 @@ use std::ops::Range;
 
 use scandal::kernel::RowSet;
 use smallvec::SmallVec;
+use vortex_error::VortexResult;
 
 use crate::condition::ConditionId;
 
@@ -15,13 +16,20 @@ pub struct Known {
     proven: SmallVec<[(ConditionId, RowSet); 2]>,
 }
 
-/// What one evidence source decided, in root rows.
+/// What one source decided about the rows of a node, in root rows.
 pub struct Finding {
     /// Rows the source covers.
     pub rows: Range<u64>,
-    pub condition: ConditionId,
-    pub proven_false: RowSet,
-    pub proven_true: RowSet,
+    /// Not candidates any more.
+    pub excluded: RowSet,
+    pub proven: Option<(ConditionId, RowSet)>,
+}
+
+/// The part within `span` of rows counted from `base`, as root rows. Everything a node says about its
+/// rows goes through here, because a table may describe rows past the end of its node. It costs what
+/// `span` holds, however long the node is.
+pub fn root_rows(rows: &RowSet, base: u64, span: &Range<u64>) -> VortexResult<RowSet> {
+    rows.intersect(&RowSet::from_range(span.start - base..span.end - base)).shifted_forward(base)
 }
 
 impl Known {
@@ -38,8 +46,28 @@ impl Known {
     }
 
     pub fn apply(&mut self, finding: &Finding) {
-        self.candidates = self.candidates.difference(&finding.proven_false);
-        self.prove(finding.condition, &finding.proven_true);
+        self.exclude(&finding.excluded);
+        if let Some((id, rows)) = &finding.proven {
+            self.prove(*id, rows);
+        }
+    }
+
+    /// The row that leaves `count` of the candidates in `rows` before it.
+    pub fn split_at(&self, count: u64, rows: Range<u64>) -> u64 {
+        let (mut lo, mut hi, mut left) = (rows.start, rows.end, count);
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            let before = self.candidates.intersect(&RowSet::from_range(lo..mid)).len();
+            if before < left { (lo, left) = (mid, left - before) } else { hi = mid }
+        }
+        hi
+    }
+
+    /// `rows` may cover far more than the candidates.
+    pub fn exclude(&mut self, rows: &RowSet) {
+        if let Some(bounds) = self.candidates.bounds() {
+            self.candidates = self.candidates.difference(&rows.intersect(&RowSet::from_range(bounds)));
+        }
     }
 
     fn prove(&mut self, id: ConditionId, rows: &RowSet) {

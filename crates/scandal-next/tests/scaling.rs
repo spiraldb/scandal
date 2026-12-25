@@ -126,7 +126,6 @@ fn scan(plan: &Arc<Plan>, data: &[ByteBuffer], threads: usize, ordered: bool) ->
         memory: 1 << 30,
         lookahead: Lookahead::Adaptive,
         clock: Arc::new(move || start.elapsed().as_nanos() as u64),
-        retainer: None,
         link: None,
     };
     let query = Query {
@@ -138,7 +137,7 @@ fn scan(plan: &Arc<Plan>, data: &[ByteBuffer], threads: usize, ordered: bool) ->
     let scan = Scan::open(Arc::clone(plan), query, config).unwrap();
     let signal = Arc::new((Mutex::new(0_usize), Condvar::new()));
     let notify = Arc::clone(&signal);
-    scan.set_wake(Arc::new(move || {
+    scan.set_wake(Arc::new(move |_| {
         *notify.0.lock() += 1;
         notify.1.notify_one();
     }));

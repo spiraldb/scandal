@@ -21,8 +21,10 @@ Working notes for `ngates/scandal-next`. Newest entries at the bottom of each se
 | T4 | Link prior, batch sequence, held-out multi-seed study, resident scaling on real threads | Opus, medium | done; gate met in 19 of 20 cells with a link estimate, 16 without; resident scans do not scale past 8 threads |
 | T5 | Independent code review of the core at the T2 commit | Opus, high | done; 12 findings |
 | T6 | Parquet flat reader on the new types, compared with the current engine | Opus, medium | done; rows equal, gate missed on bytes and on wall time of large row groups |
-| T7 | Fix the T5 findings and the T6 core problems | Opus, medium | running |
-| T8 | Design for the type gaps and for resident leaves outside the global registry | Fable, high | running |
+| T7 | Fix the T5 findings and the T6 core problems | Opus, medium | done; M2 still open |
+| T8 | Design for the type gaps and for resident leaves outside the global registry | Fable, high | done, accepted: [T8.md](T8.md) |
+| T9 | T8 steps 1 to 3: bytes stated once, `Evidence::Values`, field paths and constructors | Opus, medium | running |
+| T10 | T8 step 4: sharded-registry experiment, then the slot rewrite if it holds | Opus, high | running |
 
 ## Decisions
 
@@ -36,6 +38,8 @@ Working notes for `ngates/scandal-next`. Newest entries at the bottom of each se
 - D8. M1 is not passed. The remaining misses are tuning and cold start, not structure, so Parquet starts in parallel. M1 is judged on seeds not used for tuning.
 - D9. The host may supply a starting estimate of the link, since it knows whether a store is local or remote. Measurements replace it.
 - D10. M2 stays open. It is measured again on the same 21 cases after T7. Bytes added by bridging a gap between reads are reported separately from all other excess: the first are a trade for fewer reads, the second must be zero or explained by a dictionary read twice until T8 is applied.
+- D12. T8 accepted. Steps 1 to 4 run now because they touch the format API or a gate. `split` follows, then DuckDB and Vortex readers (M3), which test the claim that formats need no hidden state.
+- D13. Wall times are compared with glibc trimming off (`MALLOC_MMAP_THRESHOLD_=1000000000 MALLOC_TRIM_THRESHOLD_=100000000000`), with the default reported beside it. li_full shows why: by default both engines vary by 70% between sessions, and with trimming off they are equal at 1 worker and 9% apart at 8.
 - D11. The scan fails, never hangs or drops rows, when a plan is malformed or a codec panics.
 
 ## Findings
@@ -314,3 +318,110 @@ Twelve findings. 1: race in `resolve.rs` (fixed by T4). 2: `Recheck::excluded` i
 Type gaps: a chunk that describes its own pages; reads that depend on the surviving rows (DuckDB overflow strings); statistics and projection below a root field; plans whose row count is not known yet.
 
 Simplify: delete `Proof.generation`; one retention policy instead of the cell cache and `Retainer`; one clipped path for exclusions.
+
+### T7
+
+Fixed T5 findings 2, 5, 6, 7, 8, 9, 10 and 11, the quadratic costs 3 and 4, and the T6 core problems 2, 3 and 4 and the early speculation. `a_chunk_that_describes_itself` still fails, for T8. T5 finding 12, frontier order, was not in scope.
+
+**Gate as written (D10): not met.** Rows are equal on 21 of 21. Reads are equal or lower on 20 of 21 (cb_range 9 against 8). Excess bytes other than bridged gaps are zero or a dictionary read twice, except 31 KB on cb_user. Wall time of `li_full` is still 45% worse at 8 workers and 77% worse at 1.
+
+#### What changed
+
+- **Exclusions** (2, 3, 4, 7, 10). `Known::exclude` and `root_rows` are the only path from any evidence or delete to root rows. Deletes travel with a region and are clipped as it advances. Resident ones narrow before any column is read.
+- **Memory** (8). The cell cache and `Retainer` are gone. Cells count against `Config.memory` and are evicted when the next task needs the room. The cost: a host can no longer keep parsed metadata between scans. That needs an owner at M4.
+- **Panics** (9). The scan closes, wakes the others, and the next step returns the error.
+- **Host contract** (11). `set_wake` takes `Fn(Wake)`, with `Wake::Step` and `Wake::Reads`. `Reads` is repeated while `take_reads` leaves some behind. The threaded oracle runs with 0 to 4 dedicated readers and hands out one token per wake, so a missing wake hangs it.
+- **Batches.** Bounded by rows as well as bytes. A large leaf is divided on candidate rows, opened once, and all batches of a region register their reads in one wave. On cb_full that is 150 batches of at most 66,667 rows from 31 reads. `Codec::open` of the Parquet reader leaves a page compressed when one batch covers it.
+- **Speculation.** One rule for output columns and for what a format calls likely, using the link estimate, then measurements, else 1 MiB for a round trip in place of 4 MiB. The prior share is reduced by what evidence already excluded.
+- **Evidence** is charged only what it adds to the leaves it guards. Evidence bytes no longer count as runway.
+- **Tests.** `tests/review*` are deleted. What was worth keeping is in `src/tests/{pruning,faults,host,cost}.rs`. The oracle has one implementation with three hosts: simulator, real threads and the naive reader.
+
+Lines in `src` without tests: core 4,171 to 4,347 (+176), Parquet reader 1,020 to 1,033 (+13). Tests and examples included, about 1,900 fewer.
+
+#### Correctness
+
+| Check | Before | After |
+|---|---|---|
+| T5 regression tests | 5 of 17 | all but `a_chunk_that_describes_itself` |
+| Unit tests, release and debug | | 32 pass, 1 fails (the same) |
+| Oracle, simulator, 2 x 20,000 seeds | pass | pass |
+| Oracle, real threads, 2 x 20,000 seeds | pass | pass |
+| Parquet differential, 4,000 files | pass | pass; 6,304 selective queries, 401 refined to pages |
+| 21 cases at 8 workers against parquet-rs | equal | equal |
+
+Doubling, 1 worker: deletes 57, 242, 972 ms at 1M, 4M, 16M rows (16M was 6,934 ms). Groups 9, 37.5, 77, 336 ms at 4k, 16k, 32k, 128k.
+
+Under a small memory limit the engine now drops and parses metadata again (3,501 of 20,000 cases, which use random limits). With 1 GiB it never does, which the oracle asserts.
+
+#### 21 cases
+
+Order in each cell: old engine / new before / new after. Bytes and gap are for one worker. "Other" is the excess after T7 that is not a bridged gap. Instructions are against the old engine. Milliseconds are median [quartiles], 9 runs at 1 worker and 15 at 8, warm cache. "Before" is 6259f78f with its host.
+
+| Case | Reads | Old bytes | Excess before / after | Gap | Other | Instructions | ms, 1 worker | ms, 8 workers |
+|---|---|---|---|---|---|---|---|---|
+| one | 148 / 100 / 100 | 41,410,551 | +5,461 / +5,461 | 0 | +5,461 | -10.2% / -10.2% | 147.8 [145.0-149.3] / 141.3 [139.3-142.7] / 137.9 [135.5-139.1] | 26.1 [24.5-26.5] / 23.0 [22.6-23.8] / 23.2 [22.3-24.3] |
+| q6 | 344 / 216 / 212 | 48,581,835 | +7,866 / +8,123 | 0 | +8,123 | -5.0% / -5.1% | 185.9 [180.8-188.0] / 181.5 [179.3-184.4] / 172.9 [167.1-177.7] | 31.9 [30.8-33.3] / 30.8 [29.9-31.6] / 28.8 [27.4-30.6] |
+| q1 | 491 / 100 / 100 | 52,756,993 | +5,461 / +5,461 | 0 | +5,461 | -21.5% / -22.0% | 536.4 [533.3-561.0] / 532.8 [515.0-536.6] / 518.9 [500.0-523.8] | 77.9 [76.2-80.8] / 75.0 [73.3-80.8] / 74.0 [72.3-74.7] |
+| li_full | 148 / 148 / 148 | 43,981,998 | +0 / +0 | 0 | +0 | +0.2% / +0.3% | 171.4 [165.7-178.5] / 307.8 [305.1-310.4] / 303.0 [300.3-307.9] | 33.6 [31.4-34.1] / 47.1 [45.6-49.4] / 48.7 [46.5-49.4] |
+| li_point | 6 / 7 / 6 | 1,066,758 | +294,945 / +0 | 0 | +0 | -19.7% / -20.3% | 6.0 [5.8-6.7] / 5.8 [5.5-6.3] / 5.7 [5.4-6.5] | 6.2 [5.8-6.7] / 6.2 [5.9-6.6] / 6.2 [5.9-6.6] |
+| cb_range | 8 / 9 / 9 | 677,590 | +8,375 / +34,008 | 34,008 | +0 | -22.1% / -22.0% | 5.7 [5.4-6.0] / 5.2 [4.8-5.5] / 5.2 [4.6-5.4] | 4.9 [4.6-5.2] / 4.6 [4.3-4.8] / 4.6 [4.4-4.9] |
+| cb_user | 331 / 300 / 327 | 6,849,759 | +64,066 / +64,066 | 32,944 | +31,122 | -3.8% / -3.7% | 105.8 [105.1-108.1] / 96.7 [95.3-98.7] / 96.4 [93.5-99.2] | 18.3 [17.9-19.2] / 16.7 [15.7-17.5] / 16.6 [16.1-17.9] |
+| cb_like | 151 / 20 / 21 | 18,549,428 | -1,251,960 / -1,251,960 | 0 | -1,251,960 | -0.1% / +2.2% | 618.4 [585.0-633.2] / 604.0 [596.0-638.3] / 581.7 [566.3-594.2] | 90.6 [89.6-91.8] / 137.7 [132.4-147.5] / 81.8 [79.3-85.3] |
+| cb_full | 252 / 27 / 31 | 22,354,519 | -5,392 / -5,392 | 0 | -5,392 | -0.8% / +0.5% | 306.7 [303.5-313.3] / 347.3 [342.1-367.4] / 292.5 [290.0-296.6] | 46.1 [45.5-46.9] / 83.9 [76.9-94.1] / 45.5 [44.5-46.3] |
+| hits_counter | 22 / 20 / 20 | 19,109,849 | +41,997 / +41,997 | 41,997 | +0 | -8.8% / -8.8% | 80.0 [76.5-81.0] / 77.6 [75.4-80.7] / 73.7 [69.1-77.6] | 27.6 [25.6-28.5] / 24.1 [22.9-25.2] / 24.4 [23.2-25.8] |
+| hits_counter.p | 96 / 61 / 57 | 22,299,994 | +601,763 / +342,256 | 342,163 | +93 | -4.9% / -5.4% | 113.1 [108.4-114.5] / 118.1 [116.3-119.5] / 111.9 [110.9-114.7] | 20.7 [20.0-21.6] / 24.6 [23.1-25.6] / 24.2 [23.0-25.1] |
+| hits_user | 6 / 7 / 6 | 1,859,429 | +545,942 / +0 | 0 | +0 | -22.5% / -22.8% | 6.2 [5.7-6.3] / 5.5 [5.2-5.9] / 5.2 [5.0-5.5] | 4.5 [4.3-4.6] / 4.2 [4.0-4.4] / 4.2 [3.8-4.6] |
+| hits_user.p | 24 / 37 / 24 | 5,670,205 | +610,362 / +0 | 0 | +0 | +0.5% / -22.5% | 8.7 [8.5-9.0] / 11.6 [10.8-12.9] / 9.9 [9.3-10.8] | 4.5 [4.1-4.8] / 9.5 [8.0-10.3] / 4.6 [4.3-5.0] |
+| hits_like | 18 / 17 / 17 | 19,976,111 | +14,466 / +14,466 | 14,466 | +0 | -4.3% / -4.3% | 98.9 [90.6-99.7] / 91.7 [86.7-94.2] / 87.0 [84.0-93.2] | 22.6 [21.4-25.9] / 27.5 [26.7-36.7] / 26.2 [25.2-35.7] |
+| hits_like.p | 196 / 75 / 78 | 92,677,686 | +336,660 / +345,543 | 38,837 | +306,706 | +0.2% / +0.2% | 533.5 [531.8-551.9] / 562.4 [544.8-569.5] / 531.1 [518.2-557.7] | 78.4 [77.8-82.5] / 83.1 [80.4-86.0] / 80.9 [79.8-83.3] |
+| hits_phrase | 19 / 19 / 19 | 2,407,308 | +0 / +0 | 0 | +0 | -31.6% / -32.0% | 15.1 [13.6-15.5] / 12.4 [11.8-12.7] / 12.0 [11.6-12.4] | 5.3 [4.7-5.9] / 3.9 [3.7-4.2] / 4.1 [3.9-4.3] |
+| hits_phrase.p | 91 / 68 / 68 | 30,856,698 | +173,308 / +173,308 | 0 | +173,308 | -5.1% / -5.2% | 166.3 [158.2-175.2] / 157.5 [152.3-160.4] / 160.4 [156.1-162.9] | 29.6 [28.7-30.9] / 35.9 [35.7-36.6] / 35.1 [34.5-35.4] |
+| hits_adv | 19 / 19 / 19 | 1,140,558 | +0 / +0 | 0 | +0 | -20.7% / -20.7% | 8.1 [7.8-8.4] / 7.4 [7.0-7.9] / 7.1 [7.0-7.5] | 3.1 [3.0-3.3] / 2.8 [2.7-3.3] / 3.1 [3.0-3.4] |
+| hits_adv.p | 164 / 73 / 78 | 1,861,074 | +382,373 / +382,172 | 279,155 | +103,017 | -38.5% / -38.4% | 22.1 [21.9-23.1] / 17.1 [16.5-17.5] / 16.6 [16.1-16.8] | 6.1 [5.8-6.3] / 6.4 [6.0-6.8] / 6.1 [5.8-6.3] |
+| hits_full | 37 / 36 / 36 | 27,601,853 | +32,165 / +32,165 | 32,165 | +0 | -2.5% / -2.5% | 87.8 [82.7-90.2] / 86.8 [85.5-95.5] / 86.7 [85.0-97.3] | 22.3 [21.1-23.8] / 24.5 [21.6-25.6] / 21.3 [19.6-23.5] |
+| hits_full.p | 295 / 101 / 104 | 144,507,570 | -21,772,440 / -21,789,867 | 0 | -21,789,867 | -0.3% / -0.3% | 455.1 [451.4-469.5] / 516.1 [502.2-528.0] / 478.0 [474.5-492.6] | 69.9 [68.2-73.2] / 72.7 [71.7-77.4] / 71.8 [68.7-75.7] |
+
+Peak resident at 8 workers, median of 3, old / before / after: cb_full 61 / 315 / 65 MB, li_full 87 / 82 / 83 MB.
+
+- **Other excess.** one, q6, q1, hits_like.p, hits_phrase.p and hits_adv.p: a dictionary read as evidence and again inside its leaf (T8). cb_user: four speculative reads of about 10 KB each in the first regions, before the filter has shown that it is selective. Each is far below the worth of a round trip, so the rule takes them.
+- **li_full.** Same reads, bytes, batches and instructions. Most of it is glibc giving memory back and faulting it in again. With `MALLOC_MMAP_THRESHOLD_=1000000000 MALLOC_TRIM_THRESHOLD_=100000000000` it is +15% at both 1 and 8 workers. The remaining 15% was not traced.
+- **Also slower than the old engine at 8 workers:** hits_phrase.p +19%, hits_counter.p +17%, hits_like +16%. All three were 19 to 22% before.
+- **Instructions** rose 2.3% on cb_like and 1.3% on cb_full, for 15 times as many batches.
+
+#### Lookahead study, held-out seeds
+
+Times of the adaptive runs changed by -3% to +2% in every one of the 20 cells, with and without an estimate. Wasted bytes did not change.
+
+| | Before | After |
+|---|---|---|
+| No estimate, within 1.15 of the best fixed window, by median / worst seed | 16 / 10 | 17 / 8 |
+| Correct estimate | 19 / 14 | 18 / 13 |
+| Changing link, no estimate | 16 / 8 | 16 / 7 |
+| Changing link, correct estimate | 19 / 13 | 19 / 14 |
+
+The ratios moved mostly because the fixed windows they are divided by changed, not the adaptive runs. The best fixed window is 15% faster than before on "selective filter, slow" and 9% faster on "object", and 75% slower on "ordered limit, object". The cell lost with a correct estimate is "selective filter, slow": 0.99 to 1.16, at 1% less time.
+
+#### Resident scaling: worse in places
+
+Two runs each, median ms before / after. The rest is within noise or up to 5% slower.
+
+| Rows per group, page | Threads | Before | After |
+|---|---|---|---|
+| 1K, 1K | 8 | 307, 316 | 360, 357 |
+| 1K, 1K | 32 | 440, 500 | 569, 541 |
+| 1K, 1K ordered | 32 | 645, 665 | 515, 636 |
+| 8K, 8K | 32 | 65, 67 | 75, 76 |
+| 128K, 16K | 8 | 35, 36 | 36, 35 |
+| 128K, 1K | 1 | 239, 247 | 251, 242 |
+
+Small regions on many threads cost about 15% more. At one thread it is about 3%, so most of it is contention. The cause was not isolated. T8 replaces the registry these leaves go through.
+
+#### Goals that conflict
+
+- **Worth of an unknown round trip.** With 256 KiB in place of 1 MiB, a selective filter without an estimate is 16% faster on NVMe and on the slow link and wastes 4.1 MB less, but 5% slower on the object store with a worst seed of 1.36. Kept 1 MiB (tuning seeds). A host that supplies an estimate avoids the choice.
+- **Batch size.** Parts of 32K rows were slower than 64K on li_full, hits_full and cb_like, because decoding skips from the start of the page. So a leaf under 128K rows is not divided.
+- **Gaps.** hits_adv.p reads 279 KB of gaps, 15% of its bytes, for 78 reads against 164.
+
+#### Not run
+
+`perf`, cold cache, object storage, ordered output or limits on real files, Loom. The bytes and reads are from one run; lookahead follows the clock, so reads vary by a few.

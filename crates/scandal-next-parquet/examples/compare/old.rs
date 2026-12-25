@@ -23,7 +23,7 @@ use crate::queries::Case;
 pub struct Old {
     scan: Scan,
     len: u64,
-    waker: Waker,
+    readers: Bell,
 }
 
 struct Ring(Arc<Bell>);
@@ -54,7 +54,7 @@ fn complete(scheduler: &IoScheduler, len: u64, read: ReadAt, bytes: SharedVortex
     scheduler.complete(PhysicalReadId(read.id), result);
 }
 
-pub fn open(case: &Case, disk: &Disk, session: &VortexSession, workers: usize, bell: &Arc<Bell>) -> VortexResult<Old> {
+pub fn open(case: &Case, disk: &Disk, session: &VortexSession, workers: usize) -> VortexResult<Old> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
     let spec = ObjectSpec::new(ObjectIdentity::named("file"), 128, None, Some(disk.len));
     scheduler.register(spec.clone());
@@ -85,22 +85,31 @@ pub fn open(case: &Case, disk: &Disk, session: &VortexSession, workers: usize, b
         .with_expected_workers(workers)
         .with_predicate_timing()
         .start();
-    Ok(Old { scan, len: disk.len, waker: Arc::new(Ring(Arc::clone(bell))).into() })
+    Ok(Old { scan, len: disk.len, readers: Bell::default() })
 }
 
 impl Job for Old {
     /// The registration lives until the next step.
-    type Worker = (ScanWorker, Option<WaitRegistration>);
+    type Worker = (ScanWorker, Option<WaitRegistration>, Arc<Bell>);
     fn worker(&self) -> Self::Worker {
-        (self.scan.worker(), None)
+        (self.scan.worker(), None, Arc::default())
     }
-    fn step(&self, (worker, parked): &mut Self::Worker, _: &mut ExecutionCtx) -> VortexResult<Progress> {
+    fn bell<'a>(&'a self, worker: &'a Self::Worker) -> &'a Bell {
+        &worker.2
+    }
+    fn readers(&self) -> &Bell {
+        &self.readers
+    }
+    fn step(&self, (worker, parked, bell): &mut Self::Worker, _: &mut ExecutionCtx) -> VortexResult<Progress> {
         *parked = None;
-        Ok(match worker.step_inline()? {
+        let progress = worker.step_inline()?;
+        // This engine does not say when it has reads.
+        self.readers.ring();
+        Ok(match progress {
             ScanWorkerProgress::Batch(array) => Progress::Batch(array),
             ScanWorkerProgress::Yield => Progress::Continue,
             ScanWorkerProgress::Blocked(waiter) => {
-                *parked = waiter.register_scoped(self.waker.clone());
+                *parked = waiter.register_scoped(Arc::new(Ring(Arc::clone(bell))).into());
                 if parked.is_some() { Progress::Idle } else { Progress::Continue }
             }
             ScanWorkerProgress::Done => Progress::Done,

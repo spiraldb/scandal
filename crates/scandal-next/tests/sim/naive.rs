@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 use scandal::plan::{FieldOrdinal, RowSet};
 use scandal_next::condition::{Conditions, ZoneTable};
 use scandal_next::plan::*;
-use scandal_next::scan::{Batch, Progress, Read, ReadId, Stats};
+use scandal_next::scan::{Batch, Progress, Read, ReadId, Stats, Wake};
 use vortex_array::arrays::StructArray;
 use vortex_array::dtype::FieldNames;
 use vortex_array::validity::Validity;
@@ -40,14 +40,14 @@ struct State {
     values: HashMap<usize, Arc<dyn Any + Send + Sync>>,
     /// Codecs are kept so that their addresses stay unique.
     opened: HashMap<(usize, u32), (Opened, Arc<dyn Codec>)>,
-    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    wake: Option<Arc<dyn Fn(Wake) + Send + Sync>>,
     idle: usize,
     done: bool,
     stats: Stats,
 }
 
 impl State {
-    fn wake_all(&mut self) { (0..std::mem::take(&mut self.idle)).for_each(|_| self.wake.as_ref().unwrap()()) }
+    fn wake_all(&mut self) { (0..std::mem::take(&mut self.idle)).for_each(|_| self.wake.as_ref().unwrap()(Wake::Step)) }
 }
 
 /// Whole-plan contents, in root rows.
@@ -312,7 +312,7 @@ impl Engine for Naive {
         state.wake_all();
     }
 
-    fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+    fn set_wake(&self, wake: Arc<dyn Fn(Wake) + Send + Sync>) {
         self.state.lock().wake = Some(wake);
     }
 

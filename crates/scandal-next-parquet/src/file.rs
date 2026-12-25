@@ -111,7 +111,7 @@ impl Field {
         let chunk = Arc::new(Chunk::try_new(footer, group, leaves.start, dtype)?);
         let index = pages::index(&chunk)?;
         let page_zones = index.as_ref().map(|index| stats::pages(&chunk, FieldOrdinal(field), index)).transpose()?.flatten();
-        let refine = index.filter(|_| chunk.has_page_decoder()).map(|index| pages::refine(&chunk, &index));
+        let refine = index.filter(|_| chunk.has_page_decoder()).map(|index| pages::refine(&chunk, FieldOrdinal(field), &index));
         let plan = Arc::new(Plan { refine, ..chunk.whole()? });
         Ok(Self { plan, chunk, page_zones })
     }

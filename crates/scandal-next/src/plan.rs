@@ -12,7 +12,7 @@ use smallvec::SmallVec;
 use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
-use vortex_error::VortexResult;
+use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 use vortex_mask::Mask;
 
 use crate::condition::{Condition, Proof, ZoneTable};
@@ -73,7 +73,7 @@ struct CellInner<T> {
     inputs: Vec<Need>,
     likely: Vec<Need>,
     parse: Option<Parse<T>>,
-    /// Weak: a [`Retainer`] or a running scan keeps the value alive.
+    /// Weak: a running scan keeps the value alive, within its memory limit.
     memo: RwLock<Memo<T>>,
 }
 
@@ -130,11 +130,6 @@ impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
             }
         })
     }
-}
-
-/// Keeps resolved cells alive beyond one scan, within the host's memory policy.
-pub trait Retainer: Send + Sync {
-    fn retain(&self, cell: usize, value: Arc<dyn Any + Send + Sync>, weight: usize);
 }
 
 /// Immutable and reusable across scans.
@@ -208,6 +203,19 @@ pub enum Evidence {
 pub trait Index: Send + Sync {
     /// None if the index says nothing about this condition.
     fn probe(&self, condition: &Condition) -> Option<Cell<Proof>>;
+}
+
+impl Plan {
+    /// The child of a `Concat` that holds a row, and where it starts.
+    pub(crate) fn child(&self, row: u64) -> VortexResult<(Arc<Plan>, u64)> {
+        let Some(Shape::Concat { row_ends, children }) = &self.shape else { vortex_bail!("internal: only a concat has children by row") };
+        vortex_ensure!(row_ends.last().copied().unwrap_or(0) == self.rows, "children do not cover their parent");
+        let index = row_ends.partition_point(|&end| end <= row);
+        let start = index.checked_sub(1).map_or(0, |prev| row_ends[prev]);
+        let child = children.get(index)?;
+        vortex_ensure!(child.rows == row_ends[index] - start, "child {index} has {} rows, not {}", child.rows, row_ends[index] - start);
+        Ok((child, start))
+    }
 }
 
 impl fmt::Debug for Plan {

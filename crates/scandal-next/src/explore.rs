@@ -6,20 +6,19 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
-use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 
 use crate::batch::Batch;
-use crate::condition::ConditionId;
-use crate::evidence::{Ask, Recheck, Seen, Visit, Wants};
-use crate::known::{Ahead, Known, next_row};
+use crate::condition::{Condition, ConditionId};
+use crate::evidence::{Ask, Deletes, Later, Seen, Visit, Wants, cell_bytes};
+use crate::known::{Ahead, Finding, Known, next_row};
 use crate::ledger::Kind;
 use crate::plan::{Children, Plan, Shape};
-use crate::policy::{BATCH_BYTES, REGION_BATCHES};
+use crate::policy::{BATCH_BYTES, REGION_BATCHES, SPLIT_ROWS};
 use crate::reads::{Class, Waiter};
-use crate::resolve::{Drive, Slot, cell_bytes};
+use crate::resolve::{Drive, Slot};
 use crate::scan::{Grant, Shared};
 
 pub struct Explore {
@@ -28,8 +27,7 @@ pub struct Explore {
     /// Bytes of the next batch, once it is known not to fit the memory limit.
     pub need: usize,
     node: Node,
-    rechecks: Vec<Arc<Recheck>>,
-    deletes: Vec<(u64, Arc<Slot>)>,
+    later: Later,
     epoch: u64,
 }
 
@@ -56,8 +54,7 @@ impl Explore {
             node: Node::Tree { visit: Visit::new(plan, 0), known: Arc::new(Known::all(rows.clone())), refine: None },
             rows,
             need: 0,
-            rechecks: vec![],
-            deletes: vec![],
+            later: Later::default(),
             epoch: 0,
         }
     }
@@ -66,19 +63,22 @@ impl Explore {
     /// both for one batch.
     pub fn run(mut self, shared: &Shared, grant: Grant, head: bool, ctx: &mut ExecutionCtx) -> VortexResult<Explored> {
         let mut out = Explored::default();
-        self.recheck(shared, ctx)?;
+        self.narrow(shared, ctx)?;
         while let Node::Tree { visit, known, refine } = &mut self.node {
             let Some(row) = next_row(&known.candidates, self.rows.start, self.rows.end) else { return Ok(out) };
             self.rows.start = row;
-            let conditions = shared.open_conditions(known);
             let mut seen = Seen::default();
-            let ask = Ask { conditions: &conditions, rows: known.candidates.len(), head, column: false };
-            let open = visit.look(shared, &ask, &mut seen, ctx)?;
+            // The remainder comes here once for every child, so it must not look at all of its rows.
+            let open = visit.is_open() || {
+                let conditions = shared.open_conditions(known);
+                let ask = Ask { conditions: &conditions, row, rows: known.candidates.len(), head, column: false };
+                visit.look(shared, &ask, &mut seen, ctx)?
+            };
             if !seen.findings.is_empty() {
                 let known = Arc::make_mut(known);
                 seen.findings.iter().for_each(|finding| known.apply(finding));
             }
-            self.rechecks.append(&mut seen.rechecks);
+            self.later.append(&mut seen.later);
             let Some(row) = next_row(&known.candidates, row, self.rows.end) else { return Ok(out) };
             self.rows.start = row;
             if visit.plan.shape.is_none() {
@@ -98,13 +98,6 @@ impl Explore {
                 }
             }
             debug_assert!(open);
-            if let Some(deletes) = &visit.plan.deletes {
-                // A remainder visits its node again and already has them.
-                let slot = shared.reads.cell(deletes.erase());
-                if !self.deletes.iter().any(|(_, other)| Arc::ptr_eq(other, &slot)) {
-                    self.deletes.push((visit.base, slot));
-                }
-            }
             if let Some(slot) = refine.take() {
                 *visit = Visit::new(finer(&visit.plan, &slot)?, visit.base);
                 continue;
@@ -112,19 +105,19 @@ impl Explore {
             match visit.plan.shape.as_ref().unwrap() {
                 Shape::Leaf(_) => vortex_bail!("the root of a plan must be a struct"),
                 Shape::Struct { fields } => {
-                    let cursor = Cursor::new(fields, visit.base, known, self.rows.clone(), shared)?;
+                    let cursor = Cursor::new(fields, visit.rows(), known, self.rows.clone(), shared)?;
                     self.node = Node::Struct(cursor);
                 }
-                Shape::Concat { row_ends, children } => {
-                    let (child, base) = child(&visit.plan, row_ends, children, visit.base, row)?;
+                Shape::Concat { .. } => {
+                    let (child, start) = visit.plan.child(row - visit.base)?;
+                    let base = visit.base + start;
                     let rows = row..(base + child.rows).min(self.rows.end);
                     if let Some(next) = next_row(&known.candidates, rows.end, self.rows.end) {
                         out.rest.push(Explore {
                             rows: next..self.rows.end,
                             need: 0,
                             node: Node::Tree { visit: visit.remainder(), known: Arc::clone(known), refine: None },
-                            rechecks: self.rechecks.clone(),
-                            deletes: self.deletes.clone(),
+                            later: self.later.clone(),
                             epoch: self.epoch,
                         });
                     }
@@ -135,10 +128,13 @@ impl Explore {
             }
         }
         let Node::Struct(cursor) = &mut self.node else { unreachable!("the loop ends at a struct") };
-        while out.batches.is_empty() || out.batches.len() < REGION_BATCHES && out.bytes < grant.goal {
+        // Past the goal, batches that only use leaves which are wanted already are still free.
+        while out.batches.is_empty()
+            || out.batches.len() < REGION_BATCHES && (out.bytes < grant.goal || cursor.is_free(self.rows.start))
+        {
             let first = head && out.batches.is_empty();
             let left = if first { usize::MAX } else { grant.allowed.saturating_sub(out.bytes) };
-            let cut = match cursor.cut(self.rows.clone(), left, &mut self.rechecks, shared, head, ctx) {
+            let cut = match cursor.cut(self.rows.clone(), left, &mut self.later, shared, head, ctx) {
                 // It comes up again after these batches, unless they are all that a limit needs.
                 Err(_) if !out.batches.is_empty() => break,
                 cut => cut?,
@@ -148,10 +144,10 @@ impl Explore {
                 Cut::Batch(known, rows, columns, bytes) => {
                     self.need = 0;
                     self.rows.start = rows.end;
-                    self.rechecks.retain(|recheck| recheck.rows.end > rows.start);
-                    let rechecks = self.rechecks.iter().filter(|recheck| recheck.rows.start < rows.end).cloned().collect();
                     out.bytes += bytes;
-                    let batch = Batch::new(rows, known, columns, self.deletes.clone(), rechecks, self.epoch);
+                    let later = self.later.clip(&rows);
+                    self.later.advance(rows.end);
+                    let batch = Batch::new(rows, known, columns, later, self.epoch);
                     out.batches.push(batch);
                     if shared.enough(&out.batches) {
                         break;
@@ -179,23 +175,25 @@ impl Explore {
         Ok(out)
     }
 
-    fn recheck(&mut self, shared: &Shared, ctx: &mut ExecutionCtx) -> VortexResult<()> {
-        let epoch = shared.epoch();
-        if epoch == self.epoch {
-            return Ok(());
+    /// Applies what has come in, or changed, since the task last ran.
+    fn narrow(&mut self, shared: &Shared, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+        let mut findings = vec![];
+        let (here, away): (Vec<Deletes>, _) = std::mem::take(&mut self.later.deletes).into_iter().partition(|deletes| deletes.slot.is_done());
+        self.later.deletes = away;
+        for deletes in here {
+            findings.push(Finding { rows: deletes.rows.clone(), excluded: deletes.within(&self.rows)?, proven: None });
         }
-        self.epoch = epoch;
-        for recheck in &self.rechecks {
-            let excluded = recheck.excluded(shared, epoch, ctx)?;
-            if excluded.is_empty() {
-                continue;
+        let epoch = shared.epoch();
+        if epoch != self.epoch {
+            self.epoch = epoch;
+            for recheck in &self.later.rechecks {
+                findings.push(Finding { rows: recheck.rows.clone(), excluded: recheck.excluded(shared, epoch, ctx)?, proven: None });
             }
+        }
+        for finding in findings.iter().filter(|finding| !finding.excluded.is_empty()) {
             match &mut self.node {
-                Node::Tree { known, .. } => {
-                    let known = Arc::make_mut(known);
-                    known.candidates = known.candidates.difference(&excluded);
-                }
-                Node::Struct(cursor) => cursor.ahead.exclude(recheck.rows.clone(), &excluded),
+                Node::Tree { known, .. } => Arc::make_mut(known).apply(finding),
+                Node::Struct(cursor) => cursor.ahead.apply(finding),
             }
         }
         Ok(())
@@ -206,16 +204,6 @@ fn finer(plan: &Plan, slot: &Slot) -> VortexResult<Arc<Plan>> {
     let finer = slot.typed::<Arc<Plan>>()?;
     vortex_ensure!(finer.rows == plan.rows, "refinement changed {} rows to {}", plan.rows, finer.rows);
     Ok(Arc::clone(&finer))
-}
-
-/// The child that holds a root row, and where it starts.
-fn child(plan: &Plan, row_ends: &[u64], children: &Children, base: u64, row: u64) -> VortexResult<(Arc<Plan>, u64)> {
-    vortex_ensure!(row_ends.last().copied().unwrap_or(0) == plan.rows, "children do not cover their parent");
-    let index = row_ends.partition_point(|&end| end <= row - base);
-    let start = index.checked_sub(1).map_or(0, |prev| row_ends[prev]);
-    let child = children.get(index)?;
-    vortex_ensure!(child.rows == row_ends[index] - start, "child {index} has {} rows, not {}", child.rows, row_ends[index] - start);
-    Ok((child, base + start))
 }
 
 /// Walks the demanded columns of one struct side by side.
@@ -254,20 +242,29 @@ enum Descent {
 }
 
 impl Cursor {
-    fn new(fields: &Children, base: u64, known: &Known, rows: Range<u64>, shared: &Shared) -> VortexResult<Self> {
+    fn new(fields: &Children, span: Range<u64>, known: &Known, rows: Range<u64>, shared: &Shared) -> VortexResult<Self> {
+        let conditions = shared.open_conditions(known);
+        let filters: Vec<_> = conditions.iter().map(|id| shared.conditions.get(*id)).collect();
+        let reads = |condition: &&Condition, field: &FieldOrdinal| condition.fields().contains(field);
+        // A column that only a proven condition reads is not needed.
+        let needed = |field: &FieldOrdinal| shared.projection.contains(field)
+            || filters.iter().any(|condition| shared.must_run(condition.id()) && reads(condition, field));
+        let mut demanded: Vec<_> = shared.demanded.iter().copied().filter(needed).collect();
         // Filtered columns first, because their evidence decides what is wanted of the others.
-        let filtered = |field: &FieldOrdinal| shared.conditions.iter().any(|condition| condition.fields().contains(field));
-        let mut fields_in_order = shared.demanded.clone();
-        fields_in_order.sort_by_key(|field| !filtered(field));
-        let columns = fields_in_order.iter().map(|field| {
-            let path = vec![(Visit::new(fields.get(field.0)?, base), None)];
-            Ok(Column { field: field.0, path, leaves: VecDeque::new() })
+        demanded.sort_by_key(|field| !filters.iter().any(|condition| reads(condition, field)));
+        let columns = demanded.iter().map(|field| {
+            let plan = fields.get(field.0)?;
+            vortex_ensure!(plan.rows == span.end - span.start, "field {} has {} rows, not {}", field.0, plan.rows, span.end - span.start);
+            Ok(Column { field: field.0, path: vec![(Visit::new(plan, span.start), None)], leaves: VecDeque::new() })
         });
-        Ok(Self {
-            conditions: shared.open_conditions(known),
-            columns: columns.collect::<VortexResult<_>>()?,
-            ahead: Ahead::new(known.clone(), rows),
-        })
+        Ok(Self { columns: columns.collect::<VortexResult<_>>()?, conditions, ahead: Ahead::new(known.clone(), rows) })
+    }
+
+    /// Whether a batch at `from` needs no leaf that is not wanted already.
+    fn is_free(&self, from: u64) -> bool {
+        self.ahead.next_row(from).is_some_and(|row| self.columns.iter().all(|column| {
+            column.leaves.back().is_some_and(|leaf| leaf.rows.end > row) && column.leaf_at(row).slot.is_reserved()
+        }))
     }
 
     /// Cuts at a leaf boundary, preferring one where all columns agree. Mutates nothing that a
@@ -276,14 +273,18 @@ impl Cursor {
         &mut self,
         rows: Range<u64>,
         left: usize,
-        rechecks: &mut Vec<Arc<Recheck>>,
+        later: &mut Later,
         shared: &Shared,
         head: bool,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Cut> {
         let Some(mut row) = self.ahead.next_row(rows.start) else { return Ok(Cut::End) };
         let mut start = row;
-        let (mut taken, mut counted) = (0, row);
+        // Candidates and bytes covered so far, and what the leaves at the first row weigh. One leaf of
+        // each column always fits, or columns whose leaves are out of step would leave slivers.
+        let (mut taken, mut covered, mut least) = (0, 0.0, 0);
+        // Bytes that no batch had wanted, and how far all of these have been counted.
+        let (mut added, mut counted) = (0, None);
         // End, and whether every column has a boundary there.
         let mut best: Option<(u64, bool)> = None;
         let target_rows = shared.batch_rows();
@@ -295,8 +296,8 @@ impl Cursor {
                     if column.leaves.back().is_some_and(|leaf| leaf.rows.end > row) {
                         continue;
                     }
-                    let ask = Ask { conditions: &self.conditions, rows: 0, head, column: true };
-                    match column.descend(row, &mut self.ahead, ask, decide, rechecks, &mut wants, shared, ctx)? {
+                    let ask = Ask { conditions: &self.conditions, row, rows: 0, head, column: true };
+                    match column.descend(row, &mut self.ahead, ask, decide, later, &mut wants, shared, ctx)? {
                         Descent::Found => {}
                         Descent::Undecided => undecided = true,
                         Descent::Blocked => blocked = true,
@@ -317,7 +318,7 @@ impl Cursor {
                 };
                 row = next;
                 if best.is_none() {
-                    (start, counted) = (row, row);
+                    start = row;
                 }
                 continue;
             }
@@ -327,14 +328,32 @@ impl Cursor {
                     None => return Ok(Cut::Blocked(wants)),
                 }
             }
-            let ends = || self.columns.iter().map(|column| column.end_at(row));
-            let end = ends().min().unwrap_or(rows.end).min(rows.end);
-            let agreed = ends().all(|other| other == end);
-            taken += self.ahead.clip(counted..end).candidates.len();
-            counted = end;
-            let bytes: usize = self.columns.iter().flat_map(|column| &column.leaves).map(LeafRef::new_bytes).sum();
-            let over = taken > target_rows && !shared.is_limited() || bytes > shared.batch_bytes.load(Relaxed).min(left);
+            let leaves = || self.columns.iter().map(|column| column.leaf_at(row));
+            let end = leaves().map(|leaf| leaf.rows.end).min().unwrap_or(rows.end).min(rows.end);
+            let agreed = leaves().all(|leaf| leaf.rows.end == end);
+            let from = counted.unwrap_or(start);
+            taken += self.ahead.clip(from..end).candidates.len();
+            for leaf in leaves() {
+                if counted.is_none_or(|counted| leaf.rows.start >= counted) {
+                    added += leaf.new_bytes();
+                }
+                let part = (end - leaf.rows.start.max(from)) as f64 / (leaf.rows.end - leaf.rows.start) as f64;
+                covered += part * leaf.input_bytes as f64;
+            }
+            if counted.is_none() {
+                least = leaves().map(|leaf| leaf.input_bytes).sum();
+            }
+            counted = Some(end);
+            let over = taken > target_rows && !shared.is_limited()
+                || covered > shared.batch_bytes.load(Relaxed).max(least) as f64
+                || added > left;
             if over && best.is_some() {
+                break;
+            }
+            let pieces = (taken / SPLIT_ROWS).max(covered as u64 / BATCH_BYTES as u64).min(taken);
+            if best.is_none() && pieces > 1 {
+                // The next cuts divide the rest alike. What the leaves need is read and opened once.
+                best = Some((self.ahead.clip(start..end).split_at(taken.div_ceil(pieces), start..end), false));
                 break;
             }
             if agreed || !best.is_some_and(|(_, agreed)| agreed) {
@@ -353,7 +372,7 @@ impl Cursor {
         let known = self.ahead.clip(start..end);
         if known.candidates.is_empty() {
             // Evidence found further on emptied it.
-            return self.cut(end..rows.end, left, rechecks, shared, head, ctx);
+            return self.cut(end..rows.end, left, later, shared, head, ctx);
         }
         let columns: Vec<_> = self.columns.iter().map(|column| ColumnLeaves {
             field: column.field,
@@ -379,9 +398,8 @@ impl LeafRef {
 }
 
 impl Column {
-    fn end_at(&self, row: u64) -> u64 {
-        let index = self.leaves.partition_point(|leaf| leaf.rows.end <= row);
-        self.leaves[index].rows.end
+    fn leaf_at(&self, row: u64) -> &LeafRef {
+        &self.leaves[self.leaves.partition_point(|leaf| leaf.rows.end <= row)]
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -391,7 +409,7 @@ impl Column {
         ahead: &mut Ahead,
         ask: Ask,
         decide: bool,
-        rechecks: &mut Vec<Arc<Recheck>>,
+        later: &mut Later,
         wants: &mut Wants,
         shared: &Shared,
         ctx: &mut ExecutionCtx,
@@ -403,9 +421,9 @@ impl Column {
             let (visit, refine) = self.path.last_mut().unwrap();
             let rows = visit.end() - row;
             let mut seen = Seen::default();
-            let open = visit.look(shared, &Ask { rows, ..ask }, &mut seen, ctx)?;
+            let open = visit.look(shared, &Ask { row, rows, ..ask }, &mut seen, ctx)?;
             seen.findings.iter().for_each(|finding| ahead.apply(finding));
-            rechecks.append(&mut seen.rechecks);
+            later.append(&mut seen.later);
             if ahead.next_row(row) != Some(row) {
                 return Ok(Descent::Excluded);
             }
@@ -421,7 +439,7 @@ impl Column {
                     }
                     let bytes = Slot::leaf(&shared.reads, coarse.unwrap()).weight();
                     let saved = bytes as f64 * (1.0 - kept / visit.plan.rows as f64);
-                    let mut cost = cell_bytes(&*cell.erase());
+                    let mut cost = cell_bytes(&*cell.erase(), &[]);
                     if cost > 0 && ask.head {
                         cost += shared.round_trip_bytes();
                     }
@@ -459,19 +477,14 @@ impl Column {
                     self.leaves.push_back(LeafRef { rows: visit.rows(), input_bytes: slot.weight(), slot });
                     return Ok(Descent::Found);
                 }
-                Some(Shape::Concat { row_ends, children }) => {
-                    let (child, base) = child(&visit.plan, row_ends, children, visit.base, row)?;
-                    self.path.push((Visit::new(child, base), None));
+                Some(Shape::Concat { .. }) => {
+                    let (child, start) = visit.plan.child(row - visit.base)?;
+                    let child = Visit::new(child, visit.base + start);
+                    self.path.push((child, None));
                 }
                 Some(Shape::Struct { .. }) => vortex_bail!("nested columns are not supported yet"),
                 None => vortex_bail!("a plan with neither shape nor refinement"),
             }
         }
-    }
-}
-
-impl Ahead {
-    fn exclude(&mut self, rows: Range<u64>, excluded: &RowSet) {
-        self.apply(&crate::known::Finding { rows, condition: ConditionId(u32::MAX), proven_false: excluded.clone(), proven_true: RowSet::default() });
     }
 }

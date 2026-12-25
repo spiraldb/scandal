@@ -1,0 +1,176 @@
+//! What evidence, deletes and proofs save, and that they never take a row too many.
+
+use std::cell::RefCell;
+
+use super::*;
+
+/// Every read of a scan that drains without failures, and its rows.
+fn traced(scan: &Scan) -> (Vec<Vec<i64>>, Vec<Span>) {
+    let reads = RefCell::new(vec![]);
+    let rows = drain(scan, |read| { reads.borrow_mut().push(read.span); false }).unwrap();
+    (rows, reads.into_inner())
+}
+
+fn metadata(offset: u64, len: u32) -> Need { Need::Bytes(Span { object: METADATA, offset, len }) }
+
+#[test]
+fn resident_evidence_applies_when_other_evidence_is_not_worth_reading() {
+    let codec = plain();
+    let group = |g: u64| {
+        let start = g * 1000;
+        let mut plan = structure(vec![leaf(&codec, 0, start, 1000), leaf(&codec, 1, start, 1000)]);
+        let costly = Cell::new(vec![metadata(g << 24, 1 << 20)], move |_| Ok(Step::Ready(zones(1, start, 1000, 1000), 8)));
+        plan.evidence = evidence(vec![(0, Cell::ready(zones(0, start, 1000, 1000))), (1, costly)]);
+        plan
+    };
+    let filter = and(lt(col("a"), 1000), lt(col("b"), 5));
+    let scan = open(concat((0..50).map(group).collect()), Setup { filter: Some(filter), projection: vec![0], ..Default::default() });
+    let (rows, reads) = traced(&scan);
+    same(rows, expect(1000, &[0], |row| row % 10 < 5));
+    let data: u32 = reads.iter().filter(|span| span.object < METADATA).map(|span| span.len).sum();
+    assert!(data <= 16_000, "read {data} bytes of data, one group is 16000");
+}
+
+/// The filter column is proven true above the struct and is not projected.
+#[test]
+fn a_column_that_only_a_proven_condition_reads_is_not_opened() {
+    let inner = plain();
+    let mut unopened = node(1000, int(), None);
+    let mut plan = structure(vec![leaf(&inner, 0, 0, 1000), leaf(&inner, 1, 0, 1000)]);
+    unopened.refine = Some(Cell::new(vec![metadata(0, 4096)], move |_| Ok(Step::Ready(Arc::new(leaf(&inner, 0, 0, 1000)), 8))));
+    let fields = vec![Arc::new(unopened), Arc::new(leaf(&plain(), 1, 0, 1000))];
+    plan.shape = Some(Shape::Struct { fields: Children::resident(fields) });
+    plan.evidence = evidence(vec![(0, Cell::ready(zones(0, 0, 1000, 1000)))]);
+    let (rows, reads) = traced(&open(plan, Setup { filter: Some(gte(col("a"), 0)), projection: vec![1], ..Default::default() }));
+    same(rows, expect(1000, &[1], |_| true));
+    assert!(reads.iter().all(|span| span.object == 1), "{reads:?}");
+}
+
+/// An index over a dictionary that the leaves need too. It costs more than it can save, unless it is
+/// charged only for what it adds.
+#[test]
+fn evidence_made_of_what_leaves_read_is_free() {
+    struct Found(Cell<()>, bool);
+    impl Index for Found {
+        fn probe(&self, _: &crate::condition::Condition) -> Option<Cell<crate::condition::Proof>> {
+            let excluded = if self.1 { RowSet::from_range(0..1000) } else { RowSet::default() };
+            Some(Cell::new(vec![Need::Value(self.0.erase())], move |_| {
+                Ok(Step::Ready(crate::condition::Proof { proven_false: excluded.clone(), proven_true: RowSet::default() }, 8))
+            }))
+        }
+    }
+    let codec = plain();
+    let read = |shared: bool| {
+        let group = |g: u64| {
+            let dictionary = Cell::new(vec![metadata(g << 20, 100_000)], |_| Ok(Step::Ready((), 8)));
+            let mut inputs = smallvec![Need::Bytes(span(0, g * 1000, 1000))];
+            if shared {
+                inputs.push(Need::Value(dictionary.erase()));
+            }
+            let mut column = node(1000, int(), Some(Shape::Leaf(Leaf { part: 0, inputs, likely: smallvec![], codec: Arc::clone(&codec) })));
+            column.evidence = vec![Evidence::Index(Arc::new(Found(dictionary, g > 0)))];
+            structure(vec![column])
+        };
+        let filter = Some(lt(col("a"), 1000));
+        let scan = open(concat((0..20).map(group).collect()), Setup { filter, projection: vec![0], frozen: true, ..Default::default() });
+        let (rows, reads) = traced(&scan);
+        same(rows, expect(1000, &[0], |_| true));
+        reads.iter().filter(|span| span.object == 0).map(|span| span.len / 8000).sum::<u32>()
+    };
+    assert_eq!(read(true), 1);
+    assert_eq!(read(false), 20);
+}
+
+/// Before anything is measured, only the host's estimate tells whether waiting for the filter is
+/// cheaper than reading what it may make useless.
+#[test]
+fn output_waits_for_the_filter_on_a_fast_link() {
+    let first_wave = |latency_ns| {
+        let codec = plain();
+        let plan = structure(vec![leaf(&codec, 0, 0, 100_000), leaf(&codec, 1, 0, 100_000)]);
+        let link = Some(LinkEstimate { latency_ns, bytes_per_s: 1_000_000_000 });
+        let scan = open(plan, Setup { filter: Some(lt(col("a"), 0)), projection: vec![1], link, ..Default::default() });
+        while !matches!(scan.step(&mut ExecutionCtx::new(session())).unwrap(), Progress::Idle) {}
+        scan.take_reads(8).len()
+    };
+    assert_eq!(first_wave(100_000), 1, "a round trip is worth 100 KB, and the column has 800 KB");
+    assert_eq!(first_wave(30_000_000), 2);
+}
+
+#[test]
+fn resident_deletes_avoid_reads() {
+    let mut plan = structure(vec![pages(&plain(), 0, 0, 1000, 100, false)]);
+    plan.deletes = Some(Cell::ready(RowSet::from_range(0..900)));
+    let scan = open(plan, Setup { projection: vec![0], ..Default::default() });
+    same(run(&scan), expect(1000, &[0], |row| row >= 900));
+    assert_eq!(scan.stats().bytes_read, 800);
+}
+
+/// Resident ones apply when the column is explored, and others when a batch runs.
+#[test]
+fn deletes_of_a_column_apply() {
+    let read = Cell::new(vec![metadata(0, 8)], |_| Ok(Step::Ready(RowSet::from_range(0..50), 8)));
+    for deletes in [Cell::ready(RowSet::from_range(0..50)), read] {
+        let codec = plain();
+        let mut field = leaf(&codec, 0, 100, 100);
+        field.deletes = Some(deletes);
+        let column = concat(vec![leaf(&codec, 0, 0, 100), field]);
+        let scan = open(structure(vec![column]), Setup { projection: vec![0], ..Default::default() });
+        same(run(&scan), expect(200, &[0], |row| !(100..150).contains(&row)));
+    }
+}
+
+/// The last zone ends past its chunk. Both the first check and later ones must clip it.
+#[test]
+fn zones_past_the_end_of_a_node_say_nothing_about_the_next() {
+    let codec = plain();
+    // Rows 0..100 hold 0..=-99, and rows past the end of the chunk say 500.
+    let long = ZoneTable::from_zones(int(), vec![100, 200].into(), &[zone(-99, 0), zone(500, 500)], &mut ExecutionCtx::new(session())).unwrap();
+    let mut first = leaf(&codec, 2, 0, 100);
+    first.evidence = evidence(vec![(2, Cell::ready(long))]);
+    // One leaf of `a` covers both chunks, so one batch does too.
+    let plan = structure(vec![leaf(&codec, 0, 0, 200), leaf(&codec, 1, 0, 200), concat(vec![first, leaf(&codec, 2, 100, 100)])]);
+    let bound = Arc::new(AtomicI64::new(1000));
+    let live = Arc::clone(&bound);
+    let filter = dynamic(CompareOperator::Lt, move || Some(live.load(SeqCst).into()), int(), true, col("c"));
+    let scan = open(plan, Setup { filter: Some(filter), projection: vec![0, 2], ..Default::default() });
+    while !matches!(scan.step(&mut ExecutionCtx::new(session())).unwrap(), Progress::Idle) {}
+    bound.store(100, SeqCst);
+    same(run(&scan), expect(200, &[0, 2], |_| true));
+}
+
+/// A chunk whose page headers only its own bytes reveal. The only way to get pages is a refinement
+/// that takes the chunk as an input, and that needs the chunk before the filter has run.
+#[test]
+fn a_chunk_that_describes_itself() {
+    struct Slice;
+    impl Codec for Slice {
+        fn open(&self, part: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
+            let from = part as usize * 100;
+            Ok(Step::Ready(Arc::new(inputs.value::<Vec<i64>>(0)[from..from + 100].to_vec()), 800))
+        }
+        fn decode(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> { Plain::default().decode(run, ctx) }
+    }
+    let chunk = |start: u64| {
+        let bytes = Cell::new(vec![Need::Bytes(span(2, start, 1000))], |inputs| {
+            let values: Vec<i64> = inputs.bytes(0).chunks_exact(8).map(|v| i64::from_le_bytes(v.try_into().unwrap())).collect();
+            Ok(Step::Ready(values, 8000))
+        });
+        let again = bytes.clone();
+        let mut plan = node(1000, int(), None);
+        plan.refine = Some(Cell::new(vec![Need::Value(bytes.erase())], move |_| {
+            let codec: Arc<dyn Codec> = Arc::new(Slice);
+            let page = |part| Leaf { part, inputs: smallvec![Need::Value(again.erase())], likely: smallvec![], codec: Arc::clone(&codec) };
+            Ok(Step::Ready(Arc::new(concat((0..10).map(|part| node(100, int(), Some(Shape::Leaf(page(part))))).collect())), 8))
+        }));
+        plan
+    };
+    let codec = plain();
+    let group = |start| structure(vec![leaf(&codec, 0, start, 1000), leaf(&codec, 1, start, 1000), chunk(start)]);
+    let plan = concat((0..20).map(|g| group(g * 1000)).collect());
+    // Nothing survives the filter.
+    let (rows, reads) = traced(&open(plan, Setup { filter: Some(lt(col("a"), -1)), projection: vec![2], ..Default::default() }));
+    assert!(rows.is_empty());
+    let read: u32 = reads.iter().filter(|span| span.object == 2).map(|span| span.len).sum();
+    assert_eq!(read, 0, "bytes of an output column read before its filter ran");
+}

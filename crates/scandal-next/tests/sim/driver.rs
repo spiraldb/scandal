@@ -1,4 +1,4 @@
-//! A single-threaded host: virtual clock, workers and device.
+//! A single-threaded host: virtual clock, workers and device. [`crate::threads`] is the other host.
 //!
 //! A step runs at once in real time and then occupies its worker for the cost it accrued. So other
 //! workers can see its effects a little early, and the clock can run backwards between steps of
@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use parking_lot::Mutex;
 use scandal_next::plan::Span;
-use scandal_next::scan::{Batch, Progress, Read, ReadId, Scan, Stats};
+use scandal_next::scan::{Batch, Progress, Read, ReadId, Scan, Stats, Wake};
 use vortex_array::ExecutionCtx;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
@@ -19,11 +19,11 @@ use vortex_error::{VortexResult, vortex_err};
 use crate::table::Rng;
 use crate::toy::{Probe, Toy};
 
-pub trait Engine {
+pub trait Engine: Send + Sync {
     fn step(&self, ctx: &mut ExecutionCtx) -> VortexResult<Progress>;
     fn take_reads(&self, max: usize) -> Vec<Read>;
     fn complete(&self, id: ReadId, result: VortexResult<ByteBuffer>);
-    fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>);
+    fn set_wake(&self, wake: Arc<dyn Fn(Wake) + Send + Sync>);
     fn cancel(&self);
     fn stats(&self) -> Stats;
 }
@@ -32,7 +32,7 @@ impl Engine for Scan {
     fn step(&self, ctx: &mut ExecutionCtx) -> VortexResult<Progress> { Scan::step(self, ctx) }
     fn take_reads(&self, max: usize) -> Vec<Read> { Scan::take_reads(self, max) }
     fn complete(&self, id: ReadId, result: VortexResult<ByteBuffer>) { Scan::complete(self, id, result) }
-    fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) { Scan::set_wake(self, wake) }
+    fn set_wake(&self, wake: Arc<dyn Fn(Wake) + Send + Sync>) { Scan::set_wake(self, wake) }
     fn cancel(&self) { Scan::cancel(self) }
     fn stats(&self) -> Stats { Scan::stats(self) }
 }
@@ -123,9 +123,9 @@ pub struct Setup<'a> {
     pub cancel_at_step: Option<u64>,
     pub max_steps: u64,
     /// Before each step, with the number of steps so far.
-    pub before_step: Box<dyn FnMut(u64) + 'a>,
+    pub before_step: Box<dyn FnMut(u64) + Send + 'a>,
     /// When a batch reaches the host.
-    pub on_batch: Box<dyn FnMut(&Batch) + 'a>,
+    pub on_batch: Box<dyn FnMut(&Batch) + Send + 'a>,
 }
 
 #[derive(Default)]
@@ -194,7 +194,11 @@ pub fn run(engine: &dyn Engine, mut setup: Setup, ctx: &mut ExecutionCtx) -> Out
     let woken: Arc<Mutex<Option<(u64, usize)>>> = Arc::default();
     engine.set_wake({
         let (woken, clock) = (Arc::clone(&woken), Arc::clone(&clock));
-        Arc::new(move || {
+        // The device looks for reads after every step and completion.
+        Arc::new(move |wake| {
+            if wake == Wake::Reads {
+                return;
+            }
             let mut woken = woken.lock();
             *woken = Some(woken.map_or((clock.now(), 1), |(at, count)| (at.min(clock.now()), count + 1)));
         })
@@ -330,7 +334,7 @@ pub fn run(engine: &dyn Engine, mut setup: Setup, ctx: &mut ExecutionCtx) -> Out
     // Only used bytes that came from the device: a file that was already open read none.
     let used: u64 = setup.probe.used.lock().iter().map(|(_, len)| len).sum();
     out.wasted = (out.bytes - out.bytes_failed).saturating_sub(used);
-    out.reparsed = setup.probe.parses.lock().values().map(|&n| u64::from(n - 1)).sum();
+    out.reparsed = setup.probe.reparsed();
     out.engine = engine.stats();
     out
 }

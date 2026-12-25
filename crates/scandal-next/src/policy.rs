@@ -6,15 +6,25 @@ use crate::scan::Lookahead;
 pub const MAX_GAP: u64 = 64 << 10;
 /// Coalescing stops here. A single need may be larger.
 pub const MAX_READ: u64 = 8 << 20;
-/// A batch ends at the last leaf boundary within these, or at the first one.
+/// A batch ends at the last leaf boundary within these, or at the first one. The bytes are its share
+/// of the leaves it covers, and at least one leaf of each column fits.
 pub const BATCH_ROWS: u64 = 32 << 10;
 pub const BATCH_BYTES: usize = 4 << 20;
 /// The byte bound is a worker's share of the lookahead target, but not less than this.
 pub const MIN_BATCH_BYTES: usize = 256 << 10;
 /// Batches one exploring step may cut.
 pub const REGION_BATCHES: usize = 8;
-/// Resolved cells kept for the rest of the scan, beyond those in use.
-pub const CELL_BYTES: usize = 64 << 20;
+/// A leaf is divided between batches if each gets at least this many candidates, or [`BATCH_BYTES`].
+/// Its bytes are read and opened once. Smaller parts cost more, because decoding has to skip what
+/// comes before them.
+pub const SPLIT_ROWS: u64 = 64 << 10;
+/// Cells looked at in one attempt to make room.
+pub const EVICT_LOOKS: usize = 16;
+/// What a round trip is worth in bytes before anything is known of the link. Between a local disk,
+/// where waiting is cheap, and an object store.
+pub const UNKNOWN_ROUND_TRIP: usize = 1 << 20;
+/// Expected share of the bytes that a format calls likely which turn out to be needed.
+pub const LIKELY: f64 = 0.5;
 /// Opened leaves are published together up to this many bytes of input.
 pub const SETTLE_BYTES: usize = 256 << 10;
 /// Expected rejection of evidence not consulted yet.

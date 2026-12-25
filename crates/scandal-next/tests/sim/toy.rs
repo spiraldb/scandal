@@ -102,6 +102,9 @@ impl Probe {
     fn charge(&self, ps: u64) {
         self.cpu_ns.fetch_add(ps.div_ceil(1000), Relaxed);
     }
+    pub fn reparsed(&self) -> u64 {
+        self.parses.lock().values().map(|&n| u64::from(n - 1)).sum()
+    }
     pub fn used_bytes(&self) -> u64 {
         self.used.lock().values().sum()
     }
@@ -522,7 +525,7 @@ fn zone_table(s: &Shared, field: usize, row_ends: Arc<[u64]>, bytes: &[u8]) -> V
         .map(|_| {
             let (min, max) = (r.value().map(scalar), r.value().map(scalar));
             let (null_count, nan_count, exact) = (r.maybe(), r.maybe(), r.u() == 1);
-            Zone { min, max, null_count, nan_count, min_exact: exact, max_exact: exact }
+            Zone { min, max, null_count, nan_count, max_exact: exact }
         })
         .collect();
     ZoneTable::from_zones(field_dtype(field), row_ends, &zones, &mut ExecutionCtx::new(s.session.clone()))
