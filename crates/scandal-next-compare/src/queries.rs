@@ -103,6 +103,12 @@ pub fn cases() -> Vec<Case> {
             &["l_returnflag", "l_linestatus", "l_quantity", "l_extendedprice", "l_discount"],
             Some(|c| Ok(vec![c.date("l_shipdate", lt_eq, Q1_TO)?])),
         ),
+        case("li_price", &["l_extendedprice"], None),
+        case("li_dict", &["l_returnflag", "l_linestatus"], None),
+        case("cb_sorted", &["UserID", "URL"], Some(|c| Ok(vec![
+            c.i64("EventTime", gt_eq, 1_376_636_800)?,
+            c.i64("EventTime", lt, 1_376_686_800)?,
+        ]))),
         case("vx_full", &["l_shipdate", "l_quantity", "l_extendedprice", "l_returnflag", "l_comment"], None),
         // A filter on a dictionary, which no statistic decides.
         case("vx_flag", &["l_extendedprice"], Some(|c| Ok(vec![c.text("l_returnflag", eq, "R")?]))),

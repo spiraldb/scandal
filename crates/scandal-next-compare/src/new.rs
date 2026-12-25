@@ -54,6 +54,7 @@ pub fn open(case: &Case, disk: &Disk, session: &VortexSession, pool: &Pool) -> V
     let cell: Cell<Arc<Plan>> = match &disk.format {
         Format::Parquet => scandal_next_parquet::open(0, disk.len, session),
         Format::Vortex => scandal_next_vortex::open(0, disk.len, session),
+        Format::Lance => scandal_next_lance::open(0, disk.len, session),
         Format::DuckDb { table } => scandal_next_duckdb::open(0, table, session),
     };
     let plan = resolve(cell.erase().as_ref(), disk)?.downcast::<Arc<Plan>>().expect("a plan");
