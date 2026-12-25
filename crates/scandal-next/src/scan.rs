@@ -794,15 +794,23 @@ impl Shared {
         if closed {
             self.reads.close();
         }
-        if woken > 0 && let Some(wake) = self.wake.lock().clone() {
-            (0..woken).for_each(|_| wake(Wake::Step));
+        if woken > 0 {
+            (0..woken).for_each(|_| self.ring(Wake::Step));
         }
     }
 
     /// Tells the host of reads queued since it was last told.
     pub fn announce(&self) {
-        if self.reads.take_news() && let Some(wake) = self.wake.lock().clone() {
-            wake(Wake::Reads);
+        if self.reads.take_news() {
+            self.ring(Wake::Reads);
+        }
+    }
+
+    fn ring(&self, why: Wake) {
+        // Unlocked again before the call.
+        let wake = self.wake.lock().clone();
+        if let Some(wake) = wake {
+            wake(why);
         }
     }
 

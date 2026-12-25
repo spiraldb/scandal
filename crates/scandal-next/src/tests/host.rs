@@ -157,3 +157,19 @@ fn a_task_wakes_one_worker() {
     reads.into_iter().for_each(|read| scan.complete(read.id, Ok(answer(read))));
     assert_eq!(wakes.load(SeqCst), 4);
 }
+
+/// Another thread may ring, or use the scan, while one is still in the callback.
+#[test]
+fn wakes_do_not_wait_for_each_other() {
+    let scan = Arc::new(open(flat(0, 1000, [1000; 3], false), Setup::default()));
+    let (weak, free) = (Arc::downgrade(&scan), Arc::new(AtomicUsize::new(0)));
+    let count = Arc::clone(&free);
+    scan.set_wake(Arc::new(move |_| {
+        let (scan, (send, heard)) = (weak.upgrade().unwrap(), std::sync::mpsc::channel());
+        std::thread::spawn(move || { scan.set_wake(Arc::new(|_| {})); let _ = send.send(()); });
+        count.fetch_add(usize::from(heard.recv_timeout(Duration::from_secs(5)).is_ok()), SeqCst);
+    }));
+    let mut ctx = ExecutionCtx::new(session());
+    while !matches!(scan.step(&mut ctx).unwrap(), Progress::Idle) {}
+    assert_eq!(free.load(SeqCst), 1);
+}
