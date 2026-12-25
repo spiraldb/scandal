@@ -227,6 +227,7 @@ pub struct Outcome {
     pub reads_after_cancel: u64,
     pub cancelled: bool,
     pub engine: Stats,
+    pub max_target: usize,
 }
 
 enum Event {
@@ -393,6 +394,7 @@ pub fn run(engine: &dyn Engine, mut setup: Setup) -> Outcome {
             Event::Deliver(batch) => (setup.on_batch)(&batch),
         }
         stock = engine.stats();
+        out.max_target = out.max_target.max(stock.lookahead_target);
         if let Some(at) = setup.bell.take().or(has_room) {
             out.woken += parked.len() as u64;
             for (worker, since) in parked.drain(..) {

@@ -53,7 +53,7 @@ pub fn speculate(useful: f64, round_trip: usize, bytes: usize) -> bool {
 pub struct Link {
     /// Of all workers, while busy.
     pub consumption: f64,
-    /// Most delivered in the lifetime of any read.
+    /// Recent peak delivery rate.
     pub bandwidth: f64,
     /// Of a read that has the link to itself, without its transfer.
     pub latency: u64,
@@ -64,6 +64,52 @@ impl Link {
 
     /// Bytes the scan could have received and consumed in one round trip.
     pub fn round_trip(&self) -> f64 { if self.latency == 0 { 0.0 } else { self.rate() * self.latency as f64 } }
+}
+
+/// Two windows of four rounds of delivery rates. A new round begins
+/// when a read issued since the start of this one finishes. This ages out
+/// a faster device even if the scan never drains the queue.
+#[derive(Default)]
+pub struct Estimator {
+    last: u64,
+    round: u64,
+    rounds: u8,
+    previous: f64,
+    current: f64,
+    shortest: Option<(u64, u32)>,
+}
+
+impl Estimator {
+    pub fn observe(&mut self, issued: u64, now: u64, bytes: u32) -> (f64, u64) {
+        if issued >= self.round {
+            self.round = now;
+            self.rounds += 1;
+            if self.rounds == 4 {
+                self.previous = self.current;
+                self.current = 0.0;
+                self.rounds = 0;
+            }
+        }
+        // Only count time this read was outstanding. A gap before issue belongs
+        // to the host. With overlapping reads the last delivery starts the interval.
+        let busy = now.saturating_sub(issued.max(self.last));
+        self.last = self.last.max(now);
+        let elapsed = now.saturating_sub(issued);
+        let interval = if busy == 0 { elapsed } else { busy };
+        self.current = self.current.max(f64::from(bytes) / interval.max(1) as f64);
+        let rate = self.current.max(self.previous);
+
+        // An isolated read bounds delay but cannot separate it from transfer.
+        // Revisit the shortest read as overlapping deliveries reveal the rate.
+        let shortest = self.shortest.get_or_insert((elapsed, bytes));
+        if elapsed < shortest.0 {
+            *shortest = (elapsed, bytes);
+        }
+        let (time, len) = *shortest;
+        let transfer = (f64::from(len) / rate).round() as u64;
+        let delay = if transfer < time { time - transfer } else { time };
+        (rate, delay)
+    }
 }
 
 /// The byte target: one region per worker, and a few round trips of what the link delivers, so it grows
@@ -86,12 +132,15 @@ impl Window {
     pub fn region(&self) -> usize { self.region.unwrap_or(MIN_BATCH_BYTES).max(1) }
 
     pub fn target(&self, link: &Link, workers: usize) -> usize {
-        let each = self.first.max(MIN_BATCH_BYTES).saturating_mul(workers);
+        let batch = self.first.max(MIN_BATCH_BYTES);
         if let Lookahead::Fixed(bytes) = self.lookahead {
             return bytes;
         }
         // Workers that the link cannot feed need no region of their own.
-        let target = link.round_trip() * GAIN + each as f64 * link.rate() / link.consumption;
+        // Keep one batch even on slow devices, so issuing its successor can
+        // overlap the last read of this one.
+        let fed = workers as f64 * link.rate() / link.consumption;
+        let target = link.round_trip() * GAIN + batch as f64 * fed.max(1.0);
         (target as usize).min(self.memory)
     }
 
@@ -111,4 +160,20 @@ impl Window {
             self.region = Some(self.region.map_or(bytes, |region| (region * 7 + bytes) / 8));
         }
     }
+}
+
+#[test]
+fn delivery_excludes_host_gaps_and_forgets_a_fast_pipe() {
+    let mut estimator = Estimator::default();
+    // Two reads with 100 ns of latency, then 10 ns per transfer.
+    estimator.observe(0, 110, 100);
+    assert_eq!(estimator.observe(0, 120, 100), (10.0, 100));
+    // No overlap, long arbitrary gaps. After the old peak expires the
+    // estimate is the isolated delivery rate, including the read latency.
+    for i in 1..=8 {
+        let issued = i * 1_000_000;
+        estimator.observe(issued, issued + 200, 100);
+    }
+    assert_eq!(estimator.observe(10_000_000, 10_000_200, 100).0, 0.5);
+    assert_eq!(estimator.observe(10_000_000, 10_000_300, 100).0, 1.0);
 }

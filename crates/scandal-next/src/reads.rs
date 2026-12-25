@@ -11,7 +11,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::plan::Span;
-use crate::policy::{Link, MAX_READ, RAISE_LOOKS};
+use crate::policy::{Estimator, Link, MAX_READ, RAISE_LOOKS};
 use crate::resolve::Slot;
 use crate::scan::{LinkEstimate, Stats};
 use crate::sync::{AtomicU64, AtomicUsize, Mutex};
@@ -59,9 +59,6 @@ pub struct Flight {
     /// wants them or not, and whoever asks for a shared value next should not have to read it again.
     slots: Vec<Arc<Slot>>,
     issued: u64,
-    delivered: u64,
-    /// Bytes on the way when it was issued, itself included.
-    queue: u64,
 }
 
 #[derive(Default)]
@@ -72,20 +69,9 @@ struct Inner {
     queue: BTreeSet<(Urgency, u64)>,
     /// The queued runs again, by place.
     places: BTreeSet<(u32, u64, u64)>,
-    /// Bytes delivered by all completed reads.
-    delivered: u64,
-    /// Bytes on the way.
-    flying: u64,
     /// Bytes of queued runs.
     waiting: u64,
-    /// Most delivered in the lifetime of any read.
-    bandwidth: f64,
-    /// The bandwidth is not the host's estimate any more.
-    measured: bool,
-    /// Mean time and queue of the reads issued with the least on the way.
-    alone: Option<(f64, f64)>,
-    /// The host's estimate of the latency.
-    expected: u64,
+    estimator: Estimator,
     closed: bool,
     stats: Stats,
 }
@@ -144,10 +130,8 @@ pub struct Reads {
 
 impl Reads {
     pub fn new(estimate: LinkEstimate, lend: Option<Lend>) -> Arc<Self> {
-        let inner = Inner { expected: estimate.latency_ns, bandwidth: estimate.bytes_per_s as f64 / 1e9, ..Default::default() };
         let reads = Self { lend, ..Default::default() };
-        reads.publish(&inner);
-        *reads.inner.lock() = inner;
+        reads.publish(estimate.bytes_per_s as f64 / 1e9, estimate.latency_ns);
         Arc::new(reads)
     }
 
@@ -230,8 +214,7 @@ impl Reads {
             // Before the runs leave the queue, or it would look as if nothing were on its way.
             self.flights.fetch_add(1, SeqCst);
             let members: Vec<_> = runs.into_iter().flat_map(|id| self.unqueue(inner, id).members).collect();
-            inner.flying += u64::from(span.len);
-            flights.push(Flight { at, span, members, slots: vec![], issued: now, delivered: inner.delivered, queue: inner.flying });
+            flights.push(Flight { at, span, members, slots: vec![], issued: now });
         }
         drop(guard);
         for flight in &mut flights {
@@ -270,15 +253,9 @@ impl Reads {
             covered = covered.max(end);
         }
         let mut inner = self.inner.lock();
-        inner.flying -= u64::from(flight.span.len);
         if result.is_ok() {
-            let latency = now.saturating_sub(flight.issued);
-            inner.delivered += u64::from(flight.span.len);
-            // While it was out the link was never idle, so this is at most what the link can do.
-            let rate = (inner.delivered - flight.delivered) as f64 / latency as f64;
-            inner.saw_rate(rate, flight.queue);
-            inner.saw_latency(latency, flight.queue);
-            self.publish(&inner);
+            let (rate, latency) = inner.estimator.observe(flight.issued, now, flight.span.len);
+            self.publish(rate, latency);
             inner.stats.reads += 1;
             inner.stats.bytes_read += u64::from(flight.span.len);
             let bridged = u64::from(flight.span.len) - useful;
@@ -324,9 +301,9 @@ impl Reads {
         Link { consumption, bandwidth: f64::from_bits(self.bandwidth.load(Relaxed)), latency: self.latency.load(Relaxed) }
     }
 
-    fn publish(&self, inner: &Inner) {
-        self.bandwidth.store(inner.bandwidth.to_bits(), Relaxed);
-        self.latency.store(inner.latency(), Relaxed);
+    fn publish(&self, bandwidth: f64, latency: u64) {
+        self.bandwidth.store(bandwidth.to_bits(), Relaxed);
+        self.latency.store(latency, Relaxed);
     }
 
     /// Issues nothing more, and lets go of slots, which point back here.
@@ -385,31 +362,6 @@ impl Inner {
             self.queue.remove(&(run.urgency, id));
             run.urgency = urgency;
             self.queue.insert((urgency, id));
-        }
-    }
-
-    /// Without the time that the bytes ahead of a read and its own took.
-    fn latency(&self) -> u64 {
-        let Some((time, queue)) = self.alone else { return self.expected };
-        // The bandwidth may start out much too low, and then would explain all of it.
-        (time - queue / self.bandwidth).max(time / 2.0) as u64
-    }
-
-    fn saw_latency(&mut self, time: u64, queue: u64) {
-        let (time, queue) = (time as f64, queue as f64);
-        self.alone = match self.alone {
-            Some((_, least)) if queue > least * 2.0 => return,
-            Some((mean, least)) if queue * 2.0 > least => Some((mean + (time - mean) / 8.0, least + (queue - least) / 8.0)),
-            _ => Some((time, queue)),
-        };
-    }
-
-    /// `queue` is what was on the way when the read was issued.
-    fn saw_rate(&mut self, rate: f64, queue: u64) {
-        // With less on the way the scan was the limit, not the link.
-        let full = queue as f64 >= self.bandwidth * self.latency() as f64;
-        if rate >= self.bandwidth || !self.measured && full {
-            (self.bandwidth, self.measured) = (rate, true);
         }
     }
 
