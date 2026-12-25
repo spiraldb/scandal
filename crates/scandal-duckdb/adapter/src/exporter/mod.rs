@@ -34,6 +34,8 @@ use vortex::array::ExecutionCtx;
 use vortex::array::arrays::Chunked;
 use vortex::array::arrays::Constant;
 use vortex::array::arrays::Dict;
+use vortex::array::arrays::Filter;
+use vortex::array::optimizer::ArrayOptimizer;
 use vortex::array::arrays::List;
 use vortex::array::arrays::Slice;
 use vortex::array::arrays::Struct;
@@ -269,6 +271,13 @@ fn new_array_exporter_with_flatten(
     ctx: &mut ExecutionCtx,
     flatten: bool,
 ) -> VortexResult<Box<dyn ColumnExporter>> {
+    // A reader can return a selection over encoded data. Let the encoding
+    // move the selection onto its codes before choosing the vector type.
+    let array = if array.is::<Slice>() || array.is::<Filter>() {
+        array.optimize_ctx(ctx)?
+    } else {
+        array
+    };
     let array = match array.try_downcast::<Constant>() {
         Ok(array) => return constant::new_exporter_with_flatten(array, cache, ctx, flatten),
         Err(array) => array,

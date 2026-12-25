@@ -5,8 +5,10 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use scandal::kernel::RowSet;
+use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
-use vortex_array::arrays::{ChunkedArray, Dict, DictArray};
+use vortex_array::arrays::{Chunked, ChunkedArray, Dict, DictArray};
+use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
@@ -154,16 +156,32 @@ impl Region {
 impl Decoded {
     fn keep(&mut self, rows: &RowSet, ctx: &mut ExecutionCtx) -> VortexResult<()> {
         if rows.len() < self.rows.len() {
-            let mask = self.rows.subset_positional_mask(rows);
-            self.array = if let Some(dict) = self.array.as_opt::<Dict>() {
-                let codes = dict.codes().filter(mask)?.execute::<Canonical>(ctx)?.into_array();
-                DictArray::try_new(codes, dict.values().clone())?.into_array()
-            } else {
-                self.array.filter(mask)?.execute::<Canonical>(ctx)?.into_array()
-            };
+            self.array = Self::compact(&self.array, self.rows.subset_positional_mask(rows), ctx)?;
             self.rows = rows.clone();
         }
         Ok(())
+    }
+
+    /// Release rejected rows without copying a shared dictionary into every batch.
+    fn compact(array: &ArrayRef, mask: Mask, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        if let Some(chunks) = array.as_opt::<Chunked>() && !mask.all_false() {
+            let mut kept = vec![];
+            for (i, range) in chunks.chunk_offset_values().windows(2).enumerate() {
+                let part = mask.slice(range[0]..range[1]);
+                if part.all_false() { continue }
+                let chunk = chunks.chunk(i);
+                kept.push(if part.all_true() { chunk.clone() } else { Self::compact(chunk, part, ctx)? });
+            }
+            if kept.len() == 1 { return Ok(kept.pop().unwrap()) }
+            return Ok(ChunkedArray::try_new(kept, array.dtype().clone())?.into_array());
+        }
+        // Push a filter through lazy slices before deciding whether the codes pay.
+        let selected = array.filter(mask)?.optimize_ctx(ctx)?;
+        if let Some(dict) = selected.as_opt::<Dict>() && dict.len() >= dict.values().len() {
+            let codes = dict.codes().clone().execute::<Canonical>(ctx)?.into_array();
+            return Ok(DictArray::try_new(codes, dict.values().clone())?.into_array());
+        }
+        Ok(selected.execute::<Canonical>(ctx)?.into_array())
     }
 }
 
