@@ -25,3 +25,20 @@ Group 2 checks passed. All 207 tests passed after restoring Iceberg's
 reverse completion of a whole wave. A step can return only part of one.
 21 rows took 4,158 bytes and one shared position read. Completing each step
 immediately gave the same rows but read that 930-byte cell twice on base2.
+
+Group 3 check and 147 tests passed. Aggregate answers stay independent
+of certified pruning bounds. Scan construction binds the static filter
+before publishing the handle. Ordered merge issues reads only after
+admitting an input to a wave. DuckDB already used the owned worker API.
+
+Physical Rust lines in src and tests from each reader branch to integration
+
+| Reader | src | tests |
+| --- | ---: | ---: |
+| Parquet (pqnested) | 1,332 → 1,372 | 1,005 → 993 |
+| Iceberg | 338 → 270 | 395 → 395 |
+| Lance table | 188 → 188 | 246 → 277 |
+| Lance file (lancetable) | 960 → 967 | 440 → 427 |
+
+Production shrank by 21 lines overall. Parquet gained the table binding
+and promotion code. The Lance file reader gained manifest type checks.
