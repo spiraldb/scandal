@@ -123,7 +123,8 @@ pub struct Batch {
 }
 
 /// One physical read, which the host has to do. It may cover several needs. Dropping it instead of
-/// completing it is the same as an error, so that nobody waits for it.
+/// completing it is the same as an error, so that nobody waits for it. Either may call
+/// [`Config::notify`], so not under a lock that this takes.
 #[must_use = "a read that is dropped has failed"]
 pub struct Read {
     span: Span,

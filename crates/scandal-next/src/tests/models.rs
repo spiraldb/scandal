@@ -384,3 +384,33 @@ fn loom_a_dropped_read_fails_the_scan() {
         drop(scan);
     }).join().unwrap());
 }
+
+/// One batch needs both, and only one of them ever comes back. The worker may be about to park it.
+#[test]
+fn loom_a_failure_is_told_before_the_other_read_completes() {
+    model(|| large(|| {
+        let (scan, marks, [mut worker, _never], mut reads) = {
+            let columns = [0, 1].map(|field| super::leaf(&super::plain(), field, 0, 8));
+            waiting_for(super::structure(columns.into()), 2)
+        };
+        let (lost, late) = (reads.pop().unwrap(), reads.pop().unwrap());
+        let io = large(move || drop(lost));
+        assert!(marks.drive(0, &mut worker).is_err());
+        io.join().unwrap();
+        drop((late, scan));
+    }).join().unwrap());
+}
+
+/// A task that is being parked while something fails is readied by one of the two.
+#[test]
+fn loom_a_failure_readies_a_task_once() {
+    model(|| {
+        let world = World::new();
+        let waiter = Waiter::new(0, &world.reads);
+        let events = [waiter.subscribe(), waiter.subscribe()];
+        let io = events.map(|event| thread::spawn(move || event.fail()));
+        let ran = usize::from(waiter.park());
+        io.map(|io| io.join().unwrap());
+        assert_eq!(ran + world.reads.take_woken().len(), 1);
+    });
+}

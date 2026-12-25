@@ -14,7 +14,7 @@ use crate::plan::Span;
 use crate::policy::{Link, MAX_READ, RAISE_LOOKS};
 use crate::resolve::Slot;
 use crate::scan::{LinkEstimate, Stats};
-use crate::sync::{AtomicBool, AtomicU64, AtomicUsize, Mutex, Operation, lock};
+use crate::sync::{AtomicU64, AtomicUsize, Mutex, Operation, lock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Class { Required, Evidence, Speculative }
@@ -23,30 +23,37 @@ pub enum Class { Required, Evidence, Speculative }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Urgency { pub class: Class, pub at: u64 }
 
-/// A parked task. It is ready when every event it subscribed to has happened and it has been parked.
-/// Or when something has failed that it cannot do without.
-pub struct Waiter { pub at: u64, count: AtomicUsize, failed: AtomicBool, reads: Weak<Reads> }
+/// A parked task. It is ready when it has been parked and every event it subscribed to has happened, or
+/// something has failed that it cannot do without. Whoever brings that about readies it, once.
+pub struct Waiter {
+    pub at: u64,
+    /// Events that have not happened, and the bits below.
+    left: AtomicUsize,
+    reads: Weak<Reads>,
+}
+
+const RUNNING: usize = 1 << (usize::BITS - 1);
+const FAILED: usize = RUNNING >> 1;
 
 impl Waiter {
-    pub fn new(at: u64, reads: &Arc<Reads>) -> Arc<Self> { Arc::new(Self { at, count: AtomicUsize::new(1), failed: AtomicBool::new(false), reads: Arc::downgrade(reads) }) }
+    pub fn new(at: u64, reads: &Arc<Reads>) -> Arc<Self> { Arc::new(Self { at, left: AtomicUsize::new(RUNNING), reads: Arc::downgrade(reads) }) }
     pub fn subscribe(self: &Arc<Self>) -> Event {
-        self.count.fetch_add(1, Relaxed);
+        self.left.fetch_add(1, Relaxed);
         Event(Arc::clone(self))
     }
-    /// Parks it. True if everything has happened already.
-    pub fn park(&self) -> bool { self.count.fetch_sub(1, AcqRel) == 1 || self.failed.load(Acquire) }
-
+    /// Parks it. True if it is ready already.
+    pub fn park(&self) -> bool {
+        let before = self.left.fetch_and(!RUNNING, AcqRel);
+        before == RUNNING || before & FAILED != 0
+    }
+    pub fn fail(self: &Arc<Self>) {
+        if self.left.fetch_or(FAILED, AcqRel) & (RUNNING | FAILED) == 0 {
+            self.wake();
+        }
+    }
     fn wake(self: &Arc<Self>) {
         if let Some(reads) = self.reads.upgrade() {
             reads.woken.lock().iter_mut().for_each(|woken| woken.push(Arc::clone(self)));
-        }
-    }
-
-    /// Readies it whatever else it waits for. Under the lock that parks tasks, `park` sees this, or whoever
-    /// takes the list finds the task parked.
-    pub fn fail(self: &Arc<Self>) {
-        if !self.failed.swap(true, AcqRel) {
-            self.wake();
         }
     }
 }
@@ -61,7 +68,7 @@ impl Event {
 
 impl Drop for Event {
     fn drop(&mut self) {
-        if self.0.count.fetch_sub(1, AcqRel) == 1 {
+        if self.0.left.fetch_sub(1, AcqRel) == 1 {
             self.0.wake();
         }
     }

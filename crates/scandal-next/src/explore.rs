@@ -356,7 +356,7 @@ fn drive(wants: &Wants, at: u64, shared: &Shared) -> VortexResult<Drive> {
     shared.drive(wants.iter().map(|(slot, class)| (slot, *class)), at, Until::Done)
 }
 
-fn awaited(wants: &Wants) -> usize { wants.iter().map(|(slot, _)| slot.awaited()).sum() }
+fn awaited(wants: &Wants) -> usize { wants.iter().map(|(slot, _)| slot.awaited(None)).sum() }
 
 /// Walks the demanded columns of one struct side by side.
 struct Cursor { ahead: Ahead, conditions: Vec<ConditionId>, columns: Vec<Column> }
