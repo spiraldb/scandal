@@ -109,7 +109,7 @@ timed before. The two sizes are the rows of a group and of a page.
 | | 16 | 22 | 17 | | 13 |
 
 **Lent bytes are faster from 8 workers on. Reads of pages of 8K and 16K rows are slower with glibc at 8 and 16
-workers**, by 16 to 35%, and those of 16K rows also with mimalloc, by about 10 to 20%. Between the first
+workers**, by 15 to 35%, and those of 16K rows also with mimalloc, by about 10 to 20%. Between the first
 timing of this interface and this one came the merges and the fixes below. Which of them costs what was not
 measured. Empty cells were not recorded.
 
