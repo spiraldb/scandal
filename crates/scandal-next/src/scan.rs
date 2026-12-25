@@ -176,6 +176,9 @@ struct State {
     frontier: BTreeSet<u64>,
     ready: BTreeSet<u64>,
     claimed: usize,
+    /// Wakes that no step has answered. At most that many workers are on their way, or fewer, because
+    /// one that nobody woke may answer.
+    woken: usize,
     /// Sums over `tasks`.
     granted: Grant,
     finished: usize,
@@ -252,6 +255,7 @@ impl Scan {
             frontier: BTreeSet::new(),
             ready: BTreeSet::new(),
             claimed: 0,
+            woken: 0,
             granted: Grant::default(),
             finished: 0,
             delivered: 0,
@@ -515,6 +519,8 @@ impl Shared {
     fn claim(&self) -> Claim {
         let mut state = self.state.lock();
         let claim = self.choose(&mut state);
+        // One that finds nothing answers for all, so that a wake that a host lost holds nothing up.
+        state.woken = if matches!(claim, Claim::Idle) { 0 } else { state.woken.saturating_sub(1) };
         // These change what others can do.
         if matches!(claim, Claim::Deliver(_) | Claim::Failed(_) | Claim::Done | Claim::Explore { .. }) {
             let dropped = self.trim(&mut state);
@@ -764,8 +770,9 @@ impl Shared {
         extra.into_iter().filter_map(|at| state.remove(at)).collect()
     }
 
-    /// Lets go of dropped work outside the lock, and wakes as many idle workers as there is work for.
-    fn unlock(&self, state: MutexGuard<'_, State>, dropped: Dropped) {
+    /// Lets go of dropped work outside the lock, and wakes as many idle workers as there is work for
+    /// beyond what those on their way will do.
+    fn unlock(&self, mut state: MutexGuard<'_, State>, dropped: Dropped) {
         let closed = state.closed;
         let idle = self.idle.load(SeqCst);
         let woken = match state.tasks.first_key_value() {
@@ -774,12 +781,13 @@ impl Shared {
             Some((&first, entry)) if !closed && dropped.is_empty() => {
                 let finished = usize::from(matches!(entry.work, Work::Finished(_)));
                 let explore = self.admits(&state, first).map_or(0, |_| state.frontier.len());
-                idle.min(state.ready.len() + finished + explore)
+                idle.min((state.ready.len() + finished + explore).saturating_sub(state.woken))
             }
             _ => idle,
         };
         if woken > 0 {
             self.idle.fetch_sub(woken, SeqCst);
+            state.woken += woken;
         }
         drop(state);
         drop(dropped);

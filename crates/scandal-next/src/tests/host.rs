@@ -139,3 +139,21 @@ fn a_leaf_may_open_while_a_worker_looks() {
         assert_eq!(threads(&scan, 8, 0, 8).len() as u64, rows);
     }
 }
+
+/// Four reads ready one task each before any of the workers has answered.
+#[test]
+fn a_task_wakes_one_worker() {
+    let codec = plain();
+    let plan = concat((0..4).map(|i| structure(vec![leaf(&codec, 0, i * 1_000_000, 100_000)])).collect());
+    let scan = open(plan, Setup { projection: vec![0], workers: 8, lookahead: Lookahead::Fixed(1 << 30), ..Default::default() });
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&wakes);
+    scan.set_wake(Arc::new(move |wake| { count.fetch_add(usize::from(wake == Wake::Step), SeqCst); }));
+    let mut ctx = ExecutionCtx::new(session());
+    while !matches!(scan.step(&mut ctx).unwrap(), Progress::Idle) {}
+    (0..7).for_each(|_| assert!(matches!(scan.step(&mut ctx), Ok(Progress::Idle))));
+    let reads = scan.take_reads(8);
+    assert_eq!((reads.len(), wakes.swap(0, SeqCst)), (4, 0));
+    reads.into_iter().for_each(|read| scan.complete(read.id, Ok(answer(read))));
+    assert_eq!(wakes.load(SeqCst), 4);
+}
