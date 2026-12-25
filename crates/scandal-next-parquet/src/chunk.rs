@@ -26,9 +26,7 @@ use vortex_mask::Mask;
 
 use crate::dictionary::{Codes, Dictionary};
 use crate::footer::Footer;
-
-/// The leaf that covers the whole chunk. Any other part is a page ordinal.
-const WHOLE: u32 = u32::MAX;
+use crate::pages::PageIndex;
 
 #[derive(Clone)]
 pub(crate) struct Chunk {
@@ -47,6 +45,8 @@ pub(crate) struct Chunk {
     dictionary: Option<Cell<Dictionary>>,
     /// Every page needs the dictionary.
     all_dictionary: bool,
+    /// If its leaves are pages. A part is then a page, and otherwise the whole chunk.
+    pub pages: Option<Arc<PageIndex>>,
 }
 
 /// An opened leaf.
@@ -95,6 +95,7 @@ impl Chunk {
                 .filter(|layout| has_known_encodings(meta, *layout)),
             dictionary: None,
             all_dictionary: is_all_dictionary_encoded(meta),
+            pages: None,
             column,
             dtype,
         };
@@ -167,7 +168,7 @@ impl Chunk {
     pub fn whole(self: &Arc<Self>) -> VortexResult<Plan> {
         let mut inputs = smallvec![Need::Bytes(self.footer.span(&(self.data_start..self.bytes.end))?)];
         inputs.extend(self.dictionary.as_ref().map(|dictionary| Need::Value(dictionary.erase())));
-        Ok(self.plan(WHOLE, self.rows, inputs, smallvec![]))
+        Ok(self.plan(0, self.rows, inputs, smallvec![]))
     }
 
     pub fn page(self: &Arc<Self>, page: u32, rows: u64, bytes: &Range<u64>) -> VortexResult<Plan> {
@@ -267,12 +268,12 @@ fn has_known_encodings(meta: &ColumnChunkMetaData, layout: PageLayout) -> bool {
 impl Codec for Chunk {
     fn open(&self, part: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
         let raw = inputs.bytes(0).clone().into_bytes();
-        if part == WHOLE {
+        let Some(pages) = &self.pages else {
             let dictionary = self.dictionary.as_ref().map(|_| inputs.value::<Dictionary>(1));
             let apart = dictionary.as_ref().map_or(0, |dictionary| dictionary.weight());
             let weight = (self.meta().uncompressed_size().max(0) as usize).saturating_sub(apart).max(raw.len());
             return Ok(Step::Ready(Arc::new(self.open_whole(&raw, dictionary)?), weight));
-        }
+        };
         let head = FastPageDecompressor::page_head(&raw)
             .ok_or_else(|| vortex_err!("malformed Parquet page in column {}", self.column.path()))?;
         let coded = uses_dictionary(head.encoding);
@@ -283,6 +284,8 @@ impl Codec for Chunk {
             return Ok(Step::More(vec![Need::Value(dictionary.erase())]));
         }
         let Some(rows) = head.values else { vortex_bail!("a Parquet dictionary page among data pages") };
+        let listed = pages.rows(part as usize);
+        vortex_ensure!(u64::from(rows) == listed.end - listed.start, "a Parquet page of {rows} rows is {listed:?} in the offset index");
         let page = Page { start: 0, rows: rows as usize, encoding: head.encoding, raw, data: OnceLock::new() };
         let weight = self.page_data(&page)?.values.len();
         let dictionary = coded.then(|| inputs.value::<Dictionary>(1));

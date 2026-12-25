@@ -1,0 +1,127 @@
+//! Files whose footer or indexes disagree with their pages, or that are too large to write whole.
+
+#[allow(dead_code)]
+mod common;
+
+use std::sync::Arc;
+
+use arrow_array::*;
+use bytes::Bytes;
+use parquet::arrow::ArrowWriter;
+use parquet::basic::{Encoding, PageType};
+use parquet::file::metadata::{ColumnChunkMetaData, PageEncodingStats, ParquetMetaData, ParquetMetaDataReader, ParquetMetaDataWriter};
+use parquet::file::page_index::index_reader::decode_offset_index;
+use parquet::file::page_index::offset_index::PageLocation;
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use scandal_next_parquet::open;
+use vortex_error::VortexResult;
+use vortex_expr::{Expression, col, eq, lit};
+
+use crate::common::{Rng, concat, expected, same_rows, scan};
+
+/// Pages are large enough to be worth reading on their own.
+const PAGE: usize = 50_000;
+const ROWS: usize = 6 * PAGE;
+
+fn batch() -> RecordBatch {
+    let a: Float64Array = (0..ROWS).map(|row| Some(row as f64 * 1.5)).collect();
+    let b: Int64Array = (0..ROWS).map(|row| Some(row as i64)).collect();
+    RecordBatch::try_from_iter([("a", Arc::new(a) as ArrayRef), ("b", Arc::new(b) as ArrayRef)]).unwrap()
+}
+
+fn write(encoding: Encoding, index: bool) -> (Vec<u8>, ParquetMetaData) {
+    let properties = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_column_encoding("a".into(), encoding)
+        .set_data_page_row_count_limit(PAGE)
+        .set_write_batch_size(PAGE)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_offset_index_disabled(!index)
+        .build();
+    let mut file = vec![];
+    let mut writer = ArrowWriter::try_new(&mut file, batch().schema(), Some(properties)).unwrap();
+    writer.write(&batch()).unwrap();
+    writer.close().unwrap();
+    let metadata = ParquetMetaDataReader::new().parse_and_finish(&Bytes::copy_from_slice(&file)).unwrap();
+    (file, metadata)
+}
+
+fn locations(file: &[u8], column: &ColumnChunkMetaData) -> Vec<PageLocation> {
+    let range = column.offset_index_range().unwrap();
+    decode_offset_index(&file[range.start as usize..range.end as usize]).unwrap().page_locations().clone()
+}
+
+/// An offset index in Thrift's compact protocol.
+fn encode(pages: &[PageLocation]) -> Vec<u8> {
+    fn number(out: &mut Vec<u8>, value: i64) {
+        let mut left = (value << 1) as u64;
+        while left > 0x7f {
+            out.push(left as u8 | 0x80);
+            left >>= 7;
+        }
+        out.push(left as u8);
+    }
+    let mut out = vec![0x19, (pages.len() as u8) << 4 | 0x0c];
+    for page in pages {
+        for (field, value) in [(0x16, page.offset), (0x15, page.compressed_page_size.into()), (0x16, page.first_row_index)] {
+            out.push(field);
+            number(&mut out, value);
+        }
+        out.push(0);
+    }
+    out.push(0);
+    out
+}
+
+/// `data` with a new footer. Column `a` has the offset index `pages`, if there are any.
+fn finish(mut data: Vec<u8>, metadata: ParquetMetaData, pages: &[PageLocation], edit: impl Fn(ColumnChunkMetaData) -> ColumnChunkMetaData) -> Bytes {
+    let index = encode(pages);
+    let at = data.len() as i64;
+    let mut group = metadata.row_group(0).clone();
+    let mut columns: Vec<_> = group.columns().iter().cloned().map(edit).collect();
+    if !pages.is_empty() {
+        let first = columns[0].clone().into_builder();
+        columns[0] = first.set_offset_index_offset(Some(at)).set_offset_index_length(Some(index.len() as i32)).build().unwrap();
+        data.extend(index);
+    }
+    group = group.into_builder().set_column_metadata(columns).build().unwrap();
+    let metadata = metadata.into_builder().set_row_groups(vec![group]).build();
+    let mut footer = vec![];
+    ParquetMetaDataWriter::new(&mut footer, &metadata).finish().unwrap();
+    data.extend(footer);
+    data.into()
+}
+
+/// Whether the rows are those that were written.
+fn check(file: &Bytes, filter: Option<Expression>) -> VortexResult<bool> {
+    let session = scandal::session::new_scan_session();
+    let (got, _) = scan(&mut Rng(1), open, file, filter.as_ref(), &[0, 1], &session)?;
+    let want = expected(&batch(), filter.as_ref(), &[0, 1], &session);
+    let got = concat(got, &want, &session);
+    Ok(got.len() == want.len() && same_rows(&got, &want))
+}
+
+#[test]
+fn a_page_with_other_rows_than_the_offset_index_says() {
+    let (file, metadata) = write(Encoding::PLAIN, true);
+    let pages = locations(&file, metadata.row_group(0).column(0));
+    assert_eq!(pages.len(), 6);
+    let whole = finish(file.clone(), metadata.clone(), &pages, |column| column);
+    let mut shifted = pages;
+    shifted[1].first_row_index -= 10;
+    let shifted = finish(file, metadata, &shifted, |column| column);
+    let mut errors = 0;
+    for row in [5, PAGE - 5, PAGE + 20, ROWS - 1] {
+        let filter = || Some(eq(col("b"), lit(row as i64)));
+        assert!(check(&whole, filter()).unwrap());
+        match check(&shifted, filter()) {
+            Ok(right) => assert!(right, "row {row}"),
+            Err(error) => {
+                assert!(error.to_string().contains("offset index"), "{error}");
+                errors += 1;
+            }
+        }
+    }
+    // Only pages 0 and 1 have other rows than listed.
+    assert_eq!(errors, 3);
+}
