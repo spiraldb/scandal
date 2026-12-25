@@ -403,6 +403,9 @@ impl Cursor {
         let ends = self.columns.iter().filter_map(|column| column.around(least)).filter(|part| part.end <= most);
         let cut = ends.max_by_key(|part| part.end - part.start).map_or(least, |part| part.end);
         let next = self.ahead.next_row(cut)?;
+        if self.columns.iter().any(|column| column.is_blocked(cut)) {
+            return None;
+        }
         let crossing = self.columns.iter_mut().map(|column| column.crossing(cut, next, shared)).collect::<Option<Vec<_>>>()?;
         let columns = self.columns.iter_mut().zip(crossing).map(|(column, cross)| column.divide(cut, cross, shared)).collect();
         Some((cut, Self { ahead: self.ahead.split(cut), conditions: self.conditions.clone(), columns }))
@@ -583,6 +586,11 @@ impl Column {
         self.path.iter().take_while(move |(visit, refine)| {
             visit.is_open() && visit.rows().contains(&row) && !matches!(refine, Some(Refine::Wanted(_)))
         })
+    }
+
+    /// Whether the walk waits at a node that goes on past `row`.
+    fn is_blocked(&self, row: u64) -> bool {
+        self.path.get(self.open_at(row).count()).is_some_and(|(visit, _)| visit.base < row && row < visit.end())
     }
 
     /// Rows of what ends at `row` or goes on past it, as far as that is known.

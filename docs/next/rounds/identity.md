@@ -66,6 +66,14 @@ The tests for 1 to 5 fail on `sn-keys`.
   sees that list, and slots that are being dropped.
 - **3.** A failure under a required demand is reported, and one under an optional demand is asked for again, once.
 
+The review of these fixes, `reviews/codex-visit-fixes.md`, left three more. Each test failed first.
+
+| finding | outcome | test |
+|---|---|---|
+| an optional failure still spoils required work | the first who insists has failed inputs asked for again, also those that a lent leaf was found with | `an_optional_read_that_failed_before_the_first_use_is_repeated` |
+| a child that waits for a read is built twice | nothing is cut through a node that some column waits at | `a_page_that_is_not_open_is_built_once` |
+| waiters stay after the scan is closed | closing takes the list away | `nobody_is_woken_once_the_scan_is_closed` |
+
 ## Part 2: one visit
 
 - **A field.** `Visit::field` visits a field of the root struct for the first who needs it, evidence or columns.
@@ -95,8 +103,8 @@ case starts after its footer:
 - Users of one cell already join its read, and a read in flight keeps its cells.
 - Of the 19,144, 17,350 are Parquet. All but 13 are bytes that nobody had asked for by themselves: they lie in the first
   read of a file's end, or in a gap that was read along. Vortex and Lance keep the end of the file and serve
-  segments from it. Parquet keeps it too, but only page indexes were served from it, not pages and
-  dictionaries.
+  segments from it. Parquet keeps it too, and serves page indexes, pages and dictionaries from it
+  (`Footer::need`). A file of up to 64 KiB is read once, which its test checks for every query.
 
 ## Where memory goes
 
@@ -193,6 +201,17 @@ fields. Taking a child that another column has reached costs about 12 in `explor
   `what_evidence_was_made_from_stays_for_the_field` fail without part 2.
 - Loom, seven models. The readers' tests, release, `SCANDAL_CASE_COUNT=200`: all pass. DataFusion's six, in debug, pass too.
 - Row hashes of all five cases equal the base.
+
+## Checked after the reviews
+
+- Oracle, release: 10,000 simulated, 10,000 threaded and 10,000 naive cases pass, half of them with one node in two
+  places.
+- Unit tests: 89 pass, one is ignored (D23). Loom: eight models. All crates' tests pass in debug, and the readers'
+  in release: `SCANDAL_CASE_COUNT=200`, and 1,000 for Parquet and Vortex.
+- Row hashes and bytes of the five cases equal the base, before the last three fixes and the change to Parquet. With
+  them, `hits_full`, `q1` and `one` still have the same hashes, reads and bytes; `wide` and `long` were not rerun.
+- Callgrind, millions, before and after the third review's fixes: `hits_full` 3,044.2 and 3,044.7, `q1` 2,256.5 and
+  2,253.6, `one` 1,127.7 and 1,127.9, `wide` 1,065.0 and 1,063.7, `long` 2,280.1 and 2,282.7. Not measured again for the last three fixes or Parquet.
 
 ## Limits
 

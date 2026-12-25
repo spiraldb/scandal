@@ -43,7 +43,7 @@ pub struct Event(Arc<Waiter>);
 impl Drop for Event {
     fn drop(&mut self) {
         if self.0.count.fetch_sub(1, AcqRel) == 1 && let Some(reads) = self.0.reads.upgrade() {
-            reads.woken.lock().push(Arc::clone(&self.0));
+            reads.woken.lock().iter_mut().for_each(|woken| woken.push(Arc::clone(&self.0)));
         }
     }
 }
@@ -128,8 +128,9 @@ pub struct Reads {
     /// Only slots may be locked while this is, and the cells, by a slot whose last user goes meanwhile.
     inner: Mutex<Inner>,
     pub cells: Mutex<Cells>,
-    /// Tasks whose last event has happened, until somebody readies them. Taken last of all locks.
-    woken: Mutex<Vec<Arc<Waiter>>>,
+    /// Tasks whose last event has happened, until somebody readies them. None once closed. Taken last
+    /// of all locks.
+    woken: Mutex<Option<Vec<Arc<Waiter>>>>,
     /// Asked for and not opened yet: registered, in flight, or arrived for somebody who wants them.
     pending: AtomicUsize,
     /// The part of `pending` that some batch or refinement cannot do without.
@@ -160,6 +161,7 @@ impl Reads {
         let reads = Self::default();
         reads.publish(&inner);
         *reads.inner.lock() = inner;
+        *reads.woken.lock() = Some(vec![]);
         Arc::new(reads)
     }
 
@@ -328,8 +330,8 @@ impl Reads {
 
     pub fn has_queued(&self) -> bool { self.queued.load(SeqCst) > 0 }
 
-    pub fn has_woken(&self) -> bool { !self.woken.lock().is_empty() }
-    pub fn take_woken(&self) -> Vec<Arc<Waiter>> { std::mem::take(&mut *self.woken.lock()) }
+    pub fn has_woken(&self) -> bool { self.woken.lock().as_ref().is_some_and(|woken| !woken.is_empty()) }
+    pub fn take_woken(&self) -> Vec<Arc<Waiter>> { self.woken.lock().as_mut().map(std::mem::take).unwrap_or_default() }
 
     /// Whether a read is waiting to be issued, or something will still wake someone. A slot whose
     /// registered bytes were withdrawn while it is dropped counts until its events have happened.
@@ -346,8 +348,9 @@ impl Reads {
         self.latency.store(inner.latency(), Relaxed);
     }
 
-    /// Issues nothing more, and lets go of slots, which point back here.
+    /// Issues nothing more, wakes nobody, and lets go of slots, which point back here.
     pub fn close(&self) {
+        *self.woken.lock() = None;
         let mut inner = self.inner.lock();
         inner.closed = true;
         let mut slots: Vec<_> = inner.flights.values_mut().flat_map(|flight| std::mem::take(&mut flight.slots)).collect();
