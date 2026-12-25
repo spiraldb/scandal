@@ -68,16 +68,14 @@ pub(crate) struct Id {
 pub(crate) struct Slab<T> {
     slots: Vec<(u32, Option<T>)>,
     free: Vec<u32>,
-    len: usize,
 }
 
 impl<T> Slab<T> {
     pub(crate) fn new() -> Self {
-        Slab { slots: Vec::new(), free: Vec::new(), len: 0 }
+        Slab { slots: Vec::new(), free: Vec::new() }
     }
 
     pub(crate) fn insert(&mut self, value: T) -> Id {
-        self.len += 1;
         if let Some(index) = self.free.pop() {
             let slot = &mut self.slots[index as usize];
             slot.1 = Some(value);
@@ -105,12 +103,7 @@ impl<T> Slab<T> {
         }
         *generation = generation.wrapping_add(1);
         self.free.push(id.index);
-        self.len -= 1;
         value.take()
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.len
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (Id, &T)> {
@@ -129,7 +122,6 @@ impl<T> Slab<T> {
 
     /// Takes every entry out, in order of place. Their ids find nothing from now on.
     pub(crate) fn drain(&mut self) -> impl Iterator<Item = T> + '_ {
-        self.len = 0;
         let free = &mut self.free;
         self.slots.iter_mut().enumerate().filter_map(move |(index, (generation, value))| {
             let value = value.take()?;

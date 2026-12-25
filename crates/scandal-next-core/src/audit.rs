@@ -6,7 +6,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::ids::{FlightId, JobId, RunId};
-use crate::state::{At, RunState, Source, State};
+use crate::state::State;
+use crate::table::{At, RunState, Source, Table};
 use crate::work::Role;
 
 fn same<T: PartialEq + core::fmt::Debug>(what: &str, kept: &T, computed: &T) -> Result<(), String> {
@@ -17,8 +18,9 @@ impl<J, V, E> State<J, V, E> {
     /// Compares every index with what the jobs, wants, runs and flights say.
     pub(crate) fn audit(&self) -> Result<(), String> {
         if self.end.is_some() {
-            let empty = self.jobs.len() == 0 && self.runs.len() == 0 && self.sleepers.is_empty() && self.root.is_empty();
-            let flights = self.flights.iter().all(|(_, flight)| flight.runs.is_empty());
+            let table = &self.table;
+            let empty = table.jobs().next().is_none() && table.runs().next().is_none() && self.sleepers.is_empty() && self.root.is_empty();
+            let flights = table.flights().all(|(_, flight)| flight.runs.is_empty());
             return if empty && flights { self.indexes() } else { Err("an ended scan holds more than flights".into()) };
         }
         self.wants()?;
@@ -30,12 +32,11 @@ impl<J, V, E> State<J, V, E> {
     fn wants(&self) -> Result<(), String> {
         let mut users: BTreeMap<JobId, Vec<(JobId, u32)>> = BTreeMap::new();
         let mut tied = BTreeSet::new();
-        for (id, entry) in self.jobs.iter() {
-            let id = JobId(id);
-            if matches!(entry.at, At::Made(_) | At::Finished(_)) && !entry.wants.is_empty() {
+        for (id, entry) in self.table.jobs() {
+            if matches!(entry.at, At::Made(_) | At::Finished(_)) && !entry.wants().is_empty() {
                 return Err(format!("{id:?} is done and still has wants"));
             }
-            for (place, bound) in entry.wants.iter().enumerate() {
+            for (place, bound) in entry.wants().iter().enumerate() {
                 match bound.source {
                     Source::Run(run) => {
                         if self.run(run).is_none_or(|run| run.job != id) {
@@ -53,25 +54,25 @@ impl<J, V, E> State<J, V, E> {
                 }
             }
         }
-        for (id, entry) in self.jobs.iter() {
-            let (mut kept, mut computed) = (entry.users.clone(), users.remove(&JobId(id)).unwrap_or_default());
+        for (id, entry) in self.table.jobs() {
+            let (mut kept, mut computed) = (entry.users().to_vec(), users.remove(&id).unwrap_or_default());
             kept.sort();
             computed.sort();
             same(&format!("users of {id:?}"), &kept, &computed)?;
         }
-        let runs: BTreeSet<RunId> = self.runs.iter().map(|(id, _)| RunId(id)).collect();
+        let runs: BTreeSet<RunId> = self.table.runs().map(|(id, _)| id).collect();
         same("runs that a want names", &runs, &tied)
     }
 
     /// Every run in the air is in its flight, and every run of a flight is in the air.
     fn flights(&self) -> Result<(), String> {
         let mut flying: BTreeSet<(FlightId, RunId)> = BTreeSet::new();
-        for (id, run) in self.runs.iter() {
+        for (id, run) in self.table.runs() {
             if let RunState::Flying(flight) = run.state {
-                flying.insert((flight, RunId(id)));
+                flying.insert((flight, id));
             }
         }
-        let listed = self.flights.iter().flat_map(|(id, flight)| flight.runs.iter().map(move |run| (FlightId(id), *run)));
+        let listed = self.table.flights().flat_map(|(id, flight)| flight.runs.iter().map(move |run| (id, *run)));
         let listed: Vec<(FlightId, RunId)> = listed.collect();
         same("runs in the air", &flying.into_iter().collect(), &listed.iter().copied().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>())?;
         same("runs of flights, each once", &listed.len(), &listed.iter().collect::<BTreeSet<_>>().len())
@@ -82,15 +83,14 @@ impl<J, V, E> State<J, V, E> {
         let (mut order, mut makers) = (BTreeMap::new(), BTreeMap::new());
         let (mut work, mut interest, mut finished, mut kept) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         let mut out = 0;
-        for (id, entry) in self.jobs.iter() {
-            let id = JobId(id);
-            let key = (Self::position(entry), id);
+        for (id, entry) in self.table.jobs() {
+            let key = (Table::position(entry), id);
             match entry.role {
                 Role::Make(name) => {
                     if makers.insert(name, id).is_some() {
                         return Err(format!("two makers of {name:?}"));
                     }
-                    if entry.users.is_empty() && !matches!(entry.at, At::Out) {
+                    if self.table.unused(id) {
                         kept.insert(id);
                     }
                 }
@@ -100,7 +100,7 @@ impl<J, V, E> State<J, V, E> {
                     }
                 }
             }
-            match (self.ready(id), entry.role) {
+            match (self.table.ready(id), entry.role) {
                 (true, Role::Explore) => interest.insert(key),
                 (true, _) => work.insert(key),
                 (false, _) => false,
@@ -111,25 +111,24 @@ impl<J, V, E> State<J, V, E> {
                 _ => {}
             }
         }
-        same("order", &self.order, &order)?;
-        same("makers", &self.makers, &makers)?;
-        same("work", &self.work, &work)?;
-        same("interest", &self.interest, &interest)?;
-        same("finished", &self.finished, &finished)?;
-        same("kept makers", &self.kept.iter().copied().collect(), &kept)?;
-        same("kept makers, each once", &self.kept.len(), &kept.len())?;
-        same("jobs that are out", &self.out, &out)?;
+        same("order", self.table.order(), &order)?;
+        same("makers", self.table.makers(), &makers)?;
+        same("work", self.table.work(), &work)?;
+        same("interest", self.table.interest(), &interest)?;
+        same("finished", self.table.finished(), &finished)?;
+        same("kept makers", &self.table.kept().iter().copied().collect(), &kept)?;
+        same("kept makers, each once", &self.table.kept().len(), &kept.len())?;
+        same("jobs that are out", &self.table.out(), &out)?;
         let (mut dispatch, mut places) = (BTreeSet::new(), BTreeSet::new());
-        for (id, run) in self.runs.iter() {
-            let id = RunId(id);
-            same(&format!("urgency of {id:?}"), &run.key, &self.urgency(id))?;
-            if let Some(key) = run.key {
+        for (id, run) in self.table.runs() {
+            same(&format!("urgency of {id:?}"), &run.key(), &self.table.urgency(id))?;
+            if let Some(key) = run.key() {
                 dispatch.insert((key, id));
                 places.insert((run.span.object, run.span.start, id));
             }
         }
-        same("dispatch", &self.dispatch, &dispatch)?;
-        same("places", &self.places, &places)?;
+        same("dispatch", self.table.dispatch(), &dispatch)?;
+        same("places", self.table.places(), &places)?;
         let sleepers: BTreeSet<_> = self.sleepers.iter().collect();
         same("sleepers, each once", &self.sleepers.len(), &sleepers.len())?;
         match (self.remaining, self.config.limit) {

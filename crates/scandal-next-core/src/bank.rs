@@ -15,12 +15,11 @@ pub trait Teller {
     /// `or_wait` is woken once memory comes back.
     fn draw(&mut self, bytes: usize, debt: bool, or_wait: Who) -> bool;
 
-    /// Returns memory that was drawn and never left the owner.
-    fn give(&mut self, bytes: usize, wake: &mut Vec<Who>);
-
-    /// Takes one device slot. When it refuses, `or_wait` is woken once a slot is free. While another
-    /// scan waits for a slot, a scan gets no more than its even share.
-    fn slot(&mut self, or_wait: Who) -> bool;
+    /// Takes what one read needs, all of it or nothing: a device slot and `bytes` of memory, and
+    /// `more` bytes on top if the bank has them. Returns the bytes drawn. When it refuses, `or_wait`
+    /// is woken once what was lacking comes back. While another scan waits for a slot, a scan gets no
+    /// more than its even share of them.
+    fn fly(&mut self, bytes: usize, more: usize, debt: bool, or_wait: Who) -> Result<usize, Lack>;
 
     /// Frees the slot of a read that has arrived, failed or been dropped, also after the scan's end.
     fn landed(&mut self, wake: &mut Vec<Who>);
@@ -30,6 +29,13 @@ pub trait Teller {
 
     /// Ends the scan. True for the first call only.
     fn end(&mut self, wake: &mut Vec<Who>) -> bool;
+}
+
+/// What the bank lacked when it refused a read.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Lack {
+    Memory,
+    Slot,
 }
 
 /// One scan's place in the order of delivery.
@@ -141,26 +147,30 @@ impl Teller for Account<'_> {
         true
     }
 
-    fn give(&mut self, bytes: usize, wake: &mut Vec<Who>) {
-        self.bank.give(bytes, wake);
-    }
-
-    fn slot(&mut self, or_wait: Who) -> bool {
+    fn fly(&mut self, bytes: usize, more: usize, debt: bool, or_wait: Who) -> Result<usize, Lack> {
         let scan = self.scan;
         let open = self.bank.fronts.iter().filter(|front| !front.ended).count().max(1);
         let share = (self.bank.slots / open).max(1);
         let others = self.bank.queued.iter().any(|(other, _)| *other != scan);
         let full = self.bank.taken >= self.bank.slots;
-        let Some(front) = self.bank.front(scan) else { return false };
+        let Some(front) = self.bank.front(scan) else { return Err(Lack::Slot) };
         if full || (others && front.slots >= share) {
             if !self.bank.queued.contains(&(scan, or_wait)) {
                 self.bank.queued.push((scan, or_wait));
             }
-            return false;
+            return Err(Lack::Slot);
         }
-        front.slots += 1;
+        if !self.draw(bytes, debt, or_wait) {
+            return Err(Lack::Memory);
+        }
+        let fits = self.bank.drawn.saturating_add(more) <= self.bank.memory;
+        let drawn = if fits { bytes.saturating_add(more) } else { bytes };
+        self.bank.drawn = self.bank.drawn.saturating_add(drawn - bytes);
+        if let Some(front) = self.bank.front(scan) {
+            front.slots += 1;
+        }
         self.bank.taken += 1;
-        true
+        Ok(drawn)
     }
 
     fn landed(&mut self, wake: &mut Vec<Who>) {

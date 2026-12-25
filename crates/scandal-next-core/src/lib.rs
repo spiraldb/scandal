@@ -14,6 +14,7 @@
 
 extern crate alloc;
 
+mod answers;
 mod audit;
 mod bank;
 mod file;
@@ -22,9 +23,10 @@ mod issue;
 mod owner;
 mod settle;
 mod state;
+mod table;
 mod work;
 
-pub use bank::{Account, Bank, Teller};
+pub use bank::{Account, Bank, Lack, Teller};
 pub use ids::{FlightId, JobId, Name, ScanId, Span, Who};
 pub use owner::{Counts, Owner};
 pub use work::{
