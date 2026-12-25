@@ -6591,6 +6591,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "rustc-hash",
  "scandal",
+ "scandal-next-core",
  "smallvec",
  "vortex-array",
  "vortex-buffer",
