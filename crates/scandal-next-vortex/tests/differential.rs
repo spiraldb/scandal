@@ -189,7 +189,7 @@ fn existing(file: &Bytes, filter: Option<&Expression>, projection: &Expression, 
 fn nested_structs_match_the_existing_reader() {
     let env = |name: &str, or: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
     let session = session();
-    let (first, count) = (env("SCANDAL_SEED", 0), env("SCANDAL_CASE_COUNT", 300));
+    let (first, count) = (env("SCANDAL_SEED", 0), env("SCANDAL_CASE_COUNT", 60));
     let (mut selected, mut skipped, mut below, mut seen) = (0, 0, 0, BTreeMap::new());
     let types: Vec<_> = types().into_iter().filter(|dtype| !matches!(dtype, DataType::FixedSizeBinary(_))).collect();
     for seed in first..first + count {

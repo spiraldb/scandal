@@ -26,3 +26,33 @@ A child may hold any value where its struct is null, and statistics may count it
 - A nullable struct that never holds a null loses all true proofs. A zone table with a null count for the struct itself could give them back.
 - Statistics in a Vortex footer are used for fields of the root only. The zones of nested fields are used.
 - The Parquet reader still has flat columns only.
+
+## The oracle
+
+The toy tables have `n: {x, y, t: {z}}` and `m: {w}`. `n` and `t` are nullable, `n.x` and `m` are not. Children hold values where their struct is null, and statistics and dictionaries count them. Row groups differ in whether evidence for a nested field is at the row group, at `n` or at `t`, in whether the validity of a struct without nulls is left out, and in whether a struct is behind an unopened node. Filters, bounds that tighten, division behind a guard and projections use nested fields and whole structs.
+
+| Run | Result |
+|---|---|
+| Simulator, 10,000 cases from seed 100,000 | pass |
+| Threads, 10,000 cases from seed 200,000 | pass |
+| Naive reader, 10,000 cases from seed 1 | pass |
+
+Wrong rules put in on purpose, simulator, 4,000 cases from seed 7,000,000:
+
+| Wrong rule | Failing cases |
+|---|---|
+| Null counts of a field below a nullable struct are used | 236 |
+| Sets of values ignore a nullable struct around the field | 23 |
+| A field is not null where its struct is | 2,104 |
+
+The second was not seen until the toy had a field that is not nullable inside a nullable struct. For a nullable field another rule, "never null is only learned without a nullable struct around", hides it.
+
+## Vortex reader
+
+A struct layout becomes a struct at any level, and slot 0 is its validity. The root now takes the same path. VXRESULT
+
+On 50,000 rows of three random `Int64` fields, `s.b` alone reads 400,232 bytes and `s` reads 1,201,292.
+
+## Lines
+
+Core source without tests: about 430 added and 220 removed, of which `fields.rs` is 160 and `explore.rs` 31 added and 17 removed. Vortex reader: 35 added and 26 removed.
