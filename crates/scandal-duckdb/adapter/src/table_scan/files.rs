@@ -27,13 +27,13 @@ use crate::table_function::Cardinality;
 use crate::{PlanBinding, TableScan};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Query {
+pub(super) struct Query {
     connection: u64,
     active: u64,
 }
 
 impl Query {
-    fn current(context: cpp::duckdb_client_context) -> Option<Self> {
+    pub(super) fn current(context: cpp::duckdb_client_context) -> Option<Self> {
         let mut query = Self {
             connection: 0,
             active: 0,
@@ -43,6 +43,13 @@ impl Query {
             cpp::duckdb_vx_active_query(context, &raw mut query.connection, &raw mut query.active)
         }
         .then_some(query)
+    }
+
+    pub(super) fn validate(self, context: cpp::duckdb_client_context) -> VortexResult<()> {
+        if Some(self) != Self::current(context) {
+            return Err(vortex_err!("file statistics require a fresh query binding"));
+        }
+        Ok(())
     }
 }
 
@@ -397,9 +404,7 @@ impl BoundFiles {
             return Ok(None);
         };
         // Reopening could invalidate decisions already made by DuckDB.
-        if Some(file.query) != Query::current(context) {
-            return Err(vortex_err!("file statistics require a fresh query binding"));
-        }
+        file.query.validate(context)?;
         // SAFETY: the table execution owns the reader and completes all
         // requests before the query's client context can be released.
         Ok(Some(unsafe { file.reader.for_execution(context) }))

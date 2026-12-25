@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //! One DuckDB pipeline task owns a worker across callbacks, including blocked returns.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::Ordering::Relaxed;
 #[cfg(feature = "_test-harness")]
 use std::thread::{self, ThreadId};
 use std::time::Instant;
 
 use scandal::ScanSessionExt;
+use scandal::operator::scan::ColumnFacts;
 use scandal::io::{ByteRead, ObjectId, ObjectIdentity};
 use scandal::sync::WaitQueue;
 use scandal_next::condition::Advice;
@@ -31,10 +32,12 @@ pub(super) struct Bound {
     pub plan: Arc<Plan>,
     identity: ObjectIdentity,
     snapshot: SnapshotReader,
+    pub(super) query: Option<super::files::Query>,
+    pub(super) facts: Vec<OnceLock<(usize, ColumnFacts)>>,
 }
 
 impl Bound {
-    pub fn bind(open: &NextOpen, input: BindInput<'_>, context: cpp::duckdb_client_context) -> VortexResult<Self> {
+    pub fn bind(open: &NextOpen, input: BindInput<'_>, context: cpp::duckdb_client_context, allow_statistics: bool) -> VortexResult<Self> {
         let [path] = input.paths else { vortex_bail!("next requires a single file") };
         let session = input.session.clone();
         // SAFETY: the filesystem and synchronous load end within this bind.
@@ -52,7 +55,10 @@ impl Bound {
         let plan = load.scan.value(&cell).ok_or_else(|| vortex_err!("no file metadata"))?;
         let snapshot = fs.snapshot(ObjectId(0), &identity)?
             .ok_or_else(|| vortex_err!("need a local file handle or a versioned object"))?;
-        Ok(Self { plan: Arc::clone(&plan), identity, snapshot })
+        let query = allow_statistics.then(|| super::files::Query::current(context)).flatten();
+        let columns = plan.dtype().as_struct_fields_opt().map_or(0, |s| s.nfields());
+        let facts = vec![OnceLock::new(); columns];
+        Ok(Self { plan: Arc::clone(&plan), identity, snapshot, query, facts })
     }
 
     pub fn start(&self, input: &TableInitInput, output: &[u64], limit: Option<u64>) -> VortexResult<Host> {
@@ -70,6 +76,9 @@ impl Bound {
         };
         let query = Query { emit, filter: filter.filter, ordered: limit.is_some(), wanted };
         let context = input.client_context();
+        if let Some(query) = self.query {
+            query.validate(context)?;
+        }
         // SAFETY: DuckDB retires its async tasks before releasing this execution context.
         let reader = unsafe { self.snapshot.for_execution(context) };
         Host::new(context, reader, self.identity.clone(), bind.is_remote,

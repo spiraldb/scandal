@@ -107,6 +107,19 @@ impl DuckDbStatValue {
 }
 
 impl DuckDbStats {
+    /// Updates and deletes may widen the catalog range. Only the all-null
+    /// and no-null cases prove a count across the requested rows.
+    pub fn table_zone(&self, rows: u64, dtype: &DType) -> Option<ZoneStats> {
+        if !self.has_null && !self.has_no_null {
+            return None;
+        }
+        let mut stats = Self::merge_row_group_zone_stats(
+            std::slice::from_ref(self), &[], rows, dtype, false,
+        )?;
+        stats.is_exact = false;
+        Some(stats)
+    }
+
     /// Deserializes `BaseStatistics` (`src/storage/statistics/base_statistics.cpp:428`) for `col_type`.
     pub fn deserialize(
         de: &mut BinaryDeserializer<'_, '_>,

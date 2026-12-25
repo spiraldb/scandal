@@ -10,6 +10,19 @@ use vortex_error::VortexResult;
 use crate::column::overlapping;
 use crate::table::Table;
 
+/// Whole-table bounds from the directory, without opening any column.
+pub(crate) fn catalog(table: &Table, column: usize, rows: u64) -> Option<ZoneTable> {
+    let dtype = &table.meta.columns.get(column)?.vortex_dtype;
+    let stats = table.statistics(column)?.table_zone(rows, dtype)?;
+    let zone = Zone {
+        min: stats.min,
+        upper: stats.max.map(InclusiveUpper),
+        null_count: stats.null_count,
+        nan_count: stats.nan_count,
+    };
+    ZoneTable::from_zones(dtype.clone(), [rows].into(), &[zone], &mut table.session.create_execution_ctx()).ok()
+}
+
 /// One zone per data segment.
 pub(crate) fn zones(table: &Table, column: usize, segments: &DuckDbColumnSegments) -> VortexResult<ZoneTable> {
     let dtype = &table.meta.columns[column].vortex_dtype;

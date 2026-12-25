@@ -3,13 +3,37 @@
 
 use scandal::operator::scan::ColumnFacts;
 use scandal::plan::{FieldOrdinal, LazyNode};
+use scandal_next::plan::{Evidence, Plan, Shape};
+use vortex::array::VortexSessionExecute;
 use vortex::dtype::DType;
 
-use super::{BoundSource, TableBindState};
+use super::{BoundSource, Cardinality, TableBindState, next};
 use crate::ffi::DuckDbScanStats;
 
 // Selectivity estimates are revisited as predicates arrive during optimization.
 const ESTIMATE_SUMMARIES: usize = 256;
+
+impl next::Bound {
+    pub(super) fn cardinality(&self) -> Cardinality {
+        // An unopened child reserves addresses. A deferred delete mask can
+        // remove rows. Neither physical extent is an exact live count.
+        if self.query.is_some() && Self::dense(&self.plan) {
+            Cardinality::Exact(self.plan.rows())
+        } else {
+            Cardinality::Estimate(self.plan.rows())
+        }
+    }
+
+    fn dense(plan: &Plan) -> bool {
+        match plan.shape() {
+            Shape::Struct { deletes: None, .. } => true,
+            Shape::Concat { row_ends, .. } => {
+                (0..row_ends.len()).all(|i| plan.get(i).is_ok_and(|child| Self::dense(&child)))
+            }
+            _ => false,
+        }
+    }
+}
 
 impl TableBindState {
     pub(crate) fn snapshot(&self) -> Option<&dyn LazyNode> {
@@ -20,25 +44,48 @@ impl TableBindState {
     }
 
     pub(crate) fn column_facts(&self, field: FieldOrdinal) -> ColumnFacts {
-        self.snapshot()
-            .map(|node| ColumnFacts::with_budget(node, field, ESTIMATE_SUMMARIES))
-            .unwrap_or_default()
+        self.facts(field, ESTIMATE_SUMMARIES)
+    }
+
+    fn facts(&self, field: FieldOrdinal, budget: usize) -> ColumnFacts {
+        let root = &self.bind.dtype;
+        let Some(dtype) = root.as_struct_fields_opt().and_then(|fields| fields.field_by_index(field.0)) else {
+            return ColumnFacts::default();
+        };
+        if root.is_nullable() {
+            return ColumnFacts::default();
+        }
+        if let Some(node) = self.snapshot() {
+            return ColumnFacts::with_budget(node, field, budget);
+        }
+        if let BoundSource::Next(file) = self.source.as_ref()
+            && file.query.is_some()
+            && let Some(slot) = file.facts.get(field.0)
+        {
+            let (cost, facts) = slot.get_or_init(|| {
+                for evidence in file.plan.evidence() {
+                    let Evidence::Zones(get) = evidence else { continue };
+                    let Some(cell) = get(&[field]) else { continue };
+                    let Some(table) = cell.resident() else { continue };
+                    if table.covers(file.plan.rows()) {
+                        let mut ctx = self.bind.session.create_execution_ctx();
+                        return (table.row_ends().len(), table.column_facts(&dtype, &mut ctx));
+                    }
+                }
+                (0, ColumnFacts::default())
+            });
+            if *cost <= budget {
+                return *facts;
+            }
+        }
+        ColumnFacts::default()
     }
 
     pub(crate) fn statistics(&self, column: usize) -> Option<DuckDbScanStats> {
         if !self.bind.aggregates.is_empty() || self.bind.unnest.is_some() {
             return None;
         }
-        let Some(file) = self.snapshot() else {
-            // Multi-file tables have no single snapshot, but non-nullable schema
-            // columns are still guaranteed null-free across every file.
-            let col = self.bind.columns.get(column)?;
-            return (!col.dtype.is_nullable()).then_some(DuckDbScanStats {
-                no_nulls: true,
-                ..Default::default()
-            });
-        };
-        let root = file.dtype();
+        let root = &self.bind.dtype;
         let field = FieldOrdinal(column);
         let dtype = root.as_struct_fields_opt()?.field_by_index(column)?;
         if root.is_nullable() {
@@ -49,12 +96,12 @@ impl TableBindState {
         // selectivity estimate would decline the file. Never sample groups.
         let integer = matches!(dtype, DType::Primitive(p, _) if p.is_int());
         let facts = if integer {
-            ColumnFacts::with_budget(file, field, usize::MAX)
+            self.facts(field, usize::MAX)
         } else {
             self.column_facts(field)
         };
         let mut stats = DuckDbScanStats {
-            no_nulls: facts.null_count() == Some(0),
+            no_nulls: !dtype.is_nullable() || facts.null_count() == Some(0),
             ..Default::default()
         };
         if integer && let Some((lo, hi)) = facts.integer_bounds() {

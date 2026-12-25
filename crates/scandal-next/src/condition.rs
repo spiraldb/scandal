@@ -12,6 +12,7 @@ use scandal::compile::membership::prepare_membership;
 use scandal::compile::{
     DictPushdownCompiler, EvidenceEvaluator, ScanMasks, ScanProgram,
 };
+use scandal::operator::scan::ColumnFacts;
 use scandal::plan::{RowSet, ZoneBounds};
 use scandal::{DynamicExprUpdates, FieldOrdinal};
 use smallvec::SmallVec;
@@ -680,6 +681,23 @@ impl ZoneTable {
     /// One count per zone, with missing entries for unknown counts.
     pub fn null_counts(&self) -> Option<&[Option<u64>]> {
         self.null_count.as_deref()
+    }
+
+    /// Summarize directional bounds for planning. Extrema need not occur in the data.
+    pub fn column_facts(&self, dtype: &DType, ctx: &mut ExecutionCtx) -> ColumnFacts {
+        if !self.dtype.eq_ignore_nullability(dtype) {
+            return ColumnFacts::default();
+        }
+        let nulls = self.null_counts().and_then(|counts| {
+            counts.iter().try_fold(0_u64, |sum, &n| sum.checked_add(n?))
+        });
+        let zones = (0..self.row_ends.len()).filter(|&i| {
+            self.null_counts().and_then(|counts| counts[i]) != Some(self.zone_len(i))
+        });
+        ColumnFacts::from_zones(dtype, nulls, zones.map(|i| Some((
+            self.min.as_ref()?.execute_scalar(i, ctx).ok()?,
+            self.max.as_ref()?.execute_scalar(i, ctx).ok()?,
+        ))))
     }
 
     /// Bounds certified by the format, with missing entries for unknown values.
