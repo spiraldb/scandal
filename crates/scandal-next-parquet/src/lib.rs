@@ -11,4 +11,5 @@ mod nested;
 mod pages;
 mod stats;
 
-pub use footer::{open, open_projected};
+pub use file::File;
+pub use footer::{open, open_projected, open_with};

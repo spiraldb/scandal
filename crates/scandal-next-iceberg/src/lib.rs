@@ -1,0 +1,107 @@
+//! A pinned Iceberg snapshot as a directory of unopened Parquet files.
+mod deletes;
+mod file;
+
+use std::sync::Arc;
+
+use scandal::plan::FieldOrdinal;
+pub use scandal_iceberg::metadata;
+use metadata::{DecodedManifest, ResolvedSnapshot, SelectedSnapshot};
+use scandal_next::condition::{Zone, ZoneTable};
+use scandal_next::plan::{Cell, Directory, Evidence, Plan, Span};
+use vortex_array::ExecutionCtx;
+use vortex_error::{VortexResult, vortex_ensure};
+use vortex_session::VortexSession;
+
+/// The host resolves paths to stable object numbers without opening the objects.
+pub fn plan(
+    selected: SelectedSnapshot,
+    manifests: Vec<DecodedManifest>,
+    object: impl Fn(&str) -> VortexResult<u32>,
+    session: &VortexSession,
+) -> VortexResult<Arc<Plan>> {
+    let (snapshot, positions) = ResolvedSnapshot::resolve_with_positions(selected, manifests)?;
+    let schema = &snapshot.snapshot.schema;
+    let table = schema.evolution(session)?;
+    let partitions = schema.identity_partition_lowerer(&table);
+    let count = snapshot.files.len();
+    vortex_ensure!(count <= Directory::MAX_FILES, "too many Iceberg files");
+    let mut columns = vec![Vec::new(); table.fields().len()];
+    let mut files = Vec::with_capacity(count);
+    let mut shared = vec![];
+    let mut inputs = vec![vec![]; count];
+    for delete in positions {
+        if delete.targets.is_empty() {
+            continue;
+        }
+        let span = Span { object: object(&delete.path)?, offset: 0, len: u32::try_from(delete.file_size)? };
+        let cell = deletes::positions(span, delete.row_count);
+        for &index in &delete.targets {
+            inputs[index].push(cell.clone());
+        }
+        if delete.targets.len() > 1 {
+            shared.push(cell);
+        }
+    }
+    for (index, (data, positions)) in snapshot.files.iter().zip(inputs).enumerate() {
+        vortex_ensure!(data.file_format.eq_ignore_ascii_case("parquet"), "expected Parquet data");
+        vortex_ensure!(data.row_count <= Directory::STRIDE, "too many rows in {}", data.path);
+        let mut evolution = table.clone();
+        partitions.apply(data, &mut evolution)?;
+        let mut stats = data.column_bounds_for_schema(&table, schema);
+        for (i, field) in schema.fields.iter().enumerate() {
+            // Counts used for proofs refer to directory addresses, including holes.
+            let zone = if let Some(value) = evolution.missing_default(field.id) {
+                Zone {
+                    min: Some(value.clone()),
+                    max: Some(value.clone()),
+                    null_count: Some(if value.is_null() { Directory::STRIDE } else { 0 }),
+                    max_exact: true,
+                    ..Zone::default()
+                }
+            } else if let Some(s) = stats.remove(&FieldOrdinal(i)) {
+                Zone {
+                    min: s.min,
+                    max: s.max,
+                    null_count: s.null_count.map(|n| if n == data.row_count { Directory::STRIDE } else { n }),
+                    nan_count: s.nan_count,
+                    max_exact: s.is_exact,
+                }
+            } else {
+                continue;
+            };
+            columns[i].resize_with(index, Zone::default);
+            columns[i].push(zone);
+        }
+        let deletes = deletes::for_file(data, positions, &object)?;
+        files.push((object(&data.path)?, data.file_size, data.row_count, evolution, deletes));
+    }
+    let mapping = snapshot.snapshot.name_mapping;
+    let footer_session = session.clone();
+    let mut directory = Directory::lazy(table.table_dtype().clone(), count, move |i| {
+        let (object, size, rows, evolution, deletes) = files[i].clone();
+        let mapping = mapping.clone();
+        scandal_next_parquet::open_with(object, size, &footer_session, move |file| {
+            vortex_ensure!(file.row_ends().last().copied().unwrap_or(0) == rows, "manifest and footer disagree on row count");
+            file::bind(file, &evolution, mapping.as_deref(), deletes.clone())
+        })
+    });
+    for cell in shared { directory = directory.holding(&cell); }
+    if columns.iter().any(|column| !column.is_empty()) {
+        let ends = Directory::row_ends(count);
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let zones = columns.into_iter().zip(table.fields()).map(|(mut zones, field)| {
+            if zones.is_empty() {
+                return Ok(None);
+            }
+            zones.resize_with(count, Zone::default);
+            ZoneTable::from_zones(field.dtype.clone(), ends.clone(), &zones, &mut ctx)
+                .map(|table| Some(Cell::ready(table)))
+        }).collect::<VortexResult<Vec<_>>>()?;
+        directory = directory.with_evidence(Evidence::Zones(Arc::new(move |path| {
+            let [field] = path else { return None };
+            zones.get(field.0)?.clone()
+        })));
+    }
+    Ok(Arc::new(directory))
+}

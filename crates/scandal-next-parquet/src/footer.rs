@@ -67,7 +67,7 @@ fn tail_len(len: u64) -> u64 {
 
 /// The plan of one file of `len` bytes.
 pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
-    open_file(object, len, session, None)
+    open_with(object, len, session, File::plan)
 }
 
 /// Open a narrower schema using physical Parquet leaf ordinals, in file order.
@@ -75,10 +75,21 @@ pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
 /// resulting schema. This can project struct children inside repeated fields,
 /// where a scan path cannot descend. Maps require both key and value.
 pub fn open_projected(object: u32, len: u64, session: &VortexSession, leaves: Vec<usize>) -> Cell<Arc<Plan>> {
-    open_file(object, len, session, Some(leaves))
+    open_file(object, len, session, Some(leaves), File::plan)
 }
 
-fn open_file(object: u32, len: u64, session: &VortexSession, leaves: Option<Vec<usize>>) -> Cell<Arc<Plan>> {
+/// Bind the physical file to a table while the footer and field IDs are available.
+pub fn open_with(
+    object: u32, len: u64, session: &VortexSession,
+    bind: impl Fn(Arc<File>) -> VortexResult<Arc<Plan>> + Send + Sync + 'static,
+) -> Cell<Arc<Plan>> {
+    open_file(object, len, session, None, bind)
+}
+
+fn open_file(
+    object: u32, len: u64, session: &VortexSession, leaves: Option<Vec<usize>>,
+    bind: impl Fn(Arc<File>) -> VortexResult<Arc<Plan>> + Send + Sync + 'static,
+) -> Cell<Arc<Plan>> {
     let session = session.clone();
     let tail = len - tail_len(len)..len;
     let first = Span { object, offset: tail.start, len: (len - tail.start) as u32 };
@@ -108,6 +119,6 @@ fn open_file(object: u32, len: u64, session: &VortexSession, leaves: Option<Vec<
         let weight = metadata.memory_size() + last.len();
         let schema = ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &session)?;
         let footer = Footer { object, len, metadata, schema, session: session.clone(), tail: (tail.start, last) };
-        Ok(Step::Ready(File::plan(Arc::new(footer), leaves.as_deref())?, weight))
+        Ok(Step::Ready(bind(File::new(Arc::new(footer), leaves.as_deref())?)?, weight))
     })
 }
