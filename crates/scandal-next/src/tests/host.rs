@@ -7,6 +7,7 @@ use std::time::Duration;
 use parking_lot::{Condvar, Mutex};
 
 use super::*;
+use super::pruning::traced;
 
 /// All that wait hear every ring, and rings that nobody has listened for in between are one.
 #[derive(Default)]
@@ -235,4 +236,28 @@ fn a_cell_is_loaded_by_the_same_loop() {
             fails(&rig, "no magic");
         }
     }
+}
+
+/// The footer of a table is read and parsed once, however many scans follow, whether they start from the
+/// plan itself or from a table that names it.
+#[test]
+fn a_loaded_footer_serves_the_scans_that_follow() {
+    let parsed = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&parsed);
+    let footer = Cell::new(vec![Need::Bytes(Span { object: METADATA, offset: 0, len: 8 })], move |_| {
+        count.fetch_add(1, SeqCst);
+        Ok(Step::Ready(Arc::new(flat(0, 1000, [100; 3], true)), 8))
+    });
+    let loading = Scan::load(&footer, Config::new(session()));
+    let rig = Rig { workers: RefCell::new(vec![loading.worker()]), scan: loading, frozen: false };
+    drain(&rig, |_| false).unwrap();
+    let plan = Arc::clone(&*rig.value(&footer).unwrap());
+    drop(rig);
+    let table = || Plan::unopened(plan.rows, plan.dtype.clone(), Cell::ready(Arc::clone(&plan)));
+    for plan in [concat(vec![table()]), table(), Plan::concat(plan.dtype.clone(), [plan.rows].into(), Children::resident(vec![Arc::clone(&plan)]))] {
+        let (rows, reads) = traced(&open(plan, Setup { filter: Some(lt(col("a"), 500)), ..Default::default() }));
+        same(rows, expect(1000, &[0, 1, 2], |row| row < 500));
+        assert!(!reads.is_empty() && reads.iter().all(|span| span.object != METADATA), "{reads:?}");
+    }
+    assert_eq!(parsed.load(SeqCst), 1);
 }

@@ -40,3 +40,18 @@ impl<T> OnceLock<T> {
         Ok(())
     }
 }
+
+/// Index into the per-operation lock counters.
+#[derive(Clone, Copy)]
+pub(crate) enum Operation { Scan, Register, Issue, Complete, Other }
+
+#[cfg(feature = "counters")]
+pub(crate) use crate::counters::{Guard, lock, try_lock};
+#[cfg(not(feature = "counters"))]
+pub(crate) use MutexGuard as Guard;
+#[cfg(not(feature = "counters"))]
+#[inline]
+pub(crate) fn lock<T>(mutex: &Mutex<T>, _: Operation) -> Guard<'_, T> { mutex.lock() }
+#[cfg(not(feature = "counters"))]
+#[inline]
+pub(crate) fn try_lock<T>(mutex: &Mutex<T>, _: Operation) -> Option<Guard<'_, T>> { mutex.try_lock() }

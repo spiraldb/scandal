@@ -449,3 +449,33 @@ fn tables_of_two_columns_decide_a_condition_together() {
     let (rows, reads) = traced(&open(flat(100, 1000, [100; 3], true), Setup { filter: Some(filter), ..Default::default() }));
     assert_eq!((rows.len(), reads.len()), (0, 0));
 }
+
+#[test]
+fn a_parked_group_leaves_its_resident_siblings_runnable() {
+    let group = |start| flat(start, 1024, [1024; 3], false);
+    let cell = Cell::new(vec![metadata(0, 8)], move |_| Ok(Step::Ready(Arc::new(group(2048)), 8)));
+    let blocked = Plan::unopened(1024, root(3), cell);
+    let first = Cell::new(vec![metadata(16, 8)], move |_| Ok(Step::Ready(Arc::new(group(0)), 8)));
+    let plan = concat(vec![Plan::unopened(1024, root(3), first), group(1024), blocked, group(3072)]);
+    let scan = open(plan, Setup {
+        ordered: false,
+        resident: Some(Arc::new(|span| (span.object != METADATA).then(|| answer(span)))),
+        ..Default::default()
+    });
+    let mut starts = vec![];
+    loop {
+        match scan.step().unwrap() {
+            Progress::Output(batch) => starts.push(batch.start),
+            Progress::Idle => break,
+            Progress::Continue => {}
+            _ => panic!("the metadata read is still queued"),
+        }
+    }
+    assert_eq!(starts, [1024, 3072]);
+    let mut rows = drain(&scan, |_| false).unwrap();
+    rows.sort_unstable();
+    let mut expected: Vec<_> = (0..1024).chain(2048..3072)
+        .map(|row| (0..3).map(|field| value(field, row)).collect::<Vec<_>>()).collect();
+    expected.sort_unstable();
+    assert_eq!(rows, expected);
+}

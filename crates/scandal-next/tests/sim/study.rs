@@ -266,6 +266,10 @@ fn measure(w: &Workload, profile: Profile, setting: Setting, seed: u64) -> Resul
             return Err(format!("the top {k} are wrong: {best:?}"));
         }
     }
+    if std::env::var_os("STUDY_PHYSICAL").is_some() {
+        let stats = engine.stats();
+        println!("\nphysical {seed} {} {} {} {:?} {} {} {}", w.name, profile.name, label(setting.lookahead), setting.off, stats.reads, stats.bytes_read, out.elapsed);
+    }
     Ok(Row { elapsed: out.elapsed, wasted: out.wasted, bytes: out.bytes, stocks: out.stocks })
 }
 

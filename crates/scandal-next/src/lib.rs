@@ -16,3 +16,5 @@ pub mod scan;
 mod sync;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "counters")]
+pub mod counters;

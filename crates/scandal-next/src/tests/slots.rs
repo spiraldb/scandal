@@ -291,3 +291,14 @@ fn an_optional_read_that_failed_may_be_lent_later() {
         assert_eq!((before < 8000, reads.stats().peak_bytes), (true, 8000), "{likely} {lent}");
     }
 }
+
+/// What nobody wants any more does not stand for the task whose reads are taken.
+#[test]
+fn a_task_that_went_away_does_not_hide_the_next_one() {
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
+    let [gone, wanted] = [0, 5000].map(|offset| reads.cell(&block(offset).erase()));
+    ask(&reads, &gone, Class::Required, 0);
+    ask(&reads, &wanted, Class::Required, 1);
+    drop(gone);
+    assert_eq!(reads.take(1, 0, 0).len(), 1);
+}
