@@ -16,7 +16,7 @@ use crate::evidence::{Ask, Deletes, Later, Seen, Visit, Wants, cell_bytes};
 use crate::known::{Ahead, Fact, Finding, Known, next_row};
 use crate::ledger::Kind;
 use crate::plan::{Children, Plan, Shape};
-use crate::policy::{BATCH_BYTES, DIVIDE_LOOKS, REGION_BATCHES, SPLIT_ROWS, STEP_REGIONS};
+use crate::policy::{BATCH_BYTES, REGION_BATCHES, SPLIT_ROWS, STEP_REGIONS};
 use crate::reads::{Class, Waiter};
 use crate::resolve::{Drive, Slot, Until, leaf_bytes};
 use crate::scan::{Grant, Shared};
@@ -174,7 +174,7 @@ impl Explore {
             }
             match visit.plan.shape.as_ref().unwrap() {
                 Shape::Leaf(_) => vortex_bail!("the root of a plan must be a struct"),
-                Shape::Struct { fields } => {
+                Shape::Struct { fields, .. } => {
                     let cursor = Cursor::new(fields, visit.rows(), known, self.rows.clone(), shared)?;
                     self.node = Node::Struct(cursor);
                 }
@@ -243,7 +243,7 @@ impl Explore {
         self.rows.start = next;
         // Parts for others to explore meanwhile. Not under the scan lock, because it looks at the plan.
         for _ in 0..shared.divides() {
-            let Some(rest) = self.divide(shared.region_rows(grant.goal), shared)? else { break };
+            let Some(rest) = self.divide(shared.region_rows(grant.goal), shared) else { break };
             out.rest.push(std::mem::replace(&mut self, rest));
         }
         out.rest.push(self);
@@ -251,14 +251,14 @@ impl Explore {
     }
 
     /// Keeps about this many rows of a struct and returns the others.
-    fn divide(&mut self, rows: u64, shared: &Shared) -> VortexResult<Option<Self>> {
-        let Node::Struct(cursor) = &mut self.node else { return Ok(None) };
-        let Some((next, rest)) = cursor.divide(&self.rows, rows, shared)? else { return Ok(None) };
-        let rows = next..std::mem::replace(&mut self.rows.end, next);
+    fn divide(&mut self, rows: u64, shared: &Shared) -> Option<Self> {
+        let Node::Struct(cursor) = &mut self.node else { return None };
+        let (cut, rest) = cursor.divide(&self.rows, rows, shared)?;
+        let rows = cut..std::mem::replace(&mut self.rows.end, cut);
         let mut later = self.later.clone();
-        later.advance(next);
+        later.advance(cut);
         self.later = self.later.clip(&self.rows);
-        Ok(Some(Self { rows, need: 0, node: Node::Struct(rest), later, epoch: self.epoch }))
+        Some(Self { rows, need: 0, node: Node::Struct(rest), later, epoch: self.epoch })
     }
 
     /// Applies what has come in, or changed, since the task last ran.
@@ -381,32 +381,19 @@ impl Cursor {
         Ok(Self { columns: columns.collect::<VortexResult<_>>()?, conditions, ahead: Ahead::new(Arc::clone(known), rows) })
     }
 
-    /// Keeps the rows of `rows` before a cut that is about `keep` rows on, and returns the first
-    /// candidate after it with a cursor for the rest. Evidence is not looked at again, so this costs
-    /// the same however many leaves the columns have.
-    fn divide(&mut self, rows: &Range<u64>, keep: u64, shared: &Shared) -> VortexResult<Option<(u64, Self)>> {
+    /// Split the task and its knowledge at the same physical row, even across gaps in candidates.
+    fn divide(&mut self, rows: &Range<u64>, keep: u64, shared: &Shared) -> Option<(u64, Self)> {
         let (least, most) = (rows.start + keep, rows.start + 2 * keep);
         if most >= rows.end || self.columns.is_empty() {
-            return Ok(None);
+            return None;
         }
-        // Where the column with the largest leaves has a boundary. Leaves larger than what is kept are
-        // cut anyway.
+        // Prefer a boundary of the largest leaf.
         let ends = self.columns.iter().filter_map(|column| column.around(least)).filter(|part| part.end <= most);
-        let mut cut = ends.max_by_key(|part| part.end - part.start).map_or(least, |part| part.end);
-        // A node that may have more than one leaf, or evidence, is not cut before it has been opened.
-        let mut crossing = vec![];
-        for _ in 0..DIVIDE_LOOKS {
-            crossing = self.columns.iter().map(|column| column.crossing(cut)).collect::<VortexResult<_>>()?;
-            let closed = crossing.iter().filter_map(|cross| if let Cross::Closed(end) = cross { Some(*end) } else { None }).max();
-            let Some(end) = closed else { break };
-            cut = end;
-        }
-        if cut >= rows.end || crossing.iter().any(|cross| matches!(cross, Cross::Closed(_))) {
-            return Ok(None);
-        }
-        let Some(next) = self.ahead.next_row(cut) else { return Ok(None) };
+        let cut = ends.max_by_key(|part| part.end - part.start).map_or(least, |part| part.end);
+        let next = self.ahead.next_row(cut)?;
+        let crossing = self.columns.iter().map(|column| column.crossing(cut, next)).collect::<Option<Vec<_>>>()?;
         let columns = self.columns.iter_mut().zip(crossing).map(|(column, cross)| column.divide(cut, cross, shared)).collect();
-        Ok(Some((next, Self { ahead: self.ahead.split(cut), conditions: self.conditions.clone(), columns })))
+        Some((cut, Self { ahead: self.ahead.split(cut), conditions: self.conditions.clone(), columns }))
     }
 
     /// Whether a batch at `from` needs no leaf that is not wanted already.
@@ -427,6 +414,7 @@ impl Cursor {
         head: bool,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Cut> {
+        debug_assert_eq!(rows.end, self.ahead.end);
         let Some(mut row) = self.ahead.next_row(rows.start) else { return Ok(Cut::End) };
         let mut start = row;
         // Candidates and bytes covered so far, and what the leaves at the first row weigh. One leaf of
@@ -561,8 +549,6 @@ enum Cross {
     Leaf(LeafRef),
     /// A leaf that nobody has looked at.
     Node(Visit),
-    /// Something else, which ends here.
-    Closed(u64),
 }
 
 impl Column {
@@ -585,22 +571,25 @@ impl Column {
         Some(visit.base + start..visit.base + row_ends.get(index)?)
     }
 
-    fn crossing(&self, cut: u64) -> VortexResult<Cross> {
+    /// An optional cut must leave failures to ordinary descent on required rows.
+    fn crossing(&self, cut: u64, next: u64) -> Option<Cross> {
         let through = |rows: &Range<u64>| rows.start < cut && cut < rows.end;
         if let Some(leaf) = self.leaves.iter().chain(&self.last).find(|leaf| through(&leaf.rows)) {
-            return Ok(Cross::Leaf(leaf.clone()));
+            return Some(Cross::Leaf(leaf.clone()));
         }
-        let Some((visit, _)) = self.open_at(cut).last() else { return Ok(Cross::Closed(self.path[0].0.end())) };
+        let (visit, _) = self.open_at(cut).last()?;
         if visit.base == cut {
-            return Ok(Cross::Nothing);
+            return Some(Cross::Nothing);
         }
-        if !matches!(visit.plan.shape, Some(Shape::Concat { .. })) {
-            return Ok(Cross::Closed(visit.end()));
+        let Shape::Concat { row_ends, .. } = visit.plan.shape.as_ref()? else { return None };
+        let at = cut - visit.base;
+        let end = *row_ends.get(row_ends.partition_point(|&end| end < at))?;
+        if end == at || visit.base + end <= next {
+            return Some(Cross::Nothing);
         }
-        let (child, start) = visit.plan.child(cut - visit.base)?;
-        let child = Visit::new(child, visit.base + start);
-        let is_plain = matches!(child.plan.shape, Some(Shape::Leaf(_))) && child.plan.refine.is_none() && child.plan.evidence.is_empty() && child.plan.deletes.is_none();
-        Ok(if child.base == cut { Cross::Nothing } else if is_plain { Cross::Node(child) } else { Cross::Closed(child.end()) })
+        let (child, start) = visit.plan.child(at).ok()?;
+        let is_plain = matches!(child.shape, Some(Shape::Leaf(_))) && child.refine.is_none() && child.evidence.is_empty();
+        is_plain.then(|| Cross::Node(Visit::new(child, visit.base + start)))
     }
 
     /// Leaves what follows the cut to another cursor. Both use the leaf that the cut goes through.
@@ -608,7 +597,7 @@ impl Column {
         let through = match cross {
             Cross::Leaf(leaf) => Some(leaf),
             Cross::Node(visit) => Some(self.leaf(&visit, shared)),
-            Cross::Nothing | Cross::Closed(_) => None,
+            Cross::Nothing => None,
         };
         let mut leaves: VecDeque<_> = through.iter().cloned().collect();
         leaves.extend(self.leaves.iter().filter(|leaf| leaf.rows.start >= cut).cloned());

@@ -50,8 +50,8 @@ fn groups_under_one_table_cost_the_same_each() {
 fn deletes_of_a_large_file_cost_the_same_per_row() {
     let run = |rows: u64| {
         let codec = plain();
-        let mut plan = structure(vec![staggered(&codec, 0, 64, rows, 1 << 12, 1 << 12)]);
-        plan.deletes = Some(Cell::ready(RowSet::from_indices((0..rows / 64).map(|i| i * 64).collect()).unwrap()));
+        let plan = structure(vec![staggered(&codec, 0, 64, rows, 1 << 12, 1 << 12)]);
+        let plan = deleting(plan, Cell::ready(RowSet::from_indices((0..rows / 64).map(|i| i * 64).collect()).unwrap()));
         let plan = concat(vec![structure(vec![leaf(&codec, 0, 0, 64)]), plan]);
         // Small batches, or the cost of each would hide the cost of cutting it.
         let setup = Setup { projection: vec![], filter: Some(gte(col("a"), 0)), ..Default::default() };

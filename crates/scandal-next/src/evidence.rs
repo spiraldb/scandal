@@ -8,9 +8,9 @@ use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
 use smallvec::SmallVec;
 use vortex_array::{ArrayRef, ExecutionCtx};
-use vortex_error::VortexResult;
+use vortex_error::{VortexResult, vortex_ensure};
 
-use crate::condition::{ConditionId, Proof, ZoneTable};
+use crate::condition::{ConditionId, Generation, Proof, ZoneTable};
 use crate::known::{Fact, Finding, root_rows};
 use crate::ledger::Kind;
 use crate::plan::{AnyCell, Evidence, FieldPath, Need, Plan, Shape};
@@ -144,7 +144,8 @@ impl Visit {
     pub fn look(&mut self, shared: &Shared, ask: &Ask, seen: &mut Seen, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
         if matches!(self.stage, Stage::Fresh) {
             shared.visited();
-            if let Some(cell) = &self.plan.deletes {
+            if let Some(Shape::Struct { deletes: Some(cell), .. }) = &self.plan.shape {
+                vortex_ensure!(ask.column.is_none(), "deletes below a struct field");
                 let deletes = Deletes { rows: self.rows(), slot: shared.reads.cell(cell.erase()) };
                 if deletes.slot.is_done() { seen.findings.push(deletes.finding()?) } else { seen.later.deletes.push(deletes) }
             }
@@ -200,7 +201,7 @@ impl Visit {
             needs.extend(plan.refine.as_ref().map(|cell| Need::Value(cell.erase())));
             let child = match plan.shape.as_ref()? {
                 Shape::Leaf(leaf) => { needs.extend(leaf.inputs.iter().chain(&leaf.likely).cloned()); return None }
-                Shape::Struct { fields } => fields.get(field.0).ok()?,
+                Shape::Struct { fields, .. } => fields.get(field.0).ok()?,
                 Shape::Concat { .. } => { let (child, start) = plan.child(row).ok()?; row -= start; child }
             };
             plan = child;
@@ -208,12 +209,12 @@ impl Visit {
     }
 
     /// The one place where a proof about rows of the node becomes knowledge about root rows.
-    fn found(&self, condition: ConditionId, proof: &Proof, kind: Kind, shared: &Shared, ask: &Ask, seen: &mut Seen) -> VortexResult<()> {
+    fn found(&self, (condition, generation): (ConditionId, Generation), proof: &Proof, kind: Kind, shared: &Shared, ask: &Ask, seen: &mut Seen) -> VortexResult<()> {
         let root = |set: &RowSet| root_rows(set, self.base, &self.rows());
         let excluded = root(&proof.proven_false)?;
         // A dynamic condition may tighten again.
         let proven = if shared.conditions.get(condition).is_dynamic() { RowSet::default() } else { root(&proof.proven_true)? };
-        shared.ledger.consulted(condition, kind, ask.rows, excluded.len(), proven.len());
+        shared.ledger.consulted((condition, generation), kind, ask.rows, excluded.len(), proven.len());
         if !excluded.is_empty() || !proven.is_empty() {
             seen.findings.push(Finding { rows: self.rows(), excluded, proven: Some((Fact::Holds(condition), proven)) });
         }
@@ -234,8 +235,10 @@ impl Visit {
                 matches!(&finding.proven, Some((fact, rows)) if *fact == Fact::NotNull(*field) && rows.len() == self.plan.rows)
             });
             for &id in &offer.conditions {
-                let proof = shared.conditions.get(id).prove_values(&values, not_null, self.plan.rows, ctx).unwrap_or_default();
-                self.found(id, &proof, offer.kind, shared, ask, seen)?;
+                let condition = shared.conditions.get(id);
+                let generation = condition.generation();
+                let proof = condition.prove_values(&values, not_null, self.plan.rows, ctx).unwrap_or_default();
+                self.found((id, generation), &proof, offer.kind, shared, ask, seen)?;
             }
             return Ok(());
         }
@@ -243,7 +246,7 @@ impl Visit {
         let bound: Vec<_> = tables.iter().map(|(field, table)| (*field, &**table)).collect();
         for &id in &offer.conditions {
             let condition = shared.conditions.get(id);
-            self.found(id, &condition.prove(&bound, ctx).unwrap_or_default(), offer.kind, shared, ask, seen)?;
+            self.found((id, condition.generation()), &condition.prove(&bound, ctx).unwrap_or_default(), offer.kind, shared, ask, seen)?;
             if let Some(field) = condition.minds_nulls_of() && let Some((_, table)) = tables.iter().find(|(other, _)| *other == field) {
                 let rows = root_rows(&table.without_nulls(), self.base, &self.rows())?;
                 seen.findings.push(Finding { rows: self.rows(), excluded: RowSet::default(), proven: Some((Fact::NotNull(field), rows)) });

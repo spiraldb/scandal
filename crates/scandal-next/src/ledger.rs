@@ -46,13 +46,25 @@ struct Filter {
     patience: Patience,
 }
 
+impl Filter {
+    fn renew(&mut self, generation: Generation) {
+        if self.patience.renew(generation) {
+            (self.rows, self.rejected, self.nanos) = (0, 0, 0);
+        }
+    }
+}
+
 /// Nanoseconds a row in the last two runs. Whatever disturbs a run makes it longer, and the first
 /// one is always cold, so the lower counts, and nothing does before the second.
 #[derive(Clone, Copy, Default)]
 struct Cost(Option<f64>, Option<f64>);
 
 impl Cost {
-    fn add(&mut self, rows: u64, nanos: u64) { *self = Self(Some(nanos as f64 / rows.max(1) as f64), self.0) }
+    fn add(&mut self, rows: u64, nanos: u64) {
+        if nanos > 0 {
+            *self = Self(Some(nanos as f64 / rows.max(1) as f64), self.0);
+        }
+    }
     fn per_row(&self) -> Option<f64> { Some(self.0?.min(self.1?)) }
 }
 
@@ -76,7 +88,12 @@ impl Patience {
         now
     }
     fn answered(&mut self, useful: bool) {
-        self.futile = if useful { 0 } else { self.futile.saturating_add(1) };
+        if useful {
+            self.futile = 0;
+            self.skip = 0;
+            return;
+        }
+        self.futile = self.futile.saturating_add(1);
         if self.futile >= FUTILE {
             self.skip = 1_u32.checked_shl(self.futile - FUTILE).unwrap_or(MAX_SKIP).min(MAX_SKIP);
         }
@@ -103,10 +120,11 @@ impl Ledger {
         entry.patience.try_now()
     }
 
-    pub fn consulted(&self, condition: ConditionId, kind: Kind, tested: u64, excluded: u64, proven: u64) {
+    pub fn consulted(&self, (condition, generation): (ConditionId, Generation), kind: Kind, tested: u64, excluded: u64, proven: u64) {
         let decided = excluded + proven;
         let mut inner = self.0.lock();
         let entry = inner.evidence.entry((condition, kind)).or_default();
+        if generation != entry.patience.generation { return }
         entry.tested += tested;
         entry.decided += decided;
         entry.excluded += excluded;
@@ -142,12 +160,15 @@ impl Ledger {
     }
 
     /// `rows` were tested, and `evaluated` is how many it took in this form.
-    pub fn filtered(&self, condition: ConditionId, form: Form, evaluated: u64, rows: u64, rejected: u64, nanos: u64) {
+    pub fn filtered(&self, (condition, generation): (ConditionId, Generation), form: Form, evaluated: u64, rows: u64, rejected: u64, nanos: u64) {
         let mut inner = self.0.lock();
+        let Inner { filters, whole, .. } = &mut *inner;
+        let entry = filters.entry(condition).or_default();
+        if generation < entry.patience.generation { return }
+        entry.renew(generation);
         if form == Form::Whole {
-            inner.whole.add(evaluated, nanos);
+            whole.add(evaluated, nanos);
         }
-        let entry = inner.filters.entry(condition).or_default();
         entry.rows += rows;
         entry.rejected += rejected;
         entry.nanos += nanos;
@@ -182,9 +203,7 @@ impl Ledger {
     pub fn pays(&self, condition: &Condition) -> bool {
         let mut inner = self.0.lock();
         let entry = inner.filters.entry(condition.id()).or_default();
-        if entry.patience.renew(condition.generation()) {
-            (entry.rows, entry.rejected, entry.nanos) = (0, 0, 0);
-        }
+        entry.renew(condition.generation());
         entry.patience.try_now()
     }
 
@@ -223,5 +242,46 @@ impl Ledger {
     pub fn bytes_per_row(&self, fields: impl Iterator<Item = usize>) -> Option<f64> {
         let inner = self.0.lock();
         fields.filter_map(|field| inner.leaves.get(&field)).map(|&(bytes, rows)| bytes as f64 / rows.max(1) as f64).reduce(|a, b| a + b)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_with_frozen_clock() {
+        let ledger = Ledger::default();
+        for _ in 0..4 {
+            let form = ledger.form(ConditionId(0), 1, 100000);
+            assert_eq!(form, Form::Survivors);
+            ledger.filtered((ConditionId(0), 0), form, 1, 1, 1, 0);
+        }
+    }
+
+    #[test]
+    fn useful_answer_cancels_backoff() {
+        let mut patience = Patience::default();
+        for _ in 0..FUTILE { patience.answered(false); }
+        patience.answered(true);
+        assert!(patience.try_now());
+    }
+
+    #[test]
+    fn stale_answers_after_renewal() {
+        let ledger = Ledger::default();
+        let id = ConditionId(0);
+        ledger.0.lock().filters.entry(id).or_default().patience.renew(1);
+        for _ in 0..FUTILE { ledger.filtered((id, 0), Form::Whole, 100, 100, 0, 100); }
+        assert!(ledger.0.lock().filters[&id].patience.skip == 0);
+    }
+
+    #[test]
+    fn stale_evidence_after_renewal() {
+        let ledger = Ledger::default();
+        let key = (ConditionId(0), Kind::Values);
+        ledger.0.lock().evidence.entry(key).or_default().patience.renew(1);
+        ledger.consulted((key.0, 0), key.1, 100, 0, 0);
+        assert_eq!(ledger.0.lock().evidence[&key].tested, 0);
     }
 }
