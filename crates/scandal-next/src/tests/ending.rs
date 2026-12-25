@@ -47,11 +47,11 @@ fn a_failure_behind_the_first_batch_is_told_at_once() {
 #[test]
 fn a_task_does_not_wait_for_the_rest_when_one_read_has_failed() {
     let far = |offset| Need::Bytes(Span { object: METADATA, offset, len: 100 });
-    let of = |inputs| structure(vec![Plan::leaf(100, int(), Leaf { layout: 0, part: 0, inputs, likely: smallvec![], codec: plain() })]);
+    let of = |inputs| structure(vec![Plan::leaf(100, Leaf { layout: 0, part: 0, inputs, likely: smallvec![], codec: plain() })]);
     let value = |inputs| Need::Value(Cell::new(inputs, |_| Ok(Step::Ready((), 8))).erase());
     let data = || Need::Bytes(span(0, 0, 100));
     let nested = value(vec![value(vec![far(0)]), far(1 << 30)]);
-    let two = structure(vec![leaf(&plain(), 0, 0, 100), Plan::leaf(100, int(), Leaf { layout: 0, part: 0, inputs: smallvec![far(0)], likely: smallvec![], codec: plain() })]);
+    let two = structure(vec![leaf(&plain(), 0, 0, 100), Plan::leaf(100, Leaf { layout: 0, part: 0, inputs: smallvec![far(0)], likely: smallvec![], codec: plain() })]);
     for (name, plan, columns) in [
         ("two inputs", of(smallvec![data(), far(0)]), 1),
         ("a value", of(smallvec![data(), value(vec![far(0)])]), 1),
@@ -118,7 +118,7 @@ fn values_are_destroyed_outside_the_scan_lock() {
         let seen = Arc::clone(&seen);
         let dictionary = Cell::new(vec![Need::Bytes(Span { object: METADATA, offset: g << 18, len: 1 << 18 })], move |_| Ok(Step::Ready(Dictionary(Arc::clone(&seen)), weight)));
         let inputs = smallvec![Need::Bytes(span(0, g * 100, 100)), Need::Value(dictionary.erase())];
-        structure(vec![Plan::leaf(100, int(), Leaf { layout: 0, part: 0, inputs, likely: smallvec![], codec: plain() })])
+        structure(vec![Plan::leaf(100, Leaf { layout: 0, part: 0, inputs, likely: smallvec![], codec: plain() })])
     }).collect();
     let Rig { scan, workers, .. } = open(concat(groups), Setup { projection: vec![0], memory: 4 * weight, ..Default::default() });
     let scan = Arc::new(scan);

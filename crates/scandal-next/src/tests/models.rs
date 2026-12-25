@@ -13,7 +13,7 @@ use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use crate::plan::{Cell, Codec, Need, Opening, Plan, Run, Shape, Span, Step};
+use crate::plan::{Cell, Codec, Need, Opening, Plan, Run, Span, Step};
 use crate::reads::{Class, Flight, Reads, Urgency, Waiter};
 use crate::resolve::{Request, Slot, Sweep, Until, Wave};
 use crate::scan::{Config, LinkEstimate, Progress, Query, Read, Scan, Wanted, Worker};
@@ -40,9 +40,8 @@ impl World {
 
     fn slot(&self, part: u32) -> Request {
         let span = Span { object: 0, offset: u64::from(part * LEN), len: LEN };
-        let shape = Some(Shape::Leaf(self.codec.leaf(part, span)));
-        let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-        Slot::leaf(&self.reads, &Arc::new(Plan { rows: 4, dtype, shape, evidence: vec![], refine: None, held: vec![] }), None, usize::MAX).0
+        let plan = Plan::leaf(4, self.codec.leaf(part, span));
+        Slot::leaf(&self.reads, &Arc::new(plan), None, usize::MAX).0
     }
 
     /// Asks for a slot without waiting for it.

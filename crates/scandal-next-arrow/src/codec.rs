@@ -7,7 +7,7 @@ use arrow_data::ArrayData;
 use arrow_ipc::CompressionType;
 use arrow_schema::{DataType, FieldRef};
 use lz4_flex::frame::FrameDecoder;
-use scandal_next::plan::{Bound, Cell, Codec, Handles, Plan, Opening, Run, Span, Step};
+use scandal_next::plan::{Bound, Cell, Codec, Handles, ColumnPlan as Plan, Opening, Run, Span, Step};
 use vortex_array::dtype::DType;
 use vortex_array::arrays::{ChunkedArray, DictArray};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};

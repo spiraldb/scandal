@@ -168,7 +168,7 @@ impl CompiledNestedField {
 }
 
 /// Counts physical Parquet leaf columns represented by an Arrow `DataType`.
-pub(crate) fn count_arrow_leaves(dt: &DataType) -> usize {
+pub fn count_arrow_leaves(dt: &DataType) -> usize {
     match dt {
         DataType::Struct(fields) => fields
             .iter()
@@ -375,7 +375,7 @@ fn project_subtree(
 /// Fast-paths clean `session.arrow().from_arrow_array(...)` when no plain `FixedSizeBinary(N) ->
 /// DType::Binary` or pruned-shredded `Variant` overrides are needed, and recursively handles
 /// arbitrary nesting of `FixedSizeBinary(N)`, `Map`, `List`, `FixedSizeList`, `Struct`, and `Variant`.
-pub(crate) fn import_arrow_to_vortex(
+pub fn import_arrow_to_vortex(
     array: ArrowArrayRef,
     arrow_field: &Field,
     target_dtype: &DType,

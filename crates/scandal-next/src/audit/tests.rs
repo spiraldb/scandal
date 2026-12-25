@@ -61,14 +61,19 @@ fn a_continuation_can_share_a_cell_but_not_rename_its_bytes() {
 fn sparse_files_preserve_delete_coordinates_across_refinement() {
     let session = VortexSession::empty();
     let dtype = DType::Struct(StructFields::empty(), Nullability::NonNullable);
-    let group = |row| Plan::structure(2, dtype.clone(), Children::resident(vec![]), None,
-        Some(Cell::ready(RowSet::from_range(row..row + 1))));
+    let group = |row| Plan::group(2, dtype.clone(), Children::resident(vec![]),
+        Some(Cell::ready(RowSet::from_range(row..row + 1)))).unwrap();
     let file = |plan| Cell::ready(Arc::new(plan));
     let directory = Directory::plan(dtype.clone(), vec![file(group(0)), file(group(1))]);
     assert_eq!(audit(&directory, &[], &session).unwrap().len(), 2);
-    let changed = group(0).with_refine(file(group(1)));
-    let error = audit(&changed, &[], &session).unwrap_err();
-    assert!(error.to_string().contains("changed deletes"), "{error}");
+    let changed = group(0).with_refine(file(group(1))).unwrap_err();
+    assert!(changed.to_string().contains("only a leaf"), "{changed}");
+    let values = PrimitiveArray::from_iter([1i32, 2]).into_array();
+    let coarse = Plan::array(2, values.dtype().clone(), Vec::<Span>::new(), move |_| Ok(values.clone()));
+    let values = PrimitiveArray::from_iter([1i32, 3]).into_array();
+    let fine = Plan::array(2, values.dtype().clone(), Vec::<Span>::new(), move |_| Ok(values.clone()));
+    let error = audit(&coarse.with_refine(file(fine)).unwrap(), &[], &session).unwrap_err();
+    assert!(error.to_string().contains("changed row"), "{error}");
     let error = audit(&group(2), &[], &session).unwrap_err();
     assert!(error.to_string().contains("outside group"), "{error}");
 }

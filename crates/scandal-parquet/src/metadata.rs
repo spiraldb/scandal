@@ -143,7 +143,7 @@ pub(crate) fn arrow_field_to_vortex_dtype(
 }
 
 /// Converts a top-level Arrow [`Schema`] into a non-nullable Vortex [`DType::Struct`].
-pub(crate) fn arrow_schema_to_vortex_dtype(
+pub fn arrow_schema_to_vortex_dtype(
     schema: &Schema,
     session: &VortexSession,
 ) -> VortexResult<DType> {

@@ -3,6 +3,11 @@ use crate::condition::{Conditions, ConditionId, NULL_TRIALS};
 use vortex_functions::expr::is_null;
 use vortex_expr::get_item;
 
+fn nullable_leaf(start: u64, rows: u64) -> ColumnPlan {
+    let codec: Arc<dyn ErasedCodec> = Arc::new(Plain { null_zero: true, ..Default::default() });
+    leaf(&codec, 0, start, rows)
+}
+
 fn table(dtype: DType, zone: Zone) -> Cell<ZoneTable> {
     Cell::ready(ZoneTable::from_zones(dtype, [1].into(), &[zone], &mut ExecutionCtx::new(session())).unwrap())
 }
@@ -12,11 +17,11 @@ fn parent_zero_finishes_inner_dictionary() {
     let s = DType::Struct(StructFields::new(["x"].into_iter().collect(), vec![int()]), Nullability::Nullable);
     let zero = table(s.clone(), Zone { null_count: Some(0), ..Default::default() });
     let dict = Cell::ready(PrimitiveArray::from_iter([7_i64]).into_array());
-    let inner = Plan::structure(1, s.clone(), Children::resident(vec![Arc::new(leaf(&plain(), 0, 7, 1))]), None, None)
+    let inner = Plan::structure(1, s.clone(), Children::resident(vec![Arc::new(leaf(&plain(), 0, 7, 1))]), Some(crate::fields::all_valid(1))).unwrap()
         .with_evidence(Evidence::zones(zero))
         .with_evidence(Evidence::Values(Arc::new(move |p| (p == [FieldOrdinal(0)]).then(|| dict.clone()))));
     let dtype = DType::Struct(StructFields::new(["s"].into_iter().collect(), vec![s]), Nullability::NonNullable);
-    let plan = Plan::structure(1, dtype, Children::resident(vec![Arc::new(inner)]), None, None);
+    let plan = Plan::structure(1, dtype, Children::resident(vec![Arc::new(inner)]), None).unwrap();
     let filter = compare(CompareOperator::Gt, get_item("x", col("s")), lit(0_i64));
     let scan = open(plan, Setup { filter: Some(filter), projection: vec![], ..Default::default() });
     let (rows, reads) = pruning::traced(&scan);
@@ -26,12 +31,11 @@ fn parent_zero_finishes_inner_dictionary() {
 #[test]
 fn advice_combines_counts_when_tightening() {
     let dtype = int().as_nullable();
-    let mut a = leaf(&plain(), 0, 7, 1);
-    a.dtype = dtype.clone();
-    a.evidence = vec![Evidence::zones(table(dtype.clone(), Zone { min: Some(7_i64.into()), ..Default::default() })),
-        Evidence::zones(table(dtype.clone(), Zone { null_count: Some(0), ..Default::default() }))];
+    let a = nullable_leaf(7, 1)
+        .with_evidence(Evidence::zones(table(dtype.clone(), Zone { min: Some(7_i64.into()), ..Default::default() })))
+        .with_evidence(Evidence::zones(table(dtype.clone(), Zone { null_count: Some(0), ..Default::default() })));
     let dtype = DType::Struct(StructFields::new(["a"].into_iter().collect(), vec![dtype]), Nullability::NonNullable);
-    let plan = Plan::structure(1, dtype, Children::resident(vec![Arc::new(a)]), None, None);
+    let plan = Plan::structure(1, dtype, Children::resident(vec![Arc::new(a)]), None).unwrap();
     let bound = Arc::new(AtomicI64::new(10));
     let live = Arc::clone(&bound);
     let lt = dynamic(CompareOperator::Lt, move || Some(live.load(SeqCst).into()), int(), true, col("a"));
@@ -48,9 +52,9 @@ fn joint_zones_across_struct_and_field() {
         let min = table(int(), Zone { min: Some(2_i64.into()), ..Default::default() });
         let max = table(int(), Zone { upper: Some(InclusiveUpper(1_i64.into())), ..Default::default() });
         let mut b = leaf(&plain(), 1, 1, 1);
-        if !both { b.evidence = own(max.clone()) }
+        if !both { b = b.with_evidence(Evidence::zones(max.clone())) }
         let mut plan = structure(vec![leaf(&plain(), 0, 2, 1), b]);
-        plan.evidence = evidence(if both { vec![(0, min), (1, max)] } else { vec![(0, min)] });
+        plan = plan.with_evidence(evidence(if both { vec![(0, min), (1, max)] } else { vec![(0, min)] }));
         let filter = compare(CompareOperator::Lt, col("a"), col("b"));
         let scan = open(plan, Setup { filter: Some(filter), projection: vec![], ..Default::default() });
         let (rows, reads) = pruning::traced(&scan);
@@ -78,12 +82,9 @@ fn unknown_coverage_cannot_earn_exact_credit() {
     let dtype = int().as_nullable();
     let count = Zone { null_count: Some(0), ..Default::default() };
     let table = ZoneTable::from_zones(dtype.clone(), [751].into(), &[count], &mut ExecutionCtx::new(session())).unwrap();
-    let mut a = leaf(&plain(), 0, 0, 751);
-    a.dtype = dtype.clone();
-    a.evidence = own(Cell::ready(table));
-    let mut group = structure(vec![a]);
-    group.dtype = DType::Struct(StructFields::new(["a"].into_iter().collect(), vec![dtype]), Nullability::NonNullable);
-    let dict = Cell::ready(PrimitiveArray::from_iter(0..751_i64).into_array());
+    let a = nullable_leaf(1, 751).with_evidence(Evidence::zones(Cell::ready(table)));
+    let group = structure(vec![a]);
+    let dict = Cell::ready(PrimitiveArray::from_iter(1..=751_i64).into_array());
     let plan = concat(vec![group]).with_evidence(Evidence::Values(Arc::new(move |p| (p == [FieldOrdinal(0)]).then(|| dict.clone()))));
     let scan = open(plan, Setup { filter: Some(lt(col("a"), 800)), projection: vec![], ..Default::default() });
     assert_eq!(run(&scan).len(), 751);
@@ -92,15 +93,12 @@ fn unknown_coverage_cannot_earn_exact_credit() {
 
 #[test]
 fn known_valid_dictionary_needs_no_null_trial() {
-    let mut a = leaf(&plain(), 0, 7, 1);
-    a.dtype = int().as_nullable();
-    let mut group = structure(vec![a]);
-    group.dtype = DType::Struct(StructFields::new(["a"].into_iter().collect(), vec![int().as_nullable()]), Nullability::NonNullable);
+    let group = structure(vec![nullable_leaf(7, 1)]);
     let dict = Cell::ready(PrimitiveArray::from_iter([7_i64]).into_array());
-    group.evidence.push(Evidence::Values(Arc::new(move |p| (p == [FieldOrdinal(0)]).then(|| dict.clone()))));
+    let group = group.with_evidence(Evidence::Values(Arc::new(move |p| (p == [FieldOrdinal(0)]).then(|| dict.clone()))));
     let mut plan = concat(vec![group]);
     let count = Zone { null_count: Some(0), ..Default::default() };
-    plan.evidence = evidence(vec![(0, table(int().as_nullable(), count))]);
+    plan = plan.with_evidence(evidence(vec![(0, table(int().as_nullable(), count))]));
     NULL_TRIALS.set(0);
     let scan = open(plan, Setup { filter: Some(lt(col("a"), 8)), projection: vec![], ..Default::default() });
     assert_eq!(pruning::traced(&scan), (vec![vec![]], vec![]));
@@ -110,7 +108,7 @@ fn known_valid_dictionary_needs_no_null_trial() {
 fn nested_parent(under_concat: bool) -> Rig {
     let s = DType::Struct(StructFields::new(["x"].into_iter().collect(), vec![int()]), Nullability::Nullable);
     let zero = table(s.clone(), Zone { null_count: Some(0), ..Default::default() });
-    let mut inner = Plan::structure(1, s.clone(), Children::resident(vec![Arc::new(leaf(&plain(), 0, 7, 1))]), None, None)
+    let mut inner = Plan::structure(1, s.clone(), Children::resident(vec![Arc::new(leaf(&plain(), 0, 7, 1))]), Some(crate::fields::all_valid(1))).unwrap()
         .with_evidence(Evidence::zones(zero));
     if under_concat {
         let dict = Cell::ready(PrimitiveArray::from_iter([7_i64]).into_array());
@@ -119,7 +117,7 @@ fn nested_parent(under_concat: bool) -> Rig {
         inner = inner.with_evidence(Evidence::zones(Cell::read(span(METADATA as usize, 0, 1), |_| unreachable!())));
     }
     let dtype = DType::Struct(StructFields::new(["s"].into_iter().collect(), vec![s]), Nullability::NonNullable);
-    let plan = Plan::structure(1, dtype, Children::resident(vec![Arc::new(inner)]), None, None);
+    let plan = Plan::structure(1, dtype, Children::resident(vec![Arc::new(inner)]), None).unwrap();
     let filter = compare(CompareOperator::Gt, get_item("x", col("s")), lit(0_i64));
     open(plan, Setup { filter: Some(filter), projection: vec![], ..Default::default() })
 }
@@ -150,7 +148,7 @@ fn review_weaker_table_does_not_hide_a_bound() {
         let a = leaf(&plain(), 0, 2, 1).with_evidence(Evidence::zones(min));
         let b = leaf(&plain(), 1, 1, 1).with_evidence(Evidence::zones(max));
         let mut plan = structure(vec![a, b]);
-        plan.evidence = evidence(vec![(0, table(int(), Zone { null_count: Some(0), ..Default::default() }))]);
+        plan = plan.with_evidence(evidence(vec![(0, table(int(), Zone { null_count: Some(0), ..Default::default() }))]));
         let filter = compare(CompareOperator::Lt, col("a"), col("b"));
         let scan = open(plan, Setup { filter: Some(filter), projection: vec![], ..Default::default() });
         let (rows, reads) = pruning::traced(&scan);
@@ -203,7 +201,7 @@ fn review_complementary_minima() {
     let a = leaf(&plain(), 0, 2, 2).with_evidence(Evidence::zones(make([min.clone(), Zone::default()])));
     let b = leaf(&plain(), 1, 0, 2).with_evidence(Evidence::zones(make([max.clone(), max])));
     let mut plan = structure(vec![a, b]);
-    plan.evidence = evidence(vec![(0, make([Zone::default(), min]))]);
+    plan = plan.with_evidence(evidence(vec![(0, make([Zone::default(), min]))]));
     let filter = compare(CompareOperator::Lt, col("a"), col("b"));
     let scan = open(plan, Setup { filter: Some(filter), projection: vec![], ..Default::default() });
     assert_eq!(pruning::traced(&scan), (vec![], vec![]));
@@ -220,7 +218,7 @@ fn review_tightening_uses_the_latest_group_once() {
     let a = leaf(&plain(), 0, 2, 1).with_evidence(Evidence::zones(table(int(), min)));
     let b = leaf(&plain(), 1, 1, 1).with_evidence(Evidence::zones(max));
     let mut plan = structure(vec![a, b]);
-    plan.evidence = evidence(vec![(0, table(int(), Zone { null_count: Some(0), ..Default::default() }))]);
+    plan = plan.with_evidence(evidence(vec![(0, table(int(), Zone { null_count: Some(0), ..Default::default() }))]));
     let bound = Arc::new(AtomicI64::new(10));
     let live = Arc::clone(&bound);
     let lt = dynamic(CompareOperator::Lt, move || Some(live.load(SeqCst).into()), int(), true, col("a"));

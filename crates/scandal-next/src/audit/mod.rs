@@ -5,7 +5,7 @@ use std::sync::Arc;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::kernel::RowSet;
 use vortex_array::arrays::{ChunkedArray, StructArray};
-use vortex_array::dtype::{DType, Nullability};
+use vortex_array::dtype::DType;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex_buffer::ByteBuffer;
@@ -39,7 +39,7 @@ struct Audit<'a> {
     // Retain the allocation as long as its address is a key.
     cells: FxHashMap<*const (), (Arc<dyn AnyCell>, Value, Vec<Need>)>,
     opening: FxHashSet<*const ()>,
-    ancestors: FxHashSet<*const Plan>,
+    ancestors: FxHashSet<*const ()>,
 }
 
 struct Rows {
@@ -74,7 +74,7 @@ impl<'a> Audit<'a> {
     }
 
     fn table(&mut self, plan: &Plan) -> VortexResult<ArrayRef> {
-        let rows = self.walk(plan, true)?;
+        let rows = self.walk(plan)?;
         if rows.deleted.is_empty() { return Ok(rows.array) }
         rows.array.filter(Mask::from_iter(rows.addresses.iter().map(|&r| !rows.deleted.contains(r))))
     }
@@ -161,79 +161,68 @@ impl<'a> Audit<'a> {
         }
     }
 
-    fn walk(&mut self, plan: &Plan, table: bool) -> VortexResult<Rows> {
-        vortex_ensure!(self.ancestors.insert(plan), "cyclic plan");
-        for held in &plan.held { self.cell(held)?; }
-        let fine = if let Some(cell) = &plan.refine {
-            let child = self.get(cell)?;
-            vortex_ensure!(child.dtype == plan.dtype, "refinement changed type");
-            vortex_ensure!(child.rows == plan.rows || table && plan.shape.is_none() && child.rows < plan.rows,
-                "refinement changed extent from {} to {}", plan.rows, child.rows);
-            Some(self.walk(&child, table)?)
-        } else { None };
-        let rows = if let Some(shape) = &plan.shape {
-            let coarse = self.decode(plan, shape, table)?;
-            if let Some(fine) = fine { coarse.compare(&fine, &mut self.ctx)?; }
-            coarse
-        } else {
-            fine.ok_or_else(|| vortex_err!("unopened plan without refinement"))?
-        };
-        vortex_ensure!(rows.array.dtype() == &plan.dtype, "decoded {} for {}", rows.array.dtype(), plan.dtype);
-        if !plan.evidence.is_empty() {
+    fn walk<const R: bool>(&mut self, plan: &Plan<R>) -> VortexResult<Rows> {
+        let id = std::ptr::from_ref(plan).cast();
+        vortex_ensure!(self.ancestors.insert(id), "cyclic plan");
+        for held in plan.held() { self.cell(held)?; }
+        let rows = self.decode(plan)?;
+        vortex_ensure!(rows.array.dtype() == plan.dtype(), "decoded {} for {}", rows.array.dtype(), plan.dtype());
+        if !plan.evidence().is_empty() {
             self.evidence(plan, &rows, &rows.array, &mut vec![])?;
         }
-        self.ancestors.remove(&(plan as *const Plan));
+        self.ancestors.remove(&id);
         Ok(rows)
     }
 
-    fn decode(&mut self, plan: &Plan, shape: &Shape, table: bool) -> VortexResult<Rows> {
-        match shape {
-            Shape::Leaf(leaf) => {
-                let (opened, _) = self.run(leaf.inputs(), &leaf.likely, |args| leaf.open(args))?;
-                let piece = Piece { opened, rows: 0..plan.rows, mask: Mask::new_true(plan.rows.try_into()?) };
-                let array = leaf.codec().decode_erased(&[piece], &mut self.ctx)?;
-                vortex_ensure!(array.len() as u64 == plan.rows, "decoded {} rows for {}", array.len(), plan.rows);
-                Ok(Rows::dense(array.execute::<Canonical>(&mut self.ctx)?.into_array()))
+    fn decode<const R: bool>(&mut self, plan: &Plan<R>) -> VortexResult<Rows> {
+        match plan.shape() {
+            Shape::Unopened(cell) => {
+                let child = plan.refined((*self.get(cell)?).clone())?;
+                self.walk(&child)
             }
-            Shape::Concat { row_ends, children } => {
+            Shape::Leaf(leaf, refine) => {
+                let (opened, _) = self.run(leaf.inputs(), &leaf.likely, |args| leaf.open(args))?;
+                let piece = Piece { opened, rows: 0..plan.rows(), mask: Mask::new_true(plan.rows().try_into()?) };
+                let array = leaf.codec().decode_erased(&[piece], &mut self.ctx)?;
+                vortex_ensure!(array.len() as u64 == plan.rows(), "decoded {} rows for {}", array.len(), plan.rows());
+                let rows = Rows::dense(array.execute::<Canonical>(&mut self.ctx)?.into_array());
+                if let Some(cell) = refine {
+                    let child = plan.refined((*self.get(cell)?).clone())?;
+                    rows.compare(&self.walk(&child)?, &mut self.ctx)?;
+                }
+                Ok(rows)
+            }
+            Shape::Concat { row_ends, .. } => {
                 let (mut arrays, mut addresses, mut deleted) = (vec![], vec![], RowSet::default());
                 let mut start = 0;
                 for (i, &end) in row_ends.iter().enumerate() {
-                    let child = children.get(i)?;
-                    vortex_ensure!(child.dtype == plan.dtype && end.checked_sub(start) == Some(child.rows),
-                        "concat child {i} disagrees with parent");
-                    let part = self.walk(&child, table).map_err(|e| e.with_context(format!("child {i}")))?;
+                    let child = plan.get(i)?;
+                    let part = self.walk(&child).map_err(|e| e.with_context(format!("child {i}")))?;
                     arrays.push(part.array);
                     addresses.extend(part.addresses.into_iter().map(|r| start + r));
                     deleted = deleted.union(&part.deleted.shifted_forward(start)?);
                     start = end;
                 }
-                vortex_ensure!(start == plan.rows, "concat extent mismatch");
-                let array = ChunkedArray::try_new(arrays, plan.dtype.clone())?.into_array();
+                vortex_ensure!(start == plan.rows(), "concat extent mismatch");
+                let array = ChunkedArray::try_new(arrays, plan.dtype().clone())?.into_array();
                 Ok(Rows { array, addresses, deleted })
             }
             Shape::Struct { validity, deletes, .. } => {
-                let DType::Struct(schema, nullable) = &plan.dtype else { return Err(vortex_err!("expected struct")) };
+                let DType::Struct(schema, _) = plan.dtype() else { return Err(vortex_err!("expected struct")) };
                 let mut columns = vec![];
                 for i in 0..schema.names().len() {
                     let field = plan.field(i)?;
-                    columns.push(self.walk(&field, false).map_err(|e| e.with_context(format!("field {i}")))?.array);
+                    columns.push(self.walk(&field).map_err(|e| e.with_context(format!("field {i}")))?.array);
                 }
                 let validity = match validity {
-                    Some(bits) => {
-                        vortex_ensure!(bits.rows == plan.rows && bits.dtype == DType::Bool(Nullability::NonNullable),
-                            "invalid struct validity");
-                        Validity::Array(self.walk(bits, false)?.array)
-                    }
-                    None if *nullable == Nullability::Nullable => Validity::AllValid,
+                    Some(bits) => Validity::Array(self.walk(bits)?.array),
                     None => Validity::NonNullable,
                 };
-                let array = StructArray::try_new(schema.names().clone(), columns, plan.rows.try_into()?, validity)?;
+                let array = StructArray::try_new(schema.names().clone(), columns, plan.rows().try_into()?, validity)?;
                 let mut rows = Rows::dense(array.into_array());
                 if let Some(cell) = deletes {
-                    vortex_ensure!(table, "deletes below a field");
                     rows.deleted = (*self.get(cell)?).clone();
-                    vortex_ensure!(rows.deleted.bounds().is_none_or(|b| b.end <= plan.rows), "delete outside group");
+                    vortex_ensure!(rows.deleted.bounds().is_none_or(|b| b.end <= plan.rows()), "delete outside group");
                 }
                 Ok(rows)
             }

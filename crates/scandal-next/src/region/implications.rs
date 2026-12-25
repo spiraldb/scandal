@@ -37,7 +37,7 @@ fn implication_model() -> VortexResult<()> {
         let filter = expr.bind(&dtype)?;
         let conditions = Conditions::compile(&dtype, Some(&filter), &[], &session)?;
         let condition = conditions.get(ConditionId(0));
-        let path = &condition.fields()[0];
+        let path = condition.fields().next().unwrap();
         for a in 0..5 {
             for b in 0..5 {
                 for extra in 0..8 {
@@ -172,10 +172,10 @@ fn stalled(extra: bool, order: [u32; 3], dictionary: bool, direct: bool) {
     }
     let exact = |v: i64| Zone { min: Some(v.into()), upper: Some(InclusiveUpper(v.into())), null_count: Some(0), ..Default::default() };
     let b = column(5).with_evidence(table(3, [exact(1), exact(-1)]));
-    let wrap = |p| if direct { Arc::new(p) } else { Arc::new(Plan::concat(int.clone(), vec![2].into(), Children::resident(vec![Arc::new(p)]))) };
+    let wrap = |p| if direct { Arc::new(p) } else { Arc::new(Plan::concat(int.clone(), vec![Arc::new(p)]).unwrap()) };
     let passes = |name| compare_with_mode(CompareOperator::Gte, CompareMode::TOTAL_ORDER, col(name), lit(0_i64));
     let filter = Some(and(passes("a"), passes("b")).bind(&dtype).unwrap());
-    let plan = Plan::structure(2, dtype, Children::resident(vec![wrap(a), wrap(b)]), None, None);
+    let plan = Plan::structure(2, dtype, Children::resident(vec![wrap(a), wrap(b)]), None).unwrap();
     let query = Query { filter, projection: vec![], ordered: true, wanted: Wanted::All };
     let scan = Scan::open(Arc::new(plan), query, Config::new(session)).unwrap();
     let mut worker = scan.worker();
@@ -238,7 +238,7 @@ fn rejected_stretches_drop_every_rule() -> VortexResult<()> {
                 let fields = (0..columns).map(|field| {
                     let ty = int.clone();
                     let bounds = bounds.clone();
-                    let children = Children::new(move |i| {
+                    let children = move |i| {
                         let span = Span { object: field as u32, offset: i as u64 * 16, len: 16 };
                         let leaf = Plan::unopened(2, ty.clone(), Cell::read(span, |_| unreachable!()));
                         let source = if field + 1 == columns {
@@ -247,10 +247,10 @@ fn rejected_stretches_drop_every_rule() -> VortexResult<()> {
                             Evidence::zones(Cell::ready(bounds.clone()))
                         };
                         Ok(Arc::new(leaf.with_evidence(source)))
-                    });
-                    Arc::new(Plan::concat(int.clone(), Arc::clone(&ends), children))
+                    };
+                    Arc::new(Plan::lazy(int.clone(), Arc::clone(&ends), children).unwrap())
                 }).collect();
-                let plan = Plan::structure(2 * pages, dtype.clone(), Children::resident(fields), None, None);
+                let plan = Plan::structure(2 * pages, dtype.clone(), Children::resident(fields), None).unwrap();
                 let query = Query { filter: Some(filter.clone()), projection: vec![], ordered: true, wanted: Wanted::All };
                 let scan = Scan::open(Arc::new(plan), query, Config::new(session.clone()))?;
                 let mut worker = scan.worker();
@@ -300,7 +300,7 @@ fn last_open_row_leaves_its_sibling_without_a_rule() -> VortexResult<()> {
     for (i, (ty, zones)) in [(a, [first, positive]), (b, [Zone::default(), last])].into_iter().enumerate() {
         let table = ZoneTable::from_zones(ty, [1, 2].into(), &zones, &mut ctx)?;
         let condition = conditions.get(ConditionId(i as u32));
-        let proof = condition.prove(0..2, &[(&condition.fields()[0], &table)], &mut ctx)?;
+        let proof = condition.prove(0..2, &[(condition.fields().next().unwrap(), &table)], &mut ctx)?;
         region.rows.learn(&proof, Kind::ColumnZones, true, None, &ledger);
         assert_eq!(region.rows.parts[0].pending.len(), 1 - i);
         if i == 0 {

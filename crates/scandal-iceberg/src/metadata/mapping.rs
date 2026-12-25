@@ -84,7 +84,7 @@ impl NameMapping {
         Some(&self.names.get(name)?.children)
     }
 
-    pub(crate) fn physical_ids(
+    pub fn physical_ids(
         mapping: Option<&Self>,
         dtype: &DType,
         embedded: Option<Vec<Option<i32>>>,

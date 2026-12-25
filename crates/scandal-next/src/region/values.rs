@@ -89,23 +89,19 @@ impl Region {
         self.columns.iter().filter(|c| fields.contains(&c.field)).map(of).reduce(|a, b| a.intersect(&b)).unwrap_or_else(|| open.clone())
     }
 
-    pub fn values(&mut self, fields: &[usize], rows: &RowSet, all: bool, ctx: &mut ExecutionCtx) -> VortexResult<Vec<(usize, ArrayRef)>> {
-        fields.iter().map(|&field| {
-            let c = self.columns.iter_mut().find(|c| c.field == field).ok_or_else(|| vortex_err!("column {field} was not demanded"))?;
-            let array = match &mut c.decoded {
-                Some(d) if all => { d.keep(rows, ctx)?; d.array.clone() }
-                Some(d) => d.array.filter(d.rows.subset_positional_mask(rows))?,
-                None => {
-                    let array = c.decode(&self.rows.span, rows, ctx)?;
-                    if all {
-                        c.decoded = Some(Decoded { rows: rows.clone(), array: array.clone() });
-                        Slot::release(c.leaves.drain(..).map(|leaf| leaf.slot));
-                    }
-                    array
-                }
-            };
-            Ok((field, array))
-        }).collect()
+    pub fn value(&mut self, field: usize, rows: &RowSet, all: bool, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let c = self.columns.iter_mut().find(|c| c.field == field).ok_or_else(|| vortex_err!("column {field} was not demanded"))?;
+        if let Some(d) = &mut c.decoded {
+            if !all { return d.array.filter(d.rows.subset_positional_mask(rows)) }
+            d.keep(rows, ctx)?;
+            return Ok(d.array.clone())
+        }
+        let array = c.decode(&self.rows.span, rows, ctx)?;
+        if all {
+            c.decoded = Some(Decoded { rows: rows.clone(), array: array.clone() });
+            Slot::release(c.leaves.drain(..).map(|leaf| leaf.slot));
+        }
+        Ok(array)
     }
 }
 

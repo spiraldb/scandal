@@ -1,0 +1,17 @@
+# The owner's design
+
+Every design and review is checked against this page first. A design may say what a line costs. It may not drop, weaken or replace one: that is a question for the owner.
+
+| Requirement | In their words |
+| --- | --- |
+| Everything fetched or decoded has a key | "idempotency keys for byte ranges and decode work to allow for reuse" |
+| Formats work out keys and scopes, the engine drops by scope | "I'm ok with formats working out the keys. And also scopes, so engine can drop cached values." |
+| Formats are fully declarative | "you're still making sure this is fully declarative right"; "the entire point is for scandal to do that" (orchestration); "Format APIs should be very simple" |
+| Explore just enough to feed I/O, I/O just enough to feed work | "we explore just enough to keep I/O fed, and I/O is just enough work so we never stall waiting for I/O, but not so far ahead that we do work we may have realised we didn't need" |
+| Workers choose by queue lengths and drain speeds | "workers being adaptive to queue lengths and drain speeds"; "keep queue sizes small but always populated" |
+| Roles are steady, and I/O is one of them | "2 I/O workers, 1 frontier worker, 8 CPU workers for example [...] steady state like this to minimize work stealing and contention" |
+| One lattice of evidence prunes rows, with costs | "Evidence lattice covering all forms of row selection / exclusion in a weighted cost model"; reorders predicates, drops useless zone statistics |
+| Explicit states, no futures in the core | "The state machines become too implicit and hide the different frontiers?" |
+| Mistakes are impossible to write | "the API design and architecture itself prevents bugs" |
+| Surprising results mean a wrong model | "probably indicative of underlying problems" |
+| Common formats and queries first | "Can we focus on happy paths for now?" |

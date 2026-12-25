@@ -1,9 +1,14 @@
 //! Runs one scan on the current engine, the new one, or parquet-rs, and says what it cost.
-//! The file name says which format it is: `.vortex`, `.duckdb`, or else Parquet. `--table` is for DuckDB and is
+//! The file name says which format it is: `.vortex`, `.lance`, `.duckdb`, or else Parquet. `--table` is for DuckDB and is
 //! `lineitem` if left out.
 //!
 //! `compare FILE CASE [--table NAME] [--engine old|new|both|arrow] [--workers N] [--io N] [--reps N] [--check] [--trace]`
 
+//! Add `--store MB_PER_SECOND [--requests N] [--seed N]` for local object-store simulation.
+
+mod store;
+#[cfg(feature = "heap")]
+mod heap;
 mod host;
 mod new;
 mod old;
@@ -20,6 +25,7 @@ use arrow_array::cast::AsArray;
 use arrow_row::{RowConverter, SortField};
 use arrow_schema::{DataType, Field};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use rustix::time::{ClockId, clock_gettime};
 use scandal::compile::apply_bound_rebound;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, StructArray};
@@ -31,6 +37,11 @@ use vortex_session::VortexSession;
 use crate::host::{Disk, Format, Job, Pool, run};
 use crate::queries::Case;
 
+fn cpu_ms() -> f64 {
+    let t = clock_gettime(ClockId::ProcessCPUTime);
+    t.tv_sec as f64 * 1e3 + t.tv_nsec as f64 * 1e-6
+}
+
 struct Args {
     file: String,
     format: Format,
@@ -38,6 +49,9 @@ struct Args {
     pool: Pool,
     check: bool,
     trace: bool,
+    rate: Option<usize>,
+    requests: usize,
+    seed: usize,
 }
 
 /// A row multiset in any order: rows, then two sums of row hashes.
@@ -76,7 +90,11 @@ fn measured<J: Job>(
     rows: &Fingerprint,
     batches: &[AtomicU64; 2],
 ) -> VortexResult<J> {
+    let start = disk.trace.then(cpu_ms);
     let job = open()?;
+    if let Some(start) = start {
+        eprintln!("open_cpu_ms={:.3}", cpu_ms() - start);
+    }
     run(&job, disk, &args.pool, || session.create_execution_ctx(), |array, ctx| {
         // Both engines may hand out encoded columns, so neither is done until they are canonical.
         let len = array.len() as u64;
@@ -127,9 +145,18 @@ fn once(case: &Case, args: &Args, engine: &str, session: &VortexSession) -> Vort
             }
         }
     }
-    let disk = Disk { file, len, format: args.format.clone(), trace: args.trace, reads: 0.into(), bytes: 0.into() };
+    let remote = args.rate.map(|rate| {
+        store::Remote::new(&args.file, rate, args.requests, args.seed as u64, args.trace)
+    }).transpose()?;
+    if args.trace && remote.is_some() {
+        eprintln!("scan {engine} {}", args.seed);
+    }
+    let disk = Disk { remote, file, len, format: args.format.clone(), trace: args.trace, reads: 0.into(), bytes: 0.into() };
     let rows = Fingerprint::default();
     let batches = <[AtomicU64; 2]>::default();
+    #[cfg(feature = "heap")]
+    let base = heap::begin();
+    let cpu = cpu_ms();
     let start = Instant::now();
     let mut extra = String::new();
     match engine {
@@ -140,14 +167,23 @@ fn once(case: &Case, args: &Args, engine: &str, session: &VortexSession) -> Vort
         }
         _ => arrow(case, args, session, &rows)?,
     }
+    if let Some(remote) = &disk.remote { remote.drain() }
     let ms = start.elapsed().as_secs_f64() * 1e3;
+    let cpu = cpu_ms() - cpu;
+    #[cfg(feature = "heap")]
+    println!("peak={}", heap::peak(base));
     let [n, a, b] = rows.0.map(AtomicU64::into_inner);
     let [batches, largest] = batches.map(AtomicU64::into_inner);
-    let (reads, bytes) = (disk.reads.into_inner(), disk.bytes.into_inner());
+    let (reads, bytes, store_stats) = if let Some(remote) = &disk.remote {
+        let (reads, bytes, peak) = remote.store.counts();
+        (reads, bytes, format!(" peak={peak} seed={}", args.seed))
+    } else {
+        (disk.reads.into_inner(), disk.bytes.into_inner(), String::new())
+    };
     if args.trace {
         eprintln!("{extra}");
     }
-    println!("{:12} {engine:5} rows={n} reads={reads} bytes={bytes} ms={ms:.2} hash={a:016x}{b:016x} batches={batches} largest={largest}", case.name);
+    println!("{:12} {engine:5} rows={n} reads={reads} bytes={bytes} ms={ms:.2} hash={a:016x}{b:016x} batches={batches} largest={largest}{store_stats} cpu_ms={cpu:.3}", case.name);
     Ok(ms)
 }
 
@@ -157,15 +193,19 @@ fn main() -> VortexResult<()> {
     let (file, name) = (next()?, next()?);
     let format = match file.rsplit('.').next() {
         Some("vortex") => Format::Vortex,
+        Some("lance") => Format::Lance,
         Some("duckdb") => Format::DuckDb { table: "lineitem".into() },
         _ => Format::Parquet,
     };
     let mut args =
-        Args { file, format, engine: "both".into(), pool: Pool { workers: 1, io: 0 }, check: false, trace: false };
+        Args { file, format, engine: "both".into(), pool: Pool { workers: 1, io: 0 }, check: false, trace: false, rate: None, requests: 128, seed: 0 };
     let mut reps = 1;
     while let Some(word) = words.next() {
         let mut number = || words.next().and_then(|n| n.parse().ok()).ok_or_else(|| vortex_err!("{word} needs a number"));
         match word.as_str() {
+            "--store" => args.rate = Some(number()?),
+            "--requests" => args.requests = number()?,
+            "--seed" => args.seed = number()?,
             "--workers" => args.pool.workers = number()?,
             "--io" => args.pool.io = number()?,
             "--reps" => reps = number()?,
@@ -179,6 +219,17 @@ fn main() -> VortexResult<()> {
             _ => return Err(vortex_err!("unknown argument {word}")),
         }
     }
+    if let Some(rate) = args.rate {
+        if !(1000..=3000).contains(&rate) || args.requests == 0 || args.pool.io != 0 || args.pool.workers == 0
+            || !matches!(args.engine.as_str(), "old" | "new" | "both" | "new,old" | "old,new") {
+            return Err(vortex_err!("--store needs 1000..3000 MB/s, positive requests and workers, old/new and no --io"));
+        }
+    }
+    let runtime = if matches!(args.format, Format::Lance) && args.engine != "new" {
+        Some(tokio::runtime::Builder::new_multi_thread().worker_threads(args.pool.workers).enable_all().build()?)
+    } else {
+        None
+    };
     let session = scandal::session::new_scan_session();
     vortex_file::register_default_encodings(&session);
     if args.engine.split(',').any(|e| e == "arrow") && !matches!(args.format, Format::Parquet) {
@@ -189,8 +240,11 @@ fn main() -> VortexResult<()> {
         for rep in 0..reps {
             // Alternate, so that neither engine always runs on the other's warm allocator.
             for i in 0..engines.len() {
-                once(case, &args, engines[(i + rep) % engines.len()], &session)?;
+                let engine = engines[(i + rep) % engines.len()];
+                let _entered = runtime.as_ref().filter(|_| engine == "old").map(|rt| rt.enter());
+                once(case, &args, engine, &session)?;
             }
+            args.seed = args.seed.wrapping_add(1);
         }
     }
     Ok(())

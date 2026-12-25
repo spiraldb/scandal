@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{Result, Statistics, internal_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -109,7 +108,7 @@ impl NextExec {
         let mut advice = vec![];
         for filter in &self.dynamic {
             let bound = convert_dynamic_filter_to_vortex(filter, &self.projection, &table.schema, &self.schema, &table.session);
-            if let Some(bound) = PushedPredicate::bind_conjunction(bound.as_slice(), &table.plan.dtype)? {
+            if let Some(bound) = PushedPredicate::bind_conjunction(bound.as_slice(), table.plan.dtype())? {
                 // Whoever owns it does without the help if the scan cannot use it safely.
                 advice.extend(Advice::new(bound).ok());
             }
@@ -120,7 +119,7 @@ impl NextExec {
             None => Wanted::Candidates(advice),
         };
         let query = Query {
-            filter: PushedPredicate::bind_conjunction(&self.filters, &table.plan.dtype)?,
+            filter: PushedPredicate::bind_conjunction(&self.filters, table.plan.dtype())?,
             projection: self.projection.iter().map(|field| FieldOrdinal(*field).into()).collect(),
             ordered: false,
             wanted,
@@ -186,7 +185,7 @@ impl ExecutionPlan for NextExec {
     fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> { Ok(Arc::new(self.fresh())) }
 
     fn repartitioned(&self, target: usize, _: &ConfigOptions) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        let partitions = Self::useful_partitions(self.table.0.plan.rows, target);
+        let partitions = Self::useful_partitions(self.table.0.plan.rows(), target);
         if partitions == self.partitions() {
             return Ok(None);
         }
@@ -226,18 +225,12 @@ impl ExecutionPlan for NextExec {
     }
 
     fn statistics_from_inputs(&self, _: &[Arc<Statistics>], args: &StatisticsArgs) -> Result<Arc<Statistics>> {
-        let mut statistics = Statistics::new_unknown(&self.schema);
         // How rows fall to partitions is decided at run time.
-        if args.partition().is_none() {
-            let rows = usize::try_from(self.table.0.plan.rows).unwrap_or(usize::MAX);
-            let rows = self.limit.map_or(rows, |limit| limit.min(rows));
-            statistics.num_rows = match self.filters.len() {
-                0 if self.dynamic.is_empty() => Precision::Exact(rows),
-                0 => Precision::Inexact(rows),
-                // What DataFusion expects of a filter that it cannot analyze.
-                _ => Precision::Inexact(rows.div_ceil(5)),
-            };
-        }
+        let statistics = if args.partition().is_some() {
+            Statistics::new_unknown(&self.schema)
+        } else {
+            self.table.statistics(&self.projection, &self.schema, !self.filters.is_empty(), !self.dynamic.is_empty(), self.limit)
+        };
         Ok(Arc::new(statistics))
     }
 

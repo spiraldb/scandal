@@ -144,7 +144,7 @@ fn slice(file: &Bytes, span: Span) -> ByteBuffer {
 }
 
 /// Runs to the end on one of two workers, with reads that complete in any order.
-fn drive(rng: &mut Rng, scan: &Scan, files: &[Bytes]) -> VortexResult<Vec<Batch>> {
+fn drive(mut observe: impl FnMut(Span), rng: &mut Rng, scan: &Scan, files: &[Bytes]) -> VortexResult<Vec<Batch>> {
     let (mut worker, _unused) = (scan.worker(), scan.worker());
     let (mut batches, mut flying) = (vec![], vec![]);
     loop {
@@ -159,6 +159,7 @@ fn drive(rng: &mut Rng, scan: &Scan, files: &[Bytes]) -> VortexResult<Vec<Batch>
         assert!(!idle || !flying.is_empty(), "idle with nothing in flight");
         while !flying.is_empty() && (idle || rng.below(3) == 0) {
             let read = flying.swap_remove(rng.below(flying.len()));
+            observe(read.span());
             let bytes = slice(&files[read.span().object as usize], read.span());
             read.complete(0, Ok(bytes));
             idle = false;
@@ -189,15 +190,19 @@ pub fn scan_paths(
     session: &VortexSession,
 ) -> VortexResult<(Vec<vortex_array::ArrayRef>, Stats)> {
     let plan = load(rng, open, file, session)?;
-    let (batches, stats) = run(rng, plan, std::slice::from_ref(file), filter, projection, Wanted::All, session)?;
+    let (batches, stats) = run(|_| {}, rng, plan, std::slice::from_ref(file), filter, projection, Wanted::All, session)?;
     Ok((batches.into_iter().map(|batch| batch.array).collect(), stats))
 }
 
 fn load(rng: &mut Rng, open: Open, file: &Bytes, session: &VortexSession) -> VortexResult<Arc<Plan>> {
     let root = open(0, file.len() as u64, session);
-    let loading = Scan::load(&root, Config::new(session.clone()));
-    drive(rng, &loading, std::slice::from_ref(file))?;
-    Ok(Arc::clone(&*loading.value(&root).expect("a loaded plan")))
+    resolve(&root, file, rng, session)
+}
+
+pub fn resolve<const R: bool>(root: &Cell<Arc<Plan<R>>>, file: &Bytes, rng: &mut Rng, session: &VortexSession) -> VortexResult<Arc<Plan<R>>> {
+    let loading = Scan::load(root, Config::new(session.clone()));
+    drive(|_| {}, rng, &loading, std::slice::from_ref(file))?;
+    Ok(Arc::clone(&*loading.value(root).expect("a loaded plan")))
 }
 
 /// Files whose footers only the scan reads. The type comes from the first one, as if from a catalog.
@@ -211,14 +216,15 @@ pub fn scan_directory(
     limit: Option<u64>,
     session: &VortexSession,
 ) -> VortexResult<(Vec<Batch>, Stats)> {
-    let dtype = load(rng, open, &files[0], session)?.dtype.clone();
+    let dtype = load(rng, open, &files[0], session)?.dtype().clone();
     let cells = files.iter().enumerate().map(|(object, file)| open(object as u32, file.len() as u64, session)).collect();
     let projection = projection.iter().map(|&field| FieldOrdinal(field).into()).collect();
-    run(rng, Arc::new(Directory::plan(dtype, cells)), files, filter, projection, limit.map_or(Wanted::All, Wanted::First), session)
+    run(|_| {}, rng, Arc::new(Directory::plan(dtype, cells)), files, filter, projection, limit.map_or(Wanted::All, Wanted::First), session)
 }
 
 /// In order.
-fn run(
+pub fn run(
+    observe: impl FnMut(Span),
     rng: &mut Rng,
     plan: Arc<Plan>,
     files: &[Bytes],
@@ -227,10 +233,10 @@ fn run(
     wanted: Wanted,
     session: &VortexSession,
 ) -> VortexResult<(Vec<Batch>, Stats)> {
-    let query = Query { filter: filter.map(|filter| filter.bind(&plan.dtype)).transpose()?, projection, ordered: true, wanted };
+    let query = Query { filter: filter.map(|filter| filter.bind(plan.dtype())).transpose()?, projection, ordered: true, wanted };
     let lookahead = rng.pick(&[Lookahead::Adaptive, Lookahead::Fixed(0), Lookahead::Fixed(1 << 20)]);
     let scan = Scan::open(plan, query, Config { memory: 1 << 24, lookahead, ..Config::new(session.clone()) })?;
-    let batches = drive(rng, &scan, files)?;
+    let batches = drive(observe, rng, &scan, files)?;
     Ok((batches, scan.stats()))
 }
 

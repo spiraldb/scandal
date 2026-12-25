@@ -2,6 +2,7 @@
 
 #[cfg(feature = "audit")]
 pub mod audit;
+pub mod aggregate;
 mod batch;
 pub mod condition;
 mod evidence;
@@ -12,6 +13,7 @@ mod region;
 mod ledger;
 pub mod plan;
 mod policy;
+mod query;
 mod reads;
 mod resolve;
 pub mod scan;

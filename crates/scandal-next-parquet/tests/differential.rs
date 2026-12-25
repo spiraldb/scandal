@@ -174,7 +174,7 @@ fn several_files_match_parquet_rs() {
 }
 
 #[test]
-fn a_nested_column_fails_only_when_read() {
+fn a_flat_filter_can_project_a_nested_column() {
     let session = scandal::session::new_scan_session();
     let list = ListArray::from_iter_primitive::<arrow_array::types::Int32Type, _, _>([Some(vec![Some(1)]), None, Some(vec![])]);
     let flat = Int32Array::from(vec![1, 2, 3]);
@@ -187,8 +187,9 @@ fn a_nested_column_fails_only_when_read() {
     let filter = gt(col("flat"), lit(1_i32));
     let (rows, _) = scan(&mut Rng(0), open, &file, Some(&filter), &[0], &session).unwrap();
     assert_eq!(rows.iter().map(|batch| batch.len()).sum::<usize>(), 2);
-    let error = scan(&mut Rng(0), open, &file, None, &[1], &session).unwrap_err().to_string();
-    assert!(error.contains("column list is nested, which is not supported"), "{error}");
+    let (rows, _) = scan(&mut Rng(0), open, &file, Some(&filter), &[1], &session).unwrap();
+    let want = expected(&batch, Some(&filter), &[1], &session);
+    assert_eq!(concat(rows, &want, &session).as_ref(), want.as_ref());
 }
 
 #[test]

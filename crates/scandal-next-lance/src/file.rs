@@ -17,6 +17,7 @@ use prost::Message;
 use scandal_lance_file::{arrow_schema, schema_dtype};
 use scandal_next::plan::{Bound, Cell, Children, Plan, Span, Step};
 use vortex_array::dtype::DType;
+use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
@@ -72,7 +73,11 @@ fn range(table: &mut Bytes, end: u64) -> VortexResult<Range<u64>> {
     Ok(start..start + len)
 }
 
-fn parse(object: u32, len: u64, session: &VortexSession, (tail, mut inputs): Bound<'_, (Span, Vec<Span>)>) -> VortexResult<Step<Arc<Plan>, Vec<Span>>> {
+fn parse<T>(
+    object: u32, len: u64, session: &VortexSession,
+    (tail, mut inputs): Bound<'_, (Span, Vec<Span>)>,
+    bind: &impl Fn(Arc<File>, u64, ByteBuffer) -> VortexResult<T>,
+) -> VortexResult<Step<T, Vec<Span>>> {
     let start = len - tail.len() as u64;
     let last = tail.clone().into_bytes();
     let trailer = Trailer::parse(last.slice(last.len().saturating_sub(TRAILER as usize)..), len)?;
@@ -111,35 +116,68 @@ fn parse(object: u32, len: u64, session: &VortexSession, (tail, mut inputs): Bou
         columns: columns.collect(),
         schema,
     };
-    let file = Arc::new(file);
-    let (rows, dtype) = (file.rows, file.dtype.clone());
-    let plan = Plan::structure(rows, dtype, Children::new(move |field| file.field(field)), None, None);
-    Ok(Step::Ready(Arc::new(plan.holding_bytes(object, start, tail.clone())), weight))
+    Ok(Step::Ready(bind(Arc::new(file), start, tail.clone())?, weight))
+}
+
+fn footer<T: Send + Sync + 'static>(
+    object: u32, len: u64, session: &VortexSession,
+    bind: impl Fn(Arc<File>, u64, ByteBuffer) -> VortexResult<T> + Send + Sync + 'static,
+) -> Cell<T> {
+    let session = session.clone();
+    let tail = Span { object, offset: len - TAIL.min(len), len: TAIL.min(len) as u32 };
+    Cell::read((tail, Vec::<Span>::new()), move |inputs| parse(object, len, &session, inputs, &bind))
 }
 
 /// The plan of one file of `len` bytes.
 pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
-    let session = session.clone();
-    let tail = Span { object, offset: len - TAIL.min(len), len: TAIL.min(len) as u32 };
-    Cell::read((tail, Vec::<Span>::new()), move |inputs| parse(object, len, &session, inputs))
+    footer(object, len, session, move |file, start, tail| {
+        let (rows, dtype) = (file.rows, file.dtype.clone());
+        let fields = Children::new(move |field| file.field(field, None).map(Arc::new));
+        Ok(Arc::new(Plan::group(rows, dtype, fields, None)?.holding_bytes(object, start, tail)))
+    })
+}
+
+/// Table manifests address columns by physical index, even after a rename or drop.
+pub fn open_columns(
+    object: u32, len: u64, rows: u64, session: &VortexSession,
+) -> Cell<impl Fn(usize, &DType) -> VortexResult<Arc<Plan<false>>> + Send + Sync + use<>> {
+    footer(object, len, session, move |file, start, tail| {
+        vortex_ensure!(rows == file.rows, "Lance fragment and file row counts differ");
+        let mut fields = vec![None; file.metadata.len()];
+        for (field, column) in file.columns.iter().enumerate() {
+            if let Some(column) = column {
+                let slot = fields.get_mut(*column).ok_or_else(|| vortex_err!("missing column {column}"))?;
+                vortex_ensure!(slot.replace(field).is_none(), "duplicate column {column}");
+            }
+        }
+        Ok(move |column: usize, target: &DType| {
+            let field = fields.get(column).copied().flatten()
+                .ok_or_else(|| vortex_err!("no flat Lance field at column {column}"))?;
+            Ok(Arc::new(file.field(field, Some(target))?.holding_bytes(object, start, tail.clone())))
+        })
+    })
 }
 
 impl File {
-    fn field(self: &Arc<Self>, field: usize) -> VortexResult<Arc<Plan>> {
+    fn field(self: &Arc<Self>, field: usize, target: Option<&DType>) -> VortexResult<Plan<false>> {
         let name = &self.schema.fields.get(field).ok_or_else(|| vortex_err!("no field {field}"))?.name;
         let Some(column) = self.columns[field] else { vortex_bail!("Lance column {name}: nested fields are not supported") };
         let at_file = self.metadata.get(column).ok_or_else(|| vortex_err!("Lance column {name}: no metadata"))?.clone();
         let dtype = self.dtype.as_struct_fields_opt().and_then(|fields| fields.field_by_index(field)).ok_or_else(|| vortex_err!("no type"))?;
+        // A manifest may change nullability without rewriting older files.
+        let target = target.unwrap_or(&dtype);
+        vortex_ensure!(dtype.eq_ignore_nullability(target), "Lance column {name} has type {dtype}, expected {target}");
+        let dtype = target.clone();
         let (file, typed) = (Arc::clone(self), dtype.clone());
         let refine = Cell::read(span(self.object, at_file)?, move |input| {
             let message = input.clone().into_bytes();
             let weight = 4 * message.len();
             let info = file.column(field, column, message)?;
             let field = Field::new("", file.arrow.field(field).data_type().clone(), typed.is_nullable());
-            let pages = Pages { object: file.object, rows: file.rows, field, dtype: typed.clone(), session: file.session.clone() };
+            let pages = Pages { object: file.object, field, dtype: typed.clone(), session: file.session.clone() };
             Ok(Step::Ready(Arc::new(pages.plan(&info)?), weight))
         });
-        Ok(Arc::new(Plan::unopened(self.rows, dtype, refine)))
+        Ok(Plan::unopened(self.rows, dtype, refine))
     }
 
     /// Lance's parser of column metadata only takes whole files, so this wraps one message in a file

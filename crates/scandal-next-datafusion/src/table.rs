@@ -2,12 +2,12 @@
 
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::{DataFusionError, Result, internal_err};
+use datafusion::common::{ColumnStatistics, DataFusionError, Result, internal_err};
 use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
@@ -32,6 +32,7 @@ pub(crate) struct Inner {
     pub plan: Arc<Plan>,
     pub schema: SchemaRef,
     pub session: VortexSession,
+    pub columns: Option<Vec<OnceLock<ColumnStatistics>>>,
 }
 
 impl fmt::Debug for NextTable {
@@ -50,8 +51,9 @@ impl NextTable {
         host.partition().next().await.map_err(to_df)?;
         let Some(plan) = host.scan.value(&root) else { return internal_err!("a table was loaded and is gone") };
         let plan = Arc::clone(&*plan);
-        let schema = Arc::new(session.arrow().to_arrow_schema(&plan.dtype).map_err(to_df)?);
-        Ok(Self(Arc::new(Inner { files, plan, schema, session })))
+        let schema = Arc::new(session.arrow().to_arrow_schema(plan.dtype()).map_err(to_df)?);
+        let columns = Self::dense(&plan).then(|| vec![OnceLock::new(); schema.fields().len()]);
+        Ok(Self(Arc::new(Inner { files, plan, schema, session, columns })))
     }
 
     pub fn files(&self) -> &Files { &self.0.files }
@@ -62,7 +64,7 @@ impl NextTable {
         let translated = translate_logical_expr(filter, &self.0.schema, &self.0.session);
         // The type that is scanned may differ from what the schema converts back to.
         match &translated {
-            TranslatedFilter::Exact(p) | TranslatedFilter::Inexact(p) if p.bind(&self.0.plan.dtype).is_err() => TranslatedFilter::Unsupported,
+            TranslatedFilter::Exact(p) | TranslatedFilter::Inexact(p) if p.bind(self.0.plan.dtype()).is_err() => TranslatedFilter::Unsupported,
             _ => translated,
         }
     }
@@ -96,7 +98,7 @@ impl TableProvider for NextTable {
         let limit = limit.filter(|_| translated.iter().all(TranslatedFilter::is_exact));
         let filters: Vec<PushedPredicate> = translated.into_iter().filter_map(TranslatedFilter::into_predicate).collect();
         let projection = projection.map_or_else(|| (0..self.0.schema.fields().len()).collect(), <[usize]>::to_vec);
-        let partitions = NextExec::useful_partitions(self.0.plan.rows, state.config().target_partitions());
+        let partitions = NextExec::useful_partitions(self.0.plan.rows(), state.config().target_partitions());
         Ok(Arc::new(NextExec::try_new(self.clone(), projection, filters, limit, partitions)?))
     }
 }

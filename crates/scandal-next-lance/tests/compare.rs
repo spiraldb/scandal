@@ -75,7 +75,7 @@ fn new(disk: &Disk, filter: Option<&Expression>, projection: &[usize], link: Lin
     drive(&loading, disk, link)?;
     let plan = Arc::clone(&*loading.value(&root).expect("a loaded plan"));
     let query = Query {
-        filter: filter.map(|filter| filter.bind(&plan.dtype)).transpose()?,
+        filter: filter.map(|filter| filter.bind(plan.dtype())).transpose()?,
         projection: projection.iter().map(|&field| FieldOrdinal(field).into()).collect(),
         ordered: true,
         wanted: Wanted::All,

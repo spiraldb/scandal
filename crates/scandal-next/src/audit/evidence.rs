@@ -12,13 +12,13 @@ use crate::plan::{Evidence, Plan};
 impl Audit<'_> {
     // Ask even about the empty path and intermediate structs. Statistics
     // can include hidden physical payloads, so don't mask by parent validity.
-    pub(super) fn evidence(&mut self, plan: &Plan, rows: &Rows, array: &ArrayRef,
+    pub(super) fn evidence<const R: bool>(&mut self, plan: &Plan<R>, rows: &Rows, array: &ArrayRef,
                           path: &mut Vec<FieldOrdinal>) -> VortexResult<()> {
-        for source in &plan.evidence {
+        for source in plan.evidence() {
             match source {
                 Evidence::Zones(get) => if let Some(cell) = get(path) {
                     let table = self.get(&cell)?;
-                    self.zones(&table, array, rows, plan.rows)
+                    self.zones(&table, array, rows, plan.rows())
                         .map_err(|e| e.with_context(format!("zones {path:?}")))?;
                 },
                 Evidence::Values(get) => if let Some(cell) = get(path) {
@@ -52,7 +52,7 @@ impl Audit<'_> {
 
     fn zones(&mut self, table: &ZoneTable, array: &ArrayRef, rows: &Rows, extent: u64) -> VortexResult<()> {
         vortex_ensure!(table.dtype() == array.dtype(), "zone type {} for {}", table.dtype(), array.dtype());
-        vortex_ensure!(table.row_ends().last().copied().unwrap_or(0) == extent, "zone extent mismatch");
+        vortex_ensure!(table.covers(extent), "zone extent mismatch");
         let mut data = array.repeated_probe();
         let mut i = 0;
         for (zone, &end) in table.row_ends().iter().enumerate() {

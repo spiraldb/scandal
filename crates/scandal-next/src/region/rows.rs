@@ -28,6 +28,8 @@ pub(super) struct Stretch {
     pub(super) checks: Vec<Arc<Recheck>>,
     /// Open rows on which each implication still depends on a count.
     pub(super) pending: Vec<Pending>,
+    /// Whole-zone answers. Only the stretch containing the first row contributes the value.
+    answers: Vec<(usize, Option<i128>)>,
 }
 
 #[derive(Clone)]
@@ -49,6 +51,7 @@ impl Stretch {
         crate::tests::work::examine(self.known.proven.len(), self.pending.len());
         self.known.proven.retain(|(_, rows)| rows.overlaps_range(span.clone()));
         self.pending.retain(|p| p.rows.overlaps_range(span.clone()));
+        if span.start > self.span.start { for (_, value) in &mut self.answers { *value = None } }
         self.span = span;
         true
     }
@@ -96,7 +99,7 @@ impl Rows {
         let mut parts = VecDeque::new();
         if !span.is_empty() {
             parts.push_back(Stretch { span: span.clone(), known: Known::all(span.clone()), deletes: None,
-                checks: vec![], pending: vec![] });
+                checks: vec![], pending: vec![], answers: vec![] });
         }
         Self { span, parts }
     }
@@ -250,10 +253,28 @@ impl Rows {
         });
     }
 
-    pub(super) fn selected(&self, id: Option<ConditionId>) -> RowSet {
+    pub fn visible(&self, span: Range<u64>) -> bool { self.overlapping(span).all(|s| s.deletes.is_none()) }
+
+    pub fn answer(&mut self, slot: usize, zone: Range<u64>, value: Option<i128>) {
+        if self.overlapping(zone.clone()).any(|s| s.answers.iter().any(|(i, _)| *i == slot)) { return }
+        self.change(zone.clone(), |s| s.answers.push((slot, value.filter(|_| s.span.start == zone.start))));
+    }
+
+    pub fn partials(&self) -> impl Iterator<Item = (usize, i128)> {
+        self.parts.iter().flat_map(|s| s.answers.iter().filter_map(|&(i, value)| Some((i, value?))))
+    }
+
+    pub fn residual(&self, slot: usize) -> RowSet {
+        self.selection(None, |s| !s.answers.iter().any(|(i, _)| *i == slot))
+    }
+
+    pub(super) fn selected(&self, id: Option<ConditionId>) -> RowSet { self.selection(id, |_| true) }
+
+    fn selection(&self, id: Option<ConditionId>, include: impl Fn(&Stretch) -> bool) -> RowSet {
         #[cfg(test)]
         crate::tests::work::SELECTIONS.set(crate::tests::work::SELECTIONS.get() + 1);
         let mut sets = self.parts.iter().map(|s| {
+            if !include(s) { return RowSet::empty() }
             let span = RowSet::from_range(s.span.clone());
             let live = s.known.candidates.intersect(&span);
             match id.and_then(|id| s.known.get(&Fact::Holds(id))) {

@@ -455,10 +455,10 @@ impl Toy {
 
     /// Files whose footer is known are described anew, with other cells, on every call.
     pub fn plan(&self, probe: &Arc<Probe>, costs: Costs, session: &VortexSession) -> VortexResult<Arc<Plan>> {
-        let shared = Arc::new(Shared { probe: Arc::clone(probe), costs, session: session.clone(), root: self.dtype(), twins: self.options.twins });
+        let shared = Arc::new(Shared { probe: Arc::clone(probe), costs, session: session.clone(), root: root_dtype(), twins: self.options.twins });
         let spans: Vec<_> = self.footers.iter().enumerate().map(|(file, footer)| shared.span(file as u32, *footer)).collect();
         let open: Vec<_> = spans.iter().zip(&self.options.open).map(|(span, open)| open.then(|| self.device(*span))).collect();
-        let (row_ends, dtype, s) = (self.row_ends(), self.dtype(), Arc::clone(&shared));
+        let (row_ends, dtype, s) = (self.row_ends(), root_dtype(), Arc::clone(&shared));
         let footer = move |file: usize| {
             let (s, span) = (Arc::clone(&s), spans[file]);
             Cell::read(span, move |bytes| {
@@ -476,23 +476,23 @@ impl Toy {
                 let zones = self.catalog.iter().enumerate().map(|(field, body)| {
                     Ok(Some(Cell::ready(zone_table(&shared, field, Arc::clone(&row_ends), body)?)))
                 });
-                plan.evidence = evidence(zones.collect::<VortexResult<_>>()?);
+                plan = evidence(zones.collect::<VortexResult<_>>()?).into_iter().fold(plan, Plan::with_evidence);
             }
             return Ok(Arc::new(plan));
         }
         let ends = Arc::clone(&row_ends);
-        let files = Children::new(move |file| {
+        let files = move |file: usize| {
             Ok(if let Some(footer) = &open[file] {
                 parse_footer(&shared, file as u32, footer.as_slice())?
             } else {
                 let rows = ends[file] - file.checked_sub(1).map_or(0, |before| ends[before]);
                 Arc::new(Plan::unopened(rows, shared.root.clone(), footer(file)))
             })
-        });
-        if self.options.bare_root && row_ends.len() == 1 {
-            return files.get(0);
-        }
-        Ok(Arc::new(Plan::concat(dtype, row_ends, files)))
+        };
+        let ends_len = row_ends.len();
+        let plan = Plan::lazy(dtype, row_ends, files)?;
+        if self.options.bare_root && ends_len == 1 { return plan.get(0) }
+        Ok(Arc::new(plan))
     }
 }
 
@@ -704,7 +704,7 @@ struct Chunk {
     values: Option<(Cell<ArrayRef>, bool)>,
     /// Known from the footer.
     pages: Option<Arc<PageIndex>>,
-    refine: Option<Cell<Arc<Plan>>>,
+    refine: Option<Cell<Arc<ColumnPlan>>>,
     codec: Option<Arc<ToyCodec>>,
 }
 
@@ -833,34 +833,43 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
             .collect(),
     );
     let (root, twins) = (s.root.clone(), s.twins);
-    let children = Children::new(move |g| {
-        let twin = twins.then(|| Arc::new(node(&groups, g, Some(T), &root, None)));
-        Ok(Arc::new(node(&groups, g, None, &root, twin)))
-    });
-    let mut plan = Plan::concat(s.root.clone(), row_ends, children);
-    plan.evidence = evidence(zones);
+    let children = move |g| {
+        let twin = twins.then(|| Arc::new(node(&groups, g, T, None)));
+        let fields = fields(&groups, g, None, twin);
+        let group = Plan::group(groups[g].rows, root.clone(), fields, groups[g].deletes.clone())?;
+        Ok(Arc::new(attach(group, &groups, g, None)))
+    };
+    let mut plan = Plan::lazy(s.root.clone(), row_ends, children).unwrap();
+    plan = evidence(zones).into_iter().fold(plan, Plan::with_evidence);
     if let Some(deletes) = &file_deletes {
         plan = plan.holding(deletes);
     }
-    vortex_ensure!(plan.rows == rows, "row groups do not cover the file");
+    vortex_ensure!(plan.rows() == rows, "row groups do not cover the file");
     Ok(Arc::new(plan))
 }
 
-/// A field of a row group, or all of it. What is given as `twin` stands for both structs that hold the same.
-fn node(groups: &Arc<Vec<Group>>, g: usize, field: Option<usize>, root: &DType, twin: Option<Arc<Plan>>) -> Plan {
-    let group = &groups[g];
-    if let Some(field) = field.filter(|field| *field < LEAVES) {
-        return group.chunks[field].plan();
-    }
-    let dtype = field.map_or_else(|| root.clone(), field_dtype);
-    let (all, root) = (Arc::clone(groups), root.clone());
-    let children = Children::new(move |i| Ok(match (parts(field)[i], &twin) {
+fn fields(groups: &Arc<Vec<Group>>, g: usize, field: Option<usize>, twin: Option<Arc<ColumnPlan>>) -> Children {
+    let all = Arc::clone(groups);
+    Children::new(move |i| Ok(match (parts(field)[i], &twin) {
         (T | Q, Some(twin)) => Arc::clone(twin),
-        (part, twin) => Arc::new(node(&all, g, Some(part), &root, twin.clone())),
-    }));
-    let validity = field.and_then(|field| group.chunks.get(field)).filter(|chunk| !chunk.unused);
-    let deletes = group.deletes.clone().filter(|_| field.is_none());
-    let mut plan = Plan::structure(group.rows, dtype.clone(), children, validity.map(|chunk| Arc::new(chunk.plan())), deletes);
+        (part, twin) => Arc::new(node(&all, g, part, twin.clone())),
+    }))
+}
+
+fn node(groups: &Arc<Vec<Group>>, g: usize, field: usize, twin: Option<Arc<ColumnPlan>>) -> ColumnPlan {
+    let group = &groups[g];
+    if field < LEAVES { return group.chunks[field].plan() }
+    let dtype = field_dtype(field);
+    let validity = dtype.is_nullable().then(|| {
+        let chunk = &group.chunks[field];
+        if chunk.unused { scandal_next::fields::all_valid(group.rows) } else { Arc::new(chunk.plan()) }
+    });
+    let plan = Plan::structure(group.rows, dtype.clone(), fields(groups, g, Some(field), twin), validity).unwrap();
+    let plan = attach(plan, groups, g, Some(field));
+    if g % 5 == 1 { Plan::unopened(group.rows, dtype, Cell::ready(Arc::new(plan))) } else { plan }
+}
+
+fn attach<const R: bool>(plan: Plan<R>, groups: &Arc<Vec<Group>>, g: usize, field: Option<usize>) -> Plan<R> {
     // Groups differ in which struct on the way to a field has its evidence.
     let above = field.map_or(vec![], path);
     let here = move |below: &FieldPath| {
@@ -875,8 +884,7 @@ fn node(groups: &Arc<Vec<Group>>, g: usize, field: Option<usize>, root: &DType, 
         Some(cell.clone())
     }));
     // Either may help the other, so the order must not matter.
-    plan.evidence = if g % 2 == 0 { vec![values, zones] } else { vec![zones, values] };
-    if field.is_some() && g % 5 == 1 { Plan::unopened(group.rows, dtype, Cell::ready(Arc::new(plan))) } else { plan }
+    if g % 2 == 0 { plan.with_evidence(values).with_evidence(zones) } else { plan.with_evidence(zones).with_evidence(values) }
 }
 
 fn page_zones(
@@ -917,21 +925,21 @@ fn page_zones(
 }
 
 impl Chunk {
-    fn leaf(&self, page: u32, rows: u64, bytes: Span) -> Plan {
+    fn leaf(&self, page: u32, rows: u64, bytes: Span) -> ColumnPlan {
         let required = self.dict.clone().filter(|_| self.dict_mode == 3);
         let mut leaf = self.codec.as_ref().unwrap().leaf(self.group << 16 | page, (bytes, required));
         if self.dict_mode == 2 && let Some(dict) = &self.dict {
             leaf = leaf.likely(dict.clone());
         }
-        Plan::leaf(rows, column_dtype(self.field as usize), leaf)
+        Plan::leaf(rows, leaf)
     }
 
-    fn plan(&self) -> Plan {
+    fn plan(&self) -> ColumnPlan {
         let mut plan = match &self.pages {
             Some(pages) => self.paged(Arc::clone(pages)),
             None => self.leaf(WHOLE, self.rows, self.bytes),
         };
-        plan.refine = self.refine.clone();
+        if let Some(cell) = &self.refine { plan = plan.with_refine(cell.clone()).unwrap(); }
         if let Some(dict) = &self.dict {
             plan = plan.holding(dict);
         }
@@ -944,9 +952,9 @@ impl Chunk {
         plan
     }
 
-    fn paged(&self, pages: Arc<PageIndex>) -> Plan {
+    fn paged(&self, pages: Arc<PageIndex>) -> ColumnPlan {
         let (chunk, row_ends) = (self.clone(), Arc::clone(&pages.row_ends));
-        let children = Children::new(move |page| {
+        let children = move |page| {
             let at = |ends: &[u64]| if page == 0 { 0 } else { ends[page - 1] };
             let from = at(&pages.byte_ends);
             let bytes = Span {
@@ -955,8 +963,8 @@ impl Chunk {
                 len: (pages.byte_ends[page] - from) as u32,
             };
             Ok(Arc::new(chunk.leaf(page as u32, pages.row_ends[page] - at(&pages.row_ends), bytes)))
-        });
-        Plan::concat(column_dtype(self.field as usize), row_ends, children)
+        };
+        Plan::lazy(column_dtype(self.field as usize), row_ends, children).unwrap()
     }
 }
 

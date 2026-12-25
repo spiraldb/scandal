@@ -39,25 +39,25 @@ fn scan(shape: Shape, pages: u64) -> [usize; 4] {
     let table = ZoneTable::from_zones(ty.clone(), ends.into(), &stats, &mut ctx).unwrap();
     let codec: Arc<dyn ErasedCodec> = Arc::new(Plain { null_zero: pending, ..Default::default() });
     let fields = (0..width).map(|field| {
-        let (codec, table, dtype) = (codec.clone(), table.clone(), ty.clone());
-        let children = Children::new(move |i| {
-            let page = Plan::leaf(4, dtype.clone(), Leaf {
+        let (codec, table) = (codec.clone(), table.clone());
+        let children = move |i| {
+            let page = Plan::leaf(4, Leaf {
                 layout: 0, part: 0, inputs: smallvec![Need::Bytes(span(1, 10 * (field as u64 * pages + i as u64) + 1, 4))],
                 likely: smallvec![], codec: codec.clone(),
             });
             Ok(Arc::new(page.with_evidence(Evidence::zones(Cell::ready(table.clone())))))
-        });
-        Arc::new(Plan::concat(ty.clone(), (1..=pages).map(|i| 4*i).collect(), children))
+        };
+        Arc::new(Plan::lazy(ty.clone(), (1..=pages).map(|i| 4*i).collect(), children).unwrap())
     }).collect();
     let dtype = if pending {
         DType::Struct(StructFields::new(["a"].into_iter().collect(), vec![ty.clone()]), Nullability::NonNullable)
     } else { root(width) };
     let n = 4 * pages;
-    let mut plan = Plan::structure(n, dtype, Children::resident(fields), None, None);
+    let mut plan = Plan::structure(n, dtype, Children::resident(fields), None).unwrap();
     if pending {
         let zones: Vec<_> = (0..n).map(|i| Zone { min: (i % 2 == 0).then(|| 1_i64.into()), ..Default::default() }).collect();
         let bounds = ZoneTable::from_zones(ty, (1..=n).collect(), &zones, &mut ctx).unwrap();
-        plan.evidence = evidence(vec![(0, Cell::ready(bounds))]);
+        plan = plan.with_evidence(evidence(vec![(0, Cell::ready(bounds))]));
         plan = deleting(plan, Cell::ready(RowSet::from_ranges((0..pages).map(|p| 4*p+1..4*p+2))));
     }
     let filter = Some(if pending { gte(col("a"), 1) } else { lt(col("a"), 2) });
@@ -117,6 +117,6 @@ fn review_counts_belong_to_the_table() {
     let c = conditions.iter().next().unwrap();
     let table = ZoneTable::from_zones(ty, (1..=1000).collect(), &vec![zone(0, 1); 1000], &mut ctx).unwrap();
     COUNTS.set(0);
-    for _ in 0..2 { c.prove(0..1000, &[(&c.fields()[0], &table)], &mut ctx).unwrap(); }
+    for _ in 0..2 { c.prove(0..1000, &[(c.fields().next().unwrap(), &table)], &mut ctx).unwrap(); }
     assert_eq!(COUNTS.get(), 0, "rebuilding validity at proof time");
 }

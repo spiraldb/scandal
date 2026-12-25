@@ -901,3 +901,51 @@ Crate tests (only `a_chunk_that_describes_itself` fails), oracle 20,000 simulate
 #### Not run
 
 Wall time of the final build, `tests/scaling.rs` and the lookahead studies: the machine became too busy. So the effect of the consumption prior and the gap rule on lookahead with a slow link is unmeasured. The presets have not been checked against a real object store.
+
+## D51: the core is `one-owner.md`, with four changes from `reviews/codex-owner.md`
+
+Both designs, made apart, keep the published wants with the owner while the work is out, derive readiness, issue and failure from that one graph, and rebuild every index in a check. That is settled. Taken from the Fable design: owner and bank, a job that comes back with its whole list of wants, packets sized by time, `Make` jobs, the waker inside `step`, parts possible and not built. Changed:
+
+1. **The core knows no payload.** `scandal-next-core` depends on nothing of ours or of Vortex and is `no_std` with `alloc`. `Owner` is generic over the job, value and error it moves and never looks at. Whatever would be dropped inside a transition goes to `Effects`. Its tests run on integers, in every order.
+2. **A charge lives in the backing allocation** (D50), minted by the shell when a read is issued, and gives itself back to the bank when the last holder drops it. The owner keeps no count of holders. Nothing is dropped while a lock is held.
+3. **The first step is the core alone**: the crate, its `audit`, the catalogue's scenarios replayed in every order with seeded mistakes that must be caught, and the lock measured with the real transitions at 1, 16, 32 and 64 workers. The port starts only when that holds.
+4. **Two occurrences of one plan node are two identities** unless the format shares the value by allocation.
+
+Stop rules: `h` above 0.3 µs, or packets of 1 to 2 ms keeping less than 85% at 32 workers on the dictionary shape, makes parts the first thing built. A scenario whose fix is a new flag instead of a derived answer sends the design back.
+
+## Parked: HUGEINT in the shipped engine
+
+`ngates/duckdb-hugeint` gives HUGEINT its own extension type and answers all 19 parity cases. It is parked: aggregates and group keys over HUGEINT lose their pushdown, because the engine's rules stop at `Decimal128`, and the adapter gains a dependency on the format crate (`reviews/codex-hugeint.md`). To take it up again, start from the engine's aggregate and grouping types, not from the reader. Apart from it: grouped `AVG(BIGINT)` divides after rounding the sum to a double, so three rows `9007199254740993, 0, 0` average to half a unit less than DuckDB says.
+
+## D52: happy paths first
+
+Work goes to the core, the common formats and queries, and the measurements against the present engine. Parked, each on its branch with its review, no further rounds until the port is done: damaged files (`ngates/sn-corrupt`, `ngates/sn-corrupt-shipped`), HUGEINT (`ngates/duckdb-hugeint`, the reader keeps `Decimal(38, 0)`), DuckDB catalogs with views and types (`ngates/duckdb-catalog`), uncheckpointed DuckDB files (`ngates/duckdb-reject-wal`), Iceberg manifests of old versions (`ngates/iceberg-valid-tables`), Lance fixed binary (`ngates/lance-fixed-binary`). Orders of events in the core stay in scope: every scan meets them.
+
+## D53: a counterintuitive result is a defect of the model
+
+Every measurement or review that contradicts what the design predicts gets an answer of three lines: what the design predicts, which assumption is false, what follows. No patch and no "noise" before that. Open:
+
+| Result | Prediction | Answer |
+|---|---|---|
+| Skipping pages slows down with the pages skipped | a rejected row leaves nothing behind | in work (`sn-types`) |
+| One dictionary evaluation instead of two, 6.8% more CPU | less work, less time | in work (`sn-types`) |
+| The present engine gains about 2x from 1 to 32 workers on resident tiny pages | near linear | `rounds/surprises.md` for the causes, D54 for the answer |
+| hits_counter.p 38% behind at 16 workers, ahead at 1 | the same work, spread wider | found: dividing work is priced only by the bytes it saves. Work is divided at known cuts when workers would otherwise idle |
+| cb_range needs 10 reads where the old engine needs 8 | evidence saves reads | found: a round trip is priced by how fast workers consume. It costs latency x bandwidth; consumption only sizes the read-ahead |
+| li_full, hits_full, hits_counter differ by 10 to 17% between sessions with one worker | the same work takes the same time | found, not the engine: the two memory nodes differ, and builds ran during quiet sessions. Timing rules changed |
+| hits_adv.p needs 111 to 118 reads in runs with one worker | one worker, one order | found: same cause as cb_range, through the clock |
+| 19 of 3,000 cases read bytes twice although gaps are off | nothing is read twice | found and gone: bytes of a shared value were dropped when the last asker had left before they landed. Zero is now a test for the new core |
+| TPC-H Q18 reads 51 MB where others read 35 to 38 | the same columns | open, column statistics suspected |
+| Smaller batches cost 14 to 28% more CPU on unpaged strings | the same rows, the same decode | cutting repeats per page work, see `rounds/pqonce.md` |
+
+## D54: queues, adaptive workers and keyed work are requirements
+
+The project's owner designed the engine around queues whose lengths and drain speeds tell each worker what to push, around workers that keep a role, and around idempotency keys for byte ranges and decode work. D25's last sentence, D37 and D30 replaced these with constants, a fixed order and work without identity, and D49's core went further that way. That was the orchestrator's error. D54 takes precedence over all four. The brief is [queues-brief.md](queues-brief.md).
+
+The core of D51 stops at its own stop rule: at 32 workers it keeps 31 to 35% on the dictionary shape where 85% was required, and `h` is 1.1 to 6.5 us where 0.3 was allowed. Its tests, scenarios and world stay as the check of whatever replaces it.
+
+Formats may give the keys of decode work, and name the scope that a value belongs to, so that the engine can drop everything of a scope at once. This too takes precedence over D30.
+
+## D55: formats describe, the engine decides, also with queues and keys
+
+A format supplies structure, legal cuts, dependencies, evidence and pure decoding. It writes no loop and no step, asks for nothing, and sees no bound, queue or worker. Keys and scopes are data in that description. Every byte range and every piece of decode work has a key, without exception; how long a value is kept is the engine's choice. I/O is a stage and a role under the same rule as the others. `owner.md` lists what no design may drop. The first draft of `queues.md` gave formats `explore` and `Run::step`, which decide timing: that part is withdrawn. Decode work hidden in lazily filled values of a reader (`scandal-next-parquet/src/chunk.rs`, `dictionary.rs`) becomes declared work with a key. A callback that decides anything needs a decision here first.

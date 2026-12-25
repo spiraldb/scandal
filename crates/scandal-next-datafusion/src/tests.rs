@@ -10,7 +10,6 @@ use tempfile::TempDir;
 
 use crate::NextTable;
 use crate::exec::NextExec;
-use crate::table::Inner;
 
 /// The rows were scanned, and one partition could not convert its share.
 #[tokio::test]
@@ -21,11 +20,11 @@ async fn every_partition_hears_of_a_failed_export() {
     let mut writer = ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
-    let table = NextTable::open([path]).await.unwrap().0;
+    let mut table = NextTable::open([path]).await.unwrap();
     // No integer is a list.
     let list = DataType::new_list(DataType::Utf8, false);
     let schema = Arc::new(Schema::new(vec![Field::new("b", list, false)]));
-    let table = NextTable(Arc::new(Inner { files: Arc::clone(&table.files), plan: Arc::clone(&table.plan), schema, session: table.session.clone() }));
+    Arc::get_mut(&mut table.0).unwrap().schema = schema;
     let exec = NextExec::try_new(table, vec![0], vec![], None, 2).unwrap();
     let task = SessionContext::new().task_ctx();
     let mut streams = [0, 1].map(|p| exec.execute(p, Arc::clone(&task)).unwrap());
