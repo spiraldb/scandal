@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::Arc;
 
 use rustc_hash::FxHashSet;
-use scandal::kernel::RowSet;
 use vortex_array::dtype::{DType, FieldNames};
 use vortex_array::expr::BoundExpression;
 use vortex_array::{ArrayRef, ExecutionCtx};
@@ -16,7 +15,6 @@ use vortex_session::VortexSession;
 
 use crate::batch;
 use crate::condition::{Advice, ConditionId, Conditions};
-use crate::evidence::Recheck;
 use crate::explore::{Explore, Explored};
 use crate::fields::{Column, Field, Path};
 use crate::known::Known;
@@ -432,7 +430,7 @@ impl State {
         self.granted.add(grant);
         let candidates = match &task { Task::Batch(batch) => batch.candidates(), Task::Explore(_) | Task::Load => 0 };
         let work = if waiter.park() {
-            self.enqueue(at, matches!(task, Task::Explore(_)) && grant.allowed == 0);
+            self.enqueue(at, matches!(task, Task::Explore(_)) && grant.goal == 0);
             Work::Waiting(task)
         } else {
             Work::Parked(task, waiter)
@@ -771,7 +769,7 @@ impl Shared {
         #[cfg(feature = "counters")]
         if is_claim && state.frontier.is_empty() { crate::counters::decision(0) }
         let at = *state.frontier.first()?;
-        let Work::Waiting(Task::Explore(task)) = &state.tasks[&at].work else { unreachable!("frontier") };
+        let Entry { work: Work::Waiting(Task::Explore(task)), grant: before, .. } = &state.tasks[&at] else { unreachable!("frontier") };
         let (link, workers) = (self.link(), self.workers());
         let need = task.need.max(state.window.region());
         let target = state.window.target(&link, workers);
@@ -786,7 +784,8 @@ impl Shared {
         let short = runway < target && !self.expects_enough(state);
         // Values kept for later make way for one region if memory is full. Reading further ahead than
         // that takes only what is free.
-        let used = self.used(state, need, evicted) + state.granted.allowed;
+        // What it waited for is here and counts by itself.
+        let used = self.used(state, need, evicted) + state.granted.allowed - before.allowed;
         let fits = state.starved.is_empty() && used.saturating_add(need) <= self.memory;
         self.target.store(target, Relaxed);
         self.batch_bytes.store(state.window.batch_bytes(&link, workers), Relaxed);
@@ -883,10 +882,10 @@ impl Shared {
         for task in explored.rest {
             state.insert(task.rows.start, Task::Explore(task), 0);
         }
-        if let Some((task, waiter)) = explored.waiting {
-            // A blocked child must not keep a worker's entire memory share while
-            // siblings can make progress. Its actual reads remain charged.
-            let grant = if self.reads.lend.is_some() && self.independent() { Grant::default() } else { grant };
+        if let Some((task, waiter, awaited)) = explored.waiting {
+            // A blocked child must not keep a worker's entire memory share while siblings can make
+            // progress, but what is on its way for it will need room.
+            let grant = if self.reads.lend.is_some() && self.independent() { Grant { goal: 0, allowed: awaited } } else { grant };
             state.park(task.rows.start, Task::Explore(task), 0, grant, waiter);
         }
         let dropped = self.trim(&mut state);
@@ -1058,33 +1057,29 @@ impl Shared {
     /// lock. Tasks narrow themselves when they next run.
     fn check_unissued(&self, ctx: &mut ExecutionCtx) {
         let epoch = self.epoch();
-        if self.checked.swap(epoch, Relaxed) == epoch {
+        if self.checked.load(Acquire) >= epoch {
             return;
         }
-        let mut rechecks: Vec<Arc<Recheck>> = vec![];
-        for entry in self.lock().tasks.values() {
-            if let Work::Parked(Task::Batch(batch), _) = &entry.work {
-                rechecks.extend(batch.later.rechecks.iter().cloned());
-            }
-        }
-        rechecks.sort_unstable_by_key(Arc::as_ptr);
-        rechecks.dedup_by_key(|recheck| Arc::as_ptr(recheck));
+        let parked: Vec<_> = self.lock().tasks.values().filter_map(|entry| match &entry.work {
+            Work::Parked(Task::Batch(batch), waiter) if !batch.later.rechecks.is_empty() => Some((Arc::clone(waiter), batch.unread())),
+            _ => None,
+        }).collect();
         // A failure here would surface again when a task runs the same check.
-        let excluded: Vec<(*const Recheck, RowSet)> = rechecks.iter()
-            .filter_map(|recheck| Some((Arc::as_ptr(recheck), recheck.excluded(self, epoch, ctx).ok()?)))
-            .collect();
-        let mut state = self.lock();
-        let gone: Vec<_> = state.tasks.iter().filter(|(_, entry)| match &entry.work {
-            Work::Parked(Task::Batch(batch), _) => batch.later.rechecks.iter().any(|recheck| {
-                excluded.binary_search_by_key(&Arc::as_ptr(recheck), |(key, _)| *key).is_ok_and(|i| batch.is_excluded_by(&excluded[i].1))
-            }),
-            _ => false,
-        }).map(|(&at, _)| at).collect();
-        if gone.is_empty() {
-            return;
+        let gone: Vec<_> = parked.into_iter().filter_map(|(waiter, (mut rows, rechecks))| {
+            let is_gone = rechecks.iter().any(|recheck| {
+                rows = recheck.excluded(self, epoch, ctx).map_or_else(|_| rows.clone(), |excluded| rows.difference(&excluded));
+                rows.is_empty()
+            });
+            is_gone.then_some(waiter)
+        }).collect();
+        if !gone.is_empty() {
+            let mut state = self.lock();
+            let is_parked = |waiter: &Arc<Waiter>, state: &State| matches!(state.tasks.get(&waiter.at), Some(Entry { work: Work::Parked(_, other), .. }) if Arc::ptr_eq(other, waiter));
+            let dropped = gone.iter().filter_map(|waiter| if is_parked(waiter, &state) { state.remove(waiter.at) } else { None }).collect();
+            self.unlock(state, dropped);
         }
-        let dropped = gone.into_iter().filter_map(|at| state.remove(at)).collect();
-        self.unlock(state, dropped);
+        // Not before, or others would issue what is about to go.
+        self.checked.fetch_max(epoch, Release);
     }
 }
 
@@ -1096,7 +1091,7 @@ impl State {
                 continue;
             }
             let Work::Parked(task, _) = std::mem::replace(&mut entry.work, Work::Claimed) else { unreachable!("matched") };
-            let needs_grant = matches!(task, Task::Explore(_)) && entry.grant.allowed == 0;
+            let needs_grant = matches!(task, Task::Explore(_)) && entry.grant.goal == 0;
             entry.work = Work::Waiting(task);
             self.enqueue(waiter.at, needs_grant);
         }

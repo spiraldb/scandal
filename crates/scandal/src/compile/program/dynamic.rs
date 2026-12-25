@@ -5,7 +5,7 @@ use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_expr::bound::{compare_with_mode as bound_cmp_mode, lit as bound_lit};
-use vortex_expr::traversal::{NodeExt, Transformed};
+use vortex_expr::traversal::{NodeExt, Transformed, TraversalOrder};
 use vortex_functions::dynamic::DynamicComparison;
 use vortex_functions::dynamic_expression::{DynamicExpression, input_field_name};
 
@@ -66,7 +66,12 @@ impl ScanProgram {
                         && let Ok(idx) = fname.as_ref().parse::<usize>()
                         && let Some(arg) = snapped_children.get(idx)
                     {
-                        return Ok(Transformed::yes(arg.clone()));
+                        // Its own columns may be named like inputs.
+                        return Ok(Transformed {
+                            value: arg.clone(),
+                            order: TraversalOrder::Skip,
+                            changed: true,
+                        });
                     }
                     Ok(Transformed::no(sub))
                 })

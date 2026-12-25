@@ -480,26 +480,33 @@ fn a_parked_group_leaves_its_resident_siblings_runnable() {
     assert_eq!(rows, expected);
 }
 
-/// Groups of one batch, each with a table of its own, and candidates with a gap between them.
+/// Groups of one batch, each with a table of its own, and candidates with gaps between them.
 #[test]
 fn a_batch_is_withdrawn_when_tables_exclude_it_together() {
-    let bound = Arc::new(AtomicI64::new(i64::MAX));
+    let bound = Arc::new(AtomicI64::new(1 << 20));
     let live = Arc::clone(&bound);
     let advice = dynamic(CompareOperator::Lt, move || Some(live.load(SeqCst).into()), int(), true, col("a"));
-    let group = |g: u64| deleting(flat(g * 100, 100, [100; 3], true), Cell::ready(RowSet::from_range(40..60)));
-    let scan = open(concat((0..2000).map(group).collect()), Setup { advice: vec![advice], lookahead: Lookahead::Fixed(1), ..Default::default() });
-    let mut rows = 0;
+    // The first half of each group is excluded from the start.
+    let group = |g: u64| {
+        let starts = [(1 << 20) + g * 50, g * 50];
+        let table = starts.map(|start| zone(start as i64, start as i64 + 49));
+        let table = ZoneTable::from_zones(int(), vec![50, 100].into(), &table, &mut ExecutionCtx::new(session())).unwrap();
+        let mut column = Plan::concat(int(), vec![50, 100].into(), Children::resident(starts.map(|start| Arc::new(leaf(&plain(), 0, start, 50))).into()));
+        column.evidence = own(Cell::ready(table));
+        structure(vec![column])
+    };
+    let scan = open(concat((0..4000).map(group).collect()), Setup { advice: vec![advice], projection: vec![0], lookahead: Lookahead::Fixed(1), ..Default::default() });
     // The first leaves show what groups weigh, and then several go into a batch.
-    while rows < 160 {
+    let mut batches = 0;
+    while batches < 2 {
         match scan.step().unwrap() {
-            Progress::Output(batch) => rows += batch.array.len(),
-            Progress::Idle => scan.reads(8).into_iter().for_each(|read| scan.serve(read)),
+            Progress::Output(_) => batches += 1,
+            Progress::Idle => scan.reads(1).into_iter().for_each(|read| scan.serve(read)),
             _ => {}
         }
     }
-    scan.reads(64).into_iter().for_each(|read| scan.serve(read));
-    while !matches!(scan.step().unwrap(), Progress::Idle) {}
-    assert!(scan.stats().queued_bytes > 3 * 2400, "one batch of several groups");
+    scan.until_idle();
+    assert!(scan.stats().queued_bytes > 3 * 400, "one batch of several groups");
     bound.store(0, SeqCst);
     assert_eq!(scan.reads(8).len(), 0);
     assert_eq!(drain(&scan, |_| false).unwrap().len(), 0);

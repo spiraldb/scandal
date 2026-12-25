@@ -253,6 +253,17 @@ impl Slot {
     }
     pub fn is_claimed(&self) -> bool { self.claimed.load(Relaxed) }
     pub fn claim(&self) { self.claimed.store(true, Relaxed) }
+    /// Bytes on their way for a cell and for what it needs. They are reserved only when they are here.
+    pub fn awaited(&self) -> usize {
+        if self.is_done() || self.reserved.load(Relaxed) {
+            return 0;
+        }
+        let state = self.state.lock();
+        let slots: SmallVec<[Arc<Self>; 1]> = state.inputs.iter().filter_map(|dep| match dep { Dep::Slot(slot) => Some(Arc::clone(slot)), _ => None }).collect();
+        let pending = state.pending;
+        drop(state);
+        pending + slots.iter().map(|slot| slot.awaited()).sum::<usize>()
+    }
     /// What asking for it would add to what is reserved.
     pub fn unreserved(&self) -> usize { if self.reserved.load(Relaxed) { 0 } else { self.weight() } }
 

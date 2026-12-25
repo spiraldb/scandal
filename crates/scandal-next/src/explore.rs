@@ -63,7 +63,8 @@ pub struct Explored {
     found: Vec<(usize, (usize, u64))>,
     /// Not claimed by anyone.
     pub rest: Vec<Explore>,
-    pub waiting: Option<(Explore, Arc<Waiter>)>,
+    /// With the metadata on its way for it, which counts for nothing else before it is here.
+    pub waiting: Option<(Explore, Arc<Waiter>, usize)>,
 }
 
 impl Explore {
@@ -201,7 +202,7 @@ impl Explore {
                 match drive(&seen.wants, row, shared)? {
                     Drive::Ready => continue,
                     Drive::Wait(waiter) => {
-                        out.waiting = Some((self, waiter));
+                        out.waiting = Some((self, waiter, awaited(&seen.wants)));
                         return Ok(false);
                     }
                 }
@@ -288,7 +289,7 @@ impl Explore {
                     match drive(&wants, self.rows.start, shared)? {
                         Drive::Ready => continue,
                         // Batches were cut from the front, so the rest is a task of its own.
-                        Drive::Wait(waiter) => out.waiting = Some((self, waiter)),
+                        Drive::Wait(waiter) => out.waiting = Some((self, waiter, awaited(&wants))),
                     }
                     return Ok(false);
                 }
@@ -354,6 +355,8 @@ impl Explored {
 fn drive(wants: &Wants, at: u64, shared: &Shared) -> VortexResult<Drive> {
     shared.drive(wants.iter().map(|(slot, class)| (slot, *class)), at, Until::Done)
 }
+
+fn awaited(wants: &Wants) -> usize { wants.iter().map(|(slot, _)| slot.awaited()).sum() }
 
 /// Walks the demanded columns of one struct side by side.
 struct Cursor { ahead: Ahead, conditions: Vec<ConditionId>, columns: Vec<Column> }

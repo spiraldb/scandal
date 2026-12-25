@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -14,15 +15,16 @@ use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_expr::stats::rewrite::StatsRewriteRule;
 use vortex_expr::stats::session::StatsSessionExt;
-use vortex_expr::{ArrayExprExt, and_collect};
+use vortex_expr::{ArrayExprExt, ScalarFnExprExt, and_collect};
 use vortex_functions::between::Between;
 use vortex_session::VortexSession;
 
 use crate::compile::EvidenceEvaluator;
 use crate::operator::scan::ScanRequest;
 use crate::plan::{
-    ColumnSelection, CompareOperator, FieldMask, FieldOrdinal, FieldPath, FloatOrder,
-    ScalarCompareMode, SlotId, and, bound, col, compare_with_mode, gt_eq, lit, lt_eq, or,
+    ColumnSelection, CompareOperator, DynamicExpression, DynamicExpressionOptions,
+    DynamicExpressionSource, FieldMask, FieldOrdinal, FieldPath, FloatOrder, ScalarCompareMode,
+    SlotId, and, bound, col, compare_with_mode, gt_eq, lit, lt_eq, not, or,
 };
 
 use super::ScanProgram;
@@ -389,5 +391,43 @@ fn session_projections_keep_nested_slots_and_extension_rules() -> VortexResult<(
     assert!(invoked.load(Ordering::Relaxed));
     assert_eq!(columns.decode_columns(), nested.decode_columns());
     assert_eq!(columns.program.slot_for_path(&zip_path), Some(SlotId(0)));
+    Ok(())
+}
+
+#[derive(Debug)]
+struct FirstInput;
+
+impl fmt::Display for FirstInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("first input")
+    }
+}
+
+impl DynamicExpressionSource for FirstInput {
+    fn generation(&self) -> u64 {
+        1
+    }
+
+    fn current(&self, scope: &DType) -> VortexResult<BoundExpression> {
+        col("0").bind(scope)
+    }
+}
+
+/// The column named `1` is not the second input.
+#[test]
+fn a_snapshot_does_not_substitute_inside_its_own_inputs() -> VortexResult<()> {
+    let table = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["1", "b"]),
+            vec![DType::Bool(Nullability::NonNullable); 2],
+        ),
+        Nullability::NonNullable,
+    );
+    let first = not(col("1")).bind(&table)?;
+    let expr = DynamicExpression.try_new_bound_expr(
+        DynamicExpressionOptions::new(Arc::new(FirstInput)),
+        [first.clone(), col("b").bind(&table)?],
+    )?;
+    assert_eq!(ScanProgram::snapshot_dynamic_expr(&expr), first);
     Ok(())
 }
