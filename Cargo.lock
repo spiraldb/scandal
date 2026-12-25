@@ -6630,6 +6630,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "scandal-next-datafusion"
+version = "0.1.0"
+dependencies = [
+ "arrow-array 60.2.0",
+ "arrow-schema 60.2.0",
+ "async-trait",
+ "datafusion 56.0.0",
+ "futures",
+ "parking_lot 0.12.5",
+ "parquet",
+ "scandal",
+ "scandal-datafusion",
+ "scandal-next",
+ "scandal-next-parquet",
+ "scandal-next-vortex",
+ "scandal-tokio",
+ "tempfile",
+ "tokio",
+ "vortex-array",
+ "vortex-arrow",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-session",
+]
+
+[[package]]
 name = "scandal-next-duckdb"
 version = "0.1.0"
 dependencies = [
@@ -6708,6 +6734,7 @@ dependencies = [
  "vortex-buffer",
  "vortex-error",
  "vortex-expr",
+ "vortex-functions",
  "vortex-mask",
  "vortex-session",
 ]

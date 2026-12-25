@@ -2,13 +2,12 @@
 
 use std::sync::Arc;
 
-use scandal_next::plan::{Cell, Children, Evidence, Need, Plan, Span, Step};
+use scandal_next::plan::{Cell, Evidence, Need, Plan, Span, Step};
 use vortex_array::VortexSessionExecute;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_file::{DeserializeStep, Footer};
-use vortex_layout::LayoutRef;
-use vortex_layout::layouts::struct_::{Struct, StructLayout};
+use vortex_layout::layouts::struct_::Struct;
 use vortex_layout::segments::SegmentId;
 use vortex_session::VortexSession;
 
@@ -46,23 +45,14 @@ impl File {
 
     fn plan(self) -> VortexResult<Arc<Plan>> {
         let root = Arc::clone(self.footer.layout());
-        let Some(columns) = root.as_opt::<Struct>().cloned() else {
+        if !root.is::<Struct>() {
             vortex_bail!("a Vortex file with a {} layout at its root is not supported", root.encoding_id());
-        };
+        }
         let file = Arc::new(self);
-        let (fields, zones) = (Arc::clone(&file), file);
-        let fields = Children::new(move |field| fields.field(&columns, field));
+        let plan = Column::structure(&file, &root)?;
         // One zone for the whole file, from the footer.
-        let evidence = Evidence::Zones(Arc::new(move |path| if let [field] = path { stats::file(&zones, *field).ok()?.map(Cell::ready) } else { None }));
-        Ok(Arc::new(Plan::structure(root.row_count(), root.dtype().clone(), fields).with_evidence(evidence)))
-    }
-
-    fn field(self: &Arc<Self>, columns: &StructLayout, field: usize) -> VortexResult<Arc<Plan>> {
-        let layout: LayoutRef = columns.slot(StructLayout::field_slot(field))?.ok_or_else(|| vortex_err!("no layout for field {field}"))?;
-        let plan = Column::new(self, &layout).plan(&layout).map_err(|e| {
-            e.with_context(format!("Vortex column {}", columns.struct_fields().names()[field]))
-        })?;
-        Ok(Arc::new(plan))
+        let evidence = Evidence::Zones(Arc::new(move |path| if let [field] = path { stats::file(&file, *field).ok()?.map(Cell::ready) } else { None }));
+        Ok(Arc::new(plan.with_evidence(evidence)))
     }
 }
 

@@ -53,7 +53,7 @@ impl Group {
         let fields = Children::new(move |field| Ok(group.field(field)?.plan));
         // Columns are flat, so only fields of the root have evidence. A corrupt column fails when it is read.
         let zones = move |path: &FieldPath| if let [field] = path { Some(zones.field(field.0).ok()?.zones) } else { None };
-        let plan = Plan::structure_with_deletes(meta.tuple_count, table.meta.struct_dtype.clone(), fields, deletes);
+        let plan = Plan::structure(meta.tuple_count, table.meta.struct_dtype.clone(), fields, None, deletes);
         Ok(plan.with_evidence(Evidence::Zones(Arc::new(zones))))
     }
 

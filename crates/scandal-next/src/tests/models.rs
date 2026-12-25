@@ -220,3 +220,26 @@ fn loom_an_idle_check_sees_a_read_that_is_on_its_way() {
         assert_eq!(world.reads.pending(), LEN as usize);
     });
 }
+
+/// The worker may consume the first notification before or after the second ring.
+/// It stops after one batch until another notification is pending.
+#[test]
+fn loom_delivery_renews_merged_wakes() {
+    model(|| {
+        let (scan, pending, read) = super::host::merging_host();
+        let io = Arc::clone(&scan);
+        let complete = thread::spawn(move || io.complete(read.id, Ok(super::answer(read))));
+        let mut ctx = ExecutionCtx::new(super::session());
+        let mut deliver = || assert!(matches!(scan.step(&mut ctx), Ok(super::Progress::Batch(_))));
+        let early = std::mem::take(&mut *pending.lock());
+        if early {
+            deliver();
+            complete.join().unwrap();
+        } else {
+            complete.join().unwrap();
+            assert!(std::mem::take(&mut *pending.lock()));
+            deliver();
+        }
+        assert!(*pending.lock());
+    });
+}

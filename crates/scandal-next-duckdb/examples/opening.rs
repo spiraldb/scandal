@@ -82,7 +82,7 @@ fn main() -> VortexResult<()> {
     let plan = Arc::new(Plan::unopened(known.rows, known.dtype.clone(), cell));
     let query = Query {
         conditions: Arc::new(Conditions::compile(&plan.dtype, None, &session)?),
-        projection: vec![FieldOrdinal(column)],
+        projection: vec![FieldOrdinal(column).into()],
         ordered: false,
         limit: None,
     };

@@ -12,10 +12,11 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 use parquet::schema::types::ColumnPath;
+use scandal_next::plan::Directory;
 use scandal_next_parquet::open;
 use vortex_expr::{col, gt, lit};
 
-use crate::common::{Rng, column, concat, expected, predicate, same_rows, scan, types};
+use crate::common::{Rng, column, concat, expected, predicate, same_rows, scan, scan_directory, types};
 
 fn write(rng: &mut Rng, batch: &RecordBatch) -> (Bytes, String) {
     let mut properties = WriterProperties::builder()
@@ -113,6 +114,50 @@ fn matches_parquet_rs() {
         }
     }
     println!("{count} files: {selected} selective queries, {skipped} answered from the footer, {refined} by page, {fallback} with other encodings");
+}
+
+/// Files of one type and different lengths, whose footers the scan reads itself.
+#[test]
+fn several_files_match_parquet_rs() {
+    let env = |name: &str, or: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
+    let session = scandal::session::new_scan_session();
+    let (first, count) = (env("SCANDAL_SEED", 0), env("SCANDAL_CASE_COUNT", 150));
+    let (mut limited, mut selected) = (0, 0);
+    for seed in first..first + count {
+        let mut rng = Rng(seed ^ 0xD1);
+        let fields: Vec<_> = (0..1 + rng.below(3)).map(|i| Field::new(format!("c{i}"), rng.pick(&types()), rng.below(3) > 0)).collect();
+        let schema = Arc::new(Schema::new(fields));
+        let (mut files, mut batches) = (vec![], vec![]);
+        for _ in 0..1 + rng.below(6) {
+            let rows = rng.pick(&[0, 1, 300, 3000]);
+            let columns = schema.fields().iter().map(|field| column(&mut rng, field.data_type(), rows, field.is_nullable())).collect();
+            let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
+            files.push(write(&mut rng, &batch).0);
+            batches.push(plain(&batch));
+        }
+        let whole = arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap();
+        for _ in 0..4 {
+            let filter = (whole.num_rows() > 0 && rng.below(4) > 0).then(|| predicate(&mut rng, &whole, &session, 2));
+            let projection: Vec<_> = (0..1 + rng.below(whole.num_columns())).collect();
+            let limit = (rng.below(3) == 0).then(|| rng.pick(&[1, 10, 1000]));
+            let rows: Vec<_> = batches.iter().map(RecordBatch::num_rows).collect();
+            let context = format!("seed {seed}, files of {rows:?} rows, filter {filter:?}, projection {projection:?}, limit {limit:?}");
+            let want = expected(&whole, filter.as_ref(), &projection, &session);
+            let want = want.slice(0, limit.map_or(want.len(), |limit| want.len().min(limit as usize)));
+            let (got, stats) = scan_directory(&mut rng, open, &files, filter.as_ref(), &projection, limit, &session).unwrap_or_else(|e| panic!("{e}\n{context}"));
+            for batch in &got {
+                let (file, row) = Directory::locate(batch.start);
+                assert!((row as usize) < rows[file], "row {row} of file {file}\n{context}");
+            }
+            let got = concat(got.into_iter().map(|batch| batch.array).collect(), &want, &session);
+            assert_eq!(got.len(), want.len(), "{context}");
+            assert!(same_rows(&got, &want), "{context}");
+            assert_eq!(stats.bytes_overlapping, 0, "{context}");
+            limited += usize::from(limit.is_some());
+            selected += usize::from(want.len() > 0 && want.len() < whole.num_rows());
+        }
+    }
+    println!("{count} directories: {selected} queries for some of the rows, {limited} with a limit");
 }
 
 #[test]

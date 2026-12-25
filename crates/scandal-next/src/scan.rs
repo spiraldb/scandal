@@ -1,13 +1,13 @@
 //! The loop. The scan owns all state. A worker is any thread that calls [`Scan::step`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::FxHashSet;
 use scandal::kernel::RowSet;
-use scandal::plan::FieldOrdinal;
 use vortex_array::dtype::{DType, FieldNames};
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
@@ -18,6 +18,7 @@ use crate::batch;
 use crate::condition::{ConditionId, Conditions};
 use crate::evidence::Recheck;
 use crate::explore::Explore;
+use crate::fields::{Column, Field, Path};
 use crate::known::Known;
 use crate::ledger::Ledger;
 use crate::plan::{Leaf, Need, Plan, Span};
@@ -29,8 +30,9 @@ use crate::resolve::Wave;
 
 pub struct Query {
     pub conditions: Arc<Conditions>,
-    /// Output columns, as ordinals of the root struct.
-    pub projection: Vec<FieldOrdinal>,
+    /// Output columns. A nested field is named after its last step, and is null wherever a struct
+    /// around it is.
+    pub projection: Vec<Path>,
     pub ordered: bool,
     pub limit: Option<u64>,
 }
@@ -126,6 +128,11 @@ pub struct Stats {
     pub explorers: usize,
     pub peak_bytes: usize,
     pub lookahead_target: usize,
+    /// Now: bytes registered and not issued, bytes on the way or arrived and not opened, and tasks that
+    /// could run.
+    pub queued_bytes: usize,
+    pub unread_bytes: usize,
+    pub ready: usize,
 }
 
 pub struct Scan(Shared);
@@ -138,10 +145,14 @@ pub(crate) struct Shared {
     /// Conditions that rows must pass. A dynamic condition is one only if it may guard another.
     required: Vec<bool>,
     pub has_dynamic: bool,
-    pub projection: Vec<FieldOrdinal>,
-    /// Projected fields and those of required conditions, ascending.
-    pub demanded: Vec<FieldOrdinal>,
-    pub names: FieldNames,
+    pub projection: Vec<Field>,
+    /// One partial root struct per condition.
+    inputs: Vec<Field>,
+    pub columns: Vec<Column>,
+    /// Columns of projected fields.
+    pub projected: Vec<usize>,
+    /// The same with those of required conditions, ascending.
+    pub demanded: Vec<usize>,
     pub output_names: FieldNames,
     pub clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     workers: usize,
@@ -179,12 +190,11 @@ struct State {
     /// Explore tasks nobody has started.
     frontier: BTreeSet<u64>,
     ready: BTreeSet<u64>,
+    /// Batches whose next stage needs memory.
+    starved: BTreeSet<u64>,
     claimed: usize,
     /// Tasks exploring now, and the most there have been.
     exploring: (usize, usize),
-    /// Wakes that no step has answered. At most that many workers are on their way, or fewer, because
-    /// one that nobody woke may answer.
-    woken: usize,
     /// Sums over `tasks`.
     granted: Grant,
     finished: usize,
@@ -221,6 +231,8 @@ enum Work {
     /// In `frontier` or `ready`.
     Waiting(Task),
     Parked(Task, Arc<Waiter>),
+    /// In `starved`, for so many bytes.
+    Starved(batch::Batch, usize),
     /// Held back until it is the first live task.
     Finished(VortexResult<ArrayRef>),
 }
@@ -229,7 +241,7 @@ enum Task { Explore(Explore), Batch(batch::Batch) }
 
 enum Claim {
     Explore { at: u64, task: Explore, grant: Grant, head: bool },
-    Batch { at: u64, task: batch::Batch },
+    Batch { at: u64, task: batch::Batch, allowed: usize },
     Deliver(Batch),
     Failed(VortexError),
     /// Has worked, and the host should look around before more.
@@ -242,27 +254,36 @@ enum Claim {
 type Dropped = Vec<Entry>;
 
 impl Scan {
+    #[cfg(test)]
+    pub(crate) fn ledger(&self) -> &Ledger { &self.0.ledger }
     pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Self> {
-        let DType::Struct(schema, nullability) = &plan.dtype else { vortex_bail!("a scan needs a struct root") };
+        let DType::Struct(_, nullability) = &plan.dtype else { vortex_bail!("a scan needs a struct root") };
         vortex_ensure!(!bool::from(*nullability), "a nullable root struct is not supported yet");
         let conditions = query.conditions;
+        vortex_ensure!(conditions.iter().all(|c| c.root_dtype() == &plan.dtype), "filter is bound to a different root dtype");
         let guards = conditions.iter().filter(|c| !c.is_dynamic()).map(|c| c.must_follow().end).max().unwrap_or(0);
         let required: Vec<_> = conditions.iter().map(|c| !c.is_dynamic() || c.id().0 < guards).collect();
-        let mut demanded = query.projection.clone();
-        demanded.extend(conditions.iter().zip(&required).filter(|(_, required)| **required).flat_map(|(c, _)| c.fields()));
+        let mut columns = vec![];
+        vortex_ensure!(query.projection.iter().all(|path| !path.is_empty()), "the root itself is not a field");
+        let projection = query.projection.iter().map(|path| Field::new(&plan.dtype, path, &mut columns)).collect::<VortexResult<Vec<_>>>()?;
+        let mut projected: Vec<_> = projection.iter().flat_map(|field| &field.columns).copied().collect();
+        projected.sort_unstable();
+        projected.dedup();
+        let inputs: Vec<_> = conditions.iter().map(|c| Field::input(&plan.dtype, c.fields(), c.validity_only(), &mut columns)).collect();
+        let mut demanded = projected.clone();
+        demanded.extend(inputs.iter().zip(&required).filter(|(_, required)| **required).flat_map(|(input, _)| &input.columns));
         demanded.sort_unstable();
         demanded.dedup();
-        vortex_ensure!(demanded.last().is_none_or(|field| field.0 < schema.nfields()), "projection of an unknown field");
-        let names = schema.names().clone();
+        let output_names = projection.iter().map(|field| field.name(&plan.dtype)).collect::<VortexResult<_>>()?;
         let remaining = query.limit.unwrap_or(u64::MAX);
         let rows = plan.rows;
         let mut state = State {
             tasks: BTreeMap::new(),
             frontier: BTreeSet::new(),
             ready: BTreeSet::new(),
+            starved: BTreeSet::new(),
             claimed: 0,
             exploring: (0, 0),
-            woken: 0,
             granted: Grant::default(),
             finished: 0,
             delivered: 0,
@@ -279,10 +300,12 @@ impl Scan {
             has_dynamic: conditions.iter().any(|c| c.is_dynamic()),
             conditions,
             required,
-            output_names: query.projection.iter().map(|field| names[field.0].clone()).collect(),
-            projection: query.projection,
+            output_names,
+            projection,
+            inputs,
+            columns,
+            projected,
             demanded,
-            names,
             clock: config.clock,
             workers: config.workers.max(1),
             memory: config.memory,
@@ -349,9 +372,10 @@ impl Scan {
     }
 
     pub fn stats(&self) -> Stats {
-        let (explorers, lookahead_target) = { let state = self.0.state.lock(); (state.exploring.1, state.window.target(&self.0.link())) };
+        let (explorers, lookahead_target, ready) = { let state = self.0.state.lock(); (state.exploring.1, state.window.target(&self.0.link()), state.ready.len()) };
         Stats {
             explorers,
+            ready,
             leaves_opened: self.0.leaves_opened.load(Relaxed),
             leaves_reopened: self.0.leaves_reopened.load(Relaxed),
             nodes_explored: self.0.nodes.load(Relaxed),
@@ -404,6 +428,7 @@ impl State {
         let entry = self.tasks.remove(&at)?;
         self.frontier.remove(&at);
         self.ready.remove(&at);
+        self.starved.remove(&at);
         self.granted.sub(entry.grant);
         self.finished -= entry.finished;
         Some(entry)
@@ -419,6 +444,7 @@ impl State {
         self.closed = true;
         self.frontier.clear();
         self.ready.clear();
+        self.starved.clear();
         (self.granted, self.finished) = (Grant::default(), 0);
         std::mem::take(&mut self.tasks).into_values().collect()
     }
@@ -432,7 +458,14 @@ impl Grant {
 }
 
 impl Shared {
+    /// Whether a condition that all rows must pass reads the column.
+    pub fn first_reads(&self, id: ConditionId, field: usize) -> bool {
+        self.must_run(id) && self.takes(id).contains(&field)
+    }
     pub fn must_run(&self, id: ConditionId) -> bool { self.required[id.0 as usize] }
+    pub fn input(&self, id: ConditionId) -> &Field { &self.inputs[id.0 as usize] }
+    /// Columns of the fields of a condition.
+    pub fn takes(&self, id: ConditionId) -> &[usize] { &self.input(id).columns }
     pub fn epoch(&self) -> u64 { if self.has_dynamic { self.conditions.iter().map(|c| c.generation()).sum() } else { 0 } }
     pub fn visited(&self) { self.nodes.fetch_add(1, Relaxed); }
     pub fn batch_rows(&self) -> u64 { self.expect_rows(self.batch_rows.load(Relaxed)) }
@@ -458,7 +491,7 @@ impl Shared {
     /// Rows that yield so many bytes, but no more than one task explores.
     pub fn region_rows(&self, bytes: usize) -> u64 {
         let most = BATCH_ROWS * REGION_BATCHES as u64;
-        let row_bytes = self.ledger.bytes_per_row(self.demanded.iter().map(|field| field.0)).unwrap_or(0.0);
+        let row_bytes = self.ledger.bytes_per_row(self.demanded.iter().copied()).unwrap_or(0.0);
         ((bytes as f64 / row_bytes) as u64).clamp(1, most)
     }
 
@@ -509,10 +542,10 @@ impl Shared {
             return self.reads.settled();
         }
         let mut state = self.state.lock();
-        state.unpark(&ready);
+        let count = state.unpark(&ready);
         // Under the lock, because an idle check must see either the tasks or the completion.
         self.reads.settled();
-        self.unlock(state, vec![]);
+        self.unlock_up_to(state, vec![], count);
     }
 
     fn step(&self, ctx: &mut ExecutionCtx) -> VortexResult<Progress> {
@@ -528,8 +561,8 @@ impl Shared {
                     let result = task.run(self, grant, head, ctx);
                     self.explored(at, result)
                 }
-                Claim::Batch { at, task } => {
-                    let result = task.run(self, ctx);
+                Claim::Batch { at, task, allowed } => {
+                    let result = task.run(self, allowed, ctx);
                     self.advanced(at, result)
                 }
             }
@@ -539,8 +572,6 @@ impl Shared {
     fn claim(&self) -> Claim {
         let mut state = self.state.lock();
         let claim = self.choose(&mut state);
-        // One that finds nothing answers for all, so that a wake that a host lost holds nothing up.
-        state.woken = if matches!(claim, Claim::Idle) { 0 } else { state.woken.saturating_sub(1) };
         // These change what others can do.
         if matches!(claim, Claim::Deliver(_) | Claim::Failed(_) | Claim::Done | Claim::Explore { .. }) {
             let dropped = self.trim(&mut state);
@@ -550,14 +581,14 @@ impl Shared {
     }
 
     /// Ends a task and takes the next one under the same lock, unless the host has reads to do first.
-    fn follow(&self, mut state: MutexGuard<'_, State>) -> Claim {
+    fn follow(&self, mut state: MutexGuard<'_, State>, limit: usize) -> Claim {
         let dropped = self.trim(&mut state);
         let is_free = dropped.is_empty() && !state.closed && !self.reads.has_queued();
         let claim = match state.tasks.first_key_value() {
             Some((&first, entry)) if is_free && !matches!(entry.work, Work::Finished(_)) => self.work(&mut state, first),
             _ => None,
         };
-        self.unlock(state, dropped);
+        self.unlock_up_to(state, dropped, limit);
         claim.unwrap_or(Claim::Continue)
     }
 
@@ -588,6 +619,11 @@ impl Shared {
 
     /// A task that can run now.
     fn work(&self, state: &mut State, first: u64) -> Option<Claim> {
+        // Later stages first, because they are what makes room.
+        if let Some((at, allowed)) = self.feeds(state, first) {
+            let Some(Task::Batch(task)) = state.start(at, Grant { goal: 0, allowed }) else { unreachable!("starved") };
+            return Some(Claim::Batch { at, task, allowed });
+        }
         if let Some((at, grant)) = self.admits(state, first) {
             let Some(Task::Explore(mut task)) = state.start(at, grant) else { unreachable!("frontier") };
             // Others can explore at the same time. Under a limit that would read too much.
@@ -600,9 +636,19 @@ impl Shared {
         let grant = state.tasks[&at].grant;
         Some(match state.start(at, grant) {
             Some(Task::Explore(task)) => Claim::Explore { at, task, grant, head: at == first },
-            Some(Task::Batch(task)) => Claim::Batch { at, task },
+            Some(Task::Batch(task)) => Claim::Batch { at, task, allowed: 0 },
             None => unreachable!("ready"),
         })
+    }
+
+    /// The earliest batch that waits for memory, if there is some. The first live task does not wait, so
+    /// batches cannot all hold what the others need.
+    fn feeds(&self, state: &State, first: u64) -> Option<(u64, usize)> {
+        let at = *state.starved.first()?;
+        let Work::Starved(_, need) = state.tasks[&at].work else { unreachable!("starved") };
+        self.reads.trim(self.memory.saturating_sub(state.finished.saturating_add(need)), 0);
+        let used = self.reads.reserved() + state.granted.allowed + state.finished;
+        (at == first || used.saturating_add(need) <= self.memory).then_some((at, need))
     }
 
     /// The next explore task, if there is a need for it now and room.
@@ -621,7 +667,7 @@ impl Shared {
         let next = target.saturating_sub(runway).max(need);
         self.reads.trim(self.memory.saturating_sub(state.finished.saturating_add(next)), 0);
         let used = self.reads.reserved() + state.granted.allowed + state.finished;
-        let fits = used.saturating_add(need) <= self.memory;
+        let fits = state.starved.is_empty() && used.saturating_add(need) <= self.memory;
         self.target.store(target, Relaxed);
         self.batch_bytes.store(state.window.batch_bytes(&link), Relaxed);
         // Ready work is runway too, and without this a resident plan would be explored whole.
@@ -699,6 +745,9 @@ impl Shared {
             drop(state);
             return Claim::Continue;
         };
+        // A split already announced its remainder when this exploration was claimed.
+        let before = state.ready.len();
+        let rest = explored.rest.len();
         state.window.cut(batches.len(), bytes);
         let end = batches.last().map_or(at, |(batch, ..)| batch.rows.end);
         for (batch, waiter, certain) in batches {
@@ -710,13 +759,14 @@ impl Shared {
         if let Some((task, waiter)) = explored.waiting {
             state.park(task.rows.start, Task::Explore(task), 0, grant, waiter);
         }
+        let added = rest + (state.ready.len() - before);
         // What it has just readied is close, and its slots are still in cache.
         let own = state.ready.range(at..).next().copied().filter(|_| !self.ordered && !self.is_limited() && !self.reads.has_queued());
         if let Some(own) = own.filter(|own| *own < end) && let Some(Task::Batch(task)) = state.start(own, Grant::default()) {
-            self.unlock(state, vec![]);
-            return Claim::Batch { at: own, task };
+            self.unlock_up_to(state, vec![], added.saturating_sub(1));
+            return Claim::Batch { at: own, task, allowed: 0 };
         }
-        self.follow(state)
+        self.follow(state, added)
     }
 
     fn advanced(&self, at: u64, result: VortexResult<batch::Outcome>) -> Claim {
@@ -734,7 +784,18 @@ impl Shared {
                     return Claim::Continue;
                 }
                 state.park(at, Task::Batch(batch), certain, Grant::default(), waiter);
-                self.follow(state)
+                self.follow(state, usize::MAX)
+            }
+            Ok(batch::Outcome::Starved(batch, need)) => {
+                let (certain, candidates) = (batch.certain(self), batch.candidates());
+                let mut state = self.state.lock();
+                if state.unclaim(at).is_none() {
+                    drop(state);
+                    return Claim::Continue;
+                }
+                state.starved.insert(at);
+                state.tasks.insert(at, Entry { work: Work::Starved(batch, need), certain, candidates, grant: Grant::default(), finished: 0 });
+                self.follow(state, usize::MAX)
             }
         }
     }
@@ -761,7 +822,7 @@ impl Shared {
                 None
             }
         };
-        let Some(claim) = claim else { return self.follow(state) };
+        let Some(claim) = claim else { return self.follow(state, usize::MAX) };
         let dropped = self.trim(&mut state);
         self.unlock(state, dropped);
         claim
@@ -796,9 +857,13 @@ impl Shared {
         extra.into_iter().filter_map(|at| state.remove(at)).collect()
     }
 
-    /// Lets go of dropped work outside the lock, and wakes as many idle workers as there is work for
-    /// beyond what those on their way will do.
-    fn unlock(&self, mut state: MutexGuard<'_, State>, dropped: Dropped) {
+    fn unlock(&self, state: MutexGuard<'_, State>, dropped: Dropped) {
+        self.unlock_up_to(state, dropped, usize::MAX);
+    }
+
+    /// Completions announce only what they readied. Delivery renews a wake even when
+    /// the host merged earlier notifications.
+    fn unlock_up_to(&self, state: MutexGuard<'_, State>, dropped: Dropped, limit: usize) {
         let closed = state.closed;
         let idle = self.idle.load(SeqCst);
         let woken = match state.tasks.first_key_value() {
@@ -807,21 +872,26 @@ impl Shared {
             Some((&first, entry)) if !closed && dropped.is_empty() => {
                 let finished = usize::from(matches!(entry.work, Work::Finished(_)));
                 let explore = self.admits(&state, first).map_or(0, |_| state.frontier.len());
-                idle.min((state.ready.len() + finished + explore).saturating_sub(state.woken))
+                let starved = self.feeds(&state, first).map_or(0, |_| state.starved.len());
+                idle.min(limit).min(state.ready.len() + finished + explore + starved)
             }
             _ => idle,
         };
         if woken > 0 {
             self.idle.fetch_sub(woken, SeqCst);
-            state.woken += woken;
         }
         drop(state);
         drop(dropped);
         if closed {
             self.reads.close();
         }
-        if woken > 0 {
-            (0..woken).for_each(|_| self.ring(Wake::Step));
+        for _ in 0..woken {
+            if closed && std::thread::panicking() {
+                // Preserve the original panic even if the host fails on every wake.
+                let _ = catch_unwind(AssertUnwindSafe(|| self.ring(Wake::Step)));
+            } else {
+                self.ring(Wake::Step);
+            }
         }
     }
 
@@ -847,8 +917,8 @@ impl Shared {
             return;
         }
         let mut state = self.state.lock();
-        state.unpark(&ready);
-        self.unlock(state, vec![]);
+        let count = state.unpark(&ready);
+        self.unlock_up_to(state, vec![], count);
     }
 
     /// Withdraws unissued work that a tighter dynamic condition excludes. The tables are evaluated
@@ -888,7 +958,8 @@ impl Shared {
 }
 
 impl State {
-    fn unpark(&mut self, waiters: &[Arc<Waiter>]) {
+    fn unpark(&mut self, waiters: &[Arc<Waiter>]) -> usize {
+        let before = self.ready.len();
         for waiter in waiters {
             let Some(entry) = self.tasks.get_mut(&waiter.at) else { continue };
             if !matches!(&entry.work, Work::Parked(_, other) if Arc::ptr_eq(other, waiter)) {
@@ -898,11 +969,13 @@ impl State {
             entry.work = Work::Waiting(task);
             self.ready.insert(waiter.at);
         }
+        self.ready.len() - before
     }
 
     fn start(&mut self, at: u64, grant: Grant) -> Option<Task> {
         self.frontier.remove(&at);
         self.ready.remove(&at);
+        self.starved.remove(&at);
         let entry = self.tasks.get_mut(&at)?;
         self.granted.sub(entry.grant);
         self.granted.add(grant);
@@ -916,6 +989,7 @@ impl State {
                 }
                 Some(task)
             }
+            Work::Starved(batch, _) => Some(Task::Batch(batch)),
             _ => None,
         }
     }

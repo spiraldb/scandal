@@ -107,7 +107,6 @@ fn a_value_counts_while_what_was_made_of_it_refers_to_it() {
             holds.hold(&reads.cell(&cell.erase()));
         }
         let leaves = [false, true].map(|likely| Slot::leaf(&reads, &taking(&cell, likely), None).0);
-        reads.reserve(leaves.iter());
         leaves.iter().for_each(|leaf| finish(&reads, leaf, || false));
         drop(holds);
         reads.trim(0, 0);
@@ -224,4 +223,17 @@ fn what_a_private_value_was_made_of_goes_with_its_user() {
         reads.trim(usize::MAX, 2);
         assert!(reads.reserved() <= 500, "{} after {at}", reads.reserved());
     }
+}
+
+#[test]
+fn peak_counts_unparsed_cells_without_adding_runway() {
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK);
+    let cells: Vec<_> = (0..10).map(|i| Cell::new(vec![metadata(i * 100)], |_| Ok(Step::Ready((), 8)))).collect();
+    for cell in &cells {
+        let slot = reads.cell(&cell.erase());
+        ask(&reads, &slot, Class::Speculative, 0);
+        pump(&reads, 1);
+    }
+    assert_eq!((reads.pending(), reads.reserved()), (0, 1000));
+    assert_eq!(reads.stats().peak_bytes, 1000);
 }

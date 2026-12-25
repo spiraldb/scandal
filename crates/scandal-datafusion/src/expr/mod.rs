@@ -38,12 +38,9 @@ use vortex_expr::{Expression, and_collect};
 use vortex_session::VortexSession;
 
 use decimal::try_translate_decimal_cast_comparison;
-pub(crate) use dynamic::{
-    OpenTimeDynamicPruning, convert_dynamic_filter_to_vortex, dynamic_conjuncts,
-    extract_open_time_dynamic_pruning,
-};
+pub(crate) use dynamic::{OpenTimeDynamicPruning, extract_open_time_dynamic_pruning};
 pub use dynamic::{
-    contains_dynamic_filter, extract_dynamic_field_ordinals, is_pure_dynamic_filter,
+    contains_dynamic_filter, convert_dynamic_filter_to_vortex, dynamic_conjuncts, extract_dynamic_field_ordinals, is_pure_dynamic_filter,
 };
 pub(crate) use hash_lookup::register as register_hash_lookup;
 pub(crate) use membership::df_scalar_to_vortex_for_field;
@@ -90,7 +87,7 @@ impl PushedPredicate {
         self
     }
 
-    pub(crate) fn has_residual(&self) -> bool {
+    pub fn has_residual(&self) -> bool {
         self.residual
     }
 
@@ -364,7 +361,7 @@ pub(crate) fn rebind_columns(
 
 /// Whether evaluating `expr` can never fail, so the scan may evaluate it on rows the host would
 /// skip (e.g. element filters hoisted ahead of an `UNNEST`, or advisory dynamic filters).
-pub(crate) fn is_infallible(expr: &Expression) -> bool {
+pub fn is_infallible(expr: &Expression) -> bool {
     expr.as_scalar()
         .is_none_or(|scalar_fn| scalar_fn.signature().is_infallible())
         && expr.children().iter().all(is_infallible)

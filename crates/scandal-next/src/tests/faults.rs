@@ -50,8 +50,8 @@ fn a_panic_on_an_io_thread_ends_the_scan() {
         let wakes = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&wakes);
         scan.set_wake(Arc::new(move |wake| if wake == Wake::Step {
-            count.fetch_add(1, SeqCst);
-            assert!(!in_wake || !ring.swap(false, SeqCst), "wake");
+            let n = count.fetch_add(1, SeqCst);
+            assert!(!in_wake || !ring.load(SeqCst), "wake {n}");
         }));
         let mut ctx = ExecutionCtx::new(session());
         while !matches!(scan.step(&mut ctx).unwrap(), Progress::Idle) {}
@@ -60,7 +60,8 @@ fn a_panic_on_an_io_thread_ends_the_scan() {
         let reads = if in_wake { scan.take_reads(8) } else { vec![] };
         armed.store(true, SeqCst);
         let io = || if in_wake { reads.into_iter().for_each(|read| scan.complete(read.id, Ok(answer(read)))) } else { drop(scan.take_reads(8)) };
-        assert!(catch_unwind(AssertUnwindSafe(io)).is_err());
+        let panic = catch_unwind(AssertUnwindSafe(io)).unwrap_err();
+        if in_wake { assert_eq!(panic.downcast_ref::<String>().unwrap(), "wake 0") }
         assert_eq!(wakes.load(SeqCst), 3, "everyone who was idle");
         assert!(scan.step(&mut ctx).is_err());
         assert!(matches!(scan.step(&mut ctx), Ok(Progress::Done)));

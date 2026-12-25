@@ -30,7 +30,7 @@ struct Inner {
     evidence: FxHashMap<(ConditionId, Kind), Consulted>,
     /// By set of open conditions: sum of the needed shares, and batches.
     waited: FxHashMap<SmallVec<[ConditionId; 4]>, (f64, f64)>,
-    /// Bytes and rows of leaves by field.
+    /// Bytes and rows of leaves by column.
     leaves: FxHashMap<usize, (u64, u64)>,
 }
 
@@ -102,10 +102,9 @@ impl Patience {
 
 #[derive(Default)]
 struct Consulted {
-    tested: u64,
+    tested: f64,
     /// Rows decided either way. A true proof also saves reading the column.
-    decided: u64,
-    excluded: u64,
+    decided: f64,
     patience: Patience,
 }
 
@@ -115,27 +114,30 @@ impl Ledger {
         let mut inner = self.0.lock();
         let entry = inner.evidence.entry((condition.id(), kind)).or_default();
         if entry.patience.renew(condition.generation()) {
-            (entry.tested, entry.decided, entry.excluded) = (0, 0, 0);
+            (entry.tested, entry.decided) = (0.0, 0.0);
         }
         entry.patience.try_now()
     }
 
-    pub fn consulted(&self, (condition, generation): (ConditionId, Generation), kind: Kind, tested: u64, excluded: u64, proven: u64) {
+    /// `tested` is None if that many addresses need not hold rows, and then all that counts is whether
+    /// it was of use.
+    pub fn consulted(&self, (condition, generation): (ConditionId, Generation), kind: Kind, tested: Option<u64>, excluded: u64, proven: u64) {
         let decided = excluded + proven;
         let mut inner = self.0.lock();
         let entry = inner.evidence.entry((condition, kind)).or_default();
         if generation != entry.patience.generation { return }
-        entry.tested += tested;
-        entry.decided += decided;
-        entry.excluded += excluded;
         entry.patience.answered(decided > 0);
+        if let Some(tested) = tested {
+            entry.tested += tested as f64;
+            entry.decided += decided as f64;
+        }
     }
 
     /// Expected fraction of rows this source decides. The prior counts as 1000 rows.
     pub fn expected(&self, condition: ConditionId, kind: Kind) -> f64 {
         let inner = self.0.lock();
-        let (tested, decided) = inner.evidence.get(&(condition, kind)).map_or((0, 0), |e| (e.tested, e.decided));
-        (decided as f64 + PRIOR_REJECTION * 1000.0) / (tested as f64 + 1000.0)
+        let (tested, decided) = inner.evidence.get(&(condition, kind)).map_or((0.0, 0.0), |e| (e.tested, e.decided));
+        (decided + PRIOR_REJECTION * 1000.0) / (tested + 1000.0)
     }
 
     /// What evaluating the condition is expected to take least for, on `candidates` or on all `rows`.
@@ -176,11 +178,11 @@ impl Ledger {
         entry.patience.answered(rejected * 100 >= rows);
     }
 
-    /// Work per rejected row, counting a byte to read as a nanosecond.
-    pub fn rank(&self, condition: &Condition) -> f64 {
+    /// Work per rejected row, counting a byte to read of the columns it takes as a nanosecond.
+    pub fn rank(&self, condition: &Condition, takes: &[usize]) -> f64 {
         let inner = self.0.lock();
-        let bytes: f64 = condition.fields().iter()
-            .filter_map(|field| inner.leaves.get(&field.0))
+        let bytes: f64 = takes.iter()
+            .filter_map(|column| inner.leaves.get(column))
             .map(|&(bytes, rows)| bytes as f64 / rows.max(1) as f64)
             .sum();
         let (rows, rejected, nanos) = inner.filters.get(&condition.id()).map_or((0, 0, 0), |f| (f.rows, f.rejected, f.nanos));
@@ -216,19 +218,14 @@ impl Ledger {
         entry.1 += 1.0;
     }
 
-    /// Expected share of bytes behind these conditions that will be needed. The prior is half, and
-    /// less for conditions that evidence has shown to be selective.
+    /// Expected share of bytes behind these conditions that will be needed. The prior is half: it is
+    /// about the rows that evidence has left, so what evidence excluded says nothing of them.
     pub fn useful(&self, conditions: &[ConditionId]) -> f64 {
-        let inner = self.0.lock();
-        let (needed, batches) = inner.waited.get(conditions).copied().unwrap_or_default();
-        let kept = |id: &ConditionId| {
-            let seen = [Kind::TreeZones, Kind::ColumnZones, Kind::Values].map(|kind| inner.evidence.get(&(*id, kind)));
-            seen.into_iter().flatten().map(|e| 1.0 - e.excluded as f64 / e.tested.max(1) as f64).product::<f64>()
-        };
-        (needed + 0.5 * conditions.iter().map(kept).product::<f64>()) / (batches + 1.0)
+        let (needed, batches) = self.0.lock().waited.get(conditions).copied().unwrap_or_default();
+        (needed + 0.5) / (batches + 1.0)
     }
 
-    /// Bytes and rows of leaves that were found, by field.
+    /// Bytes and rows of leaves that were found, by column.
     pub fn leaves(&self, found: impl Iterator<Item = (usize, (usize, u64))>) {
         let mut inner = self.0.lock();
         for (field, (bytes, rows)) in found {
@@ -281,7 +278,7 @@ mod tests {
         let ledger = Ledger::default();
         let key = (ConditionId(0), Kind::Values);
         ledger.0.lock().evidence.entry(key).or_default().patience.renew(1);
-        ledger.consulted((key.0, 0), key.1, 100, 0, 0);
-        assert_eq!(ledger.0.lock().evidence[&key].tested, 0);
+        ledger.consulted((key.0, 0), key.1, Some(100), 0, 0);
+        assert_eq!(ledger.0.lock().evidence[&key].tested, 0.0);
     }
 }

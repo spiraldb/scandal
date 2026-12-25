@@ -1,4 +1,4 @@
-//! A host of real threads, as strict about wakes as the contract allows: a wake reaches one thread,
+//! A host of real threads, as strict about wakes as the contract allows: some hosts merge pending wakes,
 //! and nobody looks again without one.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
@@ -16,11 +16,13 @@ use crate::table::Rng;
 
 /// Rings that nobody has answered yet.
 #[derive(Default)]
-struct Bell { rings: Mutex<usize>, heard: Condvar }
+struct Bell { merge: bool, rings: Mutex<usize>, heard: Condvar }
 
 impl Bell {
     fn ring(&self) {
-        *self.rings.lock() += 1;
+        let mut rings = self.rings.lock();
+        if self.merge && *rings != 0 { return }
+        *rings += 1;
         self.heard.notify_one();
     }
     /// False if it stays silent.
@@ -113,7 +115,7 @@ pub fn run(engine: &dyn Engine, setup: Setup, ctx: &mut ExecutionCtx) -> Outcome
     let mut rng = Rng::new(setup.seed ^ 0x7EAD);
     let (workers, readers) = (setup.workers, if rng.one_in(2) { 1 + rng.below(4) } else { 0 });
     let most = 1 + rng.below(4);
-    let (stepping, reading) = (Arc::new(Bell::default()), Arc::new(Bell::default()));
+    let (stepping, reading) = (Arc::new(Bell { merge: setup.seed % 2 == 0, ..Default::default() }), Arc::new(Bell::default()));
     engine.set_wake({
         let (stepping, reading) = (Arc::clone(&stepping), Arc::clone(&reading));
         Arc::new(move |wake| if wake == Wake::Reads && readers > 0 { reading.ring() } else { stepping.ring() })
@@ -144,6 +146,8 @@ pub fn run(engine: &dyn Engine, setup: Setup, ctx: &mut ExecutionCtx) -> Outcome
                         _ => {}
                     }
                 }
+                // A merged terminal wake must reach every worker.
+                if stepping.merge { stepping.ring() }
                 if left.fetch_sub(1, SeqCst) == 1 {
                     (0..readers).for_each(|_| reading.ring());
                 }
