@@ -66,6 +66,11 @@ impl DirectoryCursor {
         self.read_table(start, columns, store, &mut Vec::new(), groups)
     }
 
+    /// After a miss in the row groups, resuming no longer needs the statistics vector.
+    pub fn reading_groups(&self) -> bool {
+        matches!(self.position, DirectoryPosition::Groups(_))
+    }
+
     /// The block to go on in. None before the first one has been read.
     #[must_use]
     pub fn block(&self) -> Option<i64> {
@@ -92,7 +97,9 @@ impl DirectoryCursor {
         Some(end.saturating_sub(1) / store.block_payload())
     }
 
-    fn read_table(
+    /// Like `read_groups`, retaining table statistics. Pass the same statistics
+    /// vector when resuming a partially read column list.
+    pub fn read_table(
         &mut self,
         start: MetaBlockPointer,
         columns: &[DuckDbColumnDef],
