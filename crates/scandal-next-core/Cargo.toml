@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 description = "Scan state, packet queues and worker scheduling for scandal-next."
 
+[dependencies]
+smallvec.workspace = true
+
 [features]
 counts = []
 loom = ["dep:loom"]

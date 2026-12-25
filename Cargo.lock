@@ -6667,6 +6667,7 @@ name = "scandal-next-core"
 version = "0.1.0"
 dependencies = [
  "loom",
+ "smallvec",
 ]
 
 [[package]]
