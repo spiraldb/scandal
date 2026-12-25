@@ -1,0 +1,517 @@
+//! Random scans against a brute-force answer.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, LazyLock, mpsc};
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use scandal::plan::FieldOrdinal;
+use scandal_next::condition::Conditions;
+use scandal_next::plan::Retainer;
+use scandal_next::scan::{Config, Lookahead, Query, Scan};
+use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_array::ExecutionCtx;
+use vortex_array::scalar_fn::builtin::operators::{CompareOperator, FloatOrder};
+use vortex_expr::{Expression, and, col};
+use vortex_functions::expr::dynamic;
+
+use crate::driver::*;
+use crate::naive::Naive;
+use crate::table::*;
+use crate::toy::*;
+
+const UNSET: i64 = i64::MIN;
+
+/// `field op bound`, where the bound tightens and is absent at first.
+#[derive(Clone, Debug)]
+struct Dynamic {
+    field: usize,
+    /// Position among the static conjuncts.
+    at: usize,
+    less: bool,
+    /// Step number and new bound.
+    steps: Vec<(u64, i64)>,
+}
+
+#[derive(Debug)]
+struct Case {
+    seed: u64,
+    options: Options,
+    floats: FloatOrder,
+    filter: Vec<Pred>,
+    dynamic: Option<Dynamic>,
+    projection: Vec<usize>,
+    ordered: bool,
+    limit: Option<u64>,
+    workers: usize,
+    memory: usize,
+    lookahead: Lookahead,
+    profile: Profile,
+    jitter: bool,
+    retain: bool,
+    fail: bool,
+    cancel_at_step: Option<u64>,
+}
+
+struct Keep(Mutex<Vec<Arc<dyn std::any::Any + Send + Sync>>>);
+impl Retainer for Keep {
+    fn retain(&self, _: usize, value: Arc<dyn std::any::Any + Send + Sync>, _: usize) {
+        self.0.lock().push(value);
+    }
+}
+
+pub fn random_options(rng: &mut Rng, rows: usize) -> Options {
+    let mut file_rows = vec![];
+    let mut left = rows;
+    let most = rng.pick(&[1, 1, 3, 12]);
+    while file_rows.len() + 1 < most && left > 0 {
+        let n = rng.below(left + 1);
+        file_rows.push(n);
+        left -= n;
+    }
+    file_rows.push(left);
+    let all_open = rng.one_in(3);
+    let places = [Place::Absent, Place::Resident, Place::Read];
+    let uniform = rng.one_in(3);
+    let zones = (rng.pick(&places), rng.pick(&places));
+    let mut column = |field: usize| ColumnOptions {
+        paging: rng.pick(&[Paging::Pages, Paging::Pages, Paging::Refine, Paging::Refine, Paging::Whole]),
+        dict: if field == ID { Dict::None } else { rng.pick(&[Dict::None, Dict::Hidden, Dict::Likely, Dict::Declared]) },
+        page_rows: rng.pick(&[1, 7, 30, 100]).max(rows / 200),
+        even: rng.one_in(2),
+        group_zones: if uniform { zones.0 } else { rng.pick(&places) },
+        page_zones: if uniform { zones.1 } else { rng.pick(&places) },
+        pad: rng.pick(&[0, 0, 500, 100_000]),
+    };
+    Options {
+        columns: std::array::from_fn(&mut column),
+        open: file_rows.iter().map(|_| all_open || rng.one_in(3)).collect(),
+        file_rows,
+        group_rows: rng.pick(&[20, 100, 500]),
+        even_groups: rng.one_in(2),
+        deletes: rng.pick(&[Place::Absent, Place::Absent, Place::Resident, Place::Read]),
+        deletes_on_groups: rng.one_in(2),
+        delete_one_in: if rng.one_in(10) { 1 } else { rng.pick(&[3, 50]) },
+        sloppy: rng.one_in(2),
+        bare_root: rng.one_in(2),
+    }
+}
+
+fn log_uniform(rng: &mut Rng, max_bits: usize) -> u64 {
+    let bits = rng.below(max_bits + 1);
+    1 + rng.next() % (1 << bits)
+}
+
+impl Case {
+    fn random(seed: u64) -> (Self, Table, Toy) {
+        let mut rng = Rng::new(seed);
+        let rows = if rng.one_in(20) { rng.below(2) } else { rng.pick(&[50, 300, 300, 1000, 1000, 2000]) };
+        let table = Table::random(&mut rng, rows);
+        let mut options = random_options(&mut rng, rows);
+        if rng.one_in(4) {
+            options.columns.iter_mut().for_each(|c| c.dict = Dict::None);
+        }
+        // Mostly conditions that leave some rows.
+        let floats = rng.pick(&FLOAT_ORDERS);
+        let mut live: Vec<_> = (0..rows).collect();
+        let mut filter = vec![];
+        for _ in 0..rng.pick(&[0, 1, 1, 2, 3]) {
+            for attempt in 0..6 {
+                let pred = Pred::random(&mut rng, 2);
+                let left: Vec<_> = live.iter().copied().filter(|&r| pred.eval(&table, r, floats) == Some(true)).collect();
+                if !left.is_empty() || attempt == 5 {
+                    live = left;
+                    filter.push(pred);
+                    break;
+                }
+            }
+        }
+        if rng.one_in(4) {
+            let guard = match rng.below(3) {
+                0 => Pred::Cmp(A, CompareOperator::NotEq, V::I(0)),
+                1 => Pred::Cmp(A, CompareOperator::Gt, V::I(rng.below(4) as i64)),
+                _ => Pred::Not(Box::new(Pred::Cmp(A, CompareOperator::Eq, V::I(0)))),
+            };
+            let at = rng.below(filter.len() + 1);
+            filter.insert(at, guard);
+            let after = at + 1 + rng.below(filter.len() - at);
+            filter.insert(after, Pred::Div(rng.pick(&OPS), rng.below(13) as i64));
+        }
+        let dynamic = rng.one_in(3).then(|| {
+            let less = rng.one_in(2);
+            let (mut step, mut bound) = (0, if less { 110 } else { -10 });
+            let steps = (0..1 + rng.below(6))
+                .map(|_| {
+                    step += log_uniform(&mut rng, 7) - 1;
+                    let by = 1 + rng.below(25) as i64;
+                    bound += if less { -by } else { by };
+                    (step, bound)
+                })
+                .collect();
+            Dynamic { field: rng.pick(&[A, B, B]), at: rng.below(filter.len() + 1), less, steps }
+        });
+        let limit = rng.one_in(3).then(|| if rng.one_in(10) { 0 } else { log_uniform(&mut rng, 11) });
+        let mut projection: Vec<_> = (0..6).filter(|_| rng.one_in(2)).collect();
+        for i in (1..projection.len()).rev() {
+            projection.swap(i, rng.below(i + 1));
+        }
+        // Rows must be told apart where the answer is a choice.
+        if (dynamic.is_some() || limit.is_some()) && !projection.contains(&ID) {
+            projection.push(ID);
+        }
+        let case = Self {
+            seed,
+            floats,
+            dynamic,
+            projection,
+            filter,
+            ordered: rng.one_in(2),
+            limit,
+            workers: 1 + rng.below(8),
+            memory: rng.pick(&[1, 1 << 12, 1 << 16, 1 << 20, 1 << 30]),
+            lookahead: if rng.one_in(3) { Lookahead::Fixed(1 << rng.below(28)) } else { Lookahead::Adaptive },
+            profile: rng.pick(&PROFILES),
+            jitter: rng.one_in(2),
+            retain: rng.one_in(4),
+            fail: rng.one_in(8),
+            cancel_at_step: rng.one_in(10).then(|| log_uniform(&mut rng, 8)),
+            options,
+        };
+        let toy = Toy::write(&table, case.options.clone(), &mut rng);
+        (case, table, toy)
+    }
+
+    fn summary(&self) -> String {
+        format!(
+            "{}{}{}{}{}{}workers={} memory={} {:?} {}",
+            if self.ordered { "ordered " } else { "unordered " },
+            self.limit.map_or(String::new(), |l| format!("limit={l} ")),
+            if self.dynamic.is_some() { "dynamic " } else { "" },
+            if self.fail { "fail " } else { "" },
+            if self.cancel_at_step.is_some() { "cancel " } else { "" },
+            if self.options.deletes != Place::Absent { "deletes " } else { "" },
+            self.workers,
+            self.memory,
+            self.lookahead,
+            self.profile.name,
+        )
+    }
+
+    fn eligible(&self, table: &Table, toy: &Toy) -> Vec<bool> {
+        (0..table.rows)
+            .map(|r| !toy.deleted[r] && self.filter.iter().all(|p| p.eval(table, r, self.floats) == Some(true)))
+            .collect()
+    }
+
+    /// Meets the bound that was in force at the end.
+    fn final_bound(&self, table: &Table, row: usize, bound: i64) -> bool {
+        let Some(d) = &self.dynamic else { return true };
+        let Some(v) = &table.columns[d.field][row] else { return bound == UNSET };
+        bound == UNSET || if d.less { int(v) < bound } else { int(v) > bound }
+    }
+}
+
+fn dynamic_expr(field: usize, less: bool, bound: &Arc<AtomicI64>) -> Expression {
+    let bound = Arc::clone(bound);
+    dynamic(
+        if less { CompareOperator::Lt } else { CompareOperator::Gt },
+        move || {
+            let v = bound.load(SeqCst);
+            (v != UNSET).then(|| v.into())
+        },
+        DType::Primitive(PType::I64, Nullability::NonNullable),
+        true,
+        col(NAMES[field]),
+    )
+}
+
+/// Tightening less-than bound for other modules.
+pub fn below(field: usize, bound: &Arc<AtomicI64>) -> Expression {
+    dynamic_expr(field, true, bound)
+}
+
+pub struct Report {
+    outcome: Outcome,
+    expected: usize,
+}
+
+fn run_case(seed: u64, real: bool) -> Report {
+    let (case, table, toy) = Case::random(seed);
+    let session = scandal::session::new_scan_session();
+    let mut ctx = ExecutionCtx::new(session.clone());
+    let bound = Arc::new(AtomicI64::new(UNSET));
+    let mut parts: Vec<_> = case.filter.iter().map(|p| p.expr(case.floats)).collect();
+    if let Some(d) = &case.dynamic {
+        parts.insert(d.at, dynamic_expr(d.field, d.less, &bound));
+    }
+    let filter = parts.into_iter().reduce(and).map(|f| f.bind(&root_dtype()).unwrap());
+    let conditions = Arc::new(Conditions::compile(&root_dtype(), filter.as_ref(), &session).unwrap());
+
+    let probe = Arc::new(Probe::default());
+    let clock = Clock::new(Arc::clone(&probe));
+    let costs = Costs { open_ps_per_byte: 500, decode_ps_per_value: 2000 };
+    let plan = toy.plan(&probe, costs, &session).unwrap();
+    // Fail a byte at a place that scans tend to visit.
+    let mut rng = Rng::new(seed ^ 0xFA11);
+    let fail = case.fail.then(|| {
+        let object = rng.below(toy.objects.len());
+        let len = toy.objects[object].len();
+        let at = if rng.one_in(3) { len - 1 } else { rng.next() % len };
+        (object as u32, at)
+    });
+
+    let engine: Box<dyn Engine> = if real {
+        let now = Arc::clone(&clock);
+        let query = Query {
+            conditions,
+            projection: case.projection.iter().map(|&f| FieldOrdinal(f)).collect(),
+            ordered: case.ordered,
+            limit: case.limit,
+        };
+        let config = Config {
+            workers: case.workers,
+            memory: case.memory,
+            lookahead: case.lookahead,
+            clock: Arc::new(move || now.now()),
+            retainer: case.retain.then(|| Arc::new(Keep(Mutex::default())) as _),
+        };
+        Box::new(Scan::open(plan, query, config).unwrap())
+    } else {
+        Box::new(Naive::new(plan, conditions, case.projection.clone(), case.limit, seed % 2 == 0))
+    };
+    let mut tighten = case.dynamic.iter().flat_map(|d| d.steps.clone()).peekable();
+    let live = Arc::clone(&bound);
+    let setup = Setup {
+        toy: &toy,
+        probe: Arc::clone(&probe),
+        clock,
+        workers: case.workers,
+        profile: case.profile,
+        step_ns: 1000,
+        seed,
+        jitter: case.jitter,
+        fail,
+        cancel_at_step: case.cancel_at_step,
+        max_steps: 300_000,
+        before_step: Box::new(move |step| {
+            while let Some((_, to)) = tighten.next_if(|(at, _)| *at <= step) {
+                live.store(to, SeqCst);
+            }
+        }),
+        on_batch: Box::new(|_| {}),
+    };
+    let outcome = run(&*engine, setup, &mut ctx);
+    let bound = bound.load(SeqCst);
+    let expected = check(&case, &table, &toy, &probe, &outcome, bound, &mut ctx);
+    Report { outcome, expected }
+}
+
+fn check(case: &Case, table: &Table, toy: &Toy, probe: &Probe, out: &Outcome, bound: i64, ctx: &mut ExecutionCtx) -> usize {
+    if let Some(fault) = &out.fault {
+        panic!("{fault}");
+    }
+    let eligible = case.eligible(table, toy);
+    let all: Vec<_> = (0..table.rows).filter(|&r| eligible[r]).collect();
+    if let Some(((file, field, part), n)) = probe.opens.lock().iter().find(|(_, n)| **n > 1) {
+        panic!("leaf opened {n} times: file {file} field {field} group {} page {}", part >> 16, part & 0xFFFF);
+    }
+    assert_eq!(out.reads_after_cancel, 0, "reads issued after cancel");
+    let stats = &out.engine;
+    let arrived = (out.reads - out.reads_failed, out.bytes - out.bytes_failed);
+    assert_eq!((stats.reads, stats.bytes_read), arrived, "read counters");
+    let allowed = case.memory.saturating_add(2 * toy.largest_group as usize + (1 << 20));
+    assert!(stats.peak_bytes <= allowed, "peak {} over memory {} (+ a group of {})", stats.peak_bytes, case.memory, toy.largest_group);
+    if let Some(error) = &out.error {
+        assert!(out.reads_failed > 0, "unexpected error: {error}");
+        assert!(error.contains("injected"), "the wrong error: {error}");
+    }
+
+    // Everything delivered must be right, even before an error or cancellation.
+    let mut got: Vec<Vec<Option<V>>> = vec![];
+    let mut last_start = 0;
+    for batch in &out.batches {
+        let (n, columns) = batch_columns(&batch.array, &case.projection, ctx);
+        assert!(!case.ordered || batch.start >= last_start, "batch starts go back");
+        last_start = batch.start;
+        got.extend((0..n).map(|i| columns.iter().map(|c| c[i].clone()).collect()));
+    }
+    let want = |row: usize| -> Vec<_> { case.projection.iter().map(|&f| table.columns[f][row].clone()).collect() };
+    let complete = out.error.is_none() && !out.cancelled;
+    let limit = case.limit.map_or(usize::MAX, |l| l as usize);
+    assert!(got.len() <= limit, "{} rows over the limit {limit}", got.len());
+
+    if let Some(at) = case.projection.iter().position(|&f| f == ID) {
+        let rows: Vec<_> = got
+            .iter()
+            .map(|row| {
+                let v = int(row[at].as_ref().expect("an id"));
+                let r = ((v - 7) / 3) as usize;
+                assert!(id(r) == v && r < table.rows, "id {v} is not in the table");
+                assert_eq!(*row, want(r), "contents of row {r}");
+                assert!(eligible[r], "row {r} should not be output");
+                r
+            })
+            .collect();
+        if case.ordered {
+            assert!(rows.is_sorted(), "out of order");
+        }
+        let mut seen = rows.clone();
+        seen.sort_unstable();
+        assert!(seen.windows(2).all(|w| w[0] != w[1]), "a row was output twice");
+        let required = all.iter().copied().filter(|&r| case.final_bound(table, r, bound));
+        // A full ordered limit answers for the rows up to its last one, an unordered one for none.
+        let until = match rows.last() {
+            _ if rows.len() < limit => usize::MAX,
+            Some(&last) if case.ordered => last,
+            _ => 0,
+        };
+        if complete {
+            for r in required.take_while(|&r| r < until) {
+                assert!(seen.binary_search(&r).is_ok(), "row {r} is missing ({} of {} rows)", rows.len(), all.len());
+            }
+        } else if case.ordered && case.dynamic.is_none() {
+            assert!(all.starts_with(&rows), "not a prefix");
+        }
+    } else {
+        // No limit and no dynamic condition.
+        let mut expected: Vec<_> = all.iter().map(|&r| want(r)).collect();
+        if case.ordered {
+            assert!(expected.starts_with(&got), "ordered rows differ ({} for {})", got.len(), expected.len());
+        } else {
+            got.sort_unstable();
+            expected.sort_unstable();
+        }
+        if complete {
+            assert_eq!(got.len(), expected.len(), "row count");
+            assert!(got == expected, "unordered rows differ");
+        }
+    }
+    all.len()
+}
+
+static PANICS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+
+fn env(name: &str, default: u64) -> u64 {
+    std::env::var(name).map_or(default, |v| v.parse().expect(name))
+}
+
+/// On its own thread, so that a step that never returns is reported too.
+fn one_case(seed: u64, real: bool) -> Result<Report, String> {
+    let (tx, rx) = mpsc::channel();
+    let name = format!("case-{seed}-{real}");
+    std::thread::Builder::new()
+        .name(name.clone())
+        .spawn(move || {
+            let _ = tx.send(catch_unwind(AssertUnwindSafe(|| run_case(seed, real))).map_err(|_| ()));
+        })
+        .unwrap();
+    match rx.recv_timeout(Duration::from_secs(60)) {
+        Ok(Ok(report)) => Ok(report),
+        Ok(Err(())) => Err(PANICS.lock().remove(&name).unwrap_or_default()),
+        Err(_) => Err("a step did not return within 60 s".into()),
+    }
+}
+
+fn run_cases(real: bool, default: u64) {
+    let (start, count) = (env("SIM_SEED", 0), env("SIM_CASES", default));
+    let quiet = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("");
+        if name.starts_with("case-") {
+            PANICS.lock().insert(name.into(), info.to_string().replace('\n', " "));
+        } else {
+            quiet(info);
+        }
+    }));
+    let mut failures: BTreeMap<String, Vec<(u64, String)>> = BTreeMap::new();
+    let mut totals = [0_u64; 7];
+    let (mut waste_differs, mut reread, mut reparsed) = (vec![], vec![], vec![]);
+    // Cases are independent, so running several at once does not change any of them.
+    let next = AtomicU64::new(start);
+    let results = Mutex::new(BTreeMap::new());
+    std::thread::scope(|scope| {
+        for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get().min(16)) {
+            scope.spawn(|| {
+                loop {
+                    let seed = next.fetch_add(1, SeqCst);
+                    if seed >= start + count {
+                        break;
+                    }
+                    let result = one_case(seed, real);
+                    results.lock().insert(seed, result);
+                }
+            });
+        }
+    });
+    for (seed, result) in results.into_inner() {
+        let error = match result {
+            Ok(report) => {
+                let out = report.outcome;
+                let empty = report.expected == 0;
+                let add = [1, out.error.is_some().into(), out.cancelled.into(), empty.into(), out.reads_failed.min(1), out.reads, out.steps];
+                totals.iter_mut().zip(add).for_each(|(t, x)| *t += x);
+                if real && out.error.is_none() && out.wasted != out.engine.bytes_wasted {
+                    waste_differs.push((seed, out.wasted, out.engine.bytes_wasted));
+                }
+                if out.reparsed > 0 {
+                    reparsed.push((seed, out.reparsed));
+                }
+                if out.reread > 0 {
+                    reread.push((seed, out.reread));
+                }
+                continue;
+            }
+            Err(error) => error,
+        };
+        // Group by the text up to the first digit after the location.
+        let text = error.split_once(": ").map_or(&*error, |x| x.1);
+        let at = error.split_whitespace().find(|w| w.contains(".rs:")).unwrap_or("");
+        let key = format!("{at} {}", text.chars().take_while(|c| !c.is_ascii_digit()).take(120).collect::<String>());
+        failures.entry(key).or_default().push((seed, error));
+    }
+    let [ok, errors, cancelled, empty, failed, reads, steps] = totals;
+    println!("{ok} of {count} cases passed: {errors} with an error, {failed} with a failed read, {cancelled} cancelled, {empty} with no eligible row; {reads} reads, {steps} steps");
+    println!("waste counters differ in {} cases, first {:?}", waste_differs.len(), waste_differs.iter().take(5).collect::<Vec<_>>());
+    println!("bytes read twice in {} cases, first {:?}", reread.len(), reread.iter().take(5).collect::<Vec<_>>());
+    println!("metadata parsed twice in {} cases, first {:?}", reparsed.len(), reparsed.iter().take(5).collect::<Vec<_>>());
+    if failures.is_empty() {
+        return;
+    }
+    let mut text = String::new();
+    for (key, cases) in &failures {
+        let seeds: Vec<_> = cases.iter().map(|c| c.0).take(12).collect();
+        let (seed, error) = &cases[0];
+        writeln!(text, "{} x {key}\n    seeds {seeds:?}\n    {}\n    {error}", cases.len(), Case::random(*seed).0.summary()).unwrap();
+    }
+    if count == 1 {
+        writeln!(text, "{:#?}", Case::random(start).0).unwrap();
+    }
+    panic!("{} of {count} cases failed\n{text}", count - ok);
+}
+
+/// The toy, the simulator and this oracle, without the real scan.
+#[test]
+fn naive_reader_matches() {
+    run_cases(false, 300);
+}
+
+#[test]
+fn oracle() {
+    run_cases(true, 300);
+}
+
+#[test]
+fn same_seed_same_run() {
+    let run = |seed| {
+        let out = run_case(seed, false).outcome;
+        (out.elapsed, out.cpu, out.steps, out.reads, out.bytes, out.wasted, out.stalled_io)
+    };
+    for seed in 0..40 {
+        // Seeds that expect an error or cancel are as repeatable as the rest.
+        assert_eq!(run(seed), run(seed), "seed {seed}");
+    }
+}

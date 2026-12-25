@@ -1,0 +1,17 @@
+//! Deterministic simulator, toy format and oracle for the scan loop. See `sim/*.rs`.
+//!
+//! `SIM_SEED` and `SIM_CASES` select oracle cases. `lookahead_study` is ignored by default.
+#![allow(dead_code)]
+
+#[path = "sim/driver.rs"]
+mod driver;
+#[path = "sim/naive.rs"]
+mod naive;
+#[path = "sim/oracle.rs"]
+mod oracle;
+#[path = "sim/study.rs"]
+mod study;
+#[path = "sim/table.rs"]
+mod table;
+#[path = "sim/toy.rs"]
+mod toy;

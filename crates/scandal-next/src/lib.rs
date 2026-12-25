@@ -1,5 +1,15 @@
 //! Scan engine where formats describe and the scan decides. See docs/next/DESIGN.md.
 
+mod batch;
 pub mod condition;
+mod evidence;
+mod explore;
+mod known;
+mod ledger;
 pub mod plan;
+mod policy;
+mod reads;
+mod resolve;
 pub mod scan;
+#[cfg(test)]
+mod tests;

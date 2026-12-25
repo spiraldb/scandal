@@ -117,10 +117,10 @@ A worker carries a hint of its last position, so that unordered work prefers nei
 Runway is the bytes that are registered, in flight, or arrived but not decoded. An exploring task counts its estimated yield from the moment it is claimed, so workers do not stampede.
 
 ```text
-target = bytes consumed per busy CPU second x workers x observed latency
+target = gain x min(CPU consumption rate, delivered bandwidth) x base latency
 ```
 
-It is one number, clamped by memory. It starts at one region per worker. It grows only if a worker idled while nothing registered was waiting to be issued and the last `take_reads` left host capacity unused; a saturated transport is not a reason to look further ahead. It shrinks when fetched bytes are discarded.
+It is one number, clamped by memory. Base latency is a recent minimum, so our own queueing cannot inflate it. Delivered bandwidth is a recent maximum. The scan starts at one region per worker and grows while delivered bandwidth keeps rising. Reading further ahead than this only lengthens the queue and adds waste. Speculative reads use spare capacity: they are issued only when required reads leave the pipe short of the target.
 
 The earliest live task may always proceed, so ordered output cannot deadlock. The budget is therefore soft by one task.
 

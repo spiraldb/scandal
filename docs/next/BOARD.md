@@ -16,8 +16,11 @@ Working notes for `ngates/scandal-next`. Newest entries at the bottom of each se
 |---|---|---|---|
 | T0 | Adversarial design review | Fable, high | done: proceed after changes, all applied |
 | T1 | Predicate seam: conjuncts, zone proofs and exact filters over `scandal::compile` | Opus, low | done |
-| T2 | Core loop: `scan.rs`, `reads.rs`, `policy.rs`, `ledger.rs` | Opus, medium | running |
-| T3 | Simulator, toy format, oracle | Opus, low | running |
+| T2 | Core loop: `scan.rs`, `reads.rs`, `policy.rs`, `ledger.rs` | Opus, medium | done; lookahead gate missed, 14 of 20 cells |
+| T3 | Simulator, toy format, oracle | Opus, low | done |
+| T4 | Link prior, batch sequence, held-out multi-seed study, resident scaling on real threads | Opus, medium | running |
+| T5 | Independent code review of the core at the T2 commit | Opus, high | running |
+| T6 | Parquet flat reader on the new types, compared with the current engine | Opus, medium | running |
 
 ## Decisions
 
@@ -27,6 +30,9 @@ Working notes for `ngates/scandal-next`. Newest entries at the bottom of each se
 - D4. T0 blocking changes B1 to B6 accepted. Dynamic conditions are advisory, so generations leave the lattice.
 - D5. `Shape::Dict`, `Keep`, `Role`, `Pending` and `Open` removed. Dictionary filtering returns at M3 only if codes-only reads are measured to matter.
 - D6. One `Step` convention for parsers and codecs.
+- D7. The lookahead target is a bandwidth-delay product, not CPU rate x average latency. The first study showed 102 MB of lookahead on a link that needs 1.5 MB.
+- D8. M1 is not passed. The remaining misses are tuning and cold start, not structure, so Parquet starts in parallel. M1 is judged on seeds not used for tuning.
+- D9. The host may supply a starting estimate of the link, since it knows whether a store is local or remote. Measurements replace it.
 
 ## Findings
 
@@ -78,3 +84,27 @@ Simplifications
 - `Proof` carries the generation, and dynamic conditions also get `proven_true` at that generation. The old engine proves only false for them.
 - Under a nullable root struct null counts are ignored, so `is_null` and most true proofs are lost there.
 - A condition that reads no field, such as `false`, gets no proof because there is no zone table to give it rows.
+
+### T3
+
+- Built `crates/scandal-next/tests/sim.rs` and `tests/sim/{table,toy,driver,naive,oracle,study}.rs`. `naive.rs` is a reader with no policy that runs under the same simulator and oracle. No `src/` changes.
+- Run: `cargo test -p scandal-next --test sim`. Oracle seeds: `SIM_SEED=236 SIM_CASES=1 ... -- --nocapture oracle::oracle` prints the case. Study: `... -- --nocapture --ignored study`.
+- An intermediate T2 snapshot lost all rows on seeds 236, 2444 and 4162, each with a limit and one byte of memory. The snapshot at the end of T3 passes them. See the T3 report for the counts.
+- M1 gate not met. Adaptive is within 15% of the best fixed window on full scans and small files, but takes 4.1 times as long on the selective filter on NVMe, 4.9 times on the tightening bound on the slow link, 4.7 times on NVMe, and 2.0 times on the ordered limit on the slow link. One seed per cell, still-moving engine.
+- About half the oracle cases read some bytes twice, although no leaf is opened and no metadata is parsed twice. Probably gap bytes of coalesced reads that are needed later. Not investigated.
+- API gaps. (a) `Batch` has no sequence number, so a host with several threads cannot tell in which order `step` returned ordered batches; the simulator uses return order. (b) Nothing tells a pump that reads were registered; the simulator calls `take_reads` after every step and completion. (c) `Stats` does not say whether a failed read counts; the oracle expects only successful ones.
+- Simulator limits: a step takes effect at its start and then occupies its worker, so the clock can run back by one step between workers. Filter evaluation is not charged. The device is one shared pipe. Real threads are not exercised.
+- Not covered: `Evidence::Index`, reuse of a plan by a second scan, nested data, nullable root.
+
+### T2
+
+- Built in `crates/scandal-next/src`: `scan` (742 lines: state, claiming, delivery, limits), `explore` (477), `resolve` (341), `reads` (322), `batch` (306), `evidence` (196), `known` (142), `policy` (141), `ledger` (138), `tests` (405). Public signatures unchanged.
+- Run: `--lib` 14 pass; the four-thread test 30 more times; oracle 30,000 seeds pass. Study run once per variant, always seed 1.
+- **Lookahead gate not met.** 14 of 20 cells are within 1.15 of the best fixed window. Outside: ordered limit on object 1.87, tightening top k on slow 1.20, object 1.18 and NVMe 1.16, selective filter on NVMe 1.18, many small files on object 1.17. The worst cell before the new rule was 4.9.
+- Five variants of the new rule were run and this one was picked on the same cells, so the ratios are optimistic. Another seed or workload has not been tried.
+- The gain of 2 with a minimum base latency underfills a link whose latency varies by half: full scan 1.42 on slow and 2.00 on object. The code uses a mean over reads issued with little else on the way instead. That still includes a coalesced read's own transfer: the first top k read on slow is 4.2 MB and measured 105 ms on a 30 ms link, which makes the target about four times too large. Removing transfer time (latency less bytes delivered meanwhile over bandwidth) fixed that cell (1.00 to 1.10) but gave 2.12 to 2.25 on the object full scan. A host that reports time to first byte would settle it.
+- Ordered limit on object: the scan starts at one region per worker and only learns the link after a round trip, so it takes two where the best window takes one.
+- Bytes read twice: gap bytes. With `MAX_GAP` zero, 19 of 3,000 cases reread instead of 1,351, for 25% more reads. The 19 are not explained.
+- `Batch` needs a gapless sequence number: `start` ascends, but a host with several threads cannot tell whether an earlier batch is still in another thread's hands. Not added, because `tests/sim/driver.rs` builds `Batch` by its fields and T2 may not edit it.
+- Deviations: two pools instead of one runway sum, since what tasks are still exploring for reaches the link a round trip later; speculative bytes do not count against exploring; under a limit exploring also stops when expected survivors exceed what is missing by a quarter; the target no longer shrinks when bytes are discarded; bandwidth is a lifetime maximum, not a windowed one.
+- Limits: no worker position hint. Conditions over two fields are proven only by evidence that covers both. The memory limit uses compressed sizes until a leaf is opened, and excludes cells. `take_reads` evaluates zone tables when a bound tightens. `leaves_reopened` counts in debug builds only.
