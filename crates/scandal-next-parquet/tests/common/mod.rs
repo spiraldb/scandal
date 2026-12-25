@@ -1,6 +1,5 @@
 //! Random columns, predicates and scans, for the readers of any format.
 
-use std::any::Any;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
@@ -9,9 +8,8 @@ use arrow_schema::{DataType, Field, TimeUnit};
 use bytes::Bytes;
 use scandal::compile::apply_bound_rebound;
 use scandal::plan::FieldOrdinal;
-use scandal_next::condition::Conditions;
-use scandal_next::plan::{AnyCell, Cell, Input, Inputs, Need, Plan, Span, Step};
-use scandal_next::scan::{Config, Lookahead, Progress, Query, Scan, Stats};
+use scandal_next::plan::{Cell, Plan, Span};
+use scandal_next::scan::{Config, Lookahead, Progress, Query, Scan, Stats, Wanted};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, StructArray as VortexStruct};
 use vortex_array::{IntoArray, VortexSessionExecute};
@@ -141,18 +139,25 @@ fn slice(file: &Bytes, span: Span) -> ByteBuffer {
     ByteBuffer::from(file.slice(span.offset as usize..span.offset as usize + span.len as usize))
 }
 
-fn resolve(cell: &dyn AnyCell, file: &Bytes) -> VortexResult<Arc<dyn Any + Send + Sync>> {
-    let (mut inputs, mut needs) = (vec![], cell.inputs().to_vec());
+/// Runs to the end on one of two workers, with reads that complete in any order.
+fn drive(rng: &mut Rng, scan: &Scan, file: &Bytes) -> VortexResult<Vec<vortex_array::ArrayRef>> {
+    let (mut worker, _unused) = (scan.worker(), scan.worker());
+    let (mut batches, mut flying) = (vec![], vec![]);
     loop {
-        for need in &needs {
-            inputs.push(match need {
-                Need::Bytes(span) => Input::Bytes(slice(file, *span)),
-                Need::Value(cell) => Input::Value(resolve(cell.as_ref(), file)?),
-            });
+        let mut idle = false;
+        match worker.step(|| 0, flying.len() < 8)? {
+            Progress::Output(batch) => batches.push(batch.array),
+            Progress::Read(read) => { flying.push(read); continue }
+            Progress::Continue => {}
+            Progress::Idle => idle = true,
+            Progress::Done => return Ok(batches),
         }
-        match cell.parse(&Inputs(&inputs))? {
-            Step::Ready(value, _) => return Ok(value),
-            Step::More(more) => needs = more,
+        assert!(!idle || !flying.is_empty(), "idle with nothing in flight");
+        while !flying.is_empty() && (idle || rng.below(3) == 0) {
+            let read = flying.swap_remove(rng.below(flying.len()));
+            let bytes = slice(file, read.span());
+            read.complete(0, Ok(bytes));
+            idle = false;
         }
     }
 }
@@ -168,38 +173,20 @@ pub fn scan(
     projection: &[usize],
     session: &VortexSession,
 ) -> VortexResult<(Vec<vortex_array::ArrayRef>, Stats)> {
-    let plan = resolve(open(0, file.len() as u64, session).erase().as_ref(), file)?;
-    let plan = Arc::clone(plan.downcast_ref::<Arc<Plan>>().unwrap());
-    let filter = filter.map(|filter| filter.bind(&plan.dtype)).transpose()?;
+    let root = open(0, file.len() as u64, session);
+    let loading = Scan::load(&root, Config::new(session.clone()));
+    drive(rng, &loading, file)?;
+    let plan = Arc::clone(&*root.get().expect("a loaded plan"));
     let query = Query {
-        conditions: Arc::new(Conditions::compile(&plan.dtype, filter.as_ref(), session)?),
+        filter: filter.map(|filter| filter.bind(&plan.dtype)).transpose()?,
         projection: projection.iter().map(|&field| FieldOrdinal(field)).collect(),
         ordered: true,
-        limit: None,
+        wanted: Wanted::All,
     };
     let lookahead = rng.pick(&[Lookahead::Adaptive, Lookahead::Fixed(0), Lookahead::Fixed(1 << 20)]);
-    let config = Config { workers: 2, memory: 1 << 24, lookahead, clock: Arc::new(|| 0), link: scandal_next::scan::LinkEstimate::LOCAL_DISK };
-    let scan = Scan::open(plan, query, config)?;
-    let mut ctx = session.create_execution_ctx();
-    let (mut batches, mut flying) = (vec![], vec![]);
-    loop {
-        let mut idle = false;
-        match scan.step(&mut ctx)? {
-            Progress::Batch(batch) => batches.push(batch.array),
-            Progress::Continue => {}
-            Progress::Idle => idle = true,
-            Progress::Done => return Ok((batches, scan.stats())),
-        }
-        flying.extend(scan.take_reads(8));
-        if idle {
-            assert!(!flying.is_empty(), "idle with nothing in flight");
-        }
-        while !flying.is_empty() && (idle || rng.below(3) == 0) {
-            let read = flying.swap_remove(rng.below(flying.len()));
-            scan.complete(read.id, Ok(slice(file, read.span)));
-            idle = false;
-        }
-    }
+    let scan = Scan::open(plan, query, Config { memory: 1 << 24, lookahead, ..Config::new(session.clone()) })?;
+    let batches = drive(rng, &scan, file)?;
+    Ok((batches, scan.stats()))
 }
 
 fn arrow(array: vortex_array::ArrayRef, session: &VortexSession) -> ArrayRef {

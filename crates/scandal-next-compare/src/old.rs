@@ -5,6 +5,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 
+use parking_lot::Mutex;
 use scandal::format::{FileFormat, ScanHints};
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalReadId, PhysicalReadResult};
 use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorker, ScanWorkerProgress};
@@ -25,7 +26,8 @@ use crate::queries::Case;
 pub struct Old {
     scan: Scan,
     len: u64,
-    readers: Bell,
+    /// One for each worker, because this engine wakes the workers that it has work for.
+    bells: Mutex<Vec<Arc<Bell>>>,
 }
 
 struct Ring(Arc<Bell>);
@@ -36,24 +38,24 @@ impl Wake for Ring {
     }
 }
 
-fn take(scheduler: &IoScheduler, len: u64, max: usize) -> Vec<ReadAt> {
+fn take(scheduler: &IoScheduler, len: u64, max: usize) -> Vec<(PhysicalReadId, ReadAt)> {
     let mut reads = vec![];
     scheduler.take_reads(max, &mut reads);
-    let at = |id: PhysicalReadId, read: ByteRead| match read {
+    let at = |read: ByteRead| match read {
         ByteRead::Range { byte_offset, len_bytes, alignment } => {
-            ReadAt { id: id.0, offset: byte_offset, len: len_bytes as usize, align: alignment }
+            ReadAt { offset: byte_offset, len: len_bytes as usize, align: alignment }
         }
         ByteRead::Suffix { len_bytes } => {
             let n = u64::from(len_bytes).min(len);
-            ReadAt { id: id.0, offset: len - n, len: n as usize, align: read.alignment() }
+            ReadAt { offset: len - n, len: n as usize, align: read.alignment() }
         }
     };
-    reads.into_iter().map(|read| at(read.id, read.read)).collect()
+    reads.into_iter().map(|read| (read.id, at(read.read))).collect()
 }
 
-fn complete(scheduler: &IoScheduler, len: u64, read: ReadAt, bytes: SharedVortexResult<ByteBuffer>) {
+fn complete(scheduler: &IoScheduler, len: u64, id: PhysicalReadId, bytes: SharedVortexResult<ByteBuffer>) {
     let result = bytes.map(|bytes| PhysicalReadResult::new(BufferHandle::new_host(bytes), Some(len)));
-    scheduler.complete(PhysicalReadId(read.id), result);
+    scheduler.complete(id, result);
 }
 
 pub fn open(case: &Case, disk: &Disk, session: &VortexSession, workers: usize) -> VortexResult<Old> {
@@ -74,8 +76,8 @@ pub fn open(case: &Case, disk: &Disk, session: &VortexSession, workers: usize) -
             match opening.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
                 Poll::Ready(file) => break file?.into_node(),
                 Poll::Pending => {
-                    for read in take(&scheduler, disk.len, usize::MAX) {
-                        complete(&scheduler, disk.len, read, disk.read(read.offset, read.len, read.align));
+                    for (id, read) in take(&scheduler, disk.len, usize::MAX) {
+                        complete(&scheduler, disk.len, id, disk.read(read.offset, read.len, read.align));
                     }
                 }
             }
@@ -91,41 +93,56 @@ pub fn open(case: &Case, disk: &Disk, session: &VortexSession, workers: usize) -
         .with_expected_workers(workers)
         .with_predicate_timing()
         .start();
-    Ok(Old { scan, len: disk.len, readers: Bell::default() })
+    Ok(Old { scan, len: disk.len, bells: Mutex::default() })
+}
+
+impl Old {
+    fn read(&self) -> Option<(PhysicalReadId, ReadAt)> { take(self.scan.scheduler(), self.len, 1).pop() }
 }
 
 impl Job for Old {
     /// The registration lives until the next step.
     type Worker = (ScanWorker, Option<WaitRegistration>, Arc<Bell>);
+    type Read = (PhysicalReadId, ReadAt);
     fn worker(&self) -> Self::Worker {
-        (self.scan.worker(), None, Arc::default())
+        let bell = Arc::<Bell>::default();
+        self.bells.lock().push(Arc::clone(&bell));
+        (self.scan.worker(), None, bell)
     }
     fn bell<'a>(&'a self, worker: &'a Self::Worker) -> &'a Bell {
         &worker.2
     }
-    fn readers(&self) -> &Bell {
-        &self.readers
+    fn ring(&self) {
+        self.bells.lock().iter().for_each(|bell| bell.ring());
     }
-    fn step(&self, (worker, parked, bell): &mut Self::Worker, _: &mut ExecutionCtx) -> VortexResult<Progress> {
+    fn step(&self, (worker, parked, bell): &mut Self::Worker, _: &mut ExecutionCtx, can_issue: bool) -> VortexResult<Progress<Self::Read>> {
         *parked = None;
-        let progress = worker.step_inline()?;
-        // This engine does not say when it has reads.
-        self.readers.ring();
-        Ok(match progress {
+        let read = || if can_issue { self.read() } else { None };
+        if let Some(read) = read() {
+            return Ok(Progress::Read(read));
+        }
+        Ok(match worker.step_inline()? {
             ScanWorkerProgress::Batch(array) => Progress::Batch(array),
             ScanWorkerProgress::Yield => Progress::Continue,
             ScanWorkerProgress::Blocked(waiter) => {
                 *parked = waiter.register_scoped(Arc::new(Ring(Arc::clone(bell))).into());
-                if parked.is_some() { Progress::Idle } else { Progress::Continue }
+                // This engine does not say when it has reads.
+                match read() {
+                    Some(read) => Progress::Read(read),
+                    None if parked.is_some() => Progress::Idle,
+                    None => Progress::Continue,
+                }
             }
             ScanWorkerProgress::Done => Progress::Done,
             ScanWorkerProgress::Compute(_) => unreachable!("an inline step computes"),
         })
     }
-    fn take_reads(&self, max: usize) -> Vec<ReadAt> {
-        take(self.scan.scheduler(), self.len, max)
-    }
-    fn complete(&self, read: ReadAt, bytes: SharedVortexResult<ByteBuffer>) {
-        complete(self.scan.scheduler(), self.len, read, bytes);
+    /// And what has room in its scheduler after that, which nobody may be awake for.
+    fn serve(&self, read: Self::Read, disk: &Disk) {
+        let mut next = Some(read);
+        while let Some((id, read)) = next {
+            complete(self.scan.scheduler(), self.len, id, disk.read(read.offset, read.len, read.align));
+            next = self.read();
+        }
     }
 }

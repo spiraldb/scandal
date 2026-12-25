@@ -1,7 +1,8 @@
 //! The same host for both engines: workers, and either a pool of `pread` threads or none.
 
 use std::fs::File;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::mpsc::{self, Sender};
 
 use parking_lot::{Condvar, Mutex};
 use scandal::host::LocalFileDriver;
@@ -10,8 +11,9 @@ use vortex_array::ArrayRef;
 use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{SharedVortexResult, VortexResult};
 
-pub enum Progress {
+pub enum Progress<R> {
     Batch(ArrayRef),
+    Read(R),
     Continue,
     Idle,
     Done,
@@ -19,7 +21,6 @@ pub enum Progress {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ReadAt {
-    pub id: u64,
     pub offset: u64,
     pub len: usize,
     pub align: Alignment,
@@ -28,14 +29,15 @@ pub struct ReadAt {
 /// A running scan of either engine.
 pub trait Job: Sync {
     type Worker;
+    type Read: Send;
     fn worker(&self) -> Self::Worker;
     /// What this worker sleeps on when it is idle.
     fn bell<'a>(&'a self, worker: &'a Self::Worker) -> &'a Bell;
-    /// What threads that only read sleep on.
-    fn readers(&self) -> &Bell;
-    fn step(&self, worker: &mut Self::Worker, ctx: &mut ExecutionCtx) -> VortexResult<Progress>;
-    fn take_reads(&self, max: usize) -> Vec<ReadAt>;
-    fn complete(&self, read: ReadAt, bytes: SharedVortexResult<ByteBuffer>);
+    /// Wakes every worker, because there is room for reads again.
+    fn ring(&self);
+    /// Returns a read only if `can_issue`.
+    fn step(&self, worker: &mut Self::Worker, ctx: &mut ExecutionCtx, can_issue: bool) -> VortexResult<Progress<Self::Read>>;
+    fn serve(&self, read: Self::Read, disk: &Disk);
 }
 
 /// Threads park on this.
@@ -54,13 +56,6 @@ impl Bell {
         self.epoch.fetch_add(1, SeqCst);
         if *self.waiting.lock() > 0 {
             self.rung.notify_all();
-        }
-    }
-    /// Wakes one thread at most, for something that one can deal with.
-    pub fn ring_one(&self) {
-        self.epoch.fetch_add(1, SeqCst);
-        if *self.waiting.lock() > 0 {
-            self.rung.notify_one();
         }
     }
     pub fn wait(&self, seen: u64) {
@@ -117,48 +112,50 @@ pub fn run<J: Job>(
     ctx: impl Fn() -> ExecutionCtx + Sync,
     sink: impl Fn(ArrayRef, &mut ExecutionCtx) -> VortexResult<()> + Sync,
 ) -> VortexResult<()> {
-    let readers = job.readers();
-    let over = AtomicBool::new(false);
-    let serve = |max: usize| {
-        let reads = job.take_reads(max);
-        for &read in &reads {
-            job.complete(read, disk.read(read.offset, read.len, read.align));
-        }
-        !reads.is_empty()
-    };
-    let work = || -> VortexResult<()> {
+    // Reads that no thread has begun. A few more than `pool.io` if workers ask at the same moment.
+    let queued = AtomicUsize::new(0);
+    let (send, receive) = mpsc::channel::<J::Read>();
+    let receive = Mutex::new(receive);
+    let work = |send: Sender<J::Read>| -> VortexResult<()> {
         let (mut worker, mut ctx) = (job.worker(), ctx());
         loop {
             let seen = job.bell(&worker).epoch();
-            let progress = job.step(&mut worker, &mut ctx)?;
+            let mut progress = job.step(&mut worker, &mut ctx, queued.load(SeqCst) < pool.io)?;
+            // A worker that has to read by itself does what it can first.
+            if pool.io == 0 && matches!(progress, Progress::Idle) {
+                progress = job.step(&mut worker, &mut ctx, true)?;
+            }
             match progress {
                 Progress::Batch(array) => sink(array, &mut ctx)?,
                 Progress::Continue => {}
-                Progress::Idle if pool.io == 0 && serve(8) => {}
+                Progress::Read(read) if pool.io == 0 => job.serve(read, disk),
+                Progress::Read(read) => {
+                    queued.fetch_add(1, SeqCst);
+                    send.send(read).expect("readers outlive workers");
+                }
                 Progress::Idle => job.bell(&worker).wait(seen),
                 Progress::Done => return Ok(()),
             }
         }
     };
+    let work = &work;
     if pool.io == 0 && pool.workers == 1 {
-        return work();
+        return work(send);
     }
     std::thread::scope(|scope| {
         for _ in 0..pool.io {
             scope.spawn(|| {
-                while !over.load(SeqCst) {
-                    let seen = readers.epoch();
-                    // The flag is set before the last ring.
-                    if !serve(1) && !over.load(SeqCst) {
-                        readers.wait(seen);
+                // Ends when the last worker does.
+                while let Ok(read) = { let next = receive.lock().recv(); next } {
+                    if queued.fetch_sub(1, SeqCst) == pool.io {
+                        job.ring();
                     }
+                    job.serve(read, disk);
                 }
             });
         }
-        let handles: Vec<_> = (0..pool.workers).map(|_| scope.spawn(work)).collect();
-        let results: Vec<_> = handles.into_iter().map(|handle| handle.join().expect("worker")).collect();
-        over.store(true, SeqCst);
-        readers.ring();
-        results.into_iter().collect()
+        let handles: Vec<_> = (0..pool.workers).map(|_| { let send = send.clone(); scope.spawn(move || work(send)) }).collect();
+        drop(send);
+        handles.into_iter().map(|handle| handle.join().expect("worker")).collect()
     })
 }
