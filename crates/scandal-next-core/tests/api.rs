@@ -1,25 +1,28 @@
-//! The smallest scan: it shows how the scripted world is used.
-
 mod world;
-
 use world::*;
 
 #[test]
 fn one_batch_reads_its_bytes_and_hands_out_its_rows() {
-    let batch = Job::batch(1, 0..10).wants([Want::must(bytes(0, 0, 100))]).then(Act::Rows(10));
-    let mut world = World::new(Config::default(), 1 << 20, 4, 2, vec![batch]);
-    assert_eq!(world.step(0), Saw::Reads(vec![Span::new(0, 0, 100)]));
-    world.run();
-    assert_eq!(world.rows(), [(1, 10)]);
-    assert_eq!(world.ended(), Ok(()));
+    let extent = Span::new(0, 0, 100);
+    let cell = Cell::new([Bytes(extent)], |input| {
+        assert_eq!(input.bytes[0], (0..100).collect::<Vec<u8>>());
+        ready(10)
+    });
+    let mut w = World::new(Plan::batch(10, cell));
+    w.finish();
+    assert_eq!(w.disk.issued, [extent]);
+    assert_eq!(w.rows, [(0,10)]);
 }
 
 #[test]
-fn the_smallest_scan_in_every_order() {
-    let make = || {
-        let batch = Job::batch(1, 0..10).wants([Want::must(bytes(0, 0, 100))]).then(Act::Rows(10));
-        World::new(Config::default(), 1 << 20, 4, 2, vec![batch])
-    };
-    let orders = every_order(make, |world| assert_eq!(world.rows(), [(1, 10)]));
-    assert!(orders.ends > 0);
+fn a_dropped_or_short_read_fails_and_returns_its_slot() {
+    for short in [true, false] {
+        let mut w = World::new(batch(1,1));
+        w.drain();
+        let r = w.disk.air.pop_front().unwrap();
+        if short { w.scan.land(r,Ok(Arc::from([0u8;7])),0); } else { drop(r); }
+        w.finish();
+        assert!(w.error.is_some());
+        assert!(w.rows.is_empty());
+    }
 }

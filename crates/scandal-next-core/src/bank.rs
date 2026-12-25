@@ -1,13 +1,11 @@
-//! What owners compete for: memory, device slots, and each scan's place in the order of delivery.
-//!
-//! A bank is plain data. The shell puts one lock around it and takes that lock for one call at a time,
-//! always after the lock of the owner that calls.
+//! Shared memory and device slots. The scans that use them share a wake epoch.
 
-use alloc::vec::Vec;
+use crate::scan::EventCount;
+use std::sync::Arc;
 
 use crate::ids::{ScanId, Who};
 
-/// How an owner reaches the bank on behalf of its scan. Every call decides and takes in one go:
+/// How a worker reaches the bank on behalf of its scan. Every call decides and takes in one go:
 /// nothing can be read here and acted on later. An ended scan is refused memory, slots and delivery;
 /// the slots it holds stay taken until their reads land.
 pub trait Teller {
@@ -49,8 +47,9 @@ struct Front {
 }
 
 /// The budget, the device and the fronts of the scans that share them.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Debug)]
 pub struct Bank {
+    pub(crate) epoch: Arc<EventCount>,
     memory: usize,
     drawn: usize,
     slots: usize,
@@ -64,7 +63,7 @@ pub struct Bank {
 impl Bank {
     /// A bank with so many bytes of memory and so many reads at a time.
     pub fn new(memory: usize, slots: usize) -> Self {
-        Bank { memory, drawn: 0, slots, taken: 0, fronts: Vec::new(), short: Vec::new(), queued: Vec::new() }
+        Bank { epoch: Arc::default(), memory, drawn: 0, slots, taken: 0, fronts: Vec::new(), short: Vec::new(), queued: Vec::new() }
     }
 
     /// Adds a scan.
@@ -82,6 +81,7 @@ impl Bank {
     pub fn give(&mut self, bytes: usize, wake: &mut Vec<Who>) {
         self.drawn = self.drawn.saturating_sub(bytes);
         if bytes > 0 {
+            self.epoch.notify();
             wake.append(&mut self.short);
         }
     }
@@ -89,6 +89,7 @@ impl Bank {
     /// Changes the budget. Memory already drawn stays drawn.
     pub fn set_memory(&mut self, bytes: usize, wake: &mut Vec<Who>) {
         if bytes > self.memory {
+            self.epoch.notify();
             wake.append(&mut self.short);
         }
         self.memory = bytes;
@@ -178,6 +179,7 @@ impl Teller for Account<'_> {
         if front.slots > 0 {
             front.slots -= 1;
             self.bank.taken -= 1;
+            self.bank.epoch.notify();
             wake.extend(self.bank.queued.drain(..).map(|(_, who)| who));
         }
     }

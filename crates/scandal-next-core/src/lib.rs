@@ -1,34 +1,16 @@
-//! The core of `scandal-next`: one owner of everything in a scan that changes and that two workers can see.
-//!
-//! There are four things. An [`Owner`] holds the jobs of a scan, what they want, the bytes that still
-//! have to travel and the order of output. A [`Bank`] holds what owners compete for. Work is a job
-//! that a worker takes in a packet, runs with no way to reach the owner, and reports. A job that
-//! cannot go on comes back with its wants.
-//!
-//! Nothing here locks, waits, reads a clock or calls back, and nothing knows what a job, a value or
-//! an error is. A shell puts one lock around each owner and one around the bank, calls a transition,
-//! unlocks, and then does what the [`Effects`] say. Formats, rows, evidence and memory accounting
-//! inside allocations live elsewhere.
-#![no_std]
+//! A scan runs declarations in keyed blocks. Only the host performs I/O.
 #![forbid(unsafe_code)]
 
-extern crate alloc;
-
-mod answers;
-mod audit;
 mod bank;
-mod file;
+mod block;
 mod ids;
-mod issue;
-mod owner;
-mod settle;
-mod state;
-mod table;
-mod work;
+mod reads;
+mod region;
+mod scan;
+mod token;
 
 pub use bank::{Account, Bank, Lack, Teller};
-pub use ids::{FlightId, JobId, Name, ScanId, Span, Who};
-pub use owner::{Counts, Owner};
-pub use work::{
-    Caller, Config, Effects, Fault, Filing, Issue, Key, Kind, New, Next, Output, Place, Report, Role, Stop, Task, Want,
-};
+pub use ids::{ScanId, Span, Who};
+pub use reads::{Budget, Read};
+pub use region::{Cell, Error, Input, Inputs, Plan, Selection, Step, Value};
+pub use scan::{Batch, Device, Scan, SleepKey, Turned, Worker};

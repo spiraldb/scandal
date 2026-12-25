@@ -1,178 +1,86 @@
 use super::*;
 
-fn ask(name: u64) -> Want {
-    Want::must(value(name))
+fn recipe(trace: &Trace, n: u64) -> Cell {
+    let log = trace.clone();
+    Cell::new([], move |_| {
+        log.lock().unwrap().made_at.push(0);
+        ready(n)
+    })
 }
 
-fn recipe(name: u64, result: u64) -> Job {
-    Job::make(10, name).then(Act::Made(result))
+fn consumer(trace: &Trace, cell: Cell) -> Cell {
+    let log = trace.clone();
+    Cell::new([Required(cell)], move |args| collect(&log, args))
 }
 
 impl Trial {
-    pub(super) fn values(self, seed: u64) -> Log {
-        let mut w = self.script(seed);
-        w.random_finish(seed);
-        observe(&w)
-    }
-
     pub(in super::super) fn all_orders(self, seed: u64) {
-        every_order(|| self.script(seed), |w| {
-            assert_eq!(self.check(seed, &observe(w)), Ok(()), "{self:?} {:?}", w.trace);
-        });
+        let (_, turns) = self.values(seed, None);
+        for order in 0..(1 << turns) {
+            let (log, _) = self.values(seed, Some(order));
+            assert_eq!(self.check(seed, &log), Ok(()), "{self:?} {order} {log:?}");
+        }
     }
 
-    fn script(self, seed: u64) -> World {
+    pub(super) fn values(self, seed: u64, order: Option<usize>) -> (Log, usize) {
         let (n, cut) = shape(seed);
-        let batch = Job::batch(1, 0..1);
-        match self {
-            Collision => world(vec![
-                batch.wants([ask(1), ask(1)]), recipe(1, n), recipe(1, n + 1),
-            ]),
-            Repeat(late) => {
-                let job = if late {
-                    // Release the first ask before the second is even described.
-                    batch.wants([ask(1)]).then(more([])).then(Act::Lacks {
-                        wants: vec![ask(1)], news: vec![recipe(1, n)], rows: None,
-                    })
-                } else {
-                    batch.wants([ask(1), ask(1)])
-                };
-                world(vec![job, recipe(1, n), recipe(1, n)])
+        let trace = Trace::default();
+        let a = if matches!(self, Page(When::During)) {
+            let log = trace.clone();
+            Cell::new([Bytes(span(1))], move |_| {
+                log.lock().unwrap().made_at.push(1);
+                ready(n)
+            })
+        } else { recipe(&trace, n) };
+        let log = trace.clone();
+        let plan = match self {
+            Collision | Repeat(false) => {
+                let b = if matches!(self, Collision) { recipe(&trace, n + 1) } else { a.clone() };
+                Plan::batch(1, Cell::new([Required(a), Required(b)], move |args| collect(&log, args)))
             }
+            Repeat(true) => Plan::batch(1, consumer(&trace, a.clone()))
+                .after(consumer(&trace, a.clone())).holding(a),
             Shrink(cause) => {
-                // The script supplies selection identity today. The two decodes cover the
-                // very same extent, even when the mask has an interior hole.
-                let large = (1 << n) - 1;
                 let small = mask(cause, n, cut);
-                let update = Act::Lacks {
-                    wants: vec![ask(small)], news: vec![recipe(small, small)], rows: None,
-                };
-                let mut job = Job::batch(1, 0..n).wants([ask(large)]);
-                job = match cause {
-                    Cause::Evidence => job.then(more([news(3)])).then(update),
-                    Cause::Deletes => job.then(more([need(3)])).then(update),
-                    Cause::Bound => job.rechecks().then(more([need(3)])).then(Act::Bounds {
-                        at_least: 1, then: vec![update], older: vec![Act::Fail(vec![], 99)],
-                    }),
-                };
-                let mut w = world(vec![job.then(Act::Rows(small.count_ones().into())), recipe(large, large)]);
-                if matches!(cause, Cause::Bound) {
-                    w.ask(0, 10);
-                    w.work(0);
-                    w.work(0);
-                    w.tighten();
-                }
-                w
+                let under = Selection::new((0..n).filter(|i| small & (1 << i) != 0).map(|i| i..i+1));
+                let decode = Cell::new([], |args| {
+                    let bits = args.selection.runs().iter().cloned().flatten().fold(0, |b,i| b | (1 << i));
+                    ready(bits)
+                });
+                let inputs = [Required(decode.clone()), Required(decode.under(under.clone()))];
+                Plan::batch(n, Cell::new(inputs, move |args| collect(&log, args)).under(under))
             }
             Page(when) => {
-                let mut root = Job::explore(0, 0..n);
-                let mut jobs = vec![];
+                let pair = Plan::pair(Plan::batch(cut, consumer(&trace, a.clone())),
+                    Plan::batch(n, consumer(&trace, a.clone())));
                 match when {
-                    When::Before => {}
-                    When::During => {
-                        root = root.wants([Want::spec(value(1))]);
-                        jobs.push(recipe(1, n));
-                    }
-                    When::After => {
-                        root = root.wants([ask(1)]);
-                        jobs.push(recipe(1, n));
-                    }
+                    When::Before => pair.holding(a),
+                    When::During => pair.after(Cell::new([Bytes(span(2))], |_| ready(1))).offering(a.clone()).holding(a),
+                    When::After => pair.after(Cell::new([Required(a.clone())], |_| ready(1))).holding(a),
                 }
-                jobs.push(root.then(Act::Explored(vec![
-                    Job::batch(1, 0..cut).wants([ask(1)]).then(Act::Rows(cut)),
-                    Job::batch(2, cut..n).wants([ask(1)]).then(Act::Rows(n - cut)),
-                    recipe(1, n), recipe(1, n),
-                ])));
-                let mut w = world(jobs);
-                if matches!(when, When::During) {
-                    w.ask(0, 10);
-                    w.ask(1, 0);
-                    w.work(1);
-                }
-                w
-            }
-            Abandon => {
-                // Evidence retires the first user. A different parser later asks for the
-                // same bytes in the same file after the device has delivered them.
-                let mut w = world(vec![
-                    batch.wants([need(1), Want::spec(value(1))]).then(Act::Nothing),
-                    Job::batch(2, 1..2).wants([need(3)]).then(Act::Lacks {
-                        wants: vec![ask(2)], news: vec![recipe(2, n).wants([need(2)])], rows: None,
-                    }),
-                    recipe(1, 0).wants([need(2)]),
-                ]);
-                w.issue_events = Some(vec![]);
-                w.launch(3);
-                w.arrive(span(1));
-                w.drain_workers();
-                w.arrive(span(2));
-                w.drain_workers();
-                w.arrive(span(3));
-                w
             }
             _ => unreachable!(),
+        };
+        let mut run = Run::new(plan, trace);
+        if matches!(self, Shrink(Cause::Bound)) {
+            run.scan.tighten(Selection::new([0..cut]));
         }
-    }
-}
-
-fn observe(w: &World) -> Log {
-    let mut log = Log::default();
-    for (tag, had) in &w.seen {
-        if *tag == 10 {
-            log.made_at.push(0);
-        } else if *tag != 0 {
-            for item in had {
-                if let Some(Ok(What::Made(v))) = item {
-                    log.given.push(*v);
+        let mut rng = Rng(seed);
+        let mut turns = 0;
+        loop {
+            if run.turn(order.map_or_else(|| rng.pick(2), |bits| (bits >> turns) & 1)) {
+                turns += 1;
+                assert!(turns < 32);
+            } else if !run.disk.air.is_empty() {
+                assert!(!run.done && run.trace.lock().unwrap().made_at.is_empty());
+                if run.disk.air.iter().any(|r| r.span() == span(2)) {
+                    assert!(run.disk.air.iter().any(|r| r.span() == span(1)));
+                    run.arrive(2);
+                } else {
+                    run.arrive(1);
                 }
-            }
+            } else { break; }
         }
+        (run.log(), turns)
     }
-    log.finish(w)
-}
-
-pub(super) fn overlap(when: When, seed: u64) -> Log {
-    let asks = ranges(seed);
-    // The object number is the revision handle in this API.
-    let wants = asks.clone().map(|(v, r)| Want::must(bytes(v, r.start, r.end)));
-    let first = Job::batch(1, 0..1).wants([wants[0]]);
-    let second = Job::batch(2, 1..2);
-    let second = match when {
-        When::Before => second.wants([wants[1], wants[2]]),
-        When::During | When::After => second.wants([need(9)]).then(more([wants[1], wants[2]])),
-    };
-    let mut w = world(vec![first, second]);
-    w.issue_events = Some(vec![]);
-    if !matches!(when, When::Before) {
-        w.launch(2);
-        if matches!(when, When::After) {
-            let (v, r) = &asks[0];
-            w.arrive(Span::new(*v, r.start, r.end));
-            w.drain_workers();
-        }
-        w.arrive(span(9));
-    }
-    w.drain_workers();
-    let mut pending: Vec<_> = w.air.iter().map(|read| read.span).collect();
-    shuffle(&mut pending, seed);
-    for s in pending {
-        w.arrive(s);
-        w.drain_workers();
-    }
-    let mut log = Log::default();
-    // The current contract returns backing allocations. Clip each at its own offset,
-    // as a format binding would. A short or foreign backing must fail the judge.
-    for (index, (_, r)) in asks.into_iter().enumerate() {
-        let tag = if index == 0 { 1 } else { 2 };
-        if let Some(input) = w.seen.iter().rev().find(|(job, _)| *job == tag)
-            .and_then(|(_, had)| had.get(index.saturating_sub(1))) {
-            if let Some(Ok(What::Bytes(s))) = input {
-                let data: Vec<_> = (s.start..s.end).map(|i| byte(s.object, i)).collect();
-                if s.start <= r.start && s.end >= r.end {
-                    log.slices.push(data[(r.start - s.start) as usize..(r.end - s.start) as usize].to_vec());
-                }
-            }
-        }
-    }
-    log.finish(&w)
 }

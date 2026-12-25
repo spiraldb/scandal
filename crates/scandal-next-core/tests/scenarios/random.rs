@@ -1,6 +1,14 @@
 //! SCENARIO_SEED=N replays one pair. SCENARIO_CASES=M runs M consecutive seeds.
 use std::env;
 use std::panic::catch_unwind;
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use scandal_next_core::Plan as Tree;
+
+#[derive(Debug, PartialEq)]
+struct Delivered { tag: u32, at: u64, rows: u64, sequence: u64 }
+#[derive(Debug, PartialEq)]
+enum Stop { Failed(u32) }
+type Ended = Result<(), Stop>;
 
 use super::*;
 
@@ -37,30 +45,32 @@ impl Piece {
         u64::from(self.id) * 4
     }
 
-    fn script(self) -> Job {
-        let mut job = Job::batch(self.id, self.at()..self.at() + 4);
-        job = match self.source {
-            Source::Page | Source::BadRead => job.wants([need(self.id)]),
-            Source::Dictionary => job.wants([Want::must(value(1))]),
-            Source::More => job.wants([need(self.id)])
-                .then(more([need(self.id), need(100 + self.id)])),
-            Source::Room => job.room(self.id as usize % 5 + 1),
-            Source::BadDecode => return job.then(Act::Fail(vec![], self.id)),
-            Source::BadEvidence => job.wants([news(self.id)]),
-            // A segment that rejects every row. New bounds prove that without a read.
-            Source::Recheck => return job.rechecks()
-                .then(Act::Bounds {
-                    at_least: 1, then: vec![Act::Nothing], older: vec![more([need(self.id)])],
-                })
-                .then(Act::Bounds {
-                    at_least: 1, then: vec![Act::Nothing],
-                    older: vec![Act::On {
-                        place: 0, ok: vec![Act::Nothing], failed: vec![Act::Fail(vec![], 501)],
-                        missing: vec![Act::Fail(vec![], 502)],
-                    }],
-                }),
+    fn plan(self, dictionary: &Cell, first: Arc<AtomicU32>) -> Tree {
+        let id = self.id;
+        let deps = match self.source {
+            Source::Dictionary => vec![Required(dictionary.clone())],
+            Source::Room | Source::BadDecode => vec![],
+            Source::BadEvidence => vec![Optional(read(id))],
+            _ => vec![Bytes(span(id))],
         };
-        job.then(if self.rows == 0 { Act::Nothing } else { Act::Rows(self.rows) })
+        let cell = Cell::new(deps, move |input| {
+            match self.source {
+                Source::BadDecode => {
+                    let _ = first.compare_exchange(0, id, SeqCst, SeqCst);
+                    return Err(id);
+                }
+                Source::BadEvidence => assert!(input.values[0].is_none()),
+                Source::Dictionary => assert_eq!(input.values[0].unwrap().downcast_ref::<u64>(), Some(&50)),
+                Source::More if input.bytes.len() == 1 => return Ok(Step::More(vec![span(100 + id)])),
+                Source::More => assert_eq!(input.bytes.len(), 2),
+                Source::Room => return Ok(Step::Ready(Arc::new(u64::from(id)), id as usize % 5 + 1)),
+                _ => {}
+            }
+            ready(id.into())
+        });
+        let count = if matches!(self.source, Source::Recheck) { 0 } else { self.rows };
+        let selection = Selection::new((count > 0).then_some(self.at()..self.at() + count));
+        Tree::batch(self.at()+4, cell.under(selection))
     }
 }
 
@@ -118,59 +128,35 @@ impl Plan {
         (rows, Ok(()))
     }
 
-    fn world(&self, bytes: usize, slots: usize) -> World {
-        let mut cut: Vec<_> = self.pieces.iter().map(|p| p.script()).collect();
-        if self.pieces.iter().any(|p| matches!(p.source, Source::Dictionary)) {
-            cut.push(Job::make(50, 1).wants([need(50)])
-                .then(more([need(50), need(51)])).then(Act::Made(1)));
-        }
-        let root = Job::explore(0, 0..24).then(Act::Explored(cut));
-        let config = Config { limit: self.limit, packet: 1, ..Config::default() };
-        let mut w = World::new(config, bytes, slots, self.workers, vec![root]);
-        for p in &self.pieces {
-            if matches!(p.source, Source::BadRead | Source::BadEvidence) {
-                w.fail(span(p.id), p.id);
-            }
-        }
-        w.tightenings = self.tighten;
-        w.reads = self.reads;
-        w.debts = true;
-        w
-    }
-
-    // With no limit, time decides between errors. Observe the input event before applying
-    // it, independently of the owner's idea of which users need it. Both sources are Must.
-    fn failure(&self, w: &World, event: Event) -> Option<u32> {
-        let failed = |id, read| self.pieces.iter().find_map(|p| {
-            let bad = matches!((read, p.source), (true, Source::BadRead) | (false, Source::BadDecode));
-            (p.id == id && bad).then_some(id)
+    fn world(&self, bank: Budget, first: Arc<AtomicU32>) -> World {
+        let dict = Cell::new([Bytes(span(50))], |input| {
+            if input.bytes.len() == 1 { Ok(Step::More(vec![span(51)])) } else { ready(50) }
         });
-        match event {
-            Event::Arrive(i) => failed(w.air[i].span.object, true),
-            Event::Work(i) => {
-                let Doing::Holding(tasks) = &w.workers[i].0 else { unreachable!() };
-                tasks.iter().find_map(|task| failed(task.job.tag, false))
-            }
-            _ => None,
+        let mut plan = Tree::batch(4, empty(value(0, 0)));
+        for piece in &self.pieces {
+            plan = Tree::pair(plan, piece.plan(&dict, first.clone()));
         }
+        if self.pieces.iter().any(|p| matches!(p.source, Source::Dictionary)) {
+            plan = plan.holding(dict);
+        }
+        World::limited(plan, bank, self.limit)
     }
 
     fn compare(&self, w: &World, first: Option<u32>) {
-        w.settled();
+        let actual: Vec<_> = w.rows.iter().enumerate().map(|(i, &(at, rows))| Delivered {
+            tag: w.values[i] as u32, at, rows, sequence: i as u64,
+        }).collect();
+        let ended = w.error.map_or(Ok(()), |e| Err(Stop::Failed(e)));
         let (expected, end) = self.serial();
         if self.limit.is_none() && end.is_err() {
-            assert_eq!(w.ended(), Err(Stop::Failed(first.expect("no required failure observed"))));
+            assert_eq!(ended, Err(Stop::Failed(first.expect("no required failure observed"))));
             // Immediate failure may preempt even earlier rows. Already delivered rows form a prefix.
-            assert!(expected.starts_with(&w.delivered), "{}", w.story());
+            assert!(expected.starts_with(&actual), "{actual:?}");
         } else {
-            assert_eq!(w.ended(), end, "{}", w.story());
-            assert_eq!(w.delivered, expected, "{}", w.story());
+            assert_eq!(ended, end);
+            assert_eq!(actual, expected);
         }
-        for (span, version) in w.issued.iter().zip(&w.at_issue) {
-            if self.pieces.iter().any(|p| p.id == span.object && matches!(p.source, Source::Recheck)) {
-                assert_eq!(*version, 0, "issued after tightening");
-            }
-        }
+
     }
 }
 
@@ -195,40 +181,62 @@ impl Case {
 
     fn run(&self) {
         let mut rng = Rng(self.schedule);
-        let [a, b] = &self.plans;
-        let mut pair = Pair::new(a.world(self.bytes, self.slots), b.world(self.bytes, self.slots));
-        let mut first = [None; 2];
+        let bank = budget(self.bytes, self.slots);
+        let first = [Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0))];
+        let mut worlds = [0, 1].map(|i| self.plans[i].world(bank.clone(), first[i].clone()));
+        let mut tightened = [0; 2];
         for _ in 0..512 {
-            let mut choices = vec![];
-            // A refused step may wake another worker. Give debt a turn even then.
-            for (i, w) in pair.scans.iter().enumerate() {
-                for event in w.events() {
-                    choices.push((i, event));
-                    if let Event::Step(worker) = event {
-                        choices.push((i, Event::Head(worker)));
-                    }
+            if worlds.iter().all(|w| w.done && w.disk.air.is_empty()) {
+                for (i, w) in worlds.iter().enumerate() {
+                    let id = first[i].load(SeqCst);
+                    self.plans[i].compare(w, (id != 0).then_some(id));
                 }
-            }
-            if choices.is_empty() {
-                for (i, plan) in self.plans.iter().enumerate() {
-                    plan.compare(pair.check_end(i), first[i]);
-                }
+                let b = bank.lock().unwrap();
+                assert_eq!((b.drawn(), b.taken()), (0,0));
                 return;
             }
-            let (i, e) = choices[rng.pick(choices.len())];
-            first[i] = first[i].or_else(|| self.plans[i].failure(&pair.scans[i], e));
-            let before = pair.bank().drawn();
-            pair.apply(i, e);
-            if !matches!(e, Event::Head(_)) {
-                assert!(pair.bank().drawn() <= before.max(self.bytes), "unapproved debt");
+            let mut i = rng.pick(2);
+            if worlds[i].done && worlds[i].disk.air.is_empty() { i = 1-i; }
+            let w = &mut worlds[i];
+            let plan = &self.plans[i];
+            let worker = rng.pick(plan.workers);
+            let before = bank.lock().unwrap().drawn();
+            let issued = w.disk.issued.len();
+            let event = rng.pick(5);
+            let debt = event == 1;
+            if event == 0 && tightened[i] < plan.tighten {
+                w.scan.tighten(Selection::new(plan.pieces.iter()
+                    .filter(|p| !matches!(p.source, Source::Recheck)).map(|p| p.at()..p.at()+4)));
+                tightened[i] += 1;
+            } else if !w.disk.air.is_empty() && (event > 2 || w.disk.air.len() >= plan.reads) {
+                let at = rng.pick(w.disk.air.len());
+                let id = w.disk.air[at].span().object;
+                let error = plan.pieces.iter().find(|p| p.id == id).and_then(|p| match p.source {
+                    Source::BadRead => {
+                        let _ = first[i].compare_exchange(0, id, SeqCst, SeqCst);
+                        Some(id)
+                    }
+                    Source::BadEvidence => Some(id),
+                    _ => None,
+                });
+                w.complete(at, error);
+                w.turn(worker, false);
+            } else {
+                w.turn(worker, debt);
             }
+            if tightened[i] != 0 {
+                for read in &w.disk.issued[issued..] {
+                    assert!(!plan.pieces.iter().any(|p| p.id == read.object && matches!(p.source, Source::Recheck)));
+                }
+            }
+            let b = bank.lock().unwrap();
+            assert!(b.taken() <= self.slots);
+            if !debt { assert!(b.drawn() <= before.max(self.bytes), "unapproved debt"); }
         }
-        panic!("no progress after 512 events: {:?} {:?}", pair.scans[0].trace, pair.scans[1].trace);
+        panic!("no progress after 512 events");
     }
 
     fn failure(&self) -> Option<String> {
-        // Reset the driver's drop guard if the previous replay unwound in a transition.
-        locked(|| ());
         let payload = catch_unwind(|| self.run()).err()?;
         let msg = payload.downcast_ref::<String>().map(String::as_str)
             .or_else(|| payload.downcast_ref::<&str>().copied()).unwrap_or("panic");
