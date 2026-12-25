@@ -10,6 +10,7 @@ use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::{Compression, Encoding, ZstdLevel};
+use parquet::file::metadata::KeyValue;
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 use parquet::schema::types::ColumnPath;
 use scandal_next::plan::Directory;
@@ -17,6 +18,9 @@ use scandal_next_parquet::open;
 use vortex_expr::{col, gt, lit};
 
 use crate::common::{Rng, column, concat, expected, predicate, same_rows, scan, scan_directory, types};
+
+/// Of a small file, read at once.
+const TAIL: usize = 64 << 10;
 
 fn write(rng: &mut Rng, batch: &RecordBatch) -> (Bytes, String) {
     let mut properties = WriterProperties::builder()
@@ -35,6 +39,10 @@ fn write(rng: &mut Rng, batch: &RecordBatch) -> (Bytes, String) {
         .set_writer_version(rng.pick(&[WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0]))
         .set_statistics_enabled(rng.pick(&[EnabledStatistics::None, EnabledStatistics::Chunk, EnabledStatistics::Page, EnabledStatistics::Page]))
         .set_offset_index_disabled(rng.below(3) == 0);
+    if rng.below(4) > 0 {
+        // The end of the file, which is read first, then has no pages in it.
+        properties = properties.set_key_value_metadata(Some(vec![KeyValue::new("pad".into(), "x".repeat(TAIL))]));
+    }
     for field in batch.schema().fields() {
         let encoding = match field.data_type() {
             DataType::Int32 | DataType::Int64 => Encoding::DELTA_BINARY_PACKED,
@@ -106,6 +114,7 @@ fn matches_parquet_rs() {
             let got = concat(got, &want, &session);
             assert_eq!(got.len(), want.len(), "{context}");
             assert!(same_rows(&got, &want), "{context}");
+            assert!(file.len() > TAIL || stats.bytes_read == 0, "{} bytes read again of {}\n{context}", stats.bytes_read, file.len());
             selected += usize::from(want.len() > 0 && want.len() < rows);
             skipped += usize::from(stats.bytes_read == 0 && filter.is_some());
             refined += usize::from(stats.leaves_opened as usize > batch.num_columns() * groups);
