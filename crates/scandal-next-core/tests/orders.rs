@@ -24,7 +24,7 @@ fn an_explorer_a_dictionary_and_evidence() {
 fn an_ordered_limit_cuts_the_last_batch_and_forgets_a_later_failure() {
     orders(3, |order| {
         let root = Plan::pair(Plan::pair(batch(4,1),batch(8,2)),batch(12,3));
-        let mut w = World::limited(root,budget(24,3),Some(6));
+        let mut w = World::configured(root,budget(24,3),Some(6),3);
         w.drain();
         for &id in order { w.land(id,(id == 3).then_some(32)); w.drain(); }
         w.finish();
