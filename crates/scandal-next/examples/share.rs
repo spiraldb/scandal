@@ -1,9 +1,12 @@
-//! Resident D58 experiment. Linux process CPU clock. See docs/next/rounds/share.md.
+//! Resident D62 experiment. Linux process CPU clock. See docs/next/rounds/share.md.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Barrier, OnceLock};
 use std::time::Instant;
-use vortex_array::arrays::{DictArray, PrimitiveArray, VarBinViewArray};
+use parking_lot::Mutex;
+use vortex_array::validity::Validity;
+use vortex_buffer::{BitBuffer, BufferMut};
+use vortex_array::arrays::{BoolArray, ChunkedArray, DictArray, PrimitiveArray, VarBinViewArray};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::builders::VarBinViewBuilder;
 use vortex_array::dtype::DType;
@@ -103,10 +106,44 @@ struct Case<'a> {
     expr: BoundExpression,
 }
 
+// Within a run (one dictionary and expression), the range ordinal is the key.
+// Publish a single Vortex take source after every key has been filled.
+enum Parts {
+    Bits(BufferMut<u8>),
+    Lengths(BufferMut<u64>),
+    Views(Vec<Option<ArrayRef>>),
+}
+
+impl Parts {
+    fn insert(&mut self, key: usize, start: usize, part: Canonical) {
+        match self {
+            Self::Bits(bits) => {
+                let src = part.as_bool().to_bit_buffer();
+                let bytes = src.byte_aligned_bytes().unwrap();
+                bits.as_mut_slice()[start/8..start/8 + bytes.len()].copy_from_slice(bytes);
+            }
+            Self::Lengths(lengths) => {
+                let src = part.as_primitive().as_slice::<u64>();
+                lengths.as_mut_slice()[start..start + src.len()].copy_from_slice(src);
+            }
+            Self::Views(chunks) => chunks[key] = Some(part.into_array()),
+        }
+    }
+
+    fn finish(self, d: usize) -> ArrayRef {
+        match self {
+            Self::Bits(bits) => BoolArray::from(BitBuffer::new(bits.freeze(), d)).into_array(),
+            Self::Lengths(lengths) => PrimitiveArray::new(lengths.freeze(), Validity::NonNullable).into_array(),
+            Self::Views(chunks) => ChunkedArray::from_iter(chunks.into_iter().map(Option::unwrap)).into_array(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Run {
-    claimed: AtomicBool,
-    table: OnceLock<(ArrayRef, Vec<u32>)>,
+    claim: AtomicUsize,
+    parts: Mutex<(usize, Option<Parts>)>,
+    table: OnceLock<ArrayRef>,
     prepare: AtomicUsize,
     ready: Vec<OnceLock<ArrayRef>>,
     next: AtomicUsize,
@@ -114,35 +151,43 @@ struct Run {
 }
 
 impl Case<'_> {
-    fn build(&self, used: bool, ctx: &mut ExecutionCtx) -> (ArrayRef, Vec<u32>) {
-        let mut map = Vec::new();
-        let mut values = self.values.clone();
-        if used {
-            map.resize(values.len(), u32::MAX);
-            let mut ids = Vec::new();
-            for batch in self.codes {
-                let codes = batch.as_slice::<u32>();
-                for &i in self.rows.as_slice::<u32>() {
-                    let id = codes[i as usize];
-                    let slot = &mut map[id as usize];
-                    if *slot == u32::MAX {
-                        *slot = ids.len() as u32;
-                        ids.push(id);
-                    }
-                }
+    fn build(&self, width: usize, run: &Run, ctx: &mut ExecutionCtx) {
+        let d = self.values.len();
+        let count = d.div_ceil(width);
+        loop {
+            let key = run.claim.fetch_add(1, Relaxed);
+            if key >= count { break }
+            let start = key * width;
+            let values = if count == 1 { self.values.clone() } else {
+                self.values.slice(start..(start + width).min(d)).unwrap()
+            };
+            let part = values.apply_bound(&self.expr).unwrap().execute::<Canonical>(ctx).unwrap();
+            if count == 1 {
+                run.table.set(part.into_array()).unwrap();
+                break;
             }
-            values = values.take(PrimitiveArray::from_iter(ids).into_array()).unwrap()
-                .execute::<Canonical>(ctx).unwrap().into_array();
+            // Only the copy into the final allocation is serialized.
+            let mut state = run.parts.lock();
+            let parts = state.1.get_or_insert_with(|| match &part {
+                Canonical::Bool(_) => Parts::Bits(BufferMut::zeroed(d.div_ceil(8))),
+                Canonical::Primitive(_) => Parts::Lengths(BufferMut::zeroed(d)),
+                Canonical::VarBinView(_) => Parts::Views(vec![None; count]),
+                _ => unreachable!(),
+            });
+            parts.insert(key, start, part);
+            state.0 += 1;
+            if state.0 == count {
+                let table = state.1.take().unwrap().finish(d);
+                drop(state);
+                run.table.set(table).unwrap();
+                break;
+            }
         }
-        let result = values.apply_bound(&self.expr).unwrap().execute::<Canonical>(ctx).unwrap();
-        (result.into_array(), map)
     }
 
-    fn worker(&self, mode: usize, run: &Run, ctx: &mut ExecutionCtx) {
-        if mode != 0 && !run.claimed.swap(true, Relaxed) {
-            run.table.set(self.build(mode == 2, ctx)).unwrap();
-        }
-        // While the key is outstanding, prepare selected code arrays for other batches.
+    fn worker(&self, width: usize, run: &Run, ctx: &mut ExecutionCtx) {
+        if width != 0 { self.build(width, run, ctx); }
+        // Park selected codes in batch slots while other workers finish their ranges.
         loop {
             let i = run.prepare.fetch_add(1, Relaxed);
             let Some(batch) = self.codes.get(i) else { break };
@@ -153,16 +198,13 @@ impl Case<'_> {
             };
             run.ready[i].set(codes).unwrap();
         }
-        let shared = (mode != 0).then(|| run.table.wait());
+        // All gathers need the complete table. No unclaimed key or batch remains.
+        let shared = (width != 0).then(|| run.table.wait());
         loop {
             let i = run.next.fetch_add(1, Relaxed);
             let Some(slot) = run.output.get(i) else { break };
-            let mut codes = run.ready[i].wait().clone();
-            let result = if let Some((table, map)) = shared {
-                if !map.is_empty() {
-                    let raw = codes.execute::<PrimitiveArray>(ctx).unwrap();
-                    codes = PrimitiveArray::from_iter(raw.as_slice::<u32>().iter().map(|&c| map[c as usize])).into_array();
-                }
+            let codes = run.ready[i].wait().clone();
+            let result = if let Some(table) = shared {
                 table.take(codes).unwrap()
             } else {
                 DictArray::new(codes, self.values.clone()).into_array().apply_bound(&self.expr).unwrap()
@@ -186,65 +228,78 @@ fn check(a: &Canonical, b: &Canonical) {
 }
 
 impl Case<'_> {
-    fn measure(&self, op: &str, workers: usize, trials: usize) {
+    fn execute(&self, run: &Run, width: usize, workers: usize, count: bool) -> (f64, f64) {
         let gate = Barrier::new(workers);
+        let rows = (self.rows.len() * self.codes.len()) as f64;
+        std::thread::scope(|scope| {
+            for _ in 1..workers {
+                scope.spawn(|| {
+                    let mut ctx = VortexSession::empty().create_execution_ctx();
+                    gate.wait();
+                    gate.wait();
+                    self.worker(width, run, &mut ctx);
+                    gate.wait();
+                    gate.wait();
+                });
+            }
+            let mut ctx = VortexSession::empty().create_execution_ctx();
+            gate.wait();
+            PEAK.store(0, Relaxed);
+            LIVE.store(0, Relaxed);
+            COUNT.store(count, Relaxed);
+            let start = cpu();
+            let now = Instant::now();
+            gate.wait();
+            self.worker(width, run, &mut ctx);
+            gate.wait();
+            let elapsed = now.elapsed().as_nanos();
+            let cost = cpu() - start;
+            COUNT.store(false, Relaxed);
+            gate.wait();
+            (cost as f64 / rows, elapsed as f64 / rows)
+        })
+    }
+
+    fn measure(&self, op: &str, workers: usize, trials: usize) {
         let mut reference = Vec::new();
-        let mut peaks = [0; 3];
+        let mut peaks = [0; 4];
         let batches = self.codes.len();
         let n = self.rows.len();
-        let rows = (n * batches) as f64;
         let d = self.values.len();
         // One untimed check with allocation accounting, then rotate the order.
         for round in 0..=trials {
-            for j in 0..3 {
-                let mode = (j + round) % 3;
-                let run = Run {
+            for j in 0..4 {
+                let mode = (j + round) % 4;
+                let width = [0, d, 16384, 65536][mode];
+                let mut run = Run {
                     ready: (0..batches).map(|_| OnceLock::new()).collect(),
                     output: (0..batches).map(|_| OnceLock::new()).collect(),
                     ..Run::default()
                 };
-                let (work, wall) = std::thread::scope(|scope| {
-                    for _ in 1..workers {
-                        scope.spawn(|| {
-                            let mut ctx = VortexSession::empty().create_execution_ctx();
-                            gate.wait();
-                            gate.wait();
-                            self.worker(mode, &run, &mut ctx);
-                            gate.wait();
-                            gate.wait();
-                        });
-                    }
-                    let mut ctx = VortexSession::empty().create_execution_ctx();
-                    gate.wait();
-                    PEAK.store(0, Relaxed);
-                    LIVE.store(0, Relaxed);
-                    COUNT.store(round == 0, Relaxed);
-                    let start = cpu();
-                    let now = Instant::now();
-                    gate.wait();
-                    self.worker(mode, &run, &mut ctx);
-                    gate.wait();
-                    let elapsed = now.elapsed().as_nanos();
-                    let cost = cpu() - start;
-                    COUNT.store(false, Relaxed);
-                    gate.wait();
-                    (cost as f64 / rows, elapsed as f64 / rows)
-                });
+                let (work, wall) = self.execute(&run, width, workers, round == 0);
+                let entries = run.table.get().map_or(0, |t| t.len());
                 if round == 0 {
                     peaks[mode] = PEAK.load(Relaxed);
                     if trials == 0 {
-                        let entries = run.table.get().map_or(0, |t| t.0.len());
-                        println!("{op},{d},{batches},{n},{workers},{mode},0,{entries},,,{}", peaks[mode]);
+                        println!("{op},{d},{batches},{n},{workers},{mode},0,{entries},,,{},,", peaks[mode]);
                     }
                     if mode == 0 {
                         reference = run.output;
                     } else {
                         for (a,b) in reference.iter().zip(&run.output) { check(a.wait(), b.wait()); }
-                        if mode == 2 { reference.clear(); }
+                        if mode == 3 { reference.clear(); }
                     }
                 } else {
-                    let entries = run.table.get().map_or(0, |t| t.0.len());
-                    println!("{op},{d},{batches},{n},{workers},{mode},{round},{entries},{work:.6},{wall:.6},{}", peaks[mode]);
+                    // Replay dense gathers on the already built table and selected codes.
+                    // The claim and prepare cursors stay exhausted.
+                    let gather = if mode != 0 && d >= 65536 && batches == 128 && n == 16384
+                        && matches!(op, "int_eq" | "str_len" | "str_upper") {
+                        run.next.store(0, Relaxed);
+                        for slot in &mut run.output { slot.take(); }
+                        let (cpu, wall) = self.execute(&run, width, workers, false);
+                        format!("{cpu:.6},{wall:.6}")
+                    } else { ",".to_owned() };
+                    println!("{op},{d},{batches},{n},{workers},{mode},{round},{entries},{work:.6},{wall:.6},{},{gather}", peaks[mode]);
                 }
             }
         }
@@ -258,8 +313,8 @@ fn label(i: u32) -> String {
 fn main() {
     let trials = std::env::args().nth(1).map_or(9, |s| s.parse().unwrap());
     let mut seed = 37u64;
-    println!("op,d,batches,selected_per_batch,workers,mode,trial,table_entries,cpu_ns,wall_ns,peak_bytes");
-    for d in [10u32, 1024, 65536, 1048576] {
+    println!("op,d,batches,selected_per_batch,workers,mode,trial,table_entries,cpu_ns,wall_ns,peak_bytes,gather_cpu_ns,gather_wall_ns");
+    for d in [10u32, 1024, 65536, 262144, 1048576] {
         let codes: Vec<_> = (0..128).map(|_| PrimitiveArray::from_iter((0..16384).map(|_| {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             ((seed >> 32) as u32) % d
@@ -283,13 +338,21 @@ fn main() {
             for (name, expr) in ops {
                 let op = format!("{}_{name}", if strings { "str" } else { "int" });
                 for batches in [8, 128] {
-                    for n in [16384u32, 1638, 16] {
+                    let mut selections = vec![16384u32, 1638, 16];
+                    for quarters in [1, 2, 3, 4, 6, 8, 16] {
+                        let divisor = 4 * batches as u32;
+                        let n = d * quarters / divisor;
+                        if d * quarters % divisor == 0 && n <= 16384 && !selections.contains(&n) {
+                            selections.push(n);
+                        }
+                    }
+                    for n in selections {
                         let case = Case {
                             values: &values, codes: &codes[..batches],
                             rows: PrimitiveArray::from_iter((0..n).map(|i| i*16384/n)),
                             expr: expr.bind(values.dtype()).unwrap(),
                         };
-                        for workers in [1, 16] { case.measure(&op, workers, trials); }
+                        case.measure(&op, 16, trials);
                     }
                 }
             }
