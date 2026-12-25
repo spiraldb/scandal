@@ -19,8 +19,13 @@ pub(crate) fn plan(table: Arc<Table>) -> VortexResult<Arc<Plan>> {
         groups.push(ordinal);
     }
     let dtype = table.meta.struct_dtype.clone();
+    let catalog = table.clone();
+    let evidence = Evidence::Zones(Arc::new(move |path| {
+        let [field] = path else { return None };
+        stats::catalog(&catalog, field.0, rows).map(Cell::ready)
+    }));
     let groups = move |group| row_group(&table, groups[group]).map(Arc::new);
-    Ok(Arc::new(Plan::lazy(dtype, row_ends.into(), groups)?))
+    Ok(Arc::new(Plan::lazy(dtype, row_ends.into(), groups)?.with_evidence(evidence)))
 }
 
 fn row_group(table: &Arc<Table>, ordinal: usize) -> VortexResult<Plan> {

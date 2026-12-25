@@ -91,17 +91,16 @@ fn two_tables_decide_together_before_the_third_arrives() {
 
 #[test]
 fn late_null_count_strengthens_resident_values() {
-    let dtype = DType::Struct(StructFields::new(FieldNames::from(["a", "b", "c"]),
-        vec![int().as_nullable(), int(), int()]), Nullability::NonNullable);
-    let mut plan = Plan::structure(100, dtype, Children::new(|i| Ok(Arc::new(pages(&plain(), i, 0, 100, 50, false)))), None).unwrap();
     let values = Cell::ready(PrimitiveArray::from_option_iter((0..100_i64).map(Some)).into_array());
+    let mut plan = structure((0..3).map(|i| if i == 0 {
+        indexed(i, 0, 100, 100, values.clone(), int().as_nullable())
+    } else { pages(&plain(), i, 0, 100, 50, false) }).collect());
     let counts = Cell::read(span(METADATA as usize, 0, 1), |_| {
         let zone = Zone { null_count: Some(0), ..Default::default() };
         let table = ZoneTable::from_zones(int(), vec![100].into(), &[zone], &mut ExecutionCtx::new(session()))?;
         Ok(Step::Ready(table, 8))
     });
     plan = plan.with_evidence(evidence(vec![(0, counts)]));
-    plan = plan.with_evidence(Evidence::Values(Arc::new(move |path| (path == [FieldOrdinal(0)]).then(|| values.clone()))));
     let scan = open(plan, Setup { filter: Some(gte(col("a"), 0)), projection: vec![2], ..Default::default() });
     let (rows, reads) = traced(&scan);
     same(rows, expect(100, &[2], |_| true));
@@ -176,15 +175,14 @@ fn later_column_releases_earlier_wait() {
 
 #[test]
 fn exclusion_strengthens_values() {
-    let dtype = DType::Struct(StructFields::new(FieldNames::from(["a", "b", "c"]),
-        vec![int(), int().as_nullable(), int()]), Nullability::NonNullable);
-    let mut plan = Plan::structure(100, dtype, Children::new(|i| Ok(Arc::new(pages(&plain(), i, 0, 100, 50, false)))), None).unwrap();
     let values = Cell::ready(PrimitiveArray::from_option_iter((0..10_i64).map(Some)).into_array());
+    let mut plan = structure((0..3).map(|i| if i == 1 {
+        indexed(i, 0, 100, 10, values.clone(), int().as_nullable())
+    } else { pages(&plain(), i, 0, 100, 50, false) }).collect());
     let counts = ZoneTable::from_zones(int(), vec![50, 100].into(),
         &[Zone { null_count: Some(0), ..Default::default() }, Zone::default()], &mut ExecutionCtx::new(session())).unwrap();
     plan = plan.with_evidence(evidence(vec![(1, Cell::ready(counts))]));
     plan = plan.with_evidence(evidence(vec![(0, table(0, METADATA)), (1, table(1, METADATA + 1))]));
-    plan = plan.with_evidence(Evidence::Values(Arc::new(move |path| (path == [FieldOrdinal(1)]).then(|| values.clone()))));
     let filter = Some(and(lt(col("a"), 50), gte(col("b"), 0)));
     let scan = open(plan, Setup { filter, projection: vec![2], ..Default::default() });
     assert!(!finished(&scan));
@@ -238,11 +236,9 @@ fn withdrawn_dictionary_arrives_before_projection() {
     let dictionary = Cell::new(vec![metadata(METADATA + 2)], |_| {
         Ok(Step::Ready(PrimitiveArray::from_iter(0..100_i64).into_array(), 800))
     });
-    let inputs = smallvec![Need::Bytes(span(0, 0, 100)), Need::Value(dictionary.erase())];
-    let a = Plan::leaf(100, Leaf { part: 0, layout: 0, codec: plain(), inputs, likely: smallvec![] });
-    let mut plan = structure(vec![a.holding(&dictionary), leaf(&plain(), 1, 0, 100)]);
+    let a = indexed(0, 0, 100, 100, dictionary, int());
+    let mut plan = structure(vec![a, leaf(&plain(), 1, 0, 100)]);
     plan = plan.with_evidence(evidence(vec![(0, table(0, METADATA)), (1, table(1, METADATA + 1))]));
-    plan = plan.with_evidence(Evidence::Values(Arc::new(move |path| (path == [FieldOrdinal(0)]).then(|| dictionary.clone()))));
     let filter = Some(and(gte(col("a"), 0), gte(col("b"), 0)));
     let scan = open(plan, Setup { filter, projection: vec![0], ..Default::default() });
     assert!(!finished(&scan));

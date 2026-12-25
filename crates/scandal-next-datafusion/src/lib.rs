@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use datafusion::execution::SessionStateBuilder;
+use scandal_datafusion::rules::topk_probe::TopKRule;
 use scandal_datafusion::rules::{AggregatePushdownRule, ScandalUnnestRule, ScalarInputs};
 
 mod exec;
@@ -33,9 +34,11 @@ pub fn register_rules(builder: SessionStateBuilder) -> SessionStateBuilder {
 
 /// Keep scalar projection and unnest available independently of reduction.
 pub fn register_rules_with_aggregates(mut builder: SessionStateBuilder, enabled: bool) -> SessionStateBuilder {
+    builder = builder.with_physical_optimizer_rule(Arc::new(TopKRule::<NextExec>::new()));
     builder = builder.with_physical_optimizer_rule(Arc::new(ScandalUnnestRule::<NextExec>::default()));
     if enabled {
-        builder = builder.with_physical_optimizer_rule(Arc::new(AggregatePushdownRule::<NextExec>::default()));
+        builder = builder.with_physical_optimizer_rule(Arc::new(TopKRule::<NextExec>::new()));
+    builder = builder.with_physical_optimizer_rule(Arc::new(AggregatePushdownRule::<NextExec>::default()));
     }
     builder
         .with_physical_optimizer_rule(Arc::new(ScalarInputs(|p| p.is::<NextExec>())))

@@ -6,21 +6,22 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use scandal::kernel::RowSet;
-use scandal_duckdb_format::codec::string::{SegmentDictCache, StringDecoder};
+use scandal_duckdb_format::codec::string::StringDecoder;
+use scandal_duckdb_format::codec::validity::ValidityDecoder;
 use scandal_duckdb_format::{
     BlockPayloadMap, DuckDbColumnDecoder, DuckDbColumnDef, DuckDbColumnSegments, DuckDbCompression, DuckDbSegmentDesc,
 };
-use scandal_next::plan::{Bound, Buffer, Cell, Codec, Opening, ColumnPlan as Plan, Run, Step};
+use scandal_next::plan::{Bound, Cell, Codec, Opening, ColumnPlan as Plan, Run, Step};
 use smallvec::{SmallVec, smallvec};
-use vortex_array::dtype::DType;
-use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_array::dtype::{DType, PType, Nullability};
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 
 use crate::overflow;
 use crate::table::Table;
 
-pub(crate) type Blocks = Vec<Buffer<Cell<ByteBuffer>>>;
+pub(crate) type Blocks = Vec<Cell<ByteBuffer>>;
 
 pub(crate) struct Column {
     pub table: Arc<Table>,
@@ -30,12 +31,9 @@ pub(crate) struct Column {
 
 /// An opened leaf: rows of one data segment, with their validity.
 pub(crate) struct Segment {
-    pub part: usize,
     /// First row of the leaf in the row group.
     pub start: u64,
     pub blocks: Payloads,
-    /// Entries of the dictionary, if there is one.
-    pub values: Option<ArrayRef>,
 }
 
 /// The blocks that an opened leaf needs. Some of them are values that it was given.
@@ -81,31 +79,61 @@ impl Column {
         }
         let column = Arc::new(Self { table: Arc::clone(table), column, segments });
         let parts = || (0..column.segments.data.len()).filter(|&part| column.segments.data[part].tuple_count > 0);
-        let mut users = FxHashMap::<i64, usize>::default();
-        for id in parts().flat_map(|part| column.blocks(part)) {
-            *users.entry(id).or_default() += 1;
-        }
-        let mut shared = FxHashMap::default();
-        for (&id, _) in users.iter().filter(|&(_, &users)| users > 1) {
-            shared.insert(id, table.blocks.shared_block(id)?);
-        }
+        let mut blocks = FxHashMap::<i64, (Cell<ByteBuffer>, bool)>::default();
         let mut leaves = vec![];
         for part in parts() {
-            let need = |id| shared.get(&id).map_or_else(|| table.blocks.block(id), |cell: &Cell<_>| Ok(Buffer::Shared(cell.clone())));
-            let inputs: Blocks = column.blocks(part).into_iter().map(need).collect::<VortexResult<_>>()?;
+            let mut inputs = vec![];
+            for id in column.blocks(part) {
+                let block = match blocks.get_mut(&id) {
+                    Some((cell, shared)) => { *shared = true; cell.clone() }
+                    None => {
+                        let cell = table.blocks.shared_block(id)?;
+                        blocks.insert(id, (cell.clone(), false));
+                        cell
+                    }
+                };
+                inputs.push(block);
+            }
             let segment = &column.segments.data[part];
-            leaves.push(Arc::new(if segment.overflow_blocks.is_empty() {
-                let leaf = column.leaf(part as u32, inputs);
-                Plan::leaf(segment.tuple_count, leaf)
-            } else {
-                Plan::unopened(segment.tuple_count, column.dtype().clone(), overflow::refine(&column, part, inputs))
-            }));
+            let rows = segment.tuple_count;
+            let dtype = column.dtype().clone();
+            let plan = if !segment.overflow_blocks.is_empty() {
+                Plan::unopened(rows, dtype, overflow::refine(&column, part, inputs))
+            } else if matches!(segment.compression, DuckDbCompression::Dictionary | DuckDbCompression::DictFsst)
+                && matches!(dtype, DType::Utf8(_) | DType::Binary(_))
+            {
+                let col = column.clone();
+                let contents = Cell::read(inputs, move |inputs| {
+                    let blocks = col.payloads(part, inputs);
+                    let seg = &col.segments.data[part];
+                    let range = RowSet::from_range(seg.row_start..seg.row_start + rows);
+                    let values = StringDecoder::segment_values(col.def(), seg, &blocks.map)?;
+                    let weight = values.as_ref().map_or(0, |a| a.nbytes() as usize);
+                    let owner = col.clone();
+                    let blocks = Cell::ready(blocks);
+                    let plan = if let Some(values) = values {
+                        let keys = Plan::array(rows, DType::Primitive(PType::U32, Nullability::NonNullable), blocks, move |b| {
+                            let s = &owner.segments;
+                            let valid = ValidityDecoder::decode_column_validity(&s.validity, &s.data, &b.map, &range, owner.def().nullable)?;
+                            Ok(StringDecoder::segment_codes(&s.data[part], &b.map, &RowSet::from_range(0..rows), &valid)?.into_array())
+                        });
+                        Plan::dict(Arc::new(keys), Plan::resident(values))?
+                    } else {
+                        Plan::array(rows, col.dtype().clone(), blocks, move |b| {
+                            DuckDbColumnDecoder::decode_column(owner.def(), &owner.segments, &b.map, &range)
+                        })
+                    };
+                    Ok(Step::Ready(Arc::new(plan), weight))
+                });
+                Plan::packed(rows, dtype, contents)
+            } else { Plan::leaf(rows, column.leaf(part as u32, inputs)) };
+            leaves.push(Arc::new(plan));
         }
         if leaves.len() == 1 {
             return Ok(leaves.remove(0));
         }
         let plan = Plan::concat(column.dtype().clone(), leaves)?;
-        Ok(Arc::new(shared.values().fold(plan, Plan::holding)))
+        Ok(Arc::new(blocks.values().filter(|(_, shared)| *shared).fold(plan, |p, (cell, _)| p.holding(cell))))
     }
 
     fn def(&self) -> &DuckDbColumnDef {
@@ -133,20 +161,10 @@ impl Column {
         blocks
     }
 
-    /// The payloads of `blocks(part)`, and the size of those that are nobody else's.
-    pub fn payloads(&self, part: usize, inputs: Bound<'_, Blocks>) -> VortexResult<(Payloads, usize)> {
-        let (mut blocks, mut weight) = (Payloads::default(), 0);
-        for (id, input) in self.blocks(part).into_iter().zip(inputs) {
-            match input {
-                Buffer::Read(raw) => {
-                    let block = self.table.check(id, raw)?;
-                    weight += block.len();
-                    blocks.map.insert(id, block);
-                }
-                Buffer::Shared(block) => blocks.insert(id, block),
-            }
-        }
-        Ok((blocks, weight))
+    pub fn payloads(&self, part: usize, inputs: Bound<'_, Blocks>) -> Payloads {
+        let mut blocks = Payloads::default();
+        for (id, block) in self.blocks(part).into_iter().zip(inputs) { blocks.insert(id, block); }
+        blocks
     }
 }
 
@@ -157,23 +175,18 @@ impl Codec for Column {
 
     fn open(&self, part: u32, inputs: Bound<'_, Blocks>) -> VortexResult<Opening<Self>> {
         let part = part as usize;
-        let (blocks, mut weight) = self.payloads(part, inputs)?;
-        let values = StringDecoder::segment_values(self.def(), &self.segments.data[part], &blocks.map)?;
-        weight += values.as_ref().map_or(0, |values| values.nbytes() as usize);
-        Ok(Step::Ready(Segment { part, start: self.segments.data[part].row_start, blocks, values }, weight))
+        let blocks = self.payloads(part, inputs);
+        Ok(Step::Ready(Segment { start: self.segments.data[part].row_start, blocks }, size_of::<Segment>()))
     }
 
     fn decode(&self, run: Run<'_, Segment>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let mut rows = RowSet::empty();
         let mut blocks = BlockPayloadMap::default();
-        let mut values = vec![None; self.segments.data.len()];
         for piece in run.iter().filter(|piece| !piece.mask.all_false()) {
             let segment = piece.opened;
             rows = rows.union(&RowSet::from_mask(segment.start + piece.rows.start, piece.mask.clone())?);
             blocks.extend(&segment.blocks.map);
-            values[segment.part] = segment.values.clone();
         }
-        let values = SegmentDictCache::from_values(values);
-        DuckDbColumnDecoder::decode_column_with_dict_cache(self.def(), &self.segments, &blocks, &rows, Some(&values))
+        DuckDbColumnDecoder::decode_column(self.def(), &self.segments, &blocks, &rows)
     }
 }

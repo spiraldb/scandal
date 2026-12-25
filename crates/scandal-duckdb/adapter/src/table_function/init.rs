@@ -240,7 +240,7 @@ pub(crate) fn bind_output(
             column_ids: output_columns,
             projection_ids,
             column_fields: &columns,
-        })
+        }, bind_data.pinned_reader)
     } else if use_scandal || bind_data.grouped_agg.is_some() {
         Projection { projection: root(), file_row_number_column_pos: None }
     } else {

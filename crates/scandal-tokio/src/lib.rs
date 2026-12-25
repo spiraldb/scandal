@@ -8,6 +8,7 @@
 
 #[cfg(feature = "arrow")]
 pub mod arrow_export;
+pub mod device;
 pub mod object_store_driver;
 #[cfg(test)]
 mod participation;

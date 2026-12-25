@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! One DuckDB pipeline task owns a worker across callbacks, including blocked returns.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::Ordering::Relaxed;
 #[cfg(feature = "_test-harness")]
 use std::thread::{self, ThreadId};
@@ -10,17 +10,22 @@ use std::time::Instant;
 use parking_lot::Mutex;
 use scandal::kernel::group_by::PartialMerger;
 use scandal::ScanSessionExt;
+use scandal::kernel::RowSet;
 use scandal::io::{ByteRead, ObjectId, ObjectIdentity};
 use scandal::sync::WaitQueue;
 use scandal_next::condition::Advice;
-use scandal_next::plan::Plan;
+use scandal_next::plan::{Cell, Plan, Step};
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Read, Scan, Wanted, Worker};
 use static_assertions::assert_impl_all;
-use vortex::array::{ArrayRef, ExecutionCtx};
 use vortex::aggregate_fn::fns::first::First;
+use vortex::array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
+use vortex::array::arrays::{PrimitiveArray, StructArray};
+use vortex::dtype::FieldNames;
+use vortex::session::VortexSession;
 use vortex::buffer::Alignment;
 use vortex::error::{VortexExpect, VortexResult, vortex_bail, vortex_err};
 
+use super::statistics::Summary;
 use crate::duckdb::{DataChunkRef, TableInitInput};
 use crate::native_io::{
     ClientContextPtr, DuckDbFileSystem, DuckDbReadTask, IoWait, MAX_READ_TASKS, NATIVE_IO_STATS,
@@ -29,39 +34,68 @@ use crate::native_io::{
 use crate::table_function::{ColumnAggregate, accepts_parallel, bind_output, write_aggregates};
 use super::ReaderScan;
 use crate::registration::NextOpen;
+use crate::scan_request::FileRows;
 use crate::{BindInput, ObjectReader, cpp};
 
 pub(super) struct Bound {
     pub plan: Arc<Plan>,
-    identity: ObjectIdentity,
-    snapshot: SnapshotReader,
+    snapshots: Vec<(SnapshotReader, ObjectIdentity)>,
+    pub(super) query: Option<super::files::Query>,
+    pub(super) facts: Vec<OnceLock<Summary>>,
 }
 
 impl Bound {
-    pub fn bind(open: &NextOpen, input: BindInput<'_>, context: cpp::duckdb_client_context) -> VortexResult<Self> {
-        let [path] = input.paths else { vortex_bail!("next requires a single file") };
+    pub fn bind(open: &NextOpen, input: BindInput<'_>, context: cpp::duckdb_client_context, allow_statistics: bool) -> VortexResult<Self> {
+        if input.paths.is_empty() { vortex_bail!("expected at least one file") }
         let session = input.session.clone();
         // SAFETY: the filesystem and synchronous load end within this bind.
         let fs = Arc::new(unsafe { DuckDbFileSystem::new(context, session.clone()) });
-        let len = fs.open_file(ObjectId(0), path)?;
-        let identity = super::files::file_spec(path).identity;
-        let cell = open(input, len, &|sidecar| fs.sidecar_size(sidecar))?;
-        let load = Host::new(context, fs.clone(), identity.clone(), false,
+        let mut objects = Vec::new();
+        let mut roots = Vec::new();
+        for (index, path) in input.paths.iter().enumerate() {
+            let object = u32::try_from(index)?;
+            let len = fs.open_file(ObjectId(object), path)?;
+            let file = BindInput { paths: std::slice::from_ref(path), ..input };
+            roots.push(open(file, object, len, &|sidecar| fs.sidecar_size(sidecar))?);
+            objects.push((fs.clone() as Arc<dyn ObjectReader>, super::files::file_spec(path).identity));
+        }
+        // Both sides of the row-id join use these same file boundaries and handles.
+        let cell = if roots.len() == 1 {
+            roots.remove(0)
+        } else {
+            Cell::read(roots, |roots| {
+                let plans: Vec<_> = roots.map(|root| Arc::clone(&*root)).collect();
+                Ok(Step::Ready(Arc::new(Plan::concat(plans[0].dtype().clone(), plans)?), 0))
+            })
+        };
+        let load = Host::new(context, objects, false, Output::Rows(None),
             |config| Ok(Scan::load(&cell, config)), Config::new(session))?;
-        match load.next(&mut load.local(), Waiting::Block) {
+        match load.next(&mut load.local(), Waiting::Block, input.session) {
             Polled::Ready(None) => {}
             Polled::Ready(Some(Err(error))) => return Err(error),
             _ => vortex_bail!("unexpected output from a metadata load"),
         }
         let plan = load.scan.value(&cell).ok_or_else(|| vortex_err!("no file metadata"))?;
-        let snapshot = fs.snapshot(ObjectId(0), &identity)?
-            .ok_or_else(|| vortex_err!("need a local file handle or a versioned object"))?;
-        Ok(Self { plan: Arc::clone(&plan), identity, snapshot })
+        let mut snapshots = Vec::new();
+        for (index, (_, identity)) in load.file.objects.iter().enumerate() {
+            let snapshot = fs.snapshot(ObjectId(u32::try_from(index)?), identity)?
+                .ok_or_else(|| vortex_err!("need a local file handle or a versioned object"))?;
+            snapshots.push((snapshot, identity.clone()));
+        }
+        let query = allow_statistics.then(|| super::files::Query::current(context)).flatten();
+        let columns = plan.dtype().as_struct_fields_opt().map_or(0, |s| s.nfields());
+        let facts = (0..columns).map(|_| OnceLock::new()).collect();
+        Ok(Self { plan: Arc::clone(&plan), snapshots, query, facts })
     }
 
     pub fn start(&self, input: &TableInitInput, output: &[u64], limit: Option<u64>) -> VortexResult<Host> {
         let bind = input.bind_data();
-        let (filter, advisory, emit, _) = bind_output(input, true, output, &[])?;
+        let (filter, advisory, emit, row_number) = bind_output(input, true, output, &[])?;
+        let rows = match filter.file_rows(self.plan.rows()) {
+            FileRows::All => None,
+            FileRows::None => Some(RowSet::empty()),
+            FileRows::Some(rows) => Some(rows),
+        };
         // DuckDB still checks advisory predicates. An unsupported hint is safe to discard.
         let wanted = match advisory.and_then(|expr| Advice::new(expr).ok()) {
             Some(advice) => {
@@ -72,25 +106,28 @@ impl Bound {
             }
             None => limit.map_or(Wanted::All, Wanted::First),
         };
-        let scalar = if emit.is_scalar_aggregate() {
+        let output = if emit.is_scalar_aggregate() {
             // DuckDB ANY_VALUE may take any non-null value.
             let merger = PartialMerger::new(emit.aggregates(), |r| accepts_parallel(r) || r.func().is::<First>())?;
-            Some(Mutex::new(Reduction { active: 0, merger: Some(merger), columns: bind.aggregates.clone() }))
-        } else { None };
-        let query = Query { emit, filter: filter.filter, ordered: limit.is_some(), wanted };
+            Output::Scalar(Mutex::new(Reduction { active: 0, merger: Some(merger), columns: bind.aggregates.clone() }))
+        } else { Output::Rows(row_number) };
+        let query = Query { rows, emit, filter: filter.filter, ordered: limit.is_some(), wanted };
         let context = input.client_context();
+        if let Some(query) = self.query {
+            query.validate(context)?;
+        }
+        let plan = self.execution_plan()?;
         // SAFETY: DuckDB retires its async tasks before releasing this execution context.
-        let reader = unsafe { self.snapshot.for_execution(context) };
-        let mut host = Host::new(context, reader, self.identity.clone(), bind.is_remote,
-            |config| Scan::open(self.plan.clone(), query, config), Config::new(bind.session.clone()))?;
-        host.scalar = scalar;
-        Ok(host)
+        let objects = self.snapshots.iter().map(|(snapshot, identity)| {
+            (unsafe { snapshot.for_execution(context) }, identity.clone())
+        }).collect();
+        Host::new(context, objects, bind.is_remote, output,
+            |config| Scan::open(plan, query, config), Config::new(bind.session.clone()))
     }
 }
 
 pub(crate) struct File {
-    reader: Arc<dyn ObjectReader>,
-    identity: ObjectIdentity,
+    objects: Vec<(Arc<dyn ObjectReader>, ObjectIdentity)>,
     start: Instant,
     context: ClientContextPtr,
 }
@@ -110,7 +147,10 @@ impl File {
         let request = ByteRead::Range {
             byte_offset: span.offset, len_bytes: span.len, alignment: Alignment::new(64),
         };
-        let result = self.reader.read(ObjectId(0), &self.identity, request)
+        let Some((reader, identity)) = self.objects.get(span.object as usize) else {
+            return read.complete(self.now(), Err(vortex_err!("unknown file {}", span.object)));
+        };
+        let result = reader.read(ObjectId(span.object), identity, request)
             .map(|result| result.bytes.unwrap_host());
         read.complete(self.now(), result);
     }
@@ -122,8 +162,13 @@ pub(super) struct Reduction {
     columns: Vec<ColumnAggregate>,
 }
 
+pub(super) enum Output {
+    Scalar(Mutex<Reduction>),
+    Rows(Option<usize>),
+}
+
 pub(super) struct Host {
-    pub scalar: Option<Mutex<Reduction>>,
+    pub output: Output,
     pub scan: Scan,
     file: Arc<File>,
     progress: WaitQueue,
@@ -144,8 +189,8 @@ assert_impl_all!(Host: Send, Sync);
 
 impl Host {
     fn new(
-        context: cpp::duckdb_client_context, reader: Arc<dyn ObjectReader>, identity: ObjectIdentity,
-        remote: bool, open: impl FnOnce(Config) -> VortexResult<Scan>, mut config: Config,
+        context: cpp::duckdb_client_context, objects: Vec<(Arc<dyn ObjectReader>, ObjectIdentity)>,
+        remote: bool, output: Output, open: impl FnOnce(Config) -> VortexResult<Scan>, mut config: Config,
     ) -> VortexResult<Self> {
         if let Some(budget) = config.session.scan_budget() {
             config.memory = budget.capacity_bytes();
@@ -156,8 +201,8 @@ impl Host {
         if remote {
             config.link = LinkEstimate::OBJECT_STORE;
         }
-        let file = Arc::new(File { reader, identity, start: Instant::now(), context: ClientContextPtr(context) });
-        Ok(Self { scalar: None, scan: open(config)?, file, progress, remote })
+        let file = Arc::new(File { objects, start: Instant::now(), context: ClientContextPtr(context) });
+        Ok(Self { scan: open(config)?, output, file, progress, remote })
     }
 
     pub fn local(&self) -> Local {
@@ -172,8 +217,7 @@ impl Host {
 
     /// A worker between step and merge still owns a contribution, even
     /// after another worker has seen Done. Count it across blocked returns.
-    pub fn reduce(&self, local: &mut Local, waiting: Waiting<'_>, chunk: &mut DataChunkRef, ctx: &mut ExecutionCtx) -> VortexResult<ReaderScan> {
-        let shared = self.scalar.as_ref().vortex_expect("scalar reduction");
+    pub fn reduce(&self, shared: &Mutex<Reduction>, local: &mut Local, waiting: Waiting<'_>, chunk: &mut DataChunkRef, ctx: &mut ExecutionCtx) -> VortexResult<ReaderScan> {
         if !local.reducing {
             let mut state = shared.lock();
             if state.merger.is_none() { return Ok(ReaderScan::Finished) }
@@ -181,7 +225,7 @@ impl Host {
             local.reducing = true;
         }
         loop {
-            match self.next(local, waiting) {
+            match self.next(local, waiting, ctx.session()) {
                 Polled::Ready(Some(batch)) => {
                     let array = batch?;
                     shared.lock().merger.as_mut().vortex_expect("active reduction").merge(&array, ctx)?;
@@ -200,7 +244,7 @@ impl Host {
         }
     }
 
-    pub fn next(&self, local: &mut Local, waiting: Waiting<'_>) -> Polled<VortexResult<ArrayRef>> {
+    pub fn next(&self, local: &mut Local, waiting: Waiting<'_>, session: &VortexSession) -> Polled<VortexResult<ArrayRef>> {
         #[cfg(feature = "_test-harness")]
         if local.thread != thread::current().id() {
             local.thread = thread::current().id();
@@ -220,6 +264,20 @@ impl Host {
                     if cfg!(any(test, feature = "_test-harness")) {
                         NATIVE_IO_STATS.next_bytes.fetch_add(batch.array.nbytes(), Relaxed);
                         NATIVE_IO_STATS.next_rows.fetch_add(batch.array.len() as u64, Relaxed);
+                    }
+                    if matches!(self.output, Output::Rows(Some(_))) {
+                        let ids = batch.positions();
+                        let mut ctx = session.create_execution_ctx();
+                        let array = batch.array.execute::<StructArray>(&mut ctx).and_then(|array| {
+                            let len = array.len();
+                            let parts = array.into_data_parts();
+                            let names: FieldNames = std::iter::once("file_row_number".into())
+                                .chain(parts.struct_fields.names().iter().cloned()).collect();
+                            let mut fields = vec![PrimitiveArray::from_iter(ids).into_array()];
+                            fields.extend(parts.fields);
+                            Ok(StructArray::try_new(names, fields, len, parts.validity)?.into_array())
+                        });
+                        return Polled::Ready(Some(array));
                     }
                     return Polled::Ready(Some(Ok(batch.array)));
                 }

@@ -1,7 +1,7 @@
 //! Which leaves a nested field needs. Values and nulls are the oracle's business.
 
 use vortex_functions::expr::{is_nan, is_null, select};
-use vortex_array::arrays::{BoolArray, Dict, DictArray, VarBinArray};
+use vortex_array::arrays::{BoolArray, Dict, VarBinArray};
 use vortex_functions::expr::byte_length;
 use vortex_expr::get_item;
 use vortex_array::arrays::ListArray;
@@ -38,7 +38,7 @@ fn objects(reads: &[Span]) -> Vec<u32> {
 fn project_empty_select_needs_only_row_count() -> VortexResult<()> {
     let table = plan(100);
     let emit = scandal::plan::Emit::project_fields(table.dtype(), FieldNames::default())?;
-    let query = Query { filter: None, emit, ordered: true, wanted: Wanted::All };
+    let query = Query { rows: None, filter: None, emit, ordered: true, wanted: Wanted::All };
     let scan = Scan::open(Arc::new(table), query, Config::new(session()))?;
     let workers = RefCell::new(vec![scan.worker()]);
     let (rows, reads) = traced(&Rig { scan, workers, frozen: true });
@@ -52,7 +52,7 @@ fn project_nested_arithmetic_reads_only_operands() -> VortexResult<()> {
     let table = plan(100);
     let sum = binary(NumericOperator::Add, col("a"), get_item("a", col("s")));
     let expr = vortex_expr::pack([("sum", sum)], Nullability::NonNullable).bind(table.dtype())?;
-    let query = Query { filter: None, emit: scandal::plan::Emit::Project(expr), ordered: true, wanted: Wanted::All };
+    let query = Query { rows: None, filter: None, emit: scandal::plan::Emit::Project(expr), ordered: true, wanted: Wanted::All };
     let scan = Scan::open(Arc::new(table), query, Config::new(session()))?;
     let workers = RefCell::new(vec![scan.worker()]);
     let (rows, reads) = traced(&Rig { scan, workers, frozen: true });
@@ -139,7 +139,7 @@ fn matching(child: ColumnPlan, filter: Expression, fail: bool) -> usize {
 fn project_struct_nulls_skips_unreadable_child() -> VortexResult<()> {
     let table = nested(pair());
     let expr = is_null(col("s")).bind(table.dtype())?;
-    let query = Query { filter: None, emit: scandal::plan::Emit::Project(expr), ordered: true, wanted: Wanted::All };
+    let query = Query { rows: None, filter: None, emit: scandal::plan::Emit::Project(expr), ordered: true, wanted: Wanted::All };
     let scan = Scan::open(Arc::new(table), query, Config::new(session()))?;
     let mut worker = scan.worker();
     let mut ctx = ExecutionCtx::new(session());
@@ -179,7 +179,7 @@ fn reject_reordered() {
     let dtype = root(2);
     let expr = lt(col("a"), 0).bind(&dtype).unwrap();
     let plan = Plan::structure(2, DType::Struct(StructFields::new(["b", "a"].into_iter().collect(), vec![int(), int()]), Nullability::NonNullable), Children::new(|_| unreachable!()), None).unwrap();
-    let query = Query { filter: Some(expr), emit: crate::fields::Path::project(plan.dtype(), vec![]).unwrap(), ordered: true, wanted: Wanted::All };
+    let query = Query { rows: None, filter: Some(expr), emit: crate::fields::Path::project(plan.dtype(), vec![]).unwrap(), ordered: true, wanted: Wanted::All };
     assert!(Scan::open(Arc::new(plan), query, Config::new(session())).is_err());
 }
 
@@ -295,7 +295,8 @@ fn overlapping_projections_and_predicates_agree_at_every_null_depth() -> VortexR
         });
         if dictionary {
             let values = PrimitiveArray::from_iter((1..16_i64).step_by(2)).into_array();
-            leaf = leaf.with_evidence(Evidence::values(Cell::ready(values)));
+            let codes = PrimitiveArray::from_option_iter((0..16u32).map(|i| (i % 2 == 1).then_some(i / 2))).into_array();
+            leaf = ColumnPlan::dict(ColumnPlan::resident(codes), ColumnPlan::resident(values))?;
         }
         let field = get_item("x", get_item("x", col("s")));
         let filter = or(is_null(field.clone()), lt(field, 10));
@@ -368,21 +369,31 @@ fn review_not_null_skips_bad_payload() {
 
 #[test]
 fn review_prefix_storage() {
-    let query = Query { filter: None, emit: scandal::plan::Emit::project_all(&root(1000)), ordered: true, wanted: Wanted::All };
+    let query = Query { rows: None, filter: None, emit: scandal::plan::Emit::project_all(&root(1000)), ordered: true, wanted: Wanted::All };
     let (bound, _) = crate::query::BoundQuery::bind(&root(1000), query, &session()).unwrap();
     assert_eq!(size_of_val(&bound.projected) + size_of_val(&bound.demanded), 2 * size_of::<usize>());
 }
 
 #[test]
-fn project_byte_length_preserves_dictionary() -> VortexResult<()> {
-    let child = Plan::array(128, DType::Utf8(Nullability::NonNullable), Vec::<Span>::new(), |_| {
-        let codes = PrimitiveArray::from_iter((0..128).map(|i| (i % 2) as u8));
-        let values = VarBinArray::from_strs(vec!["a", "abc"]);
-        Ok(DictArray::try_new(codes.into_array(), values.into_array())?.into_array())
+fn dictionary_validity_is_not_the_struct_it_describes() {
+    let values = ColumnPlan::resident(BoolArray::from_iter([true, false]).into_array());
+    let codes = ColumnPlan::resident(PrimitiveArray::from_iter([0u8, 1, 0]).into_array());
+    let bits = ColumnPlan::dict(codes, values).unwrap();
+    let child = Plan::structure(3, nullable(int()), Children::resident(vec![Arc::new(leaf(&plain(), 0, 0, 3))]), Some(Arc::new(bits))).unwrap();
+    let scan = open(structure(vec![child, leaf(&plain(), 0, 0, 3)]), Setup {
+        projection: vec![1], filter: Some(is_null(col("a"))), ..Default::default()
     });
+    same(run(&scan), vec![vec![1]]);
+}
+
+#[test]
+fn project_byte_length_preserves_dictionary() -> VortexResult<()> {
+    let codes = ColumnPlan::resident(PrimitiveArray::from_iter((0..128).map(|i| (i % 2) as u8)).into_array());
+    let values = ColumnPlan::resident(VarBinArray::from_strs(vec!["a", "abc"]).into_array());
+    let child = ColumnPlan::dict(codes, values)?;
     let table = nested(child);
     let expr = byte_length(col("s")).bind(table.dtype())?;
-    let query = Query { filter: None, emit: scandal::plan::Emit::Project(expr), ordered: true, wanted: Wanted::All };
+    let query = Query { rows: None, filter: None, emit: scandal::plan::Emit::Project(expr), ordered: true, wanted: Wanted::All };
     let scan = Scan::open(Arc::new(table), query, Config::new(session()))?;
     let mut worker = scan.worker();
     loop {
@@ -419,10 +430,26 @@ fn unnest_limit_counts_surviving_elements_across_parents() -> VortexResult<()> {
     let spec = UnnestSpec::new(path, projection)
         .with_element_filter(gte(vortex_expr::root(), 0).bind(&int())?)
         .with_post_filter(compare(CompareOperator::Gt, col("b"), col("a")).bind(&row)?);
-    let query = Query { filter: None, emit: Emit::unnest(spec), ordered: true, wanted: Wanted::First(2) };
+    let query = Query { rows: None, filter: None, emit: Emit::unnest(spec), ordered: true, wanted: Wanted::First(2) };
     let scan = Scan::open(Arc::new(table), query, Config::new(session()))?;
-    let workers = RefCell::new(vec![scan.worker()]);
-    let (rows, reads) = traced(&Rig { scan, workers, frozen: true });
+    let mut worker = scan.worker();
+    let mut reads = vec![];
+    let mut rows = vec![];
+    loop {
+        match worker.step(|| 0, 1)? {
+            Progress::Output(batch) => {
+                assert!(batch.rows.is_empty());
+                rows.extend(values(&batch));
+            }
+            Progress::Reads(requests) => for read in requests {
+                reads.push(read.span());
+                serve(read, 0);
+            },
+            Progress::Continue => {}
+            Progress::Done => break,
+            Progress::Idle => panic!("no outstanding reads"),
+        }
+    }
     assert_eq!(rows, [vec![3, 5], vec![3, 6]]);
     assert_eq!(objects(&reads), [0]);
     Ok(())

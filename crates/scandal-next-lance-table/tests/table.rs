@@ -53,6 +53,7 @@ fn scan(root: &Path, manifest: &Manifest, project: &[i32], filter: Option<(i32, 
         gt(table.column(id)?, lit(bound)).bind(table.plan.dtype())
     }).transpose()?;
     let query = Query {
+        rows: None,
         filter: predicate,
         emit: scandal_next::fields::Path::project(table.plan.dtype(), table.projection(project)?)?,
         ordered: true,

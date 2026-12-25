@@ -1,19 +1,17 @@
-//! [`TopKLateMaterializeProbeRule`] and [`ScandalProbeHydrateExec`]: two-phase Top-K late
-//! materialization over wide [`ScandalExec`] tables powered by ScanDAL's [`RandomProbe`].
-//!
-//! - **Phase 1**: Narrows [`ScandalExec`] to project strictly the sort-key column(s), any required
-//!   filter columns, and each row's zero-I/O virtual `__scandal_row_idx`, its table row number,
-//!   feeding a global `SortExec(fetch=k)` with an optional best-first scan hint.
-//! - **Phase 2**: [`ScandalProbeHydrateExec`] collects the `<= k` winning row numbers and hydrates all deferred wide payload columns via [`RandomProbe`] (`RandomProbeWave::RowIds`),
-//!   skipping physical I/O and decompression on 99.9%+ of non-winning payload rows.
+//! Two-phase Top-K over a wide scan. Sort only the keys, filter inputs
+//! and a root row address. Fetch the deferred columns of the winners from
+//! the same snapshot and restore their sort order. The shipped source uses
+//! [`RandomProbe`]. Other sources supply their own positional read.
 
 use std::any::Any;
 use std::fmt;
+use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_array::{ArrayRef as ArrowArrayRef, RecordBatch, UInt64Array};
-use arrow_schema::{Schema, SchemaRef};
+use arrow_schema::{Schema, SchemaRef, SortOptions};
+use async_trait::async_trait;
 use arrow_select::concat::concat_batches;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -53,11 +51,11 @@ use vortex_arrow::{ArrowExportOptions, CompactBuffers};
 use super::sorted_input::SortedInput;
 use super::topk_zone_order::TopKZoneOrderRule;
 use crate::exec::arrow_stream::RowExport;
-use crate::exec::{IoMetricsRecorder, ScandalExec};
+use crate::exec::{IoMetricsRecorder, ScanEmit, ScandalExec};
 use crate::expr::{extract_dynamic_field_ordinals, rebind_columns};
 use crate::provider::{TableIo, vortex_to_df_err};
 
-pub(crate) const ROW_ADDR_ROW_IDX_COL: &str = "__scandal_row_idx";
+pub const ROW_ADDR_ROW_IDX_COL: &str = "__scandal_row_idx";
 
 /// Default maximum `LIMIT k` eligible for two-phase [`TopKLateMaterializeProbeRule`] rewriting.
 pub const DEFAULT_TOPK_PROBE_MAX_FETCH: usize = 1_024;
@@ -65,26 +63,84 @@ pub const DEFAULT_TOPK_PROBE_MAX_FETCH: usize = 1_024;
 /// Default minimum number of deferred payload columns required to trigger late materialization.
 pub const DEFAULT_TOPK_PROBE_MIN_PAYLOAD_COLS: usize = 4;
 
-/// Physical optimizer rule rewriting wide-table `SortExec(fetch=k)` over [`ScandalExec`] into a
-/// narrow sort-key + row number scan followed by [`ScandalProbeHydrateExec`] (`RandomProbe`).
-#[derive(Debug, Clone)]
-pub struct TopKLateMaterializeProbeRule {
+/// A scan that can return stable root positions and reopen the same snapshot.
+#[async_trait]
+pub trait TopKSource: ExecutionPlan + Sized + 'static {
+    fn topk_input(&self) -> Option<(&Self, Option<&ProjectionExec>)>;
+    fn table_projection(&self) -> &[usize];
+    fn dynamic_columns(&self) -> Vec<usize>;
+    fn narrow(&self, columns: Vec<usize>, hint: Option<(usize, SortOptions)>) -> DFResult<Self>;
+    fn fetch_source(&self) -> Arc<Self>;
+    fn reset_source(&self) -> Arc<Self>;
+    fn file_count(&self) -> usize;
+    /// Return the deferred columns in winner order.
+    async fn fetch_rows(&self, context: &TaskContext, columns: &[usize], rows: Vec<u64>,
+        counters: &HydrateMetrics) -> DFResult<RecordBatch>;
+}
+
+#[async_trait]
+impl TopKSource for ScandalExec {
+    fn topk_input(&self) -> Option<(&Self, Option<&ProjectionExec>)> {
+        if self.limit().is_some() { return None }
+        let (scan, projection) = match self.emit() {
+            ScanEmit::Columns => (self, None),
+            ScanEmit::Project(p) => (p.source_columns()?, Some(p.df_projection().as_ref())),
+            _ => return None,
+        };
+        (scan.table().is_reusable() && !scan.has_row_address()
+            && scan.table().plan().row_domain().exact_rows().is_some()
+            && !scan.is_lazy_files() && scan.nested_field_masks().is_none()
+            && scan.storage().num_files() > 0).then_some((scan, projection))
+    }
+
+    fn table_projection(&self) -> &[usize] { self.projection() }
+    fn dynamic_columns(&self) -> Vec<usize> {
+        extract_dynamic_field_ordinals(self.dynamic_filters(), self.projection(), self.table_schema())
+            .into_iter().map(|field| field.0).collect()
+    }
+    fn narrow(&self, columns: Vec<usize>, hint: Option<(usize, SortOptions)>) -> DFResult<Self> {
+        let scan = self.clone_with_projection_and_row_address(columns, true)?;
+        Ok(hint.and_then(|(slot, options)| TopKZoneOrderRule::hinted_scan(&scan, slot, options)).unwrap_or(scan))
+    }
+    fn fetch_source(&self) -> Arc<Self> { Arc::new(self.clone_clean_for_probe()) }
+    fn reset_source(&self) -> Arc<Self> { self.reset_scan() }
+    fn file_count(&self) -> usize { self.storage().num_files() }
+
+    async fn fetch_rows(&self, context: &TaskContext, columns: &[usize], rows: Vec<u64>,
+        counters: &HydrateMetrics) -> DFResult<RecordBatch> {
+        hydrate_deferred_columns_via_random_probe(context, self, columns, rows, counters).await
+    }
+}
+
+pub type TopKLateMaterializeProbeRule = TopKRule<ScandalExec>;
+
+/// Rewrite a wide Top-K into a narrow sort followed by [`ScandalProbeHydrateExec`].
+#[derive(Debug)]
+pub struct TopKRule<S> {
+    source: PhantomData<fn() -> S>,
     max_fetch: usize,
     min_payload_cols: usize,
 }
 
-impl Default for TopKLateMaterializeProbeRule {
+impl<S> Clone for TopKRule<S> {
+    fn clone(&self) -> Self {
+        Self { source: PhantomData, max_fetch: self.max_fetch, min_payload_cols: self.min_payload_cols }
+    }
+}
+
+impl<S> Default for TopKRule<S> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl TopKLateMaterializeProbeRule {
+impl<S> TopKRule<S> {
     /// Creates a [`TopKLateMaterializeProbeRule`] with default thresholds (`max_fetch = 1024`,
     /// `min_payload_cols = 4`).
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            source: PhantomData,
             max_fetch: DEFAULT_TOPK_PROBE_MAX_FETCH,
             min_payload_cols: DEFAULT_TOPK_PROBE_MIN_PAYLOAD_COLS,
         }
@@ -105,7 +161,7 @@ impl TopKLateMaterializeProbeRule {
     }
 }
 
-impl PhysicalOptimizerRule for TopKLateMaterializeProbeRule {
+impl<S: TopKSource> PhysicalOptimizerRule for TopKRule<S> {
     fn optimize(
         &self,
         plan: Arc<dyn ExecutionPlan>,
@@ -114,7 +170,7 @@ impl PhysicalOptimizerRule for TopKLateMaterializeProbeRule {
         let max_k = self.max_fetch;
         let min_payload = self.min_payload_cols;
         let transformed = plan.transform_down(|node| {
-            if let Some(rewritten) = try_rewrite_topk_probe(&node, max_k, min_payload)? {
+            if let Some(rewritten) = try_rewrite_topk_probe::<S>(&node, max_k, min_payload)? {
                 return Ok(Transformed::yes(rewritten));
             }
             Ok(Transformed::no(node))
@@ -147,7 +203,7 @@ pub struct ScandalProbeHydrateTelemetry {
 }
 
 #[derive(Debug)]
-struct HydrateMetrics {
+pub struct HydrateMetrics {
     rows_hydrated: AtomicU64,
     deferred_columns: AtomicU64,
     probe_io_targets_fetched: AtomicU64,
@@ -166,7 +222,7 @@ impl HydrateMetrics {
         }
     }
 
-    fn record(&self, rows: usize, io_targets: u64, gets: u64, bytes: u64) {
+    pub fn record(&self, rows: usize, io_targets: u64, gets: u64, bytes: u64) {
         self.rows_hydrated
             .fetch_add(u64::try_from(rows).unwrap_or(u64::MAX), Ordering::Relaxed);
         self.probe_io_targets_fetched
@@ -188,11 +244,11 @@ impl HydrateMetrics {
 }
 
 /// Phase-2 DataFusion [`ExecutionPlan`] hydrating deferred wide payload columns for the `<= k`
-/// winning rows, by table row number, via ScanDAL's [`RandomProbe`].
+/// winning rows by table row number.
 #[derive(Debug)]
-pub struct ScandalProbeHydrateExec {
+pub struct ScandalProbeHydrateExec<S = ScandalExec> {
     input: Arc<dyn ExecutionPlan>,
-    probe_source: Arc<ScandalExec>,
+    probe_source: Arc<S>,
     orig_table_projection: Vec<usize>,
     kept_table_cols: Vec<usize>,
     deferred_table_cols: Vec<usize>,
@@ -204,13 +260,13 @@ pub struct ScandalProbeHydrateExec {
     counters: Arc<HydrateMetrics>,
 }
 
-impl ScandalProbeHydrateExec {
+impl<S: TopKSource> ScandalProbeHydrateExec<S> {
     /// Constructs a new [`ScandalProbeHydrateExec`].
     #[expect(clippy::too_many_arguments)]
     #[must_use]
     pub fn new(
         input: Arc<dyn ExecutionPlan>,
-        probe_source: Arc<ScandalExec>,
+        probe_source: Arc<S>,
         orig_table_projection: Vec<usize>,
         kept_table_cols: Vec<usize>,
         mut deferred_table_cols: Vec<usize>,
@@ -266,19 +322,19 @@ impl ScandalProbeHydrateExec {
     }
 }
 
-impl DisplayAs for ScandalProbeHydrateExec {
+impl<S: TopKSource> DisplayAs for ScandalProbeHydrateExec<S> {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "ScandalProbeHydrateExec: kept_cols={}, deferred_cols={}, files={}",
             self.kept_table_cols.len(),
             self.deferred_table_cols.len(),
-            self.probe_source.storage().num_files()
+            self.probe_source.file_count()
         )
     }
 }
 
-impl ExecutionPlan for ScandalProbeHydrateExec {
+impl<S: TopKSource> ExecutionPlan for ScandalProbeHydrateExec<S> {
     fn name(&self) -> &'static str {
         "ScandalProbeHydrateExec"
     }
@@ -336,7 +392,7 @@ impl ExecutionPlan for ScandalProbeHydrateExec {
     fn reset_state(self: Arc<Self>) -> DFResult<Arc<dyn ExecutionPlan>> {
         Ok(Arc::new(Self::new(
             Arc::clone(&self.input),
-            self.probe_source.reset_scan(),
+            self.probe_source.reset_source(),
             self.orig_table_projection.clone(),
             self.kept_table_cols.clone(),
             self.deferred_table_cols.clone(),
@@ -406,18 +462,11 @@ impl ExecutionPlan for ScandalProbeHydrateExec {
 
             let rows: Vec<u64> = row_idxs.values().to_vec();
 
-            let hydrated = hydrate_deferred_columns_via_random_probe(
-                &context,
-                &probe_source,
-                &deferred_table_cols,
-                rows,
-                &counters,
-            )
-            .await?;
+            let hydrated = probe_source.fetch_rows(&context, &deferred_table_cols, rows, &counters).await?;
 
             if hydrated.num_rows() != num_rows {
                 return Err(DataFusionError::Internal(format!(
-                    "ScandalProbeHydrateExec row mismatch: expected {num_rows} rows, RandomProbe hydrated {}",
+                    "ScandalProbeHydrateExec row mismatch: expected {num_rows} rows, fetched {}",
                     hydrated.num_rows()
                 )));
             }
@@ -581,12 +630,12 @@ async fn hydrate_deferred_columns_via_random_probe(
     )
 }
 
-fn try_rewrite_topk_probe(
+fn try_rewrite_topk_probe<S: TopKSource>(
     node: &Arc<dyn ExecutionPlan>,
     max_fetch: usize,
     min_payload_cols: usize,
 ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
-    let Some(input) = SortedInput::recognize(node) else {
+    let Some(input) = SortedInput::<S>::recognize(node) else {
         return Ok(None);
     };
     let sort_exec = input.sort;
@@ -600,19 +649,7 @@ fn try_rewrite_topk_probe(
         return Ok(None);
     }
 
-    // Hydration starts a separate probe after the narrow scan. It needs
-    // a fresh binding of the same immutable root.
-    if !scandal.table().is_reusable()
-        || scandal.has_row_address()
-        || scandal.table().plan().row_domain().exact_rows().is_none()
-        || scandal.is_lazy_files()
-        || scandal.nested_field_masks().is_some()
-        || scandal.storage().num_files() == 0
-    {
-        return Ok(None);
-    }
-
-    let orig_proj = scandal.projection().to_vec();
+    let orig_proj = scandal.table_projection().to_vec();
     if orig_proj.is_empty() {
         return Ok(None);
     }
@@ -677,12 +714,6 @@ fn try_rewrite_topk_probe(
             );
         }
     }
-    let dyn_tbl_ids = extract_dynamic_field_ordinals(
-        scandal.dynamic_filters(),
-        &orig_proj,
-        scandal.table_schema().as_ref(),
-    );
-
     let mut kept_table_cols: Vec<usize> = Vec::new();
     // Keep nested outputs in the scan. The random probe only gathers
     // top-level scalar columns, and can still defer the other payloads.
@@ -699,9 +730,9 @@ fn try_rewrite_topk_probe(
             kept_table_cols.push(tbl_col);
         }
     }
-    for fid in dyn_tbl_ids {
-        if !kept_table_cols.contains(&fid.0) {
-            kept_table_cols.push(fid.0);
+    for fid in scandal.dynamic_columns() {
+        if !kept_table_cols.contains(&fid) {
+            kept_table_cols.push(fid);
         }
     }
 
@@ -726,19 +757,11 @@ fn try_rewrite_topk_probe(
         }
     }
 
-    let mut narrow_scandal =
-        scandal.clone_with_projection_and_row_address(kept_table_cols.clone(), true)?;
-
-    // The sort still references the original scan slots until we rebuild it below.
     let primary_sort = &sort_exprs_in_scan_slots[0];
-    if let Some(key) = (primary_sort.expr.as_ref() as &dyn Any).downcast_ref::<Column>()
-        && let Some(&slot) = old_slot_to_narrow.get(&key.index())
-        && let Some(hinted) =
-            TopKZoneOrderRule::hinted_scan(&narrow_scandal, slot, primary_sort.options)
-    {
-        narrow_scandal = hinted;
-    }
-
+    let hint = (primary_sort.expr.as_ref() as &dyn Any).downcast_ref::<Column>()
+        .and_then(|key| old_slot_to_narrow.get(&key.index()))
+        .map(|&slot| (slot, primary_sort.options));
+    let narrow_scandal = scandal.narrow(kept_table_cols.clone(), hint)?;
     let narrow_schema = narrow_scandal.schema();
     let mut narrow_plan: Arc<dyn ExecutionPlan> = Arc::new(narrow_scandal);
 
@@ -799,7 +822,7 @@ fn try_rewrite_topk_probe(
         };
 
     let row_idx_col_idx = kept_table_cols.len();
-    let clean_probe_source = Arc::new(scandal.clone_clean_for_probe());
+    let clean_probe_source = scandal.fetch_source();
 
     let mut result: Arc<dyn ExecutionPlan> = Arc::new(ScandalProbeHydrateExec::new(
         narrow_topk,

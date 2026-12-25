@@ -10,9 +10,9 @@ Answers [one-owner-brief.md](one-owner-brief.md), with the lock as measured in [
 4. Work is a **job**: an explorer, a batch, or the making of one shared value. A worker takes a **packet** of jobs by move, sized by expected work, runs them with no handle to an owner, and returns a report for each.
 5. A job that cannot go on comes back with its **wants**: bytes, a shared value or room, each as must, news or speculative. The transition that takes it back files it, readies it, or hands it back at once with what it asked for.
 6. Nothing is woken inside an owner. Ready is a function of jobs and wants. The three frontiers (interest, dispatch, work) are indexes of it that `audit` recomputes.
-7. A want is live while its job is filed, and only live wants are issued. While the job is ready or out the want is held: kept, paid for and owed its failures. A job that is gone takes its wants along.
-8. A must-want that fails ends its job in the transition that learns of it, wherever the job is. Any other failure sits where the data would be.
-9. Bytes are charged when they are issued: one `Charge` per backing allocation, made only by the bank and given back with the last holder. `step` takes the caller's waker, and `Idle` means it was registered, in the same lock section, with whoever said no.
+7. A want is live while its job is filed, and held while the job is ready or out: kept and owed its failures. A read is issued only by a path of live wants from a job with rows, through filed makers. A job that is gone takes its wants along.
+8. A job cannot do without its `Must` wants, nor a job with rows without what its makers must have. When a value or a read that stood alone fails, every such job fails in that transition, wherever it is. Any other failure sits where the data would be.
+9. Memory is drawn when a read is issued or a ready job is taken, and leaves the owner with it. The charge lives in the allocation and goes back to the bank when its last holder drops it, outside any lock. `step` takes the caller's name, and `Idle` means it was put on a list of sleepers, in the same lock section, with whoever said no.
 10. Pages and cells inside one batch never reach an owner. Per batch it sees one job and about one run per column whatever the page size, and per crossing a packet.
 
 ## What the hypothesis gets wrong, and what stands instead
@@ -24,122 +24,72 @@ Answers [one-owner-brief.md](one-owner-brief.md), with the lock as measured in [
 - **"What is wanted is what waiting work names."** True of what may be issued, false of what is kept and owed. A job that is ready or with a worker still owns its wants: their bytes and charges stay, and a needed failure still ends it (41, 250). Only issue looks at filed jobs alone (52, 53).
 - **"A failure is a value where the data would be."** Not enough for a needed read: a batch that picks another filter never looks at that place (42). The owner ends the job itself.
 - **"Work is a pure function, so its answer can be taken."** The answer may be old: made under earlier advice, or for a job that failed or ended meanwhile. `report` is the one place that checks an answer against the entry, its generation and the owner's advice number.
-- **"A type that can't be made without a charge."** That gives no bytes without a charge, but not the reverse: without an atomic, dropping a charge cannot return it. There is one charge per backing allocation, held by its flight and given back in the transition that sees the last holder go. A `Charge` asserts in its drop that it was given back, one sum checks the rest, and a scan's whole balance goes back when it ends.
+- **"A type that can't be made without a charge."** The charge lives in the backing allocation (D50) and gives itself back when the last holder drops it. The owner counts no holders: it draws, and hands what it drew to the shell with the read or the task.
 - **"Never private pages."** Shared cells named once per leaf are the same traffic (a dictionary per 1K-row chunk). A cell whose declaring node lies inside one batch is private too.
 - **One item per crossing** is out, as the brief says. A packet is sized by work, never by a count of items, files or pages.
 
 ## 1. Types
 
+The core is the crate `scandal-next-core`: `no_std` with `alloc`, no dependency, no unsafe code. Its doc comments are the contract; this is the outline.
+
 ```rust
-// scandal-next-core. No lock, atomic, clock, callback or call into a format. `Owner: Send + !Sync`.
-pub struct Owner {
-    part: u32,
-    jobs: Slab<Entry>,                     // every job of the part, wherever it is. Ids carry a generation
-    order: BTreeMap<u64, JobId>,           // live positions: head, output order, limit
-    runs: Slab<Run>,                       // bytes that still have to travel, one want each
-    flights: Slab<Flight>,                 // issued reads and landed backings: runs, gaps, slot, the one charge, holders
-    made: FxHashMap<usize, JobId>,         // shared recipes by allocation
-    // Indexes of the above, dense and small. `audit` recomputes them.
-    interest: BinaryHeap<(Rank, JobId)>,   // explorers that may start
-    dispatch: BTreeSet<(Urgency, RunId)>,  // queued runs whose job is filed
-    places: BTreeSet<(u32, u64, RunId)>,   // the same by place, to join neighbours when issuing
-    work: BinaryHeap<(u64, JobId)>,        // ready jobs, each with its expected nanoseconds
-    idle: Vec<Idle>, purse: Charge, kept: VecDeque<JobId>, ledger: Ledger, window: Window, advice: u64,
+pub struct Owner<J, V, E>;   // generic over the job, the value and the error. It moves them and never looks at one
+impl<J, V: Clone, E: Clone> Owner<J, V, E> {
+    pub fn new(config: Config, root: Vec<New<J>>) -> Self;
+    pub fn step(&mut self, bank: &mut impl Teller, caller: Caller, fx: &mut Effects<J, V, E>) -> Next<J, V, E>;
+    pub fn report(&mut self, bank: &mut impl Teller, advice: u64, reports: &mut Vec<(JobId, Report<J, V, E>)>, fx: &mut Effects<J, V, E>);
+    pub fn arrive(&mut self, bank: &mut impl Teller, flight: FlightId, result: Result<V, E>, fx: &mut Effects<J, V, E>);
+    pub fn end(&mut self, bank: &mut impl Teller, stop: Stop<E>, fx: &mut Effects<J, V, E>);
+    pub fn audit(&self) -> Result<(), String>;      // every index again from jobs, wants, runs and flights
 }
-enum Entry {
-    Filed(Job, Vec<Want>, Have),           // waits. `Have` fills as its wants settle
-    Ready(Job, Have),
-    Out(Stub),                             // with a worker: position, charge, the runs it left behind
-    Made(VortexResult<Value>, Charge),     // a shared value
-    Finished(VortexResult<ArrayRef>, Charge), // rows or a failure held for their turn
-}
-struct Run { span: Span, want: (JobId, u32), state: RunState }   // Queued | Flying(FlightId) | Here(VortexResult<Held>)
-pub struct Held { bytes: ByteBuffer, backing: FlightId }          // neither Clone nor constructible outside the crate
+pub struct Caller { who: Who, reads: usize, advice: u64, debt: bool }
+pub enum Next<J, V, E> { Packet(Vec<Task<J, V, E>>), Reads(Vec<Issue>), Output(Output<V>), Idle, NeedMemory(usize), Done(Result<(), Stop<E>>) }
+pub struct Task<J, V, E> { id: JobId, job: J, have: Vec<Option<Result<V, E>>>, room: usize }
+pub struct Issue { flight: FlightId, span: Span, drawn: usize }
+pub struct Effects<J, V, E> { wake: Vec<Who>, jobs: Vec<J>, values: Vec<V>, errors: Vec<E> }   // done by the shell after it unlocks
 
-pub struct Bank { memory: (usize, usize), slots: (usize, usize), link: Estimator, fronts: Slab<Front>, waiting: Vec<(Waker, Ask)> }
-struct Front { head: u32, delivered: u64, remaining: u64, end: Option<VortexResult<()>> }
-/// The bank as one scan reaches it. Every method decides and takes, there is no getter, and an ended scan is refused all.
-pub trait Teller {
-    fn draw(&self, bytes: usize, head: bool, or_wait: &Waker) -> Option<Charge>;
-    fn give(&self, charge: Charge);                               // a `Charge` asserts in its drop that it was given
-    fn slot(&self, or_wait: &Waker) -> bool;                      // freed by `landed`, with the link sample
-    fn landed(&self, sample: Sample);
-    fn deliver(&self, part: u32, rows: u64, or_wait: &Waker) -> Option<Delivered>;   // the sequence
-    fn end(&self, end: VortexResult<()>) -> VortexResult<()>;     // the first one stands
-}
+pub struct Filing<J> { job: J, rows: Range<u64>, wants: Vec<Want>, room: usize, cost: u64, rechecks: bool }
+pub struct New<J> { role: Role, filing: Filing<J> }                // Role: Explore | Batch | Make(Name)
+pub enum Report<J, V, E> { Lacks(Filing<J>, Vec<New<J>>), Explored(Vec<New<J>>), Rows(Option<(V, u64)>), Made(V), Failed(Vec<New<J>>, E) }
+pub struct Want { key: Key, kind: Kind }                           // Key: Bytes(Span) | Value(Name). Kind: Must | News | Spec
 
-impl Owner {                               // events in. All `&mut self`, all return owned values
-    pub fn step(&mut self, bank: &dyn Teller, caller: &mut Caller, fx: &mut Effects) -> Next;
-    pub fn report(&mut self, bank: &dyn Teller, outing: Outing, reports: Vec<Report>, caller: &mut Caller, fx: &mut Effects) -> Next;
-    pub fn arrive(&mut self, bank: &dyn Teller, done: Vec<Arrived>, fx: &mut Effects);
-    pub fn end(&mut self, end: VortexResult<()>, fx: &mut Effects);            // cancel, drop, panic, a sibling's end
-    pub fn audit(&self);                   // every index, sum and idle entry again from jobs, wants and runs
-}
-pub struct Caller { reads: usize, now: u64, advice: u64, debt: bool, waker: Waker, done: Vec<Arrived> }
-pub enum Next { Packet(Outing, Vec<(Job, Have)>), Reads(Vec<Issue>), Output(Vec<Batch>), Idle, NeedMemory(usize), Done(VortexResult<()>) }
-pub struct Effects { wake: Vec<Waker>, trash: Trash, poke: Option<ScanId> }    // for the shell, after it unlocks
-
-// scandal-next: plan, conditions, exploring, batches. It cannot name an owner or the bank.
-pub enum Job { Explore(Explore), Batch(Batch), Make(Recipe) }    // Recipe: a cell, a leaf or a child that a cut goes through
-pub enum Report {
-    Lacks(Job, NonEmpty<Want>, Vec<New>),  // file it. New: batches cut on the way, remainders, recipes that two of them name
-    Explored(Vec<New>), Rows(Option<ArrayRef>), Made(Value, usize), Failed(Vec<New>, VortexError),
-}                                          // each with `Seen`: ledger samples, the backings still held, what was allocated
-pub struct Want { key: Key, kind: Kind }
-pub enum Key { Bytes(Span), Value(Recipe), Room(usize) }
-pub enum Kind { Must, News, Spec }         // cannot finish without it; look again when it settles; read it if the link is free
-pub struct Have(Vec<Option<VortexResult<Input>>>);                // one place per want
-pub fn run(job: Job, have: Have, env: &mut Env<'_>) -> Report;
-pub struct Env<'o> { query: &'o Query, advice: &'o Advice, estimates: &'o Estimates, grant: usize,
-                     lend: &'o dyn Fn(Span) -> Option<Lent<'o>>, ctx: &'o mut ExecutionCtx, now: &'o dyn Fn() -> u64 }
-
-// scandal-next-host: the shell and the handles.
-pub struct Bank(Arc<Mutex<core::Bank>>);
-impl Bank { pub fn new(memory: usize, slots: NonZeroUsize, link: LinkEstimate) -> Self; pub fn set_memory(&self, bytes: usize); }
-impl Scan {                                // holds Vec<Arc<Mutex<core::Owner>>>, one at first, and its bank
-    pub fn open(bank: &Bank, plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Scan>;
-    pub fn complete(&self, done: Vec<Done>);                      // from threads that are not workers. Also load, value, worker, cancel, stats
-}
-impl Worker {
-    pub fn step(&mut self, now: impl Fn() -> u64, done: &mut Vec<Done>, max_reads: usize, waker: &Waker) -> VortexResult<Progress>;
-    pub fn step_head(&mut self, now: impl Fn() -> u64, done: &mut Vec<Done>, max_reads: usize, waker: &Waker) -> VortexResult<Progress>;
-}
-pub struct Done(pub Read, pub u64, pub VortexResult<ByteBuffer>);  // a `Read` knows its owner. Dropped, it is a failed `Done`
-pub enum Progress { Output(Batch), Reads(Vec<Read>), Continue, Idle, NeedMemory(usize), Done }   // a `Batch` has its sequence, and its charge until dropped
+pub struct Bank;             // memory, slots, each scan's front and end, two lists of sleepers
+pub trait Teller { fn draw(..) -> bool; fn give(..); fn slot(..) -> bool; fn landed(..); fn deliver(..) -> Option<u64>; fn end(..) -> bool; }
 ```
 
-**Who owns what.** An owner: all that changes and that two workers can see of its part. The bank: what owners compete for. A worker: the packet in hand, its `ExecutionCtx`, its own compiled snapshot of the advice, a snapshot of the ledger's estimates, finished batches not yet handed to the host, and lent bytes for the length of one job. The host: reads in flight, its clock, its wakers, its dynamic bounds.
+**Who owns what.** An owner: all that changes and that two workers can see of its part, as ids, numbers and the payloads it moves. The bank: what owners compete for. A worker: the packet in hand and what its jobs hold. The shell: the locks, the wakers behind each `Who`, the charge inside each allocation, the binding of a read to its scan, and everything in `Effects`. The host: reads in flight, its clock, its bounds.
 
-**One `step`.** One lock section hands in the caller's finished reads and takes a packet. The worker runs every job of it, a second section returns the reports, and the call returns the first output. Later calls return the others without a lock. So a worker never holds work it has not started, and a host that stops calling withholds only rows that it has already been given.
+**One section.** A worker's shell calls `report` and `step` under one lock, with the bounds the worker had compiled before. So a job that comes back with wants can be handed back at once with what is already here, or have its reads issued to its reporter.
 
-**New concepts:** owner, bank, job with its wants, packet. `Charge` is D48's. Gone: slot and phase, waiter and event, sweep, drive, `Until`, wave, request, holds, tally, class, the informed and starved sets, epochs, `notify`.
+**Concepts:** owner, bank, job with its wants, packet. A `Name` is the identity of a shared value: one per allocation that the format shares, so two occurrences of one plan node are two names unless the format hands out one value for both.
 
 ## 2. Transitions
 
 ```text
-settled(want) = its run is here, its recipe is made, or its room fits
-ready(job)    = a News want settled since it was filed, or it has Must wants and all of them are settled
-live(want)    = its job is filed.  held(want) = its job is ready or out: kept, paid for, owed its failures, never issued
-live(run)     = its want is live, or its job is a Make that some live want names
-urgency(run)  = (it blocks its job, position), speculative last. A Make takes both from its most urgent want
+settled(want) = its bytes are here or its value is made, or either has failed
+ready(job)    = it is here, and a News want is settled, or it has Must wants and all are settled, or it has neither kind
+live(want)    = its job is filed (here and not ready).  held(want) = its job is ready or out
+live(run)     = queued, and its job is filed and has rows, or is a filed maker that a live want of such a path names
+urgency(run)  = (it blocks its job, position), speculative last. A maker takes both from its most urgent live want
+needs(job, x) = x is a Must want of the job, or of a maker that the job needs
 ```
 
-A want blocks its job if it is `Must`, or `News` of a job with no `Must` want. So evidence that the head waits for goes before needed bytes of later positions.
+A want blocks its job if it is `Must`, or `News` of a job with no `Must` want. So evidence that the head waits for goes before needed bytes of later positions. A maker is ready only while a want names it.
 
-- **Choosing (`step`, and the end of `report`).** A pure `choose(&Owner, &Caller)`, in this order: output that is due; the first job that waits for room, if it fits now; live runs if the caller can read, by urgency, the speculative ones only while the device is short of the window's target; a packet from `work`, nearest the output first; an explorer from `interest` while runway is short and the purse allows. Else `NeedMemory` or `Idle`. Every frontier has a length and a byte sum as plain numbers, so the choice is a comparison of queues.
-- **Packets.** Jobs are popped until their expected nanoseconds (rows times the ledger's cost) reach the target: 60 µs per worker, between 250 µs and 2 ms, and one job under a limit. If `work` holds less than a target for each worker, it is divided evenly. An explorer of unopened files takes as many as make one packet of work and files all their footers in one report.
+- **Choosing (`step`).** In this order: rows that are due; reads, if the caller takes any, by urgency; jobs to judge again whose reads the caller's bounds held back; a packet of ready jobs, makers first, then nearest the output, then explorers. An explorer is started while fewer jobs with rows than `ahead` have been started (batches, explorers that wait or are out, rows that wait for their turn), and the explorer at the first position always. Else `NeedMemory` or `Idle`.
+- **Packets.** Jobs are taken until their expected nanoseconds reach the target, and one job under a limit. The room that a job's filing asked for is drawn as the job is taken and leaves with the task; a refusal ends the packet there.
 - **Descent with inputs found on the way.** The worker asks `lend` first, with no crossing. What is still missing comes back as `Lacks` with the batches cut so far. A shared value that is made already is put into `Have` and the job is handed back in the same section: one crossing per wave of discoveries, none for resident bytes. An explorer keeps the values of what it has named, so it asks once. If the caller can read, the same section returns its own new runs as `Reads`, and its next `step` brings the bytes and takes the job: two crossings for a wave.
-- **Private runs.** A batch names its bytes per column as spans, sorted and joined by the worker. Filing makes one `Run` per span with one want. An arrival writes into the filed job's `Have` and may ready it. Runs are joined with neighbours only when issued, so there is nothing to withdraw in part. A job that files again keeps a run by naming the same span or one inside it. Queued runs it no longer names go, and flying ones land as waste.
-- **Shared cells and leaves crossing a cut.** A value is shared when two jobs can name it: the explorer keeps rows below the declaring node, or a cut goes through a leaf or an unbuilt child. It is then a `Make` job, filed in the same report as the two jobs that want it, so both exist before either is published. Its own wants are its inputs. One worker makes it, and `More` files it again with more wants while its wanters stay where they are. A `Make` goes into the packet in front of the jobs that wait only for it, and is reported at once if a job outside the packet wants it.
+- **Private runs.** A batch names its bytes per column as spans, sorted and joined by the worker. Filing makes one run per span; two wants on one span share it, each with its own kind and place. Runs are joined with neighbours only when issued, so there is nothing to withdraw in part. A job that files again keeps a queued run by naming the same span, and a run in the air or here by naming a span inside it. Queued runs it no longer names go, and flying ones land for nobody. Bytes that failed are read again by whoever names them again. Private runs of different jobs may overlap.
+- **Shared cells and leaves crossing a cut.** A value is shared when two jobs can name it: the explorer keeps rows below the declaring node, or a cut goes through a leaf or an unbuilt child. It is then a `Make` job. A report brings a fresh `Make` with every value its wants name; the owner lets it go if it knows a maker of that name in work, made or kept, and takes it in place of one that failed, which is then made again from its recipe. Its own wants are its inputs, and `More` files it again with more wants while its wanters stay where they are. Ready makers go into a packet first. A maker that no want names is kept, up to `keep` of them, and is not read for.
 - **Evidence arriving while reads are queued or out.** Evidence is a `News` want of an explorer, or of a batch cut before the evidence came. When it settles the job is ready, its wants are held, and so its queued reads cannot be issued. It applies all it has and files again with the whole list of what it still wants. The rest leaves the queue in that transition, and nothing waits for a want that is no longer named. Flying reads land as waste and stay charged until they do. This costs no stall worth the name: a run is still queued only because a slot, memory or spare capacity was missing.
-- **Dynamic advice.** A worker reads the version of the host's bounds before it locks, compiles its own snapshot if it moved, and passes the number. The owner keeps the largest it has seen. A run is issued only if its job holds no recheck or was judged at that number. Otherwise the job goes into the caller's packet first, is judged again outside the lock, and the section that files it issues what is left. So a report made under an older number publishes nothing that can be issued, and a change costs a recheck for the jobs whose reads are next, not for every filed job. Evaluating cannot cause a read: the function takes `&Batch` and returns rows.
-- **Ordered and limited output.** `Rows` becomes `Finished` at its position and is handed out when it is the smallest live position, by `Teller::deliver`, which gives the sequence and takes the rows off the limit in one call. Once certain rows ahead cover the limit, later jobs go to the trash, and their wants with them. A scan with a limit has one part.
-- **Failure of needed and optional reads.** A run or recipe settles with an error. Every job with a `Must` want on it, filed, ready or out, becomes `Finished(Err)` in that transition, and a later report of it is trash. The scan ends in its turn, at once without a limit. So the first needed failure is recorded before anything else is chosen or issued, and no worker has to look for it. `News` and `Spec` wants get the error in `Have`. A `Must` want filed later on something that failed while no job needed it reads the failed inputs again, those of `More` included, and keeps what is here or flying. A failed flight that had joined runs of different kinds is issued once more for its `Must` runs alone. An explorer that fails reports the batches it cut before, and the error takes the position after them.
-- **Refusal of memory.** A flight is issued only if the purse or `Teller::draw` pays for its span, gaps included. Refusal stops dispatch at that run, so later positions do not pass earlier ones, and runs of jobs that already hold bytes go first. A job that would outgrow its grant comes back wanting `Room`. If the caller then has nothing to do it gets `NeedMemory`, and its waker is at the bank. The host waits, spills, or calls `step_head`, which lets the head of the first part and what it wants run on debt for that call. A bank with one scan may be made soft, which does this by itself.
-- **End and drop.** `Teller::end` records the first end, inside the owner's section that learns of it, and `Owner::end` empties every table into the trash, gives the purse back and wakes all. From then the bank refuses the scan memory, slots and delivery, so a part that has not heard yet can issue nothing. The shell ends the other owners in turn. Later reports and arrivals find no stub and are dropped by their caller. Dropping the `Scan` early is a failure, dropping a `Read` a failed arrival, and a panic in a job ends the scan through a guard in the shell. A worker that is dropped hands its unreported jobs back.
+- **Dynamic advice.** A worker reads the version of the host's bounds before it takes work and passes that number to `report` and `step`. A filing is judged at its reporter's number. A caller issues no read by a path on which a rechecking job was judged under older bounds than the caller's own: it takes that job to judge it again, and the section that reports the job can issue for it, whatever newer bounds other callers have shown. So tightening without pause costs each read one more judgement by the caller that issues it and cannot stop it. Evaluating cannot cause a read: the function takes `&Batch` and returns rows.
+- **Ordered and limited output.** `Rows` becomes finished at its position and is handed out when it is the smallest live position, or at once without order. `Teller::deliver` gives the sequence. The owner counts the rows of a limit, cuts the last batch, and lets go of every job that finished rows before it make unreachable. A scan with a limit has one part.
+- **Failure of needed and optional reads.** When a value fails, or a read that stood alone, every job that needs it fails in that transition, filed, ready or out, and a later report of it is let go. A job with rows that fails ends the scan at once; only under an ordered limit its failure waits for its turn, and the first end stands. When a read fails that had joined several runs, those that some job needs are queued to be read again, each alone, and the others have failed. Other wants see the error in its place. An explorer that fails under an ordered limit reports the batches it cut before, and the error stands on the rows after them.
+- **Refusal of memory.** A read is issued only if `Teller::draw` pays for its span, gaps included, and a ready job is taken only if its room is paid. A refusal stops there, so later positions do not pass earlier ones. If the caller then has nothing to do it gets `NeedMemory`, and it is on the bank's list. The host waits, spills, or steps on debt, which lets the first position and everything it needs (its reads, its makers and theirs, their room) draw what the bank does not have, unjoined.
+- **End and drop.** The first end stands: `Teller::end` records it in the section that learns of it, every table of the owner goes to `Effects`, and all sleepers are woken. Only the flights stay, each until it lands, so that its slot and its charge come back by the physical completion. The bank refuses an ended scan memory, slots and delivery. Later reports find no job and are let go. The shell binds an arrival to its scan, turns a dropped read into a failed arrival, a dropped `Scan` into an end, and a panic in a job into an end.
 - **Several scans on one budget and device.** They are owners at one bank. A refusal registers the caller's waker in the bank section that refused, and every `give`, `landed`, `deliver` that moves the head, and `end` drains that list. A scan holds at most its even share of slots while another waits for one.
 - **Late column reads (D47).** A batch owns the unfinished walk of each column. After a filter it advances the walks for the surviving rows as ordinary work and comes back wanting their runs. If the leaves it finds exceed its target it reports itself and a remainder as `New`. A child that a cut goes through and that nobody has built is a `Make` named by both sides.
-- **Idle.** `Idle` is returned in the section that found nothing, after the waker went into `idle` and, if the bank refused something, into `waiting`. A transition that leaves something to choose drains `idle`. A woken caller that finds nothing registers again.
+- **Idle.** `Idle` is returned in the section that found nothing, after the caller went on the owner's list of sleepers and, if the bank refused something, on the bank's. Every transition ends by waking all sleepers if a step could give one of them something. A woken caller that finds nothing sleeps again. A scan in which jobs remain and nothing can move ends as stuck.
 
 ## 3. What crosses the lock
 

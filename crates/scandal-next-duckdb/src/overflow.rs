@@ -38,7 +38,7 @@ pub(crate) fn refine(column: &Arc<Column>, part: usize, inputs: Blocks) -> Cell<
     let column = Arc::clone(column);
     Cell::read(inputs, move |inputs| {
         let segment = &column.segments.data[part];
-        let (blocks, mut weight) = column.payloads(part, inputs)?;
+        let blocks = column.payloads(part, inputs);
         let runs = runs(OverflowStart::of_segment(segment, &blocks.map)?);
         let mut cells = FxHashMap::default();
         for &id in &segment.overflow_blocks {
@@ -46,7 +46,7 @@ pub(crate) fn refine(column: &Arc<Column>, part: usize, inputs: Blocks) -> Cell<
         }
         let ends = runs.iter().skip(1).map(|run| run.start).chain([segment.tuple_count]);
         let row_ends: Arc<[u64]> = ends.collect();
-        weight += runs.len() * size_of::<Plan>() + segment.overflow_blocks.len() * size_of::<Need>();
+        let weight = runs.len() * size_of::<Plan>() + segment.overflow_blocks.len() * size_of::<Need>();
         let dtype = column.dtype().clone();
         let codec = Arc::new(LongStrings { column: Arc::clone(&column), part, blocks, cells, runs });
         let leaves: VortexResult<Vec<_>> = (0..row_ends.len()).map(|at| codec.leaf(at, &row_ends)).collect();
@@ -107,7 +107,7 @@ impl Codec for LongStrings {
         }
         blocks.extend(&self.blocks);
         let start = self.column.segments.data[self.part].row_start + run.start;
-        Ok(Step::Ready(Segment { part: self.part, start, blocks, values: None }, size_of::<Segment>()))
+        Ok(Step::Ready(Segment { start, blocks }, size_of::<Segment>()))
     }
 
     fn decode(&self, run: Pieces<'_, Segment>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {

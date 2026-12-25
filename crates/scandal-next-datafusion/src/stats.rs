@@ -5,24 +5,13 @@ use datafusion::common::stats::Precision;
 use datafusion::common::{ColumnStatistics, ScalarValue, Statistics};
 use scandal::plan::FieldOrdinal;
 use scandal_next::condition::ZoneTable;
-use scandal_next::plan::{Evidence, Plan, Shape};
+use scandal_next::plan::{Plan, Shape};
 use vortex_array::{ArrayRef, ExecutionCtx, VortexSessionExecute};
 use vortex_arrow::ExecuteArrowExt;
 
 use crate::NextTable;
 
 impl NextTable {
-    /// Counts above a struct may include holes. Stop before visiting any columns.
-    pub(crate) fn dense(plan: &Plan) -> bool {
-        match plan.shape() {
-            Shape::Struct { deletes: None, validity: None, .. } => true,
-            Shape::Concat { row_ends, .. } => {
-                (0..row_ends.len()).all(|i| plan.get(i).is_ok_and(|child| Self::dense(&child)))
-            }
-            _ => false,
-        }
-    }
-
     pub(crate) fn statistics(&self, projection: &[usize], schema: &Schema, filtered: bool, dynamic: bool, limit: Option<usize>) -> Statistics {
         let mut stats = Statistics::new_unknown(schema);
         let Ok(rows) = usize::try_from(self.0.plan.rows()) else { return stats };
@@ -41,7 +30,7 @@ impl NextTable {
             let column = columns[index].get_or_init(|| {
                 let field = self.0.schema.field(index);
                 let mut ctx = self.0.session.create_execution_ctx();
-                let mut stats = Self::column(&self.0.plan, index, field, &mut ctx);
+                let mut stats = self.column(&self.0.plan, index, field, &mut ctx);
                 if !field.is_nullable() {
                     stats.null_count = Precision::Exact(0);
                 }
@@ -52,20 +41,14 @@ impl NextTable {
         stats
     }
 
-    fn column(plan: &Plan, index: usize, field: &Field, ctx: &mut ExecutionCtx) -> ColumnStatistics {
-        for evidence in plan.evidence() {
-            let Evidence::Zones(get) = evidence else { continue };
-            let Some(cell) = get(&[FieldOrdinal(index)]) else { continue };
-            let Some(value) = cell.erase().ready() else { continue };
-            let Ok(table) = value.downcast::<ZoneTable>() else { continue };
-            if table.covers(plan.rows()) {
-                return Self::summarize(&table, field, ctx);
-            }
+    fn column(&self, plan: &Plan, index: usize, field: &Field, ctx: &mut ExecutionCtx) -> ColumnStatistics {
+        if let Some((_, table)) = plan.resident_zones(FieldOrdinal(index), &self.0.session) {
+            return Self::summarize(&table, field, ctx);
         }
         // Multiple files have a common concat above their individual footer evidence.
         let Shape::Concat { row_ends, .. } = plan.shape() else { return ColumnStatistics::new_unknown() };
         (0..row_ends.len()).map(|i| {
-            plan.get(i).map_or_else(|_| ColumnStatistics::new_unknown(), |child| Self::column(&child, index, field, ctx))
+            plan.get(i).map_or_else(|_| ColumnStatistics::new_unknown(), |child| self.column(&child, index, field, ctx))
         }).reduce(|mut a, b| {
             a.null_count = a.null_count.add(&b.null_count);
             a.min_value = a.min_value.min(&b.min_value);

@@ -208,7 +208,7 @@ fn damaged_full_zip_run() {
     let Shape::Concat { row_ends, .. } = plan.shape() else { unreachable!() };
     assert_eq!(&**row_ends, &[3, 4]);
     let last = plan.get(1).unwrap();
-    let Shape::Leaf(leaf, _) = last.shape() else { unreachable!() };
+    let Shape::Leaf(leaf) = last.shape() else { unreachable!() };
     let [Need::Bytes(span)] = leaf.inputs() else { unreachable!() };
     let start = span.offset as usize;
     let data = file.slice(start..start + span.len as usize);

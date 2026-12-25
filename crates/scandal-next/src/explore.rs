@@ -1,10 +1,13 @@
 //! Exploring: walks down the plan to the first candidate row and cuts batches there. Everything
 //! after it stays in one remainder per level.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
+use parking_lot::Mutex;
+use scandal::kernel::RowSet;
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_bail};
 
@@ -13,11 +16,11 @@ use crate::condition::ConditionId;
 use crate::evidence::{Ask, Place, Visit, Wants};
 use crate::fields::Path;
 use crate::ledger::Kind;
-use crate::plan::{Plan, Shape};
+use crate::plan::{ColumnPlan, Plan, Shape};
 use crate::policy::{BATCH_BYTES, REGION_BATCHES, SPLIT_ROWS, STEP_REGIONS};
 use crate::reads::{Class, Waiter};
 use crate::region::{Column, Fact, LeafRef, Region, Rows};
-use crate::resolve::{Drive, Request, Slot, Until, leaf_bytes};
+use crate::resolve::{Counted, Drive, Holds, Request, Slot, Until};
 use crate::scan::{Grant, Shared};
 
 pub struct Explore {
@@ -68,9 +71,11 @@ impl Explore {
 
     pub fn rows(&self) -> &Range<u64> { self.region.span() }
 
-    pub fn new(plan: Arc<Plan>) -> Self {
+    pub fn new(plan: Arc<Plan>, selection: Option<&RowSet>) -> Self {
+        let mut region = Region::new(0..plan.rows());
+        if let Some(rows) = selection { region.walks().0.keep(rows) }
         Self {
-            region: Region::new(0..plan.rows()),
+            region,
             node: Node::Tree { visit: Visit::new(plan, 0, 0, &None), refine: None },
             need: 0, epoch: 0,
         }
@@ -189,7 +194,7 @@ impl Explore {
             }
             match visit.plan.shape() {
                 Shape::Unopened(_) => unreachable!("refined above"),
-                Shape::Leaf(..) => vortex_bail!("the root of a plan must be a struct"),
+                Shape::Packed(_) | Shape::Dict { .. } | Shape::Leaf(..) => vortex_bail!("the root of a plan must be a struct"),
                 Shape::Struct { .. } => {
                     self.node = Node::Struct(self.region.enter(visit, shared)?);
                 }
@@ -302,13 +307,66 @@ pub struct Walk {
     /// The leaf that goes on past the end of the cursor, if whoever explores there uses it too.
     last: Option<LeafRef>,
     /// The cells that the last leaf to take new ones takes. Their bytes are part of its own.
-    counted: Vec<usize>,
+    counted: Counted,
     /// Bytes and rows of the leaves that the ledger has not been told of.
     found: (usize, u64),
 }
 
 #[derive(Clone)]
 enum Refine { Wanted(Request), Declined }
+
+/// Cuts share the page slots, including the charge for the original bytes.
+pub struct Packed {
+    plan: Arc<ColumnPlan>,
+    holds: Arc<Holds>,
+    // Only pages straddling a cut, keyed by start, with rows still outside
+    // the batches that have taken them. Batches may arrive out of order.
+    crossing: Mutex<BTreeMap<u64, (LeafRef, u64)>>,
+}
+
+impl Packed {
+    pub fn expand(&self, leaf: &LeafRef, rows: &Rows, span: &Range<u64>, shared: &Shared, out: &mut VecDeque<LeafRef>) -> VortexResult<()> {
+        let root = self.plan.refined(leaf.slot.typed::<Arc<ColumnPlan>>()?.as_ref().clone())?;
+        let end = leaf.rows.end.min(span.end);
+        let mut at = leaf.rows.start.max(span.start);
+        while let Some(row) = rows.next_row(at).filter(|r| *r < end) {
+            let mut crossing = self.crossing.lock();
+            let cached = crossing.range(..=row).next_back().map(|(_, (p, _))| p).filter(|p| p.rows.contains(&row));
+            let page = if let Some(page) = cached { page.clone() } else {
+                let (mut plan, mut base) = (root.clone(), leaf.rows.start);
+                let mut dictionaries = leaf.dictionaries.clone();
+                loop {
+                    match plan.shape() {
+                        Shape::Concat { .. } => {
+                            let (child, offset) = plan.child(row - base)?;
+                            base += offset;
+                            plan = child;
+                        }
+                        Shape::Dict { codes, values } => {
+                            dictionaries.insert(0, shared.reads.cell(&values.entries().erase()));
+                            plan = codes.clone();
+                        }
+                        Shape::Leaf(..) => break,
+                        _ => vortex_bail!("expected pages inside a packed column"),
+                    }
+                }
+                let (slot, away) = Slot::leaf(&shared.reads, &plan, Some(self.holds.clone()), shared.memory);
+                LeafRef { rows: base..base + plan.rows(), input_bytes: 0, away, slot, dictionaries, packed: None }
+            };
+            let start = page.rows.start;
+            let len = page.rows.end - start;
+            let taken = page.rows.end.min(end) - start.max(at);
+            if taken < len {
+                let (_, left) = crossing.entry(start).or_insert_with(|| (page.clone(), len));
+                *left -= taken;
+                if *left == 0 { crossing.remove(&start); }
+            }
+            at = page.rows.end;
+            out.push_back(page);
+        }
+        Ok(())
+    }
+}
 
 enum Cut {
     Batch(Region, Size),
@@ -338,7 +396,7 @@ impl Region<Walk> {
         demanded.sort_by_key(|field| !conditions.iter().any(|id| shared.takes(*id).contains(field)));
         for field in demanded {
             let visit = visit.field(&shared.query.columns[field], shared)?.remainder();
-            let walk = Walk { path: vec![(visit, None)], early: vec![], last: None, counted: vec![], found: (0, 0) };
+            let walk = Walk { path: vec![(visit, None)], early: vec![], last: None, counted: Counted::default(), found: (0, 0) };
             self.walks().1.push(Column::new(field, walk));
         }
         Ok(conditions)
@@ -552,7 +610,7 @@ impl Column<Walk> {
             None => (place, visit.child(cut).ok()?),
         };
         let child = &early.1.plan;
-        let is_plain = matches!(child.shape(), Shape::Leaf(_, None))
+        let is_plain = matches!(child.shape(), Shape::Leaf(_)) && child.refinement().is_none()
             && child.evidence().is_empty() && child.held().is_empty();
         // Whoever gets there finds it, even if nothing is cut after all.
         self.walk.early.push(early);
@@ -571,15 +629,36 @@ impl Column<Walk> {
     }
 
     fn leaf(&mut self, visit: &Visit<false>, shared: &Shared) -> LeafRef {
-        let (slot, away) = Slot::leaf(&shared.reads, &visit.plan, visit.holds.clone(), shared.memory);
+        let (slot, away, packed) = if let Shape::Packed(cell) = visit.plan.shape() {
+            let bytes = shared.reads.cell_bytes(&cell.erase(), &[]);
+            let slot = shared.reads.cell(&cell.erase());
+            let holds = Arc::new(Holds::nested(visit.holds.clone()));
+            holds.hold(&slot);
+            let packed = Packed { plan: visit.plan.clone(), holds, crossing: Mutex::default() };
+            (slot, bytes, Some(Arc::new(packed)))
+        } else {
+            let (slot, away) = Slot::leaf(&shared.reads, &visit.plan, visit.holds.clone(), shared.memory);
+            (slot, away, None)
+        };
         let before = self.walk.counted.len();
-        let values = slot.value_bytes(&mut self.walk.counted);
-        if self.walk.counted.len() > before { self.walk.counted.drain(..before); }
-        let input_bytes = slot.weight() + values;
+        let dictionaries: Vec<_> = self.walk.path.iter().rev().filter_map(|(v, _)| match v.plan.shape() {
+            Shape::Dict { values, .. } if v.rows().contains(&visit.base) => Some(shared.reads.cell(&values.entries().erase())),
+            _ => None,
+        }).collect();
+        let mut values = dictionaries.iter().map(|slot| slot.value_bytes(&mut self.walk.counted)).sum::<usize>();
+        if packed.is_none() { values += slot.value_bytes(&mut self.walk.counted) }
+        if before > 0 && self.walk.counted.len() > before {
+            self.walk.counted.retain(|_, index| {
+                if *index < before { return false }
+                *index -= before;
+                true
+            });
+        }
+        let input_bytes = if packed.is_some() { away } else { slot.weight() } + values;
         // A host that lends the leaf is taken to have its values too.
         let away = if away == 0 && slot.weight() > 0 { 0 } else { away + values };
         self.walk.found = (self.walk.found.0 + input_bytes, self.walk.found.1 + visit.plan.rows());
-        LeafRef { rows: visit.rows(), input_bytes, away, slot }
+        LeafRef { rows: visit.rows(), input_bytes, away, slot, dictionaries, packed }
     }
 
     fn leaf_at(&self, row: u64) -> &LeafRef {
@@ -637,24 +716,26 @@ impl Column<Walk> {
                     return Ok(Descent::Skip(end));
                 }
             }
-            let coarse = match visit.plan.shape() { Shape::Leaf(leaf, _) => Some(leaf), _ => None };
+            let required = matches!(visit.plan.shape(), Shape::Unopened(_));
             if refine.is_none() && let Some(cell) = visit.plan.refinement() {
                 // Evidence inside a leaf is only of use once the leaf is refined, so both are
                 // read in one wave.
-                let wanted = coarse.is_none() || !open || {
+                let selected = shared.query.rows.as_ref().is_some_and(|rows| {
+                    rows.intersect(&RowSet::from_range(visit.rows())).len() < visit.plan.rows()
+                });
+                let wanted = required || selected || !open || visit.plan.coarse_bytes().is_none_or(|bytes| {
                     let span = row.max(visit.base)..visit.end();
                     let mut kept = shared.expect_rows(ahead.count(span)) as f64;
                     if !wants.slots.is_empty() {
                         kept *= conditions.iter().map(|id| 1.0 - shared.ledger.expected(*id, Kind::ColumnZones)).product::<f64>();
                     }
-                    let bytes = leaf_bytes(coarse.unwrap());
                     let saved = bytes as f64 * (1.0 - kept / visit.plan.rows() as f64);
                     let mut cost = shared.reads.cell_bytes(&cell.erase(), &[]);
                     if cost > 0 && head {
                         cost += shared.round_trip_bytes();
                     }
                     saved > cost as f64 || cost == 0 && bytes > BATCH_BYTES
-                };
+                });
                 if !wanted && !decide {
                     return Ok(Descent::Undecided);
                 }
@@ -662,16 +743,16 @@ impl Column<Walk> {
             }
             if let Some(Refine::Wanted(slot)) = refine {
                 if !slot.is_done() {
-                    let class = if coarse.is_some() { Class::Evidence } else { Class::Required };
+                    let class = if required { Class::Required } else { Class::Evidence };
                     local.slots.push((Arc::clone(slot), class));
-                } else if open || coarse.is_none() && slot.value().is_err() {
+                } else if open || required && slot.value().is_err() {
                     match visit.refined(slot) {
                         Ok(finer) => {
                             (*visit, *refine) = (finer, None);
                             continue;
                         }
                         // The leaf can be read as it is.
-                        Err(_) if coarse.is_some() => *refine = Some(Refine::Declined),
+                        Err(_) if !required => *refine = Some(Refine::Declined),
                         Err(error) => return Err(error),
                     }
                 }
@@ -686,7 +767,12 @@ impl Column<Walk> {
                 continue;
             }
             match visit.plan.shape() {
-                Shape::Leaf(..) => {
+                Shape::Dict { codes, .. } => {
+                    // The codes have their own statistics, unrelated to the logical field.
+                    let child = Visit::new(codes.clone(), visit.base, visit.depth + 1, &visit.holds);
+                    self.walk.path.push((child, None));
+                }
+                Shape::Packed(_) | Shape::Leaf(..) => {
                     let visit = visit.remainder();
                     let leaf = self.leaf(&visit, shared);
                     self.leaves.push_back(leaf);

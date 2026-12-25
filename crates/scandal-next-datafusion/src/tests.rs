@@ -3,6 +3,8 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::physical_plan::{ExecutionPlan, displayable};
+use datafusion::execution::SessionStateBuilder;
+use datafusion::physical_plan::collect;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::StreamExt;
 use parquet::arrow::ArrowWriter;
@@ -51,4 +53,33 @@ async fn narrow_build_side_can_be_collected() {
         .await.unwrap().create_physical_plan().await.unwrap();
     let plan = displayable(plan.as_ref()).indent(false).to_string();
     assert!(plan.contains("HashJoinExec: mode=CollectLeft"), "{plan}");
+}
+
+#[tokio::test]
+async fn row_fetch_restores_winner_order_across_files() {
+    let dir = TempDir::new().unwrap();
+    let paths = [0, 1].map(|file| {
+        let path = dir.path().join(format!("{file}.parquet"));
+        let batch = RecordBatch::try_from_iter(["k", "a", "b", "c", "d"].map(|name| {
+            let values = (0..70_000).map(|i| i * 2 + file);
+            (name, Arc::new(Int64Array::from_iter_values(values)) as ArrayRef)
+        })).unwrap();
+        let mut writer = ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        path
+    });
+    let state = crate::register_rules(SessionStateBuilder::new().with_default_features());
+    let ctx = SessionContext::new_with_state(state.build());
+    ctx.register_table("t", Arc::new(NextTable::open(paths).await.unwrap())).unwrap();
+    let plan = ctx.sql("SELECT * FROM t WHERE k < 130000 ORDER BY k DESC LIMIT 10")
+        .await.unwrap().create_physical_plan().await.unwrap();
+    let text = displayable(plan.as_ref()).indent(false).to_string();
+    assert!(text.contains("ScandalProbeHydrateExec"), "{text}");
+    let result = collect(plan, ctx.task_ctx()).await.unwrap();
+    assert_eq!(result.len(), 1);
+    for column in result[0].columns() {
+        let ids = column.as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(ids.values().as_ref(), (129990..130000).rev().collect::<Vec<i64>>());
+    }
 }

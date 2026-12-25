@@ -90,7 +90,7 @@ fn main() -> VortexResult<()> {
             let filter = filter.as_ref().map(|filter| filter.bind(&dtype)).transpose()?;
             let fields = dtype.as_struct_fields();
             let projection = columns.iter().map(|name| fields.find(name).map(|field| FieldOrdinal(field).into()).ok_or_else(|| vortex_err!("no column {name}"))).collect::<VortexResult<_>>()?;
-            let query = Query { filter, emit: scandal_next::fields::Path::project(plan.dtype(), projection)?, ordered, wanted: limit.map_or(Wanted::All, Wanted::First) };
+            let query = Query { rows: None, filter, emit: scandal_next::fields::Path::project(plan.dtype(), projection)?, ordered, wanted: limit.map_or(Wanted::All, Wanted::First) };
             let scan = Scan::open(Arc::clone(&plan), query, Config::new(session.clone()))?;
             let (mut rows, mut found, mut footers, mut footer_bytes) = (0, BTreeSet::new(), BTreeSet::new(), 0);
             drive(&scan, workers, &files, |seen| match seen {

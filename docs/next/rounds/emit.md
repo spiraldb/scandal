@@ -78,3 +78,54 @@ DF C28 was level despite the smaller handoff. The CPU bar remains unverified
 outside the targeted comparisons. CI profile passed 217 Next tests (2 ignored).
 In the row check DF C6, C34 and C35 used 40%, 31% and 29% less CPU.
 Also passed 33 grouping kernel tests (1 ignored) and 2,000 generated cases.
+
+## Merge with row fetching and Top-N
+
+Input selection applies before filters and aggregate evidence. A partial zone
+must contribute through decoded values. A projection keeps root addresses
+through LIMIT, including when it projects zero columns. Neither a partial
+group nor an unnested element has a unique input address, even if the
+batch happens to contain one output per input.
+
+DataFusion binds ScanEmit for ordinary scans and late fetches. Its narrow
+Top-K scan keeps a physical projection and exports positions to the sort.
+It cannot also reduce or unnest. DuckDB binds the virtual column slot in
+the same pass as the projection and gets the addresses from the batch.
+The hosts share the density check, conversion of resident zones without
+read capacity, and materialization of addresses. The core checks whether
+any zone has answered a measure before building residual row sets.
+
+Line counts from /mnt/nvme/sn/loc.py with the same generated DuckDB cpp.rs
+in each tree (2,211 lines). The initial working files contained conflict
+markers and both alternatives.
+
+| Crate | Emit HEAD | Trunk | Initial files | Resolved |
+|---|---:|---:|---:|---:|
+| scandal-next | 6,283 | 7,579 | 7,646 | 7,607 |
+| scandal-next-datafusion | 710 | 738 | 846 | 791 |
+| scandal-duckdb/adapter | 15,178 | 15,268 | 15,361 | 15,301 |
+
+Ohm checks used the local target and the shared build directory. Both
+oracles passed 5,000 seeds starting at zero. The simulator reported repeat
+reads in 1,888 cases and repeat metadata parsing in 719. The threaded run
+reported zero and 832 respectively. The 2,000 generated cases covered
+6,250 executions without skips. The DuckDB workspace passed.
+
+Both hosts matched native on 43 ClickBench queries over ten million rows
+and 22 TPC-H SF1 queries, Parquet, eight threads or partitions. The checks
+used the row comparators from the two examples, with deterministic tie
+breaks, no timing and only the native and Next readers. DataFusion read
+ten hits shards and DuckDB used dq10. Logs are in target/m-df-*.log and
+target/m-du-*.log.
+
+The 267 enabled core unit tests passed in release mode. Running the two
+ignored core cases separately reproduced both documented gaps.
+`a_chunk_that_describes_itself` read 160,000 bytes before filtering, and
+`finished_empty_projections_bound_lookahead` built 512 groups behind the
+blocked head. Neither test changed. The ignored timing studies were skipped.
+
+The full scandal-next* test run passed 567 tests with 13 ignored. This
+included 270 core unit tests with the workspace features. The ignored
+Parquet URL projection case passed separately on ten million hits.
+DuckDB passed 369 tests with three ignored. The shipped scandal,
+scandal-parquet and scandal-datafusion checks passed 1,474 with 29 ignored.
