@@ -23,20 +23,30 @@ pub enum Class { Required, Evidence, Speculative }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Urgency { pub class: Class, pub at: u64 }
 
-/// A parked task. It is ready when every event it subscribed to has fired and it has been parked.
-pub struct Waiter { pub at: u64, count: AtomicUsize }
+/// A parked task. It is ready when every event it subscribed to has happened and it has been parked.
+pub struct Waiter { pub at: u64, count: AtomicUsize, reads: Weak<Reads> }
 
 impl Waiter {
-    pub fn new(at: u64) -> Arc<Self> { Arc::new(Self { at, count: AtomicUsize::new(1) }) }
-    pub fn subscribe(self: &Arc<Self>) -> Arc<Self> {
+    pub fn new(at: u64, reads: &Arc<Reads>) -> Arc<Self> { Arc::new(Self { at, count: AtomicUsize::new(1), reads: Arc::downgrade(reads) }) }
+    pub fn subscribe(self: &Arc<Self>) -> Event {
         self.count.fetch_add(1, Relaxed);
-        Arc::clone(self)
+        Event(Arc::clone(self))
     }
-    /// True for the last event.
-    pub fn fire(&self) -> bool { self.count.fetch_sub(1, AcqRel) == 1 }
+    /// Parks it. True if everything has happened already.
+    pub fn park(&self) -> bool { self.count.fetch_sub(1, AcqRel) == 1 }
 }
 
-pub type Waiters = SmallVec<[Arc<Waiter>; 2]>;
+/// Something that a task waits for. It has happened when this is dropped: delivered, failed, or given up
+/// because nobody needs it any more. So no way for a slot to end can forget who waits for it.
+pub struct Event(Arc<Waiter>);
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        if self.0.count.fetch_sub(1, AcqRel) == 1 && let Some(reads) = self.0.reads.upgrade() {
+            reads.woken.lock().push(Arc::clone(&self.0));
+        }
+    }
+}
 
 /// Bytes that some slot waits for. A slot that is dropped, or finishes without them, withdraws them.
 pub struct Member { pub span: Span, pub slot: Weak<Slot> }
@@ -90,7 +100,7 @@ struct Inner {
     stats: Stats,
 }
 
-/// The shared values of a scan. Taken last of all locks.
+/// The shared values of a scan. Only `Reads::woken` may be locked while this is.
 #[derive(Default)]
 pub struct Cells {
     pub slots: FxHashMap<usize, Weak<Slot>>,
@@ -120,6 +130,8 @@ pub struct Reads {
     /// Only slots may be locked while this is, and the cells, by a slot whose last user goes meanwhile.
     inner: Mutex<Inner>,
     pub cells: Mutex<Cells>,
+    /// Tasks whose last event has happened, until somebody readies them. Taken last of all locks.
+    woken: Mutex<Vec<Arc<Waiter>>>,
     /// Asked for and not opened yet: registered, in flight, or arrived for somebody who wants them.
     pending: AtomicUsize,
     /// The part of `pending` that some batch or refinement cannot do without.
@@ -159,7 +171,7 @@ impl Reads {
         let Tally { pending, required, live, reserved, gone, wasted } = tally;
         let sums = [(&self.pending, pending), (&self.required, required), (&self.reserved, reserved), (&self.gone, gone), (&self.wasted, wasted as isize)];
         for (sum, change) in sums.into_iter().filter(|(_, change)| *change != 0) {
-            sum.fetch_add(change as usize, Relaxed);
+            sum.fetch_add(change as usize, AcqRel);
         }
         if live != 0 {
             let before = self.live.fetch_add(live as usize, Relaxed) as isize;
@@ -253,8 +265,9 @@ impl Reads {
         self.queued.fetch_sub(1, SeqCst);
     }
 
-    /// Hands the bytes to the slots. The caller fires the waiters and then calls [`Self::settled`].
-    pub fn complete(&self, mut flight: Flight, result: VortexResult<ByteBuffer>, now: u64) -> Waiters {
+    /// Hands the bytes to the slots. The caller readies who has been woken and then calls
+    /// [`Self::settled`].
+    pub fn complete(&self, mut flight: Flight, result: VortexResult<ByteBuffer>, now: u64) {
         let result = result.and_then(|bytes| {
             if bytes.len() == flight.span.len as usize { Ok(bytes) } else {
                 Err(vortex_err!("read of {:?} returned {} bytes", flight.span, bytes.len()))
@@ -287,7 +300,6 @@ impl Reads {
             inner.stats.bytes_overlapping += asked - useful;
         }
         drop(inner);
-        let mut waiters = Waiters::new();
         let mut tally = Tally::default();
         for Member { span, slot, .. } in &flight.members {
             let start = (span.offset - flight.span.offset) as usize;
@@ -296,7 +308,7 @@ impl Reads {
                 Err(error) => Err(error.clone()),
             };
             match slot.upgrade() {
-                Some(slot) => slot.deliver(*span, bytes, &mut waiters, &mut tally),
+                Some(slot) => slot.deliver(*span, bytes, &mut tally),
                 None => {
                     tally.gone -= 1;
                     tally.wasted += if result.is_ok() { span.len as usize } else { 0 };
@@ -304,7 +316,6 @@ impl Reads {
             }
         }
         self.count(tally);
-        waiters
     }
 
     pub fn settled(&self) { self.flights.fetch_sub(1, SeqCst); }
@@ -317,8 +328,14 @@ impl Reads {
 
     pub fn has_queued(&self) -> bool { self.queued.load(SeqCst) > 0 }
 
-    /// Whether a read is waiting to be issued or will still wake someone.
-    pub fn any_outstanding(&self) -> bool { self.has_queued() || self.flights.load(SeqCst) > 0 }
+    pub fn has_woken(&self) -> bool { !self.woken.lock().is_empty() }
+    pub fn take_woken(&self) -> Vec<Arc<Waiter>> { std::mem::take(&mut *self.woken.lock()) }
+
+    /// Whether a read is waiting to be issued, or something will still wake someone. A slot whose
+    /// registered bytes were withdrawn while it is dropped counts until its events have happened.
+    pub fn any_outstanding(&self) -> bool {
+        self.has_queued() || self.flights.load(SeqCst) > 0 || self.gone.load(Acquire) != 0 || self.has_woken()
+    }
 
     pub fn link(&self, consumption: f64) -> Link {
         Link { consumption, bandwidth: f64::from_bits(self.bandwidth.load(Relaxed)), latency: self.latency.load(Relaxed) }
@@ -335,7 +352,9 @@ impl Reads {
         let mut cells = self.cells.lock();
         cells.closed = true;
         let kept = std::mem::take(&mut cells.kept);
+        let left: Vec<_> = cells.slots.values().filter_map(Weak::upgrade).collect();
         drop(cells);
+        left.iter().for_each(|slot| slot.abandon());
         drop(kept);
     }
 

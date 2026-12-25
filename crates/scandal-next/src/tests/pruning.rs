@@ -58,7 +58,7 @@ fn evidence_made_of_what_leaves_read_is_free() {
             }
             let column = Plan::leaf(1000, int(), Leaf { part: 0, inputs, likely: smallvec![], codec: Arc::clone(&codec) });
             let values = Cell::new(vec![Need::Value(dictionary.erase())], move |_| Ok(Step::Ready(PrimitiveArray::from_iter([g as i64 * 1000]).into_array(), 8)));
-            structure(vec![column.with_evidence(Evidence::Values(Arc::new(move |path| path.is_empty().then(|| values.clone()))))])
+            structure(vec![column.with_evidence(Evidence::values(values))])
         };
         let filter = Some(lt(col("a"), 1000));
         let scan = open(concat((0..20).map(group).collect()), Setup { filter, projection: vec![0], frozen: true, ..Default::default() });
@@ -160,7 +160,7 @@ fn evidence_that_fails_to_evaluate_decides_nothing() {
     let one = Zone { min: Some(0_i32.into()), max: Some(0_i32.into()), null_count: Some(0), max_exact: true, ..Default::default() };
     let table = Cell::ready(ZoneTable::from_zones(short, vec![100].into(), &[one], &mut ExecutionCtx::new(session())).unwrap());
     let values = Cell::ready(PrimitiveArray::from_iter([0_i32]).into_array());
-    let wrong = [own(table), vec![Evidence::Values(Arc::new(move |path| path.is_empty().then(|| values.clone())))]];
+    let wrong = [own(table), vec![Evidence::values(values)]];
     for (evidence, live) in wrong.into_iter().zip([true, false]) {
         let mut column = leaf(&plain(), 0, 0, 100);
         column.evidence = evidence;
@@ -307,6 +307,47 @@ fn nested_deletes_are_an_error_even_if_they_clear_the_column() {
     assert!(drain(&scan, |_| false).unwrap_err().to_string().contains("deletes"));
 }
 
+/// Bytes say nothing about whose they are. In the first plan a zoned column holds a zoned child, and the
+/// tables of both are made of the same minima and maxima but end at other rows. In the second the pages
+/// of two columns do.
+#[test]
+fn tables_made_of_the_same_bytes_are_apart() {
+    /// Leaves whose values are known. The part says which.
+    struct Known(Vec<Vec<i64>>);
+    impl Codec for Known {
+        fn open(&self, part: u32, _: &Inputs) -> VortexResult<Step<Opened>> { Ok(Step::Ready(Arc::new(self.0[part as usize].clone()), 8)) }
+        fn decode(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> { Plain::default().decode(run, ctx) }
+    }
+    let column = |parts: &[&[i64]]| -> Vec<Plan> {
+        let codec: Arc<dyn Codec> = Arc::new(Known(parts.iter().map(|part| part.to_vec()).collect()));
+        let leaf = |part: usize| Leaf { part: part as u32, inputs: smallvec![], likely: smallvec![], codec: Arc::clone(&codec) };
+        (0..parts.len()).map(|part| Plan::leaf(parts[part].len() as u64, int(), leaf(part))).collect()
+    };
+    let table = |ends: &[u64], values: &[i64]| -> Cell<ZoneTable> {
+        let (ends, values): (Arc<[u64]>, Vec<i64>) = (ends.into(), values.to_vec());
+        Cell::new(vec![metadata(0, 24)], move |_| {
+            let stats: Vec<_> = values.iter().map(|&value| zone(value, value)).collect();
+            Ok(Step::Ready(ZoneTable::from_zones(int(), Arc::clone(&ends), &stats, &mut ExecutionCtx::new(session())).unwrap(), 8))
+        })
+    };
+
+    let mut child = column(&[&[0, 0, 7]]).remove(0);
+    child.evidence = own(table(&[1, 2, 3], &[0, 0, 7]));
+    let [first, last]: [Plan; 2] = column(&[&[0, 0], &[7]]).try_into().unwrap();
+    let mut outer = concat(vec![first, child, last]);
+    outer.evidence = own(table(&[2, 4, 6], &[0, 0, 7]));
+    let seven = |name| compare(CompareOperator::Eq, col(name), lit(7_i64));
+    let scan = open(structure(vec![outer]), Setup { filter: Some(seven("a")), projection: vec![0], ..Default::default() });
+    same(run(&scan), vec![vec![7], vec![7]]);
+
+    let columns = [&[0, 0, 7], &[0, 7, 7]].map(|values| column(&[values]).remove(0));
+    let mut group = structure(columns.into());
+    group.evidence = evidence(vec![(0, table(&[2, 3], &[0, 7])), (1, table(&[1, 3], &[0, 7]))]);
+    let filter = and(compare(CompareOperator::Eq, col("a"), lit(0_i64)), seven("b"));
+    let scan = open(group, Setup { filter: Some(filter), projection: vec![0, 1], ..Default::default() });
+    same(run(&scan), vec![vec![0, 7]]);
+}
+
 #[test]
 fn ledger_counts_only_candidates() {
     let mut child = structure(vec![leaf(&plain(), 0, 0, 100)]);
@@ -315,7 +356,7 @@ fn ledger_counts_only_candidates() {
     let scan = open(plan, Setup { filter: Some(lt(col("a"), 50)), projection: vec![0], ..Default::default() });
     assert_eq!(run(&scan).len(), 10);
     let id = crate::condition::ConditionId(0);
-    assert_eq!(scan.ledger().expected(id, crate::ledger::Kind::TreeZones), 270.0 / 1020.0);
+    assert_eq!(scan.expected(id, crate::ledger::Kind::TreeZones), 270.0 / 1020.0);
 }
 
 #[test]
@@ -325,7 +366,7 @@ fn ledger_ignores_directory_padding() {
     plan.evidence = evidence(vec![(0, Cell::ready(table))]);
     let scan = open(plan, Setup { filter: Some(lt(col("a"), 50)), projection: vec![0], ..Default::default() });
     assert_eq!(run(&scan).len(), 10);
-    assert_eq!(scan.ledger().expected(crate::condition::ConditionId(0), crate::ledger::Kind::TreeZones), 0.25);
+    assert_eq!(scan.expected(crate::condition::ConditionId(0), crate::ledger::Kind::TreeZones), 0.25);
 }
 
 #[test]
@@ -347,7 +388,7 @@ fn ledger_counts_sparse_column_candidates() {
     let scan = open(plan, Setup { filter: Some(lt(col("a"), 50)), projection: vec![0], ..Default::default() });
     assert_eq!(run(&scan).len(), 10);
     let id = crate::condition::ConditionId(0);
-    assert_eq!(scan.ledger().expected(id, crate::ledger::Kind::ColumnZones), 280.0 / 1030.0);
+    assert_eq!(scan.expected(id, crate::ledger::Kind::ColumnZones), 280.0 / 1030.0);
 }
 
 #[test]
@@ -378,4 +419,33 @@ fn evidence_is_not_read_for_advice_before_it_has_a_bound() {
         assert_eq!(rows.len(), if value.is_some() { 0 } else { 100_000 });
         assert_eq!(reads.iter().filter(|span| span.object == METADATA).count(), metadata_reads, "{reads:?}");
     }
+}
+
+/// What the evidence of a field was made from is declared by the field, which is read next.
+#[test]
+fn what_evidence_was_made_from_stays_for_the_field() {
+    let rows = 1000;
+    let made = |field: usize| {
+        let index = Cell::new(vec![Need::Bytes(Span { object: METADATA + field as u32, offset: 0, len: 100 })], |_| Ok(Step::Ready((), 4096)));
+        let of = vec![Need::Value(index.erase())];
+        let table = Cell::new(of.clone(), move |_| Ok(Step::Ready(zones(field, 0, rows, 100), 8)));
+        let refine = Cell::new(of, move |_| Ok(Step::Ready(Arc::new(pages(&plain(), field, 0, rows, 100, false)), 8)));
+        (table, Plan::unopened(rows, int(), refine).holding(&index))
+    };
+    let (tables, fields): (Vec<_>, Vec<_>) = (0..3).map(made).unzip();
+    let mut plan = structure(fields);
+    plan.evidence = evidence(tables.into_iter().enumerate().collect());
+    let filter = and(lt(col("a"), 500), and(lt(col("b"), 5), lt(col("c"), 0)));
+    let scan = open(plan, Setup { filter: Some(filter), memory: 1, ..Default::default() });
+    same(run(&scan), expect(rows, &[0, 1, 2], |row| row < 500 && row > 0 && row % 10 < 5));
+    let stats = scan.stats();
+    assert_eq!(stats.bytes_read - stats.bytes_overlapping, 3 * (100 + 500 * 8), "{stats:?}");
+}
+
+/// Each column only knows its own statistics.
+#[test]
+fn tables_of_two_columns_decide_a_condition_together() {
+    let filter = compare(CompareOperator::Lt, col("a"), col("c"));
+    let (rows, reads) = traced(&open(flat(100, 1000, [100; 3], true), Setup { filter: Some(filter), ..Default::default() }));
+    assert_eq!((rows.len(), reads.len()), (0, 0));
 }

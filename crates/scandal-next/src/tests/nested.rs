@@ -157,3 +157,48 @@ fn pruned_pages_are_released() {
     let child = Plan::structure(100, nullable(int()), Children::resident(vec![Arc::new(data)]), Some(Arc::new(pages)), None);
     assert_eq!(matching(child, lt(get_item("x", col("s")), 0), true), 0);
 }
+
+/// The columns of a struct share its chunks, and with them what the chunks are made from.
+#[test]
+fn a_chunk_of_a_struct_is_built_once() {
+    let (built, made) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (counted, parsed) = (Arc::clone(&built), Arc::clone(&made));
+    let chunks = Children::new(move |chunk| {
+        counted.fetch_add(1, Relaxed);
+        let parsed = Arc::clone(&parsed);
+        let metadata = Need::Bytes(Span { object: METADATA, offset: chunk as u64 * 1000, len: 10 });
+        let refine = Cell::new(vec![metadata], move |_| {
+            parsed.fetch_add(1, Relaxed);
+            Ok(Step::Ready(Arc::new(structure((0..3).map(|field| leaf(&plain(), field, chunk as u64 * 100, 100)).collect())), 8))
+        });
+        Ok(Arc::new(Plan::unopened(100, root(3), refine)))
+    });
+    let plan = nested(Plan::concat(root(3), (1..=20).map(|end| end * 100).collect(), chunks));
+    let filter = Some(lt(get_item("c", col("s")), -100));
+    let scan = open_paths(plan, Setup { filter, ..Default::default() }, vec![path(&[0, 0]), path(&[0, 1])]);
+    same(run(&scan), expect(2000, &[0, 1], |row| row > 100));
+    assert_eq!((built.load(Relaxed), made.load(Relaxed)), (20, 20));
+}
+
+/// One node in place of two fields, at different depths. What one column finds below it is not on the way
+/// to what the other looks for.
+#[test]
+fn a_node_may_stand_for_two_fields() {
+    let object = |names: &[&'static str], fields: Vec<Arc<Plan>>| {
+        let names: FieldNames = names.iter().copied().collect();
+        let dtype = DType::Struct(StructFields::new(names, fields.iter().map(|field| field.dtype.clone()).collect()), Nullability::NonNullable);
+        Arc::new(Plan::structure(100, dtype, Children::resident(fields), None, None))
+    };
+    let page = |field, zoned| Arc::new(pages(&plain(), field, 0, 100, 10, zoned));
+    let x = object(&["z"], vec![page(0, true)]);
+    let shared = object(&["y", "x"], vec![page(2, true), x]);
+    let b = object(&["c"], vec![Arc::clone(&shared)]);
+    let plan = || Arc::into_inner(object(&["a", "b"], vec![Arc::clone(&shared), Arc::clone(&b)])).unwrap();
+    let paths = || vec![path(&[0, 1, 0]), path(&[1, 0, 0])];
+    same(run(&open_paths(plan(), Setup::default(), paths())), expect(100, &[0, 2], |_| true));
+    // The statistics of `a.x.z` say that nothing of it is negative.
+    let filter = lt(get_item("y", get_item("c", col("b"))), -50);
+    let filter = and(gte(get_item("z", get_item("x", col("a"))), 5), filter);
+    let scan = open_paths(plan(), Setup { filter: Some(filter), ..Default::default() }, paths());
+    same(run(&scan), expect(100, &[0, 2], |row| row > 50));
+}

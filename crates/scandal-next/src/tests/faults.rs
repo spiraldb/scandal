@@ -69,3 +69,35 @@ fn a_panicking_bound_ends_the_scan() {
     assert!(caught(|| scan.reads(8)));
     (0..4).for_each(|i| assert!(scan.step_as(i % 2).is_err()));
 }
+
+/// The statistics need their own bytes and a value that nothing else needs. Without them that value is
+/// not read any more, and the scan does without both.
+#[test]
+fn a_failure_wakes_whoever_waits_for_the_rest_too() {
+    for workers in [1, 2] {
+        let far = |offset| Need::Bytes(Span { object: METADATA, offset, len: 100 });
+        let ends = Cell::new(vec![far(1 << 30)], |_| Ok(Step::Ready((), 8)));
+        let table = Cell::new(vec![far(0), Need::Value(ends.erase())], |_| Ok(Step::Ready(zones(0, 0, 1000, 100), 8)));
+        let mut plan = flat(0, 1000, [100; 3], false);
+        plan.evidence = evidence(vec![(0, table)]);
+        let scan = open(plan, Setup { filter: Some(gte(col("a"), 990)), workers, ..Default::default() });
+        let (mut out, mut offsets) = (vec![], vec![]);
+        loop {
+            let progress = scan.step().unwrap();
+            // One at a time, so the other is still queued when the first fails.
+            let reads = if matches!(progress, Progress::Idle) { scan.reads(1) } else { vec![] };
+            assert!(!matches!(progress, Progress::Idle) || !reads.is_empty(), "stalled after {offsets:?}");
+            for read in reads {
+                // Dropped, which fails it as well.
+                if read.span().object == METADATA { offsets.push(read.span().offset) } else { scan.serve(read) }
+            }
+            match progress {
+                Progress::Output(batch) => out.extend(values(&batch)),
+                Progress::Done => break,
+                _ => {}
+            }
+        }
+        same(out, expect(1000, &[0, 1, 2], |row| row >= 990));
+        assert_eq!(offsets, [0]);
+    }
+}

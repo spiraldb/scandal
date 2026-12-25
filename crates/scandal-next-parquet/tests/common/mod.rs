@@ -197,7 +197,7 @@ fn load(rng: &mut Rng, open: Open, file: &Bytes, session: &VortexSession) -> Vor
     let root = open(0, file.len() as u64, session);
     let loading = Scan::load(&root, Config::new(session.clone()));
     drive(rng, &loading, std::slice::from_ref(file))?;
-    Ok(Arc::clone(&*root.get().expect("a loaded plan")))
+    Ok(Arc::clone(&*loading.value(&root).expect("a loaded plan")))
 }
 
 /// Files whose footers only the scan reads. The type comes from the first one, as if from a catalog.

@@ -6,7 +6,6 @@
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
-use scandal_duckdb_format::BlockPayloadMap;
 use scandal_duckdb_format::codec::string::OverflowStart;
 use scandal_next::plan::{Cell, Children, Codec, Inputs, Leaf, Need, Opened, Piece, Plan, Step};
 use smallvec::{SmallVec, smallvec};
@@ -14,14 +13,14 @@ use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 
-use crate::column::{Column, Segment};
+use crate::column::{Column, Payloads, Segment};
 
 /// The leaves of one segment.
 struct LongStrings {
     column: Arc<Column>,
     part: usize,
     /// The segment itself and its validity.
-    blocks: BlockPayloadMap,
+    blocks: Payloads,
     /// The blocks of long strings. Neighbouring leaves use the same ones.
     cells: FxHashMap<i64, Cell<ByteBuffer>>,
     runs: Vec<Run>,
@@ -40,7 +39,7 @@ pub(crate) fn refine(column: &Arc<Column>, part: usize, inputs: SmallVec<[Need; 
     Cell::new(inputs.into_vec(), move |inputs| {
         let segment = &column.segments.data[part];
         let (blocks, mut weight) = column.payloads(part, inputs)?;
-        let runs = runs(OverflowStart::of_segment(segment, &blocks)?);
+        let runs = runs(OverflowStart::of_segment(segment, &blocks.map)?);
         let mut cells = FxHashMap::default();
         for &id in &segment.overflow_blocks {
             cells.insert(id, column.table.blocks.shared_block(id)?);
@@ -87,21 +86,23 @@ impl LongStrings {
 impl Codec for LongStrings {
     fn open(&self, part: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
         let run = &self.runs[part as usize];
-        let mut blocks = self.blocks.clone();
+        // Only blocks that the segment lists. The others in memory are not for long strings.
+        let mut blocks = Payloads::default();
         let mut next = run.strings.first().map(|string| string.block);
         // Blocks came in the order in which the strings need them.
         for i in 0..inputs.len() {
             if let Some(id) = next {
-                blocks.insert(id, inputs.value::<ByteBuffer>(i).as_ref().clone());
+                blocks.insert(id, inputs.value(i));
             }
             next = None;
             for string in &run.strings {
-                next = next.or(string.missing_block(&blocks)?);
+                next = next.or(string.missing_block(&blocks.map)?);
             }
         }
         if let Some(id) = next {
             return Ok(Step::More(vec![self.need(id)?]));
         }
+        blocks.extend(&self.blocks);
         let start = self.column.segments.data[self.part].row_start + run.start;
         Ok(Step::Ready(Arc::new(Segment { part: self.part, start, blocks, values: None }), size_of::<Segment>()))
     }

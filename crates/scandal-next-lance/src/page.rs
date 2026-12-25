@@ -2,7 +2,7 @@
 //! and dictionaries belong to a page.
 
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use arrow::datatypes::Field;
 use lance_encoding::decoder::{ColumnInfo, PageEncoding, PageInfo};
@@ -35,15 +35,8 @@ impl Pages {
         let mut rows = 0;
         let row_ends: Arc<[u64]> = column.page_infos.iter().map(|page| { rows += page.num_rows; rows }).collect();
         vortex_ensure!(rows == self.rows, "a Lance column of {rows} rows in a file of {}", self.rows);
-        let kept: Box<[OnceLock<Arc<Plan>>]> = row_ends.iter().map(|_| OnceLock::new()).collect();
         let (dtype, column) = (self.dtype.clone(), Arc::clone(column));
-        Ok(Plan::concat(dtype, row_ends, Children::new(move |i| {
-            if let Some(plan) = kept[i].get() {
-                return Ok(Arc::clone(plan));
-            }
-            let plan = Arc::new(self.page(&column.page_infos[i])?);
-            Ok(Arc::clone(kept[i].get_or_init(|| plan)))
-        })))
+        Ok(Plan::concat(dtype, row_ends, Children::new(move |i| self.page(&column.page_infos[i]).map(Arc::new))))
     }
 
     fn page(&self, page: &PageInfo) -> VortexResult<Plan> {

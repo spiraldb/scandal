@@ -65,8 +65,9 @@ fn main() -> VortexResult<()> {
     let session = scandal::session::new_scan_session();
     // The type of the table, which a host has from its catalog.
     let first = scandal_next_parquet::open(0, len, &session);
-    drive(&Scan::load(&first, Config::new(session.clone())), 1, &files, |_| {})?;
-    let dtype = first.get().ok_or_else(|| vortex_err!("a plan"))?.dtype.clone();
+    let loading = Scan::load(&first, Config::new(session.clone()));
+    drive(&loading, 1, &files, |_| {})?;
+    let dtype = loading.value(&first).ok_or_else(|| vortex_err!("a plan"))?.dtype.clone();
     let paths = Arc::clone(&files);
     let reader = session.clone();
     let plan = Arc::new(Directory::lazy(dtype.clone(), files.len(), move |file| {

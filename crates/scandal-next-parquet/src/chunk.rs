@@ -123,6 +123,11 @@ impl Chunk {
         }))
     }
 
+    /// Declares the dictionary, which everything below the plan shares.
+    pub fn holding(&self, plan: Plan) -> Plan {
+        match &self.dictionary { Some(dictionary) => plan.holding(dictionary), None => plan }
+    }
+
     /// Whether pages can be decoded one by one.
     pub fn has_page_decoder(&self) -> bool {
         self.layout.is_some()

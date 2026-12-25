@@ -226,12 +226,10 @@ fn a_cell_is_loaded_by_the_same_loop() {
         let scan = Scan::load(&whole, Config::new(session()));
         let rig = Rig { workers: RefCell::new(vec![scan.worker(), scan.worker()]), scan, frozen: false };
         let result = drain(&rig, |_| false);
-        assert_eq!(whole.get().as_deref(), good.then_some(&109));
+        assert_eq!(rig.value(&whole).as_deref(), good.then_some(&109));
         if good {
             assert!(result.unwrap().is_empty());
             assert_eq!(rig.stats().reads, 2);
-            drop(rig);
-            assert!(whole.get().is_none(), "only the scan keeps it");
         } else {
             assert!(result.is_err());
             fails(&rig, "no magic");

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use rustc_hash::FxHashSet;
 use scandal::kernel::RowSet;
@@ -20,12 +20,15 @@ use crate::evidence::Recheck;
 use crate::explore::{Explore, Explored};
 use crate::fields::{Column, Field, Path};
 use crate::known::Known;
+use crate::handle::{Handle, WeakHandle};
 use crate::ledger::Ledger;
+#[cfg(test)]
+use crate::ledger::Kind;
 use crate::plan::{Cell, Leaf, Need, Plan, Span};
 use crate::policy::{
     BATCH_BYTES, BATCH_ROWS, CONSUMPTION, LIMIT_MARGIN, Link, MAX_GAP, MIN_BATCH_BYTES, REGION_BATCHES, Window,
 };
-use crate::reads::{Class, Flight, Lend, Reads, Waiter, Waiters};
+use crate::reads::{Class, Flight, Lend, Reads, Waiter};
 use crate::resolve::{Drive, Slot, Until, Wave};
 use crate::sync::{Mutex, MutexGuard};
 
@@ -127,7 +130,7 @@ pub struct Batch {
 pub struct Read {
     span: Span,
     flight: Option<Flight>,
-    shared: Weak<Shared>,
+    scan: WeakHandle,
 }
 
 impl Read {
@@ -137,8 +140,8 @@ impl Read {
     pub fn complete(mut self, now_ns: u64, result: VortexResult<ByteBuffer>) { self.settle(now_ns, result) }
 
     fn settle(&mut self, now_ns: u64, result: VortexResult<ByteBuffer>) {
-        if let Some(flight) = self.flight.take() && let Some(shared) = self.shared.upgrade() {
-            shared.guarded(|| shared.complete(flight, now_ns, result));
+        if let Some(flight) = self.flight.take() {
+            self.scan.enter(|shared| shared.complete(flight, now_ns, result));
         }
     }
 }
@@ -175,13 +178,13 @@ pub struct Stats {
 }
 
 /// Fails if it is dropped before the output has ended.
-pub struct Scan(Arc<Shared>);
+pub struct Scan(Handle);
 
 /// The right of one thread at a time to work on a scan. Workers come and go while it runs. Memory and
 /// lookahead are divided by how many there are, so one that is kept without use costs the others their
 /// larger share, and nothing else.
 pub struct Worker {
-    shared: Arc<Shared>,
+    scan: Handle,
     ctx: ExecutionCtx,
     /// The batch to go on with, which others may take all the same: the one whose reads it got last, or
     /// the one after its last, because that often uses the same leaves.
@@ -299,7 +302,8 @@ type Dropped = Vec<Entry>;
 
 impl Scan {
     #[cfg(test)]
-    pub(crate) fn ledger(&self) -> &Ledger { &self.0.ledger }
+    pub(crate) fn expected(&self, id: ConditionId, kind: Kind) -> f64 { self.0.enter(|shared| shared.ledger.expected(id, kind)) }
+
     pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Self> {
         let DType::Struct(_, nullability) = &plan.dtype else { vortex_bail!("a scan needs a struct root") };
         vortex_ensure!(!bool::from(*nullability), "a nullable root struct is not supported yet");
@@ -336,49 +340,40 @@ impl Scan {
             batch_rows: AtomicU64::new(limit.min(BATCH_ROWS)),
             ..Shared::new(reads, task, config)
         };
-        Ok(Self(Arc::new(scan)))
+        Ok(Self(Handle::new(scan)))
     }
 
     /// Resolves one shared value, such as a footer, instead of rows. There is no output. Once it is done
-    /// [`Cell::get`] has the value, for as long as this is held. Other scans take it from there.
+    /// [`Self::value`] has the value.
     pub fn load<T: Send + Sync + 'static>(cell: &Cell<T>, config: Config) -> Self {
         let reads = Reads::new(config.link, config.resident.clone());
-        let loaded = Some(reads.cell(cell.erase()));
-        Self(Arc::new(Shared { loaded, ..Shared::new(reads, Some(Task::Load), config) }))
+        let loaded = Some(reads.cell(&cell.erase()));
+        Self(Handle::new(Shared { loaded, ..Shared::new(reads, Some(Task::Load), config) }))
+    }
+
+    /// What a cell stands for, if this scan has it at the moment. One that was loaded stays.
+    pub fn value<T: Send + Sync + 'static>(&self, cell: &Cell<T>) -> Option<Arc<T>> {
+        self.0.enter(|shared| shared.reads.value(&cell.erase())?.downcast().ok())
     }
 
     /// One for each thread, or each partition, that is to work on it.
     pub fn worker(&self) -> Worker {
-        self.0.workers.fetch_add(1, Relaxed);
-        Worker { shared: Arc::clone(&self.0), ctx: ExecutionCtx::new(self.0.session.clone()), next: None }
+        let ctx = self.0.enter(|shared| {
+            shared.workers.fetch_add(1, Relaxed);
+            ExecutionCtx::new(shared.session.clone())
+        });
+        Worker { scan: self.0.clone(), ctx, next: None }
     }
 
     /// Ends the scan for all workers, which get this error from now on, unless it has failed before. For
     /// a query that needs no more rows, and for a host that could not do its own part.
-    pub fn cancel(&self, error: VortexError) { self.0.end(self.0.state.lock(), Err(error)) }
+    pub fn cancel(&self, error: VortexError) { self.0.enter(|shared| shared.end(Err(error))) }
 
-    pub fn stats(&self) -> Stats {
-        let link = self.0.link();
-        let (explorers, lookahead_target, ready) = { let state = self.0.state.lock(); (state.exploring.1, state.window.target(&link, self.0.workers()), state.ready.len()) };
-        Stats {
-            explorers,
-            ready,
-            leaves_opened: self.0.leaves_opened.load(Relaxed),
-            leaves_reopened: self.0.leaves_reopened.load(Relaxed),
-            nodes_explored: self.0.nodes.load(Relaxed),
-            lookahead_target,
-            ..self.0.reads.stats()
-        }
-    }
+    pub fn stats(&self) -> Stats { self.0.enter(|shared| shared.stats()) }
 }
 
 impl Drop for Scan {
-    fn drop(&mut self) {
-        let state = self.0.state.lock();
-        if state.end.is_none() {
-            self.0.end(state, Err(vortex_err!("the scan was dropped")));
-        }
-    }
+    fn drop(&mut self) { self.0.enter(|shared| shared.abandon()) }
 }
 
 impl Worker {
@@ -389,27 +384,19 @@ impl Worker {
     /// The clock is read before and after work, to learn how fast this machine gets through bytes and
     /// how long each condition takes.
     pub fn step(&mut self, now_ns: impl Fn() -> u64, max_reads: usize) -> VortexResult<Progress> {
-        let Self { shared, ctx, next } = self;
-        shared.guarded(|| shared.step(&now_ns, max_reads, ctx, next))
+        let Self { scan, ctx, next } = self;
+        scan.enter(|shared| shared.step(&now_ns, max_reads, ctx, next))
     }
 }
 
 #[cfg(test)]
 impl Worker {
     /// A read, or else nothing at all.
-    pub(crate) fn issue(&mut self, now_ns: impl Fn() -> u64, max: usize) -> Vec<Read> { self.shared.guarded(|| self.shared.issue(&now_ns, max, &mut self.ctx)) }
+    pub(crate) fn issue(&mut self, now_ns: impl Fn() -> u64, max: usize) -> Vec<Read> { self.scan.enter(|shared| shared.issue(&now_ns, max, &mut self.ctx)) }
 }
 
 impl Drop for Worker {
-    fn drop(&mut self) { self.shared.workers.fetch_sub(1, Relaxed); }
-}
-
-/// Dropped only if a parser, codec, bound or callback panics. The task and whatever it had begun to
-/// open are lost, so others could wait for them for ever.
-struct Unwinding<'a>(&'a Shared);
-
-impl Drop for Unwinding<'_> {
-    fn drop(&mut self) { self.0.end(self.0.state.lock(), Err(vortex_err!("a call into the scan panicked"))) }
+    fn drop(&mut self) { self.scan.enter(|shared| shared.workers.fetch_sub(1, Relaxed)); }
 }
 
 impl State {
@@ -425,7 +412,7 @@ impl State {
     fn park(&mut self, at: u64, task: Task, certain: u64, grant: Grant, waiter: Arc<Waiter>) {
         self.granted.add(grant);
         let candidates = match &task { Task::Batch(batch) => batch.candidates(), Task::Explore(_) | Task::Load => 0 };
-        let work = if waiter.fire() {
+        let work = if waiter.park() {
             self.ready.insert(at);
             Work::Waiting(task)
         } else {
@@ -588,26 +575,31 @@ impl Shared {
         }
     }
 
-    /// For everything that runs code of a format or the host. If that panics the scan ends.
-    fn guarded<T>(&self, run: impl FnOnce() -> T) -> T {
-        let unwinding = Unwinding(self);
-        let result = run();
-        std::mem::forget(unwinding);
-        result
+    fn stats(&self) -> Stats {
+        let link = self.link();
+        let (explorers, lookahead_target, ready) = { let state = self.state.lock(); (state.exploring.1, state.window.target(&link, self.workers()), state.ready.len()) };
+        Stats {
+            explorers,
+            ready,
+            leaves_opened: self.leaves_opened.load(Relaxed),
+            leaves_reopened: self.leaves_reopened.load(Relaxed),
+            nodes_explored: self.nodes.load(Relaxed),
+            lookahead_target,
+            ..self.reads.stats()
+        }
     }
 
-    fn complete(&self, flight: Flight, now: u64, result: VortexResult<ByteBuffer>) {
-        let waiters = self.reads.complete(flight, result, now);
-        let ready: Vec<_> = waiters.into_iter().filter(|waiter| waiter.fire()).collect();
+    pub fn complete(&self, flight: Flight, now: u64, result: VortexResult<ByteBuffer>) {
+        self.reads.complete(flight, result, now);
         // What the read says of the link may let others explore. If somebody else has the lock that can
         // wait for the next read.
         let mut state = match self.state.try_lock() {
             Some(state) => state,
-            None if ready.is_empty() && self.reads.settled_early() => return,
+            None if !self.reads.has_woken() && self.reads.settled_early() => return,
             None => self.state.lock(),
         };
+        state.unpark(&self.reads.take_woken());
         // Under the lock, because an idle check must see either the tasks or the completion.
-        state.unpark(&ready);
         self.reads.settled();
         self.unlock(state, vec![]);
     }
@@ -620,7 +612,7 @@ impl Shared {
         self.check_unissued(ctx);
         let gap = MAX_GAP.min(self.round_trip_bytes() as u64);
         self.reads.take(max, gap, now_ns()).into_iter()
-            .map(|flight| Read { span: flight.span, flight: Some(flight), shared: Arc::downgrade(self) }).collect()
+            .map(|flight| Read { span: flight.span, flight: Some(flight), scan: WeakHandle::new(self) }).collect()
     }
 
     fn step(self: &Arc<Self>, now_ns: Clock, max_reads: usize, ctx: &mut ExecutionCtx, next: &mut Option<u64>) -> VortexResult<Progress> {
@@ -661,14 +653,14 @@ impl Shared {
             None => {}
         }
         let Some((&first, entry)) = state.tasks.first_key_value() else {
-            self.end(state, Ok(()));
+            self.end_in(state, Ok(()));
             return Ok(Claim::Nothing(Progress::Done));
         };
         if matches!(entry.work, Work::Finished(_)) {
             let Some(Entry { work: Work::Finished(result), .. }) = state.remove(first) else { unreachable!("just seen") };
             return Ok(Claim::Nothing(match result {
                 Ok(array) => self.deliver(state, first, array),
-                Err(error) => { self.end(state, Err(error)); Progress::Continue }
+                Err(error) => { self.end_in(state, Err(error)); Progress::Continue }
             }));
         }
         if let Some(claim) = self.work(&mut state, first, next) {
@@ -680,7 +672,7 @@ impl Shared {
         }
         if state.claimed == 0 && !self.reads.any_outstanding() {
             let error = vortex_err!("internal: {} live tasks wait for nothing", state.tasks.len());
-            self.end(state, Err(error));
+            self.end_in(state, Err(error));
             return Ok(Claim::Nothing(Progress::Continue));
         }
         Ok(Claim::Nothing(Progress::Idle))
@@ -781,7 +773,7 @@ impl Shared {
         let rows = remaining.min(array.len() as u64);
         let array = match if rows < array.len() as u64 { array.slice(0..rows as usize) } else { Ok(array) } {
             Ok(array) => array,
-            Err(error) => { self.end(state, Err(error)); return Progress::Continue }
+            Err(error) => { self.end_in(state, Err(error)); return Progress::Continue }
         };
         state.delivered += 1;
         let sequence = state.delivered - 1;
@@ -789,7 +781,7 @@ impl Shared {
             self.remaining.store(remaining - rows, Relaxed);
         }
         if rows == remaining {
-            self.end(state, Ok(()));
+            self.end_in(state, Ok(()));
         } else {
             let dropped = self.trim(&mut state);
             self.unlock(state, dropped);
@@ -810,7 +802,7 @@ impl Shared {
         let mut wave = Wave::default();
         let bytes = explored.bytes();
         let batches: Vec<_> = explored.batches.into_iter().map(|mut batch| {
-            let waiter = Waiter::new(batch.rows.start);
+            let waiter = Waiter::new(batch.rows.start, &self.reads);
             batch.register(self, &waiter, &mut wave);
             let certain = batch.certain(self);
             (batch, waiter, certain)
@@ -901,7 +893,7 @@ impl Shared {
         match result {
             Ok(Some(array)) if first || !self.ordered => return self.deliver(state, at, array),
             Err(error) if first || !self.ordered && !self.is_limited() => {
-                self.end(state, Err(error));
+                self.end_in(state, Err(error));
                 return Progress::Continue;
             }
             Ok(None) => {}
@@ -943,7 +935,17 @@ impl Shared {
         extra.into_iter().filter_map(|at| state.remove(at)).collect()
     }
 
-    fn end(&self, mut state: MutexGuard<'_, State>, end: VortexResult<()>) {
+    /// Fails, unless it has ended.
+    fn abandon(&self) {
+        let state = self.state.lock();
+        if state.end.is_none() {
+            self.end_in(state, Err(vortex_err!("the scan was dropped")));
+        }
+    }
+
+    pub fn end(&self, end: VortexResult<()>) { self.end_in(self.state.lock(), end) }
+
+    fn end_in(&self, mut state: MutexGuard<'_, State>, end: VortexResult<()>) {
         let dropped = state.end(end);
         self.unlock(state, dropped);
     }
@@ -974,12 +976,12 @@ impl Shared {
     /// Outside all locks.
     pub fn notify(&self) { (self.notify)() }
 
-    /// Readies the tasks whose last event this was.
-    pub fn fire(&self, waiters: Waiters) {
-        let ready: Vec<_> = waiters.into_iter().filter(|waiter| waiter.fire()).collect();
-        if !ready.is_empty() {
+    /// Readies the tasks whose last event has happened.
+    pub fn ready_woken(&self) {
+        if self.reads.has_woken() {
             let mut state = self.state.lock();
-            state.unpark(&ready);
+            // Under the lock, because an idle check must see either the tasks or that they are woken.
+            state.unpark(&self.reads.take_woken());
             self.unlock(state, vec![]);
         }
     }

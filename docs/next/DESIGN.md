@@ -9,7 +9,7 @@ Crate: `crates/scandal-next`. It may call `scandal::kernel` and `scandal::compil
 The types are in [plan.rs](../../crates/scandal-next/src/plan.rs). In outline:
 
 ```rust
-pub struct Plan { rows, dtype, shape: Option<Shape>, evidence: Vec<Evidence>, refine: Option<Cell<Arc<Plan>>> }
+pub struct Plan { rows, dtype, shape: Option<Shape>, evidence: Vec<Evidence>, refine: Option<Cell<Arc<Plan>>>, held: Vec<cell> }
 pub enum Shape { Concat { row_ends, children }, Struct { fields, deletes: Option<Cell<RowSet>> }, Leaf(Leaf) }
 pub struct Leaf { part, inputs, likely, codec }
 pub trait Codec { fn open(part, inputs) -> Step<Opened>; fn decode(run: &[Piece]) -> ArrayRef; }
@@ -17,15 +17,20 @@ pub enum Step<T> { Ready(T, weight), More(Vec<Need>) }
 pub enum Need { Bytes(Span), Value(cell) }
 ```
 
-A format builds plans with `Plan::leaf`, `concat`, `structure` and `unopened`, and adds `with_evidence` and `with_refine`. A row group with stored deletes uses `Plan::structure_with_deletes`. `Plan` and `Evidence` are `#[non_exhaustive]`, so a field or a kind of evidence can be added without breaking a format.
+A format builds plans with `Plan::leaf`, `concat`, `structure` and `unopened`, and adds `with_evidence`, `with_refine` and `holding`. A row group with stored deletes uses `Plan::structure_with_deletes`. `Plan` and `Evidence` are `#[non_exhaustive]`, so a field or a kind of evidence can be added without breaking a format.
 
 - **One calling convention.** Every format function declares its needs, runs when they are resident, and may answer `More`. It then runs again with all inputs so far.
 - **A leaf is the smallest unit worth reading on its own.** Pages are children of a `Concat`, built on demand and never all at once.
 - **`open` and `decode` are separate.** Opening (decompression) happens once per leaf. The scan holds the result, with its weight, for every batch that needs it. Decoding covers a run of leaves that share a codec in one call.
 - **`refine` gives a deferred description a coarse alternative.** A Parquet column chunk is readable from the footer alone, and `refine` turns it into pages. The engine may read it as it is, refine first, or start both. A node with no shape can only be refined.
-- **Evidence sits on the parent and covers its children**, so a rejected child is never built. Fields of a struct share its rows, so evidence on columns with different page cuts composes by intersecting row sets.
-- **A cell is only a memo.** Loading, waiting and failure belong to the scan, keyed by the cell's address. Failures are never stored. The plan holds the value weakly and the scans that use it keep it alive. A scan keeps values it may need again for as long as they fit in `Config.memory`, and lets go of the least recently used first. Nothing is kept between scans yet.
-- **A value whose cell nothing else holds is let go early.** Nobody can ask for it again, because the address is its identity. So a format should build children on demand and share their cells only while a plan holds them. A row group's dictionaries then leave memory soon after its last batch. A format that keeps its cells keeps their values up to the memory limit.
+- **Evidence sits on the node it is about and covers its children**, so a rejected child is never built. Statistics of a column belong to the plan of the column. The struct above asks for those of all fields together, so a condition on two columns can use both. Evidence on columns with different page cuts composes by intersecting row sets.
+- **The engine visits a child once.** `Children` may build a new plan on every call, so a format needs no table of what it has built. One visit serves the evidence of a field and the reading of it, all columns that go through a chunk of a struct, and both sides when a task splits. If the cut goes through a leaf, both sides get its slot before either is published. If it goes through a child that is not a plain leaf and that nobody has visited, the task isn't split there.
+- **A cell is a recipe for one value, and its allocation is its identity.** Two cells are the same if `Arc::ptr_eq` says so. A format states bytes, never a name for what it makes of them: the same bytes can mean different things below different nodes. Two cells made for the same bytes are two values, parsed twice.
+- **The node whose children share a value declares its cell** with `Plan::holding`: a column chunk its dictionary, a file the metadata of all its row groups. The value lives as long as somebody works below that node. Children then only name the cell. A node also holds the cells of its own evidence, refinement and deletes. The declaration says how long a value is kept and never causes a read.
+- **Any other value** goes when its last user does, except that the scan keeps those it may be asked for again while there is room in `Config.memory`, and lets go of the least recently used first. Nothing is kept between scans.
+- **The scan loads, waits and handles failure.** A failure goes to those who asked. Whoever asks next tries again, so an optional read that failed does not spoil a needed one.
+- **A value may not need itself.** The scan fails such a value and lets go of it. A format that keeps answering `More`, or makes new cells without end, is not caught.
+- **A value counts as long as anything keeps its bytes.** A value made of another one without a copy must hold the `Arc` it was given. The scan sees that the input is still referred to and counts it until it is not, once. So a weight leaves out what the value was given.
 - **`likely`** names what will probably be asked for next, such as a dictionary page. It never obliges the engine, which reads it early only when that is cheaper than a possible extra round trip.
 - Exclusively owned data pages are not cells.
 - **Bytes are stated once.** A leaf that needs a shared value lists the cell and leaves the cell's bytes out of its own spans. Adjacent spans are read as one. `Stats.bytes_overlapping` counts bytes that two needs of one read name in different spans. It cannot see a second read of bytes that have already arrived.
@@ -155,7 +160,7 @@ enum Stage { Explore, Filter, Project }
 
 ### Slots and the registry
 
-A slot is a cell or a leaf on its way to a value. It is its own monitor with four phases: idle, wanted, running, done. One lock section either claims it or subscribes to it, and the section that publishes a change takes the waiters. Bytes that arrive are handed to the slots that asked, which hold them until they are opened. A walk over slots locks one at a time and hands everything it found to the registry and the shared sums at the end.
+A slot is a cell or a leaf on its way to a value. It is its own monitor with four phases: idle, wanted, running, done. One lock section either claims it or subscribes to it, and the section that publishes a change wakes the waiters. A subscription is a guard, and dropping it is its event, so a slot that fails, or that nobody needs any more, cannot leave anybody waiting for it. Bytes that arrive are handed to the slots that asked, which hold them until they are opened. A walk over slots locks one at a time and hands everything it found to the registry and the shared sums at the end.
 
 The registry holds only bytes that still have to travel, as runs of neighbours. The needs of a region are sorted and joined before the lock is taken. A run is as urgent as its most urgent member, and a later, more urgent use raises it.
 
@@ -225,7 +230,7 @@ A host writes: a loop calling `step`, a way to perform a read, and a notificatio
 
 ## 6. Hard cases
 
-**Parquet page index and dictionary.** The footer gives each column chunk as a leaf over its whole byte range, with row-group evidence on the parent `Concat`. `refine` needs the offset index and yields a `Concat` of page leaves. Page evidence is its own cell, needing the column index bytes and the offset index cell, so both are visible from the footer and travel in one wave when both are wanted. On object storage a small chunk is read whole. The whole-chunk leaf takes the dictionary as a value and the bytes after it, which are adjacent and travel in one read. If the footer does not locate the dictionary, the leaf's span covers it and there is no cell. A chunk whose pages are all dictionary-coded offers the dictionary as `Values` on the row group. Dictionary codes are returned as such only for strings. Values of fixed width are expanded page by page. A page lists the dictionary cell in `likely`, or in `inputs` when the footer's encoding statistics are conclusive, so it travels with the first page.
+**Parquet page index and dictionary.** The footer gives each column chunk as a leaf over its whole byte range, with row-group evidence on the parent `Concat`. `refine` needs the offset index and yields a `Concat` of page leaves. Page evidence is its own cell, needing the column index bytes and the offset index cell, so both are visible from the footer and travel in one wave when both are wanted. On object storage a small chunk is read whole. The whole-chunk leaf takes the dictionary as a value and the bytes after it, which are adjacent and travel in one read. If the footer does not locate the dictionary, the leaf's span covers it and there is no cell. A chunk whose pages are all dictionary-coded offers the dictionary as `Values` of the chunk. Dictionary codes are returned as such only for strings. Values of fixed width are expanded page by page. A page lists the dictionary cell in `likely`, or in `inputs` when the footer's encoding statistics are conclusive, so it travels with the first page.
 
 **Zoned Vortex layout.** The layout tree maps directly: struct, chunked and flat become the matching shapes with on-demand children. A zoned layout becomes evidence on its child, whose `Cell<ZoneTable>` reads the stats table. Shared dictionary values are a cell the codec needs. Plugin layouts lower to these shapes or to a leaf with their own codec.
 

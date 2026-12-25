@@ -48,7 +48,7 @@ impl NextTable {
         let files = Arc::new(files);
         let host = Host::start(Arc::clone(&files), &session, |config| Ok(Scan::load(&root, config))).map_err(to_df)?;
         host.partition().next().await.map_err(to_df)?;
-        let Some(plan) = root.get() else { return internal_err!("a table was loaded and is gone") };
+        let Some(plan) = host.scan.value(&root) else { return internal_err!("a table was loaded and is gone") };
         let plan = Arc::clone(&*plan);
         let schema = Arc::new(session.arrow().to_arrow_schema(&plan.dtype).map_err(to_df)?);
         Ok(Self(Arc::new(Inner { files, plan, schema, session })))

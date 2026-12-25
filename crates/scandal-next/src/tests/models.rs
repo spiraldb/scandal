@@ -12,10 +12,10 @@ use smallvec::smallvec;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexResult, vortex_bail};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use crate::plan::{Codec, Inputs, Leaf, Need, Opened, Piece, Plan, Shape, Span, Step};
-use crate::reads::{Class, Reads, Urgency, Waiter, Waiters};
+use crate::plan::{Cell, Codec, Inputs, Leaf, Need, Opened, Piece, Plan, Shape, Span, Step};
+use crate::reads::{Class, Flight, Reads, Urgency, Waiter};
 use crate::resolve::{Slot, Sweep, Until};
 use crate::scan::{Config, LinkEstimate, Progress, Query, Read, Scan, Wanted, Worker};
 
@@ -41,7 +41,7 @@ impl World {
         let codec: Arc<dyn Codec> = Arc::clone(&self.codec) as _;
         let shape = Some(Shape::Leaf(Leaf { part, inputs, likely: smallvec![], codec }));
         let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-        Slot::leaf(&self.reads, &Arc::new(Plan { rows: 4, dtype, shape, evidence: vec![], refine: None })).0
+        Slot::leaf(&self.reads, &Arc::new(Plan { rows: 4, dtype, shape, evidence: vec![], refine: None, held: vec![] }), None).0
     }
 
     /// Asks for a slot without waiting for it.
@@ -54,7 +54,7 @@ impl World {
     /// What a task does until it is ready or parked. The host fires its waiter when it has been parked.
     fn batch(&self, at: u64, slot: &Arc<Slot>, until: Until) {
         loop {
-            let waiter = Waiter::new(at);
+            let waiter = Waiter::new(at, &self.reads);
             let mut sweep = Sweep::new(&self.reads, 0, Some(Arc::clone(&waiter)));
             let ready = sweep.visit(slot, Urgency { class: Class::Required, at }, until, None);
             sweep.finish();
@@ -62,29 +62,33 @@ impl World {
                 self.ran[at as usize].fetch_add(1, SeqCst);
                 return;
             }
-            let Some(waiters) = sweep.open(|_| {}) else {
-                if waiter.fire() {
+            if !sweep.open(|_| {}) {
+                if waiter.park() {
                     assert!(if until == Until::Done { slot.is_done() } else { slot.is_here() }, "readied for nothing");
                     self.ran[at as usize].fetch_add(1, SeqCst);
                 }
                 return;
-            };
+            }
             sweep.finish();
-            self.fire(waiters);
+            self.ready_woken();
         }
     }
 
-    fn fire(&self, waiters: impl IntoIterator<Item = Arc<Waiter>>) {
-        waiters.into_iter().filter(|waiter| waiter.fire()).for_each(|waiter| { self.ran[waiter.at as usize].fetch_add(1, SeqCst); });
+    fn ready_woken(&self) {
+        self.reads.take_woken().iter().for_each(|waiter| { self.ran[waiter.at as usize].fetch_add(1, SeqCst); });
     }
 
     fn pump(&self) {
         while let Some(flight) = self.reads.take(1, 0, 0).pop() {
             let bytes = ByteBuffer::zeroed(flight.span.len as usize);
-            let waiters: Waiters = self.reads.complete(flight, Ok(bytes), 1);
-            self.fire(waiters);
-            self.reads.settled();
+            self.complete(flight, Ok(bytes));
         }
+    }
+
+    fn complete(&self, flight: Flight, bytes: VortexResult<ByteBuffer>) {
+        self.reads.complete(flight, bytes, 1);
+        self.ready_woken();
+        self.reads.settled();
     }
 
     fn ran(&self) -> [usize; 2] { [self.ran[0].load(SeqCst), self.ran[1].load(SeqCst)] }
@@ -92,6 +96,8 @@ impl World {
     /// Nothing is left behind by slots that are gone.
     fn assert_empty(&self) {
         self.pump();
+        // Of batches that have gone away.
+        self.ready_woken();
         assert!(!self.reads.any_outstanding());
         assert_eq!((self.reads.pending(), self.reads.required(), self.reads.reserved()), (0, 0, 0));
     }
@@ -139,7 +145,7 @@ fn loom_a_cancelled_batch_leaves_the_other_its_bytes() {
         world.batch(0, &slot, Until::Here);
         let (other, shared) = (Arc::clone(&world), Arc::clone(&slot));
         let cancelled = thread::spawn(move || {
-            let sweep = &mut Sweep::new(&other.reads, 0, Some(Waiter::new(1)));
+            let sweep = &mut Sweep::new(&other.reads, 0, Some(Waiter::new(1, &other.reads)));
             sweep.visit(&shared, Urgency { class: Class::Required, at: 1 }, Until::Here, None);
             sweep.finish();
             drop(shared);
@@ -151,6 +157,32 @@ fn loom_a_cancelled_batch_leaves_the_other_its_bytes() {
         assert_eq!((world.ran()[1], world.codec.0.load(SeqCst), world.reads.stats().reads), (1, 1, 1));
         drop(slot);
         world.assert_empty();
+    });
+}
+
+/// A value whose bytes cannot be read lets go of another that only it needs. A batch waits for both,
+/// however far it has got with asking, and is woken once.
+#[test]
+fn loom_a_failure_wakes_whoever_waits_for_the_rest_too() {
+    model(|| {
+        let world = World::new();
+        let bytes = |offset| Need::Bytes(Span { object: 0, offset, len: LEN });
+        let private = Cell::new(vec![bytes(1000)], |_| Ok(Step::Ready((), 8)));
+        let cell = Cell::new(vec![bytes(0), Need::Value(private.erase())], |_| Ok(Step::Ready((), 8)));
+        let slot = world.reads.cell(&cell.erase());
+        world.ask(&slot, Class::Evidence, 0);
+        let first = world.reads.take(1, 0, 0).pop().expect("a read");
+        let device = Arc::clone(&world);
+        let device = thread::spawn(move || device.complete(first, Err(vortex_err!("injected"))));
+        world.batch(0, &slot, Until::Done);
+        // Nobody can wait for what is outstanding, so nothing is when it has been withdrawn.
+        device.join().unwrap();
+        world.ready_woken();
+        assert_eq!(world.ran()[0], 1);
+        assert!(slot.value().is_err());
+        drop(slot);
+        world.assert_empty();
+        assert_eq!(world.reads.stats().reads, 0);
     });
 }
 
@@ -209,7 +241,7 @@ fn loom_an_idle_check_sees_a_read_that_is_on_its_way() {
     model(|| {
         let world = World::new();
         let slots = [world.slot(0), world.slot(1)];
-        let mut sweep = Sweep::new(&world.reads, 0, Some(Waiter::new(0)));
+        let mut sweep = Sweep::new(&world.reads, 0, Some(Waiter::new(0, &world.reads)));
         for slot in &slots {
             sweep.visit(slot, Urgency { class: Class::Required, at: 0 }, Until::Here, None);
         }

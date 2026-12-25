@@ -4,7 +4,7 @@
 //! deletes, footer. Everything is little-endian `u64` words and length-prefixed strings.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use parking_lot::Mutex;
@@ -106,6 +106,8 @@ pub struct Options {
     /// Some rows are null as a whole. Statistics and dictionaries describe what is stored in their fields
     /// all the same.
     pub null_roots: bool,
+    /// One node stands for both `n.t` and `q`.
+    pub twins: bool,
 }
 
 /// Virtual CPU cost, charged to the running step.
@@ -447,9 +449,9 @@ impl Toy {
 
     pub fn dtype(&self) -> DType { nullable_root_dtype(self.options.null_roots) }
 
-    /// A fresh plan with empty cells. Files are kept only while a plan or a cell of theirs is held.
+    /// Files whose footer is known are described anew, with other cells, on every call.
     pub fn plan(&self, probe: &Arc<Probe>, costs: Costs, session: &VortexSession) -> VortexResult<Arc<Plan>> {
-        let shared = Arc::new(Shared { probe: Arc::clone(probe), costs, session: session.clone(), root: self.dtype() });
+        let shared = Arc::new(Shared { probe: Arc::clone(probe), costs, session: session.clone(), root: self.dtype(), twins: self.options.twins });
         let spans: Vec<_> = self.footers.iter().enumerate().map(|(file, footer)| shared.span(file as u32, *footer)).collect();
         let open: Vec<_> = spans.iter().zip(&self.options.open).map(|(span, open)| open.then(|| self.device(*span))).collect();
         let (row_ends, dtype, s) = (self.row_ends(), self.dtype(), Arc::clone(&shared));
@@ -475,21 +477,14 @@ impl Toy {
             }
             return Ok(Arc::new(plan));
         }
-        let held: Vec<Mutex<Weak<Plan>>> = open.iter().map(|_| Mutex::default()).collect();
         let ends = Arc::clone(&row_ends);
         let files = Children::new(move |file| {
-            let mut held = held[file].lock();
-            if let Some(plan) = held.upgrade() {
-                return Ok(plan);
-            }
-            let plan = if let Some(footer) = &open[file] {
+            Ok(if let Some(footer) = &open[file] {
                 parse_footer(&shared, file as u32, footer.as_slice())?
             } else {
                 let rows = ends[file] - file.checked_sub(1).map_or(0, |before| ends[before]);
                 Arc::new(Plan::unopened(rows, shared.root.clone(), footer(file)))
-            };
-            *held = Arc::downgrade(&plan);
-            Ok(plan)
+            })
         });
         if self.options.bare_root && row_ends.len() == 1 {
             return files.get(0);
@@ -573,6 +568,7 @@ struct Shared {
     costs: Costs,
     session: VortexSession,
     root: DType,
+    twins: bool,
 }
 
 impl Shared {
@@ -791,8 +787,8 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
                 deletes: visibility.or_else(|| file_deletes.as_ref().map(|file| {
                     let start = row_ends[g] - rows;
                     let local = move |set: &RowSet| set.intersect(&RowSet::from_range(start..start + rows)).shifted_back(start);
-                    if let Some(set) = file.get() {
-                        Cell::ready(local(&set))
+                    if let Some(set) = file.erase().ready() {
+                        Cell::ready(local(set.downcast_ref().unwrap()))
                     } else {
                         Cell::new(vec![Need::Value(file.erase())], move |inputs| {
                             Ok(Step::Ready(local(&inputs.value::<RowSet>(0)), rows.div_ceil(8) as usize))
@@ -817,26 +813,32 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
             })
             .collect(),
     );
-    let root = s.root.clone();
+    let (root, twins) = (s.root.clone(), s.twins);
     let children = Children::new(move |g| {
-        let plan = node(&groups, g, None, &root);
-        Ok(Arc::new(plan))
+        let twin = twins.then(|| Arc::new(node(&groups, g, Some(T), &root, None)));
+        Ok(Arc::new(node(&groups, g, None, &root, twin)))
     });
     let mut plan = Plan::concat(s.root.clone(), row_ends, children);
     plan.evidence = evidence(zones);
+    if let Some(deletes) = &file_deletes {
+        plan = plan.holding(deletes);
+    }
     vortex_ensure!(plan.rows == rows, "row groups do not cover the file");
     Ok(Arc::new(plan))
 }
 
-/// A field of a row group, or all of it.
-fn node(groups: &Arc<Vec<Group>>, g: usize, field: Option<usize>, root: &DType) -> Plan {
+/// A field of a row group, or all of it. What is given as `twin` stands for both structs that hold the same.
+fn node(groups: &Arc<Vec<Group>>, g: usize, field: Option<usize>, root: &DType, twin: Option<Arc<Plan>>) -> Plan {
     let group = &groups[g];
     if let Some(field) = field.filter(|field| *field < LEAVES) {
         return group.chunks[field].plan();
     }
     let dtype = field.map_or_else(|| root.clone(), field_dtype);
     let (all, root) = (Arc::clone(groups), root.clone());
-    let children = Children::new(move |i| Ok(Arc::new(node(&all, g, Some(parts(field)[i]), &root))));
+    let children = Children::new(move |i| Ok(match (parts(field)[i], &twin) {
+        (T | Q, Some(twin)) => Arc::clone(twin),
+        (part, twin) => Arc::new(node(&all, g, Some(part), &root, twin.clone())),
+    }));
     let validity = field.and_then(|field| group.chunks.get(field)).filter(|chunk| !chunk.unused);
     let deletes = group.deletes.clone().filter(|_| field.is_none());
     let mut plan = Plan::structure(group.rows, dtype.clone(), children, validity.map(|chunk| Arc::new(chunk.plan())), deletes);
@@ -916,6 +918,9 @@ impl Chunk {
             None => self.leaf(WHOLE, self.rows, self.bytes),
         };
         plan.refine = self.refine.clone();
+        if let Some(dict) = &self.dict {
+            plan = plan.holding(dict);
+        }
         if let Some((cell, true)) = self.values.clone() {
             plan = plan.with_evidence(Evidence::Values(Arc::new(move |path| {
                 assert!(path.is_empty(), "{path:?} from a column");

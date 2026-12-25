@@ -73,7 +73,7 @@ fn new(disk: &Disk, filter: Option<&Expression>, projection: &[usize], link: Lin
     let root = scandal_next_lance::open(0, disk.file.len() as u64, session);
     let loading = Scan::load(&root, config());
     drive(&loading, disk, link)?;
-    let plan = Arc::clone(&*root.get().expect("a loaded plan"));
+    let plan = Arc::clone(&*loading.value(&root).expect("a loaded plan"));
     let query = Query {
         filter: filter.map(|filter| filter.bind(&plan.dtype)).transpose()?,
         projection: projection.iter().map(|&field| FieldOrdinal(field).into()).collect(),

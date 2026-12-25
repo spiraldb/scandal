@@ -76,6 +76,7 @@ pub fn build(seed: u64, shape: Shape, mut cell: impl FnMut(&mut Rng, usize, usiz
         sloppy: false,
         bare_root: false,
         null_roots: false,
+        twins: false,
     };
     let toy = Toy::write(&table, options, &mut rng);
     (table, toy)

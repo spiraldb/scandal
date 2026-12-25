@@ -71,11 +71,16 @@ impl Host<'_> {
             let cancel = {
                 let mut setup = self.setup.lock();
                 (setup.before_step)(step);
-                if step == setup.max_steps {
-                    drop(setup);
-                    return self.fault(format!("no end after {step} steps"));
+                let (max, workers) = (setup.max_steps, setup.workers as u64);
+                let cancel = setup.cancel_at_step == Some(step + 1);
+                drop(setup);
+                let (empty, reads) = { let out = self.out.lock(); (out.empty, out.reads) };
+                let busy = self.steps.load(SeqCst) - empty;
+                // A step may have news when it takes work and again when it is done.
+                if busy >= max || empty > 2 * workers * (1 + busy + reads) {
+                    return self.fault(format!("no end after {step} steps, {empty} of them empty"));
                 }
-                setup.cancel_at_step == Some(step + 1)
+                cancel
             };
             let (seen, after) = (bell.rings(), self.cancelled.load(SeqCst));
             let progress = worker.step(&|| clock.now(), most.saturating_sub(held.len()));

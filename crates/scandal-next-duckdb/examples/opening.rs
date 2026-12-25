@@ -28,7 +28,7 @@ fn read(file: &File, span: Span) -> ByteBuffer {
 fn drive(scan: &Scan, file: &File, until: Option<&Cell<Arc<Plan>>>) -> VortexResult<usize> {
     let (mut worker, mut flying, mut trips) = (scan.worker(), vec![], 0);
     let now = || CLOCK.load(Relaxed);
-    while until.is_none_or(|cell| cell.get().is_none()) {
+    while until.is_none_or(|cell| scan.value(cell).is_none()) {
         match worker.step(now, usize::MAX)? {
             Progress::Done => break,
             Progress::Reads(reads) => flying.extend(reads),
@@ -56,7 +56,7 @@ fn main() -> VortexResult<()> {
     let root = scandal_next_duckdb::open(0, &args[1], &session);
     let loading = Scan::load(&root, config());
     drive(&loading, &file, None)?;
-    let known = root.get().expect("a loaded plan");
+    let known = loading.value(&root).expect("a loaded plan");
     let column = known.dtype.as_struct_fields().find(&args[2]).unwrap();
     let cell = scandal_next_duckdb::open(0, &args[1], &session);
     let plan = Arc::new(Plan::unopened(known.rows, known.dtype.clone(), cell.clone()));
